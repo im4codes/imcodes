@@ -157,6 +157,41 @@ export function findSharedEntryForServerTab(
   return bestSub;
 }
 
+export function resolveSharedEntryForWorkspaceSession(
+  entries: readonly SharedEntrySummary[],
+  serverId: string | null | undefined,
+  sessionName: string,
+  subSessions?: readonly SubSession[],
+  excludedEntryIds?: ReadonlySet<string>,
+): SharedEntrySummary | null {
+  if (!serverId || !sessionName) return null;
+  const active = filterActiveSharedEntriesForServer(entries, serverId, excludedEntryIds);
+  if (active.length === 0) return null;
+
+  const exact = findSharedEntryForServerTab(active, serverId, sessionName, subSessions, excludedEntryIds);
+  if (exact) {
+    return preferCoveringServerEntry(active, exact, excludedEntryIds);
+  }
+
+  let bestServer: SharedEntrySummary | null = null;
+  for (const entry of active) {
+    if (entry.target.kind !== 'server') continue;
+    if (!bestServer || shareRoleRank(entry.role) > shareRoleRank(bestServer.role)) {
+      bestServer = entry;
+    }
+  }
+  return bestServer;
+}
+
+export function hasWholeServerShareGrant(
+  entries: readonly SharedEntrySummary[],
+  serverId: string | null | undefined,
+  excludedEntryIds?: ReadonlySet<string>,
+): boolean {
+  const active = filterActiveSharedEntriesForServer(entries, serverId, excludedEntryIds);
+  return active.some((entry) => entry.target.kind === 'server');
+}
+
 /**
  * Resolve the highest-privilege active share entry for a specific sub-session
  * on a shared-in server (`participant > viewer`).

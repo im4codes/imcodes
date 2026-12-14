@@ -6702,5 +6702,29 @@
       "error_account_inactive": "当前账号未激活。",
       "error_generic": "扫码确认失败，请稍后重试。"
     }
+  },
+  "workspace": {
+    "title": "聚合工作台",
+    "add_to": "加入聚合工作台",
+    "remove_from": "移出聚合工作台",
+    "jump_to_server": "跳转到所属服务器",
+    "add_sessions": "添加会话",
+    "picker_title": "添加主会话到聚合工作台",
+    "picker_search": "搜索服务器或会话...",
+    "picker_empty": "没有匹配的主会话",
+    "picker_count": "已收录 {{count}} 个会话",
+    "empty_title": "聚合工作台暂无会话",
+    "empty_desc": "将不同服务器上的常用主会话加入这里，无需反复切换服务器即可跨机直达切换。",
+    "empty_bar_hint": "工作台暂无会话",
+    "server_offline": "服务器离线",
+    "server_missing": "服务器不可用",
+    "session_missing": "会话不存在或已停止",
+    "loading_sessions": "正在加载会话...",
+    "done": "完成",
+    "drag_reorder": "拖动排序",
+    "waiting_for_daemon": "等待守护进程响应...",
+    "connecting": "正在连接...",
+    "open_failed": "加载会话失败",
+    "retry": "重试"
   }
 }

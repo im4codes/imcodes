@@ -6702,5 +6702,29 @@
       "error_account_inactive": "Your account is not active.",
       "error_generic": "Failed to process QR request. Please try again."
     }
+  },
+  "workspace": {
+    "title": "Workspace",
+    "add_to": "Add to Workspace",
+    "remove_from": "Remove from Workspace",
+    "jump_to_server": "Go to owning server",
+    "add_sessions": "Add sessions",
+    "picker_title": "Add Sessions to Workspace",
+    "picker_search": "Search servers or sessions...",
+    "picker_empty": "No matching main sessions",
+    "picker_count": "{{count}} selected",
+    "empty_title": "Workspace is empty",
+    "empty_desc": "Pin frequent main sessions across your servers here to switch directly without switching servers.",
+    "empty_bar_hint": "No sessions in Workspace",
+    "server_offline": "Server offline",
+    "server_missing": "Server unavailable",
+    "session_missing": "Session not found",
+    "loading_sessions": "Loading sessions...",
+    "done": "Done",
+    "drag_reorder": "Drag to reorder",
+    "waiting_for_daemon": "Waiting for daemon...",
+    "connecting": "Connecting...",
+    "open_failed": "Failed to load session",
+    "retry": "Retry"
   }
 }

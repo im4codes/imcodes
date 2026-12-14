@@ -97,7 +97,26 @@ import { remoteVoiceProvider } from './remote-voice-provider.js';
 import { installRemoteVoiceAutoRefresh, resetRemoteVoiceClientForTesting } from './remote-voice-client.js';
 import { LoginPage, type NativeLoginSubmission } from './pages/LoginPage.js';
 import { isActiveTurnFinishedError } from './session-live-status.js';
-import { SessionTabs } from './components/SessionTabs.js';
+import { SessionTabs, type WorkspaceAggregateTabsProps } from './components/SessionTabs.js';
+import { WorkspaceIcon } from './components/SessionActionMenuIcon.js';
+import { WorkspaceSessionPickerModal } from './components/WorkspaceSessionPickerModal.js';
+import { WORKSPACE_AGGREGATE_PREF_KEY } from '@shared/workspace-aggregate.js';
+import {
+  DEFAULT_WORKSPACE_AGGREGATE_PREFERENCE,
+  decodeWorkspaceAggregateTabId,
+  hasWorkspaceAggregateItem,
+  normalizeWorkspaceAggregatePreference,
+  readWorkspaceAggregateViewActive,
+  removeWorkspaceAggregateItem,
+  reorderWorkspaceAggregateItems,
+  resolveWorkspaceAggregateTabs,
+  toggleWorkspaceAggregateItem,
+  workspaceAggregateItemKey,
+  writeWorkspaceAggregateViewActive,
+  type ResolvedWorkspaceAggregateTab,
+  type WorkspaceAggregateItemInput,
+  type WorkspaceAggregatePreference,
+} from './workspace-aggregate.js';
 // TransportChatView removed — transport sessions use unified ChatView via timelineEmitter
 import { StableSessionPane as SessionPane } from './components/StableSessionPane.js';
 import {
@@ -437,6 +456,7 @@ import {
   resolvePreferredSharedEntryPlan,
   resolveRestrictedSubSessionClick,
   resolveRevokedSharedEntryRecoveryPlan,
+  resolveSharedEntryForWorkspaceSession,
   shareRoleRank,
   shareTargetsEqual,
 } from './shared-server-tabs.js';
@@ -1713,6 +1733,47 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const sessionsRef = useRef<SessionInfo[]>([]);
   const sessionsServerIdRef = useRef<string | null>(null);
   const manualStoppedMainSessionsRef = useRef<Set<string>>(new Set());
+  const pendingAggregateTargetRef = useRef<{ serverId: string; sessionName: string } | null>(null);
+  const lastAggregateTargetRef = useRef<{ serverId: string; sessionName: string } | null>(null);
+  const workspaceOpenSeqRef = useRef(0);
+  const workspaceOpenInFlightRef = useRef<{
+    reqSeq: number;
+    serverId: string;
+    sessionName: string;
+    entryId: string;
+    targetKind: ShareTarget['kind'];
+    sharedGeneration?: number;
+  } | null>(null);
+  const workspaceAutoAttemptBlockedRef = useRef<Set<string>>(new Set());
+  type WorkspaceFailedTarget = {
+    serverId: string;
+    sessionName: string;
+    reason: 'denied' | 'error';
+  } | null;
+  const [workspaceFailedTarget, setWorkspaceFailedTargetState] = useState<WorkspaceFailedTarget>(null);
+  const workspaceFailedTargetRef = useRef<WorkspaceFailedTarget>(workspaceFailedTarget);
+  const setWorkspaceFailedTarget = useCallback((
+    next: WorkspaceFailedTarget | ((prev: WorkspaceFailedTarget) => WorkspaceFailedTarget),
+  ) => {
+    const resolved = typeof next === 'function' ? next(workspaceFailedTargetRef.current) : next;
+    workspaceFailedTargetRef.current = resolved;
+    setWorkspaceFailedTargetState(resolved);
+  }, []);
+  const openWorkspaceSharedTargetRef = useRef<(
+    entry: SharedEntrySummary,
+    serverId: string,
+    sessionName: string,
+    options?: { isFallbackRecovery?: boolean },
+  ) => void>(() => {});
+  const [aggregateViewActive, setAggregateViewActiveState] = useState<boolean>(() => {
+    const scope = auth?.userId ?? 'anonymous';
+    return readWorkspaceAggregateViewActive(scope);
+  });
+  const aggregateViewActiveRef = useRef(aggregateViewActive);
+  aggregateViewActiveRef.current = aggregateViewActive;
+  const [showWorkspacePicker, setShowWorkspacePicker] = useState(false);
+  const [workspaceCachedSessions, setWorkspaceCachedSessions] = useState<Map<string, SessionInfo[]>>(() => new Map());
+  const restoredAggregateScopeRef = useRef<string | null>(null);
   const clearAuthState = useCallback(async (
     reason?: string,
     options?: {
@@ -1836,6 +1897,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShowTaskMode(false);
     clearTaskModeOpenPersistence();
     clearGlobalTaskModeSessionState();
+    pendingAggregateTargetRef.current = null;
+    lastAggregateTargetRef.current = null;
+    workspaceOpenSeqRef.current += 1;
+    workspaceOpenInFlightRef.current = null;
+    workspaceAutoAttemptBlockedRef.current.clear();
+    setWorkspaceFailedTarget(null);
+    aggregateViewActiveRef.current = false;
+    setAggregateViewActiveState(false);
+    setShowWorkspacePicker(false);
+    setWorkspaceCachedSessions(new Map());
     if (preserveSharedRoute) {
       initialHashStateRef.current = sharedRoute;
       initialSharedTabRestoreRef.current = sharedRestoreMarker;
@@ -4411,6 +4482,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             observedSharedEntriesByIdRef.current.set(entry.id, entry);
           }
         }
+        sharedEntriesRef.current = mergedEntries;
         setSharedEntries(mergedEntries);
 
         // Build mapping of freshest known heartbeat per serverId from active grants
@@ -4646,8 +4718,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       // to the first navigable tab -- without being recorded as the user's
       // choice, so the memory of what they really had open is kept.
       if (isCurrentPreAuthoritativeRest() && navigableMapped.length > 0) {
+        const pendingAgg = pendingAggregateTargetRef.current;
         const pendingCandidate = pendingDashboardTabCandidateRef.current;
-        if (pendingCandidate && pendingCandidate.serverId === targetServerId) {
+        if (pendingAgg && pendingAgg.serverId === targetServerId) {
+          if (navigableMapped.some((session) => session.name === pendingAgg.sessionName)) {
+            pendingAggregateTargetRef.current = null;
+            if (activeSessionRef.current !== pendingAgg.sessionName) {
+              selectMainSessionTabNavRef.current(pendingAgg.sessionName);
+            }
+          }
+          // Otherwise keep pendingAgg until authoritative WS session_list settles.
+        } else if (pendingCandidate && pendingCandidate.serverId === targetServerId) {
           if (!pendingCandidate.incognito && restConfirmedNormalNames.includes(pendingCandidate.sessionName)) {
             pendingDashboardTabCandidateRef.current = null;
             selectMainSessionTabNavRef.current(pendingCandidate.sessionName);
@@ -5452,6 +5533,73 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     () => new Set(normalizePinnedServers(unifiedServers, effectivePinned)),
     [unifiedServers, effectivePinned],
   );
+
+  // Workspace Aggregate View — synced across devices per user account.
+  const [workspaceAggregateRawPref, setWorkspaceAggregateRawPref, workspaceAggregateHydrated] = useSyncedPreference<WorkspaceAggregatePreference>(
+    WORKSPACE_AGGREGATE_PREF_KEY,
+    DEFAULT_WORKSPACE_AGGREGATE_PREFERENCE,
+    0,
+    serverPreferenceScope,
+  );
+  const workspaceAggregatePref = useMemo(
+    () => normalizeWorkspaceAggregatePreference(workspaceAggregateRawPref),
+    [workspaceAggregateRawPref],
+  );
+  const workspaceAggregateItems = workspaceAggregatePref.items;
+  const workspaceAggregateItemsRef = useRef(workspaceAggregateItems);
+  workspaceAggregateItemsRef.current = workspaceAggregateItems;
+  const setAggregateViewActive = useCallback((next: boolean) => {
+    if (!next) {
+      workspaceOpenSeqRef.current += 1;
+      workspaceOpenInFlightRef.current = null;
+      workspaceAutoAttemptBlockedRef.current.clear();
+      setWorkspaceFailedTarget(null);
+    }
+    aggregateViewActiveRef.current = next;
+    setAggregateViewActiveState(next);
+    writeWorkspaceAggregateViewActive(serverPreferenceScope, next);
+  }, [serverPreferenceScope]);
+
+  const prevAggregateScopeRef = useRef(serverPreferenceScope);
+  useEffect(() => {
+    if (prevAggregateScopeRef.current === serverPreferenceScope) return;
+    prevAggregateScopeRef.current = serverPreferenceScope;
+    restoredAggregateScopeRef.current = null;
+    pendingAggregateTargetRef.current = null;
+    lastAggregateTargetRef.current = null;
+    workspaceOpenSeqRef.current += 1;
+    workspaceOpenInFlightRef.current = null;
+    workspaceAutoAttemptBlockedRef.current.clear();
+    setWorkspaceFailedTarget(null);
+    setShowWorkspacePicker(false);
+    setWorkspaceCachedSessions(new Map());
+    const nextActive = Boolean(auth?.userId)
+      && readWorkspaceAggregateViewActive(serverPreferenceScope)
+      && workspaceAggregateItems.length > 0;
+    aggregateViewActiveRef.current = nextActive;
+    setAggregateViewActiveState(nextActive);
+  }, [auth?.userId, serverPreferenceScope, workspaceAggregateItems.length]);
+
+  const handleToggleWorkspaceAggregate = useCallback((input: WorkspaceAggregateItemInput) => {
+    setWorkspaceAggregateRawPref((prev) => {
+      const normalized = normalizeWorkspaceAggregatePreference(prev);
+      const result = toggleWorkspaceAggregateItem(normalized.items, input);
+      return { version: 1, items: result.items };
+    });
+  }, [setWorkspaceAggregateRawPref]);
+
+  const handleReorderWorkspaceAggregate = useCallback((fromTabId: string, toTabId: string, insertAfter: boolean) => {
+    const fromKey = decodeWorkspaceAggregateTabId(fromTabId);
+    const toKey = decodeWorkspaceAggregateTabId(toTabId);
+    if (!fromKey || !toKey) return;
+    setWorkspaceAggregateRawPref((prev) => {
+      const normalized = normalizeWorkspaceAggregatePreference(prev);
+      return {
+        version: 1,
+        items: reorderWorkspaceAggregateItems(normalized.items, fromKey, toKey, insertAfter),
+      };
+    });
+  }, [setWorkspaceAggregateRawPref]);
   useEffect(() => {
     if (!auth) return;
     watchProjectionStore.setServers(orderedServers.map((server) => ({
@@ -6841,6 +6989,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       fallbackEntry?: SharedEntrySummary | null;
       attemptedEntryIds?: ReadonlySet<string>;
       source?: 'ui' | 'external' | 'startup';
+      preserveAggregateView?: boolean;
+      workspaceReqSeq?: number;
     },
   ) => Promise<SharedOpenResultStatus>) | null>(null);
   const switchToOwnedServerInAppRef = useRef<((serverId: string, serverName?: string | null) => void) | null>(null);
@@ -7655,26 +7805,36 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (activePending && (!activePending.serverId || activePending.serverId === serverId)) {
       return null;
     }
-    if (explicitSelectionServerRef.current === serverId || navigableNames.length === 0) return null;
+    const workspaceAllowedNames = aggregateViewActiveRef.current
+      ? new Set(
+          workspaceAggregateItemsRef.current
+            .filter((item) => item.serverId === serverId)
+            .map((item) => item.sessionName),
+        )
+      : null;
+    const scopedNavigableNames = workspaceAllowedNames
+      ? navigableNames.filter((name) => workspaceAllowedNames.has(name))
+      : navigableNames;
+    if (explicitSelectionServerRef.current === serverId || scopedNavigableNames.length === 0) return null;
     const incogPreferred = incognitoActiveSessionByServerRef.current.get(serverId);
-    const incogHit = incogPreferred && navigableNames.includes(incogPreferred) ? incogPreferred : null;
+    const incogHit = incogPreferred && scopedNavigableNames.includes(incogPreferred) ? incogPreferred : null;
     const remembered = readServerSession(serverId);
     const explicitHashSession = initialHashStateRef.current.serverId === serverId
       ? initialHashStateRef.current.sessionName
       : null;
-    const matchedExplicitHash = Boolean(explicitHashSession && navigableNames.includes(explicitHashSession));
-    const matchedRemembered = Boolean(remembered && navigableNames.includes(remembered));
+    const matchedExplicitHash = Boolean(explicitHashSession && scopedNavigableNames.includes(explicitHashSession));
+    const matchedRemembered = Boolean(remembered && scopedNavigableNames.includes(remembered));
     const usedFallback = !incogHit && !(explicitHashSession ? matchedExplicitHash : matchedRemembered);
     const tabPreference = { tabOrder: tabOrderRef.current, pinnedTabs: pinnedTabsRef.current };
     const preferred = incogHit
       ?? resolveServerSessionSnapshot(
         serverId,
         explicitHashSession ?? remembered,
-        navigableNames.map((sessionName) => ({ serverId, sessionName })),
+        scopedNavigableNames.map((sessionName) => ({ serverId, sessionName })),
         remembered,
         tabPreference,
       )
-      ?? pickPreferredTabOrderSessionName(navigableNames, tabPreference.tabOrder, tabPreference.pinnedTabs)!;
+      ?? pickPreferredTabOrderSessionName(scopedNavigableNames, tabPreference.tabOrder, tabPreference.pinnedTabs)!;
     const alreadyShowingSameFallback = usedFallback
       && fallbackRestoredSessionRef.current?.serverId === serverId
       && fallbackRestoredSessionRef.current.sessionName === preferred
@@ -7731,13 +7891,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       isOwnedServer: ownedServerIdsRef.current.has(serverId),
       activeTarget: selectedShareTargetRef.current,
     })) {
-      const targetEntry = findSharedEntryForServerTab(
-        sharedEntriesRef.current,
-        serverId,
-        name,
-        mergedSubSessionsRef.current,
-        deniedSharedEntryIdsRef.current,
-      );
+      const targetEntry = aggregateViewActiveRef.current
+        ? resolveSharedEntryForWorkspaceSession(
+            sharedEntriesRef.current,
+            serverId,
+            name,
+            mergedSubSessionsRef.current,
+            deniedSharedEntryIdsRef.current,
+          )
+        : findSharedEntryForServerTab(
+            sharedEntriesRef.current,
+            serverId,
+            name,
+            mergedSubSessionsRef.current,
+            deniedSharedEntryIdsRef.current,
+          );
       const currentTarget = selectedShareTargetRef.current;
       const alreadyOpenMain = Boolean(
         targetEntry
@@ -7754,7 +7922,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         && selectedSharedEntryIdRef.current === targetEntry.id,
       );
       if (targetEntry && !alreadyOpenMain && !alreadyOpenSubParent) {
-        void handleOpenSharedEntryLatestRef.current?.(targetEntry, { preferredSessionName: name });
+        if (aggregateViewActiveRef.current) {
+          openWorkspaceSharedTargetRef.current(targetEntry, serverId, name);
+        } else {
+          void handleOpenSharedEntryLatestRef.current?.(targetEntry, {
+            preferredSessionName: name,
+            preserveAggregateView: false,
+          });
+        }
         dismissIdleAlerts([name]);
         return;
       }
@@ -7833,9 +8008,45 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // This covers server switching, refresh/back-forward, and permission or
     // role changes that remove a previously navigable tab.
     if (!activeSession || !sessionsLoaded) return;
-    if (navigableMainSessions.some((session) => session.name === activeSession)) return;
+    const currentServerId = selectedServerIdRef.current;
+    if (
+      pendingAggregateTargetRef.current?.serverId === currentServerId
+      && pendingAggregateTargetRef.current?.sessionName === activeSession
+      && authoritativeMainCatalogRef.current?.complete !== true
+    ) {
+      return;
+    }
+    if (navigableMainSessions.some((session) => session.name === activeSession)) {
+      if (
+        aggregateViewActiveRef.current
+        && currentServerId
+        && !hasWorkspaceAggregateItem(workspaceAggregateItemsRef.current, currentServerId, activeSession)
+      ) {
+        setActiveSession(null, { remember: false });
+      }
+      return;
+    }
     const hiddenActive = sessions.find((session) => session.name === activeSession);
-    if (hiddenActive && isNavigableMainSession(hiddenActive)) return;
+    if (hiddenActive && isNavigableMainSession(hiddenActive)) {
+      if (
+        aggregateViewActiveRef.current
+        && currentServerId
+        && !hasWorkspaceAggregateItem(workspaceAggregateItemsRef.current, currentServerId, activeSession)
+      ) {
+        setActiveSession(null, { remember: false });
+      }
+      return;
+    }
+    if (aggregateViewActiveRef.current) {
+      // Never auto-select an unlisted fallback session in Workspace mode.
+      // Preserve activeSession only when it is an explicit listed Workspace item
+      // so the main area renders the degraded missing-session state cleanly.
+      if (currentServerId && hasWorkspaceAggregateItem(workspaceAggregateItemsRef.current, currentServerId, activeSession)) {
+        return;
+      }
+      setActiveSession(null, { remember: false });
+      return;
+    }
     const replacement = (hiddenActive
       ? navigableMainSessions.find((session) => session.project === hiddenActive.project)
       : undefined)
@@ -7859,7 +8070,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [activeSession, isIncognitoMainSessionName, navigableMainSessions, sessions, sessionsLoaded, setActiveSession]);
 
   useEffect(() => {
-    if (!auth || selectedServerId || !serversLoaded || servers.length === 0 || manualDashboard) return;
+    if (!auth || selectedServerId || !serversLoaded || servers.length === 0 || manualDashboard || aggregateViewActive) return;
     const runId = ++autoEntryRunRef.current;
     let cancelled = false;
     setAutoEnteringRecent(true);
@@ -8796,8 +9007,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       recoveryEpoch?: number;
       attemptedEntryIds?: ReadonlySet<string>;
       source?: 'ui' | 'external' | 'startup';
+      preserveAggregateView?: boolean;
+      workspaceReqSeq?: number;
     },
   ): Promise<SharedOpenResultStatus> => {
+    if (options?.workspaceReqSeq !== undefined && workspaceOpenSeqRef.current !== options.workspaceReqSeq) {
+      return 'superseded';
+    }
+    if (!options?.preserveAggregateView && (options?.source ?? (options?.restoreFromHash ? 'startup' : 'ui')) !== 'startup') {
+      pendingAggregateTargetRef.current = null;
+      setAggregateViewActive(false);
+    }
     ownedSwitchIntentGenRef.current += 1;
     ownedSwitchInFlightRef.current = null;
     const source = options?.source ?? (options?.restoreFromHash ? 'startup' : 'ui');
@@ -8856,6 +9076,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       openSubSessionLayout,
       source,
     };
+    if (
+      options?.workspaceReqSeq !== undefined
+      && workspaceOpenInFlightRef.current
+      && workspaceOpenInFlightRef.current.reqSeq === options.workspaceReqSeq
+      && workspaceOpenInFlightRef.current.serverId === entry.serverId
+      && workspaceOpenInFlightRef.current.sessionName === preferredSession
+    ) {
+      workspaceOpenInFlightRef.current = {
+        ...workspaceOpenInFlightRef.current,
+        entryId: entry.id,
+        targetKind: entry.target.kind,
+        sharedGeneration: openGeneration,
+      };
+    }
     const returnServer = options?.restoreFromHash
       ? null
       : selectedShareTarget
@@ -9038,18 +9272,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       )?.name ?? null;
       const activeFromTarget = matchedPreferred
         ? preferredSessionName!
-        : openedTarget.kind === 'main'
-        ? openedTarget.sessionName
-        : openedTarget.kind === 'subsession'
-          ? (() => {
-              const parentName = opened.subSessions.find((sub) => sub.subSessionId === openedTarget.subSessionId)?.parentSessionName ?? null;
-              return parentName && mappedSessions.some((session) => session.name === parentName && isNavigableMainSession(session))
-                ? parentName
+        : openedTarget.kind === 'server' && options?.preserveAggregateView && preferredSessionName
+          ? preferredSessionName
+          : openedTarget.kind === 'main'
+            ? openedTarget.sessionName
+            : openedTarget.kind === 'subsession'
+              ? (() => {
+                  const parentName = opened.subSessions.find((sub) => sub.subSessionId === openedTarget.subSessionId)?.parentSessionName ?? null;
+                  return parentName && mappedSessions.some((session) => session.name === parentName && isNavigableMainSession(session))
+                    ? parentName
+                    : orderedFallbackSharedSession;
+                })()
+              : matchedRemembered
+                ? rememberedSharedSession!
                 : orderedFallbackSharedSession;
-            })()
-          : matchedRemembered
-            ? rememberedSharedSession!
-            : orderedFallbackSharedSession;
       safeCriticalLocalStorageSetItem('rcc_server', opened.server.id, { preferredServerId: opened.server.id });
       safeCriticalLocalStorageSetItem('rcc_server_name', opened.server.name, { preferredServerId: opened.server.id });
       if (activeFromTarget) {
@@ -9165,15 +9401,26 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       );
       if (shouldSwitchOffEntry) {
         const recoveryExcluded = new Set<string>([...nextDenied, ...nextAttempted]);
-        const nextCandidate = hasFallbackBeforeServer
-          ? fallbackBeforeServer!
-          : resolvePreferredSharedEntryForServer(
-              sharedEntriesRef.current,
-              entry.serverId,
-              null,
-              null,
-              recoveryExcluded,
-            );
+        const targetWorkspaceSession = options?.preferredSessionName ?? preferredSession;
+        const nextCandidate = options?.preserveAggregateView
+          ? (targetWorkspaceSession
+              ? resolveSharedEntryForWorkspaceSession(
+                  sharedEntriesRef.current,
+                  entry.serverId,
+                  targetWorkspaceSession,
+                  entry.serverId === selectedServerIdRef.current ? mergedSubSessionsRef.current : undefined,
+                  recoveryExcluded,
+                )
+              : null)
+          : (hasFallbackBeforeServer
+              ? fallbackBeforeServer!
+              : resolvePreferredSharedEntryForServer(
+                  sharedEntriesRef.current,
+                  entry.serverId,
+                  null,
+                  null,
+                  recoveryExcluded,
+                ));
         if (nextCandidate) {
           if (openGeneration === sharedOpenGenerationRef.current) {
             sharedOpenIntentRef.current = null;
@@ -9188,9 +9435,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             fallbackEntry: null,
             attemptedEntryIds: nextAttempted,
             source: options?.source,
+            preserveAggregateView: options?.preserveAggregateView,
+            workspaceReqSeq: options?.workspaceReqSeq,
           });
         }
-        if (selectedServerIdRef.current === entry.serverId) {
+        if (!options?.preserveAggregateView && selectedServerIdRef.current === entry.serverId) {
           exitRevokedSharedServer();
         }
       }
@@ -9225,6 +9474,33 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (!sharedEntriesLoaded || !selectedShareTarget || !selectedSharedEntryId) return;
     if (!activeSharedEntryConfirmedRevoked) return;
     const recoveryExcluded = new Set<string>([...deniedSharedEntryIds, selectedSharedEntryId]);
+    if (aggregateViewActiveRef.current) {
+      const currentAggSession = activeSessionRef.current;
+      const matchingEntry = currentAggSession
+        ? resolveSharedEntryForWorkspaceSession(
+            sharedEntries,
+            selectedServerId,
+            currentAggSession,
+            mergedSubSessionsRef.current,
+            recoveryExcluded,
+          )
+        : null;
+      if (matchingEntry && currentAggSession) {
+        openWorkspaceSharedTargetRef.current(matchingEntry, selectedServerId, currentAggSession, { isFallbackRecovery: true });
+      } else {
+        if (
+          pendingAggregateTargetRef.current?.serverId === selectedServerId
+          && pendingAggregateTargetRef.current?.sessionName === currentAggSession
+        ) {
+          pendingAggregateTargetRef.current = null;
+        }
+        if (currentAggSession && hasWorkspaceAggregateItem(workspaceAggregateItemsRef.current, selectedServerId, currentAggSession)) {
+          workspaceAutoAttemptBlockedRef.current.add(workspaceAggregateItemKey(selectedServerId, currentAggSession));
+          setWorkspaceFailedTarget({ serverId: selectedServerId, sessionName: currentAggSession, reason: 'denied' });
+        }
+      }
+      return;
+    }
     const plan = resolveRevokedSharedEntryRecoveryPlan({
       entries: sharedEntries,
       serverId: selectedServerId,
@@ -11243,8 +11519,33 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         // navigate back to the owning brain session instead of surfacing W1/W2
         // as independent windows.
         const isUnconfirmedFallback = isUnconfirmedFallbackActive(selectedServerId);
+        const pendingAgg = pendingAggregateTargetRef.current;
         const pendingCandidate = pendingDashboardTabCandidateRef.current;
-        if (pendingCandidate && pendingCandidate.serverId === selectedServerId) {
+        if (pendingAgg && pendingAgg.serverId === selectedServerId) {
+          pendingAggregateTargetRef.current = null;
+          if (postMergeNavigable.some((s) => s.name === pendingAgg.sessionName)) {
+            if (activeSessionRef.current !== pendingAgg.sessionName) {
+              selectMainSessionTabNavRef.current(pendingAgg.sessionName);
+            }
+          } else if (
+            aggregateViewActiveRef.current
+            && hasWorkspaceAggregateItem(workspaceAggregateItemsRef.current, selectedServerId, pendingAgg.sessionName)
+          ) {
+            if (activeSessionRef.current !== pendingAgg.sessionName) {
+              setActiveSession(pendingAgg.sessionName, { remember: false });
+            }
+          } else {
+            const disappearedActive = Boolean(
+              activeSessionRef.current && !postMergeNavigable.some((s) => s.name === activeSessionRef.current),
+            );
+            if (disappearedActive) {
+              setActiveSession(null, { remember: false });
+              if (explicitSelectionServerRef.current === selectedServerId) {
+                explicitSelectionServerRef.current = null;
+              }
+            }
+          }
+        } else if (pendingCandidate && pendingCandidate.serverId === selectedServerId) {
           pendingDashboardTabCandidateRef.current = null;
           if (postMergeNavigable.some((s) => s.name === pendingCandidate.sessionName)) {
             if (activeSessionRef.current !== pendingCandidate.sessionName) {
@@ -11272,24 +11573,30 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             }
           }
         } else if (activeSessionRef.current && !postMergeNavigable.some((s) => s.name === activeSessionRef.current)) {
-          const hiddenActive = newSessions.find((s) => s.name === activeSessionRef.current);
-          const replacement = hiddenActive
-            ? postMergeNavigable.find((s) => s.project === hiddenActive.project)
-            : null;
-          const restoredForFallback = isUnconfirmedFallback
-            && !selectedShareTarget
-            && !sharedHashRestorePending
-            ? restoreLastTabRef.current(selectedServerId, navigableNewSessions.map((s) => s.name))
-            : null;
-          if (!restoredForFallback) {
-            const nextName = replacement?.name ?? null;
-            setActiveSession(nextName, { remember: false });
-            if (nextName && !isIncognitoMainSessionName(selectedServerId, nextName)) {
-              const remembered = selectedShareTarget?.kind === 'server'
-                ? readSharedServerSession(selectedServerId)
-                : (!selectedShareTarget ? readServerSession(selectedServerId) : null);
-              if (remembered && remembered !== nextName) {
-                fallbackRestoredSessionRef.current = { serverId: selectedServerId, sessionName: nextName };
+          if (aggregateViewActiveRef.current) {
+            if (!hasWorkspaceAggregateItem(workspaceAggregateItemsRef.current, selectedServerId, activeSessionRef.current)) {
+              setActiveSession(null, { remember: false });
+            }
+          } else {
+            const hiddenActive = newSessions.find((s) => s.name === activeSessionRef.current);
+            const replacement = hiddenActive
+              ? postMergeNavigable.find((s) => s.project === hiddenActive.project)
+              : null;
+            const restoredForFallback = isUnconfirmedFallback
+              && !selectedShareTarget
+              && !sharedHashRestorePending
+              ? restoreLastTabRef.current(selectedServerId, navigableNewSessions.map((s) => s.name))
+              : null;
+            if (!restoredForFallback) {
+              const nextName = replacement?.name ?? null;
+              setActiveSession(nextName, { remember: false });
+              if (nextName && !isIncognitoMainSessionName(selectedServerId, nextName)) {
+                const remembered = selectedShareTarget?.kind === 'server'
+                  ? readSharedServerSession(selectedServerId)
+                  : (!selectedShareTarget ? readServerSession(selectedServerId) : null);
+                if (remembered && remembered !== nextName) {
+                  fallbackRestoredSessionRef.current = { serverId: selectedServerId, sessionName: nextName };
+                }
               }
             }
           }
@@ -13081,6 +13388,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShowTaskMode(false);
     clearTaskModeOpenPersistence();
     clearGlobalTaskModeSessionState();
+    pendingAggregateTargetRef.current = null;
+    lastAggregateTargetRef.current = null;
+    workspaceOpenSeqRef.current += 1;
+    workspaceOpenInFlightRef.current = null;
+    workspaceAutoAttemptBlockedRef.current.clear();
+    setWorkspaceFailedTarget(null);
+    aggregateViewActiveRef.current = false;
+    setAggregateViewActiveState(false);
+    setShowWorkspacePicker(false);
+    setWorkspaceCachedSessions(new Map());
     setGlobalTaskSnapshot({
       allTasks: [],
       activeTasks: [],
@@ -13586,7 +13903,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       .filter(isNavigableMainSession)
       .map((session) => session.name);
     const explicitTarget = options?.targetSessionName;
-    if (explicitTarget && (navigableSwitchNames.length === 0 || navigableSwitchNames.includes(explicitTarget))) {
+    const isPendingAggTarget = Boolean(
+      explicitTarget
+      && pendingAggregateTargetRef.current?.serverId === serverId
+      && pendingAggregateTargetRef.current?.sessionName === explicitTarget,
+    );
+    if (explicitTarget && (navigableSwitchNames.length === 0 || navigableSwitchNames.includes(explicitTarget) || isPendingAggTarget)) {
       explicitSelectionServerRef.current = serverId;
       const isIncogExplicit = isIncognitoMainSessionName(serverId, explicitTarget);
       initialHashStateRef.current = {
@@ -13622,8 +13944,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const handleSelectServer = useCallback(async (
     serverId: string,
     serverName?: string,
-    options?: { targetSessionName?: string; preserveDashboardTabCandidate?: boolean },
+    options?: { targetSessionName?: string; preserveDashboardTabCandidate?: boolean; preserveAggregateView?: boolean },
   ) => {
+    if (!options?.preserveAggregateView) {
+      pendingAggregateTargetRef.current = null;
+      setAggregateViewActive(false);
+    }
     if (!options?.preserveDashboardTabCandidate) {
       pendingDashboardTabCandidateRef.current = null;
     }
@@ -13659,14 +13985,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (pendingServerSwitchScrollRef.current === serverId) {
         pendingServerSwitchScrollRef.current = null;
       }
+      if (options?.targetSessionName && options.targetSessionName !== activeSessionRef.current) {
+        setActiveSession(options.targetSessionName, { remember: !options?.preserveAggregateView });
+      }
       if (hadPendingSharedNavigation) {
-        writeSafeHashState(serverId, activeSessionRef.current ?? null, null);
+        writeSafeHashState(serverId, options?.targetSessionName ?? activeSessionRef.current ?? null, null);
       }
       return;
     }
 
     switchToOwnedServerInApp(serverId, serverName, options);
-  }, [manualDashboard, selectedShareTarget, selectedSharedEntryId, switchToOwnedServerInApp, writeSafeHashState]);
+  }, [manualDashboard, selectedShareTarget, selectedSharedEntryId, setActiveSession, switchToOwnedServerInApp, writeSafeHashState]);
   handleSelectServerRef.current = handleSelectServer;
 
   const handleSelectServerForShare = useCallback((
@@ -15232,6 +15561,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [getDesktopMaximizeBounds, isMobile]);
 
   const handleBackToDashboard = useCallback(() => {
+    pendingAggregateTargetRef.current = null;
+    setAggregateViewActive(false);
     ownedSwitchIntentGenRef.current += 1;
     ownedSwitchInFlightRef.current = null;
     sharedOpenAbortRef.current?.abort();
@@ -16226,6 +16557,612 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const viewModeNavRef = useRef(viewMode);
   viewModeNavRef.current = viewMode;
 
+  const resolvedAggregateTabs = useMemo(
+    () => resolveWorkspaceAggregateTabs({
+      items: workspaceAggregateItems,
+      servers: unifiedServers,
+      serversLoaded,
+      brains: globalTaskSnapshot.brains,
+      activeServerId: selectedServerId,
+      activeServerSessions: visibleMainSessions,
+      activeServerSessionsLoaded: sessionsLoaded,
+      cachedServerSessions: workspaceCachedSessions,
+      sharedEntries,
+      sharedEntriesLoaded,
+      deniedSharedEntryIds,
+      subSessions: mergedSubSessions,
+    }),
+    [
+      workspaceAggregateItems,
+      unifiedServers,
+      serversLoaded,
+      globalTaskSnapshot.brains,
+      selectedServerId,
+      visibleMainSessions,
+      sessionsLoaded,
+      workspaceCachedSessions,
+      sharedEntries,
+      sharedEntriesLoaded,
+      deniedSharedEntryIds,
+      mergedSubSessions,
+    ],
+  );
+  const resolvedAggregateTabsRef = useRef(resolvedAggregateTabs);
+  resolvedAggregateTabsRef.current = resolvedAggregateTabs;
+
+  const isWorkspaceSharedServer = useCallback((serverId: string): boolean => {
+    const serverItem = unifiedServersNavRef.current.find((s) => s.id === serverId);
+    return Boolean(
+      serverItem?.isSharedIn
+      || (!ownedServerIdsRef.current.has(serverId) && !companionServerIdsRef.current.has(serverId)),
+    );
+  }, []);
+
+  const invalidateWorkspacePendingForTarget = useCallback((serverId: string, sessionName: string) => {
+    workspaceAutoAttemptBlockedRef.current.delete(workspaceAggregateItemKey(serverId, sessionName));
+    const inFlight = workspaceOpenInFlightRef.current;
+    if (inFlight && inFlight.serverId === serverId && inFlight.sessionName === sessionName) {
+      workspaceOpenSeqRef.current += 1;
+      workspaceOpenInFlightRef.current = null;
+      const currentSharedIntent = sharedOpenIntentRef.current;
+      if (
+        currentSharedIntent
+        && currentSharedIntent.entryId === inFlight.entryId
+        && currentSharedIntent.serverId === serverId
+        && currentSharedIntent.preferredSessionName === sessionName
+        && (inFlight.sharedGeneration === undefined || currentSharedIntent.generation === inFlight.sharedGeneration)
+      ) {
+        // Cancel only the matching underlying in-flight shared open (preserving any
+        // already-active route/workspace state) so immediately re-adding this target
+        // initiates a fresh real request instead of hitting 'duplicate'.
+        sharedOpenAbortRef.current?.abort();
+        sharedOpenAbortRef.current = null;
+        sharedOpenGenerationRef.current += 1;
+        sharedOpenIntentRef.current = null;
+        setOpeningSharedEntryId(null);
+      }
+    }
+    if (
+      pendingAggregateTargetRef.current?.serverId === serverId
+      && pendingAggregateTargetRef.current?.sessionName === sessionName
+    ) {
+      pendingAggregateTargetRef.current = null;
+    }
+    setWorkspaceFailedTarget((prev) => (
+      prev && prev.serverId === serverId && prev.sessionName === sessionName ? null : prev
+    ));
+  }, []);
+
+  const openWorkspaceSharedTarget = useCallback((
+    entry: SharedEntrySummary,
+    serverId: string,
+    sessionName: string,
+    options?: { isFallbackRecovery?: boolean },
+  ) => {
+    const inFlight = workspaceOpenInFlightRef.current;
+    if (
+      inFlight
+      && inFlight.serverId === serverId
+      && inFlight.sessionName === sessionName
+      && inFlight.entryId === entry.id
+      && inFlight.targetKind === entry.target.kind
+      && sharedOpenIntentRef.current?.entryId === entry.id
+      && sharedOpenIntentRef.current?.preferredSessionName === sessionName
+      && (inFlight.sharedGeneration === undefined || sharedOpenIntentRef.current.generation === inFlight.sharedGeneration)
+    ) {
+      // Reuse the live in-flight request for the exact same (serverId, sessionName, entry)
+      // so repeated clicks preserve the real request's settlement instead of returning 'duplicate'.
+      pendingAggregateTargetRef.current = { serverId, sessionName };
+      setWorkspaceFailedTarget(null);
+      return;
+    }
+    const reqSeq = ++workspaceOpenSeqRef.current;
+    workspaceOpenInFlightRef.current = {
+      reqSeq,
+      serverId,
+      sessionName,
+      entryId: entry.id,
+      targetKind: entry.target.kind,
+    };
+    pendingAggregateTargetRef.current = { serverId, sessionName };
+    setWorkspaceFailedTarget(null);
+    const opener = handleOpenSharedEntryLatestRef.current;
+    if (!opener) {
+      if (workspaceOpenInFlightRef.current?.reqSeq === reqSeq) {
+        workspaceOpenInFlightRef.current = null;
+      }
+      if (
+        pendingAggregateTargetRef.current?.serverId === serverId
+        && pendingAggregateTargetRef.current?.sessionName === sessionName
+      ) {
+        pendingAggregateTargetRef.current = null;
+      }
+      workspaceAutoAttemptBlockedRef.current.add(workspaceAggregateItemKey(serverId, sessionName));
+      setWorkspaceFailedTarget({ serverId, sessionName, reason: 'error' });
+      return;
+    }
+    void opener(entry, {
+      preferredSessionName: sessionName,
+      preserveAggregateView: true,
+      workspaceReqSeq: reqSeq,
+      ...(options?.isFallbackRecovery ? { isFallbackRecovery: true } : {}),
+    }).then((status) => {
+      if (workspaceOpenSeqRef.current !== reqSeq || status === 'duplicate') {
+        if (workspaceOpenInFlightRef.current?.reqSeq === reqSeq) {
+          workspaceOpenInFlightRef.current = null;
+        }
+        return;
+      }
+      if (
+        pendingAggregateTargetRef.current?.serverId === serverId
+        && pendingAggregateTargetRef.current?.sessionName === sessionName
+      ) {
+        pendingAggregateTargetRef.current = null;
+      }
+      if (status === 'opened') {
+        setWorkspaceFailedTarget(null);
+        if (workspaceOpenInFlightRef.current?.reqSeq === reqSeq) {
+          workspaceOpenInFlightRef.current = null;
+        }
+        return;
+      }
+      if (status === 'denied') {
+        workspaceAutoAttemptBlockedRef.current.add(workspaceAggregateItemKey(serverId, sessionName));
+        if (aggregateViewActiveRef.current) {
+          const stillHasCoveringGrant = Boolean(
+            resolveSharedEntryForWorkspaceSession(
+              sharedEntriesRef.current,
+              serverId,
+              sessionName,
+              serverId === selectedServerIdRef.current ? mergedSubSessionsRef.current : undefined,
+              deniedSharedEntryIdsRef.current,
+            ),
+          );
+          setWorkspaceFailedTarget({
+            serverId,
+            sessionName,
+            reason: stillHasCoveringGrant ? 'error' : 'denied',
+          });
+        }
+      }
+      if (workspaceOpenInFlightRef.current?.reqSeq === reqSeq) {
+        workspaceOpenInFlightRef.current = null;
+      }
+    }).catch(() => {
+      if (workspaceOpenSeqRef.current !== reqSeq) {
+        if (workspaceOpenInFlightRef.current?.reqSeq === reqSeq) {
+          workspaceOpenInFlightRef.current = null;
+        }
+        return;
+      }
+      if (
+        pendingAggregateTargetRef.current?.serverId === serverId
+        && pendingAggregateTargetRef.current?.sessionName === sessionName
+      ) {
+        pendingAggregateTargetRef.current = null;
+      }
+      workspaceAutoAttemptBlockedRef.current.add(workspaceAggregateItemKey(serverId, sessionName));
+      if (aggregateViewActiveRef.current) {
+        setWorkspaceFailedTarget({ serverId, sessionName, reason: 'error' });
+      }
+      if (workspaceOpenInFlightRef.current?.reqSeq === reqSeq) {
+        workspaceOpenInFlightRef.current = null;
+      }
+    });
+  }, []);
+  openWorkspaceSharedTargetRef.current = openWorkspaceSharedTarget;
+
+  const selectAggregateTab = useCallback((tab: ResolvedWorkspaceAggregateTab) => {
+    if (tab.serverMissing) {
+      showErrorToast(trans('workspace.server_missing'));
+      return;
+    }
+    const targetKey = workspaceAggregateItemKey(tab.serverId, tab.sessionName);
+    workspaceAutoAttemptBlockedRef.current.delete(targetKey);
+    const isSharedServer = tab.isSharedIn || isWorkspaceSharedServer(tab.serverId);
+    const resolvedSharedEntry = isSharedServer
+      ? resolveSharedEntryForWorkspaceSession(
+          sharedEntriesRef.current,
+          tab.serverId,
+          tab.sessionName,
+          mergedSubSessionsRef.current,
+          deniedSharedEntryIdsRef.current,
+        )
+      : null;
+    if (isSharedServer && !resolvedSharedEntry) {
+      workspaceOpenSeqRef.current += 1;
+      workspaceOpenInFlightRef.current = null;
+      pendingAggregateTargetRef.current = null;
+      lastAggregateTargetRef.current = { serverId: tab.serverId, sessionName: tab.sessionName };
+      setShowTaskMode(false);
+      setManualDashboard(false);
+      setAggregateViewActive(true);
+      workspaceAutoAttemptBlockedRef.current.add(targetKey);
+      setWorkspaceFailedTarget({ serverId: tab.serverId, sessionName: tab.sessionName, reason: 'denied' });
+      showErrorToast(trans('workspace.session_missing'));
+      return;
+    }
+    lastAggregateTargetRef.current = { serverId: tab.serverId, sessionName: tab.sessionName };
+    setShowTaskMode(false);
+    setManualDashboard(false);
+    setAggregateViewActive(true);
+    setWorkspaceFailedTarget(null);
+    if (isSharedServer && resolvedSharedEntry) {
+      if (
+        tab.serverId === selectedServerIdRef.current
+        && selectedShareTargetRef.current
+        && selectedSharedEntryIdRef.current === resolvedSharedEntry.id
+      ) {
+        workspaceOpenSeqRef.current += 1;
+        workspaceOpenInFlightRef.current = null;
+        pendingAggregateTargetRef.current = null;
+        if (sessionsRef.current.some((s) => s.name === tab.sessionName)) {
+          selectMainSessionTabNavRef.current(tab.sessionName);
+        } else {
+          setActiveSession(tab.sessionName, { remember: false });
+        }
+        return;
+      }
+      openWorkspaceSharedTarget(resolvedSharedEntry, tab.serverId, tab.sessionName);
+      return;
+    }
+    workspaceOpenSeqRef.current += 1;
+    workspaceOpenInFlightRef.current = null;
+    if (tab.serverId === selectedServerIdRef.current && !selectedShareTargetRef.current) {
+      const sameServerAuthoritative = authoritativeMainCatalogRef.current?.serverId === tab.serverId
+        && authoritativeMainCatalogRef.current.complete === true;
+      if (!sameServerAuthoritative && !navigableMainSessionsRef.current.some((s) => s.name === tab.sessionName)) {
+        pendingAggregateTargetRef.current = { serverId: tab.serverId, sessionName: tab.sessionName };
+        setActiveSession(tab.sessionName, { remember: false });
+      } else {
+        pendingAggregateTargetRef.current = null;
+        selectMainSessionTabNavRef.current(tab.sessionName);
+      }
+      return;
+    }
+    pendingAggregateTargetRef.current = { serverId: tab.serverId, sessionName: tab.sessionName };
+    void handleSelectServerNavRef.current(tab.serverId, tab.serverName, {
+      targetSessionName: tab.sessionName,
+      preserveAggregateView: true,
+    });
+  }, [isWorkspaceSharedServer, openWorkspaceSharedTarget, setActiveSession, setAggregateViewActive, showErrorToast, trans]);
+  const selectAggregateTabRef = useRef(selectAggregateTab);
+  selectAggregateTabRef.current = selectAggregateTab;
+
+  const enterWorkspaceAggregateView = useCallback(() => {
+    setMobileSidebarOpen(false);
+    closeMobileServerMenu();
+    setServerCtxMenu(null);
+    setShowTaskMode(false);
+    setManualDashboard(false);
+    workspaceAutoAttemptBlockedRef.current.clear();
+    setWorkspaceFailedTarget(null);
+    setAggregateViewActive(true);
+    const tabs = resolvedAggregateTabsRef.current;
+    if (tabs.length === 0) return;
+    const curServer = selectedServerIdRef.current;
+    const curSession = activeSessionRef.current;
+    const currentMatched = curServer && curSession
+      ? tabs.find((t) => t.serverId === curServer && t.sessionName === curSession && !t.serverMissing)
+      : undefined;
+    if (currentMatched) {
+      lastAggregateTargetRef.current = { serverId: currentMatched.serverId, sessionName: currentMatched.sessionName };
+      return;
+    }
+    const lastTarget = lastAggregateTargetRef.current;
+    const lastMatched = lastTarget
+      ? tabs.find((t) => t.serverId === lastTarget.serverId && t.sessionName === lastTarget.sessionName && !t.serverMissing)
+      : undefined;
+    const target = lastMatched
+      ?? tabs.find((t) => !t.serverMissing && !t.sessionMissing && t.serverOnline)
+      ?? tabs.find((t) => !t.serverMissing && !t.sessionMissing)
+      ?? tabs.find((t) => !t.serverMissing)
+      ?? tabs[0];
+    if (target && !target.serverMissing) {
+      selectAggregateTabRef.current(target);
+    }
+  }, [closeMobileServerMenu, setAggregateViewActive]);
+
+  const handleRemoveWorkspaceAggregateTab = useCallback((tab: ResolvedWorkspaceAggregateTab) => {
+    invalidateWorkspacePendingForTarget(tab.serverId, tab.sessionName);
+    const remaining = removeWorkspaceAggregateItem(workspaceAggregateItemsRef.current, tab.serverId, tab.sessionName);
+    setWorkspaceAggregateRawPref({ version: 1, items: remaining });
+  }, [invalidateWorkspacePendingForTarget, setWorkspaceAggregateRawPref]);
+
+  const handleJumpToServerFromWorkspace = useCallback((tab: ResolvedWorkspaceAggregateTab) => {
+    if (tab.serverMissing) return;
+    const isSharedServer = tab.isSharedIn || isWorkspaceSharedServer(tab.serverId);
+    const resolvedSharedEntry = isSharedServer
+      ? resolveSharedEntryForWorkspaceSession(
+          sharedEntriesRef.current,
+          tab.serverId,
+          tab.sessionName,
+          mergedSubSessionsRef.current,
+          deniedSharedEntryIdsRef.current,
+        )
+      : null;
+    if (isSharedServer && !resolvedSharedEntry) {
+      showErrorToast(trans('workspace.session_missing'));
+      return;
+    }
+    pendingAggregateTargetRef.current = null;
+    setAggregateViewActive(false);
+    if (isSharedServer && resolvedSharedEntry) {
+      if (
+        tab.serverId === selectedServerIdRef.current
+        && selectedShareTargetRef.current
+        && selectedSharedEntryIdRef.current === resolvedSharedEntry.id
+      ) {
+        selectMainSessionTabNavRef.current(tab.sessionName);
+        return;
+      }
+      void handleOpenSharedEntryLatestRef.current?.(resolvedSharedEntry, {
+        preferredSessionName: tab.sessionName,
+      });
+      return;
+    }
+    if (tab.serverId === selectedServerIdRef.current && !selectedShareTargetRef.current) {
+      selectMainSessionTabNavRef.current(tab.sessionName);
+      return;
+    }
+    void handleSelectServerNavRef.current(tab.serverId, tab.serverName, {
+      targetSessionName: tab.sessionName,
+    });
+  }, [isWorkspaceSharedServer, setAggregateViewActive, showErrorToast, trans]);
+
+  const handlePickerToggleWorkspaceItem = useCallback((input: WorkspaceAggregateItemInput) => {
+    const currentItems = workspaceAggregateItemsRef.current;
+    const wasEmpty = currentItems.length === 0;
+    const next = toggleWorkspaceAggregateItem(currentItems, input);
+    setWorkspaceAggregateRawPref({ version: 1, items: next.items });
+    if (!next.added) {
+      invalidateWorkspacePendingForTarget(input.serverId, input.sessionName);
+    }
+    if (wasEmpty && next.added && aggregateViewActiveRef.current) {
+      lastAggregateTargetRef.current = { serverId: input.serverId, sessionName: input.sessionName };
+      const targetKey = workspaceAggregateItemKey(input.serverId, input.sessionName);
+      workspaceAutoAttemptBlockedRef.current.delete(targetKey);
+      const isSharedServer = isWorkspaceSharedServer(input.serverId);
+      if (isSharedServer) {
+        const resolvedSharedEntry = resolveSharedEntryForWorkspaceSession(
+          sharedEntriesRef.current,
+          input.serverId,
+          input.sessionName,
+          mergedSubSessionsRef.current,
+          deniedSharedEntryIdsRef.current,
+        );
+        if (!resolvedSharedEntry) {
+          workspaceOpenSeqRef.current += 1;
+          workspaceOpenInFlightRef.current = null;
+          pendingAggregateTargetRef.current = null;
+          workspaceAutoAttemptBlockedRef.current.add(targetKey);
+          setWorkspaceFailedTarget({ serverId: input.serverId, sessionName: input.sessionName, reason: 'denied' });
+          showErrorToast(trans('workspace.session_missing'));
+          return;
+        }
+        openWorkspaceSharedTarget(resolvedSharedEntry, input.serverId, input.sessionName);
+        return;
+      }
+      workspaceOpenSeqRef.current += 1;
+      workspaceOpenInFlightRef.current = null;
+      setWorkspaceFailedTarget(null);
+      if (input.serverId === selectedServerIdRef.current && !selectedShareTargetRef.current) {
+        pendingAggregateTargetRef.current = null;
+        selectMainSessionTabNavRef.current(input.sessionName);
+      } else {
+        pendingAggregateTargetRef.current = { serverId: input.serverId, sessionName: input.sessionName };
+        void handleSelectServerNavRef.current(input.serverId, input.serverName ?? undefined, {
+          targetSessionName: input.sessionName,
+          preserveAggregateView: true,
+        });
+      }
+    }
+  }, [invalidateWorkspacePendingForTarget, isWorkspaceSharedServer, openWorkspaceSharedTarget, setWorkspaceAggregateRawPref, showErrorToast, trans]);
+
+  const handleRetryWorkspaceDegradedTab = useCallback(async (aggTab: ResolvedWorkspaceAggregateTab) => {
+    if (aggTab.serverMissing) return;
+    const isSharedServer = aggTab.isSharedIn || isWorkspaceSharedServer(aggTab.serverId);
+    if (isSharedServer) {
+      const existing = resolveSharedEntryForWorkspaceSession(
+        sharedEntriesRef.current,
+        aggTab.serverId,
+        aggTab.sessionName,
+        mergedSubSessionsRef.current,
+        deniedSharedEntryIdsRef.current,
+      );
+      if (!existing && refreshSharedEntriesRef.current) {
+        const retrySeq = workspaceOpenSeqRef.current;
+        await refreshSharedEntriesRef.current({ silent: false });
+        if (workspaceOpenSeqRef.current !== retrySeq || !aggregateViewActiveRef.current) {
+          return;
+        }
+      }
+    }
+    selectAggregateTabRef.current(aggTab);
+  }, [isWorkspaceSharedServer]);
+
+  const handleOpenWorkspacePicker = useCallback(() => {
+    setShowWorkspacePicker(true);
+  }, []);
+
+  const handleWorkspaceFetchedSessions = useCallback((serverId: string, loaded: SessionInfo[]) => {
+    setWorkspaceCachedSessions((prev) => {
+      const next = new Map(prev);
+      next.set(serverId, loaded);
+      return next;
+    });
+  }, []);
+
+  const workspaceAggregateModeProps = useMemo<WorkspaceAggregateTabsProps | null>(() => {
+    if (!aggregateViewActive) return null;
+    return {
+      tabs: resolvedAggregateTabs,
+      activeServerId: workspaceFailedTarget?.serverId ?? selectedServerId,
+      onSelectTab: selectAggregateTab,
+      onReorder: handleReorderWorkspaceAggregate,
+      onRemoveTab: handleRemoveWorkspaceAggregateTab,
+      onJumpToServer: handleJumpToServerFromWorkspace,
+      onOpenPicker: handleOpenWorkspacePicker,
+    };
+  }, [
+    aggregateViewActive,
+    resolvedAggregateTabs,
+    workspaceFailedTarget?.serverId,
+    selectedServerId,
+    selectAggregateTab,
+    handleReorderWorkspaceAggregate,
+    handleRemoveWorkspaceAggregateTab,
+    handleJumpToServerFromWorkspace,
+    handleOpenWorkspacePicker,
+  ]);
+
+  useEffect(() => {
+    if (!auth || (!aggregateViewActive && !showWorkspacePicker)) return;
+    return globalTaskModeStore.acquire();
+  }, [auth, aggregateViewActive, showWorkspacePicker]);
+
+  useEffect(() => {
+    const latestItems = workspaceAggregateItemsRef.current;
+    const inFlight = workspaceOpenInFlightRef.current;
+    if (inFlight && !hasWorkspaceAggregateItem(latestItems, inFlight.serverId, inFlight.sessionName)) {
+      invalidateWorkspacePendingForTarget(inFlight.serverId, inFlight.sessionName);
+    }
+    const pendingAgg = pendingAggregateTargetRef.current;
+    if (pendingAgg && !hasWorkspaceAggregateItem(latestItems, pendingAgg.serverId, pendingAgg.sessionName)) {
+      pendingAggregateTargetRef.current = null;
+    }
+    const activeFailedTarget = workspaceFailedTarget ?? workspaceFailedTargetRef.current;
+    if (
+      activeFailedTarget
+      && !hasWorkspaceAggregateItem(latestItems, activeFailedTarget.serverId, activeFailedTarget.sessionName)
+    ) {
+      setWorkspaceFailedTarget(null);
+      return;
+    }
+    if (!auth || !aggregateViewActive || !workspaceAggregateHydrated || !serversLoaded || manualDashboard || showTaskMode) {
+      return;
+    }
+    if (resolvedAggregateTabs.length === 0) {
+      pendingAggregateTargetRef.current = null;
+      if (activeSessionRef.current !== null) {
+        setActiveSession(null, { remember: false });
+      }
+      return;
+    }
+    if (workspaceFailedTarget ?? workspaceFailedTargetRef.current) {
+      // Hold explicit failed/denied degraded state instead of auto-retrying or switching unexpectedly.
+      return;
+    }
+    const activeInFlight = workspaceOpenInFlightRef.current;
+    if (activeInFlight && hasWorkspaceAggregateItem(latestItems, activeInFlight.serverId, activeInFlight.sessionName)) {
+      return;
+    }
+    const activePending = pendingAggregateTargetRef.current;
+    if (
+      activePending
+      && hasWorkspaceAggregateItem(latestItems, activePending.serverId, activePending.sessionName)
+      && (
+        selectedServerId !== activePending.serverId
+        || authoritativeMainCatalogRef.current?.serverId !== activePending.serverId
+        || authoritativeMainCatalogRef.current?.complete !== true
+      )
+    ) {
+      return;
+    }
+    const currentListed = selectedServerId && activeSession
+      ? resolvedAggregateTabs.find((t) => t.serverId === selectedServerId && t.sessionName === activeSession)
+      : undefined;
+    if (currentListed) return;
+
+    const isSelectableTarget = (tab: ResolvedWorkspaceAggregateTab) => (
+      !tab.serverMissing
+      && !workspaceAutoAttemptBlockedRef.current.has(workspaceAggregateItemKey(tab.serverId, tab.sessionName))
+      && (!(tab.isSharedIn || isWorkspaceSharedServer(tab.serverId)) || !sharedEntriesLoaded || Boolean(
+        resolveSharedEntryForWorkspaceSession(
+          sharedEntries,
+          tab.serverId,
+          tab.sessionName,
+          tab.serverId === selectedServerId ? mergedSubSessions : undefined,
+          deniedSharedEntryIds,
+        ),
+      ))
+    );
+    const nextTarget = resolvedAggregateTabs.find((t) => isSelectableTarget(t) && !t.sessionMissing && t.serverOnline)
+      ?? resolvedAggregateTabs.find((t) => isSelectableTarget(t) && !t.sessionMissing)
+      ?? resolvedAggregateTabs.find((t) => isSelectableTarget(t));
+    if (nextTarget) {
+      selectAggregateTab(nextTarget);
+      return;
+    }
+    pendingAggregateTargetRef.current = null;
+    if (activeSessionRef.current !== null) {
+      setActiveSession(null, { remember: false });
+    }
+  }, [
+    auth,
+    aggregateViewActive,
+    workspaceAggregateHydrated,
+    serversLoaded,
+    manualDashboard,
+    showTaskMode,
+    workspaceAggregateItems,
+    workspaceFailedTarget,
+    resolvedAggregateTabs,
+    selectedServerId,
+    activeSession,
+    sharedEntries,
+    sharedEntriesLoaded,
+    mergedSubSessions,
+    deniedSharedEntryIds,
+    isWorkspaceSharedServer,
+    invalidateWorkspacePendingForTarget,
+    setActiveSession,
+    selectAggregateTab,
+  ]);
+
+  useEffect(() => {
+    if (!auth || !workspaceAggregateHydrated || !serversLoaded) return;
+    if (restoredAggregateScopeRef.current === serverPreferenceScope) return;
+    restoredAggregateScopeRef.current = serverPreferenceScope;
+    const savedActive = readWorkspaceAggregateViewActive(serverPreferenceScope);
+    if (!savedActive) return;
+    if (
+      workspaceAggregateItems.length === 0
+      || manualDashboardRef.current
+      || selectedShareTargetNavRef.current
+      || initialHashStateRef.current.sharedEntryId
+      || initialSharedTabRestoreRef.current
+    ) {
+      if (workspaceAggregateItems.length === 0) {
+        setAggregateViewActive(false);
+      }
+      return;
+    }
+    setAggregateViewActive(true);
+    const currentValid = selectedServerIdRef.current && activeSessionRef.current
+      ? resolvedAggregateTabs.some(
+          (t) => t.serverId === selectedServerIdRef.current && t.sessionName === activeSessionRef.current,
+        )
+      : false;
+    if (!currentValid && resolvedAggregateTabs.length > 0) {
+      const target = resolvedAggregateTabs.find((t) => !t.serverMissing && !t.sessionMissing)
+        ?? resolvedAggregateTabs.find((t) => !t.serverMissing)
+        ?? resolvedAggregateTabs[0];
+      if (target && !target.serverMissing) {
+        selectAggregateTab(target);
+      }
+    }
+  }, [
+    auth,
+    workspaceAggregateHydrated,
+    serversLoaded,
+    serverPreferenceScope,
+    workspaceAggregateItems.length,
+    resolvedAggregateTabs,
+    setAggregateViewActive,
+    selectAggregateTab,
+  ]);
+
   const serverSwitchFocusGuardRef = useRef<{ token: number; cleanup: () => void } | null>(null);
   const serverSwitchFocusTokenRef = useRef(0);
   const pendingAutoFocusTargetRef = useRef<{ key: string; sessionName: string; isSub: boolean } | null>(null);
@@ -16445,6 +17382,41 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     watermarkKeycaps?: readonly string[],
     minCount = 1,
   ): boolean => {
+    if (aggregateViewActiveRef.current && !manualDashboardRef.current) {
+      const aggTabs = resolvedAggregateTabsRef.current;
+      const normalizedStep = Number.isFinite(stepDelta) ? Math.trunc(stepDelta) : 0;
+      if (aggTabs.length < minCount || normalizedStep === 0) return false;
+      const curSid = selectedServerIdRef.current;
+      const curSess = activeSessionRef.current;
+      const activeIdx = curSid && curSess
+        ? aggTabs.findIndex((t) => t.serverId === curSid && t.sessionName === curSess)
+        : -1;
+      const hasCurrent = activeIdx !== -1;
+      const maxDistinct = hasCurrent ? Math.max(0, aggTabs.length - 1) : aggTabs.length;
+      if (maxDistinct === 0) return minCount <= 1;
+      const sign = normalizedStep >= 0 ? 1 : -1;
+      const clampedAbs = Math.min(Math.abs(normalizedStep), maxDistinct);
+      const nextTabId = cycleOrderedId(
+        aggTabs.map((t) => t.tabId),
+        hasCurrent ? aggTabs[activeIdx]!.tabId : null,
+        sign * clampedAbs,
+      );
+      const nextTab = nextTabId ? aggTabs.find((t) => t.tabId === nextTabId) : null;
+      if (nextTab && !(nextTab.serverId === curSid && nextTab.sessionName === curSess)) {
+        if (watermarkKeycaps) {
+          setServerSwitchWatermark((prev) => ({
+            serverId: nextTab.serverId,
+            serverName: nextTab.serverName,
+            sessionName: nextTab.displayLabel,
+            switchKind: 'session',
+            shortcutKeycaps: [...watermarkKeycaps],
+            nonce: (prev?.nonce ?? 0) + 1,
+          }));
+        }
+        selectAggregateTabRef.current(nextTab);
+      }
+      return true;
+    }
     const serverId = selectedServerIdRef.current;
     if (!serverId || manualDashboardRef.current) return false;
     const tabsList = orderedTabsNavRef.current;
@@ -16698,6 +17670,27 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation?.();
+        if (aggregateViewActiveRef.current) {
+          const targetAggTab = resolvedAggregateTabsRef.current[mainTabMatch.index];
+          if (!targetAggTab) return;
+          suppressHoverPreviewsUntilPointerMove();
+          if (manualDashboardRef.current) setManualDashboard(false);
+          if (showTaskModeRef.current) setShowTaskMode(false);
+          const keycaps = [
+            ...formatShortcutModifierKeycaps(resolvedMainTabQuickModifiersRef.current, isMacPlatform()),
+            String(mainTabMatch.index + 1),
+          ];
+          setServerSwitchWatermark((prev) => ({
+            serverId: targetAggTab.serverId,
+            serverName: targetAggTab.serverName,
+            sessionName: targetAggTab.displayLabel,
+            switchKind: 'session',
+            shortcutKeycaps: keycaps,
+            nonce: (prev?.nonce ?? 0) + 1,
+          }));
+          selectAggregateTabRef.current(targetAggTab);
+          return;
+        }
         const targetTab = orderedTabsNavRef.current[mainTabMatch.index];
         if (!targetTab) return;
         suppressHoverPreviewsUntilPointerMove();
@@ -18091,6 +19084,31 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     hasEnteredAppShellRef.current = true;
   }
   const resolvedActiveSessionExists = hasResolvedActiveSession(activeSession, navigableMainSessions);
+  const activeFailedAggTab = aggregateViewActive && workspaceFailedTarget
+    ? resolvedAggregateTabs.find(
+        (t) => t.serverId === workspaceFailedTarget.serverId && t.sessionName === workspaceFailedTarget.sessionName,
+      ) ?? null
+    : null;
+  const activeListedAggregateTab = aggregateViewActive && !activeFailedAggTab
+    ? resolvedAggregateTabs.find((t) => t.serverId === selectedServerId && t.sessionName === activeSession) ?? null
+    : null;
+  const effectiveResolvedActiveSessionExists = aggregateViewActive
+    ? Boolean(
+        !activeFailedAggTab
+        && activeListedAggregateTab
+        && !activeListedAggregateTab.serverMissing
+        && !activeListedAggregateTab.sessionMissing
+        && resolvedActiveSessionExists,
+      )
+    : resolvedActiveSessionExists;
+  const workspaceVisibleMainSessions = aggregateViewActive
+    ? (activeFailedAggTab || !effectiveResolvedActiveSessionExists
+        ? []
+        : visibleMainSessions.filter((s) => {
+            const listed = resolvedAggregateTabs.find((t) => t.serverId === selectedServerId && t.sessionName === s.name);
+            return Boolean(listed && !listed.serverMissing && !listed.sessionMissing);
+          }))
+    : visibleMainSessions;
   const daemonVersionForDisplay = daemonStats?.daemonVersion ?? selectedServerInfo?.daemonVersion ?? null;
   const latestDaemonVersionForDisplay = daemonStats?.latestDaemonVersion ?? selectedServerInfo?.latestDaemonVersion ?? null;
   const daemonUpgradeRequest = selectedServerId
@@ -18222,16 +19240,60 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     <FoldedServerToggle
       count={group.length}
       open={mobileFoldedOpen}
-      containsActive={group.some((server) => server.id === selectedServerId)}
+      containsActive={!aggregateViewActive && group.some((server) => server.id === selectedServerId)}
       onToggle={() => setMobileFoldedOpen((open) => !open)}
     />
+  );
+  const renderWorkspaceMobileMenuItem = () => (
+    <button
+      key="workspace-aggregate"
+      type="button"
+      class={`mobile-server-workspace-item${aggregateViewActive ? ' active' : ''}`}
+      data-testid="mobile-server-menu-workspace"
+      onClick={enterWorkspaceAggregateView}
+    >
+      <span class="mobile-server-workspace-icon" aria-hidden="true">
+        <WorkspaceIcon size={15} />
+      </span>
+      <span class="mobile-server-menu-item-name">{trans('workspace.title')}</span>
+      {workspaceAggregateItems.length > 0 && (
+        <span class="workspace-entry-count-badge" data-testid="mobile-menu-workspace-count">
+          {workspaceAggregateItems.length}
+        </span>
+      )}
+    </button>
+  );
+  const renderWorkspaceSidebarItem = (testId: string, closeDrawer = false) => (
+    <button
+      key="workspace-aggregate"
+      type="button"
+      class={`server-workspace-item${aggregateViewActive ? ' active' : ''}`}
+      data-testid={testId}
+      title={trans('workspace.title')}
+      onClick={() => {
+        enterWorkspaceAggregateView();
+        if (closeDrawer) closeSidebar();
+      }}
+    >
+      <span class="server-item-workspace-icon" aria-hidden="true">
+        <WorkspaceIcon size={15} />
+      </span>
+      <span class="server-item-text">
+        <span class="server-item-name">{trans('workspace.title')}</span>
+      </span>
+      {workspaceAggregateItems.length > 0 && (
+        <span class="workspace-entry-count-badge" data-testid={`${testId}-count`}>
+          {workspaceAggregateItems.length}
+        </span>
+      )}
+    </button>
   );
   const renderMobileMenuServer = (s: UnifiedServerItem) => (
     <MobileServerMenuItem
       key={s.id}
       server={s}
       presence={getServerPresence(s)}
-      active={s.id === selectedServerId}
+      active={!aggregateViewActive && s.id === selectedServerId}
       pinned={pinnedServerIds.has(s.id)}
       returnHint={showSharedReturnGuide && s.id === sharedReturnServer?.id}
       pushEnabled={effectivePushEnabledServerIdSet.has(s.id)}
@@ -18261,7 +19323,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return (
       <button
         key={s.id}
-        class={`server-item${s.id === selectedServerId ? ' active' : ''}${online ? '' : ' offline'}${showSharedReturnGuide && s.id === sharedReturnServer?.id ? ' server-return-hint' : ''}`}
+        class={`server-item${!aggregateViewActive && s.id === selectedServerId ? ' active' : ''}${online ? '' : ' offline'}${showSharedReturnGuide && s.id === sharedReturnServer?.id ? ' server-return-hint' : ''}`}
         title={serverAccessibleLabel}
         onPointerDown={() => {
           if (!inDrawer || !s.isSharedIn) prewarmServerTimeline(s.id);
@@ -18373,7 +19435,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         <>
           <ServerIconBar
             servers={unifiedServers}
-            activeServerId={selectedServerId}
+            activeServerId={aggregateViewActive ? null : selectedServerId}
             onSelectServer={handleSelectServer}
             onPrewarmServer={prewarmServerTimeline}
             onOpenSharedEntry={(entry) => void openSharedServerEntryPreferringLast(entry)}
@@ -18392,6 +19454,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             foldedOpen={foldedOpen}
             onToggleFolded={toggleFoldedOpen}
             pushEnabledServerIds={effectivePushEnabledServerIdSet}
+            workspaceAggregateActive={aggregateViewActive}
+            workspaceAggregateCount={workspaceAggregateItems.length}
+            onSelectWorkspaceAggregate={enterWorkspaceAggregateView}
           />
           <Sidebar
             collapsed={sidebarCollapsed}
@@ -18624,6 +19689,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           </span>
         </div>
         <div class="server-list">
+          {renderWorkspaceSidebarItem('sidebar-workspace-entry')}
           {unfoldedSidebarServers.map(renderMobileSidebarServer)}
           {renderMobileFoldedServerToggle(foldedSidebarServers)}
           {mobileFoldedOpen && foldedSidebarServers.map(renderMobileSidebarServer)}
@@ -18718,12 +19784,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       <main class="main">
         <PcAppUpdateBanner onOpenDownloads={() => setShowDownloadsModal(true)} />
         <AndroidUpdateBanner onOpenDownloads={() => setShowDownloadsModal(true)} />
-        {!selectedServerId && !manualDashboard && (!serversLoaded || autoEnteringRecent || servers.length > 0) ? (
+        {!selectedServerId && !aggregateViewActive && !manualDashboard && (!serversLoaded || autoEnteringRecent || servers.length > 0) ? (
           <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#64748b', flexDirection: 'column', gap: 12 }}>
             <div class="spinner" />
             <div>{trans('common.loading')}</div>
           </div>
-        ) : !selectedServerId ? (
+        ) : (!selectedServerId && (!aggregateViewActive || manualDashboard)) ? (
           <div style={{ position: 'relative', flex: 1, minHeight: 0, overflowY: 'auto' }}>
             {isMobile && (
               <button
@@ -18764,14 +19830,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               <div class="mobile-server-switcher-wrap">
                 <button
                   type="button"
-                  class={`mobile-server-btn${showSharedReturnGuide && sharedReturnServer && selectedShareTarget ? ' mobile-server-btn-return-hint' : ''}`}
+                  class={`mobile-server-btn${showSharedReturnGuide && sharedReturnServer && selectedShareTarget ? ' mobile-server-btn-return-hint' : ''}${aggregateViewActive ? ' is-workspace-active' : ''}`}
                   aria-expanded={showMobileServerMenu}
                   aria-haspopup="menu"
                   onClick={toggleMobileServerMenu}
-                  title={resolvedSelectedServerName ?? 'Server'}
+                  title={aggregateViewActive
+                    ? (resolvedSelectedServerName ? `${trans('workspace.title')} · ${resolvedSelectedServerName}` : trans('workspace.title'))
+                    : (resolvedSelectedServerName ?? 'Server')}
                 >
-                  <span class="mobile-server-btn-icon" aria-hidden="true">☁</span>
-                  <span class="mobile-server-btn-name">{resolvedSelectedServerName ?? 'Server'}</span>
+                  <span class="mobile-server-btn-icon" aria-hidden="true">
+                    {aggregateViewActive ? <WorkspaceIcon size={14} /> : '☁'}
+                  </span>
+                  <span class="mobile-server-btn-name">
+                    {aggregateViewActive
+                      ? (resolvedSelectedServerName ? `${trans('workspace.title')} · ${resolvedSelectedServerName}` : trans('workspace.title'))
+                      : (resolvedSelectedServerName ?? 'Server')}
+                  </span>
                   {selectedServerIsSharedIn ? (
                     <SharedStateIndicator variant="shared-in" iconOnly />
                   ) : (
@@ -18823,6 +19897,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                       />
                     ) : (
                       <>
+                        {renderWorkspaceMobileMenuItem()}
                         {unfoldedServers.map(renderMobileMenuServer)}
                         {renderMobileFoldedServerToggle()}
                         {mobileFoldedOpen && foldedServers.length > 0 && (
@@ -18957,7 +20032,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
             <SessionTabs
               sessions={visibleMainSessions}
-              activeSession={activeSession}
+              activeSession={activeFailedAggTab?.sessionName ?? activeSession}
               connected={connected}
               latencyMs={latencyMs}
               idleAlerts={idleAlerts}
@@ -18999,6 +20074,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               tabOrder={tabOrder}
               setTabOrder={setTabOrder}
               tabOrderHydrated={tabOrderHydrated}
+              workspaceAggregateMode={workspaceAggregateModeProps}
+              workspaceAggregateServerId={selectedServerId}
+              workspaceAggregateServerName={resolvedSelectedServerName}
+              workspaceAggregateItems={workspaceAggregateItems}
+              onToggleWorkspaceAggregate={handleToggleWorkspaceAggregate}
             />
 
             <div
@@ -19036,7 +20116,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             )}
 
             {/* Desktop view mode toggle — mobile uses the one in mobile-server-bar */}
-            {!isMobile && resolvedActiveSessionExists && (
+            {!isMobile && effectiveResolvedActiveSessionExists && (
               <div class="desktop-view-toggle">
                 <ServerLatencyIndicator
                   connected={connected}
@@ -19091,8 +20171,26 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
             <div class="supervision-task-console-workspace">
               <div class="supervision-task-console-primary">
+              {aggregateViewActive && resolvedAggregateTabs.length === 0 ? (
+                <div class="workspace-empty-state" data-testid="workspace-empty-state">
+                  <div class="workspace-empty-icon" aria-hidden="true">
+                    <WorkspaceIcon size={30} />
+                  </div>
+                  <div class="workspace-empty-title">{trans('workspace.empty_title')}</div>
+                  <div class="workspace-empty-desc">{trans('workspace.empty_desc')}</div>
+                  <button
+                    type="button"
+                    class="btn btn-primary workspace-empty-add-btn"
+                    data-testid="workspace-empty-add-btn"
+                    onClick={handleOpenWorkspacePicker}
+                  >
+                    + {trans('workspace.add_sessions')}
+                  </button>
+                </div>
+              ) : (
+                <>
               {/* Session panes: visible brain sessions stay mounted; worker sessions remain addressable but hidden from main windows. */}
-              {visibleMainSessions.map((s) => {
+              {workspaceVisibleMainSessions.map((s) => {
                 const isMainSessionAuthorizedForPane = !selectedShareTarget
                   || selectedShareTarget.kind === 'server'
                   || (selectedShareTarget.kind === 'main' && selectedShareTarget.sessionName === s.name);
@@ -19124,8 +20222,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 subSessions={subSessionsSlim}
                 ws={wsRef.current}
                 connected={connected}
-                isActive={!showTaskMode && s.name === activeSession}
-                keyboardActive={!showTaskMode && s.name === activeSession && openSubIds.size === 0}
+                isActive={!showTaskMode && s.name === activeSession && (!aggregateViewActive || Boolean(activeListedAggregateTab))}
+                keyboardActive={!showTaskMode && s.name === activeSession && (!aggregateViewActive || Boolean(activeListedAggregateTab)) && openSubIds.size === 0}
                 viewMode={(viewModes[s.name] ?? defaultViewMode) as ViewMode}
                 quickData={quickData}
                 detectedModel={detectedModels.get(s.name)}
@@ -19246,25 +20344,85 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 );
               })}
 
-              {!resolvedActiveSessionExists && !sessionsLoaded && (
-              <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#475569', flexDirection: 'column', gap: 12 }}>
-                <div class="spinner" />
-                <div>{connected ? 'Waiting for daemon...' : 'Connecting...'}</div>
-              </div>
+              {!effectiveResolvedActiveSessionExists && (() => {
+                const renderDaemonWaitingState = () => (
+                  <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#475569', flexDirection: 'column', gap: 12 }}>
+                    <div class="spinner" />
+                    <div>{connected ? trans('workspace.waiting_for_daemon') : trans('workspace.connecting')}</div>
+                  </div>
+                );
+                const renderWorkspaceDegradedState = (
+                  aggTab: ResolvedWorkspaceAggregateTab,
+                  failedReason?: 'denied' | 'error' | null,
+                ) => (
+                  <div class="workspace-degraded-state" data-testid="workspace-degraded-state">
+                    <div class="workspace-empty-title">
+                      {aggTab.serverMissing
+                        ? trans('workspace.server_missing')
+                        : failedReason === 'denied' || aggTab.sessionMissing
+                          ? trans('workspace.session_missing')
+                          : !aggTab.serverOnline
+                            ? trans('workspace.server_offline')
+                            : trans('workspace.open_failed')}
+                    </div>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
+                      {!aggTab.serverMissing && (
+                        <button
+                          type="button"
+                          class="btn btn-primary"
+                          data-testid="workspace-degraded-retry-btn"
+                          onClick={() => void handleRetryWorkspaceDegradedTab(aggTab)}
+                        >
+                          {trans('workspace.retry')}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        class="btn btn-secondary"
+                        data-testid="workspace-degraded-remove-btn"
+                        onClick={() => handleRemoveWorkspaceAggregateTab(aggTab)}
+                      >
+                        {trans('workspace.remove_from')}
+                      </button>
+                    </div>
+                  </div>
+                );
+
+                if (activeFailedAggTab) {
+                  return renderWorkspaceDegradedState(activeFailedAggTab, workspaceFailedTarget?.reason);
+                }
+
+                const activeAggTab = aggregateViewActive
+                  ? (activeListedAggregateTab ?? (pendingAggregateTargetRef.current ? null : resolvedAggregateTabs[0] ?? null))
+                  : undefined;
+                if (!sessionsLoaded) {
+                  if (activeAggTab && (!activeAggTab.serverOnline || activeAggTab.serverMissing || activeAggTab.sessionMissing)) {
+                    return renderWorkspaceDegradedState(activeAggTab);
+                  }
+                  return renderDaemonWaitingState();
+                }
+                if (activeAggTab) {
+                  return renderWorkspaceDegradedState(activeAggTab);
+                }
+                if (aggregateViewActive && resolvedAggregateTabs.length > 0) {
+                  return renderDaemonWaitingState();
+                }
+                return (
+                  <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#475569', flexDirection: 'column', gap: 12 }}>
+                    <div style={{ fontSize: 32 }}>⌨</div>
+                    <div>Select a session or start a new one</div>
+                    {canCreateMainSession && (
+                      <button class="btn btn-primary" onClick={() => setShowNewSession(true)}>
+                        + New Session
+                      </button>
+                    )}
+                  </div>
+                );
+              })()}
+                </>
               )}
-              {!resolvedActiveSessionExists && sessionsLoaded && (
-              <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#475569', flexDirection: 'column', gap: 12 }}>
-                <div style={{ fontSize: 32 }}>⌨</div>
-                <div>Select a session or start a new one</div>
-                {canCreateMainSession && (
-                  <button class="btn btn-primary" onClick={() => setShowNewSession(true)}>
-                    + New Session
-                  </button>
-                )}
               </div>
-              )}
-              </div>
-              {auth?.userId && selectedServerId && activeSessionInfo && (
+              {auth?.userId && selectedServerId && activeSessionInfo && (!aggregateViewActive || effectiveResolvedActiveSessionExists) && (
                 <SupervisionTaskPairSnapshotBridge
                   ws={wsRef.current}
                   connected={connected && daemonOnline}
@@ -19274,7 +20432,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   coordinatorSessionName={activeSessionInfo.name}
                 />
               )}
-              {!nonDeveloperMode && showSupervisionTaskConsole && canViewTaskConsole && activeSessionInfo && (
+              {!nonDeveloperMode && showSupervisionTaskConsole && canViewTaskConsole && activeSessionInfo && (!aggregateViewActive || effectiveResolvedActiveSessionExists) && (
                 <SupervisionTaskConsole
                   key={`${auth.userId}:${selectedServerId}:${activeSessionInfo.project}:${activeSessionInfo.name}`}
                   ws={wsRef.current}
@@ -19317,7 +20475,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               >
                 <FileBrowser
                   ws={wsRef.current}
-                  serverId={selectedServerId}
+                  serverId={selectedServerId ?? undefined}
                   sessionName={activeSession ?? undefined}
                   scopeToSessionRoot={isTabShare}
                   readOnly={mainSharedAccessRole === 'viewer'}
@@ -19684,8 +20842,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             <div class="mobile-sidebar-body">
               <ErrorBoundary>
               {/* Server switcher — collapsible via sidebar toggle */}
-              {(unifiedServers.length > 0 || sharedEntriesLoading || sharedEntriesError !== null || restrictedSharedEntries.length > 0) && !mobileHideServerBar && (
+              {(aggregateViewActive || workspaceAggregateItems.length > 0 || unifiedServers.length > 0 || sharedEntriesLoading || sharedEntriesError !== null || restrictedSharedEntries.length > 0) && !mobileHideServerBar && (
                 <div style={{ padding: '8px 12px', borderBottom: '1px solid rgba(255, 255, 255, 0.08)' }}>
+                  {renderWorkspaceSidebarItem('mobile-sidebar-workspace-entry', true)}
                   {unfoldedServers.map(renderMobileSidebarServer)}
                   {renderMobileFoldedServerToggle()}
                   {mobileFoldedOpen && foldedServers.map(renderMobileSidebarServer)}
@@ -21020,6 +22179,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           onSelectServer={handleSelectServerForShare}
           onSelectSession={handleConfirmShareTargetSession}
           onClose={() => handleDismissSharedPayload(pendingSharedPayload.id)}
+        />
+      )}
+
+      {showWorkspacePicker && (
+        <WorkspaceSessionPickerModal
+          open={showWorkspacePicker}
+          onClose={() => setShowWorkspacePicker(false)}
+          servers={unifiedServers}
+          activeServerId={selectedServerId}
+          activeServerSessions={visibleMainSessions}
+          brains={globalTaskSnapshot.brains}
+          sharedEntries={sharedEntries}
+          deniedSharedEntryIds={deniedSharedEntryIds}
+          selectedItems={workspaceAggregateItems}
+          onToggleItem={handlePickerToggleWorkspaceItem}
+          onFetchedServerSessions={handleWorkspaceFetchedSessions}
         />
       )}
 

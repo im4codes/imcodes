@@ -6702,5 +6702,29 @@
       "error_account_inactive": "Tu cuenta no está activa.",
       "error_generic": "Error al confirmar la solicitud QR. Inténtalo de nuevo."
     }
+  },
+  "workspace": {
+    "title": "Espacio de trabajo",
+    "add_to": "Agregar al espacio de trabajo",
+    "remove_from": "Quitar del espacio de trabajo",
+    "jump_to_server": "Ir al servidor propietario",
+    "add_sessions": "Agregar sesiones",
+    "picker_title": "Agregar sesiones al espacio de trabajo",
+    "picker_search": "Buscar servidores o sesiones...",
+    "picker_empty": "No hay sesiones principales coincidentes",
+    "picker_count": "{{count}} seleccionadas",
+    "empty_title": "El espacio de trabajo está vacío",
+    "empty_desc": "Fija aquí las sesiones principales frecuentes de tus servidores para cambiar directamente sin cambiar de servidor.",
+    "empty_bar_hint": "Sin sesiones en el espacio de trabajo",
+    "server_offline": "Servidor desconectado",
+    "server_missing": "Servidor no disponible",
+    "session_missing": "Sesión no encontrada",
+    "loading_sessions": "Cargando sesiones...",
+    "done": "Listo",
+    "drag_reorder": "Arrastrar para reordenar",
+    "waiting_for_daemon": "Esperando al demonio...",
+    "connecting": "Conectando...",
+    "open_failed": "No se pudo cargar la sesión",
+    "retry": "Reintentar"
   }
 }

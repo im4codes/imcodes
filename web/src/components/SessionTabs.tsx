@@ -12,6 +12,22 @@ import { recordPerfRender } from '../perf-render-debug.js';
 import { appendMissingOrderIds, reorderOrderIdsPreservingHidden, sameOrderIds } from '../server-order.js';
 import { readLegacyTabOrder, sortSessionsByTabOrder } from '../keyboard-shortcuts.js';
 import { triggerHaptic } from '../util/haptics.js';
+import {
+  hasWorkspaceAggregateItem,
+  type ResolvedWorkspaceAggregateTab,
+  type WorkspaceAggregateItem,
+  type WorkspaceAggregateItemInput,
+} from '../workspace-aggregate.js';
+
+export interface WorkspaceAggregateTabsProps {
+  tabs: ResolvedWorkspaceAggregateTab[];
+  activeServerId: string | null;
+  onSelectTab: (tab: ResolvedWorkspaceAggregateTab) => void;
+  onReorder: (fromTabId: string, toTabId: string, insertAfter: boolean) => void;
+  onRemoveTab: (tab: ResolvedWorkspaceAggregateTab) => void;
+  onJumpToServer: (tab: ResolvedWorkspaceAggregateTab) => void;
+  onOpenPicker: () => void;
+}
 
 interface Props {
   sessions: SessionInfo[];
@@ -50,9 +66,27 @@ interface Props {
   setTabOrder?: (value: string[] | ((prev: string[]) => string[])) => void;
   /** Whether lifted tabOrder has finished hydrating from the server. */
   tabOrderHydrated?: boolean;
+  /** Aggregate Workspace mode props when viewing cross-server pinned main sessions. */
+  workspaceAggregateMode?: WorkspaceAggregateTabsProps | null;
+  /** Current real server ID/name and synced items for normal-mode context menu add/remove toggle. */
+  workspaceAggregateServerId?: string | null;
+  workspaceAggregateServerName?: string | null;
+  workspaceAggregateItems?: readonly WorkspaceAggregateItem[];
+  onToggleWorkspaceAggregate?: (input: WorkspaceAggregateItemInput) => void;
 }
 
-interface CtxMenu { x: number; y: number; session: SessionInfo }
+interface CtxMenu {
+  x: number;
+  y: number;
+  session: SessionInfo;
+  aggregateTab?: ResolvedWorkspaceAggregateTab;
+}
+
+interface RenderTabItem {
+  tabKey: string;
+  session: SessionInfo;
+  aggregateTab?: ResolvedWorkspaceAggregateTab;
+}
 
 const TAB_LONG_PRESS_MS = 520;
 const TAB_LONG_PRESS_MOVE_CANCEL_PX = 10;
@@ -108,7 +142,22 @@ type ControlledTabsProps = Omit<Props, 'tabOrder' | 'setTabOrder' | 'tabOrderHyd
   tabOrderHydrated: boolean;
 };
 
-function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSessionLabels, onAlertDismiss, onSelect, onNewSession, onStopProject, canStopProject = true, onRestartProject, onCloneSession, canCloneSession: canCloneSessionProp, onOpenSessionSettings, onShareSession, renameRequest, onRenameHandled, onRenameSession, sessionsLoaded, pinned, setPinnedArr, tabOrder, setTabOrder, tabOrderHydrated }: ControlledTabsProps) {
+function syntheticAggregateSession(tab: ResolvedWorkspaceAggregateTab): SessionInfo {
+  return {
+    name: tab.sessionName,
+    project: tab.project,
+    role: tab.sessionName.endsWith('_brain') ? 'brain' : 'w1',
+    agentType: tab.agentType,
+    state: tab.state,
+    error: tab.error ?? null,
+    label: tab.displayLabel,
+    runtimeType: tab.runtimeType,
+    sharedState: tab.sharedState,
+    incognito: tab.incognito,
+  };
+}
+
+function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSessionLabels, onAlertDismiss, onSelect, onNewSession, onStopProject, canStopProject = true, onRestartProject, onCloneSession, canCloneSession: canCloneSessionProp, onOpenSessionSettings, onShareSession, renameRequest, onRenameHandled, onRenameSession, sessionsLoaded, pinned, setPinnedArr, tabOrder, setTabOrder, tabOrderHydrated, workspaceAggregateMode, workspaceAggregateServerId, workspaceAggregateServerName, workspaceAggregateItems, onToggleWorkspaceAggregate }: ControlledTabsProps) {
   recordPerfRender('SessionTabs');
   const { t } = useTranslation();
   const [ctx, setCtx] = useState<CtxMenu | null>(null);
@@ -141,8 +190,23 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     () => sortSessionsByTabOrder(sessions, tabOrder, pinned),
     [sessions, tabOrder, pinned],
   );
-  const orderedSessionsRef = useRef(orderedSessions);
-  orderedSessionsRef.current = orderedSessions;
+  const renderItems = useMemo<RenderTabItem[]>(() => {
+    if (workspaceAggregateMode) {
+      return workspaceAggregateMode.tabs.map((tab) => ({
+        tabKey: tab.tabId,
+        session: tab.liveSession ?? syntheticAggregateSession(tab),
+        aggregateTab: tab,
+      }));
+    }
+    return orderedSessions.map((s) => ({
+      tabKey: s.name,
+      session: s,
+    }));
+  }, [orderedSessions, workspaceAggregateMode]);
+  const renderItemsRef = useRef(renderItems);
+  renderItemsRef.current = renderItems;
+  const workspaceAggregateModeRef = useRef(workspaceAggregateMode ?? null);
+  workspaceAggregateModeRef.current = workspaceAggregateMode ?? null;
   const pinnedRef = useRef(pinned);
   pinnedRef.current = pinned;
   const setTabOrderRef = useRef(setTabOrder);
@@ -152,6 +216,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
   // synced tab_order preference are hydrated. Never strip entries from other
   // servers/views and never rewrite order simply because pinned tabs group first.
   useEffect(() => {
+    if (workspaceAggregateMode) return;
     if (!sessionsLoaded || !tabOrderHydrated || sessions.length === 0) return;
     const visibleNames = sessions.map((s) => s.name);
     const nextOrder = appendMissingOrderIds(visibleNames, tabOrder);
@@ -160,7 +225,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
       const merged = appendMissingOrderIds(visibleNames, prev);
       return sameOrderIds(merged, prev) ? prev : merged;
     });
-  }, [sessions, sessionsLoaded, tabOrder, tabOrderHydrated, setTabOrder]);
+  }, [sessions, sessionsLoaded, tabOrder, tabOrderHydrated, setTabOrder, workspaceAggregateMode]);
 
   useEffect(() => {
     const prevActive = prevActiveSessionRef.current;
@@ -233,23 +298,23 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
 
   useEffect(() => {
     const pointerState = pointerDragRef.current;
-    if (pointerState && !orderedSessions.some((s) => s.name === pointerState.sessionName)) {
+    if (pointerState && !renderItems.some((item) => item.tabKey === pointerState.sessionName)) {
       pointerState.cancelled = true;
       mousePressRef.current = null;
       setDraggingSession(null);
       setDragIndicator(null);
     }
     const htmlDragName = dragName.current;
-    if (htmlDragName && !orderedSessions.some((s) => s.name === htmlDragName)) {
+    if (htmlDragName && !renderItems.some((item) => item.tabKey === htmlDragName)) {
       dragIdx.current = null;
       dragName.current = null;
       setDraggingSession(null);
       setDragIndicator(null);
     }
-  }, [orderedSessions]);
+  }, [renderItems]);
 
   useEffect(() => {
-    if (!activeSession) return;
+    if (!activeSession && !workspaceAggregateMode) return;
     const frame = requestAnimationFrame(() => {
       const tabBar = tabBarRef.current;
       const activeTab = tabBar?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]');
@@ -275,7 +340,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
   // not affect which tab should be scrolled into view. Re-running this DOM
   // measurement for every status frame creates a cross-window layout pass;
   // only the active tab or tab-count change can require it.
-  }, [activeSession, orderedSessions.length]);
+  }, [activeSession, workspaceAggregateMode?.activeServerId, renderItems.length]);
 
   // Mouse-wheel → horizontal scroll for the tab bar. On Windows/Linux a plain
   // mouse wheel only emits vertical `deltaY`, and the browser will NOT translate
@@ -309,8 +374,11 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
   // External rename trigger (from ⋯ menu in SessionControls)
   useEffect(() => {
     if (!renameRequest) return;
-    const session = sessions.find((s) => s.name === renameRequest);
-    if (session) startRename(session);
+    const matchedItem = renderItems.find((it) => (
+      it.session.name === renameRequest
+      && (!it.aggregateTab || it.aggregateTab.serverId === workspaceAggregateMode?.activeServerId)
+    ));
+    if (matchedItem) startRename(matchedItem.session, matchedItem.tabKey);
     onRenameHandled?.();
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [renameRequest]);
@@ -326,38 +394,54 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     return <span class="agent-badge" aria-hidden="true" style={{ background: badge.color }}>{badge.label}</span>;
   };
 
-  const openCtxAt = useCallback((x: number, y: number, session: SessionInfo) => {
-    setCtx({ x, y, session });
+  const openCtxAt = useCallback((x: number, y: number, item: RenderTabItem) => {
+    setCtx({ x, y, session: item.session, aggregateTab: item.aggregateTab });
   }, []);
 
-  const openCtx = useCallback((e: MouseEvent, session: SessionInfo) => {
+  const openCtx = useCallback((e: MouseEvent, item: RenderTabItem) => {
     e.preventDefault();
-    openCtxAt(e.clientX, e.clientY, session);
+    openCtxAt(e.clientX, e.clientY, item);
   }, [openCtxAt]);
 
-  const selectTab = useCallback((name: string) => {
-    onSelect(name);
-    if (idleAlerts?.has(name)) onAlertDismiss?.(name);
+  const selectTab = useCallback((tabKey: string) => {
+    const aggMode = workspaceAggregateModeRef.current;
+    if (aggMode) {
+      const targetItem = renderItemsRef.current.find((it) => it.tabKey === tabKey);
+      if (targetItem?.aggregateTab) {
+        aggMode.onSelectTab(targetItem.aggregateTab);
+        if (
+          targetItem.aggregateTab.serverId === aggMode.activeServerId
+          && idleAlerts?.has(targetItem.aggregateTab.sessionName)
+        ) {
+          onAlertDismiss?.(targetItem.aggregateTab.sessionName);
+        }
+      }
+      return;
+    }
+    onSelect(tabKey);
+    if (idleAlerts?.has(tabKey)) onAlertDismiss?.(tabKey);
   }, [idleAlerts, onAlertDismiss, onSelect]);
 
-  const resolveTabDropTarget = useCallback((clientX: number, fromName: string): ResolvedDropTarget | null => {
-    const currentOrdered = orderedSessionsRef.current;
+  const resolveTabDropTarget = useCallback((clientX: number, fromKey: string): ResolvedDropTarget | null => {
+    const currentItems = renderItemsRef.current;
+    const isAgg = Boolean(workspaceAggregateModeRef.current);
     const currentPinned = pinnedRef.current;
     const bar = tabBarRef.current;
-    const fromIdx = currentOrdered.findIndex((s) => s.name === fromName);
+    const fromIdx = currentItems.findIndex((item) => item.tabKey === fromKey);
     if (fromIdx === -1 || !bar) return null;
 
     const wraps = Array.from(bar.querySelectorAll<HTMLElement>('.tab-wrap'));
-    const fromPinned = currentPinned.has(fromName);
+    const fromPinned = isAgg ? false : currentPinned.has(fromKey);
     const sameGroup: Array<{ idx: number; name: string; rect: DOMRect }> = [];
     const otherGroup: Array<{ idx: number; name: string; rect: DOMRect }> = [];
 
-    for (let i = 0; i < currentOrdered.length; i += 1) {
-      const s = currentOrdered[i];
-      const el = wraps.find((w) => w.dataset.sessionName === s.name) ?? wraps[i];
+    for (let i = 0; i < currentItems.length; i += 1) {
+      const item = currentItems[i];
+      const el = wraps.find((w) => w.dataset.tabKey === item.tabKey) ?? wraps[i];
       if (!el) continue;
-      const entry = { idx: i, name: s.name, rect: el.getBoundingClientRect() };
-      if (currentPinned.has(s.name) === fromPinned) sameGroup.push(entry);
+      const entry = { idx: i, name: item.tabKey, rect: el.getBoundingClientRect() };
+      const itemPinned = isAgg ? false : currentPinned.has(item.tabKey);
+      if (itemPinned === fromPinned) sameGroup.push(entry);
       else otherGroup.push(entry);
     }
 
@@ -396,16 +480,21 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     return candidate;
   }, []);
 
-  const commitTabReorder = useCallback((fromName: string, toName: string, insertAfter: boolean) => {
-    if (!fromName || !toName || fromName === toName) return;
-    const currentOrdered = orderedSessionsRef.current;
+  const commitTabReorder = useCallback((fromKey: string, toKey: string, insertAfter: boolean) => {
+    if (!fromKey || !toKey || fromKey === toKey) return;
+    const aggMode = workspaceAggregateModeRef.current;
+    if (aggMode) {
+      aggMode.onReorder(fromKey, toKey, insertAfter);
+      return;
+    }
+    const currentItems = renderItemsRef.current;
     const currentPinned = pinnedRef.current;
-    if (currentPinned.has(fromName) !== currentPinned.has(toName)) return;
-    const currentFromIdx = currentOrdered.findIndex((s) => s.name === fromName);
-    const currentToIdx = currentOrdered.findIndex((s) => s.name === toName);
+    if (currentPinned.has(fromKey) !== currentPinned.has(toKey)) return;
+    const currentFromIdx = currentItems.findIndex((s) => s.tabKey === fromKey);
+    const currentToIdx = currentItems.findIndex((s) => s.tabKey === toKey);
     if (currentFromIdx === -1 || currentToIdx === -1 || currentFromIdx === currentToIdx) return;
 
-    const visibleNames = currentOrdered.map((s) => s.name);
+    const visibleNames = currentItems.map((s) => s.tabKey);
     const visibleSet = new Set(visibleNames);
     setTabOrderRef.current((prev) => {
       const base = appendMissingOrderIds(visibleNames, prev);
@@ -421,8 +510,8 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
       const reorderedVisible = reorderOrderIdsPreservingHidden(
         visibleInPrevOrder,
         visibleNames,
-        fromName,
-        toName,
+        fromKey,
+        toKey,
         insertAfter,
       );
       const next = [...base];
@@ -433,88 +522,117 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     });
   }, []);
 
-  const onTabPointerDown = useCallback((e: PointerEvent, session: SessionInfo) => {
+  const startWindowPointerDrag = useCallback((
+    e: PointerEvent,
+    item: RenderTabItem,
+    thresholdPx: number,
+    suppressReason: SuppressClickReason,
+    captureTarget: boolean,
+  ) => {
+    if (renaming === item.tabKey) return;
+    cleanupPointerDrag();
+    const targetEl = captureTarget ? (e.currentTarget as HTMLElement) : null;
+    const pointerId = e.pointerId;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    if (targetEl) {
+      try { targetEl.setPointerCapture?.(pointerId); } catch { /* best-effort on older WebViews */ }
+    }
+    pointerDragRef.current = {
+      sessionName: item.tabKey,
+      pointerId,
+      startX,
+      startY,
+      active: false,
+      cancelled: false,
+    };
+
+    const onWindowPointerMove = (moveEvent: PointerEvent) => {
+      const state = pointerDragRef.current;
+      if (!state || moveEvent.pointerId !== state.pointerId || state.cancelled) return;
+      if (!state.active) {
+        if (Math.hypot(moveEvent.clientX - state.startX, moveEvent.clientY - state.startY) <= thresholdPx) {
+          return;
+        }
+        state.active = true;
+        mousePressRef.current = null;
+        suppressNextSyntheticClick(suppressReason, 400);
+        window.getSelection?.()?.removeAllRanges();
+        setDraggingSession(state.sessionName);
+      }
+      const target = resolveTabDropTarget(moveEvent.clientX, state.sessionName);
+      setDragIndicator(target ? { idx: target.targetIdx, position: target.insertAfter ? 'after' : 'before' } : null);
+    };
+
+    const onWindowPointerUp = (upEvent: PointerEvent) => {
+      const state = pointerDragRef.current;
+      if (!state || upEvent.pointerId !== state.pointerId) return;
+      const shouldSuppressClick = state.active || state.cancelled;
+      const shouldCommit = state.active && !state.cancelled;
+      const fromName = state.sessionName;
+      const target = shouldCommit ? resolveTabDropTarget(upEvent.clientX, fromName) : null;
+      cleanupPointerDrag();
+      if (shouldSuppressClick) {
+        mousePressRef.current = null;
+        suppressNextSyntheticClick(suppressReason, 400);
+      }
+      if (target) {
+        commitTabReorder(fromName, target.toName, target.insertAfter);
+      }
+    };
+
+    const onWindowPointerCancel = (cancelEvent: PointerEvent) => {
+      const state = pointerDragRef.current;
+      if (!state || cancelEvent.pointerId !== state.pointerId) return;
+      if (state.active || state.cancelled) suppressNextSyntheticClick(suppressReason, 400);
+      mousePressRef.current = null;
+      cleanupPointerDrag();
+    };
+
+    const onWindowKeyDown = (keyEvent: KeyboardEvent) => {
+      if (keyEvent.key !== 'Escape') return;
+      const state = pointerDragRef.current;
+      if (!state || state.cancelled) return;
+      keyEvent.preventDefault();
+      state.cancelled = true;
+      mousePressRef.current = null;
+      setDraggingSession(null);
+      setDragIndicator(null);
+      if (state.active) suppressNextSyntheticClick(suppressReason, 400);
+    };
+
+    window.addEventListener('pointermove', onWindowPointerMove);
+    window.addEventListener('pointerup', onWindowPointerUp);
+    window.addEventListener('pointercancel', onWindowPointerCancel);
+    window.addEventListener('keydown', onWindowKeyDown);
+    pointerDragCleanupRef.current = () => {
+      window.removeEventListener('pointermove', onWindowPointerMove);
+      window.removeEventListener('pointerup', onWindowPointerUp);
+      window.removeEventListener('pointercancel', onWindowPointerCancel);
+      window.removeEventListener('keydown', onWindowKeyDown);
+      if (targetEl) {
+        try { targetEl.releasePointerCapture?.(pointerId); } catch { /* best-effort */ }
+      }
+    };
+  }, [cleanupPointerDrag, commitTabReorder, renaming, resolveTabDropTarget, suppressNextSyntheticClick]);
+
+  const onDragHandlePointerDown = useCallback((e: PointerEvent, item: RenderTabItem) => {
+    if (typeof e.button === 'number' && e.button !== 0) return;
+    e.stopPropagation();
+    clearLongPress();
+    touchPressRef.current = null;
+    mousePressRef.current = null;
+    clearSuppressNextClick();
+    const isTouch = e.pointerType === 'touch';
+    if (isTouch) e.preventDefault();
+    startWindowPointerDrag(e, item, isTouch ? 4 : TAB_MOUSE_CLICK_MOVE_CANCEL_PX, isTouch ? 'touch' : 'mouse', true);
+  }, [clearLongPress, clearSuppressNextClick, startWindowPointerDrag]);
+
+  const onTabPointerDown = useCallback((e: PointerEvent, item: RenderTabItem) => {
     if (typeof e.button === 'number' && e.button !== 0) return;
     clearSuppressNextClick();
     if (e.pointerType !== 'touch') {
-      if (renaming === session.name) return;
-      cleanupPointerDrag();
-      const pointerId = e.pointerId;
-      const startX = e.clientX;
-      const startY = e.clientY;
-      pointerDragRef.current = {
-        sessionName: session.name,
-        pointerId,
-        startX,
-        startY,
-        active: false,
-        cancelled: false,
-      };
-
-      const onWindowPointerMove = (moveEvent: PointerEvent) => {
-        const state = pointerDragRef.current;
-        if (!state || moveEvent.pointerId !== state.pointerId || state.cancelled) return;
-        if (!state.active) {
-          if (Math.hypot(moveEvent.clientX - state.startX, moveEvent.clientY - state.startY) <= TAB_MOUSE_CLICK_MOVE_CANCEL_PX) {
-            return;
-          }
-          state.active = true;
-          mousePressRef.current = null;
-          suppressNextSyntheticClick('mouse', 400);
-          window.getSelection?.()?.removeAllRanges();
-          setDraggingSession(state.sessionName);
-        }
-        const target = resolveTabDropTarget(moveEvent.clientX, state.sessionName);
-        setDragIndicator(target ? { idx: target.targetIdx, position: target.insertAfter ? 'after' : 'before' } : null);
-      };
-
-      const onWindowPointerUp = (upEvent: PointerEvent) => {
-        const state = pointerDragRef.current;
-        if (!state || upEvent.pointerId !== state.pointerId) return;
-        const shouldSuppressClick = state.active || state.cancelled;
-        const shouldCommit = state.active && !state.cancelled;
-        const fromName = state.sessionName;
-        const target = shouldCommit ? resolveTabDropTarget(upEvent.clientX, fromName) : null;
-        cleanupPointerDrag();
-        if (shouldSuppressClick) {
-          mousePressRef.current = null;
-          suppressNextSyntheticClick('mouse', 400);
-        }
-        if (target) {
-          commitTabReorder(fromName, target.toName, target.insertAfter);
-        }
-      };
-
-      const onWindowPointerCancel = (cancelEvent: PointerEvent) => {
-        const state = pointerDragRef.current;
-        if (!state || cancelEvent.pointerId !== state.pointerId) return;
-        if (state.active || state.cancelled) suppressNextSyntheticClick('mouse', 400);
-        mousePressRef.current = null;
-        cleanupPointerDrag();
-      };
-
-      const onWindowKeyDown = (keyEvent: KeyboardEvent) => {
-        if (keyEvent.key !== 'Escape') return;
-        const state = pointerDragRef.current;
-        if (!state || state.cancelled) return;
-        keyEvent.preventDefault();
-        state.cancelled = true;
-        mousePressRef.current = null;
-        setDraggingSession(null);
-        setDragIndicator(null);
-        if (state.active) suppressNextSyntheticClick('mouse', 400);
-      };
-
-      window.addEventListener('pointermove', onWindowPointerMove);
-      window.addEventListener('pointerup', onWindowPointerUp);
-      window.addEventListener('pointercancel', onWindowPointerCancel);
-      window.addEventListener('keydown', onWindowKeyDown);
-      pointerDragCleanupRef.current = () => {
-        window.removeEventListener('pointermove', onWindowPointerMove);
-        window.removeEventListener('pointerup', onWindowPointerUp);
-        window.removeEventListener('pointercancel', onWindowPointerCancel);
-        window.removeEventListener('keydown', onWindowKeyDown);
-      };
+      startWindowPointerDrag(e, item, TAB_MOUSE_CLICK_MOVE_CANCEL_PX, 'mouse', false);
       return;
     }
     clearLongPress();
@@ -526,7 +644,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     try { target.setPointerCapture?.(pointerId); } catch { /* best-effort on older WebViews */ }
 
     touchPressRef.current = {
-      sessionName: session.name,
+      sessionName: item.tabKey,
       pointerId,
       startX,
       startY,
@@ -544,11 +662,11 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
         longPressRef.current = null;
         suppressNextSyntheticClick('touch', 800);
         try { target.releasePointerCapture?.(pointerId); } catch { /* best-effort on older WebViews */ }
-        openCtxAt(startX, startY, session);
+        openCtxAt(startX, startY, item);
         triggerHaptic('medium', 20);
       }, TAB_LONG_PRESS_MS),
     };
-  }, [cleanupPointerDrag, clearLongPress, clearSuppressNextClick, commitTabReorder, openCtxAt, renaming, resolveTabDropTarget, suppressNextSyntheticClick]);
+  }, [clearLongPress, clearSuppressNextClick, openCtxAt, startWindowPointerDrag, suppressNextSyntheticClick]);
 
   const onTabPointerMove = useCallback((e: PointerEvent) => {
     const touchState = touchPressRef.current;
@@ -590,12 +708,12 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     try { (e.currentTarget as HTMLElement).releasePointerCapture?.(e.pointerId); } catch { /* best-effort on older WebViews */ }
   }, [clearLongPress]);
 
-  const onTabMouseDown = useCallback((e: MouseEvent, session: SessionInfo) => {
+  const onTabMouseDown = useCallback((e: MouseEvent, item: RenderTabItem) => {
     if (e.button !== 0) return;
     if (suppressClickReasonRef.current === 'touch') return;
     clearSuppressNextClick();
     mousePressRef.current = {
-      sessionName: session.name,
+      sessionName: item.tabKey,
       startX: e.clientX,
       startY: e.clientY,
     };
@@ -633,16 +751,21 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     mousePressRef.current = null;
   }, []);
 
-  const startRename = (s: SessionInfo) => {
+  const renamingSessionNameRef = useRef<string | null>(null);
+
+  const startRename = (s: SessionInfo, tabKey = s.name) => {
     setCtx(null);
+    renamingSessionNameRef.current = s.name;
     setRenameVal(s.label ?? '');
-    setRenaming(s.name);
+    setRenaming(tabKey);
   };
 
   const commitRename = () => {
     if (!renaming) return;
+    const targetName = renamingSessionNameRef.current ?? renaming;
     const trimmed = (renameRef.current?.value ?? renameVal).trim();
-    onRenameSession?.(renaming, trimmed || null);
+    onRenameSession?.(targetName, trimmed || null);
+    renamingSessionNameRef.current = null;
     setRenaming(null);
   };
 
@@ -665,13 +788,13 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     }
     mousePressRef.current = null;
     dragIdx.current = idx;
-    dragName.current = orderedSessions[idx]?.name ?? null;
+    dragName.current = renderItems[idx]?.tabKey ?? null;
     if (e.dataTransfer) {
       e.dataTransfer.effectAllowed = 'move';
       e.dataTransfer.setData('text/plain', String(idx));
     }
     setDraggingSession(dragName.current);
-  }, [orderedSessions, renaming]);
+  }, [renderItems, renaming]);
 
   const onDragEnd = useCallback(() => {
     dragIdx.current = null;
@@ -683,23 +806,23 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
   const onDragOver = useCallback((e: DragEvent, idx: number) => {
     e.preventDefault();
     e.stopPropagation();
-    const fromName = dragName.current ?? (dragIdx.current !== null ? orderedSessions[dragIdx.current]?.name ?? null : null);
-    const toName = orderedSessions[idx]?.name ?? null;
+    const fromName = dragName.current ?? (dragIdx.current !== null ? renderItems[dragIdx.current]?.tabKey ?? null : null);
+    const toName = renderItems[idx]?.tabKey ?? null;
     if (!fromName || !toName) return;
-    // Only allow drag within the same group.
-    if (pinned.has(fromName) !== pinned.has(toName)) {
+    // Only allow drag within the same group (normal mode).
+    if (!workspaceAggregateMode && pinned.has(fromName) !== pinned.has(toName)) {
       if (e.dataTransfer) e.dataTransfer.dropEffect = 'none';
       setDragIndicator(null);
       return;
     }
     if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
-    const currentFromIdx = orderedSessions.findIndex((s) => s.name === fromName);
+    const currentFromIdx = renderItems.findIndex((s) => s.tabKey === fromName);
     if (currentFromIdx === -1 || currentFromIdx === idx) {
       setDragIndicator(null);
       return;
     }
     setDragIndicator({ idx, position: currentFromIdx < idx ? 'after' : 'before' });
-  }, [pinned, orderedSessions]);
+  }, [pinned, renderItems, workspaceAggregateMode]);
 
   const onDrop = useCallback((e: DragEvent, dropIdx: number) => {
     e.preventDefault();
@@ -711,17 +834,17 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     dragIdx.current = null;
     dragName.current = null;
 
-    const fromName = capturedName ?? (fallbackIdx !== null ? orderedSessions[fallbackIdx]?.name ?? null : null);
-    const toName = orderedSessions[dropIdx]?.name ?? null;
+    const fromName = capturedName ?? (fallbackIdx !== null ? renderItems[fallbackIdx]?.tabKey ?? null : null);
+    const toName = renderItems[dropIdx]?.tabKey ?? null;
     if (!fromName || !toName || fromName === toName) return;
 
-    const currentFromIdx = orderedSessions.findIndex((s) => s.name === fromName);
+    const currentFromIdx = renderItems.findIndex((s) => s.tabKey === fromName);
     if (currentFromIdx === -1 || currentFromIdx === dropIdx) return;
     commitTabReorder(fromName, toName, currentFromIdx < dropIdx);
-  }, [orderedSessions, commitTabReorder]);
+  }, [renderItems, commitTabReorder]);
 
   const onBarDragOver = useCallback((e: DragEvent) => {
-    const fromName = dragName.current ?? (dragIdx.current !== null ? orderedSessions[dragIdx.current]?.name ?? null : null);
+    const fromName = dragName.current ?? (dragIdx.current !== null ? renderItems[dragIdx.current]?.tabKey ?? null : null);
     if (!fromName) return;
     e.preventDefault();
     const target = resolveTabDropTarget(e.clientX, fromName);
@@ -732,12 +855,12 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     }
     if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
     setDragIndicator({ idx: target.targetIdx, position: target.insertAfter ? 'after' : 'before' });
-  }, [orderedSessions, resolveTabDropTarget]);
+  }, [renderItems, resolveTabDropTarget]);
 
   const onBarDrop = useCallback((e: DragEvent) => {
     const fallbackIdx = dragIdx.current;
     const capturedName = dragName.current;
-    const fromName = capturedName ?? (fallbackIdx !== null ? orderedSessions[fallbackIdx]?.name ?? null : null);
+    const fromName = capturedName ?? (fallbackIdx !== null ? renderItems[fallbackIdx]?.tabKey ?? null : null);
     if (!fromName) return;
     e.preventDefault();
     setDragIndicator(null);
@@ -747,7 +870,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     const target = resolveTabDropTarget(e.clientX, fromName);
     if (!target) return;
     commitTabReorder(fromName, target.toName, target.insertAfter);
-  }, [orderedSessions, resolveTabDropTarget, commitTabReorder]);
+  }, [renderItems, resolveTabDropTarget, commitTabReorder]);
 
   const menuX = ctx ? Math.min(ctx.x, window.innerWidth - 160) : 0;
   const menuY = ctx ? Math.min(ctx.y, window.innerHeight - 260) : 0;
@@ -755,49 +878,98 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
   return (
     <div
       ref={tabBarRef}
-      class={`tab-bar${draggingSession ? ' is-tab-dragging' : ''}`}
+      class={`tab-bar${draggingSession ? ' is-tab-dragging' : ''}${workspaceAggregateMode ? ' is-workspace-aggregate' : ''}`}
       role="tablist"
       onDragOver={(e) => onBarDragOver(e as DragEvent)}
       onDrop={(e) => onBarDrop(e as DragEvent)}
     >
-      {sessions.length === 0 && sessionsLoaded && (
-        <span class="tab-empty">No active sessions</span>
+      {workspaceAggregateMode ? (
+        workspaceAggregateMode.tabs.length === 0 && (
+          <span class="tab-empty workspace-tab-empty" data-testid="workspace-tab-empty">
+            {t('workspace.empty_bar_hint')}
+          </span>
+        )
+      ) : (
+        sessions.length === 0 && sessionsLoaded && (
+          <span class="tab-empty">No active sessions</span>
+        )
       )}
 
-      {orderedSessions.map((s, idx) => {
-        const isActive = s.name === activeSession;
+      {renderItems.map((item, idx) => {
+        const s = item.session;
+        const aggTab = item.aggregateTab;
+        const isActive = aggTab
+          ? (workspaceAggregateMode?.activeServerId === aggTab.serverId && activeSession === aggTab.sessionName)
+          : s.name === activeSession;
         const isBrain = s.role === 'brain';
-        const isPinned = pinned.has(s.name);
-        const alertInProp = s.state === 'idle' && (idleAlerts?.has(s.name) ?? false);
+        const isPinned = aggTab ? false : pinned.has(s.name);
+        const effectiveState = aggTab ? aggTab.state : s.state;
+        const alertAllowed = !aggTab || workspaceAggregateMode?.activeServerId === aggTab.serverId;
+        const alertInProp = alertAllowed && effectiveState === 'idle' && (idleAlerts?.has(s.name) ?? false);
+        const alertKey = item.tabKey;
         if (!alertInProp) {
-          viewedActiveIdleAlertsRef.current.delete(s.name);
+          viewedActiveIdleAlertsRef.current.delete(alertKey);
         } else if (isActive) {
-          viewedActiveIdleAlertsRef.current.add(s.name);
+          viewedActiveIdleAlertsRef.current.add(alertKey);
         }
         // A completion pulse is meaningful only while the session is still idle
         // and has not already been viewed as active. Suppressing stale alerts on
         // deactivation avoids switching `.tab.alert.active` -> `.tab.alert` and
         // replaying the 6-blink red flash when leaving an already-stopped tab.
-        const hasAlert = alertInProp && (isActive || !viewedActiveIdleAlertsRef.current.has(s.name));
-        const stateClass = isWorkingSessionState(s.state) ? 'busy' : s.state === 'idle' ? 'idle' : '';
-        const classes = ['tab', isBrain ? 'brain' : '', s.incognito ? 'incognito' : '', isActive ? 'active' : '', stateClass, hasAlert ? 'alert' : '', isPinned ? 'pinned' : ''].filter(Boolean).join(' ');
+        const hasAlert = alertInProp && (isActive || !viewedActiveIdleAlertsRef.current.has(alertKey));
+        const stateClass = isWorkingSessionState(effectiveState) ? 'busy' : effectiveState === 'idle' ? 'idle' : '';
+        const offlineClass = aggTab && (!aggTab.serverOnline || aggTab.serverMissing || aggTab.sessionMissing)
+          ? 'tab-workspace-offline'
+          : '';
+        const aggStatusKind = aggTab
+          ? (aggTab.serverMissing || aggTab.sessionMissing || !aggTab.serverOnline)
+              ? 'offline'
+              : isWorkingSessionState(aggTab.state)
+                ? 'busy'
+                : aggTab.state === 'idle'
+                  ? 'idle'
+                  : aggTab.state === 'error'
+                    ? 'error'
+                    : 'stopped'
+          : null;
+        const showAggregateDragHandle = Boolean(aggTab && workspaceAggregateMode && workspaceAggregateMode.tabs.length > 1 && renaming !== item.tabKey);
+        const classes = ['tab', isBrain ? 'brain' : '', s.incognito ? 'incognito' : '', isActive ? 'active' : '', stateClass, hasAlert ? 'alert' : '', isPinned ? 'pinned' : '', offlineClass].filter(Boolean).join(' ');
         const dropClass = dragIndicator?.idx === idx
           ? (dragIndicator.position === 'after' ? ' tab-drop-target-after' : ' tab-drop-target')
           : '';
-        const draggingClass = draggingSession === s.name ? ' tab-dragging' : '';
+        const draggingClass = draggingSession === item.tabKey ? ' tab-dragging' : '';
+        const tabTitle = aggTab
+          ? `${aggTab.serverName} · ${s.agentType}${s.agentVersion ? ` ${s.agentVersion}` : ''} — ${aggTab.serverMissing ? t('workspace.server_missing') : aggTab.sessionMissing ? t('workspace.session_missing') : !aggTab.serverOnline ? t('workspace.server_offline') : aggTab.state}`
+          : `${s.agentType}${s.agentVersion ? ` ${s.agentVersion}` : ''} — ${s.state}${isPinned ? ' (pinned)' : ''}`;
 
         return (
           <div
-            key={s.name}
+            key={item.tabKey}
             data-session-name={s.name}
-            class={`tab-wrap${draggingClass}${dropClass}`}
-            draggable={renaming !== s.name}
+            data-tab-key={item.tabKey}
+            data-server-id={aggTab?.serverId}
+            class={`tab-wrap${draggingClass}${dropClass}${showAggregateDragHandle ? ' has-drag-handle' : ''}`}
+            draggable={renaming !== item.tabKey}
             onDragStart={(e) => onDragStart(e as DragEvent, idx)}
             onDragEnd={() => onDragEnd()}
             onDragOver={(e) => onDragOver(e as DragEvent, idx)}
             onDrop={(e) => onDrop(e as DragEvent, idx)}
           >
-            {renaming === s.name ? (
+            {showAggregateDragHandle && aggTab && (
+              <button
+                type="button"
+                class="tab-drag-handle"
+                data-testid={`workspace-tab-drag-handle-${aggTab.tabId}`}
+                aria-label={t('workspace.drag_reorder')}
+                title={t('workspace.drag_reorder')}
+                tabIndex={-1}
+                onPointerDown={(e) => onDragHandlePointerDown(e as PointerEvent, item)}
+                onClick={(e) => e.stopPropagation()}
+              >
+                ⋮⋮
+              </button>
+            )}
+            {renaming === item.tabKey ? (
               <input
                 ref={renameRef}
                 class="tab-rename-input"
@@ -807,7 +979,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                 onKeyDown={(e) => {
                   e.stopPropagation();
                   if (e.key === 'Enter') { e.preventDefault(); commitRename(); }
-                  if (e.key === 'Escape') setRenaming(null);
+                  if (e.key === 'Escape') { renamingSessionNameRef.current = null; setRenaming(null); }
                 }}
                 onBlurCapture={commitRename}
                 onBlur={commitRename}
@@ -823,24 +995,24 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                     clearSuppressNextClick();
                     return;
                   }
-                  selectTab(s.name);
+                  selectTab(item.tabKey);
                 }}
-                onContextMenu={(e) => openCtx(e, s)}
-                onPointerDown={(e) => onTabPointerDown(e as PointerEvent, s)}
+                onContextMenu={(e) => openCtx(e, item)}
+                onPointerDown={(e) => onTabPointerDown(e as PointerEvent, item)}
                 onPointerMove={(e) => onTabPointerMove(e as PointerEvent)}
                 onPointerUp={(e) => onTabPointerUp(e as PointerEvent)}
                 onPointerCancel={(e) => onTabPointerCancel(e as PointerEvent)}
                 onPointerLeave={(e) => onTabPointerCancel(e as PointerEvent)}
-                onMouseDown={(e) => onTabMouseDown(e as MouseEvent, s)}
+                onMouseDown={(e) => onTabMouseDown(e as MouseEvent, item)}
                 onMouseMove={(e) => onTabMouseMove(e as MouseEvent)}
                 onMouseUp={(e) => onTabMouseEnd(e as MouseEvent)}
                 onMouseLeave={onTabMouseLeave}
-                title={`${s.agentType}${s.agentVersion ? ` ${s.agentVersion}` : ''} — ${s.state}${isPinned ? ' (pinned)' : ''}`}
+                title={tabTitle}
               >
                 <span class="tab-top-left-badges">
                   <sup
                     class="session-tab-seq"
-                    data-testid={`session-tab-seq-${s.name}`}
+                    data-testid={aggTab ? `workspace-tab-seq-${aggTab.tabId}` : `session-tab-seq-${s.name}`}
                     aria-hidden="true"
                   >
                     {idx + 1}
@@ -849,8 +1021,23 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                   <SharedStateIndicator state={s.sharedState} compact iconOnly />
                 </span>
                 {isPinned && <span class="tab-pin" aria-hidden="true">📌</span>}
-                {getLabel(s)}
-                {s.state === 'error' && (
+                {aggTab && aggStatusKind && (
+                  <span
+                    class={`tab-status-dot is-${aggStatusKind}`}
+                    data-testid={`workspace-tab-status-${aggTab.tabId}`}
+                    aria-hidden="true"
+                  />
+                )}
+                {aggTab && (
+                  <span
+                    class={`tab-server-badge${aggTab.serverOnline && !aggTab.serverMissing ? '' : ' is-offline'}`}
+                    data-testid={`workspace-tab-server-${aggTab.tabId}`}
+                  >
+                    {aggTab.serverName}
+                  </span>
+                )}
+                <span class="tab-label-text">{aggTab ? aggTab.displayLabel : getLabel(s)}</span>
+                {effectiveState === 'error' && (
                   <span
                     class="tab-session-error"
                     role="img"
@@ -860,7 +1047,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                     ⚠️
                   </span>
                 )}
-                {p2pSessionLabels?.has(s.name) && <span class="p2p-tag">{t('session.p2p_tag')}</span>}
+                {!aggTab && p2pSessionLabels?.has(s.name) && <span class="p2p-tag">{t('session.p2p_tag')}</span>}
                 {/* tool call indicator removed — too flashy */}
               </button>
             )}
@@ -868,11 +1055,121 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
         );
       })}
 
-      {onNewSession && (
-        <button class="tab-add-btn" onClick={onNewSession} title={t('session.new_btn', 'New session')}>＋</button>
+      {workspaceAggregateMode ? (
+        <button
+          type="button"
+          class="tab-add-btn workspace-tab-add-btn"
+          data-testid="workspace-add-session-btn"
+          onClick={workspaceAggregateMode.onOpenPicker}
+          title={t('workspace.add_sessions')}
+          aria-label={t('workspace.add_sessions')}
+        >
+          ＋
+        </button>
+      ) : (
+        onNewSession && (
+          <button class="tab-add-btn" onClick={onNewSession} title={t('session.new_btn', 'New session')}>＋</button>
+        )
       )}
 
       {ctx && (() => {
+        const ctxAgg = ctx.aggregateTab;
+        if (ctxAgg && workspaceAggregateMode) {
+          const isLiveActiveServer = Boolean(
+            ctxAgg.liveSession
+            && workspaceAggregateMode.activeServerId === ctxAgg.serverId
+            && !ctxAgg.serverMissing
+            && !ctxAgg.sessionMissing,
+          );
+          const projectHasPinned = isLiveActiveServer && sessions.some((s) => s.project === ctx.session.project && pinned.has(s.name));
+          const canCloneSession = isLiveActiveServer
+            && ctx.session.role === 'brain'
+            && !ctx.session.name.startsWith('deck_sub_')
+            && ctx.session.userCreated !== false
+            && (!canCloneSessionProp || canCloneSessionProp(ctx.session));
+          return (
+            <div ref={menuRef} class="tab-context-menu" style={{ left: menuX, top: menuY }}>
+              <button
+                class="menu-item session-action-menu-item"
+                data-testid={`tab-ctx-workspace-remove-${ctxAgg.tabId}`}
+                onClick={() => {
+                  workspaceAggregateMode.onRemoveTab(ctxAgg);
+                  setCtx(null);
+                }}
+              >
+                <SessionActionMenuIcon kind="workspace-remove" />
+                <span class="session-action-menu-label">{t('workspace.remove_from')}</span>
+              </button>
+              {!ctxAgg.serverMissing && (
+                <button
+                  class="menu-item session-action-menu-item"
+                  data-testid={`tab-ctx-workspace-jump-${ctxAgg.tabId}`}
+                  onClick={() => {
+                    workspaceAggregateMode.onJumpToServer(ctxAgg);
+                    setCtx(null);
+                  }}
+                >
+                  <SessionActionMenuIcon kind="jump-server" />
+                  <span class="session-action-menu-label">{t('workspace.jump_to_server')}</span>
+                </button>
+              )}
+              {isLiveActiveServer && (
+                <>
+                  <div class="menu-divider" />
+                  <button class="menu-item session-action-menu-item" onClick={() => { onRestartProject(ctx.session.project); setCtx(null); }}>
+                    <SessionActionMenuIcon kind="restart" />
+                    <span class="session-action-menu-label">{t('session.restart_plain', 'Restart')}</span>
+                  </button>
+                  <button class="menu-item session-action-menu-item" onClick={() => { onRestartProject(ctx.session.project, true); setCtx(null); }}>
+                    <SessionActionMenuIcon kind="new" />
+                    <span class="session-action-menu-label">{t('session.start_fresh', 'Start fresh')}</span>
+                  </button>
+                  <button class="menu-item session-action-menu-item" onClick={() => startRename(ctx.session, ctxAgg.tabId)}>
+                    <SessionActionMenuIcon kind="rename" />
+                    <span class="session-action-menu-label">{t('session.rename_plain', 'Rename')}</span>
+                  </button>
+                  {onOpenSessionSettings && (
+                    <button class="menu-item session-action-menu-item" onClick={() => { onOpenSessionSettings(ctx.session); setCtx(null); }}>
+                      <SessionActionMenuIcon kind="settings" />
+                      <span class="session-action-menu-label">{t('session.settings', 'Settings')}</span>
+                    </button>
+                  )}
+                  {onCloneSession && canCloneSession && (
+                    <button class="menu-item session-action-menu-item" onClick={() => { onCloneSession(ctx.session); setCtx(null); }}>
+                      <SessionActionMenuIcon kind="clone" />
+                      <span class="session-action-menu-label">{t('session.clone.menu', 'Copy session')}</span>
+                    </button>
+                  )}
+                  {onShareSession && (
+                    <button class="menu-item session-action-menu-item" onClick={() => { onShareSession(ctx.session); setCtx(null); }}>
+                      <SessionActionMenuIcon kind="share" />
+                      <span class="session-action-menu-label">{t('share.menu.shareTab')}</span>
+                    </button>
+                  )}
+                  {canStopProject && (
+                    <>
+                      <div class="menu-divider" />
+                      <button
+                        class="menu-item session-action-menu-item menu-item-danger"
+                        disabled={projectHasPinned}
+                        title={projectHasPinned ? t('session.unpin_to_stop') : undefined}
+                        onClick={() => {
+                          if (projectHasPinned) return;
+                          setStopConfirmProject(ctx.session.project);
+                          setStopConfirmLevel(0);
+                          setCtx(null);
+                        }}
+                      >
+                        <SessionActionMenuIcon kind={projectHasPinned ? 'unpin' : 'stop'} />
+                        <span class="session-action-menu-label">{projectHasPinned ? t('session.unpin_to_stop') : t('session.stop_plain', 'Stop')}</span>
+                      </button>
+                    </>
+                  )}
+                </>
+              )}
+            </div>
+          );
+        }
         // Pinned tabs can't be stopped — user must unpin first. Check both the
         // right-clicked session and any sibling sessions of the same project,
         // since `Stop` terminates the whole project (all its tmux processes).
@@ -881,12 +1178,43 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
           && !ctx.session.name.startsWith('deck_sub_')
           && ctx.session.userCreated !== false
           && (!canCloneSessionProp || canCloneSessionProp(ctx.session));
+        const inWorkspaceAggregate = Boolean(
+          workspaceAggregateServerId
+          && hasWorkspaceAggregateItem(workspaceAggregateItems ?? [], workspaceAggregateServerId, ctx.session.name),
+        );
+        const canToggleWorkspaceAggregate = Boolean(
+          onToggleWorkspaceAggregate
+          && workspaceAggregateServerId
+          && !ctx.session.name.startsWith('deck_sub_'),
+        );
         return (
         <div ref={menuRef} class="tab-context-menu" style={{ left: menuX, top: menuY }}>
           <button class="menu-item session-action-menu-item" onClick={() => togglePin(ctx.session.name)}>
             <SessionActionMenuIcon kind={pinned.has(ctx.session.name) ? 'unpin' : 'pin'} />
             <span class="session-action-menu-label">{pinned.has(ctx.session.name) ? t('session.unpin_plain', 'Unpin') : t('session.pin_plain', 'Pin')}</span>
           </button>
+          {canToggleWorkspaceAggregate && (
+            <button
+              class="menu-item session-action-menu-item"
+              data-testid={`tab-ctx-workspace-toggle-${ctx.session.name}`}
+              onClick={() => {
+                onToggleWorkspaceAggregate!({
+                  serverId: workspaceAggregateServerId!,
+                  serverName: workspaceAggregateServerName ?? undefined,
+                  sessionName: ctx.session.name,
+                  label: ctx.session.label ?? undefined,
+                  project: ctx.session.project,
+                  agentType: ctx.session.agentType,
+                });
+                setCtx(null);
+              }}
+            >
+              <SessionActionMenuIcon kind={inWorkspaceAggregate ? 'workspace-remove' : 'workspace-add'} />
+              <span class="session-action-menu-label">
+                {inWorkspaceAggregate ? t('workspace.remove_from') : t('workspace.add_to')}
+              </span>
+            </button>
+          )}
           <div class="menu-divider" />
           <button class="menu-item session-action-menu-item" onClick={() => { onRestartProject(ctx.session.project); setCtx(null); }}>
             <SessionActionMenuIcon kind="restart" />
@@ -1029,6 +1357,21 @@ function SessionTabsImpl(props: Props) {
   return <SessionTabsWithOwnPref {...props} />;
 }
 
+function sameAggregateMode(
+  a: WorkspaceAggregateTabsProps | null | undefined,
+  b: WorkspaceAggregateTabsProps | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.activeServerId === b.activeServerId
+    && a.tabs === b.tabs
+    && a.onSelectTab === b.onSelectTab
+    && a.onReorder === b.onReorder
+    && a.onRemoveTab === b.onRemoveTab
+    && a.onJumpToServer === b.onJumpToServer
+    && a.onOpenPicker === b.onOpenPicker;
+}
+
 export const SessionTabs = memo(SessionTabsImpl, (prev, next) => (
   sameTabSessions(prev.sessions, next.sessions)
   && prev.activeSession === next.activeSession
@@ -1045,4 +1388,9 @@ export const SessionTabs = memo(SessionTabsImpl, (prev, next) => (
   && prev.tabOrder === next.tabOrder
   && prev.setTabOrder === next.setTabOrder
   && prev.tabOrderHydrated === next.tabOrderHydrated
+  && sameAggregateMode(prev.workspaceAggregateMode, next.workspaceAggregateMode)
+  && prev.workspaceAggregateServerId === next.workspaceAggregateServerId
+  && prev.workspaceAggregateServerName === next.workspaceAggregateServerName
+  && prev.workspaceAggregateItems === next.workspaceAggregateItems
+  && prev.onToggleWorkspaceAggregate === next.onToggleWorkspaceAggregate
 ));

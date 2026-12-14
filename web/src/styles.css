@@ -36198,6 +36198,460 @@ html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb:hover {
   font-size: 13.5px;
 }
 
+/* ── Workspace Aggregate View & Cross-Server Picker ─────────────────────── */
+.server-icon-workspace {
+  position: relative;
+  color: #67e8f9;
+  border-color: rgba(34, 211, 238, 0.34);
+  background: linear-gradient(180deg, rgba(8, 145, 178, 0.16), rgba(15, 23, 42, 0.65));
+}
+.server-icon-workspace:hover {
+  border-color: rgba(34, 211, 238, 0.6);
+  color: #cffafe;
+}
+.server-icon-workspace-count {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: #0891b2;
+  border: 1px solid #22d3ee;
+  color: #ecfeff;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 12px;
+  text-align: center;
+  box-sizing: border-box;
+  pointer-events: none;
+}
+
+.mobile-server-workspace-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  grid-column: 1 / -1;
+  width: 100%;
+  min-width: 0;
+  padding: 10px 14px;
+  background: rgba(34, 211, 238, 0.04);
+  border: none;
+  border-bottom: 1px solid rgba(34, 211, 238, 0.16);
+  color: #e2e8f0;
+  font-size: 13px;
+  font-weight: 600;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.server-workspace-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 8px 16px;
+  cursor: pointer;
+  color: #e2e8f0;
+  border-left: 3px solid transparent;
+  border-top: none;
+  border-right: none;
+  border-bottom: 1px solid rgba(34, 211, 238, 0.16);
+  background: rgba(34, 211, 238, 0.04);
+  transition: color 0.15s, background 0.15s, border-color 0.15s, box-shadow 0.15s;
+  font-size: 13px;
+  font-weight: 600;
+  font-family: inherit;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mobile-server-workspace-item:hover,
+.server-workspace-item:hover {
+  background: rgba(34, 211, 238, 0.1);
+}
+.mobile-server-workspace-item.active,
+.server-workspace-item.active {
+  background: linear-gradient(90deg, rgba(34, 211, 238, 0.18), rgba(29, 78, 216, 0.14));
+  border-left-color: #22d3ee;
+  color: #ecfeff;
+}
+.mobile-server-workspace-icon,
+.server-item-workspace-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #22d3ee;
+  flex-shrink: 0;
+}
+.workspace-entry-count-badge {
+  margin-left: auto;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(34, 211, 238, 0.16);
+  border: 1px solid rgba(34, 211, 238, 0.32);
+  color: #67e8f9;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+  flex-shrink: 0;
+}
+
+.tab-server-badge {
+  display: inline-flex;
+  align-items: center;
+  max-width: 84px;
+  padding: 1px 6px;
+  margin-right: 4px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: #67e8f9;
+  background: rgba(34, 211, 238, 0.14);
+  border: 1px solid rgba(34, 211, 238, 0.28);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.tab.active .tab-server-badge {
+  color: #cffafe;
+  background: rgba(34, 211, 238, 0.24);
+  border-color: rgba(34, 211, 238, 0.48);
+}
+.tab-server-badge.is-offline {
+  color: #94a3b8;
+  background: rgba(148, 163, 184, 0.12);
+  border-color: rgba(148, 163, 184, 0.24);
+}
+.tab-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  margin-right: 4px;
+}
+.tab-status-dot.is-busy {
+  background: #38bdf8;
+  box-shadow: 0 0 6px rgba(56, 189, 248, 0.7);
+}
+.tab-status-dot.is-idle {
+  background: #4ade80;
+}
+.tab-status-dot.is-error {
+  background: #f87171;
+}
+.tab-status-dot.is-offline,
+.tab-status-dot.is-stopped {
+  background: #64748b;
+}
+.tab-wrap.has-drag-handle {
+  display: inline-flex;
+  align-items: center;
+}
+.tab-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  padding: 0 4px;
+  margin-right: 2px;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.65);
+  color: #94a3b8;
+  font-size: 11px;
+  line-height: 1;
+  letter-spacing: -1px;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  flex-shrink: 0;
+}
+.tab-drag-handle:hover,
+.tab-drag-handle:active {
+  color: #22d3ee;
+  border-color: rgba(34, 211, 238, 0.5);
+  cursor: grabbing;
+}
+.tab-workspace-offline {
+  opacity: 0.72;
+}
+.tab-label-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workspace-tab-empty {
+  padding-right: 6px;
+}
+
+.workspace-empty-state,
+.workspace-degraded-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 28px 20px;
+  text-align: center;
+  color: #94a3b8;
+}
+.workspace-empty-icon {
+  width: 56px;
+  height: 56px;
+  border-radius: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #22d3ee;
+  background: rgba(34, 211, 238, 0.1);
+  border: 1px solid rgba(34, 211, 238, 0.24);
+}
+.workspace-empty-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: #e2e8f0;
+}
+.workspace-empty-desc {
+  max-width: 420px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: #94a3b8;
+}
+
+.workspace-picker-dialog {
+  max-width: 520px;
+  max-height: min(82vh, 640px);
+  padding: 18px;
+  gap: 12px;
+}
+.workspace-picker-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.workspace-picker-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.workspace-picker-title-icon {
+  color: #22d3ee;
+  flex-shrink: 0;
+}
+.workspace-picker-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: #f8fafc;
+}
+.workspace-picker-close {
+  background: transparent;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 8px;
+  color: #94a3b8;
+  width: 28px;
+  height: 28px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.workspace-picker-close:hover {
+  color: #f8fafc;
+  border-color: rgba(255, 255, 255, 0.28);
+}
+.workspace-picker-search-wrap {
+  display: flex;
+}
+.workspace-picker-search {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 11px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #0b1018;
+  color: #f8fafc;
+  font-size: 13px;
+  outline: none;
+}
+.workspace-picker-search:focus {
+  border-color: rgba(34, 211, 238, 0.65);
+}
+.workspace-picker-list {
+  flex: 1 1 auto;
+  min-height: 160px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-right: 2px;
+}
+.workspace-picker-empty {
+  padding: 28px 12px;
+  text-align: center;
+  font-size: 13px;
+  color: #64748b;
+}
+.workspace-picker-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.workspace-picker-group-header {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #cbd5e1;
+  padding: 2px 4px;
+}
+.workspace-picker-server-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.workspace-picker-server-dot.is-online {
+  background: #4ade80;
+}
+.workspace-picker-server-dot.is-offline {
+  background: #64748b;
+}
+.workspace-picker-group-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workspace-picker-group-status {
+  font-size: 11px;
+  font-weight: 500;
+  color: #94a3b8;
+  background: rgba(148, 163, 184, 0.12);
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+.workspace-picker-group-count {
+  margin-left: auto;
+  font-size: 11px;
+  color: #64748b;
+}
+.workspace-picker-group-items {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.workspace-picker-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(15, 23, 42, 0.55);
+  color: #e2e8f0;
+  text-align: left;
+  cursor: pointer;
+  font-family: inherit;
+}
+.workspace-picker-item:hover {
+  border-color: rgba(34, 211, 238, 0.35);
+  background: rgba(15, 23, 42, 0.85);
+}
+.workspace-picker-item.is-selected {
+  border-color: rgba(34, 211, 238, 0.55);
+  background: rgba(8, 145, 178, 0.16);
+}
+.workspace-picker-item.is-missing {
+  opacity: 0.72;
+}
+.workspace-picker-checkbox {
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  border: 1px solid rgba(148, 163, 184, 0.5);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  color: #082f49;
+  flex-shrink: 0;
+}
+.workspace-picker-checkbox.is-checked {
+  background: #22d3ee;
+  border-color: #22d3ee;
+}
+.workspace-picker-agent {
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.workspace-picker-item-main {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.workspace-picker-item-title {
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workspace-picker-item-sub {
+  font-size: 11px;
+  color: #94a3b8;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workspace-picker-state-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.workspace-picker-state-dot.is-busy {
+  background: #38bdf8;
+}
+.workspace-picker-state-dot.is-idle {
+  background: #4ade80;
+}
+.workspace-picker-state-dot.is-stopped {
+  background: #64748b;
+}
+.workspace-picker-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+.workspace-picker-selected-count {
+  font-size: 12px;
+  color: #94a3b8;
+}
+
 
 /* ── Global Apple Liquid Glass Shell ────────────────────────────────────────── */
 /* Applies the Apple Liquid Glass outer shell chrome globally across Developer Mode

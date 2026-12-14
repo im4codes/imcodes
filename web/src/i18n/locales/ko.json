@@ -6702,5 +6702,29 @@
       "error_account_inactive": "계정이 활성화되지 않았습니다.",
       "error_generic": "QR 요청 처리에 실패했습니다. 다시 시도하세요."
     }
+  },
+  "workspace": {
+    "title": "워크스페이스",
+    "add_to": "워크스페이스에 추가",
+    "remove_from": "워크스페이스에서 제거",
+    "jump_to_server": "소속 서버로 이동",
+    "add_sessions": "세션 추가",
+    "picker_title": "워크스페이스에 세션 추가",
+    "picker_search": "서버 또는 세션 검색...",
+    "picker_empty": "일치하는 메인 세션이 없습니다",
+    "picker_count": "{{count}}개 선택됨",
+    "empty_title": "워크스페이스가 비어 있습니다",
+    "empty_desc": "여러 서버의 자주 쓰는 메인 세션을 이곳에 모아 서버 전환 없이 바로 이동할 수 있습니다.",
+    "empty_bar_hint": "워크스페이스에 세션이 없습니다",
+    "server_offline": "서버 오프라인",
+    "server_missing": "서버를 사용할 수 없음",
+    "session_missing": "세션을 찾을 수 없음",
+    "loading_sessions": "세션 불러오는 중...",
+    "done": "완료",
+    "drag_reorder": "드래그하여 순서 변경",
+    "waiting_for_daemon": "데몬 대기 중...",
+    "connecting": "연결 중...",
+    "open_failed": "세션을 불러오지 못했습니다",
+    "retry": "다시 시도"
   }
 }

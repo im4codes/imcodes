@@ -8,6 +8,7 @@ import { SharedStateIndicator } from './SharedStateIndicator.js';
 import { PushStatusBadge } from './PushStatusBadge.js';
 import { isDaemonUpgradeAvailable } from '@shared/daemon-upgrade.js';
 import { buildServerIconLabels } from '@shared/server-icon-label.js';
+import { WorkspaceIcon } from './SessionActionMenuIcon.js';
 
 interface ServerInfo {
   id: string;
@@ -45,6 +46,9 @@ interface Props {
   foldedOpen?: boolean;
   onToggleFolded?: () => void;
   pushEnabledServerIds?: ReadonlySet<string>;
+  workspaceAggregateActive?: boolean;
+  workspaceAggregateCount?: number;
+  onSelectWorkspaceAggregate?: () => void;
 }
 
 export function ServerIconBar({
@@ -68,6 +72,9 @@ export function ServerIconBar({
   foldedOpen = false,
   onToggleFolded,
   pushEnabledServerIds,
+  workspaceAggregateActive = false,
+  workspaceAggregateCount = 0,
+  onSelectWorkspaceAggregate,
 }: Props) {
   const { t } = useTranslation();
   // One short label per server, unique across the list; recomputed when a server is added, renamed or removed.
@@ -75,7 +82,7 @@ export function ServerIconBar({
   const labels = useMemo(() => buildServerIconLabels(servers.map((server) => server.name)), [namesKey]);
 
   const renderServer = (server: ServerInfo, label: (typeof labels)[number], sequenceNumber?: number) => {
-    const isActive = server.id === activeServerId;
+    const isActive = !workspaceAggregateActive && server.id === activeServerId;
     const presence = getServerPresence(server);
     const presenceColor = presence === 'online' ? '#4ade80' : presence === 'offline' ? '#475569' : '#94a3b8';
     const presenceLabel = presence === 'online'
@@ -208,13 +215,31 @@ export function ServerIconBar({
           {sidebarCollapsed ? '☰' : '‹'}
         </button>
       )}
+      {onSelectWorkspaceAggregate && (
+        <button
+          type="button"
+          class={`server-icon server-icon-workspace${workspaceAggregateActive ? ' server-icon-active' : ''}`}
+          data-testid="server-icon-workspace"
+          title={t('workspace.title')}
+          aria-label={t('workspace.title')}
+          aria-pressed={workspaceAggregateActive}
+          onClick={onSelectWorkspaceAggregate}
+        >
+          <WorkspaceIcon size={18} />
+          {workspaceAggregateCount > 0 && (
+            <span class="server-icon-workspace-count" data-testid="server-icon-workspace-count">
+              {workspaceAggregateCount}
+            </span>
+          )}
+        </button>
+      )}
       {visibleIcons}
       {onToggleFolded && (
         <FoldedServerToggle
           compact
           count={foldedServers.length}
           open={foldedOpen}
-          containsActive={foldedServers.some(({ server }) => server.id === activeServerId)}
+          containsActive={!workspaceAggregateActive && foldedServers.some(({ server }) => server.id === activeServerId)}
           onToggle={onToggleFolded}
         />
       )}

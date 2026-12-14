@@ -1,0 +1,318 @@
+/**
+ * @vitest-environment jsdom
+ */
+import { beforeEach, describe, expect, it } from 'vitest';
+import { WORKSPACE_AGGREGATE_MAX_ITEMS } from '@shared/workspace-aggregate.js';
+import type { GlobalTaskBrainSummary } from '@shared/global-task-mode.js';
+import type { UnifiedServerItem } from '../src/unified-server-projection.js';
+import type { SessionInfo } from '../src/types.js';
+import {
+  DEFAULT_WORKSPACE_AGGREGATE_PREFERENCE,
+  addWorkspaceAggregateItem,
+  decodeWorkspaceAggregateTabId,
+  encodeWorkspaceAggregateTabId,
+  hasWorkspaceAggregateItem,
+  normalizeWorkspaceAggregateItems,
+  normalizeWorkspaceAggregatePreference,
+  readWorkspaceAggregateViewActive,
+  removeWorkspaceAggregateItem,
+  reorderWorkspaceAggregateItems,
+  resolveWorkspaceAggregateTabs,
+  toggleWorkspaceAggregateItem,
+  writeWorkspaceAggregateViewActive,
+} from '../src/workspace-aggregate.js';
+
+function makeServer(overrides: Partial<UnifiedServerItem> & { id: string; name: string }): UnifiedServerItem {
+  return {
+    status: 'online',
+    lastHeartbeatAt: Date.now(),
+    createdAt: 1000,
+    isSharedIn: false,
+    online: true,
+    ...overrides,
+  };
+}
+
+describe('workspace-aggregate pure helpers', () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it('normalizes, deduplicates by (serverId, sessionName), filters invalid/sub-sessions, and preserves distinct servers with same sessionName', () => {
+    const raw = {
+      version: 1,
+      items: [
+        { serverId: 'srv-1', sessionName: 'deck_cd_brain', serverName: 'k1-srv', label: 'CodeDeck', addedAt: 100 },
+        { serverId: 'srv-1', sessionName: 'deck_cd_brain', serverName: 'k1-srv', label: 'Dup', addedAt: 200 },
+        { serverId: 'srv-2', sessionName: 'deck_cd_brain', serverName: 'mini', label: 'CodeDeck Mini', addedAt: 300 },
+        { serverId: 'srv-1', sessionName: 'deck_sub_abc', addedAt: 400 },
+        { serverId: '', sessionName: 'deck_x_brain', addedAt: 500 },
+        null,
+        { serverId: 'srv-1', sessionName: '   ' },
+      ],
+    };
+    const pref = normalizeWorkspaceAggregatePreference(raw);
+    expect(pref.version).toBe(1);
+    expect(pref.items).toHaveLength(2);
+    expect(pref.items[0]).toMatchObject({ serverId: 'srv-1', sessionName: 'deck_cd_brain', label: 'CodeDeck' });
+    expect(pref.items[1]).toMatchObject({ serverId: 'srv-2', sessionName: 'deck_cd_brain', label: 'CodeDeck Mini' });
+    expect(normalizeWorkspaceAggregatePreference(null)).toEqual(DEFAULT_WORKSPACE_AGGREGATE_PREFERENCE);
+  });
+
+  it('enforces WORKSPACE_AGGREGATE_MAX_ITEMS cap', () => {
+    const many = Array.from({ length: WORKSPACE_AGGREGATE_MAX_ITEMS + 10 }, (_, idx) => ({
+      serverId: `srv-${idx}`,
+      sessionName: `deck_p${idx}_brain`,
+      addedAt: idx,
+    }));
+    const normalized = normalizeWorkspaceAggregateItems(many);
+    expect(normalized).toHaveLength(WORKSPACE_AGGREGATE_MAX_ITEMS);
+  });
+
+  it('adds idempotently, toggles, and removes strictly by (serverId, sessionName)', () => {
+    let items = addWorkspaceAggregateItem([], {
+      serverId: 'srv-1',
+      sessionName: 'deck_cd_brain',
+      serverName: 'k1-srv',
+      label: 'Brain 1',
+      addedAt: 10,
+    });
+    items = addWorkspaceAggregateItem(items, {
+      serverId: 'srv-2',
+      sessionName: 'deck_cd_brain',
+      serverName: 'mini',
+      label: 'Brain 2',
+      addedAt: 20,
+    });
+    // Re-adding existing item updates metadata without duplicating or moving
+    items = addWorkspaceAggregateItem(items, {
+      serverId: 'srv-1',
+      sessionName: 'deck_cd_brain',
+      serverName: 'k1-srv',
+      label: 'Brain 1 Renamed',
+      addedAt: 999,
+    });
+    expect(items).toHaveLength(2);
+    expect(items[0]?.label).toBe('Brain 1 Renamed');
+    expect(items[0]?.addedAt).toBe(10);
+    expect(hasWorkspaceAggregateItem(items, 'srv-1', 'deck_cd_brain')).toBe(true);
+    expect(hasWorkspaceAggregateItem(items, 'srv-2', 'deck_cd_brain')).toBe(true);
+
+    // Removing srv-1 leaves srv-2 intact
+    const removed = removeWorkspaceAggregateItem(items, 'srv-1', 'deck_cd_brain');
+    expect(removed).toHaveLength(1);
+    expect(removed[0]?.serverId).toBe('srv-2');
+
+    const toggled = toggleWorkspaceAggregateItem(removed, {
+      serverId: 'srv-2',
+      sessionName: 'deck_cd_brain',
+    });
+    expect(toggled.added).toBe(false);
+    expect(toggled.items).toHaveLength(0);
+  });
+
+  it('reorders items cleanly forward and backward using composite tabId encode/decode', () => {
+    const items = [
+      { serverId: 'srv-1', sessionName: 'deck_cd_brain', addedAt: 1 },
+      { serverId: 'srv-2', sessionName: 'deck_cd_brain', addedAt: 2 },
+      { serverId: 'srv-3', sessionName: 'deck_ops_brain', addedAt: 3 },
+    ];
+    const id1 = encodeWorkspaceAggregateTabId('srv-1', 'deck_cd_brain');
+    const id2 = encodeWorkspaceAggregateTabId('srv-2', 'deck_cd_brain');
+    const id3 = encodeWorkspaceAggregateTabId('srv-3', 'deck_ops_brain');
+    expect(id1).not.toBe(id2);
+    expect(decodeWorkspaceAggregateTabId(id1)).toEqual({ serverId: 'srv-1', sessionName: 'deck_cd_brain' });
+
+    const movedForward = reorderWorkspaceAggregateItems(
+      items,
+      decodeWorkspaceAggregateTabId(id1)!,
+      decodeWorkspaceAggregateTabId(id3)!,
+      true,
+    );
+    expect(movedForward.map((it) => `${it.serverId}:${it.sessionName}`)).toEqual([
+      'srv-2:deck_cd_brain',
+      'srv-3:deck_ops_brain',
+      'srv-1:deck_cd_brain',
+    ]);
+
+    const movedBack = reorderWorkspaceAggregateItems(
+      movedForward,
+      decodeWorkspaceAggregateTabId(id1)!,
+      decodeWorkspaceAggregateTabId(id2)!,
+      false,
+    );
+    expect(movedBack.map((it) => `${it.serverId}:${it.sessionName}`)).toEqual([
+      'srv-1:deck_cd_brain',
+      'srv-2:deck_cd_brain',
+      'srv-3:deck_ops_brain',
+    ]);
+  });
+
+  it('resolves live active sessions, cross-server brains, and degrades gracefully for offline/deleted servers or stopped sessions', () => {
+    const servers: UnifiedServerItem[] = [
+      makeServer({ id: 'srv-1', name: 'k1-srv', online: true }),
+      makeServer({ id: 'srv-2', name: 'mini', online: false, status: 'offline', lastHeartbeatAt: null }),
+    ];
+    const brains: GlobalTaskBrainSummary[] = [
+      {
+        serverId: 'srv-2',
+        serverName: 'mini',
+        serverOnline: false,
+        sessionName: 'deck_cd_brain',
+        projectName: 'imcodes',
+        label: 'Mini Brain',
+        state: 'idle',
+        agentType: 'codex-sdk',
+      },
+    ];
+    const activeSessions: SessionInfo[] = [
+      {
+        name: 'deck_cd_brain',
+        project: 'imcodes',
+        role: 'brain',
+        agentType: 'claude-code',
+        state: 'running',
+        label: 'Primary Brain',
+      },
+    ];
+    const resolved = resolveWorkspaceAggregateTabs({
+      items: [
+        { serverId: 'srv-1', sessionName: 'deck_cd_brain', addedAt: 1 },
+        { serverId: 'srv-2', sessionName: 'deck_cd_brain', addedAt: 2 },
+        { serverId: 'srv-1', sessionName: 'deck_gone_brain', label: 'Gone', addedAt: 3 },
+        { serverId: 'srv-deleted', sessionName: 'deck_old_brain', serverName: 'old-box', label: 'Old', addedAt: 4 },
+      ],
+      servers,
+      serversLoaded: true,
+      brains,
+      activeServerId: 'srv-1',
+      activeServerSessions: activeSessions,
+      activeServerSessionsLoaded: true,
+    });
+
+    expect(resolved[0]).toMatchObject({
+      serverId: 'srv-1',
+      serverName: 'k1-srv',
+      serverOnline: true,
+      serverMissing: false,
+      sessionMissing: false,
+      displayLabel: 'Primary Brain',
+      state: 'running',
+    });
+    expect(resolved[1]).toMatchObject({
+      serverId: 'srv-2',
+      serverName: 'mini',
+      serverOnline: false,
+      serverMissing: false,
+      sessionMissing: false,
+      displayLabel: 'Mini Brain',
+      state: 'stopped',
+    });
+    expect(resolved[2]).toMatchObject({
+      serverId: 'srv-1',
+      sessionName: 'deck_gone_brain',
+      serverMissing: false,
+      sessionMissing: true,
+      state: 'stopped',
+    });
+    expect(resolved[3]).toMatchObject({
+      serverId: 'srv-deleted',
+      serverName: 'old-box',
+      serverOnline: false,
+      serverMissing: true,
+      sessionMissing: true,
+      state: 'stopped',
+    });
+  });
+
+  it('isolates persisted aggregate active state per account scope', () => {
+    writeWorkspaceAggregateViewActive('user-a', true);
+    expect(readWorkspaceAggregateViewActive('user-a')).toBe(true);
+    expect(readWorkspaceAggregateViewActive('user-b')).toBe(false);
+    writeWorkspaceAggregateViewActive('user-a', false);
+    expect(readWorkspaceAggregateViewActive('user-a')).toBe(false);
+  });
+
+  it('prefers live globalTaskModeStore brain state over stale REST cache on non-active servers and degrades offline/stopped', () => {
+    const servers: UnifiedServerItem[] = [
+      makeServer({ id: 'srv-1', name: 'k1-srv', online: true }),
+      makeServer({ id: 'srv-2', name: 'mini', online: true }),
+      makeServer({ id: 'srv-3', name: 'down', status: 'offline', online: false, lastHeartbeatAt: null }),
+    ];
+    const cached = new Map<string, SessionInfo[]>([
+      ['srv-2', [{ name: 'deck_mini_brain', project: 'mini', role: 'brain', agentType: 'codex-sdk', state: 'idle', label: 'Cached Mini' }]],
+      ['srv-3', [{ name: 'deck_down_brain', project: 'down', role: 'brain', agentType: 'claude-code', state: 'running', label: 'Stale Down' }]],
+    ]);
+    const brains: GlobalTaskBrainSummary[] = [
+      { serverId: 'srv-2', serverName: 'mini', serverOnline: true, sessionName: 'deck_mini_brain', projectName: 'mini', label: 'Live Mini', state: 'running', agentType: 'codex-sdk' },
+      { serverId: 'srv-3', serverName: 'down', serverOnline: false, sessionName: 'deck_down_brain', projectName: 'down', label: 'Down', state: 'running', agentType: 'claude-code' },
+    ];
+    const resolved = resolveWorkspaceAggregateTabs({
+      items: [
+        { serverId: 'srv-2', sessionName: 'deck_mini_brain', addedAt: 1 },
+        { serverId: 'srv-3', sessionName: 'deck_down_brain', addedAt: 2 },
+      ],
+      servers,
+      serversLoaded: true,
+      brains,
+      activeServerId: 'srv-1',
+      activeServerSessions: [],
+      activeServerSessionsLoaded: true,
+      cachedServerSessions: cached,
+    });
+    // Live brain 'running' overrides stale REST 'idle'
+    expect(resolved[0]).toMatchObject({ serverId: 'srv-2', state: 'running', displayLabel: 'Live Mini' });
+    // Offline server degrades 'running' to 'stopped'
+    expect(resolved[1]).toMatchObject({ serverId: 'srv-3', serverOnline: false, state: 'stopped' });
+  });
+
+  it('resolves independent grants on the same shared server without cross-grant leakage and flags revoked grants', () => {
+    const now = Date.now();
+    const servers: UnifiedServerItem[] = [
+      makeServer({
+        id: 'srv-shared',
+        name: 'Partner Box',
+        isSharedIn: true,
+        status: 'active',
+        online: true,
+        lastHeartbeatAt: now,
+      }),
+    ];
+    const sharedEntries = [
+      {
+        id: 'entry-a',
+        role: 'participant' as const,
+        status: 'active' as const,
+        serverId: 'srv-shared',
+        serverName: 'Partner Box',
+        target: { kind: 'main' as const, sessionName: 'deck_a_brain' },
+        targetLabel: 'Session A',
+      },
+      {
+        id: 'entry-b',
+        role: 'participant' as const,
+        status: 'revoked' as const,
+        serverId: 'srv-shared',
+        serverName: 'Partner Box',
+        target: { kind: 'main' as const, sessionName: 'deck_b_brain' },
+        targetLabel: 'Session B',
+      },
+    ];
+    const resolved = resolveWorkspaceAggregateTabs({
+      items: [
+        { serverId: 'srv-shared', sessionName: 'deck_a_brain', addedAt: 1 },
+        { serverId: 'srv-shared', sessionName: 'deck_b_brain', addedAt: 2 },
+      ],
+      servers,
+      serversLoaded: true,
+      brains: [],
+      activeServerId: 'srv-other',
+      activeServerSessions: [],
+      activeServerSessionsLoaded: true,
+      sharedEntries,
+      sharedEntriesLoaded: true,
+    });
+    expect(resolved[0]).toMatchObject({ sessionName: 'deck_a_brain', sessionMissing: false, displayLabel: 'Session A' });
+    expect(resolved[1]).toMatchObject({ sessionName: 'deck_b_brain', sessionMissing: true, state: 'stopped' });
+  });
+});

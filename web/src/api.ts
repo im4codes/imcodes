@@ -6886,3 +6886,31 @@ export async function deleteServerAsrService(
     },
   );
 }
+
+export interface ServerSessionRow {
+  name: string;
+  project_name: string;
+  role: string;
+  agent_type: string;
+  agent_version?: string;
+  state: string;
+  error?: string | null;
+  project_dir?: string;
+  runtime_type?: 'process' | 'transport';
+  label?: string | null;
+  description?: string | null;
+}
+
+export async function fetchServerSessions(
+  serverId: string,
+  options?: { signal?: AbortSignal; accountUserId?: string | null },
+): Promise<ServerSessionRow[]> {
+  const data = await apiFetch<{ sessions: ServerSessionRow[] }>(
+    `/api/server/${encodeURIComponent(serverId)}/sessions`,
+    {
+      signal: options?.signal,
+      accountUserId: options?.accountUserId,
+    },
+  );
+  return Array.isArray(data.sessions) ? data.sessions : [];
+}

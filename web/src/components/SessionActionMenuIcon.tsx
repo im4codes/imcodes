@@ -1,4 +1,27 @@
-export type SessionActionIconKind = 'pin' | 'unpin' | 'restart' | 'new' | 'rename' | 'settings' | 'clone' | 'share' | 'stop' | 'close';
+export type SessionActionIconKind = 'pin' | 'unpin' | 'restart' | 'new' | 'rename' | 'settings' | 'clone' | 'share' | 'stop' | 'close' | 'workspace-add' | 'workspace-remove' | 'jump-server';
+
+export function WorkspaceIcon({ size = 16, className }: { size?: number; className?: string }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      class={className}
+      aria-hidden="true"
+      focusable="false"
+    >
+      <rect x="3" y="3" width="7.5" height="7.5" rx="1.6" />
+      <rect x="13.5" y="3" width="7.5" height="7.5" rx="1.6" />
+      <rect x="3" y="13.5" width="7.5" height="7.5" rx="1.6" />
+      <rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.6" />
+    </svg>
+  );
+}
 
 export function SessionActionMenuIcon({ kind }: { kind: SessionActionIconKind }) {
   const common = {
@@ -82,6 +105,30 @@ export function SessionActionMenuIcon({ kind }: { kind: SessionActionIconKind })
           <circle cx="18" cy="19" r="3" />
           <path d="m8.6 13.5 6.8 4" />
           <path d="m15.4 6.5-6.8 4" />
+        </svg>
+      )}
+      {kind === 'workspace-add' && (
+        <svg {...common}>
+          <rect x="3" y="3" width="7" height="7" rx="1.5" />
+          <rect x="14" y="3" width="7" height="7" rx="1.5" />
+          <rect x="3" y="14" width="7" height="7" rx="1.5" />
+          <path d="M17.5 14v7" />
+          <path d="M14 17.5h7" />
+        </svg>
+      )}
+      {kind === 'workspace-remove' && (
+        <svg {...common}>
+          <rect x="3" y="3" width="7" height="7" rx="1.5" />
+          <rect x="14" y="3" width="7" height="7" rx="1.5" />
+          <rect x="3" y="14" width="7" height="7" rx="1.5" />
+          <path d="M14 17.5h7" />
+        </svg>
+      )}
+      {kind === 'jump-server' && (
+        <svg {...common}>
+          <path d="M15 3h6v6" />
+          <path d="M10 14 21 3" />
+          <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
         </svg>
       )}
     </span>

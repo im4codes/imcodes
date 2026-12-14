@@ -6702,5 +6702,29 @@
       "error_account_inactive": "アカウントが有効ではありません。",
       "error_generic": "QRリクエストの確認に失敗しました。再試行してください。"
     }
+  },
+  "workspace": {
+    "title": "ワークスペース",
+    "add_to": "ワークスペースに追加",
+    "remove_from": "ワークスペースから削除",
+    "jump_to_server": "所属サーバーへ移動",
+    "add_sessions": "セッションを追加",
+    "picker_title": "ワークスペースにセッションを追加",
+    "picker_search": "サーバーまたはセッションを検索...",
+    "picker_empty": "一致するメインセッションがありません",
+    "picker_count": "{{count}} 件選択中",
+    "empty_title": "ワークスペースは空です",
+    "empty_desc": "各サーバーのよく使うメインセッションをここにまとめると、サーバーを切り替えずに直接切り替えられます。",
+    "empty_bar_hint": "ワークスペースにセッションがありません",
+    "server_offline": "サーバーはオフラインです",
+    "server_missing": "サーバーが利用できません",
+    "session_missing": "セッションが見つかりません",
+    "loading_sessions": "セッションを読み込み中...",
+    "done": "完了",
+    "drag_reorder": "ドラッグして並び替え",
+    "waiting_for_daemon": "デーモンを待機中...",
+    "connecting": "接続中...",
+    "open_failed": "セッションの読み込みに失敗しました",
+    "retry": "再試行"
   }
 }
