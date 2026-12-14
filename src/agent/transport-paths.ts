@@ -1586,21 +1586,22 @@ export function resolveExecutableForSpawn(
   return { executable: resolved, prependArgs: [] };
 }
 
+const WIN_CMD_METACHARS_RE = /([()\][%!^"`<>&|;, *?\t])/g;
+
 function escapeWindowsCmdArg(value: string): string {
   if (/[\r\n\0]/.test(value)) {
     throw new Error('Control characters are not allowed in Windows batch wrapper arguments');
   }
-  if (value === '') return '""';
-  // Caret-escape cmd.exe metacharacters and whitespace for safe `cmd.exe /d /s /c` forwarding without shell injection.
-  let out = '';
-  for (const ch of value) {
-    if ('&|<>()^%!" \t'.includes(ch)) {
-      out += `^${ch}`;
-    } else {
-      out += ch;
-    }
-  }
-  return out;
+  // qntm.org/cmd double-escape for `cmd.exe /d /s /c` forwarding through `.cmd`/`.bat` (`%*`):
+  // 1) MSVC-escape `\"` and trailing `\` then wrap in `"`...`"`,
+  // 2) double-caret-escape all cmd metacharacters so outer `cmd /c` AND inner `.cmd` batch
+  //    expansion cannot enter unescaped `&|<>%` command splitting or env expansion.
+  const msvcQuoted = `"${value
+    .replace(/(\\*)"/g, '$1$1\\"')
+    .replace(/(\\+)$/, '$1$1')}"`;
+  return msvcQuoted
+    .replace(WIN_CMD_METACHARS_RE, '^$1')
+    .replace(WIN_CMD_METACHARS_RE, '^$1');
 }
 
 export interface PreparedSpawnCommand {
@@ -1628,9 +1629,9 @@ export function prepareSpawnCommand(
     throw new Error('Invalid control characters or quotes in Windows batch wrapper path');
   }
   const comspec = getWindowsEnvValue(env, 'ComSpec') || getWindowsEnvValue(env, 'COMSPEC') || 'C:\\Windows\\System32\\cmd.exe';
-  const quotedExe = `"${resolved.executable.replace(/%/g, '^%')}"`;
+  const escapedExe = resolved.executable.replace(WIN_CMD_METACHARS_RE, '^$1');
   const escapedArgs = combinedArgs.map((arg) => escapeWindowsCmdArg(arg));
-  const innerLine = escapedArgs.length > 0 ? `${quotedExe} ${escapedArgs.join(' ')}` : quotedExe;
+  const innerLine = escapedArgs.length > 0 ? `${escapedExe} ${escapedArgs.join(' ')}` : escapedExe;
   return {
     command: comspec,
     args: ['/d', '/s', '/c', `"${innerLine}"`],

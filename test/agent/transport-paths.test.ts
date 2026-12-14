@@ -1024,22 +1024,29 @@ describe('Windows .cmd unwrapping, prepareSpawnCommand, and Grok/Cursor agent co
     }
   });
 
-  it('routes remaining Windows .cmd/.bat through ComSpec with escaping and rejects CR/LF/NUL control chars', () => {
+  it('routes remaining Windows .cmd/.bat through ComSpec with qntm double-escaping and rejects CR/LF/NUL control chars', () => {
     const tmpDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'win-comspec-'));
     try {
-      const dummyCmd = path.join(tmpDir, 'custom.cmd');
+      const dummyCmd = path.join(tmpDir, 'App (x86)&Co', 'custom.cmd');
+      fs.mkdirSync(path.dirname(dummyCmd), { recursive: true });
       fs.writeFileSync(dummyCmd, '@echo off\r\necho %*\r\n');
       const prepared = prepareSpawnCommand(
         { executable: dummyCmd, prependArgs: ['--flag'] },
-        ['a&b|c', '100%done'],
+        ['a&b|c', '100%done', 'say "a&b"'],
         { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
         'win32',
       );
-      expect(prepared).toEqual({
-        command: 'C:\\Windows\\System32\\cmd.exe',
-        args: ['/d', '/s', '/c', `""${dummyCmd}" --flag a^&b^|c 100^%done"`],
-        windowsVerbatimArguments: true,
-      });
+      expect(prepared.command).toBe('C:\\Windows\\System32\\cmd.exe');
+      expect(prepared.windowsVerbatimArguments).toBe(true);
+      expect(prepared.args.slice(0, 3)).toEqual(['/d', '/s', '/c']);
+      const cmdLine = prepared.args[3]!;
+      expect(cmdLine.startsWith('"') && cmdLine.endsWith('"')).toBe(true);
+      // Exe metachars `(`, ` `, `)`, `&` are caret-escaped cleanly
+      expect(cmdLine).toContain('App^ ^(x86^)^&Co');
+      // Args use double-caret-escaped outer quotes (`^^^"`), preventing cmd quote toggle or `&` split
+      expect(cmdLine).toContain('^^^"a^^^&b^^^|c^^^"');
+      expect(cmdLine).toContain('^^^"100^^^%done^^^"');
+      expect(cmdLine).toContain('^^^"say^ \\^^^"a^^^&b\\^^^"^^^"');
 
       expect(() => prepareSpawnCommand(
         { executable: dummyCmd, prependArgs: [] },
