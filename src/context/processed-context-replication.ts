@@ -86,11 +86,13 @@ export async function replicatePendingProcessedContext(
       continue;
     }
     if (projections.length === 0) {
-      await updateReplState(state.namespace, {
-        pendingProjectionIds: state.pendingProjectionIds,
-        lastReplicatedAt: state.lastReplicatedAt,
-        lastError: 'pending_projection_missing_locally',
-      });
+      if (state.lastError !== 'pending_projection_missing_locally') {
+        await updateReplState(state.namespace, {
+          pendingProjectionIds: state.pendingProjectionIds,
+          lastReplicatedAt: state.lastReplicatedAt,
+          lastError: 'pending_projection_missing_locally',
+        });
+      }
       failures.push({ namespace: state.namespace, error: 'pending_projection_missing_locally' });
       continue;
     }
@@ -133,11 +135,13 @@ export async function replicatePendingProcessedContext(
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      await updateReplState(state.namespace, {
-        pendingProjectionIds: state.pendingProjectionIds,
-        lastReplicatedAt: state.lastReplicatedAt,
-        lastError: message,
-      });
+      if (state.lastError !== message) {
+        await updateReplState(state.namespace, {
+          pendingProjectionIds: state.pendingProjectionIds,
+          lastReplicatedAt: state.lastReplicatedAt,
+          lastError: message,
+        });
+      }
       failures.push({ namespace: state.namespace, error: message });
     }
   }

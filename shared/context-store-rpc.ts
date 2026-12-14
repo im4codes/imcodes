@@ -54,6 +54,7 @@ export const CONTEXT_STORE_L1_OPS = [
   'listProjectionSources',
   'getLocalProcessedFreshness',
   'listDirtyTargets',
+  'countDirtyTargets',
   'listContextEvents',
   'queryPendingContextEvents',
   'getStagedEvent',

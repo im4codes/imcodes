@@ -46,6 +46,7 @@ import { memoryTextMatchesQuery } from '../../shared/memory-search-text.js';
 import type { MemoryConfigResolver } from './memory-config-resolver.js';
 import {
   countContextObservationsByNamespace,
+  countDirtyTargets,
   countProcessedProjectionsForSearch,
   listContextEvents,
   listDirtyTargets,
@@ -221,6 +222,10 @@ function mappedNamespaceRowMatches(row: ContextNamespaceRow, query: MemorySearch
   }, query);
 }
 
+function getDirtyTargetCount(): number {
+  return typeof countDirtyTargets === 'function' ? countDirtyTargets() : listDirtyTargets().length;
+}
+
 function executePaginatedMemorySearch(input: {
   query: MemorySearchQuery;
   processedNamespaceFilters: readonly ProcessedProjectionNamespaceFilter[];
@@ -244,7 +249,7 @@ function executePaginatedMemorySearch(input: {
         ...computeStats([]),
         matchedRecords: 0,
         stagedEventCount: 0,
-        dirtyTargetCount: listDirtyTargets().length,
+        dirtyTargetCount: getDirtyTargetCount(),
         pendingJobCount: 0,
       },
     };
@@ -543,7 +548,7 @@ export function searchLocalMemoryCandidates(query: MemorySearchQuery): MemorySea
         ...computeStats([]),
         matchedRecords: 0,
         stagedEventCount: 0,
-        dirtyTargetCount: listDirtyTargets().length,
+        dirtyTargetCount: getDirtyTargetCount(),
         pendingJobCount: 0,
       },
     };
@@ -688,7 +693,8 @@ export function observationNamespacesForQuery(
   query: MemorySearchQuery,
   preloadedRows?: readonly ContextNamespaceRow[],
 ): Map<string, ContextNamespaceRow> {
-  const rows = preloadedRows ?? listContextNamespaces();
+  const trimmedProjectId = (query.namespace?.projectId ?? query.repo)?.trim();
+  const rows = preloadedRows ?? listContextNamespaces(trimmedProjectId ? { projectId: trimmedProjectId } : {});
   const out = new Map<string, ContextNamespaceRow>();
   for (const row of rows) {
     const namespace = observationNamespace(row, row.scope);

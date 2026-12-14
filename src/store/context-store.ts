@@ -348,13 +348,21 @@ function backfillNamespaceFilterColumnsForTable(
 ): number {
   const cursorKey = `namespace_filter_cursor_${table}`;
   const cursor = Number(internalGetContextMeta(database, cursorKey) ?? 0) || 0;
+  const maxRow = database.prepare(`SELECT COALESCE(MAX(rowid), 0) AS max_rowid FROM ${table}`).get() as { max_rowid?: number } | undefined;
+  const maxRowid = Number(maxRow?.max_rowid ?? 0) || 0;
+  if (maxRowid <= cursor) return 0;
   const rows = database.prepare(`
     SELECT rowid, ${idColumn} AS row_id, namespace_key
     FROM ${table}
     WHERE rowid > ? AND (scope IS NULL OR scope = '')
     ORDER BY rowid ASC LIMIT ?
   `).all(cursor, limit) as Array<{ rowid: number; row_id: string; namespace_key: string }>;
-  if (rows.length === 0) return 0;
+  if (rows.length === 0) {
+    // Advance cursor past already-populated rows so future ticks (especially on
+    // context_jobs which has no leading scope index) never rescan history.
+    internalSetContextMeta(database, cursorKey, String(maxRowid));
+    return 0;
+  }
   const update = database.prepare(`
     UPDATE ${table}
     SET scope = ?,
@@ -867,11 +875,15 @@ function ensureDb(): DatabaseSyncInstance {
     repairMaterializationStateForDb(db, { now: Date.now(), pollutedScanLimit: 256, dirtyReferenceScanLimit: 256 });
     materializationRepairRanForPath = dbPath;
   }
-  // A brand-new store has nothing to scan, so its summary-lookup indexes are
-  // created here for free; an existing (large) store gets them from the
-  // cursor-driven maintenance step instead of paying the build at startup.
+  // A brand-new store has nothing to scan, so its summary-lookup and recall
+  // indexes are created here for free; an existing (large) store gets them
+  // from the cursor-driven maintenance step instead of paying the build at startup.
   if (!db.prepare('SELECT 1 FROM context_processed_local LIMIT 1').get()) {
     for (const ddl of SUMMARY_LOOKUP_INDEX_DDL) db.exec(ddl);
+    for (const ddl of PROCESSED_RECALL_AND_LOOKUP_INDEX_DDL) db.exec(ddl);
+  }
+  if (!db.prepare('SELECT 1 FROM context_observations LIMIT 1').get()) {
+    db.exec(OBSERVATION_RECALL_INDEX_DDL);
   }
   registerSearchFunctions(db);
   scheduleArchiveBackfillIfNeeded(db, dbPath);
@@ -926,6 +938,15 @@ const SUMMARY_LOOKUP_INDEX_DDL = [
   `CREATE INDEX IF NOT EXISTS ${PROCESSED_SESSION_SUMMARY_INDEX} ON context_processed_local(class, namespace_key, ${SESSION_NAME_EXPR}, updated_at DESC, status)`,
   `CREATE INDEX IF NOT EXISTS ${PROCESSED_TARGET_KIND_SUMMARY_INDEX} ON context_processed_local(class, namespace_key, ${TARGET_KIND_EXPR}, updated_at DESC, status)`,
 ] as const;
+const PROCESSED_RECALL_AND_LOOKUP_INDEX_DDL = [
+  `CREATE INDEX IF NOT EXISTS idx_context_processed_local_session_lookup ON context_processed_local(namespace_key, class, ${SESSION_NAME_EXPR}, is_noise, updated_at DESC, status, ${TARGET_KIND_EXPR})`,
+  `CREATE INDEX IF NOT EXISTS idx_context_processed_local_target_kind_lookup ON context_processed_local(namespace_key, class, ${TARGET_KIND_EXPR}, is_noise, updated_at DESC, status)`,
+  'CREATE INDEX IF NOT EXISTS idx_context_processed_local_recall_owner_project ON context_processed_local(scope, user_id, project_id, status, is_noise, updated_at DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_context_processed_local_recall_scope_project ON context_processed_local(scope, project_id, status, is_noise, updated_at DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_context_processed_local_recall_project ON context_processed_local(project_id, status, is_noise, updated_at DESC)',
+] as const;
+const OBSERVATION_RECALL_INDEX_DDL =
+  "CREATE INDEX IF NOT EXISTS idx_context_observations_ns_proj_updated ON context_observations(namespace_id, COALESCE(projection_id, ''), updated_at DESC, id ASC)";
 const NOT_ARCHIVED_SQL = "status NOT IN ('archived', 'archived_dedup')";
 
 /**
@@ -950,6 +971,10 @@ export function ensureContextStoreMaintenanceIndexes(): { created: number; done:
     // json-parsing every summary row of a namespace. `class` leads so the
     // un-namespaced GROUP BY sweep reads one contiguous, already-ordered range.
     ...SUMMARY_LOOKUP_INDEX_DDL,
+    // Appended after index 9 so existing stores with maintenance_indexes_cursor=10
+    // seamlessly build only the new recall/lookup indexes without rebuilding 0..9.
+    ...PROCESSED_RECALL_AND_LOOKUP_INDEX_DDL,
+    OBSERVATION_RECALL_INDEX_DDL,
   ];
   const cursorKey = 'maintenance_indexes_cursor';
   const cursor = Number(internalGetContextMeta(database, cursorKey) ?? 0);
@@ -1321,11 +1346,21 @@ export interface WalCheckpointResult {
   walBytesAfter: number;
 }
 
+export interface WalCheckpointOptions {
+  /** Allow escalating past `walTruncateThresholdBytes()` to TRUNCATE. When
+   *  false (e.g. worker forced checkpoint while requests are queued), uses
+   *  PASSIVE unless the WAL exceeds `emergencyTruncateBytes`. */
+  allowTruncate?: boolean;
+  /** Override emergency ceiling above which TRUNCATE still runs even when
+   *  `allowTruncate` is false. */
+  emergencyTruncateBytes?: number;
+}
+
 /** Run a WAL checkpoint on the context store. Defaults to a steady-state
  *  PASSIVE checkpoint and escalates to TRUNCATE only when the WAL has grown past
  *  {@link WAL_TRUNCATE_THRESHOLD_BYTES}. This is intended to be called ONLY from
  *  the context-store worker (the daemon main thread must never checkpoint). */
-export function checkpointWal(): WalCheckpointResult {
+export function checkpointWal(options?: WalCheckpointOptions): WalCheckpointResult {
   const database = ensureDb();
   const walPath = `${currentDbPath ?? getDbPath()}-wal`;
   const walBytes = (): number => {
@@ -1336,11 +1371,27 @@ export function checkpointWal(): WalCheckpointResult {
     }
   };
   const walBytesBefore = walBytes();
-  const mode: WalCheckpointMode =
-    walBytesBefore > walTruncateThresholdBytes() ? 'TRUNCATE' : 'PASSIVE';
+  const threshold = walTruncateThresholdBytes();
+  const wantsTruncate = walBytesBefore > threshold
+    && (options?.allowTruncate !== false
+      || (typeof options?.emergencyTruncateBytes === 'number' && walBytesBefore > options.emergencyTruncateBytes));
+  const mode: WalCheckpointMode = wantsTruncate ? 'TRUNCATE' : 'PASSIVE';
   // node:sqlite has no parameter binding for PRAGMA; mode is a fixed literal
   // from the union above, never user input.
-  database.exec(`PRAGMA wal_checkpoint(${mode});`);
+  if (mode === 'TRUNCATE') {
+    // Flush as many pages as possible without waiting on busy_timeout first,
+    // then attempt TRUNCATE with zero busy_timeout so an external reader holding
+    // a snapshot never stalls the worker event loop for 5 seconds.
+    database.exec('PRAGMA wal_checkpoint(PASSIVE);');
+    database.exec('PRAGMA busy_timeout = 0;');
+    try {
+      database.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } finally {
+      database.exec('PRAGMA busy_timeout = 5000;');
+    }
+  } else {
+    database.exec('PRAGMA wal_checkpoint(PASSIVE);');
+  }
   return { mode, walBytesBefore, walBytesAfter: walBytes() };
 }
 
@@ -3679,6 +3730,14 @@ export function ingestContextEvent(
   };
 }
 
+export function countDirtyTargets(namespace?: ContextNamespace): number {
+  const database = ensureDb();
+  const row = namespace
+    ? database.prepare('SELECT COUNT(*) AS n FROM context_dirty_targets WHERE namespace_key = ?').get(serializeContextNamespace(namespace)) as { n?: number } | undefined
+    : database.prepare('SELECT COUNT(*) AS n FROM context_dirty_targets').get() as { n?: number } | undefined;
+  return Number(row?.n ?? 0) || 0;
+}
+
 export function listDirtyTargets(namespace?: ContextNamespace): ContextDirtyTarget[] {
   const database = ensureDb();
   const rows = namespace
@@ -4314,14 +4373,16 @@ export function listContextNamespaces(filters: {
   sessionTreeId?: string;
 } = {}): ContextNamespaceRow[] {
   const database = ensureDb();
-  const rows = database.prepare('SELECT * FROM context_namespaces ORDER BY created_at ASC, id ASC').all() as Array<Record<string, unknown>>;
-  return rows
-    .map(namespaceRowFromDb)
-    .filter((row) => !filters.scope || row.scope === filters.scope)
-    .filter((row) => !filters.userId || row.userId === filters.userId)
-    .filter((row) => !filters.projectId || row.projectId === filters.projectId)
-    .filter((row) => !filters.rootSessionId || row.rootSessionId === filters.rootSessionId)
-    .filter((row) => !filters.sessionTreeId || row.sessionTreeId === filters.sessionTreeId);
+  const conditions: string[] = [];
+  const params: string[] = [];
+  if (filters.scope) { conditions.push('scope = ?'); params.push(filters.scope); }
+  if (filters.userId) { conditions.push('user_id = ?'); params.push(filters.userId); }
+  if (filters.projectId) { conditions.push('project_id = ?'); params.push(filters.projectId); }
+  if (filters.rootSessionId) { conditions.push('root_session_id = ?'); params.push(filters.rootSessionId); }
+  if (filters.sessionTreeId) { conditions.push('session_tree_id = ?'); params.push(filters.sessionTreeId); }
+  const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const rows = database.prepare(`SELECT * FROM context_namespaces ${where} ORDER BY created_at ASC, id ASC`).all(...params) as Array<Record<string, unknown>>;
+  return rows.map(namespaceRowFromDb);
 }
 
 export function getContextNamespaceById(id: string): ContextNamespaceRow | null {
@@ -4454,6 +4515,30 @@ export function listContextObservations(filters: ContextObservationQueryFilters 
   if (built.empty) return [];
 
   if (!built.jsTextFilter) {
+    const uniqueNsIds = filters.namespaceIds === undefined
+      ? undefined
+      : [...new Set(filters.namespaceIds.filter((id) => typeof id === 'string' && id.length > 0))];
+    if (uniqueNsIds && uniqueNsIds.length > 1 && uniqueNsIds.length <= 32 && !filters.namespaceId && limit !== undefined) {
+      // Query each namespace individually so SQLite walks
+      // idx_context_observations_ns_proj_updated (namespace_id=?, ...) in
+      // (updated_at DESC, id ASC) order with zero TEMP B-TREE sort.
+      const perNsLimit = offset + limit;
+      const merged: ContextObservationRow[] = [];
+      for (const nsId of uniqueNsIds) {
+        const sub = buildObservationQueryWhere(database, { ...filters, namespaceIds: undefined, namespaceId: nsId });
+        if (sub.empty) continue;
+        const rows = database.prepare(`
+          SELECT *
+            FROM context_observations
+            ${sub.where}
+           ORDER BY updated_at DESC, id ASC
+           LIMIT ?
+        `).all(...sub.params, perNsLimit) as Array<Record<string, unknown>>;
+        for (const raw of rows) merged.push(observationRowFromDb(raw));
+      }
+      merged.sort((a, b) => (b.updatedAt - a.updatedAt) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      return merged.slice(offset, offset + limit);
+    }
     const queryParams = [...built.params];
     let paginationSql = '';
     if (limit !== undefined) {
@@ -5222,25 +5307,30 @@ export function saveProjectionEmbedding(
 export function getProjectionEmbeddings(projectionIds: string[]): Map<string, ProjectionEmbeddingRow> {
   if (projectionIds.length === 0) return new Map();
   const database = ensureDb();
-  const placeholders = projectionIds.map(() => '?').join(',');
-  const rows = database.prepare(
-    `SELECT id, summary, embedding, embedding_source
-       FROM context_processed_local
-      WHERE id IN (${placeholders})`,
-  ).all(...projectionIds) as Array<{
-    id: string;
-    summary: string;
-    embedding: Buffer | Uint8Array | null;
-    embedding_source: string | null;
-  }>;
+  const uniqueIds = Array.from(new Set(projectionIds));
   const out = new Map<string, ProjectionEmbeddingRow>();
-  for (const row of rows) {
-    const embedding = row.embedding == null
-      ? null
-      : Buffer.isBuffer(row.embedding)
-        ? row.embedding
-        : Buffer.from(row.embedding);
-    out.set(row.id, { id: row.id, summary: row.summary, embedding, embeddingSource: row.embedding_source });
+  const chunkSize = 500;
+  for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+    const chunk = uniqueIds.slice(i, i + chunkSize);
+    const placeholders = chunk.map(() => '?').join(',');
+    const rows = database.prepare(
+      `SELECT id, summary, embedding, embedding_source
+         FROM context_processed_local
+        WHERE id IN (${placeholders})`,
+    ).all(...chunk) as Array<{
+      id: string;
+      summary: string;
+      embedding: Buffer | Uint8Array | null;
+      embedding_source: string | null;
+    }>;
+    for (const row of rows) {
+      const embedding = row.embedding == null
+        ? null
+        : Buffer.isBuffer(row.embedding)
+          ? row.embedding
+          : Buffer.from(row.embedding);
+      out.set(row.id, { id: row.id, summary: row.summary, embedding, embeddingSource: row.embedding_source });
+    }
   }
   return out;
 }
@@ -5307,7 +5397,7 @@ export function listProcessedProjections(
   const database = ensureDb();
   const namespaceKey = serializeContextNamespace(namespace);
   if (options && projectionClass) {
-    const clauses = ['namespace_key = ?', 'class = ?'];
+    const clauses = ['namespace_key = ?', 'class = ?', 'is_noise = 0'];
     const params: Array<string | number> = [namespaceKey, projectionClass];
     if (typeof options.sessionName === 'string') {
       clauses.push(`${SESSION_NAME_EXPR} = ?`);
@@ -5399,7 +5489,10 @@ function latestNonNoiseUpdatedAt(
   extraParams: readonly string[],
 ): number | undefined {
   const database = ensureDb();
-  const clauses = ['namespace_key = ?', 'class = ?', NOT_ARCHIVED_SQL, ...extraClauses];
+  // Filter confirmed noise (is_noise = 1) in SQL while still running
+  // isMemoryNoiseSummary in JS so un-backfilled legacy noise rows (is_noise = 0)
+  // are never surfaced before backfill completes.
+  const clauses = ['namespace_key = ?', 'class = ?', 'is_noise = 0', NOT_ARCHIVED_SQL, ...extraClauses];
   for (const row of database.prepare(`
     SELECT updated_at, summary
       FROM context_processed_local
@@ -5423,7 +5516,7 @@ export function getLatestRecentSummaryUpdatedAtForTarget(target: ContextTargetRe
   return latestNonNoiseUpdatedAt(
     namespaceKey,
     'recent_summary',
-    [`${TARGET_KIND_EXPR} = 'session'`, `${SESSION_NAME_EXPR} = ?`],
+    [`COALESCE(${TARGET_KIND_EXPR}, '') = 'session'`, `${SESSION_NAME_EXPR} = ?`],
     [sessionName],
   );
 }
@@ -6104,9 +6197,7 @@ function reconcileMaterializedStagedEventsBatchForDb(
   database: DatabaseSyncInstance,
   limit = STAGED_RECONCILE_BATCH_SIZE,
 ): boolean {
-  const stagedRows = database.prepare('SELECT id FROM context_staged_events').all() as Array<Record<string, unknown>>;
-  if (stagedRows.length === 0) return true;
-  const stagedIds = new Set(stagedRows.map((row) => String(row.id)));
+  if (!database.prepare('SELECT 1 FROM context_staged_events LIMIT 1').get()) return true;
   const cursorRaw = internalGetContextMeta(database, STAGED_RECONCILE_CURSOR_KEY);
   const cursor = cursorRaw && Number.isSafeInteger(Number(cursorRaw)) ? Number(cursorRaw) : 0;
   const safeLimit = Math.max(1, Math.min(1000, Math.floor(limit)));
@@ -6117,10 +6208,14 @@ function reconcileMaterializedStagedEventsBatchForDb(
     ORDER BY rowid ASC
     LIMIT ?
   `).all(cursor, safeLimit) as Array<{ rowid: number; source_event_ids_json: string }>;
-  const nextCursor = projectionRows.length > 0 ? Number(projectionRows[projectionRows.length - 1].rowid) : cursor;
+  if (projectionRows.length === 0) return true;
+  const nextCursor = Number(projectionRows[projectionRows.length - 1]!.rowid);
   if (nextCursor !== cursor) {
     internalSetContextMeta(database, STAGED_RECONCILE_CURSOR_KEY, String(nextCursor));
   }
+  const stagedRows = database.prepare('SELECT id FROM context_staged_events').all() as Array<Record<string, unknown>>;
+  if (stagedRows.length === 0) return projectionRows.length < safeLimit;
+  const stagedIds = new Set(stagedRows.map((row) => String(row.id)));
   const matchedIds: string[] = [];
   for (const row of projectionRows) {
     const sourceIds = parseJson<string[]>(row.source_event_ids_json, []);
@@ -6179,17 +6274,50 @@ export function setReplicationStateForDb(database: DatabaseSyncInstance, namespa
   // A materialization or replication poll may have captured pending ids
   // before the noise reclassification batch ran. Do not re-enqueue known
   // noise on a stale state write; genuinely missing ids still report errors.
-  const noiseIds = new Set((database.prepare(`
-    SELECT id FROM context_processed_local
-    WHERE namespace_key = ? AND is_noise = 1
-      AND id IN (SELECT value FROM json_each(?))
-  `).all(namespaceKey, JSON.stringify(state.pendingProjectionIds)) as Array<{ id: string }>).map(row => row.id));
+  // Lookup by PRIMARY KEY `id` in bounded chunks (<=500 < SQLite's 999 host
+  // parameter limit) and filter namespace_key/is_noise in JS so SQLite never
+  // falls back to scanning idx_context_processed_local_namespace.
+  const noiseIds = new Set<string>();
+  if (state.pendingProjectionIds.length > 0) {
+    const uniqueIds = Array.from(new Set(state.pendingProjectionIds));
+    const chunkSize = 500;
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const chunk = uniqueIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = database.prepare(`
+        SELECT id, namespace_key, is_noise
+        FROM context_processed_local
+        WHERE id IN (${placeholders})
+      `).all(...chunk) as Array<{ id: string; namespace_key: string; is_noise: number }>;
+      for (const row of rows) {
+        if (row.namespace_key === namespaceKey && Number(row.is_noise) === 1) {
+          noiseIds.add(row.id);
+        }
+      }
+    }
+  }
   const value: ContextReplicationState = {
     namespace,
     lastReplicatedAt: state.lastReplicatedAt,
-    pendingProjectionIds: state.pendingProjectionIds.filter(id => !noiseIds.has(id)),
+    pendingProjectionIds: noiseIds.size > 0
+      ? state.pendingProjectionIds.filter(id => !noiseIds.has(id))
+      : state.pendingProjectionIds,
     lastError: state.lastError,
   };
+  const nextPendingJson = JSON.stringify(value.pendingProjectionIds);
+  const nextLastReplicatedAt = value.lastReplicatedAt ?? null;
+  const nextLastError = value.lastError ?? null;
+  const existing = database.prepare(
+    'SELECT pending_projection_ids_json, last_replicated_at, last_error FROM context_replication_state WHERE namespace_key = ?',
+  ).get(namespaceKey) as { pending_projection_ids_json: string; last_replicated_at: number | null; last_error: string | null } | undefined;
+  if (
+    existing
+    && existing.pending_projection_ids_json === nextPendingJson
+    && existing.last_replicated_at === nextLastReplicatedAt
+    && existing.last_error === nextLastError
+  ) {
+    return value;
+  }
   database.prepare(`
     INSERT INTO context_replication_state (namespace_key, pending_projection_ids_json, last_replicated_at, last_error)
     VALUES (?, ?, ?, ?)
@@ -6197,7 +6325,7 @@ export function setReplicationStateForDb(database: DatabaseSyncInstance, namespa
       pending_projection_ids_json = excluded.pending_projection_ids_json,
       last_replicated_at = excluded.last_replicated_at,
       last_error = excluded.last_error
-  `).run(namespaceKey, JSON.stringify(value.pendingProjectionIds), value.lastReplicatedAt ?? null, value.lastError ?? null);
+  `).run(namespaceKey, nextPendingJson, nextLastReplicatedAt, nextLastError);
   return value;
 }
 

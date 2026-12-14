@@ -38,7 +38,12 @@ function seed(rows: Array<{
   }
 }
 
-const LOOKUP_INDEXES = ['idx_context_processed_local_session_summary', 'idx_context_processed_local_target_kind_summary'];
+const LOOKUP_INDEXES = [
+  'idx_context_processed_local_session_summary',
+  'idx_context_processed_local_target_kind_summary',
+  'idx_context_processed_local_session_lookup',
+  'idx_context_processed_local_target_kind_lookup',
+];
 function indexNames(): string[] {
   const db = new DatabaseSync(process.env.IMCODES_CONTEXT_DB_PATH!);
   try {
@@ -193,5 +198,66 @@ describe('context-store summary lookups', () => {
     expect(lookupMs * 8).toBeLessThan(scanMs);
     const sweepMs = best(() => store.listLatestRecentSummarySessions(1000));
     expect(sweepMs * 2).toBeLessThan(scanMs * 4 + 50); // sweep touches one row per session, never the payloads
+  });
+
+  it('uses session lookup index (never target_kind_summary) for session targets and skips legacy un-backfilled noise', () => {
+    // Seed un-backfilled legacy noise (is_noise = 0) and confirmed noise (is_noise = 1)
+    const db = new DatabaseSync(process.env.IMCODES_CONTEXT_DB_PATH!);
+    try {
+      db.prepare(`INSERT INTO context_processed_local
+        (id, namespace_key, class, source_event_ids_json, summary, content_json, created_at, updated_at, status, is_noise)
+        VALUES ('legacy-unbackfilled-noise', ?, 'recent_summary', '[]', ?, ?, 9500, 9500, 'active', 0)`).run(
+        serializeContextNamespace(NS),
+        NOISE,
+        JSON.stringify({ targetKind: 'session', sessionName: 'A' }),
+      );
+      db.prepare(`INSERT INTO context_processed_local
+        (id, namespace_key, class, source_event_ids_json, summary, content_json, created_at, updated_at, status, is_noise)
+        VALUES ('confirmed-noise', ?, 'recent_summary', '[]', 'normal text', ?, 9900, 9900, 'active', 1)`).run(
+        serializeContextNamespace(NS),
+        JSON.stringify({ targetKind: 'session', sessionName: 'A' }),
+      );
+
+      // Even with all maintenance indexes present, session lookup uses session_lookup, not target_kind_summary
+      const plan = db.prepare(`EXPLAIN QUERY PLAN
+        SELECT updated_at, summary FROM context_processed_local
+        WHERE namespace_key = ? AND class = 'recent_summary' AND is_noise = 0
+          AND status NOT IN ('archived', 'archived_dedup')
+          AND COALESCE(json_extract(content_json, '$.targetKind'), '') = 'session'
+          AND json_extract(content_json, '$.sessionName') = ?
+        ORDER BY updated_at DESC`).all(serializeContextNamespace(NS), 'A') as Array<{ detail: string }>;
+      expect(plan.map((r) => r.detail).join(' | ')).toContain('idx_context_processed_local_session_lookup');
+      expect(plan.map((r) => r.detail).join(' | ')).not.toContain('idx_context_processed_local_target_kind_summary');
+
+      // Simulate legacy upgrade state: cursor was at 10 before new indexes were added
+      db.exec('DROP INDEX IF EXISTS idx_context_processed_local_session_lookup');
+      db.exec('DROP INDEX IF EXISTS idx_context_processed_local_target_kind_lookup');
+      const preUpgradePlan = db.prepare(`EXPLAIN QUERY PLAN
+        SELECT updated_at, summary FROM context_processed_local
+        WHERE namespace_key = ? AND class = 'recent_summary' AND is_noise = 0
+          AND status NOT IN ('archived', 'archived_dedup')
+          AND COALESCE(json_extract(content_json, '$.targetKind'), '') = 'session'
+          AND json_extract(content_json, '$.sessionName') = ?
+        ORDER BY updated_at DESC`).all(serializeContextNamespace(NS), 'A') as Array<{ detail: string }>;
+      expect(preUpgradePlan.map((r) => r.detail).join(' | ')).toContain('idx_context_processed_local_session_summary');
+      expect(preUpgradePlan.map((r) => r.detail).join(' | ')).not.toContain('idx_context_processed_local_target_kind_summary');
+    } finally {
+      db.close();
+    }
+
+    // Both un-backfilled noise (9500) and confirmed noise (9900) are skipped; real row (3000) wins
+    expect(store.getLatestRecentSummaryUpdatedAtForTarget(session('A'))).toBe(3000);
+
+    // Resuming from maintenance_indexes_cursor=10 creates the newly appended indexes incrementally
+    store.setContextMeta('maintenance_indexes_cursor', '10');
+    while (!store.ensureContextStoreMaintenanceIndexes().done) {}
+    expect(indexNames()).toEqual(expect.arrayContaining([
+      'idx_context_processed_local_session_lookup',
+      'idx_context_processed_local_target_kind_lookup',
+      'idx_context_processed_local_recall_owner_project',
+      'idx_context_processed_local_recall_scope_project',
+      'idx_context_processed_local_recall_project',
+      'idx_context_observations_ns_proj_updated',
+    ]));
   });
 });

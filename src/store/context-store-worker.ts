@@ -56,6 +56,12 @@ const CHECKPOINT_FORCE_INTERVAL_MS = 120_000;
 /** Yield between bounded request slices so a normal-ingest flood cannot starve
  * high-priority recall or the worker's own timers indefinitely. */
 const MAX_REQUESTS_PER_DRAIN_SLICE = 32;
+/** Also yield once a synchronous slice exceeds this duration so Node flushes
+ * IPC responses/started acks promptly and high-priority RPCs preempt queues. */
+const MAX_DRAIN_SLICE_MS = 8;
+/** Under sustained worker load, defer WAL TRUNCATE until idle unless the WAL
+ * exceeds this emergency ceiling (4x default truncate threshold). */
+const EMERGENCY_BUSY_TRUNCATE_WAL_BYTES = store.WAL_TRUNCATE_THRESHOLD_BYTES * 4;
 
 // ── Build the allowlisted handler map (shared with the client cold fallback;
 // explicit, allowlist-bounded — never raw store[arbitrary]). ──
@@ -162,11 +168,13 @@ function drain(): void {
   // background work), then at most ONE low item before yielding, so a newly
   // arrived high/normal preempts the rest of the low backlog.
   let processed = 0;
+  const sliceStart = performance.now();
   for (; processed < MAX_REQUESTS_PER_DRAIN_SLICE;) {
     const req = queues.high.shift() ?? queues.normal.shift();
     if (!req) break;
     execute(req);
     processed += 1;
+    if (performance.now() - sliceStart >= MAX_DRAIN_SLICE_MS && hasQueued()) break;
   }
   // A sustained normal/high backlog must yield to the worker event loop. This
   // keeps timers (including health/checkpoint maintenance) and newly-arriving
@@ -196,7 +204,7 @@ interface MaintenanceStep {
 }
 const cursorSteps: MaintenanceStep[] = [
   { name: 'backfillNamespaceFilterColumnsBatch', run: () => store.backfillNamespaceFilterColumnsBatch() },
-  { name: 'backfillProcessedNoiseBatch', run: () => { store.backfillProcessedNoiseBatch(); } },
+  { name: 'backfillProcessedNoiseBatch', run: () => { store.backfillProcessedNoiseBatch(512); } },
   { name: 'reconcileMaterializedStagedEventsBatch', run: () => { store.reconcileMaterializedStagedEventsBatch(); } },
   { name: 'purgeMemoryNoiseProjectionsBatch', run: () => { store.purgeMemoryNoiseProjectionsBatch(); } },
 ];
@@ -242,11 +250,15 @@ function maintenanceTick(): void {
 
 function maybeCheckpoint(): void {
   const now = Date.now();
-  if (isWorkerBusy() && now - lastCheckpointAt < CHECKPOINT_FORCE_INTERVAL_MS) return;
+  const busy = isWorkerBusy();
+  if (busy && now - lastCheckpointAt < CHECKPOINT_FORCE_INTERVAL_MS) return;
   lastCheckpointAt = now;
   const startedAt = performance.now();
   try {
-    store.checkpointWal();
+    store.checkpointWal({
+      allowTruncate: !busy,
+      emergencyTruncateBytes: EMERGENCY_BUSY_TRUNCATE_WAL_BYTES,
+    });
   } catch {
     // Best-effort; a busy/locked checkpoint is non-fatal.
   }
