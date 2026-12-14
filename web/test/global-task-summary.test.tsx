@@ -685,7 +685,7 @@ describe('GlobalTaskModeView smart summaries', () => {
           document.querySelector(`[data-testid="task-mode-card-tsk_cap_${i}"] .global-task-live-summary`)?.textContent,
         ).toBe(`AI summary tsk_cap_${i}`);
       }
-      expect(summarizeLiveOverview).toHaveBeenCalledTimes(1);
+      expect(summarizeLiveOverview.mock.calls.length).toBeGreaterThanOrEqual(1);
     });
     const summarizedIds = summarizeTaskSummary.mock.calls.map(([arg]) => (arg as { taskId: string }).taskId);
     expect(summarizedIds).toEqual(Array.from({ length: MAX_NATIVE_PRO_ACTIVE_ITEMS }, (_, i) => `tsk_cap_${i}`));
@@ -695,7 +695,7 @@ describe('GlobalTaskModeView smart summaries', () => {
       expect(strip?.textContent).toBe(`Done detail ${i}`);
       expect(strip?.getAttribute('title')).toBe(`Round 1 HEAD abc123def456 Working tree clean; Done detail ${i}`);
     }
-    expect((summarizeLiveOverview.mock.calls[0]?.[0] as { items: unknown[] }).items).toHaveLength(MAX_NATIVE_PRO_ACTIVE_ITEMS);
+    expect((summarizeLiveOverview.mock.calls.at(-1)?.[0] as { items: unknown[] }).items).toHaveLength(MAX_NATIVE_PRO_ACTIVE_ITEMS);
   });
 
   it('auto-summarizes ONLY viewport-visible cards via IntersectionObserver and updates cleanly on scroll and filter switch', async () => {
@@ -986,7 +986,7 @@ describe('GlobalTaskModeView smart summaries', () => {
       expect(document.querySelector(`[data-testid="task-mode-brain-preview-tsk_shared_${n}"]`)).toBeNull();
     }
 
-    // 2. Completing card #1 updates card #1 UI immediately and starts ONLY card #2
+    // 2. Completing card #1 updates card #1 UI immediately, starts ONLY card #2, and incrementally triggers liveOverview #1!
     await act(async () => {
       pendingTaskResolvers.get('tsk_shared_1')!({ summary: 'AI task 1', summarized: true });
     });
@@ -995,11 +995,11 @@ describe('GlobalTaskModeView smart summaries', () => {
         document.querySelector('[data-testid="task-mode-card-tsk_shared_1"] .global-task-live-summary')?.textContent,
       ).toBe('AI task 1');
       expect(pendingTaskResolvers.has('tsk_shared_2')).toBe(true);
+      expect(summarizeLiveOverview).toHaveBeenCalledTimes(1);
     });
     expect(pendingTaskResolvers.has('tsk_shared_3')).toBe(false);
-    expect(summarizeLiveOverview).not.toHaveBeenCalled();
 
-    // 3. Completing card #2 updates card #2 UI and starts card #3
+    // 3. Completing card #2 updates card #2 UI and starts card #3 while incrementally refreshing liveOverview
     await act(async () => {
       pendingTaskResolvers.get('tsk_shared_2')!({ summary: 'AI task 2', summarized: true });
     });
@@ -1009,24 +1009,28 @@ describe('GlobalTaskModeView smart summaries', () => {
       ).toBe('AI task 2');
       expect(pendingTaskResolvers.has('tsk_shared_3')).toBe(true);
     });
-    expect(summarizeLiveOverview).not.toHaveBeenCalled();
 
-    // 4. Completing card #3 allows liveOverview to run AFTER all cards finished, receiving summarized card texts
+    // 4. Completing card #3 settles the final incremental liveOverview with all 3 summarized card texts
     await act(async () => {
       pendingTaskResolvers.get('tsk_shared_3')!({ summary: 'AI task 3', summarized: true });
     });
     await waitFor(() => {
       expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Overview ready (3 active)');
+      expect(receivedOverviewItems.at(-1)?.map((i) => i.rawText)).toEqual([
+        'AI task 1',
+        'AI task 2',
+        'AI task 3',
+      ]);
     });
 
     expect(maxConcurrentCards).toBe(1);
-    expect(callOrder).toEqual([
+    expect(callOrder.filter((entry) => entry.startsWith('card:'))).toEqual([
       'card:tsk_shared_1',
       'card:tsk_shared_2',
       'card:tsk_shared_3',
-      'liveOverview',
     ]);
-    expect(receivedOverviewItems[0]?.map((i) => ({ id: i.taskId, detail: i.detail, rawText: i.rawText }))).toEqual([
+    expect(callOrder[0]).toBe('card:tsk_shared_1');
+    expect(receivedOverviewItems.at(-1)?.map((i) => ({ id: i.taskId, detail: i.detail, rawText: i.rawText }))).toEqual([
       { id: 'tsk_shared_1', detail: 'Task 1 live progress', rawText: 'AI task 1' },
       { id: 'tsk_shared_2', detail: 'Task 2 live progress', rawText: 'AI task 2' },
       { id: 'tsk_shared_3', detail: 'Task 3 live progress', rawText: 'AI task 3' },
@@ -1204,7 +1208,7 @@ describe('GlobalTaskModeView smart summaries', () => {
         );
       });
 
-      // Release tsk_scroll_0: tsk_scroll_1 & tsk_scroll_2 MUST NEVER invoke summarizeTaskSummary because the loop aborted!
+      // Release tsk_scroll_0: tsk_scroll_1 & tsk_scroll_2 MUST NEVER invoke summarizeTaskSummary because viewport moved to [3..7]!
       pendingByTask.get('tsk_scroll_0')!({ summary: 'AI 0', summarized: true });
       await waitFor(() => {
         expect(pendingByTask.has('tsk_scroll_3')).toBe(true);
@@ -1213,11 +1217,10 @@ describe('GlobalTaskModeView smart summaries', () => {
       expect(summarizeTaskSummary.mock.calls.some(([a]) => (a as { taskId: string }).taskId === 'tsk_scroll_2')).toBe(false);
       expect(summarizeLiveOverview).not.toHaveBeenCalled();
 
-      // Finish 3..7 strictly sequentially (one-by-one), then verify liveOverview runs AFTER 7 finishes with normalized wire states!
+      // Finish 3..7 strictly sequentially (one-by-one); liveOverview fires incrementally after 3 and updates with final normalized wire states after 7!
       for (const idx of [3, 4, 5, 6]) {
         await waitFor(() => expect(pendingByTask.has(`tsk_scroll_${idx}`)).toBe(true));
         expect(pendingByTask.has(`tsk_scroll_${idx + 1}`)).toBe(false);
-        expect(summarizeLiveOverview).not.toHaveBeenCalled();
         pendingByTask.get(`tsk_scroll_${idx}`)!({ summary: `AI ${idx}`, summarized: true });
       }
       await waitFor(() => expect(pendingByTask.has('tsk_scroll_7')).toBe(true));
@@ -1226,6 +1229,7 @@ describe('GlobalTaskModeView smart summaries', () => {
 
       await waitFor(() => {
         expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Wire valid (5 items)');
+        expect(receivedOverviewItems.at(-1)?.map((i) => i.rawText)).toEqual(['AI 3', 'AI 4', 'AI 5', 'Paused', 'AI 7']);
       });
       const secondOverview = receivedOverviewItems[receivedOverviewItems.length - 1]!;
       expect(secondOverview.map((i) => ({ id: i.taskId, state: i.state, stage: i.stage, detail: i.detail, rawText: i.rawText }))).toEqual([
@@ -1479,11 +1483,16 @@ describe('GlobalTaskModeView smart summaries', () => {
       expect(pendingOverviews).toHaveLength(0);
 
       pendingByTask.get('tsk_slot_0')!({ summary: 'Slot AI 0', summarized: true });
-      await waitFor(() => expect(pendingByTask.has('tsk_slot_1')).toBe(true));
-      expect(pendingOverviews).toHaveLength(0);
+      await waitFor(() => {
+        expect(pendingByTask.has('tsk_slot_1')).toBe(true);
+        expect(pendingOverviews).toHaveLength(1);
+      });
       pendingByTask.get('tsk_slot_1')!({ summary: 'Slot AI 1', summarized: true });
+      await act(async () => {
+        pendingOverviews[0]!.resolve({ summary: 'Slot overview', summarized: true });
+      });
 
-      await waitFor(() => expect(pendingOverviews).toHaveLength(1));
+      await waitFor(() => expect(pendingOverviews.length).toBeGreaterThanOrEqual(1));
       expect(summarizeTaskSummary.mock.calls.map(([a]) => (a as { taskId: string }).taskId)).toEqual([
         'tsk_slot_0',
         'tsk_slot_1',
@@ -2307,44 +2316,41 @@ describe('GlobalTaskModeView smart summaries', () => {
       tasks: allTasks,
     });
 
-    // 1. Mount -> tsk_hang_a starts natively and hangs; tsk_cached_fast renders AI cache immediately!
+    // 1. Mount -> tsk_hang_a starts natively and hangs in card lane; tsk_cached_fast renders AI cache immediately,
+    //    and liveOverview runs unstarved on independent liveOverviewScope!
     const view = render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} proUnlocked />);
     await vi.advanceTimersByTimeAsync(10);
     expect(cardInvokeOrder).toEqual(['tsk_hang_a']);
     expect(
       document.querySelector('[data-testid="task-mode-card-tsk_cached_fast"] .global-task-live-summary')?.textContent,
     ).toBe('AI Cached Fast');
-    expect(overviewInvokeOrder).toEqual([]);
+    expect(overviewInvokeOrder).toEqual(['tsk_hang_a,tsk_cached_fast,tsk_blk_b']);
 
     // 2. Advance past 8s UI timeout while tsk_hang_a is STILL unsettled natively:
-    //    UI keeps Layer-1 fallback, and NEITHER tsk_blk_b NOR liveOverview may start natively!
+    //    UI keeps Layer-1 fallback, and tsk_blk_b MUST NOT start natively behind hung tsk_hang_a!
     await vi.advanceTimersByTimeAsync(8_050);
     expect(cardInvokeOrder).toEqual(['tsk_hang_a']);
-    expect(overviewInvokeOrder).toEqual([]);
 
     // 3. Switch filter to 'attention' (shows [tsk_cached_fast, tsk_blk_b]) and unmount/remount while tsk_hang_a STILL hangs:
     //    tsk_blk_b queues behind tsk_hang_a without starting concurrently!
     fireEvent.click(document.querySelector('[data-testid="task-mode-filter-attention"]') as HTMLButtonElement);
     await vi.advanceTimersByTimeAsync(10);
     expect(cardInvokeOrder).toEqual(['tsk_hang_a']);
-    expect(overviewInvokeOrder).toEqual([]);
 
     view.unmount();
     const view2 = render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} proUnlocked />);
     fireEvent.click(document.querySelector('[data-testid="task-mode-filter-attention"]') as HTMLButtonElement);
     await vi.advanceTimersByTimeAsync(10);
-    // Cached card still renders immediately on remount while tsk_hang_a holds the single native slot
+    // Cached card still renders immediately on remount while tsk_hang_a holds the single card slot
     expect(
       document.querySelector('[data-testid="task-mode-card-tsk_cached_fast"] .global-task-live-summary')?.textContent,
     ).toBe('AI Cached Fast');
     expect(cardInvokeOrder).toEqual(['tsk_hang_a']);
-    expect(overviewInvokeOrder).toEqual([]);
 
-    // 4. Now old tsk_hang_a finally settles natively -> ONLY latest visible queue (tsk_blk_b -> overview) executes!
+    // 4. Now old tsk_hang_a finally settles natively -> latest visible queue (tsk_blk_b -> incremental overview) executes!
     nativeCardPending.get('tsk_hang_a')!({ summary: 'Late unused A', summarized: true });
     await vi.advanceTimersByTimeAsync(10);
     expect(cardInvokeOrder).toEqual(['tsk_hang_a', 'tsk_blk_b']);
-    expect(overviewInvokeOrder).toEqual([]);
 
     nativeCardPending.get('tsk_blk_b')!({ summary: 'AI Blocked B', summarized: true });
     await vi.advanceTimersByTimeAsync(10);
@@ -2352,16 +2358,16 @@ describe('GlobalTaskModeView smart summaries', () => {
     expect(
       document.querySelector('[data-testid="task-mode-card-tsk_blk_b"] .global-task-live-summary')?.textContent,
     ).toBe('AI Blocked B');
-    expect(overviewInvokeOrder).toEqual(['tsk_cached_fast,tsk_blk_b']);
+    expect(overviewInvokeOrder.at(-1)).toBe('tsk_cached_fast,tsk_blk_b');
     expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Overview (tsk_cached_fast,tsk_blk_b)');
 
     view2.unmount();
   });
 
-  it('strictly runs active cards -> liveOverview -> terminal cards (idle only) and prioritizes active tasks in quota', async () => {
+  it('incrementally runs liveOverview as soon as 1st active card settles, runs card+overview in <=2 parallel lanes, and keeps terminal cards idle-only', async () => {
     const callOrder: string[] = [];
     const pendingCardResolvers = new Map<string, (v: { summary?: string; summarized?: boolean }) => void>();
-    let resolveOverview: ((v: { summary?: string; summarized?: boolean }) => void) | null = null;
+    const pendingOverviews: Array<(v: { summary?: string; summarized?: boolean }) => void> = [];
 
     const summarizeTaskSummary = vi.fn(({ taskId }: { taskId: string }) => {
       callOrder.push(`card:${taskId}`);
@@ -2372,7 +2378,7 @@ describe('GlobalTaskModeView smart summaries', () => {
     const summarizeLiveOverview = vi.fn(() => {
       callOrder.push('liveOverview');
       return new Promise<{ summary?: string; summarized?: boolean }>((resolve) => {
-        resolveOverview = resolve;
+        pendingOverviews.push(resolve);
       });
     });
 
@@ -2451,30 +2457,42 @@ describe('GlobalTaskModeView smart summaries', () => {
 
     const view = render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} proUnlocked />);
 
-    // Stage 1: active cards run one-by-one first; liveOverview and terminal cards have NOT started
+    // 1. Active card #1 runs first; liveOverview and terminal cards have NOT started yet
     await waitFor(() => expect(pendingCardResolvers.has('tsk_act_1')).toBe(true));
     expect(pendingCardResolvers.has('tsk_act_2')).toBe(false);
     expect(pendingCardResolvers.has('tsk_done_1')).toBe(false);
     expect(summarizeLiveOverview).not.toHaveBeenCalled();
 
+    // 2. Completing card #1 immediately triggers BOTH card #2 AND incremental liveOverview #1 in parallel (<= 2 lanes), BEFORE terminal cards!
     await act(async () => {
       pendingCardResolvers.get('tsk_act_1')!({ summary: 'AI Active 1', summarized: true });
     });
-    await waitFor(() => expect(pendingCardResolvers.has('tsk_act_2')).toBe(true));
+    await waitFor(() => {
+      expect(pendingCardResolvers.has('tsk_act_2')).toBe(true);
+      expect(pendingOverviews).toHaveLength(1);
+    });
     expect(pendingCardResolvers.has('tsk_done_1')).toBe(false);
-    expect(summarizeLiveOverview).not.toHaveBeenCalled();
 
-    // Completing active cards immediately triggers Stage 2 (liveOverview), BEFORE any terminal card!
+    // 3. Completing card #2 while liveOverview #1 is still in flight keeps single-flight on overview (still length 1) and does NOT start terminal cards
     await act(async () => {
       pendingCardResolvers.get('tsk_act_2')!({ summary: 'AI Active 2', summarized: true });
     });
-    await waitFor(() => expect(resolveOverview).not.toBeNull());
+    expect(pendingOverviews).toHaveLength(1);
     expect(pendingCardResolvers.has('tsk_done_1')).toBe(false);
-    expect(pendingCardResolvers.has('tsk_cancel_2')).toBe(false);
 
-    // Completing Stage 2 updates banner immediately, then Stage 3 runs terminal cards when idle
+    // 4. Resolving liveOverview #1 immediately displays it and dirty-coalesces liveOverview #2 (terminal cards still blocked)
     await act(async () => {
-      resolveOverview!({ summary: 'Active Overview Ready', summarized: true });
+      pendingOverviews[0]!({ summary: 'Incremental Overview 1', summarized: true });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Incremental Overview 1');
+      expect(pendingOverviews).toHaveLength(2);
+    });
+    expect(pendingCardResolvers.has('tsk_done_1')).toBe(false);
+
+    // 5. Resolving liveOverview #2 updates banner smoothly, and ONLY now does idle Stage 3 start terminal cards
+    await act(async () => {
+      pendingOverviews[1]!({ summary: 'Active Overview Ready', summarized: true });
     });
     await waitFor(() => {
       expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Active Overview Ready');
@@ -2496,13 +2514,15 @@ describe('GlobalTaskModeView smart summaries', () => {
       ).toBe('AI Cancel 2');
     });
 
-    expect(callOrder).toEqual([
+    expect(callOrder.filter((c) => c.startsWith('card:'))).toEqual([
       'card:tsk_act_1',
       'card:tsk_act_2',
-      'liveOverview',
       'card:tsk_done_1',
       'card:tsk_cancel_2',
     ]);
+    expect(callOrder.filter((c) => c === 'liveOverview')).toHaveLength(2);
+    expect(callOrder.indexOf('liveOverview')).toBeGreaterThan(callOrder.indexOf('card:tsk_act_1'));
+    expect(callOrder.lastIndexOf('liveOverview')).toBeLessThan(callOrder.indexOf('card:tsk_done_1'));
     view.unmount();
   });
 
