@@ -10,6 +10,7 @@ import { createDatabase, type Database } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
 import { buildApp } from '../src/index.js';
 import { hashPassword, signJwt, randomHex, sha256Hex } from '../src/security/crypto.js';
+import { truncateUsersPreservingAnonymous } from './helpers/anonymous-sentinel.js';
 import type { Env } from '../src/env.js';
 
 let db: Database;
@@ -64,7 +65,7 @@ describe('memory tab requests', () => {
   let serverId: string;
 
   beforeEach(async () => {
-    await db.exec('TRUNCATE users CASCADE');
+    await truncateUsersPreservingAnonymous(db);
     await db.exec('TRUNCATE servers CASCADE');
     await db.exec('TRUNCATE shared_context_projections CASCADE');
     owner = await createUser('owner');

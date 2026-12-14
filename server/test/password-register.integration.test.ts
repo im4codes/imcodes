@@ -10,6 +10,7 @@ import { createDatabase, type Database } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
 import { buildApp } from '../src/index.js';
 import { randomHex } from '../src/security/crypto.js';
+import { truncateUsersPreservingAnonymous } from './helpers/anonymous-sentinel.js';
 import type { Env } from '../src/env.js';
 
 // ── DB lifecycle ──────────────────────────────────────────────────────────────
@@ -41,7 +42,7 @@ function makeApp() {
 }
 
 async function cleanUsers(): Promise<void> {
-  await db.exec('TRUNCATE users CASCADE');
+  await truncateUsersPreservingAnonymous(db);
 }
 
 async function setSetting(key: string, value: string): Promise<void> {

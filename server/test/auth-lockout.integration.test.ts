@@ -10,6 +10,7 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { createDatabase, type Database } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
+import { truncateUsersPreservingAnonymous } from './helpers/anonymous-sentinel.js';
 import { buildApp } from '../src/index.js';
 import { randomHex } from '../src/security/crypto.js';
 import type { Env } from '../src/env.js';
@@ -39,7 +40,7 @@ function makeApp() {
 }
 
 async function cleanState(): Promise<void> {
-  await db.exec('TRUNCATE users CASCADE');
+  await truncateUsersPreservingAnonymous(db);
   await db.exec('TRUNCATE auth_lockout');
 }
 

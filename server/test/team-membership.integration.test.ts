@@ -10,6 +10,7 @@ import { Hono } from 'hono';
 import { createDatabase, type Database } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
 import { teamRoutes } from '../src/routes/team.js';
+import { truncateUsersPreservingAnonymous } from './helpers/anonymous-sentinel.js';
 import { signJwt } from '../src/security/crypto.js';
 
 const JWT_KEY = 'team-membership-test-key';
@@ -59,7 +60,7 @@ beforeEach(async () => {
   // password-register.integration.test.ts registers a real 'alice'), and
   // the case-insensitive username lookup in resolveUserByIdentifier has no
   // way to prefer this run's own row when more than one matches.
-  await db.exec('TRUNCATE users CASCADE');
+  await truncateUsersPreservingAnonymous(db);
   ownerId = await createUser(`owner-${hex(6)}`, `owner_${hex(4)}`);
   teamId = `team-${hex(8)}`;
   await db.execute(

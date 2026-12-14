@@ -10,6 +10,7 @@ import { createDatabase, type Database } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
 import { buildApp } from '../src/index.js';
 import { hashPassword, signJwt, randomHex, sha256Hex } from '../src/security/crypto.js';
+import { truncateUsersPreservingAnonymous } from './helpers/anonymous-sentinel.js';
 import type { Env } from '../src/env.js';
 import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
 import { MEMORY_RETIREMENT_ALLOW, MEMORY_RETIREMENT_EVENT } from '../../shared/memory-scope.js';
@@ -97,7 +98,7 @@ function makeToken(userId: string): string {
 }
 
 async function clean(): Promise<void> {
-  await db.exec('TRUNCATE users CASCADE');
+  await truncateUsersPreservingAnonymous(db);
   await db.exec('TRUNCATE servers CASCADE');
   await db.exec('TRUNCATE shared_context_projections CASCADE');
 }

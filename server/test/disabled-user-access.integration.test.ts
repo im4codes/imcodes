@@ -12,6 +12,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 import { EventEmitter } from 'node:events';
 import { createDatabase, type Database } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
+import { truncateUsersPreservingAnonymous } from './helpers/anonymous-sentinel.js';
 import { buildApp } from '../src/index.js';
 import { hashPassword, randomHex, sha256Hex, signJwt } from '../src/security/crypto.js';
 import { resolveServerWebSocketAccess, resolveServerRole } from '../src/security/authorization.js';
@@ -112,7 +113,7 @@ const cookie = (token: string) => ({ Cookie: `${COOKIE_SESSION}=${token}; rcc_cs
 const daemon = (serverId: string, token: string) => ({ Authorization: `Bearer ${token}`, 'X-Server-Id': serverId, Origin: ORIGIN });
 
 async function fixture(): Promise<Fixture> {
-  await db.exec('TRUNCATE users CASCADE');
+  await truncateUsersPreservingAnonymous(db);
   const adminId = await insertUser({ username: 'admin', isAdmin: true });
   const userId = await insertUser({ username: 'victim' });
   const otherId = await insertUser({ username: 'other' });

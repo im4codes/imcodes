@@ -16,6 +16,7 @@ import { createServer, type Server as HttpServer } from 'node:http';
 import { WebSocket } from 'ws';
 import { createDatabase, type Database } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
+import { truncateUsersPreservingAnonymous } from './helpers/anonymous-sentinel.js';
 import { buildApp, setupWebSocketUpgrade } from '../src/index.js';
 import { hashPassword, randomHex, sha256Hex, signJwt, verifyJwt } from '../src/security/crypto.js';
 import { WsBridge } from '../src/ws/bridge.js';
@@ -83,7 +84,7 @@ function makeEnv(overrides: Partial<Env> = {}): Env {
 }
 
 async function cleanState(): Promise<void> {
-  await db.exec('TRUNCATE users CASCADE');
+  await truncateUsersPreservingAnonymous(db);
   await db.exec('TRUNCATE email_verification_codes');
   await db.exec('TRUNCATE auth_lockout');
   await db.execute(

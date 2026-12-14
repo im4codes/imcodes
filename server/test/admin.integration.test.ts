@@ -10,6 +10,7 @@ import { createDatabase, type Database } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
 import { upsertDbSession } from '../src/db/queries.js';
 import { buildApp } from '../src/index.js';
+import { truncateUsersPreservingAnonymous } from './helpers/anonymous-sentinel.js';
 import { hashPassword, signJwt, randomHex, sha256Hex } from '../src/security/crypto.js';
 import type { Env } from '../src/env.js';
 
@@ -75,7 +76,7 @@ function csrfHeaders(token: string): Record<string, string> {
 async function cleanUsers(): Promise<void> {
   // TRUNCATE CASCADE handles all FK dependencies automatically,
   // so we don't need to enumerate every child table.
-  await db.exec('TRUNCATE users CASCADE');
+  await truncateUsersPreservingAnonymous(db);
 }
 
 async function setTestSetting(key: string, value: string): Promise<void> {

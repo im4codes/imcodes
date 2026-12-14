@@ -10,6 +10,7 @@ import { runMigrations } from '../src/db/migrate.js';
 import { buildApp } from '../src/index.js';
 import { hashPassword, randomHex, sha256Hex, signJwt } from '../src/security/crypto.js';
 import { WsBridge } from '../src/ws/bridge.js';
+import { truncateUsersPreservingAnonymous } from './helpers/anonymous-sentinel.js';
 import { createOrUpdateShare } from '../src/db/tab-sharing.js';
 import type { Env } from '../src/env.js';
 import { COOKIE_CSRF, COOKIE_SESSION, HEADER_CSRF } from '../../shared/cookie-names.js';
@@ -117,7 +118,7 @@ describe('/api/agent-skills', () => {
   let machine: string;
 
   beforeEach(async () => {
-    await db.exec('TRUNCATE users CASCADE');
+    await truncateUsersPreservingAnonymous(db);
     await db.exec('TRUNCATE servers CASCADE');
     owner = await createUser('owner');
     stranger = await createUser('stranger');
