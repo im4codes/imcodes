@@ -468,7 +468,7 @@ export async function handleSessionIdentityPut<
       preloadedPersonal: result,
       expectedCommittedSeq: committedSeq,
     }).catch(() => {});
-    WsBridge.broadcastSessionIdentityChanged({
+    WsBridge.broadcastSessionIdentityChanged?.({
       ownerUserId,
       scope: SESSION_IDENTITY_SCOPES.USER,
       scopeKey: '',
@@ -531,7 +531,7 @@ export async function handleSessionIdentityPut<
         content,
         ...(sourceFile ? { sourceFile } : {}),
       });
-      WsBridge.broadcastSessionIdentityChanged({
+      WsBridge.broadcastSessionIdentityChanged?.({
         ownerUserId,
         scope: SESSION_IDENTITY_SCOPES.PROJECT,
         scopeKey: resolvedScopeKey,
@@ -558,7 +558,7 @@ export async function handleSessionIdentityPut<
   // Non-canonical PROJECT and local:* overrides are strictly single-daemon local
   // and must never write into shared PG session_identity_metadata.
   if (scope === SESSION_IDENTITY_SCOPES.PROJECT) {
-    WsBridge.broadcastSessionIdentityChanged({
+    WsBridge.broadcastSessionIdentityChanged?.({
       ownerUserId,
       scope,
       scopeKey,
@@ -581,7 +581,7 @@ export async function handleSessionIdentityPut<
       source: 'web',
       sourceFile: sourceFile || undefined,
     });
-    WsBridge.broadcastSessionIdentityChanged({
+    WsBridge.broadcastSessionIdentityChanged?.({
       ownerUserId,
       scope,
       scopeKey,
@@ -595,7 +595,7 @@ export async function handleSessionIdentityPut<
     return c.json({ profile: { ...metadata, content } });
   } catch (err) {
     logger.warn({ err, scope, scopeKey }, 'session identity metadata projection write failed after a successful daemon-local save');
-    WsBridge.broadcastSessionIdentityChanged({
+    WsBridge.broadcastSessionIdentityChanged?.({
       ownerUserId,
       scope,
       scopeKey,
@@ -664,7 +664,7 @@ export async function handleSessionIdentityDelete<
         expectedCommittedSeq: committedSeq,
       }).catch(() => {});
       const deletedAt = Date.now();
-      WsBridge.broadcastSessionIdentityChanged({
+      WsBridge.broadcastSessionIdentityChanged?.({
         ownerUserId,
         scope: SESSION_IDENTITY_SCOPES.USER,
         scopeKey: '',
@@ -717,7 +717,7 @@ export async function handleSessionIdentityDelete<
       }
       if (outcome.deleted || outcome.tombstoneWritten) {
         maybeSyncLegacyProjectDaemon(serverId, { op: 'delete', scopeKey: resolvedScopeKey });
-        WsBridge.broadcastSessionIdentityChanged({
+        WsBridge.broadcastSessionIdentityChanged?.({
           ownerUserId,
           scope: SESSION_IDENTITY_SCOPES.PROJECT,
           scopeKey: resolvedScopeKey,
@@ -737,7 +737,7 @@ export async function handleSessionIdentityDelete<
   if (!daemon.ok) return daemon.response;
   const deletedScopeKey = typeof daemon.body.scopeKey === 'string' && daemon.body.scopeKey ? daemon.body.scopeKey : scopeKey;
   if (scope === SESSION_IDENTITY_SCOPES.PROJECT) {
-    WsBridge.broadcastSessionIdentityChanged({
+    WsBridge.broadcastSessionIdentityChanged?.({
       ownerUserId,
       scope,
       scopeKey: deletedScopeKey,
@@ -751,7 +751,7 @@ export async function handleSessionIdentityDelete<
   }
   const deleted = deletedScopeKey ? await deleteSessionIdentityMetadata(c.env.DB, ownerUserId, scope, deletedScopeKey) : false;
   if (deletedScopeKey && (deleted || scope === SESSION_IDENTITY_SCOPES.PAIR)) {
-    WsBridge.broadcastSessionIdentityChanged({
+    WsBridge.broadcastSessionIdentityChanged?.({
       ownerUserId,
       scope,
       scopeKey: deletedScopeKey,

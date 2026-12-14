@@ -391,7 +391,7 @@ export function SessionIdentityTabs({
   }, [accessContext, activeScope, canUseLocalProjectOverride, currentProjectKey, localProjectDraft.loaded, refreshSlot, ws]);
 
   useEffect(() => {
-    if (!ws) return;
+    if (!ws || typeof ws.onMessage !== 'function') return;
     return ws.onMessage((msg) => {
       if (msg.type !== SESSION_IDENTITY_WS.CHANGED) return;
       let targetSlot: IdentitySlot | null = null;
