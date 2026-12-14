@@ -577,6 +577,8 @@
     "tool_calls_choose_prompt": "选择视图 ↓",
     "user_message_expand": "展开全文",
     "user_message_collapse": "收起",
+    "quoted_message": "引用消息",
+    "quoted_messages_count": "{{count}} 条引用",
     "tool_chooser_title": "AI 活动如何显示？",
     "tool_chooser_subtitle": "工具调用、文件改动和思考过程信息更全，但视图会更密。",
     "tool_chooser_simple_label": "简洁",

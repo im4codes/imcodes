@@ -130,6 +130,7 @@ import { CHAT_MESSAGE_ORIGINS, classifyUserMessageOrigin } from '@shared/chat-me
 import { CollabMessageCard } from './CollabMessageCard.js';
 import { formatChatDateTime, resolveI18nLocale } from '../util/chat-datetime.js';
 import { renderedUserMessageExceedsLineLimit, useMessageLineFold } from '../util/message-fold.js';
+import { extractQuoteSummaryLine, splitLeadingUserQuotes } from '../user-quoted-message.js';
 export { formatChatDateTime, renderedUserMessageExceedsLineLimit };
 import { TIMELINE_DELETE_ERROR_CODES } from '@shared/timeline-protocol.js';
 import { requestTimelineMessageDelete, resolveTimelineDeleteTargets, timelineDeleteErrorKey, TimelineDeleteError } from '../timeline-delete.js';
@@ -3946,7 +3947,14 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       historySignals.latestMemoryContextIndex,
     );
   }, [events, sessionId, lastSentUserMessage?.eventId, lastSentUserMessage?.index, historySignals.latestMemoryContextIndex]);
-  const pinnedPreviewText = recentMemoryProblemPreview ?? lastSentUserMessage?.text ?? '';
+  const lastSentDisplayText = useMemo(() => {
+    const raw = lastSentUserMessage?.text ?? '';
+    if (!raw) return '';
+    const { prose } = parseDelegationProtocolMessage(raw);
+    const { body } = splitLeadingUserQuotes(prose);
+    return body;
+  }, [lastSentUserMessage?.text]);
+  const pinnedPreviewText = recentMemoryProblemPreview ?? lastSentDisplayText;
   const pinnedCompactPreviewText = useMemo(() => {
     const compact = pinnedPreviewText.replace(/\s+/g, ' ').trim();
     return compact.length > 180 ? `${compact.slice(0, 177)}…` : compact;
@@ -9423,6 +9431,7 @@ const ChatEvent = memo(function ChatEvent({
               onOpenLocalWebPreview={onOpenLocalWebPreview}
               isAgent={isAgent}
               compactPathBadge={origin === CHAT_MESSAGE_ORIGINS.USER}
+              collapseLeadingQuotes={origin === CHAT_MESSAGE_ORIGINS.USER}
               footerRight={timeAndStatus}
             />
           )}
@@ -10442,6 +10451,7 @@ function UserMessageText({
   onOpenLocalWebPreview,
   isAgent,
   compactPathBadge = false,
+  collapseLeadingQuotes = false,
   footerRight,
 }: {
   text: string;
@@ -10457,12 +10467,18 @@ function UserMessageText({
   onOpenLocalWebPreview?: ChatLocalWebPreviewOpenHandler;
   isAgent?: boolean;
   compactPathBadge?: boolean;
+  collapseLeadingQuotes?: boolean;
   footerRight?: ComponentChildren;
 }) {
   const { t } = useTranslation();
   const contentRef = useRef<HTMLDivElement>(null);
+  const [quoteExpanded, setQuoteExpanded] = useState(false);
   const { prose, leadingSender, trailingReply } = parseDelegationProtocolMessage(text);
-  const richContent = splitPathsAndUrlsCore(prose, {
+  const { quotes, body: displayProse } = collapseLeadingQuotes
+    ? splitLeadingUserQuotes(prose)
+    : { quotes: [], body: prose };
+  const quoteSummary = quotes.length > 0 ? extractQuoteSummaryLine(quotes) : '';
+  const sharedRichOptions = {
     onPathClick,
     onUrlClick,
     onDownload,
@@ -10480,8 +10496,11 @@ function UserMessageText({
       quote: t('common.quote'),
     },
     compactPathBadge,
-    hoistImagePreviews: compactPathBadge,
     taggedAttachmentPathsOnly: compactPathBadge,
+  };
+  const richContent = splitPathsAndUrlsCore(displayProse, {
+    ...sharedRichOptions,
+    hoistImagePreviews: compactPathBadge,
   });
   const hasImages = !isAgent && richContent.imagePreviews.length > 0;
   const hasMultiImages = !isAgent && richContent.imagePreviews.length > 1;
@@ -10495,7 +10514,7 @@ function UserMessageText({
     folded,
     expanded,
     toggleExpanded,
-  } = useMessageLineFold(contentRef, prose, lineLimit, visible);
+  } = useMessageLineFold(contentRef, displayProse, lineLimit, visible);
 
   const foldFooter = (isAgent || shouldFold) && (shouldFold || footerRight) ? (
     <div class="chat-user-footer">
@@ -10518,6 +10537,45 @@ function UserMessageText({
     <>
       <div class={`chat-user-message-fold${hasImages ? ' has-images' : ''}${hasMultiImages ? ' has-multi-images' : ''}${hasSplitLayout ? ' has-split-layout' : ''}${shouldFold ? ' is-foldable' : ''}${folded ? ' is-folded' : ''}${measuring ? ' is-measuring' : ''}`}>
         {leadingSender && <DelegationSenderCardView card={leadingSender} />}
+        {quotes.length > 0 && (
+          <div class={`chat-user-quote-card${quoteExpanded ? ' is-expanded' : ''}`}>
+            <button
+              type="button"
+              class="chat-user-quote-toggle"
+              data-copy-ignore="true"
+              aria-expanded={quoteExpanded}
+              onClick={(e) => {
+                e.stopPropagation();
+                setQuoteExpanded((prev) => !prev);
+              }}
+            >
+              <span class="chat-user-quote-accent" aria-hidden="true" />
+              <span class="chat-user-quote-label">
+                {quotes.length > 1
+                  ? t('chat.quoted_messages_count', { count: quotes.length })
+                  : t('chat.quoted_message')}
+              </span>
+              {quoteSummary && (
+                <span class="chat-user-quote-preview">{quoteSummary}</span>
+              )}
+              <span class="chat-user-quote-chevron" aria-hidden="true">
+                {quoteExpanded ? '▾' : '▸'}
+              </span>
+            </button>
+            {quoteExpanded && (
+              <div class="chat-user-quote-body">
+                {quotes.map((quote, idx) => (
+                  <blockquote key={idx} class="chat-user-quote-block">
+                    {splitPathsAndUrlsCore(quote, {
+                      ...sharedRichOptions,
+                      hoistImagePreviews: false,
+                    }).nodes}
+                  </blockquote>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
         <div
           ref={contentRef}
           class={`chat-bubble-content chat-user-message-fold-content${folded ? ' is-folded' : ''}${measuring ? ' is-measuring' : ''}`}

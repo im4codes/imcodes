@@ -577,6 +577,8 @@
     "tool_calls_choose_prompt": "Выберите вид ↓",
     "user_message_expand": "Показать полностью",
     "user_message_collapse": "Свернуть",
+    "quoted_message": "Цитата",
+    "quoted_messages_count": "Цитат: {{count}}",
     "tool_chooser_title": "Как показывать активность ИИ?",
     "tool_chooser_subtitle": "Вызовы инструментов, изменения файлов и рассуждения дают больше деталей, но загромождают вид.",
     "tool_chooser_simple_label": "Просто",

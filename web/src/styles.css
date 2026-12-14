@@ -9789,6 +9789,94 @@ html.pro-unlocked .login-brand-logo {
 .chat-user-retry-btn:hover { background: #991b1b; color: #fff; border-color: #dc2626; }
 .chat-user-retry-btn:active { background: #7f1d1d; }
 .chat-user-message-fold { position: relative; min-width: 0; }
+.chat-user-quote-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
+  margin-bottom: 6px;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: rgba(15, 23, 42, 0.28);
+  overflow: hidden;
+}
+.chat-user-quote-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: 11.5px;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 120ms ease;
+}
+.chat-user-quote-toggle:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+.chat-user-quote-toggle:focus-visible {
+  outline: 1.5px solid rgba(125, 211, 252, 0.72);
+  outline-offset: -2px;
+}
+.chat-user-quote-accent {
+  flex: 0 0 auto;
+  width: 2.5px;
+  height: 13px;
+  border-radius: 999px;
+  background: rgba(125, 211, 252, 0.78);
+}
+.chat-user-quote-label {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: 600;
+  color: rgba(186, 230, 253, 0.92);
+  white-space: nowrap;
+}
+.chat-user-quote-preview {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: rgba(226, 232, 240, 0.76);
+  font-size: 11.5px;
+}
+.chat-user-quote-chevron {
+  flex: 0 0 auto;
+  margin-left: auto;
+  font-size: 11px;
+  line-height: 1;
+  color: rgba(203, 213, 225, 0.78);
+}
+.chat-user-quote-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 6px 9px 8px;
+  border-top: 1px solid rgba(148, 163, 184, 0.16);
+}
+.chat-user-quote-block {
+  margin: 0;
+  padding-left: 8px;
+  border-left: 2px solid rgba(125, 211, 252, 0.56);
+  color: rgba(226, 232, 240, 0.88);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
 .chat-user-message-fold-content { line-height: 1.45; }
 .chat-user-message-fold-content.is-folded,
 .chat-user-message-fold-content.is-measuring { max-height: calc(1.45em * 10); overflow: hidden; }
@@ -15630,6 +15718,7 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .chat-tool-block-toggle,
 .chat-tool-detail-summary,
 .chat-user-message-fold-toggle,
+.chat-user-quote-toggle,
 .chat-user-retry-btn,
 .chat-supervision-prompt-toggle,
 .chat-supervision-status-run-toggle,

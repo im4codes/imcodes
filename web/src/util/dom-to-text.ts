@@ -59,6 +59,7 @@ const IGNORED_CLASSES: ReadonlySet<string> = new Set([
   'chat-user-status-icon',
   'chat-user-retry-btn',
   'chat-user-message-fold-toggle',
+  'chat-user-quote-toggle',
   'chat-loopback-actions',
   'chat-remote-desktop-actions',
   'chat-remote-desktop-action-btn',

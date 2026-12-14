@@ -577,6 +577,8 @@
     "tool_calls_choose_prompt": "Elige vista ↓",
     "user_message_expand": "Mostrar completo",
     "user_message_collapse": "Contraer",
+    "quoted_message": "Citado",
+    "quoted_messages_count": "{{count}} citas",
     "tool_chooser_title": "¿Cómo mostrar la actividad de la IA?",
     "tool_chooser_subtitle": "Las llamadas a herramientas, cambios de archivos y razonamiento aportan detalle pero pueden saturar.",
     "tool_chooser_simple_label": "Sencillo",
