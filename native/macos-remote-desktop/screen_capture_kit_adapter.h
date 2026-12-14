@@ -247,6 +247,15 @@ class ScreenCaptureKitAdapter final : public common::CaptureAdapter,
   std::unique_ptr<Impl> impl_;
 };
 
+namespace screen_capture_kit_detail {
+
+// Test seam for wrapping an opaque platform backing buffer in the production
+// lazy-locked FrameStorage implementation without exposing Apple SDK types.
+[[nodiscard]] std::shared_ptr<const common::FrameStorage>
+CreateNativeFrameStorageForTest(const void* opaque_buffer);
+
+}  // namespace screen_capture_kit_detail
+
 }  // namespace imcodes::remote_desktop::macos
 
 #endif  // IMCODES_MACOS_REMOTE_DESKTOP_SCREEN_CAPTURE_KIT_ADAPTER_H_

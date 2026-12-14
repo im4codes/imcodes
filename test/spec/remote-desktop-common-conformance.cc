@@ -871,5 +871,46 @@ int main() {
   Require(tracking_lease.target_fps == 120,
           "NativeVideoSourceLease forwards SetTargetFps to subclasses");
 
+  struct LazyNativeStorage final : public common::FrameStorage {
+    mutable int data_calls = 0;
+    std::byte backing[64]{};
+    const void* token = backing;
+    const std::byte* data() const noexcept override {
+      ++data_calls;
+      return backing;
+    }
+    std::size_t size() const noexcept override { return sizeof(backing); }
+    const void* native_handle() const noexcept override { return token; }
+    std::uint32_t native_handle_tag() const noexcept override {
+      return kNativeHandleTagCoreVideoPixelBuffer;
+    }
+    bool has_valid_backing() const noexcept override { return token != nullptr; }
+  };
+  auto lazy_storage = std::make_shared<LazyNativeStorage>();
+  common::CapturedFrame lazy_frame{
+      .encoded_pixels = {4, 4},
+      .pixel_format = common::PixelFormat::kBgra8888,
+      .row_bytes = 16,
+      .capture_time_us = 1,
+      .storage = lazy_storage,
+  };
+  Require(lazy_frame.IsValid() && lazy_storage->data_calls == 0,
+          "CapturedFrame::IsValid must not force data() on native-backed FrameStorage");
+  Require(lazy_storage->AcquireNativeHandle() == lazy_storage->token &&
+              lazy_storage->native_handle_tag() ==
+                  common::FrameStorage::kNativeHandleTagCoreVideoPixelBuffer,
+          "FrameStorage exposes platform-neutral native handle and 4-byte tag");
+  struct DefaultStorage final : public common::FrameStorage {
+    std::byte byte{0};
+    const std::byte* data() const noexcept override { return &byte; }
+    std::size_t size() const noexcept override { return 1; }
+  } default_storage;
+  Require(default_storage.native_handle() == nullptr &&
+              default_storage.native_handle_tag() ==
+                  common::FrameStorage::kNativeHandleTagNone &&
+              default_storage.AcquireNativeHandle() == nullptr &&
+              default_storage.has_valid_backing(),
+          "Default FrameStorage keeps null native handle and valid backing");
+
   return 0;
 }

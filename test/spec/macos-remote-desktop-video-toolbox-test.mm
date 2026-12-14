@@ -1,8 +1,16 @@
+#import <CoreVideo/CoreVideo.h>
+#import <Foundation/Foundation.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -593,6 +601,301 @@ bool TestStopIgnoresLateOutput() {
                "terminal stop must fence stale VideoToolbox output");
 }
 
+class TestLazyPixelBufferStorage final : public common::FrameStorage {
+ public:
+  explicit TestLazyPixelBufferStorage(CVPixelBufferRef pixel_buffer)
+      : pixel_buffer_(pixel_buffer) {
+    if (pixel_buffer_ != nullptr) {
+      CVPixelBufferRetain(pixel_buffer_);
+      size_ = CVPixelBufferGetDataSize(pixel_buffer_);
+      if (size_ == 0) {
+        size_ = CVPixelBufferGetBytesPerRow(pixel_buffer_) *
+                CVPixelBufferGetHeight(pixel_buffer_);
+      }
+    }
+  }
+
+  ~TestLazyPixelBufferStorage() override {
+    if (pixel_buffer_ == nullptr) return;
+    if (locked_) {
+      CVPixelBufferUnlockBaseAddress(pixel_buffer_,
+                                     kCVPixelBufferLock_ReadOnly);
+    }
+    CVPixelBufferRelease(pixel_buffer_);
+  }
+
+  const std::byte* data() const noexcept override {
+    std::unique_lock lock(mutex_);
+    if (locked_) return data_;
+    if (pixel_buffer_ == nullptr) return nullptr;
+    cv_.wait(lock, [this]() { return pins_ == 0 || locked_; });
+    if (locked_) return data_;
+    if (CVPixelBufferLockBaseAddress(pixel_buffer_,
+                                     kCVPixelBufferLock_ReadOnly) !=
+        kCVReturnSuccess) {
+      return nullptr;
+    }
+    locked_ = true;
+    data_ = static_cast<const std::byte*>(
+        CVPixelBufferGetBaseAddress(pixel_buffer_));
+    return data_;
+  }
+
+  std::size_t size() const noexcept override {
+    std::lock_guard lock(mutex_);
+    return size_;
+  }
+
+  bool has_valid_backing() const noexcept override {
+    std::lock_guard lock(mutex_);
+    return pixel_buffer_ != nullptr && (!locked_ || data_ != nullptr);
+  }
+
+  const void* native_handle() const noexcept override {
+    std::lock_guard lock(mutex_);
+    return (pixel_buffer_ != nullptr && !locked_) ? pixel_buffer_ : nullptr;
+  }
+
+  std::uint32_t native_handle_tag() const noexcept override {
+    std::lock_guard lock(mutex_);
+    return (pixel_buffer_ != nullptr && !locked_)
+               ? common::FrameStorage::kNativeHandleTagCoreVideoPixelBuffer
+               : common::FrameStorage::kNativeHandleTagNone;
+  }
+
+  const void* AcquireNativeHandle() const noexcept override {
+    std::lock_guard lock(mutex_);
+    if (pixel_buffer_ == nullptr || locked_) return nullptr;
+    CVPixelBufferRetain(pixel_buffer_);
+    ++pins_;
+    return pixel_buffer_;
+  }
+
+  void ReleaseNativeHandle(const void* handle) const noexcept override {
+    if (handle == nullptr) return;
+    std::lock_guard lock(mutex_);
+    CVPixelBufferRelease(
+        static_cast<CVPixelBufferRef>(const_cast<void*>(handle)));
+    if (pins_ > 0 && --pins_ == 0) {
+      cv_.notify_all();
+    }
+  }
+
+ private:
+  CVPixelBufferRef pixel_buffer_ = nullptr;
+  mutable std::mutex mutex_;
+  mutable std::condition_variable cv_;
+  mutable bool locked_ = false;
+  mutable std::uint32_t pins_ = 0;
+  mutable const std::byte* data_ = nullptr;
+  std::size_t size_ = 0;
+};
+
+common::CapturedFrame MakeTestPixelBufferFrame(
+    std::uint32_t width,
+    std::uint32_t height,
+    bool iosurface_backed,
+    bool attach_display_p3,
+    std::int64_t timestamp_us) {
+  NSDictionary* attributes = iosurface_backed ? @{
+    (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey : @{},
+    (__bridge NSString*)kCVPixelBufferMetalCompatibilityKey : @YES,
+  }
+                                              : @{};
+  CVPixelBufferRef pb = nullptr;
+  if (CVPixelBufferCreate(
+          kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
+          (__bridge CFDictionaryRef)attributes, &pb) != kCVReturnSuccess ||
+      pb == nullptr) {
+    return {};
+  }
+  if (CVPixelBufferLockBaseAddress(pb, 0) == kCVReturnSuccess) {
+    auto* bytes = static_cast<std::uint8_t*>(CVPixelBufferGetBaseAddress(pb));
+    const std::size_t row_bytes = CVPixelBufferGetBytesPerRow(pb);
+    for (std::uint32_t y = 0; y < height; ++y) {
+      for (std::uint32_t x = 0; x < width; ++x) {
+        const std::size_t idx = static_cast<std::size_t>(y) * row_bytes + x * 4;
+        bytes[idx + 0] = static_cast<std::uint8_t>((x + y) & 0xff);
+        bytes[idx + 1] = static_cast<std::uint8_t>((x * 2) & 0xff);
+        bytes[idx + 2] = static_cast<std::uint8_t>((y * 2) & 0xff);
+        bytes[idx + 3] = 0xff;
+      }
+    }
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+  }
+  if (attach_display_p3) {
+    CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey,
+                          kCVImageBufferColorPrimaries_P3_D65,
+                          kCVAttachmentMode_ShouldPropagate);
+  }
+  const std::uint32_t row_bytes =
+      static_cast<std::uint32_t>(CVPixelBufferGetBytesPerRow(pb));
+  auto storage = std::make_shared<TestLazyPixelBufferStorage>(pb);
+  CVPixelBufferRelease(pb);
+  return common::CapturedFrame{
+      .encoded_pixels = {width, height},
+      .pixel_format = common::PixelFormat::kBgra8888,
+      .row_bytes = row_bytes,
+      .capture_time_us = timestamp_us,
+      .color_primaries = attach_display_p3 ? common::ColorPrimaries::kDisplayP3
+                                           : common::ColorPrimaries::kUnspecified,
+      .storage = std::move(storage),
+  };
+}
+
+bool TestZeroCopyAndFallbackEncodeContract() {
+  encoder::VideoToolboxH264Encoder live_encoder;
+  if (!Check(live_encoder.ProbeReadiness() == common::ReadinessState::kReady,
+             "macOS VideoToolbox must report Ready with hardware or qualified Apple software")) {
+    return false;
+  }
+
+  std::mutex out_mutex;
+  std::condition_variable out_cv;
+  std::vector<common::H264AccessUnit> units;
+  auto sink = [&](common::H264AccessUnit au) {
+    std::lock_guard lock(out_mutex);
+    units.push_back(std::move(au));
+    out_cv.notify_all();
+  };
+  auto wait_units = [&](std::size_t expected) {
+    std::unique_lock lock(out_mutex);
+    return out_cv.wait_for(lock, std::chrono::seconds(5),
+                           [&]() { return units.size() >= expected; });
+  };
+
+  // 1. Direct zero-copy passthrough (128x128 -> 128x128)
+  if (!Check(live_encoder.Configure(Configuration(128, 128), sink),
+             "real VideoToolbox encoder must configure for 128x128")) {
+    return false;
+  }
+  common::CapturedFrame direct_frame =
+      MakeTestPixelBufferFrame(128, 128, /*iosurface_backed=*/true,
+                               /*attach_display_p3=*/true, 1000);
+  if (!Check(direct_frame.IsValid() &&
+                 live_encoder.Encode(direct_frame, true),
+             "direct zero-copy IOSurface encode must succeed") ||
+      !Check(wait_units(1), "direct zero-copy must emit H.264 access unit")) {
+    return false;
+  }
+  auto stats = live_encoder.Statistics();
+  if (!Check(stats.accepted_frames == 1 && stats.zero_copy_frames == 1 &&
+                 stats.copied_frames == 0 &&
+                 direct_frame.storage->native_handle() != nullptr,
+             "direct zero-copy must skip CopyBgraRows and leave IOSurface unlocked")) {
+    return false;
+  }
+
+  // 2. Scaled zero-copy GPU transfer (256x256 -> 128x128)
+  common::CapturedFrame scaled_frame =
+      MakeTestPixelBufferFrame(256, 256, /*iosurface_backed=*/true,
+                               /*attach_display_p3=*/true, 2000);
+  if (!Check(scaled_frame.IsValid() &&
+                 live_encoder.Encode(scaled_frame, false),
+             "scaled zero-copy IOSurface encode must succeed") ||
+      !Check(wait_units(2), "scaled zero-copy must emit H.264 access unit")) {
+    return false;
+  }
+  stats = live_encoder.Statistics();
+  if (!Check(stats.accepted_frames == 2 && stats.zero_copy_frames == 2 &&
+                 stats.copied_frames == 0 &&
+                 scaled_frame.storage->native_handle() != nullptr,
+             "scaled zero-copy must use GPU VTPixelTransfer without CPU lock")) {
+    return false;
+  }
+
+  // 3. Fallback when CVPixelBuffer is already CPU-locked via data()
+  common::CapturedFrame locked_frame =
+      MakeTestPixelBufferFrame(128, 128, /*iosurface_backed=*/true,
+                               /*attach_display_p3=*/true, 3000);
+  if (!Check(locked_frame.storage->data() != nullptr &&
+                 locked_frame.storage->native_handle() == nullptr &&
+                 live_encoder.Encode(locked_frame, false),
+             "CPU-locked frame must smoothly fall back to CopyBgraRows") ||
+      !Check(wait_units(3), "CPU-locked fallback must emit H.264 access unit")) {
+    return false;
+  }
+  stats = live_encoder.Statistics();
+  if (!Check(stats.zero_copy_frames == 2 && stats.copied_frames == 1,
+             "CPU-locked frame must increment copied_frames, not zero_copy_frames")) {
+    return false;
+  }
+
+  // 4. Fallback for non-IOSurface CVPixelBuffer and synthetic Bytes (privacy curtain)
+  common::CapturedFrame non_io_frame =
+      MakeTestPixelBufferFrame(128, 128, /*iosurface_backed=*/false,
+                               /*attach_display_p3=*/true, 4000);
+  common::CapturedFrame synthetic_shield = Frame(128, 128, 128 * 4, 5000);
+  if (!Check(non_io_frame.IsValid() && live_encoder.Encode(non_io_frame, false) &&
+                 synthetic_shield.IsValid() &&
+                 live_encoder.Encode(synthetic_shield, false),
+             "non-IOSurface and synthetic/privacy frames must fall back smoothly") ||
+      !Check(wait_units(5), "fallback frames must emit H.264 access units")) {
+    return false;
+  }
+  stats = live_encoder.Statistics();
+  if (!Check(stats.zero_copy_frames == 2 && stats.copied_frames == 3,
+             "non-IOSurface and synthetic frames must use copy path")) {
+    return false;
+  }
+
+  // 5. Same-frame smooth fallback + sticky session disable when passthrough fails
+  if (!Check(live_encoder.Configure(Configuration(128, 128), sink),
+             "reconfigure for zero-copy fallback recovery test must succeed")) {
+    return false;
+  }
+  {
+    encoder::video_toolbox_detail::ScopedForceZeroCopySubmitFailureForTest
+        force_fail;
+    common::CapturedFrame fallback_frame1 =
+        MakeTestPixelBufferFrame(128, 128, /*iosurface_backed=*/true,
+                                 /*attach_display_p3=*/true, 6000);
+    if (!Check(live_encoder.Encode(fallback_frame1, true),
+               "zero-copy submission failure must recover on the same frame via copy") ||
+        !Check(wait_units(6), "same-frame fallback must emit H.264 access unit")) {
+      return false;
+    }
+  }
+  common::CapturedFrame fallback_frame2 =
+      MakeTestPixelBufferFrame(128, 128, /*iosurface_backed=*/true,
+                               /*attach_display_p3=*/true, 7000);
+  if (!Check(live_encoder.Encode(fallback_frame2, false),
+             "subsequent frame after fallback must keep using copy cleanly") ||
+      !Check(wait_units(7), "sticky copy fallback must emit H.264 access unit")) {
+    return false;
+  }
+  stats = live_encoder.Statistics();
+  if (!Check(stats.zero_copy_frames == 2 && stats.copied_frames == 5,
+             "failed zero-copy session must stay on copy path until reconfigure")) {
+    return false;
+  }
+
+  // Reconfigure resets sticky fallback and resumes zero-copy + concurrent CPU read safety.
+  if (!Check(live_encoder.Configure(Configuration(128, 128), sink),
+             "reconfigure after sticky fallback must succeed")) {
+    return false;
+  }
+  common::CapturedFrame shared_frame =
+      MakeTestPixelBufferFrame(128, 128, /*iosurface_backed=*/true,
+                               /*attach_display_p3=*/true, 8000);
+  std::atomic<bool> cpu_ok{false};
+  std::atomic<bool> h264_ok{false};
+  std::thread cpu_consumer([&]() {
+    cpu_ok.store(shared_frame.storage->data() != nullptr);
+  });
+  std::thread h264_consumer([&]() {
+    h264_ok.store(live_encoder.Encode(shared_frame, true));
+  });
+  cpu_consumer.join();
+  h264_consumer.join();
+  if (!Check(cpu_ok.load() && h264_ok.load() && wait_units(8),
+             "concurrent zero-copy H.264 + lazy CPU data() read must succeed cleanly")) {
+    return false;
+  }
+  live_encoder.Stop();
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -606,7 +909,8 @@ int main() {
                    TestLowBitrateTargetWhileBackloggedKeepsEncoderRunning() &&
                    TestQualityReconfigureAndAsyncFailure() &&
                    TestQualityPreferenceBeforeEncoderStartsIsAppliedOnFirstConfigure() &&
-                   TestStopIgnoresLateOutput()
+                   TestStopIgnoresLateOutput() &&
+                   TestZeroCopyAndFallbackEncodeContract()
                ? 0
                : 1;
   }

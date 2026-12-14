@@ -155,6 +155,13 @@ describe('macOS VideoToolbox H.264 encoder adapter', () => {
     expect(implementation).toContain('kAnnexBStartCode');
     expect(implementation).toContain('max_access_unit_bytes');
     expect(implementation).toContain('max_pending_frames');
+    expect(header).toContain('zero_copy_frames');
+    expect(header).toContain('copied_frames');
+    expect(implementation).toContain('IsEligibleZeroCopyPixelBuffer');
+    expect(implementation).toContain('TryEncodeZeroCopy');
+    expect(implementation).toContain('EncodeViaCopyStaging');
+    expect(implementation).toContain('VTCompressionSessionEncodeFrame');
+    expect(implementation).toContain('VTPixelTransferSessionTransferImage');
   });
 
   it('forces keyframes and consumes only the existing common quality selection', async () => {

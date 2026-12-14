@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -78,17 +79,17 @@ class PixelBufferStorage final : public common::FrameStorage {
       return;
     }
     CVPixelBufferRetain(pixel_buffer_);
-    if (CVPixelBufferLockBaseAddress(pixel_buffer_,
-                                     kCVPixelBufferLock_ReadOnly) !=
-        kCVReturnSuccess) {
-      CVPixelBufferRelease(pixel_buffer_);
-      pixel_buffer_ = nullptr;
-      return;
-    }
-    locked_ = true;
-    data_ = static_cast<const std::byte*>(
-        CVPixelBufferGetBaseAddress(pixel_buffer_));
+    // Read backing size metadata without locking the base address so the
+    // zero-copy GPU path avoids CPU mapping unless data() is explicitly called.
     size_ = CVPixelBufferGetDataSize(pixel_buffer_);
+    if (size_ == 0) {
+      const std::size_t row_bytes = CVPixelBufferGetBytesPerRow(pixel_buffer_);
+      const std::size_t height = CVPixelBufferGetHeight(pixel_buffer_);
+      if (height == 0 ||
+          row_bytes <= std::numeric_limits<std::size_t>::max() / height) {
+        size_ = row_bytes * height;
+      }
+    }
   }
 
   ~PixelBufferStorage() override {
@@ -103,16 +104,100 @@ class PixelBufferStorage final : public common::FrameStorage {
   }
 
   [[nodiscard]] const std::byte* data() const noexcept override {
+    std::unique_lock lock(mutex_);
+    if (locked_) {
+      return data_;
+    }
+    if (pixel_buffer_ == nullptr || cpu_map_failed_) {
+      return nullptr;
+    }
+    cv_.wait(lock, [this]() { return active_native_pins_ == 0 || locked_; });
+    if (locked_) {
+      return data_;
+    }
+    if (CVPixelBufferLockBaseAddress(pixel_buffer_,
+                                     kCVPixelBufferLock_ReadOnly) !=
+        kCVReturnSuccess) {
+      cpu_map_failed_ = true;
+      return nullptr;
+    }
+    data_ = static_cast<const std::byte*>(
+        CVPixelBufferGetBaseAddress(pixel_buffer_));
+    if (data_ == nullptr) {
+      CVPixelBufferUnlockBaseAddress(pixel_buffer_,
+                                     kCVPixelBufferLock_ReadOnly);
+      cpu_map_failed_ = true;
+      return nullptr;
+    }
+    const std::size_t locked_size = CVPixelBufferGetDataSize(pixel_buffer_);
+    if (locked_size > 0) {
+      size_ = locked_size;
+    }
+    locked_ = true;
     return data_;
   }
 
-  [[nodiscard]] std::size_t size() const noexcept override { return size_; }
+  [[nodiscard]] std::size_t size() const noexcept override {
+    std::lock_guard lock(mutex_);
+    return size_;
+  }
+
+  [[nodiscard]] bool has_valid_backing() const noexcept override {
+    std::lock_guard lock(mutex_);
+    return pixel_buffer_ != nullptr && !cpu_map_failed_ &&
+           (!locked_ || data_ != nullptr);
+  }
+
+  [[nodiscard]] const void* native_handle() const noexcept override {
+    std::lock_guard lock(mutex_);
+    if (pixel_buffer_ == nullptr || locked_ || cpu_map_failed_) {
+      return nullptr;
+    }
+    return pixel_buffer_;
+  }
+
+  [[nodiscard]] std::uint32_t native_handle_tag() const noexcept override {
+    std::lock_guard lock(mutex_);
+    if (pixel_buffer_ == nullptr || locked_ || cpu_map_failed_) {
+      return common::FrameStorage::kNativeHandleTagNone;
+    }
+    return common::FrameStorage::kNativeHandleTagCoreVideoPixelBuffer;
+  }
+
+  [[nodiscard]] const void* AcquireNativeHandle() const noexcept override {
+    std::lock_guard lock(mutex_);
+    if (pixel_buffer_ == nullptr || locked_ || cpu_map_failed_) {
+      return nullptr;
+    }
+    CVPixelBufferRetain(pixel_buffer_);
+    ++active_native_pins_;
+    return pixel_buffer_;
+  }
+
+  void ReleaseNativeHandle(const void* handle) const noexcept override {
+    if (handle == nullptr) {
+      return;
+    }
+    std::lock_guard lock(mutex_);
+    CVPixelBufferRelease(
+        static_cast<CVPixelBufferRef>(const_cast<void*>(handle)));
+    if (active_native_pins_ > 0) {
+      --active_native_pins_;
+      if (active_native_pins_ == 0) {
+        cv_.notify_all();
+      }
+    }
+  }
 
  private:
   CVPixelBufferRef pixel_buffer_ = nullptr;
-  bool locked_ = false;
-  const std::byte* data_ = nullptr;
-  std::size_t size_ = 0;
+  mutable std::mutex mutex_;
+  mutable std::condition_variable cv_;
+  mutable bool locked_ = false;
+  mutable bool cpu_map_failed_ = false;
+  mutable std::uint32_t active_native_pins_ = 0;
+  mutable const std::byte* data_ = nullptr;
+  mutable std::size_t size_ = 0;
 };
 
 common::ColorPrimaries ColorPrimariesForBuffer(CVPixelBufferRef buffer) {
@@ -399,7 +484,11 @@ SCStreamConfiguration* BuildSCStreamConfiguration(
   stream_configuration.pixelFormat = kCVPixelFormatType_32BGRA;
   stream_configuration.minimumFrameInterval =
       CMTimeMake(1, configuration.frame_rate);
-  stream_configuration.queueDepth = configuration.max_pending_frames;
+  // Give SCStream's IOSurface pool headroom above max_pending_frames so async
+  // zero-copy retention inside VideoToolbox never starves capture delivery.
+  stream_configuration.queueDepth = std::min<NSInteger>(
+      8, std::max<NSInteger>(
+             static_cast<NSInteger>(configuration.max_pending_frames) + 2, 4));
   stream_configuration.showsCursor = configuration.show_cursor;
 #if defined(__MAC_13_0)
   if (@available(macOS 13.0, *)) {
@@ -1999,5 +2088,15 @@ ScreenCaptureKitStatistics ScreenCaptureKitAdapter::Statistics() const {
   std::lock_guard lock(impl_->delivery->mutex);
   return impl_->delivery->statistics;
 }
+
+namespace screen_capture_kit_detail {
+
+std::shared_ptr<const common::FrameStorage> CreateNativeFrameStorageForTest(
+    const void* opaque_buffer) {
+  return std::make_shared<PixelBufferStorage>(
+      static_cast<CVPixelBufferRef>(const_cast<void*>(opaque_buffer)));
+}
+
+}  // namespace screen_capture_kit_detail
 
 }  // namespace imcodes::remote_desktop::macos

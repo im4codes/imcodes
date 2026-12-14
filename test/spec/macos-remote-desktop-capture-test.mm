@@ -1,5 +1,8 @@
+#import <CoreVideo/CoreVideo.h>
+#import <Foundation/Foundation.h>
 #include <dispatch/dispatch.h>
 
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
@@ -1229,6 +1232,79 @@ bool TestPausedAudioCompletionDoesNotDeadlockDestroy() {
   return true;
 }
 
+bool TestPixelBufferStorageLazyLockAndNativeHandle() {
+  if (!Check(capture::screen_capture_kit_detail::CreateNativeFrameStorageForTest(
+                 nullptr)
+                     ->has_valid_backing() == false,
+             "null pixel buffer storage must report invalid backing")) {
+    return false;
+  }
+
+  NSDictionary* attrs = @{
+    (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey : @{},
+  };
+  CVPixelBufferRef pixel_buffer = nullptr;
+  if (!Check(CVPixelBufferCreate(
+                 kCFAllocatorDefault, 16, 16, kCVPixelFormatType_32BGRA,
+                 (__bridge CFDictionaryRef)attrs, &pixel_buffer) ==
+                     kCVReturnSuccess &&
+                 pixel_buffer != nullptr,
+             "must allocate IOSurface-backed CVPixelBuffer for storage test")) {
+    return false;
+  }
+  const std::uint32_t row_bytes =
+      static_cast<std::uint32_t>(CVPixelBufferGetBytesPerRow(pixel_buffer));
+
+  std::shared_ptr<const common::FrameStorage> storage =
+      capture::screen_capture_kit_detail::CreateNativeFrameStorageForTest(
+          pixel_buffer);
+  CVPixelBufferRelease(pixel_buffer);
+
+  common::CapturedFrame frame{
+      .encoded_pixels = {16, 16},
+      .pixel_format = common::PixelFormat::kBgra8888,
+      .row_bytes = row_bytes,
+      .capture_time_us = 42,
+      .storage = storage,
+  };
+  if (!Check(frame.IsValid(),
+             "frame backed by unlocked PixelBufferStorage must validate") ||
+      !Check(storage->native_handle() == pixel_buffer &&
+                 storage->native_handle_tag() ==
+                     common::FrameStorage::kNativeHandleTagCoreVideoPixelBuffer,
+             "PixelBufferStorage must keep buffer unlocked and expose CVPB native handle before data()") ||
+      !Check(storage->size() >= static_cast<std::size_t>(row_bytes) * 16,
+             "PixelBufferStorage size() must be populated without CPU lock")) {
+    return false;
+  }
+
+  const void* pinned = storage->AcquireNativeHandle();
+  if (!Check(pinned == pixel_buffer,
+             "AcquireNativeHandle must return retained CVPixelBuffer while unlocked")) {
+    return false;
+  }
+  std::atomic<bool> data_returned{false};
+  std::thread cpu_reader([&]() {
+    const std::byte* ptr = storage->data();
+    data_returned.store(ptr != nullptr, std::memory_order_release);
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  const bool blocked_while_pinned =
+      !data_returned.load(std::memory_order_acquire);
+  storage->ReleaseNativeHandle(pinned);
+  cpu_reader.join();
+  if (!Check(blocked_while_pinned && data_returned.load(),
+             "lazy data() lock must synchronize cleanly with active native pin")) {
+    return false;
+  }
+  return Check(
+      storage->native_handle() == nullptr &&
+          storage->native_handle_tag() ==
+              common::FrameStorage::kNativeHandleTagNone &&
+          storage->AcquireNativeHandle() == nullptr,
+      "once CPU-locked via data(), native handle must stay hidden to protect VideoToolbox");
+}
+
 }  // namespace
 
 int main() {
@@ -1245,7 +1321,8 @@ int main() {
                    TestScreenCaptureKitAudioDynamicToggleAndFallback() &&
                    TestAsyncAudioControlCoalescesNeverBlocksAndRespectsGeneration() &&
                    TestRetargetAudioGateExcludesWarmupAndStaleStreams() &&
-                   TestPausedAudioCompletionDoesNotDeadlockDestroy()
+                   TestPausedAudioCompletionDoesNotDeadlockDestroy() &&
+                   TestPixelBufferStorageLazyLockAndNativeHandle()
                ? 0
                : 1;
   }

@@ -63,6 +63,9 @@ describe('macOS ScreenCaptureKit adapter', () => {
     expect(implementation).toContain('start_requested_ = true');
     expect(implementation).toContain('if (!start_requested_)');
     expect(implementation).toContain('ScreenCaptureKit first frame timed out');
+    expect(implementation).toContain('kNativeHandleTagCoreVideoPixelBuffer');
+    expect(implementation).toContain('AcquireNativeHandle');
+    expect(implementation).toContain('stream_configuration.queueDepth');
   });
 
   it('links the production adapter against only the required Apple capture frameworks', async () => {

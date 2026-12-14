@@ -84,7 +84,7 @@ const DisplayTopology* DesktopTopology::FindDisplay(
 
 bool CapturedFrame::IsValid() const noexcept {
   if (!encoded_pixels.IsValid() || capture_time_us < 0 || !storage ||
-      storage->data() == nullptr) {
+      !storage->has_valid_backing()) {
     return false;
   }
   switch (pixel_format) {

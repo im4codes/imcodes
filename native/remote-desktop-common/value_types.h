@@ -103,9 +103,39 @@ enum class PixelFormat : std::uint8_t {
 
 class FrameStorage {
  public:
+  static constexpr std::uint32_t kNativeHandleTagNone = 0;
+  // FourCC 'CVPB' for an opaque Apple CoreVideo pixel buffer handle.
+  static constexpr std::uint32_t kNativeHandleTagCoreVideoPixelBuffer =
+      0x43565042u;
+
   virtual ~FrameStorage() = default;
   [[nodiscard]] virtual const std::byte* data() const noexcept = 0;
   [[nodiscard]] virtual std::size_t size() const noexcept = 0;
+
+  // Optional platform-neutral opaque native backing handle and 4-byte tag
+  // (e.g. an unlocked GPU-surface pixel buffer handle). Must return nullptr /
+  // kNativeHandleTagNone whenever zero-copy access is unsafe or the buffer is
+  // currently CPU-mapped.
+  [[nodiscard]] virtual const void* native_handle() const noexcept {
+    return nullptr;
+  }
+  [[nodiscard]] virtual std::uint32_t native_handle_tag() const noexcept {
+    return kNativeHandleTagNone;
+  }
+
+  // Scoped borrow for zero-copy consumers so lazy CPU mapping (data()) and
+  // GPU handle submission synchronize without exposing platform primitives in
+  // common headers. Every non-null return must be paired with ReleaseNativeHandle.
+  [[nodiscard]] virtual const void* AcquireNativeHandle() const noexcept {
+    return native_handle();
+  }
+  virtual void ReleaseNativeHandle(const void* /*handle*/) const noexcept {}
+
+  // Returns true when backing storage is valid without forcing a lazy CPU
+  // lock/map on GPU zero-copy paths.
+  [[nodiscard]] virtual bool has_valid_backing() const noexcept {
+    return data() != nullptr;
+  }
 };
 
 struct CapturedFrame {

@@ -120,6 +120,11 @@ struct VideoToolboxEncoderStatistics {
   // Latency-first mode only: how many steps the speed governor has taken the
   // output size below what the quality ladder asked for (0 = none).
   std::uint32_t speed_governor_level = 0;
+  // Number of accepted frames encoded directly from an unlocked IOSurface
+  // native handle (including GPU-only VTPixelTransfer scaling) vs frames that
+  // required CopyBgraFrameRows into a staging buffer.
+  std::uint64_t zero_copy_frames = 0;
+  std::uint64_t copied_frames = 0;
 };
 
 using VideoToolboxBackendOutputSink =
@@ -147,6 +152,19 @@ class VideoToolboxEncoderBackend {
                       const common::CapturedFrame& frame,
                       bool request_keyframe,
                       VideoToolboxEncoderError* error) = 0;
+  // Optional path-reporting overload used by VideoToolboxH264Encoder to track
+  // zero_copy_frames vs copied_frames while keeping Encode() compatible with
+  // existing test backends.
+  virtual bool EncodeWithPath(std::uint64_t submission_id,
+                              const common::CapturedFrame& frame,
+                              bool request_keyframe,
+                              bool* used_zero_copy,
+                              VideoToolboxEncoderError* error) {
+    if (used_zero_copy != nullptr) {
+      *used_zero_copy = false;
+    }
+    return Encode(submission_id, frame, request_keyframe, error);
+  }
   virtual void Stop() noexcept = 0;
 };
 
@@ -173,6 +191,22 @@ bool ConvertAvccPayloadToAnnexB(
     std::size_t max_output_bytes,
     std::vector<std::byte>* annex_b,
     VideoToolboxEncoderError* error);
+
+// Thread-local RAII test guard that injects a deterministic submission failure
+// into the zero-copy path so tests can prove same-frame CopyBgraFrameRows
+// fallback and sticky session disable on any host.
+class ScopedForceZeroCopySubmitFailureForTest {
+ public:
+  ScopedForceZeroCopySubmitFailureForTest() noexcept;
+  ~ScopedForceZeroCopySubmitFailureForTest();
+  ScopedForceZeroCopySubmitFailureForTest(
+      const ScopedForceZeroCopySubmitFailureForTest&) = delete;
+  ScopedForceZeroCopySubmitFailureForTest& operator=(
+      const ScopedForceZeroCopySubmitFailureForTest&) = delete;
+
+ private:
+  bool previous_ = false;
+};
 
 }  // namespace video_toolbox_detail
 

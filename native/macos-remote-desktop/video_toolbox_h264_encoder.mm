@@ -26,6 +26,8 @@
 namespace imcodes::remote_desktop::macos {
 namespace {
 
+thread_local bool g_force_zero_copy_submit_failure_for_test = false;
+
 constexpr std::uint32_t kMaximumPendingFrames = 8;
 constexpr std::uint32_t kMaximumDimension = 16'384;
 constexpr std::uint32_t kMaximumFrameRate = 240;
@@ -302,9 +304,46 @@ class ScopedPixelTransferSession {
 
   VTPixelTransferSessionRef* out() { return &value_; }
   [[nodiscard]] VTPixelTransferSessionRef get() const { return value_; }
+  [[nodiscard]] VTPixelTransferSessionRef release() noexcept {
+    VTPixelTransferSessionRef detached = value_;
+    value_ = nullptr;
+    return detached;
+  }
 
  private:
   VTPixelTransferSessionRef value_ = nullptr;
+};
+
+class ScopedNativeHandlePin {
+ public:
+  explicit ScopedNativeHandlePin(const common::FrameStorage* storage) noexcept
+      : storage_(storage) {
+    if (storage_ != nullptr &&
+        storage_->native_handle_tag() ==
+            common::FrameStorage::kNativeHandleTagCoreVideoPixelBuffer) {
+      handle_ = storage_->AcquireNativeHandle();
+    }
+  }
+  ~ScopedNativeHandlePin() { Reset(); }
+
+  ScopedNativeHandlePin(const ScopedNativeHandlePin&) = delete;
+  ScopedNativeHandlePin& operator=(const ScopedNativeHandlePin&) = delete;
+
+  [[nodiscard]] CVPixelBufferRef get() const noexcept {
+    return static_cast<CVPixelBufferRef>(const_cast<void*>(handle_));
+  }
+
+  void Reset() noexcept {
+    if (handle_ != nullptr && storage_ != nullptr) {
+      storage_->ReleaseNativeHandle(handle_);
+    }
+    handle_ = nullptr;
+    storage_ = nullptr;
+  }
+
+ private:
+  const common::FrameStorage* storage_ = nullptr;
+  const void* handle_ = nullptr;
 };
 
 // Shared with the compression session's own sourceImageBufferAttributes
@@ -387,6 +426,58 @@ void ApplyColorPrimaries(common::ColorPrimaries primaries,
   }
   CVBufferSetAttachment(pixel_buffer, kCVImageBufferColorPrimariesKey, value,
                         kCVAttachmentMode_ShouldPropagate);
+}
+
+// Read-only check so shared zero-copy pixel buffers are never mutated in place
+// across concurrent readers/encoders.
+bool ColorPrimariesMatchBuffer(common::ColorPrimaries primaries,
+                               CVPixelBufferRef pixel_buffer) {
+  CFStringRef expected = nullptr;
+  switch (primaries) {
+    case common::ColorPrimaries::kUnspecified:
+      return true;
+    case common::ColorPrimaries::kBt709:
+      expected = kCVImageBufferColorPrimaries_ITU_R_709_2;
+      break;
+    case common::ColorPrimaries::kDisplayP3:
+      expected = kCVImageBufferColorPrimaries_P3_D65;
+      break;
+  }
+  CFTypeRef existing = CVBufferCopyAttachment(
+      pixel_buffer, kCVImageBufferColorPrimariesKey, nullptr);
+  if (existing == nullptr) {
+    return false;
+  }
+  const bool matches = CFGetTypeID(existing) == CFStringGetTypeID() &&
+                       CFEqual(existing, expected);
+  CFRelease(existing);
+  return matches;
+}
+
+bool IsEligibleZeroCopyPixelBuffer(const common::CapturedFrame& frame,
+                                  CVPixelBufferRef pixel_buffer,
+                                  bool scaling) {
+  if (pixel_buffer == nullptr || !frame.storage ||
+      frame.storage->native_handle_tag() !=
+          common::FrameStorage::kNativeHandleTagCoreVideoPixelBuffer) {
+    return false;
+  }
+  if (CVPixelBufferGetIOSurface(pixel_buffer) == nullptr ||
+      CVPixelBufferIsPlanar(pixel_buffer) ||
+      CVPixelBufferGetPixelFormatType(pixel_buffer) !=
+          kCVPixelFormatType_32BGRA) {
+    return false;
+  }
+  if (CVPixelBufferGetWidth(pixel_buffer) != frame.encoded_pixels.width ||
+      CVPixelBufferGetHeight(pixel_buffer) != frame.encoded_pixels.height ||
+      CVPixelBufferGetBytesPerRow(pixel_buffer) != frame.row_bytes) {
+    return false;
+  }
+  if (!scaling &&
+      !ColorPrimariesMatchBuffer(frame.color_primaries, pixel_buffer)) {
+    return false;
+  }
+  return true;
 }
 
 bool AppendAnnexBNal(const std::uint8_t* bytes,
@@ -729,6 +820,7 @@ class AppleVideoToolboxEncoderBackend final
     }
     std::lock_guard lock(mutex_);
     session_ = session;
+    zero_copy_disabled_for_session_ = false;
     configuration_ = configuration;
     limits_ = limits;
     output_sink_ = std::move(output_sink);
@@ -740,6 +832,18 @@ class AppleVideoToolboxEncoderBackend final
               const common::CapturedFrame& frame,
               bool request_keyframe,
               VideoToolboxEncoderError* error) override {
+    return EncodeWithPath(submission_id, frame, request_keyframe, nullptr,
+                          error);
+  }
+
+  bool EncodeWithPath(std::uint64_t submission_id,
+                      const common::CapturedFrame& frame,
+                      bool request_keyframe,
+                      bool* used_zero_copy,
+                      VideoToolboxEncoderError* error) override {
+    if (used_zero_copy != nullptr) {
+      *used_zero_copy = false;
+    }
     std::lock_guard lock(mutex_);
     if (session_ == nullptr || !frame.IsValid() ||
         frame.pixel_format != common::PixelFormat::kBgra8888) {
@@ -764,86 +868,53 @@ class AppleVideoToolboxEncoderBackend final
       return false;
     }
 
-    ScopedPixelBuffer source;
-    // The common case -- no resize in flight -- vends a buffer from the
-    // session's own pool instead of asking CoreVideo for a brand new
-    // IOSurface on every single frame: CVPixelBufferCreate is a comparatively
-    // expensive kernel-mediated allocation to repeat 30-60 times a second,
-    // and this session's pool was declared (via sourceImageBufferAttributes
-    // in CreateCompressionSession) to vend exactly this BGRA/IOSurface shape.
-    // A resize in flight still falls back to the manual per-frame allocation
-    // below: the pool is sized for configuration_.encoded_pixels, not for
-    // whatever the still-transitioning capture stream just delivered.
-    bool vended_from_pool = false;
-    if (!scaling) {
-      if (CVPixelBufferPoolRef pool =
-              VTCompressionSessionGetPixelBufferPool(session_)) {
-        vended_from_pool = CVPixelBufferPoolCreatePixelBuffer(
-                                kCFAllocatorDefault, pool, source.out()) ==
-                                kCVReturnSuccess &&
-                            source.get() != nullptr;
+    // Zero-copy passthrough when the frame holds an unlocked IOSurface-backed
+    // CVPixelBuffer matching the frame geometry and format. If VideoToolbox or
+    // VTPixelTransfer rejects the external buffer (for instance on legacy GPU
+    // or Apple software encoder paths), fall back seamlessly on the SAME frame
+    // to CopyBgraRows and disable passthrough for the remainder of the session.
+    if (!zero_copy_disabled_for_session_ &&
+        TryEncodeZeroCopy(submission_id, frame, request_keyframe, scaling)) {
+      if (used_zero_copy != nullptr) {
+        *used_zero_copy = true;
       }
-    }
-    if (!vended_from_pool &&
-        !CreateBgraPixelBuffer(frame.encoded_pixels, &source, error)) {
-      return false;
-    }
-    std::uint64_t actual_copy_bytes = CVPixelBufferGetDataSize(source.get());
-    if (actual_copy_bytes > limits_.max_copy_bytes_per_frame) {
-      if (error != nullptr) {
-        *error = {VideoToolboxEncoderErrorCode::kCopyLimitExceeded,
-                  "source pixel buffer exceeds the bounded copy budget"};
-      }
-      return false;
-    }
-    if (!CopyBgraRows(frame, source.get(), nullptr, error)) {
-      return false;
-    }
-    ApplyColorPrimaries(frame.color_primaries, source.get());
-
-    ScopedPixelBuffer scaled;
-    CVPixelBufferRef input = source.get();
-    if (scaling) {
-      if (!CreateBgraPixelBuffer(configuration_.encoded_pixels, &scaled,
-                                 error)) {
-        return false;
-      }
-      const std::uint64_t scaled_bytes = CVPixelBufferGetDataSize(scaled.get());
-      if (scaled_bytes > limits_.max_copy_bytes_per_frame - actual_copy_bytes) {
-        if (error != nullptr) {
-          *error = {VideoToolboxEncoderErrorCode::kCopyLimitExceeded,
-                    "scaled pixel buffer exceeds the bounded copy budget"};
-        }
-        return false;
-      }
-      ScopedPixelTransferSession transfer;
-      const OSStatus create_transfer =
-          VTPixelTransferSessionCreate(kCFAllocatorDefault, transfer.out());
-      if (create_transfer != noErr || transfer.get() == nullptr ||
-          VTSessionSetProperty(transfer.get(),
-                               kVTPixelTransferPropertyKey_ScalingMode,
-                               kVTScalingMode_Normal) != noErr) {
-        if (error != nullptr) {
-          *error = {VideoToolboxEncoderErrorCode::kPixelTransferFailed,
-                    StatusMessage("VTPixelTransferSessionCreate/configure",
-                                  create_transfer)};
-        }
-        return false;
-      }
-      const OSStatus transfer_status = VTPixelTransferSessionTransferImage(
-          transfer.get(), source.get(), scaled.get());
-      if (transfer_status != noErr) {
-        if (error != nullptr) {
-          *error = {VideoToolboxEncoderErrorCode::kPixelTransferFailed,
-                    StatusMessage("VTPixelTransferSessionTransferImage",
-                                  transfer_status)};
-        }
-        return false;
-      }
-      input = scaled.get();
-      ApplyColorPrimaries(frame.color_primaries, scaled.get());
+      return true;
     }
 
+    return EncodeViaCopyStaging(submission_id, frame, request_keyframe, scaling,
+                                error);
+  }
+
+  void Stop() noexcept override {
+    VTCompressionSessionRef session = nullptr;
+    VTPixelTransferSessionRef transfer = nullptr;
+    {
+      std::lock_guard lock(mutex_);
+      session = session_;
+      session_ = nullptr;
+      transfer = transfer_session_;
+      transfer_session_ = nullptr;
+      zero_copy_disabled_for_session_ = false;
+      output_sink_ = {};
+      error_sink_ = {};
+    }
+    if (session != nullptr) {
+      (void)VTCompressionSessionCompleteFrames(session, kCMTimeInvalid);
+      VTCompressionSessionInvalidate(session);
+      CFRelease(session);
+    }
+    if (transfer != nullptr) {
+      VTPixelTransferSessionInvalidate(transfer);
+      CFRelease(transfer);
+    }
+  }
+
+ private:
+  bool SubmitToCompressionSession(std::uint64_t submission_id,
+                                  const common::CapturedFrame& frame,
+                                  CVPixelBufferRef input,
+                                  bool request_keyframe,
+                                  VideoToolboxEncoderError* error) {
     auto context = std::make_unique<FrameContext>(FrameContext{
         .submission_id = submission_id,
         .presentation_time_us = frame.capture_time_us,
@@ -878,25 +949,163 @@ class AppleVideoToolboxEncoderBackend final
     return true;
   }
 
-  void Stop() noexcept override {
-    VTCompressionSessionRef session = nullptr;
-    {
-      std::lock_guard lock(mutex_);
-      session = session_;
-      session_ = nullptr;
-      output_sink_ = {};
-      error_sink_ = {};
+  bool TryEncodeZeroCopy(std::uint64_t submission_id,
+                         const common::CapturedFrame& frame,
+                         bool request_keyframe,
+                         bool scaling) {
+    ScopedNativeHandlePin native_pin(frame.storage.get());
+    CVPixelBufferRef zero_copy_source = native_pin.get();
+    if (!IsEligibleZeroCopyPixelBuffer(frame, zero_copy_source, scaling)) {
+      return false;
     }
-    if (session != nullptr) {
-      (void)VTCompressionSessionCompleteFrames(session, kCMTimeInvalid);
-      VTCompressionSessionInvalidate(session);
-      CFRelease(session);
+    if (g_force_zero_copy_submit_failure_for_test) {
+      zero_copy_disabled_for_session_ = true;
+      return false;
     }
+
+    ScopedPixelBuffer scaled;
+    CVPixelBufferRef input = zero_copy_source;
+    if (scaling) {
+      if (!VendOrCreateScaledBuffer(&scaled, /*already_copied_bytes=*/0,
+                                    nullptr) ||
+          !EnsurePixelTransferSession(nullptr)) {
+        zero_copy_disabled_for_session_ = true;
+        return false;
+      }
+      const OSStatus transfer_status = VTPixelTransferSessionTransferImage(
+          transfer_session_, zero_copy_source, scaled.get());
+      if (transfer_status != noErr) {
+        zero_copy_disabled_for_session_ = true;
+        return false;
+      }
+      ApplyColorPrimaries(frame.color_primaries, scaled.get());
+      input = scaled.get();
+    }
+
+    if (!SubmitToCompressionSession(submission_id, frame, input,
+                                    request_keyframe, nullptr)) {
+      zero_copy_disabled_for_session_ = true;
+      return false;
+    }
+    return true;
   }
 
- private:
+  bool EncodeViaCopyStaging(std::uint64_t submission_id,
+                            const common::CapturedFrame& frame,
+                            bool request_keyframe,
+                            bool scaling,
+                            VideoToolboxEncoderError* error) {
+    ScopedPixelBuffer source;
+    bool vended_from_pool = false;
+    if (!scaling) {
+      if (CVPixelBufferPoolRef pool =
+              VTCompressionSessionGetPixelBufferPool(session_)) {
+        vended_from_pool = CVPixelBufferPoolCreatePixelBuffer(
+                                kCFAllocatorDefault, pool, source.out()) ==
+                                kCVReturnSuccess &&
+                            source.get() != nullptr;
+      }
+    }
+    if (!vended_from_pool &&
+        !CreateBgraPixelBuffer(frame.encoded_pixels, &source, error)) {
+      return false;
+    }
+    const std::uint64_t actual_copy_bytes =
+        CVPixelBufferGetDataSize(source.get());
+    if (actual_copy_bytes > limits_.max_copy_bytes_per_frame) {
+      if (error != nullptr) {
+        *error = {VideoToolboxEncoderErrorCode::kCopyLimitExceeded,
+                  "source pixel buffer exceeds the bounded copy budget"};
+      }
+      return false;
+    }
+    if (!CopyBgraRows(frame, source.get(), nullptr, error)) {
+      return false;
+    }
+    ApplyColorPrimaries(frame.color_primaries, source.get());
+
+    ScopedPixelBuffer scaled;
+    CVPixelBufferRef input = source.get();
+    if (scaling) {
+      if (!VendOrCreateScaledBuffer(&scaled, actual_copy_bytes, error) ||
+          !EnsurePixelTransferSession(error)) {
+        return false;
+      }
+      const OSStatus transfer_status = VTPixelTransferSessionTransferImage(
+          transfer_session_, source.get(), scaled.get());
+      if (transfer_status != noErr) {
+        if (error != nullptr) {
+          *error = {VideoToolboxEncoderErrorCode::kPixelTransferFailed,
+                    StatusMessage("VTPixelTransferSessionTransferImage",
+                                  transfer_status)};
+        }
+        return false;
+      }
+      input = scaled.get();
+      ApplyColorPrimaries(frame.color_primaries, scaled.get());
+    }
+
+    return SubmitToCompressionSession(submission_id, frame, input,
+                                      request_keyframe, error);
+  }
+
+  bool VendOrCreateScaledBuffer(ScopedPixelBuffer* scaled,
+                                std::uint64_t already_copied_bytes,
+                                VideoToolboxEncoderError* error) {
+    bool scaled_from_pool = false;
+    if (CVPixelBufferPoolRef pool =
+            VTCompressionSessionGetPixelBufferPool(session_)) {
+      scaled_from_pool = CVPixelBufferPoolCreatePixelBuffer(
+                              kCFAllocatorDefault, pool, scaled->out()) ==
+                              kCVReturnSuccess &&
+                          scaled->get() != nullptr;
+    }
+    if (!scaled_from_pool &&
+        !CreateBgraPixelBuffer(configuration_.encoded_pixels, scaled, error)) {
+      return false;
+    }
+    const std::uint64_t scaled_bytes = CVPixelBufferGetDataSize(scaled->get());
+    if (already_copied_bytes > limits_.max_copy_bytes_per_frame ||
+        scaled_bytes > limits_.max_copy_bytes_per_frame - already_copied_bytes) {
+      if (error != nullptr) {
+        *error = {VideoToolboxEncoderErrorCode::kCopyLimitExceeded,
+                  "scaled pixel buffer exceeds the bounded copy budget"};
+      }
+      return false;
+    }
+    return true;
+  }
+
+  bool EnsurePixelTransferSession(VideoToolboxEncoderError* error) {
+    if (transfer_session_ != nullptr) {
+      return true;
+    }
+    ScopedPixelTransferSession transfer;
+    const OSStatus create_transfer =
+        VTPixelTransferSessionCreate(kCFAllocatorDefault, transfer.out());
+    const OSStatus config_status =
+        (create_transfer == noErr && transfer.get() != nullptr)
+            ? VTSessionSetProperty(transfer.get(),
+                                   kVTPixelTransferPropertyKey_ScalingMode,
+                                   kVTScalingMode_Normal)
+            : create_transfer;
+    if (create_transfer != noErr || transfer.get() == nullptr ||
+        config_status != noErr) {
+      if (error != nullptr) {
+        *error = {VideoToolboxEncoderErrorCode::kPixelTransferFailed,
+                  StatusMessage("VTPixelTransferSessionCreate/configure",
+                                config_status)};
+      }
+      return false;
+    }
+    transfer_session_ = transfer.release();
+    return true;
+  }
+
   mutable std::mutex mutex_;
   VTCompressionSessionRef session_ = nullptr;
+  VTPixelTransferSessionRef transfer_session_ = nullptr;
+  bool zero_copy_disabled_for_session_ = false;
   common::EncoderConfiguration configuration_;
   VideoToolboxEncoderLimits limits_;
   VideoToolboxBackendOutputSink output_sink_;
@@ -1209,6 +1418,17 @@ bool ConvertAvccPayloadToAnnexB(
   return !annex_b->empty();
 }
 
+ScopedForceZeroCopySubmitFailureForTest::
+    ScopedForceZeroCopySubmitFailureForTest() noexcept
+    : previous_(g_force_zero_copy_submit_failure_for_test) {
+  g_force_zero_copy_submit_failure_for_test = true;
+}
+
+ScopedForceZeroCopySubmitFailureForTest::
+    ~ScopedForceZeroCopySubmitFailureForTest() {
+  g_force_zero_copy_submit_failure_for_test = previous_;
+}
+
 }  // namespace video_toolbox_detail
 
 bool VideoToolboxEncoderLimits::IsValid() const noexcept {
@@ -1390,12 +1610,13 @@ class VideoToolboxH264Encoder::Impl {
     if (!submission.has_value()) {
       return false;
     }
+    bool used_zero_copy = false;
     VideoToolboxEncoderError error;
-    if (!backend_->Encode(submission->first, frame, submission->second,
-                          &error)) {
+    if (!backend_->EncodeWithPath(submission->first, frame, submission->second,
+                                  &used_zero_copy, &error)) {
       if (!error.IsError()) {
         error = {VideoToolboxEncoderErrorCode::kEncodeFailed,
-                 "VideoToolbox backend rejected the frame"};
+                  "VideoToolbox backend rejected the frame"};
       }
       state_->Reject(submission->first, error);
       std::lock_guard lock(mutex_);
@@ -1404,6 +1625,11 @@ class VideoToolboxH264Encoder::Impl {
     }
     std::lock_guard lock(state_->mutex);
     ++state_->statistics.accepted_frames;
+    if (used_zero_copy) {
+      ++state_->statistics.zero_copy_frames;
+    } else {
+      ++state_->statistics.copied_frames;
+    }
     return true;
   }
 
