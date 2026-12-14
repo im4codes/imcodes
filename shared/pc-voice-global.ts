@@ -8,6 +8,68 @@ export const GLOBAL_VOICE_RECENT_MESSAGES_MAX = 5;
 export const GLOBAL_VOICE_RECENT_MESSAGE_MAX_CHARS = 360;
 export const GLOBAL_VOICE_OVERLAY_MAX_HEIGHT = 580;
 export const GLOBAL_VOICE_OVERLAY_FALLBACK_MAX_HEIGHT = 480;
+export const GLOBAL_VOICE_SEND_ACK_TIMEOUT_MS = 10_000;
+
+/**
+ * Strip unpaired UTF-16 surrogates so IPC JSON serialization never emits
+ * malformed `\ud83d` escapes rejected by strict parsers (e.g. Swift JSONSerialization).
+ */
+export function stripLoneSurrogates(text: string): string {
+  let out = '';
+  let lastClean = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 1;
+        continue;
+      }
+      out += text.slice(lastClean, i);
+      lastClean = i + 1;
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      out += text.slice(lastClean, i);
+      lastClean = i + 1;
+    }
+  }
+  return lastClean === 0 ? text : `${out}${text.slice(lastClean)}`;
+}
+
+/**
+ * Slice a string to at most `maxCodeUnits` UTF-16 code units without splitting
+ * a surrogate pair or leaving dangling lone surrogates.
+ */
+export function sliceUnicodeSafe(text: string, maxCodeUnits: number): string {
+  const clean = stripLoneSurrogates(text);
+  if (maxCodeUnits <= 0) return '';
+  if (clean.length <= maxCodeUnits) return clean;
+  let end = maxCodeUnits;
+  const prev = clean.charCodeAt(end - 1);
+  const next = clean.charCodeAt(end);
+  if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+    end -= 1;
+  }
+  return clean.slice(0, end);
+}
+
+/**
+ * Truncate text to fit within `maxCodeUnits`, preserving valid UTF-16 surrogate
+ * pairs and optionally appending `ellipsis` within the same budget.
+ */
+export function truncateUnicodeSafe(text: string, maxCodeUnits: number, ellipsis = ''): string {
+  const clean = stripLoneSurrogates(text);
+  if (maxCodeUnits <= 0) return '';
+  if (clean.length <= maxCodeUnits) return clean;
+  const suffix = stripLoneSurrogates(ellipsis);
+  if (suffix.length >= maxCodeUnits) {
+    return sliceUnicodeSafe(suffix, maxCodeUnits);
+  }
+  const budget = maxCodeUnits - suffix.length;
+  const prefix = sliceUnicodeSafe(clean, budget).trimEnd();
+  return `${prefix}${suffix}`;
+}
 
 export const GLOBAL_VOICE_ACTIVE_SESSION_STATES = [
   'running',

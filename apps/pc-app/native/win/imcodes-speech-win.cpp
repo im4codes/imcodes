@@ -802,22 +802,56 @@ static HHOOK g_keyboard_hook = nullptr;
 static std::atomic<bool> g_dictation_active{false};
 
 static bool extract_json_bool_field(const std::string& json, const std::string& key, bool& out_val) {
-  const std::string needle = "\"" + key + "\"";
-  size_t pos = json.find(needle);
+  size_t pos = imcodes::speech::detail::find_json_value_start(json, key);
   if (pos == std::string::npos) return false;
-  pos = json.find(':', pos + needle.size());
-  if (pos == std::string::npos) return false;
-  ++pos;
-  while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
-  if (json.compare(pos, 4, "true") == 0) {
+  auto is_delim = [&](size_t idx) {
+    if (idx >= json.size()) return true;
+    const char ch = json[idx];
+    return ch == ',' || ch == '}' || ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+  };
+  if (pos + 4 <= json.size() && json.compare(pos, 4, "true") == 0 && is_delim(pos + 4)) {
     out_val = true;
     return true;
   }
-  if (json.compare(pos, 5, "false") == 0) {
+  if (pos + 5 <= json.size() && json.compare(pos, 5, "false") == 0 && is_delim(pos + 5)) {
     out_val = false;
     return true;
   }
   return false;
+}
+
+struct DictationHookKeyState {
+  bool down{false};
+  bool consumed{false};
+};
+
+struct DictationHookKeyDecision {
+  bool consume{false};
+  bool emit_dictation{false};
+};
+
+static DictationHookKeyDecision decide_dictation_key_event(
+    DictationHookKeyState& key_state,
+    bool is_down,
+    bool is_up,
+    bool dictation_active,
+    bool modifier_held) {
+  if (is_up) {
+    const bool was_consumed = key_state.consumed;
+    key_state.down = false;
+    key_state.consumed = false;
+    return {was_consumed, false};
+  }
+  if (is_down) {
+    if (key_state.down) {
+      // Auto-repeat preserves the initial keyDown disposition across modifier/state changes.
+      return {key_state.consumed, false};
+    }
+    key_state.down = true;
+    key_state.consumed = (dictation_active && !modifier_held);
+    return {key_state.consumed, key_state.consumed};
+  }
+  return {false, false};
 }
 
 static bool any_dictation_action_modifier_held(DWORD ll_flags) {
@@ -835,12 +869,9 @@ static bool any_dictation_action_modifier_held(DWORD ll_flags) {
 }
 
 LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
-  static bool s_space_down = false;
-  static bool s_space_consumed = false;
-  static bool s_tab_down = false;
-  static bool s_tab_consumed = false;
-  static bool s_esc_down = false;
-  static bool s_esc_consumed = false;
+  static DictationHookKeyState s_space_state{};
+  static DictationHookKeyState s_tab_state{};
+  static DictationHookKeyState s_esc_state{};
 
   if (nCode == HC_ACTION && lParam != 0) {
     const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
@@ -851,31 +882,23 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
       const bool is_target = (kb->vkCode == VK_SPACE || kb->vkCode == VK_TAB || kb->vkCode == VK_ESCAPE);
 
       if (is_target) {
-        bool* down_flag = kb->vkCode == VK_SPACE ? &s_space_down
-            : (kb->vkCode == VK_TAB ? &s_tab_down : &s_esc_down);
-        bool* consumed_flag = kb->vkCode == VK_SPACE ? &s_space_consumed
-            : (kb->vkCode == VK_TAB ? &s_tab_consumed : &s_esc_consumed);
-
-        if (is_up) {
-          *down_flag = false;
-          if (*consumed_flag) {
-            *consumed_flag = false;
-            return 1;
-          }
-        } else if (is_down) {
-          const bool is_repeat = *down_flag;
-          *down_flag = true;
-          if (g_dictation_active.load() && !any_dictation_action_modifier_held(kb->flags)) {
-            *consumed_flag = true;
-            if (!is_repeat && g_detector_thread_id != 0) {
-              auto* payload = new HookEventPayload{wParam, kb->vkCode, kb->flags, true};
-              if (!PostThreadMessageW(g_detector_thread_id, WM_IMCODES_HOOK_EVENT,
-                                      reinterpret_cast<WPARAM>(payload), 0)) {
-                delete payload;
-              }
+        DictationHookKeyState& key_state = kb->vkCode == VK_SPACE ? s_space_state
+            : (kb->vkCode == VK_TAB ? s_tab_state : s_esc_state);
+        const DictationHookKeyDecision decision = decide_dictation_key_event(
+            key_state,
+            is_down,
+            is_up,
+            g_dictation_active.load(),
+            any_dictation_action_modifier_held(kb->flags));
+        if (decision.consume) {
+          if (decision.emit_dictation && g_detector_thread_id != 0) {
+            auto* payload = new HookEventPayload{wParam, kb->vkCode, kb->flags, true};
+            if (!PostThreadMessageW(g_detector_thread_id, WM_IMCODES_HOOK_EVENT,
+                                    reinterpret_cast<WPARAM>(payload), 0)) {
+              delete payload;
             }
-            return 1;
           }
+          return 1;
         }
       }
 

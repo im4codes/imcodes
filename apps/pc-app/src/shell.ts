@@ -84,6 +84,7 @@ import {
   type PcAppVoiceControllerDeps,
 } from './voice-ipc.js';
 import {
+  GLOBAL_VOICE_SEND_ACK_TIMEOUT_MS,
   normalizeGlobalVoiceActiveTarget,
   type GlobalVoiceActiveTarget,
   type GlobalVoiceSendRequest,
@@ -1013,7 +1014,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     }
   };
   const sendGlobalVoiceToActive = (request: GlobalVoiceSendRequest): Promise<GlobalVoiceSendResult> => {
-    if (!mainWindow || mainWindow.isDestroyed() || !controller.currentTrustedOrigin()) {
+    if (!mainWindow || mainWindow.isDestroyed() || !controller.currentTrustedOrigin() || !request?.target) {
       return Promise.resolve({ ok: false, error: 'no_active_session' });
     }
     const requestId = typeof request.requestId === 'string' ? request.requestId.trim() : '';
@@ -1024,7 +1025,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       const timer = setTimeout(() => {
         pendingGlobalVoiceSends.delete(requestId);
         resolveOut({ ok: false, error: 'send_timeout' });
-      }, 5_000);
+      }, GLOBAL_VOICE_SEND_ACK_TIMEOUT_MS + 1_000);
       if (typeof timer.unref === 'function') timer.unref();
       pendingGlobalVoiceSends.set(requestId, { timer, resolve: resolveOut });
       try {

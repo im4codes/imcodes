@@ -972,10 +972,15 @@ final class ShiftDoubleTapDetector {
   }
 }
 
+private enum DictationKeyDisposition {
+  case passThrough
+  case consumed
+}
+
 private final class HotkeyTapCoordinator {
   private let lock = NSLock()
   private var dictationActive = false
-  private var consumedKeyUps = Set<Int64>()
+  private var heldKeys = [Int64: DictationKeyDisposition]()
   let detector: ShiftDoubleTapDetector
   var eventTap: CFMachPort?
 
@@ -996,17 +1001,53 @@ private final class HotkeyTapCoordinator {
     return active
   }
 
-  func markConsumedKeyUp(_ keyCode: Int64) {
+  func decideTargetKey(
+    isKeyDown: Bool,
+    isKeyUp: Bool,
+    keyCode: Int64,
+    isAutoRepeat: Bool,
+    hasDisallowedModifiers: Bool
+  ) -> (consume: Bool, emitType: String?, cancelShiftTap: Bool) {
     lock.lock()
-    consumedKeyUps.insert(keyCode)
-    lock.unlock()
-  }
+    defer { lock.unlock() }
 
-  func takeConsumedKeyUp(_ keyCode: Int64) -> Bool {
-    lock.lock()
-    let removed = consumedKeyUps.remove(keyCode) != nil
-    lock.unlock()
-    return removed
+    if isKeyUp {
+      let existing = heldKeys.removeValue(forKey: keyCode)
+      return (existing == .consumed, nil, false)
+    }
+
+    if isKeyDown {
+      if isAutoRepeat || heldKeys[keyCode] != nil {
+        let existing = heldKeys[keyCode] ?? .passThrough
+        if heldKeys[keyCode] == nil {
+          heldKeys[keyCode] = .passThrough
+        }
+        if existing == .consumed {
+          return (true, nil, false)
+        }
+        return (false, nil, !isAutoRepeat)
+      }
+
+      if dictationActive && !hasDisallowedModifiers {
+        heldKeys[keyCode] = .consumed
+        let emitType: String?
+        if keyCode == 49 {
+          emitType = "confirm_space"
+        } else if keyCode == 48 {
+          emitType = "tab_press"
+        } else if keyCode == 53 {
+          emitType = "cancel_esc"
+        } else {
+          emitType = nil
+        }
+        return (true, emitType, true)
+      }
+
+      heldKeys[keyCode] = .passThrough
+      return (false, nil, true)
+    }
+
+    return (false, nil, false)
   }
 }
 
@@ -1042,35 +1083,31 @@ private let hotkeyTapCallback: CGEventTapCallBack = { _, type, event, userInfo i
     let keyCode = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
     coordinator.detector.handleFlagsChanged(flags: cgFlagsToNsModifierFlags(event.flags), keyCode: keyCode)
     return Unmanaged.passUnretained(event)
-  case .keyDown:
+  case .keyDown, .keyUp:
     let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
     let isTargetKey = (keyCode == spaceKeyCode || keyCode == tabKeyCode || keyCode == escKeyCode)
-    if isTargetKey && coordinator.isDictationActive() && event.flags.intersection(disallowedModifiers).isEmpty {
-      coordinator.markConsumedKeyUp(keyCode)
-      let isAutoRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
-      if !isAutoRepeat {
-        if keyCode == spaceKeyCode {
-          emitJson(["type": "confirm_space"])
-        } else if keyCode == tabKeyCode {
-          emitJson(["type": "tab_press"])
-        } else if keyCode == escKeyCode {
-          emitJson(["type": "cancel_esc"])
-        }
+    if !isTargetKey {
+      if type == .keyDown {
+        coordinator.detector.handleKeyDown()
       }
-      return nil
+      return Unmanaged.passUnretained(event)
     }
-    coordinator.detector.handleKeyDown()
-    return Unmanaged.passUnretained(event)
-  case .keyUp:
-    let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-    let isTargetKey = (keyCode == spaceKeyCode || keyCode == tabKeyCode || keyCode == escKeyCode)
-    if isTargetKey && (
-      coordinator.takeConsumedKeyUp(keyCode)
-      || (coordinator.isDictationActive() && event.flags.intersection(disallowedModifiers).isEmpty)
-    ) {
-      return nil
+    let isAutoRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+    let hasDisallowedModifiers = !event.flags.intersection(disallowedModifiers).isEmpty
+    let decision = coordinator.decideTargetKey(
+      isKeyDown: type == .keyDown,
+      isKeyUp: type == .keyUp,
+      keyCode: keyCode,
+      isAutoRepeat: isAutoRepeat,
+      hasDisallowedModifiers: hasDisallowedModifiers
+    )
+    if decision.cancelShiftTap {
+      coordinator.detector.handleKeyDown()
     }
-    return Unmanaged.passUnretained(event)
+    if let emitType = decision.emitType {
+      emitJson(["type": emitType])
+    }
+    return decision.consume ? nil : Unmanaged.passUnretained(event)
   default:
     return Unmanaged.passUnretained(event)
   }
@@ -1393,40 +1430,46 @@ final class GlobalVoiceOverlayController {
     )
   }
 
-  private func makeContextAttributedString(
+  private func visibleContextMessages(
     messages: [OverlayContextMessageItem],
+    previewExpanded: Bool
+  ) -> [OverlayContextMessageItem] {
+    if previewExpanded {
+      return messages
+    }
+    if let latestAssistant = messages.last(where: { $0.role == "assistant" }) {
+      return [latestAssistant]
+    }
+    return []
+  }
+
+  private func makeContextAttributedString(
+    shownMessages: [OverlayContextMessageItem],
     previewExpanded: Bool
   ) -> NSAttributedString {
     let result = NSMutableAttributedString()
-    let shown: [OverlayContextMessageItem]
-    if previewExpanded {
-      shown = messages
-    } else if let latestAssistant = messages.last(where: { $0.role == "assistant" }) ?? messages.last {
-      shown = [latestAssistant]
-    } else {
-      shown = []
-    }
-
     let para = NSMutableParagraphStyle()
     para.lineBreakMode = previewExpanded ? .byWordWrapping : .byTruncatingTail
     para.lineSpacing = 1.5
     para.paragraphSpacing = previewExpanded ? 3.5 : 0.0
 
-    for (idx, msg) in shown.enumerated() {
+    for (idx, msg) in shownMessages.enumerated() {
       if idx > 0 {
         result.append(NSAttributedString(string: "\n"))
       }
-      let roleColor = msg.role == "user"
-        ? NSColor(calibratedRed: 0.58, green: 0.77, blue: 0.99, alpha: 1.0)
-        : NSColor(calibratedRed: 0.43, green: 0.91, blue: 0.72, alpha: 1.0)
-      result.append(NSAttributedString(
-        string: "\(msg.roleLabel): ",
-        attributes: [
-          .font: contextRoleFont,
-          .foregroundColor: roleColor,
-          .paragraphStyle: para,
-        ]
-      ))
+      if !msg.roleLabel.isEmpty {
+        let roleColor = msg.role == "user"
+          ? NSColor(calibratedRed: 0.58, green: 0.77, blue: 0.99, alpha: 1.0)
+          : NSColor(calibratedRed: 0.43, green: 0.91, blue: 0.72, alpha: 1.0)
+        result.append(NSAttributedString(
+          string: "\(msg.roleLabel): ",
+          attributes: [
+            .font: contextRoleFont,
+            .foregroundColor: roleColor,
+            .paragraphStyle: para,
+          ]
+        ))
+      }
       result.append(NSAttributedString(
         string: msg.text,
         attributes: [
@@ -1528,7 +1571,10 @@ final class GlobalVoiceOverlayController {
     let headerTextStartX: CGFloat = hasLogo ? 48.0 : 14.0
     let horizontalMargins = contentLeftX * 2.0
 
-    let hasContext = (activeSession != nil) && !recentMessages.isEmpty
+    let shownMessages = activeSession != nil
+      ? visibleContextMessages(messages: recentMessages, previewExpanded: previewExpanded)
+      : []
+    let hasContext = !shownMessages.isEmpty
     let hasText = !trimmedText.isEmpty
     var currentWidth = lowerWidth
 
@@ -1543,8 +1589,9 @@ final class GlobalVoiceOverlayController {
       }
       if hasContext {
         let ctxFontAttrs: [NSAttributedString.Key: Any] = [.font: contextFont]
-        for msg in recentMessages {
-          let w = (("\(msg.roleLabel): \(msg.text)") as NSString).size(withAttributes: ctxFontAttrs).width
+        for msg in shownMessages {
+          let lineStr = msg.roleLabel.isEmpty ? msg.text : "\(msg.roleLabel): \(msg.text)"
+          let w = (lineStr as NSString).size(withAttributes: ctxFontAttrs).width
           if w > widestLine { widestLine = w }
         }
       }
@@ -1564,7 +1611,7 @@ final class GlobalVoiceOverlayController {
     let availBodyHeight = max(24.0, panelMaxHeight - fixedChromeHeight)
 
     let contextAttr = hasContext
-      ? makeContextAttributedString(messages: recentMessages, previewExpanded: previewExpanded)
+      ? makeContextAttributedString(shownMessages: shownMessages, previewExpanded: previewExpanded)
       : NSAttributedString()
     var contextHeight: CGFloat = 0.0
     if hasContext {
@@ -1770,7 +1817,7 @@ func runOverlayCommand(args: [String]) -> Int32 {
           if let rawMessages = obj["recentMessages"] as? [[String: Any]] {
             for item in rawMessages {
               let role = (item["role"] as? String) ?? "assistant"
-              let roleLabel = (item["roleLabel"] as? String) ?? (role == "user" ? "You" : "AI")
+              let roleLabel = ((item["roleLabel"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
               if let msgText = item["text"] as? String, !msgText.isEmpty {
                 recentMessages.append(OverlayContextMessageItem(role: role, roleLabel: roleLabel, text: msgText))
               }

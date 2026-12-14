@@ -28139,4 +28139,224 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       Object.defineProperty(navigator, 'platform', { configurable: true, value: originalPlatform });
     }
   }, 20_000);
+
+  it('syncs active visible main/sub session inline AskQuestion waiting status to PC App bridge, throttles bursts, and acks sendToActive', async () => {
+    const setActiveTargetMock = vi.fn();
+    const ackSendToActiveMock = vi.fn();
+    let sendToActiveListener: ((req: { requestId: string; text: string; target: any }) => void) | null = null;
+    const prevBridge = (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
+    (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = {
+      isElectron: true,
+      voice: {
+        setActiveTarget: setActiveTargetMock,
+        subscribeSendToActive: (fn: (req: { requestId: string; text: string; target: any }) => void) => {
+          sendToActiveListener = fn;
+          return () => {
+            if (sendToActiveListener === fn) sendToActiveListener = null;
+          };
+        },
+        ackSendToActive: ackSendToActiveMock,
+      },
+    };
+
+    try {
+      const subItem = {
+        id: 'w1',
+        serverId: 'srv-1',
+        sessionName: 'deck_sub_w1',
+        type: 'codex-sdk',
+        runtimeType: 'transport',
+        label: 'Sub Worker 1',
+        parentSession: 'deck_alpha_brain',
+        state: 'idle',
+        createdAt: 1,
+        updatedAt: 1,
+      };
+      useSubSessionsState.loadedServerId = 'srv-1';
+      useSubSessionsState.authoritativeLoadedServerId = 'srv-1';
+      useSubSessionsState.subSessions = [subItem];
+      useSubSessionsState.visibleSubSessions = [subItem];
+
+      apiFetchMock.mockImplementation(async (path: string) => {
+        if (path === '/api/auth/user/me') return { id: 'user-1' };
+        if (path === '/api/server') return serverList();
+        if (path === '/api/server/srv-1/sessions') {
+          return {
+            sessions: [
+              { name: 'deck_alpha_brain', project_name: 'alpha', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', project_dir: '/work/alpha', state: 'running' },
+            ],
+          };
+        }
+        if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+        return {};
+      });
+
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+      const { App } = await importApp();
+      const { getTimelineStore } = await import('../src/stores/timeline-store.js');
+      render(<App />);
+
+      // 1. Initially main session is focused -> live inline ask.question flips main session to waiting while pendingQuestions stays empty
+      let initialMainState = 'idle';
+      await waitFor(() => {
+        const last = setActiveTargetMock.mock.calls.at(-1)?.[0];
+        expect(last?.sessionName).toBe('deck_alpha_brain');
+        expect(last?.isSub).toBe(false);
+        initialMainState = last.state;
+      });
+
+      const mainStore = getTimelineStore('srv-1:deck_alpha_brain');
+      act(() => {
+        mainStore.ingest({
+          eventId: 'ev-main-ask',
+          sessionId: 'deck_alpha_brain',
+          ts: 9_000,
+          seq: 1,
+          epoch: 1,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'ask.question',
+          payload: {
+            toolUseId: 'tu-main-1',
+            questions: [{ question: 'Main?', header: 'Main', options: [{ label: 'Go' }] }],
+          },
+        } as any);
+      });
+      await waitFor(() => {
+        const last = setActiveTargetMock.mock.calls.at(-1)?.[0];
+        expect(last?.sessionName).toBe('deck_alpha_brain');
+        expect(last?.state).toBe('waiting');
+      });
+      act(() => {
+        mainStore.ingest({
+          eventId: 'ev-main-ans',
+          sessionId: 'deck_alpha_brain',
+          ts: 9_100,
+          seq: 2,
+          epoch: 1,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'user.message',
+          payload: { text: 'Go', origin: CHAT_MESSAGE_ORIGINS.USER },
+        } as any);
+      });
+      await waitFor(() => {
+        const last = setActiveTargetMock.mock.calls.at(-1)?.[0];
+        expect(last?.sessionName).toBe('deck_alpha_brain');
+        expect(last?.state).toBe(initialMainState);
+      });
+
+      // 2. Open sub-session pill -> active target focuses deck_sub_w1; inline ask.question flips sub-session to waiting
+      fireEvent.click(await screen.findByText('subbar-open-w1'));
+      await waitFor(() => {
+        const last = setActiveTargetMock.mock.calls.at(-1)?.[0];
+        expect(last?.sessionName).toBe('deck_sub_w1');
+        expect(last?.isSub).toBe(true);
+        expect(last?.state).toBe('idle');
+      });
+
+      // Live inline ask.question arrives on currently visible sub-session (pendingQuestions modal stays empty!) -> state flips to waiting
+      const subStore = getTimelineStore('srv-1:deck_sub_w1');
+      act(() => {
+        subStore.ingest({
+          eventId: 'ev-live-ask',
+          sessionId: 'deck_sub_w1',
+          ts: 10_000,
+          seq: 1,
+          epoch: 1,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'ask.question',
+          payload: {
+            toolUseId: 'tu-live-1',
+            questions: [{ question: 'Choose?', header: 'Step', options: [{ label: 'A' }] }],
+          },
+        } as any);
+      });
+      await waitFor(() => {
+        const last = setActiveTargetMock.mock.calls.at(-1)?.[0];
+        expect(last?.sessionName).toBe('deck_sub_w1');
+        expect(last?.state).toBe('waiting');
+      });
+
+      // User answers -> waiting clears back to idle
+      act(() => {
+        subStore.ingest({
+          eventId: 'ev-live-ans',
+          sessionId: 'deck_sub_w1',
+          ts: 10_100,
+          seq: 2,
+          epoch: 1,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'user.message',
+          payload: { text: 'A', origin: CHAT_MESSAGE_ORIGINS.USER },
+        } as any);
+      });
+      await waitFor(() => {
+        const last = setActiveTargetMock.mock.calls.at(-1)?.[0];
+        expect(last?.state).toBe('idle');
+      });
+
+      // 10 rapid streaming updates coalesce via 250ms throttle instead of firing 10 IPC calls
+      const callsBeforeBurst = setActiveTargetMock.mock.calls.length;
+      act(() => {
+        for (let i = 1; i <= 10; i += 1) {
+          subStore.ingest({
+            eventId: 'ev-stream-1',
+            sessionId: 'deck_sub_w1',
+            ts: 10_200,
+            seq: 2 + i,
+            epoch: 1,
+            source: 'daemon',
+            confidence: 'high',
+            type: 'assistant.text',
+            payload: { text: `chunk ${i}`, streaming: i < 10 },
+          } as any);
+        }
+      });
+      expect(setActiveTargetMock.mock.calls.length - callsBeforeBurst).toBeLessThanOrEqual(1);
+      await waitFor(() => {
+        const last = setActiveTargetMock.mock.calls.at(-1)?.[0];
+        expect(last?.recentMessages?.at(-1)?.text).toBe('chunk 10');
+      });
+
+      // Double-Tab sendToActive dispatches over WS and resolves via command.ack
+      expect(sendToActiveListener).not.toBeNull();
+      const targetSnapshot = setActiveTargetMock.mock.calls.at(-1)![0];
+      sendToActiveListener!({
+        requestId: 'req-app-send-1',
+        text: 'hello from global voice',
+        target: targetSnapshot,
+      });
+      const ws = wsInstances[0]!;
+      await waitFor(() => {
+        expect(ws.sendSessionCommand).toHaveBeenCalledWith(
+          'send',
+          expect.objectContaining({ sessionName: 'deck_sub_w1', text: 'hello from global voice' }),
+        );
+      });
+      const cmdId = ws.sendSessionCommand.mock.calls.at(-1)![1].commandId;
+      ws.emit({ type: 'command.ack', commandId: cmdId, status: 'accepted' });
+      await waitFor(() => {
+        expect(ackSendToActiveMock).toHaveBeenCalledWith('req-app-send-1', {
+          ok: true,
+          sessionLabel: 'Sub Worker 1',
+        });
+      });
+    } finally {
+      if (prevBridge === undefined) {
+        delete (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
+      } else {
+        (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = prevBridge;
+      }
+      useSubSessionsState.subSessions = [];
+      useSubSessionsState.visibleSubSessions = [];
+      useSubSessionsState.loadedServerId = null;
+      useSubSessionsState.authoritativeLoadedServerId = undefined;
+    }
+  }, 20_000);
 });

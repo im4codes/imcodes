@@ -3,7 +3,9 @@ import { randomUUID } from 'node:crypto';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { hostname as osHostname } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
+import { GLOBAL_VOICE_IPC_CHANNELS, sliceUnicodeSafe } from './global-voice.js';
 import { isSameActiveOrigin } from './security.js';
 
 const REMOTE_VOICE_MAX_PCM_CHUNK_BYTES = 64 * 1024;
@@ -202,9 +204,9 @@ export const PC_APP_VOICE_CHANNELS = Object.freeze({
   pushRemotePcm: 'imcodes:pc-voice:push-remote-pcm',
   stopRemoteSession: 'imcodes:pc-voice:stop-remote-session',
   remoteEvent: 'imcodes:pc-voice:remote-event',
-  setActiveTarget: 'imcodes:pc-voice:set-active-target',
-  sendToActive: 'imcodes:pc-voice:send-to-active',
-  ackSendToActive: 'imcodes:pc-voice:ack-send-to-active',
+  setActiveTarget: GLOBAL_VOICE_IPC_CHANNELS.setActiveTarget,
+  sendToActive: GLOBAL_VOICE_IPC_CHANNELS.sendToActive,
+  ackSendToActive: GLOBAL_VOICE_IPC_CHANNELS.ackSendToActive,
 } as const);
 
 export type PcAppRemoteVoiceModelChoice = 'qwen3-0.6b' | 'qwen3-1.7b';
@@ -429,6 +431,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
   let activeChild: ChildProcess | null = null;
   let activeChildIsMlx = false;
   let activeChildSource: 'in-app' | 'global' | undefined;
+  let activeChildOnEvent: ((event: PcAppVoiceEvent) => void) | undefined;
   let activeStopTimer: ReturnType<typeof setTimeout> | null = null;
   let cachedDevHelperPath: string | null = null;
   let cachedMlxSupport: boolean | null =
@@ -500,6 +503,8 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     source?: 'in-app' | 'global';
     finalizeOnly: boolean;
     aborted: boolean;
+    onEvent?: (event: PcAppVoiceEvent) => void;
+    endNotified?: boolean;
     wakeOnCancel?: () => void;
   }
   let pendingStartRequest: PendingStartRequest | null = null;
@@ -1627,8 +1632,10 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       };
       mlxWorker = worker;
 
-      proc.stderr?.on('data', (chunk: Buffer | string) => {
-        const text = String(chunk);
+      const mlxStdoutDecoder = new StringDecoder('utf8');
+      const mlxStderrDecoder = new StringDecoder('utf8');
+
+      const handleMlxStderrText = (text: string) => {
         if (text.trim()) {
           appendVoiceLog(`mlx serve stderr: ${text.trim()}`);
         }
@@ -1636,10 +1643,10 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         if (worker.stderrBuffer.length > 512) {
           worker.stderrBuffer = worker.stderrBuffer.slice(-512);
         }
-      });
+      };
 
-      proc.stdout?.on('data', (chunk: Buffer | string) => {
-        worker.stdoutBuffer += String(chunk);
+      const handleMlxStdoutText = (text: string) => {
+        worker.stdoutBuffer += text;
         let idx = worker.stdoutBuffer.indexOf('\n');
         while (idx !== -1) {
           const line = worker.stdoutBuffer.slice(0, idx).trim();
@@ -1751,6 +1758,23 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
             refreshRemoteIdleTimer(worker.utterance);
           }
           emitWorkerUtteranceEvent(worker.utterance, parsed);
+        }
+      };
+
+      proc.stderr?.on('data', (chunk: Buffer | string) => {
+        handleMlxStderrText(typeof chunk === 'string' ? chunk : mlxStderrDecoder.write(chunk));
+      });
+      proc.stderr?.once('end', () => {
+        const tail = mlxStderrDecoder.end();
+        if (tail) handleMlxStderrText(tail);
+      });
+      proc.stdout?.on('data', (chunk: Buffer | string) => {
+        handleMlxStdoutText(typeof chunk === 'string' ? chunk : mlxStdoutDecoder.write(chunk));
+      });
+      proc.stdout?.once('end', () => {
+        const tail = mlxStdoutDecoder.end();
+        if (tail || worker.stdoutBuffer) {
+          handleMlxStdoutText(`${tail}\n`);
         }
       });
 
@@ -2044,8 +2068,13 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       pendingStartRequest.aborted = true;
       pendingStartRequest.wakeOnCancel?.();
       pendingStartRequest.wakeOnCancel = undefined;
-      if (pendingStartRequest.source !== 'global') {
-        notifyVoiceEvent({ type: 'end' });
+      if (!pendingStartRequest.endNotified) {
+        pendingStartRequest.endNotified = true;
+        if (pendingStartRequest.source === 'global') {
+          pendingStartRequest.onEvent?.({ type: 'end' });
+        } else {
+          notifyVoiceEvent({ type: 'end' });
+        }
       }
     }
 
@@ -2119,6 +2148,8 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
 
     const child = activeChild;
     const isMlxChild = activeChildIsMlx;
+    const childSource = activeChildSource;
+    const childOnEvent = activeChildOnEvent;
     if (!child || !matchesSource(activeChildSource)) return;
     if (activeStopTimer !== null) {
       clearTimeout(activeStopTimer);
@@ -2128,10 +2159,15 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       activeChild = null;
       activeChildIsMlx = false;
       activeChildSource = undefined;
+      activeChildOnEvent = undefined;
       try {
         child.kill('SIGTERM');
       } catch { /* already exited */ }
-      notifyVoiceEvent({ type: 'end' });
+      if (childSource === 'global') {
+        childOnEvent?.({ type: 'end' });
+      } else {
+        notifyVoiceEvent({ type: 'end' });
+      }
       emitRemoteProviderInfoChanged();
       return;
     }
@@ -2159,6 +2195,12 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
           activeChild = null;
           activeChildIsMlx = false;
           activeChildSource = undefined;
+          activeChildOnEvent = undefined;
+          if (childSource === 'global') {
+            childOnEvent?.({ type: 'end' });
+          } else {
+            notifyVoiceEvent({ type: 'end' });
+          }
           emitRemoteProviderInfoChanged();
         }
         try { child.kill('SIGTERM'); } catch { /* ignore */ }
@@ -2197,11 +2239,20 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       source: options?.source,
       finalizeOnly,
       aborted: false,
+      onEvent: options?.onEvent,
     };
     if (pendingStartRequest && (!options?.source || (pendingStartRequest.source ?? 'in-app') === options.source)) {
       pendingStartRequest.aborted = true;
       pendingStartRequest.wakeOnCancel?.();
       pendingStartRequest.wakeOnCancel = undefined;
+      if (!pendingStartRequest.endNotified) {
+        pendingStartRequest.endNotified = true;
+        if (pendingStartRequest.source === 'global') {
+          pendingStartRequest.onEvent?.({ type: 'end' });
+        } else {
+          notifyVoiceEvent({ type: 'end' });
+        }
+      }
     }
     pendingStartRequest = myStartReq;
     const isCancelledBeforeDispatch = (): boolean =>
@@ -2449,10 +2500,13 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     activeChild = child;
     activeChildIsMlx = isMlxHelper;
     activeChildSource = options?.source;
+    activeChildOnEvent = options?.onEvent;
     emitRemoteProviderInfoChanged();
 
     let stdoutBuffer = '';
     let stderrBuffer = '';
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
     let loggedFirstLevel = false;
     let loggedFirstResult = false;
     const emitSafe = (payload: PcAppVoiceEvent) => {
@@ -2466,11 +2520,11 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         if (!loggedFirstResult && trimmed) {
           loggedFirstResult = true;
           appendVoiceLog(
-            `first result isFinal=${payload.isFinal} len=${trimmed.length} text=${JSON.stringify(trimmed.slice(0, 80))}`,
+            `first result isFinal=${payload.isFinal} len=${trimmed.length} text=${JSON.stringify(sliceUnicodeSafe(trimmed, 80))}`,
           );
         }
         if (payload.isFinal) {
-          appendVoiceLog(`final result len=${trimmed.length} text=${JSON.stringify(trimmed.slice(0, 80))}`);
+          appendVoiceLog(`final result len=${trimmed.length} text=${JSON.stringify(sliceUnicodeSafe(trimmed, 80))}`);
         }
       } else if (payload.type === 'error') {
         appendVoiceLog(`helper error code=${payload.code} target=${payload.target ?? '-'} message=${payload.message ?? '-'}`);
@@ -2489,8 +2543,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       deps.sendToRenderer(PC_APP_VOICE_CHANNELS.event, payload);
     };
 
-    child.stderr?.on('data', (chunk: Buffer | string) => {
-      const text = String(chunk);
+    const appendHelperStderrText = (text: string) => {
       if (text.trim()) {
         appendVoiceLog(`helper stderr: ${text.trim()}`);
       }
@@ -2498,10 +2551,10 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       if (stderrBuffer.length > 512) {
         stderrBuffer = stderrBuffer.slice(-512);
       }
-    });
+    };
 
-    child.stdout?.on('data', (chunk: Buffer | string) => {
-      stdoutBuffer += String(chunk);
+    const processHelperStdoutText = (text: string) => {
+      stdoutBuffer += text;
       let idx = stdoutBuffer.indexOf('\n');
       while (idx !== -1) {
         const line = stdoutBuffer.slice(0, idx).trim();
@@ -2517,6 +2570,24 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
           // Ignore malformed stdout fragment
         }
       }
+    };
+
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      appendHelperStderrText(typeof chunk === 'string' ? chunk : stderrDecoder.write(chunk));
+    });
+    child.stderr?.once('end', () => {
+      const tail = stderrDecoder.end();
+      if (tail) appendHelperStderrText(tail);
+    });
+
+    child.stdout?.on('data', (chunk: Buffer | string) => {
+      processHelperStdoutText(typeof chunk === 'string' ? chunk : stdoutDecoder.write(chunk));
+    });
+    child.stdout?.once('end', () => {
+      const tail = stdoutDecoder.end();
+      if (tail || stdoutBuffer) {
+        processHelperStdoutText(`${tail}\n`);
+      }
     });
 
     child.once('exit', (code, signal) => {
@@ -2525,6 +2596,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         activeChild = null;
         activeChildIsMlx = false;
         activeChildSource = undefined;
+        activeChildOnEvent = undefined;
         emitRemoteProviderInfoChanged();
         if (code && code !== 0) {
           const message = stderrBuffer.trim();
@@ -2544,6 +2616,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         activeChild = null;
         activeChildIsMlx = false;
         activeChildSource = undefined;
+        activeChildOnEvent = undefined;
         emitRemoteProviderInfoChanged();
       }
       emitSafe({ type: 'error', code: 'helper_spawn_failed', message: err.message });

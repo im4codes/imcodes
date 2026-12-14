@@ -1,12 +1,29 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { MSG_COMMAND_ACK, MSG_COMMAND_FAILED } from '@shared/ack-protocol.js';
 import type { TimelineEvent } from '../../src/shared/timeline/types.js';
+import { getPendingQuestionKey, type AskQuestionDisposition } from '../src/ask-question-dismiss.js';
 import type { SubSession } from '../src/hooks/useSubSessions.js';
 import type { SessionInfo } from '../src/types.js';
+
+const { sendSessionViaHttpMock } = vi.hoisted(() => ({
+  sendSessionViaHttpMock: vi.fn(),
+}));
+
+vi.mock('../src/session-send-transport.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/session-send-transport.js')>();
+  return {
+    ...actual,
+    sendSessionViaHttpOptionalScope: (...args: unknown[]) => sendSessionViaHttpMock(...args),
+  };
+});
+
 import {
   dispatchGlobalVoiceTextToActiveSession,
   extractGlobalVoiceRecentMessages,
+  hasOpenInlineAskQuestion,
   mapSessionStateToGlobalVoiceState,
   resolveGlobalVoiceActiveTarget,
+  type GlobalVoiceWsClient,
 } from '../src/pc-voice-active-target.js';
 
 function makeEvent(
@@ -55,6 +72,10 @@ const SUB_SESSION: SubSession = {
 } as SubSession;
 
 describe('pc-voice-active-target', () => {
+  beforeEach(() => {
+    sendSessionViaHttpMock.mockReset();
+  });
+
   it('maps session runtime states including AskQuestion waiting precedence', () => {
     expect(mapSessionStateToGlobalVoiceState('running', false)).toBe('running');
     expect(mapSessionStateToGlobalVoiceState('queued', false)).toBe('running');
@@ -141,10 +162,25 @@ describe('pc-voice-active-target', () => {
     expect(resolveGlobalVoiceActiveTarget({ ...baseParams, authenticated: false })).toBeNull();
   });
 
-  it('dispatches double-Tab voice text to active main or sub session and fails closed when no target', async () => {
-    const sendSessionCommandUrgent = vi.fn();
-    const sendSessionCommand = vi.fn();
-    const onSent = vi.fn();
+  it('dispatches double-Tab voice text to active main or sub session, waits for real ack, handles async failures/HTTP fallback/timeout, and rejects stale target snapshots', async () => {
+    const createMockWs = () => {
+      const listeners = new Set<(msg: Record<string, unknown>) => void>();
+      const sendSessionCommand = vi.fn();
+      const sendSessionCommandUrgent = vi.fn();
+      const ws: GlobalVoiceWsClient & { emitMsg: (m: Record<string, unknown>) => void } = {
+        sendSessionCommand,
+        sendSessionCommandUrgent,
+        onMessage: (fn) => {
+          listeners.add(fn);
+          return () => listeners.delete(fn);
+        },
+        emitMsg: (m) => {
+          for (const fn of [...listeners]) fn(m);
+        },
+      };
+      return ws;
+    };
+
     const liveSubTarget = {
       serverId: 'srv-1',
       serverName: 'DevBox',
@@ -154,32 +190,187 @@ describe('pc-voice-active-target', () => {
       state: 'idle' as const,
       recentMessages: [],
     };
+    const liveMainTarget = {
+      serverId: 'srv-1',
+      serverName: 'DevBox',
+      sessionName: 'deck_proj_brain',
+      label: 'Main Brain',
+      isSub: false,
+      state: 'running' as const,
+      recentMessages: [],
+    };
 
-    const okRes = await dispatchGlobalVoiceTextToActiveSession({
-      ws: { sendSessionCommand, sendSessionCommandUrgent },
+    // 1. Sub-session WS command.ack accepted succeeds
+    const ws1 = createMockWs();
+    const onSent1 = vi.fn();
+    const p1 = dispatchGlobalVoiceTextToActiveSession({
+      ws: ws1,
       serverId: 'srv-1',
       liveTarget: liveSubTarget,
+      requestTarget: liveSubTarget,
       text: '  hello sub session  ',
       uiLocale: 'zh-CN',
-      onSent,
+      onSent: onSent1,
     });
-    expect(okRes).toEqual({ ok: true, sessionLabel: 'Worker Sub' });
-    expect(sendSessionCommandUrgent).toHaveBeenCalledWith(
-      'send',
-      expect.objectContaining({
-        sessionName: 'deck_sub_sub1',
-        text: 'hello sub session',
-        uiLocale: 'zh-CN',
-      }),
-    );
-    expect(onSent).toHaveBeenCalledTimes(1);
+    const sentPayload1 = ws1.sendSessionCommandUrgent.mock.calls[0]![1] as { commandId: string; sessionName: string; text: string };
+    expect(sentPayload1).toMatchObject({ sessionName: 'deck_sub_sub1', text: 'hello sub session' });
+    ws1.emitMsg({ type: MSG_COMMAND_ACK, commandId: sentPayload1.commandId, status: 'accepted' });
+    expect(await p1).toEqual({ ok: true, sessionLabel: 'Worker Sub' });
+    expect(onSent1).toHaveBeenCalledTimes(1);
 
-    const noTargetRes = await dispatchGlobalVoiceTextToActiveSession({
-      ws: { sendSessionCommand, sendSessionCommandUrgent },
+    // 2. Main-session WS command.failed fails cleanly WITHOUT false success or duplicate HTTP fallback
+    const ws2 = createMockWs();
+    const onSent2 = vi.fn();
+    const p2 = dispatchGlobalVoiceTextToActiveSession({
+      ws: ws2,
+      serverId: 'srv-1',
+      liveTarget: liveMainTarget,
+      requestTarget: liveMainTarget,
+      text: 'should report error',
+      onSent: onSent2,
+    });
+    const sentPayload2 = ws2.sendSessionCommandUrgent.mock.calls[0]![1] as { commandId: string };
+    ws2.emitMsg({ type: MSG_COMMAND_FAILED, commandId: sentPayload2.commandId, reason: 'daemon_offline' });
+    expect(await p2).toEqual({ ok: false, sessionLabel: 'Main Brain', error: 'daemon_offline' });
+    expect(onSent2).not.toHaveBeenCalled();
+    expect(sendSessionViaHttpMock).not.toHaveBeenCalled();
+
+    // 3. WS command.ack error fails cleanly
+    const ws3 = createMockWs();
+    const p3 = dispatchGlobalVoiceTextToActiveSession({
+      ws: ws3,
+      serverId: 'srv-1',
+      liveTarget: liveMainTarget,
+      requestTarget: liveMainTarget,
+      text: 'ack error text',
+    });
+    const sentPayload3 = ws3.sendSessionCommandUrgent.mock.calls[0]![1] as { commandId: string };
+    ws3.emitMsg({ type: MSG_COMMAND_ACK, commandId: sentPayload3.commandId, status: 'error', error: 'session_missing' });
+    expect(await p3).toEqual({ ok: false, sessionLabel: 'Main Brain', error: 'session_missing' });
+
+    // 4. WS synchronous throw falls back to HTTP ONCE (both ok & fail)
+    const ws4 = createMockWs();
+    ws4.sendSessionCommandUrgent.mockImplementation(() => {
+      throw new Error('WebSocket not connected');
+    });
+    sendSessionViaHttpMock.mockResolvedValueOnce(undefined);
+    expect(await dispatchGlobalVoiceTextToActiveSession({
+      ws: ws4,
+      serverId: 'srv-1',
+      liveTarget: liveMainTarget,
+      requestTarget: liveMainTarget,
+      text: 'via http ok',
+    })).toEqual({ ok: true, sessionLabel: 'Main Brain' });
+    expect(sendSessionViaHttpMock).toHaveBeenCalledTimes(1);
+
+    sendSessionViaHttpMock.mockRejectedValueOnce(new Error('HTTP 502 daemon offline'));
+    expect(await dispatchGlobalVoiceTextToActiveSession({
+      ws: ws4,
+      serverId: 'srv-1',
+      liveTarget: liveMainTarget,
+      requestTarget: liveMainTarget,
+      text: 'via http fail',
+    })).toEqual({ ok: false, sessionLabel: 'Main Brain', error: 'HTTP 502 daemon offline' });
+
+    // 5. Ack timeout returns send_timeout cleanly
+    const ws5 = createMockWs();
+    const res5 = await dispatchGlobalVoiceTextToActiveSession({
+      ws: ws5,
+      serverId: 'srv-1',
+      liveTarget: liveMainTarget,
+      requestTarget: liveMainTarget,
+      text: 'timeout test',
+      ackTimeoutMs: 120,
+    });
+    expect(res5).toEqual({ ok: false, sessionLabel: 'Main Brain', error: 'send_timeout' });
+
+    // 6. null -> A, A -> null, A -> B all reject with no_active_session
+    expect(await dispatchGlobalVoiceTextToActiveSession({
+      ws: createMockWs(),
+      serverId: 'srv-1',
+      liveTarget: liveMainTarget,
+      requestTarget: null,
+      text: 'null then A',
+    })).toEqual({ ok: false, error: 'no_active_session' });
+    expect(await dispatchGlobalVoiceTextToActiveSession({
+      ws: createMockWs(),
       serverId: 'srv-1',
       liveTarget: null,
-      text: 'hello',
+      requestTarget: liveMainTarget,
+      text: 'A then null',
+    })).toEqual({ ok: false, error: 'no_active_session' });
+    expect(await dispatchGlobalVoiceTextToActiveSession({
+      ws: createMockWs(),
+      serverId: 'srv-1',
+      liveTarget: liveSubTarget,
+      requestTarget: liveMainTarget,
+      text: 'A switched to B',
+    })).toEqual({ ok: false, error: 'no_active_session' });
+  });
+
+  it('detects open inline/async AskQuestion for visible main/sub sessions with empty pendingQuestions and respects surrogate-safe preview truncation', () => {
+    const hasLoneSurrogate = (s: string): boolean => /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(s);
+
+    // Surrogate boundary at 358 CJK + emoji + tail (max 360)
+    const msg358WithEmoji = `${'汉'.repeat(358)}\u{1F680}tail`;
+    const recentSurrogate = extractGlobalVoiceRecentMessages([
+      makeEvent('u1', 'assistant.text', msg358WithEmoji, { ts: 100 }),
+    ]);
+    expect(recentSurrogate).toHaveLength(1);
+    expect(hasLoneSurrogate(recentSurrogate[0]!.text)).toBe(false);
+    expect(recentSurrogate[0]!.text.length).toBeLessThanOrEqual(360);
+
+    // Inline ask.question at tail of visible sub-session with pendingQuestions = []
+    const askEvent = {
+      eventId: 'ev-ask-1',
+      sessionId: 'deck_sub_sub1',
+      ts: 2_000,
+      seq: 2,
+      epoch: 1,
+      source: 'daemon',
+      confidence: 'high',
+      type: 'ask.question',
+      payload: {
+        toolUseId: 'tu-ask-1',
+        questions: [{ question: 'Proceed?', header: 'Confirm', options: [{ label: 'Yes' }] }],
+      },
+    } as unknown as TimelineEvent;
+
+    expect(hasOpenInlineAskQuestion({ sessionName: 'deck_sub_sub1', events: [askEvent] })).toBe(true);
+
+    const subTarget = resolveGlobalVoiceActiveTarget({
+      authenticated: true,
+      selectedServerId: 'srv-1',
+      serverName: 'DevBox',
+      manualDashboard: false,
+      activeSession: 'deck_proj_brain',
+      focusedSubId: 'sub1',
+      openSubIds: new Set(['sub1']),
+      sessions: [MAIN_SESSION],
+      subSessions: [{ ...SUB_SESSION, state: 'idle' }],
+      pendingQuestions: [], // Empty modal array because session is currently visible!
+      getTimelineEvents: (_srv, name) => (name === 'deck_sub_sub1' ? [askEvent] : []),
     });
-    expect(noTargetRes).toEqual({ ok: false, error: 'no_active_session' });
+    expect(subTarget?.state).toBe('waiting');
+
+    // Once user answers (or inline_dismissed in closedQuestions), state recovers immediately
+    const closedAnswered = new Map<string, AskQuestionDisposition>([
+      [getPendingQuestionKey('deck_sub_sub1', 'tu-ask-1', 'ev-ask-1'), 'answered'],
+    ]);
+    const afterAnswerTarget = resolveGlobalVoiceActiveTarget({
+      authenticated: true,
+      selectedServerId: 'srv-1',
+      serverName: 'DevBox',
+      manualDashboard: false,
+      activeSession: 'deck_proj_brain',
+      focusedSubId: 'sub1',
+      openSubIds: new Set(['sub1']),
+      sessions: [MAIN_SESSION],
+      subSessions: [{ ...SUB_SESSION, state: 'running' }],
+      pendingQuestions: [],
+      closedQuestions: closedAnswered,
+      getTimelineEvents: (_srv, name) => (name === 'deck_sub_sub1' ? [askEvent] : []),
+    });
+    expect(afterAnswerTarget?.state).toBe('running');
   });
 });

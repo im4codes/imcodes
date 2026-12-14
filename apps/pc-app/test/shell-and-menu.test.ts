@@ -2505,15 +2505,33 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
       state: 'running',
     });
 
+    // Missing target snapshot fails fast with no_active_session without invoking renderer IPC
+    expect(await shell.sendGlobalVoiceToActive({
+      requestId: 'req-gv-missing-target',
+      text: 'should not dispatch',
+      target: null,
+    })).toEqual({ ok: false, error: 'no_active_session' });
+    expect(sentToRenderer.filter((e) => e.channel === PC_APP_VOICE_CHANNELS.sendToActive)).toHaveLength(0);
+
+    const sampleTarget = {
+      serverId: 's1',
+      serverName: 'S1',
+      sessionName: 'deck_a_brain',
+      label: 'Brain',
+      isSub: false,
+      state: 'running' as const,
+      recentMessages: [],
+    };
+
     // sendGlobalVoiceToActive dispatches and resolves via trusted ackSendToActive
     const sendPromise = shell.sendGlobalVoiceToActive({
       requestId: 'req-gv-1',
       text: 'ship it',
-      target: null,
+      target: sampleTarget,
     });
     expect(sentToRenderer).toContainEqual({
       channel: PC_APP_VOICE_CHANNELS.sendToActive,
-      payload: { requestId: 'req-gv-1', text: 'ship it', target: null },
+      payload: { requestId: 'req-gv-1', text: 'ship it', target: sampleTarget },
     });
     expect(
       await ackSendHandler(
@@ -2533,7 +2551,7 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
     const pendingSend = shell.sendGlobalVoiceToActive({
       requestId: 'req-gv-2',
       text: 'aborted by nav',
-      target: null,
+      target: sampleTarget,
     });
     mainWin!.webContentsEmitter.emit('did-navigate');
     expect(await pendingSend).toEqual({ ok: false, error: 'navigation' });

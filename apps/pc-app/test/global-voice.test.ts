@@ -15,10 +15,13 @@ import {
   GLOBAL_VOICE_OVERLAY_MAX_HEIGHT,
   GLOBAL_VOICE_RECENT_MESSAGES_MAX,
   GLOBAL_VOICE_RECENT_MESSAGE_MAX_CHARS,
+  GLOBAL_VOICE_SEND_ACK_TIMEOUT_MS,
   GLOBAL_VOICE_TAB_DOUBLE_TAP_MS,
   normalizeGlobalVoiceActiveTarget,
   PcAppGlobalVoiceStore,
   resolveGlobalVoiceOverlayIconPath,
+  sliceUnicodeSafe,
+  stripLoneSurrogates,
   WIN_OVERLAY_HEIGHT,
   WIN_OVERLAY_MAX_HEIGHT,
   WIN_OVERLAY_MAX_WIDTH,
@@ -26,13 +29,15 @@ import {
   WIN_OVERLAY_WIDTH,
   type GlobalVoiceActiveTarget,
 } from '../src/global-voice.js';
-import { PC_APP_VOICE_CHANNELS } from '../src/voice-ipc.js';
+import { createPcAppVoiceController, PC_APP_VOICE_CHANNELS } from '../src/voice-ipc.js';
 import {
   GLOBAL_VOICE_IPC_CHANNELS,
   GLOBAL_VOICE_OVERLAY_MAX_HEIGHT as SHARED_OVERLAY_MAX_HEIGHT,
   GLOBAL_VOICE_RECENT_MESSAGES_MAX as SHARED_RECENT_MAX,
   GLOBAL_VOICE_RECENT_MESSAGE_MAX_CHARS as SHARED_RECENT_CHARS,
+  GLOBAL_VOICE_SEND_ACK_TIMEOUT_MS as SHARED_SEND_ACK_TIMEOUT_MS,
   GLOBAL_VOICE_TAB_DOUBLE_TAP_MS as SHARED_TAB_DOUBLE_TAP_MS,
+  truncateUnicodeSafe as sharedTruncateUnicodeSafe,
 } from '../../../shared/pc-voice-global.js';
 import { tPcApp } from '../src/i18n.js';
 import type { PcAppVoiceEvent } from '../src/voice-ipc.js';
@@ -190,6 +195,224 @@ describe('resolveGlobalVoiceOverlayIconPath', () => {
     await controller.toggleDictation();
     expect(spawnedArgs).toContainEqual(['overlay', '--icon', diskIcns]);
     await controller.dispose();
+  });
+
+  it('re-audit P0 regressions: UTF-8 chunk split, surrogate boundaries, collapsed assistant-only, starting lock/abort/rejection, target snapshot, and zero hardcoded role text', async () => {
+    const hasLoneSurrogate = (s: string): boolean => /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(s);
+
+    // 1. Surrogate-safe slicing + shared parity
+    expect(GLOBAL_VOICE_SEND_ACK_TIMEOUT_MS).toBe(SHARED_SEND_ACK_TIMEOUT_MS);
+    const label127PlusEmoji = `${'a'.repeat(127)}\u{1F680}tail`;
+    const msg358CjkPlusEmoji = `${'汉'.repeat(358)}\u{1F680}尾文`;
+    expect(hasLoneSurrogate(sharedTruncateUnicodeSafe(msg358CjkPlusEmoji, 360, '…'))).toBe(false);
+    expect(sharedTruncateUnicodeSafe(msg358CjkPlusEmoji, 360, '…').length).toBeLessThanOrEqual(360);
+    expect(hasLoneSurrogate(sliceUnicodeSafe(label127PlusEmoji, 128))).toBe(false);
+    expect(sliceUnicodeSafe(label127PlusEmoji, 128)).toBe('a'.repeat(127));
+    expect(stripLoneSurrogates('hi\uD83Dthere\uDC00!')).toBe('hithere!');
+
+    const normalizedSurrogate = normalizeGlobalVoiceActiveTarget({
+      serverId: 'srv-1',
+      serverName: `${'s'.repeat(127)}\u{1F680}`,
+      sessionName: 'deck_app_brain',
+      label: `${'x'.repeat(127)}\u{1F680}`,
+      isSub: false,
+      state: 'idle',
+      recentMessages: [
+        { role: 'assistant', text: msg358CjkPlusEmoji },
+        { role: 'user', text: 'bad\uD83Dtext' },
+      ],
+    });
+    expect(hasLoneSurrogate(normalizedSurrogate!.label)).toBe(false);
+    expect(hasLoneSurrogate(normalizedSurrogate!.serverName)).toBe(false);
+    expect(hasLoneSurrogate(normalizedSurrogate!.recentMessages[0]!.text)).toBe(false);
+    expect(normalizedSurrogate!.recentMessages[1]!.text).toBe('badtext');
+
+    // 2. Multi-byte UTF-8 split at 65535-byte boundary in voice-ipc stdout + in-app preemption emits end to global onEvent
+    const voiceDir = makeTempDir('imcodes-gv-utf8-');
+    const spawnChildren: FakeHelperProcess[] = [];
+    const voiceEvents: PcAppVoiceEvent[] = [];
+    const voiceCtrl = createPcAppVoiceController({
+      platform: 'darwin',
+      arch: 'arm64',
+      userDataDir: voiceDir,
+      speechHelperPath: '/Applications/IM.codes.app/Contents/Resources/imcodes-speech',
+      isMainWebContents: () => true,
+      getCurrentTrustedOrigin: () => 'https://app.im.codes',
+      getActiveOrigin: () => 'https://app.im.codes',
+      getTrustedOrigins: () => new Set(['https://app.im.codes']),
+      getSenderUrl: () => 'https://app.im.codes/',
+      sendToRenderer: () => {},
+      getMediaAccessStatus: () => 'granted',
+      askForMediaAccess: async () => true,
+      runHelperAsync: async () => JSON.stringify({ mic: 'authorized', speech: 'authorized', speechAvailable: true }),
+      isMlxSupported: async () => false,
+      spawnHelper: () => {
+        const h = createFakeHelper();
+        spawnChildren.push(h);
+        return h.proc;
+      },
+    });
+    const bigText = `${'你'.repeat(21_844)}好🚀测试结尾`;
+    const fullLineBuf = Buffer.from(`${JSON.stringify({ type: 'result', text: bigText, isFinal: true })}\n`, 'utf8');
+    const splitPoint = 65535;
+    expect((fullLineBuf[splitPoint]! & 0b1100_0000) === 0b1000_0000).toBe(true);
+
+    const startGlobalRes = await voiceCtrl.startListening({
+      source: 'global',
+      onEvent: (ev) => voiceEvents.push(ev),
+    });
+    expect(startGlobalRes).toEqual({ ok: true });
+    expect(spawnChildren).toHaveLength(1);
+    spawnChildren[0]!.stdout.write(fullLineBuf.subarray(0, splitPoint));
+    spawnChildren[0]!.stdout.write(fullLineBuf.subarray(splitPoint));
+    await new Promise((r) => setTimeout(r, 15));
+    const resEv = voiceEvents.find((e) => e.type === 'result') as Extract<PcAppVoiceEvent, { type: 'result' }> | undefined;
+    expect(resEv?.text).toBe(bigText);
+    expect(resEv?.text).not.toContain('\uFFFD');
+
+    // In-app startListening preempting active global child emits { type: 'end' } to global callback
+    const preemptRes = await voiceCtrl.startListening({ source: 'in-app' });
+    expect(preemptRes).toEqual({ ok: true });
+    expect(voiceEvents.some((e) => e.type === 'end')).toBe(true);
+    await voiceCtrl.dispose();
+
+    // 3. Collapsed context MUST hide when only user messages exist, and Windows HTML + Swift omit hardcoded You/AI fallbacks
+    const userOnlyCollapsed = computeWinOverlayLayout('dictating', { x: 0, y: 0, width: 1280, height: 800 }, {
+      hasFooterHint: true,
+      hasActiveSession: true,
+      previewExpanded: false,
+      recentMessages: [{ role: 'user', text: 'Only user message should stay hidden when collapsed' }],
+    });
+    expect(userOnlyCollapsed.contextMaxHeight).toBe(0);
+
+    const html = decodeURIComponent(buildWinOverlayDataUri(null).replace('data:text/html;charset=utf-8,', ''));
+    expect(html).not.toContain("'You'");
+    expect(html).not.toContain("'AI'");
+    expect(html).toContain('roleLabel');
+
+    const testDir = dirname(fileURLToPath(import.meta.url));
+    const swift = readFileSync(resolve(testDir, '../native/imcodes-speech.swift'), 'utf8');
+    expect(swift).not.toContain('role == "user" ? "You" : "AI"');
+    expect(swift).not.toContain('?? messages.last');
+
+    // 4. Starting-state single-action lock, immediate dictation_state release, rejection/abort safety, and null->A snapshot isolation
+    const userDataDir = makeTempDir('imcodes-gv-rework-p0-');
+    const helpers: FakeHelperProcess[] = [];
+    let currentOnEvent: ((ev: PcAppVoiceEvent) => void) | undefined;
+    let resolveStart: ((v: { ok: boolean }) => void) | null = null;
+    let rejectStart: ((e: Error) => void) | null = null;
+    let resolveStop: (() => void) | null = null;
+    let stopCalls = 0;
+
+    const sendToActiveSession = vi.fn(async (req: { requestId: string; text: string; target: GlobalVoiceActiveTarget | null }) => (
+      req.target ? { ok: true, sessionLabel: req.target.label } : { ok: false, error: 'no_active_session' }
+    ));
+    const runPasteHelper = vi.fn(async () => '{"type":"ok"}\n');
+    const onError = vi.fn();
+    const onSendToActiveFallback = vi.fn();
+
+    let clock = 50_000;
+    const ctrl = createPcAppGlobalVoice({
+      platform: 'darwin',
+      userDataDir,
+      iconPath: null,
+      getLocale: () => 'en',
+      getMainWindow: () => ({ isDestroyed: () => false, isFocused: () => false }),
+      getSpeechHelperPath: () => '/usr/local/bin/imcodes-speech',
+      voice: {
+        startListening: vi.fn((opts?: { onEvent?: (e: PcAppVoiceEvent) => void }) => new Promise<{ ok: boolean }>((res, rej) => {
+          currentOnEvent = opts?.onEvent;
+          resolveStart = res;
+          rejectStart = rej;
+        })),
+        stopListening: vi.fn(async () => {
+          stopCalls += 1;
+          await new Promise<void>((res) => {
+            resolveStop = res;
+          });
+        }),
+      },
+      spawnHelper: () => {
+        const h = createFakeHelper();
+        helpers.push(h);
+        return h.proc;
+      },
+      runPasteHelper,
+      sendToActiveSession,
+      onSendToActiveFallback,
+      onError,
+      now: () => clock,
+    });
+    ctrl.start();
+    const hk = helpers[0]!;
+
+    // 4a. Confirm Space while in starting (before ready AND before startListening resolves): releases dictation_state immediately and runs stop ONCE
+    hk.stdout.write('{"type":"double_tap"}\n');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(hk.stdinLines.at(-1)).toBe(JSON.stringify({ cmd: 'dictation_state', active: true }));
+    currentOnEvent?.({ type: 'result', text: 'early confirm text', isFinal: true });
+    hk.stdout.write('{"type":"confirm_space"}\n');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(hk.stdinLines.at(-1)).toBe(JSON.stringify({ cmd: 'dictation_state', active: false }));
+    expect(stopCalls).toBe(0);
+    // Second Space ignored
+    hk.stdout.write('{"type":"confirm_space"}\n');
+    currentOnEvent?.({ type: 'ready' });
+    expect(stopCalls).toBe(0);
+    resolveStart!({ ok: true });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(stopCalls).toBe(1);
+    resolveStop!();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(runPasteHelper).toHaveBeenCalledTimes(1);
+
+    // 4b. Double-Tab with activeTarget=null, then setActiveTarget(sessionA) arrives while stopListening is draining -> MUST fallback, NEVER send to sessionA
+    ctrl.setActiveTarget(null);
+    hk.stdout.write('{"type":"double_tap"}\n');
+    await new Promise((r) => setTimeout(r, 10));
+    resolveStart!({ ok: true });
+    currentOnEvent?.({ type: 'start' });
+    currentOnEvent?.({ type: 'result', text: 'must stay preserved', isFinal: true });
+    clock += 1_000;
+    hk.stdout.write('{"type":"tab_press"}\n');
+    clock += 100;
+    hk.stdout.write('{"type":"tab_press"}\n');
+    await new Promise((r) => setTimeout(r, 10));
+    // Switch target to sessionA mid-drain
+    ctrl.setActiveTarget({
+      serverId: 'srv-1',
+      serverName: 'Srv',
+      sessionName: 'deck_late_opened',
+      label: 'Late Session',
+      isSub: false,
+      state: 'idle',
+      recentMessages: [],
+    });
+    resolveStop!();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(sendToActiveSession).not.toHaveBeenCalled();
+    expect(onSendToActiveFallback).toHaveBeenCalledWith('must stay preserved', 'no_active_session');
+
+    // 4c. startListening rejection releases hotkeys and allows subsequent start
+    hk.stdout.write('{"type":"double_tap"}\n');
+    await new Promise((r) => setTimeout(r, 10));
+    rejectStart!(new Error('boom_start'));
+    await new Promise((r) => setTimeout(r, 15));
+    expect(onError).toHaveBeenCalledWith('start_failed', 'boom_start');
+    expect(hk.stdinLines.at(-1)).toBe(JSON.stringify({ cmd: 'dictation_state', active: false }));
+
+    // Can restart cleanly after rejection & hung abort releases hotkeys immediately before stopListening finishes
+    hk.stdout.write('{"type":"double_tap"}\n');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(hk.stdinLines.at(-1)).toBe(JSON.stringify({ cmd: 'dictation_state', active: true }));
+    resolveStart!({ ok: true });
+    currentOnEvent?.({ type: 'start' });
+    hk.stdout.write('{"type":"cancel_esc"}\n');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(hk.stdinLines.at(-1)).toBe(JSON.stringify({ cmd: 'dictation_state', active: false }));
+    resolveStop?.();
+
+    await ctrl.dispose();
   });
 });
 
@@ -1056,7 +1279,7 @@ describe('createPcAppGlobalVoice', () => {
     clock += 100;
     hotkey1.stdout.write('{"type":"tab_press"}\n');
     await new Promise((r) => setTimeout(r, 20));
-    expect(onSendToActiveFallback).toHaveBeenCalledWith('preserve me', 'no_active_session', undefined, 'no_active_session');
+    expect(onSendToActiveFallback).toHaveBeenCalledWith('preserve me', 'no_active_session');
 
     // Hotkey helper crash restart resyncs dictation_state while listening
     vi.useFakeTimers();
@@ -1073,5 +1296,223 @@ describe('createPcAppGlobalVoice', () => {
     }
 
     await controller.dispose();
+  });
+
+  it('re-audit P0 regressions: UTF-8 chunk split, surrogate boundaries, collapsed assistant-only, starting lock/abort/rejection, target snapshot, and zero hardcoded role text', async () => {
+    const hasLoneSurrogate = (s: string): boolean => /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(s);
+
+    // 1. Surrogate-safe slicing + shared parity
+    expect(GLOBAL_VOICE_SEND_ACK_TIMEOUT_MS).toBe(SHARED_SEND_ACK_TIMEOUT_MS);
+    const label127PlusEmoji = `${'a'.repeat(127)}\u{1F680}tail`;
+    const msg358CjkPlusEmoji = `${'汉'.repeat(358)}\u{1F680}尾文`;
+    expect(hasLoneSurrogate(sharedTruncateUnicodeSafe(msg358CjkPlusEmoji, 360, '…'))).toBe(false);
+    expect(sharedTruncateUnicodeSafe(msg358CjkPlusEmoji, 360, '…').length).toBeLessThanOrEqual(360);
+    expect(hasLoneSurrogate(sliceUnicodeSafe(label127PlusEmoji, 128))).toBe(false);
+    expect(sliceUnicodeSafe(label127PlusEmoji, 128)).toBe('a'.repeat(127));
+    expect(stripLoneSurrogates('hi\uD83Dthere\uDC00!')).toBe('hithere!');
+
+    const normalizedSurrogate = normalizeGlobalVoiceActiveTarget({
+      serverId: 'srv-1',
+      serverName: `${'s'.repeat(127)}\u{1F680}`,
+      sessionName: 'deck_app_brain',
+      label: `${'x'.repeat(127)}\u{1F680}`,
+      isSub: false,
+      state: 'idle',
+      recentMessages: [
+        { role: 'assistant', text: msg358CjkPlusEmoji },
+        { role: 'user', text: 'bad\uD83Dtext' },
+      ],
+    });
+    expect(hasLoneSurrogate(normalizedSurrogate!.label)).toBe(false);
+    expect(hasLoneSurrogate(normalizedSurrogate!.serverName)).toBe(false);
+    expect(hasLoneSurrogate(normalizedSurrogate!.recentMessages[0]!.text)).toBe(false);
+    expect(normalizedSurrogate!.recentMessages[1]!.text).toBe('badtext');
+
+    // 2. Multi-byte UTF-8 split at 65535-byte boundary in voice-ipc stdout + in-app preemption emits end to global onEvent
+    const voiceDir = makeTempDir('imcodes-gv-utf8-');
+    const spawnChildren: FakeHelperProcess[] = [];
+    const voiceEvents: PcAppVoiceEvent[] = [];
+    const voiceCtrl = createPcAppVoiceController({
+      platform: 'darwin',
+      arch: 'arm64',
+      userDataDir: voiceDir,
+      speechHelperPath: '/Applications/IM.codes.app/Contents/Resources/imcodes-speech',
+      isMainWebContents: () => true,
+      getCurrentTrustedOrigin: () => 'https://app.im.codes',
+      getActiveOrigin: () => 'https://app.im.codes',
+      getTrustedOrigins: () => new Set(['https://app.im.codes']),
+      getSenderUrl: () => 'https://app.im.codes/',
+      sendToRenderer: () => {},
+      getMediaAccessStatus: () => 'granted',
+      askForMediaAccess: async () => true,
+      runHelperAsync: async () => JSON.stringify({ mic: 'authorized', speech: 'authorized', speechAvailable: true }),
+      isMlxSupported: async () => false,
+      spawnHelper: () => {
+        const h = createFakeHelper();
+        spawnChildren.push(h);
+        return h.proc;
+      },
+    });
+    const bigText = `${'你'.repeat(21_844)}好🚀测试结尾`;
+    const fullLineBuf = Buffer.from(`${JSON.stringify({ type: 'result', text: bigText, isFinal: true })}\n`, 'utf8');
+    const splitPoint = 65535;
+    expect((fullLineBuf[splitPoint]! & 0b1100_0000) === 0b1000_0000).toBe(true);
+
+    const startGlobalRes = await voiceCtrl.startListening({
+      source: 'global',
+      onEvent: (ev) => voiceEvents.push(ev),
+    });
+    expect(startGlobalRes).toEqual({ ok: true });
+    expect(spawnChildren).toHaveLength(1);
+    spawnChildren[0]!.stdout.write(fullLineBuf.subarray(0, splitPoint));
+    spawnChildren[0]!.stdout.write(fullLineBuf.subarray(splitPoint));
+    await new Promise((r) => setTimeout(r, 15));
+    const resEv = voiceEvents.find((e) => e.type === 'result') as Extract<PcAppVoiceEvent, { type: 'result' }> | undefined;
+    expect(resEv?.text).toBe(bigText);
+    expect(resEv?.text).not.toContain('\uFFFD');
+
+    // In-app startListening preempting active global child emits { type: 'end' } to global callback
+    const preemptRes = await voiceCtrl.startListening({ source: 'in-app' });
+    expect(preemptRes).toEqual({ ok: true });
+    expect(voiceEvents.some((e) => e.type === 'end')).toBe(true);
+    await voiceCtrl.dispose();
+
+    // 3. Collapsed context MUST hide when only user messages exist, and Windows HTML + Swift omit hardcoded You/AI fallbacks
+    const userOnlyCollapsed = computeWinOverlayLayout('dictating', { x: 0, y: 0, width: 1280, height: 800 }, {
+      hasFooterHint: true,
+      hasActiveSession: true,
+      previewExpanded: false,
+      recentMessages: [{ role: 'user', text: 'Only user message should stay hidden when collapsed' }],
+    });
+    expect(userOnlyCollapsed.contextMaxHeight).toBe(0);
+
+    const html = decodeURIComponent(buildWinOverlayDataUri(null).replace('data:text/html;charset=utf-8,', ''));
+    expect(html).not.toContain("'You'");
+    expect(html).not.toContain("'AI'");
+    expect(html).toContain('roleLabel');
+
+    const testDir = dirname(fileURLToPath(import.meta.url));
+    const swift = readFileSync(resolve(testDir, '../native/imcodes-speech.swift'), 'utf8');
+    expect(swift).not.toContain('role == "user" ? "You" : "AI"');
+    expect(swift).not.toContain('?? messages.last');
+
+    // 4. Starting-state single-action lock, immediate dictation_state release, rejection/abort safety, and null->A snapshot isolation
+    const userDataDir = makeTempDir('imcodes-gv-rework-p0-');
+    const helpers: FakeHelperProcess[] = [];
+    let currentOnEvent: ((ev: PcAppVoiceEvent) => void) | undefined;
+    let resolveStart: ((v: { ok: boolean }) => void) | null = null;
+    let rejectStart: ((e: Error) => void) | null = null;
+    let resolveStop: (() => void) | null = null;
+    let stopCalls = 0;
+
+    const sendToActiveSession = vi.fn(async (req: { requestId: string; text: string; target: GlobalVoiceActiveTarget | null }) => (
+      req.target ? { ok: true, sessionLabel: req.target.label } : { ok: false, error: 'no_active_session' }
+    ));
+    const runPasteHelper = vi.fn(async () => '{"type":"ok"}\n');
+    const onError = vi.fn();
+    const onSendToActiveFallback = vi.fn();
+
+    let clock = 50_000;
+    const ctrl = createPcAppGlobalVoice({
+      platform: 'darwin',
+      userDataDir,
+      iconPath: null,
+      getLocale: () => 'en',
+      getMainWindow: () => ({ isDestroyed: () => false, isFocused: () => false }),
+      getSpeechHelperPath: () => '/usr/local/bin/imcodes-speech',
+      voice: {
+        startListening: vi.fn((opts?: { onEvent?: (e: PcAppVoiceEvent) => void }) => new Promise<{ ok: boolean }>((res, rej) => {
+          currentOnEvent = opts?.onEvent;
+          resolveStart = res;
+          rejectStart = rej;
+        })),
+        stopListening: vi.fn(async () => {
+          stopCalls += 1;
+          await new Promise<void>((res) => {
+            resolveStop = res;
+          });
+        }),
+      },
+      spawnHelper: () => {
+        const h = createFakeHelper();
+        helpers.push(h);
+        return h.proc;
+      },
+      runPasteHelper,
+      sendToActiveSession,
+      onSendToActiveFallback,
+      onError,
+      now: () => clock,
+    });
+    ctrl.start();
+    const hk = helpers[0]!;
+
+    // 4a. Confirm Space while in starting (before ready AND before startListening resolves): releases dictation_state immediately and runs stop ONCE
+    hk.stdout.write('{"type":"double_tap"}\n');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(hk.stdinLines.at(-1)).toBe(JSON.stringify({ cmd: 'dictation_state', active: true }));
+    currentOnEvent?.({ type: 'result', text: 'early confirm text', isFinal: true });
+    hk.stdout.write('{"type":"confirm_space"}\n');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(hk.stdinLines.at(-1)).toBe(JSON.stringify({ cmd: 'dictation_state', active: false }));
+    expect(stopCalls).toBe(0);
+    // Second Space ignored
+    hk.stdout.write('{"type":"confirm_space"}\n');
+    currentOnEvent?.({ type: 'ready' });
+    expect(stopCalls).toBe(0);
+    resolveStart!({ ok: true });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(stopCalls).toBe(1);
+    resolveStop!();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(runPasteHelper).toHaveBeenCalledTimes(1);
+
+    // 4b. Double-Tab with activeTarget=null, then setActiveTarget(sessionA) arrives while stopListening is draining -> MUST fallback, NEVER send to sessionA
+    ctrl.setActiveTarget(null);
+    hk.stdout.write('{"type":"double_tap"}\n');
+    await new Promise((r) => setTimeout(r, 10));
+    resolveStart!({ ok: true });
+    currentOnEvent?.({ type: 'start' });
+    currentOnEvent?.({ type: 'result', text: 'must stay preserved', isFinal: true });
+    clock += 1_000;
+    hk.stdout.write('{"type":"tab_press"}\n');
+    clock += 100;
+    hk.stdout.write('{"type":"tab_press"}\n');
+    await new Promise((r) => setTimeout(r, 10));
+    // Switch target to sessionA mid-drain
+    ctrl.setActiveTarget({
+      serverId: 'srv-1',
+      serverName: 'Srv',
+      sessionName: 'deck_late_opened',
+      label: 'Late Session',
+      isSub: false,
+      state: 'idle',
+      recentMessages: [],
+    });
+    resolveStop!();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(sendToActiveSession).not.toHaveBeenCalled();
+    expect(onSendToActiveFallback).toHaveBeenCalledWith('must stay preserved', 'no_active_session');
+
+    // 4c. startListening rejection releases hotkeys and allows subsequent start
+    hk.stdout.write('{"type":"double_tap"}\n');
+    await new Promise((r) => setTimeout(r, 10));
+    rejectStart!(new Error('boom_start'));
+    await new Promise((r) => setTimeout(r, 15));
+    expect(onError).toHaveBeenCalledWith('start_failed', 'boom_start');
+    expect(hk.stdinLines.at(-1)).toBe(JSON.stringify({ cmd: 'dictation_state', active: false }));
+
+    // Can restart cleanly after rejection & hung abort releases hotkeys immediately before stopListening finishes
+    hk.stdout.write('{"type":"double_tap"}\n');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(hk.stdinLines.at(-1)).toBe(JSON.stringify({ cmd: 'dictation_state', active: true }));
+    resolveStart!({ ok: true });
+    currentOnEvent?.({ type: 'start' });
+    hk.stdout.write('{"type":"cancel_esc"}\n');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(hk.stdinLines.at(-1)).toBe(JSON.stringify({ cmd: 'dictation_state', active: false }));
+    resolveStop?.();
+
+    await ctrl.dispose();
   });
 });

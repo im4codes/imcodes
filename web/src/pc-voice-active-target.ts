@@ -1,6 +1,12 @@
 import {
+  MSG_COMMAND_ACK,
+  MSG_COMMAND_FAILED,
+} from '@shared/ack-protocol.js';
+import {
   GLOBAL_VOICE_RECENT_MESSAGES_MAX,
   GLOBAL_VOICE_RECENT_MESSAGE_MAX_CHARS,
+  GLOBAL_VOICE_SEND_ACK_TIMEOUT_MS,
+  truncateUnicodeSafe,
   type GlobalVoiceActiveSessionState,
   type GlobalVoiceActiveTarget,
   type GlobalVoiceRecentMessage,
@@ -8,7 +14,10 @@ import {
 } from '@shared/pc-voice-global.js';
 import { isUserDeletedTimelineEvent } from '../../src/shared/timeline/merge.js';
 import { projectAssistantTextForDisplay, type TimelineEvent } from '../../src/shared/timeline/types.js';
+import { getPendingQuestionKey, type AskQuestionDisposition } from './ask-question-dismiss.js';
+import { findPendingAsyncQuestions, findTrailingAskQuestion } from './find-pending-question.js';
 import { sendSessionViaHttpOptionalScope, type SessionSendClient } from './session-send-transport.js';
+import type { WsClient } from './ws-client.js';
 import { requestActiveTimelineRefreshAfterUserAction } from './hooks/useTimeline.js';
 import type { SubSession } from './hooks/useSubSessions.js';
 import type { SessionInfo } from './types.js';
@@ -17,7 +26,7 @@ export function mapSessionStateToGlobalVoiceState(
   rawState: string | null | undefined,
   hasPendingQuestion: boolean,
 ): GlobalVoiceActiveSessionState {
-  if (hasPendingQuestion) return 'waiting';
+  if (hasPendingQuestion && rawState !== 'stopped' && rawState !== 'error') return 'waiting';
   switch (rawState) {
     case 'error':
       return 'error';
@@ -36,8 +45,40 @@ export function mapSessionStateToGlobalVoiceState(
 function compactPreviewMessageText(rawText: string): string {
   const collapsed = rawText.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
   if (!collapsed) return '';
-  if (collapsed.length <= GLOBAL_VOICE_RECENT_MESSAGE_MAX_CHARS) return collapsed;
-  return `${collapsed.slice(0, GLOBAL_VOICE_RECENT_MESSAGE_MAX_CHARS - 1).trimEnd()}…`;
+  return truncateUnicodeSafe(collapsed, GLOBAL_VOICE_RECENT_MESSAGE_MAX_CHARS, '…');
+}
+
+function isInlineQuestionClosed(
+  closedQuestions: ReadonlyMap<string, AskQuestionDisposition> | undefined,
+  sessionName: string,
+  toolUseId: string,
+  eventId?: string,
+): boolean {
+  if (!closedQuestions) return false;
+  const disp = closedQuestions.get(getPendingQuestionKey(sessionName, toolUseId, eventId));
+  return disp === 'answered' || disp === 'inline_dismissed';
+}
+
+export function hasOpenInlineAskQuestion(params: {
+  sessionName: string;
+  events: readonly TimelineEvent[];
+  closedQuestions?: ReadonlyMap<string, AskQuestionDisposition>;
+}): boolean {
+  const { sessionName, events, closedQuestions } = params;
+  if (!sessionName || !Array.isArray(events) || events.length === 0) return false;
+
+  const trailing = findTrailingAskQuestion(events);
+  if (trailing && !isInlineQuestionClosed(closedQuestions, sessionName, trailing.toolUseId, trailing.eventId)) {
+    return true;
+  }
+
+  const asyncQuestions = findPendingAsyncQuestions(events);
+  for (const aq of asyncQuestions) {
+    if (!isInlineQuestionClosed(closedQuestions, sessionName, aq.toolUseId, aq.eventId)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function extractGlobalVoiceRecentMessages(
@@ -87,6 +128,7 @@ export interface ResolveGlobalVoiceActiveTargetParams {
   sessions: readonly SessionInfo[];
   subSessions: readonly SubSession[];
   pendingQuestions: ReadonlyArray<{ sessionName: string }>;
+  closedQuestions?: ReadonlyMap<string, AskQuestionDisposition>;
   getTimelineEvents: (serverId: string, sessionName: string) => readonly TimelineEvent[];
 }
 
@@ -104,6 +146,7 @@ export function resolveGlobalVoiceActiveTarget(
     sessions,
     subSessions,
     pendingQuestions,
+    closedQuestions,
     getTimelineEvents,
   } = params;
   if (!authenticated || !selectedServerId || manualDashboard) return null;
@@ -113,9 +156,11 @@ export function resolveGlobalVoiceActiveTarget(
     const sub = subSessions.find((item) => item.id === focusedSubId);
     if (!sub) return null;
     const label = sub.label?.trim() || sub.type || sub.sessionName;
-    const hasPendingQuestion = pendingQuestions.some((q) => q.sessionName === sub.sessionName);
+    const events = getTimelineEvents(selectedServerId, sub.sessionName);
+    const hasPendingQuestion = pendingQuestions.some((q) => q.sessionName === sub.sessionName)
+      || hasOpenInlineAskQuestion({ sessionName: sub.sessionName, events, closedQuestions });
     const state = mapSessionStateToGlobalVoiceState(sub.state, hasPendingQuestion);
-    const recentMessages = extractGlobalVoiceRecentMessages(getTimelineEvents(selectedServerId, sub.sessionName));
+    const recentMessages = extractGlobalVoiceRecentMessages(events);
     return {
       serverId: selectedServerId,
       serverName: resolvedServerName,
@@ -131,9 +176,11 @@ export function resolveGlobalVoiceActiveTarget(
     const main = sessions.find((item) => item.name === activeSession);
     if (!main) return null;
     const label = main.label?.trim() || main.project?.trim() || main.name;
-    const hasPendingQuestion = pendingQuestions.some((q) => q.sessionName === main.name);
+    const events = getTimelineEvents(selectedServerId, main.name);
+    const hasPendingQuestion = pendingQuestions.some((q) => q.sessionName === main.name)
+      || hasOpenInlineAskQuestion({ sessionName: main.name, events, closedQuestions });
     const state = mapSessionStateToGlobalVoiceState(main.state, hasPendingQuestion);
-    const recentMessages = extractGlobalVoiceRecentMessages(getTimelineEvents(selectedServerId, main.name));
+    const recentMessages = extractGlobalVoiceRecentMessages(events);
     return {
       serverId: selectedServerId,
       serverName: resolvedServerName,
@@ -152,24 +199,124 @@ function selectedServerNameFallback(serverId: string): string {
   return serverId;
 }
 
+export type GlobalVoiceWsClient = SessionSendClient & Partial<Pick<WsClient, 'onMessage'>>;
+
 export interface DispatchGlobalVoiceTextParams {
-  ws: SessionSendClient | null | undefined;
+  ws: GlobalVoiceWsClient | null | undefined;
   serverId: string | null | undefined;
   liveTarget: GlobalVoiceActiveTarget | null;
+  requestTarget?: GlobalVoiceActiveTarget | null;
   text: string;
   uiLocale?: string;
+  ackTimeoutMs?: number;
   onSent?: () => void;
+}
+
+function waitForWsSendSettlement(params: {
+  ws: GlobalVoiceWsClient;
+  commandId: string;
+  sessionName: string;
+  sessionLabel: string;
+  timeoutMs: number;
+  sendFn: () => void;
+}): Promise<GlobalVoiceSendResult> {
+  const { ws, commandId, sessionName, sessionLabel, timeoutMs, sendFn } = params;
+  if (typeof ws.onMessage !== 'function') {
+    return Promise.resolve({ ok: false, sessionLabel, error: 'ack_unavailable' });
+  }
+  return new Promise<GlobalVoiceSendResult>((resolveOut) => {
+    let settled = false;
+    let unsub: (() => void) | null = null;
+    const timer = setTimeout(() => {
+      finish({ ok: false, sessionLabel, error: 'send_timeout' });
+    }, Math.max(100, timeoutMs));
+
+    const finish = (result: GlobalVoiceSendResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        unsub?.();
+      } catch {
+        // Ignore unsubscribe failures.
+      }
+      resolveOut(result);
+    };
+
+    unsub = ws.onMessage!((rawMsg) => {
+      const msg = rawMsg as unknown as Record<string, unknown>;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === MSG_COMMAND_ACK && msg.commandId === commandId) {
+        const status = typeof msg.status === 'string' ? msg.status : '';
+        if (status === 'error' || status === 'conflict') {
+          const error = typeof msg.error === 'string' && msg.error ? msg.error : status;
+          finish({ ok: false, sessionLabel, error });
+          return;
+        }
+        finish({ ok: true, sessionLabel });
+        return;
+      }
+      if (msg.type === MSG_COMMAND_FAILED && msg.commandId === commandId) {
+        const reason = typeof msg.reason === 'string' && msg.reason ? msg.reason : 'send_failed';
+        finish({ ok: false, sessionLabel, error: reason });
+        return;
+      }
+      if (msg.type === 'timeline.event') {
+        const ev = msg.event as { type?: unknown; payload?: Record<string, unknown> } | undefined;
+        if (ev?.type === 'user.message' && ev.payload?.clientMessageId === commandId) {
+          finish({ ok: true, sessionLabel });
+          return;
+        }
+      }
+      if (
+        msg.type === 'session.event'
+        && msg.event === 'disconnected'
+        && (!msg.session || msg.session === sessionName)
+      ) {
+        finish({ ok: false, sessionLabel, error: 'disconnected' });
+      }
+    });
+
+    try {
+      sendFn();
+    } catch (err) {
+      finish({
+        ok: false,
+        sessionLabel,
+        error: err instanceof Error ? err.message : String(err || 'ws_send_failed'),
+      });
+    }
+  });
 }
 
 export async function dispatchGlobalVoiceTextToActiveSession(
   params: DispatchGlobalVoiceTextParams,
 ): Promise<GlobalVoiceSendResult> {
-  const { ws, serverId, liveTarget, text, uiLocale, onSent } = params;
+  const {
+    ws,
+    serverId,
+    liveTarget,
+    requestTarget,
+    text,
+    uiLocale,
+    ackTimeoutMs = GLOBAL_VOICE_SEND_ACK_TIMEOUT_MS,
+    onSent,
+  } = params;
   const trimmed = typeof text === 'string' ? text.trim() : '';
   if (!trimmed) {
     return { ok: false, error: 'empty_text' };
   }
   if (!liveTarget || !serverId || liveTarget.serverId !== serverId) {
+    return { ok: false, error: 'no_active_session' };
+  }
+  if (
+    requestTarget !== undefined
+    && (
+      !requestTarget
+      || requestTarget.serverId !== liveTarget.serverId
+      || requestTarget.sessionName !== liveTarget.sessionName
+    )
+  ) {
     return { ok: false, error: 'no_active_session' };
   }
 
@@ -183,17 +330,33 @@ export async function dispatchGlobalVoiceTextToActiveSession(
   };
 
   if (ws) {
-    try {
-      if (typeof ws.sendSessionCommandUrgent === 'function') {
-        ws.sendSessionCommandUrgent('send', payload);
-      } else {
-        ws.sendSessionCommand('send', payload);
+    let wsSyncThrew = false;
+    const wsResult = await waitForWsSendSettlement({
+      ws,
+      commandId,
+      sessionName: liveTarget.sessionName,
+      sessionLabel: liveTarget.label,
+      timeoutMs: ackTimeoutMs,
+      sendFn: () => {
+        try {
+          if (typeof ws.sendSessionCommandUrgent === 'function') {
+            ws.sendSessionCommandUrgent('send', payload);
+          } else {
+            ws.sendSessionCommand('send', payload);
+          }
+        } catch (err) {
+          wsSyncThrew = true;
+          throw err;
+        }
+      },
+    });
+    if (!wsSyncThrew) {
+      if (wsResult.ok) {
+        (onSent ?? requestActiveTimelineRefreshAfterUserAction)();
       }
-      (onSent ?? requestActiveTimelineRefreshAfterUserAction)();
-      return { ok: true, sessionLabel: liveTarget.label };
-    } catch {
-      // Fall through to HTTP fallback below so delivery result is awaited accurately.
+      return wsResult;
     }
+    // Synchronous WS throw (e.g. socket closed/not connected) falls through to single HTTP fallback.
   }
 
   try {

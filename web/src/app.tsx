@@ -17305,7 +17305,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return () => clearTimeout(timer);
   }, [activeSession, globalTaskSnapshot, i18n?.language, i18n?.resolvedLanguage, isIncognitoMainSessionName, liveActivityServerNamesById, pendingQuestions, pushPreferences, selectedServerId, sessionsLoaded, subSessions, visibleMainSessions, watchLiveActivityHintVersion]);
 
-  const [pcVoiceTimelineVersion, setPcVoiceTimelineVersion] = useState(0);
   const pcVoiceActiveTargetSessionKey = useMemo(() => {
     if (!auth || !selectedServerId || manualDashboard) return null;
     if (focusedSubId && openSubIds.has(focusedSubId)) {
@@ -17319,77 +17318,100 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return null;
   }, [activeSession, auth, focusedSubId, manualDashboard, openSubIds, selectedServerId, sessions, subSessions]);
 
-  useEffect(() => {
-    if (!pcVoiceActiveTargetSessionKey || !getPcAppBridge()?.voice?.setActiveTarget) return;
-    const store = getTimelineStore(pcVoiceActiveTargetSessionKey);
-    const unsub = store.subscribe(() => {
-      setPcVoiceTimelineVersion((prev) => prev + 1);
-    });
-    return () => {
-      unsub();
-    };
-  }, [pcVoiceActiveTargetSessionKey]);
-
-  const pcVoiceActiveTarget = useMemo(
-    () => resolveGlobalVoiceActiveTarget({
-      authenticated: Boolean(auth),
-      selectedServerId,
-      serverName: selectedServerName ?? (selectedServerId ? liveActivityServerNamesById[selectedServerId] ?? null : null),
-      manualDashboard,
-      activeSession,
-      focusedSubId,
-      openSubIds,
-      sessions,
-      subSessions,
-      pendingQuestions,
-      getTimelineEvents: (srvId, sName) => peekTimelineStore(scopeIncognitoTimelineCacheKey(srvId, sName))?.events ?? [],
-    }),
-    [
-      activeSession,
-      auth,
-      focusedSubId,
-      liveActivityServerNamesById,
-      manualDashboard,
-      openSubIds,
-      pcVoiceTimelineVersion,
-      pendingQuestions,
-      selectedServerId,
-      selectedServerName,
-      sessions,
-      subSessions,
-    ],
-  );
-  const pcVoiceActiveTargetRef = useRef<GlobalVoiceActiveTarget | null>(pcVoiceActiveTarget);
-  pcVoiceActiveTargetRef.current = pcVoiceActiveTarget;
+  const pcVoiceResolveRef = useRef<() => GlobalVoiceActiveTarget | null>(() => null);
+  pcVoiceResolveRef.current = () => resolveGlobalVoiceActiveTarget({
+    authenticated: Boolean(auth),
+    selectedServerId,
+    serverName: selectedServerName ?? (selectedServerId ? liveActivityServerNamesById[selectedServerId] ?? null : null),
+    manualDashboard,
+    activeSession,
+    focusedSubId,
+    openSubIds,
+    sessions,
+    subSessions,
+    pendingQuestions,
+    closedQuestions,
+    getTimelineEvents: (srvId, sName) => peekTimelineStore(scopeIncognitoTimelineCacheKey(srvId, sName))?.events ?? [],
+  });
   const pcVoiceLocaleRef = useRef<string | undefined>(undefined);
   pcVoiceLocaleRef.current = i18n?.resolvedLanguage ?? i18n?.language;
   const lastPcVoicePushKeyRef = useRef<string | null>(null);
   const lastPcVoiceIdentityRef = useRef<string | null>(null);
   const lastPcVoicePushAtRef = useRef<number>(0);
+  const pcVoiceThrottleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  useEffect(() => {
+  const syncPcVoiceTarget = useCallback((forceImmediate: boolean) => {
     const voiceBridge = getPcAppBridge()?.voice;
     if (!voiceBridge?.setActiveTarget) return;
-    const nextKey = pcVoiceActiveTarget ? JSON.stringify(pcVoiceActiveTarget) : 'null';
+    const nextTarget = pcVoiceResolveRef.current();
+    const nextKey = nextTarget ? JSON.stringify(nextTarget) : 'null';
     if (nextKey === lastPcVoicePushKeyRef.current) return;
-    const nextIdentity = pcVoiceActiveTarget
-      ? `${pcVoiceActiveTarget.serverId}|${pcVoiceActiveTarget.sessionName}|${pcVoiceActiveTarget.label}|${pcVoiceActiveTarget.isSub ? '1' : '0'}|${pcVoiceActiveTarget.state}`
+    const nextIdentity = nextTarget
+      ? `${nextTarget.serverId}|${nextTarget.sessionName}|${nextTarget.label}|${nextTarget.isSub ? '1' : '0'}|${nextTarget.state}`
       : 'null';
     const identityChanged = nextIdentity !== lastPcVoiceIdentityRef.current;
     const now = Date.now();
     const pushNow = () => {
-      lastPcVoicePushKeyRef.current = nextKey;
-      lastPcVoiceIdentityRef.current = nextIdentity;
+      if (pcVoiceThrottleTimerRef.current !== null) {
+        clearTimeout(pcVoiceThrottleTimerRef.current);
+        pcVoiceThrottleTimerRef.current = null;
+      }
+      const latestTarget = pcVoiceResolveRef.current();
+      const latestKey = latestTarget ? JSON.stringify(latestTarget) : 'null';
+      if (latestKey === lastPcVoicePushKeyRef.current) return;
+      const latestIdentity = latestTarget
+        ? `${latestTarget.serverId}|${latestTarget.sessionName}|${latestTarget.label}|${latestTarget.isSub ? '1' : '0'}|${latestTarget.state}`
+        : 'null';
+      lastPcVoicePushKeyRef.current = latestKey;
+      lastPcVoiceIdentityRef.current = latestIdentity;
       lastPcVoicePushAtRef.current = Date.now();
-      void voiceBridge.setActiveTarget?.(pcVoiceActiveTarget);
+      void voiceBridge.setActiveTarget?.(latestTarget);
     };
-    if (identityChanged || pcVoiceActiveTarget === null || now - lastPcVoicePushAtRef.current >= 250) {
+    if (forceImmediate || identityChanged || nextTarget === null || now - lastPcVoicePushAtRef.current >= 250) {
       pushNow();
       return;
     }
-    const timer = setTimeout(pushNow, 250);
-    return () => clearTimeout(timer);
-  }, [pcVoiceActiveTarget]);
+    if (pcVoiceThrottleTimerRef.current === null) {
+      const delay = Math.max(16, 250 - (now - lastPcVoicePushAtRef.current));
+      pcVoiceThrottleTimerRef.current = setTimeout(pushNow, delay);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!pcVoiceActiveTargetSessionKey || !getPcAppBridge()?.voice?.setActiveTarget) return;
+    const store = getTimelineStore(pcVoiceActiveTargetSessionKey);
+    const unsub = store.subscribe(() => {
+      syncPcVoiceTarget(false);
+    });
+    return () => {
+      unsub();
+    };
+  }, [pcVoiceActiveTargetSessionKey, syncPcVoiceTarget]);
+
+  useEffect(() => {
+    syncPcVoiceTarget(false);
+  }, [
+    activeSession,
+    auth,
+    closedQuestions,
+    focusedSubId,
+    liveActivityServerNamesById,
+    manualDashboard,
+    openSubIds,
+    pendingQuestions,
+    selectedServerId,
+    selectedServerName,
+    sessions,
+    subSessions,
+    syncPcVoiceTarget,
+  ]);
+
+  useEffect(() => () => {
+    if (pcVoiceThrottleTimerRef.current !== null) {
+      clearTimeout(pcVoiceThrottleTimerRef.current);
+      pcVoiceThrottleTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     const voiceBridge = getPcAppBridge()?.voice;
@@ -17399,7 +17421,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const result = await dispatchGlobalVoiceTextToActiveSession({
           ws: wsRef.current,
           serverId: selectedServerIdRef.current,
-          liveTarget: pcVoiceActiveTargetRef.current,
+          liveTarget: pcVoiceResolveRef.current(),
+          requestTarget: req?.target ?? null,
           text: req?.text ?? '',
           uiLocale: pcVoiceLocaleRef.current,
         });
