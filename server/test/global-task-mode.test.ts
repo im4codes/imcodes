@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
@@ -3020,7 +3020,7 @@ describe('global-task-mode server engine', () => {
 
   it('defines idempotent 151_global_task_pair_checklist_items.sql, persists/bounds checklist_items_json, and keeps PG NOTIFY <= 4000 bytes', async () => {
     const migrationSql = readFileSync(
-      resolve(process.cwd(), 'src/db/migrations/151_global_task_pair_checklist_items.sql'),
+      fileURLToPath(new URL('../src/db/migrations/151_global_task_pair_checklist_items.sql', import.meta.url)),
       'utf8',
     );
     expect(migrationSql).toContain('ALTER TABLE global_task_pair_summaries');
