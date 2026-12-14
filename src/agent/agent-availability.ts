@@ -8,7 +8,8 @@ import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
 import { CODEBUDDY_CLI_PATH_ENVIRONMENT_VARIABLE, CODEBUDDY_PROVIDER_IDS } from '../../shared/codebuddy.js';
 import { HERMES_AGENT_PROVIDER_ID } from '../../shared/hermes-agent.js';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
-import { resolveCopilotExplicitBinaryPath, resolveCopilotRuntimePlatform } from './copilot-runtime-config.js';
+import { resolveCopilotExplicitBinaryPath, resolveCopilotRuntimePlatform, resolveCopilotStandaloneBinaryPath } from './copilot-runtime-config.js';
+import { resolveQoderStandaloneCliPath } from './qoder-sdk-config.js';
 import { isAgentInstallable } from './agent-cli-installer.js';
 import { getProvider } from './provider-registry.js';
 import { DSH_BINARY_ENV, DSH_DEFAULT_BINARY } from './providers/deepseek-harness/runtime.js';
@@ -19,6 +20,8 @@ import {
   WORKBUDDY_LITE_WB_UNSUPPORTED_REASON,
 } from './providers/codebuddy.js';
 import { GROK_CLI_BINARY, GROK_CLI_PATH_ENV } from './providers/grok-sdk.js';
+import { getHermesStandaloneDirs } from './providers/hermes-acp.js';
+import { getQwenSearchDirs } from './providers/qwen.js';
 import { canUseOpenCodeHomeFallbackAsync, resolveOpenCodeCliAsync } from './opencode-cli-path.js';
 import {
   MIN_EMBEDDED_OPENCODE_NODE_MAJOR,
@@ -37,6 +40,7 @@ import {
   getUserNpmCliDirs,
   getWindowsCursorSearchDirs,
   getWindowsLaunchableCandidateNames,
+  isExcludedWindowsCursorAgentPath,
   joinSmart,
   KIMI_CLI_PATH_ENV,
   resolveCursorCmdLauncherPlan,
@@ -358,8 +362,13 @@ async function probeQoderSdk(deps: AgentAvailabilityProbeDeps): Promise<AgentAva
   ) {
     return { installed: true };
   }
-  const configured = deps.env.QODERCLI_PATH?.trim();
-  if (configured && (await deps.isExecutableFile(configured))) return { installed: true };
+  const standaloneCli = await resolveQoderStandaloneCliPath({
+    platform: deps.platform,
+    env: deps.env,
+    homeDir: deps.homeDir,
+    isExecutableFile: deps.isExecutableFile,
+  });
+  if (standaloneCli) return { installed: true };
   return { installed: false, reason: 'Qoder runtime/CLI not found' };
 }
 
@@ -391,17 +400,24 @@ async function probeCopilotSdk(deps: AgentAvailabilityProbeDeps): Promise<AgentA
     return { installed: false, reason: `Unsupported Copilot runtime platform: ${deps.platform}-${deps.arch}` };
   }
   const sdkPlatformRoot = deps.resolvePackageRoot(`@microsoft/copilot-sdk-${runtimePlatform}`);
-  if (!sdkPlatformRoot) {
-    return { installed: false, reason: 'Copilot CLI/runtime not found' };
+  if (sdkPlatformRoot) {
+    const wrapperName = deps.platform === 'win32' ? 'copilot-runtime.exe' : 'copilot-runtime';
+    const prebuildDir = p.join(sdkPlatformRoot, 'prebuilds', runtimePlatform);
+    if (
+      (await deps.fileExists(p.join(prebuildDir, wrapperName)))
+      && (await deps.fileExists(p.join(prebuildDir, 'runtime.node')))
+    ) {
+      return { installed: true };
+    }
   }
-  const wrapperName = deps.platform === 'win32' ? 'copilot-runtime.exe' : 'copilot-runtime';
-  const prebuildDir = p.join(sdkPlatformRoot, 'prebuilds', runtimePlatform);
-  if (
-    (await deps.fileExists(p.join(prebuildDir, wrapperName)))
-    && (await deps.fileExists(p.join(prebuildDir, 'runtime.node')))
-  ) {
-    return { installed: true };
-  }
+
+  const standaloneCli = await resolveCopilotStandaloneBinaryPath({
+    platform: deps.platform,
+    env: deps.env,
+    homeDir: deps.homeDir,
+    isValidFile: deps.isExecutableFile,
+  });
+  if (standaloneCli) return { installed: true };
 
   return { installed: false, reason: 'Copilot CLI/runtime not found' };
 }
@@ -432,6 +448,9 @@ async function probeCursorHeadless(deps: AgentAvailabilityProbeDeps): Promise<Ag
     for (const dir of searchDirs) {
       for (const fileName of fileNames) {
         const candidate = p.join(dir, fileName);
+        if (bin.toLowerCase() === 'agent' && isExcludedWindowsCursorAgentPath(candidate, deps.env)) {
+          continue;
+        }
         if (!(await deps.isExecutableFile(candidate))) continue;
         if (/\.(cmd|bat)$/i.test(candidate)) {
           const diskCandidate = process.platform !== 'win32' && (candidate.startsWith('/') || /^\\[^\\]/.test(candidate))
@@ -574,23 +593,16 @@ async function probeMuseCodeSdk(deps: AgentAvailabilityProbeDeps): Promise<Agent
 }
 
 async function probeHermes(deps: AgentAvailabilityProbeDeps): Promise<AgentAvailabilityEntry> {
-  const p = pathModuleFor(deps.platform);
   const configured = deps.env.HERMES_CLI_PATH?.trim() || 'hermes';
-  if (deps.platform === 'win32') {
-    const winDirs = uniqueNonEmpty([
-      deps.homeDir ? p.join(deps.homeDir, '.hermes', 'hermes-agent', 'venv', 'Scripts') : undefined,
-      deps.homeDir ? p.join(deps.homeDir, '.hermes', 'bin') : undefined,
-      deps.homeDir ? p.join(deps.homeDir, '.local', 'bin') : undefined,
-    ]);
-    return probeBinary(deps, configured, { leadingDirs: winDirs }, 'hermes CLI not found');
-  }
-  const unixDirs = uniqueNonEmpty([
-    deps.homeDir ? p.join(deps.homeDir, '.hermes', 'bin') : undefined,
-    deps.homeDir ? p.join(deps.homeDir, '.local', 'bin') : undefined,
-    deps.homeDir ? p.join(deps.homeDir, '.hermes', 'hermes-agent', 'venv', 'bin') : undefined,
-    ...getUnixAcpPreferredDirs(deps),
-  ]);
-  return probeBinary(deps, configured, { leadingDirs: unixDirs }, 'hermes CLI not found');
+  const standaloneDirs = getHermesStandaloneDirs({
+    platform: deps.platform,
+    env: deps.env,
+    homeDir: deps.homeDir,
+  });
+  const leadingDirs = deps.platform === 'win32'
+    ? standaloneDirs
+    : uniqueNonEmpty([...standaloneDirs, ...getUnixAcpPreferredDirs(deps)]);
+  return probeBinary(deps, configured, { leadingDirs }, 'hermes CLI not found');
 }
 
 async function probeCodeBuddy(deps: AgentAvailabilityProbeDeps, chinaRegion: boolean): Promise<AgentAvailabilityEntry> {
@@ -655,11 +667,11 @@ async function probeOpenClaw(deps: AgentAvailabilityProbeDeps): Promise<AgentAva
 }
 
 function getKimiPreferredDirs(deps: AgentAvailabilityProbeDeps): string[] {
-  const p = pathModuleFor(deps.platform);
+  const joinFn = deps.platform === 'win32' ? joinSmart : path.posix.join;
   const kimiCodeHome = deps.env.KIMI_CODE_HOME?.trim();
   return uniqueNonEmpty([
-    kimiCodeHome ? p.join(kimiCodeHome, 'bin') : undefined,
-    deps.homeDir ? p.join(deps.homeDir, '.kimi-code', 'bin') : undefined,
+    kimiCodeHome ? joinFn(kimiCodeHome, 'bin') : undefined,
+    deps.homeDir ? joinFn(deps.homeDir, '.kimi-code', 'bin') : undefined,
   ]);
 }
 
@@ -752,7 +764,7 @@ async function probeAgentType(agentType: SessionAgentType, deps: AgentAvailabili
         deps,
         'qwen',
         {
-          trailingDirs: getUserNpmCliDirs({ platform: deps.platform, homeDir: deps.homeDir, env: deps.env }),
+          trailingDirs: getQwenSearchDirs({ platform: deps.platform, homeDir: deps.homeDir, env: deps.env }),
           includeWindowsGlobalNpmDirs: false,
         },
         'qwen CLI not found',
@@ -805,6 +817,7 @@ async function runAgentAvailabilityProbe(deps: AgentAvailabilityProbeDeps, timeo
         arch: deps.arch,
         ...(deps.isMusl !== undefined ? { isMusl: deps.isMusl } : {}),
         env: deps.env,
+        resolvePackageRoot: deps.resolvePackageRoot,
       });
       return [agentType, { ...entry, installable }] as const;
     }),

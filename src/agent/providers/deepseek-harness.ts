@@ -85,7 +85,7 @@ import {
   resolveDshBinary,
   writeDshOverlay,
 } from './deepseek-harness/runtime.js';
-import { normalizeTransportCwd, resolveExecutableForSpawn } from '../transport-paths.js';
+import { normalizeTransportCwd, prepareSpawnCommand, resolveExecutableForSpawn } from '../transport-paths.js';
 import { killProcessTree } from '../../util/kill-process-tree.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
 import { IMCODES_MEMORY_MCP_SERVER_NAME } from '../../../shared/memory-mcp-server-name.js';
@@ -651,7 +651,8 @@ export class DeepseekHarnessProvider implements TransportProvider {
     // this resolves it to `node <script>` the same way every other local-SDK
     // provider does.
     const executable = resolveExecutableForSpawn(resolveDshBinary());
-    const child = spawn(executable.executable, [...executable.prependArgs, ...buildDshArgs(overlayPath)], {
+    const prepared = prepareSpawnCommand(executable, buildDshArgs(overlayPath), childEnv);
+    const child = spawn(prepared.command, prepared.args, {
       // Own process group and session on POSIX. A reparented descendant keeps
       // its PGID but loses its PPID, so after the agent parent dies this is the
       // only ownership token teardown still has. Without it the eight vitest
@@ -660,6 +661,8 @@ export class DeepseekHarnessProvider implements TransportProvider {
       cwd: state.cwd,
       env: childEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
+      shell: false,
+      ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       windowsHide: true,
     });
     state.child = child;

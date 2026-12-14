@@ -1,11 +1,13 @@
+import { accessSync, constants as fsConstants, existsSync, statSync } from 'node:fs';
 import { access, readFile } from 'node:fs/promises';
-import { constants as fsConstants } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, join } from 'node:path';
+import { homedir } from 'node:os';
+import path, { dirname, join } from 'node:path';
 
 import type { ProviderConfig, ProviderError, SessionConfig } from './transport-provider.js';
 import { PROVIDER_ERROR_CODES } from './transport-provider.js';
 import { PROVIDER_STATUS_REASON } from '../../shared/provider-status-reasons.js';
+import { joinSmart } from './transport-paths.js';
 
 export const QODER_PROVIDER_ID = 'qoder-sdk' as const;
 export const QODER_DEFAULT_ACCESS_TOKEN_ENV_VAR = 'QODER_PERSONAL_ACCESS_TOKEN' as const;
@@ -350,6 +352,58 @@ async function readOptionalJson(path: string): Promise<Record<string, unknown> |
   } catch {
     return undefined;
   }
+}
+
+export function getQoderStandaloneCandidates(opts: {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+} = {}): string[] {
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  const home = opts.homeDir?.trim()
+    || (platform === 'win32' ? (env.USERPROFILE?.trim() || env.HOME?.trim()) : env.HOME?.trim())
+    || homedir();
+  const joinFn = platform === 'win32' ? joinSmart : path.posix.join;
+  const cliName = platform === 'win32' ? 'qodercli.exe' : 'qodercli';
+  const configured = env.QODERCLI_PATH?.trim();
+  const list = [
+    configured || undefined,
+    home ? joinFn(home, '.qoder', 'bin', 'qodercli', cliName) : undefined,
+    home ? joinFn(home, '.local', 'bin', cliName) : undefined,
+  ].filter((entry): entry is string => Boolean(entry && entry.trim()));
+  return [...new Set(list)];
+}
+
+export async function resolveQoderStandaloneCliPath(opts: {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  isExecutableFile?: (filePath: string) => Promise<boolean>;
+} = {}): Promise<string | undefined> {
+  const checkExec = opts.isExecutableFile ?? pathExistsExecutable;
+  for (const candidate of getQoderStandaloneCandidates(opts)) {
+    if (await checkExec(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+export function resolveQoderStandaloneCliPathSync(opts: {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+} = {}): string | undefined {
+  const platform = opts.platform ?? process.platform;
+  for (const candidate of getQoderStandaloneCandidates(opts)) {
+    try {
+      if (!existsSync(candidate) || !statSync(candidate).isFile()) continue;
+      if (platform !== 'win32') accessSync(candidate, fsConstants.X_OK);
+      return candidate;
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
 }
 
 export async function pathExistsExecutable(path: string | undefined): Promise<boolean> {

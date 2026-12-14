@@ -43,7 +43,10 @@ import { composeProviderSystemText, getProviderSystemTextParts, composeProviderS
 import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import {
   getUserNpmCliDirs,
+  getWindowsEnvValue,
+  joinSmart,
   normalizeTransportCwd,
+  prepareSpawnCommand,
   resolveCliBinaryWithFallback,
   resolveExecutableForSpawn,
 } from '../transport-paths.js';
@@ -118,7 +121,43 @@ export function capQwenAppendSystemPrompt(prompt: SpannedText | string): string 
 const execFileAsync = promisify(execFile);
 const QWEN_BIN = 'qwen';
 
-/** Resolve the `qwen` CLI binary, checking PATH first and user npm global dirs (`~/.npm-global/bin`) next. */
+/** Candidate directories searched after PATH for `qwen` (standalone installer + npm global fallback). */
+export function getQwenSearchDirs(opts: {
+  platform?: NodeJS.Platform;
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+} = {}): string[] {
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  const homeDir = opts.homeDir
+    ?? (platform === 'win32' ? (getWindowsEnvValue(env, 'USERPROFILE') || getWindowsEnvValue(env, 'HOME')) : env.HOME)
+    ?? undefined;
+  const joinFn = platform === 'win32' ? joinSmart : path.posix.join;
+  const installBinDir = env.QWEN_INSTALL_BIN_DIR?.trim();
+  const installRoot = env.QWEN_INSTALL_ROOT?.trim();
+  const localAppData = platform === 'win32'
+    ? (getWindowsEnvValue(env, 'LOCALAPPDATA')?.trim() || (homeDir ? joinFn(homeDir, 'AppData', 'Local') : undefined))
+    : undefined;
+  const standaloneDirs = platform === 'win32'
+    ? [
+        installBinDir || undefined,
+        installRoot ? joinFn(installRoot, 'bin') : undefined,
+        localAppData ? joinFn(localAppData, 'qwen-code', 'bin') : undefined,
+        homeDir ? joinFn(homeDir, '.local', 'bin') : undefined,
+      ]
+    : [
+        installBinDir || undefined,
+        installRoot ? joinFn(installRoot, 'bin') : undefined,
+        homeDir ? joinFn(homeDir, '.local', 'bin') : undefined,
+        homeDir ? joinFn(homeDir, '.qwen-code', 'bin') : undefined,
+      ];
+  return [...new Set([
+    ...standaloneDirs.filter((d): d is string => Boolean(d && d.trim())),
+    ...getUserNpmCliDirs({ platform, homeDir, env }),
+  ])];
+}
+
+/** Resolve the `qwen` CLI binary, checking PATH first and standalone/user npm dirs next. */
 export function resolveQwenBinary(
   env: NodeJS.ProcessEnv = process.env,
   homeDir?: string,
@@ -127,7 +166,7 @@ export function resolveQwenBinary(
   return resolveCliBinaryWithFallback(QWEN_BIN, {
     env,
     platform,
-    trailingDirs: getUserNpmCliDirs({ platform, homeDir, env }),
+    trailingDirs: getQwenSearchDirs({ platform, homeDir, env }),
     preferBareIfOnPath: true,
   });
 }
@@ -677,10 +716,20 @@ export class QwenProvider implements TransportProvider {
 
   async connect(config: ProviderConfig): Promise<void> {
     const resolved = resolveExecutableForSpawn(resolveQwenBinary());
-    await execFileAsync(resolved.executable, [...resolved.prependArgs, '--version'], { windowsHide: true });
+    const versionCmd = prepareSpawnCommand(resolved, ['--version']);
+    await execFileAsync(versionCmd.command, versionCmd.args, {
+      windowsHide: true,
+      ...(versionCmd.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+    });
     this.mcpRegistration = await ensureQwenMcpHasImcodesEntry({
       qwenBinary: resolved.executable,
-      execFileImpl: (file, args, options) => execFileAsync(file, [...resolved.prependArgs, ...args], options) as Promise<{ stdout: string; stderr: string }>,
+      execFileImpl: (_file, mcpArgs, options) => {
+        const prepared = prepareSpawnCommand(resolved, mcpArgs);
+        return execFileAsync(prepared.command, prepared.args, {
+          ...options,
+          ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+        }) as Promise<{ stdout: string; stderr: string }>;
+      },
     });
     this.config = config;
     logger.info({ provider: this.id, resolved: resolved.executable }, 'Qwen provider connected');
@@ -1013,25 +1062,27 @@ export class QwenProvider implements TransportProvider {
     const nativeAgentsFenced = this.nativeAgentFence.required(sessionId, state.imcodesSessionName);
     if (nativeAgentsFenced) args.push('--exclude-tools', QWEN_NATIVE_AGENT_TOOLS.join(','));
     const resolved = resolveExecutableForSpawn(resolveQwenBinary());
-    const finalArgs = [...resolved.prependArgs, ...args];
-    const child = spawn(resolved.executable, finalArgs, {
+    const spawnEnv = {
+      ...mergeEnvWithoutAmbientHookCredential(
+        process.env,
+        this.config.env as Record<string, string | undefined> | undefined,
+        state.env,
+        state.mcpEnv,
+      ),
+      QWEN_CODE_SYSTEM_SETTINGS_PATH: settingsPath,
+    };
+    const prepared = prepareSpawnCommand(resolved, args, spawnEnv);
+    const child = spawn(prepared.command, prepared.args, {
       // Own process group and session on POSIX. A reparented descendant keeps
       // its PGID but loses its PPID, so after the agent parent dies this is the
       // only ownership token teardown still has. Without it the eight vitest
       // workers of the incident were unreachable on PPID=1.
       detached: process.platform !== 'win32',
       cwd: state.cwd,
-      env: {
-        ...mergeEnvWithoutAmbientHookCredential(
-          process.env,
-          this.config.env as Record<string, string | undefined> | undefined,
-          state.env,
-          state.mcpEnv,
-        ),
-        QWEN_CODE_SYSTEM_SETTINGS_PATH: settingsPath,
-      },
+      env: spawnEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
       shell: false,
+      ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       windowsHide: true,
     });
     state.child = child;

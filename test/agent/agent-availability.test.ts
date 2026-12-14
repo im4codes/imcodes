@@ -199,7 +199,6 @@ describe('detectInstalledAgents()', () => {
     expect(result['opencode']?.installed).toBe(false);
     expect(result['deepseek-harness']?.installed).toBe(false);
     expect(result['pi']?.installed).toBe(false);
-    expect(result['qwen']?.installed).toBe(false);
 
     // Providers whose real launch path checks ~/.local/bin / candidate dirs must report true:
     expect(result['opencode-sdk']?.installed).toBe(true);
@@ -208,6 +207,7 @@ describe('detectInstalledAgents()', () => {
     expect(result['cursor-headless']?.installed).toBe(true);
     expect(result[AGY_SDK_PROVIDER_ID]?.installed).toBe(true);
     expect(result['kimi-sdk']?.installed).toBe(true);
+    expect(result['qwen']?.installed).toBe(true);
     expect(result['muse-code-sdk']?.installed).toBe(true);
     expect(result['grok-sdk']?.installed).toBe(true);
     expect(result[HERMES_AGENT_PROVIDER_ID]?.installed).toBe(true);
@@ -1462,5 +1462,54 @@ describe('detectInstalledAgents()', () => {
       executable: kimiCmd,
       prependArgs: [],
     });
+  });
+
+  it('detects Windows standalone installs under sparse PATH and prevents Cursor from matching ~/.grok/bin/agent.exe', async () => {
+    const tempRoot = await mkdtemp(path.join(tmpdir(), 'imcodes-win-standalone-probe-'));
+    try {
+      const localAppData = path.join(tempRoot, 'AppData', 'Local');
+      const codebuddyExe = path.join(localAppData, 'codebuddy', 'bin', 'codebuddy.exe');
+      const hermesExe = path.join(localAppData, 'hermes', 'bin', 'hermes.exe');
+      const qwenCmd = path.join(localAppData, 'qwen-code', 'bin', 'qwen.cmd');
+      const qoderExe = path.join(tempRoot, '.qoder', 'bin', 'qodercli', 'qodercli.exe');
+      const copilotExe = path.join(tempRoot, '.local', 'bin', 'copilot.exe');
+      const grokAgentExe = path.join(tempRoot, '.grok', 'bin', 'agent.exe');
+
+      for (const file of [codebuddyExe, hermesExe, qwenCmd, qoderExe, copilotExe, grokAgentExe]) {
+        await mkdir(path.dirname(file), { recursive: true });
+        await writeFile(file, file.endsWith('.cmd') ? '@echo off\r\n' : 'MZfake');
+      }
+
+      const winEnv: NodeJS.ProcessEnv = {
+        PATH: `${path.join(tempRoot, '.grok', 'bin')};C:\\Windows\\System32`,
+        PATHEXT: '.COM;.EXE;.BAT;.CMD',
+        USERPROFILE: tempRoot,
+        HOME: tempRoot,
+        LOCALAPPDATA: localAppData,
+      };
+
+      const detected = await detectInstalledAgents({
+        forceRefresh: true,
+        deps: {
+          platform: 'win32',
+          arch: 'x64',
+          env: winEnv,
+          homeDir: tempRoot,
+          imcodesHomeDir: path.join(tempRoot, '.imcodes'),
+          isProviderConnected: () => false,
+        },
+      });
+
+      expect(detected['codebuddy-cn']?.installed).toBe(true);
+      expect(detected['codebuddy-international']?.installed).toBe(true);
+      expect(detected['hermes-acp']?.installed).toBe(true);
+      expect(detected['qwen']?.installed).toBe(true);
+      expect(detected['qoder-sdk']?.installed).toBe(true);
+      expect(detected['copilot-sdk']?.installed).toBe(true);
+      // `.grok\bin\agent.exe` belongs to Grok CLI, NOT Cursor CLI:
+      expect(detected['cursor-headless']?.installed).toBe(false);
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
   });
 });

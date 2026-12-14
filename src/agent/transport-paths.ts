@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { accessSync, constants as fsConstants, existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, closeSync, constants as fsConstants, existsSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -1348,6 +1348,21 @@ function resolveCursorExplicitWindowsPlan(target: string): CursorWindowsLaunchPl
   return null;
 }
 
+export function isExcludedWindowsCursorAgentPath(
+  candidatePath: string,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const normalized = candidatePath.trim().replace(/\//g, '\\').toLowerCase();
+  if (!normalized) return false;
+  if (/(?:^|\\)\.grok\\bin(?:\\|$)/.test(normalized)) return true;
+  const grokHome = getWindowsEnvValue(env, 'GROK_HOME')?.trim();
+  if (grokHome) {
+    const grokBin = joinSmart(grokHome, 'bin').replace(/\//g, '\\').toLowerCase().replace(/\\+$/, '');
+    if (normalized === grokBin || normalized.startsWith(`${grokBin}\\`)) return true;
+  }
+  return false;
+}
+
 /** Resolve Cursor Agent into a launch plan: `direct` (native binary/Node entrypoint for safe argv prompt delivery)
  *  and optional `promoteStep` (official PowerShell wrapper for fixed `--version` / staged `.new` promotion). */
 export function resolveCursorLaunchPlan(nameOrPath = 'cursor-agent'): CursorWindowsLaunchPlan {
@@ -1370,6 +1385,9 @@ export function resolveCursorLaunchPlan(nameOrPath = 'cursor-agent'): CursorWind
   for (const bin of bins) {
     for (const dir of uniqueNonEmpty(searchDirs)) {
       for (const candidate of listWindowsCandidateFilesInDir(dir, bin, exts)) {
+        if (bin.toLowerCase() === 'agent' && isExcludedWindowsCursorAgentPath(candidate)) {
+          continue;
+        }
         if (/\.(exe|com)$/i.test(candidate)) {
           return { direct: { executable: candidate, prependArgs: [] } };
         }
@@ -1409,6 +1427,9 @@ export function resolveCursorPathForSdk(name = 'cursor-agent'): string {
     for (const bin of bins) {
       for (const dir of uniqueNonEmpty(searchDirs)) {
         for (const candidate of listWindowsCandidateFilesInDir(dir, bin, exts)) {
+          if (bin.toLowerCase() === 'agent' && isExcludedWindowsCursorAgentPath(candidate)) {
+            continue;
+          }
           if (/\.(exe|com)$/i.test(candidate)) return candidate;
           if (/\.(cmd|bat)$/i.test(candidate) && resolveCursorCmdLauncherPlan(candidate)) {
             return candidate;
@@ -1555,18 +1576,66 @@ export function resolveExecutableForSpawn(
   if (/\.(?:js|mjs|cjs)$/i.test(resolved)) {
     return { executable: process.execPath, prependArgs: [resolved] };
   }
-  // .cmd / .bat npm shim: parse out the underlying node script path.
+  // .cmd / .bat wrapper or npm shim: unwrap into direct node/exe args when possible.
   if (/\.(cmd|bat)$/i.test(resolved)) {
-    const scriptPath = parseNpmCmdShim(resolved);
-    if (scriptPath) {
-      return { executable: process.execPath, prependArgs: [scriptPath] };
-    }
-    // Couldn't parse the shim — return as-is. Caller (e.g. codex-sdk) can
-    // still spawn it via shell:true as a fallback.
+    const unwrapped = resolveWindowsCmdWrapper(resolved);
+    if (unwrapped) return unwrapped;
     return { executable: resolved, prependArgs: [] };
   }
   // Fallback: pass through.
   return { executable: resolved, prependArgs: [] };
+}
+
+function escapeWindowsCmdArg(value: string): string {
+  if (/[\r\n\0]/.test(value)) {
+    throw new Error('Control characters are not allowed in Windows batch wrapper arguments');
+  }
+  if (value === '') return '""';
+  // Caret-escape cmd.exe metacharacters and whitespace for safe `cmd.exe /d /s /c` forwarding without shell injection.
+  let out = '';
+  for (const ch of value) {
+    if ('&|<>()^%!" \t'.includes(ch)) {
+      out += `^${ch}`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+export interface PreparedSpawnCommand {
+  command: string;
+  args: string[];
+  windowsVerbatimArguments?: boolean;
+}
+
+/**
+ * Prepare a `ResolvedExecutable` + argv for `child_process.spawn`/`execFile` with `shell: false`.
+ * If Windows resolution still ends in an unwrappable `.cmd`/`.bat` file, routes cleanly through
+ * `ComSpec /d /s /c` with metacharacter escaping instead of letting Node throw `EINVAL`.
+ */
+export function prepareSpawnCommand(
+  resolved: ResolvedExecutable,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): PreparedSpawnCommand {
+  const combinedArgs = [...resolved.prependArgs, ...args];
+  if (platform !== 'win32' || !/\.(cmd|bat)$/i.test(resolved.executable)) {
+    return { command: resolved.executable, args: combinedArgs };
+  }
+  if (/[\r\n\0"]/.test(resolved.executable)) {
+    throw new Error('Invalid control characters or quotes in Windows batch wrapper path');
+  }
+  const comspec = getWindowsEnvValue(env, 'ComSpec') || getWindowsEnvValue(env, 'COMSPEC') || 'C:\\Windows\\System32\\cmd.exe';
+  const quotedExe = `"${resolved.executable.replace(/%/g, '^%')}"`;
+  const escapedArgs = combinedArgs.map((arg) => escapeWindowsCmdArg(arg));
+  const innerLine = escapedArgs.length > 0 ? `${quotedExe} ${escapedArgs.join(' ')}` : quotedExe;
+  return {
+    command: comspec,
+    args: ['/d', '/s', '/c', `"${innerLine}"`],
+    windowsVerbatimArguments: true,
+  };
 }
 
 export function terminateChildProcess(child: ChildProcess, escalationMs = 1_500): void {
@@ -1588,8 +1657,31 @@ export function terminateChildProcess(child: ChildProcess, escalationMs = 1_500)
   timer.unref?.();
 }
 
-/** Parse an npm-generated `.cmd` shim and return the absolute path of the
- *  node script it invokes. Returns null if the shim format isn't recognized. */
+function hasDosPeMagicSync(filePath: string): boolean {
+  try {
+    const fd = openSync(filePath, 'r');
+    try {
+      const buf = Buffer.alloc(2);
+      const bytesRead = readSync(fd, buf, 0, 2, 0);
+      return bytesRead === 2 && buf[0] === 0x4d && buf[1] === 0x5a;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+function isRelativeBatchPathEscapingBase(baseDir: string, rawToken: string, resolvedPath: string): boolean {
+  if (isAbsoluteSmart(rawToken) || /^[a-z]:/i.test(rawToken)) return false;
+  const cleaned = rawToken.replace(/^%(?:~dp0|dp0%)[\\/]?/i, '');
+  if (!cleaned.includes('..')) return false;
+  const rel = path.win32.relative(baseDir.replace(/\//g, '\\'), resolvedPath.replace(/\//g, '\\'));
+  return rel.startsWith('..') || path.win32.isAbsolute(rel);
+}
+
+/** Parse an npm-generated `.cmd` shim (both `.js`/`.mjs`/`.cjs` and extensionless Node bin targets)
+ *  and return the absolute path of the node script it invokes. */
 export function parseNpmCmdShim(cmdPath: string): string | null {
   let content: string;
   try {
@@ -1597,13 +1689,141 @@ export function parseNpmCmdShim(cmdPath: string): string | null {
   } catch {
     return null;
   }
-  // npm shims contain a line like:
-  //   "%_prog%"  "%dp0%\node_modules\@openai\codex\bin\codex.js" %*
-  // We extract the "...js" path. The %dp0% expands to the directory of the .cmd.
-  const dp0 = path.dirname(cmdPath);
-  const match = content.match(/"%dp0%[\\/]([^"]+\.(?:js|mjs|cjs))"/i);
-  if (!match) return null;
-  // Convert any windows-style separators in the captured path to native, then join.
-  const inner = match[1].split(/[\\/]/).join(path.sep);
-  return path.normalize(path.join(dp0, inner));
+  const dp0 = dirnameSmart(cmdPath);
+  // 1. Standard JS/MJS/CJS target (`"%dp0%\...\cli.js"` or `"%~dp0\...\cli.js"`).
+  const jsMatch = content.match(/"%(?:~dp0|dp0%)[\\/]([^"\r\n]+\.(?:js|mjs|cjs))"/i);
+  if (jsMatch) {
+    const rawInner = jsMatch[1]!;
+    const inner = rawInner.split(/[\\/]/).join(path.sep);
+    const resolved = normalizeBatchPath(joinSmart(dp0, inner));
+    return isRelativeBatchPathEscapingBase(dp0, rawInner, resolved) ? null : resolved;
+  }
+  // 2. Extensionless npm bin target invoked via `"%_prog%"` or `node` (e.g. `@tencent-ai/codebuddy-code\bin\codebuddy`).
+  const binMatch = content.match(/(?:"%_prog%"|"(?:[^"\r\n]*?[\\/])?node(?:\.exe)?"|\bnode(?:\.exe)?)\s+"%(?:~dp0|dp0%)[\\/]([^"\r\n]+)"/i);
+  if (!binMatch?.[1]) return null;
+  const rawInner = binMatch[1].trim();
+  if (!rawInner || /[%&|<>^\r\n\0]/.test(rawInner)) return null;
+  if (/\.(?:exe|com|cmd|bat|ps1|vbs|dll)$/i.test(rawInner)) return null;
+  const resolved = normalizeBatchPath(joinSmart(dp0, rawInner.split(/[\\/]/).join(path.sep)));
+  if (isRelativeBatchPathEscapingBase(dp0, rawInner, resolved)) return null;
+  if (!isRegularFileSync(resolved) || hasDosPeMagicSync(resolved)) return null;
+  return resolved;
+}
+
+const MAX_CMD_WRAPPER_HOPS = 3;
+
+/**
+ * Unwrap Windows `.cmd`/`.bat` launchers into a direct `(executable, prependArgs)` target:
+ * - standard npm `.cmd` shims (including extensionless Node bin scripts)
+ * - nested `call "<target.cmd>" %*` chains (max 3 hops, cycle/traversal guarded)
+ * - standalone private-Node wrappers (e.g. Qwen `"%ROOT%\node\node.exe" "%ROOT%\lib\cli-entry.js" %*`)
+ * - direct `.exe` invocations inside `.cmd`
+ */
+export function resolveWindowsCmdWrapper(
+  cmdPath: string,
+  depth = 0,
+  visited: Set<string> = new Set(),
+): ResolvedExecutable | null {
+  if (depth > MAX_CMD_WRAPPER_HOPS) return null;
+  const visitKey = cmdPath.trim().replace(/\//g, '\\').toLowerCase();
+  if (!visitKey || visited.has(visitKey)) return null;
+  visited.add(visitKey);
+
+  const npmScript = parseNpmCmdShim(cmdPath);
+  if (npmScript) {
+    return { executable: process.execPath, prependArgs: [npmScript] };
+  }
+
+  let content: string;
+  try {
+    content = readFileSync(cmdPath, 'utf8');
+  } catch {
+    return null;
+  }
+
+  const dp0 = dirnameSmart(cmdPath);
+  const vars: Record<string, string> = {};
+  const lines = content.split(/\r?\n/);
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || /^(@?rem\b|::)/i.test(trimmed)) continue;
+
+    const stripSlashMatch = trimmed.match(/^if\s+"%([A-Za-z_][A-Za-z0-9_]*):~-1%"\s*==\s*"\\"\s+set\s+"?\1=[^"]*"?/i);
+    if (stripSlashMatch) {
+      const key = stripSlashMatch[1]!.toUpperCase();
+      if (vars[key]?.endsWith('\\') || vars[key]?.endsWith('/')) {
+        vars[key] = vars[key]!.slice(0, -1);
+      }
+      continue;
+    }
+
+    const setMatch = trimmed.match(/^set\s+(?:"([A-Za-z_][A-Za-z0-9_]*)=([^"]*)"|([A-Za-z_][A-Za-z0-9_]*)=([^\r\n]+?))$/i);
+    if (setMatch) {
+      const key = (setMatch[1] ?? setMatch[3] ?? '').toUpperCase();
+      const rawVal = (setMatch[2] ?? setMatch[4] ?? '').trim();
+      if (key && rawVal) {
+        vars[key] = normalizeBatchPath(expandBatchString(rawVal, dp0, vars));
+      }
+      continue;
+    }
+
+    if (/^(@?echo|setlocal|endlocal|goto|exit|if\s+errorlevel)\b/i.test(trimmed)) continue;
+
+    const rawTokens = splitCmdTokens(trimmed);
+    if (rawTokens.length === 0) continue;
+    const expandedTokens = rawTokens.map((t) => expandBatchString(t, dp0, vars));
+    if (!expandedTokens.some(isBatchForwardArgsToken)) continue;
+
+    const cmdTokens = expandedTokens.filter((t) => !isBatchForwardArgsToken(t));
+    if (cmdTokens.some((tok) => /%[A-Za-z_][A-Za-z0-9_]*%|[&|<>^\r\n\0]/.test(tok))) continue;
+    const headRaw = cmdTokens[0] ?? '';
+    const headBase = baseNameSmart(headRaw).toLowerCase();
+
+    if (/^call$/i.test(headBase) && cmdTokens[1] && /\.(?:cmd|bat)$/i.test(cmdTokens[1])) {
+      const nestedCmd = normalizeBatchPath(cmdTokens[1]);
+      if (isRelativeBatchPathEscapingBase(dp0, rawTokens[1] ?? cmdTokens[1], nestedCmd)) {
+        return null;
+      }
+      if (isRegularFileSync(nestedCmd)) {
+        const nested = resolveWindowsCmdWrapper(nestedCmd, depth + 1, visited);
+        if (nested) {
+          return {
+            executable: nested.executable,
+            prependArgs: [...nested.prependArgs, ...cmdTokens.slice(2)],
+          };
+        }
+      }
+      continue;
+    }
+
+    if (headBase === 'node.exe' || headBase === 'node') {
+      const scriptIdx = cmdTokens.findIndex((tok, idx) => idx >= 1 && !tok.startsWith('-'));
+      if (scriptIdx >= 1) {
+        const rawScript = cmdTokens[scriptIdx]!;
+        if (!/\.(?:exe|com|cmd|bat|ps1|vbs|dll)$/i.test(rawScript)) {
+          const scriptPath = normalizeBatchPath(rawScript);
+          if (isRegularFileSync(scriptPath) && !hasDosPeMagicSync(scriptPath)) {
+            const hasExplicitDir = headRaw.includes('/') || headRaw.includes('\\');
+            const explicitNode = normalizeBatchPath(headRaw);
+            if (!hasExplicitDir || isRegularFileSync(explicitNode)) {
+              const nodeExe = hasExplicitDir ? explicitNode : process.execPath;
+              const fixedArgs = cmdTokens.slice(1, scriptIdx);
+              return { executable: nodeExe, prependArgs: [...fixedArgs, scriptPath] };
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    if (/\.exe$/i.test(headRaw) && headBase !== 'cmd.exe' && headBase !== 'powershell.exe') {
+      const exePath = normalizeBatchPath(headRaw);
+      if (isRegularFileSync(exePath)) {
+        return { executable: exePath, prependArgs: cmdTokens.slice(1) };
+      }
+    }
+  }
+
+  return null;
 }

@@ -84,7 +84,7 @@ import { IMCODES_MEMORY_MCP_SERVER_NAME } from '../../../shared/memory-mcp-serve
 import { composeMessageSideProviderPrompt, getProviderSystemTextParts } from '../provider-context-routing.js';
 import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
-import { normalizeTransportCwd, resolveExecutableForSpawn } from '../transport-paths.js';
+import { normalizeTransportCwd, prepareSpawnCommand, resolveExecutableForSpawn } from '../transport-paths.js';
 import { killProcessTree } from '../../util/kill-process-tree.js';
 import {
   buildPiRpcArgs,
@@ -936,20 +936,27 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
     } else if (state.memoryMcp) {
       childEnv[PI_MCP_CONFIG_ENV] = JSON.stringify(state.memoryMcp);
     }
-    const child = withSessionPrivacy(privacyKey, isPrivate, () => spawn(
-      executable.executable,
-      [...executable.prependArgs, ...buildPiRpcArgs({
+    const prepared = prepareSpawnCommand(
+      executable,
+      buildPiRpcArgs({
         sessionId: state.piSessionId,
         sessionName: state.sessionName,
         requestedModel: state.requestedModel,
         effort: state.effort,
         llm: state.llmConfig,
         incognito: state.incognito,
-      })],
+      }),
+      childEnv,
+    );
+    const child = withSessionPrivacy(privacyKey, isPrivate, () => spawn(
+      prepared.command,
+      prepared.args,
       {
         cwd: state.cwd,
         env: childEnv,
         stdio: ['pipe', 'pipe', 'pipe'],
+        shell: false,
+        ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
         windowsHide: true,
         // Own process group and session on POSIX. A reparented descendant keeps
         // its PGID but loses its PPID, so after the agent parent dies this is the

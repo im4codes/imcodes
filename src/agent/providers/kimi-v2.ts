@@ -92,6 +92,7 @@ import { sessionSystemContractKey, shouldInjectSessionSystemContract } from '../
 import {
   canonicalizeTransportCwd,
   normalizeTransportCwd,
+  prepareSpawnCommand,
   resolveExecutableForSpawn,
   resolveKimiPathForSdk,
   type ResolvedExecutable,
@@ -1258,11 +1259,14 @@ export class KimiV2Provider implements TransportProvider {
         entry.stderrTail = [];
         entry.caps = defaultConnectionCapabilities();
 
-        const child = spawn(bin.executable, [...bin.prependArgs, 'acp'], {
+        const prepared = prepareSpawnCommand(bin, ['acp'], spawnEnv);
+        const child = spawn(prepared.command, prepared.args, {
           cwd,
           env: spawnEnv,
           stdio: ['pipe', 'pipe', 'pipe'],
           detached: process.platform !== 'win32',
+          shell: false,
+          ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
           windowsHide: true,
         });
         spawnedChild = child;

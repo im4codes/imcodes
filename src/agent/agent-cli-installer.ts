@@ -28,6 +28,7 @@ import {
   installAgyCli,
   installClaudeCli,
   installCodexCli,
+  installCopilotCli,
   isAgentCliOptedOut,
   resolveAgyManifestPlatform,
   resolveClaudePlatformPackage,
@@ -43,18 +44,23 @@ import {
 import { killProcessTree } from '../util/kill-process-tree.js';
 import { DSH_SUPPORTED_PACKAGE } from './providers/deepseek-harness/runtime.js';
 import { PI_SUPPORTED_PACKAGE } from './providers/pi/runtime.js';
-import { getNpmUserPrefixDir, omitWindowsEnvKeys } from './transport-paths.js';
+import { resolveCopilotRuntimePlatform } from './copilot-runtime-config.js';
+import { getNpmUserPrefixDir, omitWindowsEnvKeys, resolveNodePackageRoot } from './transport-paths.js';
 
 const DEFAULT_COMMAND_TIMEOUT_MS = 5 * 60_000;
+const HERMES_COMMAND_TIMEOUT_MS = 15 * 60_000;
 const DEFAULT_SCRIPT_DOWNLOAD_TIMEOUT_MS = 30_000;
 const MAX_INSTALL_SCRIPT_BYTES = 2 * 1024 * 1024;
 const MAX_ERROR_LENGTH = 240;
 
-const KIMI_NPM_PACKAGE = '@moonshot-ai/kimi-code';
-const CODEBUDDY_NPM_PACKAGE = '@tencent-ai/codebuddy-code';
-const QWEN_NPM_PACKAGE = '@qwen-code/qwen-code';
-
 const KIMI_UNIX_INSTALL_URL = 'https://code.kimi.com/kimi-code/install.sh';
+const KIMI_WIN_INSTALL_URL = 'https://code.kimi.com/kimi-code/install.ps1';
+const CODEBUDDY_UNIX_INSTALL_URL = 'https://copilot.tencent.com/cli/install.sh';
+const CODEBUDDY_WIN_INSTALL_URL = 'https://copilot.tencent.com/cli/install.ps1';
+const QWEN_UNIX_INSTALL_URL = 'https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.sh';
+const QWEN_WIN_INSTALL_URL = 'https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.ps1';
+const QODER_UNIX_INSTALL_URL = 'https://qoder-ide.oss-accelerate.aliyuncs.com/qodercli/install.sh';
+const QODER_WIN_INSTALL_URL = 'https://qoder-ide.oss-accelerate.aliyuncs.com/qodercli/install.ps1';
 const MUSE_UNIX_INSTALL_URL = 'https://muse.meta.com/install.sh';
 const CURSOR_UNIX_INSTALL_URL = 'https://cursor.com/install';
 const CURSOR_WIN_INSTALL_URL = 'https://cursor.com/install?win32=true';
@@ -64,9 +70,16 @@ const GROK_UNIX_INSTALL_URL = 'https://grok.com/product/build/install.sh';
 const GROK_WIN_INSTALL_URL = 'https://x.ai/cli/unified/install.ps1';
 
 export type InstallPlanKind =
-  | { kind: 'builtin'; tool: 'agy' | 'codex' | 'claude' | 'opencode' }
+  | { kind: 'builtin'; tool: 'agy' | 'codex' | 'claude' | 'opencode' | 'copilot' }
   | { kind: 'npm'; packageName: string; extraArgs?: readonly string[]; unixFallbackScriptUrl?: string }
-  | { kind: 'script'; unixUrl?: string; unixArgs?: readonly string[]; winUrl?: string }
+  | {
+      kind: 'script';
+      unixUrl?: string;
+      unixArgs?: readonly string[];
+      winUrl?: string;
+      winArgs?: readonly string[];
+      timeoutMs?: number;
+    }
   | { kind: 'unsupported' };
 
 export interface CommandRunResult {
@@ -88,6 +101,9 @@ export interface AgentCliInstallerDeps {
   installCodexCli: (opts: InstallSingleCliOptions) => Promise<InstallCliResult>;
   installClaudeCli: (opts: InstallSingleCliOptions) => Promise<InstallCliResult>;
   installOpenCodeCli: (opts: InstallOpenCodeOptions) => Promise<InstallCliResult>;
+  installCopilotCli: (opts: InstallSingleCliOptions) => Promise<InstallCliResult>;
+  resolvePackageRoot: (packageName: string) => string | null;
+  hasExplicitTimeout?: boolean;
   runCommand: (
     command: string,
     args: readonly string[],
@@ -125,16 +141,18 @@ export interface AgentInstallTargetOptions {
   arch?: string;
   isMusl?: boolean;
   env?: NodeJS.ProcessEnv;
+  resolvePackageRoot?: (packageName: string) => string | null;
 }
 
 function normalizeInstallTargetOptions(
   platformOrOpts: NodeJS.Platform | AgentInstallTargetOptions = {},
-): Required<Pick<AgentInstallTargetOptions, 'platform' | 'arch' | 'env'>> & { isMusl?: boolean } {
+): Required<Pick<AgentInstallTargetOptions, 'platform' | 'arch' | 'env' | 'resolvePackageRoot'>> & { isMusl?: boolean } {
   if (typeof platformOrOpts === 'string') {
     return {
       platform: platformOrOpts,
       arch: process.arch,
       env: process.env,
+      resolvePackageRoot: resolveNodePackageRoot,
     };
   }
   return {
@@ -142,6 +160,7 @@ function normalizeInstallTargetOptions(
     arch: platformOrOpts.arch ?? process.arch,
     ...(platformOrOpts.isMusl !== undefined ? { isMusl: platformOrOpts.isMusl } : {}),
     env: platformOrOpts.env ?? process.env,
+    resolvePackageRoot: platformOrOpts.resolvePackageRoot ?? resolveNodePackageRoot,
   };
 }
 
@@ -149,7 +168,7 @@ export function resolveAgentInstallPlan(
   agentId: SessionAgentType,
   platformOrOpts: NodeJS.Platform | AgentInstallTargetOptions = process.platform,
 ): InstallPlanKind {
-  const { platform, arch, isMusl, env } = normalizeInstallTargetOptions(platformOrOpts);
+  const { platform, arch, isMusl, env, resolvePackageRoot } = normalizeInstallTargetOptions(platformOrOpts);
   if (platform !== 'darwin' && platform !== 'linux' && platform !== 'win32') {
     return { kind: 'unsupported' };
   }
@@ -184,19 +203,28 @@ export function resolveAgentInstallPlan(
       return { kind: 'builtin', tool: 'opencode' };
     case 'kimi-sdk':
       return {
-        kind: 'npm',
-        packageName: KIMI_NPM_PACKAGE,
-        unixFallbackScriptUrl: KIMI_UNIX_INSTALL_URL,
+        kind: 'script',
+        unixUrl: KIMI_UNIX_INSTALL_URL,
+        winUrl: KIMI_WIN_INSTALL_URL,
       };
     case CODEBUDDY_PROVIDER_IDS.CHINA:
     case CODEBUDDY_PROVIDER_IDS.INTERNATIONAL:
-      return { kind: 'npm', packageName: CODEBUDDY_NPM_PACKAGE };
+      return {
+        kind: 'script',
+        unixUrl: CODEBUDDY_UNIX_INSTALL_URL,
+        winUrl: CODEBUDDY_WIN_INSTALL_URL,
+      };
     case 'pi':
       return { kind: 'npm', packageName: PI_SUPPORTED_PACKAGE, extraArgs: ['--ignore-scripts'] };
     case 'deepseek-harness':
       return { kind: 'npm', packageName: DSH_SUPPORTED_PACKAGE };
     case 'qwen':
-      return { kind: 'npm', packageName: QWEN_NPM_PACKAGE };
+      return {
+        kind: 'script',
+        unixUrl: QWEN_UNIX_INSTALL_URL,
+        unixArgs: ['--method', 'standalone', '--no-modify-path'],
+        winUrl: QWEN_WIN_INSTALL_URL,
+      };
     case 'muse-code-sdk':
       return platform === 'darwin' || platform === 'linux'
         ? { kind: 'script', unixUrl: MUSE_UNIX_INSTALL_URL }
@@ -213,6 +241,8 @@ export function resolveAgentInstallPlan(
         unixUrl: HERMES_UNIX_INSTALL_URL,
         unixArgs: ['--non-interactive', '--skip-setup'],
         winUrl: HERMES_WIN_INSTALL_URL,
+        winArgs: ['-NonInteractive', '-SkipSetup', '-NoGatewayService'],
+        timeoutMs: HERMES_COMMAND_TIMEOUT_MS,
       };
     case 'grok-sdk':
       return {
@@ -221,9 +251,24 @@ export function resolveAgentInstallPlan(
         unixArgs: ['--no-modify-path'],
         winUrl: GROK_WIN_INSTALL_URL,
       };
-    case 'openclaw':
     case 'qoder-sdk':
+      if (!resolvePackageRoot('@qoder-ai/qoder-agent-sdk')) {
+        return { kind: 'unsupported' };
+      }
+      return {
+        kind: 'script',
+        unixUrl: QODER_UNIX_INSTALL_URL,
+        winUrl: QODER_WIN_INSTALL_URL,
+      };
     case 'copilot-sdk':
+      if (
+        !resolvePackageRoot('@microsoft/copilot-sdk')
+        || !resolveCopilotRuntimePlatform(platform, arch, Boolean(isMusl))
+      ) {
+        return { kind: 'unsupported' };
+      }
+      return { kind: 'builtin', tool: 'copilot' };
+    case 'openclaw':
     case 'shell':
     case 'script':
       return { kind: 'unsupported' };
@@ -344,10 +389,13 @@ function buildDefaultDeps(overrides?: Partial<AgentCliInstallerDeps>): AgentCliI
     homeDir: overrides?.homeDir ?? homedir(),
     fetchImpl: overrides?.fetchImpl ?? fetch,
     commandTimeoutMs: overrides?.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
+    hasExplicitTimeout: overrides?.hasExplicitTimeout ?? (overrides?.commandTimeoutMs !== undefined),
     installAgyCli: overrides?.installAgyCli ?? installAgyCli,
     installCodexCli: overrides?.installCodexCli ?? installCodexCli,
     installClaudeCli: overrides?.installClaudeCli ?? installClaudeCli,
     installOpenCodeCli: overrides?.installOpenCodeCli ?? installOpenCodeCli,
+    installCopilotCli: overrides?.installCopilotCli ?? installCopilotCli,
+    resolvePackageRoot: overrides?.resolvePackageRoot ?? resolveNodePackageRoot,
     runCommand: overrides?.runCommand ?? defaultRunCommand,
     isPathWritable: overrides?.isPathWritable ?? defaultIsPathWritable,
     verifyInstalled: overrides?.verifyInstalled ?? (async () => ({ installed: true })),
@@ -391,6 +439,7 @@ async function runDownloadedInstallScript(
   scriptUrl: string,
   platform: NodeJS.Platform,
   scriptArgs: readonly string[],
+  timeoutMs: number,
   deps: AgentCliInstallerDeps,
   emit: (stage: AgentInstallStage, opts?: { percent?: number; detail?: string }) => void,
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
@@ -428,11 +477,11 @@ async function runDownloadedInstallScript(
     emit(AGENT_INSTALL_STAGE.INSTALLING);
     const cmd = isWin ? 'powershell.exe' : 'bash';
     const args = isWin
-      ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptFile]
+      ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptFile, ...scriptArgs]
       : [scriptFile, ...scriptArgs];
     const runRes = await deps.runCommand(cmd, args, {
       env: deps.env,
-      timeoutMs: deps.commandTimeoutMs,
+      timeoutMs,
       cwd: deps.homeDir || stageRoot,
     });
     if (runRes.code !== 0 || runRes.timedOut) {
@@ -445,6 +494,15 @@ async function runDownloadedInstallScript(
     if (proxy) await proxy.close().catch(() => {});
     if (stageRoot) await rm(stageRoot, { recursive: true, force: true }).catch(() => {});
   }
+}
+
+function formatNpmMissingReason(packageName: string): string {
+  return `Node.js/npm is required to install ${packageName}; install Node.js (with npm) and retry.`;
+}
+
+function isNpmMissingOutput(res: CommandRunResult): boolean {
+  const combined = `${res.stderr}\n${res.stdout}`;
+  return /is not recognized as an internal or external command|command not found|npm(?:\.cmd)?['"]?\s*:\s*not found|ENOENT/i.test(combined);
 }
 
 async function runNpmPackageInstall(
@@ -499,6 +557,9 @@ async function runNpmPackageInstall(
     if (first.code === 0 && !first.timedOut) {
       return { ok: true };
     }
+    if (isNpmMissingOutput(first)) {
+      return { ok: false, reason: formatNpmMissingReason(plan.packageName) };
+    }
     const combined = `${first.stderr}\n${first.stdout}`;
     if (
       userPrefix
@@ -517,13 +578,26 @@ async function runNpmPackageInstall(
       if (retry.code === 0 && !retry.timedOut) {
         return { ok: true };
       }
+      if (isNpmMissingOutput(retry)) {
+        return { ok: false, reason: formatNpmMissingReason(plan.packageName) };
+      }
       return { ok: false, reason: formatCommandFailure(retry, `npm install ${plan.packageName} failed`) };
     }
     return { ok: false, reason: formatCommandFailure(first, `npm install ${plan.packageName} failed`) };
   } catch (err) {
     const errCode = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (errCode === 'ENOENT' && deps.platform !== 'win32' && plan.unixFallbackScriptUrl) {
-      return await runDownloadedInstallScript(plan.unixFallbackScriptUrl, deps.platform, [], deps, emit);
+    if (errCode === 'ENOENT') {
+      if (deps.platform !== 'win32' && plan.unixFallbackScriptUrl) {
+        return await runDownloadedInstallScript(
+          plan.unixFallbackScriptUrl,
+          deps.platform,
+          [],
+          deps.commandTimeoutMs,
+          deps,
+          emit,
+        );
+      }
+      return { ok: false, reason: formatNpmMissingReason(plan.packageName) };
     }
     return { ok: false, reason: sanitizeInstallError(err) };
   }
@@ -558,6 +632,7 @@ async function executeAgentInstall(
       arch: deps.arch,
       ...(deps.isMusl !== undefined ? { isMusl: deps.isMusl } : {}),
       env: deps.env,
+      resolvePackageRoot: deps.resolvePackageRoot,
     });
     if (plan.kind === 'unsupported') {
       return fail(`One-click install is not supported for ${agentId}`);
@@ -586,6 +661,8 @@ async function executeAgentInstall(
         result = await deps.installCodexCli(commonOpts);
       } else if (plan.tool === 'claude') {
         result = await deps.installClaudeCli(commonOpts);
+      } else if (plan.tool === 'copilot') {
+        result = await deps.installCopilotCli(commonOpts);
       } else {
         result = await deps.installOpenCodeCli(commonOpts);
       }
@@ -602,10 +679,15 @@ async function executeAgentInstall(
       if (!scriptUrl) {
         return fail(`One-click install is not supported for ${agentId} on ${deps.platform}`);
       }
+      const scriptArgs = deps.platform === 'win32' ? (plan.winArgs ?? []) : (plan.unixArgs ?? []);
+      const scriptTimeoutMs = deps.hasExplicitTimeout
+        ? deps.commandTimeoutMs
+        : (plan.timeoutMs ?? deps.commandTimeoutMs);
       const scriptOutcome = await runDownloadedInstallScript(
         scriptUrl,
         deps.platform,
-        deps.platform === 'win32' ? [] : (plan.unixArgs ?? []),
+        scriptArgs,
+        scriptTimeoutMs,
         deps,
         emitStage,
       );

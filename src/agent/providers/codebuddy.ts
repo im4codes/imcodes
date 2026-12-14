@@ -18,7 +18,7 @@ import {
   type CodeBuddyProviderId,
   type CodeBuddyRegion,
 } from '../../../shared/codebuddy.js';
-import { getNpmUserBinDir, getWindowsEnvValue } from '../transport-paths.js';
+import { getNpmUserBinDir, getWindowsEnvValue, joinSmart } from '../transport-paths.js';
 import { getAcpPosixSearchDirs, KimiSdkProvider, type AcpCliProviderProfile } from './kimi-sdk.js';
 
 const CODEBUDDY_CLI_NAME = 'codebuddy';
@@ -167,15 +167,15 @@ function getWorkBuddyWindowsInstallRoots(env: NodeJS.ProcessEnv): string[] {
   const localAppData = getWindowsEnvValue(env, 'LOCALAPPDATA')?.trim();
   if (!localAppData) return [];
   return [
-    path.win32.join(localAppData, 'Programs', 'WorkBuddy'),
-    path.win32.join(localAppData, 'WorkBuddy'),
+    joinSmart(localAppData, 'Programs', 'WorkBuddy'),
+    joinSmart(localAppData, 'WorkBuddy'),
   ];
 }
 
 function getWorkBuddyWindowsBinCandidatesForBase(baseDir: string): string[] {
   return [
-    path.win32.join(baseDir, 'resources', 'app.asar.unpacked', 'cli', 'bin', 'codebuddy.exe'),
-    path.win32.join(baseDir, 'resources', 'app.asar.unpacked', 'cli', 'bin', 'codebuddy'),
+    joinSmart(baseDir, 'resources', 'app.asar.unpacked', 'cli', 'bin', 'codebuddy.exe'),
+    joinSmart(baseDir, 'resources', 'app.asar.unpacked', 'cli', 'bin', 'codebuddy'),
   ];
 }
 
@@ -187,7 +187,7 @@ function buildWindowsWorkBuddyCandidatesWithVersions(
     .sort(compareWorkBuddyVersionsDesc);
   const out: string[] = [];
   for (const ver of sortedVersions) {
-    out.push(...getWorkBuddyWindowsBinCandidatesForBase(path.win32.join(root, 'versions', ver)));
+    out.push(...getWorkBuddyWindowsBinCandidatesForBase(joinSmart(root, 'versions', ver)));
   }
   out.push(...getWorkBuddyWindowsBinCandidatesForBase(root));
   return out;
@@ -204,7 +204,7 @@ export function getWorkBuddyCliCandidates(
   if (platform === 'win32') {
     const candidates: string[] = [];
     for (const root of getWorkBuddyWindowsInstallRoots(env)) {
-      const versionsDir = path.win32.join(root, 'versions');
+      const versionsDir = joinSmart(root, 'versions');
       candidates.push(...buildWindowsWorkBuddyCandidatesWithVersions(root, listSubdirs(versionsDir)));
     }
     return candidates;
@@ -223,7 +223,7 @@ export async function getWorkBuddyCliCandidatesAsync(
   if (platform === 'win32') {
     const candidates: string[] = [];
     for (const root of getWorkBuddyWindowsInstallRoots(env)) {
-      const versionsDir = path.win32.join(root, 'versions');
+      const versionsDir = joinSmart(root, 'versions');
       const versionDirNames = listSubdirs ? await listSubdirs(versionsDir) : [];
       candidates.push(...buildWindowsWorkBuddyCandidatesWithVersions(root, versionDirNames));
     }
@@ -384,8 +384,8 @@ function getWindowsGlobalCliDirs(env: NodeJS.ProcessEnv): string[] {
   const appData = getWindowsEnvValue(env, 'APPDATA')?.trim();
   const userProfile = getWindowsEnvValue(env, 'USERPROFILE')?.trim();
   return uniqueNonEmptyPaths([
-    appData ? path.win32.join(appData, 'npm') : undefined,
-    userProfile ? path.win32.join(userProfile, 'AppData', 'Roaming', 'npm') : undefined,
+    appData ? joinSmart(appData, 'npm') : undefined,
+    userProfile ? joinSmart(userProfile, 'AppData', 'Roaming', 'npm') : undefined,
   ], 'win32');
 }
 
@@ -416,10 +416,15 @@ function getStandaloneSearchCandidates(
 ): string[] {
   const trimmedHome = homeDir?.trim();
   if (platform === 'win32') {
-    // Preserve baseline `~/.local/bin/codebuddy.exe` lookup regardless of PATHEXT;
-    // apply PATHEXT (filtered to launchable Windows extensions) only to PATH and npm dirs.
+    // Preserve baseline `~/.local/bin/codebuddy.exe` and official native `%LOCALAPPDATA%\codebuddy\bin\codebuddy.exe`
+    // lookup regardless of PATHEXT; apply PATHEXT only to PATH and npm dirs.
+    const localAppData = getWindowsEnvValue(env, 'LOCALAPPDATA')?.trim()
+      || (trimmedHome ? joinSmart(trimmedHome, 'AppData', 'Local') : undefined);
+    const fixedLocalExe = localAppData
+      ? joinSmart(localAppData, 'codebuddy', 'bin', `${CODEBUDDY_CLI_NAME}.exe`)
+      : undefined;
     const fixedUserExe = trimmedHome
-      ? path.win32.join(trimmedHome, '.local', 'bin', `${CODEBUDDY_CLI_NAME}.exe`)
+      ? joinSmart(trimmedHome, '.local', 'bin', `${CODEBUDDY_CLI_NAME}.exe`)
       : undefined;
     const winUserNpmDir = trimmedHome ? getNpmUserBinDir('win32', trimmedHome) ?? undefined : undefined;
     const pathEntries = (getWindowsEnvValue(env, 'PATH') ?? '').split(';');
@@ -430,8 +435,9 @@ function getStandaloneSearchCandidates(
     ], 'win32');
     const fileNames = getWindowsLaunchableCodeBuddyNames(env);
     return uniqueNonEmptyPaths([
+      fixedLocalExe,
       fixedUserExe,
-      ...dirs.flatMap((dir) => fileNames.map((fileName) => path.win32.join(dir, fileName))),
+      ...dirs.flatMap((dir) => fileNames.map((fileName) => joinSmart(dir, fileName))),
     ], 'win32');
   }
   const fixedUserCli = trimmedHome
@@ -539,12 +545,13 @@ export async function resolveStandaloneCodeBuddyCliAsync(deps: {
   platform: NodeJS.Platform;
   env: NodeJS.ProcessEnv;
   homeDir: string;
-  isExecutableFile: (filePath: string) => Promise<boolean>;
+  isExecutableFile?: (filePath: string) => Promise<boolean>;
   fileExists: (filePath: string) => Promise<boolean>;
   resolveRealPath?: (filePath: string) => Promise<string | undefined>;
   listSubdirs?: (dirPath: string) => Promise<string[]>;
   workbuddyCandidates?: readonly string[];
 }): Promise<StandaloneCodeBuddyResolutionResult> {
+  const isExecutableFile = deps.isExecutableFile ?? deps.fileExists;
   const bundledCandidates = deps.workbuddyCandidates
     ?? await getWorkBuddyCliCandidatesAsync(deps.platform, deps.env, deps.listSubdirs);
   const excludedSet = await buildExcludedWorkBuddySetAsync(bundledCandidates, deps.platform, deps.resolveRealPath);
@@ -554,7 +561,7 @@ export async function resolveStandaloneCodeBuddyCliAsync(deps: {
 
   for (const candidate of getStandaloneSearchCandidates(deps.platform, deps.env, deps.homeDir)) {
     if (!isLaunchableCodeBuddyPathOnPlatform(candidate, deps.platform)) continue;
-    if (!(await deps.isExecutableFile(candidate))) continue;
+    if (!(await isExecutableFile(candidate))) continue;
     const resolved = deps.resolveRealPath ? await deps.resolveRealPath(candidate) : undefined;
     const isWorkBuddy = matchesWorkBuddyIdentity(candidate, resolved, deps.platform, excludedSet);
     let isLiteWbOnly = false;

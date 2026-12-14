@@ -1,9 +1,11 @@
 import { accessSync, constants as fsConstants, existsSync, statSync } from 'node:fs';
 import { access, stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import type { CopilotClientOptions, Model } from '@microsoft/copilot-sdk';
 import { normalizeSupportedEffortLevels, type TransportEffortLevel } from '../../shared/effort-levels.js';
 import logger from '../util/logger.js';
+import { joinSmart } from './transport-paths.js';
 
 export const COPILOT_CLI_PATH_ENV = 'COPILOT_CLI_PATH';
 
@@ -76,6 +78,51 @@ export function resolveCopilotExplicitBinaryPathSync(options: {
     { source: picked.source, candidate: picked.candidate },
     'Ignoring Copilot CLI override (not an existing executable absolute file path) — falling back to bundled runtime',
   );
+  return undefined;
+}
+
+/** Return default standalone install paths (`~/.local/bin/copilot(.exe)`) installed without npm. */
+export function getCopilotStandaloneBinaryCandidates(opts: {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+} = {}): string[] {
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  const home = opts.homeDir?.trim()
+    || (platform === 'win32' ? (env.USERPROFILE?.trim() || env.HOME?.trim()) : env.HOME?.trim())
+    || homedir();
+  if (!home) return [];
+  const joinFn = platform === 'win32' ? joinSmart : path.posix.join;
+  const cliName = platform === 'win32' ? 'copilot.exe' : 'copilot';
+  return [joinFn(home, '.local', 'bin', cliName)];
+}
+
+export function resolveCopilotStandaloneBinaryPathSync(opts: {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  isValidFile?: (filePath: string) => boolean;
+} = {}): string | undefined {
+  const platform = opts.platform ?? process.platform;
+  const check = opts.isValidFile ?? ((filePath: string) => isValidCopilotCliFileSync(filePath, platform));
+  for (const candidate of getCopilotStandaloneBinaryCandidates(opts)) {
+    if (check(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+export async function resolveCopilotStandaloneBinaryPath(opts: {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  isValidFile?: (filePath: string) => Promise<boolean>;
+} = {}): Promise<string | undefined> {
+  const platform = opts.platform ?? process.platform;
+  const check = opts.isValidFile ?? ((filePath: string) => isValidCopilotCliFileAsync(filePath, platform));
+  for (const candidate of getCopilotStandaloneBinaryCandidates(opts)) {
+    if (await check(candidate)) return candidate;
+  }
   return undefined;
 }
 
@@ -213,7 +260,8 @@ async function getCopilotClient(): Promise<unknown> {
   if (clientPromise) return clientPromise;
   clientPromise = (async () => {
     const sdk = await import('@microsoft/copilot-sdk');
-    const explicitBinary = await resolveCopilotExplicitBinaryPath();
+    const explicitBinary = (await resolveCopilotExplicitBinaryPath())
+      ?? (await resolveCopilotStandaloneBinaryPath());
     const client = new sdk.CopilotClient(buildCopilotClientOptions(sdk, explicitBinary));
     await client.start();
     return client;

@@ -733,4 +733,23 @@ describe('CodeBuddy ACP providers', () => {
     expect(serialized).not.toContain('secret_user_name');
     expect(serialized).not.toContain('/Applications/WorkBuddy.app');
   });
+
+  it('finds Windows %LOCALAPPDATA%\\codebuddy\\bin\\codebuddy.exe via resolveStandaloneCodeBuddyCliAsync under sparse PATH and skips WorkBuddy lite-wb', async () => {
+    const localAppData = 'C:\\Users\\alice\\AppData\\Local';
+    const winStandalone = `${localAppData}\\codebuddy\\bin\\codebuddy.exe`;
+    const versionedLiteBin = `${localAppData}\\Programs\\WorkBuddy\\versions\\5.13.1\\resources\\app.asar.unpacked\\cli\\bin\\codebuddy`;
+    const versionedLiteDist = `${localAppData}\\Programs\\WorkBuddy\\versions\\5.13.1\\resources\\app.asar.unpacked\\cli\\dist\\codebuddy-lite-wb.mjs`;
+
+    const existing = new Set([winStandalone, versionedLiteBin, versionedLiteDist]);
+    const deps = {
+      platform: 'win32' as const,
+      homeDir: 'C:\\Users\\alice',
+      env: { PATH: 'C:\\Windows\\System32', LOCALAPPDATA: localAppData },
+      fileExists: (p: string) => existing.has(p),
+      listSubdirs: (dir: string) => (dir === `${localAppData}\\Programs\\WorkBuddy\\versions` ? ['5.13.1'] : []),
+    };
+
+    await expect(resolveStandaloneCodeBuddyCliAsync(deps)).resolves.toMatchObject({ path: winStandalone });
+    expect(resolveCodeBuddyBinaryPath(CODEBUDDY_REGIONS.INTERNATIONAL, {}, deps)).toBe(winStandalone);
+  });
 });

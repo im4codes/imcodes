@@ -47,6 +47,8 @@ import {
   pathExistsExecutable,
   previewQoderValue,
   redactQoderDiagnostic,
+  resolveQoderStandaloneCliPath,
+  resolveQoderStandaloneCliPathSync,
   sanitizeQoderValue,
 } from '../qoder-sdk-config.js';
 import { normalizeTransportCwd } from '../transport-paths.js';
@@ -445,7 +447,10 @@ export class QoderSdkProvider implements TransportProvider {
       });
       this.packageMetadata = metadata;
       const workerAvailable = this.sdk.hasResolvableQoderWorkerRuntime?.() === true;
-      const processRuntimeAvailable = metadata?.bundledQoderCliPresent === true || await pathExistsExecutable(process.env.QODERCLI_PATH);
+      const standaloneCliPath = metadata?.bundledQoderCliPresent === true
+        ? undefined
+        : await resolveQoderStandaloneCliPath();
+      const processRuntimeAvailable = metadata?.bundledQoderCliPresent === true || Boolean(standaloneCliPath);
       this.providerReadiness.runtimeReady = processRuntimeAvailable || workerAvailable ? 'ready' : 'degraded';
       this.providerReadiness.sendReady = 'degraded';
       this.providerReadiness.reasons = processRuntimeAvailable || workerAvailable
@@ -925,10 +930,11 @@ export class QoderSdkProvider implements TransportProvider {
         ? { ready: true, value: 'ready', reasons: [] }
         : { ready: false, value: 'degraded', reasons: [QODER_READINESS_REASON.RUNTIME_MISSING] };
     }
-    if (process.env.QODERCLI_PATH && await pathExistsExecutable(process.env.QODERCLI_PATH)) {
+    if (this.packageMetadata?.bundledQoderCliPresent === true) {
       return { ready: true, value: 'ready', reasons: [] };
     }
-    if (this.packageMetadata?.bundledQoderCliPresent === true) {
+    const standaloneCliPath = await resolveQoderStandaloneCliPath();
+    if (standaloneCliPath) {
       return { ready: true, value: 'ready', reasons: [] };
     }
     return {
@@ -1010,7 +1016,12 @@ export class QoderSdkProvider implements TransportProvider {
         logger.debug({ provider: this.id, sessionId: state.routeId, stderr: redactQoderDiagnostic(data) }, 'Qoder SDK stderr');
       },
     };
-    if (state.config.pathToQoderCLIExecutable) options.pathToQoderCLIExecutable = state.config.pathToQoderCLIExecutable;
+    if (state.config.pathToQoderCLIExecutable) {
+      options.pathToQoderCLIExecutable = state.config.pathToQoderCLIExecutable;
+    } else if (!state.config.useWorkerRuntime && this.packageMetadata?.bundledQoderCliPresent !== true) {
+      const standaloneCli = resolveQoderStandaloneCliPathSync();
+      if (standaloneCli) options.pathToQoderCLIExecutable = standaloneCli;
+    }
     if (state.config.useWorkerRuntime && this.sdk) {
       options.transport = new this.sdk.WorkerTransport({
         ...(state.config.pathToQoderWorkerRuntime ? { pathToQoderWorkerRuntime: state.config.pathToQoderWorkerRuntime } : {}),

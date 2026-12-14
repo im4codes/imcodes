@@ -1023,6 +1023,7 @@ export async function downloadResponseToFileWithIntegrity(
     maxBytes: number;
     dist?: NpmDistMetadata;
     expectedSha512Hex?: string;
+    expectedSha256Hex?: string;
     onProgress?: (progress: CliDownloadProgress) => void;
   },
 ): Promise<{ byteLength: number }> {
@@ -1033,6 +1034,12 @@ export async function downloadResponseToFileWithIntegrity(
       throw new Error('invalid_sha512_checksum');
     }
     check = { alg: 'sha512', expectedBuf: Buffer.from(normalized, 'hex'), mismatchErr: 'checksum_mismatch:sha512' };
+  } else if (opts.expectedSha256Hex !== undefined) {
+    const normalized = opts.expectedSha256Hex.trim().toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(normalized)) {
+      throw new Error('invalid_sha256_checksum');
+    }
+    check = { alg: 'sha256', expectedBuf: Buffer.from(normalized, 'hex'), mismatchErr: 'checksum_mismatch:sha256' };
   } else if (opts.dist) {
     const selected = selectExpectedDigestCheck(opts.dist);
     check = selected.kind === 'sri'

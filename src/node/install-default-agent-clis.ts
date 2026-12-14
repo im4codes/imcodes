@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
   constants as fsConstants,
@@ -49,6 +50,7 @@ import {
 import { installOpenCodeCli } from './install-opencode-cli.js';
 
 export const AGY_OFFICIAL_MANIFEST_BASE_URL = 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app';
+export const COPILOT_CLI_RELEASE_BASE_URL = 'https://github.com/github/copilot-cli/releases/latest/download';
 
 const DEFAULT_METADATA_TIMEOUT_MS = 10_000;
 const DEFAULT_AGY_METADATA_TIMEOUT_MS = 8_000;
@@ -1212,6 +1214,215 @@ export async function installAgyCli(opts: InstallSingleCliOptions = {}): Promise
     packageName: `agy:${manifestPlatform}`,
     reason: lastReason,
   };
+}
+
+function findFileRecursively(rootDir: string, targetName: string): string | null {
+  let entries;
+  try {
+    entries = readdirSync(rootDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  const lowered = targetName.toLowerCase();
+  for (const entry of entries) {
+    if (entry.isFile() && entry.name.toLowerCase() === lowered) {
+      return path.join(rootDir, entry.name);
+    }
+  }
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      const nested = findFileRecursively(path.join(rootDir, entry.name), targetName);
+      if (nested) return nested;
+    }
+  }
+  return null;
+}
+
+export async function installCopilotCli(opts: InstallSingleCliOptions = {}): Promise<InstallCliResult> {
+  const platform = opts.platform ?? process.platform;
+  const arch = opts.arch ?? process.arch;
+  const env = opts.env ?? process.env;
+  const homeDir = opts.homeDir ?? (readEnvCaseInsensitive(env, platform === 'win32' ? 'USERPROFILE' : 'HOME') || homedir());
+  const isMusl = opts.isMusl ?? defaultIsLinuxMusl(platform);
+  const isolatedTest = Boolean(opts.isolatedTest || parseBooleanEnv(env.IMCODES_OPENCODE_ISOLATED_TEST));
+  const fetchFn = opts.fetchImpl ?? fetch;
+  const linkFn = opts.linkFile ?? ((src: string, dest: string) => copyFileSync(src, dest, fsConstants.COPYFILE_EXCL));
+  const verifyVer = opts.verifyVersion ?? defaultVerifyVersion;
+  const metadataTimeoutMs = opts.metadataTimeoutMs ?? DEFAULT_METADATA_TIMEOUT_MS;
+  const downloadTimeoutMs = opts.tarballTimeoutMs ?? DEFAULT_NPM_TARBALL_TIMEOUT_MS;
+  const versionTimeoutMs = opts.versionTimeoutMs ?? DEFAULT_VERSION_TIMEOUT_MS;
+
+  if (isAgentCliOptedOut('IMCODES_SKIP_COPILOT', opts)) {
+    return { status: 'skipped' };
+  }
+
+  if (arch !== 'x64' && arch !== 'arm64') {
+    return { status: 'unsupported', reason: `unsupported_platform:${platform}/${arch}` };
+  }
+  let runtimePlatform: string | null = null;
+  if (platform === 'linux') runtimePlatform = `${isMusl ? 'linuxmusl' : 'linux'}-${arch}`;
+  else if (platform === 'darwin' || platform === 'win32') runtimePlatform = `${platform}-${arch}`;
+  if (!runtimePlatform) {
+    return { status: 'unsupported', reason: `unsupported_platform:${platform}/${arch}` };
+  }
+
+  const pathMod = getPathModule(platform);
+  const binaryName = platform === 'win32' ? 'copilot.exe' : 'copilot';
+  const archiveExt = platform === 'win32' ? 'zip' : 'tar.gz';
+  const archiveName = `copilot-${runtimePlatform}.${archiveExt}`;
+  const binDir = pathMod.join(homeDir, '.local', 'bin');
+  const destPath = pathMod.join(binDir, binaryName);
+  const checkExec = opts.checkFileExecutable ?? defaultCheckFileExecutable;
+
+  if (platform === process.platform) {
+    ensureSafePathWithinHome(homeDir, ['.local', 'bin'], binaryName, platform, true);
+  } else {
+    mkdirSync(binDir, { recursive: true });
+  }
+
+  if (await checkExec(destPath, platform)) {
+    return { status: 'existing', path: destPath };
+  }
+
+  const baseUrl = (env.IMCODES_COPILOT_RELEASE_BASE_URL?.trim() || COPILOT_CLI_RELEASE_BASE_URL).replace(/\/+$/, '');
+  const baseProto = new URL(baseUrl).protocol;
+  const proxy = await createProxyAwareFetch(fetchFn, env, { isolatedTest });
+  const suffixTag = makeUniqueSuffix();
+  const tmpArchive = pathMod.join(binDir, `.${binaryName}.${suffixTag}.${archiveExt}`);
+  const tmpExtractDir = pathMod.join(binDir, `.copilot-extract-${suffixTag}`);
+  const tmpBin = pathMod.join(binDir, `.${binaryName}.${suffixTag}.tmp`);
+
+  try {
+    opts.onProgress?.({ stage: AGENT_INSTALL_STAGE.RESOLVING });
+    const checksumUrl = `${baseUrl}/SHA256SUMS.txt`;
+    validateDownloadUrl(checksumUrl, baseProto, undefined, isolatedTest);
+    const checksumRes = await fetchWithSafeRedirects(proxy.fetchFn, checksumUrl, {
+      signal: buildAbortSignal(metadataTimeoutMs),
+      allowedProto: baseProto,
+      isolatedTest,
+    });
+    if (!checksumRes.ok) {
+      throw new Error(`checksums_http_${checksumRes.status}`);
+    }
+    const checksumText = await checksumRes.text();
+    let expectedSha256: string | undefined;
+    for (const line of checksumText.split(/\r?\n/)) {
+      const m = line.trim().match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/);
+      if (m && m[2]?.trim() === archiveName) {
+        expectedSha256 = m[1]!.toLowerCase();
+        break;
+      }
+    }
+    if (!expectedSha256) {
+      throw new Error(`missing_sha256_for_${archiveName}`);
+    }
+
+    const downloadUrl = `${baseUrl}/${archiveName}`;
+    validateDownloadUrl(downloadUrl, baseProto, undefined, isolatedTest);
+    const payloadRes = await fetchWithSafeRedirects(proxy.fetchFn, downloadUrl, {
+      signal: buildAbortSignal(downloadTimeoutMs),
+      allowedProto: baseProto,
+      isolatedTest,
+    });
+    if (!payloadRes.ok) {
+      throw new Error(`download_http_${payloadRes.status}`);
+    }
+
+    opts.onProgress?.({ stage: AGENT_INSTALL_STAGE.DOWNLOADING, percent: 0 });
+    await downloadResponseToFileWithIntegrity(payloadRes, tmpArchive, {
+      maxBytes: MAX_CODEX_TARBALL_BYTES,
+      expectedSha256Hex: expectedSha256,
+      onProgress: (p) => {
+        opts.onProgress?.({
+          stage: AGENT_INSTALL_STAGE.DOWNLOADING,
+          ...(p.percent !== undefined ? { percent: p.percent } : {}),
+        });
+      },
+    });
+
+    opts.onProgress?.({ stage: AGENT_INSTALL_STAGE.EXTRACTING });
+    if (platform === 'win32') {
+      mkdirSync(tmpExtractDir, { recursive: true });
+      execFileSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          'Expand-Archive -LiteralPath $env:IMCODES_ZIP_SRC -DestinationPath $env:IMCODES_ZIP_DST -Force',
+        ],
+        {
+          env: {
+            ...env,
+            IMCODES_ZIP_SRC: tmpArchive,
+            IMCODES_ZIP_DST: tmpExtractDir,
+          },
+          windowsHide: true,
+          timeout: 60_000,
+        },
+      );
+      const extracted = findFileRecursively(tmpExtractDir, binaryName);
+      if (!extracted) {
+        throw new Error(`missing_${binaryName}_in_archive`);
+      }
+      copyFileSync(extracted, tmpBin);
+    } else {
+      await extractSingleBinaryFromTarGzFile(tmpArchive, ['copilot', 'bin/copilot'], tmpBin, { platform });
+      chmodSync(tmpBin, 0o755);
+    }
+    clearMacosQuarantineBestEffort(tmpBin, platform);
+
+    opts.onProgress?.({ stage: AGENT_INSTALL_STAGE.VERIFYING });
+    let detectedVersion: string | undefined;
+    try {
+      detectedVersion = verifyVer(tmpBin, versionTimeoutMs);
+    } catch (verErr) {
+      const msg = verErr instanceof Error ? verErr.message : String(verErr);
+      return {
+        status: 'unverified',
+        packageName: `copilot:${runtimePlatform}`,
+        reason: msg,
+      };
+    }
+
+    let publishedAsExisting = false;
+    try {
+      linkFn(tmpBin, destPath);
+    } catch (linkErr: unknown) {
+      const code = (linkErr as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'EEXIST') {
+        publishedAsExisting = true;
+      } else {
+        throw linkErr;
+      }
+    }
+    if (publishedAsExisting) {
+      return {
+        status: 'existing',
+        path: destPath,
+        version: detectedVersion,
+        packageName: `copilot:${runtimePlatform}`,
+      };
+    }
+    ensureExecutablePermission(destPath, platform);
+    return {
+      status: 'installed',
+      path: destPath,
+      version: detectedVersion,
+      packageName: `copilot:${runtimePlatform}`,
+    };
+  } catch (err) {
+    return {
+      status: 'failed',
+      packageName: `copilot:${runtimePlatform}`,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    rmSync(tmpArchive, { force: true });
+    rmSync(tmpExtractDir, { recursive: true, force: true });
+    rmSync(tmpBin, { force: true });
+    await proxy.close();
+  }
 }
 
 export async function installDefaultAgentClis(

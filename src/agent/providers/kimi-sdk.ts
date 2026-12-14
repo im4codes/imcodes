@@ -153,6 +153,7 @@ import {
 import {
   canonicalizeTransportCwd,
   normalizeTransportCwd,
+  prepareSpawnCommand,
   resolveExecutableForSpawn,
 } from '../transport-paths.js';
 import { getDefaultAcpMcpServers } from './getDefaultMcpServers.js';
@@ -3020,10 +3021,7 @@ export class KimiSdkProvider implements TransportProvider {
       isolatedFor.transport.executableFingerprint = fingerprint;
       isolatedFor.transport.spawnedCwd = spawnCwd;
     }
-    const args = [
-      ...resolved.prependArgs,
-      ...this.buildAcpArgs(config, isolatedFor?.incognitoEnv?.acpFlags),
-    ];
+    const acpArgs = this.buildAcpArgs(config, isolatedFor?.incognitoEnv?.acpFlags);
     const env: NodeJS.ProcessEnv = this.resolveEffectiveEnv(isolatedFor?.state, {
       config,
       isolated: Boolean(isolatedFor),
@@ -3039,7 +3037,8 @@ export class KimiSdkProvider implements TransportProvider {
     if (this.id === AGY_SDK_PROVIDER_ID) {
       applyHeadlessLinuxAgyAuthEnv(env);
     }
-    const child = spawn(resolved.executable, args, {
+    const prepared = prepareSpawnCommand(resolved, acpArgs, env);
+    const child = spawn(prepared.command, prepared.args, {
       // Own process group and session on POSIX. A reparented descendant keeps
       // its PGID but loses its PPID, so after the agent parent dies this is the
       // only ownership token teardown still has. Without it the eight vitest
@@ -3048,6 +3047,8 @@ export class KimiSdkProvider implements TransportProvider {
       stdio: ['pipe', 'pipe', 'pipe'],
       ...(spawnCwd ? { cwd: spawnCwd } : {}),
       env,
+      shell: false,
+      ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       windowsHide: true,
     });
     transport.child = child;

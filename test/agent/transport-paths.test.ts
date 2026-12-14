@@ -20,6 +20,9 @@ import {
   resolveCursorLaunchPlan,
   hasPendingCursorStagedUpdate,
   resolveKimiPathForSdk,
+  isExcludedWindowsCursorAgentPath,
+  resolveWindowsCmdWrapper,
+  prepareSpawnCommand,
 } from '../../src/agent/transport-paths.js';
 
 describe('normalizeTransportCwd', () => {
@@ -907,5 +910,152 @@ describe('resolveKimiPathForSdk (v2 + legacy fallback)', () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Windows .cmd unwrapping, prepareSpawnCommand, and Grok/Cursor agent collision guard', () => {
+  it('unwraps extensionless npm JS bins inside parseNpmCmdShim while rejecting PE binaries and path escapes', () => {
+    const tmpDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'win-cmd-unwrap-'));
+    try {
+      const prefixDir = path.join(tmpDir, 'npm-prefix');
+      const binDir = path.join(prefixDir, 'node_modules', '@tencent-ai', 'codebuddy-code', 'bin');
+      fs.mkdirSync(binDir, { recursive: true });
+      const nodeExe = path.join(prefixDir, 'node.exe');
+      fs.writeFileSync(nodeExe, 'MZfake');
+
+      const extensionlessJs = path.join(binDir, 'codebuddy');
+      fs.writeFileSync(extensionlessJs, '#!/usr/bin/env node\nconsole.log("ok");\n');
+      const shimCmd = path.join(prefixDir, 'codebuddy.cmd');
+      fs.writeFileSync(
+        shimCmd,
+        `@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\@tencent-ai\\codebuddy-code\\bin\\codebuddy" %*\r\n`,
+      );
+      expect(parseNpmCmdShim(shimCmd)).toBe(extensionlessJs);
+      expect(resolveExecutableForSpawn(shimCmd, {}, 'win32')).toEqual({
+        executable: process.execPath,
+        prependArgs: [extensionlessJs],
+      });
+
+      // `%~dp0` form with explicit `%~dp0\node.exe`
+      const tildeCmd = path.join(prefixDir, 'codebuddy-tilde.cmd');
+      fs.writeFileSync(
+        tildeCmd,
+        `@ECHO off\r\n"%~dp0\\node.exe" "%~dp0\\node_modules\\@tencent-ai\\codebuddy-code\\bin\\codebuddy" %*\r\n`,
+      );
+      expect(parseNpmCmdShim(tildeCmd)).toBe(extensionlessJs);
+
+      // Rejects DOS/PE binary disguised without extension
+      const peTarget = path.join(binDir, 'pe-bin');
+      fs.writeFileSync(peTarget, Buffer.from([0x4d, 0x5a, 0x90, 0x00]));
+      const peShim = path.join(prefixDir, 'pe.cmd');
+      fs.writeFileSync(peShim, `"%dp0%\\node.exe" "%dp0%\\node_modules\\@tencent-ai\\codebuddy-code\\bin\\pe-bin" %*\r\n`);
+      expect(parseNpmCmdShim(peShim)).toBeNull();
+
+      // Rejects relative traversal escaping shim base directory (both .js and extensionless)
+      const escapeJsShim = path.join(prefixDir, 'escape-js.cmd');
+      fs.writeFileSync(escapeJsShim, `"%dp0%\\node.exe" "%dp0%\\..\\..\\outside.js" %*\r\n`);
+      expect(parseNpmCmdShim(escapeJsShim)).toBeNull();
+      const escapeExtShim = path.join(prefixDir, 'escape-ext.cmd');
+      fs.writeFileSync(escapeExtShim, `"%dp0%\\node.exe" "%dp0%\\..\\..\\outside" %*\r\n`);
+      expect(parseNpmCmdShim(escapeExtShim)).toBeNull();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('unwraps nested Qwen-style call wrappers to private node.exe + cli-entry.js and enforces cycle/depth/escape guards', () => {
+    const tmpDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'win-nested-cmd-'));
+    try {
+      const qwenRoot = path.join(tmpDir, 'qwen-code');
+      const outerBin = path.join(qwenRoot, 'bin');
+      const innerRoot = path.join(qwenRoot, 'qwen-code');
+      const innerBin = path.join(innerRoot, 'bin');
+      const innerNodeDir = path.join(innerRoot, 'node');
+      const innerLibDir = path.join(innerRoot, 'lib');
+      for (const dir of [outerBin, innerBin, innerNodeDir, innerLibDir]) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      const privateNode = path.join(innerNodeDir, 'node.exe');
+      const cliEntry = path.join(innerLibDir, 'cli-entry.js');
+      fs.writeFileSync(privateNode, 'MZfake');
+      fs.writeFileSync(cliEntry, 'console.log("qwen");\n');
+
+      const innerCmd = path.join(innerBin, 'qwen.cmd');
+      fs.writeFileSync(
+        innerCmd,
+        `@echo off\r\nset "ROOT=%~dp0.."\r\n"%ROOT%\\node\\node.exe" "%ROOT%\\lib\\cli-entry.js" %*\r\n`,
+      );
+      const outerCmd = path.join(outerBin, 'qwen.cmd');
+      fs.writeFileSync(outerCmd, `@echo off\r\ncall "${innerCmd}" %*\r\n`);
+
+      expect(resolveWindowsCmdWrapper(outerCmd)).toEqual({
+        executable: privateNode,
+        prependArgs: [cliEntry],
+      });
+      expect(resolveExecutableForSpawn(outerCmd, {}, 'win32')).toEqual({
+        executable: privateNode,
+        prependArgs: [cliEntry],
+      });
+
+      // Cycle detection fails cleanly without infinite recursion
+      const loopA = path.join(tmpDir, 'loop-a.cmd');
+      const loopB = path.join(tmpDir, 'loop-b.cmd');
+      fs.writeFileSync(loopA, `call "${loopB}" %*\r\n`);
+      fs.writeFileSync(loopB, `call "${loopA}" %*\r\n`);
+      expect(resolveWindowsCmdWrapper(loopA)).toBeNull();
+
+      // Exceeding 3-hop chain returns null
+      const hop4 = path.join(tmpDir, 'hop4.cmd');
+      const hop3 = path.join(tmpDir, 'hop3.cmd');
+      const hop2 = path.join(tmpDir, 'hop2.cmd');
+      const hop1 = path.join(tmpDir, 'hop1.cmd');
+      fs.writeFileSync(hop4, `call "${innerCmd}" %*\r\n`);
+      fs.writeFileSync(hop3, `call "${hop4}" %*\r\n`);
+      fs.writeFileSync(hop2, `call "${hop3}" %*\r\n`);
+      fs.writeFileSync(hop1, `call "${hop2}" %*\r\n`);
+      expect(resolveWindowsCmdWrapper(hop1)).toBeNull();
+
+      // Relative `..` traversal in call target stays rejected
+      const escapeCall = path.join(outerBin, 'escape-call.cmd');
+      fs.writeFileSync(escapeCall, 'call "%~dp0..\\..\\outside.cmd" %*\r\n');
+      expect(resolveWindowsCmdWrapper(escapeCall)).toBeNull();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('routes remaining Windows .cmd/.bat through ComSpec with escaping and rejects CR/LF/NUL control chars', () => {
+    const tmpDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'win-comspec-'));
+    try {
+      const dummyCmd = path.join(tmpDir, 'custom.cmd');
+      fs.writeFileSync(dummyCmd, '@echo off\r\necho %*\r\n');
+      const prepared = prepareSpawnCommand(
+        { executable: dummyCmd, prependArgs: ['--flag'] },
+        ['a&b|c', '100%done'],
+        { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+        'win32',
+      );
+      expect(prepared).toEqual({
+        command: 'C:\\Windows\\System32\\cmd.exe',
+        args: ['/d', '/s', '/c', `""${dummyCmd}" --flag a^&b^|c 100^%done"`],
+        windowsVerbatimArguments: true,
+      });
+
+      expect(() => prepareSpawnCommand(
+        { executable: dummyCmd, prependArgs: [] },
+        ['bad\narg'],
+        { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+        'win32',
+      )).toThrow(/control character/i);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('excludes .grok/bin and GROK_HOME/bin agent.exe from Cursor lookup', () => {
+    const home = 'C:\\Users\\alice';
+    expect(isExcludedWindowsCursorAgentPath('C:\\Users\\alice\\.grok\\bin\\agent.exe', {}, home)).toBe(true);
+    expect(isExcludedWindowsCursorAgentPath('D:\\CustomGrok\\bin\\agent.exe', { GROK_HOME: 'D:\\CustomGrok' }, home)).toBe(true);
+    expect(isExcludedWindowsCursorAgentPath('C:\\Users\\alice\\AppData\\Local\\cursor-agent\\agent.cmd', {}, home)).toBe(false);
   });
 });

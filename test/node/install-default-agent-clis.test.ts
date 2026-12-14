@@ -27,6 +27,7 @@ import {
   installAgyCli,
   installClaudeCli,
   installCodexCli,
+  installCopilotCli,
   installDefaultAgentClis,
   isAgyAlreadyInstalled,
   isAgentCliOptedOut,
@@ -1933,5 +1934,77 @@ export async function withProcessExclusiveLock(lockDbPath, opts, fn) {
     expect(seenPercents.length).toBeGreaterThanOrEqual(2);
     expect(seenPercents.at(-1)).toBe(100);
     expect(readFileSync(dest)).toEqual(fullBuf);
+  });
+
+  it('installs standalone Copilot CLI from SHA256SUMS.txt + tar.gz and rejects corrupted SHA-256', async () => {
+    const homeDir = makeTempDir('imcodes-copilot-home-');
+    const binaryPayload = Buffer.from('#!/bin/sh\necho copilot-test\n', 'utf8');
+    const tarGz = buildTarGz([{ name: 'copilot', content: binaryPayload, mode: 0o755 }]);
+    const tarSha = createHash('sha256').update(tarGz).digest('hex');
+
+    const suffix = process.platform === 'darwin'
+      ? `darwin-${process.arch === 'arm64' ? 'arm64' : 'x64'}`
+      : `linux-${process.arch === 'arm64' ? 'arm64' : 'x64'}`;
+    const archiveName = `copilot-${suffix}.tar.gz`;
+
+    let serveCorrupt = false;
+    const srv = await new Promise<{ url: string; close: () => Promise<void> }>((resolve) => {
+      const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+        if (req.url === '/SHA256SUMS.txt') {
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          res.end(`${tarSha}  ${archiveName}\n`);
+          return;
+        }
+        if (req.url === `/${archiveName}`) {
+          res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': String(tarGz.length) });
+          res.end(serveCorrupt ? Buffer.concat([tarGz.subarray(0, tarGz.length - 4), Buffer.from('FAIL')]) : tarGz);
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      server.listen(0, '127.0.0.1', () => {
+        const addr = server.address() as net.AddressInfo;
+        resolve({
+          url: `http://127.0.0.1:${addr.port}`,
+          close: () => new Promise<void>((r) => server.close(() => r())),
+        });
+      });
+    });
+
+    try {
+      const env: NodeJS.ProcessEnv = {
+        IMCODES_OPENCODE_ISOLATED_TEST: '1',
+        IMCODES_COPILOT_RELEASE_BASE_URL: srv.url,
+      };
+      // 1) Corrupted archive fails SHA-256 verification and writes nothing to ~/.local/bin/copilot
+      serveCorrupt = true;
+      await expect(installCopilotCli({
+        platform: process.platform === 'darwin' ? 'darwin' : 'linux',
+        arch: process.arch === 'arm64' ? 'arm64' : 'x64',
+        homeDir,
+        env,
+      })).resolves.toMatchObject({
+        status: 'failed',
+        reason: 'checksum_mismatch:sha256',
+      });
+      expect(existsSync(join(homeDir, '.local', 'bin', 'copilot'))).toBe(false);
+
+      // 2) Valid archive verifies SHA-256 and installs executable to ~/.local/bin/copilot
+      serveCorrupt = false;
+      const installed = await installCopilotCli({
+        platform: process.platform === 'darwin' ? 'darwin' : 'linux',
+        arch: process.arch === 'arm64' ? 'arm64' : 'x64',
+        homeDir,
+        env,
+      });
+      expect(installed).toMatchObject({
+        status: 'installed',
+        path: join(homeDir, '.local', 'bin', 'copilot'),
+      });
+      expect(readFileSync(join(homeDir, '.local', 'bin', 'copilot'))).toEqual(binaryPayload);
+    } finally {
+      await srv.close();
+    }
   });
 });

@@ -48,6 +48,7 @@ import { resolveImcodesHome } from '../../util/windows-daemon-lock.js';
 import logger from '../../util/logger.js';
 import { composeMessageSideProviderPrompt } from '../provider-context-routing.js';
 import { getTurnPayloadSystemPromptRebuilder } from '../transport-runtime-assembly.js';
+import { getWindowsEnvValue, joinSmart } from '../transport-paths.js';
 import { KimiSdkProvider, type AcpCliProviderProfile } from './kimi-sdk.js';
 
 const require = createRequire(import.meta.url);
@@ -101,25 +102,61 @@ function configuredBinaryPath(config: ProviderConfig): string | undefined {
   return configured || undefined;
 }
 
+/** Shared candidate directory list for Hermes standalone/venv installs (zero drift between probe & launch). */
+export function getHermesStandaloneDirs(opts: {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+} = {}): string[] {
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  const userHome = opts.homeDir?.trim()
+    || (platform === 'win32'
+      ? (getWindowsEnvValue(env, 'USERPROFILE') || getWindowsEnvValue(env, 'HOME'))
+      : env.HOME)?.trim()
+    || homedir();
+  const joinFn = platform === 'win32' ? joinSmart : path.posix.join;
+  if (platform === 'win32') {
+    const localAppData = getWindowsEnvValue(env, 'LOCALAPPDATA')?.trim()
+      || (userHome ? joinFn(userHome, 'AppData', 'Local') : undefined);
+    return [
+      ...(localAppData ? [joinFn(localAppData, 'hermes', 'bin')] : []),
+      ...(userHome
+        ? [
+            joinFn(userHome, '.hermes', 'hermes-agent', 'venv', 'Scripts'),
+            joinFn(userHome, '.hermes', 'bin'),
+            joinFn(userHome, '.local', 'bin'),
+          ]
+        : []),
+    ];
+  }
+  return userHome
+    ? [
+        joinFn(userHome, '.hermes', 'bin'),
+        joinFn(userHome, '.local', 'bin'),
+        joinFn(userHome, '.hermes', 'hermes-agent', 'venv', 'bin'),
+      ]
+    : [];
+}
+
 /** Resolve official installer layouts even when a partial install completed
- *  before creating its PATH wrapper. */
-export function resolveHermesBinaryPath(config: ProviderConfig): string {
+ *  before creating its PATH wrapper (`%LOCALAPPDATA%\hermes\bin\hermes.exe`, venv, or ~/.local/bin). */
+export function resolveHermesBinaryPath(
+  config: ProviderConfig,
+  opts: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; homeDir?: string } = {},
+): string {
   const configured = configuredBinaryPath(config);
   if (configured) return configured;
 
-  const userHome = homedir();
-  const executable = process.platform === 'win32' ? 'hermes.exe' : HERMES_CLI_NAME;
-  const candidates = process.platform === 'win32'
-    ? [
-        path.join(userHome, '.hermes', 'hermes-agent', 'venv', 'Scripts', executable),
-        path.join(userHome, '.hermes', 'bin', executable),
-        path.join(userHome, '.local', 'bin', executable),
-      ]
-    : [
-        path.join(userHome, '.hermes', 'bin', executable),
-        path.join(userHome, '.local', 'bin', executable),
-        path.join(userHome, '.hermes', 'hermes-agent', 'venv', 'bin', executable),
-      ];
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  const envCli = env.HERMES_CLI_PATH?.trim();
+  if (envCli) return envCli;
+
+  const joinFn = platform === 'win32' ? joinSmart : path.posix.join;
+  const executable = platform === 'win32' ? 'hermes.exe' : HERMES_CLI_NAME;
+  const candidates = getHermesStandaloneDirs({ platform, env, homeDir: opts.homeDir })
+    .map((dir) => joinFn(dir, executable));
   return candidates.find((candidate) => existsSync(candidate)) ?? HERMES_CLI_NAME;
 }
 

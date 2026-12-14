@@ -33,7 +33,11 @@ import type { TransportAttachment } from '../../../shared/transport-attachments.
 import logger from '../../util/logger.js';
 import { composeMessageSideProviderPrompt, getProviderSystemTextParts } from '../provider-context-routing.js';
 import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
-import { buildCopilotClientOptions, resolveCopilotExplicitBinaryPathSync } from '../copilot-runtime-config.js';
+import {
+  buildCopilotClientOptions,
+  resolveCopilotExplicitBinaryPathSync,
+  resolveCopilotStandaloneBinaryPathSync,
+} from '../copilot-runtime-config.js';
 import { type TransportEffortLevel } from '../../../shared/effort-levels.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
 import {
@@ -1622,7 +1626,8 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
   }
 
   private resolveBinaryPath(config: ProviderConfig): string | undefined {
-    return resolveCopilotExplicitBinaryPathSync({ binaryPath: config.binaryPath });
+    return resolveCopilotExplicitBinaryPathSync({ binaryPath: config.binaryPath })
+      ?? resolveCopilotStandaloneBinaryPathSync();
   }
 
   private resolveDefaultModel(): string | undefined {

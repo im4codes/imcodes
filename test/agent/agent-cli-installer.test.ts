@@ -74,18 +74,38 @@ describe('agent-cli-installer', () => {
     expect(isAgentInstallable('muse-code-sdk', 'darwin')).toBe(true);
     expect(isAgentInstallable('muse-code-sdk', 'win32')).toBe(false);
 
-    // Gateway / daemon-bundled / built-in shell entries are explicitly non-installable.
-    for (const nonInstallable of ['openclaw', 'qoder-sdk', 'copilot-sdk', 'shell', 'script'] as const) {
+    // Gateway / built-in shell entries are explicitly non-installable.
+    for (const nonInstallable of ['openclaw', 'shell', 'script'] as const) {
       expect(isAgentInstallable(nonInstallable, 'linux')).toBe(false);
       expect(isAgentInstallable(nonInstallable, 'darwin')).toBe(false);
       expect(isAgentInstallable(nonInstallable, 'win32')).toBe(false);
     }
+
+    // Qoder & Copilot depend on their SDK packages resolving; Copilot also checks platform/arch.
+    expect(isAgentInstallable('qoder-sdk', { platform: 'linux', resolvePackageRoot: () => '/fake/qoder-sdk' })).toBe(true);
+    expect(isAgentInstallable('qoder-sdk', { platform: 'win32', resolvePackageRoot: () => null })).toBe(false);
+    expect(isAgentInstallable('copilot-sdk', { platform: 'win32', arch: 'x64', resolvePackageRoot: () => '/fake/copilot-sdk' })).toBe(true);
+    expect(isAgentInstallable('copilot-sdk', { platform: 'linux', arch: 'arm', resolvePackageRoot: () => '/fake/copilot-sdk' })).toBe(false);
+    expect(isAgentInstallable('copilot-sdk', { platform: 'linux', arch: 'x64', resolvePackageRoot: () => null })).toBe(false);
+
+    // Kimi, CodeBuddy, Qwen, Qoder use standalone script installers (no npm dependency);
+    // Hermes uses 15-min timeout and Windows -NoGatewayService; Pi & DeepSeek Harness stay npm.
+    expect(resolveAgentInstallPlan('kimi-sdk', 'win32').kind).toBe('script');
+    expect(resolveAgentInstallPlan('codebuddy-cn', 'win32').kind).toBe('script');
+    expect(resolveAgentInstallPlan('codebuddy-international', 'linux').kind).toBe('script');
+    expect(resolveAgentInstallPlan('qwen', 'win32').kind).toBe('script');
+    expect(resolveAgentInstallPlan('hermes-acp', 'win32')).toMatchObject({
+      kind: 'script',
+      winArgs: ['-NonInteractive', '-SkipSetup', '-NoGatewayService'],
+      timeoutMs: 15 * 60_000,
+    });
 
     // Pi intentionally includes --ignore-scripts
     expect(resolveAgentInstallPlan('pi', 'linux')).toMatchObject({
       kind: 'npm',
       extraArgs: ['--ignore-scripts'],
     });
+    expect(resolveAgentInstallPlan('deepseek-harness', 'win32').kind).toBe('npm');
   });
 
   it('streams real download percentage from built-in installers and completes only after verifyInstalled passes', async () => {
@@ -127,31 +147,31 @@ describe('agent-cli-installer', () => {
   it('reports failed (never false success) when installer exits 0 but post-install verifyInstalled returns false', async () => {
     const events: SessionInstallAgentProgressMessage[] = [];
     const runCommand = vi.fn(async () => ({ code: 0, stdout: '/usr/local\n', stderr: '' }));
-    const res = await installAgentCli('kimi-sdk', {
+    const res = await installAgentCli('pi', {
       onProgress: (msg) => events.push(msg),
       deps: {
         platform: 'linux',
         homeDir: '/home/alice',
         runCommand,
         isPathWritable: async () => true,
-        verifyInstalled: async () => ({ installed: false, reason: 'kimi CLI not found' }),
+        verifyInstalled: async () => ({ installed: false, reason: 'pi CLI not found' }),
       },
     });
 
     expect(runCommand).toHaveBeenCalledWith(
       'npm',
-      ['install', '-g', '--no-audit', '--no-fund', '@moonshot-ai/kimi-code'],
+      ['install', '-g', '--no-audit', '--no-fund', '--ignore-scripts', '@earendil-works/pi-coding-agent@1.7.0'],
       expect.objectContaining({ cwd: '/home/alice' }),
     );
     expect(res.status).toBe(AGENT_INSTALL_STATUS.FAILED);
     expect(res.stage).toBe(AGENT_INSTALL_STAGE.FAILED);
-    expect(res.error).toBe('kimi CLI not found');
+    expect(res.error).toBe('pi CLI not found');
     expect(events.at(-1)).toEqual(res);
   });
 
   it('falls back to ~/.npm-global when global npm prefix is not writable on Unix', async () => {
     const calls: Array<{ cmd: string; args: readonly string[]; prefixEnv?: string }> = [];
-    const res = await installAgentCli('kimi-sdk', {
+    const res = await installAgentCli('pi', {
       deps: {
         platform: 'linux',
         homeDir: '/home/alice',
@@ -173,7 +193,8 @@ describe('agent-cli-installer', () => {
         '-g',
         '--no-audit',
         '--no-fund',
-        '@moonshot-ai/kimi-code',
+        '--ignore-scripts',
+        '@earendil-works/pi-coding-agent@1.7.0',
       ],
       prefixEnv: '/home/alice/.npm-global',
     });
@@ -191,7 +212,7 @@ describe('agent-cli-installer', () => {
     const firstEvents: SessionInstallAgentProgressMessage[] = [];
     const secondEvents: SessionInstallAgentProgressMessage[] = [];
 
-    const firstPromise = installAgentCli('kimi-sdk', {
+    const firstPromise = installAgentCli('pi', {
       onProgress: (m) => firstEvents.push(m),
       deps: {
         platform: 'linux',
@@ -205,7 +226,7 @@ describe('agent-cli-installer', () => {
     // Wait a tick so runCommand is in-flight
     await new Promise((r) => setTimeout(r, 10));
 
-    const secondPromise = installAgentCli('kimi-sdk', {
+    const secondPromise = installAgentCli('pi', {
       onProgress: (m) => secondEvents.push(m),
       deps: {
         platform: 'linux',
@@ -350,7 +371,7 @@ describe('agent-cli-installer', () => {
     expect(cleaned).not.toContain('hunter2');
     expect(cleaned).toContain('https://[REDACTED]@registry.example.com/pkg.tgz');
 
-    const res = await installAgentCli('qwen', {
+    const res = await installAgentCli('pi', {
       deps: {
         platform: 'linux',
         homeDir: '/home/alice',
@@ -360,7 +381,7 @@ describe('agent-cli-installer', () => {
           return {
             code: 1,
             stdout: '',
-            stderr: 'ERR https://bob:secret_url_pw@npm.example.com/@qwen/cli.tgz\nAPI_TOKEN="quoted_secret_val"',
+            stderr: 'ERR https://bob:secret_url_pw@npm.example.com/@pi/cli.tgz\nAPI_TOKEN="quoted_secret_val"',
           };
         },
       },
@@ -524,9 +545,7 @@ describe('agent-cli-installer', () => {
         HOME: tempHome,
       };
       const cases = [
-        { agentId: 'kimi-sdk', bin: 'kimi' },
         { agentId: 'pi', bin: 'pi' },
-        { agentId: 'qwen', bin: 'qwen' },
         { agentId: 'deepseek-harness', bin: 'dsh' },
       ] as const;
 
@@ -582,6 +601,162 @@ describe('agent-cli-installer', () => {
       spawnHook.impl = null;
       Object.defineProperty(process, 'platform', { value: origPlatform });
       await rm(tempHome, { recursive: true, force: true });
+    }
+  });
+
+  it('installs Kimi, CodeBuddy, Qwen, Qoder via no-npm standalone script plans and verifies standalone paths without PATH refresh', async () => {
+    const tempHome = await mkdtemp(path.join(tmpdir(), 'imcodes-standalone-win-'));
+    const origPlatform = process.platform;
+    const localAppData = path.join(tempHome, 'AppData', 'Local');
+    const winEnv: NodeJS.ProcessEnv = {
+      PATH: 'C:\\Windows\\System32',
+      PATHEXT: '.COM;.EXE;.BAT;.CMD',
+      USERPROFILE: tempHome,
+      HOME: tempHome,
+      LOCALAPPDATA: localAppData,
+      IMCODES_OPENCODE_ISOLATED_TEST: '0',
+    };
+
+    try {
+      const targetSpecs = [
+        {
+          agentId: 'kimi-sdk',
+          expectedUrlHost: 'code.kimi.com',
+          binRel: path.join('.kimi-code', 'bin', 'kimi.exe'),
+          content: 'MZfake',
+        },
+        {
+          agentId: 'codebuddy-cn',
+          expectedUrlHost: 'copilot.tencent.com',
+          binRel: path.join('AppData', 'Local', 'codebuddy', 'bin', 'codebuddy.exe'),
+          content: 'MZfake',
+        },
+        {
+          agentId: 'qwen',
+          expectedUrlHost: 'qwen-code-assets.oss-cn-hangzhou.aliyuncs.com',
+          binRel: path.join('AppData', 'Local', 'qwen-code', 'bin', 'qwen.cmd'),
+          content: '@echo off\r\n',
+        },
+        {
+          agentId: 'qoder-sdk',
+          expectedUrlHost: 'qoder-ide.oss-accelerate.aliyuncs.com',
+          binRel: path.join('.qoder', 'bin', 'qodercli', 'qodercli.exe'),
+          content: 'MZfake',
+        },
+      ] as const;
+
+      Object.defineProperty(process, 'platform', { value: 'win32' });
+      for (const spec of targetSpecs) {
+        const fetchedUrls: string[] = [];
+        const targetBin = path.join(tempHome, spec.binRel);
+        const res = await installAgentCli(spec.agentId, {
+          deps: {
+            platform: 'win32',
+            homeDir: tempHome,
+            env: winEnv,
+            resolvePackageRoot: (pkg) => (pkg === '@qoder-ai/qoder-agent-sdk' ? '/fake/qoder-sdk' : null),
+            fetchImpl: async (input) => {
+              fetchedUrls.push(String(input));
+              return new Response('Write-Host "ok"', { status: 200 });
+            },
+            runCommand: async (cmd, args) => {
+              expect(cmd).toBe('powershell.exe');
+              expect(args).toContain('-File');
+              await mkdir(path.dirname(targetBin), { recursive: true });
+              await writeFile(targetBin, spec.content);
+              return { code: 0, stdout: 'ok', stderr: '' };
+            },
+            verifyInstalled: async (id) => {
+              const detected = await detectInstalledAgents({
+                forceRefresh: true,
+                afterInstall: true,
+                deps: {
+                  platform: 'win32',
+                  arch: 'x64',
+                  env: winEnv,
+                  homeDir: tempHome,
+                  imcodesHomeDir: path.join(tempHome, '.imcodes'),
+                  resolvePackageRoot: (pkg) => (pkg === '@qoder-ai/qoder-agent-sdk' ? '/fake/qoder-sdk' : null),
+                  isProviderConnected: () => false,
+                },
+              });
+              return detected[id] ?? { installed: false };
+            },
+          },
+        });
+        expect(res.status).toBe(AGENT_INSTALL_STATUS.INSTALLED);
+        expect(fetchedUrls[0]).toContain(spec.expectedUrlHost);
+      }
+    } finally {
+      Object.defineProperty(process, 'platform', { value: origPlatform });
+      await rm(tempHome, { recursive: true, force: true });
+    }
+  });
+
+  it('passes Windows -NonInteractive -SkipSetup -NoGatewayService and 15m timeout for hermes-acp', async () => {
+    let seenArgs: readonly string[] = [];
+    let seenTimeout = 0;
+    const res = await installAgentCli('hermes-acp', {
+      deps: {
+        platform: 'win32',
+        homeDir: 'C:\\Users\\alice',
+        env: { IMCODES_OPENCODE_ISOLATED_TEST: '0' },
+        fetchImpl: async () => new Response('Write-Host "hermes"', { status: 200 }),
+        runCommand: async (cmd, args, opts) => {
+          expect(cmd).toBe('powershell.exe');
+          seenArgs = args;
+          seenTimeout = opts.timeoutMs;
+          return { code: 0, stdout: 'ok', stderr: '' };
+        },
+        verifyInstalled: async () => ({ installed: true }),
+      },
+    });
+    expect(res.status).toBe(AGENT_INSTALL_STATUS.INSTALLED);
+    expect(seenArgs).toContain('-NonInteractive');
+    expect(seenArgs).toContain('-SkipSetup');
+    expect(seenArgs).toContain('-NoGatewayService');
+    expect(seenTimeout).toBe(15 * 60_000);
+  });
+
+  it('installs copilot-sdk via builtin installCopilotCli and passes verified standalone state', async () => {
+    const calledWith: Array<{ homeDir?: string; platform?: NodeJS.Platform }> = [];
+    const res = await installAgentCli('copilot-sdk', {
+      deps: {
+        platform: 'win32',
+        arch: 'x64',
+        homeDir: 'C:\\Users\\alice',
+        resolvePackageRoot: (pkg) => (pkg === '@microsoft/copilot-sdk' ? '/fake/copilot-sdk' : null),
+        installCopilotCli: async (opts) => {
+          calledWith.push({ homeDir: opts.homeDir, platform: opts.platform });
+          opts.onProgress?.({ stage: AGENT_INSTALL_STAGE.DOWNLOADING, percent: 50 });
+          return { status: 'installed', path: 'C:\\Users\\alice\\.local\\bin\\copilot.exe' };
+        },
+        verifyInstalled: async () => ({ installed: true }),
+      },
+    });
+    expect(res.status).toBe(AGENT_INSTALL_STATUS.INSTALLED);
+    expect(calledWith).toEqual([{ homeDir: 'C:\\Users\\alice', platform: 'win32' }]);
+  });
+
+  it('surfaces clear Node.js/npm missing guidance when npm-based pi or deepseek-harness fails with ENOENT', async () => {
+    for (const [agentId, pkgPart] of [
+      ['pi', '@earendil-works/pi-coding-agent'],
+      ['deepseek-harness', '@deepseek-ai/dsh'],
+    ] as const) {
+      const res = await installAgentCli(agentId, {
+        deps: {
+          platform: 'win32',
+          homeDir: 'C:\\Users\\alice',
+          runCommand: async () => {
+            const err = new Error('spawn npm ENOENT') as NodeJS.ErrnoException;
+            err.code = 'ENOENT';
+            throw err;
+          },
+        },
+      });
+      expect(res.status).toBe(AGENT_INSTALL_STATUS.FAILED);
+      expect(res.error).toContain('Node.js/npm');
+      expect(res.error).toContain(pkgPart);
     }
   });
 });
