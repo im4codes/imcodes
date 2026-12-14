@@ -202,4 +202,30 @@ describe('explicit local session history within one main-session tree', () => {
     expect(readTail).toHaveBeenCalledTimes(2);
     expect(readTools).toHaveBeenCalledTimes(2);
   });
+  it('propagates persistent PROJECTION_BUSY cleanly to MCP session_history after bounded retry without JSONL fallback or unhandled rejection', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    const busyErr = new TimelinePreferredReadError(TIMELINE_HISTORY_ERROR_REASONS.PROJECTION_BUSY);
+    const readJsonl = vi.spyOn(timelineStore, 'read');
+    const readTail = vi.spyOn(timelineStore, 'readCompletedTextTail').mockRejectedValue(busyErr);
+    const readTools = vi.spyOn(timelineStore, 'readByTypesPreferred').mockRejectedValue(busyErr);
+    try {
+      const handlers = createMemoryMcpToolHandlers(caller, { sendDeps: { listSessions: () => [session] } });
+      await expect(handlers[N.SESSION_TEXT_HISTORY]({ kind: 'text', sessionId: name, limit: 5 })).resolves.toMatchObject({
+        status: 'error',
+        reason: 'control_plane_unavailable',
+      });
+      await expect(handlers[N.SESSION_TEXT_HISTORY]({ kind: 'tool', sessionId: name, limit: 5 })).resolves.toMatchObject({
+        status: 'error',
+        reason: 'control_plane_unavailable',
+      });
+      expect(readTail).toHaveBeenCalledTimes(3);
+      expect(readTools).toHaveBeenCalledTimes(3);
+      expect(readJsonl).not.toHaveBeenCalled();
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
 });

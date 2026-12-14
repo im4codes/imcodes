@@ -14,6 +14,7 @@ import type {
   ProjectionWorkerRequestType,
   ProjectionWorkerResponse,
   TimelineProjectionCompletedText,
+  TimelineProjectionLatestEnvelope,
   TimelineProjectionNeedsWriterResult,
   TimelineProjectionQuery,
   TimelineProjectionQueryResult,
@@ -123,6 +124,7 @@ class TimelineProjectionClient {
   private readConsecutiveFailures = 0;
   private readCooldownUntil = 0;
   private writerSchemaReady = false;
+  private lifecycleGeneration = 0;
   private retentionStarted = false;
   private retentionRespawn?: NodeJS.Timeout;
 
@@ -159,6 +161,7 @@ class TimelineProjectionClient {
     // Still cooling down from a recent crash — fail fast without respawning so
     // we don't hot-loop spawning workers against a persistent fault.
     if (this.getRoleCooldownUntil(role) > Date.now()) return null;
+    const spawnGen = this.lifecycleGeneration;
     try {
       // Suppress the node:sqlite ExperimentalWarning at the worker boundary
       // (it fires on first node:sqlite load in every worker thread and floods
@@ -172,34 +175,35 @@ class TimelineProjectionClient {
         ['--disable-warning=ExperimentalWarning'],
       );
       worker.unref();
-      worker.on('message', (message: ProjectionWorkerResponse) => this.handleWorkerMessage(role, message));
+      worker.on('message', (message: ProjectionWorkerResponse) => this.handleWorkerMessage(role, worker, spawnGen, message));
       worker.on('error', (err) => {
-        if (this.getRoleWorker(role) !== worker) return;
+        if (this.getRoleWorker(role) !== worker || this.lifecycleGeneration !== spawnGen) return;
         logger.warn({ err, role }, 'TimelineProjection: worker failed');
         this.failAllPending(role, err instanceof Error ? err : new Error(String(err)));
         this.setRoleWorker(role, null);
-        this.scheduleWorkerCooldown(role);
+        this.scheduleWorkerCooldown(role, spawnGen);
       });
       worker.on('exit', (code) => {
-        if (this.getRoleWorker(role) !== worker) return;
+        if (this.getRoleWorker(role) !== worker || this.lifecycleGeneration !== spawnGen) return;
         if (code !== 0) {
           logger.warn({ code, role }, 'TimelineProjection: worker exited unexpectedly');
         }
         this.failAllPending(role, new Error(`timeline_projection_worker_exit:${code}`));
         this.setRoleWorker(role, null);
-        if (code !== 0) this.scheduleWorkerCooldown(role);
+        if (code !== 0) this.scheduleWorkerCooldown(role, spawnGen);
       });
       this.setRoleWorker(role, worker);
       return worker;
     } catch (err) {
       logger.warn({ err, role }, 'TimelineProjection: failed to start worker');
-      this.scheduleWorkerCooldown(role);
+      this.scheduleWorkerCooldown(role, spawnGen);
       return null;
     }
   }
 
   /** Start (or extend) the respawn cooldown after a worker fault. */
-  private scheduleWorkerCooldown(role: WorkerRole = 'writer'): void {
+  private scheduleWorkerCooldown(role: WorkerRole = 'writer', expectedGen = this.lifecycleGeneration): void {
+    if (this.lifecycleGeneration !== expectedGen) return;
     const failures = role === 'writer'
       ? (this.consecutiveFailures += 1)
       : (this.readConsecutiveFailures += 1);
@@ -212,7 +216,10 @@ class TimelineProjectionClient {
       this.cooldownUntil = until;
       if (this.retentionStarted) {
         clearTimeout(this.retentionRespawn);
-        this.retentionRespawn = setTimeout(() => this.ensureWorker('writer'), backoff + 1);
+        this.retentionRespawn = setTimeout(() => {
+          if (this.lifecycleGeneration !== expectedGen || !this.retentionStarted) return;
+          this.ensureWorker('writer');
+        }, backoff + 1);
         this.retentionRespawn.unref();
       }
     } else {
@@ -220,7 +227,13 @@ class TimelineProjectionClient {
     }
   }
 
-  private handleWorkerMessage(role: WorkerRole, message: ProjectionWorkerResponse): void {
+  private handleWorkerMessage(
+    role: WorkerRole,
+    worker: Worker,
+    spawnGen: number,
+    message: ProjectionWorkerResponse,
+  ): void {
+    if (this.getRoleWorker(role) !== worker || this.lifecycleGeneration !== spawnGen) return;
     // A response of any kind proves the (possibly just-respawned) worker is
     // alive again — clear the crash backoff so future faults start fresh.
     this.resetRoleCooldown(role);
@@ -274,8 +287,9 @@ class TimelineProjectionClient {
   private scheduleBackgroundSyncIfStale(
     sessionId: string,
     staleFileMeta: { size: number; mtimeMs: number } | undefined,
+    expectedGen: number,
   ): void {
-    if (!staleFileMeta) return;
+    if (!staleFileMeta || this.lifecycleGeneration !== expectedGen) return;
     void this.request(
       'syncIfStale',
       { sessionId, expectedSize: staleFileMeta.size, expectedMtimeMs: staleFileMeta.mtimeMs },
@@ -289,19 +303,29 @@ class TimelineProjectionClient {
   private async executeRead<
     TResult,
     TOp extends 'queryHistory' | 'queryByTypes' | 'queryCompletedTextTail' | 'queryLatest',
-  >(type: TOp, payload: ProjectionWorkerRequestMap[TOp]): Promise<TResult> {
+  >(type: TOp, payload: ProjectionWorkerRequestMap[TOp]): Promise<{ result: TResult; gen: number }> {
+    const requestGen = this.lifecycleGeneration;
     if (this.writerSchemaReady) {
       try {
-        const readResult = await this.request<TResult | { source: 'needs_writer' }, TOp>(
+        const readResult = await this.request<TResult | TimelineProjectionNeedsWriterResult, TOp>(
           type,
           payload,
           DEFAULT_QUERY_TIMEOUT_MS,
           'reader',
         );
+        if (this.lifecycleGeneration !== requestGen) {
+          throw new Error('timeline_projection_shutdown');
+        }
         if (!isNeedsWriterResult(readResult)) {
-          return readResult;
+          return { result: readResult, gen: requestGen };
         }
       } catch (err) {
+        if (
+          this.lifecycleGeneration !== requestGen
+          || (err instanceof Error && err.message === 'timeline_projection_shutdown')
+        ) {
+          throw err;
+        }
         if (this.isTransientRequestFailure(err)) {
           throw new TimelineProjectionBusyError();
         }
@@ -309,7 +333,8 @@ class TimelineProjectionClient {
       }
     }
     try {
-      return await this.request<TResult, TOp>(type, payload, DEFAULT_QUERY_TIMEOUT_MS, 'writer');
+      const writerResult = await this.request<TResult, TOp>(type, payload, DEFAULT_QUERY_TIMEOUT_MS, 'writer');
+      return { result: writerResult, gen: requestGen };
     } catch (err) {
       if (this.isTransientRequestFailure(err)) {
         throw new TimelineProjectionBusyError();
@@ -332,9 +357,9 @@ class TimelineProjectionClient {
 
   async queryHistory(query: ProjectionWorkerRequestMap['queryHistory']): Promise<TimelineEvent[] | null> {
     try {
-      const result = await this.executeRead<TimelineProjectionQueryResult, 'queryHistory'>('queryHistory', query);
+      const { result, gen } = await this.executeRead<TimelineProjectionQueryResult, 'queryHistory'>('queryHistory', query);
       if (isNeedsWriterResult(result)) return null;
-      this.scheduleBackgroundSyncIfStale(query.sessionId, result.staleFileMeta);
+      this.scheduleBackgroundSyncIfStale(query.sessionId, result.staleFileMeta, gen);
       return result.events;
     } catch (err) {
       if (err instanceof TimelineProjectionBusyError) throw err;
@@ -345,8 +370,15 @@ class TimelineProjectionClient {
 
   async queryLatest(sessionId: string): Promise<TimelineProjectionLatest | null> {
     try {
-      const result = await this.executeRead<TimelineProjectionLatest | null, 'queryLatest'>('queryLatest', { sessionId });
+      const { result, gen } = await this.executeRead<TimelineProjectionLatestEnvelope | TimelineProjectionLatest | null, 'queryLatest'>(
+        'queryLatest',
+        { sessionId, includeMeta: true },
+      );
       if (isNeedsWriterResult(result)) return null;
+      if (result && 'latest' in result) {
+        this.scheduleBackgroundSyncIfStale(sessionId, result.staleFileMeta, gen);
+        return result.latest;
+      }
       return result;
     } catch (err) {
       logger.debug({ err, sessionId }, 'TimelineProjection: queryLatest unavailable');
@@ -360,12 +392,12 @@ class TimelineProjectionClient {
 
   async queryCompletedTextTail(sessionId: string, limit = 50, options?: TimelineTextTailOptions): Promise<TimelineEvent[] | null> {
     try {
-      const result = await this.executeRead<TimelineProjectionCompletedText, 'queryCompletedTextTail'>(
+      const { result, gen } = await this.executeRead<TimelineProjectionCompletedText, 'queryCompletedTextTail'>(
         'queryCompletedTextTail',
         { sessionId, limit, ...(options ? { options } : {}) },
       );
       if (isNeedsWriterResult(result)) return null;
-      this.scheduleBackgroundSyncIfStale(sessionId, result.staleFileMeta);
+      this.scheduleBackgroundSyncIfStale(sessionId, result.staleFileMeta, gen);
       return result.events;
     } catch (err) {
       if (err instanceof TimelineProjectionBusyError) throw err;
@@ -376,9 +408,9 @@ class TimelineProjectionClient {
 
   async queryByTypes(query: ProjectionWorkerRequestMap['queryByTypes']): Promise<TimelineEvent[] | null> {
     try {
-      const result = await this.executeRead<TimelineProjectionQueryResult, 'queryByTypes'>('queryByTypes', query);
+      const { result, gen } = await this.executeRead<TimelineProjectionQueryResult, 'queryByTypes'>('queryByTypes', query);
       if (isNeedsWriterResult(result)) return null;
-      this.scheduleBackgroundSyncIfStale(query.sessionId, result.staleFileMeta);
+      this.scheduleBackgroundSyncIfStale(query.sessionId, result.staleFileMeta, gen);
       return result.events;
     } catch (err) {
       if (err instanceof TimelineProjectionBusyError) throw err;
@@ -463,6 +495,7 @@ class TimelineProjectionClient {
   }
 
   async shutdown(): Promise<void> {
+    this.lifecycleGeneration += 1;
     this.retentionStarted = false;
     clearTimeout(this.retentionRespawn);
     this.writerSchemaReady = false;

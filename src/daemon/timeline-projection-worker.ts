@@ -29,6 +29,7 @@ type ReadAccessDecision =
 const PROJECTION_VERSION = 1;
 const WORKER_BUSY_TIMEOUT_MS = 5000;
 const READ_ONLY_BUSY_TIMEOUT_MS = 4000;
+const COLD_REBUILD_WAIT_MS = 1_200;
 const PRUNE_DELETE_BATCH_SIZE = 5000;
 const QUERY_BY_TYPES_UNION_LIMIT = 20;
 const INCREMENTAL_VACUUM_MIN_FREELIST_PAGES = 64;
@@ -99,6 +100,7 @@ function timelineDir(): string {
 let db: DatabaseSyncInstance | null = null;
 const rebuildPromises = new Map<string, Promise<boolean>>();
 const sessionMutationGenerations = new Map<string, number>();
+const deletedSessions = new Set<string>();
 let writesSinceCheckpoint = 0;
 // Runtime constants are supplied by the client; this raw-TS entry has no runtime local imports.
 const retention = workerData?.retention as { configPath: string; dayMs: number; maxDays: number; retryMs: number; batchSize: number } | undefined;
@@ -279,8 +281,14 @@ function upsertSessionMeta(sessionId: string, meta: {
   );
 }
 
+function bumpSessionMutationGeneration(sessionId: string): number {
+  const next = (sessionMutationGenerations.get(sessionId) ?? 0) + 1;
+  sessionMutationGenerations.set(sessionId, next);
+  return next;
+}
+
 function deleteSessionRows(sessionId: string): void {
-  sessionMutationGenerations.set(sessionId, (sessionMutationGenerations.get(sessionId) ?? 0) + 1);
+  bumpSessionMutationGeneration(sessionId);
   const database = ensureDb();
   database.prepare('DELETE FROM timeline_projection_events WHERE session_id = ?').run(sessionId);
   database.prepare('DELETE FROM timeline_projection_sessions WHERE session_id = ?').run(sessionId);
@@ -411,6 +419,7 @@ async function rebuildSessionInternal(sessionId: string): Promise<boolean> {
       lastRebuiltAt: Date.now(),
     });
     const events = parseLinesAscending(sessionId);
+    bumpSessionMutationGeneration(sessionId);
     runInTransaction(() => {
       database.prepare('DELETE FROM timeline_projection_events WHERE session_id = ?').run(sessionId);
       let appendOrdinal = 0;
@@ -437,8 +446,10 @@ async function rebuildSessionInternal(sessionId: string): Promise<boolean> {
 }
 
 function scheduleSessionRebuild(sessionId: string): void {
+  if (deletedSessions.has(sessionId)) return;
   const scheduledGeneration = sessionMutationGenerations.get(sessionId) ?? 0;
   setImmediate(() => {
+    if (deletedSessions.has(sessionId)) return;
     if ((sessionMutationGenerations.get(sessionId) ?? 0) !== scheduledGeneration) return;
     void rebuildSessionInternal(sessionId).catch(() => {
       // Query paths must stay fast and fail-open; an explicit rebuild request or
@@ -513,7 +524,21 @@ async function syncSessionDelta(sessionId: string, meta: ProjectionSessionMeta):
   return true;
 }
 
-function prepareSqliteRead(sessionId: string): boolean {
+async function waitForBoundedRebuild(sessionId: string, timeoutMs: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      rebuildSessionInternal(sessionId).then(() => true),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function prepareSqliteRead(sessionId: string): Promise<boolean> {
   const meta = readSessionMeta(sessionId);
   const fileMeta = currentFileMeta(sessionId);
   if (!fileMeta.exists) {
@@ -521,10 +546,23 @@ function prepareSqliteRead(sessionId: string): boolean {
     return retentionCutoff !== null && readSessionMeta(sessionId) !== null;
   }
   if (!meta) {
-    scheduleSessionRebuild(sessionId);
-    return false;
+    if (deletedSessions.has(sessionId) || fileMeta.size === 0) {
+      return false;
+    }
+    const ready = await waitForBoundedRebuild(sessionId, COLD_REBUILD_WAIT_MS);
+    if (!ready) {
+      throw new Error('timeline_projection_timeout:cold_rebuild');
+    }
+    return true;
   }
   if (meta.status !== 'ready' || meta.projectionVersion !== PROJECTION_VERSION) {
+    if (meta.lastProjectedAppendOrdinal === 0) {
+      const ready = await waitForBoundedRebuild(sessionId, COLD_REBUILD_WAIT_MS);
+      if (!ready) {
+        throw new Error('timeline_projection_timeout:cold_rebuild');
+      }
+      return true;
+    }
     scheduleSessionRebuild(sessionId);
     return true;
   }
@@ -549,9 +587,9 @@ function readRetentionCutoffFromDb(database: DatabaseSyncInstance): number | nul
   }
 }
 
-function prepareReadAccess(sessionId: string): ReadAccessDecision {
+async function prepareReadAccess(sessionId: string): Promise<ReadAccessDecision> {
   if (!isReadOnlyWorker) {
-    return prepareSqliteRead(sessionId) ? { route: 'serve' } : { route: 'empty' };
+    return (await prepareSqliteRead(sessionId)) ? { route: 'serve' } : { route: 'empty' };
   }
   let meta: ProjectionSessionMeta | null;
   let database: DatabaseSyncInstance;
@@ -566,7 +604,10 @@ function prepareReadAccess(sessionId: string): ReadAccessDecision {
     if (!meta) return { route: 'empty' };
     return readRetentionCutoffFromDb(database) !== null ? { route: 'serve' } : { route: 'needs_writer' };
   }
-  if (!meta || meta.status !== 'ready' || meta.projectionVersion !== PROJECTION_VERSION) {
+  if (!meta) {
+    return fileMeta.size === 0 ? { route: 'empty' } : { route: 'needs_writer' };
+  }
+  if (meta.status !== 'ready' || meta.projectionVersion !== PROJECTION_VERSION) {
     return { route: 'needs_writer' };
   }
   if (meta.sourceFileSizeBytes !== fileMeta.size || meta.sourceFileMtimeMs !== fileMeta.mtimeMs) {
@@ -1005,6 +1046,7 @@ export function maybeIncrementalVacuum(
 }
 
 async function handleRecordAppendedEvent(event: TimelineEvent): Promise<boolean> {
+  deletedSessions.delete(event.sessionId);
   const fileMeta = currentFileMeta(event.sessionId);
   if (!fileMeta.exists) return false;
   const meta = readSessionMeta(event.sessionId);
@@ -1082,7 +1124,7 @@ async function handleQueryHistory(
   | { source: 'sqlite'; events: TimelineEvent[]; staleFileMeta?: { size: number; mtimeMs: number } }
   | { source: 'needs_writer' }
 > {
-  const access = prepareReadAccess(sessionId);
+  const access = await prepareReadAccess(sessionId);
   if (access.route === 'needs_writer') return { source: 'needs_writer' };
   if (access.route === 'empty') return { source: 'sqlite', events: [] };
   const boundedLimit = Math.max(1, Math.min(limit, 10_000));
@@ -1101,25 +1143,36 @@ async function handleQueryHistory(
   };
 }
 
-async function handleQueryLatest(sessionId: string): Promise<
+async function handleQueryLatest(sessionId: string, includeMeta = false): Promise<
   | { epoch: number; seq: number }
+  | { latest: { epoch: number; seq: number } | null; staleFileMeta?: { size: number; mtimeMs: number } }
   | null
   | { source: 'needs_writer' }
 > {
-  const access = prepareReadAccess(sessionId);
+  const access = await prepareReadAccess(sessionId);
   if (access.route === 'needs_writer') return { source: 'needs_writer' };
-  if (access.route === 'empty') return null;
+  if (access.route === 'empty') return includeMeta ? { latest: null } : null;
+  let latest: { epoch: number; seq: number } | null = null;
   const cursor = ensureDb().prepare('SELECT epoch, seq FROM timeline_projection_cursors WHERE session_id = ?').get(sessionId) as { epoch: number; seq: number } | undefined;
-  if (cursor) return cursor;
-  const row = ensureDb().prepare(`
-    SELECT epoch, seq
-    FROM timeline_projection_events
-    WHERE session_id = ?
-    ORDER BY append_ordinal DESC
-    LIMIT 1
-  `).get(sessionId) as Record<string, unknown> | undefined;
-  if (!row) return null;
-  return { epoch: Number(row.epoch), seq: Number(row.seq) };
+  if (cursor) {
+    latest = cursor;
+  } else {
+    const row = ensureDb().prepare(`
+      SELECT epoch, seq
+      FROM timeline_projection_events
+      WHERE session_id = ?
+      ORDER BY append_ordinal DESC
+      LIMIT 1
+    `).get(sessionId) as Record<string, unknown> | undefined;
+    if (row) {
+      latest = { epoch: Number(row.epoch), seq: Number(row.seq) };
+    }
+  }
+  if (!includeMeta) return latest;
+  return {
+    latest,
+    ...(access.staleFileMeta ? { staleFileMeta: access.staleFileMeta } : {}),
+  };
 }
 
 async function handleQueryCompletedTextTail(
@@ -1130,37 +1183,27 @@ async function handleQueryCompletedTextTail(
   | { source: 'sqlite'; events: TimelineEvent[]; staleFileMeta?: { size: number; mtimeMs: number } }
   | { source: 'needs_writer' }
 > {
-  const access = prepareReadAccess(sessionId);
+  const access = await prepareReadAccess(sessionId);
   if (access.route === 'needs_writer') return { source: 'needs_writer' };
   if (access.route === 'empty') return { source: 'sqlite', events: [] };
   const boundedLimit = Math.max(1, Math.min(limit, 500));
   const database = ensureDb();
   const boundary = options?.through;
-  let throughOrdinal: number | null = null;
-  if (boundary) {
-    const boundaryRow = database.prepare(`
-      SELECT MAX(append_ordinal) AS max_ordinal
-      FROM timeline_projection_events
-      WHERE session_id = ? AND ts = ? AND epoch = ? AND seq = ?
-    `).get(sessionId, boundary.ts, boundary.epoch, boundary.seq) as { max_ordinal: number | bigint | null } | undefined;
-    if (boundaryRow?.max_ordinal == null) {
-      return {
-        source: 'sqlite',
-        events: [],
-        ...(access.staleFileMeta ? { staleFileMeta: access.staleFileMeta } : {}),
-      };
-    }
-    throughOrdinal = Number(boundaryRow.max_ordinal);
-  }
   const hiddenFilter = options?.visibleOnly ? 'AND +hidden = 0' : '';
-  const throughFilter = throughOrdinal !== null ? 'AND +append_ordinal <= ?' : '';
-  const branchParams = (type: string): Array<string | number> => {
-    const p: Array<string | number> = [sessionId, type];
-    if (throughOrdinal !== null) p.push(throughOrdinal);
-    p.push(boundedLimit);
-    return p;
-  };
+  const throughCte = boundary
+    ? `WITH boundary AS (
+         SELECT COALESCE(MAX(append_ordinal), -1) AS max_ordinal
+         FROM timeline_projection_events
+         WHERE session_id = ? AND ts = ? AND epoch = ? AND seq = ?
+       )`
+    : '';
+  const throughFilter = boundary ? 'AND +append_ordinal <= (SELECT max_ordinal FROM boundary)' : '';
+  const branchParams = (type: string): Array<string | number> => [sessionId, type, boundedLimit];
+  const allParams: Array<string | number> = [];
+  if (boundary) allParams.push(sessionId, boundary.ts, boundary.epoch, boundary.seq);
+  allParams.push(...branchParams('user.message'), ...branchParams('assistant.text'), boundedLimit);
   const rows = database.prepare(`
+    ${throughCte}
     SELECT * FROM (
       SELECT * FROM (
         SELECT *
@@ -1191,7 +1234,7 @@ async function handleQueryCompletedTextTail(
     )
     ORDER BY ts DESC, append_ordinal DESC
     LIMIT ?
-  `).all(...branchParams('user.message'), ...branchParams('assistant.text'), boundedLimit) as Array<Record<string, unknown>>;
+  `).all(...allParams) as Array<Record<string, unknown>>;
   return {
     source: 'sqlite',
     events: rows.reverse().map(rowToEvent),
@@ -1211,7 +1254,7 @@ async function handleQueryByTypes(
   | { source: 'sqlite'; events: TimelineEvent[]; staleFileMeta?: { size: number; mtimeMs: number } }
   | { source: 'needs_writer' }
 > {
-  const access = prepareReadAccess(sessionId);
+  const access = await prepareReadAccess(sessionId);
   if (access.route === 'needs_writer') return { source: 'needs_writer' };
   if (access.route === 'empty') return { source: 'sqlite', events: [] };
   const uniqueTypes = Array.from(new Set(types));
@@ -1275,8 +1318,7 @@ async function handleQueryByTypes(
 async function handlePruneSessionToAuthoritative(sessionId: string, keepLast: number): Promise<boolean> {
   const database = ensureDb();
   const boundedKeep = Math.max(1, keepLast);
-  const gen = (sessionMutationGenerations.get(sessionId) ?? 0) + 1;
-  sessionMutationGenerations.set(sessionId, gen);
+  const gen = bumpSessionMutationGeneration(sessionId);
   const cutoffRow = database.prepare(`
     SELECT append_ordinal
     FROM timeline_projection_events
@@ -1289,7 +1331,12 @@ async function handlePruneSessionToAuthoritative(sessionId: string, keepLast: nu
     const minKeepOrdinal = Number(cutoffRow.append_ordinal);
     while (!retentionStopped && sessionMutationGenerations.get(sessionId) === gen) {
       let deletedInBatch = 0;
+      let abortedByMutation = false;
       runInTransaction(() => {
+        if (retentionStopped || sessionMutationGenerations.get(sessionId) !== gen) {
+          abortedByMutation = true;
+          return;
+        }
         const result = database.prepare(`
           DELETE FROM timeline_projection_events
           WHERE rowid IN (
@@ -1302,31 +1349,39 @@ async function handlePruneSessionToAuthoritative(sessionId: string, keepLast: nu
         `).run(sessionId, minKeepOrdinal, PRUNE_DELETE_BATCH_SIZE) as { changes?: number | bigint };
         deletedInBatch = Number(result.changes ?? 0);
       });
+      if (abortedByMutation) return false;
       totalDeleted += deletedInBatch;
       if (deletedInBatch < PRUNE_DELETE_BATCH_SIZE) break;
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
   }
-  if (retentionStopped || sessionMutationGenerations.get(sessionId) !== gen) {
+  let finalized = false;
+  runInTransaction(() => {
+    if (retentionStopped || sessionMutationGenerations.get(sessionId) !== gen) {
+      return;
+    }
+    finalized = true;
+    const meta = readSessionMeta(sessionId);
+    if (meta) {
+      const fileMeta = currentFileMeta(sessionId);
+      const latestRow = database.prepare(`
+        SELECT append_ordinal
+        FROM timeline_projection_events
+        WHERE session_id = ?
+        ORDER BY append_ordinal DESC
+        LIMIT 1
+      `).get(sessionId) as Record<string, unknown> | undefined;
+      upsertSessionMeta(sessionId, {
+        lastProjectedAppendOrdinal: Math.max(meta.lastProjectedAppendOrdinal, latestRow ? Number(latestRow.append_ordinal) : 0),
+        sourceFileSizeBytes: fileMeta.size,
+        sourceFileMtimeMs: fileMeta.mtimeMs,
+        status: fileMeta.exists ? 'ready' : 'missing',
+        lastRebuiltAt: meta.lastRebuiltAt,
+      });
+    }
+  });
+  if (!finalized) {
     return false;
-  }
-  const meta = readSessionMeta(sessionId);
-  if (meta) {
-    const fileMeta = currentFileMeta(sessionId);
-    const latestRow = database.prepare(`
-      SELECT append_ordinal
-      FROM timeline_projection_events
-      WHERE session_id = ?
-      ORDER BY append_ordinal DESC
-      LIMIT 1
-    `).get(sessionId) as Record<string, unknown> | undefined;
-    upsertSessionMeta(sessionId, {
-      lastProjectedAppendOrdinal: Math.max(meta.lastProjectedAppendOrdinal, latestRow ? Number(latestRow.append_ordinal) : 0),
-      sourceFileSizeBytes: fileMeta.size,
-      sourceFileMtimeMs: fileMeta.mtimeMs,
-      status: fileMeta.exists ? 'ready' : 'missing',
-      lastRebuiltAt: meta.lastRebuiltAt,
-    });
   }
   if (totalDeleted > 0) {
     writesSinceCheckpoint += 1;
@@ -1340,6 +1395,7 @@ async function handlePruneSessionToAuthoritative(sessionId: string, keepLast: nu
 
 async function handleDeleteSession(sessionId: string): Promise<boolean> {
   const database = ensureDb();
+  deletedSessions.add(sessionId);
   deleteSessionRows(sessionId);
   writesSinceCheckpoint += 1;
   const vac = maybeIncrementalVacuum(database);
@@ -1623,7 +1679,7 @@ async function handleRequest(message: WorkerRequest): Promise<unknown> {
     case 'queryHistory':
       return handleQueryHistory(message.payload.sessionId, message.payload.afterTs, message.payload.afterSeq, message.payload.epoch, message.payload.beforeTs, message.payload.limit);
     case 'queryLatest':
-      return handleQueryLatest(message.payload.sessionId);
+      return handleQueryLatest(message.payload.sessionId, Boolean(message.payload.includeMeta));
     case 'queryCompletedTextTail':
       return handleQueryCompletedTextTail(message.payload.sessionId, message.payload.limit, message.payload.options);
     case 'queryByTypes':
@@ -1631,6 +1687,7 @@ async function handleRequest(message: WorkerRequest): Promise<unknown> {
     case 'syncIfStale':
       return handleSyncIfStale(message.payload.sessionId, message.payload.expectedSize, message.payload.expectedMtimeMs);
     case 'rebuildSession': {
+      deletedSessions.delete(message.payload.sessionId);
       const existing = rebuildPromises.get(message.payload.sessionId);
       if (existing) return existing;
       try {

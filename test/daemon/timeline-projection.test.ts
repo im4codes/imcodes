@@ -430,4 +430,206 @@ describe('timeline projection', () => {
     await timelineProjection.drain(2000);
     expect(timelineProjection.getPendingCount()).toBe(0);
   }, 20_000);
+
+  it('preserves rebuilt 100 rows and cursor when multi-batch pruneSessionToAuthoritative interleaves with rebuildSession', async () => {
+    const { timelineProjection, timelineStore } = await loadModules();
+    const sessionId = 'projection_prune_rebuild_race';
+    const timelineFile = timelineStore.filePath(sessionId);
+    mkdirSync(join(tempHome!, '.imcodes', 'timeline'), { recursive: true });
+
+    const allLines: string[] = [];
+    for (let i = 1; i <= 12_000; i += 1) {
+      allLines.push(JSON.stringify(makeEvent(sessionId, i, 'assistant.text', { text: `row-${i}`, streaming: false }, 10_000 + i)));
+    }
+    writeFileSync(timelineFile, `${allLines.join('\n')}\n`);
+    expect(await timelineProjection.rebuildSession(sessionId)).toBe(true);
+
+    // Truncate authoritative JSONL to the last 100 events and interleave prune + rebuild
+    writeFileSync(timelineFile, `${allLines.slice(-100).join('\n')}\n`);
+    const [, rebuilt] = await Promise.all([
+      timelineProjection.pruneSessionToAuthoritative(sessionId, 100),
+      timelineProjection.rebuildSession(sessionId),
+    ]);
+    expect(rebuilt).toBe(true);
+    await timelineProjection.drain(2_000);
+
+    const rows = await timelineProjection.queryHistory({ sessionId, limit: 101 });
+    expect(rows).toHaveLength(100);
+    expect(rows?.[0]?.seq).toBe(11_901);
+    expect(rows?.[99]?.seq).toBe(12_000);
+    expect(await timelineProjection.queryLatest(sessionId)).toEqual({ epoch: 1, seq: 12_000 });
+  }, 20_000);
+
+  it('does not respawn writer when shutdown interrupts an in-flight readWorker query, and allows fresh requests afterward', async () => {
+    const { timelineProjection, timelineStore } = await loadModules();
+    const sessionId = 'projection_shutdown_inflight_read';
+    timelineStore.append(makeEvent(sessionId, 1, 'assistant.text', { text: 'hello', streaming: false }, 1000));
+    await timelineStore.flushSession(sessionId);
+    await timelineProjection.rebuildSession(sessionId);
+
+    // Warm readWorker so writerSchemaReady === true and readWorker exists
+    expect((await timelineProjection.queryHistory({ sessionId, limit: 10 }))?.map((e) => e.seq)).toEqual([1]);
+
+    const readWorker = (timelineProjection as unknown as { readWorker: { postMessage: (msg: unknown) => void } | null }).readWorker;
+    expect(readWorker).not.toBeNull();
+    // Hold the next readWorker request open without replying
+    readWorker!.postMessage = () => {};
+
+    const inflight = timelineProjection.queryHistory({ sessionId, limit: 10 });
+    expect(timelineProjection.getPendingCount()).toBe(1);
+
+    await timelineProjection.shutdown();
+    expect((timelineProjection as unknown as { worker: unknown }).worker).toBeNull();
+    expect((timelineProjection as unknown as { readWorker: unknown }).readWorker).toBeNull();
+    expect(timelineProjection.getPendingCount()).toBe(0);
+
+    await expect(inflight).resolves.toBeNull();
+    expect((timelineProjection as unknown as { worker: unknown }).worker).toBeNull();
+    expect((timelineProjection as unknown as { readWorker: unknown }).readWorker).toBeNull();
+
+    // Explicit query after shutdown lazily starts cleanly and serves data
+    expect((await timelineProjection.queryHistory({ sessionId, limit: 10 }))?.map((e) => e.seq)).toEqual([1]);
+  }, 15_000);
+
+  it('self-heals queryLatest on stale JSONL and avoids false empty on cold non-empty sessions while preserving empty on empty/deleted files', async () => {
+    const { timelineProjection, timelineStore } = await loadModules();
+    mkdirSync(join(tempHome!, '.imcodes', 'timeline'), { recursive: true });
+
+    // 1. Cold unprojected non-empty session: very first queryHistory and queryLatest return real data
+    const coldSession = 'projection_cold_first_read';
+    writeFileSync(
+      timelineStore.filePath(coldSession),
+      `${JSON.stringify(makeEvent(coldSession, 1, 'assistant.text', { text: 'cold-1', streaming: false }, 1000))}\n`,
+    );
+    expect((await timelineProjection.queryHistory({ sessionId: coldSession, limit: 10 }))?.map((e) => e.seq)).toEqual([1]);
+
+    const coldLatestSession = 'projection_cold_latest';
+    writeFileSync(
+      timelineStore.filePath(coldLatestSession),
+      `${JSON.stringify(makeEvent(coldLatestSession, 1, 'assistant.text', { text: 'cold-latest', streaming: false }, 1000))}\n`,
+    );
+    expect(await timelineProjection.queryLatest(coldLatestSession)).toEqual({ epoch: 1, seq: 1 });
+
+    // 2. Truly 0-byte empty file stays empty
+    const emptySession = 'projection_zero_byte_empty';
+    writeFileSync(timelineStore.filePath(emptySession), '');
+    expect(await timelineProjection.queryHistory({ sessionId: emptySession, limit: 10 })).toEqual([]);
+    expect(await timelineProjection.queryLatest(emptySession)).toBeNull();
+
+    // 3. Stale queryLatest-only self-heal from existing cursor (seq 1 -> 2)
+    const staleLatestSession = 'projection_stale_latest_only';
+    timelineStore.append(makeEvent(staleLatestSession, 1, 'assistant.text', { text: 'one', streaming: false }, 1000));
+    await timelineStore.flushSession(staleLatestSession);
+    await timelineProjection.rebuildSession(staleLatestSession);
+    expect(await timelineProjection.queryLatest(staleLatestSession)).toEqual({ epoch: 1, seq: 1 });
+
+    appendFileSync(
+      timelineStore.filePath(staleLatestSession),
+      `${JSON.stringify(makeEvent(staleLatestSession, 2, 'assistant.text', { text: 'two', streaming: false }, 1001))}\n`,
+    );
+    const latestDeadline = Date.now() + 5_000;
+    let healedLatest: { epoch: number; seq: number } | null = null;
+    while (Date.now() < latestDeadline) {
+      healedLatest = await timelineProjection.queryLatest(staleLatestSession);
+      if (healedLatest?.seq === 2) break;
+      await sleep(30);
+    }
+    expect(healedLatest).toEqual({ epoch: 1, seq: 2 });
+
+    // 4. Stale queryLatest-only self-heal starting from null cursor (0-row ready projection -> appended seq 1)
+    const nullCursorSession = 'projection_null_cursor_latest';
+    writeFileSync(timelineStore.filePath(nullCursorSession), '');
+    expect(await timelineProjection.rebuildSession(nullCursorSession)).toBe(true);
+    expect(await timelineProjection.queryLatest(nullCursorSession)).toBeNull();
+
+    appendFileSync(
+      timelineStore.filePath(nullCursorSession),
+      `${JSON.stringify(makeEvent(nullCursorSession, 1, 'assistant.text', { text: 'from-null', streaming: false }, 1002))}\n`,
+    );
+    const nullDeadline = Date.now() + 5_000;
+    let healedFromNull: { epoch: number; seq: number } | null = null;
+    while (Date.now() < nullDeadline) {
+      healedFromNull = await timelineProjection.queryLatest(nullCursorSession);
+      if (healedFromNull?.seq === 1) break;
+      await sleep(30);
+    }
+    expect(healedFromNull).toEqual({ epoch: 1, seq: 1 });
+  }, 15_000);
+
+  it('serves ready-session reads via readWorker while writer worker is blocked on another session lock', async () => {
+    const { timelineProjection, timelineStore } = await loadModules();
+    const readySession = 'projection_causal_read';
+    const blockedSession = 'projection_causal_write';
+    timelineStore.append(makeEvent(readySession, 1, 'user.message', { text: 'hello' }, 1000));
+    timelineStore.append(makeEvent(readySession, 2, 'assistant.text', { text: 'world', streaming: false }, 1001));
+    timelineStore.append(makeEvent(blockedSession, 1, 'assistant.text', { text: 'other', streaming: false }, 1002));
+    await timelineStore.flushSession(readySession);
+    await timelineStore.flushSession(blockedSession);
+    await timelineProjection.rebuildSession(readySession);
+    await timelineProjection.rebuildSession(blockedSession);
+
+    // Warm readWorker (writerSchemaReady = true)
+    expect((await timelineProjection.queryHistory({ sessionId: readySession, limit: 10 }))?.map((e) => e.seq)).toEqual([1, 2]);
+
+    const blocker = new DatabaseSync(dbPath!);
+    blocker.exec('BEGIN IMMEDIATE');
+    let writerFinished = false;
+    try {
+      const blockedWrite = timelineProjection.deleteSession(blockedSession).then(() => {
+        writerFinished = true;
+      });
+      await sleep(50);
+      expect(writerFinished).toBe(false);
+
+      // All 4 read queries on readySession must resolve while writer is still blocked behind blocker lock
+      const [hist, byTypes, completedTail, latest] = await Promise.all([
+        timelineProjection.queryHistory({ sessionId: readySession, limit: 10 }),
+        timelineProjection.queryByTypes({ sessionId: readySession, types: ['user.message', 'assistant.text'], limit: 10 }),
+        timelineProjection.queryCompletedTextTail(readySession, 10, { visibleOnly: true }),
+        timelineProjection.queryLatest(readySession),
+      ]);
+      expect(writerFinished).toBe(false);
+      expect(hist?.map((e) => e.seq)).toEqual([1, 2]);
+      expect(byTypes?.map((e) => e.seq)).toEqual([1, 2]);
+      expect(completedTail?.map((e) => e.seq)).toEqual([1, 2]);
+      expect(latest).toEqual({ epoch: 1, seq: 2 });
+
+      blocker.exec('ROLLBACK');
+      await blockedWrite;
+      expect(writerFinished).toBe(true);
+    } finally {
+      try { blocker.close(); } catch { /* ignore */ }
+    }
+  }, 15_000);
+
+  it('keeps through cutoff atomic in single-statement CTE even when concurrent rebuild renumbers ordinals', async () => {
+    const { timelineProjection, timelineStore } = await loadModules();
+    const sessionId = 'projection_through_cte_snapshot';
+    const timelineFile = timelineStore.filePath(sessionId);
+    mkdirSync(join(tempHome!, '.imcodes', 'timeline'), { recursive: true });
+
+    const lines: string[] = [];
+    for (let i = 1; i <= 10; i += 1) {
+      lines.push(JSON.stringify(makeEvent(sessionId, i, i % 2 === 0 ? 'assistant.text' : 'user.message', { text: `msg-${i}`, streaming: false }, 1000 + i)));
+    }
+    writeFileSync(timelineFile, `${lines.join('\n')}\n`);
+    expect(await timelineProjection.rebuildSession(sessionId)).toBe(true);
+
+    // Warm reader then simulate truncate + rebuild renumbering cutoff seq=10 -> ordinal 1 and adding seq=11 -> ordinal 2
+    expect(await timelineStore.readCompletedTextTail(sessionId, 5, { visibleOnly: true, through: { epoch: 1, seq: 10, ts: 1010 } })).toHaveLength(5);
+    const renumbered = [
+      lines[9]!,
+      JSON.stringify(makeEvent(sessionId, 11, 'assistant.text', { text: 'post-cutoff-11', streaming: false }, 1011)),
+    ];
+    writeFileSync(timelineFile, `${renumbered.join('\n')}\n`);
+
+    const [, tailAfterRebuild] = await Promise.all([
+      timelineProjection.rebuildSession(sessionId),
+      timelineStore.readCompletedTextTail(sessionId, 10, { visibleOnly: true, through: { epoch: 1, seq: 10, ts: 1010 } }),
+    ]);
+    expect(tailAfterRebuild.every((e) => e.seq <= 10)).toBe(true);
+
+    const postRebuildTail = await timelineStore.readCompletedTextTail(sessionId, 10, { visibleOnly: true, through: { epoch: 1, seq: 10, ts: 1010 } });
+    expect(postRebuildTail.map((e) => e.seq)).toEqual([10]);
+  }, 15_000);
 });

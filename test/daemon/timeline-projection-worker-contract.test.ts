@@ -1010,4 +1010,77 @@ describe('timeline projection worker contract', () => {
       expect(vi.getTimerCount()).toBe(0);
     }
   }, 20_000);
+
+  it('overlaps real large-WAL background checkpoint with concurrent readOnly queries and truncates WAL cleanly', async () => {
+    const { request, workerMod, dbPath } = await loadWorker();
+    expect((await request({ id: 'init-real-ckpt', type: 'queryHistory', payload: { sessionId: 'none', limit: 1 } })).ok).toBe(true);
+
+    const timelineDir = join(tempHome!, '.imcodes', 'timeline');
+    mkdirSync(timelineDir, { recursive: true });
+    const sessionId = 's_real_overlap';
+    const bigText = 'overlap-'.repeat(220);
+
+    const readerHold = new DatabaseSync(dbPath, { readOnly: true });
+    readerHold.exec('BEGIN; SELECT COUNT(*) FROM timeline_projection_sessions;');
+    const seeder = new DatabaseSync(dbPath);
+    seeder.exec('PRAGMA wal_autocheckpoint = 0;');
+    const insert = seeder.prepare(`INSERT INTO timeline_projection_events
+      (session_id, append_ordinal, event_id, ts, seq, epoch, type, source, confidence, text, payload_json, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, 1, ?, 'daemon', 'high', ?, ?, ?, ?)`);
+    seeder.prepare(`INSERT INTO timeline_projection_sessions VALUES (?, 1600, 0, 0, 1, 'ready', NULL)`).run(sessionId);
+    seeder.exec('BEGIN');
+    for (let i = 1; i <= 1600; i += 1) {
+      const type = i <= 40 ? (i % 2 === 0 ? 'assistant.text' : 'user.message') : 'tool.result';
+      insert.run(sessionId, i, `ov-${i}`, 10_000 + i, i, type, `${i}-${bigText}`, JSON.stringify({ text: `${i}-${bigText}`, streaming: false }), 10_000 + i, 10_000 + i);
+    }
+    seeder.exec('COMMIT');
+    seeder.close();
+    readerHold.exec('COMMIT;');
+    readerHold.close();
+
+    // Verify WAL > 512 frames before running real background checkpoint
+    expect(statSync(`${dbPath}-wal`).size).toBeGreaterThan(512 * 4096);
+
+    const readWorker = new DatabaseSync(dbPath, { readOnly: true });
+    readWorker.exec('PRAGMA busy_timeout = 4000; PRAGMA query_only = ON; PRAGMA cache_size = -16000; PRAGMA mmap_size = 268435456;');
+    try {
+      const maintPromise = workerMod.runDeferredMaintenance();
+      const qStart = Date.now();
+      const cteRows = readWorker.prepare(`
+        WITH boundary AS (
+          SELECT COALESCE(MAX(append_ordinal), -1) AS max_ordinal
+          FROM timeline_projection_events
+          WHERE session_id = ? AND ts = ? AND epoch = ? AND seq = ?
+        )
+        SELECT * FROM (
+          SELECT * FROM (
+            SELECT * FROM timeline_projection_events
+            WHERE session_id = ? AND type = ? AND +append_ordinal <= (SELECT max_ordinal FROM boundary)
+              AND text IS NOT NULL AND trim(text) <> ''
+            ORDER BY ts DESC, append_ordinal DESC LIMIT ?
+          )
+          UNION ALL
+          SELECT * FROM (
+            SELECT * FROM timeline_projection_events
+            WHERE session_id = ? AND type = ? AND +streaming = 0 AND +append_ordinal <= (SELECT max_ordinal FROM boundary)
+              AND text IS NOT NULL AND trim(text) <> ''
+            ORDER BY ts DESC, append_ordinal DESC LIMIT ?
+          )
+        ) ORDER BY ts DESC, append_ordinal DESC LIMIT ?
+      `).all(sessionId, 10_035, 1, 35, sessionId, 'user.message', 10, sessionId, 'assistant.text', 10, 10) as Array<Record<string, unknown>>;
+      expect(Date.now() - qStart).toBeLessThan(1_000);
+      expect(cteRows).toHaveLength(10);
+      expect(Number(cteRows[0]?.seq)).toBe(35);
+
+      await maintPromise;
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline && statSync(`${dbPath}-wal`).size > 0) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      expect(statSync(`${dbPath}-wal`).size).toBe(0);
+    } finally {
+      readWorker.close();
+      await request({ id: 'sd-real-overlap', type: 'shutdown', payload: {} });
+    }
+  }, 20_000);
 });

@@ -46,12 +46,17 @@ export interface TimelineProjectionNeedsWriterResult {
   source: 'needs_writer';
 }
 
+export interface TimelineProjectionLatestEnvelope {
+  latest: { epoch: number; seq: number } | null;
+  staleFileMeta?: { size: number; mtimeMs: number };
+}
+
 export interface ProjectionWorkerRequestMap {
   recordAppendedEvent: { event: TimelineEvent };
   queryHistory: TimelineProjectionQuery;
   queryByTypes: Required<Pick<TimelineProjectionQuery, 'sessionId' | 'types'>> & Omit<TimelineProjectionQuery, 'types'>;
   queryCompletedTextTail: { sessionId: string; limit?: number; options?: TimelineTextTailOptions };
-  queryLatest: { sessionId: string };
+  queryLatest: { sessionId: string; includeMeta?: boolean };
   syncIfStale: { sessionId: string; expectedSize: number; expectedMtimeMs: number };
   rebuildSession: { sessionId: string };
   pruneSessionToAuthoritative: { sessionId: string; keepLast: number };
@@ -66,7 +71,7 @@ export interface ProjectionWorkerResponseMap {
   queryHistory: TimelineProjectionQueryResult | TimelineProjectionNeedsWriterResult;
   queryByTypes: TimelineProjectionQueryResult | TimelineProjectionNeedsWriterResult;
   queryCompletedTextTail: TimelineProjectionCompletedText | TimelineProjectionNeedsWriterResult;
-  queryLatest: { epoch: number; seq: number } | TimelineProjectionNeedsWriterResult | null;
+  queryLatest: { epoch: number; seq: number } | TimelineProjectionLatestEnvelope | TimelineProjectionNeedsWriterResult | null;
   syncIfStale: boolean;
   rebuildSession: boolean;
   pruneSessionToAuthoritative: boolean;

@@ -51,7 +51,8 @@ import * as sessionStore from '../../src/store/session-store.js';
 import { FS_GENERIC_ERROR_CODES } from '../../shared/fs-error-codes.js';
 import { FS_SESSION_ROOT_PATH } from '../../src/shared/transport/fs.js';
 import { __resetSessionFileReadGrantsForTests } from '../../src/daemon/session-file-read-grants.js';
-import { timelineStore } from '../../src/daemon/timeline-store.js';
+import { TimelinePreferredReadError, timelineStore } from '../../src/daemon/timeline-store.js';
+import { TIMELINE_HISTORY_ERROR_REASONS } from '../../shared/timeline-history-errors.js';
 import { timelineEmitter } from '../../src/daemon/timeline-emitter.js';
 
 // Helper: make a Dirent-like object
@@ -1710,6 +1711,91 @@ describe('fs.ls handler', () => {
       ]));
     } finally {
       getSessionSpy.mockRestore();
+    }
+  });
+
+  it('retries transient PROJECTION_BUSY once and fails closed cleanly without JSONL fallback on persistent PROJECTION_BUSY in assistant file read grant', async () => {
+    const projectDir = path.join(homedir(), 'project');
+    const publishedFile = path.join(homedir(), 'worktrees', 'release', 'report.pdf');
+    vi.spyOn(sessionStore, 'getSession').mockReturnValue({ name: 'deck_project_brain', projectDir } as never);
+    vi.mocked(fsp.lstat).mockImplementation(makeMockLstatImpl({ isSymbolicLink: false, isFile: true }));
+    mockRealpath.mockImplementation(async (target) => String(target));
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    const readJsonl = vi.spyOn(timelineStore, 'read');
+
+    try {
+      const busyErr = new TimelinePreferredReadError(TIMELINE_HISTORY_ERROR_REASONS.PROJECTION_BUSY);
+      const readSpy = vi.spyOn(timelineStore, 'readByTypesPreferred')
+        .mockRejectedValueOnce(busyErr)
+        .mockResolvedValueOnce([{
+          eventId: 'assistant-busy-recover',
+          sessionId: 'deck_project_brain',
+          ts: Date.now(),
+          seq: 1,
+          epoch: 1,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'assistant.text',
+          payload: { text: `输出：\n${publishedFile}` },
+        }] as never);
+
+      handleWebCommand({
+        type: 'fs.read',
+        path: publishedFile,
+        requestId: 'read-busy-transient',
+        sessionName: 'deck_project_brain',
+        chatFileReference: true,
+        sharedActor: {
+          origin: 'shared-tab',
+          effectiveActorRole: 'participant',
+          snapshot: { target: { kind: 'session', sessionName: 'deck_project_brain' } },
+        },
+      }, mockServerLink as any);
+
+      await vi.waitFor(() => {
+        expect(mockPreviewCoordinator.handle).toHaveBeenCalledWith(publishedFile, 'read-busy-transient', expect.any(Function));
+      }, { timeout: 2_000 });
+      expect(readSpy).toHaveBeenCalledTimes(2);
+      expect(readJsonl).not.toHaveBeenCalled();
+
+      // Persistent PROJECTION_BUSY exhausts bounded retry (3 calls) and fails closed
+      sent.length = 0;
+      mockPreviewCoordinator.handle.mockClear();
+      __resetSessionFileReadGrantsForTests();
+      readSpy.mockClear();
+      readSpy.mockRejectedValue(busyErr);
+
+      handleWebCommand({
+        type: 'fs.read',
+        path: publishedFile,
+        requestId: 'read-busy-persistent',
+        sessionName: 'deck_project_brain',
+        chatFileReference: true,
+        sharedActor: {
+          origin: 'shared-tab',
+          effectiveActorRole: 'participant',
+          snapshot: { target: { kind: 'session', sessionName: 'deck_project_brain' } },
+        },
+      }, mockServerLink as any);
+
+      await vi.waitFor(() => {
+        expect(sent.length).toBe(1);
+      }, { timeout: 2_000 });
+      expect(readSpy).toHaveBeenCalledTimes(3);
+      expect(readJsonl).not.toHaveBeenCalled();
+      expect(mockPreviewCoordinator.handle).not.toHaveBeenCalled();
+      expect(sent[0]).toMatchObject({
+        type: 'fs.read_response',
+        requestId: 'read-busy-persistent',
+        status: 'error',
+        error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH,
+      });
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
     }
   });
 });

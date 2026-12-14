@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SessionRecord } from '../../src/store/session-store.js';
+import { TIMELINE_HISTORY_ERROR_REASONS } from '../../shared/timeline-history-errors.js';
 
 const { pairsForSessionMock } = vi.hoisted(() => ({
   pairsForSessionMock: vi.fn<(sessionName: string) => Array<{ state: { status: string; executor?: string; auditor?: string; brain?: string } }>>(() => []),
@@ -106,10 +107,24 @@ describe('daemon lifecycle push display helpers', () => {
     expect(readByTypesPreferred).not.toHaveBeenCalled();
   });
 
-  it('treats timeline read failures as missing push context', async () => {
-    readByTypesPreferred.mockRejectedValueOnce(new Error('timeline unavailable'));
+  it('treats timeline read failures and PROJECTION_BUSY as missing push context without unhandled rejections', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      readByTypesPreferred.mockRejectedValueOnce(new Error('timeline unavailable'));
+      await expect(getLastAssistantText('deck_alpha_brain')).resolves.toBeUndefined();
 
-    await expect(getLastAssistantText('deck_alpha_brain')).resolves.toBeUndefined();
+      const busyErr = Object.assign(new Error(TIMELINE_HISTORY_ERROR_REASONS.PROJECTION_BUSY), {
+        name: 'TimelinePreferredReadError',
+        reason: TIMELINE_HISTORY_ERROR_REASONS.PROJECTION_BUSY,
+      });
+      readByTypesPreferred.mockRejectedValueOnce(busyErr);
+      await expect(getLastAssistantText('deck_alpha_brain')).resolves.toBeUndefined();
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 
   it('lets Codex and continue watchdog recovery own silent active-turn recovery', () => {
