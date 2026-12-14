@@ -5061,21 +5061,34 @@ describe('remote desktop transport traffic', () => {
       expect(pointer.sent.length).toBeGreaterThan(fastBeforeFallback);
       expect(JSON.parse(pointer.sent.at(-1)!)).toMatchObject({ kind: REMOTE_DESKTOP_POINTER_KIND.MOVE, x: 0.85, y: 0.92 });
 
-      // 6. Short backpressure during trailing rAF (< 40ms) retains pending coords; bufferedamountlow drains it immediately
+      // 6. Short backpressure during trailing rAF (< 40ms) retains pending coords;
+      // bufferedamountlow drains it AND keeps a 1-frame window so a same-frame t=25 move waits for t=32 rAF!
       now += 100;
-      client.pointerMove(0.11, 0.22); // leading + reliable mirror at t=0
+      client.pointerMove(0.11, 0.22); // t=0 leading + reliable mirror
       now += 1;
-      client.pointerMove(0.77, 0.66); // queued final position
+      client.pointerMove(0.77, 0.66); // t=1 queued final position
       pointer.bufferedAmount = 1_000_000; // backpressure!
-      now += 15; // 16ms < 40ms reliable interval
+      now += 15; // t=16 < 40ms reliable interval
       animationFrames.at(-1)!(now);
       expect(JSON.parse(pointer.sent.at(-1)!)).toMatchObject({ x: 0.11, y: 0.22 });
       expect(JSON.parse(control.sent.at(-1)!)).toMatchObject({ x: 0.11, y: 0.22 });
-      // Drain backpressure -> bufferedamountlow sends retained (0.77, 0.66) without waiting or new pointerMove
+      // Drain backpressure at t=24 -> bufferedamountlow sends retained (0.77, 0.66) and arms next frame window
       pointer.bufferedAmount = 0;
-      now += 8;
+      now += 8; // t=24
       pointer.dispatchEvent(new Event('bufferedamountlow'));
       expect(JSON.parse(pointer.sent.at(-1)!)).toMatchObject({ kind: REMOTE_DESKTOP_POINTER_KIND.MOVE, x: 0.77, y: 0.66 });
+      const sentAfterLow = pointer.sent.length;
+      // Same-frame move at t=25 MUST coalesce into the armed frame and flush only on t=32 rAF (never [0, 24, 25])
+      now += 1; // t=25
+      client.pointerMove(0.88, 0.44);
+      expect(pointer.sent).toHaveLength(sentAfterLow);
+      now += 7; // t=32
+      animationFrames.at(-1)!(now);
+      expect(pointer.sent).toHaveLength(sentAfterLow + 1);
+      expect(JSON.parse(pointer.sent.at(-1)!)).toMatchObject({ kind: REMOTE_DESKTOP_POINTER_KIND.MOVE, x: 0.88, y: 0.44 });
+      // Quiet frame clears idle
+      now += 16;
+      animationFrames.at(-1)!(now);
 
       // 7. Persistent backpressure across 40ms without bufferedamountlow still delivers final coords via reliable 40ms fallback
       now += 100;
@@ -5089,8 +5102,35 @@ describe('remote desktop transport traffic', () => {
       vi.advanceTimersByTime(35);
       expect(JSON.parse(control.sent.at(-1)!)).toMatchObject({ kind: REMOTE_DESKTOP_POINTER_KIND.MOVE, x: 0.91, y: 0.81 });
       pointer.bufferedAmount = 0;
+      // Settle quiet frame back to idle
+      now += 16;
+      animationFrames.at(-1)!(now);
 
-      // 8. Losing control clears pending undelivered coords so a stale fallback timer cannot send later
+      // 8. Dual-channel sustained congestion for 1 full second uses bounded exponential backoff (no 1ms spin!) and recovers cleanly on control bufferedamountlow
+      const timerSpy = vi.spyOn(globalThis, 'setTimeout');
+      now += 100;
+      client.pointerMove(0.15, 0.15); // t=0 leading + reliable mirror succeeds
+      timerSpy.mockClear();
+      control.bufferedAmount = 1_000_000;
+      pointer.bufferedAmount = 1_000_000;
+      now += 1;
+      client.pointerMove(0.65, 0.75); // t=1 move then user stops
+      // Simulate time advancing 1024ms step by step while both channels stay blocked
+      for (let elapsed = 0; elapsed < 1024; elapsed += 16) {
+        now += 16;
+        vi.advanceTimersByTime(16);
+      }
+      // Exponential backoff (40, 80, 160, 320...) keeps timer scheduling to <= 8 attempts over 1024ms (never ~985 1ms retries)
+      expect(timerSpy.mock.calls.length).toBeLessThanOrEqual(8);
+      timerSpy.mockRestore();
+      // When control channel drains later and fires bufferedamountlow, the retained final coords deliver reliably
+      control.bufferedAmount = 0;
+      now += 400;
+      control.dispatchEvent(new Event('bufferedamountlow'));
+      expect(JSON.parse(control.sent.at(-1)!)).toMatchObject({ kind: REMOTE_DESKTOP_POINTER_KIND.MOVE, x: 0.65, y: 0.75 });
+      pointer.bufferedAmount = 0;
+
+      // 9. Losing control clears pending undelivered coords so a stale fallback timer cannot send later
       now += 100;
       client.pointerMove(0.44, 0.44);
       now += 1;

@@ -84,6 +84,7 @@ const DATA_BUFFER_HIGH_WATER_BYTES = 256 * 1024;
  * occasional correction.
  */
 const POINTER_RELIABLE_SYNC_INTERVAL_MS = 40;
+const POINTER_RETRY_MAX_BACKOFF_MS = 320;
 const HIDDEN_STATS_POLL_INTERVAL_MS = 5_000;
 const DATA_BUFFER_LOW_WATER_BYTES = 64 * 1024;
 // Let the server own the authoritative negotiation deadline and reason.  The
@@ -762,6 +763,9 @@ export class RemoteDesktopClient {
   private sequence = 0;
   private pointerFrame: number | null = null;
   private pointerFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  private pointerBackpressureWaiting = false;
+  private nextPointerRetryAt = Number.NEGATIVE_INFINITY;
+  private pointerRetryBackoffMs = POINTER_RELIABLE_SYNC_INTERVAL_MS;
   private localIceCandidates = 0;
   private remoteIceCandidates = 0;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
@@ -1304,6 +1308,12 @@ export class RemoteDesktopClient {
       y: Math.max(0, Math.min(1, y)),
     };
     const now = this.deps.now?.() ?? Date.now();
+    if (this.pointerBackpressureWaiting && now < this.nextPointerRetryAt) {
+      // Keep coalescing into the single pending slot while bounded backoff or
+      // bufferedamountlow awaits congestion relief.
+      this.schedulePointerFallback(now);
+      return;
+    }
     if (this.pointerFrame !== null) {
       // A frame callback that never fires — an occluded or throttled window,
       // a host that batches them away — would otherwise swallow every move
@@ -1311,7 +1321,10 @@ export class RemoteDesktopClient {
       // mirror already runs at rather than waiting for a frame that is not
       // coming, and arm a bounded fallback timer in case pointerMove stops.
       if (now - this.lastPointerFlushAt >= POINTER_RELIABLE_SYNC_INTERVAL_MS) {
-        this.flushPointerMove();
+        const delivered = this.flushPointerMove();
+        if (delivered && this.pointerFrame === null && !this.stopped) {
+          this.schedulePointerFrame();
+        }
       } else {
         this.schedulePointerFallback(now);
       }
@@ -1320,7 +1333,9 @@ export class RemoteDesktopClient {
     // Idle leading-edge dispatch: flush the first move immediately (0ms wait)
     // and open a 1-frame coalescing window until a quiet frame elapses.
     this.flushPointerMove();
-    this.schedulePointerFrame();
+    if (this.pointerFrame === null && !this.pointerBackpressureWaiting) {
+      this.schedulePointerFrame();
+    }
   }
 
   private schedulePointerFrame(): void {
@@ -1348,9 +1363,14 @@ export class RemoteDesktopClient {
 
   private schedulePointerFallback(now: number): void {
     if (!this.pendingPointerMove || this.pointerFallbackTimer !== null || this.stopped) return;
-    const anchor = Math.max(this.lastReliablePointerSyncAt, this.lastPointerFlushAt);
-    const elapsed = Number.isFinite(anchor) ? Math.max(0, now - anchor) : POINTER_RELIABLE_SYNC_INTERVAL_MS;
-    const delayMs = Math.max(1, POINTER_RELIABLE_SYNC_INTERVAL_MS - elapsed);
+    let delayMs: number;
+    if (this.pointerBackpressureWaiting && Number.isFinite(this.nextPointerRetryAt)) {
+      delayMs = Math.max(1, this.nextPointerRetryAt - now);
+    } else {
+      const anchor = Math.max(this.lastReliablePointerSyncAt, this.lastPointerFlushAt);
+      const elapsed = Number.isFinite(anchor) ? Math.max(0, now - anchor) : POINTER_RELIABLE_SYNC_INTERVAL_MS;
+      delayMs = Math.max(1, POINTER_RELIABLE_SYNC_INTERVAL_MS - elapsed);
+    }
     this.pointerFallbackTimer = setTimeout(() => {
       this.pointerFallbackTimer = null;
       if (!this.pendingPointerMove) return;
@@ -1358,7 +1378,10 @@ export class RemoteDesktopClient {
         this.clearPointerDeliveryState();
         return;
       }
-      this.flushPointerMove();
+      const delivered = this.flushPointerMove();
+      if (delivered && this.pointerFrame === null && !this.stopped) {
+        this.schedulePointerFrame();
+      }
     }, delayMs);
   }
 
@@ -1366,6 +1389,9 @@ export class RemoteDesktopClient {
     if (x !== undefined && y !== undefined) {
       // Discrete button/wheel events already carry newer pointer coordinates.
       this.pendingPointerMove = null;
+      this.pointerBackpressureWaiting = false;
+      this.nextPointerRetryAt = Number.NEGATIVE_INFINITY;
+      this.pointerRetryBackoffMs = POINTER_RELIABLE_SYNC_INTERVAL_MS;
       this.clearPointerFallbackTimer();
       return;
     }
@@ -2134,12 +2160,18 @@ export class RemoteDesktopClient {
         }
       });
     }
-    pointer.addEventListener('bufferedamountlow', () => {
-      if (this.stopped || this.pointerChannel !== pointer) return;
-      if (this.pendingPointerMove && this.canSendInput()) {
-        this.flushPointerMove();
+    const onBackpressureDrained = (channel: RTCDataChannel) => {
+      if (this.stopped) return;
+      if (channel !== this.pointerChannel && channel !== this.controlChannel) return;
+      if (!this.pointerBackpressureWaiting || !this.pendingPointerMove || !this.canSendInput()) return;
+      this.nextPointerRetryAt = Number.NEGATIVE_INFINITY;
+      const delivered = this.flushPointerMove();
+      if (delivered && this.pointerFrame === null && !this.stopped) {
+        this.schedulePointerFrame();
       }
-    });
+    };
+    pointer.addEventListener('bufferedamountlow', () => onBackpressureDrained(pointer));
+    control.addEventListener('bufferedamountlow', () => onBackpressureDrained(control));
     control.addEventListener('message', (event) => this.handleData(event.data));
     control.addEventListener('open', () => {
       this.sendControl({
@@ -2288,6 +2320,28 @@ export class RemoteDesktopClient {
       return false;
     }
     const now = this.deps.now?.() ?? Date.now();
+    const recordFailure = () => {
+      this.pendingPointerMove = move;
+      this.pointerBackpressureWaiting = true;
+      const reliableEligibleAt = Number.isFinite(this.lastReliablePointerSyncAt)
+        ? this.lastReliablePointerSyncAt + POINTER_RELIABLE_SYNC_INTERVAL_MS
+        : now;
+      if (now < reliableEligibleAt) {
+        // Target the remainder of the active 40ms reliable-mirror window first.
+        this.nextPointerRetryAt = reliableEligibleAt;
+      } else {
+        const backoff = this.pointerRetryBackoffMs;
+        this.nextPointerRetryAt = now + backoff;
+        this.pointerRetryBackoffMs = Math.min(POINTER_RETRY_MAX_BACKOFF_MS, backoff * 2);
+      }
+      this.schedulePointerFallback(now);
+    };
+    const resetBackpressureState = () => {
+      this.pointerBackpressureWaiting = false;
+      this.nextPointerRetryAt = Number.NEGATIVE_INFINITY;
+      this.pointerRetryBackoffMs = POINTER_RELIABLE_SYNC_INTERVAL_MS;
+      this.lastPointerFlushAt = now;
+    };
     let mirroredThisFlush = false;
     if (now - this.lastReliablePointerSyncAt >= POINTER_RELIABLE_SYNC_INTERVAL_MS
       && this.sendReliablePointerSync({
@@ -2306,24 +2360,16 @@ export class RemoteDesktopClient {
     }
     if (!isOpen(this.pointerChannel)) {
       this.pointerMoveChannelUnavailable += 1;
-      if (!mirroredThisFlush) {
-        this.pendingPointerMove = move;
-        this.schedulePointerFallback(now);
-      } else {
-        this.lastPointerFlushAt = now;
-      }
+      if (!mirroredThisFlush) recordFailure();
+      else resetBackpressureState();
       return mirroredThisFlush;
     }
     if (this.pointerChannel.bufferedAmount > DATA_BUFFER_HIGH_WATER_BYTES) {
       // Retain undelivered coordinates when the reliable channel could not
-      // mirror them yet, so bufferedamountlow or the 40ms tail delivers them.
+      // mirror them yet, so bufferedamountlow or bounded backoff delivers them.
       this.pointerMoveBackpressureDrops += 1;
-      if (!mirroredThisFlush) {
-        this.pendingPointerMove = move;
-        this.schedulePointerFallback(now);
-      } else {
-        this.lastPointerFlushAt = now;
-      }
+      if (!mirroredThisFlush) recordFailure();
+      else resetBackpressureState();
       return mirroredThisFlush;
     }
     if (this.sendPointer({
@@ -2333,16 +2379,12 @@ export class RemoteDesktopClient {
       ...move,
     })) {
       this.pointerMovesSent += 1;
-      this.lastPointerFlushAt = now;
+      resetBackpressureState();
       return true;
     }
     this.pointerMoveSendFailures += 1;
-    if (!mirroredThisFlush) {
-      this.pendingPointerMove = move;
-      this.schedulePointerFallback(now);
-    } else {
-      this.lastPointerFlushAt = now;
-    }
+    if (!mirroredThisFlush) recordFailure();
+    else resetBackpressureState();
     return mirroredThisFlush;
   }
 
@@ -3233,6 +3275,9 @@ export class RemoteDesktopClient {
 
   private clearPointerDeliveryState(): void {
     this.pendingPointerMove = null;
+    this.pointerBackpressureWaiting = false;
+    this.nextPointerRetryAt = Number.NEGATIVE_INFINITY;
+    this.pointerRetryBackoffMs = POINTER_RELIABLE_SYNC_INTERVAL_MS;
     this.clearPointerFallbackTimer();
     if (this.pointerFrame !== null) {
       const cancel = this.deps.cancelAnimationFrame
