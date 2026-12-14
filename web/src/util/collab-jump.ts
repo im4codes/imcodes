@@ -1,4 +1,5 @@
 import type { CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
+import { isValidImcodesSessionName } from '@shared/session-scope.js';
 
 export interface CollabJumpDeps {
   servers: readonly { id: string }[];
@@ -18,8 +19,9 @@ export function dispatchCollabJump(target: CollabJumpTarget, deps: CollabJumpDep
     deps.notifyUnavailable(target.serverName?.trim() || targetServerId);
     return false;
   }
-  const targetSession = typeof target.sessionName === 'string' && target.sessionName.trim()
-    ? target.sessionName.trim()
+  const rawSession = typeof target.sessionName === 'string' ? target.sessionName.trim() : '';
+  const targetSession = rawSession && isValidImcodesSessionName(rawSession)
+    ? rawSession
     : null;
   deps.navigateToTargetServerAndSession(targetServerId, targetSession);
   return true;

@@ -57,6 +57,25 @@ describe('classifyUserMessageOrigin', () => {
     expect(classifyUserMessageOrigin({ text: collabInbound })).toBe(CHAT_MESSAGE_ORIGINS.AGENT);
     expect(classifyUserMessageOrigin({ text: collabInbound.replace(/^\[From machine:/u, '[From machine (quoted):') }))
       .toBe(CHAT_MESSAGE_ORIGINS.USER);
+    const collabWithSeparators = buildCollabInboundMessageText({
+      messageId: 'msg_origin_sep',
+      correlationId: 'sync | messageId=42',
+      replyToMessageId: null,
+      fromServerId: 'srv_win',
+      fromServerName: '临平移动机房 (win)',
+      fromSession: 'deck_cd_brain',
+      fromProject: 'Ops · project: 华东',
+      toServerId: 'srv_211',
+      toSession: 'deck_codedeck_brain',
+      toProject: 'codedeck',
+      body: 'Body',
+      createdAt: 1,
+      expiresAt: 2,
+    });
+    expect(classifyUserMessageOrigin({ text: collabWithSeparators })).toBe(CHAT_MESSAGE_ORIGINS.AGENT);
+    expect(classifyUserMessageOrigin({
+      text: collabWithSeparators.replace('targetServer="srv_win"', 'targetServer=srv_win'),
+    })).toBe(CHAT_MESSAGE_ORIGINS.USER);
   });
 
   it('classifies daemon injections as system', () => {

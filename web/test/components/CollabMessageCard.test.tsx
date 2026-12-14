@@ -176,7 +176,7 @@ describe('CollabMessageCard via ChatView', () => {
     expect(() => fireEvent.click(jumpBtn!)).not.toThrow();
   });
 
-  it('does not render truncated or mismatched-server collab headers as clickable cards', () => {
+  it('does not render truncated, unquoted, or mismatched-server collab headers as clickable cards', () => {
     const truncated = makeCollabEvent({
       eventId: 'evt-trunc',
       textOverride: '[From machine: Host A (srv_a) · session: deck_a_brain · project: proj | messageId=m1 correlationId=c1]\nReply via collab_send(targetServer="srv_a"\n\nTruncated payload',
@@ -185,11 +185,15 @@ describe('CollabMessageCard via ChatView', () => {
       eventId: 'evt-mismatch',
       textOverride: '[From machine: Host A (srv_a) · session: deck_a_brain · project: proj | messageId=m1 correlationId=c1]\nReply via collab_send(targetServer="srv_evil", targetSession="deck_a_brain", correlationId="c1", replyToMessageId="m1", message=...)\n\nMismatched server',
     });
+    const unquoted = makeCollabEvent({
+      eventId: 'evt-unquoted',
+      textOverride: '[From machine: Host A (srv_a) · session: deck_a_brain · project: proj | messageId=m1 correlationId=c1]\nReply via collab_send(targetServer=srv_a, targetSession="deck_a_brain", correlationId="c1", replyToMessageId="m1", message=...)\n\nUnquoted payload',
+    });
 
     const view = render(
       <ChatView
         visible
-        events={[truncated, mismatched]}
+        events={[truncated, mismatched, unquoted]}
         loading={false}
         sessionId="deck_codedeck_brain"
         serverId="srv_linux_211"
@@ -201,9 +205,51 @@ describe('CollabMessageCard via ChatView', () => {
     expect(view.container.querySelector('.chat-collab-card-jump')).toBeNull();
     expect(view.container.textContent).toContain('Truncated payload');
     expect(view.container.textContent).toContain('Mismatched server');
+    expect(view.container.textContent).toContain('Unquoted payload');
   });
 
-  it('dispatches known remote server navigation and handles missing servers gracefully', () => {
+  it('preserves full project name with delimiter substrings and falls back from invalid deck_bad to replyTargetSession on jump', () => {
+    const onCollabJump = vi.fn();
+    const raw = buildCollabInboundMessageText({
+      messageId: 'msg_sep_ui',
+      correlationId: 'sync | messageId=42',
+      replyToMessageId: null,
+      replyToSession: 'deck_cd_brain',
+      fromServerId: 'srv_win_8435',
+      fromServerName: '临平移动机房 (win)',
+      fromSession: 'deck_bad',
+      fromProject: 'Ops · project: 华东',
+      toServerId: 'srv_linux_211',
+      toSession: 'deck_codedeck_brain',
+      toProject: 'codedeck',
+      body: 'Cross-machine delimiter test',
+      createdAt: 1,
+      expiresAt: 2,
+    });
+    const view = render(
+      <ChatView
+        visible
+        events={[makeCollabEvent({ eventId: 'evt-sep-ui', textOverride: raw })]}
+        loading={false}
+        sessionId="deck_codedeck_brain"
+        serverId="srv_linux_211"
+        onCollabJump={onCollabJump}
+      />,
+    );
+
+    const jumpBtn = view.container.querySelector('.chat-collab-card-jump') as HTMLButtonElement | null;
+    expect(jumpBtn).toBeTruthy();
+    expect(jumpBtn?.textContent).toContain('临平移动机房 (win) · Ops · project: 华东 · deck_cd_brain');
+    fireEvent.click(jumpBtn!);
+    expect(onCollabJump).toHaveBeenCalledWith({
+      serverId: 'srv_win_8435',
+      serverName: '临平移动机房 (win)',
+      sessionName: 'deck_cd_brain',
+      project: 'Ops · project: 华东',
+    });
+  });
+
+  it('dispatches known remote server navigation, rejects invalid session names, and handles missing servers gracefully', () => {
     const navigateToTargetServerAndSession = vi.fn();
     const notifyUnavailable = vi.fn();
 
@@ -213,6 +259,13 @@ describe('CollabMessageCard via ChatView', () => {
     )).toBe(true);
     expect(navigateToTargetServerAndSession).toHaveBeenCalledWith('srv_win_8435', 'deck_cd_brain');
     expect(notifyUnavailable).not.toHaveBeenCalled();
+
+    navigateToTargetServerAndSession.mockClear();
+    expect(dispatchCollabJump(
+      { serverId: 'srv_win_8435', serverName: '临平移动机房 (win)', sessionName: 'deck_bad', project: 'codedeck' },
+      { servers: [{ id: 'srv_win_8435' }], navigateToTargetServerAndSession, notifyUnavailable },
+    )).toBe(true);
+    expect(navigateToTargetServerAndSession).toHaveBeenCalledWith('srv_win_8435', null);
 
     expect(dispatchCollabJump(
       { serverId: 'srv_missing', serverName: 'Offline Box', sessionName: 'deck_cd_brain', project: 'codedeck' },

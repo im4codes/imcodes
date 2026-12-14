@@ -3,18 +3,19 @@
  * inbound envelopes produced by `buildCollabInboundMessageText` in
  * `shared/cross-server-collab.ts`.
  *
- * The parser is strictly anchored to the exact two-line header/reply banner at
- * byte 0 of the message, requires intact reply arguments (`targetServer`,
- * `correlationId`, `replyToMessageId`, `message=...`), and validates parity
- * between header identifiers and JSON-encoded reply parameters so truncated,
- * mismatched, or quoted envelopes are never misclassified as collab cards.
- * The wire text delivered to AI agents stays completely unchanged.
+ * Parsing starts with the strictly structured Line 2 JSON-encoded reply call
+ * (`Reply via collab_send(...)`) and anchors Line 1 (`[From machine: ...]`)
+ * against the sanitized Line 2 identifiers so separators inside valid project
+ * names (` · project: `) or correlation IDs (` | messageId=`) never split
+ * fields ambiguously, while truncated, unquoted, or mismatched envelopes are
+ * rejected fail-closed. The wire text delivered to AI agents stays unchanged.
  */
 import {
   COLLAB_LIMITS,
   COLLAB_MCP_TOOLS,
   sanitizeCollabBannerField,
 } from './cross-server-collab.js';
+import { isValidImcodesSessionName } from './session-scope.js';
 
 export interface ParsedCollabInboundMessage {
   fromServerName: string;
@@ -46,58 +47,14 @@ const HEADER_CORR_SEP = ' correlationId=';
 const HEADER_SESSION_SEP = ' · session: ';
 const HEADER_PROJECT_SEP = ' · project: ';
 const REPLY_PREFIX = `Reply via ${COLLAB_MCP_TOOLS.SEND}(`;
-
-function parseHeaderLine(line: string): {
-  fromServerName: string;
-  fromServerId: string;
-  fromSession: string;
-  fromProject: string;
-  messageId: string;
-  correlationId: string;
-} | null {
-  if (!line.startsWith(HEADER_PREFIX) || !line.endsWith(']')) return null;
-  const inner = line.slice(HEADER_PREFIX.length, -1);
-
-  const metaIdx = inner.lastIndexOf(HEADER_META_SEP);
-  if (metaIdx <= 0) return null;
-  const identityPart = inner.slice(0, metaIdx);
-  const metaPart = inner.slice(metaIdx + HEADER_META_SEP.length);
-
-  const corrIdx = metaPart.indexOf(HEADER_CORR_SEP);
-  if (corrIdx <= 0) return null;
-  const messageId = metaPart.slice(0, corrIdx).trim();
-  const correlationId = metaPart.slice(corrIdx + HEADER_CORR_SEP.length).trim();
-  if (!messageId || !correlationId) return null;
-
-  const projectIdx = identityPart.lastIndexOf(HEADER_PROJECT_SEP);
-  if (projectIdx <= 0) return null;
-  const beforeProject = identityPart.slice(0, projectIdx);
-  const fromProject = identityPart.slice(projectIdx + HEADER_PROJECT_SEP.length).trim();
-  if (!fromProject) return null;
-
-  const sessionIdx = beforeProject.lastIndexOf(HEADER_SESSION_SEP);
-  if (sessionIdx <= 0) return null;
-  const machinePart = beforeProject.slice(0, sessionIdx);
-  const fromSession = beforeProject.slice(sessionIdx + HEADER_SESSION_SEP.length).trim();
-  if (!fromSession) return null;
-
-  // Match the trailing ` (<serverId>)` cleanly even when `fromServerName` contains parentheses.
-  if (!machinePart.endsWith(')')) return null;
-  const idOpenIdx = machinePart.lastIndexOf(' (');
-  if (idOpenIdx <= 0) return null;
-  const fromServerName = machinePart.slice(0, idOpenIdx).trim();
-  const fromServerId = machinePart.slice(idOpenIdx + 2, -1).trim();
-  if (!fromServerName || !fromServerId || /[()]/u.test(fromServerId)) return null;
-
-  return {
-    fromServerName,
-    fromServerId,
-    fromSession,
-    fromProject,
-    messageId,
-    correlationId,
-  };
-}
+const ALLOWED_REPLY_KEYS = new Set([
+  'targetServer',
+  'targetSession',
+  'project',
+  'correlationId',
+  'replyToMessageId',
+  'message',
+]);
 
 function findReplyArgsEnd(replyLine: string, startIdx: number): number {
   let inString = false;
@@ -126,45 +83,52 @@ function parseReplyArgs(argsStr: string): Record<string, string> | null {
   const len = argsStr.length;
 
   while (i < len) {
-    while (i < len && (argsStr[i] === ' ' || argsStr[i] === ',')) i += 1;
-    if (i >= len) break;
+    if (count > 0) {
+      if (!argsStr.startsWith(', ', i)) return null;
+      i += 2;
+      if (i >= len) return null;
+    }
 
     const eqIdx = argsStr.indexOf('=', i);
     if (eqIdx <= i) return null;
-    const key = argsStr.slice(i, eqIdx).trim();
-    if (!key) return null;
+    const key = argsStr.slice(i, eqIdx);
+    if (!ALLOWED_REPLY_KEYS.has(key) || key in parsed) return null;
     i = eqIdx + 1;
 
-    if (argsStr[i] === '"') {
-      let endQuote = i + 1;
-      let escaped = false;
-      while (endQuote < len) {
-        const ch = argsStr[endQuote]!;
-        if (escaped) escaped = false;
-        else if (ch === '\\') escaped = true;
-        else if (ch === '"') break;
-        endQuote += 1;
-      }
-      if (endQuote >= len) return null;
-      const rawJson = argsStr.slice(i, endQuote + 1);
-      try {
-        const val = JSON.parse(rawJson);
-        if (typeof val !== 'string') return null;
-        parsed[key] = val;
-      } catch {
-        return null;
-      }
-      i = endQuote + 1;
-    } else {
-      let commaIdx = argsStr.indexOf(',', i);
-      if (commaIdx === -1) commaIdx = len;
-      parsed[key] = argsStr.slice(i, commaIdx).trim();
-      i = commaIdx;
+    if (key === 'message') {
+      if (argsStr.slice(i) !== '...') return null;
+      parsed[key] = '...';
+      i = len;
+      count += 1;
+      break;
     }
+
+    // All non-sentinel parameters in `buildCollabInboundMessageText` MUST be JSON strings.
+    if (argsStr[i] !== '"') return null;
+    let endQuote = i + 1;
+    let escaped = false;
+    while (endQuote < len) {
+      const ch = argsStr[endQuote]!;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') break;
+      endQuote += 1;
+    }
+    if (endQuote >= len) return null;
+
+    const rawJson = argsStr.slice(i, endQuote + 1);
+    try {
+      const val = JSON.parse(rawJson);
+      if (typeof val !== 'string') return null;
+      parsed[key] = val;
+    } catch {
+      return null;
+    }
+    i = endQuote + 1;
     count += 1;
   }
 
-  return count > 0 ? parsed : null;
+  return count > 0 && i === len ? parsed : null;
 }
 
 function parseReplyLine(line: string): {
@@ -182,6 +146,7 @@ function parseReplyLine(line: string): {
   const argsStr = line.slice(REPLY_PREFIX.length, closeIdx);
   const args = parseReplyArgs(argsStr);
   if (!args) return null;
+
   const replyTargetServer = args.targetServer;
   const replyCorrelationId = args.correlationId;
   const replyToMessageId = args.replyToMessageId;
@@ -191,6 +156,9 @@ function parseReplyLine(line: string): {
     || typeof replyToMessageId !== 'string' || !replyToMessageId.trim()
     || args.message !== '...'
   ) {
+    return null;
+  }
+  if (args.targetSession !== undefined && args.project !== undefined) {
     return null;
   }
 
@@ -212,6 +180,54 @@ function parseReplyLine(line: string): {
   };
 }
 
+function parseHeaderLine(
+  line: string,
+  expected: { serverId: string; messageId: string; correlationId: string; replyProject?: string },
+): {
+  fromServerName: string;
+  fromServerId: string;
+  fromSession: string;
+  fromProject: string;
+} | null {
+  if (!line.startsWith(HEADER_PREFIX)) return null;
+  const expectedMetaSuffix = `${HEADER_META_SEP}${expected.messageId}${HEADER_CORR_SEP}${expected.correlationId}]`;
+  if (!line.endsWith(expectedMetaSuffix) || line.length <= HEADER_PREFIX.length + expectedMetaSuffix.length) {
+    return null;
+  }
+
+  const identityPart = line.slice(HEADER_PREFIX.length, line.length - expectedMetaSuffix.length);
+  const serverAnchor = ` (${expected.serverId})${HEADER_SESSION_SEP}`;
+  const anchorIdx = identityPart.indexOf(serverAnchor);
+  if (anchorIdx <= 0) return null;
+
+  const fromServerName = identityPart.slice(0, anchorIdx).trim();
+  if (!fromServerName) return null;
+
+  const sessionAndProject = identityPart.slice(anchorIdx + serverAnchor.length);
+  const projectSepIdx = sessionAndProject.indexOf(HEADER_PROJECT_SEP);
+  if (projectSepIdx <= 0) return null;
+
+  const fromSession = sessionAndProject.slice(0, projectSepIdx).trim();
+  const fromProject = sessionAndProject.slice(projectSepIdx + HEADER_PROJECT_SEP.length).trim();
+  if (!fromSession || !fromProject) return null;
+
+  if (expected.replyProject !== undefined) {
+    const safeReplyProject = sanitizeCollabBannerField(
+      expected.replyProject,
+      'unknown-project',
+      COLLAB_LIMITS.MAX_PROJECT_CHARS,
+    );
+    if (safeReplyProject !== fromProject) return null;
+  }
+
+  return {
+    fromServerName,
+    fromServerId: expected.serverId,
+    fromSession,
+    fromProject,
+  };
+}
+
 /** Parse a cross-machine inbound collab envelope, or return null if text is not one. */
 export function parseCollabInboundMessage(text: string): ParsedCollabInboundMessage | null {
   if (typeof text !== 'string' || !text.startsWith(HEADER_PREFIX)) return null;
@@ -222,9 +238,6 @@ export function parseCollabInboundMessage(text: string): ParsedCollabInboundMess
     ? text.slice(0, firstBreak - 1)
     : text.slice(0, firstBreak);
 
-  const header = parseHeaderLine(headerLine);
-  if (!header) return null;
-
   const afterFirst = firstBreak + 1;
   const secondBreak = text.indexOf('\n', afterFirst);
   if (secondBreak <= afterFirst) return null;
@@ -232,20 +245,21 @@ export function parseCollabInboundMessage(text: string): ParsedCollabInboundMess
     ? text.slice(afterFirst, secondBreak - 1)
     : text.slice(afterFirst, secondBreak);
 
+  // Parse Line 2 first so its JSON-encoded IDs strictly anchor Line 1 delimiter scanning.
   const reply = parseReplyLine(replyLine);
   if (!reply) return null;
 
-  // Verify parity between the sanitized Line 1 banner and exact JSON-escaped Line 2 parameters
-  // (e.g., tabs in correlationId become spaces in Line 1 while staying exact in Line 2 JSON).
-  if (sanitizeCollabBannerField(reply.replyTargetServer, 'unknown-server', COLLAB_LIMITS.MAX_SERVER_CHARS) !== header.fromServerId) {
-    return null;
-  }
-  if (sanitizeCollabBannerField(reply.replyToMessageId, 'unknown-msg', COLLAB_LIMITS.MAX_ID_CHARS) !== header.messageId) {
-    return null;
-  }
-  if (sanitizeCollabBannerField(reply.replyCorrelationId, 'unknown-corr', COLLAB_LIMITS.MAX_ID_CHARS) !== header.correlationId) {
-    return null;
-  }
+  const expectedServerId = sanitizeCollabBannerField(reply.replyTargetServer, 'unknown-server', COLLAB_LIMITS.MAX_SERVER_CHARS);
+  const expectedMessageId = sanitizeCollabBannerField(reply.replyToMessageId, 'unknown-msg', COLLAB_LIMITS.MAX_ID_CHARS);
+  const expectedCorrelationId = sanitizeCollabBannerField(reply.replyCorrelationId, 'unknown-corr', COLLAB_LIMITS.MAX_ID_CHARS);
+
+  const header = parseHeaderLine(headerLine, {
+    serverId: expectedServerId,
+    messageId: expectedMessageId,
+    correlationId: expectedCorrelationId,
+    replyProject: reply.replyProject,
+  });
+  if (!header) return null;
 
   // Require the blank-line envelope separator (`\n\n` or `\r\n\r\n`) right after Line 2.
   let bodyStart = -1;
@@ -274,18 +288,16 @@ export function parseCollabInboundMessage(text: string): ParsedCollabInboundMess
   };
 }
 
-/** Resolve the best remote target (`serverId`, `sessionName`, `project`) for jumping to the peer conversation. */
+/** Resolve the best valid IM.codes target (`serverId`, `sessionName`, `project`) for jumping to the peer conversation. */
 export function resolveCollabJumpTarget(parsed: ParsedCollabInboundMessage): CollabJumpTarget {
   const serverId = (parsed.replyTargetServer ?? parsed.fromServerId).trim();
   const rawFromSession = parsed.fromSession.trim();
   const rawReplySession = parsed.replyTargetSession?.trim() ?? '';
-  const sessionName = /^deck_/u.test(rawFromSession)
+  const sessionName = isValidImcodesSessionName(rawFromSession)
     ? rawFromSession
-    : rawReplySession
+    : isValidImcodesSessionName(rawReplySession)
       ? rawReplySession
-      : rawFromSession && rawFromSession !== 'unknown-session'
-        ? rawFromSession
-        : null;
+      : null;
   const project = parsed.fromProject && parsed.fromProject !== 'unknown-project'
     ? parsed.fromProject
     : (parsed.replyProject ?? null);

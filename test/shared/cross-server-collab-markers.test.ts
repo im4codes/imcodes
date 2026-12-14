@@ -123,11 +123,53 @@ describe('cross-server-collab-markers', () => {
       project: 'myproj',
     });
 
-    // Non-deck unknown-session falls back to replyTargetSession when available
+    // Valid `deck_bad` prefix-lookalike falls back to valid replyTargetSession, while valid `deck_sub_*` keeps priority.
+    expect(resolveCollabJumpTarget({
+      ...parsedSub!,
+      fromSession: 'deck_bad',
+    }).sessionName).toBe('deck_cd_brain');
     expect(resolveCollabJumpTarget({
       ...parsedSub!,
       fromSession: 'external-runner',
     }).sessionName).toBe('deck_cd_brain');
+  });
+
+  it('handles protocol-delimiter substrings in project names and correlationId while rejecting unquoted reply args', () => {
+    const projectWithSep = buildCollabInboundMessageText({
+      messageId: 'msg_sep_1',
+      correlationId: 'sync | messageId=42',
+      replyToMessageId: null,
+      fromServerId: 'srv_win_1',
+      fromServerName: '临平移动机房 (win)',
+      fromSession: 'deck_cd_brain',
+      fromProject: 'Ops · project: 华东',
+      toServerId: 'srv_2',
+      toSession: 'deck_p_brain',
+      toProject: 'p',
+      body: 'Delimiter safety check',
+      createdAt: 1,
+      expiresAt: 2,
+    });
+    const parsedSep = parseCollabInboundMessage(projectWithSep);
+    expect(parsedSep).not.toBeNull();
+    expect(parsedSep).toMatchObject({
+      fromServerName: '临平移动机房 (win)',
+      fromServerId: 'srv_win_1',
+      fromSession: 'deck_cd_brain',
+      fromProject: 'Ops · project: 华东',
+      messageId: 'msg_sep_1',
+      correlationId: 'sync | messageId=42',
+    });
+    expect(resolveCollabJumpTarget(parsedSep!)).toEqual({
+      serverId: 'srv_win_1',
+      serverName: '临平移动机房 (win)',
+      sessionName: 'deck_cd_brain',
+      project: 'Ops · project: 华东',
+    });
+
+    // Unquoted reply args (`targetServer=srv_win_1` instead of JSON-quoted `"srv_win_1"`) MUST be rejected.
+    const unquotedTargetServer = projectWithSep.replace('targetServer="srv_win_1"', 'targetServer=srv_win_1');
+    expect(parseCollabInboundMessage(unquotedTargetServer)).toBeNull();
   });
 
   it('rejects loose prose, escaped quotes, truncated reply lines, and mismatched targetServer headers', () => {
@@ -162,5 +204,8 @@ describe('cross-server-collab-markers', () => {
     expect(parseCollabInboundMessage(`${headerLine}\nReply via collab_send(targetServer="srv_1", targetSession="deck_p_brain", correlationId="corr_other", replyToMessageId="msg_1", message=...)\n\nHello`)).toBeNull();
     // Malformed JSON inside targetServer
     expect(parseCollabInboundMessage(`${headerLine}\nReply via collab_send(targetServer="srv_1, correlationId="corr_1", replyToMessageId="msg_1", message=...)\n\nHello`)).toBeNull();
+    // Duplicate/unknown/missing-JSON-quote reply keys
+    expect(parseCollabInboundMessage(`${headerLine}\nReply via collab_send(targetServer=srv_1, targetSession="deck_p_brain", correlationId="corr_1", replyToMessageId="msg_1", message=...)\n\nHello`)).toBeNull();
+    expect(parseCollabInboundMessage(`${headerLine}\nReply via collab_send(targetServer="srv_1", targetSession="deck_p_brain", correlationId="corr_1", replyToMessageId="msg_1", message=done)\n\nHello`)).toBeNull();
   });
 });
