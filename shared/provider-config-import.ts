@@ -3,6 +3,7 @@ import {
   inferCcPresetAuthType,
   inferCcPresetProtocol,
   normalizeCcPresetBaseUrlForProtocol,
+  normalizeCcPresetCodexSupportsSearchTool,
   normalizeCcPresetCodexToolMode,
   normalizeCcPresetContextWindow,
   normalizeCcPresetInitMessage,
@@ -79,6 +80,7 @@ export interface ProviderConfigImportResult {
   disableResponseStorage?: boolean;
   requiresOpenaiAuth?: boolean;
   codexToolMode?: CcPresetCodexToolMode;
+  codexSupportsSearchTool?: boolean;
   httpHeaders?: Record<string, string>;
   contextWindow?: number;
   initMessage?: string;
@@ -212,6 +214,7 @@ function parseJsonPresetImport(trimmed: string): ProviderConfigImportResult {
     ? obj.requiresOpenaiAuth
     : undefined;
   const codexToolMode = normalizeCcPresetCodexToolMode(obj.codexToolMode);
+  const codexSupportsSearchTool = normalizeCcPresetCodexSupportsSearchTool(obj.codexSupportsSearchTool);
 
   const provisionalProtocol = inferCcPresetProtocol({
     env,
@@ -245,6 +248,7 @@ function parseJsonPresetImport(trimmed: string): ProviderConfigImportResult {
     ...(disableResponseStorage !== undefined ? { disableResponseStorage } : {}),
     ...(requiresOpenaiAuth !== undefined ? { requiresOpenaiAuth } : {}),
     ...(codexToolMode ? { codexToolMode } : {}),
+    ...(codexSupportsSearchTool !== undefined ? { codexSupportsSearchTool } : {}),
     ...(Array.isArray(obj.availableModels)
       ? {
           availableModels: obj.availableModels
@@ -283,6 +287,7 @@ function parseJsonPresetImport(trimmed: string): ProviderConfigImportResult {
     ...(disableResponseStorage !== undefined ? { disableResponseStorage } : {}),
     ...(requiresOpenaiAuth !== undefined ? { requiresOpenaiAuth } : {}),
     ...(codexToolMode ? { codexToolMode } : {}),
+    ...(codexSupportsSearchTool !== undefined ? { codexSupportsSearchTool } : {}),
     ...(httpHeaders ? { httpHeaders } : {}),
     ...(contextWindow ? { contextWindow } : {}),
     ...(preset.initMessage ? { initMessage: preset.initMessage } : {}),

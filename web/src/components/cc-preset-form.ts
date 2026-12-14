@@ -3,6 +3,7 @@ import {
   DEFAULT_CC_PRESET_CONTEXT_WINDOW as DEFAULT_CC_PRESET_CONTEXT_WINDOW_VALUE,
   getCcPresetEffectiveModel,
   normalizeCcPresetBaseUrlForProtocol,
+  normalizeCcPresetCodexSupportsSearchTool,
   normalizeCcPresetCodexToolMode,
   normalizeCcPresetContextWindow,
   normalizeCcPresetInitMessage,
@@ -43,6 +44,7 @@ export interface CcPresetDraft {
   disableResponseStorage?: boolean;
   requiresOpenaiAuth?: boolean;
   codexToolMode?: CcPresetCodexToolMode;
+  codexSupportsSearchTool?: boolean;
   token: string;
   model: string;
   contextWindow: string;
@@ -118,6 +120,7 @@ export function createCcPresetDraftFromPreset(preset: CcPresetEntry): CcPresetDr
     : (preset.env.ANTHROPIC_API_KEY ?? preset.env.ANTHROPIC_AUTH_TOKEN ?? preset.env.OPENAI_API_KEY ?? '');
 
   const codexToolMode = normalizeCcPresetCodexToolMode(preset.codexToolMode);
+  const codexSupportsSearchTool = normalizeCcPresetCodexSupportsSearchTool(preset.codexSupportsSearchTool);
 
   return {
     name: preset.name,
@@ -133,6 +136,7 @@ export function createCcPresetDraftFromPreset(preset: CcPresetEntry): CcPresetDr
       ? { requiresOpenaiAuth: preset.requiresOpenaiAuth }
       : {}),
     ...(codexToolMode ? { codexToolMode } : {}),
+    ...(codexSupportsSearchTool !== undefined ? { codexSupportsSearchTool } : {}),
     token,
     model: effectiveModel,
     contextWindow: effectiveContextWindow ? String(effectiveContextWindow) : DEFAULT_CC_PRESET_CONTEXT_WINDOW,
@@ -166,6 +170,9 @@ export function createCcPresetDraftFromImport(imported: ProviderConfigImportResu
       : {}),
     ...(normalizeCcPresetCodexToolMode(imported.codexToolMode)
       ? { codexToolMode: normalizeCcPresetCodexToolMode(imported.codexToolMode) }
+      : {}),
+    ...(normalizeCcPresetCodexSupportsSearchTool(imported.codexSupportsSearchTool) !== undefined
+      ? { codexSupportsSearchTool: normalizeCcPresetCodexSupportsSearchTool(imported.codexSupportsSearchTool) }
       : {}),
     token: imported.apiKey,
     model: imported.model || defaultModel,
@@ -227,6 +234,7 @@ export function buildCcPresetFromDraft(draft: CcPresetDraft): CcPresetEntry {
   const modelCatalogUrl = normalizeCcPresetModelCatalogUrl(draft.modelCatalogUrl);
   const reviewModel = draft.reviewModel?.trim() || undefined;
   const codexToolMode = normalizeCcPresetCodexToolMode(draft.codexToolMode);
+  const codexSupportsSearchTool = normalizeCcPresetCodexSupportsSearchTool(draft.codexSupportsSearchTool);
 
   const preset: CcPresetEntry = {
     name: draft.name.trim(),
@@ -244,6 +252,7 @@ export function buildCcPresetFromDraft(draft: CcPresetDraft): CcPresetEntry {
       ? { requiresOpenaiAuth: draft.requiresOpenaiAuth }
       : {}),
     ...(codexToolMode ? { codexToolMode } : {}),
+    ...(codexSupportsSearchTool !== undefined ? { codexSupportsSearchTool } : {}),
   };
   const contextWindow = parseInt(draft.contextWindow, 10);
   if (contextWindow) preset.contextWindow = contextWindow;

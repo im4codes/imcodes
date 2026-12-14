@@ -93,6 +93,7 @@ export function shouldGenerateCodexPresetCatalog(params: {
   models: readonly string[];
   contextWindow?: number;
   codexToolMode?: CcPresetCodexToolMode;
+  codexSupportsSearchTool?: boolean;
   builtInModels?: Iterable<string>;
   env?: Record<string, string | undefined>;
 }): boolean {
@@ -105,6 +106,7 @@ export function shouldGenerateCodexPresetCatalog(params: {
     return true;
   }
   if (params.codexToolMode !== undefined) return true;
+  if (params.codexSupportsSearchTool !== undefined) return true;
   // Only confirmed built-in Codex models (exact static CODEX_MODEL_IDS, live
   // model/list, or cached models_cache.json slugs) retain Codex's native
   // catalog when neither contextWindow nor codexToolMode is overridden. Custom
@@ -168,6 +170,7 @@ export function buildCodexPresetCatalogDocument(params: {
   models: readonly string[];
   contextWindow?: number;
   codexToolMode?: CcPresetCodexToolMode;
+  codexSupportsSearchTool?: boolean;
 }): CodexCatalogDocument | null {
   const uniqueModels = mergeCcPresetModelIds(undefined, params.models);
   if (uniqueModels.length === 0) return null;
@@ -201,7 +204,7 @@ export function buildCodexPresetCatalogDocument(params: {
       include_apps_usage_instructions: false,
       support_verbosity: true,
       default_verbosity: 'low',
-      supports_search_tool: toolMode === 'direct',
+      supports_search_tool: toolMode === 'direct' && params.codexSupportsSearchTool === true,
       supports_reasoning_summaries: true,
       supports_parallel_tool_calls: true,
       experimental_supported_tools: [],
@@ -225,6 +228,7 @@ export function ensureCodexPresetCatalogFileSync(params: {
   models: readonly string[];
   contextWindow?: number;
   codexToolMode?: CcPresetCodexToolMode;
+  codexSupportsSearchTool?: boolean;
 }): string | undefined {
   const doc = buildCodexPresetCatalogDocument(params);
   if (!doc) return undefined;

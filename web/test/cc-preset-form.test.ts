@@ -214,4 +214,49 @@ http_headers = { "X-Client" = "imcodes" }
     expect(importedDraft.codexToolMode).toBe('direct');
     expect(buildCcPresetFromDraft(importedDraft).codexToolMode).toBe('direct');
   });
+
+  it('preserves boolean codexSupportsSearchTool across draft, save, and JSON import roundtrip while dropping non-boolean values', async () => {
+    const {
+      buildCcPresetFromDraft,
+      createCcPresetDraftFromImport,
+      createCcPresetDraftFromPreset,
+    } = await import('../src/components/cc-preset-form.js');
+    const { parseProviderConfigImport } = await import('../../shared/provider-config-import.js');
+
+    for (const flag of [true, false] as const) {
+      const stored = {
+        name: `sc117-search-${String(flag)}`,
+        authType: 'openai' as const,
+        wireApi: 'responses' as const,
+        codexToolMode: 'direct' as const,
+        codexSupportsSearchTool: flag,
+        env: {
+          OPENAI_BASE_URL: 'https://sc117.example.com/v1',
+          OPENAI_API_KEY: 'sk-sc117',
+          OPENAI_MODEL: 'sc117-qwen4-27b',
+        },
+      };
+      const draft = createCcPresetDraftFromPreset(stored);
+      expect(draft.codexSupportsSearchTool).toBe(flag);
+      expect(buildCcPresetFromDraft(draft).codexSupportsSearchTool).toBe(flag);
+
+      const imported = parseProviderConfigImport(JSON.stringify(stored));
+      const importedDraft = createCcPresetDraftFromImport(imported);
+      expect(importedDraft.codexSupportsSearchTool).toBe(flag);
+      expect(buildCcPresetFromDraft(importedDraft).codexSupportsSearchTool).toBe(flag);
+    }
+
+    const malformedDraft = createCcPresetDraftFromPreset({
+      name: 'bad-search-flag',
+      authType: 'openai',
+      codexSupportsSearchTool: 'true' as unknown as boolean,
+      env: {
+        OPENAI_BASE_URL: 'https://sc117.example.com/v1',
+        OPENAI_API_KEY: 'sk-sc117',
+        OPENAI_MODEL: 'sc117-qwen4-27b',
+      },
+    });
+    expect(malformedDraft.codexSupportsSearchTool).toBeUndefined();
+    expect(buildCcPresetFromDraft({ ...malformedDraft, codexSupportsSearchTool: 1 as unknown as boolean }).codexSupportsSearchTool).toBeUndefined();
+  });
 });

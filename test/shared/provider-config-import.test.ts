@@ -275,4 +275,38 @@ wire_api = "responses"
     expect(piAiApiForCcPresetAuthType('openai', 'chat')).toBe('openai-completions');
     expect(piAiApiForCcPresetAuthType('openai', 'responses')).toBe('openai-responses');
   });
+
+  it('preserves boolean codexSupportsSearchTool and drops non-boolean values in JSON imports', () => {
+    const enabled = parseProviderConfigImport(JSON.stringify({
+      name: 'optin',
+      authType: 'openai',
+      wireApi: 'responses',
+      codexToolMode: 'direct',
+      codexSupportsSearchTool: true,
+      env: { OPENAI_BASE_URL: 'https://optin.example.com/v1', OPENAI_API_KEY: 'sk-1', OPENAI_MODEL: 'm1' },
+    }));
+    expect(enabled.codexSupportsSearchTool).toBe(true);
+    expect(enabled.preset?.codexSupportsSearchTool).toBe(true);
+
+    const disabled = parseProviderConfigImport(JSON.stringify({
+      name: 'explicit-false',
+      authType: 'openai',
+      wireApi: 'responses',
+      codexSupportsSearchTool: false,
+      env: { OPENAI_BASE_URL: 'https://off.example.com/v1', OPENAI_API_KEY: 'sk-2', OPENAI_MODEL: 'm2' },
+    }));
+    expect(disabled.codexSupportsSearchTool).toBe(false);
+    expect(disabled.preset?.codexSupportsSearchTool).toBe(false);
+
+    for (const bad of ['true', 1, null, { flag: true }]) {
+      const parsed = parseProviderConfigImport(JSON.stringify({
+        name: 'bad-flag',
+        authType: 'openai',
+        codexSupportsSearchTool: bad,
+        env: { OPENAI_BASE_URL: 'https://bad.example.com/v1', OPENAI_API_KEY: 'sk-3', OPENAI_MODEL: 'm3' },
+      }));
+      expect(parsed.codexSupportsSearchTool).toBeUndefined();
+      expect(parsed.preset?.codexSupportsSearchTool).toBeUndefined();
+    }
+  });
 });

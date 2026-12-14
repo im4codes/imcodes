@@ -9469,7 +9469,7 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
         effective_context_window_percent: 100,
         auto_compact_token_limit: 412_200,
         tool_mode: 'direct',
-        supports_search_tool: true,
+        supports_search_tool: false,
         shell_type: 'unified_exec',
         apply_patch_tool_type: 'freeform',
         web_search_tool_type: 'text_and_image',
@@ -9571,11 +9571,11 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
         context_window: 258_400,
         auto_compact_token_limit: 232_560,
         tool_mode: 'direct',
-        supports_search_tool: true,
+        supports_search_tool: false,
       });
 
       // 1b) Custom Codex-prefixed models (e.g. codex-team-model) without contextWindow/codexToolMode
-      // must STILL generate a catalog with 258400 + direct + supports_search_tool: true (never treated as built-in by prefix)
+      // must STILL generate a catalog with 258400 + direct + supports_search_tool: false (never treated as built-in by prefix)
       await provider.createSession({
         sessionKey: 'route-custom-codex-prefix',
         cwd: '/tmp/project',
@@ -9602,7 +9602,7 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
         context_window: 258_400,
         auto_compact_token_limit: 232_560,
         tool_mode: 'direct',
-        supports_search_tool: true,
+        supports_search_tool: false,
       });
 
       // 2) Built-in gpt-6-luna without contextWindow or codexToolMode preserves Codex native catalog
@@ -9650,6 +9650,83 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
         slug: 'gpt-6-luna',
         context_window: 258_400,
         auto_compact_token_limit: 232_560,
+        tool_mode: 'direct',
+        supports_search_tool: false,
+      });
+
+      // 4) Explicit codexSupportsSearchTool: true opts in ONLY when toolMode === 'direct',
+      // generates a distinct catalog path vs default false, and is forced false in code_mode_only
+      await provider.createSession({
+        sessionKey: 'route-opt-in-search',
+        cwd: '/tmp/project',
+        agentId: 'sc117-custom-no-window',
+        settings: {
+          codexModelProvider: {
+            providerId: 'optin_search',
+            baseUrl: 'https://relay.example.com/v1',
+            wireApi: 'responses',
+            models: ['sc117-custom-no-window'],
+            codexSupportsSearchTool: true,
+          },
+        },
+      });
+      await provider.send('route-opt-in-search', 'hello');
+      const reqOptInSearch = child.requests.filter((r) => r.method === 'thread/start').at(-1);
+      const cfgOptInSearch = reqOptInSearch?.params?.config as Record<string, any>;
+      expect(cfgOptInSearch.model_catalog_json).not.toBe(cfgCustomNoWin.model_catalog_json);
+      const docOptInSearch = JSON.parse(readFileSync(cfgOptInSearch.model_catalog_json, 'utf8'));
+      expect(docOptInSearch.models[0]).toMatchObject({
+        slug: 'sc117-custom-no-window',
+        tool_mode: 'direct',
+        supports_search_tool: true,
+      });
+
+      await provider.createSession({
+        sessionKey: 'route-code-mode-blocks-search',
+        cwd: '/tmp/project',
+        agentId: 'sc117-custom-no-window',
+        settings: {
+          codexModelProvider: {
+            providerId: 'code_mode_blocks_search',
+            baseUrl: 'https://relay.example.com/v1',
+            wireApi: 'responses',
+            models: ['sc117-custom-no-window'],
+            codexToolMode: 'code_mode_only',
+            codexSupportsSearchTool: true,
+          },
+        },
+      });
+      await provider.send('route-code-mode-blocks-search', 'hello');
+      const reqCodeModeSearch = child.requests.filter((r) => r.method === 'thread/start').at(-1);
+      const cfgCodeModeSearch = reqCodeModeSearch?.params?.config as Record<string, any>;
+      const docCodeModeSearch = JSON.parse(readFileSync(cfgCodeModeSearch.model_catalog_json, 'utf8'));
+      expect(docCodeModeSearch.models[0]).toMatchObject({
+        slug: 'sc117-custom-no-window',
+        tool_mode: 'code_mode_only',
+        supports_search_tool: false,
+      });
+
+      // 5) Built-in gpt-6-luna WITH codexSupportsSearchTool=true generates a custom catalog
+      await provider.createSession({
+        sessionKey: 'route-builtin-optin-search',
+        cwd: '/tmp/project',
+        agentId: 'gpt-6-luna',
+        settings: {
+          codexModelProvider: {
+            providerId: 'builtin_optin_search',
+            baseUrl: 'https://relay.example.com/v1',
+            wireApi: 'responses',
+            models: ['gpt-6-luna'],
+            codexSupportsSearchTool: true,
+          },
+        },
+      });
+      await provider.send('route-builtin-optin-search', 'hello');
+      const reqBuiltinOptIn = child.requests.filter((r) => r.method === 'thread/start').at(-1);
+      const cfgBuiltinOptIn = reqBuiltinOptIn?.params?.config as Record<string, any>;
+      const docBuiltinOptIn = JSON.parse(readFileSync(cfgBuiltinOptIn.model_catalog_json, 'utf8'));
+      expect(docBuiltinOptIn.models[0]).toMatchObject({
+        slug: 'gpt-6-luna',
         tool_mode: 'direct',
         supports_search_tool: true,
       });

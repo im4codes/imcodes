@@ -380,7 +380,7 @@ describe('process-mode claude-code & codex preset/model relaunch', () => {
     expect(storeMocks.records.get(cxName)?.presetContextWindow).toBe(458_000);
   });
 
-  it('generates catalog with 258400 and direct + supports_search_tool for un-windowed custom Codex-prefixed models like codex-team-model while keeping gpt-6-luna native', async () => {
+  it('generates catalog with 258400 and direct + supports_search_tool=false for un-windowed custom Codex-prefixed models like codex-team-model while keeping gpt-6-luna native', async () => {
     const { readFileSync } = await import('node:fs');
     await savePresets([
       {
@@ -424,7 +424,7 @@ describe('process-mode claude-code & codex preset/model relaunch', () => {
       context_window: 258_400,
       auto_compact_token_limit: 232_560,
       tool_mode: 'direct',
-      supports_search_tool: true,
+      supports_search_tool: false,
       shell_type: 'unified_exec',
       apply_patch_tool_type: 'freeform',
       web_search_tool_type: 'text_and_image',

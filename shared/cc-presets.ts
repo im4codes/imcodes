@@ -82,10 +82,15 @@ export interface CodexModelProviderConfig {
   contextWindow?: number;
   models?: string[];
   codexToolMode?: CcPresetCodexToolMode;
+  codexSupportsSearchTool?: boolean;
 }
 
 export function normalizeCcPresetCodexToolMode(raw: unknown): CcPresetCodexToolMode | undefined {
   return raw === 'code_mode_only' || raw === 'direct' ? raw : undefined;
+}
+
+export function normalizeCcPresetCodexSupportsSearchTool(raw: unknown): boolean | undefined {
+  return typeof raw === 'boolean' ? raw : undefined;
 }
 
 export interface CcPresetModelInfo {
@@ -107,6 +112,7 @@ export interface CcPreset {
   disableResponseStorage?: boolean;
   requiresOpenaiAuth?: boolean;
   codexToolMode?: CcPresetCodexToolMode;
+  codexSupportsSearchTool?: boolean;
   availableModels?: CcPresetModelInfo[];
   defaultModel?: string;
   lastDiscoveredAt?: number;

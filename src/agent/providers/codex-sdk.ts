@@ -106,6 +106,7 @@ import {
 import {
   mergeCcPresetModelIds,
   normalizeCcPresetBaseUrlForProtocol,
+  normalizeCcPresetCodexSupportsSearchTool,
   normalizeCcPresetCodexToolMode,
   normalizeCodexBaseUrl,
   normalizeCodexProviderId,
@@ -3113,11 +3114,14 @@ export class CodexSdkProvider implements TransportProvider {
         const contextWindow = resolveCodexPresetContextWindow(p, env) ?? existing?.contextWindow;
         const models = p.models?.length ? p.models : existing?.models;
         const codexToolMode = normalizeCcPresetCodexToolMode(p.codexToolMode) ?? existing?.codexToolMode;
+        const codexSupportsSearchTool = normalizeCcPresetCodexSupportsSearchTool(p.codexSupportsSearchTool)
+          ?? existing?.codexSupportsSearchTool;
         return {
           ...p,
           ...(contextWindow !== undefined ? { contextWindow } : {}),
           ...(models?.length ? { models } : {}),
           ...(codexToolMode ? { codexToolMode } : {}),
+          ...(codexSupportsSearchTool !== undefined ? { codexSupportsSearchTool } : {}),
         };
       }
     }
@@ -3136,6 +3140,9 @@ export class CodexSdkProvider implements TransportProvider {
         ...(contextWindow !== undefined ? { contextWindow } : {}),
         ...(existing?.models?.length ? { models: existing.models } : {}),
         ...(existing?.codexToolMode ? { codexToolMode: existing.codexToolMode } : {}),
+        ...(existing?.codexSupportsSearchTool !== undefined
+          ? { codexSupportsSearchTool: existing.codexSupportsSearchTool }
+          : {}),
       };
     }
     return existing;
@@ -5131,6 +5138,7 @@ export class CodexSdkProvider implements TransportProvider {
       models: catalogModels,
       contextWindow: configuredContextWindow,
       codexToolMode: provider.codexToolMode,
+      codexSupportsSearchTool: provider.codexSupportsSearchTool,
       builtInModels: this.cachedBuiltInModelIds,
       env: { ...process.env, ...sessionEnv },
     });
@@ -5144,6 +5152,9 @@ export class CodexSdkProvider implements TransportProvider {
           models: catalogModels,
           ...(effectiveContextWindow !== undefined ? { contextWindow: effectiveContextWindow } : {}),
           ...(provider.codexToolMode ? { codexToolMode: provider.codexToolMode } : {}),
+          ...(provider.codexSupportsSearchTool !== undefined
+            ? { codexSupportsSearchTool: provider.codexSupportsSearchTool }
+            : {}),
         })
       : undefined;
     const existingModelProviders = (baseConfig['model_providers'] as Record<string, unknown> | undefined) ?? {};

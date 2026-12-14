@@ -1585,6 +1585,7 @@ async function resolveProcessPresetLaunchState(opts: {
         models: codexCatalogModels,
         contextWindow: preset?.contextWindow,
         codexToolMode: preset?.codexToolMode,
+        codexSupportsSearchTool: preset?.codexSupportsSearchTool,
         env: { ...process.env, ...env },
       });
     const codexContextWindow = opts.agentType === 'codex'
@@ -1598,6 +1599,9 @@ async function resolveProcessPresetLaunchState(opts: {
           models: codexCatalogModels,
           ...(codexContextWindow !== undefined ? { contextWindow: codexContextWindow } : {}),
           ...(preset?.codexToolMode ? { codexToolMode: preset.codexToolMode } : {}),
+          ...(preset?.codexSupportsSearchTool !== undefined
+            ? { codexSupportsSearchTool: preset.codexSupportsSearchTool }
+            : {}),
         })
       : undefined;
     if (shouldSyncContextWindow) {

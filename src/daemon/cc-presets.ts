@@ -22,6 +22,7 @@ import {
   isCodexCompatibleCcPreset,
   mergeCcPresetModelIds,
   normalizeCcPresetBaseUrlForProtocol,
+  normalizeCcPresetCodexSupportsSearchTool,
   normalizeCcPresetCodexToolMode,
   normalizeCcPresetContextWindow,
   normalizeCcPresetInitMessage,
@@ -273,6 +274,7 @@ function normalizePreset(raw: unknown): CcPreset | null {
     ? record.requiresOpenaiAuth
     : undefined;
   const codexToolMode = normalizeCcPresetCodexToolMode(record.codexToolMode);
+  const codexSupportsSearchTool = normalizeCcPresetCodexSupportsSearchTool(record.codexSupportsSearchTool);
   return {
     name,
     env: envRecord,
@@ -289,6 +291,7 @@ function normalizePreset(raw: unknown): CcPreset | null {
     ...(typeof disableResponseStorage === 'boolean' ? { disableResponseStorage } : {}),
     ...(typeof requiresOpenaiAuth === 'boolean' ? { requiresOpenaiAuth } : {}),
     ...(codexToolMode ? { codexToolMode } : {}),
+    ...(codexSupportsSearchTool !== undefined ? { codexSupportsSearchTool } : {}),
     ...(availableModels?.length ? { availableModels } : {}),
     ...(defaultModel ? { defaultModel } : {}),
     ...(typeof record.lastDiscoveredAt === 'number' ? { lastDiscoveredAt: record.lastDiscoveredAt } : {}),
@@ -681,6 +684,7 @@ export async function getCodexPresetTransportConfig(presetName: string, requeste
 
   const codexModels = mergeCcPresetModelIds(model, availableModels);
   const codexToolMode = normalizeCcPresetCodexToolMode(preset.codexToolMode);
+  const codexSupportsSearchTool = normalizeCcPresetCodexSupportsSearchTool(preset.codexSupportsSearchTool);
 
   const codexModelProvider: CodexModelProviderConfig | undefined = normalizedBaseUrl ? {
     providerId,
@@ -695,6 +699,7 @@ export async function getCodexPresetTransportConfig(presetName: string, requeste
     ...(preset.contextWindow ? { contextWindow: preset.contextWindow } : {}),
     ...(codexModels.length ? { models: codexModels } : {}),
     ...(codexToolMode ? { codexToolMode } : {}),
+    ...(codexSupportsSearchTool !== undefined ? { codexSupportsSearchTool } : {}),
   } : undefined;
 
   const runtimeFacts = (model || normalizedBaseUrl || rawBaseUrl) ? [

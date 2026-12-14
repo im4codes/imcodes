@@ -1498,6 +1498,7 @@ experimental_bearer_token = "sk-slash-1"
           defaultModel: 'sc117-qwen4-27b',
           availableModels: [{ id: 'sc117-qwen4-27b' }, { id: 'qwen3.8-27b' }],
           codexToolMode: 'direct',
+          codexSupportsSearchTool: true,
           env: {
             OPENAI_BASE_URL: 'https://sc117.example.com/v1',
             OPENAI_API_KEY: 'sk-sc117',
@@ -1509,10 +1510,22 @@ experimental_bearer_token = "sk-slash-1"
           wireApi: 'responses',
           contextWindow: 300_000,
           codexToolMode: 'bogus_mode' as any,
+          codexSupportsSearchTool: 'true' as any,
           env: {
             OPENAI_BASE_URL: 'https://invalid.example.com/v1',
             OPENAI_API_KEY: 'sk-invalid',
             OPENAI_MODEL: 'custom-model-1',
+          },
+        },
+        {
+          name: 'legacy-no-search-flag',
+          authType: 'openai',
+          wireApi: 'responses',
+          contextWindow: 300_000,
+          env: {
+            OPENAI_BASE_URL: 'https://legacy.example.com/v1',
+            OPENAI_API_KEY: 'sk-legacy',
+            OPENAI_MODEL: 'legacy-model',
           },
         },
       ]);
@@ -1523,14 +1536,22 @@ experimental_bearer_token = "sk-slash-1"
         contextWindow: 458_000,
         models: ['sc117-qwen4-27b', 'qwen3.8-27b'],
         codexToolMode: 'direct',
+        codexSupportsSearchTool: true,
       });
 
       const invalidPreset = await getPreset('invalid-tool-mode');
       expect(invalidPreset?.codexToolMode).toBeUndefined();
+      expect(invalidPreset?.codexSupportsSearchTool).toBeUndefined();
       const invalidCfg = await getCodexPresetTransportConfig('invalid-tool-mode');
       expect(invalidCfg.codexModelProvider?.codexToolMode).toBeUndefined();
+      expect(invalidCfg.codexModelProvider?.codexSupportsSearchTool).toBeUndefined();
       expect(invalidCfg.codexModelProvider?.contextWindow).toBe(300_000);
       expect(invalidCfg.codexModelProvider?.models).toEqual(['custom-model-1']);
+
+      const legacyPreset = await getPreset('legacy-no-search-flag');
+      expect(legacyPreset?.codexSupportsSearchTool).toBeUndefined();
+      const legacyCfg = await getCodexPresetTransportConfig('legacy-no-search-flag');
+      expect(legacyCfg.codexModelProvider?.codexSupportsSearchTool).toBeUndefined();
     });
 
     it('writes distinct content-hashed model_catalog_json files into daemon home regardless of child/preset IMCODES_HOME and fills 258400 default when omitted', async () => {
@@ -1565,7 +1586,7 @@ experimental_bearer_token = "sk-slash-1"
         effective_context_window_percent: 100,
         auto_compact_token_limit: 412_200,
         tool_mode: 'direct',
-        supports_search_tool: true,
+        supports_search_tool: false,
         shell_type: 'unified_exec',
         apply_patch_tool_type: 'freeform',
         web_search_tool_type: 'text_and_image',
@@ -1586,9 +1607,37 @@ experimental_bearer_token = "sk-slash-1"
         tool_mode: 'code_mode_only',
         supports_search_tool: false,
       });
+
+      const pathOptIn = ensureCodexPresetCatalogFileSync({
+        models: ['model-a'],
+        contextWindow: 458_000,
+        codexSupportsSearchTool: true,
+      });
+      expect(pathOptIn).toBeTruthy();
+      expect(pathOptIn).not.toBe(pathA);
+      expect(JSON.parse(readFileSync(pathOptIn!, 'utf8')).models[0]).toMatchObject({
+        slug: 'model-a',
+        tool_mode: 'direct',
+        supports_search_tool: true,
+      });
+
+      const pathCodeModeBlocked = ensureCodexPresetCatalogFileSync({
+        models: ['model-b'],
+        codexToolMode: 'code_mode_only',
+        codexSupportsSearchTool: true,
+      });
+      expect(pathCodeModeBlocked).toBeTruthy();
+      expect(JSON.parse(readFileSync(pathCodeModeBlocked!, 'utf8')).models[0]).toMatchObject({
+        slug: 'model-b',
+        tool_mode: 'code_mode_only',
+        supports_search_tool: false,
+      });
+
       expect(ensureCodexPresetCatalogFileSync({ models: [], contextWindow: 458_000 })).toBeUndefined();
       expect(shouldGenerateCodexPresetCatalog({ models: ['gpt-6-luna'] })).toBe(false);
       expect(shouldGenerateCodexPresetCatalog({ models: ['gpt-6-luna'], codexToolMode: 'direct' })).toBe(true);
+      expect(shouldGenerateCodexPresetCatalog({ models: ['gpt-6-luna'], codexSupportsSearchTool: false })).toBe(true);
+      expect(shouldGenerateCodexPresetCatalog({ models: ['gpt-6-luna'], codexSupportsSearchTool: true })).toBe(true);
       expect(shouldGenerateCodexPresetCatalog({ models: ['sc117-qwen4-27b'] })).toBe(true);
       // Custom Codex-prefixed slugs without contextWindow/codexToolMode must NOT be misclassified as built-in models
       expect(shouldGenerateCodexPresetCatalog({ models: ['codex-team-model'] })).toBe(true);
