@@ -9,7 +9,11 @@ import { formatSessionTabLabel } from './format-label.js';
 import { getServerPresence, type UnifiedServerItem } from './unified-server-projection.js';
 import { safeLocalStorageSetItem, safeLocalStorageRemoveItem } from './local-storage-quota.js';
 import { isSubSessionName, isWorkerSessionName } from './session-list-merge.js';
-import { resolveSharedEntryForWorkspaceSession } from './shared-server-tabs.js';
+import {
+  filterActiveSharedEntriesForServer,
+  hasWholeServerShareGrant,
+  resolveSharedEntryForWorkspaceSession,
+} from './shared-server-tabs.js';
 import type { SessionInfo } from './types.js';
 
 export interface WorkspaceAggregateItem {
@@ -285,6 +289,37 @@ export function deriveAggregateDisplayLabel(input: {
   });
 }
 
+/**
+ * Shared authorization predicate for global-task brain summaries across the picker and
+ * aggregate tab resolver. Rejects `org_oversight` and non-main sessions unconditionally,
+ * enforces `server_share` on whole-server shares, and requires explicit main-session grants
+ * with a direct share scope on partial shared servers.
+ */
+export function isAuthorizedWorkspaceBrain(
+  brain: GlobalTaskBrainSummary,
+  server: UnifiedServerItem | undefined,
+  options?: {
+    serversLoaded?: boolean;
+    hasWholeServerGrant?: boolean;
+    allowedMainSessionNames?: ReadonlySet<string>;
+  },
+): boolean {
+  if (brain.accessScope === 'org_oversight') return false;
+  if (!isWorkspaceAggregateEligibleSessionName(brain.sessionName)) return false;
+  if (!server) {
+    if (options?.serversLoaded ?? true) return false;
+    return brain.accessScope === undefined || brain.accessScope === 'owner';
+  }
+  if (server.isSharedIn) {
+    if (options?.hasWholeServerGrant) {
+      return brain.accessScope === 'server_share';
+    }
+    if (!options?.allowedMainSessionNames?.has(brain.sessionName)) return false;
+    return brain.accessScope === 'session_share' || brain.accessScope === 'server_share';
+  }
+  return brain.accessScope === undefined || brain.accessScope === 'owner';
+}
+
 export function resolveWorkspaceAggregateTabs(params: {
   items: readonly WorkspaceAggregateItem[];
   servers: readonly UnifiedServerItem[];
@@ -311,17 +346,36 @@ export function resolveWorkspaceAggregateTabs(params: {
     sharedEntries,
     sharedEntriesLoaded = false,
     deniedSharedEntryIds,
-    subSessions,
   } = params;
 
   const serverById = new Map<string, UnifiedServerItem>();
-  for (const s of servers) serverById.set(s.id, s);
+  const shareScopeByServerId = new Map<string, { hasWholeGrant: boolean; allowedMainNames: Set<string> }>();
+  for (const s of servers) {
+    serverById.set(s.id, s);
+    if (s.isSharedIn && sharedEntries) {
+      const activeShared = filterActiveSharedEntriesForServer(sharedEntries, s.id, deniedSharedEntryIds);
+      const hasWholeGrant = hasWholeServerShareGrant(sharedEntries, s.id, deniedSharedEntryIds);
+      const allowedMainNames = new Set<string>();
+      for (const entry of activeShared) {
+        if (entry.target.kind === 'main' && isWorkspaceAggregateEligibleSessionName(entry.target.sessionName)) {
+          allowedMainNames.add(entry.target.sessionName);
+        }
+      }
+      shareScopeByServerId.set(s.id, { hasWholeGrant, allowedMainNames });
+    }
+  }
 
   const brainByKey = new Map<string, GlobalTaskBrainSummary>();
   for (const b of brains) {
-    if (b.accessScope === 'org_oversight') continue;
-    if (!isWorkspaceAggregateEligibleSessionName(b.sessionName)) continue;
-    if (serversLoaded && !serverById.has(b.serverId)) continue;
+    const server = serverById.get(b.serverId);
+    const shareScope = shareScopeByServerId.get(b.serverId);
+    if (!isAuthorizedWorkspaceBrain(b, server, {
+      serversLoaded,
+      hasWholeServerGrant: shareScope?.hasWholeGrant ?? false,
+      allowedMainSessionNames: shareScope?.allowedMainNames,
+    })) {
+      continue;
+    }
     brainByKey.set(workspaceAggregateItemKey(b.serverId, b.sessionName), b);
   }
 
@@ -333,66 +387,79 @@ export function resolveWorkspaceAggregateTabs(params: {
     .map((item) => {
     const tabId = encodeWorkspaceAggregateTabId(item.serverId, item.sessionName);
     const server = serverById.get(item.serverId);
-    const brain = brainByKey.get(workspaceAggregateItemKey(item.serverId, item.sessionName));
 
     const serverMissing = serversLoaded && !server;
-    const serverOnline = server
-      ? getServerPresence(server) === 'online'
-      : (!serversLoaded && Boolean(brain?.serverOnline));
-    const serverName = server?.name || (!serverMissing ? brain?.serverName : undefined) || item.serverName || item.serverId;
     const isSharedIn = Boolean(server?.isSharedIn);
 
-    const isOnActiveServer = activeServerId !== null && item.serverId === activeServerId;
-    const activeLive = isOnActiveServer ? activeSessionByName.get(item.sessionName) : undefined;
-    const cachedLive = !isOnActiveServer
-      ? cachedServerSessions?.get(item.serverId)?.find((s) => s.name === item.sessionName)
-      : undefined;
-    const liveSession = isOnActiveServer ? activeLive : undefined;
-
-    const matchingSharedEntry = isSharedIn && sharedEntries
+    // Check authorization BEFORE reading live, cached, or brain metadata.
+    const matchingSharedEntry = !serverMissing && isSharedIn && sharedEntries
       ? resolveSharedEntryForWorkspaceSession(
           sharedEntries,
           item.serverId,
           item.sessionName,
-          isOnActiveServer ? subSessions : undefined,
+          undefined,
           deniedSharedEntryIds,
         )
       : null;
 
     const sharedGrantMissing = Boolean(
-      isSharedIn
+      !serverMissing
+      && isSharedIn
       && sharedEntries
       && sharedEntriesLoaded
       && !matchingSharedEntry,
     );
+
+    const isAuthorized = !serverMissing && !sharedGrantMissing;
+
+    const brain = isAuthorized
+      ? brainByKey.get(workspaceAggregateItemKey(item.serverId, item.sessionName))
+      : undefined;
+
+    const serverOnline = server
+      ? getServerPresence(server) === 'online'
+      : (!serversLoaded && isAuthorized && Boolean(brain?.serverOnline));
+    const serverName = server?.name || (isAuthorized ? brain?.serverName : undefined) || item.serverName || item.serverId;
+
+    const isOnActiveServer = activeServerId !== null && item.serverId === activeServerId;
+    const activeLive = isAuthorized && isOnActiveServer
+      ? activeSessionByName.get(item.sessionName)
+      : undefined;
+    const cachedLive = isAuthorized && !isOnActiveServer
+      ? cachedServerSessions?.get(item.serverId)?.find((s) => s.name === item.sessionName)
+      : undefined;
 
     const sessionMissing = Boolean(
       serverMissing
       || sharedGrantMissing
       || (isOnActiveServer && activeServerSessionsLoaded && serverOnline && !activeLive),
     );
-    const effectiveBrain = !serverMissing && !sharedGrantMissing ? brain : undefined;
+    const canExposeResolvedData = isAuthorized && !sessionMissing;
+    const liveSession = canExposeResolvedData && isOnActiveServer ? activeLive : undefined;
+    const effectiveBrain = canExposeResolvedData ? brain : undefined;
+    const effectiveCachedLive = canExposeResolvedData ? cachedLive : undefined;
+    const effectiveSharedEntry = canExposeResolvedData ? matchingSharedEntry : null;
 
-    // Priority:
+    // Priority (only when authorized and not missing):
     // - On active server: direct WS/REST activeLive > effectiveBrain > item
-    // - On non-active server: live globalTaskModeStore effectiveBrain > matchingSharedEntry > cached REST snapshot > item
+    // - On non-active server: live globalTaskModeStore effectiveBrain > effectiveSharedEntry > effectiveCachedLive > item
     const project = isOnActiveServer
-      ? (activeLive?.project || effectiveBrain?.projectName || item.project || item.sessionName)
-      : (effectiveBrain?.projectName || cachedLive?.project || item.project || item.sessionName);
+      ? (liveSession?.project || effectiveBrain?.projectName || item.project || item.sessionName)
+      : (effectiveBrain?.projectName || effectiveCachedLive?.project || item.project || item.sessionName);
     const rawLabel = isOnActiveServer
-      ? (activeLive?.label ?? (effectiveBrain?.label || item.label || null))
-      : (effectiveBrain?.label || matchingSharedEntry?.targetLabel || cachedLive?.label || item.label || null);
+      ? (liveSession?.label ?? (effectiveBrain?.label || item.label || null))
+      : (effectiveBrain?.label || effectiveSharedEntry?.targetLabel || effectiveCachedLive?.label || item.label || null);
     const agentType = isOnActiveServer
-      ? (activeLive?.agentType || effectiveBrain?.agentType || item.agentType || 'worker')
-      : (effectiveBrain?.agentType || cachedLive?.agentType || item.agentType || 'worker');
+      ? (liveSession?.agentType || effectiveBrain?.agentType || item.agentType || 'worker')
+      : (effectiveBrain?.agentType || effectiveCachedLive?.agentType || item.agentType || 'worker');
     const state: SessionInfo['state'] = serverMissing || sessionMissing || !serverOnline
       ? 'stopped'
-      : isOnActiveServer && activeLive
-        ? activeLive.state
+      : isOnActiveServer && liveSession
+        ? liveSession.state
         : effectiveBrain
           ? normalizeBrainState(effectiveBrain.state, serverOnline)
-          : cachedLive
-            ? cachedLive.state
+          : effectiveCachedLive
+            ? effectiveCachedLive.state
             : 'unknown';
 
     const displayLabel = deriveAggregateDisplayLabel({
@@ -414,10 +481,12 @@ export function resolveWorkspaceAggregateTabs(params: {
       project,
       agentType,
       state,
-      ...(isOnActiveServer && activeLive?.error ? { error: activeLive.error } : {}),
-      ...(isOnActiveServer && activeLive?.runtimeType ? { runtimeType: activeLive.runtimeType } : (cachedLive?.runtimeType ? { runtimeType: cachedLive.runtimeType } : {})),
-      ...(isOnActiveServer && activeLive?.sharedState ? { sharedState: activeLive.sharedState } : {}),
-      ...(isOnActiveServer && activeLive?.incognito ? { incognito: true } : {}),
+      ...(canExposeResolvedData && liveSession?.error ? { error: liveSession.error } : {}),
+      ...(canExposeResolvedData && liveSession?.runtimeType
+        ? { runtimeType: liveSession.runtimeType }
+        : (canExposeResolvedData && effectiveCachedLive?.runtimeType ? { runtimeType: effectiveCachedLive.runtimeType } : {})),
+      ...(canExposeResolvedData && liveSession?.sharedState ? { sharedState: liveSession.sharedState } : {}),
+      ...(canExposeResolvedData && liveSession?.incognito ? { incognito: true } : {}),
       ...(liveSession ? { liveSession } : {}),
     };
   });

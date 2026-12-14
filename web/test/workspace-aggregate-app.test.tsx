@@ -1395,4 +1395,40 @@ describe('App Workspace Aggregate integration', () => {
     expect(mainAttempt).toBe(3);
     expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
   }, 15_000);
+
+  it('refuses to open a saved parent main session when only a subsession share grant exists', async () => {
+    const now = Date.now();
+    const { writeWorkspaceAggregateViewActive } = await import('../src/workspace-aggregate.js');
+    writeWorkspaceAggregateViewActive('user-ws-1', true);
+    sharedEntriesState.push({
+      id: 'entry-sub-only',
+      role: 'participant',
+      status: 'active',
+      serverId: 'srv-shared',
+      serverName: 'Partner Box',
+      target: { kind: 'subsession', subSessionId: 'sub-1' },
+      parentSessionName: 'deck_shared_parent_brain',
+      targetLabel: 'Only Child',
+      serverStatus: 'active',
+      lastHeartbeatAt: now,
+    });
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-shared', sessionName: 'deck_shared_parent_brain', serverName: 'Partner Box', label: 'Saved Parent', project: 'parent', agentType: 'claude-code', addedAt: 1 },
+        ],
+      },
+      t: now,
+    }));
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('workspace-degraded-state')).toBeTruthy();
+      expect(screen.getByText('Session unavailable')).toBeTruthy();
+    });
+    expect(openedShareTargets).toEqual([]);
+  }, 15_000);
 });

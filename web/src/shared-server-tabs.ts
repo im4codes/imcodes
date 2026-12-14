@@ -1,6 +1,12 @@
 import type { SharedEntrySummary } from './api.js';
 import type { SubSession } from './hooks/useSubSessions.js';
-import { isNavigableMainSession, parseMainSessionName, resolveSharedSessionProject } from './session-list-merge.js';
+import {
+  isNavigableMainSession,
+  isSubSessionName,
+  isWorkerSessionName,
+  parseMainSessionName,
+  resolveSharedSessionProject,
+} from './session-list-merge.js';
 import type { SharedStateSummary, ShareRole, ShareTarget } from './tab-sharing-ui.js';
 import type { SessionInfo } from './types.js';
 import { getSessionRuntimeType } from '@shared/agent-types.js';
@@ -161,16 +167,18 @@ export function resolveSharedEntryForWorkspaceSession(
   entries: readonly SharedEntrySummary[],
   serverId: string | null | undefined,
   sessionName: string,
-  subSessions?: readonly SubSession[],
+  _subSessions?: readonly SubSession[],
   excludedEntryIds?: ReadonlySet<string>,
 ): SharedEntrySummary | null {
   if (!serverId || !sessionName) return null;
+  if (isSubSessionName(sessionName) || isWorkerSessionName(sessionName)) return null;
   const active = filterActiveSharedEntriesForServer(entries, serverId, excludedEntryIds);
   if (active.length === 0) return null;
 
-  const exact = findSharedEntryForServerTab(active, serverId, sessionName, subSessions, excludedEntryIds);
-  if (exact) {
-    return preferCoveringServerEntry(active, exact, excludedEntryIds);
+  // Workspace Aggregate only allows main sessions; never fall back to subsession-only grants.
+  const exactMain = findBestMainEntryForSession(active, sessionName);
+  if (exactMain) {
+    return preferCoveringServerEntry(active, exactMain, excludedEntryIds);
   }
 
   let bestServer: SharedEntrySummary | null = null;

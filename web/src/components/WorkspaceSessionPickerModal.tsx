@@ -12,6 +12,7 @@ import type { SessionInfo } from '../types.js';
 import {
   deriveAggregateDisplayLabel,
   hasWorkspaceAggregateItem,
+  isAuthorizedWorkspaceBrain,
   isWorkspaceAggregateEligibleSessionName,
   workspaceAggregateItemKey,
   type WorkspaceAggregateItem,
@@ -252,8 +253,11 @@ export function WorkspaceSessionPickerModal({
       }
       const brainsForServer = brains.filter(
         (b) => b.serverId === serverId
-          && b.accessScope !== 'org_oversight'
-          && isWorkspaceAggregateEligibleSessionName(b.sessionName),
+          && isAuthorizedWorkspaceBrain(b, server, {
+            serversLoaded: true,
+            hasWholeServerGrant: server.isSharedIn ? hasWholeGrant : false,
+            allowedMainSessionNames: allowedSharedMainNames,
+          }),
       );
 
       const sessionMap = new Map<string, WorkspacePickerSessionEntry>();
@@ -414,13 +418,11 @@ export function WorkspaceSessionPickerModal({
       });
     }
 
-    // Cross-server search groups (all authorized servers + missing selected items so stale selections remain searchable)
+    // Cross-server search groups (strictly authorized servers; stale/removed items are managed in the Selected view)
     const needle = query.trim().toLowerCase();
     const builtSearchGroups: WorkspacePickerServerGroup[] = [];
     if (needle) {
-      const seenGroupServerIds = new Set<string>();
       for (const { group } of entries) {
-        seenGroupServerIds.add(group.serverId);
         const matched = group.sessions.filter((entry) => (
           group.serverName.toLowerCase().includes(needle)
           || entry.displayLabel.toLowerCase().includes(needle)
@@ -429,18 +431,6 @@ export function WorkspaceSessionPickerModal({
         ));
         if (matched.length > 0) {
           builtSearchGroups.push({ ...group, sessions: matched });
-        }
-      }
-      for (const selGroup of builtSelectedGroups) {
-        if (seenGroupServerIds.has(selGroup.serverId)) continue;
-        const matched = selGroup.sessions.filter((entry) => (
-          selGroup.serverName.toLowerCase().includes(needle)
-          || entry.displayLabel.toLowerCase().includes(needle)
-          || entry.project.toLowerCase().includes(needle)
-          || entry.sessionName.toLowerCase().includes(needle)
-        ));
-        if (matched.length > 0) {
-          builtSearchGroups.push({ ...selGroup, sessions: matched });
         }
       }
     }

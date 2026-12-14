@@ -6,12 +6,14 @@ import { WORKSPACE_AGGREGATE_MAX_ITEMS } from '@shared/workspace-aggregate.js';
 import type { GlobalTaskBrainSummary } from '@shared/global-task-mode.js';
 import type { UnifiedServerItem } from '../src/unified-server-projection.js';
 import type { SessionInfo } from '../src/types.js';
+import { resolveSharedEntryForWorkspaceSession } from '../src/shared-server-tabs.js';
 import {
   DEFAULT_WORKSPACE_AGGREGATE_PREFERENCE,
   addWorkspaceAggregateItem,
   decodeWorkspaceAggregateTabId,
   encodeWorkspaceAggregateTabId,
   hasWorkspaceAggregateItem,
+  isAuthorizedWorkspaceBrain,
   isWorkspaceAggregateEligibleSessionName,
   normalizeWorkspaceAggregateItems,
   normalizeWorkspaceAggregatePreference,
@@ -377,6 +379,220 @@ describe('workspace-aggregate pure helpers', () => {
       sessionMissing: true,
       state: 'stopped',
       displayLabel: 'deck_other_user_brain',
+    });
+  });
+
+  it('rejects subsession-only shares and strips cached/live metadata when grant is revoked or absent', () => {
+    const now = Date.now();
+    const servers: UnifiedServerItem[] = [
+      makeServer({
+        id: 'srv-sub-only',
+        name: 'Subsession Share Box',
+        isSharedIn: true,
+        status: 'active',
+        online: true,
+        lastHeartbeatAt: now,
+      }),
+    ];
+    const subOnlyEntries = [
+      {
+        id: 'entry-sub',
+        role: 'participant' as const,
+        status: 'active' as const,
+        serverId: 'srv-sub-only',
+        serverName: 'Subsession Share Box',
+        target: { kind: 'subsession' as const, subSessionId: 'sub-1' },
+        parentSessionName: 'deck_a_brain',
+        targetLabel: 'Only child',
+      },
+      {
+        id: 'entry-revoked-main',
+        role: 'participant' as const,
+        status: 'revoked' as const,
+        serverId: 'srv-sub-only',
+        serverName: 'Subsession Share Box',
+        target: { kind: 'main' as const, sessionName: 'deck_a_brain' },
+        targetLabel: 'Revoked Main',
+      },
+    ];
+
+    expect(
+      resolveSharedEntryForWorkspaceSession(subOnlyEntries, 'srv-sub-only', 'deck_a_brain'),
+    ).toBeNull();
+
+    const cached = new Map<string, SessionInfo[]>([
+      ['srv-sub-only', [
+        {
+          name: 'deck_a_brain',
+          project: 'private-proj',
+          role: 'brain',
+          agentType: 'claude-code',
+          runtimeType: 'transport',
+          state: 'running',
+          label: 'Cached private main',
+        },
+      ]],
+    ]);
+    const activeSessions: SessionInfo[] = [
+      {
+        name: 'deck_a_brain',
+        project: 'private-proj',
+        role: 'brain',
+        agentType: 'claude-code',
+        runtimeType: 'transport',
+        state: 'running',
+        label: 'Live private main',
+      },
+    ];
+    const brains: GlobalTaskBrainSummary[] = [
+      {
+        serverId: 'srv-sub-only',
+        serverName: 'Subsession Share Box',
+        serverOnline: true,
+        sessionName: 'deck_a_brain',
+        projectName: 'private-proj',
+        label: 'Brain private main',
+        state: 'running',
+        agentType: 'claude-code',
+        accessScope: 'session_share',
+      },
+    ];
+
+    // Non-active server with subsession-only + cached private main
+    const resolvedCached = resolveWorkspaceAggregateTabs({
+      items: [{ serverId: 'srv-sub-only', sessionName: 'deck_a_brain', addedAt: 1 }],
+      servers,
+      serversLoaded: true,
+      brains,
+      activeServerId: 'srv-other',
+      activeServerSessions: [],
+      cachedServerSessions: cached,
+      sharedEntries: subOnlyEntries,
+      sharedEntriesLoaded: true,
+    });
+    expect(resolvedCached[0]).toMatchObject({
+      serverId: 'srv-sub-only',
+      sessionName: 'deck_a_brain',
+      sessionMissing: true,
+      state: 'stopped',
+      displayLabel: 'deck_a_brain',
+    });
+    expect(resolvedCached[0]?.displayLabel).not.toBe('Only child');
+    expect(resolvedCached[0]?.displayLabel).not.toBe('Cached private main');
+    expect(resolvedCached[0]?.liveSession).toBeUndefined();
+    expect(resolvedCached[0]?.runtimeType).toBeUndefined();
+
+    // Active server with cleared grants must also hide cached/live metadata
+    const resolvedCleared = resolveWorkspaceAggregateTabs({
+      items: [{ serverId: 'srv-sub-only', sessionName: 'deck_a_brain', addedAt: 1 }],
+      servers,
+      serversLoaded: true,
+      brains,
+      activeServerId: 'srv-sub-only',
+      activeServerSessions: activeSessions,
+      activeServerSessionsLoaded: true,
+      cachedServerSessions: cached,
+      sharedEntries: [],
+      sharedEntriesLoaded: true,
+    });
+    expect(resolvedCleared[0]).toMatchObject({
+      sessionMissing: true,
+      state: 'stopped',
+      displayLabel: 'deck_a_brain',
+    });
+    expect(resolvedCleared[0]?.liveSession).toBeUndefined();
+    expect(resolvedCleared[0]?.runtimeType).toBeUndefined();
+  });
+
+  it('requires server_share scope for brains on whole-server shared servers and rejects owner/org_oversight', () => {
+    const now = Date.now();
+    const sharedWholeServer = makeServer({
+      id: 'srv-whole',
+      name: 'Whole Share Box',
+      isSharedIn: true,
+      status: 'active',
+      online: true,
+      lastHeartbeatAt: now,
+    });
+    const sharedEntries = [
+      {
+        id: 'e-whole',
+        role: 'participant' as const,
+        status: 'active' as const,
+        serverId: 'srv-whole',
+        serverName: 'Whole Share Box',
+        target: { kind: 'server' as const, serverId: 'srv-whole' },
+      },
+    ];
+    const ownerScopedBrain: GlobalTaskBrainSummary = {
+      serverId: 'srv-whole',
+      serverName: 'Whole Share Box',
+      serverOnline: true,
+      sessionName: 'deck_spoofed_brain',
+      projectName: 'spoofed',
+      label: 'Spoofed Owner Brain',
+      state: 'running',
+      agentType: 'claude-code',
+      accessScope: 'owner',
+    };
+    const orgScopedBrain: GlobalTaskBrainSummary = {
+      serverId: 'srv-whole',
+      serverName: 'Whole Share Box',
+      serverOnline: true,
+      sessionName: 'deck_org_brain',
+      projectName: 'org',
+      label: 'Org Oversight Brain',
+      state: 'running',
+      agentType: 'codex-sdk',
+      accessScope: 'org_oversight',
+    };
+    const serverShareBrain: GlobalTaskBrainSummary = {
+      serverId: 'srv-whole',
+      serverName: 'Whole Share Box',
+      serverOnline: true,
+      sessionName: 'deck_real_shared_brain',
+      projectName: 'shared',
+      label: 'Real Server Share Brain',
+      state: 'running',
+      agentType: 'codex-sdk',
+      accessScope: 'server_share',
+    };
+
+    expect(isAuthorizedWorkspaceBrain(ownerScopedBrain, sharedWholeServer, { hasWholeServerGrant: true })).toBe(false);
+    expect(isAuthorizedWorkspaceBrain(orgScopedBrain, sharedWholeServer, { hasWholeServerGrant: true })).toBe(false);
+    expect(isAuthorizedWorkspaceBrain(serverShareBrain, sharedWholeServer, { hasWholeServerGrant: true })).toBe(true);
+
+    const resolved = resolveWorkspaceAggregateTabs({
+      items: [
+        { serverId: 'srv-whole', sessionName: 'deck_spoofed_brain', addedAt: 1 },
+        { serverId: 'srv-whole', sessionName: 'deck_org_brain', addedAt: 2 },
+        { serverId: 'srv-whole', sessionName: 'deck_real_shared_brain', addedAt: 3 },
+      ],
+      servers: [sharedWholeServer],
+      serversLoaded: true,
+      brains: [ownerScopedBrain, orgScopedBrain, serverShareBrain],
+      activeServerId: 'srv-other',
+      activeServerSessions: [],
+      sharedEntries,
+      sharedEntriesLoaded: true,
+    });
+
+    // Owner and org_oversight brains are ignored -> fallback to placeholder label/unknown state
+    expect(resolved[0]).toMatchObject({
+      sessionName: 'deck_spoofed_brain',
+      displayLabel: 'deck_spoofed_brain',
+      state: 'unknown',
+    });
+    expect(resolved[1]).toMatchObject({
+      sessionName: 'deck_org_brain',
+      displayLabel: 'deck_org_brain',
+      state: 'unknown',
+    });
+    // Genuine server_share brain resolves live label & state
+    expect(resolved[2]).toMatchObject({
+      sessionName: 'deck_real_shared_brain',
+      displayLabel: 'Real Server Share Brain',
+      state: 'running',
     });
   });
 });

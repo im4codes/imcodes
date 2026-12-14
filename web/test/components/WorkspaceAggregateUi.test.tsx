@@ -714,6 +714,13 @@ describe('WorkspaceAggregate UI components', () => {
     expect(screen.queryByTestId('workspace-picker-item-srv-workers-only-deck_cdn-m_w131')).toBeNull();
     expect(screen.queryByTestId('workspace-picker-item-srv-workers-only-deck_cdn-m_w132')).toBeNull();
 
+    // Missing/revoked servers in selectedItems must NOT appear in global search; only in Selected view
+    const searchInput = screen.getByTestId('workspace-picker-search') as HTMLInputElement;
+    fireEvent.input(searchInput, { target: { value: 'Revoked' } });
+    expect(screen.queryByTestId('workspace-picker-item-srv-revoked-deck_gone_brain')).toBeNull();
+    expect(screen.getByTestId('workspace-picker-empty')).toBeTruthy();
+    fireEvent.input(searchInput, { target: { value: '' } });
+
     // Server badge shows selected count and Selected tab lists both active & revoked/missing items
     expect(screen.getByTestId('workspace-picker-server-count-srv-1').textContent).toBe('1');
     expect(screen.getByTestId('workspace-picker-selected-tab-count').textContent).toBe('2');
@@ -747,5 +754,62 @@ describe('WorkspaceAggregate UI components', () => {
     expect(screen.queryByTestId('workspace-picker-tab-selected')).toBeNull();
     expect(screen.getByTestId('workspace-picker-server-tab-srv-1').getAttribute('aria-selected')).toBe('true');
     expect(screen.getByTestId('workspace-picker-item-srv-1-deck_alpha_brain')).toBeTruthy();
+  });
+
+  it('requires server_share brains on whole-server shared servers and excludes subsession-only grants from picker', () => {
+    const now = Date.now();
+    const servers: UnifiedServerItem[] = [
+      { id: 'srv-whole', name: 'Whole Shared Box', status: 'active', lastHeartbeatAt: now, createdAt: now, isSharedIn: true, online: true },
+      { id: 'srv-sub-only', name: 'Sub Only Box', status: 'active', lastHeartbeatAt: now, createdAt: now, isSharedIn: true, online: true },
+    ];
+    const sharedEntries = [
+      {
+        id: 'e-whole',
+        role: 'participant' as const,
+        status: 'active' as const,
+        serverId: 'srv-whole',
+        serverName: 'Whole Shared Box',
+        target: { kind: 'server' as const, serverId: 'srv-whole' },
+      },
+      {
+        id: 'e-sub',
+        role: 'participant' as const,
+        status: 'active' as const,
+        serverId: 'srv-sub-only',
+        serverName: 'Sub Only Box',
+        target: { kind: 'subsession' as const, subSessionId: 'sub-1' },
+        parentSessionName: 'deck_parent_brain',
+        targetLabel: 'Only Child',
+      },
+    ];
+    const brains: GlobalTaskBrainSummary[] = [
+      { serverId: 'srv-whole', serverName: 'Whole Shared Box', serverOnline: true, sessionName: 'deck_valid_share_brain', projectName: 'valid', label: 'Valid Server Share', state: 'running', agentType: 'claude-code', accessScope: 'server_share' },
+      { serverId: 'srv-whole', serverName: 'Whole Shared Box', serverOnline: true, sessionName: 'deck_spoof_owner_brain', projectName: 'owner', label: 'Mismatched Owner Scope', state: 'running', agentType: 'claude-code', accessScope: 'owner' },
+      { serverId: 'srv-whole', serverName: 'Whole Shared Box', serverOnline: true, sessionName: 'deck_oversight_brain', projectName: 'org', label: 'Org Oversight Scope', state: 'running', agentType: 'claude-code', accessScope: 'org_oversight' },
+      { serverId: 'srv-sub-only', serverName: 'Sub Only Box', serverOnline: true, sessionName: 'deck_parent_brain', projectName: 'parent', label: 'Unshared Parent Main', state: 'running', agentType: 'claude-code', accessScope: 'session_share' },
+    ];
+
+    render(
+      <WorkspaceSessionPickerModal
+        open
+        onClose={vi.fn()}
+        servers={servers}
+        activeServerId="srv-whole"
+        activeServerSessions={[]}
+        brains={brains}
+        sharedEntries={sharedEntries}
+        selectedItems={[]}
+        onToggleItem={vi.fn()}
+        fetchSessionsForServer={async () => []}
+      />,
+    );
+
+    expect(screen.getByTestId('workspace-picker-item-srv-whole-deck_valid_share_brain')).toBeTruthy();
+    expect(screen.queryByTestId('workspace-picker-item-srv-whole-deck_spoof_owner_brain')).toBeNull();
+    expect(screen.queryByTestId('workspace-picker-item-srv-whole-deck_oversight_brain')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('workspace-picker-server-tab-srv-sub-only'));
+    expect(screen.getByTestId('workspace-picker-empty').textContent).toBe('No main sessions on this server');
+    expect(screen.queryByTestId('workspace-picker-item-srv-sub-only-deck_parent_brain')).toBeNull();
   });
 });
