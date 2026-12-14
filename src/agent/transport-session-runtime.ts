@@ -179,6 +179,7 @@ import type { PeerAuditCompletedTurnEvidence } from '../../shared/peer-audit.js'
 import { getTransportContextBudgetMs, readBoundedTimeoutMs } from './transport-context-budget.js';
 import { withTimeoutOutcome } from '../util/timeout-outcome.js';
 import {
+  getResendEntries,
   notifyCollabResendCancelled,
   notifyCollabResendScrubbed,
   RESEND_EXPIRY_MS,
@@ -240,6 +241,8 @@ export interface PendingTransportMessage {
   messagePreamble?: string;
   /** Canonical 10-digit controlled nodeId targeted by this queued message (prevents cross-target merging). */
   targetMachineNodeId?: string;
+  /** Cross-server collaboration messageId awaiting provider admission. */
+  collabMessageId?: string;
   attachments?: TransportAttachment[];
   /** Server-authored share actor for attribution only; never injected into provider prompts. */
   sharedActor?: SharedActorEnvelope;
@@ -406,6 +409,8 @@ function drainPendingEntry(entry: PendingTransportMessage): PendingTransportMess
 
 export interface TransportSendMetadata {
   sharedActor?: SharedActorEnvelope;
+  /** Cross-server collaboration messageId awaiting provider admission. */
+  collabMessageId?: string;
   /** @internal: opaque server-signed device authority for this exact shared turn. */
   sharedMachineAuthority?: string;
   /** @internal: opaque server-signed owner-turn device authority for this exact owner turn. */
@@ -1058,7 +1063,7 @@ export class TransportSessionRuntime implements SessionRuntime {
   private _unsubscribes: Array<() => void> = [];
   private _onStatusChange?: (status: AgentStatus) => void;
   private _onTurnAdmitted?: (
-    origins: ReadonlyArray<Pick<PendingTransportMessage, 'sharedActor' | 'sharedMachineAuthority' | 'ownerMachineAuthority'>>,
+    origins: ReadonlyArray<Pick<PendingTransportMessage, 'collabMessageId' | 'sharedActor' | 'sharedMachineAuthority' | 'ownerMachineAuthority'>>,
     dispatchId: number | null,
   ) => number | null;
   private _activeTreeGeneration: number | null = null;
@@ -1804,7 +1809,7 @@ export class TransportSessionRuntime implements SessionRuntime {
   /** Register a callback fired only when a new turn or appended turn origin is admitted. */
   set onTurnAdmitted(
     cb: (
-      origins: ReadonlyArray<Pick<PendingTransportMessage, 'sharedActor' | 'sharedMachineAuthority' | 'ownerMachineAuthority'>>,
+      origins: ReadonlyArray<Pick<PendingTransportMessage, 'collabMessageId' | 'sharedActor' | 'sharedMachineAuthority' | 'ownerMachineAuthority'>>,
       dispatchId: number | null,
     ) => number | null,
   ) {
@@ -2139,7 +2144,7 @@ export class TransportSessionRuntime implements SessionRuntime {
    * Every message that fed the CURRENT turn: the dispatched entries and whatever was appended into the running turn since. The turn's
    * origin class is the weakest of them (a participant anywhere makes it participant-origin).
    */
-  private turnOriginEntries(): Array<Pick<PendingTransportMessage, 'sharedActor' | 'sharedMachineAuthority' | 'ownerMachineAuthority' | 'authorityIssueSeq'>> {
+  private turnOriginEntries(): Array<Pick<PendingTransportMessage, 'collabMessageId' | 'sharedActor' | 'sharedMachineAuthority' | 'ownerMachineAuthority' | 'authorityIssueSeq'>> {
     const appended = this._appendedTurnOrigins;
     const stillSameTurn = appended !== null && (
       appended.dispatchId !== null
@@ -2312,7 +2317,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     const scrubbedCollabPending: Array<{ clientMessageId: string; collabMessageId: string }> = [];
     for (const entry of this._pendingMessages) {
       this.scrubEntryTurnAuthorities(entry);
-      const collabMessageId = extractCollabMessageIdFromSharedActor(entry.sharedActor);
+      const collabMessageId = entry.collabMessageId ?? extractCollabMessageIdFromSharedActor(entry.sharedActor);
       if (collabMessageId) {
         scrubbedCollabPending.push({ clientMessageId: entry.clientMessageId, collabMessageId });
       } else {
@@ -2791,6 +2796,7 @@ export class TransportSessionRuntime implements SessionRuntime {
                     );
                 return resolvedNodeId ? { targetMachineNodeId: resolvedNodeId } : {};
               })(),
+              ...(materialCollabMessageId ? { collabMessageId: materialCollabMessageId } : {}),
               ...(Array.isArray(material.attachmentRefs) && material.attachmentRefs.length ? { attachments: material.attachmentRefs as TransportAttachment[] } : {}),
               ...(material.sharedActorEnvelope ? { sharedActor: material.sharedActorEnvelope as SharedActorEnvelope } : {}),
               ...(rehydratedIssueSeq !== undefined && typeof material.sharedMachineAuthority === 'string' && material.sharedMachineAuthority
@@ -3331,16 +3337,22 @@ export class TransportSessionRuntime implements SessionRuntime {
       if (this._pendingMessages.some((pending) => pending.clientMessageId === entry.clientMessageId)) {
         continue;
       }
+      const entryCollabId = entry.collabMessageId ?? extractCollabMessageIdFromSharedActor(entry.sharedActor);
       let failedSnapshot: QueueSnapshot | undefined;
       if (entry.queueHandoff) {
         try {
-          failedSnapshot = store.markFailed(this.sessionKey, entry.clientMessageId, 'dispatch_failed');
+          failedSnapshot = entryCollabId
+            ? store.drop(this.sessionKey, entry.clientMessageId, 'user_cleared', undefined, this.queueRecipient ?? null)
+            : store.markFailed(this.sessionKey, entry.clientMessageId, 'dispatch_failed');
         } catch (err) {
           logger.warn(
             { err, sessionKey: this.sessionKey, clientMessageId: entry.clientMessageId, reason },
             'runtime: failed to mark abandoned pre-acceptance handoff failed',
           );
         }
+      }
+      if (entryCollabId) {
+        this.cancelDroppedCollabEntries([entry], reason);
       }
       if (entry.queueHandoff || this._queuedViaRuntimeIds.has(entry.clientMessageId)) {
         this.emitQueueFailureEvent(
@@ -4235,6 +4247,9 @@ export class TransportSessionRuntime implements SessionRuntime {
         ? { supervisionReference: { ...metadata.supervisionReference } }
         : {}),
       ...(queueHandoff ? { queueHandoff: { ...queueHandoff } } : {}),
+      ...(typeof metadata?.collabMessageId === 'string' && metadata.collabMessageId.trim()
+        ? { collabMessageId: metadata.collabMessageId.trim() }
+        : {}),
       ...(metadata?.registeredSystemContract
         ? { registeredSystemContract: { ...metadata.registeredSystemContract } }
         : {}),
@@ -4301,6 +4316,7 @@ export class TransportSessionRuntime implements SessionRuntime {
             this._pendingMessages = this._pendingMessages.filter(
               (candidate) => candidate.clientMessageId !== entry.clientMessageId,
             );
+            this.cancelDroppedCollabEntries([entry], 'cancelled_tombstone');
             this.emitQueueFailureEvent(entry.clientMessageId, 'user_cleared', 'cancelled_tombstone', persisted.queueSnapshot);
           }
         }
@@ -5227,7 +5243,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       logger.warn({ err, sessionKey: this.sessionKey, clientMessageId }, 'transport queue sqlite drop failed; preserving runtime-local removal');
     }
     this._pendingVersion++;
-    const removedCollabId = extractCollabMessageIdFromSharedActor(removed?.sharedActor);
+    const removedCollabId = removed?.collabMessageId ?? extractCollabMessageIdFromSharedActor(removed?.sharedActor);
     if (removedCollabId) {
       notifyCollabResendCancelled(removedCollabId, this.sessionKey, 'removed');
       notifyRootTreeBusyReleased(this.sessionKey);
@@ -5251,7 +5267,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       this._pendingMessages = kept;
       for (const entry of removed) {
         this._pendingAuthorityRetryAttempts.delete(entry.clientMessageId);
-        const collabMsgId = extractCollabMessageIdFromSharedActor(entry.sharedActor);
+        const collabMsgId = entry.collabMessageId ?? extractCollabMessageIdFromSharedActor(entry.sharedActor);
         if (collabMsgId) {
           notifyCollabResendCancelled(collabMsgId, this.sessionKey, 'removed');
         }
@@ -5299,7 +5315,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
     this._pendingVersion++;
     for (const entry of removed) {
-      const collabMsgId = extractCollabMessageIdFromSharedActor(entry.sharedActor);
+      const collabMsgId = entry.collabMessageId ?? extractCollabMessageIdFromSharedActor(entry.sharedActor);
       if (collabMsgId) {
         notifyCollabResendCancelled(collabMsgId, this.sessionKey, String(reason));
       }
@@ -5436,9 +5452,11 @@ export class TransportSessionRuntime implements SessionRuntime {
       this._recoverableDispatchRetries = 0;
       this._recoverableRetryEntryIds = [];
       if (retriedEntryIds.size > 0) {
+        const droppedRetries = this._pendingMessages.filter((entry) => retriedEntryIds.has(entry.clientMessageId));
         this._pendingMessages = this._pendingMessages.filter(
           (entry) => !retriedEntryIds.has(entry.clientMessageId),
         );
+        this.cancelDroppedCollabEntries(droppedRetries, 'stop_during_retry');
         this._pendingVersion++;
       }
       this.markCurrentActivityGenerationLocallyCancelled();
@@ -5656,12 +5674,27 @@ export class TransportSessionRuntime implements SessionRuntime {
       this._recoverableDispatchRetries = 0;
       this._recoverableRetryEntryIds = [];
       if (this._pendingMessages.length > 0) {
+        const pendingBeforeClear = [...this._pendingMessages];
         if (options.preserveTransportQueue) {
+          const preservedIds = new Set(getResendEntries(this.sessionKey).map((entry) => entry.clientMessageId ?? entry.commandId));
+          const unpreservedCollabEntries = pendingBeforeClear.filter((entry) => {
+            const collabMsgId = entry.collabMessageId ?? extractCollabMessageIdFromSharedActor(entry.sharedActor);
+            return Boolean(collabMsgId) && !preservedIds.has(entry.clientMessageId);
+          });
+          for (const entry of unpreservedCollabEntries) {
+            try {
+              getTransportQueueStore().drop(this.sessionKey, entry.clientMessageId, 'user_cleared', undefined, this.queueRecipient ?? null);
+            } catch (err) {
+              logger.warn({ err, sessionKey: this.sessionKey, clientMessageId: entry.clientMessageId }, 'transport queue sqlite drop failed for unpreserved collab pending entry on kill');
+            }
+          }
+          this.cancelDroppedCollabEntries(unpreservedCollabEntries, 'runtime_killed_unpreserved');
           logger.info(
             { sessionKey: this.sessionKey, pendingCount: this._pendingMessages.length },
             'transport runtime kill cleared local pending messages after preserving queue authority',
           );
         } else {
+          this.cancelDroppedCollabEntries(pendingBeforeClear, 'runtime_killed');
           logger.warn(
             { sessionKey: this.sessionKey, pendingCount: this._pendingMessages.length },
             'transport runtime kill cleared pending messages',
@@ -6088,6 +6121,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       activityGeneration: normalizeActivityGeneration(this.currentActivityGeneration()) ?? undefined,
       privateMaterialJson: JSON.stringify({
         clientMessageId: entry.clientMessageId,
+        ...(entry.collabMessageId ? { collabMessageId: entry.collabMessageId } : {}),
         text: entry.text,
         ...(entry.providerText != null ? { providerText: entry.providerText } : {}),
         ...(entry.aliasAudit ? { aliasAudit: entry.aliasAudit } : {}),
@@ -6125,6 +6159,20 @@ export class TransportSessionRuntime implements SessionRuntime {
     }, evictSameId ? entry.clientMessageId : undefined);
   }
 
+  private cancelDroppedCollabEntries(entries: readonly PendingTransportMessage[], reason: string): void {
+    let released = false;
+    for (const entry of entries) {
+      const collabMsgId = entry.collabMessageId ?? extractCollabMessageIdFromSharedActor(entry.sharedActor);
+      if (collabMsgId) {
+        notifyCollabResendCancelled(collabMsgId, this.sessionKey, reason);
+        released = true;
+      }
+    }
+    if (released) {
+      notifyRootTreeBusyReleased(this.sessionKey);
+    }
+  }
+
   private clearCapacityRetryTimer(): void {
     if (this._capacityRetryTimer) clearTimeout(this._capacityRetryTimer);
     this._capacityRetryTimer = null;
@@ -6143,6 +6191,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     this.clearCapacityRetryTimer();
     if (dropEntries && this._capacityRetryEntryIds.length > 0) {
       const ids = new Set(this._capacityRetryEntryIds);
+      const droppedEntries = this._pendingMessages.filter((entry) => ids.has(entry.clientMessageId));
       this._pendingMessages = this._pendingMessages.filter((entry) => !ids.has(entry.clientMessageId));
       for (const id of ids) {
         try {
@@ -6151,6 +6200,7 @@ export class TransportSessionRuntime implements SessionRuntime {
           logger.warn({ err, sessionKey: this.sessionKey, clientMessageId: id }, 'transport queue sqlite drop failed while cancelling capacity retry');
         }
       }
+      this.cancelDroppedCollabEntries(droppedEntries, 'capacity_retry_cancelled');
       this._pendingVersion++;
     }
     this._capacityRetryEntryIds = [];

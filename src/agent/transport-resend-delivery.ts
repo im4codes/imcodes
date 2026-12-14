@@ -48,6 +48,7 @@ function buildResendMetadata(
       ? { registeredSystemContract: entry.registeredSystemContract }
       : {}),
     ...(entry.targetMachineNodeId ? { targetMachineNodeId: entry.targetMachineNodeId } : {}),
+    ...(entry.collabMessageId ? { collabMessageId: entry.collabMessageId } : {}),
     ...(entry.nonEvictable || entry.preserveExistingOnFull ? { nonEvictable: true as const } : {}),
     ...(ownership ? { queueHandoff: ownership } : {}),
   };

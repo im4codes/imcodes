@@ -181,9 +181,14 @@ const rootSessionLanes = new Map<string, Promise<void>>();
 const backgroundInboundPromises = new Set<Promise<unknown>>();
 const activeIdleWaitAborters = new Set<() => void>();
 let inboundLaneEpoch = 0;
+let nextInboundAttemptSeq = 0;
+
+type DeferredCollabState = 'waiting' | 'admitted' | 'cancelled' | 'scrubbed';
 
 interface DeferredCollabAdmissionEntry {
   epoch: number;
+  state: DeferredCollabState;
+  enqueuedInResend: boolean;
   seenStore: CollabSeenStore;
   markSeenAndAck: () => Promise<boolean>;
   onCancelled: (reason: string) => void;
@@ -219,12 +224,20 @@ function scheduleCollabRetryAfterBackgroundResult(
 
 function registerCollabResendHooks(): void {
   setCollabResendLifecycleHooks({
+    onEnqueued: (collabMessageId) => {
+      const entry = deferredCollabAdmissions.get(collabMessageId);
+      if (!entry || entry.state !== 'waiting' || entry.epoch !== inboundLaneEpoch) return;
+      entry.enqueuedInResend = true;
+    },
     onAdmitted: (collabMessageId) => {
       const entry = deferredCollabAdmissions.get(collabMessageId);
-      if (!entry) return;
+      if (!entry || entry.state !== 'waiting') return;
+      entry.state = 'admitted';
       entry.releaseReservation();
       if (entry.epoch !== inboundLaneEpoch) {
-        deferredCollabAdmissions.delete(collabMessageId);
+        if (deferredCollabAdmissions.get(collabMessageId) === entry) {
+          deferredCollabAdmissions.delete(collabMessageId);
+        }
         return;
       }
       if (!entry.ackPromise) {
@@ -242,6 +255,8 @@ function registerCollabResendHooks(): void {
     onCancelled: (collabMessageId, _sessionName, reason) => {
       const entry = deferredCollabAdmissions.get(collabMessageId);
       if (entry) {
+        if (entry.state !== 'waiting') return;
+        entry.state = 'cancelled';
         deferredCollabAdmissions.delete(collabMessageId);
         entry.releaseReservation();
         entry.onCancelled(reason);
@@ -256,6 +271,8 @@ function registerCollabResendHooks(): void {
     onScrubbed: (collabMessageId) => {
       const entry = deferredCollabAdmissions.get(collabMessageId);
       if (entry) {
+        if (entry.state !== 'waiting') return;
+        entry.state = 'scrubbed';
         deferredCollabAdmissions.delete(collabMessageId);
         entry.releaseReservation();
         entry.onScrubbed();
@@ -487,7 +504,13 @@ async function deliverInboundCollabPayloadDetailed(
   const isBusyNow = needsSerialTurnGate && (rootSessionLanes.has(rootKey) || isBusyFn(rootKey));
   const laneEpoch = inboundLaneEpoch;
   const drainEpochAtStart = drainEpoch;
-  const inFlightToken = Symbol(payload.messageId);
+  const attemptSeq = ++nextInboundAttemptSeq;
+  const reservationId = `${payload.messageId}:${attemptSeq}`;
+  const inFlightToken = Symbol(reservationId);
+  const isStaleAttempt = (): boolean => (
+    inboundLaneEpoch !== laneEpoch
+    || inFlightMessageTokens.get(payload.messageId) !== inFlightToken
+  );
 
   inFlightMessageTokens.set(payload.messageId, inFlightToken);
 
@@ -496,13 +519,14 @@ async function deliverInboundCollabPayloadDetailed(
     let reservationActive = false;
     const releaseRootReservation = () => {
       if (reservationActive) {
-        releaseRootTreeTurn(rootKey, payload.messageId);
+        releaseRootTreeTurn(rootKey, reservationId);
         reservationActive = false;
       }
     };
     let keepReservationForDeferredDelivery = false;
+    let currentDeferredEntry: DeferredCollabAdmissionEntry | null = null;
     try {
-      if (inboundLaneEpoch !== laneEpoch) {
+      if (isStaleAttempt()) {
         return { outcome: 'in_flight', ackSucceeded: false, needsRetry: true };
       }
       if (needsSerialTurnGate) {
@@ -511,11 +535,11 @@ async function deliverInboundCollabPayloadDetailed(
         } else {
           await waitForDefaultRootTurnIdle(rootKey, payload.expiresAt, laneEpoch, nowFn, isBusyFn);
         }
-        if (inboundLaneEpoch !== laneEpoch) {
+        if (isStaleAttempt()) {
           return { outcome: 'in_flight', ackSucceeded: false, needsRetry: true };
         }
         if (payload.expiresAt > nowFn()) {
-          reserveRootTreeTurn(rootKey, payload.messageId);
+          reserveRootTreeTurn(rootKey, reservationId);
           reservationActive = true;
         }
       }
@@ -551,6 +575,9 @@ async function deliverInboundCollabPayloadDetailed(
           ?? ((id: string) => collabRedeemInboundMessage(id));
         try {
           const redeemed = await redeemFn(payload.messageId);
+          if (isStaleAttempt()) {
+            return { outcome: 'in_flight', ackSucceeded: false, needsRetry: true };
+          }
           if (redeemed.requiresParticipantTurn !== false) {
             const redeemedToken = typeof redeemed[SHARED_MACHINE_AUTHORITY_FIELD] === 'string'
               ? redeemed[SHARED_MACHINE_AUTHORITY_FIELD]!.trim()
@@ -567,6 +594,9 @@ async function deliverInboundCollabPayloadDetailed(
             effectiveAuthority = undefined;
           }
         } catch (err) {
+          if (isStaleAttempt()) {
+            return { outcome: 'in_flight', ackSucceeded: false, needsRetry: true };
+          }
           const denial = isPermanentRedeemDenial(err);
           if (denial.permanent) {
             logger.warn({ err, messageId: payload.messageId }, 'Cross-server collab inbound authority redemption denied; dropping turn dispatch');
@@ -576,6 +606,10 @@ async function deliverInboundCollabPayloadDetailed(
           logger.warn({ err, messageId: payload.messageId }, 'Transient error redeeming cross-server collab turn authority; keeping pending');
           return { outcome: 'target_not_found', ackSucceeded: false, needsRetry: true };
         }
+      }
+
+      if (isStaleAttempt()) {
+        return { outcome: 'in_flight', ackSucceeded: false, needsRetry: true };
       }
 
       const dispatchFn = deps.dispatchMessage ?? dispatchSessionMessage;
@@ -595,6 +629,8 @@ async function deliverInboundCollabPayloadDetailed(
       };
       const deferredEntry: DeferredCollabAdmissionEntry = {
         epoch: laneEpoch,
+        state: 'waiting',
+        enqueuedInResend: false,
         seenStore,
         markSeenAndAck,
         onCancelled: () => {
@@ -615,6 +651,7 @@ async function deliverInboundCollabPayloadDetailed(
         releaseReservation: releaseRootReservation,
         ackPromise: null,
       };
+      currentDeferredEntry = deferredEntry;
       if (needsSerialTurnGate) {
         deferredCollabAdmissions.set(payload.messageId, deferredEntry);
       }
@@ -629,7 +666,7 @@ async function deliverInboundCollabPayloadDetailed(
         ...(effectiveAuthority ? { [SHARED_MACHINE_AUTHORITY_FIELD]: effectiveAuthority } : {}),
         isAlreadyCommitted: () => seenStore.has(payload.messageId, activeNow),
         onDurableReceipt: () => {
-          if (!needsSerialTurnGate || !hasPendingCollabQueueDelivery(payload.messageId)) {
+          if (!needsSerialTurnGate) {
             seenStore.markSeen(payload.messageId, payload.expiresAt, activeNow);
           }
           durableReceiptRecorded = true;
@@ -667,10 +704,59 @@ async function deliverInboundCollabPayloadDetailed(
         logger.warn({ messageId: payload.messageId, toSession: payload.toSession, dispatchOutcome }, 'Cross-server collab local dispatch did not commit; keeping pending for retry');
         return { outcome: 'target_not_found', ackSucceeded: false, needsRetry: true };
       }
-      if (hasPendingCollabQueueDelivery(payload.messageId)) {
-        // Cold-start or queued behind an active turn: hold root reservation & defer seen/ACK until provider admission.
-        keepReservationForDeferredDelivery = true;
-        return { outcome: 'delivered', ackSucceeded: true, needsRetry: false };
+      if (needsSerialTurnGate && deferredEntry.enqueuedInResend) {
+        if (deferredEntry.state === 'admitted') {
+          if (isStaleAttempt() || !deferredEntry.ackPromise) {
+            return { outcome: 'in_flight', ackSucceeded: false, needsRetry: true };
+          }
+          const ackSucceeded = await deferredEntry.ackPromise;
+          return { outcome: 'delivered', ackSucceeded, needsRetry: !ackSucceeded };
+        }
+        if (deferredEntry.state === 'cancelled') {
+          if (deferredCollabAdmissions.get(payload.messageId) === deferredEntry) {
+            deferredCollabAdmissions.delete(payload.messageId);
+          }
+          try {
+            seenStore.unmarkSeen(payload.messageId);
+          } catch {
+            // best-effort
+          }
+          return { outcome: 'target_not_found', ackSucceeded: false, needsRetry: true };
+        }
+        if (deferredEntry.state === 'scrubbed' || isStaleAttempt()) {
+          if (deferredCollabAdmissions.get(payload.messageId) === deferredEntry) {
+            deferredEntry.state = 'scrubbed';
+            deferredCollabAdmissions.delete(payload.messageId);
+          }
+          try {
+            seenStore.unmarkSeen(payload.messageId);
+          } catch {
+            // best-effort
+          }
+          return { outcome: 'in_flight', ackSucceeded: false, needsRetry: true };
+        }
+        if (hasPendingCollabQueueDelivery(payload.messageId)) {
+          // Cold-start or queued behind an active turn: hold root reservation & defer seen/ACK until provider admission.
+          keepReservationForDeferredDelivery = true;
+          return { outcome: 'delivered', ackSucceeded: true, needsRetry: false };
+        }
+        // Pending queue entry vanished without an admitted callback: fail closed without ACKing.
+        if (deferredCollabAdmissions.get(payload.messageId) === deferredEntry) {
+          deferredEntry.state = 'cancelled';
+          deferredCollabAdmissions.delete(payload.messageId);
+        }
+        try {
+          seenStore.unmarkSeen(payload.messageId);
+        } catch {
+          // best-effort
+        }
+        return { outcome: 'target_not_found', ackSucceeded: false, needsRetry: true };
+      }
+      if (isStaleAttempt()) {
+        if (deferredCollabAdmissions.get(payload.messageId) === deferredEntry) {
+          deferredCollabAdmissions.delete(payload.messageId);
+        }
+        return { outcome: 'in_flight', ackSucceeded: false, needsRetry: true };
       }
       if (deferredEntry.ackPromise) {
         const ackSucceeded = await deferredEntry.ackPromise;
@@ -685,8 +771,32 @@ async function deliverInboundCollabPayloadDetailed(
       const ackSucceeded = await emitAck(payload.messageId, deps);
       return { outcome: 'delivered', ackSucceeded, needsRetry: !ackSucceeded };
     } catch (err) {
-      deferredCollabAdmissions.delete(payload.messageId);
-      if (durableReceiptRecorded && !hasPendingCollabQueueDelivery(payload.messageId)) {
+      if (currentDeferredEntry && deferredCollabAdmissions.get(payload.messageId) === currentDeferredEntry) {
+        if (currentDeferredEntry.state === 'admitted' && currentDeferredEntry.ackPromise && !isStaleAttempt()) {
+          const ackSucceeded = await currentDeferredEntry.ackPromise;
+          return { outcome: 'delivered', ackSucceeded, needsRetry: !ackSucceeded };
+        }
+        if (!needsSerialTurnGate || !currentDeferredEntry.enqueuedInResend || currentDeferredEntry.state !== 'waiting') {
+          deferredCollabAdmissions.delete(payload.messageId);
+        }
+      }
+      if (needsSerialTurnGate && currentDeferredEntry?.enqueuedInResend) {
+        if (currentDeferredEntry.state === 'admitted' && currentDeferredEntry.ackPromise && !isStaleAttempt()) {
+          const ackSucceeded = await currentDeferredEntry.ackPromise;
+          return { outcome: 'delivered', ackSucceeded, needsRetry: !ackSucceeded };
+        }
+        if (deferredCollabAdmissions.get(payload.messageId) === currentDeferredEntry) {
+          deferredCollabAdmissions.delete(payload.messageId);
+        }
+        try {
+          seenStore.unmarkSeen(payload.messageId);
+        } catch {
+          // best-effort
+        }
+        logger.warn({ err, messageId: payload.messageId, toSession: payload.toSession, state: currentDeferredEntry.state }, 'Cross-server collab transport queued dispatch failed before admission; leaving pending without ACK');
+        return { outcome: currentDeferredEntry.state === 'scrubbed' ? 'in_flight' : 'target_not_found', ackSucceeded: false, needsRetry: true };
+      }
+      if (durableReceiptRecorded && !hasPendingCollabQueueDelivery(payload.messageId) && !isStaleAttempt()) {
         logger.warn(
           { err, messageId: payload.messageId, toSession: payload.toSession },
           'Cross-server collab dispatch threw after durable local receipt; ACKing without replay',
@@ -802,10 +912,16 @@ export function cancelPendingCollabDrainRetry(): void {
   pendingRetryAttempt = 0;
   lastActiveLinkContext = null;
   inFlightMessageTokens.clear();
+  rootSessionLanes.clear();
   for (const [id, deferred] of deferredCollabAdmissions.entries()) {
-    deferred.releaseReservation();
-    deferred.onScrubbed();
-    deferredCollabAdmissions.delete(id);
+    if (deferred.state === 'waiting') {
+      deferred.state = 'scrubbed';
+      deferred.releaseReservation();
+      deferred.onScrubbed();
+    }
+    if (deferredCollabAdmissions.get(id) === deferred) {
+      deferredCollabAdmissions.delete(id);
+    }
   }
   clearAllReservedRootTreeTurns();
   for (const abortWaiter of [...activeIdleWaitAborters]) {

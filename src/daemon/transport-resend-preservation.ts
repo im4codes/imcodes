@@ -39,6 +39,7 @@ function canonicalResendComparisonShape(entry: Pick<
   | 'timelineCommitted'
   | 'historyCommitted'
   | 'registeredSystemContract'
+  | 'collabMessageId'
 >) {
   return {
     text: entry.text,
@@ -64,6 +65,7 @@ function canonicalResendComparisonShape(entry: Pick<
     timelineCommitted: entry.timelineCommitted,
     historyCommitted: entry.historyCommitted,
     registeredSystemContract: entry.registeredSystemContract,
+    collabMessageId: entry.collabMessageId,
   };
 }
 
@@ -116,6 +118,7 @@ function preserveEntries(
       ...(entry.messagePreamble ? { messagePreamble: entry.messagePreamble } : {}),
       commandId: entry.clientMessageId,
       clientMessageId: entry.clientMessageId,
+      ...(entry.collabMessageId ? { collabMessageId: entry.collabMessageId } : {}),
       ...(entry.attachments?.length ? { attachments: entry.attachments } : {}),
       ...(entry.sharedActor ? { sharedActor: entry.sharedActor } : {}),
       ...(entry.sharedMachineAuthority ? { sharedMachineAuthority: entry.sharedMachineAuthority } : {}),

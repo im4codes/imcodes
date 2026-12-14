@@ -33,13 +33,14 @@ import {
   enqueueDurableResend,
   enqueueResend,
   getResendEntries,
+  hasPendingCollabQueueDelivery,
   notifyCollabResendAdmitted,
   onTransportQueueSpaceAvailable,
   recipientFromSessionRecord,
   scrubResendQueueTurnAuthorities,
 } from '../../src/daemon/transport-resend-queue.js';
 import { dispatchSessionMessage } from '../../src/daemon/session-dispatch.js';
-import { getTransportQueueStore } from '../../src/daemon/transport-queue-store.js';
+import { getTransportQueueStore, resetTransportQueueStoreForTests } from '../../src/daemon/transport-queue-store.js';
 import { flushStore, getSession, removeSession, upsertSession } from '../../src/store/session-store.js';
 import {
   collabAckMessageHttp,
@@ -96,6 +97,7 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
     resetCollabInboundStateForTests();
     cancelPendingCollabDrainRetry();
     clearAllResend();
+    resetTransportQueueStoreForTests();
     for (const s of createdSessions.splice(0)) {
       removeSession(s);
     }
@@ -3575,6 +3577,260 @@ describe('cross-server collaboration MCP tools and inbound delivery', () => {
       expect(drainedAfterDisconnect).toBe(1);
       expect(dispatchedIds).toContain('msg-disconnect-takeover');
       expect(ackedIds).toContain('msg-disconnect-takeover');
+    } finally {
+      clearProcessSharedMachineAuthoritiesForTests();
+      resetCollabInboundStateForTests();
+    }
+  });
+
+  it('never ACKs or marks seen when synchronous queue drain fails or scrubs after durable enqueue before admission (Round 3 P0 #1)', async () => {
+    const tempHome = mkdtempSync(join(tmpdir(), 'imcodes-collab-sync-fail-'));
+    tempDirs.push(tempHome);
+    process.env.IMCODES_HOME = tempHome;
+    resetTransportQueueStoreForTests();
+    clearProcessSharedMachineAuthoritiesForTests();
+    resetCollabInboundStateForTests();
+    clearAllResend();
+
+    const rootSession = `deck_sync_fail_${Date.now()}_brain`;
+    createdSessions.push(rootSession);
+    upsertSession({
+      name: rootSession,
+      projectName: 'syncfail',
+      role: 'brain',
+      agentType: 'qwen',
+      runtimeType: 'transport',
+      state: 'idle',
+      projectDir: tempHome,
+      sessionInstanceId: 'inst-sf-1',
+      runtimeEpoch: 'epoch-sf-1',
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      reconciles: 0,
+      label: null,
+    } as never);
+    await flushStore();
+
+    const seenStore = new SqliteCollabSeenStore(join(tempHome, 'collab-sf.sqlite'));
+    const ackedIds: string[] = [];
+    const recipient = recipientFromSessionRecord(getSession(rootSession));
+    const makeParticipantMsg = (id: string): CollabDeliverPayload => ({
+      messageId: id,
+      correlationId: `corr-${id}`,
+      replyToMessageId: null,
+      fromServerId: 'srv-r',
+      fromServerName: 'remote',
+      fromSession: 'deck_r_brain',
+      fromProject: 'syncfail',
+      toServerId: 'srv-local',
+      toSession: rootSession,
+      toProject: 'syncfail',
+      body: `body for ${id}`,
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
+      requiresParticipantTurn: true,
+      sharedActor: {
+        actorUserId: 'user-bob',
+        displayName: 'Bob',
+        effectiveActorRole: 'participant',
+        actionId: `collab-${id}`,
+      },
+    });
+
+    try {
+      let drainBehavior: 'throw_before_admit' | 'scrub_retry' | 'admit' = 'throw_before_admit';
+      let admittedCount = 0;
+
+      const makeDeps = () => ({
+        seenStore,
+        sendWsAck: () => false,
+        sendHttpAck: async (messageId: string) => {
+          ackedIds.push(messageId);
+        },
+        redeemInboundAuthority: async (messageId: string) => ({
+          requiresParticipantTurn: true,
+          [SHARED_MACHINE_AUTHORITY_FIELD]: `trg_${messageId}_${drainBehavior}`,
+          sharedActor: makeParticipantMsg(messageId).sharedActor,
+        }),
+        dispatchMessage: async (target: { name: string }, text: string, opts: Parameters<typeof dispatchSessionMessage>[2]) => {
+          const queued = enqueueResend(target.name, {
+            ...(recipient ? { recipient } : {}),
+            text,
+            commandId: opts.messageId,
+            clientMessageId: opts.messageId,
+            ...(opts.collabMessageId ? { collabMessageId: opts.collabMessageId } : {}),
+            ...(opts.sharedActor ? { sharedActor: opts.sharedActor } : {}),
+            ...(opts[SHARED_MACHINE_AUTHORITY_FIELD] ? { [SHARED_MACHINE_AUTHORITY_FIELD]: opts[SHARED_MACHINE_AUTHORITY_FIELD] } : {}),
+            queuedAt: Date.now(),
+          });
+          expect(queued.accepted).toBe(true);
+          // Match dispatchSessionMessage order: onDurableReceipt fires BEFORE synchronous drain!
+          opts.onDurableReceipt?.();
+          await drainResend(
+            target.name,
+            async () => {
+              if (drainBehavior === 'throw_before_admit') {
+                throw new Error('simulated pre-admission provider error');
+              }
+              if (drainBehavior === 'scrub_retry') {
+                scrubResendQueueTurnAuthorities();
+                return 'retry';
+              }
+              admittedCount += 1;
+              return 'sent';
+            },
+            undefined,
+            undefined,
+            undefined,
+            recipient,
+          );
+          return 'queued';
+        },
+        retryDelaysMs: [],
+      });
+
+      // 1. Synchronous pre-admission error after onDurableReceipt: MUST NOT ACK, mark seen, or leak reservation!
+      const msg1 = makeParticipantMsg('msg-sync-throw');
+      const resThrow = await deliverInboundCollabPayload(msg1, makeDeps());
+      expect(resThrow).not.toBe('delivered');
+      expect(ackedIds).toEqual([]);
+      expect(seenStore.has('msg-sync-throw')).toBe(false);
+      expect(hasPendingCollabQueueDelivery('msg-sync-throw')).toBe(false);
+      expect(isRootTreeTurnBusy(rootSession)).toBe(false);
+
+      // 2. Synchronous scrub/retry returning drained:0 after onDurableReceipt: MUST NOT ACK, mark seen, or skip reconnect!
+      drainBehavior = 'scrub_retry';
+      const msg2 = makeParticipantMsg('msg-sync-scrub');
+      const resScrub = await deliverInboundCollabPayload(msg2, makeDeps());
+      expect(resScrub).not.toBe('delivered');
+      expect(ackedIds).toEqual([]);
+      expect(seenStore.has('msg-sync-scrub')).toBe(false);
+      expect(hasPendingCollabQueueDelivery('msg-sync-scrub')).toBe(false);
+      expect(isRootTreeTurnBusy(rootSession)).toBe(false);
+
+      // 3. Reconnect delivers msg1 & msg2 once upon true admission:
+      drainBehavior = 'admit';
+      expect(await deliverInboundCollabPayload(msg1, makeDeps())).toBe('delivered');
+      expect(await deliverInboundCollabPayload(msg2, makeDeps())).toBe('delivered');
+      expect(admittedCount).toBe(2);
+      expect(ackedIds).toEqual(['msg-sync-throw', 'msg-sync-scrub']);
+      expect(seenStore.has('msg-sync-throw')).toBe(true);
+      expect(seenStore.has('msg-sync-scrub')).toBe(true);
+    } finally {
+      seenStore.close();
+      clearAllResend();
+      clearProcessSharedMachineAuthoritiesForTests();
+      resetCollabInboundStateForTests();
+    }
+  });
+
+  it('drops stale redeemInboundAuthority completions after disconnect so reconnect re-redeems and executes once (Round 3 P0 #2)', async () => {
+    clearProcessSharedMachineAuthoritiesForTests();
+    resetCollabInboundStateForTests();
+
+    const rootSession = 'deck_stale_redeem_brain';
+    const seenStore = new MemoryCollabSeenStore();
+    const ackedIds: string[] = [];
+    const dispatchedAuths: Array<string | undefined> = [];
+
+    let resolveStaleRedeem!: (val: {
+      requiresParticipantTurn: boolean;
+      sharedActor: NonNullable<CollabDeliverPayload['sharedActor']>;
+      [key: string]: unknown;
+    }) => void;
+    let redeemCallCount = 0;
+
+    const msg: CollabDeliverPayload = {
+      messageId: 'msg-redeem-inflight',
+      correlationId: 'corr-redeem-inflight',
+      replyToMessageId: null,
+      fromServerId: 'srv-r',
+      fromServerName: 'remote',
+      fromSession: 'deck_r_brain',
+      fromProject: 'proj',
+      toServerId: 'srv-local',
+      toSession: rootSession,
+      toProject: 'proj',
+      body: 'redeem disconnect test',
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
+      requiresParticipantTurn: true,
+      sharedActor: {
+        actorUserId: 'user-bob',
+        displayName: 'Bob',
+        effectiveActorRole: 'participant',
+        actionId: 'collab-msg-redeem-inflight',
+      },
+    };
+
+    const deps = {
+      seenStore,
+      getSession: (name: string) => (name === rootSession ? {
+        name: rootSession,
+        projectName: 'proj',
+        role: 'brain',
+        agentType: 'claude-code-sdk',
+        state: 'idle',
+        reconciles: 0,
+        label: null,
+      } as never : undefined),
+      fetchPending: async () => (ackedIds.includes(msg.messageId) ? [] : [msg]),
+      dispatchMessage: async (_target: unknown, _text: string, opts: Parameters<typeof dispatchSessionMessage>[2]) => {
+        dispatchedAuths.push(opts[SHARED_MACHINE_AUTHORITY_FIELD]);
+        return 'sent' as const;
+      },
+      sendWsAck: () => false,
+      sendHttpAck: async (messageId: string) => {
+        ackedIds.push(messageId);
+      },
+      redeemInboundAuthority: async () => {
+        redeemCallCount += 1;
+        if (redeemCallCount === 1) {
+          return new Promise((resolve) => {
+            resolveStaleRedeem = resolve;
+          });
+        }
+        return {
+          requiresParticipantTurn: true,
+          [SHARED_MACHINE_AUTHORITY_FIELD]: 'trg_fresh_2',
+          sharedActor: msg.sharedActor!,
+        };
+      },
+      retryDelaysMs: [],
+    };
+
+    try {
+      // 1. Start attempt 1 — blocks inside await redeemInboundAuthority:
+      const staleAttemptPromise = deliverInboundCollabPayload(msg, deps);
+      for (let i = 0; i < 10 && redeemCallCount === 0; i += 1) {
+        await Promise.resolve();
+      }
+      expect(redeemCallCount).toBe(1);
+
+      // 2. Disconnect BEFORE attempt 1 redeem resolves, then reconnect and pull fresh attempt 2:
+      cancelPendingCollabDrainRetry();
+      scrubResendQueueTurnAuthorities();
+
+      const reconnectDrained = await drainPendingCollabOnReconnect(null, deps);
+      expect(reconnectDrained).toBe(1);
+      expect(redeemCallCount).toBe(2);
+      expect(dispatchedAuths).toEqual(['trg_fresh_2']);
+      expect(ackedIds).toEqual(['msg-redeem-inflight']);
+
+      // 3. Now resolve the stale attempt 1 redeem AFTER disconnect & reconnect already succeeded:
+      resolveStaleRedeem({
+        requiresParticipantTurn: true,
+        [SHARED_MACHINE_AUTHORITY_FIELD]: 'trg_stale_1',
+        sharedActor: msg.sharedActor!,
+      });
+      const staleOutcome = await staleAttemptPromise;
+      expect(staleOutcome).toBe('in_flight');
+      // ZERO extra dispatches and ZERO overwrite/corruption of attempt 2!
+      expect(dispatchedAuths).toEqual(['trg_fresh_2']);
+      expect(ackedIds).toEqual(['msg-redeem-inflight']);
+      expect(isRootTreeTurnBusy(rootSession)).toBe(false);
     } finally {
       clearProcessSharedMachineAuthoritiesForTests();
       resetCollabInboundStateForTests();

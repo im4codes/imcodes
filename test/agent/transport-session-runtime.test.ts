@@ -26,6 +26,21 @@ import { SDK_SUBAGENT_WAKE_CLIENT_MESSAGE_PREFIX } from '../../shared/sdk-subage
 import type { SharedActorEnvelope } from '../../shared/tab-sharing.js';
 import { AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES, AGENT_DELEGATION_NOTIFICATION_RESULTS } from '../../shared/agent-delegation.js';
 import { MEMORY_MCP_SEND_DELIVERY_MODES } from '../../shared/memory-mcp-contracts.js';
+import {
+  clearProcessSharedMachineAuthoritiesForTests,
+  isRootTreeTurnBusy,
+  reserveRootTreeTurn,
+} from '../../src/daemon/shared-machine-authority-context.js';
+import {
+  clearAllResend,
+  drainResend,
+  enqueueResend,
+  getResendEntries,
+  hasPendingCollabQueueDelivery,
+  setCollabResendLifecycleHooks,
+} from '../../src/daemon/transport-resend-queue.js';
+import { deliverTransportResendEntry } from '../../src/agent/transport-resend-delivery.js';
+import { preserveTransportRuntimeQueuesToResend } from '../../src/daemon/transport-resend-preservation.js';
 
 const timelineEmitterEmitMock = vi.hoisted(() => vi.fn());
 const searchLocalMemorySemanticMock = vi.hoisted(() => vi.fn());
@@ -1846,6 +1861,125 @@ describe('TransportSessionRuntime missed ask_question guard', () => {
       expect(secondPayload?.userMessage).toBe('Follow-up user steer');
     } finally {
       await rejectedCase.runtime.kill();
+    }
+  });
+
+  it('cancels un-admitted queued collab entries and releases root reservation on non-preserving kill(), while handoff preservation keeps collab lifecycle intact (Round 3 P0 #3)', async () => {
+    clearAllResend();
+    clearProcessSharedMachineAuthoritiesForTests();
+
+    const sessionName = 'deck_collab_kill_brain';
+    const setup1 = setupAskGuardRuntime(sessionName);
+    let cancelledIds: string[] = [];
+    let admittedIds: string[] = [];
+
+    setCollabResendLifecycleHooks({
+      onAdmitted: (id) => {
+        admittedIds.push(id);
+      },
+      onCancelled: (id) => {
+        cancelledIds.push(id);
+      },
+    });
+
+    try {
+      await setup1.runtime.initialize({ sessionName, sessionKey: sessionName });
+      // Busy turn keeps incoming resend entry inside runtime._pendingMessages (`status = queued` without admitting):
+      setup1.runtime.send('Owner turn running', 'owner-1');
+      await waitForProviderSend(setup1.provider);
+
+      // 1. Fresh/non-preserving kill of queued handoff entry (`resend -> runtime queued -> fresh kill`):
+      reserveRootTreeTurn(sessionName, 'collab-kill-1:1');
+      expect(isRootTreeTurnBusy(sessionName)).toBe(true);
+      enqueueResend(sessionName, {
+        text: 'collab queued before fresh kill',
+        commandId: 'cmd-kill-1',
+        clientMessageId: 'cmd-kill-1',
+        collabMessageId: 'collab-kill-1',
+        sharedActor: {
+          actorUserId: 'user-bob',
+          displayName: 'Bob',
+          effectiveActorRole: 'participant',
+          actionId: 'collab-collab-kill-1',
+        },
+        sharedMachineAuthority: 'trg_kill_1',
+        queuedAt: Date.now(),
+      });
+      await drainResend(sessionName, (entry, ownership) => deliverTransportResendEntry(setup1.runtime, entry, ownership));
+      expect(setup1.runtime.pendingCount).toBe(1);
+      expect(getResendEntries(sessionName)).toHaveLength(0);
+      expect(hasPendingCollabQueueDelivery('collab-kill-1')).toBe(true);
+
+      await setup1.runtime.kill(); // Non-preserving (fresh relaunch / reset)
+      expect(cancelledIds).toEqual(['collab-kill-1']);
+      expect(admittedIds).toEqual([]);
+      expect(hasPendingCollabQueueDelivery('collab-kill-1')).toBe(false);
+
+      // 2. Preserving kill (`preserveTransportRuntimeQueuesToResend` + `kill({ preserveTransportQueue: true })`)
+      //    preserves un-leased collab pending entries with collabMessageId intact while cancelling un-preserved handoff_inflight pending entries:
+      cancelledIds = [];
+      admittedIds = [];
+      const setup2 = setupAskGuardRuntime(sessionName);
+      await setup2.runtime.initialize({ sessionName, sessionKey: sessionName });
+      setup2.runtime.send('Owner turn running 2', 'owner-2');
+      await waitForProviderSend(setup2.provider);
+
+      // Enqueue & lease an un-preserved handoff_inflight entry (`collab-unpres-1`), which preservation skips:
+      enqueueResend(sessionName, {
+        text: 'handoff unpreserved collab',
+        commandId: 'cmd-unpres-1',
+        clientMessageId: 'cmd-unpres-1',
+        collabMessageId: 'collab-unpres-1',
+        sharedActor: {
+          actorUserId: 'user-bob',
+          displayName: 'Bob',
+          effectiveActorRole: 'participant',
+          actionId: 'collab-collab-unpres-1',
+        },
+        sharedMachineAuthority: 'trg_unpres_1',
+        queuedAt: Date.now(),
+      });
+      await drainResend(sessionName, (entry, ownership) => deliverTransportResendEntry(setup2.runtime, entry, ownership));
+
+      // Queue direct pending collab entry inside runtime2 while turn 2 is active (status = queued -> preserved):
+      expect(setup2.runtime.send('Direct pending collab preserved', 'cmd-pres-1', undefined, undefined, {
+        collabMessageId: 'collab-pres-1',
+        sharedActor: {
+          actorUserId: 'user-bob',
+          displayName: 'Bob',
+          effectiveActorRole: 'participant',
+          actionId: 'collab-collab-pres-1',
+        },
+        sharedMachineAuthority: 'trg_pres_1',
+      })).toBe('queued');
+
+      const preserved = preserveTransportRuntimeQueuesToResend(sessionName, setup2.runtime);
+      expect(preserved.preservedCount).toBeGreaterThanOrEqual(1);
+      expect(getResendEntries(sessionName).some((e) => e.collabMessageId === 'collab-pres-1')).toBe(true);
+      expect(getResendEntries(sessionName).some((e) => e.collabMessageId === 'collab-unpres-1')).toBe(false);
+
+      await setup2.runtime.kill({ preserveTransportQueue: true });
+      // Must cancel ONLY the un-preserved handoff entry, keeping preserved collab entry alive!
+      expect(cancelledIds).toEqual(['collab-unpres-1']);
+      expect(hasPendingCollabQueueDelivery('collab-unpres-1')).toBe(false);
+      expect(hasPendingCollabQueueDelivery('collab-pres-1')).toBe(true);
+
+      // Replacement runtime receives preserved entry with collabMessageId intact:
+      const setup3 = setupAskGuardRuntime(sessionName);
+      setup3.runtime.onTurnAdmitted = (origins) => {
+        for (const o of origins) {
+          if (o.collabMessageId) admittedIds.push(o.collabMessageId);
+        }
+        return 1;
+      };
+      await setup3.runtime.initialize({ sessionName, sessionKey: sessionName });
+      await drainResend(sessionName, (entry, ownership) => deliverTransportResendEntry(setup3.runtime, entry, ownership));
+      await vi.waitFor(() => expect(admittedIds).toContain('collab-pres-1'), { timeout: 5_000 });
+      await setup3.runtime.kill();
+    } finally {
+      setCollabResendLifecycleHooks(null);
+      clearAllResend();
+      clearProcessSharedMachineAuthoritiesForTests();
     }
   });
 });

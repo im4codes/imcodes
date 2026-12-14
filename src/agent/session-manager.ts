@@ -2963,8 +2963,12 @@ function wireTransportCallbacks(
     const generation = bindSdkTurnOriginsAuthority(sessionName, origins);
     for (const origin of origins) {
       const actionId = origin.sharedActor?.actionId;
-      if (typeof actionId === 'string' && actionId.startsWith('collab-') && actionId.length > 'collab-'.length) {
-        notifyCollabResendAdmitted(actionId.slice('collab-'.length), sessionName);
+      const collabMsgId = origin.collabMessageId
+        ?? (typeof actionId === 'string' && actionId.startsWith('collab-') && actionId.length > 'collab-'.length
+          ? actionId.slice('collab-'.length)
+          : undefined);
+      if (collabMsgId) {
+        notifyCollabResendAdmitted(collabMsgId, sessionName);
       }
     }
     return generation;

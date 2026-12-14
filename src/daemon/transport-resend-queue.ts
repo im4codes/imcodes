@@ -141,6 +141,7 @@ const queueSpaceListeners = new Set<(sessionName: string) => void>();
 const pendingCollabQueueEntries = new Map<string, string>();
 
 export interface CollabResendLifecycleHooks {
+  onEnqueued?: (collabMessageId: string, sessionName: string) => void;
   onAdmitted?: (collabMessageId: string, sessionName: string) => void;
   onCancelled?: (collabMessageId: string, sessionName: string, reason: string) => void;
   onScrubbed?: (collabMessageId: string, sessionName: string) => void;
@@ -154,6 +155,16 @@ export function setCollabResendLifecycleHooks(hooks: CollabResendLifecycleHooks 
 
 export function hasPendingCollabQueueDelivery(collabMessageId: string): boolean {
   return pendingCollabQueueEntries.has(collabMessageId);
+}
+
+function recordPendingCollabEntryEnqueued(entry: ResendEntry, sessionName: string): void {
+  if (!entry.collabMessageId) return;
+  pendingCollabQueueEntries.set(entry.collabMessageId, sessionName);
+  try {
+    collabResendHooks?.onEnqueued?.(entry.collabMessageId, sessionName);
+  } catch (err) {
+    logger.warn({ err, collabMessageId: entry.collabMessageId, sessionName }, 'collab resend onEnqueued hook threw');
+  }
 }
 
 export function notifyCollabResendAdmitted(collabMessageId: string, sessionName?: string): void {
@@ -429,6 +440,9 @@ function enqueueResendInternal(
         list.push(normalizedEntry);
         queues.set(sessionName, list);
       }
+      if (retainInMemory) {
+        recordPendingCollabEntryEnqueued(normalizedEntry, sessionName);
+      }
       return {
         accepted: true,
         droppedOldest: false,
@@ -620,9 +634,7 @@ function enqueueResendInternal(
   }
   list.push(normalizedEntry);
   queues.set(sessionName, list);
-  if (normalizedEntry.collabMessageId) {
-    pendingCollabQueueEntries.set(normalizedEntry.collabMessageId, sessionName);
-  }
+  recordPendingCollabEntryEnqueued(normalizedEntry, sessionName);
   return { accepted: true, droppedOldest, pendingVersion: queueSnapshot.pendingMessageVersion, queueSnapshot, ...(dropSnapshot ? { dropSnapshot } : {}) };
 }
 
@@ -737,7 +749,9 @@ export function expireResendEntries(sessionName: string, nowMs: number = Date.no
       continue;
     }
     try {
-      snapshot = getTransportQueueStore().markFailed(sessionName, clientMessageId, 'expired', nowMs);
+      snapshot = entry.collabMessageId
+        ? getTransportQueueStore().drop(sessionName, clientMessageId, 'expired', nowMs, entry.recipient ?? null)
+        : getTransportQueueStore().markFailed(sessionName, clientMessageId, 'expired', nowMs);
     } catch (err) {
       logger.warn({ err, sessionName, commandId: entry.commandId }, 'transport queue sqlite mark expired failed for resend projection');
     }
@@ -977,7 +991,11 @@ export async function drainResend(
         }
         expiredCount += 1;
         try {
-          getTransportQueueStore().markFailed(sessionName, entry.clientMessageId, 'expired', now);
+          if (entry.collabMessageId) {
+            getTransportQueueStore().drop(sessionName, entry.clientMessageId, 'expired', now, recipient ?? entry.recipient ?? null);
+          } else {
+            getTransportQueueStore().markFailed(sessionName, entry.clientMessageId, 'expired', now);
+          }
         } catch (err) {
           logger.warn({ err, sessionName, commandId: entry.commandId }, 'transport queue sqlite mark expired failed for resend entry');
         }
@@ -1081,7 +1099,13 @@ export async function drainResend(
           continue;
         }
         try {
-          getTransportQueueStore().markFailed(sessionName, clientMessageId, 'dispatch_failed', now);
+          if (entry.collabMessageId) {
+            // Un-admitted/un-ACKed collab payloads remain server-recoverable under the same deterministic clientMessageId;
+            // leaving a terminal 'failed' row would reject reconnect replay on PK collision.
+            getTransportQueueStore().drop(sessionName, clientMessageId, 'user_cleared', now, recipient ?? entry.recipient ?? null);
+          } else {
+            getTransportQueueStore().markFailed(sessionName, clientMessageId, 'dispatch_failed', now);
+          }
           handoffs.delete(clientMessageId);
         } catch (storeErr) {
           logger.warn({ err: storeErr, sessionName, commandId: entry.commandId }, 'transport queue sqlite mark failed failed for resend entry');
