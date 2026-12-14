@@ -155,7 +155,7 @@ class FakePeer extends EventTarget {
   offerOptions: Array<RTCOfferOptions | undefined> = [];
   configuration: RTCConfiguration = {};
 
-  lastTransceiverReceiver: { playoutDelayHint?: number } = {};
+  lastTransceiverReceiver: { jitterBufferTarget?: number; playoutDelayHint?: number } = {};
 
   addTransceiver(): RTCRtpTransceiver {
     this.lastTransceiverReceiver = {};
@@ -395,6 +395,7 @@ describe('RemoteDesktopClient', () => {
     // Every frame the jitter buffer holds back is uniform added latency for a
     // desktop the operator is actively controlling live -- Chrome's default
     // favors smooth playback over that, which is backwards here.
+    expect(peer.lastTransceiverReceiver.jitterBufferTarget).toBe(0);
     expect(peer.lastTransceiverReceiver.playoutDelayHint).toBe(0);
     client.stop(REMOTE_DESKTOP_STOP_ORIGIN.USER_CLOSE);
   });
@@ -844,16 +845,17 @@ describe('RemoteDesktopClient', () => {
     expect(client.current().lastAcknowledgedInputSequence).toBe(keyDown.sequence);
     now = 100;
     client.pointerMove(0.1, 0.2);
+    expect(JSON.parse(pointer.sent.at(-1)!)).toMatchObject({ x: 0.1, y: 0.2, inputEpoch: 1 });
+    expect(JSON.parse(control.sent.at(-1)!)).toMatchObject({
+      kind: REMOTE_DESKTOP_POINTER_KIND.MOVE,
+      x: 0.1,
+      y: 0.2,
+      inputEpoch: 1,
+    });
     client.pointerMove(0.8, 0.9);
     expect(animationFrames).toHaveLength(1);
     animationFrames[0]!(0);
     expect(JSON.parse(pointer.sent.at(-1)!)).toMatchObject({ x: 0.8, y: 0.9, inputEpoch: 1 });
-    expect(JSON.parse(control.sent.at(-1)!)).toMatchObject({
-      kind: REMOTE_DESKTOP_POINTER_KIND.MOVE,
-      x: 0.8,
-      y: 0.9,
-      inputEpoch: 1,
-    });
 
     const sentBeforeBackpressure = pointer.sent.length;
     const reliableBeforeBackpressure = control.sent.length;
@@ -1136,7 +1138,7 @@ describe('RemoteDesktopClient', () => {
       pointerMoveChannelUnavailable: 0,
       pointerMoveBackpressureDrops: 2,
       pointerMoveSendFailures: 0,
-      pointerMovesSent: 1,
+      pointerMovesSent: 2,
       pointerMovesMirrored: 3,
     }));
     peer.connectionState = 'failed';
@@ -4818,5 +4820,298 @@ describe('remote desktop transport traffic', () => {
     expect(sentOffers[2]).toContain('a=fmtp:111 minptime=10;useinbandfec=1;stereo=1');
 
     client.stop(REMOTE_DESKTOP_STOP_ORIGIN.USER_CLOSE);
+  });
+
+  it('sets jitterBufferTarget=0 and playoutDelayHint=0 on video, audio, and track event receivers without throwing on read-only receivers', async () => {
+    let socket!: FakeSocket;
+    let peer!: FakePeer;
+    const receivers: Array<Record<string, unknown>> = [];
+    const client = new RemoteDesktopClient('controlled-jitter', {
+      onSnapshot: () => {},
+    }, {
+      fetchTicket: async () => 'ticket-jitter',
+      createSocket: () => {
+        socket = new FakeSocket();
+        queueMicrotask(() => socket.open());
+        return socket as unknown as WebSocket;
+      },
+      createPeer: () => {
+        peer = new FakePeer();
+        peer.addTransceiver = (() => {
+          const receiver: Record<string, unknown> = {};
+          receivers.push(receiver);
+          return {
+            setCodecPreferences: vi.fn(),
+            receiver,
+          } as unknown as RTCRtpTransceiver;
+        }) as FakePeer['addTransceiver'];
+        return peer as unknown as RTCPeerConnection;
+      },
+    });
+
+    await client.start();
+    const start = JSON.parse(socket.sent[0]!) as { requestId: string };
+    socket.receive({
+      type: REMOTE_DESKTOP_MSG.AUTHORIZED,
+      requestId: start.requestId,
+      sessionId: 'session_jitter_01',
+      capability: 'j'.repeat(43),
+      expiresAt: Date.now() + 60_000,
+      leaseExpiresAt: Date.now() + 15_000,
+      daemonGeneration: 1,
+      mode: REMOTE_DESKTOP_ACCESS_MODE.VIEW,
+      inputEpoch: 0,
+      iceServers: [],
+    });
+    await vi.waitFor(() => expect(receivers).toHaveLength(2));
+    for (const receiver of receivers) {
+      expect(receiver.jitterBufferTarget).toBe(0);
+      expect(receiver.playoutDelayHint).toBe(0);
+    }
+
+    // Track event receiver also receives both hints; read-only throwing properties degrade silently.
+    const lateTrackReceiver: Record<string, unknown> = {};
+    const videoTrack = new EventTarget() as unknown as MediaStreamTrack;
+    Object.defineProperty(videoTrack, 'kind', { value: 'video' });
+    Object.defineProperty(videoTrack, 'muted', { value: false });
+    Object.defineProperty(videoTrack, 'readyState', { value: 'live' });
+    const fakeTrackEvent = Object.assign(new Event('track'), {
+      track: videoTrack,
+      receiver: lateTrackReceiver,
+      streams: [{}],
+    });
+    peer.dispatchEvent(fakeTrackEvent);
+    expect(lateTrackReceiver.jitterBufferTarget).toBe(0);
+    expect(lateTrackReceiver.playoutDelayHint).toBe(0);
+
+    const frozenReceiver = Object.freeze({});
+    const audioTrack = new EventTarget() as unknown as MediaStreamTrack;
+    Object.defineProperty(audioTrack, 'kind', { value: 'audio' });
+    const frozenTrackEvent = Object.assign(new Event('track'), {
+      track: audioTrack,
+      receiver: frozenReceiver,
+      streams: [{}],
+    });
+    expect(() => peer.dispatchEvent(frozenTrackEvent)).not.toThrow();
+
+    client.stop(REMOTE_DESKTOP_STOP_ORIGIN.USER_CLOSE);
+  });
+
+  it('dispatches idle leading-edge pointerMove at 0ms, coalesces bursts cleanly, and flushes/orders button, click, and wheel events', async () => {
+    let socket!: FakeSocket;
+    let peer!: FakePeer;
+    let now = 1_000;
+    const animationFrames: FrameRequestCallback[] = [];
+    const client = new RemoteDesktopClient('controlled-lead', {
+      onSnapshot: () => {},
+    }, {
+      fetchTicket: async () => 'ticket-lead',
+      createSocket: () => {
+        socket = new FakeSocket();
+        queueMicrotask(() => socket.open());
+        return socket as unknown as WebSocket;
+      },
+      createPeer: () => {
+        peer = new FakePeer();
+        return peer as unknown as RTCPeerConnection;
+      },
+      now: () => now,
+      requestAnimationFrame: (callback) => {
+        animationFrames.push(callback);
+        return animationFrames.length;
+      },
+      cancelAnimationFrame: () => {},
+    });
+
+    await client.start();
+    const start = JSON.parse(socket.sent[0]!) as { requestId: string };
+    const authority = {
+      requestId: start.requestId,
+      sessionId: 'session_lead_001',
+      capability: 'l'.repeat(43),
+    };
+    socket.receive({
+      type: REMOTE_DESKTOP_MSG.AUTHORIZED,
+      ...authority,
+      expiresAt: 60_000,
+      leaseExpiresAt: 15_000,
+      daemonGeneration: 1,
+      mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+      inputEpoch: 1,
+      iceServers: [],
+    });
+    await vi.waitFor(() => expect(peer).toBeDefined());
+    const control = peer.channels.get(REMOTE_DESKTOP_CHANNEL.CONTROL)!;
+    const keyboard = peer.channels.get(REMOTE_DESKTOP_CHANNEL.KEYBOARD)!;
+    const pointer = peer.channels.get(REMOTE_DESKTOP_CHANNEL.POINTER)!;
+    control.open();
+    keyboard.open();
+    pointer.open();
+    const readyStatus = {
+      type: REMOTE_DESKTOP_MSG.STATUS,
+      requestId: start.requestId,
+      sessionId: 'session_lead_001',
+      capability: 'l'.repeat(43),
+      mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+      inputEpoch: 1,
+      state: REMOTE_DESKTOP_STATE.DIRECT,
+      route: 'direct',
+      selectedDisplayId: 'display_initial1',
+      layoutRevision: 1,
+      inputEnabled: true,
+      viewerCount: 1,
+      controllerCount: 1,
+    } as const;
+    control.receive({
+      type: REMOTE_DESKTOP_DATA_MSG.DISPLAY_TOPOLOGY,
+      protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+      sessionId: 'session_lead_001',
+      sequence: 1,
+      layoutRevision: 1,
+      displays: [{ id: 'display_initial1', label: 'DISPLAY1', primary: true, available: true, width: 1920, height: 1080, dpiScale: 1, rotation: 0 }],
+      selectedDisplayId: 'display_initial1',
+    });
+    socket.receive(readyStatus);
+    peer.connect();
+    await vi.waitFor(() => expect(client.acknowledgePresentedFrame(1920, 1080)).toBe(true));
+    socket.receive(readyStatus);
+    await vi.waitFor(() => expect(client.current().inputEnabled).toBe(true));
+
+    // 1. Idle move fires IMMEDIATELY before any rAF callback runs (0ms leading-edge)
+    client.pointerMove(0.15, 0.25);
+    expect(pointer.sent).toHaveLength(1);
+    expect(JSON.parse(pointer.sent[0]!)).toMatchObject({ kind: REMOTE_DESKTOP_POINTER_KIND.MOVE, x: 0.15, y: 0.25 });
+    expect(animationFrames).toHaveLength(1);
+
+    // 2. 1000Hz same-frame burst coalesces into single trailing frame preserving exact final resting point
+    for (let i = 1; i <= 15; i += 1) {
+      now += 1;
+      client.pointerMove((20 + i) / 100, (30 + i) / 100);
+    }
+    expect(pointer.sent).toHaveLength(1);
+    expect(animationFrames).toHaveLength(1);
+    now += 16;
+    animationFrames[0]!(now);
+    expect(pointer.sent).toHaveLength(2);
+    expect(JSON.parse(pointer.sent[1]!)).toMatchObject({ kind: REMOTE_DESKTOP_POINTER_KIND.MOVE, x: 0.35, y: 0.45 });
+
+    // 3. Pending queued move without coords on wheel flushes MOVE before WHEEL; button WITH coords drops stale queued move
+    now += 16;
+    client.pointerMove(0.4, 0.4); // leading
+    client.pointerMove(0.5, 0.5); // queued
+    expect(client.wheel(0, 120)).toBe(true);
+    const tailTwo = pointer.sent.slice(-2).map((raw) => JSON.parse(raw) as { kind: string; x?: number; y?: number });
+    expect(tailTwo[0]).toMatchObject({ kind: REMOTE_DESKTOP_POINTER_KIND.MOVE, x: 0.5, y: 0.5 });
+    expect(tailTwo[1]).toMatchObject({ kind: REMOTE_DESKTOP_POINTER_KIND.WHEEL });
+
+    // Queue stale move (0.6, 0.6) then click at (0.88, 0.92); trailing rAF must NOT revert to (0.6, 0.6)
+    client.pointerMove(0.6, 0.6);
+    expect(client.pointerButton('left', true, 0.88, 0.92)).toBe(true);
+    const pointerCountBeforeRaf = pointer.sent.length;
+    now += 16;
+    animationFrames.at(-1)!(now);
+    expect(pointer.sent).toHaveLength(pointerCountBeforeRaf);
+
+    client.stop(REMOTE_DESKTOP_STOP_ORIGIN.USER_CLOSE);
+  });
+
+  it('throttles peer.getStats polling while hidden, resumes immediately on visibility return, and deduplicates unchanged snapshots', async () => {
+    const intervalSpy = vi.spyOn(globalThis, 'setInterval');
+    let socket!: FakeSocket;
+    let peer!: FakePeer;
+    let now = 1_000;
+    let visible = true;
+    const snapshots: Array<ReturnType<RemoteDesktopClient['current']>> = [];
+    const client = new RemoteDesktopClient('controlled-hidden-stats', {
+      onSnapshot: (snapshot) => snapshots.push({ ...snapshot }),
+    }, {
+      fetchTicket: async () => 'ticket-hidden',
+      createSocket: () => {
+        socket = new FakeSocket();
+        queueMicrotask(() => socket.open());
+        return socket as unknown as WebSocket;
+      },
+      createPeer: () => {
+        peer = new FakePeer();
+        peer.stats = [{
+          type: 'inbound-rtp',
+          kind: 'video',
+          bytesReceived: 1_000,
+          timestamp: now,
+          frameWidth: 1920,
+          frameHeight: 1080,
+          framesPerSecond: 60,
+          framesDropped: 0,
+        }];
+        return peer as unknown as RTCPeerConnection;
+      },
+      now: () => now,
+      isDocumentVisible: () => visible,
+    });
+    const getStatsSpy = vi.spyOn(FakePeer.prototype, 'getStats');
+
+    try {
+      await client.start();
+      const start = JSON.parse(socket.sent[0]!) as { requestId: string };
+      socket.receive({
+        type: REMOTE_DESKTOP_MSG.AUTHORIZED,
+        requestId: start.requestId,
+        sessionId: 'session_hidden_01',
+        capability: 'h'.repeat(43),
+        expiresAt: 60_000,
+        leaseExpiresAt: 15_000,
+        daemonGeneration: 1,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.VIEW,
+        inputEpoch: 0,
+        iceServers: [],
+      });
+      await vi.waitFor(() => expect(peer).toBeDefined());
+      peer.connect();
+      const statsTick = intervalSpy.mock.calls.find((call) => call[1] === 1_000)?.[0] as (() => void);
+      expect(statsTick).toBeTypeOf('function');
+      await vi.waitFor(() => expect(client.current().quality?.fps).toBe(60));
+      getStatsSpy.mockClear();
+
+      // Duplicate no-op publish when stats & clock are identical skips extra onSnapshot calls
+      const snapCountBeforeNoop = snapshots.length;
+      statsTick();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(getStatsSpy).toHaveBeenCalledTimes(1);
+      expect(snapshots.length).toBe(snapCountBeforeNoop);
+
+      // Hide document: transition tick polls once to clear foreground watchdog, then skips < 5s ticks
+      visible = false;
+      now += 1_000;
+      statsTick();
+      await Promise.resolve();
+      expect(getStatsSpy).toHaveBeenCalledTimes(2);
+
+      now += 1_000;
+      statsTick();
+      now += 1_000;
+      statsTick();
+      now += 1_000;
+      statsTick();
+      expect(getStatsSpy).toHaveBeenCalledTimes(2);
+
+      // At >= 5s hidden interval it samples once
+      now += 2_000;
+      statsTick();
+      await Promise.resolve();
+      expect(getStatsSpy).toHaveBeenCalledTimes(3);
+
+      // Visibility returns -> polls immediately without waiting for next 5s window
+      visible = true;
+      now += 200;
+      statsTick();
+      await Promise.resolve();
+      expect(getStatsSpy).toHaveBeenCalledTimes(4);
+
+      client.stop(REMOTE_DESKTOP_STOP_ORIGIN.USER_CLOSE);
+    } finally {
+      getStatsSpy.mockRestore();
+      intervalSpy.mockRestore();
+    }
   });
 });

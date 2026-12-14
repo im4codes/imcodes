@@ -34,16 +34,30 @@ export const REMOTE_DESKTOP_MENUBAR_RESTORE_CLASS = 'remote-desktop-menubar-rest
  * `elementFromPoint` always returns null -- a test could otherwise only ever
  * observe "not occluded" and would pass against a guard that never fires.
  */
+export function hasVisibleRemoteDesktopOverlay(
+  doc: Pick<Document, 'getElementsByClassName'> | undefined = typeof document !== 'undefined' ? document : undefined,
+): boolean {
+  if (!doc || typeof doc.getElementsByClassName !== 'function') return true;
+  return (
+    doc.getElementsByClassName(REMOTE_DESKTOP_OVERLAY_CLASS).length > 0
+    || doc.getElementsByClassName(REMOTE_DESKTOP_MENUBAR_RESTORE_CLASS).length > 0
+  );
+}
+
 export function isPointOverRemoteDesktopOverlay(
   clientX: number,
   clientY: number,
-  elementAtPoint: (x: number, y: number) => Element | null = (x, y) => (
+  elementAtPoint?: (x: number, y: number) => Element | null,
+): boolean {
+  if (!elementAtPoint && !hasVisibleRemoteDesktopOverlay()) {
+    return false;
+  }
+  const resolveElement = elementAtPoint ?? ((x, y) => (
     typeof document !== 'undefined' && typeof document.elementFromPoint === 'function'
       ? document.elementFromPoint(x, y)
       : null
-  ),
-): boolean {
-  const element = elementAtPoint(clientX, clientY);
+  ));
+  const element = resolveElement(clientX, clientY);
   return Boolean(
     element
     && typeof element.closest === 'function'

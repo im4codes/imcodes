@@ -84,6 +84,8 @@ const DATA_BUFFER_HIGH_WATER_BYTES = 256 * 1024;
  * occasional correction.
  */
 const POINTER_RELIABLE_SYNC_INTERVAL_MS = 40;
+const POINTER_FRAME_MIN_INTERVAL_MS = 4;
+const HIDDEN_STATS_POLL_INTERVAL_MS = 5_000;
 const DATA_BUFFER_LOW_WATER_BYTES = 64 * 1024;
 // Let the server own the authoritative negotiation deadline and reason.  The
 // browser guard is only a final escape hatch if that terminal frame is lost.
@@ -259,6 +261,50 @@ export interface RemoteDesktopClientDependencies {
 
 function isOpen(channel: RTCDataChannel | null): channel is RTCDataChannel {
   return channel?.readyState === 'open';
+}
+
+function applyLowLatencyReceiverHints(receiver: RTCRtpReceiver | null | undefined): void {
+  if (!receiver) return;
+  const hintTarget = receiver as unknown as {
+    jitterBufferTarget?: number | null;
+    playoutDelayHint?: number | null;
+  };
+  try {
+    hintTarget.jitterBufferTarget = 0;
+  } catch { /* unsupported browser or read-only */ }
+  try {
+    hintTarget.playoutDelayHint = 0;
+  } catch { /* unsupported browser or read-only */ }
+}
+
+function shallowRecordEqual(a: object, b: object): boolean {
+  if (a === b) return true;
+  const keysA = Object.keys(a) as Array<keyof typeof a>;
+  const keysB = Object.keys(b) as Array<keyof typeof b>;
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (a[key] !== b[key]) return false;
+  }
+  return true;
+}
+
+function snapshotPatchChanged(
+  current: RemoteDesktopSnapshot,
+  patch: Partial<RemoteDesktopSnapshot>,
+): boolean {
+  for (const key of Object.keys(patch) as Array<keyof RemoteDesktopSnapshot>) {
+    const nextVal = patch[key];
+    const curVal = current[key];
+    if (Object.is(curVal, nextVal)) continue;
+    if ((key === 'quality' || key === 'traffic')
+      && typeof curVal === 'object' && curVal !== null
+      && typeof nextVal === 'object' && nextVal !== null
+      && shallowRecordEqual(curVal, nextVal)) {
+      continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 function randomRequestId(): string {
@@ -719,6 +765,9 @@ export class RemoteDesktopClient {
   private localIceCandidates = 0;
   private remoteIceCandidates = 0;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
+  private lastStatsPollAt = Number.NEGATIVE_INFINITY;
+  private lastStatsPollVisible = true;
+  private visibilityListenerCleanup: (() => void) | null = null;
   private dataKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
   private statsInFlight = false;
   private iceRestartCount = 0;
@@ -1254,17 +1303,22 @@ export class RemoteDesktopClient {
       x: Math.max(0, Math.min(1, x)),
       y: Math.max(0, Math.min(1, y)),
     };
+    const now = this.deps.now?.() ?? Date.now();
     if (this.pointerFrame !== null) {
       // A frame callback that never fires — an occluded or throttled window,
       // a host that batches them away — would otherwise swallow every move
       // after the first. Fall back to sending on the interval the reliable
       // mirror already runs at rather than waiting for a frame that is not
       // coming.
-      const now = this.deps.now?.() ?? Date.now();
       if (now - this.lastPointerFlushAt >= POINTER_RELIABLE_SYNC_INTERVAL_MS) {
         this.flushPointerMove();
       }
       return;
+    }
+    if (now - this.lastPointerFlushAt >= POINTER_FRAME_MIN_INTERVAL_MS) {
+      // Leading-edge dispatch: flush the first move after idle immediately (0ms wait),
+      // while keeping a 1-frame trailing rAF so bursts coalesce without dropping final coords.
+      this.flushPointerMove();
     }
     const request = this.deps.requestAnimationFrame
       ?? ((callback: FrameRequestCallback) => globalThis.requestAnimationFrame(callback));
@@ -1274,9 +1328,21 @@ export class RemoteDesktopClient {
     });
   }
 
+  private flushPendingPointerBeforeEvent(x?: number, y?: number): void {
+    if (x !== undefined && y !== undefined) {
+      // Discrete button/wheel events already carry newer pointer coordinates.
+      this.pendingPointerMove = null;
+      return;
+    }
+    if (this.pendingPointerMove) {
+      this.flushPointerMove();
+    }
+  }
+
   pointerButton(button: 'left' | 'middle' | 'right' | 'back' | 'forward', down: boolean, x?: number, y?: number): boolean {
     if (!this.canSendInput()) return false;
     if (down && !this.restoreLiftedModifiers()) return false;
+    this.flushPendingPointerBeforeEvent(x, y);
     const sent = this.sendControl({
       type: REMOTE_DESKTOP_DATA_MSG.POINTER,
       ...this.inputBase(),
@@ -1297,6 +1363,7 @@ export class RemoteDesktopClient {
    * second half of a double-click even when data-channel scheduling is busy. */
   pointerClick(button: 'left' | 'middle' | 'right' | 'back' | 'forward', x?: number, y?: number): boolean {
     if (!this.canSendInput() || !this.restoreLiftedModifiers()) return false;
+    this.flushPendingPointerBeforeEvent(x, y);
     return this.sendControl({
       type: REMOTE_DESKTOP_DATA_MSG.POINTER,
       ...this.inputBase(),
@@ -1309,6 +1376,7 @@ export class RemoteDesktopClient {
 
   wheel(deltaX: number, deltaY: number, x?: number, y?: number): boolean {
     if (!this.canSendInput()) return false;
+    this.flushPendingPointerBeforeEvent(x, y);
     return this.sendPointer({
       type: REMOTE_DESKTOP_DATA_MSG.POINTER,
       ...this.inputBase(),
@@ -1553,6 +1621,9 @@ export class RemoteDesktopClient {
       this.retireRemoteIceGeneration();
       if (this.statsTimer) clearInterval(this.statsTimer);
       this.statsTimer = null;
+      this.visibilityListenerCleanup?.();
+      this.visibilityListenerCleanup = null;
+      this.lastStatsPollAt = Number.NEGATIVE_INFINITY;
       this.previousInboundStats = null;
       this.previousJitterBuffer = null;
       this.latencyBaselineRttMs = null;
@@ -1862,17 +1933,9 @@ export class RemoteDesktopClient {
         dropVp8Vp9: shouldPreferH264(this.decodeFallbackStore(), this.deps.now?.() ?? Date.now()),
       });
     }
-    // Non-standard, Chromium-only: hints the jitter buffer to minimize
-    // buffering rather than smooth over network jitter, the same tradeoff
-    // cloud-gaming/remote-control WebRTC products make. Chrome's default
-    // playout delay favors smooth video over latency, which is backwards for
-    // a desktop the operator is actively controlling live -- every frame the
-    // jitter buffer holds back is added, uniform latency regardless of how
-    // quickly the encoder and network actually delivered it. Best-effort:
-    // absent on Safari/Firefox, so this silently no-ops there.
-    if (transceiver.receiver) {
-      (transceiver.receiver as unknown as { playoutDelayHint?: number }).playoutDelayHint = 0;
-    }
+    // Minimize jitter buffer delay on both W3C standard (Chrome 123+, Safari 18.4+,
+    // Firefox, iOS WKWebView) and legacy Chromium hint so interactive control stays low-latency.
+    applyLowLatencyReceiverHints(transceiver.receiver);
     const audioTransceiver = peer.addTransceiver('audio', { direction: 'recvonly' });
     const audioCapabilities = typeof RTCRtpReceiver !== 'undefined'
       ? RTCRtpReceiver.getCapabilities?.('audio')
@@ -1880,11 +1943,10 @@ export class RemoteDesktopClient {
     if (audioCapabilities) {
       applyOpusStereoReceiveCodecPreference(audioTransceiver, audioCapabilities.codecs);
     }
-    if (audioTransceiver.receiver) {
-      (audioTransceiver.receiver as unknown as { playoutDelayHint?: number }).playoutDelayHint = 0;
-    }
+    applyLowLatencyReceiverHints(audioTransceiver.receiver);
     this.createDataChannels(peer);
     peer.addEventListener('track', (event) => {
+      applyLowLatencyReceiverHints(event.receiver);
       const track = event.track;
       if (track.kind === 'audio') {
         this.audioTrackCleanup?.();
@@ -2227,9 +2289,37 @@ export class RemoteDesktopClient {
 
   private startStats(peer: RTCPeerConnection): void {
     if (this.statsTimer || typeof peer.getStats !== 'function') return;
-    const collect = () => { void this.collectStats(peer); };
-    collect();
-    this.statsTimer = setInterval(collect, 1_000);
+    this.lastStatsPollAt = Number.NEGATIVE_INFINITY;
+    const readVisible = () => this.deps.isDocumentVisible?.()
+      ?? (typeof document === 'undefined' || document.visibilityState === 'visible');
+    this.lastStatsPollVisible = readVisible();
+    const tick = () => {
+      const visible = readVisible();
+      const now = this.deps.now?.() ?? Date.now();
+      const visibilityChanged = visible !== this.lastStatsPollVisible;
+      if (!visible && !visibilityChanged && now - this.lastStatsPollAt < HIDDEN_STATS_POLL_INTERVAL_MS) {
+        return;
+      }
+      this.lastStatsPollVisible = visible;
+      this.lastStatsPollAt = now;
+      void this.collectStats(peer);
+    };
+    tick();
+    this.statsTimer = setInterval(tick, 1_000);
+    if (!this.visibilityListenerCleanup && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      const onVisibilityChange = () => {
+        if (this.stopped || this.peer !== peer) return;
+        if (readVisible()) {
+          this.lastStatsPollVisible = true;
+          this.lastStatsPollAt = this.deps.now?.() ?? Date.now();
+          void this.collectStats(peer);
+        }
+      };
+      document.addEventListener('visibilitychange', onVisibilityChange);
+      this.visibilityListenerCleanup = () => {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      };
+    }
   }
 
   private updateChannelReadiness(): void {
@@ -2979,6 +3069,7 @@ export class RemoteDesktopClient {
   }
 
   private publish(patch: Partial<RemoteDesktopSnapshot>): void {
+    if (!snapshotPatchChanged(this.snapshot, patch)) return;
     const inputBecameEnabled = patch.inputEnabled === true && !this.snapshot.inputEnabled;
     this.snapshot = { ...this.snapshot, ...patch };
     // A new route (control channel reopened, session started, input re-enabled)
@@ -3026,8 +3117,12 @@ export class RemoteDesktopClient {
     this.audioTrackCleanup = null;
     this.channelsReady = false;
     this.workerInputEnabled = false;
+    this.clearPointerFrame();
     if (this.statsTimer) clearInterval(this.statsTimer);
     this.statsTimer = null;
+    this.visibilityListenerCleanup?.();
+    this.visibilityListenerCleanup = null;
+    this.lastStatsPollAt = Number.NEGATIVE_INFINITY;
     if (this.dataKeepaliveTimer) clearInterval(this.dataKeepaliveTimer);
     this.dataKeepaliveTimer = null;
     this.clearDisconnectTimer();
@@ -3075,6 +3170,16 @@ export class RemoteDesktopClient {
       unlockAvailable: false,
       inputBlocked: undefined,
     });
+  }
+
+  private clearPointerFrame(): void {
+    this.pendingPointerMove = null;
+    if (this.pointerFrame !== null) {
+      const cancel = this.deps.cancelAnimationFrame
+        ?? (typeof globalThis.cancelAnimationFrame === 'function' ? globalThis.cancelAnimationFrame : null);
+      try { cancel?.(this.pointerFrame); } catch { /* ignore */ }
+      this.pointerFrame = null;
+    }
   }
 
   private clearStartTimer(): void {

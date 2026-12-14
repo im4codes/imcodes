@@ -8197,5 +8197,111 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
         else delete pcAppWin.__IMCODES_PC_APP__;
       }
     });
+
+    it('caches stage/video geometry across high-frequency pointer moves, invalidates cleanly on resize/scroll, skips elementFromPoint without overlays, and avoids 1 Hz panel re-renders while diagnostics are closed', async () => {
+      vi.useFakeTimers();
+      const debugKey = '__imcodesRenderDebug';
+      const winRecord = window as unknown as Record<string, unknown>;
+      const prevDebug = winRecord[debugKey];
+      const prevElementFromPoint = Object.getOwnPropertyDescriptor(document, 'elementFromPoint');
+      const elementFromPointSpy = vi.fn(() => null);
+      Object.defineProperty(document, 'elementFromPoint', {
+        configurable: true,
+        writable: true,
+        value: elementFromPointSpy,
+      });
+      const renderDebug = { enabled: true, currentFrame: 'other' as const, frames: {} as Record<string, number>, renders: {} as Record<string, Record<string, number>> };
+      winRecord[debugKey] = renderDebug;
+
+      const rendered = await renderPanel();
+      try {
+        let stageCalls = 0;
+        let videoCalls = 0;
+        let currentBox = { left: 100, top: 80, width: 400, height: 300 };
+        const makeBox = () => ({
+          x: currentBox.left,
+          y: currentBox.top,
+          left: currentBox.left,
+          top: currentBox.top,
+          right: currentBox.left + currentBox.width,
+          bottom: currentBox.top + currentBox.height,
+          width: currentBox.width,
+          height: currentBox.height,
+          toJSON: () => ({}),
+        } as DOMRect);
+        rendered.stage.getBoundingClientRect = () => {
+          stageCalls += 1;
+          return makeBox();
+        };
+        rendered.video.getBoundingClientRect = () => {
+          videoCalls += 1;
+          return makeBox();
+        };
+
+        pointerMove.mockClear();
+        const rendersBeforeMoves = renderDebug.renders.RemoteDesktopPanel?.other ?? 0;
+
+        // 1. First move measures once; 9 more moves across distinct coordinates reuse cached rects (zero reflow + zero elementFromPoint)
+        for (let i = 0; i < 10; i += 1) {
+          vi.advanceTimersByTime(20);
+          act(() => {
+            mousePointer(rendered.stage, 'pointermove', {
+              pointerId: 1,
+              clientX: 120 + i * 20,
+              clientY: 230,
+            });
+          });
+        }
+        expect(stageCalls).toBe(1);
+        expect(videoCalls).toBe(1);
+        expect(elementFromPointSpy).not.toHaveBeenCalled();
+        expect(pointerMove).toHaveBeenCalledTimes(10);
+
+        // 2. Advancing 3s with diagnostics closed triggers ZERO panel re-renders
+        vi.advanceTimersByTime(3_000);
+        expect(renderDebug.renders.RemoteDesktopPanel?.other ?? 0).toBe(rendersBeforeMoves);
+
+        // 3. Window resize invalidates geometry cache -> next move reads new box with 0 px drift
+        currentBox = { left: 200, top: 100, width: 400, height: 300 };
+        act(() => {
+          window.dispatchEvent(new Event('resize'));
+        });
+        vi.advanceTimersByTime(20);
+        act(() => {
+          mousePointer(rendered.stage, 'pointermove', { pointerId: 1, clientX: 500, clientY: 250 });
+        });
+        expect(stageCalls).toBe(2);
+        expect(videoCalls).toBe(2);
+        expect(pointerMove.mock.calls.at(-1)![0]).toBeCloseTo(0.75, 2);
+        expect(pointerMove.mock.calls.at(-1)![1]).toBeCloseTo(0.5, 2);
+
+        // 4. Scroll invalidates geometry cache cleanly as well
+        currentBox = { left: 50, top: 100, width: 400, height: 300 };
+        act(() => {
+          window.dispatchEvent(new Event('scroll'));
+        });
+        vi.advanceTimersByTime(20);
+        act(() => {
+          mousePointer(rendered.stage, 'pointermove', { pointerId: 1, clientX: 250, clientY: 250 });
+        });
+        expect(stageCalls).toBe(3);
+        expect(videoCalls).toBe(3);
+        expect(pointerMove.mock.calls.at(-1)![0]).toBeCloseTo(0.5, 2);
+
+        // 5. Opening diagnostics drawer immediately syncs live captured move counts from refs
+        act(() => {
+          (rendered.container.querySelector('.remote-desktop-nerd-toggle') as HTMLButtonElement).click();
+        });
+        const diagText = rendered.container.querySelector('.remote-desktop-diagnostics')?.textContent ?? '';
+        expect(diagText).toContain('remote_desktop.pointer_move_browser');
+      } finally {
+        rendered.unmount();
+        vi.useRealTimers();
+        if (prevDebug === undefined) delete winRecord[debugKey];
+        else winRecord[debugKey] = prevDebug;
+        if (prevElementFromPoint) Object.defineProperty(document, 'elementFromPoint', prevElementFromPoint);
+        else delete (document as unknown as Record<string, unknown>).elementFromPoint;
+      }
+    });
   });
 });

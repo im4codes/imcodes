@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import en from '../src/i18n/locales/en.json';
 import es from '../src/i18n/locales/es.json';
 import ja from '../src/i18n/locales/ja.json';
@@ -293,6 +293,34 @@ describe('the file window does not leak pointer input into the desktop', () => {
     // firing without any test noticing.
     expect(remoteDesktop).toContain('${REMOTE_DESKTOP_OVERLAY_CLASS}');
     expect(remoteDesktop).not.toContain('"remote-desktop-file-window"');
+  });
+
+  it('skips document.elementFromPoint hit-testing when no overlay elements are mounted in the DOM', () => {
+    const elementFromPoint = vi.fn(() => null);
+    const prevFn = Object.getOwnPropertyDescriptor(document, 'elementFromPoint');
+    Object.defineProperty(document, 'elementFromPoint', {
+      configurable: true,
+      writable: true,
+      value: elementFromPoint,
+    });
+    try {
+      expect(isPointOverRemoteDesktopOverlay(50, 50)).toBe(false);
+      expect(elementFromPoint).not.toHaveBeenCalled();
+
+      const overlay = document.createElement('div');
+      overlay.className = REMOTE_DESKTOP_OVERLAY_CLASS;
+      document.body.appendChild(overlay);
+      elementFromPoint.mockReturnValue(overlay);
+      try {
+        expect(isPointOverRemoteDesktopOverlay(50, 50)).toBe(true);
+        expect(elementFromPoint).toHaveBeenCalledTimes(1);
+      } finally {
+        overlay.remove();
+      }
+    } finally {
+      if (prevFn) Object.defineProperty(document, 'elementFromPoint', prevFn);
+      else delete (document as unknown as Record<string, unknown>).elementFromPoint;
+    }
   });
 });
 

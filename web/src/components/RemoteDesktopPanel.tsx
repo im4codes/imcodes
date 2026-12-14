@@ -722,6 +722,84 @@ export function RemoteDesktopPanel({
   const [stageFocused, setStageFocused] = useState(false);
   const remoteDesktopCaptureSentRef = useRef(false);
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const pointerGeometryCacheRef = useRef<{
+    dirty: boolean;
+    stageEl: HTMLDivElement | null;
+    videoEl: HTMLVideoElement | null;
+    stageRect: DOMRect | null;
+    videoRect: DOMRect | null;
+    metrics: ReturnType<typeof resolveCssZoomMetrics> | null;
+    videoWidth: number;
+    videoHeight: number;
+  }>({
+    dirty: true,
+    stageEl: null,
+    videoEl: null,
+    stageRect: null,
+    videoRect: null,
+    metrics: null,
+    videoWidth: 0,
+    videoHeight: 0,
+  });
+
+  const invalidatePointerGeometryCache = useCallback(() => {
+    pointerGeometryCacheRef.current.dirty = true;
+  }, []);
+
+  const readPointerGeometry = useCallback((forceFresh = false) => {
+    const stage = stageRef.current;
+    const video = videoRef.current;
+    const cache = pointerGeometryCacheRef.current;
+    const videoReady = Boolean(video && video.videoWidth > 0 && video.videoHeight > 0);
+    const cacheValid = !forceFresh
+      && !cache.dirty
+      && Boolean(stage)
+      && cache.stageEl === stage
+      && cache.stageRect !== null
+      && cache.stageRect.width > 0
+      && cache.stageRect.height > 0
+      && cache.metrics !== null
+      && (
+        !videoReady
+        || (
+          cache.videoEl === video
+          && cache.videoRect !== null
+          && cache.videoRect.width > 0
+          && cache.videoRect.height > 0
+          && cache.videoWidth === video!.videoWidth
+          && cache.videoHeight === video!.videoHeight
+        )
+      );
+    if (cacheValid) {
+      return {
+        stageRect: cache.stageRect!,
+        videoRect: videoReady ? cache.videoRect! : null,
+        metrics: cache.metrics!,
+      };
+    }
+
+    const stageRect = stage ? stage.getBoundingClientRect() : null;
+    const videoRect = videoReady && video ? video.getBoundingClientRect() : null;
+    const metrics = resolveCssZoomMetrics(document, window, stage);
+    cache.stageEl = stage;
+    cache.videoEl = video;
+    cache.stageRect = stageRect;
+    cache.videoRect = videoRect;
+    cache.metrics = metrics;
+    cache.videoWidth = video?.videoWidth ?? 0;
+    cache.videoHeight = video?.videoHeight ?? 0;
+    // Never latch 0x0 unlaid-out boxes before initial mount layout or test rect stubs.
+    cache.dirty = !stageRect
+      || stageRect.width <= 0
+      || stageRect.height <= 0
+      || Boolean(videoReady && (!videoRect || videoRect.width <= 0 || videoRect.height <= 0));
+
+    return {
+      stageRect,
+      videoRect,
+      metrics,
+    };
+  }, []);
   const quickInputTriggerRef = useRef<HTMLDivElement | null>(null);
   const quickInputSentRef = useRef(false);
   const quickInputBindingRef = useRef<{
@@ -1666,18 +1744,74 @@ export function RemoteDesktopPanel({
   };
 
   useEffect(() => {
-    const refresh = () => setViewportGeometryRevision((current) => current + 1);
+    const refresh = () => {
+      invalidatePointerGeometryCache();
+      setViewportGeometryRevision((current) => current + 1);
+    };
+    const invalidate = () => invalidatePointerGeometryCache();
     const observer = typeof ResizeObserver === 'function'
       ? new ResizeObserver(refresh)
       : null;
-    if (stageRef.current) observer?.observe(stageRef.current);
-    if (videoRef.current) observer?.observe(videoRef.current);
+    const stageEl = stageRef.current;
+    const videoEl = videoRef.current;
+    if (stageEl) observer?.observe(stageEl);
+    if (videoEl) {
+      observer?.observe(videoEl);
+      videoEl.addEventListener('resize', invalidate);
+      videoEl.addEventListener('loadedmetadata', invalidate);
+      videoEl.addEventListener('loadeddata', invalidate);
+    }
+    const rootObserver = typeof MutationObserver === 'function' && typeof document !== 'undefined'
+      ? new MutationObserver(invalidate)
+      : null;
+    if (rootObserver && document.documentElement) {
+      rootObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['style', 'class'],
+      });
+    }
     window.addEventListener('resize', refresh);
+    window.addEventListener('scroll', invalidate, { capture: true, passive: true });
+    window.addEventListener('pointerup', invalidate, { capture: true, passive: true });
+    window.addEventListener('pointercancel', invalidate, { capture: true, passive: true });
+    window.addEventListener('transitionend', invalidate, { capture: true, passive: true });
     return () => {
       observer?.disconnect();
+      rootObserver?.disconnect();
+      if (videoEl) {
+        videoEl.removeEventListener('resize', invalidate);
+        videoEl.removeEventListener('loadedmetadata', invalidate);
+        videoEl.removeEventListener('loadeddata', invalidate);
+      }
       window.removeEventListener('resize', refresh);
+      window.removeEventListener('scroll', invalidate, true);
+      window.removeEventListener('pointerup', invalidate, true);
+      window.removeEventListener('pointercancel', invalidate, true);
+      window.removeEventListener('transitionend', invalidate, true);
     };
-  }, [videoSurfaceKey]);
+  }, [invalidatePointerGeometryCache, videoSurfaceKey]);
+
+  useEffect(() => {
+    invalidatePointerGeometryCache();
+  }, [
+    invalidatePointerGeometryCache,
+    videoSurfaceKey,
+    viewScale,
+    viewport.x,
+    viewport.y,
+    viewport.scale,
+    snapshot.selectedDisplayId,
+    effectiveMenuBarHidden,
+    nerdStatsOpen,
+    filePanelOpen,
+    fileDrawerMinimized,
+    mediaPresented,
+    snapshot.mode,
+    embedded,
+    standalone,
+    desktopMaximized,
+    viewportGeometryRevision,
+  ]);
 
   const clearSurfaceRecoveryCheck = useCallback(() => {
     if (recoveryTimerRef.current !== null) {
@@ -1946,11 +2080,19 @@ export function RemoteDesktopPanel({
     return () => clearTimeout(timer);
   }, [machine.serverId, viewScale, viewport.scale]);
 
-  const normalizedClientPoint = useCallback((clientX: number, clientY: number) => {
+  const normalizedClientPoint = useCallback((
+    clientX: number,
+    clientY: number,
+    precomputedGeometry?: {
+      videoRect: DOMRect | null;
+      metrics: ReturnType<typeof resolveCssZoomMetrics>;
+    },
+  ) => {
     const video = videoRef.current;
     if (!video || video.videoWidth <= 0 || video.videoHeight <= 0) return null;
-    const rect = video.getBoundingClientRect();
-    const metrics = resolveCssZoomMetrics(document, window, stageRef.current);
+    const geometry = precomputedGeometry ?? readPointerGeometry();
+    const rect = geometry.videoRect ?? video.getBoundingClientRect();
+    const metrics = geometry.metrics;
     const rectPt = clientPointToRectSpace(clientX, clientY, metrics);
     return mapRemoteDesktopVideoPoint({
       clientX: rectPt.x,
@@ -1962,7 +2104,7 @@ export function RemoteDesktopPanel({
       videoWidth: video.videoWidth,
       videoHeight: video.videoHeight,
     });
-  }, []);
+  }, [readPointerGeometry]);
 
   const normalizedPoint = useCallback((event: PointerEvent | WheelEvent) => (
     normalizedClientPoint(event.clientX, event.clientY)
@@ -2090,6 +2232,7 @@ export function RemoteDesktopPanel({
 
   const commitViewport = (next: RemoteDesktopViewport) => {
     viewportRef.current = next;
+    invalidatePointerGeometryCache();
     setViewport(next);
   };
 
@@ -2099,11 +2242,9 @@ export function RemoteDesktopPanel({
   };
 
   const virtualMouseClientPoint = (point = virtualMouseRef.current): TouchPoint | null => {
-    const stage = stageRef.current;
-    if (!stage) return null;
-    const rect = stage.getBoundingClientRect();
-    const metrics = resolveCssZoomMetrics(document, window, stage);
-    return stageLocalCssToClientPoint(point.x, point.y, rect, metrics);
+    const geometry = readPointerGeometry();
+    if (!geometry.stageRect) return null;
+    return stageLocalCssToClientPoint(point.x, point.y, geometry.stageRect, geometry.metrics);
   };
 
   const sendVirtualMouseMove = (point = virtualMouseRef.current) => {
@@ -2162,11 +2303,9 @@ export function RemoteDesktopPanel({
   };
 
   const localTouchPoint = (event: PointerEvent): TouchPoint | null => {
-    const stage = stageRef.current;
-    if (!stage) return null;
-    const rect = stage.getBoundingClientRect();
-    const metrics = resolveCssZoomMetrics(document, window, stage);
-    return clientPointToStageLocalCss(event.clientX, event.clientY, rect, metrics);
+    const geometry = readPointerGeometry();
+    if (!geometry.stageRect) return null;
+    return clientPointToStageLocalCss(event.clientX, event.clientY, geometry.stageRect, geometry.metrics);
   };
 
   // Touch/virtual-mouse gestures have no browser modifier state of their own.
@@ -2468,12 +2607,10 @@ export function RemoteDesktopPanel({
     const dy = center.y - gesture.lastCenter.y;
     gesture.lastCenter = center;
     if (!snapshot.inputEnabled || (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5)) return;
-    const stage = stageRef.current;
-    if (!stage) return;
-    const rect = stage.getBoundingClientRect();
-    const metrics = resolveCssZoomMetrics(document, window, stage);
-    const clientPt = stageLocalCssToClientPoint(center.x, center.y, rect, metrics);
-    const normalized = normalizedClientPoint(clientPt.x, clientPt.y);
+    const geometry = readPointerGeometry();
+    if (!geometry.stageRect) return;
+    const clientPt = stageLocalCssToClientPoint(center.x, center.y, geometry.stageRect, geometry.metrics);
+    const normalized = normalizedClientPoint(clientPt.x, clientPt.y, geometry);
     if (!normalized) return;
     clientRef.current?.wheel(
       -dx * TOUCH_TWO_FINGER_SCROLL_GAIN,
@@ -2502,12 +2639,11 @@ export function RemoteDesktopPanel({
       };
       gesture.longPressTimer = setTimeout(() => {
         const current = touchGestureRef.current;
-        const stage = stageRef.current;
-        if (current !== gesture || current.moved || !stage || !snapshot.inputEnabled || !inputEnabledRef.current) return;
-        const rect = stage.getBoundingClientRect();
-        const metrics = resolveCssZoomMetrics(document, window, stage);
-        const clientPt = stageLocalCssToClientPoint(current.start.x, current.start.y, rect, metrics);
-        const normalized = normalizedClientPoint(clientPt.x, clientPt.y);
+        if (current !== gesture || current.moved || !stageRef.current || !snapshot.inputEnabled || !inputEnabledRef.current) return;
+        const geometry = readPointerGeometry();
+        if (!geometry.stageRect) return;
+        const clientPt = stageLocalCssToClientPoint(current.start.x, current.start.y, geometry.stageRect, geometry.metrics);
+        const normalized = normalizedClientPoint(clientPt.x, clientPt.y, geometry);
         if (!normalized) return;
         current.longPressFired = true;
         lastTouchTapRef.current = null;
@@ -2654,9 +2790,10 @@ export function RemoteDesktopPanel({
   };
 
   useEffect(() => {
-    const timer = setInterval(() => {
-      // Only on change. An idle panel that re-rendered every second kept
-      // scheduling render work forever, for a number nobody was watching move.
+    if (!nerdStatsOpen) return;
+    const syncDiagnostics = () => {
+      // Only sync while the diagnostics drawer is visible so normal pointer traffic
+      // never triggers 1 Hz panel-wide re-renders.
       setPointerMovesSeen((current) => (
         current === pointerMovesSeenRef.current ? current : pointerMovesSeenRef.current
       ));
@@ -2675,9 +2812,11 @@ export function RemoteDesktopPanel({
           (source) => current[source] === next[source],
         ) ? current : { ...next };
       });
-    }, 1_000);
+    };
+    syncDiagnostics();
+    const timer = setInterval(syncDiagnostics, 1_000);
     return () => clearInterval(timer);
-  }, []);
+  }, [nerdStatsOpen]);
 
   const sendDesktopPointerMove = useCallback((
     clientX: number,
@@ -2692,11 +2831,10 @@ export function RemoteDesktopPanel({
       return;
     }
     lastDesktopPointerMoveRef.current = { x: clientX, y: clientY, at: now };
-    const stage = stageRef.current;
-    if (!stage) return;
-    const stageRect = stage.getBoundingClientRect();
-    const metrics = resolveCssZoomMetrics(document, window, stage);
-    const stagePt = clientPointToRectSpace(clientX, clientY, metrics);
+    const geometry = readPointerGeometry();
+    const stageRect = geometry.stageRect;
+    if (!stageRect) return;
+    const stagePt = clientPointToRectSpace(clientX, clientY, geometry.metrics);
     if (stagePt.x < stageRect.left || stagePt.y < stageRect.top
       || stagePt.x > stageRect.right || stagePt.y > stageRect.bottom) {
       pointerMovesOutsideRef.current += 1;
@@ -2720,7 +2858,7 @@ export function RemoteDesktopPanel({
       return;
     }
     pointerMovesSeenRef.current += 1;
-    const normalized = normalizedClientPoint(clientX, clientY);
+    const normalized = normalizedClientPoint(clientX, clientY, geometry);
     const point = normalized && stickRemoteDesktopPointerToEdges(
       normalized,
       REMOTE_DESKTOP_POINTER_EDGE_STICKY_RATIO_PRECISE,
@@ -4497,6 +4635,8 @@ export function RemoteDesktopPanel({
             autoplay
             playsInline
             muted
+            disablePictureInPicture
+            disableRemotePlayback
             draggable={false}
             onLoadedData={() => {
               recordVideoDiagnostic(
