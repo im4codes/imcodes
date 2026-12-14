@@ -3,6 +3,8 @@ import { SDK_SUBAGENT_DETAIL_KIND } from '@shared/sdk-subagent-status.js';
 import { TASK_PAIR_TIMELINE_EVENT } from '@shared/task-pair.js';
 import {
   extractAskQuestionsFromToolCallPayload,
+  isFailedToolResultPayload,
+  isPotentialAskQuestionToolCallPayload,
   normalizeAskQuestionsPayload,
   resolveAskQuestionEventToolUseId,
 } from '@shared/ask-question-normalize.js';
@@ -10,7 +12,7 @@ import {
   extractToolResultIdentity,
   findPendingAsyncQuestions,
   findTrailingAskQuestionWithBoundary,
-  isInteractiveNonBlockingAskEvent,
+  mergeAskPlaceholderToolCalls,
   readUserMessageAskToolUseId,
   type TrailingAskQuestion,
 } from '../find-pending-question.js';
@@ -209,11 +211,23 @@ function hasOverwrittenPrefixSignal(
   return false;
 }
 
+function hasAskResultDetail(detail: unknown): boolean {
+  if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return false;
+  const record = detail as Record<string, unknown>;
+  return record.input !== undefined || record.raw !== undefined;
+}
+
 function isAskLifecycleCandidate(event: TimelineEvent): boolean {
   if (event.hidden) return false;
   if (event.type === 'ask.question') return true;
-  if (event.type === 'tool.call') return isInteractiveNonBlockingAskEvent(event);
-  if (event.type === 'tool.result') return Boolean(extractToolResultIdentity(event.payload));
+  if (event.type === 'tool.call') return isPotentialAskQuestionToolCallPayload(event.payload);
+  if (event.type === 'tool.result') {
+    return Boolean(
+      extractToolResultIdentity(event.payload)
+      || hasAskResultDetail(event.payload?.detail)
+      || isFailedToolResultPayload(event.payload),
+    );
+  }
   if (event.type === 'user.message') return Boolean(readUserMessageAskToolUseId(event.payload));
   return false;
 }
@@ -222,8 +236,9 @@ function derivePendingAsyncAskEntries(
   entries: ReadonlyArray<{ readonly index: number; readonly event: TimelineEvent }>,
 ): Array<{ index: number; event: TimelineEvent }> {
   if (entries.length === 0) return [];
+  const mergedEvents = mergeAskPlaceholderToolCalls(entries.map((entry) => entry.event));
   const pending = findPendingAsyncQuestions(
-    entries.map((entry) => entry.event),
+    mergedEvents,
     { includeExpiredAndSuppressed: true },
   );
   if (pending.length === 0) return [];
@@ -232,11 +247,11 @@ function derivePendingAsyncAskEntries(
     let fallbackEntry: { index: number; event: TimelineEvent } | null = null;
     for (let i = entries.length - 1; i >= 0; i -= 1) {
       const entry = entries[i]!;
-      const ev = entry.event;
+      const ev = mergedEvents[i]!;
       if (resolveAskQuestionEventToolUseId(ev) !== question.toolUseId) continue;
       if (!question.toolUseId.trim() && question.eventId && ev.eventId !== question.eventId) continue;
       if (ev.type === 'ask.question' && normalizeAskQuestionsPayload(ev.payload?.questions).length > 0) {
-        resolved.push(entry);
+        resolved.push({ index: entry.index, event: ev });
         fallbackEntry = null;
         break;
       }
@@ -245,7 +260,7 @@ function derivePendingAsyncAskEntries(
         && ev.type === 'tool.call'
         && extractAskQuestionsFromToolCallPayload(ev.payload).length > 0
       ) {
-        fallbackEntry = entry;
+        fallbackEntry = { index: entry.index, event: ev };
       }
     }
     if (fallbackEntry !== null) {

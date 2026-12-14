@@ -20,6 +20,7 @@ vi.mock('react-i18next', () => ({
 }));
 
 import { ChatView } from '../src/components/ChatView.js';
+import { markTimelineHistoryReset, markTimelineTailUpdate } from '../src/timeline/timeline-history-meta.js';
 import {
   AskQuestionDismissContext,
   buildAskQuestionDismissScope,
@@ -2429,5 +2430,207 @@ describe('ask.question timeline card option clickability & indicators', () => {
     rerender(renderWith({ events: [q1, mid, q2, tail], sessionId, serverId, closed: closedQuestions }));
     expect(container.querySelector('[data-testid="chat-pending-ask-dock"]')).toBeNull();
     expect(container.querySelector('.chat-view [data-event-id="ask-multi-nb-2"]')?.getAttribute('data-ask-state')).toBe('unanswered');
+  });
+
+  it('keeps blocking question B docked and answerable when non-blocking question A receives an explicit askToolUseId receipt (incremental and cold recovery)', () => {
+    const t0 = 1_797_259_000_000;
+    const sessionId = 'deck_proj_brain';
+    const askA: TimelineEvent = {
+      eventId: 'ask-receipt-a',
+      sessionId,
+      ts: t0,
+      seq: 1,
+      epoch: 1,
+      source: 'daemon',
+      confidence: 'high',
+      type: 'ask.question',
+      payload: {
+        toolUseId: 'A',
+        nonBlocking: true,
+        questions: [{ header: 'QA', question: 'Non-blocking A?', options: [{ label: 'yes' }, { label: 'no' }] }],
+      },
+    };
+    const askB: TimelineEvent = {
+      eventId: 'ask-receipt-b',
+      sessionId,
+      ts: t0 + 1_000,
+      seq: 2,
+      epoch: 1,
+      source: 'daemon',
+      confidence: 'high',
+      type: 'ask.question',
+      payload: {
+        toolUseId: 'B',
+        questions: [{ header: 'QB', question: 'Blocking B?', options: [{ label: 'continue' }, { label: 'stop' }] }],
+      },
+    };
+    const receiptA: TimelineEvent = {
+      eventId: 'u-receipt-a',
+      sessionId,
+      ts: t0 + 2_000,
+      seq: 3,
+      epoch: 1,
+      source: 'user',
+      confidence: 'high',
+      type: 'user.message',
+      payload: { text: 'yes', askToolUseId: 'A' },
+    };
+    const receiptB: TimelineEvent = {
+      eventId: 'u-receipt-b',
+      sessionId,
+      ts: t0 + 3_000,
+      seq: 4,
+      epoch: 1,
+      source: 'user',
+      confidence: 'high',
+      type: 'user.message',
+      payload: { text: 'continue', askToolUseId: 'B' },
+    };
+
+    const onAskAnswer = vi.fn(() => true);
+    const initial = markTimelineHistoryReset([askA, askB]);
+    const { container, rerender } = render(
+      <ChatView events={initial} sessionId={sessionId} serverId="srv-1" loading={false} onAskAnswer={onAskAnswer} />,
+    );
+
+    const dockBefore = container.querySelector('.chat-main > [data-testid="chat-pending-ask-dock"]')!;
+    expect(dockBefore.querySelectorAll('.ask-question-timeline-card')).toHaveLength(2);
+
+    // 1. Incremental tail update with A's explicit receipt: A settles to timeline, B remains uniquely docked and answerable
+    const afterReceiptA = markTimelineTailUpdate(initial, [askA, askB, receiptA], 2);
+    rerender(
+      <ChatView events={afterReceiptA} sessionId={sessionId} serverId="srv-1" loading={false} onAskAnswer={onAskAnswer} />,
+    );
+    const dockAfterA = container.querySelector('.chat-main > [data-testid="chat-pending-ask-dock"]')!;
+    expect(dockAfterA).not.toBeNull();
+    expect(dockAfterA.querySelectorAll('.ask-question-timeline-card')).toHaveLength(1);
+    expect(dockAfterA.querySelector('[data-event-id="ask-receipt-b"]')?.getAttribute('data-ask-state')).toBe('pending');
+    expect(dockAfterA.querySelector('[data-event-id="ask-receipt-b"] button.ask-btn-submit')).not.toBeNull();
+    expect(container.querySelector('.chat-view [data-event-id="ask-receipt-a"]')?.getAttribute('data-ask-state')).toBe('answered');
+    expect(container.querySelector('.chat-view [data-event-id="ask-receipt-b"]')).toBeNull();
+
+    // 2. B's own explicit receipt clears the dock and moves B to answered timeline card
+    const afterReceiptB = markTimelineTailUpdate(afterReceiptA, [askA, askB, receiptA, receiptB], 3);
+    rerender(
+      <ChatView events={afterReceiptB} sessionId={sessionId} serverId="srv-1" loading={false} onAskAnswer={onAskAnswer} />,
+    );
+    expect(container.querySelector('[data-testid="chat-pending-ask-dock"]')).toBeNull();
+    expect(container.querySelector('.chat-view [data-event-id="ask-receipt-b"]')?.getAttribute('data-ask-state')).toBe('answered');
+
+    // 3. Full-history cold recovery with A already answered keeps B docked and answerable
+    cleanup();
+    const coldRecovery = markTimelineHistoryReset([askA, askB, receiptA]);
+    const cold = render(
+      <ChatView events={coldRecovery} sessionId={sessionId} serverId="srv-1" loading={false} onAskAnswer={onAskAnswer} />,
+    );
+    const coldDock = cold.container.querySelector('.chat-main > [data-testid="chat-pending-ask-dock"]')!;
+    expect(coldDock.querySelectorAll('.ask-question-timeline-card')).toHaveLength(1);
+    expect(coldDock.querySelector('[data-event-id="ask-receipt-b"] button.ask-btn-submit')).not.toBeNull();
+    expect(cold.container.querySelector('.chat-view [data-event-id="ask-receipt-a"]')?.getAttribute('data-ask-state')).toBe('answered');
+  });
+
+  it('tracks tool.result.detail.input MCP fallback cards across >500 messages, explicit receipt, cold recovery, and inline cancel', () => {
+    const t0 = 1_797_259_100_000;
+    const sessionId = 'sess-agy-detail';
+    const serverId = 'srv-detail';
+    const placeholderCall: TimelineEvent = {
+      eventId: 'tc-merged-detail-call',
+      type: 'tool.call',
+      ts: t0,
+      seq: 1,
+      epoch: 1,
+      sessionId,
+      source: 'daemon',
+      confidence: 'high',
+      payload: {
+        tool: 'Run mcp_imcodes-memory_ask_user',
+        toolCallId: 'call_merged_detail',
+        input: { toolSummary: 'Waiting for args' },
+      },
+    };
+    const placeholderResult: TimelineEvent = {
+      eventId: 'tr-merged-detail-res',
+      type: 'tool.result',
+      ts: t0 + 100,
+      seq: 2,
+      epoch: 1,
+      sessionId,
+      source: 'daemon',
+      confidence: 'high',
+      payload: {
+        tool: 'Run mcp_imcodes-memory_ask_user',
+        toolCallId: 'call_merged_detail',
+        detail: {
+          input: {
+            questions: [{ question: 'Merged result detail target?', options: [{ label: 'One' }, { label: 'Two' }] }],
+            toolSummary: 'Completed summary',
+          },
+        },
+        output: JSON.stringify({ status: 'ok' }),
+      },
+    };
+    const fillerEvents: TimelineEvent[] = Array.from({ length: 500 }, (_, i) => ({
+      eventId: `filler-msg-${i}`,
+      type: i % 2 === 0 ? 'user.message' : 'assistant.text',
+      ts: t0 + 1_000 + i * 100,
+      seq: 3 + i,
+      epoch: 1,
+      sessionId,
+      source: i % 2 === 0 ? 'user' : 'daemon',
+      confidence: 'high',
+      payload: { text: `Filler line ${i}` },
+    }));
+    const explicitReceipt: TimelineEvent = {
+      eventId: 'u-merged-detail-receipt',
+      type: 'user.message',
+      ts: t0 + 60_000,
+      seq: 600,
+      epoch: 1,
+      sessionId,
+      source: 'user',
+      confidence: 'high',
+      payload: { text: 'One', askToolUseId: 'call_merged_detail' },
+    };
+
+    const onAskAnswer = vi.fn(() => true);
+    const dismissInline = vi.fn();
+    const renderPane = (events: TimelineEvent[], closed?: Map<string, AskQuestionDisposition>) => (
+      <AskQuestionDismissContext.Provider value={{ serverId, closedQuestions: closed, dismiss: vi.fn(), dismissInline }}>
+        <ChatView events={events} sessionId={sessionId} serverId={serverId} loading={false} onAskAnswer={onAskAnswer} />
+      </AskQuestionDismissContext.Provider>
+    );
+
+    // 1. Remains docked with full questions even when 500 messages push call+result outside the render window
+    const initialLong = markTimelineHistoryReset([placeholderCall, placeholderResult, ...fillerEvents]);
+    const { container, rerender } = render(renderPane(initialLong));
+    const longDockCard = container.querySelector('.chat-main > [data-testid="chat-pending-ask-dock"] [data-event-id="tc-merged-detail-call"]') as HTMLElement;
+    expect(longDockCard).not.toBeNull();
+    expect(longDockCard.getAttribute('data-ask-state')).toBe('pending');
+    expect(longDockCard.textContent).toContain('Merged result detail target?');
+
+    // 2. Appending explicit askToolUseId receipt clears the dock even across >500 messages
+    const afterReceiptLong = markTimelineTailUpdate(initialLong, [...initialLong, explicitReceipt], initialLong.length);
+    rerender(renderPane(afterReceiptLong));
+    expect(container.querySelector('[data-testid="chat-pending-ask-dock"]')).toBeNull();
+
+    // 3. Within window: explicit receipt clears dock and transitions timeline card to compact answered state with 'One'
+    const shortAnswered = markTimelineHistoryReset([placeholderCall, placeholderResult, explicitReceipt]);
+    rerender(renderPane(shortAnswered));
+    expect(container.querySelector('[data-testid="chat-pending-ask-dock"]')).toBeNull();
+    const settledInTimeline = container.querySelector('.chat-view [data-event-id="tc-merged-detail-call"]') as HTMLElement;
+    expect(settledInTimeline?.getAttribute('data-ask-state')).toBe('answered');
+    expect(settledInTimeline?.querySelector('.ask-question-compact-answer')?.textContent).toBe('One');
+
+    // 4. Inline cancel removes placeholder card from dock into compact unanswered state in .chat-view
+    rerender(renderPane([placeholderCall, placeholderResult]));
+    const dockCard = container.querySelector('.chat-main > [data-testid="chat-pending-ask-dock"] [data-event-id="tc-merged-detail-call"]') as HTMLElement;
+    fireEvent.click(dockCard.querySelector('button.ask-btn-cancel') as HTMLButtonElement);
+    expect(dismissInline).toHaveBeenCalledWith(sessionId, 'call_merged_detail', 'tc-merged-detail-call');
+    const cancelledMap = new Map<string, AskQuestionDisposition>([
+      [getPendingQuestionKey(sessionId, 'call_merged_detail', 'tc-merged-detail-call'), 'inline_dismissed'],
+    ]);
+    rerender(renderPane([placeholderCall, placeholderResult], cancelledMap));
+    expect(container.querySelector('[data-testid="chat-pending-ask-dock"]')).toBeNull();
+    expect(container.querySelector('.chat-view [data-event-id="tc-merged-detail-call"]')?.getAttribute('data-ask-state')).toBe('unanswered');
   });
 });

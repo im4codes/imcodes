@@ -1286,4 +1286,105 @@ describe('resolveAskQuestionAnswerMap', () => {
       { eventId: 'ask-empty-id-nb', toolUseId: '' },
     ]);
   });
+
+  it('does not let an explicit askToolUseId receipt for non-blocking question A close concurrent blocking question B, and settles merged placeholder tool.calls across long history', () => {
+    const t0 = 1_700_000_000_000;
+    const askA = {
+      eventId: 'ask-a',
+      type: 'ask.question',
+      ts: t0,
+      payload: { toolUseId: 'A', nonBlocking: true, questions: [{ question: 'Async A?', options: [{ label: 'yes' }] }] },
+    };
+    const askB = {
+      eventId: 'ask-b',
+      type: 'ask.question',
+      ts: t0 + 1_000,
+      payload: { toolUseId: 'B', questions: [{ question: 'Blocking B?', options: [{ label: 'ok' }] }] },
+    };
+    const receiptA = {
+      eventId: 'u-receipt-a',
+      type: 'user.message',
+      ts: t0 + 2_000,
+      payload: { text: 'yes', askToolUseId: 'A' },
+    };
+    const receiptB = {
+      eventId: 'u-receipt-b',
+      type: 'user.message',
+      ts: t0 + 3_000,
+      payload: { text: 'ok', askToolUseId: 'B' },
+    };
+
+    expect(findTrailingAskQuestion([askA, askB, receiptA])?.toolUseId).toBe('B');
+    expect(findPendingAsyncQuestions([askA, askB, receiptA], { includeExpiredAndSuppressed: true })).toEqual([]);
+    const mapAfterA = resolveAskQuestionAnswerMap([askA, askB, receiptA]);
+    expect(mapAfterA.get('ask-a')).toBe('yes');
+    expect(mapAfterA.has('ask-b')).toBe(false);
+
+    // Even when B has an empty toolUseId, receipt for A still preserves B
+    const emptyB = {
+      eventId: 'ask-b-empty',
+      type: 'ask.question',
+      ts: t0 + 1_000,
+      payload: { toolUseId: '', questions: [{ question: 'Empty B?', options: [{ label: 'ok' }] }] },
+    };
+    expect(findTrailingAskQuestion([askA, emptyB, receiptA])?.eventId).toBe('ask-b-empty');
+
+    expect(findTrailingAskQuestion([askA, askB, receiptA, receiptB])).toBeNull();
+    const mapAfterB = resolveAskQuestionAnswerMap([askA, askB, receiptA, receiptB]);
+    expect(mapAfterB.get('ask-a')).toBe('yes');
+    expect(mapAfterB.get('ask-b')).toBe('ok');
+
+    // Placeholder tool.call whose questions arrive in tool.result.detail.input stays pending and resolves answer across full history
+    const placeholderCall = {
+      eventId: 'tc-merged-detail-call',
+      type: 'tool.call',
+      ts: t0 + 10_000,
+      payload: {
+        tool: 'Run mcp_imcodes-memory_ask_user',
+        toolCallId: 'call_merged_detail',
+        input: { toolSummary: 'Waiting for args' },
+      },
+    };
+    const placeholderRes = {
+      eventId: 'tr-merged-detail-res',
+      type: 'tool.result',
+      ts: t0 + 10_100,
+      payload: {
+        tool: 'Run mcp_imcodes-memory_ask_user',
+        toolCallId: 'call_merged_detail',
+        detail: {
+          input: {
+            questions: [{ question: 'Merged result detail target?', options: [{ label: 'One' }, { label: 'Two' }] }],
+            toolSummary: 'Completed summary',
+          },
+        },
+        output: JSON.stringify({ status: 'ok' }),
+      },
+    };
+    const filler = Array.from({ length: 500 }, (_, i) => ({
+      eventId: `filler-${i}`,
+      type: i % 2 === 0 ? 'user.message' : 'assistant.text',
+      ts: t0 + 11_000 + i * 10,
+      payload: { text: `msg-${i}` },
+    }));
+    const pendingPlaceholder = findPendingAsyncQuestions(
+      [placeholderCall, placeholderRes, ...filler],
+      { includeExpiredAndSuppressed: true },
+    );
+    expect(pendingPlaceholder.map((q) => q.toolUseId)).toEqual(['call_merged_detail']);
+
+    const receiptPlaceholder = {
+      eventId: 'u-receipt-detail',
+      type: 'user.message',
+      ts: t0 + 20_000,
+      payload: { text: 'One', askToolUseId: 'call_merged_detail' },
+    };
+    expect(
+      findPendingAsyncQuestions(
+        [placeholderCall, placeholderRes, ...filler, receiptPlaceholder],
+        { includeExpiredAndSuppressed: true },
+      ),
+    ).toEqual([]);
+    expect(resolveAskQuestionAnswerMap([placeholderCall, placeholderRes, receiptPlaceholder]).get('tc-merged-detail-call')).toBe('One');
+  });
 });

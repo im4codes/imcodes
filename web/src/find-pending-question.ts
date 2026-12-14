@@ -6,6 +6,7 @@ import {
   isAsyncFallbackMcpAskToolCallEvent,
   isFailedToolResultPayload,
   isMcpSurfacedAskResultPayload,
+  isPotentialAskQuestionToolCallPayload,
   normalizeAskQuestionsPayload,
   readAnsweredNativeAskToolResultText,
   resolveAskQuestionEventToolUseId,
@@ -103,6 +104,7 @@ export function findTrailingAskQuestionWithBoundary(
   const floor = Math.max(0, minIndex);
   const excludePushSuppressed = options?.excludePushSuppressed === true;
   const completedToolIds = new Set<string>();
+  const answeredToolIds = new Set<string>();
   let sawUnidentifiedToolResult = false;
   const trailingAssistantTextTs: number[] = [];
   let trailingUnattributedUserTs: number | null = null;
@@ -143,7 +145,12 @@ export function findTrailingAskQuestionWithBoundary(
         return { question: null, stopIndex: i };
       }
       const toolUseId = resolveAskQuestionEventToolUseId(event);
-      if ((toolUseId && completedToolIds.has(toolUseId)) || sawUnidentifiedToolResult) return { question: null, stopIndex: i };
+      if (
+        (toolUseId && (completedToolIds.has(toolUseId) || answeredToolIds.has(toolUseId)))
+        || sawUnidentifiedToolResult
+      ) {
+        return { question: null, stopIndex: i };
+      }
       return {
         question: {
           toolUseId,
@@ -157,9 +164,13 @@ export function findTrailingAskQuestionWithBoundary(
     if (!isUserVisible(event)) continue;
     if (event.type === 'user.message' && !isHumanUserMessage(event)) continue;
     if (event.type === 'user.message') {
+      const msgToolUseId = readUserMessageAskToolUseId(event.payload);
+      if (msgToolUseId) {
+        answeredToolIds.add(msgToolUseId);
+        continue;
+      }
       if (
-        readUserMessageAskToolUseId(event.payload)
-        || trailingUnattributedUserTs !== null
+        trailingUnattributedUserTs !== null
         || typeof event.ts !== 'number'
         || !Number.isFinite(event.ts)
       ) {
@@ -182,7 +193,12 @@ export function findTrailingAskQuestionWithBoundary(
     const questions = normalizeAskQuestionsPayload(event.payload?.questions);
     if (questions.length === 0) return { question: null, stopIndex: i };
     const toolUseId = resolveAskQuestionEventToolUseId(event);
-    if ((toolUseId && completedToolIds.has(toolUseId)) || sawUnidentifiedToolResult) return { question: null, stopIndex: i };
+    if (
+      (toolUseId && (completedToolIds.has(toolUseId) || answeredToolIds.has(toolUseId)))
+      || sawUnidentifiedToolResult
+    ) {
+      return { question: null, stopIndex: i };
+    }
     return {
       question: {
         toolUseId,
@@ -234,10 +250,95 @@ export function isInteractiveNonBlockingAskEvent(event: MinimalEvent): boolean {
  * re-surfacing once the human has clearly moved on in the conversation or the
  * prompt has exceeded `ASYNC_ASK_QUESTION_MAX_AGE_MS`.
  */
+function hasAskDetailInputOrRaw(detail: unknown): boolean {
+  if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return false;
+  const record = detail as Record<string, unknown>;
+  return record.input !== undefined || record.raw !== undefined;
+}
+
+/**
+ * Pair unmerged potential ask `tool.call` placeholders with matching `tool.result`
+ * events carrying `detail.input`/`detail.raw` or error state so full-history
+ * pending and answer resolution matches `ChatView` merged rendering.
+ */
+export function mergeAskPlaceholderToolCalls<T extends MinimalEvent>(events: readonly T[]): T[] {
+  let hasPotentialCall = false;
+  for (let i = 0; i < events.length; i += 1) {
+    const ev = events[i];
+    if (!ev.hidden && ev.type === 'tool.call' && ev.payload?._merged !== true && isPotentialAskQuestionToolCallPayload(ev.payload)) {
+      hasPotentialCall = true;
+      break;
+    }
+  }
+  if (!hasPotentialCall) return events as T[];
+
+  const resultsById = new Map<string, number[]>();
+  for (let i = 0; i < events.length; i += 1) {
+    const ev = events[i];
+    if (ev.hidden || ev.type !== 'tool.result') continue;
+    const id = extractToolResultIdentity(ev.payload);
+    if (!id) continue;
+    const bucket = resultsById.get(id);
+    if (bucket) bucket.push(i);
+    else resultsById.set(id, [i]);
+  }
+
+  let changed = false;
+  const out = events.slice();
+  for (let i = 0; i < events.length; i += 1) {
+    const ev = events[i];
+    if (ev.hidden || ev.type !== 'tool.call' || ev.payload?._merged === true || !isPotentialAskQuestionToolCallPayload(ev.payload)) {
+      continue;
+    }
+    const callId = extractToolResultIdentity(ev.payload);
+    let resultIdx = -1;
+    if (callId) {
+      const bucket = resultsById.get(callId);
+      while (bucket && bucket.length > 0) {
+        const nextIdx = bucket.shift()!;
+        if (nextIdx > i) {
+          resultIdx = nextIdx;
+          break;
+        }
+      }
+    }
+    if (resultIdx === -1) {
+      for (let j = i + 1; j <= Math.min(i + 10, events.length - 1); j += 1) {
+        const candidate = events[j];
+        if (candidate.hidden) continue;
+        if (candidate.type === 'tool.result') {
+          if (extractToolResultIdentity(candidate.payload)) break;
+          resultIdx = j;
+          break;
+        }
+        if (candidate.type === 'tool.call') break;
+      }
+    }
+    if (resultIdx === -1) continue;
+    const res = events[resultIdx];
+    const failed = isFailedToolResultPayload(res.payload);
+    if (!failed && !hasAskDetailInputOrRaw(res.payload?.detail)) continue;
+    changed = true;
+    out[i] = {
+      ...ev,
+      payload: {
+        ...ev.payload,
+        _merged: true,
+        _toolFailed: failed,
+        _callPayloadInput: ev.payload?.input,
+        ...(ev.payload?.detail ? { _callDetail: ev.payload.detail } : {}),
+        ...(res.payload?.detail ? { _resultDetail: res.payload.detail } : {}),
+      },
+    };
+  }
+  return changed ? out : (events as T[]);
+}
+
 export function findPendingAsyncQuestions(
   events: readonly MinimalEvent[],
   options?: FindPendingAsyncQuestionsOptions,
 ): TrailingAskQuestion[] {
+  const sourceEvents = mergeAskPlaceholderToolCalls(events);
   const seen = new Set<string>();
   const pending: TrailingAskQuestion[] = [];
   const includeExpiredAndSuppressed = options?.includeExpiredAndSuppressed === true;
@@ -250,8 +351,8 @@ export function findPendingAsyncQuestions(
   let sawHumanWithCompletedTurnAfter = false;
   const failedToolIds = new Set<string>();
 
-  for (let index = events.length - 1; index >= 0; index--) {
-    const event = events[index];
+  for (let index = sourceEvents.length - 1; index >= 0; index--) {
+    const event = sourceEvents[index];
     if (event.hidden) continue;
 
     if (event.type === 'tool.result' && isFailedToolResultPayload(event.payload)) {
@@ -305,8 +406,8 @@ export function findPendingAsyncQuestions(
     }
   }
   if (pending.length === 0) return pending;
-  const answers = readExplicitAskAnswers(events);
-  const nativeResultAnswers = readNativeAsyncToolResultAnswers(events);
+  const answers = readExplicitAskAnswers(sourceEvents);
+  const nativeResultAnswers = readNativeAsyncToolResultAnswers(sourceEvents);
   return pending.reverse().filter(question =>
     !answers.has(question.toolUseId) && !nativeResultAnswers.has(question.toolUseId));
 }
@@ -575,11 +676,12 @@ export function resolveAskQuestionAnswerMap(
   submittedAskAnswers?: Readonly<Record<string, string>>,
   wasDismissed?: (eventId: string, toolUseId: string) => boolean,
 ): Map<string, string> {
+  const sourceEvents = mergeAskPlaceholderToolCalls(events);
   const answers = new Map<string, string>();
   let explicitAsyncAnswers: Map<string, string> | undefined;
   let nativeAsyncResultAnswers: Map<string, string> | undefined;
-  for (let i = 0; i < events.length; i++) {
-    const event = events[i];
+  for (let i = 0; i < sourceEvents.length; i++) {
+    const event = sourceEvents[i];
     if (!event.eventId || !isAskTimelineEvent(event)) continue;
 
     const directSubmitted = submittedAskAnswers?.[event.eventId]?.trim();
@@ -591,14 +693,14 @@ export function resolveAskQuestionAnswerMap(
     }
 
     if (isInteractiveNonBlockingAskEvent(event)) {
-      explicitAsyncAnswers ??= readExplicitAskAnswers(events);
+      explicitAsyncAnswers ??= readExplicitAskAnswers(sourceEvents);
       const answer = explicitAsyncAnswers.get(toolUseId);
       if (answer) {
         answers.set(event.eventId, answer);
         continue;
       }
       if (event.type === 'ask.question' && event.payload?.mcpAskUser !== true && toolUseId) {
-        nativeAsyncResultAnswers ??= readNativeAsyncToolResultAnswers(events);
+        nativeAsyncResultAnswers ??= readNativeAsyncToolResultAnswers(sourceEvents);
         const resultAnswer = nativeAsyncResultAnswers.get(toolUseId);
         if (resultAnswer) {
           answers.set(event.eventId, resultAnswer);
@@ -610,8 +712,8 @@ export function resolveAskQuestionAnswerMap(
 
     if (toolUseId) {
       let explicitReply = '';
-      for (let j = i + 1; j < events.length; j++) {
-        const next = events[j];
+      for (let j = i + 1; j < sourceEvents.length; j++) {
+        const next = sourceEvents[j];
         if (next.hidden) continue;
         if (next.type === 'user.message'
           && readUserMessageAskToolUseId(next.payload) === toolUseId
@@ -630,8 +732,8 @@ export function resolveAskQuestionAnswerMap(
     }
 
     let resolvedFallback = '';
-    for (let j = i + 1; j < events.length; j++) {
-      const next = events[j];
+    for (let j = i + 1; j < sourceEvents.length; j++) {
+      const next = sourceEvents[j];
       if (next.hidden) continue;
       if (isAnyAskBoundaryEvent(next)) {
         const nextToolUseId = resolveAskQuestionEventToolUseId(next);
@@ -655,7 +757,11 @@ export function resolveAskQuestionAnswerMap(
       }
       if (isHumanUserMessage(next) && isUserVisible(next)) {
         const msgToolUseId = readUserMessageAskToolUseId(next.payload);
-        if (msgToolUseId || wasDismissed?.(event.eventId, toolUseId)) break;
+        if (msgToolUseId) {
+          if (msgToolUseId === toolUseId) break;
+          continue;
+        }
+        if (wasDismissed?.(event.eventId, toolUseId)) break;
         const text = String(next.payload?.text ?? '').trim();
         if (text) resolvedFallback = text;
         break;

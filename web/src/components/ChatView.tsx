@@ -4642,31 +4642,15 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     }
     return set;
   }, [windowEvents]);
-  const mergedViewEvents = useMemo(() => {
+  const mergedViewEventById = useMemo(() => {
     const byId = new Map<string, TimelineEvent>();
-    const windowIndexById = new Map<string, number>();
-    for (let i = 0; i < windowEvents.length; i += 1) {
-      const ev = windowEvents[i];
-      if (ev.eventId) windowIndexById.set(ev.eventId, derivedTail.windowStartIndex + i);
-    }
-    const mergedAsyncFallbackCalls: Array<{ index: number; event: TimelineEvent }> = [];
-    for (let i = 0; i < viewItems.length; i += 1) {
-      const item = viewItems[i];
-      if (item.type !== 'event' || !item.event?.eventId) continue;
-      byId.set(item.event.eventId, item.event);
-      if (
-        item.event.type === 'tool.call'
-        && isInteractiveNonBlockingAskEvent(item.event)
-        && item.event.payload?._toolFailed !== true
-      ) {
-        mergedAsyncFallbackCalls.push({
-          index: windowIndexById.get(item.event.eventId) ?? (derivedTail.windowStartIndex + i),
-          event: item.event,
-        });
+    for (const item of viewItems) {
+      if (item.type === 'event' && item.event?.eventId) {
+        byId.set(item.event.eventId, item.event);
       }
     }
-    return { byId, mergedAsyncFallbackCalls };
-  }, [viewItems, windowEvents, derivedTail.windowStartIndex]);
+    return byId;
+  }, [viewItems]);
   const dockedPendingAskEntries = useMemo<DockedPendingAskEntry[]>(() => {
     if (preview || !onAskAnswer) return [];
     const candidateEntries: Array<{
@@ -4676,14 +4660,11 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       toolUseIdOverride?: string;
     }> = [];
     for (const entry of historySignals.pendingAsyncAskEntries) {
-      const ev = mergedViewEvents.byId.get(entry.event.eventId) ?? entry.event;
+      const ev = mergedViewEventById.get(entry.event.eventId) ?? entry.event;
       candidateEntries.push({ index: entry.index, event: ev });
     }
-    for (const entry of mergedViewEvents.mergedAsyncFallbackCalls) {
-      candidateEntries.push(entry);
-    }
     if (historySignals.trailingAskQuestion && historySignals.trailingAskEvent) {
-      const ev = mergedViewEvents.byId.get(historySignals.trailingAskEvent.eventId) ?? historySignals.trailingAskEvent;
+      const ev = mergedViewEventById.get(historySignals.trailingAskEvent.eventId) ?? historySignals.trailingAskEvent;
       candidateEntries.push({
         index: historySignals.trailingAskStopIndex >= 0 ? historySignals.trailingAskStopIndex : Number.MAX_SAFE_INTEGER,
         event: ev,
@@ -4741,7 +4722,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     historySignals.trailingAskQuestion,
     historySignals.trailingAskEvent,
     historySignals.trailingAskStopIndex,
-    mergedViewEvents,
+    mergedViewEventById,
     failedFallbackToolIds,
     closedQuestions,
     askAnswerMap,

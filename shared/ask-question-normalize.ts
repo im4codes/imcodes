@@ -553,6 +553,13 @@ export function resolveAskQuestionToolCallPayload(
   return resolveAskQuestionToolCall(payload.tool, selectStrictAskInputCandidate(payload, fallbackText));
 }
 
+export function isPotentialAskQuestionToolCallPayload(
+  payload: Record<string, unknown> | undefined,
+): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+  return isAskQuestionToolName(payload.tool) || isCallMcpToolName(payload.tool);
+}
+
 export function isAskQuestionToolCallPayload(
   payload: Record<string, unknown> | undefined,
   fallbackText?: string,
