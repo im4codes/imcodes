@@ -3209,6 +3209,7 @@ describe('cross-server collaboration routes and guards', () => {
   });
 
   it('handles 101st task SQL lookup, non-owning pod routingHint vs genuine offline, duplicate server candidates, and full 550-char liveSummary', async () => {
+    const ctx = makeCollabTestEnv();
     const now = Date.now();
     const srvSelf = 'srv-pod-a';
     const srvRemoteOnline = 'srv-pod-b';
@@ -3227,7 +3228,7 @@ describe('cross-server collaboration routes and guards', () => {
 
     // Seed 105 newer tasks on srvSelf and the 101st+ older task on srvRemoteOnline:
     for (let i = 0; i < 105; i += 1) {
-      ctx.globalTaskPairSummaries.push({
+      ctx.tasks.push({
         server_id: srvSelf,
         task_id: `tsk_newer_${i}`,
         project_name: 'proj',
@@ -3239,11 +3240,13 @@ describe('cross-server collaboration routes and guards', () => {
         checklist_total: 0,
         checklist_implemented: 0,
         checklist_audited: 0,
-        needs_attention: 0,
+        live_summary: null,
+        is_terminal: false,
+        needs_attention: false,
         updated_at: now - i,
       });
     }
-    ctx.globalTaskPairSummaries.push({
+    ctx.tasks.push({
       server_id: srvRemoteOnline,
       task_id: 'tsk_older_106',
       project_name: 'proj',
@@ -3256,9 +3259,11 @@ describe('cross-server collaboration routes and guards', () => {
       checklist_implemented: 0,
       checklist_audited: 0,
       live_summary: 'Offline summary on Pod B',
-      needs_attention: 0,
+      is_terminal: false,
+      needs_attention: false,
       updated_at: now - 500_000,
     });
+    const app = buildApp(ctx.env);
 
     // 1. 101st+ older task is found directly in SQL and returns routingHint when target is online on another pod:
     const nonOwningRes = await app.request('/api/collab/task?taskId=tsk_older_106', {
