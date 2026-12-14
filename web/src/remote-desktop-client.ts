@@ -87,6 +87,7 @@ const POINTER_RELIABLE_SYNC_INTERVAL_MS = 40;
 const POINTER_RETRY_MAX_BACKOFF_MS = 320;
 const HIDDEN_STATS_POLL_INTERVAL_MS = 5_000;
 const DATA_BUFFER_LOW_WATER_BYTES = 64 * 1024;
+const DEFAULT_ICE_CANDIDATE_POOL_SIZE = 2;
 // Let the server own the authoritative negotiation deadline and reason.  The
 // browser guard is only a final escape hatch if that terminal frame is lost.
 const START_TIMEOUT_MS = REMOTE_DESKTOP_LIMITS.NEGOTIATION_TIMEOUT_MS + 5_000;
@@ -135,6 +136,15 @@ const LATENCY_GUARD = {
 } as const;
 
 const CLIPBOARD_REQUEST_TIMEOUT_MS = 2_000;
+
+export interface RemoteDesktopConnectTimings {
+  wsConnectedMs?: number;
+  authorizedMs?: number;
+  offerCreatedMs?: number;
+  answerMs?: number;
+  iceConnectedMs?: number;
+  firstFrameMs?: number;
+}
 
 export interface RemoteDesktopSnapshot {
   /** Measured WebRTC transport bytes for this viewer connection. */
@@ -213,6 +223,7 @@ export interface RemoteDesktopSnapshot {
   pointerMoveSendFailures?: number;
   lastAcknowledgedInputSequence?: number;
   durationMs?: number;
+  connectTimings?: RemoteDesktopConnectTimings;
   reconnectCount?: number;
   capabilityVersion?: string;
   /**
@@ -715,6 +726,35 @@ export function isRemoteDesktopWebRtcSupported(): boolean {
   return typeof RTCPeerConnection === 'function';
 }
 
+const rtpCapabilitiesCache = new WeakMap<
+  (kind: string) => RTCRtpCapabilities | null,
+  { video?: RTCRtpCapabilities | null; audio?: RTCRtpCapabilities | null }
+>();
+
+function getCachedRtpReceiverCapabilities(kind: 'video' | 'audio'): RTCRtpCapabilities | null {
+  try {
+    if (typeof RTCRtpReceiver === 'undefined') return null;
+    const getter = RTCRtpReceiver.getCapabilities;
+    if (typeof getter !== 'function') return null;
+    let entry = rtpCapabilitiesCache.get(getter);
+    if (!entry) {
+      entry = {};
+      rtpCapabilitiesCache.set(getter, entry);
+    }
+    if (!(kind in entry)) {
+      entry[kind] = getter.call(RTCRtpReceiver, kind) ?? null;
+    }
+    return entry[kind] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function prewarmRtpReceiverCapabilities(): void {
+  getCachedRtpReceiverCapabilities('video');
+  getCachedRtpReceiverCapabilities('audio');
+}
+
 /** Browser-side direct-first WebRTC session. Media/input never use application HTTP/WS. */
 export class RemoteDesktopClient {
   private readonly signaling: RemoteDesktopSignalingSocket;
@@ -854,6 +894,7 @@ export class RemoteDesktopClient {
   private streamGeneration = 0;
   private diagnosticTrackCleanup: (() => void) | null = null;
   private audioTrackCleanup: (() => void) | null = null;
+  private connectTimings: RemoteDesktopConnectTimings = {};
   private snapshot: RemoteDesktopSnapshot = {
     state: REMOTE_DESKTOP_STATE.AUTHORIZING,
     mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
@@ -884,7 +925,19 @@ export class RemoteDesktopClient {
   }
 
   private recordBrowserDiagnostic(event: RemoteDesktopBrowserDiagnosticInput): void {
-    recordRemoteDesktopBrowserDiagnostic(this.serverId, event);
+    recordRemoteDesktopBrowserDiagnostic(this.serverId, {
+      ...this.connectTimings,
+      ...event,
+    });
+  }
+
+  private recordConnectStage(stage: keyof RemoteDesktopConnectTimings, publishSnapshot = false): void {
+    if (this.connectTimings[stage] !== undefined) return;
+    const elapsedMs = Math.max(0, (this.deps.now?.() ?? Date.now()) - this.startedAt);
+    this.connectTimings[stage] = elapsedMs;
+    if (publishSnapshot) {
+      this.publish({ connectTimings: { ...this.connectTimings } });
+    }
   }
 
   async start(reconnectAttempt = 0): Promise<void> {
@@ -895,8 +948,9 @@ export class RemoteDesktopClient {
       return;
     }
     this.startedAt = this.deps.now?.() ?? Date.now();
-    this.publish({ state: REMOTE_DESKTOP_STATE.AUTHORIZING, durationMs: 0 });
-    await this.signaling.connect(
+    this.connectTimings = {};
+    this.publish({ state: REMOTE_DESKTOP_STATE.AUTHORIZING, durationMs: 0, connectTimings: {} });
+    const connectPromise = this.signaling.connect(
       this.serverId,
       (value) => {
         void this.handleServer(value).catch(() => {
@@ -906,6 +960,11 @@ export class RemoteDesktopClient {
       () => this.handleSignalingClose(),
       this.hooks.onDaemonReconnected,
     );
+    // Warm receiver codec capability cache in parallel with ticket/WebSocket setup.
+    prewarmRtpReceiverCapabilities();
+    await connectPromise;
+    if (this.stopped) return;
+    this.recordConnectStage('wsConnectedMs');
     const requestId = randomRequestId();
     this.requestId = requestId;
     if (!this.signaling.send({
@@ -1293,6 +1352,14 @@ export class RemoteDesktopClient {
       this.presentedLayoutRevision = pending.layoutRevision;
       this.presentedDisplayId = pending.displayId;
       this.pendingPresentedFrame = null;
+      if (this.connectTimings.firstFrameMs === undefined) {
+        this.recordConnectStage('firstFrameMs', true);
+        this.recordBrowserDiagnostic({
+          type: REMOTE_DESKTOP_BROWSER_DIAGNOSTIC_EVENT.VIDEO_FRAME,
+          videoWidth: frameWidth,
+          videoHeight: frameHeight,
+        });
+      }
     }
     return sent;
   }
@@ -1734,6 +1801,7 @@ export class RemoteDesktopClient {
     if (message.type === REMOTE_DESKTOP_MSG.AUTHORIZED) {
       if (this.sessionId || !validateRemoteDesktopAuthorized(message).ok) return;
       this.authorized = message;
+      this.recordConnectStage('authorizedMs');
       this.publish({ relayBitrateCapBps: message.relayBitrateCapBps });
       await this.preparePeer(message);
       return;
@@ -1832,6 +1900,7 @@ export class RemoteDesktopClient {
       if (!this.peer || !this.awaitingAnswer) return;
       await this.peer.setRemoteDescription({ type: 'answer', sdp: message.sdp });
       this.awaitingAnswer = false;
+      this.recordConnectStage('answerMs', true);
       const peer = this.peer;
       try {
         await this.pendingRemoteCandidates.flush(async (candidate) => {
@@ -1974,16 +2043,25 @@ export class RemoteDesktopClient {
       inputEnabled: false,
       unlockEnabled: false,
       audioStream: null,
+      connectTimings: { ...this.connectTimings },
     });
-    const peer = (this.deps.createPeer ?? ((configuration) => new RTCPeerConnection(configuration)))({
+    const basePeerConfig: RTCConfiguration = {
       iceServers: toWebRtcIceServers(authority.iceServers),
       bundlePolicy: 'max-bundle',
-    });
+    };
+    const createPeer = this.deps.createPeer ?? ((configuration) => new RTCPeerConnection(configuration));
+    let peer: RTCPeerConnection;
+    try {
+      peer = createPeer({
+        ...basePeerConfig,
+        iceCandidatePoolSize: DEFAULT_ICE_CANDIDATE_POOL_SIZE,
+      });
+    } catch {
+      peer = createPeer(basePeerConfig);
+    }
     this.peer = peer;
     const transceiver = peer.addTransceiver('video', { direction: 'recvonly' });
-    const capabilities = typeof RTCRtpReceiver !== 'undefined'
-      ? RTCRtpReceiver.getCapabilities?.('video')
-      : null;
+    const capabilities = getCachedRtpReceiverCapabilities('video');
     this.decodeMonitor = new DecodeTimeMonitor();
     if (capabilities) {
       applyH264ReceiveCodecPreference(transceiver, capabilities.codecs, {
@@ -1994,9 +2072,7 @@ export class RemoteDesktopClient {
     // Firefox, iOS WKWebView) and legacy Chromium hint so interactive control stays low-latency.
     applyLowLatencyReceiverHints(transceiver.receiver);
     const audioTransceiver = peer.addTransceiver('audio', { direction: 'recvonly' });
-    const audioCapabilities = typeof RTCRtpReceiver !== 'undefined'
-      ? RTCRtpReceiver.getCapabilities?.('audio')
-      : null;
+    const audioCapabilities = getCachedRtpReceiverCapabilities('audio');
     if (audioCapabilities) {
       applyOpusStereoReceiveCodecPreference(audioTransceiver, audioCapabilities.codecs);
     }
@@ -2073,6 +2149,9 @@ export class RemoteDesktopClient {
     });
     peer.addEventListener('connectionstatechange', () => {
       if (this.peer !== peer) return;
+      if (peer.connectionState === 'connected') {
+        this.recordConnectStage('iceConnectedMs', true);
+      }
       this.recordBrowserDiagnostic({
         type: REMOTE_DESKTOP_BROWSER_DIAGNOSTIC_EVENT.PEER_CONNECTION_STATE,
         connectionState: peer.connectionState,
@@ -2102,6 +2181,9 @@ export class RemoteDesktopClient {
     });
     peer.addEventListener('iceconnectionstatechange', () => {
       if (this.stopped || this.peer !== peer) return;
+      if (peer.iceConnectionState === 'connected' || peer.iceConnectionState === 'completed') {
+        this.recordConnectStage('iceConnectedMs', true);
+      }
       this.recordBrowserDiagnostic({
         type: REMOTE_DESKTOP_BROWSER_DIAGNOSTIC_EVENT.PEER_ICE_STATE,
         connectionState: peer.connectionState,
@@ -2124,7 +2206,8 @@ export class RemoteDesktopClient {
       this.fail(REMOTE_DESKTOP_ERROR.INTERNAL_ERROR);
       return;
     }
-    this.publish({ state: REMOTE_DESKTOP_STATE.CONNECTING });
+    this.recordConnectStage('offerCreatedMs');
+    this.publish({ state: REMOTE_DESKTOP_STATE.CONNECTING, connectTimings: { ...this.connectTimings } });
     this.awaitingAnswer = true;
     this.signaling.send({
       type: REMOTE_DESKTOP_MSG.OFFER,
@@ -2140,6 +2223,15 @@ export class RemoteDesktopClient {
     this.controlChannel = control;
     this.keyboardChannel = keyboard;
     this.pointerChannel = pointer;
+    control.addEventListener('message', (event) => this.handleData(event.data));
+    // Send HELLO before updateChannelReadiness flushes quality/clipboard/audio preferences.
+    control.addEventListener('open', () => {
+      this.sendControl({
+        type: REMOTE_DESKTOP_DATA_MSG.CONTROL,
+        ...this.inputBase(),
+        kind: REMOTE_DESKTOP_CONTROL_KIND.HELLO,
+      });
+    });
     for (const channel of [control, keyboard, pointer]) {
       channel.binaryType = 'arraybuffer';
       channel.bufferedAmountLowThreshold = DATA_BUFFER_LOW_WATER_BYTES;
@@ -2172,14 +2264,6 @@ export class RemoteDesktopClient {
     };
     pointer.addEventListener('bufferedamountlow', () => onBackpressureDrained(pointer));
     control.addEventListener('bufferedamountlow', () => onBackpressureDrained(control));
-    control.addEventListener('message', (event) => this.handleData(event.data));
-    control.addEventListener('open', () => {
-      this.sendControl({
-        type: REMOTE_DESKTOP_DATA_MSG.CONTROL,
-        ...this.inputBase(),
-        kind: REMOTE_DESKTOP_CONTROL_KIND.HELLO,
-      });
-    });
   }
 
   private publishControlRejection(

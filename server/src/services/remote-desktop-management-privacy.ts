@@ -31,6 +31,7 @@
 import type { Database } from '../db/client.js';
 import { REMOTE_DESKTOP_LIMITS } from '../../../shared/remote-desktop.js';
 import {
+  REMOTE_DESKTOP_ACTOR_SOURCE,
   REMOTE_DESKTOP_PRESENTATION_SOURCE,
   REMOTE_DESKTOP_PRIVACY_MSG,
   REMOTE_DESKTOP_PRIVACY_PHASE,
@@ -390,6 +391,28 @@ export async function assertAdmissionOpenTx(tx: Database, hostId: string, now: n
   if (!row || !row.admission_open) throw new PrivacyBarrierError(PRIVACY_REFUSAL.ADMISSION_CLOSED);
 }
 
+async function lockOpenHostGateAndCheckLimitTx(
+  tx: Database,
+  hostId: string,
+  now: number,
+): Promise<void> {
+  // Same lock as begin: this is the linearization point.
+  await assertAdmissionOpenTx(tx, hostId, now);
+  const live = await tx.queryOne<{ count: number }>(
+    `SELECT COUNT(*)::int AS count FROM remote_desktop_host_routes
+      WHERE host_id = $1 AND state <> 'closed'`,
+    [hostId],
+  );
+  const hostLimit = Math.min(
+    REMOTE_DESKTOP_LIMITS.MAX_PER_MACHINE,
+    REMOTE_DESKTOP_LIMITS.MAX_PEER_CONNECTIONS_PER_WORKER,
+    REMOTE_DESKTOP_LIMITS.MAX_TURN_ALLOCATIONS_PER_MACHINE,
+  );
+  if ((live?.count ?? 0) >= hostLimit) {
+    throw new PrivacyBarrierError(PRIVACY_REFUSAL.ROUTE_LIMIT);
+  }
+}
+
 /**
  * Reserve a route before it can carry any media.
  *
@@ -413,21 +436,7 @@ export async function reserveRouteTx(tx: Database, input: {
   if (!Number.isSafeInteger(input.routeGeneration) || input.routeGeneration < 0) {
     throw new Error('invalid_route_generation');
   }
-  // Same lock as begin: this is the linearization point.
-  await assertAdmissionOpenTx(tx, input.hostId, input.now);
-  const live = await tx.queryOne<{ count: number }>(
-    `SELECT COUNT(*)::int AS count FROM remote_desktop_host_routes
-      WHERE host_id = $1 AND state <> 'closed'`,
-    [input.hostId],
-  );
-  const hostLimit = Math.min(
-    REMOTE_DESKTOP_LIMITS.MAX_PER_MACHINE,
-    REMOTE_DESKTOP_LIMITS.MAX_PEER_CONNECTIONS_PER_WORKER,
-    REMOTE_DESKTOP_LIMITS.MAX_TURN_ALLOCATIONS_PER_MACHINE,
-  );
-  if ((live?.count ?? 0) >= hostLimit) {
-    throw new PrivacyBarrierError(PRIVACY_REFUSAL.ROUTE_LIMIT);
-  }
+  await lockOpenHostGateAndCheckLimitTx(tx, input.hostId, input.now);
   await tx.execute(
     `INSERT INTO remote_desktop_host_routes (
        route_id, route_generation, host_id, actor_source, actor_audit_id,
@@ -439,6 +448,58 @@ export async function reserveRouteTx(tx: Database, input: {
       input.guestSessionId ?? null, input.now,
     ],
   );
+}
+
+/**
+ * Atomically allocate generation (when omitted), check the privacy gate and
+ * host route limit under the privacy row lock, and insert an `active` account
+ * route in a single PostgreSQL transaction — eliminating separate generation
+ * allocation and admitting->active round-trips when no intermediate consent
+ * step exists.
+ */
+export async function admitAccountRouteTx(tx: Database, input: {
+  hostId: string;
+  routeId: string;
+  routeGeneration?: number;
+  executionServerId?: string | null;
+  now: number;
+}): Promise<number> {
+  assertSafeTimestamp(input.now, 'route_time');
+  if (input.routeGeneration !== undefined
+    && (!Number.isSafeInteger(input.routeGeneration) || input.routeGeneration < 0)) {
+    throw new Error('invalid_route_generation');
+  }
+  await lockOpenHostGateAndCheckLimitTx(tx, input.hostId, input.now);
+  const row = input.routeGeneration !== undefined
+    ? await tx.queryOne<{ route_generation: number }>(
+      `INSERT INTO remote_desktop_host_routes (
+         route_id, route_generation, host_id, actor_source, actor_audit_id,
+         execution_server_id, state, guest_session_id, reserved_at, activated_at, updated_at
+       ) VALUES ($1, $2, $3, $4, NULL, $5, 'active', NULL, $6, $6, $6)
+       RETURNING route_generation`,
+      [
+        input.routeId, input.routeGeneration, input.hostId,
+        REMOTE_DESKTOP_ACTOR_SOURCE.ACCOUNT, input.executionServerId ?? null, input.now,
+      ],
+    )
+    : await tx.queryOne<{ route_generation: number }>(
+      `INSERT INTO remote_desktop_host_routes (
+         route_id, route_generation, host_id, actor_source, actor_audit_id,
+         execution_server_id, state, guest_session_id, reserved_at, activated_at, updated_at
+       ) VALUES (
+         $1, nextval('remote_desktop_route_generation_seq'), $2, $3, NULL, $4, 'active', NULL, $5, $5, $5
+       )
+       RETURNING route_generation`,
+      [
+        input.routeId, input.hostId,
+        REMOTE_DESKTOP_ACTOR_SOURCE.ACCOUNT, input.executionServerId ?? null, input.now,
+      ],
+    );
+  const routeGeneration = Number(row?.route_generation);
+  if (input.routeGeneration === undefined) {
+    assertGeneration(routeGeneration, 'route_generation');
+  }
+  return routeGeneration;
 }
 
 /**

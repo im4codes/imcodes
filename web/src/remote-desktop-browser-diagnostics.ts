@@ -49,6 +49,12 @@ export interface RemoteDesktopBrowserDiagnostic {
   mediaTimeMs?: number;
   presentedFrames?: number;
   documentVisible?: boolean;
+  wsConnectedMs?: number;
+  authorizedMs?: number;
+  offerCreatedMs?: number;
+  answerMs?: number;
+  iceConnectedMs?: number;
+  firstFrameMs?: number;
 }
 
 export type RemoteDesktopBrowserDiagnosticInput = Omit<RemoteDesktopBrowserDiagnostic, 'at'>;

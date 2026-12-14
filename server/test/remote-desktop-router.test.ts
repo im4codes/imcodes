@@ -42,6 +42,11 @@ import {
   REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY,
   type RemoteDesktopOutboxEvent,
 } from '../../shared/remote-desktop-access.js';
+import {
+  PRIVACY_REFUSAL,
+  PrivacyBarrierError,
+  admitAccountRouteTx,
+} from '../src/services/remote-desktop-management-privacy.js';
 
 const requestId = 'request_12345678';
 const start = {
@@ -3093,5 +3098,288 @@ describe('Relay restart re-attachment and transient WS survival', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('RemoteDesktopRouter fast admitAccountRoute path', () => {
+  it('uses single-step admitAccountRoute without separate reserve/activate/allocateRouteGeneration calls and emits PREPARE + AUTHORIZED synchronously', async () => {
+    const events: string[] = [];
+    const daemonMessages: Array<Record<string, unknown>> = [];
+    const browserMessages: Array<Record<string, unknown>> = [];
+    const browserA = {} as WebSocket;
+    let resolveAccessCalls = 0;
+
+    const router = new RemoteDesktopRouter({
+      serverId: () => 'controlled-win',
+      database: () => ({}) as Database,
+      daemonAvailable: () => true,
+      daemonSupportsRemoteDesktop: () => true,
+      daemonRemoteDesktopCapabilities: () => [],
+      featureEnabled: () => true,
+      daemonGeneration: () => 7,
+      iceServers: () => ({ iceServers: ['stun:stun.example.test:3478'] }),
+      sendDaemon: (message) => {
+        events.push(`daemon:${String(message.type)}`);
+        daemonMessages.push(message);
+        return true;
+      },
+      sendBrowser: (_socket, message) => {
+        events.push(`browser:${String(message.type)}`);
+        browserMessages.push(message);
+      },
+      resolveAccess: async () => {
+        resolveAccessCalls++;
+        events.push(`resolveAccess:${resolveAccessCalls}`);
+        return validAccess();
+      },
+      routeRegistry: {
+        admitAccountRoute: async (_db, input) => {
+          events.push(`admitAccountRoute:${String(input.routeGeneration ?? 'inline')}`);
+          return {
+            hostId: 'host-00000000000000000001',
+            routeGeneration: 42,
+            authority: { actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ACCOUNT },
+          };
+        },
+        reserve: async () => {
+          events.push('unexpected:reserve');
+          throw new Error('reserve must not be called when admitAccountRoute is present');
+        },
+        activate: async () => {
+          events.push('unexpected:activate');
+          throw new Error('activate must not be called when admitAccountRoute is present');
+        },
+        close: async (_db, input) => {
+          events.push(`close:${input.routeId}:${input.routeGeneration}`);
+        },
+      },
+      audit: () => {},
+    });
+
+    await router.handleBrowser(browserA, 'owner-user', start);
+
+    expect(events).toEqual([
+      'resolveAccess:1',
+      'admitAccountRoute:inline',
+      `daemon:${REMOTE_DESKTOP_MSG.PREPARE}`,
+      `browser:${REMOTE_DESKTOP_MSG.AUTHORIZED}`,
+    ]);
+    expect(daemonMessages.find((m) => m.type === REMOTE_DESKTOP_MSG.PREPARE)).toMatchObject({
+      type: REMOTE_DESKTOP_MSG.PREPARE,
+      daemonGeneration: 7,
+      routeGeneration: 42,
+      mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+      inputEpoch: 1,
+    });
+    expect(browserMessages.at(-1)).toMatchObject({
+      type: REMOTE_DESKTOP_MSG.AUTHORIZED,
+      daemonGeneration: 7,
+      mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+      inputEpoch: 1,
+    });
+  });
+
+  it('closes route and never emits PREPARE if user access is concurrently revoked during admitAccountRoute', async () => {
+    const events: string[] = [];
+    const browserMessages: Array<Record<string, unknown>> = [];
+    const daemonMessages: Array<Record<string, unknown>> = [];
+    const browserA = {} as WebSocket;
+    let access: ControlledMachineAccessRow | null = validAccess();
+
+    const router = new RemoteDesktopRouter({
+      serverId: () => 'controlled-win',
+      database: () => ({}) as Database,
+      daemonAvailable: () => true,
+      daemonSupportsRemoteDesktop: () => true,
+      daemonRemoteDesktopCapabilities: () => [],
+      featureEnabled: () => true,
+      daemonGeneration: () => 7,
+      iceServers: () => ({ iceServers: ['stun:stun.example.test:3478'] }),
+      sendDaemon: (message) => {
+        daemonMessages.push(message);
+        return true;
+      },
+      sendBrowser: (_socket, message) => {
+        browserMessages.push(message);
+      },
+      resolveAccess: async () => access,
+      routeRegistry: {
+        admitAccountRoute: async () => {
+          // Concurrent revoke lands while admitAccountRoute awaits PG, fencing pending START.
+          access = null;
+          void router.revalidateUser('owner-user');
+          return {
+            hostId: 'host-00000000000000000001',
+            routeGeneration: 19,
+            authority: { actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ACCOUNT },
+          };
+        },
+        reserve: async () => { throw new Error('unexpected reserve'); },
+        activate: async () => { throw new Error('unexpected activate'); },
+        close: async (_db, input) => {
+          events.push(`close:${input.routeId}:${input.routeGeneration}`);
+        },
+      },
+      audit: () => {},
+    });
+
+    await router.handleBrowser(browserA, 'owner-user', start);
+
+    expect(daemonMessages.filter((m) => m.type === REMOTE_DESKTOP_MSG.PREPARE)).toHaveLength(0);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatch(/:19$/);
+    expect(browserMessages.at(-1)).toMatchObject({
+      type: REMOTE_DESKTOP_MSG.ERROR,
+      error: REMOTE_DESKTOP_ERROR.ACCESS_DENIED,
+    });
+    expect(router.hasActiveSessions()).toBe(false);
+  });
+
+  it('closes route and rejects without PREPARE if daemon generation changes during admitAccountRoute', async () => {
+    const closed: number[] = [];
+    const daemonMessages: Array<Record<string, unknown>> = [];
+    const browserMessages: Array<Record<string, unknown>> = [];
+    const browserA = {} as WebSocket;
+    let generation = 7;
+
+    const router = new RemoteDesktopRouter({
+      serverId: () => 'controlled-win',
+      database: () => ({}) as Database,
+      daemonAvailable: () => true,
+      daemonSupportsRemoteDesktop: () => true,
+      daemonRemoteDesktopCapabilities: () => [],
+      featureEnabled: () => true,
+      daemonGeneration: () => generation,
+      iceServers: () => ({ iceServers: ['stun:stun.example.test:3478'] }),
+      sendDaemon: (message) => {
+        daemonMessages.push(message);
+        return true;
+      },
+      sendBrowser: (_socket, message) => {
+        browserMessages.push(message);
+      },
+      resolveAccess: async () => validAccess(),
+      routeRegistry: {
+        admitAccountRoute: async () => {
+          generation = 8;
+          return {
+            hostId: 'host-00000000000000000001',
+            routeGeneration: 23,
+            authority: { actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ACCOUNT },
+          };
+        },
+        reserve: async () => { throw new Error('unexpected reserve'); },
+        activate: async () => { throw new Error('unexpected activate'); },
+        close: async (_db, input) => {
+          closed.push(input.routeGeneration);
+        },
+      },
+      audit: () => {},
+    });
+
+    await router.handleBrowser(browserA, 'owner-user', start);
+
+    expect(daemonMessages).toHaveLength(0);
+    expect(closed).toEqual([23]);
+    expect(browserMessages.at(-1)).toMatchObject({
+      type: REMOTE_DESKTOP_MSG.ERROR,
+      error: REMOTE_DESKTOP_ERROR.DAEMON_OFFLINE,
+    });
+  });
+
+  it('rejects fail-closed on PrivacyBarrierError and ROUTE_LIMIT from admitAccountRoute', async () => {
+    for (const [refusal, expectedError] of [
+      [PRIVACY_REFUSAL.PRIVACY_ACTIVE, REMOTE_DESKTOP_ERROR.CAPABILITY_UNAVAILABLE],
+      [PRIVACY_REFUSAL.ROUTE_LIMIT, REMOTE_DESKTOP_ERROR.SESSION_LIMIT],
+    ] as const) {
+      const f = fixture({
+        routeRegistry: {
+          admitAccountRoute: async () => {
+            throw new PrivacyBarrierError(refusal);
+          },
+          reserve: async () => { throw new Error('unexpected reserve'); },
+          activate: async () => { throw new Error('unexpected activate'); },
+          close: async () => {},
+        },
+      });
+      await f.router.handleBrowser(f.browserA, 'owner-user', start);
+      expect(f.daemonMessages).toHaveLength(0);
+      expect(f.messages(f.browserA).at(-1)).toMatchObject({
+        type: REMOTE_DESKTOP_MSG.ERROR,
+        error: expectedError,
+      });
+    }
+  });
+
+  it('admitAccountRouteTx inserts active route with inline or explicit generation under lock and rejects closed gate / route limit', async () => {
+    let admissionOpen = true;
+    let liveCount = 0;
+    const executedSql: string[] = [];
+    const tx = {
+      queryOne: vi.fn(async <T>(sql: string): Promise<T | null> => {
+        executedSql.push(sql);
+        if (sql.includes('FROM remote_desktop_management_privacy')) {
+          return { admission_open: admissionOpen } as unknown as T;
+        }
+        if (sql.includes('COUNT(*)::int AS count')) {
+          return { count: liveCount } as unknown as T;
+        }
+        if (sql.includes("nextval('remote_desktop_route_generation_seq')")) {
+          return { route_generation: 88 } as unknown as T;
+        }
+        if (sql.includes('INSERT INTO remote_desktop_host_routes')) {
+          return { route_generation: 5 } as unknown as T;
+        }
+        return null;
+      }),
+      execute: vi.fn(async (sql: string) => {
+        executedSql.push(sql);
+        return { changes: 0 };
+      }),
+    } as unknown as Database;
+
+    // Inline generation allocation
+    const gen1 = await admitAccountRouteTx(tx, {
+      hostId: 'host-tx-1',
+      routeId: 'route-tx-1',
+      executionServerId: 'srv-1',
+      now: 1_000_000,
+    });
+    expect(gen1).toBe(88);
+    expect(executedSql.some((s) => s.includes("nextval('remote_desktop_route_generation_seq')") && s.includes("'active'"))).toBe(true);
+
+    // Explicit generation branch
+    executedSql.length = 0;
+    const gen2 = await admitAccountRouteTx(tx, {
+      hostId: 'host-tx-1',
+      routeId: 'route-tx-2',
+      routeGeneration: 5,
+      now: 1_000_001,
+    });
+    expect(gen2).toBe(5);
+    expect(executedSql.some((s) => s.includes('INSERT INTO remote_desktop_host_routes') && !s.includes('nextval'))).toBe(true);
+
+    // Rejects closed gate and host route limit
+    admissionOpen = false;
+    await expect(admitAccountRouteTx(tx, {
+      hostId: 'host-tx-1',
+      routeId: 'route-tx-3',
+      now: 1_000_002,
+    })).rejects.toThrow(PRIVACY_REFUSAL.ADMISSION_CLOSED);
+
+    admissionOpen = true;
+    liveCount = REMOTE_DESKTOP_LIMITS.MAX_PER_MACHINE;
+    await expect(admitAccountRouteTx(tx, {
+      hostId: 'host-tx-1',
+      routeId: 'route-tx-4',
+      now: 1_000_003,
+    })).rejects.toThrow(PRIVACY_REFUSAL.ROUTE_LIMIT);
+
+    await expect(admitAccountRouteTx(tx, {
+      hostId: 'host-tx-1',
+      routeId: 'route-tx-5',
+      routeGeneration: -1,
+      now: 1_000_004,
+    })).rejects.toThrow('invalid_route_generation');
   });
 });

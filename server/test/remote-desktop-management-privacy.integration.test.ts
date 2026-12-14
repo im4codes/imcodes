@@ -37,6 +37,7 @@ import {
   endSignedShellPrivacy,
   getHostRoutesTx,
   getPrivacyState,
+  admitAccountRouteTx,
   isAdmissionOpen,
   joinShieldedRoute,
   markRecoveryRequired,
@@ -1237,5 +1238,55 @@ describe('unregistered guest route safety net', () => {
     expect(await db.transaction((tx) => countUnregisteredGuestRoutesTx(tx, hostId))).toBe(0);
     const result = await begin(hostId, REMOTE_DESKTOP_PRESENTATION_SOURCE.SIGNED_SHELL);
     expect(result.shieldedActive).toEqual([{ routeId, routeGeneration: 1 }]);
+  });
+});
+
+describe('admitAccountRouteTx single-step admission', () => {
+  it('allocates inline route_generation, inserts active route atomically, respects privacy barrier and host route limit', async () => {
+    const hostId = await seedHost();
+    const limit = Math.min(
+      REMOTE_DESKTOP_LIMITS.MAX_PER_MACHINE,
+      REMOTE_DESKTOP_LIMITS.MAX_PEER_CONNECTIONS_PER_WORKER,
+      REMOTE_DESKTOP_LIMITS.MAX_TURN_ALLOCATIONS_PER_MACHINE,
+    );
+    const admitted: Array<{ routeId: string; routeGeneration: number }> = [];
+    for (let index = 0; index < limit; index += 1) {
+      const routeId = `fast-${index}-${randomUUID()}`;
+      const routeGeneration = await db.transaction((tx) => admitAccountRouteTx(tx, {
+        hostId,
+        routeId,
+        executionServerId: `srv-${index}`,
+        now: NOW,
+      }));
+      expect(routeGeneration).toBeGreaterThan(0);
+      if (admitted.length > 0) {
+        expect(routeGeneration).toBeGreaterThan(admitted.at(-1)!.routeGeneration);
+      }
+      admitted.push({ routeId, routeGeneration });
+    }
+
+    // Active routes already appear in host routes and count toward the limit.
+    const routes = await db.transaction((tx) => getHostRoutesTx(tx, hostId));
+    expect(routes.filter((r) => r.state === 'active')).toHaveLength(limit);
+    await expectRefusal(
+      db.transaction((tx) => admitAccountRouteTx(tx, {
+        hostId,
+        routeId: `fast-overflow-${randomUUID()}`,
+        now: NOW,
+      })),
+      PRIVACY_REFUSAL.ROUTE_LIMIT,
+    );
+
+    // Signed shell beginning shields every active fast-admitted route, and closes admission.
+    const begun = await begin(hostId, REMOTE_DESKTOP_PRESENTATION_SOURCE.SIGNED_SHELL);
+    expect(begun.shieldedActive).toEqual(expect.arrayContaining(admitted));
+    await expectRefusal(
+      db.transaction((tx) => admitAccountRouteTx(tx, {
+        hostId,
+        routeId: `fast-closed-${randomUUID()}`,
+        now: NOW + 1,
+      })),
+      PRIVACY_REFUSAL.ADMISSION_CLOSED,
+    );
   });
 });

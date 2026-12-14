@@ -5248,4 +5248,206 @@ describe('remote desktop transport traffic', () => {
       intervalSpy.mockRestore();
     }
   });
+
+  it('pre-gathers ICE candidates (with fallback), caches RTCRtpReceiver capabilities safely, flushes HELLO before preferences, and records connectTimings', async () => {
+    clearRemoteDesktopBrowserDiagnostics('fast-connect-mac');
+    clearRemoteDesktopBrowserDiagnostics('fast-connect-mac-2');
+
+    // 1. Verify iceCandidatePoolSize: 2 is passed and falls back cleanly if a browser/mock rejects it.
+    const seenConfigs: RTCConfiguration[] = [];
+    let rejectPooled = true;
+    let socket!: FakeSocket;
+    let peer!: FakePeer;
+    let lastSnapshot: ReturnType<RemoteDesktopClient['current']> | null = null;
+
+    const getCapabilities1 = vi.fn((kind: string) => ({
+      codecs: kind === 'video'
+        ? [videoCodec('video/VP8'), videoCodec('video/H264')]
+        : [{ mimeType: 'audio/opus', clockRate: 48_000, channels: 2 }],
+      headerExtensions: [],
+    }));
+    vi.stubGlobal('RTCRtpReceiver', { getCapabilities: getCapabilities1 });
+
+    try {
+      const client1 = new RemoteDesktopClient('fast-connect-mac', {
+        onSnapshot: (snap) => { lastSnapshot = snap; },
+      }, {
+        fetchTicket: async () => 'ticket-fast-1',
+        createSocket: () => {
+          socket = new FakeSocket();
+          queueMicrotask(() => socket.open());
+          return socket as unknown as WebSocket;
+        },
+        createPeer: (config) => {
+          seenConfigs.push(config);
+          if (rejectPooled && 'iceCandidatePoolSize' in config) {
+            throw new TypeError('iceCandidatePoolSize not supported');
+          }
+          peer = new FakePeer();
+          return peer as unknown as RTCPeerConnection;
+        },
+      });
+
+      await client1.start();
+      // Capabilities pre-warmed once per kind during start()
+      expect(getCapabilities1).toHaveBeenCalledTimes(2);
+      expect(getCapabilities1).toHaveBeenCalledWith('video');
+      expect(getCapabilities1).toHaveBeenCalledWith('audio');
+
+      const startMsg1 = JSON.parse(socket.sent[0]!) as { requestId: string };
+      const auth1 = {
+        requestId: startMsg1.requestId,
+        sessionId: 'session_fast_0001',
+        capability: 'c'.repeat(43),
+      };
+      socket.receive({
+        type: REMOTE_DESKTOP_MSG.AUTHORIZED,
+        ...auth1,
+        expiresAt: Date.now() + 60_000,
+        leaseExpiresAt: Date.now() + 15_000,
+        daemonGeneration: 1,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 1,
+        iceServers: ['stun:stun.example.test:3478'],
+      });
+      await vi.waitFor(() => expect(peer).toBeDefined());
+
+      // First attempt tried iceCandidatePoolSize: 2, caught TypeError, retried without it.
+      expect(seenConfigs).toHaveLength(2);
+      expect(seenConfigs[0]).toMatchObject({ bundlePolicy: 'max-bundle', iceCandidatePoolSize: 2 });
+      expect(seenConfigs[1]).toEqual({
+        iceServers: [{ urls: 'stun:stun.example.test:3478' }],
+        bundlePolicy: 'max-bundle',
+      });
+      // preparePeer reused WeakMap cache instead of re-calling getCapabilities1
+      expect(getCapabilities1).toHaveBeenCalledTimes(2);
+
+      // Control channel open sends HELLO synchronously BEFORE preference sync messages.
+      expect(client1.setQualityPreference({
+        maxHeight: 1080,
+        maxFps: 30,
+        maxBitrateBps: 6_000_000,
+        priority: 'framerate',
+      })).toBe(true);
+      client1.setClipboardSync(true);
+      client1.setAudioEnabled(true);
+      const controlChannel = peer.channels.get(REMOTE_DESKTOP_CHANNEL.CONTROL)!;
+      controlChannel.open();
+      expect(controlChannel.sent.length).toBeGreaterThanOrEqual(2);
+      const controlMsgs = controlChannel.sent.map((raw) => JSON.parse(raw) as { type: string; kind?: string });
+      expect(controlMsgs[0]!.type).toBe(REMOTE_DESKTOP_DATA_MSG.CONTROL);
+      expect(controlMsgs[0]!.kind).toBe(REMOTE_DESKTOP_CONTROL_KIND.HELLO);
+      expect(controlMsgs.slice(1).map((m) => m.kind)).toContain(REMOTE_DESKTOP_CONTROL_KIND.SET_AUDIO);
+
+      // Wait for OFFER so awaitingAnswer is armed, then Answer -> ICE connect -> open remaining channels + STATUS + DISPLAY_TOPOLOGY -> presented frame.
+      await vi.waitFor(() => expect(socket.sent.map((raw) => JSON.parse(raw).type)).toContain(REMOTE_DESKTOP_MSG.OFFER));
+      socket.receive({
+        type: REMOTE_DESKTOP_MSG.ANSWER,
+        ...auth1,
+        sdp: 'v=0\r\n',
+      });
+      await vi.waitFor(() => expect(peer.remoteDescription?.sdp).toBe('v=0\r\n'));
+      peer.connect();
+      peer.channels.get(REMOTE_DESKTOP_CHANNEL.KEYBOARD)?.open();
+      peer.channels.get(REMOTE_DESKTOP_CHANNEL.POINTER)?.open();
+      controlChannel.receive({
+        type: REMOTE_DESKTOP_DATA_MSG.DISPLAY_TOPOLOGY,
+        protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+        sessionId: 'session_fast_0001',
+        sequence: 1,
+        layoutRevision: 1,
+        displays: [{
+          id: 'display_fast_001',
+          label: 'DISPLAY1',
+          primary: true,
+          available: true,
+          width: 1920,
+          height: 1080,
+          dpiScale: 1,
+          rotation: 0,
+        }],
+        selectedDisplayId: 'display_fast_001',
+      });
+      socket.receive({
+        type: REMOTE_DESKTOP_MSG.STATUS,
+        ...auth1,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 1,
+        state: REMOTE_DESKTOP_STATE.DIRECT,
+        route: 'direct',
+        selectedDisplayId: 'display_fast_001',
+        layoutRevision: 1,
+        inputEnabled: true,
+        viewerCount: 1,
+        controllerCount: 1,
+      });
+      expect(client1.acknowledgePresentedFrame(1920, 1080)).toBe(true);
+
+      const timings = lastSnapshot?.connectTimings;
+      expect(timings).toBeDefined();
+      expect(typeof timings?.wsConnectedMs).toBe('number');
+      expect(typeof timings?.authorizedMs).toBe('number');
+      expect(typeof timings?.offerCreatedMs).toBe('number');
+      expect(typeof timings?.answerMs).toBe('number');
+      expect(typeof timings?.iceConnectedMs).toBe('number');
+      expect(typeof timings?.firstFrameMs).toBe('number');
+      expect(timings!.firstFrameMs!).toBeGreaterThanOrEqual(0);
+
+      const diags = readRemoteDesktopBrowserDiagnostics('fast-connect-mac');
+      const frameDiag = diags.find((d) => d.type === REMOTE_DESKTOP_BROWSER_DIAGNOSTIC_EVENT.VIDEO_FRAME);
+      expect(frameDiag).toBeDefined();
+      expect(frameDiag?.firstFrameMs).toBe(timings?.firstFrameMs);
+      expect(JSON.stringify(diags)).not.toMatch(/candidate|capability|sdp|pixel/i);
+
+      client1.stop(REMOTE_DESKTOP_STOP_ORIGIN.USER_CLOSE);
+
+      // 2. Second client with pooled peer succeeds on first try; swapping RTCRtpReceiver invalidates cache cleanly.
+      rejectPooled = false;
+      seenConfigs.length = 0;
+      const getCapabilities2 = vi.fn((kind: string) => ({
+        codecs: kind === 'video' ? [videoCodec('video/VP8')] : [],
+        headerExtensions: [],
+      }));
+      vi.stubGlobal('RTCRtpReceiver', { getCapabilities: getCapabilities2 });
+
+      const client2 = new RemoteDesktopClient('fast-connect-mac-2', {
+        onSnapshot: () => {},
+      }, {
+        fetchTicket: async () => 'ticket-fast-2',
+        createSocket: () => {
+          socket = new FakeSocket();
+          queueMicrotask(() => socket.open());
+          return socket as unknown as WebSocket;
+        },
+        createPeer: (config) => {
+          seenConfigs.push(config);
+          peer = new FakePeer();
+          return peer as unknown as RTCPeerConnection;
+        },
+      });
+      await client2.start();
+      expect(getCapabilities2).toHaveBeenCalledTimes(2);
+      const startMsg2 = JSON.parse(socket.sent[0]!) as { requestId: string };
+      socket.receive({
+        type: REMOTE_DESKTOP_MSG.AUTHORIZED,
+        requestId: startMsg2.requestId,
+        sessionId: 'session_fast_0002',
+        capability: 'd'.repeat(43),
+        expiresAt: Date.now() + 60_000,
+        leaseExpiresAt: Date.now() + 15_000,
+        daemonGeneration: 1,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 1,
+        iceServers: [],
+      });
+      await vi.waitFor(() => expect(seenConfigs).toHaveLength(1));
+      expect(seenConfigs[0]).toMatchObject({ bundlePolicy: 'max-bundle', iceCandidatePoolSize: 2 });
+      expect(getCapabilities2).toHaveBeenCalledTimes(2);
+      client2.stop(REMOTE_DESKTOP_STOP_ORIGIN.USER_CLOSE);
+    } finally {
+      vi.unstubAllGlobals();
+      clearRemoteDesktopBrowserDiagnostics('fast-connect-mac');
+      clearRemoteDesktopBrowserDiagnostics('fast-connect-mac-2');
+    }
+  });
 });
