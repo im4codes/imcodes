@@ -559,11 +559,21 @@ describe('ServerSetupPage locale-default servers', () => {
     fireEvent.click(connectBtn);
     await waitFor(() => expect(onConnect).toHaveBeenCalledWith('https://localhost:3000'));
 
-    // Rejects javascript:, file:, ftp:, embedded credentials, and spaces without calling onConnect
+    // Rejects javascript:/file:/ftp: (including numeric suffixes, mixed case, repeated http(s) prefixes),
+    // empty domain labels, credentials, and spaces without calling onConnect
     for (const bad of [
       'javascript:alert(1)',
+      'javascript:123',
+      'https://JavaScript:123',
       'file:///etc/passwd',
+      'file:123',
       'ftp://foo.com',
+      'ftp:21',
+      'HTTP://ftp:21',
+      'https://foo..com',
+      'https://.example.com',
+      '...',
+      'foo.com..',
       'https://user:pass@foo.com',
       'not a url',
     ]) {
@@ -577,10 +587,17 @@ describe('ServerSetupPage locale-default servers', () => {
       fireEvent.click(screen.getByRole('button', { name: 'common.cancel' }));
     }
 
-    // Bare domain connects as https://
-    fireEvent.click(screen.getByRole('button', { name: 'serverSetup.addServer' }));
-    fireEvent.input(screen.getByPlaceholderText('serverSetup.placeholder'), { target: { value: 'my.imcodes.cn' } });
-    fireEvent.click(screen.getByRole('button', { name: 'serverSetup.connect' }));
-    await waitFor(() => expect(onConnect).toHaveBeenCalledWith('https://my.imcodes.cn'));
+    // Valid domains/IPs/single-label hosts/ports/IPv6/IDN/single trailing dot connect as https://
+    for (const [entry, expected] of [
+      ['my.imcodes.cn', 'https://my.imcodes.cn'],
+      ['intranet-box:8443', 'https://intranet-box:8443'],
+      ['example.com.', 'https://example.com.'],
+      ['例え.jp', 'https://xn--r8jz45g.jp'],
+    ] as const) {
+      fireEvent.click(screen.getByRole('button', { name: 'serverSetup.addServer' }));
+      fireEvent.input(screen.getByPlaceholderText('serverSetup.placeholder'), { target: { value: entry } });
+      fireEvent.click(screen.getByRole('button', { name: 'serverSetup.connect' }));
+      await waitFor(() => expect(onConnect).toHaveBeenCalledWith(expected));
+    }
   });
 });

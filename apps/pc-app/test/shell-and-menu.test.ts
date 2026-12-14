@@ -256,10 +256,16 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
 
     expect(windowOpenFn!({ url: 'https://evil.example' })).toEqual({ action: 'deny' });
 
-    // Invalid scheme / credential submissions re-render inline error without closing, stripping leading scheme from echo value
+    // Invalid scheme / credential / empty-label submissions re-render inline error without closing
     for (const [badUrl, expectedValue] of [
       ['ftp://insecure.example', 'ftp://insecure.example'],
+      ['ftp:21', 'ftp:21'],
       ['javascript:alert(1)', 'javascript:alert(1)'],
+      ['https://JavaScript:123', 'JavaScript:123'],
+      ['file:123', 'file:123'],
+      ['https://foo..com', 'foo..com'],
+      ['https://.example.com', '.example.com'],
+      ['...', '...'],
       ['https://u:p@host.example', 'u:p@host.example'],
     ] as const) {
       const badEv = { preventDefault: vi.fn() };
@@ -332,8 +338,20 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
       expect(decodeURIComponent(buildWelcomeDataUrl())).toContain('https://app.im.codes');
       expect(decodeURIComponent(buildWelcomeDataUrl(0))).toContain('https://imcodes-welcome.local/add');
 
-      // Invalid URL submission renders inline role="alert" banner and preserves inputs
-      for (const badUrl of ['javascript:alert(1)', 'file:///etc/passwd', 'ftp://evil.com', 'https://u:p@host.example']) {
+      // Invalid URL submission renders inline role="alert" banner, preserves inputs, and never persists to store
+      for (const badUrl of [
+        'javascript:alert(1)',
+        'javascript:123',
+        'https://http://JavaScript:123',
+        'file:///etc/passwd',
+        'file:123',
+        'ftp://evil.com',
+        'ftp:21',
+        'https://foo..com',
+        'https://.example.com',
+        '...',
+        'https://u:p@host.example',
+      ]) {
         const badEv = { preventDefault: vi.fn() };
         createdWin.webContentsEmitter.emit(
           'will-navigate',

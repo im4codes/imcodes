@@ -107,8 +107,14 @@ describe('normalizeServerOrigin and ServerStore', () => {
     expect(stripServerUrlSchemePrefix('ftp://foo.com')).toBe('ftp://foo.com');
 
     expect(normalizeAddedHttpsServerOrigin('my.imcodes.cn')).toBe('https://my.imcodes.cn');
+    expect(normalizeAddedHttpsServerOrigin('my.host:8443')).toBe('https://my.host:8443');
     expect(normalizeAddedHttpsServerOrigin('http://example.com')).toBe('https://example.com');
     expect(normalizeAddedHttpsServerOrigin('http://localhost:3000')).toBe('https://localhost:3000');
+    expect(normalizeAddedHttpsServerOrigin('intranet-host')).toBe('https://intranet-host');
+    expect(normalizeAddedHttpsServerOrigin('192.168.1.50:8443')).toBe('https://192.168.1.50:8443');
+    expect(normalizeAddedHttpsServerOrigin('[::1]:8443')).toBe('https://[::1]:8443');
+    expect(normalizeAddedHttpsServerOrigin('例え.jp:8443/app')).toBe('https://xn--r8jz45g.jp:8443');
+    expect(normalizeAddedHttpsServerOrigin('example.com.')).toBe('https://example.com.');
     expect(normalizeAddedHttpsServerOrigin('https://https://example.com:8443/app')).toBe('https://example.com:8443');
     expect(normalizeAddedHttpsServerOrigin('https://my.imcodes.cn/?next=https://other.com')).toBe('https://my.imcodes.cn');
 
@@ -119,12 +125,22 @@ describe('normalizeServerOrigin and ServerStore', () => {
       'http://https://',
       'not a url',
       'javascript:alert(1)',
+      'javascript:123',
+      'JavaScript:123',
+      'https://http://javascript:123',
       'file:///etc/passwd',
+      'file:123',
       'ftp://files.im.codes',
+      'ftp:21',
+      'HTTP://FTP:21',
       'https://ftp://files.im.codes',
       'https://user:pass@app.im.codes',
       'user@app.im.codes',
       '/relative/path',
+      'https://foo..com',
+      'https://.example.com',
+      '...',
+      'foo.com..',
     ]) {
       expect(() => normalizeAddedHttpsServerOrigin(bad)).toThrow();
     }

@@ -259,16 +259,37 @@ describe('native server URL list', () => {
     });
 
     expect(buildHttpsServerUrlFromHostInput('my.imcodes.cn')).toBe('https://my.imcodes.cn');
+    expect(buildHttpsServerUrlFromHostInput('my.host:8443')).toBe('https://my.host:8443');
     expect(buildHttpsServerUrlFromHostInput('http://example.com')).toBe('https://example.com');
     expect(buildHttpsServerUrlFromHostInput('http://localhost:3000')).toBe('https://localhost:3000');
+    expect(buildHttpsServerUrlFromHostInput('intranet-host')).toBe('https://intranet-host');
+    expect(buildHttpsServerUrlFromHostInput('192.168.1.50:8443')).toBe('https://192.168.1.50:8443');
+    expect(buildHttpsServerUrlFromHostInput('[::1]:8443')).toBe('https://[::1]:8443');
+    expect(buildHttpsServerUrlFromHostInput('例え.jp:8443/app')).toBe('https://xn--r8jz45g.jp:8443');
+    expect(buildHttpsServerUrlFromHostInput('example.com.')).toBe('https://example.com.');
     expect(buildHttpsServerUrlFromHostInput('https://https://example.com:8443/app')).toBe('https://example.com:8443');
     expect(buildHttpsServerUrlFromHostInput('https://my.imcodes.cn/?next=https://other.com')).toBe('https://my.imcodes.cn');
-    expect(buildHttpsServerUrlFromHostInput('')).toBeNull();
-    expect(buildHttpsServerUrlFromHostInput('https://')).toBeNull();
-    expect(buildHttpsServerUrlFromHostInput('javascript:alert(1)')).toBeNull();
-    expect(buildHttpsServerUrlFromHostInput('file:///etc/passwd')).toBeNull();
-    expect(buildHttpsServerUrlFromHostInput('ftp://foo.com')).toBeNull();
-    expect(buildHttpsServerUrlFromHostInput('https://user:pass@foo.com')).toBeNull();
-    expect(buildHttpsServerUrlFromHostInput('https://ftp://foo.com')).toBeNull();
+
+    for (const bad of [
+      '',
+      'https://',
+      'javascript:alert(1)',
+      'javascript:123',
+      'JavaScript:123',
+      'https://http://javascript:123',
+      'file:///etc/passwd',
+      'file:123',
+      'ftp://foo.com',
+      'ftp:21',
+      'HTTP://FTP:21',
+      'https://user:pass@foo.com',
+      'https://ftp://foo.com',
+      'https://foo..com',
+      'https://.example.com',
+      '...',
+      'foo.com..',
+    ]) {
+      expect(buildHttpsServerUrlFromHostInput(bad)).toBeNull();
+    }
   });
 });

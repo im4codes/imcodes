@@ -23,6 +23,18 @@ const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 export const HTTPS_SERVER_URL_PREFIX = 'https://';
 
 const LEADING_HTTP_SCHEME_PREFIX_RE = /^\s*((?:https?:\/\/\s*)+)/i;
+const FORBIDDEN_SERVER_URL_SCHEME_RE =
+  /^(?:javascript|data|vbscript|file|ftp|ftps|smb|ssh|mailto|tel|blob|about|chrome|chrome-extension|view-source|ws|wss):/i;
+
+function isValidNormalizedServerHostname(hostname: string): boolean {
+  if (!hostname) return false;
+  if (hostname.startsWith('[') && hostname.endsWith(']')) {
+    return hostname.length > 2;
+  }
+  const withoutTrailingDot = hostname.endsWith('.') ? hostname.slice(0, -1) : hostname;
+  if (!withoutTrailingDot) return false;
+  return withoutTrailingDot.split('.').every((label) => label.length > 0);
+}
 
 /**
  * Strip any leading `http://` or `https://` scheme prefixes while leaving other
@@ -52,7 +64,7 @@ export function normalizeAddedHttpsServerOrigin(raw: string): string {
   if (stripped.startsWith('/') || stripped.startsWith('\\')) {
     throw new Error(`Invalid server URL: ${raw}`);
   }
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(stripped)) {
+  if (FORBIDDEN_SERVER_URL_SCHEME_RE.test(stripped) || /^[a-z][a-z0-9+.-]*:\/\//i.test(stripped)) {
     throw new Error('Unsupported server URL scheme; only https:// is supported');
   }
   const authorityPart = stripped.split(/[/?#]/, 1)[0] ?? '';
@@ -73,8 +85,8 @@ export function normalizeAddedHttpsServerOrigin(raw: string): string {
     throw new Error('Server URL must not include embedded credentials');
   }
   const hostname = parsed.hostname.toLowerCase();
-  if (!hostname || hostname === '.' || hostname === '..') {
-    throw new Error('Server URL must include a hostname');
+  if (!isValidNormalizedServerHostname(hostname)) {
+    throw new Error('Server URL must include a valid hostname');
   }
   if (parsed.protocol !== 'https:') {
     throw new Error('Unsupported server URL scheme; only https:// is supported');

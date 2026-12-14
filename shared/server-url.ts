@@ -2,6 +2,18 @@
 export const HTTPS_SERVER_URL_PREFIX = 'https://';
 
 const LEADING_HTTP_SCHEME_PREFIX_RE = /^\s*((?:https?:\/\/\s*)+)/i;
+const FORBIDDEN_SERVER_URL_SCHEME_RE =
+  /^(?:javascript|data|vbscript|file|ftp|ftps|smb|ssh|mailto|tel|blob|about|chrome|chrome-extension|view-source|ws|wss):/i;
+
+function isValidNormalizedServerHostname(hostname: string): boolean {
+  if (!hostname) return false;
+  if (hostname.startsWith('[') && hostname.endsWith(']')) {
+    return hostname.length > 2;
+  }
+  const withoutTrailingDot = hostname.endsWith('.') ? hostname.slice(0, -1) : hostname;
+  if (!withoutTrailingDot) return false;
+  return withoutTrailingDot.split('.').every((label) => label.length > 0);
+}
 
 /**
  * Strip any leading `http://` or `https://` scheme prefixes (including repeated,
@@ -62,7 +74,7 @@ export function buildHttpsServerUrlFromHostInput(raw: string): string | null {
   if (!stripped) return null;
   if (stripped.startsWith('/') || stripped.startsWith('\\')) return null;
 
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(stripped)) {
+  if (FORBIDDEN_SERVER_URL_SCHEME_RE.test(stripped) || /^[a-z][a-z0-9+.-]*:\/\//i.test(stripped)) {
     return null;
   }
 
@@ -84,7 +96,7 @@ export function buildHttpsServerUrlFromHostInput(raw: string): string | null {
   if (parsed.protocol !== 'https:') return null;
   if (parsed.username || parsed.password) return null;
   const hostname = parsed.hostname.toLowerCase();
-  if (!hostname || hostname === '.' || hostname === '..') return null;
+  if (!isValidNormalizedServerHostname(hostname)) return null;
 
   return parsed.origin;
 }
