@@ -7286,11 +7286,35 @@ describe('Live Activity remote push & registration', () => {
 
       expect(
         bridge.getLiveActivitySessionsSnapshot().subSessions.find((s) => s.sessionName === 'deck_sub_reused_w1'),
-      ).toMatchObject({ state: 'permission', suppressedAuto: true });
+      ).toMatchObject({ state: 'idle' });
+      expect(
+        bridge.getLiveActivitySessionsSnapshot().subSessions.find((s) => s.sessionName === 'deck_sub_reused_w1')?.suppressedAuto,
+      ).toBeUndefined();
       await dispatchLiveActivityForUser(bridgeDb as unknown as Database, env, { userId: 'user-pair-suppress' });
       const postDoneLeftoverState = (relayedLaPayloads.at(-1)!.aps as Record<string, any>)['content-state'];
       expect(postDoneLeftoverState.waitingCount).toBe(0);
       expect(postDoneLeftoverState.urgentPrompt).toBeUndefined();
+
+      // Ordinary user.message after task exit (with NO intermediate running/idle frame) MUST NOT expose stale internal permission
+      const pushesBeforeOrdinaryMsg = fetchPushPayloads.length;
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-ordinary-user-msg-after-close',
+          sessionId: 'deck_sub_reused_w1',
+          ts: Date.now(),
+          seq: 7.5,
+          epoch: 1,
+          type: 'user.message',
+          payload: { commandId: 'cmd-fast-on', text: '/fast on' },
+        },
+      }));
+      await new Promise((r) => setTimeout(r, 25));
+      expect(fetchPushPayloads).toHaveLength(pushesBeforeOrdinaryMsg);
+      await dispatchLiveActivityForUser(bridgeDb as unknown as Database, env, { userId: 'user-pair-suppress' });
+      const postMsgLeftoverState = (relayedLaPayloads.at(-1)!.aps as Record<string, any>)['content-state'];
+      expect(postMsgLeftoverState.waitingCount).toBe(0);
+      expect(postMsgLeftoverState.urgentPrompt).toBeUndefined();
 
       const pushesBeforeManualAsk = fetchPushPayloads.length;
       daemonWs.emit('message', JSON.stringify({
@@ -7312,6 +7336,25 @@ describe('Live Activity remote push & registration', () => {
         expect(latestState.urgentPrompt).toBe('Manual sub question after close?');
       });
       expect(JSON.stringify(fetchPushPayloads.at(-1))).toContain('Manual sub question after close?');
+
+      // Answering that real human question via user.message (with NO intermediate running/idle frame) MUST drop waitingCount 1 -> 0 without resurrecting stale internal permission
+      daemonWs.emit('message', JSON.stringify({
+        type: TIMELINE_MESSAGES.EVENT,
+        event: {
+          eventId: 'evt-answer-manual-after-close',
+          sessionId: 'deck_sub_reused_w1',
+          ts: Date.now(),
+          seq: 8.5,
+          epoch: 1,
+          type: 'user.message',
+          payload: { commandId: 'cmd-answer-manual', text: 'Proceed manually' },
+        },
+      }));
+      await new Promise((r) => setTimeout(r, 25));
+      await dispatchLiveActivityForUser(bridgeDb as unknown as Database, env, { userId: 'user-pair-suppress' });
+      const afterAnswerState = (relayedLaPayloads.at(-1)!.aps as Record<string, any>)['content-state'];
+      expect(afterAnswerState.waitingCount).toBe(0);
+      expect(afterAnswerState.urgentPrompt).toBeUndefined();
 
       // 5. CANCEL exit boundary: deck_sub_reused_w1 re-enters new task pair, hits internal permission (suppressPush), pair is CANCELled ->
       //    leftover permission MUST stay waitingCount=0, and immediate human ask.question works without intermediate running/idle.

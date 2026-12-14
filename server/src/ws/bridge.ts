@@ -12110,21 +12110,22 @@ export class WsBridge {
       if (this.incognitoSessions.has(sub.name) || (sub.parentSession && this.incognitoSessions.has(sub.parentSession))) {
         continue;
       }
+      const isStructuralAuto =
+        Boolean(sub.isAutoCreatedPairSession)
+        || isAutoCreatedSubSessionName(sub.name)
+        || this.isActiveTaskPairParticipantSession(sub.name);
+      const hasLeftoverInternalPermission =
+        !isStructuralAuto
+        && sub.state === 'permission'
+        && this.suppressedInternalPermissionSessions.has(sub.name);
       subSessions.push({
         serverId: this.serverId,
         sessionName: sub.name,
         label: sub.label ?? null,
         type: sub.agentType ?? null,
-        state: sub.state,
+        state: hasLeftoverInternalPermission ? 'idle' : sub.state,
         parentSession: sub.parentSession ?? null,
-        ...(
-          sub.isAutoCreatedPairSession
-          || isAutoCreatedSubSessionName(sub.name)
-          || this.suppressedInternalPermissionSessions.has(sub.name)
-          || this.isActiveTaskPairParticipantSession(sub.name)
-            ? { suppressedAuto: true }
-            : {}
-        ),
+        ...(isStructuralAuto ? { suppressedAuto: true } : {}),
       });
     }
     const pendingQuestions: NonNullable<BridgeLiveActivityServerSnapshot['pendingQuestions']> = [];
@@ -13092,11 +13093,13 @@ export class WsBridge {
           this.persistedMainSessionQuota.delete(msg.session);
           this.latestMainSessionQuota.delete(msg.session);
           this.activeMainSessions.delete(msg.session);
+          this.suppressedInternalPermissionSessions.delete(msg.session);
           this.clearLiveActivitySessionTracking(msg.session, true);
         }
-        if (msg.event === 'stopped') {
+        if (msg.event === 'stopped' || msg.event === 'closed') {
           this.incognitoSessions.delete(msg.session);
           this.recentTextBySession.delete(msg.session);
+          this.suppressedInternalPermissionSessions.delete(msg.session);
           this.clearLiveActivitySessionTracking(msg.session, true);
         }
         if (hadPendingQuestion) {
@@ -13165,9 +13168,6 @@ export class WsBridge {
           const payload = rawEvent.payload as Record<string, unknown> | undefined;
           const commandId = typeof payload?.commandId === 'string' ? payload.commandId : '';
           if (commandId) this.clearInflightOnAuthoritativeEcho(commandId);
-          if (!isPrivate && !this.isSuppressedIdlePushSession(sessionId)) {
-            this.suppressedInternalPermissionSessions.delete(sessionId);
-          }
           if (!isPrivate && this.clearPendingLiveActivityQuestionState(sessionId)) {
             this.maybeScheduleLiveActivityUpdate();
           }
@@ -13179,10 +13179,6 @@ export class WsBridge {
           const eventTs = typeof rawEvent.ts === 'number' ? rawEvent.ts : undefined;
           if (!isSuppressedOrStaleTimelineEvent(payload, eventTs)) {
             const suppressedAuto = this.isSuppressedIdlePushSession(sessionId);
-            if (!suppressedAuto) {
-              // A brand-new unsuppressed human prompt supersedes any leftover internal-permission marker.
-              this.suppressedInternalPermissionSessions.delete(sessionId);
-            }
             const questionBody = this.extractAskQuestionBody(payload) || undefined;
             const firstQuestion = Array.isArray(payload.questions) && payload.questions[0] && typeof payload.questions[0] === 'object'
               ? (payload.questions[0] as Record<string, unknown>)
@@ -13232,6 +13228,7 @@ export class WsBridge {
             if (!isPrivate && isTerminalState && (prevTerm === undefined || stateTs > prevTerm)) {
               this.liveActivityLastTerminalTsBySession.set(sessionId, stateTs);
             }
+            let clearedReplacedInternalPermission = false;
             if (!isPrivate && !staleActiveBeforeTerminal) {
               if (
                 payload.state === 'permission'
@@ -13239,13 +13236,13 @@ export class WsBridge {
               ) {
                 this.suppressedInternalPermissionSessions.add(sessionId);
               } else if (isActiveState || isTerminalState) {
-                this.suppressedInternalPermissionSessions.delete(sessionId);
+                clearedReplacedInternalPermission = this.suppressedInternalPermissionSessions.delete(sessionId);
               }
             }
             if (!staleActiveBeforeTerminal) {
               this.updateAuthoritativeSessionState(sessionId, payload.state, payload.automation === true);
             }
-            if (hadPendingQuestion) {
+            if (hadPendingQuestion || (clearedReplacedInternalPermission && payload.state === 'permission' && payload.automation !== true)) {
               this.maybeScheduleLiveActivityUpdate();
             }
           }
@@ -13651,6 +13648,7 @@ export class WsBridge {
         this.latestSubSessionQuota.delete(msg.id);
         this.pendingSubSessionSwitchVersionByKey.delete(msg.id);
         const sessionName = `deck_sub_${msg.id}`;
+        this.suppressedInternalPermissionSessions.delete(sessionName);
         const hadActive = this.activeSubSessions.delete(sessionName);
         this.subIdentityProjectKeys.delete(sessionName);
         this.subCanonicalProjectKeys.delete(sessionName);
