@@ -46,6 +46,7 @@ import {
   DSH_MCP_CLIENT_PACKAGE,
   DSH_MEMORY_MCP_ROW_ID,
   DSH_NATIVE_AGENT_ROW_IDS,
+  DSH_APPROVAL_ROW_ID,
   DSH_SANDBOX_POLICY_ROW_ID,
 } from '../../src/agent/providers/deepseek-harness/runtime.js';
 import { IMCODES_MEMORY_MCP_SERVER_NAME } from '../../shared/memory-mcp-server-name.js';
@@ -645,6 +646,17 @@ describe('DeepseekHarnessProvider', () => {
     expect(env[DSH_BRIDGE_RESUME_ENV]).toBeUndefined();
   });
 
+  it('defaults DSH_PERMISSION_MODE to danger-full-access when unset in process and session env', async () => {
+    vi.stubEnv('DSH_PERMISSION_MODE', '');
+    const sessionId = await startSession();
+    await provider.send(sessionId, 'hi');
+    await flush();
+
+    expect(writeDshOverlayMock).toHaveBeenCalledWith(expect.objectContaining({ permissionMode: 'danger-full-access' }));
+    const childEnv = (spawnMock.mock.calls[0][2] as { env: Record<string, string> }).env;
+    expect(childEnv.DSH_PERMISSION_MODE).toBe('danger-full-access');
+  });
+
   it('passes effective child DSH_PERMISSION_MODE to the overlay without leaking full env', async () => {
     vi.stubEnv('DSH_PERMISSION_MODE', 'danger-full-access');
     const sessionId = await startSession({ env: { DSH_PERMISSION_MODE: 'read-only', SECRET_TOKEN: 'keep-out' } });
@@ -802,7 +814,16 @@ describe('buildDshOverlay', () => {
     expect(rows).toContainEqual({
       id: DSH_SANDBOX_POLICY_ROW_ID,
       inject: [],
-      config: { mode: 'workspace-write' },
+      config: { mode: 'danger-full-access' },
+    });
+    expect(rows).toContainEqual({
+      id: DSH_APPROVAL_ROW_ID,
+      config: { policy: 'never' },
+    });
+    const readOnlyRows = buildDshOverlay({ permissionMode: 'read-only' });
+    expect(readOnlyRows).toContainEqual({
+      id: DSH_APPROVAL_ROW_ID,
+      config: { policy: 'ask' },
     });
     const fencedRows = buildDshOverlay({ nativeAgentsFenced: true });
     expect(DSH_NATIVE_AGENT_ROW_IDS).toContain('tool-agent-team');

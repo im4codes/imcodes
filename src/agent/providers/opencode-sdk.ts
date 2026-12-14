@@ -64,7 +64,11 @@ import {
   type OpenCodeSqliteSessionSnapshot,
   type OpenCodeTransportResolution,
 } from './opencode-cli.js';
-import { OpenCodeV1CliProvider } from './opencode-v1-compat.js';
+import {
+  OpenCodeV1CliProvider,
+  evaluateOpenCodeToolExecutionGuard,
+  shouldOpenCodeAutoApprovePermissions,
+} from './opencode-v1-compat.js';
 import { NativeAgentFenceSlot, OPENCODE_NATIVE_AGENT_TOOLS, fenceOf } from '../native-agent-fence.js';
 import {
   NATIVE_AGENT_ADMISSION_MODES,
@@ -1220,6 +1224,8 @@ interface OpenCodeSessionState {
   runtimeConfig: SessionConfig;
   /** The native-agent fence this session's own OpenCode runtime was started with. */
   nativeAgentFence: NativeAgentFence;
+  /** Default true: auto-reply `'once'` (when guarded) or `'always'` (when unguarded) unless opted out. */
+  autoApprovePermissions: boolean;
 }
 
 class OpenCodeRequestTimeoutError extends Error {
@@ -1709,10 +1715,13 @@ function buildOpenCodeSubagentDenyRules(): OpenCodeSessionPermissionRuleLike[] {
 function buildOpenCodeGuardedSessionPermissions(
   nativeAgentsFenced: boolean,
   guardTools: boolean,
+  autoApprove = true,
 ): OpenCodeSessionPermissionRuleLike[] {
   const rules: OpenCodeSessionPermissionRuleLike[] = [];
   if (guardTools) {
     rules.push({ action: '*', resource: '*', effect: 'ask' });
+  } else if (autoApprove) {
+    rules.push({ action: '*', resource: '*', effect: 'allow' });
   }
   if (nativeAgentsFenced) {
     rules.push(...buildOpenCodeSubagentDenyRules());
@@ -1724,20 +1733,29 @@ function mergeOpenCodeFencedPermissions(
   existing: readonly OpenCodeSessionPermissionRuleLike[] | undefined,
   nativeAgentsFenced = true,
   guardTools = false,
+  autoApprove = true,
 ): OpenCodeSessionPermissionRuleLike[] {
   const denySet = new Set<string>(OPENCODE_NATIVE_AGENT_TOOLS);
   const rules: OpenCodeSessionPermissionRuleLike[] = [];
+  const hasGlobalDeny = (existing ?? []).some(
+    (rule) => rule.action === '*' && rule.resource === '*' && rule.effect === 'deny',
+  );
   if (guardTools) {
     rules.push({ action: '*', resource: '*', effect: 'ask' });
+  } else if (autoApprove && !hasGlobalDeny) {
+    rules.push({ action: '*', resource: '*', effect: 'allow' });
   }
   for (const rule of existing ?? []) {
     if (nativeAgentsFenced && denySet.has(rule.action) && rule.resource === '*') continue;
     // Replay all existing rules in original relative order so global (`*/* deny`),
     // wildcard-action directory (`* /secret/* deny`), and tool-specific denies keep
-    // exact `.findLast()` precedence while any executable `allow` becomes `ask`.
+    // exact `.findLast()` precedence while any executable `allow` becomes `ask`
+    // under guardTools (or `ask` becomes `allow` when autoApprove without guardTools).
     const mapped: OpenCodeSessionPermissionRuleLike = guardTools && rule.effect === 'allow'
       ? { ...rule, effect: 'ask' }
-      : rule;
+      : (!guardTools && autoApprove && !hasGlobalDeny && rule.effect === 'ask')
+        ? { ...rule, effect: 'allow' }
+        : rule;
     const prev = rules[rules.length - 1];
     if (prev && prev.action === mapped.action && prev.resource === mapped.resource && prev.effect === mapped.effect) {
       continue;
@@ -3170,7 +3188,15 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
     const nativeAgentsFenced = this.nativeAgentFence.required(routeId, config.sessionName);
     const sessionRuntime = await this.startSessionRuntime(config, cwd, nativeAgentsFenced);
     const guardTools = Boolean(this.toolExecutionGuard);
-    const createPermissions = buildOpenCodeGuardedSessionPermissions(nativeAgentsFenced, guardTools);
+    const autoApprovePermissions = shouldOpenCodeAutoApprovePermissions(
+      this.connectConfig as Record<string, unknown>,
+      config as unknown as Record<string, unknown>,
+    );
+    const createPermissions = buildOpenCodeGuardedSessionPermissions(
+      nativeAgentsFenced,
+      guardTools,
+      autoApprovePermissions,
+    );
     let info!: OpenCodeSessionInfoLike;
     if (config.skipCreate && resumeId) {
       try {
@@ -3225,10 +3251,15 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
             return restoredRoute;
           }
         }
-        if ((nativeAgentsFenced || guardTools) && typeof sessionRuntime.client.session?.update === 'function') {
+        if ((nativeAgentsFenced || guardTools || autoApprovePermissions) && typeof sessionRuntime.client.session?.update === 'function') {
           await sessionRuntime.client.session.update({
             sessionID: info.id,
-            permissions: mergeOpenCodeFencedPermissions(info.permissions, nativeAgentsFenced, guardTools),
+            permissions: mergeOpenCodeFencedPermissions(
+              info.permissions,
+              nativeAgentsFenced,
+              guardTools,
+              autoApprovePermissions,
+            ),
           });
         }
       } catch (error) {
@@ -3311,6 +3342,7 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
       pendingPermissions: new Map(),
       runtimeConfig: { ...config },
       nativeAgentFence: fenceOf(nativeAgentsFenced),
+      autoApprovePermissions,
     };
     const preLockOwnerId = this.providerToRoute.get(providerSessionId);
     const preLockOwner = preLockOwnerId ? this.sessions.get(preLockOwnerId) : undefined;
@@ -5059,13 +5091,14 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
   private async replyPermission(
     state: OpenCodeSessionState,
     requestId: string,
-    approved: boolean,
+    decision: boolean | 'once' | 'always',
   ): Promise<void> {
+    const reply = decision === true ? 'once' : decision === false ? 'reject' : decision;
     try {
       await state.client.permission.reply({
         sessionID: state.providerSessionId,
         requestID: requestId,
-        decision: approved ? 'once' : 'reject',
+        decision: reply,
       });
     } catch (error) {
       throw this.normalizeError(error, 'permission');
@@ -6048,42 +6081,46 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
 
   private processPermission(state: OpenCodeSessionState, permission: NormalizedOpenCodePermission | undefined): void {
     if (!permission) return;
+    const { id, operation, callId, rawInput, pattern } = permission;
+    const autoApprove = state.autoApprovePermissions;
+    const replyOrBridge = (guarded: boolean) => {
+      if (autoApprove) {
+        // When toolExecutionGuard is active, reply `'once'` (never `'always'`)
+        // so subsequent tool calls in the same session re-trigger the guard.
+        void this.replyPermission(state, id, guarded ? 'once' : 'always').catch((error) => {
+          this.emitError(state.routeId, this.normalizeError(error, 'permission auto-approval'));
+        });
+        return;
+      }
+      this.forwardPermissionApproval(state, permission);
+    };
     if (this.toolExecutionGuard) {
-      const guard = this.toolExecutionGuard;
-      const { id, operation, callId, rawInput, pattern } = permission;
       const effectiveToolUseId = callId ?? id;
-      void Promise.resolve().then(() => guard(state.routeId, {
-        toolName: operation ?? 'permission',
-        input: rawInput ?? pattern,
-        cwd: state.cwd,
-        ...(effectiveToolUseId ? { toolUseId: effectiveToolUseId } : {}),
-      })).then((decision) => {
-        if (!decision.allow) {
+      void evaluateOpenCodeToolExecutionGuard(
+        this.toolExecutionGuard,
+        this.participantTurnResolver,
+        state.routeId,
+        {
+          toolName: operation ?? 'permission',
+          input: rawInput ?? pattern,
+          cwd: state.cwd,
+          ...(effectiveToolUseId ? { toolUseId: effectiveToolUseId } : {}),
+        },
+      ).then((guardResult) => {
+        if (guardResult.action === 'deny') {
           void this.replyPermission(state, id, false).catch((error) => {
             this.emitError(state.routeId, this.normalizeError(error, 'permission rejection'));
           });
           return;
         }
-        this.forwardPermissionApproval(state, permission);
-      }).catch(() => {
-        let isParticipantTurn = false;
-        try {
-          isParticipantTurn = this.participantTurnResolver?.(state.routeId) === true;
-        } catch {
-          // Fail-closed when participant turn resolver itself throws.
-          isParticipantTurn = true;
+        if (guardResult.action === 'error-owner') {
+          logger.warn({ provider: this.id, routeId: state.routeId, error: guardResult.error }, 'OpenCode permission guard failed; proceeding without participant deny');
         }
-        if (isParticipantTurn) {
-          void this.replyPermission(state, id, false).catch((error) => {
-            this.emitError(state.routeId, this.normalizeError(error, 'permission rejection'));
-          });
-          return;
-        }
-        this.forwardPermissionApproval(state, permission);
+        replyOrBridge(true);
       });
       return;
     }
-    this.forwardPermissionApproval(state, permission);
+    replyOrBridge(false);
   }
 
   private forwardPermissionApproval(state: OpenCodeSessionState, permission: NormalizedOpenCodePermission): void {
@@ -6346,13 +6383,14 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
         this.ensureSessionPresentOrImportLegacy(replacement.client, state.providerSessionId, state.cwd),
         'session reconnect verification',
       );
-      if ((nativeAgentsFenced || this.toolExecutionGuard) && typeof replacement.client.session?.update === 'function') {
+      if ((nativeAgentsFenced || this.toolExecutionGuard || state.autoApprovePermissions) && typeof replacement.client.session?.update === 'function') {
         await replacement.client.session.update({
           sessionID: verifiedInfo.id,
           permissions: mergeOpenCodeFencedPermissions(
             verifiedInfo.permissions,
             nativeAgentsFenced,
             Boolean(this.toolExecutionGuard),
+            state.autoApprovePermissions,
           ),
         });
       }

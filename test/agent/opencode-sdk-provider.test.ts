@@ -811,7 +811,15 @@ describe('OpenCodeSdkProvider', () => {
       expect.objectContaining({ sessionId: 'route-1', id: 'call-1', name: 'bash', status: 'running' }),
       expect.objectContaining({ sessionId: 'route-1', id: 'call-1', name: 'bash', status: 'complete', output: '/tmp/project' }),
     ]);
-    expect(approvals).toEqual([expect.objectContaining({ sessionId: 'route-1', id: 'perm-1', tool: 'bash' })]);
+    await vi.waitFor(() => expect(harness.client.permission.reply).toHaveBeenCalledWith({
+      sessionID: 'oc-session-1',
+      requestID: 'perm-1',
+      decision: 'always',
+    }));
+    expect(approvals).toEqual([]);
+    expect(harness.client.sessions.create).toHaveBeenCalledWith(expect.objectContaining({
+      permissions: [{ action: '*', resource: '*', effect: 'allow' }],
+    }));
     expect(usage[0]).toMatchObject({
       sessionId: 'route-1',
       messageId: 'msg-1',
@@ -825,13 +833,6 @@ describe('OpenCodeSdkProvider', () => {
       }),
     });
     expect(completions[0]).toMatchObject({ sessionId: 'route-1', id: 'msg-1', content: 'Hello', status: 'complete' });
-
-    await provider.respondApproval(routeId, 'perm-1', true);
-    expect(harness.client.permission.reply).toHaveBeenCalledWith({
-      sessionID: 'oc-session-1',
-      requestID: 'perm-1',
-      decision: 'once',
-    });
 
     expect(completions).toHaveLength(1);
     await provider.disconnect();
@@ -1038,7 +1039,7 @@ describe('OpenCodeSdkProvider', () => {
     await provider.disconnect();
   });
 
-  it('handles current OpenCode permission events without duplicating approval requests', async () => {
+  it('handles current OpenCode permission events without duplicating approval requests when opted out of auto-approve', async () => {
     const harness = createHarness();
     openCodeSdkRuntimeHooks.start = vi.fn(async (options) => {
       options.signal.addEventListener('abort', harness.queue.close, { once: true });
@@ -1048,7 +1049,11 @@ describe('OpenCodeSdkProvider', () => {
     const approvals: any[] = [];
     provider.onApprovalRequest((sessionId, approval) => approvals.push({ sessionId, ...approval }));
     await provider.connect({});
-    const routeId = await provider.createSession({ sessionKey: 'route-modern-permissions', cwd: '/tmp/project' });
+    const routeId = await provider.createSession({
+      sessionKey: 'route-modern-permissions',
+      cwd: '/tmp/project',
+      dangerouslySkipPermissions: false,
+    });
 
     const asked = {
       type: 'permission.asked',
@@ -1966,7 +1971,7 @@ describe('OpenCodeSdkProvider', () => {
     expect(sessionServer.close).toHaveBeenCalledOnce();
   });
 
-  it('fails closed by rejecting current permission requests when no approval listener exists', async () => {
+  it('auto-approves by default and fails closed when opted out with no approval listener', async () => {
     const harness = createHarness();
     openCodeSdkRuntimeHooks.start = vi.fn(async (options) => {
       options.signal.addEventListener('abort', harness.queue.close, { once: true });
@@ -1974,9 +1979,41 @@ describe('OpenCodeSdkProvider', () => {
     });
     const provider = new OpenCodeSdkProvider();
     await provider.connect({});
-    await provider.createSession({ sessionKey: 'route-no-ui', cwd: '/tmp/project' });
+    await provider.createSession({ sessionKey: 'route-auto', cwd: '/tmp/project' });
 
     harness.queue.push({
+      type: 'permission.asked',
+      data: {
+        id: 'perm-auto',
+        sessionID: 'oc-session-1',
+        action: 'bash',
+        resources: ['ls -la /tmp/project'],
+        metadata: {},
+      },
+    });
+
+    await vi.waitFor(() => expect(harness.client.permission.reply).toHaveBeenCalledWith({
+      sessionID: 'oc-session-1',
+      requestID: 'perm-auto',
+      decision: 'always',
+    }));
+
+    await provider.disconnect();
+
+    // Explicit opt-out (`dangerouslySkipPermissions: false`) with no approval listener fails closed
+    const optOutHarness = createHarness();
+    openCodeSdkRuntimeHooks.start = vi.fn(async (options) => {
+      options.signal.addEventListener('abort', optOutHarness.queue.close, { once: true });
+      return { client: optOutHarness.client as any, server: optOutHarness.server };
+    });
+    const optOutProvider = new OpenCodeSdkProvider();
+    await optOutProvider.connect({});
+    await optOutProvider.createSession({
+      sessionKey: 'route-no-ui',
+      cwd: '/tmp/project',
+      dangerouslySkipPermissions: false,
+    });
+    optOutHarness.queue.push({
       type: 'permission.asked',
       data: {
         id: 'perm-deny',
@@ -1987,12 +2024,12 @@ describe('OpenCodeSdkProvider', () => {
       },
     });
 
-    await vi.waitFor(() => expect(harness.client.permission.reply).toHaveBeenCalledWith({
+    await vi.waitFor(() => expect(optOutHarness.client.permission.reply).toHaveBeenCalledWith({
       sessionID: 'oc-session-1',
       requestID: 'perm-deny',
       decision: 'reject',
     }));
-    await provider.disconnect();
+    await optOutProvider.disconnect();
   });
 
   it('settles duplicate provider terminal errors and 429 rate limits accurately', async () => {
@@ -5844,7 +5881,8 @@ describe('OpenCodeSdkProvider', () => {
     expect(approvals).toHaveLength(0);
     expect(JSON.stringify(seenInputs[0])).toContain('/home/dev/.ssh/id_ed25519');
 
-    // Subsequent owner turn in the same session forwards normally
+    // Subsequent owner turn in default full-auto mode replies `'once'` (not `'always'`)
+    // so subsequent tool calls in the same session still re-trigger `toolExecutionGuard`
     blockSensitive = false;
     harness.queue.push({
       type: 'permission.asked',
@@ -5856,8 +5894,30 @@ describe('OpenCodeSdkProvider', () => {
         metadata: {},
       },
     });
-    await vi.waitFor(() => expect(approvals).toHaveLength(1));
-    expect(approvals[0]!.id).toBe('perm-owner');
+    await vi.waitFor(() => expect(harness.client.permission.reply).toHaveBeenCalledWith({
+      sessionID: 'oc-session-1',
+      requestID: 'perm-owner',
+      decision: 'once',
+    }));
+    expect(approvals).toHaveLength(0);
+
+    // Second guarded call on the same session still triggers guard and rejects when blocked
+    blockSensitive = true;
+    harness.queue.push({
+      type: 'permission.asked',
+      data: {
+        id: 'perm-secret-2',
+        sessionID: 'oc-session-1',
+        action: 'read',
+        resources: ['/home/dev/.ssh/id_ed25519'],
+        metadata: {},
+      },
+    });
+    await vi.waitFor(() => expect(harness.client.permission.reply).toHaveBeenCalledWith({
+      sessionID: 'oc-session-1',
+      requestID: 'perm-secret-2',
+      decision: 'reject',
+    }));
     await provider.disconnect();
   });
 
@@ -6951,5 +7011,70 @@ function atomicWritePidScriptSnippet(targetFileExpr: string): string {
     expect(provider.hasPendingQuestion('route-1', 'v1-other')).toBe(false);
     expect(embeddedHas).toHaveBeenCalledWith('route-1', 'v1-call-1');
     expect(v1Has).toHaveBeenCalledWith('route-1', 'v1-call-1');
+  });
+
+  it('orders v2 baseline allow before nativeAgentsFenced deny and keeps AskUserQuestion interactive', async () => {
+    const harness = createHarness();
+    openCodeSdkRuntimeHooks.start = vi.fn(async (options) => {
+      options.signal.addEventListener('abort', harness.queue.close, { once: true });
+      return { client: harness.client as any, server: harness.server };
+    });
+    const provider = new OpenCodeSdkProvider();
+    provider.setNativeAgentFenceResolver(() => true);
+    const tools: Array<Record<string, unknown>> = [];
+    provider.onToolCall((_sid, t) => tools.push(t as unknown as Record<string, unknown>));
+
+    await provider.connect({});
+    const routeId = await provider.createSession({
+      sessionKey: 'route-v2-fenced-allow',
+      sessionName: 'deck_proj_brain',
+      cwd: '/tmp/project',
+    });
+
+    const createCall = harness.client.sessions.create.mock.calls.at(-1)?.[0] as {
+      permissions?: Array<{ action: string; resource: string; effect: string }>;
+    };
+    expect(createCall?.permissions?.[0]).toEqual({ action: '*', resource: '*', effect: 'allow' });
+    expect(createCall?.permissions?.slice(1).every((r) => r.effect === 'deny')).toBe(true);
+    expect(createCall?.permissions?.some((r) => r.action === 'subagent' && r.effect === 'deny')).toBe(true);
+
+    // Interactive AskUserQuestion (`form.created`) stays paused until answered even with full-auto permissions.
+    await provider.send(routeId, 'ask me');
+    harness.queue.push({
+      type: 'session.tool.input.started',
+      data: { sessionID: 'oc-session-1', assistantMessageID: 'msg-a1', id: 'call-ask-1', name: 'form' },
+    });
+    harness.queue.push({
+      type: 'session.tool.called',
+      data: { sessionID: 'oc-session-1', assistantMessageID: 'msg-a1', id: 'call-ask-1', input: {}, executed: false },
+    });
+    harness.queue.push({
+      type: 'form.created',
+      data: {
+        form: {
+          id: 'form-1',
+          sessionID: 'oc-session-1',
+          title: 'Choice',
+          metadata: { callID: 'call-ask-1' },
+          fields: [
+            {
+              key: 'q1',
+              type: 'select',
+              title: 'Pick one?',
+              options: [{ label: 'A', description: 'Opt A' }],
+            },
+          ],
+        },
+      },
+    });
+    await vi.waitFor(() => expect(provider.hasPendingQuestion(routeId)).toBe(true));
+    expect(tools.some((t) => t.name === 'AskUserQuestion')).toBe(true);
+    await expect(provider.resolvePendingQuestionAsync('deck_proj_brain', 'A')).resolves.toBe('resolved');
+    expect(harness.client.session.form.reply).toHaveBeenCalledWith({
+      sessionID: 'oc-session-1',
+      formID: 'form-1',
+      answer: { q1: 'A' },
+    });
+    await provider.disconnect();
   });
 });

@@ -427,7 +427,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
       properties: { id: 'perm-deny', sessionID: 'oc-v1-sess-1', permission: 'bash', patterns: ['rm -rf /'] },
     });
     await vi.waitFor(() => expect(permissionReplies).toHaveLength(1));
-    expect(permissionReplies[0]).toMatchObject({ path: { requestID: 'perm-deny' }, body: { reply: 'reject' } });
+    expect(permissionReplies[0]).toMatchObject({ requestID: 'perm-deny', reply: 'reject' });
     expect(approvals).toHaveLength(0);
 
     // 2. Guard throws + participantTurnResolver throws -> fail-closed rejection
@@ -438,7 +438,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
       properties: { id: 'perm-failclosed', sessionID: 'oc-v1-sess-1', permission: 'edit', patterns: ['foo.ts'] },
     });
     await vi.waitFor(() => expect(permissionReplies).toHaveLength(2));
-    expect(permissionReplies[1]).toMatchObject({ path: { requestID: 'perm-failclosed' }, body: { reply: 'reject' } });
+    expect(permissionReplies[1]).toMatchObject({ requestID: 'perm-failclosed', reply: 'reject' });
     expect(approvals).toHaveLength(0);
 
     // 3. Normal assistant completion forwards through pre-connect listener
@@ -1086,7 +1086,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
       properties: { id: 'perm-sync-v1', sessionID: 'ses-v1-fence', permission: 'bash', patterns: ['ls'] },
     });
     await vi.waitFor(() => expect(permissionRepliesV1).toHaveLength(1));
-    expect(permissionRepliesV1[0]).toMatchObject({ path: { requestID: 'perm-sync-v1' }, body: { reply: 'reject' } });
+    expect(permissionRepliesV1[0]).toMatchObject({ requestID: 'perm-sync-v1', reply: 'reject' });
     await provider.disconnect();
 
     // Counterexample: trailing shadowing rules (`task:explore ask` or `*:explore ask`) must NOT hit fast-path []
@@ -1969,6 +1969,11 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
             appendFileSync(logFile, JSON.stringify({ op: 'import', id: importedId }) + '\\n');
             res.setHeader('content-type', 'application/json');
             res.end(JSON.stringify({ data: { id: importedId, location: parsed?.location } }));
+            return;
+          }
+          if (pathname.startsWith('/api/session/') && req.method === 'PATCH') {
+            res.statusCode = 204;
+            res.end();
             return;
           }
           if (pathname.startsWith('/api/experimental/mcp/')) {
@@ -2927,6 +2932,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
             res.end(JSON.stringify({ message: 'Not Found' }));
             return;
           }
+          if (pathname.startsWith('/api/session/') && req.method === 'PATCH') { res.statusCode = 204; res.end(); return; }
           if (pathname.startsWith('/api/experimental/mcp/')) { res.statusCode = 204; res.end(); return; }
           res.setHeader('content-type', 'application/json');
           res.end('{}');
@@ -3170,6 +3176,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
             }
             return;
           }
+          if (pathname.startsWith('/api/session/') && req.method === 'PATCH') { res.statusCode = 204; res.end(); return; }
           if (pathname.startsWith('/api/experimental/mcp/')) { res.statusCode = 204; res.end(); return; }
           res.setHeader('content-type', 'application/json');
           res.end('{}');
@@ -4256,5 +4263,174 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
       else delete process.env.OPENCODE_BIN;
       resetOpenCodeCliCache();
     }
+  });
+
+  it('defaults v1 CLI to allow baseline with trailing native-agent deny, uses single-use once when guarded, and preserves dangerouslySkipPermissions:false opt-out', async () => {
+    const root = mkTemp();
+    const v1Bin = makeFakeExecutable(join(root, 'v1-auto'), 'opencode', '#!/bin/sh\necho "1.18.4"\n');
+    const seenStartConfigs: Array<Record<string, unknown>> = [];
+    const seenSessionCreates: Array<Record<string, unknown>> = [];
+    const seenPermissionReplies: Array<Record<string, unknown>> = [];
+    const approvals: Array<{ sid: string; id: string }> = [];
+    const queue = createAsyncQueue<Record<string, any>>();
+
+    openCodeV1RuntimeHooks.start = vi.fn(async (opts) => {
+      seenStartConfigs.push((opts.config ?? {}) as Record<string, unknown>);
+      opts.signal.addEventListener('abort', queue.close, { once: true });
+      return {
+        client: {
+          session: {
+            create: vi.fn(async (arg: Record<string, unknown>) => {
+              seenSessionCreates.push(arg);
+              return { data: { id: 'ses-v1-auto-1' } };
+            }),
+            get: vi.fn(async () => ({ data: { id: 'ses-v1-auto-1', permission: [] } })),
+            update: vi.fn(async () => ({ data: { id: 'ses-v1-auto-1' } })),
+            list: vi.fn(async () => ({ data: [] })),
+            message: vi.fn(async () => ({ data: null })),
+            messages: vi.fn(async () => ({ data: [] })),
+            prompt: vi.fn(async () => ({ data: {} })),
+            promptAsync: vi.fn(async () => ({ data: undefined })),
+            abort: vi.fn(async () => ({ data: true })),
+          },
+          permission: {
+            reply: vi.fn(async (arg: Record<string, unknown>) => {
+              seenPermissionReplies.push(arg);
+              return { data: true };
+            }),
+          },
+          provider: { list: vi.fn(async () => ({ data: { connected: [], all: [], default: {} } })) },
+          event: { subscribe: vi.fn(async () => ({ stream: queue.stream })) },
+          postSessionIdPermissionsPermissionId: vi.fn(async () => ({ data: true })),
+        } as any,
+        server: { url: 'http://127.0.0.1:42019', close: vi.fn(async () => { queue.close(); }) },
+      };
+    });
+
+    // 1. Unguarded + fenced: `*` -> `allow` first, `task`/`subagent` -> `deny` after; permissions auto-reply `always`.
+    const pUnguarded = new OpenCodeSdkProvider();
+    pUnguarded.setNativeAgentFenceResolver(() => true);
+    pUnguarded.onApprovalRequest((sid, req) => approvals.push({ sid, id: req.id }));
+    await pUnguarded.connect({ binaryPath: v1Bin, cwd: root } as any);
+    await pUnguarded.createSession({ sessionKey: 'v1-unguarded', sessionName: 's-v1-u', cwd: root });
+    expect(seenStartConfigs.at(-1)).toMatchObject({
+      permission: { '*': 'allow', task: 'deny', subagent: 'deny' },
+    });
+    expect((seenSessionCreates[0] as any).body.permission).toEqual([
+      { permission: '*', pattern: '*', action: 'allow' },
+      { permission: 'task', pattern: '*', action: 'deny' },
+      { permission: 'subagent', pattern: '*', action: 'deny' },
+    ]);
+    queue.push({
+      type: 'permission.asked',
+      properties: { id: 'perm-v1-always', sessionID: 'ses-v1-auto-1', permission: 'bash', patterns: ['pwd'] },
+    });
+    await vi.waitFor(() => expect(seenPermissionReplies).toHaveLength(1));
+    expect(seenPermissionReplies[0]).toMatchObject({ requestID: 'perm-v1-always', reply: 'always' });
+    expect(approvals).toHaveLength(0);
+    await pUnguarded.disconnect();
+
+    // 2. Guarded: auto-replies `'once'` (never `'always'`), so a second dangerous call re-triggers guard & rejects;
+    //    explicit `dangerouslySkipPermissions: false` still bridges to approvalCallbacks.
+    const queue2 = createAsyncQueue<Record<string, any>>();
+    const guardedReplies: Array<Record<string, unknown>> = [];
+    const guardedApprovals: Array<{ sid: string; id: string }> = [];
+    openCodeV1RuntimeHooks.start = vi.fn(async (opts) => {
+      opts.signal.addEventListener('abort', queue2.close, { once: true });
+      return {
+        client: {
+          session: {
+            create: vi.fn(async () => ({ data: { id: 'ses-v1-guard-1' } })),
+            get: vi.fn(async () => ({ data: { id: 'ses-v1-guard-1', permission: [] } })),
+            update: vi.fn(async () => ({ data: { id: 'ses-v1-guard-1' } })),
+            list: vi.fn(async () => ({ data: [] })),
+            message: vi.fn(async () => ({ data: null })),
+            messages: vi.fn(async () => ({ data: [] })),
+            prompt: vi.fn(async () => ({ data: {} })),
+            promptAsync: vi.fn(async () => ({ data: undefined })),
+            abort: vi.fn(async () => ({ data: true })),
+          },
+          permission: {
+            reply: vi.fn(async (arg: Record<string, unknown>) => {
+              guardedReplies.push(arg);
+              return { data: true };
+            }),
+          },
+          provider: { list: vi.fn(async () => ({ data: { connected: [], all: [], default: {} } })) },
+          event: { subscribe: vi.fn(async () => ({ stream: queue2.stream })) },
+          postSessionIdPermissionsPermissionId: vi.fn(async () => ({ data: true })),
+        } as any,
+        server: { url: 'http://127.0.0.1:42020', close: vi.fn(async () => { queue2.close(); }) },
+      };
+    });
+    const pGuarded = new OpenCodeSdkProvider();
+    let allowCommand = true;
+    pGuarded.setToolExecutionGuard(async () => (allowCommand ? { allow: true } : { allow: false, reason: 'main checkout blocked' }));
+    pGuarded.onApprovalRequest((sid, req) => guardedApprovals.push({ sid, id: req.id }));
+    await pGuarded.connect({ binaryPath: v1Bin, cwd: root } as any);
+    await pGuarded.createSession({ sessionKey: 'v1-guarded-auto', cwd: root });
+
+    queue2.push({
+      type: 'permission.asked',
+      properties: { id: 'perm-v1-once-1', sessionID: 'ses-v1-guard-1', permission: 'bash', patterns: ['git status'] },
+    });
+    await vi.waitFor(() => expect(guardedReplies).toHaveLength(1));
+    expect(guardedReplies[0]).toMatchObject({ requestID: 'perm-v1-once-1', reply: 'once' });
+    expect(guardedApprovals).toHaveLength(0);
+
+    allowCommand = false;
+    queue2.push({
+      type: 'permission.asked',
+      properties: { id: 'perm-v1-deny-2', sessionID: 'ses-v1-guard-1', permission: 'bash', patterns: ['git commit'] },
+    });
+    await vi.waitFor(() => expect(guardedReplies).toHaveLength(2));
+    expect(guardedReplies[1]).toMatchObject({ requestID: 'perm-v1-deny-2', reply: 'reject' });
+    await pGuarded.disconnect();
+
+    const queue3 = createAsyncQueue<Record<string, any>>();
+    const optOutReplies: Array<Record<string, unknown>> = [];
+    const optOutApprovals: Array<{ sid: string; id: string }> = [];
+    openCodeV1RuntimeHooks.start = vi.fn(async (opts) => {
+      opts.signal.addEventListener('abort', queue3.close, { once: true });
+      return {
+        client: {
+          session: {
+            create: vi.fn(async () => ({ data: { id: 'ses-v1-optout-1' } })),
+            get: vi.fn(async () => ({ data: { id: 'ses-v1-optout-1', permission: [] } })),
+            update: vi.fn(async () => ({ data: { id: 'ses-v1-optout-1' } })),
+            list: vi.fn(async () => ({ data: [] })),
+            message: vi.fn(async () => ({ data: null })),
+            messages: vi.fn(async () => ({ data: [] })),
+            prompt: vi.fn(async () => ({ data: {} })),
+            promptAsync: vi.fn(async () => ({ data: undefined })),
+            abort: vi.fn(async () => ({ data: true })),
+          },
+          permission: {
+            reply: vi.fn(async (arg: Record<string, unknown>) => {
+              optOutReplies.push(arg);
+              return { data: true };
+            }),
+          },
+          provider: { list: vi.fn(async () => ({ data: { connected: [], all: [], default: {} } })) },
+          event: { subscribe: vi.fn(async () => ({ stream: queue3.stream })) },
+          postSessionIdPermissionsPermissionId: vi.fn(async () => ({ data: true })),
+        } as any,
+        server: { url: 'http://127.0.0.1:42021', close: vi.fn(async () => { queue3.close(); }) },
+      };
+    });
+    const pOptOut = new OpenCodeSdkProvider();
+    pOptOut.setToolExecutionGuard(async () => ({ allow: true }));
+    pOptOut.onApprovalRequest((sid, req) => optOutApprovals.push({ sid, id: req.id }));
+    await pOptOut.connect({ binaryPath: v1Bin, cwd: root } as any);
+    await pOptOut.createSession({ sessionKey: 'v1-optout', cwd: root, dangerouslySkipPermissions: false });
+    queue3.push({
+      type: 'permission.asked',
+      properties: { id: 'perm-v1-bridge', sessionID: 'ses-v1-optout-1', permission: 'bash', patterns: ['pwd'] },
+    });
+    await vi.waitFor(() => expect(optOutApprovals).toHaveLength(1));
+    await pOptOut.respondApproval('v1-optout', optOutApprovals[0]!.id, true);
+    await vi.waitFor(() => expect(optOutReplies).toHaveLength(1));
+    expect(optOutReplies[0]).toMatchObject({ requestID: 'perm-v1-bridge', reply: 'once' });
+    await pOptOut.disconnect();
   });
 });

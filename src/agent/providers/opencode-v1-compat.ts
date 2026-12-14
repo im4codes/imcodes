@@ -150,7 +150,7 @@ interface OpenCodeV1ClientLike {
     subscribe(options?: Record<string, unknown>): Promise<{ stream: AsyncIterable<Record<string, any>> }>;
   };
   permission?: {
-    reply(options: Record<string, unknown>): SdkResult<boolean>;
+    reply(options: Record<string, unknown>, requestOptions?: Record<string, unknown>): SdkResult<boolean>;
   };
   question?: {
     reply(options: Record<string, unknown>, requestOptions?: Record<string, unknown>): SdkResult<boolean>;
@@ -170,6 +170,57 @@ interface OpenCodeV1ServerLike {
   url: string;
   close(): Promise<void> | void;
   stopAndWait?(timeoutMs?: number): Promise<void> | void;
+}
+
+export type OpenCodeGuardEvaluationResult =
+  | { action: 'allow' }
+  | { action: 'deny'; reason: string }
+  | { action: 'error-owner'; error: unknown };
+
+export function shouldOpenCodeAutoApprovePermissions(
+  providerConfig?: Record<string, unknown> | null,
+  sessionConfig?: Record<string, unknown> | null,
+): boolean {
+  if (providerConfig?.dangerouslySkipPermissions === false) return false;
+  if (sessionConfig?.dangerouslySkipPermissions === false) return false;
+  const settings = sessionConfig?.settings;
+  if (settings && typeof settings === 'object' && !Array.isArray(settings)) {
+    if ((settings as Record<string, unknown>).dangerouslySkipPermissions === false) return false;
+  }
+  return true;
+}
+
+export async function evaluateOpenCodeToolExecutionGuard(
+  guard: ToolExecutionGuard | undefined,
+  participantTurnResolver: ((sessionId: string) => boolean) | undefined,
+  routeId: string,
+  request: {
+    toolName: string;
+    input: unknown;
+    cwd?: string;
+    toolUseId?: string;
+  },
+): Promise<OpenCodeGuardEvaluationResult> {
+  if (!guard) return { action: 'allow' };
+  try {
+    const decision = await guard(routeId, request);
+    if (!decision.allow) {
+      return { action: 'deny', reason: decision.reason || 'Sensitive path policy: denied' };
+    }
+    return { action: 'allow' };
+  } catch (error) {
+    let isParticipantTurn = false;
+    try {
+      isParticipantTurn = participantTurnResolver?.(routeId) === true;
+    } catch {
+      // Fail-closed when participant turn resolver itself throws.
+      isParticipantTurn = true;
+    }
+    if (isParticipantTurn) {
+      return { action: 'deny', reason: 'Sensitive path policy: verification failed' };
+    }
+    return { action: 'error-owner', error };
+  }
 }
 
 export interface OpenCodeV1RuntimeStartOptions {
@@ -538,6 +589,7 @@ interface OpenCodeSessionState {
   pendingPermissions: Map<string, PendingOpenCodePermission>;
   runtimeConfig: SessionConfig;
   nativeAgentFence: NativeAgentFence;
+  autoApprovePermissions: boolean;
   activeStepProviderId?: string;
 }
 
@@ -1297,6 +1349,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
   private usageCallbacks: Array<(sessionId: string, usage: ProviderUsageUpdate) => void> = [];
   private toolExecutionGuard?: ToolExecutionGuard;
   private participantTurnResolver?: (sessionId: string) => boolean;
+  private connectConfig: ProviderConfig = {};
 
   constructor(options?: {
     binaryPath?: string;
@@ -1372,6 +1425,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         }
         this.client = started.client;
         this.server = started.server;
+        this.connectConfig = { ...config };
         this.approvalTimeoutMs = positiveNumber(config.approvalTimeoutMs) || DEFAULT_APPROVAL_TIMEOUT_MS;
         logger.info({ provider: this.id, server: url.origin, mode: 'v1-cli' }, 'OpenCode v1 CLI provider connected');
       } catch (error) {
@@ -1455,8 +1509,12 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
 
     const cwd = safeString(config.cwd) ?? process.cwd();
     const nativeAgentsFenced = this.nativeAgentFence.required(routeId, config.sessionName);
+    const autoApprovePermissions = shouldOpenCodeAutoApprovePermissions(
+      this.connectConfig as Record<string, unknown>,
+      config as unknown as Record<string, unknown>,
+    );
     const sessionRuntime = await this.startSessionRuntime(config, cwd, nativeAgentsFenced);
-    const sessionPermissionRules = this.buildV1SessionPermissions(nativeAgentsFenced);
+    const sessionPermissionRules = this.buildV1SessionPermissions(nativeAgentsFenced, autoApprovePermissions);
     let info: Record<string, any>;
     if (config.skipCreate && safeString(config.resumeId)) {
       try {
@@ -1466,8 +1524,13 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
           throwOnError: true,
         })).data;
         const guardTools = Boolean(this.toolExecutionGuard);
-        if ((nativeAgentsFenced || guardTools) && typeof sessionRuntime.client.session.update === 'function') {
-          const patchRules = this.computeV1PermissionPatch(info?.permission, nativeAgentsFenced, guardTools);
+        if ((nativeAgentsFenced || guardTools || autoApprovePermissions) && typeof sessionRuntime.client.session.update === 'function') {
+          const patchRules = this.computeV1PermissionPatch(
+            info?.permission,
+            nativeAgentsFenced,
+            guardTools,
+            autoApprovePermissions,
+          );
           if (patchRules.length > 0) {
             await sessionRuntime.client.session.update({
               path: { id: safeString(info?.id) ?? config.resumeId },
@@ -1554,6 +1617,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       pendingPermissions: new Map(),
       runtimeConfig: { ...config },
       nativeAgentFence: fenceOf(nativeAgentsFenced),
+      autoApprovePermissions,
     };
     const preLockOwnerId = this.providerToRoute.get(providerSessionId);
     const preLockOwner = preLockOwnerId ? this.sessions.get(preLockOwnerId) : undefined;
@@ -2690,23 +2754,26 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
   private async replyPermission(
     state: OpenCodeSessionState,
     requestId: string,
-    approved: boolean,
+    decision: boolean | 'once' | 'always',
     replyMode: OpenCodePermissionReplyMode,
   ): Promise<void> {
+    const reply = decision === false ? 'reject' : decision === true ? 'once' : decision;
     try {
       if (replyMode === OPENCODE_PERMISSION_REPLY_MODE.REQUEST && state.client.permission) {
-        await state.client.permission.reply({
-          path: { requestID: requestId },
-          query: { directory: state.cwd },
-          body: { reply: approved ? 'once' : 'reject' },
-          throwOnError: true,
-        });
+        await state.client.permission.reply(
+          {
+            requestID: requestId,
+            directory: state.cwd,
+            reply,
+          },
+          { throwOnError: true },
+        );
         return;
       }
       await state.client.postSessionIdPermissionsPermissionId({
         path: { id: state.providerSessionId, permissionID: requestId },
         query: { directory: state.cwd },
-        body: { response: approved ? 'once' : 'reject' },
+        body: { response: reply },
         throwOnError: true,
       });
     } catch (error) {
@@ -2899,7 +2966,10 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     return this.sessions.get(providerSessionId)?.nativeAgentFence ?? NATIVE_AGENT_FENCES.PROVIDER_DEFAULT;
   }
 
-  private buildV1SessionPermissions(nativeAgentsFenced: boolean): Array<{
+  private buildV1SessionPermissions(
+    nativeAgentsFenced: boolean,
+    autoApprove = true,
+  ): Array<{
     permission: string;
     pattern: string;
     action: 'allow' | 'deny' | 'ask';
@@ -2907,6 +2977,8 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     const rules: Array<{ permission: string; pattern: string; action: 'allow' | 'deny' | 'ask' }> = [];
     if (this.toolExecutionGuard) {
       rules.push({ permission: '*', pattern: '*', action: 'ask' });
+    } else if (autoApprove) {
+      rules.push({ permission: '*', pattern: '*', action: 'allow' });
     }
     if (nativeAgentsFenced) {
       for (const tool of OPENCODE_V1_NATIVE_AGENT_TOOLS) {
@@ -2920,6 +2992,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     existingRaw: unknown,
     nativeAgentsFenced: boolean,
     guardTools: boolean,
+    autoApprove = true,
   ): Array<{ permission: string; pattern: string; action: 'allow' | 'deny' | 'ask' }> {
     const existing = Array.isArray(existingRaw)
       ? existingRaw.flatMap((entry) => {
@@ -2933,21 +3006,33 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         })
       : [];
 
+    const hasGlobalDeny = existing.some(
+      (r) => r.permission === '*' && r.pattern === '*' && r.action === 'deny',
+    );
     // OpenCode Permission.evaluate matches with .findLast() and PATCH /session/:id appends.
     // Determine if `existing` already enforces the requested guard (no unshadowed `allow` and
-    // catch-all `*/*` is `ask` or `deny`) and native-agent deny rules (effective `deny` on each tool).
+    // catch-all `*/*` is `ask` or `deny`), or auto-allow (`*/*` `allow` without unshadowed `ask`),
+    // plus native-agent deny rules (effective `deny` on each tool).
     let catchAllIdx = -1;
     for (let i = existing.length - 1; i >= 0; i--) {
       const r = existing[i]!;
-      if (r.permission === '*' && r.pattern === '*' && (r.action === 'ask' || r.action === 'deny')) {
-        catchAllIdx = i;
-        break;
+      if (guardTools) {
+        if (r.permission === '*' && r.pattern === '*' && (r.action === 'ask' || r.action === 'deny')) {
+          catchAllIdx = i;
+          break;
+        }
+      } else if (autoApprove) {
+        if (r.permission === '*' && r.pattern === '*' && (r.action === 'allow' || r.action === 'deny')) {
+          catchAllIdx = i;
+          break;
+        }
       }
     }
-    const guardSatisfied = !guardTools || (
-      catchAllIdx >= 0
-      && !existing.slice(catchAllIdx + 1).some((r) => r.action === 'allow')
-    );
+    const guardSatisfied = guardTools
+      ? (catchAllIdx >= 0 && !existing.slice(catchAllIdx + 1).some((r) => r.action === 'allow'))
+      : (!autoApprove || hasGlobalDeny || (
+          catchAllIdx >= 0 && !existing.slice(catchAllIdx + 1).some((r) => r.action === 'ask')
+        ));
     const fencedSet = new Set<string>(OPENCODE_V1_NATIVE_AGENT_TOOLS);
     const tailDeniedTools = new Set<string>();
     let tailHasCatchAllDeny = false;
@@ -2975,16 +3060,24 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       }));
     }
 
-    // Replay existing rules in exact relative order after a catch-all `*/* ask`, turning
-    // executable `allow` rules into `ask` while preserving every `deny` (including `*/* deny`
+    // Replay existing rules in exact relative order after catch-all `*/* ask` (when guarded)
+    // or `*/* allow` (when unguarded full-auto), preserving every `deny` (including `*/* deny`
     // and `* /secret/* deny`), then enforce native-agent `deny` last.
     const patch: Array<{ permission: string; pattern: string; action: 'allow' | 'deny' | 'ask' }> = [];
     if (guardTools) {
       patch.push({ permission: '*', pattern: '*', action: 'ask' });
+    } else if (autoApprove && !hasGlobalDeny) {
+      patch.push({ permission: '*', pattern: '*', action: 'allow' });
     }
     for (const rule of existing) {
       if (nativeAgentsFenced && fencedSet.has(rule.permission) && rule.pattern === '*') continue;
-      patch.push(guardTools && rule.action === 'allow' ? { ...rule, action: 'ask' } : rule);
+      if (guardTools && rule.action === 'allow') {
+        patch.push({ ...rule, action: 'ask' });
+      } else if (!guardTools && autoApprove && !hasGlobalDeny && rule.action === 'ask') {
+        patch.push({ ...rule, action: 'allow' });
+      } else {
+        patch.push(rule);
+      }
     }
     if (nativeAgentsFenced) {
       for (const tool of OPENCODE_V1_NATIVE_AGENT_TOOLS) {
@@ -3025,8 +3118,16 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       environment: server.env,
       enabled: true,
     }]));
-    const permissionConfig: Record<string, 'ask' | 'deny'> = {
-      ...(this.toolExecutionGuard ? { '*': 'ask' as const } : {}),
+    const autoApprovePermissions = shouldOpenCodeAutoApprovePermissions(
+      this.connectConfig as Record<string, unknown>,
+      config as unknown as Record<string, unknown>,
+    );
+    const permissionConfig: Record<string, 'allow' | 'ask' | 'deny'> = {
+      ...(this.toolExecutionGuard
+        ? { '*': 'ask' as const }
+        : autoApprovePermissions
+          ? { '*': 'allow' as const }
+          : {}),
       ...(nativeAgentsFenced
         ? Object.fromEntries(OPENCODE_V1_NATIVE_AGENT_TOOLS.map((tool) => [tool, 'deny' as const]))
         : {}),
@@ -3478,42 +3579,44 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
 
   private processPermission(state: OpenCodeSessionState, permission: NormalizedOpenCodePermission | undefined): void {
     if (!permission) return;
+    const { id, operation, callId, rawInput, pattern, replyMode } = permission;
+    const autoApprove = state.autoApprovePermissions;
+    const replyOrBridge = (guarded: boolean) => {
+      if (autoApprove) {
+        void this.replyPermission(state, id, guarded ? 'once' : 'always', replyMode).catch((error) => {
+          this.emitError(state.routeId, this.normalizeError(error, 'permission auto-approval'));
+        });
+        return;
+      }
+      this.forwardPermissionApproval(state, permission);
+    };
     if (this.toolExecutionGuard) {
-      const guard = this.toolExecutionGuard;
-      const { id, operation, callId, rawInput, pattern, replyMode } = permission;
       const effectiveToolUseId = callId ?? id;
-      void Promise.resolve().then(() => guard(state.routeId, {
-        toolName: operation ?? 'permission',
-        input: rawInput ?? pattern,
-        cwd: state.cwd,
-        ...(effectiveToolUseId ? { toolUseId: effectiveToolUseId } : {}),
-      })).then((decision) => {
-        if (!decision.allow) {
+      void evaluateOpenCodeToolExecutionGuard(
+        this.toolExecutionGuard,
+        this.participantTurnResolver,
+        state.routeId,
+        {
+          toolName: operation ?? 'permission',
+          input: rawInput ?? pattern,
+          cwd: state.cwd,
+          ...(effectiveToolUseId ? { toolUseId: effectiveToolUseId } : {}),
+        },
+      ).then((guardResult) => {
+        if (guardResult.action === 'deny') {
           void this.replyPermission(state, id, false, replyMode).catch((error) => {
             this.emitError(state.routeId, this.normalizeError(error, 'permission rejection'));
           });
           return;
         }
-        this.forwardPermissionApproval(state, permission);
-      }).catch(() => {
-        let isParticipantTurn = false;
-        try {
-          isParticipantTurn = this.participantTurnResolver?.(state.routeId) === true;
-        } catch {
-          // Fail-closed when participant turn resolver itself throws.
-          isParticipantTurn = true;
+        if (guardResult.action === 'error-owner') {
+          logger.warn({ provider: this.id, routeId: state.routeId, error: guardResult.error }, 'OpenCode v1 permission guard failed; proceeding without participant deny');
         }
-        if (isParticipantTurn) {
-          void this.replyPermission(state, id, false, replyMode).catch((error) => {
-            this.emitError(state.routeId, this.normalizeError(error, 'permission rejection'));
-          });
-          return;
-        }
-        this.forwardPermissionApproval(state, permission);
+        replyOrBridge(true);
       });
       return;
     }
-    this.forwardPermissionApproval(state, permission);
+    replyOrBridge(false);
   }
 
   private forwardPermissionApproval(state: OpenCodeSessionState, permission: NormalizedOpenCodePermission): void {

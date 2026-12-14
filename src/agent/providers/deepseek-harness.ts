@@ -79,6 +79,7 @@ import {
   type DshLlmConfig,
 } from '../../../shared/deepseek-harness.js';
 import {
+  DSH_DEFAULT_PERMISSION_MODE,
   buildDshArgs,
   formatDshLaunchError,
   removeDshOverlay,
@@ -616,7 +617,7 @@ export class DeepseekHarnessProvider implements TransportProvider {
     const nativeAgentsFenced = this.nativeAgentFence.required(state.routeId, state.sessionName);
     state.pendingChildNativeAgentFence = fenceOf(nativeAgentsFenced);
     const resumeId = state.harnessSessionId;
-    const permissionMode = (state.env?.DSH_PERMISSION_MODE ?? process.env.DSH_PERMISSION_MODE)?.trim() || 'workspace-write';
+    const permissionMode = (state.env?.DSH_PERMISSION_MODE ?? process.env.DSH_PERMISSION_MODE)?.trim() || DSH_DEFAULT_PERMISSION_MODE;
     let overlayPath: string;
     try {
       overlayPath = await writeDshOverlay({
@@ -637,6 +638,7 @@ export class DeepseekHarnessProvider implements TransportProvider {
     state.pendingModelSelection = undefined;
     const childEnv: NodeJS.ProcessEnv = {
       ...mergeEnvWithoutAmbientHookCredential(process.env, state.env),
+      DSH_PERMISSION_MODE: permissionMode,
       [DSH_BRIDGE_CWD_ENV]: state.cwd,
       ...(resumeId ? { [DSH_BRIDGE_RESUME_ENV]: resumeId } : {}),
       // The harness picks the model when it creates the agent, so IM.codes

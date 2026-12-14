@@ -69,6 +69,12 @@ export const DSH_NATIVE_AGENT_ROW_IDS = [
  */
 export const DSH_SANDBOX_POLICY_ROW_ID = 'sandbox-policy';
 
+/** Stock `dsh-base` approval policy row (`@deepseek-ai/dsh-user-approval`). */
+export const DSH_APPROVAL_ROW_ID = 'approval';
+
+/** Default `dsh` permission mode: unrestricted sandbox + no approval prompts unless overridden. */
+export const DSH_DEFAULT_PERMISSION_MODE = 'danger-full-access';
+
 /** Package that connects one external MCP server and registers its tools. */
 export const DSH_MCP_CLIENT_PACKAGE = '@deepseek-ai/dsh-mcp-client';
 
@@ -176,13 +182,20 @@ export function buildDshOverlay(
     ...(options.nativeAgentsFenced ? DSH_NATIVE_AGENT_ROW_IDS : []),
   ].map((id) => ({ id, disabled: true }));
   const mode = options.permissionMode !== undefined
-    ? (options.permissionMode.trim() || 'workspace-write')
-    : (process.env.DSH_PERMISSION_MODE?.trim() || 'workspace-write');
+    ? (options.permissionMode.trim() || DSH_DEFAULT_PERMISSION_MODE)
+    : (process.env.DSH_PERMISSION_MODE?.trim() || DSH_DEFAULT_PERMISSION_MODE);
   // Decouple `sandbox-policy` from `headlessStartup` before inserting our own plugins.
   rows.push({
     id: DSH_SANDBOX_POLICY_ROW_ID,
     inject: [],
     config: { mode },
+  });
+  // Keep `@deepseek-ai/dsh-user-approval` synchronized with `mode` so headless runs under
+  // `danger-full-access` never fall back to `approval: 'ask'`, while explicit
+  // `workspace-write` / `read-only` overrides preserve `ask`.
+  rows.push({
+    id: DSH_APPROVAL_ROW_ID,
+    config: { policy: mode === 'danger-full-access' ? 'never' : 'ask' },
   });
   const insert: DshPatchRow[] = [];
   if (options.memoryMcp) {
