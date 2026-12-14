@@ -1374,6 +1374,7 @@ interface SharedOpenIntent {
   openSubSessionId?: string;
   openSubSessionLayout?: 'normal' | 'maximized';
   source: 'ui' | 'external' | 'startup';
+  preserveAggregateView?: boolean;
 }
 
 type SharedOpenResultStatus = 'opened' | 'superseded' | 'denied' | 'duplicate';
@@ -7018,6 +7019,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       attemptedEntryIds?: ReadonlySet<string>;
       source?: 'ui' | 'external' | 'startup';
       preserveAggregateView?: boolean;
+      skipLeavePersist?: boolean;
       workspaceReqSeq?: number;
     },
   ) => Promise<SharedOpenResultStatus>) | null>(null);
@@ -7758,6 +7760,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return;
     }
     if (!selectedServerId || sharedHashRestorePending) return;
+    if (aggregateViewActiveRef.current) return;
     if (selectedShareTarget && selectedShareTarget.kind !== 'server') return;
     if (!activeSession || rememberIntentRef.current !== activeSession) return;
     const isIncogActive = isIncognitoMainSessionName(selectedServerId, activeSession);
@@ -7986,6 +7989,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
 
     claimExplicitSessionNavigation(name);
+    if (aggregateViewActiveRef.current) {
+      if (serverId) explicitSelectionServerRef.current = serverId;
+      if (name === activeSessionRef.current) {
+        closeAllSubSessionWindows();
+        scheduleMainChatScrollToBottom(name);
+      } else {
+        setActiveSession(name, { remember: false });
+      }
+      dismissIdleAlerts([name]);
+      return;
+    }
     if (name === activeSessionRef.current) {
       recordExplicitMainSessionChoice(serverId, name);
       closeAllSubSessionWindows();
@@ -9036,12 +9050,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       attemptedEntryIds?: ReadonlySet<string>;
       source?: 'ui' | 'external' | 'startup';
       preserveAggregateView?: boolean;
+      skipLeavePersist?: boolean;
       workspaceReqSeq?: number;
     },
   ): Promise<SharedOpenResultStatus> => {
     if (options?.workspaceReqSeq !== undefined && workspaceOpenSeqRef.current !== options.workspaceReqSeq) {
       return 'superseded';
     }
+    const wasAggregateView = aggregateViewActiveRef.current;
     if (!options?.preserveAggregateView && (options?.source ?? (options?.restoreFromHash ? 'startup' : 'ui')) !== 'startup') {
       pendingAggregateTargetRef.current = null;
       setAggregateViewActive(false);
@@ -9079,6 +9095,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       && currentIntent.subSessionId === subSessionId
       && currentIntent.openSubSessionId === openSubSessionId
       && currentIntent.openSubSessionLayout === openSubSessionLayout
+      && Boolean(currentIntent.preserveAggregateView) === Boolean(options?.preserveAggregateView)
     ) {
       return 'duplicate';
     }
@@ -9103,6 +9120,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       openSubSessionId,
       openSubSessionLayout,
       source,
+      preserveAggregateView: options?.preserveAggregateView,
     };
     if (
       options?.workspaceReqSeq !== undefined
@@ -9199,7 +9217,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
       const leavingServerId = selectedServerIdRef.current;
       if (opened.server.id !== leavingServerId) {
-        persistActiveSessionBeforeLeave(leavingServerId, activeSessionRef.current, selectedShareTargetRef.current);
+        if (!wasAggregateView && !options?.preserveAggregateView && !options?.skipLeavePersist) {
+          persistActiveSessionBeforeLeave(leavingServerId, activeSessionRef.current, selectedShareTargetRef.current);
+        }
         resetServerScopedOverlaysAndTargets();
         openSubPersistenceSessionRef.current = null;
         openSubPersistenceServerRef.current = null;
@@ -9228,8 +9248,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         ids: new Set(opened.subSessions.map((sub) => sub.subSessionId)),
       });
       setSelectedSharedEntryId(entry.id);
-      lastSharedEntryIdByServerRef.current.set(opened.server.id, entry.id);
-      rememberSharedTab(entry);
+      if (!options?.preserveAggregateView) {
+        lastSharedEntryIdByServerRef.current.set(opened.server.id, entry.id);
+        rememberSharedTab(entry);
+      }
       setManualDashboard(false);
       dashboardReturnWorkspaceRef.current = null;
       const openedScope = { serverId: opened.server.id, accountUserId: entry.accountUserId ?? null };
@@ -9325,15 +9347,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       // full `server`-kind shared entries restore their own `shared:<serverId>`
       // tab + per-tab sub-session windows without touching the owner's key.
       const shouldRestoreSharedSubWindows = openedTarget.kind === 'server' && !options?.openSubSessionId;
-      const shouldRememberServerShare = openedTarget.kind === 'server' && (matchedPreferred || matchedRemembered);
+      const shouldRememberServerShare = !options?.preserveAggregateView
+        && openedTarget.kind === 'server'
+        && (matchedPreferred || matchedRemembered);
       setActiveSession(activeFromTarget, {
         keepSubWindows: !shouldRestoreSharedSubWindows,
         remember: shouldRememberServerShare,
       });
-      if (openedTarget.kind === 'server' && !shouldRememberServerShare && rememberedSharedSession && activeFromTarget) {
+      if (!options?.preserveAggregateView && openedTarget.kind === 'server' && !shouldRememberServerShare && rememberedSharedSession && activeFromTarget) {
         fallbackRestoredSessionRef.current = { serverId: opened.server.id, sessionName: activeFromTarget };
       }
-      if (openedTarget.kind === 'server' && matchedPreferred && activeFromTarget && rememberedSharedSession !== activeFromTarget) {
+      if (!options?.preserveAggregateView && openedTarget.kind === 'server' && matchedPreferred && activeFromTarget && rememberedSharedSession !== activeFromTarget) {
         writeSharedServerSession(opened.server.id, activeFromTarget);
       }
       if (openedTarget.kind === 'subsession') {
@@ -13894,7 +13918,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const commitOwnedServerSwitch = useCallback((
     serverId: string,
     serverName?: string | null,
-    options?: { targetSessionName?: string; prefetchedSessions?: SessionInfo[] },
+    options?: {
+      targetSessionName?: string;
+      prefetchedSessions?: SessionInfo[];
+      preserveAggregateView?: boolean;
+      skipLeavePersist?: boolean;
+    },
   ) => {
     flushPendingTimelineSnapshotWrites();
     prewarmServerTimeline(serverId, options?.targetSessionName);
@@ -13906,7 +13935,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // into `rcc_shared_session_` and restricted shares stay isolated.
     const prevServer = selectedServerIdRef.current ?? localStorage.getItem('rcc_server');
     const currentSession = activeSessionRef.current;
-    if (prevServer && prevServer !== serverId) {
+    if (
+      prevServer
+      && prevServer !== serverId
+      && !options?.skipLeavePersist
+      && !options?.preserveAggregateView
+      && !aggregateViewActiveRef.current
+    ) {
       persistActiveSessionBeforeLeave(prevServer, currentSession, selectedShareTargetRef.current);
     }
     selectedShareTargetRef.current = null;
@@ -13960,13 +13995,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (explicitTarget && (navigableSwitchNames.length === 0 || navigableSwitchNames.includes(explicitTarget) || isPendingAggTarget)) {
       explicitSelectionServerRef.current = serverId;
       const isIncogExplicit = isIncognitoMainSessionName(serverId, explicitTarget);
+      const preserveAgg = Boolean(options?.preserveAggregateView);
       initialHashStateRef.current = {
         serverId,
-        sessionName: isIncogExplicit ? null : explicitTarget,
+        sessionName: preserveAgg || isIncogExplicit ? null : explicitTarget,
         sharedEntryId: null,
       };
-      setActiveSession(explicitTarget);
-      if (!isIncogExplicit && navigableSwitchNames.includes(explicitTarget)) {
+      setActiveSession(explicitTarget, preserveAgg ? { remember: false } : undefined);
+      if (!preserveAgg && !isIncogExplicit && navigableSwitchNames.includes(explicitTarget)) {
         writeServerSession(serverId, explicitTarget);
       }
       writeSafeHashState(serverId, explicitTarget, null);
@@ -13982,7 +14018,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const switchToOwnedServerInApp = useCallback((
     serverId: string,
     serverName?: string | null,
-    options?: { targetSessionName?: string },
+    options?: { targetSessionName?: string; preserveAggregateView?: boolean; skipLeavePersist?: boolean },
   ) => {
     ownedSwitchIntentGenRef.current += 1;
     ownedSwitchInFlightRef.current = null;
@@ -13993,8 +14029,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const handleSelectServer = useCallback(async (
     serverId: string,
     serverName?: string,
-    options?: { targetSessionName?: string; preserveDashboardTabCandidate?: boolean; preserveAggregateView?: boolean },
+    options?: {
+      targetSessionName?: string;
+      preserveDashboardTabCandidate?: boolean;
+      preserveAggregateView?: boolean;
+      skipLeavePersist?: boolean;
+    },
   ) => {
+    const wasAggregateView = aggregateViewActiveRef.current;
     if (!options?.preserveAggregateView) {
       pendingAggregateTargetRef.current = null;
       setAggregateViewActive(false);
@@ -14034,8 +14076,30 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (pendingServerSwitchScrollRef.current === serverId) {
         pendingServerSwitchScrollRef.current = null;
       }
-      if (options?.targetSessionName && options.targetSessionName !== activeSessionRef.current) {
-        setActiveSession(options.targetSessionName, { remember: !options?.preserveAggregateView });
+      if (options?.targetSessionName) {
+        if (options.targetSessionName !== activeSessionRef.current) {
+          setActiveSession(options.targetSessionName, { remember: !options?.preserveAggregateView });
+        } else if (!options?.preserveAggregateView) {
+          recordExplicitMainSessionChoice(serverId, options.targetSessionName);
+        }
+        if (options?.preserveAggregateView) {
+          explicitSelectionServerRef.current = serverId;
+        }
+      } else if (wasAggregateView) {
+        if (explicitSelectionServerRef.current === serverId) {
+          explicitSelectionServerRef.current = null;
+        }
+        if (initialHashStateRef.current.serverId === serverId) {
+          initialHashStateRef.current = { ...initialHashStateRef.current, sessionName: null };
+        }
+        const navigableNames = navigableMainSessionsRef.current.map((s) => s.name);
+        const restored = restoreLastTabRef.current(serverId, navigableNames);
+        if (!restored && navigableNames.length === 0) {
+          if (activeSessionRef.current !== null) {
+            setActiveSession(null, { remember: false });
+          }
+          writeSafeHashState(serverId, null, null);
+        }
       }
       if (hadPendingSharedNavigation) {
         writeSafeHashState(serverId, options?.targetSessionName ?? activeSessionRef.current ?? null, null);
@@ -14043,8 +14107,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return;
     }
 
-    switchToOwnedServerInApp(serverId, serverName, options);
-  }, [manualDashboard, selectedShareTarget, selectedSharedEntryId, setActiveSession, switchToOwnedServerInApp, writeSafeHashState]);
+    switchToOwnedServerInApp(serverId, serverName, {
+      ...options,
+      skipLeavePersist: Boolean(options?.skipLeavePersist || wasAggregateView),
+    });
+  }, [manualDashboard, recordExplicitMainSessionChoice, selectedShareTarget, selectedSharedEntryId, setActiveSession, setAggregateViewActive, switchToOwnedServerInApp, writeSafeHashState]);
   handleSelectServerRef.current = handleSelectServer;
 
   const handleSelectServerForShare = useCallback((
@@ -15610,6 +15677,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [getDesktopMaximizeBounds, isMobile]);
 
   const handleBackToDashboard = useCallback(() => {
+    const wasAggregateView = aggregateViewActiveRef.current;
     pendingAggregateTargetRef.current = null;
     setAggregateViewActive(false);
     ownedSwitchIntentGenRef.current += 1;
@@ -15652,7 +15720,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           })),
         }
       : null;
-    persistActiveSessionBeforeLeave(prevServer, currentSession, selectedShareTargetNavRef.current);
+    if (!wasAggregateView) {
+      persistActiveSessionBeforeLeave(prevServer, currentSession, selectedShareTargetNavRef.current);
+    }
     resetServerScopedOverlaysAndTargets();
     openSubPersistenceSessionRef.current = null;
     openSubPersistenceServerRef.current = null;
@@ -16935,6 +17005,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       showErrorToast(trans('workspace.session_missing'));
       return;
     }
+    const wasAggregateView = aggregateViewActiveRef.current;
     pendingAggregateTargetRef.current = null;
     setAggregateViewActive(false);
     if (isSharedServer && resolvedSharedEntry) {
@@ -16948,6 +17019,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
       void handleOpenSharedEntryLatestRef.current?.(resolvedSharedEntry, {
         preferredSessionName: tab.sessionName,
+        skipLeavePersist: wasAggregateView,
       });
       return;
     }
@@ -16957,6 +17029,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
     void handleSelectServerNavRef.current(tab.serverId, tab.serverName, {
       targetSessionName: tab.sessionName,
+      skipLeavePersist: wasAggregateView,
     });
   }, [isWorkspaceSharedServer, setAggregateViewActive, showErrorToast, trans]);
 
@@ -17218,6 +17291,41 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     resolvedAggregateTabs,
     setAggregateViewActive,
     selectAggregateTab,
+  ]);
+
+  const prevAggregateViewActiveRef = useRef(aggregateViewActive);
+  useEffect(() => {
+    const wasAggregateView = prevAggregateViewActiveRef.current;
+    prevAggregateViewActiveRef.current = aggregateViewActive;
+    if (!wasAggregateView || aggregateViewActive) return;
+    if (!auth || !selectedServerId || manualDashboard || selectedShareTarget || sharedHashRestorePending) return;
+    if (!sessionsLoaded || activeSession || navigableMainSessions.length === 0) return;
+    if (
+      pendingNavRef.current
+      || pendingDashboardTabCandidateRef.current
+      || ownedSwitchInFlightRef.current !== null
+      || sharedOpenIntentRef.current !== null
+      || externalRouteInFlightKeyRef.current !== null
+    ) {
+      return;
+    }
+    if (explicitSelectionServerRef.current === selectedServerId) {
+      explicitSelectionServerRef.current = null;
+    }
+    if (initialHashStateRef.current.serverId === selectedServerId) {
+      initialHashStateRef.current = { ...initialHashStateRef.current, sessionName: null };
+    }
+    restoreLastTabRef.current(selectedServerId, navigableMainSessions.map((s) => s.name));
+  }, [
+    activeSession,
+    aggregateViewActive,
+    auth,
+    manualDashboard,
+    navigableMainSessions,
+    selectedServerId,
+    selectedShareTarget,
+    sessionsLoaded,
+    sharedHashRestorePending,
   ]);
 
   const serverSwitchFocusGuardRef = useRef<{ token: number; cleanup: () => void } | null>(null);
