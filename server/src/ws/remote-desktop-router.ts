@@ -1,7 +1,12 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type WebSocket from 'ws';
 import type { Database } from '../db/client.js';
-import { machineGroupInvalidationReady, machineGroupInvalidationRevision } from '../services/machine-group-invalidation.js';
+import {
+  hasMachineGroupInvalidationRuntime,
+  machineGroupInvalidationReady,
+  machineGroupInvalidationRevision,
+  readMachineGroupInvalidationRevisionTx,
+} from '../services/machine-group-invalidation.js';
 import {
   canOperateControlledMachine,
   resolveRemoteDesktopHostAccess,
@@ -193,6 +198,7 @@ export interface RemoteDesktopRouteRegistry {
     serverId: string;
     routeId: string;
     routeGeneration?: number;
+    expectedGroupRevision?: number;
     now: number;
   }): Promise<RemoteDesktopRouteRegistryIdentity>;
   close(db: Database, input: RemoteDesktopRouteRegistryIdentity & {
@@ -202,7 +208,14 @@ export interface RemoteDesktopRouteRegistry {
   }): Promise<void>;
 }
 
-const postgresRouteRegistry: RemoteDesktopRouteRegistry = {
+class AccountAdmissionStaleError extends Error {
+  constructor() {
+    super('account_admission_stale');
+    this.name = 'AccountAdmissionStaleError';
+  }
+}
+
+export const postgresRouteRegistry: RemoteDesktopRouteRegistry = {
   reserve: (db, input) => db.transaction(async (tx) => {
     const hostId = await resolveHostIdForServer(tx, input.serverId);
     if (!hostId) throw new Error('remote_desktop_host_unmapped');
@@ -231,22 +244,31 @@ const postgresRouteRegistry: RemoteDesktopRouteRegistry = {
       );
     }
   }),
-  admitAccountRoute: (db, input) => db.transaction(async (tx) => {
-    const hostId = await resolveHostIdForServer(tx, input.serverId);
-    if (!hostId) throw new Error('remote_desktop_host_unmapped');
-    const routeGeneration = await admitAccountRouteTx(tx, {
-      hostId,
-      routeId: input.routeId,
-      routeGeneration: input.routeGeneration,
-      executionServerId: input.serverId,
-      now: input.now,
+  admitAccountRoute: (db, input) => {
+    const checkRevision = hasMachineGroupInvalidationRuntime(db) ? input.expectedGroupRevision : undefined;
+    return db.transaction(async (tx) => {
+      if (checkRevision !== undefined) {
+        const currentRevision = await readMachineGroupInvalidationRevisionTx(tx);
+        if (currentRevision !== checkRevision) {
+          throw new AccountAdmissionStaleError();
+        }
+      }
+      const hostId = await resolveHostIdForServer(tx, input.serverId);
+      if (!hostId) throw new Error('remote_desktop_host_unmapped');
+      const routeGeneration = await admitAccountRouteTx(tx, {
+        hostId,
+        routeId: input.routeId,
+        routeGeneration: input.routeGeneration,
+        executionServerId: input.serverId,
+        now: input.now,
+      });
+      return {
+        hostId,
+        routeGeneration,
+        authority: { actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ACCOUNT },
+      };
     });
-    return {
-      hostId,
-      routeGeneration,
-      authority: { actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ACCOUNT },
-    };
-  }),
+  },
   close: (db, input) => db.transaction(async (tx) => {
     await closeRouteTx(tx, input);
     if (input.guestSessionId) {
@@ -1806,6 +1828,299 @@ export class RemoteDesktopRouter {
       return;
     }
 
+    const rejectAdmissionError = (error: unknown) => {
+      this.reject(
+        socket,
+        start.requestId,
+        error instanceof PrivacyBarrierError && error.refusal === PRIVACY_REFUSAL.ROUTE_LIMIT
+          ? REMOTE_DESKTOP_ERROR.SESSION_LIMIT
+          : error instanceof PrivacyBarrierError
+            ? REMOTE_DESKTOP_ERROR.CAPABILITY_UNAVAILABLE
+            : REMOTE_DESKTOP_ERROR.INTERNAL_ERROR,
+        true,
+      );
+    };
+
+    const buildAccountRoute = (input: {
+      currentAccess: ControlledMachineAccessRow;
+      registryIdentity: RemoteDesktopRouteRegistryIdentity;
+      routeSessionId: string;
+      routeCapability: string;
+      routeGenerationNum: number;
+      createdAt: number;
+      routeExpiresAt: number;
+      routeLeaseExpiresAt: number;
+    }): RemoteDesktopRoute => {
+      const accessModeCeiling = this.accessModeCeiling(input.currentAccess);
+      const initialMode = accessModeCeiling === REMOTE_DESKTOP_ACCESS_MODE.VIEW
+        ? REMOTE_DESKTOP_ACCESS_MODE.VIEW
+        : this.admittedMode();
+      return this.createRoute({
+        requestId: start.requestId,
+        sessionId: input.routeSessionId,
+        socket,
+        userId,
+        accessRole: input.currentAccess.access_role,
+        principalId: `account:${userId}`,
+        actor: {
+          source: REMOTE_DESKTOP_ACTOR_SOURCE.ACCOUNT,
+          auditId: userId,
+          userId,
+          hostId: input.registryIdentity.hostId,
+          endpointGeneration: input.routeGenerationNum,
+          modeCeiling: accessModeCeiling,
+          authorityGeneration: 0,
+          expiryRevision: 0,
+          expiresAt: 0,
+        },
+        daemonGeneration: input.routeGenerationNum,
+        capability: input.routeCapability,
+        createdAt: input.createdAt,
+        expiresAt: input.routeExpiresAt,
+        leaseExpiresAt: input.routeLeaseExpiresAt,
+        // An admitted Owner/Participant session defaults to its own Control
+        // authority. The worker still gates injection until all three WebRTC
+        // DataChannels are open, and another peer's mode remains independent.
+        // A v3 node lists its adapters; one without input -- a Mac whose
+        // Accessibility is not granted -- refuses a Control PREPARE outright, so
+        // admitting it as Control failed every attempt with worker_failed and
+        // the browser retried forever. It is admitted to View instead.
+        mode: initialMode,
+        // A read-only route has no input authority yet.  Windows PREPARE
+        // validates this initial fence as view+0; control routes start at the
+        // first control epoch.  Sending view+1 makes the worker reject an
+        // otherwise authorized shared viewer as protocol_error.
+        inputEpoch: initialMode === REMOTE_DESKTOP_ACCESS_MODE.VIEW ? 0 : 1,
+        reconnectAttempt: start.reconnectAttempt ?? 0,
+        registryIdentity: input.registryIdentity,
+      });
+    };
+
+    if (this.routeRegistry.admitAccountRoute) {
+      let admitted: {
+        sessionId: string;
+        capability: string;
+        generation: number;
+        expiresAt: number;
+        leaseExpiresAt: number;
+        iceAuthority: TurnIceServerAuthority;
+        registryIdentity: RemoteDesktopRouteRegistryIdentity;
+        route: RemoteDesktopRoute;
+      } | null = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const generation = this.hooks.daemonGeneration();
+        const queryStartedAt = this.now();
+        let snapshot: Awaited<ReturnType<RemoteDesktopRouter['resolveStableAccountAccess']>>;
+        try {
+          snapshot = await this.resolveStableAccountAccess(db, userId, queryStartedAt);
+        } catch {
+          this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.INTERNAL_ERROR, true);
+          return;
+        }
+        const authorizedAt = this.now();
+        const accessError = await this.admissionError(snapshot.access, authorizedAt);
+        if (accessError) {
+          this.reject(socket, start.requestId, accessError.error, accessError.retryable);
+          return;
+        }
+        // Re-check epoch immediately after async presence resolution before hitting PG.
+        if (snapshot.epoch !== this.authorizationEpoch) {
+          continue;
+        }
+        if (generation !== this.hooks.daemonGeneration()
+          || !this.hooks.daemonAvailable()
+          || !this.hooks.daemonSupportsRemoteDesktop()) {
+          this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.DAEMON_OFFLINE, true);
+          return;
+        }
+        if (this.machineRouteLimitReached(this.routesBySession.size)) {
+          await this.evictDetachedRoutesForLimits(socket, userId);
+          if (snapshot.epoch !== this.authorizationEpoch) {
+            continue;
+          }
+        }
+        const postAccessCounts = this.countActiveRoutes(socket, userId);
+        if (this.machineRouteLimitReached(postAccessCounts.total)
+          || postAccessCounts.socketCount >= REMOTE_DESKTOP_LIMITS.MAX_PER_BROWSER
+          || postAccessCounts.userCount >= REMOTE_DESKTOP_LIMITS.MAX_PER_USER) {
+          this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.SESSION_LIMIT, true);
+          return;
+        }
+        let iceAuthority: TurnIceServerAuthority;
+        try {
+          iceAuthority = this.hooks.iceServers(userId);
+        } catch {
+          this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.INTERNAL_ERROR, true);
+          return;
+        }
+        const hardIceExpiry = iceAuthority.credentialExpiresAt === undefined
+          ? Number.MAX_SAFE_INTEGER
+          : iceAuthority.credentialExpiresAt - TURN_SERVICE_DEFAULTS.CREDENTIAL_EXPIRY_SAFETY_MS;
+        const expiresAt = Math.min(
+          authorizedAt + REMOTE_DESKTOP_LIMITS.ABSOLUTE_LIFETIME_MS,
+          hardIceExpiry,
+        );
+        if (expiresAt <= authorizedAt) {
+          this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.AUTHORITY_EXPIRED, true);
+          return;
+        }
+        const leaseExpiresAt = Math.min(
+          authorizedAt + REMOTE_DESKTOP_LIMITS.LEASE_DURATION_MS,
+          expiresAt,
+        );
+        let customRouteGeneration: number | undefined;
+        if (this.hooks.allocateRouteGeneration) {
+          const allocated = await this.allocateRouteGeneration(db).catch(() => null);
+          if (allocated === null) {
+            this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.INTERNAL_ERROR, true);
+            return;
+          }
+          if (snapshot.epoch !== this.authorizationEpoch) {
+            continue;
+          }
+          customRouteGeneration = allocated;
+        }
+        const attemptSessionId = mintOpaque();
+        const attemptCapability = this.deriveCapability(start.requestId, attemptSessionId);
+        let registryIdentity: RemoteDesktopRouteRegistryIdentity;
+        try {
+          registryIdentity = await this.routeRegistry.admitAccountRoute(db, {
+            serverId: this.hooks.serverId(),
+            routeId: attemptSessionId,
+            ...(customRouteGeneration !== undefined ? { routeGeneration: customRouteGeneration } : {}),
+            ...(snapshot.revision >= 0 ? { expectedGroupRevision: snapshot.revision } : {}),
+            now: authorizedAt,
+          });
+        } catch (error) {
+          if (error instanceof AccountAdmissionStaleError) {
+            continue;
+          }
+          rejectAdmissionError(error);
+          return;
+        }
+
+        // ZERO awaits after admitAccountRoute commits unless closing a stale/invalidated route:
+        // synchronously fence against concurrent revoke/downgrade, daemon disconnect, expiry,
+        // duplicate requestId, or limit exhaustion before registering and sending PREPARE.
+        if (snapshot.epoch !== this.authorizationEpoch) {
+          await this.routeRegistry.close(db, {
+            ...registryIdentity,
+            routeId: attemptSessionId,
+            now: this.now(),
+          }).catch(() => {});
+          continue;
+        }
+        const releaseNow = this.now();
+        if (generation !== this.hooks.daemonGeneration()
+          || !this.hooks.daemonAvailable()
+          || !this.hooks.daemonSupportsRemoteDesktop()) {
+          await this.routeRegistry.close(db, {
+            ...registryIdentity,
+            routeId: attemptSessionId,
+            now: releaseNow,
+          }).catch(() => {});
+          this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.DAEMON_OFFLINE, true);
+          return;
+        }
+        if (expiresAt <= releaseNow || leaseExpiresAt <= releaseNow) {
+          await this.routeRegistry.close(db, {
+            ...registryIdentity,
+            routeId: attemptSessionId,
+            now: releaseNow,
+          }).catch(() => {});
+          this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.AUTHORITY_EXPIRED, true);
+          return;
+        }
+        if (this.sessionByRequest.has(start.requestId)) {
+          await this.routeRegistry.close(db, {
+            ...registryIdentity,
+            routeId: attemptSessionId,
+            now: releaseNow,
+          }).catch(() => {});
+          this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.INVALID_REQUEST, false);
+          return;
+        }
+        const finalCounts = this.countActiveRoutes(socket, userId);
+        if (this.machineRouteLimitReached(finalCounts.total)
+          || finalCounts.socketCount >= REMOTE_DESKTOP_LIMITS.MAX_PER_BROWSER
+          || finalCounts.userCount >= REMOTE_DESKTOP_LIMITS.MAX_PER_USER) {
+          await this.routeRegistry.close(db, {
+            ...registryIdentity,
+            routeId: attemptSessionId,
+            now: releaseNow,
+          }).catch(() => {});
+          this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.SESSION_LIMIT, true);
+          return;
+        }
+
+        const route = buildAccountRoute({
+          currentAccess: snapshot.access!,
+          registryIdentity,
+          routeSessionId: attemptSessionId,
+          routeCapability: attemptCapability,
+          routeGenerationNum: generation,
+          createdAt: authorizedAt,
+          routeExpiresAt: expiresAt,
+          routeLeaseExpiresAt: leaseExpiresAt,
+        });
+        this.routesBySession.set(attemptSessionId, route);
+        this.sessionByRequest.set(start.requestId, attemptSessionId);
+        admitted = {
+          sessionId: attemptSessionId,
+          capability: attemptCapability,
+          generation,
+          expiresAt,
+          leaseExpiresAt,
+          iceAuthority,
+          registryIdentity,
+          route,
+        };
+        break;
+      }
+      if (!admitted) {
+        this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.ACCESS_DENIED, true);
+        return;
+      }
+      const authority = {
+        requestId: start.requestId,
+        sessionId: admitted.sessionId,
+        capability: admitted.capability,
+        expiresAt: admitted.expiresAt,
+        leaseExpiresAt: admitted.leaseExpiresAt,
+        daemonGeneration: admitted.generation,
+        mode: admitted.route.mode,
+        inputEpoch: admitted.route.inputEpoch,
+        iceServers: admitted.iceAuthority.iceServers,
+      };
+      if (!this.hooks.sendDaemon({
+        type: REMOTE_DESKTOP_MSG.PREPARE,
+        ...authority,
+        routeGeneration: admitted.registryIdentity.routeGeneration,
+        ...(admitted.route.reconnectAttempt > 0 ? { reconnectAttempt: admitted.route.reconnectAttempt } : {}),
+        ...this.relayCapForPrepare(admitted.iceAuthority),
+      }, admitted.generation)) {
+        this.failRoute(admitted.route, REMOTE_DESKTOP_TERMINAL_REASON.DAEMON_REPLACED, false);
+        return;
+      }
+      this.hooks.sendBrowser(socket, {
+        type: REMOTE_DESKTOP_MSG.AUTHORIZED,
+        ...authority,
+        serverTime: this.now(),
+        ...this.relayCapForBrowser(admitted.iceAuthority),
+      });
+      this.counters.admitted++;
+      this.audit(REMOTE_DESKTOP_AUDIT_EVENT.ADMITTED, admitted.route, {
+        reconnectAttempt: admitted.route.reconnectAttempt,
+      });
+      if (admitted.route.reconnectAttempt > 0) {
+        this.audit(REMOTE_DESKTOP_AUDIT_EVENT.RECONNECTING, admitted.route, {
+          reconnectAttempt: admitted.route.reconnectAttempt,
+        });
+      }
+      this.publishCollaborationCounts();
+      return;
+    }
+
     const generation = this.hooks.daemonGeneration();
     const queryStartedAt = this.now();
     let access: ControlledMachineAccessRow | null;
@@ -1867,178 +2182,86 @@ export class RemoteDesktopRouter {
       authorizedAt + REMOTE_DESKTOP_LIMITS.LEASE_DURATION_MS,
       expiresAt,
     );
-    const buildAccountRoute = (
-      currentAccess: ControlledMachineAccessRow,
-      registryIdentity: RemoteDesktopRouteRegistryIdentity,
-    ): RemoteDesktopRoute => {
-      const accessModeCeiling = this.accessModeCeiling(currentAccess);
-      const initialMode = accessModeCeiling === REMOTE_DESKTOP_ACCESS_MODE.VIEW
-        ? REMOTE_DESKTOP_ACCESS_MODE.VIEW
-        : this.admittedMode();
-      return this.createRoute({
-        requestId: start.requestId,
-        sessionId,
-        socket,
-        userId,
-        accessRole: currentAccess.access_role,
-        principalId: `account:${userId}`,
-        actor: {
-          source: REMOTE_DESKTOP_ACTOR_SOURCE.ACCOUNT,
-          auditId: userId,
-          userId,
-          hostId: registryIdentity.hostId,
-          endpointGeneration: generation,
-          modeCeiling: accessModeCeiling,
-          authorityGeneration: 0,
-          expiryRevision: 0,
-          expiresAt: 0,
-        },
-        daemonGeneration: generation,
-        capability,
-        createdAt: authorizedAt,
-        expiresAt,
-        leaseExpiresAt,
-        // An admitted Owner/Participant session defaults to its own Control
-        // authority. The worker still gates injection until all three WebRTC
-        // DataChannels are open, and another peer's mode remains independent.
-        // A v3 node lists its adapters; one without input -- a Mac whose
-        // Accessibility is not granted -- refuses a Control PREPARE outright, so
-        // admitting it as Control failed every attempt with worker_failed and
-        // the browser retried forever. It is admitted to View instead.
-        mode: initialMode,
-        // A read-only route has no input authority yet.  Windows PREPARE
-        // validates this initial fence as view+0; control routes start at the
-        // first control epoch.  Sending view+1 makes the worker reject an
-        // otherwise authorized shared viewer as protocol_error.
-        inputEpoch: initialMode === REMOTE_DESKTOP_ACCESS_MODE.VIEW ? 0 : 1,
-        reconnectAttempt: start.reconnectAttempt ?? 0,
-        registryIdentity,
-      });
-    };
-    const rejectAdmissionError = (error: unknown) => {
-      this.reject(
-        socket,
-        start.requestId,
-        error instanceof PrivacyBarrierError && error.refusal === PRIVACY_REFUSAL.ROUTE_LIMIT
-          ? REMOTE_DESKTOP_ERROR.SESSION_LIMIT
-          : error instanceof PrivacyBarrierError
-            ? REMOTE_DESKTOP_ERROR.CAPABILITY_UNAVAILABLE
-            : REMOTE_DESKTOP_ERROR.INTERNAL_ERROR,
-        true,
-      );
-    };
-
+    const routeGeneration = await this.allocateRouteGeneration(db).catch(() => null);
+    if (routeGeneration === null) {
+      this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.INTERNAL_ERROR, true);
+      return;
+    }
     let registryIdentity: RemoteDesktopRouteRegistryIdentity;
-    let route: RemoteDesktopRoute;
-    if (this.routeRegistry.admitAccountRoute) {
-      let customRouteGeneration: number | undefined;
-      if (this.hooks.allocateRouteGeneration) {
-        const allocated = await this.allocateRouteGeneration(db).catch(() => null);
-        if (allocated === null) {
-          this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.INTERNAL_ERROR, true);
-          return;
-        }
-        customRouteGeneration = allocated;
-      }
-      try {
-        registryIdentity = await this.routeRegistry.admitAccountRoute(db, {
-          serverId: this.hooks.serverId(),
-          routeId: sessionId,
-          ...(customRouteGeneration !== undefined ? { routeGeneration: customRouteGeneration } : {}),
-          now: authorizedAt,
-        });
-      } catch (error) {
-        rejectAdmissionError(error);
-        return;
-      }
-      // Single post-admission revision/epoch check: catches any concurrent revoke
-      // or downgrade while admitAccountRoute awaited PG before issuing PREPARE.
-      try { snapshot = await this.refreshAccountAccess(db, userId, snapshot); }
-      catch { snapshot = { ...snapshot, access: null }; }
-      const changedAccessError = await this.admissionError(snapshot.access, this.now());
-      if (changedAccessError) {
-        await this.routeRegistry.close(db, { ...registryIdentity, routeId: sessionId, now: this.now() }).catch(() => {});
-        this.reject(socket, start.requestId, changedAccessError.error, changedAccessError.retryable);
-        return;
-      }
-      if (generation !== this.hooks.daemonGeneration()
-        || !this.hooks.daemonAvailable()
-        || !this.hooks.daemonSupportsRemoteDesktop()) {
-        await this.routeRegistry.close(db, { ...registryIdentity, routeId: sessionId, now: this.now() }).catch(() => {});
-        this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.DAEMON_OFFLINE, true);
-        return;
-      }
-      const finalCounts = this.countActiveRoutes(socket, userId);
-      if (this.machineRouteLimitReached(finalCounts.total)
-        || finalCounts.socketCount >= REMOTE_DESKTOP_LIMITS.MAX_PER_BROWSER
-        || finalCounts.userCount >= REMOTE_DESKTOP_LIMITS.MAX_PER_USER) {
-        await this.routeRegistry.close(db, { ...registryIdentity, routeId: sessionId, now: this.now() }).catch(() => {});
-        this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.SESSION_LIMIT, true);
-        return;
-      }
-      route = buildAccountRoute(snapshot.access!, registryIdentity);
-      this.routesBySession.set(sessionId, route);
-      this.sessionByRequest.set(start.requestId, sessionId);
-    } else {
-      const routeGeneration = await this.allocateRouteGeneration(db).catch(() => null);
-      if (routeGeneration === null) {
-        this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.INTERNAL_ERROR, true);
-        return;
-      }
-      try {
-        registryIdentity = await this.routeRegistry.reserve(db, {
-          serverId: this.hooks.serverId(),
-          routeId: sessionId,
-          routeGeneration,
-          now: authorizedAt,
-        });
-      } catch (error) {
-        rejectAdmissionError(error);
-        return;
-      }
-      // Allocation/reservation awaits may straddle a revoke. No PREPARE may borrow the earlier authorization.
-      try { snapshot = await this.refreshAccountAccess(db, userId, snapshot); }
-      catch { snapshot = { ...snapshot, access: null }; }
-      access = snapshot.access;
-      const changedAccessError = await this.admissionError(access, this.now());
-      if (changedAccessError) {
-        await this.routeRegistry.close(db, { ...registryIdentity, routeId: sessionId, now: this.now() }).catch(() => {});
-        this.reject(socket, start.requestId, changedAccessError.error, changedAccessError.retryable);
-        return;
-      }
-      route = buildAccountRoute(access!, registryIdentity);
-      this.routesBySession.set(sessionId, route);
-      this.sessionByRequest.set(start.requestId, sessionId);
+    try {
+      registryIdentity = await this.routeRegistry.reserve(db, {
+        serverId: this.hooks.serverId(),
+        routeId: sessionId,
+        routeGeneration,
+        now: authorizedAt,
+      });
+    } catch (error) {
+      rejectAdmissionError(error);
+      return;
+    }
+    // Allocation/reservation awaits may straddle a revoke. No PREPARE may borrow the earlier authorization.
+    try { snapshot = await this.refreshAccountAccess(db, userId, snapshot); }
+    catch { snapshot = { ...snapshot, access: null }; }
+    access = snapshot.access;
+    const changedAccessError = await this.admissionError(access, this.now());
+    if (changedAccessError) {
+      await this.routeRegistry.close(db, { ...registryIdentity, routeId: sessionId, now: this.now() }).catch(() => {});
+      this.reject(socket, start.requestId, changedAccessError.error, changedAccessError.retryable);
+      return;
+    }
+    const route = buildAccountRoute({
+      currentAccess: access!,
+      registryIdentity,
+      routeSessionId: sessionId,
+      routeCapability: capability,
+      routeGenerationNum: generation,
+      createdAt: authorizedAt,
+      routeExpiresAt: expiresAt,
+      routeLeaseExpiresAt: leaseExpiresAt,
+    });
+    this.routesBySession.set(sessionId, route);
+    this.sessionByRequest.set(start.requestId, sessionId);
 
-      // Promote the durable route before PREPARE. Marking it active slightly
-      // early is conservative: a concurrent privacy epoch must shield or refuse
-      // it. Sending PREPARE while it was still cancellable could start capture
-      // after the shell had already concluded that no active route existed.
-      try {
-        await this.routeRegistry.activate(db, {
-          ...registryIdentity,
-          routeId: sessionId,
-          now: this.now(),
-        });
-      } catch {
-        this.deleteRoute(route);
-        this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.CAPABILITY_UNAVAILABLE, true);
-        return;
-      }
+    // Promote the durable route before PREPARE. Marking it active slightly
+    // early is conservative: a concurrent privacy epoch must shield or refuse
+    // it. Sending PREPARE while it was still cancellable could start capture
+    // after the shell had already concluded that no active route existed.
+    try {
+      await this.routeRegistry.activate(db, {
+        ...registryIdentity,
+        routeId: sessionId,
+        now: this.now(),
+      });
+    } catch {
+      this.deleteRoute(route);
+      this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.CAPABILITY_UNAVAILABLE, true);
+      return;
+    }
 
-      // Revalidation may have removed this pending route while activate awaited PG. Never resurrect it.
-      if (this.routesBySession.get(sessionId) !== route) return;
-      try { snapshot = await this.refreshAccountAccess(db, userId, snapshot); }
-      catch { snapshot = { ...snapshot, access: null }; }
-      if (this.routesBySession.get(sessionId) !== route) return;
-      const terminalReason = await this.revalidationFailure(snapshot.access);
-      if (terminalReason) { this.failRoute(route, terminalReason, true); return; }
-      const latestCeiling = this.accessModeCeiling(snapshot.access!);
-      route.actor = { ...route.actor, modeCeiling: latestCeiling };
-      if (latestCeiling === REMOTE_DESKTOP_ACCESS_MODE.VIEW) {
-        route.mode = REMOTE_DESKTOP_ACCESS_MODE.VIEW;
-        route.inputEpoch = 0;
-      }
+    // Revalidation may have removed this pending route while activate awaited PG. Never resurrect it.
+    if (this.routesBySession.get(sessionId) !== route) return;
+    try { snapshot = await this.refreshAccountAccess(db, userId, snapshot); }
+    catch { snapshot = { ...snapshot, access: null }; }
+    if (this.routesBySession.get(sessionId) !== route) return;
+    const terminalReason = await this.revalidationFailure(snapshot.access);
+    if (terminalReason) { this.failRoute(route, terminalReason, true); return; }
+    // Re-check route ownership after async presence (revalidationFailure) await.
+    if (this.routesBySession.get(sessionId) !== route) return;
+    if (generation !== this.hooks.daemonGeneration()
+      || !this.hooks.daemonAvailable()
+      || !this.hooks.daemonSupportsRemoteDesktop()) {
+      this.failRoute(route, REMOTE_DESKTOP_TERMINAL_REASON.DAEMON_REPLACED, false);
+      return;
+    }
+    if (route.expiresAt <= this.now()) {
+      this.failRoute(route, REMOTE_DESKTOP_TERMINAL_REASON.AUTHORITY_EXPIRED, true);
+      return;
+    }
+    const latestCeiling = this.accessModeCeiling(snapshot.access!);
+    route.actor = { ...route.actor, modeCeiling: latestCeiling };
+    if (latestCeiling === REMOTE_DESKTOP_ACCESS_MODE.VIEW) {
+      route.mode = REMOTE_DESKTOP_ACCESS_MODE.VIEW;
+      route.inputEpoch = 0;
     }
 
     const authority = {
@@ -2227,6 +2450,17 @@ export class RemoteDesktopRouter {
     } catch {
       this.deleteRoute(route);
       this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.CAPABILITY_UNAVAILABLE, true);
+      return;
+    }
+    if (this.routesBySession.get(route.sessionId) !== route) return;
+    if (generation !== this.hooks.daemonGeneration()
+      || !this.hooks.daemonAvailable()
+      || !this.hooks.daemonSupportsRemoteDesktop()) {
+      this.failRoute(route, REMOTE_DESKTOP_TERMINAL_REASON.DAEMON_REPLACED, false);
+      return;
+    }
+    if (route.expiresAt <= this.now()) {
+      this.failRoute(route, REMOTE_DESKTOP_TERMINAL_REASON.AUTHORITY_EXPIRED, true);
       return;
     }
     const authority = {

@@ -1325,6 +1325,26 @@ export class RemoteDesktopClient {
     });
   }
 
+  noteFirstFramePresented(
+    frameWidth?: number,
+    frameHeight?: number,
+    streamGeneration?: number,
+  ): boolean {
+    if (this.stopped || !this.requestId) return false;
+    if (streamGeneration !== undefined && streamGeneration !== this.streamGeneration) return false;
+    if (frameWidth !== undefined && (!Number.isFinite(frameWidth) || frameWidth <= 0)) return false;
+    if (frameHeight !== undefined && (!Number.isFinite(frameHeight) || frameHeight <= 0)) return false;
+    if (this.connectTimings.firstFrameMs !== undefined) return false;
+    this.recordConnectStage('firstFrameMs', true);
+    this.recordBrowserDiagnostic({
+      type: REMOTE_DESKTOP_BROWSER_DIAGNOSTIC_EVENT.VIDEO_FRAME,
+      ...(frameWidth !== undefined && frameHeight !== undefined
+        ? { videoWidth: frameWidth, videoHeight: frameHeight }
+        : {}),
+    });
+    return true;
+  }
+
   /**
    * Called only from HTMLVideoElement.requestVideoFrameCallback. Receiving
    * topology metadata is not enough: the worker accepts input only after the
@@ -1352,14 +1372,7 @@ export class RemoteDesktopClient {
       this.presentedLayoutRevision = pending.layoutRevision;
       this.presentedDisplayId = pending.displayId;
       this.pendingPresentedFrame = null;
-      if (this.connectTimings.firstFrameMs === undefined) {
-        this.recordConnectStage('firstFrameMs', true);
-        this.recordBrowserDiagnostic({
-          type: REMOTE_DESKTOP_BROWSER_DIAGNOSTIC_EVENT.VIDEO_FRAME,
-          videoWidth: frameWidth,
-          videoHeight: frameHeight,
-        });
-      }
+      this.noteFirstFramePresented(frameWidth, frameHeight);
     }
     return sent;
   }

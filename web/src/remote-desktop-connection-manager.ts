@@ -51,6 +51,11 @@ interface RemoteDesktopConnectionClient {
   setClipboardSync?(enabled: boolean): boolean;
   setAudioEnabled?(enabled: boolean): boolean;
   requestRemoteClipboard(): Promise<string | null>;
+  noteFirstFramePresented?(
+    frameWidth?: number,
+    frameHeight?: number,
+    streamGeneration?: number,
+  ): boolean;
   acknowledgePresentedFrame(frameWidth: number, frameHeight: number): boolean;
   pointerMove(x: number, y: number): void;
   pointerButton(
@@ -446,6 +451,9 @@ export class RemoteDesktopConnectionManager {
       requestRemoteClipboard: () => canControl()
         ? entry.client.requestRemoteClipboard()
         : Promise.resolve(null),
+      noteFirstFramePresented: (frameWidth, frameHeight, streamGeneration) => (
+        entry.client.noteFirstFramePresented?.(frameWidth, frameHeight, streamGeneration) ?? false
+      ),
       acknowledgePresentedFrame: (frameWidth, frameHeight) => (
         entry.client.acknowledgePresentedFrame?.(frameWidth, frameHeight) ?? false
       ),

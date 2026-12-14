@@ -17,7 +17,18 @@ import {
   REMOTE_DESKTOP_PRIVACY_MSG,
   REMOTE_DESKTOP_PRIVACY_PHASE,
 } from '../../shared/remote-desktop-access.js';
-import { REMOTE_DESKTOP_LIMITS } from '../../shared/remote-desktop.js';
+import {
+  REMOTE_DESKTOP_ACCESS_MODE,
+  REMOTE_DESKTOP_CAPABILITY,
+  REMOTE_DESKTOP_ERROR,
+  REMOTE_DESKTOP_LIMITS,
+  REMOTE_DESKTOP_MSG,
+  REMOTE_DESKTOP_PROTOCOL_VERSION,
+} from '../../shared/remote-desktop.js';
+import { NODE_ROLE } from '../../shared/remote-exec.js';
+import type WebSocket from 'ws';
+import type { ControlledMachineAccessRow } from '../src/share/machine-access.js';
+import { RemoteDesktopRouter, postgresRouteRegistry, type RemoteDesktopRouteRegistry } from '../src/ws/remote-desktop-router.js';
 import {
   PRIVACY_REFUSAL,
   PrivacyBarrierError,
@@ -1255,7 +1266,7 @@ describe('admitAccountRouteTx single-step admission', () => {
       const routeGeneration = await db.transaction((tx) => admitAccountRouteTx(tx, {
         hostId,
         routeId,
-        executionServerId: `srv-${index}`,
+        executionServerId: POD,
         now: NOW,
       }));
       expect(routeGeneration).toBeGreaterThan(0);
@@ -1288,5 +1299,266 @@ describe('admitAccountRouteTx single-step admission', () => {
       })),
       PRIVACY_REFUSAL.ADMISSION_CLOSED,
     );
+  });
+
+  async function seedHostEndpoint(): Promise<{ hostId: string; serverId: string; userId: string }> {
+    const userId = `u_${randomUUID()}`;
+    const serverId = `srv_${randomUUID()}`;
+    const hostId = randomUUID();
+    await createUser(db, userId);
+    await db.execute(
+      `INSERT INTO servers (id, user_id, name, token_hash, status, created_at)
+       VALUES ($1, $2, 'rd fast endpoint', 'test-token-hash', 'online', $3)`,
+      [serverId, userId, NOW],
+    );
+    await db.execute(
+      `INSERT INTO remote_desktop_hosts (id, owner_user_id, merge_state, created_at, updated_at)
+       VALUES ($1, $2, 'resolved', $3, $3)`,
+      [hostId, userId, NOW],
+    );
+    await db.execute(
+      `INSERT INTO remote_desktop_host_endpoints (server_id, host_id, owner_user_id, endpoint_role, linked_at)
+       VALUES ($1, $2, $3, 'controlled', $4)`,
+      [serverId, hostId, userId, NOW],
+    );
+    return { hostId, serverId, userId };
+  }
+
+  function makeAccessRow(serverId: string, userId: string, hostId: string): ControlledMachineAccessRow {
+    return {
+      id: serverId,
+      node_id: null,
+      user_id: userId,
+      ref_name: 'winbox',
+      display_name: 'Windows box',
+      status: 'online',
+      last_heartbeat_at: Date.now(),
+      created_at: NOW,
+      last_online_at: NOW,
+      last_offline_at: null,
+      exec_enabled: true,
+      os: 'win',
+      arch: null,
+      abi_profile: null,
+      daemon_version: null,
+      auto_unlock_configured: false,
+      revoked_at: null,
+      access_role: 'owner',
+      access_expires_at: null,
+      access_source: 'owner',
+      exec_granted: false,
+      controlled_capabilities: [REMOTE_DESKTOP_CAPABILITY],
+      controlled_upgrade_status: null,
+      controlled_upgrade_target_version: null,
+      controlled_upgrade_reason: null,
+      controlled_worker_refresh_attempt_id: null,
+      controlled_worker_refresh_phase: null,
+      controlled_worker_refresh_installed_version: null,
+      controlled_worker_refresh_target_version: null,
+      controlled_worker_refresh_artifact_sha256: null,
+      controlled_worker_refresh_reason: null,
+      controlled_worker_refresh_recorded_at: null,
+      node_role: NODE_ROLE.CONTROLLED,
+      host_server_id: null,
+      remote_desktop_host_id: hostId,
+      team_ids: null,
+      team_names: null,
+    };
+  }
+
+  it('refuses START cleanly on real PG when signed privacy barrier closes during resolveAccess before admitAccountRouteTx', async () => {
+    const { hostId, serverId, userId } = await seedHostEndpoint();
+    const daemonMessages: Array<Record<string, unknown>> = [];
+    const browserMessages: Array<Record<string, unknown>> = [];
+    let barrierStarted = false;
+
+    const router = new RemoteDesktopRouter({
+      serverId: () => serverId,
+      database: () => db,
+      daemonAvailable: () => true,
+      daemonSupportsRemoteDesktop: () => true,
+      daemonRemoteDesktopCapabilities: () => [],
+      featureEnabled: () => true,
+      daemonGeneration: () => DAEMON_GEN,
+      iceServers: () => ({ iceServers: ['stun:stun.example.test:3478'] }),
+      sendDaemon: (message) => {
+        daemonMessages.push(message);
+        return true;
+      },
+      sendBrowser: (_socket, message) => {
+        browserMessages.push(message);
+      },
+      resolveAccess: async () => {
+        if (!barrierStarted) {
+          barrierStarted = true;
+          await begin(hostId, REMOTE_DESKTOP_PRESENTATION_SOURCE.SIGNED_SHELL);
+        }
+        return makeAccessRow(serverId, userId, hostId);
+      },
+      routeRegistry: postgresRouteRegistry,
+      audit: () => {},
+    });
+
+    await router.handleBrowser({} as WebSocket, userId, {
+      type: REMOTE_DESKTOP_MSG.START,
+      protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+      requestId: `req_barrier_pg_${randomUUID().slice(0, 8)}`,
+    });
+
+    expect(daemonMessages).toHaveLength(0);
+    expect(browserMessages.at(-1)).toMatchObject({
+      type: REMOTE_DESKTOP_MSG.ERROR,
+      error: REMOTE_DESKTOP_ERROR.CAPABILITY_UNAVAILABLE,
+    });
+    const routes = await db.transaction((tx) => getHostRoutesTx(tx, hostId));
+    expect(routes.filter((r) => r.state !== 'closed')).toHaveLength(0);
+  });
+
+  it('cleans up PG row and never deadlocks barrier when revoked concurrently during fast admitAccountRoute', async () => {
+    const { hostId, serverId, userId } = await seedHostEndpoint();
+    let access: ControlledMachineAccessRow | null = makeAccessRow(serverId, userId, hostId);
+    const daemonMessages: Array<Record<string, unknown>> = [];
+    const browserMessages: Array<Record<string, unknown>> = [];
+
+    let router!: RemoteDesktopRouter;
+    router = new RemoteDesktopRouter({
+      serverId: () => serverId,
+      database: () => db,
+      daemonAvailable: () => true,
+      daemonSupportsRemoteDesktop: () => true,
+      daemonRemoteDesktopCapabilities: () => [],
+      featureEnabled: () => true,
+      daemonGeneration: () => DAEMON_GEN,
+      iceServers: () => ({ iceServers: ['stun:stun.example.test:3478'] }),
+      sendDaemon: (message) => {
+        daemonMessages.push(message);
+        return true;
+      },
+      sendBrowser: (_socket, message) => {
+        browserMessages.push(message);
+      },
+      resolveAccess: async () => access,
+      routeRegistry: {
+        ...postgresRouteRegistry,
+        admitAccountRoute: async (d, input) => {
+          const identity = await postgresRouteRegistry.admitAccountRoute!(d, input);
+          access = null;
+          void router.revalidateUser(userId);
+          return identity;
+        },
+      },
+      audit: () => {},
+    });
+
+    await router.handleBrowser({} as WebSocket, userId, {
+      type: REMOTE_DESKTOP_MSG.START,
+      protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+      requestId: `req_revoke_pg_${randomUUID().slice(0, 8)}`,
+    });
+
+    expect(daemonMessages).toHaveLength(0);
+    expect(browserMessages.at(-1)).toMatchObject({
+      type: REMOTE_DESKTOP_MSG.ERROR,
+      error: REMOTE_DESKTOP_ERROR.ACCESS_DENIED,
+    });
+    const routes = await db.transaction((tx) => getHostRoutesTx(tx, hostId));
+    expect(routes).toHaveLength(1);
+    expect(routes[0]!.state).toBe('closed');
+
+    // Privacy barrier succeeds vacuously (no leaked active row).
+    const begun = await begin(hostId, REMOTE_DESKTOP_PRESENTATION_SOURCE.SIGNED_SHELL);
+    expect(begun.phase).toBe(REMOTE_DESKTOP_PRIVACY_PHASE.ACTIVE);
+    expect(begun.shieldedActive).toEqual([]);
+  });
+
+  it('measures real PostgreSQL SQL and BEGIN/COMMIT counts on postgresRouteRegistry (legacy vs fast path)', async () => {
+    const { hostId, serverId, userId } = await seedHostEndpoint();
+    // Warm up the privacy row once just like steady-state runtime calls.
+    await db.transaction((tx) => assertAdmissionOpenTx(tx, hostId, NOW));
+
+    const measureStartOnly = async (mode: 'legacy' | 'fast') => {
+      const counts = { begin: 0, commit: 0, query: 0, queryOne: 0, execute: 0 };
+      const wrapTx = (tx: Database): Database => ({
+        query: async (...args: Parameters<Database['query']>) => {
+          counts.query++;
+          return tx.query(...args);
+        },
+        queryOne: async (...args: Parameters<Database['queryOne']>) => {
+          counts.queryOne++;
+          return tx.queryOne(...args);
+        },
+        execute: async (...args: Parameters<Database['execute']>) => {
+          counts.execute++;
+          return tx.execute(...args);
+        },
+        transaction: async <R>(fn: (inner: Database) => Promise<R>): Promise<R> => fn(wrapTx(tx)),
+      } as unknown as Database);
+
+      const meteredDb: Database = {
+        query: async (...args: Parameters<Database['query']>) => {
+          counts.query++;
+          return db.query(...args);
+        },
+        queryOne: async (...args: Parameters<Database['queryOne']>) => {
+          counts.queryOne++;
+          return db.queryOne(...args);
+        },
+        execute: async (...args: Parameters<Database['execute']>) => {
+          counts.execute++;
+          return db.execute(...args);
+        },
+        transaction: async <R>(fn: (tx: Database) => Promise<R>): Promise<R> => {
+          counts.begin++;
+          const res = await db.transaction((realTx) => fn(wrapTx(realTx)));
+          counts.commit++;
+          return res;
+        },
+      } as unknown as Database;
+
+      let activeDb: Database = meteredDb;
+      const registry: RemoteDesktopRouteRegistry = mode === 'fast'
+        ? postgresRouteRegistry
+        : {
+          reserve: postgresRouteRegistry.reserve,
+          activate: postgresRouteRegistry.activate,
+          close: postgresRouteRegistry.close,
+        };
+
+      const router = new RemoteDesktopRouter({
+        serverId: () => serverId,
+        database: () => activeDb,
+        daemonAvailable: () => true,
+        daemonSupportsRemoteDesktop: () => true,
+        daemonRemoteDesktopCapabilities: () => [],
+        featureEnabled: () => true,
+        daemonGeneration: () => DAEMON_GEN,
+        iceServers: () => ({ iceServers: ['stun:stun.example.test:3478'] }),
+        sendDaemon: () => true,
+        sendBrowser: () => {},
+        resolveAccess: async () => makeAccessRow(serverId, userId, hostId),
+        routeRegistry: registry,
+        audit: () => {},
+      });
+
+      await router.handleBrowser({} as WebSocket, userId, {
+        type: REMOTE_DESKTOP_MSG.START,
+        protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+        requestId: `req_pg_meter_${mode}_${randomUUID().slice(0, 6)}`,
+      });
+      activeDb = db;
+      router.stopAll();
+      // Wait briefly for close transactions outside meteredDb.
+      await db.execute(
+        `UPDATE remote_desktop_host_routes SET state = 'closed', closed_at = $2, updated_at = $2 WHERE host_id = $1 AND state <> 'closed'`,
+        [hostId, NOW],
+      );
+      return counts;
+    };
+
+    const legacy = await measureStartOnly('legacy');
+    const fast = await measureStartOnly('fast');
+
+    expect(legacy).toEqual({ begin: 2, commit: 2, query: 0, queryOne: 5, execute: 2 });
+    expect(fast).toEqual({ begin: 1, commit: 1, query: 0, queryOne: 4, execute: 0 });
   });
 });

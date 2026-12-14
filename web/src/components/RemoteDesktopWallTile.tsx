@@ -183,6 +183,11 @@ export function RemoteDesktopWallTile({
     const onFramePainted = () => {
       if (!isCurrentStreamActive()) return;
       if (video.videoWidth <= 0 || video.videoHeight <= 0) return;
+      connection.noteFirstFramePresented?.(
+        video.videoWidth,
+        video.videoHeight,
+        connection.current().streamGeneration,
+      );
       connection.acknowledgePresentedFrame?.(video.videoWidth, video.videoHeight);
       if (!isCurrentStreamActive()) return;
       setFrameState({ key: boundKey, manager, stream, at: Date.now() });

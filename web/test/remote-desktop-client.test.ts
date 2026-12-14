@@ -5450,4 +5450,117 @@ describe('remote desktop transport traffic', () => {
       clearRemoteDesktopBrowserDiagnostics('fast-connect-mac-2');
     }
   });
+
+  it('records firstFrameMs on first valid presented frame before channels/topology are ready and preserves it across subsequent FRAME_PRESENTED acks', async () => {
+    clearRemoteDesktopBrowserDiagnostics('first-frame-mac');
+    let now = 10_000;
+    let socket!: FakeSocket;
+    let peer!: FakePeer;
+    let lastSnapshot: ReturnType<RemoteDesktopClient['current']> | null = null;
+
+    const client = new RemoteDesktopClient('first-frame-mac', {
+      onSnapshot: (snap) => { lastSnapshot = snap; },
+    }, {
+      now: () => now,
+      fetchTicket: async () => 'ticket-first-frame',
+      createSocket: () => {
+        socket = new FakeSocket();
+        queueMicrotask(() => socket.open());
+        return socket as unknown as WebSocket;
+      },
+      createPeer: () => {
+        peer = new FakePeer();
+        return peer as unknown as RTCPeerConnection;
+      },
+    });
+
+    try {
+      await client.start();
+      now = 10_050;
+      const startMsg = JSON.parse(socket.sent[0]!) as { requestId: string };
+      const auth = {
+        requestId: startMsg.requestId,
+        sessionId: 'session_frame_0001',
+        capability: 'f'.repeat(43),
+      };
+      socket.receive({
+        type: REMOTE_DESKTOP_MSG.AUTHORIZED,
+        ...auth,
+        expiresAt: now + 60_000,
+        leaseExpiresAt: now + 15_000,
+        daemonGeneration: 1,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 1,
+        iceServers: [],
+      });
+      await vi.waitFor(() => expect(peer).toBeDefined());
+
+      // Stale streamGeneration callback (0 !== current 1) must be ignored.
+      expect(client.noteFirstFramePresented(1920, 1080, 0)).toBe(false);
+      expect(lastSnapshot?.connectTimings?.firstFrameMs).toBeUndefined();
+
+      // First valid painted frame arrives at t=10_180 BEFORE any DataChannel is open or DISPLAY_TOPOLOGY arrives!
+      now = 10_180;
+      expect(client.noteFirstFramePresented(1920, 1080, 1)).toBe(true);
+      expect(lastSnapshot?.connectTimings?.firstFrameMs).toBe(180);
+
+      // Later at t=10_650 when channels + topology + STATUS become ready, acknowledgePresentedFrame succeeds
+      // WITHOUT overwriting the earlier 180ms firstFrameMs or emitting duplicate VIDEO_FRAME events.
+      now = 10_650;
+      await vi.waitFor(() => expect(socket.sent.map((raw) => JSON.parse(raw).type)).toContain(REMOTE_DESKTOP_MSG.OFFER));
+      socket.receive({ type: REMOTE_DESKTOP_MSG.ANSWER, ...auth, sdp: 'v=0\r\n' });
+      await vi.waitFor(() => expect(peer.remoteDescription?.sdp).toBe('v=0\r\n'));
+      peer.connect();
+      peer.channels.get(REMOTE_DESKTOP_CHANNEL.CONTROL)?.open();
+      peer.channels.get(REMOTE_DESKTOP_CHANNEL.KEYBOARD)?.open();
+      peer.channels.get(REMOTE_DESKTOP_CHANNEL.POINTER)?.open();
+      peer.channels.get(REMOTE_DESKTOP_CHANNEL.CONTROL)?.receive({
+        type: REMOTE_DESKTOP_DATA_MSG.DISPLAY_TOPOLOGY,
+        protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+        sessionId: 'session_frame_0001',
+        sequence: 1,
+        layoutRevision: 1,
+        displays: [{
+          id: 'display_frame_01',
+          label: 'DISPLAY1',
+          primary: true,
+          available: true,
+          width: 1920,
+          height: 1080,
+          dpiScale: 1,
+          rotation: 0,
+        }],
+        selectedDisplayId: 'display_frame_01',
+      });
+      socket.receive({
+        type: REMOTE_DESKTOP_MSG.STATUS,
+        ...auth,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 1,
+        state: REMOTE_DESKTOP_STATE.DIRECT,
+        route: 'direct',
+        selectedDisplayId: 'display_frame_01',
+        layoutRevision: 1,
+        inputEnabled: true,
+        viewerCount: 1,
+        controllerCount: 1,
+      });
+
+      expect(client.acknowledgePresentedFrame(1920, 1080)).toBe(true);
+      expect(client.noteFirstFramePresented(1920, 1080, 1)).toBe(false);
+      expect(lastSnapshot?.connectTimings?.firstFrameMs).toBe(180);
+
+      const frameDiags = readRemoteDesktopBrowserDiagnostics('first-frame-mac')
+        .filter((d) => d.type === REMOTE_DESKTOP_BROWSER_DIAGNOSTIC_EVENT.VIDEO_FRAME);
+      expect(frameDiags).toHaveLength(1);
+      expect(frameDiags[0]?.firstFrameMs).toBe(180);
+
+      // Stopped client ignores late frame callbacks.
+      client.stop(REMOTE_DESKTOP_STOP_ORIGIN.USER_CLOSE);
+      now = 10_900;
+      expect(client.noteFirstFramePresented(1920, 1080, 1)).toBe(false);
+    } finally {
+      clearRemoteDesktopBrowserDiagnostics('first-frame-mac');
+    }
+  });
 });

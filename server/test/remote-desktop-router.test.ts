@@ -6,11 +6,14 @@ import type { Database } from '../src/db/client.js';
 import type { ControlledMachineAccessRow } from '../src/share/machine-access.js';
 import {
   RemoteDesktopRouter,
+  postgresRouteRegistry,
   type RemoteDesktopAutoUnlockEvent,
   type RemoteDesktopRouterHooks,
   type RemoteDesktopRouteRegistry,
   type RemoteDesktopRouteRegistryIdentity,
 } from '../src/ws/remote-desktop-router.js';
+import * as enterpriseHost from '../src/enterprise-host.js';
+import { MachineGroupInvalidationRuntime } from '../src/services/machine-group-invalidation.js';
 import {
   REMOTE_DESKTOP_ACCESS_MODE,
   REMOTE_DESKTOP_AUDIT_EVENT,
@@ -3289,7 +3292,7 @@ describe('RemoteDesktopRouter fast admitAccountRoute path', () => {
 
   it('rejects fail-closed on PrivacyBarrierError and ROUTE_LIMIT from admitAccountRoute', async () => {
     for (const [refusal, expectedError] of [
-      [PRIVACY_REFUSAL.PRIVACY_ACTIVE, REMOTE_DESKTOP_ERROR.CAPABILITY_UNAVAILABLE],
+      [PRIVACY_REFUSAL.ADMISSION_CLOSED, REMOTE_DESKTOP_ERROR.CAPABILITY_UNAVAILABLE],
       [PRIVACY_REFUSAL.ROUTE_LIMIT, REMOTE_DESKTOP_ERROR.SESSION_LIMIT],
     ] as const) {
       const f = fixture({
@@ -3381,5 +3384,394 @@ describe('RemoteDesktopRouter fast admitAccountRoute path', () => {
       routeGeneration: -1,
       now: 1_000_004,
     })).rejects.toThrow('invalid_route_generation');
+  });
+
+  it('rejects revoke during async presence wait before admitting and handles VIEW downgrade safely', async () => {
+    let access: ControlledMachineAccessRow | null = { ...validAccess(), ...GRANTED_PARTICIPANT };
+    let releasePresence!: () => void;
+    let presenceGate = new Promise<void>((resolve) => { releasePresence = resolve; });
+    let admitCalls = 0;
+    const daemonMessages: Array<Record<string, unknown>> = [];
+    const browserMessages: Array<Record<string, unknown>> = [];
+    const browserA = {} as WebSocket;
+
+    const router = new RemoteDesktopRouter({
+      serverId: () => 'controlled-win',
+      database: () => ({}) as Database,
+      daemonAvailable: () => true,
+      daemonSupportsRemoteDesktop: () => true,
+      daemonRemoteDesktopCapabilities: () => [],
+      featureEnabled: () => true,
+      daemonGeneration: () => 7,
+      iceServers: () => ({ iceServers: ['stun:stun.example.test:3478'] }),
+      sendDaemon: (message) => {
+        daemonMessages.push(message);
+        return true;
+      },
+      sendBrowser: (_socket, message) => {
+        browserMessages.push(message);
+      },
+      resolveAccess: async () => access,
+      routeRegistry: {
+        admitAccountRoute: async () => {
+          admitCalls++;
+          return {
+            hostId: 'host-00000000000000000001',
+            routeGeneration: 30 + admitCalls,
+            authority: { actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ACCOUNT },
+          };
+        },
+        reserve: async () => { throw new Error('unexpected reserve'); },
+        activate: async () => { throw new Error('unexpected activate'); },
+        close: async () => {},
+      },
+      audit: () => {},
+    });
+
+    let presenceCalls = 0;
+    const presenceSpy = vi.spyOn(enterpriseHost, 'getPresenceRouteStore').mockReturnValue({
+      recordLease: async () => {},
+      clearLease: async () => {},
+      getRoute: async () => {
+        presenceCalls++;
+        if (presenceCalls === 1) {
+          await presenceGate;
+        }
+        return null;
+      },
+    });
+
+    try {
+      // 1. Revoke lands during async presenceStore.getRoute() wait -> never calls admitAccountRoute or PREPARE.
+      const pending = router.handleBrowser(browserA, 'granted-user', start);
+      await vi.waitFor(() => expect(presenceCalls).toBe(1));
+      access = null;
+      await router.revalidateUser('granted-user');
+      releasePresence();
+      await pending;
+
+      expect(admitCalls).toBe(0);
+      expect(daemonMessages).toHaveLength(0);
+      expect(browserMessages.at(-1)).toMatchObject({
+        type: REMOTE_DESKTOP_MSG.ERROR,
+        error: REMOTE_DESKTOP_ERROR.ACCESS_DENIED,
+      });
+
+      // 2. Role downgrade to viewer during async presence wait -> re-evaluates and admits VIEW (inputEpoch=0), never CONTROL.
+      access = { ...validAccess(), ...GRANTED_PARTICIPANT };
+      presenceCalls = 0;
+      presenceGate = new Promise<void>((resolve) => { releasePresence = resolve; });
+      const pendingDowngrade = router.handleBrowser(browserA, 'granted-user', {
+        ...start,
+        requestId: 'request_presence_view_01',
+      });
+      await vi.waitFor(() => expect(presenceCalls).toBe(1));
+      access = { ...validAccess(), access_role: 'viewer', access_source: 'share', exec_granted: false };
+      await router.revalidateUser('granted-user');
+      releasePresence();
+      await pendingDowngrade;
+
+      expect(admitCalls).toBe(1);
+      expect(daemonMessages.find((m) => m.type === REMOTE_DESKTOP_MSG.PREPARE)).toMatchObject({
+        mode: REMOTE_DESKTOP_ACCESS_MODE.VIEW,
+        inputEpoch: 0,
+      });
+      expect(browserMessages.at(-1)).toMatchObject({
+        type: REMOTE_DESKTOP_MSG.AUTHORIZED,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.VIEW,
+        inputEpoch: 0,
+      });
+    } finally {
+      presenceSpy.mockRestore();
+    }
+  });
+
+  it('closes first fast-admitted route and re-admits as VIEW when downgraded during admitAccountRoute', async () => {
+    let access: ControlledMachineAccessRow = { ...validAccess(), ...GRANTED_PARTICIPANT };
+    const closed: number[] = [];
+    const daemonMessages: Array<Record<string, unknown>> = [];
+    const browserMessages: Array<Record<string, unknown>> = [];
+    const browserA = {} as WebSocket;
+    let admitSeq = 0;
+
+    const router = new RemoteDesktopRouter({
+      serverId: () => 'controlled-win',
+      database: () => ({}) as Database,
+      daemonAvailable: () => true,
+      daemonSupportsRemoteDesktop: () => true,
+      daemonRemoteDesktopCapabilities: () => [],
+      featureEnabled: () => true,
+      daemonGeneration: () => 7,
+      iceServers: () => ({ iceServers: ['stun:stun.example.test:3478'] }),
+      sendDaemon: (message) => {
+        daemonMessages.push(message);
+        return true;
+      },
+      sendBrowser: (_socket, message) => {
+        browserMessages.push(message);
+      },
+      resolveAccess: async () => access,
+      routeRegistry: {
+        admitAccountRoute: async () => {
+          admitSeq++;
+          const gen = 50 + admitSeq;
+          if (admitSeq === 1) {
+            access = { ...validAccess(), access_role: 'viewer', access_source: 'share', exec_granted: false };
+            void router.revalidateUser('granted-user');
+          }
+          return {
+            hostId: 'host-00000000000000000001',
+            routeGeneration: gen,
+            authority: { actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ACCOUNT },
+          };
+        },
+        reserve: async () => { throw new Error('unexpected reserve'); },
+        activate: async () => { throw new Error('unexpected activate'); },
+        close: async (_db, input) => {
+          closed.push(input.routeGeneration);
+        },
+      },
+      audit: () => {},
+    });
+
+    await router.handleBrowser(browserA, 'granted-user', start);
+
+    expect(closed).toEqual([51]);
+    expect(daemonMessages.filter((m) => m.type === REMOTE_DESKTOP_MSG.PREPARE)).toHaveLength(1);
+    expect(daemonMessages[0]).toMatchObject({
+      type: REMOTE_DESKTOP_MSG.PREPARE,
+      routeGeneration: 52,
+      mode: REMOTE_DESKTOP_ACCESS_MODE.VIEW,
+      inputEpoch: 0,
+    });
+    expect(browserMessages.at(-1)).toMatchObject({
+      type: REMOTE_DESKTOP_MSG.AUTHORIZED,
+      mode: REMOTE_DESKTOP_ACCESS_MODE.VIEW,
+      inputEpoch: 0,
+    });
+  });
+
+  it('aborts legacy reserve/activate path without resurrecting route if revoked during revalidationFailure presence await', async () => {
+    let access: ControlledMachineAccessRow | null = validAccess();
+    let releasePresence!: () => void;
+    const presenceGate = new Promise<void>((resolve) => { releasePresence = resolve; });
+    const daemonMessages: Array<Record<string, unknown>> = [];
+    const browserMessages: Array<Record<string, unknown>> = [];
+    const browserA = {} as WebSocket;
+    let activateDone = false;
+    let presenceCalls = 0;
+
+    const router = new RemoteDesktopRouter({
+      serverId: () => 'controlled-win',
+      database: () => ({}) as Database,
+      daemonAvailable: () => true,
+      daemonSupportsRemoteDesktop: () => true,
+      daemonRemoteDesktopCapabilities: () => [],
+      featureEnabled: () => true,
+      daemonGeneration: () => 7,
+      allocateRouteGeneration: async () => 17,
+      iceServers: () => ({ iceServers: ['stun:stun.example.test:3478'] }),
+      sendDaemon: (message) => {
+        daemonMessages.push(message);
+        return true;
+      },
+      sendBrowser: (_socket, message) => {
+        browserMessages.push(message);
+      },
+      resolveAccess: async () => access,
+      routeRegistry: {
+        reserve: async (_db, input) => ({
+          hostId: 'host-00000000000000000001',
+          routeGeneration: input.routeGeneration,
+          authority: { actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ACCOUNT },
+        }),
+        activate: async () => {
+          activateDone = true;
+        },
+        close: async () => {},
+      },
+      audit: () => {},
+    });
+
+    const presenceSpy = vi.spyOn(enterpriseHost, 'getPresenceRouteStore').mockReturnValue({
+      recordLease: async () => {},
+      clearLease: async () => {},
+      getRoute: async () => {
+        presenceCalls++;
+        if (activateDone) {
+          await presenceGate;
+        }
+        return null;
+      },
+    });
+
+    try {
+      const pending = router.handleBrowser(browserA, 'owner-user', start);
+      await vi.waitFor(() => expect(activateDone).toBe(true));
+      await vi.waitFor(() => expect(presenceCalls).toBeGreaterThanOrEqual(2));
+      // Stale snapshot in revalidationFailure stays valid, while revalidateUser removes route from routesBySession.
+      access = null;
+      await router.revalidateUser('owner-user');
+      releasePresence();
+      await pending;
+
+      expect(daemonMessages.filter((m) => m.type === REMOTE_DESKTOP_MSG.PREPARE)).toHaveLength(0);
+      expect(router.stats().active).toBe(0);
+    } finally {
+      presenceSpy.mockRestore();
+    }
+  });
+
+  it('instruments exact SQL query/execute and BEGIN/COMMIT counts on postgresRouteRegistry (legacy base vs fast head)', async () => {
+    const runAccountStart = async (mode: 'legacy' | 'fast', withGroupRuntime: boolean) => {
+      const stats = {
+        begin: 0,
+        commit: 0,
+        rollback: 0,
+        query: 0,
+        queryOne: 0,
+        execute: 0,
+      };
+      let router!: RemoteDesktopRouter;
+      const wrapTx = (txStats: typeof stats): Database => ({
+        query: async () => {
+          txStats.query++;
+          return [];
+        },
+        queryOne: async <T>(sql: string): Promise<T | null> => {
+          txStats.queryOne++;
+          if (sql.includes('FROM machine_group_invalidation_epoch')) {
+            return { revision: 11 } as unknown as T;
+          }
+          if (sql.includes('FROM remote_desktop_host_endpoints')) {
+            return { host_id: 'host-bench-1' } as unknown as T;
+          }
+          if (sql.includes('FROM remote_desktop_management_privacy')) {
+            return { admission_open: true, phase: 'idle' } as unknown as T;
+          }
+          if (sql.includes('COUNT(*)::int AS count')) {
+            return { count: 0 } as unknown as T;
+          }
+          if (sql.includes('SELECT state FROM remote_desktop_host_routes')) {
+            return { state: 'admitting' } as unknown as T;
+          }
+          if (sql.includes('nextval') || sql.includes('route_generation')) {
+            return { generation: 77, route_generation: 77 } as unknown as T;
+          }
+          return null;
+        },
+        execute: async () => {
+          txStats.execute++;
+          return { changes: 1 };
+        },
+        transaction: async <R>(fn: (tx: Database) => Promise<R>): Promise<R> => fn(wrapTx(txStats)),
+      } as unknown as Database);
+
+      let metering = false;
+      const db: Database = {
+        query: async () => {
+          if (metering) stats.query++;
+          return [];
+        },
+        queryOne: async <T>(sql: string): Promise<T | null> => {
+          if (metering) stats.queryOne++;
+          if (sql.includes('FROM machine_group_invalidation_epoch')) {
+            return { revision: 11 } as unknown as T;
+          }
+          if (sql.includes('nextval') || sql.includes('route_generation')) {
+            return { generation: 77, route_generation: 77 } as unknown as T;
+          }
+          return null;
+        },
+        execute: async () => {
+          if (metering) stats.execute++;
+          return { changes: 1 };
+        },
+        transaction: async <R>(fn: (tx: Database) => Promise<R>): Promise<R> => {
+          if (metering) stats.begin++;
+          try {
+            const dummyStats = { begin: 0, commit: 0, rollback: 0, query: 0, queryOne: 0, execute: 0 };
+            const result = await fn(wrapTx(metering ? stats : dummyStats));
+            if (metering) stats.commit++;
+            return result;
+          } catch (error) {
+            if (metering) stats.rollback++;
+            throw error;
+          }
+        },
+      } as unknown as Database;
+
+      let runtime: MachineGroupInvalidationRuntime | null = null;
+      if (withGroupRuntime) {
+        runtime = new MachineGroupInvalidationRuntime(db, async () => {}, async () => {});
+        await runtime.start();
+      }
+
+      const registry: RemoteDesktopRouteRegistry = mode === 'fast'
+        ? postgresRouteRegistry
+        : {
+          reserve: postgresRouteRegistry.reserve,
+          activate: postgresRouteRegistry.activate,
+          close: postgresRouteRegistry.close,
+        };
+
+      router = new RemoteDesktopRouter({
+        serverId: () => 'controlled-win',
+        database: () => db,
+        daemonAvailable: () => true,
+        daemonSupportsRemoteDesktop: () => true,
+        daemonRemoteDesktopCapabilities: () => [],
+        featureEnabled: () => true,
+        daemonGeneration: () => 7,
+        iceServers: () => ({ iceServers: ['stun:stun.example.test:3478'] }),
+        sendDaemon: () => true,
+        sendBrowser: () => {},
+        resolveAccess: async () => validAccess(),
+        routeRegistry: registry,
+        audit: () => {},
+      });
+
+      try {
+        metering = true;
+        await router.handleBrowser({} as WebSocket, 'owner-user', {
+          ...start,
+          requestId: `request_bench_${mode}_${withGroupRuntime ? 'rt' : 'nort'}_01`,
+        });
+        metering = false;
+        const result = { ...stats };
+        router.stopAll();
+        return result;
+      } finally {
+        metering = false;
+        await runtime?.stop();
+      }
+    };
+
+    const legacyNoRt = await runAccountStart('legacy', false);
+    const fastNoRt = await runAccountStart('fast', false);
+    const legacyWithRt = await runAccountStart('legacy', true);
+    const fastWithRt = await runAccountStart('fast', true);
+
+    // Warm-host without group runtime:
+    // Legacy: 1 standalone seq queryOne + 2 BEGIN/COMMIT TXs (3+1 queryOne, 2 execute) = 7 SQL, 11 wire ops.
+    expect(legacyNoRt).toEqual({
+      begin: 2, commit: 2, rollback: 0, query: 0, queryOne: 5, execute: 2,
+    });
+    // Fast: 1 BEGIN/COMMIT TX (4 queryOne: hostId, lockPrivacy, count, insert RETURNING nextval) = 4 SQL, 6 wire ops.
+    expect(fastNoRt).toEqual({
+      begin: 1, commit: 1, rollback: 0, query: 0, queryOne: 4, execute: 0,
+    });
+
+    // Warm-host WITH MachineGroupInvalidationRuntime active (counts include initial resolveStableAccountAccess's 2 revision checks):
+    // Legacy adds 2 more standalone revision checks (after reserve & after activate) -> 9 queryOne + 2 execute + 2 BEGIN/COMMIT.
+    expect(legacyWithRt).toEqual({
+      begin: 2, commit: 2, rollback: 0, query: 0, queryOne: 9, execute: 2,
+    });
+    // Fast folds revision check inside its single TX and skips both post-reserve/post-activate refresh checks -> 7 queryOne + 0 execute + 1 BEGIN/COMMIT.
+    expect(fastWithRt).toEqual({
+      begin: 1, commit: 1, rollback: 0, query: 0, queryOne: 7, execute: 0,
+    });
+    expect(fastWithRt.begin).toBeLessThan(legacyWithRt.begin);
+    expect(fastWithRt.queryOne + fastWithRt.execute).toBeLessThan(legacyWithRt.queryOne + legacyWithRt.execute);
   });
 });

@@ -1707,6 +1707,11 @@ export function RemoteDesktopPanel({
           mediaPresentedRef.current = true;
           setMediaPresented(true);
         }
+        clientRef.current?.noteFirstFramePresented?.(
+          video.videoWidth,
+          video.videoHeight,
+          mediaStreamGenerationRef.current ?? undefined,
+        );
         clientRef.current?.acknowledgePresentedFrame(video.videoWidth, video.videoHeight);
       }
       callbackId = video.requestVideoFrameCallback(onPresentedFrame);
@@ -4668,13 +4673,23 @@ export function RemoteDesktopPanel({
             disablePictureInPicture
             disableRemotePlayback
             draggable={false}
-            onLoadedData={() => {
+            onLoadedData={(event) => {
               recordVideoDiagnostic(
                 REMOTE_DESKTOP_BROWSER_DIAGNOSTIC_EVENT.VIDEO_LOADED_DATA,
               );
               if (!mediaPresentedRef.current) {
                 mediaPresentedRef.current = true;
                 setMediaPresented(true);
+              }
+              const target = event.currentTarget;
+              if (target.srcObject) {
+                const width = target.videoWidth > 0 ? target.videoWidth : undefined;
+                const height = target.videoHeight > 0 ? target.videoHeight : undefined;
+                clientRef.current?.noteFirstFramePresented?.(
+                  width,
+                  height,
+                  mediaStreamGenerationRef.current ?? undefined,
+                );
               }
             }}
             style={{

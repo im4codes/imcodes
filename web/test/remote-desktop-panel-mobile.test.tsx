@@ -64,6 +64,7 @@ const releaseAll = vi.fn();
 const reconcileModifiers = vi.fn();
 const noteMetaChordKey = vi.fn();
 const releasePointerButtons = vi.fn();
+const noteFirstFramePresented = vi.fn(() => true);
 const acknowledgePresentedFrame = vi.fn(() => true);
 const setDisplayMode = vi.fn(() => true);
 const setDisplayScale = vi.fn(() => true);
@@ -196,6 +197,7 @@ vi.mock('../src/remote-desktop-client.js', () => ({
     reconcileModifiers = reconcileModifiers;
     noteMetaChordKey = noteMetaChordKey;
     releasePointerButtons = releasePointerButtons;
+    noteFirstFramePresented = noteFirstFramePresented;
     acknowledgePresentedFrame = acknowledgePresentedFrame;
     pointerButton = pointerButton;
     pointerClick = pointerClick;
@@ -3696,6 +3698,7 @@ describe('RemoteDesktopPanel mobile gestures', () => {
     const rendered = await renderPanel();
     expect(requestFrame).toHaveBeenCalledTimes(1);
     act(() => presentedCallback?.(0, {} as VideoFrameCallbackMetadata));
+    expect(noteFirstFramePresented).toHaveBeenCalledWith(1920, 1080, undefined);
     expect(acknowledgePresentedFrame).toHaveBeenCalledWith(1920, 1080);
     expect(requestFrame).toHaveBeenCalledTimes(2);
     rendered.unmount();

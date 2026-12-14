@@ -22,6 +22,16 @@ export function machineGroupInvalidationReady(db: Database | null): boolean {
   return runtime === undefined || runtime.ready();
 }
 
+export function hasMachineGroupInvalidationRuntime(db: Database | null): boolean {
+  return db !== null && runtimes.has(db);
+}
+
+export async function readMachineGroupInvalidationRevisionTx(tx: Database): Promise<number> {
+  const row = await tx.queryOne<{ revision: number }>('SELECT revision FROM machine_group_invalidation_epoch WHERE singleton = TRUE');
+  if (!row) throw new Error(POLICY.UNAVAILABLE);
+  return row.revision;
+}
+
 export class MachineGroupRevalidationPending extends HTTPException {
   constructor(readonly eventId: string) {
     super(503, { res: Response.json({ error: POLICY.PENDING, applied: true, eventId }, { status: 503 }) });

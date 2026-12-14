@@ -386,8 +386,11 @@ export async function countUnregisteredGuestRoutesTx(tx: Database, hostId: strin
  * is refused — never straddles it.
  */
 export async function assertAdmissionOpenTx(tx: Database, hostId: string, now: number): Promise<void> {
-  await ensurePrivacyRowTx(tx, hostId, now);
-  const row = await lockPrivacyRowTx(tx, hostId);
+  let row = await lockPrivacyRowTx(tx, hostId);
+  if (!row) {
+    await ensurePrivacyRowTx(tx, hostId, now);
+    row = await lockPrivacyRowTx(tx, hostId);
+  }
   if (!row || !row.admission_open) throw new PrivacyBarrierError(PRIVACY_REFUSAL.ADMISSION_CLOSED);
 }
 
