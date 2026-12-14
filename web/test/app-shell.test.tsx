@@ -27565,6 +27565,43 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     }
   }, 15000);
 
+  it('consumes __imcodesSplashWarmRestore and marks sessionStorage when pre-paint script already removed #splash (imcodesSplashSkip=1)', async () => {
+    nativeState.value = true;
+    document.documentElement.dataset.imcodesSplashSkip = '1';
+    (window as Window & { __imcodesSplashWarmRestore?: boolean }).__imcodesSplashWarmRestore = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://native.example.com' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    getServerUrlMock.mockResolvedValue('https://native.example.com');
+    getAuthKeyMock.mockResolvedValue('warm-key');
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') return serverList();
+      if (path === '/api/server/srv-1/sessions') return sessionList();
+      return {};
+    });
+
+    vi.useFakeTimers();
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(document.getElementById('splash')).toBeNull();
+      expect((window as Window & { __imcodesSplashWarmRestore?: boolean }).__imcodesSplashWarmRestore).toBeUndefined();
+      expect(sessionStorage.getItem('imcodes_splash_cold_booted')).toBe('1');
+      vi.useRealTimers();
+      expect(await screen.findByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+    } finally {
+      delete document.documentElement.dataset.imcodesSplashSkip;
+      delete (window as Window & { __imcodesSplashWarmRestore?: boolean }).__imcodesSplashWarmRestore;
+      vi.useRealTimers();
+      view.unmount();
+      nativeState.value = false;
+    }
+  }, 15000);
+
   it('removes splash in 0ms on Mac Catalyst / Designed-for-iPad Mac desktop native shell', async () => {
     nativeState.value = true;
     const runtime = globalThis as typeof globalThis & {

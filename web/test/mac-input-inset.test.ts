@@ -242,6 +242,7 @@ protocol CAPBridgeProtocol: AnyObject {
 class CAPBridgeViewController: UIViewController {
     var bridge: CAPBridgeProtocol?
     func setServerBasePath(path: String) {}
+    open func capacitorDidLoad() {}
 }
 class ApplicationDelegateProxy {
     static let shared = ApplicationDelegateProxy()

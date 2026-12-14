@@ -9,6 +9,15 @@ export interface SplashExitTiming {
   immediate: boolean;
 }
 
+export interface SplashRuntimeDocument {
+  documentElement?: {
+    dataset?: Record<string, string | undefined>;
+    classList?: {
+      contains?: (token: string) => boolean;
+    };
+  } | null;
+}
+
 export interface SplashRuntimeWindow {
   __imcodesSplashWarmRestore?: boolean;
   __imcodesAndroidSplashBridge?: {
@@ -16,6 +25,7 @@ export interface SplashRuntimeWindow {
   };
   sessionStorage?: Pick<Storage, 'getItem' | 'setItem'>;
   performance?: Pick<Performance, 'getEntriesByType'>;
+  document?: SplashRuntimeDocument | null;
 }
 
 export interface ResolveSplashExitTimingOptions {
@@ -24,6 +34,7 @@ export interface ResolveSplashExitTimingOptions {
   win?: SplashRuntimeWindow | null;
   storage?: Pick<Storage, 'getItem' | 'setItem'> | null;
   perf?: Pick<Performance, 'getEntriesByType'> | null;
+  doc?: SplashRuntimeDocument | null;
 }
 
 function readAndConsumeNativeWarmRestore(win: SplashRuntimeWindow | null): boolean {
@@ -87,6 +98,34 @@ function resolvePerformance(
   }
 }
 
+function resolveRuntimeDocument(
+  explicitDoc: SplashRuntimeDocument | null | undefined,
+  win: SplashRuntimeWindow | null,
+  hasExplicitWin: boolean,
+): SplashRuntimeDocument | null {
+  if (explicitDoc !== undefined) return explicitDoc;
+  try {
+    if (hasExplicitWin) {
+      return win?.document ?? null;
+    }
+    return win?.document ?? (typeof document !== 'undefined' ? document : null);
+  } catch {
+    return null;
+  }
+}
+
+function readPrePaintSplashSkip(doc: SplashRuntimeDocument | null): boolean {
+  if (!doc) return false;
+  try {
+    const docEl = doc.documentElement;
+    if (!docEl) return false;
+    if (docEl.dataset?.imcodesSplashSkip === '1') return true;
+    return docEl.classList?.contains?.('splash-skip') === true;
+  } catch {
+    return false;
+  }
+}
+
 function readNavigationReload(perf: Pick<Performance, 'getEntriesByType'> | null): boolean {
   if (!perf || typeof perf.getEntriesByType !== 'function') return false;
   try {
@@ -136,6 +175,8 @@ export function resolveSplashExitTiming(opts: ResolveSplashExitTimingOptions): S
   }
 
   const nativeWarmRestore = readAndConsumeNativeWarmRestore(win);
+  const doc = resolveRuntimeDocument(opts.doc, win, hasExplicitWin);
+  const prePaintSkipped = readPrePaintSplashSkip(doc);
 
   if (!opts.isNativeMobile) {
     return {
@@ -159,7 +200,7 @@ export function resolveSplashExitTiming(opts: ResolveSplashExitTimingOptions): S
   const perf = resolvePerformance(opts.perf, win, hasExplicitWin);
   const isNavigationReload = readNavigationReload(perf);
 
-  if (nativeWarmRestore || alreadyColdBooted || isNavigationReload) {
+  if (nativeWarmRestore || prePaintSkipped || alreadyColdBooted || isNavigationReload) {
     if (!alreadyColdBooted) {
       markColdBootSession(storage);
     }
@@ -184,5 +225,12 @@ export function resolveSplashExitTiming(opts: ResolveSplashExitTimingOptions): S
  * error states can remain visible.
  */
 export function dismissHtmlSplashForDirectEntry(): void {
+  try {
+    const docEl = document.documentElement;
+    docEl?.classList?.add('splash-skip');
+    if (docEl?.dataset) docEl.dataset.imcodesSplashSkip = '1';
+  } catch {
+    // Ignore restricted document access
+  }
   document.getElementById('splash')?.remove();
 }

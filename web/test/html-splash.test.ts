@@ -267,15 +267,61 @@ describe('resolveSplashExitTiming', () => {
       immediate: false,
     });
   });
+
+  it('returns 0ms immediate exit when pre-paint index.html already marked imcodesSplashSkip=1 or splash-skip', () => {
+    const storage = createMemoryStorage();
+    const withDataset = resolveSplashExitTiming({
+      isNativeMobile: true,
+      win: {},
+      storage,
+      perf: { getEntriesByType: () => [{ type: 'navigate' } as PerformanceEntry] },
+      doc: {
+        documentElement: {
+          dataset: { imcodesSplashSkip: '1' },
+        },
+      },
+    });
+    expect(withDataset).toEqual({ minPaintMs: 0, exitMs: 0, immediate: true });
+    expect(storage.snapshot()).toEqual({ [SPLASH_COLD_BOOT_SESSION_KEY]: '1' });
+
+    const withClass = resolveSplashExitTiming({
+      isNativeMobile: true,
+      win: {},
+      storage: createMemoryStorage(),
+      perf: { getEntriesByType: () => [] },
+      doc: {
+        documentElement: {
+          classList: { contains: (cls: string) => cls === 'splash-skip' },
+        },
+      },
+    });
+    expect(withClass).toEqual({ minPaintMs: 0, exitMs: 0, immediate: true });
+
+    const throwingDocGetter = resolveSplashExitTiming({
+      isNativeMobile: true,
+      win: {
+        get document() {
+          throw new DOMException('restricted', 'SecurityError');
+        },
+      },
+      storage: createMemoryStorage(),
+      perf: { getEntriesByType: () => [] },
+    });
+    expect(throwingDocGetter).toEqual({ minPaintMs: 2000, exitMs: 80, immediate: false });
+  });
 });
 
 describe('dismissHtmlSplashForDirectEntry', () => {
-  it('removes #splash element when present', () => {
+  it('removes #splash element and marks splash-skip when present', () => {
+    document.documentElement.classList.remove('splash-skip');
+    delete document.documentElement.dataset.imcodesSplashSkip;
     const splash = document.createElement('div');
     splash.id = 'splash';
     document.body.appendChild(splash);
 
     dismissHtmlSplashForDirectEntry();
     expect(document.getElementById('splash')).toBeNull();
+    expect(document.documentElement.classList.contains('splash-skip')).toBe(true);
+    expect(document.documentElement.dataset.imcodesSplashSkip).toBe('1');
   });
 });

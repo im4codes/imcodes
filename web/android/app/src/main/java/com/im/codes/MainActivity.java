@@ -1,6 +1,7 @@
 package com.im.codes;
 
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Bundle;
 import android.webkit.JavascriptInterface;
@@ -15,6 +16,11 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 
 public class MainActivity extends BridgeActivity {
+
+    private static final String SPLASH_PREFS_NAME = "imcodes_splash";
+    private static final String LAST_BACKGROUND_AT_KEY = "imcodes_last_background_at";
+    private static final String CLEAN_TERMINATED_KEY = "imcodes_clean_terminated";
+    private static final long WARM_RESTORE_MAX_AGE_MS = 12L * 60L * 60L * 1000L;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -31,11 +37,14 @@ public class MainActivity extends BridgeActivity {
             registerPlugin(StreamingSpeechPlugin.class);
         }
         super.onCreate(savedInstanceState);
+        boolean backgroundWarmRestore = consumeBackgroundWarmRestore();
         SpeechModelExtractor.warmUpAsync(this);
         // Lock OS-level accessibility font scaling so fixed-width mobile controls/cards stay proportional.
         if (getBridge() != null && getBridge().getWebView() != null) {
             getBridge().getWebView().setWebChromeClient(new AndroidMediaWebChromeClient(getBridge()));
             if (savedInstanceState != null) {
+                getBridge().getWebView().addJavascriptInterface(new SplashBridge(true), "__imcodesAndroidSplashBridge");
+            } else if (backgroundWarmRestore) {
                 getBridge().getWebView().addJavascriptInterface(new SplashBridge(true), "__imcodesAndroidSplashBridge");
             }
             WebSettings settings = getBridge().getWebView().getSettings();
@@ -52,13 +61,23 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
+    public void onResume() {
+        super.onResume();
+        clearBackgroundEnterForActiveSession();
+    }
+
+    @Override
     public void onPause() {
+        recordBackgroundEnterForWarmLaunch();
         super.onPause();
         FileTransferKeepAlivePlugin.resumeWebViewTimersIfActive(getBridge());
     }
 
     @Override
     public void onDestroy() {
+        if (isFinishing()) {
+            recordCleanTerminationForWarmLaunch();
+        }
         FileTransferForegroundService.stop(this);
         super.onDestroy();
     }
@@ -96,6 +115,56 @@ public class MainActivity extends BridgeActivity {
             // Asset may be absent or stale in cap-copy-only builds; fall back to explicit registration.
         }
         return false;
+    }
+
+    static boolean isWarmRestoreLaunch(long lastBackgroundAtMs, boolean cleanTerminated, long nowMs) {
+        if (cleanTerminated) {
+            return false;
+        }
+        if (lastBackgroundAtMs <= 0L) {
+            return false;
+        }
+        long elapsedMs = nowMs - lastBackgroundAtMs;
+        return elapsedMs >= 0L && elapsedMs <= WARM_RESTORE_MAX_AGE_MS;
+    }
+
+    private SharedPreferences getSplashPrefs() {
+        return getSharedPreferences(SPLASH_PREFS_NAME, MODE_PRIVATE);
+    }
+
+    private void recordBackgroundEnterForWarmLaunch() {
+        getSplashPrefs()
+                .edit()
+                .putLong(LAST_BACKGROUND_AT_KEY, System.currentTimeMillis())
+                .putBoolean(CLEAN_TERMINATED_KEY, false)
+                .apply();
+    }
+
+    private void clearBackgroundEnterForActiveSession() {
+        getSplashPrefs()
+                .edit()
+                .remove(LAST_BACKGROUND_AT_KEY)
+                .apply();
+    }
+
+    private void recordCleanTerminationForWarmLaunch() {
+        getSplashPrefs()
+                .edit()
+                .putBoolean(CLEAN_TERMINATED_KEY, true)
+                .remove(LAST_BACKGROUND_AT_KEY)
+                .apply();
+    }
+
+    private boolean consumeBackgroundWarmRestore() {
+        SharedPreferences prefs = getSplashPrefs();
+        long lastBackgroundAtMs = prefs.getLong(LAST_BACKGROUND_AT_KEY, 0L);
+        boolean cleanTerminated = prefs.getBoolean(CLEAN_TERMINATED_KEY, false);
+        boolean warmRestore = isWarmRestoreLaunch(lastBackgroundAtMs, cleanTerminated, System.currentTimeMillis());
+        prefs.edit()
+                .remove(LAST_BACKGROUND_AT_KEY)
+                .putBoolean(CLEAN_TERMINATED_KEY, false)
+                .apply();
+        return warmRestore;
     }
 
     static final class SplashBridge {

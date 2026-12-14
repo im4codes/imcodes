@@ -58,13 +58,26 @@ describe('startup splash screen contract', () => {
     expect(splashEffect).toContain('timing.minPaintMs - elapsedMs');
     expect(splashEffect).toContain('timing.exitMs');
 
-    // iOS WKWebContent termination recovery marks reload as warm restore once without duplicating user scripts
+    expect(indexHtml).toContain('html.splash-skip #splash { display: none !important; }');
+
+    // iOS WKWebContent termination recovery + Jetsam warm-launch detection inject warm restore atDocumentStart before initial load
+    expect(appDelegateSource).toContain('class IMCodesBridgeViewController: CAPBridgeViewController');
+    expect(appDelegateSource).toContain('prepareWebViewBeforeInitialLoad');
+    expect(appDelegateSource).toContain('struct WarmLaunchDetectionPolicy');
+    expect(appDelegateSource).toContain('recordBackgroundEnterForWarmLaunch');
+    expect(appDelegateSource).toContain('clearBackgroundEnterForActiveSession');
+    expect(appDelegateSource).toContain('recordCleanTerminationForWarmLaunch');
     expect(appDelegateSource).toContain('window.__imcodesSplashWarmRestore = true;');
     expect(appDelegateSource).toContain('installWarmRestoreUserScriptIfNeeded');
     expect(appDelegateSource).toContain('guard installedWebView !== webView else { return }');
 
-    // Android Activity recreation (savedInstanceState != null) marks warm restore and is preserved in ProGuard
+    const mainStoryboard = readFileSync(resolve(__dirname, '../ios/App/App/Base.lproj/Main.storyboard'), 'utf8');
+    expect(mainStoryboard).toContain('customClass="IMCodesBridgeViewController"');
+
+    // Android Activity recreation (savedInstanceState != null) + background warm-launch detection mark warm restore and are preserved in ProGuard
     expect(mainActivitySource).toContain('if (savedInstanceState != null)');
+    expect(mainActivitySource).toContain('consumeBackgroundWarmRestore');
+    expect(mainActivitySource).toContain('isWarmRestoreLaunch');
     expect(mainActivitySource).toContain('__imcodesAndroidSplashBridge');
     expect(proguardSource).toContain('-keep class com.im.codes.MainActivity$SplashBridge { *; }');
   });
@@ -233,5 +246,163 @@ describe('startup splash screen contract', () => {
     expect(indexHtml).toMatch(/html\.pro-unlocked\s+\.splash-beam::after\s*\{[^}]*#f5c451/);
     expect(indexHtml).toMatch(/html\.pro-unlocked\s+\.splash-scan\s*\{[^}]*rgba\(245,\s*196,\s*81/);
     expect(appSource).toContain("window.localStorage.setItem('imcodes_pro_theme_unlocked', proThemeUnlocked ? '1' : '0')");
+  });
+
+  it('hides and removes #splash synchronously before first paint for warm restores, reloads, and non-mobile shells without breaking Android single-consume bridge', async () => {
+    const { resolveSplashExitTiming } = await import('../src/html-splash.js');
+    const headScriptMatch = indexHtml.match(/<script>\s*([\s\S]*?)<\/script>\s*<\/head>/);
+    const bodyScriptMatch = indexHtml.match(/<div id="splash">[\s\S]*?<\/div>\s*<script>\s*([\s\S]*?)<\/script>/);
+    const headScript = headScriptMatch?.[1] ?? '';
+    const bodyScript = bodyScriptMatch?.[1] ?? '';
+    expect(headScript).toContain('splash-skip');
+    expect(bodyScript).toContain("getElementById('splash')");
+    expect(indexHtml.indexOf('html.splash-skip #splash')).toBeLessThan(indexHtml.indexOf('<div id="splash">'));
+    expect(indexHtml.indexOf(bodyScript)).toBeLessThan(indexHtml.indexOf('/src/main.tsx'));
+
+    function runPrePaintScripts(opts: {
+      isNativeCap?: boolean;
+      isMacDesktop?: boolean;
+      imcodesDesktop?: boolean;
+      userAgent?: string;
+      warmRestore?: boolean;
+      androidConsumeOnce?: boolean;
+      sessionColdBooted?: string | null;
+      navType?: string;
+      throwStorage?: boolean;
+      throwDataset?: boolean;
+    }) {
+      const classes = new Set<string>();
+      const dataset: Record<string, string> = {};
+      const sessionData: Record<string, string> = {};
+      if (opts.sessionColdBooted != null) {
+        sessionData.imcodes_splash_cold_booted = opts.sessionColdBooted;
+      }
+      let splashRemoved = false;
+      let androidPending = Boolean(opts.androidConsumeOnce);
+
+      const docEl: Record<string, unknown> = {
+        classList: {
+          add: (c: string) => classes.add(c),
+          contains: (c: string) => classes.has(c),
+        },
+      };
+      if (opts.throwDataset) {
+        Object.defineProperty(docEl, 'dataset', {
+          get() {
+            throw new DOMException('restricted', 'SecurityError');
+          },
+        });
+      } else {
+        docEl.dataset = dataset;
+      }
+
+      const fakeDocument = {
+        documentElement: docEl,
+        querySelector: () => null,
+        getElementById: (id: string) => (
+          id === 'splash' && !splashRemoved
+            ? { remove: () => { splashRemoved = true; } }
+            : null
+        ),
+      };
+
+      const fakeWindow: Record<string, unknown> = {
+        navigator: { userAgent: opts.userAgent ?? 'Mozilla/5.0' },
+        Capacitor: opts.isNativeCap ? { isNativePlatform: () => true } : undefined,
+        __IMCODES_NATIVE_HOST__: opts.isMacDesktop ? { isMacDesktop: true } : undefined,
+        imcodesDesktop: opts.imcodesDesktop ? {} : undefined,
+        __imcodesSplashWarmRestore: opts.warmRestore,
+        __imcodesAndroidSplashBridge: opts.androidConsumeOnce !== undefined
+          ? {
+              consumeWarmRestore: () => {
+                if (!androidPending) return false;
+                androidPending = false;
+                return true;
+              },
+            }
+          : undefined,
+        performance: {
+          now: () => 42,
+          getEntriesByType: () => (opts.navType ? [{ type: opts.navType }] : []),
+        },
+      };
+      if (opts.throwStorage) {
+        Object.defineProperty(fakeWindow, 'sessionStorage', {
+          get() {
+            throw new DOMException('restricted', 'SecurityError');
+          },
+        });
+      } else {
+        fakeWindow.sessionStorage = {
+          getItem: (k: string) => sessionData[k] ?? null,
+          setItem: (k: string, v: string) => { sessionData[k] = v; },
+        };
+      }
+
+      new Function('window', 'document', headScript)(fakeWindow, fakeDocument);
+      new Function('window', 'document', bodyScript)(fakeWindow, fakeDocument);
+
+      return {
+        skipped: classes.has('splash-skip'),
+        splashRemoved,
+        datasetSkip: opts.throwDataset ? undefined : dataset.imcodesSplashSkip,
+        androidPending,
+        sessionData,
+        fakeWindow,
+        fakeDocument,
+      };
+    }
+
+    // 1. Mobile native genuine cold launch -> keep #splash visible for 2000ms animation
+    const coldMobile = runPrePaintScripts({ isNativeCap: true, navType: 'navigate' });
+    expect(coldMobile.skipped).toBe(false);
+    expect(coldMobile.splashRemoved).toBe(false);
+    expect(coldMobile.datasetSkip).toBeUndefined();
+
+    // 2. iOS Jetsam / WebContent warm restore -> 0ms pre-paint skip & remove before main.tsx
+    const iosWarm = runPrePaintScripts({ isNativeCap: true, warmRestore: true, navType: 'navigate' });
+    expect(iosWarm.skipped).toBe(true);
+    expect(iosWarm.splashRemoved).toBe(true);
+    expect(iosWarm.datasetSkip).toBe('1');
+    expect(iosWarm.fakeWindow.__imcodesSplashWarmRestore).toBe(true);
+    expect(resolveSplashExitTiming({
+      isNativeMobile: true,
+      win: iosWarm.fakeWindow as never,
+      doc: iosWarm.fakeDocument as never,
+    })).toEqual({ minPaintMs: 0, exitMs: 0, immediate: true });
+    expect(iosWarm.fakeWindow.__imcodesSplashWarmRestore).toBeUndefined();
+
+    // 3. Android single-consume SplashBridge -> cached so html-splash.ts also sees warm restore (no 2000ms race!)
+    const androidWarm = runPrePaintScripts({ isNativeCap: true, androidConsumeOnce: true, navType: 'navigate' });
+    expect(androidWarm.skipped).toBe(true);
+    expect(androidWarm.splashRemoved).toBe(true);
+    expect(androidWarm.androidPending).toBe(false);
+    expect(androidWarm.fakeWindow.__imcodesSplashWarmRestore).toBe(true);
+    expect(resolveSplashExitTiming({
+      isNativeMobile: true,
+      win: androidWarm.fakeWindow as never,
+      doc: androidWarm.fakeDocument as never,
+    })).toEqual({ minPaintMs: 0, exitMs: 0, immediate: true });
+
+    // 4. Mobile intra-session reload & navigation reload -> skip immediately
+    const sessionReload = runPrePaintScripts({ isNativeCap: true, sessionColdBooted: '1', navType: 'navigate' });
+    expect(sessionReload.skipped).toBe(true);
+    expect(sessionReload.splashRemoved).toBe(true);
+    const navReload = runPrePaintScripts({ isNativeCap: true, navType: 'reload' });
+    expect(navReload.skipped).toBe(true);
+    expect(navReload.splashRemoved).toBe(true);
+
+    // 5. Web browser, Mac Desktop, Electron PC App -> skip immediately before first paint
+    expect(runPrePaintScripts({ isNativeCap: false }).splashRemoved).toBe(true);
+    expect(runPrePaintScripts({ isNativeCap: true, isMacDesktop: true }).splashRemoved).toBe(true);
+    expect(runPrePaintScripts({ isNativeCap: false, imcodesDesktop: true }).splashRemoved).toBe(true);
+
+    // 6. Restricted storage/dataset getters -> never throw, degrade gracefully
+    const restrictedCold = runPrePaintScripts({ isNativeCap: true, throwStorage: true, throwDataset: true });
+    expect(restrictedCold.skipped).toBe(false);
+    expect(restrictedCold.splashRemoved).toBe(false);
+    const restrictedWarm = runPrePaintScripts({ isNativeCap: true, warmRestore: true, throwStorage: true, throwDataset: true });
+    expect(restrictedWarm.skipped).toBe(true);
+    expect(restrictedWarm.splashRemoved).toBe(true);
   });
 });

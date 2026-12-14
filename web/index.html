@@ -30,6 +30,7 @@
         transition: opacity 0.08s ease, visibility 0.08s ease;
       }
       #splash.splash-exit { opacity: 0; visibility: hidden; pointer-events: none; }
+      html.splash-skip #splash { display: none !important; }
 
       /* Scanline overlay */
       #splash::before {
@@ -340,13 +341,72 @@
     </style>
     <script>
       try {
-        window.__imcodesSplashFirstPaintMs = (typeof performance !== 'undefined' && typeof performance.now === 'function')
-          ? performance.now()
+        var win = window;
+        var perf = win && win.performance;
+        win.__imcodesSplashFirstPaintMs = (perf && typeof perf.now === 'function')
+          ? perf.now()
           : 0;
+      } catch (e) {}
+      try {
+        var docElPro = document.documentElement;
         if (window.localStorage && window.localStorage.getItem('imcodes_pro_theme_unlocked') === '1') {
-          document.documentElement.classList.add('pro-unlocked');
+          docElPro.classList.add('pro-unlocked');
           var themeMeta = document.querySelector('meta[name="theme-color"]');
           if (themeMeta) themeMeta.setAttribute('content', '#080b10');
+        }
+      } catch (e) {}
+      try {
+        var w = window;
+        var docEl = document.documentElement;
+        var cap = w && w.Capacitor;
+        var isNativeCap = !!(cap && typeof cap.isNativePlatform === 'function' && cap.isNativePlatform());
+        var isMacDesktop = !!(w && w.__IMCODES_NATIVE_HOST__ && w.__IMCODES_NATIVE_HOST__.isMacDesktop === true);
+        var nav = w && w.navigator;
+        var isPcApp = !!(w && (w.imcodesDesktop || (nav && /\bElectron\//i.test(nav.userAgent || ''))));
+        var isNativeMobile = isNativeCap && !isMacDesktop && !isPcApp;
+
+        var nativeWarmRestore = false;
+        try {
+          if (w && w.__imcodesSplashWarmRestore === true) {
+            nativeWarmRestore = true;
+          }
+        } catch (e) {}
+        if (!nativeWarmRestore) {
+          try {
+            var androidBridge = w && w.__imcodesAndroidSplashBridge;
+            if (androidBridge && typeof androidBridge.consumeWarmRestore === 'function' && androidBridge.consumeWarmRestore() === true) {
+              nativeWarmRestore = true;
+              try { w.__imcodesSplashWarmRestore = true; } catch (e) {}
+            }
+          } catch (e) {}
+        }
+
+        var sessionColdBooted = false;
+        try {
+          var ss = w && w.sessionStorage;
+          sessionColdBooted = !!(ss && ss.getItem('imcodes_splash_cold_booted') === '1');
+        } catch (e) {}
+
+        var isNavReload = false;
+        try {
+          var p = w && w.performance;
+          var entries = p && typeof p.getEntriesByType === 'function' ? p.getEntriesByType('navigation') : null;
+          isNavReload = !!(entries && entries[0] && entries[0].type === 'reload');
+        } catch (e) {}
+
+        if (!isNativeMobile || nativeWarmRestore || sessionColdBooted || isNavReload) {
+          if (isNativeMobile) {
+            try {
+              var ssSet = w && w.sessionStorage;
+              if (ssSet && typeof ssSet.setItem === 'function') ssSet.setItem('imcodes_splash_cold_booted', '1');
+            } catch (e) {}
+          }
+          if (docEl && docEl.classList && typeof docEl.classList.add === 'function') {
+            docEl.classList.add('splash-skip');
+          }
+          if (docEl && docEl.dataset) {
+            docEl.dataset.imcodesSplashSkip = '1';
+          }
         }
       } catch (e) {}
     </script>
@@ -406,6 +466,14 @@
       <div class="splash-pro-pill" aria-hidden="true">PRO</div>
       <div class="splash-beam"></div>
     </div>
+    <script>
+      try {
+        if (document.documentElement && document.documentElement.classList && document.documentElement.classList.contains('splash-skip')) {
+          var splashEl = document.getElementById('splash');
+          if (splashEl && typeof splashEl.remove === 'function') splashEl.remove();
+        }
+      } catch (e) {}
+    </script>
     <div id="app"></div>
     <script type="module" src="/src/remote-desktop-invite-bootstrap-entry.ts"></script>
     <script type="module" src="/src/main.tsx"></script>

@@ -3574,16 +3574,25 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // - Mobile native cold launch: display for 2000ms from first paint, then fade out (80ms).
   // - Warm restores, reloads, native callbacks, and desktop/web: 0ms immediate removal once ready.
   useEffect(() => {
+    const ensureTiming = () => {
+      if (splashTimingRef.current === null) {
+        splashTimingRef.current = resolveSplashExitTiming({
+          nativeCallback: Boolean(nativeCallback),
+          isNativeMobile: isNative() && !isNativeMacDesktop() && !isPcAppDesktop(),
+        });
+      }
+      return splashTimingRef.current;
+    };
     const splash = document.getElementById('splash');
-    if (!splash) { setSplashDone(true); return; }
-    if (splashTimingRef.current === null) {
-      splashTimingRef.current = resolveSplashExitTiming({
-        nativeCallback: Boolean(nativeCallback),
-        isNativeMobile: isNative() && !isNativeMacDesktop() && !isPcAppDesktop(),
-      });
+    if (!splash) {
+      if (document.documentElement?.dataset?.imcodesSplashSkip === '1') {
+        ensureTiming();
+      }
+      setSplashDone(true);
+      return;
     }
+    const timing = ensureTiming();
     if (!nativeReady && !nativeCallback) return;
-    const timing = splashTimingRef.current;
     if (nativeCallback || timing.immediate) {
       splash.remove();
       setSplashDone(true);

@@ -12,6 +12,13 @@ import IMCodesProKit
 import ImcodesProPlugin
 #endif
 
+final class IMCodesBridgeViewController: CAPBridgeViewController {
+    override func capacitorDidLoad() {
+        super.capacitorDidLoad()
+        AppDelegate.shared?.prepareWebViewBeforeInitialLoad(bridge?.webView)
+    }
+}
+
 @UIApplicationMain
 class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterDelegate {
 
@@ -20,6 +27,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     private var shouldResetOtaBasePathOnAttach = false
     private var didRegisterLocalPlugins = false
     private var configuredWebViewId: ObjectIdentifier?
+    private weak var warmRestoreUserScriptWebView: WKWebView?
+    private var launchedAsWarmRestore: Bool?
     private var webContentNavigationProxy: WebContentNavigationProxy?
     private let webContentCrashTracker = WebContentTerminationTracker()
     private var keyboardObserverTokens: [NSObjectProtocol] = []
@@ -55,6 +64,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         Self.shared = self
+        _ = resolveLaunchedAsWarmRestore()
         UserDefaults.standard.register(defaults: ["WebAutomaticTextReplacementEnabled": false])
         // Set notification delegate so push notifications display in foreground
         UNUserNotificationCenter.current().delegate = self
@@ -253,6 +263,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     }
 
     func handleSceneDidEnterBackground() {
+        Self.recordBackgroundEnterForWarmLaunch()
         self.captureResumeSnapshotIfNeeded()
         // Routine app switching only triggers lightweight background trimming so returning
         // to the foreground keeps active/recent chats warm instead of wiping caches.
@@ -284,6 +295,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     }
 
     func handleSceneDidBecomeActive(window sceneWindow: UIWindow? = nil) {
+        Self.clearBackgroundEnterForActiveSession()
         if let sceneWindow, self.window !== sceneWindow {
             attachSceneWindow(sceneWindow)
         }
@@ -349,6 +361,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
 
     func applicationWillTerminate(_ application: UIApplication) {
         // Called when the application is about to terminate. Save data if appropriate. See also applicationDidEnterBackground:.
+        Self.recordCleanTerminationForWarmLaunch()
     }
 
     func applicationDidReceiveMemoryWarning(_ application: UIApplication) {
@@ -435,6 +448,61 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         completionHandler()
     }
 
+    func prepareWebViewBeforeInitialLoad(_ webView: WKWebView?) {
+        self.registerLocalPluginsIfNeeded(refreshHostSignalIfConfigured: false)
+        if let webView, resolveLaunchedAsWarmRestore() {
+            WebContentNavigationProxy.installWarmRestoreUserScriptIfNeeded(
+                on: webView,
+                installedWebView: &warmRestoreUserScriptWebView
+            )
+        }
+    }
+
+    private func resolveLaunchedAsWarmRestore() -> Bool {
+        if let cached = launchedAsWarmRestore {
+            return cached
+        }
+        let resolved = Self.consumeLaunchedAsWarmRestore()
+        launchedAsWarmRestore = resolved
+        return resolved
+    }
+
+    private static let lastBackgroundAtDefaultsKey = "imcodes_last_background_at"
+    private static let cleanTerminatedDefaultsKey = "imcodes_clean_terminated"
+
+    static func recordBackgroundEnterForWarmLaunch(
+        defaults: UserDefaults = .standard,
+        now: TimeInterval = Date().timeIntervalSince1970
+    ) {
+        defaults.set(now, forKey: lastBackgroundAtDefaultsKey)
+        defaults.set(false, forKey: cleanTerminatedDefaultsKey)
+    }
+
+    static func clearBackgroundEnterForActiveSession(defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: lastBackgroundAtDefaultsKey)
+    }
+
+    static func recordCleanTerminationForWarmLaunch(defaults: UserDefaults = .standard) {
+        defaults.set(true, forKey: cleanTerminatedDefaultsKey)
+        defaults.removeObject(forKey: lastBackgroundAtDefaultsKey)
+    }
+
+    static func consumeLaunchedAsWarmRestore(
+        defaults: UserDefaults = .standard,
+        now: TimeInterval = Date().timeIntervalSince1970
+    ) -> Bool {
+        let lastBackgroundAt = defaults.object(forKey: lastBackgroundAtDefaultsKey) as? Double
+        let cleanTerminated = defaults.bool(forKey: cleanTerminatedDefaultsKey)
+        let isWarm = WarmLaunchDetectionPolicy.isWarmRestoreLaunch(
+            lastBackgroundAt: lastBackgroundAt,
+            cleanTerminated: cleanTerminated,
+            now: now
+        )
+        defaults.removeObject(forKey: lastBackgroundAtDefaultsKey)
+        defaults.set(false, forKey: cleanTerminatedDefaultsKey)
+        return isWarm
+    }
+
     private func registerLocalPluginsIfNeeded(refreshHostSignalIfConfigured: Bool = true) {
         guard let vc = window?.rootViewController as? CAPBridgeViewController,
               let bridge = vc.bridge else {
@@ -468,6 +536,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             if configuredWebViewId != webViewId {
                 self.clearResumeSnapshotCover(reason: .webViewChanged)
                 configureInputChrome(webView)
+                if resolveLaunchedAsWarmRestore() {
+                    WebContentNavigationProxy.installWarmRestoreUserScriptIfNeeded(
+                        on: webView,
+                        installedWebView: &warmRestoreUserScriptWebView
+                    )
+                }
                 configuredWebViewId = webViewId
             } else if ResumeSnapshotBridgePolicy.shouldInjectHostSignalOnBecomeActive(
                 isMacDesktop: Self.currentMacHostFlags().isMacDesktop,
@@ -492,6 +566,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         let proxy = WebContentNavigationProxy(
             wrapping: existingDelegate,
             tracker: webContentCrashTracker,
+            isWarmRestoreScriptInstalled: { [weak self] targetWebView in
+                self?.warmRestoreUserScriptWebView === targetWebView
+            },
+            onWarmRestoreScriptInstalled: { [weak self] targetWebView in
+                self?.warmRestoreUserScriptWebView = targetWebView
+            },
             onProcessTerminated: { [weak self] in
                 DispatchQueue.main.async {
                     self?.clearResumeSnapshotCover(reason: .webProcessTerminated)
@@ -1453,26 +1533,48 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         }
     }
 
+    struct WarmLaunchDetectionPolicy {
+        static let defaultMaxBackgroundAgeSeconds: TimeInterval = 12 * 60 * 60
+
+        static func isWarmRestoreLaunch(
+            lastBackgroundAt: TimeInterval?,
+            cleanTerminated: Bool,
+            now: TimeInterval,
+            maxAgeSeconds: TimeInterval = defaultMaxBackgroundAgeSeconds
+        ) -> Bool {
+            guard !cleanTerminated else { return false }
+            guard let lastBackgroundAt, lastBackgroundAt > 0 else { return false }
+            let elapsed = now - lastBackgroundAt
+            return elapsed >= 0 && elapsed <= maxAgeSeconds
+        }
+    }
+
     private final class WebContentNavigationProxy: NSObject, WKNavigationDelegate {
         private static let warmRestoreScriptSource = "window.__imcodesSplashWarmRestore = true;"
 
         weak var wrappedDelegate: WKNavigationDelegate?
         private let tracker: WebContentTerminationTracker
+        private let isWarmRestoreScriptInstalled: ((WKWebView) -> Bool)?
+        private let onWarmRestoreScriptInstalled: ((WKWebView) -> Void)?
         private let onProcessTerminated: (() -> Void)?
         private weak var warmRestoreScriptWebView: WKWebView?
 
         init(
             wrapping delegate: WKNavigationDelegate?,
             tracker: WebContentTerminationTracker,
+            isWarmRestoreScriptInstalled: ((WKWebView) -> Bool)? = nil,
+            onWarmRestoreScriptInstalled: ((WKWebView) -> Void)? = nil,
             onProcessTerminated: (() -> Void)? = nil
         ) {
             self.wrappedDelegate = delegate
             self.tracker = tracker
+            self.isWarmRestoreScriptInstalled = isWarmRestoreScriptInstalled
+            self.onWarmRestoreScriptInstalled = onWarmRestoreScriptInstalled
             self.onProcessTerminated = onProcessTerminated
             super.init()
         }
 
-        private static func installWarmRestoreUserScriptIfNeeded(
+        static func installWarmRestoreUserScriptIfNeeded(
             on webView: WKWebView,
             installedWebView: inout WKWebView?
         ) {
@@ -1513,7 +1615,10 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
                 os_log("WKWebContent terminated repeatedly; skipping auto-reload to avoid crash loop", type: .error)
                 return
             }
-            Self.installWarmRestoreUserScriptIfNeeded(on: webView, installedWebView: &warmRestoreScriptWebView)
+            if isWarmRestoreScriptInstalled?(webView) != true {
+                Self.installWarmRestoreUserScriptIfNeeded(on: webView, installedWebView: &warmRestoreScriptWebView)
+                onWarmRestoreScriptInstalled?(webView)
+            }
             if let wrappedDelegate,
                wrappedDelegate.responds(to: #selector(WKNavigationDelegate.webViewWebContentProcessDidTerminate(_:))) {
                 wrappedDelegate.webViewWebContentProcessDidTerminate?(webView)
