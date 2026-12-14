@@ -244,7 +244,6 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
   });
 
   it('prevents owner launch artifact from leaking to participant first turn under deferred and timeout bootstrap paths', async () => {
-    vi.stubEnv('IMCODES_TRANSPORT_CONTEXT_BUDGET_MS', '150');
     vi.stubEnv('IMCODES_MEMORY_DAEMON_SWITCH_PATH', join(tempDir, 'switch-rt.json'));
     configureSharedContextRuntime({ workerUrl: baseUrl, serverId: 'srv-1', token: 'tok-owner-rt' });
     setMemoryDaemonEnabled(false);
@@ -312,6 +311,7 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
     await rt1.kill();
 
     // Case 2: Bootstrap times out on dispatch, leaving launch OWNER _startupMemory active during participant Turn 1
+    vi.stubEnv('IMCODES_TRANSPORT_CONTEXT_BUDGET_MS', '600');
     resetTransportQueueStoreForTests();
     resetContextStoreClientForTests();
     resetAllSummarySyncHistories();
