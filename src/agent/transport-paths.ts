@@ -1774,6 +1774,115 @@ function collectReferencedBatchVars(rawToken: string): string[] {
   return keys;
 }
 
+function parseNpmCmdShimProgBlock(
+  lines: readonly string[],
+  startIndex: number,
+  dp0: string,
+  vars: Record<string, string>,
+  taintedVars: ReadonlySet<string>,
+): { endIndex: number; resolvedProg: string } | null {
+  const headerMatch = lines[startIndex]?.trim().match(/^if\s+exist\s+("(?:[^"\r\n]+)"|[^\s(]+)\s*\(\s*$/i);
+  if (!headerMatch) return null;
+
+  const rawProbe = headerMatch[1]!.replace(/^"(.*)"$/, '$1').trim();
+  if (!rawProbe) return null;
+  const probeRefVars = collectReferencedBatchVars(rawProbe);
+  if (probeRefVars.some((ref) => taintedVars.has(ref))) return null;
+  const probePath = normalizeBatchPath(expandBatchString(rawProbe, dp0, vars));
+  if (baseNameSmart(probePath).toLowerCase() !== 'node.exe') return null;
+  if (!isWithinAllowedWrapperBoundary(dp0, probePath, true)) return null;
+
+  let elseIndex = -1;
+  let endIndex = -1;
+  const maxScan = Math.min(lines.length, startIndex + 12);
+  for (let i = startIndex + 1; i < maxScan; i += 1) {
+    const t = lines[i]!.trim();
+    if (elseIndex === -1 && /^\)\s*else\s*\(\s*$/i.test(t)) {
+      elseIndex = i;
+      continue;
+    }
+    if (elseIndex !== -1 && t === ')') {
+      endIndex = i;
+      break;
+    }
+  }
+  if (elseIndex === -1 || endIndex === -1) return null;
+
+  const thenLines = lines.slice(startIndex + 1, elseIndex).map((l) => l.trim()).filter(Boolean);
+  const elseLines = lines.slice(elseIndex + 1, endIndex).map((l) => l.trim()).filter(Boolean);
+  if (thenLines.length !== 1 || elseLines.length === 0) return null;
+
+  const parseProgSet = (line: string): string | null => {
+    const m = line.match(/^set\s+(?:"_prog=([^"\r\n]*)"|_prog=([^\r\n]+))$/i);
+    return m ? (m[1] ?? m[2] ?? '').trim() : null;
+  };
+
+  const thenRawVal = parseProgSet(thenLines[0]!);
+  if (!thenRawVal) return null;
+  if (collectReferencedBatchVars(thenRawVal).some((ref) => taintedVars.has(ref))) return null;
+  const thenExpanded = normalizeBatchPath(expandBatchString(thenRawVal, dp0, vars));
+  if (thenExpanded.replace(/\//g, '\\').toLowerCase() !== probePath.replace(/\//g, '\\').toLowerCase()) {
+    return null;
+  }
+
+  let sawElseProg = false;
+  for (const line of elseLines) {
+    const elseProgVal = parseProgSet(line);
+    if (elseProgVal !== null) {
+      if (sawElseProg || !/^node(?:\.exe)?$/i.test(elseProgVal)) return null;
+      sawElseProg = true;
+      continue;
+    }
+    if (/^set\s+(?:"?pathext=[^"\r\n]*"?)$/i.test(line)) continue;
+    return null;
+  }
+  if (!sawElseProg) return null;
+
+  return {
+    endIndex,
+    resolvedProg: isRegularFileSync(probePath) ? probePath : 'node',
+  };
+}
+
+function applyBatchSetStatement(
+  trimmed: string,
+  dp0: string,
+  vars: Record<string, string>,
+  taintedVars: Set<string>,
+): boolean {
+  const setMatch = trimmed.match(/^set\s+(?:"([A-Za-z_][A-Za-z0-9_]*)=([^"]*)"|([A-Za-z_][A-Za-z0-9_]*)=([^\r\n]+?))$/i);
+  if (!setMatch) return false;
+  const key = (setMatch[1] ?? setMatch[3] ?? '').toUpperCase();
+  const rawVal = (setMatch[2] ?? setMatch[4] ?? '').trim();
+  if (key && rawVal) {
+    const refVars = collectReferencedBatchVars(rawVal);
+    const expanded = normalizeBatchPath(expandBatchString(rawVal, dp0, vars));
+    vars[key] = expanded;
+    if (
+      refVars.some((ref) => taintedVars.has(ref))
+      || ((/^%(?:~dp0|dp0%)/i.test(rawVal) || rawVal.includes('..') || !isAbsoluteSmart(rawVal))
+        && !isWithinAllowedWrapperBoundary(dp0, expanded, true))
+    ) {
+      taintedVars.add(key);
+    } else {
+      taintedVars.delete(key);
+    }
+  }
+  return true;
+}
+
+function detectNpmCmdShimBlockExecutable(lines: readonly string[], dp0: string): string | null {
+  const vars: Record<string, string> = {};
+  const taintedVars = new Set<string>();
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i]!.trim();
+    if (applyBatchSetStatement(trimmed, dp0, vars, taintedVars)) continue;
+    const block = parseNpmCmdShimProgBlock(lines, i, dp0, vars, taintedVars);
+    if (block) return block.resolvedProg !== 'node' ? block.resolvedProg : null;
+  }
+  return null;
+}
+
 /**
  * Unwrap Windows `.cmd`/`.bat` launchers into a direct `(executable, prependArgs)` target:
  * - standard npm `.cmd` shims (including extensionless Node bin scripts)
@@ -1791,12 +1900,6 @@ export function resolveWindowsCmdWrapper(
   if (!visitKey || visited.has(visitKey)) return null;
   visited.add(visitKey);
 
-  const npmResult = parseNpmCmdShimResult(cmdPath);
-  if (npmResult.status === 'rejected') return null;
-  if (npmResult.status === 'matched') {
-    return { executable: process.execPath, prependArgs: [npmResult.script] };
-  }
-
   let content: string;
   try {
     content = readFileSync(cmdPath, 'utf8');
@@ -1805,13 +1908,28 @@ export function resolveWindowsCmdWrapper(
   }
 
   const dp0 = dirnameSmart(cmdPath);
+  const lines = content.split(/\r?\n/);
+  const npmResult = parseNpmCmdShimResult(cmdPath);
+  if (npmResult.status === 'rejected') return null;
+  if (npmResult.status === 'matched') {
+    const localNodeExe = detectNpmCmdShimBlockExecutable(lines, dp0);
+    return { executable: localNodeExe ?? process.execPath, prependArgs: [npmResult.script] };
+  }
+
   const vars: Record<string, string> = {};
   const taintedVars = new Set<string>();
-  const lines = content.split(/\r?\n/);
 
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+    const trimmed = lines[lineIdx]!.trim();
     if (!trimmed || /^(@?rem\b|::)/i.test(trimmed)) continue;
+
+    const progBlock = parseNpmCmdShimProgBlock(lines, lineIdx, dp0, vars, taintedVars);
+    if (progBlock) {
+      vars['_PROG'] = progBlock.resolvedProg;
+      taintedVars.delete('_PROG');
+      lineIdx = progBlock.endIndex;
+      continue;
+    }
 
     const stripSlashMatch = trimmed.match(/^if\s+"%([A-Za-z_][A-Za-z0-9_]*):~-1%"\s*==\s*"\\"\s+set\s+"?\1=[^"]*"?/i);
     if (stripSlashMatch) {
@@ -1822,26 +1940,7 @@ export function resolveWindowsCmdWrapper(
       continue;
     }
 
-    const setMatch = trimmed.match(/^set\s+(?:"([A-Za-z_][A-Za-z0-9_]*)=([^"]*)"|([A-Za-z_][A-Za-z0-9_]*)=([^\r\n]+?))$/i);
-    if (setMatch) {
-      const key = (setMatch[1] ?? setMatch[3] ?? '').toUpperCase();
-      const rawVal = (setMatch[2] ?? setMatch[4] ?? '').trim();
-      if (key && rawVal) {
-        const refVars = collectReferencedBatchVars(rawVal);
-        const expanded = normalizeBatchPath(expandBatchString(rawVal, dp0, vars));
-        vars[key] = expanded;
-        if (
-          refVars.some((ref) => taintedVars.has(ref))
-          || ((/^%(?:~dp0|dp0%)/i.test(rawVal) || rawVal.includes('..') || !isAbsoluteSmart(rawVal))
-            && !isWithinAllowedWrapperBoundary(dp0, expanded, true))
-        ) {
-          taintedVars.add(key);
-        } else {
-          taintedVars.delete(key);
-        }
-      }
-      continue;
-    }
+    if (applyBatchSetStatement(trimmed, dp0, vars, taintedVars)) continue;
 
     if (/^(@?echo|setlocal|endlocal|goto|exit|if\s+errorlevel)\b/i.test(trimmed) && !NPM_CMD_SHIM_PREAMBLE_RE.test(trimmed)) continue;
 

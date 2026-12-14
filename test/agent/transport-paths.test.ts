@@ -1260,4 +1260,108 @@ describe('Windows .cmd unwrapping, prepareSpawnCommand, and Grok/Cursor agent co
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('resolves full npm cmd-shim IF EXIST/ELSE _prog template with fixed flags, local node.exe vs process.execPath, and multiline prompts', () => {
+    const tmpDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'win-full-cmd-shim-'));
+    const buildFullNpmShim = (invokeLine: string): string =>
+      '@ECHO off\r\n' +
+      'GOTO start\r\n' +
+      ':find_dp0\r\n' +
+      'SET dp0=%~dp0\r\n' +
+      'EXIT /b\r\n' +
+      ':start\r\n' +
+      'SETLOCAL\r\n' +
+      'CALL :find_dp0\r\n' +
+      '\r\n' +
+      'IF EXIST "%dp0%\\node.exe" (\r\n' +
+      '  SET "_prog=%dp0%\\node.exe"\r\n' +
+      ') ELSE (\r\n' +
+      '  SET "_prog=node"\r\n' +
+      '  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n' +
+      ')\r\n' +
+      '\r\n' +
+      `endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & ${invokeLine}\r\n`;
+
+    try {
+      const noNodePrefix = path.join(tmpDir, 'no-local-node');
+      const noNodeBinDir = path.join(noNodePrefix, 'node_modules', '@scope', 'pkg', 'bin');
+      fs.mkdirSync(noNodeBinDir, { recursive: true });
+      const jsTarget = path.join(noNodeBinDir, 'cli.js');
+      const extTarget = path.join(noNodeBinDir, 'codebuddy');
+      fs.writeFileSync(jsTarget, 'console.log("ok");\n');
+      fs.writeFileSync(extTarget, '#!/usr/bin/env node --no-warnings\n');
+
+      // 1. No local node.exe -> resolves bare `node` to process.execPath and preserves pre/post flags + multiline prompt
+      for (const [name, relTarget, expectedTarget] of [
+        ['cli-fixed.cmd', 'node_modules\\@scope\\pkg\\bin\\cli.js', jsTarget],
+        ['ext-fixed.cmd', 'node_modules\\@scope\\pkg\\bin\\codebuddy', extTarget],
+      ] as const) {
+        const shim = path.join(noNodePrefix, name);
+        fs.writeFileSync(shim, buildFullNpmShim(`"%_prog%" --no-warnings "%dp0%\\${relTarget}" --fixed %*`));
+        expect(parseNpmCmdShim(shim)).toBeNull();
+        const resolved = resolveExecutableForSpawn(shim, {}, 'win32');
+        expect(resolved).toEqual({
+          executable: process.execPath,
+          prependArgs: ['--no-warnings', expectedTarget, '--fixed'],
+        });
+        expect(prepareSpawnCommand(resolved, ['line1\nline2'], {}, 'win32')).toEqual({
+          command: process.execPath,
+          args: ['--no-warnings', expectedTarget, '--fixed', 'line1\nline2'],
+        });
+      }
+
+      // Non-trailing %* inside full npm template stays wrapped (ComSpec fallback)
+      const tailShim = path.join(noNodePrefix, 'tail.cmd');
+      fs.writeFileSync(tailShim, buildFullNpmShim('"%_prog%" --no-warnings "%dp0%\\node_modules\\@scope\\pkg\\bin\\cli.js" %* --tail'));
+      expect(parseNpmCmdShim(tailShim)).toBeNull();
+      expect(resolveWindowsCmdWrapper(tailShim)).toBeNull();
+
+      // 2. With local dp0\node.exe present -> IF EXIST condition selects local node.exe for both fixed-arg and plain shims
+      const localNodePrefix = path.join(tmpDir, 'with-local-node');
+      const localBinDir = path.join(localNodePrefix, 'node_modules', '@scope', 'pkg', 'bin');
+      fs.mkdirSync(localBinDir, { recursive: true });
+      const localNodeExe = path.join(localNodePrefix, 'node.exe');
+      const localJsTarget = path.join(localBinDir, 'cli.js');
+      const localExtTarget = path.join(localBinDir, 'codebuddy');
+      fs.writeFileSync(localNodeExe, 'MZfake');
+      fs.writeFileSync(localJsTarget, 'console.log("ok");\n');
+      fs.writeFileSync(localExtTarget, '#!/usr/bin/env node --no-warnings\n');
+
+      for (const [name, relTarget, expectedTarget] of [
+        ['cli-local-fixed.cmd', 'node_modules\\@scope\\pkg\\bin\\cli.js', localJsTarget],
+        ['ext-local-fixed.cmd', 'node_modules\\@scope\\pkg\\bin\\codebuddy', localExtTarget],
+      ] as const) {
+        const shim = path.join(localNodePrefix, name);
+        fs.writeFileSync(shim, buildFullNpmShim(`"%_prog%" --no-warnings "%dp0%\\${relTarget}" --fixed %*`));
+        expect(resolveExecutableForSpawn(shim, {}, 'win32')).toEqual({
+          executable: localNodeExe,
+          prependArgs: ['--no-warnings', expectedTarget, '--fixed'],
+        });
+      }
+
+      const plainLocalShim = path.join(localNodePrefix, 'cli-local-plain.cmd');
+      fs.writeFileSync(plainLocalShim, buildFullNpmShim('"%_prog%"  "%dp0%\\node_modules\\@scope\\pkg\\bin\\cli.js" %*'));
+      expect(parseNpmCmdShim(plainLocalShim)).toBe(localJsTarget);
+      expect(resolveExecutableForSpawn(plainLocalShim, {}, 'win32')).toEqual({
+        executable: localNodeExe,
+        prependArgs: [localJsTarget],
+      });
+
+      // 3. Tampered IF EXIST / ELSE _prog paths must stay rejected (never granted template trust)
+      const evilProgShim = path.join(noNodePrefix, 'evil-prog.cmd');
+      fs.writeFileSync(
+        evilProgShim,
+        '@ECHO off\r\n' +
+        'IF EXIST "%dp0%\\node.exe" (\r\n' +
+        '  SET "_prog=%dp0%\\node.exe"\r\n' +
+        ') ELSE (\r\n' +
+        '  SET "_prog=..\\..\\evil"\r\n' +
+        ')\r\n' +
+        'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" --no-warnings "%dp0%\\node_modules\\@scope\\pkg\\bin\\cli.js" %*\r\n',
+      );
+      expect(resolveWindowsCmdWrapper(evilProgShim)).toBeNull();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
