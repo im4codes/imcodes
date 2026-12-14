@@ -33,6 +33,13 @@ import { OPENCODE_SDK_EFFORT_LEVELS } from '../../shared/effort-levels.js';
 import { SESSION_CONTROL_METADATA_COMMAND_FIELD } from '../../shared/session-control-commands.js';
 import { DEFAULT_OPENCODE_MODEL_ID } from '../../src/shared/models/options.js';
 import logger from '../../src/util/logger.js';
+import { removeSession, upsertSession, type SessionRecord } from '../../src/store/session-store.js';
+import { TaskPairStore, setTaskPairStoreForTests } from '../../src/daemon/task-pairs/store.js';
+import { putTaskPairFixture } from '../helpers/task-pair-fixture.js';
+import { evaluatePairMainCheckoutGitWrite, mainCheckoutWriteRefusal, resetPairMainCheckoutWriteNoticesForTests } from '../../src/daemon/task-pairs/main-checkout-write-guard.js';
+import { resetTaskPairFocusForTests, setTaskPairDeliveryDepsForTests } from '../../src/daemon/task-pairs/delivery.js';
+import { evaluateParticipantToolAccess } from '../../src/daemon/participant-privacy-guard.js';
+import type { TaskPairState } from '../../shared/task-pair.js';
 
 vi.mock('../../src/util/logger.js', () => ({
   default: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
@@ -7076,5 +7083,376 @@ function atomicWritePidScriptSnippet(targetFileExpr: string): string {
       answer: { q1: 'A' },
     });
     await provider.disconnect();
+  });
+
+  it('downgrades persisted v2 global allow on dangerouslySkipPermissions:false restore, reuse, reconnect, and keeps fences/denies', async () => {
+    const evalV2Perm = (
+      rules: Array<{ action: string; resource: string; effect: string }>,
+      action: string,
+      resource = '*',
+    ) => {
+      for (let i = rules.length - 1; i >= 0; i--) {
+        const r = rules[i]!;
+        const matchAction = r.action === '*' || r.action === action;
+        const matchRes = r.resource === '*'
+          || r.resource === resource
+          || (r.resource.endsWith('/*') && resource.startsWith(r.resource.slice(0, -1)));
+        if (matchAction && matchRes) return r.effect;
+      }
+      return 'allow';
+    };
+
+    const storedSessions = new Map<string, {
+      id: string;
+      permissions: Array<{ action: string; resource: string; effect: string }>;
+    }>();
+
+    const makeStatefulClient = () => {
+      const queue = createAsyncQueue<Record<string, any>>();
+      const replies: Array<{ sessionID: string; requestID: string; decision: string }> = [];
+      const client = {
+        sessions: {
+          create: vi.fn(async (input: any) => {
+            const id = 'ses-v2-downgrade-1';
+            storedSessions.set(id, { id, permissions: [...(input.permissions ?? [])] });
+            return { id, permissions: [...(input.permissions ?? [])] };
+          }),
+          get: vi.fn(async ({ sessionID }: { sessionID: string }) => {
+            const found = storedSessions.get(sessionID);
+            if (!found) throw Object.assign(new Error('not found'), { status: 404 });
+            return { id: found.id, permissions: [...found.permissions] };
+          }),
+          prompt: vi.fn(async () => ({})),
+        },
+        session: {
+          list: vi.fn(async () => ({ data: [...storedSessions.values()] })),
+          update: vi.fn(async ({ sessionID, permissions }: any) => {
+            const found = storedSessions.get(sessionID);
+            if (found && Array.isArray(permissions)) found.permissions = [...permissions];
+          }),
+          switchModel: vi.fn(async () => ({})),
+          compact: vi.fn(async () => ({})),
+          interrupt: vi.fn(async () => ({})),
+          message: { get: vi.fn(async () => { const e: any = new Error('404'); e.status = 404; throw e; }) },
+        },
+        message: { list: vi.fn(async () => ({ data: [] })) },
+        provider: { list: vi.fn(async () => ({ data: [] })) },
+        model: { list: vi.fn(async () => ({ data: [] })), default: vi.fn(async () => ({ data: null })) },
+        mcp: { add: vi.fn(async () => ({})), list: vi.fn(async () => ({ data: [] })) },
+        permission: {
+          reply: vi.fn(async (arg: any) => { replies.push(arg); }),
+        },
+        events: { subscribe: vi.fn(async () => ({ stream: queue.stream })) },
+      };
+      return { queue, replies, client };
+    };
+
+    const h1 = makeStatefulClient();
+    openCodeSdkRuntimeHooks.start = vi.fn(async (options) => {
+      options.signal.addEventListener('abort', h1.queue.close, { once: true });
+      return { client: h1.client as any, server: { url: 'http://127.0.0.1:42901', close: vi.fn(async () => h1.queue.close()) } };
+    });
+
+    // 1. Default unguarded create writes global allow
+    const pDefault = new OpenCodeSdkProvider();
+    await pDefault.connect({});
+    await pDefault.createSession({ sessionKey: 'r-v2-default', cwd: '/tmp/project' });
+    expect(storedSessions.get('ses-v2-downgrade-1')?.permissions).toEqual([
+      { action: '*', resource: '*', effect: 'allow' },
+    ]);
+
+    // 1b. Same-route reuse (!fresh) with dangerouslySkipPermissions:false updates persisted rule & bridges approvals
+    const reuseApprovals: string[] = [];
+    pDefault.onApprovalRequest((_sid, req) => reuseApprovals.push(req.id));
+    await pDefault.createSession({
+      sessionKey: 'r-v2-default',
+      cwd: '/tmp/project',
+      dangerouslySkipPermissions: false,
+    });
+    expect(storedSessions.get('ses-v2-downgrade-1')?.permissions).toEqual([
+      { action: '*', resource: '*', effect: 'ask' },
+    ]);
+    h1.queue.push({
+      type: 'permission.asked',
+      data: { id: 'perm-v2-reuse', sessionID: 'ses-v2-downgrade-1', action: 'bash', resources: ['pwd'], metadata: {} },
+    });
+    await vi.waitFor(() => expect(reuseApprovals).toEqual(['perm-v2-reuse']));
+    expect(h1.replies).toHaveLength(0);
+    await pDefault.respondApproval('r-v2-default', 'perm-v2-reuse', false);
+    await vi.waitFor(() => expect(h1.replies).toEqual([
+      { sessionID: 'ses-v2-downgrade-1', requestID: 'perm-v2-reuse', decision: 'reject' },
+    ]));
+    await pDefault.disconnect();
+
+    // 2. Restore SAME session ID (skipCreate:true, unguarded, unfenced) after resetting persisted rule to allow
+    storedSessions.get('ses-v2-downgrade-1')!.permissions = [{ action: '*', resource: '*', effect: 'allow' }];
+    const h2 = makeStatefulClient();
+    openCodeSdkRuntimeHooks.start = vi.fn(async (options) => {
+      options.signal.addEventListener('abort', h2.queue.close, { once: true });
+      return { client: h2.client as any, server: { url: 'http://127.0.0.1:42902', close: vi.fn(async () => h2.queue.close()) } };
+    });
+    const pOptOut = new OpenCodeSdkProvider();
+    const bridgeApprovals: string[] = [];
+    pOptOut.onApprovalRequest((_sid, req) => bridgeApprovals.push(req.id));
+    await pOptOut.connect({});
+    await pOptOut.createSession({
+      sessionKey: 'r-v2-optout-restore',
+      cwd: '/tmp/project',
+      skipCreate: true,
+      resumeId: 'ses-v2-downgrade-1',
+      dangerouslySkipPermissions: false,
+    });
+    const downgradedPerms = storedSessions.get('ses-v2-downgrade-1')!.permissions;
+    expect(evalV2Perm(downgradedPerms, 'bash', 'pwd')).toBe('ask');
+    expect(downgradedPerms).toEqual([{ action: '*', resource: '*', effect: 'ask' }]);
+    h2.queue.push({
+      type: 'permission.asked',
+      data: { id: 'perm-v2-restore-bridge', sessionID: 'ses-v2-downgrade-1', action: 'bash', resources: ['pwd'], metadata: {} },
+    });
+    await vi.waitFor(() => expect(bridgeApprovals).toEqual(['perm-v2-restore-bridge']));
+    expect(h2.replies).toHaveLength(0);
+    await pOptOut.respondApproval('r-v2-optout-restore', 'perm-v2-restore-bridge', true);
+    await vi.waitFor(() => expect(h2.replies).toEqual([
+      { sessionID: 'ses-v2-downgrade-1', requestID: 'perm-v2-restore-bridge', decision: 'once' },
+    ]));
+
+    // 2b. Reconnect (`restartSessionRuntime`) on explicit opt-out reconciles stale allow back to ask
+    storedSessions.get('ses-v2-downgrade-1')!.permissions = [{ action: '*', resource: '*', effect: 'allow' }];
+    const activeState = (pOptOut as any).sessions.get('r-v2-optout-restore');
+    const reconnected = await (pOptOut as any).restartSessionRuntime(activeState, activeState.generation);
+    expect(reconnected).toBe(true);
+    expect(storedSessions.get('ses-v2-downgrade-1')!.permissions).toEqual([
+      { action: '*', resource: '*', effect: 'ask' },
+    ]);
+    await pOptOut.disconnect();
+
+    // 3. Fenced + existing `* /secret/* deny` + repeat restore stays ask + deny & idempotent
+    storedSessions.get('ses-v2-downgrade-1')!.permissions = [
+      { action: '*', resource: '*', effect: 'allow' },
+      { action: '*', resource: '/secret/*', effect: 'deny' },
+    ];
+    const h3 = makeStatefulClient();
+    openCodeSdkRuntimeHooks.start = vi.fn(async (options) => {
+      options.signal.addEventListener('abort', h3.queue.close, { once: true });
+      return { client: h3.client as any, server: { url: 'http://127.0.0.1:42903', close: vi.fn(async () => h3.queue.close()) } };
+    });
+    const pFencedOptOut = new OpenCodeSdkProvider();
+    pFencedOptOut.setNativeAgentFenceResolver(() => true);
+    await pFencedOptOut.connect({});
+    await pFencedOptOut.createSession({
+      sessionKey: 'r-v2-fenced-1',
+      sessionName: 'deck_proj_sub',
+      cwd: '/tmp/project',
+      skipCreate: true,
+      resumeId: 'ses-v2-downgrade-1',
+      dangerouslySkipPermissions: false,
+    });
+    const fencedPerms = storedSessions.get('ses-v2-downgrade-1')!.permissions;
+    expect(evalV2Perm(fencedPerms, 'bash', 'pwd')).toBe('ask');
+    expect(evalV2Perm(fencedPerms, 'read', '/secret/token')).toBe('deny');
+    expect(evalV2Perm(fencedPerms, 'subagent', '*')).toBe('deny');
+    // Repeat restore produces identical ruleset
+    await pFencedOptOut.createSession({
+      sessionKey: 'r-v2-fenced-2',
+      sessionName: 'deck_proj_sub',
+      cwd: '/tmp/project',
+      skipCreate: true,
+      resumeId: 'ses-v2-downgrade-1',
+      dangerouslySkipPermissions: false,
+    });
+    expect(storedSessions.get('ses-v2-downgrade-1')!.permissions).toEqual(fencedPerms);
+    await pFencedOptOut.disconnect();
+  });
+
+  it('passes structured command, multi-command array, argv, cwd, and non-shell paths from v2 permission events to real main-checkout & privacy guards', async () => {
+    const prevEngine = process.env.IMCODES_SUPERVISION_ENGINE;
+    const project = 'ocv2mcg';
+    const mainDir = '/tmp/oc-v2-main-checkout';
+    const worktreeDir = '/tmp/oc-v2-worktree';
+    const execSession = 'deck_sub_ocv2exec';
+    const brainSession = 'deck_ocv2mcg_brain';
+    const audSession = 'deck_sub_ocv2aud';
+
+    process.env.IMCODES_SUPERVISION_ENGINE = 'pairs';
+    setTaskPairDeliveryDepsForTests({ send: async () => {} });
+    resetTaskPairFocusForTests();
+    resetPairMainCheckoutWriteNoticesForTests();
+    setTaskPairStoreForTests(new TaskPairStore(':memory:'));
+    upsertSession({
+      name: brainSession,
+      projectName: project,
+      role: 'brain',
+      agentType: 'claude-code-sdk',
+      projectDir: mainDir,
+      state: 'idle',
+      sessionInstanceId: 'inst-b',
+      runtimeEpoch: 'ep-b',
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: 1,
+      updatedAt: 1,
+    } as SessionRecord);
+    upsertSession({
+      name: execSession,
+      projectName: project,
+      role: 'w1',
+      agentType: 'opencode-sdk',
+      projectDir: mainDir,
+      state: 'idle',
+      sessionInstanceId: 'inst-e',
+      runtimeEpoch: 'ep-e',
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: 1,
+      updatedAt: 1,
+    } as SessionRecord);
+    const store = (await import('../../src/daemon/task-pairs/store.js')).getTaskPairStore();
+    putTaskPairFixture(store, project, {
+      taskId: 'T_OC_V2',
+      status: 'working',
+      brain: brainSession,
+      executor: execSession,
+      auditor: audSession,
+      round: 1,
+      blocking: ['P0'],
+      title: 'v2 guard',
+      workspace: { kind: 'worktree', path: worktreeDir, createdAt: 1, status: 'active' },
+      createdAt: 1,
+      updatedAt: 1,
+    } as unknown as TaskPairState);
+
+    try {
+      const harness = createHarness();
+      openCodeSdkRuntimeHooks.start = vi.fn(async (options) => {
+        options.signal.addEventListener('abort', harness.queue.close, { once: true });
+        return { client: harness.client as any, server: harness.server };
+      });
+      const provider = new OpenCodeSdkProvider();
+      provider.setParticipantTurnResolver(() => true);
+      provider.setToolExecutionGuard(async (routeId, request) => {
+        const hit = evaluatePairMainCheckoutGitWrite(routeId, request.toolName, request.input, { cwd: request.cwd });
+        if (hit) return { allow: false, reason: mainCheckoutWriteRefusal(hit) };
+        return await evaluateParticipantToolAccess(request, { cwd: request.cwd, sessionName: routeId });
+      });
+
+      await provider.connect({});
+      await provider.createSession({
+        sessionKey: execSession,
+        sessionName: execSession,
+        cwd: mainDir,
+      });
+
+      // Round 1: metadata.command read-only `git status` -> `once`
+      harness.queue.push({
+        type: 'permission.asked',
+        data: {
+          id: 'p-v2-1',
+          sessionID: 'oc-session-1',
+          action: 'bash',
+          resources: ['git status'],
+          metadata: { command: 'git status', workdir: mainDir },
+        },
+      });
+      await vi.waitFor(() => expect(harness.client.permission.reply).toHaveBeenCalledWith({
+        sessionID: 'oc-session-1',
+        requestID: 'p-v2-1',
+        decision: 'once',
+      }));
+
+      // Round 2: metadata.command main-checkout write `git commit` -> `reject`
+      harness.queue.push({
+        type: 'permission.asked',
+        data: {
+          id: 'p-v2-2',
+          sessionID: 'oc-session-1',
+          action: 'bash',
+          resources: ['git commit -m blocked'],
+          metadata: { command: 'git commit -m blocked', workdir: mainDir },
+        },
+      });
+      await vi.waitFor(() => expect(harness.client.permission.reply).toHaveBeenCalledWith({
+        sessionID: 'oc-session-1',
+        requestID: 'p-v2-2',
+        decision: 'reject',
+      }));
+
+      // Round 3: empty metadata + resources read-only `git status` -> `once`, then multi-command write -> `reject`
+      harness.queue.push({
+        type: 'permission.asked',
+        data: {
+          id: 'p-v2-3',
+          sessionID: 'oc-session-1',
+          action: 'shell',
+          resources: ['git status'],
+          metadata: {},
+        },
+      });
+      await vi.waitFor(() => expect(harness.client.permission.reply).toHaveBeenCalledWith({
+        sessionID: 'oc-session-1',
+        requestID: 'p-v2-3',
+        decision: 'once',
+      }));
+
+      harness.queue.push({
+        type: 'permission.asked',
+        data: {
+          id: 'p-v2-4',
+          sessionID: 'oc-session-1',
+          action: 'bash',
+          resources: ['git status', 'git reset --hard'],
+          metadata: {},
+        },
+      });
+      await vi.waitFor(() => expect(harness.client.permission.reply).toHaveBeenCalledWith({
+        sessionID: 'oc-session-1',
+        requestID: 'p-v2-4',
+        decision: 'reject',
+      }));
+
+      // Round 4: argv array in metadata.command -> `reject`
+      harness.queue.push({
+        type: 'permission.asked',
+        data: {
+          id: 'p-v2-5',
+          sessionID: 'oc-session-1',
+          action: 'bash',
+          resources: ['git'],
+          metadata: { command: ['git', 'checkout', 'dev'] },
+        },
+      });
+      await vi.waitFor(() => expect(harness.client.permission.reply).toHaveBeenCalledWith({
+        sessionID: 'oc-session-1',
+        requestID: 'p-v2-5',
+        decision: 'reject',
+      }));
+
+      // Round 5: non-shell sensitive file access with empty metadata preserves resources -> `reject`
+      harness.queue.push({
+        type: 'permission.asked',
+        data: {
+          id: 'p-v2-6',
+          sessionID: 'oc-session-1',
+          action: 'read',
+          resources: ['/home/dev/.ssh/id_rsa'],
+          metadata: {},
+        },
+      });
+      await vi.waitFor(() => expect(harness.client.permission.reply).toHaveBeenCalledWith({
+        sessionID: 'oc-session-1',
+        requestID: 'p-v2-6',
+        decision: 'reject',
+      }));
+
+      await provider.disconnect();
+    } finally {
+      setTaskPairDeliveryDepsForTests(undefined);
+      setTaskPairStoreForTests(undefined);
+      resetTaskPairFocusForTests();
+      resetPairMainCheckoutWriteNoticesForTests();
+      removeSession(brainSession);
+      removeSession(execSession);
+      if (prevEngine === undefined) delete process.env.IMCODES_SUPERVISION_ENGINE;
+      else process.env.IMCODES_SUPERVISION_ENGINE = prevEngine;
+    }
   });
 });

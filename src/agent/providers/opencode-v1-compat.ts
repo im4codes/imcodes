@@ -5,8 +5,8 @@ import { chmodSync, readFileSync, renameSync } from 'node:fs';
 import { chmod, readFile, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gateChildStream } from '../../util/event-loop-backpressure.js';
 import { envWithoutAmbientHookCredential } from '../../../shared/hook-session-credential.js';
 import type {
@@ -201,26 +201,182 @@ export async function evaluateOpenCodeToolExecutionGuard(
     toolUseId?: string;
   },
 ): Promise<OpenCodeGuardEvaluationResult> {
-  if (!guard) return { action: 'allow' };
-  try {
-    const decision = await guard(routeId, request);
-    if (!decision.allow) {
-      return { action: 'deny', reason: decision.reason || 'Sensitive path policy: denied' };
-    }
-    return { action: 'allow' };
-  } catch (error) {
-    let isParticipantTurn = false;
+  if (guard) {
     try {
-      isParticipantTurn = participantTurnResolver?.(routeId) === true;
-    } catch {
-      // Fail-closed when participant turn resolver itself throws.
-      isParticipantTurn = true;
+      const decision = await guard(routeId, request);
+      if (!decision.allow) {
+        return { action: 'deny', reason: decision.reason || 'Sensitive path policy: denied' };
+      }
+      return { action: 'allow' };
+    } catch (error) {
+      let isParticipantTurn = false;
+      try {
+        isParticipantTurn = participantTurnResolver?.(routeId) === true;
+      } catch {
+        // Fail-closed when participant turn resolver itself throws.
+        isParticipantTurn = true;
+      }
+      if (isParticipantTurn) {
+        return { action: 'deny', reason: 'Sensitive path policy: verification failed' };
+      }
+      return { action: 'error-owner', error };
     }
-    if (isParticipantTurn) {
-      return { action: 'deny', reason: 'Sensitive path policy: verification failed' };
-    }
-    return { action: 'error-owner', error };
   }
+  return { action: 'allow' };
+}
+
+export interface OpenCodePermissionGuardContext {
+  operation?: string;
+  pattern?: string;
+  patterns?: string[];
+  rawInput?: unknown;
+  cwd?: string;
+}
+
+const OPENCODE_SHELL_TOOL_RE = /^(?:bash|shell|run_shell_command|exec_command|execute_command|local_shell|terminal|powershell|exec)$/i;
+
+function extractOpenCodeRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+export function extractOpenCodePermissionPatterns(value: unknown): string[] {
+  if (Array.isArray(value)) {
+    return value.map(safeString).filter((item): item is string => item !== undefined);
+  }
+  const single = safeString(value);
+  return single !== undefined ? [single] : [];
+}
+
+function normalizeOpenCodeCwdCandidate(raw: string, baseCwd?: string): string {
+  let candidate = raw.trim();
+  if (candidate.startsWith('file://')) {
+    try {
+      candidate = fileURLToPath(candidate);
+    } catch {
+      return candidate;
+    }
+  }
+  if (!baseCwd || isAbsolute(candidate) || /^[~$%]/.test(candidate)) {
+    return candidate;
+  }
+  return resolve(baseCwd, candidate);
+}
+
+function extractOpenCodeTopCwd(record: Record<string, unknown> | undefined, baseCwd?: string): string | undefined {
+  if (!record) return undefined;
+  for (const key of ['cwd', 'workdir', 'working_directory', 'dir_path', 'root']) {
+    const val = safeString(record[key]);
+    if (val) return normalizeOpenCodeCwdCandidate(val, baseCwd);
+  }
+  return undefined;
+}
+
+function pickOpenCodeStructuredCommand(record: Record<string, unknown> | undefined): string | string[] | undefined {
+  if (!record) return undefined;
+  const candidate = record.command ?? record.cmd;
+  if (typeof candidate === 'string') {
+    return candidate.trim() ? candidate : undefined;
+  }
+  if (Array.isArray(candidate) && candidate.length > 0 && candidate.every((part) => typeof part === 'string')) {
+    return candidate as string[];
+  }
+  return undefined;
+}
+
+export function buildOpenCodeGuardRequests(
+  ctx: OpenCodePermissionGuardContext,
+): Array<{ toolName: string; input: unknown; cwd?: string }> {
+  const toolName = ctx.operation ?? 'permission';
+  const rawRecord = extractOpenCodeRecord(ctx.rawInput);
+  const metadataRecord = extractOpenCodeRecord(rawRecord?.metadata) ?? rawRecord;
+  const inputRecord = extractOpenCodeRecord(rawRecord?.input) ?? extractOpenCodeRecord(metadataRecord?.input);
+  const effectiveCwd = extractOpenCodeTopCwd(inputRecord, ctx.cwd)
+    ?? extractOpenCodeTopCwd(metadataRecord, ctx.cwd)
+    ?? extractOpenCodeTopCwd(rawRecord, ctx.cwd)
+    ?? ctx.cwd;
+  const patterns = (ctx.patterns && ctx.patterns.length > 0)
+    ? ctx.patterns
+    : extractOpenCodePermissionPatterns(rawRecord?.resources ?? rawRecord?.patterns ?? rawRecord?.pattern);
+
+  const baseRecord: Record<string, unknown> = {
+    ...(rawRecord ?? {}),
+    ...(metadataRecord && metadataRecord !== rawRecord ? { metadata: metadataRecord } : {}),
+    ...(patterns.length > 0 ? { resources: patterns, patterns } : {}),
+    ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+  };
+
+  if (!OPENCODE_SHELL_TOOL_RE.test(toolName)) {
+    const input = Object.keys(baseRecord).length > 0
+      ? baseRecord
+      : (ctx.rawInput ?? ctx.pattern);
+    return [{ toolName, input, ...(effectiveCwd ? { cwd: effectiveCwd } : {}) }];
+  }
+
+  const structuredCommand = pickOpenCodeStructuredCommand(inputRecord)
+    ?? pickOpenCodeStructuredCommand(metadataRecord)
+    ?? pickOpenCodeStructuredCommand(rawRecord)
+    ?? (typeof rawRecord?.input === 'string' && rawRecord.input.trim() ? rawRecord.input : undefined);
+
+  if (structuredCommand !== undefined) {
+    return [{
+      toolName,
+      input: { ...baseRecord, command: structuredCommand },
+      ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+    }];
+  }
+
+  if (patterns.length > 0) {
+    return patterns.map((command) => ({
+      toolName,
+      input: { ...baseRecord, command },
+      ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+    }));
+  }
+
+  const fallbackCommand = safeString(ctx.pattern);
+  if (fallbackCommand) {
+    return [{
+      toolName,
+      input: { ...baseRecord, command: fallbackCommand },
+      ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+    }];
+  }
+
+  return [{
+    toolName,
+    input: Object.keys(baseRecord).length > 0 ? baseRecord : (ctx.rawInput ?? ctx.pattern),
+    ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+  }];
+}
+
+export async function evaluateOpenCodePermissionGuard(
+  guard: ToolExecutionGuard | undefined,
+  participantTurnResolver: ((sessionId: string) => boolean) | undefined,
+  routeId: string,
+  permission: OpenCodePermissionGuardContext & { id: string; callId?: string },
+): Promise<OpenCodeGuardEvaluationResult> {
+  if (!guard) return { action: 'allow' };
+  const effectiveToolUseId = permission.callId ?? permission.id;
+  const requests = buildOpenCodeGuardRequests(permission);
+  let ownerError: OpenCodeGuardEvaluationResult | null = null;
+  for (const request of requests) {
+    const result = await evaluateOpenCodeToolExecutionGuard(
+      guard,
+      participantTurnResolver,
+      routeId,
+      {
+        toolName: request.toolName,
+        input: request.input,
+        ...(request.cwd ? { cwd: request.cwd } : {}),
+        ...(effectiveToolUseId ? { toolUseId: effectiveToolUseId } : {}),
+      },
+    );
+    if (result.action === 'deny') return result;
+    if (result.action === 'error-owner' && !ownerError) ownerError = result;
+  }
+  return ownerError ?? { action: 'allow' };
 }
 
 export interface OpenCodeV1RuntimeStartOptions {
@@ -491,6 +647,7 @@ interface NormalizedOpenCodePermission {
   operation?: string;
   title?: string;
   pattern?: string;
+  patterns?: string[];
   rawInput?: unknown;
   callId?: string;
   replyMode: OpenCodePermissionReplyMode;
@@ -1163,35 +1320,42 @@ function normalizePermissionEvent(
 ): NormalizedOpenCodePermission | undefined {
   const id = safeString(properties?.id);
   if (!id) return undefined;
-  const rawInput = properties?.metadata ?? properties?.input;
   if (eventType === OPENCODE_PERMISSION_EVENT.LEGACY_UPDATED) {
+    const patterns = extractOpenCodePermissionPatterns(properties?.pattern);
     return {
       id,
       operation: safeString(properties?.type),
       title: safeString(properties?.title),
       pattern: permissionPattern(properties?.pattern),
-      ...(rawInput !== undefined ? { rawInput } : {}),
+      ...(patterns.length > 0 ? { patterns } : {}),
+      ...(properties !== undefined ? { rawInput: properties } : {}),
       callId: safeString(properties?.callID),
       replyMode: OPENCODE_PERMISSION_REPLY_MODE.LEGACY,
     };
   }
   if (eventType === OPENCODE_PERMISSION_EVENT.ASKED) {
+    const rawPatterns = properties?.patterns ?? properties?.resources;
+    const patterns = extractOpenCodePermissionPatterns(rawPatterns);
     return {
       id,
-      operation: safeString(properties?.permission),
-      pattern: permissionPattern(properties?.patterns),
-      ...(rawInput !== undefined ? { rawInput } : properties?.patterns !== undefined ? { rawInput: properties.patterns } : {}),
-      callId: safeString(properties?.tool?.callID),
+      operation: safeString(properties?.permission) ?? safeString(properties?.action),
+      pattern: permissionPattern(rawPatterns),
+      ...(patterns.length > 0 ? { patterns } : {}),
+      ...(properties !== undefined ? { rawInput: properties } : {}),
+      callId: safeString(properties?.tool?.callID ?? properties?.source?.callID),
       replyMode: OPENCODE_PERMISSION_REPLY_MODE.REQUEST,
     };
   }
   if (eventType === OPENCODE_PERMISSION_EVENT.V2_ASKED) {
+    const rawPatterns = properties?.resources ?? properties?.patterns;
+    const patterns = extractOpenCodePermissionPatterns(rawPatterns);
     return {
       id,
-      operation: safeString(properties?.action),
-      pattern: permissionPattern(properties?.resources),
-      ...(rawInput !== undefined ? { rawInput } : properties?.resources !== undefined ? { rawInput: properties.resources } : {}),
-      callId: safeString(properties?.source?.callID),
+      operation: safeString(properties?.action) ?? safeString(properties?.permission),
+      pattern: permissionPattern(rawPatterns),
+      ...(patterns.length > 0 ? { patterns } : {}),
+      ...(properties !== undefined ? { rawInput: properties } : {}),
+      callId: safeString(properties?.source?.callID ?? properties?.tool?.callID),
       replyMode: OPENCODE_PERMISSION_REPLY_MODE.REQUEST,
     };
   }
@@ -1498,21 +1662,52 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     this.assertConnected();
     if (!this.modelCache) await this.listModels(false);
     const routeId = config.bindExistingKey ?? config.sessionKey;
+    const guardTools = Boolean(this.toolExecutionGuard);
+    const autoApprovePermissions = shouldOpenCodeAutoApprovePermissions(
+      this.connectConfig as Record<string, unknown>,
+      config as unknown as Record<string, unknown>,
+    );
+    const nativeAgentsFenced = this.nativeAgentFence.required(routeId, config.sessionName);
     const existing = this.sessions.get(routeId);
     if (existing && !config.fresh) {
       if (safeString(config.agentId)) existing.model = config.agentId!.trim();
       if (config.effort) existing.effort = config.effort;
+      existing.runtimeConfig = { ...config };
+      if (existing.autoApprovePermissions !== autoApprovePermissions) {
+        existing.autoApprovePermissions = autoApprovePermissions;
+        if (typeof existing.client.session?.update === 'function') {
+          const existingFenced = existing.nativeAgentFence === NATIVE_AGENT_FENCES.DISABLED || nativeAgentsFenced;
+          let currentPermission: unknown;
+          try {
+            if (typeof existing.client.session?.get === 'function') {
+              currentPermission = (await existing.client.session.get({
+                path: { id: existing.providerSessionId },
+                query: { directory: existing.cwd },
+                throwOnError: true,
+              }))?.data?.permission;
+            }
+          } catch {
+            currentPermission = undefined;
+          }
+          const patchRules = Array.isArray(currentPermission)
+            ? this.computeV1PermissionPatch(currentPermission, existingFenced, guardTools, autoApprovePermissions)
+            : this.buildV1SessionPermissions(existingFenced, autoApprovePermissions);
+          if (patchRules.length > 0) {
+            await existing.client.session.update({
+              path: { id: existing.providerSessionId },
+              query: { directory: existing.cwd },
+              body: { permission: patchRules },
+              throwOnError: true,
+            });
+          }
+        }
+      }
       this.emitSessionInfo(existing);
       return routeId;
     }
     if (existing) await this.endSession(routeId);
 
     const cwd = safeString(config.cwd) ?? process.cwd();
-    const nativeAgentsFenced = this.nativeAgentFence.required(routeId, config.sessionName);
-    const autoApprovePermissions = shouldOpenCodeAutoApprovePermissions(
-      this.connectConfig as Record<string, unknown>,
-      config as unknown as Record<string, unknown>,
-    );
     const sessionRuntime = await this.startSessionRuntime(config, cwd, nativeAgentsFenced);
     const sessionPermissionRules = this.buildV1SessionPermissions(nativeAgentsFenced, autoApprovePermissions);
     let info: Record<string, any>;
@@ -1523,8 +1718,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
           query: { directory: cwd },
           throwOnError: true,
         })).data;
-        const guardTools = Boolean(this.toolExecutionGuard);
-        if ((nativeAgentsFenced || guardTools || autoApprovePermissions) && typeof sessionRuntime.client.session.update === 'function') {
+        if (typeof sessionRuntime.client.session.update === 'function') {
           const patchRules = this.computeV1PermissionPatch(
             info?.permission,
             nativeAgentsFenced,
@@ -2974,12 +3168,10 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     pattern: string;
     action: 'allow' | 'deny' | 'ask';
   }> {
-    const rules: Array<{ permission: string; pattern: string; action: 'allow' | 'deny' | 'ask' }> = [];
-    if (this.toolExecutionGuard) {
-      rules.push({ permission: '*', pattern: '*', action: 'ask' });
-    } else if (autoApprove) {
-      rules.push({ permission: '*', pattern: '*', action: 'allow' });
-    }
+    const needsAsk = Boolean(this.toolExecutionGuard) || !autoApprove;
+    const rules: Array<{ permission: string; pattern: string; action: 'allow' | 'deny' | 'ask' }> = [
+      { permission: '*', pattern: '*', action: needsAsk ? 'ask' : 'allow' },
+    ];
     if (nativeAgentsFenced) {
       for (const tool of OPENCODE_V1_NATIVE_AGENT_TOOLS) {
         rules.push({ permission: tool, pattern: '*', action: 'deny' });
@@ -3006,31 +3198,32 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         })
       : [];
 
+    const needsAsk = guardTools || !autoApprove;
     const hasGlobalDeny = existing.some(
       (r) => r.permission === '*' && r.pattern === '*' && r.action === 'deny',
     );
     // OpenCode Permission.evaluate matches with .findLast() and PATCH /session/:id appends.
-    // Determine if `existing` already enforces the requested guard (no unshadowed `allow` and
-    // catch-all `*/*` is `ask` or `deny`), or auto-allow (`*/*` `allow` without unshadowed `ask`),
-    // plus native-agent deny rules (effective `deny` on each tool).
+    // Determine if `existing` already enforces `ask` (when guarded or autoApprove=false:
+    // catch-all `*/*` is `ask` or `deny` with no unshadowed `allow`), or auto-allow (`*/*`
+    // `allow` with no unshadowed `ask`), plus trailing native-agent deny rules.
     let catchAllIdx = -1;
     for (let i = existing.length - 1; i >= 0; i--) {
       const r = existing[i]!;
-      if (guardTools) {
+      if (needsAsk) {
         if (r.permission === '*' && r.pattern === '*' && (r.action === 'ask' || r.action === 'deny')) {
           catchAllIdx = i;
           break;
         }
-      } else if (autoApprove) {
+      } else {
         if (r.permission === '*' && r.pattern === '*' && (r.action === 'allow' || r.action === 'deny')) {
           catchAllIdx = i;
           break;
         }
       }
     }
-    const guardSatisfied = guardTools
+    const guardSatisfied = needsAsk
       ? (catchAllIdx >= 0 && !existing.slice(catchAllIdx + 1).some((r) => r.action === 'allow'))
-      : (!autoApprove || hasGlobalDeny || (
+      : (hasGlobalDeny || (
           catchAllIdx >= 0 && !existing.slice(catchAllIdx + 1).some((r) => r.action === 'ask')
         ));
     const fencedSet = new Set<string>(OPENCODE_V1_NATIVE_AGENT_TOOLS);
@@ -3050,7 +3243,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       || OPENCODE_V1_NATIVE_AGENT_TOOLS.every((tool) => tailDeniedTools.has(tool));
     if (guardSatisfied && fencedToolsSatisfied) return [];
 
-    // Guard already satisfied (e.g. session has `*/* deny`), only missing native-agent deny rules:
+    // Policy already satisfied (e.g. session has `*/* deny`), only missing native-agent deny rules:
     // append ONLY those deny rules so existing `*/* deny` stays intact.
     if (guardSatisfied && nativeAgentsFenced) {
       return OPENCODE_V1_NATIVE_AGENT_TOOLS.map((tool) => ({
@@ -3060,28 +3253,35 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       }));
     }
 
-    // Replay existing rules in exact relative order after catch-all `*/* ask` (when guarded)
-    // or `*/* allow` (when unguarded full-auto), preserving every `deny` (including `*/* deny`
-    // and `* /secret/* deny`), then enforce native-agent `deny` last.
+    // Replay existing rules in exact relative order after catch-all `*/* ask` (when guarded or
+    // explicitly downgraded) or `*/* allow` (when unguarded full-auto), preserving every `deny`
+    // (including `*/* deny` and `* /secret/* deny`), then enforce native-agent `deny` last.
     const patch: Array<{ permission: string; pattern: string; action: 'allow' | 'deny' | 'ask' }> = [];
-    if (guardTools) {
-      patch.push({ permission: '*', pattern: '*', action: 'ask' });
-    } else if (autoApprove && !hasGlobalDeny) {
-      patch.push({ permission: '*', pattern: '*', action: 'allow' });
+    const pushRule = (rule: { permission: string; pattern: string; action: 'allow' | 'deny' | 'ask' }) => {
+      const prev = patch[patch.length - 1];
+      if (prev && prev.permission === rule.permission && prev.pattern === rule.pattern && prev.action === rule.action) {
+        return;
+      }
+      patch.push(rule);
+    };
+    if (needsAsk) {
+      pushRule({ permission: '*', pattern: '*', action: 'ask' });
+    } else if (!hasGlobalDeny) {
+      pushRule({ permission: '*', pattern: '*', action: 'allow' });
     }
     for (const rule of existing) {
       if (nativeAgentsFenced && fencedSet.has(rule.permission) && rule.pattern === '*') continue;
-      if (guardTools && rule.action === 'allow') {
-        patch.push({ ...rule, action: 'ask' });
-      } else if (!guardTools && autoApprove && !hasGlobalDeny && rule.action === 'ask') {
-        patch.push({ ...rule, action: 'allow' });
+      if (needsAsk && rule.action === 'allow') {
+        pushRule({ ...rule, action: 'ask' });
+      } else if (!needsAsk && !hasGlobalDeny && rule.action === 'ask') {
+        pushRule({ ...rule, action: 'allow' });
       } else {
-        patch.push(rule);
+        pushRule(rule);
       }
     }
     if (nativeAgentsFenced) {
       for (const tool of OPENCODE_V1_NATIVE_AGENT_TOOLS) {
-        patch.push({ permission: tool, pattern: '*', action: 'deny' });
+        pushRule({ permission: tool, pattern: '*', action: 'deny' });
       }
     }
     return patch;
@@ -3122,12 +3322,9 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       this.connectConfig as Record<string, unknown>,
       config as unknown as Record<string, unknown>,
     );
+    const needsAsk = Boolean(this.toolExecutionGuard) || !autoApprovePermissions;
     const permissionConfig: Record<string, 'allow' | 'ask' | 'deny'> = {
-      ...(this.toolExecutionGuard
-        ? { '*': 'ask' as const }
-        : autoApprovePermissions
-          ? { '*': 'allow' as const }
-          : {}),
+      '*': needsAsk ? 'ask' : 'allow',
       ...(nativeAgentsFenced
         ? Object.fromEntries(OPENCODE_V1_NATIVE_AGENT_TOOLS.map((tool) => [tool, 'deny' as const]))
         : {}),
@@ -3579,7 +3776,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
 
   private processPermission(state: OpenCodeSessionState, permission: NormalizedOpenCodePermission | undefined): void {
     if (!permission) return;
-    const { id, operation, callId, rawInput, pattern, replyMode } = permission;
+    const { id, operation, callId, rawInput, pattern, patterns, replyMode } = permission;
     const autoApprove = state.autoApprovePermissions;
     const replyOrBridge = (guarded: boolean) => {
       if (autoApprove) {
@@ -3591,16 +3788,18 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       this.forwardPermissionApproval(state, permission);
     };
     if (this.toolExecutionGuard) {
-      const effectiveToolUseId = callId ?? id;
-      void evaluateOpenCodeToolExecutionGuard(
+      void evaluateOpenCodePermissionGuard(
         this.toolExecutionGuard,
         this.participantTurnResolver,
         state.routeId,
         {
-          toolName: operation ?? 'permission',
-          input: rawInput ?? pattern,
+          id,
+          operation,
+          pattern,
+          patterns,
+          rawInput,
           cwd: state.cwd,
-          ...(effectiveToolUseId ? { toolUseId: effectiveToolUseId } : {}),
+          callId,
         },
       ).then((guardResult) => {
         if (guardResult.action === 'deny') {

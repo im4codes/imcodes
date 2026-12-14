@@ -34,6 +34,13 @@ import {
 } from '../../src/agent/native-agent-fence.js';
 import { AGENT_DELEGATION_NOTIFICATION_RESULTS } from '../../shared/agent-delegation.js';
 import { PROVIDER_ERROR_CODES } from '../../src/agent/transport-provider.js';
+import { removeSession, upsertSession, type SessionRecord } from '../../src/store/session-store.js';
+import { TaskPairStore, getTaskPairStore, setTaskPairStoreForTests } from '../../src/daemon/task-pairs/store.js';
+import { putTaskPairFixture } from '../helpers/task-pair-fixture.js';
+import { evaluatePairMainCheckoutGitWrite, mainCheckoutWriteRefusal, resetPairMainCheckoutWriteNoticesForTests } from '../../src/daemon/task-pairs/main-checkout-write-guard.js';
+import { resetTaskPairFocusForTests, setTaskPairDeliveryDepsForTests } from '../../src/daemon/task-pairs/delivery.js';
+import { evaluateParticipantToolAccess } from '../../src/daemon/participant-privacy-guard.js';
+import type { TaskPairState } from '../../shared/task-pair.js';
 
 function createAsyncQueue<T>() {
   const items: T[] = [];
@@ -4432,5 +4439,358 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     await vi.waitFor(() => expect(optOutReplies).toHaveLength(1));
     expect(optOutReplies[0]).toMatchObject({ requestID: 'perm-v1-bridge', reply: 'once' });
     await pOptOut.disconnect();
+  });
+
+  it('downgrades persisted v1 global allow on dangerouslySkipPermissions:false restore, reuse, and keeps fences/denies idempotently', async () => {
+    const root = mkTemp();
+    const v1Bin = makeFakeExecutable(join(root, 'v1-dg'), 'opencode', '#!/bin/sh\necho "1.19.6"\n');
+
+    const evalV1Perm = (
+      rules: Array<{ permission: string; pattern: string; action: string }>,
+      tool: string,
+      targetPattern = '*',
+    ) => {
+      for (let i = rules.length - 1; i >= 0; i--) {
+        const r = rules[i]!;
+        const matchTool = r.permission === '*' || r.permission === tool;
+        const matchPat = r.pattern === '*'
+          || r.pattern === targetPattern
+          || (r.pattern.endsWith('/*') && targetPattern.startsWith(r.pattern.slice(0, -1)));
+        if (matchTool && matchPat) return r.action;
+      }
+      return 'allow';
+    };
+
+    const storedSessions = new Map<string, {
+      id: string;
+      permission: Array<{ permission: string; pattern: string; action: string }>;
+    }>();
+    const seenServerConfigs: Array<Record<string, unknown> | undefined> = [];
+    const seenPatchCalls: Array<{ id: string; permission: Array<{ permission: string; pattern: string; action: string }> }> = [];
+
+    const installStatefulV1Hook = () => {
+      const queue = createAsyncQueue<Record<string, any>>();
+      const replies: Array<Record<string, unknown>> = [];
+      openCodeV1RuntimeHooks.start = vi.fn(async (opts) => {
+        seenServerConfigs.push(opts.config);
+        opts.signal.addEventListener('abort', queue.close, { once: true });
+        return {
+          client: {
+            session: {
+              create: vi.fn(async ({ body }: any) => {
+                const id = 'ses-v1-dg-1';
+                storedSessions.set(id, { id, permission: [...(body?.permission ?? [])] });
+                return { data: { id, permission: [...(body?.permission ?? [])] } };
+              }),
+              get: vi.fn(async ({ path }: any) => {
+                const found = storedSessions.get(path.id);
+                return { data: found ? { id: found.id, permission: [...found.permission] } : null };
+              }),
+              update: vi.fn(async ({ path, body }: any) => {
+                const patch = [...(body?.permission ?? [])];
+                seenPatchCalls.push({ id: path.id, permission: patch });
+                const found = storedSessions.get(path.id);
+                if (found) found.permission.push(...patch);
+                return { data: { id: path.id, permission: found ? [...found.permission] : patch } };
+              }),
+              list: vi.fn(async () => ({ data: [] })),
+              message: vi.fn(async () => ({ data: null })),
+              messages: vi.fn(async () => ({ data: [] })),
+              prompt: vi.fn(async () => ({ data: {} })),
+              promptAsync: vi.fn(async () => ({ data: undefined })),
+              abort: vi.fn(async () => ({ data: true })),
+            },
+            permission: {
+              reply: vi.fn(async (arg: Record<string, unknown>) => {
+                replies.push(arg);
+                return { data: true };
+              }),
+            },
+            provider: { list: vi.fn(async () => ({ data: { connected: [], all: [], default: {} } })) },
+            event: { subscribe: vi.fn(async () => ({ stream: queue.stream })) },
+            postSessionIdPermissionsPermissionId: vi.fn(async () => ({ data: true })),
+          } as any,
+          server: { url: 'http://127.0.0.1:42022', close: vi.fn(async () => { queue.close(); }) },
+        };
+      });
+      return { queue, replies };
+    };
+
+    // 1. Default unguarded create writes global allow
+    const s1 = installStatefulV1Hook();
+    const p1 = new OpenCodeSdkProvider();
+    await p1.connect({ binaryPath: v1Bin, cwd: root } as any);
+    await p1.createSession({ sessionKey: 'v1-dg-route', cwd: root });
+    expect(storedSessions.get('ses-v1-dg-1')?.permission).toEqual([
+      { permission: '*', pattern: '*', action: 'allow' },
+    ]);
+
+    // 1b. Same-route reuse (!fresh) with dangerouslySkipPermissions:false patches ask & bridges
+    const reuseApprovals: string[] = [];
+    p1.onApprovalRequest((_sid, req) => reuseApprovals.push(req.id));
+    await p1.createSession({ sessionKey: 'v1-dg-route', cwd: root, dangerouslySkipPermissions: false });
+    expect(evalV1Perm(storedSessions.get('ses-v1-dg-1')!.permission, 'bash')).toBe('ask');
+    s1.queue.push({
+      type: 'permission.asked',
+      properties: { id: 'perm-v1-reuse', sessionID: 'ses-v1-dg-1', permission: 'bash', patterns: ['pwd'], metadata: {} },
+    });
+    await vi.waitFor(() => expect(reuseApprovals).toEqual(['perm-v1-reuse']));
+    expect(s1.replies).toHaveLength(0);
+    await p1.respondApproval('v1-dg-route', 'perm-v1-reuse', false);
+    await vi.waitFor(() => expect(s1.replies).toEqual([
+      expect.objectContaining({ requestID: 'perm-v1-reuse', reply: 'reject' }),
+    ]));
+    await p1.disconnect();
+
+    // 2. Restore SAME session ID (skipCreate:true, unguarded, unfenced) from persisted allow with false
+    storedSessions.get('ses-v1-dg-1')!.permission = [{ permission: '*', pattern: '*', action: 'allow' }];
+    seenServerConfigs.length = 0;
+    seenPatchCalls.length = 0;
+    const s2 = installStatefulV1Hook();
+    const p2 = new OpenCodeSdkProvider();
+    const restoreApprovals: string[] = [];
+    p2.onApprovalRequest((_sid, req) => restoreApprovals.push(req.id));
+    await p2.connect({ binaryPath: v1Bin, cwd: root } as any);
+    await p2.createSession({
+      sessionKey: 'v1-dg-restore',
+      cwd: root,
+      skipCreate: true,
+      resumeId: 'ses-v1-dg-1',
+      dangerouslySkipPermissions: false,
+    });
+    expect(seenServerConfigs[seenServerConfigs.length - 1]).toMatchObject({
+      permission: { '*': 'ask' },
+    });
+    expect(seenPatchCalls).toHaveLength(1);
+    const afterRestorePerms = storedSessions.get('ses-v1-dg-1')!.permission;
+    expect(evalV1Perm(afterRestorePerms, 'bash')).toBe('ask');
+    s2.queue.push({
+      type: 'permission.asked',
+      properties: { id: 'perm-v1-restore-bridge', sessionID: 'ses-v1-dg-1', permission: 'bash', patterns: ['pwd'], metadata: {} },
+    });
+    await vi.waitFor(() => expect(restoreApprovals).toEqual(['perm-v1-restore-bridge']));
+    expect(s2.replies).toHaveLength(0);
+    await p2.respondApproval('v1-dg-restore', 'perm-v1-restore-bridge', true);
+    await vi.waitFor(() => expect(s2.replies).toEqual([
+      expect.objectContaining({ requestID: 'perm-v1-restore-bridge', reply: 'once' }),
+    ]));
+    await p2.disconnect();
+
+    // 3. Fenced + custom `* /secret/* deny` + repeat restore stays ask/deny and idempotent (0 extra patches)
+    storedSessions.get('ses-v1-dg-1')!.permission = [
+      { permission: '*', pattern: '*', action: 'allow' },
+      { permission: '*', pattern: '/secret/*', action: 'deny' },
+    ];
+    seenServerConfigs.length = 0;
+    seenPatchCalls.length = 0;
+    installStatefulV1Hook();
+    const p3 = new OpenCodeSdkProvider();
+    p3.setNativeAgentFenceResolver(() => true);
+    await p3.connect({ binaryPath: v1Bin, cwd: root } as any);
+    await p3.createSession({
+      sessionKey: 'v1-dg-fenced-1',
+      sessionName: 'deck_proj_sub',
+      cwd: root,
+      skipCreate: true,
+      resumeId: 'ses-v1-dg-1',
+      dangerouslySkipPermissions: false,
+    });
+    expect(seenServerConfigs[seenServerConfigs.length - 1]).toMatchObject({
+      permission: { '*': 'ask', task: 'deny', subagent: 'deny' },
+    });
+    expect(seenPatchCalls).toHaveLength(1);
+    const fencedPerms = storedSessions.get('ses-v1-dg-1')!.permission;
+    expect(evalV1Perm(fencedPerms, 'bash', 'pwd')).toBe('ask');
+    expect(evalV1Perm(fencedPerms, 'read', '/secret/key')).toBe('deny');
+    expect(evalV1Perm(fencedPerms, 'task')).toBe('deny');
+    expect(evalV1Perm(fencedPerms, 'subagent')).toBe('deny');
+    const lenAfterFirstFenced = fencedPerms.length;
+    await p3.createSession({
+      sessionKey: 'v1-dg-fenced-2',
+      sessionName: 'deck_proj_sub',
+      cwd: root,
+      skipCreate: true,
+      resumeId: 'ses-v1-dg-1',
+      dangerouslySkipPermissions: false,
+    });
+    expect(seenPatchCalls).toHaveLength(1);
+    expect(storedSessions.get('ses-v1-dg-1')!.permission).toHaveLength(lenAfterFirstFenced);
+    await p3.disconnect();
+  });
+
+  it('passes structured command, empty metadata patterns, multi-command array, argv, and non-shell paths from v1 events to real guards', async () => {
+    const root = mkTemp();
+    const v1Bin = makeFakeExecutable(join(root, 'v1-guard-real'), 'opencode', '#!/bin/sh\necho "1.19.6"\n');
+
+    const prevEngine = process.env.IMCODES_SUPERVISION_ENGINE;
+    const project = 'ocv1mcg';
+    const mainDir = join(root, 'main-checkout');
+    const worktreeDir = join(root, 'pair-worktree');
+    mkdirSync(mainDir, { recursive: true });
+    mkdirSync(worktreeDir, { recursive: true });
+    const execSession = 'deck_sub_ocv1exec';
+    const brainSession = 'deck_ocv1mcg_brain';
+    const audSession = 'deck_sub_ocv1aud';
+
+    process.env.IMCODES_SUPERVISION_ENGINE = 'pairs';
+    setTaskPairDeliveryDepsForTests({ send: async () => {} });
+    resetTaskPairFocusForTests();
+    resetPairMainCheckoutWriteNoticesForTests();
+    setTaskPairStoreForTests(new TaskPairStore(':memory:'));
+    upsertSession({
+      name: brainSession,
+      projectName: project,
+      role: 'brain',
+      agentType: 'claude-code-sdk',
+      projectDir: mainDir,
+      state: 'idle',
+      sessionInstanceId: 'inst-v1-b',
+      runtimeEpoch: 'ep-v1-b',
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: 1,
+      updatedAt: 1,
+    } as SessionRecord);
+    upsertSession({
+      name: execSession,
+      projectName: project,
+      role: 'w1',
+      agentType: 'opencode-sdk',
+      projectDir: mainDir,
+      state: 'idle',
+      sessionInstanceId: 'inst-v1-e',
+      runtimeEpoch: 'ep-v1-e',
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: 1,
+      updatedAt: 1,
+    } as SessionRecord);
+    putTaskPairFixture(getTaskPairStore(), project, {
+      taskId: 'T_OC_V1',
+      status: 'working',
+      brain: brainSession,
+      executor: execSession,
+      auditor: audSession,
+      round: 1,
+      blocking: ['P0'],
+      title: 'v1 guard',
+      workspace: { kind: 'worktree', path: worktreeDir, createdAt: 1, status: 'active' },
+      createdAt: 1,
+      updatedAt: 1,
+    } as unknown as TaskPairState);
+
+    try {
+      const queue = createAsyncQueue<Record<string, any>>();
+      const replies: Array<Record<string, unknown>> = [];
+      openCodeV1RuntimeHooks.start = vi.fn(async (opts) => {
+        opts.signal.addEventListener('abort', queue.close, { once: true });
+        return {
+          client: {
+            session: {
+              create: vi.fn(async () => ({ data: { id: 'ses-v1-real-guard' } })),
+              get: vi.fn(async () => ({ data: { id: 'ses-v1-real-guard', permission: [] } })),
+              update: vi.fn(async () => ({ data: { id: 'ses-v1-real-guard' } })),
+              list: vi.fn(async () => ({ data: [] })),
+              message: vi.fn(async () => ({ data: null })),
+              messages: vi.fn(async () => ({ data: [] })),
+              prompt: vi.fn(async () => ({ data: {} })),
+              promptAsync: vi.fn(async () => ({ data: undefined })),
+              abort: vi.fn(async () => ({ data: true })),
+            },
+            permission: {
+              reply: vi.fn(async (arg: Record<string, unknown>) => {
+                replies.push(arg);
+                return { data: true };
+              }),
+            },
+            provider: { list: vi.fn(async () => ({ data: { connected: [], all: [], default: {} } })) },
+            event: { subscribe: vi.fn(async () => ({ stream: queue.stream })) },
+            postSessionIdPermissionsPermissionId: vi.fn(async () => ({ data: true })),
+          } as any,
+          server: { url: 'http://127.0.0.1:42023', close: vi.fn(async () => { queue.close(); }) },
+        };
+      });
+
+      const provider = new OpenCodeSdkProvider();
+      provider.setParticipantTurnResolver(() => true);
+      provider.setToolExecutionGuard(async (routeId, request) => {
+        const hit = evaluatePairMainCheckoutGitWrite(routeId, request.toolName, request.input, { cwd: request.cwd });
+        if (hit) return { allow: false, reason: mainCheckoutWriteRefusal(hit) };
+        return await evaluateParticipantToolAccess(request, { cwd: request.cwd, sessionName: routeId });
+      });
+
+      await provider.connect({ binaryPath: v1Bin, cwd: mainDir } as any);
+      await provider.createSession({ sessionKey: execSession, sessionName: execSession, cwd: mainDir });
+
+      // Round 1: empty metadata + read-only patterns `['git status']` -> `once`
+      queue.push({
+        type: 'permission.asked',
+        properties: { id: 'pv1-1', sessionID: 'ses-v1-real-guard', permission: 'bash', patterns: ['git status'], metadata: {} },
+      });
+      await vi.waitFor(() => expect(replies).toContainEqual(expect.objectContaining({ requestID: 'pv1-1', reply: 'once' })));
+
+      // Round 2: structured metadata command write in mainDir -> `reject`
+      queue.push({
+        type: 'permission.asked',
+        properties: {
+          id: 'pv1-2',
+          sessionID: 'ses-v1-real-guard',
+          permission: 'bash',
+          patterns: ['git status'],
+          metadata: { command: 'git commit -m blocked', workdir: mainDir },
+        },
+      });
+      await vi.waitFor(() => expect(replies).toContainEqual(expect.objectContaining({ requestID: 'pv1-2', reply: 'reject' })));
+
+      // Round 3: multi-command array with empty metadata -> `reject`
+      queue.push({
+        type: 'permission.asked',
+        properties: {
+          id: 'pv1-3',
+          sessionID: 'ses-v1-real-guard',
+          permission: 'bash',
+          patterns: ['git status', 'git reset --hard'],
+          metadata: {},
+        },
+      });
+      await vi.waitFor(() => expect(replies).toContainEqual(expect.objectContaining({ requestID: 'pv1-3', reply: 'reject' })));
+
+      // Round 4: argv array in metadata.command -> `reject`
+      queue.push({
+        type: 'permission.asked',
+        properties: {
+          id: 'pv1-4',
+          sessionID: 'ses-v1-real-guard',
+          permission: 'bash',
+          patterns: ['git'],
+          metadata: { command: ['git', 'cherry-pick', 'abc123'] },
+        },
+      });
+      await vi.waitFor(() => expect(replies).toContainEqual(expect.objectContaining({ requestID: 'pv1-4', reply: 'reject' })));
+
+      // Round 5: non-shell sensitive file access with empty metadata keeps patterns -> `reject`
+      queue.push({
+        type: 'permission.asked',
+        properties: {
+          id: 'pv1-5',
+          sessionID: 'ses-v1-real-guard',
+          permission: 'read',
+          patterns: ['/home/dev/.ssh/id_rsa'],
+          metadata: {},
+        },
+      });
+      await vi.waitFor(() => expect(replies).toContainEqual(expect.objectContaining({ requestID: 'pv1-5', reply: 'reject' })));
+
+      await provider.disconnect();
+    } finally {
+      setTaskPairDeliveryDepsForTests(undefined);
+      setTaskPairStoreForTests(undefined);
+      resetTaskPairFocusForTests();
+      resetPairMainCheckoutWriteNoticesForTests();
+      removeSession(brainSession);
+      removeSession(execSession);
+      if (prevEngine === undefined) delete process.env.IMCODES_SUPERVISION_ENGINE;
+      else process.env.IMCODES_SUPERVISION_ENGINE = prevEngine;
+    }
   });
 });

@@ -66,7 +66,8 @@ import {
 } from './opencode-cli.js';
 import {
   OpenCodeV1CliProvider,
-  evaluateOpenCodeToolExecutionGuard,
+  evaluateOpenCodePermissionGuard,
+  extractOpenCodePermissionPatterns,
   shouldOpenCodeAutoApprovePermissions,
 } from './opencode-v1-compat.js';
 import { NativeAgentFenceSlot, OPENCODE_NATIVE_AGENT_TOOLS, fenceOf } from '../native-agent-fence.js';
@@ -1133,6 +1134,7 @@ interface NormalizedOpenCodePermission {
   operation?: string;
   title?: string;
   pattern?: string;
+  patterns?: string[];
   rawInput?: unknown;
   callId?: string;
 }
@@ -1505,31 +1507,38 @@ function normalizePermissionEvent(
   const id = safeString(payload?.id);
   if (!id) return undefined;
   if (eventType === OPENCODE_PERMISSION_EVENT.ASKED) {
+    const rawPatterns = payload?.resources ?? payload?.patterns;
+    const patterns = extractOpenCodePermissionPatterns(rawPatterns);
     return {
       id,
       operation: safeString(payload?.action) ?? safeString(payload?.permission),
       title: safeString(payload?.message),
-      pattern: permissionPattern(payload?.resources ?? payload?.patterns),
+      pattern: permissionPattern(rawPatterns),
+      ...(patterns.length > 0 ? { patterns } : {}),
       rawInput: payload,
       callId: safeString(payload?.source?.callID ?? payload?.tool?.callID),
     };
   }
   if (eventType === OPENCODE_PERMISSION_EVENT.V2_ASKED) {
+    const patterns = extractOpenCodePermissionPatterns(payload?.resources);
     return {
       id,
       operation: safeString(payload?.action),
       title: safeString(payload?.message),
       pattern: permissionPattern(payload?.resources),
+      ...(patterns.length > 0 ? { patterns } : {}),
       rawInput: payload,
       callId: safeString(payload?.source?.callID),
     };
   }
   if (eventType === OPENCODE_PERMISSION_EVENT.LEGACY_UPDATED) {
+    const patterns = extractOpenCodePermissionPatterns(payload?.pattern);
     return {
       id,
       operation: safeString(payload?.type),
       title: safeString(payload?.title),
       pattern: permissionPattern(payload?.pattern),
+      ...(patterns.length > 0 ? { patterns } : {}),
       rawInput: payload,
       callId: safeString(payload?.callID),
     };
@@ -1717,12 +1726,10 @@ function buildOpenCodeGuardedSessionPermissions(
   guardTools: boolean,
   autoApprove = true,
 ): OpenCodeSessionPermissionRuleLike[] {
-  const rules: OpenCodeSessionPermissionRuleLike[] = [];
-  if (guardTools) {
-    rules.push({ action: '*', resource: '*', effect: 'ask' });
-  } else if (autoApprove) {
-    rules.push({ action: '*', resource: '*', effect: 'allow' });
-  }
+  const needsAsk = guardTools || !autoApprove;
+  const rules: OpenCodeSessionPermissionRuleLike[] = [
+    { action: '*', resource: '*', effect: needsAsk ? 'ask' : 'allow' },
+  ];
   if (nativeAgentsFenced) {
     rules.push(...buildOpenCodeSubagentDenyRules());
   }
@@ -1736,13 +1743,14 @@ function mergeOpenCodeFencedPermissions(
   autoApprove = true,
 ): OpenCodeSessionPermissionRuleLike[] {
   const denySet = new Set<string>(OPENCODE_NATIVE_AGENT_TOOLS);
+  const needsAsk = guardTools || !autoApprove;
   const rules: OpenCodeSessionPermissionRuleLike[] = [];
   const hasGlobalDeny = (existing ?? []).some(
     (rule) => rule.action === '*' && rule.resource === '*' && rule.effect === 'deny',
   );
-  if (guardTools) {
+  if (needsAsk) {
     rules.push({ action: '*', resource: '*', effect: 'ask' });
-  } else if (autoApprove && !hasGlobalDeny) {
+  } else if (!hasGlobalDeny) {
     rules.push({ action: '*', resource: '*', effect: 'allow' });
   }
   for (const rule of existing ?? []) {
@@ -1750,10 +1758,10 @@ function mergeOpenCodeFencedPermissions(
     // Replay all existing rules in original relative order so global (`*/* deny`),
     // wildcard-action directory (`* /secret/* deny`), and tool-specific denies keep
     // exact `.findLast()` precedence while any executable `allow` becomes `ask`
-    // under guardTools (or `ask` becomes `allow` when autoApprove without guardTools).
-    const mapped: OpenCodeSessionPermissionRuleLike = guardTools && rule.effect === 'allow'
+    // under `needsAsk` (or `ask` becomes `allow` when autoApprove without guardTools).
+    const mapped: OpenCodeSessionPermissionRuleLike = needsAsk && rule.effect === 'allow'
       ? { ...rule, effect: 'ask' }
-      : (!guardTools && autoApprove && !hasGlobalDeny && rule.effect === 'ask')
+      : (!needsAsk && !hasGlobalDeny && rule.effect === 'ask')
         ? { ...rule, effect: 'allow' }
         : rule;
     const prev = rules[rules.length - 1];
@@ -3174,24 +3182,47 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
   ): Promise<string> {
     const recordedOwner = config.openCodeStorageOwner;
     if (!this.modelCache) await this.listModels(false);
+    const guardTools = Boolean(this.toolExecutionGuard);
+    const autoApprovePermissions = shouldOpenCodeAutoApprovePermissions(
+      this.connectConfig as Record<string, unknown>,
+      config as unknown as Record<string, unknown>,
+    );
+    const nativeAgentsFenced = this.nativeAgentFence.required(routeId, config.sessionName);
     const existing = this.sessions.get(routeId);
     if (existing && !config.fresh) {
       if (safeString(config.agentId)) existing.model = config.agentId!.trim();
       if (config.effort) existing.effort = config.effort;
       existing.appliedModelSignature = null;
+      existing.runtimeConfig = { ...config };
+      if (existing.autoApprovePermissions !== autoApprovePermissions) {
+        existing.autoApprovePermissions = autoApprovePermissions;
+        if (typeof existing.client.session?.update === 'function') {
+          const existingFenced = existing.nativeAgentFence === NATIVE_AGENT_FENCES.DISABLED || nativeAgentsFenced;
+          let currentPerms: OpenCodeSessionPermissionRuleLike[] | undefined;
+          try {
+            const fetched = await existing.client.sessions?.get?.({ sessionID: existing.providerSessionId });
+            currentPerms = fetched?.permissions;
+          } catch {
+            currentPerms = undefined;
+          }
+          await existing.client.session.update({
+            sessionID: existing.providerSessionId,
+            permissions: mergeOpenCodeFencedPermissions(
+              currentPerms,
+              existingFenced,
+              guardTools,
+              autoApprovePermissions,
+            ),
+          });
+        }
+      }
       this.emitSessionInfo(existing);
       return routeId;
     }
     if (existing) await this.endSession(routeId);
 
     const cwd = safeString(config.cwd) ?? process.cwd();
-    const nativeAgentsFenced = this.nativeAgentFence.required(routeId, config.sessionName);
     const sessionRuntime = await this.startSessionRuntime(config, cwd, nativeAgentsFenced);
-    const guardTools = Boolean(this.toolExecutionGuard);
-    const autoApprovePermissions = shouldOpenCodeAutoApprovePermissions(
-      this.connectConfig as Record<string, unknown>,
-      config as unknown as Record<string, unknown>,
-    );
     const createPermissions = buildOpenCodeGuardedSessionPermissions(
       nativeAgentsFenced,
       guardTools,
@@ -3251,7 +3282,7 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
             return restoredRoute;
           }
         }
-        if ((nativeAgentsFenced || guardTools || autoApprovePermissions) && typeof sessionRuntime.client.session?.update === 'function') {
+        if (typeof sessionRuntime.client.session?.update === 'function') {
           await sessionRuntime.client.session.update({
             sessionID: info.id,
             permissions: mergeOpenCodeFencedPermissions(
@@ -6081,7 +6112,7 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
 
   private processPermission(state: OpenCodeSessionState, permission: NormalizedOpenCodePermission | undefined): void {
     if (!permission) return;
-    const { id, operation, callId, rawInput, pattern } = permission;
+    const { id, operation, callId, rawInput, pattern, patterns } = permission;
     const autoApprove = state.autoApprovePermissions;
     const replyOrBridge = (guarded: boolean) => {
       if (autoApprove) {
@@ -6095,16 +6126,18 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
       this.forwardPermissionApproval(state, permission);
     };
     if (this.toolExecutionGuard) {
-      const effectiveToolUseId = callId ?? id;
-      void evaluateOpenCodeToolExecutionGuard(
+      void evaluateOpenCodePermissionGuard(
         this.toolExecutionGuard,
         this.participantTurnResolver,
         state.routeId,
         {
-          toolName: operation ?? 'permission',
-          input: rawInput ?? pattern,
+          id,
+          operation,
+          pattern,
+          patterns,
+          rawInput,
           cwd: state.cwd,
-          ...(effectiveToolUseId ? { toolUseId: effectiveToolUseId } : {}),
+          callId,
         },
       ).then((guardResult) => {
         if (guardResult.action === 'deny') {
@@ -6383,7 +6416,7 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
         this.ensureSessionPresentOrImportLegacy(replacement.client, state.providerSessionId, state.cwd),
         'session reconnect verification',
       );
-      if ((nativeAgentsFenced || this.toolExecutionGuard || state.autoApprovePermissions) && typeof replacement.client.session?.update === 'function') {
+      if (typeof replacement.client.session?.update === 'function') {
         await replacement.client.session.update({
           sessionID: verifiedInfo.id,
           permissions: mergeOpenCodeFencedPermissions(
