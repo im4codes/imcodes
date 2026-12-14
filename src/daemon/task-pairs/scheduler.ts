@@ -1054,6 +1054,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
         ? { provenance: 'manual_explicit' as const, requestedExecutionConfig: config }
         : { requestedCapabilityId: config.capabilityId }),
       idempotencyKey: `task-pair:${input.project}:${input.taskId}:${input.role}:${this.#now()}`,
+      taskPairOnDemand: true,
     });
     return result.ok ? result.target.name : undefined;
   }
@@ -2470,10 +2471,11 @@ export class TaskPairAutomation implements TaskPairScheduler {
         ?? await this.#queueProvision({ brain, role: 'executor', pool, exclude: executorExclude, project, taskId: pair.taskId, requestedModel: pair.executorModel, dependsOn: pair.scheduling?.dependsOn });
       if (!this.#scheduleStillCurrent(project, pair) || store.getPair(project, pair.taskId)?.revision !== expected?.revision) continue;
       const auditorExclude = executor ? new Set<string>([brain, executor]) : new Set<string>([brain]);
+      const auditorAvoidFamily = executor ? providerFamilyOfSession(executor) : undefined;
       const auditor = pair.auditor
         ?? (executor
-          ? this.#pick({ brain, role: 'auditor', pool: 'primary', exclude: auditorExclude, project, requestedModel: pair.auditorModel, exceptTaskId: pair.taskId, dependsOn: pair.scheduling?.dependsOn })
-            ?? await this.#queueProvision({ brain, role: 'auditor', pool: 'primary', exclude: auditorExclude, project, taskId: pair.taskId, requestedModel: pair.auditorModel, dependsOn: pair.scheduling?.dependsOn })
+          ? this.#pick({ brain, role: 'auditor', pool: 'primary', exclude: auditorExclude, project, requestedModel: pair.auditorModel, avoidProviderFamily: auditorAvoidFamily, exceptTaskId: pair.taskId, dependsOn: pair.scheduling?.dependsOn })
+            ?? await this.#queueProvision({ brain, role: 'auditor', pool: 'primary', exclude: auditorExclude, project, taskId: pair.taskId, requestedModel: pair.auditorModel, avoidProviderFamily: auditorAvoidFamily, dependsOn: pair.scheduling?.dependsOn })
           : undefined);
       if (!this.#scheduleStillCurrent(project, pair) || store.getPair(project, pair.taskId)?.revision !== expected?.revision) continue;
       if (!executor || !auditor || executor === auditor) {

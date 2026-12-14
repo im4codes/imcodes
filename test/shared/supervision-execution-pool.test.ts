@@ -1231,13 +1231,17 @@ describe('dynamic model tier classification & cross-SDK recommendations', () => 
     }).map((s) => s.name)).toEqual([worker46.name]);
   });
 
-  it('defaults primary and economy pool maxConcurrency to 10 while preserving explicit overrides', () => {
-    expect(DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS.primary.maxConcurrency).toBe(10);
-    expect(DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS.economy.maxConcurrency).toBe(10);
+  it('defaults primary and economy pool maxConcurrency to 15 and maxSpawned to 30/15 while preserving explicit overrides', () => {
+    expect(DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS.primary.maxConcurrency).toBe(15);
+    expect(DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS.economy.maxConcurrency).toBe(15);
+    expect(DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS.primary.maxSpawned).toBe(30);
+    expect(DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS.economy.maxSpawned).toBe(15);
 
     const defaulted = normalizeSupervisionExecutionPools(undefined);
-    expect(defaulted.primaryDevelopmentPool.controls.maxConcurrency).toBe(10);
-    expect(defaulted.economyTaskPool.controls.maxConcurrency).toBe(10);
+    expect(defaulted.primaryDevelopmentPool.controls.maxConcurrency).toBe(15);
+    expect(defaulted.economyTaskPool.controls.maxConcurrency).toBe(15);
+    expect(defaulted.primaryDevelopmentPool.controls.maxSpawned).toBe(30);
+    expect(defaulted.economyTaskPool.controls.maxSpawned).toBe(15);
 
     const preserved = normalizeSupervisionExecutionPools({
       state: 'configured',

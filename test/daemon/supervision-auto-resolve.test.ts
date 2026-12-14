@@ -180,7 +180,7 @@ describe('resolveSupervisorDefaultsFromSdks (zero-touch execution pool resolutio
     expect(res.error).toBe(SUPERVISION_AUTO_RESOLVE_ERROR.NO_LOGGED_IN_PROVIDER);
   });
 
-  it('defaults execution pool maxConcurrency to 10 and preserves explicit baseDefaults concurrency', () => {
+  it('defaults execution pool maxConcurrency to 15 and preserves explicit baseDefaults concurrency', () => {
     const fresh = resolveSupervisorDefaultsFromSdks({
       currentBrain: { provider: 'claude-code-sdk', providerFamily: 'anthropic', model: 'sonnet' },
       availableSdks: [
@@ -195,8 +195,8 @@ describe('resolveSupervisorDefaultsFromSdks (zero-touch execution pool resolutio
     });
     expect(fresh.ok).toBe(true);
     if (!fresh.ok) return;
-    expect(fresh.defaults.executionPools.primaryDevelopmentPool.controls.maxConcurrency).toBe(10);
-    expect(fresh.defaults.executionPools.economyTaskPool.controls.maxConcurrency).toBe(10);
+    expect(fresh.defaults.executionPools.primaryDevelopmentPool.controls.maxConcurrency).toBe(15);
+    expect(fresh.defaults.executionPools.economyTaskPool.controls.maxConcurrency).toBe(15);
 
     const preserved = resolveSupervisorDefaultsFromSdks({
       currentBrain: { provider: 'claude-code-sdk', providerFamily: 'anthropic', model: 'sonnet' },

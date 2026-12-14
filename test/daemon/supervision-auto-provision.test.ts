@@ -1332,4 +1332,27 @@ describe('provisionSupervisionTarget excludeSessionNames', () => {
     );
     expect(second).toMatchObject({ ok: false, reason: 'identity_collision' });
   });
+
+  it('taskPairOnDemand bypasses the 30s cooldown and legacy maxSpawned: 2 cap for consecutive task-pair scaling', async () => {
+    const brain = parent([OPENAI]); // legacy fixture has maxSpawned: 2, maxConcurrency: 4
+    const h = harness([brain]);
+    const spawned: string[] = [];
+    for (let i = 0; i < 4; i += 1) {
+      const res = await provisionSupervisionTarget(
+        request({
+          idempotencyKey: `ondemand-${i}`,
+          taskPairOnDemand: true,
+          excludeSessionNames: [brain.name, ...spawned],
+        }),
+        h.deps,
+      );
+      expect(res).toMatchObject({ ok: true, evidence: { origin: 'spawned' } });
+      if (res.ok) {
+        res.target.state = 'running';
+        spawned.push(res.target.name);
+      }
+    }
+    expect(spawned).toHaveLength(4);
+    expect(new Set(spawned).size).toBe(4);
+  });
 });

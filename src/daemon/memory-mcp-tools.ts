@@ -2368,6 +2368,7 @@ function createPairSupportHelpers(
       // explicit createExecutor/createAuditor). Failure creates nothing and persists nothing.
       const ensured = await ensurePairSessions({
         brain: brainName, project: context.project, taskId, title, dependsOn: dependencies,
+        executionPool,
         executor: executorArg, auditor: auditorArg, executorModel, auditorModel,
         createExecutor: createSpecArg(args, 'createExecutor'), createAuditor: createSpecArg(args, 'createAuditor'),
       });

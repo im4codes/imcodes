@@ -299,21 +299,55 @@ describe('creation: one deterministic rule', () => {
     if (none.ok) expect(none.created.map((entry) => entry.role)).toEqual(['executor']);
   });
 
-  it('a configured pool never auto-creates (an explicit create still does)', async () => {
+  it('a configured pool reuses idle members, auto-creates missing executor/auditor (preferring cross-vendor), and explicit create still works', async () => {
     const pools = {
       state: 'configured' as const,
-      economyTaskPool: { configs: [], controls: { leaseMs: 900000, maxSpawned: 2, changeBudget: 40, maxConcurrency: 4, auditHeadroomPerProviderFamily: 1 } },
+      economyTaskPool: {
+        configs: [{ model: 'haiku', agentType: 'claude-code-sdk', runtimeType: 'transport' as const, capabilityId: 'supervision-exec-v1:transport:claude-code-sdk:anthropic:haiku', providerFamily: 'anthropic', role: 'both' as const }],
+        controls: { leaseMs: 900000, maxSpawned: 15, changeBudget: 40, maxConcurrency: 15, auditHeadroomPerProviderFamily: 1 },
+      },
       primaryDevelopmentPool: {
-        configs: [{ model: 'sonnet', agentType: 'claude-code-sdk', runtimeType: 'transport' as const, capabilityId: 'supervision-exec-v1:transport:claude-code-sdk:anthropic:sonnet', providerFamily: 'anthropic' }],
-        controls: { leaseMs: 1800000, maxSpawned: 2, changeBudget: 200, maxConcurrency: 4, auditHeadroomPerProviderFamily: 1 },
+        configs: [
+          { model: 'sonnet', agentType: 'claude-code-sdk', runtimeType: 'transport' as const, capabilityId: 'supervision-exec-v1:transport:claude-code-sdk:anthropic:sonnet', providerFamily: 'anthropic', role: 'both' as const },
+          { model: 'gpt-6-sol', agentType: 'codex-sdk', runtimeType: 'transport' as const, capabilityId: 'supervision-exec-v1:transport:codex-sdk:openai:gpt-6-sol', providerFamily: 'openai', role: 'auditor' as const },
+        ],
+        controls: { leaseMs: 1800000, maxSpawned: 30, changeBudget: 200, maxConcurrency: 15, auditHeadroomPerProviderFamily: 1 },
       },
     };
     const configured = brainRecord({ transportConfig: { supervision: normalizeSessionSupervisionSnapshot({ mode: SUPERVISION_MODE.OFF, executionPools: pools }) } } as Partial<SessionRecord>);
-    const w = world([configured]);
-    expect(await ensurePairSessions(base, w.deps)).toMatchObject({ ok: true, created: [] });
-    const explicit = await ensurePairSessions({ ...base, createExecutor: {} }, w.deps);
+    const wZero = world([configured]);
+    const autoCreated = await ensurePairSessions(base, wZero.deps);
+    expect(autoCreated).toMatchObject({
+      ok: true,
+      created: [
+        { role: 'executor', reason: TASK_PAIR_CREATED_SESSION_REASONS.CONFIGURED_POOL },
+        { role: 'auditor', reason: TASK_PAIR_CREATED_SESSION_REASONS.CONFIGURED_POOL },
+      ],
+    });
+    expect(wZero.calls.map((c) => c.model)).toEqual(['sonnet', 'gpt-6-sol']);
+
+    const wExplicit = world([configured]);
+    const explicit = await ensurePairSessions({ ...base, createExecutor: {} }, wExplicit.deps);
     expect(explicit).toMatchObject({ ok: true });
-    if (explicit.ok) expect(explicit.created).toMatchObject([{ role: 'executor', reason: TASK_PAIR_CREATED_SESSION_REASONS.EXPLICIT }]);
+    if (explicit.ok) {
+      expect(explicit.created).toMatchObject([
+        { role: 'executor', reason: TASK_PAIR_CREATED_SESSION_REASONS.EXPLICIT },
+        { role: 'auditor', reason: TASK_PAIR_CREATED_SESSION_REASONS.CONFIGURED_POOL },
+      ]);
+      expect(wExplicit.calls[0]!.model).toBe('sonnet');
+      expect(wExplicit.calls[1]!.model).toBe('gpt-6-sol');
+    }
+
+    // Idle executor (role: both) is reused and NOT double-assigned as auditor; only missing auditor is created.
+    const idleBoth = sonnet('deck_sub_idle_both', { parentSession: BRAIN, runtimeType: 'transport', activeModel: 'sonnet' });
+    const wOneIdle = world([configured, idleBoth]);
+    const oneIdle = await ensurePairSessions(base, wOneIdle.deps);
+    expect(oneIdle).toMatchObject({
+      ok: true,
+      executor: 'deck_sub_idle_both',
+      created: [{ role: 'auditor', reason: TASK_PAIR_CREATED_SESSION_REASONS.CONFIGURED_POOL }],
+    });
+    expect(oneIdle.ok && oneIdle.auditor).not.toBe('deck_sub_idle_both');
   });
 
   it('explicit create: a model, a family, conflicts with a named role, and an unknown model are all handled', async () => {
@@ -340,59 +374,61 @@ describe('creation: one deterministic rule', () => {
   });
 
   describe(`the cap: ${TASK_PAIR_AUTO_CREATED_PAIR_MAX_PER_PROJECT} pairs = ${TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT} sessions`, () => {
+    const MAX_PAIRS = TASK_PAIR_AUTO_CREATED_PAIR_MAX_PER_PROJECT;
+    const MAX_SESSIONS = TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT;
     // Busy default sessions (they free up): at the cap pair_create creates nothing more and the pair queues for them.
     const made = (count: number): SessionRecord[] => Array.from({ length: count }, (_, i) => sonnet(`deck_sub_made_${i}`, { state: 'running', pairCreatedMetadata: marker({ pairTaskId: `tsk_${i}` }) }));
     // Pair-created sessions that are NOT default candidates (opus): at the cap nothing can ever fill the roles.
     const madeOther = (count: number): SessionRecord[] => Array.from({ length: count }, (_, i) => session(`deck_sub_other_${i}`, { parentSession: BRAIN, activeModel: 'claude-opus-5-5', pairCreatedMetadata: marker({ pairTaskId: `tsk_${i}` }) }));
 
-    it('is defined as 10 pairs of two sessions', () => {
-      expect(TASK_PAIR_AUTO_CREATED_PAIR_MAX_PER_PROJECT).toBe(10);
-      expect(TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT).toBe(20);
+    it('is defined as 15 pairs of two sessions', () => {
+      expect(TASK_PAIR_AUTO_CREATED_PAIR_MAX_PER_PROJECT).toBe(15);
+      expect(TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT).toBe(30);
     });
 
-    it('exactly 10 pairs (20 sessions) exist and all are busy: nothing is created and the pair waits for them; if they could never serve, it is an error naming the 10 pairs', async () => {
-      const waiting = world([brainRecord(), ...made(20)]);
+    it('exactly 15 pairs (30 sessions) exist and all are busy: nothing is created and the pair waits for them; if they could never serve, it is an error naming the 15 pairs', async () => {
+      const waiting = world([brainRecord(), ...made(MAX_SESSIONS)]);
       expect(await ensurePairSessions(base, waiting.deps)).toMatchObject({ ok: true, created: [] });
       expect(waiting.calls).toHaveLength(0);
-      const stuck = world([brainRecord(), ...madeOther(20)]);
+      const stuck = world([brainRecord(), ...madeOther(MAX_SESSIONS)]);
       const result = await ensurePairSessions(base, stuck.deps);
       expect(stuck.calls).toHaveLength(0);
       expect(result.ok).toBe(false);
-      if (!result.ok) { expect(result.error).toContain('10 pairs'); expect(result.error).toContain('20 sessions'); }
+      if (!result.ok) { expect(result.error).toContain(`${MAX_PAIRS} pairs`); expect(result.error).toContain(`${MAX_SESSIONS} sessions`); }
     });
 
-    it('the 10th pair still fits (18 exist), and an 11th pair beyond 20 does not', async () => {
-      const w = world([brainRecord(), ...made(18)]);
-      const tenth = await ensurePairSessions(base, w.deps);
-      expect(tenth).toMatchObject({ ok: true });
+    it('the 15th pair still fits (28 exist), and a 16th pair beyond 30 does not', async () => {
+      const w = world([brainRecord(), ...made(MAX_SESSIONS - 2)]);
+      const fifteenth = await ensurePairSessions(base, w.deps);
+      expect(fifteenth).toMatchObject({ ok: true });
       expect(w.calls).toHaveLength(2);
-      expect(listPairCreatedSessions(PROJECT, w.deps.listSessions())).toHaveLength(20);
-      // the 11th pair creates nothing (the new sessions are idle here, so it simply reuses them)
-      const eleventh = await ensurePairSessions({ ...base, taskId: 'tsk_eleven' }, w.deps);
-      expect(eleventh).toMatchObject({ ok: true, created: [] });
+      expect(listPairCreatedSessions(PROJECT, w.deps.listSessions())).toHaveLength(MAX_SESSIONS);
+      // the 16th pair creates nothing (the new sessions are idle here, so it simply reuses them)
+      const sixteenth = await ensurePairSessions({ ...base, taskId: 'tsk_sixteen' }, w.deps);
+      expect(sixteenth).toMatchObject({ ok: true, created: [] });
       expect(w.calls).toHaveLength(2);
-      const stuck = world([brainRecord(), ...madeOther(20)]);
-      expect((await ensurePairSessions({ ...base, taskId: 'tsk_eleven' }, stuck.deps)).ok).toBe(false);
+      const stuck = world([brainRecord(), ...madeOther(MAX_SESSIONS)]);
+      expect((await ensurePairSessions({ ...base, taskId: 'tsk_sixteen' }, stuck.deps)).ok).toBe(false);
     });
 
     it('one slot left: creates what fits and the other role reuses an idle session (a pair that created only one session uses one slot)', async () => {
-      const w = world([brainRecord(), ...made(19), sonnet('deck_sub_idle')]);
+      const w = world([brainRecord(), ...made(MAX_SESSIONS - 1), sonnet('deck_sub_idle')]);
       const result = await ensurePairSessions(base, w.deps);
       expect(result).toMatchObject({ ok: true });
       expect(w.calls).toHaveLength(1);
-      expect(listPairCreatedSessions(PROJECT, w.deps.listSessions())).toHaveLength(20);
+      expect(listPairCreatedSessions(PROJECT, w.deps.listSessions())).toHaveLength(MAX_SESSIONS);
     });
 
     it('an explicit create over the cap is an error and creates nothing', async () => {
-      const w = world([brainRecord(), ...made(19)]);
+      const w = world([brainRecord(), ...made(MAX_SESSIONS - 1)]);
       const result = await ensurePairSessions({ ...base, auditor: 'none', createExecutor: {} }, w.deps);
-      expect(result).toMatchObject({ ok: true }); // 19 + 1 fits
+      expect(result).toMatchObject({ ok: true }); // 29 + 1 fits
       const again = await ensurePairSessions({ ...base, taskId: 'tsk_b', auditor: 'none', createExecutor: {} }, w.deps);
-      expect(again).toMatchObject({ ok: false, error: expect.stringContaining('10 pairs') });
+      expect(again).toMatchObject({ ok: false, error: expect.stringContaining(`${MAX_PAIRS} pairs`) });
     });
 
     it('a recycled (removed) session frees its slot', async () => {
-      const w = world([brainRecord(), ...madeOther(20)]);
+      const w = world([brainRecord(), ...madeOther(MAX_SESSIONS)]);
       expect((await ensurePairSessions(base, w.deps)).ok).toBe(false);
       w.records.delete('deck_sub_other_0'); w.records.delete('deck_sub_other_1');
       expect(await ensurePairSessions(base, w.deps)).toMatchObject({ ok: true });
@@ -400,7 +436,7 @@ describe('creation: one deterministic rule', () => {
     });
 
     it('sessions of another project do not count', async () => {
-      const foreign = Array.from({ length: 20 }, (_, i) => sonnet(`deck_sub_foreign_${i}`, { parentSession: 'deck_other_brain', projectName: 'otherproj', pairCreatedMetadata: marker({ pairTaskId: `tsk_f${i}` }) }));
+      const foreign = Array.from({ length: MAX_SESSIONS }, (_, i) => sonnet(`deck_sub_foreign_${i}`, { parentSession: 'deck_other_brain', projectName: 'otherproj', pairCreatedMetadata: marker({ pairTaskId: `tsk_f${i}` }) }));
       const w = world([brainRecord(), ...foreign]);
       expect(await ensurePairSessions(base, w.deps)).toMatchObject({ ok: true });
       expect(w.calls).toHaveLength(2);
@@ -605,5 +641,268 @@ describe('terminology is locked into the contract', () => {
     expect(MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE].description).toContain('IM.codes sub-sessions');
     expect(contract).toContain('With an empty or unconfigured pool');
     expect(contract).not.toContain('never invent a default');
+  });
+});
+
+describe('configured execution pool auto-expansion, economy pool, diagnostics, and boundaries', () => {
+  const previousEngine = process.env.IMCODES_SUPERVISION_ENGINE;
+  const createdNames: string[] = [];
+  let launchDelayMs = 0;
+  let failOnRole: 'executor' | 'auditor' | undefined;
+
+  const configuredPoolsSnapshot = normalizeSessionSupervisionSnapshot({
+    mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+    executionPools: {
+      state: 'configured',
+      primaryDevelopmentPool: {
+        configs: [
+          {
+            capabilityId: 'supervision-exec-v1:transport:claude-code-sdk:anthropic:sonnet',
+            agentType: 'claude-code-sdk',
+            runtimeType: 'transport',
+            providerFamily: 'anthropic',
+            model: 'sonnet',
+            role: 'both',
+          },
+          {
+            capabilityId: 'supervision-exec-v1:transport:codex-sdk:openai:gpt-6-sol',
+            agentType: 'codex-sdk',
+            runtimeType: 'transport',
+            providerFamily: 'openai',
+            model: 'gpt-6-sol',
+            role: 'auditor',
+          },
+        ],
+        controls: { leaseMs: 1_800_000, maxSpawned: 30, changeBudget: 200, maxConcurrency: 15, auditHeadroomPerProviderFamily: 1 },
+      },
+      economyTaskPool: {
+        configs: [
+          {
+            capabilityId: 'supervision-exec-v1:transport:claude-code-sdk:anthropic:haiku',
+            agentType: 'claude-code-sdk',
+            runtimeType: 'transport',
+            providerFamily: 'anthropic',
+            model: 'haiku',
+            role: 'both',
+          },
+        ],
+        controls: { leaseMs: 900_000, maxSpawned: 15, changeBudget: 40, maxConcurrency: 15, auditHeadroomPerProviderFamily: 1 },
+      },
+    },
+  });
+
+  function configuredBrain() {
+    return brainRecord({
+      transportConfig: { supervision: configuredPoolsSnapshot },
+    } as Partial<SessionRecord>);
+  }
+
+  beforeEach(() => {
+    process.env.IMCODES_SUPERVISION_ENGINE = 'pairs';
+    launchDelayMs = 0;
+    failOnRole = undefined;
+    setTaskPairStoreForTests(new TaskPairStore(':memory:'));
+    setTaskPairDeliveryDepsForTests({ send: async () => undefined });
+    upsertSession(configuredBrain());
+    let launches = 0;
+    setPairSessionCreationDepsForTests({
+      createSession: async (request) => {
+        if (launchDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, launchDelayMs));
+        if (failOnRole === request.metadata.role) {
+          return { ok: false, reason: 'launch_failed', detail: `injected-${request.metadata.role}` };
+        }
+        launches += 1;
+        const name = `deck_sub_pair_auto_cfg_${launches}`;
+        const record = session(name, {
+          parentSession: BRAIN,
+          agentType: request.config.agentType,
+          providerId: request.config.providerFamily,
+          runtimeType: request.config.runtimeType,
+          activeModel: request.config.model,
+          pairCreatedMetadata: { ...request.metadata, autoCreated: true, source: TASK_PAIR_CREATED_SESSION_SOURCE, createdAt: 1 } as TaskPairCreatedSessionMetadata,
+          label: request.label,
+        });
+        upsertSession(record);
+        createdNames.push(name);
+        return { ok: true, target: record, created: true, live: true, announced: true };
+      },
+      stopSession: async (name) => { removeSession(name); return true; },
+    });
+  });
+
+  afterEach(() => {
+    setPairSessionCreationDepsForTests(undefined);
+    setTaskPairDeliveryDepsForTests(undefined);
+    setTaskPairStoreForTests(undefined);
+    for (const name of [BRAIN, ...createdNames.splice(0)]) removeSession(name);
+    if (previousEngine === undefined) delete process.env.IMCODES_SUPERVISION_ENGINE;
+    else process.env.IMCODES_SUPERVISION_ENGINE = previousEngine;
+  });
+
+  const handlers = () => createMemoryMcpToolHandlers(caller, { sendDeps: { listSessions: () => listSessions() } });
+
+  it('0 sub-sessions: immediately auto-creates executor + cross-vendor auditor in parallel, starts working, and emits accurate configured_pool selection reasons', async () => {
+    launchDelayMs = 60;
+    const startedAt = Date.now();
+    const res = await handlers()[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'Zero session start',
+      brief: '- [ ][ ] 1. Start immediately from 0 sub-sessions',
+      idempotencyKey: 'cfg-zero-1',
+    });
+    const elapsedMs = Date.now() - startedAt;
+    expect(res).toMatchObject({ status: 'ok', created: true, state: 'working' });
+    // Concurrent launch of 2 sessions takes ~60ms, not >=120ms serial.
+    expect(elapsedMs).toBeLessThan(115);
+
+    const pair = getTaskPairStore().getPair(PROJECT, String(res.taskId))!.state;
+    expect(pair.executor).toBeTruthy();
+    expect(pair.auditor).toBeTruthy();
+    expect(pair.executor).not.toBe(pair.auditor);
+    expect(getSession(pair.executor!)?.activeModel).toBe('sonnet');
+    expect(getSession(pair.auditor!)?.activeModel).toBe('gpt-6-sol');
+
+    const selection = res.executionSelection as {
+      executor: { session: string; source: string; reason: string };
+      auditor: { session: string; source: string; reason: string };
+    };
+    expect(selection.executor.source).toBe(SUPERVISION_EXECUTION_SELECTION_SOURCES.CONFIGURED_POOL);
+    expect(selection.auditor.source).toBe(SUPERVISION_EXECUTION_SELECTION_SOURCES.CONFIGURED_POOL);
+    expect(selection.executor.reason).toContain('configured primary pool');
+    expect(selection.executor.reason).not.toContain('no execution pool configured');
+    expect(selection.auditor.reason).not.toContain('no execution pool configured');
+  });
+
+  it('0 sub-sessions + auditor="none" creates only 1 executor (and respects executionPool="economy")', async () => {
+    const res = await handlers()[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'Economy unaudited',
+      brief: 'Summarize notes',
+      auditor: 'none',
+      executionPool: 'economy',
+      idempotencyKey: 'cfg-econ-none',
+    });
+    expect(res).toMatchObject({ status: 'ok', created: true, state: 'working' });
+    expect(createdNames).toHaveLength(1);
+    const pair = getTaskPairStore().getPair(PROJECT, String(res.taskId))!.state;
+    expect(pair.auditor).toBe('none');
+    expect(pair.executorPool).toBe('economy');
+    expect(getSession(pair.executor!)?.activeModel).toBe('haiku');
+  });
+
+  it('executionPool="economy" with audited pair creates economy executor + primary cross-vendor auditor', async () => {
+    const res = await handlers()[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'Economy audited',
+      brief: '- [ ][ ] 1. Verify economy executor + primary auditor',
+      executionPool: 'economy',
+      idempotencyKey: 'cfg-econ-aud',
+    });
+    expect(res).toMatchObject({ status: 'ok', created: true, state: 'working' });
+    const pair = getTaskPairStore().getPair(PROJECT, String(res.taskId))!.state;
+    expect(pair.executorPool).toBe('economy');
+    expect(getSession(pair.executor!)?.activeModel).toBe('haiku');
+    expect(getSession(pair.auditor!)?.activeModel).toBe('gpt-6-sol');
+  });
+
+  it('saturated/busy pool & simultaneous pair_create calls auto-expand smoothly beyond 2 sessions without cooldown or maxSpawned blocks', async () => {
+    const results = await Promise.all(
+      [1, 2, 3, 4].map((n) => handlers()[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+        title: `Burst task ${n}`,
+        brief: `- [ ][ ] 1. Run burst ${n}`,
+        idempotencyKey: `cfg-burst-${n}`,
+      })),
+    );
+    expect(results.every((r) => r.status === 'ok' && r.state === 'working')).toBe(true);
+    expect(createdNames).toHaveLength(8);
+    const pairs = getTaskPairStore().listActivePairs(PROJECT).map((p) => p.state);
+    const allAssigned = pairs.flatMap((p) => [p.executor, p.auditor]).filter(Boolean);
+    expect(new Set(allAssigned).size).toBe(8);
+  });
+
+  it('single idle auditor + busy executor reuses idle auditor and only creates 1 executor', async () => {
+    const busyExec = sonnet('deck_sub_busy_exec', { state: 'running' });
+    const idleAud = session('deck_sub_idle_aud', {
+      parentSession: BRAIN, agentType: 'codex-sdk', providerId: 'openai', runtimeType: 'transport', activeModel: 'gpt-6-sol',
+    });
+    upsertSession(busyExec);
+    upsertSession(idleAud);
+    createdNames.push(busyExec.name, idleAud.name);
+
+    const res = await handlers()[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'Reuse idle auditor',
+      brief: '- [ ][ ] 1. Reuse idle auditor only',
+      idempotencyKey: 'cfg-reuse-aud',
+    });
+    expect(res).toMatchObject({ status: 'ok', state: 'working' });
+    const pair = getTaskPairStore().getPair(PROJECT, String(res.taskId))!.state;
+    expect(pair.auditor).toBe(idleAud.name);
+    expect(pair.executor).not.toBe(busyExec.name);
+    expect(pair.executor).not.toBe(idleAud.name);
+    expect(createdNames.filter((n) => n.startsWith('deck_sub_pair_auto_cfg_'))).toHaveLength(1);
+  });
+
+  it('explicit createExecutor / createAuditor creates freely and reports source="explicit" without "no execution pool configured"', async () => {
+    const res = await handlers()[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'Explicit create with pool',
+      brief: '- [ ][ ] 1. Explicit create',
+      createExecutor: {},
+      createAuditor: { model: 'gpt-6-sol' },
+      idempotencyKey: 'cfg-explicit-1',
+    });
+    expect(res).toMatchObject({ status: 'ok', state: 'working' });
+    const selection = res.executionSelection as {
+      executor: { source: string; reason: string };
+      auditor: { source: string; reason: string };
+    };
+    expect(selection.executor.source).toBe(SUPERVISION_EXECUTION_SELECTION_SOURCES.EXPLICIT);
+    expect(selection.auditor.source).toBe(SUPERVISION_EXECUTION_SELECTION_SOURCES.EXPLICIT);
+    expect(selection.executor.reason).not.toContain('no execution pool configured');
+    expect(selection.auditor.reason).not.toContain('no execution pool configured');
+  });
+
+  it('atomic rollback: when concurrent executor + auditor creation fails on one side, the other created session is discarded with zero orphans', async () => {
+    failOnRole = 'auditor';
+    const res = await handlers()[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'Rollback on auditor fail',
+      brief: '- [ ][ ] 1. Rollback test',
+      idempotencyKey: 'cfg-rollback-1',
+    });
+    expect(res).toMatchObject({ status: 'error', message: expect.stringContaining('Nothing was created for this pair') });
+    expect(getTaskPairStore().listActivePairs(PROJECT)).toHaveLength(0);
+    expect(listPairCreatedSessions(PROJECT, listSessions())).toHaveLength(0);
+  });
+
+  it('gracefully queues when concurrency cap or project auto-created session cap is reached, without crashing or rejecting', async () => {
+    // 1. Concurrency cap reached (maxConcurrency=1 with 1 open pair): queues instead of creating excess sessions
+    await handlers()[MEMORY_MCP_TOOL_NAMES.PAIR_SET_MAX_CONCURRENCY]({ maxConcurrency: 1 });
+    const first = await handlers()[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'First slot',
+      brief: '- [ ][ ] 1. Occupy slot',
+      idempotencyKey: 'cfg-cap-1',
+    });
+    expect(first).toMatchObject({ status: 'ok', state: 'working' });
+    const beforeCount = createdNames.length;
+    const second = await handlers()[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'Queued at concurrency cap',
+      brief: '- [ ][ ] 1. Wait for slot',
+      idempotencyKey: 'cfg-cap-2',
+    });
+    expect(second).toMatchObject({ status: 'ok', state: 'queued' });
+    expect(createdNames.length).toBe(beforeCount);
+
+    // 2. Project auto-created session cap (30) reached with all sessions busy: still queues gracefully without error
+    await handlers()[MEMORY_MCP_TOOL_NAMES.PAIR_SET_MAX_CONCURRENCY]({ maxConcurrency: 15 });
+    for (let i = 0; i < TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT; i += 1) {
+      const filler = sonnet(`deck_sub_cap_full_${i}`, {
+        state: 'running',
+        pairCreatedMetadata: marker({ pairTaskId: `tsk_cap_${i}` }),
+      });
+      upsertSession(filler);
+      createdNames.push(filler.name);
+    }
+    const third = await handlers()[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'Queued at project cap',
+      brief: '- [ ][ ] 1. Wait at project cap',
+      idempotencyKey: 'cfg-cap-3',
+    });
+    expect(third).toMatchObject({ status: 'ok', state: 'queued' });
   });
 });

@@ -175,11 +175,33 @@ export function describeExecutionSelection(
 ): { executor: TaskPairParticipantSelection; auditor: TaskPairParticipantSelection } {
   const unconfigured = !brainHasConfiguredPools(brain, deps);
   const select = (session: string | undefined, isNamed: boolean, role: TaskPairPickRole): TaskPairParticipantSelection => {
-    // A session pair_create created for this pair: the reason says so (default rule, or the caller asked for it).
+    // A session pair_create created for this pair: the reason says so (configured pool, explicit create, or no-pool default rule).
     const made = created.find((entry) => entry.role === role && entry.session === session);
     if (made) {
-      const source = made.reason === TASK_PAIR_CREATED_SESSION_REASONS.EXPLICIT ? SUPERVISION_EXECUTION_SELECTION_SOURCES.EXPLICIT : SUPERVISION_EXECUTION_SELECTION_SOURCES.DEFAULT_SAME_VENDOR_SECONDARY;
-      return { session: made.session, source, reason: `${made.session}: created for this pair (${made.reason}: ${describeDefaultSelection(brain, made.session, deps).replace(/^[^:]+: /u, '')}), recorded as autoCreated by ${brain}` };
+      if (made.reason === TASK_PAIR_CREATED_SESSION_REASONS.EXPLICIT) {
+        const record = (deps.getSession ?? getSession)(made.session);
+        const detail = record ? [sessionProviderFamily(record), resolveEffectiveSessionModel(record)].filter(Boolean).join(' ') : '';
+        return {
+          session: made.session,
+          source: SUPERVISION_EXECUTION_SELECTION_SOURCES.EXPLICIT,
+          reason: `${made.session}: created explicitly for this pair (${made.reason}${detail ? `: ${detail}` : ''}), recorded as autoCreated by ${brain}`,
+        };
+      }
+      if (made.reason === TASK_PAIR_CREATED_SESSION_REASONS.CONFIGURED_POOL) {
+        const record = (deps.getSession ?? getSession)(made.session);
+        const poolKind = poolOfSession(brain, made.session, deps) ?? 'execution';
+        const detail = record ? [sessionProviderFamily(record), resolveEffectiveSessionModel(record)].filter(Boolean).join(' ') : '';
+        return {
+          session: made.session,
+          source: SUPERVISION_EXECUTION_SELECTION_SOURCES.CONFIGURED_POOL,
+          reason: `${made.session}: created from configured ${poolKind} pool for this pair (${made.reason}${detail ? `: ${detail}` : ''}), recorded as autoCreated by ${brain}`,
+        };
+      }
+      return {
+        session: made.session,
+        source: SUPERVISION_EXECUTION_SELECTION_SOURCES.DEFAULT_SAME_VENDOR_SECONDARY,
+        reason: `${made.session}: created for this pair (${made.reason}: ${describeDefaultSelection(brain, made.session, deps).replace(/^[^:]+: /u, '')}), recorded as autoCreated by ${brain}`,
+      };
     }
     if (isNamed) return { ...(session ? { session } : {}), source: SUPERVISION_EXECUTION_SELECTION_SOURCES.EXPLICIT, reason: session ? `${session}: named by the caller` : 'named model, session still being picked' };
     const source = unconfigured ? SUPERVISION_EXECUTION_SELECTION_SOURCES.DEFAULT_SAME_VENDOR_SECONDARY : SUPERVISION_EXECUTION_SELECTION_SOURCES.CONFIGURED_POOL;

@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ContextNamespace } from '../../../shared/context-types.js';
 import { timelineEmitter } from '../../../src/daemon/timeline-emitter.js';
 import { TASK_PAIR_TIMELINE_EVENT, type TaskPairState } from '../../../shared/task-pair.js';
@@ -17,7 +17,7 @@ import { removeSession, upsertSession } from '../../../src/store/session-store.j
 import { noteTaskPairFocus, resetTaskPairFocusForTests, setTaskPairDeliveryDepsForTests, taskPairFocusOf } from '../../../src/daemon/task-pairs/delivery.js';
 import { resolveTaskPairTurnCwd } from '../../../src/daemon/task-pairs/turn-cwd.js';
 import { taskPairService } from '../../../src/daemon/task-pairs/service.js';
-import { TaskPairAutomation } from '../../../src/daemon/task-pairs/scheduler.js';
+import { TaskPairAutomation, taskPairAutomation } from '../../../src/daemon/task-pairs/scheduler.js';
 import { defaultHasActiveSupervisionLease, provisionSupervisionTarget } from '../../../src/daemon/supervision-auto-provision.js';
 import { listTaskPairCandidates } from '../../../src/daemon/task-pairs/pool.js';
 import { setPairSessionCreationDepsForTests } from '../../../src/daemon/task-pairs/session-creation.js';
@@ -384,6 +384,8 @@ describe('pair MCP projections', () => {
     const freeAud = session(aud2, 'w4', 'idle');
     upsertSession(brain); upsertSession(exec); upsertSession(aud); upsertSession(freeExec); upsertSession(freeAud);
     setTaskPairDeliveryDepsForTests({ send: async () => undefined });
+    setPairSessionCreationDepsForTests({ maxPerProject: 0 });
+    let runQueueSpy = vi.spyOn(taskPairAutomation, 'runQueue').mockResolvedValue(undefined);
     try {
       putTaskPairFixture(getTaskPairStore(), PROJECT, pair('open-in-audit', 'in_audit'));
       const handlers = createMemoryMcpToolHandlers(caller, {
@@ -475,6 +477,8 @@ describe('pair MCP projections', () => {
     const all = [brain, execA, execB, audPool, outside];
     all.forEach(upsertSession);
     setTaskPairDeliveryDepsForTests({ send: async () => undefined });
+    setPairSessionCreationDepsForTests({ maxPerProject: 0 });
+    let runQueueSpy = vi.spyOn(taskPairAutomation, 'runQueue').mockResolvedValue(undefined);
     try {
       const handlers = createMemoryMcpToolHandlers(caller, { sendDeps: { listSessions: () => all } });
       const createdAuto = await handlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
@@ -506,6 +510,8 @@ describe('pair MCP projections', () => {
         auditor: audPool.name,
       });
     } finally {
+      runQueueSpy.mockRestore();
+      setPairSessionCreationDepsForTests(undefined);
       setTaskPairDeliveryDepsForTests(undefined);
       all.forEach((record) => removeSession(record.name));
       if (previousEngine === undefined) delete process.env.IMCODES_SUPERVISION_ENGINE;
@@ -556,6 +562,8 @@ describe('pair MCP projections', () => {
     const all = [brain, execHeld, audHeld, execFree];
     all.forEach(upsertSession);
     setTaskPairDeliveryDepsForTests({ send: async () => undefined });
+    setPairSessionCreationDepsForTests({ maxPerProject: 0 });
+    let runQueueSpy = vi.spyOn(taskPairAutomation, 'runQueue').mockResolvedValue(undefined);
     try {
       putTaskPairFixture(getTaskPairStore(), PROJECT, {
         taskId: 'tsk_paused_queued_holder',
@@ -658,6 +666,7 @@ describe('pair MCP projections', () => {
       expect(dependent).toMatchObject({ status: 'ok', state: 'queued' });
 
       // Resuming the paused queued holder itself immediately resumes and dispatches with its own reserved participants.
+      runQueueSpy.mockRestore();
       const resumed = await handlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESUME]({ taskId: 'tsk_paused_queued_holder' });
       expect(resumed).toMatchObject({ status: 'ok', state: 'working' });
       expect(getTaskPairStore().getPair(PROJECT, 'tsk_paused_queued_holder')?.state).toMatchObject({
@@ -668,9 +677,11 @@ describe('pair MCP projections', () => {
 
       // Closing holder leaves dependent in queued holding execHeld/audHeld, so another auto pair still stays queued without stealing them.
       await handlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({ taskId: 'tsk_paused_queued_holder', action: 'done', force: true, idempotencyKey: 'close-holder' });
+      runQueueSpy = vi.spyOn(taskPairAutomation, 'runQueue').mockResolvedValue(undefined);
       const whileDepQueued = await handlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
         title: 'Fresh pair while dependent queued', brief: '# dep-holds\n- [ ][ ] 1. Verify held by dep', workspace: 'none', idempotencyKey: 'q-while-dep',
       });
+      runQueueSpy.mockRestore();
       expect(whileDepQueued).toMatchObject({ status: 'ok', state: 'queued' });
       await handlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({ taskId: String(whileDepQueued.taskId), action: 'cancel', idempotencyKey: 'cancel-while-dep' });
 
@@ -685,6 +696,8 @@ describe('pair MCP projections', () => {
         auditor: audHeld.name,
       });
     } finally {
+      runQueueSpy.mockRestore();
+      setPairSessionCreationDepsForTests(undefined);
       setTaskPairDeliveryDepsForTests(undefined);
       all.forEach((record) => removeSession(record.name));
       if (previousEngine === undefined) delete process.env.IMCODES_SUPERVISION_ENGINE;
@@ -1946,13 +1959,13 @@ describe('pair MCP projections', () => {
           configured: false,
           recommendedPresets: presetFixture,
           brainModelHint: expect.stringContaining('haiku'),
-          guidance: expect.stringContaining('ask_question'),
+          guidance: expect.stringContaining('execution_pool_set'),
         },
       });
-      expect(String((autoPickRes.executionPoolRecommendation as { guidance: string }).guidance)).toContain('(Recommended)');
-      expect(String((autoPickRes.executionPoolRecommendation as { guidance: string }).guidance)).toContain('execution_pool_set');
-      expect(String((autoPickRes.executionPoolRecommendation as { guidance: string }).guidance)).toContain('do NOT re-prompt');
-      expect(String((autoPickRes.executionPoolRecommendation as { guidance: string }).guidance)).not.toContain('without waiting for approval');
+      expect(String((autoPickRes.executionPoolRecommendation as { guidance: string }).guidance)).toContain('recommended: true');
+      expect(String((autoPickRes.executionPoolRecommendation as { guidance: string }).guidance)).toContain('Settings → Execution Pool');
+      expect(String((autoPickRes.executionPoolRecommendation as { guidance: string }).guidance)).toContain('do NOT re-apply or re-prompt');
+      expect(String((autoPickRes.executionPoolRecommendation as { guidance: string }).guidance)).toContain('without blocking for confirmation');
 
       // 1b. Counterexample (Round 1 P0 #1): normal execution_pool_get -> user skip passes executionPoolHandled: true -> omits recommendation without permanently suppressing future unconfigured requests
       setTaskPairStoreForTests(new TaskPairStore(':memory:'));

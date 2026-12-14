@@ -259,12 +259,12 @@ describe('execution pool MCP tools', () => {
         }),
       ]),
     });
-    expect(String(reloadedGet.askUser)).toContain('ask_question');
-    expect(String(reloadedGet.askUser)).toContain('(Recommended)');
-    expect(String(reloadedGet.askUser)).toContain('Wait for user confirmation before calling execution_pool_set');
+    expect(String(reloadedGet.askUser)).toContain('execution_pool_set');
+    expect(String(reloadedGet.askUser)).toContain('recommended: true');
+    expect(String(reloadedGet.askUser)).toContain('Settings → Execution Pool');
+    expect(String(reloadedGet.askUser)).toContain('without blocking to ask for confirmation first');
     expect(String(reloadedGet.askUser)).toContain('executionPoolHandled: true');
-    expect(String(reloadedGet.askUser)).not.toContain('without waiting for approval');
-    expect(String(reloadedGet.askUser)).not.toContain('without blocking to ask first');
+    expect(String(reloadedGet.askUser)).not.toContain('Wait for user confirmation before calling execution_pool_set');
 
     // 4. Atomic batch write of primaryEntries + economyEntries accepts completely new/unknown model IDs
     const batchResult = await makeHandlers().execution_pool_set({
@@ -631,7 +631,7 @@ describe('execution pool MCP tools', () => {
     expect(String(res.askUser)).not.toContain('without waiting for approval');
   });
 
-  it('returns concurrencyCap 10 by default and preserves explicit custom concurrencyCap values', async () => {
+  it('returns concurrencyCap 15 by default and preserves explicit custom concurrencyCap values', async () => {
     const defaulted = normalizeSupervisorDefaultConfig({ backend: 'codex-sdk', model: 'gpt-6-luna' });
     const defaultHandlers = createExecutionPoolMcpToolHandlers(caller, {
       getDefaults: () => defaulted,
@@ -640,7 +640,7 @@ describe('execution pool MCP tools', () => {
     });
     await expect(defaultHandlers.execution_pool_get()).resolves.toMatchObject({
       status: 'ok',
-      concurrencyCap: 10,
+      concurrencyCap: 15,
     });
 
     const explicit = normalizeSupervisorDefaultConfig({

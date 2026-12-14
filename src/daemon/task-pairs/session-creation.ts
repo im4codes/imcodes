@@ -2,13 +2,18 @@ import { taskPairSessionLabel } from '../../../shared/task-pair-display.js';
 /**
  * Sub-sessions that pair_create creates for a pair.
  *
- * One deterministic rule, no judgement call: for every role the caller did not settle (a named session, a named model, or an explicit
- * create), when NO execution pool is configured, pair_create counts the idle default sessions (same provider family as the Brain,
- * secondary tier, not in an open pair) and creates exactly the missing number (`planDefaultCreations`). An explicit
- * `createExecutor` / `createAuditor` always creates. A configured pool never auto-creates. Creations are capped per project
- * (TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT); beyond the cap pair_create reuses idle sessions or queues. The caller serializes
- * plan + create + persist per Brain (runExclusive), so two simultaneous pair_creates neither over-create nor share one session.
- * A failure removes every session created in the call and reports why, with nothing persisted.
+ * Deterministic resolution:
+ * - For explicit `createExecutor` / `createAuditor`, always creates the requested session (defaulting to the configured pool's
+ *   role config if a pool is configured, otherwise the Brain's own family secondary tier).
+ * - When an execution pool IS configured (`configuredPools(parent)`), any unsettled role reuses an eligible idle pool member
+ *   first; if none is idle and the pair is ready to start (below concurrency cap, no pending dependencies) and project cap allows,
+ *   pair_create auto-creates the missing role-eligible session(s) from the target pool (preferring cross-vendor for auditor).
+ * - When NO execution pool is configured, pair_create counts idle default sessions (same provider family as the Brain,
+ *   secondary tier, not in an open pair) and creates exactly the missing number (`planDefaultCreations`).
+ * Creations are capped per project (TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT); beyond the cap pair_create reuses idle
+ * sessions or queues. The caller serializes plan + create + persist per Brain (runExclusive), so two simultaneous pair_creates
+ * neither over-create nor share one session. Multiple creations in one call launch concurrently, and any failure removes every
+ * session created in the call and reports why, with nothing persisted.
  */
 import { getSession, listSessions, type SessionRecord } from '../../store/session-store.js';
 import {
@@ -18,12 +23,22 @@ import {
   TASK_PAIR_NO_AUDITOR,
   type TaskPairCreatedSessionReason,
 } from '../../../shared/task-pair.js';
-import { supervisionSecondaryLaunchModelOfFamily, type SupervisionExecutionConfig } from '../../../shared/supervision-execution-pool.js';
+import { taskPairHoldsExecutionSlot } from '../../../shared/task-pair-suspension.js';
+import {
+  supervisionSecondaryLaunchModelOfFamily,
+  type SupervisionExecutionConfig,
+  type SupervisionExecutionPoolKind,
+} from '../../../shared/supervision-execution-pool.js';
 import { autoCreatedCount, configuredPools, createPairSubSession, poolDefinition, type PairSubSessionFailureReason, type PairSubSessionRequest, type PairSubSessionResult } from '../supervision-auto-provision.js';
+import { resolveTaskPairMaxConcurrency } from './engine.js';
+import { getInitializedTaskPairStore } from './store.js';
 import {
   describeNoPoolDefaultShortfall,
+  isSessionBusy,
   listTaskPairCandidates,
+  providerFamilyOfSession,
   resolveRequestedModelProvisionConfig,
+  roleEligibleProvisionConfig,
   sameModelId,
   sessionProviderFamily,
   type TaskPairPoolDeps,
@@ -31,7 +46,7 @@ import {
 
 export type PairSessionRole = 'executor' | 'auditor';
 
-/** What an explicit create asks for; both absent = the Brain's own provider family, secondary tier. */
+/** What an explicit create asks for; both absent = configured pool entry (if configured) or the Brain's own provider family, secondary tier. */
 export interface PairSessionCreateSpec {
   providerFamily?: string;
   model?: string;
@@ -43,6 +58,7 @@ export interface EnsurePairSessionsInput {
   taskId: string;
   title?: string;
   dependsOn?: readonly string[];
+  executionPool?: SupervisionExecutionPoolKind;
   executor?: string;
   auditor?: string;
   executorModel?: string;
@@ -71,17 +87,41 @@ export interface PairSessionCreationDeps extends TaskPairPoolDeps {
   maxPerProject?: number;
 }
 
-/** The launch config for a created session: an explicit model, an explicit family's secondary model, or the Brain's own family's. */
-export function resolveCreationConfig(parent: SessionRecord, spec: PairSessionCreateSpec | undefined): { ok: true; config: SupervisionExecutionConfig } | { ok: false; error: string } {
+/** The launch config for a created session: an explicit model, a configured pool role config, an explicit family's secondary model, or the Brain's own family's. */
+export function resolveCreationConfig(
+  parent: SessionRecord,
+  spec: PairSessionCreateSpec | undefined,
+  options?: {
+    role?: PairSessionRole;
+    pool?: SupervisionExecutionPoolKind;
+    avoidProviderFamily?: string;
+    deps?: TaskPairPoolDeps;
+  },
+): { ok: true; config: SupervisionExecutionConfig } | { ok: false; error: string } {
+  const targetPool: SupervisionExecutionPoolKind = options?.role === 'auditor' ? 'primary' : (options?.pool ?? 'primary');
   if (spec?.model) {
-    const definition = poolDefinition(parent, 'primary');
-    const poolMatch = definition?.configs.find((c) => sameModelId(c.model, spec.model!));
+    const primaryDef = poolDefinition(parent, 'primary');
+    const targetDef = targetPool === 'primary' ? primaryDef : poolDefinition(parent, targetPool);
+    const poolMatch = targetDef?.configs.find((c) => sameModelId(c.model, spec.model!))
+      ?? primaryDef?.configs.find((c) => sameModelId(c.model, spec.model!));
     const config = poolMatch ?? resolveRequestedModelProvisionConfig(spec.model);
     if (!config) return { ok: false, error: `model ${spec.model} cannot be launched (no known runtime for it); name a model such as sonnet or gpt-6-sol` };
     if (spec.providerFamily && config.providerFamily !== spec.providerFamily) {
       return { ok: false, error: `model ${spec.model} belongs to provider family ${config.providerFamily}, not ${spec.providerFamily}` };
     }
     return { ok: true, config };
+  }
+  if (!spec?.providerFamily && configuredPools(parent)) {
+    const poolMatch = roleEligibleProvisionConfig({
+      brain: parent.name,
+      role: options?.role ?? 'executor',
+      pool: targetPool,
+      ...(options?.avoidProviderFamily ? { avoidProviderFamily: options.avoidProviderFamily } : {}),
+    }, {
+      ...options?.deps,
+      getSession: (name) => (name === parent.name ? parent : (options?.deps?.getSession ?? getSession)(name)),
+    });
+    if (poolMatch) return { ok: true, config: poolMatch };
   }
   const family = spec?.providerFamily ?? sessionProviderFamily(parent);
   const model = supervisionSecondaryLaunchModelOfFamily(family);
@@ -127,26 +167,64 @@ export async function ensurePairSessions(input: EnsurePairSessionsInput, injecte
   const parent = (deps.getSession ?? getSession)(input.brain);
   if (!parent) return { ok: false, error: 'the Brain session was not found' };
   const sessions = (deps.listSessions ?? (() => listSessions()))();
+  const executorPool: SupervisionExecutionPoolKind = input.executionPool === 'economy' ? 'economy' : 'primary';
   const unconfigured = !configuredPools(parent);
   const maxPerProject = deps.maxPerProject ?? TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT;
   // Launches still in flight hold a slot too (the marker is written only when a launch finishes); createPairSubSession reserves atomically.
   const capRoom = Math.max(0, maxPerProject - autoCreatedCount(input.project, sessions));
 
-  const wanted: Array<{ role: PairSessionRole; spec: PairSessionCreateSpec | undefined; reason: TaskPairCreatedSessionReason }> = [];
-  if (input.createExecutor) wanted.push({ role: 'executor', spec: input.createExecutor, reason: TASK_PAIR_CREATED_SESSION_REASONS.EXPLICIT });
-  if (input.createAuditor) wanted.push({ role: 'auditor', spec: input.createAuditor, reason: TASK_PAIR_CREATED_SESSION_REASONS.EXPLICIT });
+  type PlannedEntry = {
+    role: PairSessionRole;
+    spec: PairSessionCreateSpec | undefined;
+    pool: SupervisionExecutionPoolKind;
+    reason: TaskPairCreatedSessionReason;
+    config?: SupervisionExecutionConfig;
+  };
+  const wanted: PlannedEntry[] = [];
+  if (input.createExecutor) {
+    wanted.push({ role: 'executor', spec: input.createExecutor, pool: executorPool, reason: TASK_PAIR_CREATED_SESSION_REASONS.EXPLICIT });
+  }
+  if (input.createAuditor) {
+    wanted.push({ role: 'auditor', spec: input.createAuditor, pool: 'primary', reason: TASK_PAIR_CREATED_SESSION_REASONS.EXPLICIT });
+  }
   if (wanted.length > capRoom) {
     return { ok: false, error: `cannot create ${wanted.length} sub-session(s): ${maxPerProject - capRoom} of the ${maxPerProject} allowed pair-created sub-sessions (${TASK_PAIR_AUTO_CREATED_PAIR_MAX_PER_PROJECT} pairs of an executor and an auditor) already exist in this project. Name existing sessions instead, or close unused pair-created ones.` };
+  }
+
+  // Resolve explicit creations first so their provider family is known when picking/creating a cross-vendor auditor.
+  let resolvedExecutorFamily: string | undefined = input.executor
+    ? providerFamilyOfSession(input.executor, deps)
+    : (input.executorModel ? resolveRequestedModelProvisionConfig(input.executorModel)?.providerFamily : undefined);
+  for (const entry of wanted) {
+    if (entry.role !== 'executor') continue;
+    const resolved = resolveCreationConfig(parent, entry.spec, { role: 'executor', pool: entry.pool, deps });
+    if (!resolved.ok) return { ok: false, error: `cannot create the ${entry.role}: ${resolved.error}` };
+    entry.config = resolved.config;
+    resolvedExecutorFamily = resolved.config.providerFamily;
   }
 
   const named = [input.executor, input.auditor].filter((entry): entry is string => !!entry && entry !== TASK_PAIR_NO_AUDITOR);
   let executorSettled = !!input.executor || !!input.executorModel || !!input.createExecutor;
   let auditorSettled = !!input.auditor || !!input.auditorModel || !!input.createAuditor;
+
+  const store = getInitializedTaskPairStore();
+  const openSlotCount = store
+    ? store.listActivePairs(input.project).filter((pair) => (
+        pair.state.brain === input.brain
+        && taskPairHoldsExecutionSlot(pair.state, (name) => isSessionBusy(name, deps))
+      )).length
+    : 0;
+  const maxConcurrency = store ? resolveTaskPairMaxConcurrency(input.brain) : Number.POSITIVE_INFINITY;
+  const deferToQueue = (input.dependsOn?.length ?? 0) > 0 || openSlotCount >= maxConcurrency;
+
+  let pickedExecutorName: string | undefined;
+  let pickedAuditorName: string | undefined;
+
   if (unconfigured) {
     const unsettled: PairSessionRole[] = [];
     if (!executorSettled) unsettled.push('executor');
     if (!auditorSettled) unsettled.push('auditor');
-    if (unsettled.length > 0) {
+    if (unsettled.length > 0 && !deferToQueue) {
       const idle = listTaskPairCandidates({
         brain: input.brain, role: 'executor', pool: 'primary',
         exclude: new Set([input.brain, ...named]),
@@ -156,33 +234,149 @@ export async function ensurePairSessions(input: EnsurePairSessionsInput, injecte
       const count = planDefaultCreations({ unsettledRoles: unsettled.length, idleDefaultSessions: idle, capRoom: capRoom - wanted.length });
       // The roles served by an idle session are picked later by the normal pick; the LAST `count` roles get a created one.
       for (const role of unsettled.slice(unsettled.length - count)) {
-        wanted.push({ role, spec: undefined, reason: TASK_PAIR_CREATED_SESSION_REASONS.DEFAULT });
+        wanted.push({ role, spec: undefined, pool: role === 'auditor' ? 'primary' : executorPool, reason: TASK_PAIR_CREATED_SESSION_REASONS.DEFAULT });
+      }
+    }
+  } else if (!deferToQueue) {
+    // Configured execution pool: reuse idle eligible pool members first (never double-assigning one session across both roles),
+    // and auto-create any still-missing role from the pool so zero-session or busy-pool starts immediately without queueing.
+    const reserved = new Set<string>([input.brain, ...named]);
+    let remainingCap = capRoom - wanted.length;
+    const poolLookupDeps: TaskPairPoolDeps = {
+      ...deps,
+      getSession: (name) => (name === input.brain ? parent : (deps.getSession ?? getSession)(name)),
+    };
+
+    if (!executorSettled) {
+      const execCandidates = listTaskPairCandidates({
+        brain: input.brain,
+        role: 'executor',
+        pool: executorPool,
+        exclude: reserved,
+        exceptTaskId: input.taskId,
+        dependsOn: input.dependsOn,
+      }, deps);
+      if (execCandidates.length > 0) {
+        const picked = execCandidates[0]!;
+        pickedExecutorName = picked.name;
+        reserved.add(picked.name);
+        resolvedExecutorFamily = sessionProviderFamily(picked);
+      } else if (remainingCap > 0) {
+        const execConfig = roleEligibleProvisionConfig({
+          brain: input.brain,
+          role: 'executor',
+          pool: executorPool,
+        }, poolLookupDeps);
+        if (execConfig) {
+          wanted.push({
+            role: 'executor',
+            spec: undefined,
+            pool: executorPool,
+            reason: TASK_PAIR_CREATED_SESSION_REASONS.CONFIGURED_POOL,
+            config: execConfig,
+          });
+          remainingCap -= 1;
+          resolvedExecutorFamily = execConfig.providerFamily;
+        }
+      }
+    }
+
+    if (!auditorSettled) {
+      const audCandidates = listTaskPairCandidates({
+        brain: input.brain,
+        role: 'auditor',
+        pool: 'primary',
+        exclude: reserved,
+        avoidProviderFamily: resolvedExecutorFamily,
+        exceptTaskId: input.taskId,
+        dependsOn: input.dependsOn,
+      }, deps);
+      if (audCandidates.length > 0) {
+        const picked = audCandidates[0]!;
+        pickedAuditorName = picked.name;
+        reserved.add(picked.name);
+      } else if (remainingCap > 0) {
+        const audConfig = roleEligibleProvisionConfig({
+          brain: input.brain,
+          role: 'auditor',
+          pool: 'primary',
+          avoidProviderFamily: resolvedExecutorFamily,
+        }, poolLookupDeps);
+        if (audConfig) {
+          wanted.push({
+            role: 'auditor',
+            spec: undefined,
+            pool: 'primary',
+            reason: TASK_PAIR_CREATED_SESSION_REASONS.CONFIGURED_POOL,
+            config: audConfig,
+          });
+          remainingCap -= 1;
+        }
       }
     }
   }
 
-  const created: CreatedPairSession[] = [];
-  const stop = (): Promise<void> => discardCreatedPairSessions(created, deps);
-  // Executor before auditor: a failure removes whatever was already created in this call.
-  for (const entry of wanted.sort((a, b) => (a.role === 'executor' ? 0 : 1) - (b.role === 'executor' ? 0 : 1))) {
-    const resolved = resolveCreationConfig(parent, entry.spec);
-    if (!resolved.ok) { await stop(); return { ok: false, error: `cannot create the ${entry.role}: ${resolved.error}` }; }
-    const result = await (deps.createSession ?? ((request) => createPairSubSession(request, deps.maxPerProject === undefined ? {} : { maxPerProject: deps.maxPerProject })))({
-      parentSessionName: input.brain,
-      config: resolved.config,
-      label: taskPairSessionLabel(entry.role),
-      idempotencyKey: `${input.taskId}:${entry.role}`,
-      metadata: { createdBy: input.brain, pairTaskId: input.taskId, role: entry.role, reason: entry.reason },
-    });
-    if (!result.ok) {
-      await stop();
-      return { ok: false, error: `cannot create the ${entry.role} sub-session: ${REASON_TEXT[result.reason]}${result.detail ? ` (${result.detail})` : ''}. Nothing was created for this pair. Name an existing session, free up quota, or configure the pool with execution_pool_set.` };
+  // Resolve all remaining wanted configs synchronously BEFORE launching any session so an invalid spec fails fast without creating orphans.
+  const orderedWanted = [...wanted].sort((a, b) => (a.role === 'executor' ? 0 : 1) - (b.role === 'executor' ? 0 : 1));
+  const planned: Array<{ entry: PlannedEntry; config: SupervisionExecutionConfig }> = [];
+  for (const entry of orderedWanted) {
+    if (entry.config) {
+      planned.push({ entry, config: entry.config });
+      continue;
     }
-    created.push({ session: result.target.name, role: entry.role, reason: entry.reason, announced: result.announced === true, newlyCreated: result.created });
+    const resolved = resolveCreationConfig(parent, entry.spec, {
+      role: entry.role,
+      pool: entry.pool,
+      ...(entry.role === 'auditor' && resolvedExecutorFamily ? { avoidProviderFamily: resolvedExecutorFamily } : {}),
+      deps,
+    });
+    if (!resolved.ok) return { ok: false, error: `cannot create the ${entry.role}: ${resolved.error}` };
+    planned.push({ entry, config: resolved.config });
   }
 
-  const executor = input.executor ?? created.find((entry) => entry.role === 'executor')?.session;
-  const auditor = input.auditor ?? created.find((entry) => entry.role === 'auditor')?.session;
+  const created: CreatedPairSession[] = [];
+  const stop = (): Promise<void> => discardCreatedPairSessions(created, deps);
+  if (planned.length > 0) {
+    const createSession = deps.createSession
+      ?? ((request) => createPairSubSession(request, deps.maxPerProject === undefined ? {} : { maxPerProject: deps.maxPerProject }));
+    const settled = await Promise.allSettled(planned.map(async ({ entry, config }) => {
+      const result = await createSession({
+        parentSessionName: input.brain,
+        config,
+        label: taskPairSessionLabel(entry.role),
+        idempotencyKey: `${input.taskId}:${entry.role}`,
+        metadata: { createdBy: input.brain, pairTaskId: input.taskId, role: entry.role, reason: entry.reason },
+      });
+      return { entry, result };
+    }));
+    let failureError: string | undefined;
+    for (let i = 0; i < settled.length; i += 1) {
+      const outcome = settled[i]!;
+      const entry = planned[i]!.entry;
+      if (outcome.status === 'rejected') {
+        const detail = outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason);
+        failureError ??= `cannot create the ${entry.role} sub-session: ${REASON_TEXT.launch_failed}${detail ? ` (${detail})` : ''}. Nothing was created for this pair. Name an existing session, free up quota, or configure the pool with execution_pool_set.`;
+        continue;
+      }
+      const { result } = outcome.value;
+      if (!result.ok) {
+        failureError ??= `cannot create the ${entry.role} sub-session: ${REASON_TEXT[result.reason]}${result.detail ? ` (${result.detail})` : ''}. Nothing was created for this pair. Name an existing session, free up quota, or configure the pool with execution_pool_set.`;
+        continue;
+      }
+      created.push({ session: result.target.name, role: entry.role, reason: entry.reason, announced: result.announced === true, newlyCreated: result.created });
+    }
+    if (failureError) {
+      await stop();
+      return { ok: false, error: failureError };
+    }
+  }
+
+  const createdExecutor = created.find((entry) => entry.role === 'executor')?.session;
+  const createdAuditor = created.find((entry) => entry.role === 'auditor')?.session;
+  const canSettleBoth = (!!input.executor || !!createdExecutor || !!pickedExecutorName)
+    && (!!input.auditor || !!createdAuditor || !!pickedAuditorName);
+  const executor = input.executor ?? createdExecutor ?? (canSettleBoth ? pickedExecutorName : undefined);
+  const auditor = input.auditor ?? createdAuditor ?? (canSettleBoth ? pickedAuditorName : undefined);
   executorSettled = executorSettled || !!executor;
   auditorSettled = auditorSettled || !!auditor;
   // The cap may have left roles the existing sessions cannot fill either: say so now, before anything is persisted.

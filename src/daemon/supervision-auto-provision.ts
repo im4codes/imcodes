@@ -90,6 +90,12 @@ export interface SupervisionAutoProvisionRequest {
   pairDependsOn?: readonly string[];
   /** Session names that must never be reused or reaped for this provisioning attempt. */
   excludeSessionNames?: readonly string[];
+  /**
+   * Task-pairs scheduler on-demand provisioning: bypasses the 30s pool-wide launch cooldown
+   * and legacy small `maxSpawned` cap so queued/reassigned pairs can scale up to the project's
+   * auto-created session limit (`TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT`) and `maxConcurrency`.
+   */
+  taskPairOnDemand?: boolean;
 }
 
 export type SupervisionAutoProvisionResult =
@@ -435,8 +441,9 @@ async function provisionConfig(
 ): Promise<SupervisionAutoProvisionResult> {
   const requestedIdentityHash = provisionedIdentityHash(request.identityPrompt) ?? '';
   const force = request.forceCreate === true;
-  // Forced creations share an in-flight launch only with a retry of the SAME idempotency key; two different keys are two sessions.
-  const reservationKey = `${parent.name}\0${request.pool}\0${config.capabilityId}\0${requestedIdentityHash}${force ? `\0force:${request.idempotencyKey}` : ''}`;
+  const onDemand = request.taskPairOnDemand === true;
+  // Forced and task-pair on-demand creations share an in-flight launch only with a retry of the SAME idempotency key; two different keys are two sessions.
+  const reservationKey = `${parent.name}\0${request.pool}\0${config.capabilityId}\0${requestedIdentityHash}${force || onDemand ? `\0id:${request.idempotencyKey}` : ''}`;
   const existingReservation = inFlight.get(reservationKey);
   if (existingReservation) return existingReservation;
 
@@ -454,7 +461,7 @@ async function provisionConfig(
       };
     }
 
-    const until = force ? 0 : cooldownUntil.get(`${parent.name}\0${request.pool}`) ?? 0;
+    const until = (force || onDemand) ? 0 : cooldownUntil.get(`${parent.name}\0${request.pool}`) ?? 0;
     if (until > now) {
       return { ok: false, reason: 'cooldown', evidence: failureEvidence(selectedPool, 'cooldown', config) };
     }
@@ -489,16 +496,21 @@ async function provisionConfig(
         childConsumesPool(parent, session, request.pool)
       )).length;
       const controls = definition?.controls ?? DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS[request.pool];
+      const maxSpawned = onDemand ? Math.max(controls.maxSpawned, TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT) : controls.maxSpawned;
       if (await deps.countActiveSupervisionAssignments(parent, request.pool) >= controls.maxConcurrency) {
         return { ok: false, reason: 'max_concurrency', evidence: failureEvidence(selectedPool, 'max_concurrency', config) };
       }
-      if (!existing && spawnedCount >= controls.maxSpawned) {
+      if (onDemand && !existing && !reserveAutoCreatedSlot(parent.projectName, identity.sessionName, deps.listSessions(), TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT)) {
+        return { ok: false, reason: 'auto_created_cap_reached', evidence: failureEvidence(selectedPool, 'auto_created_cap_reached', config) };
+      }
+      if (!existing && spawnedCount >= maxSpawned) {
         await reapOneIdleAutomaticChild(parent, request, deps);
         spawnedCount = deps.listSessions().filter((session) => (
           childConsumesPool(parent, session, request.pool)
         )).length;
       }
-      if (!existing && spawnedCount >= controls.maxSpawned) {
+      if (!existing && spawnedCount >= maxSpawned) {
+        if (onDemand) releaseAutoCreatedSlot(identity.sessionName);
         return { ok: false, reason: 'max_spawned', evidence: failureEvidence(selectedPool, 'max_spawned', config) };
       }
     }
@@ -518,13 +530,14 @@ async function provisionConfig(
           parentSession: parent.name,
           fresh: true,
           label: `Auto ${selectedPool}`,
-          ...(force
+          ...((force || onDemand)
             ? {
               pairCreatedMetadata: {
                 autoCreated: true,
                 createdBy: parent.name,
-                source: SEND_AUTO_PROVISION_CREATED_SESSION_SOURCE,
-                reason: request.createdReason ?? TASK_PAIR_CREATED_SESSION_REASONS.EXPLICIT,
+                source: force ? SEND_AUTO_PROVISION_CREATED_SESSION_SOURCE : TASK_PAIR_CREATED_SESSION_SOURCE,
+                ...(onDemand && request.pairTaskId ? { pairTaskId: request.pairTaskId } : {}),
+                reason: request.createdReason ?? (force ? TASK_PAIR_CREATED_SESSION_REASONS.EXPLICIT : TASK_PAIR_CREATED_SESSION_REASONS.CONFIGURED_POOL),
                 createdAt: deps.now(),
               } satisfies TaskPairCreatedSessionMetadata,
             }
@@ -541,10 +554,10 @@ async function provisionConfig(
           runtimeType: config.runtimeType,
           model: config.model,
         }, 'Supervision target auto-provision launch failed');
-        if (!force) cooldownUntil.set(`${parent.name}\0${request.pool}`, deps.now() + deps.cooldownMs);
+        if (!force && !onDemand) cooldownUntil.set(`${parent.name}\0${request.pool}`, deps.now() + deps.cooldownMs);
         // A launch that threw may still have left a record behind: no failure leaves a half-made session. The slot is released only
         // after it is gone, so a half-made session never makes room for one more.
-        if (force) await discardHalfMade(deps, identity.sessionName);
+        if (force || onDemand) await discardHalfMade(deps, identity.sessionName);
         releaseAutoCreatedSlot(identity.sessionName);
         return {
           ok: false,
@@ -562,7 +575,7 @@ async function provisionConfig(
       const current = readyChildren(deps.listSessions(), parent, config, deps.now(), request.identityPrompt)
         .find((candidate) => candidate.name === identity.sessionName);
       if (current) {
-        if (!force) cooldownUntil.set(`${parent.name}\0${request.pool}`, deps.now() + deps.cooldownMs);
+        if (!force && !onDemand) cooldownUntil.set(`${parent.name}\0${request.pool}`, deps.now() + deps.cooldownMs);
         return {
           ok: true,
           target: current,
@@ -578,8 +591,9 @@ async function provisionConfig(
       if (deps.now() >= deadline) break;
       await deps.wait(SUPERVISION_AUTO_PROVISION_POLL_MS);
     } while (deps.now() <= deadline);
-    if (!force) cooldownUntil.set(`${parent.name}\0${request.pool}`, deps.now() + deps.cooldownMs);
-    if (force) await discardHalfMade(deps, identity.sessionName);
+    if (!force && !onDemand) cooldownUntil.set(`${parent.name}\0${request.pool}`, deps.now() + deps.cooldownMs);
+    if (force || onDemand) await discardHalfMade(deps, identity.sessionName);
+    releaseAutoCreatedSlot(identity.sessionName);
     return {
       ok: false,
       reason: 'readiness_timeout',
