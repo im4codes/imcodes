@@ -1738,6 +1738,51 @@ describe('TaskPairStatusPanel', () => {
     }
   });
 
+  it('preserves global shortcut sequence numbers and custom modifier hints in scoped sub-session panels across groups', () => {
+    try {
+      (window as Window & { __imcodesTaskPairSplitModifiers?: unknown }).__imcodesTaskPairSplitModifiers = ['alt', 'shift'];
+      const snapshot = {
+        authoritative: true,
+        serverId: 's-scoped-seq',
+        tasks: [
+          { taskId: 't-a', title: 'Task A', status: 'working', updatedAt: 300, pair: { status: 'working', executor: 'execA', auditor: 'auditA' } },
+          { taskId: 't-b', title: 'Task B', status: 'working', updatedAt: 200, pair: { status: 'working', executor: 'execB', auditor: 'auditB' } },
+          { taskId: 't-c', title: 'Task C', status: 'queued', updatedAt: 100, pair: { status: 'queued', executor: 'execC', auditor: 'auditC' } },
+        ],
+      };
+      (window as Window & { __imcodesTaskPairSnapshot?: unknown }).__imcodesTaskPairSnapshot = snapshot;
+
+      const globalOrdered = resolveOrderedTaskPairRows({ snapshot, events: [], serverId: 's-scoped-seq' });
+      expect(globalOrdered.map((r) => r.payload.taskId)).toEqual(['t-a', 't-b', 't-c']);
+
+      const unscoped = render(<TaskPairStatusPanel events={[]} serverId="s-scoped-seq" />);
+      expect(
+        [...unscoped.container.querySelectorAll('.task-pair-status-sequence')].map((el) => el.textContent),
+      ).toEqual(['1', '2', '3']);
+      unscoped.unmount();
+
+      const scopedB = render(<TaskPairStatusPanel events={[]} serverId="s-scoped-seq" scopeSessionId="auditB" />);
+      const scopedRows = [...scopedB.container.querySelectorAll('.task-pair-status-row')];
+      expect(scopedRows).toHaveLength(1);
+      const seqBadge = scopedRows[0].querySelector('.task-pair-status-sequence');
+      expect(seqBadge?.textContent).toBe('2');
+      expect(seqBadge?.getAttribute('aria-label')).toBe('#2');
+      expect(seqBadge?.getAttribute('title')).toContain('Alt+Shift+2');
+      expect(scopedRows[0].querySelector<HTMLButtonElement>('.task-pair-split-btn')?.title).toContain('Alt+Shift+2');
+      scopedB.unmount();
+
+      const scopedC = render(<TaskPairStatusPanel events={[]} serverId="s-scoped-seq" scopeSessionId="execC" />);
+      const queuedRows = [...scopedC.container.querySelectorAll('.task-pair-status-row')];
+      expect(queuedRows).toHaveLength(1);
+      expect(queuedRows[0].querySelector('.task-pair-status-sequence')?.textContent).toBe('3');
+      expect(queuedRows[0].querySelector('.task-pair-status-sequence')?.getAttribute('title')).toContain('Alt+Shift+3');
+    } finally {
+      delete (window as Window & { __imcodesTaskPairSnapshot?: unknown }).__imcodesTaskPairSnapshot;
+      delete (window as Window & { __imcodesTaskPairSplitModifiers?: unknown }).__imcodesTaskPairSplitModifiers;
+      localStorage.clear();
+    }
+  });
+
   it('has panel_open_split, panel_close_split, and panel_rework_badge_label i18n keys across all seven locales', () => {
     const WEB = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
     for (const locale of ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko']) {
@@ -4165,6 +4210,98 @@ describe('SupervisionTaskPairSnapshotBridge warm-cache recovery', () => {
       });
       expect(await measure()).toEqual({ chatViewPadRight: 312, askDockPadRight: 312, pinnedMarginRight: 312, scrollBtnRight: 312 });
       expect(await measure('nested-')).toEqual({ chatViewPadRight: 12, askDockPadRight: 12, pinnedMarginRight: 10, scrollBtnRight: 12 });
+    } finally {
+      await browser.close();
+    }
+  });
+
+  it('in real Chromium at 240px panel width never overlaps or overflows corner badges with long status, round, and blocking labels', { timeout: 30000 }, async () => {
+    const { createRequire } = await import('node:module');
+    const { existsSync } = await import('node:fs');
+    const require = createRequire(import.meta.url);
+    let chromium: (typeof import('playwright'))['chromium'];
+    try {
+      ({ chromium } = require('playwright') as typeof import('playwright'));
+    } catch {
+      return;
+    }
+    if (!existsSync(chromium.executablePath())) return;
+
+    const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
+    const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
+    const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body>
+      <aside class="task-pair-status-panel is-desktop" style="width:240px;--task-pair-panel-width:240px;">
+        <div class="task-pair-status-body">
+          <div class="task-pair-status-rows">
+            <div class="task-pair-status-row task-pair-chip--awaiting_brain_decision" data-testid="row-en">
+              <div class="task-pair-status-row-top">
+                <div class="task-pair-status-row-head" data-testid="head-en">
+                  <span class="task-pair-status-badge task-pair-chip--awaiting_brain_decision"><span class="task-pair-status-badge-dot"></span>Awaiting Brain decision</span>
+                  <span class="task-pair-status-round-badge">Round 10</span>
+                  <span class="task-pair-status-round-badge task-pair-status-blocking-badge">Blocking P0</span>
+                </div>
+                <span class="task-pair-status-corner-badges" data-testid="badges-en">
+                  <span class="task-pair-status-rework-badge is-reworked" data-testid="rework-en">R10</span>
+                  <span class="task-pair-status-sequence" data-testid="seq-en">10</span>
+                </span>
+              </div>
+              <strong class="task-pair-status-row-title">Long narrow card title</strong>
+            </div>
+            <div class="task-pair-status-row task-pair-chip--awaiting_brain_decision" data-testid="row-es">
+              <div class="task-pair-status-row-top">
+                <div class="task-pair-status-row-head" data-testid="head-es">
+                  <span class="task-pair-status-badge task-pair-chip--awaiting_brain_decision"><span class="task-pair-status-badge-dot"></span>Esperando decisión de Brain</span>
+                  <span class="task-pair-status-round-badge">Ronda 10</span>
+                  <span class="task-pair-status-round-badge task-pair-status-blocking-badge">Bloqueo P0</span>
+                </div>
+                <span class="task-pair-status-corner-badges" data-testid="badges-es">
+                  <span class="task-pair-status-rework-badge is-reworked" data-testid="rework-es">R10</span>
+                  <span class="task-pair-status-sequence" data-testid="seq-es">30</span>
+                </span>
+              </div>
+              <strong class="task-pair-status-row-title">Título largo</strong>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </body></html>`;
+
+    const browser = await chromium.launch({ headless: true });
+    try {
+      const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+      await page.setContent(html);
+      for (const suffix of ['en', 'es']) {
+        const metrics = await page.evaluate((s) => {
+          const row = document.querySelector(`[data-testid="row-${s}"]`) as HTMLElement;
+          const head = document.querySelector(`[data-testid="head-${s}"]`) as HTMLElement;
+          const badges = document.querySelector(`[data-testid="badges-${s}"]`) as HTMLElement;
+          const rework = document.querySelector(`[data-testid="rework-${s}"]`) as HTMLElement;
+          const seq = document.querySelector(`[data-testid="seq-${s}"]`) as HTMLElement;
+          const rowRect = row.getBoundingClientRect();
+          const headRect = head.getBoundingClientRect();
+          const badgesRect = badges.getBoundingClientRect();
+          const reworkRect = rework.getBoundingClientRect();
+          const seqRect = seq.getBoundingClientRect();
+          return {
+            scrollWidth: row.scrollWidth,
+            clientWidth: row.clientWidth,
+            headRight: headRect.right,
+            badgesLeft: badgesRect.left,
+            badgesRight: badgesRect.right,
+            rowRight: rowRect.right,
+            reworkRight: reworkRect.right,
+            seqLeft: seqRect.left,
+            reworkHeight: reworkRect.height,
+            seqHeight: seqRect.height,
+          };
+        }, suffix);
+        expect(metrics.scrollWidth, suffix).toBeLessThanOrEqual(metrics.clientWidth + 0.5);
+        expect(metrics.headRight, suffix).toBeLessThanOrEqual(metrics.badgesLeft + 0.5);
+        expect(metrics.badgesRight, suffix).toBeLessThanOrEqual(metrics.rowRight + 0.5);
+        expect(metrics.reworkRight, suffix).toBeLessThanOrEqual(metrics.seqLeft + 0.5);
+        expect(metrics.reworkHeight, suffix).toBeLessThan(24);
+        expect(metrics.seqHeight, suffix).toBeLessThan(24);
+      }
     } finally {
       await browser.close();
     }

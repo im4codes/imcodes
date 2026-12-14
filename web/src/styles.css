@@ -23984,7 +23984,7 @@ button.quick-agent-delegation-preset.active {
 .task-pair-status-row {
   position: relative;
   min-width: 0;
-  display: grid; gap: 4px; margin: 6px 0 0; padding: 8px 9px; border-radius: 10px; font-size: 11px;
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; margin: 6px 0 0; padding: 8px 9px; border-radius: 10px; font-size: 11px;
   background: color-mix(in srgb, var(--task-pair-status-border, var(--border-color, rgba(128, 128, 128, 0.35))) 7%, var(--chrome-panel, #0d1422) 93%);
   border: 1px solid color-mix(in srgb, var(--task-pair-status-border, var(--border-color, rgba(128, 128, 128, 0.35))) 45%, transparent);
   box-shadow: 0 1px 0 rgba(0, 0, 0, 0.18);
@@ -23994,7 +23994,8 @@ button.quick-agent-delegation-preset.active {
   border-color: color-mix(in srgb, var(--task-pair-status-border, var(--chrome-accent)) 75%, transparent);
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--task-pair-status-border, var(--chrome-accent)) 30%, transparent), 0 2px 10px color-mix(in srgb, var(--task-pair-status-border, var(--chrome-accent)) 16%, transparent);
 }
-.task-pair-status-row-head { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; padding-right: 66px; }
+.task-pair-status-row-top { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 6px; min-width: 0; }
+.task-pair-status-row-head { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; }
 .task-pair-status-row-title { overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; }
 .task-pair-status-row-roles small { opacity: .7; }
 .task-pair-status-row-meta { display: flex; align-items: center; gap: 4px; opacity: .62; }
@@ -24080,8 +24081,7 @@ button.quick-agent-delegation-preset.active {
 .supervision-task-console-checklist-progress { font-size: 0.8em; opacity: 0.8; }
 
 .task-pair-status-corner-badges {
-  position: absolute; top: 6px; right: 7px; display: inline-flex; align-items: center; gap: 4px;
-  z-index: 1; pointer-events: none;
+  display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; pointer-events: none;
 }
 .task-pair-status-sequence,
 .task-pair-status-rework-badge {

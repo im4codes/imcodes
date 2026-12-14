@@ -474,6 +474,7 @@ export function TaskPairStatusPanel({
     taskBrains,
     allRows,
     groups,
+    globalSequenceByTaskId,
     scopedDefaultTaskId,
     counts,
     hasRows,
@@ -538,6 +539,11 @@ export function TaskPairStatusPanel({
       if (resolvedBrain) nextTaskBrains.set(id, resolvedBrain);
     }
     const grouped = groupAndOrderTaskPairRows(latest.values(), scopeSessionId);
+    const globalRows = scopeSessionId ? groupAndOrderTaskPairRows(latest.values()).orderedRows : grouped.orderedRows;
+    const nextGlobalSequenceByTaskId = new Map<string, number>();
+    globalRows.forEach((row, idx) => {
+      nextGlobalSequenceByTaskId.set(String(row.payload.taskId), idx + 1);
+    });
     const nextScopedDefaultTaskId = scopeSessionId
       ? (grouped.allRows.find((row) => ['working', 'in_audit', 'awaiting_audit', 'rework'].includes(String(row.payload.toStatus)))?.payload.taskId ?? grouped.allRows[0]?.payload.taskId)
       : undefined;
@@ -559,6 +565,7 @@ export function TaskPairStatusPanel({
       taskBrains: nextTaskBrains,
       allRows: grouped.allRows,
       groups: grouped.groups,
+      globalSequenceByTaskId: nextGlobalSequenceByTaskId,
       scopedDefaultTaskId: nextScopedDefaultTaskId,
       counts: nextCounts,
       hasRows: latest.size > 0 && grouped.allRows.length > 0,
@@ -1002,21 +1009,23 @@ export function TaskPairStatusPanel({
       {toggleContent}
     </button>}
     {!collapsed && <div key="expanded-body" class="task-pair-status-body"><div class="task-pair-status-rows" data-testid="task-pair-status-rows">
-      {(() => { let sequence = 0; return groups.map((group) => {
+      {(() => { let localSequence = 0; return groups.map((group) => {
         const heading = <h4>{TASK_PAIR_WAIT_KINDS.includes(group.key as typeof TASK_PAIR_WAIT_KINDS[number]) ? t(`taskPair.status.${group.key}`) : group.key === 'awaiting_brain_decision' ? t('taskPair.status.awaiting_brain_decision') : t(`taskPair.panel_group_${group.key}`)} <small>({group.rows.length})</small></h4>;
-        const content = group.rows.map((row, index) => { const payload = row.payload; const taskIdStr = String(payload.taskId); const sequenceNumber = ++sequence; const queued = group.key === 'queued'; const terminal = TASK_PAIR_TERMINAL_STATUSES.includes(payload.toStatus as TaskPairStatus); const duration = formatTaskDuration({ startedAt: row.startedAt, finishedAt: payload.finishedAt, endedAt: payload.endedAt, updatedAt: row.updatedAt, now, durationMs: payload.durationMs, terminal }, durationUnits); const title = taskPairDisplayTitle(payload.title, taskIdStr, payload.brief) ?? t('taskPair.panel_untitled'); const taskStatus = String(payload.toStatus); const auditRound = Number(payload.round ?? 0); const deliveryRound = Math.max(1, Number(payload.deliveryRound ?? 1)); const reworkCount = resolveTaskPairReworkCount({ eventsCount: reworkCounts.get(taskIdStr) ?? 0, status: taskStatus, auditRound, deliveryRound }); const reworkBadgeLabel = t('taskPair.panel_rework_badge_label', { count: reworkCount }); const canOpenMenu = (canCloseTasks && Boolean(serverId)) || (!isMobile && isTaskPairSplittable(payload) && activeSplitTaskId !== taskIdStr); return <div class={`task-pair-status-row task-pair-chip--${taskStatus}`} data-status={taskStatus} data-task-id={taskIdStr} key={taskIdStr} onContextMenu={(e) => { if (!canOpenMenu) return; e.preventDefault(); e.stopPropagation(); const pos = clampContextMenuPosition(e.clientX, e.clientY, 210, 130); setRowContextMenu({ taskId: taskIdStr, title, status: taskStatus, terminal, payload, x: pos.x, y: pos.y }); }}>
-          <span class="task-pair-status-corner-badges">
-            <span class={`task-pair-status-rework-badge${reworkCount > 0 ? ' is-reworked' : ''}`} title={reworkBadgeLabel} aria-label={reworkBadgeLabel}>{`R${reworkCount}`}</span>
-            <span class="task-pair-status-sequence" title={sequenceNumber <= 9 ? formatTaskPairSplitHint(splitShortcutModifiers, sequenceNumber) : `#${sequenceNumber}`} aria-label={`#${sequenceNumber}`}>{sequenceNumber}</span>
-          </span>
-          <div class="task-pair-status-row-head">
-            <span class={`task-pair-status-badge task-pair-chip--${taskStatus}`}>
-              <span class="task-pair-status-badge-dot" aria-hidden="true" />
-              {getTaskPairWaitKind(payload) ? t(`taskPair.status.${getTaskPairWaitKind(payload)}`) : taskStatus === 'rework' ? t('taskPair.panel_rework_count', { count: reworkCount }) : taskStatus === 'working' && deliveryRound > 1 ? t('taskPair.panel_round_in_progress', { round: deliveryRound }) : t(`taskPair.status.${taskStatus}`)}
+        const content = group.rows.map((row, index) => { const payload = row.payload; const taskIdStr = String(payload.taskId); localSequence += 1; const globalSequence = globalSequenceByTaskId.get(taskIdStr); const sequenceNumber = globalSequence ?? localSequence; const hasGlobalShortcut = globalSequence !== undefined && globalSequence <= 9; const queued = group.key === 'queued'; const terminal = TASK_PAIR_TERMINAL_STATUSES.includes(payload.toStatus as TaskPairStatus); const duration = formatTaskDuration({ startedAt: row.startedAt, finishedAt: payload.finishedAt, endedAt: payload.endedAt, updatedAt: row.updatedAt, now, durationMs: payload.durationMs, terminal }, durationUnits); const title = taskPairDisplayTitle(payload.title, taskIdStr, payload.brief) ?? t('taskPair.panel_untitled'); const taskStatus = String(payload.toStatus); const auditRound = Number(payload.round ?? 0); const deliveryRound = Math.max(1, Number(payload.deliveryRound ?? 1)); const reworkCount = resolveTaskPairReworkCount({ eventsCount: reworkCounts.get(taskIdStr) ?? 0, status: taskStatus, auditRound, deliveryRound }); const reworkBadgeLabel = t('taskPair.panel_rework_badge_label', { count: reworkCount }); const canOpenMenu = (canCloseTasks && Boolean(serverId)) || (!isMobile && isTaskPairSplittable(payload) && activeSplitTaskId !== taskIdStr); return <div class={`task-pair-status-row task-pair-chip--${taskStatus}`} data-status={taskStatus} data-task-id={taskIdStr} key={taskIdStr} onContextMenu={(e) => { if (!canOpenMenu) return; e.preventDefault(); e.stopPropagation(); const pos = clampContextMenuPosition(e.clientX, e.clientY, 210, 130); setRowContextMenu({ taskId: taskIdStr, title, status: taskStatus, terminal, payload, x: pos.x, y: pos.y }); }}>
+          <div class="task-pair-status-row-top">
+            <div class="task-pair-status-row-head">
+              <span class={`task-pair-status-badge task-pair-chip--${taskStatus}`}>
+                <span class="task-pair-status-badge-dot" aria-hidden="true" />
+                {getTaskPairWaitKind(payload) ? t(`taskPair.status.${getTaskPairWaitKind(payload)}`) : taskStatus === 'rework' ? t('taskPair.panel_rework_count', { count: reworkCount }) : taskStatus === 'working' && deliveryRound > 1 ? t('taskPair.panel_round_in_progress', { round: deliveryRound }) : t(`taskPair.status.${taskStatus}`)}
+              </span>
+              {!queued && auditRound > 0 && <span class="task-pair-status-round-badge">{deliveryRound > 1 ? t('taskPair.panel_round_of', { delivery: deliveryRound, audit: auditRound }) : t('taskPair.panel_round', { round: auditRound })}</span>}
+              {!queued && <span class="task-pair-status-round-badge task-pair-status-blocking-badge">{t('taskPair.blocking', { levels: Array.isArray(payload.blocking) ? payload.blocking.join(',') : 'P0' })}</span>}
+              {queued && payload.urgent === true && <span class="task-pair-status-urgent">!</span>}
+            </div>
+            <span class="task-pair-status-corner-badges">
+              <span class={`task-pair-status-rework-badge${reworkCount > 0 ? ' is-reworked' : ''}`} title={reworkBadgeLabel} aria-label={reworkBadgeLabel}>{`R${reworkCount}`}</span>
+              <span class="task-pair-status-sequence" title={hasGlobalShortcut ? formatTaskPairSplitHint(splitShortcutModifiers, sequenceNumber) : `#${sequenceNumber}`} aria-label={`#${sequenceNumber}`}>{sequenceNumber}</span>
             </span>
-            {!queued && auditRound > 0 && <span class="task-pair-status-round-badge">{deliveryRound > 1 ? t('taskPair.panel_round_of', { delivery: deliveryRound, audit: auditRound }) : t('taskPair.panel_round', { round: auditRound })}</span>}
-            {!queued && <span class="task-pair-status-round-badge task-pair-status-blocking-badge">{t('taskPair.blocking', { levels: Array.isArray(payload.blocking) ? payload.blocking.join(',') : 'P0' })}</span>}
-            {queued && payload.urgent === true && <span class="task-pair-status-urgent">!</span>}
           </div>
           <strong class="task-pair-status-row-title">{queued && <em>#{Number(payload.queuePosition ?? index + 1)} </em>}{title}</strong>
           {(() => {
@@ -1097,7 +1106,7 @@ export function TaskPairStatusPanel({
               // The active pair exits from either window's titlebar.
               if (activeSplitTaskId === taskIdStr) return null;
               const splitLabel = t('taskPair.panel_open_split');
-              const splitHint = sequenceNumber <= 9 ? `${splitLabel} (${formatTaskPairSplitHint(splitShortcutModifiers, sequenceNumber)})` : splitLabel;
+              const splitHint = hasGlobalShortcut ? `${splitLabel} (${formatTaskPairSplitHint(splitShortcutModifiers, sequenceNumber)})` : splitLabel;
               return (
                 <button
                   type="button"
