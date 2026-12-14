@@ -33,6 +33,9 @@ import {
   remoteDesktopComputerKeyLabel,
   remoteDesktopMobileEditingKey,
   encodeRemoteDesktopKeyToTerminalInput,
+  encodeImeEditingKeyToTerminalInput,
+  resolveRemoteDesktopTargetPlatform,
+  computeMobileKeyboardMaxHeight,
 } from '../src/remote-desktop-keyboard.js';
 
 describe('remote desktop keyboard mapping', () => {
@@ -696,5 +699,25 @@ describe('encodeRemoteDesktopKeyToTerminalInput', () => {
     expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'Backquote', key: '`', modifier: false }, [{ code: 'ShiftLeft' }])).toBe('~');
     expect(encodeRemoteDesktopKeyToTerminalInput(remoteDesktopComputerUpperKey({ code: 'Digit2', key: '2', modifier: false, upper: '@' })!)).toBe('@');
     expect(encodeRemoteDesktopKeyToTerminalInput({ code: 'Space', key: ' ', modifier: false })).toBe(' ');
+  });
+
+  it('encodes IME editing keys, normalizes target platforms, and computes viewport keyboard budget', () => {
+    expect(encodeImeEditingKeyToTerminalInput({ code: 'Backspace', key: 'Backspace' })).toBe('\x7f');
+    expect(encodeImeEditingKeyToTerminalInput({ code: 'Enter', key: 'Enter' })).toBe('\r');
+    expect(encodeImeEditingKeyToTerminalInput({ code: 'Delete', key: 'Delete' })).toBe('\x1b[3~');
+
+    expect(resolveRemoteDesktopTargetPlatform('darwin')).toBe('macos');
+    expect(resolveRemoteDesktopTargetPlatform('macOS')).toBe('macos');
+    expect(resolveRemoteDesktopTargetPlatform('win32')).toBe('windows');
+    expect(resolveRemoteDesktopTargetPlatform('Windows')).toBe('windows');
+    expect(resolveRemoteDesktopTargetPlatform('linux')).toBe('linux');
+    expect(resolveRemoteDesktopTargetPlatform('freebsd')).toBeNull();
+    expect(resolveRemoteDesktopTargetPlatform(null)).toBeNull();
+    expect(resolveRemoteDesktopTargetPlatform(undefined)).toBeNull();
+
+    // Preserves min viewport height on short screens and caps at 45% of visual viewport on tall ones
+    expect(computeMobileKeyboardMaxHeight(800, 76, 800)).toBe(360);
+    expect(computeMobileKeyboardMaxHeight(300, 76, 800)).toBe(152);
+    expect(computeMobileKeyboardMaxHeight(140, 80, 300)).toBe(40);
   });
 });

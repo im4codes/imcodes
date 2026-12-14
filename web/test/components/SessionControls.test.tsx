@@ -16546,6 +16546,23 @@ afterEach(() => {
       ws.sendInput.mockClear();
       act(() => {
         fireEvent.keyDown(hiddenInput, { key: 'Backspace', keyCode: 8 });
+        fireEvent.keyDown(hiddenInput, { key: 'Enter', keyCode: 13 });
+        fireEvent.keyDown(hiddenInput, { key: 'Delete', keyCode: 46 });
+      });
+      expect(ws.sendInput).toHaveBeenNthCalledWith(1, 'deck_sh_term', '\x7f');
+      expect(ws.sendInput).toHaveBeenNthCalledWith(2, 'deck_sh_term', '\r');
+      expect(ws.sendInput).toHaveBeenNthCalledWith(3, 'deck_sh_term', '\x1b[3~');
+
+      // IME editing keys never accidentally apply held computer-keyboard modifiers (CTRL latched -> Backspace still \x7f)
+      const keysTab = within(kbRoot).getByRole('tab', { name: 'mobile_keyboard_tab_keys' });
+      act(() => { keysTab.click(); });
+      act(() => { keyButton('CTRL').click(); });
+      expect(keyButton('CTRL').getAttribute('data-modifier-state')).toBe('oneshot');
+      act(() => { imeTab.click(); });
+      const hiddenInputAfterCtrl = kbRoot.querySelector('.remote-desktop-mobile-hidden-input') as HTMLTextAreaElement;
+      ws.sendInput.mockClear();
+      act(() => {
+        fireEvent.keyDown(hiddenInputAfterCtrl, { key: 'Backspace', keyCode: 8 });
       });
       expect(ws.sendInput).toHaveBeenCalledWith('deck_sh_term', '\x7f');
 

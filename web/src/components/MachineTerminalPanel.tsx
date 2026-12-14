@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
   MACHINE_TERMINAL_ERROR,
@@ -42,6 +42,13 @@ import {
   type RemoteDesktopMinimizeOrigin,
 } from './RemoteDesktopMinimizedDock.js';
 import { TerminalView, type TerminalTransport } from './TerminalView.js';
+import { MobileComputerKeyboard } from './MobileComputerKeyboard.js';
+import {
+  computeMobileKeyboardMaxHeight,
+  encodeImeEditingKeyToTerminalInput,
+  encodeRemoteDesktopKeyToTerminalInput,
+  resolveRemoteDesktopTargetPlatform,
+} from '../remote-desktop-keyboard.js';
 
 export interface MachineTerminalTab {
   tabId: string;
@@ -141,6 +148,11 @@ export function MachineTerminalSession({
   const [pid, setPid] = useState<number | null>(null);
   const [exitInfo, setExitInfo] = useState<{ exitCode: number | null; signal?: string | null; reason?: string } | null>(null);
   const [errorInfo, setErrorInfo] = useState<{ code: string; message?: string } | null>(null);
+  const [mobileKeyboardOpen, setMobileKeyboardOpen] = useState(false);
+  const [mobileKeyboardMaxHeight, setMobileKeyboardMaxHeight] = useState<number | null>(null);
+  const sessionRootRef = useRef<HTMLDivElement>(null);
+  const mobileKeyboardOpenRef = useRef(false);
+  mobileKeyboardOpenRef.current = mobileKeyboardOpen;
 
   const accountScope = resolveMachineTerminalAccountScope(machine.accountUserId, authUserId);
   const reattachCapable = canReattachMachineTerminal(machine);
@@ -1007,7 +1019,59 @@ export function MachineTerminalSession({
     };
   }, [accountScope, authUserId, initialClue, machine.accountUserId, machine.serverId, reattachCapable, recoveryKey, shell, generation, terminalId, wsFactory, maybeOpenOrAttach]);
 
-  // Refit xterm when switching back to an active tab
+  // Refit xterm when switching back to an active tab or toggling the mobile virtual keyboard
+  const readOnly = status !== 'open';
+  const showMobileKeyboard = isMobile && mobileKeyboardOpen && !readOnly;
+  const targetPlatform = resolveRemoteDesktopTargetPlatform(machine.os);
+
+  useEffect(() => {
+    if (!isMobile || readOnly) {
+      setMobileKeyboardOpen(false);
+    }
+  }, [isMobile, readOnly]);
+
+  useLayoutEffect(() => {
+    if (!showMobileKeyboard) {
+      setMobileKeyboardMaxHeight(null);
+      return;
+    }
+    const computeBudget = () => {
+      const sessionEl = sessionRootRef.current;
+      if (!sessionEl || sessionEl.clientHeight <= 0) {
+        setMobileKeyboardMaxHeight(null);
+        return;
+      }
+      let reservedHeight = 0;
+      for (const child of Array.from(sessionEl.children)) {
+        if (!(child instanceof HTMLElement)) continue;
+        if (
+          child.classList.contains('machine-terminal-viewport')
+          || child.classList.contains('machine-terminal-mobile-keyboard')
+        ) {
+          continue;
+        }
+        reservedHeight += child.offsetHeight;
+      }
+      const viewportHeight = window.visualViewport?.height || window.innerHeight || sessionEl.clientHeight;
+      const nextMaxHeight = computeMobileKeyboardMaxHeight(sessionEl.clientHeight, reservedHeight, viewportHeight);
+      setMobileKeyboardMaxHeight((prev) => (prev === nextMaxHeight ? prev : nextMaxHeight));
+    };
+
+    computeBudget();
+    const sessionEl = sessionRootRef.current;
+    const resizeObs = typeof ResizeObserver === 'function' ? new ResizeObserver(computeBudget) : null;
+    if (resizeObs && sessionEl) {
+      resizeObs.observe(sessionEl);
+    }
+    window.addEventListener('resize', computeBudget);
+    window.visualViewport?.addEventListener('resize', computeBudget);
+    return () => {
+      resizeObs?.disconnect();
+      window.removeEventListener('resize', computeBudget);
+      window.visualViewport?.removeEventListener('resize', computeBudget);
+    };
+  }, [isActive, showMobileKeyboard]);
+
   useEffect(() => {
     if (!isActive) return;
     const raf = requestAnimationFrame(() => {
@@ -1017,7 +1081,7 @@ export function MachineTerminalSession({
       }
     });
     return () => cancelAnimationFrame(raf);
-  }, [isActive, isMobile]);
+  }, [isActive, isMobile, showMobileKeyboard, mobileKeyboardMaxHeight]);
 
   const transport = useMemo<TerminalTransport>(() => {
     const isRenderCurrent = () => currentTerminalIdRef.current === terminalId;
@@ -1140,12 +1204,18 @@ export function MachineTerminalSession({
     resetSessionActionRef.current?.();
   }, []);
 
-  const handleSendQuickKey = useCallback((seq: string) => {
+  const sendTerminalInput = useCallback((seq: string, focusTerminal = false) => {
     const active = activeSessionRef.current;
     if (!active || active.terminalId !== terminalId || statusRef.current !== 'open' || closedManuallyRef.current) return;
     active.ws.sendMachineTerminalInput(terminalId, seq);
-    focusTerminalRef.current?.();
+    if (focusTerminal && !mobileKeyboardOpenRef.current) {
+      focusTerminalRef.current?.();
+    }
   }, [terminalId]);
+
+  const handleSendQuickKey = useCallback((seq: string) => {
+    sendTerminalInput(seq, true);
+  }, [sendTerminalInput]);
 
   const handlePasteQuick = useCallback(async () => {
     const active = activeSessionRef.current;
@@ -1165,10 +1235,25 @@ export function MachineTerminalSession({
     } catch {
       // Clipboard API unavailable or permission denied
     }
-    if (activeSessionRef.current?.terminalId === terminalId) {
+    if (activeSessionRef.current?.terminalId === terminalId && !mobileKeyboardOpenRef.current) {
       focusTerminalRef.current?.();
     }
   }, [terminalId]);
+
+  const handleToggleMobileKeyboard = useCallback(() => {
+    if (statusRef.current !== 'open') return;
+    setMobileKeyboardOpen((open) => {
+      const next = !open;
+      if (next) {
+        const activeEl = document.activeElement;
+        const viewportEl = sessionRootRef.current?.querySelector('.machine-terminal-viewport');
+        if (activeEl instanceof HTMLElement && viewportEl?.contains(activeEl)) {
+          activeEl.blur();
+        }
+      }
+      return next;
+    });
+  }, []);
 
   const statusText = useMemo(() => {
     if (status === 'connecting') return t('machine_terminal.status_connecting', { defaultValue: 'Connecting…' });
@@ -1192,7 +1277,6 @@ export function MachineTerminalSession({
     return t('machine_terminal.status_error', { defaultValue: 'Error' });
   }, [status, resolvedShell, shell, pid, exitInfo, t]);
 
-  const readOnly = status !== 'open';
   const handleShellSelect = (e: Event) => {
     const next = ((e.currentTarget as HTMLSelectElement).value || 'default') as MachineTerminalShell;
     if (next !== shell) onShellChange(next);
@@ -1200,6 +1284,7 @@ export function MachineTerminalSession({
 
   return (
     <div
+      ref={sessionRootRef}
       class="machine-terminal-session"
       style={{ display: isActive ? 'flex' : 'none' }}
       data-testid={`machine-terminal-session-${machine.serverId}`}
@@ -1313,7 +1398,7 @@ export function MachineTerminalSession({
           transport={transport}
           active={true}
           autoFocus={!isMobile && isActive}
-          mobileInput={isMobile}
+          mobileInput={isMobile && !showMobileKeyboard}
           readOnly={readOnly}
           onFocusFn={(fn) => { focusTerminalRef.current = fn; }}
           onFitFn={(fn) => { fitTerminalRef.current = fn; }}
@@ -1322,7 +1407,7 @@ export function MachineTerminalSession({
 
       {isMobile && (
         <div class="machine-terminal-quick-keys" data-testid="machine-terminal-quick-keys">
-          {MOBILE_QUICK_KEYS.map((item) => (
+          {!showMobileKeyboard && MOBILE_QUICK_KEYS.map((item) => (
             <button
               key={item.id}
               type="button"
@@ -1345,18 +1430,43 @@ export function MachineTerminalSession({
           </button>
           <button
             type="button"
-            class="machine-terminal-quick-btn"
+            class={`machine-terminal-quick-btn machine-terminal-keyboard-btn${showMobileKeyboard ? ' is-active' : ''}`}
+            data-testid="machine-terminal-virtual-keyboard-btn"
             disabled={readOnly}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => {
-              fitTerminalRef.current?.();
-              focusTerminalRef.current?.();
-            }}
             aria-label={t('machine_terminal.focus_keyboard', { defaultValue: 'Keyboard' })}
+            aria-expanded={showMobileKeyboard}
+            aria-pressed={showMobileKeyboard}
+            onMouseDown={(e) => e.preventDefault()}
+            onPointerDown={(e) => {
+              if (e.button !== undefined && e.button !== 0) return;
+              e.preventDefault();
+            }}
+            onClick={handleToggleMobileKeyboard}
           >
             ⌨
           </button>
         </div>
+      )}
+
+      {showMobileKeyboard && (
+        <MobileComputerKeyboard
+          key={`${machine.serverId}:${terminalId}`}
+          className="machine-terminal-mobile-keyboard"
+          style={mobileKeyboardMaxHeight !== null ? { maxHeight: `${mobileKeyboardMaxHeight}px` } : undefined}
+          inputEnabled={!readOnly && wsConnected}
+          targetPlatform={targetPlatform}
+          onClose={() => setMobileKeyboardOpen(false)}
+          voiceAvailable={false}
+          onImeText={(text) => sendTerminalInput(text)}
+          onImeEditingKey={(editingKey) => {
+            const seq = encodeImeEditingKeyToTerminalInput(editingKey);
+            if (seq) sendTerminalInput(seq);
+          }}
+          onKeyPress={(spec, heldModifiers, capitals) => {
+            const seq = encodeRemoteDesktopKeyToTerminalInput(spec, heldModifiers, capitals);
+            if (seq) sendTerminalInput(seq);
+          }}
+        />
       )}
     </div>
   );

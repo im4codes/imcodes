@@ -3317,6 +3317,14 @@ describe('styles.css regression contracts', () => {
     expect(cssWithoutComments).toMatch(/\.subsession-session-surface:has\(\.shell-mobile-keyboard\)\s*>\s*\.subsession-content\s*\{[^}]*min-height:\s*48px/);
     expect(cssWithoutComments).toMatch(/\.shortcut-btn-keyboard\.is-active\s*\{[^}]*border-color:/);
     expect(cssWithoutComments).toMatch(/\.shortcut-btn-paste\s+svg\s*\{[^}]*pointer-events:\s*none/);
+
+    expect(cssWithoutComments).toMatch(
+      /\.machine-terminal-shell-root:has\(\.machine-terminal-mobile-keyboard\)\s+\.machine-terminal-viewport,\s*\.machine-terminal-session:has\(\.machine-terminal-mobile-keyboard\)\s*>\s*\.machine-terminal-viewport\s*\{[^}]*min-height:\s*48px/,
+    );
+    expect(cssWithoutComments).toMatch(
+      /\.machine-terminal-shell-root\s+\.machine-terminal-mobile-keyboard,\s*\.machine-terminal-session\s+\.machine-terminal-mobile-keyboard\s*\{[^}]*grid-row:\s*auto[^}]*flex:\s*0 1 auto[^}]*min-height:\s*0/,
+    );
+    expect(cssWithoutComments).toMatch(/\.machine-terminal-quick-btn\.is-active\s*\{[^}]*border-color:/);
   });
 
   it('positions .server-icon-seq straddling the top-center border with sidebar gap clearance', () => {

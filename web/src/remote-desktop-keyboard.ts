@@ -1029,3 +1029,47 @@ export function encodeRemoteDesktopKeyToTerminalInput(
   if (ch === null) return null;
   return alt ? `\x1b${ch}` : ch;
 }
+
+/**
+ * Encodes an editing key reported by `<MobileComputerKeyboard onImeEditingKey>`
+ * (e.g. `Backspace`, `Delete`, `Enter` when the IME input field is empty) into VT/ANSI bytes.
+ */
+export function encodeImeEditingKeyToTerminalInput(
+  editingKey: Pick<RemoteDesktopChordKey, 'code' | 'key'>,
+): string | null {
+  return encodeRemoteDesktopKeyToTerminalInput(
+    { code: editingKey.code, key: editingKey.key, modifier: false },
+    [],
+    false,
+  );
+}
+
+/**
+ * Normalizes a host OS identifier (`darwin`, `macos`, `win32`, `windows`, `linux`)
+ * into `<MobileComputerKeyboard targetPlatform>`, falling back to `null` for missing/unknown values.
+ */
+export function resolveRemoteDesktopTargetPlatform(
+  platform: string | null | undefined,
+): RemoteDesktopTargetPlatform {
+  const normalized = platform?.trim().toLowerCase();
+  if (!normalized) return null;
+  if (normalized === 'darwin' || normalized === 'macos') return 'macos';
+  if (normalized === 'win32' || normalized === 'windows') return 'windows';
+  if (normalized === 'linux') return 'linux';
+  return null;
+}
+
+/**
+ * Computes the max height (px) for `<MobileComputerKeyboard>` so the terminal viewport
+ * above it preserves at least `minViewportHeight` even on short or IME-resized viewports.
+ */
+export function computeMobileKeyboardMaxHeight(
+  containerHeight: number,
+  reservedHeight: number,
+  viewportHeight: number,
+): number {
+  const minViewportHeight = Math.min(72, Math.max(48, Math.round(containerHeight * 0.25)));
+  const viewportCap = Math.round(viewportHeight * 0.45);
+  const availableBudget = Math.max(40, containerHeight - reservedHeight - minViewportHeight);
+  return Math.max(40, Math.min(viewportCap, availableBudget));
+}

@@ -24,7 +24,14 @@ import { clearPendingMachineTerminalCloseDeliverers } from '../../src/machine-te
 
 let mockIsMobile = false;
 let mockPopupResult: Window | null = {} as Window;
-const capturedTransports: Array<{ sessionName: string; transport?: TerminalTransport; mobileInput?: boolean; readOnly?: boolean }> = [];
+const capturedTransports: Array<{
+  sessionName: string;
+  transport?: TerminalTransport;
+  mobileInput?: boolean;
+  readOnly?: boolean;
+  fitSpy?: ReturnType<typeof vi.fn>;
+  focusSpy?: ReturnType<typeof vi.fn>;
+}> = [];
 const openedWindows: Array<{ serverId: string; shell?: string; accountUserId?: string | null }> = [];
 const listControllableMachinesMock = vi.fn();
 
@@ -99,10 +106,18 @@ vi.mock('../../src/components/TerminalView.js', async () => {
     }) => {
       const receivedRef = hooks.useRef<string[]>([]);
       const [, setTick] = hooks.useState(0);
-      capturedTransports.push(props);
+      const fitSpyRef = hooks.useRef<ReturnType<typeof vi.fn> | null>(null);
+      const focusSpyRef = hooks.useRef<ReturnType<typeof vi.fn> | null>(null);
+      if (!fitSpyRef.current) fitSpyRef.current = vi.fn();
+      if (!focusSpyRef.current) focusSpyRef.current = vi.fn();
+      capturedTransports.push({
+        ...props,
+        fitSpy: fitSpyRef.current,
+        focusSpy: focusSpyRef.current,
+      });
       hooks.useEffect(() => {
-        props.onFocusFn?.(vi.fn());
-        props.onFitFn?.(vi.fn());
+        props.onFocusFn?.(focusSpyRef.current!);
+        props.onFitFn?.(fitSpyRef.current!);
         const unsub = props.transport?.onRawOutput((bytes) => {
           receivedRef.current.push(new TextDecoder().decode(bytes));
           setTick((n) => n + 1);
@@ -2007,5 +2022,200 @@ describe('MachineTerminalPanel', () => {
       });
     });
     await waitFor(() => expect(ws.openMachineTerminal).toHaveBeenCalledTimes(5));
+  });
+
+  it('reuses MobileComputerKeyboard on mobile with IME editing keys, fitTerminal refit, readOnly auto-close, platform labels, and per-tab isolation', async () => {
+    mockIsMobile = true;
+    const rafCallbacks: FrameRequestCallback[] = [];
+    const origRaf = window.requestAnimationFrame;
+    const origCaf = window.cancelAnimationFrame;
+    window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    }) as typeof window.requestAnimationFrame;
+    window.cancelAnimationFrame = vi.fn() as unknown as typeof window.cancelAnimationFrame;
+
+    const fakeWs = createFakeWs();
+    try {
+      const darwinMachine: MachineListItem = { ...makeMachine('srv-mac', 'Mac Box'), os: 'darwin' };
+      const freebsdMachine: MachineListItem = { ...makeMachine('srv-bsd', 'BSD Box'), os: 'freebsd' };
+
+      const tabs: MachineTerminalTab[] = [
+        { tabId: 'tab-mac', machine: darwinMachine, shell: 'zsh' },
+        { tabId: 'tab-bsd', machine: freebsdMachine, shell: 'sh' },
+      ];
+
+      const stableWsFactory = () => fakeWs as unknown as WsClient;
+      const noop = vi.fn();
+      const view = render(
+        <MachineTerminalPanel
+          tabs={tabs}
+          activeTabId="tab-mac"
+          onSelectTab={noop}
+          onCloseTab={noop}
+          onChangeShell={noop}
+          onClosePanel={noop}
+          wsFactory={stableWsFactory}
+        />,
+      );
+
+      await waitFor(() => expect(fakeWs.openMachineTerminal).toHaveBeenCalledTimes(2));
+      const openCalls = fakeWs.openMachineTerminal.mock.calls.map((c) => c[0] as { terminalId: string });
+      const [macCall, bsdCall] = openCalls as [{ terminalId: string }, { terminalId: string }];
+
+      // Before OPENED (readOnly=true): virtual keyboard toggle is disabled and cannot open
+      const toggleBtnsPre = screen.getAllByTestId('machine-terminal-virtual-keyboard-btn') as HTMLButtonElement[];
+      expect(toggleBtnsPre[0]!.disabled).toBe(true);
+      fireEvent.click(toggleBtnsPre[0]!);
+      expect(view.container.querySelector('.machine-terminal-mobile-keyboard')).toBeNull();
+
+      act(() => {
+        fakeWs.emitMachineEvent(macCall.terminalId, {
+          type: MACHINE_TERMINAL_MSG.OPENED,
+          terminalId: macCall.terminalId,
+          shell: 'zsh',
+          cols: 110,
+          rows: 32,
+        });
+        fakeWs.emitMachineEvent(bsdCall.terminalId, {
+          type: MACHINE_TERMINAL_MSG.OPENED,
+          terminalId: bsdCall.terminalId,
+          shell: 'sh',
+          cols: 110,
+          rows: 32,
+        });
+      });
+
+      const macSessionEl = screen.getByTestId('machine-terminal-session-srv-mac');
+      const macTermView = screen.getByTestId(`mock-terminal-view-machine:srv-mac:${macCall.terminalId}`);
+      expect(macTermView.getAttribute('data-mobile-input')).toBe('true');
+
+      const macKbToggle = macSessionEl.querySelector('[data-testid="machine-terminal-virtual-keyboard-btn"]') as HTMLButtonElement;
+      expect(macKbToggle.disabled).toBe(false);
+      expect(macKbToggle.getAttribute('aria-expanded')).toBe('false');
+
+      const macCaptured = [...capturedTransports].reverse().find((c) => c.sessionName === `machine:srv-mac:${macCall.terminalId}`)!;
+      const fitSpy = macCaptured.fitSpy!;
+      const focusSpy = macCaptured.focusSpy!;
+      fitSpy.mockClear();
+      focusSpy.mockClear();
+
+      // Open virtual keyboard -> mobileInput switches off, redundant quick keys hide (Paste & active toggle stay), fitTerminal runs
+      act(() => {
+        macKbToggle.click();
+      });
+      expect(macKbToggle.getAttribute('aria-expanded')).toBe('true');
+      expect(macKbToggle.classList.contains('is-active')).toBe(true);
+      expect(macTermView.getAttribute('data-mobile-input')).toBe('false');
+      expect(macSessionEl.querySelectorAll('.machine-terminal-quick-btn').length).toBe(2); // Paste + toggle only
+
+      act(() => {
+        while (rafCallbacks.length > 0) rafCallbacks.shift()!(16);
+      });
+      expect(fitSpy).toHaveBeenCalled();
+
+      const kbRoot = macSessionEl.querySelector('.machine-terminal-mobile-keyboard.remote-desktop-mobile-keyboard') as HTMLElement;
+      expect(kbRoot).not.toBeNull();
+
+      const kbButton = (label: string) => Array.from(kbRoot.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent === label || b.lastChild?.textContent === label,
+      )!;
+
+      // Darwin machine maps to macOS keyboard modifier label `CMD`
+      expect(kbButton('CMD')).toBeTruthy();
+
+      // Send Ctrl+C, Tab, F1 without stealing focus back to xterm
+      act(() => { kbButton('CTRL').click(); });
+      expect(kbButton('CTRL').getAttribute('data-modifier-state')).toBe('oneshot');
+      act(() => { kbButton('c').click(); });
+      act(() => { kbButton('Tab').click(); });
+      act(() => { kbButton('F1').click(); });
+      expect(fakeWs.sendMachineTerminalInput).toHaveBeenNthCalledWith(1, macCall.terminalId, '\x03');
+      expect(fakeWs.sendMachineTerminalInput).toHaveBeenNthCalledWith(2, macCall.terminalId, '\t');
+      expect(fakeWs.sendMachineTerminalInput).toHaveBeenNthCalledWith(3, macCall.terminalId, '\x1bOP');
+      expect(focusSpy).not.toHaveBeenCalled();
+
+      // Switch to IME tab and send text, Enter, Backspace, Delete (even with CTRL latched -> no Ctrl+Backspace leak)
+      act(() => { kbButton('CTRL').click(); });
+      const imeTab = Array.from(kbRoot.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find(
+        (b) => b.textContent === 'remote_desktop.mobile_keyboard_tab_ime',
+      )!;
+      act(() => { imeTab.click(); });
+      const imeInput = kbRoot.querySelector('.remote-desktop-mobile-hidden-input') as HTMLTextAreaElement;
+      fakeWs.sendMachineTerminalInput.mockClear();
+      act(() => {
+        imeInput.value = 'uname -a\n';
+        fireEvent.input(imeInput);
+        fireEvent.keyDown(imeInput, { key: 'Backspace', keyCode: 8 });
+        fireEvent.keyDown(imeInput, { key: 'Enter', keyCode: 13 });
+        fireEvent.keyDown(imeInput, { key: 'Delete', keyCode: 46 });
+      });
+      expect(fakeWs.sendMachineTerminalInput).toHaveBeenNthCalledWith(1, macCall.terminalId, 'uname -a');
+      expect(fakeWs.sendMachineTerminalInput).toHaveBeenNthCalledWith(2, macCall.terminalId, '\r');
+      expect(fakeWs.sendMachineTerminalInput).toHaveBeenNthCalledWith(3, macCall.terminalId, '\x7f');
+      expect(fakeWs.sendMachineTerminalInput).toHaveBeenNthCalledWith(4, macCall.terminalId, '\r');
+      expect(fakeWs.sendMachineTerminalInput).toHaveBeenNthCalledWith(5, macCall.terminalId, '\x1b[3~');
+
+      // Switch to BSD tab (unknown platform -> WIN modifier, separate state, CTRL not leaked)
+      view.rerender(
+        <MachineTerminalPanel
+          tabs={tabs}
+          activeTabId="tab-bsd"
+          onSelectTab={noop}
+          onCloseTab={noop}
+          onChangeShell={noop}
+          onClosePanel={noop}
+          wsFactory={stableWsFactory}
+        />,
+      );
+      const bsdSessionEl = screen.getByTestId('machine-terminal-session-srv-bsd');
+      expect(bsdSessionEl.querySelector('.machine-terminal-mobile-keyboard')).toBeNull();
+      const bsdKbToggle = bsdSessionEl.querySelector('[data-testid="machine-terminal-virtual-keyboard-btn"]') as HTMLButtonElement;
+      act(() => { bsdKbToggle.click(); });
+      const bsdKbRoot = bsdSessionEl.querySelector('.machine-terminal-mobile-keyboard') as HTMLElement;
+      expect(bsdKbRoot).not.toBeNull();
+      const bsdBtn = (label: string) => Array.from(bsdKbRoot.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent === label || b.lastChild?.textContent === label,
+      )!;
+      expect(bsdBtn('WIN')).toBeTruthy();
+      expect(bsdBtn('CTRL').getAttribute('data-modifier-state')).toBeNull();
+
+      // Exited / readOnly transition automatically closes MobileComputerKeyboard
+      act(() => {
+        fakeWs.emitMachineEvent(bsdCall.terminalId, {
+          type: MACHINE_TERMINAL_MSG.EXIT,
+          terminalId: bsdCall.terminalId,
+          exitCode: 0,
+        });
+      });
+      expect(bsdSessionEl.querySelector('.machine-terminal-mobile-keyboard')).toBeNull();
+      expect(bsdKbToggle.disabled).toBe(true);
+
+      // Switching back to active Mac tab and closing virtual keyboard triggers refit & restores mobileInput
+      view.rerender(
+        <MachineTerminalPanel
+          tabs={tabs}
+          activeTabId="tab-mac"
+          onSelectTab={noop}
+          onCloseTab={noop}
+          onChangeShell={noop}
+          onClosePanel={noop}
+          wsFactory={stableWsFactory}
+        />,
+      );
+      fitSpy.mockClear();
+      act(() => { macKbToggle.click(); });
+      expect(macSessionEl.querySelector('.machine-terminal-mobile-keyboard')).toBeNull();
+      expect(macTermView.getAttribute('data-mobile-input')).toBe('true');
+      act(() => {
+        while (rafCallbacks.length > 0) rafCallbacks.shift()!(32);
+      });
+      expect(fitSpy).toHaveBeenCalled();
+
+      view.unmount();
+    } finally {
+      window.requestAnimationFrame = origRaf;
+      window.cancelAnimationFrame = origCaf;
+    }
   });
 });

@@ -36020,6 +36020,25 @@ html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb:hover {
   cursor: not-allowed;
 }
 
+.machine-terminal-quick-btn.is-active {
+  border-color: rgba(56, 189, 248, 0.72);
+  color: #fbbf24;
+  background: #283548;
+}
+
+.machine-terminal-shell-root:has(.machine-terminal-mobile-keyboard) .machine-terminal-viewport,
+.machine-terminal-session:has(.machine-terminal-mobile-keyboard) > .machine-terminal-viewport {
+  flex: 1 1 auto;
+  min-height: 48px;
+}
+
+.machine-terminal-shell-root .machine-terminal-mobile-keyboard,
+.machine-terminal-session .machine-terminal-mobile-keyboard {
+  grid-row: auto;
+  flex: 0 1 auto;
+  min-height: 0;
+}
+
 .machine-terminal-standalone-state {
   margin: auto;
   max-width: 420px;

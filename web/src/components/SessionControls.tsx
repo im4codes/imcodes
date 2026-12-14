@@ -63,7 +63,11 @@ import { moveCaretToEnd, registerComposerFocusHandler, type FocusComposerOptions
 import { triggerHaptic } from '../util/haptics.js';
 import { formatByteSize } from '../util/byte-size.js';
 import { INLINE_PASTE_TEXT_CHAR_LIMIT } from '../composer-inline-limit.js';
-import { encodeRemoteDesktopKeyToTerminalInput } from '../remote-desktop-keyboard.js';
+import {
+  computeMobileKeyboardMaxHeight,
+  encodeImeEditingKeyToTerminalInput,
+  encodeRemoteDesktopKeyToTerminalInput,
+} from '../remote-desktop-keyboard.js';
 import { MobileComputerKeyboard } from './MobileComputerKeyboard.js';
 import {
   useIosNativePasteOverlay,
@@ -13766,11 +13770,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         if (child.classList.contains('shell-mobile-keyboard')) continue;
         otherControlsHeight += child.offsetHeight;
       }
-      const minTerminalHeight = Math.min(72, Math.max(48, Math.round(paneHeight * 0.25)));
       const viewportHeight = window.visualViewport?.height || window.innerHeight || paneHeight;
-      const viewportCap = Math.round(viewportHeight * 0.45);
-      const paneBudget = Math.max(40, paneHeight - otherControlsHeight - minTerminalHeight);
-      const nextMaxHeight = Math.max(40, Math.min(viewportCap, paneBudget));
+      const nextMaxHeight = computeMobileKeyboardMaxHeight(paneHeight, otherControlsHeight, viewportHeight);
       setShellKeyboardMaxHeight((prev) => (prev === nextMaxHeight ? prev : nextMaxHeight));
     };
 
@@ -17860,6 +17861,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           onImeText={(text) => {
             if (!ws || !activeSession || disabled || inputDisabled) return;
             ws.sendInput(activeSession.name, text);
+          }}
+          onImeEditingKey={(editingKey) => {
+            if (!ws || !activeSession || disabled || inputDisabled) return;
+            const seq = encodeImeEditingKeyToTerminalInput(editingKey);
+            if (seq) ws.sendInput(activeSession.name, seq);
           }}
           onKeyPress={(spec, heldModifiers, capitals) => {
             if (!ws || !activeSession || disabled || inputDisabled) return;
