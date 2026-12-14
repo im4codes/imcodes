@@ -19,6 +19,16 @@ import { PUSH_TIMELINE_EVENT_MAX_AGE_MS, TIMELINE_SUPPRESS_PUSH_FIELD } from '@s
 
 export const PRE_ASK_FLUSH_REORDER_WINDOW_MS = 2000;
 export const ASYNC_ASK_QUESTION_MAX_AGE_MS = 30 * 60 * 1000;
+export const UNIDENTIFIED_TOOL_RESULT_MAX_GAP = 10;
+
+function isUnidentifiedToolResultWithinRange(
+  ownerIndex: number,
+  unidentifiedResultIndex: number | null,
+): boolean {
+  return unidentifiedResultIndex !== null
+    && unidentifiedResultIndex > ownerIndex
+    && unidentifiedResultIndex - ownerIndex <= UNIDENTIFIED_TOOL_RESULT_MAX_GAP;
+}
 
 const TERMINAL_SESSION_STATES = new Set(['stopped', 'error']);
 
@@ -110,18 +120,22 @@ export function findTrailingAskQuestionWithBoundary(
   const excludePushSuppressed = options?.excludePushSuppressed === true;
   const completedToolIds = new Set<string>();
   const answeredToolIds = new Set<string>();
-  let sawUnidentifiedToolResult = false;
+  let pendingUnidentifiedResultIndex: number | null = null;
   const trailingAssistantTextTs: number[] = [];
   let trailingUnattributedUserTs: number | null = null;
   let sawIdleBeforeTrailingUser = false;
   const skipAsyncFallbackMcpCalls = options?.skipAsyncFallbackMcpCalls === true;
   for (let i = events.length - 1; i >= floor; i--) {
     const event = events[i];
-    if (
-      event.hidden
-      || isNonBlockingAskQuestion(event)
-      || (skipAsyncFallbackMcpCalls && event.type === 'tool.call' && isMcpAskUserToolCallPayloadIdentity(event.payload))
-    ) {
+    if (event.hidden) {
+      continue;
+    }
+    if (isNonBlockingAskQuestion(event)) {
+      pendingUnidentifiedResultIndex = null;
+      continue;
+    }
+    if (skipAsyncFallbackMcpCalls && event.type === 'tool.call' && isMcpAskUserToolCallPayloadIdentity(event.payload)) {
+      pendingUnidentifiedResultIndex = null;
       continue;
     }
     if (
@@ -138,40 +152,56 @@ export function findTrailingAskQuestionWithBoundary(
       continue;
     }
     if (event.type === 'tool.result') {
-      if (isMcpSurfacedAskResultPayload(event.payload)) continue;
+      if (isMcpSurfacedAskResultPayload(event.payload)) {
+        pendingUnidentifiedResultIndex = null;
+        continue;
+      }
       const id = extractToolResultIdentity(event.payload);
       if (id) {
         completedToolIds.add(id);
+        pendingUnidentifiedResultIndex = null;
       } else {
-        sawUnidentifiedToolResult = true;
+        pendingUnidentifiedResultIndex = i;
       }
       continue;
     }
-    if (event.type === 'tool.call' && isAskQuestionToolCallPayload(event.payload)) {
-      const questions = extractAskQuestionsFromToolCallPayload(event.payload);
-      if (questions.length === 0) continue;
-      if (event.payload?._merged === true || event.payload?._toolFailed === true) return { question: null, stopIndex: i };
-      if (excludePushSuppressed && isAskQuestionPushSuppressed(event)) return { question: null, stopIndex: i };
-      if (!isWithinPreAskFlushWindow(event.ts, trailingAssistantTextTs)) return { question: null, stopIndex: i };
-      if (!isWithinPostIdleUserWaitWindow(event, trailingUnattributedUserTs, sawIdleBeforeTrailingUser)) {
-        return { question: null, stopIndex: i };
+    if (event.type === 'tool.call') {
+      const unclaimedResultIndex: number | null = pendingUnidentifiedResultIndex;
+      pendingUnidentifiedResultIndex = null;
+      if (isAskQuestionToolCallPayload(event.payload)) {
+        const questions = extractAskQuestionsFromToolCallPayload(event.payload);
+        const toolUseId = resolveAskQuestionEventToolUseId(event);
+        if (questions.length === 0) {
+          if (toolUseId && !completedToolIds.has(toolUseId) && isUnidentifiedToolResultWithinRange(i, unclaimedResultIndex)) {
+            completedToolIds.add(toolUseId);
+          } else if (!toolUseId && isUnidentifiedToolResultWithinRange(i, unclaimedResultIndex)) {
+            pendingUnidentifiedResultIndex = unclaimedResultIndex;
+          }
+          continue;
+        }
+        if (event.payload?._merged === true || event.payload?._toolFailed === true) return { question: null, stopIndex: i };
+        if (excludePushSuppressed && isAskQuestionPushSuppressed(event)) return { question: null, stopIndex: i };
+        if (!isWithinPreAskFlushWindow(event.ts, trailingAssistantTextTs)) return { question: null, stopIndex: i };
+        if (!isWithinPostIdleUserWaitWindow(event, trailingUnattributedUserTs, sawIdleBeforeTrailingUser)) {
+          return { question: null, stopIndex: i };
+        }
+        if (
+          (toolUseId && (completedToolIds.has(toolUseId) || answeredToolIds.has(toolUseId)))
+          || isUnidentifiedToolResultWithinRange(i, unclaimedResultIndex)
+        ) {
+          return { question: null, stopIndex: i };
+        }
+        return {
+          question: {
+            toolUseId,
+            ...(typeof event.eventId === 'string' && event.eventId ? { eventId: event.eventId } : {}),
+            questions,
+            ...(typeof event.payload?.waitMs === 'number' ? { waitMs: event.payload.waitMs } : {}),
+          },
+          stopIndex: i,
+        };
       }
-      const toolUseId = resolveAskQuestionEventToolUseId(event);
-      if (
-        (toolUseId && (completedToolIds.has(toolUseId) || answeredToolIds.has(toolUseId)))
-        || sawUnidentifiedToolResult
-      ) {
-        return { question: null, stopIndex: i };
-      }
-      return {
-        question: {
-          toolUseId,
-          ...(typeof event.eventId === 'string' && event.eventId ? { eventId: event.eventId } : {}),
-          questions,
-          ...(typeof event.payload?.waitMs === 'number' ? { waitMs: event.payload.waitMs } : {}),
-        },
-        stopIndex: i,
-      };
+      continue;
     }
     if (!isUserVisible(event)) continue;
     if (event.type === 'user.message' && !isHumanUserMessage(event)) continue;
@@ -207,7 +237,7 @@ export function findTrailingAskQuestionWithBoundary(
     const toolUseId = resolveAskQuestionEventToolUseId(event);
     if (
       (toolUseId && (completedToolIds.has(toolUseId) || answeredToolIds.has(toolUseId)))
-      || sawUnidentifiedToolResult
+      || isUnidentifiedToolResultWithinRange(i, pendingUnidentifiedResultIndex)
     ) {
       return { question: null, stopIndex: i };
     }
@@ -352,7 +382,7 @@ export function mergeAskPlaceholderToolCalls<T extends MinimalEvent>(
         const candidate = events[j];
         if (candidate.hidden) continue;
         const origJ = originalIndices ? originalIndices[j]! : j;
-        if (origJ - origI > 10) break;
+        if (origJ - origI > UNIDENTIFIED_TOOL_RESULT_MAX_GAP) break;
         if (toolBoundaries && hasToolBoundaryStrictlyBetween(toolBoundaries, origI, origJ)) {
           break;
         }

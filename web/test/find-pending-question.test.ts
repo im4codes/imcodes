@@ -1563,4 +1563,104 @@ describe('resolveAskQuestionAnswerMap', () => {
       'call_explicit_across_tool',
     ]);
   });
+
+  it('attributes unidentified tool.result to its nearest owning tool boundary so later read_file or MCP A results never close earlier blocking B', () => {
+    const blockingB = ask({
+      toolUseId: 'tu-blocking-b-unid',
+      questions: [{ question: 'Keep B pending across later unidentified results?', options: [{ label: 'Proceed' }] }],
+    });
+    const rawMcpA = {
+      eventId: 'tc-raw-mcp-a-unid',
+      type: 'tool.call',
+      ts: 1_700_000_005_000,
+      payload: {
+        tool: 'Run mcp_imcodes-memory_ask_user',
+        toolUseId: 'call_mcp_a_unid',
+        callId: 'call_mcp_a_unid',
+        input: {
+          questions: [{ question: 'Async A?', options: [{ label: 'Yes' }] }],
+        },
+      },
+    };
+    const canonicalMcpA = {
+      eventId: 'ask-canonical-a-unid',
+      type: 'ask.question',
+      ts: 1_700_000_005_100,
+      payload: {
+        toolUseId: 'call_mcp_a_unid',
+        mcpAskUser: true,
+        nonBlocking: true,
+        questions: [{ question: 'Async A?', options: [{ label: 'Yes' }] }],
+      },
+    };
+    const readFileCall = {
+      eventId: 'tc-read-file-unid',
+      type: 'tool.call',
+      ts: 1_700_000_006_000,
+      payload: { tool: 'read_file', toolUseId: 'call_read_unid', input: { path: '/tmp/x' } },
+    };
+    const unidentifiedReadErr = {
+      eventId: 'tr-read-err-unid',
+      type: 'tool.result',
+      ts: 1_700_000_006_500,
+      payload: { tool: 'read_file', error: 'read failed' },
+    };
+    const unidentifiedAskFail = {
+      eventId: 'tr-ask-fail-unid',
+      type: 'tool.result',
+      ts: 1_700_000_006_600,
+      payload: { error: 'validation_failed' },
+    };
+
+    // 1. B + raw MCP A + read_file + unidentified read_file error keeps blocking B open (and A open)
+    expect(
+      findTrailingAskQuestionWithBoundary(
+        [blockingB, rawMcpA, readFileCall, unidentifiedReadErr],
+        0,
+        { skipAsyncFallbackMcpCalls: true },
+      ).question?.toolUseId,
+    ).toBe('tu-blocking-b-unid');
+
+    // 2. B + raw MCP A + unidentified A validation_failed closes A in async merge while keeping blocking B open
+    const failedATimeline = [blockingB, rawMcpA, unidentifiedAskFail];
+    expect(
+      findTrailingAskQuestionWithBoundary(failedATimeline, 0, { skipAsyncFallbackMcpCalls: true }).question?.toolUseId,
+    ).toBe('tu-blocking-b-unid');
+    expect(findPendingAsyncQuestions(failedATimeline, { includeExpiredAndSuppressed: true })).toEqual([]);
+
+    // 3. B + canonical nonBlocking A + unidentified result keeps blocking B open
+    expect(
+      findTrailingAskQuestionWithBoundary(
+        [blockingB, canonicalMcpA, unidentifiedAskFail],
+        0,
+        { skipAsyncFallbackMcpCalls: true },
+      ).question?.toolUseId,
+    ).toBe('tu-blocking-b-unid');
+
+    // 4. Blocking raw ask_question tool.call + read_file + unidentified result keeps blocking ask open even in default mode
+    const blockingRawCall = {
+      eventId: 'tc-blocking-raw-unid',
+      type: 'tool.call',
+      payload: {
+        tool: 'ask_question',
+        toolCallId: 'tc-blocking-raw-1',
+        input: { question: 'Raw blocking survives read_file error?', options: ['Yes', 'No'] },
+      },
+    };
+    expect(findTrailingAskQuestion([blockingRawCall, readFileCall, unidentifiedReadErr])?.toolUseId).toBe('tc-blocking-raw-1');
+
+    // 5. Positive controls: B's own adjacent unidentified result or B's empty placeholder + unidentified result still settles B
+    expect(findTrailingAskQuestion([blockingB, unidentifiedAskFail])).toBeNull();
+    expect(
+      findTrailingAskQuestionWithBoundary([blockingB, unidentifiedAskFail], 0, { skipAsyncFallbackMcpCalls: true }).question,
+    ).toBeNull();
+    const emptyBPlaceholder = {
+      eventId: 'tc-empty-b',
+      type: 'tool.call',
+      payload: { tool: 'ask_question', toolCallId: 'tu-blocking-b-unid', input: {} },
+    };
+    expect(
+      findTrailingAskQuestionWithBoundary([blockingB, emptyBPlaceholder, unidentifiedAskFail], 0, { skipAsyncFallbackMcpCalls: true }).question,
+    ).toBeNull();
+  });
 });

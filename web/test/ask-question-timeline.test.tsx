@@ -2824,4 +2824,141 @@ describe('ask.question timeline card option clickability & indicators', () => {
     rerender(renderPane(markTimelineHistoryReset([rawMcpA, immediateAskErr])));
     expect(container.querySelector('[data-testid="chat-pending-ask-dock"]')).toBeNull();
   });
+
+  it('keeps concurrent blocking B and raw MCP A docked across later unidentified read_file or A-failure results until each individually settles', () => {
+    const sessionId = 'deck_sub_combined_unid_b_a';
+    const serverId = 'srv-combined-unid';
+    const t0 = 1_700_000_900_000;
+
+    const blockingB: TimelineEvent = {
+      ...makeAskEvent(
+        'ask-combined-b',
+        [{ question: 'Blocking deployment B?', options: [{ label: 'Deploy' }, { label: 'Abort' }] }],
+        'tu-combined-b',
+        t0,
+      ),
+      sessionId,
+      seq: 1,
+    };
+    const rawMcpA: TimelineEvent = {
+      eventId: 'tc-combined-raw-a',
+      sessionId,
+      ts: t0 + 1000,
+      seq: 2,
+      type: 'tool.call',
+      source: 'daemon',
+      confidence: 'high',
+      payload: {
+        tool: 'Run mcp_imcodes-memory_ask_user',
+        toolUseId: 'call_combined_a',
+        callId: 'call_combined_a',
+        input: {
+          questions: [{ question: 'Non-blocking MCP A?', options: [{ label: 'Keep' }, { label: 'Drop' }] }],
+        },
+      },
+    };
+    const readFileCall: TimelineEvent = {
+      eventId: 'tc-combined-read-file',
+      sessionId,
+      ts: t0 + 2000,
+      seq: 3,
+      type: 'tool.call',
+      source: 'daemon',
+      confidence: 'high',
+      payload: { tool: 'read_file', toolUseId: 'call_combined_read', input: { path: '/tmp/nonexistent' } },
+    };
+    const unidentifiedReadErr: TimelineEvent = {
+      eventId: 'tr-combined-read-err',
+      sessionId,
+      ts: t0 + 2500,
+      seq: 4,
+      type: 'tool.result',
+      source: 'daemon',
+      confidence: 'high',
+      payload: { tool: 'read_file', error: 'read failed' },
+    };
+    const unidentifiedAskAFail: TimelineEvent = {
+      eventId: 'tr-combined-a-fail',
+      sessionId,
+      ts: t0 + 1500,
+      seq: 3,
+      type: 'tool.result',
+      source: 'daemon',
+      confidence: 'high',
+      payload: { error: 'validation_failed' },
+    };
+    const receiptA: TimelineEvent = {
+      eventId: 'u-combined-receipt-a',
+      sessionId,
+      ts: t0 + 4000,
+      seq: 6,
+      type: 'user.message',
+      source: 'user',
+      confidence: 'high',
+      payload: { text: 'Keep', askToolUseId: 'call_combined_a' },
+    };
+    const receiptB: TimelineEvent = {
+      eventId: 'u-combined-receipt-b',
+      sessionId,
+      ts: t0 + 5000,
+      seq: 7,
+      type: 'user.message',
+      source: 'user',
+      confidence: 'high',
+      payload: { text: 'Deploy', askToolUseId: 'tu-combined-b' },
+    };
+
+    const renderPane = (events: TimelineEvent[]) => (
+      <ChatView events={events} sessionId={sessionId} serverId={serverId} loading={false} onAskAnswer={vi.fn(() => true)} />
+    );
+
+    // 1. Initial [B, A], then incremental append of read_file + unidentified error -> BOTH [B, A] remain docked & pending
+    const initial = markTimelineHistoryReset([blockingB, rawMcpA]);
+    const { container, rerender } = render(renderPane(initial));
+    expect(container.querySelectorAll('.chat-main > [data-testid="chat-pending-ask-dock"] .ask-question-timeline-card')).toHaveLength(2);
+
+    const afterReadErr = markTimelineTailUpdate(initial, [blockingB, rawMcpA, readFileCall, unidentifiedReadErr], initial.length);
+    rerender(renderPane(afterReadErr));
+    const dockAfterReadErr = container.querySelector('.chat-main > [data-testid="chat-pending-ask-dock"]') as HTMLElement;
+    expect(dockAfterReadErr).not.toBeNull();
+    expect(dockAfterReadErr.querySelectorAll('.ask-question-timeline-card')).toHaveLength(2);
+    expect(dockAfterReadErr.querySelector('[data-event-id="ask-combined-b"]')?.getAttribute('data-ask-state')).toBe('pending');
+    expect(dockAfterReadErr.querySelector('[data-event-id="tc-combined-raw-a"]')?.getAttribute('data-ask-state')).toBe('pending');
+    expect(container.querySelector('.chat-view [data-event-id="ask-combined-b"]')).toBeNull();
+
+    // 2. Cold recovery with [B, A, read_file, unidentified read failed] + incremental A receipt -> only B remains docked
+    const coldReadErr = markTimelineHistoryReset([blockingB, rawMcpA, readFileCall, unidentifiedReadErr]);
+    rerender(renderPane(coldReadErr));
+    expect(container.querySelectorAll('.chat-main > [data-testid="chat-pending-ask-dock"] .ask-question-timeline-card')).toHaveLength(2);
+
+    const afterReceiptA = markTimelineTailUpdate(coldReadErr, [...coldReadErr, receiptA], coldReadErr.length);
+    rerender(renderPane(afterReceiptA));
+    const dockAfterA = container.querySelector('.chat-main > [data-testid="chat-pending-ask-dock"]') as HTMLElement;
+    expect(dockAfterA.querySelectorAll('.ask-question-timeline-card')).toHaveLength(1);
+    expect(dockAfterA.querySelector('[data-event-id="ask-combined-b"]')?.getAttribute('data-ask-state')).toBe('pending');
+
+    // 3. B + raw MCP A + A's own unidentified failure { error: 'validation_failed' } (incremental & cold) -> closes A only, keeps B docked until B settles
+    const startBA = markTimelineHistoryReset([blockingB, rawMcpA]);
+    rerender(renderPane(startBA));
+    const incAFail = markTimelineTailUpdate(startBA, [blockingB, rawMcpA, unidentifiedAskAFail], startBA.length);
+    rerender(renderPane(incAFail));
+    const dockIncFail = container.querySelector('.chat-main > [data-testid="chat-pending-ask-dock"]') as HTMLElement;
+    expect(dockIncFail.querySelectorAll('.ask-question-timeline-card')).toHaveLength(1);
+    expect(dockIncFail.querySelector('[data-event-id="ask-combined-b"]')?.getAttribute('data-ask-state')).toBe('pending');
+    expect(dockIncFail.querySelector('[data-event-id="ask-combined-b"] button.ask-btn-submit')).not.toBeNull();
+
+    const coldAFail = markTimelineHistoryReset([blockingB, rawMcpA, unidentifiedAskAFail]);
+    rerender(renderPane(coldAFail));
+    const dockColdFail = container.querySelector('.chat-main > [data-testid="chat-pending-ask-dock"]') as HTMLElement;
+    expect(dockColdFail.querySelectorAll('.ask-question-timeline-card')).toHaveLength(1);
+    expect(dockColdFail.querySelector('[data-event-id="ask-combined-b"]')?.getAttribute('data-ask-state')).toBe('pending');
+
+    // 4. B's own receipt finally clears the dock and transitions B to compact answered state
+    const afterReceiptB = markTimelineTailUpdate(coldAFail, [...coldAFail, receiptB], coldAFail.length);
+    rerender(renderPane(afterReceiptB));
+    expect(container.querySelector('[data-testid="chat-pending-ask-dock"]')).toBeNull();
+    const settledB = container.querySelector('.chat-view [data-event-id="ask-combined-b"]') as HTMLElement;
+    expect(settledB?.getAttribute('data-ask-state')).toBe('answered');
+    expect(settledB?.querySelector('.ask-question-compact-answer')?.textContent).toBe('Deploy');
+  });
 });
