@@ -3577,4 +3577,65 @@ describe('styles.css regression contracts', () => {
     expect(cssWithoutComments).toMatch(/\.session-agent-header\s*\{[^}]*display:\s*flex[^}]*justify-content:\s*space-between/);
     expect(cssWithoutComments).toMatch(/\.session-agent-refresh-btn\s*\{/);
   });
+
+  it('strictly scopes every selector branch in styles-light.css under html[data-theme="light"] with zero :root or @keyframes dark-mode leakage', () => {
+    const clean = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, '');
+
+    const splitTopLevelCommas = (sel: string): string[] => {
+      const branches: string[] = [];
+      let paren = 0;
+      let bracket = 0;
+      let cur = '';
+      for (const ch of sel) {
+        if (ch === '(') paren++;
+        else if (ch === ')') paren = Math.max(0, paren - 1);
+        else if (ch === '[') bracket++;
+        else if (ch === ']') bracket = Math.max(0, bracket - 1);
+        if (ch === ',' && paren === 0 && bracket === 0) {
+          if (cur.trim()) branches.push(cur.trim());
+          cur = '';
+        } else {
+          cur += ch;
+        }
+      }
+      if (cur.trim()) branches.push(cur.trim());
+      return branches;
+    };
+
+    const unscoped: string[] = [];
+    const forbiddenAtRules: string[] = [];
+    const inspectCssBlock = (blockText: string) => {
+      let i = 0;
+      while (i < blockText.length) {
+        const open = blockText.indexOf('{', i);
+        if (open === -1) break;
+        const prelude = blockText.slice(i, open).trim();
+        let depth = 1;
+        let j = open + 1;
+        while (j < blockText.length && depth > 0) {
+          if (blockText[j] === '{') depth++;
+          else if (blockText[j] === '}') depth--;
+          j++;
+        }
+        const body = blockText.slice(open + 1, j - 1);
+        if (prelude.startsWith('@media') || prelude.startsWith('@supports')) {
+          inspectCssBlock(body);
+        } else if (prelude.startsWith('@')) {
+          forbiddenAtRules.push(prelude);
+        } else if (prelude) {
+          for (const branch of splitTopLevelCommas(prelude)) {
+            if (!branch.startsWith('html[data-theme="light"]')) {
+              unscoped.push(branch);
+            }
+          }
+        }
+        i = j;
+      }
+    };
+
+    inspectCssBlock(clean);
+    expect(forbiddenAtRules).toEqual([]);
+    expect(unscoped).toEqual([]);
+  });
 });
