@@ -1164,15 +1164,33 @@ export function createAgentSkillsRunner(options: {
       resolveSettled,
     };
     activeOps.set(opId, op);
-    const opDeadlineTimer = setTimeout(() => {
-      if (!op.nonCancellable) {
-        op.abortController.abort(AGENT_SKILLS_ERROR.TIMEOUT);
+    let opDeadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearDeadlineTimer = () => {
+      if (opDeadlineTimer) {
+        clearTimeout(opDeadlineTimer);
+        opDeadlineTimer = undefined;
       }
-    }, totalBudgetMs);
-    opDeadlineTimer.unref?.();
+    };
+    const armDeadlineTimer = () => {
+      clearDeadlineTimer();
+      if (op.cancelled || op.abortController.signal.aborted || op.nonCancellable) return;
+      const remaining = deadlineMs - now();
+      if (remaining <= 0) {
+        op.abortController.abort(AGENT_SKILLS_ERROR.TIMEOUT);
+        return;
+      }
+      opDeadlineTimer = setTimeout(() => {
+        if (!op.nonCancellable) {
+          op.abortController.abort(AGENT_SKILLS_ERROR.TIMEOUT);
+        }
+      }, remaining);
+      opDeadlineTimer.unref?.();
+    };
+    armDeadlineTimer();
 
     let releaseTargetLocks: (() => void) | null = null;
     let finalOutcome: { ok: boolean; error?: AgentSkillsError } = { ok: false, error: AGENT_SKILLS_ERROR.TIMEOUT };
+    let committedNativeOutput = '';
     try {
       const targetKeys = request.action === AGENT_SKILLS_ACTION.ADD
         ? (request.names && request.names.length > 0
@@ -1221,8 +1239,12 @@ export function createAgentSkillsRunner(options: {
                 return false;
               }
               op.nonCancellable = true;
-              clearTimeout(opDeadlineTimer);
+              clearDeadlineTimer();
               return true;
+            },
+            onAfterCommit: () => {
+              op.nonCancellable = false;
+              armDeadlineTimer();
             },
             onProgress: (progress) => {
               if (progress.phase) op.phase = progress.phase;
@@ -1235,25 +1257,40 @@ export function createAgentSkillsRunner(options: {
           releaseDownload?.();
         }
 
-        if (nativeRes.fallbackToCli && !op.cancelled && !op.abortController.signal.aborted) {
-          op.phase = AGENT_SKILL_OP_PHASE.CLI_FALLBACK;
-          const cliRequest = nativeRes.fallbackNames && nativeRes.fallbackNames.length > 0 && request.action === AGENT_SKILLS_ACTION.UPDATE
-            ? { action: AGENT_SKILLS_ACTION.UPDATE, names: nativeRes.fallbackNames }
-            : request;
-          const cliRes = await withCommitLock(op.abortController.signal, async () => {
-            return await invokeCliWithRemainingBudget(
-              options.runCli ?? runAgentSkillsCli,
-              agentSkillsCliArguments(cliRequest),
-              deadlineMs - now(),
-              op.abortController.signal,
-            );
-          });
-          const combinedOut = [nativeRes.output, cliRes.output].filter(Boolean).join('\n');
-          result = {
-            ok: cliRes.ok,
-            output: tail(combinedOut),
-            ...(cliRes.error ? { error: cliRes.error } : {}),
-          };
+        if (nativeRes.fallbackToCli) {
+          if (nativeRes.ok && nativeRes.output) {
+            committedNativeOutput = nativeRes.output;
+          }
+          if (op.cancelled || op.abortController.signal.aborted) {
+            const isCancelled = op.cancelled || isAbortCancelled(op.abortController.signal);
+            const partialMsg = isCancelled
+              ? 'Remaining CLI fallback cancelled.'
+              : 'Remaining CLI fallback timed out.';
+            result = {
+              ok: false,
+              error: isCancelled ? AGENT_SKILLS_ERROR.CANCELLED : AGENT_SKILLS_ERROR.TIMEOUT,
+              output: tail([committedNativeOutput, partialMsg].filter(Boolean).join('\n')),
+            };
+          } else {
+            op.phase = AGENT_SKILL_OP_PHASE.CLI_FALLBACK;
+            const cliRequest = nativeRes.fallbackNames && nativeRes.fallbackNames.length > 0 && request.action === AGENT_SKILLS_ACTION.UPDATE
+              ? { action: AGENT_SKILLS_ACTION.UPDATE, names: nativeRes.fallbackNames }
+              : request;
+            const cliRes = await withCommitLock(op.abortController.signal, async () => {
+              return await invokeCliWithRemainingBudget(
+                options.runCli ?? runAgentSkillsCli,
+                agentSkillsCliArguments(cliRequest),
+                deadlineMs - now(),
+                op.abortController.signal,
+              );
+            });
+            const combinedOut = [committedNativeOutput, cliRes.output].filter(Boolean).join('\n');
+            result = {
+              ok: cliRes.ok,
+              output: tail(combinedOut),
+              ...(cliRes.error ? { error: cliRes.error } : {}),
+            };
+          }
         } else {
           result = nativeRes;
         }
@@ -1271,15 +1308,16 @@ export function createAgentSkillsRunner(options: {
         || (err instanceof Error && err.message === AGENT_SKILLS_ERROR.CANCELLED);
       const errCode = isCancelled ? AGENT_SKILLS_ERROR.CANCELLED : AGENT_SKILLS_ERROR.TIMEOUT;
       finalOutcome = { ok: false, error: errCode };
+      const errText = isCancelled ? 'Skills operation cancelled.' : (err instanceof Error ? err.message : String(err));
       return {
         ok: false,
         opId,
         error: errCode,
-        output: isCancelled ? 'Skills operation cancelled.' : (err instanceof Error ? err.message : String(err)),
+        output: tail([committedNativeOutput, errText].filter(Boolean).join('\n')),
         skills: await listAgentSkills(options.homeDir),
       };
     } finally {
-      clearTimeout(opDeadlineTimer);
+      clearDeadlineTimer();
       releaseTargetLocks?.();
       if (activeOps.get(opId) === op) {
         activeOps.delete(opId);

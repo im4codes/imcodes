@@ -1816,15 +1816,20 @@ describe('createAgentSkillsRunner & createAgentSkillsCliRunner fallback/mirror i
     let updateFetchStarted!: () => void;
     let releaseUpdateFetch!: () => void;
 
+    let repoAContent = 'Version A';
     const makeFetch = () => vi.fn(async (input: string | URL) => {
       const url = String(input);
       if (url.includes('org-a/repo-a')) {
         if (pauseUpdateFetch) {
+          const snapshotContent = repoAContent;
           updateFetchStarted();
           await new Promise<void>((r) => { releaseUpdateFetch = r; });
+          return binaryResponse(buildTarGz([
+            { name: 'repo-main/skills/docx/SKILL.md', content: `---\nname: docx\ndescription: ${snapshotContent}\n---\n# ${snapshotContent}\n` },
+          ]));
         }
         return binaryResponse(buildTarGz([
-          { name: 'repo-main/skills/docx/SKILL.md', content: '---\nname: docx\ndescription: Version A\n---\n# A\n' },
+          { name: 'repo-main/skills/docx/SKILL.md', content: `---\nname: docx\ndescription: ${repoAContent}\n---\n# ${repoAContent}\n` },
         ]));
       }
       return binaryResponse(buildTarGz([
@@ -1873,5 +1878,25 @@ describe('createAgentSkillsRunner & createAgentSkillsCliRunner fallback/mirror i
     expect(lockAfter.skills.docx?.source).toBe('org-b/repo-b');
     const skillContent = await readFile(join(homeDir, '.agents', 'skills', 'docx', 'SKILL.md'), 'utf8');
     expect(skillContent).toContain('Version B');
+
+    // Case 3: Re-install from org-a/repo-a (Version A), pause UPDATE (stale Version A), run same-source ADD (Version A-New), resume UPDATE -> must abort with conflict and keep Version A-New!
+    repoAContent = 'Version A';
+    expect((await run({ action: AGENT_SKILLS_ACTION.ADD, source: 'org-a/repo-a', names: ['docx'] })).ok).toBe(true);
+    gate = new Promise<void>((r) => { updateFetchStarted = r; });
+    pauseUpdateFetch = true;
+    const pUpdateSameSource = run({ action: AGENT_SKILLS_ACTION.UPDATE, names: ['docx'] });
+    await gate;
+
+    pauseUpdateFetch = false;
+    repoAContent = 'Version A-New';
+    expect((await run({ action: AGENT_SKILLS_ACTION.ADD, source: 'org-a/repo-a', names: ['docx'] })).ok).toBe(true);
+    releaseUpdateFetch();
+
+    const resAfterSameSource = await pUpdateSameSource;
+    expect(resAfterSameSource.ok).toBe(false);
+    expect(resAfterSameSource.output).toContain('skill_update_conflict:docx');
+    const finalContent = await readFile(join(homeDir, '.agents', 'skills', 'docx', 'SKILL.md'), 'utf8');
+    expect(finalContent).toContain('Version A-New');
+    expect(finalContent).not.toContain('# Version A\n');
   });
 });

@@ -596,6 +596,152 @@ setInterval(() => {}, 1000);
     expect(run.getActiveOps()).toEqual([]);
   });
 
+  it('re-arms total deadline and re-enables cancellation when hybrid UPDATE falls back to CLI after committing native skills', async () => {
+    const root = await home();
+    const { EventEmitter } = await import('node:events');
+    const { mkdir: fsMkdir, readFile: readFsFile } = await import('node:fs/promises');
+    const { gzipSync } = await import('node:zlib');
+
+    const buildMiniTgz = (name: string, bodyText: string) => {
+      const header = Buffer.alloc(512, 0);
+      const body = Buffer.from(`---\nname: ${name}\ndescription: ${bodyText}\n---\n# ${bodyText}\n`, 'utf8');
+      Buffer.from(`repo-main/skills/${name}/SKILL.md`).copy(header, 0);
+      Buffer.from('0000644\0').copy(header, 100);
+      Buffer.from('0000000\0').copy(header, 108);
+      Buffer.from('0000000\0').copy(header, 116);
+      Buffer.from(body.length.toString(8).padStart(11, '0') + '\0').copy(header, 124);
+      Buffer.from('00000000000\0').copy(header, 136);
+      header[156] = '0'.charCodeAt(0);
+      Buffer.from('        ').copy(header, 148);
+      Buffer.from('ustar\0').copy(header, 257);
+      Buffer.from('00').copy(header, 263);
+      let cksum = 0;
+      for (const b of header) cksum += b;
+      Buffer.from(cksum.toString(8).padStart(6, '0') + '\0 ').copy(header, 148);
+      const pad = Buffer.alloc((512 - (body.length % 512)) % 512, 0);
+      return gzipSync(Buffer.concat([header, body, pad, Buffer.alloc(1024, 0)]));
+    };
+
+    let nativeDesc = 'Native V1';
+    const fetchImpl = vi.fn(async () => new Response(buildMiniTgz('nat-skill', nativeDesc), { status: 200 }));
+
+    await fsMkdir(join(root, '.agents', 'skills', 'nat-skill'), { recursive: true });
+    await writeFile(join(root, '.agents', 'skills', 'nat-skill', 'SKILL.md'), '---\nname: nat-skill\n---\n', 'utf8');
+    await fsMkdir(join(root, '.agents', 'skills', 'cli-skill'), { recursive: true });
+    await writeFile(join(root, '.agents', 'skills', 'cli-skill', 'SKILL.md'), '---\nname: cli-skill\n---\n', 'utf8');
+    await writeFile(
+      join(root, '.agents', '.skill-lock.json'),
+      JSON.stringify({
+        version: 3,
+        skills: {
+          'nat-skill': { source: 'owner/nat', sourceType: 'github', sourceUrl: 'https://github.com/owner/nat.git', skillPath: 'skills/nat-skill/SKILL.md', installedAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' },
+          'cli-skill': { source: 'https://gitlab.com/team/cli-skill', sourceType: 'git', sourceUrl: 'https://gitlab.com/team/cli-skill.git', skillPath: 'SKILL.md', installedAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' },
+        },
+      }),
+      'utf8',
+    );
+
+    // Part A: Mid-CLI cancellation after native commit succeeds
+    nativeDesc = 'Native V2';
+    let cliStarted!: () => void;
+    let releaseCliBlock: (() => void) | undefined;
+    const cliGate = new Promise<void>((r) => { cliStarted = r; });
+    const spawnCalls: Array<{ args: readonly string[]; killed: boolean }> = [];
+    const cliRunner = createAgentSkillsCliRunner({
+      resolveNpmCli: () => '/mock/npm-cli.js',
+      probeConnectivity: async () => true,
+      spawnImpl: vi.fn((_cmd: string, args: readonly string[]) => {
+        const rec = { args, killed: false };
+        spawnCalls.push(rec);
+        const child = new EventEmitter() as EventEmitter & { stdout: EventEmitter; stderr: EventEmitter; kill: () => void };
+        child.stdout = new EventEmitter();
+        child.stderr = new EventEmitter();
+        child.kill = () => { rec.killed = true; };
+        if (args.includes('https://gitlab.com/team/blocker')) {
+          cliStarted();
+          releaseCliBlock = () => { child.emit('close', 0); };
+        } else {
+          cliStarted();
+        }
+        return child as never;
+      }) as never,
+      env: { PATH: '/usr/bin' },
+    });
+
+    const runCancel = createAgentSkillsRunner({
+      homeDir: root,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      runCli: cliRunner,
+      preferNative: true,
+      lookupHost: async () => [{ address: '93.184.216.34', family: 4 }],
+      env: {},
+    });
+
+    const hybridCancelPromise = runCancel({ action: AGENT_SKILLS_ACTION.UPDATE, opId: 'op-hybrid-cancel' });
+    await cliGate;
+
+    // Native part committed already, and CLI phase MUST NOT return BUSY on cancel!
+    expect(await readFsFile(join(root, '.agents', 'skills', 'nat-skill', 'SKILL.md'), 'utf8')).toContain('Native V2');
+    const cancelRes = await runCancel({ action: AGENT_SKILLS_ACTION.CANCEL, opId: 'op-hybrid-cancel' });
+    expect(cancelRes).toMatchObject({ ok: true, opId: 'op-hybrid-cancel' });
+    const hybridRes = await hybridCancelPromise;
+    expect(hybridRes).toMatchObject({ ok: false, error: AGENT_SKILLS_ERROR.CANCELLED, opId: 'op-hybrid-cancel' });
+    expect(hybridRes.output).toContain('Updated nat-skill');
+    expect(spawnCalls[0]?.killed).toBe(true);
+
+    // Part B: Queued CLI timeout after native commit when commitMutex is held by another op past remaining budget
+    nativeDesc = 'Native V3';
+    let renameNatStarted!: () => void;
+    let releaseNatRename!: () => void;
+    const natRenameGate = new Promise<void>((r) => { renameNatStarted = r; });
+    const { rename: fsRename } = await import('node:fs/promises');
+    const cliInvokedSources: string[] = [];
+    let releaseBlocker!: () => void;
+
+    const queueRunner = createAgentSkillsRunner({
+      homeDir: root,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      preferNative: true,
+      lookupHost: async () => [{ address: '93.184.216.34', family: 4 }],
+      fsOps: {
+        mkdir: fsMkdir,
+        rename: async (from, to) => {
+          if (nativeDesc === 'Native V3' && String(to).endsWith('nat-skill') && !String(to).includes('.tmp-install')) {
+            renameNatStarted();
+            await new Promise<void>((r) => { releaseNatRename = r; });
+          }
+          await fsRename(from, to);
+        },
+      },
+      runCli: async (args) => {
+        const src = args[1] ?? '';
+        cliInvokedSources.push(src);
+        if (src.includes('team/blocker')) {
+          await new Promise<void>((r) => { releaseBlocker = r; });
+        }
+        return { ok: true, output: `cli ${src}` };
+      },
+      timeoutMs: 80,
+      env: {},
+    });
+
+    const pHybridTimeout = queueRunner({ action: AGENT_SKILLS_ACTION.UPDATE, opId: 'op-hybrid-queue-timeout' });
+    await natRenameGate;
+
+    // Blocker queues into commitMutex FIRST while nat-skill commits; once nat-skill exits commit, blocker takes commitMutex and hybrid waits behind it for CLI!
+    const pBlocker = queueRunner({ action: AGENT_SKILLS_ACTION.ADD, source: 'https://gitlab.com/team/blocker', opId: 'op-cli-blocker' });
+    await new Promise((r) => setTimeout(r, 15));
+    releaseNatRename();
+
+    const hybridTimeoutRes = await pHybridTimeout;
+    expect(hybridTimeoutRes).toMatchObject({ ok: false, error: AGENT_SKILLS_ERROR.TIMEOUT, opId: 'op-hybrid-queue-timeout' });
+    expect(hybridTimeoutRes.output).toContain('Updated nat-skill');
+    expect(cliInvokedSources).toEqual(['https://gitlab.com/team/blocker']); // cli-skill NEVER ran because queue wait timed out!
+    releaseBlocker?.();
+    await pBlocker;
+    expect(queueRunner.getActiveOps()).toEqual([]);
+  });
+
   it('answers an invalid run request without running anything', async () => {
     const sent: Array<Record<string, unknown>> = [];
     const run = vi.fn();
