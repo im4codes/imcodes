@@ -9863,7 +9863,107 @@ fn serialize_bounded_batch_summary(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ForegroundContext {
     app: Option<String>,
+    app_id: Option<String>,
     window_title: Option<String>,
+}
+
+fn strip_trailing_app_status_tags(line: &str) -> (&str, bool) {
+    let mut s = line.trim();
+    let mut is_active_flag = false;
+    loop {
+        let trimmed = s.trim_end();
+        let open_ch = if trimmed.ends_with(']') {
+            '['
+        } else if trimmed.ends_with(')') {
+            '('
+        } else {
+            break;
+        };
+        let Some(open_idx) = trimmed.rfind(open_ch) else {
+            break;
+        };
+        let inner = trimmed[open_idx + 1..trimmed.len() - 1].trim();
+        let lower_inner = inner.to_ascii_lowercase();
+        let has_active_token = lower_inner
+            .split(|c: char| c == ',' || c == ';' || c.is_ascii_whitespace())
+            .any(|tok| matches!(tok, "frontmost" | "active" | "focused"));
+        let looks_like_status_tag = has_active_token
+            || lower_inner
+                .split(|c: char| c == ',' || c == ';')
+                .any(|part| {
+                    let p = part.trim();
+                    matches!(p, "running" | "inactive" | "hidden" | "background")
+                        || p.starts_with("last-used=")
+                        || p.starts_with("uses=")
+                });
+        if !looks_like_status_tag {
+            break;
+        }
+        is_active_flag |= has_active_token;
+        s = trimmed[..open_idx].trim_end();
+    }
+    (s.trim(), is_active_flag)
+}
+
+fn split_app_display_and_id(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if let Some((left, right)) = trimmed.split_once(" \u{2014} ") {
+        let l = left.trim();
+        let r = right.trim();
+        if !l.is_empty() {
+            return (
+                l.to_string(),
+                if r.is_empty() { None } else { Some(r.to_string()) },
+            );
+        }
+    }
+    (trimmed.to_string(), None)
+}
+
+fn unquote_window_title(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        s[1..s.len() - 1].trim().to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn foreground_matches_app_name(ctx: &ForegroundContext, candidate: &str) -> bool {
+    let target = candidate.trim();
+    if target.is_empty() {
+        return false;
+    }
+    ctx.app
+        .as_deref()
+        .is_some_and(|a| a.trim().eq_ignore_ascii_case(target))
+        || ctx
+            .app_id
+            .as_deref()
+            .is_some_and(|id| id.trim().eq_ignore_ascii_case(target))
+}
+
+fn foreground_identities_conflict(a: &ForegroundContext, b: &ForegroundContext) -> bool {
+    let mut a_vals = Vec::new();
+    if let Some(x) = a.app.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        a_vals.push(x);
+    }
+    if let Some(x) = a.app_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        a_vals.push(x);
+    }
+    let mut b_vals = Vec::new();
+    if let Some(x) = b.app.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        b_vals.push(x);
+    }
+    if let Some(x) = b.app_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        b_vals.push(x);
+    }
+    if a_vals.is_empty() || b_vals.is_empty() {
+        return false;
+    }
+    !a_vals
+        .iter()
+        .any(|av| b_vals.iter().any(|bv| av.eq_ignore_ascii_case(bv)))
 }
 
 fn first_nonempty_json_str(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
@@ -9885,6 +9985,7 @@ fn parse_foreground_from_list_apps(text: &str) -> ForegroundContext {
     if let Ok(json_val) = serde_json::from_str::<Value>(trimmed) {
         if let Some(obj) = json_val.as_object() {
             let app = first_nonempty_json_str(obj, &["activeApp", "frontmostApp", "active_app"]);
+            let app_id = first_nonempty_json_str(obj, &["bundleId", "appId", "activeAppId"]);
             let title = first_nonempty_json_str(
                 obj,
                 &["windowTitle", "window_title", "activeWindow", "window", "title"],
@@ -9892,6 +9993,7 @@ fn parse_foreground_from_list_apps(text: &str) -> ForegroundContext {
             if app.is_some() || title.is_some() {
                 return ForegroundContext {
                     app,
+                    app_id,
                     window_title: title,
                 };
             }
@@ -9909,33 +10011,40 @@ fn parse_foreground_from_list_apps(text: &str) -> ForegroundContext {
         for prefix in ["active app:", "active_app:", "frontmost:", "active:"] {
             if let Some(rest) = lower.starts_with(prefix).then(|| line[prefix.len()..].trim()) {
                 if !rest.is_empty() {
-                    ctx.app = Some(rest.to_string());
+                    let (stripped, _) = strip_trailing_app_status_tags(rest);
+                    let (name, id) = split_app_display_and_id(stripped);
+                    if !name.is_empty() {
+                        ctx.app = Some(name);
+                        if id.is_some() {
+                            ctx.app_id = id;
+                        }
+                    }
                 }
             }
         }
         for prefix in ["window title:", "window_title:", "window:"] {
             if let Some(rest) = lower.starts_with(prefix).then(|| line[prefix.len()..].trim()) {
                 if !rest.is_empty() {
-                    ctx.window_title = Some(rest.to_string());
+                    ctx.window_title = Some(unquote_window_title(rest));
                 }
             }
         }
         if ctx.app.is_none() && line.starts_with("* ") {
-            let name = line[2..].trim();
+            let (stripped, _) = strip_trailing_app_status_tags(&line[2..]);
+            let (name, id) = split_app_display_and_id(stripped);
             if !name.is_empty() {
-                ctx.app = Some(name.to_string());
+                ctx.app = Some(name);
+                ctx.app_id = id;
             }
         }
-        if ctx.app.is_none() && (lower.contains("(active)") || lower.contains("[active]")) {
-            let cleaned = line
-                .replace("(active)", "")
-                .replace("(Active)", "")
-                .replace("[active]", "")
-                .replace("[Active]", "")
-                .trim()
-                .to_string();
-            if !cleaned.is_empty() {
-                ctx.app = Some(cleaned);
+        if ctx.app.is_none() {
+            let (stripped, has_active_flag) = strip_trailing_app_status_tags(line);
+            if has_active_flag && !stripped.is_empty() {
+                let (name, id) = split_app_display_and_id(stripped);
+                if !name.is_empty() {
+                    ctx.app = Some(name);
+                    ctx.app_id = id;
+                }
             }
         }
     }
@@ -9945,6 +10054,7 @@ fn parse_foreground_from_list_apps(text: &str) -> ForegroundContext {
 fn parse_foreground_from_app_array(arr: &[Value]) -> ForegroundContext {
     let pick = |item: &Map<String, Value>| ForegroundContext {
         app: first_nonempty_json_str(item, &["name", "app", "appName", "id", "bundleId"]),
+        app_id: first_nonempty_json_str(item, &["bundleId", "appId", "id"]),
         window_title: first_nonempty_json_str(
             item,
             &["windowTitle", "window_title", "activeWindow", "window", "title"],
@@ -9972,6 +10082,7 @@ fn parse_foreground_from_app_state(text: &str) -> ForegroundContext {
     if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
         return ForegroundContext {
             app: first_nonempty_json_str(&obj, &["app", "appName", "activeApp", "name"]),
+            app_id: first_nonempty_json_str(&obj, &["bundleId", "appId"]),
             window_title: first_nonempty_json_str(
                 &obj,
                 &["windowTitle", "window_title", "window", "title"],
@@ -9986,7 +10097,24 @@ fn parse_foreground_from_app_state(text: &str) -> ForegroundContext {
             if ctx.app.is_none() && lower.starts_with(prefix) {
                 let val = line[prefix.len()..].trim();
                 if !val.is_empty() {
-                    ctx.app = Some(val.to_string());
+                    let (name, id) = split_app_display_and_id(val);
+                    ctx.app = Some(name);
+                    if id.is_some() {
+                        ctx.app_id = id;
+                    }
+                }
+            }
+        }
+        for prefix in ["app=", "active app=", "active_app=", "application="] {
+            if ctx.app_id.is_none() && lower.starts_with(prefix) {
+                let raw_val = line[prefix.len()..].trim();
+                let clean = raw_val
+                    .split(" (pid ")
+                    .next()
+                    .unwrap_or(raw_val)
+                    .trim();
+                if !clean.is_empty() {
+                    ctx.app_id = Some(clean.to_string());
                 }
             }
         }
@@ -9994,7 +10122,37 @@ fn parse_foreground_from_app_state(text: &str) -> ForegroundContext {
             if ctx.window_title.is_none() && lower.starts_with(prefix) {
                 let val = line[prefix.len()..].trim();
                 if !val.is_empty() {
-                    ctx.window_title = Some(val.to_string());
+                    let lower_val = val.to_ascii_lowercase();
+                    let mut extracted_title: Option<String> = None;
+                    for marker in ["\", app:", "\", active app:", "\", application:"] {
+                        if let Some(idx) = lower_val.rfind(marker) {
+                            let title_slice = val[..idx].trim().trim_start_matches('"').trim();
+                            let app_slice = val[idx + marker.len()..].trim().trim_end_matches('.').trim();
+                            if !title_slice.is_empty() {
+                                extracted_title = Some(title_slice.to_string());
+                            }
+                            if ctx.app.is_none() && !app_slice.is_empty() {
+                                ctx.app = Some(app_slice.to_string());
+                            }
+                            break;
+                        }
+                    }
+                    if extracted_title.is_none() {
+                        for marker in [", app:", ", active app:", ", application:"] {
+                            if let Some(idx) = lower_val.rfind(marker) {
+                                let title_slice = unquote_window_title(&val[..idx]);
+                                let app_slice = val[idx + marker.len()..].trim().trim_end_matches('.').trim();
+                                if !title_slice.is_empty() {
+                                    extracted_title = Some(title_slice);
+                                }
+                                if ctx.app.is_none() && !app_slice.is_empty() {
+                                    ctx.app = Some(app_slice.to_string());
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    ctx.window_title = Some(extracted_title.unwrap_or_else(|| unquote_window_title(val)));
                 }
             }
         }
@@ -10010,6 +10168,9 @@ fn parse_foreground_from_app_state(text: &str) -> ForegroundContext {
                 }
             }
         }
+    }
+    if ctx.app.is_none() && ctx.app_id.is_some() {
+        ctx.app = ctx.app_id.clone();
     }
     ctx
 }
@@ -10088,13 +10249,15 @@ async fn probe_foreground_context(
             };
             if state_res.get("isError").and_then(|v| v.as_bool()) != Some(true) {
                 let state_ctx = parse_foreground_from_app_state(&extract_mcp_text(&state_res));
-                if let Some(state_app) = state_ctx.app.as_deref() {
-                    if !state_app.eq_ignore_ascii_case(active_app) {
-                        return Err((
-                            format!("foreground_probe_conflict:list={active_app},state={state_app}"),
-                            false,
-                        ));
-                    }
+                if foreground_identities_conflict(&ctx, &state_ctx) {
+                    let state_app = state_ctx.app.as_deref().or(state_ctx.app_id.as_deref()).unwrap_or("unknown");
+                    return Err((
+                        format!("foreground_probe_conflict:list={active_app},state={state_app}"),
+                        false,
+                    ));
+                }
+                if ctx.app_id.is_none() && state_ctx.app_id.is_some() {
+                    ctx.app_id = state_ctx.app_id;
                 }
                 if ctx.window_title.is_none() {
                     ctx.window_title = state_ctx.window_title;
@@ -10142,7 +10305,7 @@ fn check_foreground_guard(
         }
     }
     if let Some(exp_app) = expected_app {
-        if !cur_app.eq_ignore_ascii_case(exp_app.trim()) {
+        if !foreground_matches_app_name(current, exp_app) {
             return Some(format!(
                 "unexpected_app:expected={},actual={cur_app}",
                 exp_app.trim(),
@@ -10150,7 +10313,7 @@ fn check_foreground_guard(
         }
     }
     if let Some(t_app) = target_app {
-        if !cur_app.eq_ignore_ascii_case(t_app.trim()) {
+        if !foreground_matches_app_name(current, t_app) {
             return Some(format!(
                 "unexpected_app:target={},actual={cur_app}",
                 t_app.trim(),
@@ -10433,10 +10596,15 @@ async fn run_ocu_action_batch(
         && !timed_out
         && remaining_until(deadline) > Duration::from_millis(100)
     {
-        if !stopped_early && remaining_until(deadline) > Duration::from_millis(150) {
+        if (!stopped_early || latest_ctx.app.is_none())
+            && remaining_until(deadline) > Duration::from_millis(150)
+        {
             match probe_foreground_context(client, false, deadline, cancel_rx).await {
                 Ok(post_ctx) if post_ctx.app.is_some() => {
                     latest_ctx.app = post_ctx.app;
+                    if post_ctx.app_id.is_some() {
+                        latest_ctx.app_id = post_ctx.app_id;
+                    }
                     if post_ctx.window_title.is_some() {
                         latest_ctx.window_title = post_ctx.window_title;
                     }
@@ -16350,5 +16518,29 @@ done
         let _ = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
         mgr.cancel_all().await;
         srv.abort();
+    }
+
+    #[test]
+    fn parse_foreground_handles_macos_frontmost_and_window_app_lines() {
+        let list_ctx = parse_foreground_from_list_apps(
+            "Google Chrome \u{2014} com.google.Chrome [frontmost, running, last-used=2026-12-15, uses=10]\nTerminal \u{2014} com.apple.Terminal [running]",
+        );
+        assert_eq!(list_ctx.app.as_deref(), Some("Google Chrome"));
+        assert_eq!(list_ctx.app_id.as_deref(), Some("com.google.Chrome"));
+
+        let state_ctx = parse_foreground_from_app_state(
+            "App=com.google.Chrome (pid 48079)\nWindow: \"Search - Google Chrome\", App: Google Chrome.\n0 standard window",
+        );
+        assert_eq!(state_ctx.app.as_deref(), Some("Google Chrome"));
+        assert_eq!(state_ctx.app_id.as_deref(), Some("com.google.Chrome"));
+        assert_eq!(state_ctx.window_title.as_deref(), Some("Search - Google Chrome"));
+        assert!(!foreground_identities_conflict(&list_ctx, &state_ctx));
+        assert!(foreground_matches_app_name(&list_ctx, "com.google.Chrome"));
+        assert!(foreground_matches_app_name(&list_ctx, "Google Chrome"));
+
+        let inactive_only = parse_foreground_from_list_apps(
+            "Finder \u{2014} com.apple.finder [running, inactive]",
+        );
+        assert!(inactive_only.app.is_none());
     }
 }

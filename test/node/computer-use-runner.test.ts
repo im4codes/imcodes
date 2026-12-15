@@ -1997,4 +1997,31 @@ done
       server.close();
     }
   });
+
+  it('parses macOS/desktop list_apps [frontmost, ...] and get_app_state Window/App= formats cleanly', async () => {
+    const {
+      parseForegroundContextFromListAppsForTest,
+      parseForegroundContextFromAppStateForTest,
+    } = await import('../../src/node/computer-use-runner.js');
+
+    expect(parseForegroundContextFromListAppsForTest(
+      'Google Chrome \u2014 com.google.Chrome [frontmost, running, last-used=2026-12-15, uses=10]\nTerminal \u2014 com.apple.Terminal [running, last-used=2026-12-15, uses=4]',
+    )).toEqual({
+      app: 'Google Chrome',
+      appId: 'com.google.Chrome',
+    });
+
+    expect(parseForegroundContextFromAppStateForTest(
+      'App=com.google.Chrome (pid 48079)\nWindow: "\u5317\u4eac_\u767e\u5ea6\u641c\u7d22 - Google Chrome", App: Google Chrome.\n0 standard window \u5317\u4eac',
+    )).toEqual({
+      app: 'Google Chrome',
+      appId: 'com.google.Chrome',
+      windowTitle: '\u5317\u4eac_\u767e\u5ea6\u641c\u7d22 - Google Chrome',
+    });
+
+    // Does not misclassify running/inactive without frontmost/active/focused
+    expect(parseForegroundContextFromListAppsForTest(
+      'Finder \u2014 com.apple.finder [running, inactive]',
+    )).toEqual({});
+  });
 });

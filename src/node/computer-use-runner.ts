@@ -3400,7 +3400,77 @@ function extractMcpTextItems(parsed: unknown): string {
     .join('\n');
 }
 
-function parseForegroundContextFromListApps(text: string): { app?: string; windowTitle?: string } {
+type ForegroundContext = { app?: string; appId?: string; windowTitle?: string };
+
+function stripTrailingAppStatusTags(line: string): { text: string; isActiveFlag: boolean } {
+  let s = line.trim();
+  let isActiveFlag = false;
+  while (true) {
+    const trimmed = s.trimEnd();
+    const openCh = trimmed.endsWith(']') ? '[' : trimmed.endsWith(')') ? '(' : null;
+    if (!openCh) break;
+    const openIdx = trimmed.lastIndexOf(openCh);
+    if (openIdx < 0) break;
+    const inner = trimmed.slice(openIdx + 1, -1).trim();
+    const lowerInner = inner.toLowerCase();
+    const hasActiveToken = lowerInner
+      .split(/[,;\s]+/u)
+      .some((tok) => tok === 'frontmost' || tok === 'active' || tok === 'focused');
+    const looksLikeStatusTag = hasActiveToken
+      || lowerInner
+        .split(/[,;]+/u)
+        .some((part) => {
+          const p = part.trim();
+          return p === 'running'
+            || p === 'inactive'
+            || p === 'hidden'
+            || p === 'background'
+            || p.startsWith('last-used=')
+            || p.startsWith('uses=');
+        });
+    if (!looksLikeStatusTag) break;
+    if (hasActiveToken) isActiveFlag = true;
+    s = trimmed.slice(0, openIdx).trimEnd();
+  }
+  return { text: s.trim(), isActiveFlag };
+}
+
+function splitAppDisplayAndId(raw: string): { app: string; appId?: string } {
+  const trimmed = raw.trim();
+  const sep = ' \u2014 ';
+  const idx = trimmed.indexOf(sep);
+  if (idx >= 0) {
+    const left = trimmed.slice(0, idx).trim();
+    const right = trimmed.slice(idx + sep.length).trim();
+    if (left) {
+      return { app: left, ...(right ? { appId: right } : {}) };
+    }
+  }
+  return { app: trimmed };
+}
+
+function unquoteWindowTitle(raw: string): string {
+  const s = raw.trim();
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    return s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+function foregroundMatchesAppName(ctx: ForegroundContext, candidate: string): boolean {
+  const target = candidate.trim().toLowerCase();
+  if (!target) return false;
+  return ctx.app?.trim().toLowerCase() === target || ctx.appId?.trim().toLowerCase() === target;
+}
+
+function foregroundIdentitiesConflict(a: ForegroundContext, b: ForegroundContext): boolean {
+  const aVals = [a.app, a.appId].map((x) => x?.trim().toLowerCase()).filter(Boolean) as string[];
+  const bVals = [b.app, b.appId].map((x) => x?.trim().toLowerCase()).filter(Boolean) as string[];
+  if (aVals.length === 0 || bVals.length === 0) return false;
+  return !aVals.some((av) => bVals.includes(av));
+}
+
+function parseForegroundContextFromListApps(text: string): ForegroundContext {
   const trimmed = text.trim();
   if (!trimmed) return {};
   try {
@@ -3410,6 +3480,7 @@ function parseForegroundContextFromListApps(text: string): { app?: string; windo
       if (active) {
         return {
           ...(typeof (active.name ?? active.app ?? active.id) === 'string' ? { app: String(active.name ?? active.app ?? active.id).trim() } : {}),
+          ...(typeof (active.bundleId ?? active.appId ?? active.id) === 'string' ? { appId: String(active.bundleId ?? active.appId ?? active.id).trim() } : {}),
           ...(typeof (active.windowTitle ?? active.title ?? active.window) === 'string' ? { windowTitle: String(active.windowTitle ?? active.title ?? active.window).trim() } : {}),
         };
       }
@@ -3418,6 +3489,7 @@ function parseForegroundContextFromListApps(text: string): { app?: string; windo
       if (typeof (rec.activeApp ?? rec.frontmostApp) === 'string') {
         return {
           app: String(rec.activeApp ?? rec.frontmostApp).trim(),
+          ...(typeof (rec.bundleId ?? rec.appId ?? rec.activeAppId) === 'string' ? { appId: String(rec.bundleId ?? rec.appId ?? rec.activeAppId).trim() } : {}),
           ...(typeof (rec.windowTitle ?? rec.activeWindow ?? rec.title) === 'string' ? { windowTitle: String(rec.windowTitle ?? rec.activeWindow ?? rec.title).trim() } : {}),
         };
       }
@@ -3428,27 +3500,51 @@ function parseForegroundContextFromListApps(text: string): { app?: string; windo
   } catch {
     // plain text fallback below
   }
-  const out: { app?: string; windowTitle?: string } = {};
+  const out: ForegroundContext = {};
   for (const line of trimmed.split(/\r?\n/u).map((l) => l.trim()).filter(Boolean)) {
     const lower = line.toLowerCase();
     for (const prefix of ['active app:', 'active_app:', 'frontmost:', 'active:']) {
       if (lower.startsWith(prefix)) {
-        const val = line.slice(prefix.length).trim();
-        if (val) out.app = val;
+        const rest = line.slice(prefix.length).trim();
+        if (rest) {
+          const stripped = stripTrailingAppStatusTags(rest);
+          const parsed = splitAppDisplayAndId(stripped.text);
+          if (parsed.app) {
+            out.app = parsed.app;
+            if (parsed.appId) out.appId = parsed.appId;
+          }
+        }
       }
     }
     for (const prefix of ['window title:', 'window_title:', 'window:']) {
       if (lower.startsWith(prefix)) {
         const val = line.slice(prefix.length).trim();
-        if (val) out.windowTitle = val;
+        if (val) out.windowTitle = unquoteWindowTitle(val);
       }
     }
-    if (!out.app && line.startsWith('* ')) out.app = line.slice(2).trim();
+    if (!out.app && line.startsWith('* ')) {
+      const stripped = stripTrailingAppStatusTags(line.slice(2));
+      const parsed = splitAppDisplayAndId(stripped.text);
+      if (parsed.app) {
+        out.app = parsed.app;
+        if (parsed.appId) out.appId = parsed.appId;
+      }
+    }
+    if (!out.app) {
+      const stripped = stripTrailingAppStatusTags(line);
+      if (stripped.isActiveFlag && stripped.text) {
+        const parsed = splitAppDisplayAndId(stripped.text);
+        if (parsed.app) {
+          out.app = parsed.app;
+          if (parsed.appId) out.appId = parsed.appId;
+        }
+      }
+    }
   }
   return out;
 }
 
-function parseForegroundContextFromAppState(text: string): { app?: string; windowTitle?: string } {
+function parseForegroundContextFromAppState(text: string): ForegroundContext {
   const trimmed = text.trim();
   if (!trimmed) return {};
   try {
@@ -3457,22 +3553,67 @@ function parseForegroundContextFromAppState(text: string): { app?: string; windo
       const rec = json as Record<string, unknown>;
       return {
         ...(typeof (rec.app ?? rec.appName ?? rec.activeApp ?? rec.name) === 'string' ? { app: String(rec.app ?? rec.appName ?? rec.activeApp ?? rec.name).trim() } : {}),
+        ...(typeof (rec.bundleId ?? rec.appId) === 'string' ? { appId: String(rec.bundleId ?? rec.appId).trim() } : {}),
         ...(typeof (rec.windowTitle ?? rec.window_title ?? rec.window ?? rec.title) === 'string' ? { windowTitle: String(rec.windowTitle ?? rec.window_title ?? rec.window ?? rec.title).trim() } : {}),
       };
     }
   } catch {
     // plain text fallback below
   }
-  const out: { app?: string; windowTitle?: string } = {};
+  const out: ForegroundContext = {};
   for (const line of trimmed.split(/\r?\n/u).map((l) => l.trim()).filter(Boolean)) {
     const lower = line.toLowerCase();
     for (const prefix of ['active app:', 'app:', 'application:']) {
-      if (!out.app && lower.startsWith(prefix)) out.app = line.slice(prefix.length).trim() || undefined;
+      if (!out.app && lower.startsWith(prefix)) {
+        const val = line.slice(prefix.length).trim();
+        if (val) {
+          const parsed = splitAppDisplayAndId(val);
+          if (parsed.app) out.app = parsed.app;
+          if (parsed.appId) out.appId = parsed.appId;
+        }
+      }
+    }
+    for (const prefix of ['app=', 'active app=', 'active_app=', 'application=']) {
+      if (!out.appId && lower.startsWith(prefix)) {
+        const rawVal = line.slice(prefix.length).trim();
+        const clean = rawVal.split(' (pid ')[0]?.trim();
+        if (clean) out.appId = clean;
+      }
     }
     for (const prefix of ['window title:', 'window_title:', 'window:']) {
-      if (!out.windowTitle && lower.startsWith(prefix)) out.windowTitle = line.slice(prefix.length).trim() || undefined;
+      if (!out.windowTitle && lower.startsWith(prefix)) {
+        const val = line.slice(prefix.length).trim();
+        if (val) {
+          const lowerVal = val.toLowerCase();
+          let extractedTitle: string | undefined;
+          for (const marker of ['", app:', '", active app:', '", application:']) {
+            const idx = lowerVal.lastIndexOf(marker);
+            if (idx >= 0) {
+              const titleSlice = val.slice(0, idx).replace(/^"/, '').trim();
+              const appSlice = val.slice(idx + marker.length).trim().replace(/\.$/, '').trim();
+              if (titleSlice) extractedTitle = titleSlice;
+              if (!out.app && appSlice) out.app = appSlice;
+              break;
+            }
+          }
+          if (!extractedTitle) {
+            for (const marker of [', app:', ', active app:', ', application:']) {
+              const idx = lowerVal.lastIndexOf(marker);
+              if (idx >= 0) {
+                const titleSlice = unquoteWindowTitle(val.slice(0, idx));
+                const appSlice = val.slice(idx + marker.length).trim().replace(/\.$/, '').trim();
+                if (titleSlice) extractedTitle = titleSlice;
+                if (!out.app && appSlice) out.app = appSlice;
+                break;
+              }
+            }
+          }
+          out.windowTitle = extractedTitle ?? unquoteWindowTitle(val);
+        }
+      }
     }
   }
+  if (!out.app && out.appId) out.app = out.appId;
   return out;
 }
 
@@ -3602,8 +3743,8 @@ async function runActionBatchTool(
   const needGuard = stopOnWindowChange || Boolean(expectedApp) || Boolean(expectedWindowTitle);
   const needWindowTitle = stopOnWindowChange || Boolean(expectedWindowTitle);
 
-  let baseline: { app?: string; windowTitle?: string } | null = null;
-  let latestCtx: { app?: string; windowTitle?: string } = {};
+  let baseline: ForegroundContext | null = null;
+  let latestCtx: ForegroundContext = {};
   let completedSteps = 0;
   let stoppedEarly = false;
   let stopReason: string | null = null;
@@ -3611,7 +3752,7 @@ async function runActionBatchTool(
   let timedOut = false;
   let transportBroken = false;
 
-  const probeForeground = async (): Promise<{ app?: string; windowTitle?: string }> => {
+  const probeForeground = async (): Promise<ForegroundContext> => {
     const rem = deadlineMs - Date.now();
     if (rem <= 0) throw new Error('deadline_exceeded');
     const listRaw = await callOpenComputerUseMcpTool('list_apps', {}, rem, owner, { deadlineMs });
@@ -3633,16 +3774,17 @@ async function runActionBatchTool(
       );
       if (stateRaw && typeof stateRaw === 'object' && !Array.isArray(stateRaw) && !(stateRaw as { isError?: unknown }).isError) {
         const stateCtx = parseForegroundContextFromAppState(extractMcpTextItems(stateRaw));
-        if (stateCtx.app && stateCtx.app.toLowerCase() !== ctx.app.toLowerCase()) {
-          throw new Error(`foreground_probe_conflict:list=${ctx.app},state=${stateCtx.app}`);
+        if (foregroundIdentitiesConflict(ctx, stateCtx)) {
+          throw new Error(`foreground_probe_conflict:list=${ctx.app},state=${stateCtx.app ?? stateCtx.appId ?? 'unknown'}`);
         }
+        if (!ctx.appId && stateCtx.appId) ctx.appId = stateCtx.appId;
         if (!ctx.windowTitle && stateCtx.windowTitle) ctx.windowTitle = stateCtx.windowTitle;
       }
     }
     return ctx;
   };
 
-  const checkGuard = (current: { app?: string; windowTitle?: string }, stepTargetApp?: string): string | null => {
+  const checkGuard = (current: ForegroundContext, stepTargetApp?: string): string | null => {
     const curApp = current.app?.trim();
     if (!curApp) return 'foreground_identity_unavailable:missing_app';
     if (stopOnWindowChange) {
@@ -3657,10 +3799,10 @@ async function runActionBatchTool(
         }
       }
     }
-    if (expectedApp && curApp.toLowerCase() !== expectedApp.toLowerCase()) {
+    if (expectedApp && !foregroundMatchesAppName(current, expectedApp)) {
       return `unexpected_app:expected=${expectedApp},actual=${curApp}`;
     }
-    if (stepTargetApp && curApp.toLowerCase() !== stepTargetApp.toLowerCase()) {
+    if (stepTargetApp && !foregroundMatchesAppName(current, stepTargetApp)) {
       return `unexpected_app:target=${stepTargetApp},actual=${curApp}`;
     }
     if (expectedWindowTitle && !current.windowTitle?.toLowerCase().includes(expectedWindowTitle.toLowerCase())) {
@@ -3789,12 +3931,13 @@ async function runActionBatchTool(
   const remAfter = deadlineMs - Date.now();
   if (returnStateAfter !== 'none' && !transportBroken && !timedOut && remAfter > 100) {
     try {
-      if (!stoppedEarly && deadlineMs - Date.now() > 150) {
+      if ((!stoppedEarly || !latestCtx.app) && deadlineMs - Date.now() > 150) {
         try {
           const listRaw = await callOpenComputerUseMcpTool('list_apps', {}, deadlineMs - Date.now(), owner, { deadlineMs });
           if (listRaw && typeof listRaw === 'object' && !Array.isArray(listRaw) && !(listRaw as { isError?: unknown }).isError) {
             const postCtx = parseForegroundContextFromListApps(extractMcpTextItems(listRaw));
             if (postCtx.app) latestCtx.app = postCtx.app;
+            if (postCtx.appId) latestCtx.appId = postCtx.appId;
             if (postCtx.windowTitle) latestCtx.windowTitle = postCtx.windowTitle;
           }
         } catch {
@@ -4112,3 +4255,8 @@ export async function runComputerUseTool(request: ComputerUseRequest): Promise<C
     };
   }
 }
+
+export {
+  parseForegroundContextFromListApps as parseForegroundContextFromListAppsForTest,
+  parseForegroundContextFromAppState as parseForegroundContextFromAppStateForTest,
+};
