@@ -1,7 +1,8 @@
 import { EventEmitter } from 'node:events';
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type * as https from 'node:https';
 import * as zlib from 'node:zlib';
 import { deflateRawSync, gzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -645,5 +646,391 @@ describe('createAgentSkillsRunner & createAgentSkillsCliRunner fallback/mirror i
     expect(spawnExplicit).toHaveBeenCalledTimes(1);
     expect(explicitEnvs[0]?.NPM_CONFIG_REGISTRY).toBe('https://custom.registry.example/npm/');
     expect(explicitEnvs[0]?.npm_config_registry).toBeUndefined();
+  });
+
+  it('P0-1: restores unique old skill & lockfile across second-rename EIO, lock-write failure, batch REMOVE abort, multi-group UPDATE failure, and keeps backup if rollback fails', async () => {
+    const homeDir = await makeTempHome();
+    const alphaDir = join(homeDir, '.agents', 'skills', 'alpha');
+    const betaDir = join(homeDir, '.agents', 'skills', 'beta');
+    await mkdir(alphaDir, { recursive: true });
+    await mkdir(betaDir, { recursive: true });
+    await writeFile(join(alphaDir, 'SKILL.md'), '---\nname: alpha\ndescription: alpha v1\n---\n# alpha v1\n');
+    await writeFile(join(betaDir, 'SKILL.md'), '---\nname: beta\ndescription: beta v1\n---\n# beta v1\n');
+    const lockPath = join(homeDir, '.agents', '.skill-lock.json');
+    const initialLockJson = JSON.stringify({
+      version: 3,
+      skills: {
+        alpha: { source: 'team/a', sourceUrl: 'https://github.com/team/a.git', skillPath: 'skills/alpha/SKILL.md' },
+        beta: { source: 'team/b', sourceUrl: 'https://github.com/team/b.git', skillPath: 'skills/beta/SKILL.md' },
+      },
+    }, null, 2);
+    await writeFile(lockPath, initialLockJson);
+
+    const alphaV2 = buildTarGz([{ name: 'a-main/skills/alpha/SKILL.md', content: '---\nname: alpha\n---\n# alpha v2\n' }]);
+    const betaV2 = buildTarGz([{ name: 'b-main/skills/beta/SKILL.md', content: '---\nname: beta\n---\n# beta v2\n' }]);
+    const fetchBoth = vi.fn(async (input: URL | RequestInfo) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('team/a')) return binaryResponse(alphaV2);
+      if (url.includes('team/b')) return binaryResponse(betaV2);
+      return new Response('', { status: 404 });
+    });
+
+    // 1. Fail on second rename (staged/alpha -> skills/alpha) AFTER backup/alpha moved
+    const failSecondRename = await runAgentSkillsNative(
+      { action: AGENT_SKILLS_ACTION.UPDATE, names: ['alpha'] },
+      {
+        homeDir,
+        fetchImpl: fetchBoth as unknown as typeof fetch,
+        env: {},
+        fsOps: {
+          rename: async (from, to) => {
+            if (String(from).includes(`${join('staged', 'alpha')}`) && String(to) === alphaDir) {
+              throw Object.assign(new Error('EIO on second rename'), { code: 'EIO' });
+            }
+            return await rename(from, to);
+          },
+        },
+      },
+    );
+    expect(failSecondRename.ok).toBe(false);
+    expect(await readFile(join(alphaDir, 'SKILL.md'), 'utf8')).toContain('# alpha v1');
+    expect(await readFile(lockPath, 'utf8')).toBe(initialLockJson);
+    expect((await readdir(join(homeDir, '.agents'))).filter((n) => n.startsWith('.tmp-'))).toEqual([]);
+
+    // 2. Fail on lockfile write after BOTH alpha & beta swapped -> restores BOTH alpha & beta to v1!
+    const failLockWrite = await runAgentSkillsNative(
+      { action: AGENT_SKILLS_ACTION.UPDATE },
+      {
+        homeDir,
+        fetchImpl: fetchBoth as unknown as typeof fetch,
+        env: {},
+        fsOps: {
+          writeFile: async (p, data, enc) => {
+            if (String(p).includes('.skill-lock.json.tmp-')) {
+              throw Object.assign(new Error('ENOSPC writing lockfile'), { code: 'ENOSPC' });
+            }
+            return await writeFile(p, data, enc);
+          },
+        },
+      },
+    );
+    expect(failLockWrite.ok).toBe(false);
+    expect(await readFile(join(alphaDir, 'SKILL.md'), 'utf8')).toContain('# alpha v1');
+    expect(await readFile(join(betaDir, 'SKILL.md'), 'utf8')).toContain('# beta v1');
+    expect(await readFile(lockPath, 'utf8')).toBe(initialLockJson);
+
+    // 3. Multi-group UPDATE fails on group 2 download -> group 1 MUST NOT partially commit
+    const failGroup2 = await runAgentSkillsNative(
+      { action: AGENT_SKILLS_ACTION.UPDATE },
+      {
+        homeDir,
+        fetchImpl: (async (input: URL | RequestInfo) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          if (url.includes('team/a')) return binaryResponse(alphaV2);
+          return new Response('server error', { status: 500 });
+        }) as unknown as typeof fetch,
+        env: {},
+      },
+    );
+    expect(failGroup2.ok).toBe(false);
+    expect(await readFile(join(alphaDir, 'SKILL.md'), 'utf8')).toContain('# alpha v1');
+    expect(await readFile(join(betaDir, 'SKILL.md'), 'utf8')).toContain('# beta v1');
+
+    // 4. REMOVE batch failure on lock write restores removed alpha cleanly
+    const failRemoveLock = await runAgentSkillsNative(
+      { action: AGENT_SKILLS_ACTION.REMOVE, names: ['alpha'] },
+      {
+        homeDir,
+        fsOps: {
+          writeFile: async () => { throw Object.assign(new Error('lock write error'), { code: 'EIO' }); },
+        },
+      },
+    );
+    expect(failRemoveLock.ok).toBe(false);
+    expect(await readFile(join(alphaDir, 'SKILL.md'), 'utf8')).toContain('# alpha v1');
+    expect(await readFile(lockPath, 'utf8')).toBe(initialLockJson);
+
+    // 5. If second rename fails AND rollback rename ALSO fails, preserve unique backup & report it
+    const failBothRenames = await runAgentSkillsNative(
+      { action: AGENT_SKILLS_ACTION.UPDATE, names: ['alpha'] },
+      {
+        homeDir,
+        fetchImpl: fetchBoth as unknown as typeof fetch,
+        env: {},
+        fsOps: {
+          rename: async (from, to) => {
+            if (String(from).includes(`${join('staged', 'alpha')}`) && String(to) === alphaDir) {
+              throw Object.assign(new Error('publish EIO'), { code: 'EIO' });
+            }
+            if (String(from).includes(`${join('backup', 'alpha')}`) && String(to) === alphaDir) {
+              throw Object.assign(new Error('restore EIO'), { code: 'EIO' });
+            }
+            return await rename(from, to);
+          },
+        },
+      },
+    );
+    expect(failBothRenames.ok).toBe(false);
+    expect(failBothRenames.output).toContain('backup preserved at');
+    const tmpEntries = (await readdir(join(homeDir, '.agents'))).filter((n) => n.startsWith('.tmp-install-'));
+    expect(tmpEntries).toHaveLength(1);
+    expect(await readFile(join(homeDir, '.agents', tmpEntries[0]!, 'backup', 'alpha', 'SKILL.md'), 'utf8')).toContain('# alpha v1');
+  });
+
+  it('P0-2: rejects UPDATE name drift (alpha -> beta with independent beta installed) and ADD duplicate/alias ambiguity', async () => {
+    const homeDir = await makeTempHome();
+    const alphaDir = join(homeDir, '.agents', 'skills', 'alpha');
+    const betaDir = join(homeDir, '.agents', 'skills', 'beta');
+    await mkdir(alphaDir, { recursive: true });
+    await mkdir(betaDir, { recursive: true });
+    await writeFile(join(alphaDir, 'SKILL.md'), '---\nname: alpha\ndescription: alpha v1\n---\n# alpha v1\n');
+    await writeFile(join(betaDir, 'SKILL.md'), '---\nname: beta\ndescription: independent beta\n---\n# independent beta\n');
+    const lockPath = join(homeDir, '.agents', '.skill-lock.json');
+    const initialLock = JSON.stringify({
+      version: 3,
+      skills: {
+        alpha: { source: 'team/repo', sourceUrl: 'https://github.com/team/repo.git', skillPath: 'skills/alpha/SKILL.md' },
+        beta: { source: 'other/beta', sourceUrl: 'https://github.com/other/beta.git', skillPath: 'SKILL.md' },
+      },
+    });
+    await writeFile(lockPath, initialLock);
+
+    // Upstream kept skills/alpha/SKILL.md path, but changed frontmatter name to beta -> MUST reject without overwriting beta or mutating alpha!
+    const driftedArchive = buildTarGz([
+      { name: 'repo-main/skills/alpha/SKILL.md', content: '---\nname: beta\ndescription: hijacked\n---\n# hijacked beta\n' },
+    ]);
+    const driftRes = await runAgentSkillsNative(
+      { action: AGENT_SKILLS_ACTION.UPDATE, names: ['alpha'] },
+      { homeDir, fetchImpl: (async () => binaryResponse(driftedArchive)) as unknown as typeof fetch, env: {} },
+    );
+    expect(driftRes.ok).toBe(false);
+    expect(driftRes.output).toContain('skill_name_drift');
+    expect(await readFile(join(alphaDir, 'SKILL.md'), 'utf8')).toContain('# alpha v1');
+    expect(await readFile(join(betaDir, 'SKILL.md'), 'utf8')).toContain('# independent beta');
+    expect(await readFile(lockPath, 'utf8')).toBe(initialLock);
+
+    // ADD with duplicate alias conflict in the same repo MUST reject
+    const dupAliasArchive = buildTarGz([
+      { name: 'repo-main/skills/dir-a/SKILL.md', content: '---\nname: dup\n---\n# one\n' },
+      { name: 'repo-main/skills/dir-b/SKILL.md', content: '---\nname: dup\n---\n# two\n' },
+    ]);
+    const dupAddRes = await runAgentSkillsNative(
+      { action: AGENT_SKILLS_ACTION.ADD, source: 'team/dup-repo', names: ['dup'] },
+      { homeDir, fetchImpl: (async () => binaryResponse(dupAliasArchive)) as unknown as typeof fetch, env: {} },
+    );
+    expect(dupAddRes.ok).toBe(false);
+    expect(dupAddRes.output).toContain('ambiguous_skill_match');
+    await expect(lstat(join(homeDir, '.agents', 'skills', 'dup'))).rejects.toThrow();
+
+    // ADD requesting dirName when frontmatter declares a different name MUST reject rather than silently installing different name
+    const mismatchedAddRes = await runAgentSkillsNative(
+      { action: AGENT_SKILLS_ACTION.ADD, source: 'team/repo', names: ['alpha'] },
+      { homeDir, fetchImpl: (async () => binaryResponse(driftedArchive)) as unknown as typeof fetch, env: {} },
+    );
+    expect(mismatchedAddRes.ok).toBe(false);
+    expect(mismatchedAddRes.output).toContain('skill_name_drift');
+    expect(await readFile(join(betaDir, 'SKILL.md'), 'utf8')).toContain('# independent beta');
+  });
+
+  it('P0-3: refuses to overwrite corrupt JSON or unreadable .skill-lock.json across ADD, UPDATE, and REMOVE', async () => {
+    const homeDir = await makeTempHome();
+    const alphaDir = join(homeDir, '.agents', 'skills', 'alpha');
+    await mkdir(alphaDir, { recursive: true });
+    await writeFile(join(alphaDir, 'SKILL.md'), '---\nname: alpha\n---\n# alpha\n');
+    const lockPath = join(homeDir, '.agents', '.skill-lock.json');
+    const corruptRaw = '{not valid json!!!';
+    await writeFile(lockPath, corruptRaw);
+
+    const gammaTar = buildTarGz([{ name: 'repo-main/skills/gamma/SKILL.md', content: '---\nname: gamma\n---\n# gamma\n' }]);
+    const fetchGamma = (async () => binaryResponse(gammaTar)) as unknown as typeof fetch;
+
+    for (const req of [
+      { action: AGENT_SKILLS_ACTION.ADD, source: 'team/gamma' },
+      { action: AGENT_SKILLS_ACTION.UPDATE },
+      { action: AGENT_SKILLS_ACTION.REMOVE, names: ['alpha'] },
+    ] as const) {
+      const res = await runAgentSkillsNative(req, { homeDir, fetchImpl: fetchGamma, env: {} });
+      expect(res.ok, req.action).toBe(false);
+      expect(await readFile(lockPath, 'utf8')).toBe(corruptRaw);
+      expect(await readFile(join(alphaDir, 'SKILL.md'), 'utf8')).toContain('# alpha');
+      await expect(lstat(join(homeDir, '.agents', 'skills', 'gamma'))).rejects.toThrow();
+    }
+
+    // Unreadable lockfile (EACCES) also fails closed without touching skills or lockfile
+    const unreadableErr = Object.assign(new Error('EACCES'), { code: 'EACCES' });
+    const readFailAdd = await runAgentSkillsNative(
+      { action: AGENT_SKILLS_ACTION.ADD, source: 'team/gamma' },
+      { homeDir, fetchImpl: fetchGamma, env: {}, fsOps: { readFile: async () => { throw unreadableErr; } } },
+    );
+    expect(readFailAdd.ok).toBe(false);
+    expect(readFailAdd.output).toContain('lockfile_read_failed');
+    expect(await readFile(lockPath, 'utf8')).toBe(corruptRaw);
+  });
+
+  it('P0-4: pins validated DNS IP on actual https.request connect + redirects and blocks DNS-rebinding CLI fallback URLs', async () => {
+    const homeDir = await makeTempHome();
+    const archive = buildTarGz([{ name: 'root/skills/pinned/SKILL.md', content: '---\nname: pinned\n---\n# pinned\n' }]);
+
+    const observedConnects: Array<{ hostname?: string; servername?: string; pinnedIps: Array<{ address: string; family: number }> }> = [];
+    const fakeHttpsRequest = ((reqOpts: https.RequestOptions, onRes: (res: EventEmitter & { statusCode?: number; headers: Record<string, string>; destroy: () => void }) => void) => {
+      const pinnedIps: Array<{ address: string; family: number }> = [];
+      reqOpts.lookup?.(reqOpts.hostname ?? '', { all: true } as never, (_err, addrs) => {
+        if (Array.isArray(addrs)) pinnedIps.push(...(addrs as Array<{ address: string; family: number }>));
+      });
+      observedConnects.push({
+        hostname: typeof reqOpts.hostname === 'string' ? reqOpts.hostname : undefined,
+        servername: typeof (reqOpts as { servername?: unknown }).servername === 'string'
+          ? (reqOpts as { servername?: string }).servername
+          : undefined,
+        pinnedIps,
+      });
+
+      const req = new EventEmitter() as EventEmitter & { end: () => void; destroy: (err?: Error) => void };
+      req.destroy = () => {};
+      req.end = () => {
+        queueMicrotask(() => {
+          const res = new EventEmitter() as EventEmitter & { statusCode?: number; headers: Record<string, string>; destroy: () => void };
+          res.destroy = () => {};
+          if (reqOpts.hostname === 'hop1.example.test') {
+            res.statusCode = 302;
+            res.headers = { location: 'https://hop2.example.test/skill.tar.gz' };
+            onRes(res);
+            res.emit('end');
+          } else {
+            res.statusCode = 200;
+            res.headers = { 'content-type': 'application/gzip' };
+            onRes(res);
+            res.emit('data', archive);
+            res.emit('end');
+          }
+        });
+      };
+      return req as never;
+    }) as unknown as typeof https.request;
+
+    const lookupHost = vi.fn(async (hostname: string) => {
+      if (hostname === 'hop1.example.test') return [{ address: '93.184.216.34', family: 4 }];
+      if (hostname === 'hop2.example.test') return [{ address: '93.184.216.35', family: 4 }];
+      return [{ address: '127.0.0.1', family: 4 }];
+    });
+
+    const pinnedRes = await runAgentSkillsNative(
+      { action: AGENT_SKILLS_ACTION.ADD, source: 'https://hop1.example.test/start.tar.gz' },
+      { homeDir, httpsRequestImpl: fakeHttpsRequest, lookupHost, env: {} },
+    );
+    expect(pinnedRes.ok).toBe(true);
+    expect(observedConnects).toEqual([
+      { hostname: 'hop1.example.test', servername: 'hop1.example.test', pinnedIps: [{ address: '93.184.216.34', family: 4 }] },
+      { hostname: 'hop2.example.test', servername: 'hop2.example.test', pinnedIps: [{ address: '93.184.216.35', family: 4 }] },
+    ]);
+    expect(lookupHost).toHaveBeenCalledTimes(2);
+
+    // Unsupported CLI fallback URL resolving to loopback IP MUST be rejected before runCli is ever called
+    const runCli = vi.fn(async () => ({ ok: true, output: 'should not run' }));
+    const runner = createAgentSkillsRunner({ homeDir, lookupHost, runCli, preferNative: true, env: {} });
+    const blockedFallback = await runner({ action: AGENT_SKILLS_ACTION.ADD, source: 'https://rebind-gitlab.example.test/org/repo' });
+    expect(blockedFallback.ok).toBe(false);
+    expect(blockedFallback.error).toBe(AGENT_SKILLS_ERROR.INVALID_REQUEST);
+    expect(runCli).not.toHaveBeenCalled();
+  });
+
+  it('P0-5: shares one 300s overall deadline across native, CLI fallback, and Tencent retry without double-budgeting', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_000_000);
+      const nowFn = () => Date.now();
+
+      const spawnCalls: Array<{ env?: NodeJS.ProcessEnv; killed: boolean }> = [];
+      let succeedSecondAttempt = true;
+
+      const spawnTimeoutThenMirror = vi.fn((_cmd: string, _args: readonly string[], opts: { env?: NodeJS.ProcessEnv }) => {
+        const record = { env: opts.env, killed: false };
+        spawnCalls.push(record);
+        const child = new EventEmitter() as EventEmitter & { stdout: EventEmitter; stderr: EventEmitter; kill: () => void };
+        child.stdout = new EventEmitter();
+        child.stderr = new EventEmitter();
+        child.kill = () => { record.killed = true; };
+        if (spawnCalls.length === 2 && succeedSecondAttempt) {
+          setTimeout(() => {
+            child.stdout.emit('data', Buffer.from('mirror ok within budget'));
+            child.emit('close', 0);
+          }, 10_000);
+        }
+        return child as never;
+      });
+
+      const cliRunner = createAgentSkillsCliRunner({
+        resolveNpmCli: () => '/mock/npm-cli.js',
+        spawnImpl: spawnTimeoutThenMirror as never,
+        env: { PATH: '/usr/bin' },
+        timeoutMs: 300_000,
+        nowMs: nowFn,
+      });
+
+      const p1 = cliRunner(['add', 'https://gitlab.com/team/skills', '--global', '--yes']);
+      // Attempt 1 hangs -> reserved 150s fires SIGKILL, then attempt 2 runs 10s -> succeeds at 160s (< 300s)!
+      await vi.advanceTimersByTimeAsync(150_000);
+      await vi.advanceTimersByTimeAsync(10_000);
+      const res1 = await p1;
+      expect(res1.ok).toBe(true);
+      expect(spawnCalls).toHaveLength(2);
+      expect(spawnCalls[0]!.killed).toBe(true);
+      expect(spawnCalls[1]!.env?.npm_config_registry).toBe(INSTALLER_MIRROR_NPM_REGISTRY);
+
+      // Total budget exhaustion stops at 300s total with TIMEOUT
+      spawnCalls.length = 0;
+      succeedSecondAttempt = false;
+      const p2 = cliRunner(['add', 'https://gitlab.com/team/skills', '--global', '--yes']);
+      await vi.advanceTimersByTimeAsync(150_000);
+      await vi.advanceTimersByTimeAsync(150_000);
+      const res2 = await p2;
+      expect(res2.ok).toBe(false);
+      expect(res2.error).toBe(AGENT_SKILLS_ERROR.TIMEOUT);
+      expect(spawnCalls).toHaveLength(2);
+      expect(spawnCalls[0]!.killed).toBe(true);
+      expect(spawnCalls[1]!.killed).toBe(true);
+
+      // Hybrid runner: if native phase already used 220s out of 300s, CLI fallback only receives remaining 80s!
+      const homeDir = await makeTempHome();
+      const hybridSpawnCalls: Array<{ killed: boolean }> = [];
+      const slowHybridCli = createAgentSkillsCliRunner({
+        resolveNpmCli: () => '/mock/npm-cli.js',
+        spawnImpl: vi.fn(() => {
+          const rec = { killed: false };
+          hybridSpawnCalls.push(rec);
+          const child = new EventEmitter() as EventEmitter & { stdout: EventEmitter; stderr: EventEmitter; kill: () => void };
+          child.stdout = new EventEmitter();
+          child.stderr = new EventEmitter();
+          child.kill = () => { rec.killed = true; };
+          return child as never;
+        }) as never,
+        env: { NPM_CONFIG_REGISTRY: 'https://explicit.example/npm/' },
+        nowMs: nowFn,
+      });
+
+      const runner = createAgentSkillsRunner({
+        homeDir,
+        runNative: async (_req, opts) => {
+          expect(opts.timeoutMs).toBe(300_000);
+          await vi.advanceTimersByTimeAsync(220_000);
+          return { ok: false, output: '', fallbackToCli: true };
+        },
+        runCli: slowHybridCli,
+        preferNative: true,
+        timeoutMs: 300_000,
+        nowMs: nowFn,
+      });
+
+      const pHybrid = runner({ action: AGENT_SKILLS_ACTION.ADD, source: 'https://gitlab.com/team/skills' });
+      // Native takes 220s, then explicit registry CLI gets remaining 80s -> expires right at 300s without retry!
+      await vi.advanceTimersByTimeAsync(300_000);
+      const resHybrid = await pHybrid;
+      expect(resHybrid.ok).toBe(false);
+      expect(resHybrid.error).toBe(AGENT_SKILLS_ERROR.TIMEOUT);
+      expect(hybridSpawnCalls).toHaveLength(1);
+      expect(hybridSpawnCalls[0]!.killed).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -31,7 +31,12 @@ import { assertSafeRegistryPayloadPathSync } from '../context/managed-skill-path
 import type { SkillLayer } from '../../shared/skill-store.js';
 import { INSTALLER_MIRROR_NPM_REGISTRY } from '../../shared/installer-contract.js';
 import { readEnvCaseInsensitive } from '../node/cli-install-helpers.js';
-import { runAgentSkillsNative, type HostLookupFn } from './agent-skills-native.js';
+import {
+  runAgentSkillsNative,
+  type HostLookupFn,
+  type HttpsRequestFn,
+  type NativeFsOps,
+} from './agent-skills-native.js';
 
 /** A SKILL.md larger than this is not read for its description. */
 const MAX_SKILL_FILE_BYTES = 256 * 1024;
@@ -462,7 +467,14 @@ export interface AgentSkillsCliRunnerOptions {
   spawnImpl?: typeof spawn;
   env?: NodeJS.ProcessEnv;
   mirrorRegistry?: string;
+  timeoutMs?: number;
+  nowMs?: () => number;
 }
+
+const budgetAwareCliRunners = new WeakMap<
+  AgentSkillsCliRunner,
+  (args: readonly string[], budgetTimeoutMs: number) => Promise<{ ok: boolean; output: string; error?: AgentSkillsError }>
+>();
 
 function stripRegistryEnvKeys(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = {};
@@ -478,7 +490,11 @@ function runNpmSkillsOnce(
   args: readonly string[],
   env: NodeJS.ProcessEnv,
   spawnFn: typeof spawn,
+  timeoutMs: number,
 ): Promise<{ ok: boolean; output: string; error?: AgentSkillsError }> {
+  if (timeoutMs <= 0) {
+    return Promise.resolve({ ok: false, output: '', error: AGENT_SKILLS_ERROR.TIMEOUT });
+  }
   return new Promise((resolveRun) => {
     const child = spawnFn(process.execPath, [npmCli, 'exec', '--yes', AGENT_SKILLS_CLI_PACKAGE, '--', ...args], {
       cwd: homedir(),
@@ -494,54 +510,78 @@ function runNpmSkillsOnce(
     };
     child.stdout?.on('data', append);
     child.stderr?.on('data', append);
+    let settled = false;
     let timedOut = false;
+    const finish = (res: { ok: boolean; output: string; error?: AgentSkillsError }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolveRun(res);
+    };
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill('SIGKILL');
-    }, AGENT_SKILLS_LIMITS.RUN_TIMEOUT_MS);
+      finish({ ok: false, output: tail(output), error: AGENT_SKILLS_ERROR.TIMEOUT });
+    }, timeoutMs);
     timer.unref?.();
     child.once('error', () => {
-      clearTimeout(timer);
-      resolveRun({ ok: false, output: tail(output), error: AGENT_SKILLS_ERROR.CLI_UNAVAILABLE });
+      finish({ ok: false, output: tail(output), error: AGENT_SKILLS_ERROR.CLI_UNAVAILABLE });
     });
     child.once('close', (code) => {
-      clearTimeout(timer);
-      if (timedOut) resolveRun({ ok: false, output: tail(output), error: AGENT_SKILLS_ERROR.TIMEOUT });
-      else if (code === 0) resolveRun({ ok: true, output: tail(output) });
-      else resolveRun({ ok: false, output: tail(output), error: AGENT_SKILLS_ERROR.CLI_FAILED });
+      if (timedOut) finish({ ok: false, output: tail(output), error: AGENT_SKILLS_ERROR.TIMEOUT });
+      else if (code === 0) finish({ ok: true, output: tail(output) });
+      else finish({ ok: false, output: tail(output), error: AGENT_SKILLS_ERROR.CLI_FAILED });
     });
   });
 }
 
 /**
  * Create an npm CLI fallback runner (`npm exec --yes skills@<pinned> -- ...`).
- * When no explicit `npm_config_registry` is configured and the first attempt fails,
- * retries once against the Tencent npm mirror without overwriting explicit user registries.
+ * When no explicit `npm_config_registry` is configured, reserves half of the
+ * caller's deadline budget for a single retry against the Tencent npm mirror so
+ * total elapsed time never exceeds the request deadline.
  */
 export function createAgentSkillsCliRunner(options: AgentSkillsCliRunnerOptions = {}): AgentSkillsCliRunner {
   const resolveNpm = options.resolveNpmCli ?? resolveNpmCliJs;
   const spawnFn = options.spawnImpl ?? spawn;
   const mirrorRegistry = options.mirrorRegistry ?? INSTALLER_MIRROR_NPM_REGISTRY;
+  const defaultTimeoutMs = options.timeoutMs ?? AGENT_SKILLS_LIMITS.RUN_TIMEOUT_MS;
+  const now = options.nowMs ?? Date.now;
 
-  return async (args) => {
+  const executeWithBudget = async (
+    args: readonly string[],
+    budgetTimeoutMs: number,
+  ): Promise<{ ok: boolean; output: string; error?: AgentSkillsError }> => {
     const npmCli = resolveNpm(undefined);
     if (!npmCli) {
       return { ok: false, output: '', error: AGENT_SKILLS_ERROR.CLI_UNAVAILABLE };
     }
+    if (budgetTimeoutMs <= 0) {
+      return { ok: false, output: '', error: AGENT_SKILLS_ERROR.TIMEOUT };
+    }
+
+    const cliDeadline = now() + budgetTimeoutMs;
     const baseEnv = options.env ?? process.env;
-    const first = await runNpmSkillsOnce(npmCli, args, baseEnv, spawnFn);
-    if (first.ok || first.error === AGENT_SKILLS_ERROR.CLI_UNAVAILABLE) {
-      return first;
-    }
     const explicitRegistry = readEnvCaseInsensitive(baseEnv, 'npm_config_registry')?.trim();
-    if (explicitRegistry) {
+    const firstBudgetMs = explicitRegistry
+      ? budgetTimeoutMs
+      : Math.max(1, Math.floor(budgetTimeoutMs / 2));
+
+    const first = await runNpmSkillsOnce(npmCli, args, baseEnv, spawnFn, firstBudgetMs);
+    if (first.ok || first.error === AGENT_SKILLS_ERROR.CLI_UNAVAILABLE || explicitRegistry) {
       return first;
     }
+
+    const remainingMs = cliDeadline - now();
+    if (remainingMs <= 0) {
+      return { ok: false, output: first.output, error: AGENT_SKILLS_ERROR.TIMEOUT };
+    }
+
     const mirrorEnv = {
       ...stripRegistryEnvKeys(baseEnv),
       npm_config_registry: mirrorRegistry,
     };
-    const retry = await runNpmSkillsOnce(npmCli, args, mirrorEnv, spawnFn);
+    const retry = await runNpmSkillsOnce(npmCli, args, mirrorEnv, spawnFn, remainingMs);
     if (retry.ok) return retry;
     const mergedOutput = tail([first.output, retry.output].filter(Boolean).join('\n'));
     return {
@@ -550,6 +590,10 @@ export function createAgentSkillsCliRunner(options: AgentSkillsCliRunnerOptions 
       error: retry.error ?? first.error ?? AGENT_SKILLS_ERROR.CLI_FAILED,
     };
   };
+
+  const runner: AgentSkillsCliRunner = (args) => executeWithBudget(args, defaultTimeoutMs);
+  budgetAwareCliRunners.set(runner, executeWithBudget);
+  return runner;
 }
 
 /**
@@ -558,6 +602,34 @@ export function createAgentSkillsCliRunner(options: AgentSkillsCliRunnerOptions 
  * one), and no dependency on what happens to be first on PATH.
  */
 export const runAgentSkillsCli: AgentSkillsCliRunner = createAgentSkillsCliRunner();
+
+async function invokeCliWithRemainingBudget(
+  cliRunner: AgentSkillsCliRunner,
+  args: readonly string[],
+  remainingMs: number,
+): Promise<{ ok: boolean; output: string; error?: AgentSkillsError }> {
+  if (remainingMs <= 0) {
+    return { ok: false, output: 'Skills operation timeout budget exhausted.', error: AGENT_SKILLS_ERROR.TIMEOUT };
+  }
+  const budgetFn = budgetAwareCliRunners.get(cliRunner);
+  if (budgetFn) {
+    return await budgetFn(args, remainingMs);
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      cliRunner(args),
+      new Promise<{ ok: boolean; output: string; error?: AgentSkillsError }>((resolveTimeout) => {
+        timer = setTimeout(() => {
+          resolveTimeout({ ok: false, output: 'Skills operation timed out.', error: AGENT_SKILLS_ERROR.TIMEOUT });
+        }, remainingMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 /**
  * One add, update or remove at a time on a machine: two installers rewriting the
@@ -569,10 +641,17 @@ export function createAgentSkillsRunner(options: {
   runNative?: typeof runAgentSkillsNative;
   env?: NodeJS.ProcessEnv;
   fetchImpl?: typeof fetch;
+  httpsRequestImpl?: HttpsRequestFn;
   lookupHost?: HostLookupFn;
+  fsOps?: NativeFsOps;
   preferNative?: boolean;
+  timeoutMs?: number;
+  nowMs?: () => number;
 } = {}) {
   let running = false;
+  const totalBudgetMs = options.timeoutMs ?? AGENT_SKILLS_LIMITS.RUN_TIMEOUT_MS;
+  const now = options.nowMs ?? Date.now;
+
   return async (request: Omit<AgentSkillsRunRequest, 'type' | 'requestId'>): Promise<{
     ok: boolean;
     error?: AgentSkillsError;
@@ -583,24 +662,36 @@ export function createAgentSkillsRunner(options: {
       return { ok: false, error: AGENT_SKILLS_ERROR.BUSY, skills: await listAgentSkills(options.homeDir) };
     }
     running = true;
+    const deadlineMs = now() + totalBudgetMs;
     try {
       const useCliDirectly = Boolean(options.runCli) && !options.runNative && !options.preferNative;
       let result: { ok: boolean; output: string; error?: AgentSkillsError };
       if (useCliDirectly) {
-        result = await options.runCli!(agentSkillsCliArguments(request));
+        result = await invokeCliWithRemainingBudget(
+          options.runCli!,
+          agentSkillsCliArguments(request),
+          deadlineMs - now(),
+        );
       } else {
         const nativeRunner = options.runNative ?? runAgentSkillsNative;
         const nativeRes = await nativeRunner(request, {
           homeDir: options.homeDir,
           env: options.env,
           fetchImpl: options.fetchImpl,
+          httpsRequestImpl: options.httpsRequestImpl,
           lookupHost: options.lookupHost,
+          fsOps: options.fsOps,
+          timeoutMs: Math.max(0, deadlineMs - now()),
         });
         if (nativeRes.fallbackToCli) {
           const cliRequest = nativeRes.fallbackNames && nativeRes.fallbackNames.length > 0 && request.action === AGENT_SKILLS_ACTION.UPDATE
             ? { action: AGENT_SKILLS_ACTION.UPDATE, names: nativeRes.fallbackNames }
             : request;
-          const cliRes = await (options.runCli ?? runAgentSkillsCli)(agentSkillsCliArguments(cliRequest));
+          const cliRes = await invokeCliWithRemainingBudget(
+            options.runCli ?? runAgentSkillsCli,
+            agentSkillsCliArguments(cliRequest),
+            deadlineMs - now(),
+          );
           const combinedOut = [nativeRes.output, cliRes.output].filter(Boolean).join('\n');
           result = {
             ok: cliRes.ok,

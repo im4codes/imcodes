@@ -12,6 +12,8 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { cp, lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import type * as net from 'node:net';
+import * as https from 'node:https';
 import { homedir } from 'node:os';
 import path, { basename, dirname, join, resolve } from 'node:path';
 import process from 'node:process';
@@ -53,7 +55,22 @@ const BLOCKED_METADATA_HOSTS = new Set([
   'fd00:ec2::254',
 ]);
 
-export type HostLookupFn = (hostname: string) => Promise<Array<{ address: string }>>;
+export interface ResolvedHostAddress {
+  address: string;
+  family: 4 | 6;
+}
+
+export type HostLookupFn = (hostname: string) => Promise<Array<{ address: string; family?: number }>>;
+export type HttpsRequestFn = typeof https.request;
+
+export interface NativeFsOps {
+  rename?: typeof rename;
+  rm?: typeof rm;
+  lstat?: typeof lstat;
+  unlink?: typeof unlink;
+  writeFile?: typeof writeFile;
+  readFile?: typeof readFile;
+}
 
 export interface AgentSkillsNativeResult {
   ok: boolean;
@@ -67,8 +84,10 @@ export interface AgentSkillsNativeOptions {
   homeDir?: string;
   env?: NodeJS.ProcessEnv;
   fetchImpl?: typeof fetch;
+  httpsRequestImpl?: HttpsRequestFn;
   lookupHost?: HostLookupFn;
   timeoutMs?: number;
+  fsOps?: NativeFsOps;
 }
 
 export type ParsedNativeSkillSource =
@@ -109,6 +128,7 @@ class NativeSkillError extends Error {
 
 interface DiscoveredSkillCandidate {
   name: string;
+  frontmatterName?: string;
   dirName: string;
   sourceDir: string;
   skillPath: string;
@@ -118,6 +138,22 @@ interface LockFileShape {
   version: number;
   skills: Record<string, Record<string, unknown>>;
   extra: Record<string, unknown>;
+}
+
+interface PreparedStagePlan {
+  skillName: string;
+  stagedPath: string;
+  lockSource: string;
+  lockSourceType: 'github' | 'https';
+  lockSourceUrl: string;
+  skillPath: string;
+}
+
+interface AppliedTxOp {
+  kind: 'replace' | 'remove';
+  destPath: string;
+  backupPath?: string;
+  published: boolean;
 }
 
 function normalizeHost(rawHost: string): string {
@@ -201,9 +237,7 @@ export function isForbiddenIpAddress(rawHostOrIp: string): boolean {
   if ((v6[0]! & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
   if ((v6[0]! & 0xffc0) === 0xfec0) return true; // fec0::/10 site-local
   if ((v6[0]! & 0xff00) === 0xff00) return true; // ff00::/8 multicast
-  // IPv4-mapped (::ffff:0:0/96) or IPv4-compatible (::/96)
   const isMappedV4 = v6.slice(0, 5).every((g) => g === 0) && (v6[5] === 0xffff || v6[5] === 0);
-  // NAT64 well-known prefix (64:ff9b::/96)
   const isNat64 = v6[0] === 0x0064 && v6[1] === 0xff9b && v6.slice(2, 6).every((g) => g === 0);
   if (isMappedV4 || isNat64) {
     const mappedOctets: [number, number, number, number] = [
@@ -253,11 +287,26 @@ export function assertSafeRemoteHttpsUrl(rawUrl: string, label = 'remote'): URL 
   return parsed;
 }
 
-async function assertHostResolvesSafely(hostname: string, lookupHost?: HostLookupFn): Promise<void> {
-  if (!lookupHost) return;
+async function resolveAndValidateHostAddresses(
+  hostname: string,
+  lookupHost?: HostLookupFn,
+): Promise<ResolvedHostAddress[] | undefined> {
   const host = normalizeHost(hostname);
-  if (parseIpv4Octets(host) || parseIpv6Groups(host)) return;
-  let records: Array<{ address: string }>;
+  if (parseIpv4Octets(host)) {
+    if (isForbiddenIpAddress(host)) {
+      throw new NativeSkillError(AGENT_SKILLS_ERROR.INVALID_REQUEST, `ssrf_forbidden_ip:${host}`, true);
+    }
+    return [{ address: host, family: 4 }];
+  }
+  if (parseIpv6Groups(host)) {
+    if (isForbiddenIpAddress(host)) {
+      throw new NativeSkillError(AGENT_SKILLS_ERROR.INVALID_REQUEST, `ssrf_forbidden_ip:${host}`, true);
+    }
+    return [{ address: host, family: 6 }];
+  }
+  if (!lookupHost) return undefined;
+
+  let records: Array<{ address: string; family?: number }>;
   try {
     records = await lookupHost(host);
   } catch (err) {
@@ -266,11 +315,18 @@ async function assertHostResolvesSafely(hostname: string, lookupHost?: HostLooku
       `dns_lookup_failed:${host}:${err instanceof Error ? err.message : String(err)}`,
     );
   }
+  if (!Array.isArray(records) || records.length === 0) {
+    throw new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, `dns_lookup_empty:${host}`);
+  }
+  const validated: ResolvedHostAddress[] = [];
   for (const record of records) {
     if (isForbiddenIpAddress(record.address)) {
       throw new NativeSkillError(AGENT_SKILLS_ERROR.INVALID_REQUEST, `ssrf_dns_private_ip:${host}->${record.address}`, true);
     }
+    const family: 4 | 6 = record.family === 6 || record.address.includes(':') ? 6 : 4;
+    validated.push({ address: normalizeHost(record.address), family });
   }
+  return validated;
 }
 
 function validateRepoPart(segment: string): boolean {
@@ -391,6 +447,14 @@ export function parseNativeAgentSkillSource(rawSource: string): ParsedNativeSkil
   }
 }
 
+async function assertSourceUrlSafeForCliFallback(
+  rawSource: string,
+  lookupHost?: HostLookupFn,
+): Promise<void> {
+  const url = assertSafeRemoteHttpsUrl(rawSource, 'cli_fallback');
+  await resolveAndValidateHostAddresses(url.hostname, lookupHost);
+}
+
 function encodeRefPath(ref: string): string {
   return ref.split('/').map((seg) => encodeURIComponent(seg)).join('/');
 }
@@ -434,23 +498,177 @@ export function buildGitHubArchiveCandidates(
   return candidates;
 }
 
+function shouldUseEnvProxy(env: NodeJS.ProcessEnv, hostname: string): boolean {
+  const proxyRaw = readEnvCaseInsensitive(env, 'HTTPS_PROXY')
+    ?? readEnvCaseInsensitive(env, 'ALL_PROXY');
+  if (!proxyRaw?.trim()) return false;
+  const noProxyRaw = readEnvCaseInsensitive(env, 'NO_PROXY')?.trim();
+  if (!noProxyRaw) return true;
+  const hostLower = normalizeHost(hostname);
+  for (const token of noProxyRaw.split(',').map((t) => t.trim().toLowerCase()).filter(Boolean)) {
+    if (token === '*') return false;
+    const rule = token.replace(/:\d+$/u, '').replace(/^\./u, '');
+    if (hostLower === rule || hostLower.endsWith(`.${rule}`)) return false;
+  }
+  return true;
+}
+
+function makePinnedLookupFn(addresses: readonly ResolvedHostAddress[]): net.LookupFunction {
+  return (_hostname, lookupOpts, cb) => {
+    const first = addresses[0]!;
+    if (lookupOpts && typeof lookupOpts === 'object' && 'all' in lookupOpts && lookupOpts.all) {
+      cb(null, addresses.map((a) => ({ address: a.address, family: a.family })));
+      return;
+    }
+    cb(null, first.address, first.family);
+  };
+}
+
+function performPinnedHttpsRequest(
+  httpsRequestImpl: HttpsRequestFn,
+  targetUrl: URL,
+  headers: Record<string, string>,
+  resolvedAddresses: ResolvedHostAddress[] | undefined,
+  signal: AbortSignal | undefined,
+): Promise<Response> {
+  if (signal?.aborted) {
+    return Promise.reject(new NativeSkillError(AGENT_SKILLS_ERROR.TIMEOUT, 'archive_download_timeout'));
+  }
+  const hostname = normalizeHost(targetUrl.hostname);
+  const port = Number.parseInt(targetUrl.port || '443', 10);
+
+  return new Promise<Response>((resolveResponse, rejectResponse) => {
+    let settled = false;
+    const pinnedLookup = resolvedAddresses && resolvedAddresses.length > 0
+      ? makePinnedLookupFn(resolvedAddresses)
+      : undefined;
+
+    const onAbort = () => {
+      const abortErr = new NativeSkillError(AGENT_SKILLS_ERROR.TIMEOUT, 'archive_download_timeout');
+      req.destroy(abortErr);
+      if (!settled) {
+        settled = true;
+        rejectResponse(abortErr);
+      }
+    };
+
+    const req = httpsRequestImpl(
+      {
+        protocol: 'https:',
+        hostname,
+        port,
+        path: `${targetUrl.pathname}${targetUrl.search}`,
+        method: 'GET',
+        servername: hostname,
+        headers: {
+          ...headers,
+          Host: targetUrl.host,
+          Connection: 'close',
+        },
+        agent: false,
+        ...(pinnedLookup ? { lookup: pinnedLookup } : {}),
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        const responseHeaders = new Headers();
+        for (const [key, val] of Object.entries(res.headers)) {
+          if (typeof val === 'string') responseHeaders.set(key, val);
+          else if (Array.isArray(val)) responseHeaders.set(key, val.join(', '));
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            res.on('data', (chunk: Buffer) => {
+              controller.enqueue(new Uint8Array(chunk));
+            });
+            res.once('end', () => {
+              signal?.removeEventListener('abort', onAbort);
+              controller.close();
+            });
+            res.once('error', (err) => {
+              signal?.removeEventListener('abort', onAbort);
+              controller.error(err);
+            });
+          },
+          cancel() {
+            signal?.removeEventListener('abort', onAbort);
+            res.destroy();
+          },
+        });
+        if (!settled) {
+          settled = true;
+          resolveResponse(new Response(stream, { status, headers: responseHeaders }));
+        }
+      },
+    );
+
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    req.once('error', (err) => {
+      signal?.removeEventListener('abort', onAbort);
+      if (!settled) {
+        settled = true;
+        rejectResponse(err);
+      }
+    });
+    req.end();
+  });
+}
+
+function resolveEffectiveLookupHost(
+  opts: { fetchImpl?: typeof fetch; lookupHost?: HostLookupFn },
+): HostLookupFn | undefined {
+  if (opts.lookupHost) return opts.lookupHost;
+  if (opts.fetchImpl) return undefined;
+  return async (hostname: string) => dnsLookup(hostname, { all: true });
+}
+
 async function fetchWithSafeRedirects(
-  fetchFn: typeof fetch,
   initialUrl: string,
-  opts: { signal?: AbortSignal; lookupHost?: HostLookupFn },
+  opts: {
+    env: NodeJS.ProcessEnv;
+    fetchImpl?: typeof fetch;
+    httpsRequestImpl: HttpsRequestFn;
+    lookupHost?: HostLookupFn;
+    signal?: AbortSignal;
+  },
 ): Promise<{ response: Response; finalUrl: string }> {
   let currentUrl = assertSafeRemoteHttpsUrl(initialUrl, 'download').toString();
-  await assertHostResolvesSafely(new URL(currentUrl).hostname, opts.lookupHost);
 
   for (let hop = 0; hop <= AGENT_SKILLS_ARCHIVE_LIMITS.MAX_REDIRECT_HOPS; hop += 1) {
-    const response = await fetchFn(currentUrl, {
-      redirect: 'manual',
-      headers: {
-        'User-Agent': 'imcodes-agent-skills/1.0',
-        Accept: 'application/vnd.github+json, application/octet-stream, */*',
-      },
-      ...(opts.signal ? { signal: opts.signal } : {}),
-    });
+    const parsedUrl = new URL(currentUrl);
+    const resolvedAddresses = await resolveAndValidateHostAddresses(parsedUrl.hostname, opts.lookupHost);
+    const headers: Record<string, string> = {
+      'User-Agent': 'imcodes-agent-skills/1.0',
+      Accept: 'application/vnd.github+json, application/octet-stream, */*',
+    };
+
+    let response: Response;
+    if (opts.fetchImpl) {
+      response = await opts.fetchImpl(currentUrl, {
+        redirect: 'manual',
+        headers,
+        ...(opts.signal ? { signal: opts.signal } : {}),
+      });
+    } else if (shouldUseEnvProxy(opts.env, parsedUrl.hostname)) {
+      const proxyClient = await createProxyAwareFetch(fetch, opts.env);
+      try {
+        response = await proxyClient.fetchFn(currentUrl, {
+          redirect: 'manual',
+          headers,
+          ...(opts.signal ? { signal: opts.signal } : {}),
+        });
+      } finally {
+        await proxyClient.close().catch(() => {});
+      }
+    } else {
+      response = await performPinnedHttpsRequest(
+        opts.httpsRequestImpl,
+        parsedUrl,
+        headers,
+        resolvedAddresses,
+        opts.signal,
+      );
+    }
+
     if ((response as { type?: string }).type === 'opaqueredirect') {
       throw new NativeSkillError(AGENT_SKILLS_ERROR.INVALID_REQUEST, 'ssrf_opaque_redirect', true);
     }
@@ -469,9 +687,7 @@ async function fetchWithSafeRedirects(
       } catch {
         throw new NativeSkillError(AGENT_SKILLS_ERROR.INVALID_REQUEST, 'ssrf_invalid_redirect_location', true);
       }
-      const verified = assertSafeRemoteHttpsUrl(nextUrl.toString(), 'redirect');
-      await assertHostResolvesSafely(verified.hostname, opts.lookupHost);
-      currentUrl = verified.toString();
+      currentUrl = assertSafeRemoteHttpsUrl(nextUrl.toString(), 'redirect').toString();
       continue;
     }
     return { response, finalUrl: currentUrl };
@@ -1017,32 +1233,41 @@ function sanitizeSkillName(raw: string | undefined): string | undefined {
   return isAgentSkillName(normalized) ? normalized : undefined;
 }
 
-async function readValidSkillFrontmatterName(skillDir: string, realRoot: string): Promise<string | undefined> {
+async function inspectSkillFileFrontmatter(
+  skillDir: string,
+  realRoot: string,
+): Promise<{ validFile: boolean; frontmatterName?: string; rawFrontmatterName?: string }> {
   const skillFile = join(skillDir, AGENT_SKILL_FILE_NAME);
   let fileStat;
   try {
     fileStat = await lstat(skillFile);
   } catch {
-    return undefined;
+    return { validFile: false };
   }
   if (fileStat.isSymbolicLink() || !fileStat.isFile() || fileStat.size === 0 || fileStat.size > MAX_SKILL_FILE_BYTES) {
-    return undefined;
+    return { validFile: false };
   }
   const realFile = await realpath(skillFile);
   if (!isWithinRealRoot(realFile, realRoot, process.platform)) {
     throw new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, `unsafe_skill_file_escape:${skillDir}`);
   }
   const content = await readFile(realFile, 'utf8');
-  if (!content.trim()) return undefined;
+  if (!content.trim()) return { validFile: false };
   const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/u);
-  if (!match) return undefined;
+  if (!match) return { validFile: true };
   try {
     const parsed = parseDocument(match[1], { prettyErrors: false }).toJS({ maxAliasCount: 0 }) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
-    const rawName = (parsed as Record<string, unknown>).name;
-    return typeof rawName === 'string' && isAgentSkillName(rawName.trim()) ? rawName.trim() : undefined;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { validFile: true };
+    const rawVal = (parsed as Record<string, unknown>).name;
+    const rawTrimmed = typeof rawVal === 'string' && rawVal.trim() ? rawVal.trim() : undefined;
+    const validFm = rawTrimmed && isAgentSkillName(rawTrimmed) ? rawTrimmed : undefined;
+    return {
+      validFile: true,
+      ...(validFm ? { frontmatterName: validFm } : {}),
+      ...(rawTrimmed ? { rawFrontmatterName: rawTrimmed } : {}),
+    };
   } catch {
-    return undefined;
+    return { validFile: true };
   }
 }
 
@@ -1051,7 +1276,7 @@ async function collectSkillsInContainer(
   repoRoot: string,
   realRepoRoot: string,
   candidates: DiscoveredSkillCandidate[],
-  seenNames: Set<string>,
+  seenRealDirs: Set<string>,
 ): Promise<void> {
   let entries;
   try {
@@ -1062,23 +1287,18 @@ async function collectSkillsInContainer(
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
     if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
     const skillDir = join(containerDir, entry.name);
-    const fmName = await readValidSkillFrontmatterName(skillDir, realRepoRoot);
-    if (fmName === undefined) {
-      // Check if SKILL.md exists without a frontmatter `name:` field (still a valid skill directory)
-      let st;
-      try {
-        st = await lstat(join(skillDir, AGENT_SKILL_FILE_NAME));
-      } catch {
-        continue;
-      }
-      if (st.isSymbolicLink() || !st.isFile() || st.size === 0 || st.size > MAX_SKILL_FILE_BYTES) continue;
-    }
-    const resolvedName = fmName ?? (isAgentSkillName(entry.name) ? entry.name : sanitizeSkillName(entry.name));
-    if (!resolvedName || seenNames.has(resolvedName)) continue;
-    seenNames.add(resolvedName);
+    const info = await inspectSkillFileFrontmatter(skillDir, realRepoRoot);
+    if (!info.validFile) continue;
+    if (info.rawFrontmatterName && !info.frontmatterName) continue;
+    const resolvedName = info.frontmatterName ?? (isAgentSkillName(entry.name) ? entry.name : sanitizeSkillName(entry.name));
+    if (!resolvedName) continue;
+    const realDir = await realpath(skillDir);
+    if (seenRealDirs.has(realDir)) continue;
+    seenRealDirs.add(realDir);
     const relDir = path.relative(repoRoot, skillDir).split(path.sep).join('/');
     candidates.push({
       name: resolvedName,
+      ...(info.frontmatterName ? { frontmatterName: info.frontmatterName } : {}),
       dirName: entry.name,
       sourceDir: skillDir,
       skillPath: relDir ? `${relDir}/${AGENT_SKILL_FILE_NAME}` : AGENT_SKILL_FILE_NAME,
@@ -1093,7 +1313,7 @@ async function discoverSkillsInExtractedTree(
   fallbackRootName: string,
 ): Promise<DiscoveredSkillCandidate[]> {
   const candidates: DiscoveredSkillCandidate[] = [];
-  const seenNames = new Set<string>();
+  const seenRealDirs = new Set<string>();
 
   const scanRoot = subpath ? join(repoRoot, ...subpath.split('/')) : repoRoot;
   let realScanRoot: string;
@@ -1111,27 +1331,19 @@ async function discoverSkillsInExtractedTree(
     throw new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, `missing_skill_subpath:${subpath ?? ''}`);
   }
 
-  // Check if scanRoot itself is a single skill directory (root SKILL.md or direct subpath skill)
-  let rootHasSkillFile = false;
-  try {
-    const st = await lstat(join(scanRoot, AGENT_SKILL_FILE_NAME));
-    rootHasSkillFile = !st.isSymbolicLink() && st.isFile() && st.size > 0 && st.size <= MAX_SKILL_FILE_BYTES;
-  } catch {
-    rootHasSkillFile = false;
-  }
+  const rootInfo = await inspectSkillFileFrontmatter(scanRoot, realRepoRoot);
+  await collectSkillsInContainer(join(scanRoot, '.agents', 'skills'), repoRoot, realRepoRoot, candidates, seenRealDirs);
+  await collectSkillsInContainer(join(scanRoot, 'skills'), repoRoot, realRepoRoot, candidates, seenRealDirs);
 
-  await collectSkillsInContainer(join(scanRoot, '.agents', 'skills'), repoRoot, realRepoRoot, candidates, seenNames);
-  await collectSkillsInContainer(join(scanRoot, 'skills'), repoRoot, realRepoRoot, candidates, seenNames);
-
-  if (rootHasSkillFile) {
-    const fmName = await readValidSkillFrontmatterName(scanRoot, realRepoRoot);
+  if (rootInfo.validFile && (!rootInfo.rawFrontmatterName || rootInfo.frontmatterName)) {
     const defaultName = subpath ? basename(scanRoot) : fallbackRootName;
-    const resolvedName = fmName ?? sanitizeSkillName(defaultName);
-    if (resolvedName && !seenNames.has(resolvedName)) {
-      seenNames.add(resolvedName);
+    const resolvedName = rootInfo.frontmatterName ?? sanitizeSkillName(defaultName);
+    if (resolvedName && !seenRealDirs.has(realScanRoot)) {
+      seenRealDirs.add(realScanRoot);
       const relDir = path.relative(repoRoot, scanRoot).split(path.sep).join('/');
       candidates.push({
         name: resolvedName,
+        ...(rootInfo.frontmatterName ? { frontmatterName: rootInfo.frontmatterName } : {}),
         dirName: defaultName,
         sourceDir: scanRoot,
         skillPath: relDir ? `${relDir}/${AGENT_SKILL_FILE_NAME}` : AGENT_SKILL_FILE_NAME,
@@ -1140,9 +1352,118 @@ async function discoverSkillsInExtractedTree(
   }
 
   if (candidates.length === 0) {
-    await collectSkillsInContainer(scanRoot, repoRoot, realRepoRoot, candidates, seenNames);
+    await collectSkillsInContainer(scanRoot, repoRoot, realRepoRoot, candidates, seenRealDirs);
   }
   return candidates;
+}
+
+function normalizeLockSkillPath(rawSkillPath: unknown): string | undefined {
+  if (typeof rawSkillPath !== 'string' || !rawSkillPath.trim()) return undefined;
+  return rawSkillPath.trim().replace(/\\/gu, '/').replace(/^\/+/u, '');
+}
+
+function assertUniqueCandidateNames(candidates: readonly DiscoveredSkillCandidate[]): void {
+  const byName = new Map<string, DiscoveredSkillCandidate>();
+  for (const candidate of candidates) {
+    const existing = byName.get(candidate.name);
+    if (existing) {
+      throw new NativeSkillError(
+        AGENT_SKILLS_ERROR.CLI_FAILED,
+        `ambiguous_skill_match:${candidate.name}:${existing.skillPath}:${candidate.skillPath}`,
+      );
+    }
+    byName.set(candidate.name, candidate);
+  }
+}
+
+function selectAddCandidates(
+  discovered: readonly DiscoveredSkillCandidate[],
+  requestedNames: readonly string[] | undefined,
+): DiscoveredSkillCandidate[] {
+  if (!requestedNames || requestedNames.length === 0) {
+    assertUniqueCandidateNames(discovered);
+    return [...discovered];
+  }
+
+  const selected: DiscoveredSkillCandidate[] = [];
+  const chosenDirs = new Set<string>();
+  const chosenTargetNames = new Set<string>();
+
+  for (const reqName of requestedNames) {
+    const matches = discovered.filter((entry) => {
+      if (entry.name === reqName) return true;
+      // dirName alias only matches if frontmatter didn't explicitly declare a different name
+      return entry.dirName === reqName && (!entry.frontmatterName || entry.frontmatterName === reqName);
+    });
+    if (matches.length === 0) {
+      const drifted = discovered.find((entry) => entry.dirName === reqName && entry.frontmatterName && entry.frontmatterName !== reqName);
+      if (drifted) {
+        throw new NativeSkillError(
+          AGENT_SKILLS_ERROR.CLI_FAILED,
+          `skill_name_drift:${reqName}->${drifted.frontmatterName}`,
+        );
+      }
+      throw new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, `requested_skills_not_found:${reqName}`);
+    }
+    if (matches.length > 1) {
+      throw new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, `ambiguous_skill_match:${reqName}`);
+    }
+    const chosen = matches[0]!;
+    if (chosenDirs.has(chosen.sourceDir) || chosenTargetNames.has(chosen.name)) {
+      throw new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, `duplicate_requested_skill:${reqName}`);
+    }
+    chosenDirs.add(chosen.sourceDir);
+    chosenTargetNames.add(chosen.name);
+    selected.push(chosen);
+  }
+  return selected;
+}
+
+function bindUpdateCandidate(
+  discovered: readonly DiscoveredSkillCandidate[],
+  targetName: string,
+  lockEntry: Record<string, unknown>,
+): DiscoveredSkillCandidate {
+  const lockSkillPath = normalizeLockSkillPath(lockEntry.skillPath);
+  if (lockSkillPath) {
+    const pathMatches = discovered.filter((entry) => entry.skillPath === lockSkillPath);
+    if (pathMatches.length === 1) {
+      const matched = pathMatches[0]!;
+      if (matched.frontmatterName && matched.frontmatterName !== targetName) {
+        throw new NativeSkillError(
+          AGENT_SKILLS_ERROR.CLI_FAILED,
+          `skill_name_drift:${targetName}->${matched.frontmatterName}`,
+        );
+      }
+      if (!matched.frontmatterName && matched.name !== targetName && matched.dirName !== targetName) {
+        throw new NativeSkillError(
+          AGENT_SKILLS_ERROR.CLI_FAILED,
+          `skill_name_drift:${targetName}->${matched.name}`,
+        );
+      }
+      return { ...matched, name: targetName };
+    }
+    if (pathMatches.length > 1) {
+      throw new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, `ambiguous_skill_match:${targetName}`);
+    }
+  }
+
+  const nameMatches = discovered.filter((entry) => entry.name === targetName);
+  if (nameMatches.length === 1) {
+    return nameMatches[0]!;
+  }
+  if (nameMatches.length > 1) {
+    throw new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, `ambiguous_skill_match:${targetName}`);
+  }
+
+  const driftedByDir = discovered.find((entry) => entry.dirName === targetName && entry.frontmatterName && entry.frontmatterName !== targetName);
+  if (driftedByDir) {
+    throw new NativeSkillError(
+      AGENT_SKILLS_ERROR.CLI_FAILED,
+      `skill_name_drift:${targetName}->${driftedByDir.frontmatterName}`,
+    );
+  }
+  throw new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, `requested_skills_not_found:${targetName}`);
 }
 
 async function copyDirNoSymlinks(srcDir: string, destDir: string, realSrcRoot: string): Promise<void> {
@@ -1193,36 +1514,94 @@ async function ensureSafeSkillsRootDirs(homeDir: string): Promise<{ resolvedHome
   return { resolvedHome, realHome, agentsDir, skillsDir, realSkillsDir: await realpath(skillsDir) };
 }
 
-async function readLockFileFull(lockPath: string): Promise<LockFileShape> {
+/**
+ * Strictly read and validate `~/.agents/.skill-lock.json`.
+ * Only ENOENT means no lockfile exists yet; any other read/JSON/structure error fails closed
+ * so corrupted or unreadable lockfiles are never silently overwritten.
+ */
+async function readLockFileStrict(
+  lockPath: string,
+  realHome: string,
+  fsOps: NativeFsOps = {},
+): Promise<LockFileShape> {
+  const lstatFn = fsOps.lstat ?? lstat;
+  const readFileFn = fsOps.readFile ?? readFile;
+
+  let st;
   try {
-    const parsed = JSON.parse(await readFile(lockPath, 'utf8')) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    st = await lstatFn(lockPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
       return { version: AGENT_SKILLS_ARCHIVE_LIMITS.LOCK_VERSION, skills: {}, extra: {} };
     }
-    const record = parsed as Record<string, unknown>;
-    const version = typeof record.version === 'number' && Number.isFinite(record.version)
-      ? record.version
-      : AGENT_SKILLS_ARCHIVE_LIMITS.LOCK_VERSION;
-    const rawSkills = record.skills;
-    const skills: Record<string, Record<string, unknown>> = {};
-    if (rawSkills && typeof rawSkills === 'object' && !Array.isArray(rawSkills)) {
-      for (const [k, v] of Object.entries(rawSkills as Record<string, unknown>)) {
-        if (v && typeof v === 'object' && !Array.isArray(v)) {
-          skills[k] = { ...(v as Record<string, unknown>) };
-        }
-      }
-    }
-    const extra: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(record)) {
-      if (k !== 'version' && k !== 'skills') extra[k] = v;
-    }
-    return { version, skills, extra };
-  } catch {
-    return { version: AGENT_SKILLS_ARCHIVE_LIMITS.LOCK_VERSION, skills: {}, extra: {} };
+    throw new NativeSkillError(
+      AGENT_SKILLS_ERROR.CLI_FAILED,
+      `lockfile_stat_failed:${err instanceof Error ? err.message : String(err)}`,
+    );
   }
+  if (st.isSymbolicLink()) {
+    const realLock = await realpath(lockPath).catch(() => null);
+    if (!realLock || !isWithinRealRoot(realLock, realHome, process.platform)) {
+      throw new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, 'unsafe_lockfile_symlink');
+    }
+  } else if (!st.isFile()) {
+    throw new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, 'lockfile_not_regular_file');
+  }
+
+  let rawText: string;
+  try {
+    rawText = await readFileFn(lockPath, 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+      return { version: AGENT_SKILLS_ARCHIVE_LIMITS.LOCK_VERSION, skills: {}, extra: {} };
+    }
+    throw new NativeSkillError(
+      AGENT_SKILLS_ERROR.CLI_FAILED,
+      `lockfile_read_failed:${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, 'lockfile_corrupt_json');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, 'lockfile_invalid_root');
+  }
+  const record = parsed as Record<string, unknown>;
+  const version = typeof record.version === 'number' && Number.isFinite(record.version)
+    ? record.version
+    : AGENT_SKILLS_ARCHIVE_LIMITS.LOCK_VERSION;
+  const skills: Record<string, Record<string, unknown>> = {};
+  if (record.skills !== undefined) {
+    if (!record.skills || typeof record.skills !== 'object' || Array.isArray(record.skills)) {
+      throw new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, 'lockfile_invalid_skills_map');
+    }
+    for (const [k, v] of Object.entries(record.skills as Record<string, unknown>)) {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) {
+        throw new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, `lockfile_invalid_skill_entry:${k}`);
+      }
+      skills[k] = { ...(v as Record<string, unknown>) };
+    }
+  }
+  const extra: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(record)) {
+    if (k !== 'version' && k !== 'skills') extra[k] = v;
+  }
+  return { version, skills, extra };
 }
 
-async function writeLockFileAtomic(agentsDir: string, lockPath: string, lockData: LockFileShape): Promise<void> {
+async function writeLockFileAtomic(
+  agentsDir: string,
+  lockPath: string,
+  lockData: LockFileShape,
+  fsOps: NativeFsOps = {},
+): Promise<void> {
+  const writeFileFn = fsOps.writeFile ?? writeFile;
+  const renameFn = fsOps.rename ?? rename;
+  const rmFn = fsOps.rm ?? rm;
   const tmpPath = join(agentsDir, `.skill-lock.json.tmp-${randomUUID()}`);
   const payload = {
     version: lockData.version,
@@ -1230,11 +1609,143 @@ async function writeLockFileAtomic(agentsDir: string, lockPath: string, lockData
     ...lockData.extra,
   };
   try {
-    await writeFile(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-    await rename(tmpPath, lockPath);
+    await writeFileFn(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+    await renameFn(tmpPath, lockPath);
   } catch (err) {
-    await rm(tmpPath, { force: true }).catch(() => {});
+    await rmFn(tmpPath, { force: true }).catch(() => {});
     throw err;
+  }
+}
+
+async function rollbackAppliedOps(
+  appliedOps: readonly AppliedTxOp[],
+  fsOps: NativeFsOps,
+): Promise<{ rollbackError?: string }> {
+  const renameFn = fsOps.rename ?? rename;
+  const rmFn = fsOps.rm ?? rm;
+  const errors: string[] = [];
+
+  for (let i = appliedOps.length - 1; i >= 0; i -= 1) {
+    const op = appliedOps[i]!;
+    if (op.kind === 'replace') {
+      if (op.published) {
+        try {
+          await rmFn(op.destPath, { recursive: true, force: true });
+        } catch (err) {
+          errors.push(`remove_published_failed(${op.destPath}): ${err instanceof Error ? err.message : String(err)}`);
+          continue;
+        }
+      }
+      if (op.backupPath) {
+        try {
+          await renameFn(op.backupPath, op.destPath);
+        } catch (err) {
+          errors.push(`restore_backup_failed(${op.backupPath}->${op.destPath}): ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    } else if (op.kind === 'remove' && op.backupPath) {
+      try {
+        await renameFn(op.backupPath, op.destPath);
+      } catch (err) {
+        errors.push(`restore_removed_failed(${op.backupPath}->${op.destPath}): ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+
+  return errors.length > 0 ? { rollbackError: errors.join('; ') } : {};
+}
+
+async function commitSkillTransactions(opts: {
+  agentsDir: string;
+  skillsDir: string;
+  lockPath: string;
+  initialLockData: LockFileShape;
+  stagingRoot: string;
+  stagePlans?: readonly PreparedStagePlan[];
+  removeTargets?: readonly { name: string; candidatePath: string }[];
+  fsOps?: NativeFsOps;
+}): Promise<void> {
+  const fsOps = opts.fsOps ?? {};
+  const renameFn = fsOps.rename ?? rename;
+  const lstatFn = fsOps.lstat ?? lstat;
+  const rmFn = fsOps.rm ?? rm;
+  const backupRoot = join(opts.stagingRoot, 'backup');
+  await mkdir(backupRoot, { recursive: true });
+
+  const appliedOps: AppliedTxOp[] = [];
+  let rollbackPreservedBackup = false;
+
+  try {
+    for (const plan of opts.stagePlans ?? []) {
+      const destPath = join(opts.skillsDir, plan.skillName);
+      let backupPath: string | undefined;
+      try {
+        await lstatFn(destPath);
+        backupPath = join(backupRoot, plan.skillName);
+        await renameFn(destPath, backupPath);
+        // Record moved backup IMMEDIATELY so a failure on the second rename restores it cleanly.
+        appliedOps.push({ kind: 'replace', destPath, backupPath, published: false });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') throw err;
+        appliedOps.push({ kind: 'replace', destPath, published: false });
+      }
+      await renameFn(plan.stagedPath, destPath);
+      appliedOps[appliedOps.length - 1]!.published = true;
+    }
+
+    for (const rem of opts.removeTargets ?? []) {
+      const backupPath = join(backupRoot, rem.name);
+      await renameFn(rem.candidatePath, backupPath);
+      appliedOps.push({ kind: 'remove', destPath: rem.candidatePath, backupPath, published: true });
+    }
+
+    const nextLock: LockFileShape = {
+      version: opts.initialLockData.version,
+      skills: { ...opts.initialLockData.skills },
+      extra: { ...opts.initialLockData.extra },
+    };
+    const nowIso = new Date().toISOString();
+    for (const plan of opts.stagePlans ?? []) {
+      const existing = nextLock.skills[plan.skillName] ?? {};
+      const existingInstalledAt = typeof existing.installedAt === 'string' && existing.installedAt
+        ? existing.installedAt
+        : nowIso;
+      nextLock.skills[plan.skillName] = {
+        ...existing,
+        source: plan.lockSource,
+        sourceType: plan.lockSourceType,
+        sourceUrl: plan.lockSourceUrl,
+        skillPath: plan.skillPath,
+        installedAt: existingInstalledAt,
+        updatedAt: nowIso,
+      };
+    }
+    for (const rem of opts.removeTargets ?? []) {
+      delete nextLock.skills[rem.name];
+    }
+
+    await writeLockFileAtomic(opts.agentsDir, opts.lockPath, nextLock, fsOps);
+  } catch (err) {
+    const rb = await rollbackAppliedOps(appliedOps, fsOps);
+    if (rb.rollbackError) {
+      rollbackPreservedBackup = true;
+      const entries = await readdir(opts.stagingRoot).catch(() => [] as string[]);
+      for (const entry of entries) {
+        if (entry !== 'backup') {
+          await rmFn(join(opts.stagingRoot, entry), { recursive: true, force: true }).catch(() => {});
+        }
+      }
+      const baseMsg = err instanceof Error ? err.message : String(err);
+      throw new NativeSkillError(
+        AGENT_SKILLS_ERROR.CLI_FAILED,
+        `${baseMsg}; rollback failed (${rb.rollbackError}); backup preserved at ${backupRoot}`,
+      );
+    }
+    throw err;
+  } finally {
+    if (!rollbackPreservedBackup) {
+      await rmFn(opts.stagingRoot, { recursive: true, force: true }).catch(() => {});
+    }
   }
 }
 
@@ -1244,15 +1755,13 @@ async function downloadAndStageArchive(
   opts: {
     env: NodeJS.ProcessEnv;
     fetchImpl?: typeof fetch;
+    httpsRequestImpl?: HttpsRequestFn;
     lookupHost?: HostLookupFn;
     signal?: AbortSignal;
   },
 ): Promise<{ extractDir: string; resolvedArchiveUrl: string }> {
-  const proxyClient = await createProxyAwareFetch(opts.fetchImpl ?? fetch, opts.env);
-  const fetchFn = proxyClient.fetchFn;
-  const lookupHost = opts.lookupHost ?? (opts.fetchImpl
-    ? undefined
-    : async (hostname: string) => dnsLookup(hostname, { all: true }));
+  const lookupHost = resolveEffectiveLookupHost(opts);
+  const httpsRequestImpl = opts.httpsRequestImpl ?? https.request;
 
   const candidateUrls = parsed.kind === 'github'
     ? buildGitHubArchiveCandidates(parsed, opts.env)
@@ -1260,31 +1769,30 @@ async function downloadAndStageArchive(
 
   let lastError: unknown;
   let downloaded: { buf: Buffer; finalUrl: string } | null = null;
-  try {
-    for (const candidateUrl of candidateUrls) {
-      try {
-        const { response, finalUrl } = await fetchWithSafeRedirects(fetchFn, candidateUrl, {
-          signal: opts.signal,
-          lookupHost,
-        });
-        if (!response.ok) {
-          await response.body?.cancel?.().catch(() => {});
-          lastError = new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, `archive_http_${response.status}:${candidateUrl}`);
-          continue;
-        }
-        const buf = await readBoundedResponseBuffer(response, AGENT_SKILLS_ARCHIVE_LIMITS.MAX_DOWNLOAD_BYTES);
-        downloaded = { buf, finalUrl };
-        break;
-      } catch (err) {
-        if (err instanceof NativeSkillError && err.securityBlocked) throw err;
-        if (opts.signal?.aborted) {
-          throw new NativeSkillError(AGENT_SKILLS_ERROR.TIMEOUT, 'archive_download_timeout');
-        }
-        lastError = err;
+  for (const candidateUrl of candidateUrls) {
+    try {
+      const { response, finalUrl } = await fetchWithSafeRedirects(candidateUrl, {
+        env: opts.env,
+        fetchImpl: opts.fetchImpl,
+        httpsRequestImpl,
+        lookupHost,
+        signal: opts.signal,
+      });
+      if (!response.ok) {
+        await response.body?.cancel?.().catch(() => {});
+        lastError = new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, `archive_http_${response.status}:${candidateUrl}`);
+        continue;
       }
+      const buf = await readBoundedResponseBuffer(response, AGENT_SKILLS_ARCHIVE_LIMITS.MAX_DOWNLOAD_BYTES);
+      downloaded = { buf, finalUrl };
+      break;
+    } catch (err) {
+      if (err instanceof NativeSkillError && err.securityBlocked) throw err;
+      if (opts.signal?.aborted || (err instanceof NativeSkillError && err.errorCode === AGENT_SKILLS_ERROR.TIMEOUT)) {
+        throw new NativeSkillError(AGENT_SKILLS_ERROR.TIMEOUT, 'archive_download_timeout');
+      }
+      lastError = err;
     }
-  } finally {
-    await proxyClient.close().catch(() => {});
   }
 
   if (!downloaded) {
@@ -1317,127 +1825,87 @@ function archiveFallbackSkillName(parsed: Extract<ParsedNativeSkillSource, { kin
   return base || 'skill';
 }
 
-async function installParsedSourceNative(
-  parsed: Extract<ParsedNativeSkillSource, { kind: 'github' | 'archive' }>,
-  requestedNames: readonly string[] | undefined,
-  opts: {
-    homeDir: string;
-    env: NodeJS.ProcessEnv;
-    fetchImpl?: typeof fetch;
-    lookupHost?: HostLookupFn;
-    signal?: AbortSignal;
-    lockSourceOverride?: string;
-    lockSourceUrlOverride?: string;
-  },
-): Promise<{ installed: string[]; archiveUrl: string }> {
-  const { agentsDir, skillsDir } = await ensureSafeSkillsRootDirs(opts.homeDir);
-  const lockPath = join(opts.homeDir, ...AGENT_SKILLS_LOCK_FILE_SEGMENTS);
-  const stagingRoot = join(agentsDir, `.tmp-install-${randomUUID()}`);
-  await mkdir(stagingRoot, { recursive: true });
+async function prepareSourceStagePlans(input: {
+  parsed: Extract<ParsedNativeSkillSource, { kind: 'github' | 'archive' }>;
+  requestedNames?: readonly string[];
+  updateTargets?: ReadonlyArray<{ targetName: string; lockEntry: Record<string, unknown> }>;
+  stagingGroupDir: string;
+  lockSourceOverride?: string;
+  lockSourceUrlOverride?: string;
+  env: NodeJS.ProcessEnv;
+  fetchImpl?: typeof fetch;
+  httpsRequestImpl?: HttpsRequestFn;
+  lookupHost?: HostLookupFn;
+  signal?: AbortSignal;
+}): Promise<PreparedStagePlan[]> {
+  await mkdir(input.stagingGroupDir, { recursive: true });
+  const { extractDir } = await downloadAndStageArchive(input.parsed, input.stagingGroupDir, {
+    env: input.env,
+    fetchImpl: input.fetchImpl,
+    httpsRequestImpl: input.httpsRequestImpl,
+    lookupHost: input.lookupHost,
+    signal: input.signal,
+  });
+  const { repoRoot, unwrappedDirName } = await resolveArchiveRoot(extractDir);
+  const realRepoRoot = await realpath(repoRoot);
+  const fallbackRootName = input.parsed.kind === 'archive' && unwrappedDirName && isAgentSkillName(unwrappedDirName)
+    ? unwrappedDirName
+    : archiveFallbackSkillName(input.parsed);
 
-  const swapped: Array<{ destPath: string; backupPath?: string }> = [];
-  try {
-    const { extractDir, resolvedArchiveUrl } = await downloadAndStageArchive(parsed, stagingRoot, opts);
-    const { repoRoot, unwrappedDirName } = await resolveArchiveRoot(extractDir);
-    const realRepoRoot = await realpath(repoRoot);
-    const fallbackRootName = parsed.kind === 'archive' && unwrappedDirName && isAgentSkillName(unwrappedDirName)
-      ? unwrappedDirName
-      : archiveFallbackSkillName(parsed);
-    const discovered = await discoverSkillsInExtractedTree(
-      repoRoot,
-      realRepoRoot,
-      parsed.kind === 'github' ? parsed.subpath : undefined,
-      fallbackRootName,
-    );
-    if (discovered.length === 0) {
-      throw new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, `no_skills_found_in_source:${parsed.source}`);
-    }
-
-    let selected = discovered;
-    if (requestedNames && requestedNames.length > 0) {
-      const wanted = new Set(requestedNames);
-      selected = discovered.filter((entry) => wanted.has(entry.name) || wanted.has(entry.dirName));
-      const matchedSet = new Set(selected.flatMap((entry) => [entry.name, entry.dirName]));
-      const missing = requestedNames.filter((name) => !matchedSet.has(name));
-      if (missing.length > 0 || selected.length === 0) {
-        throw new NativeSkillError(
-          AGENT_SKILLS_ERROR.CLI_FAILED,
-          `requested_skills_not_found:${missing.join(',') || requestedNames.join(',')}`,
-        );
-      }
-    }
-
-    const stagedSkills: Array<{ skill: DiscoveredSkillCandidate; stagedPath: string }> = [];
-    for (const skill of selected) {
-      if (!isAgentSkillName(skill.name)) {
-        throw new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, `invalid_discovered_skill_name:${skill.name}`);
-      }
-      const stagedPath = join(stagingRoot, 'staged', skill.name);
-      await copyDirNoSymlinks(skill.sourceDir, stagedPath, realRepoRoot);
-      stagedSkills.push({ skill, stagedPath });
-    }
-
-    const backupRoot = join(stagingRoot, 'backup');
-    await mkdir(backupRoot, { recursive: true });
-    for (const { skill, stagedPath } of stagedSkills) {
-      const destPath = join(skillsDir, skill.name);
-      let backupPath: string | undefined;
-      try {
-        await lstat(destPath);
-        backupPath = join(backupRoot, skill.name);
-        await rename(destPath, backupPath);
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') throw err;
-      }
-      await rename(stagedPath, destPath);
-      swapped.push({ destPath, ...(backupPath ? { backupPath } : {}) });
-    }
-
-    const lockData = await readLockFileFull(lockPath);
-    const nowIso = new Date().toISOString();
-    for (const { skill } of stagedSkills) {
-      const existing = lockData.skills[skill.name] ?? {};
-      const existingInstalledAt = typeof existing.installedAt === 'string' && existing.installedAt
-        ? existing.installedAt
-        : nowIso;
-      lockData.skills[skill.name] = {
-        ...existing,
-        source: opts.lockSourceOverride ?? parsed.source,
-        sourceType: parsed.kind === 'github' ? 'github' : 'https',
-        sourceUrl: opts.lockSourceUrlOverride ?? parsed.canonicalSourceUrl,
-        skillPath: skill.skillPath,
-        installedAt: existingInstalledAt,
-        updatedAt: nowIso,
-      };
-    }
-    await writeLockFileAtomic(agentsDir, lockPath, lockData);
-
-    return { installed: stagedSkills.map((item) => item.skill.name), archiveUrl: resolvedArchiveUrl };
-  } catch (err) {
-    for (let i = swapped.length - 1; i >= 0; i -= 1) {
-      const entry = swapped[i]!;
-      await rm(entry.destPath, { recursive: true, force: true }).catch(() => {});
-      if (entry.backupPath) {
-        await rename(entry.backupPath, entry.destPath).catch(() => {});
-      }
-    }
-    throw err;
-  } finally {
-    await rm(stagingRoot, { recursive: true, force: true }).catch(() => {});
+  const discovered = await discoverSkillsInExtractedTree(
+    repoRoot,
+    realRepoRoot,
+    input.parsed.kind === 'github' ? input.parsed.subpath : undefined,
+    fallbackRootName,
+  );
+  if (discovered.length === 0) {
+    throw new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, `no_skills_found_in_source:${input.parsed.source}`);
   }
+
+  let selected: DiscoveredSkillCandidate[];
+  if (input.updateTargets && input.updateTargets.length > 0) {
+    selected = input.updateTargets.map((target) => bindUpdateCandidate(discovered, target.targetName, target.lockEntry));
+  } else {
+    selected = selectAddCandidates(discovered, input.requestedNames);
+  }
+
+  const plans: PreparedStagePlan[] = [];
+  for (const skill of selected) {
+    if (!isAgentSkillName(skill.name)) {
+      throw new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, `invalid_discovered_skill_name:${skill.name}`);
+    }
+    const stagedPath = join(input.stagingGroupDir, 'staged', skill.name);
+    await copyDirNoSymlinks(skill.sourceDir, stagedPath, realRepoRoot);
+    plans.push({
+      skillName: skill.name,
+      stagedPath,
+      lockSource: input.lockSourceOverride ?? input.parsed.source,
+      lockSourceType: input.parsed.kind === 'github' ? 'github' : 'https',
+      lockSourceUrl: input.lockSourceUrlOverride ?? input.parsed.canonicalSourceUrl,
+      skillPath: skill.skillPath,
+    });
+  }
+  return plans;
 }
 
 async function runNativeRemove(
   names: readonly string[],
   homeDir: string,
+  fsOps: NativeFsOps = {},
 ): Promise<AgentSkillsNativeResult> {
   if (names.length === 0 || !names.every(isAgentSkillName)) {
     return { ok: false, error: AGENT_SKILLS_ERROR.INVALID_REQUEST, output: 'Invalid skill names for remove.' };
   }
-  const { agentsDir, realHome, skillsDir, realSkillsDir } = await ensureSafeSkillsRootDirs(homeDir);
-  const removed: string[] = [];
+  const { realHome, agentsDir, skillsDir, realSkillsDir } = await ensureSafeSkillsRootDirs(homeDir);
+  const lockPath = join(homeDir, ...AGENT_SKILLS_LOCK_FILE_SEGMENTS);
+  const lockData = await readLockFileStrict(lockPath, realHome, fsOps);
+  const lstatFn = fsOps.lstat ?? lstat;
 
+  const removeTargets: Array<{ name: string; candidatePath: string }> = [];
+  const seenTargets = new Set<string>();
   for (const name of names) {
+    if (seenTargets.has(name)) continue;
+    seenTargets.add(name);
     if (name.includes('/') || name.includes('\\') || name.includes('..') || !isAgentSkillName(name)) {
       return { ok: false, error: AGENT_SKILLS_ERROR.INVALID_REQUEST, output: `Unsafe skill name: ${name}` };
     }
@@ -1447,7 +1915,7 @@ async function runNativeRemove(
     }
     let st;
     try {
-      st = await lstat(candidate);
+      st = await lstatFn(candidate);
     } catch (err) {
       if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') continue;
       throw err;
@@ -1457,34 +1925,43 @@ async function runNativeRemove(
       if (realTarget && !isWithinRealRoot(realTarget, realHome, process.platform)) {
         return { ok: false, error: AGENT_SKILLS_ERROR.INVALID_REQUEST, output: `Refusing to remove symlink escaping home: ${name}` };
       }
-      await unlink(candidate);
-      removed.push(name);
+      removeTargets.push({ name, candidatePath: candidate });
       continue;
     }
     const realTarget = await realpath(candidate);
     if (!isWithinRealRoot(realTarget, realSkillsDir, process.platform) || dirname(realTarget) !== realSkillsDir) {
       return { ok: false, error: AGENT_SKILLS_ERROR.INVALID_REQUEST, output: `Refusing to remove target outside skills root: ${name}` };
     }
-    await rm(candidate, { recursive: true, force: true });
-    removed.push(name);
+    removeTargets.push({ name, candidatePath: candidate });
   }
 
-  const lockPath = join(homeDir, ...AGENT_SKILLS_LOCK_FILE_SEGMENTS);
-  const lockData = await readLockFileFull(lockPath);
-  let lockChanged = false;
-  for (const name of names) {
-    if (Object.prototype.hasOwnProperty.call(lockData.skills, name)) {
-      delete lockData.skills[name];
-      lockChanged = true;
-    }
-  }
-  if (lockChanged) {
-    await writeLockFileAtomic(agentsDir, lockPath, lockData);
+  const missingLockRemovals = names.filter((n) => !removeTargets.some((t) => t.name === n) && Object.prototype.hasOwnProperty.call(lockData.skills, n));
+  if (removeTargets.length === 0 && missingLockRemovals.length === 0) {
+    return { ok: true, output: 'No matching installed skills found.' };
   }
 
+  const stagingRoot = join(agentsDir, `.tmp-remove-${randomUUID()}`);
+  await mkdir(stagingRoot, { recursive: true });
+  await commitSkillTransactions({
+    agentsDir,
+    skillsDir,
+    lockPath,
+    initialLockData: lockData,
+    stagingRoot,
+    removeTargets,
+    fsOps,
+  });
+
+  if (missingLockRemovals.length > 0 && removeTargets.length === 0) {
+    const refreshedLock = await readLockFileStrict(lockPath, realHome, fsOps);
+    for (const name of missingLockRemovals) delete refreshedLock.skills[name];
+    await writeLockFileAtomic(agentsDir, lockPath, refreshedLock, fsOps);
+  }
+
+  const removedNames = [...removeTargets.map((t) => t.name), ...missingLockRemovals];
   return {
     ok: true,
-    output: removed.length > 0 ? `Removed ${removed.join(', ')}` : 'No matching installed skills found.',
+    output: removedNames.length > 0 ? `Removed ${removedNames.join(', ')}` : 'No matching installed skills found.',
   };
 }
 
@@ -1495,7 +1972,7 @@ function buildUpdateSourceFromLock(entry: Record<string, unknown>): {
 } | null {
   const rawSource = typeof entry.source === 'string' ? entry.source.trim() : '';
   const rawSourceUrl = typeof entry.sourceUrl === 'string' ? entry.sourceUrl.trim() : '';
-  const rawSkillPath = typeof entry.skillPath === 'string' ? entry.skillPath.trim() : '';
+  const rawSkillPath = normalizeLockSkillPath(entry.skillPath) ?? '';
 
   const candidate = rawSource || rawSourceUrl;
   if (!candidate) return null;
@@ -1503,14 +1980,12 @@ function buildUpdateSourceFromLock(entry: Record<string, unknown>): {
   if (parsed.kind === 'unsupported' && rawSourceUrl && rawSourceUrl !== candidate) {
     parsed = parseNativeAgentSkillSource(rawSourceUrl);
   }
-  // If old CLI stored owner/repo + skillPath="skills/foo/SKILL.md" without subpath, derive subpath cleanly
   if (parsed.kind === 'github' && !parsed.subpath && rawSkillPath) {
-    const cleanRel = rawSkillPath.replace(/\\/gu, '/').replace(/^\/+/u, '');
-    const stripped = cleanRel.endsWith(`/${AGENT_SKILL_FILE_NAME}`)
-      ? cleanRel.slice(0, -(AGENT_SKILL_FILE_NAME.length + 1))
-      : cleanRel === AGENT_SKILL_FILE_NAME
+    const stripped = rawSkillPath.endsWith(`/${AGENT_SKILL_FILE_NAME}`)
+      ? rawSkillPath.slice(0, -(AGENT_SKILL_FILE_NAME.length + 1))
+      : rawSkillPath === AGENT_SKILL_FILE_NAME
         ? ''
-        : cleanRel;
+        : rawSkillPath;
     if (stripped) {
       try {
         parsed = {
@@ -1531,17 +2006,19 @@ async function runNativeUpdate(
     homeDir: string;
     env: NodeJS.ProcessEnv;
     fetchImpl?: typeof fetch;
+    httpsRequestImpl?: HttpsRequestFn;
     lookupHost?: HostLookupFn;
     signal?: AbortSignal;
+    fsOps?: NativeFsOps;
   },
 ): Promise<AgentSkillsNativeResult> {
+  const { realHome, agentsDir, skillsDir } = await ensureSafeSkillsRootDirs(opts.homeDir);
   const lockPath = join(opts.homeDir, ...AGENT_SKILLS_LOCK_FILE_SEGMENTS);
-  const lockData = await readLockFileFull(lockPath);
-  const skillsDir = join(resolve(opts.homeDir), ...AGENT_SKILLS_DIRECTORY_SEGMENTS);
+  const lockData = await readLockFileStrict(lockPath, realHome, opts.fsOps);
 
   let targets: string[];
   if (names && names.length > 0) {
-    targets = [...names];
+    targets = [...new Set(names)];
   } else {
     targets = [];
     for (const name of Object.keys(lockData.skills)) {
@@ -1564,7 +2041,7 @@ async function runNativeUpdate(
     parsed: Extract<ParsedNativeSkillSource, { kind: 'github' | 'archive' }>;
     lockSource: string;
     lockSourceUrl?: string;
-    names: string[];
+    updateTargets: Array<{ targetName: string; lockEntry: Record<string, unknown> }>;
   }>();
   const fallbackNames: string[] = [];
 
@@ -1599,6 +2076,7 @@ async function runNativeUpdate(
       };
     }
     if (spec.parsed.kind === 'unsupported') {
+      await assertSourceUrlSafeForCliFallback(spec.sourceUrl ?? spec.source, resolveEffectiveLookupHost(opts));
       fallbackNames.push(name);
       continue;
     }
@@ -1611,36 +2089,76 @@ async function runNativeUpdate(
         parsed: spec.parsed,
         lockSource: spec.source,
         ...(spec.sourceUrl ? { lockSourceUrl: spec.sourceUrl } : {}),
-        names: [],
+        updateTargets: [],
       };
       groups.set(key, group);
     }
-    group.names.push(name);
+    group.updateTargets.push({ targetName: name, lockEntry: entry });
   }
 
-  const updated: string[] = [];
-  for (const group of groups.values()) {
-    const res = await installParsedSourceNative(group.parsed, group.names, {
-      ...opts,
-      lockSourceOverride: group.lockSource,
-      ...(group.lockSourceUrl ? { lockSourceUrlOverride: group.lockSourceUrl } : {}),
-    });
-    updated.push(...res.installed);
-  }
-
-  if (fallbackNames.length > 0 && updated.length === 0) {
+  if (groups.size === 0 && fallbackNames.length > 0) {
     return { ok: false, output: '', fallbackToCli: true, fallbackNames };
   }
-  return {
-    ok: true,
-    output: updated.length > 0 ? `Updated ${updated.join(', ')}` : 'No managed skills updated.',
-    ...(fallbackNames.length > 0 ? { fallbackToCli: true, fallbackNames } : {}),
-  };
+
+  // Stage ALL native groups BEFORE committing ANY directory swap or lockfile update.
+  const stagingRoot = join(agentsDir, `.tmp-install-${randomUUID()}`);
+  await mkdir(stagingRoot, { recursive: true });
+  const rmFn = opts.fsOps?.rm ?? rm;
+  let txStarted = false;
+
+  try {
+    const allPlans: PreparedStagePlan[] = [];
+    let groupIdx = 0;
+    for (const group of groups.values()) {
+      groupIdx += 1;
+      const groupPlans = await prepareSourceStagePlans({
+        parsed: group.parsed,
+        updateTargets: group.updateTargets,
+        stagingGroupDir: join(stagingRoot, `group-${groupIdx}`),
+        lockSourceOverride: group.lockSource,
+        lockSourceUrlOverride: group.lockSourceUrl,
+        env: opts.env,
+        fetchImpl: opts.fetchImpl,
+        httpsRequestImpl: opts.httpsRequestImpl,
+        lookupHost: opts.lookupHost,
+        signal: opts.signal,
+      });
+      for (const plan of groupPlans) {
+        if (allPlans.some((existing) => existing.skillName === plan.skillName)) {
+          throw new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, `ambiguous_skill_match:${plan.skillName}`);
+        }
+        allPlans.push(plan);
+      }
+    }
+
+    txStarted = true;
+    await commitSkillTransactions({
+      agentsDir,
+      skillsDir,
+      lockPath,
+      initialLockData: lockData,
+      stagingRoot,
+      stagePlans: allPlans,
+      fsOps: opts.fsOps,
+    });
+
+    const updated = allPlans.map((p) => p.skillName);
+    return {
+      ok: true,
+      output: updated.length > 0 ? `Updated ${updated.join(', ')}` : 'No managed skills updated.',
+      ...(fallbackNames.length > 0 ? { fallbackToCli: true, fallbackNames } : {}),
+    };
+  } finally {
+    if (!txStarted) {
+      await rmFn(stagingRoot, { recursive: true, force: true }).catch(() => {});
+    }
+  }
 }
 
 /**
  * Pure Node.js Agent Skills installer/updater/remover (no npx/npm/git required).
- * Returns `fallbackToCli: true` only when a source format genuinely requires the upstream CLI.
+ * Returns `fallbackToCli: true` only when a source format genuinely requires the upstream CLI
+ * and passes remote HTTPS + DNS safety admission.
  */
 export async function runAgentSkillsNative(
   request: Omit<AgentSkillsRunRequest, 'type' | 'requestId'>,
@@ -1649,11 +2167,14 @@ export async function runAgentSkillsNative(
   const homeDir = options.homeDir ?? homedir();
   const env = options.env ?? process.env;
   const timeoutMs = options.timeoutMs ?? AGENT_SKILLS_LIMITS.RUN_TIMEOUT_MS;
+  if (timeoutMs <= 0) {
+    return { ok: false, error: AGENT_SKILLS_ERROR.TIMEOUT, output: 'Skills operation timeout budget exhausted.' };
+  }
   const signal = buildAbortSignal(timeoutMs);
 
   try {
     if (request.action === AGENT_SKILLS_ACTION.REMOVE) {
-      return await runNativeRemove(request.names ?? [], homeDir);
+      return await runNativeRemove(request.names ?? [], homeDir, options.fsOps);
     }
 
     if (request.action === AGENT_SKILLS_ACTION.UPDATE) {
@@ -1661,8 +2182,10 @@ export async function runAgentSkillsNative(
         homeDir,
         env,
         fetchImpl: options.fetchImpl,
+        httpsRequestImpl: options.httpsRequestImpl,
         lookupHost: options.lookupHost,
         signal,
+        fsOps: options.fsOps,
       });
     }
 
@@ -1677,19 +2200,48 @@ export async function runAgentSkillsNative(
         };
       }
       if (parsed.kind === 'unsupported') {
+        await assertSourceUrlSafeForCliFallback(source, resolveEffectiveLookupHost(options));
         return { ok: false, output: '', fallbackToCli: true };
       }
-      const { installed } = await installParsedSourceNative(parsed, request.names, {
-        homeDir,
-        env,
-        fetchImpl: options.fetchImpl,
-        lookupHost: options.lookupHost,
-        signal,
-      });
-      return {
-        ok: true,
-        output: `Installed ${installed.join(', ')}`,
-      };
+
+      const { realHome, agentsDir, skillsDir } = await ensureSafeSkillsRootDirs(homeDir);
+      const lockPath = join(homeDir, ...AGENT_SKILLS_LOCK_FILE_SEGMENTS);
+      const initialLockData = await readLockFileStrict(lockPath, realHome, options.fsOps);
+      const stagingRoot = join(agentsDir, `.tmp-install-${randomUUID()}`);
+      await mkdir(stagingRoot, { recursive: true });
+      const rmFn = options.fsOps?.rm ?? rm;
+      let txStarted = false;
+
+      try {
+        const plans = await prepareSourceStagePlans({
+          parsed,
+          requestedNames: request.names,
+          stagingGroupDir: join(stagingRoot, 'group-1'),
+          env,
+          fetchImpl: options.fetchImpl,
+          httpsRequestImpl: options.httpsRequestImpl,
+          lookupHost: options.lookupHost,
+          signal,
+        });
+        txStarted = true;
+        await commitSkillTransactions({
+          agentsDir,
+          skillsDir,
+          lockPath,
+          initialLockData,
+          stagingRoot,
+          stagePlans: plans,
+          fsOps: options.fsOps,
+        });
+        return {
+          ok: true,
+          output: `Installed ${plans.map((p) => p.skillName).join(', ')}`,
+        };
+      } finally {
+        if (!txStarted) {
+          await rmFn(stagingRoot, { recursive: true, force: true }).catch(() => {});
+        }
+      }
     }
 
     return { ok: false, error: AGENT_SKILLS_ERROR.INVALID_REQUEST, output: 'Unsupported skills action.' };
