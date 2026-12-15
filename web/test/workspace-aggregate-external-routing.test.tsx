@@ -1613,4 +1613,171 @@ describe('Workspace Aggregate external routing P0 regressions', () => {
     });
     expect(screen.getByTestId('session-pane-deck_shared_a').getAttribute('data-pending-prefill')).toBe('');
   }, 15_000);
+
+  it('Round 5 P0 #2 (CE3 pinned A-before-B): 403 whole-server probes A (no sub) then opens actual parent B, shows sub-window, and delivers quote once', async () => {
+    const now = Date.now();
+    const subRow = {
+      subSessionId: 'shared1',
+      sessionName: 'deck_sub_shared1',
+      parentSessionName: 'deck_shared_b',
+      title: 'Shared Sub 1',
+      agentType: 'claude-code',
+      state: 'idle',
+      runtimeType: 'process',
+    };
+    sharedEntriesState.push(
+      {
+        id: 'share-whole-403',
+        serverId: 'srv-shared',
+        serverName: 'Partner Box',
+        ownerUserId: 'owner-2',
+        ownerUsername: 'alice',
+        target: { kind: 'server', serverId: 'srv-shared' },
+        targetLabel: 'Partner Box',
+        role: 'participant',
+        status: 'active',
+        createdAt: now,
+      },
+      {
+        id: 'share-main-a',
+        serverId: 'srv-shared',
+        serverName: 'Partner Box',
+        ownerUserId: 'owner-2',
+        ownerUsername: 'alice',
+        target: { kind: 'main', sessionName: 'deck_shared_a' },
+        targetLabel: 'Shared A',
+        role: 'participant',
+        status: 'active',
+        createdAt: now,
+      },
+      {
+        id: 'share-main-b',
+        serverId: 'srv-shared',
+        serverName: 'Partner Box',
+        ownerUserId: 'owner-2',
+        ownerUsername: 'alice',
+        target: { kind: 'main', sessionName: 'deck_shared_b' },
+        targetLabel: 'Shared B',
+        role: 'participant',
+        status: 'active',
+        createdAt: now,
+      },
+    );
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-shared', sessionName: 'deck_shared_a', serverName: 'Partner Box', label: 'Shared A', project: 'shared-a', agentType: 'claude-code', addedAt: 1 },
+          { serverId: 'srv-shared', sessionName: 'deck_shared_b', serverName: 'Partner Box', label: 'Shared B', project: 'shared-b', agentType: 'claude-code', addedAt: 2 },
+        ],
+      },
+      t: now,
+    }));
+
+    sharedOpenOverrides.set('server:srv-shared', async () => makeJsonResponse({ error: 'forbidden' }, 403));
+    sharedOpenOverrides.set('deck_shared_a', async () => makeJsonResponse({
+      server: { id: 'srv-shared', name: 'Partner Box', status: 'active', lastHeartbeatAt: now },
+      target: { serverId: 'srv-shared', kind: 'main', sessionName: 'deck_shared_a' },
+      coverage: { effectiveRole: 'participant', historyCutoffAt: 0, nextCoverageRecheckAt: null, coveringShareIds: ['share-main-a'], primaryShareId: 'share-main-a', authorizedAt: now },
+      sessions: [{ sessionName: 'deck_shared_a', title: 'Shared A', state: 'idle', agentType: 'claude-code' }],
+      subSessions: [],
+    }));
+    sharedOpenOverrides.set('deck_shared_b', async () => makeJsonResponse({
+      server: { id: 'srv-shared', name: 'Partner Box', status: 'active', lastHeartbeatAt: now },
+      target: { serverId: 'srv-shared', kind: 'main', sessionName: 'deck_shared_b' },
+      coverage: { effectiveRole: 'participant', historyCutoffAt: 0, nextCoverageRecheckAt: null, coveringShareIds: ['share-main-b'], primaryShareId: 'share-main-b', authorizedAt: now },
+      sessions: [{ sessionName: 'deck_shared_b', title: 'Shared B', state: 'idle', agentType: 'claude-code' }],
+      subSessions: [subRow],
+    }));
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    });
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent('deck:navigate', {
+        detail: { serverId: 'srv-shared', session: 'deck_sub_shared1', quote: 'ce3-a-before-b', preferWorkspaceAggregate: true },
+      }));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_shared_b').getAttribute('data-active')).toBe('true');
+      expect(screen.queryByTestId('session-pane-deck_shared_a')?.getAttribute('data-active')).not.toBe('true');
+      expect(screen.getByTestId('subsession-window-shared1').getAttribute('data-visible')).toBe('true');
+      const prefill = screen.getByTestId('subsession-window-shared1').getAttribute('data-pending-prefill') ?? '';
+      expect(prefill).toContain('> ce3-a-before-b');
+      expect(prefill.split('> ce3-a-before-b').length - 1).toBe(1);
+    });
+    expect(openedShareTargets.some((t) => t.kind === 'main' && t.sessionName === 'deck_shared_a')).toBe(true);
+    expect(openedShareTargets.some((t) => t.kind === 'main' && t.sessionName === 'deck_shared_b')).toBe(true);
+  }, 15_000);
+
+  it('Round 5 P0 #2 (CE3 miss): when A grant excludes target sub-session and B is unshared after 403 whole-server, fails closed without opening A or leaking quote', async () => {
+    const now = Date.now();
+    sharedEntriesState.push(
+      {
+        id: 'share-whole-403',
+        serverId: 'srv-shared',
+        serverName: 'Partner Box',
+        ownerUserId: 'owner-2',
+        ownerUsername: 'alice',
+        target: { kind: 'server', serverId: 'srv-shared' },
+        targetLabel: 'Partner Box',
+        role: 'participant',
+        status: 'active',
+        createdAt: now,
+      },
+      {
+        id: 'share-main-a',
+        serverId: 'srv-shared',
+        serverName: 'Partner Box',
+        ownerUserId: 'owner-2',
+        ownerUsername: 'alice',
+        target: { kind: 'main', sessionName: 'deck_shared_a' },
+        targetLabel: 'Shared A',
+        role: 'participant',
+        status: 'active',
+        createdAt: now,
+      },
+    );
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-shared', sessionName: 'deck_shared_a', serverName: 'Partner Box', label: 'Shared A', project: 'shared-a', agentType: 'claude-code', addedAt: 1 },
+          { serverId: 'srv-shared', sessionName: 'deck_shared_b', serverName: 'Partner Box', label: 'Shared B', project: 'shared-b', agentType: 'claude-code', addedAt: 2 },
+        ],
+      },
+      t: now,
+    }));
+
+    sharedOpenOverrides.set('server:srv-shared', async () => makeJsonResponse({ error: 'forbidden' }, 403));
+    sharedOpenOverrides.set('deck_shared_a', async () => makeJsonResponse({
+      server: { id: 'srv-shared', name: 'Partner Box', status: 'active', lastHeartbeatAt: now },
+      target: { serverId: 'srv-shared', kind: 'main', sessionName: 'deck_shared_a' },
+      coverage: { effectiveRole: 'participant', historyCutoffAt: 0, nextCoverageRecheckAt: null, coveringShareIds: ['share-main-a'], primaryShareId: 'share-main-a', authorizedAt: now },
+      sessions: [{ sessionName: 'deck_shared_a', title: 'Shared A', state: 'idle', agentType: 'claude-code' }],
+      subSessions: [],
+    }));
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    });
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent('deck:navigate', {
+        detail: { serverId: 'srv-shared', session: 'deck_sub_shared1', quote: 'ce3-miss-no-leak', preferWorkspaceAggregate: true },
+      }));
+    });
+    await waitFor(() => {
+      expect(screen.getAllByText('Session unavailable').length).toBeGreaterThan(0);
+    });
+    expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    expect(screen.queryByTestId('session-pane-deck_shared_a')).toBeNull();
+    expect(screen.queryByTestId('subsession-window-shared1')).toBeNull();
+  }, 15_000);
 });
