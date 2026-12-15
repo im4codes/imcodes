@@ -206,5 +206,69 @@ describe('shared entry normalization and old-peer compatibility', () => {
     fetchSpy.mockClear();
     await expect(openSharedEntry({ kind: 'server', serverId: '   ' })).rejects.toBeInstanceOf(ApiError);
     expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Non-prefixed subsession sessionName -> never coerced into invalid subsession target or deck_sub_undefined;
+    // summary falls back to valid server target and openSharedEntry rejects locally with ApiError(400) before POST.
+    const nonPrefixed = normalizeSharedEntrySummary({
+      id: 'share-non-prefixed',
+      serverId: 'srv-1',
+      target: { kind: 'subsession', serverId: 'srv-1', sessionName: 'other' },
+    });
+    expect(nonPrefixed.target).toEqual({ kind: 'server', serverId: 'srv-1' });
+    expect(nonPrefixed.targetLabel).toBe('srv-1');
+    await expect(
+      openSharedEntry({ kind: 'subsession', serverId: 'srv-1', sessionName: 'other' } as any),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Double-prefixed deck_sub_deck_sub_foo -> summary falls back to server, openSharedEntry throws 400 locally
+    const doublePrefixed = normalizeSharedEntrySummary({
+      id: 'share-double-prefix',
+      serverId: 'srv-1',
+      target: { kind: 'subsession', serverId: 'srv-1', sessionName: 'deck_sub_deck_sub_foo' },
+    });
+    expect(doublePrefixed.target).toEqual({ kind: 'server', serverId: 'srv-1' });
+    await expect(
+      openSharedEntry({ kind: 'subsession', serverId: 'srv-1', sessionName: 'deck_sub_deck_sub_foo' } as any),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Invalid raw subSessionId (deck_sub_foo) & conflicting identifiers -> summary falls back to server, openSharedEntry throws 400 locally
+    const invalidRawId = normalizeSharedEntrySummary({
+      id: 'share-invalid-raw',
+      serverId: 'srv-1',
+      target: { kind: 'subsession', serverId: 'srv-1', subSessionId: 'deck_sub_foo' },
+    });
+    expect(invalidRawId.target).toEqual({ kind: 'server', serverId: 'srv-1' });
+    await expect(
+      openSharedEntry({ kind: 'subsession', serverId: 'srv-1', subSessionId: 'deck_sub_foo' }),
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      openSharedEntry({ kind: 'subsession', serverId: 'srv-1', subSessionId: 'w1', sessionName: 'deck_sub_w1' } as any),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Valid legacy format with sessionName: 'deck_sub_w9' & non-empty subSessionDisplayName preserves display name and normalizes cleanly
+    const validLegacyWithDisplay = normalizeSharedEntrySummary({
+      id: 'share-legacy-display',
+      serverId: 'srv-1',
+      target: { kind: 'subsession', serverId: '', sessionName: 'deck_sub_w9', subSessionDisplayName: ' Worker 9 ' },
+    });
+    expect(validLegacyWithDisplay.target).toEqual({
+      kind: 'subsession',
+      serverId: 'srv-1',
+      subSessionId: 'w9',
+      subSessionDisplayName: 'Worker 9',
+    });
+    await openSharedEntry({
+      kind: 'subsession',
+      serverId: 'srv-1',
+      sessionName: 'deck_sub_w9',
+      subSessionDisplayName: ' Worker 9 ',
+    } as any);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(postedBody!)).toEqual({
+      target: { kind: 'subsession', serverId: 'srv-1', subSessionId: 'w9', subSessionDisplayName: 'Worker 9' },
+    });
   });
 });

@@ -113,6 +113,7 @@ import {
   type SupervisorDefaultsEffectiveScope,
 } from '@shared/supervision-config.js';
 import { normalizeSupervisionExecutionConfig } from '@shared/supervision-execution-pool.js';
+import { normalizeShareTargetInput } from '@shared/tab-sharing.js';
 import type { ShareGrantSummary, ShareRole, ShareTarget } from './tab-sharing-ui.js';
 import {
   TASK_PAIR_CLOSE_ERROR,
@@ -2552,60 +2553,45 @@ export interface SharedEntrySummary {
   accountBadge?: string;
 }
 
-function sanitizeShareTarget(value: unknown, fallbackServerId = ''): ShareTarget {
+function normalizeSanitizedShareTarget(
+  value: unknown,
+  fallbackServerId = '',
+): { ok: true; target: ShareTarget } | { ok: false; serverId: string } {
   const cleanFallbackServerId = typeof fallbackServerId === 'string' ? fallbackServerId.trim() : '';
   const raw = value && typeof value === 'object' ? value as Record<string, unknown> : {};
   const rawServerId = typeof raw.serverId === 'string' ? raw.serverId.trim() : '';
   const serverId = rawServerId || cleanFallbackServerId;
-  const kind = raw.kind;
-  if (kind === 'main') {
-    const sessionName = typeof raw.sessionName === 'string' ? raw.sessionName.trim() : '';
-    if (sessionName) {
-      return { kind: 'main', serverId, sessionName };
-    }
-    return { kind: 'server', serverId };
+  if (!serverId) {
+    return { ok: false, serverId: '' };
   }
-  if (kind === 'subsession') {
-    const subSessionId = typeof raw.subSessionId === 'string' ? raw.subSessionId.trim() : '';
-    const sessionName = typeof raw.sessionName === 'string' ? raw.sessionName.trim() : '';
+  const normalized = normalizeShareTargetInput({ ...raw, serverId });
+  if (!normalized.ok) {
+    return { ok: false, serverId };
+  }
+  if (normalized.target.kind === 'subsession') {
     const subSessionDisplayName = typeof raw.subSessionDisplayName === 'string' && raw.subSessionDisplayName.trim()
       ? raw.subSessionDisplayName.trim()
       : undefined;
-    if (subSessionId) {
-      return {
-        kind: 'subsession',
-        serverId,
-        subSessionId,
+    return {
+      ok: true,
+      target: {
+        ...normalized.target,
         ...(subSessionDisplayName ? { subSessionDisplayName } : {}),
-      };
-    }
-    if (sessionName) {
-      // Preserve server-accepted subsession fallback by stripping empty subSessionId and deriving id if needed
-      const derivedSubId = sessionName.startsWith('deck_sub_') ? sessionName.slice('deck_sub_'.length) : '';
-      if (derivedSubId) {
-        return {
-          kind: 'subsession',
-          serverId,
-          subSessionId: derivedSubId,
-          ...(subSessionDisplayName ? { subSessionDisplayName } : {}),
-        };
-      }
-      return {
-        kind: 'subsession',
-        serverId,
-        sessionName,
-        ...(subSessionDisplayName ? { subSessionDisplayName } : {}),
-      } as unknown as ShareTarget;
-    }
-    return { kind: 'server', serverId };
+      },
+    };
   }
-  return { kind: 'server', serverId };
+  return { ok: true, target: normalized.target };
+}
+
+function sanitizeShareTarget(value: unknown, fallbackServerId = ''): ShareTarget {
+  const normalized = normalizeSanitizedShareTarget(value, fallbackServerId);
+  return normalized.ok ? normalized.target : { kind: 'server', serverId: normalized.serverId };
 }
 
 function shareTargetFallbackLabel(target: ShareTarget): string {
   if (target.kind === 'server') return target.serverId;
   if (target.kind === 'main') return target.sessionName;
-  return target.subSessionDisplayName || `deck_sub_${target.subSessionId}`;
+  return target.subSessionDisplayName || (target.subSessionId ? `deck_sub_${target.subSessionId}` : target.serverId);
 }
 
 export function normalizeSharedEntrySummary(value: unknown): SharedEntrySummary {
@@ -2732,10 +2718,11 @@ export async function openSharedEntry(
   target: ShareTarget,
   opts?: OpenSharedEntryOptions,
 ): Promise<OpenSharedEntryResponse> {
-  const sanitizedTarget = sanitizeShareTarget(target, target?.serverId);
-  if (!sanitizedTarget.serverId) {
+  const normalized = normalizeSanitizedShareTarget(target, target?.serverId);
+  if (!normalized.ok) {
     throw new ApiError(400, JSON.stringify({ error: 'invalid_body' }));
   }
+  const sanitizedTarget = normalized.target;
   const timeoutMs = opts?.timeoutMs ?? DEFAULT_SHARED_ENTRY_OPEN_TIMEOUT_MS;
   const controller = new AbortController();
   let timedOut = false;

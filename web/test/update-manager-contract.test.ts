@@ -4075,4 +4075,276 @@ describe('update manager', () => {
     await waitFor(() => expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBe('15'));
     expect(downloadMock).not.toHaveBeenCalled();
   });
+
+  it('isolates ci vs fallback in getFailedUpdate rollback across conflicting meta/activeOwner/nextOwner records and allows trusted-owner-only rollback', async () => {
+    const storedByKey = new Map<string, string>();
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      storedByKey.set(key, value);
+    });
+    (globalThis as any).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'pub-native-1',
+      buildTime: '2026-05-01T00:00:00.000Z',
+      edition: 'public',
+    };
+    (globalThis as any).__IMCODES_EDITION__ = 'public';
+    getServerUrlMock.mockResolvedValue('https://conflict.example.com');
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'pub-native-1', buildTime: '2026-05-01T00:00:00.000Z', edition: 'public' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 20,
+          sha256: 'd'.repeat(64),
+          url: '/api/updates/ci20.zip',
+          buildTime: '2026-05-02T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+
+    // 1. Cross-source conflict: meta has ci (no version), activeOwner has fallback v123456.
+    // Must reject bundle-B by ID and clear activeOwner, WITHOUT writing 123456 into ci or fallback poison!
+    storedByKey.set(
+      'deck_ota_bundle_meta:bundle-B-cross-source',
+      JSON.stringify({
+        origin: 'https://conflict.example.com',
+        edition: 'public',
+        versionSource: 'ci',
+      }),
+    );
+    storedByKey.set(
+      'deck_ota_active_owner',
+      JSON.stringify({
+        origin: 'https://conflict.example.com',
+        edition: 'public',
+        versionSource: 'fallback',
+        version: 123456,
+        bundleId: 'bundle-B-cross-source',
+      }),
+    );
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' }, native: '1.5' });
+    getFailedUpdateMock.mockResolvedValueOnce({ bundle: { id: 'bundle-B-cross-source', version: '' } });
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-ci-20' });
+
+    const { initUpdateManager: initCrossSource } = await import('../src/update-manager.js');
+    await initCrossSource();
+    await waitFor(() => expect(downloadMock).toHaveBeenCalledTimes(1));
+    expect(storedByKey.get('deck_ota_rejected_version:public:https://conflict.example.com')).toBeUndefined();
+    expect(storedByKey.get('deck_ota_rejected_version:fallback:public:https://conflict.example.com')).toBeUndefined();
+    expect(storedByKey.get('deck_ota_active_owner')).toBe('');
+
+    // 2. Version conflict across meta/owner and native failed bundle version -> reject ID only, never poison
+    vi.resetModules();
+    downloadMock.mockClear();
+    storedByKey.clear();
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'pub-native-1', buildTime: '2026-05-01T00:00:00.000Z', edition: 'public' }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    }));
+    storedByKey.set(
+      'deck_ota_bundle_meta:bundle-ver-conflict',
+      JSON.stringify({
+        origin: 'https://conflict.example.com',
+        edition: 'public',
+        versionSource: 'ci',
+        version: 9,
+      }),
+    );
+    storedByKey.set(
+      'deck_ota_active_owner',
+      JSON.stringify({
+        origin: 'https://conflict.example.com',
+        edition: 'public',
+        versionSource: 'ci',
+        version: 10,
+        bundleId: 'bundle-ver-conflict',
+      }),
+    );
+    getFailedUpdateMock.mockResolvedValueOnce({ bundle: { id: 'bundle-ver-conflict', version: '9' } });
+    const { initUpdateManager: initVerConflict } = await import('../src/update-manager.js');
+    await initVerConflict();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(storedByKey.get('deck_ota_rejected_version:public:https://conflict.example.com')).toBeUndefined();
+    expect(storedByKey.get('deck_ota_active_owner')).toBe('');
+
+    // 3. Dual-owner conflict: activeOwner and nextOwner both carry the same failed bundleId with conflicting origin/source -> reject ID only, clear both
+    vi.resetModules();
+    storedByKey.clear();
+    storedByKey.set(
+      'deck_ota_active_owner',
+      JSON.stringify({
+        origin: 'https://conflict.example.com',
+        edition: 'public',
+        versionSource: 'ci',
+        version: 15,
+        bundleId: 'bundle-dual-owner',
+      }),
+    );
+    storedByKey.set(
+      'deck_ota_next_owner',
+      JSON.stringify({
+        origin: 'https://conflict.example.com',
+        edition: 'public',
+        versionSource: 'fallback',
+        version: 15,
+        bundleId: 'bundle-dual-owner',
+      }),
+    );
+    getFailedUpdateMock.mockResolvedValueOnce({ bundle: { id: 'bundle-dual-owner', version: '15' } });
+    const { initUpdateManager: initDualConflict } = await import('../src/update-manager.js');
+    await initDualConflict();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(storedByKey.get('deck_ota_rejected_version:public:https://conflict.example.com')).toBeUndefined();
+    expect(storedByKey.get('deck_ota_rejected_version:fallback:public:https://conflict.example.com')).toBeUndefined();
+    expect(storedByKey.get('deck_ota_active_owner')).toBe('');
+    expect(storedByKey.get('deck_ota_next_owner')).toBe('');
+
+    // 4. Trusted owner only (missing meta, matching nextOwner) -> poisons strictly that owner's sequence
+    vi.resetModules();
+    storedByKey.clear();
+    storedByKey.set(
+      'deck_ota_next_owner',
+      JSON.stringify({
+        origin: 'https://conflict.example.com',
+        edition: 'public',
+        versionSource: 'fallback',
+        version: 1796009999,
+        bundleId: 'bundle-owner-only',
+      }),
+    );
+    getFailedUpdateMock.mockResolvedValueOnce({ bundle: { id: 'bundle-owner-only', version: '1796009999' } });
+    const { initUpdateManager: initOwnerOnly } = await import('../src/update-manager.js');
+    await initOwnerOnly();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(storedByKey.get('deck_ota_next_owner')).toBe('');
+    expect(storedByKey.get('deck_ota_rejected_version:public:https://conflict.example.com')).toBeUndefined();
+    expect(JSON.parse(storedByKey.get('deck_ota_rejected_version:fallback:public:https://conflict.example.com')!)).toEqual({
+      rejectedVersion: 1796009999,
+    });
+  });
+
+  it('preserves non-corrupt legacy pre-provenance active bundles without attributing them to currentOrigin while cancelling unprovenanced next bundles and confirming matched activeOwner', async () => {
+    const storedByKey = new Map<string, string>();
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      storedByKey.set(key, value);
+    });
+    (globalThis as any).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'pub-native-1',
+      buildTime: '2026-05-01T00:00:00.000Z',
+      edition: 'public',
+    };
+    (globalThis as any).__IMCODES_EDITION__ = 'public';
+    getServerUrlMock.mockResolvedValue('https://unprov.example.com');
+    getFailedUpdateMock.mockResolvedValue(null);
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'legacy-newer',
+            buildTime: '2026-05-03T00:00:00.000Z',
+            edition: 'public',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 5,
+          sha256: 'e'.repeat(64),
+          url: '/api/updates/v5.zip',
+          buildTime: '2026-05-04T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+
+    // 1. Legacy pre-provenance active bundle (missing meta, no activeOwner, valid buildTime > builtin, no next):
+    //    allows boot without writing deck_ota_version/activeOwner and lets checkForUpdate stage v5 cleanly.
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'legacy-no-meta', version: '99' }, native: '1.5' });
+    getNextBundleMock.mockResolvedValue(null);
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-v5-fresh' });
+    const { initUpdateManager: initLegacyNoNext } = await import('../src/update-manager.js');
+    await initLegacyNoNext();
+    expect(resetBundleMock).not.toHaveBeenCalled();
+    expect(notifyAppReadyMock).toHaveBeenCalledTimes(1);
+    expect(storedByKey.get('deck_ota_version:public:https://unprov.example.com')).toBeUndefined();
+    expect(storedByKey.get('deck_ota_active_owner')).toBeUndefined();
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-v5-fresh' }));
+
+    // 2. Unprovenanced queued next bundle is still rejected/cancelled & deleted even when active is legacy pre-provenance
+    vi.resetModules();
+    resetBundleMock.mockClear();
+    deleteBundleMock.mockClear();
+    notifyAppReadyMock.mockClear();
+    nextBundleMock.mockClear();
+    downloadMock.mockClear();
+    storedByKey.clear();
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'legacy-bad-next', version: '99' }, native: '1.5' });
+    let subSimNext: { id: string } | null = { id: 'unusable-next-bundle' };
+    getNextBundleMock.mockImplementation(async () => subSimNext);
+    nextBundleMock.mockImplementation(async ({ id }: { id: string }) => {
+      subSimNext = id === 'builtin' ? null : { id };
+    });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'legacy-newer', buildTime: '2026-05-03T00:00:00.000Z', edition: 'public' }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    }));
+    const { initUpdateManager: initUnusableNext } = await import('../src/update-manager.js');
+    await initUnusableNext();
+    expect(nextBundleMock).toHaveBeenCalledWith({ id: 'legacy-bad-next' });
+    expect(deleteBundleMock).toHaveBeenCalledWith({ id: 'unusable-next-bundle' });
+    expect(resetBundleMock).not.toHaveBeenCalled();
+    expect(notifyAppReadyMock).toHaveBeenCalledTimes(1);
+    expect(storedByKey.get('deck_ota_version:public:https://unprov.example.com')).toBeUndefined();
+    subSimNext = null;
+
+    // 3. Missing meta WITH matching valid activeOwner confirms version & checks cross-origin mismatch
+    vi.resetModules();
+    resetBundleMock.mockClear();
+    deleteBundleMock.mockClear();
+    notifyAppReadyMock.mockClear();
+    storedByKey.clear();
+    storedByKey.set(
+      'deck_ota_active_owner',
+      JSON.stringify({
+        origin: 'https://unprov.example.com',
+        edition: 'public',
+        versionSource: 'ci',
+        version: 5,
+        bundleId: 'trusted-owner-active-5',
+      }),
+    );
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'trusted-owner-active-5', version: '5' }, native: '1.5' });
+    getNextBundleMock.mockResolvedValue(null);
+    const { initUpdateManager: initTrustedOwner } = await import('../src/update-manager.js');
+    await initTrustedOwner();
+    expect(resetBundleMock).not.toHaveBeenCalled();
+    expect(notifyAppReadyMock).toHaveBeenCalledTimes(1);
+    expect(storedByKey.get('deck_ota_version:public:https://unprov.example.com')).toBe('5');
+
+    // Switching server origin while booted inside activeOwner-only bundle triggers cross-origin reset & clears version
+    vi.resetModules();
+    resetBundleMock.mockClear();
+    notifyAppReadyMock.mockClear();
+    getServerUrlMock.mockResolvedValue('https://other.example.com');
+    const { initUpdateManager: initOwnerCrossOrigin } = await import('../src/update-manager.js');
+    await initOwnerCrossOrigin();
+    expect(resetBundleMock).toHaveBeenCalledWith({ toLastSuccessful: false });
+    expect(notifyAppReadyMock).not.toHaveBeenCalled();
+    expect(storedByKey.get('deck_ota_version:public:https://unprov.example.com')).toBe('');
+  });
 });

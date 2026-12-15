@@ -1330,9 +1330,6 @@ async function reconcileNativeFailedUpdateRollback(
   const provenanceStatus = await readBundleProvenanceStatus(failedId, Preferences);
   const activeOwner = await readOtaOwner(ACTIVE_OWNER_SLOT, Preferences);
   const nextOwner = await readOtaOwner(NEXT_OWNER_SLOT, Preferences);
-  const matchedOwner = activeOwner?.bundleId === failedId
-    ? activeOwner
-    : (nextOwner?.bundleId === failedId ? nextOwner : null);
 
   if (activeOwner?.bundleId === failedId) {
     await clearOtaOwnerIfBundleMatches(ACTIVE_OWNER_SLOT, failedId, Preferences);
@@ -1341,35 +1338,83 @@ async function reconcileNativeFailedUpdateRollback(
     await clearOtaOwnerIfBundleMatches(NEXT_OWNER_SLOT, failedId, Preferences);
   }
   rejectedBundleIds.add(failedId);
+  setPendingOtaUpdateReady(null);
 
-  // Never poison any origin unless verified provenance or matching owner slot
-  // proves which (origin, edition, versionSource) owned this failed bundle ID.
+  // Never poison any origin unless verified provenance / matching owner slots
+  // mutually agree on (origin, edition, versionSource) and positive version.
   if (provenanceStatus.status === 'corrupt') {
     return;
   }
-  const failedMeta = provenanceStatus.status === 'valid' ? provenanceStatus.meta : null;
-  const ownerOrigin = failedMeta?.origin ?? matchedOwner?.origin ?? '';
-  const ownerEdition = failedMeta?.edition ?? matchedOwner?.edition;
-  const ownerVersionSource = failedMeta?.versionSource ?? matchedOwner?.versionSource ?? 'ci';
-  if (!ownerOrigin || !ownerEdition) {
+
+  interface FailedAttributionRecord {
+    origin: string;
+    edition: EnterpriseEdition;
+    versionSource: OtaVersionSource;
+    version: number;
+  }
+
+  const records: FailedAttributionRecord[] = [];
+  if (provenanceStatus.status === 'valid') {
+    const meta = provenanceStatus.meta;
+    records.push({
+      origin: meta.origin,
+      edition: meta.edition,
+      versionSource: meta.versionSource ?? 'ci',
+      version: typeof meta.version === 'number' && Number.isFinite(meta.version) && meta.version > 0 ? meta.version : 0,
+    });
+  }
+  if (activeOwner?.bundleId === failedId) {
+    records.push({
+      origin: activeOwner.origin,
+      edition: activeOwner.edition,
+      versionSource: activeOwner.versionSource ?? 'ci',
+      version: typeof activeOwner.version === 'number' && Number.isFinite(activeOwner.version) && activeOwner.version > 0
+        ? activeOwner.version
+        : 0,
+    });
+  }
+  if (nextOwner?.bundleId === failedId) {
+    records.push({
+      origin: nextOwner.origin,
+      edition: nextOwner.edition,
+      versionSource: nextOwner.versionSource ?? 'ci',
+      version: typeof nextOwner.version === 'number' && Number.isFinite(nextOwner.version) && nextOwner.version > 0
+        ? nextOwner.version
+        : 0,
+    });
+  }
+  if (records.length === 0) {
     return;
   }
-  if (
-    failedMeta
-    && matchedOwner
-    && (failedMeta.origin !== matchedOwner.origin || failedMeta.edition !== matchedOwner.edition)
-  ) {
+
+  const origins = new Set(records.map((r) => r.origin));
+  const editions = new Set(records.map((r) => r.edition));
+  const versionSources = new Set(records.map((r) => r.versionSource));
+  if (origins.size !== 1 || editions.size !== 1 || versionSources.size !== 1) {
+    return;
+  }
+
+  const ownerOrigin = records[0].origin;
+  const ownerEdition = records[0].edition;
+  const ownerVersionSource = records[0].versionSource;
+  if (!ownerOrigin || !ownerEdition) {
     return;
   }
 
   const nativeVersion = parseVersionNumber(
     typeof failedRes?.bundle?.version === 'string' ? failedRes.bundle.version : undefined,
   );
-  const poisonVersion = failedMeta?.version && failedMeta.version > 0
-    ? failedMeta.version
-    : (matchedOwner?.version && matchedOwner.version > 0 ? matchedOwner.version : nativeVersion);
+  const recordVersions = new Set(records.map((r) => r.version).filter((v) => v > 0));
+  if (recordVersions.size > 1) {
+    return;
+  }
+  const agreedRecordVersion = recordVersions.size === 1 ? [...recordVersions][0] : 0;
+  if (agreedRecordVersion > 0 && nativeVersion > 0 && agreedRecordVersion !== nativeVersion) {
+    return;
+  }
+
+  const poisonVersion = agreedRecordVersion > 0 ? agreedRecordVersion : nativeVersion;
   failedRollbackCandidateKeys.add(incompatibleCandidateKey(ownerOrigin, failedId));
-  setPendingOtaUpdateReady(null);
   if (poisonVersion > 0) {
     await persistOtaPoison({
       origin: ownerOrigin,
@@ -1447,9 +1492,21 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
   isBuiltinActive = false;
 
   const Preferences = preferencesMod ?? (await import('@capacitor/preferences')).Preferences;
+  const activeOwnerAtStart = await readOtaOwner(ACTIVE_OWNER_SLOT, Preferences);
+  const matchedActiveOwner = activeOwnerAtStart?.bundleId === activeId ? activeOwnerAtStart : null;
   const nextOwnerAtStart = await readOtaOwner(NEXT_OWNER_SLOT, Preferences);
   const provenanceStatus = await readBundleProvenanceStatus(activeId, Preferences);
   const bundleMeta = provenanceStatus.status === 'valid' ? provenanceStatus.meta : null;
+  const effectiveActiveMeta: OtaBundleProvenance | null =
+    bundleMeta
+    ?? (provenanceStatus.status === 'missing' && matchedActiveOwner
+      ? {
+          origin: matchedActiveOwner.origin,
+          edition: matchedActiveOwner.edition,
+          versionSource: matchedActiveOwner.versionSource,
+          ...(matchedActiveOwner.version > 0 ? { version: matchedActiveOwner.version } : {}),
+        }
+      : null);
   const localBuildResult = await readLocalBuildInfoResult();
   const activeBuild = localBuildResult.status === 'valid' ? localBuildResult.info : null;
   const activeMs = parseBuildTimeMs(activeBuild);
@@ -1461,9 +1518,11 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
     ? parseOptionalStrictEdition(localBuildResult.raw)
     : null;
   const activeBuildEdition = parsedActiveBuildEdition?.status === 'valid' ? parsedActiveBuildEdition.edition : null;
-  const activeEdition = activeBuildEdition ?? bundleMeta?.edition ?? compiledEdition;
+  const activeEdition = activeBuildEdition ?? effectiveActiveMeta?.edition ?? compiledEdition;
   const currentOrigin = normalizeServerOrigin((await getServerUrl().catch(() => '')) || '');
-  const originMismatched = Boolean(bundleMeta?.origin && currentOrigin && bundleMeta.origin !== currentOrigin);
+  const originMismatched = Boolean(
+    effectiveActiveMeta?.origin && currentOrigin && effectiveActiveMeta.origin !== currentOrigin,
+  );
   const cap = (globalThis as any).Capacitor;
   const missingSpeechBridge = typeof cap?.isPluginAvailable === 'function'
     && !cap.isPluginAvailable(STREAMING_SPEECH_PLUGIN_NAME)
@@ -1473,7 +1532,7 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
   const editionMismatched = localBuildResult.status === 'corrupt'
     || provenanceStatus.status === 'corrupt'
     || (activeBuildEdition !== null && activeBuildEdition !== compiledEdition)
-    || (bundleMeta?.edition !== undefined && bundleMeta.edition !== compiledEdition);
+    || (effectiveActiveMeta?.edition !== undefined && effectiveActiveMeta.edition !== compiledEdition);
   const sameEditionAsBuiltin = activeEdition === builtinEdition;
   const isIncompatible = rejectedBundleIds.has(activeId)
     || Number.isNaN(activeMs)
@@ -1484,15 +1543,15 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
   if (isIncompatible) {
     rejectedBundleIds.add(activeId);
     const rawVersion = typeof current?.bundle?.version === 'string' ? current.bundle.version.trim() : '';
-    const parsedVersion = bundleMeta?.version ?? (rawVersion ? parseInt(rawVersion, 10) : 0);
+    const parsedVersion = effectiveActiveMeta?.version ?? (rawVersion ? parseInt(rawVersion, 10) : 0);
     await clearOtaOwnerIfBundleMatches(ACTIVE_OWNER_SLOT, activeId, Preferences);
     const resetOk = await resetBundleToBuiltin(CapacitorUpdater, activeId, {
       deleteBundle: true,
-      poison: bundleMeta?.origin && parsedVersion > 0
+      poison: effectiveActiveMeta?.origin && parsedVersion > 0
         ? {
-            origin: bundleMeta.origin,
-            edition: bundleMeta.edition ?? resolveLocalEdition(activeBuild),
-            versionSource: bundleMeta.versionSource ?? 'ci',
+            origin: effectiveActiveMeta.origin,
+            edition: effectiveActiveMeta.edition ?? resolveLocalEdition(activeBuild),
+            versionSource: effectiveActiveMeta.versionSource ?? 'ci',
             version: parsedVersion,
           }
         : null,
@@ -1506,17 +1565,22 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
     return false;
   }
 
-  if (originMismatched && bundleMeta?.origin) {
+  if (originMismatched && effectiveActiveMeta?.origin) {
     // Active OTA bundle belongs to a different server origin than the currently selected server:
     // clear its non-rejected installed-version cache BEFORE reset() (because native reset()
     // destroys the JS context immediately and may never resolve its Promise).
-    await clearInstalledOtaVersion(bundleMeta.origin, bundleMeta.edition, Preferences, bundleMeta.versionSource ?? 'ci');
+    await clearInstalledOtaVersion(
+      effectiveActiveMeta.origin,
+      effectiveActiveMeta.edition,
+      Preferences,
+      effectiveActiveMeta.versionSource ?? 'ci',
+    );
     const activeOwner = await readOtaOwner(ACTIVE_OWNER_SLOT, Preferences);
-    if (activeOwner && (activeOwner.bundleId === activeId || activeOwner.origin === bundleMeta.origin)) {
+    if (activeOwner && (activeOwner.bundleId === activeId || activeOwner.origin === effectiveActiveMeta.origin)) {
       await clearOtaOwnerIfBundleMatches(ACTIVE_OWNER_SLOT, activeOwner.bundleId, Preferences);
     }
     const latestOrigin = normalizeServerOrigin((await getServerUrl().catch(() => '')) || '');
-    if (latestOrigin && latestOrigin !== bundleMeta.origin) {
+    if (latestOrigin && latestOrigin !== effectiveActiveMeta.origin) {
       if (nextOwnerAtStart && nextOwnerAtStart.origin !== latestOrigin) {
         await clearInstalledOtaVersion(
           nextOwnerAtStart.origin,
@@ -1536,28 +1600,29 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
     return false;
   }
 
-  // Active OTA bundle is compatible AND has verified matching provenance (origin, edition):
-  // ONLY then confirm it as installed in Preferences (never attribute an unprovenanced bundle to currentOrigin).
+  // Active OTA bundle passed compatibility/edition/origin checks.
+  // Confirm it in Preferences ONLY when verified provenance or matching active owner exists
+  // (legacy pre-provenance bundles with missing provenance and no matching owner remain unattributed).
   setResetGuardState(activeId, 'none');
-  const confirmedVersion = bundleMeta?.version ?? 0;
-  const confirmedVersionSource = bundleMeta?.versionSource ?? 'ci';
+  const confirmedVersion = effectiveActiveMeta?.version ?? 0;
+  const confirmedVersionSource = effectiveActiveMeta?.versionSource ?? 'ci';
   if (
-    bundleMeta
+    effectiveActiveMeta
     && currentOrigin
-    && bundleMeta.origin === currentOrigin
-    && bundleMeta.edition === compiledEdition
+    && effectiveActiveMeta.origin === currentOrigin
+    && effectiveActiveMeta.edition === compiledEdition
     && confirmedVersion > 0
   ) {
     try {
       await Preferences.set({
-        key: otaVersionStorageKey(currentOrigin, bundleMeta.edition, confirmedVersionSource),
+        key: otaVersionStorageKey(currentOrigin, effectiveActiveMeta.edition, confirmedVersionSource),
         value: String(confirmedVersion),
       });
       await writeOtaOwner(
         ACTIVE_OWNER_SLOT,
         {
           origin: currentOrigin,
-          edition: bundleMeta.edition,
+          edition: effectiveActiveMeta.edition,
           versionSource: confirmedVersionSource,
           version: confirmedVersion,
           bundleId: activeId,
@@ -1579,7 +1644,7 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
   return await reconcilePendingNextBundleOnColdStart(CapacitorUpdater, Preferences, {
     activeId,
     isBuiltin: false,
-    activeMeta: bundleMeta,
+    activeMeta: effectiveActiveMeta,
     activeBuild,
     activeMs,
     storedBuiltin,
