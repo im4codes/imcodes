@@ -52,13 +52,13 @@ export function SplitView({ tasks, onAbort, onRetry }: SplitViewProps) {
             <div
               key={task.id}
               class="split-view__item split-view__item--review"
-              style={{ background: 'rgba(255, 255, 255, 0.045)', borderRadius: '8px', border: '1px solid rgba(255, 255, 255, 0.12)', padding: '12px' }}
+              style={{ background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.045))', borderRadius: '8px', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))', padding: '12px' }}
             >
               <div style={{ marginBottom: '10px' }}>
-                <span style={{ fontSize: '12px', color: '#94a3b8' }}>{task.title}</span>
+                <span style={{ fontSize: '12px', color: 'var(--light-text-muted, #94a3b8)' }}>{task.title}</span>
                 <span
                   class="badge"
-                  style={{ marginLeft: '8px', background: 'rgba(56, 189, 248, 0.16)', color: '#7dd3fc', fontSize: '10px' }}
+                  style={{ marginLeft: '8px', background: 'rgba(56, 189, 248, 0.16)', color: 'var(--light-info, #7dd3fc)', fontSize: '10px' }}
                 >
                   {task.state === 'code_review' ? 'Code Review' : 'Design Review'}
                 </span>

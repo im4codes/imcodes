@@ -108,8 +108,8 @@ export function ModelCombobox({
                 width: '100%',
                 padding: '7px 10px',
                 border: 0,
-                background: option === value ? 'rgba(56, 189, 248, 0.16)' : 'transparent',
-                color: '#e2e8f0',
+                background: option === value ? 'var(--light-bg-active, rgba(56, 189, 248, 0.16))' : 'transparent',
+                color: 'var(--light-text, #e2e8f0)',
                 textAlign: 'left',
                 cursor: 'pointer',
               }}

@@ -1130,7 +1130,7 @@ export function SessionSettingsDialog({
 
         {canControlAutomaticSupervision && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 10 }}>
-            <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 12, color: '#cbd5e1', cursor: (saving || !supervisorDefaultsLoadedOk) ? 'default' : 'pointer' }}>
+            <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 12, color: 'var(--light-text-secondary, #cbd5e1)', cursor: (saving || !supervisorDefaultsLoadedOk) ? 'default' : 'pointer' }}>
               <input
                 type="checkbox"
                 data-testid="device-override-toggle"
@@ -1165,7 +1165,7 @@ export function SessionSettingsDialog({
         />
 
         {canControlAutomaticSupervision && supervisorDefaultsLoadFailed && (
-          <div style={{ color: '#fbbf24', fontSize: 12, display: 'flex', alignItems: 'center', gap: 8 }} role="alert">
+          <div style={{ color: 'var(--light-warn, #fbbf24)', fontSize: 12, display: 'flex', alignItems: 'center', gap: 8 }} role="alert">
             <span>{t('session.supervision.defaultsLoadFailed')}</span>
             <button
               type="button"
@@ -1183,7 +1183,7 @@ export function SessionSettingsDialog({
         )}
 
         {supervisorDefaultsExecutionPools.primaryDevelopmentPool.configs.length === 0 && (
-          <div style={{ color: '#fbbf24', fontSize: 12 }}>
+          <div style={{ color: 'var(--light-warn, #fbbf24)', fontSize: 12 }}>
             {t('session.supervision.validation.modelRequired')}
           </div>
         )}
@@ -1199,13 +1199,13 @@ export function SessionSettingsDialog({
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div class="session-settings-audit-severities" data-testid="audit-blocking-severities">
-              <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 4 }}>{t('session.supervision.auditBlockingSeverities')}</div>
-              <div style={{ fontSize: 11, color: '#64748b', marginBottom: 6 }}>{t('session.supervision.auditBlockingSeveritiesHelp')}</div>
+              <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', marginBottom: 4 }}>{t('session.supervision.auditBlockingSeverities')}</div>
+              <div style={{ fontSize: 11, color: 'var(--light-text-muted, #64748b)', marginBottom: 6 }}>{t('session.supervision.auditBlockingSeveritiesHelp')}</div>
               {AUDIT_SEVERITY_LEVELS.map((level) => {
                 const checked = supervisionAuditBlockingSeverities.includes(level);
                 const locked = level === 'P0';
                 return (
-                  <label key={level} style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 12, color: '#cbd5e1', marginBottom: 4 }}>
+                  <label key={level} style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 12, color: 'var(--light-text-secondary, #cbd5e1)', marginBottom: 4 }}>
                     <input
                       type="checkbox"
                       data-testid={`audit-blocking-severity-${level}`}
@@ -1223,16 +1223,16 @@ export function SessionSettingsDialog({
                     />
                     <span>
                       <strong>{level}</strong>{' '}
-                      <span style={{ color: '#94a3b8' }} data-testid={`audit-blocking-severity-description-${level}`}>{t(`session.supervision.auditSeverity.${level}`)}</span>
+                      <span style={{ color: 'var(--light-text-muted, #94a3b8)' }} data-testid={`audit-blocking-severity-description-${level}`}>{t(`session.supervision.auditSeverity.${level}`)}</span>
                     </span>
                   </label>
                 );
               })}
               <div
                 data-testid="audit-non-finding-policy"
-                style={{ marginTop: 8, padding: '8px 10px', borderRadius: 6, background: 'rgba(255, 255, 255, 0.045)', border: '1px solid rgba(255, 255, 255, 0.10)', color: '#94a3b8', fontSize: 11, lineHeight: 1.5 }}
+                style={{ marginTop: 8, padding: '8px 10px', borderRadius: 6, background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.045))', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.10))', color: 'var(--light-text-muted, #94a3b8)', fontSize: 11, lineHeight: 1.5 }}
               >
-                <strong style={{ color: '#cbd5e1' }}>{t('session.supervision.auditNonFindingTitle')}</strong>
+                <strong style={{ color: 'var(--light-text-secondary, #cbd5e1)' }}>{t('session.supervision.auditNonFindingTitle')}</strong>
                 <div>{t('session.supervision.auditNonFindingHelp')}</div>
               </div>
             </div>
@@ -1253,13 +1253,13 @@ export function SessionSettingsDialog({
       </div>
 
       {hasInvalidPersistedSupervision && (
-        <div style={{ color: '#fbbf24', fontSize: 12 }}>
+        <div style={{ color: 'var(--light-warn, #fbbf24)', fontSize: 12 }}>
           {t('session.supervision.invalidStoredConfig')}
         </div>
       )}
     </div>
   ) : (
-    <div style={{ color: '#fca5a5', fontSize: 12 }}>
+    <div style={{ color: 'var(--light-danger, #fca5a5)', fontSize: 12 }}>
       {t('session.supervision.unsupported')}
     </div>
   );

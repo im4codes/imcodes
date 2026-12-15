@@ -1738,7 +1738,7 @@ export function VoiceOverlay({
             class="voice-overlay-error"
             data-testid="voice-remote-fallback-notice"
             role="status"
-            style={{ background: 'rgba(245, 158, 11, 0.12)', borderColor: 'rgba(245, 158, 11, 0.25)', color: '#fcd34d' }}
+            style={{ background: 'rgba(245, 158, 11, 0.12)', borderColor: 'rgba(245, 158, 11, 0.25)', color: 'var(--light-warn, #fcd34d)' }}
           >
             <span class="voice-overlay-error-text">
               {t('voice.remote_fallback_notice')}

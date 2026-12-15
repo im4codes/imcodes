@@ -220,7 +220,7 @@ export function SharedVoiceSection() {
             flexWrap: 'wrap',
           }}
         >
-          <span style={{ fontSize: '12px', color: '#fcd34d' }}>
+          <span style={{ fontSize: '12px', color: 'var(--light-warn, #fcd34d)' }}>
             {t('settings.shared_voice_primary_offline')}
           </span>
           <button
@@ -326,7 +326,7 @@ export function SharedVoiceSection() {
                         style={{
                           fontSize: '11px',
                           fontWeight: 600,
-                          color: '#7dd3fc',
+                          color: 'var(--light-info, #7dd3fc)',
                           background: 'rgba(56, 189, 248, 0.14)',
                           borderRadius: 4,
                           padding: '1px 6px',
@@ -534,7 +534,7 @@ export function SharedVoiceSection() {
                 background: 'rgba(245, 158, 11, 0.12)',
                 border: '1px solid rgba(245, 158, 11, 0.28)',
                 fontSize: '11px',
-                color: '#fcd34d',
+                color: 'var(--light-warn, #fcd34d)',
               }}
             >
               {t('settings.shared_voice_asr_encryption_warn')}
@@ -721,7 +721,7 @@ export function SharedVoiceSection() {
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                   <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--light-text, #e2e8f0)' }}>{asrEnvDefault.name}</span>
-                  <span style={{ fontSize: '11px', color: '#7dd3fc', background: 'rgba(56, 189, 248, 0.14)', borderRadius: 4, padding: '1px 6px' }}>
+                  <span style={{ fontSize: '11px', color: 'var(--light-info, #7dd3fc)', background: 'rgba(56, 189, 248, 0.14)', borderRadius: 4, padding: '1px 6px' }}>
                     {asrEnvDefault.model}
                   </span>
                   <span style={{ fontSize: '11px', color: 'var(--light-text-secondary, #cbd5e1)', background: 'rgba(148, 163, 184, 0.14)', borderRadius: 4, padding: '1px 6px' }}>
@@ -764,7 +764,7 @@ export function SharedVoiceSection() {
                   <div style={{ minWidth: 0, flex: '1 1 200px' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                       <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--light-text, #e2e8f0)' }}>{svc.name}</span>
-                      <span style={{ fontSize: '11px', color: '#7dd3fc', background: 'rgba(56, 189, 248, 0.14)', borderRadius: 4, padding: '1px 6px' }}>
+                      <span style={{ fontSize: '11px', color: 'var(--light-info, #7dd3fc)', background: 'rgba(56, 189, 248, 0.14)', borderRadius: 4, padding: '1px 6px' }}>
                         {svc.model}
                       </span>
                     </div>

@@ -16479,7 +16479,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             gap: '8px',
             padding: '6px 12px',
             fontSize: 12,
-            color: '#fecaca',
+            color: 'var(--light-danger, #fecaca)',
             background: 'rgba(239,68,68,0.14)',
             border: '1px solid rgba(239,68,68,0.3)',
             borderRadius: 6,

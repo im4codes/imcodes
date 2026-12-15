@@ -4150,9 +4150,9 @@ export function FileBrowser({
                   <span class="fb-changes-item-dir">{relPath !== name ? relPath.replace('/' + name, '') : ''}</span>
                   {(f.additions != null || f.deletions != null) && (
                     <span class="fb-changes-item-stats">
-                      {f.additions ? <span style={{ color: '#4ade80' }}>+{f.additions}</span> : null}
+                      {f.additions ? <span style={{ color: 'var(--light-success, #4ade80)' }}>+{f.additions}</span> : null}
                       {f.additions && f.deletions ? ' ' : ''}
-                      {f.deletions ? <span style={{ color: '#f87171' }}>-{f.deletions}</span> : null}
+                      {f.deletions ? <span style={{ color: 'var(--light-danger, #f87171)' }}>-{f.deletions}</span> : null}
                     </span>
                   )}
                 </div>

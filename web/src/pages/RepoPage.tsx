@@ -1882,8 +1882,8 @@ function RepoPageInner({ ws, sessionId, projectDir, serverId, callbackTargets, f
         <div class="repo-detail-badges">
           {detail.reviewDecision && <span class="repo-badge" style={{ borderColor: reviewColor, color: reviewColor }}>{detail.reviewDecision}</span>}
           {detail.checksStatus !== 'none' && <span class="repo-badge" style={{ borderColor: checksColor, color: checksColor }}>{t(`repo.checks_${detail.checksStatus}`)}</span>}
-          {detail.mergeable === true && <span class="repo-badge" style={{ borderColor: '#4ade80', color: '#4ade80' }}>{t('repo.mergeable')}</span>}
-          {detail.mergeable === false && <span class="repo-badge" style={{ borderColor: '#ef4444', color: '#ef4444' }}>{t('repo.conflicts')}</span>}
+          {detail.mergeable === true && <span class="repo-badge" style={{ borderColor: 'var(--light-success, #4ade80)', color: 'var(--light-success, #4ade80)' }}>{t('repo.mergeable')}</span>}
+          {detail.mergeable === false && <span class="repo-badge" style={{ borderColor: 'var(--light-danger, #ef4444)', color: 'var(--light-danger, #ef4444)' }}>{t('repo.conflicts')}</span>}
         </div>
         {renderDiffStats(
           detail.additions,

@@ -111,16 +111,16 @@ function makeTemplateId(scope: RepoCallbackTemplateScope): string {
 function statusColors(status: CallbackStatus): { bg: string; color: string; border: string } {
   switch (status) {
     case 'in_progress':
-      return { bg: 'rgba(59,130,246,0.18)', color: '#93c5fd', border: 'rgba(59,130,246,0.4)' };
+      return { bg: 'rgba(59,130,246,0.18)', color: 'var(--light-info, #93c5fd)', border: 'rgba(59,130,246,0.4)' };
     case 'done':
-      return { bg: 'rgba(34,197,94,0.16)', color: '#86efac', border: 'rgba(34,197,94,0.4)' };
+      return { bg: 'rgba(34,197,94,0.16)', color: 'var(--light-success, #86efac)', border: 'rgba(34,197,94,0.4)' };
     case 'ignored':
       return { bg: 'rgba(100,116,139,0.18)', color: 'var(--light-text-secondary, #cbd5e1)', border: 'rgba(100,116,139,0.4)' };
     case 'failed':
       return { bg: 'rgba(239,68,68,0.18)', color: 'var(--light-danger, #fca5a5)', border: 'rgba(239,68,68,0.45)' };
     case 'pending':
     default:
-      return { bg: 'rgba(245,158,11,0.18)', color: '#fcd34d', border: 'rgba(245,158,11,0.4)' };
+      return { bg: 'rgba(245,158,11,0.18)', color: 'var(--light-warn, #fcd34d)', border: 'rgba(245,158,11,0.4)' };
   }
 }
 
@@ -656,9 +656,9 @@ export function RepoCallbackModal({
               fontSize: 12,
               padding: '8px 10px',
               borderRadius: 6,
-              background: 'rgba(127, 29, 29, 0.28)',
+              background: 'var(--light-danger-bg, rgba(127, 29, 29, 0.28))',
               border: '1px solid rgba(239, 68, 68, 0.4)',
-              color: '#fecaca',
+              color: 'var(--light-danger, #fecaca)',
               minWidth: 0,
               overflowWrap: 'anywhere',
             }}>
@@ -1065,7 +1065,7 @@ export function RepoCallbackModal({
                             style={{
                               fontSize: 12,
                               fontWeight: 500,
-                              color: '#93c5fd',
+                              color: 'var(--light-info, #93c5fd)',
                               flex: 1,
                               minWidth: 'min(140px, 100%)',
                               maxWidth: '100%',
@@ -1087,7 +1087,7 @@ export function RepoCallbackModal({
                             onClick={() => void openCallbackExternalUrl(safeUrl)}
                             style={{
                               fontSize: 10,
-                              color: '#93c5fd',
+                              color: 'var(--light-info, #93c5fd)',
                               background: 'rgba(59,130,246,0.12)',
                               border: '1px solid rgba(59,130,246,0.35)',
                               borderRadius: 4,

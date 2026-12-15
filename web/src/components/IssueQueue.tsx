@@ -65,12 +65,12 @@ export function IssueQueue({ issues, currentIssueId, completedIssues }: IssueQue
   return (
     <div class="issue-queue">
       {/* Stats row */}
-      <div class="issue-queue__stats" style={{ display: 'flex', gap: '16px', padding: '8px 0', fontSize: '12px', color: '#94a3b8', borderBottom: '1px solid #334155', marginBottom: '12px' }}>
-        <span>Completed: <strong style={{ color: '#e2e8f0' }}>{totalCompleted}</strong></span>
-        <span>Failed: <strong style={{ color: '#f87171' }}>{totalFailed}</strong></span>
+      <div class="issue-queue__stats" style={{ display: 'flex', gap: '16px', padding: '8px 0', fontSize: '12px', color: 'var(--light-text-muted, #94a3b8)', borderBottom: '1px solid var(--light-border, #334155)', marginBottom: '12px' }}>
+        <span>Completed: <strong style={{ color: 'var(--light-text, #e2e8f0)' }}>{totalCompleted}</strong></span>
+        <span>Failed: <strong style={{ color: 'var(--light-danger, #f87171)' }}>{totalFailed}</strong></span>
         <span>
           Success Rate:{' '}
-          <strong style={{ color: successRate >= 80 ? '#4ade80' : '#f87171' }}>
+          <strong style={{ color: successRate >= 80 ? 'var(--light-success, #4ade80)' : 'var(--light-danger, #f87171)' }}>
             {successRate}%
           </strong>
         </span>
@@ -82,20 +82,20 @@ export function IssueQueue({ issues, currentIssueId, completedIssues }: IssueQue
           <div class="issue-queue__section-label">Current</div>
           <div
             class="issue-card issue-card--current"
-            style={{ border: '2px solid #3b82f6', borderRadius: '6px', padding: '10px 14px', background: '#0a0f1a', marginBottom: '8px' }}
+            style={{ border: '2px solid #3b82f6', borderRadius: '6px', padding: '10px 14px', background: 'var(--light-bg-elevated, #0a0f1a)', marginBottom: '8px' }}
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
               <PriorityBadge priority={currentIssue.priority} />
-              <span style={{ color: '#60a5fa', fontSize: '11px' }}>#{currentIssue.id}</span>
-              <span class="badge" style={{ background: 'rgba(56, 189, 248, 0.16)', color: '#7dd3fc', fontSize: '10px' }}>
+              <span style={{ color: 'var(--light-info, #60a5fa)', fontSize: '11px' }}>#{currentIssue.id}</span>
+              <span class="badge" style={{ background: 'rgba(56, 189, 248, 0.16)', color: 'var(--light-info, #7dd3fc)', fontSize: '10px' }}>
                 IN PROGRESS
               </span>
             </div>
-            <div style={{ color: '#e2e8f0', fontWeight: 600 }}>{currentIssue.title}</div>
+            <div style={{ color: 'var(--light-text, #e2e8f0)', fontWeight: 600 }}>{currentIssue.title}</div>
             {currentIssue.labels.length > 0 && (
               <div style={{ marginTop: '4px', display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
                 {currentIssue.labels.map((label) => (
-                  <span key={label} class="badge" style={{ background: 'rgba(255, 255, 255, 0.08)', color: '#94a3b8', fontSize: '10px' }}>
+                  <span key={label} class="badge" style={{ background: 'var(--light-bg-muted, rgba(255, 255, 255, 0.08))', color: 'var(--light-text-muted, #94a3b8)', fontSize: '10px' }}>
                     {label}
                   </span>
                 ))}
@@ -113,13 +113,13 @@ export function IssueQueue({ issues, currentIssueId, completedIssues }: IssueQue
             <div
               key={issue.id}
               class="issue-card issue-card--upcoming"
-              style={{ border: `1px solid ${PRIORITY_COLORS[issue.priority] ?? 'rgba(255, 255, 255, 0.14)'}40`, borderRadius: '6px', padding: '8px 12px', background: 'rgba(255, 255, 255, 0.04)', marginBottom: '6px' }}
+              style={{ border: `1px solid ${PRIORITY_COLORS[issue.priority] ?? 'var(--light-border, rgba(255, 255, 255, 0.14))'}40`, borderRadius: '6px', padding: '8px 12px', background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.04))', marginBottom: '6px' }}
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '2px' }}>
                 <PriorityBadge priority={issue.priority} />
-                <span style={{ color: '#64748b', fontSize: '11px' }}>#{issue.id}</span>
+                <span style={{ color: 'var(--light-text-muted, #64748b)', fontSize: '11px' }}>#{issue.id}</span>
               </div>
-              <div style={{ color: '#cbd5e1', fontSize: '13px' }}>{issue.title}</div>
+              <div style={{ color: 'var(--light-text-secondary, #cbd5e1)', fontSize: '13px' }}>{issue.title}</div>
             </div>
           ))}
         </div>

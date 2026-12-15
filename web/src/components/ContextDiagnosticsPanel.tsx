@@ -277,7 +277,7 @@ export function ContextDiagnosticsPanel(props: Props) {
           <StatCard label="Language" value={language.trim() || 'Any'} detail={filePath.trim() || 'No file filter'} />
         </div>
         {loading && <div style={helperTextStyle}>{t('sharedContext.loading')}</div>}
-        {error && <div style={{ color: '#fca5a5' }}>{error}</div>}
+        {error && <div style={{ color: 'var(--light-danger, #fca5a5)' }}>{error}</div>}
       </div>
 
       {diagnostics ? (

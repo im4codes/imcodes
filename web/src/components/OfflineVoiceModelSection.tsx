@@ -170,7 +170,7 @@ export function OfflineVoiceModelSection() {
             style={{
               fontSize: '11px',
               fontWeight: 600,
-              color: '#7dd3fc',
+              color: 'var(--light-info, #7dd3fc)',
               background: 'rgba(56, 189, 248, 0.14)',
               borderRadius: 4,
               padding: '1px 6px',
@@ -185,7 +185,7 @@ export function OfflineVoiceModelSection() {
             style={{
               fontSize: '11px',
               fontWeight: 600,
-              color: '#86efac',
+              color: 'var(--light-success, #86efac)',
               background: 'rgba(34, 197, 94, 0.14)',
               border: '1px solid rgba(34, 197, 94, 0.32)',
               borderRadius: 999,
@@ -315,7 +315,7 @@ export function OfflineVoiceModelSection() {
                 gap: 10,
               }}
             >
-              <div style={{ fontSize: '12px', color: '#fde68a', lineHeight: 1.5 }}>
+              <div style={{ fontSize: '12px', color: 'var(--light-warn, #fde68a)', lineHeight: 1.5 }}>
                 {t('settings.offline_voice_model_cellular_prompt', { sizeMb })}
               </div>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>

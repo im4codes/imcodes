@@ -50,7 +50,7 @@ export function DeleteAccount({ onDeleted }: Props) {
         </button>
       ) : (
         <div>
-          <p style={{ fontSize: 13, color: '#e2e8f0', marginTop: 0, marginBottom: 10 }}>
+          <p style={{ fontSize: 13, color: 'var(--light-text, #e2e8f0)', marginTop: 0, marginBottom: 10 }}>
             {t('account.delete_confirm_prompt')}
           </p>
           <div class="dashboard-inline-form">

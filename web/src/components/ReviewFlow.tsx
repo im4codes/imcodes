@@ -121,7 +121,7 @@ export function ReviewFlow({ coderSession, auditorSession, reviews }: ReviewFlow
                     {formatTime(review.timestamp)}
                   </span>
                 </div>
-                <div style={{ color: '#cbd5e1', fontSize: '12px', lineHeight: 1.5 }}>
+                <div style={{ color: 'var(--light-text-secondary, #cbd5e1)', fontSize: '12px', lineHeight: 1.5 }}>
                   {review.content}
                 </div>
               </div>

@@ -495,7 +495,7 @@ export function DocShareDialog({
                           borderRadius: 999,
                           background: 'rgba(37, 99, 235, 0.18)',
                           border: '1px solid #3b82f6',
-                          color: '#93c5fd',
+                          color: 'var(--light-info, #93c5fd)',
                           fontSize: 11,
                           fontWeight: 500,
                         }}

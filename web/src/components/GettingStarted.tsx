@@ -116,12 +116,12 @@ export function GettingStarted({ keys, onKeyCreated, onDeviceAppeared }: Props) 
 
       {/* Step 2 */}
       <div>
-        <div style={{ fontWeight: 600, marginBottom: 10, color: '#e2e8f0', fontSize: 15 }}>
+        <div style={{ fontWeight: 600, marginBottom: 10, color: 'var(--light-text, #e2e8f0)', fontSize: 15 }}>
           {t('getting_started.step2_title')}
         </div>
         <div class="getting-started-guide-box">
           {copyFallback && (
-            <div class="api-key-banner-hint" style={{ color: '#fbbf24' }}>{t('api_key.clipboard_fallback_hint')}</div>
+            <div class="api-key-banner-hint" style={{ color: 'var(--light-warn, #fbbf24)' }}>{t('api_key.clipboard_fallback_hint')}</div>
           )}
           <DaemonInstallGuide
             commands={commands}

@@ -82,14 +82,14 @@ function RevokeConfirmDialog({
   return (
     <div class="ask-dialog-overlay" onClick={(e) => { if (e.target === e.currentTarget) onCancel(); }}>
       <div class="ask-dialog" style={{ maxWidth: 420 }}>
-        <div style={{ fontSize: 15, fontWeight: 600, color: '#f87171' }}>{t('api_key.revoke_dialog_title')}</div>
+        <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--light-danger, #f87171)' }}>{t('api_key.revoke_dialog_title')}</div>
         {error && <div class="dashboard-error" style={{ marginBottom: 0 }}>{error}</div>}
         {step === 1 ? (
           <>
-            <div style={{ fontSize: 13, color: '#94a3b8', lineHeight: 1.6 }}>
+            <div style={{ fontSize: 13, color: 'var(--light-text-muted, #94a3b8)', lineHeight: 1.6 }}>
               {t('api_key.revoke_dialog_about')}{' '}
-              <code style={{ color: '#f87171', background: 'rgba(255, 255, 255, 0.06)', padding: '2px 6px', borderRadius: 4 }}>{displayName}</code>.<br /><br />
-              <strong style={{ color: '#e2e8f0' }}>{t('api_key.revoke_dialog_warning_strong')}</strong><br />
+              <code style={{ color: 'var(--light-danger, #f87171)', background: 'var(--light-bg-muted, rgba(255, 255, 255, 0.06))', padding: '2px 6px', borderRadius: 4 }}>{displayName}</code>.<br /><br />
+              <strong style={{ color: 'var(--light-text, #e2e8f0)' }}>{t('api_key.revoke_dialog_warning_strong')}</strong><br />
               {t('api_key.revoke_dialog_warning_daemons')}
             </div>
             <div class="ask-actions">

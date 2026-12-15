@@ -19,7 +19,7 @@ const agentStyle: Record<string, string | number> = {
   lineHeight: '20px',
   background: 'rgba(37, 99, 235, 0.2)',
   border: '1px solid rgba(59, 130, 246, 0.4)',
-  color: '#93c5fd',
+  color: 'var(--light-info, #93c5fd)',
   verticalAlign: 'middle',
   maxWidth: 200,
   whiteSpace: 'nowrap' as any,
@@ -29,7 +29,7 @@ const fileStyle: Record<string, string | number> = {
   ...agentStyle,
   background: 'rgba(22, 163, 74, 0.2)',
   border: '1px solid rgba(34, 197, 94, 0.4)',
-  color: '#86efac',
+  color: 'var(--light-success, #86efac)',
 };
 
 const deleteBtnStyle: Record<string, string | number> = {

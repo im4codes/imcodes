@@ -109,7 +109,7 @@ export function TaskCard({ task, priority, onAbort, onRetry }: TaskCardProps) {
 
           <div
             class="task-card__title"
-            style={{ color: '#e2e8f0', fontWeight: 600, fontSize: '13px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
+            style={{ color: 'var(--light-text, #e2e8f0)', fontWeight: 600, fontSize: '13px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}
           >
             {task.title}
           </div>

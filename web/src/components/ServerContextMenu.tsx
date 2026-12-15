@@ -226,7 +226,7 @@ export function RenameServerDialog({ serverName, onConfirm, onCancel }: RenameSe
           readOnly={saving}
           onInput={(e) => { setName(e.currentTarget.value); setFailed(false); }}
         />
-        {failed && <div role="alert" style={{ color: '#fca5a5' }}>{t('server.rename_failed')}</div>}
+        {failed && <div role="alert" style={{ color: 'var(--light-danger, #fca5a5)' }}>{t('server.rename_failed')}</div>}
         <div class="ask-actions">
           <button type="button" class="ask-btn-cancel" onClick={cancel} disabled={saving}>{t('common.cancel')}</button>
           <button type="submit" class="ask-btn-submit" disabled={!canSave || saving}>
@@ -320,11 +320,11 @@ export function EditServerRemarkDialog({
           readOnly={saving}
           onInput={(e) => { setRemark(e.currentTarget.value); setFailed(false); }}
         />
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12, color: !normalized.ok ? '#fca5a5' : '#94a3b8' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12, color: !normalized.ok ? 'var(--light-danger, #fca5a5)' : 'var(--light-text-muted, #94a3b8)' }}>
           <span>{!normalized.ok ? t('server.remark_invalid') : ''}</span>
           <span>{trimmedCount}/{SERVER_REMARK_MAX_CHARS}</span>
         </div>
-        {failed && <div role="alert" style={{ color: '#fca5a5' }}>{t('server.remark_failed')}</div>}
+        {failed && <div role="alert" style={{ color: 'var(--light-danger, #fca5a5)' }}>{t('server.remark_failed')}</div>}
         <div class="ask-actions">
           {initialNormalized && (
             <button
@@ -361,13 +361,13 @@ export function DeleteServerDialog({ serverName, onConfirm, onCancel }: DeleteCo
   return (
     <div class="ask-dialog-overlay" onClick={(e) => { if (e.target === e.currentTarget) onCancel(); }}>
       <div class="ask-dialog" style={{ maxWidth: 400 }}>
-        <div style={{ fontSize: 15, fontWeight: 600, color: '#f87171' }}>{t('server.delete_title', { name: serverName })}</div>
-        <div style={{ fontSize: 13, color: '#94a3b8', lineHeight: 1.6 }}>
+        <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--light-danger, #f87171)' }}>{t('server.delete_title', { name: serverName })}</div>
+        <div style={{ fontSize: 13, color: 'var(--light-text-muted, #94a3b8)', lineHeight: 1.6 }}>
           {t('server.delete_warning')}<br />
-          <strong style={{ color: '#e2e8f0' }}>{t('server.delete_tmux_note')}</strong>{t('server.delete_tmux_suffix')}
+          <strong style={{ color: 'var(--light-text, #e2e8f0)' }}>{t('server.delete_tmux_note')}</strong>{t('server.delete_tmux_suffix')}
         </div>
-        <div style={{ fontSize: 13, color: '#94a3b8', marginBottom: 4 }}>
-          {t('server.delete_confirm_prompt')} <code style={{ color: '#f87171', background: 'rgba(255, 255, 255, 0.06)', padding: '2px 6px', borderRadius: 4 }}>{serverName}</code>
+        <div style={{ fontSize: 13, color: 'var(--light-text-muted, #94a3b8)', marginBottom: 4 }}>
+          {t('server.delete_confirm_prompt')} <code style={{ color: 'var(--light-danger, #f87171)', background: 'var(--light-bg-muted, rgba(255, 255, 255, 0.06))', padding: '2px 6px', borderRadius: 4 }}>{serverName}</code>
         </div>
         <input
           class="ask-custom-input"

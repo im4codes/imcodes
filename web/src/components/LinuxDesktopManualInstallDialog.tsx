@@ -89,8 +89,8 @@ export function LinuxDesktopManualInstallDialog({ machine, onClose }: LinuxDeskt
 
         <div style={{
           position: 'relative',
-          background: 'rgba(0, 0, 0, 0.4)',
-          border: '1px solid var(--border-color, rgba(255,255,255,0.1))',
+          background: 'var(--light-bg-subtle, rgba(0, 0, 0, 0.4))',
+          border: '1px solid var(--light-border, var(--border-color, rgba(255,255,255,0.1)))',
           borderRadius: '8px',
           padding: '12px 14px',
           marginBottom: '16px',
@@ -101,7 +101,7 @@ export function LinuxDesktopManualInstallDialog({ machine, onClose }: LinuxDeskt
             wordBreak: 'break-all',
             fontFamily: 'monospace',
             fontSize: '13px',
-            color: '#e2e8f0',
+            color: 'var(--light-text, #e2e8f0)',
             lineHeight: 1.4,
           }}>
             {command}

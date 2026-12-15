@@ -67,12 +67,12 @@ function isActive(status: string): boolean {
 // ── Styles ─────────────────────────────────────────────────────────────────
 
 const containerStyle: Record<string, string | number> = {
-  background: 'rgba(255, 255, 255, 0.045)',
-  border: '1px solid rgba(255, 255, 255, 0.12)',
+  background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.045))',
+  border: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))',
   borderRadius: 8,
   padding: '10px 14px',
   fontSize: 13,
-  color: '#e2e8f0',
+  color: 'var(--light-text, #e2e8f0)',
 };
 
 const chainRowStyle: Record<string, string | number> = {

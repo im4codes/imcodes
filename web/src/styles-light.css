@@ -16,9 +16,10 @@ html[data-theme="light"] {
   --light-text-secondary: #334155;
   --light-text-muted: #64748b;
   --light-danger: #b91c1c;
-  --light-success: #15803d;
+  --light-danger-bg: #fef2f2;
+  --light-success: #166534;
   --light-info: #0369a1;
-  --light-warn: #b45309;
+  --light-warn: #92400e;
   --light-input-bg: #ffffff;
   --light-border: rgba(15, 23, 42, 0.13);
   --light-border-soft: rgba(15, 23, 42, 0.08);

@@ -15,6 +15,7 @@ const TEST_HTML = `<!doctype html>
   <div id="usage"></div>
   <div id="preview"></div>
   <div id="doc-share"></div>
+  <div id="session-launch"></div>
   <div id="secondary"></div>
 </body>
 </html>`;
@@ -58,6 +59,8 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
     const filePreviewPath = resolve(webRoot, 'src/components/FilePreviewPane.tsx');
     const docSharePath = resolve(webRoot, 'src/components/DocShareDialog.tsx');
     const fontDropdownPath = resolve(webRoot, 'src/components/FontPrefsDropdown.tsx');
+    const sdkModeRecPath = resolve(webRoot, 'src/components/SdkModeRecommendation.tsx');
+    const qwenHintPath = resolve(webRoot, 'src/components/QwenCodingPlanHint.tsx');
 
     const compiled = await build({
       stdin: {
@@ -68,6 +71,8 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
           import FilePreviewPane from ${JSON.stringify(filePreviewPath)};
           import { DocShareDialog } from ${JSON.stringify(docSharePath)};
           import { FontPrefsDropdown, DEFAULT_CHAT_FONT } from ${JSON.stringify(fontDropdownPath)};
+          import { SdkModeRecommendation } from ${JSON.stringify(sdkModeRecPath)};
+          import { QwenCodingPlanHint } from ${JSON.stringify(qwenHintPath)};
 
           window.fetch = async (url) => {
             const s = String(url);
@@ -135,6 +140,23 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 onClose={() => {}}
               />,
               document.getElementById('doc-share'),
+            );
+
+            render(
+              <div class="dialog session-launch-dialog" style="position:static">
+                <div class="dialog-body">
+                  <div id="launch-sdk-rec">
+                    <SdkModeRecommendation agentType="claude-code-sdk" />
+                  </div>
+                  <div id="launch-cli-warn">
+                    <SdkModeRecommendation agentType="claude-code" />
+                  </div>
+                  <div id="launch-qwen-hint">
+                    <QwenCodingPlanHint selected={true} />
+                  </div>
+                </div>
+              </div>,
+              document.getElementById('session-launch'),
             );
 
             document.getElementById('secondary').innerHTML = \`
@@ -260,14 +282,25 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
             return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
           }
           function effectiveBg(el: Element): [number, number, number] {
+            const chain: Array<[number, number, number, number]> = [];
             let cur: Element | null = el;
             while (cur) {
-              const [r, g, b, a] = parseRgba(getComputedStyle(cur).backgroundColor);
-              if (a > 0.15) return [r, g, b];
+              const rgba = parseRgba(getComputedStyle(cur).backgroundColor);
+              if (rgba[3] > 0) chain.push(rgba);
+              if (rgba[3] >= 0.99) break;
               cur = cur.parentElement;
             }
-            const [r, g, b] = parseRgba(getComputedStyle(document.body).backgroundColor);
-            return [r, g, b];
+            const bodyRgba = parseRgba(getComputedStyle(document.body).backgroundColor);
+            let out: [number, number, number] = bodyRgba[3] >= 0.99 ? [bodyRgba[0], bodyRgba[1], bodyRgba[2]] : [255, 255, 255];
+            for (let i = chain.length - 1; i >= 0; i--) {
+              const [r, g, b, a] = chain[i];
+              out = [
+                r * a + out[0] * (1 - a),
+                g * a + out[1] * (1 - a),
+                b * a + out[2] * (1 - a),
+              ];
+            }
+            return out;
           }
           function luminance([r, g, b]: [number, number, number]): number {
             const chan = [r, g, b].map((v) => {
@@ -334,6 +367,12 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
         '.settings-page',
         '.admin-page',
         '.p2p-config-panel',
+        '#launch-sdk-rec [role="note"]',
+        '#launch-sdk-rec [role="note"] strong',
+        '#launch-cli-warn [role="note"]',
+        '#launch-cli-warn [role="note"] strong',
+        '#launch-qwen-hint > div',
+        '#launch-qwen-hint > div > div:nth-child(2)',
       ];
       const darkPreservedSelectors = [
         '.remote-desktop-stage',
@@ -378,6 +417,11 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
       expect(darkReport['.chat-view'].bgLum).toBeLessThan(0.1);
       expect(darkReport['#usage > div'].bgLum).toBeLessThan(0.1);
       expect(darkReport['.global-task-brief-hud'].bgLum).toBeLessThan(0.1);
+      // Confirm dark-mode inline banner text colors stay exact
+      expect(darkReport['#launch-sdk-rec [role="note"] strong'].color).toBe('rgb(134, 239, 172)');
+      expect(darkReport['#launch-sdk-rec [role="note"]'].color).toBe('rgb(187, 247, 208)');
+      expect(darkReport['#launch-cli-warn [role="note"] strong'].color).toBe('rgb(252, 165, 165)');
+      expect(darkReport['#launch-cli-warn [role="note"]'].color).toBe('rgb(254, 202, 202)');
     } finally {
       await browser.close();
     }

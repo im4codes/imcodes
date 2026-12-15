@@ -945,7 +945,7 @@ export function AdvancedWorkflowCanvasEditor({ value, onChange, readOnly }: Adva
 
       {readOnly && (
         <div
-          style={{ fontSize: 12, color: '#fcd34d', lineHeight: 1.4 }}
+          style={{ fontSize: 12, color: 'var(--light-warn, #fcd34d)', lineHeight: 1.4 }}
           data-testid="p2p-editor-readonly-notice"
         >
           {t('p2p.workflow.editor.read_only_notice', 'This workflow uses a future schema and is read-only here.')}
@@ -955,7 +955,7 @@ export function AdvancedWorkflowCanvasEditor({ value, onChange, readOnly }: Adva
       {showNormalizeBanner && (
         <div
           style={{
-            background: 'rgba(255, 255, 255, 0.06)',
+            background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.06))',
             border: '1px solid #f59e0b',
             borderRadius: 6,
             padding: 8,
@@ -964,7 +964,7 @@ export function AdvancedWorkflowCanvasEditor({ value, onChange, readOnly }: Adva
             justifyContent: 'space-between',
             gap: 8,
             fontSize: 12,
-            color: '#fcd34d',
+            color: 'var(--light-warn, #fcd34d)',
           }}
           data-testid="p2p-editor-normalize-banner"
           data-repairs-count={normalizationPreview.repairs.length}
@@ -1015,8 +1015,8 @@ export function AdvancedWorkflowCanvasEditor({ value, onChange, readOnly }: Adva
             onClick={() => adjustZoom(1 / CANVAS_ZOOM_STEP)}
             disabled={clampedZoom <= CANVAS_ZOOM_MIN + 0.001}
             style={{
-              padding: '2px 8px', borderRadius: 4, border: '1px solid rgba(255, 255, 255, 0.16)',
-              background: 'rgba(255, 255, 255, 0.07)', color: '#cbd5e1', fontSize: 12, cursor: 'pointer',
+              padding: '2px 8px', borderRadius: 4, border: '1px solid var(--light-border, rgba(255, 255, 255, 0.16))',
+              background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.07))', color: 'var(--light-text-secondary, #cbd5e1)', fontSize: 12, cursor: 'pointer',
               opacity: clampedZoom <= CANVAS_ZOOM_MIN + 0.001 ? 0.5 : 1,
             }}
             data-testid="p2p-editor-zoom-out"
@@ -1026,8 +1026,8 @@ export function AdvancedWorkflowCanvasEditor({ value, onChange, readOnly }: Adva
             type="button"
             onClick={() => setZoom(CANVAS_ZOOM_DEFAULT)}
             style={{
-              padding: '2px 8px', borderRadius: 4, border: '1px solid rgba(255, 255, 255, 0.16)',
-              background: 'rgba(255, 255, 255, 0.07)', color: '#cbd5e1', fontSize: 11, fontFamily: 'monospace',
+              padding: '2px 8px', borderRadius: 4, border: '1px solid var(--light-border, rgba(255, 255, 255, 0.16))',
+              background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.07))', color: 'var(--light-text-secondary, #cbd5e1)', fontSize: 11, fontFamily: 'monospace',
               cursor: 'pointer', minWidth: 56,
             }}
             data-testid="p2p-editor-zoom-reset"
@@ -1039,8 +1039,8 @@ export function AdvancedWorkflowCanvasEditor({ value, onChange, readOnly }: Adva
             onClick={() => adjustZoom(CANVAS_ZOOM_STEP)}
             disabled={clampedZoom >= CANVAS_ZOOM_MAX - 0.001}
             style={{
-              padding: '2px 8px', borderRadius: 4, border: '1px solid rgba(255, 255, 255, 0.16)',
-              background: 'rgba(255, 255, 255, 0.07)', color: '#cbd5e1', fontSize: 12, cursor: 'pointer',
+              padding: '2px 8px', borderRadius: 4, border: '1px solid var(--light-border, rgba(255, 255, 255, 0.16))',
+              background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.07))', color: 'var(--light-text-secondary, #cbd5e1)', fontSize: 12, cursor: 'pointer',
               opacity: clampedZoom >= CANVAS_ZOOM_MAX - 0.001 ? 0.5 : 1,
             }}
             data-testid="p2p-editor-zoom-in"
@@ -1233,7 +1233,7 @@ export function AdvancedWorkflowCanvasEditor({ value, onChange, readOnly }: Adva
           <div style={{ ...sectionLabelStyle, marginBottom: 4 }}>
             {t('p2p.workflow.editor.diagnostics_header', 'Diagnostics')}
           </div>
-          <ul style={{ margin: 0, paddingLeft: 18, fontSize: 11, color: '#fca5a5', display: 'grid', gap: 3 }}>
+          <ul style={{ margin: 0, paddingLeft: 18, fontSize: 11, color: 'var(--light-danger, #fca5a5)', display: 'grid', gap: 3 }}>
             {diagnostics.map((diagnostic, index) => (
               <li key={`${diagnostic.code}-${index}`}>
                 {t(diagnostic.messageKey, diagnostic.summary ?? diagnostic.code)}

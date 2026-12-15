@@ -200,7 +200,7 @@ function SubSessionContent({ panel, ctx }: { panel: PinnedPanel; ctx: PanelRende
             <span class="session-usage-quota-inline">{compactQuotaText}</span>
           )}
           {liveSub.planLabel && (
-            <span class="session-usage-quota-inline" style={{ color: '#93c5fd' }}>{liveSub.planLabel}</span>
+            <span class="session-usage-quota-inline" style={{ color: 'var(--light-info, #93c5fd)' }}>{liveSub.planLabel}</span>
           )}
         </div>
       )}

@@ -1936,7 +1936,7 @@ export function P2pConfigPanel({
                     role="alert"
                     data-testid="p2p-capability-stale-banner"
                   >
-                    <div style={{ ...sectionLabelStyle, marginTop: 0, color: '#fcd34d' }}>
+                    <div style={{ ...sectionLabelStyle, marginTop: 0, color: 'var(--light-warn, #fcd34d)' }}>
                       {t('p2p.workflow.diagnostics.capability_stale')}
                     </div>
                   </div>

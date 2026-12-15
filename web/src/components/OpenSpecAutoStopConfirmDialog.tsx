@@ -35,7 +35,7 @@ export function OpenSpecAutoStopConfirmDialog({
     >
       <div class="dialog" style={{ maxWidth: '420px' }} onClick={(e) => e.stopPropagation()}>
         <div class="dialog-body" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-          <div style={{ fontSize: '14px', color: '#e2e8f0', lineHeight: 1.5 }}>{message}</div>
+          <div style={{ fontSize: '14px', color: 'var(--light-text, #e2e8f0)', lineHeight: 1.5 }}>{message}</div>
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
             <button
               type="button"

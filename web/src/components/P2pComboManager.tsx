@@ -15,9 +15,9 @@ interface Props {
 const chipStyle: Record<string, string | number> = {
   padding: '3px 10px',
   borderRadius: 6,
-  border: '1px solid rgba(255, 255, 255, 0.14)',
-  background: 'rgba(255, 255, 255, 0.06)',
-  color: '#e2e8f0',
+  border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
+  background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.06))',
+  color: 'var(--light-text, #e2e8f0)',
   fontSize: 12,
   cursor: 'pointer',
 };
@@ -125,7 +125,7 @@ export function P2pComboManager({
                     borderRadius: 999,
                     border: '1px solid rgba(34, 197, 94, 0.34)',
                     background: 'rgba(34, 197, 94, 0.14)',
-                    color: '#86efac',
+                    color: 'var(--light-success, #86efac)',
                     fontSize: compact ? 9 : 10,
                     fontWeight: 800,
                     lineHeight: 1,

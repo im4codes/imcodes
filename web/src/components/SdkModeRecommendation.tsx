@@ -18,8 +18,20 @@ export function SdkModeRecommendation({ agentType }: { agentType: string }) {
   const isProcess = getSessionRuntimeType(agentType) === 'process';
 
   const theme = isProcess
-    ? { bg: 'rgba(239, 68, 68, 0.10)', border: 'rgba(239, 68, 68, 0.55)', title: '#fca5a5', text: '#fecaca', icon: '⚠️' }
-    : { bg: 'rgba(34, 197, 94, 0.10)', border: 'rgba(34, 197, 94, 0.45)', title: '#86efac', text: '#bbf7d0', icon: '✅' };
+    ? {
+        bg: 'rgba(239, 68, 68, 0.10)',
+        border: 'rgba(239, 68, 68, 0.55)',
+        title: 'var(--light-danger, #fca5a5)',
+        text: 'var(--light-danger, #fecaca)',
+        icon: '⚠️',
+      }
+    : {
+        bg: 'rgba(34, 197, 94, 0.10)',
+        border: 'rgba(34, 197, 94, 0.45)',
+        title: 'var(--light-success, #86efac)',
+        text: 'var(--light-success, #bbf7d0)',
+        icon: '✅',
+      };
 
   const titleKey = isProcess ? 'session.sdk_recommendation.warn_title' : 'session.sdk_recommendation.title';
   const bodyKey = isProcess ? 'session.sdk_recommendation.warn_body' : 'session.sdk_recommendation.body';

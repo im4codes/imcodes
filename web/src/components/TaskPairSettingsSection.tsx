@@ -9,8 +9,8 @@ export interface TaskPairSettingsValue {
   pairMaxConcurrency?: number;
 }
 
-const labelStyle = { fontSize: 12, color: '#94a3b8', marginBottom: 4 } as const;
-const helpStyle = { fontSize: 11, color: '#64748b', marginBottom: 6 } as const;
+const labelStyle = { fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', marginBottom: 4 } as const;
+const helpStyle = { fontSize: 11, color: 'var(--light-text-muted, #64748b)', marginBottom: 6 } as const;
 
 /**
  * Project-Brain settings for parallel task-pair execution. Who does
@@ -30,7 +30,7 @@ export function TaskPairSettingsSection({
   const max = value.pairMaxConcurrency ?? TASK_PAIR_DEFAULT_MAX_CONCURRENCY;
   return (
     <div class="session-settings-task-pairs" data-testid="task-pair-settings">
-      <div style={{ fontSize: 12, color: '#cbd5e1', fontWeight: 600, marginBottom: 6 }}>{t('taskPair.settings.title')}</div>
+      <div style={{ fontSize: 12, color: 'var(--light-text-secondary, #cbd5e1)', fontWeight: 600, marginBottom: 6 }}>{t('taskPair.settings.title')}</div>
       <div style={helpStyle}>{t('taskPair.settings.help')}</div>
 
       <label style={{ display: 'block', marginBottom: 8 }}>

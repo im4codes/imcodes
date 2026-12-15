@@ -3183,9 +3183,9 @@ export function SharedContextManagementPanel({ serverId, ws, memoryProjectCandid
           </button>
         ))}
       </div>
-      {error && <div style={{ color: '#fca5a5' }}>{error}</div>}
-      {panelLoadErrorLines.map((line) => <div key={line.section} data-load-error={line.section} style={{ color: '#fca5a5' }}>{line.text}</div>)}
-      {notice && <div style={{ color: '#86efac' }}>{notice}</div>}
+      {error && <div style={{ color: 'var(--light-danger, #fca5a5)' }}>{error}</div>}
+      {panelLoadErrorLines.map((line) => <div key={line.section} data-load-error={line.section} style={{ color: 'var(--light-danger, #fca5a5)' }}>{line.text}</div>)}
+      {notice && <div style={{ color: 'var(--light-success, #86efac)' }}>{notice}</div>}
 
       {activeTab === 'processing' && (
         <>
