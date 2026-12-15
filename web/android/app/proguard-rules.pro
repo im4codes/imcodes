@@ -29,6 +29,7 @@
 -keep class com.im.codes.LocalTcpTunnelSession { *; }
 -keep class com.im.codes.LocalTcpTunnelSession$* { *; }
 -keep class com.im.codes.MainActivity$SplashBridge { *; }
+-keep class com.im.codes.MainActivity$SplashWarmRestorePlugin { *; }
 
 # If you keep the line number information, uncomment this to
 # hide the original source file name.

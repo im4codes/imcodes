@@ -71,15 +71,40 @@ describe('startup splash screen contract', () => {
     expect(appDelegateSource).toContain('installWarmRestoreUserScriptIfNeeded');
     expect(appDelegateSource).toContain('guard installedWebView !== webView else { return }');
 
+    // iOS background wakes (e.g. remote-notification) must keep warm-launch state read-only until handleSceneDidBecomeActive
+    const didFinishMatch = appDelegateSource.match(/func application\(_ application: UIApplication, didFinishLaunchingWithOptions[\s\S]*?\n    \}/)?.[0] ?? '';
+    expect(didFinishMatch).toBeTruthy();
+    expect(didFinishMatch).not.toContain('resolveLaunchedAsWarmRestore');
+    expect(didFinishMatch).not.toContain('consumeLaunchedAsWarmRestore');
+    expect(didFinishMatch).not.toContain('clearBackgroundEnterForActiveSession');
+    expect(appDelegateSource).toContain('peekLaunchedAsWarmRestore');
+    const didBecomeActiveMatch = appDelegateSource.match(/func handleSceneDidBecomeActive\([\s\S]*?\n    \}/)?.[0] ?? '';
+    expect(didBecomeActiveMatch).toContain('resolveLaunchedAsWarmRestore()');
+    expect(didBecomeActiveMatch).toContain('clearBackgroundEnterForActiveSession()');
+    expect(didBecomeActiveMatch.indexOf('resolveLaunchedAsWarmRestore()')).toBeLessThan(
+      didBecomeActiveMatch.indexOf('clearBackgroundEnterForActiveSession()'),
+    );
+    const clearBgMatch = appDelegateSource.match(/static func clearBackgroundEnterForActiveSession\([\s\S]*?\n    \}/)?.[0] ?? '';
+    expect(clearBgMatch).toContain('removeObject(forKey: lastBackgroundAtDefaultsKey)');
+    expect(clearBgMatch).toContain('set(false, forKey: cleanTerminatedDefaultsKey)');
+
     const mainStoryboard = readFileSync(resolve(__dirname, '../ios/App/App/Base.lproj/Main.storyboard'), 'utf8');
     expect(mainStoryboard).toContain('customClass="IMCodesBridgeViewController"');
 
-    // Android Activity recreation (savedInstanceState != null) + background warm-launch detection mark warm restore and are preserved in ProGuard
+    // Android registers SplashWarmRestorePlugin BEFORE super.onCreate() so __imcodesAndroidSplashBridge is installed in Plugin.load() prior to Bridge.loadWebView()
     expect(mainActivitySource).toContain('if (savedInstanceState != null)');
     expect(mainActivitySource).toContain('consumeBackgroundWarmRestore');
     expect(mainActivitySource).toContain('isWarmRestoreLaunch');
+    expect(mainActivitySource).toContain('SplashWarmRestorePlugin');
     expect(mainActivitySource).toContain('__imcodesAndroidSplashBridge');
+    const onCreateMatch = mainActivitySource.match(/protected void onCreate\(Bundle savedInstanceState\)\s*\{[\s\S]*?\n    \}/)?.[0] ?? '';
+    expect(onCreateMatch).toContain('registerPlugin(SplashWarmRestorePlugin.class)');
+    expect(onCreateMatch.indexOf('registerPlugin(SplashWarmRestorePlugin.class)')).toBeLessThan(
+      onCreateMatch.indexOf('super.onCreate(savedInstanceState)'),
+    );
+    expect(onCreateMatch.slice(onCreateMatch.indexOf('super.onCreate(savedInstanceState)'))).not.toContain('addJavascriptInterface');
     expect(proguardSource).toContain('-keep class com.im.codes.MainActivity$SplashBridge { *; }');
+    expect(proguardSource).toContain('-keep class com.im.codes.MainActivity$SplashWarmRestorePlugin { *; }');
   });
 
   it('switches owned servers in-app without page reloads or splash flags', () => {

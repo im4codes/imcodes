@@ -5,6 +5,7 @@ import {
   SPLASH_COLD_LAUNCH_MIN_PAINT_MS,
   SPLASH_WARM_RESTORE_MIN_PAINT_MS,
   dismissHtmlSplashForDirectEntry,
+  hasPrePaintSplashSkip,
   resolveSplashExitTiming,
   type SplashRuntimeWindow,
 } from '../src/html-splash.js';
@@ -323,5 +324,26 @@ describe('dismissHtmlSplashForDirectEntry', () => {
     expect(document.getElementById('splash')).toBeNull();
     expect(document.documentElement.classList.contains('splash-skip')).toBe(true);
     expect(document.documentElement.dataset.imcodesSplashSkip).toBe('1');
+  });
+});
+
+describe('hasPrePaintSplashSkip', () => {
+  it('checks both dataset.imcodesSplashSkip and splash-skip class safely without throwing on restricted getters', () => {
+    expect(hasPrePaintSplashSkip({ documentElement: { dataset: { imcodesSplashSkip: '1' } } })).toBe(true);
+    expect(hasPrePaintSplashSkip({ documentElement: { classList: { contains: (c: string) => c === 'splash-skip' } } })).toBe(true);
+    expect(hasPrePaintSplashSkip({ documentElement: { dataset: {}, classList: { contains: () => false } } })).toBe(false);
+    expect(hasPrePaintSplashSkip({
+      documentElement: {
+        get dataset(): Record<string, string | undefined> {
+          throw new DOMException('restricted', 'SecurityError');
+        },
+        classList: { contains: (c: string) => c === 'splash-skip' },
+      },
+    })).toBe(true);
+    expect(hasPrePaintSplashSkip(undefined, {
+      get document() {
+        throw new DOMException('restricted', 'SecurityError');
+      },
+    })).toBe(false);
   });
 });

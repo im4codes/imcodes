@@ -64,7 +64,6 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         Self.shared = self
-        _ = resolveLaunchedAsWarmRestore()
         UserDefaults.standard.register(defaults: ["WebAutomaticTextReplacementEnabled": false])
         // Set notification delegate so push notifications display in foreground
         UNUserNotificationCenter.current().delegate = self
@@ -295,6 +294,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     }
 
     func handleSceneDidBecomeActive(window sceneWindow: UIWindow? = nil) {
+        _ = resolveLaunchedAsWarmRestore()
         Self.clearBackgroundEnterForActiveSession()
         if let sceneWindow, self.window !== sceneWindow {
             attachSceneWindow(sceneWindow)
@@ -462,7 +462,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         if let cached = launchedAsWarmRestore {
             return cached
         }
-        let resolved = Self.consumeLaunchedAsWarmRestore()
+        let resolved = Self.peekLaunchedAsWarmRestore()
         launchedAsWarmRestore = resolved
         return resolved
     }
@@ -480,6 +480,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
 
     static func clearBackgroundEnterForActiveSession(defaults: UserDefaults = .standard) {
         defaults.removeObject(forKey: lastBackgroundAtDefaultsKey)
+        defaults.set(false, forKey: cleanTerminatedDefaultsKey)
     }
 
     static func recordCleanTerminationForWarmLaunch(defaults: UserDefaults = .standard) {
@@ -487,20 +488,17 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         defaults.removeObject(forKey: lastBackgroundAtDefaultsKey)
     }
 
-    static func consumeLaunchedAsWarmRestore(
+    static func peekLaunchedAsWarmRestore(
         defaults: UserDefaults = .standard,
         now: TimeInterval = Date().timeIntervalSince1970
     ) -> Bool {
         let lastBackgroundAt = defaults.object(forKey: lastBackgroundAtDefaultsKey) as? Double
         let cleanTerminated = defaults.bool(forKey: cleanTerminatedDefaultsKey)
-        let isWarm = WarmLaunchDetectionPolicy.isWarmRestoreLaunch(
+        return WarmLaunchDetectionPolicy.isWarmRestoreLaunch(
             lastBackgroundAt: lastBackgroundAt,
             cleanTerminated: cleanTerminated,
             now: now
         )
-        defaults.removeObject(forKey: lastBackgroundAtDefaultsKey)
-        defaults.set(false, forKey: cleanTerminatedDefaultsKey)
-        return isWarm
     }
 
     private func registerLocalPluginsIfNeeded(refreshHostSignalIfConfigured: Bool = true) {

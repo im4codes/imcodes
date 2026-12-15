@@ -8,6 +8,8 @@ import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
 
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.annotation.CapacitorPlugin;
 import com.imcodes.speech.SpeechModelExtractor;
 import com.imcodes.speech.StreamingSpeechPlugin;
 
@@ -22,9 +24,18 @@ public class MainActivity extends BridgeActivity {
     private static final String CLEAN_TERMINATED_KEY = "imcodes_clean_terminated";
     private static final long WARM_RESTORE_MAX_AGE_MS = 12L * 60L * 60L * 1000L;
 
+    private boolean pendingWarmRestoreLaunch;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        boolean backgroundWarmRestore = consumeBackgroundWarmRestore();
+        if (savedInstanceState != null) {
+            pendingWarmRestoreLaunch = true;
+        } else {
+            pendingWarmRestoreLaunch = backgroundWarmRestore;
+        }
         // Register custom plugins before super.onCreate (which initializes the bridge)
+        registerPlugin(SplashWarmRestorePlugin.class);
         registerPlugin(AuthSessionPlugin.class);
         registerPlugin(ShareReceiverPlugin.class);
         registerPlugin(NativeClipboardPlugin.class);
@@ -37,16 +48,10 @@ public class MainActivity extends BridgeActivity {
             registerPlugin(StreamingSpeechPlugin.class);
         }
         super.onCreate(savedInstanceState);
-        boolean backgroundWarmRestore = consumeBackgroundWarmRestore();
         SpeechModelExtractor.warmUpAsync(this);
         // Lock OS-level accessibility font scaling so fixed-width mobile controls/cards stay proportional.
         if (getBridge() != null && getBridge().getWebView() != null) {
             getBridge().getWebView().setWebChromeClient(new AndroidMediaWebChromeClient(getBridge()));
-            if (savedInstanceState != null) {
-                getBridge().getWebView().addJavascriptInterface(new SplashBridge(true), "__imcodesAndroidSplashBridge");
-            } else if (backgroundWarmRestore) {
-                getBridge().getWebView().addJavascriptInterface(new SplashBridge(true), "__imcodesAndroidSplashBridge");
-            }
             WebSettings settings = getBridge().getWebView().getSettings();
             if (settings != null) {
                 settings.setTextZoom(100);
@@ -144,6 +149,7 @@ public class MainActivity extends BridgeActivity {
         getSplashPrefs()
                 .edit()
                 .remove(LAST_BACKGROUND_AT_KEY)
+                .putBoolean(CLEAN_TERMINATED_KEY, false)
                 .apply();
     }
 
@@ -165,6 +171,28 @@ public class MainActivity extends BridgeActivity {
                 .putBoolean(CLEAN_TERMINATED_KEY, false)
                 .apply();
         return warmRestore;
+    }
+
+    boolean consumePendingWarmRestoreForBridge() {
+        if (!pendingWarmRestoreLaunch) {
+            return false;
+        }
+        pendingWarmRestoreLaunch = false;
+        return true;
+    }
+
+    @CapacitorPlugin(name = "SplashWarmRestore")
+    public static final class SplashWarmRestorePlugin extends Plugin {
+        @Override
+        public void load() {
+            super.load();
+            if (getActivity() instanceof MainActivity) {
+                MainActivity activity = (MainActivity) getActivity();
+                if (activity.consumePendingWarmRestoreForBridge() && getBridge() != null && getBridge().getWebView() != null) {
+                    getBridge().getWebView().addJavascriptInterface(new SplashBridge(true), "__imcodesAndroidSplashBridge");
+                }
+            }
+        }
     }
 
     static final class SplashBridge {

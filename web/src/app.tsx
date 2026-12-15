@@ -722,6 +722,7 @@ import {
   type PcAppWebBundleStatus,
 } from './native-platform.js';
 import {
+  hasPrePaintSplashSkip,
   resolveSplashExitTiming,
   type SplashExitTiming,
 } from './html-splash.js';
@@ -3585,7 +3586,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     };
     const splash = document.getElementById('splash');
     if (!splash) {
-      if (document.documentElement?.dataset?.imcodesSplashSkip === '1') {
+      if (hasPrePaintSplashSkip()) {
         ensureTiming();
       }
       setSplashDone(true);

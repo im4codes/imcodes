@@ -116,14 +116,42 @@ function resolveRuntimeDocument(
 
 function readPrePaintSplashSkip(doc: SplashRuntimeDocument | null): boolean {
   if (!doc) return false;
+  let docEl: SplashRuntimeDocument['documentElement'] | undefined;
   try {
-    const docEl = doc.documentElement;
-    if (!docEl) return false;
+    docEl = doc.documentElement;
+  } catch {
+    return false;
+  }
+  if (!docEl) return false;
+  try {
     if (docEl.dataset?.imcodesSplashSkip === '1') return true;
+  } catch {
+    // Ignore restricted dataset getter and fall back to classList check
+  }
+  try {
     return docEl.classList?.contains?.('splash-skip') === true;
   } catch {
     return false;
   }
+}
+
+export function hasPrePaintSplashSkip(
+  doc?: SplashRuntimeDocument | null,
+  win?: SplashRuntimeWindow | null,
+): boolean {
+  const hasExplicitWin = win !== undefined;
+  let resolvedWin: SplashRuntimeWindow | null = null;
+  if (hasExplicitWin) {
+    resolvedWin = win ?? null;
+  } else {
+    try {
+      resolvedWin = typeof window !== 'undefined' ? (window as SplashRuntimeWindow) : null;
+    } catch {
+      resolvedWin = null;
+    }
+  }
+  const resolvedDoc = resolveRuntimeDocument(doc, resolvedWin, hasExplicitWin);
+  return readPrePaintSplashSkip(resolvedDoc);
 }
 
 function readNavigationReload(perf: Pick<Performance, 'getEntriesByType'> | null): boolean {
