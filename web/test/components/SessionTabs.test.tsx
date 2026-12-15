@@ -2372,4 +2372,91 @@ describe('SessionTabs', () => {
     expect(betaTabIdle?.classList.contains('idle')).toBe(true);
     expect(betaDotIdle?.classList.contains('is-busy')).toBe(false);
   });
+
+  it('assigns identical accent border vars to same-server aggregate tabs, avoids simultaneous hash collisions, and leaves single-server tabs untouched', () => {
+    const aggHandlers = {
+      activeServerId: 'srv-alpha',
+      onSelectTab: vi.fn(),
+      onReorder: vi.fn(),
+      onRemoveTab: vi.fn(),
+      onJumpToServer: vi.fn(),
+      onOpenPicker: vi.fn(),
+    };
+    const makeAggTab = (serverId: string, sessionName: string, label: string, serverOnline = true) => ({
+      tabId: `${serverId}::${sessionName}`,
+      serverId,
+      sessionName,
+      serverName: serverId,
+      serverOnline,
+      serverMissing: false,
+      sessionMissing: false,
+      isSharedIn: false,
+      displayLabel: label,
+      project: label,
+      agentType: 'claude-code',
+      state: 'idle' as const,
+    });
+
+    // 'srv-alpha' and 'srv-11' collide modulo 12, yet must receive distinct slots when co-visible.
+    const initialTabs = [
+      makeAggTab('srv-alpha', 'deck_a1_brain', 'A1'),
+      makeAggTab('srv-11', 'deck_b1_brain', 'B1', false),
+      makeAggTab('srv-alpha', 'deck_a2_brain', 'A2'),
+    ];
+    const view = render(
+      <SessionTabs
+        sessions={[]}
+        activeSession="deck_a1_brain"
+        onSelect={vi.fn()}
+        sessionsLoaded={true}
+        {...defaultProps}
+        workspaceAggregateMode={{ ...aggHandlers, tabs: initialTabs }}
+      />,
+    );
+
+    const tabA1 = view.container.querySelector('[data-testid="workspace-tab-server-srv-alpha::deck_a1_brain"]')?.closest('.tab') as HTMLElement;
+    const tabA2 = view.container.querySelector('[data-testid="workspace-tab-server-srv-alpha::deck_a2_brain"]')?.closest('.tab') as HTMLElement;
+    const tabB1 = view.container.querySelector('[data-testid="workspace-tab-server-srv-11::deck_b1_brain"]')?.closest('.tab') as HTMLElement;
+
+    const slotA1 = tabA1.getAttribute('data-server-color-slot');
+    const slotA2 = tabA2.getAttribute('data-server-color-slot');
+    const slotB1 = tabB1.getAttribute('data-server-color-slot');
+    expect(slotA1).toBeTruthy();
+    expect(slotA1).toBe(slotA2);
+    expect(slotB1).toBeTruthy();
+    expect(slotB1).not.toBe(slotA1);
+    expect(tabA1.style.getPropertyValue('--agg-server-rgb')).toBe(tabA2.style.getPropertyValue('--agg-server-rgb'));
+    expect(tabB1.style.getPropertyValue('--agg-server-rgb')).not.toBe(tabA1.style.getPropertyValue('--agg-server-rgb'));
+    expect(tabB1.classList.contains('tab-workspace-offline')).toBe(true);
+
+    // Reordering tabs must preserve each server's color slot unchanged
+    view.rerender(
+      <SessionTabs
+        sessions={[]}
+        activeSession="deck_a1_brain"
+        onSelect={vi.fn()}
+        sessionsLoaded={true}
+        {...defaultProps}
+        workspaceAggregateMode={{ ...aggHandlers, tabs: [initialTabs[1]!, initialTabs[2]!, initialTabs[0]!] }}
+      />,
+    );
+    const reorderedA1 = view.container.querySelector('[data-testid="workspace-tab-server-srv-alpha::deck_a1_brain"]')?.closest('.tab') as HTMLElement;
+    const reorderedB1 = view.container.querySelector('[data-testid="workspace-tab-server-srv-11::deck_b1_brain"]')?.closest('.tab') as HTMLElement;
+    expect(reorderedA1.getAttribute('data-server-color-slot')).toBe(slotA1);
+    expect(reorderedB1.getAttribute('data-server-color-slot')).toBe(slotB1);
+
+    // Non-aggregate single-server tabs must never receive aggregate color attributes or variables
+    view.rerender(
+      <SessionTabs
+        sessions={makeSessions([{ name: 'deck_plain_brain', project: 'plain', role: 'brain' }])}
+        activeSession="deck_plain_brain"
+        onSelect={vi.fn()}
+        sessionsLoaded={true}
+        {...defaultProps}
+      />,
+    );
+    const plainTab = view.container.querySelector('.tab') as HTMLElement;
+    expect(plainTab.hasAttribute('data-server-color-slot')).toBe(false);
+    expect(plainTab.style.getPropertyValue('--agg-server-rgb')).toBe('');
+  });
 });

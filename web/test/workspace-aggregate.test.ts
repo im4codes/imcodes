@@ -23,6 +23,9 @@ import {
   reorderWorkspaceAggregateItems,
   resolveWorkspaceAggregateTabs,
   resolveWorkspaceAggregateTargetForSession,
+  WORKSPACE_AGGREGATE_SERVER_COLOR_PALETTE,
+  hashWorkspaceServerId,
+  resolveWorkspaceAggregateServerColors,
   toggleWorkspaceAggregateItem,
   writeWorkspaceAggregateViewActive,
 } from '../src/workspace-aggregate.js';
@@ -741,5 +744,56 @@ describe('workspace-aggregate pure helpers', () => {
       ['deck_alpha_brain', 'running'],
       ['deck_beta_brain', 'idle'],
     ]);
+  });
+
+  it('assigns deterministic, order-independent, and collision-free per-server accent colors up to palette capacity', () => {
+    const paletteSize = WORKSPACE_AGGREGATE_SERVER_COLOR_PALETTE.length;
+    expect(paletteSize).toBe(12);
+
+    // Same serverId hashes consistently across repeated calls
+    expect(hashWorkspaceServerId('srv-alpha')).toBe(hashWorkspaceServerId(' srv-alpha '));
+
+    // Confirm real hash-colliding IDs share the same modulo slot before collision resolution
+    const collidingIds = ['srv-alpha', 'srv-11', 'srv-28', 'srv-33'] as const;
+    const preferredSlots = collidingIds.map((id) => hashWorkspaceServerId(id) % paletteSize);
+    expect(new Set(preferredSlots).size).toBe(1);
+
+    const resolvedColliding = resolveWorkspaceAggregateServerColors(collidingIds);
+    expect(resolvedColliding.size).toBe(4);
+    expect(new Set(Array.from(resolvedColliding.values()).map((c) => c.id)).size).toBe(4);
+    expect(new Set(Array.from(resolvedColliding.values()).map((c) => c.rgb)).size).toBe(4);
+
+    // Order-independence across tab drag/reorder and duplicate tabs for the same server
+    const orderA = resolveWorkspaceAggregateServerColors([
+      'srv-alpha',
+      'srv-11',
+      'srv-alpha',
+      'srv-28',
+      'srv-beta',
+      'srv-11',
+    ]);
+    const orderB = resolveWorkspaceAggregateServerColors([
+      'srv-beta',
+      'srv-28',
+      'srv-11',
+      'srv-alpha',
+    ]);
+    expect(Array.from(orderA.entries())).toEqual(Array.from(orderB.entries()));
+
+    // Edge & scale boundaries: empty/blank -> empty map; 12 servers -> 12 distinct colors; 20 servers -> all defined
+    expect(resolveWorkspaceAggregateServerColors(['', '   ']).size).toBe(0);
+    const twelve = Array.from({ length: 12 }, (_, idx) => `server-${idx + 1}`);
+    const resolvedTwelve = resolveWorkspaceAggregateServerColors(twelve);
+    expect(resolvedTwelve.size).toBe(12);
+    expect(new Set(Array.from(resolvedTwelve.values()).map((c) => c.id)).size).toBe(12);
+
+    const twenty = Array.from({ length: 20 }, (_, idx) => `server-${idx + 1}`);
+    const resolvedTwenty = resolveWorkspaceAggregateServerColors(twenty);
+    expect(resolvedTwenty.size).toBe(20);
+    for (const id of twenty) {
+      const color = resolvedTwenty.get(id);
+      expect(color).toBeDefined();
+      expect(color?.rgb).toMatch(/^\d+,\s*\d+,\s*\d+$/);
+    }
   });
 });

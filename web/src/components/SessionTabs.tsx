@@ -15,6 +15,7 @@ import { triggerHaptic } from '../util/haptics.js';
 import {
   formatWorkspaceAggregateServerBadge,
   hasWorkspaceAggregateItem,
+  resolveWorkspaceAggregateServerColors,
   type ResolvedWorkspaceAggregateTab,
   type WorkspaceAggregateItem,
   type WorkspaceAggregateItemInput,
@@ -913,6 +914,12 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     commitTabReorder(fromName, target.toName, target.insertAfter);
   }, [renderItems, resolveTabDropTarget, commitTabReorder]);
 
+  const aggregateServerColorMap = useMemo(() => (
+    workspaceAggregateMode
+      ? resolveWorkspaceAggregateServerColors(workspaceAggregateMode.tabs.map((tab) => tab.serverId))
+      : null
+  ), [workspaceAggregateMode]);
+
   const menuX = ctx ? Math.min(ctx.x, window.innerWidth - 160) : 0;
   const menuY = ctx ? Math.min(ctx.y, window.innerHeight - 260) : 0;
 
@@ -982,6 +989,16 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
           ? `${aggTab.serverName} · ${s.agentType}${s.agentVersion ? ` ${s.agentVersion}` : ''} — ${aggTab.serverMissing ? t('workspace.server_missing') : aggTab.sessionMissing ? t('workspace.session_missing') : !aggTab.serverOnline ? t('workspace.server_offline') : aggTab.state}`
           : `${s.agentType}${s.agentVersion ? ` ${s.agentVersion}` : ''} — ${s.state}${isPinned ? ' (pinned)' : ''}`;
         const aggServerBadgeText = aggTab ? formatWorkspaceAggregateServerBadge(aggTab.serverName) : '';
+        const aggServerColor = aggTab && aggregateServerColorMap
+          ? aggregateServerColorMap.get(aggTab.serverId.trim()) ?? null
+          : null;
+        const aggTabStyle = aggServerColor
+          ? ({
+              '--agg-server-rgb': aggServerColor.rgb,
+              '--agg-server-badge-fg': aggServerColor.badgeFg,
+              '--agg-server-active-fg': aggServerColor.activeFg,
+            } as Record<string, string>)
+          : undefined;
 
         return (
           <div
@@ -1017,6 +1034,8 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                 class={classes}
                 role="tab"
                 aria-selected={isActive}
+                data-server-color-slot={aggServerColor?.id}
+                style={aggTabStyle}
                 onClick={() => {
                   if (suppressClickReasonRef.current !== null) {
                     clearSuppressNextClick();

@@ -16,6 +16,12 @@ import {
   resolveSharedEntryForWorkspaceSession,
 } from './shared-server-tabs.js';
 import type { SessionInfo } from './types.js';
+export {
+  WORKSPACE_AGGREGATE_SERVER_COLOR_PALETTE,
+  hashWorkspaceServerId,
+  resolveWorkspaceAggregateServerColors,
+  type WorkspaceServerAccentColor,
+} from './workspace-aggregate-colors.js';
 
 export interface WorkspaceAggregateItem {
   serverId: string;

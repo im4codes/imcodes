@@ -3488,4 +3488,13 @@ describe('styles.css regression contracts', () => {
     expect(skillMobileBlock).toMatch(/\.qp-skill-group-dir[\s\S]*display:\s*none/);
     expect(skillMobileBlock).toMatch(/\.qp-skill-scope-badge[\s\S]*display:\s*none/);
   });
+
+  it('scopes aggregated workbench per-server accent border and badge styles cleanly without affecting single-server tabs', () => {
+    expect(cssWithoutComments).toMatch(/\.tab-bar\.is-workspace-aggregate\s+\.tab\[data-server-color-slot\][^{]*\{[^}]*border-color:\s*rgba\(var\(--agg-server-rgb\)/);
+    expect(cssWithoutComments).toMatch(/\.tab-bar\.is-workspace-aggregate\s+\.tab\[data-server-color-slot\]:hover[^{]*\{[^}]*border-color:\s*rgba\(var\(--agg-server-rgb\)/);
+    expect(cssWithoutComments).toMatch(/html\.pro-unlocked\s+\.layout\s+\.tab-bar\.is-workspace-aggregate\s+\.tab\[data-server-color-slot\]\.active[^{]*\{[^}]*border-color:\s*rgba\(var\(--agg-server-rgb\)/);
+    expect(cssWithoutComments).toMatch(/\.tab-bar\.is-workspace-aggregate\s+\.tab\[data-server-color-slot\]\.active::before[^{]*\{[^}]*background:\s*rgb\(var\(--agg-server-rgb\)\)/);
+    expect(cssWithoutComments).toMatch(/\.tab-bar\.is-workspace-aggregate\s+\.tab\[data-server-color-slot\]\s+\.tab-server-badge\s*\{[^}]*color:\s*var\(--agg-server-badge-fg/);
+    expect(cssWithoutComments).toMatch(/\.tab-bar\.is-workspace-aggregate\s+\.tab\[data-server-color-slot\]\.tab-workspace-offline[^{]*\{[^}]*border-color:\s*rgba\(var\(--agg-server-rgb\)/);
+  });
 });
