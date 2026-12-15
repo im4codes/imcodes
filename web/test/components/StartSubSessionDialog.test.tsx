@@ -1951,13 +1951,16 @@ describe('resolveDefaultSubSessionType', () => {
     expect(resolveDefaultSubSessionType(['claude-code-sdk', AGY_SDK_PROVIDER_ID, 'codex-sdk'])).toBe(AGY_SDK_PROVIDER_ID);
   });
 
-  it('returns first selectable allowed agent type when agy-sdk is not included', () => {
+  it('returns first selectable non-hidden allowed agent type when agy-sdk is not included', () => {
     expect(resolveDefaultSubSessionType(['claude-code-sdk', 'codex-sdk'])).toBe('claude-code-sdk');
     expect(resolveDefaultSubSessionType(['gemini', 'gemini-sdk', 'codex-sdk'])).toBe('codex-sdk');
+    expect(resolveDefaultSubSessionType(['claude-code', 'claude-code-sdk'])).toBe('claude-code-sdk');
+    expect(resolveDefaultSubSessionType(['codex', 'opencode', 'shell'])).toBe('shell');
   });
 
-  it('returns agy-sdk when all allowed types are unselectable', () => {
+  it('returns agy-sdk when all allowed types are unselectable or hidden CLI process modes', () => {
     expect(resolveDefaultSubSessionType(['gemini', 'gemini-sdk'])).toBe(AGY_SDK_PROVIDER_ID);
+    expect(resolveDefaultSubSessionType(['claude-code', 'codex', 'opencode'])).toBe(AGY_SDK_PROVIDER_ID);
   });
 });
 
@@ -2306,5 +2309,53 @@ describe('StartSubSessionDialog shell and script choices', () => {
       const btn = container.querySelector('button[data-agent-type="claude-code-sdk"]') as HTMLButtonElement;
       expect(btn.disabled).toBe(false);
     });
+  });
+
+  it('blocks launch and suppresses dependent controls when allowedAgentTypes contains only hidden CLI process modes, and skips hidden leading CLI when an SDK is also allowed', () => {
+    const onStart = vi.fn();
+    const { container, rerender } = render(
+      <StartSubSessionDialog
+        ws={makeWs() as any}
+        defaultCwd="/tmp"
+        allowedAgentTypes={['claude-code', 'codex', 'opencode']}
+        isProviderConnected={() => false}
+        getRemoteSessions={() => []}
+        refreshSessions={vi.fn()}
+        onStart={onStart}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const launchBtn = screen.getByRole('button', { name: /launch/i }) as HTMLButtonElement;
+    expect(launchBtn.disabled).toBe(true);
+    expect(container.querySelectorAll('.session-agent-card')).toHaveLength(0);
+    expect(container.querySelector('.session-agent-card.active')).toBeNull();
+    expect(screen.queryByText(/api_provider/i)).toBeNull();
+    expect(screen.queryByText(/thinking/i)).toBeNull();
+    expect(screen.queryByText(/recommendation/i)).toBeNull();
+    fireEvent.click(launchBtn);
+    expect(onStart).not.toHaveBeenCalled();
+
+    // When hidden CLI appears first alongside a usable SDK, default snaps to the usable SDK cleanly
+    rerender(
+      <StartSubSessionDialog
+        ws={makeWs() as any}
+        defaultCwd="/tmp"
+        allowedAgentTypes={['claude-code', 'codex', 'claude-code-sdk']}
+        isProviderConnected={() => false}
+        getRemoteSessions={() => []}
+        refreshSessions={vi.fn()}
+        onStart={onStart}
+        onClose={vi.fn()}
+      />,
+    );
+
+    expect(container.querySelector('[data-agent-type="claude-code"]')).toBeNull();
+    expect(container.querySelector('[data-agent-type="codex"]')).toBeNull();
+    expect(container.querySelector('.session-agent-card.active')?.getAttribute('data-agent-type')).toBe('claude-code-sdk');
+    const enabledLaunch = screen.getByRole('button', { name: /launch/i }) as HTMLButtonElement;
+    expect(enabledLaunch.disabled).toBe(false);
+    fireEvent.click(enabledLaunch);
+    expect(onStart).toHaveBeenCalledWith('claude-code-sdk', undefined, '/tmp', undefined, expect.anything());
   });
 });

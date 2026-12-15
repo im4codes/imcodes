@@ -286,6 +286,12 @@ export function isSessionAgentChoiceNonInteractive(choice: SessionAgentChoice): 
   return !isSessionAgentTypeSelectable(choice.id) || Boolean(choice.hidden && choice.group === 'process');
 }
 
+export function isSessionAgentTypeHiddenProcess(agentType: string): boolean {
+  return SESSION_AGENT_CHOICES.some(
+    (choice) => choice.id === agentType && Boolean(choice.hidden && choice.group === 'process'),
+  );
+}
+
 /**
  * True when `agentType` supports custom API provider presets and belongs to the
  * `transport` SDK group (excluding CLI `process` runners such as `claude-code`

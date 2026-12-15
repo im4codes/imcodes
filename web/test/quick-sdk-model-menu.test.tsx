@@ -45,6 +45,7 @@ import { SessionControls } from '../src/components/SessionControls.js';
 import { QuickSdkModelMenu } from '../src/components/QuickSdkModelMenu.js';
 import {
   filterQuickSdkGroupsByok,
+  findQuickSdkCatalogChoice,
   getQuickSwitchableSdkGroups,
   isQuickSdkSwitchAllowed,
   pickFirstSelectableQuickSdk,
@@ -194,17 +195,20 @@ describe('quick-sdk-model helpers', () => {
     expect(supportsQuickModelTrigger('qoder-sdk', true)).toBe(true);
   });
 
-  it('offers only Transport SDKs as cross-SDK destinations while retaining only the current CLI', () => {
-    // From CLI claude-code: retains current claude-code + Transport SDKs, hides unsupported CLI targets (codex, opencode).
-    const cliGroups = getQuickSwitchableSdkGroups('claude-code');
-    const cliIds = cliGroups.flatMap((g) => g.items.map((item) => item.id));
-    expect(cliIds).toContain('claude-code');
-    expect(cliIds).toContain('claude-code-sdk');
-    expect(cliIds).toContain('codex-sdk');
-    expect(cliIds).not.toContain('codex');
-    expect(cliIds).not.toContain('opencode');
-    expect(cliIds).not.toContain('shell');
-    expect(cliIds).not.toContain('openclaw');
+  it('offers only Transport SDKs as cross-SDK destinations and hides all 3 CLI modes even on existing CLI sessions', () => {
+    // From any active CLI session: CLI process targets never appear in switchable groups, while catalog lookup still resolves metadata.
+    for (const activeCli of ['claude-code', 'codex', 'opencode']) {
+      const cliGroups = getQuickSwitchableSdkGroups(activeCli);
+      const cliIds = cliGroups.flatMap((g) => g.items.map((item) => item.id));
+      expect(cliIds).toContain('claude-code-sdk');
+      expect(cliIds).toContain('codex-sdk');
+      expect(cliIds).not.toContain('claude-code');
+      expect(cliIds).not.toContain('codex');
+      expect(cliIds).not.toContain('opencode');
+      expect(cliIds).not.toContain('shell');
+      expect(cliIds).not.toContain('openclaw');
+      expect(findQuickSdkCatalogChoice(activeCli)?.id).toBe(activeCli);
+    }
 
     // From Transport SDK claude-code-sdk: no CLI targets appear at all.
     const sdkGroups = getQuickSwitchableSdkGroups('claude-code-sdk');
@@ -289,14 +293,12 @@ describe('QuickSdkModelMenu inside SessionControls', () => {
     expect(split).not.toBeNull();
     expect(split?.getAttribute('data-preview-sdk')).toBe('claude-code');
 
-    // Unsupported CLI destinations are absent when starting from CLI claude-code.
+    // All 3 CLI process choices stay hidden as interactive SDK buttons even when starting from CLI claude-code.
+    expect(document.body.querySelector('[data-sdk-id="claude-code"]')).toBeNull();
     expect(document.body.querySelector('[data-sdk-id="codex"]')).toBeNull();
     expect(document.body.querySelector('[data-sdk-id="opencode"]')).toBeNull();
-
-    const currentSdkBtn = document.body.querySelector('[data-sdk-id="claude-code"]');
-    expect(currentSdkBtn?.classList.contains('is-current')).toBe(true);
-    expect(currentSdkBtn?.classList.contains('is-preview')).toBe(true);
-    expect(currentSdkBtn?.getAttribute('aria-pressed')).toBe('true');
+    // Right-hand header still displays the active CLI session's translated label.
+    expect(document.body.querySelector('.quick-sdk-model-models .quick-sdk-col-title')?.textContent).toBe('session.agentType.claude_code_cli');
 
     // Same-SDK open does NOT fan out transport.list_models calls across other SDKs.
     const modelQueries = ws.send.mock.calls.filter(
@@ -697,10 +699,11 @@ describe('QuickSdkModelMenu inside SessionControls', () => {
     fireEvent.click(codexBtn);
     expect(document.body.querySelector('[data-testid="quick-sdk-model-split"]')?.getAttribute('data-preview-sdk')).toBe('claude-code');
 
-    // currentSdk remains enabled even if availability reported false.
-    const currentBtn = document.body.querySelector('[data-sdk-id="claude-code"]') as HTMLButtonElement;
-    expect(currentBtn.disabled).toBe(false);
-    expect(currentBtn.classList.contains('is-unavailable')).toBe(false);
+    // Active CLI session keeps same-SDK preview & model header even if availability reported false, without rendering a CLI SDK button.
+    expect(document.body.querySelector('[data-sdk-id="claude-code"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="quick-sdk-model-split"]')?.getAttribute('data-preview-sdk')).toBe('claude-code');
+    expect(document.body.querySelector('.quick-sdk-model-models .quick-sdk-col-title')?.textContent).toBe('session.agentType.claude_code_cli');
+    expect(Array.from(document.body.querySelectorAll('.quick-sdk-model-item')).length).toBeGreaterThan(0);
 
     // Installed SDK switches preview normally.
     const opencodeBtn = document.body.querySelector('[data-sdk-id="opencode-sdk"]') as HTMLButtonElement;
@@ -2686,7 +2689,7 @@ describe('QuickSdkModelMenu inside SessionControls', () => {
     }
   });
 
-  it('excludes all 3 hidden CLI process modes on transport sessions and retains only the active CLI entry on existing CLI sessions', () => {
+  it('excludes all 3 hidden CLI process modes from interactive SDK choices across transport and all 3 existing CLI sessions while preserving labels and same-SDK model controls', () => {
     const transportRender = renderSessionControls({
       name: 'deck_agy_brain',
       agentType: AGY_SDK_PROVIDER_ID,
@@ -2699,14 +2702,47 @@ describe('QuickSdkModelMenu inside SessionControls', () => {
     expect(document.body.querySelector('[data-sdk-id="claude-code-sdk"]')).not.toBeNull();
     transportRender.unmount();
 
-    const cliRender = renderSessionControls({
-      name: 'deck_cli_brain',
-      agentType: 'claude-code',
-      modelDisplay: 'sonnet',
-    });
-    fireEvent.click(cliRender.container.querySelector('[data-testid="session-model-trigger"]') as HTMLButtonElement);
-    expect(document.body.querySelector('[data-sdk-id="claude-code"]')).not.toBeNull();
-    expect(document.body.querySelector('[data-sdk-id="codex"]')).toBeNull();
-    expect(document.body.querySelector('[data-sdk-id="opencode"]')).toBeNull();
+    const cliCases = [
+      { agentType: 'claude-code', expectedLabel: 'session.agentType.claude_code_cli', modelDisplay: 'sonnet', expectedSameModelNeedle: 'Haiku', expectedCmdNeedle: '/model haiku' },
+      { agentType: 'codex', expectedLabel: 'session.agentType.codex_cli', modelDisplay: 'gpt-5-codex', expectedSameModelNeedle: 'gpt-5', expectedCmdNeedle: '/model' },
+      { agentType: 'opencode', expectedLabel: 'OpenCode', modelDisplay: 'gpt-5-mini', expectedSameModelNeedle: 'gpt-5-mini', expectedCmdNeedle: null },
+    ] as const;
+
+    for (const cliCase of cliCases) {
+      const cliRender = renderSessionControls({
+        name: `deck_${cliCase.agentType}_brain`,
+        agentType: cliCase.agentType,
+        modelDisplay: cliCase.modelDisplay,
+      });
+      const trigger = cliRender.container.querySelector('[data-testid="session-model-trigger"]') as HTMLButtonElement;
+      expect(trigger).not.toBeNull();
+      if (cliCase.agentType === 'opencode') {
+        expect(trigger.title).toContain(cliCase.expectedLabel);
+      }
+      fireEvent.click(trigger);
+
+      const split = document.body.querySelector('[data-testid="quick-sdk-model-split"]');
+      expect(split?.getAttribute('data-preview-sdk')).toBe(cliCase.agentType);
+      expect(document.body.querySelector('[data-sdk-id="claude-code"]')).toBeNull();
+      expect(document.body.querySelector('[data-sdk-id="codex"]')).toBeNull();
+      expect(document.body.querySelector('[data-sdk-id="opencode"]')).toBeNull();
+      expect(document.body.querySelector('.quick-sdk-model-models .quick-sdk-col-title')?.textContent).toBe(cliCase.expectedLabel);
+
+      const modelItems = Array.from(document.body.querySelectorAll('.quick-sdk-model-item')) as HTMLButtonElement[];
+      const targetModel = modelItems.find((b) => b.textContent?.includes(cliCase.expectedSameModelNeedle));
+      expect(targetModel).toBeDefined();
+      fireEvent.click(targetModel!);
+      expect(mockApi.patchSession).not.toHaveBeenCalled();
+      if (cliCase.expectedCmdNeedle) {
+        const payloads = [
+          ...cliRender.ws.sendSessionCommand.mock.calls,
+          ...cliRender.ws.sendSessionCommandUrgent.mock.calls,
+          ...cliRender.ws.send.mock.calls,
+        ].map((c) => JSON.stringify(c));
+        expect(payloads.some((p) => p.includes(cliCase.expectedCmdNeedle!))).toBe(true);
+      }
+      cliRender.unmount();
+      vi.clearAllMocks();
+    }
   });
 });

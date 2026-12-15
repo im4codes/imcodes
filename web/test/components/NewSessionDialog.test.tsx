@@ -3026,4 +3026,73 @@ describe('NewSessionDialog', () => {
     expect(getAgentButton('claude-code').getAttribute('aria-pressed')).toBe('false');
     expect(getAgentButton('qwen').getAttribute('aria-pressed')).toBe('false');
   });
+
+  it('activating Install or Retry via keyboard Enter never submits NewSessionDialog even when project, dir, and default SDK are ready', async () => {
+    const ws = makeWs();
+    const onClose = vi.fn();
+    const onSessionStarted = vi.fn();
+    render(
+      <NewSessionDialog
+        ws={ws as any}
+        onClose={onClose}
+        onSessionStarted={onSessionStarted}
+        isProviderConnected={() => false}
+      />,
+    );
+
+    const projectInput = screen.getByPlaceholderText('my-project') as HTMLInputElement;
+    const dirInput = screen.getByPlaceholderText('~/.imcodes/projects/my-project') as HTMLInputElement;
+    fireEvent.input(projectInput, { target: { value: 'valid-proj' } });
+    fireEvent.input(dirInput, { target: { value: '/work/valid-proj' } });
+
+    act(() => ws.emit({
+      type: AGENT_AVAILABILITY_MSG.RESULT,
+      checkedAt: Date.now(),
+      agents: {
+        [AGY_SDK_PROVIDER_ID]: { installed: true, installable: false },
+        'qoder-sdk': { installed: false, installable: true },
+      },
+    }));
+
+    const installBtn = await screen.findByTestId('session-agent-install-qoder-sdk') as HTMLButtonElement;
+    const keyDownEvt = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    installBtn.dispatchEvent(keyDownEvt);
+    fireEvent.click(installBtn);
+
+    expect(ws.installAgent).toHaveBeenCalledTimes(1);
+    expect(ws.installAgent).toHaveBeenCalledWith('qoder-sdk');
+    expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onSessionStarted).not.toHaveBeenCalled();
+    expect(getAgentButton(AGY_SDK_PROVIDER_ID).getAttribute('aria-pressed')).toBe('true');
+
+    // Transition to Retry and activate Retry via Enter as well
+    act(() => ws.emit({
+      type: AGENT_AVAILABILITY_MSG.INSTALL_PROGRESS,
+      agentId: 'qoder-sdk',
+      status: AGENT_INSTALL_STATUS.FAILED,
+      stage: AGENT_INSTALL_STAGE.FAILED,
+      error: 'network_timeout',
+      updatedAt: Date.now() + 20,
+    }));
+    const retryBtn = await screen.findByTestId('session-agent-install-qoder-sdk') as HTMLButtonElement;
+    expect(retryBtn.classList.contains('is-retry')).toBe(true);
+    retryBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    fireEvent.click(retryBtn);
+
+    expect(ws.installAgent).toHaveBeenCalledTimes(2);
+    expect(ws.installAgent).toHaveBeenLastCalledWith('qoder-sdk');
+    expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onSessionStarted).not.toHaveBeenCalled();
+    expect(getAgentButton(AGY_SDK_PROVIDER_ID).getAttribute('aria-pressed')).toBe('true');
+
+    // Counterexample: Enter inside text input still submits the form
+    fireEvent.keyDown(projectInput, { key: 'Enter', bubbles: true });
+    expect(ws.sendSessionCommand).toHaveBeenCalledWith('start', expect.objectContaining({
+      project: 'valid-proj',
+      dir: '/work/valid-proj',
+      agentType: AGY_SDK_PROVIDER_ID,
+    }));
+  });
 });

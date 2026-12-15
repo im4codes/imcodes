@@ -34,6 +34,7 @@ import {
 import { getSessionAgentLabel } from './session-agent-options.js';
 import {
   filterQuickSdkGroupsByok,
+  findQuickSdkCatalogChoice,
   findQuickSdkChoice,
   getQuickSwitchableSdkGroups,
   pickFirstSelectableQuickSdk,
@@ -424,9 +425,10 @@ export function QuickSdkModelMenu({
     [previewSdk, effectivePreviewPreset, activeSession?.name, effectiveTargetScope],
   );
 
+  const catalogSurface = subSessionId ? 'sub-session' : 'new-session';
   const previewChoice = useMemo(
-    () => findQuickSdkChoice(sdkGroups, previewSdk),
-    [sdkGroups, previewSdk],
+    () => findQuickSdkChoice(sdkGroups, previewSdk) ?? findQuickSdkCatalogChoice(previewSdk, catalogSurface),
+    [catalogSurface, sdkGroups, previewSdk],
   );
   const previewSdkLabel = previewChoice
     ? getSessionAgentLabel(t, previewChoice)

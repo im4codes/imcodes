@@ -35,6 +35,7 @@ import {
 import type { SessionInfo } from '../types.js';
 import {
   getSessionAgentGroups,
+  isSessionAgentTypeHiddenProcess,
   isSessionAgentTypeSelectable,
   type SessionAgentChoice,
   type SessionAgentGroupId,
@@ -145,7 +146,11 @@ export function getQuickSwitchableSdkGroups(
     }))
     .filter((group) => group.items.length > 0);
 
-  if (currentAgentType && !NON_SWITCHABLE_AGENT_TYPES.has(currentAgentType)) {
+  if (
+    currentAgentType
+    && !NON_SWITCHABLE_AGENT_TYPES.has(currentAgentType)
+    && !isSessionAgentTypeHiddenProcess(currentAgentType)
+  ) {
     const alreadyPresent = filtered.some((g) => g.items.some((item) => item.id === currentAgentType));
     if (!alreadyPresent) {
       const currentMatch = groups
@@ -162,6 +167,17 @@ export function getQuickSwitchableSdkGroups(
     }
   }
   return filtered;
+}
+
+export function findQuickSdkCatalogChoice(
+  sdkId: string,
+  surface: SessionAgentSurface = 'new-session',
+): SessionAgentChoice | undefined {
+  for (const group of getSessionAgentGroups(surface)) {
+    const match = group.items.find((item) => item.id === sdkId);
+    if (match) return match;
+  }
+  return undefined;
 }
 
 export function findQuickSdkChoice(

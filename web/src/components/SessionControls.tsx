@@ -273,7 +273,7 @@ import { QuickSdkModelMenu, type QuickSdkSavedFields } from './QuickSdkModelMenu
 import type { AppliedSessionRestartState } from '@shared/session-restart-contract.js';
 import type { SessionSwitchBaseline, SessionSwitchComparable } from '../session-state-updates.js';
 import { isQuickSdkSwitchAllowed, supportsQuickModelTrigger } from './quick-sdk-model.js';
-import { findQuickSdkChoice, getQuickSwitchableSdkGroups } from './quick-sdk-model.js';
+import { findQuickSdkCatalogChoice } from './quick-sdk-model.js';
 import { getSessionAgentLabel } from './session-agent-options.js';
 import { loadCodexModelPreference, loadLegacyCodexModelPreferenceForModelessSession, saveCodexModelPreference } from '../codex-model-preference.js';
 import { saveAgyModelPreference } from '../agy-model-preference.js';
@@ -15884,9 +15884,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         {showFallbackModelTrigger && activeSession && (
           <div class="shortcuts-model" ref={modelRef}>
             {(() => {
-              const choice = findQuickSdkChoice(
-                getQuickSwitchableSdkGroups(activeSession.agentType, subSessionId ? 'sub-session' : 'new-session'),
+              const choice = findQuickSdkCatalogChoice(
                 activeSession.agentType,
+                subSessionId ? 'sub-session' : 'new-session',
               );
               const sdkLabel = choice ? getSessionAgentLabel(t, choice) : activeSession.agentType;
               return (

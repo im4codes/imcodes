@@ -1180,7 +1180,10 @@ export function NewSessionDialog({
   }, [agentType, qwenCompatibleApiPresetSelected]);
 
   const handleKey = (e: KeyboardEvent) => {
-    if (e.key === "Enter" && !starting && !isSameConnectionOwner(pendingDirQueryStartRef.current, currentOwner)) handleStart();
+    if (e.key !== "Enter" || starting || isSameConnectionOwner(pendingDirQueryStartRef.current, currentOwner)) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, a[href], textarea, summary, [role="button"]')) return;
+    handleStart();
   };
 
   return (

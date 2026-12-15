@@ -11,7 +11,7 @@ import { AgentInstallControl } from './AgentInstallControl.js';
 import { parseString, usePref } from '../hooks/usePref.js';
 import { PREF_KEY_DEFAULT_SHELL } from '../constants/prefs.js';
 import { CLAUDE_SDK_EFFORT_LEVELS, CODEX_SDK_EFFORT_LEVELS, COPILOT_SDK_EFFORT_LEVELS, MUSE_SDK_EFFORT_LEVELS, OPENCLAW_THINKING_LEVELS, PI_EFFORT_LEVELS, QWEN_EFFORT_LEVELS, clampTransportEffort, formatEffortLevel, type TransportEffortLevel } from '@shared/effort-levels.js';
-import { DEFAULT_CUSTOM_PROVIDER_SDK, getSessionAgentGroups, getSessionAgentLabel, isCustomProviderTransportSdk, isSessionAgentChoiceHidden, isSessionAgentChoiceNonInteractive, isSessionAgentTypeSelectable, SESSION_AGENT_GROUP_LABEL_KEYS } from './session-agent-options.js';
+import { DEFAULT_CUSTOM_PROVIDER_SDK, getSessionAgentGroups, getSessionAgentLabel, isCustomProviderTransportSdk, isSessionAgentChoiceHidden, isSessionAgentChoiceNonInteractive, isSessionAgentTypeHiddenProcess, isSessionAgentTypeSelectable, SESSION_AGENT_GROUP_LABEL_KEYS } from './session-agent-options.js';
 import { SdkModeRecommendation } from './SdkModeRecommendation.js';
 import { QwenCodingPlanHint } from './QwenCodingPlanHint.js';
 import { useTransportModels, supportsDynamicTransportModels } from '../hooks/useTransportModels.js';
@@ -94,7 +94,9 @@ export function resolveDefaultSubSessionType(allowedAgentTypes?: readonly string
   if (!allowedAgentTypes || allowedAgentTypes.length === 0) {
     return AGY_SDK_PROVIDER_ID;
   }
-  const selectableAllowed = allowedAgentTypes.filter(isSessionAgentTypeSelectable);
+  const selectableAllowed = allowedAgentTypes.filter(
+    (id) => isSessionAgentTypeSelectable(id) && !isSessionAgentTypeHiddenProcess(id),
+  );
   if (selectableAllowed.includes(AGY_SDK_PROVIDER_ID)) {
     return AGY_SDK_PROVIDER_ID;
   }
@@ -216,9 +218,12 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
   };
   const agentGroups = getSessionAgentGroups('sub-session');
   const allowedAgentTypeSet = useMemo(
-    () => allowedAgentTypes ? new Set(allowedAgentTypes.filter(isSessionAgentTypeSelectable)) : null,
+    () => allowedAgentTypes
+      ? new Set(allowedAgentTypes.filter((id) => isSessionAgentTypeSelectable(id) && !isSessionAgentTypeHiddenProcess(id)))
+      : null,
     [allowedAgentTypes],
   );
+  const hasInteractiveAllowedType = !allowedAgentTypeSet || allowedAgentTypeSet.size > 0;
   const nonInteractiveAgentTypes = useMemo(() => {
     const blocked = new Set<string>();
     for (const group of agentGroups) {
@@ -338,7 +343,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
     if (!allowedAgentTypeSet || (allowedAgentTypeSet.has(type) && !nonInteractiveAgentTypes.has(type))) return;
     const fallback = (!nonInteractiveAgentTypes.has(AGY_SDK_PROVIDER_ID) && allowedAgentTypeSet.has(AGY_SDK_PROVIDER_ID))
       ? AGY_SDK_PROVIDER_ID
-      : Array.from(allowedAgentTypeSet).find((id) => !nonInteractiveAgentTypes.has(id));
+      : Array.from(allowedAgentTypeSet).find((id) => isSessionAgentTypeSelectable(id) && !nonInteractiveAgentTypes.has(id));
     if (fallback) {
       setType(fallback);
       setLastUnlockedType(fallback);
@@ -420,16 +425,21 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
   // A bind-mode OpenClaw launch connects to one specific EXISTING external
   // session, so repeating it does not mean "N sessions" -- it always launches
   // exactly one, regardless of the quantity field.
-  const canLaunchMultiple = !(type === 'openclaw' && ocMode === 'bind');
+  const effectiveType = hasInteractiveAllowedType ? type : '';
+  const canLaunchMultiple = !(effectiveType === 'openclaw' && ocMode === 'bind');
   const launchCount = canLaunchMultiple
     ? Math.min(MAX_SUB_SESSION_LAUNCH_COUNT, Math.max(1, parseInt(countInput, 10) || 1))
     : 1;
 
   const selectedPresetObj = ccPresets.find((p) => p.name === ccPreset);
   const isCodexPresetIncompatible = Boolean(
-    (type === 'codex' || type === 'codex-sdk') && selectedPresetObj && !isCodexCompatibleCcPreset(selectedPresetObj),
+    hasInteractiveAllowedType
+    && (effectiveType === 'codex' || effectiveType === 'codex-sdk')
+    && selectedPresetObj
+    && !isCodexCompatibleCcPreset(selectedPresetObj),
   );
-  const canStartType = !nonInteractiveAgentTypes.has(type)
+  const canStartType = hasInteractiveAllowedType
+    && !nonInteractiveAgentTypes.has(type)
     && isSessionAgentTypeSelectable(type)
     && (!allowedAgentTypeSet || allowedAgentTypeSet.has(type))
     && isAgentInstalled(type)
@@ -498,26 +508,26 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
     creationTargetScope,
   );
   const selectedDynamicModel = transportModels.models.find((model) => model.id === requestedModel);
-  const thinkingLevels = (type === 'claude-code-sdk' || type === CLAUDE_CODE_CLI_SDK_AGENT_TYPE)
+  const thinkingLevels = (effectiveType === 'claude-code-sdk' || effectiveType === CLAUDE_CODE_CLI_SDK_AGENT_TYPE)
     ? CLAUDE_SDK_EFFORT_LEVELS
-    : type === 'codex-sdk'
+    : effectiveType === 'codex-sdk'
       ? (selectedDynamicModel?.supportedEffortLevels ?? CODEX_SDK_EFFORT_LEVELS)
-      : type === 'copilot-sdk'
+      : effectiveType === 'copilot-sdk'
         ? COPILOT_SDK_EFFORT_LEVELS
-        : type === 'muse-code-sdk'
+        : effectiveType === 'muse-code-sdk'
           ? (selectedDynamicModel?.supportedEffortLevels ?? MUSE_SDK_EFFORT_LEVELS)
-          : type === 'qwen'
+          : effectiveType === 'qwen'
             ? QWEN_EFFORT_LEVELS
-            : type === 'pi'
+            : effectiveType === 'pi'
               ? PI_EFFORT_LEVELS
-            : type === 'openclaw'
+            : effectiveType === 'openclaw'
               ? OPENCLAW_THINKING_LEVELS
               : [];
-  const supportsCcPreset = type === 'claude-code' || CUSTOM_PROVIDER_SDK_AGENT_TYPES.has(type);
-  const showCcPresetControls = customProviderSdk || supportsCcPreset;
+  const supportsCcPreset = hasInteractiveAllowedType && (effectiveType === 'claude-code' || CUSTOM_PROVIDER_SDK_AGENT_TYPES.has(effectiveType));
+  const showCcPresetControls = hasInteractiveAllowedType && (customProviderSdk || supportsCcPreset);
   const providerPresetLabel = customProviderSdk
     ? t('new_session.custom_provider_preset')
-    : type === 'qwen'
+    : effectiveType === 'qwen'
       ? t('new_session.compatible_api_via_qwen')
       : t('new_session.api_provider');
   useEffect(() => {
@@ -525,7 +535,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
     const clamped = clampTransportEffort(thinking, selectedDynamicModel.supportedEffortLevels);
     if (clamped && clamped !== thinking) setThinking(clamped);
   }, [selectedDynamicModel?.id, selectedDynamicModel?.supportedEffortLevels, thinking, type]);
-  const supportsModelSelection = type === 'claude-code-sdk' || type === CLAUDE_CODE_CLI_SDK_AGENT_TYPE || type === 'codex-sdk' || type === 'copilot-sdk' || type === 'cursor-headless' || type === 'opencode-sdk' || type === 'grok-sdk' || type === 'kimi-sdk' || type === 'muse-code-sdk' || type === HERMES_AGENT_PROVIDER_ID || type === AGY_SDK_PROVIDER_ID || type === 'deepseek-harness' || type === 'pi' || isCodeBuddyProviderId(type) || type === TRAE_CLI_PROVIDER_ID || type === DOUBAO_CLI_PROVIDER_ID || (type === 'qwen' && !!selectedCcPreset);
+  const supportsModelSelection = hasInteractiveAllowedType && (effectiveType === 'claude-code-sdk' || effectiveType === CLAUDE_CODE_CLI_SDK_AGENT_TYPE || effectiveType === 'codex-sdk' || effectiveType === 'copilot-sdk' || effectiveType === 'cursor-headless' || effectiveType === 'opencode-sdk' || effectiveType === 'grok-sdk' || effectiveType === 'kimi-sdk' || effectiveType === 'muse-code-sdk' || effectiveType === HERMES_AGENT_PROVIDER_ID || effectiveType === AGY_SDK_PROVIDER_ID || effectiveType === 'deepseek-harness' || effectiveType === 'pi' || isCodeBuddyProviderId(effectiveType) || effectiveType === TRAE_CLI_PROVIDER_ID || effectiveType === DOUBAO_CLI_PROVIDER_ID || (effectiveType === 'qwen' && !!selectedCcPreset));
   const modelSuggestions = useMemo(() => (
     CUSTOM_PROVIDER_SDK_AGENT_TYPES.has(type) && selectedCcPreset
       ? mergeModelSuggestions(
@@ -745,7 +755,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
                           >
                             <button
                               type="button"
-                              class={`session-agent-card${type === choice.id ? ' active' : ''}${unavailable ? ' is-unavailable' : ''}`}
+                              class={`session-agent-card${effectiveType === choice.id ? ' active' : ''}${unavailable ? ' is-unavailable' : ''}`}
                               data-agent-type={choice.id}
                               data-installed={availability ? String(availability.installed) : undefined}
                               // Hidden choices stay real DOM nodes -- just invisible;
@@ -753,7 +763,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
                               // explicitly via allowedAgentTypes; hidden CLI process runners stay non-interactive.
                               style={hiddenChoice ? { display: 'none' } : undefined}
                               disabled={nonInteractiveChoice || !isTypeValidForFilters(choice.id)}
-                              aria-pressed={type === choice.id}
+                              aria-pressed={effectiveType === choice.id}
                               title={tooltip}
                               onClick={() => selectType(choice.id)}
                             >
@@ -779,7 +789,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
                 );
               })}
             </div>
-            <SdkModeRecommendation agentType={type} />
+            <SdkModeRecommendation agentType={effectiveType} />
             <div style={{ marginTop: 10 }}>
               <label
                 style={{
@@ -800,6 +810,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
                 <input
                   type="checkbox"
                   checked={customProviderSdk}
+                  disabled={!hasInteractiveAllowedType}
                   onChange={(e) => toggleCustomProviderSdk((e.target as HTMLInputElement).checked)}
                   style={{ flex: '0 0 auto', width: 'auto', margin: 0 }}
                 />
@@ -827,11 +838,11 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
                 {t('new_session.custom_provider_sdk_help')}
               </div>
             </div>
-            <QwenCodingPlanHint selected={customProviderSdk || type === 'qwen'} />
+            <QwenCodingPlanHint selected={hasInteractiveAllowedType && (customProviderSdk || effectiveType === 'qwen')} />
           </div>
 
           {/* Script command (only for script type) */}
-          {type === 'script' && (
+          {effectiveType === 'script' && (
             <div>
               <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', marginBottom: 8 }}>Command</div>
               <input
@@ -855,7 +866,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
           )}
 
           {/* Shell binary picker (only for shell type) */}
-          {type === 'shell' && (
+          {effectiveType === 'shell' && (
             <div>
               <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', marginBottom: 8 }}>Shell</div>
               {detectingShells ? (
@@ -882,7 +893,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
           )}
 
           {/* OpenClaw-specific options — always show, even if provider not yet connected */}
-          {type === 'openclaw' && (
+          {effectiveType === 'openclaw' && (
             <>
               <div>
                 <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', marginBottom: 8 }}>{t('session.sessionMode')}</div>

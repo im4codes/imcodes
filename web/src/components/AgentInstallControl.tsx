@@ -97,6 +97,9 @@ export function AgentInstallControl({
       title={isInstallFailed
         ? formatAgentInstallError(t, installState)
         : t('session.quickSwitch.installHint', { name: agentLabel })}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') e.stopPropagation();
+      }}
       onClick={(e) => {
         e.stopPropagation();
         onInstall(agentId);
