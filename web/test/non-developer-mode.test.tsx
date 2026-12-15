@@ -1463,6 +1463,50 @@ describe('Global Non-Developer UI Mode', () => {
       expect(chip.querySelector('.chat-tool-activity-chevron')).toBeNull();
     });
     firstView.unmount();
+
+    // Verify boolean search flag and generic placeholder fallback inside Non-Developer Mode
+    const nonDevSearchView = render(
+      <ChatView
+        events={[
+          makeEvent('ws-bool-call', 'tool.call', { tool: 'WebSearch', toolCallId: 'ws-bool', input: { search: true } }, 30_000),
+          makeEvent('ws-bool-res', 'tool.result', { toolCallId: 'ws-bool', detail: { input: { query: 'nondev-needle' } }, output: 'ok' }, 30_500),
+          makeEvent('ws-alt-call', 'tool.call', { tool: 'WebSearch', toolCallId: 'ws-alt', input: { query: '(other)', queries: ['nondev-alt'] } }, 31_000),
+        ]}
+        loading={false}
+        sessionId="deck_app_brain"
+        workdir="/home/k/proj"
+        serverId="srv-1"
+      />,
+    );
+
+    await waitFor(() => {
+      const chip = screen.getByTestId('chat-tool-nondev-summary');
+      expect(chip.querySelector('.chat-tool-activity-last-name')?.textContent).toBe('WebSearch');
+      expect(chip.querySelector('.chat-tool-activity-last-input')?.textContent).toBe('nondev-alt');
+      expect(chip.textContent).not.toContain('(other)');
+    });
+    nonDevSearchView.unmount();
+
+    const nonDevResultFallbackView = render(
+      <ChatView
+        events={[
+          makeEvent('ws-bool2-call', 'tool.call', { tool: 'WebSearch', toolCallId: 'ws-bool2', input: { query: '', search: false } }, 32_000),
+          makeEvent('ws-bool2-res', 'tool.result', { toolCallId: 'ws-bool2', detail: { input: { query: 'nondev-needle' } }, output: 'ok' }, 32_500),
+        ]}
+        loading={false}
+        sessionId="deck_app_brain"
+        workdir="/home/k/proj"
+        serverId="srv-1"
+      />,
+    );
+
+    await waitFor(() => {
+      const chip = screen.getByTestId('chat-tool-nondev-summary');
+      expect(chip.querySelector('.chat-tool-activity-last-name')?.textContent).toBe('WebSearch');
+      expect(chip.querySelector('.chat-tool-activity-last-input')?.textContent).toBe('nondev-needle');
+      expect(chip.textContent).not.toContain('false');
+    });
+    nonDevResultFallbackView.unmount();
   });
 
   it('closes expanded details and hover peek when toggling from Developer Mode into Non-Developer Mode', async () => {

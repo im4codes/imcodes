@@ -112,6 +112,21 @@ describe('ChatView tool payload formatting', () => {
     expect(fold?.classList.contains('is-expanded')).toBe(true);
     fireEvent.click(output);
     expect(fold?.classList.contains('is-collapsed')).toBe(true);
+
+    const boolOutView = render(
+      <ChatView
+        events={[
+          makeEvent({
+            eventId: 'bool-out',
+            type: 'tool.result',
+            payload: { output: { ok: true } },
+          }),
+        ]}
+        loading={false}
+      />,
+    );
+    expect(boolOutView.container.querySelector('.chat-tool-result-row .chat-tool-output')?.textContent).toBe('true');
+    boolOutView.unmount();
   });
 
   it('shows the completed command when a standalone result has no output', () => {

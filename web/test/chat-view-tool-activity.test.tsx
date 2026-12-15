@@ -1238,6 +1238,16 @@ describe('ChatView compact tool activity', () => {
       { tool: 'Grep', input: { query: '   ', pattern: 'non-blank-pattern' }, expected: 'non-blank-pattern' },
       { tool: 'WebSearch', input: { query: '(other)' }, resultInput: { query: 'resolved query' }, expected: 'resolved query' },
       { tool: 'WebSearch', input: { query: '(other)' }, expected: null },
+      // Counterexamples without path: boolean search / blank / placeholder must fall through to secondary keys or resultInput
+      { tool: 'WebSearch', input: { search: true }, resultInput: { query: 'result-needle' }, expected: 'result-needle' },
+      { tool: 'WebSearch', input: { search: false }, resultInput: { query: 'result-needle' }, expected: 'result-needle' },
+      { tool: 'WebSearch', input: { query: '', search: false }, resultInput: { query: 'result-needle' }, expected: 'result-needle' },
+      { tool: 'Grep', input: { queries: ['   '] }, resultInput: { pattern: 'needle-pattern' }, expected: 'needle-pattern' },
+      { tool: 'Grep', input: { queries: ['   '] }, expected: null },
+      { tool: 'Search', input: { queries: ['   ', 'alt-query'] }, expected: 'alt-query' },
+      { tool: 'WebSearch', input: { query: '(other)', queries: ['alt'] }, expected: 'alt' },
+      { tool: 'WebSearch', input: { query: '(other)', action: { type: 'other' } }, expected: null },
+      { tool: 'CustomTool', input: { text: '(other)' }, expected: '(other)' },
     ];
 
     for (let i = 0; i < cases.length; i++) {

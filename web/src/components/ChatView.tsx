@@ -727,6 +727,8 @@ const TOOL_INPUT_SUMMARY_KEYS = [
   'name',
 ] as const;
 
+const TOOL_INPUT_SUMMARY_KEY_SET = new Set<string>(TOOL_INPUT_SUMMARY_KEYS);
+
 type GroupedFileChange = {
   filePath: string;
   patches: FileChangePatch[];
@@ -745,33 +747,59 @@ function getFileChangeBatch(event: TimelineEvent): FileChangeBatch | null {
   return payload;
 }
 
+type ToolPayloadFormatOptions = {
+  inputSummary?: boolean;
+  skipGenericWebSearch?: boolean;
+};
+
 /** Full-fidelity value for the tool card's single-line horizontal scroller. */
-function formatToolPayloadValue(value: unknown): string {
+function formatToolPayloadValue(value: unknown, opts: ToolPayloadFormatOptions = {}): string {
   if (value == null) return '';
-  if (typeof value === 'string') return value;
+  if (typeof value === 'string') {
+    if (opts.inputSummary && !value.trim()) return '';
+    if (opts.skipGenericWebSearch && isGenericWebSearchLabel(value)) return '';
+    return value;
+  }
   if (typeof value === 'number' || typeof value === 'boolean') return String(value);
   if (Array.isArray(value)) {
-    const parts = value.map((item) => formatToolPayloadValue(item)).filter(Boolean);
+    const parts = value
+      .map((item) => formatToolPayloadValue(item, opts))
+      .filter((part) => (opts.inputSummary ? part.trim().length > 0 : Boolean(part)));
     if (parts.length === 0) return '';
     return parts.join(', ');
   }
   if (typeof value === 'object') {
     const record = value as Record<string, unknown>;
     if (Object.keys(record).length === 0) return '';
+    let sawSkippedWebSearchPlaceholder = false;
     for (const key of TOOL_INPUT_SUMMARY_KEYS) {
       const candidate = record[key];
       if (candidate === undefined) continue;
-      // Avoid boolean search flags (e.g. `{ search: true, path: 'src/' }`) masking the real target.
-      if (key === 'search' && typeof candidate === 'boolean') continue;
-      const formatted = formatToolPayloadValue(candidate);
+      // Avoid boolean search flags (e.g. `{ search: true }`) masking the real target.
+      if (opts.inputSummary && key === 'search' && typeof candidate === 'boolean') continue;
+      const formatted = formatToolPayloadValue(candidate, opts);
       if (formatted.trim()) return formatted;
+      if (opts.skipGenericWebSearch) {
+        const rawFormatted = formatToolPayloadValue(candidate, { inputSummary: opts.inputSummary, skipGenericWebSearch: false });
+        if (rawFormatted.trim()) sawSkippedWebSearchPlaceholder = true;
+      }
     }
-    const entries = Object.entries(record);
+    if (opts.inputSummary && sawSkippedWebSearchPlaceholder) {
+      return '';
+    }
+    const entries = Object.entries(record).filter(([key, candidate]) => {
+      if (candidate == null) return false;
+      if (!opts.inputSummary) return true;
+      if (key === 'search' && typeof candidate === 'boolean') return false;
+      if (TOOL_INPUT_SUMMARY_KEY_SET.has(key)) return false;
+      return formatToolPayloadValue(candidate, opts).trim().length > 0;
+    });
+    if (entries.length === 0) return '';
     if (entries.length === 1) {
-      return formatToolPayloadValue(entries[0][1]);
+      return formatToolPayloadValue(entries[0][1], opts);
     }
     try {
-      return JSON.stringify(record);
+      return JSON.stringify(opts.inputSummary ? Object.fromEntries(entries) : record);
     } catch {
       return String(value);
     }
@@ -782,19 +810,24 @@ function formatToolPayloadValue(value: unknown): string {
 function summarizeToolInput(
   input: unknown,
   detail: unknown,
+  toolName?: string,
 ): string {
-  const direct = formatToolPayloadValue(input);
+  const opts: ToolPayloadFormatOptions = {
+    inputSummary: true,
+    skipGenericWebSearch: toolName === 'WebSearch',
+  };
+  const direct = formatToolPayloadValue(input, opts);
   if (direct) return direct;
   if (!detail || typeof detail !== 'object') return '';
   const record = detail as Record<string, unknown>;
-  const fromDetailInput = formatToolPayloadValue(record.input);
+  const fromDetailInput = formatToolPayloadValue(record.input, opts);
   if (fromDetailInput) return fromDetailInput;
   const raw = record.raw;
   if (!raw || typeof raw !== 'object') return '';
   const rawRecord = raw as Record<string, unknown>;
-  const fromRawArgs = formatToolPayloadValue(rawRecord.args);
+  const fromRawArgs = formatToolPayloadValue(rawRecord.args, opts);
   if (fromRawArgs) return fromRawArgs;
-  return formatToolPayloadValue(rawRecord.input);
+  return formatToolPayloadValue(rawRecord.input, opts);
 }
 
 function summarizeToolCommand(
@@ -878,8 +911,8 @@ function pickMergedToolDetailInput(
   callDetail: unknown,
   resultDetail: unknown,
 ): unknown {
-  const callInput = summarizeToolInput(undefined, callDetail);
-  const resultInput = summarizeToolInput((resultDetail as any)?.input, resultDetail);
+  const callInput = summarizeToolInput(undefined, callDetail, toolName);
+  const resultInput = summarizeToolInput((resultDetail as any)?.input, resultDetail, toolName);
   if (toolName === 'WebSearch' && resultInput) {
     if (!callInput || isGenericWebSearchLabel(callInput)) return (resultDetail as any)?.input;
   }
@@ -891,8 +924,8 @@ function pickMergedToolDetailMeta(
   callDetail: unknown,
   resultDetail: unknown,
 ): unknown {
-  const callInput = summarizeToolInput(undefined, callDetail);
-  const resultInput = summarizeToolInput((resultDetail as any)?.input, resultDetail);
+  const callInput = summarizeToolInput(undefined, callDetail, toolName);
+  const resultInput = summarizeToolInput((resultDetail as any)?.input, resultDetail, toolName);
   if (toolName === 'WebSearch' && resultInput) {
     if (!callInput || isGenericWebSearchLabel(callInput)) return (resultDetail as any)?.meta ?? (callDetail as any)?.meta;
   }
@@ -1693,8 +1726,8 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean, nonDeve
         const toolName = String(ev.payload.tool ?? 'tool');
         // tool.call from transport SDK may have no input yet (streamed incrementally).
         // Fall back to the result's detail.input which has the complete args.
-        const callInput = summarizeToolInput(ev.payload.input, ev.payload.detail);
-        const resultInput = summarizeToolInput((next.payload.detail as any)?.input, next.payload.detail);
+        const callInput = summarizeToolInput(ev.payload.input, ev.payload.detail, toolName);
+        const resultInput = summarizeToolInput((next.payload.detail as any)?.input, next.payload.detail, toolName);
         const inputText = pickMergedToolInput(toolName, callInput, resultInput);
         const input = inputText ? ` ${inputText}` : '';
         const status = next.payload.error ? `✗ ${String(next.payload.error)}` : '✓';
@@ -8206,8 +8239,8 @@ function deriveToolCallDisplay(event: TimelineEvent): { toolName: string; toolIn
     ? event.payload._callPayloadInput
     : event.payload.input;
   // Fall back to result detail for input — transport SDK tool.call may arrive without input.
-  const callInput = summarizeToolInput(callPayloadInput, callDetail);
-  const resultInput = summarizeToolInput((resultDetail as any)?.input, resultDetail);
+  const callInput = summarizeToolInput(callPayloadInput, callDetail, toolName);
+  const resultInput = summarizeToolInput((resultDetail as any)?.input, resultDetail, toolName);
   return { toolName, toolInput: pickMergedToolInput(toolName, callInput, resultInput) };
 }
 
