@@ -1463,8 +1463,14 @@ export function dotKindForSessionState(state: GlobalVoiceActiveSessionState): Pc
 export function formatPcAppStatusSnapshot(
   snapshot: PcAppDesktopStatusSnapshot,
   localeInput?: string,
+  options?: { messageMaxChars?: number },
 ): PcAppFormattedStatus {
   const locale = normalizePcAppLocale(localeInput);
+  const messageMaxChars = typeof options?.messageMaxChars === 'number'
+    && Number.isFinite(options.messageMaxChars)
+    && options.messageMaxChars > 0
+    ? Math.floor(options.messageMaxChars)
+    : PC_APP_STATUS_MESSAGE_MAX_CHARS;
   const activeTasks = snapshot.activeTasks.filter(
     (task) => !TERMINAL_TASK_STATUSES.has(task.status.toLowerCase()),
   );
@@ -1479,8 +1485,8 @@ export function formatPcAppStatusSnapshot(
     .map((msg) => ({
       role: msg.role,
       text: sanitizeTaskField(
-        extractCleanMessagePreviewText(msg.text, PC_APP_STATUS_MESSAGE_MAX_CHARS),
-        PC_APP_STATUS_MESSAGE_MAX_CHARS,
+        extractCleanMessagePreviewText(msg.text, messageMaxChars),
+        messageMaxChars,
       ),
     }))
     .filter((item) => item.text.length > 0)

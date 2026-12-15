@@ -24,6 +24,8 @@ export const STATUS_POPOVER_GAP_PX = 6;
 export const STATUS_POPOVER_MARGIN_PX = 8;
 export const STATUS_POPOVER_CLICK_DEBOUNCE_MS = 180;
 export const STATUS_POPOVER_MAX_RENDERED_TASKS = 50;
+export const STATUS_POPOVER_TITLE_MAX_CHARS = 180;
+export const STATUS_POPOVER_MESSAGE_MAX_CHARS = 280;
 export const STATUS_POPOVER_ACTION_ORIGIN = 'https://imcodes-status-popover.local';
 
 const DEFAULT_FALLBACK_WORK_AREA: PcAppWorkArea = { x: 0, y: 0, width: 1280, height: 800 };
@@ -389,7 +391,9 @@ export function buildStatusPopoverPayload(params: {
   enabled: boolean;
 }): { payload: StatusPopoverRenderPayload; renderedTasks: PcAppActiveTaskSummary[] } {
   const { snapshot, locale, surface, enabled } = params;
-  const formatted = formatPcAppStatusSnapshot(snapshot, locale);
+  const formatted = formatPcAppStatusSnapshot(snapshot, locale, {
+    messageMaxChars: STATUS_POPOVER_MESSAGE_MAX_CHARS,
+  });
   const counts = formatted.taskCounts;
   const visibleItems = formatted.taskItems.slice(0, STATUS_POPOVER_MAX_RENDERED_TASKS);
   const overflowCount = Math.max(0, formatted.taskItems.length - visibleItems.length);
@@ -408,7 +412,7 @@ export function buildStatusPopoverPayload(params: {
     const done = total > 0 ? Math.min(total, Math.max(0, useAudit ? task.checklistAudited : task.checklistImplemented)) : 0;
     const progressText = total > 0 ? `${done}/${total}` : '';
     const progressPct = total > 0 ? Math.round((done / total) * 100) : 0;
-    const cleanTitle = sanitizeTaskField(task.title, 180);
+    const cleanTitle = sanitizeTaskField(task.title, STATUS_POPOVER_TITLE_MAX_CHARS);
     const stageLabel = formatTaskStageText(task, locale);
     return {
       index: idx,
@@ -431,7 +435,7 @@ export function buildStatusPopoverPayload(params: {
       roleLabel: item.role === 'assistant'
         ? tPcApp(locale, 'statusTicker.role.assistant')
         : tPcApp(locale, 'statusTicker.role.user'),
-      text: sanitizeTaskField(item.text, 280),
+      text: sanitizeTaskField(item.text, STATUS_POPOVER_MESSAGE_MAX_CHARS),
     }))
     .filter((item) => item.text.length > 0);
 

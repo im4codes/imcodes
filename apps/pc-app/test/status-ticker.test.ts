@@ -2281,5 +2281,47 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     const longHeight = computeStatusPopoverHeight(longSnap.payload, { x: 0, y: 0, width: 1440, height: 900 });
     expect(longHeight).toBeGreaterThan(shortHeight);
     expect(longHeight).toBeLessThanOrEqual(STATUS_POPOVER_MAX_HEIGHT);
+
+    // Counterexample: 225-char message and 150-char title are preserved in popover payload,
+    // over-limit (>280 / >180) inputs are safely truncated, and default formatter stays at 180.
+    const msg225 = `${'Review message item '.repeat(11)}FINAL`;
+    expect(msg225.length).toBe(225);
+    const msg320 = `${'Long detail '.repeat(26)}END`;
+    const title150 = `${'Task title segment '.repeat(7)}TAIL_150_OK`.slice(0, 150);
+    const title220 = 'T'.repeat(220);
+    const budgetSnapshot = {
+      activeTasks: [
+        makeTask({ title: title150 }),
+        makeTask({ serverId: 'srv-2', title: title220 }),
+      ],
+      target: {
+        serverId: 'srv-1',
+        serverName: 'mini',
+        label: 'Brain',
+        sessionName: 'deck_app_brain',
+        state: 'running' as const,
+        recentMessages: [
+          { role: 'assistant' as const, text: msg225 },
+          { role: 'user' as const, text: msg320 },
+        ],
+      },
+    };
+    const budgetPopover = buildStatusPopoverPayload({
+      locale: 'en',
+      surface: 'darwin',
+      enabled: true,
+      snapshot: budgetSnapshot,
+    });
+    expect(budgetPopover.payload.tasks[0]?.title).toBe(title150);
+    expect(budgetPopover.payload.tasks[1]?.title.length).toBeLessThanOrEqual(180);
+    expect(budgetPopover.payload.tasks[1]?.title.endsWith('…')).toBe(true);
+    expect(budgetPopover.payload.recentMessages[0]?.text).toBe(msg225);
+    expect(budgetPopover.payload.recentMessages[0]?.text.endsWith('FINAL')).toBe(true);
+    expect(budgetPopover.payload.recentMessages[1]?.text.length).toBeLessThanOrEqual(280);
+    expect(budgetPopover.payload.recentMessages[1]?.text.endsWith('…')).toBe(true);
+
+    const defaultFormatted = formatPcAppStatusSnapshot(budgetSnapshot, 'en');
+    expect(defaultFormatted.recentItems[0]?.text.length).toBeLessThanOrEqual(180);
+    expect(defaultFormatted.recentItems[0]?.text.endsWith('…')).toBe(true);
   });
 });
