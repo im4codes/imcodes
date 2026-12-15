@@ -92,6 +92,73 @@ export function renderWindowsEdgeInstallPs1() {
 $ErrorActionPreference = 'Stop'
 if ($TimeoutMs -le 0) { $TimeoutMs = 30000 }
 
+$onWindows = ($env:OS -eq 'Windows_NT') -or ($IsWindows -eq $true)
+$rootPrefix = $env:IMCODES_ISOLATED_ROOT
+$programDataDir = if (-not [string]::IsNullOrWhiteSpace($rootPrefix)) {
+  Join-Path $rootPrefix 'ProgramData'
+} elseif (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) {
+  $env:ProgramData
+} else {
+  'C:\\ProgramData'
+}
+
+$credPaths = @(
+  (Join-Path (Join-Path (Join-Path $programDataDir 'IM.codes') 'node') 'credential.json'),
+  (Join-Path (Join-Path $programDataDir 'imcodes-node') 'credential.json')
+)
+$pendingDir = Join-Path $programDataDir 'imcodes-pc-app'
+$pendingFile = Join-Path $pendingDir 'edge-install.pending'
+
+function Test-NoReparsePoint([string]$path) {
+  if (-not (Test-Path -LiteralPath $path)) { return $true }
+  $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+  return (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)
+}
+
+$hasCred = $false
+foreach ($cp in $credPaths) {
+  if (Test-Path -LiteralPath $cp) {
+    $hasCred = $true
+    break
+  }
+}
+
+$hasPending = Test-Path -LiteralPath $pendingFile
+if (-not $hasPending -and $onWindows -and [string]::IsNullOrWhiteSpace($rootPrefix)) {
+  foreach ($regPath in @(
+    'HKLM:\\Software\\IM.codes\\ControlledNode',
+    'HKLM:\\Software\\WOW6432Node\\IM.codes\\ControlledNode'
+  )) {
+    try {
+      $regVal = (Get-ItemProperty -LiteralPath $regPath -Name 'EdgeInstallPending' -ErrorAction SilentlyContinue).EdgeInstallPending
+      if ($regVal -eq '1') {
+        $hasPending = $true
+        break
+      }
+    } catch {
+    }
+  }
+}
+
+if ($hasCred -and -not $hasPending) {
+  Write-Output 'Existing controlled-node credential detected; skipping controlled-node installation.'
+  exit 0
+}
+
+if (-not (Test-NoReparsePoint $pendingDir)) {
+  throw "Refusing reparse point at $pendingDir"
+}
+if (-not (Test-Path -LiteralPath $pendingDir)) {
+  New-Item -ItemType Directory -Path $pendingDir -Force | Out-Null
+  if ($onWindows -and [string]::IsNullOrWhiteSpace($rootPrefix)) {
+    & icacls $pendingDir /inheritance:r /grant '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' 2>$null | Out-Null
+  }
+}
+if (-not (Test-NoReparsePoint $pendingDir) -or -not (Test-NoReparsePoint $pendingFile)) {
+  throw "Refusing reparse point at $pendingFile"
+}
+[System.IO.File]::WriteAllText($pendingFile, "pending\`n", [System.Text.UTF8Encoding]::new($false))
+
 $outFile = [System.IO.Path]::GetTempFileName()
 $errFile = [System.IO.Path]::GetTempFileName()
 $hasPrevOnboarding = Test-Path Env:IMCODES_SKIP_POST_INSTALL_ONBOARDING
@@ -123,7 +190,6 @@ try {
     RedirectStandardError = $errFile
     PassThru = $true
   }
-  $onWindows = ($env:OS -eq 'Windows_NT') -or ($IsWindows -eq $true)
   if ($onWindows) {
     $startParams['WindowStyle'] = 'Hidden'
   }
@@ -156,8 +222,17 @@ try {
   $code = $proc.ExitCode
   Write-BoundedLog 'stdout' $outFile
   Write-BoundedLog 'stderr' $errFile
-  if ($null -eq $code) { exit 0 }
-  exit ([int]$code)
+  $exitInt = if ($null -eq $code) { 0 } else { [int]$code }
+  if ($exitInt -eq 0) {
+    Remove-Item -LiteralPath $pendingFile -Force -ErrorAction SilentlyContinue
+    try {
+      if ((Test-Path -LiteralPath $pendingDir) -and ((Get-ChildItem -LiteralPath $pendingDir -Force | Measure-Object).Count -eq 0)) {
+        Remove-Item -LiteralPath $pendingDir -Force -ErrorAction SilentlyContinue
+      }
+    } catch {
+    }
+  }
+  exit $exitInt
 } finally {
   if ($hasPrevOnboarding) {
     $env:IMCODES_SKIP_POST_INSTALL_ONBOARDING = $prevOnboarding

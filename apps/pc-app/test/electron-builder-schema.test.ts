@@ -171,6 +171,10 @@ describe('PC App electron-builder schema validation', () => {
     expect(nsh).toContain('WriteRegStr SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" ShortcutName');
     expect(nsh).toContain('Shell32::SHChangeNotify');
     expect(nsh).toContain('ReadEnvStr $2 "ProgramData"');
+    expect(nsh).toContain('ReadRegStr $4 HKLM "Software\\IM.codes\\ControlledNode" "EdgeInstallPending"');
+    expect(nsh).toContain('$2\\imcodes-pc-app\\edge-install.pending');
+    expect(nsh).toContain('WriteRegStr HKLM "Software\\IM.codes\\ControlledNode" "EdgeInstallPending" "1"');
+    expect(nsh).toContain('DeleteRegValue HKLM "Software\\IM.codes\\ControlledNode" "EdgeInstallPending"');
     expect(nsh).toContain('$2\\IM.codes\\node\\credential.json');
     expect(nsh).toContain('$2\\imcodes-node\\credential.json');
     expect(nsh).toContain('$INSTDIR\\resources\\controlled-node\\imcodes-edge.exe');

@@ -2482,6 +2482,69 @@ exit 0
     expect(Number.isInteger(hungPid) && hungPid > 0).toBe(true);
     expect(() => process.kill(hungPid, 0)).toThrow();
 
+    // 3d. Timeout after writing credential.json but before service registration keeps pending marker,
+    //     resumes service registration on next run preserving credential.json byte-for-byte, and skips afterwards.
+    const resumeDir = join(work, 'postinstall-resume');
+    const resumeIso = join(work, 'iso-resume');
+    const resumeCred = join(resumeIso, 'etc', 'imcodes', 'node', 'credential.json');
+    const resumeSvc = join(resumeIso, 'var', 'service-registered.flag');
+    const resumePending = join(resumeIso, 'Library', 'Application Support', 'IM.codes', 'pc-app', 'edge-install.pending');
+    const resumeCallsLog = join(work, 'resume-calls.log');
+    mkdirSync(join(resumeDir, 'controlled-node'), { recursive: true });
+    writeFileSync(join(resumeDir, 'postinstall'), renderMacosPcAppPostinstallScript(), { mode: 0o755 });
+    writeFileSync(
+      join(resumeDir, 'controlled-node', 'imcodes-edge-macos'),
+      `#!/bin/sh
+echo "call" >> "${resumeCallsLog}"
+CRED="${resumeCred}"
+SVC="${resumeSvc}"
+if [ ! -f "$CRED" ]; then
+  mkdir -p "$(dirname "$CRED")"
+  printf '{"nodeId":"anon-resume-node","token":"exact-secret-bytes-123"}\\n' > "$CRED"
+  i=0
+  while [ "$i" -lt 150 ]; do
+    echo "rd-hang-$i"
+    i=$((i + 1))
+    sleep 0.2
+  done
+  exit 0
+fi
+mkdir -p "$(dirname "$SVC")"
+printf 'registered\\n' > "$SVC"
+exit 0
+`,
+      { mode: 0o755 },
+    );
+
+    const runResumePostinstall = () =>
+      spawnSync('/bin/sh', [join(resumeDir, 'postinstall')], {
+        env: {
+          PATH: `${mockBinDir}:/usr/bin:/bin`,
+          LC_ALL: 'en_US.UTF-8',
+          IMCODES_ISOLATED_ROOT: resumeIso,
+          IMCODES_PKG_EDGE_TIMEOUT_SEC: '1',
+        },
+        encoding: 'utf8',
+        timeout: 15000,
+      });
+
+    const r1 = runResumePostinstall();
+    expect(r1.status, r1.stderr).toBe(0);
+    expect(existsSync(resumeCred)).toBe(true);
+    expect(existsSync(resumeSvc)).toBe(false);
+    expect(existsSync(resumePending)).toBe(true);
+    const credBytesAfterR1 = readFileSync(resumeCred);
+
+    const r2 = runResumePostinstall();
+    expect(r2.status, r2.stderr).toBe(0);
+    expect(existsSync(resumeSvc)).toBe(true);
+    expect(readFileSync(resumeCred)).toEqual(credBytesAfterR1);
+    expect(existsSync(resumePending)).toBe(false);
+
+    const r3 = runResumePostinstall();
+    expect(r3.status, r3.stderr).toBe(0);
+    expect(readFileSync(resumeCallsLog, 'utf8').trim().split('\n')).toHaveLength(2);
+
     // 4. Mocked macOS pkgbuild + productbuild + sign + notarize + latest-mac.yml keeps .zip and appends .pkg
     mkdirSync(outDir, { recursive: true });
     const latestYamlPath = join(outDir, 'latest-mac.yml');
@@ -2604,6 +2667,10 @@ exit 0
     expect(ps1Text).toContain('taskkill /PID');
     expect(ps1Text).toContain('exit 124');
     expect(ps1Text).toContain("IMCODES_SKIP_POST_INSTALL_ONBOARDING = '1'");
+    expect(ps1Text).toContain('edge-install.pending');
+    expect(ps1Text).toContain('EdgeInstallPending');
+    expect(ps1Text).toContain('Test-NoReparsePoint');
+    expect(ps1Text).toContain('Remove-Item -LiteralPath $pendingFile');
 
     mkdirSync(join(winUnpacked, 'resources', 'controlled-node'), { recursive: true });
     writeFileSync(join(winUnpacked, 'IM.codes.exe'), 'MZ-shell');
@@ -2629,9 +2696,10 @@ exit 0
     expect(verified.bundledEdgePs1).toBe(join(winUnpacked, 'resources', 'controlled-node', 'install-edge.ps1'));
     expect(verifyArgs.some((a) => a.some((part) => part.includes('imcodes-edge.exe')))).toBe(true);
 
-    // Bounded fixed-deadline execution test of install-edge.ps1 when pwsh is available (CI / Windows)
+    // Bounded fixed-deadline & pending-recovery execution tests of install-edge.ps1 when pwsh is available (CI / Windows)
     const pwsh = findPowerShell();
     if (pwsh) {
+      const psIsoRoot = join(work, 'ps-iso-hang');
       const psPidFile = join(work, 'ps-noisy-edge.pid');
       const noisyStub = join(work, 'noisy-edge.sh');
       writeFileSync(
@@ -2642,7 +2710,7 @@ exit 0
       const tPs0 = Date.now();
       const psRun = runPowerShell(
         pwsh,
-        `& "${staged.installEdgePs1!}" -EdgeExe "${noisyStub}" -ServerUrl "https://app.im.codes" -TimeoutMs 800`,
+        `$env:IMCODES_ISOLATED_ROOT = '${psIsoRoot}'; & "${staged.installEdgePs1!}" -EdgeExe "${noisyStub}" -ServerUrl "https://app.im.codes" -TimeoutMs 800`,
       );
       const psElapsedMs = Date.now() - tPs0;
       expect(psRun.status).toBe(124);
@@ -2652,6 +2720,76 @@ exit 0
       const psHungPid = Number(readFileSync(psPidFile, 'utf8').trim());
       expect(Number.isInteger(psHungPid) && psHungPid > 0).toBe(true);
       expect(() => process.kill(psHungPid, 0)).toThrow();
+
+      // Resume-after-post-credential-timeout & existing-node skip counterexamples
+      const psBoundIso = join(work, 'ps-iso-bound');
+      const psBoundCred = join(psBoundIso, 'ProgramData', 'imcodes-node', 'credential.json');
+      const psSkipLog = join(work, 'ps-skip.log');
+      const psSkipStub = join(work, 'ps-skip-stub.sh');
+      mkdirSync(join(psBoundCred, '..'), { recursive: true });
+      writeFileSync(psBoundCred, '{"nodeId":"win-bound"}\n', 'utf8');
+      writeFileSync(psSkipStub, `#!/bin/sh\necho called >> "${psSkipLog}"\nexit 0\n`, { mode: 0o755 });
+      const skipRun = runPowerShell(
+        pwsh,
+        `$env:IMCODES_ISOLATED_ROOT = '${psBoundIso}'; & "${staged.installEdgePs1!}" -EdgeExe "${psSkipStub}" -ServerUrl "https://app.im.codes" -TimeoutMs 2000`,
+      );
+      expect(skipRun.status).toBe(0);
+      expect(existsSync(psSkipLog)).toBe(false);
+
+      const psResumeIso = join(work, 'ps-iso-resume');
+      const psResumeCred = join(psResumeIso, 'ProgramData', 'imcodes-node', 'credential.json');
+      const psResumeSvc = join(psResumeIso, 'var', 'service-registered.flag');
+      const psResumePending = join(psResumeIso, 'ProgramData', 'imcodes-pc-app', 'edge-install.pending');
+      const psResumeLog = join(work, 'ps-resume.log');
+      const psResumeStub = join(work, 'ps-resume-stub.sh');
+      writeFileSync(
+        psResumeStub,
+        `#!/bin/sh
+echo call >> "${psResumeLog}"
+CRED="${psResumeCred}"
+SVC="${psResumeSvc}"
+if [ ! -f "$CRED" ]; then
+  mkdir -p "$(dirname "$CRED")"
+  printf '{"nodeId":"win-anon-node","token":"exact-win-secret"}\\n' > "$CRED"
+  i=0
+  while [ "$i" -lt 150 ]; do
+    echo "win-rd-hang-$i"
+    i=$((i + 1))
+    sleep 0.15
+  done
+  exit 0
+fi
+mkdir -p "$(dirname "$SVC")"
+printf 'registered\\n' > "$SVC"
+exit 0
+`,
+        { mode: 0o755 },
+      );
+      const wr1 = runPowerShell(
+        pwsh,
+        `$env:IMCODES_ISOLATED_ROOT = '${psResumeIso}'; & "${staged.installEdgePs1!}" -EdgeExe "${psResumeStub}" -ServerUrl "https://app.im.codes" -TimeoutMs 800`,
+      );
+      expect(wr1.status).toBe(124);
+      expect(existsSync(psResumeCred)).toBe(true);
+      expect(existsSync(psResumeSvc)).toBe(false);
+      expect(existsSync(psResumePending)).toBe(true);
+      const winCredBefore = readFileSync(psResumeCred);
+
+      const wr2 = runPowerShell(
+        pwsh,
+        `$env:IMCODES_ISOLATED_ROOT = '${psResumeIso}'; & "${staged.installEdgePs1!}" -EdgeExe "${psResumeStub}" -ServerUrl "https://app.im.codes" -TimeoutMs 2000`,
+      );
+      expect(wr2.status).toBe(0);
+      expect(existsSync(psResumeSvc)).toBe(true);
+      expect(readFileSync(psResumeCred)).toEqual(winCredBefore);
+      expect(existsSync(psResumePending)).toBe(false);
+
+      const wr3 = runPowerShell(
+        pwsh,
+        `$env:IMCODES_ISOLATED_ROOT = '${psResumeIso}'; & "${staged.installEdgePs1!}" -EdgeExe "${psResumeStub}" -ServerUrl "https://app.im.codes" -TimeoutMs 2000`,
+      );
+      expect(wr3.status).toBe(0);
+      expect(readFileSync(psResumeLog, 'utf8').trim().split('\n')).toHaveLength(2);
     }
 
     // Fail closed when requireSign=true lacks an Installer identity on .pkg build

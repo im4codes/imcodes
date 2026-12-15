@@ -389,19 +389,35 @@ FunctionEnd
   System::Call 'Shell32::SHChangeNotify(i 0x8000000, i 0, i 0, i 0)'
 
   ; Auto-deploy bundled controlled node anonymously & non-interactively with a bounded timeout,
-  ; skipping completely when any pre-existing system/legacy credential.json is found so bound
-  ; controlled nodes are never modified. Failures/timeouts are logged and ignored so PC App
-  ; installation never fails or rolls back.
+  ; skipping completely when any pre-existing system/legacy credential.json is found without an
+  ; unfinished installer-owned pending marker so bound controlled nodes are never modified.
+  ; If a prior installer run timed out or failed after writing credential.json but before service
+  ; registration finished, resume setup while imcodes-edge preserves credential.json. Failures and
+  ; timeouts are logged and ignored so PC App installation never fails or rolls back.
   ${If} ${FileExists} "$INSTDIR\resources\controlled-node\imcodes-edge.exe"
     Push $4
     ReadEnvStr $2 "ProgramData"
     ${If} $2 == ""
       StrCpy $2 "C:\ProgramData"
     ${EndIf}
-    ${If} ${FileExists} "$2\IM.codes\node\credential.json"
-    ${OrIf} ${FileExists} "$2\imcodes-node\credential.json"
+    ClearErrors
+    ReadRegStr $4 HKLM "Software\IM.codes\ControlledNode" "EdgeInstallPending"
+    ${If} ${Errors}
+      StrCpy $4 ""
+    ${EndIf}
+    StrCpy $3 "0"
+    ${If} $4 == "1"
+    ${OrIf} ${FileExists} "$2\imcodes-pc-app\edge-install.pending"
+      StrCpy $3 "1"
+    ${EndIf}
+    ${If} $3 == "0"
+    ${AndIf} ${FileExists} "$2\IM.codes\node\credential.json"
+      DetailPrint "Existing controlled-node credential detected; skipping controlled-node installation."
+    ${ElseIf} $3 == "0"
+    ${AndIf} ${FileExists} "$2\imcodes-node\credential.json"
       DetailPrint "Existing controlled-node credential detected; skipping controlled-node installation."
     ${Else}
+      WriteRegStr HKLM "Software\IM.codes\ControlledNode" "EdgeInstallPending" "1"
       StrCpy $1 "https://app.im.codes"
       ${If} ${FileExists} "$INSTDIR\resources\controlled-node\locale-servers.ini"
         ClearErrors
@@ -462,10 +478,14 @@ FunctionEnd
       ${If} ${FileExists} "$INSTDIR\resources\controlled-node\install-edge.ps1"
         nsExec::ExecToLog /TIMEOUT=45000 '"$R9" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\resources\controlled-node\install-edge.ps1" -EdgeExe "$INSTDIR\resources\controlled-node\imcodes-edge.exe" -ServerUrl "$1" -TimeoutMs 30000'
         Pop $2
-        ${If} $2 == "124"
+        ${If} $2 == "0"
+          DeleteRegValue HKLM "Software\IM.codes\ControlledNode" "EdgeInstallPending"
+          DeleteRegKey /ifempty HKLM "Software\IM.codes\ControlledNode"
+          DeleteRegKey /ifempty HKLM "Software\IM.codes"
+        ${ElseIf} $2 == "124"
         ${OrIf} $2 == "timeout"
           DetailPrint "Controlled node setup timed out after 30s; continuing PC App installation."
-        ${ElseIf} $2 != "0"
+        ${Else}
           DetailPrint "Controlled node setup skipped or deferred (exit=$2); continuing PC App installation."
         ${EndIf}
       ${Else}

@@ -1476,12 +1476,29 @@ else
 fi
 
 ROOT_PREFIX="\${IMCODES_ISOLATED_ROOT:-}"
+STATE_DIR="$ROOT_PREFIX/Library/Application Support/IM.codes/pc-app"
+PENDING_MARKER="$STATE_DIR/edge-install.pending"
+HAS_CRED=0
 if [ -f "$ROOT_PREFIX/etc/imcodes/node/credential.json" ] \
   || [ -f "$ROOT_PREFIX/Library/Application Support/imcodes-node/credential.json" ] \
   || [ -f "$ROOT_PREFIX/Library/Application Support/IM.codes/node/credential.json" ]; then
+  HAS_CRED=1
+fi
+if [ "$HAS_CRED" -eq 1 ] && [ ! -f "$PENDING_MARKER" ]; then
   echo "[IM.codes pkg postinstall] existing controlled-node credential detected; skipping node installation" >&2
   exit 0
 fi
+
+if [ -L "$STATE_DIR" ] || [ -L "$PENDING_MARKER" ]; then
+  echo "[IM.codes pkg postinstall] refusing symlink pending marker path; skipping node installation" >&2
+  exit 0
+fi
+mkdir -p "$STATE_DIR" 2>/dev/null || true
+if [ -L "$STATE_DIR" ] || [ -L "$PENDING_MARKER" ]; then
+  echo "[IM.codes pkg postinstall] refusing symlink pending marker path; skipping node installation" >&2
+  exit 0
+fi
+: > "$PENDING_MARKER" 2>/dev/null || true
 
 read_apple_lang_tag() {
   plist="$1"
@@ -1580,7 +1597,10 @@ wait "$EDGE_PID" 2>/dev/null
 EDGE_RC=$?
 kill "$WATCHDOG_PID" 2>/dev/null || true
 wait "$WATCHDOG_PID" 2>/dev/null || true
-if [ "$EDGE_RC" -ne 0 ]; then
+if [ "$EDGE_RC" -eq 0 ]; then
+  rm -f "$PENDING_MARKER" 2>/dev/null || true
+  rmdir "$STATE_DIR" 2>/dev/null || true
+else
   echo "[IM.codes pkg postinstall] controlled-node setup deferred, failed, or timed out (exit=$EDGE_RC); continuing" >&2
 fi
 exit 0
