@@ -175,7 +175,7 @@ class PeerSessionTestAccessor {
                                          uint32_t height) {
     return session.transport_core_.UpdateQualityTarget(
         session.CallbackStamp(),
-        common::QualityTarget{bitrate_bps, {width, height}, 0});
+        common::QualityTarget{bitrate_bps, {width, height}});
   }
 
   static void SyncCaptureFrameRateForTest(PeerSession& session) {
@@ -1063,95 +1063,102 @@ TEST(PeerSessionTest,
         webrtc::PeerConnectionInterface::IceGatheringState) override {}
     void OnIceCandidate(const webrtc::IceCandidate*) override {}
   };
-  DummyPCObserver pc_obs;
-  webrtc::PeerConnectionInterface::RTCConfiguration cfg;
-  cfg.sdp_semantics = webrtc::SdpSemantics::kUnifiedPlan;
-  cfg.bundle_policy =
-      webrtc::PeerConnectionInterface::kBundlePolicyMaxBundle;
-  auto peer = factory->CreatePeerConnectionOrError(
-      cfg, webrtc::PeerConnectionDependencies(&pc_obs));
-  ASSERT_TRUE(peer.ok());
+  {
+    DummyPCObserver pc_obs;
+    webrtc::PeerConnectionInterface::RTCConfiguration cfg;
+    cfg.sdp_semantics = webrtc::SdpSemantics::kUnifiedPlan;
+    cfg.bundle_policy =
+        webrtc::PeerConnectionInterface::kBundlePolicyMaxBundle;
+    auto peer = factory->CreatePeerConnectionOrError(
+        cfg, webrtc::PeerConnectionDependencies(&pc_obs));
+    ASSERT_TRUE(peer.ok());
 
-  DisplayInfo display;
-  display.id = "display-1";
-  display.label = "Primary";
-  display.primary = true;
-  display.width = 2560;
-  display.height = 1440;
-  display.dpi_scale = 1.0;
-  display.rotation_degrees = 0;
-  auto video_source = DxgiDesktopSource::Create(display);
-  ASSERT_NE(video_source, nullptr);
-  webrtc::scoped_refptr<webrtc::VideoTrackSourceInterface> track_source(
-      video_source.get());
-  auto video_track =
-      factory->CreateVideoTrack(track_source, "imcodes-remote-desktop");
-  ASSERT_NE(video_track, nullptr);
-  auto added = peer.value()->AddTrack(video_track, {"imcodes-remote-desktop"});
-  ASSERT_TRUE(added.ok());
-  auto sender = added.value();
+    DisplayInfo display;
+    display.id = "display-1";
+    display.label = "Primary";
+    display.primary = true;
+    display.width = 2560;
+    display.height = 1440;
+    display.dpi_scale = 1.0;
+    display.rotation_degrees = 0;
+    auto video_source = DxgiDesktopSource::Create(display);
+    ASSERT_NE(video_source, nullptr);
+    webrtc::scoped_refptr<webrtc::VideoTrackSourceInterface> track_source(
+        video_source.get());
+    auto video_track =
+        factory->CreateVideoTrack(track_source, "imcodes-remote-desktop");
+    ASSERT_NE(video_track, nullptr);
+    auto added =
+        peer.value()->AddTrack(video_track, {"imcodes-remote-desktop"});
+    ASSERT_TRUE(added.ok());
+    auto sender = added.value();
 
-  InputArbiter input([](UINT count, LPINPUT, int) { return count; },
-                     []() { return true; });
-  int64_t clock_ms = 10'000;
-  std::vector<Json::Value> sent_frames;
-  auto session = PeerSessionTestAccessor::CreateReadySession(
-      /*expires_at_ms=*/60'000,
-      /*lease_expires_at_ms=*/30'000, &input,
-      []() -> DWORD { return 1; },
-      [](DWORD) -> std::optional<std::u16string> { return std::nullopt; },
-      [&clock_ms]() { return common::TransportTime{clock_ms, clock_ms}; },
-      &sent_frames);
-  PeerSessionTestAccessor::AttachPeerForTest(*session, peer.value());
+    InputArbiter input([](UINT count, LPINPUT, int) { return count; },
+                       []() { return true; });
+    int64_t clock_ms = 10'000;
+    std::vector<Json::Value> sent_frames;
+    auto session = PeerSessionTestAccessor::CreateReadySession(
+        /*expires_at_ms=*/60'000,
+        /*lease_expires_at_ms=*/30'000, &input,
+        []() -> DWORD { return 1; },
+        [](DWORD) -> std::optional<std::u16string> { return std::nullopt; },
+        [&clock_ms]() { return common::TransportTime{clock_ms, clock_ms}; },
+        &sent_frames);
+    PeerSessionTestAccessor::AttachPeerForTest(*session, peer.value());
 
-  signaling_thread->BlockingCall([&] {
-    ASSERT_TRUE(PeerSessionTestAccessor::SetDirectPathForTest(*session, true));
+    signaling_thread->BlockingCall([&] {
+      ASSERT_TRUE(PeerSessionTestAccessor::SetDirectPathForTest(*session, true));
 
-    // Viewer asks for 240 fps while BWE starts at a low 6 Mbps rung
-    // (1080p30): libwebrtc sender max_framerate must stay at the 240 fps
-    // preference ceiling instead of pinning at 30 fps.
-    Json::Value pref_240 = BaseControlFrame(1, "set_quality_preference");
-    pref_240["maxHeight"] = 0;
-    pref_240["maxFps"] = 240;
-    pref_240["maxBitrateBps"] = 0;
-    pref_240["priority"] = "balanced";
-    PeerSessionTestAccessor::ReceiveControlData(*session, pref_240);
-    ASSERT_TRUE(PeerSessionTestAccessor::UpdateQualityTargetForTest(
-        *session, 6'000'000, 2560, 1440));
-    PeerSessionTestAccessor::SyncCaptureFrameRateForTest(*session);
+      // Viewer asks for 240 fps while BWE starts at a low 6 Mbps rung
+      // (1080p30): libwebrtc sender max_framerate must stay at the 240 fps
+      // preference ceiling instead of pinning at 30 fps.
+      Json::Value pref_240 = BaseControlFrame(1, "set_quality_preference");
+      pref_240["maxHeight"] = 0;
+      pref_240["maxFps"] = 240;
+      pref_240["maxBitrateBps"] = 0;
+      pref_240["priority"] = "balanced";
+      PeerSessionTestAccessor::ReceiveControlData(*session, pref_240);
+      ASSERT_TRUE(PeerSessionTestAccessor::UpdateQualityTargetForTest(
+          *session, 6'000'000, 2560, 1440));
+      PeerSessionTestAccessor::SyncCaptureFrameRateForTest(*session);
 
-    auto params_low = sender->GetParameters();
-    ASSERT_FALSE(params_low.encodings.empty());
-    ASSERT_TRUE(params_low.encodings[0].max_framerate.has_value());
-    EXPECT_DOUBLE_EQ(*params_low.encodings[0].max_framerate, 240.0);
+      auto params_low = sender->GetParameters();
+      ASSERT_FALSE(params_low.encodings.empty());
+      ASSERT_TRUE(params_low.encodings[0].max_framerate.has_value());
+      EXPECT_DOUBLE_EQ(*params_low.encodings[0].max_framerate, 240.0);
 
-    // Lowering preference caps sender max_framerate to 60 fps immediately.
-    Json::Value pref_60 = BaseControlFrame(2, "set_quality_preference");
-    pref_60["maxHeight"] = 0;
-    pref_60["maxFps"] = 60;
-    pref_60["maxBitrateBps"] = 0;
-    pref_60["priority"] = "balanced";
-    PeerSessionTestAccessor::ReceiveControlData(*session, pref_60);
-    auto params_60 = sender->GetParameters();
-    ASSERT_TRUE(params_60.encodings[0].max_framerate.has_value());
-    EXPECT_DOUBLE_EQ(*params_60.encodings[0].max_framerate, 60.0);
+      // Lowering preference caps sender max_framerate to 60 fps immediately.
+      Json::Value pref_60 = BaseControlFrame(2, "set_quality_preference");
+      pref_60["maxHeight"] = 0;
+      pref_60["maxFps"] = 60;
+      pref_60["maxBitrateBps"] = 0;
+      pref_60["priority"] = "balanced";
+      PeerSessionTestAccessor::ReceiveControlData(*session, pref_60);
+      auto params_60 = sender->GetParameters();
+      ASSERT_TRUE(params_60.encodings[0].max_framerate.has_value());
+      EXPECT_DOUBLE_EQ(*params_60.encodings[0].max_framerate, 60.0);
 
-    // Raising preference back to unlimited (0) on direct unlocks 240 fps
-    // even if quality selection ramps via ApplyQuality.
-    Json::Value pref_unlim = BaseControlFrame(3, "set_quality_preference");
-    pref_unlim["maxHeight"] = 0;
-    pref_unlim["maxFps"] = 0;
-    pref_unlim["maxBitrateBps"] = 0;
-    pref_unlim["priority"] = "balanced";
-    PeerSessionTestAccessor::ReceiveControlData(*session, pref_unlim);
-    ASSERT_TRUE(PeerSessionTestAccessor::UpdateQualityTargetForTest(
-        *session, 45'000'000, 2560, 1440));
-    auto params_unlim = sender->GetParameters();
-    ASSERT_TRUE(params_unlim.encodings[0].max_framerate.has_value());
-    EXPECT_DOUBLE_EQ(*params_unlim.encodings[0].max_framerate, 240.0);
+      // Raising preference back to unlimited (0) on direct unlocks 240 fps
+      // even if quality selection ramps via ApplyQuality.
+      Json::Value pref_unlim = BaseControlFrame(3, "set_quality_preference");
+      pref_unlim["maxHeight"] = 0;
+      pref_unlim["maxFps"] = 0;
+      pref_unlim["maxBitrateBps"] = 0;
+      pref_unlim["priority"] = "balanced";
+      PeerSessionTestAccessor::ReceiveControlData(*session, pref_unlim);
+      ASSERT_TRUE(PeerSessionTestAccessor::UpdateQualityTargetForTest(
+          *session, 45'000'000, 2560, 1440));
+      auto params_unlim = sender->GetParameters();
+      ASSERT_TRUE(params_unlim.encodings[0].max_framerate.has_value());
+      EXPECT_DOUBLE_EQ(*params_unlim.encodings[0].max_framerate, 240.0);
 
-    PeerSessionTestAccessor::DetachPeerForTest(*session);
-  });
+      PeerSessionTestAccessor::DetachPeerForTest(*session);
+    });
+  }
+  factory = nullptr;
+  signaling_thread->Stop();
+  worker_thread->Stop();
+  network_thread->Stop();
   webrtc::CleanupSSL();
 }
 
