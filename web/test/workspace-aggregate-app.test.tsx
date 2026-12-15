@@ -511,11 +511,12 @@ describe('App Workspace Aggregate integration', () => {
       expect(screen.getByTestId('workspace-tab-server-srv-2::deck_beta_brain')).toBeTruthy();
     });
 
-    // Touch drag via handle reorders srv-1::deck_alpha_brain after srv-2::deck_beta_brain
+    // Bulky drag handles are removed; touch long-press + slide on the tab button reorders srv-1::deck_alpha_brain after srv-2::deck_beta_brain
+    expect(screen.queryByTestId('workspace-tab-drag-handle-srv-1::deck_alpha_brain')).toBeNull();
     const wraps = Array.from(container.querySelectorAll<HTMLElement>('.tab-wrap'));
     vi.spyOn(wraps[0]!, 'getBoundingClientRect').mockReturnValue({ left: 0, right: 100, width: 100, top: 0, bottom: 34, height: 34, x: 0, y: 0, toJSON: () => {} });
-    vi.spyOn(wraps[1]!, 'getBoundingClientRect').mockReturnValue({ left: 104, right: 204, width: 100, top: 0, bottom: 34, height: 34, x: 104, y: 0, toJSON: () => {} });
-    const handleAlpha = screen.getByTestId('workspace-tab-drag-handle-srv-1::deck_alpha_brain');
+    vi.spyOn(wraps[1]!, 'getBoundingClientRect').mockReturnValue({ left: 103, right: 203, width: 100, top: 0, bottom: 34, height: 34, x: 103, y: 0, toJSON: () => {} });
+    const tabAlpha = screen.getByTestId('workspace-tab-server-srv-1::deck_alpha_brain').closest('[role="tab"]')!;
     // Use pointer event fields when dispatching in jsdom (Preact registers PointerDown when onpointerdown is absent)
     const dispatchPointer = (target: EventTarget, type: 'pointerdown' | 'pointermove' | 'pointerup', coords: { clientX: number; clientY: number }) => {
       const eventNames = target === window
@@ -539,7 +540,8 @@ describe('App Workspace Aggregate integration', () => {
         target.dispatchEvent(ev);
       }
     };
-    dispatchPointer(handleAlpha, 'pointerdown', { clientX: 10, clientY: 16 });
+    dispatchPointer(tabAlpha, 'pointerdown', { clientX: 20, clientY: 16 });
+    await new Promise((r) => setTimeout(r, 550));
     dispatchPointer(window, 'pointermove', { clientX: 185, clientY: 16 });
     dispatchPointer(window, 'pointerup', { clientX: 185, clientY: 16 });
 

@@ -189,18 +189,19 @@ describe('Workspace aggregate tab server badge geometry in Chromium', () => {
 
         const measurements = await page.evaluate(() => {
           const bar = document.querySelector('.tab-bar') as HTMLElement;
+          const handleCount = bar.querySelectorAll('.tab-drag-handle').length;
           const wraps = Array.from(bar.querySelectorAll<HTMLElement>('.tab-wrap'));
-          return wraps.map((wrap, idx) => {
+          const items = wraps.map((wrap, idx) => {
             wrap.scrollIntoView({ inline: 'center', block: 'nearest' });
             const tab = wrap.querySelector<HTMLButtonElement>('.tab')!;
             const badgeGroup = wrap.querySelector<HTMLElement>('.tab-top-left-badges')!;
             const badge = wrap.querySelector<HTMLElement>('.tab-server-badge')!;
             const nextWrap = wraps[idx + 1];
-            const nextHandle = nextWrap?.querySelector<HTMLElement>('.tab-drag-handle') ?? nextWrap ?? null;
+            const nextTab = nextWrap?.querySelector<HTMLElement>('.tab') ?? nextWrap ?? null;
             const tabRect = tab.getBoundingClientRect();
             const groupRect = badgeGroup.getBoundingClientRect();
             const badgeRect = badge.getBoundingClientRect();
-            const nextRect = nextHandle ? nextHandle.getBoundingClientRect() : null;
+            const nextRect = nextTab ? nextTab.getBoundingClientRect() : null;
 
             const textNode = badge.firstChild as Text;
             const text = textNode?.textContent ?? '';
@@ -218,7 +219,6 @@ describe('Workspace aggregate tab server badge geometry in Chromium', () => {
             const midY = (lastCharRect.top + lastCharRect.bottom) / 2;
             const hitEl = document.elementFromPoint(midX, midY);
             const hitOutsideOwnWrap = !hitEl || !wrap.contains(hitEl);
-            const hitHandle = Boolean(hitEl?.closest('.tab-drag-handle'));
 
             return {
               text,
@@ -234,23 +234,26 @@ describe('Workspace aggregate tab server badge geometry in Chromium', () => {
               lastCharLeft: lastCharRect.left,
               lastCharRight: lastCharRect.right,
               nextLeft: nextRect ? nextRect.left : null,
+              gapPx: nextRect ? nextRect.left - tabRect.right : null,
               hitOutsideOwnWrap,
-              hitHandle,
             };
           });
+          return { handleCount, items };
         });
 
-        expect(measurements).toHaveLength(tabs.length);
-        for (const m of measurements) {
+        expect(measurements.handleCount, mode.name).toBe(0);
+        expect(measurements.items).toHaveLength(tabs.length);
+        for (const m of measurements.items) {
           expect(m.badgeWidth, `${mode.name}:${m.text}`).toBeGreaterThan(0);
           expect(m.badgeScrollWidth, `${mode.name}:${m.text} clipped`).toBeLessThanOrEqual(m.badgeClientWidth + 0.5);
           expect(m.groupLeft, `${mode.name}:${m.text} left`).toBeGreaterThanOrEqual(m.tabLeft - 0.5);
           expect(m.groupRight, `${mode.name}:${m.text} groupRight`).toBeLessThanOrEqual(m.tabRight + 0.5);
           expect(m.lastCharRight, `${mode.name}:${m.text} lastCharRight`).toBeLessThanOrEqual(m.tabRight - 0.5);
-          expect(m.hitHandle, `${mode.name}:${m.text} hit drag handle`).toBe(false);
           expect(m.hitOutsideOwnWrap, `${mode.name}:${m.text} hit outside`).toBe(false);
-          if (m.nextLeft !== null) {
-            expect(m.groupRight, `${mode.name}:${m.text} nextHandle`).toBeLessThanOrEqual(m.nextLeft + 0.5);
+          if (m.nextLeft !== null && m.gapPx !== null) {
+            expect(m.groupRight, `${mode.name}:${m.text} nextTab`).toBeLessThanOrEqual(m.nextLeft + 0.5);
+            expect(m.gapPx, `${mode.name}:${m.text} gap`).toBeGreaterThanOrEqual(2);
+            expect(m.gapPx, `${mode.name}:${m.text} gap`).toBeLessThanOrEqual(3.5);
           }
           expect(m.tabHeight, `${mode.name}:${m.text} height`).toBeLessThanOrEqual(mode.android ? 34 : 38);
         }

@@ -523,19 +523,19 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     });
   }, []);
 
-  const startWindowPointerDrag = useCallback((
-    e: PointerEvent,
-    item: RenderTabItem,
-    thresholdPx: number,
-    suppressReason: SuppressClickReason,
-    captureTarget: boolean,
-  ) => {
+  const startWindowPointerDrag = useCallback((opts: {
+    pointerId: number;
+    startX: number;
+    startY: number;
+    targetEl: HTMLElement | null;
+    item: RenderTabItem;
+    thresholdPx: number;
+    suppressReason: SuppressClickReason;
+    onActivate?: () => void;
+  }) => {
+    const { pointerId, startX, startY, targetEl, item, thresholdPx, suppressReason, onActivate } = opts;
     if (renaming === item.tabKey) return;
     cleanupPointerDrag();
-    const targetEl = captureTarget ? (e.currentTarget as HTMLElement) : null;
-    const pointerId = e.pointerId;
-    const startX = e.clientX;
-    const startY = e.clientY;
     if (targetEl) {
       try { targetEl.setPointerCapture?.(pointerId); } catch { /* best-effort on older WebViews */ }
     }
@@ -557,12 +557,19 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
         }
         state.active = true;
         mousePressRef.current = null;
+        onActivate?.();
         suppressNextSyntheticClick(suppressReason, 400);
         window.getSelection?.()?.removeAllRanges();
         setDraggingSession(state.sessionName);
       }
       const target = resolveTabDropTarget(moveEvent.clientX, state.sessionName);
       setDragIndicator(target ? { idx: target.targetIdx, position: target.insertAfter ? 'after' : 'before' } : null);
+    };
+
+    const onWindowTouchMove = (touchMoveEvent: TouchEvent) => {
+      const state = pointerDragRef.current;
+      if (!state || state.cancelled || suppressReason !== 'touch') return;
+      if (touchMoveEvent.cancelable) touchMoveEvent.preventDefault();
     };
 
     const onWindowPointerUp = (upEvent: PointerEvent) => {
@@ -606,34 +613,36 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     window.addEventListener('pointerup', onWindowPointerUp);
     window.addEventListener('pointercancel', onWindowPointerCancel);
     window.addEventListener('keydown', onWindowKeyDown);
+    if (suppressReason === 'touch') {
+      window.addEventListener('touchmove', onWindowTouchMove, { passive: false });
+    }
     pointerDragCleanupRef.current = () => {
       window.removeEventListener('pointermove', onWindowPointerMove);
       window.removeEventListener('pointerup', onWindowPointerUp);
       window.removeEventListener('pointercancel', onWindowPointerCancel);
       window.removeEventListener('keydown', onWindowKeyDown);
+      if (suppressReason === 'touch') {
+        window.removeEventListener('touchmove', onWindowTouchMove);
+      }
       if (targetEl) {
         try { targetEl.releasePointerCapture?.(pointerId); } catch { /* best-effort */ }
       }
     };
   }, [cleanupPointerDrag, commitTabReorder, renaming, resolveTabDropTarget, suppressNextSyntheticClick]);
 
-  const onDragHandlePointerDown = useCallback((e: PointerEvent, item: RenderTabItem) => {
-    if (typeof e.button === 'number' && e.button !== 0) return;
-    e.stopPropagation();
-    clearLongPress();
-    touchPressRef.current = null;
-    mousePressRef.current = null;
-    clearSuppressNextClick();
-    const isTouch = e.pointerType === 'touch';
-    if (isTouch) e.preventDefault();
-    startWindowPointerDrag(e, item, isTouch ? 4 : TAB_MOUSE_CLICK_MOVE_CANCEL_PX, isTouch ? 'touch' : 'mouse', true);
-  }, [clearLongPress, clearSuppressNextClick, startWindowPointerDrag]);
-
   const onTabPointerDown = useCallback((e: PointerEvent, item: RenderTabItem) => {
     if (typeof e.button === 'number' && e.button !== 0) return;
     clearSuppressNextClick();
     if (e.pointerType !== 'touch') {
-      startWindowPointerDrag(e, item, TAB_MOUSE_CLICK_MOVE_CANCEL_PX, 'mouse', false);
+      startWindowPointerDrag({
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        targetEl: null,
+        item,
+        thresholdPx: TAB_MOUSE_CLICK_MOVE_CANCEL_PX,
+        suppressReason: 'mouse',
+      });
       return;
     }
     clearLongPress();
@@ -662,9 +671,21 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
         }
         longPressRef.current = null;
         suppressNextSyntheticClick('touch', 800);
-        try { target.releasePointerCapture?.(pointerId); } catch { /* best-effort on older WebViews */ }
         openCtxAt(startX, startY, item);
         triggerHaptic('medium', 20);
+        // After stationary long-press, sliding the finger horizontally transitions
+        // directly into tab-reorder drag (dismissing the context menu) while quick
+        // horizontal swipes (<520ms) cancel the timer and scroll .tab-bar natively.
+        startWindowPointerDrag({
+          pointerId,
+          startX,
+          startY,
+          targetEl: target,
+          item,
+          thresholdPx: TAB_LONG_PRESS_MOVE_CANCEL_PX,
+          suppressReason: 'touch',
+          onActivate: () => setCtx(null),
+        });
       }, TAB_LONG_PRESS_MS),
     };
   }, [clearLongPress, clearSuppressNextClick, openCtxAt, startWindowPointerDrag, suppressNextSyntheticClick]);
@@ -708,6 +729,11 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
     if (touchState?.pointerId === e.pointerId) touchPressRef.current = null;
     try { (e.currentTarget as HTMLElement).releasePointerCapture?.(e.pointerId); } catch { /* best-effort on older WebViews */ }
   }, [clearLongPress]);
+
+  const onTabPointerLeave = useCallback((e: PointerEvent) => {
+    if (pointerDragRef.current?.pointerId === e.pointerId) return;
+    onTabPointerCancel(e);
+  }, [onTabPointerCancel]);
 
   const onTabMouseDown = useCallback((e: MouseEvent, item: RenderTabItem) => {
     if (e.button !== 0) return;
@@ -933,7 +959,6 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                     ? 'error'
                     : 'stopped'
           : null;
-        const showAggregateDragHandle = Boolean(aggTab && workspaceAggregateMode && workspaceAggregateMode.tabs.length > 1 && renaming !== item.tabKey);
         const classes = ['tab', isBrain ? 'brain' : '', s.incognito ? 'incognito' : '', isActive ? 'active' : '', stateClass, hasAlert ? 'alert' : '', isPinned ? 'pinned' : '', offlineClass].filter(Boolean).join(' ');
         const dropClass = dragIndicator?.idx === idx
           ? (dragIndicator.position === 'after' ? ' tab-drop-target-after' : ' tab-drop-target')
@@ -950,27 +975,13 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
             data-session-name={s.name}
             data-tab-key={item.tabKey}
             data-server-id={aggTab?.serverId}
-            class={`tab-wrap${draggingClass}${dropClass}${showAggregateDragHandle ? ' has-drag-handle' : ''}`}
+            class={`tab-wrap${draggingClass}${dropClass}`}
             draggable={renaming !== item.tabKey}
             onDragStart={(e) => onDragStart(e as DragEvent, idx)}
             onDragEnd={() => onDragEnd()}
             onDragOver={(e) => onDragOver(e as DragEvent, idx)}
             onDrop={(e) => onDrop(e as DragEvent, idx)}
           >
-            {showAggregateDragHandle && aggTab && (
-              <button
-                type="button"
-                class="tab-drag-handle"
-                data-testid={`workspace-tab-drag-handle-${aggTab.tabId}`}
-                aria-label={t('workspace.drag_reorder')}
-                title={t('workspace.drag_reorder')}
-                tabIndex={-1}
-                onPointerDown={(e) => onDragHandlePointerDown(e as PointerEvent, item)}
-                onClick={(e) => e.stopPropagation()}
-              >
-                ⋮⋮
-              </button>
-            )}
             {renaming === item.tabKey ? (
               <input
                 ref={renameRef}
@@ -1004,7 +1015,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                 onPointerMove={(e) => onTabPointerMove(e as PointerEvent)}
                 onPointerUp={(e) => onTabPointerUp(e as PointerEvent)}
                 onPointerCancel={(e) => onTabPointerCancel(e as PointerEvent)}
-                onPointerLeave={(e) => onTabPointerCancel(e as PointerEvent)}
+                onPointerLeave={(e) => onTabPointerLeave(e as PointerEvent)}
                 onMouseDown={(e) => onTabMouseDown(e as MouseEvent, item)}
                 onMouseMove={(e) => onTabMouseMove(e as MouseEvent)}
                 onMouseUp={(e) => onTabMouseEnd(e as MouseEvent)}

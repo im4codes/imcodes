@@ -464,26 +464,46 @@ describe('WorkspaceAggregate UI components', () => {
       expect(screen.getByTestId(`workspace-tab-status-${tab2Id}`).classList.contains('is-offline')).toBe(true);
 
       const wraps = Array.from(container.querySelectorAll<HTMLElement>('.tab-wrap'));
-      vi.spyOn(wraps[0]!, 'getBoundingClientRect').mockReturnValue({ left: 0, right: 100, width: 100, top: 0, bottom: 34, height: 34, x: 0, y: 0, toJSON: () => {} });
-      vi.spyOn(wraps[1]!, 'getBoundingClientRect').mockReturnValue({ left: 104, right: 204, width: 100, top: 0, bottom: 34, height: 34, x: 104, y: 0, toJSON: () => {} });
+      expect(container.querySelectorAll('.tab-drag-handle')).toHaveLength(0);
+      expect(screen.queryByTestId(`workspace-tab-drag-handle-${tab1Id}`)).toBeNull();
+      expect(wraps[0]!.classList.contains('has-drag-handle')).toBe(false);
 
-      // Touch drag via handle commits reorder across identical sessionName
-      const handle1 = screen.getByTestId(`workspace-tab-drag-handle-${tab1Id}`);
-      firePointer(handle1, 'pointerdown', { pointerId: 11, pointerType: 'touch', clientX: 10, clientY: 16 });
+      vi.spyOn(wraps[0]!, 'getBoundingClientRect').mockReturnValue({ left: 0, right: 100, width: 100, top: 0, bottom: 34, height: 34, x: 0, y: 0, toJSON: () => {} });
+      vi.spyOn(wraps[1]!, 'getBoundingClientRect').mockReturnValue({ left: 103, right: 203, width: 100, top: 0, bottom: 34, height: 34, x: 103, y: 0, toJSON: () => {} });
+
+      // Touch long-press (520ms) + slide directly on the tab button dismisses menu and commits reorder across identical sessionName
+      const tabEls = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+      firePointer(tabEls[0]!, 'pointerdown', { pointerId: 11, pointerType: 'touch', clientX: 20, clientY: 16 });
+      act(() => {
+        vi.advanceTimersByTime(520);
+      });
+      expect(screen.getByTestId(`tab-ctx-workspace-remove-${tab1Id}`)).toBeTruthy();
       firePointer(window, 'pointermove', { pointerId: 11, pointerType: 'touch', clientX: 185, clientY: 16 });
+      expect(screen.queryByTestId(`tab-ctx-workspace-remove-${tab1Id}`)).toBeNull();
       firePointer(window, 'pointerup', { pointerId: 11, pointerType: 'touch', clientX: 185, clientY: 16 });
       expect(onReorder).toHaveBeenCalledTimes(1);
       expect(onReorder).toHaveBeenCalledWith(tab1Id, tab2Id, true);
 
-      // pointercancel during touch drag aborts cleanly without committing
+      // pointercancel during touch long-press drag aborts cleanly without committing
       onReorder.mockClear();
-      firePointer(handle1, 'pointerdown', { pointerId: 12, pointerType: 'touch', clientX: 10, clientY: 16 });
+      firePointer(tabEls[0]!, 'pointerdown', { pointerId: 12, pointerType: 'touch', clientX: 20, clientY: 16 });
+      act(() => {
+        vi.advanceTimersByTime(520);
+      });
       firePointer(window, 'pointermove', { pointerId: 12, pointerType: 'touch', clientX: 185, clientY: 16 });
       firePointer(window, 'pointercancel', { pointerId: 12, pointerType: 'touch', clientX: 185, clientY: 16 });
       expect(onReorder).not.toHaveBeenCalled();
 
-      // Horizontal touch swipe on the tab button itself does NOT reorder or trigger context menu
-      const tabEls = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+      // Desktop mouse drag directly on the tab button commits reorder without 520ms hold
+      onReorder.mockClear();
+      firePointer(tabEls[0]!, 'pointerdown', { pointerId: 15, pointerType: 'mouse', clientX: 20, clientY: 16 });
+      firePointer(window, 'pointermove', { pointerId: 15, pointerType: 'mouse', clientX: 185, clientY: 16 });
+      firePointer(window, 'pointerup', { pointerId: 15, pointerType: 'mouse', clientX: 185, clientY: 16 });
+      expect(onReorder).toHaveBeenCalledTimes(1);
+      expect(onReorder).toHaveBeenCalledWith(tab1Id, tab2Id, true);
+
+      // Horizontal touch swipe on the tab button itself (<520ms) does NOT reorder or trigger context menu
+      onReorder.mockClear();
       firePointer(tabEls[0]!, 'pointerdown', { pointerId: 13, pointerType: 'touch', clientX: 20, clientY: 16 });
       firePointer(tabEls[0]!, 'pointermove', { pointerId: 13, pointerType: 'touch', clientX: 80, clientY: 16 });
       act(() => {
@@ -493,11 +513,14 @@ describe('WorkspaceAggregate UI components', () => {
       expect(onReorder).not.toHaveBeenCalled();
       expect(screen.queryByTestId(`tab-ctx-workspace-remove-${tab1Id}`)).toBeNull();
 
-      // Stationary touch long-press on tab still opens context menu (520ms)
+      // Stationary touch long-press on tab (520ms, released without dragging) still opens context menu and does NOT reorder
       firePointer(tabEls[1]!, 'pointerdown', { pointerId: 14, pointerType: 'touch', clientX: 120, clientY: 16 });
       act(() => {
         vi.advanceTimersByTime(550);
       });
+      firePointer(window, 'pointerup', { pointerId: 14, pointerType: 'touch', clientX: 120, clientY: 16 });
+      firePointer(tabEls[1]!, 'pointerup', { pointerId: 14, pointerType: 'touch', clientX: 120, clientY: 16 });
+      expect(onReorder).not.toHaveBeenCalled();
       expect(screen.getByTestId(`tab-ctx-workspace-remove-${tab2Id}`)).toBeTruthy();
       fireEvent.click(screen.getByTestId(`tab-ctx-workspace-remove-${tab2Id}`));
       expect(onRemoveTab).toHaveBeenCalledWith(tabs[1]);
@@ -961,9 +984,13 @@ describe('WorkspaceAggregate UI components', () => {
     expect(normalTab.querySelector('.tab-agg-main')).toBeNull();
     expect(normalTab.style.minWidth).toBe('');
 
-    // CSS contract: .tab-server-badge must not shrink or clamp to 60px, and aggregate tabs size via CSS Grid
+    // CSS contract: .tab-server-badge must not shrink or clamp to 60px, aggregate tabs size via CSS Grid with 2–3px gap, and bulky drag handles are removed
     const css = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../../src/styles.css'), 'utf8');
     expect(css).toMatch(/\.tab-server-badge\s*\{[^}]*max-width:\s*none;[^}]*flex-shrink:\s*0;/s);
+    expect(css).toMatch(/\.tab-bar\.is-workspace-aggregate,\s*\.layout\s+\.tab-bar\.is-workspace-aggregate,\s*\.layout\.layout-mobile\s+\.tab-bar\.is-workspace-aggregate\s*\{\s*gap:\s*3px;/s);
+    expect(css).toMatch(/html\[data-native-platform="android"\]\s+\.tab-bar\.is-workspace-aggregate\s*\{\s*gap:\s*3px;/s);
+    expect(css).not.toContain('.tab-drag-handle');
+    expect(css).not.toContain('.has-drag-handle');
     expect(css).toMatch(/\.tab-bar\.is-workspace-aggregate\s+\.tab\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*auto;[^}]*padding:\s*0;/s);
     expect(css).toMatch(/\.tab-bar\.is-workspace-aggregate\s+\.tab-top-left-badges\s*\{[^}]*position:\s*relative;[^}]*width:\s*max-content;/s);
     expect(css).toMatch(/\.layout\s+\.tab-bar\.is-workspace-aggregate\s+\.tab,\s*\.layout\.layout-mobile\s+\.tab-bar\.is-workspace-aggregate\s+\.tab\s*\{\s*padding:\s*0;/s);

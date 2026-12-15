@@ -31996,6 +31996,10 @@ html.native-mac-desktop .remote-desktop-window-blocked {
     padding: 3px 6px 0;
   }
 
+  html[data-native-platform="android"] .tab-bar.is-workspace-aggregate {
+    gap: 3px;
+  }
+
   html[data-native-platform="android"] .tab {
     min-height: 30px;
     padding: 0 10px;
@@ -37699,6 +37703,11 @@ html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb:hover {
   background: rgba(30, 41, 59, 0.92);
   border-color: rgba(148, 163, 184, 0.35);
 }
+.tab-bar.is-workspace-aggregate,
+.layout .tab-bar.is-workspace-aggregate,
+.layout.layout-mobile .tab-bar.is-workspace-aggregate {
+  gap: 3px;
+}
 .tab-bar.is-workspace-aggregate .tab-wrap {
   flex-shrink: 0;
 }
@@ -37756,36 +37765,6 @@ html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb:hover {
 .tab-status-dot.is-offline,
 .tab-status-dot.is-stopped {
   background: #64748b;
-}
-.tab-wrap.has-drag-handle {
-  display: inline-flex;
-  align-items: center;
-}
-.tab-drag-handle {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 30px;
-  padding: 0 4px;
-  margin-right: 2px;
-  border: 1px solid rgba(148, 163, 184, 0.2);
-  border-radius: 6px;
-  background: rgba(15, 23, 42, 0.65);
-  color: #94a3b8;
-  font-size: 11px;
-  line-height: 1;
-  letter-spacing: -1px;
-  cursor: grab;
-  touch-action: none;
-  user-select: none;
-  -webkit-user-select: none;
-  flex-shrink: 0;
-}
-.tab-drag-handle:hover,
-.tab-drag-handle:active {
-  color: #22d3ee;
-  border-color: rgba(34, 211, 238, 0.5);
-  cursor: grabbing;
 }
 .tab-workspace-offline {
   opacity: 0.72;
