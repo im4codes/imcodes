@@ -198,6 +198,59 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               <div class="remote-desktop-stage" style="width:320px;height:120px">
                 <div class="remote-desktop-toolbar-shell"><button type="button">Keyboard</button></div>
               </div>
+              <div class="layout">
+                <div class="tab-bar is-workspace-aggregate">
+                  <button
+                    id="agg-tab-inactive"
+                    class="tab"
+                    data-server-color-slot="sky"
+                    style="--agg-server-rgb: 56, 189, 248; --agg-server-badge-fg: #7dd3fc; --agg-server-active-fg: #e0f2fe;"
+                  >
+                    <span class="tab-server-badge">srv-a</span>
+                    <span class="tab-label-text">Worker A</span>
+                  </button>
+                  <button
+                    id="agg-tab-active"
+                    class="tab active"
+                    data-server-color-slot="emerald"
+                    style="--agg-server-rgb: 52, 211, 153; --agg-server-badge-fg: #6ee7b7; --agg-server-active-fg: #d1fae5;"
+                  >
+                    <span class="tab-server-badge">srv-b</span>
+                    <span class="tab-label-text">Worker B</span>
+                  </button>
+                  <button
+                    id="agg-tab-brain-active"
+                    class="tab brain active"
+                    data-server-color-slot="amber"
+                    style="--agg-server-rgb: 251, 191, 36; --agg-server-badge-fg: #fcd34d; --agg-server-active-fg: #fef3c7;"
+                  >
+                    <span class="tab-server-badge">srv-c</span>
+                    <span class="tab-label-text">Brain C</span>
+                  </button>
+                  <button
+                    id="agg-tab-offline"
+                    class="tab tab-workspace-offline"
+                    data-server-color-slot="rose"
+                    style="--agg-server-rgb: 251, 113, 133; --agg-server-badge-fg: #fda4af; --agg-server-active-fg: #ffe4e6;"
+                  >
+                    <span class="tab-server-badge is-offline">srv-d</span>
+                    <span class="tab-label-text">Offline D</span>
+                  </button>
+                </div>
+              </div>
+              <div class="layout layout-mobile">
+                <div class="tab-bar is-workspace-aggregate">
+                  <button
+                    id="agg-tab-mobile-active"
+                    class="tab brain active"
+                    data-server-color-slot="violet"
+                    style="--agg-server-rgb: 167, 139, 250; --agg-server-badge-fg: #c4b5fd; --agg-server-active-fg: #ede9fe;"
+                  >
+                    <span class="tab-server-badge">srv-m</span>
+                    <span class="tab-label-text">Mobile M</span>
+                  </button>
+                </div>
+              </div>
             \`;
           };
         `,
@@ -373,6 +426,16 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
         '#launch-cli-warn [role="note"] strong',
         '#launch-qwen-hint > div',
         '#launch-qwen-hint > div > div:nth-child(2)',
+        '#agg-tab-inactive',
+        '#agg-tab-inactive .tab-server-badge',
+        '#agg-tab-active',
+        '#agg-tab-active .tab-server-badge',
+        '#agg-tab-brain-active',
+        '#agg-tab-brain-active .tab-server-badge',
+        '#agg-tab-offline',
+        '#agg-tab-offline .tab-server-badge',
+        '#agg-tab-mobile-active',
+        '#agg-tab-mobile-active .tab-server-badge',
       ];
       const darkPreservedSelectors = [
         '.remote-desktop-stage',
@@ -381,10 +444,22 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
       ];
       const allSelectors = [...lightSurfaceSelectors, ...darkPreservedSelectors];
 
-      // Even under native iOS html attribute, light mode must win on brief backdrop
+      const waitForThemeTransitions = () => page.evaluate(async () => {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const transitions = document.getAnimations({ subtree: true })
+          .filter((a) => typeof CSSTransition !== 'undefined' && a instanceof CSSTransition);
+        await Promise.race([
+          Promise.all(transitions.map((a) => a.finished.catch(() => undefined))),
+          new Promise((r) => setTimeout(r, 500)),
+        ]);
+      });
+
+      // Even under native iOS html attribute + pro-unlocked, light mode must win on aggregate tabs
       await page.evaluate(() => {
         document.documentElement.setAttribute('data-native-platform', 'ios');
+        document.documentElement.classList.add('pro-unlocked');
       });
+      await waitForThemeTransitions();
 
       const lightReport = await inspectLightAndDark(allSelectors);
       for (const sel of lightSurfaceSelectors) {
@@ -393,6 +468,21 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
         expect(entry.bgLum, `${sel} background should be bright in light mode (bg=${entry.bg}, lum=${entry.bgLum})`).toBeGreaterThan(0.7);
         expect(entry.contrast, `${sel} contrast should meet WCAG AA >= 4.5 (fg=${entry.color}, bg=${entry.bg}, contrast=${entry.contrast})`).toBeGreaterThanOrEqual(4.5);
       }
+
+      // Verify distinct per-server accent borders in Light Mode (matching each slot RGB)
+      const lightBorders = await page.evaluate(() => ({
+        inactive: getComputedStyle(document.querySelector('#agg-tab-inactive')!).borderTopColor,
+        active: getComputedStyle(document.querySelector('#agg-tab-active')!).borderBottomColor,
+        brainActive: getComputedStyle(document.querySelector('#agg-tab-brain-active')!).borderBottomColor,
+        offline: getComputedStyle(document.querySelector('#agg-tab-offline')!).borderTopColor,
+        mobileActive: getComputedStyle(document.querySelector('#agg-tab-mobile-active')!).borderBottomColor,
+      }));
+      expect(lightBorders.inactive).toContain('56, 189, 248');
+      expect(lightBorders.active).toBe('rgb(52, 211, 153)');
+      expect(lightBorders.brainActive).toBe('rgb(251, 191, 36)');
+      expect(lightBorders.offline).toContain('251, 113, 133');
+      expect(lightBorders.mobileActive).toBe('rgb(167, 139, 250)');
+
       for (const sel of darkPreservedSelectors) {
         const entry = lightReport[sel];
         expect(entry.found, `Missing selector ${sel}`).toBe(true);
@@ -403,20 +493,31 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
       // 2. Capture pure dark mode baseline (attribute removed / 'dark') and compare after toggling back
       await page.evaluate(() => {
         document.documentElement.removeAttribute('data-native-platform');
+        document.documentElement.classList.remove('pro-unlocked');
         (window as any).__setTheme('dark');
       });
+      await waitForThemeTransitions();
       const darkReport = await inspectLightAndDark(allSelectors);
 
       // Toggle dark -> light -> dark again to prove zero leakage
       await page.evaluate(() => { (window as any).__setTheme('light'); });
+      await waitForThemeTransitions();
       await page.evaluate(() => { (window as any).__setTheme('dark'); });
+      await waitForThemeTransitions();
       const darkAfterRoundtrip = await inspectLightAndDark(allSelectors);
 
       expect(darkAfterRoundtrip).toEqual(darkReport);
-      // Confirm dark surfaces really are dark again (< 0.15 luminance on main workbench)
+      // Confirm dark surfaces really are dark again (< 0.15 luminance on main workbench & aggregate tabs)
       expect(darkReport['.chat-view'].bgLum).toBeLessThan(0.1);
       expect(darkReport['#usage > div'].bgLum).toBeLessThan(0.1);
       expect(darkReport['.global-task-brief-hud'].bgLum).toBeLessThan(0.1);
+      expect(darkReport['#agg-tab-inactive'].bgLum).toBeLessThan(0.1);
+      expect(darkReport['#agg-tab-active'].bgLum).toBeLessThan(0.1);
+      expect(darkReport['#agg-tab-brain-active'].bgLum).toBeLessThan(0.1);
+      // Confirm dark-mode aggregate pale active/badge foregrounds stay untouched
+      expect(darkReport['#agg-tab-active'].color).toBe('rgb(209, 250, 229)');
+      expect(darkReport['#agg-tab-brain-active'].color).toBe('rgb(254, 243, 199)');
+      expect(darkReport['#agg-tab-inactive .tab-server-badge'].color).toBe('rgb(125, 211, 252)');
       // Confirm dark-mode inline banner text colors stay exact
       expect(darkReport['#launch-sdk-rec [role="note"] strong'].color).toBe('rgb(134, 239, 172)');
       expect(darkReport['#launch-sdk-rec [role="note"]'].color).toBe('rgb(187, 247, 208)');
