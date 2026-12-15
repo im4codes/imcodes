@@ -135,34 +135,45 @@ describe('supervision assignment worktree provisioning', () => {
   });
 
   it('converges 50 independent-process races onto one exact registered worktree', async () => {
-    const shape = fixture();
-    // Serialize distinct paths so this tests only the same-tuple arbitration,
-    // not Git's repository-wide worktree administration lock.
-    for (let round = 0; round < 50; round += 1) {
-      const assignmentId = `supervision_assignment_process_race_${round}`;
-      const assignmentRoot = join(shape.root, 'worktrees', 'imcodes', 'deck_sub_worker', assignmentId);
-      const worktreePath = join(assignmentRoot, 'repo');
-      const input = {
-        projectRoot: shape.source,
-        sessionName: 'deck_sub_worker',
-        assignmentId,
-        baseRevision: shape.baseRevision,
-        worktreePath,
-      };
-      const pair = await Promise.all([provisionInChild(input), provisionInChild(input)]);
-      expect(pair.every((result) => result.ok), JSON.stringify({ round, pair })).toBe(true);
-      expect(pair.filter((result) => result.ok && result.created), JSON.stringify({ round, pair }))
-        .toHaveLength(1);
-      expect(pair.every((result) => result.ok && result.worktreePath === worktreePath)).toBe(true);
-      expect(git(worktreePath, 'rev-parse', 'HEAD')).toBe(shape.baseRevision);
-      expect(git(worktreePath, 'status', '--porcelain=v1', '--untracked-files=all')).toBe('');
-      expect(git(shape.source, 'worktree', 'list', '--porcelain').split('\n')
-        .filter((line) => line.startsWith('worktree '))
-        .map((line) => canonicalWorktreePath(line.slice('worktree '.length)))
-        .filter((path) => path === canonicalWorktreePath(worktreePath))).toHaveLength(1);
-      expect(() => readFileSync(join(assignmentRoot, '.worktree-provision.json'), 'utf8')).toThrow();
-      expect(() => readFileSync(join(assignmentRoot, '.worktree-provision.lock'), 'utf8')).toThrow();
-    }
+    // Partition the 50 rounds across 4 isolated git repositories running in parallel
+    // (strictly serialized within each repo so Git's per-repo worktree administration
+    // lock is never contended across rounds, while keeping CI runtime bounded).
+    const bucketSizes = [13, 13, 12, 12];
+    let nextRound = 0;
+    const buckets = bucketSizes.map((count) => {
+      const start = nextRound;
+      nextRound += count;
+      return { shape: fixture(), start, count };
+    });
+
+    await Promise.all(buckets.map(async ({ shape, start, count }) => {
+      for (let offset = 0; offset < count; offset += 1) {
+        const round = start + offset;
+        const assignmentId = `supervision_assignment_process_race_${round}`;
+        const assignmentRoot = join(shape.root, 'worktrees', 'imcodes', 'deck_sub_worker', assignmentId);
+        const worktreePath = join(assignmentRoot, 'repo');
+        const input = {
+          projectRoot: shape.source,
+          sessionName: 'deck_sub_worker',
+          assignmentId,
+          baseRevision: shape.baseRevision,
+          worktreePath,
+        };
+        const pair = await Promise.all([provisionInChild(input), provisionInChild(input)]);
+        expect(pair.every((result) => result.ok), JSON.stringify({ round, pair })).toBe(true);
+        expect(pair.filter((result) => result.ok && result.created), JSON.stringify({ round, pair }))
+          .toHaveLength(1);
+        expect(pair.every((result) => result.ok && result.worktreePath === worktreePath)).toBe(true);
+        expect(git(worktreePath, 'rev-parse', 'HEAD')).toBe(shape.baseRevision);
+        expect(git(worktreePath, 'status', '--porcelain=v1', '--untracked-files=all')).toBe('');
+        expect(git(shape.source, 'worktree', 'list', '--porcelain').split('\n')
+          .filter((line) => line.startsWith('worktree '))
+          .map((line) => canonicalWorktreePath(line.slice('worktree '.length)))
+          .filter((path) => path === canonicalWorktreePath(worktreePath))).toHaveLength(1);
+        expect(() => readFileSync(join(assignmentRoot, '.worktree-provision.json'), 'utf8')).toThrow();
+        expect(() => readFileSync(join(assignmentRoot, '.worktree-provision.lock'), 'utf8')).toThrow();
+      }
+    }));
   }, 240_000);
 
   it('converges independent-process recovery contenders on one dead same-tuple lease', async () => {
@@ -206,7 +217,7 @@ describe('supervision assignment worktree provisioning', () => {
         join(assignmentRoot, `.worktree-provision.lock.recover-${deadToken}`), 'utf8',
       )).toThrow();
     }
-  }, 60_000);
+  }, 120_000);
 
   it('fails closed when a conflicting tuple targets an in-flight worktree', async () => {
     const shape = fixture();

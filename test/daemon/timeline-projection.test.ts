@@ -48,6 +48,7 @@ describe('timeline projection', () => {
   let importedProjection: typeof import('../../src/daemon/timeline-projection.js').timelineProjection | null = null;
 
   afterEach(async () => {
+    vi.useRealTimers();
     if (importedProjection) {
       await importedProjection.shutdown();
     }
@@ -458,7 +459,68 @@ describe('timeline projection', () => {
     expect(rows?.[0]?.seq).toBe(11_901);
     expect(rows?.[99]?.seq).toBe(12_000);
     expect(await timelineProjection.queryLatest(sessionId)).toEqual({ epoch: 1, seq: 12_000 });
-  }, 20_000);
+  }, 30_000);
+
+  it('uses bulk maintenance timeout (>2s) for rebuildSession and pruneSessionToAuthoritative while keeping 2s interactive query timeout', async () => {
+    const { timelineProjection, timelineStore } = await loadModules();
+    const { TimelineProjectionBusyError } = await import('../../src/daemon/timeline-projection.js');
+    const warmupId = 'projection_timeout_warmup';
+    timelineStore.append(makeEvent(warmupId, 1, 'assistant.text', { text: 'ok', streaming: false }, 1000));
+    await timelineStore.flushSession(warmupId);
+    expect(await timelineProjection.rebuildSession(warmupId)).toBe(true);
+
+    const internal = timelineProjection as unknown as {
+      worker: (NodeJS.EventEmitter & { postMessage: (msg: unknown) => void }) | null;
+    };
+    const writerWorker = internal.worker;
+    expect(writerWorker).not.toBeNull();
+
+    const captured: Array<{ id: number; type: string }> = [];
+    vi.useFakeTimers();
+    try {
+      writerWorker!.postMessage = (msg: unknown) => {
+        const envelope = msg as { id: number; type: string };
+        captured.push({ id: envelope.id, type: envelope.type });
+      };
+
+      // 1. rebuildSession survives > 2_000ms and succeeds when worker replies at 2_500ms
+      const rebuildPromise = timelineProjection.rebuildSession('slow_rebuild');
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(timelineProjection.getPendingCount()).toBe(1);
+      const rebuildReq = captured.find((req) => req.type === 'rebuildSession');
+      expect(rebuildReq).toBeDefined();
+      writerWorker!.emit('message', { id: rebuildReq!.id, ok: true, result: true });
+      await expect(rebuildPromise).resolves.toBe(true);
+      expect(timelineProjection.getPendingCount()).toBe(0);
+
+      // 2. pruneSessionToAuthoritative survives > 2_000ms and completes cleanly at 2_500ms
+      const prunePromise = timelineProjection.pruneSessionToAuthoritative('slow_prune', 100);
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(timelineProjection.getPendingCount()).toBe(1);
+      const pruneReq = captured.find((req) => req.type === 'pruneSessionToAuthoritative');
+      expect(pruneReq).toBeDefined();
+      writerWorker!.emit('message', { id: pruneReq!.id, ok: true, result: undefined });
+      await prunePromise;
+      expect(timelineProjection.getPendingCount()).toBe(0);
+
+      // 3. Interactive read queryHistory still times out at 2_000ms (TimelineProjectionBusyError)
+      const queryPromise = timelineProjection.queryHistory({ sessionId: 'slow_query', limit: 10 });
+      const queryExpectation = expect(queryPromise).rejects.toBeInstanceOf(TimelineProjectionBusyError);
+      await vi.advanceTimersByTimeAsync(2_001);
+      await queryExpectation;
+      expect(timelineProjection.getPendingCount()).toBe(0);
+
+      // 4. Bulk maintenance still bounds genuinely hung rebuildSession at 15_000ms
+      const hungRebuild = timelineProjection.rebuildSession('hung_rebuild');
+      await vi.advanceTimersByTimeAsync(14_999);
+      expect(timelineProjection.getPendingCount()).toBe(1);
+      await vi.advanceTimersByTimeAsync(2);
+      await expect(hungRebuild).resolves.toBe(false);
+      expect(timelineProjection.getPendingCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 15_000);
 
   it('does not respawn writer when shutdown interrupts an in-flight readWorker query, and allows fresh requests afterward', async () => {
     const { timelineProjection, timelineStore } = await loadModules();

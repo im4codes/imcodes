@@ -40,6 +40,10 @@ const TIMELINE_PROJECTION_TIMEOUT = /^timeline_projection_timeout:/;
 
 const DEFAULT_QUERY_TIMEOUT_MS = 2_000;
 const DEFAULT_WRITE_TIMEOUT_MS = 2_000;
+// Bulk full-session maintenance RPCs (rebuildSession, pruneSessionToAuthoritative,
+// syncIfStale) may parse and batch-write tens of thousands of JSONL events on cold
+// or loaded workers; keep interactive reads and single-event writes bounded at 2s.
+const DEFAULT_BULK_MAINTENANCE_TIMEOUT_MS = 15_000;
 // Self-heal backoff for respawning a crashed projection worker (exponential,
 // capped). Replaces the old permanent-disable behaviour.
 const WORKER_RESPAWN_BASE_BACKOFF_MS = 1_000;
@@ -293,7 +297,7 @@ class TimelineProjectionClient {
     void this.request(
       'syncIfStale',
       { sessionId, expectedSize: staleFileMeta.size, expectedMtimeMs: staleFileMeta.mtimeMs },
-      DEFAULT_WRITE_TIMEOUT_MS,
+      DEFAULT_BULK_MAINTENANCE_TIMEOUT_MS,
       'writer',
     ).catch((err) => {
       logger.debug({ err, sessionId }, 'TimelineProjection: background syncIfStale failed');
@@ -421,7 +425,7 @@ class TimelineProjectionClient {
 
   async rebuildSession(sessionId: string): Promise<boolean> {
     try {
-      return await this.request<boolean, 'rebuildSession'>('rebuildSession', { sessionId }, DEFAULT_WRITE_TIMEOUT_MS);
+      return await this.request<boolean, 'rebuildSession'>('rebuildSession', { sessionId }, DEFAULT_BULK_MAINTENANCE_TIMEOUT_MS);
     } catch (err) {
       logger.debug({ err, sessionId }, 'TimelineProjection: rebuildSession failed');
       return false;
@@ -430,7 +434,7 @@ class TimelineProjectionClient {
 
   async pruneSessionToAuthoritative(sessionId: string, keepLast = 5000): Promise<void> {
     try {
-      await this.request('pruneSessionToAuthoritative', { sessionId, keepLast }, DEFAULT_WRITE_TIMEOUT_MS);
+      await this.request('pruneSessionToAuthoritative', { sessionId, keepLast }, DEFAULT_BULK_MAINTENANCE_TIMEOUT_MS);
     } catch (err) {
       logger.debug({ err, sessionId, keepLast }, 'TimelineProjection: pruneSessionToAuthoritative failed');
     }
