@@ -186,7 +186,8 @@ export function DashboardPage({
   useEffect(() => {
     if (!externalServers) return;
     const prevVersion = prevInventoryVersionRef.current;
-    const versionChanged = serverInventoryVersion !== undefined && serverInventoryVersion !== prevVersion;
+    const isVersioned = serverInventoryVersion !== undefined;
+    const versionChanged = isVersioned && serverInventoryVersion !== prevVersion;
     prevInventoryVersionRef.current = serverInventoryVersion;
 
     const currentById = new Map(serversRef.current.map((s) => [s.id, s]));
@@ -197,24 +198,25 @@ export function DashboardPage({
       if (pendingCliControlRef.current[ext.id] && existing) {
         return { ...ext, ...extractCliPolicy(existing) };
       }
-      const lastWriteAt = lastCliWriteAtRef.current[ext.id];
-      const isPreWriteSnapshot =
-        versionChanged
-        && serverInventoryRequestStartedAt !== undefined
-        && lastWriteAt !== undefined
-        && serverInventoryRequestStartedAt < lastWriteAt;
-      if (isPreWriteSnapshot) {
-        const keepSource = confirmedCliControlRef.current[ext.id] ?? existing;
-        if (keepSource) {
-          return { ...ext, ...extractCliPolicy(keepSource) };
+      if (isVersioned) {
+        if (versionChanged) {
+          const lastWriteAt = lastCliWriteAtRef.current[ext.id];
+          const isPreWriteSnapshot =
+            serverInventoryRequestStartedAt !== undefined
+            && lastWriteAt !== undefined
+            && serverInventoryRequestStartedAt < lastWriteAt;
+          if (!isPreWriteSnapshot) {
+            const freshPolicy = extractCliPolicy(ext);
+            lastExternalCliSigRef.current[ext.id] = extSig;
+            confirmedCliControlRef.current[ext.id] = freshPolicy;
+            authRefreshSeqRef.current[ext.id] = (authRefreshSeqRef.current[ext.id] ?? 0) + 1;
+            return { ...ext, ...freshPolicy };
+          }
         }
-      }
-      if (versionChanged) {
-        const freshPolicy = extractCliPolicy(ext);
-        lastExternalCliSigRef.current[ext.id] = extSig;
-        confirmedCliControlRef.current[ext.id] = freshPolicy;
-        authRefreshSeqRef.current[ext.id] = (authRefreshSeqRef.current[ext.id] ?? 0) + 1;
-        return { ...ext, ...freshPolicy };
+        // Keep authoritative confirmed/existing policy across rejected pre-write versions
+        // and same-version heartbeat replays while still updating non-policy host fields.
+        const keepSource = confirmedCliControlRef.current[ext.id] ?? existing;
+        return keepSource ? { ...ext, ...extractCliPolicy(keepSource) } : { ...ext, ...extractCliPolicy(ext) };
       }
       const confirmed = confirmedCliControlRef.current[ext.id];
       if (confirmed && prevSig !== undefined && extSig === prevSig) {
@@ -293,11 +295,8 @@ export function DashboardPage({
       }));
       void getServerCliControl(s.id)
         .then((res) => {
-          if (
-            currentCliControlEpoch(s.id) !== fetchEpoch
-            || pendingCliControlRef.current[s.id]
-            || (authRefreshSeqRef.current[s.id] ?? 0) !== startAuthSeq
-          ) return;
+          if (currentCliControlEpoch(s.id) !== fetchEpoch || pendingCliControlRef.current[s.id]) return;
+          const policyStillFresh = (authRefreshSeqRef.current[s.id] ?? 0) === startAuthSeq;
           const nextPolicy: CliControlServerPolicy = {
             cliControlEnabled: res.enabled,
             cliControlAutoUnlockEnabled: res.enabled && res.autoUnlockEnabled === true,
@@ -305,24 +304,28 @@ export function DashboardPage({
             defaultCliControlTeamIds: res.defaultTeamIds,
             cliControlRuntimeStatus: res.runtimeStatus,
           };
-          confirmedCliControlRef.current[s.id] = nextPolicy;
+          if (policyStillFresh) {
+            confirmedCliControlRef.current[s.id] = nextPolicy;
+          }
           setCliControlStateByServer((prev) => ({
             ...prev,
             [s.id]: {
               ...prev[s.id],
               availableTeams: res.availableTeams,
               hostHasBoundGroups: res.hostHasBoundGroups === true,
-              runtimeStatus: res.runtimeStatus,
+              ...(policyStillFresh ? { runtimeStatus: res.runtimeStatus } : {}),
               loading: false,
               loadAttempted: true,
               error: null,
             },
           }));
-          setServers((prev) => prev.map((srv) => (
-            srv.id === s.id
-              ? { ...srv, ...nextPolicy }
-              : srv
-          )));
+          if (policyStillFresh) {
+            setServers((prev) => prev.map((srv) => (
+              srv.id === s.id
+                ? { ...srv, ...nextPolicy }
+                : srv
+            )));
+          }
         })
         .catch(() => {
           if (currentCliControlEpoch(s.id) !== fetchEpoch || pendingCliControlRef.current[s.id]) return;
@@ -430,11 +433,8 @@ export function DashboardPage({
           const confirmAuthSeq = authRefreshSeqRef.current[serverId] ?? 0;
           void getServerCliControl(serverId)
             .then((fresh) => {
-              if (
-                currentCliControlEpoch(serverId) !== refreshEpoch
-                || pendingCliControlRef.current[serverId]
-                || (authRefreshSeqRef.current[serverId] ?? 0) !== confirmAuthSeq
-              ) return;
+              if (currentCliControlEpoch(serverId) !== refreshEpoch || pendingCliControlRef.current[serverId]) return;
+              const policyStillFresh = (authRefreshSeqRef.current[serverId] ?? 0) === confirmAuthSeq;
               const freshPolicy: CliControlServerPolicy = {
                 cliControlEnabled: fresh.enabled,
                 cliControlAutoUnlockEnabled: fresh.enabled && fresh.autoUnlockEnabled === true,
@@ -442,21 +442,25 @@ export function DashboardPage({
                 defaultCliControlTeamIds: fresh.defaultTeamIds,
                 cliControlRuntimeStatus: fresh.runtimeStatus,
               };
-              confirmedCliControlRef.current[serverId] = freshPolicy;
+              if (policyStillFresh) {
+                confirmedCliControlRef.current[serverId] = freshPolicy;
+              }
               setCliControlStateByServer((prev) => ({
                 ...prev,
                 [serverId]: {
                   ...prev[serverId],
                   availableTeams: fresh.availableTeams,
                   hostHasBoundGroups: fresh.hostHasBoundGroups === true,
-                  runtimeStatus: fresh.runtimeStatus,
+                  ...(policyStillFresh ? { runtimeStatus: fresh.runtimeStatus } : {}),
                 },
               }));
-              setServers((prev) => prev.map((srv) => (
-                srv.id === serverId
-                  ? { ...srv, ...freshPolicy }
-                  : srv
-              )));
+              if (policyStillFresh) {
+                setServers((prev) => prev.map((srv) => (
+                  srv.id === serverId
+                    ? { ...srv, ...freshPolicy }
+                    : srv
+                )));
+              }
             })
             .catch(() => {});
         }, 450);

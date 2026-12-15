@@ -1149,6 +1149,337 @@ describe('Web Server CLI control UI and 7-locale i18n', () => {
     expect(screen.getByText('Refreshed Host')).toBeTruthy();
   });
 
+  it('completes loading and renders availableTeams when initial getServerCliControl resolves slower than inventory refresh without overwriting newer list policy', async () => {
+    let resolveDetail!: (value: unknown) => void;
+    const initialSrv = {
+      id: 'srv-slow-detail',
+      name: 'Slow Detail Host',
+      status: 'online',
+      lastHeartbeatAt: 1000,
+      createdAt: 1_700_000_000_000,
+      isOwner: true,
+      cliControlEnabled: true,
+      cliControlAutoUnlockEnabled: false,
+      cliControlTeamIds: ['t-ops'],
+      cliControlRuntimeStatus: 'unconfirmed' as const,
+    };
+    getServerCliControlMock.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveDetail = resolve;
+    }));
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/server') {
+        return {
+          servers: [{
+            ...initialSrv,
+            cliControlAutoUnlockEnabled: true,
+            cliControlRuntimeStatus: 'active' as const,
+          }],
+        };
+      }
+      if (path === '/api/auth/user/me/keys') return { keys: [] };
+      return {};
+    });
+
+    const { rerender } = render(
+      <DashboardPage
+        servers={[initialSrv]}
+        serverInventoryVersion={1}
+        serverInventoryRequestStartedAt={1000}
+        onSelectServer={vi.fn()}
+        onLogout={vi.fn()}
+        onOpenUsageSummary={vi.fn()}
+        sharedEntries={[]}
+        sharedEntriesLoading={false}
+        sharedEntriesLoaded={true}
+        sharedEntriesError={null}
+        openingSharedEntryId={null}
+        onOpenSharedEntry={vi.fn()}
+        onRefreshSharedEntries={vi.fn()}
+      />,
+    );
+
+    // Wait for initial loadData() to finish (which advances authRefreshSeqRef and sets autoUnlock=true, active)
+    const checkbox = await screen.findByTestId('server-cli-control-auto-unlock-srv-slow-detail') as HTMLInputElement;
+    expect(checkbox.checked).toBe(true);
+    expect(screen.queryByText('server.cli_control_loading')).toBeTruthy();
+    expect(getServerCliControlMock).toHaveBeenCalledTimes(1);
+
+    // Slow initial getServerCliControl now finishes with stale policy (false/unconfirmed) + Ops group
+    resolveDetail({
+      enabled: true,
+      autoUnlockEnabled: false,
+      runtimeStatus: 'unconfirmed',
+      teamIds: ['t-ops'],
+      defaultTeamIds: ['t-ops'],
+      availableTeams: [{ id: 't-ops', name: 'Ops', role: 'owner' }],
+      hostHasBoundGroups: true,
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Ops')).toBeTruthy();
+    });
+    expect(screen.queryByText('server.cli_control_loading')).toBeNull();
+    // Newer list policy & runtimeStatus must be preserved rather than overwritten by stale detail GET
+    expect((screen.getByTestId('server-cli-control-auto-unlock-srv-slow-detail') as HTMLInputElement).checked).toBe(true);
+    expect(screen.queryByText('server.cli_control_needs_reconfirm_warning')).toBeNull();
+
+    // Subsequent list refresh keeps groups loaded cleanly
+    rerender(
+      <DashboardPage
+        servers={[{ ...initialSrv, cliControlAutoUnlockEnabled: true, cliControlRuntimeStatus: 'active' as const }]}
+        serverInventoryVersion={2}
+        serverInventoryRequestStartedAt={Date.now() + 5000}
+        onSelectServer={vi.fn()}
+        onLogout={vi.fn()}
+        onOpenUsageSummary={vi.fn()}
+        sharedEntries={[]}
+        sharedEntriesLoading={false}
+        sharedEntriesLoaded={true}
+        sharedEntriesError={null}
+        openingSharedEntryId={null}
+        onOpenSharedEntry={vi.fn()}
+        onRefreshSharedEntries={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('Ops')).toBeTruthy();
+    expect(screen.queryByText('server.cli_control_loading')).toBeNull();
+    expect(getServerCliControlMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('never replays a rejected pre-write or mid-write snapshot on subsequent same-version heartbeats even when runtimeStatus and teamIds differ', async () => {
+    let resolvePatch!: (value: unknown) => void;
+    const srvV1 = {
+      id: 'srv-stale-replay',
+      name: 'Replay Host',
+      status: 'online',
+      lastHeartbeatAt: 1000,
+      createdAt: 1_700_000_000_000,
+      isOwner: true,
+      cliControlEnabled: true,
+      cliControlAutoUnlockEnabled: true,
+      cliControlTeamIds: ['t1'],
+      cliControlRuntimeStatus: 'active' as const,
+    };
+    getServerCliControlMock.mockResolvedValue({
+      enabled: true,
+      autoUnlockEnabled: true,
+      runtimeStatus: 'active',
+      teamIds: ['t1'],
+      defaultTeamIds: ['t1'],
+      availableTeams: [
+        { id: 't1', name: 'Ops', role: 'owner' },
+        { id: 't2', name: 'Dev', role: 'owner' },
+      ],
+      hostHasBoundGroups: true,
+    });
+    updateServerCliControlMock.mockResolvedValueOnce({
+      ok: true,
+      serverId: 'srv-stale-replay',
+      enabled: true,
+      autoUnlockEnabled: false,
+      runtimeStatus: 'active',
+      teamIds: ['t1'],
+      defaultTeamIds: ['t1'],
+      availableTeams: [
+        { id: 't1', name: 'Ops', role: 'owner' },
+        { id: 't2', name: 'Dev', role: 'owner' },
+      ],
+      hostHasBoundGroups: true,
+    });
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/server') return { servers: [srvV1] };
+      if (path === '/api/auth/user/me/keys') return { keys: [] };
+      return {};
+    });
+
+    const { rerender } = render(
+      <DashboardPage
+        servers={[srvV1]}
+        serverInventoryVersion={1}
+        serverInventoryRequestStartedAt={1000}
+        onSelectServer={vi.fn()}
+        onLogout={vi.fn()}
+        onOpenUsageSummary={vi.fn()}
+        sharedEntries={[]}
+        sharedEntriesLoading={false}
+        sharedEntriesLoaded={true}
+        sharedEntriesError={null}
+        openingSharedEntryId={null}
+        onOpenSharedEntry={vi.fn()}
+        onRefreshSharedEntries={vi.fn()}
+      />,
+    );
+
+    const checkbox = await screen.findByTestId('server-cli-control-auto-unlock-srv-stale-replay') as HTMLInputElement;
+    expect(checkbox.checked).toBe(true);
+
+    // Local user unchecks -> PATCH commits false
+    fireEvent.click(checkbox);
+    await waitFor(() => {
+      expect((screen.getByTestId('server-cli-control-auto-unlock-srv-stale-replay') as HTMLInputElement).checked).toBe(false);
+    });
+
+    // Pre-write v2 snapshot with DIFFERENT runtimeStatus & teamIds (requestStartedAt=500 < writeAt) -> must be rejected
+    const staleV2 = {
+      ...srvV1,
+      cliControlAutoUnlockEnabled: true,
+      cliControlRuntimeStatus: 'stale' as const,
+      cliControlTeamIds: ['t1', 't2'],
+    };
+    rerender(
+      <DashboardPage
+        servers={[staleV2]}
+        serverInventoryVersion={2}
+        serverInventoryRequestStartedAt={500}
+        onSelectServer={vi.fn()}
+        onLogout={vi.fn()}
+        onOpenUsageSummary={vi.fn()}
+        sharedEntries={[]}
+        sharedEntriesLoading={false}
+        sharedEntriesLoaded={true}
+        sharedEntriesError={null}
+        openingSharedEntryId={null}
+        onOpenSharedEntry={vi.fn()}
+        onRefreshSharedEntries={vi.fn()}
+      />,
+    );
+    expect((screen.getByTestId('server-cli-control-auto-unlock-srv-stale-replay') as HTMLInputElement).checked).toBe(false);
+
+    // Subsequent same-version v2 heartbeat (still carrying staleV2 fields, only lastHeartbeatAt advances) -> MUST stay false!
+    rerender(
+      <DashboardPage
+        servers={[{ ...staleV2, lastHeartbeatAt: 9000 }]}
+        serverInventoryVersion={2}
+        serverInventoryRequestStartedAt={500}
+        onSelectServer={vi.fn()}
+        onLogout={vi.fn()}
+        onOpenUsageSummary={vi.fn()}
+        sharedEntries={[]}
+        sharedEntriesLoading={false}
+        sharedEntriesLoaded={true}
+        sharedEntriesError={null}
+        openingSharedEntryId={null}
+        onOpenSharedEntry={vi.fn()}
+        onRefreshSharedEntries={vi.fn()}
+      />,
+    );
+    expect((screen.getByTestId('server-cli-control-auto-unlock-srv-stale-replay') as HTMLInputElement).checked).toBe(false);
+
+    // Genuine newer v3 enables auto-unlock -> true
+    rerender(
+      <DashboardPage
+        servers={[{ ...srvV1, cliControlAutoUnlockEnabled: true }]}
+        serverInventoryVersion={3}
+        serverInventoryRequestStartedAt={Date.now() + 5000}
+        onSelectServer={vi.fn()}
+        onLogout={vi.fn()}
+        onOpenUsageSummary={vi.fn()}
+        sharedEntries={[]}
+        sharedEntriesLoading={false}
+        sharedEntriesLoaded={true}
+        sharedEntriesError={null}
+        openingSharedEntryId={null}
+        onOpenSharedEntry={vi.fn()}
+        onRefreshSharedEntries={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect((screen.getByTestId('server-cli-control-auto-unlock-srv-stale-replay') as HTMLInputElement).checked).toBe(true);
+    });
+
+    // Mid-write test: start second click (PATCH pending), land v4 stale while pending, finish PATCH(false), replay v4 heartbeat -> stays false
+    updateServerCliControlMock.mockImplementationOnce(() => new Promise((resolve) => {
+      resolvePatch = resolve;
+    }));
+    fireEvent.click(screen.getByTestId('server-cli-control-auto-unlock-srv-stale-replay'));
+    expect((screen.getByTestId('server-cli-control-auto-unlock-srv-stale-replay') as HTMLInputElement).checked).toBe(false);
+
+    const staleV4 = {
+      ...srvV1,
+      cliControlAutoUnlockEnabled: true,
+      cliControlRuntimeStatus: 'stale' as const,
+      cliControlTeamIds: ['t2'],
+    };
+    rerender(
+      <DashboardPage
+        servers={[staleV4]}
+        serverInventoryVersion={4}
+        serverInventoryRequestStartedAt={Date.now() + 6000}
+        onSelectServer={vi.fn()}
+        onLogout={vi.fn()}
+        onOpenUsageSummary={vi.fn()}
+        sharedEntries={[]}
+        sharedEntriesLoading={false}
+        sharedEntriesLoaded={true}
+        sharedEntriesError={null}
+        openingSharedEntryId={null}
+        onOpenSharedEntry={vi.fn()}
+        onRefreshSharedEntries={vi.fn()}
+      />,
+    );
+    expect((screen.getByTestId('server-cli-control-auto-unlock-srv-stale-replay') as HTMLInputElement).checked).toBe(false);
+
+    resolvePatch({
+      ok: true,
+      serverId: 'srv-stale-replay',
+      enabled: true,
+      autoUnlockEnabled: false,
+      runtimeStatus: 'active',
+      teamIds: ['t1'],
+      defaultTeamIds: ['t1'],
+      availableTeams: [
+        { id: 't1', name: 'Ops', role: 'owner' },
+        { id: 't2', name: 'Dev', role: 'owner' },
+      ],
+      hostHasBoundGroups: true,
+    });
+    await waitFor(() => {
+      expect((screen.getByTestId('server-cli-control-auto-unlock-srv-stale-replay') as HTMLInputElement).disabled).toBe(false);
+    });
+
+    // Same-version v4 heartbeat replay after PATCH finishes must STILL stay false
+    rerender(
+      <DashboardPage
+        servers={[{ ...staleV4, lastHeartbeatAt: 12000 }]}
+        serverInventoryVersion={4}
+        serverInventoryRequestStartedAt={Date.now() + 6000}
+        onSelectServer={vi.fn()}
+        onLogout={vi.fn()}
+        onOpenUsageSummary={vi.fn()}
+        sharedEntries={[]}
+        sharedEntriesLoading={false}
+        sharedEntriesLoaded={true}
+        sharedEntriesError={null}
+        openingSharedEntryId={null}
+        onOpenSharedEntry={vi.fn()}
+        onRefreshSharedEntries={vi.fn()}
+      />,
+    );
+    expect((screen.getByTestId('server-cli-control-auto-unlock-srv-stale-replay') as HTMLInputElement).checked).toBe(false);
+
+    // Genuine v5 toggles back true
+    rerender(
+      <DashboardPage
+        servers={[{ ...srvV1, cliControlAutoUnlockEnabled: true }]}
+        serverInventoryVersion={5}
+        serverInventoryRequestStartedAt={Date.now() + 10000}
+        onSelectServer={vi.fn()}
+        onLogout={vi.fn()}
+        onOpenUsageSummary={vi.fn()}
+        sharedEntries={[]}
+        sharedEntriesLoading={false}
+        sharedEntriesLoaded={true}
+        sharedEntriesError={null}
+        openingSharedEntryId={null}
+        onOpenSharedEntry={vi.fn()}
+        onRefreshSharedEntries={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect((screen.getByTestId('server-cli-control-auto-unlock-srv-stale-replay') as HTMLInputElement).checked).toBe(true);
+    });
+  });
+
   it('provides all CLI control translation keys across all 7 locales', () => {
     for (const locale of SUPPORTED_LOCALES) {
       const json = JSON.parse(
