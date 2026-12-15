@@ -248,4 +248,31 @@ describe('managed Agent Skill package admission', () => {
     })).rejects.toMatchObject({ code: 'invalid_source_path' });
     expect(redirectFetch).toHaveBeenCalledTimes(1);
   });
+
+  it('permits Fake-IP DNS (198.18.0.0/15) for capability acquisition while blocking literal Fake-IP URLs and mixed private DNS', async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), 'imcodes-skill-home-'));
+    const source = await mkdtemp(join(tmpdir(), 'imcodes-skill-fakeip-'));
+    const archive = join(tmpdir(), `imcodes-skill-fakeip-${Date.now()}.tgz`);
+    temporary.push(homeDir, source, archive);
+    await writeFile(join(source, 'SKILL.md'), validSkill('fakeip-skill'));
+    await createTar({ gzip: true, cwd: source, file: archive }, ['SKILL.md']);
+    const bytes = await readFile(archive);
+
+    const acquired = await acquireSkillPackage({ kind: 'https_archive', url: 'https://codeload.github.com/acme/repo/tar.gz/HEAD' }, homeDir, {
+      fetchImpl: (async () => new Response(bytes, { status: 200 })) as typeof fetch,
+      resolveHost: async () => ['198.18.1.91'],
+    });
+    expect(acquired.inventory.frontMatter.name).toBe('fakeip-skill');
+    acquired.cleanup();
+
+    const mustNotFetch = (async () => { throw new Error('must not fetch'); }) as typeof fetch;
+    for (const literalBad of ['https://198.18.0.1/skill.tgz', 'https://[::ffff:198.18.0.1]/skill.tgz']) {
+      await expect(acquireSkillPackage({ kind: 'https_archive', url: literalBad }, homeDir, { fetchImpl: mustNotFetch }))
+        .rejects.toMatchObject({ code: 'invalid_source_path' });
+    }
+    await expect(acquireSkillPackage({ kind: 'https_archive', url: 'https://codeload.github.com/acme/repo/tar.gz/HEAD' }, homeDir, {
+      fetchImpl: mustNotFetch,
+      resolveHost: async () => ['198.18.1.91', '127.0.0.1'],
+    })).rejects.toMatchObject({ code: 'invalid_source_path' });
+  });
 });

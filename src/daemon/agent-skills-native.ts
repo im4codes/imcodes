@@ -43,6 +43,16 @@ import {
   type NodeResponseLike,
   type ProxyTransportHooks,
 } from '../node/cli-install-helpers.js';
+import {
+  isFakeIpBenchmarkAddress,
+  isForbiddenDnsResolvedAddress,
+  isForbiddenIpAddress,
+  normalizeIpHost as normalizeHost,
+  parseIpv4Octets,
+  parseIpv6Groups,
+} from '../util/ssrf-ip.js';
+
+export { isFakeIpBenchmarkAddress, isForbiddenIpAddress };
 
 const ZIP_EOCD_SIG = 0x06054b50;
 const ZIP_CD_SIG = 0x02014b50;
@@ -162,101 +172,6 @@ interface AppliedTxOp {
   published: boolean;
 }
 
-function normalizeHost(rawHost: string): string {
-  let host = rawHost.trim().toLowerCase();
-  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
-  const zoneIdx = host.indexOf('%');
-  if (zoneIdx !== -1) host = host.slice(0, zoneIdx);
-  return host.replace(/\.+$/u, '');
-}
-
-function parseIpv4Octets(ip: string): [number, number, number, number] | null {
-  const parts = ip.split('.');
-  if (parts.length !== 4) return null;
-  const octets: number[] = [];
-  for (const part of parts) {
-    if (!/^\d{1,3}$/u.test(part)) return null;
-    const n = Number(part);
-    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
-    octets.push(n);
-  }
-  return octets as [number, number, number, number];
-}
-
-function isForbiddenIpv4Octets(o: readonly [number, number, number, number]): boolean {
-  const [a, b, c] = o;
-  if (a === 0) return true; // 0.0.0.0/8
-  if (a === 10) return true; // 10.0.0.0/8
-  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT & cloud metadata)
-  if (a === 127) return true; // 127.0.0.0/8
-  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local & AWS/GCP metadata)
-  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
-  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // 192.0.0.0/24, 192.0.2.0/24
-  if (a === 192 && b === 168) return true; // 192.168.0.0/16
-  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
-  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24
-  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24
-  if (a >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
-  return false;
-}
-
-function parseIpv6Groups(rawIp: string): number[] | null {
-  let ip = normalizeHost(rawIp);
-  if (!ip.includes(':')) return null;
-  const lastColon = ip.lastIndexOf(':');
-  const tail = ip.slice(lastColon + 1);
-  if (tail.includes('.')) {
-    const v4 = parseIpv4Octets(tail);
-    if (!v4) return null;
-    const hi = ((v4[0] << 8) | v4[1]).toString(16);
-    const lo = ((v4[2] << 8) | v4[3]).toString(16);
-    ip = `${ip.slice(0, lastColon + 1)}${hi}:${lo}`;
-  }
-  const halves = ip.split('::');
-  if (halves.length > 2) return null;
-  const left = halves[0] ? halves[0].split(':') : [];
-  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
-  const missing = 8 - (left.length + right.length);
-  if (halves.length === 1 && missing !== 0) return null;
-  if (halves.length === 2 && missing < 1) return null;
-  const rawGroups = halves.length === 2 ? [...left, ...Array(missing).fill('0'), ...right] : left;
-  if (rawGroups.length !== 8) return null;
-  const groups: number[] = [];
-  for (const g of rawGroups) {
-    if (!/^[0-9a-f]{1,4}$/iu.test(g)) return null;
-    groups.push(Number.parseInt(g, 16));
-  }
-  return groups;
-}
-
-/** Return true when `rawHostOrIp` is a loopback, private, link-local, metadata, or reserved IP literal. */
-export function isForbiddenIpAddress(rawHostOrIp: string): boolean {
-  const host = normalizeHost(rawHostOrIp);
-  if (!host) return true;
-  const v4 = parseIpv4Octets(host);
-  if (v4) return isForbiddenIpv4Octets(v4);
-  const v6 = parseIpv6Groups(host);
-  if (!v6) return false;
-  if (v6.every((g) => g === 0)) return true; // ::
-  if (v6.slice(0, 7).every((g) => g === 0) && v6[7] === 1) return true; // ::1
-  if ((v6[0]! & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA (includes fd00:ec2::254)
-  if ((v6[0]! & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-  if ((v6[0]! & 0xffc0) === 0xfec0) return true; // fec0::/10 site-local
-  if ((v6[0]! & 0xff00) === 0xff00) return true; // ff00::/8 multicast
-  const isMappedV4 = v6.slice(0, 5).every((g) => g === 0) && (v6[5] === 0xffff || v6[5] === 0);
-  const isNat64 = v6[0] === 0x0064 && v6[1] === 0xff9b && v6.slice(2, 6).every((g) => g === 0);
-  if (isMappedV4 || isNat64) {
-    const mappedOctets: [number, number, number, number] = [
-      (v6[6]! >> 8) & 0xff,
-      v6[6]! & 0xff,
-      (v6[7]! >> 8) & 0xff,
-      v6[7]! & 0xff,
-    ];
-    return isForbiddenIpv4Octets(mappedOctets);
-  }
-  return false;
-}
-
 /** Validate that a remote URL uses HTTPS with no credentials and no loopback/private/metadata host. */
 export function assertSafeRemoteHttpsUrl(rawUrl: string, label = 'remote'): URL {
   const trimmed = rawUrl.trim();
@@ -326,11 +241,12 @@ async function resolveAndValidateHostAddresses(
   }
   const validated: ResolvedHostAddress[] = [];
   for (const record of records) {
-    if (isForbiddenIpAddress(record.address)) {
+    if (isForbiddenDnsResolvedAddress(record.address)) {
       throw new NativeSkillError(AGENT_SKILLS_ERROR.INVALID_REQUEST, `ssrf_dns_private_ip:${host}->${record.address}`, true);
     }
-    const family: 4 | 6 = record.family === 6 || record.address.includes(':') ? 6 : 4;
-    validated.push({ address: normalizeHost(record.address), family });
+    const normalizedAddress = normalizeHost(record.address);
+    const family: 4 | 6 = record.family === 6 || normalizedAddress.includes(':') ? 6 : 4;
+    validated.push({ address: normalizedAddress, family });
   }
   return validated;
 }

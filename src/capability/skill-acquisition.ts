@@ -7,6 +7,13 @@ import { lookup } from 'node:dns/promises';
 import { request as httpsRequest } from 'node:https';
 import { Readable } from 'node:stream';
 import { isCapabilityCredentialFreeHttpsUrl } from '../../shared/capability-management.js';
+import {
+  isForbiddenDnsResolvedAddress,
+  isForbiddenIpAddress,
+  normalizeIpHost,
+  parseIpv4Octets,
+  parseIpv6Groups,
+} from '../util/ssrf-ip.js';
 import { getCapabilityQuarantineRoot } from './managed-skill-paths.js';
 import { MANAGED_SKILL_PACKAGE_LIMITS, inventoryAgentSkillPackage, type AgentSkillPackageInventory } from './agent-skill-package.js';
 
@@ -149,25 +156,9 @@ function credentialFreeHttpsUrl(value: string): URL {
 }
 
 function isPublicAddress(address: string): boolean {
-  if (isIP(address) === 4) {
-    const [a, b, c] = address.split('.').map(Number);
-    return !(a === 0 || a === 10 || a === 127 || a >= 224
-      || (a === 100 && b >= 64 && b <= 127)
-      || (a === 169 && b === 254)
-      || (a === 172 && b >= 16 && b <= 31)
-      || (a === 192 && (b === 168 || (b === 0 && (c === 0 || c === 2))))
-      || (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100)))
-      || (a === 203 && b === 0 && c === 113));
-  }
-  if (isIP(address) === 6) {
-    const normalized = address.toLocaleLowerCase('en-US');
-    if (normalized.startsWith('::ffff:')) return isPublicAddress(normalized.slice(7));
-    return normalized !== '::' && normalized !== '::1'
-      && !normalized.startsWith('fc') && !normalized.startsWith('fd')
-      && !/^fe[89ab]/.test(normalized) && !normalized.startsWith('ff')
-      && !normalized.startsWith('2001:db8:');
-  }
-  return false;
+  const normalized = normalizeIpHost(address);
+  if (!parseIpv4Octets(normalized) && !parseIpv6Groups(normalized)) return false;
+  return !isForbiddenIpAddress(normalized);
 }
 
 interface PinnedHttpsTarget {
@@ -177,16 +168,20 @@ interface PinnedHttpsTarget {
 
 async function assertPublicHttpsUrl(value: string, options: SkillAcquisitionOptions): Promise<PinnedHttpsTarget> {
   const url = credentialFreeHttpsUrl(value);
-  const hostname = url.hostname.replace(/^\[|\]$/g, '').toLocaleLowerCase('en-US');
+  const hostname = normalizeIpHost(url.hostname);
   if (hostname === 'localhost' || hostname.endsWith('.localhost') || hostname.endsWith('.local')) {
     throw new SkillAcquisitionError('invalid_source_path');
   }
-  const addresses = isIP(hostname)
-    ? [hostname]
-    : await (options.resolveHost
-      ? options.resolveHost(hostname)
-      : lookup(hostname, { all: true, verbatim: true }).then((items) => items.map((item) => item.address)));
-  if (addresses.length === 0 || addresses.some((address) => !isPublicAddress(address))) {
+  if (isIP(hostname) !== 0 || parseIpv4Octets(hostname) || parseIpv6Groups(hostname)) {
+    if (!isPublicAddress(hostname)) {
+      throw new SkillAcquisitionError('invalid_source_path');
+    }
+    return { url, addresses: [hostname] };
+  }
+  const addresses = await (options.resolveHost
+    ? options.resolveHost(hostname)
+    : lookup(hostname, { all: true, verbatim: true }).then((items) => items.map((item) => item.address)));
+  if (addresses.length === 0 || addresses.some((address) => isForbiddenDnsResolvedAddress(address))) {
     throw new SkillAcquisitionError('invalid_source_path');
   }
   return { url, addresses };

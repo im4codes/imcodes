@@ -28,6 +28,7 @@ import {
 import {
   assertSafeRemoteHttpsUrl,
   buildGitHubArchiveCandidates,
+  isFakeIpBenchmarkAddress,
   isForbiddenIpAddress,
   parseNativeAgentSkillSource,
   runAgentSkillsNative,
@@ -1398,5 +1399,275 @@ describe('createAgentSkillsRunner & createAgentSkillsCliRunner fallback/mirror i
     });
     await expect(httpTargetClient.fetchFn('http://hop1.example.test/a.tar.gz')).rejects.toThrow('proxy_pinned_https_required');
     expect(unpinnedFetch).not.toHaveBeenCalled();
+  });
+
+  it('allows Fake-IP (198.18.0.0/15 & ::ffff:198.18.0.0/15) DNS answers across direct/proxy/redirect/CLI-fallback while blocking literal Fake-IP URLs and mixed private DNS poisoning', async () => {
+    // 1. Exact CIDR boundaries + literal URL SSRF blocking
+    expect(isForbiddenIpAddress('198.17.255.255')).toBe(false);
+    expect(isFakeIpBenchmarkAddress('198.17.255.255')).toBe(false);
+    expect(isForbiddenIpAddress('198.18.0.0')).toBe(true);
+    expect(isFakeIpBenchmarkAddress('198.18.0.0')).toBe(true);
+    expect(isForbiddenIpAddress('198.19.255.255')).toBe(true);
+    expect(isFakeIpBenchmarkAddress('198.19.255.255')).toBe(true);
+    expect(isForbiddenIpAddress('::ffff:198.18.1.91')).toBe(true);
+    expect(isFakeIpBenchmarkAddress('::ffff:198.18.1.91')).toBe(true);
+    expect(isForbiddenIpAddress('198.20.0.0')).toBe(false);
+    expect(isFakeIpBenchmarkAddress('198.20.0.0')).toBe(false);
+    expect(isForbiddenIpAddress('198.51.100.1')).toBe(true);
+    expect(isFakeIpBenchmarkAddress('198.51.100.1')).toBe(false);
+
+    for (const literalBad of [
+      'https://198.18.0.1/evil.tar.gz',
+      'https://198.18.1.91/evil.tar.gz',
+      'https://[::ffff:198.18.1.91]/evil.tar.gz',
+      'https://[::ffff:198.19.255.255]/evil.tar.gz',
+    ]) {
+      expect(() => assertSafeRemoteHttpsUrl(literalBad), literalBad).toThrow();
+      expect(parseNativeAgentSkillSource(literalBad).kind, literalBad).toBe('ssrf_blocked');
+    }
+
+    const homeDir = await makeTempHome();
+    const archive = buildTarGz([{ name: 'root/skills/docx/SKILL.md', content: '---\nname: docx\n---\n# docx\n' }]);
+
+    // 2. Baseline counterexample: domain resolving to 198.18.1.91 + 302 redirect resolving to 198.19.255.255 succeeds via pinned HTTPS
+    const recordedLookups: Array<{ address: string; family: number }> = [];
+    const recordedServernames: string[] = [];
+    const recordedHosts: string[] = [];
+    let hopMode: 'direct-200' | 'redirect-fakeip' | 'redirect-private-ip' | 'redirect-http' | 'redirect-creds' = 'direct-200';
+    const httpsRequestImpl = ((reqOpts: https.RequestOptions, onRes: (res: PassThrough & { statusCode?: number; headers: Record<string, string> }) => void) => {
+      recordedServernames.push(String(reqOpts.servername ?? ''));
+      recordedHosts.push(String((reqOpts.headers as Record<string, unknown> | undefined)?.Host ?? ''));
+      reqOpts.lookup?.(reqOpts.hostname ?? '', { all: true } as never, (_err, addrs) => {
+        if (Array.isArray(addrs)) recordedLookups.push(...(addrs as Array<{ address: string; family: number }>));
+      });
+      const req = new EventEmitter() as EventEmitter & { end: () => void; destroy: () => void };
+      req.destroy = () => {};
+      req.end = () => {
+        queueMicrotask(() => {
+          const res = new PassThrough() as PassThrough & { statusCode?: number; headers: Record<string, string> };
+          if (hopMode === 'redirect-fakeip' && reqOpts.hostname === 'codeload.github.com') {
+            res.statusCode = 302;
+            res.headers = { location: 'https://objects.githubusercontent.com/release/docx.tar.gz' };
+            onRes(res);
+            res.end();
+            return;
+          }
+          if (hopMode === 'redirect-private-ip' && reqOpts.hostname === 'codeload.github.com') {
+            res.statusCode = 302;
+            res.headers = { location: 'https://198.18.0.1/evil.tar.gz' };
+            onRes(res);
+            res.end();
+            return;
+          }
+          if (hopMode === 'redirect-http' && reqOpts.hostname === 'codeload.github.com') {
+            res.statusCode = 302;
+            res.headers = { location: 'http://objects.githubusercontent.com/release/docx.tar.gz' };
+            onRes(res);
+            res.end();
+            return;
+          }
+          if (hopMode === 'redirect-creds' && reqOpts.hostname === 'codeload.github.com') {
+            res.statusCode = 302;
+            res.headers = { location: 'https://user:pass@objects.githubusercontent.com/release/docx.tar.gz' };
+            onRes(res);
+            res.end();
+            return;
+          }
+          res.statusCode = 200;
+          res.headers = { 'content-type': 'application/gzip' };
+          onRes(res);
+          res.end(archive);
+        });
+      };
+      return req as never;
+    }) as unknown as typeof https.request;
+
+    const fakeIpLookup = vi.fn(async (hostname: string) => {
+      if (hostname === 'codeload.github.com') return [{ address: '198.18.1.91', family: 4 }];
+      if (hostname === 'cdn-fakeip.example.test') return [{ address: '198.18.1.91', family: 4 }];
+      if (hostname === 'objects.githubusercontent.com') return [{ address: '198.19.255.255', family: 4 }];
+      if (hostname === 'mapped-fakeip.example.test') return [{ address: '::ffff:198.18.0.70', family: 6 }];
+      if (hostname === 'gitlab.com') return [{ address: '198.18.0.10', family: 4 }];
+      if (hostname === 'mixed-loopback.example.test') return [{ address: '198.18.1.91', family: 4 }, { address: '127.0.0.1', family: 4 }];
+      if (hostname === 'mixed-ula.example.test') return [{ address: '198.18.1.91', family: 4 }, { address: 'fd00:ec2::254', family: 6 }];
+      if (hostname === 'mixed-metadata.example.test') return [{ address: '198.18.1.91', family: 4 }, { address: '169.254.169.254', family: 4 }];
+      if (hostname === 'mixed-rfc1918.example.test') return [{ address: '198.18.1.91', family: 4 }, { address: '10.0.0.1', family: 4 }];
+      if (hostname === 'mixed-testnet.example.test') return [{ address: '198.18.1.91', family: 4 }, { address: '198.51.100.1', family: 4 }];
+      return [{ address: '198.18.0.1', family: 4 }];
+    });
+
+    const fakeIpInstall = await runAgentSkillsNative(
+      { action: AGENT_SKILLS_ACTION.ADD, source: 'anthropics/skills', names: ['docx'] },
+      { homeDir, env: {}, httpsRequestImpl, lookupHost: fakeIpLookup },
+    );
+    expect(fakeIpInstall.ok).toBe(true);
+    expect(fakeIpInstall.output).toContain('docx');
+    expect((await listAgentSkills(homeDir)).map((s) => s.name)).toContain('docx');
+    expect(recordedLookups).toEqual([{ address: '198.18.1.91', family: 4 }]);
+    expect(recordedServernames).toEqual(['codeload.github.com']);
+    expect(recordedHosts).toEqual(['codeload.github.com']);
+
+    // 302 redirect from Fake-IP host to Fake-IP host succeeds cleanly
+    hopMode = 'redirect-fakeip';
+    recordedLookups.length = 0;
+    const fakeIpRedirectInstall = await runAgentSkillsNative(
+      { action: AGENT_SKILLS_ACTION.ADD, source: 'anthropics/skills', names: ['docx'] },
+      { homeDir, env: {}, httpsRequestImpl, lookupHost: fakeIpLookup },
+    );
+    expect(fakeIpRedirectInstall.ok).toBe(true);
+    expect(recordedLookups).toEqual([
+      { address: '198.18.1.91', family: 4 },
+      { address: '198.19.255.255', family: 4 },
+    ]);
+
+    // Unsafe 302 redirects (to literal IP, HTTP, embedded credentials) still fail closed
+    for (const unsafeMode of ['redirect-private-ip', 'redirect-http', 'redirect-creds'] as const) {
+      hopMode = unsafeMode;
+      const badRedirectRes = await runAgentSkillsNative(
+        { action: AGENT_SKILLS_ACTION.ADD, source: 'anthropics/skills', names: ['docx'] },
+        { homeDir, env: {}, httpsRequestImpl, lookupHost: fakeIpLookup },
+      );
+      expect(badRedirectRes.ok, unsafeMode).toBe(false);
+      expect(badRedirectRes.error, unsafeMode).toBe(AGENT_SKILLS_ERROR.INVALID_REQUEST);
+    }
+
+    // 3. Mixed DNS poisoning MUST fail closed BEFORE opening any socket
+    for (const poisonedHost of [
+      'mixed-loopback.example.test',
+      'mixed-ula.example.test',
+      'mixed-metadata.example.test',
+      'mixed-rfc1918.example.test',
+      'mixed-testnet.example.test',
+    ]) {
+      let socketCalled = false;
+      const poisonedRes = await runAgentSkillsNative(
+        { action: AGENT_SKILLS_ACTION.ADD, source: `https://${poisonedHost}/skill.tar.gz` },
+        {
+          homeDir,
+          env: {},
+          lookupHost: fakeIpLookup,
+          httpsRequestImpl: (() => {
+            socketCalled = true;
+            throw new Error('must_not_connect');
+          }) as unknown as typeof https.request,
+        },
+      );
+      expect(poisonedRes.ok, poisonedHost).toBe(false);
+      expect(poisonedRes.error, poisonedHost).toBe(AGENT_SKILLS_ERROR.INVALID_REQUEST);
+      expect(poisonedRes.output, poisonedHost).toContain('ssrf_dns_private_ip');
+      expect(socketCalled, poisonedHost).toBe(false);
+    }
+
+    // 4. HTTPS_PROXY pinned branch works with Fake-IP DNS resolution + Fake-IP redirect target
+    const proxyArchive = buildTarGz([{ name: 'root/skills/proxied-fakeip/SKILL.md', content: '---\nname: proxied-fakeip\n---\n# proxied-fakeip\n' }]);
+    const proxiedConnects: Array<{ path?: string; servername?: string; innerHost?: unknown }> = [];
+    const proxyHooks = (): ProxyTransportHooks => {
+      let currentTlsServername: string | undefined;
+      return {
+        httpRequest: ((opts: http.RequestOptions, onRes?: (res: PassThrough & { statusCode?: number; headers: Record<string, string> }) => void) => {
+          const req = new EventEmitter() as EventEmitter & { end: () => void; destroy: () => void };
+          req.destroy = () => {};
+          if (opts.method === 'CONNECT') {
+            proxiedConnects.push({ path: opts.path });
+            req.end = () => {
+              queueMicrotask(() => {
+                const fakeSocket = new EventEmitter() as EventEmitter & { destroy: () => void; unshift: () => void };
+                fakeSocket.destroy = () => {};
+                fakeSocket.unshift = () => {};
+                req.emit('connect', { statusCode: 200 }, fakeSocket, Buffer.alloc(0));
+              });
+            };
+          } else {
+            const last = proxiedConnects[proxiedConnects.length - 1]!;
+            last.servername = currentTlsServername;
+            last.innerHost = (opts.headers as Record<string, unknown> | undefined)?.host;
+            req.end = () => {
+              queueMicrotask(() => {
+                const res = new PassThrough() as PassThrough & { statusCode?: number; headers: Record<string, string> };
+                if (opts.hostname === 'cdn-fakeip.example.test') {
+                  res.statusCode = 302;
+                  res.headers = { location: 'https://objects.githubusercontent.com/redirect.tar.gz' };
+                  onRes?.(res);
+                  res.end();
+                } else {
+                  res.statusCode = 200;
+                  res.headers = { 'content-type': 'application/gzip' };
+                  onRes?.(res);
+                  res.end(proxyArchive);
+                }
+              });
+            };
+          }
+          return req as never;
+        }) as unknown as typeof http.request,
+        tlsConnect: ((tlsOpts: { servername?: string }) => {
+          currentTlsServername = tlsOpts.servername;
+          const sock = new EventEmitter() as EventEmitter & { destroy: () => void };
+          sock.destroy = () => {};
+          queueMicrotask(() => sock.emit('secureConnect'));
+          return sock as never;
+        }) as unknown as typeof tls.connect,
+      };
+    };
+
+    const proxyFakeIpRes = await runAgentSkillsNative(
+      { action: AGENT_SKILLS_ACTION.ADD, source: 'https://cdn-fakeip.example.test/skill.tar.gz' },
+      {
+        homeDir,
+        env: { HTTPS_PROXY: 'http://127.0.0.1:8888' },
+        lookupHost: fakeIpLookup,
+        proxyTransportHooks: proxyHooks(),
+      },
+    );
+    expect(proxyFakeIpRes.ok).toBe(true);
+    expect(proxiedConnects).toEqual([
+      { path: '198.18.1.91:443', servername: 'cdn-fakeip.example.test', innerHost: 'cdn-fakeip.example.test' },
+      { path: '198.19.255.255:443', servername: 'objects.githubusercontent.com', innerHost: 'objects.githubusercontent.com' },
+    ]);
+
+    // Also verify ::ffff:198.18.0.70 (IPv4-mapped IPv6 Fake-IP) DNS resolution succeeds on direct HTTPS
+    const mappedArchive = buildTarGz([{ name: 'root/skills/mapped-fakeip/SKILL.md', content: '---\nname: mapped-fakeip\n---\n# mapped-fakeip\n' }]);
+    hopMode = 'direct-200';
+    const mappedFakeIpRes = await runAgentSkillsNative(
+      { action: AGENT_SKILLS_ACTION.ADD, source: 'https://mapped-fakeip.example.test/mapped.tar.gz' },
+      {
+        homeDir,
+        env: {},
+        lookupHost: fakeIpLookup,
+        httpsRequestImpl: ((_reqOpts: https.RequestOptions, onRes: (res: PassThrough & { statusCode?: number; headers: Record<string, string> }) => void) => {
+          const req = new EventEmitter() as EventEmitter & { end: () => void; destroy: () => void };
+          req.destroy = () => {};
+          req.end = () => {
+            queueMicrotask(() => {
+              const res = new PassThrough() as PassThrough & { statusCode?: number; headers: Record<string, string> };
+              res.statusCode = 200;
+              res.headers = { 'content-type': 'application/gzip' };
+              onRes(res);
+              res.end(mappedArchive);
+            });
+          };
+          return req as never;
+        }) as unknown as typeof https.request,
+      },
+    );
+    expect(mappedFakeIpRes.ok).toBe(true);
+
+    // 5. CLI fallback path (assertSourceUrlSafeForCliFallback) allows Fake-IP domain and rejects mixed private DNS
+    const runCli = vi.fn(async () => ({ ok: true, output: 'cli_ok' }));
+    const cliRunner = createAgentSkillsRunner({
+      homeDir,
+      runCli,
+      preferNative: true,
+      lookupHost: fakeIpLookup,
+      env: {},
+    });
+    const cliFakeIpOk = await cliRunner({ action: AGENT_SKILLS_ACTION.ADD, source: 'https://gitlab.com/team/skills' });
+    expect(cliFakeIpOk.ok).toBe(true);
+    expect(runCli).toHaveBeenCalledTimes(1);
+
+    const cliMixedFail = await cliRunner({ action: AGENT_SKILLS_ACTION.ADD, source: 'https://mixed-loopback.example.test/team/skills' });
+    expect(cliMixedFail.ok).toBe(false);
+    expect(cliMixedFail.error).toBe(AGENT_SKILLS_ERROR.INVALID_REQUEST);
+    expect(runCli).toHaveBeenCalledTimes(1);
   });
 });
