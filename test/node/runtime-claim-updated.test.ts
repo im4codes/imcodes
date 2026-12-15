@@ -56,6 +56,29 @@ describe('QR matrix parity & anonymous enrollment helpers', () => {
     }
   });
 
+  it('encodes ASCII and multi-byte UTF-8 identically when global Buffer is undefined (browser-safe)', () => {
+    const samples = [
+      'https://example.com/qr-auth?s=1234567890&t=abcdefghij',
+      'https://example.com/bind?name=中文测试&emoji=🚀',
+    ];
+    const expected = samples.map((sample) => ({
+      sample,
+      matrix: encodeQrMatrix(sample),
+      svg: encodeQrSvgGeometry(sample, 2),
+    }));
+
+    vi.stubGlobal('Buffer', undefined);
+    try {
+      for (const { sample, matrix, svg } of expected) {
+        expect(encodeQrMatrix(sample)).toEqual(matrix);
+        expect(encodeQrSvgGeometry(sample, 2)).toEqual(svg);
+      }
+      expect(() => encodeQrMatrix('x'.repeat(3000))).toThrowError(new RangeError('qr_payload_too_long'));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('supports enrollAnonymous, createQrAuthSession, pollQrAuthSession, and exchangeQrAuthSession', async () => {
     const jsonRes = (body: unknown, status: number, url: string) => {
       const res = new Response(JSON.stringify(body), { status });

@@ -103,7 +103,7 @@ export interface QrSvgGeometry {
 }
 
 export function encodeQrMatrix(text: string): QrMatrix {
-  const utf8 = Array.from(Buffer.from(text, 'utf8'));
+  const utf8 = Array.from(new TextEncoder().encode(text));
   let version = 1;
   for (; version <= 40; version++) {
     const capBits = numDataCodewordsM(version) * 8;
