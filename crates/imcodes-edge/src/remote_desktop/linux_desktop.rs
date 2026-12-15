@@ -4616,6 +4616,14 @@ ExecStart=/usr/bin/Xvfb :98 -screen 0 1600x900x24 -nolisten tcp -ac
             self.install_calls
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             let res = self.install_result.lock().unwrap().clone();
+            if res.is_ok() {
+                let mut q = self.gap_queue.lock().unwrap();
+                if q.len() == 1 {
+                    if let LinuxManagedDesktopA11yGap::NeedsRepair(p) = &mut q[0] {
+                        p.missing_at_spi_launcher = false;
+                    }
+                }
+            }
             Box::pin(async move { res })
         }
         fn write_session_script(&self, content: &str) -> A11yBoxFuture<'_, Result<(), String>> {
@@ -4623,6 +4631,14 @@ ExecStart=/usr/bin/Xvfb :98 -screen 0 1600x900x24 -nolisten tcp -ac
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             *self.written_script.lock().unwrap() = Some(content.to_string());
             let res = self.write_result.lock().unwrap().clone();
+            if res.is_ok() {
+                let mut q = self.gap_queue.lock().unwrap();
+                if q.len() == 1 {
+                    if let LinuxManagedDesktopA11yGap::NeedsRepair(p) = &mut q[0] {
+                        p.needs_session_script_update = false;
+                    }
+                }
+            }
             Box::pin(async move { res })
         }
         fn restart_session_service(&self) -> A11yBoxFuture<'_, Result<(), String>> {
