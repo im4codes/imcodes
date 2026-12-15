@@ -3298,7 +3298,22 @@ export interface TaskPairAuditDetails {
 // Contract body (registered once per session; referenced by id afterwards)
 // ---------------------------------------------------------------------------
 
-export function buildTaskPairMarkerContract(): string {
+export const TASK_PAIR_NON_DEVELOPER_POOL_AUTO_RULE: string =
+  'Execution pool auto-handling (Non-Developer Mode): do NOT ask the user to configure an execution pool or pick executor/auditor models, and do NOT block waiting for execution-pool setup prompts. Call pair_create directly so the daemon automatically picks or provisions sub-sessions (configured pool -> same-family secondary tier -> Brain\'s own exact model fallback).';
+
+export const TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY: string =
+  'Automatic pairing policy (Non-Developer Mode): keep auditing lightweight — simple tasks and routine non-code tasks (documents, tables, summaries, everyday ops) run as single-executor with auditor="none" (direct Brain acceptance, no complex audit). Enable an independent auditor (executor + auditor) ONLY for genuinely high-difficulty, high-precision complex statistics/calculations, compliance/security, large/cross-cutting engineering tasks, or when the user explicitly requests auditing. Explicit user choices always win. Never ask the user to select models, configure execution pools, or create sub-sessions manually: with an empty or unconfigured pool (or when configured/secondary models cannot launch), pair_create automatically selects or creates sub-sessions from configured pool -> same-family secondary tier -> fallback to the Brain\'s exact own model up to the per-project cap ('
+  + TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT
+  + ').';
+
+export function buildTaskPairMarkerContract(options: { nonDeveloperMode?: boolean } = {}): string {
+  const nonDeveloperMode = options.nonDeveloperMode === true;
+  const pairingPolicy = nonDeveloperMode
+    ? TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY
+    : `Automatic pairing policy: multi-step, cross-file, test/real-machine, integration, performance, security or substantial code/engineering tasks use an executor plus auditor and heartbeat; small edits and queries use one executor with no auditor. ${TASK_PAIR_NON_CODE_NO_AUDIT_RULE} ${TASK_PAIR_ECONOMY_POOL_RULE} Explicit user choices always win. With a configured execution pool, pair_create reuses idle role-eligible pool sessions and auto-creates missing ones up to the per-project cap (${TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT}), and explicit createExecutor/createAuditor remain freely available. With an empty or unconfigured pool the daemon uses idle sub-sessions of the Brain in the SAME provider family that run the secondary model of that family (Anthropic Sonnet, OpenAI Sol, DeepSeek Pro; never another vendor, never the flagship), and pair_create auto-creates missing same-family secondary-tier sub-sessions up to the per-project cap (${TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT}); executor and auditor are different sessions, and when the cap or quota blocks provisioning the daemon tells you how to fix it (create a sub-session, name executor/auditor, or execution_pool_set). Prefer configured Luna→Sol, then Haiku→Sonnet, then DeepSeek Flash→Pro tiers.`;
+  const poolRecommendationRule = nonDeveloperMode
+    ? TASK_PAIR_NON_DEVELOPER_POOL_AUTO_RULE
+    : TASK_PAIR_UNCONFIGURED_POOL_RECOMMENDATION_RULE;
   return [
     `[Contract: ${TASK_PAIR_CONTRACT_ID}]`,
     TASK_PAIR_TITLE_RULE,
@@ -3334,9 +3349,9 @@ export function buildTaskPairMarkerContract(): string {
     SESSION_HISTORY_SUPERVISION_GUIDANCE,
     'Waiting costs no model turns: use pair_pause mode=manual for a manual hold, or mode=dependencies with same-project dependsOn ids; pair_resume clears only the manual hold. Dependencies wait for Brain-accepted DONE, not PASS. Paused pairs retain their stage/material/workspace; do not keep replying that you are waiting. pair_create also accepts dependsOn.',
     TASK_PAIR_EAGER_DEPENDS_ON_RULE,
-    `Automatic pairing policy: multi-step, cross-file, test/real-machine, integration, performance, security or substantial code/engineering tasks use an executor plus auditor and heartbeat; small edits and queries use one executor with no auditor. ${TASK_PAIR_NON_CODE_NO_AUDIT_RULE} ${TASK_PAIR_ECONOMY_POOL_RULE} Explicit user choices always win. With a configured execution pool, pair_create reuses idle role-eligible pool sessions and auto-creates missing ones up to the per-project cap (${TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT}), and explicit createExecutor/createAuditor remain freely available. With an empty or unconfigured pool the daemon uses idle sub-sessions of the Brain in the SAME provider family that run the secondary model of that family (Anthropic Sonnet, OpenAI Sol, DeepSeek Pro; never another vendor, never the flagship), and pair_create auto-creates missing same-family secondary-tier sub-sessions up to the per-project cap (${TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT}); executor and auditor are different sessions, and when the cap or quota blocks provisioning the daemon tells you how to fix it (create a sub-session, name executor/auditor, or execution_pool_set). Prefer configured Luna→Sol, then Haiku→Sonnet, then DeepSeek Flash→Pro tiers.`,
+    pairingPolicy,
     TASK_PAIR_SESSION_ISOLATION_AND_POOL_RULE,
-    TASK_PAIR_UNCONFIGURED_POOL_RECOMMENDATION_RULE,
+    poolRecommendationRule,
     TASK_PAIR_BRAIN_MCP_ONLY_RULE,
     TASK_PAIR_USER_FACING_TITLE_RULE,
     TASK_PAIR_PROJECT_PRECEDENCE_CLAUSE,

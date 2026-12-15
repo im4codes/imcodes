@@ -56,7 +56,8 @@ import {
 const AUDIT_CONVERGENCE_SYSTEM_CONTRACT = buildAuditConvergenceContract();
 // Both standalone contracts carry the canonical rule. Here REAL_DEVICE
 // already supplies it whenever the pair contract is enabled; inject it once.
-const TASK_PAIR_SYSTEM_CONTRACT = buildTaskPairMarkerContract().replace(SSH_TARGET_ROUTING_GUIDANCE, '');
+const TASK_PAIR_SYSTEM_CONTRACT = buildTaskPairMarkerContract({ nonDeveloperMode: false }).replace(SSH_TARGET_ROUTING_GUIDANCE, '');
+const TASK_PAIR_NON_DEVELOPER_SYSTEM_CONTRACT = buildTaskPairMarkerContract({ nonDeveloperMode: true }).replace(SSH_TARGET_ROUTING_GUIDANCE, '');
 import type { SessionRecord } from '../store/session-store.js';
 import { identitySpanForSegment, joinSpanned } from './priority-preserving-context-cap.js';
 import { stripProtectedCloudDocsFromUserIdentity } from '../../shared/session-identity-strip.js';
@@ -875,7 +876,7 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
   // the retired supervision contract.
   const taskPairContract = input.suppressMcpMemorySearchGuidance || taskPairEngine !== 'pairs'
     ? undefined
-    : TASK_PAIR_SYSTEM_CONTRACT;
+    : (input.nonDeveloperMode === true ? TASK_PAIR_NON_DEVELOPER_SYSTEM_CONTRACT : TASK_PAIR_SYSTEM_CONTRACT);
   // Legacy supervision is retired.  Only an explicitly enabled pairs
   // project receives the marker-driven Brain contract; inert projects must
   // not inherit the old supervision contract merely because a stale snapshot

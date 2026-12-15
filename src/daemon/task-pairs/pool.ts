@@ -480,6 +480,42 @@ export function resolveRequestedModelProvisionConfig(requestedModel: string): Su
  * confining it to the pool -- only an automatic pick (no requestedModel) is
  * pool-scoped.
  */
+export function roleEligibleProvisionConfigs(input: {
+  brain: string;
+  role: TaskPairPickRole;
+  pool: SupervisionExecutionPoolKind;
+  /** Owner rule: see {@link listTaskPairCandidates}. */
+  requestedModel?: string;
+  /** See {@link listTaskPairCandidates}. */
+  avoidProviderFamily?: string;
+}, deps: TaskPairPoolDeps = {}): SupervisionExecutionConfig[] {
+  const parent = (deps.getSession ?? getSession)(input.brain);
+  if (!parent) {
+    const resolved = input.requestedModel ? resolveRequestedModelProvisionConfig(input.requestedModel) : undefined;
+    return resolved ? [resolved] : [];
+  }
+  const definition = poolDefinition(parent, input.role === 'auditor' ? 'primary' : input.pool);
+  const matches = definition?.configs.filter((config) => (
+    input.requestedModel
+      ? sameModelId(config.model, input.requestedModel)
+      : supervisionExecutionConfigAllowsRole(config, input.role)
+  )) ?? [];
+  if (matches.length === 0) {
+    const resolved = input.requestedModel ? resolveRequestedModelProvisionConfig(input.requestedModel) : undefined;
+    return resolved ? [resolved] : [];
+  }
+  const ordered = [...matches].sort((a, b) => {
+    const aRole = a.role === input.role ? 0 : 1;
+    const bRole = b.role === input.role ? 0 : 1;
+    if (aRole !== bRole) return aRole - bRole;
+    return supervisionTierPriority(a, input.role) - supervisionTierPriority(b, input.role);
+  });
+  if (!input.avoidProviderFamily) return ordered;
+  const preferred = ordered.filter((config) => config.providerFamily !== input.avoidProviderFamily);
+  const sameFamily = ordered.filter((config) => config.providerFamily === input.avoidProviderFamily);
+  return [...preferred, ...sameFamily];
+}
+
 export function roleEligibleProvisionConfig(input: {
   brain: string;
   role: TaskPairPickRole;
@@ -489,25 +525,7 @@ export function roleEligibleProvisionConfig(input: {
   /** See {@link listTaskPairCandidates}. */
   avoidProviderFamily?: string;
 }, deps: TaskPairPoolDeps = {}): SupervisionExecutionConfig | undefined {
-  const parent = (deps.getSession ?? getSession)(input.brain);
-  if (!parent) return input.requestedModel ? resolveRequestedModelProvisionConfig(input.requestedModel) : undefined;
-  const definition = poolDefinition(parent, input.role === 'auditor' ? 'primary' : input.pool);
-  const matches = definition?.configs.filter((config) => (
-    input.requestedModel
-      ? sameModelId(config.model, input.requestedModel)
-      : supervisionExecutionConfigAllowsRole(config, input.role)
-  )) ?? [];
-  if (matches.length === 0) {
-    return input.requestedModel ? resolveRequestedModelProvisionConfig(input.requestedModel) : undefined;
-  }
-  const ordered = [...matches].sort((a, b) => {
-    const aRole = a.role === input.role ? 0 : 1;
-    const bRole = b.role === input.role ? 0 : 1;
-    if (aRole !== bRole) return aRole - bRole;
-    return supervisionTierPriority(a, input.role) - supervisionTierPriority(b, input.role);
-  });
-  if (!input.avoidProviderFamily) return ordered[0];
-  return ordered.find((config) => config.providerFamily !== input.avoidProviderFamily) ?? ordered[0];
+  return roleEligibleProvisionConfigs(input, deps)[0];
 }
 
 /** Provider rate/usage limit as seen by delegation availability. */

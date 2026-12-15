@@ -311,7 +311,7 @@ export function applyPushedSupervisorDefaults(
   if (revision !== null && lastAppliedRevision !== null && revision < lastAppliedRevision) {
     return true;
   }
-  const nonDeveloperMode = typeof rawNonDeveloperMode === 'boolean' ? rawNonDeveloperMode : undefined;
+  const nonDeveloperMode = rawNonDeveloperMode === true;
   ++cacheRequestVersion;
   if (pendingUpdates > 0) {
     const currentDeferredRev = deferredPushedDefaults?.revision ?? null;
@@ -325,19 +325,13 @@ export function applyPushedSupervisorDefaults(
         defaults: next,
         revision,
         seq: ++pushedDefaultsSeq,
-        ...(nonDeveloperMode !== undefined
-          ? { nonDeveloperMode }
-          : (deferredPushedDefaults?.nonDeveloperMode !== undefined
-              ? { nonDeveloperMode: deferredPushedDefaults.nonDeveloperMode }
-              : {})),
+        nonDeveloperMode,
       };
     }
     return true;
   }
   commitCachedSupervisorDefaults(next, revision, null);
-  if (nonDeveloperMode !== undefined) {
-    commitCachedNonDeveloperMode(nonDeveloperMode);
-  }
+  commitCachedNonDeveloperMode(nonDeveloperMode);
   return true;
 }
 
@@ -565,6 +559,7 @@ export async function updateSupervisorDefaultsCacheWithResult(
         const conflictRev = parseRevision(lastConflictBody?.revision);
         if (lastConflictBody && 'defaults' in lastConflictBody && (conflictRev === null || lastAppliedRevision === null || conflictRev >= lastAppliedRevision)) {
           commitCachedSupervisorDefaults(normalizeSupervisorDefaultConfig(lastConflictBody.defaults ?? null), conflictRev);
+          commitCachedNonDeveloperMode((lastConflictBody as { nonDeveloperMode?: unknown }).nonDeveloperMode === true);
         }
         return null;
       }
@@ -609,11 +604,9 @@ export async function updateSupervisorDefaultsCacheWithResult(
       if (deferredWins && deferred) {
         deferredPushedDefaults = null;
         commitCachedSupervisorDefaults(deferred.defaults, deferred.revision, null);
-        if (deferred.nonDeveloperMode !== undefined) {
-          commitCachedNonDeveloperMode(deferred.nonDeveloperMode);
-        } else if (typeof body.nonDeveloperMode === 'boolean') {
-          commitCachedNonDeveloperMode(body.nonDeveloperMode);
-        }
+        commitCachedNonDeveloperMode(
+          deferred.nonDeveloperMode !== undefined ? deferred.nonDeveloperMode : body.nonDeveloperMode === true,
+        );
         if (options.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && body.deviceOverrideEnabled === true) {
           return {
             defaults: savedResult,
@@ -625,9 +618,7 @@ export async function updateSupervisorDefaultsCacheWithResult(
       }
       deferredPushedDefaults = null;
       commitCachedSupervisorDefaults(nextEffective, putRev, putMeta);
-      if (typeof body.nonDeveloperMode === 'boolean') {
-        commitCachedNonDeveloperMode(body.nonDeveloperMode);
-      }
+      commitCachedNonDeveloperMode(body.nonDeveloperMode === true);
       return {
         defaults: savedResult,
         effectiveDefaults: nextEffective,

@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ContextNamespace } from '../../shared/context-types.js';
 import { USER_UI_MODES } from '../../shared/non-developer-mode.js';
 import { TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT, TASK_PAIR_CREATED_SESSION_REASONS } from '../../shared/task-pair.js';
+import { buildSupervisionExecutionCapabilityId } from '../../shared/supervision-execution-pool.js';
+import { SUPERVISION_MODE } from '../../shared/supervision-config.js';
 import type { McpRuntimeCaller } from '../../src/daemon/memory-mcp-caller.js';
 import { createMemoryMcpToolHandlers } from '../../src/daemon/memory-mcp-tools.js';
 import { createExecutionPoolMcpToolHandlers } from '../../src/daemon/execution-pool-mcp-tools.js';
@@ -13,6 +15,7 @@ import {
   applyPushedSupervisorDefaults,
   getCachedNonDeveloperMode,
   refreshSupervisorDefaultsCache,
+  updateSupervisorDefaultsCache,
 } from '../../src/daemon/supervisor-defaults-cache.js';
 import { compileAgentContextArtifact } from '../../src/agent/transport-runtime-assembly.js';
 import { TransportSessionRuntime } from '../../src/agent/transport-session-runtime.js';
@@ -106,7 +109,7 @@ describe('Daemon Non-Developer Mode sync, Brain awareness & Brain-identical mode
     }
   });
 
-  it('caches nonDeveloperMode across WS push, SQLite reload, and HTTP poll with version-skew false default', async () => {
+  it('caches nonDeveloperMode across WS push, SQLite reload, old-server WS omissions (direct & deferred), and HTTP poll', async () => {
     expect(getCachedNonDeveloperMode()).toBe(false);
 
     expect(applyPushedSupervisorDefaults({ backend: 'codex-sdk', model: 'gpt-6-luna' }, 10, true)).toBe(true);
@@ -116,14 +119,56 @@ describe('Daemon Non-Developer Mode sync, Brain awareness & Brain-identical mode
     __reloadSupervisorDefaultsCacheFromDiskForTests();
     expect(getCachedNonDeveloperMode()).toBe(true);
 
-    // Older server HTTP payload omitting `nonDeveloperMode` fails closed to `false` (developer mode).
+    // Stale lower-revision WS push must NOT roll back mode or defaults.
+    expect(applyPushedSupervisorDefaults(null, 5)).toBe(true);
+    expect(getCachedNonDeveloperMode()).toBe(true);
+
+    // Accepted newer WS push from an older server omitting `nonDeveloperMode` MUST clear `true` -> `false` and persist it.
+    expect(applyPushedSupervisorDefaults(null, 20)).toBe(true);
+    expect(getCachedNonDeveloperMode()).toBe(false);
+    __reloadSupervisorDefaultsCacheFromDiskForTests();
+    expect(getCachedNonDeveloperMode()).toBe(false);
+
+    // Concurrent updateSupervisorDefaultsCache + deferred WS push omitting `nonDeveloperMode` MUST also clear `true` -> `false`.
+    expect(applyPushedSupervisorDefaults({ backend: 'codex-sdk', model: 'gpt-6-luna' }, 21, true)).toBe(true);
+    expect(getCachedNonDeveloperMode()).toBe(true);
+
     vi.spyOn(bindFlow, 'loadCredentials').mockResolvedValue({
       serverId: 'srv-nd',
       token: 'tok',
       workerUrl: 'https://worker.example.test',
     });
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(JSON.stringify({ defaults: { backend: 'codex-sdk', model: 'gpt-6-luna' }, revision: 11 }), {
+    let resolvePutFetch!: (res: Response) => void;
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
+      if ((init?.method ?? 'GET') === 'GET') {
+        return Promise.resolve(new Response(JSON.stringify({
+          defaults: { backend: 'codex-sdk', model: 'gpt-6-luna' },
+          nonDeveloperMode: true,
+          revision: 21,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+      }
+      return new Promise<Response>((resolve) => {
+        resolvePutFetch = resolve;
+      });
+    });
+
+    const pendingUpdate = updateSupervisorDefaultsCache({ backend: 'codex-sdk', model: 'gpt-6-luna' });
+    await vi.waitFor(() => expect(typeof resolvePutFetch).toBe('function'));
+    // While PUT is in flight, an accepted newer WS push arrives from an older server omitting `nonDeveloperMode`.
+    expect(applyPushedSupervisorDefaults(null, 30)).toBe(true);
+    resolvePutFetch(new Response(JSON.stringify({
+      defaults: { backend: 'codex-sdk', model: 'gpt-6-luna' },
+      nonDeveloperMode: true,
+      revision: 22,
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    await pendingUpdate;
+    expect(getCachedNonDeveloperMode()).toBe(false);
+
+    // Older server HTTP payload omitting `nonDeveloperMode` also fails closed to `false` (developer mode).
+    expect(applyPushedSupervisorDefaults({ backend: 'codex-sdk', model: 'gpt-6-luna' }, 31, true)).toBe(true);
+    expect(getCachedNonDeveloperMode()).toBe(true);
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ defaults: { backend: 'codex-sdk', model: 'gpt-6-luna' }, revision: 32 }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       }),
@@ -139,18 +184,37 @@ describe('Daemon Non-Developer Mode sync, Brain awareness & Brain-identical mode
       nonDeveloperMode: false,
     });
     expect(devArtifact.sessionSystemText).toContain('Current User UI Mode: developer');
+    expect(devArtifact.sessionSystemText).toContain('never the flagship');
+    expect(devArtifact.sessionSystemText).toContain('explicitly ask the user which executor');
     expect(devArtifact.turnSystemText).toBeUndefined();
 
-    const nonDevArtifact = compileAgentContextArtifact({
-      userMessage: '整理报表',
-      sessionIdentity: { sessionName: BRAIN, role: 'brain' },
-      nonDeveloperMode: true,
-    });
-    expect(nonDevArtifact.sessionSystemText).toContain('Current User UI Mode: non_developer');
-    expect(nonDevArtifact.sessionSystemText).toContain('auditor="none"');
-    expect(nonDevArtifact.sessionSystemText).toMatch(/high-difficulty.*complex statistics|compliance\/security/i);
-    expect(nonDevArtifact.sessionSystemText).toContain('falling back to your own exact Brain model');
-    expect(nonDevArtifact.turnSystemText).toBeUndefined();
+    // First turn, registered follow-up turn, and post-toggle turn in Non-Developer Mode MUST NOT carry contradictory Developer clauses.
+    for (const opts of [
+      { brainContractRegistered: false, nonDeveloperModeTransition: false },
+      { brainContractRegistered: true, nonDeveloperModeTransition: false },
+      { brainContractRegistered: false, nonDeveloperModeTransition: true },
+    ]) {
+      const nonDevArtifact = compileAgentContextArtifact({
+        userMessage: '整理报表',
+        sessionIdentity: { sessionName: BRAIN, role: 'brain' },
+        nonDeveloperMode: true,
+        ...opts,
+      });
+      expect(nonDevArtifact.sessionSystemText).toContain('Current User UI Mode: non_developer');
+      expect(nonDevArtifact.sessionSystemText).toContain('auditor="none"');
+      expect(nonDevArtifact.sessionSystemText).toMatch(/high-difficulty.*complex statistics|compliance\/security/i);
+      expect(nonDevArtifact.sessionSystemText).toContain('falling back to your own exact Brain model');
+      expect(nonDevArtifact.sessionSystemText).not.toContain('never the flagship');
+      expect(nonDevArtifact.sessionSystemText).not.toContain('explicitly ask the user which executor');
+      expect(nonDevArtifact.sessionSystemText).not.toContain(
+        'multi-step, cross-file, test/real-machine, integration, performance, security or substantial code/engineering tasks use an executor plus auditor',
+      );
+      if (opts.nonDeveloperModeTransition) {
+        expect(nonDevArtifact.turnSystemText).toContain('non_developer');
+      } else {
+        expect(nonDevArtifact.turnSystemText).toBeUndefined();
+      }
+    }
 
     // Worker sessions do NOT receive Brain UI mode prompt sections.
     const workerArtifact = compileAgentContextArtifact({
@@ -385,6 +449,129 @@ describe('Daemon Non-Developer Mode sync, Brain awareness & Brain-identical mode
     if (ensured.ok) {
       expect(ensured.executor).toBe('deck_sub_fb_1');
     }
+
+    // Configured pool failure in Non-Developer Mode tries same-family secondary BEFORE Brain-identical fallback,
+    // and falls back to Brain-identical only when both pool and secondary fail.
+    const poolConfig = {
+      agentType: 'codex-sdk',
+      providerFamily: 'openai',
+      runtimeType: 'transport' as const,
+      model: 'gpt-6-luna',
+      role: 'both' as const,
+      capabilityId: buildSupervisionExecutionCapabilityId({
+        agentType: 'codex-sdk',
+        providerFamily: 'openai',
+        runtimeType: 'transport',
+        model: 'gpt-6-luna',
+      }),
+    };
+    const pooledBrain = makeSession(BRAIN, {
+      role: 'brain',
+      agentType: 'claude-code-sdk',
+      activeModel: 'claude-opus-4-6',
+      transportConfig: {
+        supervision: {
+          mode: SUPERVISION_MODE.SUPERVISED,
+          executionPools: {
+            state: 'configured',
+            primaryDevelopmentPool: {
+              configs: [poolConfig],
+              controls: { maxConcurrency: 5 },
+            },
+            economyTaskPool: { configs: [], controls: { maxConcurrency: 2 } },
+          },
+        },
+      },
+    });
+
+    const poolThenSecondaryAttempts: string[] = [];
+    const poolThenSecondaryWorld: SessionRecord[] = [pooledBrain];
+    const poolThenSecondary = await ensurePairSessions(
+      { brain: BRAIN, project: PROJECT, taskId: 'tsk_pool_to_sec', auditor: 'none' },
+      {
+        listSessions: () => poolThenSecondaryWorld,
+        getSession: (name) => poolThenSecondaryWorld.find((s) => s.name === name),
+        hasPendingMessages: () => false,
+        createSession: async (req) => {
+          poolThenSecondaryAttempts.push(req.config.model);
+          if (req.config.model === 'gpt-6-luna') {
+            return { ok: false, reason: 'launch_failed', detail: 'pool model failed' };
+          }
+          const rec = makeSession('deck_sub_sec_win', {
+            parentSession: BRAIN,
+            agentType: req.config.agentType,
+            activeModel: req.config.model,
+            autoCreatedMetadata: {
+              autoCreated: true,
+              source: 'task_pair',
+              createdBy: BRAIN,
+              pairTaskId: 'tsk_pool_to_sec',
+              role: 'executor',
+              reason: TASK_PAIR_CREATED_SESSION_REASONS.DEFAULT,
+              createdAt: 1,
+            },
+          });
+          poolThenSecondaryWorld.push(rec);
+          return { ok: true, target: rec, created: true, announced: true };
+        },
+      },
+    );
+    expect(poolThenSecondary.ok).toBe(true);
+    expect(poolThenSecondaryAttempts).toEqual(['gpt-6-luna', 'sonnet']);
+
+    const poolAndSecFailAttempts: string[] = [];
+    const poolAndSecFailWorld: SessionRecord[] = [pooledBrain];
+    const poolAndSecFail = await ensurePairSessions(
+      { brain: BRAIN, project: PROJECT, taskId: 'tsk_pool_sec_to_brain', auditor: 'none' },
+      {
+        listSessions: () => poolAndSecFailWorld,
+        getSession: (name) => poolAndSecFailWorld.find((s) => s.name === name),
+        hasPendingMessages: () => false,
+        createSession: async (req) => {
+          poolAndSecFailAttempts.push(req.config.model);
+          if (req.config.model === 'gpt-6-luna' || req.config.model === 'sonnet') {
+            return { ok: false, reason: 'launch_failed', detail: `${req.config.model} unavailable` };
+          }
+          const rec = makeSession('deck_sub_brain_win', {
+            parentSession: BRAIN,
+            agentType: req.config.agentType,
+            activeModel: req.config.model,
+            autoCreatedMetadata: {
+              autoCreated: true,
+              source: 'task_pair',
+              createdBy: BRAIN,
+              pairTaskId: 'tsk_pool_sec_to_brain',
+              role: 'executor',
+              reason: TASK_PAIR_CREATED_SESSION_REASONS.DEFAULT,
+              createdAt: 1,
+            },
+          });
+          poolAndSecFailWorld.push(rec);
+          return { ok: true, target: rec, created: true, announced: true };
+        },
+      },
+    );
+    expect(poolAndSecFail.ok).toBe(true);
+    expect(poolAndSecFailAttempts).toEqual(['gpt-6-luna', 'sonnet', 'claude-opus-4-6']);
+
+    // In Developer Mode, configured pool failure still stops cleanly without fallback.
+    __setCachedNonDeveloperModeForTests(false);
+    const devAttempts: string[] = [];
+    const devPoolFail = await ensurePairSessions(
+      { brain: BRAIN, project: PROJECT, taskId: 'tsk_dev_pool_fail', auditor: 'none' },
+      {
+        listSessions: () => [pooledBrain],
+        getSession: (name) => (name === BRAIN ? pooledBrain : undefined),
+        hasPendingMessages: () => false,
+        createSession: async (req) => {
+          devAttempts.push(req.config.model);
+          return { ok: false, reason: 'launch_failed', detail: 'pool failed in dev mode' };
+        },
+      },
+    );
+    expect(devPoolFail.ok).toBe(false);
+    expect(devAttempts).toEqual(['gpt-6-luna']);
+    __setCachedNonDeveloperModeForTests(true);
 
     // Per-project auto-creation cap must still be honored in Non-Developer Mode.
     const cappedWorld: SessionRecord[] = [anthropicBrain];
