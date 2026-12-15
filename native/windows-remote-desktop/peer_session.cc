@@ -565,35 +565,55 @@ bool PeerSession::ApplyTransportBitratePolicy(bool direct) {
   return true;
 }
 
+void PeerSession::SyncEncoderQualityPreference() {
+  const bool direct =
+      transport_core_.path() == common::TransportPath::kDirect;
+  QualityPreference effective_preference =
+      NormalizeQualityPreference(transport_core_.viewer_preference());
+  effective_preference.max_fps =
+      EffectiveMaxFps(effective_preference.max_fps, direct);
+  effective_preference.max_bitrate_bps = EffectiveBitrateCap(
+      effective_preference.max_bitrate_bps, authority_.relay_bitrate_cap_bps,
+      direct);
+  SetMfH264QualityPreferenceForSession(authority_.session_id,
+                                       effective_preference);
+}
+
+void PeerSession::SyncVideoSenderMaxFramerate() {
+  if (closed_ || !peer_) return;
+  const int ceiling_fps = EffectiveMaxFps(
+      transport_core_.viewer_preference().max_fps,
+      transport_core_.path() == common::TransportPath::kDirect);
+  const double max_framerate =
+      static_cast<double>(ceiling_fps > 0 ? ceiling_fps : 240);
+  for (const auto& sender : peer_->GetSenders()) {
+    if (!sender->track() || sender->track()->kind() !=
+                                webrtc::MediaStreamTrackInterface::kVideoKind) {
+      continue;
+    }
+    webrtc::RtpParameters parameters = sender->GetParameters();
+    bool changed = false;
+    for (webrtc::RtpEncodingParameters& encoding : parameters.encodings) {
+      if (!encoding.max_framerate.has_value() ||
+          *encoding.max_framerate != max_framerate) {
+        encoding.max_framerate = max_framerate;
+        changed = true;
+      }
+    }
+    if (changed) {
+      (void)sender->SetParameters(parameters);
+    }
+    break;
+  }
+}
+
 void PeerSession::SyncCaptureFrameRate() {
   const int target_fps =
       static_cast<int>(transport_core_.ResolveCaptureTargetFps());
   if (source_) {
     source_->SetTargetFps(target_fps);
   }
-  if (!closed_ && peer_) {
-    const double max_framerate =
-        static_cast<double>(target_fps > 0 ? target_fps : 240);
-    for (const auto& sender : peer_->GetSenders()) {
-      if (!sender->track() || sender->track()->kind() !=
-                                 webrtc::MediaStreamTrackInterface::kVideoKind) {
-        continue;
-      }
-      webrtc::RtpParameters parameters = sender->GetParameters();
-      bool changed = false;
-      for (webrtc::RtpEncodingParameters& encoding : parameters.encodings) {
-        if (!encoding.max_framerate.has_value() ||
-            *encoding.max_framerate != max_framerate) {
-          encoding.max_framerate = max_framerate;
-          changed = true;
-        }
-      }
-      if (changed) {
-        (void)sender->SetParameters(parameters);
-      }
-      break;
-    }
-  }
+  SyncVideoSenderMaxFramerate();
 }
 
 void PeerSession::SetAudioEnabled(bool enabled) {
@@ -869,6 +889,7 @@ bool PeerSession::ApplyQuality(const common::QualitySelection& selection) {
   if (source_ && selection.frame_rate > 0) {
     source_->SetTargetFps(static_cast<int>(selection.frame_rate));
   }
+  SyncVideoSenderMaxFramerate();
   // Quality selection is a per-transport decision.  The Media Foundation
   // encoder is asynchronous and its legacy diagnostics are process-wide, so
   // comparing them here made the second viewer race the first viewer's
@@ -1192,6 +1213,7 @@ void PeerSession::OnIceSelectedCandidatePairChanged(
           return;
         }
         session->ApplyTransportBitratePolicy(!relayed);
+        session->SyncEncoderQualityPreference();
         session->SyncCaptureFrameRate();
         session->ActivateVideoIfReady();
         session->SendStatus(relayed ? "relayed" : "direct",
@@ -1206,6 +1228,7 @@ void PeerSession::OnIceSelectedCandidatePairChanged(
     return;
   }
   ApplyTransportBitratePolicy(!relayed);
+  SyncEncoderQualityPreference();
   SyncCaptureFrameRate();
   ActivateVideoIfReady();
   SendStatus(relayed ? "relayed" : "direct", InputReady());
@@ -1399,14 +1422,7 @@ void PeerSession::HandleControl(const std::string& channel,
     }
     const bool direct =
         transport_core_.path() == common::TransportPath::kDirect;
-    QualityPreference effective_preference = NormalizeQualityPreference(preference);
-    effective_preference.max_fps =
-        EffectiveMaxFps(effective_preference.max_fps, direct);
-    effective_preference.max_bitrate_bps = EffectiveBitrateCap(
-        effective_preference.max_bitrate_bps, authority_.relay_bitrate_cap_bps,
-        direct);
-    SetMfH264QualityPreferenceForSession(authority_.session_id,
-                                         effective_preference);
+    SyncEncoderQualityPreference();
     SyncCaptureFrameRate();
     const uint32_t ceiling = ViewerVideoBitrateCeiling(preference, direct);
     if (ceiling != viewer_bitrate_ceiling_bps_) {

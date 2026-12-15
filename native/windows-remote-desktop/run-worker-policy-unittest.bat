@@ -43,7 +43,7 @@ call "C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
 if not exist "%WORK_DIR%" mkdir "%WORK_DIR%"
 cd /d "%WORK_DIR%"
 
-cl /nologo /std:c++17 /O2 /MT /DUNIT_TEST /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I "%WEBRTC_SRC%" /I "%GTEST%\include" /I "%GTEST%" /Fewp_unittests.exe "%WORKER%\worker_policy.cc" "%WORKER%\worker_policy_unittest.cc" "%GTEST%\src\gtest-all.cc" "%GTEST%\src\gtest_main.cc" /link dxgi.lib wtsapi32.lib user32.lib gdi32.lib shell32.lib
+cl /nologo /std:c++17 /O2 /MT /DUNIT_TEST /DNOMINMAX /DWIN32_LEAN_AND_MEAN /I "%WEBRTC_SRC%" /I "%GTEST%\include" /I "%GTEST%" /Fewp_unittests.exe "%WORKER%\worker_policy.cc" "%WORKER%\worker_policy_unittest.cc" "%GTEST%\src\gtest-all.cc" "%GTEST%\src\gtest_main.cc" /link dxgi.lib winmm.lib wtsapi32.lib user32.lib gdi32.lib shell32.lib
 set "COMPILE_EXIT=%errorlevel%"
 echo COMPILE_EXIT=%COMPILE_EXIT%
 if not "%COMPILE_EXIT%"=="0" (

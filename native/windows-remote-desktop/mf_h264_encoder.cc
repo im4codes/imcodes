@@ -579,9 +579,8 @@ int MfH264Encoder::InitEncodeLocked(const webrtc::VideoCodec* codec_settings,
   if (!initialized_) {
     ReleaseAggregateBitrate(reserved_bitrate_bps_);
     reserved_bitrate_bps_ = 0;
-  } else if (!high_res_timer_.has_value()) {
-    high_res_timer_.emplace(1);
   }
+  SyncHighResolutionTimerLocked();
   force_keyframe_ = true;
   reconfigure_pending_ = false;
   last_encoded_timestamp_us_ = 0;
@@ -644,7 +643,7 @@ int32_t MfH264Encoder::Release() {
   async_ = false;
   reconfigure_pending_ = false;
   last_encoded_timestamp_us_ = 0;
-  high_res_timer_.reset();
+  SyncHighResolutionTimerLocked();
   PublishDiagnostics();
   return WEBRTC_VIDEO_CODEC_OK;
 }
@@ -1426,6 +1425,7 @@ bool MfH264Encoder::RecoverFromD3D11FailureLocked(
     recovered = ActivateSoftwareFallbackLocked(reason, /*blacklist_hardware=*/false);
   }
   force_keyframe_ = true;
+  SyncHighResolutionTimerLocked();
   PublishDiagnostics();
   return recovered;
 }
@@ -2007,7 +2007,7 @@ bool MfH264Encoder::Reconfigure() {
   reconfigure_pending_ = false;
   force_keyframe_ = true;
   last_encoded_timestamp_us_ = 0;
-  high_res_timer_.reset();
+  SyncHighResolutionTimerLocked();
   PublishDiagnostics();
   return initialized_;
 }
@@ -2042,7 +2042,7 @@ bool MfH264Encoder::ActivateSoftwareFallbackLocked(const char* reason,
   }
   force_keyframe_ = true;
   last_encoded_timestamp_us_ = 0;
-  high_res_timer_.reset();
+  SyncHighResolutionTimerLocked();
   PublishDiagnostics();
   return initialized_;
 }
@@ -2252,6 +2252,21 @@ void MfH264Encoder::RequestKeyFrame() {
   VARIANT request = BoolVariant(true);
   SetCodecValue(CODECAPI_AVEncVideoForceKeyFrame, request);
   VariantClear(&request);
+}
+
+void MfH264Encoder::SyncHighResolutionTimerLocked() {
+  if (initialized_) {
+    if (!high_res_timer_.has_value()) {
+      high_res_timer_.emplace(1);
+    }
+  } else {
+    high_res_timer_.reset();
+  }
+}
+
+bool MfH264Encoder::HighResolutionTimerActiveForTest() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return high_res_timer_.has_value();
 }
 
 void MfH264Encoder::PublishDiagnostics() const {

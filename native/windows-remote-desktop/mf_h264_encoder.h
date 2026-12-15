@@ -139,6 +139,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   void SetTestHooksForTest(std::shared_ptr<const TestHooks> hooks);
   size_t Nv12PoolInUseCountForTest() const;
   size_t Nv12PoolCapacityForTest() const;
+  bool HighResolutionTimerActiveForTest() const;
   static bool IsHardwareEncoderAllowedForProcess();
 
  private:
@@ -194,6 +195,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   int DrainOutput();
   int DeliverSample(IMFSample* sample);
   void RequestKeyFrame();
+  void SyncHighResolutionTimerLocked();
   void PublishDiagnostics() const;
 
   int InitEncodeLocked(const webrtc::VideoCodec* codec_settings,

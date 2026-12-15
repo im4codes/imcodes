@@ -72,6 +72,41 @@ describe('windows remote-desktop build manifests', () => {
     expect(missing).toEqual([]);
   });
 
+  it('links winmm.lib in every build target and script that compiles worker_policy.cc', () => {
+    const gnTargetBody = (target: string): string => {
+      const decl = gn.indexOf(`"${target}"`);
+      const openBrace = gn.indexOf('{', decl);
+      expect(openBrace, `${target} body opens in BUILD.gn`).toBeGreaterThan(-1);
+      let depth = 0;
+      for (let i = openBrace; i < gn.length; i += 1) {
+        if (gn[i] === '{') depth += 1;
+        else if (gn[i] === '}') {
+          depth -= 1;
+          if (depth === 0) return gn.slice(openBrace, i + 1);
+        }
+      }
+      throw new Error(`Unclosed GN block for ${target}`);
+    };
+    const gnTargets = ['imcodes_remote_desktop_worker', ...testTargets];
+    for (const target of gnTargets) {
+      if (!gnTargetSources(gn, target).includes('worker_policy.cc')) continue;
+      const block = gnTargetBody(target);
+      const libsIndex = block.indexOf('libs = [');
+      expect(libsIndex, `${target} declares libs`).toBeGreaterThan(-1);
+      const libsEnd = block.indexOf(']', libsIndex);
+      expect(block.slice(libsIndex, libsEnd), `${target} links winmm.lib`).toContain('"winmm.lib"');
+    }
+    const systemLibs = powershellList(sdk, '$SystemLibraries = @(', '\n)');
+    expect(systemLibs).toContain('winmm.lib');
+    const workerPolicyBat = read('run-worker-policy-unittest.bat');
+    expect(workerPolicyBat).toContain('worker_policy.cc');
+    const linkLine = workerPolicyBat
+      .split(/\r?\n/)
+      .find((line) => line.includes('worker_policy.cc') && line.includes('/link '));
+    expect(linkLine, 'run-worker-policy-unittest.bat compiles and links worker_policy.cc').toBeDefined();
+    expect(linkLine!.slice(linkLine!.indexOf('/link '))).toMatch(/\bwinmm\.lib\b/i);
+  });
+
   it('copies every worker source into the pinned checkout overlay', () => {
     const missing = workerSources.filter((source) => !expectedSources.includes(source));
     expect(missing).toEqual([]);

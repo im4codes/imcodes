@@ -3339,8 +3339,10 @@ TEST_F(MfH264EncoderTest, ToleratesCaptureJitterWithoutHalvingFpsAndKeepsHardwar
                 webrtc::VideoEncoder::Settings(
                     webrtc::VideoEncoder::Capabilities(false), 2, 1200)),
             WEBRTC_VIDEO_CODEC_OK);
+  EXPECT_TRUE(enc.HighResolutionTimerActiveForTest());
 
   auto frame_buf = webrtc::I420Buffer::Create(1920, 1080);
+  webrtc::I420Buffer::SetBlack(frame_buf.get());
   // Simulate 30 fps frames arriving 10% early due to capture timer jitter
   // (30,000 us vs 33,333 us nominal): every frame must still be encoded
   // on hardware without dropping every other frame.
@@ -3355,7 +3357,25 @@ TEST_F(MfH264EncoderTest, ToleratesCaptureJitterWithoutHalvingFpsAndKeepsHardwar
   EXPECT_EQ(mft->cpu_inputs(), 4);
   EXPECT_FALSE(enc.hardware_disqualified());
   EXPECT_TRUE(enc.GetRuntimeDiagnostics().hardware);
+
+  // A bitrate/FPS preference change triggers Reconfigure(); the encoder's
+  // high-resolution timer must stay active while initialized_ == true and
+  // clear only on Release().
+  pref.max_fps = 60;
+  SetMfH264QualityPreferenceForSession("jitter-hw-test", pref);
+  webrtc::VideoEncoder::RateControlParameters bump;
+  ASSERT_TRUE(bump.bitrate.SetBitrate(0, 0, 12'000'000));
+  enc.SetRates(bump);
+  webrtc::VideoFrame f_reconf = webrtc::VideoFrame::Builder()
+                                    .set_video_frame_buffer(frame_buf)
+                                    .set_timestamp_us(240'000)
+                                    .set_rtp_timestamp(21'600)
+                                    .build();
+  ASSERT_EQ(enc.Encode(f_reconf, nullptr), WEBRTC_VIDEO_CODEC_OK);
+  EXPECT_TRUE(enc.HighResolutionTimerActiveForTest());
+
   EXPECT_EQ(enc.Release(), WEBRTC_VIDEO_CODEC_OK);
+  EXPECT_FALSE(enc.HighResolutionTimerActiveForTest());
 }
 
 }  // namespace
