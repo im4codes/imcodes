@@ -510,7 +510,7 @@ import {
 import { resolveStandardServerTunnelAccess } from '../routes/share-http-auth.js';
 import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import { getSessionRuntimeType } from '../../../shared/agent-types.js';
-import { updateServerHeartbeat, updateServerStatus, upsertDiscussion, insertDiscussionRound, upsertSubSessionWithResult, createSubSessionsBatch, getSubSessionById, deleteSubSession, isExecutionCloneRow, updateSubSession, updateSessionsQuotaBatch, updateSubSessionsQuotaBatch, upsertOrchestrationRun, updateProviderStatus, clearProviderStatus, updateProviderRemoteSessions, upsertSessionTextTailCacheEvent, scheduleSessionTextTailCacheEvent, flushSessionTextTailCacheForServer, getUserPref, setUserPref, deleteUserPref, getDbSessionsByServer, getUserById, insertDiscussionComment, type CommittedSubSessionTransport, type SessionQuotaPersistItem } from '../db/queries.js';
+import { updateServerHeartbeat, updateServerStatus, upsertDiscussion, insertDiscussionRound, upsertSubSessionWithResult, createSubSessionsBatch, getSubSessionById, deleteSubSession, isExecutionCloneRow, updateSubSession, updateSessionsQuotaBatch, updateSubSessionsQuotaBatch, updateSessionStatesBatch, upsertOrchestrationRun, updateProviderStatus, clearProviderStatus, updateProviderRemoteSessions, upsertSessionTextTailCacheEvent, scheduleSessionTextTailCacheEvent, flushSessionTextTailCacheForServer, getUserPref, setUserPref, deleteUserPref, getDbSessionsByServer, getUserById, insertDiscussionComment, type CommittedSubSessionTransport, type SessionQuotaPersistItem } from '../db/queries.js';
 import {
   SUBSESSION_CREATED_BATCH_MSG,
   SUBSESSION_SYNC_BATCH_MAX_ITEMS,
@@ -563,6 +563,7 @@ import {
 import { addCounter, incrementCounter, snapshotCounters } from '../util/metrics.js';
 import { logAudit } from '../security/audit.js';
 import { pickReadableSessionDisplay } from '../../../shared/session-display.js';
+import { isWorkerSessionName } from '../../../shared/session-scope.js';
 import { isKnownTestSessionLike } from '../../../shared/test-session-guard.js';
 import {
   ASK_QUESTION_PUSH_RECOMMENDED_ANSWER_MAX_BYTES,
@@ -609,6 +610,7 @@ import {
   type GlobalTaskSummaryRow,
 } from '../../../shared/global-task-mode.js';
 import {
+  configureGlobalTaskLiveBrainStateLookup,
   upsertGlobalTaskSummariesBatchChanges,
   upsertGlobalTaskSummaryWithChange,
   type GlobalTaskSummaryUpsertInput,
@@ -4466,6 +4468,17 @@ export class WsBridge {
   private daemonOfflineAnnounced = false;
   /** Periodic GC for inflightCommands + seenCommandAcks. */
   private ackHousekeepingTimer: ReturnType<typeof setInterval> | null = null;
+  /** Last session states persisted/reconciled to DB to deduplicate unchanged state writes. */
+  private persistedMainSessionStates = new Map<string, string>();
+  /** Coalesced pending DB state updates + serialized flush chain per server. */
+  private pendingMainSessionStateUpdates = new Map<string, {
+    name: string;
+    state: string;
+    ts: number;
+    notifyBrain: boolean;
+    hadPriorInMemory: boolean;
+  }>();
+  private mainSessionStateFlushPromise: Promise<void> = Promise.resolve();
 
   private constructor(private serverId: string) {
     this.controlledBrowserReads = new ControlledBrowserReadGate(serverId, () => this.db, (socket) => {
@@ -4571,6 +4584,17 @@ export class WsBridge {
     defaultPortForwardRouter.configure({
       lookupBridge: (serverId) => WsBridge.find(serverId),
     });
+    configureGlobalTaskLiveBrainStateLookup((serverId, sessionName) =>
+      WsBridge.find(serverId)?.getLiveMainSessionStateForGlobalTask(sessionName),
+    );
+  }
+
+  getLiveMainSessionStateForGlobalTask(sessionName: string): string | undefined {
+    if (!this.authenticated || !this.daemonWs || this.daemonWs.readyState !== WebSocket.OPEN) return undefined;
+    if (this.daemonNodeRole === NODE_ROLE.CONTROLLED || this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) return undefined;
+    if (this.incognitoSessions.has(sessionName)) return undefined;
+    if (!this.hasActiveMainSessionSnapshot) return undefined;
+    return this.activeMainSessions.get(sessionName)?.state;
   }
 
   /** Update cached server display name when renamed via HTTP API. */
@@ -11826,10 +11850,12 @@ export class WsBridge {
     if (sessionName !== undefined) {
       this.sessionAgentTypes.delete(sessionName);
       this.sessionAgentTypeInvalidated.add(sessionName);
+      this.persistedMainSessionStates.delete(sessionName);
       return;
     }
     this.sessionAgentTypes.clear();
     this.sessionAgentTypeInvalidated.clear();
+    this.persistedMainSessionStates.clear();
   }
 
   private setCachedSessionAgentType(sessionName: string, agentType: string | null): void {
@@ -12162,6 +12188,80 @@ export class WsBridge {
     };
   }
 
+  private isEligibleMainSessionForStateSync(
+    sessionName: string,
+    projectName?: string,
+    projectDir?: string,
+  ): boolean {
+    if (!sessionName || isSubSessionName(sessionName)) return false;
+    if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) return false;
+    if (this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) return false;
+    if (this.incognitoSessions.has(sessionName)) return false;
+    if (isKnownTestSessionLike({ name: sessionName, projectName, projectDir })) return false;
+    return true;
+  }
+
+  private enqueueMainSessionStateUpdates(
+    items: ReadonlyArray<{
+      name: string;
+      state: string;
+      ts: number;
+      notifyBrain: boolean;
+      hadPriorInMemory: boolean;
+    }>,
+  ): void {
+    const db = this.db;
+    if (!db || items.length === 0) return;
+    for (const item of items) {
+      this.persistedMainSessionStates.set(item.name, item.state);
+      const prevPending = this.pendingMainSessionStateUpdates.get(item.name);
+      this.pendingMainSessionStateUpdates.set(item.name, {
+        ...item,
+        hadPriorInMemory: item.hadPriorInMemory || Boolean(prevPending?.hadPriorInMemory),
+      });
+    }
+    this.mainSessionStateFlushPromise = this.mainSessionStateFlushPromise
+      .then(() => this.flushPendingMainSessionStates(db))
+      .catch((err) => {
+        logger.warn({ err, serverId: this.serverId }, 'Failed to persist/broadcast main session state updates');
+      });
+  }
+
+  private async flushPendingMainSessionStates(db: Database): Promise<void> {
+    if (this.pendingMainSessionStateUpdates.size === 0) return;
+    const batch = [...this.pendingMainSessionStateUpdates.values()];
+    this.pendingMainSessionStateUpdates.clear();
+    let changedNames: string[] | null;
+    try {
+      changedNames = await updateSessionStatesBatch(
+        db,
+        this.serverId,
+        batch.map((item) => ({ name: item.name, state: item.state })),
+      );
+    } catch (err) {
+      for (const item of batch) {
+        if (this.persistedMainSessionStates.get(item.name) === item.state) {
+          this.persistedMainSessionStates.delete(item.name);
+        }
+      }
+      throw err;
+    }
+    const changedSet = changedNames ? new Set(changedNames) : null;
+    for (const item of batch) {
+      if (!item.notifyBrain) continue;
+      const shouldNotify = changedSet
+        ? (changedSet.has(item.name) || item.hadPriorInMemory)
+        : item.hadPriorInMemory;
+      if (!shouldNotify) continue;
+      await globalTaskHub.notifyBrainState(db, {
+        serverId: this.serverId,
+        sessionName: item.name,
+        state: item.state,
+        ts: item.ts,
+      });
+    }
+  }
+
   private updateAuthoritativeSessionState(
     sessionName: string,
     state: string,
@@ -12169,6 +12269,7 @@ export class WsBridge {
   ): void {
     const main = this.activeMainSessions.get(sessionName);
     const prevState = main?.state ?? this.activeSubSessions.get(sessionName)?.state;
+    const prevMainState = main?.state;
     if (main) {
       this.activeMainSessions.set(sessionName, { ...main, state });
       if (!this.incognitoSessions.has(sessionName)) {
@@ -12201,6 +12302,18 @@ export class WsBridge {
       this.maybeScheduleLiveActivityUpdate(
         sub && this.isSuppressedIdlePushSession(sessionName) ? { reason: 'internal' } : undefined,
       );
+    }
+    if (this.isEligibleMainSessionForStateSync(sessionName, main?.project, main?.projectDir)) {
+      const prevPersisted = this.persistedMainSessionStates.get(sessionName);
+      if (prevMainState !== state || prevPersisted !== state) {
+        this.enqueueMainSessionStateUpdates([{
+          name: sessionName,
+          state,
+          ts: Date.now(),
+          notifyBrain: !isWorkerSessionName(sessionName),
+          hadPriorInMemory: prevMainState !== undefined && prevMainState !== state,
+        }]);
+      }
     }
   }
 
@@ -14310,6 +14423,10 @@ export class WsBridge {
   }
 
   private replaceActiveMainSessions(rawSessions: unknown): void {
+    const prevStates = new Map<string, string>();
+    for (const [name, s] of this.activeMainSessions) {
+      prevStates.set(name, s.state);
+    }
     const prevDigest = [...this.activeMainSessions.values()]
       .filter((s) => !this.incognitoSessions.has(s.name))
       .map((s) => `${s.name}:${s.state}`)
@@ -14320,6 +14437,7 @@ export class WsBridge {
     this.mainCanonicalProjectKeys.clear();
     this.hasActiveMainSessionSnapshot = true;
     if (!Array.isArray(rawSessions)) {
+      this.persistedMainSessionStates.clear();
       this.invalidateSessionOwnershipCache();
       this.syncCoveredProjectDirsAcrossShareSockets();
       this.liveActivityStartedAtBySession.clear();
@@ -14330,6 +14448,13 @@ export class WsBridge {
       return;
     }
     const nowMs = Date.now();
+    const stateSyncUpdates: Array<{
+      name: string;
+      state: string;
+      ts: number;
+      notifyBrain: boolean;
+      hadPriorInMemory: boolean;
+    }> = [];
     for (const item of rawSessions) {
       if (!item || typeof item !== 'object') continue;
       const row = item as Record<string, unknown>;
@@ -14349,6 +14474,7 @@ export class WsBridge {
       const project = typeof row.project === 'string' ? row.project : '';
       const projectDir = typeof row.projectDir === 'string' && row.projectDir.trim() ? row.projectDir.trim() : undefined;
       const agentType = typeof row.agentType === 'string' ? row.agentType : '';
+      const role = typeof row.role === 'string' ? row.role : '';
       const runtimeType = typeof row.runtimeType === 'string' ? row.runtimeType : undefined;
       const label = typeof row.label === 'string' && row.label.trim() ? row.label.trim() : undefined;
       if (!name) continue;
@@ -14365,6 +14491,27 @@ export class WsBridge {
       } else {
         this.clearLiveActivitySessionTracking(name);
       }
+      if (this.isEligibleMainSessionForStateSync(name, project, projectDir)) {
+        const prevMemState = prevStates.get(name);
+        const prevPersistedState = this.persistedMainSessionStates.get(name);
+        if (prevMemState !== state || prevPersistedState !== state) {
+          stateSyncUpdates.push({
+            name,
+            state,
+            ts: nowMs,
+            notifyBrain: !isWorkerSessionName(name) && (!role || role === 'brain'),
+            hadPriorInMemory: prevMemState !== undefined && prevMemState !== state,
+          });
+        }
+      }
+    }
+    for (const cachedName of [...this.persistedMainSessionStates.keys()]) {
+      if (!this.activeMainSessions.has(cachedName)) {
+        this.persistedMainSessionStates.delete(cachedName);
+      }
+    }
+    if (stateSyncUpdates.length > 0) {
+      this.enqueueMainSessionStateUpdates(stateSyncUpdates);
     }
     for (const sessionName of [...this.liveActivityStartedAtBySession.keys()]) {
       if (!this.activeMainSessions.has(sessionName) || this.incognitoSessions.has(sessionName)) {

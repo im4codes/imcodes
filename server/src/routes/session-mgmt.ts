@@ -224,7 +224,13 @@ sessionMgmtRoutes.get('/:id/sessions', async (c) => {
   if (!access.ok) return c.json({ error: 'forbidden', reason: access.reason }, 403);
 
   const all = await getDbSessionsByServer(c.env.DB, serverId);
-  const sessions = all.filter((s) => !s.name.startsWith('deck_sub_'));
+  const bridge = WsBridge.find?.(serverId);
+  const sessions = all
+    .filter((s) => !s.name.startsWith('deck_sub_'))
+    .map((s) => {
+      const liveState = bridge?.getLiveMainSessionStateForGlobalTask?.(s.name);
+      return liveState && liveState !== s.state ? { ...s, state: liveState } : s;
+    });
   return c.json({ sessions });
 });
 

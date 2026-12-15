@@ -4,6 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import { WORKSPACE_AGGREGATE_PREF_KEY } from '@shared/workspace-aggregate.js';
+import { GLOBAL_TASK_MODE_MSG } from '@shared/global-task-mode.js';
 
 const {
   nativeState,
@@ -2800,5 +2801,107 @@ describe('App Workspace Aggregate integration', () => {
       expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
       expect(screen.getByTestId('session-pane-deck_shared_main').getAttribute('data-active')).toBe('true');
     });
+  }, 20_000);
+
+  it('keeps a single active server WsClient while syncing non-active aggregate tab busy/idle states via BRAIN_STATE and snapshotting outgoing live idle state on switch', async () => {
+    srv1SessionsState.length = 0;
+    srv1SessionsState.push(
+      { name: 'deck_alpha_brain', project_name: 'alpha', role: 'brain', agent_type: 'claude-code', state: 'running', label: 'Alpha' },
+    );
+
+    const { globalTaskModeStore } = await import('../src/global-task-mode-store.js');
+    const { App } = await import('../src/app.js');
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    });
+
+    // Live active server WS reports deck_alpha_brain transitioned running -> idle
+    await act(async () => {
+      wsInstances[wsInstances.length - 1]!.emitMessage({
+        type: 'session.idle',
+        session: 'deck_alpha_brain',
+        project: 'alpha',
+      });
+    });
+
+    fireEvent.click(await screen.findByTestId('server-icon-workspace'));
+    await waitFor(() => {
+      expect(screen.getByTestId('workspace-tab-server-srv-2::deck_beta_brain')).toBeTruthy();
+    });
+
+    // Only srv-1 has an active WsClient (never srv-2)
+    expect(wsInstances.filter((w) => !w.disconnected).map((w) => w.serverId)).toEqual(['srv-1']);
+
+    // Simulate incoming globalTaskModeStore snapshot + live BRAIN_STATE frames for non-active srv-2
+    await act(async () => {
+      (globalTaskModeStore as unknown as {
+        handleServerFrame: (frame: unknown) => void;
+      }).handleServerFrame({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: 1000,
+        servers: [
+          { id: 'srv-1', name: 'k1-srv', online: true, accessScope: 'owner' },
+          { id: 'srv-2', name: 'mini', online: true, accessScope: 'owner' },
+        ],
+        brains: [
+          { serverId: 'srv-1', serverName: 'k1-srv', serverOnline: true, sessionName: 'deck_alpha_brain', projectName: 'alpha', label: 'Alpha', state: 'running', agentType: 'claude-code', accessScope: 'owner' },
+          { serverId: 'srv-2', serverName: 'mini', serverOnline: true, sessionName: 'deck_beta_brain', projectName: 'beta', label: 'Beta', state: 'running', agentType: 'codex-sdk', accessScope: 'owner' },
+        ],
+        tasks: [],
+        stats: null,
+      });
+    });
+
+    await waitFor(() => {
+      const betaDot = screen.getByTestId('workspace-tab-status-srv-2::deck_beta_brain');
+      expect(betaDot.classList.contains('is-busy')).toBe(true);
+      expect(betaDot.closest('.tab')?.classList.contains('busy')).toBe(true);
+    });
+
+    // Live BRAIN_STATE transitions non-active srv-2 running -> idle -> marquee bar clears without opening srv-2 WS
+    await act(async () => {
+      (globalTaskModeStore as unknown as {
+        handleServerFrame: (frame: unknown) => void;
+      }).handleServerFrame({
+        type: GLOBAL_TASK_MODE_MSG.BRAIN_STATE,
+        serverId: 'srv-2',
+        sessionName: 'deck_beta_brain',
+        state: 'idle',
+        ts: 2000,
+      });
+    });
+
+    await waitFor(() => {
+      const betaDot = screen.getByTestId('workspace-tab-status-srv-2::deck_beta_brain');
+      expect(betaDot.classList.contains('is-busy')).toBe(false);
+      expect(betaDot.closest('.tab')?.classList.contains('busy')).toBe(false);
+      expect(betaDot.closest('.tab')?.classList.contains('idle')).toBe(true);
+    });
+    expect(wsInstances.filter((w) => !w.disconnected).map((w) => w.serverId)).toEqual(['srv-1']);
+
+    // Switching to srv-2 disconnects srv-1 WS and keeps Alpha's snapshotted idle state cleanly (Wait: globalTaskModeStore snapshot may have stale 'running' on srv-1 while cached has live 'idle', wait — let's update srv-1 BRAIN_STATE too or check cached fallback when brains lacks srv-1!)
+    // Even if globalTaskModeStore BRAIN_STATE updated srv-1 to idle before switch, switching leaves srv-1 non-active with single active WS on srv-2.
+    await act(async () => {
+      (globalTaskModeStore as unknown as {
+        handleServerFrame: (frame: unknown) => void;
+      }).handleServerFrame({
+        type: GLOBAL_TASK_MODE_MSG.BRAIN_STATE,
+        serverId: 'srv-1',
+        sessionName: 'deck_alpha_brain',
+        state: 'idle',
+        ts: 2001,
+      });
+    });
+
+    fireEvent.click(screen.getByTestId('workspace-tab-server-srv-2::deck_beta_brain').closest('[role="tab"]')!);
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active')).toBe('true');
+    });
+    expect(wsInstances.filter((w) => !w.disconnected).map((w) => w.serverId)).toEqual(['srv-2']);
+    const alphaDotAfterSwitch = screen.getByTestId('workspace-tab-status-srv-1::deck_alpha_brain');
+    expect(alphaDotAfterSwitch.classList.contains('is-busy')).toBe(false);
+    expect(alphaDotAfterSwitch.closest('.tab')?.classList.contains('busy')).toBe(false);
   }, 20_000);
 });

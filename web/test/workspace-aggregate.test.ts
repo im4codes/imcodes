@@ -660,4 +660,86 @@ describe('workspace-aggregate pure helpers', () => {
     expect(emojiTruncated).toBe('🚀alp..01');
     expect(Array.from(emojiTruncated.replace('..', '')).length).toBeGreaterThanOrEqual(6);
   });
+
+  it('prefers live brain state over active-server placeholder unknown while loading and syncs non-active idle states over stale cached running', () => {
+    const items = [
+      { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'k1-srv', label: 'Alpha', project: 'alpha', agentType: 'claude-code', addedAt: 1 },
+      { serverId: 'srv-2', sessionName: 'deck_beta_brain', serverName: 'mini', label: 'Beta', project: 'beta', agentType: 'codex-sdk', addedAt: 2 },
+    ];
+    const servers = [
+      makeServer({ id: 'srv-1', name: 'k1-srv', online: true }),
+      makeServer({ id: 'srv-2', name: 'mini', online: true }),
+    ];
+    const cachedSessions = new Map<string, readonly SessionInfo[]>([
+      ['srv-2', [{
+        name: 'deck_beta_brain',
+        project: 'beta',
+        role: 'brain' as const,
+        agentType: 'codex-sdk',
+        state: 'running' as const,
+        label: 'Beta',
+      }]],
+    ]);
+    const placeholderAlpha: SessionInfo = {
+      name: 'deck_alpha_brain',
+      project: 'alpha',
+      role: 'brain',
+      agentType: 'claude-code',
+      state: 'unknown',
+      label: 'Alpha',
+    };
+    const brains: GlobalTaskBrainSummary[] = [
+      {
+        serverId: 'srv-1',
+        serverName: 'k1-srv',
+        serverOnline: true,
+        sessionName: 'deck_alpha_brain',
+        projectName: 'alpha',
+        label: 'Alpha',
+        state: 'idle',
+        agentType: 'claude-code',
+      },
+      {
+        serverId: 'srv-2',
+        serverName: 'mini',
+        serverOnline: true,
+        sessionName: 'deck_beta_brain',
+        projectName: 'beta',
+        label: 'Beta',
+        state: 'idle',
+        agentType: 'codex-sdk',
+      },
+    ];
+
+    // While active server sessions have not loaded yet, active placeholder 'unknown' uses brain state ('idle'),
+    // and non-active tab uses authoritative brain state ('idle') over stale cached 'running'.
+    const loadingTabs = resolveWorkspaceAggregateTabs({
+      items,
+      servers,
+      brains,
+      activeServerId: 'srv-1',
+      activeServerSessions: [placeholderAlpha],
+      activeServerSessionsLoaded: false,
+      cachedServerSessions: cachedSessions,
+    });
+    expect(loadingTabs.map((t) => [t.sessionName, t.state])).toEqual([
+      ['deck_alpha_brain', 'idle'],
+      ['deck_beta_brain', 'idle'],
+    ]);
+
+    // Once active server sessions load, live state takes precedence on the active tab
+    const loadedTabs = resolveWorkspaceAggregateTabs({
+      items,
+      servers,
+      brains,
+      activeServerId: 'srv-1',
+      activeServerSessions: [{ ...placeholderAlpha, state: 'running' }],
+      activeServerSessionsLoaded: true,
+      cachedServerSessions: cachedSessions,
+    });
+    expect(loadedTabs.map((t) => [t.sessionName, t.state])).toEqual([
+      ['deck_alpha_brain', 'running'],
+      ['deck_beta_brain', 'idle'],
+    ]);
+  });
 });

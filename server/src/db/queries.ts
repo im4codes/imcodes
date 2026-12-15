@@ -1202,6 +1202,86 @@ export async function updateProjectName(db: Database, serverId: string, sessionN
   );
 }
 
+export interface SessionStateUpdateInput {
+  name: string;
+  state: string;
+}
+
+/**
+ * Persist changed `sessions.state` rows in one batch using `IS DISTINCT FROM`
+ * so unchanged states cause zero writes. Returns the list of session names
+ * whose DB state actually changed (or `null` if the DB driver lacks `query`).
+ */
+export async function updateSessionStatesBatch(
+  db: Database,
+  serverId: string,
+  entries: readonly SessionStateUpdateInput[],
+  now = Date.now(),
+): Promise<string[] | null> {
+  const deduped = new Map<string, string>();
+  for (const entry of entries) {
+    const name = typeof entry?.name === 'string' ? entry.name.trim() : '';
+    const state = typeof entry?.state === 'string' ? entry.state.trim() : '';
+    if (!name || !state) continue;
+    deduped.set(name, state);
+  }
+  if (deduped.size === 0) return [];
+
+  const uniqueEntries = [...deduped.entries()];
+  if (uniqueEntries.length === 1) {
+    const [name, state] = uniqueEntries[0]!;
+    const singleSql = `UPDATE sessions
+       SET state = $1,
+           updated_at = GREATEST(COALESCE(updated_at, 0) + 1, $2)
+     WHERE server_id = $3
+       AND name = $4
+       AND state IS DISTINCT FROM $1`;
+    if (typeof db.query === 'function') {
+      const rows = await db.query<{ name?: unknown }>(`${singleSql} RETURNING name`, [state, now, serverId, name]);
+      return rows
+        .map((row) => (typeof row?.name === 'string' ? row.name : ''))
+        .filter(Boolean);
+    }
+    await db.execute(singleSql, [state, now, serverId, name]);
+    return null;
+  }
+
+  const tuples: string[] = [];
+  const params: unknown[] = [serverId, now];
+  for (let i = 0; i < uniqueEntries.length; i += 1) {
+    const [name, state] = uniqueEntries[i]!;
+    const base = 2 + i * 2;
+    tuples.push(`($${base + 1}::text, $${base + 2}::text)`);
+    params.push(name, state);
+  }
+  const batchSql = `UPDATE sessions AS t
+     SET state = v.state,
+         updated_at = GREATEST(COALESCE(t.updated_at, 0) + 1, $2::bigint)
+    FROM (VALUES ${tuples.join(', ')}) AS v(name, state)
+   WHERE t.server_id = $1
+     AND t.name = v.name
+     AND t.state IS DISTINCT FROM v.state`;
+  if (typeof db.query === 'function') {
+    const rows = await db.query<{ name?: unknown }>(`${batchSql} RETURNING t.name AS name`, params);
+    return rows
+      .map((row) => (typeof row?.name === 'string' ? row.name : ''))
+      .filter(Boolean);
+  }
+  await db.execute(batchSql, params);
+  return null;
+}
+
+export async function updateSessionState(
+  db: Database,
+  serverId: string,
+  name: string,
+  state: string,
+  now = Date.now(),
+): Promise<boolean> {
+  const changed = await updateSessionStatesBatch(db, serverId, [{ name, state }], now);
+  return changed !== null && changed.length > 0;
+}
+
 export async function updateSession(
   db: Database,
   serverId: string,

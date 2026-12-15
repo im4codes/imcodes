@@ -504,13 +504,15 @@ export function resolveWorkspaceAggregateTabs(params: {
       : (effectiveBrain?.agentType || effectiveCachedLive?.agentType || item.agentType || 'worker');
     const state: SessionInfo['state'] = serverMissing || sessionMissing || !serverOnline
       ? 'stopped'
-      : isOnActiveServer && liveSession
+      : isOnActiveServer && liveSession && (activeServerSessionsLoaded || liveSession.state !== 'unknown')
         ? liveSession.state
         : effectiveBrain
           ? normalizeBrainState(effectiveBrain.state, serverOnline)
-          : effectiveCachedLive
-            ? effectiveCachedLive.state
-            : 'unknown';
+          : isOnActiveServer && liveSession
+            ? liveSession.state
+            : effectiveCachedLive
+              ? effectiveCachedLive.state
+              : 'unknown';
 
     const displayLabel = deriveAggregateDisplayLabel({
       label: rawLabel,

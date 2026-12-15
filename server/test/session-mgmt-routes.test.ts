@@ -37,6 +37,7 @@ const resolveSessionIdentityProjectKeyMock = vi.fn<(sessionName: string) => stri
 const isDaemonConnectedMock = vi.fn(() => true);
 const resolveSessionAgentTypeMock = vi.fn<(name: string) => Promise<string | null>>(async () => null);
 const invalidateSessionAgentTypeCacheMock = vi.fn();
+const getLiveMainSessionStateForGlobalTaskMock = vi.fn<(name: string) => string | undefined>(() => undefined);
 let sendSessionRestartCommandMock: ((frame: Record<string, unknown>) => Promise<{ ok: boolean; error?: string }>) | undefined;
 const sendSessionIdentityLocalRequestMock = vi.fn(async (
   _requestId: string,
@@ -80,19 +81,28 @@ vi.mock('../src/security/crypto.js', async (importOriginal) => ({
   randomHex: vi.fn(() => 'sid-test'),
 }));
 
+const bridgeMock = {
+  sendToDaemon: sendToDaemonMock,
+  countSharePendingCommandsForUser: countSharePendingCommandsForUserMock,
+  getActiveDispatchIdForSession: getActiveDispatchIdForSessionMock,
+  resolveSessionIdentityProjectKey: resolveSessionIdentityProjectKeyMock,
+  isDaemonConnected: isDaemonConnectedMock,
+  hasDaemonCapability: () => true,
+  daemonConnectionGeneration: () => 1,
+  sendSessionIdentityLocalRequest: sendSessionIdentityLocalRequestMock,
+  resolveSessionAgentType: resolveSessionAgentTypeMock,
+  invalidateSessionAgentTypeCache: invalidateSessionAgentTypeCacheMock,
+  getLiveMainSessionStateForGlobalTask: getLiveMainSessionStateForGlobalTaskMock,
+};
+
 vi.mock('../src/ws/bridge.js', () => ({
   WsBridge: {
+    find: () => ({
+      ...bridgeMock,
+      ...(sendSessionRestartCommandMock ? { sendSessionRestartCommand: sendSessionRestartCommandMock } : {}),
+    }),
     get: () => ({
-      sendToDaemon: sendToDaemonMock,
-      countSharePendingCommandsForUser: countSharePendingCommandsForUserMock,
-      getActiveDispatchIdForSession: getActiveDispatchIdForSessionMock,
-      resolveSessionIdentityProjectKey: resolveSessionIdentityProjectKeyMock,
-      isDaemonConnected: isDaemonConnectedMock,
-      hasDaemonCapability: () => true,
-      daemonConnectionGeneration: () => 1,
-      sendSessionIdentityLocalRequest: sendSessionIdentityLocalRequestMock,
-      resolveSessionAgentType: resolveSessionAgentTypeMock,
-      invalidateSessionAgentTypeCache: invalidateSessionAgentTypeCacheMock,
+      ...bridgeMock,
       ...(sendSessionRestartCommandMock ? { sendSessionRestartCommand: sendSessionRestartCommandMock } : {}),
     }),
   },
@@ -3267,5 +3277,37 @@ describe('session-mgmt persistence routes', () => {
     expect(devOffBody.transportConfig.supervision.mode).toBe('off');
     expect(devOffBody.transportConfig.supervision.pairEngine).toBe('pairs');
     expect(devOffBody.transportConfig.supervision.nonDeveloperAutoCollaboration).toBeUndefined();
+  });
+
+  it('GET /sessions overlays live same-pod WsBridge main-session state onto stale PG rows and excludes deck_sub_* rows', async () => {
+    mockGetDbSessionsByServer.mockResolvedValueOnce([
+      {
+        name: 'deck_proj_brain',
+        project_name: 'proj',
+        role: 'brain',
+        agent_type: 'claude-code',
+        project_dir: '/tmp/proj',
+        state: 'running',
+        label: 'Proj',
+      },
+      {
+        name: 'deck_sub_worker1',
+        project_name: 'proj',
+        role: 'w1',
+        agent_type: 'codex-sdk',
+        project_dir: '/tmp/proj',
+        state: 'running',
+        label: 'Worker 1',
+      },
+    ]);
+    getLiveMainSessionStateForGlobalTaskMock.mockImplementation((name) => (
+      name === 'deck_proj_brain' ? 'idle' : undefined
+    ));
+    const app = await buildApp();
+    const res = await app.request('/api/server/srv-1/sessions');
+    expect(res.status).toBe(200);
+    const body = await res.json() as { sessions: Array<{ name: string; state: string }> };
+    expect(body.sessions).toHaveLength(1);
+    expect(body.sessions[0]).toMatchObject({ name: 'deck_proj_brain', state: 'idle' });
   });
 });

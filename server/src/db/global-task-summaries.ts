@@ -1194,6 +1194,19 @@ export async function projectTasksSchedulingForAccess(
   });
 }
 
+export type GlobalTaskLiveBrainStateLookup = (serverId: string, sessionName: string) => string | undefined;
+
+function getGlobalTaskLiveBrainStateLookup(): GlobalTaskLiveBrainStateLookup | null {
+  // Use Symbol.for inline inside hoisted functions to avoid ESM circular-import TDZ
+  // when WsBridge static initialization registers the lookup before this module body finishes evaluating.
+  const fn = (globalThis as Record<PropertyKey, unknown>)[Symbol.for('imcodes.globalTaskLiveBrainStateLookup')];
+  return typeof fn === 'function' ? (fn as GlobalTaskLiveBrainStateLookup) : null;
+}
+
+export function configureGlobalTaskLiveBrainStateLookup(lookup: GlobalTaskLiveBrainStateLookup | null): void {
+  (globalThis as Record<PropertyKey, unknown>)[Symbol.for('imcodes.globalTaskLiveBrainStateLookup')] = lookup;
+}
+
 export async function getGlobalTaskSummaryForServerTask(
   db: Database,
   serverId: string,
@@ -1295,6 +1308,10 @@ export async function listGlobalTaskSnapshotWithAccessForUser(
     if (projectFallback) liveSessionProjectByKey.set(key, projectFallback);
     const label = pickReadableSessionDisplay([explicitLabel, projectFallback], sess.name)
       ?? fallbackReadableSessionDisplay(sess.name, { defaultLabel: 'Brain', workerLabel: 'Worker' });
+    const liveBrainStateLookup = getGlobalTaskLiveBrainStateLookup();
+    const liveState = meta.online && liveBrainStateLookup
+      ? liveBrainStateLookup(sess.server_id, sess.name)
+      : undefined;
     brains.push({
       serverId: sess.server_id,
       serverName: meta.name,
@@ -1302,7 +1319,7 @@ export async function listGlobalTaskSnapshotWithAccessForUser(
       sessionName: sess.name,
       projectName: sess.project_name || '',
       label,
-      state: sess.state || 'unknown',
+      state: liveState || sess.state || 'unknown',
       agentType: sess.agent_type || '',
       ...buildMetaAccessFields(access, sess.name),
     });

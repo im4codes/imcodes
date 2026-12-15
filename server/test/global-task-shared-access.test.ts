@@ -2549,4 +2549,162 @@ describe('global-task-mode shared participant/viewer & enterprise plugin seam', 
       warnSpy.mockRestore();
     }
   });
+
+  it('delivers BRAIN_STATE to owner, server_share, and granted session_share while blocking org_oversight, ungranted sibling sessions, and revoked shares', async () => {
+    const now = Date.now();
+    memDb.servers.set('srv-full', {
+      id: 'srv-full',
+      user_id: 'owner-1',
+      team_id: null,
+      name: 'Alpha Box',
+      token_hash: 'h',
+      last_heartbeat_at: now,
+      status: 'online',
+      daemon_version: '1.0.0',
+      bound_with_key_id: null,
+      created_at: 1,
+      node_role: 'full',
+      revoked_at: null,
+    });
+    memDb.sessions.push(
+      {
+        id: 'sess-a',
+        server_id: 'srv-full',
+        name: 'deck_projA_brain',
+        project_name: 'projA',
+        role: 'brain',
+        agent_type: 'claude-code',
+        agent_version: null,
+        project_dir: '/a',
+        state: 'running',
+        label: 'Proj A',
+        runtime_type: 'transport',
+        provider_id: null,
+        provider_session_id: null,
+        description: null,
+        created_at: 1,
+      },
+      {
+        id: 'sess-b',
+        server_id: 'srv-full',
+        name: 'deck_projB_brain',
+        project_name: 'projB',
+        role: 'brain',
+        agent_type: 'claude-code',
+        agent_version: null,
+        project_dir: '/b',
+        state: 'running',
+        label: 'Proj B',
+        runtime_type: 'transport',
+        provider_id: null,
+        provider_session_id: null,
+        description: null,
+        created_at: 2,
+      },
+    );
+    memDb.serverShares.push({
+      id: 'shr-srv-part',
+      server_id: 'srv-full',
+      target_user_id: 'member-server-part',
+      role: 'participant',
+      created_by: 'owner-1',
+      created_at: now - 1000,
+      expires_at: null,
+      revoked_at: null,
+    });
+    memDb.sessionShares.push(
+      {
+        id: 'shr-sess-a',
+        server_id: 'srv-full',
+        session_name: 'deck_projA_brain',
+        target_user_id: 'member-proj-part',
+        role: 'participant',
+        created_by: 'owner-1',
+        created_at: now - 1000,
+        expires_at: null,
+        revoked_at: null,
+      },
+      {
+        id: 'shr-sess-revoked',
+        server_id: 'srv-full',
+        session_name: 'deck_projA_brain',
+        target_user_id: 'member-proj-view',
+        role: 'viewer',
+        created_by: 'owner-1',
+        created_at: now - 1000,
+        expires_at: null,
+        revoked_at: now - 10,
+      },
+    );
+    // admin-1 gets org_oversight via enterprise plugin seam (NO direct server_share/session_share)
+    __setLoadedEnterpriseServerPluginForTests({
+      resolveGlobalTaskExtraAccess: vi.fn(async (input) => {
+        if (input.userId !== 'admin-1') return [];
+        return [{
+          serverId: 'srv-full',
+          accessScope: 'org_oversight' as const,
+          shareRole: 'viewer' as const,
+        }];
+      }),
+    } as unknown as EnterpriseServerPlugin);
+
+    const hub = new GlobalTaskHub();
+    const sentFrames = new Map<string, GlobalTaskServerFrame[]>();
+    const makeClient = (userId: string) => {
+      sentFrames.set(userId, []);
+      return {
+        readyState: WebSocket.OPEN,
+        send: vi.fn((raw: string) => {
+          sentFrames.get(userId)!.push(JSON.parse(raw) as GlobalTaskServerFrame);
+        }),
+        close: vi.fn(),
+        on: vi.fn(),
+      } as unknown as WebSocket;
+    };
+
+    try {
+      await hub.handleConnection(makeClient('owner-1'), 'owner-1', db);
+      await hub.handleConnection(makeClient('member-server-part'), 'member-server-part', db);
+      await hub.handleConnection(makeClient('member-proj-part'), 'member-proj-part', db);
+      await hub.handleConnection(makeClient('member-proj-view'), 'member-proj-view', db);
+      await hub.handleConnection(makeClient('admin-1'), 'admin-1', db);
+      await hub.handleConnection(makeClient('outsider-1'), 'outsider-1', db);
+
+      for (const frames of sentFrames.values()) frames.length = 0;
+
+      // 1) Shared session deck_projA_brain updates -> owner, server_share, and session_share receive it; org_oversight, revoked, outsider do NOT
+      await hub.notifyBrainState(db, {
+        serverId: 'srv-full',
+        sessionName: 'deck_projA_brain',
+        state: 'idle',
+        ts: now,
+      });
+
+      expect(sentFrames.get('owner-1')).toHaveLength(1);
+      expect(sentFrames.get('member-server-part')).toHaveLength(1);
+      expect(sentFrames.get('member-proj-part')).toHaveLength(1);
+      expect(sentFrames.get('member-proj-view')).toHaveLength(0);
+      expect(sentFrames.get('admin-1')).toHaveLength(0);
+      expect(sentFrames.get('outsider-1')).toHaveLength(0);
+
+      for (const frames of sentFrames.values()) frames.length = 0;
+
+      // 2) Unshared sibling session deck_projB_brain updates -> owner and server_share receive it; session_share (granted only projA), org_oversight, outsider do NOT
+      await hub.notifyBrainState(db, {
+        serverId: 'srv-full',
+        sessionName: 'deck_projB_brain',
+        state: 'idle',
+        ts: now + 1,
+      });
+
+      expect(sentFrames.get('owner-1')).toHaveLength(1);
+      expect(sentFrames.get('member-server-part')).toHaveLength(1);
+      expect(sentFrames.get('member-proj-part')).toHaveLength(0);
+      expect(sentFrames.get('admin-1')).toHaveLength(0);
+      expect(sentFrames.get('outsider-1')).toHaveLength(0);
+    } finally {
+      __setLoadedEnterpriseServerPluginForTests(null);
+      await hub.stop();
+    }
+  });
 });

@@ -764,6 +764,7 @@ export class GlobalTaskModeStore {
   private nextCloudDocEditorGeneration = 0;
   private seenBrainEventIds = new Set<string>();
   private seenNotificationEventIds = new Set<string>();
+  private brainStateUpdatedAt = new Map<string, number>();
   private activeConsumerCount = 0;
   private brainTextOrder: string[] = [];
   private authScopeKey: string | null = null;
@@ -1619,6 +1620,7 @@ export class GlobalTaskModeStore {
     this.pinnedBrainsPayload = null;
     this.seenBrainEventIds.clear();
     this.seenNotificationEventIds.clear();
+    this.brainStateUpdatedAt.clear();
     this.cloudDocSubscriptions.clear();
     this.pendingCloudDocMeta.clear();
     this.activeCloudDocServerEntry.clear();
@@ -2052,6 +2054,36 @@ export class GlobalTaskModeStore {
       return;
     }
 
+    if (frame.type === GLOBAL_TASK_MODE_MSG.BRAIN_STATE) {
+      const serverId = typeof frame.serverId === 'string' ? frame.serverId.trim() : '';
+      const sessionName = typeof frame.sessionName === 'string' ? frame.sessionName.trim() : '';
+      const nextState = typeof frame.state === 'string' ? frame.state.trim() : '';
+      const ts = typeof frame.ts === 'number' && Number.isFinite(frame.ts) ? frame.ts : 0;
+      if (!serverId || !sessionName || !nextState) return;
+      if (this.state.mutedServerIds.includes(serverId)) return;
+      const key = brainKey(serverId, sessionName);
+      if (this.state.mutedProjectKeys.includes(key)) return;
+      if (!this.isSessionAuthorizedForFrame(serverId, sessionName)) return;
+      const srv = this.state.servers.find((s) => s.id === serverId);
+      if (srv?.accessScope === 'org_oversight' && !srv.sessionRoles?.[sessionName]) return;
+      const prevTs = this.brainStateUpdatedAt.get(key);
+      if (prevTs !== undefined && ts < prevTs) return;
+      this.brainStateUpdatedAt.set(key, ts);
+
+      let changed = false;
+      const nextBrains = this.state.brains.map((b) => {
+        if (b.serverId !== serverId || b.sessionName !== sessionName) return b;
+        if (b.accessScope === 'org_oversight') return b;
+        if (b.state === nextState) return b;
+        changed = true;
+        return { ...b, state: nextState };
+      });
+      if (changed) {
+        this.setState({ brains: nextBrains });
+      }
+      return;
+    }
+
     if (frame.type === GLOBAL_TASK_MODE_MSG.SERVER_STATE) {
       const { serverId, online } = frame;
       this.setState({
@@ -2168,6 +2200,7 @@ export class GlobalTaskModeStore {
 
   private applySnapshot(snapshot: GlobalTaskSnapshotResponse): void {
     const now = Date.now();
+    this.brainStateUpdatedAt.clear();
     const mutedSet = new Set(this.state.mutedServerIds);
     const mutedProjectSet = new Set(this.state.mutedProjectKeys);
     const servers = snapshot.servers ?? [];

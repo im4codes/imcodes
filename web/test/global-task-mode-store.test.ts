@@ -2086,4 +2086,107 @@ describe('task mode open-state persistence', () => {
     clearApiKey();
     vi.unstubAllGlobals();
   });
+
+  it('applies global_tasks.brain_state immutably with ts ordering, mute guards, session_share ACL, and org_oversight exclusion', async () => {
+    const snapPayload = {
+      ts: 1000,
+      servers: [
+        { id: 'srv-owned', name: 'Owned', online: true, accessScope: 'owner' as const },
+        { id: 'srv-part', name: 'Partial', online: true, accessScope: 'session_share' as const, sessionRoles: { deck_allowed_brain: 'participant' as const } },
+        { id: 'srv-org', name: 'Org', online: true, accessScope: 'org_oversight' as const },
+      ],
+      brains: [
+        makeBrain({ serverId: 'srv-owned', sessionName: 'deck_owned_brain', state: 'running', accessScope: 'owner' }),
+        makeBrain({ serverId: 'srv-part', sessionName: 'deck_allowed_brain', state: 'running', accessScope: 'session_share', shareRole: 'participant' }),
+        makeBrain({ serverId: 'srv-org', sessionName: 'deck_org_brain', state: 'running', accessScope: 'org_oversight', shareRole: 'viewer' }),
+      ],
+      tasks: [],
+      stats: null,
+    };
+    vi.stubGlobal('WebSocket', MockWebSocket as unknown as typeof WebSocket);
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith(GLOBAL_TASK_TICKET_PATH)) {
+        return new Response(JSON.stringify({ ticket: 'tok-ticket-bs' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify(snapPayload), { status: 200, headers: { 'content-type': 'application/json' } });
+    }));
+    configureApi('https://hub.example');
+    configureApiKey('tok-brain-state');
+
+    const store = new GlobalTaskModeStore();
+    const release = store.acquire();
+    await new Promise((r) => setTimeout(r, 20));
+    const ws = MockWebSocket.instances[MockWebSocket.instances.length - 1]!;
+    ws.simulateOpen();
+    ws.simulateMessage({ type: GLOBAL_TASK_MODE_MSG.SNAPSHOT, ...snapPayload });
+    await vi.waitFor(() => expect(store.getState().brains).toHaveLength(3));
+
+    const prevBrainsRef = store.getState().brains;
+
+    // 1. Valid BRAIN_STATE updates owned and granted session_share brains immutably
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.BRAIN_STATE,
+      serverId: 'srv-owned',
+      sessionName: 'deck_owned_brain',
+      state: 'idle',
+      ts: 200,
+    });
+    expect(store.getState().brains).not.toBe(prevBrainsRef);
+    expect(store.getState().brains.find((b) => b.sessionName === 'deck_owned_brain')?.state).toBe('idle');
+
+    // 2. Stale out-of-order BRAIN_STATE with older ts is ignored
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.BRAIN_STATE,
+      serverId: 'srv-owned',
+      sessionName: 'deck_owned_brain',
+      state: 'running',
+      ts: 150,
+    });
+    expect(store.getState().brains.find((b) => b.sessionName === 'deck_owned_brain')?.state).toBe('idle');
+
+    // 3. Newer ts transitions idle -> running cleanly
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.BRAIN_STATE,
+      serverId: 'srv-owned',
+      sessionName: 'deck_owned_brain',
+      state: 'running',
+      ts: 250,
+    });
+    expect(store.getState().brains.find((b) => b.sessionName === 'deck_owned_brain')?.state).toBe('running');
+
+    // 4. Granted session_share updates while org_oversight stays ignored
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.BRAIN_STATE,
+      serverId: 'srv-part',
+      sessionName: 'deck_allowed_brain',
+      state: 'idle',
+      ts: 200,
+    });
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.BRAIN_STATE,
+      serverId: 'srv-org',
+      sessionName: 'deck_org_brain',
+      state: 'idle',
+      ts: 200,
+    });
+    expect(store.getState().brains.find((b) => b.sessionName === 'deck_allowed_brain')?.state).toBe('idle');
+    expect(store.getState().brains.find((b) => b.sessionName === 'deck_org_brain')?.state).toBe('running');
+
+    // 5. Muted project or muted server blocks updates
+    store.setMutedProjectKeys([brainKey('srv-owned', 'deck_owned_brain')]);
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.BRAIN_STATE,
+      serverId: 'srv-owned',
+      sessionName: 'deck_owned_brain',
+      state: 'idle',
+      ts: 300,
+    });
+    expect(store.getState().brains.find((b) => b.sessionName === 'deck_owned_brain')?.state).toBe('running');
+
+    release();
+    store.stop();
+    clearApiKey();
+    vi.unstubAllGlobals();
+  });
 });

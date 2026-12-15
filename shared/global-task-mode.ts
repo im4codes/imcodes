@@ -68,6 +68,7 @@ export const GLOBAL_TASK_MODE_MSG = {
   SNAPSHOT: 'global_tasks.snapshot',
   UPSERT: 'global_tasks.upsert',
   BRAIN_TEXT: 'global_tasks.brain_text',
+  BRAIN_STATE: 'global_tasks.brain_state',
   NOTIFICATION: 'global_tasks.notification',
   SERVER_STATE: 'global_tasks.server_state',
   PONG: 'pong',
@@ -210,6 +211,13 @@ export interface GlobalTaskBrainTextEvent {
   ts: number;
 }
 
+export interface GlobalTaskBrainStateEvent {
+  serverId: string;
+  sessionName: string;
+  state: string;
+  ts: number;
+}
+
 export interface GlobalTaskNotificationEvent {
   eventId: string;
   title: string;
@@ -328,6 +336,7 @@ export type GlobalTaskServerFrame =
   | ({ type: typeof GLOBAL_TASK_MODE_MSG.SNAPSHOT } & GlobalTaskSnapshotResponse)
   | { type: typeof GLOBAL_TASK_MODE_MSG.UPSERT; task: GlobalTaskSummaryRow }
   | { type: typeof GLOBAL_TASK_MODE_MSG.BRAIN_TEXT; event: GlobalTaskBrainTextEvent }
+  | ({ type: typeof GLOBAL_TASK_MODE_MSG.BRAIN_STATE } & GlobalTaskBrainStateEvent)
   | { type: typeof GLOBAL_TASK_MODE_MSG.NOTIFICATION; event: GlobalTaskNotificationEvent }
   | { type: typeof GLOBAL_TASK_MODE_MSG.SERVER_STATE; serverId: string; online: boolean }
   | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE_ACK; docId: string; docVersion: number; saveSeq: number; editorRoomId?: string }

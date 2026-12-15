@@ -24,6 +24,7 @@ import {
   upsertGlobalTaskSummariesBatch,
   upsertGlobalTaskSummary,
 } from '../src/db/global-task-summaries.js';
+import { updateSessionState, updateSessionStatesBatch } from '../src/db/queries.js';
 import type { Env } from '../src/env.js';
 import { buildApp, setupWebSocketUpgrade } from '../src/index.js';
 import { signJwt } from '../src/security/crypto.js';
@@ -185,6 +186,34 @@ class InMemoryGlobalTaskDb {
             .filter((r) => serverIds.has(r.server_id) && r.is_terminal && (!hasCutoff || r.updated_at >= cutoff))
             .sort((a, b) => b.updated_at - a.updated_at)
             .slice(0, limit) as unknown as T[];
+        }
+
+        if (norm.startsWith('update sessions set state = $1')) {
+          const [nextState, _now, serverId, name] = params;
+          const changed: Array<{ name: string }> = [];
+          for (const s of this.sessions) {
+            if (s.server_id === String(serverId) && s.name === String(name) && s.state !== String(nextState)) {
+              s.state = String(nextState);
+              changed.push({ name: s.name });
+            }
+          }
+          return changed as unknown as T[];
+        }
+
+        if (norm.startsWith('update sessions as t set state = v.state')) {
+          const serverId = String(params[0]);
+          const changed: Array<{ name: string }> = [];
+          for (let i = 2; i < params.length; i += 2) {
+            const name = String(params[i]);
+            const nextState = String(params[i + 1]);
+            for (const s of this.sessions) {
+              if (s.server_id === serverId && s.name === name && s.state !== nextState) {
+                s.state = nextState;
+                changed.push({ name: s.name });
+              }
+            }
+          }
+          return changed as unknown as T[];
         }
 
         return [] as T[];
@@ -3121,6 +3150,159 @@ describe('global-task-mode server engine', () => {
     for (const n of memDb.pgNotifies) {
       expect(n.channel).toBe(GLOBAL_TASK_NOTIFY_CHANNEL);
       expect(Buffer.byteLength(n.payload, 'utf8')).toBeLessThanOrEqual(GLOBAL_TASK_PG_NOTIFY_MAX_BYTES);
+    }
+  });
+
+  it('persists session state transitions with IS DISTINCT FROM dedup, overlays live WsBridge state in snapshots, and relays brain_state across pods', async () => {
+    memDb.sessions.push({
+      id: 's3',
+      server_id: 'srv-a',
+      name: 'deck_beta_brain',
+      project_name: 'beta',
+      role: 'brain',
+      agent_type: 'codex-sdk',
+      agent_version: null,
+      project_dir: '/repo-beta',
+      state: 'running',
+      label: 'Beta Brain',
+      runtime_type: 'transport',
+      provider_id: null,
+      provider_session_id: null,
+      description: null,
+      created_at: 30,
+    });
+
+    // 1. Batch state update persists only distinct states and deduplicates repeated values
+    const firstChanged = await updateSessionStatesBatch(db, 'srv-a', [
+      { name: 'deck_proj_brain', state: 'idle' }, // already idle
+      { name: 'deck_beta_brain', state: 'idle' }, // running -> idle
+      { name: 'deck_missing_brain', state: 'idle' }, // nonexistent row
+    ]);
+    expect(firstChanged).toEqual(['deck_beta_brain']);
+    expect(memDb.sessions.find((s) => s.name === 'deck_beta_brain')?.state).toBe('idle');
+
+    // Second identical single update is a strict no-op
+    expect(await updateSessionState(db, 'srv-a', 'deck_beta_brain', 'idle')).toBe(false);
+    expect(await updateSessionState(db, 'srv-a', 'deck_beta_brain', 'running')).toBe(true);
+    expect(memDb.sessions.find((s) => s.name === 'deck_beta_brain')?.state).toBe('running');
+
+    // Snapshot reflects persisted PG state, then overlays live same-pod WsBridge state when online
+    const snapFromDb = await listGlobalTaskSnapshotForUser(db, 'user-a');
+    expect(snapFromDb.brains.find((b) => b.sessionName === 'deck_beta_brain')?.state).toBe('running');
+
+    const srvId = 'srv-a';
+    const bridge = WsBridge.get(srvId);
+    const daemonWs = {
+      readyState: WebSocket.OPEN,
+      send: vi.fn(),
+      close: vi.fn(),
+      on: vi.fn(),
+      off: vi.fn(),
+      once: vi.fn(),
+      removeListener: vi.fn(),
+    };
+    try {
+      (bridge as unknown as {
+        authenticated: boolean;
+        daemonWs: unknown;
+        daemonNodeRole: string | null;
+        daemonClaimState: string;
+        hasActiveMainSessionSnapshot: boolean;
+        activeMainSessions: Map<string, { name: string; project: string; role: string; state: string }>;
+      }).authenticated = true;
+      (bridge as unknown as { daemonWs: unknown }).daemonWs = daemonWs;
+      (bridge as unknown as { daemonNodeRole: string | null }).daemonNodeRole = 'full';
+      (bridge as unknown as { daemonClaimState: string }).daemonClaimState = 'bound';
+      (bridge as unknown as { hasActiveMainSessionSnapshot: boolean }).hasActiveMainSessionSnapshot = true;
+      (bridge as unknown as { activeMainSessions: Map<string, { name: string; project: string; role: string; state: string }> })
+        .activeMainSessions.set('deck_beta_brain', {
+          name: 'deck_beta_brain',
+          project: 'beta',
+          role: 'brain',
+          state: 'idle',
+        });
+
+      const snapOnlineOverlay = await listGlobalTaskSnapshotForUser(db, 'user-a');
+      expect(snapOnlineOverlay.brains.find((b) => b.sessionName === 'deck_beta_brain')?.state).toBe('idle');
+
+      // When server is offline in DB, do NOT overlay stale pod memory
+      const srvA = memDb.servers.get('srv-a')!;
+      srvA.status = 'offline';
+      const snapOffline = await listGlobalTaskSnapshotForUser(db, 'user-a');
+      expect(snapOffline.brains.find((b) => b.sessionName === 'deck_beta_brain')?.state).toBe('running');
+      srvA.status = 'online';
+
+      // 2. notifyBrainState emits bounded PG NOTIFY and cross-pod handleNotifyPayload broadcasts BRAIN_STATE
+      const jwtSecret = 'test-secret-key-at-least-32-bytes-long!';
+      const pod1 = new GlobalTaskHub();
+      (pod1 as unknown as { pgListening: boolean }).pgListening = true;
+      const env = {
+        DATABASE_URL: undefined,
+        JWT_SIGNING_KEY: jwtSecret,
+        DB: db,
+        BOT_ENCRYPTION_KEY: jwtSecret,
+        SERVER_URL: 'http://127.0.0.1',
+        ALLOWED_ORIGINS: 'http://127.0.0.1',
+        NODE_ENV: 'test',
+      } as unknown as Env;
+      const app = buildApp(env);
+      const server = serve({ fetch: app.fetch, hostname: '127.0.0.1', port: 0 }) as unknown as import('node:http').Server;
+      setupWebSocketUpgrade(server, env);
+      if (!server.listening) {
+        await new Promise<void>((resolve) => server.once('listening', resolve));
+      }
+      const port = (server.address() as { port: number }).port;
+      const cookieA = signJwt({ sub: 'user-a', type: ACCOUNT_SESSION_JWT_TYPE }, jwtSecret, 3600);
+      const csrf = 'csrf-token-brain-state';
+      const ticketRes = await fetch(`http://127.0.0.1:${port}${GLOBAL_TASK_TICKET_PATH}`, {
+        method: 'POST',
+        headers: {
+          Origin: 'http://127.0.0.1',
+          Cookie: `${COOKIE_SESSION}=${cookieA}; ${COOKIE_CSRF}=${csrf}`,
+          [HEADER_CSRF]: csrf,
+        },
+      });
+      expect(ticketRes.status).toBe(200);
+      const { ticket } = await ticketRes.json() as { ticket: string };
+      const clientWs = new WebSocket(`ws://127.0.0.1:${port}${GLOBAL_TASK_WS_PATH}?ticket=${encodeURIComponent(ticket)}`, {
+        origin: 'http://127.0.0.1',
+      });
+      try {
+        await nextWsMessage(clientWs, (f) => f.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT);
+        memDb.pgNotifies.length = 0;
+
+        await pod1.notifyBrainState(db, {
+          serverId: 'srv-a',
+          sessionName: 'deck_beta_brain',
+          state: 'idle',
+          ts: 123456,
+        });
+        expect(memDb.pgNotifies).toHaveLength(1);
+        expect(memDb.pgNotifies[0]!.channel).toBe(GLOBAL_TASK_NOTIFY_CHANNEL);
+        expect(Buffer.byteLength(memDb.pgNotifies[0]!.payload, 'utf8')).toBeLessThanOrEqual(GLOBAL_TASK_PG_NOTIFY_MAX_BYTES);
+
+        const framePromise = nextWsMessage(clientWs, (f) => f.type === GLOBAL_TASK_MODE_MSG.BRAIN_STATE);
+        await (globalTaskHub as unknown as { handleNotifyPayload: (raw: string) => Promise<void> }).handleNotifyPayload(
+          memDb.pgNotifies[0]!.payload,
+        );
+        const frame = await framePromise;
+        expect(frame).toEqual({
+          type: GLOBAL_TASK_MODE_MSG.BRAIN_STATE,
+          serverId: 'srv-a',
+          sessionName: 'deck_beta_brain',
+          state: 'idle',
+          ts: 123456,
+        });
+      } finally {
+        clientWs.close();
+        await pod1.stop();
+        await globalTaskHub.stop();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    } finally {
+      (bridge as unknown as { daemonWs: unknown; authenticated: boolean; activeMainSessions: Map<string, unknown> }).daemonWs = null;
+      (bridge as unknown as { authenticated: boolean }).authenticated = false;
+      (bridge as unknown as { activeMainSessions: Map<string, unknown> }).activeMainSessions.clear();
     }
   });
 });

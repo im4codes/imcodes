@@ -2298,4 +2298,78 @@ describe('SessionTabs', () => {
     fireEvent.dragEnd(wraps[0]);
     expect(order).toEqual(['s2', 's3', 's1']);
   });
+
+  it('clears .tab.busy and .tab-status-dot.is-busy on non-active aggregate tabs when state updates from running to idle', () => {
+    const aggHandlers = {
+      activeServerId: 'srv-1',
+      onSelectTab: vi.fn(),
+      onReorder: vi.fn(),
+      onRemoveTab: vi.fn(),
+      onJumpToServer: vi.fn(),
+      onOpenPicker: vi.fn(),
+    };
+    const makeTabs = (betaState: 'running' | 'idle') => ([
+      {
+        tabId: 'srv-1::deck_alpha_brain',
+        serverId: 'srv-1',
+        serverName: 'k1-srv',
+        serverOnline: true,
+        serverMissing: false,
+        sessionMissing: false,
+        isSharedIn: false,
+        sessionName: 'deck_alpha_brain',
+        displayLabel: 'Alpha',
+        project: 'alpha',
+        agentType: 'claude-code',
+        state: 'idle' as const,
+      },
+      {
+        tabId: 'srv-2::deck_beta_brain',
+        serverId: 'srv-2',
+        serverName: 'mini',
+        serverOnline: true,
+        serverMissing: false,
+        sessionMissing: false,
+        isSharedIn: false,
+        sessionName: 'deck_beta_brain',
+        displayLabel: 'Beta',
+        project: 'beta',
+        agentType: 'codex-sdk',
+        state: betaState,
+      },
+    ]);
+
+    const view = render(
+      <SessionTabs
+        sessions={[]}
+        activeSession="deck_alpha_brain"
+        onSelect={vi.fn()}
+        sessionsLoaded={true}
+        {...defaultProps}
+        workspaceAggregateMode={{ ...aggHandlers, tabs: makeTabs('running') }}
+      />,
+    );
+
+    const betaTabRunning = view.container.querySelector('[data-testid="workspace-tab-server-srv-2::deck_beta_brain"]')?.closest('.tab');
+    const betaDotRunning = view.container.querySelector('[data-testid="workspace-tab-status-srv-2::deck_beta_brain"]');
+    expect(betaTabRunning?.classList.contains('busy')).toBe(true);
+    expect(betaDotRunning?.classList.contains('is-busy')).toBe(true);
+
+    view.rerender(
+      <SessionTabs
+        sessions={[]}
+        activeSession="deck_alpha_brain"
+        onSelect={vi.fn()}
+        sessionsLoaded={true}
+        {...defaultProps}
+        workspaceAggregateMode={{ ...aggHandlers, tabs: makeTabs('idle') }}
+      />,
+    );
+
+    const betaTabIdle = view.container.querySelector('[data-testid="workspace-tab-server-srv-2::deck_beta_brain"]')?.closest('.tab');
+    const betaDotIdle = view.container.querySelector('[data-testid="workspace-tab-status-srv-2::deck_beta_brain"]');
+    expect(betaTabIdle?.classList.contains('busy')).toBe(false);
+    expect(betaTabIdle?.classList.contains('idle')).toBe(true);
+    expect(betaDotIdle?.classList.contains('is-busy')).toBe(false);
+  });
 });

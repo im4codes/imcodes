@@ -14594,6 +14594,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const prevServer = selectedServerIdRef.current ?? localStorage.getItem('rcc_server');
     const currentSession = activeSessionRef.current;
     if (
+      selectedServerIdRef.current
+      && selectedServerIdRef.current !== serverId
+      && !selectedShareTargetRef.current
+      && wsAuthoritativeServerEpochRef.current?.serverId === selectedServerIdRef.current
+    ) {
+      const leavingServerId = selectedServerIdRef.current;
+      const leavingLive = sessionsRef.current.filter((s) => isNavigableMainSession(s) && s.incognito !== true);
+      if (leavingLive.length > 0) {
+        setWorkspaceCachedSessions((prev) => {
+          const next = new Map(prev);
+          next.set(leavingServerId, leavingLive);
+          return next;
+        });
+      }
+    }
+    if (
       prevServer
       && prevServer !== serverId
       && !options?.skipLeavePersist

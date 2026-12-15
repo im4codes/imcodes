@@ -10,6 +10,7 @@ import {
   truncateGlobalBrainText,
   type CloudDocUpdatedEvent,
   type GlobalTaskAccessScope,
+  type GlobalTaskBrainStateEvent,
   type GlobalTaskBrainTextEvent,
   type GlobalTaskGroupMetadata,
   type GlobalTaskNotificationEvent,
@@ -310,6 +311,13 @@ type GlobalTaskNotifyEnvelope =
     projectName?: string;
     eventId: string;
     text: string;
+    ts: number;
+  }
+  | {
+    kind: 'brain_state';
+    serverId: string;
+    sessionName: string;
+    state: string;
     ts: number;
   }
   | { kind: 'server_state'; serverId: string; online: boolean; ts: number }
@@ -2183,6 +2191,30 @@ export class GlobalTaskHub {
     }
   }
 
+  async notifyBrainState(db: Database | null, input: GlobalTaskBrainStateEvent): Promise<void> {
+    const serverId = typeof input.serverId === 'string' ? input.serverId.trim() : '';
+    const sessionName = typeof input.sessionName === 'string' ? input.sessionName.trim() : '';
+    const state = typeof input.state === 'string' ? input.state.trim() : '';
+    if (!serverId || !sessionName || !state) return;
+    const activeDb = db ?? this.db ?? null;
+    const ts = Number(input.ts ?? Date.now()) || Date.now();
+    const envelope: Extract<GlobalTaskNotifyEnvelope, { kind: 'brain_state' }> = {
+      kind: 'brain_state',
+      serverId,
+      sessionName,
+      state,
+      ts,
+    };
+    const json = JSON.stringify(envelope);
+    if (utf8Encoder.encode(json).length <= GLOBAL_TASK_PG_NOTIFY_MAX_BYTES) {
+      await emitGlobalTaskPgNotify(activeDb, json);
+    }
+
+    if (!this.pgListening) {
+      await this.broadcastBrainState({ serverId, sessionName, state, ts });
+    }
+  }
+
   async notifyServerState(db: Database | null, serverId: string, online: boolean): Promise<void> {
     const activeDb = db ?? this.db ?? null;
     const envelope: GlobalTaskNotifyEnvelope = {
@@ -2363,6 +2395,16 @@ export class GlobalTaskHub {
         ...(parsed.projectName ? { projectName: parsed.projectName } : {}),
         eventId: parsed.eventId,
         text,
+        ts: Number(parsed.ts ?? Date.now()) || Date.now(),
+      });
+      return;
+    }
+
+    if (parsed.kind === 'brain_state' && parsed.serverId && parsed.sessionName && parsed.state) {
+      await this.broadcastBrainState({
+        serverId: parsed.serverId,
+        sessionName: parsed.sessionName,
+        state: parsed.state,
         ts: Number(parsed.ts ?? Date.now()) || Date.now(),
       });
       return;
@@ -3196,6 +3238,25 @@ export class GlobalTaskHub {
     if (recipients.length === 0) return;
     const frame: GlobalTaskServerFrame = { type: GLOBAL_TASK_MODE_MSG.BRAIN_TEXT, event };
     for (const rec of recipients) {
+      if (!this.canDeliverVerifiedRecipient(rec, event.serverId, true, event.sessionName)) continue;
+      safeSendWs(rec.sub.ws, frame);
+    }
+  }
+
+  private async broadcastBrainState(event: GlobalTaskBrainStateEvent): Promise<void> {
+    const recipients = await this.collectAuthorizedRecipients(event.serverId, true, event.sessionName);
+    if (recipients.length === 0) return;
+    const frame: GlobalTaskServerFrame = {
+      type: GLOBAL_TASK_MODE_MSG.BRAIN_STATE,
+      serverId: event.serverId,
+      sessionName: event.sessionName,
+      state: event.state,
+      ts: event.ts,
+    };
+    for (const rec of recipients) {
+      // Org-oversight admins see task cards in Global Task Mode but never live
+      // Aggregated Workbench brain presence unless they also hold a direct share.
+      if (rec.entry.accessScope === 'org_oversight' && !rec.entry.sessionRoles?.has(event.sessionName)) continue;
       if (!this.canDeliverVerifiedRecipient(rec, event.serverId, true, event.sessionName)) continue;
       safeSendWs(rec.sub.ws, frame);
     }

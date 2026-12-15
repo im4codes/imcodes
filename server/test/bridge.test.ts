@@ -138,6 +138,7 @@ import {
   SHARED_CONTEXT_RUNTIME_CONFIG_MSG,
   normalizeSharedContextRuntimeConfig,
 } from '../../shared/shared-context-runtime-config.js';
+import { GLOBAL_TASK_MODE_MSG } from '../../shared/global-task-mode.js';
 
 // ── Mock WebSocket ─────────────────────────────────────────────────────────────
 
@@ -11718,6 +11719,155 @@ describe('WsBridge', () => {
         backupContextBackend: 'codex-sdk',
         backupContextModel: 'gpt-6-luna',
       });
+    });
+  });
+
+  describe('main-session PG state persistence and GlobalTaskHub brain_state sync', () => {
+    it('persists changed non-incognito main session states from session_list/session.state/session.idle, deduplicates, prevents out-of-order overwrites, and skips controlled nodes/sub-sessions/incognito', async () => {
+      const serverId = 'test-main-state-sync-1';
+      const dbStates = new Map<string, string>([
+        ['deck_alpha_brain', 'running'],
+        ['deck_beta_brain', 'running'],
+        ['deck_sub_worker1', 'running'],
+        ['deck_incog_brain', 'running'],
+      ]);
+      const stateUpdateSqlCalls: Array<{ sql: string; params: unknown[] }> = [];
+      let releaseSlowFirstUpdate: (() => void) | null = null;
+      let holdFirstUpdate = false;
+
+      const baseDb = makeDb('valid-hash', 'full');
+      const syncDb = {
+        ...baseDb,
+        query: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => {
+          const norm = sql.toLowerCase().replace(/\s+/g, ' ').trim();
+          if (norm.startsWith('update sessions set state = $1')) {
+            stateUpdateSqlCalls.push({ sql: norm, params });
+            if (holdFirstUpdate) {
+              holdFirstUpdate = false;
+              await new Promise<void>((resolve) => { releaseSlowFirstUpdate = resolve; });
+            }
+            const [nextState, _now, _srv, name] = params as [string, number, string, string];
+            if (dbStates.get(name) !== nextState) {
+              dbStates.set(name, nextState);
+              return [{ name }] as unknown as T[];
+            }
+            return [] as unknown as T[];
+          }
+          if (norm.startsWith('update sessions as t set state = v.state')) {
+            stateUpdateSqlCalls.push({ sql: norm, params });
+            const changed: Array<{ name: string }> = [];
+            for (let i = 2; i < params.length; i += 2) {
+              const name = String(params[i]);
+              const nextState = String(params[i + 1]);
+              if (dbStates.get(name) !== nextState) {
+                dbStates.set(name, nextState);
+                changed.push({ name });
+              }
+            }
+            return changed as unknown as T[];
+          }
+          return baseDb.query<T>(sql, params);
+        },
+      } as unknown as import('../src/db/client.js').Database;
+
+      const notifySpy = vi.spyOn(globalTaskHub, 'notifyBrainState').mockResolvedValue(undefined);
+      const bridge = WsBridge.get(serverId);
+      const daemonWs = new MockWs();
+      try {
+        bridge.handleDaemonConnection(daemonWs as never, syncDb, {} as never);
+        daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: 'my-token', capabilities: [] }));
+        await flushAsync();
+
+        // Mark deck_incog_brain incognito before daemon session_list arrives
+        (bridge as unknown as { incognitoSessions: Set<string> }).incognitoSessions.add('deck_incog_brain');
+
+        // 1) Initial session_list corrects stale PG 'running' -> 'idle' for deck_alpha_brain & skips sub/incognito
+        daemonWs.emit('message', JSON.stringify({
+          type: 'session_list',
+          sessions: [
+            { name: 'deck_alpha_brain', project: 'alpha', role: 'brain', state: 'idle', agentType: 'claude-code' },
+            { name: 'deck_beta_brain', project: 'beta', role: 'brain', state: 'running', agentType: 'codex-sdk' },
+            { name: 'deck_sub_worker1', project: 'alpha', role: 'w1', state: 'idle', agentType: 'claude-code' },
+            { name: 'deck_incog_brain', project: 'incog', role: 'brain', state: 'idle', agentType: 'claude-code', incognito: true },
+          ],
+        }));
+        await flushAsync();
+
+        expect(dbStates.get('deck_alpha_brain')).toBe('idle');
+        expect(dbStates.get('deck_beta_brain')).toBe('running');
+        expect(dbStates.get('deck_sub_worker1')).toBe('running');
+        expect(dbStates.get('deck_incog_brain')).toBe('running');
+        expect(notifySpy).toHaveBeenCalledTimes(1);
+        expect(notifySpy).toHaveBeenCalledWith(syncDb, expect.objectContaining({
+          serverId,
+          sessionName: 'deck_alpha_brain',
+          state: 'idle',
+        }));
+        expect(bridge.getLiveMainSessionStateForGlobalTask('deck_alpha_brain')).toBe('idle');
+        expect(bridge.getLiveMainSessionStateForGlobalTask('deck_incog_brain')).toBeUndefined();
+
+        // 2) Duplicate session_list with no state change triggers zero DB writes & zero broadcasts
+        const sqlCallsAfterInit = stateUpdateSqlCalls.length;
+        notifySpy.mockClear();
+        daemonWs.emit('message', JSON.stringify({
+          type: 'session_list',
+          sessions: [
+            { name: 'deck_alpha_brain', project: 'alpha', role: 'brain', state: 'idle', agentType: 'claude-code' },
+            { name: 'deck_beta_brain', project: 'beta', role: 'brain', state: 'running', agentType: 'codex-sdk' },
+          ],
+        }));
+        await flushAsync();
+        expect(stateUpdateSqlCalls.length).toBe(sqlCallsAfterInit);
+        expect(notifySpy).not.toHaveBeenCalled();
+
+        // 3) Live session.state (via timeline.event) and session.idle events serialize/coalesce cleanly without out-of-order overwrite
+        holdFirstUpdate = true;
+        daemonWs.emit('message', JSON.stringify({
+          type: TIMELINE_MESSAGES.EVENT,
+          event: {
+            type: 'session.state',
+            sessionId: 'deck_alpha_brain',
+            payload: { state: 'running' },
+            ts: Date.now(),
+          },
+        }));
+        await flushAsync();
+        daemonWs.emit('message', JSON.stringify({ type: 'session.idle', session: 'deck_alpha_brain', project: 'alpha' }));
+        await flushAsync();
+        releaseSlowFirstUpdate?.();
+        await flushAsync();
+        await new Promise((r) => setTimeout(r, 10));
+
+        expect(dbStates.get('deck_alpha_brain')).toBe('idle');
+        expect(notifySpy.mock.calls.at(-1)?.[1]).toMatchObject({
+          serverId,
+          sessionName: 'deck_alpha_brain',
+          state: 'idle',
+        });
+
+        // 4) Controlled nodes never persist sessions.state or broadcast BRAIN_STATE
+        notifySpy.mockClear();
+        const sqlCountBeforeCtrl = stateUpdateSqlCalls.length;
+        const ctrlId = 'test-controlled-no-state-sync';
+        const ctrlBridge = WsBridge.get(ctrlId);
+        const ctrlWs = new MockWs();
+        ctrlBridge.handleDaemonConnection(ctrlWs as never, makeDb('valid-hash', 'controlled'), {} as never);
+        ctrlWs.emit('message', JSON.stringify({ type: 'auth', serverId: ctrlId, token: 'my-token', capabilities: [] }));
+        await flushAsync();
+        ctrlWs.emit('message', JSON.stringify({
+          type: 'session_list',
+          sessions: [{ name: 'deck_ctrl_brain', project: 'ctrl', role: 'brain', state: 'idle', agentType: 'claude-code' }],
+        }));
+        await flushAsync();
+        expect(ctrlBridge.getLiveMainSessionStateForGlobalTask('deck_ctrl_brain')).toBeUndefined();
+        expect(stateUpdateSqlCalls.length).toBe(sqlCountBeforeCtrl);
+        expect(notifySpy).not.toHaveBeenCalled();
+        ctrlWs.close();
+      } finally {
+        notifySpy.mockRestore();
+        daemonWs.close();
+      }
+      expect(GLOBAL_TASK_MODE_MSG.BRAIN_STATE).toBe('global_tasks.brain_state');
     });
   });
 });
