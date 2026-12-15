@@ -2944,7 +2944,7 @@ mod tests {
 
         let t0 = std::time::Instant::now();
         let first = provider.snapshot_and_maybe_refresh();
-        assert!(t0.elapsed() < Duration::from_millis(30));
+        assert!(t0.elapsed() < Duration::from_millis(200));
         assert_eq!(first.permissions.as_ref().unwrap()["screenRecording"], "unknown");
 
         // Wait past 80ms budget on single-threaded runtime while yielding

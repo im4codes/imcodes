@@ -4644,21 +4644,30 @@ mod tests {
         let clock = Arc::new(AtomicU64::new(100));
 
         // 1. Slow probe on macOS: initial /api/state returns immediately with unknown permissions.
+        let probe_entered = Arc::new(tokio::sync::Notify::new());
+        let probe_release = Arc::new(tokio::sync::Notify::new());
         let mac_provider = Arc::new(MacosLocalPanelExtrasProvider::with_probe(
             true,
-            Arc::new(|| {
-                Box::pin(async {
-                    tokio::time::sleep(Duration::from_millis(80)).await;
-                    MacosExtrasProbeSnapshot {
-                        worker_permissions: Some(MacosPermissionReadiness {
-                            screen_recording: true,
-                            accessibility: false,
-                        }),
-                        app_full_disk_access: MacosPermissionState::Granted,
-                        daemon_full_disk_access: MacosPermissionState::Denied,
-                    }
+            {
+                let probe_entered = Arc::clone(&probe_entered);
+                let probe_release = Arc::clone(&probe_release);
+                Arc::new(move || {
+                    let probe_entered = Arc::clone(&probe_entered);
+                    let probe_release = Arc::clone(&probe_release);
+                    Box::pin(async move {
+                        probe_entered.notify_one();
+                        probe_release.notified().await;
+                        MacosExtrasProbeSnapshot {
+                            worker_permissions: Some(MacosPermissionReadiness {
+                                screen_recording: true,
+                                accessibility: false,
+                            }),
+                            app_full_disk_access: MacosPermissionState::Granted,
+                            daemon_full_disk_access: MacosPermissionState::Denied,
+                        }
+                    })
                 })
-            }),
+            },
             {
                 let clock = Arc::clone(&clock);
                 Arc::new(move || clock.load(AtomicOrdering::SeqCst))
@@ -4692,7 +4701,7 @@ mod tests {
             &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
         )
         .await;
-        assert!(started.elapsed() < Duration::from_millis(60));
+        assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(code, 200);
         let initial_json: Value = serde_json::from_str(&initial_body).unwrap();
         assert_eq!(initial_json["claimState"], "unclaimed");
@@ -4701,14 +4710,28 @@ mod tests {
         assert_eq!(initial_json["permissions"]["fullDiskAccess"], "unknown");
         assert_eq!(initial_json["daemonFullDiskAccess"], "unknown");
 
-        tokio::time::sleep(Duration::from_millis(140)).await;
-        let (code, _, updated_body) = send_raw_http(
-            addr,
-            &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
-        )
-        .await;
-        assert_eq!(code, 200);
-        let updated_json: Value = serde_json::from_str(&updated_body).unwrap();
+        // Probe is still blocked on probe_release, proving /api/state did not wait for it.
+        tokio::time::timeout(Duration::from_secs(2), probe_entered.notified())
+            .await
+            .expect("probe should have started");
+        probe_release.notify_one();
+
+        let poll_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let updated_json = loop {
+            let (code, _, updated_body) = send_raw_http(
+                addr,
+                &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+            )
+            .await;
+            assert_eq!(code, 200);
+            let json: Value = serde_json::from_str(&updated_body).unwrap();
+            if json["permissions"]["screenRecording"] == "granted"
+                || std::time::Instant::now() >= poll_deadline
+            {
+                break json;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
         assert_eq!(updated_json["permissions"]["screenRecording"], "granted");
         assert_eq!(updated_json["permissions"]["accessibility"], "denied");
         assert_eq!(updated_json["permissions"]["fullDiskAccess"], "granted");
