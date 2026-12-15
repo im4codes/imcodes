@@ -314,6 +314,7 @@ describe('SubSessionCard / SubSessionBar / SubSessionWindow input, gesture isola
     expect(fallbackInput).toBeTruthy();
     const fallbackWrap = fallbackView.container.querySelector('.subcard-drag-wrap') as HTMLDivElement;
     firePointer(fallbackInput, 'pointerdown', 'touch');
+    fireEvent.mouseDown(fallbackInput);
     expect(fallbackWrap.draggable).toBe(false);
     fireEvent.touchStart(fallbackInput, { touches: [{ clientX: 20, clientY: 20 }] });
     fireEvent.touchEnd(fallbackInput);
