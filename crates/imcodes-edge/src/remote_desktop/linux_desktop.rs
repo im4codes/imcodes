@@ -130,9 +130,13 @@ impl TempDirGuard {
         F: FnOnce(&Path) -> Result<(), String>,
     {
         let path = std::env::temp_dir().join(format!("{prefix}{}", Uuid::new_v4()));
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        builder.mode(0o700);
+        let builder = {
+            #[allow(unused_mut)]
+            let mut b = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            b.mode(0o700);
+            b
+        };
         builder
             .create(&path)
             .map_err(|e| format!("create_temp_dir:{e}"))?;
@@ -767,6 +771,7 @@ pub const LINUX_DESKTOP_A11Y_PENDING_INTERVAL_MS: u64 = 5 * 60 * 1000;
 pub const LINUX_DESKTOP_A11Y_SETTLED_INTERVAL_MS: u64 = 60 * 60 * 1000;
 pub const LINUX_DESKTOP_A11Y_BUS_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const LINUX_DESKTOP_A11Y_BUS_WAIT_POLL: Duration = Duration::from_millis(200);
+pub const LINUX_DESKTOP_A11Y_BUS_CONNECT_PROBE_TIMEOUT: Duration = Duration::from_millis(50);
 pub const LINUX_DESKTOP_A11Y_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const LINUX_DESKTOP_A11Y_INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
 pub const LINUX_DESKTOP_A11Y_RESTART_TIMEOUT: Duration = Duration::from_secs(30);
@@ -803,6 +808,13 @@ pub struct LinuxDesktopA11yCoordination {
     pub cached_status: std::sync::Mutex<CachedLinuxDesktopA11yStatus>,
 }
 
+pub fn is_linux_desktop_a11y_attempts_exhausted(state: &LinuxDesktopA11yRepairState) -> bool {
+    state.repaired_version != Some(LINUX_DESKTOP_A11Y_VERSION)
+        && state.target_version == Some(LINUX_DESKTOP_A11Y_VERSION)
+        && state.attempts >= LINUX_DESKTOP_A11Y_MAX_ATTEMPTS
+        && state.last_reason.as_deref() != Some("in_progress")
+}
+
 impl LinuxDesktopA11yCoordination {
     pub fn new() -> Self {
         Self::default()
@@ -824,15 +836,14 @@ impl LinuxDesktopA11yCoordination {
     }
 
     pub fn update_cached_from_state(&self, state: &LinuxDesktopA11yRepairState) {
-        let next = if state.repaired_version == Some(LINUX_DESKTOP_A11Y_VERSION) {
-            CachedLinuxDesktopA11yStatus::AlreadyRepaired {
-                version: LINUX_DESKTOP_A11Y_VERSION,
-            }
-        } else if state.target_version == Some(LINUX_DESKTOP_A11Y_VERSION)
-            && state.attempts >= LINUX_DESKTOP_A11Y_MAX_ATTEMPTS
+        let next = if state.repaired_version == Some(LINUX_DESKTOP_A11Y_VERSION)
             && !state.restart_required
             && !state.bus_verify_pending
         {
+            CachedLinuxDesktopA11yStatus::AlreadyRepaired {
+                version: LINUX_DESKTOP_A11Y_VERSION,
+            }
+        } else if is_linux_desktop_a11y_attempts_exhausted(state) {
             CachedLinuxDesktopA11yStatus::CapReached {
                 last_reason: state.last_reason.clone(),
                 manual_hint: get_at_spi_manual_repair_command(detect_linux_package_manager()),
@@ -1788,10 +1799,113 @@ pub fn default_find_at_spi_bus_launcher() -> Option<PathBuf> {
     find_at_spi_bus_launcher_with(path_var.as_deref(), is_safe_executable_file)
 }
 
-pub fn is_live_bus_unix_socket_under(
+#[cfg(unix)]
+fn connect_unix_socket_bounded(socket_path: &Path, timeout: Duration) -> bool {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let path_bytes = socket_path.as_os_str().as_bytes();
+    if path_bytes.is_empty() || path_bytes.contains(&0) {
+        return false;
+    }
+    let mut un: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if path_bytes.len() >= un.sun_path.len() {
+        return false;
+    }
+    un.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (idx, &byte) in path_bytes.iter().enumerate() {
+        un.sun_path[idx] = byte as libc::c_char;
+    }
+    let sun_path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+    let addr_len = (sun_path_offset + path_bytes.len() + 1) as libc::socklen_t;
+
+    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if raw_fd < 0 {
+        return false;
+    }
+    let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let fd = owned_fd.as_raw_fd();
+
+    let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if fd_flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0 {
+        return false;
+    }
+    let fl_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if fl_flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, fl_flags | libc::O_NONBLOCK) } < 0 {
+        return false;
+    }
+
+    let rc = unsafe {
+        libc::connect(
+            fd,
+            (&un as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+            addr_len,
+        )
+    };
+    if rc == 0 {
+        return true;
+    }
+
+    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    if errno != libc::EINPROGRESS && errno != libc::EAGAIN && errno != libc::EWOULDBLOCK {
+        return false;
+    }
+    if timeout.is_zero() {
+        return false;
+    }
+
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let rem_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .clamp(1, i32::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let prc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+        if prc < 0 {
+            let poll_err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if poll_err == libc::EINTR {
+                continue;
+            }
+            return false;
+        }
+        if prc == 0 {
+            return false;
+        }
+        if (pfd.revents & libc::POLLNVAL) != 0 {
+            return false;
+        }
+        let mut so_err: libc::c_int = 0;
+        let mut so_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        if unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                (&mut so_err as *mut libc::c_int).cast::<libc::c_void>(),
+                &mut so_len,
+            )
+        } < 0
+        {
+            return false;
+        }
+        return so_err == 0 && (pfd.revents & (libc::POLLOUT | libc::POLLERR)) == libc::POLLOUT;
+    }
+}
+
+pub fn is_live_bus_unix_socket_under_with_timeout(
     trusted_root: &Path,
     socket_path: &Path,
     expected_uid: Option<u32>,
+    connect_timeout: Duration,
 ) -> bool {
     #[cfg(unix)]
     {
@@ -1828,14 +1942,28 @@ pub fn is_live_bus_unix_socket_under(
                 return false;
             }
         }
-        // Verify an active D-Bus listener is actually accepting connections (reject ECONNREFUSED stale sockets).
-        std::os::unix::net::UnixStream::connect(socket_path).is_ok()
+        // Verify an active D-Bus listener is actually accepting connections without blocking
+        // indefinitely if its accept backlog is full or the daemon is stalled.
+        connect_unix_socket_bounded(socket_path, connect_timeout)
     }
     #[cfg(not(unix))]
     {
-        let _ = (trusted_root, socket_path, expected_uid);
+        let _ = (trusted_root, socket_path, expected_uid, connect_timeout);
         false
     }
+}
+
+pub fn is_live_bus_unix_socket_under(
+    trusted_root: &Path,
+    socket_path: &Path,
+    expected_uid: Option<u32>,
+) -> bool {
+    is_live_bus_unix_socket_under_with_timeout(
+        trusted_root,
+        socket_path,
+        expected_uid,
+        LINUX_DESKTOP_A11Y_BUS_CONNECT_PROBE_TIMEOUT,
+    )
 }
 
 pub fn is_safe_bus_unix_socket(socket_path: &Path, expected_uid: Option<u32>) -> bool {
@@ -1875,7 +2003,7 @@ pub trait LinuxDesktopEnvironmentProbe: Send + Sync {
         trusted_root: &Path,
         socket_path: &Path,
         expected_uid: Option<u32>,
-    ) -> bool;
+    ) -> A11yBoxFuture<'_, bool>;
     fn lookup_user_home_and_uid(&self, username: &str) -> Option<(u32, String)>;
 }
 
@@ -1952,8 +2080,16 @@ impl LinuxDesktopEnvironmentProbe for RealLinuxDesktopEnvironmentProbe {
         trusted_root: &Path,
         socket_path: &Path,
         expected_uid: Option<u32>,
-    ) -> bool {
-        is_live_bus_unix_socket_under(trusted_root, socket_path, expected_uid)
+    ) -> A11yBoxFuture<'_, bool> {
+        let trusted_root = trusted_root.to_path_buf();
+        let socket_path = socket_path.to_path_buf();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                is_live_bus_unix_socket_under(&trusted_root, &socket_path, expected_uid)
+            })
+            .await
+            .unwrap_or(false)
+        })
     }
 
     fn lookup_user_home_and_uid(&self, username: &str) -> Option<(u32, String)> {
@@ -2054,7 +2190,9 @@ pub async fn detect_managed_linux_desktop_a11y_gap_with(
     let missing_at_spi_launcher = probe.find_at_spi_launcher().is_none();
     let needs_session_script_update = !script_has_required_a11y_and_bus_support(&script_content);
     let service_state = probe.service_active_state().await;
-    let bus_socket_ready = probe.is_bus_socket_ready(root, &bus_socket_path, expected_uid);
+    let bus_socket_ready = probe
+        .is_bus_socket_ready(root, &bus_socket_path, expected_uid)
+        .await;
 
     if !missing_at_spi_launcher
         && !needs_session_script_update
@@ -2227,6 +2365,9 @@ pub async fn repair_managed_linux_desktop_a11y_with(
             return LinuxDesktopA11yRepairOutcome::InvalidConfig(detail);
         }
         LinuxManagedDesktopA11yGap::ProbeUnavailable { detail } => {
+            if prev_attempts >= LINUX_DESKTOP_A11Y_MAX_ATTEMPTS {
+                return LinuxDesktopA11yRepairOutcome::CapReached;
+            }
             if !hooks.is_privileged() {
                 return LinuxDesktopA11yRepairOutcome::Unprivileged;
             }
@@ -2248,19 +2389,52 @@ pub async fn repair_managed_linux_desktop_a11y_with(
                 return LinuxDesktopA11yRepairOutcome::Unprivileged;
             }
             // Previous attempt left a pending restart or unverified bus socket.
-            if prev_restart_required && service_state == ServiceActiveState::Active {
-                LinuxDesktopA11yRepairPlan {
-                    config,
-                    missing_at_spi_launcher: false,
-                    needs_session_script_update: false,
-                    needs_session_restart: true,
-                    service_state,
-                    bus_socket_ready,
-                    bus_socket_path,
+            if prev_restart_required {
+                match service_state {
+                    ServiceActiveState::Active => LinuxDesktopA11yRepairPlan {
+                        config,
+                        missing_at_spi_launcher: false,
+                        needs_session_script_update: false,
+                        needs_session_restart: true,
+                        service_state,
+                        bus_socket_ready,
+                        bus_socket_path,
+                    },
+                    ServiceActiveState::Unknown => {
+                        if prev_attempts >= LINUX_DESKTOP_A11Y_MAX_ATTEMPTS {
+                            return LinuxDesktopA11yRepairOutcome::CapReached;
+                        }
+                        return LinuxDesktopA11yRepairOutcome::Failed {
+                            reason: "service_probe_unavailable",
+                            detail: "systemctl active state unknown while pending desktop restart exists".to_string(),
+                        };
+                    }
+                    ServiceActiveState::Inactive => {
+                        // Service is cleanly inactive, so next start will load the updated script.
+                        let now_ms = hooks.now_ms();
+                        let done_state = LinuxDesktopA11yRepairState {
+                            repaired_version: Some(LINUX_DESKTOP_A11Y_VERSION),
+                            target_version: Some(LINUX_DESKTOP_A11Y_VERSION),
+                            attempts: prev_attempts.max(1),
+                            last_attempt_at_ms: Some(prev_state.last_attempt_at_ms.unwrap_or(now_ms)),
+                            last_reason: Some("repaired".to_string()),
+                            restart_required: false,
+                            bus_verify_pending: false,
+                        };
+                        if let Err(detail) = hooks.write_state(&done_state) {
+                            return LinuxDesktopA11yRepairOutcome::Failed {
+                                reason: "write_state_failed",
+                                detail,
+                            };
+                        }
+                        return LinuxDesktopA11yRepairOutcome::Repaired {
+                            restarted_service: false,
+                        };
+                    }
                 }
             } else {
-                // Either service became inactive (no restart needed) or previous restart succeeded
-                // and live bus socket is now confirmed up (`bus_verify_pending`).
+                // Only `prev_bus_verify_pending` was pending (restart already ran earlier), and
+                // `UpToDate` confirmed live bus socket is now up (or service became inactive).
                 let now_ms = hooks.now_ms();
                 let done_state = LinuxDesktopA11yRepairState {
                     repaired_version: Some(LINUX_DESKTOP_A11Y_VERSION),
@@ -2398,7 +2572,14 @@ pub async fn repair_managed_linux_desktop_a11y_with(
                     bus_socket_path,
                 };
             }
-            LinuxManagedDesktopA11yGap::ProbeUnavailable { .. } => {}
+            LinuxManagedDesktopA11yGap::ProbeUnavailable { detail } => {
+                return record_failure(
+                    "service_probe_unavailable",
+                    detail,
+                    restart_required_state,
+                    bus_verify_pending_state,
+                );
+            }
         }
 
         if plan.needs_session_script_update {
@@ -2467,12 +2648,30 @@ pub async fn repair_managed_linux_desktop_a11y_with(
                 bus_socket_path,
                 config.target_user,
             ),
-            LinuxManagedDesktopA11yGap::NeedsRepair(p) => (
-                p.service_state,
-                p.bus_socket_ready,
-                p.bus_socket_path,
-                p.config.target_user,
-            ),
+            LinuxManagedDesktopA11yGap::NeedsRepair(p) => {
+                if p.missing_at_spi_launcher {
+                    return record_failure(
+                        "missing_at_spi_launcher_after_install",
+                        "at-spi-bus-launcher still missing after package installation".to_string(),
+                        restart_required_state || p.needs_session_restart,
+                        bus_verify_pending_state,
+                    );
+                }
+                if p.needs_session_script_update {
+                    return record_failure(
+                        "session_script_still_needs_update",
+                        "managed desktop session script still lacks AT-SPI2/D-Bus setup".to_string(),
+                        true,
+                        bus_verify_pending_state,
+                    );
+                }
+                (
+                    p.service_state,
+                    p.bus_socket_ready,
+                    p.bus_socket_path,
+                    p.config.target_user,
+                )
+            }
         };
 
     let should_restart_now = match fresh_service_state {
@@ -2588,6 +2787,71 @@ pub struct RealLinuxDesktopA11yRepairHooks {
     pub bridge: Arc<dyn RemoteDesktopBridge>,
     pub coord: Arc<LinuxDesktopA11yCoordination>,
     pub paths: LinuxDesktopInspectPaths,
+}
+
+#[cfg(unix)]
+async fn wait_for_bus_socket_with_timeout(
+    trusted_root: &Path,
+    bus_socket_path: &Path,
+    expected_uid: Option<u32>,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(format!(
+                "live bus socket did not become ready at {} within {:?}",
+                bus_socket_path.display(),
+                timeout
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let probe_cap = remaining.min(LINUX_DESKTOP_A11Y_BUS_CONNECT_PROBE_TIMEOUT);
+        let probe_root = trusted_root.to_path_buf();
+        let probe_sock = bus_socket_path.to_path_buf();
+        let probe_res = tokio::time::timeout(
+            remaining,
+            tokio::task::spawn_blocking(move || {
+                is_live_bus_unix_socket_under_with_timeout(
+                    &probe_root,
+                    &probe_sock,
+                    expected_uid,
+                    probe_cap,
+                )
+            }),
+        )
+        .await;
+        let is_live = matches!(probe_res, Ok(Ok(true)));
+        if tokio::time::Instant::now() > deadline {
+            return Err(format!(
+                "live bus socket did not become ready at {} within {:?}",
+                bus_socket_path.display(),
+                timeout
+            ));
+        }
+        if is_live {
+            return Ok(());
+        }
+        let now_after = tokio::time::Instant::now();
+        if now_after >= deadline {
+            return Err(format!(
+                "live bus socket did not become ready at {} within {:?}",
+                bus_socket_path.display(),
+                timeout
+            ));
+        }
+        let sleep_for = poll_interval.min(deadline.saturating_duration_since(now_after));
+        if sleep_for.is_zero() {
+            return Err(format!(
+                "live bus socket did not become ready at {} within {:?}",
+                bus_socket_path.display(),
+                timeout
+            ));
+        }
+        tokio::time::sleep(sleep_for).await;
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2795,27 +3059,14 @@ impl LinuxDesktopA11yRepairHooks for RealLinuxDesktopA11yRepairHooks {
         let expected_uid = expected_user
             .and_then(|u| crate::user_context::lookup_unix_user(u).ok().map(|p| p.uid));
         Box::pin(async move {
-            let deadline = tokio::time::Instant::now() + LINUX_DESKTOP_A11Y_BUS_WAIT_TIMEOUT;
-            loop {
-                let probe_root = trusted_root.clone();
-                let probe_sock = bus_path.clone();
-                let is_live = tokio::task::spawn_blocking(move || {
-                    is_live_bus_unix_socket_under(&probe_root, &probe_sock, expected_uid)
-                })
-                .await
-                .unwrap_or(false);
-                if is_live {
-                    return Ok(());
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    return Err(format!(
-                        "live bus socket did not become ready at {} within {:?}",
-                        bus_path.display(),
-                        LINUX_DESKTOP_A11Y_BUS_WAIT_TIMEOUT
-                    ));
-                }
-                tokio::time::sleep(LINUX_DESKTOP_A11Y_BUS_WAIT_POLL).await;
-            }
+            wait_for_bus_socket_with_timeout(
+                &trusted_root,
+                &bus_path,
+                expected_uid,
+                LINUX_DESKTOP_A11Y_BUS_WAIT_TIMEOUT,
+                LINUX_DESKTOP_A11Y_BUS_WAIT_POLL,
+            )
+            .await
         })
     }
 
@@ -3823,14 +4074,16 @@ zero_gid:x:1004:0:zg:/home/zg:/bin/bash
             _trusted_root: &Path,
             socket_path: &Path,
             expected_uid: Option<u32>,
-        ) -> bool {
-            if self.symlinks.contains(socket_path) {
-                return false;
-            }
-            match self.sockets.get(socket_path) {
-                Some(&uid) => expected_uid.is_none_or(|exp| exp == uid),
-                None => false,
-            }
+        ) -> A11yBoxFuture<'_, bool> {
+            let ready = if self.symlinks.contains(socket_path) {
+                false
+            } else {
+                match self.sockets.get(socket_path) {
+                    Some(&uid) => expected_uid.is_none_or(|exp| exp == uid),
+                    None => false,
+                }
+            };
+            Box::pin(async move { ready })
         }
 
         fn lookup_user_home_and_uid(&self, username: &str) -> Option<(u32, String)> {
@@ -4194,18 +4447,36 @@ ExecStart=/usr/bin/Xvfb :98 -screen 0 1600x900x24 -nolisten tcp -ac
             assert_eq!(std::fs::read_to_string(&decoy_file).unwrap(), "decoy");
         }
 
-        // 5. Regular existing script replaced atomically with 0o755; valid state file written 0o600
+        // 5. Regular existing script replaced atomically with 0o755 on Unix (fail-closed on non-Unix);
+        // valid state file written 0o600 across all platforms.
         let clean_dir = root.join("clean/imcodes");
         std::fs::create_dir_all(&clean_dir).unwrap();
         let target = clean_dir.join("imcodes-desktop-session.sh");
         std::fs::write(&target, "#!/bin/bash\nold\n").unwrap();
-        atomic_replace_managed_desktop_session_script_under(root, &target, "#!/bin/bash\nnew\n")
-            .unwrap();
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "#!/bin/bash\nnew\n");
         #[cfg(unix)]
         {
+            atomic_replace_managed_desktop_session_script_under(
+                root,
+                &target,
+                "#!/bin/bash\nnew\n",
+            )
+            .unwrap();
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "#!/bin/bash\nnew\n");
             let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o755);
+        }
+        #[cfg(not(unix))]
+        {
+            assert_eq!(
+                atomic_replace_managed_desktop_session_script_under(
+                    root,
+                    &target,
+                    "#!/bin/bash\nnew\n",
+                )
+                .unwrap_err(),
+                "unsupported_platform"
+            );
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "#!/bin/bash\nold\n");
         }
 
         let clean_state = root.join("clean_state/nested/linux-desktop-a11y-repair.json");
@@ -4584,6 +4855,395 @@ ExecStart=/usr/bin/Xvfb :98 -screen 0 1600x900x24 -nolisten tcp -ac
             LinuxDesktopA11yRepairOutcome::Failed { reason: "write_state_failed", .. }
         ));
         assert_eq!(write_fail.read_state().repaired_version, None);
+
+        // Case E: Case B Unknown after deferred restart MUST NOT clear restart_required or mark Repaired;
+        // once systemctl recovers to Active, pending restart completes cleanly!
+        let unknown_after_defer = MockRepairHooks::new_legacy();
+        unknown_after_defer.fence_idle.store(false, std::sync::atomic::Ordering::Release);
+        unknown_after_defer.set_gaps(vec![
+            LinuxManagedDesktopA11yGap::NeedsRepair(MockRepairHooks::sample_plan(
+                true, true, ServiceActiveState::Active, true,
+            )),
+            LinuxManagedDesktopA11yGap::NeedsRepair(MockRepairHooks::sample_plan(
+                false, true, ServiceActiveState::Active, true,
+            )),
+            LinuxManagedDesktopA11yGap::UpToDate {
+                config: ManagedLinuxDesktopConfig {
+                    display: ":98".to_string(),
+                    target_user: Some("customuser".to_string()),
+                    target_home: "/home/customuser".to_string(),
+                    runtime_dir_name: "imcodes-desktop".to_string(),
+                    resolution: None,
+                },
+                service_state: ServiceActiveState::Unknown,
+                bus_socket_ready: true,
+                bus_socket_path: PathBuf::from("/run/imcodes-desktop/bus"),
+            },
+        ]);
+        assert_eq!(
+            repair_managed_linux_desktop_a11y_with(&unknown_after_defer, None).await,
+            LinuxDesktopA11yRepairOutcome::ActiveSession
+        );
+        assert!(unknown_after_defer.read_state().restart_required);
+        unknown_after_defer.fence_idle.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            repair_managed_linux_desktop_a11y_with(&unknown_after_defer, None).await,
+            LinuxDesktopA11yRepairOutcome::Failed {
+                reason: "service_probe_unavailable",
+                detail: "systemctl active state unknown while pending desktop restart exists".to_string(),
+            }
+        );
+        assert!(unknown_after_defer.read_state().restart_required);
+        assert_eq!(unknown_after_defer.read_state().repaired_version, None);
+        unknown_after_defer.set_gaps(vec![LinuxManagedDesktopA11yGap::UpToDate {
+            config: ManagedLinuxDesktopConfig {
+                display: ":98".to_string(),
+                target_user: Some("customuser".to_string()),
+                target_home: "/home/customuser".to_string(),
+                runtime_dir_name: "imcodes-desktop".to_string(),
+                resolution: None,
+            },
+            service_state: ServiceActiveState::Active,
+            bus_socket_ready: true,
+            bus_socket_path: PathBuf::from("/run/imcodes-desktop/bus"),
+        }]);
+        assert_eq!(
+            repair_managed_linux_desktop_a11y_with(&unknown_after_defer, None).await,
+            LinuxDesktopA11yRepairOutcome::Repaired { restarted_service: true }
+        );
+        assert!(!unknown_after_defer.read_state().restart_required);
+        assert_eq!(unknown_after_defer.read_state().repaired_version, Some(LINUX_DESKTOP_A11Y_VERSION));
+
+        // Case F: Config changed mid-install while pre-write re-probe returns ProbeUnavailable ->
+        // MUST fail closed and MUST NOT overwrite script with stale DISPLAY=:98 config!
+        let probe_fail_mid = MockRepairHooks::new_legacy();
+        probe_fail_mid.set_gaps(vec![
+            LinuxManagedDesktopA11yGap::NeedsRepair(MockRepairHooks::sample_plan(
+                true, true, ServiceActiveState::Active, false,
+            )),
+            LinuxManagedDesktopA11yGap::ProbeUnavailable {
+                detail: "systemctl timed out after config changed to :2".to_string(),
+            },
+        ]);
+        assert!(matches!(
+            repair_managed_linux_desktop_a11y_with(&probe_fail_mid, None).await,
+            LinuxDesktopA11yRepairOutcome::Failed { reason: "service_probe_unavailable", .. }
+        ));
+        assert_eq!(probe_fail_mid.write_calls.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert!(probe_fail_mid.written_script.lock().unwrap().is_none());
+
+        // Case G: Post-install gap still reports missing launcher or outdated script -> MUST NOT mark Repaired!
+        let still_missing_launcher = MockRepairHooks::new_legacy();
+        still_missing_launcher.set_gaps(vec![
+            LinuxManagedDesktopA11yGap::NeedsRepair(MockRepairHooks::sample_plan(
+                true, true, ServiceActiveState::Active, false,
+            )),
+            LinuxManagedDesktopA11yGap::NeedsRepair(MockRepairHooks::sample_plan(
+                true, true, ServiceActiveState::Active, false,
+            )),
+            LinuxManagedDesktopA11yGap::NeedsRepair(MockRepairHooks::sample_plan(
+                true, false, ServiceActiveState::Inactive, false,
+            )),
+        ]);
+        assert!(matches!(
+            repair_managed_linux_desktop_a11y_with(&still_missing_launcher, None).await,
+            LinuxDesktopA11yRepairOutcome::Failed { reason: "missing_at_spi_launcher_after_install", .. }
+        ));
+        assert_eq!(still_missing_launcher.read_state().repaired_version, None);
+
+        let still_old_script = MockRepairHooks::new_legacy();
+        still_old_script.set_gaps(vec![
+            LinuxManagedDesktopA11yGap::NeedsRepair(MockRepairHooks::sample_plan(
+                true, true, ServiceActiveState::Active, false,
+            )),
+            LinuxManagedDesktopA11yGap::NeedsRepair(MockRepairHooks::sample_plan(
+                false, true, ServiceActiveState::Active, false,
+            )),
+            LinuxManagedDesktopA11yGap::NeedsRepair(MockRepairHooks::sample_plan(
+                false, true, ServiceActiveState::Inactive, false,
+            )),
+        ]);
+        assert!(matches!(
+            repair_managed_linux_desktop_a11y_with(&still_old_script, None).await,
+            LinuxDesktopA11yRepairOutcome::Failed { reason: "session_script_still_needs_update", .. }
+        ));
+        assert_eq!(still_old_script.read_state().repaired_version, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bus_socket_backlog_full_probe_is_bounded_and_wait_times_out_releasing_locks() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::net::UnixStream;
+
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let base_dir = std::env::temp_dir().join(format!("icb_{short_id}"));
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let rt_dir = base_dir.join("r");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        std::fs::set_permissions(&rt_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock_path = rt_dir.join("bus");
+
+        // Bind a tiny backlog=1 listener and NEVER call accept(), then saturate its backlog.
+        let path_bytes = sock_path.as_os_str().as_bytes();
+        let mut un: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        assert!(path_bytes.len() < un.sun_path.len());
+        un.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        for (idx, &b) in path_bytes.iter().enumerate() {
+            un.sun_path[idx] = b as libc::c_char;
+        }
+        let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
+            as libc::socklen_t;
+        let listen_raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        assert!(listen_raw >= 0);
+        let _listener_fd = unsafe { OwnedFd::from_raw_fd(listen_raw) };
+        assert_eq!(
+            unsafe {
+                libc::bind(
+                    listen_raw,
+                    (&un as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                    addr_len,
+                )
+            },
+            0
+        );
+        assert_eq!(unsafe { libc::listen(listen_raw, 1) }, 0);
+
+        let mut held_conns: Vec<UnixStream> = Vec::new();
+        for _ in 0..32 {
+            if !connect_unix_socket_bounded(&sock_path, Duration::from_millis(20)) {
+                break;
+            }
+            if let Ok(s) = UnixStream::connect(&sock_path) {
+                held_conns.push(s);
+            }
+        }
+        // If kernel still accepts small nonblocking sockets directly, verify bounded probe never hangs:
+        let cur_uid = unsafe { libc::geteuid() };
+        let start_probe = std::time::Instant::now();
+        let _saturated_res = is_live_bus_unix_socket_under_with_timeout(
+            &base_dir,
+            &sock_path,
+            Some(cur_uid),
+            Duration::from_millis(40),
+        );
+        assert!(
+            start_probe.elapsed() < Duration::from_millis(500),
+            "bounded unix connect probe took {:?}",
+            start_probe.elapsed()
+        );
+
+        // Saturate via connect() loop until our bounded probe sees full backlog = false (Linux EAGAIN).
+        while held_conns.len() < 128
+            && is_live_bus_unix_socket_under_with_timeout(
+                &base_dir,
+                &sock_path,
+                Some(cur_uid),
+                Duration::from_millis(25),
+            )
+        {
+            if let Ok(s) = UnixStream::connect(&sock_path) {
+                held_conns.push(s);
+            } else {
+                break;
+            }
+        }
+        if !is_live_bus_unix_socket_under_with_timeout(
+            &base_dir,
+            &sock_path,
+            Some(cur_uid),
+            Duration::from_millis(25),
+        ) {
+            let coord = Arc::new(LinuxDesktopA11yCoordination::new());
+            let rd_idle_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let rd_flag = Arc::clone(&rd_idle_released);
+            let ocu_write = Arc::clone(&coord.desktop_op_gate).try_write_owned().unwrap();
+            let fence = RdIdleCommitGuard::new(Some(ocu_write), move || {
+                rd_flag.store(true, std::sync::atomic::Ordering::Release);
+            });
+            assert!(!coord.is_ocu_idle());
+
+            let wait_start = std::time::Instant::now();
+            let res = wait_for_bus_socket_with_timeout(
+                &base_dir,
+                &sock_path,
+                Some(cur_uid),
+                Duration::from_millis(220),
+                Duration::from_millis(40),
+            )
+            .await;
+            assert!(res.is_err(), "backlog-full wait must time out instead of hanging");
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(2),
+                "backlog-full wait exceeded budget: {:?}",
+                wait_start.elapsed()
+            );
+
+            drop(fence);
+            assert!(rd_idle_released.load(std::sync::atomic::Ordering::Acquire));
+            assert!(coord.is_ocu_idle());
+            assert!(Arc::clone(&coord.desktop_op_gate).try_write_owned().is_ok());
+            assert!(Arc::clone(&coord.desktop_op_gate).try_read_owned().is_ok());
+        }
+
+        drop(held_conns);
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn real_three_install_failures_surface_cap_hint_after_disk_reload_while_preserving_late_bus_check() {
+        let dir = TempDirGuard::create_private("imcodes_a11y_cap3_").unwrap();
+        let state_path = resolve_linux_desktop_a11y_repair_state_path(dir.path());
+        let state_path_for_rw = state_path.clone();
+
+        struct DiskBackedFailingHooks {
+            dir: PathBuf,
+            state_path: PathBuf,
+            now_ms: std::sync::atomic::AtomicU64,
+            install_calls: std::sync::atomic::AtomicUsize,
+            restart_calls: std::sync::atomic::AtomicUsize,
+            gap_mode: Mutex<LinuxManagedDesktopA11yGap>,
+            fail_reason: Mutex<Option<&'static str>>,
+        }
+
+        impl LinuxDesktopA11yRepairHooks for DiskBackedFailingHooks {
+            fn is_linux(&self) -> bool { true }
+            fn is_privileged(&self) -> bool { true }
+            fn now_ms(&self) -> u64 {
+                self.now_ms.load(std::sync::atomic::Ordering::Acquire)
+            }
+            fn detect_gap(&self) -> A11yBoxFuture<'_, LinuxManagedDesktopA11yGap> {
+                let g = self.gap_mode.lock().unwrap().clone();
+                Box::pin(async move { g })
+            }
+            fn detect_package_manager(&self) -> Option<LinuxPackageManager> {
+                Some(LinuxPackageManager::Apt)
+            }
+            fn read_state(&self) -> LinuxDesktopA11yRepairState {
+                read_linux_desktop_a11y_repair_state_under(&self.dir, &self.state_path)
+            }
+            fn write_state(&self, state: &LinuxDesktopA11yRepairState) -> Result<(), String> {
+                write_linux_desktop_a11y_repair_state_under(&self.dir, &self.state_path, state)
+            }
+            fn is_idle_for_repair(&self) -> A11yBoxFuture<'_, bool> {
+                Box::pin(async { true })
+            }
+            fn try_acquire_restart_fence(&self) -> A11yBoxFuture<'_, Option<RdIdleCommitGuard>> {
+                Box::pin(async { Some(RdIdleCommitGuard::noop()) })
+            }
+            fn install_at_spi2_packages(&self, _pkg_mgr: LinuxPackageManager) -> A11yBoxFuture<'_, Result<(), String>> {
+                self.install_calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                let in_prog = self.read_state();
+                assert_eq!(in_prog.last_reason.as_deref(), Some("in_progress"));
+                assert!(
+                    !is_linux_desktop_a11y_attempts_exhausted(&in_prog),
+                    "in-progress attempt must never prematurely report CapReached"
+                );
+                let c = LinuxDesktopA11yCoordination::new();
+                c.update_cached_from_state(&in_prog);
+                assert_eq!(c.peek_cached_status(), CachedLinuxDesktopA11yStatus::Unknown);
+                let err = *self.fail_reason.lock().unwrap();
+                Box::pin(async move {
+                    match err {
+                        Some(msg) => Err(msg.to_string()),
+                        None => Ok(()),
+                    }
+                })
+            }
+            fn write_session_script(&self, _content: &str) -> A11yBoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn restart_session_service(&self) -> A11yBoxFuture<'_, Result<(), String>> {
+                self.restart_calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                Box::pin(async { Ok(()) })
+            }
+            fn wait_for_bus_socket(&self, _p: &Path, _u: Option<&str>) -> A11yBoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn sleep(&self, _ms: u64) -> A11yBoxFuture<'_, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let hooks = DiskBackedFailingHooks {
+            dir: dir.path().to_path_buf(),
+            state_path: state_path_for_rw,
+            now_ms: std::sync::atomic::AtomicU64::new(1_000_000),
+            install_calls: std::sync::atomic::AtomicUsize::new(0),
+            restart_calls: std::sync::atomic::AtomicUsize::new(0),
+            gap_mode: Mutex::new(LinuxManagedDesktopA11yGap::NeedsRepair(
+                MockRepairHooks::sample_plan(true, true, ServiceActiveState::Active, false),
+            )),
+            fail_reason: Mutex::new(Some("dpkg_locked")),
+        };
+
+        for attempt in 1..=LINUX_DESKTOP_A11Y_MAX_ATTEMPTS {
+            hooks.now_ms.fetch_add(120 * 60 * 1000, std::sync::atomic::Ordering::AcqRel);
+            let outcome = repair_managed_linux_desktop_a11y_with(&hooks, None).await;
+            assert!(matches!(
+                outcome,
+                LinuxDesktopA11yRepairOutcome::Failed { reason: "install_at_spi2_failed", .. }
+            ));
+            let disk_state = read_linux_desktop_a11y_repair_state_under(dir.path(), &state_path);
+            assert_eq!(disk_state.attempts, attempt);
+            assert!(
+                disk_state.restart_required,
+                "missing_at_spi_launcher keeps restart_required=true in failed state"
+            );
+        }
+        assert_eq!(hooks.install_calls.load(std::sync::atomic::Ordering::Acquire), 3);
+
+        // Reload state from disk as a fresh process would: MUST immediately report CapReached
+        // despite restart_required == true!
+        let reloaded_state = read_linux_desktop_a11y_repair_state_under(dir.path(), &state_path);
+        assert!(is_linux_desktop_a11y_attempts_exhausted(&reloaded_state));
+        let reloaded_coord = LinuxDesktopA11yCoordination::new();
+        reloaded_coord.update_cached_from_state(&reloaded_state);
+        assert!(matches!(
+            reloaded_coord.peek_cached_status(),
+            CachedLinuxDesktopA11yStatus::CapReached { ref last_reason, .. }
+                if last_reason.as_deref() == Some("install_at_spi2_failed: dpkg_locked")
+        ));
+
+        // Passive late-bus confirmation after 3rd-attempt bus_socket_timeout still confirms Repaired
+        // without dispatching any 4th install or restart!
+        let bus_timeout_state = LinuxDesktopA11yRepairState {
+            repaired_version: None,
+            target_version: Some(LINUX_DESKTOP_A11Y_VERSION),
+            attempts: LINUX_DESKTOP_A11Y_MAX_ATTEMPTS,
+            last_attempt_at_ms: Some(1_000_000),
+            last_reason: Some("bus_socket_timeout: waited 10s".to_string()),
+            restart_required: false,
+            bus_verify_pending: true,
+        };
+        write_linux_desktop_a11y_repair_state_under(dir.path(), &state_path, &bus_timeout_state).unwrap();
+        reloaded_coord.update_cached_from_state(&bus_timeout_state);
+        assert!(matches!(
+            reloaded_coord.peek_cached_status(),
+            CachedLinuxDesktopA11yStatus::CapReached { .. }
+        ));
+        *hooks.gap_mode.lock().unwrap() = LinuxManagedDesktopA11yGap::UpToDate {
+            config: ManagedLinuxDesktopConfig {
+                display: ":98".to_string(),
+                target_user: Some("customuser".to_string()),
+                target_home: "/home/customuser".to_string(),
+                runtime_dir_name: "imcodes-desktop".to_string(),
+                resolution: None,
+            },
+            service_state: ServiceActiveState::Active,
+            bus_socket_ready: true,
+            bus_socket_path: PathBuf::from("/run/imcodes-desktop/bus"),
+        };
+        assert_eq!(
+            repair_managed_linux_desktop_a11y_with(&hooks, None).await,
+            LinuxDesktopA11yRepairOutcome::Repaired { restarted_service: false }
+        );
+        assert_eq!(hooks.install_calls.load(std::sync::atomic::Ordering::Acquire), 3);
+        assert_eq!(hooks.restart_calls.load(std::sync::atomic::Ordering::Acquire), 0);
+        let final_state = read_linux_desktop_a11y_repair_state_under(dir.path(), &state_path);
+        assert_eq!(final_state.repaired_version, Some(LINUX_DESKTOP_A11Y_VERSION));
+        assert!(!final_state.bus_verify_pending);
     }
 
     #[test]

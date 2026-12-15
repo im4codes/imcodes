@@ -17059,28 +17059,51 @@ done
             .unwrap()
             .contains("already running"));
 
-        // 3. Cached CapReached (including hydrated from persisted state file!) surfaces manual command hint immediately
+        // 3. Cached CapReached (reloaded from real failed state with restart_required=true!)
+        // surfaces manual command hint on the very 1st OCU failure without spawning a 4th install;
+        // whereas in-progress 3rd attempt MUST NOT prematurely surface CapReached!
         let state_dir = std::env::temp_dir().join(format!("imcodes_cu_cap_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&state_dir).unwrap();
+        let in_prog = crate::remote_desktop::linux_desktop::LinuxDesktopA11yRepairState {
+            repaired_version: None,
+            target_version: Some(crate::remote_desktop::linux_desktop::LINUX_DESKTOP_A11Y_VERSION),
+            attempts: crate::remote_desktop::linux_desktop::LINUX_DESKTOP_A11Y_MAX_ATTEMPTS,
+            last_attempt_at_ms: Some(12345),
+            last_reason: Some("in_progress".to_string()),
+            restart_required: true,
+            bus_verify_pending: false,
+        };
+        let in_prog_coord = Arc::new(LinuxDesktopA11yCoordination::new());
+        in_prog_coord.update_cached_from_state(&in_prog);
+        assert_eq!(
+            in_prog_coord.peek_cached_status(),
+            CachedLinuxDesktopA11yStatus::Unknown
+        );
+
         let persisted = crate::remote_desktop::linux_desktop::LinuxDesktopA11yRepairState {
             repaired_version: None,
             target_version: Some(crate::remote_desktop::linux_desktop::LINUX_DESKTOP_A11Y_VERSION),
             attempts: crate::remote_desktop::linux_desktop::LINUX_DESKTOP_A11Y_MAX_ATTEMPTS,
             last_attempt_at_ms: Some(12345),
-            last_reason: Some("dpkg_locked".to_string()),
-            restart_required: false,
-            bus_verify_pending: false,
+            last_reason: Some("install_at_spi2_failed: dpkg_locked".to_string()),
+            restart_required: true,
+            bus_verify_pending: true,
         };
+        let state_path = crate::remote_desktop::linux_desktop::resolve_linux_desktop_a11y_repair_state_path(
+            &state_dir,
+        );
         crate::remote_desktop::linux_desktop::write_linux_desktop_a11y_repair_state_under(
             &state_dir,
-            &crate::remote_desktop::linux_desktop::resolve_linux_desktop_a11y_repair_state_path(
-                &state_dir,
-            ),
+            &state_path,
             &persisted,
         )
         .unwrap();
+        let reloaded = crate::remote_desktop::linux_desktop::read_linux_desktop_a11y_repair_state_under(
+            &state_dir,
+            &state_path,
+        );
         let hydrated = Arc::new(LinuxDesktopA11yCoordination::new());
-        hydrated.update_cached_from_state(&persisted);
+        hydrated.update_cached_from_state(&reloaded);
 
         let mut capped_payload = ComputerUseResultPayload::failure("AT-SPI missing", false);
         let sp4 = Arc::clone(&spawned);
@@ -17095,7 +17118,7 @@ done
         ));
         assert_eq!(spawned.load(Ordering::Acquire), 1);
         let err_msg = capped_payload.error.as_deref().unwrap();
-        assert!(err_msg.contains("max retry limit (dpkg_locked)"));
+        assert!(err_msg.contains("max retry limit (install_at_spi2_failed: dpkg_locked)"));
         assert!(err_msg.contains("systemctl try-restart imcodes-desktop-session.service"));
         let _ = std::fs::remove_dir_all(&state_dir);
 
