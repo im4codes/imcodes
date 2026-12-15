@@ -626,7 +626,7 @@ async function initApnsOrFcm(apiKey: string, cfWorkerUrl: string, explicitUserId
 function handleNotificationOpen(data: Record<string, string> | undefined): void {
   if (data?.serverId || data?.session) {
     window.dispatchEvent(new CustomEvent('deck:navigate', {
-      detail: { serverId: data.serverId, session: data.session },
+      detail: { serverId: data.serverId, session: data.session, preferWorkspaceAggregate: true },
     }));
   }
   // Force a fresh HTTP backfill of the now-active session regardless of

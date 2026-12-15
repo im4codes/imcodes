@@ -75,6 +75,7 @@ describe('push notification badge reset', () => {
     expect((navigate.mock.calls[0]?.[0] as CustomEvent).detail).toEqual({
       serverId: 'srv-2',
       session: 'deck_sub_alpha_helper',
+      preferWorkspaceAggregate: true,
     });
   });
 

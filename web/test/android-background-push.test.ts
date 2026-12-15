@@ -154,13 +154,13 @@ describe('Android withoutFcm native BackgroundPush integration', () => {
 
       await initPushNotifications('api-key-android', 'https://app.im.codes');
 
-      expect(events).toContainEqual({ serverId: 'srv-cold', session: 'deck_cold_brain' });
+      expect(events).toContainEqual({ serverId: 'srv-cold', session: 'deck_cold_brain', preferWorkspaceAggregate: true });
 
       listeners.backgroundPushActionPerformed?.({
         serverId: 'srv-warm',
         session: 'deck_warm_sub',
       });
-      expect(events).toContainEqual({ serverId: 'srv-warm', session: 'deck_warm_sub' });
+      expect(events).toContainEqual({ serverId: 'srv-warm', session: 'deck_warm_sub', preferWorkspaceAggregate: true });
     } finally {
       window.removeEventListener('deck:navigate', onNav);
     }

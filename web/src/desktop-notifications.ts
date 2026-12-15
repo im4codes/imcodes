@@ -134,6 +134,7 @@ export function handleDesktopNotificationClick(event: Pick<GlobalTaskNotificatio
         detail: {
           ...(event.serverId ? { serverId: event.serverId } : {}),
           ...(event.session ? { session: event.session } : {}),
+          preferWorkspaceAggregate: true,
         },
       }));
     } catch {

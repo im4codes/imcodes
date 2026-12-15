@@ -21,6 +21,7 @@ import {
   removeWorkspaceAggregateItem,
   reorderWorkspaceAggregateItems,
   resolveWorkspaceAggregateTabs,
+  resolveWorkspaceAggregateTargetForSession,
   toggleWorkspaceAggregateItem,
   writeWorkspaceAggregateViewActive,
 } from '../src/workspace-aggregate.js';
@@ -594,5 +595,46 @@ describe('workspace-aggregate pure helpers', () => {
       displayLabel: 'Real Server Share Brain',
       state: 'running',
     });
+  });
+
+  it('resolves direct pinned main sessions and child sub-sessions whose parentSession is pinned while rejecting unlisted or unlinked targets', () => {
+    const items = [
+      { serverId: 'srv-1', sessionName: 'deck_alpha_brain', addedAt: 1 },
+      { serverId: 'srv-2', sessionName: 'deck_beta_brain', addedAt: 2 },
+    ];
+    const subSessions = [
+      { id: 'w1', sessionName: 'deck_sub_w1', parentSession: 'deck_alpha_brain' },
+      { id: 'w2', sessionName: 'deck_sub_w2', parentSession: 'deck_unlisted_brain' },
+      { id: 'orphan', sessionName: 'deck_sub_orphan', parentSession: null },
+    ];
+
+    expect(resolveWorkspaceAggregateTargetForSession(items, 'srv-1', 'deck_alpha_brain', subSessions)).toEqual({
+      serverId: 'srv-1',
+      mainSessionName: 'deck_alpha_brain',
+      subSessionName: null,
+    });
+    expect(resolveWorkspaceAggregateTargetForSession(items, 'srv-1', 'deck_sub_w1', subSessions)).toEqual({
+      serverId: 'srv-1',
+      mainSessionName: 'deck_alpha_brain',
+      subSessionName: 'deck_sub_w1',
+    });
+    expect(resolveWorkspaceAggregateTargetForSession(items, 'srv-1', 'w1', subSessions)).toEqual({
+      serverId: 'srv-1',
+      mainSessionName: 'deck_alpha_brain',
+      subSessionName: 'deck_sub_w1',
+    });
+
+    // Wrong server, unlisted parent, orphan sub, empty items, or ineligible sub in items all return null.
+    expect(resolveWorkspaceAggregateTargetForSession(items, 'srv-2', 'deck_alpha_brain', subSessions)).toBeNull();
+    expect(resolveWorkspaceAggregateTargetForSession(items, 'srv-1', 'deck_sub_w2', subSessions)).toBeNull();
+    expect(resolveWorkspaceAggregateTargetForSession(items, 'srv-1', 'deck_sub_orphan', subSessions)).toBeNull();
+    expect(resolveWorkspaceAggregateTargetForSession(items, 'srv-1', 'deck_sub_w1', undefined)).toBeNull();
+    expect(resolveWorkspaceAggregateTargetForSession([], 'srv-1', 'deck_alpha_brain', subSessions)).toBeNull();
+    expect(resolveWorkspaceAggregateTargetForSession(
+      [{ serverId: 'srv-1', sessionName: 'deck_sub_w1', addedAt: 1 }],
+      'srv-1',
+      'deck_sub_w1',
+      subSessions,
+    )).toBeNull();
   });
 });

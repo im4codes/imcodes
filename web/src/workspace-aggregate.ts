@@ -46,6 +46,12 @@ export interface WorkspaceAggregateKey {
   sessionName: string;
 }
 
+export interface WorkspaceAggregateSessionMatch {
+  serverId: string;
+  mainSessionName: string;
+  subSessionName: string | null;
+}
+
 export interface ResolvedWorkspaceAggregateTab {
   tabId: string;
   serverId: string;
@@ -159,6 +165,49 @@ export function hasWorkspaceAggregateItem(
 ): boolean {
   if (!serverId || !sessionName) return false;
   return items.some((item) => item.serverId === serverId && item.sessionName === sessionName);
+}
+
+/**
+ * Resolve whether `sessionName` on `serverId` maps to a pinned Workspace Aggregate
+ * main tab — either directly as a pinned main session, or as a child sub-session
+ * whose `parentSession` is pinned in `items`.
+ */
+export function resolveWorkspaceAggregateTargetForSession(
+  items: readonly WorkspaceAggregateItem[],
+  serverId: string | null | undefined,
+  sessionName: string | null | undefined,
+  subSessions?: readonly Pick<SubSession, 'id' | 'sessionName' | 'parentSession'>[],
+): WorkspaceAggregateSessionMatch | null {
+  const sid = typeof serverId === 'string' ? serverId.trim() : '';
+  const target = typeof sessionName === 'string' ? sessionName.trim() : '';
+  if (!sid || !target || items.length === 0) return null;
+
+  if (isWorkspaceAggregateEligibleSessionName(target) && hasWorkspaceAggregateItem(items, sid, target)) {
+    return {
+      serverId: sid,
+      mainSessionName: target,
+      subSessionName: null,
+    };
+  }
+
+  const subIdMatch = target.match(/^deck_sub_(.+)$/);
+  const matchedSub = subSessions?.find((candidate) => (
+    candidate.sessionName === target
+    || (subIdMatch ? candidate.id === subIdMatch[1] : false)
+    || candidate.id === target
+  ));
+  if (
+    matchedSub?.parentSession
+    && isWorkspaceAggregateEligibleSessionName(matchedSub.parentSession)
+    && hasWorkspaceAggregateItem(items, sid, matchedSub.parentSession)
+  ) {
+    return {
+      serverId: sid,
+      mainSessionName: matchedSub.parentSession,
+      subSessionName: matchedSub.sessionName || target,
+    };
+  }
+  return null;
 }
 
 export function addWorkspaceAggregateItem(

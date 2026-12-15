@@ -110,12 +110,14 @@ import {
   removeWorkspaceAggregateItem,
   reorderWorkspaceAggregateItems,
   resolveWorkspaceAggregateTabs,
+  resolveWorkspaceAggregateTargetForSession,
   toggleWorkspaceAggregateItem,
   workspaceAggregateItemKey,
   writeWorkspaceAggregateViewActive,
   type ResolvedWorkspaceAggregateTab,
   type WorkspaceAggregateItemInput,
   type WorkspaceAggregatePreference,
+  type WorkspaceAggregateSessionMatch,
 } from './workspace-aggregate.js';
 // TransportChatView removed — transport sessions use unified ChatView via timelineEmitter
 import { StableSessionPane as SessionPane } from './components/StableSessionPane.js';
@@ -445,8 +447,10 @@ import {
 } from './shared-tab-restore.js';
 import {
   buildSharedServerSubSessionStates,
+  findSharedEntryForServerSubSession,
   findSharedEntryForServerTab,
   getDirectSharedSubSessions,
+  hasWholeServerShareGrant,
   isActiveRestrictedSharedServer,
   mergeSharedServerSessions,
   mergeSharedServerSubSessions,
@@ -1771,6 +1775,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     sessionName: string,
     options?: { isFallbackRecovery?: boolean },
   ) => void>(() => {});
+  const isWorkspaceSharedServerNavRef = useRef<(serverId: string) => boolean>(() => false);
   const [aggregateViewActive, setAggregateViewActiveState] = useState<boolean>(() => {
     const scope = auth?.userId ?? 'anonymous';
     return readWorkspaceAggregateViewActive(scope);
@@ -2204,6 +2209,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const visitedSharedSubSessionsByServerRef = useRef<Map<string, Map<string, SubSession>>>(new Map());
   const [sharedEntriesLoading, setSharedEntriesLoading] = useState(false);
   const [sharedEntriesLoaded, setSharedEntriesLoaded] = useState(false);
+  const sharedEntriesLoadedRef = useRef(sharedEntriesLoaded);
+  sharedEntriesLoadedRef.current = sharedEntriesLoaded;
   const [sharedEntriesError, setSharedEntriesError] = useState<string | null>(null);
   const activeSharedEntryConfirmedRevoked = useMemo(() => {
     if (!selectedSharedEntryId || !sharedEntriesLoaded) return false;
@@ -2522,14 +2529,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         return;
       }
       if (command.action === 'openSession') {
-        const nextAccountUserId = ownedServerIdsRef.current.has(command.serverId)
-          ? null
-          : (serversRef.current.find((s) => s.id === command.serverId)?.accountUserId ?? null);
-        const nextScope = { serverId: command.serverId, accountUserId: nextAccountUserId };
-        setSelectedServerAccountScopeState(nextScope);
-        setSelectedServerAccountScope(nextScope);
-        setSelectedServerId(command.serverId);
-        navigateToSessionRef.current(command.sessionName);
+        dismissNotificationBlockingViewsRef.current();
+        navigateToTargetServerAndSessionRef.current(
+          command.serverId,
+          command.sessionName,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          { preferWorkspaceAggregate: true },
+        );
         return;
       }
       if (command.action === 'requestSnapshot') {
@@ -2643,6 +2654,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       rawPrefill?: string,
       timeoutMs?: number,
       nativeProOrigin?: NativeProOrigin,
+      options?: { preferWorkspaceAggregate?: boolean },
     ) => void
   >(() => {});
   const dismissNotificationBlockingViewsRef = useRef<() => void>(() => {});
@@ -2745,6 +2757,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 undefined,
                 PRO_NATIVE_INTENT_TIMEOUT_MS,
                 targetSession ? { kind: 'session', nonce: nextNonce, userId: tapUserId } : undefined,
+                { preferWorkspaceAggregate: true },
               );
             } else {
               updatePendingProRoute({
@@ -2768,6 +2781,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               undefined,
               PRO_NATIVE_INTENT_TIMEOUT_MS,
               { kind: 'session', nonce: nextNonce, userId: tapUserId },
+              { preferWorkspaceAggregate: true },
             );
           } else {
             updatePendingProRoute({
@@ -2809,6 +2823,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 undefined,
                 PRO_NATIVE_INTENT_TIMEOUT_MS,
                 mainMatch.sessionName ? { kind: 'session', nonce: nextNonce, userId: tapUserId } : undefined,
+                { preferWorkspaceAggregate: true },
               );
               return;
             }
@@ -2829,6 +2844,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 undefined,
                 PRO_NATIVE_INTENT_TIMEOUT_MS,
                 subMatch.sessionName ? { kind: 'session', nonce: nextNonce, userId: tapUserId } : undefined,
+                { preferWorkspaceAggregate: true },
               );
               return;
             }
@@ -2849,6 +2865,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 undefined,
                 PRO_NATIVE_INTENT_TIMEOUT_MS,
                 fullMatch.sessionName ? { kind: 'session', nonce: nextNonce, userId: tapUserId } : undefined,
+                { preferWorkspaceAggregate: true },
               );
             } else {
               activeNativeProSessionTapRef.current = null;
@@ -2893,6 +2910,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             undefined,
             PRO_NATIVE_INTENT_TIMEOUT_MS,
             { kind: 'session', nonce: nextNonce, userId: fallbackUserId },
+            { preferWorkspaceAggregate: true },
           );
         }
         return;
@@ -2935,6 +2953,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 undefined,
                 PRO_NATIVE_INTENT_TIMEOUT_MS,
                 { kind: 'voice', nonce: nextNonce, userId: voiceUserId },
+                { preferWorkspaceAggregate: true },
               );
             } else {
               updatePendingProVoice({
@@ -2965,6 +2984,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               undefined,
               PRO_NATIVE_INTENT_TIMEOUT_MS,
               { kind: 'voice', nonce: nextNonce, userId: voiceUserId },
+              { preferWorkspaceAggregate: true },
             );
           } else {
             updatePendingProVoice({
@@ -3009,6 +3029,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             undefined,
             PRO_NATIVE_INTENT_TIMEOUT_MS,
             { kind: 'voice', nonce: nextNonce, userId: voiceUserId },
+            { preferWorkspaceAggregate: true },
           );
         }
         return;
@@ -7724,6 +7745,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     collapseOverlay?: boolean;
     timeoutMs?: number;
     nativeProOrigin?: NativeProOrigin;
+    preferWorkspaceAggregate?: boolean;
+    awaitingTargetDispatch?: boolean;
   };
   const [pendingNav, setPendingNavState] = useState<PendingNavigationTarget | null>(() => {
     // Post-reload fallback: pick up pending push target from localStorage if present
@@ -7732,7 +7755,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     localStorage.removeItem('rcc_push_target');
     const quote = localStorage.getItem('rcc_push_quote') ?? undefined;
     if (quote) localStorage.removeItem('rcc_push_quote');
-    return { session: target, quote };
+    return { session: target, quote, preferWorkspaceAggregate: true };
   });
   const pendingNavRef = useRef<PendingNavigationTarget | null>(pendingNav);
   const updatePendingNav = useCallback((
@@ -14545,6 +14568,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       collapseOverlay?: boolean;
       timeoutMs?: number;
       nativeProOrigin?: NativeProOrigin;
+      preserveSingleServerMemory?: boolean;
     },
   ) => {
     const target = resolveNavigationSubSession(session, subSessionsRef.current);
@@ -14556,6 +14580,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             nonce: nextTaskPanelCollapseNonce(),
           }
         : null);
+    const shouldRememberMainTab = !aggregateViewActiveRef.current && !options?.preserveSingleServerMemory;
     if (target.isSubSession) {
       const sub = target.sub;
       if (!sub) {
@@ -14580,13 +14605,23 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
         return;
       }
-      // Activate parent main session first when it is a navigable main session
-      if (sub.parentSession && navigableMainSessionsRef.current.some((s) => s.name === sub.parentSession)) {
-        safeLocalStorageSetItem('rcc_session', sub.parentSession);
+      // Activate parent main session first when it is a navigable main session (or pinned aggregate target)
+      if (sub.parentSession && (
+        navigableMainSessionsRef.current.some((s) => s.name === sub.parentSession)
+        || (aggregateViewActiveRef.current && hasWorkspaceAggregateItem(
+          workspaceAggregateItemsRef.current,
+          selectedServerIdRef.current,
+          sub.parentSession,
+        ))
+      )) {
+        if (shouldRememberMainTab) {
+          safeLocalStorageSetItem('rcc_session', sub.parentSession);
+        }
         setActiveSession(sub.parentSession, {
           keepSubWindows: true,
           scrollToBottom: options?.scrollToBottom,
           preserveCollapseTarget: Boolean(resolvedCollapseTarget),
+          remember: shouldRememberMainTab,
         });
       }
       // Use the same authoritative open path as the mobile sub-session bar.
@@ -14597,10 +14632,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       // happened to render last covered the notification target.
       openSubSessionWindow(sub.id, { scrollToBottom: options?.scrollToBottom });
     } else {
-      safeLocalStorageSetItem('rcc_session', session);
+      if (shouldRememberMainTab) {
+        safeLocalStorageSetItem('rcc_session', session);
+      }
       setActiveSession(session, {
         scrollToBottom: options?.scrollToBottom,
         preserveCollapseTarget: Boolean(resolvedCollapseTarget),
+        remember: shouldRememberMainTab,
       });
       // A mobile sub-session is a full-screen overlay. Merely selecting its
       // already-active parent session restores the persisted overlay, leaving
@@ -14682,7 +14720,115 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       updatePendingNav((prev) => (prev === pendingNav ? null : prev));
       return;
     }
+    if (pendingNav.awaitingTargetDispatch) {
+      if (!auth || !serversLoaded) return;
+      const targetSid = pendingNav.serverId ?? null;
+      if (targetSid && isWorkspaceSharedServerNavRef.current(targetSid) && !sharedEntriesLoaded) {
+        return;
+      }
+      updatePendingNav((prev) => (prev === pendingNav ? null : prev));
+      navigateToTargetServerAndSessionRef.current(
+        pendingNav.serverId,
+        pendingNav.session,
+        pendingNav.quote,
+        pendingNav.taskQuote,
+        pendingNav.collapseTarget,
+        pendingNav.rawPrefill,
+        pendingNav.timeoutMs,
+        pendingNav.nativeProOrigin,
+        pendingNav.preferWorkspaceAggregate ? { preferWorkspaceAggregate: true } : undefined,
+      );
+      return;
+    }
+    if (pendingNav.serverId && workspaceFailedTarget?.serverId === pendingNav.serverId) {
+      updatePendingNav((prev) => (prev === pendingNav ? null : prev));
+      if (origin?.kind === 'session' && activeNativeProSessionTapRef.current?.nonce === origin.nonce) {
+        activeNativeProSessionTapRef.current = null;
+      } else if (origin?.kind === 'voice') {
+        updatePendingProVoice((prev) => (prev?.nonce === origin.nonce ? null : prev));
+      }
+      clearPendingTaskPanelCollapse();
+      setPendingTaskPanelCollapse(null);
+      return;
+    }
     if (pendingNav.serverId && selectedServerId !== pendingNav.serverId) return;
+
+    const applyResolvedPendingNav = (
+      navOptions: Parameters<typeof navigateToSession>[2],
+      matchedSub?: SubSession,
+    ): boolean => {
+      if (!pendingNav.preferWorkspaceAggregate) {
+        navigateToSession(pendingNav.session, pendingNav.quote, navOptions);
+        return true;
+      }
+      const aggMatch = selectedServerId
+        ? resolveWorkspaceAggregateTargetForSession(
+            workspaceAggregateItemsRef.current,
+            selectedServerId,
+            pendingNav.session,
+            matchedSub ? [matchedSub] : mergedSubSessionsRef.current,
+          )
+        : null;
+      if (!aggMatch) {
+        if (aggregateViewActiveRef.current) {
+          pendingAggregateTargetRef.current = null;
+          setAggregateViewActive(false);
+        }
+        navigateToSession(pendingNav.session, pendingNav.quote, navOptions);
+        return true;
+      }
+      if (selectedServerId && isWorkspaceSharedServerNavRef.current(selectedServerId)) {
+        if (!sharedEntriesLoaded) return false;
+        const requiredEntry = resolveSharedEntryForWorkspaceSession(
+          sharedEntriesRef.current,
+          selectedServerId,
+          aggMatch.mainSessionName,
+          mergedSubSessionsRef.current,
+          deniedSharedEntryIdsRef.current,
+        );
+        if (!requiredEntry) {
+          if (!aggregateViewActiveRef.current) {
+            persistActiveSessionBeforeLeave(selectedServerId, activeSessionRef.current, selectedShareTargetRef.current);
+          }
+          setShowTaskMode(false);
+          setManualDashboard(false);
+          setAggregateViewActive(true);
+          lastAggregateTargetRef.current = { serverId: selectedServerId, sessionName: aggMatch.mainSessionName };
+          pendingAggregateTargetRef.current = null;
+          workspaceAutoAttemptBlockedRef.current.add(workspaceAggregateItemKey(selectedServerId, aggMatch.mainSessionName));
+          setWorkspaceFailedTarget({ serverId: selectedServerId, sessionName: aggMatch.mainSessionName, reason: 'denied' });
+          showErrorToast(trans('workspace.session_missing'));
+          return true;
+        }
+        if (!selectedShareTargetRef.current || selectedSharedEntryIdRef.current !== requiredEntry.id) {
+          if (!aggregateViewActiveRef.current) {
+            persistActiveSessionBeforeLeave(selectedServerId, activeSessionRef.current, selectedShareTargetRef.current);
+          }
+          setShowTaskMode(false);
+          setManualDashboard(false);
+          setAggregateViewActive(true);
+          setWorkspaceFailedTarget(null);
+          lastAggregateTargetRef.current = { serverId: selectedServerId, sessionName: aggMatch.mainSessionName };
+          openWorkspaceSharedTargetRef.current(requiredEntry, selectedServerId, aggMatch.mainSessionName);
+          return false;
+        }
+      }
+      if (selectedServerId && !aggregateViewActiveRef.current) {
+        persistActiveSessionBeforeLeave(selectedServerId, activeSessionRef.current, selectedShareTargetRef.current);
+      }
+      setShowTaskMode(false);
+      setManualDashboard(false);
+      setAggregateViewActive(true);
+      setWorkspaceFailedTarget(null);
+      lastAggregateTargetRef.current = { serverId: aggMatch.serverId, sessionName: aggMatch.mainSessionName };
+      pendingAggregateTargetRef.current = null;
+      navigateToSession(pendingNav.session, pendingNav.quote, {
+        ...navOptions,
+        preserveSingleServerMemory: true,
+      });
+      return true;
+    };
+
     if (origin) {
       if (!auth || !serversLoaded || !selectedServerId || !servers.some((s) => s.id === selectedServerId)) return;
       const target = resolveNavigationSubSession(pendingNav.session, subSessions);
@@ -14694,7 +14840,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (target.isSubSession) {
         if (!subSessionsAuthoritativelyLoaded) return;
         if (target.sub) {
-          navigateToSession(pendingNav.session, pendingNav.quote, navOptions);
+          if (!applyResolvedPendingNav(navOptions, target.sub)) return;
           updatePendingNav(null);
           if (origin.kind === 'session' && activeNativeProSessionTapRef.current?.nonce === origin.nonce) {
             activeNativeProSessionTapRef.current = null;
@@ -14722,7 +14868,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         selectedServerId,
       );
       if (existsInMain) {
-        navigateToSession(pendingNav.session, pendingNav.quote, navOptions);
+        if (!applyResolvedPendingNav(navOptions)) return;
         updatePendingNav(null);
         if (origin.kind === 'session' && activeNativeProSessionTapRef.current?.nonce === origin.nonce) {
           activeNativeProSessionTapRef.current = null;
@@ -14754,13 +14900,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     };
     if (target.isSubSession) {
       if (!target.sub) return;
-      navigateToSession(pendingNav.session, pendingNav.quote, navOptions);
+      if (!applyResolvedPendingNav(navOptions, target.sub)) return;
       updatePendingNav(null);
       return;
     }
     const existsInMain = sessions.some((s) => s.name === pendingNav.session);
     if (existsInMain) {
-      navigateToSession(pendingNav.session, pendingNav.quote, navOptions);
+      if (!applyResolvedPendingNav(navOptions)) return;
       updatePendingNav(null);
       return;
     }
@@ -14779,17 +14925,24 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     navigableMainSessions,
     navigateToSession,
     pendingNav,
+    persistActiveSessionBeforeLeave,
     resolveNavigationSubSession,
     selectedServerId,
     servers,
     serversLoaded,
     sessions,
     sessionsLoaded,
+    setAggregateViewActive,
+    setWorkspaceFailedTarget,
+    sharedEntriesLoaded,
     shouldRestoreUnconfirmedOrEmptyTab,
+    showErrorToast,
     subSessions,
     subSessionsAuthoritativelyLoaded,
+    trans,
     updatePendingNav,
     updatePendingProVoice,
+    workspaceFailedTarget,
   ]);
 
   // Safety timeout: if pending nav isn't resolved within timeoutMs (default 8s), clear it and fall back cleanly.
@@ -14827,12 +14980,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     rawPrefill?: string,
     timeoutMs?: number,
     nativeProOrigin?: NativeProOrigin,
+    options?: { preferWorkspaceAggregate?: boolean },
   ) => {
     if (nativeProOrigin && !isNativeProOriginActive(nativeProOrigin)) {
       return;
     }
-    const sid = typeof targetServerId === 'string' && targetServerId.trim() ? targetServerId : null;
-    const session = typeof targetSession === 'string' && targetSession.trim() ? targetSession : null;
+    const sid = typeof targetServerId === 'string' && targetServerId.trim() ? targetServerId.trim() : null;
+    const session = typeof targetSession === 'string' && targetSession.trim() ? targetSession.trim() : null;
+    const preferWorkspaceAggregate = Boolean(options?.preferWorkspaceAggregate);
     const needsServerSwitch = Boolean(sid) && (
       sid !== selectedServerIdRef.current
       || selectedSharedEntryId !== null
@@ -14854,6 +15009,77 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           : null)
     );
 
+    const queuePendingNavWithCollapse = (opts?: {
+      awaitingTargetDispatch?: boolean;
+      preferAggregate?: boolean;
+    }) => {
+      setPendingTaskQuote(null);
+      if (session) {
+        updatePendingNav({
+          serverId: scopedServerId,
+          session,
+          quote,
+          ...(rawPrefill ? { rawPrefill } : {}),
+          ...(taskQuote ? { taskQuote } : {}),
+          ...(resolvedCollapseTarget ? { collapseTarget: resolvedCollapseTarget } : {}),
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          ...(nativeProOrigin ? { nativeProOrigin } : {}),
+          ...(opts?.preferAggregate ? { preferWorkspaceAggregate: true } : {}),
+          ...(opts?.awaitingTargetDispatch ? { awaitingTargetDispatch: true } : {}),
+        });
+        if (resolvedCollapseTarget && !isPendingTaskPanelCollapseConfirmed(resolvedCollapseTarget.nonce)) {
+          recordPendingTaskPanelCollapse(resolvedCollapseTarget);
+          setPendingTaskPanelCollapse(resolvedCollapseTarget);
+        } else {
+          clearPendingTaskPanelCollapse(resolvedCollapseTarget?.nonce);
+          setPendingTaskPanelCollapse((prev) => (resolvedCollapseTarget && prev?.nonce === resolvedCollapseTarget.nonce ? null : (resolvedCollapseTarget ? prev : null)));
+        }
+      } else {
+        updatePendingNav(null);
+        clearPendingTaskPanelCollapse();
+        setPendingTaskPanelCollapse(null);
+      }
+    };
+
+    if (preferWorkspaceAggregate && session && !serversLoadedRef.current && sid && !serversRef.current.some((s) => s.id === sid)) {
+      queuePendingNavWithCollapse({ awaitingTargetDispatch: true, preferAggregate: true });
+      return;
+    }
+
+    const subCandidates = scopedServerId
+      ? (scopedServerId === selectedServerIdRef.current
+          ? mergedSubSessionsRef.current
+          : [...(visitedSharedSubSessionsByServerRef.current.get(scopedServerId)?.values() ?? [])])
+      : undefined;
+    const aggregateMatch: WorkspaceAggregateSessionMatch | null = (
+      preferWorkspaceAggregate && scopedServerId && session
+        ? resolveWorkspaceAggregateTargetForSession(
+            workspaceAggregateItemsRef.current,
+            scopedServerId,
+            session,
+            subCandidates,
+          )
+        : null
+    );
+    const targetIsSharedServer = Boolean(
+      scopedServerId
+      && serversLoadedRef.current
+      && isWorkspaceSharedServerNavRef.current(scopedServerId),
+    );
+
+    const enterWorkspaceAggregateState = (match: WorkspaceAggregateSessionMatch) => {
+      if (!aggregateViewActiveRef.current) {
+        persistActiveSessionBeforeLeave(
+          selectedServerIdRef.current,
+          activeSessionRef.current,
+          selectedShareTargetRef.current,
+        );
+      }
+      setAggregateViewActive(true);
+      setWorkspaceFailedTarget(null);
+      lastAggregateTargetRef.current = { serverId: match.serverId, sessionName: match.mainSessionName };
+    };
+
     const nativeTargetReady = nativeProOrigin
       ? Boolean(
           scopedServerId
@@ -14874,31 +15100,167 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         )
       : Boolean(scopedServerId && !needsServerSwitch && sessionsLoadedRef.current);
 
-    if (needsServerSwitch || (session && !nativeTargetReady)) {
-      setPendingTaskQuote(null);
-      if (session) {
-        updatePendingNav({
-          serverId: scopedServerId,
-          session,
-          quote,
-          ...(rawPrefill ? { rawPrefill } : {}),
-          ...(taskQuote ? { taskQuote } : {}),
-          ...(resolvedCollapseTarget ? { collapseTarget: resolvedCollapseTarget } : {}),
-          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-          ...(nativeProOrigin ? { nativeProOrigin } : {}),
-        });
-        if (resolvedCollapseTarget && !isPendingTaskPanelCollapseConfirmed(resolvedCollapseTarget.nonce)) {
-          recordPendingTaskPanelCollapse(resolvedCollapseTarget);
-          setPendingTaskPanelCollapse(resolvedCollapseTarget);
-        } else {
-          clearPendingTaskPanelCollapse(resolvedCollapseTarget?.nonce);
-          setPendingTaskPanelCollapse((prev) => (resolvedCollapseTarget && prev?.nonce === resolvedCollapseTarget.nonce ? null : (resolvedCollapseTarget ? prev : null)));
+    if (aggregateMatch) {
+      if (targetIsSharedServer) {
+        if (!sharedEntriesLoadedRef.current) {
+          queuePendingNavWithCollapse({ preferAggregate: true });
+          return;
         }
-      } else {
-        updatePendingNav(null);
-        clearPendingTaskPanelCollapse();
-        setPendingTaskPanelCollapse(null);
+        const resolvedSharedEntry = resolveSharedEntryForWorkspaceSession(
+          sharedEntriesRef.current,
+          aggregateMatch.serverId,
+          aggregateMatch.mainSessionName,
+          aggregateMatch.serverId === selectedServerIdRef.current ? mergedSubSessionsRef.current : undefined,
+          deniedSharedEntryIdsRef.current,
+        );
+        if (!resolvedSharedEntry) {
+          enterWorkspaceAggregateState(aggregateMatch);
+          pendingAggregateTargetRef.current = null;
+          workspaceAutoAttemptBlockedRef.current.add(
+            workspaceAggregateItemKey(aggregateMatch.serverId, aggregateMatch.mainSessionName),
+          );
+          setWorkspaceFailedTarget({
+            serverId: aggregateMatch.serverId,
+            sessionName: aggregateMatch.mainSessionName,
+            reason: 'denied',
+          });
+          updatePendingNav(null);
+          clearPendingTaskPanelCollapse();
+          setPendingTaskPanelCollapse(null);
+          setPendingTaskQuote(null);
+          if (nativeProOrigin?.kind === 'session' && activeNativeProSessionTapRef.current?.nonce === nativeProOrigin.nonce) {
+            activeNativeProSessionTapRef.current = null;
+          } else if (nativeProOrigin?.kind === 'voice') {
+            updatePendingProVoice((prev) => (prev?.nonce === nativeProOrigin.nonce ? null : prev));
+          }
+          showErrorToast(trans('workspace.session_missing'));
+          return;
+        }
+        enterWorkspaceAggregateState(aggregateMatch);
+        const alreadyOpenSameSharedEntry = Boolean(
+          aggregateMatch.serverId === selectedServerIdRef.current
+          && selectedShareTargetRef.current !== null
+          && selectedSharedEntryIdRef.current === resolvedSharedEntry.id,
+        );
+        const sharedSubReady = !session || !isSubSessionName(session) || Boolean(resolveNavigationSubSession(session, subSessionsRef.current).sub);
+        if (alreadyOpenSameSharedEntry && sessionsLoadedRef.current && sharedSubReady) {
+          pendingAggregateTargetRef.current = null;
+          updatePendingNav(null);
+          if (session) {
+            navigateToSession(session, quote, {
+              ...(rawPrefill ? { rawPrefill } : {}),
+              ...(taskQuote ? { taskQuote } : {}),
+              ...(resolvedCollapseTarget ? { collapseTarget: resolvedCollapseTarget } : {}),
+              ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+              ...(nativeProOrigin ? { nativeProOrigin } : {}),
+              preserveSingleServerMemory: true,
+            });
+            if (nativeProOrigin?.kind === 'session' && activeNativeProSessionTapRef.current?.nonce === nativeProOrigin.nonce) {
+              activeNativeProSessionTapRef.current = null;
+            }
+          }
+          return;
+        }
+        queuePendingNavWithCollapse({ preferAggregate: true });
+        if (!alreadyOpenSameSharedEntry) {
+          openWorkspaceSharedTargetRef.current(resolvedSharedEntry, aggregateMatch.serverId, aggregateMatch.mainSessionName);
+        }
+        return;
       }
+
+      enterWorkspaceAggregateState(aggregateMatch);
+      if (needsServerSwitch || (session && !nativeTargetReady)) {
+        pendingAggregateTargetRef.current = {
+          serverId: aggregateMatch.serverId,
+          sessionName: aggregateMatch.mainSessionName,
+        };
+        queuePendingNavWithCollapse({ preferAggregate: true });
+        if (needsServerSwitch && sid) {
+          void handleSelectServer(sid, undefined, {
+            targetSessionName: aggregateMatch.mainSessionName,
+            preserveAggregateView: true,
+            skipLeavePersist: true,
+          });
+        }
+        return;
+      }
+      pendingAggregateTargetRef.current = null;
+    } else if (preferWorkspaceAggregate && session) {
+      const mayResolveAsAggregateSub = Boolean(
+        scopedServerId
+        && isSubSessionName(session)
+        && workspaceAggregateItemsRef.current.some((item) => item.serverId === scopedServerId)
+        && (
+          needsServerSwitch
+          || authoritativeSubSessionsServerIdRef.current !== scopedServerId
+          || !resolveNavigationSubSession(session, subSessionsRef.current).sub
+        ),
+      );
+      if (!mayResolveAsAggregateSub && aggregateViewActiveRef.current) {
+        pendingAggregateTargetRef.current = null;
+        setAggregateViewActive(false);
+      }
+      if (mayResolveAsAggregateSub && !needsServerSwitch) {
+        queuePendingNavWithCollapse({ preferAggregate: true });
+        return;
+      }
+      if (mayResolveAsAggregateSub && needsServerSwitch && sid) {
+        if (targetIsSharedServer) {
+          if (!sharedEntriesLoadedRef.current) {
+            queuePendingNavWithCollapse({ awaitingTargetDispatch: true, preferAggregate: true });
+            return;
+          }
+          const subIdMatch = session.match(/^deck_sub_(.+)$/);
+          const directSubShare = subIdMatch
+            ? findSharedEntryForServerSubSession(
+                sharedEntriesRef.current,
+                sid,
+                subIdMatch[1]!,
+                deniedSharedEntryIdsRef.current,
+              )
+            : null;
+          const wholeShare = hasWholeServerShareGrant(sharedEntriesRef.current, sid, deniedSharedEntryIdsRef.current)
+            ? resolveSharedEntryForWorkspaceSession(
+                sharedEntriesRef.current,
+                sid,
+                workspaceAggregateItemsRef.current.find((item) => item.serverId === sid)?.sessionName ?? '',
+                undefined,
+                deniedSharedEntryIdsRef.current,
+              )
+            : null;
+          const shareToOpen = wholeShare ?? directSubShare;
+          if (shareToOpen) {
+            queuePendingNavWithCollapse({ preferAggregate: true });
+            if (shareToOpen.target.kind === 'server') {
+              const candidateMain = workspaceAggregateItemsRef.current.find((item) => item.serverId === sid)?.sessionName ?? session;
+              openWorkspaceSharedTargetRef.current(shareToOpen, sid, candidateMain);
+            } else {
+              void handleOpenSharedEntryLatestRef.current?.(shareToOpen, {
+                openSubSessionId: subIdMatch?.[1],
+                preserveAggregateView: aggregateViewActiveRef.current,
+              });
+            }
+            return;
+          }
+        }
+        queuePendingNavWithCollapse({ preferAggregate: true });
+        void handleSelectServer(sid, undefined, aggregateViewActiveRef.current
+          ? { preserveAggregateView: true, skipLeavePersist: true }
+          : undefined);
+        return;
+      }
+    }
+
+    if (needsServerSwitch || (session && !nativeTargetReady)) {
+      queuePendingNavWithCollapse({
+        preferAggregate: Boolean(
+          preferWorkspaceAggregate
+          && session
+          && isSubSessionName(session)
+          && scopedServerId
+          && workspaceAggregateItemsRef.current.some((item) => item.serverId === scopedServerId),
+        ),
+      });
       if (needsServerSwitch && sid) {
         void handleSelectServer(sid);
       }
@@ -14933,6 +15295,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         ...(resolvedCollapseTarget ? { collapseTarget: resolvedCollapseTarget } : {}),
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
         ...(nativeProOrigin ? { nativeProOrigin } : {}),
+        ...(aggregateMatch ? { preserveSingleServerMemory: true } : {}),
       });
       if (nativeProOrigin?.kind === 'session' && activeNativeProSessionTapRef.current?.nonce === nativeProOrigin.nonce) {
         activeNativeProSessionTapRef.current = null;
@@ -14947,9 +15310,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     handleSelectServer,
     isNativeProOriginActive,
     navigateToSession,
+    persistActiveSessionBeforeLeave,
     resolveNavigationSubSession,
     selectedShareTarget,
     selectedSharedEntryId,
+    setAggregateViewActive,
+    setWorkspaceFailedTarget,
+    showErrorToast,
+    trans,
     updatePendingNav,
     updatePendingProVoice,
   ]);
@@ -15001,7 +15369,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           return;
         }
         updatePendingProRoute(null);
-        if (!servers.some((s) => s.id === targetServerId)) {
+        const knownServer = servers.some((s) => s.id === targetServerId)
+          || unifiedServersNavRef.current.some((s) => s.id === targetServerId)
+          || Boolean(
+            targetSession && resolveWorkspaceAggregateTargetForSession(
+              workspaceAggregateItemsRef.current,
+              targetServerId,
+              targetSession,
+              undefined,
+            ),
+          );
+        if (!knownServer) {
           activeNativeProSessionTapRef.current = null;
           return;
         }
@@ -15014,6 +15392,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           undefined,
           PRO_NATIVE_INTENT_TIMEOUT_MS,
           targetSession ? { kind: 'session', nonce: routeNonce, userId: auth.userId } : undefined,
+          { preferWorkspaceAggregate: true },
         );
         return;
       }
@@ -15033,6 +15412,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           undefined,
           PRO_NATIVE_INTENT_TIMEOUT_MS,
           { kind: 'session', nonce: routeNonce, userId: auth.userId },
+          { preferWorkspaceAggregate: true },
         );
       }
       return;
@@ -15071,6 +15451,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           undefined,
           PRO_NATIVE_INTENT_TIMEOUT_MS,
           mainMatch.sessionName ? { kind: 'session', nonce: routeNonce, userId: auth.userId } : undefined,
+          { preferWorkspaceAggregate: true },
         );
         return;
       }
@@ -15092,6 +15473,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           undefined,
           PRO_NATIVE_INTENT_TIMEOUT_MS,
           subMatch.sessionName ? { kind: 'session', nonce: routeNonce, userId: auth.userId } : undefined,
+          { preferWorkspaceAggregate: true },
         );
         return;
       }
@@ -15113,6 +15495,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           undefined,
           PRO_NATIVE_INTENT_TIMEOUT_MS,
           fullMatch.sessionName ? { kind: 'session', nonce: routeNonce, userId: auth.userId } : undefined,
+          { preferWorkspaceAggregate: true },
         );
       } else {
         activeNativeProSessionTapRef.current = null;
@@ -15163,6 +15546,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         undefined,
         PRO_NATIVE_INTENT_TIMEOUT_MS,
         { kind: 'voice', nonce: dispatchedNonce, userId: auth.userId },
+        { preferWorkspaceAggregate: true },
       );
       return;
     }
@@ -15181,6 +15565,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       undefined,
       PRO_NATIVE_INTENT_TIMEOUT_MS,
       { kind: 'voice', nonce: dispatchedNonce, userId: auth.userId },
+      { preferWorkspaceAggregate: true },
     );
   }, [
     auth,
@@ -15218,7 +15603,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // Push notification tap → navigate to the right server + session.
   useEffect(() => {
     const handler = (e: Event) => {
-      const { serverId: sid, session, quote, taskContext, taskPanelCollapseNonce } = (e as CustomEvent).detail ?? {};
+      const { serverId: sid, session, quote, taskContext, taskPanelCollapseNonce, preferWorkspaceAggregate } = (e as CustomEvent).detail ?? {};
       let nextTaskQuote: PendingTaskQuotePayload | undefined;
       const cleanTitle = (taskContext as GlobalTaskJumpContext | undefined)?.title?.trim() ?? '';
       let collapseTarget: PendingTaskPanelCollapseTarget | undefined;
@@ -15251,6 +15636,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         quote as string | undefined,
         nextTaskQuote,
         collapseTarget,
+        undefined,
+        undefined,
+        undefined,
+        preferWorkspaceAggregate === true ? { preferWorkspaceAggregate: true } : undefined,
       );
     };
     window.addEventListener('deck:navigate', handler);
@@ -15389,12 +15778,73 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (intent.kind === 'voice') {
       if (!serversLoaded) return;
       if (intent.serverId && intent.serverId !== selectedServerId) {
-        if (!servers.some((s) => s.id === intent.serverId)) {
+        const aggMatch = intent.sessionName
+          ? resolveWorkspaceAggregateTargetForSession(
+              workspaceAggregateItemsRef.current,
+              intent.serverId,
+              intent.sessionName,
+              undefined,
+            )
+          : null;
+        const isSharedTarget = isWorkspaceSharedServerNavRef.current(intent.serverId);
+        const knownServer = servers.some((s) => s.id === intent.serverId)
+          || unifiedServersNavRef.current.some((s) => s.id === intent.serverId)
+          || Boolean(aggMatch && isSharedTarget);
+        if (!knownServer) {
           consumePendingExternalDeepLink();
           return;
         }
+        if (isSharedTarget) {
+          if (!sharedEntriesLoaded) return;
+          consumePendingExternalDeepLink();
+          dismissNotificationBlockingViews();
+          const nextNonce = ++proVoiceNonceRef.current;
+          updatePendingProVoice({
+            serverId: intent.serverId,
+            sessionName: intent.sessionName,
+            userId: auth.userId ?? null,
+            nonce: nextNonce,
+          });
+          navigateToTargetServerAndSession(
+            intent.serverId,
+            intent.sessionName,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            { preferWorkspaceAggregate: true },
+          );
+          return;
+        }
         dismissNotificationBlockingViews();
-        void handleSelectServer(intent.serverId);
+        if (aggMatch) {
+          if (!aggregateViewActiveRef.current) {
+            persistActiveSessionBeforeLeave(selectedServerIdRef.current, activeSessionRef.current, selectedShareTargetRef.current);
+          }
+          setAggregateViewActive(true);
+          setWorkspaceFailedTarget(null);
+          lastAggregateTargetRef.current = { serverId: aggMatch.serverId, sessionName: aggMatch.mainSessionName };
+          pendingAggregateTargetRef.current = { serverId: aggMatch.serverId, sessionName: aggMatch.mainSessionName };
+          void handleSelectServer(intent.serverId, undefined, {
+            targetSessionName: aggMatch.mainSessionName,
+            preserveAggregateView: true,
+            skipLeavePersist: true,
+          });
+        } else if (
+          intent.sessionName
+          && isSubSessionName(intent.sessionName)
+          && aggregateViewActiveRef.current
+          && workspaceAggregateItemsRef.current.some((item) => item.serverId === intent.serverId)
+        ) {
+          void handleSelectServer(intent.serverId, undefined, {
+            preserveAggregateView: true,
+            skipLeavePersist: true,
+          });
+        } else {
+          void handleSelectServer(intent.serverId);
+        }
         return;
       }
       if (!intent.serverId && !selectedServerId) {
@@ -15419,7 +15869,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         nonce: nextNonce,
       });
       if (intent.sessionName || intent.serverId) {
-        navigateToTargetServerAndSession(intent.serverId, intent.sessionName);
+        navigateToTargetServerAndSession(
+          intent.serverId,
+          intent.sessionName,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          { preferWorkspaceAggregate: true },
+        );
       }
       return;
     }
@@ -15427,12 +15887,68 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (intent.kind === 'session') {
       if (!serversLoaded) return;
       if (intent.serverId && intent.serverId !== selectedServerId) {
-        if (!servers.some((s) => s.id === intent.serverId)) {
+        const aggMatch = intent.sessionName
+          ? resolveWorkspaceAggregateTargetForSession(
+              workspaceAggregateItemsRef.current,
+              intent.serverId,
+              intent.sessionName,
+              undefined,
+            )
+          : null;
+        const isSharedTarget = isWorkspaceSharedServerNavRef.current(intent.serverId);
+        const knownServer = servers.some((s) => s.id === intent.serverId)
+          || unifiedServersNavRef.current.some((s) => s.id === intent.serverId)
+          || Boolean(aggMatch && isSharedTarget);
+        if (!knownServer) {
           consumePendingExternalDeepLink();
           return;
         }
+        if (isSharedTarget) {
+          if (!sharedEntriesLoaded) return;
+          consumePendingExternalDeepLink();
+          navigateToTargetServerAndSession(
+            intent.serverId,
+            intent.sessionName ?? null,
+            undefined,
+            undefined,
+            undefined,
+            intent.prefill ?? undefined,
+            undefined,
+            undefined,
+            { preferWorkspaceAggregate: true },
+          );
+          if (intent.mountRemoteDesktopTargetId) {
+            handleOpenRemoteDesktopRef(intent.mountRemoteDesktopTargetId);
+          }
+          return;
+        }
         dismissNotificationBlockingViews();
-        void handleSelectServer(intent.serverId);
+        if (aggMatch) {
+          if (!aggregateViewActiveRef.current) {
+            persistActiveSessionBeforeLeave(selectedServerIdRef.current, activeSessionRef.current, selectedShareTargetRef.current);
+          }
+          setAggregateViewActive(true);
+          setWorkspaceFailedTarget(null);
+          lastAggregateTargetRef.current = { serverId: aggMatch.serverId, sessionName: aggMatch.mainSessionName };
+          pendingAggregateTargetRef.current = { serverId: aggMatch.serverId, sessionName: aggMatch.mainSessionName };
+          void handleSelectServer(intent.serverId, undefined, {
+            targetSessionName: aggMatch.mainSessionName,
+            preserveAggregateView: true,
+            skipLeavePersist: true,
+          });
+        } else if (
+          intent.sessionName
+          && isSubSessionName(intent.sessionName)
+          && aggregateViewActiveRef.current
+          && workspaceAggregateItemsRef.current.some((item) => item.serverId === intent.serverId)
+        ) {
+          void handleSelectServer(intent.serverId, undefined, {
+            preserveAggregateView: true,
+            skipLeavePersist: true,
+          });
+        } else {
+          void handleSelectServer(intent.serverId);
+        }
         return;
       }
       if (!intent.serverId && !selectedServerId) {
@@ -15461,6 +15977,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           undefined,
           undefined,
           intent.prefill ?? undefined,
+          undefined,
+          undefined,
+          { preferWorkspaceAggregate: true },
         );
       } else {
         dismissNotificationBlockingViews();
@@ -15483,10 +16002,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     openCloudDocPreview,
     openRemoteDesktopWall,
     pendingExternalDeepLinks,
+    persistActiveSessionBeforeLeave,
     selectedServerId,
     servers,
     serversLoaded,
     sessionsLoaded,
+    setAggregateViewActive,
+    setWorkspaceFailedTarget,
+    sharedEntriesLoaded,
     updatePendingExternalDeepLinks,
     updatePendingProVoice,
   ]);
@@ -15523,7 +16046,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     recordPendingTaskPanelCollapse(collapseTarget);
     setPendingTaskPanelCollapse(collapseTarget);
     window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT));
-    navigateToTargetServerAndSession(targetServerId, targetSessionName, undefined, nextTaskQuote, collapseTarget);
+    navigateToTargetServerAndSession(
+      targetServerId,
+      targetSessionName,
+      undefined,
+      nextTaskQuote,
+      collapseTarget,
+      undefined,
+      undefined,
+      undefined,
+      { preferWorkspaceAggregate: true },
+    );
   }, [dismissNotificationBlockingViews, i18n?.language, i18n?.resolvedLanguage, navigateToTargetServerAndSession]);
 
   const handlePairSplit = useCallback((detail: {
@@ -16733,6 +17266,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       || (!ownedServerIdsRef.current.has(serverId) && !companionServerIdsRef.current.has(serverId)),
     );
   }, []);
+  isWorkspaceSharedServerNavRef.current = isWorkspaceSharedServer;
 
   const invalidateWorkspacePendingForTarget = useCallback((serverId: string, sessionName: string) => {
     workspaceAutoAttemptBlockedRef.current.delete(workspaceAggregateItemKey(serverId, sessionName));
@@ -17204,6 +17738,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (activeInFlight && hasWorkspaceAggregateItem(latestItems, activeInFlight.serverId, activeInFlight.sessionName)) {
       return;
     }
+    if (pendingNav !== null || pendingNavRef.current?.preferWorkspaceAggregate || pendingExternalDeepLinks.length > 0) {
+      return;
+    }
     const activePending = pendingAggregateTargetRef.current;
     if (
       activePending
@@ -17265,6 +17802,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     invalidateWorkspacePendingForTarget,
     setActiveSession,
     selectAggregateTab,
+    pendingNav,
+    pendingExternalDeepLinks,
   ]);
 
   useEffect(() => {
@@ -17291,7 +17830,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           (t) => t.serverId === selectedServerIdRef.current && t.sessionName === activeSessionRef.current,
         )
       : false;
-    if (!currentValid && resolvedAggregateTabs.length > 0) {
+    if (!currentValid && resolvedAggregateTabs.length > 0 && pendingNav === null && !pendingNavRef.current && !pendingAggregateTargetRef.current && !workspaceOpenInFlightRef.current && pendingExternalDeepLinks.length === 0) {
       const target = resolvedAggregateTabs.find((t) => !t.serverMissing && !t.sessionMissing)
         ?? resolvedAggregateTabs.find((t) => !t.serverMissing)
         ?? resolvedAggregateTabs[0];

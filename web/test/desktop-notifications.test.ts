@@ -219,7 +219,7 @@ describe('desktop-notifications', () => {
     notif!.onclick?.call(notif as unknown as Notification, new Event('click'));
 
     expect(window.focus).toHaveBeenCalledTimes(1);
-    expect(navEvents).toEqual([{ serverId: 'srv-2', session: 'deck_other_brain' }]);
+    expect(navEvents).toEqual([{ serverId: 'srv-2', session: 'deck_other_brain', preferWorkspaceAggregate: true }]);
     expect(refreshEvents.length).toBeGreaterThanOrEqual(1);
     expect(notif!.close).toHaveBeenCalledTimes(1);
   });
