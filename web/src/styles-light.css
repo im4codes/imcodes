@@ -682,98 +682,34 @@ html[data-theme="light"] .tab.active .tab-server-badge {
   color: #0369a1;
 }
 
-/* Aggregated Workbench per-server refined accent borders & badges in Light Mode */
-html[data-theme="light"] .tab-bar.is-workspace-aggregate .tab[data-server-color-slot],
-html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot],
-html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot]:not(.incognito),
-html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab[data-server-color-slot],
-html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab[data-server-color-slot]:not(.incognito),
-html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab.brain[data-server-color-slot]:not(.incognito),
-html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab.brain[data-server-color-slot]:not(.incognito) {
-  color: #1e293b;
-  text-shadow: none;
-  border-color: rgba(var(--agg-server-rgb), 0.55);
-  background-color: #ffffff;
-  background-image: linear-gradient(180deg, rgba(var(--agg-server-rgb), 0.12) 0%, #ffffff 100%);
-  box-shadow: inset 0 2px 0 rgba(var(--agg-server-rgb), 0.78), var(--light-shadow-sm);
-}
-
-html[data-theme="light"] .tab-bar.is-workspace-aggregate .tab[data-server-color-slot]:hover,
-html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot]:hover,
-html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot]:not(.incognito):hover,
-html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab.brain[data-server-color-slot]:not(.incognito):hover {
-  color: #0f172a;
-  border-color: rgba(var(--agg-server-rgb), 0.78);
-  background-color: #ffffff;
-  background-image: linear-gradient(180deg, rgba(var(--agg-server-rgb), 0.16) 0%, #ffffff 100%);
-  box-shadow: inset 0 2px 0 rgba(var(--agg-server-rgb), 0.90), 0 2px 6px rgba(var(--agg-server-rgb), 0.16);
-}
-
-html[data-theme="light"] .tab-bar.is-workspace-aggregate .tab[data-server-color-slot].active,
-html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot].active,
-html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot].active:not(.incognito),
-html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab.brain[data-server-color-slot].active:not(.incognito),
-html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab[data-server-color-slot].active,
-html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab[data-server-color-slot].active:not(.incognito),
-html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab.brain[data-server-color-slot].active:not(.incognito),
-html[data-theme="light"].pro-unlocked .layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot].active,
-html[data-theme="light"].pro-unlocked .layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot].active:not(.incognito),
-html[data-theme="light"].pro-unlocked .layout .tab-bar.is-workspace-aggregate .tab.brain[data-server-color-slot].active:not(.incognito),
-html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab[data-server-color-slot].active:not(.incognito),
-html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab.brain[data-server-color-slot].active:not(.incognito) {
-  color: #0f172a;
-  text-shadow: none;
-  border-color: rgba(var(--agg-server-rgb), 0.88);
-  border-bottom-color: rgb(var(--agg-server-rgb));
-  background-color: #ffffff;
-  background-image: linear-gradient(180deg, rgba(var(--agg-server-rgb), 0.18) 0%, #ffffff 100%);
-  box-shadow: inset 0 2px 0 rgb(var(--agg-server-rgb)), 0 2px 8px rgba(var(--agg-server-rgb), 0.18);
-}
-
-html[data-theme="light"] .tab-bar.is-workspace-aggregate .tab[data-server-color-slot].active::before,
-html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot].active::before,
-html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab.brain[data-server-color-slot].active::before,
-html[data-theme="light"].pro-unlocked .layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot].active::before,
-html[data-theme="light"].pro-unlocked .layout .tab-bar.is-workspace-aggregate .tab.brain[data-server-color-slot].active::before {
-  display: block;
-  background: rgb(var(--agg-server-rgb));
-  box-shadow: none;
-}
-
-html[data-theme="light"] .tab-bar.is-workspace-aggregate .tab[data-server-color-slot] .tab-server-badge,
-html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot] .tab-server-badge,
-html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab[data-server-color-slot] .tab-server-badge {
+/* Aggregated Workbench per-server refined accent badges in Light Mode */
+html[data-theme="light"] .tab-bar.is-workspace-aggregate .tab-server-badge[data-server-color-slot],
+html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab-server-badge[data-server-color-slot],
+html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab-server-badge[data-server-color-slot] {
   color: #1e293b;
   background: rgba(var(--agg-server-rgb), 0.14);
-  border-color: rgba(var(--agg-server-rgb), 0.45);
+  border-color: rgba(var(--agg-server-rgb), 0.48);
 }
 
-html[data-theme="light"] .tab-bar.is-workspace-aggregate .tab[data-server-color-slot].active .tab-server-badge,
-html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot].active .tab-server-badge,
-html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab[data-server-color-slot].active .tab-server-badge,
-html[data-theme="light"].pro-unlocked .layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot].active .tab-server-badge {
+html[data-theme="light"] .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot],
+html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot],
+html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot],
+html[data-theme="light"].pro-unlocked .layout .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot],
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot] {
   color: #0f172a;
   background: rgba(var(--agg-server-rgb), 0.22);
-  border-color: rgba(var(--agg-server-rgb), 0.68);
+  border-color: rgba(var(--agg-server-rgb), 0.72);
 }
 
-html[data-theme="light"] .tab-bar.is-workspace-aggregate .tab[data-server-color-slot].tab-workspace-offline,
-html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot].tab-workspace-offline,
-html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot].tab-workspace-offline:not(.incognito),
-html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab[data-server-color-slot].tab-workspace-offline:not(.incognito) {
+html[data-theme="light"] .tab-bar.is-workspace-aggregate .tab-server-badge[data-server-color-slot].is-offline,
+html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab-server-badge[data-server-color-slot].is-offline,
+html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab-server-badge[data-server-color-slot].is-offline,
+html[data-theme="light"] .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot].is-offline,
+html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot].is-offline,
+html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot].is-offline {
   color: #334155;
+  background: rgba(var(--agg-server-rgb), 0.09);
   border-color: rgba(var(--agg-server-rgb), 0.36);
-  background-color: #f8fafc;
-  background-image: linear-gradient(180deg, rgba(var(--agg-server-rgb), 0.08) 0%, #f8fafc 100%);
-  box-shadow: inset 0 1.5px 0 rgba(var(--agg-server-rgb), 0.50);
-}
-
-html[data-theme="light"] .tab-bar.is-workspace-aggregate .tab[data-server-color-slot] .tab-server-badge.is-offline,
-html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot] .tab-server-badge.is-offline,
-html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab[data-server-color-slot] .tab-server-badge.is-offline {
-  color: #334155;
-  background: rgba(var(--agg-server-rgb), 0.10);
-  border-color: rgba(var(--agg-server-rgb), 0.34);
 }
 
 html[data-theme="light"] .session-tab-seq,

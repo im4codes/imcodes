@@ -1,11 +1,12 @@
 /**
- * Deterministic, collision-avoiding per-server accent palette for Aggregated Workbench tabs.
+ * Deterministic, collision-avoiding per-server accent palette for Aggregated Workbench server badges.
  *
- * Colors are hand-tuned jewel tones for dark-glass surfaces:
+ * Colors are restrained mineral/metallic editorial tones with wide perceptual separation
+ * (zero harsh primary reds/greens and zero near-duplicate pinks):
  * - Same `serverId` always hashes to the same preferred slot (FNV-1a 32-bit).
  * - Distinct `serverId`s present together are allocated canonically sorted by
  *   `(preferredSlot, serverId)` so tab drag-and-drop never swaps server colors,
- *   while guaranteeing distinct colors for up to 12 simultaneous servers.
+ *   while guaranteeing distinct colors for up to 8 simultaneous servers.
  */
 export interface WorkspaceServerAccentColor {
   readonly id: string;
@@ -15,21 +16,17 @@ export interface WorkspaceServerAccentColor {
 }
 
 export const WORKSPACE_AGGREGATE_SERVER_COLOR_PALETTE: readonly WorkspaceServerAccentColor[] = [
-  { id: 'sky', rgb: '56, 189, 248', badgeFg: '#7dd3fc', activeFg: '#e0f2fe' },
-  { id: 'indigo', rgb: '129, 140, 248', badgeFg: '#a5b4fc', activeFg: '#e0e7ff' },
-  { id: 'violet', rgb: '167, 139, 250', badgeFg: '#c4b5fd', activeFg: '#ede9fe' },
-  { id: 'fuchsia', rgb: '232, 121, 249', badgeFg: '#f0abfc', activeFg: '#fae8ff' },
-  { id: 'rose', rgb: '251, 113, 133', badgeFg: '#fda4af', activeFg: '#ffe4e6' },
-  { id: 'orange', rgb: '251, 146, 60', badgeFg: '#fdba74', activeFg: '#ffedd5' },
-  { id: 'amber', rgb: '251, 191, 36', badgeFg: '#fcd34d', activeFg: '#fef3c7' },
-  { id: 'lime', rgb: '163, 230, 53', badgeFg: '#bef264', activeFg: '#ecfccb' },
-  { id: 'emerald', rgb: '52, 211, 153', badgeFg: '#6ee7b7', activeFg: '#d1fae5' },
-  { id: 'teal', rgb: '45, 212, 191', badgeFg: '#5eead4', activeFg: '#ccfbf1' },
-  { id: 'blue', rgb: '96, 165, 250', badgeFg: '#93c5fd', activeFg: '#dbeafe' },
-  { id: 'pink', rgb: '244, 114, 182', badgeFg: '#f9a8d4', activeFg: '#fce7f3' },
+  { id: 'cobalt', rgb: '100, 158, 226', badgeFg: '#b6d4f8', activeFg: '#e2effd' },
+  { id: 'champagne', rgb: '212, 174, 112', badgeFg: '#ebd2a6', activeFg: '#f8ecd6' },
+  { id: 'amethyst', rgb: '164, 138, 224', badgeFg: '#cec0f4', activeFg: '#ebe4fc' },
+  { id: 'aegean', rgb: '90, 174, 184', badgeFg: '#a8dbe2', activeFg: '#daf1f4' },
+  { id: 'copper', rgb: '204, 134, 106', badgeFg: '#e6b9a6', activeFg: '#f6e1d7' },
+  { id: 'sage', rgb: '128, 168, 152', badgeFg: '#b2cfc3', activeFg: '#dfece6' },
+  { id: 'plum', rgb: '188, 134, 176', badgeFg: '#ddb7d5', activeFg: '#f2e0ee' },
+  { id: 'titanium', rgb: '160, 172, 190', badgeFg: '#ccd4e0', activeFg: '#eaeef4' },
 ] as const;
 
-// Coprime to palette length (12) so collision probing jumps across contrasting hues.
+// Coprime to palette length (8) so collision probing jumps across contrasting hues.
 const COLLISION_PROBE_STRIDE = 5;
 
 /** Deterministic unsigned 32-bit FNV-1a hash for server IDs. */

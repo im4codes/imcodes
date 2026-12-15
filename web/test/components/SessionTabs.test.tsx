@@ -2397,10 +2397,10 @@ describe('SessionTabs', () => {
       state: 'idle' as const,
     });
 
-    // 'srv-alpha' and 'srv-11' collide modulo 12, yet must receive distinct slots when co-visible.
+    // 'srv-alpha' and 'srv-4' collide modulo 8, yet must receive distinct slots when co-visible.
     const initialTabs = [
       makeAggTab('srv-alpha', 'deck_a1_brain', 'A1'),
-      makeAggTab('srv-11', 'deck_b1_brain', 'B1', false),
+      makeAggTab('srv-4', 'deck_b1_brain', 'B1', false),
       makeAggTab('srv-alpha', 'deck_a2_brain', 'A2'),
     ];
     const view = render(
@@ -2414,22 +2414,34 @@ describe('SessionTabs', () => {
       />,
     );
 
-    const tabA1 = view.container.querySelector('[data-testid="workspace-tab-server-srv-alpha::deck_a1_brain"]')?.closest('.tab') as HTMLElement;
-    const tabA2 = view.container.querySelector('[data-testid="workspace-tab-server-srv-alpha::deck_a2_brain"]')?.closest('.tab') as HTMLElement;
-    const tabB1 = view.container.querySelector('[data-testid="workspace-tab-server-srv-11::deck_b1_brain"]')?.closest('.tab') as HTMLElement;
+    const badgeA1 = view.container.querySelector('[data-testid="workspace-tab-server-srv-alpha::deck_a1_brain"]') as HTMLElement;
+    const badgeA2 = view.container.querySelector('[data-testid="workspace-tab-server-srv-alpha::deck_a2_brain"]') as HTMLElement;
+    const badgeB1 = view.container.querySelector('[data-testid="workspace-tab-server-srv-4::deck_b1_brain"]') as HTMLElement;
+    const tabA1 = badgeA1.closest('.tab') as HTMLElement;
+    const tabA2 = badgeA2.closest('.tab') as HTMLElement;
+    const tabB1 = badgeB1.closest('.tab') as HTMLElement;
 
-    const slotA1 = tabA1.getAttribute('data-server-color-slot');
-    const slotA2 = tabA2.getAttribute('data-server-color-slot');
-    const slotB1 = tabB1.getAttribute('data-server-color-slot');
+    // Only .tab-server-badge receives server color slot & CSS variables; .tab button stays uncolored
+    for (const tab of [tabA1, tabA2, tabB1]) {
+      expect(tab.hasAttribute('data-server-color-slot')).toBe(false);
+      expect(tab.style.getPropertyValue('--agg-server-rgb')).toBe('');
+      expect(tab.style.getPropertyValue('--agg-server-badge-fg')).toBe('');
+      expect(tab.style.getPropertyValue('--agg-server-active-fg')).toBe('');
+    }
+
+    const slotA1 = badgeA1.getAttribute('data-server-color-slot');
+    const slotA2 = badgeA2.getAttribute('data-server-color-slot');
+    const slotB1 = badgeB1.getAttribute('data-server-color-slot');
     expect(slotA1).toBeTruthy();
     expect(slotA1).toBe(slotA2);
     expect(slotB1).toBeTruthy();
     expect(slotB1).not.toBe(slotA1);
-    expect(tabA1.style.getPropertyValue('--agg-server-rgb')).toBe(tabA2.style.getPropertyValue('--agg-server-rgb'));
-    expect(tabB1.style.getPropertyValue('--agg-server-rgb')).not.toBe(tabA1.style.getPropertyValue('--agg-server-rgb'));
+    expect(badgeA1.style.getPropertyValue('--agg-server-rgb')).toBe(badgeA2.style.getPropertyValue('--agg-server-rgb'));
+    expect(badgeB1.style.getPropertyValue('--agg-server-rgb')).not.toBe(badgeA1.style.getPropertyValue('--agg-server-rgb'));
+    expect(badgeB1.classList.contains('is-offline')).toBe(true);
     expect(tabB1.classList.contains('tab-workspace-offline')).toBe(true);
 
-    // Reordering tabs must preserve each server's color slot unchanged
+    // Reordering tabs must preserve each server badge's color slot unchanged
     view.rerender(
       <SessionTabs
         sessions={[]}
@@ -2440,8 +2452,8 @@ describe('SessionTabs', () => {
         workspaceAggregateMode={{ ...aggHandlers, tabs: [initialTabs[1]!, initialTabs[2]!, initialTabs[0]!] }}
       />,
     );
-    const reorderedA1 = view.container.querySelector('[data-testid="workspace-tab-server-srv-alpha::deck_a1_brain"]')?.closest('.tab') as HTMLElement;
-    const reorderedB1 = view.container.querySelector('[data-testid="workspace-tab-server-srv-11::deck_b1_brain"]')?.closest('.tab') as HTMLElement;
+    const reorderedA1 = view.container.querySelector('[data-testid="workspace-tab-server-srv-alpha::deck_a1_brain"]') as HTMLElement;
+    const reorderedB1 = view.container.querySelector('[data-testid="workspace-tab-server-srv-4::deck_b1_brain"]') as HTMLElement;
     expect(reorderedA1.getAttribute('data-server-color-slot')).toBe(slotA1);
     expect(reorderedB1.getAttribute('data-server-color-slot')).toBe(slotB1);
 
@@ -2458,5 +2470,6 @@ describe('SessionTabs', () => {
     const plainTab = view.container.querySelector('.tab') as HTMLElement;
     expect(plainTab.hasAttribute('data-server-color-slot')).toBe(false);
     expect(plainTab.style.getPropertyValue('--agg-server-rgb')).toBe('');
+    expect(plainTab.querySelector('.tab-server-badge')).toBeNull();
   });
 });

@@ -992,7 +992,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
         const aggServerColor = aggTab && aggregateServerColorMap
           ? aggregateServerColorMap.get(aggTab.serverId.trim()) ?? null
           : null;
-        const aggTabStyle = aggServerColor
+        const aggBadgeStyle = aggServerColor
           ? ({
               '--agg-server-rgb': aggServerColor.rgb,
               '--agg-server-badge-fg': aggServerColor.badgeFg,
@@ -1034,8 +1034,6 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                 class={classes}
                 role="tab"
                 aria-selected={isActive}
-                data-server-color-slot={aggServerColor?.id}
-                style={aggTabStyle}
                 onClick={() => {
                   if (suppressClickReasonRef.current !== null) {
                     clearSuppressNextClick();
@@ -1068,6 +1066,8 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                     <span
                       class={`tab-server-badge${aggTab.serverOnline && !aggTab.serverMissing ? '' : ' is-offline'}`}
                       data-testid={`workspace-tab-server-${aggTab.tabId}`}
+                      data-server-color-slot={aggServerColor?.id}
+                      style={aggBadgeStyle}
                     >
                       {aggServerBadgeText}
                     </span>

@@ -37800,44 +37800,17 @@ html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb:hover {
 .tab-workspace-offline {
   opacity: 0.72;
 }
-.tab-bar.is-workspace-aggregate .tab[data-server-color-slot] {
-  border-color: rgba(var(--agg-server-rgb), 0.46);
-  background: linear-gradient(180deg, rgba(var(--agg-server-rgb), 0.12) 0%, rgba(11, 18, 32, 0.94) 100%);
-  box-shadow: inset 0 2px 0 rgba(var(--agg-server-rgb), 0.78), inset 0 1px 0 rgba(255, 255, 255, 0.05);
-}
-.tab-bar.is-workspace-aggregate .tab[data-server-color-slot]:hover {
-  border-color: rgba(var(--agg-server-rgb), 0.74);
-  background: linear-gradient(180deg, rgba(var(--agg-server-rgb), 0.18) 0%, rgba(14, 23, 40, 0.96) 100%);
-  box-shadow: inset 0 2px 0 rgba(var(--agg-server-rgb), 0.90), 0 0 12px rgba(var(--agg-server-rgb), 0.16);
-}
-.tab-bar.is-workspace-aggregate .tab[data-server-color-slot].active {
-  color: var(--agg-server-active-fg, #f8fafc);
-  border-color: rgba(var(--agg-server-rgb), 0.94);
-  border-bottom-color: rgb(var(--agg-server-rgb));
-  background: linear-gradient(180deg, rgba(var(--agg-server-rgb), 0.24) 0%, rgba(var(--agg-server-rgb), 0.12) 42%, rgba(13, 23, 42, 0.98) 100%);
-  box-shadow: inset 0 2px 0 rgb(var(--agg-server-rgb)), inset 0 8px 16px rgba(var(--agg-server-rgb), 0.14), 0 -2px 14px rgba(var(--agg-server-rgb), 0.22);
-}
-.tab-bar.is-workspace-aggregate .tab[data-server-color-slot].active::before {
-  display: block;
-  background: rgb(var(--agg-server-rgb));
-  box-shadow: 0 0 10px rgba(var(--agg-server-rgb), 0.78);
-}
-.tab-bar.is-workspace-aggregate .tab[data-server-color-slot] .tab-server-badge {
-  color: var(--agg-server-badge-fg, #7dd3fc);
+.tab-bar.is-workspace-aggregate .tab-server-badge[data-server-color-slot] {
+  color: var(--agg-server-badge-fg, #b6d4f8);
   background: rgba(var(--agg-server-rgb), 0.16);
   border-color: rgba(var(--agg-server-rgb), 0.48);
 }
-.tab-bar.is-workspace-aggregate .tab[data-server-color-slot].active .tab-server-badge {
-  color: var(--agg-server-active-fg, #f0f9ff);
-  background: rgba(var(--agg-server-rgb), 0.28);
-  border-color: rgba(var(--agg-server-rgb), 0.82);
+.tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot] {
+  color: var(--agg-server-active-fg, #e2effd);
+  background: rgba(var(--agg-server-rgb), 0.26);
+  border-color: rgba(var(--agg-server-rgb), 0.80);
 }
-.tab-bar.is-workspace-aggregate .tab[data-server-color-slot].tab-workspace-offline {
-  border-color: rgba(var(--agg-server-rgb), 0.28);
-  background: linear-gradient(180deg, rgba(var(--agg-server-rgb), 0.06) 0%, rgba(11, 18, 32, 0.90) 100%);
-  box-shadow: inset 0 1.5px 0 rgba(var(--agg-server-rgb), 0.45);
-}
-.tab-bar.is-workspace-aggregate .tab[data-server-color-slot] .tab-server-badge.is-offline {
+.tab-bar.is-workspace-aggregate .tab-server-badge[data-server-color-slot].is-offline {
   color: var(--agg-server-badge-fg, #cbd5e1);
   background: rgba(var(--agg-server-rgb), 0.10);
   border-color: rgba(var(--agg-server-rgb), 0.32);
@@ -40602,63 +40575,27 @@ html.pro-unlocked .layout .session-ctx-bar {
   border-color: var(--pro-gold-border);
 }
 
-/* Aggregated Workbench per-server refined accent borders & badges under .layout */
-.layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot],
-.layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot]:not(.incognito),
-.layout.layout-mobile .tab-bar.is-workspace-aggregate .tab[data-server-color-slot]:not(.incognito) {
-  border-color: rgba(var(--agg-server-rgb), 0.46);
-  background: linear-gradient(180deg, rgba(var(--agg-server-rgb), 0.12) 0%, rgba(11, 18, 32, 0.94) 100%);
-  box-shadow: inset 0 2px 0 rgba(var(--agg-server-rgb), 0.78), inset 0 1px 0 rgba(255, 255, 255, 0.05);
-}
-
-.layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot]:hover,
-.layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot]:not(.incognito):hover,
-.layout .tab-bar.is-workspace-aggregate .tab.brain[data-server-color-slot]:not(.incognito):hover {
-  border-color: rgba(var(--agg-server-rgb), 0.74);
-  background: linear-gradient(180deg, rgba(var(--agg-server-rgb), 0.18) 0%, rgba(14, 23, 40, 0.96) 100%);
-  box-shadow: inset 0 2px 0 rgba(var(--agg-server-rgb), 0.90), 0 0 12px rgba(var(--agg-server-rgb), 0.16);
-}
-
-.layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot].active,
-.layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot].active:not(.incognito),
-.layout .tab-bar.is-workspace-aggregate .tab.brain[data-server-color-slot].active:not(.incognito),
-.layout.layout-mobile .tab-bar.is-workspace-aggregate .tab[data-server-color-slot].active:not(.incognito),
-.layout.layout-mobile .tab-bar.is-workspace-aggregate .tab.brain[data-server-color-slot].active:not(.incognito),
-html.pro-unlocked .layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot].active {
-  color: var(--agg-server-active-fg, #f8fafc);
-  border-color: rgba(var(--agg-server-rgb), 0.94);
-  border-bottom-color: rgb(var(--agg-server-rgb));
-  background: linear-gradient(180deg, rgba(var(--agg-server-rgb), 0.24) 0%, rgba(var(--agg-server-rgb), 0.12) 42%, rgba(13, 23, 42, 0.98) 100%);
-  box-shadow: inset 0 2px 0 rgb(var(--agg-server-rgb)), inset 0 8px 16px rgba(var(--agg-server-rgb), 0.14), 0 -2px 14px rgba(var(--agg-server-rgb), 0.22);
-}
-
-.layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot].active::before,
-.layout .tab-bar.is-workspace-aggregate .tab.brain[data-server-color-slot].active::before {
-  display: block;
-  background: rgb(var(--agg-server-rgb));
-  box-shadow: 0 0 10px rgba(var(--agg-server-rgb), 0.78);
-}
-
-.layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot] .tab-server-badge {
-  color: var(--agg-server-badge-fg, #7dd3fc);
+/* Aggregated Workbench per-server refined accent badges under .layout */
+.layout .tab-bar.is-workspace-aggregate .tab-server-badge[data-server-color-slot],
+.layout.layout-mobile .tab-bar.is-workspace-aggregate .tab-server-badge[data-server-color-slot] {
+  color: var(--agg-server-badge-fg, #b6d4f8);
   background: rgba(var(--agg-server-rgb), 0.16);
   border-color: rgba(var(--agg-server-rgb), 0.48);
 }
 
-.layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot].active .tab-server-badge {
-  color: var(--agg-server-active-fg, #f0f9ff);
-  background: rgba(var(--agg-server-rgb), 0.28);
-  border-color: rgba(var(--agg-server-rgb), 0.82);
+.layout .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot],
+.layout.layout-mobile .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot],
+html.pro-unlocked .layout .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot],
+html.pro-unlocked .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot] {
+  color: var(--agg-server-active-fg, #e2effd);
+  background: rgba(var(--agg-server-rgb), 0.26);
+  border-color: rgba(var(--agg-server-rgb), 0.80);
 }
 
-.layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot].tab-workspace-offline,
-.layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot].tab-workspace-offline:not(.incognito) {
-  border-color: rgba(var(--agg-server-rgb), 0.28);
-  background: linear-gradient(180deg, rgba(var(--agg-server-rgb), 0.06) 0%, rgba(11, 18, 32, 0.90) 100%);
-  box-shadow: inset 0 1.5px 0 rgba(var(--agg-server-rgb), 0.45);
-}
-
-.layout .tab-bar.is-workspace-aggregate .tab[data-server-color-slot] .tab-server-badge.is-offline {
+.layout .tab-bar.is-workspace-aggregate .tab-server-badge[data-server-color-slot].is-offline,
+.layout.layout-mobile .tab-bar.is-workspace-aggregate .tab-server-badge[data-server-color-slot].is-offline,
+.layout .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot].is-offline,
+.layout.layout-mobile .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot].is-offline {
   color: var(--agg-server-badge-fg, #cbd5e1);
   background: rgba(var(--agg-server-rgb), 0.10);
   border-color: rgba(var(--agg-server-rgb), 0.32);

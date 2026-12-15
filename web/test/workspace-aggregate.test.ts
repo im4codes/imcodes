@@ -748,13 +748,22 @@ describe('workspace-aggregate pure helpers', () => {
 
   it('assigns deterministic, order-independent, and collision-free per-server accent colors up to palette capacity', () => {
     const paletteSize = WORKSPACE_AGGREGATE_SERVER_COLOR_PALETTE.length;
-    expect(paletteSize).toBe(12);
+    expect(paletteSize).toBe(8);
+
+    // Refined mineral/metallic palette must exclude garish primaries/neons and duplicate reddish-pinks
+    const ids = WORKSPACE_AGGREGATE_SERVER_COLOR_PALETTE.map((c) => c.id);
+    const rgbs = WORKSPACE_AGGREGATE_SERVER_COLOR_PALETTE.map((c) => c.rgb);
+    expect(new Set(ids).size).toBe(8);
+    expect(new Set(rgbs).size).toBe(8);
+    for (const excluded of ['fuchsia', 'rose', 'pink', 'lime', 'emerald', 'red', 'green']) {
+      expect(ids).not.toContain(excluded);
+    }
 
     // Same serverId hashes consistently across repeated calls
     expect(hashWorkspaceServerId('srv-alpha')).toBe(hashWorkspaceServerId(' srv-alpha '));
 
-    // Confirm real hash-colliding IDs share the same modulo slot before collision resolution
-    const collidingIds = ['srv-alpha', 'srv-11', 'srv-28', 'srv-33'] as const;
+    // Confirm real hash-colliding IDs share the same modulo-8 slot before collision resolution
+    const collidingIds = ['srv-alpha', 'srv-4', 'srv-15', 'srv-24'] as const;
     const preferredSlots = collidingIds.map((id) => hashWorkspaceServerId(id) % paletteSize);
     expect(new Set(preferredSlots).size).toBe(1);
 
@@ -766,26 +775,30 @@ describe('workspace-aggregate pure helpers', () => {
     // Order-independence across tab drag/reorder and duplicate tabs for the same server
     const orderA = resolveWorkspaceAggregateServerColors([
       'srv-alpha',
-      'srv-11',
+      'srv-4',
       'srv-alpha',
-      'srv-28',
+      'srv-15',
       'srv-beta',
-      'srv-11',
+      'srv-4',
     ]);
     const orderB = resolveWorkspaceAggregateServerColors([
       'srv-beta',
-      'srv-28',
-      'srv-11',
+      'srv-15',
+      'srv-4',
       'srv-alpha',
     ]);
     expect(Array.from(orderA.entries())).toEqual(Array.from(orderB.entries()));
 
-    // Edge & scale boundaries: empty/blank -> empty map; 12 servers -> 12 distinct colors; 20 servers -> all defined
+    // Edge & scale boundaries: empty/blank -> empty map; 8 servers -> 8 distinct colors; 12/20 servers -> all defined
     expect(resolveWorkspaceAggregateServerColors(['', '   ']).size).toBe(0);
+    const eight = Array.from({ length: 8 }, (_, idx) => `server-${idx + 1}`);
+    const resolvedEight = resolveWorkspaceAggregateServerColors(eight);
+    expect(resolvedEight.size).toBe(8);
+    expect(new Set(Array.from(resolvedEight.values()).map((c) => c.id)).size).toBe(8);
+
     const twelve = Array.from({ length: 12 }, (_, idx) => `server-${idx + 1}`);
     const resolvedTwelve = resolveWorkspaceAggregateServerColors(twelve);
     expect(resolvedTwelve.size).toBe(12);
-    expect(new Set(Array.from(resolvedTwelve.values()).map((c) => c.id)).size).toBe(12);
 
     const twenty = Array.from({ length: 20 }, (_, idx) => `server-${idx + 1}`);
     const resolvedTwenty = resolveWorkspaceAggregateServerColors(twenty);

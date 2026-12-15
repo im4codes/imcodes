@@ -3489,12 +3489,18 @@ describe('styles.css regression contracts', () => {
     expect(skillMobileBlock).toMatch(/\.qp-skill-scope-badge[\s\S]*display:\s*none/);
   });
 
-  it('scopes aggregated workbench per-server accent border and badge styles cleanly without affecting single-server tabs', () => {
-    expect(cssWithoutComments).toMatch(/\.tab-bar\.is-workspace-aggregate\s+\.tab\[data-server-color-slot\][^{]*\{[^}]*border-color:\s*rgba\(var\(--agg-server-rgb\)/);
-    expect(cssWithoutComments).toMatch(/\.tab-bar\.is-workspace-aggregate\s+\.tab\[data-server-color-slot\]:hover[^{]*\{[^}]*border-color:\s*rgba\(var\(--agg-server-rgb\)/);
-    expect(cssWithoutComments).toMatch(/html\.pro-unlocked\s+\.layout\s+\.tab-bar\.is-workspace-aggregate\s+\.tab\[data-server-color-slot\]\.active[^{]*\{[^}]*border-color:\s*rgba\(var\(--agg-server-rgb\)/);
-    expect(cssWithoutComments).toMatch(/\.tab-bar\.is-workspace-aggregate\s+\.tab\[data-server-color-slot\]\.active::before[^{]*\{[^}]*background:\s*rgb\(var\(--agg-server-rgb\)\)/);
-    expect(cssWithoutComments).toMatch(/\.tab-bar\.is-workspace-aggregate\s+\.tab\[data-server-color-slot\]\s+\.tab-server-badge\s*\{[^}]*color:\s*var\(--agg-server-badge-fg/);
-    expect(cssWithoutComments).toMatch(/\.tab-bar\.is-workspace-aggregate\s+\.tab\[data-server-color-slot\]\.tab-workspace-offline[^{]*\{[^}]*border-color:\s*rgba\(var\(--agg-server-rgb\)/);
+  it('scopes aggregated workbench per-server accent styles solely to .tab-server-badge without whole-tab tinting', () => {
+    const lightCssWithoutComments = readFileSync(resolve(import.meta.dirname, '../src/styles-light.css'), 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, '');
+    expect(cssWithoutComments).not.toMatch(/\.tab(?:\.brain)?\[data-server-color-slot\]/);
+    expect(lightCssWithoutComments).not.toMatch(/\.tab(?:\.brain)?\[data-server-color-slot\]/);
+
+    expect(cssWithoutComments).toMatch(/\.tab-bar\.is-workspace-aggregate\s+\.tab-server-badge\[data-server-color-slot\][^{]*\{[^}]*color:\s*var\(--agg-server-badge-fg/);
+    expect(cssWithoutComments).toMatch(/html\.pro-unlocked\s+\.layout\s+\.tab-bar\.is-workspace-aggregate\s+\.tab\.active\s+\.tab-server-badge\[data-server-color-slot\][^{]*\{[^}]*color:\s*var\(--agg-server-active-fg/);
+    expect(cssWithoutComments).toMatch(/\.tab-bar\.is-workspace-aggregate\s+\.tab-server-badge\[data-server-color-slot\]\.is-offline[^{]*\{[^}]*border-color:\s*rgba\(var\(--agg-server-rgb\)/);
+
+    expect(lightCssWithoutComments).toMatch(/html\[data-theme="light"\]\s+\.tab-bar\.is-workspace-aggregate\s+\.tab-server-badge\[data-server-color-slot\][^{]*\{[^}]*background:\s*rgba\(var\(--agg-server-rgb\)/);
+    expect(lightCssWithoutComments).toMatch(/html\[data-theme="light"\]\.pro-unlocked\s+\.layout\s+\.tab-bar\.is-workspace-aggregate\s+\.tab\.active\s+\.tab-server-badge\[data-server-color-slot\][^{]*\{[^}]*border-color:\s*rgba\(var\(--agg-server-rgb\)/);
+    expect(lightCssWithoutComments).toMatch(/html\[data-theme="light"\]\s+\.tab-bar\.is-workspace-aggregate\s+\.tab-server-badge\[data-server-color-slot\]\.is-offline[^{]*\{[^}]*background:\s*rgba\(var\(--agg-server-rgb\)/);
   });
 });
