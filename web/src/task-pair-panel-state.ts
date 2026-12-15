@@ -229,8 +229,8 @@ export function usesVisitScopedChoice(input: { phone: boolean; scopeSessionId?: 
 /**
  * Collapsed or not. When `hasActiveTasks === false` (no running / non-terminal tasks), the panel defaults to closed
  * regardless of stored desktop choice, unless the user manually opened it while idle (`manualOpenWhileIdle`).
- * Otherwise: a phone sub-session or split visit is closed unless opened during this visit; everything else uses the
- * stored server-wide flag if present, else desktop open / mobile closed.
+ * While `manualOpenWhileIdle` remains true into a newly started active batch, it keeps the panel open without
+ * overwriting the user's active-state `choice`; once cleared, normal `choice` / visit-scoped / mobile rules apply.
  */
 export function resolveTaskPairPanelCollapsed(input: {
   choice: boolean | undefined;
@@ -243,6 +243,9 @@ export function resolveTaskPairPanelCollapsed(input: {
 }): boolean {
   if (input.hasActiveTasks === false) {
     return !input.manualOpenWhileIdle;
+  }
+  if (input.manualOpenWhileIdle) {
+    return false;
   }
   if (input.choice !== undefined) return input.choice;
   if (usesVisitScopedChoice(input)) return true;

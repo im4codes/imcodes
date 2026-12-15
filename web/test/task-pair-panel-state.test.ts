@@ -120,6 +120,20 @@ describe('what the panel shows', () => {
       hasActiveTasks: true,
       manualOpenWhileIdle: false,
     })).toBe(false);
+    expect(resolveTaskPairPanelCollapsed({
+      choice: true,
+      mobile: false,
+      phone: false,
+      hasActiveTasks: true,
+      manualOpenWhileIdle: true,
+    })).toBe(false);
+    expect(resolveTaskPairPanelCollapsed({
+      choice: true,
+      mobile: false,
+      phone: false,
+      hasActiveTasks: true,
+      manualOpenWhileIdle: false,
+    })).toBe(true);
   });
 });
 

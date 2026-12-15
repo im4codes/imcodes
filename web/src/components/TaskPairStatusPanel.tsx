@@ -651,18 +651,8 @@ export function TaskPairStatusPanel({
       setManualOpenWhileIdle(false);
       setNarrowVisitChoice(undefined);
       if (visitScoped) setChoice(undefined);
-      return;
     }
-    if (!prev && hasActiveTasks && manualOpenWhileIdle) {
-      // Preserve a manual open initiated while idle when new work starts during the same visit.
-      if (narrowScoped) {
-        setNarrowVisitChoice(false);
-      } else {
-        setChoice(false);
-      }
-      setManualOpenWhileIdle(false);
-    }
-  }, [scopeKey, hasActiveTasks, manualOpenWhileIdle, narrowScoped, visitScoped]);
+  }, [scopeKey, hasActiveTasks, visitScoped]);
   // What is shown: the user's own choice if there is one, else the default (a phone sub-session: closed); too little room on a phone
   // inline sub-window shows the strip without touching the choice. On narrow mobile main chat (no scopeSessionId), expanding uses fullscreen
   // overlay so inline cramped measurement / --task-pair-panel-max-h must not collapse or clip it; on expanded mobile (>= 720px), main chat docks right in .chat-main.

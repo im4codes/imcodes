@@ -4780,4 +4780,43 @@ describe('SupervisionTaskPairSnapshotBridge warm-cache recovery', () => {
       pane.remove();
     }
   });
+
+  it('preserves active-state manual collapse preference across idle history viewing and two subsequent task batches', () => {
+    localStorage.clear();
+    resetTaskPairPanelMemoryForTests();
+
+    const b1Active = { eventId: 'b1-w', type: 'task_pair.event', ts: 1000, payload: { taskId: 'b1', title: 'Batch 1', toStatus: 'working', executor: 'deck_sub_1' } };
+    const b1Done = { eventId: 'b1-d', type: 'task_pair.event', ts: 1100, payload: { taskId: 'b1', title: 'Batch 1', toStatus: 'done', executor: 'deck_sub_1' } };
+    const b2Active = { eventId: 'b2-w', type: 'task_pair.event', ts: 1200, payload: { taskId: 'b2', title: 'Batch 2', toStatus: 'working', executor: 'deck_sub_1' } };
+    const b2Done = { eventId: 'b2-d', type: 'task_pair.event', ts: 1300, payload: { taskId: 'b2', title: 'Batch 2', toStatus: 'done', executor: 'deck_sub_1' } };
+    const b3Active = { eventId: 'b3-w', type: 'task_pair.event', ts: 1400, payload: { taskId: 'b3', title: 'Batch 3', toStatus: 'working', executor: 'deck_sub_1' } };
+
+    const { container, rerender } = render(<TaskPairStatusPanel events={[b1Active] as never} serverId="pref-srv" />);
+    const panel = () => container.querySelector('.task-pair-status-panel')!;
+    const toggle = () => container.querySelector('.task-pair-status-toggle') as HTMLElement;
+
+    // 1. User manually collapses while Batch 1 is active -> stored preference becomes collapsed ('1')
+    expect(panel().classList.contains('is-collapsed')).toBe(false);
+    fireEvent.click(toggle());
+    expect(panel().classList.contains('is-collapsed')).toBe(true);
+    expect(localStorage.getItem('imcodes.task-pair-status-panel.collapsed:pref-srv:desktop')).toBe('1');
+
+    // 2. Batch 1 ends -> stays collapsed; user manually opens while idle to inspect history
+    rerender(<TaskPairStatusPanel events={[b1Active, b1Done] as never} serverId="pref-srv" />);
+    expect(panel().classList.contains('is-collapsed')).toBe(true);
+    fireEvent.click(toggle());
+    expect(panel().classList.contains('is-collapsed')).toBe(false);
+    expect(localStorage.getItem('imcodes.task-pair-status-panel.collapsed:pref-srv:desktop')).toBe('1');
+
+    // 3. Batch 2 starts while user is viewing -> remains open for current viewing, then auto-collapses when Batch 2 finishes
+    rerender(<TaskPairStatusPanel events={[b1Active, b1Done, b2Active] as never} serverId="pref-srv" />);
+    expect(panel().classList.contains('is-collapsed')).toBe(false);
+    rerender(<TaskPairStatusPanel events={[b1Active, b1Done, b2Active, b2Done] as never} serverId="pref-srv" />);
+    expect(panel().classList.contains('is-collapsed')).toBe(true);
+    expect(localStorage.getItem('imcodes.task-pair-status-panel.collapsed:pref-srv:desktop')).toBe('1');
+
+    // 4. Batch 3 starts -> original active-state manual collapse preference ('1') is preserved, NOT overwritten to open
+    rerender(<TaskPairStatusPanel events={[b1Active, b1Done, b2Active, b2Done, b3Active] as never} serverId="pref-srv" />);
+    expect(panel().classList.contains('is-collapsed')).toBe(true);
+  });
 });
