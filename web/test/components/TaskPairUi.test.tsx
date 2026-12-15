@@ -19,6 +19,7 @@ import { TaskPairBrief } from '../../src/components/TaskPairBrief.js';
 import { TaskPairStatusPanel, TaskPairStatusPanelHost, collapsedStorageKey, isAppliedReworkTimelineEvent, resolveTaskPairReworkCount } from '../../src/components/TaskPairStatusPanel.js';
 import { resolveOrderedTaskPairRows } from '../../src/task-pair-panel-order.js';
 import { parseTaskPairNotification } from '@shared/task-pair-notification.js';
+import { TASK_PAIR_DEFAULT_MAX_CONCURRENCY } from '@shared/task-pair.js';
 import { SubSessionTaskTitle } from '../../src/components/SubSessionTaskTitle.js';
 import { SupervisionTaskPairSnapshotBridge, taskConsoleStateToPairSnapshot } from '../../src/components/SupervisionTaskConsole.js';
 import { formatElapsedDuration } from '../../src/util/tool-duration.js';
@@ -2758,12 +2759,12 @@ describe('TaskPairEventChip status colours', () => {
 describe('TaskPairSettingsSection', () => {
   afterEach(() => cleanup());
 
-  it('retires the supervision engine selector and edits max parallel pairs from default 10', () => {
+  it('retires the supervision engine selector and edits max parallel pairs from default', () => {
     let value: TaskPairSettingsValue = {};
     const onChange = vi.fn((next: TaskPairSettingsValue) => { value = next; });
     render(<TaskPairSettingsSection value={value} onChange={onChange} />);
     expect(screen.queryByTestId('task-pair-engine')).toBeNull();
-    expect((screen.getByTestId('task-pair-max-concurrency') as HTMLInputElement).value).toBe('10');
+    expect((screen.getByTestId('task-pair-max-concurrency') as HTMLInputElement).value).toBe(String(TASK_PAIR_DEFAULT_MAX_CONCURRENCY));
     expect(screen.queryByTestId(/task-pair-allowlist-row-/)).toBeNull();
 
     fireEvent.input(screen.getByTestId('task-pair-max-concurrency'), { target: { value: '8' } });

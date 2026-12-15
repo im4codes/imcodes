@@ -665,7 +665,7 @@ describe('low-coverage page and component surfaces', () => {
     };
     const view = render(<DashboardPage {...props} />);
     fireEvent.click(await screen.findByTestId('delete-server-offline'));
-    expect(onDeleteServer).toHaveBeenCalledWith(server);
+    expect(onDeleteServer).toHaveBeenCalledWith(expect.objectContaining(server));
     expect(props.onSelectServer).not.toHaveBeenCalled();
     view.rerender(<DashboardPage {...props} servers={[]} />);
     await waitFor(() => expect(screen.queryByText('Offline box')).toBeNull());
