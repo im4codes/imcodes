@@ -30,7 +30,7 @@ import { getSkillRegistryManagementSnapshot } from '../context/skill-registry.js
 import { assertSafeRegistryPayloadPathSync } from '../context/managed-skill-path.js';
 import type { SkillLayer } from '../../shared/skill-store.js';
 import { INSTALLER_MIRROR_NPM_REGISTRY } from '../../shared/installer-contract.js';
-import { readEnvCaseInsensitive } from '../node/cli-install-helpers.js';
+import { readEnvCaseInsensitive, type ProxyTransportHooks } from '../node/cli-install-helpers.js';
 import {
   runAgentSkillsNative,
   type HostLookupFn,
@@ -642,6 +642,7 @@ export function createAgentSkillsRunner(options: {
   env?: NodeJS.ProcessEnv;
   fetchImpl?: typeof fetch;
   httpsRequestImpl?: HttpsRequestFn;
+  proxyTransportHooks?: ProxyTransportHooks;
   lookupHost?: HostLookupFn;
   fsOps?: NativeFsOps;
   preferNative?: boolean;
@@ -679,6 +680,7 @@ export function createAgentSkillsRunner(options: {
           env: options.env,
           fetchImpl: options.fetchImpl,
           httpsRequestImpl: options.httpsRequestImpl,
+          proxyTransportHooks: options.proxyTransportHooks,
           lookupHost: options.lookupHost,
           fsOps: options.fsOps,
           timeoutMs: Math.max(0, deadlineMs - now()),

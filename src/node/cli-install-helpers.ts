@@ -400,6 +400,26 @@ interface ProxyConfig {
   noProxy?: string;
 }
 
+export interface ProxyPinnedTargetAddress {
+  address: string;
+  family: 4 | 6;
+}
+
+export interface ProxyTransportHooks {
+  httpRequest?: typeof http.request;
+  httpsRequest?: typeof https.request;
+  tlsConnect?: typeof tls.connect;
+}
+
+export interface ProxyAwareFetchOptions {
+  isolatedTest?: boolean;
+  resolvePinnedAddresses?: (
+    targetUrl: URL,
+  ) => Promise<readonly ProxyPinnedTargetAddress[]> | readonly ProxyPinnedTargetAddress[];
+  requirePinnedTarget?: boolean;
+  transportHooks?: ProxyTransportHooks;
+}
+
 function readProxyConfig(env: NodeJS.ProcessEnv): ProxyConfig | null {
   const httpsProxy = readEnvCaseInsensitive(env, 'HTTPS_PROXY')?.trim();
   const httpProxy = readEnvCaseInsensitive(env, 'HTTP_PROXY')?.trim();
@@ -450,6 +470,15 @@ function shouldBypassProxy(targetUrl: URL, noProxy?: string): boolean {
   return false;
 }
 
+/** Determine the outbound proxy URL for a target URL using HTTP(S)_PROXY/ALL_PROXY and NO_PROXY rules. */
+export function resolveProxyUrlForTarget(targetUrl: URL, env: NodeJS.ProcessEnv): string | null {
+  const proxyCfg = readProxyConfig(env);
+  if (!proxyCfg) return null;
+  if (shouldBypassProxy(targetUrl, proxyCfg.noProxy)) return null;
+  const proxyUrl = targetUrl.protocol === 'https:' ? proxyCfg.httpsProxy : proxyCfg.httpProxy;
+  return proxyUrl ?? null;
+}
+
 function buildHeadersObject(rawHeaders: RequestInit['headers']): Record<string, string> {
   const out: Record<string, string> = {};
   if (!rawHeaders) return out;
@@ -469,8 +498,31 @@ function buildHeadersObject(rawHeaders: RequestInit['headers']): Record<string, 
   return out;
 }
 
-function incomingMessageToWebResponse(res: http.IncomingMessage): Response {
+export type NodeResponseLike = http.IncomingMessage | {
+  statusCode?: number;
+  statusMessage?: string;
+  headers: Record<string, string | string[] | undefined>;
+  on: (event: string, listener: (...args: any[]) => void) => unknown;
+  once: (event: string, listener: (...args: any[]) => void) => unknown;
+  off?: (event: string, listener: (...args: any[]) => void) => unknown;
+  removeListener?: (event: string, listener: (...args: any[]) => void) => unknown;
+  resume?: () => void;
+  destroy?: (err?: Error) => void;
+};
+
+function detachNodeListener(res: NodeResponseLike, event: string, listener: (...args: any[]) => void): void {
+  if (typeof res.off === 'function') {
+    res.off(event, listener);
+  } else if (typeof res.removeListener === 'function') {
+    res.removeListener(event, listener);
+  }
+}
+
+export function incomingMessageToWebResponse(res: NodeResponseLike): Response {
   const status = res.statusCode ?? 502;
+  if (!Number.isInteger(status) || status < 200 || status > 599) {
+    throw new Error(`invalid_http_status:${status}`);
+  }
   const headers = new Headers();
   for (const [k, v] of Object.entries(res.headers)) {
     if (Array.isArray(v)) {
@@ -479,21 +531,73 @@ function incomingMessageToWebResponse(res: http.IncomingMessage): Response {
       headers.set(k, v);
     }
   }
+  const init: ResponseInit = {
+    status,
+    headers,
+    ...(res.statusMessage ? { statusText: res.statusMessage } : {}),
+  };
   const isNullBody = status === 204 || status === 205 || status === 304;
   if (isNullBody) {
-    res.resume();
-    return new Response(null, { status, statusText: res.statusMessage, headers });
+    res.resume?.();
+    return new Response(null, init);
   }
-  return new Response(Readable.toWeb(res) as ReadableStream<Uint8Array>, {
-    status,
-    statusText: res.statusMessage,
-    headers,
-  });
+  if (typeof (res as Partial<Readable>).read === 'function' && res instanceof Readable) {
+    return new Response(Readable.toWeb(res) as ReadableStream<Uint8Array>, init);
+  }
+  let streamClosed = false;
+  let onData: ((chunk: Buffer | Uint8Array) => void) | null = null;
+  let onEnd: (() => void) | null = null;
+  let onError: ((err: unknown) => void) | null = null;
+  let onClose: (() => void) | null = null;
+  const detachStreamListeners = () => {
+    if (onData) detachNodeListener(res, 'data', onData);
+    if (onEnd) detachNodeListener(res, 'end', onEnd);
+    if (onError) detachNodeListener(res, 'error', onError);
+    if (onClose) detachNodeListener(res, 'close', onClose);
+  };
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        onData = (chunk: Buffer | Uint8Array) => {
+          if (streamClosed) return;
+          controller.enqueue(chunk instanceof Uint8Array ? new Uint8Array(chunk) : new Uint8Array(Buffer.from(chunk)));
+        };
+        onEnd = () => {
+          if (streamClosed) return;
+          streamClosed = true;
+          detachStreamListeners();
+          controller.close();
+        };
+        onError = (err: unknown) => {
+          if (streamClosed) return;
+          streamClosed = true;
+          detachStreamListeners();
+          controller.error(err);
+        };
+        onClose = () => {
+          if (streamClosed) return;
+          streamClosed = true;
+          detachStreamListeners();
+          controller.error(new Error('response_stream_closed_prematurely'));
+        };
+        res.on('data', onData);
+        res.once('end', onEnd);
+        res.once('error', onError);
+        res.once('close', onClose);
+      },
+      cancel() {
+        streamClosed = true;
+        detachStreamListeners();
+        res.destroy?.();
+      },
+    }),
+    init,
+  );
 }
 
-async function sendManagedNodeRequest(
+export async function sendManagedNodeRequest(
   issueRequest: (
-    onResponse: (res: http.IncomingMessage) => void,
+    onResponse: (res: NodeResponseLike) => void,
     onError: (err: unknown) => void,
     registerDestroy: (fn: () => void) => void,
   ) => void,
@@ -506,7 +610,7 @@ async function sendManagedNodeRequest(
 
   return await new Promise<Response>((resolve, reject) => {
     let settled = false;
-    let activeRes: http.IncomingMessage | null = null;
+    let activeRes: NodeResponseLike | null = null;
     const destroyHooks: Array<() => void> = [];
 
     const destroyAll = () => {
@@ -523,9 +627,9 @@ async function sendManagedNodeRequest(
 
     const onAbort = () => {
       const abortErr = signal?.reason instanceof Error ? signal.reason : new Error('aborted');
-      if (activeRes && !activeRes.destroyed) {
+      if (activeRes) {
         try {
-          activeRes.destroy(abortErr);
+          activeRes.destroy?.(abortErr);
         } catch {
           // ignore
         }
@@ -551,12 +655,27 @@ async function sendManagedNodeRequest(
       }
     };
 
-    const onResponse = (res: http.IncomingMessage) => {
+    const onResponse = (res: NodeResponseLike) => {
       if (settled) {
-        try { res.destroy(); } catch { /* ignore */ }
+        try { res.destroy?.(); } catch { /* ignore */ }
         return;
       }
       activeRes = res;
+      let webResponse: Response;
+      try {
+        webResponse = incomingMessageToWebResponse(res);
+      } catch (err) {
+        try { res.destroy?.(); } catch { /* ignore */ }
+        onError(err);
+        return;
+      }
+      if (webResponse.body === null) {
+        settled = true;
+        detachAbort();
+        destroyAll();
+        resolve(webResponse);
+        return;
+      }
       // Keep abort listener active until response body stream completes or closes.
       const cleanupOnBodyFinish = () => {
         detachAbort();
@@ -564,14 +683,18 @@ async function sendManagedNodeRequest(
       };
       res.once('end', detachAbort);
       res.once('close', cleanupOnBodyFinish);
-      res.once('error', detachAbort);
+      res.once('error', cleanupOnBodyFinish);
       settled = true;
-      resolve(incomingMessageToWebResponse(res));
+      resolve(webResponse);
     };
 
-    issueRequest(onResponse, onError, (fn) => {
-      destroyHooks.push(fn);
-    });
+    try {
+      issueRequest(onResponse, onError, (fn) => {
+        destroyHooks.push(fn);
+      });
+    } catch (err) {
+      onError(err);
+    }
   });
 }
 
@@ -612,7 +735,12 @@ async function fetchDirectLoopbackWithoutEnvProxy(urlStr: string, init: RequestI
   );
 }
 
-async function fetchViaNodeHttpProxy(urlStr: string, proxyStr: string, init: RequestInit): Promise<Response> {
+async function fetchViaNodeHttpProxy(
+  urlStr: string,
+  proxyStr: string,
+  init: RequestInit,
+  proxyOpts?: Pick<ProxyAwareFetchOptions, 'resolvePinnedAddresses' | 'requirePinnedTarget' | 'transportHooks'>,
+): Promise<Response> {
   let proxyUrl: URL;
   try {
     proxyUrl = new URL(proxyStr);
@@ -623,11 +751,29 @@ async function fetchViaNodeHttpProxy(urlStr: string, proxyStr: string, init: Req
     throw new Error(`proxy_unsupported_protocol:${proxyUrl.protocol}`);
   }
   const targetUrl = new URL(urlStr);
+  const pinnedAddresses = proxyOpts?.resolvePinnedAddresses
+    ? await proxyOpts.resolvePinnedAddresses(targetUrl)
+    : undefined;
+  if (proxyOpts?.requirePinnedTarget) {
+    if (targetUrl.protocol !== 'https:') {
+      throw new Error('proxy_pinned_https_required');
+    }
+    if (!pinnedAddresses || pinnedAddresses.length === 0) {
+      throw new Error('proxy_pinned_target_required');
+    }
+    const candidateIp = pinnedAddresses[0]!.address.replace(/^\[|\]$/g, '');
+    if (isIP(candidateIp) === 0) {
+      throw new Error(`proxy_pinned_target_invalid_ip:${candidateIp}`);
+    }
+  }
   const proxyIsHttps = proxyUrl.protocol === 'https:';
   const proxyHost = proxyUrl.hostname.replace(/^\[|\]$/g, '');
   const proxyPort = Number.parseInt(proxyUrl.port || (proxyIsHttps ? '443' : '80'), 10);
   const targetHost = targetUrl.hostname.replace(/^\[|\]$/g, '');
   const targetPort = Number.parseInt(targetUrl.port || (targetUrl.protocol === 'https:' ? '443' : '80'), 10);
+  const connectHost = pinnedAddresses && pinnedAddresses.length > 0
+    ? pinnedAddresses[0]!.address.replace(/^\[|\]$/g, '')
+    : targetHost;
   const proxyAuth = (proxyUrl.username || proxyUrl.password)
     ? `Basic ${Buffer.from(`${decodeURIComponent(proxyUrl.username)}:${decodeURIComponent(proxyUrl.password)}`).toString('base64')}`
     : undefined;
@@ -638,7 +784,10 @@ async function fetchViaNodeHttpProxy(urlStr: string, proxyStr: string, init: Req
     return new Error(`proxy_error:${msg}`);
   };
 
-  const proxyTransport = proxyIsHttps ? https : http;
+  const httpRequestFn = proxyOpts?.transportHooks?.httpRequest ?? http.request;
+  const httpsRequestFn = proxyOpts?.transportHooks?.httpsRequest ?? https.request;
+  const tlsConnectFn = proxyOpts?.transportHooks?.tlsConnect ?? tls.connect;
+  const proxyRequestFn = proxyIsHttps ? httpsRequestFn : httpRequestFn;
 
   return await sendManagedNodeRequest(
     (onResponse, onError, registerDestroy) => {
@@ -647,7 +796,7 @@ async function fetchViaNodeHttpProxy(urlStr: string, proxyStr: string, init: Req
           ? new https.Agent({ keepAlive: false })
           : new http.Agent({ keepAlive: false });
         registerDestroy(() => directProxyAgent.destroy());
-        const req = proxyTransport.request(
+        const req = proxyRequestFn(
           {
             hostname: proxyHost,
             port: proxyPort,
@@ -669,12 +818,12 @@ async function fetchViaNodeHttpProxy(urlStr: string, proxyStr: string, init: Req
         return;
       }
 
-      const authority = `${targetHost.includes(':') ? `[${targetHost}]` : targetHost}:${targetPort}`;
+      const authority = `${connectHost.includes(':') ? `[${connectHost}]` : connectHost}:${targetPort}`;
       const connectAgent = proxyIsHttps
         ? new https.Agent({ keepAlive: false })
         : new http.Agent({ keepAlive: false });
       registerDestroy(() => connectAgent.destroy());
-      const connectReq = proxyTransport.request({
+      const connectReq = proxyRequestFn({
         hostname: proxyHost,
         port: proxyPort,
         method: 'CONNECT',
@@ -699,7 +848,7 @@ async function fetchViaNodeHttpProxy(urlStr: string, proxyStr: string, init: Req
           socket.unshift(head);
         }
         const isIpTarget = isIP(targetHost) !== 0;
-        const tlsSocket = tls.connect({
+        const tlsSocket = tlsConnectFn({
           socket,
           ...(isIpTarget
             ? { checkServerIdentity: (_host, cert) => tls.checkServerIdentity(targetHost, cert) }
@@ -711,7 +860,7 @@ async function fetchViaNodeHttpProxy(urlStr: string, proxyStr: string, init: Req
           const tunnelAgent = new http.Agent({ keepAlive: false });
           (tunnelAgent as http.Agent & { createConnection: () => tls.TLSSocket }).createConnection = () => tlsSocket;
           registerDestroy(() => tunnelAgent.destroy());
-          const req = http.request(
+          const req = httpRequestFn(
             {
               hostname: targetHost,
               port: targetPort,
@@ -741,13 +890,21 @@ async function fetchViaNodeHttpProxy(urlStr: string, proxyStr: string, init: Req
 export async function createProxyAwareFetch(
   fetchFn: typeof fetch,
   env: NodeJS.ProcessEnv,
-  opts: { isolatedTest?: boolean } = {},
+  opts: ProxyAwareFetchOptions = {},
 ): Promise<{ fetchFn: typeof fetch; close: () => Promise<void> }> {
   const isolatedTest = Boolean(opts.isolatedTest || parseBooleanEnv(env.IMCODES_OPENCODE_ISOLATED_TEST));
-  if (fetchFn !== fetch) {
+  if (fetchFn !== fetch && !opts.requirePinnedTarget) {
     return { fetchFn, close: async () => {} };
   }
   if (isolatedTest) {
+    if (opts.requirePinnedTarget) {
+      return {
+        fetchFn: async () => {
+          throw new Error('proxy_pinned_direct_fallback_forbidden');
+        },
+        close: async () => {},
+      };
+    }
     // Bypass Node's global fetch / NODE_USE_ENV_PROXY so isolated loopback runs never hit env proxies.
     const isolatedDirectFetch: typeof fetch = async (input, init) => {
       const urlStr = typeof input === 'string'
@@ -761,6 +918,14 @@ export async function createProxyAwareFetch(
   }
   const proxyCfg = readProxyConfig(env);
   if (!proxyCfg) {
+    if (opts.requirePinnedTarget) {
+      return {
+        fetchFn: async () => {
+          throw new Error('proxy_pinned_direct_fallback_forbidden');
+        },
+        close: async () => {},
+      };
+    }
     return { fetchFn, close: async () => {} };
   }
   const wrappedFetch: typeof fetch = async (input, init) => {
@@ -770,14 +935,18 @@ export async function createProxyAwareFetch(
         ? input.toString()
         : input.url;
     const targetUrl = new URL(urlStr);
-    if (shouldBypassProxy(targetUrl, proxyCfg.noProxy)) {
-      return await fetchFn(input, init);
-    }
-    const proxyUrl = targetUrl.protocol === 'https:' ? proxyCfg.httpsProxy : proxyCfg.httpProxy;
+    const proxyUrl = resolveProxyUrlForTarget(targetUrl, env);
     if (!proxyUrl) {
+      if (opts.requirePinnedTarget) {
+        throw new Error('proxy_pinned_direct_fallback_forbidden');
+      }
       return await fetchFn(input, init);
     }
-    return await fetchViaNodeHttpProxy(urlStr, proxyUrl, init ?? {});
+    return await fetchViaNodeHttpProxy(urlStr, proxyUrl, init ?? {}, {
+      resolvePinnedAddresses: opts.resolvePinnedAddresses,
+      requirePinnedTarget: opts.requirePinnedTarget,
+      transportHooks: opts.transportHooks,
+    });
   };
   return { fetchFn: wrappedFetch, close: async () => {} };
 }

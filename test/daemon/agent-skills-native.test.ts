@@ -1,8 +1,11 @@
 import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type * as http from 'node:http';
 import type * as https from 'node:https';
+import type * as tls from 'node:tls';
 import * as zlib from 'node:zlib';
 import { deflateRawSync, gzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -12,6 +15,11 @@ import {
   AGENT_SKILLS_GITHUB_ARCHIVE_MIRROR_ENV,
 } from '../../shared/agent-skills.js';
 import { INSTALLER_MIRROR_NPM_REGISTRY } from '../../shared/installer-contract.js';
+import {
+  createProxyAwareFetch,
+  resolveProxyUrlForTarget,
+  type ProxyTransportHooks,
+} from '../../src/node/cli-install-helpers.js';
 import {
   createAgentSkillsCliRunner,
   createAgentSkillsRunner,
@@ -1032,5 +1040,363 @@ describe('createAgentSkillsRunner & createAgentSkillsCliRunner fallback/mirror i
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('Round 3 P0-1: handles 204/205/304 null-body and invalid HTTP statuses without throwing, hanging, leaking staging, or wedging BUSY', async () => {
+    const homeDir = await makeTempHome();
+    const okTar = buildTarGz([{ name: 'root/skills/recovered/SKILL.md', content: '---\nname: recovered\n---\n# recovered\n' }]);
+
+    let mode: '204' | '205' | '304-no-loc' | '304-redirect' | 'invalid-status' | 'ok' = '204';
+    const lookupHost = async () => [{ address: '93.184.216.34', family: 4 as const }];
+
+    const httpsRequestImpl = ((reqOpts: https.RequestOptions, onRes: (res: PassThrough & { statusCode?: number; headers: Record<string, string> }) => void) => {
+      const req = new EventEmitter() as EventEmitter & { end: () => void; destroy: (err?: Error) => void };
+      req.destroy = () => {};
+      req.end = () => {
+        queueMicrotask(() => {
+          const res = new PassThrough() as PassThrough & { statusCode?: number; headers: Record<string, string> };
+          res.headers = {};
+          if (mode === '204') {
+            res.statusCode = 204;
+            onRes(res);
+            queueMicrotask(() => req.emit('error', new Error('late socket reset')));
+          } else if (mode === '205') {
+            res.statusCode = 205;
+            onRes(res);
+          } else if (mode === '304-no-loc') {
+            res.statusCode = 304;
+            onRes(res);
+          } else if (mode === '304-redirect') {
+            if (reqOpts.path === '/redirect.tar.gz') {
+              res.statusCode = 304;
+              res.headers = { location: 'https://cdn.example.test/final.tar.gz' };
+              onRes(res);
+            } else {
+              res.statusCode = 200;
+              res.headers = { 'content-type': 'application/gzip' };
+              onRes(res);
+              res.end(okTar);
+            }
+          } else if (mode === 'invalid-status') {
+            res.statusCode = 150;
+            onRes(res);
+          } else {
+            res.statusCode = 200;
+            res.headers = { 'content-type': 'application/gzip' };
+            onRes(res);
+            res.end(okTar);
+          }
+        });
+      };
+      return req as never;
+    }) as unknown as typeof https.request;
+
+    const runner = createAgentSkillsRunner({
+      homeDir,
+      httpsRequestImpl,
+      lookupHost,
+      env: {},
+      preferNative: true,
+      timeoutMs: 500,
+    });
+
+    for (const badMode of ['204', '205', '304-no-loc', 'invalid-status'] as const) {
+      mode = badMode;
+      const start = Date.now();
+      const res = await runner({ action: AGENT_SKILLS_ACTION.ADD, source: `https://cdn.example.test/${badMode}.tar.gz` });
+      expect(Date.now() - start, badMode).toBeLessThan(250);
+      expect(res.ok, badMode).toBe(false);
+      expect(res.error, badMode).not.toBe(AGENT_SKILLS_ERROR.BUSY);
+      const leftovers = (await readdir(join(homeDir, '.agents'))).filter((n) => n.startsWith('.tmp-'));
+      expect(leftovers, badMode).toEqual([]);
+    }
+
+    // Subsequent 304 redirect & normal 200 download succeed cleanly (BUSY was released!)
+    mode = '304-redirect';
+    const redirectOk = await runner({ action: AGENT_SKILLS_ACTION.ADD, source: 'https://cdn.example.test/redirect.tar.gz' });
+    expect(redirectOk.ok).toBe(true);
+    expect(redirectOk.skills.map((s) => s.name)).toContain('recovered');
+
+    mode = 'ok';
+    const followUp = await runner({ action: AGENT_SKILLS_ACTION.ADD, source: 'https://cdn.example.test/good.tar.gz' });
+    expect(followUp.ok).toBe(true);
+  });
+
+  it('Round 3 P0-2: batch REMOVE removes both on-disk skills and stale lock entries in one atomic lock commit and rolls back on lock write error', async () => {
+    const homeDir = await makeTempHome();
+    const alphaDir = join(homeDir, '.agents', 'skills', 'alpha');
+    const gammaDir = join(homeDir, '.agents', 'skills', 'gamma');
+    await mkdir(alphaDir, { recursive: true });
+    await mkdir(gammaDir, { recursive: true });
+    await writeFile(join(alphaDir, 'SKILL.md'), '---\nname: alpha\n---\n# alpha\n');
+    await writeFile(join(gammaDir, 'SKILL.md'), '---\nname: gamma\n---\n# gamma\n');
+
+    const lockPath = join(homeDir, '.agents', '.skill-lock.json');
+    const initialLock = JSON.stringify({
+      version: 3,
+      skills: {
+        alpha: { source: 'team/repo', sourceUrl: 'https://github.com/team/repo.git' },
+        beta: { source: 'team/beta', sourceUrl: 'https://github.com/team/beta.git' },
+        gamma: { source: 'team/gamma', sourceUrl: 'https://github.com/team/gamma.git' },
+      },
+    });
+    await writeFile(lockPath, initialLock);
+
+    // 1. If atomic lock write fails during mixed REMOVE, alpha is restored and BOTH alpha + beta + gamma remain in lock
+    const failedMixed = await runAgentSkillsNative(
+      { action: AGENT_SKILLS_ACTION.REMOVE, names: ['alpha', 'beta'] },
+      {
+        homeDir,
+        fsOps: {
+          writeFile: async () => { throw Object.assign(new Error('lock fail'), { code: 'EIO' }); },
+        },
+      },
+    );
+    expect(failedMixed.ok).toBe(false);
+    expect(await readFile(join(alphaDir, 'SKILL.md'), 'utf8')).toContain('# alpha');
+    expect(Object.keys(JSON.parse(await readFile(lockPath, 'utf8')).skills).sort()).toEqual(['alpha', 'beta', 'gamma']);
+
+    // 2. Mixed REMOVE [alpha, beta, beta] (alpha on disk, beta stale in lock only) deletes both in ONE lock write, keeping gamma
+    let lockWrites = 0;
+    const mixedOk = await runAgentSkillsNative(
+      { action: AGENT_SKILLS_ACTION.REMOVE, names: ['alpha', 'beta', 'beta'] },
+      {
+        homeDir,
+        fsOps: {
+          writeFile: async (p, data, enc) => {
+            if (String(p).includes('.skill-lock.json.tmp-')) lockWrites += 1;
+            return await writeFile(p, data, enc);
+          },
+        },
+      },
+    );
+    expect(mixedOk.ok).toBe(true);
+    expect(mixedOk.output).toBe('Removed alpha, beta');
+    expect(lockWrites).toBe(1);
+    await expect(lstat(alphaDir)).rejects.toThrow();
+    expect(Object.keys(JSON.parse(await readFile(lockPath, 'utf8')).skills)).toEqual(['gamma']);
+
+    // 3. Stale lock-only REMOVE removes gamma from lock when only lock entry remains
+    await rm(gammaDir, { recursive: true, force: true });
+    const staleOnly = await runAgentSkillsNative({ action: AGENT_SKILLS_ACTION.REMOVE, names: ['gamma'] }, { homeDir });
+    expect(staleOnly.ok).toBe(true);
+    expect(staleOnly.output).toBe('Removed gamma');
+    expect(Object.keys(JSON.parse(await readFile(lockPath, 'utf8')).skills)).toEqual([]);
+  });
+
+  it('Round 3 P0-3: cleans up staging directories across ADD, UPDATE, and REMOVE when backup directory creation fails', async () => {
+    const homeDir = await makeTempHome();
+    const alphaDir = join(homeDir, '.agents', 'skills', 'alpha');
+    await mkdir(alphaDir, { recursive: true });
+    await writeFile(join(alphaDir, 'SKILL.md'), '---\nname: alpha\ndescription: v1\n---\n# alpha v1\n');
+    const lockPath = join(homeDir, '.agents', '.skill-lock.json');
+    const initialLock = JSON.stringify({
+      version: 3,
+      skills: {
+        alpha: { source: 'team/alpha', sourceUrl: 'https://github.com/team/alpha.git', skillPath: 'SKILL.md' },
+      },
+    });
+    await writeFile(lockPath, initialLock);
+
+    const alphaV2Tar = buildTarGz([{ name: 'root/SKILL.md', content: '---\nname: alpha\ndescription: v2\n---\n# alpha v2\n' }]);
+    const betaTar = buildTarGz([{ name: 'root/skills/beta/SKILL.md', content: '---\nname: beta\n---\n# beta\n' }]);
+    const failBackupMkdir: typeof mkdir = async (path, options) => {
+      if (String(path).endsWith(`${join('', 'backup')}`) || String(path).endsWith('/backup') || String(path).endsWith('\\backup')) {
+        throw Object.assign(new Error('ENOSPC: no space left for backup'), { code: 'ENOSPC' });
+      }
+      return await mkdir(path, options);
+    };
+
+    const addFail = await runAgentSkillsNative(
+      { action: AGENT_SKILLS_ACTION.ADD, source: 'team/beta' },
+      { homeDir, fetchImpl: (async () => binaryResponse(betaTar)) as unknown as typeof fetch, env: {}, fsOps: { mkdir: failBackupMkdir } },
+    );
+    expect(addFail.ok).toBe(false);
+    expect((await readdir(join(homeDir, '.agents'))).filter((n) => n.startsWith('.tmp-'))).toEqual([]);
+    await expect(lstat(join(homeDir, '.agents', 'skills', 'beta'))).rejects.toThrow();
+    expect(await readFile(lockPath, 'utf8')).toBe(initialLock);
+
+    const updateFail = await runAgentSkillsNative(
+      { action: AGENT_SKILLS_ACTION.UPDATE, names: ['alpha'] },
+      { homeDir, fetchImpl: (async () => binaryResponse(alphaV2Tar)) as unknown as typeof fetch, env: {}, fsOps: { mkdir: failBackupMkdir } },
+    );
+    expect(updateFail.ok).toBe(false);
+    expect((await readdir(join(homeDir, '.agents'))).filter((n) => n.startsWith('.tmp-'))).toEqual([]);
+    expect(await readFile(join(alphaDir, 'SKILL.md'), 'utf8')).toContain('# alpha v1');
+    expect(await readFile(lockPath, 'utf8')).toBe(initialLock);
+
+    const removeFail = await runAgentSkillsNative(
+      { action: AGENT_SKILLS_ACTION.REMOVE, names: ['alpha'] },
+      { homeDir, fsOps: { mkdir: failBackupMkdir } },
+    );
+    expect(removeFail.ok).toBe(false);
+    expect((await readdir(join(homeDir, '.agents'))).filter((n) => n.startsWith('.tmp-'))).toEqual([]);
+    expect(await readFile(join(alphaDir, 'SKILL.md'), 'utf8')).toContain('# alpha v1');
+    expect(await readFile(lockPath, 'utf8')).toBe(initialLock);
+  });
+
+  it('Round 3 P0-4: proxy downloads pin approved target IPs in CONNECT on initial + redirect hops while preserving Host and TLS servername, and fail closed when pinning cannot be guaranteed', async () => {
+    const homeDir = await makeTempHome();
+    const archive = buildTarGz([{ name: 'root/skills/proxied/SKILL.md', content: '---\nname: proxied\n---\n# proxied\n' }]);
+
+    const recordedConnects: Array<{ path?: string; connectHostHeader?: unknown; proxyAuth?: unknown; servername?: string; innerHost?: unknown; innerPath?: string }> = [];
+    const createStubProxyHooks = (redirectTarget = 'https://hop2.example.test/skill.tar.gz'): ProxyTransportHooks => {
+      let currentTlsServername: string | undefined;
+      return {
+        httpRequest: ((opts: http.RequestOptions, onRes?: (res: PassThrough & { statusCode?: number; headers: Record<string, string> }) => void) => {
+          const req = new EventEmitter() as EventEmitter & { end: () => void; destroy: () => void };
+          req.destroy = () => {};
+          if (opts.method === 'CONNECT') {
+            recordedConnects.push({
+              path: opts.path,
+              connectHostHeader: (opts.headers as Record<string, unknown> | undefined)?.host,
+              proxyAuth: (opts.headers as Record<string, unknown> | undefined)?.['proxy-authorization'],
+            });
+            req.end = () => {
+              queueMicrotask(() => {
+                const fakeSocket = new EventEmitter() as EventEmitter & { destroy: () => void; unshift: () => void };
+                fakeSocket.destroy = () => {};
+                fakeSocket.unshift = () => {};
+                req.emit('connect', { statusCode: 200 }, fakeSocket, Buffer.alloc(0));
+              });
+            };
+          } else {
+            const last = recordedConnects[recordedConnects.length - 1]!;
+            last.servername = currentTlsServername;
+            last.innerHost = (opts.headers as Record<string, unknown> | undefined)?.host;
+            last.innerPath = opts.path ?? undefined;
+            req.end = () => {
+              queueMicrotask(() => {
+                const res = new PassThrough() as PassThrough & { statusCode?: number; headers: Record<string, string> };
+                if (opts.hostname === 'hop1.example.test') {
+                  res.statusCode = 302;
+                  res.headers = { location: redirectTarget };
+                  onRes?.(res);
+                  res.end();
+                } else {
+                  res.statusCode = 200;
+                  res.headers = { 'content-type': 'application/gzip' };
+                  onRes?.(res);
+                  res.end(archive);
+                }
+              });
+            };
+          }
+          return req as never;
+        }) as unknown as typeof http.request,
+        tlsConnect: ((tlsOpts: { servername?: string }) => {
+          currentTlsServername = tlsOpts.servername;
+          const sock = new EventEmitter() as EventEmitter & { destroy: () => void };
+          sock.destroy = () => {};
+          queueMicrotask(() => sock.emit('secureConnect'));
+          return sock as never;
+        }) as unknown as typeof tls.connect,
+      };
+    };
+
+    const lookupHost = vi.fn(async (hostname: string) => {
+      if (hostname === 'hop1.example.test') return [{ address: '93.184.216.34', family: 4 }];
+      if (hostname === 'hop2.example.test') return [{ address: '93.184.216.35', family: 4 }];
+      if (hostname === 'bypass-direct.example.test') return [{ address: '93.184.216.36', family: 4 }];
+      return [{ address: '127.0.0.1', family: 4 }];
+    });
+
+    const proxyEnv = {
+      HTTPS_PROXY: 'http://proxy-user:s3cr3t@127.0.0.1:8888',
+      // Port 8443 does NOT match default 443 for hop1, whereas bypass-direct matches!
+      NO_PROXY: 'hop1.example.test:8443,bypass-direct.example.test',
+    };
+    expect(resolveProxyUrlForTarget(new URL('https://hop1.example.test/start.tar.gz'), proxyEnv)).toBe('http://proxy-user:s3cr3t@127.0.0.1:8888');
+    expect(resolveProxyUrlForTarget(new URL('https://bypass-direct.example.test/direct.tar.gz'), proxyEnv)).toBeNull();
+
+    // 1. Proxied download + redirect pins approved IP on BOTH hops and keeps original Host + TLS servername
+    const proxyRes = await runAgentSkillsNative(
+      { action: AGENT_SKILLS_ACTION.ADD, source: 'https://hop1.example.test/start.tar.gz' },
+      {
+        homeDir,
+        env: proxyEnv,
+        lookupHost,
+        proxyTransportHooks: createStubProxyHooks(),
+      },
+    );
+    expect(proxyRes.ok).toBe(true);
+    expect(recordedConnects).toEqual([
+      {
+        path: '93.184.216.34:443',
+        connectHostHeader: '93.184.216.34:443',
+        proxyAuth: `Basic ${Buffer.from('proxy-user:s3cr3t').toString('base64')}`,
+        servername: 'hop1.example.test',
+        innerHost: 'hop1.example.test',
+        innerPath: '/start.tar.gz',
+      },
+      {
+        path: '93.184.216.35:443',
+        connectHostHeader: '93.184.216.35:443',
+        proxyAuth: `Basic ${Buffer.from('proxy-user:s3cr3t').toString('base64')}`,
+        servername: 'hop2.example.test',
+        innerHost: 'hop2.example.test',
+        innerPath: '/skill.tar.gz',
+      },
+    ]);
+
+    // 2. Proxied redirect to DNS-rebinding private IP MUST be rejected BEFORE a second CONNECT
+    recordedConnects.length = 0;
+    const rebindProxyRes = await runAgentSkillsNative(
+      { action: AGENT_SKILLS_ACTION.ADD, source: 'https://hop1.example.test/start.tar.gz' },
+      {
+        homeDir,
+        env: proxyEnv,
+        lookupHost,
+        proxyTransportHooks: createStubProxyHooks('https://rebind-private.example.test/evil.tar.gz'),
+      },
+    );
+    expect(rebindProxyRes.ok).toBe(false);
+    expect(rebindProxyRes.error).toBe(AGENT_SKILLS_ERROR.INVALID_REQUEST);
+    expect(recordedConnects).toHaveLength(1);
+
+    // 3. NO_PROXY match uses unified direct pinned path (never unpinned global fetch)
+    const directIps: Array<{ address: string; family: number }> = [];
+    const directRes = await runAgentSkillsNative(
+      { action: AGENT_SKILLS_ACTION.ADD, source: 'https://bypass-direct.example.test/direct.tar.gz' },
+      {
+        homeDir,
+        env: proxyEnv,
+        lookupHost,
+        httpsRequestImpl: ((reqOpts: https.RequestOptions, onRes: (res: PassThrough & { statusCode?: number; headers: Record<string, string> }) => void) => {
+          reqOpts.lookup?.(reqOpts.hostname ?? '', { all: true } as never, (_err, addrs) => {
+            if (Array.isArray(addrs)) directIps.push(...(addrs as Array<{ address: string; family: number }>));
+          });
+          const req = new EventEmitter() as EventEmitter & { end: () => void; destroy: () => void };
+          req.destroy = () => {};
+          req.end = () => {
+            queueMicrotask(() => {
+              const res = new PassThrough() as PassThrough & { statusCode?: number; headers: Record<string, string> };
+              res.statusCode = 200;
+              res.headers = {};
+              onRes(res);
+              res.end(buildTarGz([{ name: 'root/skills/bypassed/SKILL.md', content: '---\nname: bypassed\n---\n# bypassed\n' }]));
+            });
+          };
+          return req as never;
+        }) as unknown as typeof https.request,
+      },
+    );
+    expect(directRes.ok).toBe(true);
+    expect(directIps).toEqual([{ address: '93.184.216.36', family: 4 }]);
+
+    // 4. createProxyAwareFetch with requirePinnedTarget=true rejects when pinned target cannot be guaranteed
+    const unpinnedFetch = vi.fn(async () => new Response('never'));
+    const noProxyClient = await createProxyAwareFetch(unpinnedFetch as unknown as typeof fetch, {}, { requirePinnedTarget: true });
+    await expect(noProxyClient.fetchFn('https://hop1.example.test/a.tar.gz')).rejects.toThrow('proxy_pinned_direct_fallback_forbidden');
+
+    const missingPinClient = await createProxyAwareFetch(fetch, proxyEnv, { requirePinnedTarget: true });
+    await expect(missingPinClient.fetchFn('https://hop1.example.test/a.tar.gz')).rejects.toThrow('proxy_pinned_target_required');
+
+    const httpTargetClient = await createProxyAwareFetch(fetch, { HTTP_PROXY: proxyEnv.HTTPS_PROXY }, {
+      requirePinnedTarget: true,
+      resolvePinnedAddresses: () => [{ address: '93.184.216.34', family: 4 }],
+    });
+    await expect(httpTargetClient.fetchFn('http://hop1.example.test/a.tar.gz')).rejects.toThrow('proxy_pinned_https_required');
+    expect(unpinnedFetch).not.toHaveBeenCalled();
   });
 });
