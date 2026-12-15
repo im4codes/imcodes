@@ -21,6 +21,7 @@ import {
   GLOBAL_VOICE_TAB_DOUBLE_TAP_MS,
   normalizeGlobalVoiceActiveTarget,
   PcAppGlobalVoiceStore,
+  planWinOverlayFooterRows,
   resolveGlobalVoiceOverlayIconPath,
   sliceUnicodeSafe,
   stripLoneSurrogates,
@@ -2090,13 +2091,61 @@ describe('createPcAppGlobalVoice', () => {
     });
     expect(noActiveSession.contextMaxHeight).toBe(0);
 
-    // 4. All 7 locales produce complete keycap hints & recentContext labels
+    // 4. All 7 locales produce complete keycap hints & recentContext labels, and footer wrapping never starves live-box text below 20px
     for (const locale of PC_APP_LOCALES) {
       expect(tPcApp(locale, 'voiceHud.recentContext').length).toBeGreaterThan(0);
       const targetHints = buildVoiceHudHintItems(locale, true, false);
       expect(targetHints).toHaveLength(4);
       expect(buildVoiceHudHintItems(locale, true, true)[2]?.label).toBe(tPcApp(locale, 'voiceHud.keycap.collapse'));
       expect(buildVoiceHudHintItems(locale, false, false)).toHaveLength(2);
+
+      for (const workAreaW of [360, 422, 519, 552, 1280]) {
+        for (const expanded of [false, true]) {
+          const hints = buildVoiceHudHintItems(locale, true, expanded);
+          const recent = expanded || workAreaW >= 552 ? [{ role: 'assistant' as const, text: 'Recent message' }] : [];
+          const bounds = computeWinOverlayLayout('说说说', { x: 0, y: 0, width: workAreaW, height: 800 }, {
+            hasFooterHint: true,
+            previewExpanded: expanded,
+            recentMessages: recent,
+            hasActiveSession: true,
+            locale,
+            hintItems: hints,
+          });
+          expect(bounds.height).toBeLessThanOrEqual(520);
+          expect(bounds.textMaxHeight).toBeGreaterThanOrEqual(20);
+          const isSplit = recent.length > 0 && workAreaW - 32 >= 520;
+          const footerInner = isSplit ? Math.floor((bounds.width - 2) * 0.46) - 28 : Math.max(120, bounds.width - 30);
+          const footerRows = planWinOverlayFooterRows(hints, footerInner);
+          const expectedFooterH = footerRows.length * 18 + Math.max(0, footerRows.length - 1) * 4;
+          const minHeaderAndLive = isSplit ? (26 + 24 + 8 + 38 + 8) : (46 + 24 + 20 + 6);
+          expect(bounds.height).toBeGreaterThanOrEqual(minHeaderAndLive + expectedFooterH);
+        }
+      }
     }
+
+    // Specific Russian counterexamples at critical boundaries (422x800 single-col 2-row footer; 552x800 split 3-row footer)
+    const ruCollapsed422 = computeWinOverlayLayout('说说说', { x: 0, y: 0, width: 422, height: 800 }, {
+      hasFooterHint: true,
+      previewExpanded: false,
+      recentMessages: [],
+      hasActiveSession: true,
+      locale: 'ru',
+      hintItems: buildVoiceHudHintItems('ru', true, false),
+    });
+    expect(ruCollapsed422.width).toBe(390);
+    expect(ruCollapsed422.height).toBeGreaterThanOrEqual(136);
+    expect(ruCollapsed422.textMaxHeight).toBeGreaterThanOrEqual(20);
+
+    const ruExpanded552 = computeWinOverlayLayout('说说说', { x: 0, y: 0, width: 552, height: 800 }, {
+      hasFooterHint: true,
+      previewExpanded: true,
+      recentMessages: [{ role: 'assistant', text: 'Recent message' }],
+      hasActiveSession: true,
+      locale: 'ru',
+      hintItems: buildVoiceHudHintItems('ru', true, true),
+    });
+    expect(ruExpanded552.width).toBe(520);
+    expect(ruExpanded552.height).toBeGreaterThanOrEqual(166);
+    expect(ruExpanded552.textMaxHeight).toBeGreaterThanOrEqual(20);
   });
 });

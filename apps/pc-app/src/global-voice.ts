@@ -327,9 +327,50 @@ const WIN_OVERLAY_LINE_HEIGHT_PX = 20;
 const WIN_OVERLAY_SPLIT_MIN_AVAIL_WIDTH = 520;
 const WIN_OVERLAY_BAR_COUNT = 16;
 
+const WIN_OVERLAY_FOOTER_ITEM_GAP = 10;
+const WIN_OVERLAY_FOOTER_ROW_HEIGHT = 18;
+const WIN_OVERLAY_FOOTER_ROW_GAP = 4;
+
 export interface VoiceHudHintItem {
   key: string;
   label: string;
+}
+
+export function estimateWinOverlayFooterItemWidth(item: VoiceHudHintItem): number {
+  const keyPx = Math.ceil(measureWinOverlayLineUnits(item.key) * 6.8);
+  const labelPx = Math.ceil(measureWinOverlayLineUnits(item.label) * 6.9);
+  return 14 + keyPx + 4 + labelPx + 6;
+}
+
+export function planWinOverlayFooterRows(
+  items: VoiceHudHintItem[],
+  containerInnerWidth: number,
+): VoiceHudHintItem[][] {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const maxW = Math.max(80, Math.floor(containerInnerWidth));
+  const rows: VoiceHudHintItem[][] = [];
+  let currentRow: VoiceHudHintItem[] = [];
+  let rowWidth = 0;
+  for (const item of items) {
+    const itemW = estimateWinOverlayFooterItemWidth(item);
+    const nextWidth = currentRow.length === 0 ? itemW : rowWidth + WIN_OVERLAY_FOOTER_ITEM_GAP + itemW;
+    if (currentRow.length > 0 && nextWidth > maxW) {
+      rows.push(currentRow);
+      currentRow = [item];
+      rowWidth = itemW;
+    } else {
+      currentRow.push(item);
+      rowWidth = nextWidth;
+    }
+  }
+  if (currentRow.length > 0) rows.push(currentRow);
+  return rows;
+}
+
+function measureWinOverlayFooterHeight(items: VoiceHudHintItem[], containerInnerWidth: number): number {
+  const rows = planWinOverlayFooterRows(items, containerInnerWidth);
+  if (rows.length === 0) return 0;
+  return rows.length * WIN_OVERLAY_FOOTER_ROW_HEIGHT + Math.max(0, rows.length - 1) * WIN_OVERLAY_FOOTER_ROW_GAP;
 }
 
 export function buildVoiceHudHintItems(
@@ -359,6 +400,8 @@ export interface WinOverlayLayoutOptions {
   previewExpanded?: boolean;
   recentMessages?: GlobalVoiceRecentMessage[];
   hasActiveSession?: boolean;
+  locale?: PcAppLocale | string;
+  hintItems?: VoiceHudHintItem[];
 }
 
 export interface WinOverlayLayoutBounds {
@@ -443,6 +486,11 @@ export function computeWinOverlayLayout(
       })();
   const hasContext = shownMessages.length > 0;
   const isSplit = hasContext && availWidth >= WIN_OVERLAY_SPLIT_MIN_AVAIL_WIDTH;
+  const footerItems = options?.hasFooterHint
+    ? (Array.isArray(options.hintItems) && options.hintItems.length > 0
+        ? options.hintItems
+        : buildVoiceHudHintItems(options.locale ?? 'ru', options.hasActiveSession !== false, previewExpanded))
+    : [];
 
   const trimmed = typeof text === 'string' ? text.trim() : '';
 
@@ -471,13 +519,11 @@ export function computeWinOverlayLayout(
     const width = Math.min(maxSplitWidth, Math.max(Math.min(540, maxSplitWidth), desiredTotalWidth));
     const leftWidth = Math.max(230, Math.min(400, Math.round(width * 0.46)));
     const rightWidth = Math.max(230, width - leftWidth);
-    const leftInnerWidth = Math.max(140, leftWidth - 48);
+    const leftInnerWidth = Math.max(140, leftWidth - 50);
+    const splitFooterInnerWidth = Math.max(140, Math.floor((width - 2) * 0.46) - 28);
     const rightInnerWidth = Math.max(140, rightWidth - 28);
 
-    const footerLines = options?.hasFooterHint
-      ? (options?.hasActiveSession !== false ? (leftWidth < 370 ? 2 : 1) : (leftWidth < 200 ? 2 : 1))
-      : 0;
-    const splitFooterHeight = footerLines > 0 ? footerLines * 18 + Math.max(0, footerLines - 1) * 4 + 2 : 0;
+    const splitFooterHeight = measureWinOverlayFooterHeight(footerItems, splitFooterInnerWidth);
     const leftChromeHeight = 26 + 24 + 8 + 18 + (splitFooterHeight > 0 ? 8 + splitFooterHeight : 0);
 
     let wrappedTextLines = 1;
@@ -488,7 +534,7 @@ export function computeWinOverlayLayout(
         wrappedTextLines += Math.max(1, Math.ceil(linePx / leftInnerWidth));
       }
     }
-    const desiredLeftHeight = leftChromeHeight + Math.max(1, wrappedTextLines) * WIN_OVERLAY_LINE_HEIGHT_PX;
+    const desiredLeftHeight = leftChromeHeight + Math.max(1, wrappedTextLines) * WIN_OVERLAY_LINE_HEIGHT_PX + 2;
 
     let totalCtxLines = 0;
     for (const msg of shownMessages) {
@@ -537,12 +583,7 @@ export function computeWinOverlayLayout(
 
   const leftPaneInnerWidth = Math.max(120, width - 30);
   const textInnerWidth = Math.max(100, width - 52);
-  const singleFooterLines = options?.hasFooterHint
-    ? (options?.hasActiveSession !== false ? (leftPaneInnerWidth < 360 ? 2 : 1) : (leftPaneInnerWidth < 180 ? 2 : 1))
-    : 0;
-  const actualSingleFooterHeight = singleFooterLines > 0
-    ? singleFooterLines * 18 + Math.max(0, singleFooterLines - 1) * 4
-    : 0;
+  const actualSingleFooterHeight = measureWinOverlayFooterHeight(footerItems, leftPaneInnerWidth);
   const footerWithGap = actualSingleFooterHeight > 0 ? 6 + actualSingleFooterHeight : 0;
 
   let wrappedLines = 0;
@@ -1089,12 +1130,17 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     }
   };
 
-  const getOverlayLayoutOptions = (): WinOverlayLayoutOptions => ({
-    hasFooterHint: true,
-    previewExpanded,
-    recentMessages: activeTarget ? activeTarget.recentMessages : [],
-    hasActiveSession: Boolean(activeTarget),
-  });
+  const getOverlayLayoutOptions = (): WinOverlayLayoutOptions => {
+    const locale = resolveLocale();
+    return {
+      hasFooterHint: true,
+      previewExpanded,
+      recentMessages: activeTarget ? activeTarget.recentMessages : [],
+      hasActiveSession: Boolean(activeTarget),
+      locale,
+      hintItems: buildVoiceHudHintItems(locale, Boolean(activeTarget), previewExpanded),
+    };
+  };
 
   const computeWinOverlayBounds = (text = ''): WinOverlayLayoutBounds =>
     computeWinOverlayLayout(text, deps.getOverlayWorkArea?.(), getOverlayLayoutOptions());
