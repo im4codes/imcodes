@@ -156,11 +156,14 @@ describe('codex retrackLatestRollout', () => {
     const oldStat = await stat(oldFile);
     await utimes(runningFile, new Date(oldStat.mtimeMs + 3000), new Date(oldStat.mtimeMs + 3000));
     parseLine(sessionName, taskCompleteLine());
-    await new Promise((r) => setTimeout(r, 200));
+    const readStates = () =>
+      vi.mocked(timelineEmitter.emit).mock.calls
+        .filter((call) => call[0] === sessionName && call[1] === 'session.state')
+        .map((call) => (call[2] as any).state);
+    await waitUntil(() => readStates().includes('running'));
+    await refreshTrackedSession(sessionName);
 
-    const states = vi.mocked(timelineEmitter.emit).mock.calls
-      .filter((call) => call[0] === sessionName && call[1] === 'session.state')
-      .map((call) => (call[2] as any).state);
+    const states = readStates();
     expect(states).toContain('running');
     expect(states.at(-1)).toBe('running');
 
