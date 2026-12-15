@@ -353,7 +353,7 @@ export class TaskPairStore {
   #livenessFlushTimer: ReturnType<typeof setTimeout> | undefined;
   readonly #projectSettingsCache = new Map<string, TaskPairProjectSettings>();
   #txDepth = 0;
-  readonly #pendingNotifications: Array<{ project: string; taskId: string }> = [];
+  readonly #pendingNotifications: Array<{ project: string; taskId: string; wroteLiveness: boolean }> = [];
 
   #withImmediateTx<T>(fn: () => T): T {
     if (this.#txDepth > 0) {
@@ -376,32 +376,41 @@ export class TaskPairStore {
     return result;
   }
 
-  #queueOrNotifyPairSaved(project: string, taskId: string): void {
+  #queueOrNotifyPairSaved(project: string, taskId: string, options?: { wroteLiveness?: boolean }): void {
+    const wroteLiveness = options?.wroteLiveness ?? true;
     if (this.#txDepth > 0) {
-      this.#pendingNotifications.push({ project, taskId });
+      this.#pendingNotifications.push({ project, taskId, wroteLiveness });
       return;
     }
-    this.#emitPairSaved(project, taskId);
+    this.#emitPairSaved(project, taskId, wroteLiveness);
   }
 
   #flushPostCommitNotifications(): void {
     if (this.#pendingNotifications.length === 0) return;
     const queued = this.#pendingNotifications.splice(0);
-    const seen = new Set<string>();
+    const merged = new Map<string, { project: string; taskId: string; wroteLiveness: boolean }>();
     for (const entry of queued) {
       const key = pairKey(entry.project, entry.taskId);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      this.#emitPairSaved(entry.project, entry.taskId);
+      const prev = merged.get(key);
+      if (prev) {
+        prev.wroteLiveness = prev.wroteLiveness || entry.wroteLiveness;
+      } else {
+        merged.set(key, { ...entry });
+      }
+    }
+    for (const entry of merged.values()) {
+      this.#emitPairSaved(entry.project, entry.taskId, entry.wroteLiveness);
     }
   }
 
-  #emitPairSaved(project: string, taskId: string): void {
-    this.#pendingLiveness.delete(pairKey(project, taskId));
-    this.#livenessDbWriteAt.delete(pairKey(project, taskId));
-    const key = pairKey(project, taskId);
-    for (const cacheKey of this.#legacyRoleAssignedCache.keys()) {
-      if (cacheKey.startsWith(`${key}\u0000`)) this.#legacyRoleAssignedCache.delete(cacheKey);
+  #emitPairSaved(project: string, taskId: string, wroteLiveness: boolean): void {
+    if (wroteLiveness) {
+      this.#pendingLiveness.delete(pairKey(project, taskId));
+      this.#livenessDbWriteAt.delete(pairKey(project, taskId));
+      const key = pairKey(project, taskId);
+      for (const cacheKey of this.#legacyRoleAssignedCache.keys()) {
+        if (cacheKey.startsWith(`${key}\u0000`)) this.#legacyRoleAssignedCache.delete(cacheKey);
+      }
     }
     this.#refreshIndexEntry(project, taskId);
     for (const listener of this.#listeners) {
@@ -1150,7 +1159,7 @@ export class TaskPairStore {
       if (!row || (options.event && !this.recordEvent(options.event))) {
         throw new TaskPairWriteConflictError(project, state.taskId);
       }
-      this.#queueOrNotifyPairSaved(project, state.taskId);
+      this.#queueOrNotifyPairSaved(project, state.taskId, { wroteLiveness: true });
       return rowToPair(row);
     };
     const committed = useTx ? this.#withImmediateTx(executeWrite) : executeWrite();
@@ -1176,8 +1185,7 @@ export class TaskPairStore {
     const result = this.#db.prepare(`UPDATE task_pairs SET state_json = json_set(state_json, '$.updatedAt', ?${fields.map(() => ', ?, json(?)').join('')}), updated_at = ? WHERE project = ? AND task_id = ? AND ${rolePredicate}${cas}`)
       .run(at, ...values, at, project, taskId, ...roleArgs, ...casArgs);
     if (Number(result.changes) === 0) return undefined;
-    this.#refreshIndexEntry(project, taskId);
-    for (const listener of this.#listeners) { try { listener(project, taskId); } catch { /* observers never break a write */ } }
+    this.#queueOrNotifyPairSaved(project, taskId, { wroteLiveness: false });
     return this.getPair(project, taskId);
   }
 
@@ -1195,7 +1203,7 @@ export class TaskPairStore {
       const result = this.#db.prepare(`UPDATE task_pairs SET state_json = json_set(state_json, '$.${TASK_PAIR_SCHEDULING_FIELD}', json(?), '$.updatedAt', ?), updated_at = ? WHERE project = ? AND task_id = ? AND status NOT IN (${TASK_PAIR_TERMINAL_STATUSES.map(() => '?').join(',')}) AND json_extract(state_json, '$.${TASK_PAIR_SCHEDULING_FIELD}') IS json(?)`)
         .run(JSON.stringify(next), at, at, project, taskId, ...TASK_PAIR_TERMINAL_STATUSES, expected ? JSON.stringify(expected) : null);
       if (!Number(result.changes)) return undefined;
-      this.#queueOrNotifyPairSaved(project, taskId);
+      this.#queueOrNotifyPairSaved(project, taskId, { wroteLiveness: false });
       return this.getPair(project, taskId);
     }
     return this.#withImmediateTx(() => {
@@ -1215,7 +1223,7 @@ export class TaskPairStore {
           { expectedRevision: hydrated.revision, liveness: hydrated.liveness },
         );
       }
-      this.#queueOrNotifyPairSaved(project, taskId);
+      this.#queueOrNotifyPairSaved(project, taskId, { wroteLiveness: false });
       return hydrated;
     });
   }

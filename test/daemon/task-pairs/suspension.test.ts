@@ -1,5 +1,5 @@
 import { putTaskPairFixture } from '../../helpers/task-pair-fixture.js';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { join } from 'node:path';
 import { TaskPairAutomation } from '../../../src/daemon/task-pairs/scheduler.js';
 import { getTaskPairStore, setTaskPairStoreForTests, TaskPairStore } from '../../../src/daemon/task-pairs/store.js';
@@ -639,6 +639,77 @@ describe('timeline-event projection symmetry on pause, resume, dependency unlock
       ]);
     } finally {
       off();
+    }
+  });
+  it('preserves deferred liveness activity stamps across lockless pause, resume, scheduling, metadata, and flush/reopen', () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    vi.setSystemTime(50_000_000);
+    const dbPath = join(process.env.HOME!, 'pause-liveness.sqlite');
+    const store = new TaskPairStore(dbPath);
+    setTaskPairStoreForTests(store);
+    try {
+      save('lockless-task', 'working');
+      store.saveLivenessActivityStamp(P, 'lockless-task', { ...store.getPair(P, 'lockless-task')!.liveness, activityExecutorAt: 100 });
+      vi.advanceTimersByTime(1_000);
+      store.saveLivenessActivityStamp(P, 'lockless-task', { ...store.getPair(P, 'lockless-task')!.liveness, activityExecutorAt: 200 });
+
+      const prePauseReader = new TaskPairStore(dbPath);
+      try {
+        expect(prePauseReader.getPair(P, 'lockless-task')!.liveness.activityExecutorAt).toBe(100);
+      } finally {
+        prePauseReader.close();
+      }
+
+      pausePair(P, 'lockless-task', B, 'manual');
+      expect(store.getPair(P, 'lockless-task')!.liveness.activityExecutorAt).toBe(200);
+      expect(store.pairsForSession(E).find((entry) => entry.state.taskId === 'lockless-task')!.liveness.activityExecutorAt).toBe(200);
+
+      resumePair(P, 'lockless-task', B);
+      expect(store.getPair(P, 'lockless-task')!.liveness.activityExecutorAt).toBe(200);
+      expect(store.pairsForSession(E).find((entry) => entry.state.taskId === 'lockless-task')!.liveness.activityExecutorAt).toBe(200);
+
+      const patched = store.patchPairMetadata(P, 'lockless-task', B, { title: 'Renamed while deferred' }, 50_001_500);
+      expect(patched?.state.title).toBe('Renamed while deferred');
+      expect(store.getPair(P, 'lockless-task')!.liveness.activityExecutorAt).toBe(200);
+      expect(store.pairsForSession(E).find((entry) => entry.state.taskId === 'lockless-task')!.liveness.activityExecutorAt).toBe(200);
+
+      store.flushPendingLiveness();
+      const reopened = new TaskPairStore(dbPath);
+      try {
+        expect(reopened.getPair(P, 'lockless-task')!.liveness.activityExecutorAt).toBe(200);
+        expect(reopened.pairsForSession(E).find((entry) => entry.state.taskId === 'lockless-task')!.liveness.activityExecutorAt).toBe(200);
+      } finally {
+        reopened.close();
+      }
+
+      save('locked-task', 'working');
+      const claimed = store.claimPairResource({
+        project: P,
+        taskId: 'locked-task',
+        owner: E,
+        resource: 'machine:lock-liveness',
+        mode: 'exclusive',
+        ttlMs: 60_000,
+        now: 50_002_000,
+      });
+      expect(claimed.ok).toBe(true);
+      store.saveLivenessActivityStamp(P, 'locked-task', { ...store.getPair(P, 'locked-task')!.liveness, activityExecutorAt: 300 });
+      vi.advanceTimersByTime(1_000);
+      store.saveLivenessActivityStamp(P, 'locked-task', { ...store.getPair(P, 'locked-task')!.liveness, activityExecutorAt: 400 });
+
+      pausePair(P, 'locked-task', B, 'manual');
+      expect(store.getPair(P, 'locked-task')!.state.resourceClaims).toEqual([]);
+      expect(store.getPair(P, 'locked-task')!.liveness.activityExecutorAt).toBe(400);
+      expect(store.pairsForSession(E).find((entry) => entry.state.taskId === 'locked-task')!.liveness.activityExecutorAt).toBe(400);
+
+      const reopenedLocked = new TaskPairStore(dbPath);
+      try {
+        expect(reopenedLocked.getPair(P, 'locked-task')!.liveness.activityExecutorAt).toBe(400);
+      } finally {
+        reopenedLocked.close();
+      }
+    } finally {
+      vi.useRealTimers();
     }
   });
 });
