@@ -1753,6 +1753,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     entryId: string;
     targetKind: ShareTarget['kind'];
     sharedGeneration?: number;
+    pendingNavSeq?: number;
   } | null>(null);
   const workspaceAutoAttemptBlockedRef = useRef<Set<string>>(new Set());
   type WorkspaceFailedTarget = {
@@ -1773,7 +1774,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     entry: SharedEntrySummary,
     serverId: string,
     sessionName: string,
-    options?: { isFallbackRecovery?: boolean },
+    options?: { isFallbackRecovery?: boolean; pendingNavSeq?: number },
   ) => void>(() => {});
   const isWorkspaceSharedServerNavRef = useRef<(serverId: string) => boolean>(() => false);
   const sharedSubProbeSeqRef = useRef(0);
@@ -7091,6 +7092,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       preserveAggregateView?: boolean;
       skipLeavePersist?: boolean;
       workspaceReqSeq?: number;
+      pendingNavSeq?: number;
     },
   ) => Promise<SharedOpenResultStatus>) | null>(null);
   const switchToOwnedServerInAppRef = useRef<((serverId: string, serverName?: string | null) => void) | null>(null);
@@ -7685,6 +7687,35 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   );
 
   const [pendingTaskPanelCollapse, setPendingTaskPanelCollapse] = useState<PendingTaskPanelCollapseTarget | null>(null);
+  const [pendingTaskQuote, setPendingTaskQuote] = useState<PendingTaskQuote | null>(null);
+  const taskQuoteNonceRef = useRef(0);
+  const consumePendingTaskQuote = useCallback((nonce: number) => {
+    setPendingTaskQuote((prev) => (prev?.nonce === nonce ? null : prev));
+  }, []);
+
+  const consumePendingTaskPanelCollapse = useCallback((nonce?: number) => {
+    markPendingTaskPanelCollapseConfirmed(nonce);
+    clearPendingTaskPanelCollapse(nonce);
+    setPendingTaskPanelCollapse((prev) => (nonce === undefined || prev?.nonce === nonce ? null : prev));
+  }, []);
+
+  const resolveNavigationSubSession = useCallback((sessionName: string, candidates: readonly SubSession[]) => {
+    const exact = candidates.find((candidate) => candidate.sessionName === sessionName);
+    if (exact) return { isSubSession: true, sub: exact };
+
+    const idMatch = sessionName.match(/^deck_sub_(.+)$/);
+    if (idMatch) {
+      const byId = candidates.find((candidate) => candidate.id === idMatch[1]);
+      if (byId) return { isSubSession: true, sub: byId };
+    }
+    const byIdDirect = candidates.find((candidate) => candidate.id === sessionName);
+    if (byIdDirect) return { isSubSession: true, sub: byIdDirect };
+
+    return {
+      isSubSession: !!idMatch,
+      sub: undefined,
+    };
+  }, []);
 
   /**
    * `remember: false` marks an AUTOMATIC selection (restoring the saved tab,
@@ -7811,7 +7842,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     bypassAggregateHydrationWait?: boolean;
     requiredSharedEntryId?: string;
     awaitingSharedMainProbeSeq?: number;
+    navSeq?: number;
   };
+  const pendingNavSeqRef = useRef(1);
   const [pendingNav, setPendingNavState] = useState<PendingNavigationTarget | null>(() => {
     // Post-reload fallback: pick up pending push target from localStorage if present
     const target = localStorage.getItem('rcc_push_target');
@@ -7819,7 +7852,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     localStorage.removeItem('rcc_push_target');
     const quote = localStorage.getItem('rcc_push_quote') ?? undefined;
     if (quote) localStorage.removeItem('rcc_push_quote');
-    return { session: target, quote, preferWorkspaceAggregate: true };
+    return { session: target, quote, preferWorkspaceAggregate: true, navSeq: 1 };
   });
   const pendingNavRef = useRef<PendingNavigationTarget | null>(pendingNav);
   const updatePendingNav = useCallback((
@@ -7835,6 +7868,100 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   cancelPendingNativeProNavRef.current = () => {
     updatePendingNav((prev) => (prev?.nativeProOrigin ? null : prev));
   };
+
+  const clearFailedPendingSharedNav = useCallback((
+    failedEntryId: string,
+    expectedServerId?: string,
+    expectedNavSeq?: number,
+  ) => {
+    const current = pendingNavRef.current;
+    if (!current) return;
+    if (expectedNavSeq !== undefined && current.navSeq !== expectedNavSeq) return;
+    if (expectedServerId !== undefined && current.serverId !== expectedServerId) return;
+    if (current.requiredSharedEntryId !== failedEntryId) return;
+    const failedOrigin = current.nativeProOrigin;
+    updatePendingNav(null);
+    clearPendingTaskPanelCollapse();
+    setPendingTaskPanelCollapse(null);
+    setPendingTaskQuote(null);
+    if (failedOrigin?.kind === 'session' && activeNativeProSessionTapRef.current?.nonce === failedOrigin.nonce) {
+      activeNativeProSessionTapRef.current = null;
+    } else if (failedOrigin?.kind === 'voice') {
+      updatePendingProVoice((prev) => (prev?.nonce === failedOrigin.nonce ? null : prev));
+    }
+  }, [updatePendingNav, updatePendingProVoice]);
+
+  const doesSharedEntryCoverNavTarget = useCallback((
+    candidate: SharedEntrySummary,
+    serverId: string,
+    targetSession: string | null | undefined,
+    options?: {
+      subSessions?: readonly SubSession[];
+      fallbackPinnedMain?: string | null;
+      preferAggregateView?: boolean;
+    },
+  ): boolean => {
+    if (candidate.serverId !== serverId || candidate.status !== 'active') return false;
+    if (!targetSession || candidate.target.kind === 'server') return true;
+    const knownSubs = options?.subSessions ?? mergedSubSessionsRef.current;
+    if (isSubSessionName(targetSession)) {
+      const idMatch = targetSession.match(/^deck_sub_(.+)$/);
+      const subId = idMatch?.[1] ?? targetSession;
+      if (candidate.target.kind === 'subsession') {
+        return candidate.target.subSessionId === subId || candidate.target.subSessionId === targetSession;
+      }
+      const matchedKnownSub = resolveNavigationSubSession(targetSession, knownSubs).sub;
+      if (matchedKnownSub) {
+        return matchedKnownSub.parentSession === candidate.target.sessionName;
+      }
+      const aggParent = resolveWorkspaceAggregateTargetForSession(
+        workspaceAggregateItemsRef.current,
+        serverId,
+        targetSession,
+        knownSubs,
+      )?.mainSessionName;
+      if (aggParent) {
+        return aggParent === candidate.target.sessionName;
+      }
+      if (options?.preferAggregateView && options?.fallbackPinnedMain) {
+        return candidate.target.sessionName === options.fallbackPinnedMain;
+      }
+      // For unlisted sub-session cold start without loaded sub-session metadata,
+      // allow main grants so pendingNav's authoritative sub-session catalog check
+      // either resolves the child or discards cleanly once loaded.
+      return !options?.preferAggregateView;
+    }
+    if (candidate.target.kind === 'main') {
+      return candidate.target.sessionName === targetSession;
+    }
+    return false;
+  }, [resolveNavigationSubSession]);
+
+  const migratePendingSharedNavEntry = useCallback((params: {
+    navSeq?: number;
+    expectedFromEntryId?: string;
+    toEntry: SharedEntrySummary;
+    serverId: string;
+  }): boolean => {
+    const current = pendingNavRef.current;
+    if (!current) return false;
+    if (params.navSeq !== undefined && current.navSeq !== params.navSeq) return false;
+    if (current.serverId !== params.serverId) return false;
+    if (params.expectedFromEntryId !== undefined && current.requiredSharedEntryId !== params.expectedFromEntryId) {
+      return false;
+    }
+    if (params.toEntry.serverId !== params.serverId || params.toEntry.status !== 'active') return false;
+    updatePendingNav((prev) => {
+      if (!prev) return prev;
+      if (params.navSeq !== undefined && prev.navSeq !== params.navSeq) return prev;
+      if (prev.serverId !== params.serverId) return prev;
+      if (params.expectedFromEntryId !== undefined && prev.requiredSharedEntryId !== params.expectedFromEntryId) {
+        return prev;
+      }
+      return { ...prev, requiredSharedEntryId: params.toEntry.id };
+    });
+    return true;
+  }, [updatePendingNav]);
 
   const persistServerTabSnapshot = useCallback((
     serverId: string | null | undefined,
@@ -9157,6 +9284,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       preserveAggregateView?: boolean;
       skipLeavePersist?: boolean;
       workspaceReqSeq?: number;
+      pendingNavSeq?: number;
     },
   ): Promise<SharedOpenResultStatus> => {
     if (options?.workspaceReqSeq !== undefined && workspaceOpenSeqRef.current !== options.workspaceReqSeq) {
@@ -9529,9 +9657,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         return 'superseded';
       }
       setSharedEntriesError(formatSharedAccessError(err, trans));
+      const activeNavSeq = (
+        options?.workspaceReqSeq !== undefined
+        && workspaceOpenInFlightRef.current?.reqSeq === options.workspaceReqSeq
+      )
+        ? (workspaceOpenInFlightRef.current.pendingNavSeq ?? options?.pendingNavSeq)
+        : options?.pendingNavSeq;
       if (!isDefinitiveShareDenial(err)) {
         sharedOpenIntentRef.current = null;
         sharedOpenAbortRef.current = null;
+        if (activeNavSeq !== undefined) {
+          clearFailedPendingSharedNav(entry.id, entry.serverId, activeNavSeq);
+        }
         return 'denied';
       }
       const nextDenied = new Set(deniedSharedEntryIdsRef.current);
@@ -9548,6 +9685,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
       void refreshSharedEntries({ silent: true });
 
+      if (options?.workspaceReqSeq !== undefined && workspaceOpenSeqRef.current !== options.workspaceReqSeq) {
+        return 'superseded';
+      }
+
       const nextAttempted = new Set(options?.attemptedEntryIds ?? []);
       nextAttempted.add(entry.id);
       const fallbackBeforeServer = options?.fallbackEntry ?? null;
@@ -9561,7 +9702,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         hasFallbackBeforeServer
         || options?.isFallbackRecovery
         || selectedSharedEntryIdRef.current === entry.id
-        || selectedServerIdRef.current !== entry.serverId,
+        || selectedServerIdRef.current !== entry.serverId
+        || activeNavSeq !== undefined,
       );
       if (shouldSwitchOffEntry) {
         const recoveryExcluded = new Set<string>([...nextDenied, ...nextAttempted]);
@@ -9578,14 +9720,63 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               : null)
           : (hasFallbackBeforeServer
               ? fallbackBeforeServer!
-              : resolvePreferredSharedEntryForServer(
-                  sharedEntriesRef.current,
-                  entry.serverId,
-                  null,
-                  null,
-                  recoveryExcluded,
+              : (
+                  (options?.openSubSessionId
+                    ? findSharedEntryForServerSubSession(
+                        sharedEntriesRef.current,
+                        entry.serverId,
+                        options.openSubSessionId,
+                        recoveryExcluded,
+                      )
+                    : null)
+                  ?? (targetWorkspaceSession && !isSubSessionName(targetWorkspaceSession)
+                    ? findSharedEntryForServerTab(
+                        sharedEntriesRef.current,
+                        entry.serverId,
+                        targetWorkspaceSession,
+                        entry.serverId === selectedServerIdRef.current ? mergedSubSessionsRef.current : undefined,
+                        recoveryExcluded,
+                      )
+                    : null)
+                  ?? resolvePreferredSharedEntryForServer(
+                      sharedEntriesRef.current,
+                      entry.serverId,
+                      null,
+                      null,
+                      recoveryExcluded,
+                    )
                 ));
+        const navForThisOpen = (
+          activeNavSeq !== undefined
+          && pendingNavRef.current?.navSeq === activeNavSeq
+          && pendingNavRef.current?.serverId === entry.serverId
+          && pendingNavRef.current?.requiredSharedEntryId === entry.id
+        ) ? pendingNavRef.current : null;
         if (nextCandidate) {
+          let nextNavSeq: number | undefined = activeNavSeq;
+          if (navForThisOpen) {
+            const candidateCoversNav = doesSharedEntryCoverNavTarget(
+              nextCandidate,
+              entry.serverId,
+              navForThisOpen.session,
+              {
+                subSessions: entry.serverId === selectedServerIdRef.current ? mergedSubSessionsRef.current : undefined,
+                fallbackPinnedMain: options?.preserveAggregateView ? targetWorkspaceSession : null,
+                preferAggregateView: Boolean(options?.preserveAggregateView),
+              },
+            );
+            if (candidateCoversNav) {
+              migratePendingSharedNavEntry({
+                navSeq: activeNavSeq,
+                expectedFromEntryId: entry.id,
+                toEntry: nextCandidate,
+                serverId: entry.serverId,
+              });
+            } else {
+              clearFailedPendingSharedNav(entry.id, entry.serverId, activeNavSeq);
+              nextNavSeq = undefined;
+            }
+          }
           if (openGeneration === sharedOpenGenerationRef.current) {
             sharedOpenIntentRef.current = null;
             sharedOpenAbortRef.current = null;
@@ -9602,11 +9793,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             preserveAggregateView: options?.preserveAggregateView,
             skipLeavePersist: Boolean(options?.skipLeavePersist || wasAggregateView),
             workspaceReqSeq: options?.workspaceReqSeq,
+            ...(nextNavSeq !== undefined ? { pendingNavSeq: nextNavSeq } : {}),
           });
+        }
+        if (activeNavSeq !== undefined) {
+          clearFailedPendingSharedNav(entry.id, entry.serverId, activeNavSeq);
         }
         if (!options?.preserveAggregateView && selectedServerIdRef.current === entry.serverId) {
           exitRevokedSharedServer();
         }
+      } else if (activeNavSeq !== undefined) {
+        clearFailedPendingSharedNav(entry.id, entry.serverId, activeNavSeq);
       }
       return 'denied';
     } finally {
@@ -9616,7 +9813,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         setOpeningSharedEntryId(null);
       }
     }
-  }, [bringSubToFront, clearPendingMainChatScroll, clearPendingSubChatScroll, clearSubSessionMaximized, exitRevokedSharedServer, hydrateSharedSubSessions, persistActiveSessionBeforeLeave, refreshSharedEntries, resetServerScopedOverlaysAndTargets, resolvedSelectedServerName, scheduleSubChatScrollToBottom, selectedServerId, selectedShareTarget, servers, setActiveSession, setOpenSubIds, setSubSessionMaximized, sharedReturnServer, trans, unpinSubSessionPanel]);
+  }, [bringSubToFront, clearFailedPendingSharedNav, clearPendingMainChatScroll, clearPendingSubChatScroll, clearSubSessionMaximized, doesSharedEntryCoverNavTarget, exitRevokedSharedServer, hydrateSharedSubSessions, migratePendingSharedNavEntry, persistActiveSessionBeforeLeave, refreshSharedEntries, resetServerScopedOverlaysAndTargets, resolvedSelectedServerName, scheduleSubChatScrollToBottom, selectedServerId, selectedShareTarget, servers, setActiveSession, setOpenSubIds, setSubSessionMaximized, sharedReturnServer, trans, unpinSubSessionPanel]);
   handleOpenSharedEntryLatestRef.current = handleOpenSharedEntry;
 
   const openSharedServerEntryPreferringLast = useCallback((entry: SharedEntrySummary) => {
@@ -9650,9 +9847,35 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             recoveryExcluded,
           )
         : null;
+      const matchingNav = (
+        pendingNavRef.current?.serverId === selectedServerId
+        && pendingNavRef.current?.requiredSharedEntryId === selectedSharedEntryId
+      ) ? pendingNavRef.current : null;
       if (matchingEntry && currentAggSession) {
-        openWorkspaceSharedTargetRef.current(matchingEntry, selectedServerId, currentAggSession, { isFallbackRecovery: true });
+        if (
+          matchingNav
+          && doesSharedEntryCoverNavTarget(matchingEntry, selectedServerId, matchingNav.session, {
+            fallbackPinnedMain: currentAggSession,
+            preferAggregateView: true,
+          })
+        ) {
+          migratePendingSharedNavEntry({
+            navSeq: matchingNav.navSeq,
+            expectedFromEntryId: selectedSharedEntryId,
+            toEntry: matchingEntry,
+            serverId: selectedServerId,
+          });
+        } else if (matchingNav) {
+          clearFailedPendingSharedNav(selectedSharedEntryId, selectedServerId, matchingNav.navSeq);
+        }
+        openWorkspaceSharedTargetRef.current(matchingEntry, selectedServerId, currentAggSession, {
+          isFallbackRecovery: true,
+          ...(matchingNav ? { pendingNavSeq: matchingNav.navSeq } : {}),
+        });
       } else {
+        if (matchingNav) {
+          clearFailedPendingSharedNav(selectedSharedEntryId, selectedServerId, matchingNav.navSeq);
+        }
         if (
           pendingAggregateTargetRef.current?.serverId === selectedServerId
           && pendingAggregateTargetRef.current?.sessionName === currentAggSession
@@ -14579,35 +14802,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   ]);
 
   const [pendingPrefills, setPendingPrefills] = useState<Record<string, string>>({});
-  const [pendingTaskQuote, setPendingTaskQuote] = useState<PendingTaskQuote | null>(null);
-  const taskQuoteNonceRef = useRef(0);
-  const consumePendingTaskQuote = useCallback((nonce: number) => {
-    setPendingTaskQuote((prev) => (prev?.nonce === nonce ? null : prev));
-  }, []);
-
-  const consumePendingTaskPanelCollapse = useCallback((nonce?: number) => {
-    markPendingTaskPanelCollapseConfirmed(nonce);
-    clearPendingTaskPanelCollapse(nonce);
-    setPendingTaskPanelCollapse((prev) => (nonce === undefined || prev?.nonce === nonce ? null : prev));
-  }, []);
-
-  const resolveNavigationSubSession = useCallback((sessionName: string, candidates: readonly SubSession[]) => {
-    const exact = candidates.find((candidate) => candidate.sessionName === sessionName);
-    if (exact) return { isSubSession: true, sub: exact };
-
-    const idMatch = sessionName.match(/^deck_sub_(.+)$/);
-    if (idMatch) {
-      const byId = candidates.find((candidate) => candidate.id === idMatch[1]);
-      if (byId) return { isSubSession: true, sub: byId };
-    }
-    const byIdDirect = candidates.find((candidate) => candidate.id === sessionName);
-    if (byIdDirect) return { isSubSession: true, sub: byIdDirect };
-
-    return {
-      isSubSession: !!idMatch,
-      sub: undefined,
-    };
-  }, []);
 
   const dismissNotificationBlockingViews = useCallback(() => {
     setManualDashboard(false);
@@ -14908,6 +15102,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           pendingAggregateTargetRef.current = null;
           workspaceAutoAttemptBlockedRef.current.add(workspaceAggregateItemKey(selectedServerId, aggMatch.mainSessionName));
           setWorkspaceFailedTarget({ serverId: selectedServerId, sessionName: aggMatch.mainSessionName, reason: 'denied' });
+          if (pendingNav.requiredSharedEntryId) {
+            clearFailedPendingSharedNav(pendingNav.requiredSharedEntryId, selectedServerId, pendingNav.navSeq);
+          } else {
+            clearPendingTaskPanelCollapse();
+            setPendingTaskPanelCollapse(null);
+            setPendingTaskQuote(null);
+          }
           showErrorToast(trans('workspace.session_missing'));
           return true;
         }
@@ -14920,7 +15121,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           setAggregateViewActive(true);
           setWorkspaceFailedTarget(null);
           lastAggregateTargetRef.current = { serverId: selectedServerId, sessionName: aggMatch.mainSessionName };
-          openWorkspaceSharedTargetRef.current(requiredEntry, selectedServerId, aggMatch.mainSessionName);
+          const currentNav = pendingNavRef.current;
+          const activeNavSeq = (
+            currentNav
+            && currentNav.serverId === selectedServerId
+            && currentNav.navSeq === pendingNav.navSeq
+          ) ? currentNav.navSeq : pendingNav.navSeq;
+          migratePendingSharedNavEntry({
+            navSeq: activeNavSeq,
+            expectedFromEntryId: currentNav?.requiredSharedEntryId,
+            toEntry: requiredEntry,
+            serverId: selectedServerId,
+          });
+          openWorkspaceSharedTargetRef.current(requiredEntry, selectedServerId, aggMatch.mainSessionName, {
+            ...(activeNavSeq !== undefined ? { pendingNavSeq: activeNavSeq } : {}),
+          });
           return false;
         }
       }
@@ -15150,9 +15365,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       preferAggregate?: boolean;
       requiredSharedEntryId?: string;
       awaitingSharedMainProbeSeq?: number;
-    }) => {
+    }): number | undefined => {
       setPendingTaskQuote(null);
       if (session) {
+        const navSeq = ++pendingNavSeqRef.current;
         updatePendingNav({
           serverId: scopedServerId,
           session,
@@ -15168,6 +15384,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           ...(opts?.bypassAggregateHydrationWait ? { bypassAggregateHydrationWait: true } : {}),
           ...(opts?.requiredSharedEntryId ? { requiredSharedEntryId: opts.requiredSharedEntryId } : {}),
           ...(opts?.awaitingSharedMainProbeSeq !== undefined ? { awaitingSharedMainProbeSeq: opts.awaitingSharedMainProbeSeq } : {}),
+          navSeq,
         });
         if (resolvedCollapseTarget && !isPendingTaskPanelCollapseConfirmed(resolvedCollapseTarget.nonce)) {
           recordPendingTaskPanelCollapse(resolvedCollapseTarget);
@@ -15176,10 +15393,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           clearPendingTaskPanelCollapse(resolvedCollapseTarget?.nonce);
           setPendingTaskPanelCollapse((prev) => (resolvedCollapseTarget && prev?.nonce === resolvedCollapseTarget.nonce ? null : (resolvedCollapseTarget ? prev : null)));
         }
+        return navSeq;
       } else {
         updatePendingNav(null);
         clearPendingTaskPanelCollapse();
         setPendingTaskPanelCollapse(null);
+        return undefined;
       }
     };
 
@@ -15237,21 +15456,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         activeNativeProSessionTapRef.current = null;
       } else if (nativeProOrigin?.kind === 'voice') {
         updatePendingProVoice((prev) => (prev?.nonce === nativeProOrigin.nonce ? null : prev));
-      }
-      showErrorToast(trans('workspace.session_missing'));
-    };
-
-    const clearFailedPendingSharedNav = (failedEntryId: string) => {
-      if (pendingNavRef.current?.requiredSharedEntryId !== failedEntryId) return;
-      const failedOrigin = pendingNavRef.current.nativeProOrigin;
-      updatePendingNav(null);
-      clearPendingTaskPanelCollapse();
-      setPendingTaskPanelCollapse(null);
-      setPendingTaskQuote(null);
-      if (failedOrigin?.kind === 'session' && activeNativeProSessionTapRef.current?.nonce === failedOrigin.nonce) {
-        activeNativeProSessionTapRef.current = null;
-      } else if (failedOrigin?.kind === 'voice') {
-        updatePendingProVoice((prev) => (prev?.nonce === failedOrigin.nonce ? null : prev));
       }
       showErrorToast(trans('workspace.session_missing'));
     };
@@ -15348,13 +15552,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           }
           return;
         }
-        queuePendingNavWithCollapse({
+        const queuedNavSeq = queuePendingNavWithCollapse({
           preferAggregate: true,
           requiredSharedEntryId: resolvedSharedEntry.id,
           ...(options?.bypassAggregateHydrationWait ? { bypassAggregateHydrationWait: true } : {}),
         });
         if (!alreadyOpenSameSharedEntry) {
-          openWorkspaceSharedTargetRef.current(resolvedSharedEntry, aggregateMatch.serverId, aggregateMatch.mainSessionName);
+          openWorkspaceSharedTargetRef.current(resolvedSharedEntry, aggregateMatch.serverId, aggregateMatch.mainSessionName, {
+            ...(queuedNavSeq !== undefined ? { pendingNavSeq: queuedNavSeq } : {}),
+          });
         }
         return;
       }
@@ -15418,27 +15624,33 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             preferWorkspaceAggregate
             && workspaceAggregateItemsRef.current.some((item) => item.serverId === sid),
           );
-          queuePendingNavWithCollapse({
+          const queuedNavSeq = queuePendingNavWithCollapse({
             preferAggregate: preferWorkspaceAggregate,
             requiredSharedEntryId: wholeShareEntry.id,
             ...(options?.bypassAggregateHydrationWait ? { bypassAggregateHydrationWait: true } : {}),
           });
           if (hasPinnedOnServer) {
             const candidateMain = workspaceAggregateItemsRef.current.find((item) => item.serverId === sid)?.sessionName ?? session;
-            openWorkspaceSharedTargetRef.current(wholeShareEntry, sid, candidateMain);
+            openWorkspaceSharedTargetRef.current(wholeShareEntry, sid, candidateMain, {
+              ...(queuedNavSeq !== undefined ? { pendingNavSeq: queuedNavSeq } : {}),
+            });
           } else {
             void handleOpenSharedEntryLatestRef.current?.(wholeShareEntry, {
               openSubSessionId: subId,
               preserveAggregateView: false,
               skipLeavePersist: wasAggregateView,
+              ...(queuedNavSeq !== undefined ? { pendingNavSeq: queuedNavSeq } : {}),
             })?.then((status) => {
-              if (status === 'denied') clearFailedPendingSharedNav(wholeShareEntry.id);
+              if (status === 'denied' && queuedNavSeq !== undefined && pendingNavRef.current?.navSeq === queuedNavSeq && pendingNavRef.current.requiredSharedEntryId) {
+                clearFailedPendingSharedNav(pendingNavRef.current.requiredSharedEntryId, sid, queuedNavSeq);
+                showErrorToast(trans('workspace.session_missing'));
+              }
             });
           }
           return;
         }
         if (directSubShare) {
-          queuePendingNavWithCollapse({
+          const queuedNavSeq = queuePendingNavWithCollapse({
             preferAggregate: preferWorkspaceAggregate,
             requiredSharedEntryId: directSubShare.id,
             ...(options?.bypassAggregateHydrationWait ? { bypassAggregateHydrationWait: true } : {}),
@@ -15447,8 +15659,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             openSubSessionId: subId,
             preserveAggregateView: preferWorkspaceAggregate ? wasAggregateView : false,
             skipLeavePersist: wasAggregateView,
+            ...(queuedNavSeq !== undefined ? { pendingNavSeq: queuedNavSeq } : {}),
           })?.then((status) => {
-            if (status === 'denied') clearFailedPendingSharedNav(directSubShare.id);
+            if (status === 'denied' && queuedNavSeq !== undefined && pendingNavRef.current?.navSeq === queuedNavSeq && pendingNavRef.current.requiredSharedEntryId) {
+              clearFailedPendingSharedNav(pendingNavRef.current.requiredSharedEntryId, sid, queuedNavSeq);
+              showErrorToast(trans('workspace.session_missing'));
+            }
           });
           return;
         }
@@ -15474,7 +15690,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           return;
         }
         const probeSeq = ++sharedSubProbeSeqRef.current;
-        queuePendingNavWithCollapse({
+        const probeNavSeq = queuePendingNavWithCollapse({
           preferAggregate: preferWorkspaceAggregate,
           awaitingSharedMainProbeSeq: probeSeq,
           ...(options?.bypassAggregateHydrationWait ? { bypassAggregateHydrationWait: true } : {}),
@@ -15524,15 +15740,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                     mainSessionName: matchedParent,
                     subSessionName: session,
                   });
-                  openWorkspaceSharedTargetRef.current(candidate, sid, matchedParent);
+                  openWorkspaceSharedTargetRef.current(candidate, sid, matchedParent, {
+                    ...(probeNavSeq !== undefined ? { pendingNavSeq: probeNavSeq } : {}),
+                  });
                 } else {
                   void handleOpenSharedEntryLatestRef.current?.(candidate, {
                     ...(matchedParent ? { preferredSessionName: matchedParent } : {}),
                     ...(subId ? { openSubSessionId: subId } : {}),
                     preserveAggregateView: false,
                     skipLeavePersist: wasAggregateView,
+                    ...(probeNavSeq !== undefined ? { pendingNavSeq: probeNavSeq } : {}),
                   })?.then((status) => {
-                    if (status === 'denied') clearFailedPendingSharedNav(candidate.id);
+                    if (status === 'denied' && probeNavSeq !== undefined && pendingNavRef.current?.navSeq === probeNavSeq && pendingNavRef.current.requiredSharedEntryId) {
+                      clearFailedPendingSharedNav(pendingNavRef.current.requiredSharedEntryId, sid, probeNavSeq);
+                      showErrorToast(trans('workspace.session_missing'));
+                    }
                   });
                 }
                 return;
@@ -15585,8 +15807,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         failClosedSharedNav();
         return;
       }
+      let coveringNavSeq: number | undefined;
       if (session) {
-        queuePendingNavWithCollapse({
+        coveringNavSeq = queuePendingNavWithCollapse({
           preferAggregate: false,
           requiredSharedEntryId: coveringEntry.id,
           ...(options?.bypassAggregateHydrationWait ? { bypassAggregateHydrationWait: true } : {}),
@@ -15598,8 +15821,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         ...(session ? { preferredSessionName: session } : {}),
         preserveAggregateView: false,
         skipLeavePersist: wasAggregateView,
+        ...(coveringNavSeq !== undefined ? { pendingNavSeq: coveringNavSeq } : {}),
       })?.then((status) => {
-        if (status === 'denied' && session) clearFailedPendingSharedNav(coveringEntry.id);
+        if (status === 'denied' && coveringNavSeq !== undefined && pendingNavRef.current?.navSeq === coveringNavSeq && pendingNavRef.current.requiredSharedEntryId) {
+          clearFailedPendingSharedNav(pendingNavRef.current.requiredSharedEntryId, sid, coveringNavSeq);
+          showErrorToast(trans('workspace.session_missing'));
+        }
       });
       return;
     } else if (preferWorkspaceAggregate && session) {
@@ -17672,7 +17899,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     entry: SharedEntrySummary,
     serverId: string,
     sessionName: string,
-    options?: { isFallbackRecovery?: boolean },
+    options?: { isFallbackRecovery?: boolean; pendingNavSeq?: number },
   ) => {
     const inFlight = workspaceOpenInFlightRef.current;
     if (
@@ -17687,6 +17914,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     ) {
       // Reuse the live in-flight request for the exact same (serverId, sessionName, entry)
       // so repeated clicks preserve the real request's settlement instead of returning 'duplicate'.
+      if (options?.pendingNavSeq !== undefined) {
+        inFlight.pendingNavSeq = options.pendingNavSeq;
+      }
       pendingAggregateTargetRef.current = { serverId, sessionName };
       setWorkspaceFailedTarget(null);
       return;
@@ -17698,6 +17928,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       sessionName,
       entryId: entry.id,
       targetKind: entry.target.kind,
+      ...(options?.pendingNavSeq !== undefined ? { pendingNavSeq: options.pendingNavSeq } : {}),
     };
     pendingAggregateTargetRef.current = { serverId, sessionName };
     setWorkspaceFailedTarget(null);
@@ -17713,6 +17944,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         pendingAggregateTargetRef.current = null;
       }
       workspaceAutoAttemptBlockedRef.current.add(workspaceAggregateItemKey(serverId, sessionName));
+      if (options?.pendingNavSeq !== undefined && pendingNavRef.current?.navSeq === options.pendingNavSeq && pendingNavRef.current.serverId === serverId && pendingNavRef.current.requiredSharedEntryId) {
+        clearFailedPendingSharedNav(pendingNavRef.current.requiredSharedEntryId, serverId, options.pendingNavSeq);
+      }
       setWorkspaceFailedTarget({ serverId, sessionName, reason: 'error' });
       return;
     }
@@ -17721,7 +17955,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       preserveAggregateView: true,
       workspaceReqSeq: reqSeq,
       ...(options?.isFallbackRecovery ? { isFallbackRecovery: true } : {}),
+      ...(options?.pendingNavSeq !== undefined ? { pendingNavSeq: options.pendingNavSeq } : {}),
     }).then((status) => {
+      const activeNavSeq = workspaceOpenInFlightRef.current?.reqSeq === reqSeq
+        ? (workspaceOpenInFlightRef.current.pendingNavSeq ?? options?.pendingNavSeq)
+        : options?.pendingNavSeq;
       if (workspaceOpenSeqRef.current !== reqSeq || status === 'duplicate') {
         if (workspaceOpenInFlightRef.current?.reqSeq === reqSeq) {
           workspaceOpenInFlightRef.current = null;
@@ -17743,17 +17981,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
       if (status === 'denied') {
         workspaceAutoAttemptBlockedRef.current.add(workspaceAggregateItemKey(serverId, sessionName));
-        if (pendingNavRef.current?.requiredSharedEntryId === entry.id) {
-          const failedOrigin = pendingNavRef.current.nativeProOrigin;
-          updatePendingNav(null);
-          clearPendingTaskPanelCollapse();
-          setPendingTaskPanelCollapse(null);
-          setPendingTaskQuote(null);
-          if (failedOrigin?.kind === 'session' && activeNativeProSessionTapRef.current?.nonce === failedOrigin.nonce) {
-            activeNativeProSessionTapRef.current = null;
-          } else if (failedOrigin?.kind === 'voice') {
-            updatePendingProVoice((prev) => (prev?.nonce === failedOrigin.nonce ? null : prev));
-          }
+        if (activeNavSeq !== undefined && pendingNavRef.current?.navSeq === activeNavSeq && pendingNavRef.current.serverId === serverId && pendingNavRef.current.requiredSharedEntryId) {
+          clearFailedPendingSharedNav(pendingNavRef.current.requiredSharedEntryId, serverId, activeNavSeq);
         }
         if (aggregateViewActiveRef.current) {
           const stillHasCoveringGrant = Boolean(
@@ -17776,6 +18005,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         workspaceOpenInFlightRef.current = null;
       }
     }).catch(() => {
+      const activeNavSeq = workspaceOpenInFlightRef.current?.reqSeq === reqSeq
+        ? (workspaceOpenInFlightRef.current.pendingNavSeq ?? options?.pendingNavSeq)
+        : options?.pendingNavSeq;
       if (workspaceOpenSeqRef.current !== reqSeq) {
         if (workspaceOpenInFlightRef.current?.reqSeq === reqSeq) {
           workspaceOpenInFlightRef.current = null;
@@ -17789,17 +18021,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         pendingAggregateTargetRef.current = null;
       }
       workspaceAutoAttemptBlockedRef.current.add(workspaceAggregateItemKey(serverId, sessionName));
-      if (pendingNavRef.current?.requiredSharedEntryId === entry.id) {
-        const failedOrigin = pendingNavRef.current.nativeProOrigin;
-        updatePendingNav(null);
-        clearPendingTaskPanelCollapse();
-        setPendingTaskPanelCollapse(null);
-        setPendingTaskQuote(null);
-        if (failedOrigin?.kind === 'session' && activeNativeProSessionTapRef.current?.nonce === failedOrigin.nonce) {
-          activeNativeProSessionTapRef.current = null;
-        } else if (failedOrigin?.kind === 'voice') {
-          updatePendingProVoice((prev) => (prev?.nonce === failedOrigin.nonce ? null : prev));
-        }
+      if (activeNavSeq !== undefined && pendingNavRef.current?.navSeq === activeNavSeq && pendingNavRef.current.serverId === serverId && pendingNavRef.current.requiredSharedEntryId) {
+        clearFailedPendingSharedNav(pendingNavRef.current.requiredSharedEntryId, serverId, activeNavSeq);
       }
       if (aggregateViewActiveRef.current) {
         setWorkspaceFailedTarget({ serverId, sessionName, reason: 'error' });
@@ -17808,7 +18031,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         workspaceOpenInFlightRef.current = null;
       }
     });
-  }, [updatePendingNav, updatePendingProVoice]);
+  }, [clearFailedPendingSharedNav]);
   openWorkspaceSharedTargetRef.current = openWorkspaceSharedTarget;
 
   const selectAggregateTab = useCallback((tab: ResolvedWorkspaceAggregateTab) => {
