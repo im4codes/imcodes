@@ -431,6 +431,7 @@ type OtaResetGuardState = 'none' | 'retry:1' | '1';
 
 const memoryResetGuards = new Map<string, OtaResetGuardState>();
 const rejectedBundleIds = new Set<string>();
+const failedRollbackBundleIds = new Set<string>();
 let initialized = false;
 let initInFlight: Promise<void> | null = null;
 let isBuiltinActive = false;
@@ -743,8 +744,43 @@ async function cancelNativePendingNext(
   return true;
 }
 
+interface ResolvedActiveAttribution {
+  provenanceStatus: 'missing' | 'corrupt' | 'valid';
+  effectiveMeta: OtaBundleProvenance | null;
+}
+
+async function resolveActiveBundleAttribution(
+  activeId: string,
+  Preferences: { get: (opts: { key: string }) => Promise<{ value: string | null }> },
+): Promise<ResolvedActiveAttribution> {
+  if (!activeId || activeId === 'builtin') {
+    return { provenanceStatus: 'missing', effectiveMeta: null };
+  }
+  const provenance = await readBundleProvenanceStatus(activeId, Preferences);
+  if (provenance.status === 'corrupt') {
+    return { provenanceStatus: 'corrupt', effectiveMeta: null };
+  }
+  if (provenance.status === 'valid') {
+    return { provenanceStatus: 'valid', effectiveMeta: provenance.meta };
+  }
+  const activeOwner = await readOtaOwner(ACTIVE_OWNER_SLOT, Preferences);
+  if (activeOwner && activeOwner.bundleId === activeId) {
+    return {
+      provenanceStatus: 'missing',
+      effectiveMeta: {
+        origin: activeOwner.origin,
+        edition: activeOwner.edition,
+        versionSource: activeOwner.versionSource ?? 'ci',
+        ...(activeOwner.version > 0 ? { version: activeOwner.version } : {}),
+      },
+    };
+  }
+  return { provenanceStatus: 'missing', effectiveMeta: null };
+}
+
 type PendingNextValidationResult =
   | { status: 'origin_mismatch'; origin: string; edition: EnterpriseEdition; versionSource: OtaVersionSource }
+  | { status: 'invalid_rejected' }
   | {
       status: 'invalid_corrupt';
       poison: { origin: string; edition: EnterpriseEdition; versionSource: OtaVersionSource; version: number } | null;
@@ -779,6 +815,10 @@ async function evaluatePendingNextBundle(
     candidateId,
     nextOwner,
   } = params;
+
+  if (failedRollbackBundleIds.has(candidateId)) {
+    return { status: 'invalid_rejected' };
+  }
 
   const nextProvenanceStatus = await readBundleProvenanceStatus(candidateId, Preferences);
   const nextMeta = nextProvenanceStatus.status === 'valid' ? nextProvenanceStatus.meta : null;
@@ -894,7 +934,9 @@ async function syncPendingOtaReadyStateInsideLock(
   }
 
   const isBuiltin = !activeId || activeId === 'builtin';
-  const activeMeta = !isBuiltin ? await readBundleProvenance(activeId, Preferences) : null;
+  const { effectiveMeta: activeMeta } = !isBuiltin
+    ? await resolveActiveBundleAttribution(activeId, Preferences)
+    : { effectiveMeta: null };
   const localBuildResult = await readLocalBuildInfoResult();
   const activeBuild = localBuildResult.status === 'valid' ? localBuildResult.info : null;
   const activeMs = parseBuildTimeMs(activeBuild);
@@ -1099,6 +1141,12 @@ async function reconcilePendingNextBundleOnColdStart(
     return true;
   }
 
+  if (evaluation.status === 'invalid_rejected') {
+    rejectedBundleIds.add(nativeNextId);
+    await cancelNativePendingNext(CapacitorUpdater, Preferences, fallbackNextId, nativeNextId, nextOwner);
+    return true;
+  }
+
   if (evaluation.status === 'invalid_corrupt') {
     rejectedBundleIds.add(nativeNextId);
     if (evaluation.poison) {
@@ -1203,7 +1251,9 @@ export async function applyPendingOtaUpdate(): Promise<boolean> {
       candidateId = nextOwner.bundleId;
     }
 
-    const activeMeta = !isBuiltin ? await readBundleProvenance(activeId, Preferences) : null;
+    const { effectiveMeta: activeMeta } = !isBuiltin
+      ? await resolveActiveBundleAttribution(activeId, Preferences)
+      : { effectiveMeta: null };
     const localBuildResult = await readLocalBuildInfoResult();
     const activeBuild = localBuildResult.status === 'valid' ? localBuildResult.info : null;
     const activeMs = parseBuildTimeMs(activeBuild);
@@ -1234,6 +1284,13 @@ export async function applyPendingOtaUpdate(): Promise<boolean> {
 
     if (evaluation.status === 'origin_mismatch') {
       await clearInstalledOtaVersion(evaluation.origin, evaluation.edition, Preferences, evaluation.versionSource);
+      await cancelNativePendingNext(CapacitorUpdater, Preferences, fallbackNextId, candidateId, nextOwner);
+      setPendingOtaUpdateReady(null);
+      return false;
+    }
+
+    if (evaluation.status === 'invalid_rejected') {
+      rejectedBundleIds.add(candidateId);
       await cancelNativePendingNext(CapacitorUpdater, Preferences, fallbackNextId, candidateId, nextOwner);
       setPendingOtaUpdateReady(null);
       return false;
@@ -1337,6 +1394,7 @@ async function reconcileNativeFailedUpdateRollback(
   if (nextOwner?.bundleId === failedId) {
     await clearOtaOwnerIfBundleMatches(NEXT_OWNER_SLOT, failedId, Preferences);
   }
+  failedRollbackBundleIds.add(failedId);
   rejectedBundleIds.add(failedId);
   setPendingOtaUpdateReady(null);
 
@@ -1492,21 +1550,11 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
   isBuiltinActive = false;
 
   const Preferences = preferencesMod ?? (await import('@capacitor/preferences')).Preferences;
-  const activeOwnerAtStart = await readOtaOwner(ACTIVE_OWNER_SLOT, Preferences);
-  const matchedActiveOwner = activeOwnerAtStart?.bundleId === activeId ? activeOwnerAtStart : null;
   const nextOwnerAtStart = await readOtaOwner(NEXT_OWNER_SLOT, Preferences);
-  const provenanceStatus = await readBundleProvenanceStatus(activeId, Preferences);
-  const bundleMeta = provenanceStatus.status === 'valid' ? provenanceStatus.meta : null;
-  const effectiveActiveMeta: OtaBundleProvenance | null =
-    bundleMeta
-    ?? (provenanceStatus.status === 'missing' && matchedActiveOwner
-      ? {
-          origin: matchedActiveOwner.origin,
-          edition: matchedActiveOwner.edition,
-          versionSource: matchedActiveOwner.versionSource,
-          ...(matchedActiveOwner.version > 0 ? { version: matchedActiveOwner.version } : {}),
-        }
-      : null);
+  const { provenanceStatus, effectiveMeta: effectiveActiveMeta } = await resolveActiveBundleAttribution(
+    activeId,
+    Preferences,
+  );
   const localBuildResult = await readLocalBuildInfoResult();
   const activeBuild = localBuildResult.status === 'valid' ? localBuildResult.info : null;
   const activeMs = parseBuildTimeMs(activeBuild);
@@ -1530,11 +1578,13 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
 
   // Detect corrupt/tampered bundles whose app-build.json or provenance is corrupt or contradicts compiled JS.
   const editionMismatched = localBuildResult.status === 'corrupt'
-    || provenanceStatus.status === 'corrupt'
+    || provenanceStatus === 'corrupt'
     || (activeBuildEdition !== null && activeBuildEdition !== compiledEdition)
     || (effectiveActiveMeta?.edition !== undefined && effectiveActiveMeta.edition !== compiledEdition);
   const sameEditionAsBuiltin = activeEdition === builtinEdition;
-  const isIncompatible = rejectedBundleIds.has(activeId)
+  const isFailedRollbackActive = failedRollbackBundleIds.has(activeId);
+  const isIncompatible = isFailedRollbackActive
+    || rejectedBundleIds.has(activeId)
     || Number.isNaN(activeMs)
     || (sameEditionAsBuiltin && !Number.isNaN(builtinMs) && activeMs <= builtinMs)
     || editionMismatched
@@ -1547,7 +1597,7 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
     await clearOtaOwnerIfBundleMatches(ACTIVE_OWNER_SLOT, activeId, Preferences);
     const resetOk = await resetBundleToBuiltin(CapacitorUpdater, activeId, {
       deleteBundle: true,
-      poison: effectiveActiveMeta?.origin && parsedVersion > 0
+      poison: !isFailedRollbackActive && effectiveActiveMeta?.origin && parsedVersion > 0
         ? {
             origin: effectiveActiveMeta.origin,
             edition: effectiveActiveMeta.edition ?? resolveLocalEdition(activeBuild),
@@ -1755,7 +1805,12 @@ async function clearPriorOriginBeforeTransition(
     }
   }
   const nativeNextState = await readNativeNextState(CapacitorUpdater);
-  if (nativeNextState.status === 'known' && hasPendingNativeOtaBundle(nativeNextState.bundleId) && nativeNextState.bundleId !== activeId) {
+  if (
+    nativeNextState.status === 'known'
+    && hasPendingNativeOtaBundle(nativeNextState.bundleId)
+    && nativeNextState.bundleId !== activeId
+    && !failedRollbackBundleIds.has(nativeNextState.bundleId)
+  ) {
     const nextMeta = await readBundleProvenance(nativeNextState.bundleId, Preferences);
     const nextSource = nextMeta?.versionSource ?? 'ci';
     if (
@@ -1824,9 +1879,9 @@ async function rollbackMismatchedOtaOnServerSwitch(
     if (!(await isCurrentSelectionAndGeneration(targetOrigin, generation))) return;
 
     let nextBundleToCancel = '';
-    if (nativeNextPending && (!nativeNextMeta || nativeNextMeta.origin !== targetOrigin || nativeNextMeta.edition !== targetEdition)) {
+    if (nativeNextPending && (!nativeNextMeta || nativeNextMeta.origin !== targetOrigin || nativeNextMeta.edition !== targetEdition || failedRollbackBundleIds.has(nativeNextId))) {
       nextBundleToCancel = nativeNextId;
-      if (nativeNextMeta) {
+      if (nativeNextMeta && !failedRollbackBundleIds.has(nativeNextId)) {
         pushUniqueOtaOrigin(originsToClear, {
           origin: nativeNextMeta.origin,
           edition: nativeNextMeta.edition,
@@ -2076,7 +2131,9 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
   if (activeId) {
     isBuiltinActive = activeId === 'builtin';
   }
-  const activeMeta = !isCurrentlyBuiltin ? await readBundleProvenance(activeId, Preferences) : null;
+  const { effectiveMeta: activeMeta } = !isCurrentlyBuiltin
+    ? await resolveActiveBundleAttribution(activeId, Preferences)
+    : { effectiveMeta: null };
   if (!(await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation))) {
     return;
   }
@@ -2244,6 +2301,19 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
 
     if (!(await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation))) {
       await deleteCandidateBundle();
+      return;
+    }
+
+    if (failedRollbackBundleIds.has(bundle.id) || rejectedBundleIds.has(bundle.id)) {
+      await deleteCandidateBundle();
+      await finalizeNonDownloadCheck(CapacitorUpdater, Preferences, {
+        applyNow,
+        targetOrigin: normalizedServerOrigin,
+        targetEdition: remoteEdition,
+        expectedReadyEdition: remoteEdition,
+        generation,
+        knownActiveId: activeId,
+      });
       return;
     }
 

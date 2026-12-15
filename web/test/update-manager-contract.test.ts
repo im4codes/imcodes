@@ -4312,11 +4312,13 @@ describe('update manager', () => {
     expect(storedByKey.get('deck_ota_version:public:https://unprov.example.com')).toBeUndefined();
     subSimNext = null;
 
-    // 3. Missing meta WITH matching valid activeOwner confirms version & checks cross-origin mismatch
+    // 3. Missing meta WITH matching valid activeOwner confirms version, avoids re-download on same-version/later-buildTime & lower-version manifests (including resume), allows newer versions, and respects corrupt meta
     vi.resetModules();
     resetBundleMock.mockClear();
     deleteBundleMock.mockClear();
     notifyAppReadyMock.mockClear();
+    downloadMock.mockClear();
+    nextBundleMock.mockClear();
     storedByKey.clear();
     storedByKey.set(
       'deck_ota_active_owner',
@@ -4330,21 +4332,242 @@ describe('update manager', () => {
     );
     currentBundleMock.mockResolvedValue({ bundle: { id: 'trusted-owner-active-5', version: '5' }, native: '1.5' });
     getNextBundleMock.mockResolvedValue(null);
-    const { initUpdateManager: initTrustedOwner } = await import('../src/update-manager.js');
+    let liveManifest = {
+      version: 5,
+      sha256: 'e'.repeat(64),
+      url: '/api/updates/v5.zip',
+      buildTime: '2026-05-03T00:01:00.000Z',
+      edition: 'public',
+    };
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'owner-only-5',
+            buildTime: '2026-05-03T00:00:00.000Z',
+            edition: 'public',
+          }),
+        };
+      }
+      return { ok: true, json: async () => liveManifest };
+    }));
+    const {
+      initUpdateManager: initTrustedOwner,
+      getPendingOtaUpdateReady: getReadyTrustedOwner,
+    } = await import('../src/update-manager.js');
     await initTrustedOwner();
+    await new Promise((resolve) => setTimeout(resolve, 25));
     expect(resetBundleMock).not.toHaveBeenCalled();
     expect(notifyAppReadyMock).toHaveBeenCalledTimes(1);
     expect(storedByKey.get('deck_ota_version:public:https://unprov.example.com')).toBe('5');
+    // Same version v5 with slightly later manifest buildTime MUST NOT re-download, stage, or emit ready!
+    expect(downloadMock).not.toHaveBeenCalled();
+    expect(nextBundleMock).not.toHaveBeenCalled();
+    expect(getReadyTrustedOwner()).toBeNull();
 
-    // Switching server origin while booted inside activeOwner-only bundle triggers cross-origin reset & clears version
+    // Resume with lower version v4 MUST NOT re-download, stage, or emit ready
+    const resumeTrusted = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
+    liveManifest = {
+      version: 4,
+      sha256: 'd'.repeat(64),
+      url: '/api/updates/v4.zip',
+      buildTime: '2026-05-03T00:02:00.000Z',
+      edition: 'public',
+    };
+    resumeTrusted({ isActive: true });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(downloadMock).not.toHaveBeenCalled();
+    expect(nextBundleMock).not.toHaveBeenCalled();
+    expect(getReadyTrustedOwner()).toBeNull();
+
+    // Resume with genuine newer version v6 downloads, stages, and emits ready once
+    liveManifest = {
+      version: 6,
+      sha256: 'f'.repeat(64),
+      url: '/api/updates/v6.zip',
+      buildTime: '2026-05-04T00:00:00.000Z',
+      edition: 'public',
+    };
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-v6-upgrade' });
+    nextBundleMock.mockImplementationOnce(async () => {});
+    resumeTrusted({ isActive: true });
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-v6-upgrade' }));
+    expect(downloadMock).toHaveBeenCalledTimes(1);
+    expect(getReadyTrustedOwner()?.version).toBe(6);
+
+    // Corrupt meta MUST NOT be overridden by matching activeOwner
     vi.resetModules();
     resetBundleMock.mockClear();
     notifyAppReadyMock.mockClear();
+    storedByKey.set('deck_ota_bundle_meta:trusted-owner-active-5', '{corrupt-json');
+    const { initUpdateManager: initCorruptWithOwner } = await import('../src/update-manager.js');
+    await initCorruptWithOwner();
+    expect(resetBundleMock).toHaveBeenCalledWith({ toLastSuccessful: false });
+    expect(notifyAppReadyMock).not.toHaveBeenCalled();
+
+    // Switching server origin while booted inside activeOwner-only bundle (missing meta) triggers cross-origin reset & clears version
+    vi.resetModules();
+    globalThis.sessionStorage?.clear?.();
+    resetBundleMock.mockClear();
+    notifyAppReadyMock.mockClear();
+    storedByKey.delete('deck_ota_bundle_meta:trusted-owner-active-5');
+    storedByKey.set(
+      'deck_ota_active_owner',
+      JSON.stringify({
+        origin: 'https://unprov.example.com',
+        edition: 'public',
+        versionSource: 'ci',
+        version: 5,
+        bundleId: 'trusted-owner-active-5',
+      }),
+    );
     getServerUrlMock.mockResolvedValue('https://other.example.com');
     const { initUpdateManager: initOwnerCrossOrigin } = await import('../src/update-manager.js');
     await initOwnerCrossOrigin();
     expect(resetBundleMock).toHaveBeenCalledWith({ toLastSuccessful: false });
     expect(notifyAppReadyMock).not.toHaveBeenCalled();
     expect(storedByKey.get('deck_ota_version:public:https://unprov.example.com')).toBe('');
+  });
+
+  it('retains conflicted getFailedUpdate bundle-ID rejection across builtin guard clear, residual native next queue, active failed bundle reset, and manual apply without writing poison', async () => {
+    const storedByKey = new Map<string, string>();
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      storedByKey.set(key, value);
+    });
+    (globalThis as any).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'pub-native-1',
+      buildTime: '2026-05-01T00:00:00.000Z',
+      edition: 'public',
+    };
+    (globalThis as any).__IMCODES_EDITION__ = 'public';
+    getServerUrlMock.mockResolvedValue('https://conflict-retain.example.com');
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'b-build',
+            buildTime: '2026-05-04T00:00:00.000Z',
+            edition: 'public',
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    }));
+
+    const seedConflictedB = () => {
+      storedByKey.clear();
+      storedByKey.set(
+        'deck_ota_bundle_meta:B-failed',
+        JSON.stringify({
+          origin: 'https://conflict-retain.example.com',
+          edition: 'public',
+          versionSource: 'ci',
+          version: 9,
+          buildTime: '2026-05-04T00:00:00.000Z',
+        }),
+      );
+      storedByKey.set(
+        'deck_ota_next_owner',
+        JSON.stringify({
+          origin: 'https://conflict-retain.example.com',
+          edition: 'public',
+          versionSource: 'fallback',
+          version: 9,
+          bundleId: 'B-failed',
+        }),
+      );
+    };
+
+    // 1. current = builtin + native next STILL points to conflicted B-failed:
+    //    clearAllResetGuards() must NOT forget B-failed, must NOT call set({ id: 'B-failed' }),
+    //    must cancel/delete B-failed cleanly, must NOT emit ready, and must NOT write ci or fallback poison.
+    seedConflictedB();
+    let simNextQueue: { id: string } | null = { id: 'B-failed' };
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' }, native: '1.5' });
+    getNextBundleMock.mockImplementation(async () => simNextQueue);
+    nextBundleMock.mockImplementation(async ({ id }: { id: string }) => {
+      simNextQueue = id === 'builtin' ? null : { id };
+    });
+    getFailedUpdateMock.mockResolvedValueOnce({ bundle: { id: 'B-failed', version: '9' } });
+    const {
+      initUpdateManager: initBuiltinResidual,
+      applyPendingOtaUpdate: applyBuiltinResidual,
+      getPendingOtaUpdateReady: getReadyBuiltinResidual,
+    } = await import('../src/update-manager.js');
+    await initBuiltinResidual();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(setBundleMock).not.toHaveBeenCalledWith({ id: 'B-failed' });
+    expect(nextBundleMock).toHaveBeenCalledWith({ id: 'builtin' });
+    expect(deleteBundleMock).toHaveBeenCalledWith({ id: 'B-failed' });
+    expect(getReadyBuiltinResidual()).toBeNull();
+    expect(storedByKey.get('deck_ota_next_owner')).toBe('');
+    expect(storedByKey.get('deck_ota_rejected_version:public:https://conflict-retain.example.com')).toBeUndefined();
+    expect(storedByKey.get('deck_ota_rejected_version:fallback:public:https://conflict-retain.example.com')).toBeUndefined();
+    // Even if native next somehow still pointed to B-failed during manual apply, applyPendingOtaUpdate must reject it without poison
+    simNextQueue = { id: 'B-failed' };
+    expect(await applyBuiltinResidual()).toBe(false);
+    expect(setBundleMock).not.toHaveBeenCalledWith({ id: 'B-failed' });
+    expect(storedByKey.get('deck_ota_rejected_version:public:https://conflict-retain.example.com')).toBeUndefined();
+
+    // 2. current = another valid bundle A + residual native next = conflicted B-failed:
+    //    evaluatePendingNextBundle / cold start must cancel B-failed without re-deriving single-meta poison.
+    vi.resetModules();
+    setBundleMock.mockClear();
+    nextBundleMock.mockClear();
+    deleteBundleMock.mockClear();
+    seedConflictedB();
+    storedByKey.set(
+      'deck_ota_bundle_meta:A-active',
+      JSON.stringify({
+        origin: 'https://conflict-retain.example.com',
+        edition: 'public',
+        versionSource: 'ci',
+        version: 8,
+        buildTime: '2026-05-03T00:00:00.000Z',
+      }),
+    );
+    simNextQueue = { id: 'B-failed' };
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'A-active', version: '8' }, native: '1.5' });
+    getNextBundleMock.mockImplementation(async () => simNextQueue);
+    nextBundleMock.mockImplementation(async ({ id }: { id: string }) => {
+      simNextQueue = id === 'builtin' ? null : { id };
+    });
+    getFailedUpdateMock.mockResolvedValueOnce({ bundle: { id: 'B-failed', version: '9' } });
+    const {
+      initUpdateManager: initOtherActiveResidual,
+      getPendingOtaUpdateReady: getReadyOtherActive,
+    } = await import('../src/update-manager.js');
+    await initOtherActiveResidual();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(setBundleMock).not.toHaveBeenCalledWith({ id: 'B-failed' });
+    expect(nextBundleMock).toHaveBeenCalledWith({ id: 'A-active' });
+    expect(deleteBundleMock).toHaveBeenCalledWith({ id: 'B-failed' });
+    expect(getReadyOtherActive()).toBeNull();
+    expect(storedByKey.get('deck_ota_rejected_version:public:https://conflict-retain.example.com')).toBeUndefined();
+    expect(storedByKey.get('deck_ota_rejected_version:fallback:public:https://conflict-retain.example.com')).toBeUndefined();
+
+    // 3. current = B-failed itself while getFailedUpdate = B-failed with conflicted records:
+    //    reconcileActiveOtaBundle resets B-failed to builtin without certifying or writing single-meta poison.
+    vi.resetModules();
+    resetBundleMock.mockClear();
+    notifyAppReadyMock.mockClear();
+    deleteBundleMock.mockClear();
+    seedConflictedB();
+    simNextQueue = null;
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'B-failed', version: '9' }, native: '1.5' });
+    getNextBundleMock.mockImplementation(async () => simNextQueue);
+    getFailedUpdateMock.mockResolvedValueOnce({ bundle: { id: 'B-failed', version: '9' } });
+    const { initUpdateManager: initActiveConflictedB } = await import('../src/update-manager.js');
+    await initActiveConflictedB();
+    expect(resetBundleMock).toHaveBeenCalledWith({ toLastSuccessful: false });
+    expect(deleteBundleMock).toHaveBeenCalledWith({ id: 'B-failed' });
+    expect(notifyAppReadyMock).not.toHaveBeenCalled();
+    expect(storedByKey.get('deck_ota_rejected_version:public:https://conflict-retain.example.com')).toBeUndefined();
+    expect(storedByKey.get('deck_ota_rejected_version:fallback:public:https://conflict-retain.example.com')).toBeUndefined();
   });
 });
