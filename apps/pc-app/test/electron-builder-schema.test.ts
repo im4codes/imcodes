@@ -71,6 +71,7 @@ describe('PC App electron-builder schema validation', () => {
       'CN=Lei Sun, O=Lei Sun, L=Kent, S=WA, C=US',
     ]);
     expect(winCfg.nsis.include).toBe(PC_APP_WIN_INSTALLER_NSH);
+    expect(winCfg.nsis.perMachine).toBe(true);
     await new Packager({ projectDir: pcAppDir, config: winCfg }, new CancellationToken()).validateConfig();
 
     const azureWinCfg = createPcAppElectronBuilderConfig({
@@ -114,6 +115,7 @@ describe('PC App electron-builder schema validation', () => {
       env: {},
     });
     expect(unsignedWinCfg.win.signtoolOptions.publisherName).toBeUndefined();
+    expect(unsignedWinCfg.nsis.perMachine).toBe(true);
     await new Packager({ projectDir: pcAppDir, config: unsignedWinCfg }, new CancellationToken()).validateConfig();
 
     expect(() =>
@@ -168,6 +170,13 @@ describe('PC App electron-builder schema validation', () => {
     expect(nsh).toContain('WinShell::SetLnkAUMI');
     expect(nsh).toContain('WriteRegStr SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" ShortcutName');
     expect(nsh).toContain('Shell32::SHChangeNotify');
+    expect(nsh).toContain('$INSTDIR\\resources\\controlled-node\\imcodes-edge.exe');
+    expect(nsh).toContain('$INSTDIR\\resources\\controlled-node\\locale-servers.ini');
+    expect(nsh).toContain('ReadINIStr');
+    expect(nsh).toContain('IMCODES_SKIP_POST_INSTALL_ONBOARDING');
+    expect(nsh).toContain('nsExec::ExecToLog');
+    expect(nsh).toContain('install --anonymous --server-url "$1" --with-remote-desktop --json');
+    expect(nsh).toContain('ClearErrors');
     expect(nsh).not.toContain('aiDesk.to');
 
     const enStrings = readFileSync(resolve(PC_APP_MAC_LPROJ_DIR, 'en.lproj', 'InfoPlist.strings'), 'utf8');

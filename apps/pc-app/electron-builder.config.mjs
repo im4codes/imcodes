@@ -200,7 +200,7 @@ export function createPcAppElectronBuilderConfig({
     },
     nsis: {
       oneClick: false,
-      perMachine: false,
+      perMachine: true,
       allowToChangeInstallationDirectory: true,
       include: PC_APP_WIN_INSTALLER_NSH,
       artifactName: 'IM.codes-Setup-${version}-${arch}.${ext}',

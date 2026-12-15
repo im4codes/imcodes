@@ -6639,7 +6639,7 @@
     "subtitle": "Instala el cliente de escritorio o móvil para tu dispositivo",
     "pc_app_section": "App de escritorio (IM.codes Electron GUI)",
     "pc_app_subtitle": "Cliente de escritorio independiente para servidores propios o app.im.codes",
-    "pc_app_mac_universal": "Universal (.dmg)",
+    "pc_app_mac_universal": "Universal (.pkg)",
     "pc_app_win_setup": "Instalador Windows (.exe)",
     "desktop_section": "Nodo Controlado y Daemon (Instalador 3 en 1)",
     "desktop_subtitle": "Instala en hosts tras NAT (Daemon + Nodo Controlado + Escritorio Remoto 4K)",

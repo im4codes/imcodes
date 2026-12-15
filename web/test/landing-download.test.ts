@@ -244,7 +244,7 @@ describe('landing/index.html Liquid Glass UI, AIDesk 4K positioning & desktop-fi
     dom.window.close();
   });
 
-  it('targets Universal macOS Desktop App .dmg and highlights pc-app-mac on macOS UAs', async () => {
+  it('targets Universal macOS Desktop App .pkg and highlights pc-app-mac on macOS UAs', async () => {
     const dom = bootLanding({
       userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15',
       platform: 'MacIntel',
@@ -257,7 +257,7 @@ describe('landing/index.html Liquid Glass UI, AIDesk 4K positioning & desktop-fi
     const cta = doc.getElementById('hero-primary-cta')!;
 
     expect(cta.getAttribute('href')).toBe('/api/downloads/latest/pc-app-mac');
-    expect(cta.textContent).toContain('.dmg');
+    expect(cta.textContent).toContain('.pkg');
     expect(doc.querySelector('[data-platform-btn="pc-app-mac"]')?.classList.contains('recommended')).toBe(true);
 
     await new Promise((r) => setTimeout(r, 0));

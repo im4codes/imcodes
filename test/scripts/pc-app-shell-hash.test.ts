@@ -128,6 +128,12 @@ describe('pc-app-shell-hash', () => {
   });
 
   it('runs cleanly as CLI against real repository root', () => {
+    const collectedRepo = collectPcAppShellFiles(REPO_ROOT);
+    expect(collectedRepo).toContain('.github/workflows/build-pc-app.yml');
+    expect(collectedRepo).toContain('shared/locale-default-servers.ts');
+    expect(collectedRepo).toContain('shared/controlled-node-macos-app.json');
+    expect(collectedRepo).toContain('scripts/macos-release-signing.mjs');
+
     const scriptPath = resolve(REPO_ROOT, 'scripts/pc-app-shell-hash.mjs');
     const stdoutHash = execFileSync(process.execPath, [scriptPath], { encoding: 'utf8' }).trim();
     expect(stdoutHash).toMatch(/^[0-9a-f]{64}$/);

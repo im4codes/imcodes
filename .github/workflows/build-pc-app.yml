@@ -20,8 +20,10 @@ on:
       - 'apps/pc-app/package-lock.json'
       - 'apps/pc-app/electron-builder.config.mjs'
       - 'shared/locale-default-servers.ts'
+      - 'shared/controlled-node-macos-app.json'
       - 'scripts/build-pc-app.mjs'
       - 'scripts/build-macos-bundled-tmux.mjs'
+      - 'scripts/macos-release-signing.mjs'
       - '.github/workflows/build-pc-app.yml'
     tags:
       - 'pc-app-v*'
@@ -99,7 +101,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   build-macos:
-    name: PC App macOS (.dmg + .zip)
+    name: PC App macOS (.pkg + .dmg + .zip)
     needs: check-shell
     if: needs.check-shell.outputs.should_build == 'true'
     runs-on: macos-26
@@ -124,12 +126,25 @@ jobs:
         env:
           IMCODES_MACOS_SIGNING_P12_BASE64: ${{ secrets.IMCODES_MACOS_SIGNING_P12_BASE64 }}
           IMCODES_MACOS_SIGNING_P12_PASSWORD: ${{ secrets.IMCODES_MACOS_SIGNING_P12_PASSWORD }}
+          IMCODES_MACOS_INSTALLER_P12_BASE64: ${{ secrets.IMCODES_MACOS_INSTALLER_P12_BASE64 }}
+          IMCODES_MACOS_INSTALLER_P12_PASSWORD: ${{ secrets.IMCODES_MACOS_INSTALLER_P12_PASSWORD }}
           IMCODES_MACOS_KEYCHAIN_PASSWORD: ${{ secrets.IMCODES_MACOS_KEYCHAIN_PASSWORD }}
           IMCODES_MACOS_TEAM_ID: ${{ secrets.IMCODES_MACOS_TEAM_ID }}
         run: |
           set -euo pipefail
           IDENTITY="$(node scripts/macos-release-signing.mjs import)"
           echo "IMCODES_MACOS_SIGNING_IDENTITY=$(printf '%s' "$IDENTITY" | node -e 'process.stdin.on("data",(d)=>process.stdout.write(JSON.parse(d).sha1))')" >> "$GITHUB_ENV"
+          if [ -n "${IMCODES_MACOS_INSTALLER_P12_BASE64:-}" ]; then
+            node scripts/macos-release-signing.mjs import-installer >/dev/null
+          fi
+      - name: Download and verify macOS controlled-node edge artifacts
+        run: |
+          set -euo pipefail
+          node scripts/build-pc-app.mjs \
+            --fetch-edge \
+            --channel "${{ needs.check-shell.outputs.channel }}" \
+            --platform darwin \
+            --out-dir dist-node-exe/pc-app-edge
       - name: Write macOS notary API key
         env:
           IMCODES_MACOS_NOTARY_KEY_BASE64: ${{ secrets.IMCODES_MACOS_NOTARY_KEY_BASE64 }}
@@ -145,20 +160,29 @@ jobs:
           echo "IMCODES_MACOS_NOTARY_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
       - name: Build and verify universal bundled tmux
         run: node scripts/build-macos-bundled-tmux.mjs --out-dir dist-node-exe/bundled-tmux-macos
-      - name: Build, sign, notarize (.app), verify, and package macOS .dmg & .zip
+      - name: Build, sign, notarize (.app + .pkg), verify, and package macOS .pkg, .dmg & .zip
         env:
           IMCODES_BUILD_VERSION: ${{ needs.check-shell.outputs.version }}
           IMCODES_PC_APP_UPDATE_URL: ${{ needs.check-shell.outputs.update_url }}
           IMCODES_LOCALE_DEFAULT_SERVERS: ${{ vars.IMCODES_LOCALE_DEFAULT_SERVERS || secrets.IMCODES_LOCALE_DEFAULT_SERVERS }}
           IMCODES_MACOS_NOTARY_KEY_ID: ${{ secrets.IMCODES_MACOS_NOTARY_KEY_ID }}
           IMCODES_MACOS_NOTARY_ISSUER: ${{ secrets.IMCODES_MACOS_NOTARY_ISSUER }}
+          IMCODES_MACOS_TEAM_ID: ${{ secrets.IMCODES_MACOS_TEAM_ID }}
         run: |
           set -euo pipefail
+          EDGE_ARGS=(--require-edge-node)
+          if [ -d "dist-node-exe/pc-app-edge/IM.codes Node.app" ]; then
+            EDGE_ARGS+=(--edge-node-app "dist-node-exe/pc-app-edge/IM.codes Node.app")
+          fi
+          if [ -f "dist-node-exe/pc-app-edge/imcodes-edge-macos" ]; then
+            EDGE_ARGS+=(--edge-node-exe "dist-node-exe/pc-app-edge/imcodes-edge-macos")
+          fi
           node scripts/build-pc-app.mjs \
             --platform darwin \
             --arch universal \
             --version "$IMCODES_BUILD_VERSION" \
             --tmux-dir dist-node-exe/bundled-tmux-macos \
+            "${EDGE_ARGS[@]}" \
             --require-sign \
             --require-notarize \
             --require-mlx
@@ -167,6 +191,7 @@ jobs:
         with:
           name: imcodes-pc-app-macos
           path: |
+            apps/pc-app/release/*.pkg
             apps/pc-app/release/*.dmg
             apps/pc-app/release/*.zip
             apps/pc-app/release/latest-mac.yml
@@ -260,12 +285,21 @@ jobs:
           account: ${{ secrets.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
           endpoint: ${{ secrets.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
           profile: ${{ secrets.AZURE_ARTIFACT_SIGNING_PROFILE }}
+      - name: Download and verify Windows controlled-node edge binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/build-pc-app.mjs \
+            --fetch-edge \
+            --channel "${{ needs.check-shell.outputs.channel }}" \
+            --platform win32 \
+            --out-dir dist-node-exe/pc-app-edge
       - name: Build, sign, and verify Windows PC App .exe
         env:
           IMCODES_BUILD_VERSION: ${{ needs.check-shell.outputs.version }}
           IMCODES_PC_APP_UPDATE_URL: ${{ needs.check-shell.outputs.update_url }}
           IMCODES_LOCALE_DEFAULT_SERVERS: ${{ vars.IMCODES_LOCALE_DEFAULT_SERVERS || secrets.IMCODES_LOCALE_DEFAULT_SERVERS }}
-        run: node scripts/build-pc-app.mjs --platform win32 --arch x64 --version "$env:IMCODES_BUILD_VERSION" --require-sign --require-win-asr
+        run: node scripts/build-pc-app.mjs --platform win32 --arch x64 --version "$env:IMCODES_BUILD_VERSION" --edge-node-exe dist-node-exe/pc-app-edge/imcodes-edge.exe --require-edge-node --require-sign --require-win-asr
       - name: Upload Windows PC App artifacts
         uses: actions/upload-artifact@v4
         with:

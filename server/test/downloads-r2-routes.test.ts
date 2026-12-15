@@ -1519,6 +1519,52 @@ describe('two-channel R2 distribution, /api/downloads/latest, and Linux/macOS RD
     expect(parsePcAppYamlManifestFilename('path: IM.codes-Setup.exe\npath: ../evil.exe', 'win')).toBeNull();
     expect(parsePcAppYamlManifestFilename('path: IM.codes-1.0.0.exe', 'mac')).toBeNull();
     expect(parsePcAppYamlManifestFilename('path: IM.codes-1.0.0.dmg', 'win')).toBeNull();
+    expect(parsePcAppYamlManifestFilename('path: IM.codes-1.0.0.pkg', 'win')).toBeNull();
     expect(parsePcAppYamlManifestFilename('', 'mac')).toBeNull();
+  });
+
+  it('prefers .pkg over .dmg and .zip for macOS PC App YAML manifests while keeping electron-updater .zip in files', async () => {
+    expect(
+      parsePcAppYamlManifestFilename(
+        [
+          'version: 0.1.50',
+          'files:',
+          '  - url: IM.codes-0.1.50-universal.zip',
+          '  - url: IM.codes-0.1.50-universal.dmg',
+          '  - url: IM.codes-0.1.50-universal.pkg',
+          'path: IM.codes-0.1.50-universal.zip',
+        ].join('\n'),
+        'mac',
+      ),
+    ).toBe('IM.codes-0.1.50-universal.pkg');
+    expect(parsePcAppYamlManifestFilename('path: IM.codes-0.1.50-universal.pkg', 'mac')).toBe(
+      'IM.codes-0.1.50-universal.pkg',
+    );
+
+    invalidateR2ReleaseManifestCache();
+    setR2ManifestFetchForTests(async () => new Response(
+      [
+        'version: 0.2.5',
+        'files:',
+        '  - url: IM.codes-0.2.5-universal.zip',
+        '  - url: IM.codes-0.2.5-universal.dmg',
+        '  - url: IM.codes-0.2.5-universal.pkg',
+        'path: IM.codes-0.2.5-universal.zip',
+      ].join('\n'),
+      { status: 200 },
+    ));
+    const app = new Hono<{ Bindings: Env }>();
+    app.use('*', async (c, next) => {
+      (c as unknown as { env: Record<string, unknown> }).env = {};
+      await next();
+    });
+    app.route('/api/downloads', createDownloadsRoutes(() => undefined));
+    const macRes = await app.request('/api/downloads/latest/pc-app-mac?resolve=json');
+    expect(macRes.status).toBe(200);
+    expect(await macRes.json()).toEqual({
+      ok: true,
+      mode: 'redirect',
+      url: 'https://dl.im.codes/pc-app/IM.codes-0.2.5-universal.pkg',
+    });
   });
 });

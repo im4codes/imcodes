@@ -13,6 +13,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   accessSync,
   chmodSync,
@@ -22,22 +23,48 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
+  renameSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import {
   buildMacosBundledTmux,
   validateBundledTmuxLayout,
   verifyBundledTmux,
 } from './build-macos-bundled-tmux.mjs';
-import { createPcAppElectronBuilderConfig, PC_APP_DIR, resolveMacosSigningOptions } from '../apps/pc-app/electron-builder.config.mjs';
-import { writePcAppBuildConfig } from '../apps/pc-app/scripts/write-build-config.mjs';
+import {
+  createPcAppElectronBuilderConfig,
+  PC_APP_BUNDLE_ID,
+  PC_APP_DIR,
+  PC_APP_PRODUCT_NAME,
+  resolveMacosSigningOptions,
+} from '../apps/pc-app/electron-builder.config.mjs';
+import {
+  writeLocaleServersIni,
+  writePcAppBuildConfig,
+} from '../apps/pc-app/scripts/write-build-config.mjs';
 import { buildWindowsSigningPsArgs, resolveWindowsSigningConfig } from './windows-signing-config.mjs';
+import {
+  notarizeAndStaple,
+  selectDeveloperIdSigningIdentity,
+  signInstallerPackage,
+} from './macos-release-signing.mjs';
+import macosNodeAppConfig from '../shared/controlled-node-macos-app.json' with { type: 'json' };
+import {
+  CONTROLLED_NODE_ARTIFACT_ASSETS,
+  CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_FILENAME,
+  CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_SCHEMA_VERSION,
+  controlledNodeReleaseArtifactEntryKey,
+} from '../shared/controlled-node-artifacts.ts';
+import { CONTROLLED_NODE_ABI_EDGE } from '../shared/controlled-node-abi.ts';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(SCRIPT_DIR, '..');
@@ -64,12 +91,17 @@ export function parseBuildPcAppArgs(
     archExplicit: false,
     version: process.env.IMCODES_BUILD_VERSION?.trim() || '',
     nodeExe: '',
+    edgeNodeExe: '',
+    edgeNodeApp: '',
     tmuxDir: '',
     outDir: DEFAULT_PC_APP_OUT_DIR,
     stageDir: '',
     appPath: '',
     winDir: '',
     installerExe: '',
+    channel: '',
+    fetchEdge: false,
+    requireEdgeNode: false,
     requireSign: false,
     requireNotarize: false,
     requireMlx: false,
@@ -88,6 +120,12 @@ export function parseBuildPcAppArgs(
       opts.version = String(argv[++i]).trim();
     } else if (arg === '--node-exe' && argv[i + 1]) {
       opts.nodeExe = resolve(argv[++i]);
+    } else if (arg === '--edge-node-exe' && argv[i + 1]) {
+      opts.edgeNodeExe = resolve(argv[++i]);
+    } else if (arg === '--edge-node-app' && argv[i + 1]) {
+      opts.edgeNodeApp = resolve(argv[++i]);
+    } else if (arg === '--channel' && argv[i + 1]) {
+      opts.channel = String(argv[++i]).trim();
     } else if (arg === '--tmux-dir' && argv[i + 1]) {
       opts.tmuxDir = resolve(argv[++i]);
     } else if (arg === '--out-dir' && argv[i + 1]) {
@@ -100,6 +138,10 @@ export function parseBuildPcAppArgs(
       opts.winDir = resolve(argv[++i]);
     } else if (arg === '--installer-exe' && argv[i + 1]) {
       opts.installerExe = resolve(argv[++i]);
+    } else if (arg === '--fetch-edge') {
+      opts.fetchEdge = true;
+    } else if (arg === '--require-edge-node') {
+      opts.requireEdgeNode = true;
     } else if (arg === '--require-sign') {
       opts.requireSign = true;
     } else if (arg === '--require-notarize') {
@@ -726,6 +768,8 @@ function runWindowsSigningScript(
 export function stagePcAppResources({
   platform,
   nodeExePath,
+  edgeNodeExePath,
+  requireEdgeNode = false,
   tmuxDir,
   speechBinPath,
   mlxSpeechBinPath,
@@ -844,10 +888,27 @@ export function stagePcAppResources({
       }
       assertRequiredWinAsrDlls(stagedDlls, absStageDir);
     }
+    let stagedEdgeExe = null;
+    let localeServersIni = null;
+    if (edgeNodeExePath) {
+      const edgeInfo = inspectRegularFile(edgeNodeExePath);
+      if (!edgeInfo.isFile || edgeInfo.size === 0) {
+        throw new Error(`Controlled-node binary missing or empty at ${edgeNodeExePath}`);
+      }
+      const controlledNodeDir = join(absStageDir, 'controlled-node');
+      mkdirSync(controlledNodeDir, { recursive: true });
+      stagedEdgeExe = join(controlledNodeDir, 'imcodes-edge.exe');
+      cpSync(edgeNodeExePath, stagedEdgeExe);
+      localeServersIni = join(controlledNodeDir, 'locale-servers.ini');
+      writeLocaleServersIni({ env, outFile: localeServersIni });
+    } else if (requireEdgeNode) {
+      throw new Error(`Bundled imcodes-edge.exe missing for Windows staging at ${absStageDir} (--require-edge-node)`);
+    }
     return {
       stageDir: absStageDir,
       imcodesPath: destExe,
       ...(destWinSpeech ? { winSpeechBinPath: destWinSpeech, winSpeechRuntimeDlls: stagedDlls } : {}),
+      ...(stagedEdgeExe ? { edgeNodeExePath: stagedEdgeExe, localeServersIni } : {}),
     };
   }
 
@@ -1017,6 +1078,7 @@ export function verifyPackagedWindowsDir(
     installerExePath,
     expectedSignerSha256 = '',
     requireWinAsr = false,
+    requireEdgeNode = false,
     platform = process.platform,
     execFn = execFileSync,
     env = process.env,
@@ -1049,6 +1111,20 @@ export function verifyPackagedWindowsDir(
     }
     const resourceEntries = readdirSync(resourcesDir).map((name) => join(resourcesDir, name));
     assertRequiredWinAsrDlls(resourceEntries, resourcesDir);
+  }
+
+  const bundledEdgeExe = join(resourcesDir, 'controlled-node', 'imcodes-edge.exe');
+  const bundledEdgeIni = join(resourcesDir, 'controlled-node', 'locale-servers.ini');
+  const bundledEdgeInfo = inspectRegularFile(bundledEdgeExe);
+  const bundledEdgePresent = bundledEdgeInfo.isFile && bundledEdgeInfo.size > 0;
+  if (requireEdgeNode && !bundledEdgePresent) {
+    throw new Error(`Bundled controlled-node imcodes-edge.exe missing at ${bundledEdgeExe} (--require-edge-node)`);
+  }
+  if (bundledEdgePresent) {
+    const iniInfo = inspectRegularFile(bundledEdgeIni);
+    if (!iniInfo.isFile || iniInfo.size === 0) {
+      throw new Error(`Bundled controlled-node locale-servers.ini missing at ${bundledEdgeIni}`);
+    }
   }
 
   let daemonVersion = null;
@@ -1113,8 +1189,9 @@ export function verifyPackagedWindowsDir(
   }
 
   const windowsSigning = resolveWindowsSigningConfig(env);
+  const extraVerifyArtifacts = bundledEdgePresent ? [bundledEdgeExe] : [];
   if (windowsSigning?.mode === 'azure') {
-    const toVerify = [appExe, bundledDaemon, ...(installerExePath ? [resolve(installerExePath)] : [])];
+    const toVerify = [appExe, bundledDaemon, ...extraVerifyArtifacts, ...(installerExePath ? [resolve(installerExePath)] : [])];
     for (const artifact of toVerify) {
       runWindowsSigningScript(
         buildWindowsSigningPsArgs({
@@ -1126,7 +1203,7 @@ export function verifyPackagedWindowsDir(
       );
     }
   } else if (expectedSignerSha256) {
-    const toVerify = [appExe, bundledDaemon, ...(installerExePath ? [resolve(installerExePath)] : [])];
+    const toVerify = [appExe, bundledDaemon, ...extraVerifyArtifacts, ...(installerExePath ? [resolve(installerExePath)] : [])];
     for (const artifact of toVerify) {
       runWindowsSigningScript(
         [
@@ -1149,10 +1226,583 @@ export function verifyPackagedWindowsDir(
     ...(winSpeechPresent ? { winSpeechExe } : {}),
     winSpeechPresent,
     winAsrProbeVerified,
+    bundledEdgePresent,
+    ...(bundledEdgePresent ? { bundledEdgeExe, bundledEdgeIni } : {}),
     manifestVerified,
     ...(installerExePath ? { installerExePath: resolve(installerExePath) } : {}),
     daemonVersion,
   };
+}
+
+const SAFE_ARTIFACT_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/u;
+
+function validateSafeArtifactFilename(raw) {
+  if (typeof raw !== 'string' || !raw || raw.includes('..') || !SAFE_ARTIFACT_FILENAME_RE.test(raw)) {
+    throw new Error(`Unsafe controlled-node artifact filename in manifest: ${String(raw)}`);
+  }
+  return raw;
+}
+
+function validateHttpsArtifactBaseUrl(rawBase) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawBase || '').trim());
+  } catch {
+    throw new Error(`Invalid controlled-node artifact base URL: ${String(rawBase)}`);
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error(`Controlled-node artifact base URL must be HTTPS without credentials: ${String(rawBase)}`);
+  }
+  return parsed.toString().replace(/\/+$/u, '');
+}
+
+async function fetchBufferWithRetries(fetchFn, url, { maxAttempts = 3, retryDelayMs = 2000 } = {}) {
+  let lastError;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const res = await fetchFn(url);
+      if (!res || !res.ok) {
+        throw new Error(`HTTP ${res?.status ?? 'unknown'} fetching ${url}`);
+      }
+      const ab = await res.arrayBuffer();
+      return Buffer.from(ab);
+    } catch (err) {
+      lastError = err;
+      if (attempt < maxAttempts && retryDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, attempt * retryDelayMs));
+      }
+    }
+  }
+  throw new Error(
+    `Failed to fetch ${url} after ${maxAttempts} attempts: ${lastError instanceof Error ? lastError.message : String(lastError)}`,
+  );
+}
+
+/**
+ * Download and SHA-256/size-verify controlled-node edge artifacts for PC App packaging
+ * from the matching release channel (`dev` or `master`) on R2.
+ */
+export async function fetchVerifiedEdgeArtifactsForPcApp({
+  channel,
+  platform,
+  outDir,
+  baseUrl = 'https://dl.im.codes',
+  fetchFn = fetch,
+  execFn = execFileSync,
+  hostPlatform = process.platform,
+  retryDelayMs = 2000,
+}) {
+  if (channel !== 'dev' && channel !== 'master') {
+    throw new Error(`Invalid edge artifact channel: ${String(channel)} (expected dev or master)`);
+  }
+  if (platform !== 'darwin' && platform !== 'win32') {
+    throw new Error(`Unsupported edge artifact platform: ${String(platform)}`);
+  }
+  const absOutDir = resolve(outDir);
+  mkdirSync(absOutDir, { recursive: true });
+  const normalizedBase = validateHttpsArtifactBaseUrl(baseUrl);
+  const manifestUrl = `${normalizedBase}/${channel}/${CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_FILENAME}`;
+  const manifestBuf = await fetchBufferWithRetries(fetchFn, manifestUrl, { retryDelayMs });
+  let manifest;
+  try {
+    manifest = JSON.parse(manifestBuf.toString('utf8'));
+  } catch (err) {
+    throw new Error(`Invalid JSON in ${manifestUrl}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (
+    !manifest
+    || manifest.schemaVersion !== CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_SCHEMA_VERSION
+    || !manifest.artifacts
+    || typeof manifest.artifacts !== 'object'
+  ) {
+    throw new Error(`Malformed release-artifacts-manifest.json at ${manifestUrl}`);
+  }
+
+  const downloadVerifiedEntry = async (key) => {
+    const entry = manifest.artifacts[key];
+    if (!entry || typeof entry !== 'object') return null;
+    const filename = validateSafeArtifactFilename(entry.assetFilename);
+    const expectedSha = typeof entry.sha256 === 'string' ? entry.sha256.trim().toLowerCase() : '';
+    const expectedSize = Number(entry.sizeBytes);
+    if (!/^[0-9a-f]{64}$/u.test(expectedSha) || !Number.isFinite(expectedSize) || expectedSize <= 0) {
+      throw new Error(`Invalid checksum metadata for manifest key ${key}`);
+    }
+    const artifactUrl = `${normalizedBase}/${channel}/${filename}`;
+    const bytes = await fetchBufferWithRetries(fetchFn, artifactUrl, { retryDelayMs });
+    if (bytes.byteLength !== expectedSize) {
+      throw new Error(
+        `Size mismatch for ${filename}: expected ${expectedSize} bytes, got ${bytes.byteLength}`,
+      );
+    }
+    const actualSha = createHash('sha256').update(bytes).digest('hex');
+    if (actualSha !== expectedSha) {
+      throw new Error(`SHA-256 mismatch for ${filename}: expected ${expectedSha}, got ${actualSha}`);
+    }
+    const destPath = join(absOutDir, filename);
+    writeFileSync(destPath, bytes);
+    return { entry, destPath, filename };
+  };
+
+  if (platform === 'win32') {
+    const winKey = controlledNodeReleaseArtifactEntryKey({
+      asset: CONTROLLED_NODE_ARTIFACT_ASSETS.NODE,
+      os: 'win',
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_EDGE,
+    });
+    const downloaded = await downloadVerifiedEntry(winKey);
+    if (!downloaded) {
+      throw new Error(`Missing ${winKey} in ${manifestUrl}`);
+    }
+    return {
+      channel,
+      platform,
+      manifestUrl,
+      edgeNodeExe: downloaded.destPath,
+      version: downloaded.entry.version ?? manifest.version ?? '',
+      sha256: downloaded.entry.sha256,
+    };
+  }
+
+  const appKey = controlledNodeReleaseArtifactEntryKey({
+    asset: CONTROLLED_NODE_ARTIFACT_ASSETS.NODE_MACOS_APP,
+    os: 'mac',
+    arch: 'universal',
+    abiProfile: CONTROLLED_NODE_ABI_EDGE,
+  });
+  const exeKey = controlledNodeReleaseArtifactEntryKey({
+    asset: CONTROLLED_NODE_ARTIFACT_ASSETS.NODE,
+    os: 'mac',
+    arch: 'universal',
+    abiProfile: CONTROLLED_NODE_ABI_EDGE,
+  });
+
+  const downloadedAppZip = await downloadVerifiedEntry(appKey);
+  let edgeNodeApp = '';
+  if (downloadedAppZip) {
+    if (hostPlatform === 'darwin' && existsSync('/usr/bin/ditto')) {
+      execFn('/usr/bin/ditto', ['-xk', downloadedAppZip.destPath, absOutDir], { stdio: 'inherit' });
+    } else {
+      execFn('unzip', ['-q', '-o', downloadedAppZip.destPath, '-d', absOutDir], { stdio: 'inherit' });
+    }
+    const extractedApp = join(absOutDir, macosNodeAppConfig.macosAppName);
+    const extractedExe = join(extractedApp, 'Contents', 'MacOS', macosNodeAppConfig.executableName);
+    if (!existsSync(extractedExe)) {
+      throw new Error(`Extracted ${downloadedAppZip.filename} missing ${extractedExe}`);
+    }
+    if (hostPlatform === 'darwin') {
+      execFn('codesign', ['--verify', '--deep', '--strict', extractedApp], { stdio: 'pipe' });
+    }
+    edgeNodeApp = extractedApp;
+  }
+
+  const downloadedBare = await downloadVerifiedEntry(exeKey);
+  let edgeNodeExe = '';
+  if (downloadedBare) {
+    chmodSync(downloadedBare.destPath, 0o755);
+    edgeNodeExe = downloadedBare.destPath;
+  }
+
+  if (!edgeNodeApp && !edgeNodeExe) {
+    throw new Error(`Missing both ${appKey} and ${exeKey} in ${manifestUrl}`);
+  }
+
+  return {
+    channel,
+    platform,
+    manifestUrl,
+    ...(edgeNodeApp ? { edgeNodeApp } : {}),
+    ...(edgeNodeExe ? { edgeNodeExe } : {}),
+    version: downloadedAppZip?.entry.version ?? downloadedBare?.entry.version ?? manifest.version ?? '',
+  };
+}
+
+export function renderMacosPcAppPostinstallScript() {
+  return `#!/bin/sh
+DIR="$(CDPATH= cd -- "\${0%/*}" && pwd)"
+EDGE_BIN=""
+if [ -x "$DIR/controlled-node/${macosNodeAppConfig.macosAppName}/Contents/MacOS/${macosNodeAppConfig.executableName}" ]; then
+  EDGE_BIN="$DIR/controlled-node/${macosNodeAppConfig.macosAppName}/Contents/MacOS/${macosNodeAppConfig.executableName}"
+elif [ -x "$DIR/controlled-node/imcodes-edge-macos" ]; then
+  EDGE_BIN="$DIR/controlled-node/imcodes-edge-macos"
+else
+  exit 0
+fi
+
+read_apple_lang_tag() {
+  plist="$1"
+  [ -r "$plist" ] || return 1
+  if command -v defaults >/dev/null 2>&1; then
+    tag="$(defaults read "$plist" AppleLanguages 2>/dev/null | sed -n 's/^[[:space:]]*"\\{0,1\\}\\([A-Za-z][A-Za-z0-9_-]*\\)"\\{0,1\\}[,[:space:]]*$/\\1/p' | head -n 1)"
+    if [ -n "$tag" ]; then
+      printf '%s\\n' "$tag"
+      return 0
+    fi
+    tag="$(defaults read "$plist" AppleLocale 2>/dev/null | tr -d '[:space:]')"
+    if [ -n "$tag" ]; then
+      printf '%s\\n' "$tag"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+RAW_LOCALE=""
+CONSOLE_USER=""
+if command -v stat >/dev/null 2>&1 && [ -e /dev/console ]; then
+  CONSOLE_USER="$(stat -f '%Su' /dev/console 2>/dev/null || true)"
+fi
+if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ]; then
+  RAW_LOCALE="$(read_apple_lang_tag "/Users/$CONSOLE_USER/Library/Preferences/.GlobalPreferences.plist" || true)"
+fi
+if [ -z "$RAW_LOCALE" ]; then
+  RAW_LOCALE="$(read_apple_lang_tag "/Library/Preferences/.GlobalPreferences.plist" || true)"
+fi
+if [ -z "$RAW_LOCALE" ]; then
+  RAW_LOCALE="\${LC_ALL:-\${LANG:-}}"
+  RAW_LOCALE="\${RAW_LOCALE%%.*}"
+fi
+RAW_LOCALE="\${RAW_LOCALE%%@*}"
+
+NORM_LOCALE="$(printf '%s' "$RAW_LOCALE" | tr '[:upper:]_' '[:lower:]-')"
+INI_FILE="$DIR/controlled-node/locale-servers.ini"
+SERVER_URL="https://app.im.codes"
+if [ -r "$INI_FILE" ]; then
+  RESOLVED="$(awk -F= -v tag="$NORM_LOCALE" '
+    BEGIN { def=""; exact=""; two=""; prim=""; }
+    /^\\[servers\\]/ { in_sec=1; next }
+    /^\\[/ { in_sec=0; next }
+    in_sec && NF >= 2 {
+      k=$1; sub(/^[[:space:]]+/, "", k); sub(/[[:space:]]+$/, "", k);
+      v=substr($0, index($0, "=") + 1); sub(/^[[:space:]]+/, "", v); sub(/[[:space:]]+$/, "", v);
+      if (k == "default") def=v;
+      if (tag != "") {
+        if (k == tag) exact=v;
+        n=split(tag, parts, "-");
+        if (n >= 2 && length(parts[1]) > 0 && length(parts[2]) > 0 && k == (parts[1] "-" parts[2])) two=v;
+        if (n >= 1 && length(parts[1]) > 0 && k == parts[1]) prim=v;
+      }
+    }
+    END {
+      if (exact != "") print exact;
+      else if (two != "") print two;
+      else if (prim != "") print prim;
+      else if (def != "") print def;
+    }
+  ' "$INI_FILE" 2>/dev/null || true)"
+  case "$RESOLVED" in
+    https://*|http://localhost:*|http://127.0.0.1:*)
+      SERVER_URL="$RESOLVED"
+      ;;
+  esac
+fi
+
+IMCODES_SKIP_POST_INSTALL_ONBOARDING=1 "$EDGE_BIN" install \\
+  --anonymous \\
+  --server-url "$SERVER_URL" \\
+  --with-remote-desktop \\
+  --json >/dev/null 2>&1 || echo "[IM.codes pkg postinstall] controlled-node setup deferred or failed; continuing" >&2
+exit 0
+`;
+}
+
+export function renderMacosPcAppDistributionXml({ version, arch, componentPkgFilename }) {
+  const hostArchitectures = arch === 'universal'
+    ? 'arm64,x86_64'
+    : arch === 'arm64'
+      ? 'arm64'
+      : 'x86_64';
+  const escapeXml = (s) => String(s)
+    .replace(/&/gu, '&amp;')
+    .replace(/</gu, '&lt;')
+    .replace(/>/gu, '&gt;')
+    .replace(/"/gu, '&quot;')
+    .replace(/'/gu, '&apos;');
+  return `<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="1">
+  <title>${escapeXml(PC_APP_PRODUCT_NAME)}</title>
+  <options customize="never" require-scripts="false" hostArchitectures="${hostArchitectures}"/>
+  <domains enable_localSystem="true" enable_currentUserHome="false"/>
+  <pkg-ref id="${escapeXml(PC_APP_BUNDLE_ID)}"/>
+  <choices-outline>
+    <line choice="default">
+      <line choice="${escapeXml(PC_APP_BUNDLE_ID)}"/>
+    </line>
+  </choices-outline>
+  <choice id="default"/>
+  <choice id="${escapeXml(PC_APP_BUNDLE_ID)}" visible="false">
+    <pkg-ref id="${escapeXml(PC_APP_BUNDLE_ID)}"/>
+  </choice>
+  <pkg-ref id="${escapeXml(PC_APP_BUNDLE_ID)}" version="${escapeXml(version)}" onConclusion="none">${escapeXml(componentPkgFilename)}</pkg-ref>
+</installer-gui-script>
+`;
+}
+
+export function updateMacosLatestYamlWithPkg({ outDir, pkgPath }) {
+  const manifestPath = join(resolve(outDir), 'latest-mac.yml');
+  if (!existsSync(manifestPath)) {
+    return null;
+  }
+  const absPkgPath = resolve(pkgPath);
+  const pkgBytes = readFileSync(absPkgPath);
+  const pkgSha512 = createHash('sha512').update(pkgBytes).digest('base64');
+  const pkgFilename = basename(absPkgPath);
+
+  const parsed = parseYaml(readFileSync(manifestPath, 'utf8')) ?? {};
+  const existingFiles = Array.isArray(parsed.files) ? parsed.files : [];
+  const filteredFiles = existingFiles.filter(
+    (item) => item && typeof item === 'object' && item.url !== pkgFilename,
+  );
+  parsed.files = [
+    ...filteredFiles,
+    {
+      url: pkgFilename,
+      sha512: pkgSha512,
+      size: pkgBytes.byteLength,
+    },
+  ];
+  writeFileSync(manifestPath, stringifyYaml(parsed), 'utf8');
+  return {
+    manifestPath,
+    pkgFilename,
+    sha512: pkgSha512,
+    size: pkgBytes.byteLength,
+  };
+}
+
+function resolveMacosReleaseKeychainPath(env = process.env) {
+  const runnerTemp = env.RUNNER_TEMP ?? env.TMPDIR ?? '/tmp';
+  return join(runnerTemp, 'imcodes-macos-release-signing.keychain-db');
+}
+
+function resolveInstallerSigningIdentity(env = process.env, execFn = execFileSync) {
+  const explicit = env.IMCODES_MACOS_INSTALLER_SIGNING_IDENTITY?.trim() ?? '';
+  if (explicit) return { sha1: explicit, keychainPath: undefined };
+  const keychainPath = resolveMacosReleaseKeychainPath(env);
+  if (!existsSync(keychainPath)) return null;
+  try {
+    const found = String(execFn('security', ['find-identity', '-v', keychainPath], {
+      encoding: 'utf8',
+      stdio: 'pipe',
+    }) ?? '');
+    const selected = selectDeveloperIdSigningIdentity(found, {
+      teamId: env.IMCODES_MACOS_TEAM_ID?.trim() || undefined,
+      certificateType: 'installer',
+    });
+    return { sha1: selected.sha1, keychainPath };
+  } catch {
+    return null;
+  }
+}
+
+export function buildMacosPcAppPkg({
+  appPath,
+  version,
+  arch = 'universal',
+  outDir = DEFAULT_PC_APP_OUT_DIR,
+  stageDir,
+  edgeNodeExe = '',
+  edgeNodeApp = '',
+  requireEdgeNode = false,
+  requireSign = false,
+  requireNotarize = false,
+  emitStageOnly = false,
+  hostPlatform = process.platform,
+  env = process.env,
+  execFn = execFileSync,
+  signInstallerPackageFn = signInstallerPackage,
+  notarizeAndStapleFn = notarizeAndStaple,
+}) {
+  const absAppPath = resolve(appPath);
+  if (!existsSync(absAppPath)) {
+    throw new Error(`Cannot build macOS .pkg: IM.codes.app missing at ${absAppPath}`);
+  }
+  const resolvedVersion = (version && version.trim())
+    || String(JSON.parse(readFileSync(join(PC_APP_DIR, 'package.json'), 'utf8')).version || '').trim();
+  if (!resolvedVersion) {
+    throw new Error('Cannot build macOS .pkg: missing version');
+  }
+  const absOutDir = resolve(outDir);
+  mkdirSync(absOutDir, { recursive: true });
+
+  const pkgWork = stageDir
+    ? resolve(stageDir)
+    : mkdtempSync(join(tmpdir(), `imcodes-pc-app-pkg-${arch}-`));
+  const shouldCleanup = !stageDir && !emitStageOnly;
+
+  try {
+    rmSync(pkgWork, { recursive: true, force: true });
+    const appRoot = join(pkgWork, 'app-root');
+    const destApp = join(appRoot, 'Applications', `${PC_APP_PRODUCT_NAME}.app`);
+    mkdirSync(join(appRoot, 'Applications'), { recursive: true });
+    if (hostPlatform === 'darwin' && existsSync('/usr/bin/ditto')) {
+      execFn('/usr/bin/ditto', [absAppPath, destApp], { stdio: 'inherit' });
+    } else {
+      cpSync(absAppPath, destApp, { recursive: true, dereference: false });
+    }
+
+    const scriptsDir = join(pkgWork, 'scripts');
+    mkdirSync(scriptsDir, { recursive: true });
+    const postinstallPath = join(scriptsDir, 'postinstall');
+    writeFileSync(postinstallPath, renderMacosPcAppPostinstallScript(), { mode: 0o755 });
+    chmodSync(postinstallPath, 0o755);
+
+    let hasEdgeNode = false;
+    const controlledNodeScriptsDir = join(scriptsDir, 'controlled-node');
+    const hasEdgeApp = Boolean(edgeNodeApp && existsSync(edgeNodeApp));
+    const hasEdgeExe = Boolean(edgeNodeExe && existsSync(edgeNodeExe));
+    if (edgeNodeApp && !hasEdgeApp) {
+      throw new Error(`Controlled-node macOS .app missing at ${edgeNodeApp}`);
+    }
+    if (edgeNodeExe && !hasEdgeExe) {
+      throw new Error(`Controlled-node macOS binary missing at ${edgeNodeExe}`);
+    }
+    if (hasEdgeApp) {
+      mkdirSync(controlledNodeScriptsDir, { recursive: true });
+      const destEdgeApp = join(controlledNodeScriptsDir, macosNodeAppConfig.macosAppName);
+      if (hostPlatform === 'darwin' && existsSync('/usr/bin/ditto')) {
+        execFn('/usr/bin/ditto', [resolve(edgeNodeApp), destEdgeApp], { stdio: 'inherit' });
+      } else {
+        cpSync(resolve(edgeNodeApp), destEdgeApp, { recursive: true, dereference: false });
+      }
+      writeLocaleServersIni({ env, outFile: join(controlledNodeScriptsDir, 'locale-servers.ini') });
+      hasEdgeNode = true;
+    } else if (hasEdgeExe) {
+      mkdirSync(controlledNodeScriptsDir, { recursive: true });
+      const destEdgeExe = join(controlledNodeScriptsDir, 'imcodes-edge-macos');
+      cpSync(resolve(edgeNodeExe), destEdgeExe);
+      chmodSync(destEdgeExe, 0o755);
+      writeLocaleServersIni({ env, outFile: join(controlledNodeScriptsDir, 'locale-servers.ini') });
+      hasEdgeNode = true;
+    } else if (requireEdgeNode) {
+      throw new Error('Bundled controlled-node macOS artifact missing for .pkg (--require-edge-node)');
+    }
+
+    const componentPkgFilename = `imcodes-pc-app-${arch}.component.pkg`;
+    const distributionXmlPath = join(pkgWork, 'Distribution.xml');
+    writeFileSync(
+      distributionXmlPath,
+      renderMacosPcAppDistributionXml({
+        version: resolvedVersion,
+        arch,
+        componentPkgFilename,
+      }),
+      'utf8',
+    );
+
+    if (emitStageOnly) {
+      return {
+        pkgWork,
+        appRoot,
+        scriptsDir,
+        distributionXmlPath,
+        hasEdgeNode,
+        version: resolvedVersion,
+        arch,
+      };
+    }
+
+    if (hostPlatform !== 'darwin') {
+      throw new Error('Building a macOS .pkg requires macOS (`pkgbuild` / `productbuild`)');
+    }
+
+    const componentPlistPath = join(pkgWork, 'app-components.plist');
+    execFn('/usr/bin/pkgbuild', ['--analyze', '--root', appRoot, componentPlistPath], { stdio: 'inherit' });
+    const analyzedPlist = readFileSync(componentPlistPath, 'utf8');
+    if (analyzedPlist.includes('<dict>')) {
+      writeFileSync(
+        componentPlistPath,
+        analyzedPlist.replace(/(<key>BundleIsRelocatable<\/key>\s*)<true\/>/gu, '$1<false/>'),
+        'utf8',
+      );
+    }
+
+    const componentPkgPath = join(pkgWork, componentPkgFilename);
+    const pkgbuildArgs = [
+      '--root',
+      appRoot,
+      ...(analyzedPlist.includes('<dict>') ? ['--component-plist', componentPlistPath] : []),
+      '--scripts',
+      scriptsDir,
+      '--identifier',
+      PC_APP_BUNDLE_ID,
+      '--version',
+      resolvedVersion,
+      '--install-location',
+      '/',
+      componentPkgPath,
+    ];
+    execFn('/usr/bin/pkgbuild', pkgbuildArgs, { stdio: 'inherit' });
+
+    const finalPkgPath = join(absOutDir, `${PC_APP_PRODUCT_NAME}-${resolvedVersion}-${arch}.pkg`);
+    const unsignedPkgPath = `${finalPkgPath}.unsigned.tmp.pkg`;
+    execFn(
+      '/usr/bin/productbuild',
+      [
+        '--distribution',
+        distributionXmlPath,
+        '--package-path',
+        pkgWork,
+        '--version',
+        resolvedVersion,
+        unsignedPkgPath,
+      ],
+      { stdio: 'inherit' },
+    );
+    renameSync(unsignedPkgPath, finalPkgPath);
+
+    let signed = false;
+    let notarized = false;
+    const installerIdentity = resolveInstallerSigningIdentity(env, execFn);
+    if (installerIdentity) {
+      signInstallerPackageFn({
+        pkgPath: finalPkgPath,
+        identitySha1: installerIdentity.sha1,
+        ...(installerIdentity.keychainPath ? { keychainPath: installerIdentity.keychainPath } : {}),
+      });
+      signed = true;
+    } else if (requireSign) {
+      throw new Error(
+        'Developer ID Installer identity (IMCODES_MACOS_INSTALLER_P12_BASE64 / IMCODES_MACOS_INSTALLER_SIGNING_IDENTITY) is required for macOS .pkg signing (--require-sign)',
+      );
+    }
+
+    if (requireNotarize) {
+      if (!signed) {
+        throw new Error('macOS .pkg must be signed before notarization (--require-notarize)');
+      }
+      const apiKeyPath = env.IMCODES_MACOS_NOTARY_KEY_PATH?.trim() ?? '';
+      const apiKeyId = env.IMCODES_MACOS_NOTARY_KEY_ID?.trim() ?? '';
+      const apiIssuer = env.IMCODES_MACOS_NOTARY_ISSUER?.trim() ?? '';
+      if (!apiKeyPath || !apiKeyId || !apiIssuer) {
+        throw new Error(
+          'IMCODES_MACOS_NOTARY_KEY_PATH, IMCODES_MACOS_NOTARY_KEY_ID, and IMCODES_MACOS_NOTARY_ISSUER are required for .pkg notarization',
+        );
+      }
+      notarizeAndStapleFn({
+        artifactPath: finalPkgPath,
+        apiKeyPath,
+        apiKeyId,
+        apiIssuer,
+      });
+      notarized = true;
+    }
+
+    const latestYamlUpdate = updateMacosLatestYamlWithPkg({ outDir: absOutDir, pkgPath: finalPkgPath });
+    return {
+      pkgPath: finalPkgPath,
+      version: resolvedVersion,
+      arch,
+      signed,
+      notarized,
+      hasEdgeNode,
+      ...(latestYamlUpdate ? { latestYamlUpdate } : {}),
+    };
+  } finally {
+    if (shouldCleanup) {
+      rmSync(pkgWork, { recursive: true, force: true });
+    }
+  }
 }
 
 function ensureBuiltNodeExe(opts) {
@@ -1224,6 +1874,7 @@ export async function runBuildPcApp(opts, deps = {}) {
       installerExePath: opts.installerExe || undefined,
       expectedSignerSha256: process.env.IMCODES_WINDOWS_SIGNING_CERT_SHA256?.trim() ?? '',
       requireWinAsr: Boolean(opts.requireWinAsr),
+      requireEdgeNode: Boolean(opts.requireEdgeNode),
       platform: hostPlatform,
       ...(deps.execFn ? { execFn: deps.execFn } : {}),
       ...(deps.env ? { env: deps.env } : {}),
@@ -1260,6 +1911,8 @@ export async function runBuildPcApp(opts, deps = {}) {
   const staged = stageResourcesFn({
     platform: opts.platform,
     nodeExePath,
+    ...(opts.platform === 'win32' && opts.edgeNodeExe ? { edgeNodeExePath: opts.edgeNodeExe } : {}),
+    ...(opts.platform === 'win32' && opts.requireEdgeNode ? { requireEdgeNode: true } : {}),
     tmuxDir,
     speechBinPath,
     mlxSpeechBinPath: mlxSpeech?.binPath,
@@ -1323,11 +1976,35 @@ export async function runBuildPcApp(opts, deps = {}) {
       requireNotarized: opts.requireNotarize,
       requireMlx: requireMlxForBuild,
     });
+    const buildPkgFn = deps.buildMacosPkgFn ?? buildMacosPcAppPkg;
+    const isRealDarwinHost = process.platform === 'darwin';
+    const shouldBuildPkg = Boolean(deps.buildMacosPkgFn)
+      || (isRealDarwinHost && (existsSync(appPath) || Boolean(opts.requireEdgeNode)));
+    const pkgResult = shouldBuildPkg
+      ? buildPkgFn({
+        appPath,
+        version: opts.version || verification?.version || undefined,
+        arch: opts.arch,
+        outDir: opts.outDir,
+        edgeNodeExe: opts.edgeNodeExe || '',
+        edgeNodeApp: opts.edgeNodeApp || '',
+        requireEdgeNode: Boolean(opts.requireEdgeNode),
+        requireSign: Boolean(opts.requireSign),
+        requireNotarize: Boolean(opts.requireNotarize),
+        hostPlatform,
+        env: deps.env ?? childEnv,
+        ...(deps.execFn ? { execFn: deps.execFn } : {}),
+      })
+      : null;
+    const finalArtifacts = pkgResult?.pkgPath
+      ? [...artifactPaths, pkgResult.pkgPath]
+      : artifactPaths;
     return {
       platform: 'darwin',
       arch: opts.arch,
-      artifactPaths,
+      artifactPaths: finalArtifacts,
       verification,
+      ...(pkgResult ? { pkg: pkgResult } : {}),
     };
   }
 
@@ -1338,6 +2015,7 @@ export async function runBuildPcApp(opts, deps = {}) {
     installerExePath,
     expectedSignerSha256: childEnv.IMCODES_WINDOWS_SIGNING_CERT_SHA256?.trim() ?? '',
     requireWinAsr: Boolean(opts.requireWinAsr),
+    requireEdgeNode: Boolean(opts.requireEdgeNode),
     platform: hostPlatform,
     ...(deps.execFn ? { execFn: deps.execFn } : {}),
     env: deps.env ?? childEnv,
@@ -1352,6 +2030,15 @@ export async function runBuildPcApp(opts, deps = {}) {
 
 async function main() {
   const opts = parseBuildPcAppArgs();
+  if (opts.fetchEdge) {
+    const fetched = await fetchVerifiedEdgeArtifactsForPcApp({
+      channel: opts.channel,
+      platform: opts.platform,
+      outDir: opts.outDir,
+    });
+    process.stdout.write(`${JSON.stringify(fetched, null, 2)}\n`);
+    return;
+  }
   const report = await runBuildPcApp(opts);
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
 }

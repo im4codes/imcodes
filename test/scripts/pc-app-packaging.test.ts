@@ -1,4 +1,5 @@
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import {
   chmodSync,
@@ -49,19 +50,26 @@ import {
 // @ts-expect-error ESM script module
 import {
   buildLinuxSpeechHelper,
+  buildMacosPcAppPkg,
   buildMacosSpeechHelper,
   buildMacosSpeechMlxHelper,
   buildPcAppNodeExeEnv,
   buildWindowsSpeechHelper,
   DEFAULT_SPEECH_MLX_PKG_DIR,
+  fetchVerifiedEdgeArtifactsForPcApp,
   parseBuildPcAppArgs,
+  renderMacosPcAppDistributionXml,
+  renderMacosPcAppPostinstallScript,
   resealMacosAppSpeechHelper,
   resolveElectronBuilderMacAppPath,
   runBuildPcApp,
   stagePcAppResources,
+  updateMacosLatestYamlWithPkg,
   verifyPackagedMacosApp,
   verifyPackagedWindowsDir,
 } from '../../scripts/build-pc-app.mjs';
+// @ts-expect-error ESM script module
+import { renderLocaleServersIni, writeLocaleServersIni } from '../../apps/pc-app/scripts/write-build-config.mjs';
 // @ts-expect-error ESM script module
 import {
   BUNDLED_TMUX_REQUIRED_TERMS,
@@ -319,7 +327,7 @@ describe('PC App V1 Phase D packaging, afterSign, and verification', () => {
     expect(resolvePcAppUpdateUrl({})).toBe('https://dl.im.codes/pc-app');
     expect(() => resolvePcAppUpdateUrl({ IMCODES_PC_APP_UPDATE_URL: 'http://dl.im.codes/pc-app' })).toThrow(/HTTPS/);
     expect(() => resolvePcAppUpdateUrl({ IMCODES_PC_APP_UPDATE_URL: 'https://user:pass@dl.im.codes/pc-app' })).toThrow(/credentials/);
-    expect(releaseCfg.nsis.perMachine).toBe(false);
+    expect(releaseCfg.nsis.perMachine).toBe(true);
     expect(releaseCfg.win.signtoolOptions.sign).toBe(PC_APP_WIN_SIGN_HOOK);
     expect(releaseCfg.mac.icon).toBe(PC_APP_MAC_ICON);
     expect(releaseCfg.win.icon).toBe(PC_APP_WIN_ICON);
@@ -2340,5 +2348,438 @@ exit 0
     const winOrtStep = parsedWf.jobs['build-windows'].steps.find((s) => s.name === 'Download and verify ONNX Runtime DirectML Windows x64 SDK');
     expect(winOrtStep?.run).toContain('extract_nupkg "${ORT_NUPKG}" "${ORT_DIR}"');
     expect(winOrtStep?.run).toContain('extract_nupkg "${DML_NUPKG}" "${DML_DIR}"');
+  });
+
+  it('builds elevated macOS .pkg with localSystem domain, non-fatal anonymous edge postinstall, and latest-mac.yml updater parity', () => {
+    const work = makeTempDir();
+    const outDir = join(work, 'release');
+    const appPath = join(work, 'IM.codes.app');
+    const edgeApp = join(work, 'IM.codes Node.app');
+    mkdirSync(join(appPath, 'Contents', 'MacOS'), { recursive: true });
+    writeFileSync(join(appPath, 'Contents', 'Info.plist'), '<plist/>', 'utf8');
+    mkdirSync(join(edgeApp, 'Contents', 'MacOS'), { recursive: true });
+    writeFileSync(join(edgeApp, 'Contents', 'MacOS', 'imcodes-node-macos'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+    // 1. Distribution XML enforces localSystem elevation
+    const distXml = renderMacosPcAppDistributionXml({
+      version: '0.1.50',
+      arch: 'universal',
+      componentPkgFilename: 'imcodes-pc-app-universal.component.pkg',
+    });
+    expect(distXml).toContain('<domains enable_localSystem="true" enable_currentUserHome="false"/>');
+    expect(distXml).toContain('hostArchitectures="arm64,x86_64"');
+    expect(distXml).toContain('imcodes-pc-app-universal.component.pkg');
+
+    // 2. Stage-only pkg emits IM.codes.app, IM.codes Node.app, locale-servers.ini, and postinstall
+    const stagedPkg = buildMacosPcAppPkg({
+      appPath,
+      version: '0.1.50',
+      arch: 'universal',
+      outDir,
+      edgeNodeApp: edgeApp,
+      requireEdgeNode: true,
+      emitStageOnly: true,
+      env: {
+        IMCODES_LOCALE_DEFAULT_SERVERS: JSON.stringify([{ url: 'https://app.imcodes.cn', locales: ['zh'] }]),
+      },
+    });
+    expect(stagedPkg.hasEdgeNode).toBe(true);
+    expect(existsSync(join(stagedPkg.appRoot, 'Applications', 'IM.codes.app', 'Contents', 'Info.plist'))).toBe(true);
+    expect(existsSync(join(stagedPkg.scriptsDir, 'postinstall'))).toBe(true);
+    const iniText = readFileSync(join(stagedPkg.scriptsDir, 'controlled-node', 'locale-servers.ini'), 'utf8');
+    expect(iniText).toContain('default=https://app.im.codes');
+    expect(iniText).toContain('zh=https://app.imcodes.cn');
+    expect(iniText).toContain('zh-hans=https://app.imcodes.cn');
+
+    // 3. Execute real postinstall script with mock edge binary for zh-Hans-CN, en-US, and non-fatal offline failure
+    const scriptRunDir = join(work, 'postinstall-run');
+    const mockBinDir = join(work, 'mock-bin');
+    const argsLog = join(work, 'edge-args.log');
+    mkdirSync(join(scriptRunDir, 'controlled-node'), { recursive: true });
+    mkdirSync(mockBinDir, { recursive: true });
+    writeFileSync(join(scriptRunDir, 'postinstall'), renderMacosPcAppPostinstallScript(), { mode: 0o755 });
+    writeLocaleServersIni({
+      env: { IMCODES_LOCALE_DEFAULT_SERVERS: JSON.stringify([{ url: 'https://app.imcodes.cn', locales: ['zh'] }]) },
+      outFile: join(scriptRunDir, 'controlled-node', 'locale-servers.ini'),
+    });
+    writeFileSync(
+      join(scriptRunDir, 'controlled-node', 'imcodes-edge-macos'),
+      `#!/bin/sh\nprintf '%s|%s\\n' "\${IMCODES_SKIP_POST_INSTALL_ONBOARDING:-}" "$*" >> "${argsLog}"\nif [ "\${MOCK_EDGE_FAIL:-0}" = "1" ]; then exit 42; fi\nexit 0\n`,
+      { mode: 0o755 },
+    );
+
+    const runPostinstall = (lang: string, fail = false) => {
+      const res = spawnSync('/bin/sh', [join(scriptRunDir, 'postinstall')], {
+        env: {
+          PATH: `${mockBinDir}:/usr/bin:/bin`,
+          LC_ALL: `${lang}.UTF-8`,
+          LANG: `${lang}.UTF-8`,
+          MOCK_EDGE_FAIL: fail ? '1' : '0',
+        },
+        encoding: 'utf8',
+      });
+      expect(res.status, res.stderr).toBe(0);
+    };
+
+    runPostinstall('zh_CN');
+    runPostinstall('en_US');
+    runPostinstall('zh_CN', true);
+    const logged = readFileSync(argsLog, 'utf8').trim().split('\n');
+    expect(logged).toEqual([
+      '1|install --anonymous --server-url https://app.imcodes.cn --with-remote-desktop --json',
+      '1|install --anonymous --server-url https://app.im.codes --with-remote-desktop --json',
+      '1|install --anonymous --server-url https://app.imcodes.cn --with-remote-desktop --json',
+    ]);
+
+    // 4. Mocked macOS pkgbuild + productbuild + sign + notarize + latest-mac.yml keeps .zip and appends .pkg
+    mkdirSync(outDir, { recursive: true });
+    const latestYamlPath = join(outDir, 'latest-mac.yml');
+    writeFileSync(
+      latestYamlPath,
+      [
+        'version: 0.1.50',
+        'files:',
+        '  - url: IM.codes-0.1.50-universal.zip',
+        '    sha512: zipsha',
+        '    size: 123',
+        '  - url: IM.codes-0.1.50-universal.dmg',
+        '    sha512: dmgsha',
+        '    size: 456',
+        'path: IM.codes-0.1.50-universal.zip',
+        'sha512: zipsha',
+      ].join('\n'),
+      'utf8',
+    );
+    const execCalls: Array<{ cmd: string; args: string[] }> = [];
+    const signCalls: string[] = [];
+    const notaryCalls: string[] = [];
+    const pkgBuilt = buildMacosPcAppPkg({
+      appPath,
+      version: '0.1.50',
+      arch: 'universal',
+      outDir,
+      edgeNodeApp: edgeApp,
+      requireEdgeNode: true,
+      requireSign: true,
+      requireNotarize: true,
+      hostPlatform: 'darwin',
+      env: {
+        IMCODES_MACOS_INSTALLER_SIGNING_IDENTITY: 'B'.repeat(40),
+        IMCODES_MACOS_NOTARY_KEY_PATH: '/tmp/notary.p8',
+        IMCODES_MACOS_NOTARY_KEY_ID: 'KEYID',
+        IMCODES_MACOS_NOTARY_ISSUER: 'ISSUER',
+      },
+      execFn: (cmd: string, args: string[]) => {
+        execCalls.push({ cmd, args });
+        if (cmd === '/usr/bin/pkgbuild' && args[0] === '--analyze') {
+          writeFileSync(args[3]!, '<plist><array><dict><key>BundleIsRelocatable</key><true/></dict></array></plist>');
+        } else if (cmd === '/usr/bin/pkgbuild') {
+          writeFileSync(args[args.length - 1]!, 'component-pkg');
+        } else if (cmd === '/usr/bin/productbuild') {
+          writeFileSync(args[args.length - 1]!, 'final-product-pkg-bytes');
+        }
+        return '';
+      },
+      signInstallerPackageFn: (input: { pkgPath: string }) => {
+        signCalls.push(input.pkgPath);
+        return { pkgPath: input.pkgPath, signatureReport: 'signed' };
+      },
+      notarizeAndStapleFn: (input: { artifactPath: string }) => {
+        notaryCalls.push(input.artifactPath);
+        return { notarized: true };
+      },
+    });
+    expect(pkgBuilt.signed).toBe(true);
+    expect(pkgBuilt.notarized).toBe(true);
+    expect(pkgBuilt.pkgPath).toBe(join(outDir, 'IM.codes-0.1.50-universal.pkg'));
+    expect(signCalls).toEqual([pkgBuilt.pkgPath]);
+    expect(notaryCalls).toEqual([pkgBuilt.pkgPath]);
+    expect(execCalls.some((c) => c.cmd === '/usr/bin/pkgbuild' && c.args.includes('--component-plist'))).toBe(true);
+
+    const updatedYaml = parseYaml(readFileSync(latestYamlPath, 'utf8')) as {
+      path: string;
+      files: Array<{ url: string; sha512: string; size: number }>;
+    };
+    expect(updatedYaml.path).toBe('IM.codes-0.1.50-universal.zip');
+    expect(updatedYaml.files.map((f) => f.url)).toEqual([
+      'IM.codes-0.1.50-universal.zip',
+      'IM.codes-0.1.50-universal.dmg',
+      'IM.codes-0.1.50-universal.pkg',
+    ]);
+    const pkgFileEntry = updatedYaml.files.find((f) => f.url === 'IM.codes-0.1.50-universal.pkg')!;
+    expect(pkgFileEntry.size).toBe(Buffer.byteLength('final-product-pkg-bytes'));
+    expect(pkgFileEntry.sha512).toBe(createHash('sha512').update('final-product-pkg-bytes').digest('base64'));
+    expect(updateMacosLatestYamlWithPkg({ outDir: join(work, 'missing-dir'), pkgPath: pkgBuilt.pkgPath })).toBeNull();
+  });
+
+  it('stages and verifies Windows controlled-node edge exe + locale-servers.ini and verifies R2 manifest SHA-256 download', async () => {
+    const work = makeTempDir();
+    const daemonExe = join(work, 'imcodes.exe');
+    const edgeExe = join(work, 'imcodes-edge.exe');
+    const stageDir = join(work, 'stage');
+    const winUnpacked = join(work, 'win-unpacked');
+    writeFileSync(daemonExe, 'MZ-daemon');
+    writeFileSync(edgeExe, 'MZ-edge-controlled');
+
+    expect(() =>
+      stagePcAppResources({
+        platform: 'win32',
+        nodeExePath: daemonExe,
+        requireEdgeNode: true,
+        stageDir,
+        hostPlatform: 'linux',
+      }),
+    ).toThrow(/--require-edge-node/);
+
+    const staged = stagePcAppResources({
+      platform: 'win32',
+      nodeExePath: daemonExe,
+      edgeNodeExePath: edgeExe,
+      requireEdgeNode: true,
+      stageDir,
+      hostPlatform: 'linux',
+      env: { IMCODES_LOCALE_DEFAULT_SERVERS: JSON.stringify([{ url: 'https://app.imcodes.cn', locales: ['zh'] }]) },
+    });
+    expect(existsSync(staged.edgeNodeExePath!)).toBe(true);
+    expect(existsSync(staged.localeServersIni!)).toBe(true);
+
+    mkdirSync(join(winUnpacked, 'resources', 'controlled-node'), { recursive: true });
+    writeFileSync(join(winUnpacked, 'IM.codes.exe'), 'MZ-shell');
+    writeFileSync(join(winUnpacked, 'resources', 'imcodes.exe'), 'MZ-daemon');
+    expect(() => verifyPackagedWindowsDir(winUnpacked, { requireEdgeNode: true })).toThrow(/--require-edge-node/);
+
+    cpSync(staged.edgeNodeExePath!, join(winUnpacked, 'resources', 'controlled-node', 'imcodes-edge.exe'));
+    cpSync(staged.localeServersIni!, join(winUnpacked, 'resources', 'controlled-node', 'locale-servers.ini'));
+    const verifyArgs: string[][] = [];
+    const verified = verifyPackagedWindowsDir(winUnpacked, {
+      requireEdgeNode: true,
+      expectedSignerSha256: 'c'.repeat(64),
+      env: { ...process.env, SystemRoot: 'C:\\Windows' },
+      execFn: (_cmd: string, args: string[]) => {
+        verifyArgs.push(args);
+        return '';
+      },
+    });
+    expect(verified.bundledEdgePresent).toBe(true);
+    expect(verifyArgs.some((a) => a.some((part) => part.includes('imcodes-edge.exe')))).toBe(true);
+
+    // Fail closed when requireSign=true lacks an Installer identity on .pkg build
+    const appPath = join(work, 'IM.codes.app');
+    const edgeApp = join(work, 'IM.codes Node.app');
+    mkdirSync(join(appPath, 'Contents', 'MacOS'), { recursive: true });
+    writeFileSync(join(appPath, 'Contents', 'Info.plist'), '<plist/>', 'utf8');
+    mkdirSync(join(edgeApp, 'Contents', 'MacOS'), { recursive: true });
+    writeFileSync(join(edgeApp, 'Contents', 'MacOS', 'imcodes-node-macos'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    expect(() =>
+      buildMacosPcAppPkg({
+        appPath,
+        version: '0.1.50',
+        arch: 'universal',
+        outDir: join(work, 'unsignable-out'),
+        edgeNodeApp: edgeApp,
+        requireSign: true,
+        hostPlatform: 'darwin',
+        env: { RUNNER_TEMP: join(work, 'no-keychain') },
+        execFn: (cmd: string, args: string[]) => {
+          if (cmd === '/usr/bin/pkgbuild' && args[0] === '--analyze') {
+            writeFileSync(args[3]!, '<plist><array/></plist>');
+          } else if (cmd === '/usr/bin/pkgbuild' || cmd === '/usr/bin/productbuild') {
+            writeFileSync(args[args.length - 1]!, 'pkg');
+          }
+          return '';
+        },
+      }),
+    ).toThrow(/Developer ID Installer identity/);
+
+    // Verify darwin fetchVerifiedEdgeArtifactsForPcApp downloads & extracts IM.codes Node.app + bare edge binary
+    const darZipBytes = Buffer.from('mock-zip-bytes');
+    const darZipSha = createHash('sha256').update(darZipBytes).digest('hex');
+    const darBareBytes = Buffer.from('#!/bin/sh\necho bare\n');
+    const darBareSha = createHash('sha256').update(darBareBytes).digest('hex');
+    const darFetchOut = join(work, 'fetched-dar');
+    const darFetched = await fetchVerifiedEdgeArtifactsForPcApp({
+      channel: 'master',
+      platform: 'darwin',
+      outDir: darFetchOut,
+      hostPlatform: 'linux',
+      retryDelayMs: 0,
+      fetchFn: (async (url: string) => {
+        if (url.endsWith('release-artifacts-manifest.json')) {
+          return {
+            ok: true,
+            arrayBuffer: async () =>
+              Buffer.from(
+                JSON.stringify({
+                  schemaVersion: 1,
+                  version: '0.1.99',
+                  artifacts: {
+                    'node-macos-app:mac:universal:edge': {
+                      asset: 'node-macos-app',
+                      assetFilename: 'imcodes-edge-macos-app.zip',
+                      sha256: darZipSha,
+                      sizeBytes: darZipBytes.byteLength,
+                    },
+                    'node:mac:universal:edge': {
+                      asset: 'node',
+                      assetFilename: 'imcodes-edge-macos',
+                      sha256: darBareSha,
+                      sizeBytes: darBareBytes.byteLength,
+                    },
+                  },
+                }),
+              ),
+          };
+        }
+        if (url.endsWith('imcodes-edge-macos-app.zip')) {
+          return { ok: true, arrayBuffer: async () => darZipBytes };
+        }
+        return { ok: true, arrayBuffer: async () => darBareBytes };
+      }) as unknown as typeof fetch,
+      execFn: (cmd: string, args: string[]) => {
+        if (cmd === 'unzip') {
+          const destIdx = args.indexOf('-d');
+          const destRoot = destIdx >= 0 ? args[destIdx + 1]! : darFetchOut;
+          const exeTarget = join(destRoot, 'IM.codes Node.app', 'Contents', 'MacOS', 'imcodes-node-macos');
+          mkdirSync(join(exeTarget, '..'), { recursive: true });
+          writeFileSync(exeTarget, '#!/bin/sh\necho app\n', { mode: 0o755 });
+        }
+        return '';
+      },
+    });
+    expect(darFetched.edgeNodeApp).toBe(join(darFetchOut, 'IM.codes Node.app'));
+    expect(darFetched.edgeNodeExe).toBe(join(darFetchOut, 'imcodes-edge-macos'));
+
+    // Verify runBuildPcApp forwards edge args & invokes buildMacosPkgFn on darwin
+    const pkgCalls: Array<Record<string, unknown>> = [];
+    const darOut = join(work, 'dar-out');
+    const darApp = join(darOut, 'mac-universal', 'IM.codes.app');
+    const darBin = join(work, 'imcodes-darwin');
+    const darTmux = createTmuxFixture(join(work, 'tmux-darwin'));
+    const darSpeech = join(work, 'imcodes-speech');
+    writeFileSync(darBin, '#!/bin/sh\n', { mode: 0o755 });
+    writeFileSync(darSpeech, '#!/bin/sh\n', { mode: 0o755 });
+    const darReport = await runBuildPcApp(
+      {
+        platform: 'darwin',
+        arch: 'universal',
+        version: '0.1.50',
+        nodeExe: darBin,
+        edgeNodeApp: edgeApp,
+        requireEdgeNode: true,
+        tmuxDir: darTmux,
+        outDir: darOut,
+        stageDir: join(work, 'dar-stage'),
+        appPath: darApp,
+        skipBuild: true,
+      },
+      {
+        platform: 'darwin',
+        ensureBuiltNodeExeFn: () => darBin,
+        ensureBuiltBundledTmuxFn: async () => darTmux,
+        buildMacosSpeechHelperFn: () => darSpeech,
+        buildMacosSpeechMlxHelperFn: () => null,
+        electronBuilderBuildFn: async () => [join(darOut, 'IM.codes-0.1.50-universal.zip')],
+        verifyPackagedMacosAppFn: () => ({ ok: true }),
+        buildMacosPkgFn: (args: Record<string, unknown>) => {
+          pkgCalls.push(args);
+          return { pkgPath: join(darOut, 'IM.codes-0.1.50-universal.pkg'), signed: false, notarized: false, hasEdgeNode: true };
+        },
+      },
+    );
+    expect(pkgCalls).toHaveLength(1);
+    expect(pkgCalls[0]!.edgeNodeApp).toBe(edgeApp);
+    expect(pkgCalls[0]!.requireEdgeNode).toBe(true);
+    expect(darReport.artifactPaths).toContain(join(darOut, 'IM.codes-0.1.50-universal.pkg'));
+
+    // Fetch & SHA-256 verify from manifest (retries transient error, rejects tampered bytes)
+    const edgeBytes = Buffer.from('signed-edge-exe-bytes');
+    const edgeSha = createHash('sha256').update(edgeBytes).digest('hex');
+    let attempts = 0;
+    const fetched = await fetchVerifiedEdgeArtifactsForPcApp({
+      channel: 'dev',
+      platform: 'win32',
+      outDir: join(work, 'fetched'),
+      retryDelayMs: 0,
+      fetchFn: (async (url: string) => {
+        attempts += 1;
+        if (attempts === 1) return { ok: false, status: 503 };
+        if (url.endsWith('release-artifacts-manifest.json')) {
+          return {
+            ok: true,
+            arrayBuffer: async () =>
+              Buffer.from(
+                JSON.stringify({
+                  schemaVersion: 1,
+                  version: '0.1.99-dev.1',
+                  artifacts: {
+                    'node:win:x64:edge': {
+                      asset: 'node',
+                      assetFilename: 'imcodes-edge.exe',
+                      sha256: edgeSha,
+                      sizeBytes: edgeBytes.byteLength,
+                    },
+                  },
+                }),
+              ),
+          };
+        }
+        return { ok: true, arrayBuffer: async () => edgeBytes };
+      }) as unknown as typeof fetch,
+    });
+    expect(fetched.edgeNodeExe).toBe(join(work, 'fetched', 'imcodes-edge.exe'));
+    expect(readFileSync(fetched.edgeNodeExe!)).toEqual(edgeBytes);
+
+    await expect(
+      fetchVerifiedEdgeArtifactsForPcApp({
+        channel: 'master',
+        platform: 'win32',
+        outDir: join(work, 'tampered'),
+        retryDelayMs: 0,
+        fetchFn: (async (url: string) => {
+          if (url.endsWith('release-artifacts-manifest.json')) {
+            return {
+              ok: true,
+              arrayBuffer: async () =>
+                Buffer.from(
+                  JSON.stringify({
+                    schemaVersion: 1,
+                    artifacts: {
+                      'node:win:x64:edge': {
+                        asset: 'node',
+                        assetFilename: 'imcodes-edge.exe',
+                        sha256: '0'.repeat(64),
+                        sizeBytes: edgeBytes.byteLength,
+                      },
+                    },
+                  }),
+                ),
+            };
+          }
+          return { ok: true, arrayBuffer: async () => edgeBytes };
+        }) as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/SHA-256 mismatch/);
+
+    expect(renderLocaleServersIni([])).toBe('[servers]\ndefault=https://app.im.codes\n');
+    const parsedArgs = parseBuildPcAppArgs([
+      '--platform',
+      'darwin',
+      '--arch',
+      'universal',
+      '--edge-node-exe',
+      '/tmp/edge',
+      '--edge-node-app',
+      '/tmp/IM.codes Node.app',
+      '--require-edge-node',
+    ]);
+    expect(parsedArgs.requireEdgeNode).toBe(true);
+    expect(parsedArgs.edgeNodeExe).toBe('/tmp/edge');
+    expect(parsedArgs.edgeNodeApp).toBe('/tmp/IM.codes Node.app');
+
+    const wfYml = readFileSync('.github/workflows/build-pc-app.yml', 'utf8');
+    expect(wfYml).toContain('--fetch-edge');
+    expect(wfYml).toContain('--require-edge-node');
+    expect(wfYml).toContain('apps/pc-app/release/*.pkg');
+    expect(wfYml).toContain('IMCODES_MACOS_INSTALLER_P12_BASE64');
   });
 });

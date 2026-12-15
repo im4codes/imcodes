@@ -762,7 +762,9 @@ export function parsePcAppYamlManifestFilename(
   }
 
   return (
-    fileUrlCandidates.find((name) => name.toLowerCase().endsWith('.dmg'))
+    fileUrlCandidates.find((name) => name.toLowerCase().endsWith('.pkg'))
+    ?? (pathCandidate && pathCandidate.toLowerCase().endsWith('.pkg') ? pathCandidate : null)
+    ?? fileUrlCandidates.find((name) => name.toLowerCase().endsWith('.dmg'))
     ?? (pathCandidate && pathCandidate.toLowerCase().endsWith('.dmg') ? pathCandidate : null)
     ?? fileUrlCandidates.find((name) => name.toLowerCase().endsWith('.zip'))
     ?? (pathCandidate && pathCandidate.toLowerCase().endsWith('.zip') ? pathCandidate : null)

@@ -6639,7 +6639,7 @@
     "subtitle": "お使いのデバイス向けのデスクトップ・モバイルアプリを取得",
     "pc_app_section": "デスクトップアプリ（IM.codes Electron GUI）",
     "pc_app_subtitle": "セルフホストや app.im.codes サーバーに接続する独立アプリ",
-    "pc_app_mac_universal": "Universal (.dmg)",
+    "pc_app_mac_universal": "Universal (.pkg)",
     "pc_app_win_setup": "Windows セットアップ (.exe)",
     "desktop_section": "制御ノード & Daemon（3-in-1 インストーラー）",
     "desktop_subtitle": "対象ホストに導入（Daemon・制御ノード・4K リモートデスクトップ内蔵）",

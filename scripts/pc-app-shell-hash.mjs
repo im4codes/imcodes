@@ -27,11 +27,15 @@ export const PC_APP_SHELL_DIRS = Object.freeze([
 ]);
 
 export const PC_APP_SHELL_FILES = Object.freeze([
+  '.github/workflows/build-pc-app.yml',
   'apps/pc-app/package.json',
   'apps/pc-app/package-lock.json',
   'apps/pc-app/electron-builder.config.mjs',
   'scripts/build-pc-app.mjs',
   'scripts/build-macos-bundled-tmux.mjs',
+  'scripts/macos-release-signing.mjs',
+  'shared/controlled-node-macos-app.json',
+  'shared/locale-default-servers.ts',
 ]);
 
 const IGNORED_DIR_NAMES = new Set(['node_modules', '.build', 'dist', 'release', 'test', '.git']);
