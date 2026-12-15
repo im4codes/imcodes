@@ -4891,6 +4891,18 @@ ExecStart=/usr/bin/Xvfb :98 -screen 0 1600x900x24 -nolisten tcp -ac
                     runtime_dir_name: "imcodes-desktop".to_string(),
                     resolution: None,
                 },
+                service_state: ServiceActiveState::Active,
+                bus_socket_ready: true,
+                bus_socket_path: PathBuf::from("/run/imcodes-desktop/bus"),
+            },
+            LinuxManagedDesktopA11yGap::UpToDate {
+                config: ManagedLinuxDesktopConfig {
+                    display: ":98".to_string(),
+                    target_user: Some("customuser".to_string()),
+                    target_home: "/home/customuser".to_string(),
+                    runtime_dir_name: "imcodes-desktop".to_string(),
+                    resolution: None,
+                },
                 service_state: ServiceActiveState::Unknown,
                 bus_socket_ready: true,
                 bus_socket_path: PathBuf::from("/run/imcodes-desktop/bus"),
