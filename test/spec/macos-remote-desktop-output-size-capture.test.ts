@@ -155,6 +155,7 @@ describe('macOS output-size capture (CGDisplayStream scales in WindowServer)', (
         '-framework', 'CoreMedia',
         '-framework', 'CoreVideo',
         '-framework', 'Foundation',
+        '-framework', 'IOSurface',
         '-framework', 'ScreenCaptureKit',
         '-o', executable,
       ], { encoding: 'utf8' });

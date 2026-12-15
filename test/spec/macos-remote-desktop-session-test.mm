@@ -80,21 +80,28 @@ class FakeCapture final : public common::CaptureAdapter {
   bool Start(const common::DisplayTopology& display, common::CapturedFrameSink next_sink) override {
     ++start_count;
     started_display = display.display_id;
+    std::lock_guard lock(sink_mutex_);
     sink = std::move(next_sink);
     return start_result;
   }
   void Stop() noexcept override {
     if (ActiveEmitOwner() == this) stop_called_inside_callback = true;
     ++stop_count;
+    std::lock_guard lock(sink_mutex_);
     sink = {};
   }
   void Emit(common::PixelSize pixels, std::int64_t capture_time_us = 10) {
-    if (!sink) return;
+    common::CapturedFrameSink local_sink;
+    {
+      std::lock_guard lock(sink_mutex_);
+      local_sink = sink;
+    }
+    if (!local_sink) return;
     const void* previous_owner = ActiveEmitOwner();
     ActiveEmitOwner() = this;
     common::CapturedFrame f = Frame(pixels);
     f.capture_time_us = capture_time_us;
-    sink(std::move(f));
+    local_sink(std::move(f));
     ActiveEmitOwner() = previous_owner;
   }
 
@@ -111,6 +118,7 @@ class FakeCapture final : public common::CaptureAdapter {
     thread_local const void* owner = nullptr;
     return owner;
   }
+  mutable std::mutex sink_mutex_;
 };
 
 class FakeEncoder final : public common::EncoderAdapter {
@@ -118,29 +126,41 @@ class FakeEncoder final : public common::EncoderAdapter {
   common::ReadinessState ProbeReadiness() override { return readiness; }
   bool Configure(const common::EncoderConfiguration& next_configuration,
                  common::H264AccessUnitSink next_sink) override {
+    std::lock_guard lock(sink_mutex_);
     ++configure_count;
     configuration = next_configuration;
     sink = std::move(next_sink);
     return configure_result;
   }
   bool Encode(common::CapturedFrame frame, bool request_keyframe) override {
-    ++encode_count;
-    last_request_keyframe = request_keyframe;
-    if (request_keyframe) ++keyframe_request_count;
-    last_frame = frame;
-    if (!encode_result || !frame.IsValid() || !sink) return false;
+    common::H264AccessUnitSink local_sink;
+    common::H264Profile profile;
+    bool emit_keyframe = false;
+    {
+      std::lock_guard lock(sink_mutex_);
+      ++encode_count;
+      last_request_keyframe = request_keyframe;
+      if (request_keyframe) ++keyframe_request_count;
+      last_frame = frame;
+      if (!encode_result || !frame.IsValid() || !sink) return false;
+      local_sink = sink;
+      profile = configuration.profile;
+      emit_keyframe = encode_count == 1 || request_keyframe;
+    }
+    if (!local_sink) return false;
     const void* previous_owner = ActiveCallbackOwner();
     ActiveCallbackOwner() = this;
-    sink({.bytes = {std::byte{0x01}},
-          .presentation_time_us = frame.capture_time_us,
-          .profile = configuration.profile,
-          .keyframe = encode_count == 1 || request_keyframe});
+    local_sink({.bytes = {std::byte{0x01}},
+                .presentation_time_us = frame.capture_time_us,
+                .profile = profile,
+                .keyframe = emit_keyframe});
     ActiveCallbackOwner() = previous_owner;
     return true;
   }
   void Stop() noexcept override {
     if (ActiveCallbackOwner() == this) stop_called_inside_callback = true;
     ++stop_count;
+    std::lock_guard lock(sink_mutex_);
     sink = {};
   }
 
@@ -162,6 +182,7 @@ class FakeEncoder final : public common::EncoderAdapter {
     thread_local const void* owner = nullptr;
     return owner;
   }
+  mutable std::mutex sink_mutex_;
 };
 
 class FakeInput final : public common::InputAdapter {
@@ -317,19 +338,28 @@ class FakeMonitor final : public common::SessionMonitor {
   common::ReadinessState ProbeReadiness() override { return readiness; }
   bool Start(Observer next_observer) override {
     ++start_count;
+    std::lock_guard lock(observer_mutex_);
     observer = std::move(next_observer);
     return start_result;
   }
   void Stop() noexcept override { ++stop_count; }
   void Fire(common::GraphicalSessionEvent event) {
-    if (observer) observer(event);
+    Observer local_observer;
+    {
+      std::lock_guard lock(observer_mutex_);
+      local_observer = observer;
+    }
+    if (local_observer) local_observer(event);
   }
 
   common::ReadinessState readiness = common::ReadinessState::kReady;
   Observer observer;
   int start_count = 0;
-  int stop_count = 0;
+  std::atomic<int> stop_count{0};
   bool start_result = true;
+
+ private:
+  mutable std::mutex observer_mutex_;
 };
 
 class FakeMediaSender final : public macos::MacosEncodedMediaSender {
@@ -2076,6 +2106,77 @@ void TestApplyModeAuthorityRoundTripsAndPendingChannelPromotion() {
   }
 }
 
+void TestConcurrentEmitDuringAsyncTerminationDoesNotCrash() {
+  // High-frequency overlapping Emit() bursts across both async termination
+  // triggers (sustained encode failures and sustained submit failures) must
+  // never race on cleared capture/encoder sinks or throw bad_function_call.
+  for (int iteration = 0; iteration < 8; ++iteration) {
+    Fixture encode_fail;
+    Require(encode_fail.session.Start(Request()),
+            "concurrent encode-failure stress fixture should start");
+    encode_fail.encoder.encode_result = false;
+    std::atomic<bool> stop_emitting{false};
+    std::thread emitter([&]() {
+      std::int64_t ts = 1'000;
+      while (!stop_emitting.load(std::memory_order_acquire)) {
+        encode_fail.capture.Emit({1920, 1080}, ts++);
+        std::this_thread::yield();
+      }
+    });
+    for (int i = 0; i < 120; ++i) {
+      encode_fail.capture.Emit({1920, 1080}, 100 + i);
+    }
+    WaitForTerminal(encode_fail.session);
+    stop_emitting.store(true, std::memory_order_release);
+    emitter.join();
+    Require(encode_fail.session.state() == common::SessionState::kTerminal &&
+                encode_fail.session.terminal_error().code ==
+                    common::TerminalErrorCode::kEncoderUnavailable &&
+                !encode_fail.capture.stop_called_inside_callback.load() &&
+                !encode_fail.encoder.stop_called_inside_callback.load() &&
+                encode_fail.capture.stop_count.load() == 1 &&
+                encode_fail.encoder.stop_count.load() == 1,
+            "concurrent Emit during encode-failure async termination must settle cleanly once");
+    encode_fail.session.Stop();
+    Require(encode_fail.capture.stop_count.load() == 1 &&
+                encode_fail.encoder.stop_count.load() == 1,
+            "post-terminal Stop() must remain idempotent after async termination");
+  }
+
+  for (int iteration = 0; iteration < 8; ++iteration) {
+    Fixture submit_fail;
+    Require(submit_fail.session.Start(Request()),
+            "concurrent submit-failure stress fixture should start");
+    submit_fail.sender.submit_result = false;
+    std::atomic<bool> stop_emitting{false};
+    std::thread emitter([&]() {
+      std::int64_t ts = 1'000;
+      while (!stop_emitting.load(std::memory_order_acquire)) {
+        submit_fail.capture.Emit({1920, 1080}, ts++);
+        std::this_thread::yield();
+      }
+    });
+    for (int i = 0; i < 120; ++i) {
+      submit_fail.capture.Emit({1920, 1080}, 100 + i);
+    }
+    WaitForTerminal(submit_fail.session);
+    stop_emitting.store(true, std::memory_order_release);
+    emitter.join();
+    Require(submit_fail.session.state() == common::SessionState::kTerminal &&
+                submit_fail.session.terminal_error().code ==
+                    common::TerminalErrorCode::kEncoderUnavailable &&
+                !submit_fail.capture.stop_called_inside_callback.load() &&
+                !submit_fail.encoder.stop_called_inside_callback.load() &&
+                submit_fail.capture.stop_count.load() == 1 &&
+                submit_fail.encoder.stop_count.load() == 1,
+            "concurrent Emit during submit-failure async termination must settle cleanly once");
+    submit_fail.session.Stop();
+    Require(submit_fail.capture.stop_count.load() == 1 &&
+                submit_fail.encoder.stop_count.load() == 1,
+            "post-terminal Stop() must remain idempotent after submit async termination");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2086,6 +2187,7 @@ int main() {
   TestLifecycleBoundaryPerformsTerminalCleanupOnce();
   TestReadinessAndMediaFailuresFailClosed();
   TestTransientCaptureAndEncodeFailuresDoNotEndSession();
+  TestConcurrentEmitDuringAsyncTerminationDoesNotCrash();
   TestPrivacyShieldReplacesEveryFrameBeforeEncoding();
   TestRouteAuthorityActivityModeAndExpiryUseCommonTransportCore();
   TestTransportAdapterFailureAndCompatibilityModeFailHonestly();

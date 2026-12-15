@@ -257,7 +257,8 @@ class StopRelay final {
       auto task =
           std::make_shared<std::function<void()>>(std::move(stop_session));
       dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        (*task)();
+        if (*task)
+          (*task)();
       });
     }
   }
@@ -1524,7 +1525,7 @@ class MacosRemoteDesktopSession::Impl final
     // that same queue; a busy composition simply drops the bounded frame.
     std::unique_lock lock(mutex_, std::try_to_lock);
     if (!lock.owns_lock() || !ActiveLocked() || epoch != media_epoch_ ||
-        !media_started_) {
+        !media_started_ || terminating_async_) {
       return;
     }
     captured_frames_.fetch_add(1, std::memory_order_relaxed);
@@ -1679,9 +1680,12 @@ class MacosRemoteDesktopSession::Impl final
   }
 
   static void DispatchAsync(std::function<void()> callback) {
+    if (!callback)
+      return;
     auto task = std::make_shared<std::function<void()>>(std::move(callback));
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-      (*task)();
+      if (*task)
+        (*task)();
     });
   }
 
