@@ -398,6 +398,7 @@ const MACOS_CODESIGN_MAX_OUTPUT_BYTES: usize = 512 * 1024;
 const WINDOWS_VD_UNZIP_TIMEOUT: Duration = Duration::from_secs(45);
 #[cfg(target_os = "windows")]
 const WINDOWS_VD_UNZIP_MAX_OUTPUT_BYTES: usize = 512 * 1024;
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 const MAX_CONCURRENT_NATIVE_VERIFICATIONS: usize = 8;
 
 struct StagingDirInner {
@@ -427,57 +428,76 @@ impl StagingDirGuard {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 struct NativeVerifyLimiter {
+    limit: usize,
     active: std::sync::Mutex<usize>,
     cv: std::sync::Condvar,
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 impl NativeVerifyLimiter {
-    fn global() -> &'static Self {
-        static LIMITER: std::sync::OnceLock<NativeVerifyLimiter> = std::sync::OnceLock::new();
-        LIMITER.get_or_init(|| Self {
+    fn global() -> &'static std::sync::Arc<Self> {
+        static LIMITER: std::sync::OnceLock<std::sync::Arc<NativeVerifyLimiter>> =
+            std::sync::OnceLock::new();
+        LIMITER.get_or_init(|| Self::with_limit(MAX_CONCURRENT_NATIVE_VERIFICATIONS))
+    }
+
+    fn with_limit(limit: usize) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            limit,
             active: std::sync::Mutex::new(0),
             cv: std::sync::Condvar::new(),
         })
     }
 
     fn acquire(
-        &self,
-        cap: Duration,
-        cancel: &WorkerInstallCancelContext,
+        self: &std::sync::Arc<Self>,
+        bounded_cancel: &WorkerInstallCancelContext,
         timeout_err: &'static str,
     ) -> Result<NativeVerifyPermitGuard, String> {
         let mut active = self.active.lock().unwrap();
-        while *active >= MAX_CONCURRENT_NATIVE_VERIFICATIONS {
-            if cancel.is_cancelled() {
+        while *active >= self.limit {
+            if bounded_cancel.is_cancelled() {
                 return Err(timeout_err.to_string());
             }
-            let Some(rem) = cancel.remaining_timeout(cap) else {
+            let Some(rem) = bounded_cancel.remaining_timeout(Duration::MAX) else {
                 return Err(timeout_err.to_string());
             };
             let wait_dur = rem.min(Duration::from_millis(20));
             let (guard, _) = self.cv.wait_timeout(active, wait_dur).unwrap();
             active = guard;
         }
+        // Re-check after exiting wait loop so an expired deadline or late cancellation
+        // never acquires a slot or launches the blocking probe.
+        if bounded_cancel.is_cancelled() {
+            return Err(timeout_err.to_string());
+        }
         *active += 1;
-        Ok(NativeVerifyPermitGuard)
+        Ok(NativeVerifyPermitGuard {
+            limiter: std::sync::Arc::clone(self),
+        })
     }
 }
 
-struct NativeVerifyPermitGuard;
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+struct NativeVerifyPermitGuard {
+    limiter: std::sync::Arc<NativeVerifyLimiter>,
+}
 
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 impl Drop for NativeVerifyPermitGuard {
     fn drop(&mut self) {
-        let limiter = NativeVerifyLimiter::global();
-        let mut active = limiter.active.lock().unwrap();
+        let mut active = self.limiter.active.lock().unwrap();
         *active = active.saturating_sub(1);
-        limiter.cv.notify_all();
+        self.limiter.cv.notify_all();
     }
 }
 
-fn run_bounded_native_verify<T, F>(
-    cap: Duration,
-    cancel: &WorkerInstallCancelContext,
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn run_bounded_native_verify_with_limiter_and_ctx<T, F>(
+    limiter: &std::sync::Arc<NativeVerifyLimiter>,
+    bounded_cancel: &WorkerInstallCancelContext,
     timeout_err: &'static str,
     stage_resource: Option<StagingDirGuard>,
     op: F,
@@ -486,10 +506,14 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, String> + Send + 'static,
 {
-    if cancel.is_cancelled() {
+    if bounded_cancel.is_cancelled() {
         return Err(timeout_err.to_string());
     }
-    let permit = NativeVerifyLimiter::global().acquire(cap, cancel, timeout_err)?;
+    let permit = limiter.acquire(bounded_cancel, timeout_err)?;
+    if bounded_cancel.is_cancelled() {
+        drop(permit);
+        return Err(timeout_err.to_string());
+    }
     let state: std::sync::Arc<(std::sync::Mutex<Option<Result<T, String>>>, std::sync::Condvar)> =
         std::sync::Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
     let worker_state = std::sync::Arc::clone(&state);
@@ -509,27 +533,19 @@ where
         return Err(format!("native_verify_spawn:{e}"));
     }
 
-    let wait_deadline = std::time::Instant::now() + cap;
-    let effective_deadline = match cancel.deadline {
-        Some(d) if d < wait_deadline => d,
-        _ => wait_deadline,
-    };
     let (lock, cv) = &*state;
     let mut guard = lock.lock().unwrap();
     loop {
-        if cancel.is_cancelled() {
+        if bounded_cancel.is_cancelled() {
             return Err(timeout_err.to_string());
         }
         if let Some(res) = guard.take() {
             return res;
         }
-        let now = std::time::Instant::now();
-        if now >= effective_deadline {
+        let Some(rem) = bounded_cancel.remaining_timeout(Duration::MAX) else {
             return Err(timeout_err.to_string());
-        }
-        let step = effective_deadline
-            .saturating_duration_since(now)
-            .min(Duration::from_millis(15));
+        };
+        let step = rem.min(Duration::from_millis(15));
         let (next_guard, _) = cv.wait_timeout(guard, step).unwrap();
         guard = next_guard;
     }
@@ -575,6 +591,20 @@ impl WorkerInstallCancelContext {
             deadline: self.deadline,
         };
         (child, ScopedCancelGuard::new(local))
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+    pub(crate) fn with_capped_deadline(&self, cap: Duration) -> Self {
+        let local_deadline = std::time::Instant::now() + cap;
+        let effective_deadline = match self.deadline {
+            Some(d) if d < local_deadline => d,
+            _ => local_deadline,
+        };
+        Self {
+            cancelled: std::sync::Arc::clone(&self.cancelled),
+            parent_cancelled: self.parent_cancelled.clone(),
+            deadline: Some(effective_deadline),
+        }
     }
 
     fn flag_cancelled(&self) -> bool {
@@ -983,20 +1013,47 @@ impl BoundedMacosCodeSignVerifier {
     where
         F: FnOnce(&Path, &str, &str) -> Result<(), String> + Send + 'static,
     {
-        if self.cancel.is_cancelled() {
+        self.verify_component_bounded_with_cap_and_limiter(
+            path,
+            expected_team_id,
+            expected_designated_requirement,
+            MACOS_CODESIGN_CMD_TIMEOUT,
+            NativeVerifyLimiter::global(),
+            resource,
+            probe,
+        )
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    #[allow(clippy::too_many_arguments)]
+    fn verify_component_bounded_with_cap_and_limiter<F>(
+        &self,
+        path: &Path,
+        expected_team_id: &str,
+        expected_designated_requirement: &str,
+        cap: Duration,
+        limiter: &std::sync::Arc<NativeVerifyLimiter>,
+        resource: Option<StagingDirGuard>,
+        probe: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(&Path, &str, &str) -> Result<(), String> + Send + 'static,
+    {
+        let bounded_cancel = self.cancel.with_capped_deadline(cap);
+        if bounded_cancel.is_cancelled() {
             return Err("codesign_verify_timeout".to_string());
         }
         let p = path.to_path_buf();
         let tid = expected_team_id.to_string();
         let req = expected_designated_requirement.to_string();
-        let res = run_bounded_native_verify(
-            MACOS_CODESIGN_CMD_TIMEOUT,
-            &self.cancel,
+        let res = run_bounded_native_verify_with_limiter_and_ctx(
+            limiter,
+            &bounded_cancel,
             "codesign_verify_timeout",
             resource,
             move || probe(&p, &tid, &req),
         )?;
-        if self.cancel.is_cancelled() {
+        if bounded_cancel.is_cancelled() {
             return Err("codesign_verify_timeout".to_string());
         }
         Ok(res)
@@ -1419,7 +1476,37 @@ impl BoundedWindowsAuthenticodeVerifier {
         N: FnOnce(&Path, &str) -> crate::upgrade::NativeWvtOutcome + Send + 'static,
         F: FnOnce(&WorkerInstallCancelContext) -> Result<(), String>,
     {
-        if self.cancel.is_cancelled() {
+        self.verify_bounded_with_cap_and_limiter(
+            path,
+            expected_signer_sha256,
+            compiled_pin,
+            WINDOWS_AUTHENTICODE_TIMEOUT,
+            NativeVerifyLimiter::global(),
+            resource,
+            native_probe,
+            ps_anchor_fallback,
+        )
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    #[allow(clippy::too_many_arguments)]
+    fn verify_bounded_with_cap_and_limiter<N, F>(
+        &self,
+        path: &Path,
+        expected_signer_sha256: &str,
+        compiled_pin: Option<&str>,
+        cap: Duration,
+        limiter: &std::sync::Arc<NativeVerifyLimiter>,
+        resource: Option<StagingDirGuard>,
+        native_probe: N,
+        ps_anchor_fallback: F,
+    ) -> Result<(), String>
+    where
+        N: FnOnce(&Path, &str) -> crate::upgrade::NativeWvtOutcome + Send + 'static,
+        F: FnOnce(&WorkerInstallCancelContext) -> Result<(), String>,
+    {
+        let bounded_cancel = self.cancel.with_capped_deadline(cap);
+        if bounded_cancel.is_cancelled() {
             return Err("authenticode_timeout".to_string());
         }
         let bytes = fs::read(path).map_err(|e| format!("win_read:{e}"))?;
@@ -1431,30 +1518,30 @@ impl BoundedWindowsAuthenticodeVerifier {
         if ext == "exe" || ext == "dll" {
             verify_windows_pe_has_pkcs_signature(&bytes)?;
         }
-        if self.cancel.is_cancelled() {
+        if bounded_cancel.is_cancelled() {
             return Err("authenticode_timeout".to_string());
         }
         let p = path.to_path_buf();
         let sha = expected_signer_sha256.to_string();
-        let native_outcome = run_bounded_native_verify(
-            WINDOWS_AUTHENTICODE_TIMEOUT,
-            &self.cancel,
+        let native_outcome = run_bounded_native_verify_with_limiter_and_ctx(
+            limiter,
+            &bounded_cancel,
             "authenticode_timeout",
             resource,
             move || Ok(native_probe(&p, &sha)),
         )?;
-        // Re-check deadline/cancellation AFTER native probe returns so a late
+        // Re-check local capped deadline/cancellation AFTER native probe returns so a late
         // UntrustedRoot or Verified never triggers PowerShell fallback or commit.
-        if self.cancel.is_cancelled() {
+        if bounded_cancel.is_cancelled() {
             return Err("authenticode_timeout".to_string());
         }
         let res = crate::upgrade::verify_windows_authenticode_with_native_and_fallback(
             expected_signer_sha256,
             compiled_pin,
             move || native_outcome,
-            || ps_anchor_fallback(&self.cancel),
+            || ps_anchor_fallback(&bounded_cancel),
         );
-        if self.cancel.is_cancelled() {
+        if bounded_cancel.is_cancelled() {
             return Err("authenticode_timeout".to_string());
         }
         res
@@ -7107,18 +7194,8 @@ mod tests {
         // Windows native verifier: timeout + mid-flight UntrustedRoot MUST NOT trigger PowerShell fallback.
         let win_stage = dir.join("win_stage");
         fs::create_dir_all(&win_stage).unwrap();
-        let mut pe = vec![0u8; 512];
-        pe[0..2].copy_from_slice(b"MZ");
-        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
-        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
-        pe[0x80 + 20..0x80 + 22].copy_from_slice(&240u16.to_le_bytes());
-        pe[0x80 + 24..0x80 + 26].copy_from_slice(&0x020bu16.to_le_bytes());
-        let cert_dd = 0x80 + 24 + 112 + 32;
-        pe[cert_dd..cert_dd + 4].copy_from_slice(&0x180u32.to_le_bytes());
-        pe[cert_dd + 4..cert_dd + 8].copy_from_slice(&16u32.to_le_bytes());
-        pe[0x180 + 6..0x180 + 8].copy_from_slice(&0x0002u16.to_le_bytes());
         let fake_exe = win_stage.join("imcodes-remote-desktop.exe");
-        fs::write(&fake_exe, &pe).unwrap();
+        write_test_pe_with_pkcs_stub(&fake_exe);
 
         let pin = "5aedf20057238b95a27f714a1c8d7b038f42a0233189625d2f2c1fa251870b9a";
         let ps_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -7163,7 +7240,7 @@ mod tests {
         // Even if native_probe completes with UntrustedRoot on the exact tick cancel flips true,
         // the post-wait cancel re-check must abort before invoking PowerShell anchor fallback.
         let fake_exe_race = dir.join("imcodes-remote-desktop-race.exe");
-        fs::write(&fake_exe_race, &pe).unwrap();
+        write_test_pe_with_pkcs_stub(&fake_exe_race);
         let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag_in_probe = std::sync::Arc::clone(&flag);
         let ps_called_race = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -7241,6 +7318,273 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(!dir.exists());
+    }
+
+    fn write_test_pe_with_pkcs_stub(path: &Path) {
+        let mut pe = vec![0u8; 512];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x80 + 20..0x80 + 22].copy_from_slice(&240u16.to_le_bytes());
+        pe[0x80 + 24..0x80 + 26].copy_from_slice(&0x020bu16.to_le_bytes());
+        let cert_dd = 0x80 + 24 + 112 + 32;
+        pe[cert_dd..cert_dd + 4].copy_from_slice(&0x180u32.to_le_bytes());
+        pe[cert_dd + 4..cert_dd + 8].copy_from_slice(&16u32.to_le_bytes());
+        pe[0x180 + 6..0x180 + 8].copy_from_slice(&0x0002u16.to_le_bytes());
+        fs::write(path, &pe).unwrap();
+    }
+
+    #[test]
+    fn bounded_native_verify_caps_saturated_limiter_wait_rejects_expired_results_and_inherits_ps_budget()
+    {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("rd_bounded_limiter_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let fake_exe = dir.join("imcodes-remote-desktop.exe");
+        write_test_pe_with_pkcs_stub(&fake_exe);
+        let pin = "5aedf20057238b95a27f714a1c8d7b038f42a0233189625d2f2c1fa251870b9a";
+
+        // 1. Saturated limiter + cancel.deadline == None (`never()`): waits for permit at most `cap`,
+        // times out before late permit release (220ms), and never launches probe or PS fallback.
+        let limiter = NativeVerifyLimiter::with_limit(2);
+        let p1 = limiter
+            .acquire(&WorkerInstallCancelContext::never().with_capped_deadline(Duration::from_secs(1)), "t")
+            .unwrap();
+        let p2 = limiter
+            .acquire(&WorkerInstallCancelContext::never().with_capped_deadline(Duration::from_secs(1)), "t")
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(350));
+            drop(p1);
+            drop(p2);
+        });
+
+        let win_probe_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let win_ps_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let win_verifier = BoundedWindowsAuthenticodeVerifier {
+            cancel: WorkerInstallCancelContext::never(),
+        };
+        let win_probe_c = std::sync::Arc::clone(&win_probe_calls);
+        let win_ps_c = std::sync::Arc::clone(&win_ps_calls);
+        let start = std::time::Instant::now();
+        let win_err = win_verifier
+            .verify_bounded_with_cap_and_limiter(
+                &fake_exe,
+                pin,
+                Some(pin),
+                Duration::from_millis(40),
+                &limiter,
+                None,
+                move |_, _| {
+                    win_probe_c.fetch_add(1, Ordering::AcqRel);
+                    crate::upgrade::NativeWvtOutcome::Verified
+                },
+                move |_| {
+                    win_ps_c.fetch_add(1, Ordering::AcqRel);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        let win_elapsed = start.elapsed();
+        assert_eq!(win_err, "authenticode_timeout");
+        assert!(
+            win_elapsed < Duration::from_millis(280),
+            "saturated wait must time out near 40ms cap (before 350ms release), took {win_elapsed:?}"
+        );
+        assert_eq!(win_probe_calls.load(Ordering::Acquire), 0);
+        assert_eq!(win_ps_calls.load(Ordering::Acquire), 0);
+        releaser.join().unwrap();
+
+        // macOS saturated limiter case under `never()`:
+        let mac_limiter = NativeVerifyLimiter::with_limit(2);
+        let mp1 = mac_limiter
+            .acquire(&WorkerInstallCancelContext::never().with_capped_deadline(Duration::from_secs(1)), "t")
+            .unwrap();
+        let mp2 = mac_limiter
+            .acquire(&WorkerInstallCancelContext::never().with_capped_deadline(Duration::from_secs(1)), "t")
+            .unwrap();
+        let mac_releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(350));
+            drop(mp1);
+            drop(mp2);
+        });
+        let mac_probe_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let mac_probe_c = std::sync::Arc::clone(&mac_probe_calls);
+        let mac_verifier = BoundedMacosCodeSignVerifier {
+            cancel: WorkerInstallCancelContext::never(),
+        };
+        let mac_start = std::time::Instant::now();
+        let mac_err = mac_verifier
+            .verify_component_bounded_with_cap_and_limiter(
+                &dir,
+                "TEAMID1234",
+                "identifier \"test\"",
+                Duration::from_millis(40),
+                &mac_limiter,
+                None,
+                move |_, _, _| {
+                    mac_probe_c.fetch_add(1, Ordering::AcqRel);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        let mac_elapsed = mac_start.elapsed();
+        assert_eq!(mac_err, "codesign_verify_timeout");
+        assert!(
+            mac_elapsed < Duration::from_millis(280),
+            "macOS saturated wait must time out near 40ms cap (before 350ms release), took {mac_elapsed:?}"
+        );
+        assert_eq!(mac_probe_calls.load(Ordering::Acquire), 0);
+        mac_releaser.join().unwrap();
+
+        // 2. Early-release success control for both Windows and macOS limiters:
+        let ep1 = limiter
+            .acquire(&WorkerInstallCancelContext::never().with_capped_deadline(Duration::from_secs(1)), "t")
+            .unwrap();
+        let ep2 = limiter
+            .acquire(&WorkerInstallCancelContext::never().with_capped_deadline(Duration::from_secs(1)), "t")
+            .unwrap();
+        let early_rel = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            drop(ep1);
+            drop(ep2);
+        });
+        let early_win_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let early_win_c = std::sync::Arc::clone(&early_win_calls);
+        win_verifier
+            .verify_bounded_with_cap_and_limiter(
+                &fake_exe,
+                pin,
+                Some(pin),
+                Duration::from_millis(600),
+                &limiter,
+                None,
+                move |_, _| {
+                    early_win_c.fetch_add(1, Ordering::AcqRel);
+                    crate::upgrade::NativeWvtOutcome::Verified
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(early_win_calls.load(Ordering::Acquire), 1);
+        early_rel.join().unwrap();
+
+        let mep1 = mac_limiter
+            .acquire(&WorkerInstallCancelContext::never().with_capped_deadline(Duration::from_secs(1)), "t")
+            .unwrap();
+        let mac_early_rel = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            drop(mep1);
+        });
+        let early_mac_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let early_mac_c = std::sync::Arc::clone(&early_mac_calls);
+        mac_verifier
+            .verify_component_bounded_with_cap_and_limiter(
+                &dir,
+                "TEAMID1234",
+                "identifier \"test\"",
+                Duration::from_millis(600),
+                &mac_limiter,
+                None,
+                move |_, _, _| {
+                    early_mac_c.fetch_add(1, Ordering::AcqRel);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(early_mac_calls.load(Ordering::Acquire), 1);
+        mac_early_rel.join().unwrap();
+
+        // 3. Expired result is never accepted even if probe finishes after `cap`:
+        let expired_ctx = WorkerInstallCancelContext::never().with_capped_deadline(Duration::from_millis(25));
+        let expired_err = run_bounded_native_verify_with_limiter_and_ctx(
+            &limiter,
+            &expired_ctx,
+            "codesign_verify_timeout",
+            None,
+            || {
+                std::thread::sleep(Duration::from_millis(80));
+                Ok(42usize)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(expired_err, "codesign_verify_timeout");
+
+        // 4. Windows PS anchor fallback inherits remaining local capped budget AND parent cancel flags:
+        let parent_flag = std::sync::Arc::new(AtomicBool::new(false));
+        let parent_ctx = WorkerInstallCancelContext::new(std::sync::Arc::clone(&parent_flag), None);
+        let (child_ctx, _scope_guard) = parent_ctx.child_scope();
+        let child_verifier = BoundedWindowsAuthenticodeVerifier {
+            cancel: child_ctx.clone(),
+        };
+        let ps_saw_bounded = std::sync::Arc::new(AtomicBool::new(false));
+        let ps_saw_c = std::sync::Arc::clone(&ps_saw_bounded);
+        let entry = std::time::Instant::now();
+        child_verifier
+            .verify_bounded_with_cap_and_limiter(
+                &fake_exe,
+                pin,
+                Some(pin),
+                Duration::from_millis(400),
+                &limiter,
+                None,
+                move |_, _| {
+                    std::thread::sleep(Duration::from_millis(45));
+                    crate::upgrade::NativeWvtOutcome::UntrustedRoot
+                },
+                move |ps_cancel| {
+                    let has_tight_deadline = ps_cancel
+                        .deadline
+                        .map(|d| d <= entry + Duration::from_millis(420))
+                        .unwrap_or(false);
+                    let rem = ps_cancel
+                        .remaining_timeout(Duration::from_secs(30))
+                        .unwrap_or(Duration::ZERO);
+                    let not_cancelled_yet = !ps_cancel.is_cancelled();
+                    ps_saw_c.store(
+                        has_tight_deadline
+                            && rem > Duration::ZERO
+                            && rem <= Duration::from_millis(365)
+                            && not_cancelled_yet,
+                        Ordering::Release,
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(
+            ps_saw_bounded.load(Ordering::Acquire),
+            "PowerShell anchor fallback must inherit shrunk local capped deadline from verify start"
+        );
+
+        // Parent cancel flag must propagate into ps_cancel passed to PowerShell anchor fallback:
+        let pflag2 = std::sync::Arc::new(AtomicBool::new(false));
+        let (child2, _sg2) = WorkerInstallCancelContext::new(std::sync::Arc::clone(&pflag2), None)
+            .child_scope();
+        let v2 = BoundedWindowsAuthenticodeVerifier { cancel: child2 };
+        let parent_propagated = std::sync::Arc::new(AtomicBool::new(false));
+        let pp_c = std::sync::Arc::clone(&parent_propagated);
+        let err_parent = v2
+            .verify_bounded_with_cap_and_limiter(
+                &fake_exe,
+                pin,
+                Some(pin),
+                Duration::from_millis(300),
+                &limiter,
+                None,
+                |_, _| crate::upgrade::NativeWvtOutcome::UntrustedRoot,
+                move |ps_cancel| {
+                    pflag2.store(true, Ordering::Release);
+                    pp_c.store(ps_cancel.is_cancelled(), Ordering::Release);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err_parent, "authenticode_timeout");
+        assert!(parent_propagated.load(Ordering::Acquire));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(target_os = "macos")]
