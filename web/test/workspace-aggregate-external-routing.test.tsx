@@ -882,4 +882,317 @@ describe('Workspace Aggregate external routing P0 regressions', () => {
       expect(screen.getByTestId('session-pane-deck_alpha_other').getAttribute('data-active')).toBe('true');
     });
   }, 15_000);
+
+  it('Round 3 P0 #1: same-server shared switch A -> delayed B preserves quote, Task Mode taskQuote, and native proOpenVoice across pinned and unlisted grants', async () => {
+    installNativeIosBridge();
+    const now = Date.now();
+    sharedEntriesState.push(
+      {
+        id: 'share-grant-a',
+        serverId: 'srv-shared',
+        serverName: 'Partner Box',
+        ownerUserId: 'owner-2',
+        ownerUsername: 'alice',
+        target: { kind: 'main', sessionName: 'deck_shared_a' },
+        targetLabel: 'Shared A',
+        role: 'participant',
+        status: 'active',
+        createdAt: now,
+      },
+      {
+        id: 'share-grant-b',
+        serverId: 'srv-shared',
+        serverName: 'Partner Box',
+        ownerUserId: 'owner-2',
+        ownerUsername: 'alice',
+        target: { kind: 'main', sessionName: 'deck_shared_b' },
+        targetLabel: 'Shared B',
+        role: 'participant',
+        status: 'active',
+        createdAt: now,
+      },
+      {
+        id: 'share-grant-c-unlisted',
+        serverId: 'srv-shared',
+        serverName: 'Partner Box',
+        ownerUserId: 'owner-2',
+        ownerUsername: 'alice',
+        target: { kind: 'main', sessionName: 'deck_shared_c' },
+        targetLabel: 'Shared C Unlisted',
+        role: 'participant',
+        status: 'active',
+        createdAt: now,
+      },
+    );
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-shared', sessionName: 'deck_shared_a', serverName: 'Partner Box', label: 'Shared A', project: 'shared-a', agentType: 'claude-code', addedAt: 1 },
+          { serverId: 'srv-shared', sessionName: 'deck_shared_b', serverName: 'Partner Box', label: 'Shared B', project: 'shared-b', agentType: 'claude-code', addedAt: 2 },
+        ],
+      },
+      t: now,
+    }));
+
+    const buildGrantResponse = (id: string, sessionName: string, label: string) => makeJsonResponse({
+      server: { id: 'srv-shared', name: 'Partner Box', status: 'active', lastHeartbeatAt: now },
+      target: { serverId: 'srv-shared', kind: 'main', sessionName },
+      coverage: { effectiveRole: 'participant', historyCutoffAt: 0, nextCoverageRecheckAt: null, coveringShareIds: [id], primaryShareId: id, authorizedAt: now },
+      sessions: [{ sessionName, title: label, state: 'idle', agentType: 'claude-code' }],
+      subSessions: [],
+    });
+
+    sharedOpenOverrides.set('deck_shared_a', async () => buildGrantResponse('share-grant-a', 'deck_shared_a', 'Shared A'));
+    sharedOpenOverrides.set('deck_shared_b', async () => {
+      await new Promise((r) => setTimeout(r, 180));
+      return buildGrantResponse('share-grant-b', 'deck_shared_b', 'Shared B');
+    });
+    sharedOpenOverrides.set('deck_shared_c', async () => {
+      await new Promise((r) => setTimeout(r, 180));
+      return buildGrantResponse('share-grant-c-unlisted', 'deck_shared_c', 'Shared C Unlisted');
+    });
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    });
+
+    // 1. Open pinned Grant A on srv-shared
+    act(() => {
+      window.dispatchEvent(new CustomEvent('deck:navigate', {
+        detail: { serverId: 'srv-shared', session: 'deck_shared_a', quote: 'quote-a', preferWorkspaceAggregate: true },
+      }));
+    });
+    await waitFor(() => {
+      expect(screen.getAllByTestId('sidebar-workspace-entry').some((el) => el.className.includes('active'))).toBe(true);
+      expect(screen.getByTestId('session-pane-deck_shared_a').getAttribute('data-active')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_shared_a').getAttribute('data-pending-prefill')).toContain('> quote-a');
+    });
+
+    // 2. Switch on SAME srv-shared to pinned Grant B (180ms delayed /api/shares/open) -> must wait for Grant B and preserve quote-b!
+    act(() => {
+      window.dispatchEvent(new CustomEvent('deck:navigate', {
+        detail: { serverId: 'srv-shared', session: 'deck_shared_b', quote: 'audit-deck_shared_b', preferWorkspaceAggregate: true },
+      }));
+    });
+    await waitFor(() => {
+      expect(screen.getAllByTestId('sidebar-workspace-entry').some((el) => el.className.includes('active'))).toBe(true);
+      expect(screen.getByTestId('session-pane-deck_shared_b').getAttribute('data-active')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_shared_b').getAttribute('data-pending-prefill')).toContain('> audit-deck_shared_b');
+    });
+
+    // 3. Switch via native proOpenVoice (origin branch) back to delayed Grant A (make A delayed too)
+    sharedOpenOverrides.set('deck_shared_a', async () => {
+      await new Promise((r) => setTimeout(r, 180));
+      return buildGrantResponse('share-grant-a', 'deck_shared_a', 'Shared A');
+    });
+    act(() => {
+      proEventListeners.get('proOpenVoice')?.({ serverId: 'srv-shared', sessionName: 'deck_shared_a' });
+    });
+    await waitFor(() => {
+      expect(screen.getAllByTestId('sidebar-workspace-entry').some((el) => el.className.includes('active'))).toBe(true);
+      expect(screen.getByTestId('session-pane-deck_shared_a').getAttribute('data-active')).toBe('true');
+    });
+  }, 15_000);
+
+  it('Round 3 P0 #1b: same-server shared switch from pinned Grant A to delayed unlisted Grant C via Task Mode preserves taskQuote', async () => {
+    const now = Date.now();
+    sharedEntriesState.push(
+      {
+        id: 'share-grant-a',
+        serverId: 'srv-shared',
+        serverName: 'Partner Box',
+        ownerUserId: 'owner-2',
+        ownerUsername: 'alice',
+        target: { kind: 'main', sessionName: 'deck_shared_a' },
+        targetLabel: 'Shared A',
+        role: 'participant',
+        status: 'active',
+        createdAt: now,
+      },
+      {
+        id: 'share-grant-c-unlisted',
+        serverId: 'srv-shared',
+        serverName: 'Partner Box',
+        ownerUserId: 'owner-2',
+        ownerUsername: 'alice',
+        target: { kind: 'main', sessionName: 'deck_shared_c' },
+        targetLabel: 'Shared C Unlisted',
+        role: 'participant',
+        status: 'active',
+        createdAt: now,
+      },
+    );
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-shared', sessionName: 'deck_shared_a', serverName: 'Partner Box', label: 'Shared A', project: 'shared-a', agentType: 'claude-code', addedAt: 1 },
+        ],
+      },
+      t: now,
+    }));
+
+    const buildGrantResponse = (id: string, sessionName: string, label: string) => makeJsonResponse({
+      server: { id: 'srv-shared', name: 'Partner Box', status: 'active', lastHeartbeatAt: now },
+      target: { serverId: 'srv-shared', kind: 'main', sessionName },
+      coverage: { effectiveRole: 'participant', historyCutoffAt: 0, nextCoverageRecheckAt: null, coveringShareIds: [id], primaryShareId: id, authorizedAt: now },
+      sessions: [{ sessionName, title: label, state: 'idle', agentType: 'claude-code' }],
+      subSessions: [],
+    });
+
+    sharedOpenOverrides.set('deck_shared_a', async () => buildGrantResponse('share-grant-a', 'deck_shared_a', 'Shared A'));
+    sharedOpenOverrides.set('deck_shared_c', async () => {
+      await new Promise((r) => setTimeout(r, 180));
+      return buildGrantResponse('share-grant-c-unlisted', 'deck_shared_c', 'Shared C Unlisted');
+    });
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    });
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent('deck:navigate', {
+        detail: { serverId: 'srv-shared', session: 'deck_shared_a', quote: 'quote-a', preferWorkspaceAggregate: true },
+      }));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_shared_a').getAttribute('data-active')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_shared_a').getAttribute('data-pending-prefill')).toContain('> quote-a');
+    });
+
+    fireEvent.click(screen.getAllByRole('button', { name: 'Task Mode' })[0]!);
+    await waitFor(() => {
+      expect(screen.getByTestId('global-task-mode')).toBeTruthy();
+    });
+    act(() => {
+      taskModeHandlers.onJumpToSession?.('srv-shared', 'deck_shared_c', { title: 'Task On Grant C' });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
+      expect(screen.getByTestId('session-pane-deck_shared_c').getAttribute('data-active')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_shared_c').getAttribute('data-task-quote')).toContain('Task On Grant C');
+    });
+  }, 15_000);
+
+  it('Round 3 P0 #2: fast return to already-open shared Grant A aborts/supersedes slow in-flight Grant B so late B cannot steal focus', async () => {
+    const now = Date.now();
+    sharedEntriesState.push(
+      {
+        id: 'share-race-a',
+        serverId: 'srv-shared',
+        serverName: 'Partner Box',
+        ownerUserId: 'owner-2',
+        ownerUsername: 'alice',
+        target: { kind: 'main', sessionName: 'deck_shared_a' },
+        targetLabel: 'Shared A',
+        role: 'participant',
+        status: 'active',
+        createdAt: now,
+      },
+      {
+        id: 'share-race-b',
+        serverId: 'srv-shared',
+        serverName: 'Partner Box',
+        ownerUserId: 'owner-2',
+        ownerUsername: 'alice',
+        target: { kind: 'main', sessionName: 'deck_shared_b' },
+        targetLabel: 'Shared B',
+        role: 'participant',
+        status: 'active',
+        createdAt: now,
+      },
+    );
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-shared', sessionName: 'deck_shared_a', serverName: 'Partner Box', label: 'Shared A', project: 'shared-a', agentType: 'claude-code', addedAt: 1 },
+          { serverId: 'srv-shared', sessionName: 'deck_shared_b', serverName: 'Partner Box', label: 'Shared B', project: 'shared-b', agentType: 'claude-code', addedAt: 2 },
+        ],
+      },
+      t: now,
+    }));
+
+    const buildGrantResponse = (id: string, sessionName: string, label: string) => makeJsonResponse({
+      server: { id: 'srv-shared', name: 'Partner Box', status: 'active', lastHeartbeatAt: now },
+      target: { serverId: 'srv-shared', kind: 'main', sessionName },
+      coverage: { effectiveRole: 'participant', historyCutoffAt: 0, nextCoverageRecheckAt: null, coveringShareIds: [id], primaryShareId: id, authorizedAt: now },
+      sessions: [{ sessionName, title: label, state: 'idle', agentType: 'claude-code' }],
+      subSessions: [],
+    });
+
+    sharedOpenOverrides.set('deck_shared_a', async () => buildGrantResponse('share-race-a', 'deck_shared_a', 'Shared A'));
+    let resolveSlowB!: (res: Response) => void;
+    sharedOpenOverrides.set('deck_shared_b', async () => await new Promise<Response>((resolve) => {
+      resolveSlowB = resolve;
+    }));
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    });
+
+    // 1. Open pinned Grant A on srv-shared
+    act(() => {
+      window.dispatchEvent(new CustomEvent('deck:navigate', {
+        detail: { serverId: 'srv-shared', session: 'deck_shared_a', quote: 'quote-a', preferWorkspaceAggregate: true },
+      }));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_shared_a').getAttribute('data-active')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_shared_a').getAttribute('data-pending-prefill')).toContain('> quote-a');
+    });
+
+    // 2. Navigate to slow Grant B (request starts and hangs on resolveSlowB)
+    act(() => {
+      window.dispatchEvent(new CustomEvent('deck:navigate', {
+        detail: { serverId: 'srv-shared', session: 'deck_shared_b', preferWorkspaceAggregate: true },
+      }));
+    });
+    await waitFor(() => expect(resolveSlowB).toBeTypeOf('function'));
+
+    // 3. Before Grant B returns, user navigates back to Grant A (fast path on alreadyOpenSameSharedEntry)
+    act(() => {
+      window.dispatchEvent(new CustomEvent('deck:navigate', {
+        detail: { serverId: 'srv-shared', session: 'deck_shared_a', quote: 'returned-to-a', preferWorkspaceAggregate: true },
+      }));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_shared_a').getAttribute('data-active')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_shared_a').getAttribute('data-pending-prefill')).toContain('> returned-to-a');
+    });
+
+    // 4. Slow Grant B finally resolves -> MUST be superseded and NEVER steal focus from Grant A!
+    await act(async () => {
+      resolveSlowB(buildGrantResponse('share-race-b', 'deck_shared_b', 'Shared B'));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_shared_a').getAttribute('data-active')).toBe('true');
+      expect(screen.queryByTestId('session-pane-deck_shared_b')?.getAttribute('data-active')).not.toBe('true');
+    });
+
+    // 5. Repeat via Workspace tab-bar click (selectAggregateTab fast path): slow Grant B -> tab click back to Grant A -> late B still cannot steal focus!
+    let resolveSlowB2!: (res: Response) => void;
+    sharedOpenOverrides.set('deck_shared_b', async () => await new Promise<Response>((resolve) => {
+      resolveSlowB2 = resolve;
+    }));
+    fireEvent.click(screen.getByTestId('workspace-tab-server-srv-shared::deck_shared_b').closest('button')!);
+    await waitFor(() => expect(resolveSlowB2).toBeTypeOf('function'));
+    fireEvent.click(screen.getByTestId('workspace-tab-server-srv-shared::deck_shared_a').closest('button')!);
+    await act(async () => {
+      resolveSlowB2(buildGrantResponse('share-race-b', 'deck_shared_b', 'Shared B'));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_shared_a').getAttribute('data-active')).toBe('true');
+      expect(screen.queryByTestId('session-pane-deck_shared_b')?.getAttribute('data-active')).not.toBe('true');
+    });
+  }, 15_000);
 });
