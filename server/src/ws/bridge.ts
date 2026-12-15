@@ -510,7 +510,7 @@ import {
 import { resolveStandardServerTunnelAccess } from '../routes/share-http-auth.js';
 import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import { getSessionRuntimeType } from '../../../shared/agent-types.js';
-import { updateServerHeartbeat, updateServerStatus, upsertDiscussion, insertDiscussionRound, upsertSubSessionWithResult, createSubSessionsBatch, getSubSessionById, deleteSubSession, isExecutionCloneRow, updateSubSession, updateSessionsQuotaBatch, updateSubSessionsQuotaBatch, updateSessionStatesBatch, upsertOrchestrationRun, updateProviderStatus, clearProviderStatus, updateProviderRemoteSessions, upsertSessionTextTailCacheEvent, scheduleSessionTextTailCacheEvent, flushSessionTextTailCacheForServer, getUserPref, setUserPref, deleteUserPref, getDbSessionsByServer, getUserById, insertDiscussionComment, type CommittedSubSessionTransport, type SessionQuotaPersistItem } from '../db/queries.js';
+import { updateServerHeartbeat, updateServerStatus, upsertDiscussion, insertDiscussionRound, upsertSubSessionWithResult, createSubSessionsBatch, getSubSessionById, deleteSubSession, isExecutionCloneRow, updateSubSession, updateSessionsQuotaBatch, updateSubSessionsQuotaBatch, updateSessionStatesBatch, getDbSessionStatesByNames, upsertOrchestrationRun, updateProviderStatus, clearProviderStatus, updateProviderRemoteSessions, upsertSessionTextTailCacheEvent, scheduleSessionTextTailCacheEvent, flushSessionTextTailCacheForServer, getUserPref, setUserPref, deleteUserPref, getDbSessionsByServer, getUserById, insertDiscussionComment, type CommittedSubSessionTransport, type SessionQuotaPersistItem } from '../db/queries.js';
 import {
   SUBSESSION_CREATED_BATCH_MSG,
   SUBSESSION_SYNC_BATCH_MAX_ITEMS,
@@ -4468,8 +4468,14 @@ export class WsBridge {
   private daemonOfflineAnnounced = false;
   /** Periodic GC for inflightCommands + seenCommandAcks. */
   private ackHousekeepingTimer: ReturnType<typeof setInterval> | null = null;
-  /** Last session states persisted/reconciled to DB to deduplicate unchanged state writes. */
+  /** Last session states confirmed persisted/reconciled to DB to deduplicate unchanged state writes. */
   private persistedMainSessionStates = new Map<string, string>();
+  /** DB row existence confirmed for this connection generation so non-existent rows are never marked synced. */
+  private confirmedDbSessionRows = new Set<string>();
+  /** Last known authoritative state per main session (survives absent activeMainSessions entries). */
+  private lastKnownMainSessionStates = new Map<string, string>();
+  /** States currently in flight during an active flushPendingMainSessionStates call. */
+  private inFlightMainSessionStates = new Map<string, string>();
   /** Coalesced pending DB state updates + serialized flush chain per server. */
   private pendingMainSessionStateUpdates = new Map<string, {
     name: string;
@@ -4477,6 +4483,7 @@ export class WsBridge {
     ts: number;
     notifyBrain: boolean;
     hadPriorInMemory: boolean;
+    reconcileRetried?: boolean;
   }>();
   private mainSessionStateFlushPromise: Promise<void> = Promise.resolve();
 
@@ -4595,6 +4602,52 @@ export class WsBridge {
     if (this.incognitoSessions.has(sessionName)) return undefined;
     if (!this.hasActiveMainSessionSnapshot) return undefined;
     return this.activeMainSessions.get(sessionName)?.state;
+  }
+
+  getAuthoritativeMainSessionStateForPersistence(sessionName: string): string | undefined {
+    if (!this.authenticated || !this.daemonWs || this.daemonWs.readyState !== WebSocket.OPEN) return undefined;
+    if (!this.isEligibleMainSessionForStateSync(sessionName)) return undefined;
+    return this.activeMainSessions.get(sessionName)?.state ?? this.lastKnownMainSessionStates.get(sessionName);
+  }
+
+  invalidatePersistedMainSessionState(sessionName: string): void {
+    this.persistedMainSessionStates.delete(sessionName);
+    this.confirmedDbSessionRows.delete(sessionName);
+  }
+
+  reconcilePersistedMainSessionStateFromRest(
+    db: Database | null,
+    sessionName: string,
+    persistedState: string,
+    requestedState: string,
+    role?: string,
+  ): void {
+    if (!this.isEligibleMainSessionForStateSync(sessionName)) return;
+    this.confirmedDbSessionRows.add(sessionName);
+    this.persistedMainSessionStates.set(sessionName, persistedState);
+    const currentLive = this.activeMainSessions.get(sessionName)?.state ?? this.lastKnownMainSessionStates.get(sessionName);
+    const notifyBrain = !isWorkerSessionName(sessionName) && (!role || role === 'brain');
+    if (currentLive && currentLive !== persistedState) {
+      this.enqueueMainSessionStateUpdates([{
+        name: sessionName,
+        state: currentLive,
+        ts: Date.now(),
+        notifyBrain,
+        hadPriorInMemory: true,
+      }]);
+      return;
+    }
+    const targetDb = this.db ?? db;
+    if (notifyBrain && targetDb && persistedState !== requestedState) {
+      void globalTaskHub.notifyBrainState(targetDb, {
+        serverId: this.serverId,
+        sessionName,
+        state: persistedState,
+        ts: Date.now(),
+      }).catch((err) => {
+        logger.warn({ err, serverId: this.serverId, sessionName }, 'Failed to notify brain_state after REST reconciliation');
+      });
+    }
   }
 
   /** Update cached server display name when renamed via HTTP API. */
@@ -11851,11 +11904,15 @@ export class WsBridge {
       this.sessionAgentTypes.delete(sessionName);
       this.sessionAgentTypeInvalidated.add(sessionName);
       this.persistedMainSessionStates.delete(sessionName);
+      this.confirmedDbSessionRows.delete(sessionName);
       return;
     }
     this.sessionAgentTypes.clear();
     this.sessionAgentTypeInvalidated.clear();
     this.persistedMainSessionStates.clear();
+    this.confirmedDbSessionRows.clear();
+    this.lastKnownMainSessionStates.clear();
+    this.inFlightMainSessionStates.clear();
   }
 
   private setCachedSessionAgentType(sessionName: string, agentType: string | null): void {
@@ -12208,12 +12265,12 @@ export class WsBridge {
       ts: number;
       notifyBrain: boolean;
       hadPriorInMemory: boolean;
+      reconcileRetried?: boolean;
     }>,
   ): void {
     const db = this.db;
     if (!db || items.length === 0) return;
     for (const item of items) {
-      this.persistedMainSessionStates.set(item.name, item.state);
       const prevPending = this.pendingMainSessionStateUpdates.get(item.name);
       this.pendingMainSessionStateUpdates.set(item.name, {
         ...item,
@@ -12231,34 +12288,81 @@ export class WsBridge {
     if (this.pendingMainSessionStateUpdates.size === 0) return;
     const batch = [...this.pendingMainSessionStateUpdates.values()];
     this.pendingMainSessionStateUpdates.clear();
-    let changedNames: string[] | null;
-    try {
-      changedNames = await updateSessionStatesBatch(
-        db,
-        this.serverId,
-        batch.map((item) => ({ name: item.name, state: item.state })),
-      );
-    } catch (err) {
-      for (const item of batch) {
-        if (this.persistedMainSessionStates.get(item.name) === item.state) {
-          this.persistedMainSessionStates.delete(item.name);
-        }
-      }
-      throw err;
-    }
-    const changedSet = changedNames ? new Set(changedNames) : null;
+    this.inFlightMainSessionStates.clear();
     for (const item of batch) {
-      if (!item.notifyBrain) continue;
-      const shouldNotify = changedSet
-        ? (changedSet.has(item.name) || item.hadPriorInMemory)
-        : item.hadPriorInMemory;
-      if (!shouldNotify) continue;
-      await globalTaskHub.notifyBrainState(db, {
-        serverId: this.serverId,
-        sessionName: item.name,
-        state: item.state,
-        ts: item.ts,
-      });
+      this.inFlightMainSessionStates.set(item.name, item.state);
+    }
+    try {
+      let changedNames: string[] | null;
+      try {
+        changedNames = await updateSessionStatesBatch(
+          db,
+          this.serverId,
+          batch.map((item) => ({ name: item.name, state: item.state })),
+        );
+      } catch (err) {
+        for (const item of batch) {
+          this.persistedMainSessionStates.delete(item.name);
+          this.confirmedDbSessionRows.delete(item.name);
+        }
+        throw err;
+      }
+      const changedSet = changedNames ? new Set(changedNames) : null;
+      const unconfirmedNames = batch
+        .filter((item) => !changedSet?.has(item.name) && !this.confirmedDbSessionRows.has(item.name))
+        .map((item) => item.name);
+      const dbStatesMap = unconfirmedNames.length > 0
+        ? await getDbSessionStatesByNames(db, this.serverId, unconfirmedNames)
+        : null;
+
+      for (const item of batch) {
+        const hasNewerPending = this.pendingMainSessionStateUpdates.has(item.name);
+        if (changedSet?.has(item.name)) {
+          this.confirmedDbSessionRows.add(item.name);
+          if (!hasNewerPending) {
+            this.persistedMainSessionStates.set(item.name, item.state);
+          }
+        } else if (this.confirmedDbSessionRows.has(item.name)) {
+          if (!hasNewerPending) {
+            this.persistedMainSessionStates.set(item.name, item.state);
+          }
+        } else if (dbStatesMap) {
+          const existingDbState = dbStatesMap.get(item.name);
+          if (existingDbState !== undefined) {
+            this.confirmedDbSessionRows.add(item.name);
+            if (!hasNewerPending) {
+              if (existingDbState === item.state) {
+                this.persistedMainSessionStates.set(item.name, item.state);
+              } else if (!item.reconcileRetried) {
+                // Row appeared between UPDATE and SELECT with a different state; clear cache and re-sync once.
+                this.persistedMainSessionStates.delete(item.name);
+                this.enqueueMainSessionStateUpdates([{ ...item, ts: Date.now(), reconcileRetried: true }]);
+              }
+            }
+          } else {
+            // Row does not exist in PG yet; never mark as persisted so future ticks or REST upsert reconcile it.
+            this.persistedMainSessionStates.delete(item.name);
+            this.confirmedDbSessionRows.delete(item.name);
+          }
+        } else if (changedNames === null && !hasNewerPending) {
+          // Fallback minimal DB drivers without query() cannot return row state; avoid stuck cache misses only after write.
+          this.persistedMainSessionStates.set(item.name, item.state);
+        }
+
+        if (!item.notifyBrain) continue;
+        const shouldNotify = changedSet
+          ? (changedSet.has(item.name) || item.hadPriorInMemory)
+          : item.hadPriorInMemory;
+        if (!shouldNotify) continue;
+        await globalTaskHub.notifyBrainState(db, {
+          serverId: this.serverId,
+          sessionName: item.name,
+          state: item.state,
+          ts: item.ts,
+        });
+      }
+    } finally {
+      this.inFlightMainSessionStates.clear();
     }
   }
 
@@ -12304,14 +12408,18 @@ export class WsBridge {
       );
     }
     if (this.isEligibleMainSessionForStateSync(sessionName, main?.project, main?.projectDir)) {
-      const prevPersisted = this.persistedMainSessionStates.get(sessionName);
-      if (prevMainState !== state || prevPersisted !== state) {
+      const prevKnownState = prevMainState ?? this.lastKnownMainSessionStates.get(sessionName);
+      const prevPersisted = this.pendingMainSessionStateUpdates.get(sessionName)?.state
+        ?? this.inFlightMainSessionStates.get(sessionName)
+        ?? this.persistedMainSessionStates.get(sessionName);
+      this.lastKnownMainSessionStates.set(sessionName, state);
+      if (prevKnownState !== state || prevPersisted !== state) {
         this.enqueueMainSessionStateUpdates([{
           name: sessionName,
           state,
           ts: Date.now(),
           notifyBrain: !isWorkerSessionName(sessionName),
-          hadPriorInMemory: prevMainState !== undefined && prevMainState !== state,
+          hadPriorInMemory: prevKnownState !== undefined && prevKnownState !== state,
         }]);
       }
     }
@@ -13211,6 +13319,9 @@ export class WsBridge {
           this.persistedMainSessionQuota.delete(msg.session);
           this.latestMainSessionQuota.delete(msg.session);
           this.activeMainSessions.delete(msg.session);
+          this.persistedMainSessionStates.delete(msg.session);
+          this.confirmedDbSessionRows.delete(msg.session);
+          this.lastKnownMainSessionStates.delete(msg.session);
           this.suppressedInternalPermissionSessions.delete(msg.session);
           this.clearLiveActivitySessionTracking(msg.session, true);
         }
@@ -14438,6 +14549,8 @@ export class WsBridge {
     this.hasActiveMainSessionSnapshot = true;
     if (!Array.isArray(rawSessions)) {
       this.persistedMainSessionStates.clear();
+      this.confirmedDbSessionRows.clear();
+      this.lastKnownMainSessionStates.clear();
       this.invalidateSessionOwnershipCache();
       this.syncCoveredProjectDirsAcrossShareSockets();
       this.liveActivityStartedAtBySession.clear();
@@ -14492,8 +14605,11 @@ export class WsBridge {
         this.clearLiveActivitySessionTracking(name);
       }
       if (this.isEligibleMainSessionForStateSync(name, project, projectDir)) {
-        const prevMemState = prevStates.get(name);
-        const prevPersistedState = this.persistedMainSessionStates.get(name);
+        const prevMemState = prevStates.get(name) ?? this.lastKnownMainSessionStates.get(name);
+        const prevPersistedState = this.pendingMainSessionStateUpdates.get(name)?.state
+          ?? this.inFlightMainSessionStates.get(name)
+          ?? this.persistedMainSessionStates.get(name);
+        this.lastKnownMainSessionStates.set(name, state);
         if (prevMemState !== state || prevPersistedState !== state) {
           stateSyncUpdates.push({
             name,
@@ -14508,6 +14624,12 @@ export class WsBridge {
     for (const cachedName of [...this.persistedMainSessionStates.keys()]) {
       if (!this.activeMainSessions.has(cachedName)) {
         this.persistedMainSessionStates.delete(cachedName);
+        this.confirmedDbSessionRows.delete(cachedName);
+      }
+    }
+    for (const knownName of [...this.lastKnownMainSessionStates.keys()]) {
+      if (!this.activeMainSessions.has(knownName)) {
+        this.lastKnownMainSessionStates.delete(knownName);
       }
     }
     if (stateSyncUpdates.length > 0) {

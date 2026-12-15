@@ -764,7 +764,8 @@ export class GlobalTaskModeStore {
   private nextCloudDocEditorGeneration = 0;
   private seenBrainEventIds = new Set<string>();
   private seenNotificationEventIds = new Set<string>();
-  private brainStateUpdatedAt = new Map<string, number>();
+  private brainStateEventSeq = 0;
+  private brainStateEvents = new Map<string, { state: string; ts: number; seq: number }>();
   private activeConsumerCount = 0;
   private brainTextOrder: string[] = [];
   private authScopeKey: string | null = null;
@@ -1269,6 +1270,7 @@ export class GlobalTaskModeStore {
     const capturedAuthScope = this.authScopeKey;
     const capturedWsSnapGen = this.wsSnapshotGeneration;
     const capturedResetEpoch = this.sessionResetEpoch;
+    const capturedBrainStateSeq = this.brainStateEventSeq;
     if (this.httpSnapshotAbort) {
       this.httpSnapshotAbort.abort();
     }
@@ -1302,7 +1304,7 @@ export class GlobalTaskModeStore {
           return snapshot;
         }
       }
-      this.applySnapshot(snapshot);
+      this.applySnapshot(snapshot, { httpStartBrainSeq: capturedBrainStateSeq });
       return snapshot;
     } finally {
       if (this.httpSnapshotAbort === controller) {
@@ -1620,7 +1622,8 @@ export class GlobalTaskModeStore {
     this.pinnedBrainsPayload = null;
     this.seenBrainEventIds.clear();
     this.seenNotificationEventIds.clear();
-    this.brainStateUpdatedAt.clear();
+    this.brainStateEventSeq = 0;
+    this.brainStateEvents.clear();
     this.cloudDocSubscriptions.clear();
     this.pendingCloudDocMeta.clear();
     this.activeCloudDocServerEntry.clear();
@@ -1894,6 +1897,17 @@ export class GlobalTaskModeStore {
           ...pickGlobalTaskGroupMetadata(srv),
         };
       });
+    const allowedStateKeys = new Set(
+      nextBrains
+        .filter((b) => {
+          const srv = allowedServerById.get(b.serverId);
+          return b.accessScope !== 'org_oversight' && !(srv?.accessScope === 'org_oversight' && !srv.sessionRoles?.[b.sessionName]);
+        })
+        .map((b) => brainKey(b.serverId, b.sessionName)),
+    );
+    for (const k of [...this.brainStateEvents.keys()]) {
+      if (!allowedStateKeys.has(k)) this.brainStateEvents.delete(k);
+    }
 
     const nextTasks = this.state.tasks
       .filter((t) => isAllowedExistingSession(t.serverId, t.brainSession))
@@ -2066,9 +2080,10 @@ export class GlobalTaskModeStore {
       if (!this.isSessionAuthorizedForFrame(serverId, sessionName)) return;
       const srv = this.state.servers.find((s) => s.id === serverId);
       if (srv?.accessScope === 'org_oversight' && !srv.sessionRoles?.[sessionName]) return;
-      const prevTs = this.brainStateUpdatedAt.get(key);
-      if (prevTs !== undefined && ts < prevTs) return;
-      this.brainStateUpdatedAt.set(key, ts);
+      const prev = this.brainStateEvents.get(key);
+      if (prev !== undefined && ts < prev.ts) return;
+      this.brainStateEventSeq += 1;
+      this.brainStateEvents.set(key, { state: nextState, ts, seq: this.brainStateEventSeq });
 
       let changed = false;
       const nextBrains = this.state.brains.map((b) => {
@@ -2198,14 +2213,50 @@ export class GlobalTaskModeStore {
     }
   }
 
-  private applySnapshot(snapshot: GlobalTaskSnapshotResponse): void {
+  private applySnapshot(
+    snapshot: GlobalTaskSnapshotResponse,
+    options?: { httpStartBrainSeq?: number },
+  ): void {
     const now = Date.now();
-    this.brainStateUpdatedAt.clear();
+    const snapshotTs = typeof snapshot.ts === 'number' && Number.isFinite(snapshot.ts) ? snapshot.ts : 0;
     const mutedSet = new Set(this.state.mutedServerIds);
     const mutedProjectSet = new Set(this.state.mutedProjectKeys);
     const servers = snapshot.servers ?? [];
     const allowedServerById = new Map(servers.map((s) => [s.id, s]));
-    const brains = (snapshot.brains ?? []).filter((b) => !mutedSet.has(b.serverId));
+    const nextBrainStateEvents = new Map<string, { state: string; ts: number; seq: number }>();
+    const brains = (snapshot.brains ?? [])
+      .filter((b) => !mutedSet.has(b.serverId))
+      .map((b) => {
+        const k = brainKey(b.serverId, b.sessionName);
+        if (mutedProjectSet.has(k)) return b;
+        const srv = allowedServerById.get(b.serverId);
+        if (!srv) return b;
+        if (b.accessScope === 'org_oversight' || (srv.accessScope === 'org_oversight' && !srv.sessionRoles?.[b.sessionName])) {
+          return b;
+        }
+        if (Array.isArray(srv.allowedBrainSessions) && !srv.allowedBrainSessions.includes(b.sessionName)) {
+          return b;
+        }
+        const rec = this.brainStateEvents.get(k);
+        const arrivedDuringHttp = options?.httpStartBrainSeq !== undefined
+          && rec !== undefined
+          && rec.seq > options.httpStartBrainSeq;
+        const newerThanSnapshot = rec !== undefined && snapshotTs > 0 && rec.ts > snapshotTs;
+        if (rec && (arrivedDuringHttp || newerThanSnapshot)) {
+          nextBrainStateEvents.set(k, rec);
+          return b.state === rec.state ? b : { ...b, state: rec.state };
+        }
+        const effectiveTs = Math.max(rec?.ts ?? 0, snapshotTs);
+        if (effectiveTs > 0 || rec !== undefined) {
+          nextBrainStateEvents.set(k, {
+            state: b.state,
+            ts: effectiveTs,
+            seq: rec?.seq ?? 0,
+          });
+        }
+        return b;
+      });
+    this.brainStateEvents = nextBrainStateEvents;
     const allowedBrainKeys = new Set(brains.map((b) => brainKey(b.serverId, b.sessionName)));
     const serversWithBrains = new Set((snapshot.brains ?? []).map((b) => b.serverId));
     const tasks = sortGlobalTaskCards(

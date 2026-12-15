@@ -1282,6 +1282,27 @@ export async function updateSessionState(
   return changed !== null && changed.length > 0;
 }
 
+export async function getDbSessionStatesByNames(
+  db: Database,
+  serverId: string,
+  names: readonly string[],
+): Promise<Map<string, string> | null> {
+  if (typeof db.query !== 'function') return null;
+  const uniqueNames = [...new Set(names.map((n) => n.trim()).filter(Boolean))];
+  if (uniqueNames.length === 0) return new Map();
+  const rows = await db.query<{ name?: unknown; state?: unknown }>(
+    'SELECT name, state FROM sessions WHERE server_id = $1 AND name = ANY($2)',
+    [serverId, uniqueNames],
+  );
+  const out = new Map<string, string>();
+  for (const row of rows) {
+    if (typeof row?.name === 'string' && typeof row?.state === 'string') {
+      out.set(row.name, row.state);
+    }
+  }
+  return out;
+}
+
 export async function updateSession(
   db: Database,
   serverId: string,

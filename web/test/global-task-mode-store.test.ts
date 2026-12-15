@@ -2130,7 +2130,7 @@ describe('task mode open-state persistence', () => {
       serverId: 'srv-owned',
       sessionName: 'deck_owned_brain',
       state: 'idle',
-      ts: 200,
+      ts: 1200,
     });
     expect(store.getState().brains).not.toBe(prevBrainsRef);
     expect(store.getState().brains.find((b) => b.sessionName === 'deck_owned_brain')?.state).toBe('idle');
@@ -2141,7 +2141,7 @@ describe('task mode open-state persistence', () => {
       serverId: 'srv-owned',
       sessionName: 'deck_owned_brain',
       state: 'running',
-      ts: 150,
+      ts: 1150,
     });
     expect(store.getState().brains.find((b) => b.sessionName === 'deck_owned_brain')?.state).toBe('idle');
 
@@ -2151,7 +2151,7 @@ describe('task mode open-state persistence', () => {
       serverId: 'srv-owned',
       sessionName: 'deck_owned_brain',
       state: 'running',
-      ts: 250,
+      ts: 1250,
     });
     expect(store.getState().brains.find((b) => b.sessionName === 'deck_owned_brain')?.state).toBe('running');
 
@@ -2161,14 +2161,14 @@ describe('task mode open-state persistence', () => {
       serverId: 'srv-part',
       sessionName: 'deck_allowed_brain',
       state: 'idle',
-      ts: 200,
+      ts: 1200,
     });
     ws.simulateMessage({
       type: GLOBAL_TASK_MODE_MSG.BRAIN_STATE,
       serverId: 'srv-org',
       sessionName: 'deck_org_brain',
       state: 'idle',
-      ts: 200,
+      ts: 1200,
     });
     expect(store.getState().brains.find((b) => b.sessionName === 'deck_allowed_brain')?.state).toBe('idle');
     expect(store.getState().brains.find((b) => b.sessionName === 'deck_org_brain')?.state).toBe('running');
@@ -2180,9 +2180,103 @@ describe('task mode open-state persistence', () => {
       serverId: 'srv-owned',
       sessionName: 'deck_owned_brain',
       state: 'idle',
-      ts: 300,
+      ts: 1300,
     });
     expect(store.getState().brains.find((b) => b.sessionName === 'deck_owned_brain')?.state).toBe('running');
+
+    release();
+    store.stop();
+    clearApiKey();
+    vi.unstubAllGlobals();
+  });
+
+  it('preserves newer WS BRAIN_STATE across delayed HTTP fallback snapshot and keeps monotonic ts against late stale frames while pruning revoked entries', async () => {
+    const staleHttpSnap = {
+      ts: 900,
+      servers: [{ id: 'srv-owned', name: 'Owned', online: true, accessScope: 'owner' as const }],
+      brains: [makeBrain({ serverId: 'srv-owned', sessionName: 'deck_owned_brain', state: 'running', accessScope: 'owner' })],
+      tasks: [],
+      stats: null,
+    };
+    let resolveDelayedHttpSnapshot!: (resp: Response) => void;
+    let snapshotCallCount = 0;
+
+    vi.stubGlobal('WebSocket', MockWebSocket as unknown as typeof WebSocket);
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith(GLOBAL_TASK_TICKET_PATH)) {
+        return new Response(JSON.stringify({ ticket: 'tok-race-1' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.includes(GLOBAL_TASK_SNAPSHOT_PATH)) {
+        snapshotCallCount += 1;
+        if (snapshotCallCount === 1) {
+          return await new Promise<Response>((resolve) => {
+            resolveDelayedHttpSnapshot = resolve;
+          });
+        }
+        return new Response(JSON.stringify({
+          ts: 1500,
+          servers: [],
+          brains: [],
+          tasks: [],
+          stats: null,
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }));
+    configureApi('https://hub.example');
+    configureApiKey('tok-race');
+
+    const store = new GlobalTaskModeStore();
+    const release = store.acquire();
+    await new Promise((r) => setTimeout(r, 20));
+    const ws = MockWebSocket.instances[MockWebSocket.instances.length - 1]!;
+    ws.simulateOpen();
+
+    // Seed initial snapshot, then trigger HTTP snapshot that hangs in-flight while WS delivers newer BRAIN_STATE 'idle'
+    ws.simulateMessage({ type: GLOBAL_TASK_MODE_MSG.SNAPSHOT, ...staleHttpSnap });
+    await vi.waitFor(() => expect(store.getState().brains).toHaveLength(1));
+
+    const httpPromise = (store as unknown as { fetchSnapshotHttp: () => Promise<unknown> }).fetchSnapshotHttp();
+    await vi.waitFor(() => expect(typeof resolveDelayedHttpSnapshot).toBe('function'));
+
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.BRAIN_STATE,
+      serverId: 'srv-owned',
+      sessionName: 'deck_owned_brain',
+      state: 'idle',
+      ts: 1200,
+    });
+    expect(store.getState().brains[0]?.state).toBe('idle');
+
+    // Delayed HTTP snapshot ('running', ts: 900) resolves now — MUST NOT overwrite 'idle' with stale 'running'!
+    resolveDelayedHttpSnapshot(new Response(JSON.stringify(staleHttpSnap), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }));
+    await httpPromise;
+    expect(store.getState().brains[0]?.state).toBe('idle');
+
+    // A stale delayed BRAIN_STATE ('running', ts: 1150 < 1200) arriving AFTER applySnapshot must STILL be rejected!
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.BRAIN_STATE,
+      serverId: 'srv-owned',
+      sessionName: 'deck_owned_brain',
+      state: 'running',
+      ts: 1150,
+    });
+    expect(store.getState().brains[0]?.state).toBe('idle');
+
+    // If a subsequent snapshot revokes access (omits srv-owned/deck_owned_brain), it is cleanly removed/pruned
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+      ts: 1600,
+      servers: [],
+      brains: [],
+      tasks: [],
+      stats: null,
+    });
+    expect(store.getState().brains).toHaveLength(0);
 
     release();
     store.stop();

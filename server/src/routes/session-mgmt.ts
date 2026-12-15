@@ -314,6 +314,11 @@ sessionMgmtRoutes.put('/:id/sessions/:name', async (c) => {
     return c.json({ ok: true, ignored: 'test_session' });
   }
 
+  const bridge = WsBridge.find?.(serverId);
+  const liveBridgeState = bridge?.getAuthoritativeMainSessionStateForPersistence?.(sessionName);
+  const effectiveState = liveBridgeState ?? String(state);
+  bridge?.invalidatePersistedMainSessionState?.(sessionName);
+
   await upsertDbSession(
     c.env.DB,
     randomHex(16),
@@ -323,7 +328,7 @@ sessionMgmtRoutes.put('/:id/sessions/:name', async (c) => {
     String(projectRole),
     String(agentType),
     String(projectDir),
-    String(state),
+    effectiveState,
     typeof label === 'string' && label.trim() ? label.trim() : null,
     typeof agentVersion === 'string' ? agentVersion : null,
     typeof runtimeType === 'string' ? runtimeType : null,
@@ -337,6 +342,13 @@ sessionMgmtRoutes.put('/:id/sessions/:name', async (c) => {
     typeof serviceTier === 'string' ? serviceTier : null,
   );
   WsBridge.get(serverId).invalidateSessionAgentTypeCache?.(sessionName);
+  bridge?.reconcilePersistedMainSessionStateFromRest?.(
+    c.env.DB,
+    sessionName,
+    effectiveState,
+    String(state),
+    String(projectRole),
+  );
   return c.json({ ok: true });
 });
 

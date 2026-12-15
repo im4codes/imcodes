@@ -11747,7 +11747,8 @@ describe('WsBridge', () => {
               await new Promise<void>((resolve) => { releaseSlowFirstUpdate = resolve; });
             }
             const [nextState, _now, _srv, name] = params as [string, number, string, string];
-            if (dbStates.get(name) !== nextState) {
+            const cur = dbStates.get(name);
+            if (cur !== undefined && cur !== nextState) {
               dbStates.set(name, nextState);
               return [{ name }] as unknown as T[];
             }
@@ -11759,12 +11760,22 @@ describe('WsBridge', () => {
             for (let i = 2; i < params.length; i += 2) {
               const name = String(params[i]);
               const nextState = String(params[i + 1]);
-              if (dbStates.get(name) !== nextState) {
+              const cur = dbStates.get(name);
+              if (cur !== undefined && cur !== nextState) {
                 dbStates.set(name, nextState);
                 changed.push({ name });
               }
             }
             return changed as unknown as T[];
+          }
+          if (norm.startsWith('select name, state from sessions where server_id = $1 and name = any($2)')) {
+            const names = Array.isArray(params[1]) ? params[1].map(String) : [];
+            const rows: Array<{ name: string; state: string }> = [];
+            for (const name of names) {
+              const st = dbStates.get(name);
+              if (st !== undefined) rows.push({ name, state: st });
+            }
+            return rows as unknown as T[];
           }
           return baseDb.query<T>(sql, params);
         },
@@ -11863,6 +11874,58 @@ describe('WsBridge', () => {
         expect(stateUpdateSqlCalls.length).toBe(sqlCountBeforeCtrl);
         expect(notifySpy).not.toHaveBeenCalled();
         ctrlWs.close();
+
+        // 5) session_list arrives BEFORE PG row exists -> must NOT poison persistedMainSessionStates;
+        // once PG row is later inserted with stale 'running', next session_list reconciles PG -> 'idle' & notifies!
+        notifySpy.mockClear();
+        daemonWs.emit('message', JSON.stringify({
+          type: 'session_list',
+          sessions: [
+            { name: 'deck_alpha_brain', project: 'alpha', role: 'brain', state: 'idle', agentType: 'claude-code' },
+            { name: 'deck_beta_brain', project: 'beta', role: 'brain', state: 'running', agentType: 'codex-sdk' },
+            { name: 'deck_late_row_brain', project: 'late', role: 'brain', state: 'idle', agentType: 'claude-code' },
+          ],
+        }));
+        await flushAsync();
+        await (bridge as unknown as { mainSessionStateFlushPromise: Promise<void> }).mainSessionStateFlushPromise;
+        expect(dbStates.has('deck_late_row_brain')).toBe(false);
+
+        // Simulate cross-pod delayed REST INSERT creating the row with stale 'running'
+        dbStates.set('deck_late_row_brain', 'running');
+        daemonWs.emit('message', JSON.stringify({
+          type: 'session_list',
+          sessions: [
+            { name: 'deck_alpha_brain', project: 'alpha', role: 'brain', state: 'idle', agentType: 'claude-code' },
+            { name: 'deck_beta_brain', project: 'beta', role: 'brain', state: 'running', agentType: 'codex-sdk' },
+            { name: 'deck_late_row_brain', project: 'late', role: 'brain', state: 'idle', agentType: 'claude-code' },
+          ],
+        }));
+        await flushAsync();
+        await (bridge as unknown as { mainSessionStateFlushPromise: Promise<void> }).mainSessionStateFlushPromise;
+        expect(dbStates.get('deck_late_row_brain')).toBe('idle');
+        expect(notifySpy).toHaveBeenCalledWith(syncDb, expect.objectContaining({
+          serverId,
+          sessionName: 'deck_late_row_brain',
+          state: 'idle',
+        }));
+
+        // 6) Repeated session.idle for a session missing from activeMainSessions deduplicates via lastKnownMainSessionStates
+        dbStates.set('deck_unlisted_brain', 'running');
+        notifySpy.mockClear();
+        const sqlBeforeUnlisted = stateUpdateSqlCalls.length;
+        daemonWs.emit('message', JSON.stringify({ type: 'session.idle', session: 'deck_unlisted_brain', project: 'unlisted' }));
+        await flushAsync();
+        await (bridge as unknown as { mainSessionStateFlushPromise: Promise<void> }).mainSessionStateFlushPromise;
+        expect(dbStates.get('deck_unlisted_brain')).toBe('idle');
+        expect(stateUpdateSqlCalls.length).toBe(sqlBeforeUnlisted + 1);
+        expect(notifySpy).toHaveBeenCalledTimes(1);
+
+        daemonWs.emit('message', JSON.stringify({ type: 'session.idle', session: 'deck_unlisted_brain', project: 'unlisted' }));
+        daemonWs.emit('message', JSON.stringify({ type: 'session.idle', session: 'deck_unlisted_brain', project: 'unlisted' }));
+        await flushAsync();
+        await (bridge as unknown as { mainSessionStateFlushPromise: Promise<void> }).mainSessionStateFlushPromise;
+        expect(stateUpdateSqlCalls.length).toBe(sqlBeforeUnlisted + 1);
+        expect(notifySpy).toHaveBeenCalledTimes(1);
       } finally {
         notifySpy.mockRestore();
         daemonWs.close();

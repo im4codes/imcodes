@@ -38,6 +38,9 @@ const isDaemonConnectedMock = vi.fn(() => true);
 const resolveSessionAgentTypeMock = vi.fn<(name: string) => Promise<string | null>>(async () => null);
 const invalidateSessionAgentTypeCacheMock = vi.fn();
 const getLiveMainSessionStateForGlobalTaskMock = vi.fn<(name: string) => string | undefined>(() => undefined);
+const getAuthoritativeMainSessionStateForPersistenceMock = vi.fn<(name: string) => string | undefined>(() => undefined);
+const invalidatePersistedMainSessionStateMock = vi.fn();
+const reconcilePersistedMainSessionStateFromRestMock = vi.fn();
 let sendSessionRestartCommandMock: ((frame: Record<string, unknown>) => Promise<{ ok: boolean; error?: string }>) | undefined;
 const sendSessionIdentityLocalRequestMock = vi.fn(async (
   _requestId: string,
@@ -93,6 +96,9 @@ const bridgeMock = {
   resolveSessionAgentType: resolveSessionAgentTypeMock,
   invalidateSessionAgentTypeCache: invalidateSessionAgentTypeCacheMock,
   getLiveMainSessionStateForGlobalTask: getLiveMainSessionStateForGlobalTaskMock,
+  getAuthoritativeMainSessionStateForPersistence: getAuthoritativeMainSessionStateForPersistenceMock,
+  invalidatePersistedMainSessionState: invalidatePersistedMainSessionStateMock,
+  reconcilePersistedMainSessionStateFromRest: reconcilePersistedMainSessionStateFromRestMock,
 };
 
 vi.mock('../src/ws/bridge.js', () => ({
@@ -3309,5 +3315,52 @@ describe('session-mgmt persistence routes', () => {
     const body = await res.json() as { sessions: Array<{ name: string; state: string }> };
     expect(body.sessions).toHaveLength(1);
     expect(body.sessions[0]).toMatchObject({ name: 'deck_proj_brain', state: 'idle' });
+  });
+
+  it('PUT /sessions/:name reconciles stale requested state against authoritative WsBridge live state so REST upsert never reverts PG to running', async () => {
+    getAuthoritativeMainSessionStateForPersistenceMock.mockReturnValue('idle');
+    const app = await buildApp();
+    const res = await app.request('/api/server/srv-1/sessions/deck_proj_brain', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        projectName: 'proj',
+        projectRole: 'brain',
+        agentType: 'claude-code',
+        projectDir: '/tmp/proj',
+        state: 'running',
+      }),
+    });
+    expect(res.status).toBe(200);
+    expect(invalidatePersistedMainSessionStateMock).toHaveBeenCalledWith('deck_proj_brain');
+    expect(mockUpsertDbSession).toHaveBeenCalledWith(
+      mockDb,
+      'sid-test',
+      'srv-1',
+      'deck_proj_brain',
+      'proj',
+      'brain',
+      'claude-code',
+      '/tmp/proj',
+      'idle',
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+    );
+    expect(reconcilePersistedMainSessionStateFromRestMock).toHaveBeenCalledWith(
+      mockDb,
+      'deck_proj_brain',
+      'idle',
+      'running',
+      'brain',
+    );
   });
 });
