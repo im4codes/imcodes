@@ -2201,4 +2201,152 @@ done
       server.close();
     }
   });
+
+  it('closes connecting and partially initialized CDP WebSockets cleanly on abort or browser_close without UA fallback', async () => {
+    const http = await import('node:http');
+    const { WebSocketServer } = await import('ws');
+    const { runComputerUseTool, closeComputerUseRuntimeForProcessExit } = await import('../../src/node/computer-use-runner.js');
+
+    let upgradeDelayMs = 0;
+    let hangMethod: 'Page.enable' | 'Emulation.setUserAgentOverride' | null = null;
+    let onHungMethod: (() => void) | null = null;
+    const cdpMethods: string[] = [];
+
+    const server = http.createServer((req, res) => {
+      if (req.url === '/json/version') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ 'User-Agent': 'HeadlessChrome/130.0.0.0' }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const wss = new WebSocketServer({ noServer: true });
+    server.on('upgrade', (req, socket, head) => {
+      const complete = () => {
+        if (socket.destroyed) return;
+        wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+      };
+      if (upgradeDelayMs > 0) setTimeout(complete, upgradeDelayMs);
+      else complete();
+    });
+    wss.on('connection', (ws) => {
+      ws.on('message', (raw) => {
+        const req = JSON.parse(String(raw)) as { id: number; method: string; params?: { expression?: string } };
+        cdpMethods.push(req.method);
+        if (hangMethod && req.method === hangMethod) {
+          onHungMethod?.();
+          return;
+        }
+        let result: unknown = {};
+        if (req.method === 'Runtime.evaluate') {
+          const expr = req.params?.expression ?? '';
+          result = expr === 'navigator.userAgent'
+            ? { result: { value: 'Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36' } }
+            : { result: { value: '' } };
+        }
+        ws.send(JSON.stringify({ id: req.id, result }));
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address() as { port: number };
+    const pageEndpoint = `ws://127.0.0.1:${addr.port}/devtools/page/a`;
+    const openClients = () => Array.from(wss.clients).filter((client) => client.readyState === client.OPEN);
+
+    try {
+      // 1. Delayed WS handshake aborted via AbortSignal -> prompt abort, zero open WS even past delay
+      upgradeDelayMs = 220;
+      const acHandshake = new AbortController();
+      setTimeout(() => acHandshake.abort(), 35);
+      const tHandshake = Date.now();
+      const handshakeAborted = await runComputerUseTool({
+        correlationId: 'corr_cdp_handshake_abort',
+        tool: 'browser_open',
+        arguments: { cdpEndpoint: pageEndpoint, returnSnapshotAfter: false },
+        timeoutMs: 2_000,
+      }, { signal: acHandshake.signal });
+      expect(Date.now() - tHandshake).toBeLessThan(500);
+      expect(handshakeAborted.ok).toBe(false);
+      expect(handshakeAborted.error).toContain('aborted');
+      await new Promise((r) => setTimeout(r, 280));
+      expect(openClients()).toHaveLength(0);
+
+      // 2. Delayed WS handshake interrupted by concurrent browser_close -> prompt stop, zero open WS
+      upgradeDelayMs = 220;
+      const pendingOpen = runComputerUseTool({
+        correlationId: 'corr_cdp_handshake_close',
+        tool: 'browser_open',
+        arguments: { cdpEndpoint: pageEndpoint, returnSnapshotAfter: false },
+        timeoutMs: 2_000,
+      });
+      await new Promise((r) => setTimeout(r, 35));
+      const closeRes = await runComputerUseTool({
+        correlationId: 'corr_cdp_handshake_close_trigger',
+        tool: 'browser_close',
+        arguments: {},
+        timeoutMs: 2_000,
+      });
+      expect(closeRes.ok).toBe(true);
+      const openAfterClose = await pendingOpen;
+      expect(openAfterClose.ok).toBe(false);
+      await new Promise((r) => setTimeout(r, 280));
+      expect(openClients()).toHaveLength(0);
+
+      // 3. Hung Page.enable aborted on receipt -> closes client immediately without leaving unowned WS
+      upgradeDelayMs = 0;
+      cdpMethods.length = 0;
+      hangMethod = 'Page.enable';
+      const acEnable = new AbortController();
+      onHungMethod = () => acEnable.abort();
+      const tEnable = Date.now();
+      const enableAborted = await runComputerUseTool({
+        correlationId: 'corr_cdp_enable_abort',
+        tool: 'browser_open',
+        arguments: { cdpEndpoint: pageEndpoint, returnSnapshotAfter: false },
+        timeoutMs: 2_000,
+      }, { signal: acEnable.signal });
+      expect(Date.now() - tEnable).toBeLessThan(500);
+      expect(enableAborted.ok).toBe(false);
+      expect(enableAborted.error).toContain('aborted');
+      await vi.waitFor(() => expect(openClients()).toHaveLength(0), { timeout: 500 });
+      expect(cdpMethods).toEqual(['Page.enable']);
+
+      // 4. Hung Emulation.setUserAgentOverride aborted on receipt -> closes WS and MUST NOT dispatch Network fallback
+      cdpMethods.length = 0;
+      hangMethod = 'Emulation.setUserAgentOverride';
+      const acUa = new AbortController();
+      onHungMethod = () => acUa.abort();
+      const uaAborted = await runComputerUseTool({
+        correlationId: 'corr_cdp_ua_abort',
+        tool: 'browser_open',
+        arguments: { cdpEndpoint: pageEndpoint, returnSnapshotAfter: false },
+        timeoutMs: 2_000,
+      }, { signal: acUa.signal });
+      expect(uaAborted.ok).toBe(false);
+      expect(uaAborted.error).toContain('aborted');
+      await vi.waitFor(() => expect(openClients()).toHaveLength(0), { timeout: 500 });
+      expect(cdpMethods).not.toContain('Network.setUserAgentOverride');
+
+      // 5. Subsequent clean browser_open reconnects without leakage, and browser_close shuts down cleanly
+      hangMethod = null;
+      onHungMethod = null;
+      cdpMethods.length = 0;
+      const recovered = await runComputerUseTool({
+        correlationId: 'corr_cdp_recover',
+        tool: 'browser_open',
+        arguments: { cdpEndpoint: pageEndpoint, returnSnapshotAfter: false },
+        timeoutMs: 2_000,
+      });
+      expect(recovered.ok).toBe(true);
+      expect(openClients()).toHaveLength(1);
+      await runComputerUseTool({ correlationId: 'corr_cdp_recover_close', tool: 'browser_close', arguments: {}, timeoutMs: 2_000 });
+      await vi.waitFor(() => expect(openClients()).toHaveLength(0), { timeout: 500 });
+      await closeComputerUseRuntimeForProcessExit();
+    } finally {
+      for (const client of wss.clients) client.terminate();
+      wss.close();
+      server.close();
+    }
+  });
 });

@@ -1887,8 +1887,15 @@ type CdpPending = {
   timer: ReturnType<typeof setTimeout>;
 };
 
+function isCdpAbortOrClosedError(err: unknown): boolean {
+  return err instanceof Error && (err.message === 'aborted' || err.message === 'browser_cdp_closed');
+}
+
 class CdpClient {
   private ws: WebSocket | null = null;
+  private connectingWs: WebSocket | null = null;
+  private connectingAbort: ((error: Error) => void) | null = null;
+  private closed = false;
   private nextId = 1;
   private pending = new Map<number, CdpPending>();
   private eventWaiters: Array<{
@@ -1899,28 +1906,92 @@ class CdpClient {
 
   constructor(private readonly endpoint: string) {}
 
+  private terminateSocket(ws: WebSocket | null): void {
+    if (!ws) return;
+    // Absorb late handshake/socket errors triggered when tearing down an aborted connection.
+    ws.on('error', () => {});
+    try {
+      if (ws.readyState === WebSocket.CONNECTING) {
+        ws.terminate();
+      } else if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CLOSING) {
+        ws.close();
+      }
+    } catch {
+      try { ws.terminate(); } catch {}
+    }
+  }
+
   async connect(timeoutMs: number): Promise<void> {
+    if (this.closed) throw new Error('browser_cdp_closed');
     if (timeoutMs <= 0) throw new Error('browser_cdp_connect_timeout');
     if (this.ws && this.ws.readyState === WebSocket.OPEN) return;
     await new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(this.endpoint);
-      const timer = setTimeout(() => {
-        ws.close();
-        reject(new Error('browser_cdp_connect_timeout'));
-      }, timeoutMs);
-      timer.unref?.();
-      ws.once('open', () => {
-        clearTimeout(timer);
+      this.connectingWs = ws;
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+
+      const detachPreOpen = () => {
+        ws.off('open', onOpen);
+        ws.off('error', onError);
+        ws.off('close', onPreOpenClose);
+      };
+
+      const settleError = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        detachPreOpen();
+        if (this.connectingWs === ws) this.connectingWs = null;
+        if (this.connectingAbort === settleError) this.connectingAbort = null;
+        this.terminateSocket(ws);
+        reject(error);
+      };
+
+      const onOpen = () => {
+        if (settled || this.closed) {
+          settleError(new Error('browser_cdp_closed'));
+          return;
+        }
+        settled = true;
+        if (timer) clearTimeout(timer);
+        detachPreOpen();
+        if (this.connectingWs === ws) this.connectingWs = null;
+        if (this.connectingAbort === settleError) this.connectingAbort = null;
         this.ws = ws;
         ws.on('message', (data) => this.onMessage(String(data)));
-        ws.on('close', () => this.rejectAll(new Error('browser_cdp_closed')));
-        ws.on('error', (error) => this.rejectAll(error instanceof Error ? error : new Error(String(error))));
+        ws.on('close', () => {
+          if (this.ws === ws) this.ws = null;
+          this.rejectAll(new Error('browser_cdp_closed'));
+        });
+        ws.on('error', (error) => {
+          if (this.ws === ws) this.ws = null;
+          this.rejectAll(error instanceof Error ? error : new Error(String(error)));
+        });
         resolve();
-      });
-      ws.once('error', (error) => {
-        clearTimeout(timer);
-        reject(error instanceof Error ? error : new Error(String(error)));
-      });
+      };
+
+      const onError = (error: unknown) => {
+        settleError(error instanceof Error ? error : new Error(String(error)));
+      };
+
+      const onPreOpenClose = () => {
+        settleError(new Error('browser_cdp_closed'));
+      };
+
+      this.connectingAbort = settleError;
+      timer = setTimeout(() => {
+        settleError(new Error('browser_cdp_connect_timeout'));
+      }, timeoutMs);
+      timer.unref?.();
+
+      ws.once('open', onOpen);
+      ws.once('error', onError);
+      ws.once('close', onPreOpenClose);
+
+      if (this.closed) {
+        settleError(new Error('browser_cdp_closed'));
+      }
     });
   }
 
@@ -1978,8 +2049,16 @@ class CdpClient {
   }
 
   close(): void {
-    this.ws?.close();
+    this.closed = true;
+    const connectingAbort = this.connectingAbort;
+    this.connectingAbort = null;
+    if (connectingAbort) connectingAbort(new Error('browser_cdp_closed'));
+    const connectingWs = this.connectingWs;
+    this.connectingWs = null;
+    this.terminateSocket(connectingWs);
+    const ws = this.ws;
     this.ws = null;
+    this.terminateSocket(ws);
     this.rejectAll(new Error('browser_cdp_closed'));
   }
 
@@ -2965,7 +3044,9 @@ class BrowserUseController {
   private child: ChildProcess | null = null;
   private userDataDir: string | null = null;
   private client: CdpClient | null = null;
+  private pendingClient: CdpClient | null = null;
   private starting: Promise<CdpClient> | null = null;
+  private startAbort: AbortController | null = null;
   private cdpHttpEndpoint: string | null = null;
   private resourceId: string | null = null;
 
@@ -3199,8 +3280,21 @@ class BrowserUseController {
     remainingMsOrThrow(deadlineMs);
     if (this.client) return this.client;
     if (this.starting) return raceWithAbort(this.starting, signal);
-    this.starting = this.start(args, deadlineMs, signal);
-    try { return await this.starting; } finally { this.starting = null; }
+    const startAbort = new AbortController();
+    this.startAbort = startAbort;
+    const onCallerAbort = () => startAbort.abort(signal?.reason ?? new Error('aborted'));
+    if (signal) {
+      if (signal.aborted) onCallerAbort();
+      else signal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+    this.starting = this.start(args, deadlineMs, startAbort.signal);
+    try {
+      return await this.starting;
+    } finally {
+      if (signal) signal.removeEventListener('abort', onCallerAbort);
+      if (this.startAbort === startAbort) this.startAbort = null;
+      this.starting = null;
+    }
   }
 
   private async start(args: Record<string, unknown>, deadlineMs: number, signal?: AbortSignal): Promise<CdpClient> {
@@ -3290,14 +3384,35 @@ class BrowserUseController {
   ): Promise<CdpClient> {
     throwIfSignalAborted(signal);
     const client = new CdpClient(wsUrl);
-    await raceWithAbort(client.connect(Math.min(remainingMsOrThrow(deadlineMs), 30_000)), signal, () => client.close());
-    await raceWithAbort(client.call('Page.enable', {}, Math.min(remainingMsOrThrow(deadlineMs), 30_000)), signal).catch(() => {});
-    throwIfSignalAborted(signal);
-    await raceWithAbort(client.call('Runtime.enable', {}, Math.min(remainingMsOrThrow(deadlineMs), 30_000)), signal).catch(() => {});
-    throwIfSignalAborted(signal);
-    await this.applyNormalUserAgent(client, args, browserUserAgent, deadlineMs, signal);
-    this.client = client;
-    return client;
+    this.pendingClient = client;
+    let handedOff = false;
+    try {
+      await raceWithAbort(client.connect(Math.min(remainingMsOrThrow(deadlineMs), 30_000)), signal, () => client.close());
+      await raceWithAbort(
+        client.call('Page.enable', {}, Math.min(remainingMsOrThrow(deadlineMs), 30_000)),
+        signal,
+        () => client.close(),
+      ).catch((err) => {
+        if (signal?.aborted || isCdpAbortOrClosedError(err) || (err instanceof Error && /timeout/i.test(err.message))) throw err;
+      });
+      throwIfSignalAborted(signal);
+      await raceWithAbort(
+        client.call('Runtime.enable', {}, Math.min(remainingMsOrThrow(deadlineMs), 30_000)),
+        signal,
+        () => client.close(),
+      ).catch((err) => {
+        if (signal?.aborted || isCdpAbortOrClosedError(err) || (err instanceof Error && /timeout/i.test(err.message))) throw err;
+      });
+      throwIfSignalAborted(signal);
+      await this.applyNormalUserAgent(client, args, browserUserAgent, deadlineMs, signal);
+      throwIfSignalAborted(signal);
+      handedOff = true;
+      this.client = client;
+      return client;
+    } finally {
+      if (this.pendingClient === client) this.pendingClient = null;
+      if (!handedOff) client.close();
+    }
   }
 
   /**
@@ -3323,7 +3438,7 @@ class BrowserUseController {
   ): Promise<void> {
     const pageUserAgent = async (): Promise<string> => String(
       await this.evalInPage(client, 'navigator.userAgent', deadlineMs, signal).catch((err) => {
-        if (signal?.aborted || (err instanceof Error && err.message === 'aborted')) throw err;
+        if (signal?.aborted || isCdpAbortOrClosedError(err) || (err instanceof Error && /timeout/i.test(err.message))) throw err;
         return '';
       }) ?? '',
     );
@@ -3332,8 +3447,12 @@ class BrowserUseController {
     if (!userAgent) throw new Error('browser_user_agent_unavailable');
     await raceWithAbort(
       client.call('Emulation.setUserAgentOverride', { userAgent }, Math.min(remainingMsOrThrow(deadlineMs), 30_000))
-        .catch(() => client.call('Network.setUserAgentOverride', { userAgent }, Math.min(remainingMsOrThrow(deadlineMs), 30_000))),
+        .catch((err) => {
+          if (signal?.aborted || isCdpAbortOrClosedError(err) || (err instanceof Error && /timeout/i.test(err.message))) throw err;
+          return client.call('Network.setUserAgentOverride', { userAgent }, Math.min(remainingMsOrThrow(deadlineMs), 30_000));
+        }),
       signal,
+      () => client.close(),
     );
     const effective = await pageUserAgent();
     if (/headless/i.test(effective)) throw new Error(`browser_user_agent_override_failed:${effective}`);
@@ -3512,6 +3631,9 @@ class BrowserUseController {
   }
 
   async close(): Promise<void> {
+    this.startAbort?.abort(new Error('browser_cdp_closed'));
+    this.pendingClient?.close();
+    this.pendingClient = null;
     this.client?.close();
     this.client = null;
     this.cdpHttpEndpoint = null;
