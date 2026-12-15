@@ -360,6 +360,7 @@ describe('Chromium responsive layout and interaction verification', () => {
           import { MobileSharedEntriesMenu } from './src/components/MobileSharedEntriesMenu.js';
           import { SharedEntriesPanel } from './src/components/SharedEntriesPanel.js';
           import { MobileServerMenuItem } from './src/components/MobileServerMenuItem.js';
+          import { WorkspaceIcon } from './src/components/SessionActionMenuIcon.js';
           import { projectUnifiedServerList, filterRestrictedSharedEntries } from './src/unified-server-projection.js';
 
           window.__appLog = [];
@@ -419,6 +420,7 @@ describe('Chromium responsive layout and interaction verification', () => {
 
           export function MobileNavApp({ servers, sharedGrants, restrictedGrants, isNative }) {
             const [activeServerId, setActiveServerId] = useState('dev-0');
+            const [workspaceAggregateActive, setWorkspaceAggregateActive] = useState(false);
             const [lang, setLang] = useState('English');
             const [serverCtxMenu, setServerCtxMenu] = useState(null);
 
@@ -431,8 +433,8 @@ describe('Chromium responsive layout and interaction verification', () => {
               h('div', { class: 'mobile-server-bar' },
                 h('div', { class: 'mobile-server-switcher-wrap' },
                   h('button', { class: 'mobile-server-btn' },
-                    h('span', null, '☁'),
-                    h('span', { class: 'mobile-server-btn-name' }, activeServerId)
+                    h('span', null, workspaceAggregateActive ? h(WorkspaceIcon, { size: 14 }) : '☁'),
+                    h('span', { class: 'mobile-server-btn-name' }, workspaceAggregateActive ? 'Workspace' : activeServerId)
                   ),
                   h(MobileServerMenu, {
                     footer: h('button', {
@@ -451,20 +453,36 @@ describe('Chromium responsive layout and interaction verification', () => {
                       onOpenControlledNodes: () => log('click-ai-desk', null),
                       isNativeApp: typeof isNative === 'boolean' ? isNative : true,
                     }),
+                    h('button', {
+                      key: 'workspace-aggregate',
+                      type: 'button',
+                      class: 'mobile-server-workspace-item' + (workspaceAggregateActive ? ' active' : ''),
+                      'data-testid': 'mobile-server-menu-workspace',
+                      onClick: () => {
+                        setWorkspaceAggregateActive(true);
+                        log('select-workspace-aggregate', null);
+                      },
+                    },
+                      h('span', { class: 'mobile-server-workspace-icon', 'aria-hidden': 'true' }, h(WorkspaceIcon, { size: 15 })),
+                      h('span', { class: 'mobile-server-menu-item-name' }, 'Workspace'),
+                      h('span', { class: 'workspace-entry-count-badge', 'data-testid': 'mobile-menu-workspace-count' }, '3'),
+                    ),
                     unified.map(s =>
                       h(MobileServerMenuItem, {
                         key: s.id,
                         server: s,
                         presence: s.presence,
-                        active: s.id === activeServerId,
+                        active: !workspaceAggregateActive && s.id === activeServerId,
                         pinned: s.id === 'dev-3',
                         pushEnabled: s.id === 'dev-0',
                         sharedOut: s.id === 'dev-1' || s.id === 'dev-4' ? { outgoing: true } : null,
                         onClick: () => {
                           if (s.isSharedIn) {
+                            setWorkspaceAggregateActive(false);
                             if (s.sharedEntry) log('open-shared-entry', s.sharedEntry);
                             return;
                           }
+                          setWorkspaceAggregateActive(false);
                           setActiveServerId(s.id);
                           log('select-server', { id: s.id, name: s.name });
                         },
@@ -537,6 +555,7 @@ describe('Chromium responsive layout and interaction verification', () => {
     return {
       playwright,
       artifactDir,
+      similarNames,
       mediumName,
       longName,
       sharedNames,
@@ -553,7 +572,7 @@ describe('Chromium responsive layout and interaction verification', () => {
       ctx.skip();
       return;
     }
-    const { playwright, artifactDir, mediumName, longName, sharedNames, ownedList, sharedGrants, restrictedGrants, clientBundle } = harness;
+    const { playwright, artifactDir, similarNames, mediumName, longName, sharedNames, ownedList, sharedGrants, restrictedGrants, clientBundle } = harness;
 
     const browser = await playwright.chromium.launch({ headless: true });
     try {
@@ -654,6 +673,10 @@ describe('Chromium responsive layout and interaction verification', () => {
               }));
           });
           const toolbarBottom = (await page.locator('.mobile-server-menu-desk-row').boundingBox())!;
+          const workspaceItem = page.locator('[data-testid="mobile-server-menu-workspace"]');
+          const workspaceBox = (await workspaceItem.boundingBox())!;
+          expect(workspaceBox.y).toBeGreaterThanOrEqual(toolbarBottom.y + toolbarBottom.height - 1);
+          expect(Math.abs(workspaceBox.width - bodyMetrics.cellWidth * 3)).toBeLessThanOrEqual(2);
           for (const { id, button, label, dot, push, share } of badges) {
             expect(dot.left - button.left).toBeLessThan(12);
             expect(dot.width).toBeLessThan(10);
@@ -800,11 +823,16 @@ describe('Chromium responsive layout and interaction verification', () => {
           await sharedBtn.click({ button: 'right' });
           expect(await page.locator('#mobile-server-ctx-menu').count()).toBe(0);
 
+          // 9. Tapping Workspace row in mobile menu activates Workspace Aggregate entry
+          await workspaceItem.tap({ timeout: 2000 });
+          expect(await workspaceItem.evaluate((el) => el.classList.contains('active'))).toBe(true);
+
           // Verify production application log
           const logs = await page.evaluate(() => (window as any).__appLog);
           expect(logs.some((l: any) => l.action === 'click-home')).toBe(true);
           expect(logs.some((l: any) => l.action === 'click-change-server')).toBe(true);
           expect(logs.some((l: any) => l.action === 'click-ai-desk')).toBe(true);
+          expect(logs.some((l: any) => l.action === 'select-workspace-aggregate')).toBe(true);
           expect(logs.filter((log: { action: string }) => log.action === 'open-shared-entry')
             .map((log: { payload: SharedEntrySummary }) => log.payload.id)).toEqual(['grant-0', 'grant-1', 'grant-2', 'grant-3']);
           expect(logs.some((l: any) => l.action === 'change-lang' && l.payload === '中文')).toBe(true);
