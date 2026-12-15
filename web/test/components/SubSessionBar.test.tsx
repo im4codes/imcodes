@@ -3846,15 +3846,16 @@ describe('SubSessionBar', () => {
     mobileView.unmount();
   });
 
-  it('disables mobile card mode, toggles only mobile button strip, and defaults collapsed in Non-Developer Mode', async () => {
+  it('disables mobile card mode, toggles only mobile button strip, and keeps closed state sticky across mode switches', async () => {
     localStorage.setItem('rcc_subcard_collapsed', 'false');
     const subs = [
       makeSubSession({ id: 'sub-m1', sessionName: 'deck_sub_m1', label: 'worker-1' }),
       makeSubSession({ id: 'sub-m2', sessionName: 'deck_sub_m2', label: 'worker-2' }),
     ];
 
-    // 1. Mobile Developer Mode: buttons visible by default, zero preview cards even with collapsed=false,
-    //    and clicking left toggle collapses/expands ONLY buttons without altering rcc_subcard_collapsed.
+    // 1. Fresh mobile Developer Mode: buttons visible by default, zero preview cards even with collapsed=false,
+    //    and clicking left toggle collapses/expands ONLY buttons while persisting rcc_mobile_subbuttons_collapsed
+    //    and leaving desktop rcc_subcard_collapsed untouched.
     const devView = render(
       <SubSessionBar
         subSessions={subs}
@@ -3890,37 +3891,91 @@ describe('SubSessionBar', () => {
     expect(devView.container.querySelector('.subsession-bar')).toBeNull();
     expect(devView.container.querySelector('.subcard-scroll')).toBeNull();
     expect(devView.getByTestId('mobile-subsession-folded-count').textContent).toBe('2');
+    expect(JSON.parse(localStorage.getItem('rcc_mobile_subbuttons_collapsed')!)).toBe(true);
     expect(JSON.parse(localStorage.getItem('rcc_subcard_collapsed')!)).toBe(false);
 
-    fireEvent.click(devToggle);
-    expect(devToggle.getAttribute('aria-expanded')).toBe('true');
-    expect(devView.container.querySelector('.subsession-bar')).not.toBeNull();
-    expect(devView.container.querySelector('.subcard-scroll')).toBeNull();
+    // Sticky-closed across Developer -> Non-Developer -> Developer mode switches (NEVER auto-reopens).
+    act(() => {
+      prefValues.set('non_developer_mode', 'non_developer');
+      prefChangeListeners.forEach((listener) => listener('non_developer_mode', 'non_developer', { source: 'local' }));
+    });
+    await waitFor(() => expect(devToggle.getAttribute('aria-expanded')).toBe('false'));
+    expect(devView.container.querySelector('.subsession-bar')).toBeNull();
+
+    act(() => {
+      prefValues.set('non_developer_mode', 'developer');
+      prefChangeListeners.forEach((listener) => listener('non_developer_mode', 'developer', { source: 'local' }));
+    });
+    expect(devToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(devView.container.querySelector('.subsession-bar')).toBeNull();
+    expect(devView.getByTestId('mobile-subsession-folded-count').textContent).toBe('2');
+    devView.unmount();
+
+    // Remounting in Developer Mode respects persisted rcc_mobile_subbuttons_collapsed=true (stays collapsed).
+    const devPersistedClosed = render(
+      <SubSessionBar
+        subSessions={subs}
+        openIds={new Set()}
+        collapsed={false}
+        desktopLayoutCapable={false}
+        onOpen={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onNew={vi.fn()}
+        ws={null}
+        connected
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    const persistedToggle = devPersistedClosed.getByTestId('mobile-subsession-toggle');
+    expect(persistedToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(devPersistedClosed.container.querySelector('.subsession-bar')).toBeNull();
+
+    // Only explicit user click re-opens mobile buttons (still zero cards) and updates rcc_mobile_subbuttons_collapsed=false.
+    fireEvent.click(persistedToggle);
+    expect(persistedToggle.getAttribute('aria-expanded')).toBe('true');
+    expect(devPersistedClosed.container.querySelector('.subsession-bar')).not.toBeNull();
+    expect(devPersistedClosed.container.querySelector('.subcard-scroll')).toBeNull();
+    expect(JSON.parse(localStorage.getItem('rcc_mobile_subbuttons_collapsed')!)).toBe(false);
     expect(JSON.parse(localStorage.getItem('rcc_subcard_collapsed')!)).toBe(false);
 
-    // Turning Non-Developer Mode ON dynamically immediately collapses expanded mobile sub-session buttons.
+    // Turning Non-Developer Mode ON collapses open mobile buttons; returning to Developer keeps them collapsed.
     act(() => {
       prefValues.set('non_developer_mode', 'non_developer');
       prefChangeListeners.forEach((listener) => listener('non_developer_mode', 'non_developer', { source: 'local' }));
     });
     await waitFor(() => {
-      expect(devToggle.getAttribute('aria-expanded')).toBe('false');
+      expect(persistedToggle.getAttribute('aria-expanded')).toBe('false');
     });
-    expect(devView.container.querySelector('.subsession-bar')).toBeNull();
-    expect(devView.getByTestId('mobile-subsession-folded-count').textContent).toBe('2');
+    expect(devPersistedClosed.container.querySelector('.subsession-bar')).toBeNull();
+    expect(devPersistedClosed.getByTestId('mobile-subsession-folded-count').textContent).toBe('2');
 
-    // User can still expand & re-collapse buttons manually while Non-Developer Mode is active.
-    fireEvent.click(devToggle);
-    expect(devToggle.getAttribute('aria-expanded')).toBe('true');
-    expect(devView.container.querySelector('.subsession-bar')).not.toBeNull();
-    expect(devView.container.querySelector('.subcard-scroll')).toBeNull();
+    act(() => {
+      prefValues.set('non_developer_mode', 'developer');
+      prefChangeListeners.forEach((listener) => listener('non_developer_mode', 'developer', { source: 'local' }));
+    });
+    expect(persistedToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(devPersistedClosed.container.querySelector('.subsession-bar')).toBeNull();
 
-    fireEvent.click(devToggle);
-    expect(devToggle.getAttribute('aria-expanded')).toBe('false');
-    expect(devView.container.querySelector('.subsession-bar')).toBeNull();
-    devView.unmount();
+    // User can expand & re-collapse buttons manually while Non-Developer Mode is active.
+    act(() => {
+      prefValues.set('non_developer_mode', 'non_developer');
+      prefChangeListeners.forEach((listener) => listener('non_developer_mode', 'non_developer', { source: 'local' }));
+    });
+    fireEvent.click(persistedToggle);
+    expect(persistedToggle.getAttribute('aria-expanded')).toBe('true');
+    expect(devPersistedClosed.container.querySelector('.subsession-bar')).not.toBeNull();
+    expect(devPersistedClosed.container.querySelector('.subcard-scroll')).toBeNull();
 
-    // 2. Initial mount with Non-Developer Mode already enabled -> starts collapsed on mobile even with collapsed=false.
+    fireEvent.click(persistedToggle);
+    expect(persistedToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(devPersistedClosed.container.querySelector('.subsession-bar')).toBeNull();
+    devPersistedClosed.unmount();
+
+    // 2. Initial mount with Non-Developer Mode already enabled -> starts collapsed on mobile even with
+    //    rcc_mobile_subbuttons_collapsed=false and rcc_subcard_collapsed=false, and switching to Developer stays collapsed.
+    localStorage.setItem('rcc_mobile_subbuttons_collapsed', 'false');
     prefValues.set('non_developer_mode', 'non_developer');
     const nonDevMount = render(
       <SubSessionBar
@@ -3944,6 +3999,13 @@ describe('SubSessionBar', () => {
     expect(nonDevMount.container.querySelector('.subsession-bar')).toBeNull();
     expect(nonDevMount.container.querySelector('.subcard-scroll')).toBeNull();
     expect(nonDevMount.getByTestId('mobile-subsession-folded-count').textContent).toBe('2');
+
+    act(() => {
+      prefValues.set('non_developer_mode', 'developer');
+      prefChangeListeners.forEach((listener) => listener('non_developer_mode', 'developer', { source: 'local' }));
+    });
+    expect(nonDevMount.getByTestId('mobile-subsession-toggle').getAttribute('aria-expanded')).toBe('false');
+    expect(nonDevMount.container.querySelector('.subsession-bar')).toBeNull();
 
     // Zero sub-sessions in Non-Developer Mode on mobile stays compact inline without empty-state box or folded count badge
     nonDevMount.rerender(

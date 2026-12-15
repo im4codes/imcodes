@@ -256,6 +256,7 @@ interface CardSize { w: number; h: number }
 const DEFAULT_SIZE: CardSize = { w: 350, h: 250 };
 export const SUBSESSION_BAR_COLLAPSED_STORAGE_KEY = 'rcc_subcard_collapsed';
 export const SUBSESSION_BAR_COLLAPSED_MIGRATION_KEY = 'rcc_subcard_collapsed_default_v2';
+export const MOBILE_SUBSESSION_BUTTONS_COLLAPSED_STORAGE_KEY = 'rcc_mobile_subbuttons_collapsed';
 export const SUBSESSION_QUICK_CLOSED_STORAGE_KEY_PREFIX = 'rcc_subcard_quick_closed_v1:';
 const P2P_MOBILE_COMPACT_STORAGE_KEY = 'rcc_subcard_p2p_hidden';
 const P2P_DESKTOP_COMPACT_STORAGE_KEY = 'rcc_subcard_p2p_desktop_compact';
@@ -910,16 +911,25 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
   const collapsed = controlledCollapsed ?? internalCollapsed;
   const desktopLayout = requestedDesktopLayout ?? loadSubSessionDesktopLayout();
   const isVerticalRail = desktopLayoutCapable && desktopLayout === SUBSESSION_DESKTOP_LAYOUT.VERTICAL;
-  // Mobile disables preview card mode completely and toggles only its compact button strip.
-  const [mobileSubButtonsExpanded, setMobileSubButtonsExpanded] = useState<boolean>(() => !nonDeveloperMode);
+  // Mobile disables preview card mode completely and persists its button-strip fold state separately.
+  const [mobileSubButtonsExpanded, setMobileSubButtonsExpanded] = useState<boolean>(() => (
+    nonDeveloperMode ? false : !load(MOBILE_SUBSESSION_BUTTONS_COLLAPSED_STORAGE_KEY, false)
+  ));
   const prevNonDevOrMobileRef = useRef({ nonDeveloperMode, isMobile });
   useEffect(() => {
     const prev = prevNonDevOrMobileRef.current;
-    if (prev.nonDeveloperMode !== nonDeveloperMode || (!prev.isMobile && isMobile)) {
-      setMobileSubButtonsExpanded(!nonDeveloperMode);
+    if ((nonDeveloperMode && !prev.nonDeveloperMode) || (isMobile && !prev.isMobile && nonDeveloperMode)) {
+      setMobileSubButtonsExpanded(false);
     }
     prevNonDevOrMobileRef.current = { nonDeveloperMode, isMobile };
   }, [nonDeveloperMode, isMobile]);
+  const toggleMobileSubButtonsExpanded = useCallback(() => {
+    setMobileSubButtonsExpanded((prev) => {
+      const next = !prev;
+      save(MOBILE_SUBSESSION_BUTTONS_COLLAPSED_STORAGE_KEY, !next);
+      return next;
+    });
+  }, []);
   const effectiveCardExpanded = !isMobile && !isVerticalRail && !collapsed;
   const showCollapsedButtons = !isVerticalRail && (isMobile ? mobileSubButtonsExpanded : collapsed);
   const showDesktopExpandedToolbar = !isMobile && !collapsed;
@@ -2062,7 +2072,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
             aria-expanded={mobileSubButtonsExpanded}
             aria-label={mobileSubButtonsExpanded ? t('subsessionBar.collapse_sub_sessions') : t('subsessionBar.expand_sub_sessions')}
             title={mobileSubButtonsExpanded ? t('subsessionBar.collapse_sub_sessions') : t('subsessionBar.expand_sub_sessions')}
-            onClick={() => setMobileSubButtonsExpanded((prev) => !prev)}
+            onClick={toggleMobileSubButtonsExpanded}
           >
             <span aria-hidden="true">{mobileSubButtonsExpanded ? '▼' : '▲'}</span>
             {!mobileSubButtonsExpanded && hasSubSessions && (
