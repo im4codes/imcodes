@@ -1,6 +1,9 @@
 /**
  * @vitest-environment jsdom
  */
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import type { GlobalTaskBrainSummary } from '@shared/global-task-mode.js';
@@ -822,5 +825,149 @@ describe('WorkspaceAggregate UI components', () => {
     fireEvent.click(screen.getByTestId('workspace-picker-server-tab-srv-sub-only'));
     expect(screen.getByTestId('workspace-picker-empty').textContent).toBe('No main sessions on this server');
     expect(screen.queryByTestId('workspace-picker-item-srv-sub-only-deck_parent_brain')).toBeNull();
+  });
+
+  it('middle-truncates long server badges while keeping >= 6 chars, non-shrinking minWidth on 1-2 char sessions, full tooltips, and normal tabs unchanged', () => {
+    const longAsciiId = encodeWorkspaceAggregateTabId('srv-long-ascii', 'deck_cd_brain');
+    const longCjkId = encodeWorkspaceAggregateTabId('srv-long-cjk', 'deck_x_brain');
+    const shortSixId = encodeWorkspaceAggregateTabId('srv-short-6', 'deck_aip_brain');
+    const sharedId = encodeWorkspaceAggregateTabId('srv-shared', 'deck_s_brain');
+
+    const tabs: ResolvedWorkspaceAggregateTab[] = [
+      {
+        tabId: longAsciiId,
+        serverId: 'srv-long-ascii',
+        serverName: 'prod-east-cluster-01',
+        serverOnline: true,
+        serverMissing: false,
+        sessionMissing: false,
+        sessionName: 'deck_cd_brain',
+        projectName: 'cd',
+        displayLabel: 'cd',
+        agentType: 'agy-sdk',
+        state: 'idle',
+      },
+      {
+        tabId: longCjkId,
+        serverId: 'srv-long-cjk',
+        serverName: '生产环境核心管理主机',
+        serverOnline: true,
+        serverMissing: false,
+        sessionMissing: false,
+        sessionName: 'deck_x_brain',
+        projectName: 'x',
+        displayLabel: 'x',
+        agentType: 'codex-sdk',
+        state: 'running',
+      },
+      {
+        tabId: shortSixId,
+        serverId: 'srv-short-6',
+        serverName: 'k1-srv',
+        serverOnline: true,
+        serverMissing: false,
+        sessionMissing: false,
+        sessionName: 'deck_aip_brain',
+        projectName: 'aip',
+        displayLabel: 'aip',
+        agentType: 'claude-code-sdk',
+        state: 'idle',
+      },
+      {
+        tabId: sharedId,
+        serverId: 'srv-shared',
+        serverName: '100管理机',
+        serverOnline: false,
+        serverMissing: false,
+        sessionMissing: false,
+        sessionName: 'deck_s_brain',
+        projectName: 's',
+        displayLabel: 'a',
+        agentType: 'codex-sdk',
+        state: 'unknown',
+        sharedState: { role: 'participant', access: 'view' } as unknown as SessionInfo['sharedState'],
+      },
+    ];
+
+    const { container } = render(
+      <SessionTabs
+        sessions={[]}
+        activeSession="deck_cd_brain"
+        sessionsLoaded
+        pinned={new Set()}
+        setPinnedArr={vi.fn()}
+        tabOrder={[]}
+        setTabOrder={vi.fn()}
+        tabOrderHydrated
+        onSelect={vi.fn()}
+        onStopProject={vi.fn()}
+        onRestartProject={vi.fn()}
+        workspaceAggregateMode={{
+          tabs,
+          activeServerId: 'srv-long-ascii',
+          onSelectTab: vi.fn(),
+          onReorder: vi.fn(),
+          onRemoveTab: vi.fn(),
+          onJumpToServer: vi.fn(),
+          onOpenPicker: vi.fn(),
+        }}
+      />,
+    );
+
+    const bar = container.querySelector('.tab-bar')!;
+    expect(bar.classList.contains('is-workspace-aggregate')).toBe(true);
+
+    const tabEls = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    expect(tabEls).toHaveLength(4);
+
+    const badge1 = screen.getByTestId(`workspace-tab-server-${longAsciiId}`);
+    const badge2 = screen.getByTestId(`workspace-tab-server-${longCjkId}`);
+    const badge3 = screen.getByTestId(`workspace-tab-server-${shortSixId}`);
+    const badge4 = screen.getByTestId(`workspace-tab-server-${sharedId}`);
+
+    expect(badge1.textContent).toBe('prod..01');
+    expect(badge2.textContent).toBe('生产环境..主机');
+    expect(badge3.textContent).toBe('k1-srv');
+    expect(badge4.textContent).toBe('100管理机');
+
+    // Full server name preserved on button title
+    expect(tabEls[0]!.getAttribute('title')).toContain('prod-east-cluster-01');
+    expect(tabEls[1]!.getAttribute('title')).toContain('生产环境核心管理主机');
+
+    // Each aggregate tab computes an explicit non-crushing minWidth >= 90px
+    for (const tabEl of tabEls) {
+      expect(Number.parseInt(tabEl.style.minWidth, 10)).toBeGreaterThanOrEqual(90);
+    }
+    expect(Number.parseInt(tabEls[1]!.style.minWidth, 10)).toBeGreaterThan(
+      Number.parseInt(tabEls[0]!.style.minWidth, 10),
+    );
+
+    // Normal non-aggregate tabs must NOT get aggregate class or inflated inline minWidth
+    cleanup();
+    const normalRender = render(
+      <SessionTabs
+        sessions={[{ name: 'deck_cd_brain', project: 'cd', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'cd' }]}
+        activeSession="deck_cd_brain"
+        sessionsLoaded
+        pinned={new Set()}
+        setPinnedArr={vi.fn()}
+        tabOrder={[]}
+        setTabOrder={vi.fn()}
+        tabOrderHydrated
+        onSelect={vi.fn()}
+        onStopProject={vi.fn()}
+        onRestartProject={vi.fn()}
+      />,
+    );
+    const normalBar = normalRender.container.querySelector('.tab-bar')!;
+    expect(normalBar.classList.contains('is-workspace-aggregate')).toBe(false);
+    const normalTab = normalRender.container.querySelector<HTMLButtonElement>('[role="tab"]')!;
+    expect(normalTab.style.minWidth).toBe('');
+
+    // CSS contract: .tab-server-badge must not shrink or clamp to 60px, and aggregate tabs have min-width fallback
+    const css = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../../src/styles.css'), 'utf8');
+    expect(css).toMatch(/\.tab-server-badge\s*\{[^}]*max-width:\s*none;[^}]*flex-shrink:\s*0;/s);
+    expect(css).toMatch(/\.tab-bar\.is-workspace-aggregate\s+\.tab\s*\{\s*min-width:\s*84px;/s);
+    expect(css).toMatch(/\.layout\s+\.tab-bar\.is-workspace-aggregate\s+\.tab,\s*\.layout\.layout-mobile\s+\.tab-bar\.is-workspace-aggregate\s+\.tab\s*\{\s*min-width:\s*84px;/s);
   });
 });

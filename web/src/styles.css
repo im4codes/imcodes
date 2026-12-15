@@ -36662,7 +36662,7 @@ html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb:hover {
 
 .tab-server-badge {
   display: inline-block;
-  max-width: 60px;
+  max-width: none;
   min-width: 0;
   padding: 1px 4px;
   margin: 0;
@@ -36677,7 +36677,7 @@ html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb:hover {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  flex-shrink: 1;
+  flex-shrink: 0;
 }
 .tab.active .tab-server-badge {
   color: #ecfeff;
@@ -36688,6 +36688,9 @@ html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb:hover {
   color: #cbd5e1;
   background: rgba(30, 41, 59, 0.92);
   border-color: rgba(148, 163, 184, 0.35);
+}
+.tab-bar.is-workspace-aggregate .tab {
+  min-width: 84px;
 }
 .tab-status-dot {
   width: 7px;
@@ -38286,6 +38289,11 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
   color: #abb1ba;
   font-size: 12px;
   font-weight: 550;
+}
+
+.layout .tab-bar.is-workspace-aggregate .tab,
+.layout.layout-mobile .tab-bar.is-workspace-aggregate .tab {
+  min-width: 84px;
 }
 
 .layout .tab:not(.incognito),

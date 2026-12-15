@@ -12,6 +12,8 @@ import {
   addWorkspaceAggregateItem,
   decodeWorkspaceAggregateTabId,
   encodeWorkspaceAggregateTabId,
+  estimateWorkspaceAggregateTabMinWidthPx,
+  formatWorkspaceAggregateServerBadge,
   hasWorkspaceAggregateItem,
   isAuthorizedWorkspaceBrain,
   isWorkspaceAggregateEligibleSessionName,
@@ -636,5 +638,33 @@ describe('workspace-aggregate pure helpers', () => {
       'deck_sub_w1',
       subSessions,
     )).toBeNull();
+  });
+
+  it('formats aggregate server badges preserving <= 8 chars and middle-truncating longer names with >= 6 real codepoints', () => {
+    expect(formatWorkspaceAggregateServerBadge('')).toBe('');
+    expect(formatWorkspaceAggregateServerBadge('   ')).toBe('');
+    expect(formatWorkspaceAggregateServerBadge('mini')).toBe('mini');
+    expect(formatWorkspaceAggregateServerBadge('k1-srv')).toBe('k1-srv');
+    expect(formatWorkspaceAggregateServerBadge('Alpha')).toBe('Alpha');
+    expect(formatWorkspaceAggregateServerBadge('Server 2')).toBe('Server 2');
+    expect(formatWorkspaceAggregateServerBadge('100管理机')).toBe('100管理机');
+    expect(formatWorkspaceAggregateServerBadge('🚀srv1')).toBe('🚀srv1');
+
+    expect(formatWorkspaceAggregateServerBadge('prod-east-cluster-01')).toBe('prod..01');
+    expect(formatWorkspaceAggregateServerBadge('  prod-east-cluster-01  ')).toBe('prod..01');
+    expect(formatWorkspaceAggregateServerBadge('生产环境核心管理主机')).toBe('生产环境..主机');
+    const emojiTruncated = formatWorkspaceAggregateServerBadge('🚀alpha-beta-01');
+    expect(emojiTruncated).toBe('🚀alp..01');
+    expect(Array.from(emojiTruncated.replace('..', '')).length).toBeGreaterThanOrEqual(6);
+
+    const asciiMin = estimateWorkspaceAggregateTabMinWidthPx('k1-srv', { seq: 1 });
+    const longAsciiMin = estimateWorkspaceAggregateTabMinWidthPx('prod..01', { seq: 1 });
+    const cjkMin = estimateWorkspaceAggregateTabMinWidthPx('生产环境..主机', { seq: 1 });
+    const sharedMin = estimateWorkspaceAggregateTabMinWidthPx('k1-srv', { seq: 10, hasSharedIndicator: true });
+    expect(asciiMin).toBeGreaterThanOrEqual(90);
+    expect(longAsciiMin).toBeGreaterThan(asciiMin);
+    expect(cjkMin).toBeGreaterThan(longAsciiMin);
+    expect(sharedMin).toBeGreaterThan(asciiMin);
+    expect(estimateWorkspaceAggregateTabMinWidthPx('')).toBe(0);
   });
 });

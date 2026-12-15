@@ -13,6 +13,8 @@ import { appendMissingOrderIds, reorderOrderIdsPreservingHidden, sameOrderIds } 
 import { readLegacyTabOrder, sortSessionsByTabOrder } from '../keyboard-shortcuts.js';
 import { triggerHaptic } from '../util/haptics.js';
 import {
+  estimateWorkspaceAggregateTabMinWidthPx,
+  formatWorkspaceAggregateServerBadge,
   hasWorkspaceAggregateItem,
   type ResolvedWorkspaceAggregateTab,
   type WorkspaceAggregateItem,
@@ -941,6 +943,13 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
         const tabTitle = aggTab
           ? `${aggTab.serverName} · ${s.agentType}${s.agentVersion ? ` ${s.agentVersion}` : ''} — ${aggTab.serverMissing ? t('workspace.server_missing') : aggTab.sessionMissing ? t('workspace.session_missing') : !aggTab.serverOnline ? t('workspace.server_offline') : aggTab.state}`
           : `${s.agentType}${s.agentVersion ? ` ${s.agentVersion}` : ''} — ${s.state}${isPinned ? ' (pinned)' : ''}`;
+        const aggServerBadgeText = aggTab ? formatWorkspaceAggregateServerBadge(aggTab.serverName) : '';
+        const aggTabMinWidthPx = aggTab && aggServerBadgeText
+          ? estimateWorkspaceAggregateTabMinWidthPx(aggServerBadgeText, {
+              seq: idx + 1,
+              hasSharedIndicator: Boolean(s.sharedState),
+            })
+          : 0;
 
         return (
           <div
@@ -988,6 +997,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
             ) : (
               <button
                 class={classes}
+                style={aggTabMinWidthPx ? { minWidth: `${aggTabMinWidthPx}px` } : undefined}
                 role="tab"
                 aria-selected={isActive}
                 onClick={() => {
@@ -1023,7 +1033,7 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                       class={`tab-server-badge${aggTab.serverOnline && !aggTab.serverMissing ? '' : ' is-offline'}`}
                       data-testid={`workspace-tab-server-${aggTab.tabId}`}
                     >
-                      {aggTab.serverName}
+                      {aggServerBadgeText}
                     </span>
                   )}
                   <SharedStateIndicator state={s.sharedState} compact iconOnly />
