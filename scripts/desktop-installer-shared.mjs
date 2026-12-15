@@ -176,6 +176,7 @@ export function writeControlledNodeStagingMetadata({
   hasDefault,
   defaultAbi,
   hasEdge,
+  hasEdgeApp = false,
 }) {
   mkdirSync(stagingDir, { recursive: true });
   const manifest = {
@@ -183,6 +184,7 @@ export function writeControlledNodeStagingMetadata({
     hasDefault: Boolean(hasDefault),
     defaultAbi: hasDefault ? defaultAbi : null,
     hasEdge: Boolean(hasEdge),
+    hasEdgeApp: Boolean(hasEdgeApp),
   };
   writeFileSync(join(stagingDir, 'staged-node.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
   if (hasDefault && defaultAbi) {
@@ -1388,6 +1390,7 @@ snapshot_paths() {
     "CURRENT:$CURRENT_LINK" \
     "RELEASE:$RELEASE_DIR" \
     "NODE_BIN:$NODE_ROOT/imcodes-node" \
+    "NODE_APP:$NODE_ROOT/IM.codes Node.app" \
     "NODE_RD:$NODE_ROOT/remote-desktop-worker" \
     "NODE_CU:$NODE_ROOT/computer-use-helper" \
     "NODE_SVC:$NODE_SERVICE_PATH" \
@@ -1468,7 +1471,7 @@ restore_snapshot_posix() {
   fi
 
   # Step 2: Restore file/symlink/directory/absent snapshot entries
-  for key in CLI AUTOSTART CURRENT RELEASE NODE_BIN NODE_RD NODE_CU NODE_SVC NODE_WD_SVC DESKTOP USER_WANTS; do
+  for key in CLI AUTOSTART CURRENT RELEASE NODE_BIN NODE_APP NODE_RD NODE_CU NODE_SVC NODE_WD_SVC DESKTOP USER_WANTS; do
     kind="$(grep "^$key""_KIND=" "$MANIFEST" | cut -d= -f2- || true)"
     p="$(grep "^$key""_PATH=" "$MANIFEST" | cut -d= -f2- || true)"
     sym="$(grep "^$key""_SYM=" "$MANIFEST" | cut -d= -f2- || true)"
@@ -2277,6 +2280,71 @@ install_staged_node_bin() {
   mv -f "$tmp_bin" "$dst_bin"
 }
 
+migrate_macos_launchd_plist_exec() {
+  plist_p="$1"
+  new_exec="$2"
+  [ -n "$plist_p" ] && [ -f "$plist_p" ] && [ -n "$new_exec" ] || return 0
+  if [ -n "$ISOLATED_ROOT" ]; then
+    assert_safe_isolated_target "$plist_p" entry
+  fi
+  if [ -x /usr/libexec/PlistBuddy ]; then
+    tmp_p="$plist_p.migrate.tmp.$$"
+    cp -p "$plist_p" "$tmp_p" || return 1
+    if /usr/libexec/PlistBuddy -c "Set :ProgramArguments:0 $new_exec" "$tmp_p" >/dev/null 2>&1 \
+      || { /usr/libexec/PlistBuddy -c "Add :ProgramArguments array" "$tmp_p" >/dev/null 2>&1 \
+        && /usr/libexec/PlistBuddy -c "Add :ProgramArguments:0 string $new_exec" "$tmp_p" >/dev/null 2>&1; }; then
+      chmod 644 "$tmp_p" 2>/dev/null || true
+      mv -f "$tmp_p" "$plist_p" && return 0
+    fi
+    rm -f "$tmp_p" 2>/dev/null || true
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    IMCODES_PLIST_FILE="$plist_p" IMCODES_PLIST_NEW_EXEC="$new_exec" python3 - <<'PY' >/dev/null 2>&1 || return 1
+import os, plistlib
+p = os.environ["IMCODES_PLIST_FILE"]
+new_exec = os.environ["IMCODES_PLIST_NEW_EXEC"]
+with open(p, "rb") as f:
+  data = plistlib.load(f)
+args = data.get("ProgramArguments")
+if isinstance(args, list) and len(args) > 0:
+  args[0] = new_exec
+else:
+  data["ProgramArguments"] = [new_exec]
+tmp = f"{p}.migrate.tmp.{os.getpid()}"
+with open(tmp, "wb") as f:
+  plistlib.dump(data, f, fmt=plistlib.FMT_XML, sort_keys=False)
+os.chmod(tmp, 0o644)
+os.replace(tmp, p)
+PY
+    return 0
+  fi
+  return 0
+}
+
+install_staged_macos_node_app() {
+  src_app="$1"
+  dst_app="$NODE_ROOT/IM.codes Node.app"
+  dst_exe="$dst_app/Contents/MacOS/imcodes-node-macos"
+  [ -d "$src_app" ] && [ -f "$src_app/Contents/MacOS/imcodes-node-macos" ] || return 1
+  if [ -n "$ISOLATED_ROOT" ]; then
+    assert_safe_isolated_target "$dst_app" container
+  fi
+  mkdir -p "$NODE_ROOT"
+  tmp_app="$dst_app.stage.tmp.$$"
+  rm -rf "$tmp_app"
+  if [ -x /usr/bin/ditto ]; then
+    /usr/bin/ditto "$src_app" "$tmp_app" || { rm -rf "$tmp_app"; return 1; }
+  else
+    cp -Rp "$src_app" "$tmp_app" || { rm -rf "$tmp_app"; return 1; }
+  fi
+  chmod 755 "$tmp_app/Contents/MacOS/imcodes-node-macos" 2>/dev/null || true
+  rm -rf "$dst_app"
+  mv -f "$tmp_app" "$dst_app" || { rm -rf "$tmp_app"; return 1; }
+  migrate_macos_launchd_plist_exec "$NODE_SERVICE_PATH" "$dst_exe"
+  migrate_macos_launchd_plist_exec "$NODE_WATCHDOG_SERVICE_PATH" "$dst_exe"
+  return 0
+}
+
 restore_node_bin_from_snapshot() {
   snap_manifest="$SNAPSHOT_DIR/snapshot.env"
   dst_bin="$NODE_ROOT/imcodes-node"
@@ -2331,16 +2399,27 @@ reconcile_controlled_node_binary_posix() {
   fi
 
   if [ "$required_abi" = "absent" ] || { [ "$staged_default_abi" != "unknown" ] && [ "$required_abi" = "$staged_default_abi" ]; }; then
+    if [ "$PLATFORM" = "darwin" ] && [ "$staged_default_abi" = "edge" ] && [ -n "$STAGED_NODE_DIR" ] && [ -d "$STAGED_NODE_DIR/IM.codes Node.app" ]; then
+      install_staged_macos_node_app "$STAGED_NODE_DIR/IM.codes Node.app"
+      return 0
+    fi
     if [ -n "$default_src" ]; then
       install_staged_node_bin "$default_src"
     fi
     return 0
   fi
 
-  if [ "$required_abi" = "edge" ] && [ -n "$edge_src" ]; then
-    install_staged_node_bin "$edge_src"
-    echo "INFO: installed edge controlled-node binary matching credential.json abiProfile=edge" >&2
-    return 0
+  if [ "$required_abi" = "edge" ]; then
+    if [ "$PLATFORM" = "darwin" ] && [ -n "$STAGED_NODE_DIR" ] && [ -d "$STAGED_NODE_DIR/IM.codes Node.app" ]; then
+      install_staged_macos_node_app "$STAGED_NODE_DIR/IM.codes Node.app"
+      echo "INFO: installed edge IM.codes Node.app matching credential.json abiProfile=edge" >&2
+      return 0
+    fi
+    if [ -n "$edge_src" ]; then
+      install_staged_node_bin "$edge_src"
+      echo "INFO: installed edge controlled-node binary matching credential.json abiProfile=edge" >&2
+      return 0
+    fi
   fi
 
   echo "INFO: preserving existing imcodes-node (credential.json abiProfile=$required_abi; stagedDefaultAbi=$staged_default_abi)" >&2
@@ -2490,8 +2569,13 @@ EOF
     chown_target_entry "$DESKTOP_PATH"
   fi
   ensure_user_tree_ownership
-elif [ "$PLATFORM" = "darwin" ] && [ -x "$NODE_ROOT/imcodes-node" ]; then
-  xml_node_root="$(escape_xml_text "$NODE_ROOT")"
+elif [ "$PLATFORM" = "darwin" ] && { [ -x "$NODE_ROOT/IM.codes Node.app/Contents/MacOS/imcodes-node-macos" ] || [ -x "$NODE_ROOT/imcodes-node" ]; }; then
+  if [ -x "$NODE_ROOT/IM.codes Node.app/Contents/MacOS/imcodes-node-macos" ]; then
+    mac_node_exec="$NODE_ROOT/IM.codes Node.app/Contents/MacOS/imcodes-node-macos"
+  else
+    mac_node_exec="$NODE_ROOT/imcodes-node"
+  fi
+  xml_mac_node_exec="$(escape_xml_text "$mac_node_exec")"
   if [ ! -e "$NODE_SERVICE_PATH" ]; then
     mkdir -p "$(dirname -- "$NODE_SERVICE_PATH")"
     cat > "$NODE_SERVICE_PATH.tmp.$$" <<EOF
@@ -2500,7 +2584,7 @@ elif [ "$PLATFORM" = "darwin" ] && [ -x "$NODE_ROOT/imcodes-node" ]; then
 <plist version="1.0">
 <dict>
   <key>Label</key><string>cc.imcodes.node</string>
-  <key>ProgramArguments</key><array><string>$xml_node_root/imcodes-node</string></array>
+  <key>ProgramArguments</key><array><string>$xml_mac_node_exec</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>StandardErrorPath</key><string>/var/log/imcodes-node.err.log</string>
@@ -2509,6 +2593,8 @@ elif [ "$PLATFORM" = "darwin" ] && [ -x "$NODE_ROOT/imcodes-node" ]; then
 </plist>
 EOF
     mv -f "$NODE_SERVICE_PATH.tmp.$$" "$NODE_SERVICE_PATH"
+  elif [ -x "$NODE_ROOT/IM.codes Node.app/Contents/MacOS/imcodes-node-macos" ]; then
+    migrate_macos_launchd_plist_exec "$NODE_SERVICE_PATH" "$mac_node_exec"
   fi
   if [ -n "$NODE_WATCHDOG_SERVICE_PATH" ] && [ ! -e "$NODE_WATCHDOG_SERVICE_PATH" ]; then
     mkdir -p "$(dirname -- "$NODE_WATCHDOG_SERVICE_PATH")"
@@ -2518,7 +2604,7 @@ EOF
 <plist version="1.0">
 <dict>
   <key>Label</key><string>cc.imcodes.node.watchdog</string>
-  <key>ProgramArguments</key><array><string>$xml_node_root/imcodes-node</string><string>--health-watchdog</string></array>
+  <key>ProgramArguments</key><array><string>$xml_mac_node_exec</string><string>--health-watchdog</string></array>
   <key>RunAtLoad</key><true/>
   <key>StartInterval</key><integer>60</integer>
   <key>ProcessType</key><string>Background</string>
@@ -2528,6 +2614,8 @@ EOF
 </plist>
 EOF
     mv -f "$NODE_WATCHDOG_SERVICE_PATH.tmp.$$" "$NODE_WATCHDOG_SERVICE_PATH"
+  elif [ -n "$NODE_WATCHDOG_SERVICE_PATH" ] && [ -x "$NODE_ROOT/IM.codes Node.app/Contents/MacOS/imcodes-node-macos" ]; then
+    migrate_macos_launchd_plist_exec "$NODE_WATCHDOG_SERVICE_PATH" "$mac_node_exec"
   fi
 fi
 

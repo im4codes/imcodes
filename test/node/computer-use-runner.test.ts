@@ -22,6 +22,7 @@ import {
   isFastWindowsCoordinatePointerActionForTest,
   isLinuxSnapBrowserWrapperForTest,
   isSoleMemberPrivateGroupForTest,
+  macosDisclaimedTrampolineCandidatesForTest,
   normalizeBrowserUserAgent,
   normalizeComputerUseErrorForTest,
   normalizeOpenComputerUseParsedResult,
@@ -39,6 +40,9 @@ import {
   buildBrowserUserAgentMetadata,
   findTrustedMacosBrowserSpec,
 } from '../../shared/browser-cdp-config.js';
+import {
+  CONTROLLED_NODE_MACOS_APP_EXECUTABLE_PATH,
+} from '../../shared/controlled-node-macos-app.js';
 
 describe('computer use runner open-computer-use CLI', () => {
   it('bounds accessibility state by default and reports the exact omitted node count', () => {
@@ -1105,8 +1109,14 @@ describe('computer use runner open-computer-use CLI', () => {
   });
 
   it('validates macOS disclaimed browser whitelist and builds RootAqua/NonRoot launch specs', async () => {
+    const candidates = macosDisclaimedTrampolineCandidatesForTest({}, '/tmp');
+    expect(candidates.indexOf(CONTROLLED_NODE_MACOS_APP_EXECUTABLE_PATH)).toBeGreaterThanOrEqual(0);
+    expect(candidates.indexOf(CONTROLLED_NODE_MACOS_APP_EXECUTABLE_PATH)).toBeLessThan(
+      candidates.indexOf('/Library/Application Support/imcodes-node/imcodes-node-macos'),
+    );
+
     const chrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-    const trampoline = '/Library/Application Support/imcodes-node/imcodes-node-macos';
+    const trampoline = CONTROLLED_NODE_MACOS_APP_EXECUTABLE_PATH;
     expect(findTrustedMacosBrowserSpec(chrome)?.bundleId).toBe('com.google.Chrome');
     expect(findTrustedMacosBrowserSpec('/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge')?.teamId).toBe('UBF8T346G9');
     expect(findTrustedMacosBrowserSpec('/Applications/Chromium.app/Contents/MacOS/Chromium')?.bundleId).toBe('org.chromium.Chromium');

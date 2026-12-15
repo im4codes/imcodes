@@ -51,6 +51,9 @@ import {
   buildBrowserUserAgentMetadata,
   findTrustedMacosBrowserSpec,
 } from '../../shared/browser-cdp-config.js';
+import {
+  CONTROLLED_NODE_MACOS_APP_EXECUTABLE_PATH,
+} from '../../shared/controlled-node-macos-app.js';
 import { appleDesignatedRequirement } from '../../shared/macos-code-requirement.js';
 import {
   MACOS_LAUNCHCTL_PATH,
@@ -3167,6 +3170,7 @@ function macosDisclaimedTrampolineCandidates(env: NodeJS.ProcessEnv = process.en
     );
   }
   candidates.push(
+    CONTROLLED_NODE_MACOS_APP_EXECUTABLE_PATH,
     '/Library/Application Support/imcodes-node/imcodes-node-macos',
     '/usr/local/bin/imcodes-node-macos',
     '/usr/local/bin/imcodes-edge',
@@ -5064,6 +5068,7 @@ export async function runComputerUseTool(request: ComputerUseRequest, runContext
 }
 
 export {
+  macosDisclaimedTrampolineCandidates as macosDisclaimedTrampolineCandidatesForTest,
   parseForegroundContextFromListApps as parseForegroundContextFromListAppsForTest,
   parseForegroundContextFromAppState as parseForegroundContextFromAppStateForTest,
 };

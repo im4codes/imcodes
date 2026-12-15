@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -27,6 +28,21 @@ import { probeDesktopInstallEnvironment } from '../../src/node/desktop-installer
 import { buildLinuxInstallers } from '../../scripts/build-linux-installer.mjs';
 // @ts-expect-error ESM script module
 import { buildMacosInstaller, refreshMacosPkgManifest } from '../../scripts/build-macos-installer.mjs';
+// @ts-expect-error ESM script module
+import {
+  assembleAndSignMacosNodeAppBundle,
+  renderMacosNodeAppInfoPlist,
+} from '../../scripts/build-edge-node.mjs';
+// @ts-expect-error ESM script module
+import { generateControlledNodeReleaseManifest } from '../../scripts/generate-controlled-node-manifest.mjs';
+// @ts-expect-error ESM script module
+import {
+  CONTROLLED_NODE_MACOS_APP_ARCHIVE_FILENAME,
+  CONTROLLED_NODE_MACOS_APP_MANIFEST_FILENAME,
+  CONTROLLED_NODE_MACOS_APP_NAME,
+  CONTROLLED_NODE_MACOS_BUNDLE_ID,
+  CONTROLLED_NODE_MACOS_EXECUTABLE_NAME,
+} from '../../shared/controlled-node-macos-app.js';
 // @ts-expect-error ESM script module
 import {
   buildWindowsInstaller,
@@ -4933,6 +4949,210 @@ chmod 755 "$home_arg/.codex/bin/codex" "$home_arg/.local/bin/claude"
         expect(existsSync(c.startSc)).toBe(false);
         expect(existsSync(c.deskSc)).toBe(false);
       }
+    },
+  );
+});
+
+describe('macOS IM.codes Node.app packaging, manifest, and installer reconciliation', () => {
+  it('renders canonical Info.plist fields for IM.codes Node.app', () => {
+    const plist = renderMacosNodeAppInfoPlist('0.2.5');
+    expect(plist).toContain(`<key>CFBundleIdentifier</key>\n  <string>${CONTROLLED_NODE_MACOS_BUNDLE_ID}</string>`);
+    expect(plist).toContain(`<key>CFBundleExecutable</key>\n  <string>${CONTROLLED_NODE_MACOS_EXECUTABLE_NAME}</string>`);
+    expect(plist).toContain('<key>CFBundlePackageType</key>\n  <string>APPL</string>');
+    expect(plist).toContain('<key>LSUIElement</key>\n  <true/>');
+    expect(plist).toContain('<key>LSMinimumSystemVersion</key>\n  <string>12.0</string>');
+  });
+
+  it('adds node-macos-app to controlled-node manifest while preserving bare imcodes-edge-macos', () => {
+    const dir = makeTempDir('imcodes-app-manifest-');
+    const bareBytes = Buffer.from('#!/bin/sh\necho bare\n');
+    writeFileSync(join(dir, 'imcodes-edge-macos'), bareBytes);
+    writeFileSync(
+      join(dir, 'imcodes-edge-macos.manifest.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        build: { version: '0.3.0' },
+        artifact: {
+          fileName: 'imcodes-edge-macos',
+          os: 'mac',
+          arch: 'universal',
+          abiProfile: 'edge',
+          size: bareBytes.length,
+          sha256: createHash('sha256').update(bareBytes).digest('hex'),
+        },
+      }),
+    );
+
+    const withoutApp = generateControlledNodeReleaseManifest({ artifactsDir: dir, version: '0.3.0' });
+    expect(withoutApp.manifest.artifacts['node:mac:universal:edge']?.assetFilename).toBe('imcodes-edge-macos');
+    expect(withoutApp.manifest.artifacts['node-macos-app:mac:universal:edge']).toBeUndefined();
+
+    const zipBytes = Buffer.from('PK\x03\x04fakezip');
+    writeFileSync(join(dir, CONTROLLED_NODE_MACOS_APP_ARCHIVE_FILENAME), zipBytes);
+    writeFileSync(
+      join(dir, CONTROLLED_NODE_MACOS_APP_MANIFEST_FILENAME),
+      JSON.stringify({
+        schemaVersion: 1,
+        build: { version: '0.3.0' },
+        artifact: {
+          fileName: CONTROLLED_NODE_MACOS_APP_ARCHIVE_FILENAME,
+          os: 'mac',
+          arch: 'universal',
+          abiProfile: 'edge',
+          size: zipBytes.length,
+          sha256: createHash('sha256').update(zipBytes).digest('hex'),
+        },
+      }),
+    );
+
+    const withApp = generateControlledNodeReleaseManifest({ artifactsDir: dir, version: '0.3.0' });
+    expect(withApp.manifest.artifacts['node:mac:universal:edge']?.assetFilename).toBe('imcodes-edge-macos');
+    expect(withApp.manifest.artifacts['node-macos-app:mac:universal:edge']).toMatchObject({
+      asset: 'node-macos-app',
+      os: 'mac',
+      arch: 'universal',
+      abiProfile: 'edge',
+      assetFilename: CONTROLLED_NODE_MACOS_APP_ARCHIVE_FILENAME,
+      sizeBytes: zipBytes.length,
+    });
+  });
+
+  it.runIf(process.platform === 'darwin')(
+    'stages IM.codes Node.app in macOS installer, migrates bare edge plists, and rolls back cleanly',
+    async () => {
+      const root = makeTempDir('imcodes-mac-app-inst-');
+      const edgeOutDir = join(root, 'edge-out');
+      mkdirSync(edgeOutDir, { recursive: true });
+      const bareSrc = join(edgeOutDir, 'imcodes-edge-macos');
+      // Copy a real signed Mach-O binary (/bin/echo) or simple executable: assembleAndSignMacosNodeAppBundle ad-hoc signs Mach-O cleanly;
+      // use /bin/sleep? Wait: Mach-O binary in /bin/echo supports `--version`? No, compile a tiny universal/native C stub with cc so `--version` prints 0.4.0!
+      const cSrc = join(root, 'stub.c');
+      writeFileSync(
+        cSrc,
+        '#include <stdio.h>\n#include <string.h>\nint main(int argc, char **argv){ if (argc > 1 && strcmp(argv[1], "--version") == 0) { puts("0.4.0"); return 0; } puts("EDGE_OK"); return 0; }\n',
+      );
+      execFileSync('/usr/bin/cc', [cSrc, '-o', bareSrc]);
+      chmodSync(bareSrc, 0o755);
+
+      const assembled = await assembleAndSignMacosNodeAppBundle({
+        outDir: edgeOutDir,
+        version: '0.4.0',
+        universalBinaryPath: bareSrc,
+        smoke: true,
+      });
+      expect(existsSync(assembled.bundlePath)).toBe(true);
+      expect(existsSync(assembled.archivePath)).toBe(true);
+      expect(existsSync(assembled.manifestPath)).toBe(true);
+      execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', assembled.bundlePath]);
+
+      const runtimeDir = createFakeRuntimeDir(root, 'darwin', '0.4.0');
+      const pkgOutDir = join(root, 'pkg-out');
+      const stageDir = join(root, 'pkg-stage');
+      await buildMacosInstaller({
+        version: '0.4.0',
+        arch: process.arch === 'arm64' ? 'arm64' : 'x64',
+        runtimeDir,
+        edgeNodeExe: bareSrc,
+        edgeNodeApp: assembled.bundlePath,
+        outDir: pkgOutDir,
+        stageDir,
+        emitStageOnly: true,
+      });
+
+      const stagedApp = join(
+        stageDir,
+        'runtime-root',
+        'Library',
+        'Application Support',
+        'imcodes',
+        'controlled-node-staging',
+        CONTROLLED_NODE_MACOS_APP_NAME,
+      );
+      expect(existsSync(join(stagedApp, 'Contents', 'Info.plist'))).toBe(true);
+      expect(existsSync(join(stagedApp, 'Contents', 'MacOS', CONTROLLED_NODE_MACOS_EXECUTABLE_NAME))).toBe(true);
+
+      // Simulate upgrading an existing bare edge installation inside an isolated root
+      const isoRoot = join(root, 'iso-root');
+      const isoHome = join(root, 'iso-home');
+      const nodeSupportDir = join(isoRoot, 'controlled-node');
+      const probeRtDir = join(isoRoot, 'daemon-runtime', 'releases', '0.4.0');
+      mkdirSync(nodeSupportDir, { recursive: true });
+      mkdirSync(probeRtDir, { recursive: true });
+      mkdirSync(join(isoHome, '.imcodes'), { recursive: true });
+      execFileSync('/bin/cp', ['-Rp', `${runtimeDir}/.`, probeRtDir]);
+
+      const oldBareExe = join(nodeSupportDir, 'imcodes-node');
+      copyFileSync(bareSrc, oldBareExe);
+      chmodSync(oldBareExe, 0o755);
+      writeFileSync(
+        join(nodeSupportDir, 'credential.json'),
+        JSON.stringify({ nodeId: '1234567890', token: 'tok', abiProfile: 'edge' }),
+      );
+      const mainPlistPath = join(nodeSupportDir, 'cc.imcodes.node.plist');
+      const wdPlistPath = join(nodeSupportDir, 'cc.imcodes.node.watchdog.plist');
+      const origMainPlist = renderMacosControlledNodeLaunchDaemonPlist(
+        'cc.imcodes.node',
+        oldBareExe,
+      );
+      const origWdPlist = renderMacosControlledNodeWatchdogLaunchDaemonPlist(
+        'cc.imcodes.node.watchdog',
+        oldBareExe,
+      );
+      writeFileSync(mainPlistPath, origMainPlist);
+      writeFileSync(wdPlistPath, origWdPlist);
+
+      // Copy staged controlled-node-staging into isoRoot/controlled-node-staging as installer unpack does
+      const stagedNodeSrc = join(stageDir, 'runtime-root', 'Library', 'Application Support', 'imcodes', 'controlled-node-staging');
+      const isoStagingDir = join(isoRoot, 'controlled-node-staging');
+      execFileSync('/usr/bin/ditto', [stagedNodeSrc, isoStagingDir]);
+
+      const runnerPath = join(stageDir, 'runtime-scripts', 'phase-a-runner.sh');
+      execFileSync('/bin/sh', [
+        runnerPath,
+        '--phase',
+        'preinstall',
+        '--isolated-root',
+        isoRoot,
+        '--home',
+        isoHome,
+        '--probe-runtime-dir',
+        probeRtDir,
+        '--no-service-control',
+      ], { env: { ...process.env, IMCODES_SKIP_AGENT_CLIS: '1' } });
+      execFileSync('/bin/sh', [
+        runnerPath,
+        '--phase',
+        'postinstall',
+        '--isolated-root',
+        isoRoot,
+        '--home',
+        isoHome,
+        '--probe-runtime-dir',
+        probeRtDir,
+        '--no-service-control',
+      ], { env: { ...process.env, IMCODES_SKIP_AGENT_CLIS: '1' } });
+
+      const installedApp = join(nodeSupportDir, CONTROLLED_NODE_MACOS_APP_NAME);
+      const installedAppExe = join(installedApp, 'Contents', 'MacOS', CONTROLLED_NODE_MACOS_EXECUTABLE_NAME);
+      expect(existsSync(installedAppExe)).toBe(true);
+      execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', installedApp]);
+      expect(readFileSync(mainPlistPath, 'utf8')).toContain(installedAppExe);
+      expect(readFileSync(wdPlistPath, 'utf8')).toContain(installedAppExe);
+
+      // Verify rollback removes IM.codes Node.app and restores original bare plists + binary
+      execFileSync('/bin/sh', [
+        runnerPath,
+        '--rollback',
+        '--isolated-root',
+        isoRoot,
+        '--home',
+        isoHome,
+        '--no-service-control',
+      ], { env: { ...process.env, IMCODES_SKIP_AGENT_CLIS: '1' } });
+      expect(existsSync(installedApp)).toBe(false);
+      expect(existsSync(oldBareExe)).toBe(true);
+      expect(readFileSync(mainPlistPath, 'utf8')).toBe(origMainPlist);
+      expect(readFileSync(wdPlistPath, 'utf8')).toBe(origWdPlist);
     },
   );
 });

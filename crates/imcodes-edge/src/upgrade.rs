@@ -1,6 +1,7 @@
 use crate::config::{
-    now_epoch_ms, runtime_arch, runtime_os, ABI_PROFILE_EDGE,
-    CONTROLLED_NODE_UPGRADE_BACKUP_SUFFIX, EdgeConfig,
+    macos_app_bundle_root_for_executable, macos_node_app_bundle_executable,
+    macos_node_app_config, now_epoch_ms, runtime_arch,
+    runtime_os, ABI_PROFILE_EDGE, CONTROLLED_NODE_UPGRADE_BACKUP_SUFFIX, EdgeConfig,
 };
 use crate::enrollment::{
     atomic_write_bytes, atomic_write_json, normalize_server_origin, sha256_hex,
@@ -156,6 +157,14 @@ pub fn build_upgrade_blocked_message(reason: &str, target_version: Option<&str>)
 }
 
 pub fn manifest_path_for_executable(exe: &Path) -> PathBuf {
+    if let Some(bundle_root) = macos_app_bundle_root_for_executable(exe) {
+        if let Some(parent) = bundle_root.parent() {
+            return parent.join(format!(
+                "{}.manifest.json",
+                macos_node_app_config().executable_name
+            ));
+        }
+    }
     PathBuf::from(format!("{}.manifest.json", exe.display()))
 }
 
@@ -2025,6 +2034,227 @@ pub fn render_macos_upgrader_plist(label: &str, script_path: &Path, log_path: &P
 }
 
 #[allow(dead_code)]
+pub fn rewrite_macos_plist_program_executable(
+    plist_xml: &str,
+    new_exe: &Path,
+) -> Result<String, String> {
+    let key_idx = plist_xml
+        .find("<key>ProgramArguments</key>")
+        .ok_or_else(|| "plist_missing_program_arguments".to_string())?;
+    let after_key = &plist_xml[key_idx + "<key>ProgramArguments</key>".len()..];
+    let array_rel = after_key
+        .find("<array>")
+        .ok_or_else(|| "plist_missing_program_arguments_array".to_string())?;
+    let after_array = &after_key[array_rel + "<array>".len()..];
+    let array_end_rel = after_array
+        .find("</array>")
+        .ok_or_else(|| "plist_missing_program_arguments_array_end".to_string())?;
+    let array_body = &after_array[..array_end_rel];
+    let first_start_rel = array_body
+        .find("<string>")
+        .ok_or_else(|| "plist_missing_program_arguments_first_string".to_string())?;
+    let after_first_open = &array_body[first_start_rel + "<string>".len()..];
+    let first_end_rel = after_first_open
+        .find("</string>")
+        .ok_or_else(|| "plist_missing_program_arguments_first_string_end".to_string())?;
+
+    let prefix_end = key_idx
+        + "<key>ProgramArguments</key>".len()
+        + array_rel
+        + "<array>".len()
+        + first_start_rel
+        + "<string>".len();
+    let suffix_start = prefix_end + first_end_rel;
+    let escaped_exe = escape_xml_text(&new_exe.to_string_lossy());
+
+    let mut out = String::with_capacity(plist_xml.len() + escaped_exe.len());
+    out.push_str(&plist_xml[..prefix_end]);
+    out.push_str(&escaped_exe);
+    out.push_str(&plist_xml[suffix_start..]);
+    Ok(out)
+}
+
+fn parse_unzip_z_entry(line: &str) -> Option<(&str, &str)> {
+    let mut chars = line.char_indices().peekable();
+    let mut field = 0usize;
+    let mut perm_token: Option<&str> = None;
+    while field < 8 {
+        while matches!(chars.peek(), Some((_, ch)) if ch.is_whitespace()) {
+            chars.next();
+        }
+        let start = chars.peek()?.0;
+        while matches!(chars.peek(), Some((_, ch)) if !ch.is_whitespace()) {
+            chars.next();
+        }
+        let end = chars.peek().map(|&(idx, _)| idx).unwrap_or(line.len());
+        let token = &line[start..end];
+        if field == 0 {
+            if token.len() < 10
+                || !matches!(
+                    token.as_bytes()[0],
+                    b'-' | b'd' | b'l' | b'c' | b'b' | b'p' | b's' | b'?'
+                )
+            {
+                return None;
+            }
+            perm_token = Some(token);
+        }
+        field += 1;
+    }
+    while matches!(chars.peek(), Some((_, ch)) if ch.is_whitespace()) {
+        chars.next();
+    }
+    let path_start = chars.peek()?.0;
+    Some((perm_token?, &line[path_start..]))
+}
+
+#[allow(dead_code)]
+pub fn verify_safe_macos_node_app_zip_listing(
+    zip_list_output: &str,
+    expected_app_name: &str,
+    expected_executable_name: &str,
+) -> Result<(), String> {
+    let expected_exe_rel = format!("{expected_app_name}/Contents/MacOS/{expected_executable_name}");
+    let expected_plist_rel = format!("{expected_app_name}/Contents/Info.plist");
+    let mut found_exe = false;
+    let mut found_plist = false;
+    let mut saw_any = false;
+
+    for raw_line in zip_list_output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty()
+            || line.starts_with("Archive:")
+            || line.starts_with("Zip file size:")
+            || (line.contains("bytes uncompressed") && line.contains("bytes compressed"))
+        {
+            continue;
+        }
+        let (perm_token, rel_path) = if let Some((perms, path_part)) = parse_unzip_z_entry(line) {
+            (Some(perms), path_part)
+        } else {
+            (None, line)
+        };
+        saw_any = true;
+        if let Some(perms) = perm_token {
+            if perms.starts_with('l') {
+                return Err(format!("macos_app_zip_symlink_entry:{rel_path}"));
+            }
+            if !perms.starts_with('-') && !perms.starts_with('d') {
+                return Err(format!("macos_app_zip_special_entry:{rel_path}"));
+            }
+        }
+        let clean = rel_path.trim_end_matches('/');
+        if clean.is_empty() {
+            continue;
+        }
+        if clean.starts_with('/') || clean.contains('\\') {
+            return Err(format!("macos_app_zip_unsafe_path:{rel_path}"));
+        }
+        let mut segments = clean.split('/');
+        let first_seg = segments.next().unwrap_or("");
+        if first_seg != expected_app_name {
+            return Err(format!("macos_app_zip_unexpected_root:{rel_path}"));
+        }
+        for seg in segments {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return Err(format!("macos_app_zip_traversal:{rel_path}"));
+            }
+        }
+        if clean == expected_exe_rel {
+            found_exe = true;
+        } else if clean == expected_plist_rel {
+            found_plist = true;
+        }
+    }
+
+    if !saw_any || !found_exe || !found_plist {
+        return Err("macos_app_zip_missing_bundle_payload".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn extract_and_verify_macos_node_app_archive(
+    archive_path: &Path,
+    extract_dir: &Path,
+    expected_version: &str,
+) -> Result<(PathBuf, PathBuf, String), String> {
+    let app_cfg = macos_node_app_config();
+    let list_out = std::process::Command::new("/usr/bin/unzip")
+        .args(["-Z"])
+        .arg(archive_path)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("macos_app_zip_inspect_failed:{e}"))?;
+    if !list_out.status.success() {
+        return Err(format!(
+            "macos_app_zip_inspect_status:{}",
+            list_out.status
+        ));
+    }
+    let listing = String::from_utf8_lossy(&list_out.stdout);
+    verify_safe_macos_node_app_zip_listing(
+        &listing,
+        &app_cfg.macos_app_name,
+        &app_cfg.executable_name,
+    )?;
+
+    fs::create_dir_all(extract_dir).map_err(|e| format!("mkdir_extract:{e}"))?;
+    let ditto_out = std::process::Command::new("/usr/bin/ditto")
+        .args(["-x", "-k"])
+        .arg(archive_path)
+        .arg(extract_dir)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("macos_app_ditto_extract:{e}"))?;
+    if !ditto_out.status.success() {
+        return Err(format!(
+            "macos_app_ditto_extract_failed:{}",
+            String::from_utf8_lossy(&ditto_out.stderr).trim()
+        ));
+    }
+
+    let bundle_dir = extract_dir.join(&app_cfg.macos_app_name);
+    let info_plist_path = bundle_dir.join("Contents").join("Info.plist");
+    let exe_path = macos_node_app_bundle_executable(&bundle_dir);
+    let info_xml = fs::read_to_string(&info_plist_path)
+        .map_err(|e| format!("read_extracted_info_plist:{e}"))?;
+    if !info_xml.contains(&format!("<string>{}</string>", app_cfg.bundle_identifier))
+        || !info_xml.contains("<key>LSUIElement</key>")
+        || !info_xml.contains(&format!("<string>{}</string>", app_cfg.executable_name))
+    {
+        return Err("macos_app_info_plist_invalid".to_string());
+    }
+    if !exe_path.is_file() {
+        return Err("macos_app_executable_missing".to_string());
+    }
+
+    let cs_out = std::process::Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(&bundle_dir)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("macos_app_codesign_verify:{e}"))?;
+    if !cs_out.status.success() {
+        return Err("codesign_verify_failed".to_string());
+    }
+
+    probe_binary_version(&exe_path, expected_version, DEFAULT_VERSION_PROBE_TIMEOUT_MS)?;
+    let exe_bytes = fs::read(&exe_path).map_err(|e| format!("read_extracted_exe:{e}"))?;
+    let exe_sha256 = sha256_hex(&exe_bytes);
+    Ok((bundle_dir, exe_path, exe_sha256))
+}
+
+#[allow(dead_code)]
+pub struct MacosLaunchdBundleMigration<'a> {
+    pub old_exe: &'a Path,
+    pub target_app_bundle: &'a Path,
+    pub staged_app_bundle: &'a Path,
+    pub staged_plist_path: Option<&'a Path>,
+    pub staged_watchdog_plist_path: Option<&'a Path>,
+}
+
+#[allow(dead_code)]
 pub struct MacosLaunchdUpgradeScriptInput<'a> {
     pub ctx: &'a MacosLaunchdContext,
     pub target_exe: &'a Path,
@@ -2044,6 +2274,14 @@ pub struct MacosLaunchdUpgradeScriptInput<'a> {
 
 #[allow(dead_code)]
 pub fn render_macos_launchd_upgrade_script(input: &MacosLaunchdUpgradeScriptInput<'_>) -> String {
+    render_macos_launchd_upgrade_script_with_bundle(input, None)
+}
+
+#[allow(dead_code)]
+pub fn render_macos_launchd_upgrade_script_with_bundle(
+    input: &MacosLaunchdUpgradeScriptInput<'_>,
+    bundle_migration: Option<&MacosLaunchdBundleMigration<'_>>,
+) -> String {
     let backup_exe = format!(
         "{}{}",
         input.target_exe.display(),
@@ -2054,11 +2292,37 @@ pub fn render_macos_launchd_upgrade_script(input: &MacosLaunchdUpgradeScriptInpu
         input.manifest_path.display(),
         CONTROLLED_NODE_UPGRADE_BACKUP_SUFFIX
     );
+    let old_exe_str = bundle_migration
+        .map(|m| m.old_exe.to_string_lossy().into_owned())
+        .unwrap_or_else(|| input.target_exe.to_string_lossy().into_owned());
+    let target_app_str = bundle_migration
+        .map(|m| m.target_app_bundle.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let staged_app_str = bundle_migration
+        .map(|m| m.staged_app_bundle.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let app_backup_str = bundle_migration
+        .map(|m| format!("{}{}", m.target_app_bundle.display(), CONTROLLED_NODE_UPGRADE_BACKUP_SUFFIX))
+        .unwrap_or_default();
+    let plist_backup_str = format!("{}{}", input.ctx.plist_path.display(), CONTROLLED_NODE_UPGRADE_BACKUP_SUFFIX);
+    let src_plist_str = bundle_migration
+        .and_then(|m| m.staged_plist_path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let wd_label = input.ctx.watchdog_label.as_deref().unwrap_or("");
     let wd_plist = input
         .ctx
         .watchdog_plist_path
         .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let wd_plist_backup_str = if wd_plist.is_empty() {
+        String::new()
+    } else {
+        format!("{wd_plist}{CONTROLLED_NODE_UPGRADE_BACKUP_SUFFIX}")
+    };
+    let src_wd_plist_str = bundle_migration
+        .and_then(|m| m.staged_watchdog_plist_path)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     let helper_plist = input
@@ -2070,8 +2334,12 @@ pub fn render_macos_launchd_upgrade_script(input: &MacosLaunchdUpgradeScriptInpu
         "#!/bin/sh".to_string(),
         "set +e".to_string(),
         format!("IMCODES_DST={}", sh_single_quote(&input.target_exe.to_string_lossy())),
+        format!("IMCODES_OLD_DST={}", sh_single_quote(&old_exe_str)),
         format!("IMCODES_SRC={}", sh_single_quote(&input.staged_bin.to_string_lossy())),
         format!("IMCODES_BACKUP={}", sh_single_quote(&backup_exe)),
+        format!("IMCODES_APP_DST={}", sh_single_quote(&target_app_str)),
+        format!("IMCODES_APP_SRC={}", sh_single_quote(&staged_app_str)),
+        format!("IMCODES_APP_BACKUP={}", sh_single_quote(&app_backup_str)),
         format!("IMCODES_MANIFEST={}", sh_single_quote(&input.manifest_path.to_string_lossy())),
         format!("IMCODES_MANIFEST_BACKUP={}", sh_single_quote(&backup_manifest)),
         format!("IMCODES_SRC_MANIFEST={}", sh_single_quote(&input.staged_manifest_path.to_string_lossy())),
@@ -2082,8 +2350,12 @@ pub fn render_macos_launchd_upgrade_script(input: &MacosLaunchdUpgradeScriptInpu
         format!("IMCODES_DOMAIN={}", sh_single_quote(&input.ctx.domain)),
         format!("IMCODES_LABEL={}", sh_single_quote(&input.ctx.label)),
         format!("IMCODES_PLIST={}", sh_single_quote(&input.ctx.plist_path.to_string_lossy())),
+        format!("IMCODES_PLIST_BACKUP={}", sh_single_quote(&plist_backup_str)),
+        format!("IMCODES_SRC_PLIST={}", sh_single_quote(&src_plist_str)),
         format!("IMCODES_WD_LABEL={}", sh_single_quote(wd_label)),
         format!("IMCODES_WD_PLIST={}", sh_single_quote(&wd_plist)),
+        format!("IMCODES_WD_PLIST_BACKUP={}", sh_single_quote(&wd_plist_backup_str)),
+        format!("IMCODES_SRC_WD_PLIST={}", sh_single_quote(&src_wd_plist_str)),
         format!("IMCODES_HELPER_LABEL={}", sh_single_quote(input.helper_label)),
         format!("IMCODES_HELPER_PLIST={}", sh_single_quote(&helper_plist)),
         format!("IMCODES_VER={}", sh_single_quote(input.target_version)),
@@ -2093,6 +2365,10 @@ pub fn render_macos_launchd_upgrade_script(input: &MacosLaunchdUpgradeScriptInpu
         "IMCODES_WD_PAUSED=0".to_string(),
         "IMCODES_MAIN_STOPPED=0".to_string(),
         "IMCODES_BACKED_UP=0".to_string(),
+        "IMCODES_APP_BACKED_UP=0".to_string(),
+        "IMCODES_APP_SWAPPED=0".to_string(),
+        "IMCODES_PLIST_BACKED_UP=0".to_string(),
+        "IMCODES_WD_PLIST_BACKED_UP=0".to_string(),
         "IMCODES_MANIFEST_BACKED_UP=0".to_string(),
         "IMCODES_MANIFEST_COMMITTED=0".to_string(),
         r#"imcodes_wall_ms() { echo $(( $(date +%s) * 1000 )); }
@@ -2125,16 +2401,20 @@ imcodes_realpath() {
   )
 }
 imcodes_pid_matches_target() {
-  # $1 pid: confirm either the launchd unit currently owns $1 OR ps executable comm matches $IMCODES_DST
+  # $1 pid: confirm either the launchd unit currently owns $1 OR ps executable comm matches $IMCODES_DST or $IMCODES_OLD_DST
   case "$1" in ''|*[!0-9]*|0|1) return 1;; esac
   unit_pid=$(imcodes_launchd_pid)
   if [ "$unit_pid" = "$1" ]; then return 0; fi
   comm_path=$(ps -p "$1" -o comm= 2>/dev/null || true)
   [ -n "$comm_path" ] || return 1
-  if [ "$comm_path" = "$IMCODES_DST" ]; then return 0; fi
+  if [ "$comm_path" = "$IMCODES_DST" ] || [ "$comm_path" = "$IMCODES_OLD_DST" ]; then return 0; fi
   real_comm=$(imcodes_realpath "$comm_path")
   real_dst=$(imcodes_realpath "$IMCODES_DST")
-  [ -n "$real_comm" ] && [ -n "$real_dst" ] && [ "$real_comm" = "$real_dst" ] && return 0
+  real_old=$(imcodes_realpath "$IMCODES_OLD_DST")
+  if [ -n "$real_comm" ]; then
+    [ -n "$real_dst" ] && [ "$real_comm" = "$real_dst" ] && return 0
+    [ -n "$real_old" ] && [ "$real_comm" = "$real_old" ] && return 0
+  fi
   return 1
 }
 imcodes_wait_unit_stopped_and_pid_exit() {
@@ -2187,13 +2467,31 @@ imcodes_start_main() {
   return 0
 }
 imcodes_verify_staged() {
-  [ -f "$IMCODES_SRC" ] || { echo "staged_binary_missing"; return 1; }
-  if [ -n "$IMCODES_SHA" ] && [ "$(imcodes_sha256 "$IMCODES_SRC")" != "$IMCODES_SHA" ]; then
-    echo "staged_sha256_mismatch"; return 1
-  fi
-  chmod 755 "$IMCODES_SRC" 2>/dev/null || true
-  if file -b "$IMCODES_SRC" 2>/dev/null | grep -q 'Mach-O'; then
-    codesign --verify --strict "$IMCODES_SRC" >/dev/null 2>&1 || { echo "codesign_verify_failed"; return 1; }
+  if [ -n "$IMCODES_APP_SRC" ]; then
+    [ -d "$IMCODES_APP_SRC" ] || { echo "staged_app_missing"; return 1; }
+    [ -f "$IMCODES_SRC" ] || { echo "staged_binary_missing"; return 1; }
+    if [ -n "$IMCODES_SHA" ] && [ "$(imcodes_sha256 "$IMCODES_SRC")" != "$IMCODES_SHA" ]; then
+      echo "staged_sha256_mismatch"; return 1
+    fi
+    [ -x "$IMCODES_SRC" ] || chmod 755 "$IMCODES_SRC" 2>/dev/null || true
+    if file -b "$IMCODES_SRC" 2>/dev/null | grep -q 'Mach-O'; then
+      codesign --verify --deep --strict "$IMCODES_APP_SRC" >/dev/null 2>&1 || { echo "codesign_verify_failed"; return 1; }
+    fi
+    if [ -n "$IMCODES_SRC_PLIST" ] && [ ! -f "$IMCODES_SRC_PLIST" ]; then
+      echo "staged_plist_missing"; return 1
+    fi
+    if [ -n "$IMCODES_SRC_WD_PLIST" ] && [ ! -f "$IMCODES_SRC_WD_PLIST" ]; then
+      echo "staged_wd_plist_missing"; return 1
+    fi
+  else
+    [ -f "$IMCODES_SRC" ] || { echo "staged_binary_missing"; return 1; }
+    if [ -n "$IMCODES_SHA" ] && [ "$(imcodes_sha256 "$IMCODES_SRC")" != "$IMCODES_SHA" ]; then
+      echo "staged_sha256_mismatch"; return 1
+    fi
+    chmod 755 "$IMCODES_SRC" 2>/dev/null || true
+    if file -b "$IMCODES_SRC" 2>/dev/null | grep -q 'Mach-O'; then
+      codesign --verify --strict "$IMCODES_SRC" >/dev/null 2>&1 || { echo "codesign_verify_failed"; return 1; }
+    fi
   fi
   ver=$("$IMCODES_SRC" --version 2>/dev/null | tr -d '\r\n')
   [ $? -eq 0 ] || { echo "version_probe_failed"; return 1; }
@@ -2201,6 +2499,12 @@ imcodes_verify_staged() {
     echo "version_probe_mismatch"; return 1
   fi
   return 0
+}
+imcodes_copy_dir_preserve() {
+  if [ -x /usr/bin/ditto ]; then
+    /usr/bin/ditto "$1" "$2" 2>/dev/null && return 0
+  fi
+  cp -Rp "$1" "$2" 2>/dev/null
 }
 imcodes_cleanup() {
   if [ "$IMCODES_WD_PAUSED" = "1" ] && [ -n "$IMCODES_WD_PLIST" ] && [ -f "$IMCODES_WD_PLIST" ]; then
@@ -2218,7 +2522,7 @@ imcodes_rollback() {
   # $1 reason
   rb_reason="$1"
   if ! imcodes_bootout_main; then
-    # Stop invariant violated: do NOT overwrite binary/manifest or launchctl start while old/new process
+    # Stop invariant violated: do NOT overwrite binary/bundle/plist/manifest or launchctl start while old/new process
     # may still be running; preserve backup on disk and surface failure cleanly.
     fid="rb-$(date +%s)-$$"
     imcodes_write_result false false "$rb_reason:stop_failed" "$fid" || true
@@ -2227,7 +2531,43 @@ imcodes_rollback() {
   fi
   rolled="false"
   should_start=0
-  if [ "$IMCODES_BACKED_UP" = "1" ] && [ -f "$IMCODES_BACKUP" ]; then
+  if [ -n "$IMCODES_APP_DST" ]; then
+    plist_ok=1
+    if [ "$IMCODES_PLIST_BACKED_UP" = "1" ] && [ -f "$IMCODES_PLIST_BACKUP" ]; then
+      cp -p "$IMCODES_PLIST_BACKUP" "$IMCODES_PLIST.rb.$$" 2>/dev/null && mv -f "$IMCODES_PLIST.rb.$$" "$IMCODES_PLIST" 2>/dev/null || {
+        rm -f -- "$IMCODES_PLIST.rb.$$" 2>/dev/null || true
+        plist_ok=0
+      }
+    fi
+    if [ "$IMCODES_WD_PLIST_BACKED_UP" = "1" ] && [ -f "$IMCODES_WD_PLIST_BACKUP" ]; then
+      cp -p "$IMCODES_WD_PLIST_BACKUP" "$IMCODES_WD_PLIST.rb.$$" 2>/dev/null && mv -f "$IMCODES_WD_PLIST.rb.$$" "$IMCODES_WD_PLIST" 2>/dev/null || {
+        rm -f -- "$IMCODES_WD_PLIST.rb.$$" 2>/dev/null || true
+        plist_ok=0
+      }
+    fi
+    if [ "$IMCODES_APP_BACKED_UP" = "1" ] && [ -d "$IMCODES_APP_BACKUP" ]; then
+      rm -rf -- "$IMCODES_APP_DST" 2>/dev/null || true
+      if mv -f "$IMCODES_APP_BACKUP" "$IMCODES_APP_DST" 2>/dev/null && [ "$plist_ok" = "1" ]; then
+        rolled="true"
+        should_start=1
+      fi
+    elif [ "$IMCODES_APP_SWAPPED" = "1" ]; then
+      rm -rf -- "$IMCODES_APP_DST" 2>/dev/null || true
+      if [ -f "$IMCODES_OLD_DST" ] && [ "$plist_ok" = "1" ]; then
+        rolled="true"
+        should_start=1
+      fi
+    elif [ "$IMCODES_MAIN_STOPPED" = "1" ] && [ -f "$IMCODES_OLD_DST" ] && [ "$plist_ok" = "1" ]; then
+      should_start=1
+    fi
+    if [ "$rolled" = "true" ] && [ "$IMCODES_MANIFEST_COMMITTED" = "1" ]; then
+      if [ "$IMCODES_MANIFEST_BACKED_UP" = "1" ] && [ -f "$IMCODES_MANIFEST_BACKUP" ]; then
+        mv -f "$IMCODES_MANIFEST_BACKUP" "$IMCODES_MANIFEST" 2>/dev/null || true
+      else
+        rm -f -- "$IMCODES_MANIFEST" 2>/dev/null || true
+      fi
+    fi
+  elif [ "$IMCODES_BACKED_UP" = "1" ] && [ -f "$IMCODES_BACKUP" ]; then
     if (ln -f "$IMCODES_BACKUP" "$IMCODES_DST.rollback" 2>/dev/null || cp -p "$IMCODES_BACKUP" "$IMCODES_DST.rollback") && \
       mv -f "$IMCODES_DST.rollback" "$IMCODES_DST"; then
       rolled="true"
@@ -2261,7 +2601,7 @@ if [ $? -ne 0 ]; then
   imcodes_write_result false false "$preflight_err" "$fid" || true
   if [ -n "$IMCODES_OLD_PID" ] && imcodes_pid_matches_target "$IMCODES_OLD_PID" && kill -0 "$IMCODES_OLD_PID" 2>/dev/null; then
     :
-  elif [ -z "$(imcodes_launchd_pid)" ] && [ -f "$IMCODES_DST" ]; then
+  elif [ -z "$(imcodes_launchd_pid)" ] && { [ -f "$IMCODES_OLD_DST" ] || [ -f "$IMCODES_DST" ]; }; then
     if launchctl print "$IMCODES_DOMAIN/$IMCODES_LABEL" >/dev/null 2>&1; then
       launchctl kickstart -k "$IMCODES_DOMAIN/$IMCODES_LABEL" >/dev/null 2>&1 || imcodes_start_main || true
     else
@@ -2287,14 +2627,7 @@ imcodes_bootout_main || {
   imcodes_rollback "main_bootout_failed"; exit 1
 }
 
-# Phase 3: Backup binary & manifest before atomic swap
-if [ -f "$IMCODES_DST" ]; then
-  rm -f -- "$IMCODES_BACKUP" 2>/dev/null || true
-  (ln -f "$IMCODES_DST" "$IMCODES_BACKUP" 2>/dev/null || cp -p "$IMCODES_DST" "$IMCODES_BACKUP") || {
-    imcodes_rollback "backup_failed"; exit 1
-  }
-  IMCODES_BACKED_UP=1
-fi
+# Phase 3: Backup binary/bundle, plists & manifest before atomic swap
 if [ -f "$IMCODES_MANIFEST" ]; then
   rm -f -- "$IMCODES_MANIFEST_BACKUP" 2>/dev/null || true
   cp -p "$IMCODES_MANIFEST" "$IMCODES_MANIFEST_BACKUP" || {
@@ -2303,21 +2636,87 @@ if [ -f "$IMCODES_MANIFEST" ]; then
   IMCODES_MANIFEST_BACKED_UP=1
 fi
 
-pending="$IMCODES_DST.pending-$$"
-cp -f "$IMCODES_SRC" "$pending" && chmod 755 "$pending" || {
-  rm -f -- "$pending" 2>/dev/null || true
-  imcodes_rollback "stage_copy_failed"; exit 1
-}
-if file -b "$pending" 2>/dev/null | grep -q 'Mach-O'; then
-  codesign --verify --strict "$pending" >/dev/null 2>&1 || {
+if [ -n "$IMCODES_APP_DST" ]; then
+  if [ -d "$IMCODES_APP_DST" ]; then
+    rm -rf -- "$IMCODES_APP_BACKUP" 2>/dev/null || true
+    mv -f "$IMCODES_APP_DST" "$IMCODES_APP_BACKUP" || {
+      imcodes_rollback "app_backup_failed"; exit 1
+    }
+    IMCODES_APP_BACKED_UP=1
+  fi
+  if [ -n "$IMCODES_SRC_PLIST" ] && [ -f "$IMCODES_PLIST" ]; then
+    rm -f -- "$IMCODES_PLIST_BACKUP" 2>/dev/null || true
+    cp -p "$IMCODES_PLIST" "$IMCODES_PLIST_BACKUP" || {
+      imcodes_rollback "plist_backup_failed"; exit 1
+    }
+    IMCODES_PLIST_BACKED_UP=1
+  fi
+  if [ -n "$IMCODES_SRC_WD_PLIST" ] && [ -n "$IMCODES_WD_PLIST" ] && [ -f "$IMCODES_WD_PLIST" ]; then
+    rm -f -- "$IMCODES_WD_PLIST_BACKUP" 2>/dev/null || true
+    cp -p "$IMCODES_WD_PLIST" "$IMCODES_WD_PLIST_BACKUP" || {
+      imcodes_rollback "wd_plist_backup_failed"; exit 1
+    }
+    IMCODES_WD_PLIST_BACKED_UP=1
+  fi
+
+  pending_app="$IMCODES_APP_DST.pending-$$"
+  rm -rf -- "$pending_app" 2>/dev/null || true
+  imcodes_copy_dir_preserve "$IMCODES_APP_SRC" "$pending_app" || {
+    rm -rf -- "$pending_app" 2>/dev/null || true
+    imcodes_rollback "stage_app_copy_failed"; exit 1
+  }
+  pending_app_exe="$pending_app/Contents/MacOS/$(basename "$IMCODES_DST")"
+  [ -x "$pending_app_exe" ] || chmod 755 "$pending_app_exe" 2>/dev/null || true
+  if file -b "$pending_app_exe" 2>/dev/null | grep -q 'Mach-O'; then
+    codesign --verify --deep --strict "$pending_app" >/dev/null 2>&1 || {
+      rm -rf -- "$pending_app" 2>/dev/null || true
+      imcodes_rollback "pending_codesign_failed"; exit 1
+    }
+  fi
+  mv -f "$pending_app" "$IMCODES_APP_DST" || {
+    rm -rf -- "$pending_app" 2>/dev/null || true
+    imcodes_rollback "atomic_app_swap_failed"; exit 1
+  }
+  IMCODES_APP_SWAPPED=1
+
+  if [ -n "$IMCODES_SRC_PLIST" ]; then
+    pending_plist="$IMCODES_PLIST.pending-$$"
+    (cp -f "$IMCODES_SRC_PLIST" "$pending_plist" && chmod 644 "$pending_plist" && mv -f "$pending_plist" "$IMCODES_PLIST") || {
+      rm -f -- "$pending_plist" 2>/dev/null || true
+      imcodes_rollback "plist_swap_failed"; exit 1
+    }
+  fi
+  if [ -n "$IMCODES_SRC_WD_PLIST" ] && [ -n "$IMCODES_WD_PLIST" ]; then
+    pending_wd="$IMCODES_WD_PLIST.pending-$$"
+    (cp -f "$IMCODES_SRC_WD_PLIST" "$pending_wd" && chmod 644 "$pending_wd" && mv -f "$pending_wd" "$IMCODES_WD_PLIST") || {
+      rm -f -- "$pending_wd" 2>/dev/null || true
+      imcodes_rollback "wd_plist_swap_failed"; exit 1
+    }
+  fi
+else
+  if [ -f "$IMCODES_DST" ]; then
+    rm -f -- "$IMCODES_BACKUP" 2>/dev/null || true
+    (ln -f "$IMCODES_DST" "$IMCODES_BACKUP" 2>/dev/null || cp -p "$IMCODES_DST" "$IMCODES_BACKUP") || {
+      imcodes_rollback "backup_failed"; exit 1
+    }
+    IMCODES_BACKED_UP=1
+  fi
+  pending="$IMCODES_DST.pending-$$"
+  cp -f "$IMCODES_SRC" "$pending" && chmod 755 "$pending" || {
     rm -f -- "$pending" 2>/dev/null || true
-    imcodes_rollback "pending_codesign_failed"; exit 1
+    imcodes_rollback "stage_copy_failed"; exit 1
+  }
+  if file -b "$pending" 2>/dev/null | grep -q 'Mach-O'; then
+    codesign --verify --strict "$pending" >/dev/null 2>&1 || {
+      rm -f -- "$pending" 2>/dev/null || true
+      imcodes_rollback "pending_codesign_failed"; exit 1
+    }
+  fi
+  mv -f "$pending" "$IMCODES_DST" || {
+    rm -f -- "$pending" 2>/dev/null || true
+    imcodes_rollback "atomic_swap_failed"; exit 1
   }
 fi
-mv -f "$pending" "$IMCODES_DST" || {
-  rm -f -- "$pending" 2>/dev/null || true
-  imcodes_rollback "atomic_swap_failed"; exit 1
-}
 
 # Phase 4: Start updated unit & confirm launchd PID + fresh health-lease across stability window
 rm -f -- "$IMCODES_LEASE" "$IMCODES_LIVENESS" 2>/dev/null || true
@@ -2368,7 +2767,14 @@ if ! imcodes_write_result true false "" ""; then
   imcodes_rollback "result_commit_failed"
   exit 1
 fi
-rm -f -- "$IMCODES_BACKUP" "$IMCODES_MANIFEST_BACKUP" 2>/dev/null || true
+rm -f -- "$IMCODES_BACKUP" "$IMCODES_MANIFEST_BACKUP" "$IMCODES_PLIST_BACKUP" "$IMCODES_WD_PLIST_BACKUP" 2>/dev/null || true
+if [ -n "$IMCODES_APP_BACKUP" ]; then rm -rf -- "$IMCODES_APP_BACKUP" 2>/dev/null || true; fi
+if [ -n "$IMCODES_APP_DST" ] && [ -n "$IMCODES_OLD_DST" ] && [ "$IMCODES_OLD_DST" != "$IMCODES_DST" ]; then
+  case "$IMCODES_OLD_DST" in
+    "$IMCODES_APP_DST"/*) :;;
+    *) rm -f -- "$IMCODES_OLD_DST" 2>/dev/null || true;;
+  esac
+fi
 imcodes_cleanup
 exit 0"#
             .to_string(),
@@ -2660,7 +3066,7 @@ fn launch_windows_self_upgrade(
 
 #[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
-pub fn launch_macos_launchd_upgrade_with(
+pub fn launch_macos_launchd_upgrade_with_bundle(
     ctx: &MacosLaunchdContext,
     cfg: &EdgeConfig,
     current_exe: &Path,
@@ -2670,6 +3076,7 @@ pub fn launch_macos_launchd_upgrade_with(
     manifest: &ArtifactManifest,
     target_version: &str,
     expected_sha256: &str,
+    bundle_migration: Option<&MacosLaunchdBundleMigration<'_>>,
     run_launchctl: &dyn Fn(&[&str]) -> Result<(), String>,
     spawn_detached: &dyn Fn(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -2687,14 +3094,25 @@ pub fn launch_macos_launchd_upgrade_with(
                 .as_ref()
                 .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("Mach-O"))
             {
-                let cs_ok = std::process::Command::new("/usr/bin/codesign")
-                    .args(["--verify", "--strict"])
-                    .arg(staged_bin)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .is_ok_and(|s| s.success());
+                let cs_ok = if let Some(m) = bundle_migration {
+                    std::process::Command::new("/usr/bin/codesign")
+                        .args(["--verify", "--deep", "--strict"])
+                        .arg(m.staged_app_bundle)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .is_ok_and(|s| s.success())
+                } else {
+                    std::process::Command::new("/usr/bin/codesign")
+                        .args(["--verify", "--strict"])
+                        .arg(staged_bin)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .is_ok_and(|s| s.success())
+                };
                 if !cs_ok {
                     return Err("codesign_verify_failed".to_string());
                 }
@@ -2714,22 +3132,25 @@ pub fn launch_macos_launchd_upgrade_with(
     let liveness_lease_path = cfg.liveness_lease_path();
     let upgrade_result_path = cfg.upgrade_result_path();
 
-    let script = render_macos_launchd_upgrade_script(&MacosLaunchdUpgradeScriptInput {
-        ctx,
-        target_exe: current_exe,
-        staged_bin,
-        manifest_path,
-        staged_manifest_path: &staged_manifest_path,
-        health_lease_path: &health_lease_path,
-        liveness_lease_path: &liveness_lease_path,
-        upgrade_result_path: &upgrade_result_path,
-        staging_dir,
-        helper_label: &helper_label,
-        helper_plist_path: Some(&helper_plist_path),
-        target_version,
-        expected_sha256,
-        health_timeout_ms: MACOS_LAUNCHD_HEALTH_VERIFY_TIMEOUT_MS,
-    });
+    let script = render_macos_launchd_upgrade_script_with_bundle(
+        &MacosLaunchdUpgradeScriptInput {
+            ctx,
+            target_exe: current_exe,
+            staged_bin,
+            manifest_path,
+            staged_manifest_path: &staged_manifest_path,
+            health_lease_path: &health_lease_path,
+            liveness_lease_path: &liveness_lease_path,
+            upgrade_result_path: &upgrade_result_path,
+            staging_dir,
+            helper_label: &helper_label,
+            helper_plist_path: Some(&helper_plist_path),
+            target_version,
+            expected_sha256,
+            health_timeout_ms: MACOS_LAUNCHD_HEALTH_VERIFY_TIMEOUT_MS,
+        },
+        bundle_migration,
+    );
     atomic_write_bytes(&script_path, script.as_bytes(), true)?;
     let plist_body = render_macos_upgrader_plist(&helper_label, &script_path, &log_path);
     atomic_write_bytes(&helper_plist_path, plist_body.as_bytes(), false)?;
@@ -2748,29 +3169,32 @@ pub fn launch_macos_launchd_upgrade_with(
 
     let _ = fs::remove_file(&helper_plist_path);
     // Fallback only when launchctl bootstrap failed: detached session outside caller's wait tree
-    let fallback_script = render_macos_launchd_upgrade_script(&MacosLaunchdUpgradeScriptInput {
-        ctx,
-        target_exe: current_exe,
-        staged_bin,
-        manifest_path,
-        staged_manifest_path: &staged_manifest_path,
-        health_lease_path: &health_lease_path,
-        liveness_lease_path: &liveness_lease_path,
-        upgrade_result_path: &upgrade_result_path,
-        staging_dir,
-        helper_label: "",
-        helper_plist_path: None,
-        target_version,
-        expected_sha256,
-        health_timeout_ms: MACOS_LAUNCHD_HEALTH_VERIFY_TIMEOUT_MS,
-    });
+    let fallback_script = render_macos_launchd_upgrade_script_with_bundle(
+        &MacosLaunchdUpgradeScriptInput {
+            ctx,
+            target_exe: current_exe,
+            staged_bin,
+            manifest_path,
+            staged_manifest_path: &staged_manifest_path,
+            health_lease_path: &health_lease_path,
+            liveness_lease_path: &liveness_lease_path,
+            upgrade_result_path: &upgrade_result_path,
+            staging_dir,
+            helper_label: "",
+            helper_plist_path: None,
+            target_version,
+            expected_sha256,
+            health_timeout_ms: MACOS_LAUNCHD_HEALTH_VERIFY_TIMEOUT_MS,
+        },
+        bundle_migration,
+    );
     atomic_write_bytes(&script_path, fallback_script.as_bytes(), true)?;
     spawn_detached(&script_path)
 }
 
-#[cfg(target_os = "macos")]
+#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
-fn launch_macos_launchd_upgrade(
+pub fn launch_macos_launchd_upgrade_with(
     ctx: &MacosLaunchdContext,
     cfg: &EdgeConfig,
     current_exe: &Path,
@@ -2780,10 +3204,10 @@ fn launch_macos_launchd_upgrade(
     manifest: &ArtifactManifest,
     target_version: &str,
     expected_sha256: &str,
+    run_launchctl: &dyn Fn(&[&str]) -> Result<(), String>,
+    spawn_detached: &dyn Fn(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
-    use std::os::unix::process::CommandExt;
-
-    launch_macos_launchd_upgrade_with(
+    launch_macos_launchd_upgrade_with_bundle(
         ctx,
         cfg,
         current_exe,
@@ -2793,6 +3217,39 @@ fn launch_macos_launchd_upgrade(
         manifest,
         target_version,
         expected_sha256,
+        None,
+        run_launchctl,
+        spawn_detached,
+    )
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn launch_macos_launchd_upgrade_bundle(
+    ctx: &MacosLaunchdContext,
+    cfg: &EdgeConfig,
+    target_exe: &Path,
+    staged_bin: &Path,
+    staging_dir: &Path,
+    manifest_path: &Path,
+    manifest: &ArtifactManifest,
+    target_version: &str,
+    expected_sha256: &str,
+    bundle_migration: Option<&MacosLaunchdBundleMigration<'_>>,
+) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+
+    launch_macos_launchd_upgrade_with_bundle(
+        ctx,
+        cfg,
+        target_exe,
+        staged_bin,
+        staging_dir,
+        manifest_path,
+        manifest,
+        target_version,
+        expected_sha256,
+        bundle_migration,
         &|args| {
             let out = std::process::Command::new("/bin/launchctl")
                 .args(args)
@@ -3547,30 +4004,135 @@ impl UpgradeCoordinator {
 
         let client = build_artifact_http_client().map_err(|e| block(e, None))?;
 
-        let artifact_url = format!(
-            "{origin}/api/enroll/v2/node-artifact?serverId={}&os={os}&arch={artifact_arch}&abiProfile={ABI_PROFILE_EDGE}&asset=node",
-            cred.server_id
-        );
-        let (hdrs, bytes) = download_verified_artifact(
-            &client,
-            &artifact_url,
-            &cred,
-            os,
-            arch,
-            expected_file,
-            target_version,
-            false,
-            ORIGIN_TRANSIENT_RETRY_DELAYS_MS,
-            &mut auth_rx,
-        )
-        .await
-        .map_err(|(reason, parsed_ver)| {
-            if reason == "session_revoked" {
-                ExecuteUpgradeError::SessionRevoked
-            } else {
-                block(reason, parsed_ver.as_deref())
+        #[cfg(target_os = "macos")]
+        let macos_launchd_ctx = if self.cfg.binary_path.is_none() {
+            tokio::task::spawn_blocking(detect_macos_launchd_context)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+
+        #[allow(unused_mut)]
+        let mut downloaded_app_archive = false;
+        #[allow(unused_mut)]
+        let mut download_file = expected_file;
+        #[cfg(target_os = "macos")]
+        let (hdrs, bytes) = if macos_launchd_ctx.is_some() {
+            let app_cfg = crate::config::macos_node_app_config();
+            let app_archive_name = app_cfg.app_archive_filename.as_str();
+            let app_url = format!(
+                "{origin}/api/enroll/v2/node-artifact?serverId={}&os={os}&arch={artifact_arch}&abiProfile={ABI_PROFILE_EDGE}&asset={}",
+                cred.server_id,
+                app_cfg.app_asset
+            );
+            match download_verified_artifact(
+                &client,
+                &app_url,
+                &cred,
+                os,
+                arch,
+                app_archive_name,
+                target_version,
+                false,
+                ORIGIN_TRANSIENT_RETRY_DELAYS_MS,
+                &mut auth_rx,
+            )
+            .await
+            {
+                Ok(res) => {
+                    downloaded_app_archive = true;
+                    download_file = app_archive_name;
+                    res
+                }
+                Err((reason, _)) if reason == "artifact_http_404" || reason == "artifact_http_400" => {
+                    let artifact_url = format!(
+                        "{origin}/api/enroll/v2/node-artifact?serverId={}&os={os}&arch={artifact_arch}&abiProfile={ABI_PROFILE_EDGE}&asset=node",
+                        cred.server_id
+                    );
+                    download_verified_artifact(
+                        &client,
+                        &artifact_url,
+                        &cred,
+                        os,
+                        arch,
+                        expected_file,
+                        target_version,
+                        false,
+                        ORIGIN_TRANSIENT_RETRY_DELAYS_MS,
+                        &mut auth_rx,
+                    )
+                    .await
+                    .map_err(|(reason, parsed_ver)| {
+                        if reason == "session_revoked" {
+                            ExecuteUpgradeError::SessionRevoked
+                        } else {
+                            block(reason, parsed_ver.as_deref())
+                        }
+                    })?
+                }
+                Err((reason, parsed_ver)) => {
+                    return Err(if reason == "session_revoked" {
+                        ExecuteUpgradeError::SessionRevoked
+                    } else {
+                        block(reason, parsed_ver.as_deref())
+                    });
+                }
             }
-        })?;
+        } else {
+            let artifact_url = format!(
+                "{origin}/api/enroll/v2/node-artifact?serverId={}&os={os}&arch={artifact_arch}&abiProfile={ABI_PROFILE_EDGE}&asset=node",
+                cred.server_id
+            );
+            download_verified_artifact(
+                &client,
+                &artifact_url,
+                &cred,
+                os,
+                arch,
+                expected_file,
+                target_version,
+                false,
+                ORIGIN_TRANSIENT_RETRY_DELAYS_MS,
+                &mut auth_rx,
+            )
+            .await
+            .map_err(|(reason, parsed_ver)| {
+                if reason == "session_revoked" {
+                    ExecuteUpgradeError::SessionRevoked
+                } else {
+                    block(reason, parsed_ver.as_deref())
+                }
+            })?
+        };
+        #[cfg(not(target_os = "macos"))]
+        let (hdrs, bytes) = {
+            let artifact_url = format!(
+                "{origin}/api/enroll/v2/node-artifact?serverId={}&os={os}&arch={artifact_arch}&abiProfile={ABI_PROFILE_EDGE}&asset=node",
+                cred.server_id
+            );
+            download_verified_artifact(
+                &client,
+                &artifact_url,
+                &cred,
+                os,
+                arch,
+                expected_file,
+                target_version,
+                false,
+                ORIGIN_TRANSIENT_RETRY_DELAYS_MS,
+                &mut auth_rx,
+            )
+            .await
+            .map_err(|(reason, parsed_ver)| {
+                if reason == "session_revoked" {
+                    ExecuteUpgradeError::SessionRevoked
+                } else {
+                    block(reason, parsed_ver.as_deref())
+                }
+            })?
+        };
         let resolved_version = hdrs.version.clone();
 
         if !*auth_rx.borrow() {
@@ -3580,8 +4142,8 @@ impl UpgradeCoordinator {
         let staging_dir = std::env::temp_dir().join(format!("imcodes-edge-upgrade-{}", Uuid::new_v4()));
         fs::create_dir_all(&staging_dir)
             .map_err(|e| block(format!("mkdir_stage:{e}"), Some(&resolved_version)))?;
-        let staged_bin = staging_dir.join(expected_file);
-        if let Err(e) = atomic_write_bytes(&staged_bin, &bytes, true) {
+        let staged_download = staging_dir.join(download_file);
+        if let Err(e) = atomic_write_bytes(&staged_download, &bytes, !downloaded_app_archive) {
             let _ = fs::remove_dir_all(&staging_dir);
             return Err(block(e, Some(&resolved_version)));
         }
@@ -3590,11 +4152,62 @@ impl UpgradeCoordinator {
             &hdrs,
             &bytes,
             os,
-            if os == "win" { Some(&staged_bin) } else { None },
+            if os == "win" { Some(&staged_download) } else { None },
         ) {
             let _ = fs::remove_dir_all(&staging_dir);
             return Err(block(e, Some(&resolved_version)));
         }
+
+        #[cfg(target_os = "macos")]
+        let (staged_bin, staged_app_bundle, manifest_file_name, manifest_size, manifest_sha256) =
+            if downloaded_app_archive {
+                let archive_for_extract = staged_download.clone();
+                let extract_dir = staging_dir.join("app-extract");
+                let ver_for_extract = resolved_version.clone();
+                let extract_res = tokio::task::spawn_blocking(move || {
+                    extract_and_verify_macos_node_app_archive(
+                        &archive_for_extract,
+                        &extract_dir,
+                        &ver_for_extract,
+                    )
+                })
+                .await
+                .map_err(|e| {
+                    let _ = fs::remove_dir_all(&staging_dir);
+                    block(format!("macos_app_extract_join:{e}"), Some(&resolved_version))
+                })?;
+                let (bundle_dir, inner_exe, inner_sha256) = match extract_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = fs::remove_dir_all(&staging_dir);
+                        return Err(block(e, Some(&resolved_version)));
+                    }
+                };
+                let inner_size = fs::metadata(&inner_exe).map(|m| m.len()).unwrap_or(0);
+                let _ = fs::remove_file(&staged_download);
+                (
+                    inner_exe,
+                    Some(bundle_dir),
+                    crate::config::macos_node_app_config().executable_name.as_str(),
+                    inner_size,
+                    inner_sha256,
+                )
+            } else {
+                (
+                    staged_download,
+                    None,
+                    expected_file,
+                    bytes.len() as u64,
+                    hdrs.sha256.clone(),
+                )
+            };
+        #[cfg(not(target_os = "macos"))]
+        let (staged_bin, manifest_file_name, manifest_size, manifest_sha256) = (
+            staged_download,
+            expected_file,
+            bytes.len() as u64,
+            hdrs.sha256.clone(),
+        );
 
         let raw_current_exe = self
             .cfg
@@ -3643,12 +4256,12 @@ impl UpgradeCoordinator {
                 source: Some("controlled-node-self-upgrade".to_string()),
             },
             artifact: ArtifactMetadata {
-                file_name: expected_file.to_string(),
+                file_name: manifest_file_name.to_string(),
                 os: os.to_string(),
                 arch: artifact_arch.to_string(),
                 abi_profile: ABI_PROFILE_EDGE.to_string(),
-                size: bytes.len() as u64,
-                sha256: hdrs.sha256.clone(),
+                size: manifest_size,
+                sha256: manifest_sha256.clone(),
                 authenticode_signer_sha256: hdrs.authenticode_signer_sha256.clone(),
             },
         };
@@ -3722,12 +4335,66 @@ impl UpgradeCoordinator {
         }
 
         #[cfg(target_os = "macos")]
-        if self.cfg.binary_path.is_none() {
-            if let Some(ctx) = detect_macos_launchd_context() {
-                let cfg_clone = self.cfg.clone();
-                let sha_expected = hdrs.sha256.clone();
-                let launch_res = tokio::task::spawn_blocking(move || {
-                    launch_macos_launchd_upgrade(
+        if let Some(ctx) = macos_launchd_ctx {
+            let cfg_clone = self.cfg.clone();
+            let sha_expected = manifest_sha256.clone();
+            let launch_res = tokio::task::spawn_blocking(move || {
+                if let Some(ref staged_app) = staged_app_bundle {
+                    let target_app_bundle = crate::config::resolve_macos_target_app_bundle(&current_exe);
+                    let target_exe = crate::config::macos_node_app_bundle_executable(&target_app_bundle);
+                    let target_manifest_path = manifest_path_for_executable(&target_exe);
+                    let staged_plist_path = {
+                        let orig = fs::read_to_string(&ctx.plist_path)
+                            .map_err(|e| format!("read_main_plist:{e}"))?;
+                        let rewritten = rewrite_macos_plist_program_executable(&orig, &target_exe)?;
+                        if rewritten != orig {
+                            let p = staging_dir.join("main.plist.pending");
+                            atomic_write_bytes(&p, rewritten.as_bytes(), false)?;
+                            Some(p)
+                        } else {
+                            None
+                        }
+                    };
+                    let staged_wd_plist_path = if let Some(ref wd_path) = ctx.watchdog_plist_path {
+                        if wd_path.is_file() {
+                            let orig = fs::read_to_string(wd_path)
+                                .map_err(|e| format!("read_wd_plist:{e}"))?;
+                            let rewritten =
+                                rewrite_macos_plist_program_executable(&orig, &target_exe)?;
+                            if rewritten != orig {
+                                let p = staging_dir.join("watchdog.plist.pending");
+                                atomic_write_bytes(&p, rewritten.as_bytes(), false)?;
+                                Some(p)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let migration = MacosLaunchdBundleMigration {
+                        old_exe: &current_exe,
+                        target_app_bundle: &target_app_bundle,
+                        staged_app_bundle: staged_app,
+                        staged_plist_path: staged_plist_path.as_deref(),
+                        staged_watchdog_plist_path: staged_wd_plist_path.as_deref(),
+                    };
+                    launch_macos_launchd_upgrade_bundle(
+                        &ctx,
+                        &cfg_clone,
+                        &target_exe,
+                        &staged_bin,
+                        &staging_dir,
+                        &target_manifest_path,
+                        &manifest,
+                        &target_ver,
+                        &sha_expected,
+                        Some(&migration),
+                    )
+                } else {
+                    launch_macos_launchd_upgrade_bundle(
                         &ctx,
                         &cfg_clone,
                         &current_exe,
@@ -3737,38 +4404,39 @@ impl UpgradeCoordinator {
                         &manifest,
                         &target_ver,
                         &sha_expected,
+                        None,
                     )
-                    .map_err(|e| {
-                        let _ = fs::remove_dir_all(&staging_dir);
-                        e
-                    })
-                })
-                .await
+                }
                 .map_err(|e| {
+                    let _ = fs::remove_dir_all(&staging_dir);
+                    e
+                })
+            })
+            .await
+            .map_err(|e| {
+                self.bridge.cancel_upgrade_shutdown();
+                ExecuteUpgradeError::Blocked {
+                    target_version: target_ver_for_err.clone(),
+                    reason: format!("upgrade_join:{e}"),
+                    rolled_back: false,
+                    persisted_failure_id: None,
+                }
+            })?;
+            return match launch_res {
+                Ok(()) => {
+                    self.trigger_post_upgrade_shutdown(shutdown_tx);
+                    Ok(())
+                }
+                Err(reason) => {
                     self.bridge.cancel_upgrade_shutdown();
-                    ExecuteUpgradeError::Blocked {
-                        target_version: target_ver_for_err.clone(),
-                        reason: format!("upgrade_join:{e}"),
+                    Err(ExecuteUpgradeError::Blocked {
+                        target_version: target_ver_for_err,
+                        reason,
                         rolled_back: false,
                         persisted_failure_id: None,
-                    }
-                })?;
-                return match launch_res {
-                    Ok(()) => {
-                        self.trigger_post_upgrade_shutdown(shutdown_tx);
-                        Ok(())
-                    }
-                    Err(reason) => {
-                        self.bridge.cancel_upgrade_shutdown();
-                        Err(ExecuteUpgradeError::Blocked {
-                            target_version: target_ver_for_err,
-                            reason,
-                            rolled_back: false,
-                            persisted_failure_id: None,
-                        })
-                    }
-                };
-            }
+                    })
+                }
+            };
         }
 
         #[cfg(not(target_os = "windows"))]
@@ -6935,6 +7603,366 @@ sleep 2\n"
         assert!(!*shutdown_rx2.borrow());
 
         initial_lock.release();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_path_for_executable_places_sidecar_outside_sealed_app_bundle() {
+        let app_exe = PathBuf::from(
+            "/Library/Application Support/imcodes-node/IM.codes Node.app/Contents/MacOS/imcodes-node-macos",
+        );
+        assert_eq!(
+            manifest_path_for_executable(&app_exe),
+            PathBuf::from("/Library/Application Support/imcodes-node/imcodes-node-macos.manifest.json")
+        );
+        let bare_exe = PathBuf::from("/Library/Application Support/imcodes-node/imcodes-edge-macos");
+        assert_eq!(
+            manifest_path_for_executable(&bare_exe),
+            PathBuf::from("/Library/Application Support/imcodes-node/imcodes-edge-macos.manifest.json")
+        );
+    }
+
+    #[test]
+    fn rewrite_macos_plist_program_executable_handles_single_and_multiline_and_escapes_xml() {
+        let new_exe = Path::new("/tmp/a & b/IM.codes Node.app/Contents/MacOS/imcodes-node-macos");
+        let single_line = concat!(
+            "<dict>\n",
+            "  <key>Label</key><string>cc.imcodes.node</string>\n",
+            "  <key>ProgramArguments</key><array><string>/old/bin</string><string>--headless</string></array>\n",
+            "</dict>\n"
+        );
+        let rewritten_single =
+            rewrite_macos_plist_program_executable(single_line, new_exe).unwrap();
+        assert!(rewritten_single.contains(
+            "<key>ProgramArguments</key><array><string>/tmp/a &amp; b/IM.codes Node.app/Contents/MacOS/imcodes-node-macos</string><string>--headless</string></array>"
+        ));
+
+        let multi_line = concat!(
+            "<dict>\n",
+            "  <key>ProgramArguments</key>\n",
+            "  <array>\n",
+            "    <string>/old/bin</string>\n",
+            "    <string>--watchdog</string>\n",
+            "  </array>\n",
+            "</dict>\n"
+        );
+        let rewritten_multi = rewrite_macos_plist_program_executable(multi_line, new_exe).unwrap();
+        assert!(rewritten_multi.contains(
+            "<string>/tmp/a &amp; b/IM.codes Node.app/Contents/MacOS/imcodes-node-macos</string>"
+        ));
+        assert!(rewritten_multi.contains("<string>--watchdog</string>"));
+    }
+
+    #[test]
+    fn verify_safe_macos_node_app_zip_listing_rejects_symlinks_traversal_and_wrong_roots() {
+        let valid = "\
+Archive:  /tmp/imcodes-edge-macos-app.zip\n\
+Zip file size: 2006 bytes, number of entries: 6\n\
+drwxr-xr-x  2.1 unx        0 bx stor 26-Dec-15 19:23 IM.codes Node.app/\n\
+drwxr-xr-x  2.1 unx        0 bx stor 26-Dec-15 19:23 IM.codes Node.app/Contents/\n\
+-rw-r--r--  2.1 unx      512 bx defN 26-Dec-15 19:23 IM.codes Node.app/Contents/Info.plist\n\
+drwxr-xr-x  2.1 unx        0 bx stor 26-Dec-15 19:23 IM.codes Node.app/Contents/MacOS/\n\
+-rwxr-xr-x  2.1 unx   102400 bx defN 26-Dec-15 19:23 IM.codes Node.app/Contents/MacOS/imcodes-node-macos\n\
+-rw-r--r--  2.1 unx      163 bX defN 26-Dec-15 19:23 IM.codes Node.app/Contents/MacOS/._imcodes-node-macos\n\
+6 files, 103075 bytes uncompressed, 51200 bytes compressed:  50.3%\n";
+        verify_safe_macos_node_app_zip_listing(valid, "IM.codes Node.app", "imcodes-node-macos")
+            .unwrap();
+
+        let symlink_listing = "\
+lrwxr-xr-x  2.0 unx       10 bx stor 26-Jan-01 00:00 IM.codes Node.app/Contents/link\n\
+-rwxr-xr-x  2.0 unx   102400 bx defN 26-Jan-01 00:00 IM.codes Node.app/Contents/MacOS/imcodes-node-macos\n";
+        assert!(verify_safe_macos_node_app_zip_listing(
+            symlink_listing,
+            "IM.codes Node.app",
+            "imcodes-node-macos"
+        )
+        .unwrap_err()
+        .contains("symlink"));
+
+        let traversal_listing = "\
+-rw-r--r--  2.0 unx       10 bx stor 26-Jan-01 00:00 IM.codes Node.app/../evil\n\
+-rwxr-xr-x  2.0 unx   102400 bx defN 26-Jan-01 00:00 IM.codes Node.app/Contents/MacOS/imcodes-node-macos\n";
+        assert!(verify_safe_macos_node_app_zip_listing(
+            traversal_listing,
+            "IM.codes Node.app",
+            "imcodes-node-macos"
+        )
+        .is_err());
+
+        let wrong_root = "\
+-rw-r--r--  2.0 unx       10 bx stor 26-Jan-01 00:00 Other.app/Contents/MacOS/imcodes-node-macos\n";
+        assert!(verify_safe_macos_node_app_zip_listing(
+            wrong_root,
+            "IM.codes Node.app",
+            "imcodes-node-macos"
+        )
+        .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn extract_and_verify_macos_node_app_archive_handles_real_signed_ditto_zip() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("imcodes_app_zip_{}", Uuid::new_v4()));
+        let src_app = dir.join("src").join("IM.codes Node.app");
+        let src_exe = src_app.join("Contents").join("MacOS").join("imcodes-node-macos");
+        fs::create_dir_all(src_exe.parent().unwrap()).unwrap();
+
+        let c_src = dir.join("stub.c");
+        fs::write(
+            &c_src,
+            "#include <stdio.h>\n#include <string.h>\nint main(int argc, char **argv){ if (argc > 1 && strcmp(argv[1], \"--version\") == 0) { puts(\"0.5.0\"); return 0; } return 0; }\n",
+        )
+        .unwrap();
+        let cc_status = std::process::Command::new("/usr/bin/cc")
+            .arg(&c_src)
+            .arg("-o")
+            .arg(&src_exe)
+            .status()
+            .unwrap();
+        assert!(cc_status.success());
+        fs::set_permissions(&src_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let info_plist = crate::service::render_macos_node_app_info_plist("0.5.0");
+        fs::write(src_app.join("Contents").join("Info.plist"), info_plist).unwrap();
+
+        let cs_status = std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--deep", "--sign", "-"])
+            .arg(&src_app)
+            .status()
+            .unwrap();
+        assert!(cs_status.success());
+
+        let zip_path = dir.join("imcodes-edge-macos-app.zip");
+        let ditto_status = std::process::Command::new("/usr/bin/ditto")
+            .args(["-c", "-k", "--keepParent"])
+            .arg(&src_app)
+            .arg(&zip_path)
+            .status()
+            .unwrap();
+        assert!(ditto_status.success());
+
+        let extract_dir = dir.join("extract");
+        let (bundle, exe, exe_sha) =
+            extract_and_verify_macos_node_app_archive(&zip_path, &extract_dir, "0.5.0").unwrap();
+        assert!(bundle.is_dir());
+        assert!(exe.is_file());
+        assert_eq!(exe_sha, sha256_hex(&fs::read(&src_exe).unwrap()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_launchd_script_bare_to_app_migration_and_rollback_restores_both_plists_and_removes_app() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("imcodes_app_mig_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let run_case = |case_name: &str, should_be_healthy: bool| {
+            let root = dir.join(case_name);
+            let bin_dir = root.join("bin");
+            let state_dir = root.join("state");
+            let stage_dir = root.join("stage");
+            fs::create_dir_all(&bin_dir).unwrap();
+            fs::create_dir_all(&state_dir).unwrap();
+            fs::create_dir_all(&stage_dir).unwrap();
+
+            let old_exe = root.join("imcodes-node");
+            fs::write(&old_exe, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 0.1.0; exit 0; fi\n").unwrap();
+            fs::set_permissions(&old_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let target_app = root.join("IM.codes Node.app");
+            let target_exe = target_app.join("Contents").join("MacOS").join("imcodes-node-macos");
+            let manifest_path = manifest_path_for_executable(&target_exe);
+
+            let staged_app = stage_dir.join("IM.codes Node.app");
+            let staged_exe = staged_app.join("Contents").join("MacOS").join("imcodes-node-macos");
+            fs::create_dir_all(staged_exe.parent().unwrap()).unwrap();
+            fs::write(&staged_app.join("Contents").join("Info.plist"), "<plist/>").unwrap();
+
+            let health_lease_path = state_dir.join("health-lease.json");
+            let liveness_lease_path = state_dir.join("liveness-lease.json");
+            let upgrade_result_path = state_dir.join("upgrade-result.json");
+            let child_script = if should_be_healthy {
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 0.2.0; exit 0; fi\nnow_ms=$(( $(date +%s) * 1000 ))\nprintf '{{\"version\":1,\"pid\":%s,\"updatedAt\":%s}}' \"$$\" \"$now_ms\" > '{}'\nsleep 4\n",
+                    health_lease_path.display()
+                )
+            } else {
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 0.2.0; exit 0; fi\nsleep 4\n".to_string()
+            };
+            fs::write(&staged_exe, child_script).unwrap();
+            fs::set_permissions(&staged_exe, fs::Permissions::from_mode(0o755)).unwrap();
+            let staged_sha = sha256_hex(&fs::read(&staged_exe).unwrap());
+
+            let main_plist = root.join("cc.imcodes.node.plist");
+            let wd_plist = root.join("cc.imcodes.node.watchdog.plist");
+            let orig_main_xml = format!(
+                "<plist><dict><key>Label</key><string>cc.imcodes.node</string><key>ProgramArguments</key><array><string>{}</string></array></dict></plist>\n",
+                old_exe.display()
+            );
+            let orig_wd_xml = format!(
+                "<plist><dict><key>Label</key><string>cc.imcodes.node.watchdog</string><key>ProgramArguments</key><array><string>{}</string><string>--watchdog</string></array></dict></plist>\n",
+                old_exe.display()
+            );
+            fs::write(&main_plist, &orig_main_xml).unwrap();
+            fs::write(&wd_plist, &orig_wd_xml).unwrap();
+
+            let staged_plist = stage_dir.join("main.plist.pending");
+            let staged_wd_plist = stage_dir.join("watchdog.plist.pending");
+            let new_main_xml = rewrite_macos_plist_program_executable(&orig_main_xml, &target_exe).unwrap();
+            let new_wd_xml = rewrite_macos_plist_program_executable(&orig_wd_xml, &target_exe).unwrap();
+            fs::write(&staged_plist, &new_main_xml).unwrap();
+            fs::write(&staged_wd_plist, &new_wd_xml).unwrap();
+
+            let staged_manifest = stage_dir.join("manifest.json");
+            fs::write(&staged_manifest, r#"{"schemaVersion":1}"#).unwrap();
+
+            // Mock launchctl tracking unit state + running pid
+            let unit_loaded_flag = root.join("unit.loaded");
+            let wd_loaded_flag = root.join("wd.loaded");
+            let unit_pid_file = root.join("unit.pid");
+            fs::write(&unit_loaded_flag, "1").unwrap();
+            fs::write(&wd_loaded_flag, "1").unwrap();
+            let mock_launchctl = bin_dir.join("launchctl");
+            let mock_launchctl_body = format!(
+                r#"#!/bin/sh
+sub="$1"
+shift
+case "$sub" in
+  print)
+    t="$1"
+    if [ "$t" = "system/cc.imcodes.node.watchdog" ]; then
+      [ -f "{wd_flag}" ] && exit 0 || exit 1
+    fi
+    if [ "$t" = "system/cc.imcodes.node" ] && [ -f "{u_flag}" ]; then
+      p=$(cat "{pid_file}" 2>/dev/null || true)
+      [ -n "$p" ] && echo "  pid = $p"
+      exit 0
+    fi
+    exit 1
+    ;;
+  bootstrap)
+    plist="$2"
+    if echo "$plist" | grep -q watchdog; then
+      touch "{wd_flag}"
+    else
+      touch "{u_flag}"
+    fi
+    exit 0
+    ;;
+  bootout)
+    t="$1"
+    if echo "$t" | grep -q watchdog; then
+      rm -f "{wd_flag}"
+    else
+      rm -f "{u_flag}"
+      p=$(cat "{pid_file}" 2>/dev/null || true)
+      if [ -n "$p" ]; then kill "$p" 2>/dev/null || true; fi
+      rm -f "{pid_file}"
+    fi
+    exit 0
+    ;;
+  kickstart)
+    prog=$(sed -n 's/.*<key>ProgramArguments<\/key><array><string>\([^<]*\)<\/string>.*/\1/p' "{main_plist}" | head -n 1)
+    if [ -x "$prog" ]; then
+      "$prog" --run >/dev/null 2>&1 &
+      echo "$!" > "{pid_file}"
+    fi
+    exit 0
+    ;;
+esac
+exit 0
+"#,
+                wd_flag = wd_loaded_flag.display(),
+                u_flag = unit_loaded_flag.display(),
+                pid_file = unit_pid_file.display(),
+                main_plist = main_plist.display(),
+            );
+            fs::write(&mock_launchctl, mock_launchctl_body).unwrap();
+            fs::set_permissions(&mock_launchctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let ctx = MacosLaunchdContext {
+                domain: "system".into(),
+                label: "cc.imcodes.node".into(),
+                plist_path: main_plist.clone(),
+                watchdog_label: Some("cc.imcodes.node.watchdog".into()),
+                watchdog_plist_path: Some(wd_plist.clone()),
+                current_pid: 999_999,
+            };
+            let migration = MacosLaunchdBundleMigration {
+                old_exe: &old_exe,
+                target_app_bundle: &target_app,
+                staged_app_bundle: &staged_app,
+                staged_plist_path: Some(&staged_plist),
+                staged_watchdog_plist_path: Some(&staged_wd_plist),
+            };
+            let script = render_macos_launchd_upgrade_script_with_bundle(
+                &MacosLaunchdUpgradeScriptInput {
+                    ctx: &ctx,
+                    target_exe: &target_exe,
+                    staged_bin: &staged_exe,
+                    manifest_path: &manifest_path,
+                    staged_manifest_path: &staged_manifest,
+                    health_lease_path: &health_lease_path,
+                    liveness_lease_path: &liveness_lease_path,
+                    upgrade_result_path: &upgrade_result_path,
+                    staging_dir: &stage_dir,
+                    helper_label: "",
+                    helper_plist_path: None,
+                    target_version: "0.2.0",
+                    expected_sha256: &staged_sha,
+                    health_timeout_ms: if should_be_healthy { 5_000 } else { 500 },
+                },
+                Some(&migration),
+            );
+            let script_path = stage_dir.join("upgrade.sh");
+            fs::write(&script_path, &script).unwrap();
+            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let path_env = format!("{}:/bin:/usr/bin", bin_dir.display());
+            let out = std::process::Command::new("/bin/sh")
+                .arg(&script_path)
+                .env("PATH", path_env)
+                .output()
+                .unwrap();
+
+            // Stop any background stub child started by mock launchctl
+            if let Ok(pid_txt) = fs::read_to_string(&unit_pid_file) {
+                if let Ok(pid) = pid_txt.trim().parse::<i32>() {
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+            }
+
+            let res_txt = fs::read_to_string(&upgrade_result_path).unwrap();
+            if should_be_healthy {
+                assert!(out.status.success(), "expected healthy upgrade exit 0: {res_txt}");
+                assert!(res_txt.contains("\"ok\":true") && res_txt.contains("\"rolledBack\":false"), "{res_txt}");
+                assert!(target_exe.is_file(), "target .app exe should exist after commit");
+                assert!(!old_exe.exists(), "old bare binary should be cleaned after commit");
+                assert!(manifest_path.is_file(), "manifest should be outside .app bundle");
+                assert_eq!(fs::read_to_string(&main_plist).unwrap(), new_main_xml);
+                assert_eq!(fs::read_to_string(&wd_plist).unwrap(), new_wd_xml);
+                assert!(wd_loaded_flag.is_file(), "watchdog should be resumed");
+            } else {
+                assert!(!out.status.success(), "expected rollback exit != 0");
+                assert!(res_txt.contains("\"ok\":false") && res_txt.contains("\"rolledBack\":true"), "{res_txt}");
+                assert!(!target_app.exists(), ".app bundle must be removed on bare->app rollback");
+                assert!(old_exe.is_file(), "old bare binary must survive rollback");
+                assert_eq!(fs::read_to_string(&main_plist).unwrap(), orig_main_xml);
+                assert_eq!(fs::read_to_string(&wd_plist).unwrap(), orig_wd_xml);
+                assert!(wd_loaded_flag.is_file(), "watchdog should be resumed after rollback");
+                assert!(!manifest_path.exists(), "manifest must not commit on rollback");
+            }
+        };
+
+        run_case("rollback", false);
+        run_case("commit", true);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -2,10 +2,11 @@
 
 import { createHash } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
-import { copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import macosNodeAppConfig from '../shared/controlled-node-macos-app.json' with { type: 'json' };
 import { runCodesignWithTimestampRetry } from './macos-release-signing.mjs';
 import {
   buildWindowsSigningPsArgs,
@@ -327,6 +328,195 @@ function signAndVerifyMacosExecutable(binPath, signingIdentity, { smoke = false 
   });
 }
 
+function escapeXml(value) {
+  return String(value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;');
+}
+
+export function renderMacosNodeAppInfoPlist(
+  version,
+  minimumSystemVersion = macosNodeAppConfig.minimumSystemVersion,
+) {
+  const cleanVersion = String(version ?? '').trim();
+  if (!BUILD_VERSION_RE.test(cleanVersion)) {
+    throw new Error(`Invalid build version for macOS app Info.plist: ${cleanVersion}`);
+  }
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>${escapeXml(macosNodeAppConfig.bundleIdentifier)}</string>
+  <key>CFBundleName</key>
+  <string>${escapeXml(macosNodeAppConfig.bundleName)}</string>
+  <key>CFBundleDisplayName</key>
+  <string>${escapeXml(macosNodeAppConfig.displayName)}</string>
+  <key>CFBundleExecutable</key>
+  <string>${escapeXml(macosNodeAppConfig.executableName)}</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>CFBundleShortVersionString</key>
+  <string>${escapeXml(cleanVersion)}</string>
+  <key>CFBundleVersion</key>
+  <string>${escapeXml(cleanVersion)}</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>${escapeXml(minimumSystemVersion)}</string>
+</dict>
+</plist>
+`;
+}
+
+export async function packageMacosNodeAppArchive({
+  outDir = join(REPO_ROOT, 'dist-node-exe'),
+  version,
+  smoke = false,
+} = {}) {
+  if (process.platform !== 'darwin') {
+    throw new Error('Packaging IM.codes Node.app archive requires macOS host tools (ditto/codesign)');
+  }
+  const bundlePath = join(outDir, macosNodeAppConfig.macosAppName);
+  const exePath = join(bundlePath, 'Contents', 'MacOS', macosNodeAppConfig.executableName);
+  const archivePath = join(outDir, macosNodeAppConfig.appArchiveFilename);
+  const manifestPath = join(outDir, macosNodeAppConfig.appManifestFilename);
+
+  let resolvedVersion = typeof version === 'string' && version.trim() ? version.trim() : undefined;
+  if (!resolvedVersion) {
+    try {
+      const existingManifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+      if (typeof existingManifest?.build?.version === 'string' && existingManifest.build.version.trim()) {
+        resolvedVersion = existingManifest.build.version.trim();
+      }
+    } catch {
+      // Fallback below
+    }
+  }
+  if (!resolvedVersion) {
+    const pkg = JSON.parse(await readFile(join(REPO_ROOT, 'package.json'), 'utf8'));
+    resolvedVersion = String(process.env.IMCODES_BUILD_VERSION || pkg.version).trim();
+  }
+  if (!BUILD_VERSION_RE.test(resolvedVersion)) {
+    throw new Error(`Invalid build version: ${resolvedVersion}`);
+  }
+
+  execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', '--verbose=2', bundlePath], {
+    stdio: 'inherit',
+  });
+  const reportedVersion = execFileSync(exePath, ['--version'], { encoding: 'utf8' }).trim();
+  if (reportedVersion !== resolvedVersion) {
+    throw new Error(`Built app binary --version (${reportedVersion}) !== expected buildVersion (${resolvedVersion})`);
+  }
+
+  await rm(archivePath, { force: true });
+  execFileSync('/usr/bin/ditto', ['-c', '-k', '--keepParent', bundlePath, archivePath], {
+    stdio: 'inherit',
+  });
+
+  const [zipBytes, exeBytes, zipStat] = await Promise.all([
+    readFile(archivePath),
+    readFile(exePath),
+    stat(archivePath),
+  ]);
+  const sha256 = createHash('sha256').update(zipBytes).digest('hex');
+  const executableSha256 = createHash('sha256').update(exeBytes).digest('hex');
+
+  if (smoke) {
+    const smokeMetaPath = `${archivePath}.smoke.json`;
+    const smokeMeta = {
+      smokeOnly: true,
+      fileName: macosNodeAppConfig.appArchiveFilename,
+      version: resolvedVersion,
+      os: 'mac',
+      arch: 'universal',
+      abiProfile: 'edge',
+      bundleName: macosNodeAppConfig.macosAppName,
+      bundleIdentifier: macosNodeAppConfig.bundleIdentifier,
+      bundleExecutable: macosNodeAppConfig.executableName,
+      size: zipStat.size,
+      sha256,
+      executableSha256,
+    };
+    await writeFile(smokeMetaPath, `${JSON.stringify(smokeMeta, null, 2)}\n`, 'utf8');
+    return { bundlePath, archivePath, manifestPath: smokeMetaPath, manifest: smokeMeta };
+  }
+
+  const manifest = {
+    schemaVersion: 1,
+    build: {
+      version: resolvedVersion,
+    },
+    artifact: {
+      fileName: macosNodeAppConfig.appArchiveFilename,
+      os: 'mac',
+      arch: 'universal',
+      abiProfile: 'edge',
+      bundleName: macosNodeAppConfig.macosAppName,
+      bundleIdentifier: macosNodeAppConfig.bundleIdentifier,
+      bundleExecutable: macosNodeAppConfig.executableName,
+      size: zipStat.size,
+      sha256,
+      executableSha256,
+    },
+  };
+  await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  return { bundlePath, archivePath, manifestPath, manifest };
+}
+
+export async function assembleAndSignMacosNodeAppBundle({
+  universalBinaryPath,
+  outDir = join(REPO_ROOT, 'dist-node-exe'),
+  version,
+  macosSigningIdentity = process.env.IMCODES_MACOS_SIGNING_IDENTITY,
+  smoke = false,
+}) {
+  if (process.platform !== 'darwin') {
+    throw new Error('Building IM.codes Node.app requires macOS host tools');
+  }
+  const bundlePath = join(outDir, macosNodeAppConfig.macosAppName);
+  const contentsDir = join(bundlePath, 'Contents');
+  const macosDir = join(contentsDir, 'MacOS');
+  const exePath = join(macosDir, macosNodeAppConfig.executableName);
+  await rm(bundlePath, { recursive: true, force: true });
+  await mkdir(macosDir, { recursive: true });
+  await writeFile(
+    join(contentsDir, 'Info.plist'),
+    renderMacosNodeAppInfoPlist(version),
+    'utf8',
+  );
+  await copyFile(universalBinaryPath, exePath);
+  await chmod(exePath, 0o755);
+
+  const identity = String(macosSigningIdentity ?? '').trim();
+  if (!identity) {
+    if (!smoke) {
+      throw new Error('Release macos build requires valid 40-hex IMCODES_MACOS_SIGNING_IDENTITY');
+    }
+    execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', exePath], { stdio: 'inherit' });
+    execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', bundlePath], { stdio: 'inherit' });
+  } else {
+    if (!SHA1_RE.test(identity)) {
+      throw new Error('IMCODES_MACOS_SIGNING_IDENTITY must be a SHA-1 fingerprint');
+    }
+    for (const target of [exePath, bundlePath]) {
+      runCodesignWithTimestampRetry('/usr/bin/codesign', [
+        '--force',
+        '--timestamp',
+        '--options',
+        'runtime',
+        '--sign',
+        identity,
+        target,
+      ]);
+    }
+  }
+  return packageMacosNodeAppArchive({ outDir, version, smoke });
+}
+
 export async function buildEdgeArtifact({
   targetKey = detectHostTargetKey(),
   outDir = join(REPO_ROOT, 'dist-node-exe'),
@@ -440,7 +630,7 @@ export async function buildEdgeArtifact({
   const sha256 = createHash('sha256').update(bytes).digest('hex');
   const st = await stat(destPath);
 
-  if (smoke) {
+    if (smoke) {
     const smokeMetaPath = `${destPath}.smoke.json`;
     const smokeMeta = {
       smokeOnly: true,
@@ -453,7 +643,17 @@ export async function buildEdgeArtifact({
       sha256,
     };
     await writeFile(smokeMetaPath, `${JSON.stringify(smokeMeta, null, 2)}\n`, 'utf8');
-    return { artifactPath: destPath, manifestPath: smokeMetaPath, manifest: smokeMeta };
+    let macosApp = null;
+    if (targetKey === 'macos') {
+      macosApp = await assembleAndSignMacosNodeAppBundle({
+        universalBinaryPath: destPath,
+        outDir,
+        version: buildVersion,
+        macosSigningIdentity,
+        smoke: true,
+      });
+    }
+    return { artifactPath: destPath, manifestPath: smokeMetaPath, manifest: smokeMeta, ...(macosApp ? { macosApp } : {}) };
   }
 
   const manifest = {
@@ -473,7 +673,17 @@ export async function buildEdgeArtifact({
   };
   const manifestPath = `${destPath}.manifest.json`;
   await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
-  return { artifactPath: destPath, manifestPath, manifest };
+  let macosApp = null;
+  if (targetKey === 'macos') {
+    macosApp = await assembleAndSignMacosNodeAppBundle({
+      universalBinaryPath: destPath,
+      outDir,
+      version: buildVersion,
+      macosSigningIdentity,
+      smoke,
+    });
+  }
+  return { artifactPath: destPath, manifestPath, manifest, ...(macosApp ? { macosApp } : {}) };
 }
 
 function parseCliArgs(argv) {
@@ -490,8 +700,10 @@ function parseCliArgs(argv) {
       opts.authenticodeSignerSha256 = argv[++i];
     } else if (arg === '--smoke') {
       opts.smoke = true;
+    } else if (arg === '--refresh-macos-app-archive') {
+      opts.refreshMacosAppArchive = true;
     } else if (arg === '--help' || arg === '-h') {
-      console.log('Usage: node scripts/build-edge-node.mjs [--target linux-x64|linux-arm64|macos|win-x64] [--out-dir DIR] [--version VER] [--smoke]');
+      console.log('Usage: node scripts/build-edge-node.mjs [--target linux-x64|linux-arm64|macos|win-x64] [--out-dir DIR] [--version VER] [--smoke] [--refresh-macos-app-archive]');
       process.exit(0);
     } else {
       throw new Error(`Unknown option: ${arg}`);
@@ -501,7 +713,15 @@ function parseCliArgs(argv) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === __filename) {
-  buildEdgeArtifact(parseCliArgs(process.argv.slice(2)))
+  const cliOpts = parseCliArgs(process.argv.slice(2));
+  const runPromise = cliOpts.refreshMacosAppArchive
+    ? packageMacosNodeAppArchive(cliOpts).then(({ archivePath, manifestPath, manifest }) => ({
+        artifactPath: archivePath,
+        manifestPath,
+        manifest,
+      }))
+    : buildEdgeArtifact(cliOpts);
+  runPromise
     .then(({ artifactPath, manifestPath, manifest }) => {
       console.log(JSON.stringify({ ok: true, artifactPath, manifestPath, size: manifest.artifact?.size ?? manifest.size, sha256: manifest.artifact?.sha256 ?? manifest.sha256 }, null, 2));
     })

@@ -105,6 +105,7 @@ import {
   isAideskLocalUiArtifactAsset,
   isDaemonRuntimeArtifactAsset,
   isDesktopReleaseManifestAsset,
+  isMacosNodeAppArtifactAsset,
   isRemoteDesktopArtifactAsset,
   controlledNodeDaemonRuntimeTarget,
   normalizeControlledNodeArtifactPair,
@@ -115,6 +116,13 @@ import {
   type ControlledNodeRemoteLinkMetadata,
   type ControlledNodeRemoteLinkTeamStatus,
 } from '../../../shared/controlled-node-artifacts.js';
+import {
+  CONTROLLED_NODE_MACOS_APP_ARCHIVE_FILENAME,
+  CONTROLLED_NODE_MACOS_APP_MANIFEST_FILENAME,
+  CONTROLLED_NODE_MACOS_APP_NAME,
+  CONTROLLED_NODE_MACOS_BUNDLE_ID,
+  CONTROLLED_NODE_MACOS_EXECUTABLE_NAME,
+} from '../../../shared/controlled-node-macos-app.js';
 import {
   AIDESK_LOCAL_UI_MANIFEST_FILENAME,
   AIDESK_LOCAL_UI_MANIFEST_MAX_BYTES,
@@ -1895,6 +1903,7 @@ const NODE_ARTIFACT_QUERY = z.object({
   abiProfile: z.string().optional(),
   asset: z.enum([
     CONTROLLED_NODE_ARTIFACT_ASSETS.NODE,
+    CONTROLLED_NODE_ARTIFACT_ASSETS.NODE_MACOS_APP,
     CONTROLLED_NODE_ARTIFACT_ASSETS.COMPUTER_USE_HELPER,
     CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER,
     CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER_MANIFEST,
@@ -1978,6 +1987,86 @@ async function openComputerUseHelperArtifact(
 ) {
   const filename = controlledNodeComputerUseHelperFilename(os);
   return await openPinnedArtifactFile(join(dir, 'computer-use-helper', `${controlledNodeRuntimePlatform(os)}-${arch}`, filename), filename);
+}
+
+async function openMacosNodeAppArtifact(dir: string): Promise<{
+  handle?: FileHandle;
+  close: () => Promise<void>;
+  filename: string;
+  sizeBytes: number;
+  sha256: string;
+  version: string;
+  externalOnly?: boolean;
+} | null> {
+  const manifestPath = join(dir, CONTROLLED_NODE_MACOS_APP_MANIFEST_FILENAME);
+  const archivePath = join(dir, CONTROLLED_NODE_MACOS_APP_ARCHIVE_FILENAME);
+  let manifestHandle: FileHandle | null = null;
+  let openedArchive: Awaited<ReturnType<typeof openPinnedArtifactFile>> = null;
+  try {
+    const manifestStat = await lstat(manifestPath);
+    if (!manifestStat.isFile() || manifestStat.isSymbolicLink() || manifestStat.size <= 0 || manifestStat.size > 64 * 1024) {
+      return null;
+    }
+    manifestHandle = await open(manifestPath, 'r');
+    const fdStat = await manifestHandle.stat();
+    if (!fdStat.isFile() || fdStat.size !== manifestStat.size || fdStat.mtimeMs !== manifestStat.mtimeMs || fdStat.ctimeMs !== manifestStat.ctimeMs) {
+      return null;
+    }
+    const raw = JSON.parse(await manifestHandle.readFile('utf8')) as {
+      schemaVersion?: unknown;
+      build?: { version?: unknown };
+      artifact?: Record<string, unknown>;
+    };
+    await manifestHandle.close();
+    manifestHandle = null;
+    if (raw.schemaVersion !== 1 || !raw.artifact || typeof raw.artifact !== 'object') return null;
+    const art = raw.artifact;
+    const version = typeof raw.build?.version === 'string' ? raw.build.version.trim() : '';
+    if (!version || version === 'latest') return null;
+    if (
+      art.fileName !== CONTROLLED_NODE_MACOS_APP_ARCHIVE_FILENAME
+      || (art.os !== CONTROLLED_NODE_OS_MAC && art.os !== 'darwin')
+      || art.arch !== CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL
+      || art.abiProfile !== CONTROLLED_NODE_ABI_EDGE
+      || typeof art.sha256 !== 'string'
+      || !/^[0-9a-f]{64}$/i.test(art.sha256)
+      || typeof art.size !== 'number'
+      || !Number.isSafeInteger(art.size)
+      || art.size <= 0
+    ) {
+      return null;
+    }
+    if (art.bundleName !== undefined && art.bundleName !== CONTROLLED_NODE_MACOS_APP_NAME) return null;
+    if (art.bundleIdentifier !== undefined && art.bundleIdentifier !== CONTROLLED_NODE_MACOS_BUNDLE_ID) return null;
+    if (art.bundleExecutable !== undefined && art.bundleExecutable !== CONTROLLED_NODE_MACOS_EXECUTABLE_NAME) return null;
+
+    openedArchive = await openPinnedArtifactFile(archivePath, CONTROLLED_NODE_MACOS_APP_ARCHIVE_FILENAME);
+    if (!openedArchive) {
+      return {
+        close: async () => {},
+        filename: CONTROLLED_NODE_MACOS_APP_ARCHIVE_FILENAME,
+        sizeBytes: art.size,
+        sha256: art.sha256.toLowerCase(),
+        version,
+        externalOnly: true,
+      };
+    }
+    if (
+      openedArchive.sha256 !== art.sha256.toLowerCase()
+      || openedArchive.sizeBytes !== art.size
+    ) {
+      await openedArchive.close();
+      openedArchive = null;
+      return null;
+    }
+    const result = openedArchive;
+    openedArchive = null;
+    return { ...result, version };
+  } catch {
+    await manifestHandle?.close().catch(() => {});
+    await openedArchive?.close().catch(() => {});
+    return null;
+  }
 }
 
 /**
@@ -2211,6 +2300,12 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
   const artifactTarget = normalizeControlledNodeArtifactPair(os, arch, abiProfile);
   if (isDaemonRuntimeArtifactAsset(asset)) {
     if (!releaseTarget) return c.json({ error: 'invalid_query' }, 400);
+  } else if (isMacosNodeAppArtifactAsset(asset)) {
+    if (!artifactTarget || artifactTarget.os !== CONTROLLED_NODE_OS_MAC
+      || artifactTarget.arch !== CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL
+      || abiProfile !== CONTROLLED_NODE_ABI_EDGE) {
+      return c.json({ error: 'invalid_query' }, 400);
+    }
   } else if (isDesktopReleaseManifestAsset(asset)) {
     if (!releaseTarget && !artifactTarget) return c.json({ error: 'invalid_query' }, 400);
   } else if (!artifactTarget) {
@@ -2551,6 +2646,57 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
     return c.body(stream as unknown as ReadableStream, 200);
   }
   if (!artifactTarget) return c.json({ error: 'invalid_query' }, 400);
+  if (isMacosNodeAppArtifactAsset(asset)) {
+    const openedApp = await openMacosNodeAppArtifact(dir);
+    if (!openedApp) {
+      return c.json({ error: 'node_macos_app_not_published' }, 404);
+    }
+    const appRedirect = await maybeExternalArtifactRedirect(
+      c,
+      dir,
+      isHead,
+      openedApp.close,
+      {
+        asset,
+        os: CONTROLLED_NODE_OS_MAC,
+        arch: CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL,
+        abiProfile: CONTROLLED_NODE_ABI_EDGE,
+        sha256: openedApp.sha256,
+        sizeBytes: openedApp.sizeBytes,
+        version: openedApp.version,
+      },
+      {
+        filename: openedApp.filename,
+        sha256: openedApp.sha256,
+        sizeBytes: openedApp.sizeBytes,
+        version: openedApp.version,
+        abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      },
+      transitionDistributionEnv(),
+    );
+    if (appRedirect) return appRedirect;
+    if (!isHead && (openedApp.externalOnly || !openedApp.handle)) {
+      await openedApp.close();
+      return c.json({ error: 'node_macos_app_not_published' }, 404);
+    }
+    c.header('Content-Length', String(openedApp.sizeBytes));
+    c.header('Content-Type', 'application/octet-stream');
+    c.header('Content-Disposition', `attachment; filename="${openedApp.filename}"`);
+    c.header('Cache-Control', 'private, no-store');
+    c.header('Referrer-Policy', 'no-referrer');
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('Accept-Ranges', 'none');
+    c.header(CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256, openedApp.sha256);
+    c.header(CONTROLLED_NODE_ARTIFACT_HEADERS.SIZE_BYTES, String(openedApp.sizeBytes));
+    c.header(CONTROLLED_NODE_ARTIFACT_HEADERS.FILENAME, openedApp.filename);
+    c.header(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION, openedApp.version);
+    c.header(CONTROLLED_NODE_ARTIFACT_HEADERS.ABI_PROFILE, CONTROLLED_NODE_ABI_EDGE);
+    if (isHead) {
+      await openedApp.close();
+      return c.body(null, 200);
+    }
+    return c.body(buildBareArtifactStream(openedApp.handle!, openedApp.sizeBytes, openedApp.close) as unknown as ReadableStream, 200);
+  }
   if (isAideskLocalUiArtifactAsset(asset)) {
     // Only the Windows x64 host exists; every other target (and anything not published) is "nothing to fetch", never an error to retry.
     const target = AIDESK_LOCAL_UI_SIDECAR_TARGET;

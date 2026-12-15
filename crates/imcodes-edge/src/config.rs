@@ -1,7 +1,82 @@
+use serde::Deserialize;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 pub const DAEMON_VERSION: &str = env!("IMCODES_EDGE_VERSION");
 pub const ABI_PROFILE_EDGE: &str = "edge";
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacosNodeAppConfig {
+    pub macos_app_name: String,
+    pub bundle_identifier: String,
+    pub bundle_name: String,
+    pub display_name: String,
+    pub executable_name: String,
+    #[allow(dead_code)]
+    pub legacy_bare_executable_names: Vec<String>,
+    #[allow(dead_code)]
+    pub support_dir: String,
+    pub app_asset: String,
+    pub app_archive_filename: String,
+    #[allow(dead_code)]
+    pub app_manifest_filename: String,
+    pub minimum_system_version: String,
+}
+
+static MACOS_NODE_APP_CONFIG: OnceLock<MacosNodeAppConfig> = OnceLock::new();
+
+pub fn macos_node_app_config() -> &'static MacosNodeAppConfig {
+    MACOS_NODE_APP_CONFIG.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../shared/controlled-node-macos-app.json"))
+            .expect("valid shared/controlled-node-macos-app.json")
+    })
+}
+
+/// Returns `<Bundle>.app` when `exe` is `<Bundle>.app/Contents/MacOS/<file>`.
+pub fn macos_app_bundle_root_for_executable(exe: &Path) -> Option<PathBuf> {
+    let exe_name = exe.file_name()?.to_str()?;
+    if exe_name.is_empty() {
+        return None;
+    }
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let bundle_dir = contents_dir.parent()?;
+    let bundle_name = bundle_dir.file_name()?.to_str()?;
+    if !bundle_name.ends_with(".app") || bundle_name == ".app" {
+        return None;
+    }
+    Some(bundle_dir.to_path_buf())
+}
+
+pub fn macos_node_app_bundle_executable(bundle_root: &Path) -> PathBuf {
+    bundle_root
+        .join("Contents")
+        .join("MacOS")
+        .join(&macos_node_app_config().executable_name)
+}
+
+pub fn default_macos_install_executable_path(state_dir: &Path) -> PathBuf {
+    macos_node_app_bundle_executable(&state_dir.join(&macos_node_app_config().macos_app_name))
+}
+
+#[allow(dead_code)]
+pub fn resolve_macos_target_app_bundle(current_exe: &Path) -> PathBuf {
+    if let Some(bundle_root) = macos_app_bundle_root_for_executable(current_exe) {
+        return bundle_root;
+    }
+    let parent = current_exe
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("/Library/Application Support/imcodes-node"));
+    parent.join(&macos_node_app_config().macos_app_name)
+}
 
 pub const CONTROLLED_NODE_PUBLIC_IDENTITY_FILE: &str = "public-identity.json";
 pub const CONTROLLED_NODE_ENDPOINTS_FILE: &str = "server-endpoints.json";

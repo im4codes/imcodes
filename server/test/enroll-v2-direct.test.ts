@@ -1,5 +1,16 @@
 import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import {
+  CONTROLLED_NODE_ARTIFACT_ASSETS,
+  CONTROLLED_NODE_ARTIFACT_HEADERS,
+} from '../../shared/controlled-node-artifacts.js';
+import {
+  CONTROLLED_NODE_MACOS_APP_ARCHIVE_FILENAME,
+  CONTROLLED_NODE_MACOS_APP_MANIFEST_FILENAME,
+} from '../../shared/controlled-node-macos-app.js';
 import { buildApp } from '../src/index.js';
 import type { Database } from '../src/db/client.js';
 import type { Env } from '../src/env.js';
@@ -85,10 +96,14 @@ function createMemoryDb(seedServers: ServerRow[] = [], options: { asyncYieldMs?:
       const row = servers.find((srv) => srv.id === params[0]);
       if (!row) return null;
       return {
+        id: row.id,
         token_hash: row.token_hash,
         owner_status: 'active',
         user_id: row.user_id,
         node_role: row.node_role,
+        os: row.os,
+        arch: row.arch,
+        abi_profile: row.abi_profile,
         revoked_at: row.revoked_at,
       } as T | null;
     }
@@ -641,5 +656,86 @@ describe('POST /api/enroll/v2/direct', () => {
       `enroll:v2:direct:${hashA}`,
       `enroll:v2:direct:${hashB}`,
     ]));
+  });
+});
+
+describe('GET /api/enroll/v2/node-artifact?asset=node-macos-app', () => {
+  const tempDirs: string[] = [];
+  const prevDir = process.env.IMCODES_NODE_EXE_DIR;
+
+  afterEach(() => {
+    if (prevDir === undefined) delete process.env.IMCODES_NODE_EXE_DIR;
+    else process.env.IMCODES_NODE_EXE_DIR = prevDir;
+    for (const d of tempDirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  });
+
+  it('serves imcodes-edge-macos-app.zip when published, 404 when absent, and 400 for non-mac queries', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-enroll-app-'));
+    tempDirs.push(dir);
+    process.env.IMCODES_NODE_EXE_DIR = dir;
+
+    const { app } = makeTestApp([
+      {
+        id: 'srv-mac-edge',
+        user_id: USER_ID,
+        name: 'mac-edge',
+        display_name: null,
+        node_id: '1234567890',
+        token_hash: sha(DAEMON_TOKEN),
+        node_role: 'controlled',
+        os: 'darwin',
+        arch: 'arm64',
+        abi_profile: 'edge',
+        host_server_id: null,
+        bound_with_key_id: KEY_ID,
+        revoked_at: null,
+        created_at: Date.now(),
+      },
+    ]);
+    const authHeaders = { Authorization: `Bearer ${DAEMON_TOKEN}` };
+
+    const missingRes = await app.request(
+      `/api/enroll/v2/node-artifact?serverId=srv-mac-edge&os=mac&arch=universal&abiProfile=edge&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.NODE_MACOS_APP}`,
+      { headers: authHeaders },
+    );
+    expect(missingRes.status).toBe(404);
+    expect((await missingRes.json()).error).toBe('node_macos_app_not_published');
+
+    const nonMacRes = await app.request(
+      `/api/enroll/v2/node-artifact?serverId=srv-mac-edge&os=linux&arch=x64&abiProfile=edge&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.NODE_MACOS_APP}`,
+      { headers: authHeaders },
+    );
+    expect(nonMacRes.status).toBe(400);
+
+    const zipBytes = Buffer.from('PK\x03\x04test-app-zip');
+    const zipSha = createHash('sha256').update(zipBytes).digest('hex');
+    writeFileSync(join(dir, CONTROLLED_NODE_MACOS_APP_ARCHIVE_FILENAME), zipBytes);
+    writeFileSync(
+      join(dir, CONTROLLED_NODE_MACOS_APP_MANIFEST_FILENAME),
+      JSON.stringify({
+        schemaVersion: 1,
+        build: { version: '0.9.1' },
+        artifact: {
+          fileName: CONTROLLED_NODE_MACOS_APP_ARCHIVE_FILENAME,
+          os: 'mac',
+          arch: 'universal',
+          abiProfile: 'edge',
+          size: zipBytes.length,
+          sha256: zipSha,
+        },
+      }),
+    );
+
+    const okRes = await app.request(
+      `/api/enroll/v2/node-artifact?serverId=srv-mac-edge&os=mac&arch=universal&abiProfile=edge&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.NODE_MACOS_APP}`,
+      { headers: authHeaders },
+    );
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.FILENAME)).toBe(CONTROLLED_NODE_MACOS_APP_ARCHIVE_FILENAME);
+    expect(okRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256)).toBe(zipSha);
+    expect(okRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.SIZE_BYTES)).toBe(String(zipBytes.length));
+    expect(okRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.9.1');
+    const bodyBuf = Buffer.from(await okRes.arrayBuffer());
+    expect(bodyBuf.equals(zipBytes)).toBe(true);
   });
 });

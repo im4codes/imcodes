@@ -1,6 +1,7 @@
 use crate::config::{
-    current_pid, now_epoch_ms, EdgeConfig, CONTROLLED_NODE_HEALTH_LEASE_FILE,
-    CONTROLLED_NODE_LIVENESS_LEASE_FILE, SERVICE_MACOS_LABEL, SERVICE_WINDOWS_TASK,
+    current_pid, macos_app_bundle_root_for_executable, macos_node_app_config, now_epoch_ms,
+    EdgeConfig, CONTROLLED_NODE_HEALTH_LEASE_FILE, CONTROLLED_NODE_LIVENESS_LEASE_FILE,
+    SERVICE_MACOS_LABEL, SERVICE_WINDOWS_TASK,
 };
 #[allow(unused_imports)]
 use crate::config::{LEGACY_SERVICE_LINUX_UNIT, SERVICE_LINUX_UNIT};
@@ -1532,6 +1533,243 @@ pub fn ensure_linux_systemd_kill_mode_process() {
 #[allow(dead_code)]
 pub fn ensure_linux_systemd_kill_mode_process() {}
 
+pub fn render_macos_node_app_info_plist(version: &str) -> String {
+    let app_cfg = macos_node_app_config();
+    let id = xml_escape(&app_cfg.bundle_identifier);
+    let name = xml_escape(&app_cfg.bundle_name);
+    let display = xml_escape(&app_cfg.display_name);
+    let exe = xml_escape(&app_cfg.executable_name);
+    let ver = xml_escape(version.trim());
+    let min_os = xml_escape(&app_cfg.minimum_system_version);
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+<plist version=\"1.0\">\n\
+<dict>\n\
+  <key>CFBundleIdentifier</key>\n\
+  <string>{id}</string>\n\
+  <key>CFBundleName</key>\n\
+  <string>{name}</string>\n\
+  <key>CFBundleDisplayName</key>\n\
+  <string>{display}</string>\n\
+  <key>CFBundleExecutable</key>\n\
+  <string>{exe}</string>\n\
+  <key>CFBundlePackageType</key>\n\
+  <string>APPL</string>\n\
+  <key>LSUIElement</key>\n\
+  <true/>\n\
+  <key>CFBundleShortVersionString</key>\n\
+  <string>{ver}</string>\n\
+  <key>CFBundleVersion</key>\n\
+  <string>{ver}</string>\n\
+  <key>LSMinimumSystemVersion</key>\n\
+  <string>{min_os}</string>\n\
+</dict>\n\
+</plist>\n"
+    )
+}
+
+pub fn render_macos_watchdog_launch_daemon_plist(bin_path: &Path, state_dir: &Path) -> String {
+    let bin = xml_escape(&bin_path.display().to_string());
+    let state = xml_escape(&state_dir.display().to_string());
+    let stdout_log = xml_escape(
+        &state_dir
+            .join("edge-node-watchdog.out.log")
+            .display()
+            .to_string(),
+    );
+    let stderr_log = xml_escape(
+        &state_dir
+            .join("edge-node-watchdog.err.log")
+            .display()
+            .to_string(),
+    );
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+<plist version=\"1.0\">\n\
+<dict>\n\
+  <key>Label</key>\n\
+  <string>{SERVICE_MACOS_LABEL}.watchdog</string>\n\
+  <key>ProgramArguments</key>\n\
+  <array>\n\
+    <string>{bin}</string>\n\
+    <string>--health-watchdog</string>\n\
+    <string>--state-dir</string>\n\
+    <string>{state}</string>\n\
+  </array>\n\
+  <key>RunAtLoad</key>\n\
+  <true/>\n\
+  <key>StartInterval</key>\n\
+  <integer>60</integer>\n\
+  <key>ProcessType</key>\n\
+  <string>Background</string>\n\
+  <key>StandardOutPath</key>\n\
+  <string>{stdout_log}</string>\n\
+  <key>StandardErrorPath</key>\n\
+  <string>{stderr_log}</string>\n\
+</dict>\n\
+</plist>\n"
+    )
+}
+
+#[cfg(unix)]
+fn copy_dir_recursive_no_follow(src: &Path, dst: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = fs::symlink_metadata(src).map_err(|e| format!("stat_src_dir:{e}"))?;
+    if meta.file_type().is_symlink() {
+        return Err("refusing_symlink_in_bundle".to_string());
+    }
+    if meta.is_dir() {
+        fs::create_dir_all(dst).map_err(|e| format!("mkdir_dst_dir:{e}"))?;
+        let entries = fs::read_dir(src).map_err(|e| format!("read_dir:{e}"))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("read_dir_entry:{e}"))?;
+            copy_dir_recursive_no_follow(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir_parent:{e}"))?;
+    }
+    fs::copy(src, dst).map_err(|e| format!("copy_file:{e}"))?;
+    let mode = meta.permissions().mode() & 0o777;
+    fs::set_permissions(dst, fs::Permissions::from_mode(mode))
+        .map_err(|e| format!("chmod_file:{e}"))?;
+    Ok(())
+}
+
+/// Installs `target_bin` cleanly: when `target_bin` is inside `<Bundle>.app/Contents/MacOS/<exe>`,
+/// stages an entire `.app` bundle (preserving an existing sealed `.app` bundle if `src_exe` lives inside one,
+/// or assembling `Contents/Info.plist` + ad-hoc signing if `src_exe` is a standalone bare binary).
+#[allow(dead_code)]
+pub fn install_macos_node_app_bundle(
+    src_exe: &Path,
+    target_bin: &Path,
+    version: &str,
+) -> Result<(), String> {
+    let Some(target_bundle) = macos_app_bundle_root_for_executable(target_bin) else {
+        return crate::enrollment::copy_clean_executable(src_exe, target_bin);
+    };
+    let parent_dir = target_bundle
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "missing_target_bundle_parent".to_string())?;
+    fs::create_dir_all(parent_dir).map_err(|e| format!("mkdir_bundle_parent:{e}"))?;
+
+    let stage_bundle = parent_dir.join(format!(
+        ".{}.stage.{}",
+        target_bundle
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("IM.codes Node.app"),
+        uuid::Uuid::new_v4()
+    ));
+    let cleanup_stage = |p: &Path| {
+        let _ = fs::remove_dir_all(p);
+    };
+
+    let res: Result<(), String> = (|| {
+        if let Some(src_bundle) = macos_app_bundle_root_for_executable(src_exe) {
+            if src_bundle == target_bundle {
+                return Ok(());
+            }
+            #[cfg(target_os = "macos")]
+            {
+                if Path::new("/usr/bin/ditto").is_file() {
+                    let status = std::process::Command::new("/usr/bin/ditto")
+                        .arg(&src_bundle)
+                        .arg(&stage_bundle)
+                        .status()
+                        .map_err(|e| format!("ditto_bundle:{e}"))?;
+                    if !status.success() {
+                        return Err(format!("ditto_bundle_failed:{status}"));
+                    }
+                } else {
+                    #[cfg(unix)]
+                    copy_dir_recursive_no_follow(&src_bundle, &stage_bundle)?;
+                }
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                copy_dir_recursive_no_follow(&src_bundle, &stage_bundle)?;
+            }
+        } else {
+            let contents = stage_bundle.join("Contents");
+            let macos_dir = contents.join("MacOS");
+            fs::create_dir_all(&macos_dir).map_err(|e| format!("mkdir_app_macos:{e}"))?;
+            let exe_name = target_bin
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&macos_node_app_config().executable_name);
+            let staged_exe = macos_dir.join(exe_name);
+            crate::enrollment::copy_clean_executable(src_exe, &staged_exe)?;
+            fs::write(
+                contents.join("Info.plist"),
+                render_macos_node_app_info_plist(version),
+            )
+            .map_err(|e| format!("write_app_info_plist:{e}"))?;
+
+            #[cfg(target_os = "macos")]
+            if Path::new("/usr/bin/codesign").is_file() {
+                let sign_exe = std::process::Command::new("/usr/bin/codesign")
+                    .args(["--force", "--sign", "-"])
+                    .arg(&staged_exe)
+                    .status()
+                    .map_err(|e| format!("codesign_exe:{e}"))?;
+                if !sign_exe.success() {
+                    return Err(format!("codesign_exe_failed:{sign_exe}"));
+                }
+                let sign_app = std::process::Command::new("/usr/bin/codesign")
+                    .args(["--force", "--sign", "-"])
+                    .arg(&stage_bundle)
+                    .status()
+                    .map_err(|e| format!("codesign_app:{e}"))?;
+                if !sign_app.success() {
+                    return Err(format!("codesign_app_failed:{sign_app}"));
+                }
+                let verify = std::process::Command::new("/usr/bin/codesign")
+                    .args(["--verify", "--deep", "--strict"])
+                    .arg(&stage_bundle)
+                    .status()
+                    .map_err(|e| format!("codesign_verify:{e}"))?;
+                if !verify.success() {
+                    return Err(format!("codesign_verify_failed:{verify}"));
+                }
+            }
+        }
+
+        let backup_bundle = parent_dir.join(format!(
+            ".{}.replace-old.{}",
+            target_bundle
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("IM.codes Node.app"),
+            uuid::Uuid::new_v4()
+        ));
+        let had_existing = fs::symlink_metadata(&target_bundle).is_ok();
+        if had_existing {
+            fs::rename(&target_bundle, &backup_bundle)
+                .map_err(|e| format!("backup_existing_bundle:{e}"))?;
+        }
+        if let Err(e) = fs::rename(&stage_bundle, &target_bundle) {
+            if had_existing {
+                let _ = fs::rename(&backup_bundle, &target_bundle);
+            }
+            return Err(format!("swap_app_bundle:{e}"));
+        }
+        if had_existing {
+            let _ = fs::remove_dir_all(&backup_bundle);
+        }
+        Ok(())
+    })();
+
+    if res.is_err() {
+        cleanup_stage(&stage_bundle);
+    }
+    res
+}
+
 pub fn render_macos_launch_daemon_plist(
     bin_path: &Path,
     credential_path: &Path,
@@ -2281,8 +2519,9 @@ pub fn install_service_definition(
 
     #[cfg(target_os = "macos")]
     {
+        let is_root = crate::config::is_effective_root();
         let dir = service_dir_override.map(PathBuf::from).unwrap_or_else(|| {
-            if crate::config::is_effective_root() {
+            if is_root {
                 PathBuf::from("/Library/LaunchDaemons")
             } else if let Some(home) = std::env::var_os("HOME") {
                 PathBuf::from(home).join("Library").join("LaunchAgents")
@@ -2294,10 +2533,43 @@ pub fn install_service_definition(
         let plist_path = dir.join(format!("{SERVICE_MACOS_LABEL}.plist"));
         let plist = render_macos_launch_daemon_plist(bin_path, &cfg.credential_path, &cfg.state_dir);
         fs::write(&plist_path, plist).map_err(|e| format!("write_plist:{e}"))?;
+
+        let write_watchdog = is_root || service_dir_override.is_some();
+        let watchdog_label = format!("{SERVICE_MACOS_LABEL}.watchdog");
+        let watchdog_plist_path = dir.join(format!("{watchdog_label}.plist"));
+        if write_watchdog {
+            let wd_plist = render_macos_watchdog_launch_daemon_plist(bin_path, &cfg.state_dir);
+            fs::write(&watchdog_plist_path, wd_plist)
+                .map_err(|e| format!("write_watchdog_plist:{e}"))?;
+        }
+
         if register_with_os {
-            let _ = std::process::Command::new("launchctl")
-                .args(["load", "-w", &plist_path.to_string_lossy()])
-                .status();
+            if is_root {
+                let _ = std::process::Command::new("/bin/launchctl")
+                    .args(["bootout", &format!("system/{SERVICE_MACOS_LABEL}")])
+                    .status();
+                let _ = std::process::Command::new("/bin/launchctl")
+                    .args(["bootstrap", "system", &plist_path.to_string_lossy()])
+                    .status();
+                let _ = std::process::Command::new("/bin/launchctl")
+                    .args(["kickstart", "-k", &format!("system/{SERVICE_MACOS_LABEL}")])
+                    .status();
+                if write_watchdog {
+                    let _ = std::process::Command::new("/bin/launchctl")
+                        .args(["bootout", &format!("system/{watchdog_label}")])
+                        .status();
+                    let _ = std::process::Command::new("/bin/launchctl")
+                        .args(["bootstrap", "system", &watchdog_plist_path.to_string_lossy()])
+                        .status();
+                    let _ = std::process::Command::new("/bin/launchctl")
+                        .args(["kickstart", "-k", &format!("system/{watchdog_label}")])
+                        .status();
+                }
+            } else {
+                let _ = std::process::Command::new("/bin/launchctl")
+                    .args(["load", "-w", &plist_path.to_string_lossy()])
+                    .status();
+            }
         }
         Ok(plist_path)
     }

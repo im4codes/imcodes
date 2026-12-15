@@ -175,6 +175,7 @@ export const CONTROLLED_NODE_ARTIFACT_COMPRESSION_ENCODING = 'gzip' as const;
 
 export const CONTROLLED_NODE_ARTIFACT_ASSETS = {
   NODE: 'node',
+  NODE_MACOS_APP: 'node-macos-app',
   COMPUTER_USE_HELPER: 'computer-use-helper',
   REMOTE_DESKTOP_WORKER: 'remote-desktop-worker',
   REMOTE_DESKTOP_WORKER_MANIFEST: 'remote-desktop-worker-manifest',
@@ -205,6 +206,12 @@ export function isDesktopReleaseManifestAsset(
   asset: string,
 ): asset is typeof CONTROLLED_NODE_ARTIFACT_ASSETS.DESKTOP_RELEASE_MANIFEST {
   return asset === CONTROLLED_NODE_ARTIFACT_ASSETS.DESKTOP_RELEASE_MANIFEST;
+}
+
+export function isMacosNodeAppArtifactAsset(
+  asset: string,
+): asset is typeof CONTROLLED_NODE_ARTIFACT_ASSETS.NODE_MACOS_APP {
+  return asset === CONTROLLED_NODE_ARTIFACT_ASSETS.NODE_MACOS_APP;
 }
 
 export function controlledNodeDaemonRuntimeTarget(

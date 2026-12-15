@@ -21,8 +21,9 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import process from 'node:process';
+import macosNodeAppConfig from '../shared/controlled-node-macos-app.json' with { type: 'json' };
 import { parseDaemonRuntimeTarget } from './daemon-runtime-artifacts.mjs';
 import {
   loadDesktopCompatibilityModule,
@@ -151,20 +152,38 @@ export async function stageMacosInstallerTree(options) {
 
   let hasNodeBinary = false;
   let hasEdgeNodeBinary = false;
+  let hasEdgeNodeApp = false;
   const defaultNodeAbi = resolveStagedNodeAbiProfile({
     nodeExePath: options.nodeExe,
     explicitAbi: options.nodeAbi,
   });
   const macStagingDir = join(runtimeRoot, 'Library', 'Application Support', 'imcodes', 'controlled-node-staging');
-  if (options.nodeExe && existsSync(options.nodeExe)) {
+  const resolvedEdgeAppCandidate = options.edgeNodeApp
+    ? resolve(options.edgeNodeApp)
+    : options.edgeNodeExe
+      ? join(dirname(resolve(options.edgeNodeExe)), macosNodeAppConfig.macosAppName)
+      : null;
+  const hasEdgeAppSource = Boolean(resolvedEdgeAppCandidate && existsSync(resolvedEdgeAppCandidate));
+  const useEdgeAppAsPrimary = !options.nodeExe && hasEdgeAppSource;
+  if ((options.nodeExe && existsSync(options.nodeExe)) || useEdgeAppAsPrimary) {
     const nodeSupportDir = join(runtimeRoot, 'Library', 'Application Support', 'imcodes-node');
     const launchDaemonsDir = join(runtimeRoot, 'Library', 'LaunchDaemons');
     mkdirSync(nodeSupportDir, { recursive: true });
     mkdirSync(launchDaemonsDir, { recursive: true });
-    const destNodeExe = join(nodeSupportDir, 'imcodes-node');
-    cpSync(resolve(options.nodeExe), destNodeExe);
-    chmodSync(destNodeExe, 0o755);
-    hasNodeBinary = true;
+    let primaryPlistExec = '/Library/Application Support/imcodes-node/imcodes-node';
+    if (useEdgeAppAsPrimary && resolvedEdgeAppCandidate) {
+      copyBundlePreservingSeal(
+        resolvedEdgeAppCandidate,
+        join(nodeSupportDir, macosNodeAppConfig.macosAppName),
+      );
+      primaryPlistExec = `/Library/Application Support/imcodes-node/${macosNodeAppConfig.macosAppName}/Contents/MacOS/${macosNodeAppConfig.executableName}`;
+      hasNodeBinary = true;
+    } else if (options.nodeExe && existsSync(options.nodeExe)) {
+      const destNodeExe = join(nodeSupportDir, 'imcodes-node');
+      cpSync(resolve(options.nodeExe), destNodeExe);
+      chmodSync(destNodeExe, 0o755);
+      hasNodeBinary = true;
+    }
 
     if (options.remoteDesktopDir && existsSync(options.remoteDesktopDir)) {
       cpSync(resolve(options.remoteDesktopDir), join(nodeSupportDir, 'remote-desktop-worker'), {
@@ -181,14 +200,14 @@ export async function stageMacosInstallerTree(options) {
 
     writeFileSync(
       join(launchDaemonsDir, 'cc.imcodes.node.plist'),
-      renderMacosControlledNodeLaunchDaemonPlist('cc.imcodes.node'),
+      renderMacosControlledNodeLaunchDaemonPlist('cc.imcodes.node', primaryPlistExec),
       'utf8',
     );
     writeFileSync(
       join(launchDaemonsDir, 'cc.imcodes.node.watchdog.plist'),
       renderMacosControlledNodeWatchdogLaunchDaemonPlist(
         'cc.imcodes.node.watchdog',
-        '/Library/Application Support/imcodes-node/imcodes-node',
+        primaryPlistExec,
       ),
       'utf8',
     );
@@ -200,11 +219,20 @@ export async function stageMacosInstallerTree(options) {
     chmodSync(destEdgeExe, 0o755);
     hasEdgeNodeBinary = true;
   }
+  if (hasEdgeAppSource && resolvedEdgeAppCandidate) {
+    mkdirSync(macStagingDir, { recursive: true });
+    copyBundlePreservingSeal(
+      resolvedEdgeAppCandidate,
+      join(macStagingDir, macosNodeAppConfig.macosAppName),
+    );
+    hasEdgeNodeApp = true;
+  }
   writeControlledNodeStagingMetadata({
     stagingDir: macStagingDir,
     hasDefault: hasNodeBinary,
-    defaultAbi: defaultNodeAbi,
+    defaultAbi: useEdgeAppAsPrimary ? 'edge' : defaultNodeAbi,
     hasEdge: hasEdgeNodeBinary,
+    hasEdgeApp: hasEdgeNodeApp,
   });
 
   // 2. Component scripts (preinstall / postinstall)
@@ -441,6 +469,7 @@ function parseCliArgs(argv) {
     else if (token === '--node-exe') args.nodeExe = argv[++i];
     else if (token === '--node-abi') args.nodeAbi = argv[++i];
     else if (token === '--edge-node-exe') args.edgeNodeExe = argv[++i];
+    else if (token === '--edge-node-app') args.edgeNodeApp = argv[++i];
     else if (token === '--remote-desktop-dir') args.remoteDesktopDir = argv[++i];
     else if (token === '--computer-use-dir') args.computerUseDir = argv[++i];
     else if (token === '--out-dir') args.outDir = resolve(argv[++i]);

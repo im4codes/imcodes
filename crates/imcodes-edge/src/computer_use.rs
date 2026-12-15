@@ -9161,8 +9161,9 @@ fn spawn_disclaimed_child_and_wait(verified_binary: &Path, forwarded_args: &[Str
             return 1;
         }
 
-        // Restore the pre-block signal mask in the child so parent masking during
-        // posix_spawn never leaves SIGTERM/SIGINT/SIGHUP blocked inside the MCP child.
+        // Restore the pre-block signal mask AND default signal disposition for
+        // SIGTERM/SIGINT/SIGHUP so a daemon parent inheriting SIG_IGN never leaves
+        // disclaimed children ignoring forwarded termination signals.
         let mut spawn_flags: libc::c_short = 0;
         let getflags_rc = libc::posix_spawnattr_getflags(&attr_guard.attr, &mut spawn_flags);
         if getflags_rc != 0 {
@@ -9172,12 +9173,14 @@ fn spawn_disclaimed_child_and_wait(verified_binary: &Path, forwarded_args: &[Str
         }
         let setflags_rc = libc::posix_spawnattr_setflags(
             &mut attr_guard.attr,
-            spawn_flags | (libc::POSIX_SPAWN_SETSIGMASK as libc::c_short),
+            spawn_flags
+                | (libc::POSIX_SPAWN_SETSIGMASK as libc::c_short)
+                | (libc::POSIX_SPAWN_SETSIGDEF as libc::c_short),
         );
         if setflags_rc != 0 {
             let _ = libc::pthread_sigmask(libc::SIG_SETMASK, &old_set, std::ptr::null_mut());
             eprintln!(
-                "imcodes-edge: posix_spawnattr_setflags(POSIX_SPAWN_SETSIGMASK) failed: errno={setflags_rc}"
+                "imcodes-edge: posix_spawnattr_setflags(POSIX_SPAWN_SETSIGMASK|POSIX_SPAWN_SETSIGDEF) failed: errno={setflags_rc}"
             );
             return 1;
         }
@@ -9185,6 +9188,12 @@ fn spawn_disclaimed_child_and_wait(verified_binary: &Path, forwarded_args: &[Str
         if setsigmask_rc != 0 {
             let _ = libc::pthread_sigmask(libc::SIG_SETMASK, &old_set, std::ptr::null_mut());
             eprintln!("imcodes-edge: posix_spawnattr_setsigmask failed: errno={setsigmask_rc}");
+            return 1;
+        }
+        let setsigdef_rc = libc::posix_spawnattr_setsigdefault(&mut attr_guard.attr, &block_set);
+        if setsigdef_rc != 0 {
+            let _ = libc::pthread_sigmask(libc::SIG_SETMASK, &old_set, std::ptr::null_mut());
+            eprintln!("imcodes-edge: posix_spawnattr_setsigdefault failed: errno={setsigdef_rc}");
             return 1;
         }
 
@@ -17754,6 +17763,80 @@ mod tests {
                 "expected 128 + {sig} when forwarding unmasked signal {sig}, got {status}"
             );
         }
+
+        // 3. Even when the parent daemon inherits SIGHUP = SIG_IGN (e.g. launchd/nohup/CI),
+        //    POSIX_SPAWN_SETSIGDEF resets SIGTERM/SIGINT/SIGHUP to SIG_DFL in the child while
+        //    leaving unrelated signals (e.g. SIGUSR1) untouched.
+        struct RestoreSigGuard {
+            sig: libc::c_int,
+            prev: libc::sigaction,
+        }
+        impl Drop for RestoreSigGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::sigaction(self.sig, &self.prev, std::ptr::null_mut());
+                }
+            }
+        }
+        let mut ign_sa: libc::sigaction = unsafe { std::mem::zeroed() };
+        ign_sa.sa_sigaction = libc::SIG_IGN;
+        unsafe { libc::sigemptyset(&mut ign_sa.sa_mask) };
+        let mut prev_hup: libc::sigaction = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::sigaction(libc::SIGHUP, &ign_sa, &mut prev_hup) }, 0);
+        let _restore_hup = RestoreSigGuard {
+            sig: libc::SIGHUP,
+            prev: prev_hup,
+        };
+        let mut prev_usr1: libc::sigaction = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::sigaction(libc::SIGUSR1, &ign_sa, &mut prev_usr1) }, 0);
+        let _restore_usr1 = RestoreSigGuard {
+            sig: libc::SIGUSR1,
+            prev: prev_usr1,
+        };
+
+        let ready_ign = test_dir.join("ready_sighup_ign");
+        let ready_ign_arg = ready_ign.to_string_lossy().into_owned();
+        let ready_ign_poll = ready_ign.clone();
+        let sender_ign = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let ready = std::fs::read_to_string(&ready_ign_poll)
+                    .map(|s| s == "ready")
+                    .unwrap_or(false);
+                let handler_installed = unsafe {
+                    let mut cur: libc::sigaction = std::mem::zeroed();
+                    libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut cur) == 0
+                        && cur.sa_sigaction == forward_disclaimed_signal as usize
+                };
+                if ready && handler_installed {
+                    unsafe {
+                        libc::kill(libc::getpid(), libc::SIGHUP);
+                    }
+                    return true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+        let status_ign = spawn_disclaimed_child_and_wait(
+            Path::new("/bin/sh"),
+            &[
+                "-c".to_string(),
+                // Sending SIGUSR1 to self must be ignored (inherited SIG_IGN preserved);
+                // then sleep until parent forwards SIGHUP (reset to SIG_DFL via POSIX_SPAWN_SETSIGDEF).
+                "kill -USR1 $$; printf ready > \"$1\"; exec /bin/sleep 30".to_string(),
+                "sh".to_string(),
+                ready_ign_arg,
+            ],
+        );
+        assert!(sender_ign.join().unwrap(), "timed out waiting for child ready under SIGHUP=SIG_IGN");
+        assert_eq!(
+            status_ign,
+            128 + libc::SIGHUP,
+            "expected SIGHUP (129) even when parent had SIGHUP=SIG_IGN, got {status_ign}"
+        );
 
         let _ = std::fs::remove_dir_all(&test_dir);
     }

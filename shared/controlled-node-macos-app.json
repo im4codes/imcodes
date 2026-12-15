@@ -1,0 +1,17 @@
+{
+  "macosAppName": "IM.codes Node.app",
+  "bundleIdentifier": "cc.imcodes.node",
+  "bundleName": "IM.codes Node",
+  "displayName": "IM.codes Node",
+  "executableName": "imcodes-node-macos",
+  "legacyBareExecutableNames": [
+    "imcodes-node-macos",
+    "imcodes-node",
+    "imcodes-edge-macos"
+  ],
+  "supportDir": "/Library/Application Support/imcodes-node",
+  "appAsset": "node-macos-app",
+  "appArchiveFilename": "imcodes-edge-macos-app.zip",
+  "appManifestFilename": "imcodes-edge-macos-app.zip.manifest.json",
+  "minimumSystemVersion": "12.0"
+}

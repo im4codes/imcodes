@@ -70,8 +70,12 @@ fn is_edge_daemon_exe_name(file_name: &str, self_exe_name: Option<&str>) -> bool
     let lower = trimmed.to_ascii_lowercase();
     if lower == "imcodes-node"
         || lower == "imcodes-edge"
+        || lower == "imcodes-node-macos"
+        || lower == "imcodes-edge-macos"
         || lower.starts_with("imcodes-node.")
         || lower.starts_with("imcodes-edge.")
+        || lower.starts_with("imcodes-node-macos.")
+        || lower.starts_with("imcodes-edge-macos.")
         || lower == "imcodes-node.exe"
         || lower == "imcodes-edge.exe"
     {

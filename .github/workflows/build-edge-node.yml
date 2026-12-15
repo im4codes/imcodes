@@ -205,7 +205,13 @@ jobs:
           set -euo pipefail
           codesign --verify --strict --verbose=2 dist-node-exe/imcodes-edge-macos
           ./dist-node-exe/imcodes-edge-macos --version
-          node scripts/macos-release-signing.mjs notarize dist-node-exe/imcodes-edge-macos
+          codesign --verify --deep --strict --verbose=2 "dist-node-exe/IM.codes Node.app"
+          "./dist-node-exe/IM.codes Node.app/Contents/MacOS/imcodes-node-macos" --version
+          node scripts/macos-release-signing.mjs notarize dist-node-exe/imcodes-edge-macos &
+          bare_notary_pid=$!
+          node scripts/macos-release-signing.mjs notarize "dist-node-exe/IM.codes Node.app"
+          node scripts/build-edge-node.mjs --refresh-macos-app-archive --out-dir dist-node-exe
+          wait "$bare_notary_pid"
       - name: Verify built artifact & catalog compatibility
         shell: bash
         run: |
@@ -227,6 +233,16 @@ jobs:
           path: |
             dist-node-exe/${{ matrix.artifact }}
             dist-node-exe/${{ matrix.artifact }}.manifest.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload macOS edge app bundle artifact
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: imcodes-edge-macos-app
+          path: |
+            dist-node-exe/imcodes-edge-macos-app.zip
+            dist-node-exe/imcodes-edge-macos-app.zip.manifest.json
           if-no-files-found: error
           retention-days: 30
       - name: Remove macOS release-signing material

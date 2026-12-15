@@ -2030,11 +2030,15 @@ async fn async_main(args: Vec<String>) {
             None
         };
         let target_bin = bin_dest.unwrap_or_else(|| {
-            cfg.state_dir.join(
-                current_exe
-                    .file_name()
-                    .unwrap_or_else(|| std::ffi::OsStr::new("imcodes-edge")),
-            )
+            if cfg!(target_os = "macos") {
+                crate::config::default_macos_install_executable_path(&cfg.state_dir)
+            } else {
+                cfg.state_dir.join(
+                    current_exe
+                        .file_name()
+                        .unwrap_or_else(|| std::ffi::OsStr::new("imcodes-edge")),
+                )
+            }
         });
         let target_bin_for_entry = target_bin.clone();
         let target_bin_dir = if target_bin != current_exe {
@@ -2095,7 +2099,15 @@ async fn async_main(args: Vec<String>) {
             &|cred| persist_credential_and_identity(&cfg, cred),
             &|| {
                 if target_bin != current_exe {
-                    enrollment::copy_clean_executable(&current_exe, &target_bin)
+                    if cfg!(target_os = "macos") {
+                        crate::service::install_macos_node_app_bundle(
+                            &current_exe,
+                            &target_bin,
+                            crate::config::DAEMON_VERSION,
+                        )
+                    } else {
+                        enrollment::copy_clean_executable(&current_exe, &target_bin)
+                    }
                 } else {
                     Ok(())
                 }

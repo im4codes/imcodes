@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import macosNodeAppConfig from '../shared/controlled-node-macos-app.json' with { type: 'json' };
 
 export const RELEASE_ARTIFACTS_MANIFEST_FILENAME = 'release-artifacts-manifest.json';
 export const RELEASE_ARTIFACTS_MANIFEST_SCHEMA_VERSION = 1;
@@ -221,6 +222,47 @@ export function generateControlledNodeReleaseManifest({
       ...(signerIdentity ? { authenticodeSignerIdentity: signerIdentity } : {}),
     };
     stageAsset(absDir, absStageDir, spec.filename, spec.filename);
+  }
+
+  // Optional macOS edge .app bundle archive (sidecar beside bare imcodes-edge-macos so older bare-binary nodes stay unaffected)
+  const macosAppArchiveName = macosNodeAppConfig.appArchiveFilename;
+  const macosAppManifest = readJsonIfRegular(join(absDir, macosNodeAppConfig.appManifestFilename));
+  if (macosAppManifest && macosAppManifest.schemaVersion === 1 && macosAppManifest.artifact) {
+    const appArt = macosAppManifest.artifact;
+    if (
+      appArt.fileName === macosAppArchiveName
+      && normalizeNodeOs(appArt.os) === 'mac'
+      && appArt.arch === 'universal'
+      && appArt.abiProfile === 'edge'
+      && existsSync(join(absDir, macosAppArchiveName))
+    ) {
+      const appPath = join(absDir, macosAppArchiveName);
+      const st = lstatSync(appPath);
+      if (st.isFile() && !st.isSymbolicLink() && st.size > 0) {
+        const { sha256, sizeBytes } = sha256File(appPath);
+        if (typeof appArt.sha256 === 'string' && appArt.sha256.toLowerCase() !== sha256) {
+          throw new Error(`node_manifest_sha256_mismatch:${macosAppArchiveName}`);
+        }
+        if (typeof appArt.size === 'number' && appArt.size !== sizeBytes) {
+          throw new Error(`node_manifest_size_mismatch:${macosAppArchiveName}`);
+        }
+        const appVersion = typeof macosAppManifest.build?.version === 'string' && macosAppManifest.build.version.trim()
+          ? macosAppManifest.build.version.trim()
+          : detectedVersion;
+        artifacts[entryKey('node-macos-app', 'mac', 'universal', 'edge')] = {
+          asset: 'node-macos-app',
+          assetFilename: macosAppArchiveName,
+          relativePath: macosAppArchiveName,
+          sha256,
+          sizeBytes,
+          ...(appVersion ? { version: appVersion } : {}),
+          os: 'mac',
+          arch: 'universal',
+          abiProfile: 'edge',
+        };
+        stageAsset(absDir, absStageDir, macosAppArchiveName, macosAppArchiveName);
+      }
+    }
   }
 
   const helperSpecs = [
