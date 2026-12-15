@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -1450,5 +1450,180 @@ describe('local-daemon-control F1-F5 security & lifecycle boundaries', () => {
     expect(unitEntries.indexOf('/usr/local/bin')).toBeLessThan(unitEntries.indexOf(linBundleBin));
     expect(unitEntries.indexOf('/usr/bin')).toBeLessThan(unitEntries.indexOf(linBundleBin));
     expect(unitEntries.at(-1)).toBe(linBundleBin);
+  });
+
+  it('deduplicates directory symlink aliases (e.g. current -> releases/x) while keeping the original bundle bin spelling at the end', async () => {
+    const root = makeTempDir('imcodes-bundle-dir-alias-');
+    const homeMac = join(root, 'Users', 'alice');
+    mkdirSync(join(homeMac, '.imcodes'), { recursive: true });
+    writeFileSync(join(homeMac, '.imcodes', 'server.json'), JSON.stringify({ serverId: 's1', token: 't', workerUrl: 'https://x.test' }));
+
+    const bundleRoot = join(root, 'daemon-runtime');
+    const releaseDir = join(bundleRoot, 'releases', '1.4.0');
+    const releaseBin = join(releaseDir, 'bin');
+    const currentDir = join(bundleRoot, 'current');
+    const currentBin = join(currentDir, 'bin');
+    mkdirSync(releaseBin, { recursive: true });
+    mkdirSync(join(releaseDir, 'package', 'dist', 'src'), { recursive: true });
+    writeFileSync(join(releaseBin, 'node'), '#!/bin/sh\n', { mode: 0o755 });
+    chmodSync(join(releaseBin, 'node'), 0o755);
+    writeFileSync(join(releaseDir, 'package', 'dist', 'src', 'index.js'), 'export {};\n');
+    writeFileSync(join(releaseDir, 'package', 'package.json'), JSON.stringify({ name: 'imcodes', version: '1.4.0' }));
+    symlinkSync(releaseDir, currentDir, 'dir');
+    const realReleaseBin = realpathSync(releaseBin);
+
+    const macCtl = createLocalDaemonController({
+      platform: 'darwin',
+      env: { PATH: `${releaseBin}:${realReleaseBin}:/usr/bin` },
+      bundleDirs: [bundleRoot],
+      currentUid: () => 0,
+      currentGid: () => 0,
+      activeUser: { platform: 'darwin', username: 'alice', home: homeMac, uid: 501, gid: 20, tempDir: root },
+      isPidAlive: () => false,
+      execText: async () => ({ stdout: '', stderr: '' }),
+      killProcess: safeKillProcess,
+      spawnDetached: safeSpawnDetached,
+    });
+    expect((await macCtl.performAction(REMOTE_DESKTOP_LOCAL_DAEMON_ACTION.START)).ok).toBe(true);
+    const plist = readFileSync(join(homeMac, 'Library', 'LaunchAgents', 'imcodes.daemon.plist'), 'utf8');
+    const plistEntries = (plist.match(/<key>PATH<\/key>\s*<string>([^<]+)<\/string>/)?.[1] ?? '').split(':');
+    expect(plistEntries.at(-1)).toBe(currentBin);
+    expect(plistEntries).not.toContain(releaseBin);
+    expect(plistEntries).not.toContain(realReleaseBin);
+    expect(plistEntries.filter((e) => e === currentBin)).toHaveLength(1);
+
+    const homeLin = join(root, 'home', 'bob');
+    mkdirSync(join(homeLin, '.imcodes'), { recursive: true });
+    writeFileSync(join(homeLin, '.imcodes', 'server.json'), JSON.stringify({ serverId: 's2', token: 't', workerUrl: 'https://x.test' }));
+    const linCtl = createLocalDaemonController({
+      platform: 'linux',
+      env: { PATH: `${releaseBin}:${realReleaseBin}:/usr/bin` },
+      bundleDirs: [bundleRoot],
+      currentUid: () => 0,
+      currentGid: () => 0,
+      activeUser: { platform: 'linux', username: 'bob', home: homeLin, uid: 1001, gid: 1001 },
+      isPidAlive: () => false,
+      execText: async () => ({ stdout: 'enabled', stderr: '' }),
+      killProcess: safeKillProcess,
+      spawnDetached: safeSpawnDetached,
+    });
+    expect((await linCtl.performAction(REMOTE_DESKTOP_LOCAL_DAEMON_ACTION.START)).ok).toBe(true);
+    const unitText = readFileSync(join(homeLin, '.config', 'systemd', 'user', 'imcodes.service'), 'utf8');
+    const unitPathMatch = unitText.match(/Environment="PATH=([^"]+)"/) ?? unitText.match(/Environment=PATH=([^\n]+)/);
+    const unitEntries = (unitPathMatch?.[1] ?? '').split(':');
+    expect(unitEntries.at(-1)).toBe(currentBin);
+    expect(unitEntries).not.toContain(releaseBin);
+    expect(unitEntries).not.toContain(realReleaseBin);
+    expect(unitEntries.filter((e) => e === currentBin)).toHaveLength(1);
+  });
+
+  it('preserves distinct file-symlink target bin directory ahead of system PATH and executes intended node on macOS plist, Linux systemd, and detached spawn', async () => {
+    const root = makeTempDir('imcodes-cli-file-symlink-');
+    const localBin = join(root, '.local', 'bin');
+    const nvmBin = join(root, '.nvm', 'versions', 'node', 'v22', 'bin');
+    const sysBin = join(root, 'sys', 'bin');
+    mkdirSync(localBin, { recursive: true });
+    mkdirSync(nvmBin, { recursive: true });
+    mkdirSync(sysBin, { recursive: true });
+
+    const intendedCli = join(nvmBin, 'imcodes');
+    const intendedNode = join(nvmBin, 'node');
+    const systemNode = join(sysBin, 'node');
+    writeFileSync(intendedCli, '#!/bin/sh\nexec node "$@"\n', { mode: 0o755 });
+    writeFileSync(intendedNode, '#!/bin/sh\necho intended-node\n', { mode: 0o755 });
+    writeFileSync(systemNode, '#!/bin/sh\necho system-node\n', { mode: 0o755 });
+    chmodSync(intendedCli, 0o755);
+    chmodSync(intendedNode, 0o755);
+    chmodSync(systemNode, 0o755);
+
+    const cliLink = join(localBin, 'imcodes');
+    symlinkSync(intendedCli, cliLink, 'file');
+    const realNvmBin = realpathSync(nvmBin);
+    const runSymlinkedCli = (pathEnv: string): string => {
+      const res = spawnSync(cliLink, [], { env: { PATH: `${pathEnv}:/bin:/usr/bin` }, encoding: 'utf8' });
+      expect(res.status).toBe(0);
+      return (res.stdout ?? '').trim();
+    };
+
+    // 1) macOS plist
+    const homeMac = join(root, 'Users', 'alice');
+    mkdirSync(join(homeMac, '.imcodes'), { recursive: true });
+    writeFileSync(join(homeMac, '.imcodes', 'server.json'), JSON.stringify({ serverId: 's1', token: 't', workerUrl: 'https://x.test' }));
+    const macCtl = createLocalDaemonController({
+      platform: 'darwin',
+      env: { PATH: `${sysBin}:/usr/bin` },
+      bundleDirs: [],
+      cliCandidates: [cliLink],
+      currentUid: () => 0,
+      currentGid: () => 0,
+      activeUser: { platform: 'darwin', username: 'alice', home: homeMac, uid: 501, gid: 20, tempDir: root },
+      isPidAlive: () => false,
+      execText: async () => ({ stdout: '', stderr: '' }),
+      killProcess: safeKillProcess,
+      spawnDetached: safeSpawnDetached,
+    });
+    expect((await macCtl.performAction(REMOTE_DESKTOP_LOCAL_DAEMON_ACTION.START)).ok).toBe(true);
+    const plist = readFileSync(join(homeMac, 'Library', 'LaunchAgents', 'imcodes.daemon.plist'), 'utf8');
+    const plistPath = plist.match(/<key>PATH<\/key>\s*<string>([^<]+)<\/string>/)?.[1] ?? '';
+    const plistEntries = plistPath.split(':');
+    expect(plistEntries.indexOf(localBin)).toBe(0);
+    expect(plistEntries.indexOf(realNvmBin)).toBe(1);
+    expect(plistEntries.indexOf(sysBin)).toBeGreaterThan(1);
+    expect(runSymlinkedCli(plistPath)).toBe('intended-node');
+
+    // 2) Linux systemd unit
+    const homeLin = join(root, 'home', 'bob');
+    mkdirSync(join(homeLin, '.imcodes'), { recursive: true });
+    writeFileSync(join(homeLin, '.imcodes', 'server.json'), JSON.stringify({ serverId: 's2', token: 't', workerUrl: 'https://x.test' }));
+    const linSystemdCtl = createLocalDaemonController({
+      platform: 'linux',
+      env: { PATH: `${sysBin}:/usr/bin` },
+      bundleDirs: [],
+      cliCandidates: [cliLink],
+      currentUid: () => 0,
+      currentGid: () => 0,
+      activeUser: { platform: 'linux', username: 'bob', home: homeLin, uid: 1001, gid: 1001 },
+      isPidAlive: () => false,
+      execText: async () => ({ stdout: 'enabled', stderr: '' }),
+      killProcess: safeKillProcess,
+      spawnDetached: safeSpawnDetached,
+    });
+    expect((await linSystemdCtl.performAction(REMOTE_DESKTOP_LOCAL_DAEMON_ACTION.START)).ok).toBe(true);
+    const unitText = readFileSync(join(homeLin, '.config', 'systemd', 'user', 'imcodes.service'), 'utf8');
+    const unitPathMatch = unitText.match(/Environment="PATH=([^"]+)"/) ?? unitText.match(/Environment=PATH=([^\n]+)/);
+    const unitPath = unitPathMatch?.[1] ?? '';
+    const unitEntries = unitPath.split(':');
+    expect(unitEntries.indexOf(localBin)).toBe(0);
+    expect(unitEntries.indexOf(realNvmBin)).toBe(1);
+    expect(unitEntries.indexOf(sysBin)).toBeGreaterThan(1);
+    expect(runSymlinkedCli(unitPath)).toBe('intended-node');
+
+    // 3) Linux detached fallback spawn env
+    const detachedEnvs: Array<Record<string, string | undefined>> = [];
+    const linDetachedCtl = createLocalDaemonController({
+      platform: 'linux',
+      env: { PATH: `${sysBin}:/usr/bin` },
+      bundleDirs: [],
+      cliCandidates: [cliLink],
+      currentUid: () => 0,
+      currentGid: () => 0,
+      activeUser: { platform: 'linux', username: 'bob', home: homeLin, uid: 1001, gid: 1001 },
+      isPidAlive: () => false,
+      execText: async () => {
+        throw new Error('no dbus');
+      },
+      killProcess: safeKillProcess,
+      spawnDetached: (_file, _args, opts) => {
+        detachedEnvs.push(opts.env);
+      },
+    });
+    expect((await linDetachedCtl.performAction(REMOTE_DESKTOP_LOCAL_DAEMON_ACTION.START)).ok).toBe(true);
+    expect(detachedEnvs).toHaveLength(1);
+    const detachedPath = detachedEnvs[0].PATH ?? '';
+    const detachedEntries = detachedPath.split(':');
+    expect(detachedEntries.indexOf(localBin)).toBe(0);
+    expect(detachedEntries.indexOf(realNvmBin)).toBe(1);
+    expect(detachedEntries.indexOf(sysBin)).toBeGreaterThan(1);
+    expect(runSymlinkedCli(detachedPath)).toBe('intended-node');
   });
 });

@@ -1015,6 +1015,12 @@ function writeOwnedFile(
   }
 }
 
+function normalizeServicePathDir(dir: string, platform: NodeJS.Platform): string {
+  const trimmed = dir.trim();
+  if (platform === 'win32') return trimmed.replace(/[\\/]+$/, '').toLowerCase();
+  return trimmed.replace(/\/+$/, '') || '/';
+}
+
 function buildUserServicePath(
   runtime: DiscoveredCodingDaemonRuntime | null,
   user: ActiveDesktopUser,
@@ -1027,10 +1033,35 @@ function buildUserServicePath(
     const execDir = dirname(runtime.executable);
     runtimeDirs.push(execDir);
     runtimeAliasDirs.push(execDir);
+    let execDirReal: string | null = null;
+    try {
+      execDirReal = realpathSync(execDir);
+      if (execDirReal && !runtimeAliasDirs.includes(execDirReal)) {
+        runtimeAliasDirs.push(execDirReal);
+      }
+    } catch {
+      // ignore unresolvable executable directory symlink
+    }
     try {
       const realExecDir = dirname(realpathSync(runtime.executable));
-      if (realExecDir && !runtimeAliasDirs.includes(realExecDir)) {
-        runtimeAliasDirs.push(realExecDir);
+      if (realExecDir) {
+        if (!runtimeAliasDirs.includes(realExecDir)) {
+          runtimeAliasDirs.push(realExecDir);
+        }
+        const execDirNorm = normalizeServicePathDir(execDir, platform);
+        const execDirRealNorm = execDirReal ? normalizeServicePathDir(execDirReal, platform) : execDirNorm;
+        const realExecDirNorm = normalizeServicePathDir(realExecDir, platform);
+        // Only preserve realExecDir when the executable itself resolves to a different
+        // physical directory (e.g. ~/.local/bin/imcodes -> ~/.nvm/.../bin/imcodes),
+        // while keeping directory aliases (e.g. /var vs /private/var, current -> releases/x)
+        // deduplicated under execDir's original spelling.
+        if (
+          realExecDirNorm !== execDirNorm
+          && realExecDirNorm !== execDirRealNorm
+          && !runtimeDirs.includes(realExecDir)
+        ) {
+          runtimeDirs.push(realExecDir);
+        }
       }
     } catch {
       // ignore unresolvable executable symlink
@@ -1043,19 +1074,19 @@ function buildUserServicePath(
 
   if (platform === 'win32') {
     if (!existingPath || !isBundleRuntime) return existingPath ?? '';
-    const bundleSet = new Set(runtimeAliasDirs.map((d) => d.trim().replace(/[\\/]+$/, '').toLowerCase()));
+    const bundleSet = new Set(runtimeAliasDirs.map((d) => normalizeServicePathDir(d, 'win32')));
     const rawParts = existingPath.split(';').map((s) => s.trim()).filter(Boolean);
     const nonBundle: string[] = [];
     const seen = new Set<string>();
     for (const part of rawParts) {
-      const norm = part.replace(/[\\/]+$/, '').toLowerCase();
+      const norm = normalizeServicePathDir(part, 'win32');
       if (bundleSet.has(norm) || isStandaloneDaemonRuntimeBinDir(part, 'win32')) continue;
       if (seen.has(norm)) continue;
       seen.add(norm);
       nonBundle.push(part);
     }
     for (const dir of runtimeDirs) {
-      const norm = dir.trim().replace(/[\\/]+$/, '').toLowerCase();
+      const norm = normalizeServicePathDir(dir, 'win32');
       if (!norm || seen.has(norm)) continue;
       seen.add(norm);
       nonBundle.push(dir);
@@ -1074,15 +1105,15 @@ function buildUserServicePath(
   );
   if (platform === 'darwin') dirs.push('/opt/homebrew/bin');
   dirs.push('/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin');
-  const bundleDirNormSet = new Set(runtimeAliasDirs.map((d) => d.replace(/\/+$/, '') || '/'));
+  const bundleDirNormSet = new Set(runtimeAliasDirs.map((d) => normalizeServicePathDir(d, platform)));
   if (existingPath) {
     for (const rawSeg of existingPath.split(':')) {
       const seg = rawSeg.trim();
       if (!seg) continue;
-      const segNorm = seg.replace(/\/+$/, '') || '/';
+      const segNorm = normalizeServicePathDir(seg, platform);
       let segRealNorm = segNorm;
       try {
-        segRealNorm = realpathSync(seg).replace(/\/+$/, '') || '/';
+        segRealNorm = normalizeServicePathDir(realpathSync(seg), platform);
       } catch {
         // ignore unresolvable symlink/path
       }
