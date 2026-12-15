@@ -94,10 +94,16 @@ import {
   type TaskPairResourceMode,
   type TaskPairResourceClaim,
   type TaskPairTransition,
+  TASK_PAIR_RESOURCE_CLAIM_ACTIONS,
+  TASK_PAIR_RESOURCE_CLAIM_EFFECTS,
+  TASK_PAIR_RESOURCE_DEFAULT_TTL_MS,
+  TASK_PAIR_RESOURCE_MAX_TTL_MS,
+  TASK_PAIR_RESOURCE_MIN_TTL_MS,
+  TASK_PAIR_RESOURCE_MODES,
 } from '../../../shared/task-pair.js';
 import { parseTaskPairChecklist, taskPairChecklistCounts, updateTaskPairChecklist } from '../../../shared/task-pair-checklist.js';
 import { parseTaskPairAuditDetails } from '../../../shared/task-pair-notification.js';
-import { TaskPairWriteConflictError, flushTaskPairStoreLiveness, getTaskPairStore, livenessChangedBeyondActivityTimestamps, type StoredTaskPair, type TaskPairDecisionRecord, type TaskPairLiveness } from './store.js';
+import { TaskPairWriteConflictError, flushTaskPairStoreLiveness, getTaskPairStore, livenessChangedBeyondActivityTimestamps, releaseAndSyncPairResourceClaims, type StoredTaskPair, type TaskPairDecisionRecord, type TaskPairLiveness } from './store.js';
 import { settleResumedSchedulingIfActive } from './suspension.js';
 import { brainUiLocale, isPairsEngineProject, isTaskPairsAvailable, projectBrainSession, projectOfSession } from './engine.js';
 import { inspectToolCallForPairMainCheckoutWrite } from './main-checkout-write-guard.js';
@@ -649,13 +655,62 @@ export class TaskPairService {
     promise.finally(() => this.#pending.delete(promise)).catch(() => { /* already logged at the call site */ });
   }
 
-  /** Number of background operations still in flight (diagnostics/tests). */
-  claimResource(input: { project: string; taskId: string; owner: string; resource: string; mode: TaskPairResourceMode; ttlMs: number; now?: number }): any {
+  /** Claim or renew a resource lock for a pair participant. */
+  claimResource(input: { project: string; taskId: string; owner: string; resource: string; mode: TaskPairResourceMode; ttlMs: number; now?: number }):
+    | { ok: true; claim: TaskPairResourceClaim; pair: TaskPairState }
+    | { ok: false; conflict?: TaskPairResourceClaim } {
+    const now = input.now ?? Date.now();
     const store = getTaskPairStore(); const pair = store.getPair(input.project, input.taskId);
     if (!pair || ![pair.state.brain, pair.state.executor, pair.state.auditor].includes(input.owner)) return { ok: false, conflict: undefined };
-    const result = store.tryClaimResource(input); if (!result.ok) return result;
-    const next = { ...pair.state, resourceClaims: store.listResourceClaimsForPair(input.project, input.taskId, input.now), updatedAt: input.now ?? Date.now() };
-    store.savePair(input.project, next, { expectedRevision: pair.revision }); return { ok: true, claim: result.claim, pair: next };
+    const result = store.tryClaimResource({ ...input, now }); if (!result.ok) return result;
+    const next = { ...pair.state, resourceClaims: store.listResourceClaimsForPair(input.project, input.taskId, now), updatedAt: now };
+    const saved = store.savePair(input.project, next, { expectedRevision: pair.revision, liveness: pair.liveness });
+    return { ok: true, claim: result.claim, pair: saved.state };
+  }
+
+  /** Release one resource claim (or all claims owned by the caller / pair) immediately. */
+  releaseResource(input: { project: string; taskId: string; actor: string; resource?: string; now?: number }):
+    | { ok: true; released: TaskPairResourceClaim[]; pair: TaskPairState }
+    | { ok: false; reason: 'not_found' | 'forbidden' } {
+    const now = input.now ?? Date.now();
+    const store = getTaskPairStore();
+    const pair = store.getPair(input.project, input.taskId);
+    if (!pair) return { ok: false, reason: 'not_found' };
+    const isBrain = pair.state.brain === input.actor;
+    const isParticipant = isBrain || pair.state.executor === input.actor || pair.state.auditor === input.actor;
+    if (!isParticipant) return { ok: false, reason: 'forbidden' };
+    const resource = input.resource?.trim() || undefined;
+    const activeForPair = store.listResourceClaimsForPair(input.project, input.taskId, now);
+    if (!isBrain && resource) {
+      const targetMatches = activeForPair.filter((claim) => claim.resource === resource);
+      if (targetMatches.length > 0 && targetMatches.every((claim) => claim.owner !== input.actor)) {
+        return { ok: false, reason: 'forbidden' };
+      }
+    }
+    const released = store.releaseResourceClaim({
+      project: input.project,
+      taskId: input.taskId,
+      ...(resource ? { resource } : {}),
+      ...(!isBrain ? { owner: input.actor } : {}),
+      now,
+    });
+    const remaining = store.listResourceClaimsForPair(input.project, input.taskId, now);
+    const cleanup = released.length > 0
+      ? {
+          releasedAt: now,
+          resources: released.map((claim) => claim.resource),
+          checklist: released.map((claim) => `Confirm cleanup of ${claim.resource}; do not delete resources owned by another pair.`),
+        }
+      : pair.state.resourceCleanup;
+    const claimsChanged = released.length > 0 || remaining.length !== (pair.state.resourceClaims?.length ?? 0);
+    const saved = claimsChanged
+      ? store.savePair(
+          input.project,
+          { ...pair.state, resourceClaims: remaining, ...(cleanup ? { resourceCleanup: cleanup } : {}), updatedAt: now },
+          { expectedRevision: pair.revision, liveness: pair.liveness },
+        ).state
+      : pair.state;
+    return { ok: true, released, pair: saved };
   }
 
   /** Persist a request/final decision and notify the Brain (and both participants for a final decision), excluding the author. */
@@ -1000,10 +1055,28 @@ export class TaskPairService {
     const existing = taskId && taskId !== TASK_PAIR_INFER_TASK_ID ? store.getPair(input.project, taskId) : undefined;
     if (input.marker.knownVerb === 'CLAIM' && existing) {
       const resource = input.marker.attrs.resource?.trim();
-      const mode = input.marker.attrs.mode === 'shared' || input.marker.attrs.mode === 'exclusive' ? input.marker.attrs.mode : undefined;
-      const raw = Number(input.marker.attrs.ttl ?? 1800000); const ttlMs = Number.isFinite(raw) ? Math.max(60000, Math.min(86400000, raw < 1000 ? raw * 1000 : raw)) : 1800000;
-      const claimed = resource && mode ? this.claimResource({ project: input.project, taskId: existing.state.taskId, owner: input.writer, resource, mode, ttlMs, now }) : { ok: false };
-      const effect = claimed.ok ? 'resource_claimed' : 'resource_conflict';
+      const actionAttr = input.marker.attrs.action?.trim().toLowerCase();
+      if (actionAttr === TASK_PAIR_RESOURCE_CLAIM_ACTIONS[1]) {
+        const rel = this.releaseResource({
+          project: input.project,
+          taskId: existing.state.taskId,
+          actor: input.writer,
+          ...(resource ? { resource } : {}),
+          now,
+        });
+        const effect = rel.ok ? TASK_PAIR_RESOURCE_CLAIM_EFFECTS.RELEASED : 'forbidden';
+        store.recordEvent({ id: input.eventId, project: input.project, taskId: existing.state.taskId, writer: input.writer, role: taskPairRoleOf(existing.state, input.writer), verb: 'CLAIM', attrs: input.marker.attrs, effect, unusual: !rel.ok, source: input.source, fromStatus: existing.state.status, toStatus: existing.state.status, at: now });
+        const transition = { pair: rel.ok ? rel.pair : existing.state, fromStatus: existing.state.status, toStatus: existing.state.status, effect, unusual: !rel.ok, intents: [] } as TaskPairTransition;
+        this.#emitEvent(input, existing.state.taskId, taskPairRoleOf(existing.state, input.writer), transition, transition.pair);
+        return transition;
+      }
+      const validAction = !actionAttr || actionAttr === TASK_PAIR_RESOURCE_CLAIM_ACTIONS[0];
+      const rawMode = input.marker.attrs.mode;
+      const mode = (TASK_PAIR_RESOURCE_MODES as readonly string[]).includes(rawMode ?? '') ? rawMode as TaskPairResourceMode : undefined;
+      const raw = input.marker.attrs.ttl !== undefined ? Number(input.marker.attrs.ttl) : TASK_PAIR_RESOURCE_DEFAULT_TTL_MS;
+      const ttlMs = Number.isFinite(raw) ? Math.max(TASK_PAIR_RESOURCE_MIN_TTL_MS, Math.min(TASK_PAIR_RESOURCE_MAX_TTL_MS, raw < 1000 ? raw * 1000 : raw)) : TASK_PAIR_RESOURCE_DEFAULT_TTL_MS;
+      const claimed = validAction && resource && mode ? this.claimResource({ project: input.project, taskId: existing.state.taskId, owner: input.writer, resource, mode, ttlMs, now }) : { ok: false as const };
+      const effect = claimed.ok ? TASK_PAIR_RESOURCE_CLAIM_EFFECTS.CLAIMED : TASK_PAIR_RESOURCE_CLAIM_EFFECTS.CONFLICT;
       const resourceConflict = !claimed.ok && 'conflict' in claimed ? claimed.conflict : undefined;
       store.recordEvent({ id: input.eventId, project: input.project, taskId: existing.state.taskId, writer: input.writer, role: taskPairRoleOf(existing.state, input.writer), verb: 'CLAIM', attrs: input.marker.attrs, effect, unusual: !claimed.ok, source: input.source, fromStatus: existing.state.status, toStatus: existing.state.status, at: now });
       const transition = { pair: claimed.ok ? claimed.pair : existing.state, fromStatus: existing.state.status, toStatus: existing.state.status, effect, unusual: !claimed.ok, intents: [], ...(resourceConflict ? { resourceConflict } : {}) } as TaskPairTransition;
@@ -1305,11 +1378,11 @@ export class TaskPairService {
     // starts its retention and a deliverable named on DONE is kept.
     if (stored && transition.toStatus && isTerminalTaskPairStatus(transition.toStatus)
       && (!transition.fromStatus || !isTerminalTaskPairStatus(transition.fromStatus))) {
-      const released = store.releaseResourceClaims(input.project, stored.state.taskId, now);
-      if (released.length) {
-        const cleanup = { releasedAt: now, resources: released.map((claim) => claim.resource), checklist: released.map((claim) => 'Confirm cleanup of ' + claim.resource + '; do not delete resources owned by another pair.') };
-        stored = store.savePair(input.project, { ...stored.state, resourceClaims: [], resourceCleanup: cleanup, updatedAt: now }, { expectedRevision: stored.revision }); transition.pair = stored.state;
-        this.#track(sendTaskPairMessage(stored.state.executor ?? stored.state.brain, stored.state.taskId, 'resource-cleanup', 'Claims released for ' + stored.state.taskId + '. Cleanup checklist: ' + cleanup.checklist.join(' | ')));
+      const releasedResult = releaseAndSyncPairResourceClaims(store, stored, now);
+      stored = releasedResult.pair;
+      transition.pair = stored.state;
+      if (releasedResult.released.length > 0 && releasedResult.cleanup) {
+        this.#track(sendTaskPairMessage(stored.state.executor ?? stored.state.brain, stored.state.taskId, 'resource-cleanup', 'Claims released for ' + stored.state.taskId + '. Cleanup checklist: ' + releasedResult.cleanup.checklist.join(' | ')));
       }
       this.#cleanupTaskPairQueuesOnTerminal(input.project, stored.state, now);
       const closedTaskId = stored.state.taskId;
@@ -1319,6 +1392,8 @@ export class TaskPairService {
       callSettle.push(retention);
     }
     if (stored && transition.toStatus === 'passed' && transition.fromStatus !== 'passed') {
+      stored = releaseAndSyncPairResourceClaims(store, stored, now).pair;
+      transition.pair = stored.state;
       this.#scheduler?.flagEconomyUnreviewed?.(input.project, stored.state.taskId);
     }
     // A no-auditor pair has no PASS for Brain to learn about instead: relay

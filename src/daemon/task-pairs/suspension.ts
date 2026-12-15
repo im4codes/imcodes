@@ -1,6 +1,6 @@
 import { isTerminalTaskPairStatus, taskPairSideToAct, TASK_PAIR_NO_AUDITOR, type TaskPairState } from '../../../shared/task-pair.js';
 import { TASK_PAIR_DEPENDENCY_GRAPH_LIMIT, TASK_PAIR_MAX_DEPENDENCIES, type TaskPairScheduling } from '../../../shared/task-pair-suspension.js';
-import { getTaskPairStore, type StoredTaskPair } from './store.js';
+import { getTaskPairStore, releaseAndSyncPairResourceClaims, type StoredTaskPair } from './store.js';
 import { emitTaskPairTimelineEvent } from './service.js';
 
 /** IDs resolve only inside the caller's existing project; no session-name or cross-owner inference. */
@@ -62,9 +62,11 @@ export function pausePair(project: string, taskId: string, writer: string, mode:
   const prev = pair.state.scheduling;
   const manual = mode === 'manual' || prev?.manual === true;
   if (prev && prev.manual === manual && JSON.stringify(prev.dependsOn) === JSON.stringify(deps) && prev.note === note && !prev.resumePending) return pair;
-  const next: TaskPairScheduling = { epoch: (prev?.epoch ?? 0) + 1, manual, dependsOn: deps, resumePending: !manual && deps.length === 0, since: Date.now(), writer, ...(note ? { note } : {}) };
-  const saved = store.patchScheduling(project, taskId, prev, next, Date.now());
-  if (!saved) throw new Error('pair changed; retry pause');
+  const now = Date.now();
+  const next: TaskPairScheduling = { epoch: (prev?.epoch ?? 0) + 1, manual, dependsOn: deps, resumePending: !manual && deps.length === 0, since: now, writer, ...(note ? { note } : {}) };
+  const patched = store.patchScheduling(project, taskId, prev, next, now);
+  if (!patched) throw new Error('pair changed; retry pause');
+  const saved = releaseAndSyncPairResourceClaims(store, patched, now).pair;
   emitSchedulingTimelineEvent(saved, {
     writer,
     role: 'brain',

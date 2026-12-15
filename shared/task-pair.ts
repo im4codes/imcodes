@@ -74,7 +74,7 @@ export const TASK_PAIR_ENGINE_HOOK_PATH = '/task-pairs/engine' as const;
  */
 export const TASK_PAIR_BRAIN_CONTRACT_ID = 'task_pair_brain_v1' as const;
 export const TASK_PAIR_CHECKLIST_RULE = 'Pair brief checklist: keep requirements in Markdown lines "- [ ][ ] item"; a single-box "- [ ]" item has no audit box; number items 1..N in brief order. During work, the executor MUST immediately emit CHECK box=implemented for each item as soon as that item is done, and the auditor MUST immediately emit CHECK box=audited for each item as soon as that item is verified; do not defer normal progress checks until READY_FOR_AUDIT or PASS. The executor ticks all delivered implemented items before READY_FOR_AUDIT; the auditor ticks all verified audited items before PASS; on REWORK the auditor unticks failed items and names their numbers. Tick only work really done or verified. READY_FOR_AUDIT/PASS automatic ticks are a bounded daemon backstop for boxes still missing after the participant declared that terminal state, never a substitute for real-time CHECK updates, and are recorded with a reason. Use pair_task_get/update/check or the CHECK marker to update the whole brief.';
-export const TASK_PAIR_RESOURCE_CLAIM_RULE = 'Before using a shared machine, directory, port range, or named test stack, claim it with pair_resource_claim or `<!-- IMCODES_TASK CLAIM <taskId> resource=... mode=exclusive|shared ttl=... -->`; renew before the TTL expires. Claims are user-scoped, conflict-checked, persisted across daemon restarts, and released on DONE/CANCEL. Never touch an unclaimed shared resource.';
+export const TASK_PAIR_RESOURCE_CLAIM_RULE = 'Before using a shared machine, directory, port range, or named test stack, claim it with pair_resource_claim (default 10m TTL, exclusive|shared) or `<!-- IMCODES_TASK CLAIM <taskId> resource=... mode=exclusive|shared ttl=... -->`; renew before expiry, downgrade to shared or release immediately when done (`action="release"`). Claims are user-scoped, conflict-checked, persisted across daemon restarts, and auto-released on PASS, PAUSE, DONE, or CANCEL. Never touch an unclaimed shared resource.';
 export const TASK_PAIR_CHECK_VERB = 'CHECK' as const;
 /** Durable event verb emitted by the structured MCP dispatch surface. */
 export const TASK_PAIR_MCP_DISPATCH_EVENT = 'PAIR_DISPATCH' as const;
@@ -1744,6 +1744,16 @@ export interface TaskPairState {
 
 export const TASK_PAIR_RESOURCE_MODES = ['exclusive', 'shared'] as const;
 export type TaskPairResourceMode = typeof TASK_PAIR_RESOURCE_MODES[number];
+export const TASK_PAIR_RESOURCE_CLAIM_ACTIONS = ['claim', 'release'] as const;
+export type TaskPairResourceClaimAction = typeof TASK_PAIR_RESOURCE_CLAIM_ACTIONS[number];
+export const TASK_PAIR_RESOURCE_DEFAULT_TTL_MS = 600_000 as const;
+export const TASK_PAIR_RESOURCE_MIN_TTL_MS = 60_000 as const;
+export const TASK_PAIR_RESOURCE_MAX_TTL_MS = 86_400_000 as const;
+export const TASK_PAIR_RESOURCE_CLAIM_EFFECTS = {
+  CLAIMED: 'resource_claimed',
+  RELEASED: 'resource_released',
+  CONFLICT: 'resource_conflict',
+} as const;
 export interface TaskPairResourceClaim {
   claimId: string;
   resource: string;
@@ -3195,7 +3205,7 @@ export function buildTaskPairMarkerContract(): string {
     'Supervised tasks are executor+auditor pairs driven by one-line markers you write on their own line in your reply (never inside code fences):',
     `<!-- ${TASK_PAIR_MARKER_TAG} <VERB> <taskId> [key=value | key="quoted value"] -->`,
     `A marker must be in your FINAL reply of the turn: only the last text segment is scanned, so one written before an earlier tool call in the same turn is silently lost. If you need to call a tool first, finish acting, then write the marker(s) in your closing reply. A long brief goes between QUEUE <taskId> ... and its <!-- ${TASK_PAIR_BRIEF_END_TAG} <taskId> --> line (legacy parser compatibility; pair_create carries new briefs), not scattered across earlier turn text.`,
-    'Verbs: DISPATCH, QUEUE, STARTED, WORKING, READY_FOR_AUDIT, PASS, REWORK, DONE, BLOCKED, NEEDS_INPUT, REASSIGN, CANCEL, CLAIM, CHECK, NEXT_ROUND. CLAIM <taskId> resource=... mode=exclusive|shared ttl=... [renew=true] claims a shared external resource. CHECK <taskId> box=implemented|audited items=1,2,5|all [checked=false] updates numbered brief boxes; executor may update implemented, auditor audited (Brain uses pair_task_check). Brain does not write markers: see the Brain rule below. taskId "-" means your single open task.',
+    'Verbs: DISPATCH, QUEUE, STARTED, WORKING, READY_FOR_AUDIT, PASS, REWORK, DONE, BLOCKED, NEEDS_INPUT, REASSIGN, CANCEL, CLAIM, CHECK, NEXT_ROUND. CLAIM <taskId> resource=... [mode=exclusive|shared ttl=... action=claim|release] claims, renews, or releases a shared external resource. CHECK <taskId> box=implemented|audited items=1,2,5|all [checked=false] updates numbered brief boxes; executor may update implemented, auditor audited (Brain uses pair_task_check). Brain does not write markers: see the Brain rule below. taskId "-" means your single open task.',
     'Executor: write STARTED once when you begin (never again on later turns; progress needs no marker) and work in the pair\'s workspace (below). When done, send the auditor your validation (full suites for code) with the IM.codes imcodes-memory MCP send_im_message (or send_message) tool ({target: "<deck_* sessionName>", message: "..."}) and write READY_FOR_AUDIT naming material; the daemon relays it to the auditor. In a git workspace, commit locally before READY and name that commit as head= so the audit reads a fixed revision; REWORK fixes are new local commits. Only after the assigned auditor applies PASS in a material-backed audit round may the executor report the worktree path and HEAD to Brain (never push any branch) and write DONE (with output= when the result must be kept). DONE before PASS is recorded as unusual and cannot close or advance the pair. Write BLOCKED or NEEDS_INPUT with note="..." when stuck. auditor=none is a real choice, not a lesser one: no audit window is assigned and nothing auto-picks one for you. Do proportionate self-validation instead (full suites for code), commit locally in the worktree (never push any branch), then write DONE straight to Brain with no PASS required; this reports completion but leaves the pair open awaiting Brain\'s decision. The closing reply is relayed to Brain and must state what changed, the worktree path and HEAD or file paths, and your validation result before the DONE marker. Brain ends it with pair_close (action=done to accept, action=cancel); further Brain work returns it to working. Brain merges commits into dev and pushes dev.',
     TASK_PAIR_INTEGRATION_RULE,
     TASK_PAIR_BRAIN_CLOSE_RULE,

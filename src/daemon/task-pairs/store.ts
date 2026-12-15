@@ -545,14 +545,29 @@ export class TaskPairStore {
     const existing = active.find((claim) => claim.resource === resource && !(claim.project === input.project && claim.taskId === input.taskId && claim.owner === input.owner));
     if (existing && (existing.mode === 'exclusive' || input.mode === 'exclusive')) return { ok: false, conflict: existing };
     const same = active.find((claim) => claim.resource === resource && claim.project === input.project && claim.taskId === input.taskId && claim.owner === input.owner);
-    const claim = same ? { ...same, renewedAt: now, expiresAt: now + input.ttlMs } : { claimId: input.project + ':' + input.taskId + ':' + resource + ':' + input.owner, project: input.project, taskId: input.taskId, owner: input.owner, resource, mode: input.mode, claimedAt: now, renewedAt: now, expiresAt: now + input.ttlMs };
-    this.#db.prepare('INSERT INTO task_pair_resource_claims (claim_id, project, task_id, owner, resource, mode, claimed_at, renewed_at, expires_at, released_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL) ON CONFLICT(claim_id) DO UPDATE SET renewed_at=excluded.renewed_at, expires_at=excluded.expires_at, released_at=NULL').run(claim.claimId, claim.project, claim.taskId, claim.owner, claim.resource, claim.mode, claim.claimedAt, claim.renewedAt, claim.expiresAt);
+    const claim = same
+      ? { ...same, mode: input.mode, renewedAt: now, expiresAt: now + input.ttlMs }
+      : { claimId: `${input.project}:${input.taskId}:${resource}:${input.owner}`, project: input.project, taskId: input.taskId, owner: input.owner, resource, mode: input.mode, claimedAt: now, renewedAt: now, expiresAt: now + input.ttlMs };
+    this.#db.prepare('INSERT INTO task_pair_resource_claims (claim_id, project, task_id, owner, resource, mode, claimed_at, renewed_at, expires_at, released_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL) ON CONFLICT(claim_id) DO UPDATE SET mode=excluded.mode, claimed_at=excluded.claimed_at, renewed_at=excluded.renewed_at, expires_at=excluded.expires_at, released_at=NULL').run(claim.claimId, claim.project, claim.taskId, claim.owner, claim.resource, claim.mode, claim.claimedAt, claim.renewedAt, claim.expiresAt);
     return { ok: true, claim };
   }
+  releaseResourceClaim(input: { project: string; taskId: string; resource?: string; owner?: string; now?: number }): TaskPairResourceClaim[] {
+    const now = input.now ?? Date.now();
+    const resource = input.resource?.trim() || undefined;
+    const owner = input.owner?.trim() || undefined;
+    const matched = this.listResourceClaimsForPair(input.project, input.taskId, now).filter(
+      (claim) => (!resource || claim.resource === resource) && (!owner || claim.owner === owner),
+    );
+    if (matched.length === 0) return [];
+    const conditions = ['project = ?', 'task_id = ?', 'released_at IS NULL'];
+    const params: Array<string | number> = [now, input.project, input.taskId];
+    if (resource) { conditions.push('resource = ?'); params.push(resource); }
+    if (owner) { conditions.push('owner = ?'); params.push(owner); }
+    this.#db.prepare(`UPDATE task_pair_resource_claims SET released_at = ? WHERE ${conditions.join(' AND ')}`).run(...params);
+    return matched;
+  }
   releaseResourceClaims(project: string, taskId: string, now = Date.now()): TaskPairResourceClaim[] {
-    const claims = this.listResourceClaimsForPair(project, taskId, now);
-    this.#db.prepare('UPDATE task_pair_resource_claims SET released_at = ? WHERE project = ? AND task_id = ? AND released_at IS NULL').run(now, project, taskId);
-    return claims;
+    return this.releaseResourceClaim({ project, taskId, now });
   }
 
   getPair(project: string, taskId: string): StoredTaskPair | undefined {
@@ -1768,6 +1783,43 @@ function decisionNotificationFromRow(row: Record<string, unknown>): TaskPairDeci
 
 function resourceClaimFromRow(row: Record<string, unknown>): TaskPairResourceClaim {
   return { claimId: String(row.claim_id), project: String(row.project), taskId: String(row.task_id), owner: String(row.owner), resource: String(row.resource), mode: String(row.mode) as TaskPairResourceMode, claimedAt: Number(row.claimed_at), renewedAt: Number(row.renewed_at), expiresAt: Number(row.expires_at) };
+}
+
+export function buildTaskPairResourceCleanup(
+  released: readonly TaskPairResourceClaim[],
+  now: number,
+): NonNullable<TaskPairState['resourceCleanup']> {
+  return {
+    releasedAt: now,
+    resources: released.map((claim) => claim.resource),
+    checklist: released.map((claim) => `Confirm cleanup of ${claim.resource}; do not delete resources owned by another pair.`),
+  };
+}
+
+/** Release every active resource claim for a pair and clear `state.resourceClaims` consistently. */
+export function releaseAndSyncPairResourceClaims(
+  store: TaskPairStore,
+  stored: StoredTaskPair,
+  now = Date.now(),
+): { released: TaskPairResourceClaim[]; cleanup?: TaskPairState['resourceCleanup']; pair: StoredTaskPair } {
+  const released = store.releaseResourceClaims(stored.project, stored.state.taskId, now);
+  const cleanup = released.length > 0
+    ? buildTaskPairResourceCleanup(released, now)
+    : stored.state.resourceCleanup;
+  if (released.length === 0 && (stored.state.resourceClaims?.length ?? 0) === 0) {
+    return { released, ...(cleanup ? { cleanup } : {}), pair: stored };
+  }
+  const pair = store.savePair(
+    stored.project,
+    {
+      ...stored.state,
+      resourceClaims: [],
+      ...(cleanup ? { resourceCleanup: cleanup } : {}),
+      updatedAt: now,
+    },
+    { expectedRevision: stored.revision, liveness: stored.liveness },
+  );
+  return { released, ...(cleanup ? { cleanup } : {}), pair };
 }
 
 let singleton: TaskPairStore | undefined;

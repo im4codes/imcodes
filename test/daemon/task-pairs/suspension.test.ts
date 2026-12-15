@@ -75,9 +75,14 @@ describe('durable cooperative suspension', () => {
   it.each(['done', 'cancelled'] as const)('cannot revive a terminal pair (%s)', (status) => {
     save('task', status); expect(() => pausePair(P, 'task', B, 'manual')).toThrow(); expect(() => resumePair(P, 'task', B)).toThrow(); expect(get('task').status).toBe(status);
   });
-  it('retains resource claims and refuses non-Brain changes', () => {
-    save('task'); const claim = getTaskPairStore().tryClaimResource({ project: P, taskId: 'task', owner: E, resource: 'pause-test-owned-resource', mode: 'exclusive', ttlMs: 60_000, now });
-    pausePair(P, 'task', B, 'manual'); expect(getTaskPairStore().listResourceClaimsForPair(P, 'task', now)).toEqual(claim.ok ? [claim.claim] : []);
+  it('auto-releases resource claims on pause and refuses non-Brain changes', () => {
+    save('task');
+    const claim = getTaskPairStore().tryClaimResource({ project: P, taskId: 'task', owner: E, resource: 'pause-test-owned-resource', mode: 'exclusive', ttlMs: 60_000, now });
+    expect(claim.ok).toBe(true);
+    pausePair(P, 'task', B, 'manual');
+    expect(getTaskPairStore().listResourceClaimsForPair(P, 'task')).toEqual([]);
+    expect(get('task').resourceClaims).toEqual([]);
+    expect(get('task').resourceCleanup?.resources).toEqual(['pause-test-owned-resource']);
     expect(() => resumePair(P, 'task', E)).toThrow();
   });
 });

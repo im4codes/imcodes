@@ -3987,12 +3987,19 @@
     },
     {
       "name": "pair_resource_claim",
-      "description": "Claim/renew shared external resource.",
+      "description": "Claim/release resource.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "taskId": {
             "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "claim",
+              "release"
+            ]
           },
           "resource": {
             "type": "string",
@@ -4015,10 +4022,6 @@
             "type": "boolean"
           }
         },
-        "required": [
-          "resource",
-          "mode"
-        ],
         "$schema": "http://json-schema.org/draft-07/schema#"
       },
       "execution": {

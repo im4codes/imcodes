@@ -41,6 +41,13 @@ import {
   PORT_FORWARD_TRANSPORT_PREFS,
 } from './port-forward.js';
 import {
+  TASK_PAIR_RESOURCE_CLAIM_ACTIONS,
+  TASK_PAIR_RESOURCE_DEFAULT_TTL_MS,
+  TASK_PAIR_RESOURCE_MAX_TTL_MS,
+  TASK_PAIR_RESOURCE_MIN_TTL_MS,
+  TASK_PAIR_RESOURCE_MODES,
+} from './task-pair.js';
+import {
   TASK_PAIR_WORKSPACE_PARAMETER_DESCRIPTION,
   TASK_PAIR_WORKSPACE_REQUESTS,
 } from './task-pair-workspace.js';
@@ -1250,8 +1257,15 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]: {
     name: MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM,
-    description: 'Claim/renew shared external resource.',
-    inputSchema: objectSchema({ taskId: stringSchema('Optional task id.'), resource: stringSchema('External resource.'), mode: { type: 'string', enum: ['exclusive', 'shared'] }, ttlMs: { type: 'integer', minimum: 60000, maximum: 86400000 }, renew: { type: 'boolean' } }, ['resource', 'mode']),
+    description: 'Claim/release resource.',
+    inputSchema: objectSchema({
+      taskId: stringSchema('Optional task id.'),
+      action: { type: 'string', enum: [...TASK_PAIR_RESOURCE_CLAIM_ACTIONS], description: 'Default claim.' },
+      resource: stringSchema('External resource (optional on release).'),
+      mode: { type: 'string', enum: [...TASK_PAIR_RESOURCE_MODES], description: 'Required when claiming.' },
+      ttlMs: { type: 'integer', minimum: TASK_PAIR_RESOURCE_MIN_TTL_MS, maximum: TASK_PAIR_RESOURCE_MAX_TTL_MS, description: `Lease ms (default ${TASK_PAIR_RESOURCE_DEFAULT_TTL_MS}).` },
+      renew: { type: 'boolean' },
+    }),
     outputSchema: statusSchema,
   },
   [MEMORY_MCP_TOOL_NAMES.CALLBACK_UPDATE]: {

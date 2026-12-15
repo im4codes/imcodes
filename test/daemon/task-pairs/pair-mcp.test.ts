@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ContextNamespace } from '../../../shared/context-types.js';
 import { timelineEmitter } from '../../../src/daemon/timeline-emitter.js';
-import { TASK_PAIR_TIMELINE_EVENT, type TaskPairState } from '../../../shared/task-pair.js';
+import { TASK_PAIR_RESOURCE_DEFAULT_TTL_MS, TASK_PAIR_TIMELINE_EVENT, type TaskPairState } from '../../../shared/task-pair.js';
 import { MEMORY_MCP_TOOL_NAMES } from '../../../shared/memory-mcp-contracts.js';
 import { MCP_ERROR_REASONS } from '../../../shared/memory-mcp-errors.js';
 import type { McpRuntimeCaller } from '../../../src/daemon/memory-mcp-caller.js';
@@ -2189,6 +2189,81 @@ describe('pair MCP projections', () => {
       removeSession(BRAIN); removeSession(EXEC); removeSession(AUD);
       if (previousEngine === undefined) delete process.env.IMCODES_SUPERVISION_ENGINE;
       else process.env.IMCODES_SUPERVISION_ENGINE = previousEngine;
+    }
+  });
+
+  it('supports pair_resource_claim action=release, mode downgrade/upgrade, 10m default TTL, permission checks, and expired-claim filtering', async () => {
+    const EXEC2 = 'deck_sub_pair_mcp_exec2';
+    const OUTSIDER = 'deck_sub_pair_mcp_outsider';
+    upsertSession(session(BRAIN, 'brain'));
+    upsertSession(session(EXEC, 'w1'));
+    upsertSession(session(AUD, 'w2'));
+    upsertSession(session(EXEC2, 'w3'));
+    upsertSession(session(OUTSIDER, 'w4'));
+    try {
+      putTaskPairFixture(getTaskPairStore(), PROJECT, { ...pair('res-task-1', 'working'), brief: '- [ ][ ] 1. Test\n' });
+      putTaskPairFixture(getTaskPairStore(), PROJECT, { ...pair('res-task-2', 'working'), executor: EXEC2, auditor: 'none', brief: '- [ ][ ] 1. Test2\n' });
+      const brainHandlers = createMemoryMcpToolHandlers(caller, { sendDeps: { listSessions: () => [session(BRAIN, 'brain'), session(EXEC, 'w1'), session(AUD, 'w2'), session(EXEC2, 'w3'), session(OUTSIDER, 'w4')] } });
+      const exec1Handlers = createMemoryMcpToolHandlers({ ...caller, sessionName: EXEC }, { sendDeps: { listSessions: () => [session(BRAIN, 'brain'), session(EXEC, 'w1'), session(AUD, 'w2'), session(EXEC2, 'w3'), session(OUTSIDER, 'w4')] } });
+      const aud1Handlers = createMemoryMcpToolHandlers({ ...caller, sessionName: AUD }, { sendDeps: { listSessions: () => [session(BRAIN, 'brain'), session(EXEC, 'w1'), session(AUD, 'w2'), session(EXEC2, 'w3'), session(OUTSIDER, 'w4')] } });
+      const exec2Handlers = createMemoryMcpToolHandlers({ ...caller, sessionName: EXEC2 }, { sendDeps: { listSessions: () => [session(BRAIN, 'brain'), session(EXEC, 'w1'), session(AUD, 'w2'), session(EXEC2, 'w3'), session(OUTSIDER, 'w4')] } });
+      const outsiderHandlers = createMemoryMcpToolHandlers({ ...caller, sessionName: OUTSIDER }, { sendDeps: { listSessions: () => [session(BRAIN, 'brain'), session(EXEC, 'w1'), session(AUD, 'w2'), session(EXEC2, 'w3'), session(OUTSIDER, 'w4')] } });
+
+      // Legacy omitted action + omitted ttlMs defaults to 10 minutes
+      const beforeClaim = Date.now();
+      const claimed = await exec1Handlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]!({ resource: 'machine:211', mode: 'exclusive' }) as any;
+      expect(claimed).toMatchObject({ status: 'ok', claimed: true, claim: { resource: 'machine:211', mode: 'exclusive' } });
+      const ttlActual = claimed.claim.expiresAt - claimed.claim.renewedAt;
+      expect(ttlActual).toBe(TASK_PAIR_RESOURCE_DEFAULT_TTL_MS);
+      expect(claimed.claim.expiresAt).toBeGreaterThanOrEqual(beforeClaim + TASK_PAIR_RESOURCE_DEFAULT_TTL_MS);
+
+      // Concurrent claim by task 2 conflicts; downgrade exclusive -> shared unblocks task 2
+      await expect(exec2Handlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]!({ resource: 'machine:211', mode: 'shared' })).resolves.toMatchObject({ status: 'error', reason: 'resource_conflict' });
+      await expect(exec1Handlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]!({ resource: 'machine:211', mode: 'shared', renew: true })).resolves.toMatchObject({ status: 'ok', claimed: true, claim: { mode: 'shared' } });
+      await expect(exec2Handlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]!({ resource: 'machine:211', mode: 'shared' })).resolves.toMatchObject({ status: 'ok', claimed: true, claim: { mode: 'shared' } });
+
+      // Cross-task & non-owner release fail closed with forbidden
+      await expect(exec2Handlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]!({ taskId: 'res-task-1', action: 'release', resource: 'machine:211' })).resolves.toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN });
+      await expect(outsiderHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]!({ taskId: 'res-task-1', action: 'release', resource: 'machine:211' })).resolves.toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN });
+      await expect(aud1Handlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]!({ action: 'release', resource: 'machine:211' })).resolves.toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN });
+      // Reject whitespace/empty resource when passed
+      await expect(exec1Handlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]!({ action: 'release', resource: '   ' })).resolves.toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED });
+
+      // Selective release by owner leaves second held resource intact; repeated release is idempotent
+      await expect(exec1Handlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]!({ resource: 'port:9001', mode: 'exclusive' })).resolves.toMatchObject({ status: 'ok', claimed: true });
+      const relOne = await exec1Handlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]!({ action: 'release', resource: 'machine:211' }) as any;
+      expect(relOne).toMatchObject({ status: 'ok', released: true });
+      expect(relOne.releasedClaims).toHaveLength(1);
+      expect(relOne.claims.map((c: any) => c.resource)).toEqual(['port:9001']);
+      await expect(exec1Handlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]!({ action: 'release', resource: 'machine:211' })).resolves.toMatchObject({ status: 'ok', released: true, releasedClaims: [] });
+      // Task 2 still holds machine:211 cleanly
+      expect(getTaskPairStore().listResourceClaimsForPair(PROJECT, 'res-task-2')).toHaveLength(1);
+
+      // Auditor and Executor hold separate locks in res-task-1; Executor omitting resource releases only its own lock, Brain omitting resource releases all
+      await expect(aud1Handlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]!({ resource: 'dir:aud', mode: 'exclusive' })).resolves.toMatchObject({ status: 'ok', claimed: true });
+      const relExecAll = await exec1Handlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]!({ action: 'release' }) as any;
+      expect(relExecAll.releasedClaims.map((c: any) => c.resource)).toEqual(['port:9001']);
+      expect(relExecAll.claims.map((c: any) => c.resource)).toEqual(['dir:aud']);
+      const relBrainAll = await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]!({ taskId: 'res-task-1', action: 'release' }) as any;
+      expect(relBrainAll.releasedClaims.map((c: any) => c.resource)).toEqual(['dir:aud']);
+      expect(relBrainAll.claims).toEqual([]);
+
+      // pair_get and pair_task_get never expose stale expired phantom locks even if state_json still carried them
+      expect(taskPairService.claimResource({ project: PROJECT, taskId: 'res-task-1', owner: EXEC, resource: 'expired:lock', mode: 'exclusive', ttlMs: 1, now: 100 }).ok).toBe(true);
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_GET]!({ taskId: 'res-task-1' })).resolves.toMatchObject({ status: 'ok', pair: { resourceClaims: [] } });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_TASK_GET]!({ taskId: 'res-task-1' })).resolves.toMatchObject({ taskId: 'res-task-1', status: 'working', resourceClaims: [] });
+
+      // pair_pause releases claims immediately
+      await expect(exec1Handlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]!({ resource: 'machine:pause-rel', mode: 'exclusive' })).resolves.toMatchObject({ status: 'ok', claimed: true });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_PAUSE]!({ taskId: 'res-task-1', mode: 'manual' })).resolves.toMatchObject({ status: 'ok', resourceClaims: [] });
+      expect(getTaskPairStore().listResourceClaimsForPair(PROJECT, 'res-task-1')).toEqual([]);
+      // Task 2 can immediately claim the paused task's previously exclusive machine
+      await expect(exec2Handlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]!({ resource: 'machine:pause-rel', mode: 'exclusive' })).resolves.toMatchObject({ status: 'ok', claimed: true });
+    } finally {
+      await taskPairService.waitForIdle();
+      setTaskPairDeliveryDepsForTests(undefined);
+      setTaskPairStoreForTests(undefined);
+      removeSession(BRAIN); removeSession(EXEC); removeSession(AUD); removeSession(EXEC2); removeSession(OUTSIDER);
     }
   });
 

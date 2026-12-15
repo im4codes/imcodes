@@ -70,7 +70,7 @@ import { runExclusive } from '../util/keyed-mutex.js';
 import logger from '../util/logger.js';
 import { randomUUID } from 'node:crypto';
 import { hasAuditedPairChecklistItem, parseTaskPairChecklist, taskPairChecklistCounts, updateTaskPairChecklist } from '../../shared/task-pair-checklist.js';
-import { isTerminalTaskPairStatus, TASK_PAIR_CREATE_REQUIRED_MESSAGE, TASK_PAIR_MANUAL_MODE_NOTE, TASK_PAIR_MCP_DELIVERY_EVENT, TASK_PAIR_MCP_DISPATCH_EVENT, TASK_PAIR_NO_AUDITOR, TASK_PAIR_PARTICIPANT_STATUSES, TASK_PAIR_WORKSPACE_REQUESTS, isTaskPairWorkspaceRequest, taskPairDeliveryRound, taskPairRoleOf, type TaskPairWorkspaceRequest } from '../../shared/task-pair.js';
+import { isTerminalTaskPairStatus, TASK_PAIR_CREATE_REQUIRED_MESSAGE, TASK_PAIR_MANUAL_MODE_NOTE, TASK_PAIR_MCP_DELIVERY_EVENT, TASK_PAIR_MCP_DISPATCH_EVENT, TASK_PAIR_NO_AUDITOR, TASK_PAIR_PARTICIPANT_STATUSES, TASK_PAIR_RESOURCE_CLAIM_ACTIONS, TASK_PAIR_RESOURCE_DEFAULT_TTL_MS, TASK_PAIR_RESOURCE_MAX_TTL_MS, TASK_PAIR_RESOURCE_MIN_TTL_MS, TASK_PAIR_RESOURCE_MODES, TASK_PAIR_WORKSPACE_REQUESTS, isTaskPairWorkspaceRequest, taskPairDeliveryRound, taskPairRoleOf, type TaskPairWorkspaceRequest } from '../../shared/task-pair.js';
 import { TASK_PAIR_WORKSPACE_PICK_GUIDANCE, taskPairWorkspaceCreateNote } from '../../shared/task-pair-workspace.js';
 import { Cron } from 'croner';
 import { z } from 'zod';
@@ -2046,7 +2046,8 @@ function isCallbackCallerAuthorized(
 function pairChecklistView(pair: ReturnType<typeof pairChecklistTarget>) {
   if (!pair) return undefined;
   const markdown = pair.state.brief ?? '';
-  return { taskId: pair.state.taskId, scheduling: pair.state.scheduling ?? null, title: pair.state.title ?? null, markdown, status: pair.state.status, executor: pair.state.executor, auditor: pair.state.auditor, brain: pair.state.brain, round: pair.state.round, flags: pair.state.flags, blocking: pair.state.blocking, previousAuditors: pair.state.previousAuditors, previousExecutors: pair.state.previousExecutors ?? [], capCounts: pair.state.capCounts, workspaceKind: pair.state.workspaceKind, lastVerdict: pair.state.lastVerdict, createdAt: pair.state.createdAt, updatedAt: pair.state.updatedAt, workspace: pair.state.workspace, material: pair.state.material, output: pair.state.output, resourceClaims: pair.state.resourceClaims ?? [], resourceCleanup: pair.state.resourceCleanup ?? null, ...taskPairChecklistCounts(markdown) };
+  const resourceClaims = getTaskPairStore().listResourceClaimsForPair(pair.project, pair.state.taskId);
+  return { taskId: pair.state.taskId, scheduling: pair.state.scheduling ?? null, title: pair.state.title ?? null, markdown, status: pair.state.status, executor: pair.state.executor, auditor: pair.state.auditor, brain: pair.state.brain, round: pair.state.round, flags: pair.state.flags, blocking: pair.state.blocking, previousAuditors: pair.state.previousAuditors, previousExecutors: pair.state.previousExecutors ?? [], capCounts: pair.state.capCounts, workspaceKind: pair.state.workspaceKind, lastVerdict: pair.state.lastVerdict, createdAt: pair.state.createdAt, updatedAt: pair.state.updatedAt, workspace: pair.state.workspace, material: pair.state.material, output: pair.state.output, resourceClaims, resourceCleanup: pair.state.resourceCleanup ?? null, ...taskPairChecklistCounts(markdown) };
 }
 
 function savePairBrief(pair: NonNullable<ReturnType<typeof pairChecklistTarget>>, markdown: string, writer: string) {
@@ -3499,14 +3500,64 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       return pairChecklistView(settled)!;
     },
     [MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]: async (input) => {
-      const args = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+      const args = pickAllowedMcpArgs(input, ['taskId', 'action', 'resource', 'mode', 'ttlMs', 'renew']);
+      const rawAction = args.action;
+      const action = rawAction === undefined ? TASK_PAIR_RESOURCE_CLAIM_ACTIONS[0] : rawAction;
+      if (typeof action !== 'string' || !(TASK_PAIR_RESOURCE_CLAIM_ACTIONS as readonly string[]).includes(action)) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'action must be claim or release');
+      }
+      const hasResourceArg = args.resource !== undefined;
       const resource = typeof args.resource === 'string' ? args.resource.trim() : '';
-      const mode = args.mode === 'shared' || args.mode === 'exclusive' ? args.mode : undefined;
-      const ttlMs = typeof args.ttlMs === 'number' && Number.isInteger(args.ttlMs) ? args.ttlMs : 1800000;
-      if (!resource || !mode || ttlMs < 60000 || ttlMs > 86400000) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'resource, mode and ttlMs (1m..24h) are required');
-      const pair = pairChecklistTarget(caller, await sendSessions(), typeof args.taskId === 'string' ? args.taskId : undefined);
-      if (!pair) return error(MCP_ERROR_REASONS.PROJECTION_UNAVAILABLE, 'task pair not found');
-      const result = taskPairService.claimResource({ project: pair.project, taskId: pair.state.taskId, owner: caller.sessionName ?? 'unknown', resource, mode, ttlMs });
+      if (hasResourceArg && !resource) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'resource must be a non-empty string');
+      }
+      const taskIdArg = typeof args.taskId === 'string' ? args.taskId : undefined;
+      const resolvePairAccess = async () => {
+        const access = pairChecklistAccess(caller, await sendSessions(), taskIdArg);
+        if (access.status !== 'ok') return { ok: false as const, errorResult: pairAccessError(access, caller) };
+        return { ok: true as const, pair: access.pair };
+      };
+      if (action === TASK_PAIR_RESOURCE_CLAIM_ACTIONS[1]) {
+        const resolved = await resolvePairAccess();
+        if (!resolved.ok) return resolved.errorResult;
+        const result = taskPairService.releaseResource({
+          project: resolved.pair.project,
+          taskId: resolved.pair.state.taskId,
+          actor: caller.sessionName ?? 'unknown',
+          ...(resource ? { resource } : {}),
+        });
+        if (!result.ok) {
+          return error(
+            result.reason === 'forbidden' ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN : MCP_ERROR_REASONS.PROJECTION_UNAVAILABLE,
+            result.reason === 'forbidden' ? 'only the claim owner or task Brain may release this resource claim' : 'task pair not found',
+          );
+        }
+        return {
+          status: 'ok',
+          released: true,
+          releasedClaims: result.released,
+          claims: result.pair.resourceClaims ?? [],
+        };
+      }
+      const mode = (TASK_PAIR_RESOURCE_MODES as readonly string[]).includes(String(args.mode ?? ''))
+        ? args.mode as import('../../shared/task-pair.js').TaskPairResourceMode
+        : undefined;
+      const ttlProvided = args.ttlMs !== undefined;
+      const ttlValid = !ttlProvided || (typeof args.ttlMs === 'number' && Number.isInteger(args.ttlMs));
+      const ttlMs = ttlProvided ? (typeof args.ttlMs === 'number' ? args.ttlMs : NaN) : TASK_PAIR_RESOURCE_DEFAULT_TTL_MS;
+      if (!resource || !mode || !ttlValid || ttlMs < TASK_PAIR_RESOURCE_MIN_TTL_MS || ttlMs > TASK_PAIR_RESOURCE_MAX_TTL_MS) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'resource, mode and ttlMs (1m..24h) are required');
+      }
+      const resolved = await resolvePairAccess();
+      if (!resolved.ok) return resolved.errorResult;
+      const result = taskPairService.claimResource({
+        project: resolved.pair.project,
+        taskId: resolved.pair.state.taskId,
+        owner: caller.sessionName ?? 'unknown',
+        resource,
+        mode,
+        ttlMs,
+      });
       if (!result.ok) return { status: 'error', reason: 'resource_conflict', message: 'resource is already held', conflict: result.conflict };
       return { status: 'ok', claimed: true, claim: result.claim, claims: result.pair.resourceClaims ?? [] };
     },
@@ -4910,6 +4961,8 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         status: 'ok',
         pair: {
           ...pairProjection(current.pair, context.sessions, queuePositions),
+          resourceClaims: getTaskPairStore().listResourceClaimsForPair(context.project, taskId),
+          resourceCleanup: current.pair.state.resourceCleanup ?? null,
           pairIdentity: profile?.content ?? null,
           // Task/session and role checks above apply equally to owner and
           // participant turns; Pair history is not a separate restricted view.
@@ -7321,7 +7374,14 @@ const schemas = {
   [MEMORY_MCP_TOOL_NAMES.PAIR_TASK_GET]: z.object({ taskId: z.string().optional() }),
   [MEMORY_MCP_TOOL_NAMES.PAIR_TASK_UPDATE]: z.object({ taskId: z.string().optional(), markdown: z.string().optional(), title: z.string().min(1).optional().describe('Brain-only UI title.'), titleViewerUserIds: z.array(z.string().min(1).max(TASK_PAIR_TITLE_ACCESS_MAX_USER_CHARS)).min(1).max(TASK_PAIR_TITLE_ACCESS_MAX_USERS).optional().describe('Brain-only legacy.') }).refine((value) => value.markdown !== undefined || value.title !== undefined || value.titleViewerUserIds !== undefined, { message: 'markdown, title or titleViewerUserIds is required' }),
   [MEMORY_MCP_TOOL_NAMES.PAIR_TASK_CHECK]: z.object({ taskId: z.string().optional(), items: z.array(z.number().int().positive()).describe('1-based item numbers.'), box: z.enum(['implemented', 'audited']), checked: z.boolean() }),
-  [MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]: z.object({ taskId: z.string().optional(), resource: z.string().min(1).max(500), mode: z.enum(['exclusive', 'shared']), ttlMs: z.number().int().min(60000).max(86400000).optional(), renew: z.boolean().optional() }),
+  [MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]: z.object({
+    taskId: z.string().optional(),
+    action: z.enum(TASK_PAIR_RESOURCE_CLAIM_ACTIONS).optional(),
+    resource: z.string().min(1).max(500).optional(),
+    mode: z.enum(TASK_PAIR_RESOURCE_MODES).optional(),
+    ttlMs: z.number().int().min(TASK_PAIR_RESOURCE_MIN_TTL_MS).max(TASK_PAIR_RESOURCE_MAX_TTL_MS).optional(),
+    renew: z.boolean().optional(),
+  }),
   [MEMORY_MCP_TOOL_NAMES.CALLBACK_UPDATE]: z.object({
     callbackId: z.string().min(1),
     status: z.enum(CALLBACK_UPDATE_STATUSES),
