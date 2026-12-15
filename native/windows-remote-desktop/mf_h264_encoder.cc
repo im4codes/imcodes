@@ -138,6 +138,19 @@ int64_t SteadyNowUs() {
       .count();
 }
 
+int64_t MfH264Encoder::NowMs() const {
+  return (test_hooks_ && test_hooks_->now_ms) ? test_hooks_->now_ms()
+                                              : SteadyNowMs();
+}
+
+void MfH264Encoder::ResetHardwareStallCountersLocked() {
+  hardware_stall_polls_ = 0;
+  hardware_inputs_without_output_ = 0;
+  hardware_output_stream_changes_ = 0;
+  first_hardware_input_at_ms_ = 0;
+  hardware_produced_output_ = false;
+}
+
 VARIANT UInt32Variant(uint32_t value) {
   VARIANT variant;
   VariantInit(&variant);
@@ -577,12 +590,8 @@ int MfH264Encoder::InitEncodeLocked(const webrtc::VideoCodec* codec_settings,
   cpu_fallback_frames_ = 0;
   async_input_requests_ = 0;
   async_output_events_ = 0;
-  hardware_stall_polls_ = 0;
-  hardware_encode_attempts_without_output_ = 0;
-  hardware_inputs_without_output_ = 0;
-  hardware_output_stream_changes_ = 0;
+  ResetHardwareStallCountersLocked();
   consecutive_slow_hardware_frames_ = 0;
-  first_hardware_input_at_ms_ = 0;
   async_drain_complete_ = false;
   hardware_resolution_capped_ = false;
   source_width_ = codec_settings->width & ~1;
@@ -673,12 +682,8 @@ int32_t MfH264Encoder::Release() {
   scaled_i420_ = nullptr;
   async_input_requests_ = 0;
   async_output_events_ = 0;
-  hardware_stall_polls_ = 0;
-  hardware_encode_attempts_without_output_ = 0;
-  hardware_inputs_without_output_ = 0;
-  hardware_output_stream_changes_ = 0;
+  ResetHardwareStallCountersLocked();
   consecutive_slow_hardware_frames_ = 0;
-  first_hardware_input_at_ms_ = 0;
   async_drain_complete_ = false;
   initialized_ = false;
   hardware_ = false;
@@ -717,7 +722,6 @@ int32_t MfH264Encoder::Encode(
   }
   const int64_t encode_start_us = SteadyNowUs();
   ++performance_.encode_calls;
-  if (hardware_) ++hardware_encode_attempts_without_output_;
   if (async_) {
     const int64_t output_start_us = SteadyNowUs();
     const bool pumped = PumpAsyncEvents(1, false);
@@ -743,22 +747,42 @@ int32_t MfH264Encoder::Encode(
         return WEBRTC_VIDEO_CODEC_ERROR;
       }
     }
+  } else if (hardware_ && !pending_.empty() &&
+             (!EncoderQueueHasCapacity(pending_.size(), kMaxEncoderQueueFrames) ||
+              IsHardwareFirstOutputOverdue(first_hardware_input_at_ms_,
+                                           NowMs()))) {
+    if (DrainOutput() != WEBRTC_VIDEO_CODEC_OK) {
+      if (d3d11_zero_copy_active_) {
+        const bool device_lost =
+            IsDeviceRemovedError(last_output_error_hr_) ||
+            (d3d_device_ && FAILED(d3d_device_->GetDeviceRemovedReason()));
+        if (!RecoverFromD3D11FailureLocked(
+                device_lost, "sync drain error while D3D11 bound",
+                /*permanently_disable_d3d11=*/!device_lost)) {
+          return WEBRTC_VIDEO_CODEC_ERROR;
+        }
+      } else if (!FallbackToSoftware("sync drain failed")) {
+        return WEBRTC_VIDEO_CODEC_ERROR;
+      }
+    }
   }
-  const bool hardware_output_overdue =
-      hardware_ &&
-      IsHardwareFirstOutputOverdue(first_hardware_input_at_ms_, SteadyNowMs());
-  if (hardware_ &&
-      (hardware_output_overdue || HardwareEncoderShouldFallback(
-          std::max({pending_.size(), hardware_inputs_without_output_,
-                    hardware_encode_attempts_without_output_}),
-          hardware_stall_polls_, kMaxEncoderQueueFrames)) &&
+  const int64_t now_ms = NowMs();
+  if (hardware_ && first_hardware_input_at_ms_ == 0) {
+    first_hardware_input_at_ms_ = std::max<int64_t>(1, now_ms);
+  }
+  const HardwareStallAction pre_input_stall_action =
+      EvaluateHardwareNoErrorStallAction(
+          hardware_, hardware_produced_output_, first_hardware_input_at_ms_,
+          now_ms, pending_.size(), hardware_stall_polls_,
+          kMaxEncoderQueueFrames);
+  if (pre_input_stall_action == HardwareStallAction::kFallback &&
       !FallbackToSoftware("stalled or exceeded bounded queue")) {
     return WEBRTC_VIDEO_CODEC_ERROR;
   }
-  if (!EncoderQueueHasCapacity(pending_.size(), kMaxEncoderQueueFrames)) {
-    if (!async_) DrainOutput();
-    if (!EncoderQueueHasCapacity(pending_.size(), kMaxEncoderQueueFrames))
-      return WEBRTC_VIDEO_CODEC_OK;
+  if (pre_input_stall_action ==
+          HardwareStallAction::kDropInputWaitForOutput ||
+      !EncoderQueueHasCapacity(pending_.size(), kMaxEncoderQueueFrames)) {
+    return WEBRTC_VIDEO_CODEC_OK;
   }
   bool upstream_requested_keyframe = false;
   if (frame_types) {
@@ -830,6 +854,37 @@ int32_t MfH264Encoder::Encode(
   performance_.conversion_us += SteadyNowUs() - conversion_start_us;
 
   if (!transform_) return WEBRTC_VIDEO_CODEC_ERROR;
+  IMFTransform* sample_transform = transform_.Get();
+  int sample_width = width_;
+  int sample_height = height_;
+  bool sample_pipeline_mismatch_dropped = false;
+  const auto sync_sample_to_pipeline = [&]() {
+    const bool stale_d3d11 = used_d3d11_zero_copy && !d3d11_zero_copy_active_;
+    const bool pipeline_changed = sample_transform != transform_.Get() ||
+                                  sample_width != width_ ||
+                                  sample_height != height_;
+    if (!stale_d3d11 && !pipeline_changed) return true;
+    if (!cached_cpu_i420) cached_cpu_i420 = buffer->ToI420();
+    used_d3d11_zero_copy = false;
+    if (!cached_cpu_i420) {
+      sample.Reset();
+      sample_pipeline_mismatch_dropped = d3d11_native != nullptr;
+      return false;
+    }
+    if (cached_cpu_i420->width() != source_width_ ||
+        cached_cpu_i420->height() != source_height_ ||
+        !ConvertFrame(*cached_cpu_i420, sample_time, sample_duration,
+                      sample.ReleaseAndGetAddressOf())) {
+      sample.Reset();
+      return false;
+    }
+    sample_transform = transform_.Get();
+    sample_width = width_;
+    sample_height = height_;
+    requested_keyframe = true;
+    RequestKeyFrame();
+    return true;
+  };
   HRESULT hr = S_OK;
   const auto wait_for_async_input = [this](size_t attempts) {
     const int64_t wait_start_us = SteadyNowUs();
@@ -844,37 +899,36 @@ int32_t MfH264Encoder::Encode(
           (d3d_device_ && FAILED(d3d_device_->GetDeviceRemovedReason()));
       const bool async_error = FAILED(last_async_error_hr_);
       if (!device_lost && !async_error &&
-          !HardwareEncoderShouldFallback(
-              pending_.size(), ++hardware_stall_polls_,
-              kMaxEncoderQueueFrames)) {
+          EvaluateHardwareNoErrorStallAction(
+              hardware_, hardware_produced_output_, first_hardware_input_at_ms_,
+              NowMs(), pending_.size(), ++hardware_stall_polls_,
+              kMaxEncoderQueueFrames) != HardwareStallAction::kFallback) {
         // Transient input backpressure with no HRESULT error: drop/skip this
         // frame without disabling D3D11 zero-copy for the healthy pipeline.
         return WEBRTC_VIDEO_CODEC_OK;
+      }
+      if (used_d3d11_zero_copy && !cached_cpu_i420) {
+        cached_cpu_i420 = buffer->ToI420();
       }
       if (!RecoverFromD3D11FailureLocked(
               device_lost, "D3D11-bound MFT stopped granting input",
               /*permanently_disable_d3d11=*/!device_lost)) {
         return WEBRTC_VIDEO_CODEC_ERROR;
       }
-      if (used_d3d11_zero_copy) {
-        cached_cpu_i420 = buffer->ToI420();
-        used_d3d11_zero_copy = false;
+      if (!sync_sample_to_pipeline()) {
+        return sample_pipeline_mismatch_dropped ? WEBRTC_VIDEO_CODEC_OK
+                                                : WEBRTC_VIDEO_CODEC_ERROR;
       }
-      if (!cached_cpu_i420) return WEBRTC_VIDEO_CODEC_OK;
-      if (!ConvertFrame(*cached_cpu_i420, sample_time, sample_duration,
-                        sample.ReleaseAndGetAddressOf())) {
-        return WEBRTC_VIDEO_CODEC_ERROR;
-      }
-      requested_keyframe = true;
-      RequestKeyFrame();
       if (async_ && !wait_for_async_input(20)) {
         if (FAILED(last_async_error_hr_) && hardware_) {
           if (!FallbackToSoftware(
                   "async input wait failed after D3D11 recovery")) {
             return WEBRTC_VIDEO_CODEC_ERROR;
           }
-          requested_keyframe = true;
-          RequestKeyFrame();
+          if (!sync_sample_to_pipeline()) {
+            return sample_pipeline_mismatch_dropped ? WEBRTC_VIDEO_CODEC_OK
+                                                    : WEBRTC_VIDEO_CODEC_ERROR;
+          }
           if (async_ && !wait_for_async_input(20)) return WEBRTC_VIDEO_CODEC_OK;
         } else {
           return WEBRTC_VIDEO_CODEC_OK;
@@ -883,37 +937,24 @@ int32_t MfH264Encoder::Encode(
     } else {
       if (!hardware_ ||
           (!FAILED(last_async_error_hr_) &&
-           (pending_.empty() ||
-            !HardwareEncoderShouldFallback(
-                pending_.size(), ++hardware_stall_polls_,
-                kMaxEncoderQueueFrames)))) {
+           EvaluateHardwareNoErrorStallAction(
+               hardware_, hardware_produced_output_, first_hardware_input_at_ms_,
+               NowMs(), pending_.size(), ++hardware_stall_polls_,
+               kMaxEncoderQueueFrames) != HardwareStallAction::kFallback)) {
         return WEBRTC_VIDEO_CODEC_OK;
       }
       if (!FallbackToSoftware("stopped granting input"))
         return WEBRTC_VIDEO_CODEC_ERROR;
-      if (!cached_cpu_i420) cached_cpu_i420 = buffer->ToI420();
-      if (!cached_cpu_i420 ||
-          cached_cpu_i420->width() != source_width_ ||
-          cached_cpu_i420->height() != source_height_ ||
-          !ConvertFrame(*cached_cpu_i420, sample_time, sample_duration,
-                        sample.ReleaseAndGetAddressOf())) {
-        return WEBRTC_VIDEO_CODEC_ERROR;
+      if (!sync_sample_to_pipeline()) {
+        return sample_pipeline_mismatch_dropped ? WEBRTC_VIDEO_CODEC_OK
+                                                : WEBRTC_VIDEO_CODEC_ERROR;
       }
-      requested_keyframe = true;
-      RequestKeyFrame();
       if (async_ && !wait_for_async_input(20)) return WEBRTC_VIDEO_CODEC_OK;
     }
   }
-  if (used_d3d11_zero_copy && !d3d11_zero_copy_active_) {
-    if (!cached_cpu_i420) cached_cpu_i420 = buffer->ToI420();
-    used_d3d11_zero_copy = false;
-    if (!cached_cpu_i420) return WEBRTC_VIDEO_CODEC_OK;
-    if (!ConvertFrame(*cached_cpu_i420, sample_time, sample_duration,
-                      sample.ReleaseAndGetAddressOf())) {
-      return WEBRTC_VIDEO_CODEC_ERROR;
-    }
-    requested_keyframe = true;
-    RequestKeyFrame();
+  if (!sync_sample_to_pipeline()) {
+    return sample_pipeline_mismatch_dropped ? WEBRTC_VIDEO_CODEC_OK
+                                            : WEBRTC_VIDEO_CODEC_ERROR;
   }
   const auto process_input = [this, &sample]() {
     const int64_t process_start_us = SteadyNowUs();
@@ -949,39 +990,23 @@ int32_t MfH264Encoder::Encode(
             /*permanently_disable_d3d11=*/!device_lost)) {
       return WEBRTC_VIDEO_CODEC_ERROR;
     }
-    if (!cached_cpu_i420) {
-      // Unreadable removed-device native frame: encoder is cleanly recovered
-      // for the next healthy frame without blacklisting process hardware.
-      PublishDiagnostics();
-      return WEBRTC_VIDEO_CODEC_OK;
+    if (!sync_sample_to_pipeline()) {
+      return sample_pipeline_mismatch_dropped ? WEBRTC_VIDEO_CODEC_OK
+                                              : WEBRTC_VIDEO_CODEC_ERROR;
     }
-    if (cached_cpu_i420->width() != source_width_ ||
-        cached_cpu_i420->height() != source_height_ ||
-        !ConvertFrame(*cached_cpu_i420, sample_time, sample_duration,
-                      sample.ReleaseAndGetAddressOf())) {
-      return WEBRTC_VIDEO_CODEC_ERROR;
-    }
-    used_d3d11_zero_copy = false;
-    requested_keyframe = true;
-    RequestKeyFrame();
     if (async_) {
       if (!wait_for_async_input(20)) return WEBRTC_VIDEO_CODEC_OK;
       --async_input_requests_;
     }
     hr = process_input();
   }
-  if (FAILED(hr) && hardware_) {
+  while (FAILED(hr) && hardware_) {
     if (!FallbackToSoftware("ProcessInput failed"))
       return WEBRTC_VIDEO_CODEC_ERROR;
-    if (!cached_cpu_i420) cached_cpu_i420 = buffer->ToI420();
-    if (!cached_cpu_i420 ||
-        !ConvertFrame(*cached_cpu_i420, sample_time, sample_duration,
-                      sample.ReleaseAndGetAddressOf())) {
-      return WEBRTC_VIDEO_CODEC_ERROR;
+    if (!sync_sample_to_pipeline()) {
+      return sample_pipeline_mismatch_dropped ? WEBRTC_VIDEO_CODEC_OK
+                                              : WEBRTC_VIDEO_CODEC_ERROR;
     }
-    used_d3d11_zero_copy = false;
-    requested_keyframe = true;
-    RequestKeyFrame();
     if (async_) {
       if (!wait_for_async_input(20)) return WEBRTC_VIDEO_CODEC_OK;
       --async_input_requests_;
@@ -996,8 +1021,9 @@ int32_t MfH264Encoder::Encode(
   PublishDiagnostics();
   hardware_stall_polls_ = 0;
   if (hardware_) {
-    if (hardware_inputs_without_output_ == 0)
-      first_hardware_input_at_ms_ = SteadyNowMs();
+    if (first_hardware_input_at_ms_ == 0) {
+      first_hardware_input_at_ms_ = std::max<int64_t>(1, NowMs());
+    }
     ++hardware_inputs_without_output_;
   }
   last_encoded_timestamp_us_ = frame_timestamp_us;
@@ -1205,11 +1231,7 @@ void MfH264Encoder::ReleaseTransformLocked(bool drain_output) {
   mft_d3d11_aware_ = false;
   async_input_requests_ = 0;
   async_output_events_ = 0;
-  hardware_stall_polls_ = 0;
-  hardware_encode_attempts_without_output_ = 0;
-  hardware_inputs_without_output_ = 0;
-  hardware_output_stream_changes_ = 0;
-  first_hardware_input_at_ms_ = 0;
+  ResetHardwareStallCountersLocked();
   async_drain_complete_ = false;
   last_async_error_hr_ = S_OK;
   last_output_error_hr_ = S_OK;
@@ -2060,12 +2082,8 @@ bool MfH264Encoder::Reconfigure() {
   scaled_i420_ = nullptr;
   async_input_requests_ = 0;
   async_output_events_ = 0;
-  hardware_stall_polls_ = 0;
-  hardware_encode_attempts_without_output_ = 0;
-  hardware_inputs_without_output_ = 0;
-  hardware_output_stream_changes_ = 0;
+  ResetHardwareStallCountersLocked();
   consecutive_slow_hardware_frames_ = 0;
-  first_hardware_input_at_ms_ = 0;
   async_drain_complete_ = false;
   const bool attempted_hardware =
       ShouldAttemptHardwareEncoder(prefer_hardware_, hardware_disqualified_);
@@ -2371,10 +2389,15 @@ int MfH264Encoder::DeliverSample(IMFSample* sample) {
   const PendingFrame frame = pending_.front();
   pending_.pop_front();
   hardware_stall_polls_ = 0;
-  hardware_encode_attempts_without_output_ = 0;
-  if (hardware_ && hardware_inputs_without_output_ > 0) {
-    --hardware_inputs_without_output_;
-    if (hardware_inputs_without_output_ == 0) first_hardware_input_at_ms_ = 0;
+  if (hardware_) {
+    hardware_produced_output_ = true;
+    if (hardware_inputs_without_output_ > 0) {
+      --hardware_inputs_without_output_;
+    }
+    first_hardware_input_at_ms_ =
+        hardware_inputs_without_output_ > 0
+            ? std::max<int64_t>(1, NowMs())
+            : 0;
   }
   auto encoded_data = webrtc::EncodedImageBuffer::Create(bytes, length);
   const bool idr = HasIdr(bytes, length);

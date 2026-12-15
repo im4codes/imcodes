@@ -136,6 +136,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     // Test-only opt-in for headless WARP environments without D3D11
     // VideoProcessor NV12 support. Production and unhooked tests stay false.
     bool allow_d3d11_video_processor_stub_for_test = false;
+    std::function<int64_t()> now_ms;
   };
   void SetTestHooksForTest(std::shared_ptr<const TestHooks> hooks);
   size_t Nv12PoolInUseCountForTest() const;
@@ -192,6 +193,8 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   bool ConfigureTransform();
   bool ConfigureEncoderForQualityLocked(bool hardware);
   bool TryAcceptCompatibleOutputType();
+  void ResetHardwareStallCountersLocked();
+  int64_t NowMs() const;
   bool Reconfigure();
   bool FallbackToSoftware(const char* reason);
   bool SetCodecValue(const GUID& key, VARIANT value);
@@ -253,11 +256,11 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   size_t async_input_requests_ = 0;
   size_t async_output_events_ = 0;
   size_t hardware_stall_polls_ = 0;
-  size_t hardware_encode_attempts_without_output_ = 0;
   size_t hardware_inputs_without_output_ = 0;
   size_t hardware_output_stream_changes_ = 0;
   size_t consecutive_slow_hardware_frames_ = 0;
   int64_t first_hardware_input_at_ms_ = 0;
+  bool hardware_produced_output_ = false;
   bool async_drain_complete_ = false;
   bool force_keyframe_ = true;
   bool reconfigure_pending_ = false;

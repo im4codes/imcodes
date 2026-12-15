@@ -252,6 +252,46 @@ void WindowsHardwareOverdueAndSoftwareCapPoliciesHold() {
           "1080p hardware failure proceeds directly to software fallback");
   Require(!rd::ShouldStepDownHardwareResolutionBeforeFallback(false, false, 3840, 2160),
           "software mode never enters hardware step-down");
+
+  // Unified pre-first-output stall policy counterfactuals: never truncate 1500ms
+  // wait after 3 attempts (~68ms at 30fps), queue-full drops input instead of
+  // falling back, never-granted input waits full 1500ms, post-output recovers.
+  Require(rd::EvaluateHardwareNoErrorStallAction(
+              true, false, 1'000, 1'068, 3, 0, 3) ==
+              rd::HardwareStallAction::kDropInputWaitForOutput,
+          "68ms / 3 pending pre-first-output drops input rather than falling back");
+  Require(rd::EvaluateHardwareNoErrorStallAction(
+              true, false, 1'000, 1'068, 0, 3, 3) ==
+              rd::HardwareStallAction::kContinue,
+          "68ms / 3 stalled polls with 0 pending keeps waiting for first output");
+  Require(rd::EvaluateHardwareNoErrorStallAction(
+              true, false, 1'000, 1'250, 3, 3, 3) ==
+              rd::HardwareStallAction::kDropInputWaitForOutput,
+          "250ms pre-first-output still waits up to 1500ms");
+  Require(rd::EvaluateHardwareNoErrorStallAction(
+              true, false, 1'000, 2'499, 3, 3, 3) ==
+              rd::HardwareStallAction::kDropInputWaitForOutput,
+          "1499ms pre-first-output stays below 1500ms timeout");
+  Require(rd::EvaluateHardwareNoErrorStallAction(
+              true, false, 1'000, 2'500, 0, 0, 3) ==
+              rd::HardwareStallAction::kFallback,
+          "1500ms with never-granted input triggers bounded fallback");
+  Require(rd::EvaluateHardwareNoErrorStallAction(
+              true, false, 1'000, 2'500, 3, 0, 3) ==
+              rd::HardwareStallAction::kFallback,
+          "1500ms with full queue and zero output triggers fallback");
+  Require(rd::EvaluateHardwareNoErrorStallAction(
+              true, true, 1'000, 1'068, 3, 0, 3) ==
+              rd::HardwareStallAction::kFallback,
+          "post-first-output queue wedge still recovers cleanly");
+  Require(rd::EvaluateHardwareNoErrorStallAction(
+              true, true, 1'000, 1'068, 1, 3, 3) ==
+              rd::HardwareStallAction::kFallback,
+          "post-first-output stalled input polls recover cleanly");
+  Require(rd::EvaluateHardwareNoErrorStallAction(
+              false, false, 1'000, 5'000, 3, 3, 3) ==
+              rd::HardwareStallAction::kContinue,
+          "software mode never enters hardware stall action");
 }
 
 }  // namespace

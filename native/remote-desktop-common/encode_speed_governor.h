@@ -191,6 +191,38 @@ inline bool ShouldStepDownHardwareResolutionBeforeFallback(
           height > kSoftwareEncoderMaxHeight);
 }
 
+enum class HardwareStallAction {
+  kContinue = 0,
+  kDropInputWaitForOutput = 1,
+  kFallback = 2,
+};
+
+inline HardwareStallAction EvaluateHardwareNoErrorStallAction(
+    bool hardware,
+    bool has_produced_output,
+    std::int64_t wait_started_at_ms,
+    std::int64_t now_ms,
+    std::size_t pending_frames,
+    std::size_t stalled_input_polls,
+    std::size_t maximum_frames) noexcept {
+  if (!hardware) return HardwareStallAction::kContinue;
+  if (IsHardwareFirstOutputOverdue(wait_started_at_ms, now_ms)) {
+    return HardwareStallAction::kFallback;
+  }
+  if (!has_produced_output) {
+    if (maximum_frames > 0 && pending_frames >= maximum_frames) {
+      return HardwareStallAction::kDropInputWaitForOutput;
+    }
+    return HardwareStallAction::kContinue;
+  }
+  if (maximum_frames > 0 && pending_frames > 0 &&
+      (pending_frames >= maximum_frames ||
+       stalled_input_polls >= maximum_frames)) {
+    return HardwareStallAction::kFallback;
+  }
+  return HardwareStallAction::kContinue;
+}
+
 }  // namespace imcodes::rd
 
 #endif  // IMCODES_REMOTE_DESKTOP_COMMON_ENCODE_SPEED_GOVERNOR_H_
