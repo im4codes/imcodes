@@ -1946,7 +1946,11 @@ export class RemoteDesktopClient {
           if (this.stopped || this.peer !== peer || this.signalingEpoch !== resumeEpoch) return;
         }
       }
-      if (this.pendingIceRestart || peerState === 'disconnected' || peerState === 'failed') {
+      if (this.pendingIceRestart
+        || peerState === 'disconnected'
+        || peerState === 'failed'
+        || peer.connectionState === 'disconnected'
+        || peer.connectionState === 'failed') {
         if (this.iceRestartInFlight || this.offerInFlight || this.renegotiating || this.reconcilingSignalingResume) {
           this.pendingIceRestart = true;
         } else {
@@ -2958,7 +2962,8 @@ export class RemoteDesktopClient {
   }
 
   private isPeerNegotiationBusy(peer: RTCPeerConnection): boolean {
-    return this.reconcilingSignalingResume
+    return this.signalingDisconnectedAt !== null
+      || this.reconcilingSignalingResume
       || this.offerInFlight
       || this.renegotiating
       || this.awaitingAnswer
@@ -2967,8 +2972,12 @@ export class RemoteDesktopClient {
   }
 
   private async restartIce(peer: RTCPeerConnection): Promise<void> {
-    if (this.iceRestartInFlight || this.offerInFlight || this.renegotiating || this.reconcilingSignalingResume) return;
-    if (!this.signaling.isOpen()) {
+    if (this.reconcilingSignalingResume) {
+      this.pendingIceRestart = true;
+      return;
+    }
+    if (this.iceRestartInFlight || this.offerInFlight || this.renegotiating) return;
+    if (!this.signaling.isOpen() || this.signalingDisconnectedAt !== null) {
       this.pendingIceRestart = true;
       this.releaseAll();
       this.workerInputEnabled = false;

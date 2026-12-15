@@ -6057,13 +6057,27 @@ describe('remote desktop transport traffic', () => {
       await vi.waitFor(() => expect(peer.signalingState).toBe('have-local-offer'));
       expect(peer.offerOptions).toHaveLength(2);
 
-      // Signaling closes -> server will never relay lost ANSWER A. Peer drops too.
+      // Signaling closes -> server will never relay lost ANSWER A.
       sockets[0]!.close();
-      peer.connectionState = 'disconnected';
 
-      // Reconnect signaling and deliver RESUMED with updated relay B.
+      // Reconnect opens sockets[1] and sends RESUME, while RESUMED is still pending!
       await vi.advanceTimersByTimeAsync(REMOTE_DESKTOP_LIMITS.SIGNALING_RECONNECT_BACKOFF_MS);
       await vi.waitFor(() => expect(sockets).toHaveLength(2));
+      await vi.waitFor(() => expect(
+        sockets[1]!.sent.map((raw) => JSON.parse(raw).type),
+      ).toEqual([REMOTE_DESKTOP_MSG.RESUME]));
+
+      // While RESUMED has NOT arrived yet on open sockets[1], trigger peer 'disconnected' timer and 'failed' events:
+      // MUST NOT send a premature OFFER with stale relay A before RESUMED!
+      peer.connectionState = 'disconnected';
+      peer.dispatchEvent(new Event('connectionstatechange'));
+      await vi.advanceTimersByTimeAsync(1_600);
+      peer.connectionState = 'failed';
+      peer.dispatchEvent(new Event('connectionstatechange'));
+      expect(sockets[1]!.sent.map((raw) => JSON.parse(raw).type)).toEqual([REMOTE_DESKTOP_MSG.RESUME]);
+      expect(peer.offerOptions).toHaveLength(2);
+
+      // Now deliver RESUMED with updated relay B on sockets[1].
       sockets[1]!.receive({
         type: REMOTE_DESKTOP_MSG.RESUMED,
         ...auth,
@@ -6076,10 +6090,14 @@ describe('remote desktop transport traffic', () => {
         serverTime: Date.now(),
       });
 
-      // RESUMED must roll back the dangling offer and issue a fresh ICE restart OFFER on socket[1] with relay B.
+      // RESUMED must roll back the dangling offer and issue a single fresh ICE restart OFFER on socket[1] with relay B.
       await vi.waitFor(() => expect(
-        sockets[1]!.sent.some((raw) => JSON.parse(raw).type === REMOTE_DESKTOP_MSG.OFFER),
-      ).toBe(true));
+        sockets[1]!.sent.filter((raw) => JSON.parse(raw).type === REMOTE_DESKTOP_MSG.OFFER),
+      ).toHaveLength(1));
+      expect(sockets[1]!.sent.map((raw) => JSON.parse(raw).type)).toEqual([
+        REMOTE_DESKTOP_MSG.RESUME,
+        REMOTE_DESKTOP_MSG.OFFER,
+      ]);
       expect(peer.offerOptions).toHaveLength(3);
       expect(peer.offerOptions[2]).toEqual({ iceRestart: true });
       expect(peer.configurationUpdates.at(-1)?.iceServers).toEqual([
