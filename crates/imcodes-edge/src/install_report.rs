@@ -325,7 +325,7 @@ fn normalize_path_for_compare(path: &Path, platform: InstallPlatform) -> String 
         }
         InstallPlatform::Darwin | InstallPlatform::Linux => {
             let mut abs = false;
-            let mut parts: Vec<&str> = Vec::new();
+            let mut parts: Vec<String> = Vec::new();
             for comp in path.components() {
                 match comp {
                     Component::RootDir => abs = true,
@@ -335,7 +335,11 @@ fn normalize_path_for_compare(path: &Path, platform: InstallPlatform) -> String 
                     }
                     Component::Normal(s) => {
                         if let Some(s_str) = s.to_str() {
-                            parts.push(s_str);
+                            if platform == InstallPlatform::Darwin {
+                                parts.push(s_str.to_lowercase());
+                            } else {
+                                parts.push(s_str.to_string());
+                            }
                         }
                     }
                     Component::Prefix(_) => {}
@@ -410,8 +414,14 @@ pub fn is_installer_launch(
         .unwrap_or_else(|| OsStr::new(default_staged_bin_name(platform)));
     let staged_by_name = staged_dir.join(exe_name);
     let staged_canonical = staged_dir.join(default_staged_bin_name(platform));
-    paths_differ(platform, current_exe, &staged_by_name)
-        && paths_differ(platform, current_exe, &staged_canonical)
+    let mut non_matching = paths_differ(platform, current_exe, &staged_by_name)
+        && paths_differ(platform, current_exe, &staged_canonical);
+    if platform == InstallPlatform::Darwin {
+        let staged_macos_app_exe =
+            crate::config::default_macos_install_executable_path(staged_dir);
+        non_matching = non_matching && paths_differ(platform, current_exe, &staged_macos_app_exe);
+    }
+    non_matching
 }
 
 pub fn controlled_node_install_status(locale: &str) -> &'static str {
@@ -1805,6 +1815,95 @@ mod tests {
             staged_dir,
             false,
             InstallPlatform::Linux
+        ));
+
+        // Linux path normalization remains case-sensitive.
+        assert!(is_installer_launch(
+            &[],
+            Path::new("/Opt/IMCodes/imcodes-edge"),
+            Path::new("/opt/imcodes"),
+            false,
+            InstallPlatform::Linux
+        ));
+    }
+
+    #[test]
+    fn darwin_app_bundle_installed_launch_is_not_misclassified_as_installer() {
+        let staged_dir = Path::new("/Library/Application Support/imcodes-node");
+        let app_exe = crate::config::default_macos_install_executable_path(staged_dir);
+
+        // Regression test for upgrading from bare launchd plist (empty args) into IM.codes Node.app:
+        // empty args without embedded enrollment inside the installed .app must launch daemon mode.
+        assert!(!is_installer_launch(
+            &[],
+            &app_exe,
+            staged_dir,
+            false,
+            InstallPlatform::Darwin
+        ));
+
+        // Case-insensitive macOS APFS/HFS+ path + dot segment + trailing slash variants must also match.
+        let variant = PathBuf::from(format!(
+            "/library/application support/imcodes-node/{}/contents/macos/./{}",
+            crate::config::macos_node_app_config()
+                .macos_app_name
+                .to_lowercase(),
+            crate::config::macos_node_app_config()
+                .executable_name
+                .to_uppercase()
+        ));
+        assert!(!is_installer_launch(
+            &[],
+            &variant,
+            Path::new("/Library/Application Support/imcodes-node/"),
+            false,
+            InstallPlatform::Darwin
+        ));
+
+        // Legacy bare macOS executables under staged_dir continue to launch as daemon too.
+        for legacy in &crate::config::macos_node_app_config().legacy_bare_executable_names {
+            assert!(!is_installer_launch(
+                &[],
+                &staged_dir.join(legacy),
+                staged_dir,
+                false,
+                InstallPlatform::Darwin
+            ));
+        }
+
+        // First-run downloaded .app or binary outside staged_dir with empty args must still install.
+        let tmp_app_exe = crate::config::default_macos_install_executable_path(Path::new("/tmp"));
+        assert!(is_installer_launch(
+            &[],
+            &tmp_app_exe,
+            staged_dir,
+            false,
+            InstallPlatform::Darwin
+        ));
+        assert!(is_installer_launch(
+            &[],
+            Path::new("/Users/alice/Downloads/imcodes-node-macos"),
+            staged_dir,
+            false,
+            InstallPlatform::Darwin
+        ));
+
+        // Embedded enrollment inside installed .app still triggers installer semantics as contracted.
+        assert!(is_installer_launch(
+            &[],
+            &app_exe,
+            staged_dir,
+            true,
+            InstallPlatform::Darwin
+        ));
+
+        // Explicit daemon flags from outside staged_dir must never be classified as installer.
+        assert!(!is_installer_launch(
+            &["--headless".into()],
+            &tmp_app_exe,
+            staged_dir,
+            false,
+            InstallPlatform::Darwin
         ));
     }
 

@@ -2478,6 +2478,55 @@ fn install_linux_service_unit_with(
     Ok(unit_path)
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn should_skip_macos_self_bootout(
+    current_pid: u32,
+    launchctl_print_output: Option<&str>,
+) -> bool {
+    current_pid > 0
+        && launchctl_print_output.and_then(crate::upgrade::parse_launchctl_print_pid)
+            == Some(current_pid)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn install_macos_service_launchd_with(
+    plist_path: &Path,
+    watchdog_plist_path: &Path,
+    is_root: bool,
+    write_watchdog: bool,
+    current_pid: u32,
+    run_launchctl_print: &dyn Fn(&str) -> Option<String>,
+    run_launchctl: &dyn Fn(&[&str]),
+) {
+    if !is_root {
+        let plist_str = plist_path.to_string_lossy();
+        run_launchctl(&["load", "-w", plist_str.as_ref()]);
+        return;
+    }
+
+    let main_target = format!("system/{SERVICE_MACOS_LABEL}");
+    let main_print = run_launchctl_print(&main_target);
+    if should_skip_macos_self_bootout(current_pid, main_print.as_deref()) {
+        eprintln!(
+            "imcodes-edge: skipping synchronous launchctl bootout/kickstart for active self-managed service {main_target} (pid={current_pid})"
+        );
+    } else {
+        let plist_str = plist_path.to_string_lossy();
+        run_launchctl(&["bootout", &main_target]);
+        run_launchctl(&["bootstrap", "system", plist_str.as_ref()]);
+        run_launchctl(&["kickstart", "-k", &main_target]);
+    }
+
+    if write_watchdog {
+        let watchdog_label = format!("{SERVICE_MACOS_LABEL}.watchdog");
+        let wd_target = format!("system/{watchdog_label}");
+        let wd_plist_str = watchdog_plist_path.to_string_lossy();
+        run_launchctl(&["bootout", &wd_target]);
+        run_launchctl(&["bootstrap", "system", wd_plist_str.as_ref()]);
+        run_launchctl(&["kickstart", "-k", &wd_target]);
+    }
+}
+
 /// Writes the OS service definition to `service_dir` (or OS default if None). Does not execute
 /// privileged system reload commands when `register_with_os == false`.
 pub fn install_service_definition(
@@ -2544,32 +2593,26 @@ pub fn install_service_definition(
         }
 
         if register_with_os {
-            if is_root {
-                let _ = std::process::Command::new("/bin/launchctl")
-                    .args(["bootout", &format!("system/{SERVICE_MACOS_LABEL}")])
-                    .status();
-                let _ = std::process::Command::new("/bin/launchctl")
-                    .args(["bootstrap", "system", &plist_path.to_string_lossy()])
-                    .status();
-                let _ = std::process::Command::new("/bin/launchctl")
-                    .args(["kickstart", "-k", &format!("system/{SERVICE_MACOS_LABEL}")])
-                    .status();
-                if write_watchdog {
+            install_macos_service_launchd_with(
+                &plist_path,
+                &watchdog_plist_path,
+                is_root,
+                write_watchdog,
+                current_pid(),
+                &|target| {
+                    std::process::Command::new("/bin/launchctl")
+                        .args(["print", target])
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                },
+                &|args| {
                     let _ = std::process::Command::new("/bin/launchctl")
-                        .args(["bootout", &format!("system/{watchdog_label}")])
+                        .args(args)
                         .status();
-                    let _ = std::process::Command::new("/bin/launchctl")
-                        .args(["bootstrap", "system", &watchdog_plist_path.to_string_lossy()])
-                        .status();
-                    let _ = std::process::Command::new("/bin/launchctl")
-                        .args(["kickstart", "-k", &format!("system/{watchdog_label}")])
-                        .status();
-                }
-            } else {
-                let _ = std::process::Command::new("/bin/launchctl")
-                    .args(["load", "-w", &plist_path.to_string_lossy()])
-                    .status();
-            }
+                },
+            );
         }
         Ok(plist_path)
     }
@@ -3813,5 +3856,100 @@ printf 'MainPID=%s\\n' \"{pid}\"
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macos_service_install_skips_self_bootout_when_running_as_target_service() {
+        assert!(should_skip_macos_self_bootout(
+            4164,
+            Some("system/cc.imcodes.node = {\n\tpid = 4164\n}\n"),
+        ));
+        assert!(!should_skip_macos_self_bootout(
+            4164,
+            Some("system/cc.imcodes.node = {\n\tpid = 9999\n}\n"),
+        ));
+        assert!(!should_skip_macos_self_bootout(4164, None));
+        assert!(!should_skip_macos_self_bootout(0, Some("pid = 0\n")));
+
+        let main_plist = Path::new("/Library/LaunchDaemons/cc.imcodes.node.plist");
+        let wd_plist = Path::new("/Library/LaunchDaemons/cc.imcodes.node.watchdog.plist");
+        let calls = std::cell::RefCell::new(Vec::<Vec<String>>::new());
+        install_macos_service_launchd_with(
+            main_plist,
+            wd_plist,
+            true,
+            true,
+            4164,
+            &|target| {
+                if target == "system/cc.imcodes.node" {
+                    Some("system/cc.imcodes.node = {\n\tpid = 4164\n}\n".to_string())
+                } else {
+                    None
+                }
+            },
+            &|args| {
+                calls
+                    .borrow_mut()
+                    .push(args.iter().map(|s| s.to_string()).collect());
+            },
+        );
+        let calls = calls.into_inner();
+        // Must NEVER bootout or kickstart -k the active self-managed main daemon, while reloading watchdog.
+        assert!(!calls.iter().any(|c| c == &["bootout", "system/cc.imcodes.node"]));
+        assert!(!calls
+            .iter()
+            .any(|c| c == &["kickstart", "-k", "system/cc.imcodes.node"]));
+        assert_eq!(
+            calls,
+            vec![
+                vec!["bootout", "system/cc.imcodes.node.watchdog"],
+                vec![
+                    "bootstrap",
+                    "system",
+                    "/Library/LaunchDaemons/cc.imcodes.node.watchdog.plist"
+                ],
+                vec!["kickstart", "-k", "system/cc.imcodes.node.watchdog"],
+            ]
+        );
+    }
+
+    #[test]
+    fn macos_service_install_runs_full_reload_for_explicit_external_install() {
+        let main_plist = Path::new("/Library/LaunchDaemons/cc.imcodes.node.plist");
+        let wd_plist = Path::new("/Library/LaunchDaemons/cc.imcodes.node.watchdog.plist");
+        let calls = std::cell::RefCell::new(Vec::<Vec<String>>::new());
+        install_macos_service_launchd_with(
+            main_plist,
+            wd_plist,
+            true,
+            true,
+            5123,
+            &|_| Some("system/cc.imcodes.node = {\n\tpid = 4164\n}\n".to_string()),
+            &|args| {
+                calls
+                    .borrow_mut()
+                    .push(args.iter().map(|s| s.to_string()).collect());
+            },
+        );
+        let calls = calls.into_inner();
+        assert_eq!(
+            calls,
+            vec![
+                vec!["bootout", "system/cc.imcodes.node"],
+                vec![
+                    "bootstrap",
+                    "system",
+                    "/Library/LaunchDaemons/cc.imcodes.node.plist"
+                ],
+                vec!["kickstart", "-k", "system/cc.imcodes.node"],
+                vec!["bootout", "system/cc.imcodes.node.watchdog"],
+                vec![
+                    "bootstrap",
+                    "system",
+                    "/Library/LaunchDaemons/cc.imcodes.node.watchdog.plist"
+                ],
+                vec!["kickstart", "-k", "system/cc.imcodes.node.watchdog"],
+            ]
+        );
     }
 }
