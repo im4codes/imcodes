@@ -1214,17 +1214,22 @@ TEST(DisplayCaptureTest,
   EXPECT_EQ(sink.last_storage(), kD3D11TextureBufferStorageTag);
 
   // RequestImmediateFrame re-emits last_frame_ right away without waiting 2s,
-  // and still obeys EngagePrivacyShield().
+  // and never crosses EngagePrivacyShield/ReleasePrivacyShield boundaries.
   EXPECT_FALSE(source->RequestImmediateFrame());
   source->StoreLastFrameForTest(buf);
   EXPECT_TRUE(source->RequestImmediateFrame());
   EXPECT_EQ(sink.frames(), 3u);
   EXPECT_EQ(sink.last_storage(), kD3D11TextureBufferStorageTag);
   source->EngagePrivacyShield();
+  EXPECT_FALSE(source->RequestImmediateFrame());
+  source->StoreLastFrameForTest(buf);
+  EXPECT_FALSE(source->RequestImmediateFrame());
+  source->ReleasePrivacyShield();
+  EXPECT_FALSE(source->RequestImmediateFrame());
+  source->StoreLastFrameForTest(buf);
   EXPECT_TRUE(source->RequestImmediateFrame());
   EXPECT_EQ(sink.frames(), 4u);
-  EXPECT_NE(sink.last_storage(), kD3D11TextureBufferStorageTag);
-  source->ReleasePrivacyShield();
+  EXPECT_EQ(sink.last_storage(), kD3D11TextureBufferStorageTag);
 
   source->RemoveSink(&sink);
 }

@@ -1,4 +1,5 @@
 #include "linux_native_video_source.h"
+#include "latest_frame_publish_gate.h"
 
 #include <atomic>
 #include <chrono>
@@ -85,19 +86,17 @@ class Source : public webrtc::AdaptedVideoTrackSource {
       i420 = webrtc::I420Buffer::Create(adapted_width, adapted_height);
       i420->ScaleFrom(*cropped);
     }
-    webrtc::VideoFrame::Builder builder;
-    webrtc::VideoFrame built = builder.set_video_frame_buffer(i420)
-                                    .set_timestamp_us(frame.capture_time_us)
-                                    .set_rotation(webrtc::kVideoRotation_0)
-                                    .build();
-    OnFrame(built);
-    {
-      std::lock_guard<std::mutex> lock(last_frame_mutex_);
-      last_i420_ = i420;
-      if (static_cast<std::int64_t>(frame.capture_time_us) > last_timestamp_us_) {
-        last_timestamp_us_ = static_cast<std::int64_t>(frame.capture_time_us);
-      }
-    }
+    publish_gate_.PublishLive(
+        std::move(i420), static_cast<std::int64_t>(frame.capture_time_us),
+        [this](const webrtc::scoped_refptr<webrtc::I420Buffer>& buffer,
+               std::int64_t timestamp_us) {
+          webrtc::VideoFrame::Builder builder;
+          webrtc::VideoFrame built = builder.set_video_frame_buffer(buffer)
+                                          .set_timestamp_us(timestamp_us)
+                                          .set_rotation(webrtc::kVideoRotation_0)
+                                          .build();
+          OnFrame(built);
+        });
     {
       std::lock_guard<std::mutex> lock(first_frame_mutex_);
       if (!first_frame_seen_) {
@@ -108,25 +107,21 @@ class Source : public webrtc::AdaptedVideoTrackSource {
   }
 
   void PushLatestFrame() noexcept {
-    webrtc::scoped_refptr<webrtc::I420Buffer> frame_copy;
-    std::int64_t next_timestamp_us = 0;
-    {
-      std::lock_guard<std::mutex> lock(last_frame_mutex_);
-      if (!last_i420_) return;
-      frame_copy = last_i420_;
-      const auto steady_us = static_cast<std::int64_t>(
-          std::chrono::duration_cast<std::chrono::microseconds>(
-              std::chrono::steady_clock::now().time_since_epoch())
-              .count());
-      next_timestamp_us = std::max(last_timestamp_us_ + 1, steady_us);
-      last_timestamp_us_ = next_timestamp_us;
-    }
-    webrtc::VideoFrame::Builder builder;
-    webrtc::VideoFrame built = builder.set_video_frame_buffer(frame_copy)
-                                    .set_timestamp_us(next_timestamp_us)
-                                    .set_rotation(webrtc::kVideoRotation_0)
-                                    .build();
-    OnFrame(built);
+    const auto steady_us = static_cast<std::int64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    (void)publish_gate_.PublishLatest(
+        steady_us,
+        [this](const webrtc::scoped_refptr<webrtc::I420Buffer>& buffer,
+               std::int64_t timestamp_us) {
+          webrtc::VideoFrame::Builder builder;
+          webrtc::VideoFrame built = builder.set_video_frame_buffer(buffer)
+                                          .set_timestamp_us(timestamp_us)
+                                          .set_rotation(webrtc::kVideoRotation_0)
+                                          .build();
+          OnFrame(built);
+        });
   }
 
   bool WaitForFirstFrame(std::chrono::milliseconds timeout) {
@@ -136,9 +131,8 @@ class Source : public webrtc::AdaptedVideoTrackSource {
   }
 
  private:
-  std::mutex last_frame_mutex_;
-  webrtc::scoped_refptr<webrtc::I420Buffer> last_i420_;
-  std::int64_t last_timestamp_us_ = 0;
+  LatestFramePublishGate<webrtc::scoped_refptr<webrtc::I420Buffer>>
+      publish_gate_;
   std::mutex first_frame_mutex_;
   std::condition_variable first_frame_cv_;
   bool first_frame_seen_ = false;

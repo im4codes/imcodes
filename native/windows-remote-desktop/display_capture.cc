@@ -826,7 +826,7 @@ bool DxgiDesktopSource::ReuseLastFrameAfterWait() {
 
 bool DxgiDesktopSource::RequestImmediateFrame() noexcept {
   std::lock_guard<std::recursive_mutex> lock(broadcast_mutex_);
-  if (!last_frame_) return false;
+  if (privacy_shielded_.load() || !last_frame_) return false;
   BroadcastFrame(last_frame_);
   return true;
 }
@@ -1023,11 +1023,17 @@ bool DxgiDesktopSource::BroadcastBgraFrame(int width, int height) {
 }
 
 void DxgiDesktopSource::EngagePrivacyShield() {
+  std::lock_guard<std::recursive_mutex> lock(broadcast_mutex_);
   privacy_shielded_.store(true);
+  last_frame_ = nullptr;
+  last_broadcast_us_ = 0;
 }
 
 void DxgiDesktopSource::ReleasePrivacyShield() {
+  std::lock_guard<std::recursive_mutex> lock(broadcast_mutex_);
   privacy_shielded_.store(false);
+  last_frame_ = nullptr;
+  last_broadcast_us_ = 0;
 }
 
 /**
@@ -1207,7 +1213,11 @@ webrtc::scoped_refptr<webrtc::I420Buffer> DxgiDesktopSource::PrivacyFrame(
 void DxgiDesktopSource::StoreAndBroadcastFrame(
     const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& buffer) {
   std::lock_guard<std::recursive_mutex> lock(broadcast_mutex_);
-  last_frame_ = buffer;
+  if (privacy_shielded_.load()) {
+    last_frame_ = nullptr;
+  } else {
+    last_frame_ = buffer;
+  }
   BroadcastFrame(buffer);
 }
 
@@ -1224,8 +1234,9 @@ void DxgiDesktopSource::BroadcastFrame(
     // outcome, the owner's password is not.
     if (!outgoing) return;
   }
-  const int64_t now_us =
+  const int64_t clock_us =
       webrtc::Clock::GetRealTimeClock()->TimeInMicroseconds();
+  const int64_t now_us = std::max(last_broadcast_us_ + 1, clock_us);
   webrtc::VideoFrame frame = webrtc::VideoFrame::Builder()
                                   .set_video_frame_buffer(outgoing)
                                   .set_timestamp_us(now_us)

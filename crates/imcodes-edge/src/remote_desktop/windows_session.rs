@@ -488,36 +488,124 @@ try {
 exit 0"#
 }
 
-#[allow(dead_code)]
-pub(crate) fn should_schedule_rd_firewall_ensure(
-    cache: &std::sync::Mutex<std::collections::HashSet<PathBuf>>,
-    worker_exe: &Path,
-) -> bool {
-    if worker_exe.as_os_str().is_empty() {
-        return false;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RdFirewallEnsureState {
+    InFlight,
+    Verified,
+}
+
+pub(crate) struct RdFirewallEnsureCache {
+    states: std::sync::Mutex<std::collections::HashMap<PathBuf, RdFirewallEnsureState>>,
+}
+
+impl RdFirewallEnsureCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            states: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
     }
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    guard.insert(worker_exe.to_path_buf())
+
+    pub(crate) fn begin<'a>(&'a self, worker_exe: &Path) -> Option<RdFirewallEnsureGuard<'a>> {
+        if worker_exe.as_os_str().is_empty() {
+            return None;
+        }
+        let key = worker_exe.to_path_buf();
+        let mut guard = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            guard.get(&key),
+            Some(RdFirewallEnsureState::InFlight | RdFirewallEnsureState::Verified)
+        ) {
+            return None;
+        }
+        guard.insert(key.clone(), RdFirewallEnsureState::InFlight);
+        Some(RdFirewallEnsureGuard {
+            cache: self,
+            key,
+            settled: false,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn state(&self, worker_exe: &Path) -> Option<RdFirewallEnsureState> {
+        let guard = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(worker_exe).copied()
+    }
+}
+
+pub(crate) struct RdFirewallEnsureGuard<'a> {
+    cache: &'a RdFirewallEnsureCache,
+    key: PathBuf,
+    settled: bool,
+}
+
+impl<'a> RdFirewallEnsureGuard<'a> {
+    pub(crate) fn complete(mut self, succeeded: bool) {
+        let mut guard = self.cache.states.lock().unwrap_or_else(|e| e.into_inner());
+        if succeeded {
+            guard.insert(self.key.clone(), RdFirewallEnsureState::Verified);
+        } else {
+            guard.remove(&self.key);
+        }
+        self.settled = true;
+    }
+}
+
+impl Drop for RdFirewallEnsureGuard<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            let mut guard = self.cache.states.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(guard.get(&self.key), Some(RdFirewallEnsureState::InFlight)) {
+                guard.remove(&self.key);
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) async fn ensure_windows_rd_firewall_allowed_with<F, Fut>(
+    cache: &'static RdFirewallEnsureCache,
+    worker_exe: &Path,
+    runner: F,
+) -> Option<tokio::task::JoinHandle<()>>
+where
+    F: FnOnce(PathBuf) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = bool> + Send + 'static,
+{
+    let guard = cache.begin(worker_exe)?;
+    let exe = worker_exe.to_path_buf();
+    Some(tokio::spawn(async move {
+        let succeeded = runner(exe).await;
+        guard.complete(succeeded);
+    }))
+}
+
+#[cfg(windows)]
+fn rd_firewall_ensure_cache() -> &'static RdFirewallEnsureCache {
+    static CACHE: std::sync::OnceLock<RdFirewallEnsureCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(RdFirewallEnsureCache::new)
 }
 
 #[cfg(windows)]
 pub fn ensure_windows_rd_firewall_allowed_background(worker_exe: &Path) {
-    static ENSURED_EXES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
-        std::sync::OnceLock::new();
-    let cache = ENSURED_EXES.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-    if !should_schedule_rd_firewall_ensure(cache, worker_exe) {
+    let Some(guard) = rd_firewall_ensure_cache().begin(worker_exe) else {
         return;
-    }
+    };
     let exe = worker_exe.to_path_buf();
     tokio::spawn(async move {
-        ensure_windows_rd_firewall_allowed(&exe).await;
+        let succeeded = ensure_windows_rd_firewall_allowed_impl(&exe).await;
+        guard.complete(succeeded);
     });
 }
 
 #[cfg(windows)]
 pub async fn ensure_windows_rd_firewall_allowed(worker_exe: &Path) {
+    let _ = ensure_windows_rd_firewall_allowed_impl(worker_exe).await;
+}
+
+#[cfg(windows)]
+async fn ensure_windows_rd_firewall_allowed_impl(worker_exe: &Path) -> bool {
     if worker_exe.as_os_str().is_empty() {
-        return;
+        return false;
     }
     let ps_path = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
@@ -550,8 +638,12 @@ pub async fn ensure_windows_rd_firewall_allowed(worker_exe: &Path) {
     match tokio::time::timeout(WINDOWS_RD_FIREWALL_TIMEOUT, cmd.output()).await {
         Ok(Ok(out)) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
+            let mut saw_error = false;
             for line in stderr.lines().map(str::trim).filter(|l| !l.is_empty()) {
                 if line.starts_with("IMCODES_FW_CONFLICT:") || line.starts_with("IMCODES_FW_ERROR:") {
+                    if line.starts_with("IMCODES_FW_ERROR:") {
+                        saw_error = true;
+                    }
                     eprintln!(
                         "[imcodes-edge][rd-firewall] {line} worker={}",
                         worker_exe.display()
@@ -564,19 +656,23 @@ pub async fn ensure_windows_rd_firewall_allowed(worker_exe: &Path) {
                     out.status.code(),
                     worker_exe.display()
                 );
+                return false;
             }
+            !saw_error
         }
         Ok(Err(err)) => {
             eprintln!(
                 "[imcodes-edge][rd-firewall] non-fatal spawn error={err} worker={}",
                 worker_exe.display()
             );
+            false
         }
         Err(_) => {
             eprintln!(
                 "[imcodes-edge][rd-firewall] non-fatal timeout worker={}",
                 worker_exe.display()
             );
+            false
         }
     }
 }
@@ -4341,15 +4437,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn should_schedule_rd_firewall_ensure_dedupes_by_exe_path_and_skips_empty() {
-        let cache = std::sync::Mutex::new(std::collections::HashSet::new());
-        assert!(!should_schedule_rd_firewall_ensure(&cache, Path::new("")));
+    #[tokio::test]
+    async fn rd_firewall_ensure_cache_coalesces_inflight_retries_after_failure_and_caches_verified() {
+        static TEST_CACHE: std::sync::OnceLock<RdFirewallEnsureCache> =
+            std::sync::OnceLock::new();
+        let cache = TEST_CACHE.get_or_init(RdFirewallEnsureCache::new);
+
+        assert!(cache.begin(Path::new("")).is_none());
+
         let exe_a = Path::new(r"C:\ProgramData\IM.codes\rd\imcodes-remote-desktop-worker.exe");
         let exe_b = Path::new(r"C:\ProgramData\IM.codes\rd-v2\imcodes-remote-desktop-worker.exe");
-        assert!(should_schedule_rd_firewall_ensure(&cache, exe_a));
-        assert!(!should_schedule_rd_firewall_ensure(&cache, exe_a));
-        assert!(should_schedule_rd_firewall_ensure(&cache, exe_b));
-        assert!(!should_schedule_rd_firewall_ensure(&cache, exe_b));
+
+        // 1. Concurrent callers for the same path coalesce while InFlight, and failure clears state for retry.
+        let started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let started_bg = std::sync::Arc::clone(&started);
+        let gate_bg = std::sync::Arc::clone(&gate);
+        let runs_bg = std::sync::Arc::clone(&runs);
+        let handle = ensure_windows_rd_firewall_allowed_with(cache, exe_a, move |_| async move {
+            runs_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            started_bg.notify_one();
+            gate_bg.notified().await;
+            false // Simulate timeout / PowerShell failure.
+        })
+        .await
+        .expect("first call spawns");
+        started.notified().await;
+        assert_eq!(cache.state(exe_a), Some(RdFirewallEnsureState::InFlight));
+
+        // Second concurrent connection coalesces without launching a duplicate PowerShell.
+        let second = ensure_windows_rd_firewall_allowed_with(cache, exe_a, |_| async { true }).await;
+        assert!(second.is_none());
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Distinct path runs independently.
+        let handle_b = ensure_windows_rd_firewall_allowed_with(cache, exe_b, |_| async { true })
+            .await
+            .expect("distinct exe_b spawns");
+        handle_b.await.unwrap();
+        assert_eq!(cache.state(exe_b), Some(RdFirewallEnsureState::Verified));
+
+        // Complete exe_a as failed -> entry cleared so subsequent connection retries.
+        gate.notify_one();
+        handle.await.unwrap();
+        assert_eq!(cache.state(exe_a), None);
+
+        // 2. Retry succeeds -> becomes Verified and subsequent calls skip re-running.
+        let retry_handle = ensure_windows_rd_firewall_allowed_with(cache, exe_a, |_| async { true })
+            .await
+            .expect("failed exe_a must retry on next connection");
+        retry_handle.await.unwrap();
+        assert_eq!(cache.state(exe_a), Some(RdFirewallEnsureState::Verified));
+
+        let cached_skip = ensure_windows_rd_firewall_allowed_with(cache, exe_a, |_| async { true }).await;
+        assert!(cached_skip.is_none());
+
+        // 3. Dropped InFlight guard (e.g., cancelled task) clears InFlight state cleanly.
+        let exe_c = Path::new(r"C:\ProgramData\IM.codes\rd-v3\imcodes-remote-desktop-worker.exe");
+        {
+            let guard = cache.begin(exe_c).expect("exe_c begins");
+            assert_eq!(cache.state(exe_c), Some(RdFirewallEnsureState::InFlight));
+            drop(guard);
+        }
+        assert_eq!(cache.state(exe_c), None);
     }
 }

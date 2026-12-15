@@ -755,13 +755,22 @@ void TestReadinessAndMediaFailuresFailClosed() {
 
 void TestPrivacyShieldReplacesEveryFrameBeforeEncoding() {
   Fixture fixture;
-  Require(fixture.session.Start(Request()), "privacy fixture should start");
+  const macos::MacosRemoteDesktopStartRequest request = Request();
+  const common::TransportCallbackStamp stamp = StampFor(request);
+  Require(fixture.session.Start(request), "privacy fixture should start");
   fixture.capture.Emit({1920, 1080});
   Require(fixture.session.real_frames_encoded() == 1,
           "a real frame counts toward the fresh-frame generation");
 
   fixture.session.SetPrivacyShield(true);
   Require(fixture.session.privacy_shielded(), "shield flag is observable");
+  // Pre-shield cache must never replay while shielded.
+  Require(fixture.session.OnPeerConnectionState(
+              stamp, common::PeerConnectionState::kConnected,
+              {.unix_ms = 110, .monotonic_ms = 110}) &&
+              fixture.encoder.encode_count == 1 &&
+              fixture.session.real_frames_encoded() == 1,
+          "kConnected while shielded must not replay pre-shield cached frame");
   fixture.capture.Emit({1920, 1080});
   const common::CapturedFrame& shielded = fixture.encoder.last_frame;
   Require(fixture.encoder.encode_count == 2 && shielded.IsValid() &&
@@ -781,9 +790,24 @@ void TestPrivacyShieldReplacesEveryFrameBeforeEncoding() {
           "shield frames never count as fresh real frames");
 
   fixture.session.SetPrivacyShield(false);
+  // Immediately opening control before a new capture must NOT replay pre-shield
+  // or shielded-era frames and must NOT advance real_frames_encoded().
+  Require(fixture.session.OnDataChannelState(stamp, common::DataChannelKind::kControl,
+                                               common::DataChannelState::kOpen) &&
+              fixture.encoder.encode_count == 2 &&
+              fixture.session.real_frames_encoded() == 1,
+          "release before fresh capture must never replay across shield boundary");
   fixture.capture.Emit({1920, 1080});
-  Require(fixture.session.real_frames_encoded() == 2,
-          "the first real frame after release advances the generation");
+  Require(fixture.encoder.encode_count == 3 &&
+              fixture.encoder.keyframe_request_count >= 1 &&
+              fixture.session.real_frames_encoded() == 2,
+          "the first real frame after release advances generation and emits requested keyframe");
+  // Replaying the fresh post-release frame must not inflate real_frames_encoded().
+  Require(fixture.session.OnDataChannelState(stamp, common::DataChannelKind::kControl,
+                                               common::DataChannelState::kOpen) &&
+              fixture.encoder.encode_count == 4 &&
+              fixture.session.real_frames_encoded() == 2,
+          "post-release replay emits keyframe without fabricating real_frames_encoded");
 }
 
 void TestTransientCaptureAndEncodeFailuresDoNotEndSession() {
