@@ -37,6 +37,7 @@ import {
   resolveAgentSkillReference,
 } from '../../shared/agent-skill-references.js';
 import { resolveNpmCliJs } from '../util/npm-cli-paths.mjs';
+import { killProcessTree } from '../util/kill-process-tree.js';
 import { getSkillRegistryManagementSnapshot } from '../context/skill-registry.js';
 import { assertSafeRegistryPayloadPathSync } from '../context/managed-skill-path.js';
 import type { SkillLayer } from '../../shared/skill-store.js';
@@ -630,6 +631,7 @@ function runNpmSkillsOnce(
       cwd: homedir(),
       env: { ...env, CI: '1', NO_COLOR: '1', FORCE_COLOR: '0', DO_NOT_TRACK: '1', npm_config_update_notifier: 'false', npm_config_fund: 'false' },
       stdio: ['ignore', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
       windowsHide: true,
       shell: false,
     });
@@ -641,18 +643,12 @@ function runNpmSkillsOnce(
     child.stdout?.on('data', append);
     child.stderr?.on('data', append);
     let settled = false;
+    let terminating = false;
+    let closed = false;
+    let resolveClosed!: () => void;
+    const closePromise = new Promise<void>((resolve) => { resolveClosed = resolve; });
     let timedOut = false;
     let cancelled = false;
-    const onAbort = () => {
-      cancelled = isAbortCancelled(signal);
-      timedOut = !cancelled;
-      try { child.kill('SIGKILL'); } catch { /* ignore */ }
-      finish({
-        ok: false,
-        output: tail(output),
-        error: cancelled ? AGENT_SKILLS_ERROR.CANCELLED : AGENT_SKILLS_ERROR.TIMEOUT,
-      });
-    };
     const finish = (res: { ok: boolean; output: string; error?: AgentSkillsError }) => {
       if (settled) return;
       settled = true;
@@ -660,19 +656,61 @@ function runNpmSkillsOnce(
       signal?.removeEventListener('abort', onAbort);
       resolveRun(res);
     };
+    const terminateAndFinish = (errorCode: AgentSkillsError) => {
+      if (settled || terminating) return;
+      terminating = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      const hasRealPid = typeof child.pid === 'number' && child.pid > 0;
+      if (!hasRealPid) {
+        try { child.kill('SIGKILL'); } catch { /* ignore */ }
+        finish({ ok: false, output: tail(output), error: errorCode });
+        return;
+      }
+      void (async () => {
+        try {
+          await killProcessTree(child, {
+            ownsProcessGroup: process.platform !== 'win32',
+            gracefulMs: 150,
+          });
+          if (!closed) {
+            let reapTimer: ReturnType<typeof setTimeout> | undefined;
+            await Promise.race([
+              closePromise,
+              new Promise<void>((resolve) => {
+                reapTimer = setTimeout(resolve, 2_000);
+                reapTimer.unref?.();
+              }),
+            ]);
+            if (reapTimer) clearTimeout(reapTimer);
+          }
+        } finally {
+          finish({ ok: false, output: tail(output), error: errorCode });
+        }
+      })();
+    };
+    const onAbort = () => {
+      cancelled = isAbortCancelled(signal);
+      timedOut = !cancelled;
+      terminateAndFinish(cancelled ? AGENT_SKILLS_ERROR.CANCELLED : AGENT_SKILLS_ERROR.TIMEOUT);
+    };
     if (signal) {
       signal.addEventListener('abort', onAbort, { once: true });
     }
     const timer = setTimeout(() => {
       timedOut = true;
-      try { child.kill('SIGKILL'); } catch { /* ignore */ }
-      finish({ ok: false, output: tail(output), error: AGENT_SKILLS_ERROR.TIMEOUT });
+      terminateAndFinish(AGENT_SKILLS_ERROR.TIMEOUT);
     }, timeoutMs);
     timer.unref?.();
     child.once('error', () => {
-      finish({ ok: false, output: tail(output), error: AGENT_SKILLS_ERROR.CLI_UNAVAILABLE });
+      closed = true;
+      resolveClosed();
+      if (!terminating) finish({ ok: false, output: tail(output), error: AGENT_SKILLS_ERROR.CLI_UNAVAILABLE });
     });
     child.once('close', (code) => {
+      closed = true;
+      resolveClosed();
+      if (terminating) return;
       if (cancelled) finish({ ok: false, output: tail(output), error: AGENT_SKILLS_ERROR.CANCELLED });
       else if (timedOut) finish({ ok: false, output: tail(output), error: AGENT_SKILLS_ERROR.TIMEOUT });
       else if (code === 0) finish({ ok: true, output: tail(output) });
@@ -954,6 +992,9 @@ interface InternalActiveOp {
   totalBytes?: number;
   abortController: AbortController;
   cancelled: boolean;
+  nonCancellable: boolean;
+  settled: Promise<{ ok: boolean; error?: AgentSkillsError }>;
+  resolveSettled: (outcome: { ok: boolean; error?: AgentSkillsError }) => void;
 }
 
 export type AgentSkillsRunner = ((request: Omit<AgentSkillsRunRequest, 'type' | 'requestId'>) => Promise<{
@@ -1054,10 +1095,17 @@ export function createAgentSkillsRunner(options: {
     if (!op) {
       return { ok: true, opId, output: 'No active operation with that opId.' };
     }
+    if (op.nonCancellable) {
+      return {
+        ok: false,
+        opId,
+        error: AGENT_SKILLS_ERROR.BUSY,
+        output: 'Skills operation is committing to disk and cannot be cancelled.',
+      };
+    }
     op.cancelled = true;
-    activeOps.delete(opId);
     op.abortController.abort(AGENT_SKILLS_ERROR.CANCELLED);
-    return { ok: true, opId, output: 'Cancelled skills operation.' };
+    return { ok: true, opId, output: 'Cancelling skills operation.' };
   };
 
   const run: AgentSkillsRunner = async (request) => {
@@ -1066,8 +1114,23 @@ export function createAgentSkillsRunner(options: {
       if (!targetOpId) {
         return { ok: false, error: AGENT_SKILLS_ERROR.INVALID_REQUEST, skills: await listAgentSkills(options.homeDir) };
       }
+      const targetOp = activeOps.get(targetOpId);
+      if (!targetOp) {
+        return { ok: true, opId: targetOpId, output: 'No active operation with that opId.', skills: await listAgentSkills(options.homeDir) };
+      }
       const res = cancel(targetOpId);
-      return { ...res, skills: await listAgentSkills(options.homeDir) };
+      if (!res.ok) {
+        return { ...res, skills: await listAgentSkills(options.homeDir) };
+      }
+      const outcome = await targetOp.settled;
+      const cancelledCleanly = outcome.error === AGENT_SKILLS_ERROR.CANCELLED;
+      return {
+        ok: cancelledCleanly,
+        opId: targetOpId,
+        ...(cancelledCleanly ? {} : { error: outcome.error ?? AGENT_SKILLS_ERROR.BUSY }),
+        output: cancelledCleanly ? 'Cancelled skills operation.' : 'Operation finished before cancellation took effect.',
+        skills: await listAgentSkills(options.homeDir),
+      };
     }
 
     const opId = request.opId?.trim() || randomUUID();
@@ -1077,9 +1140,16 @@ export function createAgentSkillsRunner(options: {
     if (activeOps.size >= maxActiveOps) {
       return { ok: false, opId, error: AGENT_SKILLS_ERROR.BUSY, skills: await listAgentSkills(options.homeDir) };
     }
+    if (totalBudgetMs <= 0) {
+      return { ok: false, opId, error: AGENT_SKILLS_ERROR.TIMEOUT, output: 'Skills operation timeout budget exhausted.', skills: await listAgentSkills(options.homeDir) };
+    }
 
     const startedAt = now();
     const deadlineMs = startedAt + totalBudgetMs;
+    let resolveSettled!: (outcome: { ok: boolean; error?: AgentSkillsError }) => void;
+    const settled = new Promise<{ ok: boolean; error?: AgentSkillsError }>((resolve) => {
+      resolveSettled = resolve;
+    });
     const op: InternalActiveOp = {
       opId,
       action: request.action,
@@ -1089,10 +1159,20 @@ export function createAgentSkillsRunner(options: {
       phase: AGENT_SKILL_OP_PHASE.QUEUED,
       abortController: new AbortController(),
       cancelled: false,
+      nonCancellable: false,
+      settled,
+      resolveSettled,
     };
     activeOps.set(opId, op);
+    const opDeadlineTimer = setTimeout(() => {
+      if (!op.nonCancellable) {
+        op.abortController.abort(AGENT_SKILLS_ERROR.TIMEOUT);
+      }
+    }, totalBudgetMs);
+    opDeadlineTimer.unref?.();
 
     let releaseTargetLocks: (() => void) | null = null;
+    let finalOutcome: { ok: boolean; error?: AgentSkillsError } = { ok: false, error: AGENT_SKILLS_ERROR.TIMEOUT };
     try {
       const targetKeys = request.action === AGENT_SKILLS_ACTION.ADD
         ? (request.names && request.names.length > 0
@@ -1136,6 +1216,14 @@ export function createAgentSkillsRunner(options: {
             ...(options.stallTimeoutMs !== undefined ? { stallTimeoutMs: options.stallTimeoutMs } : {}),
             signal: op.abortController.signal,
             runWithCommitLock: (fn) => withCommitLock(op.abortController.signal, fn),
+            onBeforeCommit: () => {
+              if (op.cancelled || op.abortController.signal.aborted) {
+                return false;
+              }
+              op.nonCancellable = true;
+              clearTimeout(opDeadlineTimer);
+              return true;
+            },
             onProgress: (progress) => {
               if (progress.phase) op.phase = progress.phase;
               if (progress.downloadedBytes !== undefined) op.downloadedBytes = progress.downloadedBytes;
@@ -1170,6 +1258,7 @@ export function createAgentSkillsRunner(options: {
           result = nativeRes;
         }
       }
+      finalOutcome = { ok: result.ok, ...(result.error ? { error: result.error } : {}) };
       return {
         ok: result.ok,
         opId,
@@ -1180,18 +1269,22 @@ export function createAgentSkillsRunner(options: {
     } catch (err) {
       const isCancelled = op.cancelled || isAbortCancelled(op.abortController.signal)
         || (err instanceof Error && err.message === AGENT_SKILLS_ERROR.CANCELLED);
+      const errCode = isCancelled ? AGENT_SKILLS_ERROR.CANCELLED : AGENT_SKILLS_ERROR.TIMEOUT;
+      finalOutcome = { ok: false, error: errCode };
       return {
         ok: false,
         opId,
-        error: isCancelled ? AGENT_SKILLS_ERROR.CANCELLED : AGENT_SKILLS_ERROR.TIMEOUT,
+        error: errCode,
         output: isCancelled ? 'Skills operation cancelled.' : (err instanceof Error ? err.message : String(err)),
         skills: await listAgentSkills(options.homeDir),
       };
     } finally {
+      clearTimeout(opDeadlineTimer);
       releaseTargetLocks?.();
       if (activeOps.get(opId) === op) {
         activeOps.delete(opId);
       }
+      op.resolveSettled(finalOutcome);
     }
   };
 

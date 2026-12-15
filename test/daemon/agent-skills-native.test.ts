@@ -1809,4 +1809,69 @@ describe('createAgentSkillsRunner & createAgentSkillsCliRunner fallback/mirror i
     expect(entries.some((e) => e.startsWith('.tmp-install-'))).toBe(false);
     void pushSecondChunk;
   });
+
+  it('rejects stale UPDATE commit when skill was concurrently REMOVEd or overwritten by ADD from another source', async () => {
+    const homeDir = await makeTempHome();
+    let pauseUpdateFetch = false;
+    let updateFetchStarted!: () => void;
+    let releaseUpdateFetch!: () => void;
+
+    const makeFetch = () => vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('org-a/repo-a')) {
+        if (pauseUpdateFetch) {
+          updateFetchStarted();
+          await new Promise<void>((r) => { releaseUpdateFetch = r; });
+        }
+        return binaryResponse(buildTarGz([
+          { name: 'repo-main/skills/docx/SKILL.md', content: '---\nname: docx\ndescription: Version A\n---\n# A\n' },
+        ]));
+      }
+      return binaryResponse(buildTarGz([
+        { name: 'repo-main/skills/docx/SKILL.md', content: '---\nname: docx\ndescription: Version B\n---\n# B\n' },
+      ]));
+    });
+
+    const run = createAgentSkillsRunner({
+      homeDir,
+      fetchImpl: makeFetch() as unknown as typeof fetch,
+      env: {},
+    });
+
+    // Case 1: Pause UPDATE, finish REMOVE -> UPDATE must abort with conflict and NOT restore docx
+    expect((await run({ action: AGENT_SKILLS_ACTION.ADD, source: 'org-a/repo-a', names: ['docx'] })).ok).toBe(true);
+    let gate = new Promise<void>((r) => { updateFetchStarted = r; });
+    pauseUpdateFetch = true;
+    const pUpdateRemoved = run({ action: AGENT_SKILLS_ACTION.UPDATE, names: ['docx'] });
+    await gate;
+
+    const removeRes = await run({ action: AGENT_SKILLS_ACTION.REMOVE, names: ['docx'] });
+    expect(removeRes.ok).toBe(true);
+    pauseUpdateFetch = false;
+    releaseUpdateFetch();
+
+    const resAfterRemove = await pUpdateRemoved;
+    expect(resAfterRemove.ok).toBe(false);
+    expect(resAfterRemove.output).toContain('skill_update_conflict:docx');
+    expect((await listAgentSkills(homeDir)).some((s) => s.name === 'docx')).toBe(false);
+
+    // Case 2: Re-install from org-a/repo-a, pause UPDATE, directly overwrite with ADD org-b/repo-b -> UPDATE must abort with conflict and NOT overwrite org-b/repo-b
+    expect((await run({ action: AGENT_SKILLS_ACTION.ADD, source: 'org-a/repo-a', names: ['docx'] })).ok).toBe(true);
+    gate = new Promise<void>((r) => { updateFetchStarted = r; });
+    pauseUpdateFetch = true;
+    const pUpdateSwapped = run({ action: AGENT_SKILLS_ACTION.UPDATE, names: ['docx'] });
+    await gate;
+
+    expect((await run({ action: AGENT_SKILLS_ACTION.ADD, source: 'org-b/repo-b', names: ['docx'] })).ok).toBe(true);
+    pauseUpdateFetch = false;
+    releaseUpdateFetch();
+
+    const resAfterSwap = await pUpdateSwapped;
+    expect(resAfterSwap.ok).toBe(false);
+    expect(resAfterSwap.output).toContain('skill_update_conflict:docx');
+    const lockAfter = JSON.parse(await readFile(join(homeDir, '.agents', '.skill-lock.json'), 'utf8')) as { skills: Record<string, { source?: string }> };
+    expect(lockAfter.skills.docx?.source).toBe('org-b/repo-b');
+    const skillContent = await readFile(join(homeDir, '.agents', 'skills', 'docx', 'SKILL.md'), 'utf8');
+    expect(skillContent).toContain('Version B');
+  });
 });

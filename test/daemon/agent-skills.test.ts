@@ -283,7 +283,7 @@ describe('agent skill requests', () => {
     expect(cancelSent[0]).toMatchObject({ type: AGENT_SKILLS_MSG.RUN_RESPONSE, requestId: 'cancel-1', ok: true, opId: 'op-cli-cancel-1' });
     const res = await runningPromise;
     expect(res).toMatchObject({ ok: false, error: AGENT_SKILLS_ERROR.CANCELLED, opId: 'op-cli-cancel-1' });
-    expect(killedCalls).toEqual([1]);
+    expect(killedCalls).toContain(1);
     expect(run.getActiveOps()).toEqual([]);
 
     // Filling MAX_ACTIVE_OPS slots rejects the next request with BUSY
@@ -381,6 +381,219 @@ describe('agent skill requests', () => {
     expect(r3.ok).toBe(false);
     expect(probeUnused).not.toHaveBeenCalled();
     expect(recordedRegistries).toEqual(['https://custom.registry.example/']);
+  });
+
+  it('bounds queued wait time by unified total deadline and cancels queued ops cleanly without starting execution', async () => {
+    const root = await home();
+    let releaseFirst!: () => void;
+    let firstStarted!: () => void;
+    const gateFirst = new Promise<void>((resolve) => { firstStarted = resolve; });
+    const startedOps: string[] = [];
+
+    const run = createAgentSkillsRunner({
+      homeDir: root,
+      maxConcurrentDownloads: 1,
+      timeoutMs: 80,
+      runNative: async (req, opts) => {
+        startedOps.push(req.source ?? '');
+        if (req.source === 'owner/slow-1') {
+          firstStarted();
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+            const timer = setTimeout(resolve, 140);
+            timer.unref?.();
+          });
+          if (opts.signal?.aborted) {
+            return { ok: false, error: AGENT_SKILLS_ERROR.TIMEOUT, output: 'aborted' };
+          }
+        }
+        return { ok: true, output: `done ${req.source}` };
+      },
+    });
+
+    const p1 = run({ action: AGENT_SKILLS_ACTION.ADD, source: 'owner/slow-1', opId: 'op-q1' });
+    await gateFirst;
+    const p2 = run({ action: AGENT_SKILLS_ACTION.ADD, source: 'owner/queued-2', opId: 'op-q2' });
+
+    // p2's 80ms unified deadline expires while queued behind p1 (which holds slot for 140ms) and NEVER enters runNative
+    const r2 = await p2;
+    expect(r2).toMatchObject({ ok: false, error: AGENT_SKILLS_ERROR.TIMEOUT, opId: 'op-q2' });
+    expect(startedOps).toEqual(['owner/slow-1']);
+    releaseFirst();
+    const r1 = await p1;
+    expect(r1).toMatchObject({ ok: false, error: AGENT_SKILLS_ERROR.TIMEOUT, opId: 'op-q1' });
+    expect(run.getActiveOps()).toEqual([]);
+  });
+
+  it('kills full CLI process tree on cancel and holds commitMutex until the real child exits', async () => {
+    const root = await home();
+    const { readFile: readFsFile } = await import('node:fs/promises');
+    const fakeNpmCli = join(root, 'fake-npm-cli.cjs');
+    const readyFile = join(root, 'child-ready.txt');
+    const delayedWriteFile = join(root, 'delayed-write.txt');
+
+    // Fake CLI spawns a child process that waits 400ms then writes delayedWriteFile unless killed with its tree.
+    await writeFile(
+      fakeNpmCli,
+      `
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const grand = spawn(process.execPath, ['-e', ${JSON.stringify(`
+  setTimeout(() => {
+    fs.writeFileSync(${JSON.stringify(delayedWriteFile)}, 'should-not-write');
+  }, 400);
+`)}], { stdio: 'ignore' });
+fs.writeFileSync(${JSON.stringify(readyFile)}, String(grand.pid));
+setInterval(() => {}, 1000);
+`,
+      'utf8',
+    );
+
+    const { spawn: realSpawn } = await import('node:child_process');
+    const events: string[] = [];
+    const cliRunner = createAgentSkillsCliRunner({
+      resolveNpmCli: () => fakeNpmCli,
+      probeConnectivity: async () => true,
+      spawnImpl: ((cmd: string, args: readonly string[], opts: Record<string, unknown>) => {
+        const isSecond = args.includes('https://gitlab.com/team/second');
+        events.push(`spawn:${isSecond ? 'second' : 'first'}`);
+        const child = isSecond
+          ? realSpawn(process.execPath, ['-e', 'process.exit(0)'], opts as never)
+          : realSpawn(cmd, args as string[], opts as never);
+        child.once('close', () => { events.push(`close:${isSecond ? 'second' : 'first'}`); });
+        return child as never;
+      }) as never,
+      env: { PATH: process.env.PATH ?? '/usr/bin', NPM_CONFIG_REGISTRY: 'https://registry.npmjs.org/' },
+    });
+
+    const run = createAgentSkillsRunner({
+      homeDir: root,
+      preferNative: false,
+      runCli: cliRunner,
+    });
+
+    const p1 = run({ action: AGENT_SKILLS_ACTION.ADD, source: 'https://gitlab.com/team/first', opId: 'op-tree-1' });
+    await vi.waitFor(async () => {
+      const pidText = await readFsFile(readyFile, 'utf8');
+      expect(Number(pidText)).toBeGreaterThan(0);
+    }, { timeout: 5_000 });
+    const grandchildPid = Number(await readFsFile(readyFile, 'utf8'));
+
+    // Queue a second operation behind commitMutex while cancelling the first
+    const p2 = run({ action: AGENT_SKILLS_ACTION.ADD, source: 'https://gitlab.com/team/second', opId: 'op-tree-2' });
+    const cancelRes = await run({ action: AGENT_SKILLS_ACTION.CANCEL, opId: 'op-tree-1' });
+    expect(cancelRes).toMatchObject({ ok: true, opId: 'op-tree-1' });
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1).toMatchObject({ ok: false, error: AGENT_SKILLS_ERROR.CANCELLED, opId: 'op-tree-1' });
+    expect(r2).toMatchObject({ ok: true, opId: 'op-tree-2' });
+    // Second op did NOT start until first finished reaping & closing its child tree
+    const closeFirstIdx = events.indexOf('close:first');
+    const spawnSecondIdx = events.indexOf('spawn:second');
+    expect(closeFirstIdx).toBeGreaterThanOrEqual(0);
+    expect(spawnSecondIdx).toBeGreaterThan(closeFirstIdx);
+
+    // Wait past grandchild's 400ms timer and prove it died without writing delayedWriteFile
+    await new Promise((r) => setTimeout(r, 450));
+    await expect(readFsFile(delayedWriteFile, 'utf8')).rejects.toThrow();
+    expect(() => process.kill(grandchildPid, 0)).toThrow();
+
+    // Verify CLI timeout also kills child + grandchild process tree before releasing commitMutex
+    const readyFile2 = join(root, 'child-ready-2.txt');
+    const delayedWriteFile2 = join(root, 'delayed-write-2.txt');
+    const fakeTimeoutCli = join(root, 'fake-timeout-cli.cjs');
+    await writeFile(
+      fakeTimeoutCli,
+      `
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const grand = spawn(process.execPath, ['-e', ${JSON.stringify(`
+  setTimeout(() => {
+    fs.writeFileSync(${JSON.stringify(delayedWriteFile2)}, 'should-not-write-timeout');
+  }, 350);
+`)}], { stdio: 'ignore' });
+fs.writeFileSync(${JSON.stringify(readyFile2)}, String(grand.pid));
+setInterval(() => {}, 1000);
+`,
+      'utf8',
+    );
+    const timeoutCliRunner = createAgentSkillsCliRunner({
+      resolveNpmCli: () => fakeTimeoutCli,
+      probeConnectivity: async () => true,
+      timeoutMs: 100,
+      env: { PATH: process.env.PATH ?? '/usr/bin', NPM_CONFIG_REGISTRY: 'https://registry.npmjs.org/' },
+    });
+    const runTimeout = createAgentSkillsRunner({
+      homeDir: root,
+      preferNative: false,
+      timeoutMs: 100,
+      runCli: timeoutCliRunner,
+    });
+    const timeoutRes = await runTimeout({ action: AGENT_SKILLS_ACTION.ADD, source: 'https://gitlab.com/team/slow-timeout', opId: 'op-tree-timeout' });
+    expect(timeoutRes).toMatchObject({ ok: false, error: AGENT_SKILLS_ERROR.TIMEOUT, opId: 'op-tree-timeout' });
+    const timedOutGrandPid = Number(await readFsFile(readyFile2, 'utf8'));
+    await new Promise((r) => setTimeout(r, 400));
+    await expect(readFsFile(delayedWriteFile2, 'utf8')).rejects.toThrow();
+    expect(() => process.kill(timedOutGrandPid, 0)).toThrow();
+  });
+
+  it('refuses cancellation during non-cancellable delayed disk rename commit and retains activeOps until settled', async () => {
+    const root = await home();
+    const { mkdir: fsMkdir, rename: fsRename } = await import('node:fs/promises');
+    const { gzipSync } = await import('node:zlib');
+
+    const header = Buffer.alloc(512, 0);
+    const body = Buffer.from('---\nname: locked-commit\ndescription: Delayed rename\n---\n# Locked\n', 'utf8');
+    Buffer.from('repo-main/skills/locked-commit/SKILL.md').copy(header, 0);
+    Buffer.from('0000644\0').copy(header, 100);
+    Buffer.from('0000000\0').copy(header, 108);
+    Buffer.from('0000000\0').copy(header, 116);
+    Buffer.from(body.length.toString(8).padStart(11, '0') + '\0').copy(header, 124);
+    Buffer.from('00000000000\0').copy(header, 136);
+    header[156] = '0'.charCodeAt(0);
+    Buffer.from('        ').copy(header, 148);
+    Buffer.from('ustar\0').copy(header, 257);
+    Buffer.from('00').copy(header, 263);
+    let cksum = 0;
+    for (const b of header) cksum += b;
+    Buffer.from(cksum.toString(8).padStart(6, '0') + '\0 ').copy(header, 148);
+    const pad = Buffer.alloc((512 - (body.length % 512)) % 512, 0);
+    const tgz = gzipSync(Buffer.concat([header, body, pad, Buffer.alloc(1024, 0)]));
+
+    let renameStarted!: () => void;
+    let releaseRename!: () => void;
+    const gateRename = new Promise<void>((r) => { renameStarted = r; });
+
+    const run = createAgentSkillsRunner({
+      homeDir: root,
+      fetchImpl: (async () => new Response(tgz, { status: 200 })) as unknown as typeof fetch,
+      fsOps: {
+        mkdir: fsMkdir,
+        rename: async (from, to) => {
+          if (String(to).endsWith('locked-commit') && !String(to).includes('.tmp-install')) {
+            renameStarted();
+            await new Promise<void>((r) => { releaseRename = r; });
+          }
+          await fsRename(from, to);
+        },
+      },
+      env: {},
+    });
+
+    const addPromise = run({ action: AGENT_SKILLS_ACTION.ADD, source: 'owner/commit-test', names: ['locked-commit'], opId: 'op-commit-1' });
+    await gateRename;
+
+    // Entering commitSkillTransactions marks op nonCancellable and keeps activeOps populated until rename completes
+    expect(run.cancel?.('op-commit-1')).toMatchObject({ ok: false, error: AGENT_SKILLS_ERROR.BUSY, opId: 'op-commit-1' });
+    const cancelCmdRes = await run({ action: AGENT_SKILLS_ACTION.CANCEL, opId: 'op-commit-1' });
+    expect(cancelCmdRes).toMatchObject({ ok: false, error: AGENT_SKILLS_ERROR.BUSY, opId: 'op-commit-1' });
+    expect(run.getActiveOps().map((o) => o.opId)).toContain('op-commit-1');
+
+    releaseRename();
+    const addRes = await addPromise;
+    expect(addRes.ok).toBe(true);
+    expect(addRes.skills.some((s) => s.name === 'locked-commit')).toBe(true);
+    expect(run.getActiveOps()).toEqual([]);
   });
 
   it('answers an invalid run request without running anything', async () => {

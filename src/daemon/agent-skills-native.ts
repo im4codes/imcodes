@@ -113,6 +113,7 @@ export interface AgentSkillsNativeOptions {
   signal?: AbortSignal;
   onProgress?: (progress: AgentSkillsNativeProgress) => void;
   runWithCommitLock?: <T>(fn: () => Promise<T>) => Promise<T>;
+  onBeforeCommit?: () => boolean;
   fsOps?: NativeFsOps;
 }
 
@@ -1952,6 +1953,7 @@ async function runNativeRemove(
     signal?: AbortSignal;
     onProgress?: (progress: AgentSkillsNativeProgress) => void;
     runWithCommitLock?: <T>(fn: () => Promise<T>) => Promise<T>;
+    onBeforeCommit?: () => boolean;
   } = {},
 ): Promise<AgentSkillsNativeResult> {
   const fsOps = opts.fsOps ?? {};
@@ -2005,6 +2007,11 @@ async function runNativeRemove(
     const removeLockKeys = uniqueNames.filter((n) => Object.prototype.hasOwnProperty.call(lockData.skills, n));
     if (removeTargets.length === 0 && removeLockKeys.length === 0) {
       return { ok: true, output: 'No matching installed skills found.' };
+    }
+
+    throwIfAborted(opts.signal);
+    if (opts.onBeforeCommit && !opts.onBeforeCommit()) {
+      throw new NativeSkillError(AGENT_SKILLS_ERROR.CANCELLED, 'Skills operation cancelled.');
     }
 
     await withTransactionStagingRoot(agentsDir, '.tmp-remove', fsOps, async (stagingRoot) => {
@@ -2063,6 +2070,20 @@ function buildUpdateSourceFromLock(entry: Record<string, unknown>): {
   return { source: rawSource || candidate, ...(rawSourceUrl ? { sourceUrl: rawSourceUrl } : {}), parsed };
 }
 
+function lockTargetMatchesSnapshot(
+  originalEntry: Record<string, unknown>,
+  latestEntry: Record<string, unknown> | undefined,
+): boolean {
+  if (!latestEntry) return false;
+  const norm = (val: unknown): string => (typeof val === 'string' ? val.trim() : '');
+  return (
+    norm(originalEntry.source) === norm(latestEntry.source)
+    && norm(originalEntry.sourceType) === norm(latestEntry.sourceType)
+    && norm(originalEntry.sourceUrl) === norm(latestEntry.sourceUrl)
+    && (normalizeLockSkillPath(originalEntry.skillPath) ?? '') === (normalizeLockSkillPath(latestEntry.skillPath) ?? '')
+  );
+}
+
 async function runNativeUpdate(
   names: readonly string[] | undefined,
   opts: {
@@ -2076,6 +2097,7 @@ async function runNativeUpdate(
     stallTimeoutMs?: number;
     onProgress?: (progress: AgentSkillsNativeProgress) => void;
     runWithCommitLock?: <T>(fn: () => Promise<T>) => Promise<T>;
+    onBeforeCommit?: () => boolean;
     fsOps?: NativeFsOps;
   },
 ): Promise<AgentSkillsNativeResult> {
@@ -2112,6 +2134,7 @@ async function runNativeUpdate(
     updateTargets: Array<{ targetName: string; lockEntry: Record<string, unknown> }>;
   }>();
   const fallbackNames: string[] = [];
+  const initialTargetSnapshots = new Map<string, Record<string, unknown>>();
 
   for (const name of targets) {
     const entry = lockData.skills[name];
@@ -2162,6 +2185,7 @@ async function runNativeUpdate(
       groups.set(key, group);
     }
     group.updateTargets.push({ targetName: name, lockEntry: entry });
+    initialTargetSnapshots.set(name, entry);
   }
 
   if (groups.size === 0 && fallbackNames.length > 0) {
@@ -2202,6 +2226,23 @@ async function runNativeUpdate(
       throwIfAborted(opts.signal);
       opts.onProgress?.({ phase: AGENT_SKILL_OP_PHASE.INSTALLING });
       const latestLockData = await readLockFileStrict(lockPath, realHome, opts.fsOps);
+      const lstatFn = opts.fsOps?.lstat ?? lstat;
+      for (const plan of allPlans) {
+        const initialEntry = initialTargetSnapshots.get(plan.skillName);
+        const latestEntry = latestLockData.skills[plan.skillName];
+        if (!initialEntry || !lockTargetMatchesSnapshot(initialEntry, latestEntry)) {
+          throw new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, `skill_update_conflict:${plan.skillName}`);
+        }
+        try {
+          await lstatFn(join(skillsDir, plan.skillName));
+        } catch {
+          throw new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, `skill_update_conflict:${plan.skillName}`);
+        }
+      }
+      throwIfAborted(opts.signal);
+      if (opts.onBeforeCommit && !opts.onBeforeCommit()) {
+        throw new NativeSkillError(AGENT_SKILLS_ERROR.CANCELLED, 'Skills operation cancelled.');
+      }
       await commitSkillTransactions({
         agentsDir,
         skillsDir,
@@ -2272,6 +2313,7 @@ export async function runAgentSkillsNative(
         signal,
         onProgress: options.onProgress,
         runWithCommitLock: withCommitLock,
+        onBeforeCommit: options.onBeforeCommit,
       });
     }
 
@@ -2287,6 +2329,7 @@ export async function runAgentSkillsNative(
         stallTimeoutMs: options.stallTimeoutMs,
         onProgress: options.onProgress,
         runWithCommitLock: withCommitLock,
+        onBeforeCommit: options.onBeforeCommit,
         fsOps: options.fsOps,
       });
     }
@@ -2333,6 +2376,10 @@ export async function runAgentSkillsNative(
           throwIfAborted(signal);
           options.onProgress?.({ phase: AGENT_SKILL_OP_PHASE.INSTALLING });
           const latestLockData = await readLockFileStrict(lockPath, realHome, options.fsOps);
+          throwIfAborted(signal);
+          if (options.onBeforeCommit && !options.onBeforeCommit()) {
+            throw new NativeSkillError(AGENT_SKILLS_ERROR.CANCELLED, 'Skills operation cancelled.');
+          }
           await commitSkillTransactions({
             agentsDir,
             skillsDir,
