@@ -679,7 +679,7 @@ const contracts: Contract[] = [
       },
       {
         path: 'web/src/remote-desktop-client.ts',
-        needle: 'const sdp = await this.createAndCommitLocalOffer(peer, { iceRestart: true });',
+        needle: 'const sdp = await this.createAndCommitLocalOffer(peer, { iceRestart: true }, signalingEpoch);',
         minimum: 2,
       },
       {
