@@ -17072,7 +17072,7 @@ done
             bus_verify_pending: false,
         };
         crate::remote_desktop::linux_desktop::write_linux_desktop_a11y_repair_state_under(
-            Path::new("/"),
+            &state_dir,
             &crate::remote_desktop::linux_desktop::resolve_linux_desktop_a11y_repair_state_path(
                 &state_dir,
             ),

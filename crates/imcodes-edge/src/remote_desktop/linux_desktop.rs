@@ -4010,26 +4010,29 @@ ExecStart=/usr/bin/Xvfb :98 -screen 0 1600x900x24 -nolisten tcp -ac
     fn bus_socket_liveness_rejects_stale_closed_socket_and_bad_dir_mode() {
         use std::os::unix::net::UnixListener;
 
-        let dir = TempDirGuard::create_private("imcodes_bus_live_").unwrap();
-        let rt_dir = dir.path().join("imcodes-desktop");
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let base_dir = std::env::temp_dir().join(format!("icb_{short_id}"));
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let rt_dir = base_dir.join("r");
         std::fs::create_dir_all(&rt_dir).unwrap();
         std::fs::set_permissions(&rt_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let sock_path = rt_dir.join("bus");
 
         let listener = UnixListener::bind(&sock_path).unwrap();
         let cur_uid = unsafe { libc::geteuid() };
-        assert!(is_live_bus_unix_socket_under(dir.path(), &sock_path, Some(cur_uid)));
+        assert!(is_live_bus_unix_socket_under(&base_dir, &sock_path, Some(cur_uid)));
 
         // Non-0700 runtime dir MUST fail closed (matching OCU runtime dir contract)
         std::fs::set_permissions(&rt_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(!is_live_bus_unix_socket_under(dir.path(), &sock_path, Some(cur_uid)));
+        assert!(!is_live_bus_unix_socket_under(&base_dir, &sock_path, Some(cur_uid)));
         std::fs::set_permissions(&rt_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(is_live_bus_unix_socket_under(dir.path(), &sock_path, Some(cur_uid)));
+        assert!(is_live_bus_unix_socket_under(&base_dir, &sock_path, Some(cur_uid)));
 
         // Drop listener while stale socket file stays on disk (ECONNREFUSED 111) -> MUST return false!
         drop(listener);
         assert!(sock_path.exists());
-        assert!(!is_live_bus_unix_socket_under(dir.path(), &sock_path, Some(cur_uid)));
+        assert!(!is_live_bus_unix_socket_under(&base_dir, &sock_path, Some(cur_uid)));
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 
     #[test]
