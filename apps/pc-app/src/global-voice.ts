@@ -315,14 +315,43 @@ export function resolveGlobalVoiceOverlayIconPath(options?: {
 export const WIN_OVERLAY_WIDTH = 344;
 export const WIN_OVERLAY_MIN_ACTIVE_WIDTH = 440;
 export const WIN_OVERLAY_MAX_WIDTH = 680;
+export const WIN_OVERLAY_SPLIT_MAX_WIDTH = 820;
 export const WIN_OVERLAY_HEIGHT = 68;
 export const WIN_OVERLAY_MAX_HEIGHT = GLOBAL_VOICE_OVERLAY_MAX_HEIGHT;
 const WIN_OVERLAY_EDGE_MARGIN = 16;
 const WIN_OVERLAY_BOTTOM_MARGIN = 28;
 const WIN_OVERLAY_HEADER_OVERHEAD_HEIGHT = 47;
-const WIN_OVERLAY_FOOTER_HEIGHT = 22;
-const WIN_OVERLAY_LINE_HEIGHT_PX = 17;
+const WIN_OVERLAY_FOOTER_HEIGHT = 24;
+const WIN_OVERLAY_LINE_HEIGHT_PX = 20;
+const WIN_OVERLAY_SPLIT_MIN_AVAIL_WIDTH = 520;
 const WIN_OVERLAY_BAR_COUNT = 16;
+
+export interface VoiceHudHintItem {
+  key: string;
+  label: string;
+}
+
+export function buildVoiceHudHintItems(
+  locale: PcAppLocale | string | undefined,
+  hasTarget: boolean,
+  previewExpanded: boolean,
+): VoiceHudHintItem[] {
+  if (hasTarget) {
+    return [
+      { key: 'Space', label: tPcApp(locale, 'voiceHud.keycap.paste') },
+      { key: '2×Tab', label: tPcApp(locale, 'voiceHud.keycap.send') },
+      {
+        key: 'Tab',
+        label: tPcApp(locale, previewExpanded ? 'voiceHud.keycap.collapse' : 'voiceHud.keycap.preview'),
+      },
+      { key: 'Esc', label: tPcApp(locale, 'voiceHud.keycap.cancel') },
+    ];
+  }
+  return [
+    { key: 'Space', label: tPcApp(locale, 'voiceHud.keycap.paste') },
+    { key: 'Esc', label: tPcApp(locale, 'voiceHud.keycap.cancel') },
+  ];
+}
 
 export interface WinOverlayLayoutOptions {
   hasFooterHint?: boolean;
@@ -381,12 +410,13 @@ export function computeWinOverlayLayout(
   const availWidth =
     workAreaWidth !== null
       ? Math.max(160, workAreaWidth - WIN_OVERLAY_EDGE_MARGIN * 2)
-      : WIN_OVERLAY_MAX_WIDTH;
-  const maxWidth = Math.min(WIN_OVERLAY_MAX_WIDTH, availWidth);
+      : WIN_OVERLAY_SPLIT_MAX_WIDTH;
+  const maxSingleWidth = Math.min(WIN_OVERLAY_MAX_WIDTH, availWidth);
+  const maxSplitWidth = Math.min(WIN_OVERLAY_SPLIT_MAX_WIDTH, availWidth);
   const preferredBaseWidth = options?.hasActiveSession || options?.hasFooterHint
     ? WIN_OVERLAY_MIN_ACTIVE_WIDTH
     : WIN_OVERLAY_WIDTH;
-  const minWidth = Math.min(preferredBaseWidth, maxWidth);
+  const minWidth = Math.min(preferredBaseWidth, maxSingleWidth);
   const effectiveCap =
     workAreaHeight !== null
       ? Math.min(
@@ -399,7 +429,10 @@ export function computeWinOverlayLayout(
   const baseHeight = WIN_OVERLAY_HEIGHT + footerHeight;
   const minHeight = Math.min(baseHeight, effectiveCap);
 
-  const recentMessages = Array.isArray(options?.recentMessages) ? options.recentMessages : [];
+  const recentMessages =
+    options?.hasActiveSession === false
+      ? []
+      : (Array.isArray(options?.recentMessages) ? options.recentMessages : []);
   const previewExpanded = options?.previewExpanded === true;
   const shownMessages = previewExpanded
     ? recentMessages
@@ -408,8 +441,77 @@ export function computeWinOverlayLayout(
         return latestAssistant ? [latestAssistant] : [];
       })();
   const hasContext = shownMessages.length > 0;
+  const isSplit = hasContext && availWidth >= WIN_OVERLAY_SPLIT_MIN_AVAIL_WIDTH;
 
   const trimmed = typeof text === 'string' ? text.trim() : '';
+
+  if (isSplit) {
+    let maxTextPx = 0;
+    if (trimmed.length > 0) {
+      for (const line of trimmed.split(/\r?\n/)) {
+        const linePx = Math.ceil(measureWinOverlayLineUnits(line) * 7.4);
+        if (linePx > maxTextPx) maxTextPx = linePx;
+      }
+    }
+    let maxCtxPx = 0;
+    for (const msg of shownMessages) {
+      if (!msg) continue;
+      const px = Math.ceil((measureWinOverlayLineUnits(msg.text) + 6) * 6.3);
+      if (px > maxCtxPx) maxCtxPx = px;
+    }
+
+    const leftDesired = Math.min(400, Math.max(280, maxTextPx + 64));
+    const rightBaseMin = previewExpanded ? (maxTextPx > 320 ? 420 : 320) : 260;
+    const rightDesired = Math.min(420, Math.max(rightBaseMin, maxCtxPx + 44));
+    const desiredTotalWidth = Math.max(
+      Math.min(640, maxSplitWidth),
+      leftDesired + rightDesired,
+    );
+    const width = Math.min(maxSplitWidth, Math.max(Math.min(540, maxSplitWidth), desiredTotalWidth));
+    const leftWidth = Math.max(230, Math.min(400, Math.round(width * 0.46)));
+    const rightWidth = Math.max(230, width - leftWidth);
+    const leftInnerWidth = Math.max(140, leftWidth - 48);
+    const rightInnerWidth = Math.max(140, rightWidth - 28);
+
+    const footerLines = options?.hasFooterHint ? (leftWidth < 310 ? 2 : 1) : 0;
+    const splitFooterHeight = footerLines > 0 ? footerLines * 20 + 4 : 0;
+    const leftChromeHeight = 24 + 28 + 8 + 16 + (splitFooterHeight > 0 ? 8 + splitFooterHeight : 0);
+
+    let wrappedTextLines = 1;
+    if (trimmed.length > 0) {
+      wrappedTextLines = 0;
+      for (const line of trimmed.split(/\r?\n/)) {
+        const linePx = measureWinOverlayLineUnits(line) * 7.4 * 1.06;
+        wrappedTextLines += Math.max(1, Math.ceil(linePx / leftInnerWidth));
+      }
+    }
+    const desiredLeftHeight = leftChromeHeight + Math.max(1, wrappedTextLines) * WIN_OVERLAY_LINE_HEIGHT_PX;
+
+    let totalCtxLines = 0;
+    for (const msg of shownMessages) {
+      const units = measureWinOverlayLineUnits(msg.text) + 5;
+      totalCtxLines += Math.max(1, Math.ceil((units * 6.2 * 1.06) / rightInnerWidth));
+    }
+    const rawCtxHeight = 8 + totalCtxLines * 16 + Math.max(0, shownMessages.length - 1) * 5;
+    const rightHeaderAndPad = 24 + 26 + 8;
+    const expandedCtxCap = Math.max(72, Math.floor((effectiveCap - rightHeaderAndPad) * 0.85));
+    const collapsedCtxCap = Math.max(44, Math.min(80, rawCtxHeight));
+    const ctxCap = previewExpanded ? Math.min(expandedCtxCap, Math.max(88, Math.floor(effectiveCap * 0.72))) : collapsedCtxCap;
+    const desiredRightHeight = rightHeaderAndPad + Math.min(ctxCap, rawCtxHeight);
+
+    const height = Math.max(minHeight, Math.min(effectiveCap, Math.max(132, desiredLeftHeight, desiredRightHeight)));
+    const textMaxHeight = Math.max(36, height - leftChromeHeight);
+    const contextMaxHeight = Math.max(44, Math.min(ctxCap, height - rightHeaderAndPad));
+
+    if (!workArea) {
+      return { width, height, textMaxHeight, contextMaxHeight };
+    }
+    const x = Math.round(workArea.x + Math.max(0, (workArea.width - width) / 2));
+    const rawY = workArea.y + workArea.height - height - WIN_OVERLAY_BOTTOM_MARGIN;
+    const y = Math.round(Math.max(workArea.y + 8, Math.min(rawY, workArea.y + workArea.height - height)));
+    return { x, y, width, height, textMaxHeight, contextMaxHeight };
+  }
+
   let width = minWidth;
   if (trimmed.length > 0 || hasContext) {
     const charPx = 6.8;
@@ -427,7 +529,7 @@ export function computeWinOverlayLayout(
         if (px > maxSingleLinePx) maxSingleLinePx = px;
       }
     }
-    width = Math.max(minWidth, Math.min(maxWidth, maxSingleLinePx + 36));
+    width = Math.max(minWidth, Math.min(maxSingleWidth, maxSingleLinePx + 36));
   }
 
   const contentWidth = Math.max(120, width - 32);
@@ -453,9 +555,10 @@ export function computeWinOverlayLayout(
     }
   }
 
+  const singleLineHeightPx = 17;
   const overheadWithContextAndFooter =
     WIN_OVERLAY_HEADER_OVERHEAD_HEIGHT + footerHeight + (contextHeight > 0 ? contextHeight + 6 : 0);
-  let height = Math.min(effectiveCap, Math.max(minHeight, overheadWithContextAndFooter + (trimmed.length > 0 ? WIN_OVERLAY_LINE_HEIGHT_PX + 4 : 0)));
+  let height = Math.min(effectiveCap, Math.max(minHeight, overheadWithContextAndFooter + (trimmed.length > 0 ? singleLineHeightPx + 4 : 0)));
   let textMaxHeight = 0;
 
   if (trimmed.length > 0) {
@@ -467,9 +570,9 @@ export function computeWinOverlayLayout(
       const linePx = units * charPx * 1.06;
       wrappedLines += Math.max(1, Math.ceil(linePx / contentWidth));
     }
-    const desiredHeight = overheadWithContextAndFooter + wrappedLines * WIN_OVERLAY_LINE_HEIGHT_PX + 4;
+    const desiredHeight = overheadWithContextAndFooter + wrappedLines * singleLineHeightPx + 4;
     height = Math.max(minHeight, Math.min(effectiveCap, desiredHeight));
-    textMaxHeight = Math.max(WIN_OVERLAY_LINE_HEIGHT_PX, height - overheadWithContextAndFooter);
+    textMaxHeight = Math.max(singleLineHeightPx, height - overheadWithContextAndFooter);
   }
 
   if (!workArea) {
@@ -521,24 +624,56 @@ export function buildWinOverlayDataUri(iconPath: string | null): string {
   .pill {
     box-sizing: border-box;
     width: 100%; height: 100%;
+    padding: 0;
+    border-radius: 18px;
+    background: rgba(15, 23, 42, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .pill.split {
+    flex-direction: row; align-items: stretch;
+  }
+  .left-pane {
+    width: 100%; height: 100%; box-sizing: border-box;
     padding: 10px 14px;
-    border-radius: 16px;
-    background: rgba(15, 23, 42, 0.92);
-    border: 1px solid rgba(148, 163, 184, 0.24);
-    display: flex; flex-direction: column; justify-content: center; gap: 4px;
+    display: flex; flex-direction: column; justify-content: center; gap: 6px; min-width: 0;
+  }
+  .pill.split .left-pane {
+    flex: 0 0 46%; width: auto; min-width: 220px; max-width: 400px;
+    padding: 12px 14px;
+    justify-content: space-between; gap: 8px;
+    background: linear-gradient(160deg, rgba(30, 41, 59, 0.45) 0%, rgba(15, 23, 42, 0.28) 100%);
+    border-right: 1px solid rgba(255, 255, 255, 0.08);
+  }
+  .right-pane {
+    display: none; flex: 1 1 auto; min-width: 0; height: 100%; box-sizing: border-box;
+    padding: 12px 14px; flex-direction: column; gap: 8px;
+  }
+  .pill.split .right-pane {
+    display: flex;
   }
   .header {
     display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; flex-shrink: 0;
   }
+  .right-header {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-width: 0; flex-shrink: 0;
+  }
+  .recent-context-label {
+    font-size: 10.5px; font-weight: 600; color: rgba(148, 163, 184, 0.85);
+    white-space: nowrap; flex-shrink: 0;
+  }
   .logo { width: 24px; height: 24px; border-radius: 7px; flex-shrink: 0; object-fit: cover; }
   .dot { width: 8px; height: 8px; border-radius: 9999px; flex-shrink: 0; background: #f59e0b; }
-  .dot.listening { background: #22d3ee; }
-  .title { flex: 0 1 auto; min-width: 0; font-size: 12px; font-weight: 600; color: #f8fafc; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dot.listening { background: #22d3ee; box-shadow: 0 0 8px rgba(34, 211, 238, 0.55); }
+  .title { flex: 0 1 auto; min-width: 0; font-size: 12.5px; font-weight: 600; color: #f8fafc; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .session-pill {
-    display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 220px;
-    padding: 2px 8px; border-radius: 9999px; background: rgba(30, 41, 59, 0.9);
-    border: 1px solid rgba(148, 163, 184, 0.22); font-size: 11px; color: #e2e8f0;
-    margin-left: auto; flex-shrink: 1;
+    display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 240px;
+    padding: 3px 10px; border-radius: 9999px; background: rgba(30, 41, 59, 0.92);
+    border: 1px solid rgba(148, 163, 184, 0.24); font-size: 11px; font-weight: 500; color: #e2e8f0;
+    margin-left: auto; flex-shrink: 0;
+  }
+  .pill.split .right-header .session-pill {
+    margin-left: 0; flex-shrink: 1;
   }
   .session-pill.empty { opacity: 0.7; }
   .session-dot { width: 6px; height: 6px; border-radius: 9999px; flex-shrink: 0; background: #94a3b8; }
@@ -549,50 +684,82 @@ export function buildWinOverlayDataUri(iconPath: string | null): string {
   .session-dot.stopped { background: #64748b; }
   .session-text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .context {
-    display: none; flex-direction: column; gap: 4px; width: 100%; box-sizing: border-box;
-    padding: 6px 8px; border-radius: 8px; background: rgba(255, 255, 255, 0.05);
-    border: 1px solid rgba(148, 163, 184, 0.14); overflow-y: auto; scrollbar-width: none; flex-shrink: 0;
+    display: none; flex-direction: column; gap: 5px; width: 100%; box-sizing: border-box;
+    padding: 4px 0 2px; border: none; background: transparent;
+    overflow-y: auto; scrollbar-width: none; flex: 1 1 auto; min-height: 0;
+    -webkit-mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.32) 0%, #000000 18%, #000000 100%);
+    mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.32) 0%, #000000 18%, #000000 100%);
   }
   .context.visible { display: flex; }
   .context::-webkit-scrollbar { display: none; }
-  .ctx-row { font-size: 11px; line-height: 15px; color: #94a3b8; overflow-wrap: anywhere; word-break: break-word; }
+  .ctx-row { font-size: 11.5px; line-height: 16px; color: #cbd5e1; overflow-wrap: anywhere; word-break: break-word; }
   .ctx-row.collapsed {
     display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
   }
   .ctx-role { font-weight: 600; margin-right: 4px; }
   .ctx-role.assistant { color: #6ee7b7; }
   .ctx-role.user { color: #93c5fd; }
-  .text {
-    font-size: 12px; line-height: 17px; color: #f1f5f9;
-    white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
-    overflow-y: auto; scrollbar-width: none; width: 100%;
+  .live-box {
+    display: flex; align-items: flex-start; gap: 6px; width: 100%; box-sizing: border-box;
+    padding: 8px 10px; border-radius: 12px;
+    background: rgba(15, 23, 42, 0.70);
+    border: 1px solid rgba(34, 211, 238, 0.36);
+    flex: 1 1 auto; min-height: 0;
   }
-  .text:empty { display: none; }
+  .live-box.hidden { display: none; }
+  .text {
+    font-size: 14.5px; line-height: 20px; font-weight: 500; color: #f8fafc;
+    white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
+    overflow-y: auto; scrollbar-width: none; width: 100%; flex: 1 1 auto;
+  }
   .text::-webkit-scrollbar { display: none; }
+  .caret {
+    display: inline-block; width: 2px; height: 15px; border-radius: 1px;
+    background: #22d3ee; box-shadow: 0 0 8px rgba(34, 211, 238, 0.7);
+    margin-left: 3px; vertical-align: -2px; flex-shrink: 0;
+  }
   .footer {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px;
     font-size: 10.5px; line-height: 14px; color: #94a3b8;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 0;
+    min-width: 0; flex-shrink: 0;
   }
   .footer:empty { display: none; }
-  .bars { display: flex; align-items: center; gap: 2px; height: 24px; flex-shrink: 0; }
+  .hint-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+  .kbd {
+    display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 5px;
+    background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.14);
+    font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+    font-size: 10px; font-weight: 600; color: #e2e8f0; line-height: 14px;
+  }
+  .hint-lbl { font-size: 10.5px; font-weight: 600; color: #94a3b8; }
+  .bars { display: flex; align-items: center; gap: 2px; height: 22px; flex-shrink: 0; margin-left: auto; }
   .bar { width: 3px; height: 4px; border-radius: 9999px; background: linear-gradient(180deg, #34d399 0%, #22d3ee 100%); opacity: 0.6; transition: height 60ms ease-out; }
 </style>
 </head>
 <body>
-  <div class="pill">
-    <div class="header">
-      <img class="logo" src="${imgUrl}" alt="" />
-      <span id="dot" class="dot"></span>
-      <div id="title" class="title"></div>
-      <div id="session-pill" class="session-pill empty">
-        <span id="session-dot" class="session-dot"></span>
-        <span id="session-text" class="session-text"></span>
+  <div id="pill" class="pill">
+    <div id="left-pane" class="left-pane">
+      <div id="left-header" class="header">
+        <img class="logo" src="${imgUrl}" alt="" />
+        <span id="dot" class="dot"></span>
+        <div id="title" class="title"></div>
+        <div id="session-pill" class="session-pill empty">
+          <span id="session-dot" class="session-dot"></span>
+          <span id="session-text" class="session-text"></span>
+        </div>
+        <div id="bars" class="bars"></div>
       </div>
-      <div id="bars" class="bars"></div>
+      <div id="live-box" class="live-box hidden">
+        <div id="text" class="text"></div>
+      </div>
+      <div id="footer" class="footer"></div>
     </div>
-    <div id="context" class="context"></div>
-    <div id="text" class="text"></div>
-    <div id="footer" class="footer"></div>
+    <div id="right-pane" class="right-pane">
+      <div id="right-header" class="right-header">
+        <span id="recent-context-label" class="recent-context-label"></span>
+      </div>
+      <div id="context" class="context"></div>
+    </div>
   </div>
   <script>
     const BAR_COUNT = ${WIN_OVERLAY_BAR_COUNT};
@@ -606,17 +773,23 @@ export function buildWinOverlayDataUri(iconPath: string | null): string {
     let tick = 0;
     window.__imcodesWinVoiceOverlayUpdate = function(payload) {
       if (!payload || typeof payload !== 'object') return;
+      const pill = document.getElementById('pill');
+      const leftHeader = document.getElementById('left-header');
+      const rightHeader = document.getElementById('right-header');
+      const recentCtxLabel = document.getElementById('recent-context-label');
       const dot = document.getElementById('dot');
       const title = document.getElementById('title');
       const sessionPill = document.getElementById('session-pill');
       const sessionDot = document.getElementById('session-dot');
       const sessionText = document.getElementById('session-text');
       const contextEl = document.getElementById('context');
+      const liveBox = document.getElementById('live-box');
       const text = document.getElementById('text');
       const footer = document.getElementById('footer');
 
       dot.className = payload.state === 'listening' ? 'dot listening' : 'dot';
       title.textContent = typeof payload.title === 'string' ? payload.title : '';
+      recentCtxLabel.textContent = typeof payload.recentContextLabel === 'string' ? payload.recentContextLabel : '';
 
       const active = payload.activeSession && typeof payload.activeSession === 'object' ? payload.activeSession : null;
       if (active && typeof active.label === 'string' && active.label) {
@@ -645,7 +818,16 @@ export function buildWinOverlayDataUri(iconPath: string | null): string {
           }
         }
       }
-      if (shown.length > 0) {
+      const hasContext = shown.length > 0;
+      const overlayWidth = typeof payload.overlayWidth === 'number' ? payload.overlayWidth : ${WIN_OVERLAY_SPLIT_MIN_AVAIL_WIDTH};
+      const isSplit = hasContext && overlayWidth >= ${WIN_OVERLAY_SPLIT_MIN_AVAIL_WIDTH};
+      pill.className = isSplit ? 'pill split' : 'pill';
+      if (isSplit) {
+        rightHeader.insertBefore(sessionPill, recentCtxLabel);
+      } else {
+        leftHeader.insertBefore(sessionPill, barsEl);
+      }
+      if (hasContext) {
         for (const msg of shown) {
           const row = document.createElement('div');
           row.className = expanded ? 'ctx-row' : 'ctx-row collapsed';
@@ -671,6 +853,16 @@ export function buildWinOverlayDataUri(iconPath: string | null): string {
 
       const nextText = typeof payload.text === 'string' ? payload.text : '';
       text.textContent = nextText;
+      if (payload.state === 'listening' && (isSplit || nextText.length > 0)) {
+        const caret = document.createElement('span');
+        caret.className = 'caret';
+        text.appendChild(caret);
+      }
+      if (nextText.length > 0 || isSplit) {
+        liveBox.className = 'live-box';
+      } else {
+        liveBox.className = 'live-box hidden';
+      }
       if (typeof payload.textMaxHeight === 'number' && payload.textMaxHeight > 0) {
         text.style.maxHeight = payload.textMaxHeight + 'px';
       } else {
@@ -680,7 +872,25 @@ export function buildWinOverlayDataUri(iconPath: string | null): string {
         text.scrollTop = text.scrollHeight;
       }
 
-      footer.textContent = typeof payload.hintText === 'string' ? payload.hintText : '';
+      footer.innerHTML = '';
+      if (Array.isArray(payload.hintItems) && payload.hintItems.length > 0) {
+        for (const item of payload.hintItems) {
+          if (!item || typeof item.key !== 'string' || typeof item.label !== 'string') continue;
+          const wrap = document.createElement('span');
+          wrap.className = 'hint-item';
+          const kbd = document.createElement('kbd');
+          kbd.className = 'kbd';
+          kbd.textContent = item.key;
+          const lbl = document.createElement('span');
+          lbl.className = 'hint-lbl';
+          lbl.textContent = item.label;
+          wrap.appendChild(kbd);
+          wrap.appendChild(lbl);
+          footer.appendChild(wrap);
+        }
+      } else {
+        footer.textContent = typeof payload.hintText === 'string' ? payload.hintText : '';
+      }
       const level = payload.state === 'listening' ? Math.max(0, Math.min(1, Number(payload.level) || 0)) : 0;
       history.shift();
       history.push(level);
@@ -1003,6 +1213,7 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
       }
       pushWinOverlayPayload(win, {
         ...payload,
+        overlayWidth: bounds.width,
         textMaxHeight: bounds.textMaxHeight,
         contextMaxHeight: bounds.contextMaxHeight,
       });
@@ -1063,7 +1274,9 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
       noSessionLabel: tPcApp(locale, 'voiceHud.noActiveSession'),
       previewExpanded,
       recentMessages,
+      recentContextLabel: tPcApp(locale, 'voiceHud.recentContext'),
       hintText: tPcApp(locale, hintKey),
+      hintItems: buildVoiceHudHintItems(locale, Boolean(activeTarget), previewExpanded),
     });
   };
 

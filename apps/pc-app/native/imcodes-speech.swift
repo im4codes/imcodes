@@ -7,6 +7,7 @@ import CoreGraphics
 import CoreMedia
 import Foundation
 import IOKit
+import QuartzCore
 import Speech
 
 private let outputLock = NSLock()
@@ -1226,20 +1227,33 @@ struct OverlayActiveSessionInfo {
   let stateLabel: String
 }
 
+struct OverlayHintItem {
+  let key: String
+  let label: String
+}
+
 final class GlobalVoiceOverlayController {
   private let minPanelWidth: CGFloat = 440
   private let maxPanelWidth: CGFloat = 680
+  private let maxSplitPanelWidth: CGFloat = 820
+  private let splitMinAvailWidth: CGFloat = 520
   private let maxPanelHeightCap: CGFloat = 580
   private let basePanelHeight: CGFloat = 68
-  private let footerHeight: CGFloat = 18
+  private let footerHeight: CGFloat = 20
   private let headerHeight: CGFloat = 28
-  private let textFont = NSFont.systemFont(ofSize: 12.5, weight: .regular)
-  private let contextFont = NSFont.systemFont(ofSize: 11.0, weight: .regular)
-  private let contextRoleFont = NSFont.systemFont(ofSize: 11.0, weight: .semibold)
-  private let hintFont = NSFont.systemFont(ofSize: 10.5, weight: .regular)
+  private let textFont = NSFont.systemFont(ofSize: 14.0, weight: .medium)
+  private let contextFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+  private let contextRoleFont = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+  private let hintFont = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+  private let hintKeyFont = NSFont.monospacedSystemFont(ofSize: 10.0, weight: .semibold)
   private let barCount = 16
 
   private let panel: NSPanel
+  private let leftPaneView = NSView()
+  private let dividerView = NSView()
+  private let rightPaneView = NSView()
+  private let recentContextTitleLabel = NSTextField(labelWithString: "")
+
   private let logoView = NSImageView()
   private let dotView = NSView()
   private let titleLabel = NSTextField(labelWithString: "")
@@ -1252,10 +1266,14 @@ final class GlobalVoiceOverlayController {
   private let contextBoxView = NSView()
   private let contextScrollView = NSScrollView()
   private let contextTextView = NSTextView()
+  private let contextFadeMaskLayer = CAGradientLayer()
 
+  private let dictationBoxView = NSView()
+  private let dictationCaretView = NSView()
   private let dictationScrollView = NSScrollView()
   private let dictationTextView = NSTextView()
 
+  private let hintBadgesContainer = NSView()
   private let hintLabel = NSTextField(labelWithString: "")
 
   private var tickCount = 0
@@ -1302,35 +1320,50 @@ final class GlobalVoiceOverlayController {
 
     let container = NSView(frame: NSRect(x: 0, y: 0, width: minPanelWidth, height: basePanelHeight))
     container.wantsLayer = true
-    container.layer?.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 0.92).cgColor
-    container.layer?.cornerRadius = 16
+    container.layer?.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 0.95).cgColor
+    container.layer?.cornerRadius = 18
     container.layer?.borderWidth = 1
-    container.layer?.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.16).cgColor
+    container.layer?.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.12).cgColor
+    container.layer?.masksToBounds = true
     p.contentView = container
+
+    leftPaneView.wantsLayer = true
+    leftPaneView.layer?.backgroundColor = NSColor(calibratedRed: 0.11, green: 0.16, blue: 0.23, alpha: 0.36).cgColor
+    container.addSubview(leftPaneView)
+
+    dividerView.wantsLayer = true
+    dividerView.layer?.backgroundColor = NSColor(calibratedWhite: 1.0, alpha: 0.08).cgColor
+    dividerView.isHidden = true
+    container.addSubview(dividerView)
+
+    rightPaneView.wantsLayer = true
+    rightPaneView.layer?.backgroundColor = NSColor.clear.cgColor
+    rightPaneView.isHidden = true
+    container.addSubview(rightPaneView)
 
     logoView.imageScaling = .scaleProportionallyUpOrDown
     logoView.wantsLayer = true
     logoView.layer?.cornerRadius = 7
     logoView.layer?.masksToBounds = true
     logoView.isHidden = true
-    container.addSubview(logoView)
+    leftPaneView.addSubview(logoView)
 
     dotView.wantsLayer = true
     dotView.layer?.cornerRadius = 4
     dotView.layer?.backgroundColor = NSColor.systemOrange.cgColor
-    container.addSubview(dotView)
+    leftPaneView.addSubview(dotView)
 
     titleLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
     titleLabel.textColor = NSColor(calibratedWhite: 0.98, alpha: 1.0)
     titleLabel.lineBreakMode = .byTruncatingTail
-    container.addSubview(titleLabel)
+    leftPaneView.addSubview(titleLabel)
 
     sessionPillView.wantsLayer = true
-    sessionPillView.layer?.cornerRadius = 9
-    sessionPillView.layer?.backgroundColor = NSColor(calibratedRed: 0.12, green: 0.16, blue: 0.24, alpha: 0.9).cgColor
+    sessionPillView.layer?.cornerRadius = 11
+    sessionPillView.layer?.backgroundColor = NSColor(calibratedRed: 0.12, green: 0.16, blue: 0.24, alpha: 0.92).cgColor
     sessionPillView.layer?.borderWidth = 1
-    sessionPillView.layer?.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.14).cgColor
-    container.addSubview(sessionPillView)
+    sessionPillView.layer?.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.16).cgColor
+    leftPaneView.addSubview(sessionPillView)
 
     sessionDotView.wantsLayer = true
     sessionDotView.layer?.cornerRadius = 3
@@ -1338,7 +1371,7 @@ final class GlobalVoiceOverlayController {
     sessionPillView.addSubview(sessionDotView)
 
     sessionLabel.font = NSFont.systemFont(ofSize: 11.0, weight: .medium)
-    sessionLabel.textColor = NSColor(calibratedRed: 0.88, green: 0.92, blue: 0.98, alpha: 0.95)
+    sessionLabel.textColor = NSColor(calibratedRed: 0.89, green: 0.93, blue: 0.98, alpha: 0.96)
     sessionLabel.lineBreakMode = .byTruncatingTail
     sessionPillView.addSubview(sessionLabel)
 
@@ -1347,18 +1380,23 @@ final class GlobalVoiceOverlayController {
       bar.wantsLayer = true
       bar.layer?.cornerRadius = 1.5
       bar.layer?.backgroundColor = NSColor(calibratedRed: 0.13, green: 0.83, blue: 0.93, alpha: 0.85).cgColor
-      container.addSubview(bar)
+      leftPaneView.addSubview(bar)
       barViews.append(bar)
       barHistory.append(0)
     }
 
+    recentContextTitleLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+    recentContextTitleLabel.textColor = NSColor(calibratedRed: 0.58, green: 0.64, blue: 0.72, alpha: 0.85)
+    recentContextTitleLabel.alignment = .right
+    recentContextTitleLabel.lineBreakMode = .byTruncatingTail
+    rightPaneView.addSubview(recentContextTitleLabel)
+
     contextBoxView.wantsLayer = true
-    contextBoxView.layer?.cornerRadius = 8
-    contextBoxView.layer?.backgroundColor = NSColor(calibratedWhite: 1.0, alpha: 0.05).cgColor
-    contextBoxView.layer?.borderWidth = 0.75
-    contextBoxView.layer?.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.10).cgColor
+    contextBoxView.layer?.cornerRadius = 0
+    contextBoxView.layer?.backgroundColor = NSColor.clear.cgColor
+    contextBoxView.layer?.borderWidth = 0
     contextBoxView.isHidden = true
-    container.addSubview(contextBoxView)
+    rightPaneView.addSubview(contextBoxView)
 
     GlobalVoiceOverlayController.configureScrollTextContainer(
       scrollView: contextScrollView,
@@ -1366,20 +1404,36 @@ final class GlobalVoiceOverlayController {
     )
     contextBoxView.addSubview(contextScrollView)
 
+    dictationBoxView.wantsLayer = true
+    dictationBoxView.layer?.cornerRadius = 12
+    dictationBoxView.layer?.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 0.72).cgColor
+    dictationBoxView.layer?.borderWidth = 1
+    dictationBoxView.layer?.borderColor = NSColor(calibratedRed: 0.13, green: 0.83, blue: 0.93, alpha: 0.36).cgColor
+    dictationBoxView.isHidden = true
+    leftPaneView.addSubview(dictationBoxView)
+
+    dictationCaretView.wantsLayer = true
+    dictationCaretView.layer?.cornerRadius = 1
+    dictationCaretView.layer?.backgroundColor = NSColor(calibratedRed: 0.13, green: 0.83, blue: 0.93, alpha: 0.95).cgColor
+    dictationCaretView.isHidden = true
+    dictationBoxView.addSubview(dictationCaretView)
+
     GlobalVoiceOverlayController.configureScrollTextContainer(
       scrollView: dictationScrollView,
       textView: dictationTextView
     )
     dictationTextView.isRichText = false
     dictationTextView.font = textFont
-    dictationTextView.textColor = NSColor(calibratedRed: 0.95, green: 0.97, blue: 1.0, alpha: 0.98)
-    dictationScrollView.isHidden = true
-    container.addSubview(dictationScrollView)
+    dictationTextView.textColor = NSColor(calibratedRed: 0.97, green: 0.98, blue: 1.0, alpha: 0.98)
+    dictationScrollView.isHidden = false
+    dictationBoxView.addSubview(dictationScrollView)
+
+    leftPaneView.addSubview(hintBadgesContainer)
 
     hintLabel.font = hintFont
     hintLabel.textColor = NSColor(calibratedRed: 0.58, green: 0.64, blue: 0.72, alpha: 0.95)
     hintLabel.lineBreakMode = .byTruncatingTail
-    container.addSubview(hintLabel)
+    leftPaneView.addSubview(hintLabel)
 
     applyIconPath(initialIconPath)
   }
@@ -1419,12 +1473,12 @@ final class GlobalVoiceOverlayController {
   private func makeDictationAttributedString(_ text: String) -> NSAttributedString {
     let para = NSMutableParagraphStyle()
     para.lineBreakMode = .byWordWrapping
-    para.lineSpacing = 2.0
+    para.lineSpacing = 2.5
     return NSAttributedString(
       string: text,
       attributes: [
         .font: textFont,
-        .foregroundColor: NSColor(calibratedRed: 0.95, green: 0.97, blue: 1.0, alpha: 0.98),
+        .foregroundColor: NSColor(calibratedRed: 0.97, green: 0.98, blue: 1.0, alpha: 0.98),
         .paragraphStyle: para,
       ]
     )
@@ -1450,8 +1504,8 @@ final class GlobalVoiceOverlayController {
     let result = NSMutableAttributedString()
     let para = NSMutableParagraphStyle()
     para.lineBreakMode = previewExpanded ? .byWordWrapping : .byTruncatingTail
-    para.lineSpacing = 1.5
-    para.paragraphSpacing = previewExpanded ? 3.5 : 0.0
+    para.lineSpacing = 2.0
+    para.paragraphSpacing = previewExpanded ? 5.0 : 0.0
 
     for (idx, msg) in shownMessages.enumerated() {
       if idx > 0 {
@@ -1474,7 +1528,7 @@ final class GlobalVoiceOverlayController {
         string: msg.text,
         attributes: [
           .font: contextFont,
-          .foregroundColor: NSColor(calibratedRed: 0.67, green: 0.73, blue: 0.82, alpha: 0.96),
+          .foregroundColor: NSColor(calibratedRed: 0.80, green: 0.84, blue: 0.90, alpha: 0.96),
           .paragraphStyle: para,
         ]
       ))
@@ -1497,7 +1551,7 @@ final class GlobalVoiceOverlayController {
     }
   }
 
-  private static func scrollTextViewToBottom(scrollView: NSScrollView, textView: NSTextView, contentWidth: CGFloat) {
+  private static func scrollTextViewToBottom(scrollView: NSScrollView, textView: NSTextView, contentWidth: CGFloat) -> CGFloat {
     textView.textContainer?.containerSize = NSSize(width: max(40.0, contentWidth), height: CGFloat.greatestFiniteMagnitude)
     if let manager = textView.layoutManager, let container = textView.textContainer {
       manager.ensureLayout(for: container)
@@ -1507,6 +1561,124 @@ final class GlobalVoiceOverlayController {
       let maxOffset = max(0.0, targetHeight - scrollView.contentView.bounds.height)
       scrollView.contentView.scroll(to: NSPoint(x: 0, y: maxOffset))
       scrollView.reflectScrolledClipView(scrollView.contentView)
+      return usedHeight
+    }
+    return 0
+  }
+
+  private func updateContextTopFadeMask(viewportHeight: CGFloat, contentHeight: CGFloat) {
+    guard viewportHeight > 20.0, contentHeight > viewportHeight + 2.0 else {
+      contextBoxView.layer?.mask = nil
+      return
+    }
+    contextFadeMaskLayer.isGeometryFlipped = false
+    contextFadeMaskLayer.frame = contextBoxView.bounds
+    let fadeStart = max(0.62, 1.0 - (18.0 / Double(viewportHeight)))
+    contextFadeMaskLayer.colors = [
+      NSColor.black.cgColor,
+      NSColor.black.cgColor,
+      NSColor(calibratedWhite: 0.0, alpha: 0.28).cgColor,
+    ]
+    contextFadeMaskLayer.locations = [0.0, NSNumber(value: fadeStart), 1.0]
+    contextFadeMaskLayer.startPoint = CGPoint(x: 0.5, y: 0.0)
+    contextFadeMaskLayer.endPoint = CGPoint(x: 0.5, y: 1.0)
+    contextBoxView.layer?.mask = contextFadeMaskLayer
+  }
+
+  private func layoutHintKeycaps(_ hintItems: [OverlayHintItem], maxWidth: CGFloat) -> CGFloat {
+    for sub in hintBadgesContainer.subviews {
+      sub.removeFromSuperview()
+    }
+    guard !hintItems.isEmpty, maxWidth > 60 else { return 0 }
+
+    struct MeasuredHintChip {
+      let key: String
+      let label: String
+      let keyW: CGFloat
+      let labelW: CGFloat
+      let totalW: CGFloat
+    }
+
+    let keyAttrs: [NSAttributedString.Key: Any] = [.font: hintKeyFont]
+    let lblAttrs: [NSAttributedString.Key: Any] = [.font: hintFont]
+    var chips: [MeasuredHintChip] = []
+    for item in hintItems {
+      let kw = ceil((item.key as NSString).size(withAttributes: keyAttrs).width) + 12.0
+      let lw = ceil((item.label as NSString).size(withAttributes: lblAttrs).width) + 4.0
+      chips.append(MeasuredHintChip(key: item.key, label: item.label, keyW: kw, labelW: lw, totalW: kw + 4.0 + lw))
+    }
+
+    var rows: [[MeasuredHintChip]] = [[]]
+    var rowWidth: CGFloat = 0
+    for chip in chips {
+      let gap: CGFloat = rows[rows.count - 1].isEmpty ? 0.0 : 10.0
+      if !rows[rows.count - 1].isEmpty && rowWidth + gap + chip.totalW > maxWidth {
+        rows.append([chip])
+        rowWidth = chip.totalW
+      } else {
+        rows[rows.count - 1].append(chip)
+        rowWidth += gap + chip.totalW
+      }
+    }
+
+    let rowH: CGFloat = 18.0
+    let rowGap: CGFloat = 4.0
+    let totalH = CGFloat(rows.count) * rowH + CGFloat(max(0, rows.count - 1)) * rowGap
+    hintBadgesContainer.frame = NSRect(x: 0, y: 0, width: maxWidth, height: totalH)
+
+    for (rowIdx, row) in rows.enumerated() {
+      let y = totalH - CGFloat(rowIdx + 1) * rowH - CGFloat(rowIdx) * rowGap
+      var x: CGFloat = 0
+      for chip in row {
+        let capView = NSView(frame: NSRect(x: x, y: y, width: chip.keyW, height: rowH))
+        capView.wantsLayer = true
+        capView.layer?.cornerRadius = 5
+        capView.layer?.backgroundColor = NSColor(calibratedWhite: 1.0, alpha: 0.08).cgColor
+        capView.layer?.borderWidth = 1
+        capView.layer?.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.14).cgColor
+
+        let keyField = NSTextField(labelWithString: chip.key)
+        keyField.font = hintKeyFont
+        keyField.textColor = NSColor(calibratedRed: 0.89, green: 0.91, blue: 0.94, alpha: 0.98)
+        keyField.alignment = .center
+        keyField.frame = NSRect(x: 0, y: 2, width: chip.keyW, height: 14)
+        capView.addSubview(keyField)
+        hintBadgesContainer.addSubview(capView)
+
+        let lblField = NSTextField(labelWithString: chip.label)
+        lblField.font = hintFont
+        lblField.textColor = NSColor(calibratedRed: 0.58, green: 0.64, blue: 0.72, alpha: 0.96)
+        lblField.frame = NSRect(x: x + chip.keyW + 4.0, y: y + 1.5, width: chip.labelW, height: 15)
+        hintBadgesContainer.addSubview(lblField)
+
+        x += chip.totalW + 10.0
+      }
+    }
+    return totalH
+  }
+
+  private func positionSessionPill(in targetParent: NSView, x: CGFloat, y: CGFloat, maxPillWidth: CGFloat) {
+    if sessionPillView.superview !== targetParent {
+      sessionPillView.removeFromSuperview()
+      targetParent.addSubview(sessionPillView)
+    }
+    let sessionTextWidth = (sessionLabel.stringValue as NSString).size(withAttributes: [.font: sessionLabel.font!]).width
+    let labelLeft: CGFloat = 19.0
+    let cellPad: CGFloat = 6.0
+    let rightPad: CGFloat = 10.0
+    let desiredPillWidth = min(maxPillWidth, max(80.0, labelLeft + ceil(sessionTextWidth) + cellPad + rightPad))
+    if maxPillWidth >= 60.0 && !sessionLabel.stringValue.isEmpty {
+      sessionPillView.isHidden = false
+      sessionPillView.frame = NSRect(x: x, y: y, width: desiredPillWidth, height: 22.0)
+      sessionDotView.frame = NSRect(x: 8.0, y: 8.0, width: 6.0, height: 6.0)
+      sessionLabel.frame = NSRect(
+        x: labelLeft,
+        y: 3.0,
+        width: max(20.0, desiredPillWidth - labelLeft - (rightPad - 2.0)),
+        height: 16.0
+      )
+    } else {
+      sessionPillView.isHidden = true
     }
   }
 
@@ -1527,7 +1699,9 @@ final class GlobalVoiceOverlayController {
     noSessionLabel: String = "",
     previewExpanded: Bool = false,
     recentMessages: [OverlayContextMessageItem] = [],
-    hintText: String = ""
+    hintText: String = "",
+    recentContextLabel: String = "",
+    hintItems: [OverlayHintItem] = []
   ) {
     applyIconPath(iconPath)
     titleLabel.stringValue = title
@@ -1565,17 +1739,208 @@ final class GlobalVoiceOverlayController {
 
     let screenFrame = targetScreen()?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
     let availMaxWidth = max(220.0, screenFrame.width - 48.0)
-    let upperWidth = min(maxPanelWidth, availMaxWidth)
-    let lowerWidth = min(minPanelWidth, upperWidth)
-    let contentLeftX: CGFloat = 14.0
-    let headerTextStartX: CGFloat = hasLogo ? 48.0 : 14.0
-    let horizontalMargins = contentLeftX * 2.0
 
     let shownMessages = activeSession != nil
       ? visibleContextMessages(messages: recentMessages, previewExpanded: previewExpanded)
       : []
     let hasContext = !shownMessages.isEmpty
+    let isSplit = hasContext && availMaxWidth >= splitMinAvailWidth
     let hasText = !trimmedText.isEmpty
+
+    let panelMaxHeight = min(
+      maxPanelHeightCap,
+      max(basePanelHeight, min(floor(screenFrame.height * 0.65), screenFrame.height - 48.0))
+    )
+
+    let useKeycapHints = !hintItems.isEmpty
+    let hasHint = useKeycapHints || !hintText.isEmpty
+
+    let contextAttr = hasContext
+      ? makeContextAttributedString(shownMessages: shownMessages, previewExpanded: previewExpanded)
+      : NSAttributedString()
+    let dictationAttr = hasText ? makeDictationAttributedString(trimmedText) : NSAttributedString()
+
+    if isSplit {
+      let splitUpperWidth = min(maxSplitPanelWidth, availMaxWidth)
+      let ctxFontAttrs: [NSAttributedString.Key: Any] = [.font: contextFont]
+      let textAttrs: [NSAttributedString.Key: Any] = [.font: textFont]
+
+      var widestText: CGFloat = 0
+      if hasText {
+        for line in trimmedText.components(separatedBy: .newlines) {
+          let w = (line as NSString).size(withAttributes: textAttrs).width
+          if w > widestText { widestText = w }
+        }
+      }
+      var widestCtx: CGFloat = 0
+      for msg in shownMessages {
+        let lineStr = msg.roleLabel.isEmpty ? msg.text : "\(msg.roleLabel): \(msg.text)"
+        let w = (lineStr as NSString).size(withAttributes: ctxFontAttrs).width
+        if w > widestCtx { widestCtx = w }
+      }
+
+      let leftDesired = min(400.0, max(280.0, ceil(widestText) + 64.0))
+      let rightBaseMin: CGFloat = previewExpanded ? (widestText > 320.0 ? 420.0 : 320.0) : 260.0
+      let rightDesired = min(420.0, max(rightBaseMin, ceil(widestCtx) + 44.0))
+      let desiredTotalWidth = max(min(640.0, splitUpperWidth), leftDesired + rightDesired)
+      let currentWidth = min(splitUpperWidth, max(min(540.0, splitUpperWidth), desiredTotalWidth))
+      let leftWidth = max(230.0, min(400.0, round(currentWidth * 0.46)))
+      let rightWidth = max(230.0, currentWidth - leftWidth - 1.0)
+      let leftInnerW = max(140.0, leftWidth - 28.0)
+      let rightInnerW = max(140.0, rightWidth - 28.0)
+
+      let effectiveFooterH: CGFloat
+      if useKeycapHints {
+        effectiveFooterH = layoutHintKeycaps(hintItems, maxWidth: leftInnerW)
+        hintLabel.isHidden = true
+      } else if hasHint {
+        hintBadgesContainer.isHidden = true
+        hintLabel.isHidden = false
+        hintLabel.stringValue = hintText
+        effectiveFooterH = footerHeight
+      } else {
+        hintBadgesContainer.isHidden = true
+        hintLabel.isHidden = true
+        effectiveFooterH = 0
+      }
+
+      let leftPadTop: CGFloat = 12.0
+      let leftPadBottom: CGFloat = 10.0
+      let leftFooterSpace: CGFloat = effectiveFooterH > 0 ? (effectiveFooterH + 8.0) : 0.0
+      let leftStaticChrome = leftPadTop + headerHeight + 8.0 + 16.0 + leftFooterSpace + leftPadBottom
+
+      let measuredTextH = hasText ? measureAttributedHeight(dictationAttr, maxWidth: max(80.0, leftInnerW - 20.0)) : 20.0
+      let desiredLeftHeight = leftStaticChrome + max(22.0, measuredTextH)
+
+      let rightHeaderH: CGFloat = 24.0
+      let rightStaticChrome: CGFloat = 12.0 + rightHeaderH + 8.0 + 12.0
+      let measuredCtxH = measureAttributedHeight(contextAttr, maxWidth: rightInnerW) + 4.0
+      let ctxCap = previewExpanded
+        ? max(72.0, min(floor((panelMaxHeight - rightStaticChrome) * 0.85), floor(panelMaxHeight * 0.72)))
+        : max(44.0, min(80.0, measuredCtxH))
+      let desiredRightHeight = rightStaticChrome + min(ctxCap, measuredCtxH)
+
+      let totalHeight = min(
+        panelMaxHeight,
+        max(132.0, max(desiredLeftHeight, desiredRightHeight))
+      )
+      reposition(width: currentWidth, height: totalHeight, in: screenFrame)
+
+      leftPaneView.frame = NSRect(x: 0, y: 0, width: leftWidth, height: totalHeight)
+      leftPaneView.layer?.backgroundColor = NSColor(calibratedRed: 0.11, green: 0.16, blue: 0.23, alpha: 0.38).cgColor
+      dividerView.isHidden = false
+      dividerView.frame = NSRect(x: leftWidth, y: 10.0, width: 1.0, height: max(20.0, totalHeight - 20.0))
+      rightPaneView.isHidden = false
+      rightPaneView.frame = NSRect(x: leftWidth + 1.0, y: 0, width: rightWidth, height: totalHeight)
+
+      // Left Header
+      let topRowY = totalHeight - leftPadTop - headerHeight
+      let leftHeaderTextStartX: CGFloat = hasLogo ? 48.0 : 14.0
+      if hasLogo {
+        logoView.frame = NSRect(x: 14.0, y: topRowY + 1.0, width: 26.0, height: 26.0)
+      }
+      dotView.frame = NSRect(x: leftHeaderTextStartX, y: topRowY + 10.0, width: 8.0, height: 8.0)
+      let barsWidth = CGFloat(barCount) * 5.0
+      let barsStartX = leftWidth - 14.0 - barsWidth
+      let titleX = leftHeaderTextStartX + 13.0
+      let titleW = min(max(52.0, barsStartX - titleX - 6.0), max(52.0, (title as NSString).size(withAttributes: [.font: titleLabel.font!]).width + 6.0))
+      titleLabel.frame = NSRect(x: titleX, y: topRowY + 5.0, width: titleW, height: 18.0)
+
+      for i in 0..<barCount {
+        let bar = barViews[i]
+        bar.isHidden = !showBars
+        if showBars {
+          let sample = barHistory[i]
+          let centerDist = abs(Double(i) - Double(barCount - 1) / 2.0) / (Double(barCount - 1) / 2.0)
+          let envelope = 1.0 - centerDist * 0.25
+          let jitter = sample > 0.01 ? (0.85 + 0.15 * sin(Double(tickCount + i) * 0.9)) : 1.0
+          let h = CGFloat(round(4.0 + min(1.0, sample * envelope * jitter) * 18.0))
+          let y = topRowY + (headerHeight - h) / 2.0
+          bar.frame = NSRect(x: barsStartX + CGFloat(i) * 5.0, y: y, width: 2.5, height: h)
+          bar.layer?.opacity = sample > 0.02 ? 1.0 : 0.45
+        }
+      }
+
+      // Left Footer
+      if useKeycapHints {
+        hintBadgesContainer.isHidden = false
+        hintBadgesContainer.frame = NSRect(x: 14.0, y: leftPadBottom, width: leftInnerW, height: effectiveFooterH)
+      } else if hasHint {
+        hintLabel.frame = NSRect(x: 14.0, y: leftPadBottom, width: leftInnerW, height: effectiveFooterH)
+      }
+
+      // Left Dictation Box
+      let boxBottomY = leftPadBottom + leftFooterSpace
+      let boxTopY = topRowY - 8.0
+      let boxH = max(36.0, boxTopY - boxBottomY)
+      let dictInnerW = max(80.0, leftInnerW - 20.0)
+      dictationBoxView.isHidden = false
+      dictationBoxView.frame = NSRect(x: 14.0, y: boxBottomY, width: leftInnerW, height: boxH)
+      dictationScrollView.frame = NSRect(x: 10.0, y: 8.0, width: dictInnerW, height: max(18.0, boxH - 16.0))
+      if hasText {
+        dictationCaretView.isHidden = true
+        dictationTextView.textStorage?.setAttributedString(dictationAttr)
+        _ = GlobalVoiceOverlayController.scrollTextViewToBottom(
+          scrollView: dictationScrollView,
+          textView: dictationTextView,
+          contentWidth: dictInnerW
+        )
+      } else {
+        dictationTextView.textStorage?.setAttributedString(NSAttributedString())
+        if state == "listening" {
+          dictationCaretView.isHidden = false
+          dictationCaretView.frame = NSRect(x: 10.0, y: max(8.0, boxH - 24.0), width: 2.0, height: 15.0)
+        } else {
+          dictationCaretView.isHidden = true
+        }
+      }
+
+      // Right Header (session pill left + recentContextTitleLabel right)
+      let rightTopRowY = totalHeight - 12.0 - 24.0
+      let recentW: CGFloat = recentContextLabel.isEmpty
+        ? 0.0
+        : min(140.0, ceil((recentContextLabel as NSString).size(withAttributes: [.font: recentContextTitleLabel.font!]).width) + 4.0)
+      if recentW > 0 {
+        recentContextTitleLabel.isHidden = false
+        recentContextTitleLabel.stringValue = recentContextLabel
+        recentContextTitleLabel.frame = NSRect(x: rightWidth - 14.0 - recentW, y: rightTopRowY + 3.0, width: recentW, height: 16.0)
+      } else {
+        recentContextTitleLabel.isHidden = true
+        recentContextTitleLabel.stringValue = ""
+      }
+      let maxRightPillW = max(80.0, rightInnerW - (recentW > 0 ? recentW + 8.0 : 0.0))
+      positionSessionPill(in: rightPaneView, x: 14.0, y: rightTopRowY + 1.0, maxPillWidth: maxRightPillW)
+
+      // Right Borderless Context Stream with conditional Top Fade
+      if contextBoxView.superview !== rightPaneView {
+        contextBoxView.removeFromSuperview()
+        rightPaneView.addSubview(contextBoxView)
+      }
+      let ctxH = max(24.0, rightTopRowY - 8.0 - 12.0)
+      contextBoxView.isHidden = false
+      contextBoxView.layer?.backgroundColor = NSColor.clear.cgColor
+      contextBoxView.layer?.borderWidth = 0
+      contextBoxView.layer?.cornerRadius = 0
+      contextBoxView.frame = NSRect(x: 14.0, y: 12.0, width: rightInnerW, height: ctxH)
+      contextScrollView.frame = contextBoxView.bounds
+      contextTextView.textStorage?.setAttributedString(contextAttr)
+      let usedCtxH = GlobalVoiceOverlayController.scrollTextViewToBottom(
+        scrollView: contextScrollView,
+        textView: contextTextView,
+        contentWidth: rightInnerW
+      )
+      updateContextTopFadeMask(viewportHeight: ctxH, contentHeight: usedCtxH)
+
+      panel.orderFrontRegardless()
+      return
+    }
+
+    // Single-column compact fallback (!hasContext or narrow < splitMinAvailWidth)
+    let upperWidth = min(maxPanelWidth, availMaxWidth)
+    let lowerWidth = min(minPanelWidth, upperWidth)
+    let contentLeftX: CGFloat = 14.0
+    let headerTextStartX: CGFloat = hasLogo ? 48.0 : 14.0
+    let horizontalMargins = contentLeftX * 2.0
     var currentWidth = lowerWidth
 
     if hasText || hasContext {
@@ -1595,24 +1960,30 @@ final class GlobalVoiceOverlayController {
           if w > widestLine { widestLine = w }
         }
       }
-      let desiredWidth = ceil(widestLine) + horizontalMargins + 24.0
+      let desiredWidth = ceil(widestLine) + horizontalMargins + 28.0
       currentWidth = min(upperWidth, max(lowerWidth, desiredWidth))
     }
 
     let bodyWidth = max(140.0, currentWidth - horizontalMargins)
-    let panelMaxHeight = min(
-      maxPanelHeightCap,
-      max(basePanelHeight, min(floor(screenFrame.height * 0.65), screenFrame.height - 48.0))
-    )
-    let hasHint = !hintText.isEmpty
-    let effectiveFooterHeight: CGFloat = hasHint ? footerHeight : 0.0
+    let effectiveFooterH: CGFloat
+    if useKeycapHints {
+      effectiveFooterH = layoutHintKeycaps(hintItems, maxWidth: bodyWidth)
+      hintLabel.isHidden = true
+    } else if hasHint {
+      hintBadgesContainer.isHidden = true
+      hintLabel.isHidden = false
+      hintLabel.stringValue = hintText
+      effectiveFooterH = footerHeight
+    } else {
+      hintBadgesContainer.isHidden = true
+      hintLabel.isHidden = true
+      effectiveFooterH = 0
+    }
+
     let verticalPadding: CGFloat = 10.0 + 10.0
-    let fixedChromeHeight = verticalPadding + headerHeight + (hasHint ? (6.0 + effectiveFooterHeight) : 0.0)
+    let fixedChromeHeight = verticalPadding + headerHeight + (effectiveFooterH > 0 ? (6.0 + effectiveFooterH) : 0.0)
     let availBodyHeight = max(24.0, panelMaxHeight - fixedChromeHeight)
 
-    let contextAttr = hasContext
-      ? makeContextAttributedString(shownMessages: shownMessages, previewExpanded: previewExpanded)
-      : NSAttributedString()
     var contextHeight: CGFloat = 0.0
     if hasContext {
       let innerContextWidth = max(120.0, bodyWidth - 16.0)
@@ -1626,14 +1997,13 @@ final class GlobalVoiceOverlayController {
       }
     }
 
-    let dictationAttr = hasText ? makeDictationAttributedString(trimmedText) : NSAttributedString()
     var dictationHeight: CGFloat = 0.0
     if hasText {
-      let measuredText = measureAttributedHeight(dictationAttr, maxWidth: bodyWidth)
+      let measuredText = measureAttributedHeight(dictationAttr, maxWidth: max(100.0, bodyWidth - 20.0))
       let ctxGap: CGFloat = hasContext ? 6.0 : 0.0
       let headerGap: CGFloat = 6.0
-      let remainingForText = max(20.0, availBodyHeight - headerGap - contextHeight - ctxGap)
-      dictationHeight = min(remainingForText, max(20.0, measuredText + 4.0))
+      let remainingForText = max(24.0, availBodyHeight - headerGap - contextHeight - ctxGap - 14.0)
+      dictationHeight = min(remainingForText, max(24.0, measuredText + 16.0))
     }
 
     var bodyUsedHeight: CGFloat = 0.0
@@ -1650,7 +2020,15 @@ final class GlobalVoiceOverlayController {
     )
     reposition(width: currentWidth, height: totalHeight, in: screenFrame)
 
-    // Top row layout
+    leftPaneView.frame = NSRect(x: 0, y: 0, width: currentWidth, height: totalHeight)
+    leftPaneView.layer?.backgroundColor = NSColor.clear.cgColor
+    dividerView.isHidden = true
+    rightPaneView.isHidden = true
+    if contextBoxView.superview !== leftPaneView {
+      contextBoxView.removeFromSuperview()
+      leftPaneView.addSubview(contextBoxView)
+    }
+
     let topRowY = totalHeight - 10.0 - headerHeight
     if hasLogo {
       logoView.frame = NSRect(x: 14, y: topRowY + 1.0, width: 26, height: 26)
@@ -1665,16 +2043,7 @@ final class GlobalVoiceOverlayController {
 
     let pillX = titleX + titleWidth + 8.0
     let maxPillWidth = max(60.0, barsStartX - pillX - 8.0)
-    let sessionTextWidth = (sessionLabel.stringValue as NSString).size(withAttributes: [.font: sessionLabel.font!]).width
-    let desiredPillWidth = min(maxPillWidth, max(76.0, sessionTextWidth + 24.0))
-    if maxPillWidth >= 60.0 && !sessionLabel.stringValue.isEmpty {
-      sessionPillView.isHidden = false
-      sessionPillView.frame = NSRect(x: pillX, y: topRowY + 4.0, width: desiredPillWidth, height: 20)
-      sessionDotView.frame = NSRect(x: 7, y: 7, width: 6, height: 6)
-      sessionLabel.frame = NSRect(x: 17, y: 2, width: max(20.0, desiredPillWidth - 23.0), height: 15)
-    } else {
-      sessionPillView.isHidden = true
-    }
+    positionSessionPill(in: leftPaneView, x: pillX, y: topRowY + 3.0, maxPillWidth: maxPillWidth)
 
     for i in 0..<barCount {
       let bar = barViews[i]
@@ -1691,53 +2060,58 @@ final class GlobalVoiceOverlayController {
       }
     }
 
-    // Bottom hint bar
-    if hasHint {
-      hintLabel.isHidden = false
-      hintLabel.stringValue = hintText
-      hintLabel.frame = NSRect(x: contentLeftX, y: 8.0, width: bodyWidth, height: effectiveFooterHeight)
-    } else {
-      hintLabel.isHidden = true
-      hintLabel.stringValue = ""
+    if useKeycapHints {
+      hintBadgesContainer.isHidden = false
+      hintBadgesContainer.frame = NSRect(x: contentLeftX, y: 8.0, width: bodyWidth, height: effectiveFooterH)
+    } else if hasHint {
+      hintLabel.frame = NSRect(x: contentLeftX, y: 8.0, width: bodyWidth, height: effectiveFooterH)
     }
 
-    // Middle stack from topRowY downward
     var cursorTopY = topRowY
+    recentContextTitleLabel.isHidden = true
     if hasContext {
       cursorTopY -= 6.0
       let ctxY = cursorTopY - contextHeight
       contextBoxView.isHidden = false
+      contextBoxView.layer?.backgroundColor = NSColor.clear.cgColor
+      contextBoxView.layer?.borderWidth = 0
       contextBoxView.frame = NSRect(x: contentLeftX, y: ctxY, width: bodyWidth, height: contextHeight)
-      let innerW = max(120.0, bodyWidth - 16.0)
-      let innerH = max(14.0, contextHeight - 10.0)
-      contextScrollView.frame = NSRect(x: 8.0, y: 5.0, width: innerW, height: innerH)
+      let innerW = max(120.0, bodyWidth - 8.0)
+      let innerH = max(14.0, contextHeight - 4.0)
+      contextScrollView.frame = NSRect(x: 4.0, y: 2.0, width: innerW, height: innerH)
       contextTextView.textStorage?.setAttributedString(contextAttr)
-      GlobalVoiceOverlayController.scrollTextViewToBottom(
+      let usedCtxH = GlobalVoiceOverlayController.scrollTextViewToBottom(
         scrollView: contextScrollView,
         textView: contextTextView,
         contentWidth: innerW
       )
+      updateContextTopFadeMask(viewportHeight: innerH, contentHeight: usedCtxH)
       cursorTopY = ctxY
     } else {
       contextBoxView.isHidden = true
+      contextBoxView.layer?.mask = nil
       contextTextView.textStorage?.setAttributedString(NSAttributedString())
     }
 
     if hasText {
       cursorTopY -= 6.0
-      let minTextY = hasHint ? (8.0 + effectiveFooterHeight + 4.0) : 8.0
+      let minTextY = effectiveFooterH > 0 ? (8.0 + effectiveFooterH + 4.0) : 8.0
       let textY = max(minTextY, cursorTopY - dictationHeight)
-      let actualTextH = max(18.0, cursorTopY - textY)
-      dictationScrollView.isHidden = false
-      dictationScrollView.frame = NSRect(x: contentLeftX, y: textY, width: bodyWidth, height: actualTextH)
+      let actualTextH = max(24.0, cursorTopY - textY)
+      let innerDictW = max(100.0, bodyWidth - 20.0)
+      dictationBoxView.isHidden = false
+      dictationBoxView.frame = NSRect(x: contentLeftX, y: textY, width: bodyWidth, height: actualTextH)
+      dictationCaretView.isHidden = true
+      dictationScrollView.frame = NSRect(x: 10.0, y: 7.0, width: innerDictW, height: max(18.0, actualTextH - 14.0))
       dictationTextView.textStorage?.setAttributedString(dictationAttr)
-      GlobalVoiceOverlayController.scrollTextViewToBottom(
+      _ = GlobalVoiceOverlayController.scrollTextViewToBottom(
         scrollView: dictationScrollView,
         textView: dictationTextView,
-        contentWidth: bodyWidth
+        contentWidth: innerDictW
       )
     } else {
-      dictationScrollView.isHidden = true
+      dictationBoxView.isHidden = true
+      dictationCaretView.isHidden = true
       dictationTextView.textStorage?.setAttributedString(NSAttributedString())
     }
 
@@ -1802,6 +2176,17 @@ func runOverlayCommand(args: [String]) -> Int32 {
           let noSessionLabel = (obj["noSessionLabel"] as? String) ?? ""
           let previewExpanded = (obj["previewExpanded"] as? Bool) ?? false
           let hintText = (obj["hintText"] as? String) ?? ""
+          let recentContextLabel = (obj["recentContextLabel"] as? String) ?? ""
+
+          var hintItems: [OverlayHintItem] = []
+          if let rawHints = obj["hintItems"] as? [[String: Any]] {
+            for item in rawHints {
+              if let k = item["key"] as? String, !k.isEmpty,
+                 let l = item["label"] as? String, !l.isEmpty {
+                hintItems.append(OverlayHintItem(key: k, label: l))
+              }
+            }
+          }
 
           var activeSession: OverlayActiveSessionInfo? = nil
           if let activeObj = obj["activeSession"] as? [String: Any],
@@ -1834,7 +2219,9 @@ func runOverlayCommand(args: [String]) -> Int32 {
             noSessionLabel: noSessionLabel,
             previewExpanded: previewExpanded,
             recentMessages: recentMessages,
-            hintText: hintText
+            hintText: hintText,
+            recentContextLabel: recentContextLabel,
+            hintItems: hintItems
           )
         }
       }

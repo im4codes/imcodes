@@ -215,5 +215,14 @@ describe('PC App i18n normalization, completeness, persistence, and UI localizat
       title: tPcApp('ko', 'bind.manual.noOrigin.title'),
       buttons: [tPcApp('ko', 'common.ok')],
     });
+
+    for (const locale of PC_APP_LOCALES) {
+      expect(tPcApp(locale, 'voiceHud.recentContext').trim().length).toBeGreaterThan(0);
+      expect(tPcApp(locale, 'voiceHud.keycap.paste').trim().length).toBeGreaterThan(0);
+      expect(tPcApp(locale, 'voiceHud.keycap.preview').trim().length).toBeGreaterThan(0);
+      expect(tPcApp(locale, 'voiceHud.keycap.collapse').trim().length).toBeGreaterThan(0);
+      expect(tPcApp(locale, 'voiceHud.keycap.send').trim().length).toBeGreaterThan(0);
+      expect(tPcApp(locale, 'voiceHud.keycap.cancel').trim().length).toBeGreaterThan(0);
+    }
   });
 });

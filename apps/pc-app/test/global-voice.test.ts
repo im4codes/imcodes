@@ -6,7 +6,9 @@ import { fileURLToPath } from 'node:url';
 import type { ChildProcess } from 'node:child_process';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import vm from 'node:vm';
 import {
+  buildVoiceHudHintItems,
   buildWinOverlayDataUri,
   computeWinOverlayLayout,
   createPcAppGlobalVoice,
@@ -26,9 +28,11 @@ import {
   WIN_OVERLAY_MAX_HEIGHT,
   WIN_OVERLAY_MAX_WIDTH,
   WIN_OVERLAY_MIN_ACTIVE_WIDTH,
+  WIN_OVERLAY_SPLIT_MAX_WIDTH,
   WIN_OVERLAY_WIDTH,
   type GlobalVoiceActiveTarget,
 } from '../src/global-voice.js';
+import { PC_APP_LOCALES, tPcApp } from '../src/i18n.js';
 import { createPcAppVoiceController, PC_APP_VOICE_CHANNELS } from '../src/voice-ipc.js';
 import {
   GLOBAL_VOICE_IPC_CHANNELS,
@@ -822,11 +826,21 @@ describe('createPcAppGlobalVoice', () => {
 
     expect(body).toContain('private let minPanelWidth: CGFloat = 440');
     expect(body).toContain('private let maxPanelWidth: CGFloat = 680');
+    expect(body).toContain('private let maxSplitPanelWidth: CGFloat = 820');
     expect(body).toContain('private let maxPanelHeightCap: CGFloat = 580');
+    expect(body).toContain('leftPaneView');
+    expect(body).toContain('dividerView');
+    expect(body).toContain('rightPaneView');
+    expect(body).toContain('recentContextTitleLabel');
+    expect(body).toContain('dictationBoxView');
     expect(body).toContain('dictationScrollView');
     expect(body).toContain('dictationTextView');
     expect(body).toContain('contextScrollView');
+    expect(body).toContain('contextFadeMaskLayer');
+    expect(body).toContain('CAGradientLayer');
     expect(body).toContain('sessionPillView');
+    expect(body).toContain('let cellPad: CGFloat = 6.0');
+    expect(body).toContain('hintBadgesContainer');
     expect(body).toContain('hintLabel');
     expect(body).toContain('scrollTextViewToBottom');
     expect(body).toContain('floor(screenFrame.height * 0.65)');
@@ -883,7 +897,7 @@ describe('createPcAppGlobalVoice', () => {
         { role: 'assistant', text: 'reply3' },
       ],
     });
-    expect(expandedLayout.width).toBe(WIN_OVERLAY_MAX_WIDTH);
+    expect(expandedLayout.width).toBe(WIN_OVERLAY_SPLIT_MAX_WIDTH);
     expect(expandedLayout.height).toBeGreaterThan(220);
     expect(expandedLayout.height).toBeLessThanOrEqual(580);
     expect(expandedLayout.contextMaxHeight).toBeGreaterThan(60);
@@ -1793,6 +1807,210 @@ describe('createPcAppGlobalVoice', () => {
       await voiceCtrl.dispose();
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('implements horizontal split-deck layout (Plan C), keycap badges across all 7 locales, and compact collapse when context is hidden', () => {
+    const html = decodeURIComponent(buildWinOverlayDataUri(null).replace('data:text/html;charset=utf-8,', ''));
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(html);
+    expect(scriptMatch).not.toBeNull();
+
+    interface FakeEl {
+      id: string;
+      tagName: string;
+      className: string;
+      textContent: string;
+      style: Record<string, string>;
+      scrollTop: number;
+      scrollHeight: number;
+      parentElement: FakeEl | null;
+      children: FakeEl[];
+      appendChild: (child: FakeEl) => FakeEl;
+      insertBefore: (node: FakeEl, ref: FakeEl | null) => FakeEl;
+      set innerHTML(val: string);
+      get innerHTML(): string;
+    }
+
+    const elementsById = new Map<string, FakeEl>();
+    const makeEl = (tagName: string, id = ''): FakeEl => {
+      const el: FakeEl = {
+        id,
+        tagName,
+        className: '',
+        textContent: '',
+        style: {},
+        scrollTop: 0,
+        scrollHeight: 120,
+        parentElement: null,
+        children: [],
+        appendChild(child: FakeEl) {
+          if (child.parentElement) {
+            child.parentElement.children = child.parentElement.children.filter((c) => c !== child);
+          }
+          child.parentElement = this;
+          this.children.push(child);
+          return child;
+        },
+        insertBefore(node: FakeEl, ref: FakeEl | null) {
+          if (node.parentElement) {
+            node.parentElement.children = node.parentElement.children.filter((c) => c !== node);
+          }
+          node.parentElement = this;
+          const idx = ref ? this.children.indexOf(ref) : -1;
+          if (idx >= 0) {
+            this.children.splice(idx, 0, node);
+          } else {
+            this.children.push(node);
+          }
+          return node;
+        },
+        set innerHTML(val: string) {
+          if (val === '') {
+            for (const c of this.children) c.parentElement = null;
+            this.children = [];
+            this.textContent = '';
+          }
+        },
+        get innerHTML() {
+          return this.children.map((c) => c.textContent).join('');
+        },
+      };
+      if (id) elementsById.set(id, el);
+      return el;
+    };
+
+    const pillEl = makeEl('div', 'pill');
+    const leftPane = makeEl('div', 'left-pane');
+    const leftHeader = makeEl('div', 'left-header');
+    const dotEl = makeEl('span', 'dot');
+    const titleEl = makeEl('div', 'title');
+    const sessionPill = makeEl('div', 'session-pill');
+    const sessionDot = makeEl('span', 'session-dot');
+    const sessionText = makeEl('span', 'session-text');
+    const barsEl = makeEl('div', 'bars');
+    const liveBox = makeEl('div', 'live-box');
+    const textEl = makeEl('div', 'text');
+    const footer = makeEl('div', 'footer');
+    const rightPane = makeEl('div', 'right-pane');
+    const rightHeader = makeEl('div', 'right-header');
+    const recentLabel = makeEl('span', 'recent-context-label');
+    const contextEl = makeEl('div', 'context');
+
+    pillEl.appendChild(leftPane);
+    pillEl.appendChild(rightPane);
+    leftPane.appendChild(leftHeader);
+    leftPane.appendChild(liveBox);
+    leftPane.appendChild(footer);
+    leftHeader.appendChild(dotEl);
+    leftHeader.appendChild(titleEl);
+    leftHeader.appendChild(sessionPill);
+    leftHeader.appendChild(barsEl);
+    sessionPill.appendChild(sessionDot);
+    sessionPill.appendChild(sessionText);
+    liveBox.appendChild(textEl);
+    rightPane.appendChild(rightHeader);
+    rightPane.appendChild(contextEl);
+    rightHeader.appendChild(recentLabel);
+
+    const winSandbox: Record<string, unknown> = {
+      document: {
+        getElementById: (id: string) => elementsById.get(id) ?? null,
+        createElement: (tag: string) => makeEl(tag),
+      },
+    };
+    winSandbox.window = winSandbox;
+    vm.runInNewContext(scriptMatch![1]!, winSandbox);
+    const updateFn = winSandbox.__imcodesWinVoiceOverlayUpdate as (payload: Record<string, unknown>) => void;
+
+    // 1. Split mode with active session + context -> .pill.split, session pill in #right-header, borderless top-faded #context, keycap .kbd badges
+    const hintItemsZh = buildVoiceHudHintItems('zh-CN', true, false);
+    expect(hintItemsZh.map((h) => h.key)).toEqual(['Space', '2×Tab', 'Tab', 'Esc']);
+    updateFn({
+      cmd: 'show',
+      state: 'listening',
+      title: tPcApp('zh-CN', 'voiceHud.listening'),
+      text: '正在测试左右分栏工作台显示',
+      level: 0.4,
+      overlayWidth: 760,
+      textMaxHeight: 120,
+      contextMaxHeight: 96,
+      activeSession: { label: 'cd', state: 'running', stateLabel: tPcApp('zh-CN', 'voiceHud.sessionState.running'), isSub: false },
+      noSessionLabel: tPcApp('zh-CN', 'voiceHud.noActiveSession'),
+      previewExpanded: false,
+      recentMessages: [
+        { role: 'assistant', roleLabel: tPcApp('zh-CN', 'voiceHud.role.assistant'), text: '已经完成上一轮语音验证' },
+      ],
+      recentContextLabel: tPcApp('zh-CN', 'voiceHud.recentContext'),
+      hintText: tPcApp('zh-CN', 'voiceHud.hint.withTargetCollapsed'),
+      hintItems: hintItemsZh,
+    });
+
+    expect(pillEl.className).toBe('pill split');
+    expect(sessionPill.parentElement).toBe(rightHeader);
+    expect(sessionText.textContent).toBe('cd · 运行中');
+    expect(recentLabel.textContent).toBe(tPcApp('zh-CN', 'voiceHud.recentContext'));
+    expect(liveBox.className).toBe('live-box');
+    const collectKbds = (root: FakeEl): FakeEl[] =>
+      root.children.flatMap((c) => (c.tagName === 'kbd' ? [c, ...collectKbds(c)] : collectKbds(c)));
+    expect(collectKbds(footer)).toHaveLength(4);
+    expect(html).toContain('mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.32)');
+    expect(html).not.toContain('border: 1px solid rgba(148, 163, 184, 0.14)');
+
+    // 2. Collapse back to single-column when no context / user-only collapsed / narrow workArea
+    updateFn({
+      cmd: 'show',
+      state: 'listening',
+      title: tPcApp('en', 'voiceHud.listening'),
+      text: 'Single column mode',
+      level: 0.2,
+      overlayWidth: 440,
+      textMaxHeight: 80,
+      contextMaxHeight: 0,
+      activeSession: null,
+      noSessionLabel: tPcApp('en', 'voiceHud.noActiveSession'),
+      previewExpanded: false,
+      recentMessages: [],
+      recentContextLabel: tPcApp('en', 'voiceHud.recentContext'),
+      hintText: tPcApp('en', 'voiceHud.hint.noTarget'),
+      hintItems: buildVoiceHudHintItems('en', false, false),
+    });
+    expect(pillEl.className).toBe('pill');
+    expect(sessionPill.parentElement).toBe(leftHeader);
+    expect(collectKbds(footer)).toHaveLength(2);
+
+    // 3. Narrow screen bounds never overflow horizontally & user-only collapsed / no-active-session hide context
+    const narrow360 = computeWinOverlayLayout('窄屏测试超长连续语音文本不应该超出可用宽度', { x: 0, y: 0, width: 360, height: 640 }, {
+      hasFooterHint: true,
+      hasActiveSession: true,
+      previewExpanded: true,
+      recentMessages: [{ role: 'assistant', text: 'Reply inside narrow screen fallback' }],
+    });
+    expect(narrow360.width).toBeLessThanOrEqual(360 - 32);
+
+    const narrow600 = computeWinOverlayLayout('600px split clamp test', { x: 0, y: 0, width: 600, height: 800 }, {
+      hasFooterHint: true,
+      hasActiveSession: true,
+      previewExpanded: false,
+      recentMessages: [{ role: 'assistant', text: 'Latest reply fits split' }],
+    });
+    expect(narrow600.width).toBeLessThanOrEqual(600 - 32);
+    expect(narrow600.contextMaxHeight).toBeGreaterThan(0);
+
+    const noActiveSession = computeWinOverlayLayout('dictating', { x: 0, y: 0, width: 1280, height: 800 }, {
+      hasFooterHint: true,
+      hasActiveSession: false,
+      previewExpanded: true,
+      recentMessages: [{ role: 'assistant', text: 'Should stay hidden without active session' }],
+    });
+    expect(noActiveSession.contextMaxHeight).toBe(0);
+
+    // 4. All 7 locales produce complete keycap hints & recentContext labels
+    for (const locale of PC_APP_LOCALES) {
+      expect(tPcApp(locale, 'voiceHud.recentContext').length).toBeGreaterThan(0);
+      const targetHints = buildVoiceHudHintItems(locale, true, false);
+      expect(targetHints).toHaveLength(4);
+      expect(buildVoiceHudHintItems(locale, true, true)[2]?.label).toBe(tPcApp(locale, 'voiceHud.keycap.collapse'));
+      expect(buildVoiceHudHintItems(locale, false, false)).toHaveLength(2);
     }
   });
 });
