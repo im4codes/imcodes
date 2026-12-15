@@ -1957,7 +1957,7 @@ class MacosRemoteDesktopSession::Impl final
   std::optional<common::CapturedFrame> last_captured_frame_;
   std::uint64_t last_captured_epoch_ = 0;
   std::uint64_t last_captured_shield_generation_ = 0;
-  std::uint64_t last_captured_timestamp_us_ = 0;
+  std::int64_t last_captured_timestamp_us_ = 0;
   std::uint64_t privacy_shield_generation_ = 0;
   std::atomic<std::uint64_t> captured_frames_{0};
   std::atomic<bool> privacy_shielded_{false};
