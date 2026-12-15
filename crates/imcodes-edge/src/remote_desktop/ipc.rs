@@ -568,46 +568,20 @@ impl MacosResponsibleAppVerifier for RealMacosResponsibleAppVerifier {
         expected_team_id: &str,
         expected_designated_requirement: &str,
     ) -> Result<(), String> {
-        #[cfg(target_os = "macos")]
-        {
-            let req_flag = format!("-R={expected_designated_requirement}");
-            let verify_out = std::process::Command::new(MACOS_CODESIGN_PATH)
-                .args(["--verify", "--deep", "--strict", &req_flag])
-                .arg(canonical_app_path)
-                .output()
-                .map_err(|e| format!("macos_remote_desktop_responsible_app_verify_exec:{e}"))?;
-            if !verify_out.status.success() {
-                return Err("macos_remote_desktop_responsible_app_identity_mismatch".to_string());
-            }
-
-            let dv_out = std::process::Command::new(MACOS_CODESIGN_PATH)
-                .args(["-dvv"])
-                .arg(canonical_app_path)
-                .output()
-                .map_err(|e| format!("macos_remote_desktop_responsible_app_dv_exec:{e}"))?;
-            if !dv_out.status.success() {
-                return Err("macos_remote_desktop_responsible_app_identity_mismatch".to_string());
-            }
-            let dv_text = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&dv_out.stdout),
-                String::from_utf8_lossy(&dv_out.stderr)
-            );
-            let expected_team_line = format!("TeamIdentifier={expected_team_id}");
-            if !dv_text.lines().any(|l| l.trim() == expected_team_line) {
-                return Err("macos_remote_desktop_responsible_app_team_mismatch".to_string());
-            }
-            Ok(())
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = (
+        use crate::remote_desktop::artifact::MacosCodeSignVerifier;
+        crate::remote_desktop::artifact::RealMacosCodeSignVerifier
+            .verify_component(
                 canonical_app_path,
                 expected_team_id,
                 expected_designated_requirement,
-            );
-            Err("macos_codesign_requires_macos".to_string())
-        }
+            )
+            .map_err(|err| match err.as_str() {
+                "macos_codesign_requires_macos" => err,
+                "codesign_team_id_mismatch" => {
+                    "macos_remote_desktop_responsible_app_team_mismatch".to_string()
+                }
+                _ => "macos_remote_desktop_responsible_app_identity_mismatch".to_string(),
+            })
     }
 }
 
@@ -5439,11 +5413,17 @@ impl WorkerLauncher for PlatformWorkerLauncher {
         event_tx: mpsc::UnboundedSender<WorkerEvent>,
     ) -> BoxFuture<'_, Result<(WorkerSessionHandle, Option<String>), String>> {
         Box::pin(async move {
-            // Re-verify artifact trust on disk at launch time before ANY spawn.
-            let exe = (self.launch_verifier)()?;
-            if !exe.is_file() || crate::remote_desktop::is_symlink_path(&exe) {
-                return Err("remote_desktop_worker_trust_verification_failed".to_string());
-            }
+            // Re-verify artifact trust on disk at launch time on a blocking thread before ANY spawn.
+            let launch_verifier = Arc::clone(&self.launch_verifier);
+            let exe = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+                let exe = (launch_verifier)()?;
+                if !exe.is_file() || crate::remote_desktop::is_symlink_path(&exe) {
+                    return Err("remote_desktop_worker_trust_verification_failed".to_string());
+                }
+                Ok(exe)
+            })
+            .await
+            .map_err(|_| "remote_desktop_worker_trust_verification_failed".to_string())??;
             #[cfg(test)]
             if let Some(ref hook) = self.spawn_hook {
                 hook(&exe);
@@ -5569,15 +5549,32 @@ impl WorkerLauncher for PlatformWorkerLauncher {
                                 &env_pairs,
                             )?,
                             None => {
-                                let canon_component_dir = std::fs::canonicalize(&exe)
-                                    .ok()
-                                    .and_then(|p| p.parent().map(Path::to_path_buf))
-                                    .filter(|dir| is_sealed_root_component_dir(dir));
-                                let responsible_app_res =
-                                    verify_macos_responsible_app_identity_with(
-                                        Path::new(MACOS_AIDESK_RESPONSIBLE_APP_PATH),
-                                        self.responsible_verifier.as_ref(),
-                                    );
+                                let exe_for_blocking = exe.clone();
+                                let responsible_verifier = Arc::clone(&self.responsible_verifier);
+                                let (canon_component_dir, responsible_app_res) =
+                                    tokio::task::spawn_blocking(move || {
+                                        let canon_component_dir =
+                                            std::fs::canonicalize(&exe_for_blocking)
+                                                .ok()
+                                                .and_then(|p| p.parent().map(Path::to_path_buf))
+                                                .filter(|dir| is_sealed_root_component_dir(dir));
+                                        let responsible_app_res =
+                                            verify_macos_responsible_app_identity_with(
+                                                Path::new(MACOS_AIDESK_RESPONSIBLE_APP_PATH),
+                                                responsible_verifier.as_ref(),
+                                            );
+                                        (canon_component_dir, responsible_app_res)
+                                    })
+                                    .await
+                                    .unwrap_or_else(|_| {
+                                        (
+                                            None,
+                                            Err(
+                                                "macos_remote_desktop_responsible_app_unavailable"
+                                                    .to_string(),
+                                            ),
+                                        )
+                                    });
                                 plan_macos_worker_launch(
                                     &exe,
                                     &session,
@@ -9758,5 +9755,51 @@ time.sleep(30)
         let (r, _w) = client.into_split();
         let mut reader = BufReader::new(r);
         let _ = read_frame_or_server_err(&mut reader, 4096, srv, "bootstrap grant").await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn platform_worker_launcher_runs_launch_verifier_on_blocking_thread() {
+        let dir = std::env::temp_dir().join(format!("rd_ipc_spawn_blk_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered_v = Arc::clone(&entered);
+        let release_v = Arc::clone(&release);
+
+        let launcher = PlatformWorkerLauncher::new(
+            dir.clone(),
+            Arc::new(move || {
+                entered_v.store(true, std::sync::atomic::Ordering::Release);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !release_v.load(std::sync::atomic::Ordering::Acquire) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "tokio executor tick stalled while waiting on launch_verifier"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err("blocking_verify_done".to_string())
+            }),
+            Arc::new(Vec::new),
+        );
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let launch_fut = launcher.start_worker(1, tx);
+        let release_task = Arc::clone(&release);
+        let entered_task = Arc::clone(&entered);
+
+        let releaser = tokio::spawn(async move {
+            while !entered_task.load(std::sync::atomic::Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+            // Running on the single-threaded runtime: reaching here proves `launch_verifier`
+            // is running inside `spawn_blocking` rather than blocking the async executor thread.
+            release_task.store(true, std::sync::atomic::Ordering::Release);
+        });
+
+        let (res, rel_res) = tokio::join!(launch_fut, releaser);
+        rel_res.unwrap();
+        assert_eq!(res.unwrap_err(), "blocking_verify_done");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

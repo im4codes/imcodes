@@ -79,6 +79,7 @@ struct FenceState {
     prepare_counts: HashMap<String, usize>,
     active_sessions: HashSet<String>,
     pending_cleanups: HashSet<u64>,
+    pending_bg_recycles: HashSet<u64>,
     revoking_cleanup: bool,
     sidecar_commit_active: bool,
     node_upgrade_commit_active: bool,
@@ -89,6 +90,7 @@ impl FenceState {
         !self.prepare_counts.is_empty()
             || !self.active_sessions.is_empty()
             || !self.pending_cleanups.is_empty()
+            || !self.pending_bg_recycles.is_empty()
             || self.revoking_cleanup
             || self.sidecar_commit_active
     }
@@ -3207,10 +3209,115 @@ fn promote_prepare_to_active_synced(
     !(state.sidecar_commit_active || state.node_upgrade_commit_active)
 }
 
-fn sync_fence_active_sessions(inner: &BridgeInner, core: &RemoteDesktopWorkerCore) {
-    let mut state = inner.fence.lock().unwrap();
-    state.active_sessions = core.active_session_ids();
-    notify_fence_if_idle(inner, &state);
+fn sync_fence_active_sessions(inner: &Arc<BridgeInner>, core: &RemoteDesktopWorkerCore) {
+    let runtime_handle = tokio::runtime::Handle::try_current().ok();
+    let dirty_gen_to_recycle = {
+        let mut state = inner.fence.lock().unwrap();
+        state.active_sessions = core.active_session_ids();
+        let candidate_gen = if runtime_handle.is_some()
+            && state.active_sessions.is_empty()
+            && state.prepare_counts.is_empty()
+            && !state.sidecar_commit_active
+            && !state.node_upgrade_commit_active
+            && !inner.shutting_down.load(Ordering::Acquire)
+        {
+            let gen_id = inner.last_prepare_worker_gen.load(Ordering::Acquire);
+            if gen_id != 0
+                && !state.pending_cleanups.contains(&gen_id)
+                && !state.pending_bg_recycles.contains(&gen_id)
+            {
+                state.pending_bg_recycles.insert(gen_id);
+                Some(gen_id)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        notify_fence_if_idle(inner, &state);
+        candidate_gen
+    };
+    if let (Some(expected_dirty_gen), Some(handle)) = (dirty_gen_to_recycle, runtime_handle) {
+        let inner_bg = Arc::clone(inner);
+        handle.spawn(async move {
+            recycle_idle_dirty_worker(inner_bg, expected_dirty_gen).await;
+        });
+    }
+}
+
+struct BgRecycleGuard {
+    inner: Arc<BridgeInner>,
+    gen_id: u64,
+    armed: bool,
+}
+
+impl BgRecycleGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BgRecycleGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.inner.fence.lock().unwrap();
+            if state.pending_bg_recycles.remove(&self.gen_id) {
+                notify_fence_if_idle(&self.inner, &state);
+            }
+        }
+    }
+}
+
+async fn recycle_idle_dirty_worker(inner: Arc<BridgeInner>, expected_dirty_gen: u64) {
+    let mut guard = BgRecycleGuard {
+        inner: Arc::clone(&inner),
+        gen_id: expected_dirty_gen,
+        armed: true,
+    };
+    if expected_dirty_gen == 0 || inner.shutting_down.load(Ordering::Acquire) {
+        return;
+    }
+    let _start_guard = inner.start_lock.lock().await;
+    if inner.shutting_down.load(Ordering::Acquire) {
+        return;
+    }
+    let taken_handle = {
+        let mut wh = inner.worker_handle.lock().await;
+        let core = inner.core.lock().await;
+        let mut state = inner.fence.lock().unwrap();
+        state.active_sessions = core.active_session_ids();
+        if !state.active_sessions.is_empty()
+            || !state.prepare_counts.is_empty()
+            || state.sidecar_commit_active
+            || state.node_upgrade_commit_active
+        {
+            return;
+        }
+        let is_dirty_match = wh.as_ref().is_some_and(|h| {
+            h.connection_generation == expected_dirty_gen
+                && inner.last_prepare_worker_gen.load(Ordering::Acquire) == expected_dirty_gen
+        });
+        if !is_dirty_match {
+            return;
+        }
+        let handle = wh.take().expect("checked Some");
+        state.pending_bg_recycles.remove(&expected_dirty_gen);
+        state.pending_cleanups.insert(handle.connection_generation);
+        guard.disarm();
+        Some(handle)
+    };
+    if let Some(old_handle) = taken_handle {
+        let recycled_gen = old_handle.connection_generation;
+        #[cfg(target_os = "windows")]
+        log_windows_worker_diag(
+            &inner,
+            "worker_recycled",
+            diag_worker_recycled(recycled_gen, "idle_dirty"),
+        );
+        #[cfg(not(target_os = "windows"))]
+        let _ = recycled_gen;
+        let _ = finalize_taken_worker_cleanup(&inner, old_handle, true).await;
+    }
 }
 
 async fn finalize_taken_worker_cleanup(
@@ -6946,37 +7053,15 @@ mod tests {
             Duration::from_secs(5),
             Duration::from_secs(5),
         );
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (out_tx, out_rx) = mpsc::unbounded_channel();
         let (_auth_tx, auth_rx) = watch::channel(true);
         bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
 
-        // Start a session and then stop it so worker stays warm/idle in worker_handle
-        let cap = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        assert!(bridge.dispatch_command(
-            REMOTE_DESKTOP_MSG_PREPARE,
-            &make_prepare("sid_idle_up"),
-            &out_tx,
-            &auth_rx,
-        ));
-        let _ = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+        // Start an idle warm (non-dirty) worker so worker_handle stays present while fence is idle
+        let epoch = bridge.inner.auth_epoch.load(Ordering::Acquire);
+        ensure_worker_started(&bridge.inner, epoch, &auth_rx)
             .await
-            .unwrap()
-            .unwrap();
-        assert!(bridge.dispatch_command(
-            REMOTE_DESKTOP_MSG_STOP,
-            &json!({
-                "type": REMOTE_DESKTOP_MSG_STOP,
-                "requestId": "req_stop_up",
-                "sessionId": "sid_idle_up",
-                "capability": cap,
-            }),
-            &out_tx,
-            &auth_rx,
-        ));
-        let _ = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+            .expect("idle warm worker should start");
 
         // Wait until worker_handle is present and session is no longer active (upgrade fence idle)
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -6996,6 +7081,8 @@ mod tests {
         assert!(bridge.inner.worker_handle.lock().await.is_none());
         assert!(bridge.inner.fence.lock().unwrap().pending_cleanups.is_empty());
         assert!(bridge.inner.shutting_down.load(Ordering::Acquire));
+        let _ = out_tx;
+        let _ = out_rx;
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -8515,7 +8602,18 @@ mod tests {
         assert_eq!(snap_after.traffic.connections.len(), 1);
         assert!(snap_after.traffic.connections[0].ended_at.is_some());
 
-        // Toggle pause forwards local_access_state to active worker over IPC
+        // Toggle pause forwards local_access_state to warm worker over IPC
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while bridge.inner.worker_handle.lock().await.is_some() || bridge.is_upgrade_blocked() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let epoch = bridge.inner.auth_epoch.load(Ordering::Acquire);
+        ensure_worker_started(&bridge.inner, epoch, &auth_rx)
+            .await
+            .expect("warm worker should start for pause forwarding");
         bridge.set_paused(true).await.unwrap();
         bridge.set_paused(false).await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -8902,18 +9000,20 @@ mod tests {
         assert_eq!(t1["type"], REMOTE_DESKTOP_MSG_TERMINAL);
         assert_eq!(t1["sessionId"], "sid_seq_1");
 
-        // Worker remains warm until next PREPARE or shutdown_for_upgrade.
+        // Dirty idle worker is asynchronously recycled in the background once all sessions end.
         tokio::time::timeout(Duration::from_secs(2), async {
-            while bridge.is_upgrade_blocked() {
+            while bridge.is_upgrade_blocked()
+                || bridge.inner.worker_handle.lock().await.is_some()
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .unwrap();
-        assert!(bridge.inner.worker_handle.lock().await.is_some());
+        assert!(bridge.inner.worker_handle.lock().await.is_none());
         assert_eq!(spawn_count.load(Ordering::Acquire), 1);
 
-        // Next sequential PREPARE recycles the idle worker cleanly and clears pending_cleanups.
+        // Next sequential PREPARE spawns gen 2 immediately without reusing dirty gen 1.
         assert!(bridge.dispatch_command(
             REMOTE_DESKTOP_MSG_PREPARE,
             &make_prepare("sid_seq_2"),
@@ -9139,8 +9239,9 @@ mod tests {
             .unwrap();
         assert_eq!(t1["type"], REMOTE_DESKTOP_MSG_TERMINAL);
 
-        // Next PREPARE attempts to recycle gen1 while gen1 refuses to close -> must fail closed
-        // with worker_recycle_timeout and MUST NOT spawn gen2 prematurely.
+        // Next PREPARE either triggers recycle directly (`worker_recycle_timeout`) or
+        // observes the already-started background dirty cleanup (`worker_cleanup_pending`),
+        // both failing closed without spawning gen2 prematurely.
         assert!(bridge.dispatch_command(
             REMOTE_DESKTOP_MSG_PREPARE,
             &make_prepare("sid_stub_2"),
@@ -9154,7 +9255,14 @@ mod tests {
         assert_eq!(t2["type"], REMOTE_DESKTOP_MSG_TERMINAL);
         assert_eq!(t2["sessionId"], "sid_stub_2");
         assert_eq!(t2["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
-        assert_eq!(t2["detail"], "worker_recycle_timeout");
+        assert!(
+            matches!(
+                t2["detail"].as_str(),
+                Some("worker_recycle_timeout" | "worker_cleanup_pending")
+            ),
+            "unexpected recycle block detail: {:?}",
+            t2["detail"]
+        );
         assert_eq!(spawn_count.load(Ordering::Acquire), 1);
         assert!(bridge.is_upgrade_blocked());
         assert!(bridge.inner.fence.lock().unwrap().pending_cleanups.contains(&1));
@@ -12327,6 +12435,260 @@ mod tests {
             &a_rx,
         ));
         assert!(!clr_task.await.unwrap().unwrap().enabled);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn async_dirty_worker_recycle_respects_active_sessions_and_concurrent_prepare_race() {
+        let dir = std::env::temp_dir().join(format!("rd_br_async_dirty_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let seen_order = Arc::new(StdMutex::new(Vec::new()));
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::clone(&seen_order),
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::clone(&spawn_count),
+        ));
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        let cap = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        // Start two concurrent sessions on gen 1.
+        for sid in ["sid_multi_1", "sid_multi_2"] {
+            assert!(bridge.dispatch_command(
+                REMOTE_DESKTOP_MSG_PREPARE,
+                &make_prepare(sid),
+                &out_tx,
+                &auth_rx,
+            ));
+            let msg = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(msg["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+        }
+        assert_eq!(spawn_count.load(Ordering::Acquire), 1);
+
+        // Stopping only one session leaves sid_multi_2 active -> MUST NOT recycle gen 1.
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_STOP,
+            &json!({
+                "type": REMOTE_DESKTOP_MSG_STOP,
+                "requestId": "req_stop_m1",
+                "sessionId": "sid_multi_1",
+                "capability": cap,
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let term1 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(term1["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(bridge.inner.worker_handle.lock().await.is_some());
+        assert_eq!(
+            bridge.inner.core.lock().await.active_session_ids(),
+            HashSet::from(["sid_multi_2".to_string()])
+        );
+
+        // Stopping the last active session triggers background dirty recycle cleanly.
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_STOP,
+            &json!({
+                "type": REMOTE_DESKTOP_MSG_STOP,
+                "requestId": "req_stop_m2",
+                "sessionId": "sid_multi_2",
+                "capability": cap,
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let term2 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(term2["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while bridge.inner.worker_handle.lock().await.is_some() || bridge.is_upgrade_blocked() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(spawn_count.load(Ordering::Acquire), 1);
+
+        // Even when a delayed stale `recycle_idle_dirty_worker(gen 1)` runs after gen 2 is active,
+        // it must not touch gen 2 or drop active session state.
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sid_fresh_2"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let m2 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m2["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+        assert_eq!(m2["sessionId"], "sid_fresh_2");
+        assert_eq!(spawn_count.load(Ordering::Acquire), 2);
+        recycle_idle_dirty_worker(Arc::clone(&bridge.inner), 1).await;
+        assert_eq!(
+            bridge
+                .inner
+                .worker_handle
+                .lock()
+                .await
+                .as_ref()
+                .map(|h| h.connection_generation),
+            Some(2)
+        );
+        assert!(bridge
+            .inner
+            .core
+            .lock()
+            .await
+            .active_session_ids()
+            .contains("sid_fresh_2"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_prepare_during_in_flight_background_dirty_recycle_succeeds_without_cleanup_pending_error() {
+        let dir = std::env::temp_dir().join(format!("rd_br_bg_race_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let (release_tx, release_rx) = watch::channel(false);
+        let seen_order = Arc::new(StdMutex::new(Vec::new()));
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+
+        struct HoldGen1Launcher {
+            inner: DuplexTestLauncher,
+            release_rx: watch::Receiver<bool>,
+        }
+        impl WorkerLauncher for HoldGen1Launcher {
+            fn start_worker(
+                &self,
+                connection_generation: u64,
+                event_tx: mpsc::UnboundedSender<WorkerEvent>,
+            ) -> crate::remote_desktop::ipc::BoxFuture<
+                '_,
+                Result<(WorkerSessionHandle, Option<String>), String>,
+            > {
+                if connection_generation == 1 {
+                    let mut hold = self.inner.clone_with_hold(self.release_rx.clone());
+                    hold.auto_emit_terminal_on_stop = true;
+                    Box::pin(async move { hold.start_worker(connection_generation, event_tx).await })
+                } else {
+                    self.inner.start_worker(connection_generation, event_tx)
+                }
+            }
+            fn runtime_capabilities(&self) -> Vec<String> {
+                self.inner.runtime_capabilities()
+            }
+        }
+
+        let launcher = Arc::new(HoldGen1Launcher {
+            inner: DuplexTestLauncher::new(
+                Arc::clone(&seen_order),
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::clone(&spawn_count),
+            ),
+            release_rx,
+        });
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sid_bg_1"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let m1 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m1["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_STOP,
+            &json!({
+                "type": REMOTE_DESKTOP_MSG_STOP,
+                "requestId": "req_stop_bg_1",
+                "sessionId": "sid_bg_1",
+                "capability": sample_cap(),
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let t1 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(t1["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+
+        // Wait until background dirty recycle has taken gen 1 (pending_cleanups contains 1).
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !bridge.inner.fence.lock().unwrap().pending_cleanups.contains(&1) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Dispatch new PREPARE while background recycle is mid-flight inside start_lock.
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sid_bg_2"),
+            &out_tx,
+            &auth_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Confirm old gen 1 exits cleanly -> background recycle finishes and sid_bg_2 starts on gen 2!
+        let _ = release_tx.send(true);
+        let m2 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m2["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+        assert_eq!(m2["sessionId"], "sid_bg_2");
+        assert_eq!(spawn_count.load(Ordering::Acquire), 2);
+        assert_eq!(
+            bridge
+                .inner
+                .worker_handle
+                .lock()
+                .await
+                .as_ref()
+                .map(|h| h.connection_generation),
+            Some(2)
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

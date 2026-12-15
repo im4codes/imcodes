@@ -380,9 +380,9 @@ pub trait MacosCodeSignVerifier: Send + Sync {
     ) -> Result<(), String>;
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(test)]
 const MACOS_CODESIGN_CMD_TIMEOUT: Duration = Duration::from_secs(30);
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 const MACOS_CODESIGN_MAX_OUTPUT_BYTES: usize = 512 * 1024;
 #[cfg(target_os = "windows")]
 const WINDOWS_VD_UNZIP_TIMEOUT: Duration = Duration::from_secs(45);
@@ -514,7 +514,7 @@ impl Drop for CancelOnDrop {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 fn run_codesign_step(
     program: &std::ffi::OsStr,
     args: &[&std::ffi::OsStr],
@@ -549,7 +549,229 @@ fn run_codesign_step(
     ))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
+mod macos_security_native {
+    use std::ffi::{c_char, c_void};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    const K_SEC_CS_DEFAULT_FLAGS: u32 = 0x0;
+    const K_SEC_CS_CHECK_NESTED_CODE: u32 = 0x8;
+    const K_SEC_CS_STRICT_VALIDATE: u32 = 0x10;
+    const K_SEC_CS_SIGNING_INFORMATION: u32 = 0x2;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const ERR_SEC_CS_REQ_FAILED: i32 = -67050;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        static kCFAllocatorDefault: *const c_void;
+        fn CFRelease(cf: *const c_void);
+        fn CFGetTypeID(cf: *const c_void) -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFURLCreateFromFileSystemRepresentation(
+            allocator: *const c_void,
+            buffer: *const u8,
+            buf_len: isize,
+            is_directory: u8,
+        ) -> *const c_void;
+        fn CFStringCreateWithBytes(
+            alloc: *const c_void,
+            bytes: *const u8,
+            num_bytes: isize,
+            encoding: u32,
+            is_external_representation: u8,
+        ) -> *const c_void;
+        fn CFStringGetLength(the_string: *const c_void) -> isize;
+        fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
+        fn CFStringGetCString(
+            the_string: *const c_void,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> u8;
+        fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
+    }
+
+    #[link(name = "Security", kind = "framework")]
+    extern "C" {
+        static kSecCodeInfoTeamIdentifier: *const c_void;
+        fn SecStaticCodeCreateWithPath(
+            path: *const c_void,
+            flags: u32,
+            static_code: *mut *const c_void,
+        ) -> i32;
+        fn SecRequirementCreateWithString(
+            text: *const c_void,
+            flags: u32,
+            requirement: *mut *const c_void,
+        ) -> i32;
+        fn SecStaticCodeCheckValidityWithErrors(
+            static_code: *const c_void,
+            flags: u32,
+            requirement: *const c_void,
+            errors: *mut *const c_void,
+        ) -> i32;
+        fn SecCodeCopySigningInformation(
+            code: *const c_void,
+            flags: u32,
+            information: *mut *const c_void,
+        ) -> i32;
+    }
+
+    struct CfRef(*const c_void);
+
+    impl CfRef {
+        unsafe fn from_create(ptr: *const c_void) -> Option<Self> {
+            if ptr.is_null() {
+                None
+            } else {
+                Some(Self(ptr))
+            }
+        }
+
+        fn as_ptr(&self) -> *const c_void {
+            self.0
+        }
+    }
+
+    impl Drop for CfRef {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    unsafe fn cf_string_to_string(cf_str: *const c_void) -> Option<String> {
+        if cf_str.is_null() || CFGetTypeID(cf_str) != CFStringGetTypeID() {
+            return None;
+        }
+        let len = CFStringGetLength(cf_str);
+        if !(0..=64 * 1024).contains(&len) {
+            return None;
+        }
+        let max_size = CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) + 1;
+        if max_size <= 0 || max_size > 256 * 1024 {
+            return None;
+        }
+        let mut buf = vec![0u8; max_size as usize];
+        let ok = CFStringGetCString(
+            cf_str,
+            buf.as_mut_ptr() as *mut c_char,
+            max_size,
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        if ok == 0 {
+            return None;
+        }
+        let nul_pos = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        String::from_utf8(buf[..nul_pos].to_vec()).ok()
+    }
+
+    pub(crate) fn verify_component(
+        path: &Path,
+        expected_team_id: &str,
+        expected_designated_requirement: &str,
+    ) -> Result<(), String> {
+        if expected_team_id.trim().is_empty() {
+            return Err("codesign_team_id_mismatch".to_string());
+        }
+        if expected_designated_requirement.trim().is_empty() {
+            return Err("codesign_designated_requirement_mismatch".to_string());
+        }
+        let path_bytes = path.as_os_str().as_bytes();
+        if path_bytes.is_empty() || path_bytes.contains(&0) {
+            return Err("codesign_invalid_path".to_string());
+        }
+
+        let is_dir = u8::from(path.is_dir());
+        let url = unsafe {
+            CfRef::from_create(CFURLCreateFromFileSystemRepresentation(
+                kCFAllocatorDefault,
+                path_bytes.as_ptr(),
+                path_bytes.len() as isize,
+                is_dir,
+            ))
+        }
+        .ok_or_else(|| "codesign_url_create_failed".to_string())?;
+
+        let mut raw_code: *const c_void = std::ptr::null();
+        let create_st =
+            unsafe { SecStaticCodeCreateWithPath(url.as_ptr(), K_SEC_CS_DEFAULT_FLAGS, &mut raw_code) };
+        let static_code = unsafe { CfRef::from_create(raw_code) };
+        if create_st != 0 {
+            return Err(format!("codesign_verify_failed:{create_st}"));
+        }
+        let static_code = static_code.ok_or_else(|| "codesign_verify_null".to_string())?;
+
+        let req_bytes = expected_designated_requirement.as_bytes();
+        let req_cfstr = unsafe {
+            CfRef::from_create(CFStringCreateWithBytes(
+                kCFAllocatorDefault,
+                req_bytes.as_ptr(),
+                req_bytes.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            ))
+        }
+        .ok_or_else(|| "codesign_req_string_failed".to_string())?;
+
+        let mut raw_req: *const c_void = std::ptr::null();
+        let req_st = unsafe {
+            SecRequirementCreateWithString(
+                req_cfstr.as_ptr(),
+                K_SEC_CS_DEFAULT_FLAGS,
+                &mut raw_req,
+            )
+        };
+        let req = unsafe { CfRef::from_create(raw_req) };
+        if req_st != 0 {
+            return Err("codesign_designated_requirement_mismatch".to_string());
+        }
+        let req = req.ok_or_else(|| "codesign_designated_requirement_mismatch".to_string())?;
+
+        let mut raw_err: *const c_void = std::ptr::null();
+        let validity_st = unsafe {
+            SecStaticCodeCheckValidityWithErrors(
+                static_code.as_ptr(),
+                K_SEC_CS_STRICT_VALIDATE | K_SEC_CS_CHECK_NESTED_CODE,
+                req.as_ptr(),
+                &mut raw_err,
+            )
+        };
+        let _cf_err = unsafe { CfRef::from_create(raw_err) };
+        if validity_st != 0 {
+            if validity_st == ERR_SEC_CS_REQ_FAILED {
+                return Err("codesign_designated_requirement_mismatch".to_string());
+            }
+            return Err(format!("codesign_verify_failed:{validity_st}"));
+        }
+
+        let mut raw_info: *const c_void = std::ptr::null();
+        let info_st = unsafe {
+            SecCodeCopySigningInformation(
+                static_code.as_ptr(),
+                K_SEC_CS_SIGNING_INFORMATION,
+                &mut raw_info,
+            )
+        };
+        let info = unsafe { CfRef::from_create(raw_info) };
+        if info_st != 0 {
+            return Err("codesign_team_id_mismatch".to_string());
+        }
+        let info = info.ok_or_else(|| "codesign_team_id_mismatch".to_string())?;
+
+        let team_val = unsafe { CFDictionaryGetValue(info.as_ptr(), kSecCodeInfoTeamIdentifier) };
+        let actual_team = unsafe { cf_string_to_string(team_val) }
+            .ok_or_else(|| "codesign_team_id_mismatch".to_string())?;
+        if actual_team != expected_team_id {
+            return Err("codesign_team_id_mismatch".to_string());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 fn verify_macos_component_with_program(
     program: &std::ffi::OsStr,
     path: &Path,
@@ -610,14 +832,18 @@ impl MacosCodeSignVerifier for BoundedMacosCodeSignVerifier {
     ) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         {
-            verify_macos_component_with_program(
-                std::ffi::OsStr::new("/usr/bin/codesign"),
+            if self.cancel.is_cancelled() {
+                return Err("codesign_timeout".to_string());
+            }
+            let res = macos_security_native::verify_component(
                 path,
                 expected_team_id,
                 expected_designated_requirement,
-                MACOS_CODESIGN_CMD_TIMEOUT,
-                &self.cancel,
-            )
+            );
+            if self.cancel.is_cancelled() {
+                return Err("codesign_timeout".to_string());
+            }
+            res
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -638,13 +864,10 @@ impl MacosCodeSignVerifier for RealMacosCodeSignVerifier {
     ) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         {
-            verify_macos_component_with_program(
-                std::ffi::OsStr::new("/usr/bin/codesign"),
+            macos_security_native::verify_component(
                 path,
                 expected_team_id,
                 expected_designated_requirement,
-                MACOS_CODESIGN_CMD_TIMEOUT,
-                &WorkerInstallCancelContext::never(),
             )
         }
         #[cfg(not(target_os = "macos"))]
@@ -908,25 +1131,13 @@ const WINDOWS_AUTHENTICODE_TIMEOUT: Duration = Duration::from_secs(30);
 const WINDOWS_AUTHENTICODE_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
 #[cfg(any(target_os = "windows", test))]
-fn verify_windows_authenticode_with_program(
+fn run_windows_authenticode_ps_with_program(
     program: &std::ffi::OsStr,
     path: &Path,
     expected_signer_sha256: &str,
     timeout: Duration,
     cancel: &WorkerInstallCancelContext,
 ) -> Result<(), String> {
-    if cancel.is_cancelled() {
-        return Err("authenticode_cancelled_or_timed_out".to_string());
-    }
-    let bytes = fs::read(path).map_err(|e| format!("win_read:{e}"))?;
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if ext == "exe" || ext == "dll" {
-        verify_windows_pe_has_pkcs_signature(&bytes)?;
-    }
     if cancel.is_cancelled() {
         return Err("authenticode_cancelled_or_timed_out".to_string());
     }
@@ -959,6 +1170,35 @@ fn verify_windows_authenticode_with_program(
     crate::upgrade::validate_windows_authenticode_output(&out.stdout, expected_signer_sha256)
 }
 
+#[cfg(test)]
+fn verify_windows_authenticode_with_program(
+    program: &std::ffi::OsStr,
+    path: &Path,
+    expected_signer_sha256: &str,
+    timeout: Duration,
+    cancel: &WorkerInstallCancelContext,
+) -> Result<(), String> {
+    if cancel.is_cancelled() {
+        return Err("authenticode_cancelled_or_timed_out".to_string());
+    }
+    let bytes = fs::read(path).map_err(|e| format!("win_read:{e}"))?;
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "exe" || ext == "dll" {
+        verify_windows_pe_has_pkcs_signature(&bytes)?;
+    }
+    run_windows_authenticode_ps_with_program(
+        program,
+        path,
+        expected_signer_sha256,
+        timeout,
+        cancel,
+    )
+}
+
 struct BoundedWindowsAuthenticodeVerifier {
     cancel: WorkerInstallCancelContext,
 }
@@ -967,13 +1207,38 @@ impl WindowsAuthenticodeVerifier for BoundedWindowsAuthenticodeVerifier {
     fn verify(&self, path: &Path, expected_signer_sha256: &str) -> Result<(), String> {
         #[cfg(target_os = "windows")]
         {
-            verify_windows_authenticode_with_program(
-                std::ffi::OsStr::new("powershell.exe"),
+            if self.cancel.is_cancelled() {
+                return Err("authenticode_cancelled_or_timed_out".to_string());
+            }
+            let bytes = fs::read(path).map_err(|e| format!("win_read:{e}"))?;
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext == "exe" || ext == "dll" {
+                verify_windows_pe_has_pkcs_signature(&bytes)?;
+            }
+            if self.cancel.is_cancelled() {
+                return Err("authenticode_cancelled_or_timed_out".to_string());
+            }
+            let res = crate::upgrade::verify_windows_authenticode_trust_with_fallback(
                 path,
                 expected_signer_sha256,
-                WINDOWS_AUTHENTICODE_TIMEOUT,
-                &self.cancel,
-            )
+                || {
+                    run_windows_authenticode_ps_with_program(
+                        std::ffi::OsStr::new("powershell.exe"),
+                        path,
+                        expected_signer_sha256,
+                        WINDOWS_AUTHENTICODE_TIMEOUT,
+                        &self.cancel,
+                    )
+                },
+            );
+            if self.cancel.is_cancelled() {
+                return Err("authenticode_timeout".to_string());
+            }
+            res
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -6278,6 +6543,79 @@ mod tests {
         srv.abort();
         assert!(!out.updated);
         assert_eq!(out.reason, "windows_worker_symlink_refused");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_native_security_verifier_rejects_tampered_wrong_team_and_wrong_requirement() {
+        let dir = std::env::temp_dir().join(format!("rd_mac_sec_native_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Copy /usr/bin/true and tamper a byte -> Security.framework must fail closed.
+        let tampered = dir.join("true_tampered");
+        fs::copy("/usr/bin/true", &tampered).unwrap();
+        let mut bytes = fs::read(&tampered).unwrap();
+        let len = bytes.len();
+        bytes[len - 1] ^= 0xff;
+        fs::write(&tampered, &bytes).unwrap();
+        let verifier = RealMacosCodeSignVerifier;
+        assert!(verifier
+            .verify_component(&tampered, REMOTE_DESKTOP_MACOS_TEAM_ID, "identifier \"com.apple.true\"")
+            .is_err());
+
+        // 2. Wrong designated requirement against real signed Apple binary -> rejected.
+        let wrong_req_err = verifier
+            .verify_component(
+                Path::new("/usr/bin/true"),
+                REMOTE_DESKTOP_MACOS_TEAM_ID,
+                "identifier \"com.imcodes.nonexistent\"",
+            )
+            .unwrap_err();
+        assert_eq!(wrong_req_err, "codesign_designated_requirement_mismatch");
+
+        // 3. Valid Apple binary & matching identifier requirement, but missing/wrong TeamIdentifier -> rejected.
+        let wrong_team_err = verifier
+            .verify_component(
+                Path::new("/usr/bin/true"),
+                REMOTE_DESKTOP_MACOS_TEAM_ID,
+                "identifier \"com.apple.true\"",
+            )
+            .unwrap_err();
+        assert_eq!(wrong_team_err, "codesign_team_id_mismatch");
+
+        // 4. Empty TeamIdentifier / requirement -> rejected immediately.
+        assert_eq!(
+            verifier
+                .verify_component(Path::new("/usr/bin/true"), "", "identifier \"com.apple.true\"")
+                .unwrap_err(),
+            "codesign_team_id_mismatch"
+        );
+        assert_eq!(
+            verifier
+                .verify_component(Path::new("/usr/bin/true"), REMOTE_DESKTOP_MACOS_TEAM_ID, "  ")
+                .unwrap_err(),
+            "codesign_designated_requirement_mismatch"
+        );
+
+        // 5. Cancelled BoundedMacosCodeSignVerifier fails closed immediately.
+        let cancelled = BoundedMacosCodeSignVerifier {
+            cancel: WorkerInstallCancelContext::new(
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                None,
+            ),
+        };
+        assert_eq!(
+            cancelled
+                .verify_component(
+                    Path::new("/usr/bin/true"),
+                    REMOTE_DESKTOP_MACOS_TEAM_ID,
+                    "identifier \"com.apple.true\"",
+                )
+                .unwrap_err(),
+            "codesign_timeout"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

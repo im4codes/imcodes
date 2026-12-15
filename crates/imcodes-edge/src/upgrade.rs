@@ -486,13 +486,295 @@ pub(crate) fn validate_windows_authenticode_output(
     expected_signer_sha256: &str,
 ) -> Result<(), String> {
     let actual_signer = String::from_utf8_lossy(stdout).trim().to_ascii_lowercase();
-    if actual_signer != expected_signer_sha256.to_ascii_lowercase() {
+    if actual_signer != expected_signer_sha256.trim().to_ascii_lowercase() {
         return Err(format!("authenticode_signer_mismatch:{actual_signer}"));
     }
     Ok(())
 }
 
-/// Cryptographic Windows Authenticode + signer certificate SHA-256 verification via WinVerifyTrust / PowerShell.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn verify_windows_signer_der_sha256(
+    der: &[u8],
+    expected_signer_sha256: &str,
+) -> Result<(), String> {
+    if der.is_empty() {
+        return Err("authenticode_cert_empty".to_string());
+    }
+    let actual_signer = sha256_hex(der);
+    if actual_signer != expected_signer_sha256.trim().to_ascii_lowercase() {
+        return Err(format!("authenticode_signer_mismatch:{actual_signer}"));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct WinGuid {
+    pub data1: u32,
+    pub data2: u16,
+    pub data3: u16,
+    pub data4: [u8; 8],
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[repr(C)]
+pub(crate) struct WinTrustFileInfo {
+    pub cb_struct: u32,
+    pub pcwsz_file_path: *const u16,
+    pub h_file: *mut std::ffi::c_void,
+    pub pg_known_subject: *const WinGuid,
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[repr(C)]
+pub(crate) struct WinTrustData {
+    pub cb_struct: u32,
+    pub p_policy_callback_data: *mut std::ffi::c_void,
+    pub p_sip_client_data: *mut std::ffi::c_void,
+    pub dw_ui_choice: u32,
+    pub fdw_revocation_checks: u32,
+    pub dw_union_choice: u32,
+    pub p_file: *mut WinTrustFileInfo,
+    pub dw_state_action: u32,
+    pub h_wvt_state_data: *mut std::ffi::c_void,
+    pub pwsz_url_reference: *mut u16,
+    pub dw_prov_flags: u32,
+    pub dw_ui_context: u32,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+pub(crate) struct CryptProviderData {
+    _private: [u8; 0],
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+pub(crate) struct CryptProviderSgnr {
+    _private: [u8; 0],
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[repr(C)]
+pub(crate) struct WinCertContext {
+    pub dw_cert_encoding_type: u32,
+    pub pb_cert_encoded: *const u8,
+    pub cb_cert_encoded: u32,
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[repr(C)]
+pub(crate) struct CryptProviderCert {
+    pub cb_struct: u32,
+    pub p_cert: *const WinCertContext,
+}
+
+#[cfg(target_os = "windows")]
+const WINTRUST_ACTION_GENERIC_VERIFY_V2: WinGuid = WinGuid {
+    data1: 0x00AA_C56B,
+    data2: 0xCD44,
+    data3: 0x11D0,
+    data4: [0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE],
+};
+#[cfg(any(target_os = "windows", test))]
+const WTD_UI_NONE: u32 = 2;
+#[cfg(any(target_os = "windows", test))]
+const WTD_REVOKE_NONE: u32 = 0;
+#[cfg(any(target_os = "windows", test))]
+const WTD_CHOICE_FILE: u32 = 1;
+#[cfg(any(target_os = "windows", test))]
+const WTD_STATEACTION_VERIFY: u32 = 1;
+#[cfg(any(target_os = "windows", test))]
+const WTD_STATEACTION_CLOSE: u32 = 2;
+#[cfg(any(target_os = "windows", test))]
+const CERT_E_UNTRUSTEDROOT_HRESULT: i32 = 0x800B_0109_u32 as i32;
+#[cfg(target_os = "windows")]
+const MAX_WIN_CERT_DER_BYTES: u32 = 4 * 1024 * 1024;
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NativeWvtOutcome {
+    Verified,
+    UntrustedRoot,
+    Rejected(String),
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "wintrust")]
+extern "system" {
+    fn WinVerifyTrust(
+        hwnd: *mut std::ffi::c_void,
+        pg_action_id: *mut WinGuid,
+        p_wvt_data: *mut WinTrustData,
+    ) -> i32;
+    fn WTHelperProvDataFromStateData(
+        h_state_data: *mut std::ffi::c_void,
+    ) -> *mut CryptProviderData;
+    fn WTHelperGetProvSignerFromChain(
+        p_prov_data: *mut CryptProviderData,
+        idx_signer: u32,
+        f_counter_signer: i32,
+        idx_counter_signer: u32,
+    ) -> *mut CryptProviderSgnr;
+    fn WTHelperGetProvCertFromChain(
+        p_sgnr: *mut CryptProviderSgnr,
+        idx_cert: u32,
+    ) -> *mut CryptProviderCert;
+}
+
+#[cfg(target_os = "windows")]
+struct WvtStateGuard {
+    action: WinGuid,
+    data: WinTrustData,
+    needs_close: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WvtStateGuard {
+    fn drop(&mut self) {
+        if self.needs_close && !self.data.h_wvt_state_data.is_null() {
+            self.data.dw_state_action = WTD_STATEACTION_CLOSE;
+            unsafe {
+                let _ = WinVerifyTrust(
+                    std::ptr::null_mut(),
+                    &mut self.action,
+                    &mut self.data,
+                );
+            }
+            self.data.h_wvt_state_data = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn verify_windows_authenticode_native(
+    exe_path: &Path,
+    expected_signer_sha256: &str,
+) -> NativeWvtOutcome {
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide: Vec<u16> = exe_path.as_os_str().encode_wide().collect();
+    if wide.is_empty() || wide.contains(&0) {
+        return NativeWvtOutcome::Rejected("authenticode_invalid_path".to_string());
+    }
+    wide.push(0);
+
+    let mut file_info = WinTrustFileInfo {
+        cb_struct: std::mem::size_of::<WinTrustFileInfo>() as u32,
+        pcwsz_file_path: wide.as_ptr(),
+        h_file: std::ptr::null_mut(),
+        pg_known_subject: std::ptr::null(),
+    };
+    let mut guard = WvtStateGuard {
+        action: WINTRUST_ACTION_GENERIC_VERIFY_V2,
+        data: WinTrustData {
+            cb_struct: std::mem::size_of::<WinTrustData>() as u32,
+            p_policy_callback_data: std::ptr::null_mut(),
+            p_sip_client_data: std::ptr::null_mut(),
+            dw_ui_choice: WTD_UI_NONE,
+            fdw_revocation_checks: WTD_REVOKE_NONE,
+            dw_union_choice: WTD_CHOICE_FILE,
+            p_file: &mut file_info,
+            dw_state_action: WTD_STATEACTION_VERIFY,
+            h_wvt_state_data: std::ptr::null_mut(),
+            pwsz_url_reference: std::ptr::null_mut(),
+            dw_prov_flags: 0,
+            dw_ui_context: 0,
+        },
+        needs_close: true,
+    };
+
+    let status = unsafe {
+        WinVerifyTrust(
+            std::ptr::null_mut(),
+            &mut guard.action,
+            &mut guard.data,
+        )
+    };
+    if status == CERT_E_UNTRUSTEDROOT_HRESULT {
+        return NativeWvtOutcome::UntrustedRoot;
+    }
+    if status != 0 {
+        return NativeWvtOutcome::Rejected("authenticode_signature_invalid".to_string());
+    }
+    if guard.data.h_wvt_state_data.is_null() {
+        return NativeWvtOutcome::Rejected("authenticode_provider_data_missing".to_string());
+    }
+    let prov_data = unsafe { WTHelperProvDataFromStateData(guard.data.h_wvt_state_data) };
+    if prov_data.is_null() {
+        return NativeWvtOutcome::Rejected("authenticode_provider_data_missing".to_string());
+    }
+    let sgnr = unsafe { WTHelperGetProvSignerFromChain(prov_data, 0, 0, 0) };
+    if sgnr.is_null() {
+        return NativeWvtOutcome::Rejected("authenticode_signer_missing".to_string());
+    }
+    let prov_cert = unsafe { WTHelperGetProvCertFromChain(sgnr, 0) };
+    if prov_cert.is_null() {
+        return NativeWvtOutcome::Rejected("authenticode_cert_missing".to_string());
+    }
+    let cert_ptr = unsafe { (*prov_cert).p_cert };
+    if cert_ptr.is_null() {
+        return NativeWvtOutcome::Rejected("authenticode_cert_missing".to_string());
+    }
+    let cert_ctx = unsafe { &*cert_ptr };
+    if cert_ctx.pb_cert_encoded.is_null()
+        || cert_ctx.cb_cert_encoded == 0
+        || cert_ctx.cb_cert_encoded > MAX_WIN_CERT_DER_BYTES
+    {
+        return NativeWvtOutcome::Rejected("authenticode_cert_empty".to_string());
+    }
+    let der = unsafe {
+        std::slice::from_raw_parts(cert_ctx.pb_cert_encoded, cert_ctx.cb_cert_encoded as usize)
+    };
+    match verify_windows_signer_der_sha256(der, expected_signer_sha256) {
+        Ok(()) => NativeWvtOutcome::Verified,
+        Err(e) => NativeWvtOutcome::Rejected(e),
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn verify_windows_authenticode_with_native_and_fallback<N, F>(
+    expected_signer_sha256: &str,
+    compiled_pin: Option<&str>,
+    native_probe: N,
+    ps_anchor_fallback: F,
+) -> Result<(), String>
+where
+    N: FnOnce() -> NativeWvtOutcome,
+    F: FnOnce() -> Result<(), String>,
+{
+    match native_probe() {
+        NativeWvtOutcome::Verified => Ok(()),
+        NativeWvtOutcome::UntrustedRoot => {
+            if windows_authenticode_anchor_pin(expected_signer_sha256, compiled_pin).is_some() {
+                ps_anchor_fallback()
+            } else {
+                Err("authenticode_signature_invalid".to_string())
+            }
+        }
+        NativeWvtOutcome::Rejected(err) => Err(err),
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn verify_windows_authenticode_trust_with_fallback<F>(
+    exe_path: &Path,
+    expected_signer_sha256: &str,
+    ps_anchor_fallback: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    verify_windows_authenticode_with_native_and_fallback(
+        expected_signer_sha256,
+        crate::remote_desktop::artifact::compiled_windows_signer_pin(),
+        || verify_windows_authenticode_native(exe_path, expected_signer_sha256),
+        ps_anchor_fallback,
+    )
+}
+
+/// Cryptographic Windows Authenticode + signer certificate SHA-256 verification via native WinVerifyTrust,
+/// with single-use PowerShell pin-anchoring fallback only on CERT_E_UNTRUSTEDROOT.
 pub fn verify_windows_authenticode_trust(exe_path: &Path, expected_signer_sha256: &str) -> Result<(), String> {
     #[cfg(not(target_os = "windows"))]
     {
@@ -501,17 +783,19 @@ pub fn verify_windows_authenticode_trust(exe_path: &Path, expected_signer_sha256
     }
     #[cfg(target_os = "windows")]
     {
-        let ps_cmd = windows_authenticode_trust_ps_script(exe_path, expected_signer_sha256);
-        let out = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| format!("authenticode_exec:{e}"))?;
-        if !out.status.success() {
-            return Err("authenticode_signature_invalid".to_string());
-        }
-        validate_windows_authenticode_output(&out.stdout, expected_signer_sha256)
+        verify_windows_authenticode_trust_with_fallback(exe_path, expected_signer_sha256, || {
+            let ps_cmd = windows_authenticode_trust_ps_script(exe_path, expected_signer_sha256);
+            let out = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(|e| format!("authenticode_exec:{e}"))?;
+            if !out.status.success() {
+                return Err("authenticode_signature_invalid".to_string());
+            }
+            validate_windows_authenticode_output(&out.stdout, expected_signer_sha256)
+        })
     }
 }
 
@@ -3873,6 +4157,177 @@ mod tests {
         } else {
             assert!(!compiled_default.contains("TrustedPeople"));
         }
+    }
+
+    #[test]
+    fn windows_wintrust_abi_layout_matches_win64_sdk_contract() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<WinGuid>(), 16);
+            assert_eq!(std::mem::size_of::<WinTrustFileInfo>(), 32);
+            assert_eq!(std::mem::offset_of!(WinTrustFileInfo, pcwsz_file_path), 8);
+            assert_eq!(std::mem::offset_of!(WinTrustFileInfo, h_file), 16);
+            assert_eq!(std::mem::offset_of!(WinTrustFileInfo, pg_known_subject), 24);
+            assert_eq!(std::mem::size_of::<WinTrustData>(), 80);
+            assert_eq!(std::mem::offset_of!(WinTrustData, dw_ui_choice), 24);
+            assert_eq!(std::mem::offset_of!(WinTrustData, fdw_revocation_checks), 28);
+            assert_eq!(std::mem::offset_of!(WinTrustData, dw_union_choice), 32);
+            assert_eq!(std::mem::offset_of!(WinTrustData, p_file), 40);
+            assert_eq!(std::mem::offset_of!(WinTrustData, dw_state_action), 48);
+            assert_eq!(std::mem::offset_of!(WinTrustData, h_wvt_state_data), 56);
+            assert_eq!(std::mem::offset_of!(WinTrustData, pwsz_url_reference), 64);
+            assert_eq!(std::mem::offset_of!(WinTrustData, dw_prov_flags), 72);
+            assert_eq!(std::mem::offset_of!(WinTrustData, dw_ui_context), 76);
+            assert_eq!(std::mem::offset_of!(CryptProviderCert, p_cert), 8);
+            assert_eq!(std::mem::offset_of!(WinCertContext, pb_cert_encoded), 8);
+            assert_eq!(std::mem::offset_of!(WinCertContext, cb_cert_encoded), 16);
+        }
+        assert_eq!(WTD_UI_NONE, 2);
+        assert_eq!(WTD_REVOKE_NONE, 0);
+        assert_eq!(WTD_CHOICE_FILE, 1);
+        assert_eq!(WTD_STATEACTION_VERIFY, 1);
+        assert_eq!(WTD_STATEACTION_CLOSE, 2);
+        assert_eq!(CERT_E_UNTRUSTEDROOT_HRESULT, 0x800B_0109_u32 as i32);
+    }
+
+    #[test]
+    fn windows_signer_der_sha256_and_native_fallback_preserve_fail_closed_semantics() {
+        let der = b"synthetic-leaf-cert-der";
+        let expected = sha256_hex(der);
+        let upper = expected.to_ascii_uppercase();
+        assert_eq!(verify_windows_signer_der_sha256(der, &upper), Ok(()));
+        assert_eq!(
+            verify_windows_signer_der_sha256(b"", &expected).unwrap_err(),
+            "authenticode_cert_empty"
+        );
+        let wrong_pin = "b".repeat(64);
+        assert_eq!(
+            verify_windows_signer_der_sha256(der, &wrong_pin).unwrap_err(),
+            format!("authenticode_signer_mismatch:{expected}")
+        );
+
+        let ps_calls = std::cell::Cell::new(0usize);
+        // 1. Native success skips PowerShell completely.
+        let ok = verify_windows_authenticode_with_native_and_fallback(
+            &expected,
+            Some(&expected),
+            || NativeWvtOutcome::Verified,
+            || {
+                ps_calls.set(ps_calls.get() + 1);
+                Ok(())
+            },
+        );
+        assert_eq!(ok, Ok(()));
+        assert_eq!(ps_calls.get(), 0);
+
+        // 2. Native wrong signer / tampered rejection fails closed without invoking PowerShell.
+        let mismatch = verify_windows_authenticode_with_native_and_fallback(
+            &expected,
+            Some(&expected),
+            || NativeWvtOutcome::Rejected("authenticode_signer_mismatch:deadbeef".to_string()),
+            || {
+                ps_calls.set(ps_calls.get() + 1);
+                Ok(())
+            },
+        );
+        assert_eq!(
+            mismatch,
+            Err("authenticode_signer_mismatch:deadbeef".to_string())
+        );
+        assert_eq!(ps_calls.get(), 0);
+
+        let tampered = verify_windows_authenticode_with_native_and_fallback(
+            &expected,
+            Some(&expected),
+            || NativeWvtOutcome::Rejected("authenticode_signature_invalid".to_string()),
+            || {
+                ps_calls.set(ps_calls.get() + 1);
+                Ok(())
+            },
+        );
+        assert_eq!(tampered, Err("authenticode_signature_invalid".to_string()));
+        assert_eq!(ps_calls.get(), 0);
+
+        // 3. UntrustedRoot WITHOUT compiled anchor pin fails closed without PowerShell.
+        let unpinned_untrusted = verify_windows_authenticode_with_native_and_fallback(
+            &expected,
+            None,
+            || NativeWvtOutcome::UntrustedRoot,
+            || {
+                ps_calls.set(ps_calls.get() + 1);
+                Ok(())
+            },
+        );
+        assert_eq!(
+            unpinned_untrusted,
+            Err("authenticode_signature_invalid".to_string())
+        );
+        assert_eq!(ps_calls.get(), 0);
+
+        // 4. UntrustedRoot WITH matching compiled pin triggers PowerShell anchor fallback once.
+        let pinned_untrusted = verify_windows_authenticode_with_native_and_fallback(
+            &upper,
+            Some(&expected),
+            || NativeWvtOutcome::UntrustedRoot,
+            || {
+                ps_calls.set(ps_calls.get() + 1);
+                Ok(())
+            },
+        );
+        assert_eq!(pinned_untrusted, Ok(()));
+        assert_eq!(ps_calls.get(), 1);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_native_authenticode_rejects_unsigned_and_tampered_binaries() {
+        let dir = std::env::temp_dir().join(format!("imcodes_wvt_neg_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let unsigned = dir.join("unsigned.bin");
+        fs::write(&unsigned, b"not-a-signed-pe").unwrap();
+        let err = verify_windows_authenticode_trust(&unsigned, &"a".repeat(64)).unwrap_err();
+        assert_eq!(err, "authenticode_signature_invalid");
+
+        // Also test against an embedded-signed Windows system PE + tampered copy + timing.
+        let candidates = [
+            Path::new(r"C:\Windows\explorer.exe"),
+            Path::new(r"C:\Windows\System32\consent.exe"),
+            Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            Path::new(r"C:\Windows\System32\wintrust.dll"),
+        ];
+        let mut tested_real = false;
+        for cand in candidates {
+            if !cand.is_file() {
+                continue;
+            }
+            let wrong_pin = "0".repeat(64);
+            let res = verify_windows_authenticode_trust(cand, &wrong_pin);
+            if let Err(err_str) = res {
+                if let Some(actual_sha) = err_str.strip_prefix("authenticode_signer_mismatch:") {
+                    assert_eq!(actual_sha.len(), 64);
+                    let t0 = std::time::Instant::now();
+                    verify_windows_authenticode_trust(cand, actual_sha)
+                        .expect("real signed Windows binary must pass native WVT");
+                    let native_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+                    let tampered = dir.join("tampered_pe.exe");
+                    fs::copy(cand, &tampered).unwrap();
+                    let mut raw = fs::read(&tampered).unwrap();
+                    let tamper_idx = (raw.len() / 2).max(0x200).min(raw.len() - 1);
+                    raw[tamper_idx] ^= 0xff;
+                    fs::write(&tampered, &raw).unwrap();
+                    assert_eq!(
+                        verify_windows_authenticode_trust(&tampered, actual_sha).unwrap_err(),
+                        "authenticode_signature_invalid"
+                    );
+                    eprintln!("WIN_NATIVE_WVT_BENCH: path={} ms={:.3}", cand.display(), native_ms);
+                    tested_real = true;
+                    break;
+                }
+            }
+        }
+        assert!(tested_real, "expected at least one embedded-signed Windows system PE for WVT check");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
