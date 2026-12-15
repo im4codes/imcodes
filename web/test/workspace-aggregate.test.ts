@@ -770,6 +770,44 @@ describe('workspace-aggregate pure helpers', () => {
     expect(clusterColors.get('adef966cde7ce9f2b2f6c199fe10453b')?.id).toBe('amber');
     expect(clusterColors.get('5a2e4b8b9b8d41f5670c3d9122464e1a')?.id).toBe('coral');
 
+    // Slot-4 colliding sequence must step cerulean -> amethyst -> teal -> coral (no consecutive blue-greens)
+    const slot4Colliding = ['srv-1', 'srv-10', 'srv-18', 'srv-9'] as const;
+    expect(slot4Colliding.map((id) => hashWorkspaceServerId(id) % paletteSize)).toEqual([4, 4, 4, 4]);
+    const resolvedSlot4 = resolveWorkspaceAggregateServerColors(slot4Colliding);
+    expect(slot4Colliding.map((id) => resolvedSlot4.get(id)?.id)).toEqual([
+      'cerulean',
+      'amethyst',
+      'teal',
+      'coral',
+    ]);
+
+    // Every adjacent step around the +5 mod 8 ring (including wrap-around) must differ by >= 73deg rounded hue
+    const hueDeg = (rgbStr: string): number => {
+      const [r, g, b] = rgbStr.split(',').map((s) => Number(s.trim()) / 255);
+      const max = Math.max(r!, g!, b!);
+      const min = Math.min(r!, g!, b!);
+      const d = max - min;
+      let h = 0;
+      if (d !== 0) {
+        if (max === r) h = ((g! - b!) / d) % 6;
+        else if (max === g) h = (b! - r!) / d + 2;
+        else h = (r! - g!) / d + 4;
+        h *= 60;
+        if (h < 0) h += 360;
+      }
+      return Math.round(h);
+    };
+    const ringHues = Array.from({ length: paletteSize }, (_, k) =>
+      hueDeg(WORKSPACE_AGGREGATE_SERVER_COLOR_PALETTE[(k * 5) % paletteSize]!.rgb),
+    );
+    for (let i = 0; i < paletteSize; i += 1) {
+      const a = ringHues[i]!;
+      const b = ringHues[(i + 1) % paletteSize]!;
+      const diff = Math.abs(a - b);
+      const circularGap = Math.min(diff, 360 - diff);
+      expect(circularGap, `+5 ring step ${i}->${(i + 1) % paletteSize} hue gap ${circularGap}deg`).toBeGreaterThanOrEqual(73);
+    }
+
     // Same serverId hashes consistently across repeated calls
     expect(hashWorkspaceServerId('srv-alpha')).toBe(hashWorkspaceServerId(' srv-alpha '));
 

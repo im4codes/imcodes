@@ -18,13 +18,13 @@ export interface WorkspaceServerAccentColor {
 
 export const WORKSPACE_AGGREGATE_SERVER_COLOR_PALETTE: readonly WorkspaceServerAccentColor[] = [
   { id: 'cobalt', rgb: '48, 138, 250', badgeFg: '#f0f7ff', activeFg: '#ffffff' },
+  { id: 'amethyst', rgb: '160, 96, 246', badgeFg: '#f6f2ff', activeFg: '#ffffff' },
   { id: 'jade', rgb: '42, 184, 122', badgeFg: '#effcf5', activeFg: '#ffffff' },
-  { id: 'orchid', rgb: '216, 86, 178', badgeFg: '#fdf2fa', activeFg: '#ffffff' },
   { id: 'coral', rgb: '236, 104, 58', badgeFg: '#fff4ef', activeFg: '#ffffff' },
   { id: 'cerulean', rgb: '28, 182, 224', badgeFg: '#eefaff', activeFg: '#ffffff' },
   { id: 'amber', rgb: '226, 162, 34', badgeFg: '#fff9eb', activeFg: '#ffffff' },
   { id: 'teal', rgb: '20, 174, 160', badgeFg: '#edfcf9', activeFg: '#ffffff' },
-  { id: 'amethyst', rgb: '160, 96, 246', badgeFg: '#f6f2ff', activeFg: '#ffffff' },
+  { id: 'orchid', rgb: '216, 86, 178', badgeFg: '#fdf2fa', activeFg: '#ffffff' },
 ] as const;
 
 // Coprime to palette length (8) so collision probing jumps across contrasting hues.
