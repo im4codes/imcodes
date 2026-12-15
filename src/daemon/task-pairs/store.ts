@@ -9,7 +9,6 @@ import { TASK_PAIR_TITLE_ACCESS_FIELD, type TaskPairTitleAccess } from '../../..
  * engine can be removed without touching pair data. The full pair state is a
  * JSON column; the columns beside it exist only for lookups.
  */
-import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
