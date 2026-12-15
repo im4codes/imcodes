@@ -1323,4 +1323,155 @@ describe('auth nonce exchange API', () => {
     expect(expired).not.toHaveBeenCalled();
     vi.useRealTimers();
   });
+
+  it('treats 400 invalid_body from /api/auth/refresh as auth failure, verifies /me, and triggers onAuthExpired on 401', async () => {
+    const fetchMock = vi.mocked(fetch);
+    fetchMock
+      .mockResolvedValueOnce(new Response('', { status: 401 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'invalid_body' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'invalid_body' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      }))
+      .mockResolvedValueOnce(new Response('', { status: 401 }));
+
+    const expired = vi.fn();
+    const { configure, apiFetch, onAuthExpired } = await import('../src/api.js');
+    configure('');
+    onAuthExpired(expired);
+
+    await expect(apiFetch('/api/shares')).rejects.toMatchObject({
+      status: 401,
+      body: 'session_expired',
+    });
+    expect(expired).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+      '/api/shares',
+      '/api/auth/refresh',
+      '/api/auth/refresh',
+      '/api/auth/user/me',
+    ]);
+  });
+
+  it('retries original request after 400 invalid_body refresh when /api/auth/user/me returns 200', async () => {
+    const fetchMock = vi.mocked(fetch);
+    fetchMock
+      .mockResolvedValueOnce(new Response('', { status: 401 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'invalid_body' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: 'invalid_body' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      }))
+      .mockResolvedValueOnce(jsonResponse({ id: 'user-1' }))
+      .mockResolvedValueOnce(jsonResponse({ shares: [] }));
+
+    const expired = vi.fn();
+    const { configure, apiFetch, onAuthExpired } = await import('../src/api.js');
+    configure('');
+    onAuthExpired(expired);
+
+    await expect(apiFetch('/api/shares')).resolves.toEqual({ shares: [] });
+    expect(expired).not.toHaveBeenCalled();
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+      '/api/shares',
+      '/api/auth/refresh',
+      '/api/auth/refresh',
+      '/api/auth/user/me',
+      '/api/shares',
+    ]);
+  });
+
+  it('preserves non-logout behavior for transient 408/5xx and 409 refresh failures', async () => {
+    for (const [refreshStatus, body, expectedStatus] of [
+      [408, JSON.stringify({ error: 'request_timeout' }), 408],
+      [502, 'bad_gateway', 503],
+      [409, 'account_changed', 409],
+    ] as const) {
+      vi.resetModules();
+      const fetchMock = vi.mocked(fetch);
+      fetchMock.mockReset();
+      fetchMock
+        .mockResolvedValueOnce(new Response('', { status: 401 }))
+        .mockResolvedValue(new Response(body, {
+          status: refreshStatus,
+          headers: { 'Content-Type': 'application/json' },
+        }));
+
+      const expired = vi.fn();
+      const { configure, apiFetch, onAuthExpired } = await import('../src/api.js');
+      configure('');
+      onAuthExpired(expired);
+
+      await expect(apiFetch('/api/shares')).rejects.toMatchObject({ status: expectedStatus });
+      expect(expired).not.toHaveBeenCalled();
+      expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/api/auth/user/me'))).toBe(false);
+    }
+  });
+
+  it('does not spin or poison _lastRefreshFailure when proactive refresh gets 400 invalid_body', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.mocked(fetch);
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/refresh')) {
+        return new Response(JSON.stringify({ error: 'invalid_body' }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('', { status: 401 });
+    });
+
+    const expired = vi.fn();
+    const { configure, apiFetch, onAuthExpired, startProactiveRefresh, stopProactiveRefresh } = await import('../src/api.js');
+    configure('');
+    onAuthExpired(expired);
+    startProactiveRefresh();
+
+    // First proactive refresh at 15 min -> schedules single retry at +30s
+    await vi.advanceTimersByTimeAsync(15 * 60 * 1000);
+    await vi.advanceTimersByTimeAsync(35 * 1000);
+    stopProactiveRefresh();
+
+    const refreshCallsBeforeApiFetch = fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/api/auth/refresh')).length;
+    expect(refreshCallsBeforeApiFetch).toBe(2);
+    expect(expired).not.toHaveBeenCalled();
+    vi.useRealTimers();
+
+    // Subsequent apiFetch still verifies /me and triggers onAuthExpired instead of throwing 400 invalid_body
+    await expect(apiFetch('/api/shares')).rejects.toMatchObject({
+      status: 401,
+      body: 'session_expired',
+    });
+    expect(expired).toHaveBeenCalledOnce();
+  });
+
+  it('keeps Bearer API key mode bypassing /api/auth/refresh on 401', async () => {
+    const fetchMock = vi.mocked(fetch);
+    fetchMock
+      .mockResolvedValueOnce(new Response('', { status: 401 }))
+      .mockResolvedValueOnce(new Response('', { status: 401 }));
+
+    const expired = vi.fn();
+    const { configureApiKey, clearApiKey, apiFetch, onAuthExpired } = await import('../src/api.js');
+    clearApiKey();
+    configureApiKey('deck_valid_native_key');
+    onAuthExpired(expired);
+
+    await expect(apiFetch('/api/shares')).rejects.toMatchObject({
+      status: 401,
+      body: 'session_expired',
+    });
+    expect(expired).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+      '/api/shares',
+      '/api/auth/user/me',
+    ]);
+  });
 });

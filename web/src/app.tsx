@@ -1238,25 +1238,45 @@ function saveMobileHideServerBar(hidden: boolean): void {
   }
 }
 
-function formatSharedAccessError(
+export function formatSharedAccessError(
   error: unknown,
   t?: (key: string, options?: any) => string,
 ): string {
+  const openFailedFallback = t ? t('share.sharedWithMe.openFailed') : 'Failed to open collaborative workspace. Please try again.';
   if (error instanceof SharedOpenTimeoutError || (error instanceof Error && error.name === 'SharedOpenTimeoutError')) {
     return t ? t('share.sharedWithMe.openTimeout') : 'Opening collaborative workspace timed out. Please try again.';
   }
   if (error instanceof ApiError) {
-    try {
-      const parsed = JSON.parse(error.body) as { reason?: unknown; error?: unknown };
-      if (typeof parsed?.reason === 'string') {
-        const reasonKey = `share.reason.${parsed.reason}`;
-        if (t) {
-          const translated = t(reasonKey);
-          if (translated && translated !== reasonKey) return translated;
+    const trimmedBody = error.body.trim();
+    if (trimmedBody.startsWith('{') || trimmedBody.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmedBody) as { reason?: unknown; error?: unknown; message?: unknown };
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          if (typeof parsed.reason === 'string' && parsed.reason.trim()) {
+            const reasonKey = `share.reason.${parsed.reason.trim()}`;
+            if (t) {
+              const translated = t(reasonKey);
+              if (translated && translated !== reasonKey) return translated;
+            }
+          }
+          if (typeof parsed.message === 'string' && parsed.message.trim()) {
+            return parsed.message.trim();
+          }
+          if (typeof parsed.error === 'string' && parsed.error.trim()) {
+            const errKey = `share.reason.${parsed.error.trim()}`;
+            if (t) {
+              const translated = t(errKey);
+              if (translated && translated !== errKey) return translated;
+            }
+          }
         }
-      }
-    } catch { /* ignore JSON parse error */ }
-    return error.body || error.message;
+      } catch { /* ignore JSON parse error */ }
+      return openFailedFallback;
+    }
+    if (trimmedBody === 'session_expired') {
+      return openFailedFallback;
+    }
+    return error.body || error.message || openFailedFallback;
   }
   if (error instanceof Error) {
     if (error.name === 'AbortError') {

@@ -923,6 +923,12 @@ async function verifyCurrentSession(signal?: AbortSignal, expectedEpoch?: number
   return false;
 }
 
+function isAuthRejectionRefreshStatus(status: number): boolean {
+  // 400 from POST /api/auth/refresh (with empty body) means the refresh cookie/token
+  // is missing or unusable — never transient like 408/429/5xx or 409 account conflict.
+  return status === 400 || status === 401 || status === 403;
+}
+
 async function performSingleRefreshHttp(): Promise<boolean> {
   const startAuthEpoch = _authCookieEpoch;
   const isSameEpoch = () => _authCookieEpoch === startAuthEpoch;
@@ -1002,7 +1008,7 @@ async function performSingleRefreshHttp(): Promise<boolean> {
       const body = await res.text().catch(() => '');
       if (!isSameEpoch()) throw new ApiError(503, 'auth_cookie_mutex_aborted');
       console.warn(`[auth] doRefresh FAILED: ${res.status}: ${body}`);
-      if (res.status !== 401 && res.status !== 403) {
+      if (!isAuthRejectionRefreshStatus(res.status)) {
         _lastRefreshFailure = { status: res.status, body };
         let retryAfterMs = RETRY_REFRESH_MS;
         try {
@@ -2151,9 +2157,9 @@ async function apiFetchInner<T = unknown>(
     }
     throwIfAborted(opts.signal);
     assertCookieEpoch(cookieEpoch);
-    // 429 and other non-auth refresh failures are transient. Do not verify
-    // /me and call onAuthExpired: the current session may still be valid.
-    if (_lastRefreshFailure && _lastRefreshFailure.status !== 401 && _lastRefreshFailure.status !== 403) {
+    // 429 and other non-auth refresh failures (408, 409, 5xx) are transient or identity conflicts.
+    // Do not verify /me and call onAuthExpired: the current session may still be valid.
+    if (_lastRefreshFailure && !isAuthRejectionRefreshStatus(_lastRefreshFailure.status)) {
       throw new ApiError(_lastRefreshFailure.status, _lastRefreshFailure.body);
     }
     // Both refresh attempts failed — but verify session is truly expired before logout.

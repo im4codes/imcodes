@@ -76,4 +76,26 @@ describe('app shell pure helpers', () => {
     expect(helpers.updateServerDaemonVersion(servers, 'missing', 'x')).toEqual(servers);
     expect(helpers.updateServerDaemonVersion(servers, 'srv-1', null)).toEqual(servers);
   });
+
+  it('never leaks raw JSON error strings from formatSharedAccessError', async () => {
+    const { ApiError } = await import('../src/api.js');
+    const t = (key: string) => ({
+      'share.sharedWithMe.openFailed': 'Failed to open collaborative workspace. Please try again.',
+      'share.sharedWithMe.openTimeout': 'Opening collaborative workspace timed out. Please try again.',
+      'share.reason.share-revoked': 'This collaboration access was revoked.',
+    }[key] ?? key);
+
+    expect(helpers.formatSharedAccessError(new ApiError(400, JSON.stringify({ error: 'invalid_body' })), t))
+      .toBe('Failed to open collaborative workspace. Please try again.');
+    expect(helpers.formatSharedAccessError(new ApiError(500, JSON.stringify({ error: 'unexpected_error' })), t))
+      .toBe('Failed to open collaborative workspace. Please try again.');
+    expect(helpers.formatSharedAccessError(new ApiError(401, 'session_expired'), t))
+      .toBe('Failed to open collaborative workspace. Please try again.');
+    expect(helpers.formatSharedAccessError(new ApiError(403, JSON.stringify({ reason: 'share-revoked' })), t))
+      .toBe('This collaboration access was revoked.');
+    expect(helpers.formatSharedAccessError(new ApiError(400, JSON.stringify({ message: 'Workspace unavailable' })), t))
+      .toBe('Workspace unavailable');
+    expect(helpers.formatSharedAccessError(new ApiError(502, 'Gateway timeout'), t))
+      .toBe('Gateway timeout');
+  });
 });
