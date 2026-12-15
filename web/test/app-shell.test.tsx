@@ -29544,4 +29544,132 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       setServerR2RelayEnabled(false);
     }
   }, 20_000);
+
+  it('preserves in-flight /me recovery and pending cooldown timers for the same identity across WS disconnects', async () => {
+    nativeState.value = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://native.example.com' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    getServerUrlMock.mockResolvedValue('https://native.example.com');
+    getAuthKeyMock.mockResolvedValue('valid-cached-key');
+
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') throw new Error('network_offline');
+      if (path === '/api/server') return serverList();
+      if (path === '/api/server/srv-1/sessions') return sessionList();
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    // Part A: WS connected -> delayed fetchMe #2 -> WS disconnected -> same-identity 200 still enables R2
+    let resolveWsRetryMe!: (val: { id: string; is_admin: boolean; display_name: string | null; username: string | null; has_password: boolean; r2RelayEnabled?: boolean }) => void;
+    let callIdx = 0;
+    fetchMeMock.mockReset();
+    fetchMeMock.mockImplementation(async () => {
+      callIdx += 1;
+      if (callIdx === 1) throw new Error('offline_initial');
+      return new Promise((resolve) => {
+        resolveWsRetryMe = resolve;
+      });
+    });
+
+    const { App } = await importApp();
+    const { isServerR2RelayEnabled, setServerR2RelayEnabled } = await import('../src/r2-relay-preference.js');
+    setServerR2RelayEnabled(false);
+    let view = render(<App />);
+    try {
+      expect(await screen.findByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+      await waitFor(() => expect(fetchMeMock).toHaveBeenCalledTimes(1));
+      expect(isServerR2RelayEnabled()).toBe(false);
+
+      const wsClient = await getActiveWsClient();
+      await act(async () => {
+        wsClient.emit({ type: 'session.event', event: 'connected', session: '', state: 'connected' });
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(fetchMeMock).toHaveBeenCalledTimes(2));
+      expect(resolveWsRetryMe).toBeTypeOf('function');
+
+      // WS disconnects before the in-flight HTTP /me resolves for the same identity
+      await act(async () => {
+        wsClient.emit({ type: 'session.event', event: 'disconnected', session: '', state: 'disconnected' });
+        await Promise.resolve();
+      });
+
+      await act(async () => {
+        resolveWsRetryMe({
+          id: 'user-1',
+          is_admin: false,
+          display_name: 'Ada',
+          username: 'ada',
+          has_password: true,
+          r2RelayEnabled: true,
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(isServerR2RelayEnabled()).toBe(true));
+      expect(fetchMeMock).toHaveBeenCalledTimes(2);
+
+      // Part B: pending cooldown retry timer survives WS disconnect -> still fires after cooldown
+      view.unmount();
+      cleanup();
+      setServerR2RelayEnabled(false);
+
+      let failStage = true;
+      fetchMeMock.mockReset();
+      fetchMeMock.mockImplementation(async () => {
+        if (failStage) throw new Error('offline_still');
+        return {
+          id: 'user-1',
+          is_admin: false,
+          display_name: 'Ada',
+          username: 'ada',
+          has_password: true,
+          r2RelayEnabled: true,
+        };
+      });
+
+      vi.useFakeTimers();
+      view = render(<App />);
+      for (let i = 0; i < 10 && !screen.queryByTestId('session-pane-deck_alpha_brain'); i++) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(20);
+        });
+      }
+      expect(screen.getByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+      expect(fetchMeMock).toHaveBeenCalledTimes(1);
+
+      // WS connects (attempt #2 fails while connected becomes true)
+      const ws2 = wsInstances.findLast((instance) => instance.messageHandlers.length > 0)!;
+      await act(async () => {
+        ws2.emit({ type: 'session.event', event: 'connected', session: '', state: 'connected' });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(fetchMeMock).toHaveBeenCalledTimes(2);
+
+      // Single visibilitychange inside cooldown schedules retry timer, then WS disconnects before timer fires
+      failStage = false;
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      act(() => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      await act(async () => {
+        ws2.emit({ type: 'session.event', event: 'disconnected', session: '', state: 'disconnected' });
+        await Promise.resolve();
+      });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_600);
+      });
+      expect(fetchMeMock).toHaveBeenCalledTimes(3);
+      expect(isServerR2RelayEnabled()).toBe(true);
+    } finally {
+      vi.useRealTimers();
+      view.unmount();
+      setServerR2RelayEnabled(false);
+      nativeState.value = false;
+    }
+  }, 20_000);
 });

@@ -1731,11 +1731,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const authMutationGenerationRef = useRef(0);
   const meProfileSyncRef = useRef<{
     key: string;
+    requestId: number;
     inFlight: boolean;
     succeeded: boolean;
     lastFailedAt: number;
     pendingRecovery: 'none' | 'recovery' | 'ws_connected';
   } | null>(null);
+  const meProfileRequestSeqRef = useRef(0);
   const meProfileRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastAccountSyncMetaRef = useRef<{ key: string; meta: string } | null>(null);
   const clearMeProfileRetryTimer = useCallback(() => {
@@ -6811,6 +6813,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     clearMeProfileRetryTimer();
     meProfileSyncRef.current = {
       key: contextKey,
+      requestId: meProfileSyncRef.current?.key === contextKey ? meProfileSyncRef.current.requestId : 0,
       inFlight: false,
       succeeded: true,
       lastFailedAt: 0,
@@ -6908,8 +6911,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
     }
     clearMeProfileRetryTimer();
+    const requestId = ++meProfileRequestSeqRef.current;
     meProfileSyncRef.current = {
       key: contextKey,
+      requestId,
       inFlight: true,
       succeeded: prev?.key === contextKey ? prev.succeeded : false,
       lastFailedAt: prev?.key === contextKey ? prev.lastFailedAt : 0,
@@ -6922,26 +6927,40 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       && authRef.current?.userId === expectedUserId
       && authRef.current?.baseUrl === expectedBaseUrl
     );
+    const isActiveSyncRequest = () => {
+      const current = meProfileSyncRef.current;
+      return current?.key === contextKey && current.requestId === requestId;
+    };
     fetchMe({ expectedUserId, shouldNotifyAuthExpired: isCurrentContext }).then((me) => {
       if (!isCurrentContext() || me.id !== expectedUserId) {
-        if (meProfileSyncRef.current?.key === contextKey && meProfileSyncRef.current.inFlight) {
+        if (isActiveSyncRequest() && meProfileSyncRef.current?.inFlight) {
           meProfileSyncRef.current = { ...meProfileSyncRef.current, inFlight: false };
         }
+        return;
+      }
+      if (!isActiveSyncRequest() && meProfileSyncRef.current?.key === contextKey && meProfileSyncRef.current.inFlight) {
+        // Newer in-flight request supersedes an older cancelled/stale attempt on the same identity.
         return;
       }
       applySyncedMeProfile(me, expectedGen, expectedUserId, expectedBaseUrl, () => localCancelled, { refreshAccounts: true });
     }).catch((err) => {
       const isAuth401 = err instanceof ApiError && err.status === 401;
-      const pending = meProfileSyncRef.current?.key === contextKey ? meProfileSyncRef.current.pendingRecovery : 'none';
-      if (meProfileSyncRef.current?.key === contextKey) {
-        meProfileSyncRef.current = {
-          key: contextKey,
-          inFlight: false,
-          succeeded: false,
-          lastFailedAt: Date.now(),
-          pendingRecovery: 'none',
-        };
+      if (!isActiveSyncRequest()) {
+        if (isAuth401 && isCurrentContext()) {
+          clearMeProfileRetryTimer();
+          void clearAuthState('me_profile_401', { credentialServerUrl: expectedBaseUrl });
+        }
+        return;
       }
+      const pending = meProfileSyncRef.current?.pendingRecovery ?? 'none';
+      meProfileSyncRef.current = {
+        key: contextKey,
+        requestId,
+        inFlight: false,
+        succeeded: false,
+        lastFailedAt: Date.now(),
+        pendingRecovery: 'none',
+      };
       if (isAuth401 && isCurrentContext()) {
         clearMeProfileRetryTimer();
         void clearAuthState('me_profile_401', { credentialServerUrl: expectedBaseUrl });
@@ -6953,7 +6972,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     });
     return () => {
       localCancelled = true;
-      if (meProfileSyncRef.current?.key === contextKey && meProfileSyncRef.current.inFlight) {
+      if (isActiveSyncRequest() && meProfileSyncRef.current?.inFlight) {
         meProfileSyncRef.current = { ...meProfileSyncRef.current, inFlight: false };
       }
     };
@@ -6982,15 +7001,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return;
     }
     if (isNative() && !nativeReady) return;
-    return syncCurrentUserMe('mount');
+    const cancelMountSync = syncCurrentUserMe('mount');
+    return () => {
+      cancelMountSync?.();
+      clearMeProfileRetryTimer();
+    };
   }, [auth, clearMeProfileRetryTimer, nativeReady, refreshSavedAccounts, syncCurrentUserMe]);
 
   useEffect(() => {
     if (!auth || (isNative() && !nativeReady)) return;
-    let cancelWsRecovery: (() => void) | undefined;
-    if (connected) {
-      cancelWsRecovery = syncCurrentUserMe('ws_connected');
-    }
     const onRecover = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       syncCurrentUserMe('recovery');
@@ -6998,12 +7017,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     document.addEventListener('visibilitychange', onRecover);
     window.addEventListener('online', onRecover);
     return () => {
-      cancelWsRecovery?.();
-      clearMeProfileRetryTimer();
       document.removeEventListener('visibilitychange', onRecover);
       window.removeEventListener('online', onRecover);
     };
-  }, [auth, clearMeProfileRetryTimer, connected, nativeReady, syncCurrentUserMe]);
+  }, [auth, nativeReady, syncCurrentUserMe]);
+
+  useEffect(() => {
+    if (!auth || (isNative() && !nativeReady) || !connected) return;
+    // Trigger recovery without cancelling the HTTP request or timers if WS disconnects again.
+    syncCurrentUserMe('ws_connected');
+  }, [auth, connected, nativeReady, syncCurrentUserMe]);
 
   const EnterpriseConsoleComponent = enterprisePlugin.enabled ? enterprisePlugin.EnterpriseConsole : undefined;
   const canAccessEnterpriseConsole = Boolean(
