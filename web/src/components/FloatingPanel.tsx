@@ -369,7 +369,7 @@ export function FloatingPanel({
         }}
       >
         <div className="floating-panel-safe-area" style={{ height: 'max(var(--sat, 0px), var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px))', flexShrink: 0, background: '#12161c' }} />
-        {!hideTitleBar && <div className="floating-panel-titlebar" style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '3px 10px', minHeight: 28, background: '#181c22', borderBottom: '1px solid rgba(255, 255, 255, 0.12)', flexShrink: 0 }}>
+        {!hideTitleBar && <div className="floating-panel-titlebar" style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '3px 10px', minHeight: 28, background: '#181c22', borderBottom: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))', flexShrink: 0 }}>
           <span
             title={title}
             style={{
@@ -380,7 +380,7 @@ export function FloatingPanel({
               whiteSpace: 'nowrap',
               fontSize: 12,
               lineHeight: 1.2,
-              color: '#94a3b8',
+              color: 'var(--light-text-muted, #94a3b8)',
               fontWeight: 600,
             }}
           >
@@ -393,7 +393,7 @@ export function FloatingPanel({
             style={{
               background: 'none',
               border: 'none',
-              color: '#94a3b8',
+              color: 'var(--light-text-muted, #94a3b8)',
               cursor: 'pointer',
               fontSize: 15,
               lineHeight: 1.1,
@@ -476,7 +476,7 @@ export function FloatingPanel({
         style={{
           display: 'flex', alignItems: 'center', gap: 8,
           padding: '6px 12px', background: '#181c22', cursor: isDesktopMaximized ? 'default' : 'grab',
-          borderBottom: '1px solid rgba(255, 255, 255, 0.12)', flexShrink: 0, userSelect: 'none', WebkitUserSelect: 'none',
+          borderBottom: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))', flexShrink: 0, userSelect: 'none', WebkitUserSelect: 'none',
         }}
       >
         <span
@@ -488,7 +488,7 @@ export function FloatingPanel({
             textOverflow: 'ellipsis',
             whiteSpace: 'nowrap',
             fontSize: 12,
-            color: '#94a3b8',
+            color: 'var(--light-text-muted, #94a3b8)',
             fontWeight: 600,
           }}
         >

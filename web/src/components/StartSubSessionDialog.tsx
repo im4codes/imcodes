@@ -613,7 +613,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
         <div class="dialog-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           {/* Type selection */}
           <div>
-            <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 8 }}>{t('session.type')}</div>
+            <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', marginBottom: 8 }}>{t('session.type')}</div>
             <div class="session-agent-groups">
               {agentGroups.map((group) => {
                 const allowedItems = allowedAgentTypeSet
@@ -686,7 +686,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
                 />
                 <span
                   style={{
-                    color: '#e2e8f0',
+                    color: 'var(--light-text, #e2e8f0)',
                     fontSize: 13,
                     overflowWrap: 'break-word',
                     minWidth: 0,
@@ -700,7 +700,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
                 style={{
                   marginLeft: 24,
                   marginTop: 4,
-                  color: '#94a3b8',
+                  color: 'var(--light-text-muted, #94a3b8)',
                   fontSize: 12,
                   lineHeight: 1.35,
                 }}
@@ -714,7 +714,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
           {/* Script command (only for script type) */}
           {type === 'script' && (
             <div>
-              <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 8 }}>Command</div>
+              <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', marginBottom: 8 }}>Command</div>
               <input
                 class="input"
                 placeholder="e.g. df -h, kubectl get pods, htop -t"
@@ -723,7 +723,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
                 style={{ width: '100%' }}
                 autoFocus
               />
-              <div style={{ fontSize: 12, color: '#94a3b8', marginTop: 12, marginBottom: 8 }}>Interval (seconds)</div>
+              <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', marginTop: 12, marginBottom: 8 }}>Interval (seconds)</div>
               <input
                 class="input"
                 type="number"
@@ -738,9 +738,9 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
           {/* Shell binary picker (only for shell type) */}
           {type === 'shell' && (
             <div>
-              <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 8 }}>Shell</div>
+              <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', marginBottom: 8 }}>Shell</div>
               {detectingShells ? (
-                <div style={{ fontSize: 12, color: '#64748b' }}>Detecting shells...</div>
+                <div style={{ fontSize: 12, color: 'var(--light-text-muted, #64748b)' }}>Detecting shells...</div>
               ) : shells.length > 0 ? (
                 <select
                   class="input"
@@ -766,7 +766,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
           {type === 'openclaw' && (
             <>
               <div>
-                <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 8 }}>{t('session.sessionMode')}</div>
+                <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', marginBottom: 8 }}>{t('session.sessionMode')}</div>
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
                   <button
                     class={`subsession-type-btn${ocMode === 'new' ? ' active' : ''}`}
@@ -786,7 +786,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
               {ocMode === 'bind' ? (
                 <div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
-                    <div style={{ fontSize: 12, color: '#94a3b8' }}>{t('session.selectSession')}</div>
+                    <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)' }}>{t('session.selectSession')}</div>
                     <button
                       type="button"
                       class="btn btn-secondary"
@@ -798,7 +798,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
                     </button>
                   </div>
                   {ocRemoteSessions.length === 0 ? (
-                    <div style={{ fontSize: 12, color: '#64748b' }}>{t('session.noSessions')}</div>
+                    <div style={{ fontSize: 12, color: 'var(--light-text-muted, #64748b)' }}>{t('session.noSessions')}</div>
                   ) : (
                     <select
                       class="input"
@@ -815,7 +815,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
                 </div>
               ) : (
                 <div>
-                  <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 8 }}>{t('session.sessionKey')}</div>
+                  <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', marginBottom: 8 }}>{t('session.sessionKey')}</div>
                   <div style={{ display: 'flex', gap: 8 }}>
                     <input
                       class="input"
@@ -845,7 +845,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
             <>
               <div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                  <span style={{ fontSize: 12, color: '#94a3b8' }}>{providerPresetLabel}</span>
+                  <span style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)' }}>{providerPresetLabel}</span>
                   <button type="button" style={{ background: 'none', border: 'none', color: '#3b82f6', cursor: 'pointer', fontSize: 11, padding: 0 }} onClick={() => setShowPresetEditor(!showPresetEditor)}>
                     {showPresetEditor ? `▾ ${t('common.close')}` : t('new_session.api_provider_add_edit')}
                   </button>
@@ -890,7 +890,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
 
               {ccPreset && (
                 <div>
-                  <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 8 }}>Extra init prompt</div>
+                  <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', marginBottom: 8 }}>Extra init prompt</div>
                   <textarea class="input" placeholder="Additional instruction..." value={ccInitPrompt} rows={2} onInput={(e) => setCcInitPrompt((e.target as HTMLTextAreaElement).value)} style={{ width: '100%', resize: 'vertical' }} />
                 </div>
               )}
@@ -900,7 +900,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
           {/* Working directory */}
           {thinkingLevels.length > 0 && (
             <div>
-              <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 8 }}>{t('session.thinking')}</div>
+              <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', marginBottom: 8 }}>{t('session.thinking')}</div>
               <select
                 class="input"
                 value={thinking}
@@ -916,7 +916,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
 
           {supportsModelSelection && (
             <div>
-              <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 8 }}>{t('session.supervision.model')}</div>
+              <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', marginBottom: 8 }}>{t('session.supervision.model')}</div>
               {modelSuggestions.length > 0 ? (() => {
                 const selectedModel = requestedModel.trim();
                 return (
@@ -977,17 +977,17 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
                 />
               )}
               {type === 'grok-sdk' && transportModels.error && (
-                <div role="alert" style={{ marginTop: 6, color: '#fca5a5', fontSize: 12 }}>
+                <div role="alert" style={{ marginTop: 6, color: 'var(--light-danger, #fca5a5)', fontSize: 12 }}>
                   {t('new_session.grok_prerequisite_error', { error: transportModels.error })}
                 </div>
               )}
               {type === HERMES_AGENT_PROVIDER_ID && transportModels.error && (
-                <div role="alert" style={{ marginTop: 6, color: '#fca5a5', fontSize: 12 }}>
+                <div role="alert" style={{ marginTop: 6, color: 'var(--light-danger, #fca5a5)', fontSize: 12 }}>
                   {t('new_session.hermes_prerequisite_error', { error: transportModels.error })}
                 </div>
               )}
               {type === AGY_SDK_PROVIDER_ID && transportModels.error && (
-                <div role="alert" style={{ marginTop: 6, color: '#fca5a5', fontSize: 12 }}>
+                <div role="alert" style={{ marginTop: 6, color: 'var(--light-danger, #fca5a5)', fontSize: 12 }}>
                   {t('new_session.agy_prerequisite_error', { error: transportModels.error })}
                 </div>
               )}
@@ -996,7 +996,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
 
           {/* Working directory */}
           <div>
-            <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 8 }}>{t('session.subsessionWorkingDirectory')}</div>
+            <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', marginBottom: 8 }}>{t('session.subsessionWorkingDirectory')}</div>
             <div class="input-with-browse">
               <input
                 class="input"
@@ -1007,14 +1007,14 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
                 aria-disabled="true"
               />
             </div>
-            <div style={{ color: '#94a3b8', fontSize: 12, marginTop: 4, lineHeight: 1.4 }}>
+            <div style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: 12, marginTop: 4, lineHeight: 1.4 }}>
               {t('session.subsessionWorkingDirectoryLocked')}
             </div>
           </div>
 
           {/* Label */}
           <div>
-            <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 8 }}>Label (optional)</div>
+            <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', marginBottom: 8 }}>Label (optional)</div>
             <input
               class="input"
               placeholder="e.g. backend"
@@ -1027,7 +1027,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
           {/* Quantity: launch several identical sub-sessions at once */}
           {canLaunchMultiple && (
             <div>
-              <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 8 }}>{t('new_session.launch_count')}</div>
+              <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', marginBottom: 8 }}>{t('new_session.launch_count')}</div>
               <input
                 class="input"
                 type="number"
@@ -1039,7 +1039,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
                 aria-label={t('new_session.launch_count')}
               />
               {launchCount > 1 && (
-                <div style={{ color: '#94a3b8', fontSize: 12, marginTop: 4, lineHeight: 1.4 }}>
+                <div style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: 12, marginTop: 4, lineHeight: 1.4 }}>
                   {t('new_session.launch_count_hint', { count: launchCount })}
                 </div>
               )}
@@ -1048,7 +1048,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
 
           {/* Description / persona */}
           <div>
-            <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 8 }}>{t('session.description')}</div>
+            <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', marginBottom: 8 }}>{t('session.description')}</div>
             <textarea
               class="input"
               placeholder={t('session.descriptionPlaceholder')}

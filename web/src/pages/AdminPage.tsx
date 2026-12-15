@@ -188,8 +188,8 @@ export function AdminPage({ onBack }: Props) {
   };
 
   const cardStyle: Record<string, string> = {
-    background: 'rgba(255, 255, 255, 0.045)',
-    border: '1px solid rgba(255, 255, 255, 0.12)',
+    background: 'var(--light-bg-elevated, rgba(255, 255, 255, 0.045))',
+    border: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))',
     borderRadius: '12px',
     padding: '20px',
     marginBottom: '16px',
@@ -197,9 +197,9 @@ export function AdminPage({ onBack }: Props) {
 
   const btnSecondary: Record<string, string> = {
     padding: '8px 16px',
-    background: 'rgba(255, 255, 255, 0.08)',
-    color: '#e2e8f0',
-    border: '1px solid rgba(255, 255, 255, 0.14)',
+    background: 'var(--light-bg-elevated, rgba(255, 255, 255, 0.08))',
+    color: 'var(--light-text, #e2e8f0)',
+    border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
     borderRadius: '8px',
     cursor: 'pointer',
     fontSize: '14px',
@@ -233,7 +233,7 @@ export function AdminPage({ onBack }: Props) {
     <div
       data-testid="admin-page-scroll"
       style={{
-        background: '#080b10', color: '#e2e8f0', flex: '1 1 auto', width: '100%', height: '100%', minHeight: 0,
+        background: 'var(--light-bg, #080b10)', color: 'var(--light-text, #e2e8f0)', flex: '1 1 auto', width: '100%', height: '100%', minHeight: 0,
         boxSizing: 'border-box', padding: '20px', overflowY: 'auto', overscrollBehaviorY: 'contain',
         touchAction: 'pan-y', WebkitOverflowScrolling: 'touch',
       }}
@@ -256,7 +256,7 @@ export function AdminPage({ onBack }: Props) {
           <>
             {/* Settings */}
             <div style={cardStyle}>
-              <h2 style={{ fontSize: '16px', fontWeight: '600', marginBottom: '16px', color: '#94a3b8' }}>
+              <h2 style={{ fontSize: '16px', fontWeight: '600', marginBottom: '16px', color: 'var(--light-text-muted, #94a3b8)' }}>
                 {t('admin.settings')}
               </h2>
 
@@ -314,7 +314,7 @@ export function AdminPage({ onBack }: Props) {
 
             {/* User List */}
             <div style={cardStyle}>
-              <h2 style={{ fontSize: '16px', fontWeight: '600', marginBottom: '16px', color: '#94a3b8' }}>
+              <h2 style={{ fontSize: '16px', fontWeight: '600', marginBottom: '16px', color: 'var(--light-text-muted, #94a3b8)' }}>
                 {t('admin.users')} ({filteredUsers.length}/{users.length})
               </h2>
 
@@ -330,7 +330,7 @@ export function AdminPage({ onBack }: Props) {
                   aria-label={t('admin.search_placeholder')}
                   style={{
                     width: '100%', boxSizing: 'border-box', padding: '9px 12px', borderRadius: '8px',
-                    border: '1px solid rgba(255, 255, 255, 0.14)', background: '#080b10', color: '#e2e8f0', fontSize: '13px',
+                    border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))', background: 'var(--light-input-bg, #080b10)', color: 'var(--light-text, #e2e8f0)', fontSize: '13px',
                     outline: 'none',
                   }}
                 />
@@ -364,19 +364,19 @@ export function AdminPage({ onBack }: Props) {
                 <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
                   <thead>
                     <tr style={{ borderBottom: '1px solid #334155', textAlign: 'left' }}>
-                      <th style={{ padding: '8px 8px', color: '#94a3b8', fontWeight: '500' }}>{t('admin.col_username')}</th>
-                      <th style={{ padding: '8px 8px', color: '#94a3b8', fontWeight: '500' }}>{t('admin.col_display_name')}</th>
-                      <th style={{ padding: '8px 8px', color: '#94a3b8', fontWeight: '500' }}>{t('admin.col_status')}</th>
-                      <th style={{ padding: '8px 8px', color: '#94a3b8', fontWeight: '500' }}>{t('admin.col_role')}</th>
-                      <th style={{ padding: '8px 8px', color: '#94a3b8', fontWeight: '500' }}>{t('admin.col_created')}</th>
-                      <th style={{ padding: '8px 8px', color: '#94a3b8', fontWeight: '500' }}>{t('admin.col_actions')}</th>
+                      <th style={{ padding: '8px 8px', color: 'var(--light-text-muted, #94a3b8)', fontWeight: '500' }}>{t('admin.col_username')}</th>
+                      <th style={{ padding: '8px 8px', color: 'var(--light-text-muted, #94a3b8)', fontWeight: '500' }}>{t('admin.col_display_name')}</th>
+                      <th style={{ padding: '8px 8px', color: 'var(--light-text-muted, #94a3b8)', fontWeight: '500' }}>{t('admin.col_status')}</th>
+                      <th style={{ padding: '8px 8px', color: 'var(--light-text-muted, #94a3b8)', fontWeight: '500' }}>{t('admin.col_role')}</th>
+                      <th style={{ padding: '8px 8px', color: 'var(--light-text-muted, #94a3b8)', fontWeight: '500' }}>{t('admin.col_created')}</th>
+                      <th style={{ padding: '8px 8px', color: 'var(--light-text-muted, #94a3b8)', fontWeight: '500' }}>{t('admin.col_actions')}</th>
                     </tr>
                   </thead>
                   <tbody>
                     {visibleUsers.map((user) => (
                       <tr key={user.id} style={{ borderBottom: '1px solid rgba(255, 255, 255, 0.08)' }}>
                         <td style={{ padding: '10px 8px' }}>{user.username ?? '-'}</td>
-                        <td style={{ padding: '10px 8px', color: '#94a3b8' }}>{user.displayName ?? '-'}</td>
+                        <td style={{ padding: '10px 8px', color: 'var(--light-text-muted, #94a3b8)' }}>{user.displayName ?? '-'}</td>
                         <td style={{ padding: '10px 8px' }}>
                           <span style={statusBadge(user.status)}>{t(`admin.status_${user.status}`)}</span>
                         </td>
@@ -431,7 +431,7 @@ export function AdminPage({ onBack }: Props) {
                   >
                     {t('admin.previous_page')}
                   </button>
-                  <span style={{ color: '#94a3b8', fontSize: '12px', minWidth: '88px', textAlign: 'center' }}>
+                  <span style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: '12px', minWidth: '88px', textAlign: 'center' }}>
                     {t('admin.page_info', { current: currentPage, total: totalPages })}
                   </span>
                   <button
@@ -451,11 +451,11 @@ export function AdminPage({ onBack }: Props) {
         {/* Confirmation dialog */}
         {confirmAction && (
           <div style={{ position: 'fixed', inset: 0, width: 'var(--imcodes-ui-vw, 100%)', height: 'var(--vvh, var(--imcodes-ui-dvh))', boxSizing: 'border-box', background: 'rgba(0,0,0,0.6)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 10000 }}>
-            <div style={{ background: '#14181f', border: '1px solid rgba(255, 255, 255, 0.16)', borderRadius: '12px', padding: '24px', maxWidth: '400px', width: '90%' }}>
+            <div style={{ background: 'var(--light-bg-elevated, #14181f)', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.16))', borderRadius: '12px', padding: '24px', maxWidth: '400px', width: '90%' }}>
               <h3 style={{ fontSize: '16px', fontWeight: '600', marginBottom: '12px' }}>
                 {confirmAction.type === 'delete' ? t('admin.confirm_delete_title') : t('admin.confirm_disable_title')}
               </h3>
-              <p style={{ fontSize: '14px', color: '#94a3b8', marginBottom: '20px' }}>
+              <p style={{ fontSize: '14px', color: 'var(--light-text-muted, #94a3b8)', marginBottom: '20px' }}>
                 {confirmAction.type === 'delete'
                   ? t('admin.confirm_delete_msg', { name: confirmAction.user.username ?? confirmAction.user.id })
                   : t('admin.confirm_disable_msg', { name: confirmAction.user.username ?? confirmAction.user.id })}

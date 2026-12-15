@@ -486,11 +486,11 @@ export function CloneSessionGroupDialog({
               alignItems: 'center',
               marginBottom: 16,
               fontSize: 12,
-              color: '#94a3b8',
+              color: 'var(--light-text-muted, #94a3b8)',
             }}
           >
             <div>{t('session.clone.finalSessionName')}</div>
-            <code style={{ color: '#e2e8f0', overflowWrap: 'anywhere' }}>
+            <code style={{ color: 'var(--light-text, #e2e8f0)', overflowWrap: 'anywhere' }}>
               {previewSessionName || t('session.clone.previewUnavailable')}
             </code>
           </div>
@@ -500,7 +500,7 @@ export function CloneSessionGroupDialog({
               display: 'flex',
               alignItems: 'flex-start',
               gap: 8,
-              color: '#cbd5e1',
+              color: 'var(--light-text-secondary, #cbd5e1)',
               fontSize: 13,
               lineHeight: 1.4,
               marginBottom: useCwdOverride ? 10 : 4,
@@ -524,7 +524,7 @@ export function CloneSessionGroupDialog({
           {!useCwdOverride && (
             <div
               style={{
-                color: '#94a3b8',
+                color: 'var(--light-text-muted, #94a3b8)',
                 fontSize: 12,
                 lineHeight: 1.4,
                 margin: '0 0 10px 28px',
@@ -589,7 +589,7 @@ export function CloneSessionGroupDialog({
                   clearFailedState();
                 }}
               />
-              <div style={{ color: '#94a3b8', fontSize: 12, marginTop: 4, lineHeight: 1.4 }}>
+              <div style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: 12, marginTop: 4, lineHeight: 1.4 }}>
                 {t('session.clone.gitRemoteUrlHelp')}
               </div>
             </div>
@@ -609,7 +609,7 @@ export function CloneSessionGroupDialog({
             />
           )}
 
-          <div style={{ color: '#94a3b8', fontSize: 12, lineHeight: 1.5, marginBottom: 12 }}>
+          <div style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: 12, lineHeight: 1.5, marginBottom: 12 }}>
             {t('session.clone.daemonHostValidation')}
           </div>
 
@@ -620,13 +620,13 @@ export function CloneSessionGroupDialog({
           )}
 
           {!capabilityReady && (
-            <div style={{ border: '1px solid #7f1d1d', background: '#1f0808', color: '#fca5a5', borderRadius: 6, padding: '8px 10px', fontSize: 12, lineHeight: 1.45, marginBottom: 12 }}>
+            <div style={{ border: '1px solid #7f1d1d', background: '#1f0808', color: 'var(--light-danger, #fca5a5)', borderRadius: 6, padding: '8px 10px', fontSize: 12, lineHeight: 1.45, marginBottom: 12 }}>
               {t('session.clone.capabilityMissing', { capability: SESSION_GROUP_CLONE_CAPABILITY_V1 })}
             </div>
           )}
 
           {(operationLabel || copiedCountText || uiState.operationId) && (
-            <div role="status" aria-live="polite" style={{ border: '1px solid #334155', borderRadius: 6, padding: '8px 10px', color: '#cbd5e1', fontSize: 12, lineHeight: 1.5, marginBottom: 12 }}>
+            <div role="status" aria-live="polite" style={{ border: '1px solid var(--light-border, #334155)', borderRadius: 6, padding: '8px 10px', color: 'var(--light-text-secondary, #cbd5e1)', fontSize: 12, lineHeight: 1.5, marginBottom: 12 }}>
               {operationLabel && <div>{t('session.clone.progress', { state: operationLabel })}</div>}
               {copiedCountText && <div>{copiedCountText}</div>}
               {uiState.operationId && <div>{t('session.clone.operationId', { operationId: uiState.operationId })}</div>}
@@ -654,7 +654,7 @@ export function CloneSessionGroupDialog({
           )}
 
           {(localError || errorText) && (
-            <div style={{ border: '1px solid #7f1d1d', background: '#1f0808', color: '#fca5a5', borderRadius: 6, padding: '8px 10px', fontSize: 12, lineHeight: 1.45, marginBottom: 12 }}>
+            <div style={{ border: '1px solid #7f1d1d', background: '#1f0808', color: 'var(--light-danger, #fca5a5)', borderRadius: 6, padding: '8px 10px', fontSize: 12, lineHeight: 1.45, marginBottom: 12 }}>
               {localError ?? errorText}
             </div>
           )}
@@ -671,7 +671,7 @@ export function CloneSessionGroupDialog({
           )}
 
           {(uiState.skippedMembers.length > 0 || uiState.skippedCronJobs > 0 || uiState.skippedOrchestrationRuns > 0) && (
-            <div style={{ color: '#94a3b8', fontSize: 12, lineHeight: 1.5, marginBottom: 12 }}>
+            <div style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: 12, lineHeight: 1.5, marginBottom: 12 }}>
               {uiState.skippedMembers.length > 0 && (
                 <>
                   <div>{t('session.clone.skippedMembersTitle', { count: uiState.skippedMembers.length })}</div>

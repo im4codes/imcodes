@@ -110,6 +110,13 @@ export const PC_APP_SHORTCUTS_CHANNELS = Object.freeze({
   setRemoteDesktopCapture: 'imcodes:pc-shortcuts:set-remote-desktop-capture',
 } as const);
 
+export const PC_APP_THEME_CHANNELS = Object.freeze({
+  syncTheme: 'imcodes:pc-theme:sync',
+} as const);
+
+export type PcAppThemeMode = 'dark' | 'light' | 'system';
+export type PcAppResolvedTheme = 'dark' | 'light';
+
 export interface ShellWindowLike extends TrustedWindowLike {
   on(event: 'closed', listener: () => void): unknown;
   isMinimized?(): boolean;
@@ -117,6 +124,7 @@ export interface ShellWindowLike extends TrustedWindowLike {
   restore?(): void;
   show?(): void;
   focus?(): void;
+  setBackgroundColor?(color: string): void;
   webContents: TrustedWindowLike['webContents'] & SecurityWebContentsLike & {
     mainFrame?: PcAppIpcFrameLike | null;
     session: SecuritySessionLike & {
@@ -296,6 +304,7 @@ export interface PcAppShellDeps {
   onDesktopStatusSnapshot?: (snapshot: PcAppDesktopStatusSnapshot) => void;
   onMainWindowDidFinishLoad?: () => void;
   onMainWindowClosed?: () => void;
+  onSyncTheme?: (mode: PcAppThemeMode, resolved: PcAppResolvedTheme, mainWindow: ShellWindowLike | null) => void;
   onBindFallback?: (trustedOrigin: string | null) => Promise<void> | void;
   bindDeps?: Partial<
     Omit<
@@ -1133,6 +1142,27 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         return true;
       },
     );
+    deps.ipcMain.removeHandler?.(PC_APP_THEME_CHANNELS.syncTheme);
+    deps.ipcMain.handle(
+      PC_APP_THEME_CHANNELS.syncTheme,
+      async (event: PcAppIpcInvokeEventLike, payload: unknown): Promise<boolean> => {
+        if (!isTrustedMainWindowTopFrameSender(event) || !payload || typeof payload !== 'object') {
+          return false;
+        }
+        const record = payload as { mode?: unknown; resolved?: unknown };
+        const mode: PcAppThemeMode | null =
+          record.mode === 'dark' || record.mode === 'light' || record.mode === 'system'
+            ? record.mode
+            : null;
+        const resolved: PcAppResolvedTheme | null =
+          record.resolved === 'dark' || record.resolved === 'light'
+            ? record.resolved
+            : null;
+        if (!mode || !resolved) return false;
+        deps.onSyncTheme?.(mode, resolved, mainWindow && !mainWindow.isDestroyed() ? mainWindow : null);
+        return true;
+      },
+    );
   }
   if (deps.platform === 'darwin' || deps.platform === 'win32') {
     void voice.getSpeechModelStatus().then(() => rebuildMenu());
@@ -1576,6 +1606,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         webBundle.unregisterIpc(deps.ipcMain);
         deps.ipcMain.removeHandler?.(PC_APP_SHORTCUTS_CHANNELS.setRecording);
         deps.ipcMain.removeHandler?.(PC_APP_SHORTCUTS_CHANNELS.setRemoteDesktopCapture);
+        deps.ipcMain.removeHandler?.(PC_APP_THEME_CHANNELS.syncTheme);
         deps.ipcMain.removeHandler?.(PC_APP_VOICE_CHANNELS.setActiveTarget);
         deps.ipcMain.removeHandler?.(PC_APP_VOICE_CHANNELS.ackSendToActive);
       }

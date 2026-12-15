@@ -357,20 +357,20 @@ const headerStyle: Record<string, string | number> = {
   alignItems: 'center',
   justifyContent: 'space-between',
   padding: '16px 20px 12px',
-  borderBottom: '1px solid #334155',
+  borderBottom: '1px solid var(--light-border, #334155)',
 };
 
 const titleStyle: Record<string, string | number> = {
   margin: 0,
   fontSize: 15,
   fontWeight: 600,
-  color: '#f1f5f9',
+  color: 'var(--light-text, #f1f5f9)',
 };
 
 const closeBtnStyle: Record<string, string | number> = {
   background: 'none',
   border: 'none',
-  color: '#64748b',
+  color: 'var(--light-text-muted, #64748b)',
   fontSize: 20,
   cursor: 'pointer',
   lineHeight: 1,
@@ -388,15 +388,15 @@ const tabsStyle: Record<string, string | number> = {
   display: 'flex',
   gap: 8,
   padding: '0 20px 12px',
-  borderBottom: '1px solid rgba(255, 255, 255, 0.09)',
+  borderBottom: '1px solid var(--light-border, rgba(255, 255, 255, 0.09))',
 };
 
 const tabStyle = (active: boolean): Record<string, string | number> => ({
   padding: '6px 12px',
   borderRadius: 999,
-  border: `1px solid ${active ? 'rgba(56, 189, 248, 0.55)' : 'rgba(255, 255, 255, 0.14)'}`,
-  background: active ? 'rgba(56, 189, 248, 0.18)' : 'rgba(255, 255, 255, 0.05)',
-  color: active ? '#f8fafc' : '#94a3b8',
+  border: `1px solid ${active ? 'rgba(56, 189, 248, 0.55)' : 'var(--light-border, rgba(255, 255, 255, 0.14))'}`,
+  background: active ? 'var(--light-bg-active, rgba(56, 189, 248, 0.18))' : 'var(--light-bg-subtle, rgba(255, 255, 255, 0.05))',
+  color: active ? 'var(--light-info, #f8fafc)' : 'var(--light-text-muted, #94a3b8)',
   fontSize: 12,
   fontWeight: active ? 600 : 500,
   cursor: 'pointer',
@@ -409,8 +409,8 @@ const rowStyle: Record<string, string | number> = {
   gap: 8,
   padding: '10px 12px',
   borderRadius: 6,
-  background: 'rgba(255, 255, 255, 0.04)',
-  border: '1px solid rgba(255, 255, 255, 0.12)',
+  background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.04))',
+  border: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))',
   minWidth: 0,
 };
 
@@ -427,16 +427,16 @@ const badgeStyle: Record<string, string | number> = {
   fontSize: 10,
   padding: '1px 6px',
   borderRadius: 4,
-  background: 'rgba(255, 255, 255, 0.09)',
-  color: '#cbd5e1',
+  background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.09))',
+  color: 'var(--light-text-secondary, #cbd5e1)',
   flexShrink: 0,
 };
 
 const selectStyle: Record<string, string | number> = {
-  background: '#080b10',
-  border: '1px solid rgba(255, 255, 255, 0.14)',
+  background: 'var(--light-bg, #080b10)',
+  border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
   borderRadius: 5,
-  color: '#e2e8f0',
+  color: 'var(--light-text, #e2e8f0)',
   fontSize: 12,
   padding: '3px 6px',
   cursor: 'pointer',
@@ -446,7 +446,7 @@ const selectStyle: Record<string, string | number> = {
 const sectionLabelStyle: Record<string, string | number> = {
   fontSize: 11,
   fontWeight: 600,
-  color: '#64748b',
+  color: 'var(--light-text-muted, #64748b)',
   textTransform: 'uppercase',
   letterSpacing: '0.05em',
   marginTop: 14,
@@ -460,8 +460,8 @@ const agentGridStyle = (mobile: boolean): Record<string, string | number> => ({
 });
 
 const sectionCardStyle: Record<string, string | number> = {
-  background: 'rgba(255, 255, 255, 0.04)',
-  border: '1px solid rgba(255, 255, 255, 0.10)',
+  background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.04))',
+  border: '1px solid var(--light-border, rgba(255, 255, 255, 0.10))',
   borderRadius: 10,
   padding: 14,
 };
@@ -469,9 +469,9 @@ const sectionCardStyle: Record<string, string | number> = {
 const roundsBtnStyle = (active: boolean): Record<string, string | number> => ({
   padding: '4px 12px',
   borderRadius: 6,
-  border: `1px solid ${active ? 'rgba(56, 189, 248, 0.55)' : 'rgba(255, 255, 255, 0.14)'}`,
-  background: active ? 'rgba(56, 189, 248, 0.18)' : 'rgba(255, 255, 255, 0.06)',
-  color: active ? '#f8fafc' : '#e2e8f0',
+  border: `1px solid ${active ? 'rgba(56, 189, 248, 0.55)' : 'var(--light-border, rgba(255, 255, 255, 0.14))'}`,
+  background: active ? 'var(--light-bg-active, rgba(56, 189, 248, 0.18))' : 'var(--light-bg-subtle, rgba(255, 255, 255, 0.06))',
+  color: active ? 'var(--light-info, #f8fafc)' : 'var(--light-text, #e2e8f0)',
   fontSize: 13,
   fontWeight: active ? 600 : 400,
   cursor: 'pointer',
@@ -482,7 +482,7 @@ const footerStyle: Record<string, string | number> = {
   justifyContent: 'flex-end',
   gap: 8,
   padding: '12px 20px',
-  borderTop: '1px solid #334155',
+  borderTop: '1px solid var(--light-border, #334155)',
 };
 
 const btnSecondaryStyle: Record<string, string | number> = {
@@ -490,7 +490,7 @@ const btnSecondaryStyle: Record<string, string | number> = {
   borderRadius: 6,
   border: '1px solid #475569',
   background: 'none',
-  color: '#94a3b8',
+  color: 'var(--light-text-muted, #94a3b8)',
   fontSize: 13,
   cursor: 'pointer',
 };
@@ -1147,8 +1147,8 @@ export function P2pConfigPanel({
     padding: '12px 20px calc(env(safe-area-inset-bottom, 0px) + 16px)',
   };
   const panelStyle: Record<string, string | number> = {
-    background: '#14181f',
-    border: '1px solid rgba(255, 255, 255, 0.16)',
+    background: 'var(--light-bg-elevated, #14181f)',
+    border: '1px solid var(--light-border, rgba(255, 255, 255, 0.16))',
     borderRadius: isMobile ? 0 : 10,
     /*
      * R3 v2 PR-λ — Panel widened from 780 → 1400 px on desktop. The
@@ -1211,7 +1211,7 @@ export function P2pConfigPanel({
         {/* Body */}
         <div style={bodyStyle}>
           {loading ? (
-            <div style={{ textAlign: 'center', padding: 24, color: '#64748b', fontSize: 13 }}>…</div>
+            <div style={{ textAlign: 'center', padding: 24, color: 'var(--light-text-muted, #64748b)', fontSize: 13 }}>…</div>
           ) : (
             activeTab === 'participants' ? (
               <>
@@ -1235,7 +1235,7 @@ export function P2pConfigPanel({
                 <div style={sectionCardStyle}>
                   <div style={{ ...sectionLabelStyle, marginTop: 0 }}>{t('p2p.picker.agents')}</div>
                   {visibleEligible.length === 0 && (
-                    <div style={{ color: '#64748b', fontSize: 13, padding: '8px 0' }}>
+                    <div style={{ color: 'var(--light-text-muted, #64748b)', fontSize: 13, padding: '8px 0' }}>
                       {t('p2p.picker.no_agents_available')}
                     </div>
                   )}
@@ -1251,7 +1251,7 @@ export function P2pConfigPanel({
                           onChange={() => toggleEnabled(e.key)}
                         />
                         <div style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4 }}>
-                          <span style={{ fontSize: 13, color: '#e2e8f0', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis' }}>{e.shortName}</span>
+                          <span style={{ fontSize: 13, color: 'var(--light-text, #e2e8f0)', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis' }}>{e.shortName}</span>
                           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 4, minWidth: 0 }}>
                             <span style={{ ...badgeStyle, width: 'fit-content', fontSize: 10 }}>{e.agentType}</span>
                             {e.modelLabel && (
@@ -1297,7 +1297,7 @@ export function P2pConfigPanel({
 
                 <div style={{ ...sectionCardStyle, marginTop: 12 }}>
                   <div style={{ ...sectionLabelStyle, marginTop: 0 }}>{t('p2p.settings_process_title', 'Team discussion flow')}</div>
-                  <div style={{ fontSize: 12, color: '#94a3b8', lineHeight: 1.5 }}>
+                  <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', lineHeight: 1.5 }}>
                     {t('p2p.settings_process_body', 'Team mode runs a discussion-summary-implementation-review loop. One round completes the loop once; additional rounds use the previous implementation result as context for another audit/review pass so agents can catch missed requirements, regression risks, edge cases, and test gaps before the work is considered done.')}
                   </div>
                 </div>
@@ -1320,10 +1320,10 @@ export function P2pConfigPanel({
                         </button>
                       ))}
                     </div>
-                    <div style={{ fontSize: 11, color: '#64748b', marginTop: 6 }}>
+                    <div style={{ fontSize: 11, color: 'var(--light-text-muted, #64748b)', marginTop: 6 }}>
                       {t('p2p.settings_rounds_hint')}
                     </div>
-                    <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 6, lineHeight: 1.5 }}>
+                    <div style={{ fontSize: 11, color: 'var(--light-text-muted, #94a3b8)', marginTop: 6, lineHeight: 1.5 }}>
                       {t('p2p.settings_rounds_explanation')}
                     </div>
                   </div>
@@ -1345,19 +1345,19 @@ export function P2pConfigPanel({
                         }}
                         style={{
                           width: 72,
-                          background: '#080b10',
-                          border: '1px solid rgba(255, 255, 255, 0.14)',
+                          background: 'var(--light-bg, #080b10)',
+                          border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
                           borderRadius: 5,
-                          color: '#e2e8f0',
+                          color: 'var(--light-text, #e2e8f0)',
                           fontSize: 13,
                           padding: '6px 8px',
                           textAlign: 'center',
                           outline: 'none',
                         }}
                       />
-                      <span style={{ fontSize: 12, color: '#94a3b8' }}>{t('p2p.settings_hop_timeout_unit', 'minutes per hop')}</span>
+                      <span style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)' }}>{t('p2p.settings_hop_timeout_unit', 'minutes per hop')}</span>
                     </div>
-                    <div style={{ fontSize: 11, color: '#64748b', marginTop: 4 }}>
+                    <div style={{ fontSize: 11, color: 'var(--light-text-muted, #64748b)', marginTop: 4 }}>
                       {t('p2p.settings_hop_timeout_hint', 'How long to wait for each agent to respond. Increase for complex tasks.')}
                     </div>
                   </div>
@@ -1375,10 +1375,10 @@ export function P2pConfigPanel({
                     rows={3}
                     style={{
                       width: '100%',
-                      background: '#080b10',
-                      border: '1px solid rgba(255, 255, 255, 0.14)',
+                      background: 'var(--light-bg, #080b10)',
+                      border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
                       borderRadius: 6,
-                      color: '#e2e8f0',
+                      color: 'var(--light-text, #e2e8f0)',
                       fontFamily: 'inherit',
                       fontSize: 13,
                       padding: '8px 10px',
@@ -1422,11 +1422,11 @@ export function P2pConfigPanel({
                         void executionRouting.setEnabled((e.target as HTMLInputElement).checked);
                       }}
                     />
-                    <span style={{ fontSize: 13, color: '#e2e8f0', fontWeight: 600 }}>
+                    <span style={{ fontSize: 13, color: 'var(--light-text, #e2e8f0)', fontWeight: 600 }}>
                       {t('settings.executionRouting.enableLabel')}
                     </span>
                   </label>
-                  <div style={{ fontSize: 11, color: '#64748b', marginTop: 6, lineHeight: 1.5 }}>
+                  <div style={{ fontSize: 11, color: 'var(--light-text-muted, #64748b)', marginTop: 6, lineHeight: 1.5 }}>
                     {t('settings.executionRouting.enableHint')}
                   </div>
 
@@ -1471,7 +1471,7 @@ export function P2pConfigPanel({
                     })}
                   </select>
                   {executionTemplateCandidates.length === 0 && (
-                    <div style={{ fontSize: 11, color: '#64748b', marginTop: 6 }}>
+                    <div style={{ fontSize: 11, color: 'var(--light-text-muted, #64748b)', marginTop: 6 }}>
                       {t('settings.executionRouting.noCandidates')}
                     </div>
                   )}
@@ -1483,7 +1483,7 @@ export function P2pConfigPanel({
                       {t('settings.executionRouting.reselectRequired')}
                     </div>
                   )}
-                  <div style={{ fontSize: 11, color: '#64748b', marginTop: 6, lineHeight: 1.5 }}>
+                  <div style={{ fontSize: 11, color: 'var(--light-text-muted, #64748b)', marginTop: 6, lineHeight: 1.5 }}>
                     {t('settings.executionRouting.templateHint')}
                   </div>
                 </div>
@@ -1502,7 +1502,7 @@ export function P2pConfigPanel({
                */
               <>
                 <div
-                  style={{ ...sectionCardStyle, marginTop: 0, color: '#94a3b8', fontSize: 12, lineHeight: 1.5 }}
+                  style={{ ...sectionCardStyle, marginTop: 0, color: 'var(--light-text-muted, #94a3b8)', fontSize: 12, lineHeight: 1.5 }}
                   data-testid="p2p-advanced-tab-intro"
                 >
                   {t('p2p.tab.advanced_workflow_intro', 'Design a directed Team workflow. Nodes are agent rounds (LLM, script, or logic gates); edges control routing. Edits here override the simple round/mode pipeline configured under Agents.')}
@@ -1521,7 +1521,7 @@ export function P2pConfigPanel({
                     <div style={{ ...sectionLabelStyle, marginTop: 0 }}>
                       {t('p2p.settings_workflow_migration_title')}
                     </div>
-                    <div style={{ fontSize: 12, color: '#cbd5e1', lineHeight: 1.5 }}>
+                    <div style={{ fontSize: 12, color: 'var(--light-text-secondary, #cbd5e1)', lineHeight: 1.5 }}>
                       {advancedMigrationNeeded
                         ? t('p2p.settings_workflow_migration_body')
                         : t('p2p.settings_workflow_migration_ready')}
@@ -1531,7 +1531,7 @@ export function P2pConfigPanel({
 
                 {!workflowDraft && !workflowLaunchEnvelope && !advancedPresetKey && (
                   <div
-                    style={{ ...sectionCardStyle, marginTop: 12, color: '#94a3b8', fontSize: 12, lineHeight: 1.5 }}
+                    style={{ ...sectionCardStyle, marginTop: 12, color: 'var(--light-text-muted, #94a3b8)', fontSize: 12, lineHeight: 1.5 }}
                     data-testid="p2p-advanced-empty-hint"
                   >
                     {t('p2p.tab.advanced_workflow_empty_hint', 'Initializing a blank workflow draft. Add nodes and edges in the canvas below to design your Team pipeline.')}
@@ -1562,8 +1562,8 @@ export function P2pConfigPanel({
                           disabled={readOnlyMode || workflowLibrary.length >= P2P_WORKFLOW_LIBRARY_MAX_ENTRIES}
                           data-testid="p2p-workflow-library-new"
                           style={{
-                            padding: '4px 10px', borderRadius: 5, border: '1px solid rgba(255, 255, 255, 0.14)',
-                            background: 'rgba(255, 255, 255, 0.06)', color: '#cbd5e1', fontSize: 11,
+                            padding: '4px 10px', borderRadius: 5, border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
+                            background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.06))', color: 'var(--light-text-secondary, #cbd5e1)', fontSize: 11,
                             cursor: readOnlyMode || workflowLibrary.length >= P2P_WORKFLOW_LIBRARY_MAX_ENTRIES ? 'not-allowed' : 'pointer',
                           }}
                           onClick={() => {
@@ -1592,8 +1592,8 @@ export function P2pConfigPanel({
                           disabled={readOnlyMode || !activeWorkflowId || workflowLibrary.length >= P2P_WORKFLOW_LIBRARY_MAX_ENTRIES}
                           data-testid="p2p-workflow-library-duplicate"
                           style={{
-                            padding: '4px 10px', borderRadius: 5, border: '1px solid rgba(255, 255, 255, 0.14)',
-                            background: 'rgba(255, 255, 255, 0.06)', color: '#cbd5e1', fontSize: 11,
+                            padding: '4px 10px', borderRadius: 5, border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
+                            background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.06))', color: 'var(--light-text-secondary, #cbd5e1)', fontSize: 11,
                             cursor: readOnlyMode || !activeWorkflowId || workflowLibrary.length >= P2P_WORKFLOW_LIBRARY_MAX_ENTRIES ? 'not-allowed' : 'pointer',
                           }}
                           onClick={() => {
@@ -1614,7 +1614,7 @@ export function P2pConfigPanel({
                           data-testid="p2p-workflow-library-delete"
                           style={{
                             padding: '4px 10px', borderRadius: 5, border: '1px solid rgba(248, 113, 113, 0.35)',
-                            background: 'rgba(127, 29, 29, 0.22)', color: '#fca5a5', fontSize: 11,
+                            background: 'rgba(127, 29, 29, 0.22)', color: 'var(--light-danger, #fca5a5)', fontSize: 11,
                             cursor: readOnlyMode || !activeWorkflowId || workflowLibrary.length <= 1 ? 'not-allowed' : 'pointer',
                           }}
                           onClick={() => {
@@ -1637,7 +1637,7 @@ export function P2pConfigPanel({
                         </button>
                       </div>
                     </div>
-                    <div style={{ fontSize: 11, color: '#94a3b8', lineHeight: 1.5, marginTop: 6 }}>
+                    <div style={{ fontSize: 11, color: 'var(--light-text-muted, #94a3b8)', lineHeight: 1.5, marginTop: 6 }}>
                       {t('p2p.workflow.library.hint', 'Saved workflows for this session. The active one is sent to Team launches. Up to {{max}} entries.', { max: P2P_WORKFLOW_LIBRARY_MAX_ENTRIES })}
                     </div>
                     <ul
@@ -1665,7 +1665,7 @@ export function P2pConfigPanel({
                               markFormDirty();
                             }}
                           >
-                            <span style={{ fontSize: 13, color: isActive ? '#bfdbfe' : '#e2e8f0', fontWeight: isActive ? 600 : 500, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            <span style={{ fontSize: 13, color: isActive ? 'var(--light-info, #bfdbfe)' : 'var(--light-text, #e2e8f0)', fontWeight: isActive ? 600 : 500, overflow: 'hidden', textOverflow: 'ellipsis' }}>
                               {entry.title?.trim() ? entry.title : t('p2p.tab.advanced_workflow_starter_title', P2P_WORKFLOW_DEFAULT_TITLE)}
                             </span>
                             {isActive && (
@@ -1710,8 +1710,8 @@ export function P2pConfigPanel({
                           markFormDirty();
                         }}
                         style={{
-                          width: '100%', background: '#080b10', border: '1px solid rgba(255, 255, 255, 0.14)', borderRadius: 6,
-                          color: '#e2e8f0', fontSize: 13, padding: '7px 9px', outline: 'none',
+                          width: '100%', background: 'var(--light-bg, #080b10)', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))', borderRadius: 6,
+                          color: 'var(--light-text, #e2e8f0)', fontSize: 13, padding: '7px 9px', outline: 'none',
                         }}
                       />
                     </label>
@@ -1778,7 +1778,7 @@ export function P2pConfigPanel({
                         border: 'none',
                         padding: 0,
                         cursor: 'pointer',
-                        color: '#cbd5e1',
+                        color: 'var(--light-text-secondary, #cbd5e1)',
                       }}
                     >
                       <div style={{ ...sectionLabelStyle, marginTop: 0, marginBottom: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -1801,7 +1801,7 @@ export function P2pConfigPanel({
                     </button>
                     {allowedExecutablesExpanded && (
                     <>
-                    <div style={{ fontSize: 11, color: '#94a3b8', lineHeight: 1.5, marginTop: 6 }}>
+                    <div style={{ fontSize: 11, color: 'var(--light-text-muted, #94a3b8)', lineHeight: 1.5, marginTop: 6 }}>
                       {t('p2p.workflow.allowed_executables.hint', 'Hard-enforced at script spawn time. Add absolute paths (e.g. /usr/bin/jq) or PATH-relative names that script nodes are permitted to invoke. LLM-only workflows do not need any entries here.')}
                     </div>
                     {!readOnlyMode && (
@@ -1832,8 +1832,8 @@ export function P2pConfigPanel({
                             }
                           }}
                           style={{
-                            flex: 1, background: '#080b10', border: '1px solid rgba(255, 255, 255, 0.14)', borderRadius: 5,
-                            color: '#e2e8f0', fontSize: 12, padding: '6px 8px', outline: 'none',
+                            flex: 1, background: 'var(--light-bg, #080b10)', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))', borderRadius: 5,
+                            color: 'var(--light-text, #e2e8f0)', fontSize: 12, padding: '6px 8px', outline: 'none',
                           }}
                           aria-label={t('p2p.workflow.allowed_executables.input_label', 'New executable path')}
                           data-testid="p2p-allowed-executables-input"
@@ -1842,8 +1842,8 @@ export function P2pConfigPanel({
                         <button
                           type="button"
                           style={{
-                            padding: '4px 10px', borderRadius: 5, border: '1px solid rgba(255, 255, 255, 0.14)',
-                            background: 'rgba(255, 255, 255, 0.06)', color: '#cbd5e1', fontSize: 11, cursor: 'pointer',
+                            padding: '4px 10px', borderRadius: 5, border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
+                            background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.06))', color: 'var(--light-text-secondary, #cbd5e1)', fontSize: 11, cursor: 'pointer',
                           }}
                           data-testid="p2p-allowed-executables-add"
                           disabled={
@@ -1870,7 +1870,7 @@ export function P2pConfigPanel({
                     )}
                     {allowedExecutables.length === 0 ? (
                       <div
-                        style={{ marginTop: 8, fontSize: 11, color: '#64748b' }}
+                        style={{ marginTop: 8, fontSize: 11, color: 'var(--light-text-muted, #64748b)' }}
                         data-testid="p2p-allowed-executables-empty"
                       >
                         {t('p2p.workflow.allowed_executables.empty', 'No executables allowed yet. Script nodes will be rejected at bind time.')}
@@ -1886,16 +1886,16 @@ export function P2pConfigPanel({
                             data-testid={`p2p-allowed-executables-entry-${entry}`}
                             style={{
                               display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6,
-                              background: 'rgba(255, 255, 255, 0.04)', border: '1px solid rgba(255, 255, 255, 0.10)', borderRadius: 5, padding: '4px 8px',
+                              background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.04))', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.10))', borderRadius: 5, padding: '4px 8px',
                             }}
                           >
-                            <span style={{ fontFamily: 'monospace', fontSize: 12, color: '#e2e8f0', wordBreak: 'break-all' }}>{entry}</span>
+                            <span style={{ fontFamily: 'monospace', fontSize: 12, color: 'var(--light-text, #e2e8f0)', wordBreak: 'break-all' }}>{entry}</span>
                             {!readOnlyMode && (
                               <button
                                 type="button"
                                 style={{
-                                  padding: '2px 7px', borderRadius: 4, border: '1px solid rgba(255, 255, 255, 0.14)',
-                                  background: 'rgba(255, 255, 255, 0.06)', color: '#cbd5e1', fontSize: 11, cursor: 'pointer',
+                                  padding: '2px 7px', borderRadius: 4, border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
+                                  background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.06))', color: 'var(--light-text-secondary, #cbd5e1)', fontSize: 11, cursor: 'pointer',
                                 }}
                                 aria-label={t('p2p.workflow.allowed_executables.remove', 'Remove')}
                                 data-testid={`p2p-allowed-executables-remove-${entry}`}
@@ -1924,7 +1924,7 @@ export function P2pConfigPanel({
                     <div style={{ ...sectionLabelStyle, marginTop: 0, color: '#fdba74' }}>
                       {t('p2p.workflow.diagnostics.unsupported_schema_version')}
                     </div>
-                    <div style={{ fontSize: 12, color: '#cbd5e1', lineHeight: 1.5 }}>
+                    <div style={{ fontSize: 12, color: 'var(--light-text-secondary, #cbd5e1)', lineHeight: 1.5 }}>
                       {t('p2p.workflow.diagnostics.unknown_future_schema_read_only')}
                     </div>
                   </div>
@@ -1948,10 +1948,10 @@ export function P2pConfigPanel({
                     role="alert"
                     data-testid="p2p-missing-capability-banner"
                   >
-                    <div style={{ ...sectionLabelStyle, marginTop: 0, color: '#fca5a5' }}>
+                    <div style={{ ...sectionLabelStyle, marginTop: 0, color: 'var(--light-danger, #fca5a5)' }}>
                       {t('p2p.workflow.diagnostics.missing_required_capability')}
                     </div>
-                    <div style={{ fontSize: 12, color: '#cbd5e1', lineHeight: 1.5 }}>
+                    <div style={{ fontSize: 12, color: 'var(--light-text-secondary, #cbd5e1)', lineHeight: 1.5 }}>
                       {missingCapabilities.join(', ')}
                     </div>
                   </div>
@@ -1979,7 +1979,7 @@ export function P2pConfigPanel({
            *     users who want one click to save + dismiss.
            */}
           <button
-            style={{ ...btnSecondaryStyle, color: '#bfdbfe', borderColor: '#3b82f6', opacity: saving || saveBlocked ? 0.6 : 1, cursor: saveBlocked ? 'not-allowed' : 'pointer' }}
+            style={{ ...btnSecondaryStyle, color: 'var(--light-info, #bfdbfe)', borderColor: '#3b82f6', opacity: saving || saveBlocked ? 0.6 : 1, cursor: saveBlocked ? 'not-allowed' : 'pointer' }}
             onClick={() => { void handleSave({ keepOpen: true }); }}
             disabled={saving || loading || saveBlocked}
             data-testid="p2p-save-keep-open"

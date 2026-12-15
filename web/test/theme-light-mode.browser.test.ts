@@ -1,0 +1,385 @@
+/**
+ * @vitest-environment node
+ */
+import { existsSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+
+const TEST_HTML = `<!doctype html>
+<html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body style="margin:0;">
+  <div id="workbench"></div>
+  <div id="usage"></div>
+  <div id="preview"></div>
+  <div id="doc-share"></div>
+  <div id="secondary"></div>
+</body>
+</html>`;
+
+function resolveChromiumExecutable(chromiumPkg: typeof import('playwright').chromium): string | null {
+  const override = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+  if (override && existsSync(override)) return override;
+  const bundled = chromiumPkg.executablePath();
+  if (existsSync(bundled)) return bundled;
+  if (process.platform === 'darwin') {
+    const systemChrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+    if (existsSync(systemChrome)) return systemChrome;
+  }
+  if (process.platform === 'linux') {
+    for (const candidate of ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser']) {
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+describe('Global Light Theme & Secondary Panels in real Chromium', () => {
+  it('auto-adapts to system colorScheme, enforces light contrast across secondary panels, keeps remote desktop dark, and preserves dark mode zero-leakage', { timeout: 60000 }, async () => {
+    const require = createRequire(import.meta.url);
+    const { chromium } = require('playwright') as typeof import('playwright');
+    const executablePath = resolveChromiumExecutable(chromium);
+    if (!executablePath) return;
+
+    const { build } = require('esbuild') as typeof import('esbuild');
+    const here = dirname(fileURLToPath(import.meta.url));
+    const webRoot = resolve(here, '..');
+    const sharedDir = resolve(webRoot, '../shared');
+
+    const stylesCss = readFileSync(resolve(webRoot, 'src/styles.css'), 'utf8');
+    const briefCss = readFileSync(resolve(webRoot, 'src/components/global-task-mode-brief.css'), 'utf8');
+    const daemonRdCss = readFileSync(resolve(webRoot, 'src/components/daemon-remote-desktop-setup.css'), 'utf8');
+    const lightCss = readFileSync(resolve(webRoot, 'src/styles-light.css'), 'utf8');
+
+    const themePath = resolve(webRoot, 'src/theme.ts');
+    const usageSummaryPath = resolve(webRoot, 'src/pages/UsageSummaryPage.tsx');
+    const filePreviewPath = resolve(webRoot, 'src/components/FilePreviewPane.tsx');
+    const docSharePath = resolve(webRoot, 'src/components/DocShareDialog.tsx');
+    const fontDropdownPath = resolve(webRoot, 'src/components/FontPrefsDropdown.tsx');
+
+    const compiled = await build({
+      stdin: {
+        contents: `
+          import { render } from 'preact';
+          import { initAppTheme, applyAppTheme } from ${JSON.stringify(themePath)};
+          import { UsageSummaryPage } from ${JSON.stringify(usageSummaryPath)};
+          import FilePreviewPane from ${JSON.stringify(filePreviewPath)};
+          import { DocShareDialog } from ${JSON.stringify(docSharePath)};
+          import { FontPrefsDropdown, DEFAULT_CHAT_FONT } from ${JSON.stringify(fontDropdownPath)};
+
+          window.fetch = async (url) => {
+            const s = String(url);
+            if (s.includes('/api/usage-summary')) {
+              return new Response(JSON.stringify({
+                totals: { inputTokens: 12000, outputTokens: 4500, cacheTokens: 800, costUsd: 0.42, sessionCount: 2 },
+                facets: { servers: ['m3'], providers: ['anthropic'], models: ['claude-sonnet-4'], sessions: ['deck_app_brain'] },
+                rows: [{
+                  bucket: '2026-12-16',
+                  serverId: 'srv-1',
+                  serverName: 'm3',
+                  provider: 'anthropic',
+                  model: 'claude-sonnet-4',
+                  sessionName: 'deck_app_brain',
+                  inputTokens: 12000,
+                  outputTokens: 4500,
+                  cacheTokens: 800,
+                  costUsd: 0.42,
+                }],
+              }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+            }
+            return new Response(JSON.stringify({ shares: [], docs: [], groups: [], items: [] }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          };
+
+          window.__initTheme = () => initAppTheme();
+          window.__setTheme = (mode) => applyAppTheme(mode);
+
+          window.__mountThemeDemo = () => {
+            render(
+              <div class="chat-view">
+                <header class="session-header">
+                  <span class="session-title">IM.codes Light Check</span>
+                  <FontPrefsDropdown prefs={DEFAULT_CHAT_FONT} onChange={() => {}} />
+                </header>
+                <div class="chat-msg">
+                  <div class="chat-msg-body">Primary response body contrast sample</div>
+                </div>
+              </div>,
+              document.getElementById('workbench'),
+            );
+
+            render(
+              <UsageSummaryPage onBack={() => {}} />,
+              document.getElementById('usage'),
+            );
+
+            render(
+              <div class="fb-preview-panel">
+                <FilePreviewPane
+                  path="src/sample.ts"
+                  content={'const answer: number = 42;\\nexport function greet(name: string) { return name; }'}
+                />
+              </div>,
+              document.getElementById('preview'),
+            );
+
+            render(
+              <DocShareDialog
+                serverId="srv-1"
+                targetPath="/repo/docs/spec.md"
+                targetKind="file"
+                onClose={() => {}}
+              />,
+              document.getElementById('doc-share'),
+            );
+
+            document.getElementById('secondary').innerHTML = \`
+              <div class="global-task-mode-overlay" style="position:static">
+                <div class="global-task-mode-topbar"><span class="global-task-overview-banner-text">Global Tasks</span></div>
+                <div class="global-task-card"><span class="global-task-card-title">Task Title</span></div>
+              </div>
+              <div class="global-task-brief-hud-backdrop" style="position:static">
+                <div class="global-task-brief-hud">
+                  <div class="global-task-brief-hud-header">
+                    <div class="global-task-brief-hud-title">Brief Title</div>
+                    <span class="global-task-brief-hud-chip">Chip</span>
+                    <div class="global-task-brief-hud-progress-panel">
+                      <span class="global-task-brief-hud-impl-text">2/2</span>
+                      <span class="global-task-brief-hud-audit-text">1/2</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <aside class="supervision-task-console" style="position:static">
+                <div class="supervision-task-console-header"><h2>Console</h2></div>
+                <div class="supervision-task-console-task"><strong>Supervised Run</strong></div>
+              </aside>
+              <section class="cloud-docs-panel" style="position:static">
+                <div class="cloud-docs-card">Cloud Doc Item</div>
+              </section>
+              <section class="cn-panel" style="position:static">
+                <div class="cn-card">Controlled Node</div>
+              </section>
+              <div class="machine-terminal-shell-root">
+                <div class="machine-terminal-toolbar"><button class="machine-terminal-tool-btn">Bash</button></div>
+              </div>
+              <div class="ask-question-timeline-card-interactive">
+                <div class="ask-question-timeline-header">Approve action?</div>
+              </div>
+              <div class="settings-page">Settings Section</div>
+              <div class="admin-page">Admin Section</div>
+              <div class="p2p-config-panel">P2P Config</div>
+              <div class="remote-desktop-stage" style="width:320px;height:120px">
+                <div class="remote-desktop-toolbar-shell"><button type="button">Keyboard</button></div>
+              </div>
+            \`;
+          };
+        `,
+        resolveDir: webRoot,
+        loader: 'tsx',
+      },
+      bundle: true,
+      write: false,
+      jsx: 'automatic',
+      jsxImportSource: 'preact',
+      platform: 'browser',
+      loader: { '.css': 'empty' },
+      plugins: [
+        {
+          name: 'shared-alias',
+          setup(b) {
+            b.onResolve({ filter: /^@shared\// }, (args) => {
+              const rel = args.path.slice('@shared/'.length).replace(/\.js$/, '.ts');
+              return { path: resolve(sharedDir, rel) };
+            });
+          },
+        },
+        {
+          name: 'mock-i18n',
+          setup(b) {
+            b.onResolve({ filter: /^react-i18next$/ }, () => ({ path: 'react-i18next', namespace: 'mock-i18n' }));
+            b.onLoad({ filter: /.*/, namespace: 'mock-i18n' }, () => ({
+              contents: `
+                export const initReactI18next = { type: '3rdParty', init: () => {} };
+                export function useTranslation() {
+                  return {
+                    t: (k, o) => typeof o === 'string' ? o : (o?.defaultValue ?? k),
+                    i18n: { language: 'en', resolvedLanguage: 'en', changeLanguage: async () => {} },
+                  };
+                }
+              `,
+              loader: 'js',
+            }));
+          },
+        },
+      ],
+    });
+    const bundleCode = compiled.outputFiles[0].text;
+
+    const browser = await chromium.launch({ executablePath, headless: true });
+    try {
+      const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+      await page.emulateMedia({ colorScheme: 'light' });
+      const htmlWithStyles = TEST_HTML.replace(
+        '</head>',
+        () => `<style>${stylesCss}\n${briefCss}\n${daemonRdCss}\n${lightCss}</style></head>`,
+      );
+      await page.route('https://imcodes.test/**', (route) =>
+        route.fulfill({ contentType: 'text/html', body: htmlWithStyles }),
+      );
+      await page.goto('https://imcodes.test/');
+      await page.addScriptTag({ content: bundleCode });
+
+      // 1. Default 'system' mode follows prefers-color-scheme on init and live after mount
+      await page.evaluate(() => {
+        localStorage.clear();
+        (window as any).__initTheme();
+        (window as any).__mountThemeDemo();
+      });
+      await page.waitForTimeout(50);
+      expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe('light');
+
+      await page.emulateMedia({ colorScheme: 'dark' });
+      await page.waitForTimeout(50);
+      expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe('dark');
+
+      await page.emulateMedia({ colorScheme: 'light' });
+      await page.waitForTimeout(50);
+      expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe('light');
+
+      // Helper in browser context to inspect computed effective background + text luminance & WCAG contrast
+      const inspectLightAndDark = async (selectors: string[]) => {
+        return page.evaluate((sels: string[]) => {
+          function parseRgba(str: string): [number, number, number, number] {
+            const m = str.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+            if (!m) return [0, 0, 0, 0];
+            return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
+          }
+          function effectiveBg(el: Element): [number, number, number] {
+            let cur: Element | null = el;
+            while (cur) {
+              const [r, g, b, a] = parseRgba(getComputedStyle(cur).backgroundColor);
+              if (a > 0.15) return [r, g, b];
+              cur = cur.parentElement;
+            }
+            const [r, g, b] = parseRgba(getComputedStyle(document.body).backgroundColor);
+            return [r, g, b];
+          }
+          function luminance([r, g, b]: [number, number, number]): number {
+            const chan = [r, g, b].map((v) => {
+              const s = v / 255;
+              return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+            });
+            return 0.2126 * chan[0] + 0.7152 * chan[1] + 0.0722 * chan[2];
+          }
+          function contrast(a: [number, number, number], b: [number, number, number]): number {
+            const l1 = luminance(a);
+            const l2 = luminance(b);
+            return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+          }
+
+          const out: Record<string, {
+            found: boolean;
+            bg: string;
+            color: string;
+            bgLum: number;
+            contrast: number;
+          }> = {};
+          for (const sel of sels) {
+            const el = document.querySelector(sel);
+            if (!el) {
+              out[sel] = { found: false, bg: '', color: '', bgLum: -1, contrast: 0 };
+              continue;
+            }
+            const cs = getComputedStyle(el);
+            const bgRgb = effectiveBg(el);
+            const fgRaw = parseRgba(cs.color);
+            const fgRgb: [number, number, number] = [fgRaw[0], fgRaw[1], fgRaw[2]];
+            out[sel] = {
+              found: true,
+              bg: cs.backgroundColor,
+              color: cs.color,
+              bgLum: luminance(bgRgb),
+              contrast: contrast(fgRgb, bgRgb),
+            };
+          }
+          return out;
+        }, selectors);
+      };
+
+      const lightSurfaceSelectors = [
+        '.chat-view',
+        '.chat-msg-body',
+        '.session-header',
+        '#usage > div',
+        '.fb-preview-code.hljs',
+        '.hljs-keyword',
+        '[data-testid="doc-share-dialog"] > div',
+        '.global-task-mode-overlay',
+        '.global-task-card',
+        '.global-task-brief-hud',
+        '.global-task-brief-hud-backdrop',
+        '.global-task-brief-hud-progress-panel',
+        '.supervision-task-console',
+        '.supervision-task-console-task',
+        '.cloud-docs-panel',
+        '.cn-panel',
+        '.machine-terminal-shell-root',
+        '.machine-terminal-tool-btn',
+        '.ask-question-timeline-card-interactive',
+        '.settings-page',
+        '.admin-page',
+        '.p2p-config-panel',
+      ];
+      const darkPreservedSelectors = [
+        '.remote-desktop-stage',
+        '.remote-desktop-toolbar-shell',
+        '.remote-desktop-toolbar-shell button',
+      ];
+      const allSelectors = [...lightSurfaceSelectors, ...darkPreservedSelectors];
+
+      // Even under native iOS html attribute, light mode must win on brief backdrop
+      await page.evaluate(() => {
+        document.documentElement.setAttribute('data-native-platform', 'ios');
+      });
+
+      const lightReport = await inspectLightAndDark(allSelectors);
+      for (const sel of lightSurfaceSelectors) {
+        const entry = lightReport[sel];
+        expect(entry.found, `Missing selector ${sel}`).toBe(true);
+        expect(entry.bgLum, `${sel} background should be bright in light mode (bg=${entry.bg}, lum=${entry.bgLum})`).toBeGreaterThan(0.7);
+        expect(entry.contrast, `${sel} contrast should meet WCAG AA >= 4.5 (fg=${entry.color}, bg=${entry.bg}, contrast=${entry.contrast})`).toBeGreaterThanOrEqual(4.5);
+      }
+      for (const sel of darkPreservedSelectors) {
+        const entry = lightReport[sel];
+        expect(entry.found, `Missing selector ${sel}`).toBe(true);
+        expect(entry.bgLum, `${sel} must remain dark in light mode`).toBeLessThan(0.08);
+        expect(entry.contrast, `${sel} dark-stage text must stay readable`).toBeGreaterThanOrEqual(4.5);
+      }
+
+      // 2. Capture pure dark mode baseline (attribute removed / 'dark') and compare after toggling back
+      await page.evaluate(() => {
+        document.documentElement.removeAttribute('data-native-platform');
+        (window as any).__setTheme('dark');
+      });
+      const darkReport = await inspectLightAndDark(allSelectors);
+
+      // Toggle dark -> light -> dark again to prove zero leakage
+      await page.evaluate(() => { (window as any).__setTheme('light'); });
+      await page.evaluate(() => { (window as any).__setTheme('dark'); });
+      const darkAfterRoundtrip = await inspectLightAndDark(allSelectors);
+
+      expect(darkAfterRoundtrip).toEqual(darkReport);
+      // Confirm dark surfaces really are dark again (< 0.15 luminance on main workbench)
+      expect(darkReport['.chat-view'].bgLum).toBeLessThan(0.1);
+      expect(darkReport['#usage > div'].bgLum).toBeLessThan(0.1);
+      expect(darkReport['.global-task-brief-hud'].bgLum).toBeLessThan(0.1);
+    } finally {
+      await browser.close();
+    }
+  });
+});

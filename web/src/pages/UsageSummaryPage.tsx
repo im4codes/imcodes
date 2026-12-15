@@ -63,7 +63,7 @@ export function UsageSummaryPage({ onBack }: Props) {
   const applyFilters = () => setQuery(cleanQuery(draft));
 
   return (
-    <div style={{ background: '#080b10', color: '#e2e8f0', minHeight: '100%', padding: 20, overflowY: 'auto' }}>
+    <div style={{ background: 'var(--light-bg, #080b10)', color: 'var(--light-text, #e2e8f0)', minHeight: '100%', padding: 20, overflowY: 'auto' }}>
       <div style={{ maxWidth: 1120, margin: '0 auto' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 18 }}>
           <button class="btn btn-secondary" onClick={onBack}>{t('usageSummary.back')}</button>
@@ -221,9 +221,9 @@ function FilterInput(props: { label: string; value: string; type?: string; onInp
 function Metric({ label, value, detail }: { label: string; value: string; detail?: string }) {
   return (
     <div style={metricStyle}>
-      <div style={{ color: '#94a3b8', fontSize: 12 }}>{label}</div>
-      <div style={{ color: '#f8fafc', fontSize: 24, fontWeight: 700 }}>{value}</div>
-      {detail && <div style={{ color: '#64748b', fontSize: 12 }}>{detail}</div>}
+      <div style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: 12 }}>{label}</div>
+      <div style={{ color: 'var(--light-text, #f8fafc)', fontSize: 24, fontWeight: 700 }}>{value}</div>
+      {detail && <div style={{ color: 'var(--light-text-muted, #64748b)', fontSize: 12 }}>{detail}</div>}
     </div>
   );
 }
@@ -249,14 +249,14 @@ function Section({
           {rows.map((row) => (
             <div key={`${title}:${row.key}`} style={rowStyle}>
               <div style={{ minWidth: 0 }}>
-                <div style={{ color: '#e2e8f0', fontWeight: 600, overflowWrap: 'anywhere' }}>{renderLabel(row)}</div>
-                <div style={{ color: '#94a3b8', fontSize: 12 }}>
+                <div style={{ color: 'var(--light-text, #e2e8f0)', fontWeight: 600, overflowWrap: 'anywhere' }}>{renderLabel(row)}</div>
+                <div style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: 12 }}>
                   {row.metadataCompleteness === 'partial' ? t('usageSummary.partialMetadata') : null}
                 </div>
               </div>
               <div style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                 <div style={{ fontWeight: 700 }}>{formatNumber(row.totalTokens)}</div>
-                <div style={{ color: '#94a3b8', fontSize: 12 }}>{formatCost(row.costUsdMicros, t)}</div>
+                <div style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: 12 }}>{formatCost(row.costUsdMicros, t)}</div>
               </div>
             </div>
           ))}
@@ -286,18 +286,18 @@ function toDateInput(date: Date): string {
 }
 
 const fieldStyle = { display: 'grid', gap: 4 } as const;
-const labelStyle = { color: '#94a3b8', fontSize: 12 } as const;
+const labelStyle = { color: 'var(--light-text-muted, #94a3b8)', fontSize: 12 } as const;
 const inputStyle = {
-  background: '#080b10',
-  border: '1px solid rgba(255, 255, 255, 0.14)',
+  background: 'var(--light-input-bg, #080b10)',
+  border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
   borderRadius: 6,
-  color: '#e2e8f0',
+  color: 'var(--light-text, #e2e8f0)',
   padding: '8px 10px',
   minWidth: 0,
 } as const;
 const metricStyle = {
-  background: 'rgba(255, 255, 255, 0.045)',
-  border: '1px solid rgba(255, 255, 255, 0.12)',
+  background: 'var(--light-bg-elevated, rgba(255, 255, 255, 0.045))',
+  border: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))',
   borderRadius: 8,
   padding: 14,
 } as const;
@@ -306,21 +306,21 @@ const rowStyle = {
   gridTemplateColumns: 'minmax(0, 1fr) auto',
   gap: 12,
   alignItems: 'center',
-  background: 'rgba(255, 255, 255, 0.04)',
-  border: '1px solid rgba(255, 255, 255, 0.10)',
+  background: 'var(--light-bg-elevated, rgba(255, 255, 255, 0.04))',
+  border: '1px solid var(--light-border-soft, rgba(255, 255, 255, 0.10))',
   borderRadius: 6,
   padding: '10px 12px',
 } as const;
 const mutedBlockStyle = {
-  background: 'rgba(255, 255, 255, 0.04)',
-  border: '1px solid rgba(255, 255, 255, 0.12)',
+  background: 'var(--light-bg-elevated, rgba(255, 255, 255, 0.04))',
+  border: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))',
   borderRadius: 8,
-  color: '#94a3b8',
+  color: 'var(--light-text-muted, #94a3b8)',
   padding: 24,
   textAlign: 'center',
 } as const;
 const smallEmptyStyle = {
-  color: '#64748b',
+  color: 'var(--light-text-muted, #64748b)',
   fontSize: 13,
   padding: '8px 0',
 } as const;

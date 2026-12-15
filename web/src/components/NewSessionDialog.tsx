@@ -1326,7 +1326,7 @@ export function NewSessionDialog({
             data-lpignore="true"
             data-1p-ignore
           />
-          <div style={{ color: "#94a3b8", fontSize: 12, marginTop: 4, lineHeight: 1.4 }}>
+          <div style={{ color: "var(--light-text-muted, #94a3b8)", fontSize: 12, marginTop: 4, lineHeight: 1.4 }}>
             {t("new_session.git_remote_url_help")}
           </div>
         </div>
@@ -1431,7 +1431,7 @@ export function NewSessionDialog({
                 />
                 <span
                   style={{
-                    color: "#e2e8f0",
+                    color: "var(--light-text, #e2e8f0)",
                     fontSize: 13,
                     // Match the help text: break at word boundaries, not
                     // characters, in case the label ever grows to overflow.
@@ -1447,7 +1447,7 @@ export function NewSessionDialog({
                 style={{
                   marginLeft: 24,
                   marginTop: 4,
-                  color: "#94a3b8",
+                  color: "var(--light-text-muted, #94a3b8)",
                   fontSize: 12,
                   lineHeight: 1.35,
                 }}
@@ -1460,7 +1460,7 @@ export function NewSessionDialog({
               style={{
                 marginTop: 8,
                 fontSize: 12,
-                color: "#94a3b8",
+                color: "var(--light-text-muted, #94a3b8)",
                 lineHeight: 1.4,
               }}
             >
@@ -1485,9 +1485,9 @@ export function NewSessionDialog({
               }
               style={{
                 width: "100%",
-                background: "#080b10",
-                border: "1px solid rgba(255, 255, 255, 0.14)",
-                color: "#e2e8f0",
+                background: "var(--light-bg, #080b10)",
+                border: "1px solid var(--light-border, rgba(255, 255, 255, 0.14))",
+                color: "var(--light-text, #e2e8f0)",
                 padding: "8px 12px",
                 borderRadius: 4,
                 fontFamily: "inherit",
@@ -1526,9 +1526,9 @@ export function NewSessionDialog({
                 }}
                 style={{
                   width: "100%",
-                  background: "#080b10",
-                  border: "1px solid rgba(255, 255, 255, 0.14)",
-                  color: "#e2e8f0",
+                  background: "var(--light-bg, #080b10)",
+                  border: "1px solid var(--light-border, rgba(255, 255, 255, 0.14))",
+                  color: "var(--light-text, #e2e8f0)",
                   borderRadius: 4,
                   padding: "8px 12px",
                   fontSize: 13,
@@ -1573,17 +1573,17 @@ export function NewSessionDialog({
               />
             )}
             {agentType === "grok-sdk" && transportModels.error && (
-              <div role="alert" style={{ marginTop: 6, color: "#fca5a5", fontSize: 12 }}>
+              <div role="alert" style={{ marginTop: 6, color: "var(--light-danger, #fca5a5)", fontSize: 12 }}>
                 {t("new_session.grok_prerequisite_error", { error: transportModels.error })}
               </div>
             )}
             {agentType === HERMES_AGENT_PROVIDER_ID && transportModels.error && (
-              <div role="alert" style={{ marginTop: 6, color: "#fca5a5", fontSize: 12 }}>
+              <div role="alert" style={{ marginTop: 6, color: "var(--light-danger, #fca5a5)", fontSize: 12 }}>
                 {t("new_session.hermes_prerequisite_error", { error: transportModels.error })}
               </div>
             )}
             {agentType === AGY_SDK_PROVIDER_ID && transportModels.error && (
-              <div role="alert" style={{ marginTop: 6, color: "#fca5a5", fontSize: 12 }}>
+              <div role="alert" style={{ marginTop: 6, color: "var(--light-danger, #fca5a5)", fontSize: 12 }}>
                 {t("new_session.agy_prerequisite_error", { error: transportModels.error })}
               </div>
             )}
@@ -1628,9 +1628,9 @@ export function NewSessionDialog({
                   }
                   style={{
                     width: "100%",
-                    background: "#080b10",
-                    border: "1px solid rgba(255, 255, 255, 0.14)",
-                    color: "#e2e8f0",
+                    background: "var(--light-bg, #080b10)",
+                    border: "1px solid var(--light-border, rgba(255, 255, 255, 0.14))",
+                    color: "var(--light-text, #e2e8f0)",
                     padding: "8px 12px",
                     borderRadius: 4,
                     fontFamily: "inherit",
@@ -1700,9 +1700,9 @@ export function NewSessionDialog({
                   disabled={starting}
                   style={{
                     width: "100%",
-                    background: "#080b10",
-                    border: "1px solid rgba(255, 255, 255, 0.14)",
-                    color: "#e2e8f0",
+                    background: "var(--light-bg, #080b10)",
+                    border: "1px solid var(--light-border, rgba(255, 255, 255, 0.14))",
+                    color: "var(--light-text, #e2e8f0)",
                     padding: "8px 12px",
                     borderRadius: 4,
                     fontFamily: "inherit",
@@ -1728,9 +1728,9 @@ export function NewSessionDialog({
             disabled={starting}
             style={{
               width: "100%",
-              background: "#080b10",
-              border: "1px solid rgba(255, 255, 255, 0.14)",
-              color: "#e2e8f0",
+              background: "var(--light-bg, #080b10)",
+              border: "1px solid var(--light-border, rgba(255, 255, 255, 0.14))",
+              color: "var(--light-text, #e2e8f0)",
               padding: "8px 12px",
               borderRadius: 4,
               fontFamily: "inherit",
@@ -1755,9 +1755,9 @@ export function NewSessionDialog({
                 }
                 style={{
                   width: "100%",
-                  background: "#080b10",
-                  border: "1px solid rgba(255, 255, 255, 0.14)",
-                  color: "#e2e8f0",
+                  background: "var(--light-bg, #080b10)",
+                  border: "1px solid var(--light-border, rgba(255, 255, 255, 0.14))",
+                  color: "var(--light-text, #e2e8f0)",
                   padding: "8px 12px",
                   borderRadius: 4,
                   fontFamily: "inherit",
@@ -1773,13 +1773,13 @@ export function NewSessionDialog({
                 <label>{t("session.selectSession")}</label>
                 {ocLoadingSessions && ocRemoteSessions.length === 0 ? (
                   <div
-                    style={{ fontSize: 13, color: "#64748b", padding: "8px 0" }}
+                    style={{ fontSize: 13, color: "var(--light-text-muted, #64748b)", padding: "8px 0" }}
                   >
                     {t("session.loadingSessions")}
                   </div>
                 ) : ocRemoteSessions.length === 0 ? (
                   <div
-                    style={{ fontSize: 13, color: "#64748b", padding: "8px 0" }}
+                    style={{ fontSize: 13, color: "var(--light-text-muted, #64748b)", padding: "8px 0" }}
                   >
                     {t("session.noSessions")}
                   </div>
@@ -1794,9 +1794,9 @@ export function NewSessionDialog({
                     }
                     style={{
                       width: "100%",
-                      background: "#080b10",
-                      border: "1px solid rgba(255, 255, 255, 0.14)",
-                      color: "#e2e8f0",
+                      background: "var(--light-bg, #080b10)",
+                      border: "1px solid var(--light-border, rgba(255, 255, 255, 0.14))",
+                      color: "var(--light-text, #e2e8f0)",
                       padding: "8px 12px",
                       borderRadius: 4,
                       fontFamily: "inherit",
@@ -1854,9 +1854,9 @@ export function NewSessionDialog({
                 rows={3}
                 style={{
                   width: "100%",
-                  background: "#080b10",
-                  border: "1px solid rgba(255, 255, 255, 0.14)",
-                  color: "#e2e8f0",
+                  background: "var(--light-bg, #080b10)",
+                  border: "1px solid var(--light-border, rgba(255, 255, 255, 0.14))",
+                  color: "var(--light-text, #e2e8f0)",
                   padding: "8px 12px",
                   borderRadius: 4,
                   fontFamily: "inherit",
@@ -1879,9 +1879,9 @@ export function NewSessionDialog({
               }
               style={{
                 width: "100%",
-                background: "#080b10",
-                border: "1px solid rgba(255, 255, 255, 0.14)",
-                color: "#e2e8f0",
+                background: "var(--light-bg, #080b10)",
+                border: "1px solid var(--light-border, rgba(255, 255, 255, 0.14))",
+                color: "var(--light-text, #e2e8f0)",
                 padding: "8px 12px",
                 borderRadius: 4,
                 fontFamily: "inherit",
@@ -1908,7 +1908,7 @@ export function NewSessionDialog({
         {error && (
           <p
             style={{
-              color: "#f87171",
+              color: "var(--light-danger, #f87171)",
               fontSize: 13,
               margin: "0 0 12px",
               background: "#450a0a",
@@ -1922,7 +1922,7 @@ export function NewSessionDialog({
         )}
 
         {starting && (
-          <p style={{ color: "#94a3b8", fontSize: 13, margin: "0 0 12px" }}>
+          <p style={{ color: "var(--light-text-muted, #94a3b8)", fontSize: 13, margin: "0 0 12px" }}>
             {t("new_session.starting")}
           </p>
         )}
@@ -1943,7 +1943,7 @@ export function NewSessionDialog({
             gap: 8,
             justifyContent: "flex-end",
             padding: "12px 20px 16px",
-            borderTop: "1px solid #334155",
+            borderTop: "1px solid var(--light-border, #334155)",
             flexShrink: 0,
           }}
         >

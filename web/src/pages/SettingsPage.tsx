@@ -219,7 +219,7 @@ export function SettingsPage({
   const currentLang = i18n?.language;
   const [globalFontDelta, setGlobalFontDelta] = useGlobalFontDelta();
   const [uiScale, setUiScale, defaultUiScale] = useUiScale();
-  const { mode: themeMode, setMode: setThemeMode } = useAppTheme();
+  const { mode: themeMode, resolved: resolvedTheme, setMode: setThemeMode } = useAppTheme();
   const autoDictatePref = usePref<boolean>(PREF_KEY_AUTO_DICTATE_ON_FOCUS, { parse: parseBooleanish });
   const autoDictateEnabled = autoDictatePref.value === true;
   const [ttsAutoRead, setTtsAutoRead] = useState<boolean>(() => getTtsAutoReadEnabled());
@@ -946,7 +946,7 @@ export function SettingsPage({
 
   const inlineLabelStyle: Record<string, string> = {
     fontSize: '12px',
-    color: '#94a3b8',
+    color: 'var(--light-text-muted, #94a3b8)',
     textTransform: 'uppercase',
     letterSpacing: '0.04em',
     marginBottom: '6px',
@@ -958,8 +958,8 @@ export function SettingsPage({
     width: '18px',
     height: '18px',
     flexShrink: '0',
-    colorScheme: 'dark',
-    accentColor: '#38bdf8',
+    colorScheme: resolvedTheme === 'light' ? 'light' : 'dark',
+    accentColor: resolvedTheme === 'light' ? '#0284c7' : '#38bdf8',
   };
 
   const checkboxTextWrapStyle: Record<string, string> = {
@@ -970,13 +970,13 @@ export function SettingsPage({
   const checkboxTitleStyle: Record<string, string> = {
     fontSize: '13px',
     fontWeight: '600',
-    color: '#e2e8f0',
+    color: 'var(--light-text, #e2e8f0)',
     overflowWrap: 'anywhere',
   };
 
   const checkboxDescStyle: Record<string, string> = {
     fontSize: '12px',
-    color: '#94a3b8',
+    color: 'var(--light-text-muted, #94a3b8)',
     marginTop: '2px',
     lineHeight: '1.45',
     overflowWrap: 'anywhere',
@@ -985,7 +985,7 @@ export function SettingsPage({
   const pushGroupTitleStyle: Record<string, string> = {
     fontSize: '12px',
     fontWeight: '700',
-    color: '#94a3b8',
+    color: 'var(--light-text-muted, #94a3b8)',
     textTransform: 'uppercase',
     letterSpacing: '0.04em',
     marginBottom: '8px',
@@ -996,7 +996,7 @@ export function SettingsPage({
     display: 'inline-block',
     fontSize: '11px',
     fontWeight: '700',
-    color: '#f87171',
+    color: 'var(--light-danger, #f87171)',
     background: 'rgba(239, 68, 68, 0.18)',
     border: '1px solid rgba(239, 68, 68, 0.4)',
     borderRadius: '4px',
@@ -1018,8 +1018,8 @@ export function SettingsPage({
         height: '100%',
         minHeight: 0,
         overflow: 'hidden',
-        background: '#080b10',
-        color: '#e2e8f0',
+        background: 'var(--light-bg, #080b10)',
+        color: 'var(--light-text, #e2e8f0)',
       }}
     >
       <header class="settings-page-header">
@@ -1089,7 +1089,7 @@ export function SettingsPage({
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
                     <div style={{ minWidth: 0, flex: '1 1 180px' }}>
                       <div style={inlineLabelStyle}>{t('chat.font.themeLabel', { defaultValue: 'Theme' })}</div>
-                      <div style={{ color: '#94a3b8', fontSize: '12px', lineHeight: 1.45 }}>
+                      <div style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: '12px', lineHeight: 1.45 }}>
                         {t('settings.theme_desc', { defaultValue: 'Follows your device appearance by default, or locks the interface to Dark or Light mode.' })}
                       </div>
                     </div>
@@ -1117,9 +1117,9 @@ export function SettingsPage({
                               padding: '6px 10px',
                               fontSize: '12px',
                               fontWeight: active ? 700 : 500,
-                              borderColor: active ? '#38bdf8' : undefined,
-                              color: active ? '#f8fafc' : undefined,
-                              background: active ? 'rgba(56, 189, 248, 0.16)' : undefined,
+                              borderColor: active ? 'var(--light-info, #38bdf8)' : undefined,
+                              color: active ? 'var(--light-info, #f8fafc)' : undefined,
+                              background: active ? 'var(--light-bg-active, rgba(56, 189, 248, 0.16))' : undefined,
                             }}
                           >
                             {label}
@@ -1131,7 +1131,7 @@ export function SettingsPage({
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
                     <div style={{ minWidth: 0, flex: '1 1 180px' }}>
                       <div style={inlineLabelStyle}>{t('chat.font.uiScaleLabel', { defaultValue: 'UI scale' })}</div>
-                      <div style={{ color: '#94a3b8', fontSize: '12px', lineHeight: 1.45 }}>
+                      <div style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: '12px', lineHeight: 1.45 }}>
                         {t('settings.ui_scale_desc', { defaultValue: 'Uniformly scales the entire interface (buttons, sidebars, icons, modals, and text).' })}
                       </div>
                     </div>
@@ -1151,7 +1151,7 @@ export function SettingsPage({
                       </button>
                       <span
                         data-testid="settings-ui-scale-readout"
-                        style={{ minWidth: 48, textAlign: 'center', fontVariantNumeric: 'tabular-nums', fontSize: '14px', fontWeight: 600, color: '#e2e8f0' }}
+                        style={{ minWidth: 48, textAlign: 'center', fontVariantNumeric: 'tabular-nums', fontSize: '14px', fontWeight: 600, color: 'var(--light-text, #e2e8f0)' }}
                       >
                         {formatUiScale(uiScale)}
                       </span>
@@ -1188,7 +1188,7 @@ export function SettingsPage({
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
                     <div style={{ minWidth: 0, flex: '1 1 180px' }}>
                       <div style={inlineLabelStyle}>{t('chat.font.globalSizeLabel', { defaultValue: 'Global size' })}</div>
-                      <div style={{ color: '#94a3b8', fontSize: '12px', lineHeight: 1.45 }}>
+                      <div style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: '12px', lineHeight: 1.45 }}>
                         {t('settings.global_font_size_desc', { defaultValue: 'Adjusts font size across the entire app (+1 / -1 px).' })}
                       </div>
                     </div>
@@ -1205,7 +1205,7 @@ export function SettingsPage({
                       </button>
                       <span
                         data-testid="settings-global-font-delta-readout"
-                        style={{ minWidth: 42, textAlign: 'center', fontVariantNumeric: 'tabular-nums', fontSize: '14px', fontWeight: 600, color: '#e2e8f0' }}
+                        style={{ minWidth: 42, textAlign: 'center', fontVariantNumeric: 'tabular-nums', fontSize: '14px', fontWeight: 600, color: 'var(--light-text, #e2e8f0)' }}
                       >
                         {formatGlobalFontDelta(globalFontDelta)}
                       </span>
@@ -1242,7 +1242,7 @@ export function SettingsPage({
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
                     <div style={{ minWidth: 0, flex: '1 1 180px' }}>
                       <div style={inlineLabelStyle}>{t('settings.auto_dictate_on_focus')}</div>
-                      <div style={{ color: '#94a3b8', fontSize: '12px', lineHeight: 1.45 }}>
+                      <div style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: '12px', lineHeight: 1.45 }}>
                         {t('settings.auto_dictate_on_focus_desc')}
                       </div>
                     </div>
@@ -1284,7 +1284,7 @@ export function SettingsPage({
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
                     <div style={{ minWidth: 0, flex: '1 1 180px' }}>
                       <div style={inlineLabelStyle}>{t('settings.tts_auto_read')}</div>
-                      <div style={{ color: '#94a3b8', fontSize: '12px', lineHeight: 1.45 }}>
+                      <div style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: '12px', lineHeight: 1.45 }}>
                         {t('settings.tts_auto_read_desc')}
                       </div>
                     </div>
@@ -1308,7 +1308,7 @@ export function SettingsPage({
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
                     <div style={{ minWidth: 0, flex: '1 1 180px' }}>
                       <div style={inlineLabelStyle}>{t('settings.tts_rate')}</div>
-                      <div style={{ color: '#94a3b8', fontSize: '12px', lineHeight: 1.45 }}>
+                      <div style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: '12px', lineHeight: 1.45 }}>
                         {t('settings.tts_rate_desc')}
                       </div>
                     </div>
@@ -1334,7 +1334,7 @@ export function SettingsPage({
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
                     <div style={{ minWidth: 0, flex: '1 1 180px' }}>
                       <div style={inlineLabelStyle}>{t('settings.tts_engine')}</div>
-                      <div style={{ color: '#94a3b8', fontSize: '12px', lineHeight: 1.45 }}>
+                      <div style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: '12px', lineHeight: 1.45 }}>
                         {t('settings.tts_engine_desc')}
                       </div>
                     </div>
@@ -1439,7 +1439,7 @@ export function SettingsPage({
                               placeholder={t('settings.tts_server_api_key_placeholder')}
                             />
                             {ttsHasApiKey && ttsApiKeyMasked && (
-                              <div data-testid="settings-tts-server-apikey-hint" style={{ color: '#94a3b8', fontSize: '11px', marginTop: 4 }}>
+                              <div data-testid="settings-tts-server-apikey-hint" style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: '11px', marginTop: 4 }}>
                                 {t('settings.tts_server_api_key_keep', { masked: ttsApiKeyMasked })}
                               </div>
                             )}
@@ -1552,10 +1552,10 @@ export function SettingsPage({
                       </div>
                       <div data-testid="settings-tts-server-lang-voices">
                         <div style={{ marginBottom: 6 }}>
-                          <div style={{ fontSize: '12px', fontWeight: 600, color: '#cbd5e1' }}>
+                          <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--light-text-secondary, #cbd5e1)' }}>
                             {t('settings.tts_server_lang_voices')}
                           </div>
-                          <div style={{ fontSize: '11px', color: '#94a3b8' }}>
+                          <div style={{ fontSize: '11px', color: 'var(--light-text-muted, #94a3b8)' }}>
                             {t('settings.tts_server_lang_voices_hint')}
                           </div>
                         </div>
@@ -1748,7 +1748,7 @@ export function SettingsPage({
                     <div
                       data-testid="settings-tts-voice-hint"
                     style={{
-                      color: '#94a3b8',
+                      color: 'var(--light-text-muted, #94a3b8)',
                       fontSize: '12px',
                       lineHeight: 1.5,
                       borderTop: '1px solid rgba(148, 163, 184, 0.14)',
@@ -1761,7 +1761,7 @@ export function SettingsPage({
                       const qualityKey = getNativeTtsVoiceQualityLabelKey(nativeVoiceQuality);
                       const qualityLabel = qualityKey ? t(qualityKey) : '';
                       return (
-                        <div data-testid="settings-tts-current-voice" style={{ marginTop: 4, color: '#cbd5e1' }}>
+                        <div data-testid="settings-tts-current-voice" style={{ marginTop: 4, color: 'var(--light-text-secondary, #cbd5e1)' }}>
                           {qualityLabel
                             ? t('settings.tts_current_voice', { name: voiceName, quality: qualityLabel })
                             : voiceName}
@@ -1771,7 +1771,7 @@ export function SettingsPage({
                     {isIosNativePlatform()
                       && nativeVoiceQuality
                       && !isHighQualityNativeTtsVoice(nativeVoiceQuality) && (
-                        <div data-testid="settings-tts-ios-enhanced-hint" style={{ marginTop: 4, color: '#cbd5e1' }}>
+                        <div data-testid="settings-tts-ios-enhanced-hint" style={{ marginTop: 4, color: 'var(--light-text-secondary, #cbd5e1)' }}>
                           {t('settings.tts_ios_enhanced_hint')}
                         </div>
                     )}
@@ -1917,14 +1917,14 @@ export function SettingsPage({
               {!isNative() && (
                 <div class="settings-card" data-testid="desktop-notification-settings-card">
                   <div style={inlineLabelStyle}>{t('settings.push_desktop_label')}</div>
-                  <h2 style={{ fontSize: '16px', fontWeight: '600', margin: '0 0 6px', color: '#e2e8f0' }}>
+                  <h2 style={{ fontSize: '16px', fontWeight: '600', margin: '0 0 6px', color: 'var(--light-text, #e2e8f0)' }}>
                     {t('settings.push_desktop_title')}
                   </h2>
-                  <p style={{ color: '#94a3b8', fontSize: '13px', lineHeight: 1.5, margin: '0 0 12px' }}>
+                  <p style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: '13px', lineHeight: 1.5, margin: '0 0 12px' }}>
                     {t('settings.push_desktop_desc')}
                   </p>
                   {!isDesktopNotificationSupported() ? (
-                    <div style={{ color: '#94a3b8', fontSize: '13px' }}>
+                    <div style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: '13px' }}>
                       {t('settings.push_desktop_unsupported')}
                     </div>
                   ) : desktopNotifPermission === 'granted' ? (
@@ -1942,7 +1942,7 @@ export function SettingsPage({
                       </div>
                     </label>
                   ) : desktopNotifPermission === 'denied' ? (
-                    <div style={{ color: '#f87171', fontSize: '13px' }}>
+                    <div style={{ color: 'var(--light-danger, #f87171)', fontSize: '13px' }}>
                       {t('settings.push_desktop_denied')}
                     </div>
                   ) : (
@@ -1995,10 +1995,10 @@ export function SettingsPage({
                       )}
                     </span>
                   </div>
-                  <h2 style={{ fontSize: '16px', fontWeight: '600', margin: '0 0 6px', color: '#e2e8f0' }}>
+                  <h2 style={{ fontSize: '16px', fontWeight: '600', margin: '0 0 6px', color: 'var(--light-text, #e2e8f0)' }}>
                     {t('settings.push_android_bg_title')}
                   </h2>
-                  <p style={{ color: '#94a3b8', fontSize: '13px', lineHeight: 1.5, margin: '0 0 12px' }}>
+                  <p style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: '13px', lineHeight: 1.5, margin: '0 0 12px' }}>
                     {t('settings.push_android_bg_desc')}
                   </p>
 
@@ -2022,7 +2022,7 @@ export function SettingsPage({
                     {androidBgStatus?.notificationsGranted ? (
                       <span
                         data-testid="android-bg-push-notif-granted"
-                        style={{ color: '#4ade80', fontSize: '12px', fontWeight: '500' }}
+                        style={{ color: 'var(--light-success, #4ade80)', fontSize: '12px', fontWeight: '500' }}
                       >
                         ✓ {t('settings.push_android_perm_granted')}
                       </span>
@@ -2041,7 +2041,7 @@ export function SettingsPage({
                     {androidBgStatus?.batteryOptimizationIgnored ? (
                       <span
                         data-testid="android-bg-push-battery-granted"
-                        style={{ color: '#4ade80', fontSize: '12px', fontWeight: '500' }}
+                        style={{ color: 'var(--light-success, #4ade80)', fontSize: '12px', fontWeight: '500' }}
                       >
                         ✓ {t('settings.push_android_battery_granted')}
                       </span>
@@ -2063,10 +2063,10 @@ export function SettingsPage({
               {/* Push Notification Preferences */}
               <div class="settings-card" data-testid="push-notification-settings-card">
                 <div style={inlineLabelStyle}>{t('settings.push_notifications_label')}</div>
-                <h2 style={{ fontSize: '16px', fontWeight: '600', margin: '0 0 6px', color: '#e2e8f0' }}>
+                <h2 style={{ fontSize: '16px', fontWeight: '600', margin: '0 0 6px', color: 'var(--light-text, #e2e8f0)' }}>
                   {t('settings.push_notifications_title')}
                 </h2>
-                <p style={{ color: '#94a3b8', fontSize: '13px', lineHeight: 1.5, margin: '0 0 16px' }}>
+                <p style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: '13px', lineHeight: 1.5, margin: '0 0 16px' }}>
                   {t('settings.push_notifications_desc')}
                 </p>
 
@@ -2219,10 +2219,10 @@ export function SettingsPage({
               {/* Push Notification Allowed Servers */}
               <div class="settings-card" data-testid="push-notification-servers-card">
                 <div style={inlineLabelStyle}>{t('settings.push_servers_label')}</div>
-                <h2 style={{ fontSize: '16px', fontWeight: '600', margin: '0 0 6px', color: '#e2e8f0' }}>
+                <h2 style={{ fontSize: '16px', fontWeight: '600', margin: '0 0 6px', color: 'var(--light-text, #e2e8f0)' }}>
                   {t('settings.push_servers_title')}
                 </h2>
-                <p style={{ color: '#94a3b8', fontSize: '13px', lineHeight: 1.5, margin: '0 0 12px' }}>
+                <p style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: '13px', lineHeight: 1.5, margin: '0 0 12px' }}>
                   {t('settings.push_servers_desc')}
                 </p>
 
@@ -2248,10 +2248,10 @@ export function SettingsPage({
                 </div>
 
                 {pushServersLoading && pushServers.length === 0 ? (
-                  <div style={{ color: '#94a3b8', fontSize: '13px' }}>{t('common.loading')}</div>
+                  <div style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: '13px' }}>{t('common.loading')}</div>
                 ) : pushServersError && pushServers.length === 0 ? (
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
-                    <span style={{ color: '#f87171', fontSize: '13px' }}>{t('settings.push_servers_load_error')}</span>
+                    <span style={{ color: 'var(--light-danger, #f87171)', fontSize: '13px' }}>{t('settings.push_servers_load_error')}</span>
                     <button
                       type="button"
                       class="settings-btn-secondary"
@@ -2262,7 +2262,7 @@ export function SettingsPage({
                     </button>
                   </div>
                 ) : pushServers.length === 0 ? (
-                  <div style={{ color: '#94a3b8', fontSize: '13px' }}>{t('settings.push_servers_empty')}</div>
+                  <div style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: '13px' }}>{t('settings.push_servers_empty')}</div>
                 ) : (
                   <div style={{ display: 'grid', gap: '8px' }}>
                     {pushServers.map((srv) => (
@@ -2306,7 +2306,7 @@ export function SettingsPage({
                   <h2 class="settings-card-heading">
                     {t('settings.set_password_login')}
                   </h2>
-                  <p style={{ color: '#94a3b8', fontSize: '14px', lineHeight: 1.6, marginTop: 0, marginBottom: '14px' }}>
+                  <p style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: '14px', lineHeight: 1.6, marginTop: 0, marginBottom: '14px' }}>
                     {t('settings.set_password_hint')}
                   </p>
                   <input
@@ -2376,7 +2376,7 @@ export function SettingsPage({
                   />
                   {requiresEmailChangeCode && (
                     <>
-                      <p style={{ color: '#94a3b8', fontSize: '12px', lineHeight: 1.5, marginTop: 0, marginBottom: '8px' }}>
+                      <p style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: '12px', lineHeight: 1.5, marginTop: 0, marginBottom: '8px' }}>
                         {t('settings.email_change_pw_hint', { email: boundEmail })}
                       </p>
                       <div style={{ display: 'flex', gap: '8px', marginBottom: '10px' }}>
@@ -2433,12 +2433,12 @@ export function SettingsPage({
                   {boundEmail && boundEmailVerified ? (
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
-                        <span style={{ color: '#e2e8f0', fontSize: '14px', overflowWrap: 'anywhere' }}>{boundEmail}</span>
+                        <span style={{ color: 'var(--light-text, #e2e8f0)', fontSize: '14px', overflowWrap: 'anywhere' }}>{boundEmail}</span>
                         <span
                           style={{
                             fontSize: '11px',
                             fontWeight: 600,
-                            color: '#4ade80',
+                            color: 'var(--light-success, #4ade80)',
                             background: 'rgba(34, 197, 94, 0.14)',
                             border: '1px solid rgba(34, 197, 94, 0.35)',
                             borderRadius: '4px',
@@ -2451,7 +2451,7 @@ export function SettingsPage({
                     </div>
                   ) : (
                     <>
-                      <p style={{ color: '#94a3b8', fontSize: '13px', lineHeight: 1.5, marginTop: 0, marginBottom: '12px' }}>
+                      <p style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: '13px', lineHeight: 1.5, marginTop: 0, marginBottom: '12px' }}>
                         {t('settings.email_unbound_hint')}
                       </p>
                       <input

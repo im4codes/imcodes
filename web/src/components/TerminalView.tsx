@@ -11,6 +11,7 @@ import { IOS_MAC_TERMINAL_FONT_SIZE, shouldUseIosMacTextScale } from '../native-
 import { isMobileDevice, subscribeDeviceLayoutChange } from '../mobile-device.js';
 import { useGlobalFontDelta } from '../global-font.js';
 import { useUiScale } from '../ui-scale.js';
+import { resolveTerminalTheme, useAppTheme } from '../theme.js';
 import { TERMINAL_CONTROL } from '@shared/terminal-protocol.js';
 import { applyDiffToRows, fullFrameWriteFromDiff, isRenderableLineIndex, resolveDiffRows } from '../terminal-frame.js';
 import { hasDomBlockingOverlay, matchesDesktopTerminalPasteShortcut, matchesReservedAppShortcutForTerminal } from '../keyboard-shortcuts.js';
@@ -119,6 +120,9 @@ export function joinWrappedTerminalSelection(selection: string, continuationRows
 
 export function TerminalView({ sessionName, ws, connected, transport, active = true, autoFocus = true, preview = false, onDiff, onHistory, onFocusFn, onFitFn, onScrollBottomFn, mobileInput, onMobileTap, desktopPasteShortcut = false, readOnly = false, readOnlyHint, onRestart }: Props) {
   const { t } = useTranslation();
+  const { resolved: resolvedTheme } = useAppTheme();
+  const resolvedThemeRef = useRef(resolvedTheme);
+  resolvedThemeRef.current = resolvedTheme;
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -264,6 +268,12 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
       unsubscribe();
     };
   }, [mobileInput, readOnly, globalFontDelta, uiScale]);
+
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    term.options.theme = resolveTerminalTheme(resolvedTheme);
+  }, [resolvedTheme]);
 
   const clearRawFlushTimer = useCallback(() => {
     if (rawFlushTimerRef.current) {
@@ -432,12 +442,7 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
     terminalWriteInFlightRef.current = false;
     streamTruncatedRef.current = false;
     const term = new Terminal({
-      theme: {
-        background: '#0f0f13',
-        foreground: '#e2e8f0',
-        cursor: '#3b82f6',
-        selectionBackground: '#1d4ed860',
-      },
+      theme: resolveTerminalTheme(resolvedThemeRef.current),
       fontFamily: "'Cascadia Code', 'Fira Code', 'SF Mono', monospace",
       fontSize: Math.max(8, (useIosMacTextScale ? IOS_MAC_TERMINAL_FONT_SIZE : 13) + globalFontDeltaRef.current),
       lineHeight: useIosMacTextScale ? 1.45 : 1.4,

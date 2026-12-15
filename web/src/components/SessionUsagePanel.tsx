@@ -78,9 +78,9 @@ export function SessionUsagePanel({ targetSessionName, onClose }: Props) {
         <div class="session-usage-header">
           <div style={{ minWidth: 0 }}>
             <div style={{ fontSize: 14, fontWeight: 700, overflowWrap: 'anywhere' }}>{t('sessionUsage.title')}</div>
-            <div style={{ fontSize: 12, color: '#94a3b8', overflowWrap: 'anywhere' }}>
+            <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', overflowWrap: 'anywhere' }}>
               {label(root)}
-              {meta.get(root)?.badge ? <span style={{ color: '#64748b' }}> · {meta.get(root)?.badge}</span> : null}
+              {meta.get(root)?.badge ? <span style={{ color: 'var(--light-text-muted, #64748b)' }}> · {meta.get(root)?.badge}</span> : null}
             </div>
           </div>
           <button class="btn btn-secondary" style={{ fontSize: 12, padding: '2px 8px' }} onClick={onClose} aria-label={t('sessionUsage.close')}>✕</button>
@@ -93,21 +93,21 @@ export function SessionUsagePanel({ targetSessionName, onClose }: Props) {
               {t(`sessionUsage.period.${p}`)}
             </Chip>
           ))}
-          <span style={{ fontSize: 11, color: '#64748b', marginLeft: 'auto' }}>{coveredRange}</span>
+          <span style={{ fontSize: 11, color: 'var(--light-text-muted, #64748b)', marginLeft: 'auto' }}>{coveredRange}</span>
         </div>
 
         {loading ? (
           <div style={mutedStyle}>{t('common.loading')}</div>
         ) : error ? (
-          <div style={{ ...mutedStyle, color: '#f87171' }}>{error}</div>
+          <div style={{ ...mutedStyle, color: 'var(--light-danger, #f87171)' }}>{error}</div>
         ) : !total || total.factCount === 0 ? (
           <div style={mutedStyle}>{t('sessionUsage.empty')}</div>
         ) : (
           <>
             <div style={headlineStyle}>
-              <div style={{ fontSize: 11, color: '#94a3b8' }}>{t('sessionUsage.group')}</div>
+              <div style={{ fontSize: 11, color: 'var(--light-text-muted, #94a3b8)' }}>{t('sessionUsage.group')}</div>
               <div style={{ fontSize: 26, fontWeight: 700, color: '#f8fafc' }}>{formatUsageNumber(total.totalTokens)}</div>
-              <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 8 }}>{formatUsageCost(total.costUsdMicros, unknown)}</div>
+              <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', marginBottom: 8 }}>{formatUsageCost(total.costUsdMicros, unknown)}</div>
               {/* input/cache/output as separate tiles (each its own count +
                   share of the total) instead of one crammed inline line --
                   that line ran all three together with no visual separation
@@ -187,12 +187,12 @@ function RowList({ rows, unknown, emptyLabel }: {
           style={{ ...rowStyle, borderColor: r.highlight ? '#38bdf8' : '#1f2937' }}
         >
           <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-            <span style={{ color: '#e2e8f0', fontWeight: 600 }}>{r.label}</span>
-            {r.sub ? <span style={{ color: '#64748b', fontSize: 11 }}> {r.sub}</span> : null}
+            <span style={{ color: 'var(--light-text, #e2e8f0)', fontWeight: 600 }}>{r.label}</span>
+            {r.sub ? <span style={{ color: 'var(--light-text-muted, #64748b)', fontSize: 11 }}> {r.sub}</span> : null}
           </span>
           <span style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
             <span style={{ fontWeight: 700 }}>{formatUsageNumber(r.tokens)}</span>
-            <span style={{ color: '#94a3b8', fontSize: 11 }}> {formatUsageCost(r.cost, unknown)}</span>
+            <span style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: 11 }}> {formatUsageCost(r.cost, unknown)}</span>
           </span>
         </div>
       ))}
@@ -204,9 +204,9 @@ function RowList({ rows, unknown, emptyLabel }: {
 function UsageBreakdownTile({ label, tokens, total }: { label: string; tokens: number; total: number }) {
   return (
     <div style={breakdownTileStyle}>
-      <div style={{ fontSize: 11, color: '#64748b' }}>{label}</div>
-      <div style={{ fontSize: 15, fontWeight: 700, color: '#e2e8f0' }}>{formatUsageNumber(tokens)}</div>
-      <div style={{ fontSize: 11, color: '#94a3b8' }}>{formatUsageSharePercent(tokens, total)}</div>
+      <div style={{ fontSize: 11, color: 'var(--light-text-muted, #64748b)' }}>{label}</div>
+      <div style={{ fontSize: 15, fontWeight: 700, color: 'var(--light-text, #e2e8f0)' }}>{formatUsageNumber(tokens)}</div>
+      <div style={{ fontSize: 11, color: 'var(--light-text-muted, #94a3b8)' }}>{formatUsageSharePercent(tokens, total)}</div>
     </div>
   );
 }
@@ -279,24 +279,24 @@ function shortName(sessionName: string): string {
   return m ? m[1] : sessionName;
 }
 
-const mutedStyle = { color: '#94a3b8', fontSize: 13, padding: 20, textAlign: 'center' } as const;
-const headlineStyle = { background: 'rgba(255, 255, 255, 0.045)', border: '1px solid rgba(255, 255, 255, 0.12)', borderRadius: 8, padding: 12 } as const;
-const sectionTitleStyle = { fontSize: 12, color: '#94a3b8', fontWeight: 600, margin: '14px 0 6px' } as const;
+const mutedStyle = { color: 'var(--light-text-muted, #94a3b8)', fontSize: 13, padding: 20, textAlign: 'center' } as const;
+const headlineStyle = { background: 'rgba(255, 255, 255, 0.045)', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))', borderRadius: 8, padding: 12 } as const;
+const sectionTitleStyle = { fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', fontWeight: 600, margin: '14px 0 6px' } as const;
 const rowStyle = {
   display: 'grid',
   gridTemplateColumns: 'minmax(0, 1fr) auto',
   gap: 10,
   alignItems: 'center',
-  border: '1px solid rgba(255, 255, 255, 0.10)',
+  border: '1px solid var(--light-border, rgba(255, 255, 255, 0.10))',
   borderRadius: 6,
   padding: '8px 10px',
-  background: 'rgba(255, 255, 255, 0.04)',
+  background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.04))',
 } as const;
 const breakdownGridStyle = { display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 6 } as const;
 const breakdownTileStyle = {
-  border: '1px solid rgba(255, 255, 255, 0.10)',
+  border: '1px solid var(--light-border, rgba(255, 255, 255, 0.10))',
   borderRadius: 6,
   padding: '6px 4px',
-  background: 'rgba(255, 255, 255, 0.04)',
+  background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.04))',
   textAlign: 'center',
 } as const;

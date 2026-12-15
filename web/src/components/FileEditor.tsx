@@ -7,7 +7,11 @@ import { useState, useCallback, useEffect, useRef } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import type { WsClient, ServerMessage } from '../ws-client.js';
 import { EditorView, basicSetup } from 'codemirror';
-import { EditorState } from '@codemirror/state';
+import { Compartment, EditorState } from '@codemirror/state';
+import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
+import { tags } from '@lezer/highlight';
+import { RESOLVED_APP_THEME, type ResolvedAppTheme } from '@shared/theme.js';
+import { useAppTheme } from '../theme.js';
 import { javascript } from '@codemirror/lang-javascript';
 import { python } from '@codemirror/lang-python';
 import { json } from '@codemirror/lang-json';
@@ -328,8 +332,69 @@ export function FileEditor({ ws, path, content, mtime, onClose, onSaved, onSaveA
 }
 
 /** Editor content area — CodeMirror editor + conflict dialog */
+const LIGHT_EDITOR_UI_THEME = EditorView.theme({
+  '&': {
+    backgroundColor: '#ffffff',
+    color: '#0f172a',
+  },
+  '.cm-content': {
+    caretColor: '#0284c7',
+  },
+  '.cm-cursor, .cm-dropCursor': {
+    borderLeftColor: '#0284c7',
+  },
+  '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection': {
+    backgroundColor: 'rgba(2, 132, 199, 0.2)',
+  },
+  '.cm-gutters': {
+    backgroundColor: '#f8fafc',
+    color: '#64748b',
+    borderRight: '1px solid rgba(15, 23, 42, 0.1)',
+  },
+  '.cm-activeLine': {
+    backgroundColor: 'rgba(15, 23, 42, 0.04)',
+  },
+  '.cm-activeLineGutter': {
+    backgroundColor: '#e2e8f0',
+    color: '#0f172a',
+  },
+}, { dark: false });
+
+const LIGHT_EDITOR_HIGHLIGHT_STYLE = HighlightStyle.define([
+  { tag: [tags.keyword, tags.operatorKeyword, tags.modifier], color: '#7c3aed', fontWeight: '600' },
+  { tag: [tags.name, tags.deleted, tags.character, tags.macroName], color: '#0f172a' },
+  { tag: [tags.propertyName, tags.attributeName], color: '#0369a1' },
+  { tag: [tags.function(tags.variableName), tags.labelName], color: '#1d4ed8' },
+  { tag: [tags.color, tags.constant(tags.name), tags.standard(tags.name)], color: '#b45309' },
+  { tag: [tags.definition(tags.name), tags.separator], color: '#0f172a' },
+  { tag: [tags.typeName, tags.className, tags.number, tags.changed, tags.annotation, tags.self, tags.namespace], color: '#b45309' },
+  { tag: [tags.operator, tags.url, tags.escape, tags.regexp, tags.link, tags.special(tags.string)], color: '#0e7490' },
+  { tag: [tags.meta, tags.comment], color: '#64748b', fontStyle: 'italic' },
+  { tag: tags.strong, fontWeight: 'bold' },
+  { tag: tags.emphasis, fontStyle: 'italic' },
+  { tag: tags.strikethrough, textDecoration: 'line-through' },
+  { tag: tags.link, color: '#0284c7', textDecoration: 'underline' },
+  { tag: tags.heading, fontWeight: 'bold', color: '#0f172a' },
+  { tag: [tags.atom, tags.bool, tags.special(tags.variableName)], color: '#be123c' },
+  { tag: [tags.processingInstruction, tags.string, tags.inserted], color: '#15803d' },
+  { tag: tags.invalid, color: '#b91c1c' },
+]);
+
+const LIGHT_EDITOR_THEME = [
+  LIGHT_EDITOR_UI_THEME,
+  syntaxHighlighting(LIGHT_EDITOR_HIGHLIGHT_STYLE),
+];
+
+function resolveEditorThemeExtension(resolved: ResolvedAppTheme) {
+  return resolved === RESOLVED_APP_THEME.LIGHT ? LIGHT_EDITOR_THEME : oneDark;
+}
+
 export function FileEditorContent({ ws, path, content, mtime: _mtime, onMessage, onDirtyChange, onContentChange, onSaved, onSaveAck, onMtimeUpdate, sessionName }: Omit<FileEditorProps, 'onClose'> & { onMtimeUpdate?: (mtime: number, diskContent?: string) => void }) {
   const { t } = useTranslation();
+  const { resolved: resolvedTheme } = useAppTheme();
+  const resolvedThemeRef = useRef(resolvedTheme);
+  resolvedThemeRef.current = resolvedTheme;
+  const themeCompartmentRef = useRef(new Compartment());
   const [isDirty, setIsDirty] = useState(false);
   const [conflictData, setConflictData] = useState<{ diskContent?: string; diskMtime: number } | null>(null);
   const pendingWriteRef = useRef(new Map<string, { path: string; content: string }>());
@@ -428,7 +493,7 @@ export function FileEditorContent({ ws, path, content, mtime: _mtime, onMessage,
     const langExt = getLanguageExtension(path);
     const extensions = [
       basicSetup,
-      oneDark,
+      themeCompartmentRef.current.of(resolveEditorThemeExtension(resolvedThemeRef.current)),
       EditorView.updateListener.of((update) => {
         if (update.docChanged) {
           const newContent = update.state.doc.toString();
@@ -473,6 +538,15 @@ export function FileEditorContent({ ws, path, content, mtime: _mtime, onMessage,
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [path]); // Re-create editor when path changes
+
+  // Switch CodeMirror dark/light theme reactively via Compartment without resetting content or dirty state.
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: themeCompartmentRef.current.reconfigure(resolveEditorThemeExtension(resolvedTheme)),
+    });
+  }, [resolvedTheme]);
 
   // When content prop changes externally (e.g. file reload), update editor if not dirty
   useEffect(() => {

@@ -100,14 +100,14 @@ export function ShareTargetModal({
           width: '100%',
           maxWidth: 460,
           maxHeight: 'calc(var(--imcodes-ui-vh, 100vh) * 0.85)',
-          background: '#14181f',
-          border: '1px solid rgba(255, 255, 255, 0.16)',
+          background: 'var(--light-bg-elevated, #14181f)',
+          border: '1px solid var(--light-border, rgba(255, 255, 255, 0.16))',
           borderRadius: 12,
           display: 'flex',
           flexDirection: 'column',
           overflow: 'hidden',
           boxShadow: '0 20px 50px rgba(0, 0, 0, 0.56)',
-          color: '#e2e8f0',
+          color: 'var(--light-text, #e2e8f0)',
         }}
       >
         {/* Header */}
@@ -117,7 +117,7 @@ export function ShareTargetModal({
             alignItems: 'center',
             justifyContent: 'space-between',
             padding: '14px 16px',
-            borderBottom: '1px solid rgba(255, 255, 255, 0.09)',
+            borderBottom: '1px solid var(--light-border, rgba(255, 255, 255, 0.09))',
           }}
         >
           <div style={{ fontWeight: 600, fontSize: 15 }}>
@@ -132,7 +132,7 @@ export function ShareTargetModal({
             style={{
               background: 'transparent',
               border: 'none',
-              color: '#94a3b8',
+              color: 'var(--light-text-muted, #94a3b8)',
               fontSize: 18,
               lineHeight: 1,
               padding: '4px 8px',
@@ -162,7 +162,7 @@ export function ShareTargetModal({
                 borderRadius: 8,
                 background: 'rgba(239, 68, 68, 0.14)',
                 border: '1px solid rgba(239, 68, 68, 0.4)',
-                color: '#fca5a5',
+                color: 'var(--light-danger, #fca5a5)',
                 fontSize: 13,
               }}
             >
@@ -175,8 +175,8 @@ export function ShareTargetModal({
             <div
               data-testid="share-target-files-section"
               style={{
-                background: 'rgba(255, 255, 255, 0.05)',
-                border: '1px solid rgba(255, 255, 255, 0.10)',
+                background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.05))',
+                border: '1px solid var(--light-border, rgba(255, 255, 255, 0.10))',
                 borderRadius: 8,
                 padding: '10px 12px',
                 display: 'flex',
@@ -184,7 +184,7 @@ export function ShareTargetModal({
                 gap: 6,
               }}
             >
-              <div style={{ fontSize: 12, fontWeight: 600, color: '#94a3b8' }}>
+              <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--light-text-muted, #94a3b8)' }}>
                 {t('shareTarget.files_summary', { count: payload.files.length })}
               </div>
               <div
@@ -219,7 +219,7 @@ export function ShareTargetModal({
                     >
                       📎 {file.name}
                     </span>
-                    <span style={{ fontSize: 11, color: '#94a3b8', flexShrink: 0 }}>
+                    <span style={{ fontSize: 11, color: 'var(--light-text-muted, #94a3b8)', flexShrink: 0 }}>
                       {formatTransferBytes(file.size)}
                     </span>
                   </div>
@@ -233,12 +233,12 @@ export function ShareTargetModal({
             <div
               data-testid="share-target-text-preview"
               style={{
-                background: 'rgba(255, 255, 255, 0.05)',
-                border: '1px solid rgba(255, 255, 255, 0.10)',
+                background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.05))',
+                border: '1px solid var(--light-border, rgba(255, 255, 255, 0.10))',
                 borderRadius: 8,
                 padding: '8px 12px',
                 fontSize: 12,
-                color: '#cbd5e1',
+                color: 'var(--light-text-secondary, #cbd5e1)',
                 maxHeight: 72,
                 overflowY: 'auto',
                 whiteSpace: 'pre-wrap',
@@ -253,7 +253,7 @@ export function ShareTargetModal({
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             <label
               for="share-target-server-select"
-              style={{ fontSize: 12, fontWeight: 600, color: '#94a3b8' }}
+              style={{ fontSize: 12, fontWeight: 600, color: 'var(--light-text-muted, #94a3b8)' }}
             >
               {t('shareTarget.server_label')}
             </label>
@@ -278,8 +278,8 @@ export function ShareTargetModal({
                 width: '100%',
                 padding: '8px 10px',
                 borderRadius: 8,
-                background: '#080b10',
-                border: '1px solid rgba(255, 255, 255, 0.14)',
+                background: 'var(--light-bg, #080b10)',
+                border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
                 color: '#f8fafc',
                 fontSize: 13,
               }}
@@ -298,7 +298,7 @@ export function ShareTargetModal({
 
           {/* Main sessions list */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            <div style={{ fontSize: 12, fontWeight: 600, color: '#94a3b8' }}>
+            <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--light-text-muted, #94a3b8)' }}>
               {t('shareTarget.main_sessions_label')}
             </div>
 
@@ -308,7 +308,7 @@ export function ShareTargetModal({
                 style={{
                   padding: '20px 12px',
                   textAlign: 'center',
-                  color: '#94a3b8',
+                  color: 'var(--light-text-muted, #94a3b8)',
                   fontSize: 13,
                 }}
               >
@@ -320,9 +320,9 @@ export function ShareTargetModal({
                 style={{
                   padding: '20px 12px',
                   textAlign: 'center',
-                  color: '#64748b',
+                  color: 'var(--light-text-muted, #64748b)',
                   fontSize: 13,
-                  background: 'rgba(255, 255, 255, 0.04)',
+                  background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.04))',
                   borderRadius: 8,
                 }}
               >
@@ -409,7 +409,7 @@ export function ShareTargetModal({
                         <div
                           style={{
                             fontSize: 11,
-                            color: '#94a3b8',
+                            color: 'var(--light-text-muted, #94a3b8)',
                             marginTop: 2,
                             overflow: 'hidden',
                             textOverflow: 'ellipsis',
@@ -419,7 +419,7 @@ export function ShareTargetModal({
                           {session.project ? `${session.project} · ` : ''}{session.agentType}
                         </div>
                       </div>
-                      <span style={{ fontSize: 12, color: '#60a5fa', flexShrink: 0 }}>
+                      <span style={{ fontSize: 12, color: 'var(--light-info, #60a5fa)', flexShrink: 0 }}>
                         →
                       </span>
                     </button>
@@ -429,7 +429,7 @@ export function ShareTargetModal({
             )}
           </div>
 
-          <div style={{ fontSize: 12, color: '#94a3b8' }}>
+          <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)' }}>
             {t('shareTarget.composer_hint')}
           </div>
         </div>
@@ -440,7 +440,7 @@ export function ShareTargetModal({
             display: 'flex',
             justifyContent: 'flex-end',
             padding: '10px 16px',
-            borderTop: '1px solid rgba(255, 255, 255, 0.09)',
+            borderTop: '1px solid var(--light-border, rgba(255, 255, 255, 0.09))',
           }}
         >
           <button

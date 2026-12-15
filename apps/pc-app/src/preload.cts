@@ -87,6 +87,10 @@ const SHORTCUTS_CHANNELS = {
   setRemoteDesktopCapture: 'imcodes:pc-shortcuts:set-remote-desktop-capture',
 } as const;
 
+const THEME_CHANNELS = {
+  syncTheme: 'imcodes:pc-theme:sync',
+} as const;
+
 const currentProtocol = (globalThis as { location?: { protocol?: string } }).location?.protocol ?? '';
 const isHttpContext = currentProtocol === 'https:' || currentProtocol === 'http:';
 
@@ -358,6 +362,11 @@ if (isHttpContext) {
       ipcRenderer.invoke(SHORTCUTS_CHANNELS.setRemoteDesktopCapture, Boolean(active)).catch(() => false),
   });
 
+  const themeBridge = Object.freeze({
+    syncTheme: (mode: 'dark' | 'light' | 'system', resolved: 'dark' | 'light') =>
+      ipcRenderer.invoke(THEME_CHANNELS.syncTheme, { mode, resolved }).catch(() => false),
+  });
+
   const rawAppVersion = typeof process !== 'undefined' && typeof process.env?.IMCODES_PC_APP_VERSION === 'string'
     ? process.env.IMCODES_PC_APP_VERSION.trim()
     : '';
@@ -378,5 +387,6 @@ if (isHttpContext) {
     webBundle: webBundleBridge,
     deepLink: deepLinkBridge,
     shortcuts: shortcutsBridge,
+    theme: themeBridge,
   }));
 }

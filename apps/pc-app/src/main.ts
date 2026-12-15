@@ -9,6 +9,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  nativeTheme,
   Notification,
   screen,
   shell,
@@ -208,6 +209,12 @@ export async function startPcApp(): Promise<void> {
         winStatusPill?.dispose();
       }
     },
+    onSyncTheme: (mode, resolved, win) => {
+      nativeTheme.themeSource = mode;
+      if (win && !win.isDestroyed()) {
+        win.setBackgroundColor?.(resolved === 'light' ? '#f8fafc' : '#0a0e1a');
+      }
+    },
     voiceDeps: {
       resourcesPath: process.resourcesPath,
       speechModelsDir: join(app.getPath('appData'), 'imcodes-pc-app', 'speech-models'),
@@ -225,6 +232,7 @@ export async function startPcApp(): Promise<void> {
     createMainWindow: (opts) =>
       new BrowserWindow({
         ...opts,
+        backgroundColor: nativeTheme.shouldUseDarkColors ? '#0a0e1a' : '#f8fafc',
         ...(runtimeIconPath ? { icon: runtimeIconPath } : {}),
       }),
     createPromptWindow: (opts) => {

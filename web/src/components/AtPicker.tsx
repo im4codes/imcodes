@@ -100,8 +100,8 @@ const containerStyle: Record<string, string | number> = {
   right: 0,
   maxHeight: 280,
   overflowY: 'auto',
-  background: '#14181f',
-  border: '1px solid rgba(255, 255, 255, 0.16)',
+  background: 'var(--light-bg-elevated, #14181f)',
+  border: '1px solid var(--light-border, rgba(255, 255, 255, 0.16))',
   borderRadius: 8,
   boxShadow: '0 -4px 16px rgba(0,0,0,0.48)',
   zIndex: 50,
@@ -115,7 +115,7 @@ const categoryStyle: Record<string, string | number> = {
   padding: '10px 14px',
   cursor: 'pointer',
   fontSize: 14,
-  color: '#e2e8f0',
+  color: 'var(--light-text, #e2e8f0)',
 };
 
 const categoryHighlightStyle: Record<string, string | number> = {
@@ -127,7 +127,7 @@ const groupLabelStyle: Record<string, string | number> = {
   padding: '4px 10px 2px',
   fontSize: 10,
   fontWeight: 600,
-  color: '#64748b',
+  color: 'var(--light-text-muted, #64748b)',
   textTransform: 'uppercase',
   letterSpacing: '0.05em',
 };
@@ -139,7 +139,7 @@ const itemStyle: Record<string, string | number> = {
   padding: '5px 10px',
   cursor: 'pointer',
   fontSize: 13,
-  color: '#e2e8f0',
+  color: 'var(--light-text, #e2e8f0)',
   whiteSpace: 'nowrap',
 };
 
@@ -149,7 +149,7 @@ const itemHighlightStyle: Record<string, string | number> = {
 };
 
 const dimStyle: Record<string, string | number> = {
-  color: '#64748b',
+  color: 'var(--light-text-muted, #64748b)',
   fontSize: 11,
   overflow: 'hidden',
   textOverflow: 'ellipsis',
@@ -167,7 +167,7 @@ const busyDotStyle: Record<string, string | number> = {
 const backBtnStyle: Record<string, string | number> = {
   padding: '4px 10px',
   fontSize: 11,
-  color: '#60a5fa',
+  color: 'var(--light-info, #60a5fa)',
   cursor: 'pointer',
   display: 'flex',
   alignItems: 'center',
@@ -622,7 +622,7 @@ export function AtPicker({
           {t('alias.category')} {query ? `— "${query}"` : ''}
         </div>
         {aliasResults.length === 0 && (
-          <div style={{ ...itemStyle, color: '#64748b', justifyContent: 'center' }}>
+          <div style={{ ...itemStyle, color: 'var(--light-text-muted, #64748b)', justifyContent: 'center' }}>
             {query ? t('alias.no_results') : t('alias.empty')}
           </div>
         )}
@@ -639,7 +639,7 @@ export function AtPicker({
                 onClick={() => onSelectAlias?.(a.name)}
                 onMouseEnter={() => setHighlightIdx(idx)}
               >
-                <span style={{ fontWeight: 500, color: '#e2e8f0' }}>{a.name}</span>
+                <span style={{ fontWeight: 500, color: 'var(--light-text, #e2e8f0)' }}>{a.name}</span>
                 {a.description ? <span style={dimStyle}>{a.description}</span> : null}
               </div>
             );
@@ -675,7 +675,7 @@ export function AtPicker({
           </div>
         )}
         {machineResults.length === 0 && (
-          <div style={{ ...itemStyle, color: '#64748b', justifyContent: 'center' }}>
+          <div style={{ ...itemStyle, color: 'var(--light-text-muted, #64748b)', justifyContent: 'center' }}>
             {query ? t('machine.no_results') : (machineAll.length > 0 ? t('controlled_nodes.team_machines_empty') : t('machine.empty'))}
           </div>
         )}
@@ -706,7 +706,7 @@ export function AtPicker({
                 />
                 <span style={{ display: 'flex', flexDirection: 'column', minWidth: 0, flex: '1 1 auto', overflow: 'hidden' }}>
                   <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                    <span style={{ fontWeight: 500, color: '#e2e8f0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.displayName}</span>
+                    <span style={{ fontWeight: 500, color: 'var(--light-text, #e2e8f0)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.displayName}</span>
                     <span style={dimStyle}>{m.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}</span>
                     {!m.online && <span style={dimStyle}>{t('machine.offline_hint')}</span>}
                     {otherGroupLabel && (
@@ -723,7 +723,7 @@ export function AtPicker({
                     <span
                       class="server-remark-subtitle"
                       title={m.remark}
-                      style={{ fontSize: 10.5, color: '#94a3b8', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }}
+                      style={{ fontSize: 10.5, color: 'var(--light-text-muted, #94a3b8)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }}
                     >
                       {m.remark}
                     </span>
@@ -751,7 +751,7 @@ export function AtPicker({
         />
         <div style={groupLabelStyle}>{t('skill.category')} {query ? `— "${query}"` : ''}</div>
         {filteredSkills.length === 0 && (
-          <div style={{ ...itemStyle, color: '#64748b', justifyContent: 'center' }}>
+          <div style={{ ...itemStyle, color: 'var(--light-text-muted, #64748b)', justifyContent: 'center' }}>
             {query ? t('skill.no_results') : t('skill.empty')}
           </div>
         )}
@@ -769,7 +769,7 @@ export function AtPicker({
                 onMouseEnter={() => setHighlightIdx(idx)}
                 title={skill.description || undefined}
               >
-                <span style={{ fontWeight: 500, color: '#e2e8f0' }}>{agentSkillDisplayTitle(skill)}</span>
+                <span style={{ fontWeight: 500, color: 'var(--light-text, #e2e8f0)' }}>{agentSkillDisplayTitle(skill)}</span>
                 <span style={dimStyle}>{agentSkillSourceLabel(skill)}</span>
                 {skill.description ? <span style={dimStyle}>{skill.description}</span> : null}
               </div>
@@ -828,7 +828,7 @@ export function AtPicker({
           {t('p2p.picker.files')} {query ? `— "${query}"` : `— ${t('p2p.picker.type_to_search')}`}
         </div>
         {fileResults.length === 0 && query && (
-          <div style={{ ...itemStyle, color: '#64748b', justifyContent: 'center' }}>
+          <div style={{ ...itemStyle, color: 'var(--light-text-muted, #64748b)', justifyContent: 'center' }}>
             {query.length < 2 ? t('p2p.picker.keep_typing') : t('p2p.picker.no_files_found')}
           </div>
         )}
@@ -845,7 +845,7 @@ export function AtPicker({
                 onClick={() => onSelectFile(f.path)}
                 onMouseEnter={() => setHighlightIdx(idx)}
               >
-                <span style={{ fontWeight: 500, color: '#e2e8f0' }}>{f.basename}</span>
+                <span style={{ fontWeight: 500, color: 'var(--light-text, #e2e8f0)' }}>{f.basename}</span>
                 <span style={dimStyle}>{f.dir}</span>
               </div>
             );
@@ -864,7 +864,7 @@ export function AtPicker({
       />
       <div style={groupLabelStyle}>{t('delegation.picker.agents')}</div>
       {delegateAgents.length === 0 && (
-        <div style={{ ...itemStyle, color: '#64748b', justifyContent: 'center' }}>{t('p2p.picker.no_agents_available')}</div>
+        <div style={{ ...itemStyle, color: 'var(--light-text-muted, #64748b)', justifyContent: 'center' }}>{t('p2p.picker.no_agents_available')}</div>
       )}
 
       <div role="listbox" aria-label={t('delegation.picker.agents')}>
@@ -881,7 +881,7 @@ export function AtPicker({
               aria-disabled={disabled ? 'true' : undefined}
               style={{
                 ...(hl ? itemHighlightStyle : itemStyle),
-                ...(disabled ? { color: '#64748b', cursor: 'not-allowed', opacity: 0.65 } : {}),
+                ...(disabled ? { color: 'var(--light-text-muted, #64748b)', cursor: 'not-allowed', opacity: 0.65 } : {}),
               }}
               onClick={() => {
                 if (!disabled) onSelectDelegateAgent(a.session);

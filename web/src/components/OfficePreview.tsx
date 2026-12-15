@@ -364,9 +364,9 @@ function PdfPreview({ data }: { data: ArrayBuffer }) {
   if (error) {
     return (
       <div style={{ padding: 24, textAlign: 'center' }}>
-        <div style={{ color: '#f87171', marginBottom: 12, fontSize: 13 }}>{error}</div>
+        <div style={{ color: 'var(--light-danger, #f87171)', marginBottom: 12, fontSize: 13 }}>{error}</div>
         <button onClick={() => { setError(null); setRetryKey((k) => k + 1); }}
-          style={{ padding: '6px 16px', background: 'rgba(255, 255, 255, 0.08)', color: '#e2e8f0', border: '1px solid rgba(255, 255, 255, 0.14)', borderRadius: 4, cursor: 'pointer', fontSize: 12 }}>
+          style={{ padding: '6px 16px', background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.08))', color: 'var(--light-text, #e2e8f0)', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))', borderRadius: 4, cursor: 'pointer', fontSize: 12 }}>
           Retry
         </button>
       </div>
@@ -458,8 +458,8 @@ function DocxPreview({ data }: { data: ArrayBuffer }) {
     return () => { cancelled = true; };
   }, [data]);
 
-  if (error) return <div style={{ color: '#f87171', padding: 12 }}>{error}</div>;
-  if (!srcDoc) return <div style={{ padding: 12, color: '#64748b' }}>Loading...</div>;
+  if (error) return <div style={{ color: 'var(--light-danger, #f87171)', padding: 12 }}>{error}</div>;
+  if (!srcDoc) return <div style={{ padding: 12, color: 'var(--light-text-muted, #64748b)' }}>Loading...</div>;
   return (
     <iframe
       data-testid="docx-preview-frame"
@@ -548,7 +548,7 @@ function XlsxPreview({ data }: { data: ArrayBuffer }) {
     return () => { cancelled = true; };
   }, [data]);
 
-  if (error) return <div style={{ color: '#f87171', padding: 12 }}>{error}</div>;
+  if (error) return <div style={{ color: 'var(--light-danger, #f87171)', padding: 12 }}>{error}</div>;
   if (isEmpty) {
     return (
       <div
@@ -556,7 +556,7 @@ function XlsxPreview({ data }: { data: ArrayBuffer }) {
         style={{
           padding: 24,
           textAlign: 'center',
-          color: '#64748b',
+          color: 'var(--light-text-muted, #64748b)',
           background: '#fff',
           borderRadius: 4,
           fontSize: 13,
@@ -566,7 +566,7 @@ function XlsxPreview({ data }: { data: ArrayBuffer }) {
       </div>
     );
   }
-  if (html === null) return <div style={{ padding: 12, color: '#64748b' }}>Loading...</div>;
+  if (html === null) return <div style={{ padding: 12, color: 'var(--light-text-muted, #64748b)' }}>Loading...</div>;
   return (
     <div
       style={{ overflow: 'auto', padding: '8px', background: '#fff', color: '#000', borderRadius: 4, fontSize: 12 }}
@@ -1809,7 +1809,7 @@ function OnlyOfficeEditorSlot({
 
   if (scriptError && isActive) {
     return (
-      <div style={{ padding: 16, textAlign: 'center', color: '#f87171', width: '100%', height: '100%' }} data-testid="onlyoffice-script-error">
+      <div style={{ padding: 16, textAlign: 'center', color: 'var(--light-danger, #f87171)', width: '100%', height: '100%' }} data-testid="onlyoffice-script-error">
         <div style={{ marginBottom: 8 }}>{t('office_preview.onlyoffice_load_failed', 'ONLYOFFICE failed to load')}: {scriptError}</div>
         <div style={{ display: 'flex', justifyContent: 'center', gap: 8 }}>
           {onFallbackLocal && (
@@ -1817,7 +1817,7 @@ function OnlyOfficeEditorSlot({
               type="button"
               data-testid="onlyoffice-error-fallback-btn"
               onClick={onFallbackLocal}
-              style={{ padding: '6px 14px', background: 'rgba(255, 255, 255, 0.08)', color: '#e2e8f0', border: '1px solid rgba(255, 255, 255, 0.14)', borderRadius: 4, cursor: 'pointer', fontSize: 12 }}
+              style={{ padding: '6px 14px', background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.08))', color: 'var(--light-text, #e2e8f0)', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))', borderRadius: 4, cursor: 'pointer', fontSize: 12 }}
             >
               {t('office_preview.switch_local_preview', 'Use Local Preview')}
             </button>
@@ -1829,7 +1829,7 @@ function OnlyOfficeEditorSlot({
               setScriptError(null);
               setRetryCount((c) => c + 1);
             }}
-            style={{ padding: '6px 14px', background: '#334155', color: '#e2e8f0', border: '1px solid #475569', borderRadius: 4, cursor: 'pointer', fontSize: 12 }}
+            style={{ padding: '6px 14px', background: '#334155', color: 'var(--light-text, #e2e8f0)', border: '1px solid #475569', borderRadius: 4, cursor: 'pointer', fontSize: 12 }}
           >
             {t('common.retry', 'Retry')}
           </button>
@@ -2060,7 +2060,7 @@ function OnlyOfficeEmbeddedEditor({
         position: isFullscreen ? 'fixed' : 'relative',
         inset: isFullscreen ? 0 : undefined,
         zIndex: isFullscreen ? 9999 : undefined,
-        background: '#080b10',
+        background: 'var(--light-bg, #080b10)',
       }}
     >
       {showToolbar && (
@@ -2073,10 +2073,10 @@ function OnlyOfficeEmbeddedEditor({
           justifyContent: 'space-between',
           gap: 8,
           padding: '6px 12px',
-          background: '#14181f',
-          borderBottom: '1px solid rgba(255, 255, 255, 0.09)',
+          background: 'var(--light-bg-elevated, #14181f)',
+          borderBottom: '1px solid var(--light-border, rgba(255, 255, 255, 0.09))',
           fontSize: 12,
-          color: '#e2e8f0',
+          color: 'var(--light-text, #e2e8f0)',
           flexWrap: 'wrap',
           flexShrink: 0,
         }}
@@ -2174,7 +2174,7 @@ function OnlyOfficeEmbeddedEditor({
               style={{
                 padding: '3px 10px',
                 background: '#334155',
-                color: '#e2e8f0',
+                color: 'var(--light-text, #e2e8f0)',
                 border: 'none',
                 borderRadius: 4,
                 cursor: 'pointer',
@@ -2195,7 +2195,7 @@ function OnlyOfficeEmbeddedEditor({
               style={{
                 padding: '3px 10px',
                 background: '#334155',
-                color: '#e2e8f0',
+                color: 'var(--light-text, #e2e8f0)',
                 textDecoration: 'none',
                 borderRadius: 4,
                 fontSize: 11,
@@ -2216,8 +2216,8 @@ function OnlyOfficeEmbeddedEditor({
               style={{
                 padding: '3px 10px',
                 background: 'transparent',
-                color: '#94a3b8',
-                border: '1px solid #334155',
+                color: 'var(--light-text-muted, #94a3b8)',
+                border: '1px solid var(--light-border, #334155)',
                 borderRadius: 4,
                 cursor: 'pointer',
                 fontSize: 11,
@@ -2237,7 +2237,7 @@ function OnlyOfficeEmbeddedEditor({
             style={{
               padding: '3px 10px',
               background: '#334155',
-              color: '#e2e8f0',
+              color: 'var(--light-text, #e2e8f0)',
               border: 'none',
               borderRadius: 4,
               cursor: 'pointer',
@@ -2306,9 +2306,9 @@ function OnlyOfficeEmbeddedEditor({
                 style={{
                   padding: '3px 8px',
                   borderRadius: 4,
-                  border: '1px solid rgba(255, 255, 255, 0.16)',
-                  background: 'rgba(255, 255, 255, 0.08)',
-                  color: '#e2e8f0',
+                  border: '1px solid var(--light-border, rgba(255, 255, 255, 0.16))',
+                  background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.08))',
+                  color: 'var(--light-text, #e2e8f0)',
                   cursor: 'pointer',
                   fontSize: 11,
                 }}
@@ -3344,7 +3344,7 @@ function OfficePreviewDocument({
   }
 
   if (ooState.loading || reloadingCollabora) {
-    return <div style={{ color: '#64748b', padding: 12 }}>…</div>;
+    return <div style={{ color: 'var(--light-text-muted, #64748b)', padding: 12 }}>…</div>;
   }
 
   const fileName = path.split('/').pop() || 'document';
@@ -3462,9 +3462,9 @@ function OfficePreviewDocument({
       }}
       style={{
         padding: '4px 10px',
-        background: 'rgba(255, 255, 255, 0.08)',
-        color: '#e2e8f0',
-        border: '1px solid rgba(255, 255, 255, 0.14)',
+        background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.08))',
+        color: 'var(--light-text, #e2e8f0)',
+        border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
         borderRadius: 4,
         cursor: 'pointer',
         fontSize: 11,
@@ -3478,7 +3478,7 @@ function OfficePreviewDocument({
   if (!canLocalPreview) {
     const allowDl = ooState.config ? ooState.config.allowDownload : true;
     return (
-      <div style={{ color: '#cbd5e1', padding: 16, textAlign: 'center' }} data-testid="office-preview-unsupported-local">
+      <div style={{ color: 'var(--light-text-secondary, #cbd5e1)', padding: 16, textAlign: 'center' }} data-testid="office-preview-unsupported-local">
         <div style={{ marginBottom: 10 }}>
           {t('office_preview.unsupported_local_format', 'Local preview is not available for this format')}: {fileName}
         </div>
@@ -3538,7 +3538,7 @@ function OfficePreviewDocument({
       </div>
     );
   }
-  if (!data) return <div style={{ color: '#64748b', padding: 12 }}>…</div>;
+  if (!data) return <div style={{ color: 'var(--light-text-muted, #64748b)', padding: 12 }}>…</div>;
 
   const lowerPath = path.toLowerCase();
   let renderedPreview;
@@ -3568,8 +3568,8 @@ function OfficePreviewDocument({
         style={{
           overflow: 'auto',
           padding: 12,
-          background: '#080b10',
-          color: '#e2e8f0',
+          background: 'var(--light-bg, #080b10)',
+          color: 'var(--light-text, #e2e8f0)',
           borderRadius: 4,
           fontSize: 12,
           whiteSpace: 'pre-wrap',
@@ -3580,7 +3580,7 @@ function OfficePreviewDocument({
       </pre>
     );
   } else {
-    renderedPreview = <div style={{ color: '#64748b', padding: 12 }}>Unsupported format: {path.split('/').pop()}</div>;
+    renderedPreview = <div style={{ color: 'var(--light-text-muted, #64748b)', padding: 12 }}>Unsupported format: {path.split('/').pop()}</div>;
   }
 
   return (
@@ -3595,10 +3595,10 @@ function OfficePreviewDocument({
             justifyContent: 'space-between',
             gap: 8,
             padding: '6px 12px',
-            background: '#14181f',
-            borderBottom: '1px solid rgba(255, 255, 255, 0.09)',
+            background: 'var(--light-bg-elevated, #14181f)',
+            borderBottom: '1px solid var(--light-border, rgba(255, 255, 255, 0.09))',
             fontSize: 12,
-            color: '#cbd5e1',
+            color: 'var(--light-text-secondary, #cbd5e1)',
           }}
         >
           <span className="office-preview-fallback-text">

@@ -19,30 +19,30 @@ const shellStyle = {
   minHeight: 0,
   gap: CD_IS_MOBILE ? 10 : 14,
   padding: CD_IS_MOBILE ? 8 : 12,
-  color: '#e2e8f0',
+  color: 'var(--light-text, #e2e8f0)',
   overflowY: 'auto',
   overflowX: 'hidden',
   WebkitOverflowScrolling: 'touch',
-  background: '#080b10',
+  background: 'var(--light-bg, #080b10)',
   fontSize: CD_IS_MOBILE ? 12 : 13,
 } as const;
 
 const sectionStyle = {
-  border: '1px solid rgba(255,255,255,0.12)',
+  border: '1px solid var(--light-border, rgba(255,255,255,0.12))',
   borderRadius: CD_IS_MOBILE ? 10 : 16,
   padding: CD_IS_MOBILE ? 10 : 14,
   display: 'flex',
   flexDirection: 'column',
   gap: 10,
-  background: 'linear-gradient(180deg, rgba(20,24,31,0.94) 0%, rgba(12,15,20,0.96) 100%)',
+  background: 'var(--light-bg-elevated, linear-gradient(180deg, rgba(20,24,31,0.94) 0%, rgba(12,15,20,0.96) 100%))',
   boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.05)',
 } as const;
 
 const heroStyle = {
   ...sectionStyle,
   gap: 14,
-  background: 'linear-gradient(145deg, rgba(26,30,37,0.98) 0%, rgba(14,17,22,0.98) 100%)',
-  border: '1px solid rgba(255,255,255,0.16)',
+  background: 'var(--light-bg-elevated, linear-gradient(145deg, rgba(26,30,37,0.98) 0%, rgba(14,17,22,0.98) 100%))',
+  border: '1px solid var(--light-border, rgba(255,255,255,0.16))',
 } as const;
 
 const rowStyle = {
@@ -55,9 +55,9 @@ const rowStyle = {
 const inputStyle = {
   flex: CD_IS_MOBILE ? '1 1 100%' : '1 1 180px',
   minWidth: 0,
-  background: '#080b10',
-  color: '#e2e8f0',
-  border: '1px solid rgba(255,255,255,0.14)',
+  background: 'var(--light-input-bg, #080b10)',
+  color: 'var(--light-text, #e2e8f0)',
+  border: '1px solid var(--light-border, rgba(255,255,255,0.14))',
   borderRadius: 8,
   padding: CD_IS_MOBILE ? '10px 12px' : '8px 10px',
   fontSize: CD_IS_MOBILE ? 14 : 13,
@@ -76,7 +76,7 @@ const buttonStyle = {
 } as const;
 
 const helperTextStyle = {
-  color: '#94a3b8',
+  color: 'var(--light-text-muted, #94a3b8)',
   fontSize: 13,
   lineHeight: 1.5,
 } as const;
@@ -90,8 +90,8 @@ const statGridStyle = {
 const statCardStyle = {
   borderRadius: 12,
   padding: '12px 14px',
-  border: '1px solid rgba(255,255,255,0.12)',
-  background: 'rgba(255,255,255,0.045)',
+  border: '1px solid var(--light-border, rgba(255,255,255,0.12))',
+  background: 'var(--light-bg-subtle, rgba(255,255,255,0.045))',
   display: 'flex',
   flexDirection: 'column',
   gap: 4,
@@ -112,8 +112,8 @@ const resourceListStyle = {
 const resourceCardStyle = {
   borderRadius: 12,
   padding: '12px 14px',
-  border: '1px solid rgba(255,255,255,0.12)',
-  background: 'rgba(255,255,255,0.045)',
+  border: '1px solid var(--light-border, rgba(255,255,255,0.12))',
+  background: 'var(--light-bg-subtle, rgba(255,255,255,0.045))',
   display: 'flex',
   flexDirection: 'column',
   gap: 8,

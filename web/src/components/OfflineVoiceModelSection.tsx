@@ -197,27 +197,27 @@ export function OfflineVoiceModelSection() {
         )}
       </div>
 
-      <div style={{ color: '#94a3b8', fontSize: '12px', lineHeight: 1.5, marginBottom: 12 }}>
+      <div style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: '12px', lineHeight: 1.5, marginBottom: 12 }}>
         {t('settings.offline_voice_model_desc', { sizeMb })}
       </div>
 
       {showAppUpdateRequired ? (
         <div
           data-testid="settings-offline-voice-update-required"
-          style={{ fontSize: '12px', color: '#94a3b8' }}
+          style={{ fontSize: '12px', color: 'var(--light-text-muted, #94a3b8)' }}
         >
           {t('settings.offline_voice_model_app_update_required')}
         </div>
       ) : !supported ? (
         <div
           data-testid="settings-offline-voice-unsupported"
-          style={{ fontSize: '12px', color: '#94a3b8' }}
+          style={{ fontSize: '12px', color: 'var(--light-text-muted, #94a3b8)' }}
         >
           {t('settings.offline_voice_model_unsupported')}
         </div>
       ) : lifecycle === 'downloading' ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12px', color: '#cbd5e1', gap: 8 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12px', color: 'var(--light-text-secondary, #cbd5e1)', gap: 8 }}>
             <span data-testid="settings-offline-voice-progress-text">
               {t('settings.offline_voice_model_downloading', {
                 percent: pct,
@@ -225,7 +225,7 @@ export function OfflineVoiceModelSection() {
                 totalMb: sizeMb,
               })}
             </span>
-            <span style={{ fontSize: '11px', color: '#94a3b8' }}>
+            <span style={{ fontSize: '11px', color: 'var(--light-text-muted, #94a3b8)' }}>
               {status?.allowCellular
                 ? t('settings.offline_voice_model_via_cellular')
                 : t('settings.offline_voice_model_via_wifi')}
@@ -268,7 +268,7 @@ export function OfflineVoiceModelSection() {
         </div>
       ) : lifecycle === 'ready' ? (
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-          <div style={{ fontSize: '12px', color: '#cbd5e1' }}>
+          <div style={{ fontSize: '12px', color: 'var(--light-text-secondary, #cbd5e1)' }}>
             {t('settings.offline_voice_model_installed_note', { sizeMb })}
           </div>
           {!status?.bundled && (
@@ -276,7 +276,7 @@ export function OfflineVoiceModelSection() {
               type="button"
               class="settings-btn-secondary"
               data-testid="settings-offline-voice-delete"
-              style={{ padding: '6px 12px', fontSize: '12px', color: '#fca5a5', borderColor: 'rgba(248, 113, 113, 0.35)' }}
+              style={{ padding: '6px 12px', fontSize: '12px', color: 'var(--light-danger, #fca5a5)', borderColor: 'rgba(248, 113, 113, 0.35)' }}
               disabled={busy}
               onClick={() => void handleDelete()}
             >
@@ -294,7 +294,7 @@ export function OfflineVoiceModelSection() {
                 borderRadius: 8,
                 background: 'rgba(239, 68, 68, 0.12)',
                 border: '1px solid rgba(239, 68, 68, 0.32)',
-                color: '#fca5a5',
+                color: 'var(--light-danger, #fca5a5)',
                 fontSize: '12px',
               }}
             >
@@ -343,7 +343,7 @@ export function OfflineVoiceModelSection() {
             </div>
           ) : (
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-              <span style={{ fontSize: '12px', color: '#94a3b8' }}>
+              <span style={{ fontSize: '12px', color: 'var(--light-text-muted, #94a3b8)' }}>
                 {t('settings.offline_voice_model_wifi_only_note')}
               </span>
               <button

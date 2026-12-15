@@ -115,7 +115,7 @@ export function AccountSwitcher({
             background: 'none',
             border: 'none',
             padding: 0,
-            color: '#e2e8f0',
+            color: 'var(--light-text, #e2e8f0)',
             cursor: isCurrent ? 'default' : (busy ? 'wait' : 'pointer'),
             textAlign: 'left',
           }}
@@ -143,7 +143,7 @@ export function AccountSwitcher({
               {label}
             </span>
             {(secondary || account.enterprise?.enterpriseName) && (
-              <span style={{ fontSize: 10, color: '#94a3b8', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              <span style={{ fontSize: 10, color: 'var(--light-text-muted, #94a3b8)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 {secondary ?? ''}
                 {secondary && account.enterprise?.enterpriseName ? ' · ' : ''}
                 {account.enterprise?.enterpriseName ?? ''}
@@ -151,9 +151,9 @@ export function AccountSwitcher({
             )}
           </span>
           {isSwitchingThis ? (
-            <span style={{ fontSize: 10, color: '#60a5fa', flexShrink: 0 }}>{t('common.loading')}</span>
+            <span style={{ fontSize: 10, color: 'var(--light-info, #60a5fa)', flexShrink: 0 }}>{t('common.loading')}</span>
           ) : isCurrent ? (
-            <span style={{ fontSize: 10, color: '#4ade80', fontWeight: 600, flexShrink: 0 }}>
+            <span style={{ fontSize: 10, color: 'var(--light-success, #4ade80)', fontWeight: 600, flexShrink: 0 }}>
               {t('account.active_badge')}
             </span>
           ) : null}
@@ -175,7 +175,7 @@ export function AccountSwitcher({
             background: 'none',
             border: '1px solid transparent',
             borderRadius: 4,
-            color: '#94a3b8',
+            color: 'var(--light-text-muted, #94a3b8)',
             cursor: busy ? 'wait' : 'pointer',
             fontSize: 11,
             padding: '2px 6px',
@@ -190,19 +190,19 @@ export function AccountSwitcher({
 
   const body = (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 11, color: '#94a3b8' }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 11, color: 'var(--light-text-muted, #94a3b8)' }}>
         <span>{t('account.accounts_title')}</span>
         <span>{accounts.length}/{maxAccounts}</span>
       </div>
 
       {error && (
-        <div role="alert" style={{ fontSize: 11, color: '#f87171', padding: '4px 6px', borderRadius: 4, background: 'rgba(248, 113, 113, 0.12)' }}>
+        <div role="alert" style={{ fontSize: 11, color: 'var(--light-danger, #f87171)', padding: '4px 6px', borderRadius: 4, background: 'rgba(248, 113, 113, 0.12)' }}>
           {error}
         </div>
       )}
 
       {accounts.length === 0 ? (
-        <div style={{ fontSize: 11, color: '#64748b', padding: '4px 0' }}>
+        <div style={{ fontSize: 11, color: 'var(--light-text-muted, #64748b)', padding: '4px 0' }}>
           {t('account.no_saved_accounts')}
         </div>
       ) : (
@@ -251,7 +251,7 @@ export function AccountSwitcher({
               if (compact) setOpen(false);
               void onSignOutAll();
             }}
-            style={{ fontSize: 11, padding: '5px 8px', color: '#fca5a5' }}
+            style={{ fontSize: 11, padding: '5px 8px', color: 'var(--light-danger, #fca5a5)' }}
           >
             {t('account.sign_out_all')}
           </button>

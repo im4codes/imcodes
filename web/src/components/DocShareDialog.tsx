@@ -308,10 +308,10 @@ export function DocShareDialog({
           width: '100%',
           maxWidth: 680,
           maxHeight: 'calc(var(--imcodes-ui-vh, 100vh) * 0.88)',
-          background: '#14181f',
-          border: '1px solid rgba(255, 255, 255, 0.16)',
+          background: 'var(--light-bg-elevated, #14181f)',
+          border: '1px solid var(--light-border, rgba(255, 255, 255, 0.16))',
           borderRadius: 10,
-          color: '#e2e8f0',
+          color: 'var(--light-text, #e2e8f0)',
           display: 'flex',
           flexDirection: 'column',
           overflow: 'hidden',
@@ -325,8 +325,8 @@ export function DocShareDialog({
             alignItems: 'center',
             justifyContent: 'space-between',
             padding: '14px 18px',
-            borderBottom: '1px solid rgba(255, 255, 255, 0.09)',
-            background: 'rgba(255, 255, 255, 0.04)',
+            borderBottom: '1px solid var(--light-border, rgba(255, 255, 255, 0.09))',
+            background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.04))',
           }}
         >
           <div>
@@ -335,7 +335,7 @@ export function DocShareDialog({
                 ? t('doc_share.dialog_title_folder')
                 : t('doc_share.dialog_title_file')}
             </div>
-            <div style={{ fontSize: 12, color: '#94a3b8', marginTop: 2, wordBreak: 'break-all' }}>
+            <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', marginTop: 2, wordBreak: 'break-all' }}>
               {targetPath}
             </div>
           </div>
@@ -345,7 +345,7 @@ export function DocShareDialog({
             style={{
               background: 'transparent',
               border: 'none',
-              color: '#94a3b8',
+              color: 'var(--light-text-muted, #94a3b8)',
               fontSize: 18,
               cursor: 'pointer',
               padding: '4px 8px',
@@ -359,7 +359,7 @@ export function DocShareDialog({
         <div
           style={{
             display: 'flex',
-            borderBottom: '1px solid rgba(255, 255, 255, 0.09)',
+            borderBottom: '1px solid var(--light-border, rgba(255, 255, 255, 0.09))',
             background: 'rgba(255, 255, 255, 0.025)',
             padding: '0 12px',
           }}
@@ -426,7 +426,7 @@ export function DocShareDialog({
                 background: 'rgba(239, 68, 68, 0.15)',
                 border: '1px solid #ef4444',
                 borderRadius: 6,
-                color: '#fca5a5',
+                color: 'var(--light-danger, #fca5a5)',
                 marginBottom: 12,
                 fontSize: 12,
               }}
@@ -441,9 +441,9 @@ export function DocShareDialog({
               <div
                 style={{
                   padding: 12,
-                  background: 'rgba(255, 255, 255, 0.04)',
+                  background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.04))',
                   borderRadius: 8,
-                  border: '1px solid rgba(255, 255, 255, 0.12)',
+                  border: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))',
                   display: 'flex',
                   flexDirection: 'column',
                   gap: 10,
@@ -454,7 +454,7 @@ export function DocShareDialog({
                     <div style={{ fontWeight: 600 }}>
                       {t('doc_share.group_share_title')}
                     </div>
-                    <div style={{ fontSize: 12, color: '#94a3b8', marginTop: 2, lineHeight: 1.5 }}>
+                    <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', marginTop: 2, lineHeight: 1.5 }}>
                       {t('doc_share.group_share_desc')}
                     </div>
                   </div>
@@ -469,7 +469,7 @@ export function DocShareDialog({
                       style={{
                         padding: '5px 10px',
                         background: '#334155',
-                        color: '#e2e8f0',
+                        color: 'var(--light-text, #e2e8f0)',
                         border: '1px solid #475569',
                         borderRadius: 4,
                         cursor: 'pointer',
@@ -484,7 +484,7 @@ export function DocShareDialog({
 
                 {/* Bound group badges */}
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 12 }}>
-                  <span style={{ color: '#94a3b8' }}>{t('doc_share.bound_groups_label')}</span>
+                  <span style={{ color: 'var(--light-text-muted, #94a3b8)' }}>{t('doc_share.bound_groups_label')}</span>
                   {boundGroups.length > 0 ? (
                     boundGroups.map((g) => (
                       <span
@@ -504,7 +504,7 @@ export function DocShareDialog({
                       </span>
                     ))
                   ) : (
-                    <span data-testid="doc-share-no-bound-groups" style={{ color: '#cbd5e1', fontSize: 12 }}>
+                    <span data-testid="doc-share-no-bound-groups" style={{ color: 'var(--light-text-secondary, #cbd5e1)', fontSize: 12 }}>
                       {t('doc_share.no_bound_groups_hint')}
                     </span>
                   )}
@@ -515,10 +515,10 @@ export function DocShareDialog({
                     data-testid="doc-share-no-groups-empty"
                     style={{
                       padding: '8px 10px',
-                      background: '#080b10',
+                      background: 'var(--light-bg, #080b10)',
                       borderRadius: 6,
                       border: '1px dashed rgba(255, 255, 255, 0.18)',
-                      color: '#94a3b8',
+                      color: 'var(--light-text-muted, #94a3b8)',
                       fontSize: 12,
                     }}
                   >
@@ -539,9 +539,9 @@ export function DocShareDialog({
                           flex: 1,
                           minWidth: 180,
                           padding: '6px 8px',
-                          background: '#080b10',
-                          color: '#e2e8f0',
-                          border: '1px solid rgba(255, 255, 255, 0.14)',
+                          background: 'var(--light-bg, #080b10)',
+                          color: 'var(--light-text, #e2e8f0)',
+                          border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
                           borderRadius: 4,
                           fontSize: 12,
                         }}
@@ -560,9 +560,9 @@ export function DocShareDialog({
                         onChange={(e) => setTeamRole((e.target as HTMLSelectElement).value as DocShareRole)}
                         style={{
                           padding: '6px 8px',
-                          background: '#080b10',
-                          color: '#e2e8f0',
-                          border: '1px solid rgba(255, 255, 255, 0.14)',
+                          background: 'var(--light-bg, #080b10)',
+                          color: 'var(--light-text, #e2e8f0)',
+                          border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
                           borderRadius: 4,
                           fontSize: 12,
                         }}
@@ -605,12 +605,12 @@ export function DocShareDialog({
                 )}
 
                 {/* Active group & legacy wildcard rules */}
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, borderTop: '1px solid #334155', paddingTop: 8 }}>
-                  <div style={{ fontSize: 12, fontWeight: 600, color: '#94a3b8' }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, borderTop: '1px solid var(--light-border, #334155)', paddingTop: 8 }}>
+                  <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--light-text-muted, #94a3b8)' }}>
                     {t('doc_share.active_group_shares_title')} ({teamGroupShares.length})
                   </div>
                   {teamGroupShares.length === 0 ? (
-                    <div style={{ color: '#64748b', fontSize: 12 }}>
+                    <div style={{ color: 'var(--light-text-muted, #64748b)', fontSize: 12 }}>
                       {t('doc_share.no_group_shares_yet')}
                     </div>
                   ) : (
@@ -630,14 +630,14 @@ export function DocShareDialog({
                             alignItems: 'center',
                             justifyContent: 'space-between',
                             padding: '8px 10px',
-                            background: 'rgba(255, 255, 255, 0.04)',
+                            background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.04))',
                             borderRadius: 6,
-                            border: '1px solid rgba(255, 255, 255, 0.10)',
+                            border: '1px solid var(--light-border, rgba(255, 255, 255, 0.10))',
                             gap: 8,
                             flexWrap: 'wrap',
                           }}
                         >
-                          <span style={{ fontWeight: 600, color: '#e2e8f0' }}>
+                          <span style={{ fontWeight: 600, color: 'var(--light-text, #e2e8f0)' }}>
                             {displayGroupLabel}
                           </span>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -650,9 +650,9 @@ export function DocShareDialog({
                               }
                               style={{
                                 padding: '4px 8px',
-                                background: '#080b10',
-                                color: '#e2e8f0',
-                                border: '1px solid rgba(255, 255, 255, 0.14)',
+                                background: 'var(--light-bg, #080b10)',
+                                color: 'var(--light-text, #e2e8f0)',
+                                border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
                                 borderRadius: 4,
                                 fontSize: 12,
                               }}
@@ -704,9 +704,9 @@ export function DocShareDialog({
                   alignItems: 'center',
                   flexWrap: 'wrap',
                   padding: 12,
-                  background: 'rgba(255, 255, 255, 0.04)',
+                  background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.04))',
                   borderRadius: 8,
-                  border: '1px solid rgba(255, 255, 255, 0.12)',
+                  border: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))',
                 }}
               >
                 <input
@@ -719,9 +719,9 @@ export function DocShareDialog({
                     flex: 1,
                     minWidth: 160,
                     padding: '6px 10px',
-                    background: '#080b10',
-                    color: '#e2e8f0',
-                    border: '1px solid rgba(255, 255, 255, 0.14)',
+                    background: 'var(--light-bg, #080b10)',
+                    color: 'var(--light-text, #e2e8f0)',
+                    border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
                     borderRadius: 4,
                     fontSize: 12,
                   }}
@@ -731,9 +731,9 @@ export function DocShareDialog({
                   onChange={(e) => setInternalRole((e.target as HTMLSelectElement).value as DocShareRole)}
                   style={{
                     padding: '6px 8px',
-                    background: '#080b10',
-                    color: '#e2e8f0',
-                    border: '1px solid rgba(255, 255, 255, 0.14)',
+                    background: 'var(--light-bg, #080b10)',
+                    color: 'var(--light-text, #e2e8f0)',
+                    border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
                     borderRadius: 4,
                     fontSize: 12,
                   }}
@@ -768,13 +768,13 @@ export function DocShareDialog({
 
               {/* Existing Internal Member Grants */}
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <div style={{ fontSize: 12, fontWeight: 600, color: '#94a3b8' }}>
+                <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--light-text-muted, #94a3b8)' }}>
                   {t('doc_share.active_internal_list')} ({internalUserShares.length})
                 </div>
                 {loading ? (
-                  <div style={{ color: '#64748b', fontSize: 12 }}>…</div>
+                  <div style={{ color: 'var(--light-text-muted, #64748b)', fontSize: 12 }}>…</div>
                 ) : internalUserShares.length === 0 ? (
-                  <div style={{ color: '#64748b', fontSize: 12 }}>
+                  <div style={{ color: 'var(--light-text-muted, #64748b)', fontSize: 12 }}>
                     {t('doc_share.no_internal_shares')}
                   </div>
                 ) : (
@@ -788,7 +788,7 @@ export function DocShareDialog({
                         padding: '8px 12px',
                         background: 'rgba(255, 255, 255, 0.045)',
                         borderRadius: 6,
-                        border: '1px solid rgba(255, 255, 255, 0.12)',
+                        border: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))',
                         gap: 8,
                         flexWrap: 'wrap',
                       }}
@@ -808,9 +808,9 @@ export function DocShareDialog({
                           }
                           style={{
                             padding: '4px 8px',
-                            background: '#080b10',
-                            color: '#e2e8f0',
-                            border: '1px solid rgba(255, 255, 255, 0.14)',
+                            background: 'var(--light-bg, #080b10)',
+                            color: 'var(--light-text, #e2e8f0)',
+                            border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
                             borderRadius: 4,
                             fontSize: 12,
                           }}
@@ -862,9 +862,9 @@ export function DocShareDialog({
                   flexDirection: 'column',
                   gap: 10,
                   padding: 14,
-                  background: 'rgba(255, 255, 255, 0.04)',
+                  background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.04))',
                   borderRadius: 8,
-                  border: '1px solid rgba(255, 255, 255, 0.12)',
+                  border: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))',
                 }}
               >
                 <div style={{ fontWeight: 600 }}>
@@ -881,9 +881,9 @@ export function DocShareDialog({
                       flex: 1,
                       minWidth: 200,
                       padding: '6px 10px',
-                      background: '#080b10',
-                      color: '#e2e8f0',
-                      border: '1px solid rgba(255, 255, 255, 0.14)',
+                      background: 'var(--light-bg, #080b10)',
+                      color: 'var(--light-text, #e2e8f0)',
+                      border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
                       borderRadius: 4,
                       fontSize: 12,
                     }}
@@ -896,9 +896,9 @@ export function DocShareDialog({
                     }
                     style={{
                       padding: '6px 8px',
-                      background: '#080b10',
-                      color: '#e2e8f0',
-                      border: '1px solid rgba(255, 255, 255, 0.14)',
+                      background: 'var(--light-bg, #080b10)',
+                      color: 'var(--light-text, #e2e8f0)',
+                      border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
                       borderRadius: 4,
                       fontSize: 12,
                     }}
@@ -922,9 +922,9 @@ export function DocShareDialog({
                     style={{
                       width: 170,
                       padding: '6px 10px',
-                      background: '#080b10',
-                      color: '#e2e8f0',
-                      border: '1px solid rgba(255, 255, 255, 0.14)',
+                      background: 'var(--light-bg, #080b10)',
+                      color: 'var(--light-text, #e2e8f0)',
+                      border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
                       borderRadius: 4,
                       fontSize: 12,
                     }}
@@ -934,9 +934,9 @@ export function DocShareDialog({
                     onChange={(e) => setExternalRole((e.target as HTMLSelectElement).value as DocShareRole)}
                     style={{
                       padding: '6px 8px',
-                      background: '#080b10',
-                      color: '#e2e8f0',
-                      border: '1px solid rgba(255, 255, 255, 0.14)',
+                      background: 'var(--light-bg, #080b10)',
+                      color: 'var(--light-text, #e2e8f0)',
+                      border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
                       borderRadius: 4,
                       fontSize: 12,
                     }}
@@ -1006,7 +1006,7 @@ export function DocShareDialog({
                     </div>
                     <div
                       data-testid="doc-share-generated-url"
-                      style={{ fontSize: 12, color: '#e2e8f0', wordBreak: 'break-all', marginTop: 4 }}
+                      style={{ fontSize: 12, color: 'var(--light-text, #e2e8f0)', wordBreak: 'break-all', marginTop: 4 }}
                     >
                       {generatedLink.url}
                     </div>
@@ -1032,11 +1032,11 @@ export function DocShareDialog({
               )}
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <div style={{ fontSize: 12, fontWeight: 600, color: '#94a3b8' }}>
+                <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--light-text-muted, #94a3b8)' }}>
                   {t('doc_share.active_external_list')} ({externalShares.length})
                 </div>
                 {externalShares.length === 0 ? (
-                  <div style={{ color: '#64748b', fontSize: 12 }}>
+                  <div style={{ color: 'var(--light-text-muted, #64748b)', fontSize: 12 }}>
                     {t('doc_share.no_external_shares')}
                   </div>
                 ) : (
@@ -1050,7 +1050,7 @@ export function DocShareDialog({
                         padding: '8px 12px',
                         background: 'rgba(255, 255, 255, 0.045)',
                         borderRadius: 6,
-                        border: '1px solid rgba(255, 255, 255, 0.12)',
+                        border: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))',
                         gap: 8,
                         flexWrap: 'wrap',
                       }}
@@ -1059,7 +1059,7 @@ export function DocShareDialog({
                         <div style={{ fontWeight: 600 }}>
                           {item.participantLabel || item.label || item.id}
                         </div>
-                        <div style={{ fontSize: 11, color: '#94a3b8', display: 'flex', gap: 8, marginTop: 2 }}>
+                        <div style={{ fontSize: 11, color: 'var(--light-text-muted, #94a3b8)', display: 'flex', gap: 8, marginTop: 2 }}>
                           <span>
                             {item.shareMode === 'magic_invite'
                               ? t('doc_share.badge_magic')
@@ -1087,9 +1087,9 @@ export function DocShareDialog({
                           }
                           style={{
                             padding: '4px 8px',
-                            background: '#080b10',
-                            color: '#e2e8f0',
-                            border: '1px solid rgba(255, 255, 255, 0.14)',
+                            background: 'var(--light-bg, #080b10)',
+                            color: 'var(--light-text, #e2e8f0)',
+                            border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
                             borderRadius: 4,
                             fontSize: 12,
                           }}
@@ -1116,7 +1116,7 @@ export function DocShareDialog({
                             style={{
                               padding: '4px 8px',
                               background: '#334155',
-                              color: '#e2e8f0',
+                              color: 'var(--light-text, #e2e8f0)',
                               border: 'none',
                               borderRadius: 4,
                               cursor: 'pointer',
@@ -1156,15 +1156,15 @@ export function DocShareDialog({
                 flexDirection: 'column',
                 gap: 14,
                 padding: 14,
-                background: 'rgba(255, 255, 255, 0.04)',
+                background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.04))',
                 borderRadius: 8,
-                border: '1px solid rgba(255, 255, 255, 0.12)',
+                border: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))',
               }}
             >
               <div style={{ fontWeight: 600 }}>
                 {t('doc_share.relay_title')}
               </div>
-              <div style={{ fontSize: 12, color: '#cbd5e1', lineHeight: 1.6 }}>
+              <div style={{ fontSize: 12, color: 'var(--light-text-secondary, #cbd5e1)', lineHeight: 1.6 }}>
                 {t('doc_share.relay_desc')}
               </div>
               <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
@@ -1189,7 +1189,7 @@ export function DocShareDialog({
                   style={{
                     padding: '8px 14px',
                     background: '#334155',
-                    color: '#e2e8f0',
+                    color: 'var(--light-text, #e2e8f0)',
                     textDecoration: 'none',
                     borderRadius: 6,
                     fontSize: 12,
@@ -1494,8 +1494,8 @@ export function ExternalDocShareSpace({ token }: { token: string }) {
       style={{
         width: '100%',
         minHeight: 'var(--imcodes-ui-dvh, 100vh)',
-        background: '#080b10',
-        color: '#e2e8f0',
+        background: 'var(--light-bg, #080b10)',
+        color: 'var(--light-text, #e2e8f0)',
         display: 'flex',
         flexDirection: 'column',
       }}
@@ -1507,8 +1507,8 @@ export function ExternalDocShareSpace({ token }: { token: string }) {
           alignItems: 'center',
           justifyContent: 'space-between',
           padding: '12px 20px',
-          background: '#14181f',
-          borderBottom: '1px solid rgba(255, 255, 255, 0.09)',
+          background: 'var(--light-bg-elevated, #14181f)',
+          borderBottom: '1px solid var(--light-border, rgba(255, 255, 255, 0.09))',
           flexWrap: 'wrap',
           gap: 12,
         }}
@@ -1518,7 +1518,7 @@ export function ExternalDocShareSpace({ token }: { token: string }) {
             {t('doc_share.ext_workspace_title')}
           </div>
           {shareInfo && (
-            <div style={{ fontSize: 12, color: '#94a3b8' }}>
+            <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)' }}>
               {shareInfo.label} ({shareInfo.role === 'editor' ? t('doc_share.role_editor') : t('doc_share.role_viewer')})
             </div>
           )}
@@ -1528,9 +1528,9 @@ export function ExternalDocShareSpace({ token }: { token: string }) {
             href={buildDocAuthRelayUrl('google', token, `/doc-share/${token}`)}
             style={{
               padding: '5px 10px',
-              background: 'rgba(255, 255, 255, 0.06)',
-              color: '#cbd5e1',
-              border: '1px solid rgba(255, 255, 255, 0.14)',
+              background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.06))',
+              color: 'var(--light-text-secondary, #cbd5e1)',
+              border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
               borderRadius: 4,
               textDecoration: 'none',
               fontSize: 12,
@@ -1542,9 +1542,9 @@ export function ExternalDocShareSpace({ token }: { token: string }) {
             href={buildDocAuthRelayUrl('github', token, `/doc-share/${token}`)}
             style={{
               padding: '5px 10px',
-              background: 'rgba(255, 255, 255, 0.06)',
-              color: '#cbd5e1',
-              border: '1px solid rgba(255, 255, 255, 0.14)',
+              background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.06))',
+              color: 'var(--light-text-secondary, #cbd5e1)',
+              border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
               borderRadius: 4,
               textDecoration: 'none',
               fontSize: 12,
@@ -1562,8 +1562,8 @@ export function ExternalDocShareSpace({ token }: { token: string }) {
             maxWidth: 440,
             margin: '40px auto',
             padding: 20,
-            background: '#14181f',
-            border: '1px solid rgba(255, 255, 255, 0.14)',
+            background: 'var(--light-bg-elevated, #14181f)',
+            border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
             borderRadius: 10,
             display: 'flex',
             flexDirection: 'column',
@@ -1574,7 +1574,7 @@ export function ExternalDocShareSpace({ token }: { token: string }) {
             {t('doc_share.verify_access_title')}
           </div>
           {error && (
-            <div style={{ color: '#f87171', fontSize: 12 }}>{error}</div>
+            <div style={{ color: 'var(--light-danger, #f87171)', fontSize: 12 }}>{error}</div>
           )}
           <form onSubmit={(e) => void handleVerifyDevice(e)} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <input
@@ -1585,9 +1585,9 @@ export function ExternalDocShareSpace({ token }: { token: string }) {
               placeholder={t('doc_share.access_code_placeholder')}
               style={{
                 padding: '8px 10px',
-                background: '#080b10',
-                color: '#e2e8f0',
-                border: '1px solid rgba(255, 255, 255, 0.14)',
+                background: 'var(--light-bg, #080b10)',
+                color: 'var(--light-text, #e2e8f0)',
+                border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
                 borderRadius: 4,
                 fontSize: 13,
               }}
@@ -1610,8 +1610,8 @@ export function ExternalDocShareSpace({ token }: { token: string }) {
             </button>
           </form>
 
-          <div style={{ borderTop: '1px solid rgba(255, 255, 255, 0.09)', paddingTop: 12 }}>
-            <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 8 }}>
+          <div style={{ borderTop: '1px solid var(--light-border, rgba(255, 255, 255, 0.09))', paddingTop: 12 }}>
+            <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', marginBottom: 8 }}>
               {t('doc_share.magic_redeem_label')}
             </div>
             <form onSubmit={(e) => void handleRedeemMagicLink(e)} style={{ display: 'flex', gap: 8 }}>
@@ -1624,9 +1624,9 @@ export function ExternalDocShareSpace({ token }: { token: string }) {
                 style={{
                   flex: 1,
                   padding: '6px 10px',
-                  background: '#080b10',
-                  color: '#e2e8f0',
-                  border: '1px solid rgba(255, 255, 255, 0.14)',
+                  background: 'var(--light-bg, #080b10)',
+                  color: 'var(--light-text, #e2e8f0)',
+                  border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
                   borderRadius: 4,
                   fontSize: 12,
                 }}
@@ -1658,8 +1658,8 @@ export function ExternalDocShareSpace({ token }: { token: string }) {
             <div
               style={{
                 width: 280,
-                borderRight: '1px solid rgba(255, 255, 255, 0.09)',
-                background: '#14181f',
+                borderRight: '1px solid var(--light-border, rgba(255, 255, 255, 0.09))',
+                background: 'var(--light-bg-elevated, #14181f)',
                 padding: 12,
                 display: 'flex',
                 flexDirection: 'column',
@@ -1667,7 +1667,7 @@ export function ExternalDocShareSpace({ token }: { token: string }) {
               }}
             >
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                <span style={{ fontSize: 12, fontWeight: 600, color: '#94a3b8' }}>
+                <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--light-text-muted, #94a3b8)' }}>
                   {currentPath}
                 </span>
                 {currentPath !== rootPath && (
@@ -1682,9 +1682,9 @@ export function ExternalDocShareSpace({ token }: { token: string }) {
                     }}
                     style={{
                       padding: '2px 8px',
-                      background: 'rgba(255, 255, 255, 0.07)',
-                      color: '#cbd5e1',
-                      border: '1px solid rgba(255, 255, 255, 0.14)',
+                      background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.07))',
+                      color: 'var(--light-text-secondary, #cbd5e1)',
+                      border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
                       borderRadius: 4,
                       cursor: 'pointer',
                       fontSize: 11,
@@ -1706,9 +1706,9 @@ export function ExternalDocShareSpace({ token }: { token: string }) {
                       flex: 1,
                       minWidth: 100,
                       padding: '4px 8px',
-                      background: '#080b10',
-                      color: '#e2e8f0',
-                      border: '1px solid rgba(255, 255, 255, 0.14)',
+                      background: 'var(--light-bg, #080b10)',
+                      color: 'var(--light-text, #e2e8f0)',
+                      border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
                       borderRadius: 4,
                       fontSize: 11,
                     }}
@@ -1718,9 +1718,9 @@ export function ExternalDocShareSpace({ token }: { token: string }) {
                     onChange={(e) => setNewItemKind((e.target as HTMLSelectElement).value as any)}
                     style={{
                       padding: '4px',
-                      background: '#080b10',
-                      color: '#e2e8f0',
-                      border: '1px solid rgba(255, 255, 255, 0.14)',
+                      background: 'var(--light-bg, #080b10)',
+                      color: 'var(--light-text, #e2e8f0)',
+                      border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
                       borderRadius: 4,
                       fontSize: 11,
                     }}
@@ -1766,7 +1766,7 @@ export function ExternalDocShareSpace({ token }: { token: string }) {
                       textAlign: 'left',
                       padding: '6px 8px',
                       background: activeFilePath === entry.path ? 'rgba(255, 255, 255, 0.10)' : 'transparent',
-                      color: '#e2e8f0',
+                      color: 'var(--light-text, #e2e8f0)',
                       border: 'none',
                       borderRadius: 4,
                       cursor: 'pointer',
@@ -1777,7 +1777,7 @@ export function ExternalDocShareSpace({ token }: { token: string }) {
                     }}
                   >
                     <span>{entry.isDir ? `📁 ${entry.name}` : `📄 ${entry.name}`}</span>
-                    <span style={{ fontSize: 10, color: '#64748b' }}>{entry.role}</span>
+                    <span style={{ fontSize: 10, color: 'var(--light-text-muted, #64748b)' }}>{entry.role}</span>
                   </button>
                 ))}
               </div>
@@ -1786,7 +1786,7 @@ export function ExternalDocShareSpace({ token }: { token: string }) {
 
           <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 520 }}>
             {sharedWithMeList.length > 1 && (
-              <div style={{ display: 'flex', gap: 6, padding: '8px 12px', borderBottom: '1px solid rgba(255, 255, 255, 0.09)', flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', gap: 6, padding: '8px 12px', borderBottom: '1px solid var(--light-border, rgba(255, 255, 255, 0.09))', flexWrap: 'wrap' }}>
                 {sharedWithMeList.map((item) => (
                   <button
                     key={item.id}
@@ -1836,7 +1836,7 @@ export function ExternalDocShareSpace({ token }: { token: string }) {
                     style={{
                       padding: '4px 10px',
                       background: selectedShareId === item.id ? 'rgba(56, 189, 248, 0.22)' : 'rgba(255, 255, 255, 0.06)',
-                      color: '#e2e8f0',
+                      color: 'var(--light-text, #e2e8f0)',
                       border: `1px solid ${selectedShareId === item.id ? 'rgba(56, 189, 248, 0.55)' : 'rgba(255, 255, 255, 0.14)'}`,
                       borderRadius: 4,
                       cursor: 'pointer',
@@ -1857,7 +1857,7 @@ export function ExternalDocShareSpace({ token }: { token: string }) {
                 deviceToken={deviceToken || undefined}
               />
             ) : (
-              <div style={{ padding: 32, color: '#64748b', textAlign: 'center', fontSize: 13 }}>
+              <div style={{ padding: 32, color: 'var(--light-text-muted, #64748b)', textAlign: 'center', fontSize: 13 }}>
                 {t('doc_share.select_file_prompt')}
               </div>
             )}

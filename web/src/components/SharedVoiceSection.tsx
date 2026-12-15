@@ -23,7 +23,7 @@ import {
 import { isPcAppDesktop } from '../native-platform.js';
 import { getLocalPcAppRemoteDeviceId } from '../remote-voice-provider.js';
 
-const inlineLabelStyle = { fontSize: '13px', fontWeight: 600, color: '#e2e8f0' } as const;
+const inlineLabelStyle = { fontSize: '13px', fontWeight: 600, color: 'var(--light-text, #e2e8f0)' } as const;
 
 interface AsrDraftState {
   mode: 'create' | 'edit';
@@ -180,7 +180,7 @@ export function SharedVoiceSection() {
           <h2 class="settings-card-heading" style={{ marginBottom: 4 }}>
             {t('settings.shared_voice_title')}
           </h2>
-          <div style={{ color: '#94a3b8', fontSize: '12px', lineHeight: 1.45 }}>
+          <div style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: '12px', lineHeight: 1.45 }}>
             {t('settings.shared_voice_desc')}
           </div>
         </div>
@@ -254,7 +254,7 @@ export function SharedVoiceSection() {
         >
           <div style={{ minWidth: 0 }}>
             <div style={inlineLabelStyle}>{t('settings.shared_voice_local_default')}</div>
-            <div style={{ fontSize: '12px', color: '#94a3b8' }}>
+            <div style={{ fontSize: '12px', color: 'var(--light-text-muted, #94a3b8)' }}>
               {t('settings.shared_voice_local_desc')}
             </div>
           </div>
@@ -275,7 +275,7 @@ export function SharedVoiceSection() {
         {remoteState.providers.length === 0 ? (
           <div
             data-testid="settings-shared-voice-empty"
-            style={{ fontSize: '12px', color: '#94a3b8', padding: '6px 2px' }}
+            style={{ fontSize: '12px', color: 'var(--light-text-muted, #94a3b8)', padding: '6px 2px' }}
           >
             {t('settings.shared_voice_empty')}
           </div>
@@ -338,7 +338,7 @@ export function SharedVoiceSection() {
                         data-testid={`settings-shared-voice-scope-${provider.deviceId}`}
                         style={{
                           fontSize: '11px',
-                          color: '#cbd5e1',
+                          color: 'var(--light-text-secondary, #cbd5e1)',
                           background: 'rgba(148, 163, 184, 0.14)',
                           borderRadius: 4,
                           padding: '1px 6px',
@@ -351,7 +351,7 @@ export function SharedVoiceSection() {
                           data-testid={`settings-shared-voice-device-${provider.deviceId}`}
                           style={{
                             fontSize: '11px',
-                            color: '#94a3b8',
+                            color: 'var(--light-text-muted, #94a3b8)',
                             overflowWrap: 'anywhere',
                             wordBreak: 'break-word',
                           }}
@@ -360,7 +360,7 @@ export function SharedVoiceSection() {
                         </span>
                       )}
                       {isThisPc && (
-                        <span style={{ fontSize: '11px', color: '#94a3b8' }}>
+                        <span style={{ fontSize: '11px', color: 'var(--light-text-muted, #94a3b8)' }}>
                           ({t('settings.shared_voice_this_device')})
                         </span>
                       )}
@@ -388,9 +388,9 @@ export function SharedVoiceSection() {
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                       {!isEditing ? (
                         <>
-                          <span style={{ fontSize: '12px', color: '#94a3b8' }}>
+                          <span style={{ fontSize: '12px', color: 'var(--light-text-muted, #94a3b8)' }}>
                             {t('settings.shared_voice_nickname_label')}:{' '}
-                            <strong style={{ color: '#e2e8f0', fontWeight: 500 }}>
+                            <strong style={{ color: 'var(--light-text, #e2e8f0)', fontWeight: 500 }}>
                               {provider.customNickname || t('settings.shared_voice_nickname_default')}
                             </strong>
                           </span>
@@ -460,10 +460,10 @@ export function SharedVoiceSection() {
                     {canShowServerShareToggle && (
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
                         <div>
-                          <div style={{ fontSize: '12px', fontWeight: 500, color: '#e2e8f0' }}>
+                          <div style={{ fontSize: '12px', fontWeight: 500, color: 'var(--light-text, #e2e8f0)' }}>
                             {t('settings.shared_voice_server_share_toggle')}
                           </div>
-                          <div style={{ fontSize: '11px', color: '#94a3b8' }}>
+                          <div style={{ fontSize: '11px', color: 'var(--light-text-muted, #94a3b8)' }}>
                             {t('settings.shared_voice_server_share_desc')}
                           </div>
                         </div>
@@ -502,10 +502,10 @@ export function SharedVoiceSection() {
         >
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginBottom: 8 }}>
             <div>
-              <div style={{ fontSize: '13px', fontWeight: 600, color: '#e2e8f0' }}>
+              <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--light-text, #e2e8f0)' }}>
                 {t('settings.shared_voice_asr_title')}
               </div>
-              <div style={{ fontSize: '11px', color: '#94a3b8', lineHeight: 1.45 }}>
+              <div style={{ fontSize: '11px', color: 'var(--light-text-muted, #94a3b8)', lineHeight: 1.45 }}>
                 {t('settings.shared_voice_asr_desc')}
               </div>
             </div>
@@ -556,7 +556,7 @@ export function SharedVoiceSection() {
               }}
             >
               <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                <span style={{ fontSize: '11px', color: '#cbd5e1' }}>{t('settings.shared_voice_asr_name_label')}</span>
+                <span style={{ fontSize: '11px', color: 'var(--light-text-secondary, #cbd5e1)' }}>{t('settings.shared_voice_asr_name_label')}</span>
                 <input
                   type="text"
                   class="settings-input"
@@ -569,7 +569,7 @@ export function SharedVoiceSection() {
               </label>
 
               <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                <span style={{ fontSize: '11px', color: '#cbd5e1' }}>{t('settings.shared_voice_asr_base_url_label')}</span>
+                <span style={{ fontSize: '11px', color: 'var(--light-text-secondary, #cbd5e1)' }}>{t('settings.shared_voice_asr_base_url_label')}</span>
                 <input
                   type="text"
                   class="settings-input"
@@ -582,7 +582,7 @@ export function SharedVoiceSection() {
               </label>
 
               <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                <span style={{ fontSize: '11px', color: '#cbd5e1' }}>{t('settings.shared_voice_asr_model_label')}</span>
+                <span style={{ fontSize: '11px', color: 'var(--light-text-secondary, #cbd5e1)' }}>{t('settings.shared_voice_asr_model_label')}</span>
                 <input
                   type="text"
                   class="settings-input"
@@ -595,7 +595,7 @@ export function SharedVoiceSection() {
               </label>
 
               <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                <span style={{ fontSize: '11px', color: '#cbd5e1' }}>{t('settings.shared_voice_asr_api_key_label')}</span>
+                <span style={{ fontSize: '11px', color: 'var(--light-text-secondary, #cbd5e1)' }}>{t('settings.shared_voice_asr_api_key_label')}</span>
                 <input
                   type="password"
                   class="settings-input"
@@ -613,7 +613,7 @@ export function SharedVoiceSection() {
               </label>
 
               {asrDraft.mode === 'edit' && asrDraft.hasExistingApiKey && (
-                <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '11px', color: '#cbd5e1' }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '11px', color: 'var(--light-text-secondary, #cbd5e1)' }}>
                   <input
                     type="checkbox"
                     data-testid="settings-shared-voice-asr-clear-key"
@@ -627,7 +627,7 @@ export function SharedVoiceSection() {
                 </label>
               )}
 
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '11px', color: '#cbd5e1' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '11px', color: 'var(--light-text-secondary, #cbd5e1)' }}>
                 <input
                   type="checkbox"
                   data-testid="settings-shared-voice-asr-input-enabled"
@@ -715,23 +715,23 @@ export function SharedVoiceSection() {
                 style={{
                   padding: '8px 10px',
                   borderRadius: 8,
-                  background: 'rgba(255, 255, 255, 0.04)',
-                  border: '1px solid rgba(255, 255, 255, 0.10)',
+                  background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.04))',
+                  border: '1px solid var(--light-border, rgba(255, 255, 255, 0.10))',
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                  <span style={{ fontSize: '12px', fontWeight: 600, color: '#e2e8f0' }}>{asrEnvDefault.name}</span>
+                  <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--light-text, #e2e8f0)' }}>{asrEnvDefault.name}</span>
                   <span style={{ fontSize: '11px', color: '#7dd3fc', background: 'rgba(56, 189, 248, 0.14)', borderRadius: 4, padding: '1px 6px' }}>
                     {asrEnvDefault.model}
                   </span>
-                  <span style={{ fontSize: '11px', color: '#cbd5e1', background: 'rgba(148, 163, 184, 0.14)', borderRadius: 4, padding: '1px 6px' }}>
+                  <span style={{ fontSize: '11px', color: 'var(--light-text-secondary, #cbd5e1)', background: 'rgba(148, 163, 184, 0.14)', borderRadius: 4, padding: '1px 6px' }}>
                     {t('settings.shared_voice_asr_env_badge')}
                   </span>
                 </div>
-                <div style={{ fontSize: '11px', color: '#94a3b8', marginTop: 3 }}>
+                <div style={{ fontSize: '11px', color: 'var(--light-text-muted, #94a3b8)', marginTop: 3 }}>
                   {asrEnvDefault.baseUrl}{asrEnvDefault.apiKeyMasked ? ` · ${asrEnvDefault.apiKeyMasked}` : ''}
                 </div>
-                <div style={{ fontSize: '11px', color: '#64748b', marginTop: 2 }}>
+                <div style={{ fontSize: '11px', color: 'var(--light-text-muted, #64748b)', marginTop: 2 }}>
                   {t('settings.shared_voice_asr_env_readonly')}
                 </div>
               </div>
@@ -740,7 +740,7 @@ export function SharedVoiceSection() {
             {!asrEnvDefault && asrServices.length === 0 ? (
               <div
                 data-testid="settings-shared-voice-asr-empty"
-                style={{ fontSize: '12px', color: '#94a3b8', padding: '4px 2px' }}
+                style={{ fontSize: '12px', color: 'var(--light-text-muted, #94a3b8)', padding: '4px 2px' }}
               >
                 {t('settings.shared_voice_asr_empty')}
               </div>
@@ -756,19 +756,19 @@ export function SharedVoiceSection() {
                     gap: 10,
                     padding: '8px 10px',
                     borderRadius: 8,
-                    background: 'rgba(255, 255, 255, 0.04)',
-                    border: '1px solid rgba(255, 255, 255, 0.10)',
+                    background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.04))',
+                    border: '1px solid var(--light-border, rgba(255, 255, 255, 0.10))',
                     flexWrap: 'wrap',
                   }}
                 >
                   <div style={{ minWidth: 0, flex: '1 1 200px' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                      <span style={{ fontSize: '12px', fontWeight: 600, color: '#e2e8f0' }}>{svc.name}</span>
+                      <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--light-text, #e2e8f0)' }}>{svc.name}</span>
                       <span style={{ fontSize: '11px', color: '#7dd3fc', background: 'rgba(56, 189, 248, 0.14)', borderRadius: 4, padding: '1px 6px' }}>
                         {svc.model}
                       </span>
                     </div>
-                    <div style={{ fontSize: '11px', color: '#94a3b8', marginTop: 3, wordBreak: 'break-all' }}>
+                    <div style={{ fontSize: '11px', color: 'var(--light-text-muted, #94a3b8)', marginTop: 3, wordBreak: 'break-all' }}>
                       {svc.baseUrl}{svc.apiKeyMasked ? ` · ${svc.apiKeyMasked}` : ''}
                     </div>
                   </div>
@@ -831,7 +831,7 @@ export function SharedVoiceSection() {
                       type="button"
                       class="settings-btn-secondary"
                       data-testid={`settings-shared-voice-asr-delete-${svc.id}`}
-                      style={{ padding: '4px 8px', fontSize: '11px', color: '#f87171' }}
+                      style={{ padding: '4px 8px', fontSize: '11px', color: 'var(--light-danger, #f87171)' }}
                       disabled={busyKey !== null}
                       onClick={async () => {
                         setBusyKey(`asr:delete:${svc.id}`);

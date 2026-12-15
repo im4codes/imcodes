@@ -49,6 +49,10 @@ vi.mock('codemirror', () => {
 });
 vi.mock('@codemirror/state', () => ({
   EditorState: { create: (cfg?: { doc?: string }) => ({ doc: { toString: () => cfg?.doc ?? '', length: (cfg?.doc ?? '').length } }) },
+  Compartment: class {
+    of(ext: unknown) { return ext; }
+    reconfigure(ext: unknown) { return ext; }
+  },
 }));
 vi.mock('@codemirror/theme-one-dark', () => ({ oneDark: [] }));
 vi.mock('@codemirror/lang-javascript', () => ({ javascript: () => [] }));

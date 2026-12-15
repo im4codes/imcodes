@@ -298,8 +298,8 @@ export function autoLayoutPositions(nodes: ReadonlyArray<{ id: string }>): Recor
 // ── Inline styles (consistent with surrounding panel theme) ─────────────────
 const cardStyle = {
   marginTop: 12,
-  background: '#14181f',
-  border: '1px solid rgba(255, 255, 255, 0.14)',
+  background: 'var(--light-bg-elevated, #14181f)',
+  border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
   borderRadius: 8,
   padding: 10,
   display: 'grid',
@@ -308,19 +308,19 @@ const cardStyle = {
 const headerRowStyle = {
   display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8,
 } as const;
-const sectionLabelStyle = { fontSize: 12, color: '#94a3b8', fontWeight: 600 } as const;
+const sectionLabelStyle = { fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', fontWeight: 600 } as const;
 const btnStyle = {
-  padding: '4px 10px', borderRadius: 5, border: '1px solid rgba(255, 255, 255, 0.16)', background: 'rgba(255, 255, 255, 0.07)',
-  color: '#cbd5e1', fontSize: 11, cursor: 'pointer',
+  padding: '4px 10px', borderRadius: 5, border: '1px solid var(--light-border, rgba(255, 255, 255, 0.16))', background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.07))',
+  color: 'var(--light-text-secondary, #cbd5e1)', fontSize: 11, cursor: 'pointer',
 } as const;
 const inputStyle = {
-  width: '100%', background: '#080b10', border: '1px solid rgba(255, 255, 255, 0.14)', borderRadius: 5,
-  color: '#e2e8f0', fontSize: 12, padding: '5px 7px', outline: 'none',
+  width: '100%', background: 'var(--light-input-bg, #080b10)', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))', borderRadius: 5,
+  color: 'var(--light-text, #e2e8f0)', fontSize: 12, padding: '5px 7px', outline: 'none',
   fontFamily: 'inherit',
 } as const;
-const labelStyle = { fontSize: 11, color: '#94a3b8', display: 'grid', gap: 3 } as const;
+const labelStyle = { fontSize: 11, color: 'var(--light-text-muted, #94a3b8)', display: 'grid', gap: 3 } as const;
 const inspectorCardStyle = {
-  background: 'rgba(255, 255, 255, 0.04)', border: '1px solid rgba(255, 255, 255, 0.12)', borderRadius: 6, padding: 8, display: 'grid', gap: 6,
+  background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.04))', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))', borderRadius: 6, padding: 8, display: 'grid', gap: 6,
 } as const;
 
 export function AdvancedWorkflowCanvasEditor({ value, onChange, readOnly }: AdvancedWorkflowCanvasEditorProps) {

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import type { ITheme } from 'xterm';
 import {
   APP_THEME_DARK_META_COLOR,
   APP_THEME_DARK_PRO_META_COLOR,
@@ -17,6 +18,44 @@ import { useSyncedPreference } from './hooks/useSyncedPreference.js';
 export const APP_THEME_EVENT = 'imcodes:appThemeChanged';
 export const SYSTEM_LIGHT_MEDIA_QUERY = '(prefers-color-scheme: light)';
 export type AppThemeChangeSource = 'user' | 'remote';
+
+export const DARK_TERMINAL_THEME: Readonly<ITheme> = Object.freeze({
+  background: '#0f0f13',
+  foreground: '#e2e8f0',
+  cursor: '#3b82f6',
+  selectionBackground: '#1d4ed860',
+});
+
+export const LIGHT_TERMINAL_THEME: Readonly<ITheme> = Object.freeze({
+  background: '#ffffff',
+  foreground: '#0f172a',
+  cursor: '#0284c7',
+  cursorAccent: '#ffffff',
+  selectionBackground: 'rgba(2, 132, 199, 0.22)',
+  black: '#0f172a',
+  red: '#b91c1c',
+  green: '#15803d',
+  yellow: '#a16207',
+  blue: '#1d4ed8',
+  magenta: '#7e22ce',
+  cyan: '#0e7490',
+  white: '#475569',
+  brightBlack: '#64748b',
+  brightRed: '#dc2626',
+  brightGreen: '#16a34a',
+  brightYellow: '#ca8a04',
+  brightBlue: '#2563eb',
+  brightMagenta: '#9333ea',
+  brightCyan: '#0891b2',
+  brightWhite: '#0f172a',
+});
+
+/** Return the xterm theme palette matching the active resolved theme without mutating dark defaults. */
+export function resolveTerminalTheme(resolved: ResolvedAppTheme): ITheme {
+  return resolved === RESOLVED_APP_THEME.LIGHT
+    ? { ...LIGHT_TERMINAL_THEME }
+    : { ...DARK_TERMINAL_THEME };
+}
 
 /** Check whether the OS currently prefers a light color scheme, defaulting to `false`. */
 export function getSystemPrefersLight(): boolean {
@@ -100,6 +139,14 @@ export function applyAppTheme(
     }
   }
   syncNativeStatusBar(resolved);
+  try {
+    const pcBridge = (globalThis as {
+      __IMCODES_PC_APP__?: { theme?: { syncTheme?: (mode: AppThemeMode, resolved: ResolvedAppTheme) => void } };
+    }).__IMCODES_PC_APP__?.theme;
+    pcBridge?.syncTheme?.(normalizeAppThemeMode(mode), resolved);
+  } catch {
+    // Ignore optional desktop bridge errors in web/browser runtimes.
+  }
   return resolved;
 }
 

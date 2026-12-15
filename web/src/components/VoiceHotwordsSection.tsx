@@ -30,8 +30,8 @@ interface Props {
   sectionRef?: { current: HTMLDivElement | null };
 }
 
-const fieldLabelStyle = { fontSize: '13px', fontWeight: 600, color: '#e2e8f0' } as const;
-const hintStyle = { fontSize: '12px', color: '#94a3b8', lineHeight: 1.45 } as const;
+const fieldLabelStyle = { fontSize: '13px', fontWeight: 600, color: 'var(--light-text, #e2e8f0)' } as const;
+const hintStyle = { fontSize: '12px', color: 'var(--light-text-muted, #94a3b8)', lineHeight: 1.45 } as const;
 const compactHeaderBtnStyle = { minHeight: 26, padding: '2px 8px', fontSize: '11px', lineHeight: 1.3, flexShrink: 0 } as const;
 const textareaStyle = {
   width: '100%',
@@ -39,9 +39,9 @@ const textareaStyle = {
   minHeight: 84,
   padding: '8px 10px',
   borderRadius: 8,
-  border: '1px solid rgba(255, 255, 255, 0.14)',
-  background: '#080b10',
-  color: '#e2e8f0',
+  border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
+  background: 'var(--light-bg, #080b10)',
+  color: 'var(--light-text, #e2e8f0)',
   fontSize: '12px',
   lineHeight: 1.5,
   fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
@@ -198,7 +198,7 @@ export function VoiceHotwordsSection({
         <h2 class="settings-card-heading" style={{ marginBottom: 0 }}>
           {t('settings.voice_hotwords_title')}
         </h2>
-        <span style={{ fontSize: '11px', color: '#94a3b8', fontVariantNumeric: 'tabular-nums' }}>
+        <span style={{ fontSize: '11px', color: 'var(--light-text-muted, #94a3b8)', fontVariantNumeric: 'tabular-nums' }}>
           {t('settings.voice_hotwords_count', { count: mergedCount, max: VOICE_HOTWORDS_MAX_TERMS })}
         </span>
       </div>
@@ -224,9 +224,9 @@ export function VoiceHotwordsSection({
                   onInput={handleProjectSelect}
                   onChange={handleProjectSelect}
                   style={{
-                    background: '#080b10',
-                    color: '#e2e8f0',
-                    border: '1px solid rgba(255, 255, 255, 0.14)',
+                    background: 'var(--light-bg, #080b10)',
+                    color: 'var(--light-text, #e2e8f0)',
+                    border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
                     borderRadius: 6,
                     padding: '2px 8px',
                     fontSize: '12px',
@@ -258,7 +258,7 @@ export function VoiceHotwordsSection({
                   >
                     {t('settings.voice_hotwords_insert_arrow')}
                   </button>
-                  <span style={{ fontSize: '11px', color: '#94a3b8', fontVariantNumeric: 'tabular-nums' }}>
+                  <span style={{ fontSize: '11px', color: 'var(--light-text-muted, #94a3b8)', fontVariantNumeric: 'tabular-nums' }}>
                     {t('settings.voice_hotwords_count', { count: projectCount, max: VOICE_HOTWORDS_MAX_TERMS })}
                   </span>
                 </>
@@ -307,7 +307,7 @@ export function VoiceHotwordsSection({
               >
                 {t('settings.voice_hotwords_insert_arrow')}
               </button>
-              <span style={{ fontSize: '11px', color: '#94a3b8', fontVariantNumeric: 'tabular-nums' }}>
+              <span style={{ fontSize: '11px', color: 'var(--light-text-muted, #94a3b8)', fontVariantNumeric: 'tabular-nums' }}>
                 {t('settings.voice_hotwords_count', { count: globalCount, max: VOICE_HOTWORDS_MAX_TERMS })}
               </span>
             </div>
@@ -326,7 +326,7 @@ export function VoiceHotwordsSection({
             }}
             style={textareaStyle}
           />
-          <div style={{ fontSize: '11px', color: '#64748b', marginTop: 4 }}>
+          <div style={{ fontSize: '11px', color: 'var(--light-text-muted, #64748b)', marginTop: 4 }}>
             {t('settings.voice_hotwords_hint')}
           </div>
         </div>
@@ -380,7 +380,7 @@ export function VoiceHotwordsSection({
             <span
               data-testid="voice-hotwords-saved-status"
               role="status"
-              style={{ fontSize: '12px', color: '#4ade80', fontWeight: 500 }}
+              style={{ fontSize: '12px', color: 'var(--light-success, #4ade80)', fontWeight: 500 }}
             >
               {t('settings.voice_hotwords_saved')}
             </span>

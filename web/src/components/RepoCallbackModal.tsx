@@ -115,9 +115,9 @@ function statusColors(status: CallbackStatus): { bg: string; color: string; bord
     case 'done':
       return { bg: 'rgba(34,197,94,0.16)', color: '#86efac', border: 'rgba(34,197,94,0.4)' };
     case 'ignored':
-      return { bg: 'rgba(100,116,139,0.18)', color: '#cbd5e1', border: 'rgba(100,116,139,0.4)' };
+      return { bg: 'rgba(100,116,139,0.18)', color: 'var(--light-text-secondary, #cbd5e1)', border: 'rgba(100,116,139,0.4)' };
     case 'failed':
-      return { bg: 'rgba(239,68,68,0.18)', color: '#fca5a5', border: 'rgba(239,68,68,0.45)' };
+      return { bg: 'rgba(239,68,68,0.18)', color: 'var(--light-danger, #fca5a5)', border: 'rgba(239,68,68,0.45)' };
     case 'pending':
     default:
       return { bg: 'rgba(245,158,11,0.18)', color: '#fcd34d', border: 'rgba(245,158,11,0.4)' };
@@ -595,8 +595,8 @@ export function RepoCallbackModal({
           display: 'flex',
           flexDirection: 'column',
           background: '#14181f',
-          color: '#e2e8f0',
-          border: '1px solid rgba(255, 255, 255, 0.16)',
+          color: 'var(--light-text, #e2e8f0)',
+          border: '1px solid var(--light-border, rgba(255, 255, 255, 0.16))',
           borderRadius: 10,
           overflow: 'hidden',
           boxShadow: '0 20px 50px rgba(0, 0, 0, 0.56)',
@@ -610,7 +610,7 @@ export function RepoCallbackModal({
             alignItems: 'center',
             gap: 8,
             padding: '12px 16px',
-            borderBottom: '1px solid rgba(255, 255, 255, 0.09)',
+            borderBottom: '1px solid var(--light-border, rgba(255, 255, 255, 0.09))',
             flexWrap: 'wrap',
             minWidth: 0,
           }}
@@ -649,7 +649,7 @@ export function RepoCallbackModal({
 
         {/* Body */}
         <div style={{ flex: 1, minHeight: 0, minWidth: 0, overflowY: 'auto', overflowX: 'hidden', padding: 16, boxSizing: 'border-box', display: 'flex', flexDirection: 'column', gap: 16 }}>
-          {loading && <div style={{ fontSize: 12, color: '#94a3b8' }}>{t('common.loading')}</div>}
+          {loading && <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)' }}>{t('common.loading')}</div>}
 
           {lastError && (
             <div style={{
@@ -688,8 +688,8 @@ export function RepoCallbackModal({
           <div class="repo-cb-section" style={{
             padding: 12,
             borderRadius: 8,
-            background: 'rgba(255, 255, 255, 0.04)',
-            border: '1px solid rgba(255, 255, 255, 0.10)',
+            background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.04))',
+            border: '1px solid var(--light-border, rgba(255, 255, 255, 0.10))',
             display: 'flex',
             flexDirection: 'column',
             gap: 10,
@@ -708,20 +708,20 @@ export function RepoCallbackModal({
               </label>
 
               {lastCheckedAt && (
-                <span style={{ fontSize: 11, color: '#64748b' }}>
+                <span style={{ fontSize: 11, color: 'var(--light-text-muted, #64748b)' }}>
                   {t('repo.callback_last_checked', { time: new Date(lastCheckedAt).toLocaleTimeString() })}
                 </span>
               )}
             </div>
 
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(210px, 100%), 1fr))', gap: 10, minWidth: 0 }}>
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: '#cbd5e1', minWidth: 0 }}>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: 'var(--light-text-secondary, #cbd5e1)', minWidth: 0 }}>
                 <span>{t('repo.callback_interval_label')}</span>
                 <select
                   value={String(draft.intervalMs)}
                   disabled={readOnly || loading || loadError}
                   onChange={(e) => setDraft((prev) => ({ ...prev, intervalMs: Number((e.target as HTMLSelectElement).value) }))}
-                  style={{ width: '100%', minWidth: 0, maxWidth: '100%', boxSizing: 'border-box', background: '#080b10', color: '#e2e8f0', border: '1px solid rgba(255, 255, 255, 0.14)', borderRadius: 6, padding: '6px 8px', fontSize: 12 }}
+                  style={{ width: '100%', minWidth: 0, maxWidth: '100%', boxSizing: 'border-box', background: 'var(--light-bg, #080b10)', color: 'var(--light-text, #e2e8f0)', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))', borderRadius: 6, padding: '6px 8px', fontSize: 12 }}
                 >
                   {REPO_CALLBACK_INTERVAL_PRESETS_MS.map((ms) => (
                     <option key={ms} value={String(ms)}>
@@ -731,7 +731,7 @@ export function RepoCallbackModal({
                 </select>
               </label>
 
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: '#cbd5e1', minWidth: 0 }}>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: 'var(--light-text-secondary, #cbd5e1)', minWidth: 0 }}>
                 <span>{t('repo.callback_lookback_label')}</span>
                 <select
                   aria-label={t('repo.callback_lookback_label')}
@@ -743,7 +743,7 @@ export function RepoCallbackModal({
                     );
                     setDraft((prev) => ({ ...prev, lookbackWindow }));
                   }}
-                  style={{ width: '100%', minWidth: 0, maxWidth: '100%', boxSizing: 'border-box', background: '#080b10', color: '#e2e8f0', border: '1px solid rgba(255, 255, 255, 0.14)', borderRadius: 6, padding: '6px 8px', fontSize: 12 }}
+                  style={{ width: '100%', minWidth: 0, maxWidth: '100%', boxSizing: 'border-box', background: 'var(--light-bg, #080b10)', color: 'var(--light-text, #e2e8f0)', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))', borderRadius: 6, padding: '6px 8px', fontSize: 12 }}
                 >
                   {REPO_CALLBACK_LOOKBACK_WINDOWS.map((win) => (
                     <option key={win} value={win}>
@@ -753,7 +753,7 @@ export function RepoCallbackModal({
                 </select>
               </label>
 
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: '#cbd5e1', minWidth: 0 }}>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12, color: 'var(--light-text-secondary, #cbd5e1)', minWidth: 0 }}>
                 <span>{t('repo.callback_target_label')}</span>
                 <select
                   aria-label={t('repo.callback_target_label')}
@@ -763,7 +763,7 @@ export function RepoCallbackModal({
                     userEditedTargetRef.current = true;
                     setDraft((prev) => ({ ...prev, target: (e.target as HTMLSelectElement).value }));
                   }}
-                  style={{ width: '100%', minWidth: 0, maxWidth: '100%', boxSizing: 'border-box', background: '#080b10', color: '#e2e8f0', border: '1px solid rgba(255, 255, 255, 0.14)', borderRadius: 6, padding: '6px 8px', fontSize: 12 }}
+                  style={{ width: '100%', minWidth: 0, maxWidth: '100%', boxSizing: 'border-box', background: 'var(--light-bg, #080b10)', color: 'var(--light-text, #e2e8f0)', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))', borderRadius: 6, padding: '6px 8px', fontSize: 12 }}
                 >
                   <option value={REPO_CALLBACK_TARGET_BRAIN}>{t('repo.callback_target_brain')}</option>
                   {targetOptions.map((opt) => (
@@ -778,7 +778,7 @@ export function RepoCallbackModal({
 
           {/* Events & Two-Level Prompt Templates */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 }}>
-            <div style={{ fontSize: 12, fontWeight: 600, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+            <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--light-text-muted, #94a3b8)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
               {t('repo.callback_events_title')}
             </div>
 
@@ -833,7 +833,7 @@ export function RepoCallbackModal({
                           padding: '1px 6px',
                           borderRadius: 9999,
                           background: 'rgba(239, 68, 68, 0.22)',
-                          color: '#fca5a5',
+                          color: 'var(--light-danger, #fca5a5)',
                         }}>
                           {t('repo.callback_event_critical')}
                         </span>
@@ -853,7 +853,7 @@ export function RepoCallbackModal({
                   {isExpanded && (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 6, borderTop: '1px solid rgba(51,65,85,0.45)', minWidth: 0 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
-                        <label style={{ fontSize: 11, color: '#94a3b8' }}>
+                        <label style={{ fontSize: 11, color: 'var(--light-text-muted, #94a3b8)' }}>
                           {t('repo.callback_template_label')}
                         </label>
                         <select
@@ -861,7 +861,7 @@ export function RepoCallbackModal({
                           value={tplKey}
                           disabled={readOnly || loading || loadError}
                           onChange={(e) => handleSelectTemplate(eventType, (e.target as HTMLSelectElement).value)}
-                          style={{ flex: 1, minWidth: 'min(160px, 100%)', maxWidth: '100%', boxSizing: 'border-box', background: '#080b10', color: '#e2e8f0', border: '1px solid rgba(255, 255, 255, 0.14)', borderRadius: 6, padding: '5px 8px', fontSize: 12 }}
+                          style={{ flex: 1, minWidth: 'min(160px, 100%)', maxWidth: '100%', boxSizing: 'border-box', background: 'var(--light-bg, #080b10)', color: 'var(--light-text, #e2e8f0)', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))', borderRadius: 6, padding: '5px 8px', fontSize: 12 }}
                         >
                           <option value="default">{t('repo.callback_tpl_source_default')}</option>
                           {eligibleGlobal.map((tpl) => (
@@ -881,7 +881,7 @@ export function RepoCallbackModal({
                             class="btn btn-sm"
                             disabled={saving || loading || loadError}
                             onClick={() => void handleDeleteSelectedTemplate(eventType)}
-                            style={{ fontSize: 11, color: '#fca5a5' }}
+                            style={{ fontSize: 11, color: 'var(--light-danger, #fca5a5)' }}
                           >
                             {t('repo.callback_tpl_delete')}
                           </button>
@@ -900,9 +900,9 @@ export function RepoCallbackModal({
                           minWidth: 0,
                           maxWidth: '100%',
                           boxSizing: 'border-box',
-                          background: '#080b10',
-                          color: '#e2e8f0',
-                          border: '1px solid rgba(255, 255, 255, 0.14)',
+                          background: 'var(--light-bg, #080b10)',
+                          color: 'var(--light-text, #e2e8f0)',
+                          border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
                           borderRadius: 6,
                           padding: 8,
                           fontSize: 12,
@@ -911,7 +911,7 @@ export function RepoCallbackModal({
                         }}
                       />
 
-                      <div style={{ fontSize: 11, color: '#64748b', overflowWrap: 'anywhere' }}>
+                      <div style={{ fontSize: 11, color: 'var(--light-text-muted, #64748b)', overflowWrap: 'anywhere' }}>
                         {t('repo.callback_template_vars_hint', { vars: REPO_CALLBACK_TEMPLATE_VARIABLES.join(' ') })}
                       </div>
 
@@ -929,9 +929,9 @@ export function RepoCallbackModal({
                               minWidth: 'min(150px, 100%)',
                               maxWidth: '100%',
                               boxSizing: 'border-box',
-                              background: '#080b10',
-                              color: '#e2e8f0',
-                              border: '1px solid rgba(255, 255, 255, 0.14)',
+                              background: 'var(--light-bg, #080b10)',
+                              color: 'var(--light-text, #e2e8f0)',
+                              border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
                               borderRadius: 6,
                               padding: '5px 8px',
                               fontSize: 12,
@@ -979,9 +979,9 @@ export function RepoCallbackModal({
           )}
 
           {/* Independent Recent Callbacks List */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, borderTop: '1px solid rgba(255, 255, 255, 0.09)', paddingTop: 12, minWidth: 0 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, borderTop: '1px solid var(--light-border, rgba(255, 255, 255, 0.09))', paddingTop: 12, minWidth: 0 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, minWidth: 0 }}>
-              <span style={{ fontSize: 12, fontWeight: 600, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+              <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--light-text-muted, #94a3b8)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
                 {t('repo.callback_recent_title')} ({filteredCallbacks.length})
               </span>
               <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
@@ -1010,7 +1010,7 @@ export function RepoCallbackModal({
             </div>
 
             {filteredCallbacks.length === 0 ? (
-              <div style={{ fontSize: 12, color: '#64748b', padding: '12px 0', textAlign: 'center' }}>
+              <div style={{ fontSize: 12, color: 'var(--light-text-muted, #64748b)', padding: '12px 0', textAlign: 'center' }}>
                 {t('repo.callback_recent_empty')}
               </div>
             ) : (
@@ -1031,8 +1031,8 @@ export function RepoCallbackModal({
                       style={{
                         padding: '8px 10px',
                         borderRadius: 6,
-                        background: 'rgba(255, 255, 255, 0.04)',
-                        border: '1px solid rgba(255, 255, 255, 0.10)',
+                        background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.04))',
+                        border: '1px solid var(--light-border, rgba(255, 255, 255, 0.10))',
                         display: 'flex',
                         flexDirection: 'column',
                         gap: 4,
@@ -1052,7 +1052,7 @@ export function RepoCallbackModal({
                         }}>
                           {statusLabel(cb.status)}
                         </span>
-                        <code style={{ fontSize: 10, color: '#94a3b8', overflowWrap: 'anywhere' }}>{cb.eventType}</code>
+                        <code style={{ fontSize: 10, color: 'var(--light-text-muted, #94a3b8)', overflowWrap: 'anywhere' }}>{cb.eventType}</code>
                         {safeUrl ? (
                           <a
                             href={safeUrl}
@@ -1077,7 +1077,7 @@ export function RepoCallbackModal({
                             {cb.title}
                           </a>
                         ) : (
-                          <span style={{ fontSize: 12, fontWeight: 500, color: '#e2e8f0', flex: 1, minWidth: 'min(140px, 100%)', maxWidth: '100%', overflowWrap: 'anywhere' }}>
+                          <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--light-text, #e2e8f0)', flex: 1, minWidth: 'min(140px, 100%)', maxWidth: '100%', overflowWrap: 'anywhere' }}>
                             {cb.title}
                           </span>
                         )}
@@ -1099,23 +1099,23 @@ export function RepoCallbackModal({
                             {`${t('repo.callback_open_link')} ↗`}
                           </button>
                         )}
-                        <span style={{ fontSize: 10, color: '#64748b', overflowWrap: 'anywhere' }}>
+                        <span style={{ fontSize: 10, color: 'var(--light-text-muted, #64748b)', overflowWrap: 'anywhere' }}>
                           {cb.targetSession}
                         </span>
                       </div>
 
                       {cb.summary && (
-                        <div style={{ fontSize: 12, color: '#cbd5e1', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                        <div style={{ fontSize: 12, color: 'var(--light-text-secondary, #cbd5e1)', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
                           {cb.summary}
                         </div>
                       )}
                       {cb.lastError && (
-                        <div style={{ fontSize: 11, color: '#fca5a5', overflowWrap: 'anywhere' }}>
+                        <div style={{ fontSize: 11, color: 'var(--light-danger, #fca5a5)', overflowWrap: 'anywhere' }}>
                           {cb.lastError}
                         </div>
                       )}
                       {(eventTime || triggeredTime || completedTime || cb.relatedTaskId) && (
-                        <div style={{ fontSize: 11, color: '#94a3b8', display: 'flex', flexWrap: 'wrap', gap: '4px 12px', minWidth: 0, overflowWrap: 'anywhere' }}>
+                        <div style={{ fontSize: 11, color: 'var(--light-text-muted, #94a3b8)', display: 'flex', flexWrap: 'wrap', gap: '4px 12px', minWidth: 0, overflowWrap: 'anywhere' }}>
                           {eventTime && (
                             <span>
                               {cb.eventType === 'ci_failed'
@@ -1148,7 +1148,7 @@ export function RepoCallbackModal({
                       paddingTop: 4,
                     }}
                   >
-                    <span style={{ fontSize: 11, color: '#94a3b8' }}>
+                    <span style={{ fontSize: 11, color: 'var(--light-text-muted, #94a3b8)' }}>
                       {t('repo.callback_page_info', {
                         current: safePage,
                         total: totalPages,
@@ -1164,9 +1164,9 @@ export function RepoCallbackModal({
                         style={{
                           fontSize: 11,
                           padding: '2px 10px',
-                          background: 'rgba(255, 255, 255, 0.06)',
+                          background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.06))',
                           color: safePage <= 1 ? '#64748b' : '#cbd5e1',
-                          border: '1px solid rgba(255, 255, 255, 0.14)',
+                          border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
                           cursor: safePage <= 1 ? 'not-allowed' : 'pointer',
                         }}
                       >
@@ -1180,9 +1180,9 @@ export function RepoCallbackModal({
                         style={{
                           fontSize: 11,
                           padding: '2px 10px',
-                          background: 'rgba(255, 255, 255, 0.06)',
+                          background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.06))',
                           color: safePage >= totalPages ? '#64748b' : '#cbd5e1',
-                          border: '1px solid rgba(255, 255, 255, 0.14)',
+                          border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
                           cursor: safePage >= totalPages ? 'not-allowed' : 'pointer',
                         }}
                       >

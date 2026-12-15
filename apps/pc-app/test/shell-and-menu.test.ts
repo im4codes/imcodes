@@ -12,7 +12,7 @@ import { JSDOM } from 'jsdom';
 import { buildServerPromptDataUrl, buildWelcomeDataUrl, openAddServerPrompt } from '../src/server-prompt.js';
 import { BIND_FAILURE_PROMPT_ORIGIN } from '../src/bind-failure-prompt.js';
 import { MIC_TEST_OVERLAY_ID } from '../src/mic-test.js';
-import { PC_APP_SHORTCUTS_CHANNELS, createPcAppShell, type ShellWindowLike } from '../src/shell.js';
+import { PC_APP_SHORTCUTS_CHANNELS, PC_APP_THEME_CHANNELS, createPcAppShell, type ShellWindowLike } from '../src/shell.js';
 import {
   PC_APP_VOICE_CHANNELS,
   type PcAppIpcMainLike,
@@ -2927,5 +2927,65 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
 
     await linuxShell.dispose();
     rmSync(linuxUserDataDir, { recursive: true, force: true });
+  });
+
+  it('registers theme sync IPC handler, validates sender & payload, and cleans up on dispose', async () => {
+    const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-pc-shell-theme-'));
+    const handlers = new Map<string, (event: unknown, ...args: unknown[]) => Promise<unknown>>();
+    const syncCalls: Array<{ mode: string; resolved: string; hasWin: boolean }> = [];
+    let mainWin: ReturnType<typeof createFakeShellWindow> | null = null;
+
+    const shell = createPcAppShell({
+      platform: 'darwin',
+      appName: 'IM.codes',
+      userDataDir,
+      ipcMain: {
+        handle: (channel, handler) => { handlers.set(channel, handler); },
+        removeHandler: (channel) => { handlers.delete(channel); },
+      },
+      onSyncTheme: (mode, resolved, win) => {
+        syncCalls.push({ mode, resolved, hasWin: Boolean(win) });
+        win?.setBackgroundColor?.(resolved === 'light' ? '#f8fafc' : '#0a0e1a');
+      },
+      createMainWindow: (opts) => {
+        const win = createFakeShellWindow({ webPreferences: opts.webPreferences });
+        win.setBackgroundColor = vi.fn();
+        mainWin = win;
+        return win;
+      },
+      createPromptWindow: () => { throw new Error('unused'); },
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: async () => ({ response: 0 }),
+    });
+
+    await shell.addAndSelectServer('https://app.im.codes');
+    const trustedFrame = { url: 'https://app.im.codes/' };
+    Object.assign(mainWin!.webContents, { mainFrame: trustedFrame });
+    const handler = handlers.get(PC_APP_THEME_CHANNELS.syncTheme);
+    expect(handler).toBeTypeOf('function');
+
+    // Trusted sender & valid payload invokes onSyncTheme + setBackgroundColor
+    expect(await handler!({ sender: mainWin!.webContents, senderFrame: trustedFrame }, { mode: 'light', resolved: 'light' })).toBe(true);
+    expect(await handler!({ sender: mainWin!.webContents, senderFrame: trustedFrame }, { mode: 'system', resolved: 'dark' })).toBe(true);
+    expect(syncCalls).toEqual([
+      { mode: 'light', resolved: 'light', hasWin: true },
+      { mode: 'system', resolved: 'dark', hasWin: true },
+    ]);
+    expect(mainWin!.setBackgroundColor).toHaveBeenNthCalledWith(1, '#f8fafc');
+    expect(mainWin!.setBackgroundColor).toHaveBeenNthCalledWith(2, '#0a0e1a');
+
+    // Untrusted sender or invalid payload is rejected without calling onSyncTheme
+    expect(await handler!({ sender: {}, senderFrame: trustedFrame }, { mode: 'light', resolved: 'light' })).toBe(false);
+    expect(await handler!({ sender: mainWin!.webContents, senderFrame: { url: 'https://evil.example/' } }, { mode: 'light', resolved: 'light' })).toBe(false);
+    expect(await handler!({ sender: mainWin!.webContents, senderFrame: trustedFrame }, { mode: 'bogus', resolved: 'light' })).toBe(false);
+    expect(await handler!({ sender: mainWin!.webContents, senderFrame: trustedFrame }, { mode: 'light', resolved: 'blue' })).toBe(false);
+    expect(await handler!({ sender: mainWin!.webContents, senderFrame: trustedFrame }, null)).toBe(false);
+    expect(syncCalls).toHaveLength(2);
+
+    await shell.dispose();
+    expect(handlers.has(PC_APP_THEME_CHANNELS.syncTheme)).toBe(false);
+    rmSync(userDataDir, { recursive: true, force: true });
   });
 });

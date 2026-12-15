@@ -143,7 +143,7 @@ function InputWithHistory({ value, onValue, history, historyLabelKey, placeholde
           style={{
             position: 'absolute', top: '100%', left: 0, right: 0, zIndex: 20, margin: '2px 0 0', padding: 4,
             listStyle: 'none', maxHeight: 180, overflowY: 'auto',
-            background: '#14181f', border: '1px solid rgba(255, 255, 255, 0.16)', borderRadius: 6, boxShadow: '0 8px 20px rgba(0,0,0,0.48)',
+            background: 'var(--light-bg-elevated, #14181f)', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.16))', borderRadius: 6, boxShadow: '0 8px 20px rgba(0,0,0,0.48)',
           }}
         >
           {history.map((item, index) => (
@@ -155,7 +155,7 @@ function InputWithHistory({ value, onValue, history, historyLabelKey, placeholde
               onMouseEnter={() => setActiveIndex(index)}
               style={{
                 padding: '4px 8px', borderRadius: 4, cursor: 'pointer', fontSize: 12,
-                color: '#e2e8f0', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
+                color: 'var(--light-text, #e2e8f0)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
                 background: index === activeIndex ? 'rgba(255, 255, 255, 0.10)' : 'transparent',
               }}
             >
@@ -463,15 +463,15 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
           minHeight: 0,
           padding: 24,
           textAlign: 'center',
-          color: '#cbd5e1',
-          background: '#080b10',
+          color: 'var(--light-text-secondary, #cbd5e1)',
+          background: 'var(--light-bg, #080b10)',
         }}
       >
         <div style={{ fontSize: 32 }}>🖥️</div>
-        <div style={{ fontSize: 15, fontWeight: 600, color: '#f1f5f9' }}>
+        <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--light-text, #f1f5f9)' }}>
           {t('localWebPreview.appRequiredTitle')}
         </div>
-        <div style={{ maxWidth: 380, fontSize: 13, lineHeight: 1.55, color: '#94a3b8' }}>
+        <div style={{ maxWidth: 380, fontSize: 13, lineHeight: 1.55, color: 'var(--light-text-muted, #94a3b8)' }}>
           {t('localWebPreview.appRequiredDesc')}
         </div>
         <a
@@ -492,12 +492,12 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
     : t('localWebPreview.empty');
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: collapsed ? 0 : 8, height: '100%', minHeight: 0, padding: collapsed ? 0 : 10, color: '#cbd5e1' }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: collapsed ? 0 : 8, height: '100%', minHeight: 0, padding: collapsed ? 0 : 10, color: 'var(--light-text-secondary, #cbd5e1)' }}>
       {!collapsed && (
         <>
           <form onSubmit={handleSubmit} style={{ display: 'grid', gridTemplateColumns: '88px 1fr auto', gap: 8, alignItems: 'end' }}>
             <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
-              <span style={{ fontSize: 11, color: '#94a3b8' }}>{t('localWebPreview.port')}</span>
+              <span style={{ fontSize: 11, color: 'var(--light-text-muted, #94a3b8)' }}>{t('localWebPreview.port')}</span>
               <InputWithHistory
                 value={portText}
                 onValue={setPortText}
@@ -508,7 +508,7 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
               />
             </label>
             <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
-              <span style={{ fontSize: 11, color: '#94a3b8' }}>{t('localWebPreview.path')}</span>
+              <span style={{ fontSize: 11, color: 'var(--light-text-muted, #94a3b8)' }}>{t('localWebPreview.path')}</span>
               <InputWithHistory
                 value={pathText}
                 onValue={setPathText}
@@ -554,7 +554,7 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
             <button class="btn btn-secondary" type="button" onClick={handleClosePreview} disabled={!preview && !loading}>
               {t('localWebPreview.closePreview')}
             </button>
-            <span style={{ fontSize: 11, color: '#64748b' }}>
+            <span style={{ fontSize: 11, color: 'var(--light-text-muted, #64748b)' }}>
               {preview ? preview.previewUrl : t('localWebPreview.sandboxNote')}
             </span>
           </div>
@@ -568,7 +568,7 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
       )}
 
       {collapsed && (
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '4px 8px', background: '#14181f', borderBottom: '1px solid rgba(255, 255, 255, 0.09)', flexShrink: 0 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '4px 8px', background: 'var(--light-bg-elevated, #14181f)', borderBottom: '1px solid var(--light-border, rgba(255, 255, 255, 0.09))', flexShrink: 0 }}>
           <button
             class="btn btn-secondary"
             type="button"
@@ -594,18 +594,18 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
           <button class="btn btn-secondary" type="button" onClick={() => void openPreview(true)} disabled={!isReady || loading} style={{ padding: '2px 8px', fontSize: 11 }}>
             {t('localWebPreview.refresh')}
           </button>
-          <span style={{ flex: 1, fontSize: 11, color: '#64748b', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          <span style={{ flex: 1, fontSize: 11, color: 'var(--light-text-muted, #64748b)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
             {preview ? preview.previewUrl : `:${portText}${pathText !== '/' ? pathText : ''}`}
           </span>
-          <button onClick={() => setCollapsed(false)} style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', fontSize: 14, padding: '2px 4px' }} title={t('remote_desktop.expand_toolbar')}>▾</button>
+          <button onClick={() => setCollapsed(false)} style={{ background: 'none', border: 'none', color: 'var(--light-text-muted, #94a3b8)', cursor: 'pointer', fontSize: 14, padding: '2px 4px' }} title={t('remote_desktop.expand_toolbar')}>▾</button>
         </div>
       )}
 
-      <div style={{ flex: 1, minHeight: 0, position: 'relative', background: '#080b10', border: collapsed ? 'none' : '1px solid rgba(255, 255, 255, 0.12)', borderRadius: collapsed ? 0 : 8, overflow: 'hidden' }}>
+      <div style={{ flex: 1, minHeight: 0, position: 'relative', background: 'var(--light-bg, #080b10)', border: collapsed ? 'none' : '1px solid rgba(255, 255, 255, 0.12)', borderRadius: collapsed ? 0 : 8, overflow: 'hidden' }}>
         {!collapsed && preview && (
           <button
             onClick={() => setCollapsed(true)}
-            style={{ position: 'absolute', top: 4, right: 4, zIndex: 10, background: 'rgba(20,24,31,0.78)', border: '1px solid rgba(255,255,255,0.14)', borderRadius: 4, color: '#94a3b8', cursor: 'pointer', fontSize: 12, padding: '2px 6px', lineHeight: 1 }}
+            style={{ position: 'absolute', top: 4, right: 4, zIndex: 10, background: 'rgba(20,24,31,0.78)', border: '1px solid var(--light-border, rgba(255,255,255,0.14))', borderRadius: 4, color: 'var(--light-text-muted, #94a3b8)', cursor: 'pointer', fontSize: 12, padding: '2px 6px', lineHeight: 1 }}
             title={t('remote_desktop.collapse_toolbar')}
           >▴</button>
         )}
@@ -616,18 +616,18 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
             src={preview.previewUrl}
             title={t('localWebPreview.title')}
             referrerPolicy="no-referrer"
-            style={{ width: '100%', height: '100%', border: 'none', background: '#080b10' }}
+            style={{ width: '100%', height: '100%', border: 'none', background: 'var(--light-bg, #080b10)' }}
             onLoad={() => setIframeLoaded(true)}
           />
         ) : (
-          <div style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'center', justifyContent: 'center', color: '#64748b', textAlign: 'center', padding: 24 }}>
+          <div style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'center', justifyContent: 'center', color: 'var(--light-text-muted, #64748b)', textAlign: 'center', padding: 24 }}>
             <div style={{ fontSize: 28 }}>🌐</div>
             <div style={{ maxWidth: 360, fontSize: 13, lineHeight: 1.5 }}>{previewStatus}</div>
           </div>
         )}
 
         {preview && !iframeLoaded && (
-          <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#080b10', color: '#94a3b8', pointerEvents: 'none' }}>
+          <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--light-bg, #080b10)', color: 'var(--light-text-muted, #94a3b8)', pointerEvents: 'none' }}>
             {t('localWebPreview.opening')}
           </div>
         )}
