@@ -795,7 +795,8 @@ jobs:
           ./scripts/ci-apt-hardening.sh
           sudo apt-get update
           sudo apt-get install -y musl-tools
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust-toolchain
         with:
           targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
@@ -2355,7 +2356,8 @@ jobs:
           echo "IMCODES_MACOS_NOTARY_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
           printf '%s' "$IMCODES_MACOS_NOTARY_KEY_BASE64" | base64 --decode > "$KEY_PATH"
           chmod 600 "$KEY_PATH"
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust-toolchain
         with:
           targets: ${{ matrix.rust_target }}
       - uses: Swatinem/rust-cache@v2

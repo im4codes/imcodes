@@ -1,0 +1,457 @@
+#!/usr/bin/env bash
+# Shared setup/cache/retry helper for .github/actions/setup-rust-toolchain.
+# Designed to run in Bash 3.2+ across Linux, macOS, and Windows Git Bash.
+set -euo pipefail
+
+unset RUSTUP_TOOLCHAIN || true
+
+is_windows_shell() {
+  case "$(uname -s 2>/dev/null || true)" in
+    MINGW*|MSYS*|CYGWIN*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+to_posix_path() {
+  local p="${1:-}"
+  if [ -z "$p" ]; then
+    printf ''
+    return 0
+  fi
+  if is_windows_shell && command -v cygpath >/dev/null 2>&1; then
+    cygpath -u "$p"
+  else
+    printf '%s' "$p"
+  fi
+}
+
+to_host_path() {
+  local p="${1:-}"
+  if [ -z "$p" ]; then
+    printf ''
+    return 0
+  fi
+  if is_windows_shell && command -v cygpath >/dev/null 2>&1; then
+    cygpath -w "$p"
+  else
+    printf '%s' "$p"
+  fi
+}
+
+to_cache_path() {
+  local p="${1:-}"
+  if [ -z "$p" ]; then
+    printf ''
+    return 0
+  fi
+  if is_windows_shell && command -v cygpath >/dev/null 2>&1; then
+    cygpath -m "$p"
+  else
+    printf '%s' "$p"
+  fi
+}
+
+is_dir_writable_or_creatable() {
+  local dir="$1"
+  if [ -d "$dir" ]; then
+    [ -w "$dir" ] && return 0 || return 1
+  fi
+  local parent
+  parent="$(dirname "$dir")"
+  while [ "$parent" != "/" ] && [ "$parent" != "." ] && [ ! -d "$parent" ]; do
+    parent="$(dirname "$parent")"
+  done
+  [ -d "$parent" ] && [ -w "$parent" ]
+}
+
+resolve_base_home_posix() {
+  if is_windows_shell && [ -n "${USERPROFILE:-}" ]; then
+    to_posix_path "$USERPROFILE"
+    return 0
+  fi
+  printf '%s' "${HOME}"
+}
+
+resolve_homes() {
+  local base_home_posix
+  base_home_posix="$(resolve_base_home_posix)"
+
+  local candidate_rustup=""
+  if [ -n "${META_RUSTUP_HOME_HOST:-}" ]; then
+    candidate_rustup="$(to_posix_path "$META_RUSTUP_HOME_HOST")"
+  elif [ -n "${RUSTUP_HOME:-}" ]; then
+    candidate_rustup="$(to_posix_path "$RUSTUP_HOME")"
+  fi
+  if [ -n "$candidate_rustup" ] && is_dir_writable_or_creatable "$candidate_rustup"; then
+    RUSTUP_HOME_POSIX="$candidate_rustup"
+  else
+    RUSTUP_HOME_POSIX="${base_home_posix}/.rustup"
+  fi
+
+  local candidate_cargo=""
+  if [ -n "${META_CARGO_HOME_HOST:-}" ]; then
+    candidate_cargo="$(to_posix_path "$META_CARGO_HOME_HOST")"
+  elif [ -n "${CARGO_HOME:-}" ]; then
+    candidate_cargo="$(to_posix_path "$CARGO_HOME")"
+  fi
+  if [ -n "$candidate_cargo" ] && is_dir_writable_or_creatable "$candidate_cargo"; then
+    CARGO_HOME_POSIX="$candidate_cargo"
+  else
+    CARGO_HOME_POSIX="${base_home_posix}/.cargo"
+  fi
+
+  RUSTUP_HOME_HOST="$(to_host_path "$RUSTUP_HOME_POSIX")"
+  CARGO_HOME_HOST="$(to_host_path "$CARGO_HOME_POSIX")"
+  RUSTUP_HOME_CACHE="$(to_cache_path "$RUSTUP_HOME_POSIX")"
+  CARGO_BIN_POSIX="${CARGO_HOME_POSIX}/bin"
+  CARGO_BIN_HOST="$(to_host_path "$CARGO_BIN_POSIX")"
+
+  export RUSTUP_HOME="$RUSTUP_HOME_HOST"
+  export CARGO_HOME="$CARGO_HOME_HOST"
+  export PATH="${CARGO_BIN_POSIX}:${HOME}/.cargo/bin:${PATH}"
+}
+
+normalize_toolchain() {
+  local tc="${1:-}"
+  tc="$(printf '%s' "$tc" | tr -d '\r\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+  if [ -z "$tc" ]; then
+    tc="1.100.1"
+  fi
+  printf '%s' "$tc"
+}
+
+normalize_targets_lines() {
+  local raw="${1:-}"
+  if [ -z "${raw//[[:space:],]/}" ]; then
+    return 0
+  fi
+  printf '%s\n' "$raw" | tr ',[:space:]' '\n' | sed '/^$/d' | LC_ALL=C sort -u
+}
+
+sleep_for_retry() {
+  local attempt="$1"
+  local raw_delays="${IMCODES_RUSTUP_RETRY_DELAYS:-5 10 20 30}"
+  local delays=()
+  local item
+  for item in $raw_delays; do
+    delays+=("$item")
+  done
+  if [ "${#delays[@]}" -eq 0 ]; then
+    sleep 5
+    return 0
+  fi
+  local idx=$(( attempt - 1 ))
+  if [ "$idx" -ge "${#delays[@]}" ]; then
+    idx=$(( ${#delays[@]} - 1 ))
+  fi
+  local delay="${delays[$idx]}"
+  if [ "$delay" != "0" ] && [ -n "$delay" ]; then
+    sleep "$delay"
+  fi
+}
+
+run_with_optional_timeout() {
+  local limit="${IMCODES_RUSTUP_ATTEMPT_TIMEOUT_SECONDS:-300}"
+  case "$limit" in
+    ''|*[!0-9]*) limit=300 ;;
+  esac
+  if [ "$limit" -gt 0 ] && command -v timeout >/dev/null 2>&1; then
+    timeout --kill-after=15 "$limit" "$@"
+  else
+    "$@"
+  fi
+}
+
+install_rustup_with_retry() {
+  if command -v rustup >/dev/null 2>&1; then
+    return 0
+  fi
+  mkdir -p "$RUSTUP_HOME_POSIX" "$CARGO_HOME_POSIX" "$CARGO_BIN_POSIX"
+
+  local max_attempts="${IMCODES_RUSTUP_MAX_ATTEMPTS:-5}"
+  case "$max_attempts" in ''|*[!0-9]*|0) max_attempts=5 ;; esac
+
+  local attempt=1
+  local status=0
+  while true; do
+    rm -rf "${RUSTUP_HOME_POSIX}/tmp"
+    echo "rustup not found on PATH; bootstrapping rustup (attempt ${attempt}/${max_attempts})" >&2
+    status=0
+    if is_windows_shell; then
+      local init_exe="${RUNNER_TEMP:-/tmp}/rustup-init-$$.exe"
+      if run_with_optional_timeout curl --proto '=https' --tlsv1.2 -fsSL -o "$init_exe" https://win.rustup.rs/x86_64; then
+        run_with_optional_timeout "$init_exe" -y --no-modify-path --profile minimal --default-toolchain none || status=$?
+      else
+        status=$?
+      fi
+      rm -f "$init_exe" || true
+    else
+      run_with_optional_timeout bash -c \
+        'curl --proto "=https" --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain none' \
+        || status=$?
+    fi
+    if [ "$status" -eq 0 ] && command -v rustup >/dev/null 2>&1; then
+      return 0
+    fi
+    if [ "$attempt" -ge "$max_attempts" ]; then
+      echo "Failed to install rustup after ${max_attempts} attempts (exit ${status})." >&2
+      return "${status:-1}"
+    fi
+    sleep_for_retry "$attempt"
+    attempt=$(( attempt + 1 ))
+  done
+}
+
+resolve_installed_toolchain() {
+  local tc="$1"
+  local list_out
+  list_out="$(rustup toolchain list 2>/dev/null || true)"
+  if [ -z "$list_out" ]; then
+    return 0
+  fi
+  printf '%s\n' "$list_out" | awk -v tc="$tc" '
+    {
+      gsub(/^[ \t]+/, "", $0)
+      sub(/[ \t].*$/, "", $0)
+      if ($0 == tc) {
+        exact = $0
+        exit
+      }
+      if (!pref && index($0, tc "-") == 1) {
+        pref = $0
+      }
+    }
+    END {
+      if (exact != "") print exact
+      else if (pref != "") print pref
+    }
+  '
+}
+
+check_toolchain_ready() {
+  local tc="$1"
+  shift
+  local targets=("$@")
+  local resolved
+  resolved="$(resolve_installed_toolchain "$tc")"
+  if [ -z "$resolved" ]; then
+    return 1
+  fi
+  if ! rustc "+${resolved}" --version >/dev/null 2>&1; then
+    return 2
+  fi
+  if ! cargo "+${resolved}" --version >/dev/null 2>&1; then
+    return 2
+  fi
+  if [ "${#targets[@]}" -gt 0 ]; then
+    local installed_targets
+    if ! installed_targets="$(rustup target list --toolchain "$resolved" --installed 2>/dev/null)"; then
+      return 2
+    fi
+    local target
+    for target in "${targets[@]}"; do
+      if ! printf '%s\n' "$installed_targets" | grep -Fxq "$target"; then
+        return 3
+      fi
+    done
+  fi
+  printf '%s' "$resolved"
+  return 0
+}
+
+clean_corrupt_toolchain_dirs() {
+  local tc="$1"
+  if [ -z "$tc" ]; then
+    return 0
+  fi
+  rm -rf "${RUSTUP_HOME_POSIX}/toolchains/${tc}" "${RUSTUP_HOME_POSIX}/toolchains/${tc}-"* 2>/dev/null || true
+}
+
+cmd_meta() {
+  resolve_homes
+  install_rustup_with_retry
+
+  local tc
+  tc="$(normalize_toolchain "${INPUT_TOOLCHAIN:-}")"
+
+  local target_lines
+  target_lines="$(normalize_targets_lines "${INPUT_TARGETS:-}")"
+
+  local targets_space=""
+  local targets_key=""
+  local line
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    if [ -z "$targets_space" ]; then
+      targets_space="$line"
+      targets_key="$line"
+    else
+      targets_space="${targets_space} ${line}"
+      targets_key="${targets_key}-${line}"
+    fi
+  done <<< "$target_lines"
+
+  if [ -z "$targets_key" ]; then
+    targets_key="host"
+  fi
+
+  local toolchain_cache_path="${RUSTUP_HOME_CACHE}/toolchains/${tc}-*"
+  mkdir -p "${RUSTUP_HOME_POSIX}/toolchains"
+
+  if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    {
+      printf 'toolchain=%s\n' "$tc"
+      printf 'targets=%s\n' "$targets_space"
+      printf 'targets_key=%s\n' "$targets_key"
+      printf 'rustup_home_host=%s\n' "$RUSTUP_HOME_HOST"
+      printf 'cargo_home_host=%s\n' "$CARGO_HOME_HOST"
+      printf 'toolchain_cache_path=%s\n' "$toolchain_cache_path"
+    } >> "$GITHUB_OUTPUT"
+  fi
+}
+
+cmd_install_or_verify() {
+  resolve_homes
+  if ! command -v rustup >/dev/null 2>&1; then
+    install_rustup_with_retry
+  fi
+
+  local tc
+  tc="$(normalize_toolchain "${INPUT_TOOLCHAIN:-}")"
+
+  local targets=()
+  local target_lines
+  target_lines="$(normalize_targets_lines "${INPUT_TARGETS:-}")"
+  local line
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    targets+=("$line")
+  done <<< "$target_lines"
+
+  local resolved=""
+  local ready_rc=0
+  if [ "${#targets[@]}" -gt 0 ]; then
+    resolved="$(check_toolchain_ready "$tc" "${targets[@]}")" || ready_rc=$?
+  else
+    resolved="$(check_toolchain_ready "$tc")" || ready_rc=$?
+  fi
+
+  if [ "$ready_rc" -eq 0 ] && [ -n "$resolved" ]; then
+    echo "Using cached/local Rust toolchain ${resolved} (cache-hit=${CACHE_HIT:-unknown}); skipping rustup toolchain install."
+    rustup default "$resolved"
+    return 0
+  fi
+
+  if [ "$ready_rc" -eq 2 ]; then
+    echo "Cached/local Rust toolchain ${tc} appears incomplete or corrupted; cleaning before reinstall." >&2
+    clean_corrupt_toolchain_dirs "$tc"
+  fi
+
+  local install_cmd=(rustup toolchain install "$tc" --profile minimal --no-self-update --force-non-host)
+  if [ "${#targets[@]}" -gt 0 ]; then
+    local t
+    for t in "${targets[@]}"; do
+      install_cmd+=(--target "$t")
+    done
+  fi
+
+  local max_attempts="${IMCODES_RUSTUP_MAX_ATTEMPTS:-5}"
+  case "$max_attempts" in ''|*[!0-9]*|0) max_attempts=5 ;; esac
+
+  local attempt=1
+  local status=0
+  while true; do
+    rm -rf "${RUSTUP_HOME_POSIX}/tmp"
+    echo "Installing Rust toolchain ${tc} (attempt ${attempt}/${max_attempts}): ${install_cmd[*]}"
+    status=0
+    run_with_optional_timeout "${install_cmd[@]}" || status=$?
+    if [ "$status" -eq 0 ]; then
+      ready_rc=0
+      if [ "${#targets[@]}" -gt 0 ]; then
+        resolved="$(check_toolchain_ready "$tc" "${targets[@]}")" || ready_rc=$?
+      else
+        resolved="$(check_toolchain_ready "$tc")" || ready_rc=$?
+      fi
+      if [ "$ready_rc" -eq 0 ] && [ -n "$resolved" ]; then
+        rustup default "$resolved"
+        return 0
+      fi
+      status=1
+      echo "Rust toolchain ${tc} failed post-install verification (ready_rc=${ready_rc})." >&2
+      if [ "$ready_rc" -eq 2 ]; then
+        clean_corrupt_toolchain_dirs "$tc"
+      fi
+    else
+      echo "rustup toolchain install failed on attempt ${attempt} (exit ${status})." >&2
+    fi
+
+    if [ "$attempt" -ge "$max_attempts" ]; then
+      echo "Giving up installing Rust toolchain ${tc} after ${max_attempts} attempts." >&2
+      return "$status"
+    fi
+    sleep_for_retry "$attempt"
+    attempt=$(( attempt + 1 ))
+  done
+}
+
+cmd_export_env() {
+  resolve_homes
+
+  local tc
+  tc="$(normalize_toolchain "${INPUT_TOOLCHAIN:-}")"
+
+  local targets=()
+  local target_lines
+  target_lines="$(normalize_targets_lines "${INPUT_TARGETS:-}")"
+  local line
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    targets+=("$line")
+  done <<< "$target_lines"
+
+  if [ -n "${GITHUB_ENV:-}" ]; then
+    {
+      printf 'CARGO_INCREMENTAL=0\n'
+      printf 'CARGO_TERM_COLOR=always\n'
+      printf 'CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse\n'
+      printf 'CARGO_HTTP_MULTIPLEXING=false\n'
+      printf 'CARGO_HOME=%s\n' "$CARGO_HOME_HOST"
+      printf 'RUSTUP_HOME=%s\n' "$RUSTUP_HOME_HOST"
+    } >> "$GITHUB_ENV"
+  fi
+
+  if [ -n "${GITHUB_PATH:-}" ]; then
+    printf '%s\n' "$CARGO_BIN_HOST" >> "$GITHUB_PATH"
+  fi
+
+  rustc --version --verbose
+  cargo --version
+  local installed_targets
+  installed_targets="$(rustup target list --installed)"
+  printf '%s\n' "$installed_targets"
+
+  if [ "${#targets[@]}" -gt 0 ]; then
+    local target
+    for target in "${targets[@]}"; do
+      if ! printf '%s\n' "$installed_targets" | grep -Fxq "$target"; then
+        echo "Expected Rust target ${target} for toolchain ${tc} is not installed." >&2
+        exit 1
+      fi
+    done
+  fi
+}
+
+main() {
+  local subcommand="${1:-}"
+  case "$subcommand" in
+    meta) cmd_meta ;;
+    install-or-verify) cmd_install_or_verify ;;
+    export-env) cmd_export_env ;;
+    *)
+      echo "Usage: setup-rust-toolchain.sh <meta|install-or-verify|export-env>" >&2
+      exit 2
+      ;;
+  esac
+}
+
+main "$@"

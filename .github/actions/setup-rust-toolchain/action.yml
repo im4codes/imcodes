@@ -1,0 +1,73 @@
+name: Setup Rust Toolchain
+description: >
+  Caches a pinned Rust toolchain in actions/cache@v4, avoids network queries on cache hits, retries transient
+  network/checksum failures when downloading missing toolchains or targets, and exports Cargo CI environment variables.
+inputs:
+  toolchain:
+    description: Pinned Rust toolchain version to install and cache.
+    required: false
+    default: '1.100.1'
+  targets:
+    description: Optional comma- or whitespace-separated Rust target triples to install and verify.
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Resolve Rust toolchain paths and cache key
+      id: meta
+      shell: bash
+      env:
+        INPUT_TOOLCHAIN: ${{ inputs.toolchain }}
+        INPUT_TARGETS: ${{ inputs.targets }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        ACTION_DIR="$ACTION_PATH"
+        if command -v cygpath >/dev/null 2>&1; then
+          case "$(uname -s 2>/dev/null || true)" in
+            MINGW*|MSYS*|CYGWIN*) ACTION_DIR="$(cygpath -u "$ACTION_DIR")" ;;
+          esac
+        fi
+        bash "$ACTION_DIR/setup-rust-toolchain.sh" meta
+    - name: Cache Rustup toolchain
+      id: rustup_cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.meta.outputs.toolchain_cache_path }}
+        key: rustup-${{ runner.os }}-${{ runner.arch }}-${{ steps.meta.outputs.toolchain }}-${{ steps.meta.outputs.targets_key }}-v1
+    - name: Verify cached toolchain or install with network retry
+      shell: bash
+      env:
+        INPUT_TOOLCHAIN: ${{ steps.meta.outputs.toolchain }}
+        INPUT_TARGETS: ${{ steps.meta.outputs.targets }}
+        META_RUSTUP_HOME_HOST: ${{ steps.meta.outputs.rustup_home_host }}
+        META_CARGO_HOME_HOST: ${{ steps.meta.outputs.cargo_home_host }}
+        CACHE_HIT: ${{ steps.rustup_cache.outputs.cache-hit }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        ACTION_DIR="$ACTION_PATH"
+        if command -v cygpath >/dev/null 2>&1; then
+          case "$(uname -s 2>/dev/null || true)" in
+            MINGW*|MSYS*|CYGWIN*) ACTION_DIR="$(cygpath -u "$ACTION_DIR")" ;;
+          esac
+        fi
+        bash "$ACTION_DIR/setup-rust-toolchain.sh" install-or-verify
+    - name: Export Cargo CI env and verify active Rust toolchain
+      shell: bash
+      env:
+        INPUT_TOOLCHAIN: ${{ steps.meta.outputs.toolchain }}
+        INPUT_TARGETS: ${{ steps.meta.outputs.targets }}
+        META_RUSTUP_HOME_HOST: ${{ steps.meta.outputs.rustup_home_host }}
+        META_CARGO_HOME_HOST: ${{ steps.meta.outputs.cargo_home_host }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        ACTION_DIR="$ACTION_PATH"
+        if command -v cygpath >/dev/null 2>&1; then
+          case "$(uname -s 2>/dev/null || true)" in
+            MINGW*|MSYS*|CYGWIN*) ACTION_DIR="$(cygpath -u "$ACTION_DIR")" ;;
+          esac
+        fi
+        bash "$ACTION_DIR/setup-rust-toolchain.sh" export-env

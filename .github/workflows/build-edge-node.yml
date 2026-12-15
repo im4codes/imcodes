@@ -70,7 +70,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y musl-tools
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: ./.github/actions/setup-rust-toolchain
         with:
           targets: ${{ matrix.rust_targets }}
       - uses: Swatinem/rust-cache@v2
@@ -172,7 +172,7 @@ jobs:
           printf '%s' "$IMCODES_MACOS_NOTARY_KEY_BASE64" | base64 --decode > "$KEY_PATH"
           chmod 600 "$KEY_PATH"
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: ./.github/actions/setup-rust-toolchain
         with:
           targets: ${{ matrix.rust_target }}
       - uses: Swatinem/rust-cache@v2
