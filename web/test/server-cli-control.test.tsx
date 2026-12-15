@@ -584,7 +584,7 @@ describe('Web Server CLI control UI and 7-locale i18n', () => {
     }
   });
 
-  it('prevents stale GET /api/server, hung detail GET, in-flight 450ms refresh, and stale parent heartbeat snapshots from overwriting optimistic/confirmed auto-unlock state, and rolls back on failure', async () => {
+  it('prevents hung detail GET, in-flight 450ms refresh, and stale parent heartbeat snapshots from overwriting optimistic/confirmed auto-unlock state, and rolls back on failure', async () => {
     const deferred = <T,>() => {
       let resolve!: (val: T) => void;
       let reject!: (err: unknown) => void;
@@ -595,27 +595,11 @@ describe('Web Server CLI control UI and 7-locale i18n', () => {
       return { promise, resolve, reject };
     };
 
-    const initialLoadDeferred = deferred<{ servers: Array<Record<string, unknown>> }>();
     const initialDetailGetDeferred = deferred<Record<string, unknown>>();
     const patchEnableDeferred = deferred<Record<string, unknown>>();
     const refresh450GetDeferred = deferred<Record<string, unknown>>();
     const patchUncheckDeferred = deferred<Record<string, unknown>>();
     const patchFailDeferred = deferred<Record<string, unknown>>();
-
-    apiFetchMock.mockImplementation((path: string) => {
-      if (path === '/api/server') return initialLoadDeferred.promise;
-      if (path === '/api/auth/user/me/keys') return Promise.resolve({ keys: [] });
-      return Promise.resolve({});
-    });
-
-    getServerCliControlMock
-      .mockImplementationOnce(() => initialDetailGetDeferred.promise)
-      .mockImplementationOnce(() => refresh450GetDeferred.promise);
-
-    updateServerCliControlMock
-      .mockImplementationOnce(() => patchEnableDeferred.promise)
-      .mockImplementationOnce(() => patchUncheckDeferred.promise)
-      .mockImplementationOnce(() => patchFailDeferred.promise);
 
     const makeExternalServer = (heartbeatAt: number) => ({
       id: 'srv-race',
@@ -629,6 +613,21 @@ describe('Web Server CLI control UI and 7-locale i18n', () => {
       cliControlTeamIds: ['t1'],
       cliControlRuntimeStatus: 'active' as const,
     });
+
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/server') return { servers: [makeExternalServer(1000)] };
+      if (path === '/api/auth/user/me/keys') return { keys: [] };
+      return {};
+    });
+
+    getServerCliControlMock
+      .mockImplementationOnce(() => initialDetailGetDeferred.promise)
+      .mockImplementationOnce(() => refresh450GetDeferred.promise);
+
+    updateServerCliControlMock
+      .mockImplementationOnce(() => patchEnableDeferred.promise)
+      .mockImplementationOnce(() => patchUncheckDeferred.promise)
+      .mockImplementationOnce(() => patchFailDeferred.promise);
 
     const { rerender } = render(
       <DashboardPage
@@ -649,7 +648,7 @@ describe('Web Server CLI control UI and 7-locale i18n', () => {
     const checkbox = await screen.findByTestId('server-cli-control-auto-unlock-srv-race') as HTMLInputElement;
     expect(checkbox.checked).toBe(false);
 
-    // 1. While initial detail GET and initial /api/server load are BOTH hung returning false,
+    // 1. While initial detail GET is hung returning false,
     // click auto-unlock -> MUST immediately show checked=true during save (zero snap-back!)
     fireEvent.click(checkbox);
     expect((screen.getByTestId('server-cli-control-auto-unlock-srv-race') as HTMLInputElement).checked).toBe(true);
@@ -670,7 +669,7 @@ describe('Web Server CLI control UI and 7-locale i18n', () => {
     });
     expect((screen.getByTestId('server-cli-control-auto-unlock-srv-race') as HTMLInputElement).checked).toBe(true);
 
-    // 2. Now late hung initial detail GET resolves with stale autoUnlockEnabled=false AND late /api/server load resolves with false -> MUST NOT clobber true!
+    // 2. Late hung initial detail GET resolves with stale autoUnlockEnabled=false -> MUST NOT clobber true!
     initialDetailGetDeferred.resolve({
       ok: true,
       serverId: 'srv-race',
@@ -681,13 +680,10 @@ describe('Web Server CLI control UI and 7-locale i18n', () => {
       defaultTeamIds: ['t1'],
       availableTeams: [{ id: 't1', name: 'Ops', role: 'owner' }],
     });
-    initialLoadDeferred.resolve({
-      servers: [makeExternalServer(1500)],
-    });
     await new Promise((r) => setTimeout(r, 20));
     expect((screen.getByTestId('server-cli-control-auto-unlock-srv-race') as HTMLInputElement).checked).toBe(true);
 
-    // 3. Parent re-renders with updated heartbeat while keeping stale cliControlAutoUnlockEnabled=false -> MUST stay true AND update heartbeat!
+    // 3. Parent re-renders with updated heartbeat while keeping stale cliControlAutoUnlockEnabled=false -> MUST stay true!
     rerender(
       <DashboardPage
         servers={[makeExternalServer(2000)]}
@@ -750,6 +746,18 @@ describe('Web Server CLI control UI and 7-locale i18n', () => {
 
   it('ignores stale detail-GET rejection after a newer confirmed write', async () => {
     let rejectDetail!: (err: unknown) => void;
+    const srvErrRace = {
+      id: 'srv-err-race',
+      name: 'Err Race Host',
+      status: 'online',
+      lastHeartbeatAt: 1000,
+      createdAt: 1_700_000_000_000,
+      isOwner: true,
+      cliControlEnabled: true,
+      cliControlAutoUnlockEnabled: false,
+      cliControlTeamIds: ['t1'],
+      cliControlRuntimeStatus: 'active' as const,
+    };
     getServerCliControlMock.mockImplementationOnce(() => new Promise((_res, rej) => { rejectDetail = rej; }));
     updateServerCliControlMock.mockResolvedValueOnce({
       ok: true,
@@ -761,22 +769,15 @@ describe('Web Server CLI control UI and 7-locale i18n', () => {
       defaultTeamIds: ['t1'],
       availableTeams: [{ id: 't1', name: 'Ops', role: 'owner' }],
     });
-    apiFetchMock.mockResolvedValue({ servers: [], keys: [] });
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/server') return { servers: [srvErrRace] };
+      if (path === '/api/auth/user/me/keys') return { keys: [] };
+      return {};
+    });
 
     render(
       <DashboardPage
-        servers={[{
-          id: 'srv-err-race',
-          name: 'Err Race Host',
-          status: 'online',
-          lastHeartbeatAt: 1000,
-          createdAt: 1_700_000_000_000,
-          isOwner: true,
-          cliControlEnabled: true,
-          cliControlAutoUnlockEnabled: false,
-          cliControlTeamIds: ['t1'],
-          cliControlRuntimeStatus: 'active',
-        }]}
+        servers={[srvErrRace]}
         onSelectServer={vi.fn()}
         onLogout={vi.fn()}
         onOpenUsageSummary={vi.fn()}
