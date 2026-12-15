@@ -32,8 +32,11 @@ pub const AIDESK_HELPER_SYNC_RETRY_BASE_MS: u64 = 60 * 1000;
 pub const AIDESK_HELPER_SYNC_RETRY_MAX_MS: u64 = 60 * 60 * 1000;
 pub const LEGACY_OCU_APP_AGENT_FLAG: &str = "__open-computer-use-app-agent";
 pub const LEGACY_OCU_SOCKET_FILE_PREFIX: &str = "open-computer-use-agent";
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const LEGACY_OCU_RECLAIM_WAIT_MS: u64 = 2_000;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const LEGACY_OCU_RECLAIM_POLL_MS: u64 = 100;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const LEGACY_OCU_RECLAIM_DEBOUNCE_MS: u64 = 30_000;
 const QUIET_LOG_TICKS: u32 = 12;
 
