@@ -2329,7 +2329,9 @@ async fn async_main(args: Vec<String>) {
         current_exe.clone(),
         shutdown_rx.clone(),
     );
-    let linux_a11y_coord = Arc::new(remote_desktop::linux_desktop::LinuxDesktopA11yCoordination::new());
+    let linux_a11y_coord = Arc::new(
+        remote_desktop::linux_desktop::LinuxDesktopA11yCoordination::from_state_dir(&cfg.state_dir),
+    );
     let macos_refresh_task = macos_aidesk_refresh::spawn_macos_aidesk_app_refresh_task(
         cfg.clone(),
         Arc::clone(&dyn_bridge),

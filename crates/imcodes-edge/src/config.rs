@@ -285,6 +285,7 @@ pub fn current_pid() -> u32 {
     std::process::id()
 }
 
+#[cfg_attr(not(any(not(unix), target_os = "macos")), allow(dead_code))]
 pub(crate) fn read_json_state_file<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return T::default();
@@ -298,6 +299,7 @@ pub(crate) fn read_json_state_file<T: serde::de::DeserializeOwned + Default>(pat
     serde_json::from_str::<T>(&raw).unwrap_or_default()
 }
 
+#[cfg_attr(not(any(not(unix), target_os = "macos")), allow(dead_code))]
 pub(crate) fn write_json_state_file<T: serde::Serialize>(
     path: &Path,
     state: &T,

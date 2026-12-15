@@ -915,7 +915,7 @@ pub async fn run_ws_loop_with_state_and_lock(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub async fn run_ws_loop_with_state_lock_and_warning(
     cfg: EdgeConfig,
     cred_shared: Arc<Mutex<ControlledNodeCredential>>,

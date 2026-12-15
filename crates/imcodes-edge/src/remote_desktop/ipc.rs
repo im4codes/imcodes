@@ -4365,7 +4365,7 @@ pub(crate) async fn accept_uds_worker_with_verifier(
     }
 
     #[allow(dead_code)]
-    fn parse_display_var_number(display: &str) -> Option<u32> {
+    pub(crate) fn parse_display_var_number(display: &str) -> Option<u32> {
         let rest = display.strip_prefix(':')?;
         match rest.split_once('.') {
             Some((num, screen)) => {

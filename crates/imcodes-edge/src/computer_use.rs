@@ -4,12 +4,17 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Map, Value};
-use crate::remote_desktop::linux_desktop::LinuxDesktopA11yCoordination;
+#[cfg(target_os = "linux")]
+use crate::remote_desktop::linux_desktop::should_enable_linux_desktop_a11y_self_heal_env;
+use crate::remote_desktop::linux_desktop::{
+    CachedLinuxDesktopA11yStatus, LinuxDesktopA11yCoordination,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use tokio::sync::OwnedRwLockReadGuard;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
 use tokio::sync::{mpsc, oneshot, watch, Mutex, Semaphore};
@@ -685,21 +690,27 @@ pub struct ComputerUseManager {
 }
 
 struct ActiveDesktopOpGuard {
-    coord: Arc<LinuxDesktopA11yCoordination>,
+    _read_guard: OwnedRwLockReadGuard<()>,
 }
 
-impl ActiveDesktopOpGuard {
-    fn new(coord: &Arc<LinuxDesktopA11yCoordination>) -> Self {
-        coord.active_ocu_ops.fetch_add(1, Ordering::AcqRel);
-        Self {
-            coord: Arc::clone(coord),
+async fn acquire_desktop_op_guard(
+    coord: &Arc<LinuxDesktopA11yCoordination>,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> Result<ActiveDesktopOpGuard, (&'static str, String)> {
+    tokio::select! {
+        _ = wait_cancel_changed(cancel_rx) => {
+            Err(("authority_revoked", "authority_revoked".to_string()))
         }
-    }
-}
-
-impl Drop for ActiveDesktopOpGuard {
-    fn drop(&mut self) {
-        self.coord.active_ocu_ops.fetch_sub(1, Ordering::AcqRel);
+        res = tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            Arc::clone(&coord.desktop_op_gate).read_owned(),
+        ) => {
+            match res {
+                Ok(guard) => Ok(ActiveDesktopOpGuard { _read_guard: guard }),
+                Err(_) => Err(("timeout", "linux_desktop_restarting_timeout".to_string())),
+            }
+        }
     }
 }
 
@@ -734,6 +745,7 @@ impl ComputerUseManager {
         cred_shared: Arc<Mutex<ControlledNodeCredential>>,
     ) -> Self {
         let mut mgr = Self::new();
+        mgr.linux_a11y_coord = Arc::new(LinuxDesktopA11yCoordination::from_state_dir(&state_dir));
         mgr.state_dir = Some(state_dir);
         mgr.cred_shared = Some(cred_shared);
         mgr
@@ -856,7 +868,16 @@ impl ComputerUseManager {
             .await;
         }
         if is_browser_tool(&req.tool) {
-            let _desktop_op_guard = ActiveDesktopOpGuard::new(&self.linux_a11y_coord);
+            let _desktop_op_guard =
+                match acquire_desktop_op_guard(&self.linux_a11y_coord, deadline, &mut cancel_rx)
+                    .await
+                {
+                    Ok(g) => g,
+                    Err(("authority_revoked", msg)) => {
+                        return ComputerUseResultPayload::failure(msg, false);
+                    }
+                    Err((_, msg)) => return ComputerUseResultPayload::failure(msg, true),
+                };
             if req.tool == "browser_close" {
                 let maybe = {
                     let map = match Self::acquire_mutex_with_deadline(
@@ -991,7 +1012,16 @@ impl ComputerUseManager {
         }
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut payload = {
-            let _desktop_op_guard = ActiveDesktopOpGuard::new(&self.linux_a11y_coord);
+            let _desktop_op_guard =
+                match acquire_desktop_op_guard(&self.linux_a11y_coord, deadline, &mut cancel_rx)
+                    .await
+                {
+                    Ok(g) => g,
+                    Err(("authority_revoked", msg)) => {
+                        return ComputerUseResultPayload::failure(msg, false);
+                    }
+                    Err((_, msg)) => return ComputerUseResultPayload::failure(msg, true),
+                };
             self.run_ocu_tool(
                 &req.tool,
                 &req.arguments,
@@ -1470,12 +1500,14 @@ impl ComputerUseManager {
         tool: &str,
         payload: &mut ComputerUseResultPayload,
     ) {
+        if !should_enable_linux_desktop_a11y_self_heal_env() {
+            return;
+        }
         let (Some(state_dir), Some(bridge)) =
             (self.state_dir.as_ref(), self.remote_desktop_bridge.as_ref())
         else {
             return;
         };
-        let state_dir_check = state_dir.clone();
         let state_dir_run = state_dir.clone();
         let bridge_run = Arc::clone(bridge);
         let coord_run = Arc::clone(&self.linux_a11y_coord);
@@ -1483,11 +1515,7 @@ impl ComputerUseManager {
             tool,
             payload,
             &self.linux_a11y_coord,
-            || {
-                crate::remote_desktop::linux_desktop::peek_linux_desktop_a11y_repair_eligibility(
-                    &state_dir_check,
-                )
-            },
+            true,
             move |coord| {
                 tokio::spawn(async move {
                     struct ResetInFlight(Arc<LinuxDesktopA11yCoordination>);
@@ -1591,29 +1619,31 @@ fn append_ocu_diagnostic_note(payload: &mut ComputerUseResultPayload, note: &str
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn trigger_linux_desktop_a11y_self_heal_with<FElig, FSpawn>(
+pub(crate) fn trigger_linux_desktop_a11y_self_heal_with<FSpawn>(
     tool: &str,
     payload: &mut ComputerUseResultPayload,
     coord: &Arc<LinuxDesktopA11yCoordination>,
-    check_eligibility: FElig,
+    enabled: bool,
     spawn_repair: FSpawn,
 ) -> bool
 where
-    FElig: FnOnce() -> crate::remote_desktop::linux_desktop::LinuxDesktopA11yRepairEligibility,
     FSpawn: FnOnce(Arc<LinuxDesktopA11yCoordination>),
 {
-    use crate::remote_desktop::linux_desktop::LinuxDesktopA11yRepairEligibility;
-
+    if !enabled {
+        return false;
+    }
     if tool != "accessibility_tree" && tool != "get_app_state" {
         return false;
     }
     if !is_linux_at_spi_accessibility_failure(payload) {
         return false;
     }
-    match check_eligibility() {
-        LinuxDesktopA11yRepairEligibility::NotApplicable
-        | LinuxDesktopA11yRepairEligibility::AlreadyRepaired => false,
-        LinuxDesktopA11yRepairEligibility::CapReached {
+    match coord.peek_cached_status() {
+        CachedLinuxDesktopA11yStatus::NotApplicable
+        | CachedLinuxDesktopA11yStatus::AlreadyRepaired {
+            version: crate::remote_desktop::linux_desktop::LINUX_DESKTOP_A11Y_VERSION,
+        } => false,
+        CachedLinuxDesktopA11yStatus::CapReached {
             last_reason,
             manual_hint,
         } => {
@@ -1630,7 +1660,8 @@ where
             );
             false
         }
-        LinuxDesktopA11yRepairEligibility::Eligible => {
+        CachedLinuxDesktopA11yStatus::Unknown
+        | CachedLinuxDesktopA11yStatus::AlreadyRepaired { .. } => {
             if coord
                 .repair_in_flight
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -1642,7 +1673,7 @@ where
                 spawn_repair(Arc::clone(coord));
                 append_ocu_diagnostic_note(
                     payload,
-                    "[imcodes] Legacy managed Linux desktop missing AT-SPI2/D-Bus; background self-heal triggered (applies once idle — retry shortly).",
+                    "[imcodes] Legacy managed Linux desktop missing AT-SPI2/D-Bus; background self-heal check triggered (applies once idle — retry shortly).",
                 );
                 true
             } else {
@@ -16933,10 +16964,8 @@ done
         assert_eq!(win_single_inactive_title.window_title.as_deref(), Some("Notes, inactive (hidden) draft"));
     }
 
-    #[test]
-    fn at_spi_failure_classifier_and_ocu_self_heal_trigger_behave_accurately() {
-        use crate::remote_desktop::linux_desktop::LinuxDesktopA11yRepairEligibility;
-
+    #[tokio::test]
+    async fn at_spi_failure_classifier_ocu_gate_and_nonblocking_trigger_behave_accurately() {
         assert!(is_linux_at_spi_accessibility_failure(
             &ComputerUseResultPayload::failure("Failed to connect to AT-SPI2 bus", false)
         ));
@@ -16962,6 +16991,20 @@ done
         let coord = Arc::new(LinuxDesktopA11yCoordination::new());
         let spawned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
+        // 0. Disabled / isolated mode (IMCODES_HOME or skip env) -> NEVER spawns
+        let mut disabled_payload = ComputerUseResultPayload::failure("AT-SPI missing", false);
+        let sp0 = Arc::clone(&spawned);
+        assert!(!trigger_linux_desktop_a11y_self_heal_with(
+            "accessibility_tree",
+            &mut disabled_payload,
+            &coord,
+            false,
+            move |_| {
+                sp0.fetch_add(1, Ordering::AcqRel);
+            },
+        ));
+        assert_eq!(spawned.load(Ordering::Acquire), 0);
+
         // 1. Non-a11y tool (click) does NOT trigger self-heal
         let mut click_payload = ComputerUseResultPayload::failure("AT-SPI bus missing", false);
         let sp1 = Arc::clone(&spawned);
@@ -16969,31 +17012,33 @@ done
             "click",
             &mut click_payload,
             &coord,
-            || LinuxDesktopA11yRepairEligibility::Eligible,
+            true,
             move |_| {
                 sp1.fetch_add(1, Ordering::AcqRel);
             },
         ));
         assert_eq!(spawned.load(Ordering::Acquire), 0);
 
-        // 2. accessibility_tree AT-SPI failure when eligible triggers ONCE and guards re-entrancy
+        // 2. accessibility_tree AT-SPI failure triggers immediately & non-blockingly ONCE + guards re-entrancy
+        let started_t = Instant::now();
         let mut tree_payload = ComputerUseResultPayload::failure("org.a11y.Bus unavailable", false);
         let sp2 = Arc::clone(&spawned);
         assert!(trigger_linux_desktop_a11y_self_heal_with(
             "accessibility_tree",
             &mut tree_payload,
             &coord,
-            || LinuxDesktopA11yRepairEligibility::Eligible,
+            true,
             move |_| {
                 sp2.fetch_add(1, Ordering::AcqRel);
             },
         ));
+        assert!(started_t.elapsed() < Duration::from_millis(50));
         assert_eq!(spawned.load(Ordering::Acquire), 1);
         assert!(tree_payload
             .error
             .as_deref()
             .unwrap()
-            .contains("background self-heal triggered"));
+            .contains("background self-heal check triggered"));
 
         // Second call while repair_in_flight == true MUST NOT duplicate spawn
         let mut state_payload = ComputerUseResultPayload::failure("No app state is available", false);
@@ -17002,7 +17047,7 @@ done
             "get_app_state",
             &mut state_payload,
             &coord,
-            || LinuxDesktopA11yRepairEligibility::Eligible,
+            true,
             move |_| {
                 sp3.fetch_add(1, Ordering::AcqRel);
             },
@@ -17014,18 +17059,36 @@ done
             .unwrap()
             .contains("already running"));
 
-        // 3. CapReached surfaces actionable manual command hint without spawning repair
-        coord.repair_in_flight.store(false, Ordering::Release);
+        // 3. Cached CapReached (including hydrated from persisted state file!) surfaces manual command hint immediately
+        let state_dir = std::env::temp_dir().join(format!("imcodes_cu_cap_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let persisted = crate::remote_desktop::linux_desktop::LinuxDesktopA11yRepairState {
+            repaired_version: None,
+            target_version: Some(crate::remote_desktop::linux_desktop::LINUX_DESKTOP_A11Y_VERSION),
+            attempts: crate::remote_desktop::linux_desktop::LINUX_DESKTOP_A11Y_MAX_ATTEMPTS,
+            last_attempt_at_ms: Some(12345),
+            last_reason: Some("dpkg_locked".to_string()),
+            restart_required: false,
+            bus_verify_pending: false,
+        };
+        crate::remote_desktop::linux_desktop::write_linux_desktop_a11y_repair_state_under(
+            Path::new("/"),
+            &crate::remote_desktop::linux_desktop::resolve_linux_desktop_a11y_repair_state_path(
+                &state_dir,
+            ),
+            &persisted,
+        )
+        .unwrap();
+        let hydrated = Arc::new(LinuxDesktopA11yCoordination::new());
+        hydrated.update_cached_from_state(&persisted);
+
         let mut capped_payload = ComputerUseResultPayload::failure("AT-SPI missing", false);
         let sp4 = Arc::clone(&spawned);
         assert!(!trigger_linux_desktop_a11y_self_heal_with(
             "get_app_state",
             &mut capped_payload,
-            &coord,
-            || LinuxDesktopA11yRepairEligibility::CapReached {
-                last_reason: Some("dpkg_locked".to_string()),
-                manual_hint: "sudo apt-get install -y at-spi2-core libatk-adaptor".to_string(),
-            },
+            &hydrated,
+            true,
             move |_| {
                 sp4.fetch_add(1, Ordering::AcqRel);
             },
@@ -17033,17 +17096,79 @@ done
         assert_eq!(spawned.load(Ordering::Acquire), 1);
         let err_msg = capped_payload.error.as_deref().unwrap();
         assert!(err_msg.contains("max retry limit (dpkg_locked)"));
-        assert!(err_msg.contains("sudo apt-get install -y at-spi2-core libatk-adaptor"));
+        assert!(err_msg.contains("systemctl try-restart imcodes-desktop-session.service"));
+        let _ = std::fs::remove_dir_all(&state_dir);
 
-        // 4. ActiveDesktopOpGuard increments/decrements & epoch bumps cleanly
+        // 4. RwLock mutual exclusion gate: BOTH entry orders + timeout release!
+        // Order A: OCU holds read guard -> restart try_write() is rejected until OCU drops guard
+        let (_cancel_tx, cancel_rx) = watch::channel(0u64);
+        let mut c_rx1 = cancel_rx.clone();
+        let g1 = acquire_desktop_op_guard(
+            &coord,
+            Instant::now() + Duration::from_secs(1),
+            &mut c_rx1,
+        )
+        .await
+        .expect("read guard acquired when idle");
+        assert!(!coord.is_ocu_idle());
+        assert!(coord.desktop_op_gate.try_write().is_err());
+        drop(g1);
         assert!(coord.is_ocu_idle());
-        {
-            let _g = ActiveDesktopOpGuard::new(&coord);
-            assert!(!coord.is_ocu_idle());
-        }
+
+        // Order B: Restart holds write guard -> incoming OCU request times out cleanly at deadline,
+        // and another request blocked across barrier resumes promptly once write guard releases!
+        let write_guard = Arc::clone(&coord.desktop_op_gate)
+            .try_write_owned()
+            .expect("write guard acquired when idle");
+        let mut c_rx2 = cancel_rx.clone();
+        let timeout_err = acquire_desktop_op_guard(
+            &coord,
+            Instant::now() + Duration::from_millis(30),
+            &mut c_rx2,
+        )
+        .await
+        .err()
+        .expect("must timeout while restart holds exclusive write gate");
+        assert_eq!(timeout_err.0, "timeout");
+        assert_eq!(timeout_err.1, "linux_desktop_restarting_timeout");
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let b_wait = Arc::clone(&barrier);
+        let coord_read = Arc::clone(&coord);
+        let mut c_rx3 = cancel_rx.clone();
+        let reader = tokio::spawn(async move {
+            b_wait.wait().await;
+            let _rg = acquire_desktop_op_guard(
+                &coord_read,
+                Instant::now() + Duration::from_secs(2),
+                &mut c_rx3,
+            )
+            .await
+            .expect("reader resumes after restart releases write gate");
+        });
+        barrier.wait().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(write_guard);
+        reader.await.unwrap();
         assert!(coord.is_ocu_idle());
-        assert_eq!(coord.current_bus_epoch(), 0);
-        assert_eq!(coord.bump_bus_epoch(), 1);
-        assert_eq!(coord.current_bus_epoch(), 1);
+
+        // 5. Cancellation cleanly aborts waiting OCU guard without leaking lock
+        let write_guard2 = Arc::clone(&coord.desktop_op_gate).try_write_owned().unwrap();
+        let (c_tx, mut c_rx4) = watch::channel(0u64);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = c_tx.send(1);
+        });
+        let rev_err = acquire_desktop_op_guard(
+            &coord,
+            Instant::now() + Duration::from_secs(2),
+            &mut c_rx4,
+        )
+        .await
+        .err()
+        .expect("cancel must abort waiting desktop op guard");
+        assert_eq!(rev_err.0, "authority_revoked");
+        drop(write_guard2);
+        assert!(coord.is_ocu_idle());
     }
 }
