@@ -647,13 +647,23 @@ async function callOpenComputerUseMcpTool(
   args: Record<string, unknown>,
   timeoutMs: number,
   owner: SessionResourceOwner | null,
+  options?: { deadlineMs?: number; skipNoAppStateRetry?: boolean },
 ): Promise<unknown> {
   if (owner) ensureComputerUseExpirySweep();
+  const deadlineMs = options?.deadlineMs ?? (Date.now() + timeoutMs);
+  const rem0 = deadlineMs - Date.now();
+  if (rem0 <= 0) throw new Error('open_computer_use_mcp_timeout');
   const client = await openComputerUseMcpClient(owner);
-  const result = await client.callTool(tool, args, timeoutMs);
-  if (isActionTool(tool) && typeof args.app === 'string' && args.app.trim() && isNoAppStateError(result)) {
-    await client.callTool('get_app_state', { app: args.app, text_limit: 1_000, max_tree_nodes: 1_500, max_tree_depth: 80 }, timeoutMs);
-    return await client.callTool(tool, args, timeoutMs);
+  const rem1 = deadlineMs - Date.now();
+  if (rem1 <= 0) throw new Error('open_computer_use_mcp_timeout');
+  const result = await client.callTool(tool, args, rem1);
+  if (!options?.skipNoAppStateRetry && isActionTool(tool) && typeof args.app === 'string' && args.app.trim() && isNoAppStateError(result)) {
+    const rem2 = deadlineMs - Date.now();
+    if (rem2 <= 0) throw new Error('open_computer_use_mcp_timeout');
+    await client.callTool('get_app_state', { app: args.app, text_limit: 1_000, max_tree_nodes: 1_500, max_tree_depth: 80 }, rem2);
+    const rem3 = deadlineMs - Date.now();
+    if (rem3 <= 0) throw new Error('open_computer_use_mcp_timeout');
+    return await client.callTool(tool, args, rem3);
   }
   return result;
 }
@@ -1506,7 +1516,12 @@ class CdpClient {
   private ws: WebSocket | null = null;
   private nextId = 1;
   private pending = new Map<number, CdpPending>();
-  private eventWaiters: Array<{ method: string; resolve: () => void; timer: ReturnType<typeof setTimeout> }> = [];
+  private eventWaiters: Array<{
+    method: string;
+    resolve: (fired: boolean) => void;
+    reject: (error: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }> = [];
 
   constructor(private readonly endpoint: string) {}
 
@@ -1554,12 +1569,42 @@ class CdpClient {
     });
   }
 
-  waitForEvent(method: string, timeoutMs: number): Promise<void> {
-    return new Promise((resolve) => {
-      const timer = setTimeout(resolve, timeoutMs);
-      timer.unref?.();
-      this.eventWaiters.push({ method, resolve: () => { clearTimeout(timer); resolve(); }, timer });
+  waitForEvent(method: string, timeoutMs: number): { promise: Promise<boolean>; cancel: () => void } {
+    let cancelFn: () => void = () => {};
+    const promise = new Promise<boolean>((resolve, reject) => {
+      let settled = false;
+      const waiter = {
+        method,
+        resolve: (fired: boolean) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(waiter.timer);
+          resolve(fired);
+        },
+        reject: (err: Error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(waiter.timer);
+          reject(err);
+        },
+        timer: setTimeout(() => {
+          const idx = this.eventWaiters.indexOf(waiter);
+          if (idx >= 0) this.eventWaiters.splice(idx, 1);
+          waiter.resolve(false);
+        }, Math.max(1, timeoutMs)),
+      };
+      waiter.timer.unref?.();
+      this.eventWaiters.push(waiter);
+      cancelFn = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(waiter.timer);
+        const idx = this.eventWaiters.indexOf(waiter);
+        if (idx >= 0) this.eventWaiters.splice(idx, 1);
+        resolve(false);
+      };
     });
+    return { promise, cancel: cancelFn };
   }
 
   close(): void {
@@ -1583,7 +1628,7 @@ class CdpClient {
     if (message.method) {
       const waiters = this.eventWaiters.splice(0);
       for (const waiter of waiters) {
-        if (waiter.method === message.method) waiter.resolve();
+        if (waiter.method === message.method) waiter.resolve(true);
         else this.eventWaiters.push(waiter);
       }
     }
@@ -1597,7 +1642,7 @@ class CdpClient {
     this.pending.clear();
     for (const waiter of this.eventWaiters.splice(0)) {
       clearTimeout(waiter.timer);
-      waiter.resolve();
+      waiter.reject(error);
     }
   }
 }
@@ -2400,15 +2445,25 @@ function browserImageMaxWidth(args: Record<string, unknown>): number {
     : 1280;
 }
 
+function remainingMsOrThrow(deadlineMs: number, timeoutError = 'browser_timeout'): number {
+  const rem = deadlineMs - Date.now();
+  if (rem <= 0) throw new Error(timeoutError);
+  return rem;
+}
+
 async function captureBrowserViewport(
   client: BrowserCdpCaller,
   args: Record<string, unknown>,
-  timeoutMs: number,
+  deadlineMsOrTimeout: number,
+  options?: { isAbsoluteDeadline?: boolean },
 ): Promise<BrowserViewportScreenshot> {
   if (args.includeImage !== true) return { truncated: false };
-
-  const maxCallMs = Math.min(timeoutMs, 30_000);
-  const metrics = await client.call('Page.getLayoutMetrics', {}, maxCallMs).catch(() => null) as {
+  const deadlineMs = options?.isAbsoluteDeadline ? deadlineMsOrTimeout : Date.now() + deadlineMsOrTimeout;
+  const maxCallMs = () => Math.min(remainingMsOrThrow(deadlineMs), 30_000);
+  const metrics = await client.call('Page.getLayoutMetrics', {}, maxCallMs()).catch((err) => {
+    if (err instanceof Error && /timeout/i.test(err.message)) throw err;
+    return null;
+  }) as {
     cssVisualViewport?: { pageX?: unknown; pageY?: unknown; clientWidth?: unknown; clientHeight?: unknown };
   } | null;
   const viewport = metrics?.cssVisualViewport;
@@ -2442,7 +2497,7 @@ async function captureBrowserViewport(
       fromSurface: true,
       captureBeyondViewport: false,
       ...(clip ? { clip } : {}),
-    }, maxCallMs) as { data?: unknown };
+    }, maxCallMs()) as { data?: unknown };
     if (typeof raw?.data !== 'string' || raw.data.length === 0) throw new Error('browser_screenshot_missing_data');
     if (utf8Bytes(raw.data) <= COMPUTER_USE_MAX_IMAGE_BASE64_BYTES) {
       return {
@@ -2541,36 +2596,37 @@ class BrowserUseController {
 
   constructor(private readonly resourceOwner: SessionResourceOwner | null) {}
 
-  async run(tool: ComputerUseToolName, args: Record<string, unknown>, timeoutMs: number): Promise<{ content: ComputerUseContentItem[]; truncated?: boolean }> {
+  async run(tool: ComputerUseToolName, args: Record<string, unknown>, timeoutMs: number): Promise<{ content: ComputerUseContentItem[]; truncated?: boolean; error?: string; timedOut?: boolean }> {
     if (tool === 'browser_close') {
       await this.close();
       return { content: [{ type: 'text', text: 'browser closed' }] };
     }
-    const client = await this.ensureClient(args, timeoutMs);
+    const deadlineMs = Date.now() + timeoutMs;
+    const client = await this.ensureClient(args, deadlineMs);
     if (this.resourceId) await touchSessionResource(this.resourceId);
     if (tool === 'browser_open' || tool === 'browser_navigate') {
       const url = optionalStringArg(args, 'url');
       if (tool === 'browser_navigate' && !url) throw new Error('url_required');
-      if (url) await this.navigate(client, url, timeoutMs);
+      if (url) await this.navigate(client, url, deadlineMs);
       if (args.returnSnapshotAfter === false) {
         return { content: [{ type: 'text', text: `${tool} completed` }] };
       }
-      return this.snapshot(client, args, timeoutMs);
+      return this.snapshot(client, args, deadlineMs);
     }
-    if (tool === 'browser_snapshot') return this.snapshot(client, args, timeoutMs);
+    if (tool === 'browser_snapshot') return this.snapshot(client, args, deadlineMs);
     if (tool === 'browser_click') {
-      await this.evalInPage(client, browserSelectorScript(args, 'click'), timeoutMs);
-      if (args.returnSnapshotAfter === true) {
-        const snap = await this.snapshot(client, args, timeoutMs);
+      await this.evalInPage(client, browserSelectorScript(args, 'click'), deadlineMs);
+      if (args.returnSnapshotAfter === true && deadlineMs - Date.now() > 100) {
+        const snap = await this.snapshot(client, args, deadlineMs);
         return { content: [{ type: 'text', text: 'browser_click completed' }, ...snap.content], ...(snap.truncated ? { truncated: true } : {}) };
       }
       return { content: [{ type: 'text', text: 'browser_click completed' }] };
     }
     if (tool === 'browser_fill') {
       if (typeof args.value !== 'string') throw new Error('value_required');
-      await this.evalInPage(client, browserSelectorScript(args, 'fill'), timeoutMs);
-      if (args.returnSnapshotAfter === true) {
-        const snap = await this.snapshot(client, args, timeoutMs);
+      await this.evalInPage(client, browserSelectorScript(args, 'fill'), deadlineMs);
+      if (args.returnSnapshotAfter === true && deadlineMs - Date.now() > 100) {
+        const snap = await this.snapshot(client, args, deadlineMs);
         return { content: [{ type: 'text', text: 'browser_fill completed' }, ...snap.content], ...(snap.truncated ? { truncated: true } : {}) };
       }
       return { content: [{ type: 'text', text: 'browser_fill completed' }] };
@@ -2579,11 +2635,11 @@ class BrowserUseController {
       const key = optionalStringArg(args, 'key');
       if (!key) throw new Error('key_required');
       const selector = optionalStringArg(args, 'selector');
-      if (selector) await this.evalInPage(client, browserSelectorScript(args, 'focus'), timeoutMs);
-      await client.call('Input.dispatchKeyEvent', { type: 'keyDown', key }, Math.min(timeoutMs, 30_000));
-      await client.call('Input.dispatchKeyEvent', { type: 'keyUp', key }, Math.min(timeoutMs, 30_000));
-      if (args.returnSnapshotAfter === true) {
-        const snap = await this.snapshot(client, args, timeoutMs);
+      if (selector) await this.evalInPage(client, browserSelectorScript(args, 'focus'), deadlineMs);
+      await client.call('Input.dispatchKeyEvent', { type: 'keyDown', key }, Math.min(remainingMsOrThrow(deadlineMs), 30_000));
+      await client.call('Input.dispatchKeyEvent', { type: 'keyUp', key }, Math.min(remainingMsOrThrow(deadlineMs), 30_000));
+      if (args.returnSnapshotAfter === true && deadlineMs - Date.now() > 100) {
+        const snap = await this.snapshot(client, args, deadlineMs);
         return { content: [{ type: 'text', text: 'browser_press completed' }, ...snap.content], ...(snap.truncated ? { truncated: true } : {}) };
       }
       return { content: [{ type: 'text', text: 'browser_press completed' }] };
@@ -2591,10 +2647,10 @@ class BrowserUseController {
     if (tool === 'browser_evaluate') {
       const script = optionalStringArg(args, 'script');
       if (!script) throw new Error('script_required');
-      const result = await this.evalInPage(client, script, timeoutMs);
+      const result = await this.evalInPage(client, script, deadlineMs);
       const output = truncateJsonText(result);
-      if (args.returnSnapshotAfter === true) {
-        const snap = await this.snapshot(client, args, timeoutMs);
+      if (args.returnSnapshotAfter === true && deadlineMs - Date.now() > 100) {
+        const snap = await this.snapshot(client, args, deadlineMs);
         return {
           content: [{ type: 'text', text: output.text }, ...snap.content],
           ...(output.truncated || snap.truncated ? { truncated: true } : {}),
@@ -2603,7 +2659,7 @@ class BrowserUseController {
       return { content: [{ type: 'text', text: output.text }], ...(output.truncated ? { truncated: true } : {}) };
     }
     if (tool === 'browser_batch') {
-      return this.runBatch(client, args, timeoutMs);
+      return this.runBatch(client, args, deadlineMs);
     }
     throw new Error(`unsupported_browser_tool:${tool}`);
   }
@@ -2611,10 +2667,9 @@ class BrowserUseController {
   private async runBatch(
     client: CdpClient,
     args: Record<string, unknown>,
-    timeoutMs: number,
+    deadlineMs: number,
   ): Promise<{ content: ComputerUseContentItem[]; truncated?: boolean; error?: string; timedOut?: boolean }> {
     const steps = Array.isArray(args.steps) ? args.steps as Record<string, unknown>[] : [];
-    const deadlineMs = Date.now() + timeoutMs;
     const returnSnapshotAfter = args.returnSnapshotAfter !== false;
     const evalResults: Array<{ step: number; value: unknown }> = [];
     let completedSteps = 0;
@@ -2652,7 +2707,7 @@ class BrowserUseController {
         } else if (stepTool === 'browser_navigate') {
           const url = optionalStringArg(stepArgs, 'url');
           if (!url) throw new Error('url_required');
-          await this.navigate(client, url, remMs);
+          await this.navigate(client, url, deadlineMs);
         } else if (stepTool === 'browser_wait_for') {
           const waitMs = boundedInteger(stepArgs.timeoutMs, COMPUTER_USE_BROWSER_WAIT_DEFAULT_MS, COMPUTER_USE_BROWSER_WAIT_MAX_MS);
           const pollMs = typeof stepArgs.pollIntervalMs === 'number' ? Math.min(Math.max(Math.round(stepArgs.pollIntervalMs), 25), 1_000) : 50;
@@ -2660,10 +2715,14 @@ class BrowserUseController {
           const script = browserWaitCheckScript(stepArgs);
           let matched = false;
           while (true) {
-            const iterRem = Math.max(1, waitDeadline - Date.now());
+            if (Date.now() >= waitDeadline || Date.now() >= deadlineMs) {
+              const target = optionalStringArg(stepArgs, 'selector') ?? optionalStringArg(stepArgs, 'text') ?? 'target';
+              if (Date.now() >= deadlineMs) timedOut = true;
+              throw new Error(`wait_timeout:${target}`);
+            }
             let found: unknown;
             try {
-              found = await this.evalInPage(client, script, iterRem);
+              found = await this.evalInPage(client, script, waitDeadline);
             } catch (waitErr) {
               const waitMsg = waitErr instanceof Error ? waitErr.message : String(waitErr);
               if (/timeout/iu.test(waitMsg)) {
@@ -2684,36 +2743,40 @@ class BrowserUseController {
           }
           if (!matched) throw new Error('wait_timeout');
         } else if (stepTool === 'browser_click') {
-          await this.evalInPage(client, browserSelectorScript(stepArgs, 'click'), remMs);
+          await this.evalInPage(client, browserSelectorScript(stepArgs, 'click'), deadlineMs);
         } else if (stepTool === 'browser_fill') {
           if (typeof stepArgs.value !== 'string') throw new Error('value_required');
-          await this.evalInPage(client, browserSelectorScript(stepArgs, 'fill'), remMs);
+          await this.evalInPage(client, browserSelectorScript(stepArgs, 'fill'), deadlineMs);
         } else if (stepTool === 'browser_press') {
           const key = optionalStringArg(stepArgs, 'key');
           if (!key) throw new Error('key_required');
           if (optionalStringArg(stepArgs, 'selector') || optionalStringArg(stepArgs, 'text')) {
-            await this.evalInPage(client, browserSelectorScript(stepArgs, 'focus'), remMs);
+            await this.evalInPage(client, browserSelectorScript(stepArgs, 'focus'), deadlineMs);
           }
-          await client.call('Input.dispatchKeyEvent', { type: 'keyDown', key }, Math.min(remMs, 30_000));
-          await client.call('Input.dispatchKeyEvent', { type: 'keyUp', key }, Math.min(Math.max(1, deadlineMs - Date.now()), 30_000));
+          await client.call('Input.dispatchKeyEvent', { type: 'keyDown', key }, Math.min(remainingMsOrThrow(deadlineMs), 30_000));
+          await client.call('Input.dispatchKeyEvent', { type: 'keyUp', key }, Math.min(remainingMsOrThrow(deadlineMs), 30_000));
         } else if (stepTool === 'browser_evaluate') {
           const script = optionalStringArg(stepArgs, 'script');
           if (!script) throw new Error('script_required');
-          const value = await this.evalInPage(client, script, remMs);
+          const value = await this.evalInPage(client, script, deadlineMs);
           evalResults.push({ step: idx, value });
         } else {
           throw new Error(`unsupported_step_tool:${stepTool}`);
         }
         completedSteps += 1;
       } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
         stoppedEarly = true;
-        stopReason = `step_failed:${idx}:${err instanceof Error ? err.message : String(err)}`;
+        if (msg === 'browser_timeout' || /_timeout\b|timeout:/i.test(msg)) {
+          if (deadlineMs - Date.now() <= 0 || msg === 'browser_timeout') timedOut = true;
+        }
+        stopReason = `step_failed:${idx}:${msg}`;
         failedStepIndex = idx;
         break;
       }
     }
 
-    const summary = truncateJsonText({
+    const summary = serializeBoundedBatchSummary({
       ok: !stoppedEarly,
       stoppedEarly,
       stopReason,
@@ -2727,7 +2790,7 @@ class BrowserUseController {
     const remAfter = deadlineMs - Date.now();
     if (returnSnapshotAfter && !timedOut && remAfter > 100) {
       try {
-        const snap = await this.snapshot(client, args, remAfter);
+        const snap = await this.snapshot(client, args, deadlineMs);
         truncated ||= snap.truncated === true;
         content.push(...snap.content);
       } catch {
@@ -2741,18 +2804,20 @@ class BrowserUseController {
     };
   }
 
-  private async ensureClient(args: Record<string, unknown>, timeoutMs: number): Promise<CdpClient> {
+  private async ensureClient(args: Record<string, unknown>, deadlineMs: number): Promise<CdpClient> {
+    remainingMsOrThrow(deadlineMs);
     if (this.client) return this.client;
     if (this.starting) return this.starting;
-    this.starting = this.start(args, timeoutMs);
+    this.starting = this.start(args, deadlineMs);
     try { return await this.starting; } finally { this.starting = null; }
   }
 
-  private async start(args: Record<string, unknown>, timeoutMs: number): Promise<CdpClient> {
+  private async start(args: Record<string, unknown>, deadlineMs: number): Promise<CdpClient> {
     const cdpEndpoint = optionalStringArg(args, 'cdpEndpoint');
-    if (cdpEndpoint) return this.attach(cdpEndpoint, args, timeoutMs);
+    if (cdpEndpoint) return this.attach(cdpEndpoint, args, deadlineMs);
 
     const browser = await firstExistingBrowser(args);
+    remainingMsOrThrow(deadlineMs);
     this.userDataDir = await mkdtemp(join(tmpdir(), 'imcodes-browser-'));
     try {
       // Pin a known port instead of `--remote-debugging-port=0`; see
@@ -2782,9 +2847,9 @@ class BrowserUseController {
         void this.releaseResource();
       });
       const base = `http://127.0.0.1:${port}`;
-      const browserUserAgent = await this.waitForCdp(base, Date.now() + Math.min(timeoutMs, 30_000));
-      const target = await this.newPageTarget(base, optionalStringArg(args, 'url') ?? 'about:blank');
-      const client = await this.connectPage(target.webSocketDebuggerUrl, args, timeoutMs, browserUserAgent);
+      const browserUserAgent = await this.waitForCdp(base, Math.min(deadlineMs, Date.now() + 30_000));
+      const target = await this.newPageTarget(base, optionalStringArg(args, 'url') ?? 'about:blank', deadlineMs);
+      const client = await this.connectPage(target.webSocketDebuggerUrl, args, deadlineMs, browserUserAgent);
       this.cdpHttpEndpoint = base;
       return client;
     } catch (error) {
@@ -2797,10 +2862,11 @@ class BrowserUseController {
   }
 
   /** Attach to an already-running browser over CDP. */
-  private async attach(cdpEndpoint: string, args: Record<string, unknown>, timeoutMs: number): Promise<CdpClient> {
+  private async attach(cdpEndpoint: string, args: Record<string, unknown>, deadlineMs: number): Promise<CdpClient> {
     const parsedEndpoint = browserAttachEndpoint(cdpEndpoint);
     const { base } = parsedEndpoint;
-    const browserUserAgent = await this.waitForCdp(base, Date.now() + Math.min(timeoutMs, 10_000)).catch(() => '');
+    const browserUserAgent = await this.waitForCdp(base, Math.min(deadlineMs, Date.now() + 10_000)).catch(() => '');
+    remainingMsOrThrow(deadlineMs);
     let endpoint = parsedEndpoint.endpoint;
     // A browser-level endpoint (`/devtools/browser/<id>`) carries only the
     // Browser/Target domains — `Page.navigate` does not exist on it. Open a real
@@ -2808,10 +2874,10 @@ class BrowserUseController {
     // Snapshot automation.cdpEndpoint is an HTTP base and needs the same page
     // target step; passing it straight to WebSocket yields a misleading 404.
     if (parsedEndpoint.needsPageTarget) {
-      const target = await this.newPageTarget(base, optionalStringArg(args, 'url') ?? 'about:blank');
+      const target = await this.newPageTarget(base, optionalStringArg(args, 'url') ?? 'about:blank', deadlineMs);
       endpoint = target.webSocketDebuggerUrl;
     }
-    const client = await this.connectPage(endpoint, args, timeoutMs, browserUserAgent);
+    const client = await this.connectPage(endpoint, args, deadlineMs, browserUserAgent);
     this.cdpHttpEndpoint = base;
     return client;
   }
@@ -2819,14 +2885,14 @@ class BrowserUseController {
   private async connectPage(
     wsUrl: string,
     args: Record<string, unknown>,
-    timeoutMs: number,
+    deadlineMs: number,
     browserUserAgent: string,
   ): Promise<CdpClient> {
     const client = new CdpClient(wsUrl);
-    await client.connect(Math.min(timeoutMs, 30_000));
-    await client.call('Page.enable', {}, Math.min(timeoutMs, 30_000)).catch(() => {});
-    await client.call('Runtime.enable', {}, Math.min(timeoutMs, 30_000)).catch(() => {});
-    await this.applyNormalUserAgent(client, args, browserUserAgent, timeoutMs);
+    await client.connect(Math.min(remainingMsOrThrow(deadlineMs), 30_000));
+    await client.call('Page.enable', {}, Math.min(remainingMsOrThrow(deadlineMs), 30_000)).catch(() => {});
+    await client.call('Runtime.enable', {}, Math.min(remainingMsOrThrow(deadlineMs), 30_000)).catch(() => {});
+    await this.applyNormalUserAgent(client, args, browserUserAgent, deadlineMs);
     this.client = client;
     return client;
   }
@@ -2849,16 +2915,16 @@ class BrowserUseController {
     client: CdpClient,
     args: Record<string, unknown>,
     browserUserAgent: string,
-    timeoutMs: number,
+    deadlineMs: number,
   ): Promise<void> {
     const pageUserAgent = async (): Promise<string> => String(
-      await this.evalInPage(client, 'navigator.userAgent', timeoutMs).catch(() => '') ?? '',
+      await this.evalInPage(client, 'navigator.userAgent', deadlineMs).catch(() => '') ?? '',
     );
     const source = optionalStringArg(args, 'userAgent') ?? (browserUserAgent || await pageUserAgent());
     const userAgent = normalizeBrowserUserAgent(source);
     if (!userAgent) throw new Error('browser_user_agent_unavailable');
-    await client.call('Emulation.setUserAgentOverride', { userAgent }, Math.min(timeoutMs, 30_000))
-      .catch(() => client.call('Network.setUserAgentOverride', { userAgent }, Math.min(timeoutMs, 30_000)));
+    await client.call('Emulation.setUserAgentOverride', { userAgent }, Math.min(remainingMsOrThrow(deadlineMs), 30_000))
+      .catch(() => client.call('Network.setUserAgentOverride', { userAgent }, Math.min(remainingMsOrThrow(deadlineMs), 30_000)));
     const effective = await pageUserAgent();
     if (/headless/i.test(effective)) throw new Error(`browser_user_agent_override_failed:${effective}`);
   }
@@ -2870,37 +2936,77 @@ class BrowserUseController {
    */
   private async waitForCdp(base: string, deadline: number): Promise<string> {
     while (Date.now() < deadline) {
-      const version = await fetch(`${base}/json/version`)
+      const rem = deadline - Date.now();
+      const version = await fetch(`${base}/json/version`, { signal: AbortSignal.timeout(Math.max(1, rem)) })
         .then(async (response) => (response.ok ? await response.json() as Record<string, unknown> : null))
         .catch(() => null);
       if (version) {
         const userAgent = version['User-Agent'];
         return typeof userAgent === 'string' ? userAgent : '';
       }
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      const sleepMs = Math.min(100, Math.max(0, deadline - Date.now()));
+      if (sleepMs > 0) await new Promise((resolve) => setTimeout(resolve, sleepMs));
     }
     throw new Error('browser_debug_port_unavailable');
   }
 
-  private async newPageTarget(base: string, url: string): Promise<{ webSocketDebuggerUrl: string }> {
-    const response = await fetch(`${base}/json/new?${encodeURIComponent(url)}`, { method: 'PUT' });
+  private async newPageTarget(base: string, url: string, deadlineMs: number): Promise<{ webSocketDebuggerUrl: string }> {
+    const rem = remainingMsOrThrow(deadlineMs);
+    const response = await fetch(`${base}/json/new?${encodeURIComponent(url)}`, {
+      method: 'PUT',
+      signal: AbortSignal.timeout(rem),
+    });
     if (!response.ok) throw new Error(`browser_target_failed:${response.status}`);
     const json = await response.json() as { webSocketDebuggerUrl?: unknown };
     if (typeof json.webSocketDebuggerUrl !== 'string') throw new Error('browser_target_missing_ws');
     return { webSocketDebuggerUrl: json.webSocketDebuggerUrl };
   }
 
-  private async navigate(client: CdpClient, url: string, timeoutMs: number): Promise<void> {
-    const wait = client.waitForEvent('Page.loadEventFired', Math.min(timeoutMs, 30_000));
-    await client.call('Page.navigate', { url }, Math.min(timeoutMs, 30_000));
-    await wait;
+  private async navigate(client: CdpClient, url: string, deadlineMs: number): Promise<void> {
+    const prevUrlRaw = await this.evalInPage(client, 'location.href', deadlineMs).catch(() => null);
+    const prevUrl = typeof prevUrlRaw === 'string' ? prevUrlRaw : null;
+    const isSameDocumentHash = (() => {
+      if (!prevUrl || !url.includes('#')) return false;
+      try {
+        const a = new URL(prevUrl);
+        const b = new URL(url, prevUrl);
+        return a.origin === b.origin && a.pathname === b.pathname && a.search === b.search && b.hash.length > 0;
+      } catch {
+        return false;
+      }
+    })();
+
+    const wait = client.waitForEvent('Page.loadEventFired', Math.min(remainingMsOrThrow(deadlineMs), 30_000));
+    let navRes: { frameId?: unknown; loaderId?: unknown; errorText?: unknown } | undefined;
+    try {
+      navRes = await client.call('Page.navigate', { url }, Math.min(remainingMsOrThrow(deadlineMs), 30_000)) as {
+        frameId?: unknown;
+        loaderId?: unknown;
+        errorText?: unknown;
+      } | undefined;
+    } catch (err) {
+      wait.cancel();
+      throw err;
+    }
+    if (typeof navRes?.errorText === 'string' && navRes.errorText.trim().length > 0) {
+      wait.cancel();
+      throw new Error(`browser_navigation_failed:${navRes.errorText.trim()}`);
+    }
+    if (isSameDocumentHash && typeof navRes?.loaderId !== 'string') {
+      wait.cancel();
+      return;
+    }
+    const loaded = await wait.promise;
+    if (!loaded) {
+      throw new Error(deadlineMs - Date.now() <= 0 ? 'browser_timeout' : 'browser_navigation_timeout');
+    }
   }
 
-  private async evalInPage(client: CdpClient, expression: string, timeoutMs: number): Promise<unknown> {
-    return evaluateBrowserExpression(client, expression, timeoutMs);
+  private async evalInPage(client: CdpClient, expression: string, deadlineMs: number): Promise<unknown> {
+    return evaluateBrowserExpression(client, expression, remainingMsOrThrow(deadlineMs));
   }
 
-  private async snapshot(client: CdpClient, args: Record<string, unknown>, timeoutMs: number): Promise<{ content: ComputerUseContentItem[]; truncated?: boolean }> {
+  private async snapshot(client: CdpClient, args: Record<string, unknown>, deadlineMs: number): Promise<{ content: ComputerUseContentItem[]; truncated?: boolean }> {
     const textLimitRaw = args.textLimit;
     const textLimit = typeof textLimitRaw === 'number' && Number.isFinite(textLimitRaw)
       ? Math.min(Math.max(Math.round(textLimitRaw), 1_000), COMPUTER_USE_MAX_TEXT_BYTES)
@@ -2918,9 +3024,9 @@ class BrowserUseController {
         href: el.href || '',
       }));
       return { url: location.href, title: document.title, visibleText: (document.body?.innerText || '').slice(0, ${textLimit}), elements };
-    })()`, timeoutMs);
+    })()`, deadlineMs);
     const output = truncateJsonText(browserSnapshotPayload(result, this.cdpHttpEndpoint));
-    const screenshot = await captureBrowserViewport(client, args, timeoutMs);
+    const screenshot = await captureBrowserViewport(client, args, deadlineMs, { isAbsoluteDeadline: true });
     return {
       content: [
         { type: 'text', text: output.text },
@@ -3115,6 +3221,114 @@ function parseForegroundContextFromAppState(text: string): { app?: string; windo
   return out;
 }
 
+function hasStructuredStateKeys(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(hasStructuredStateKeys);
+  if (!value || typeof value !== 'object') return false;
+  const obj = value as Record<string, unknown>;
+  const stateKeys = ['elements', 'nodes', 'tree', 'children', 'apps', 'windows', 'windowTitle', 'window_title', 'activeApp', 'active_app', 'visibleText'];
+  if (stateKeys.some((key) => key in obj)) return true;
+  return false;
+}
+
+function hasUsefulStructuredState(content: ComputerUseContentItem[]): boolean {
+  return content.some((item) => {
+    if (item.type !== 'text' || typeof item.text !== 'string') return false;
+    const trimmed = item.text.trim();
+    if (!trimmed) return false;
+    try {
+      return hasStructuredStateKeys(JSON.parse(trimmed));
+    } catch {
+      return trimmed.split(/\r?\n/u).some((line) => {
+        const l = line.trim();
+        return l.startsWith('[') || l.startsWith('App:') || l.startsWith('Active App:') || l.startsWith('Window:') || l.startsWith('Window Title:') || l.includes('AXWindow') || l.includes('AXApplication');
+      });
+    }
+  });
+}
+
+function serializeBoundedBatchSummary(opts: {
+  ok: boolean;
+  stoppedEarly: boolean;
+  stopReason: string | null;
+  completedSteps: number;
+  totalSteps: number;
+  failedStepIndex: number | null;
+  activeApp?: string | null;
+  windowTitle?: string | null;
+  evaluateResults?: Array<{ step: number; value: unknown }>;
+  maxBytes?: number;
+}): { text: string; truncated: boolean } {
+  const maxBytes = opts.maxBytes ?? COMPUTER_USE_MAX_TEXT_BYTES;
+  let truncated = false;
+  let stopReason = opts.stopReason;
+  if (stopReason !== null) {
+    const cut = truncateUtf8(stopReason, 512);
+    truncated ||= cut.truncated;
+    stopReason = cut.value;
+  }
+  let activeApp = opts.activeApp;
+  if (typeof activeApp === 'string') {
+    const cut = truncateUtf8(activeApp, 256);
+    truncated ||= cut.truncated;
+    activeApp = cut.value;
+  }
+  let windowTitle = opts.windowTitle;
+  if (typeof windowTitle === 'string') {
+    const cut = truncateUtf8(windowTitle, 256);
+    truncated ||= cut.truncated;
+    windowTitle = cut.value;
+  }
+  const build = (evals?: Array<{ step: number; value: unknown }>, evalTrunc = false): string => JSON.stringify({
+    ok: opts.ok,
+    stoppedEarly: opts.stoppedEarly,
+    stopReason,
+    completedSteps: opts.completedSteps,
+    totalSteps: opts.totalSteps,
+    failedStepIndex: opts.failedStepIndex,
+    ...(opts.activeApp !== undefined ? { activeApp: activeApp ?? null } : {}),
+    ...(opts.windowTitle !== undefined ? { windowTitle: windowTitle ?? null } : {}),
+    ...(evals !== undefined ? { evaluateResults: evals } : {}),
+    ...(evalTrunc ? { evaluateResultsTruncated: true } : {}),
+  });
+
+  if (opts.evaluateResults !== undefined) {
+    const full = build(opts.evaluateResults, false);
+    if (utf8Bytes(full) <= maxBytes) return { text: full, truncated };
+    truncated = true;
+    const skeleton = build([], true);
+    let remainingBudget = Math.max(0, maxBytes - utf8Bytes(skeleton) - 64);
+    const bounded: Array<{ step: number; value: unknown }> = [];
+    for (const entry of opts.evaluateResults) {
+      const encoded = JSON.stringify(entry) ?? 'null';
+      const bytes = utf8Bytes(encoded);
+      if (bytes + 2 <= remainingBudget) {
+        remainingBudget -= bytes + 1;
+        bounded.push(entry);
+        continue;
+      }
+      if (remainingBudget > 80) {
+        const rawText = typeof entry.value === 'string' ? entry.value : (JSON.stringify(entry.value) ?? 'null');
+        const cut = truncateUtf8(rawText, remainingBudget - 64);
+        const compact = { step: entry.step, value: cut.value, truncated: true };
+        const compactStr = JSON.stringify(compact);
+        if (utf8Bytes(compactStr) + 2 <= remainingBudget) bounded.push(compact);
+      }
+      break;
+    }
+    const candidate = build(bounded, true);
+    if (utf8Bytes(candidate) <= maxBytes) return { text: candidate, truncated: true };
+    const fallback = build([], true);
+    if (utf8Bytes(fallback) <= maxBytes) return { text: fallback, truncated: true };
+  }
+
+  const base = build(undefined, false);
+  if (utf8Bytes(base) <= maxBytes) return { text: base, truncated };
+  stopReason = stopReason !== null ? truncateUtf8(stopReason, 64).value : null;
+  activeApp = typeof activeApp === 'string' ? truncateUtf8(activeApp, 64).value : activeApp;
+  windowTitle = typeof windowTitle === 'string' ? truncateUtf8(windowTitle, 64).value : windowTitle;
+  return { text: build(undefined, false), truncated: true };
+}
+
 async function runActionBatchTool(
   request: ComputerUseRequest,
   argsObject: Record<string, unknown>,
@@ -3127,9 +3341,11 @@ async function runActionBatchTool(
   const stopOnWindowChange = argsObject.stopOnWindowChange !== false;
   const expectedApp = optionalStringArg(argsObject, 'expectedApp');
   const expectedWindowTitle = optionalStringArg(argsObject, 'expectedWindowTitle');
-  const batchApp = optionalStringArg(argsObject, 'app') ?? expectedApp;
+  const explicitTargetApp = optionalStringArg(argsObject, 'app');
+  const batchApp = explicitTargetApp ?? expectedApp;
   const returnStateAfter = typeof argsObject.returnStateAfter === 'string' ? argsObject.returnStateAfter : 'app_state';
   const needGuard = stopOnWindowChange || Boolean(expectedApp) || Boolean(expectedWindowTitle);
+  const needWindowTitle = stopOnWindowChange || Boolean(expectedWindowTitle);
 
   let baseline: { app?: string; windowTitle?: string } | null = null;
   let latestCtx: { app?: string; windowTitle?: string } = {};
@@ -3138,105 +3354,160 @@ async function runActionBatchTool(
   let stopReason: string | null = null;
   let failedStepIndex: number | null = null;
   let timedOut = false;
+  let transportBroken = false;
 
   const probeForeground = async (): Promise<{ app?: string; windowTitle?: string }> => {
-    const rem = Math.max(1, deadlineMs - Date.now());
-    const listRaw = await callOpenComputerUseMcpTool('list_apps', {}, rem, owner);
+    const rem = deadlineMs - Date.now();
+    if (rem <= 0) throw new Error('deadline_exceeded');
+    const listRaw = await callOpenComputerUseMcpTool('list_apps', {}, rem, owner, { deadlineMs });
+    if (listRaw && typeof listRaw === 'object' && !Array.isArray(listRaw) && (listRaw as { isError?: unknown }).isError) {
+      const detail = extractMcpTextItems(listRaw).trim().slice(0, 120) || 'list_apps_failed';
+      throw new Error(`foreground_probe_failed:${detail}`);
+    }
     const ctx = parseForegroundContextFromListApps(extractMcpTextItems(listRaw));
-    if ((stopOnWindowChange || expectedWindowTitle) && !ctx.windowTitle) {
-      const appName = ctx.app ?? batchApp;
-      if (appName && deadlineMs - Date.now() > 50) {
-        try {
-          const stateRaw = await callOpenComputerUseMcpTool(
-            'get_app_state',
-            { app: appName, text_limit: 400, max_tree_nodes: 30, max_tree_depth: 5 },
-            Math.max(1, deadlineMs - Date.now()),
-            owner,
-          );
-          const stateCtx = parseForegroundContextFromAppState(extractMcpTextItems(stateRaw));
-          if (!ctx.app && stateCtx.app) ctx.app = stateCtx.app;
-          if (!ctx.windowTitle && stateCtx.windowTitle) ctx.windowTitle = stateCtx.windowTitle;
-        } catch {
-          // Best-effort window title probe.
+    // Never substitute target/expected app if list_apps did not verify an active foreground app.
+    if (needWindowTitle && !ctx.windowTitle && ctx.app) {
+      const remState = deadlineMs - Date.now();
+      if (remState <= 0) throw new Error('deadline_exceeded');
+      const stateRaw = await callOpenComputerUseMcpTool(
+        'get_app_state',
+        { app: ctx.app, text_limit: 400, max_tree_nodes: 30, max_tree_depth: 5 },
+        remState,
+        owner,
+        { deadlineMs },
+      );
+      if (stateRaw && typeof stateRaw === 'object' && !Array.isArray(stateRaw) && !(stateRaw as { isError?: unknown }).isError) {
+        const stateCtx = parseForegroundContextFromAppState(extractMcpTextItems(stateRaw));
+        if (stateCtx.app && stateCtx.app.toLowerCase() !== ctx.app.toLowerCase()) {
+          throw new Error(`foreground_probe_conflict:list=${ctx.app},state=${stateCtx.app}`);
         }
+        if (!ctx.windowTitle && stateCtx.windowTitle) ctx.windowTitle = stateCtx.windowTitle;
       }
     }
     return ctx;
   };
 
-  try {
-    for (let idx = 0; idx < steps.length; idx += 1) {
-      const remMs = deadlineMs - Date.now();
-      if (remMs <= 0) {
+  const checkGuard = (current: { app?: string; windowTitle?: string }, stepTargetApp?: string): string | null => {
+    const curApp = current.app?.trim();
+    if (!curApp) return 'foreground_identity_unavailable:missing_app';
+    if (stopOnWindowChange) {
+      const curTitle = current.windowTitle?.trim();
+      if (!curTitle) return 'foreground_identity_unavailable:missing_window_title';
+      if (baseline) {
+        if (baseline.app && curApp.toLowerCase() !== baseline.app.toLowerCase()) {
+          return `window_changed:app:expected=${baseline.app},actual=${curApp}`;
+        }
+        if (baseline.windowTitle && curTitle !== baseline.windowTitle.trim()) {
+          return `window_changed:title:expected=${baseline.windowTitle},actual=${curTitle}`;
+        }
+      }
+    }
+    if (expectedApp && curApp.toLowerCase() !== expectedApp.toLowerCase()) {
+      return `unexpected_app:expected=${expectedApp},actual=${curApp}`;
+    }
+    if (stepTargetApp && curApp.toLowerCase() !== stepTargetApp.toLowerCase()) {
+      return `unexpected_app:target=${stepTargetApp},actual=${curApp}`;
+    }
+    if (expectedWindowTitle && !current.windowTitle?.toLowerCase().includes(expectedWindowTitle.toLowerCase())) {
+      return `unexpected_window_title:expected=${expectedWindowTitle},actual=${current.windowTitle ?? 'unknown'}`;
+    }
+    return null;
+  };
+
+  for (let idx = 0; idx < steps.length; idx += 1) {
+    const remMs = deadlineMs - Date.now();
+    if (remMs <= 0) {
+      stoppedEarly = true;
+      timedOut = true;
+      stopReason = 'deadline_exceeded';
+      failedStepIndex = idx;
+      break;
+    }
+    const step = steps[idx]!;
+    const stepTool = String(step.tool ?? '');
+    const rawStepArgs = (step.arguments && typeof step.arguments === 'object' && !Array.isArray(step.arguments)
+      ? step.arguments
+      : {}) as Record<string, unknown>;
+    const stepTargetApp = optionalStringArg(rawStepArgs, 'app') ?? explicitTargetApp;
+
+    if (needGuard) {
+      try {
+        const current = await probeForeground();
+        latestCtx = current;
+        const guardErr = checkGuard(current, stepTargetApp);
+        if (guardErr) {
+          stoppedEarly = true;
+          stopReason = guardErr;
+          failedStepIndex = idx;
+          break;
+        }
+        baseline ??= current;
+      } catch (probeErr) {
+        const msg = probeErr instanceof Error ? probeErr.message : String(probeErr);
+        if (!msg.startsWith('foreground_probe_')) transportBroken = true;
+        stoppedEarly = true;
+        if (/timeout|deadline/i.test(msg) || deadlineMs - Date.now() <= 0) timedOut = true;
+        stopReason = `step_failed:${idx}:${msg}`;
+        failedStepIndex = idx;
+        break;
+      }
+    }
+
+    if (stepTool === 'sleep') {
+      const ms = Number(rawStepArgs.ms ?? step.ms);
+      const remSleep = deadlineMs - Date.now();
+      if (remSleep < ms) {
+        await new Promise((r) => setTimeout(r, Math.max(0, remSleep)));
         stoppedEarly = true;
         timedOut = true;
         stopReason = 'deadline_exceeded';
         failedStepIndex = idx;
         break;
       }
-      if (needGuard) {
-        const current = await probeForeground();
-        latestCtx = current;
-        if (expectedApp && current.app?.toLowerCase() !== expectedApp.toLowerCase()) {
-          stoppedEarly = true;
-          stopReason = `unexpected_app:expected=${expectedApp},actual=${current.app ?? 'unknown'}`;
-          failedStepIndex = idx;
-          break;
-        }
-        if (expectedWindowTitle && !current.windowTitle?.toLowerCase().includes(expectedWindowTitle.toLowerCase())) {
-          stoppedEarly = true;
-          stopReason = `unexpected_window_title:expected=${expectedWindowTitle},actual=${current.windowTitle ?? 'unknown'}`;
-          failedStepIndex = idx;
-          break;
-        }
-        if (stopOnWindowChange && baseline) {
-          if (baseline.app && current.app?.toLowerCase() !== baseline.app.toLowerCase()) {
-            stoppedEarly = true;
-            stopReason = `window_changed:app:expected=${baseline.app},actual=${current.app ?? 'unknown'}`;
-            failedStepIndex = idx;
-            break;
-          }
-          if (baseline.windowTitle && current.windowTitle !== baseline.windowTitle) {
-            stoppedEarly = true;
-            stopReason = `window_changed:title:expected=${baseline.windowTitle},actual=${current.windowTitle ?? 'unknown'}`;
-            failedStepIndex = idx;
-            break;
-          }
-        }
-        baseline ??= current;
-      }
+      await new Promise((r) => setTimeout(r, ms));
+      completedSteps += 1;
+      continue;
+    }
 
-      const step = steps[idx]!;
-      const stepTool = String(step.tool ?? '');
-      const rawStepArgs = (step.arguments && typeof step.arguments === 'object' && !Array.isArray(step.arguments)
-        ? step.arguments
-        : {}) as Record<string, unknown>;
-      if (stepTool === 'sleep') {
-        const ms = Number(rawStepArgs.ms ?? step.ms);
-        const remSleep = deadlineMs - Date.now();
-        if (remSleep < ms) {
-          await new Promise((r) => setTimeout(r, Math.max(0, remSleep)));
-          stoppedEarly = true;
-          timedOut = true;
-          stopReason = 'deadline_exceeded';
-          failedStepIndex = idx;
-          break;
-        }
-        await new Promise((r) => setTimeout(r, ms));
-        completedSteps += 1;
-        continue;
-      }
-
-      const stepArgs = {
-        ...rawStepArgs,
-        ...(!rawStepArgs.app && (batchApp ?? latestCtx.app) ? { app: batchApp ?? latestCtx.app } : {}),
-      };
-      const parsed = await callOpenComputerUseMcpTool(
+    const stepArgs = {
+      ...rawStepArgs,
+      ...(!rawStepArgs.app && (latestCtx.app ?? batchApp) ? { app: latestCtx.app ?? batchApp } : {}),
+    };
+    try {
+      const stepRem = deadlineMs - Date.now();
+      if (stepRem <= 0) throw new Error('deadline_exceeded');
+      let parsed = await callOpenComputerUseMcpTool(
         helperToolName(stepTool),
         forwardedComputerUseArgs(stepTool, stepArgs),
-        Math.max(1, deadlineMs - Date.now()),
+        stepRem,
         owner,
+        { deadlineMs, skipNoAppStateRetry: true },
       );
+      if (isActionTool(stepTool) && typeof stepArgs.app === 'string' && stepArgs.app.trim() && isNoAppStateError(parsed)) {
+        const remState = deadlineMs - Date.now();
+        if (remState <= 0) throw new Error('deadline_exceeded');
+        await callOpenComputerUseMcpTool(
+          'get_app_state',
+          { app: stepArgs.app, text_limit: 1_000, max_tree_nodes: 1_500, max_tree_depth: 80 },
+          remState,
+          owner,
+          { deadlineMs },
+        );
+        if (needGuard) {
+          const recheck = await probeForeground();
+          const guardErr = checkGuard(recheck, stepTargetApp);
+          if (guardErr) throw new Error(guardErr);
+        }
+        const remRetry = deadlineMs - Date.now();
+        if (remRetry <= 0) throw new Error('deadline_exceeded');
+        parsed = await callOpenComputerUseMcpTool(
+          helperToolName(stepTool),
+          forwardedComputerUseArgs(stepTool, stepArgs),
+          remRetry,
+          owner,
+          { deadlineMs, skipNoAppStateRetry: true },
+        );
+      }
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (parsed as { isError?: unknown }).isError) {
         stoppedEarly = true;
         const detail = extractMcpTextItems(parsed).trim().slice(0, 160) || 'step_failed';
@@ -3245,24 +3516,38 @@ async function runActionBatchTool(
         break;
       }
       completedSteps += 1;
+    } catch (stepErr) {
+      const msg = stepErr instanceof Error ? stepErr.message : String(stepErr);
+      if (!msg.startsWith('window_changed') && !msg.startsWith('unexpected_') && !msg.startsWith('foreground_')) {
+        transportBroken = true;
+      }
+      stoppedEarly = true;
+      if (/timeout|deadline/i.test(msg) || deadlineMs - Date.now() <= 0) timedOut = true;
+      stopReason = `step_failed:${idx}:${msg}`;
+      failedStepIndex = idx;
+      break;
     }
+  }
 
-    const summary = truncateJsonText({
-      ok: !stoppedEarly,
-      stoppedEarly,
-      stopReason,
-      completedSteps,
-      totalSteps: steps.length,
-      failedStepIndex,
-      activeApp: latestCtx.app ?? null,
-      windowTitle: latestCtx.windowTitle ?? null,
-    });
-    const content: ComputerUseContentItem[] = [{ type: 'text', text: summary.text }];
-    let truncated = summary.truncated;
-
-    const remAfter = deadlineMs - Date.now();
-    if (returnStateAfter !== 'none' && !timedOut && remAfter > 100) {
-      try {
+  let postStateContent: ComputerUseContentItem[] = [];
+  let postStateTruncated = false;
+  const remAfter = deadlineMs - Date.now();
+  if (returnStateAfter !== 'none' && !transportBroken && !timedOut && remAfter > 100) {
+    try {
+      if (!stoppedEarly && deadlineMs - Date.now() > 150) {
+        try {
+          const listRaw = await callOpenComputerUseMcpTool('list_apps', {}, deadlineMs - Date.now(), owner, { deadlineMs });
+          if (listRaw && typeof listRaw === 'object' && !Array.isArray(listRaw) && !(listRaw as { isError?: unknown }).isError) {
+            const postCtx = parseForegroundContextFromListApps(extractMcpTextItems(listRaw));
+            if (postCtx.app) latestCtx.app = postCtx.app;
+            if (postCtx.windowTitle) latestCtx.windowTitle = postCtx.windowTitle;
+          }
+        } catch {
+          // Best-effort post-batch foreground probe.
+        }
+      }
+      const remFetch = deadlineMs - Date.now();
+      if (remFetch > 100) {
         const stateRaw = await callOpenComputerUseMcpTool(
           'get_app_state',
           forwardedComputerUseArgs('get_app_state', {
@@ -3270,44 +3555,55 @@ async function runActionBatchTool(
             ...(argsObject.maxNodes !== undefined ? { maxNodes: argsObject.maxNodes } : {}),
             ...(argsObject.maxDepth !== undefined ? { maxDepth: argsObject.maxDepth } : {}),
           }),
-          remAfter,
+          remFetch,
           owner,
+          { deadlineMs },
         );
+        const stateText = extractMcpTextItems(stateRaw);
+        const parsedPost = parseForegroundContextFromAppState(stateText);
+        if (parsedPost.app) latestCtx.app = parsedPost.app;
+        if (parsedPost.windowTitle) latestCtx.windowTitle = parsedPost.windowTitle;
         const normalizedState = await normalizeOpenComputerUseParsedResult('get_app_state', {
           ...argsObject,
           includeState: true,
           ...(returnStateAfter === 'snapshot' ? { includeImage: true } : {}),
         }, stateRaw);
         if (!normalizedState.isError) {
-          truncated ||= normalizedState.truncated;
-          content.push(...normalizedState.content);
+          postStateTruncated = normalizedState.truncated;
+          postStateContent = normalizedState.content;
         }
-      } catch {
-        // Keep batch summary even if trailing state fetch fails.
       }
+    } catch {
+      // Keep batch summary even if trailing state fetch fails.
     }
-
-    return {
-      correlationId: request.correlationId,
-      ok: !stoppedEarly,
-      tool: request.tool,
-      content,
-      durationMs: Date.now() - started,
-      ...(truncated ? { truncated: true } : {}),
-      ...(stoppedEarly ? { error: stopReason ?? 'action_batch_stopped_early', timedOut } : {}),
-    };
-  } catch (error) {
-    const normalized = normalizeError(error instanceof Error ? error.message : String(error), request.tool);
-    return {
-      correlationId: request.correlationId,
-      ok: false,
-      tool: request.tool,
-      content: [],
-      durationMs: Date.now() - started,
-      error: normalized.error,
-      ...(normalized.truncated ? { truncated: true } : {}),
-    };
   }
+
+  const summary = serializeBoundedBatchSummary({
+    ok: !stoppedEarly,
+    stoppedEarly,
+    stopReason,
+    completedSteps,
+    totalSteps: steps.length,
+    failedStepIndex,
+    activeApp: latestCtx.app ?? null,
+    windowTitle: latestCtx.windowTitle ?? null,
+  });
+  if (transportBroken) {
+    await mcpClient?.close().catch(() => {});
+    mcpClient = null;
+  }
+  const content: ComputerUseContentItem[] = [{ type: 'text', text: summary.text }, ...postStateContent];
+  const truncated = summary.truncated || postStateTruncated;
+
+  return {
+    correlationId: request.correlationId,
+    ok: !stoppedEarly,
+    tool: request.tool,
+    content,
+    durationMs: Date.now() - started,
+    ...(truncated ? { truncated: true } : {}),
+    ...(stoppedEarly ? { error: stopReason ?? 'action_batch_stopped_early', timedOut } : {}),
+  };
 }
 
 export async function runComputerUseTool(request: ComputerUseRequest): Promise<ComputerUseResult> {
@@ -3399,25 +3695,29 @@ export async function runComputerUseTool(request: ComputerUseRequest): Promise<C
             ...(argsObject.maxNodes !== undefined ? { maxNodes: argsObject.maxNodes } : {}),
             ...(argsObject.maxDepth !== undefined ? { maxDepth: argsObject.maxDepth } : {}),
           });
-          const snapshot = await callOpenComputerUseMcpTool(
-            'get_app_state', snapshotArgs, timeoutMs,
-            request.resourceOwner ?? sessionResourceOwnerFromEnv(),
-          );
-          const normalized = await normalizeContent(
-            snapshot,
-            returnOptions,
-            returnOptions.includeState ? argsObject : undefined,
-          );
-          return {
-            correlationId: request.correlationId,
-            ok: true,
-            tool: request.tool,
-            content: normalized.content.length > 0
-              ? normalized.content
-              : [{ type: 'text', text: `${request.tool} completed` }],
-            durationMs: Date.now() - started,
-            ...(normalized.truncated ? { truncated: true } : {}),
-          };
+          const remFast = started + timeoutMs - Date.now();
+          if (remFast > 50) {
+            const snapshot = await callOpenComputerUseMcpTool(
+              'get_app_state', snapshotArgs, remFast,
+              request.resourceOwner ?? sessionResourceOwnerFromEnv(),
+              { deadlineMs: started + timeoutMs },
+            );
+            const normalized = await normalizeContent(
+              snapshot,
+              returnOptions,
+              returnOptions.includeState ? argsObject : undefined,
+            );
+            return {
+              correlationId: request.correlationId,
+              ok: true,
+              tool: request.tool,
+              content: normalized.content.length > 0
+                ? normalized.content
+                : [{ type: 'text', text: `${request.tool} completed` }],
+              durationMs: Date.now() - started,
+              ...(normalized.truncated ? { truncated: true } : {}),
+            };
+          }
         } catch {
           // The pointer action already completed; an optional snapshot failure must not replay it.
         }
@@ -3440,10 +3740,13 @@ export async function runComputerUseTool(request: ComputerUseRequest): Promise<C
         forwardedComputerUseArgs(request.tool, argsObject),
         timeoutMs,
         request.resourceOwner ?? sessionResourceOwnerFromEnv(),
+        { deadlineMs: started + timeoutMs },
       );
-    } catch {
+    } catch (mcpErr) {
+      const remFallback = started + timeoutMs - Date.now();
+      if (remFallback <= 0) throw mcpErr;
       const bin = await resolveOpenComputerUseBinary();
-      const proc = await execFileBounded(bin, openComputerUseCallArgs(request.tool, argsJson), timeoutMs + 1_000, openComputerUseEnv(request.tool));
+      const proc = await execFileBounded(bin, openComputerUseCallArgs(request.tool, argsJson), remFallback + 1_000, openComputerUseEnv(request.tool));
       const durationMs = Date.now() - started;
       try { parsed = JSON.parse(proc.stdout); } catch {
         if (proc.error) {
@@ -3491,15 +3794,12 @@ export async function runComputerUseTool(request: ComputerUseRequest): Promise<C
       };
     }
     const returnStateAfter = typeof argsObject.returnStateAfter === 'string' ? argsObject.returnStateAfter : 'none';
-    const hasRichStateText = normalizedResult.content.some((item) => (
-      item.type === 'text' && typeof item.text === 'string'
-      && (item.text.includes('\n') || item.text.trim().startsWith('{') || item.text.trim().startsWith('[') || item.text.length > 80)
-    ));
+    const hasRichStateText = hasUsefulStructuredState(normalizedResult.content);
     const hasImage = normalizedResult.content.some((item) => item.type === 'image');
     const needFollowUp = isActionTool(request.tool)
       && returnStateAfter !== 'none'
       && (!hasRichStateText || (returnStateAfter === 'snapshot' && !hasImage));
-    const remMs = timeoutMs - (Date.now() - started);
+    const remMs = started + timeoutMs - Date.now();
     if (needFollowUp && remMs > 100) {
       try {
         const owner = request.resourceOwner ?? sessionResourceOwnerFromEnv();
@@ -3512,6 +3812,7 @@ export async function runComputerUseTool(request: ComputerUseRequest): Promise<C
           }),
           remMs,
           owner,
+          { deadlineMs: started + timeoutMs },
         );
         const stateNorm = await normalizeOpenComputerUseParsedResult('get_app_state', {
           ...argsObject,

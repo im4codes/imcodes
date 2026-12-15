@@ -1317,4 +1317,340 @@ describe('computer use runner browser user agent', () => {
       server.close();
     }
   });
+
+  it('aborts browser_batch on navigation errorText or load timeout, enforces single shared deadline, and keeps oversized UTF-8 summaries valid JSON', async () => {
+    const http = await import('node:http');
+    const { WebSocketServer } = await import('ws');
+    const { runComputerUseTool } = await import('../../src/node/computer-use-runner.js');
+
+    let navMode: 'ok' | 'error_text' | 'hang_load' = 'ok';
+    let versionDelayMs = 0;
+    const ops: string[] = [];
+
+    const server = http.createServer((req, res) => {
+      if (req.url === '/json/version') {
+        setTimeout(() => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ 'User-Agent': 'HeadlessChrome/130.0.0.0' }));
+        }, versionDelayMs);
+        return;
+      }
+      if (req.url?.startsWith('/json/new')) {
+        const addr = server.address() as { port: number };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${addr.port}/devtools/page/p_ce` }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const wss = new WebSocketServer({ server });
+    wss.on('connection', (ws) => {
+      ws.on('message', (data) => {
+        const msg = JSON.parse(data.toString()) as { id: number; method: string; params?: { expression?: string } };
+        if (msg.method === 'Page.navigate') {
+          ops.push(`navigate:${navMode}`);
+          if (navMode === 'error_text') {
+            ws.send(JSON.stringify({ id: msg.id, result: { frameId: 'f1', errorText: 'net::ERR_FAILED' } }));
+            return;
+          }
+          if (navMode === 'hang_load') {
+            ws.send(JSON.stringify({ id: msg.id, result: { frameId: 'f1' } }));
+            return;
+          }
+          ws.send(JSON.stringify({ id: msg.id, result: { frameId: 'f1' } }));
+          ws.send(JSON.stringify({ method: 'Page.loadEventFired', params: { timestamp: 1 } }));
+          return;
+        }
+        if (msg.method === 'Runtime.evaluate') {
+          const expr = msg.params?.expression ?? '';
+          if (expr.includes('hasVisibleText')) {
+            ops.push('wait_check');
+            ws.send(JSON.stringify({ id: msg.id, result: { result: { value: false } } }));
+            return;
+          }
+          if (expr.includes('visibleText') && expr.includes('elements')) {
+            ops.push('snapshot');
+            ws.send(JSON.stringify({ id: msg.id, result: { result: { value: { url: 'https://ce.test/', title: 'CE', visibleText: 'OK', elements: [] } } } }));
+            return;
+          }
+          if (expr.includes('bigChinese')) {
+            ops.push('eval_big');
+            ws.send(JSON.stringify({ id: msg.id, result: { result: { value: '中文内容'.repeat(40_000) } } }));
+            return;
+          }
+          if (expr.includes("'click'")) {
+            ops.push('click');
+            ws.send(JSON.stringify({ id: msg.id, result: { result: { value: true } } }));
+            return;
+          }
+          ws.send(JSON.stringify({ id: msg.id, result: { result: { value: 'ok' } } }));
+          return;
+        }
+        ws.send(JSON.stringify({ id: msg.id, result: {} }));
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    const addr = server.address() as { port: number };
+    const httpBase = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      // P0 #2a: errorText fails navigation and prevents step 1 click
+      ops.length = 0;
+      navMode = 'error_text';
+      const errNav = await runComputerUseTool({
+        correlationId: 'corr_node_nav_err',
+        tool: 'browser_batch',
+        arguments: {
+          cdpEndpoint: httpBase,
+          steps: [
+            { tool: 'browser_navigate', arguments: { url: 'https://bad.test/' } },
+            { tool: 'browser_click', arguments: { selector: '#go' } },
+          ],
+        },
+        timeoutMs: 3000,
+      });
+      expect(errNav.ok).toBe(false);
+      expect(errNav.error).toContain('net::ERR_FAILED');
+      expect(ops).not.toContain('click');
+
+      // P0 #2b: hanging Page.loadEventFired fails on timeout and never runs step 1 click
+      ops.length = 0;
+      navMode = 'hang_load';
+      const hangNav = await runComputerUseTool({
+        correlationId: 'corr_node_nav_hang',
+        tool: 'browser_batch',
+        arguments: {
+          steps: [
+            { tool: 'browser_navigate', arguments: { url: 'https://hang.test/' } },
+            { tool: 'browser_click', arguments: { selector: '#go' } },
+          ],
+        },
+        timeoutMs: 1000,
+      });
+      expect(hangNav.ok).toBe(false);
+      expect(ops).not.toContain('click');
+
+      // P0 #5: oversized Chinese evaluate result + early stop stays valid JSON
+      ops.length = 0;
+      navMode = 'ok';
+      const bigEval = await runComputerUseTool({
+        correlationId: 'corr_node_big_eval',
+        tool: 'browser_batch',
+        arguments: {
+          steps: [
+            { tool: 'browser_evaluate', arguments: { script: 'bigChinese()' } },
+            { tool: 'browser_wait_for', arguments: { selector: '#missing', timeoutMs: 120, pollIntervalMs: 30 } },
+          ],
+        },
+        timeoutMs: 3000,
+      });
+      expect(bigEval.ok).toBe(false);
+      expect(bigEval.truncated).toBe(true);
+      const parsedSummary = JSON.parse(bigEval.content[0]!.text!) as Record<string, unknown>;
+      expect(parsedSummary).toMatchObject({
+        stoppedEarly: true,
+        completedSteps: 1,
+        failedStepIndex: 1,
+        evaluateResultsTruncated: true,
+      });
+
+      await runComputerUseTool({ correlationId: 'corr_node_ce_close', tool: 'browser_close', arguments: {}, timeoutMs: 3000 });
+
+      // P0 #3: slow /json/version consuming budget shares single deadline and prevents navigate
+      ops.length = 0;
+      versionDelayMs = 1100;
+      const slowInit = await runComputerUseTool({
+        correlationId: 'corr_node_slow_init',
+        tool: 'browser_batch',
+        arguments: {
+          cdpEndpoint: httpBase,
+          steps: [{ tool: 'browser_navigate', arguments: { url: 'https://never.test/' } }],
+        },
+        timeoutMs: 1000,
+      });
+      expect(slowInit.ok).toBe(false);
+      expect(ops).not.toContain('navigate:ok');
+      await runComputerUseTool({ correlationId: 'corr_node_ce_close2', tool: 'browser_close', arguments: {}, timeoutMs: 3000 });
+    } finally {
+      wss.close();
+      server.close();
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('enforces Node action_batch fail-closed foreground guard, disconnect progress preservation, and fresh post-action app_state', async () => {
+    const { runComputerUseTool, closeComputerUseRuntimeForProcessExit } = await import('../../src/node/computer-use-runner.js');
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-node-ab-'));
+    const logFile = join(dir, 'calls.log');
+    const lmodeFile = join(dir, 'lmode.txt');
+    const cmodeFile = join(dir, 'cmode.txt');
+    const tmodeFile = join(dir, 'tmode.txt');
+    const stub = join(dir, 'fake-ocu-node.sh');
+    writeFileSync(stub, `#!/bin/sh
+LOG="${logFile}"
+LMODE="${lmodeFile}"
+CMODE="${cmodeFile}"
+TMODE="${tmodeFile}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"fake-node-ocu","version":"1.0"}}}\\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      tool=$(printf '%s' "$line" | sed -n 's/.*"name":"\\([^"]*\\)".*/\\1/p')
+      printf '%s:%s\\n' "$tool" "$line" >> "$LOG"
+      lmode=$(cat "$LMODE" 2>/dev/null || echo "notes_main")
+      cmode=$(cat "$CMODE" 2>/dev/null || echo "normal")
+      tmode=$(cat "$TMODE" 2>/dev/null || echo "normal")
+      if [ "$tool" = "list_apps" ]; then
+        if [ "$lmode" = "error" ]; then
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"list_apps_down"}]}}\\n' "$id"
+        elif [ "$lmode" = "no_title" ]; then
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"{\\"activeApp\\":\\"Notes\\"}"}]}}\\n' "$id"
+        elif [ "$lmode" = "notes_modal" ]; then
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"{\\"activeApp\\":\\"Notes\\",\\"windowTitle\\":\\"Confirm Delete?\\"}"}]}}\\n' "$id"
+        elif [ "$lmode" = "calculator" ]; then
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"{\\"activeApp\\":\\"Calculator\\",\\"windowTitle\\":\\"Calc\\"}"}]}}\\n' "$id"
+        elif [ "$lmode" = "terminal" ]; then
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"{\\"activeApp\\":\\"Terminal\\",\\"windowTitle\\":\\"zsh\\"}"}]}}\\n' "$id"
+        else
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"{\\"activeApp\\":\\"Notes\\",\\"windowTitle\\":\\"Inbox\\"}"}]}}\\n' "$id"
+        fi
+      elif [ "$tool" = "get_app_state" ]; then
+        if [ "$lmode" = "no_title" ]; then
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"App: Notes"}]}}\\n' "$id"
+        elif printf '%s' "$line" | grep -q '"app":"Calculator"'; then
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"App: Calculator\\\\nWindow: Calc"}]}}\\n' "$id"
+        else
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"App: Notes\\\\nWindow: Inbox"}]}}\\n' "$id"
+        fi
+      elif [ "$tool" = "click" ]; then
+        if [ "$cmode" = "json_ack" ]; then
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"{\\"ok\\":true}"}]}}\\n' "$id"
+        elif [ "$cmode" = "modal_after_click" ]; then
+          printf 'notes_modal' > "$LMODE"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"clicked"}]}}\\n' "$id"
+        elif [ "$cmode" = "switch_to_calc" ]; then
+          printf 'calculator' > "$LMODE"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"clicked"}]}}\\n' "$id"
+        else
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"clicked"}]}}\\n' "$id"
+        fi
+      elif [ "$tool" = "type_text" ]; then
+        if [ "$tmode" = "disconnect" ]; then exit 0; fi
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"typed"}]}}\\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"ok"}]}}\\n' "$id"
+      fi
+      ;;
+  esac
+done
+`);
+    chmodSync(stub, 0o755);
+
+    const prevExe = process.env.IMCODES_COMPUTER_USE_EXE;
+    process.env.IMCODES_COMPUTER_USE_EXE = stub;
+    await closeComputerUseRuntimeForProcessExit();
+
+    try {
+      // 1. list_apps error & missing windowTitle stop before clicking
+      writeFileSync(lmodeFile, 'error');
+      writeFileSync(logFile, '');
+      const rErr = await runComputerUseTool({
+        correlationId: 'corr_node_ab_err',
+        tool: 'action_batch',
+        arguments: { app: 'Notes', steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }] },
+        timeoutMs: 3000,
+      });
+      expect(rErr.ok).toBe(false);
+      expect(readFileSync(logFile, 'utf8')).not.toContain('click:');
+
+      writeFileSync(lmodeFile, 'no_title');
+      writeFileSync(logFile, '');
+      const rNoTitle = await runComputerUseTool({
+        correlationId: 'corr_node_ab_notitle',
+        tool: 'action_batch',
+        arguments: { steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }] },
+        timeoutMs: 3000,
+      });
+      expect(rNoTitle.ok).toBe(false);
+      expect(rNoTitle.error).toContain('missing_window_title');
+      expect(readFileSync(logFile, 'utf8')).not.toContain('click:');
+
+      // 2. same-app modal popup stops before press_key
+      writeFileSync(lmodeFile, 'notes_main');
+      writeFileSync(cmodeFile, 'modal_after_click');
+      writeFileSync(logFile, '');
+      const rModal = await runComputerUseTool({
+        correlationId: 'corr_node_ab_modal',
+        tool: 'action_batch',
+        arguments: {
+          steps: [
+            { tool: 'click', arguments: { x: 1, y: 1 } },
+            { tool: 'press_key', arguments: { key: 'Return' } },
+          ],
+        },
+        timeoutMs: 3000,
+      });
+      expect(rModal.ok).toBe(false);
+      expect(rModal.error).toContain('window_changed:title');
+      expect(readFileSync(logFile, 'utf8')).not.toContain('press_key:');
+
+      // 3. helper disconnect on step 1 preserves completedSteps=1 and skips step 2
+      writeFileSync(lmodeFile, 'notes_main');
+      writeFileSync(cmodeFile, 'normal');
+      writeFileSync(tmodeFile, 'disconnect');
+      writeFileSync(logFile, '');
+      const rDisc = await runComputerUseTool({
+        correlationId: 'corr_node_ab_disc',
+        tool: 'action_batch',
+        arguments: {
+          steps: [
+            { tool: 'click', arguments: { x: 1, y: 1 } },
+            { tool: 'type_text', arguments: { text: 'drop' } },
+            { tool: 'press_key', arguments: { key: 'Return' } },
+          ],
+        },
+        timeoutMs: 3000,
+      });
+      expect(rDisc.ok).toBe(false);
+      expect(JSON.parse(rDisc.content[0]!.text!)).toMatchObject({
+        stoppedEarly: true,
+        completedSteps: 1,
+        failedStepIndex: 1,
+      });
+      expect(readFileSync(logFile, 'utf8')).not.toContain('press_key:');
+
+      // 4. single-step click returning bare {"ok":true} still fetches app_state when returnStateAfter="app_state"
+      writeFileSync(lmodeFile, 'notes_main');
+      writeFileSync(cmodeFile, 'json_ack');
+      writeFileSync(tmodeFile, 'normal');
+      const rJsonAck = await runComputerUseTool({
+        correlationId: 'corr_node_json_ack',
+        tool: 'click',
+        arguments: { app: 'Notes', x: 1, y: 1, returnStateAfter: 'app_state' },
+        timeoutMs: 3000,
+      });
+      expect(rJsonAck.ok).toBe(true);
+      expect(rJsonAck.content.map((c) => c.text).join('\n')).toContain('App: Notes');
+
+      // 5. final step switches foreground Notes -> Calculator -> trailing state targets Calculator
+      writeFileSync(lmodeFile, 'notes_main');
+      writeFileSync(cmodeFile, 'switch_to_calc');
+      const rPostApp = await runComputerUseTool({
+        correlationId: 'corr_node_post_app',
+        tool: 'action_batch',
+        arguments: { steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }] },
+        timeoutMs: 3000,
+      });
+      expect(rPostApp.ok).toBe(true);
+      expect(rPostApp.content.map((c) => c.text).join('\n')).toContain('App: Calculator');
+    } finally {
+      await closeComputerUseRuntimeForProcessExit();
+      if (prevExe === undefined) delete process.env.IMCODES_COMPUTER_USE_EXE;
+      else process.env.IMCODES_COMPUTER_USE_EXE = prevExe;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

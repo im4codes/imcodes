@@ -1126,7 +1126,14 @@ impl ComputerUseManager {
         let client = guard.as_mut().unwrap();
         if tool == "action_batch" {
             return match run_ocu_action_batch(client, args, deadline, &mut cancel_rx).await {
-                Ok(payload) => payload,
+                Ok((payload, client_broken)) => {
+                    if client_broken {
+                        if let Some(mut broken) = guard.take() {
+                            broken.close().await;
+                        }
+                    }
+                    payload
+                }
                 Err(e) => {
                     if e != "authority_revoked" {
                         if let Some(mut broken) = guard.take() {
@@ -5646,18 +5653,17 @@ impl BrowserController {
             completed_steps += 1;
         }
 
-        let summary_json = json!({
-            "ok": !stopped_early,
-            "stoppedEarly": stopped_early,
-            "stopReason": stop_reason,
-            "completedSteps": completed_steps,
-            "totalSteps": total_steps,
-            "failedStepIndex": failed_step_index,
-            "evaluateResults": eval_outputs,
-        });
-        let summary_str = serde_json::to_string(&summary_json).unwrap_or_else(|_| "{}".to_string());
-        let (summary_text, mut truncated) =
-            truncate_utf8_bytes(&summary_str, COMPUTER_USE_MAX_TEXT_BYTES);
+        let (summary_text, mut truncated) = serialize_bounded_batch_summary(
+            !stopped_early,
+            stopped_early,
+            stop_reason.as_deref(),
+            completed_steps,
+            total_steps,
+            failed_step_index,
+            None,
+            Some(&eval_outputs),
+            COMPUTER_USE_MAX_TEXT_BYTES,
+        );
         let mut content = vec![json!({ "type": "text", "text": summary_text })];
 
         if return_snapshot_after
@@ -9138,27 +9144,68 @@ fn extract_mcp_text(raw: &Value) -> String {
         .unwrap_or_default()
 }
 
+fn value_has_structured_state_keys(val: &Value) -> bool {
+    match val {
+        Value::Object(obj) => {
+            const STATE_KEYS: &[&str] = &[
+                "elements",
+                "nodes",
+                "tree",
+                "children",
+                "apps",
+                "windows",
+                "windowTitle",
+                "window_title",
+                "activeApp",
+                "active_app",
+                "visibleText",
+            ];
+            if STATE_KEYS.iter().any(|k| obj.contains_key(*k)) {
+                return true;
+            }
+            const ACK_ONLY_KEYS: &[&str] = &["ok", "status", "success", "completed", "message", "text"];
+            if !obj.is_empty() && obj.keys().all(|k| ACK_ONLY_KEYS.contains(&k.as_str())) {
+                return false;
+            }
+            false
+        }
+        Value::Array(arr) => arr.iter().any(value_has_structured_state_keys),
+        _ => false,
+    }
+}
+
 fn ocu_response_has_useful_state(raw: &Value, need_image: bool) -> bool {
     let items = raw
         .get("content")
         .and_then(|v| v.as_array())
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let has_text = items.iter().any(|item| {
-        item.get("type").and_then(|v| v.as_str()) == Some("text")
-            && item
-                .get("text")
-                .and_then(|v| v.as_str())
-                .is_some_and(|t| {
-                    let trimmed = t.trim();
-                    !trimmed.is_empty()
-                        && (trimmed.contains('\n')
-                            || trimmed.starts_with('{')
-                            || trimmed.starts_with('[')
-                            || trimmed.len() > 80)
-                })
+    let has_state = items.iter().any(|item| {
+        if item.get("type").and_then(|v| v.as_str()) != Some("text") {
+            return false;
+        }
+        let Some(t) = item.get("text").and_then(|v| v.as_str()) else {
+            return false;
+        };
+        let trimmed = t.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+            return value_has_structured_state_keys(&parsed);
+        }
+        trimmed.lines().any(|line| {
+            let l = line.trim();
+            l.starts_with('[')
+                || l.starts_with("App:")
+                || l.starts_with("Active App:")
+                || l.starts_with("Window:")
+                || l.starts_with("Window Title:")
+                || l.contains("AXWindow")
+                || l.contains("AXApplication")
+        })
     });
-    if !has_text {
+    if !has_state {
         return false;
     }
     if need_image {
@@ -9167,6 +9214,121 @@ fn ocu_response_has_useful_state(raw: &Value, need_image: bool) -> bool {
             .any(|item| item.get("type").and_then(|v| v.as_str()) == Some("image"));
     }
     true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serialize_bounded_batch_summary(
+    ok: bool,
+    stopped_early: bool,
+    stop_reason: Option<&str>,
+    completed_steps: usize,
+    total_steps: usize,
+    failed_step_index: Option<usize>,
+    foreground: Option<&ForegroundContext>,
+    eval_outputs: Option<&[Value]>,
+    max_bytes: usize,
+) -> (String, bool) {
+    let clamp_opt_str = |s: Option<&str>, limit: usize| -> (Option<String>, bool) {
+        match s {
+            None => (None, false),
+            Some(v) => {
+                let (cut, t) = truncate_utf8_bytes(v, limit);
+                (Some(cut), t)
+            }
+        }
+    };
+    let (mut sr, mut trunc) = clamp_opt_str(stop_reason, 512);
+    let (mut app_s, app_t) = clamp_opt_str(foreground.and_then(|f| f.app.as_deref()), 256);
+    let (mut win_s, win_t) = clamp_opt_str(foreground.and_then(|f| f.window_title.as_deref()), 256);
+    trunc |= app_t || win_t;
+
+    let build_json = |sr_v: &Option<String>,
+                      app_v: &Option<String>,
+                      win_v: &Option<String>,
+                      evals: Option<Vec<Value>>,
+                      eval_trunc: bool| -> Value {
+        let mut map = Map::new();
+        map.insert("ok".to_string(), json!(ok));
+        map.insert("stoppedEarly".to_string(), json!(stopped_early));
+        map.insert("stopReason".to_string(), json!(sr_v));
+        map.insert("completedSteps".to_string(), json!(completed_steps));
+        map.insert("totalSteps".to_string(), json!(total_steps));
+        map.insert("failedStepIndex".to_string(), json!(failed_step_index));
+        if foreground.is_some() {
+            map.insert("activeApp".to_string(), json!(app_v));
+            map.insert("windowTitle".to_string(), json!(win_v));
+        }
+        if let Some(ev) = evals {
+            map.insert("evaluateResults".to_string(), Value::Array(ev));
+            if eval_trunc {
+                map.insert("evaluateResultsTruncated".to_string(), json!(true));
+            }
+        }
+        Value::Object(map)
+    };
+
+    if let Some(raw_evals) = eval_outputs {
+        let full_val = build_json(&sr, &app_s, &win_s, Some(raw_evals.to_vec()), false);
+        let full_str = serde_json::to_string(&full_val).unwrap_or_else(|_| "{}".to_string());
+        if full_str.len() <= max_bytes {
+            return (full_str, trunc);
+        }
+        trunc = true;
+        // Budget variable evaluateResults incrementally before serialization so outer JSON never breaks.
+        let skeleton_val = build_json(&sr, &app_s, &win_s, Some(Vec::new()), true);
+        let skeleton_len = serde_json::to_string(&skeleton_val).map(|s| s.len()).unwrap_or(256);
+        let mut remaining_budget = max_bytes.saturating_sub(skeleton_len).saturating_sub(64);
+        let mut bounded_evals: Vec<Value> = Vec::new();
+        for item in raw_evals {
+            let step_idx = item.get("step").cloned().unwrap_or(json!(0));
+            let serialized_item = serde_json::to_string(item).unwrap_or_else(|_| "null".to_string());
+            if serialized_item.len() + 2 <= remaining_budget {
+                remaining_budget = remaining_budget.saturating_sub(serialized_item.len() + 1);
+                bounded_evals.push(item.clone());
+                continue;
+            }
+            if remaining_budget > 80 {
+                let raw_text = item
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| {
+                        serde_json::to_string(item.get("value").unwrap_or(&Value::Null))
+                            .unwrap_or_else(|_| "null".to_string())
+                    });
+                let slice_budget = remaining_budget.saturating_sub(64);
+                let (cut, _) = truncate_utf8_bytes(&raw_text, slice_budget);
+                let compact = json!({ "step": step_idx, "value": cut, "truncated": true });
+                let compact_str = serde_json::to_string(&compact).unwrap_or_default();
+                if compact_str.len() + 2 <= remaining_budget {
+                    bounded_evals.push(compact);
+                }
+            }
+            break;
+        }
+        let candidate = serde_json::to_string(&build_json(&sr, &app_s, &win_s, Some(bounded_evals), true))
+            .unwrap_or_else(|_| "{}".to_string());
+        if candidate.len() <= max_bytes {
+            return (candidate, true);
+        }
+        let fallback = serde_json::to_string(&build_json(&sr, &app_s, &win_s, Some(Vec::new()), true))
+            .unwrap_or_else(|_| "{}".to_string());
+        if fallback.len() <= max_bytes {
+            return (fallback, true);
+        }
+    }
+
+    let base_val = build_json(&sr, &app_s, &win_s, None, false);
+    let base_str = serde_json::to_string(&base_val).unwrap_or_else(|_| "{}".to_string());
+    if base_str.len() <= max_bytes {
+        return (base_str, trunc);
+    }
+    sr = sr.map(|s| truncate_utf8_bytes(&s, 64).0);
+    app_s = app_s.map(|s| truncate_utf8_bytes(&s, 64).0);
+    win_s = win_s.map(|s| truncate_utf8_bytes(&s, 64).0);
+    let tiny = serde_json::to_string(&build_json(&sr, &app_s, &win_s, None, false))
+        .unwrap_or_else(|_| "{}".to_string());
+    (tiny, true)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -9351,52 +9513,62 @@ async fn fetch_trailing_app_state(
 
 async fn probe_foreground_context(
     client: &mut OcuMcpClient,
-    preferred_app: Option<&str>,
     need_window_title: bool,
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
-) -> Result<ForegroundContext, String> {
+) -> Result<ForegroundContext, (String, bool)> {
+    if remaining_until(deadline).is_zero() {
+        return Err(("deadline_exceeded".to_string(), false));
+    }
     let list_res = tokio::select! {
-        res = client.request("tools/call", json!({ "name": "list_apps", "arguments": {} }), deadline) => res?,
-        _ = wait_cancel_changed(cancel_rx) => return Err("authority_revoked".to_string()),
+        res = client.request("tools/call", json!({ "name": "list_apps", "arguments": {} }), deadline) => res.map_err(|e| (e, true))?,
+        _ = wait_cancel_changed(cancel_rx) => return Err(("authority_revoked".to_string(), false)),
     };
-    let mut ctx = if list_res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
-        ForegroundContext::default()
-    } else {
-        parse_foreground_from_list_apps(&extract_mcp_text(&list_res))
-    };
-
+    if list_res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+        let msg = extract_mcp_text(&list_res);
+        let detail = if msg.trim().is_empty() {
+            "list_apps_failed".to_string()
+        } else {
+            msg.trim().chars().take(120).collect()
+        };
+        return Err((format!("foreground_probe_failed:{detail}"), false));
+    }
+    let mut ctx = parse_foreground_from_list_apps(&extract_mcp_text(&list_res));
+    // Never treat an unverified target app as foreground; only query get_app_state for the
+    // foreground app actually reported by list_apps.
     if need_window_title && ctx.window_title.is_none() {
-        let lookup_app = ctx
-            .app
-            .as_deref()
-            .or(preferred_app);
-        if let Some(app_name) = lookup_app {
+        if let Some(active_app) = ctx.app.as_deref() {
+            if remaining_until(deadline).is_zero() {
+                return Err(("deadline_exceeded".to_string(), false));
+            }
             let state_res = tokio::select! {
                 res = client.request(
                     "tools/call",
                     json!({
                         "name": "get_app_state",
                         "arguments": {
-                            "app": app_name,
+                            "app": active_app,
                             "text_limit": 400,
                             "max_tree_nodes": 30,
                             "max_tree_depth": 5,
                         }
                     }),
                     deadline,
-                ) => res,
-                _ = wait_cancel_changed(cancel_rx) => return Err("authority_revoked".to_string()),
+                ) => res.map_err(|e| (e, true))?,
+                _ = wait_cancel_changed(cancel_rx) => return Err(("authority_revoked".to_string(), false)),
             };
-            if let Ok(raw) = state_res {
-                if raw.get("isError").and_then(|v| v.as_bool()) != Some(true) {
-                    let state_ctx = parse_foreground_from_app_state(&extract_mcp_text(&raw));
-                    if ctx.app.is_none() {
-                        ctx.app = state_ctx.app;
+            if state_res.get("isError").and_then(|v| v.as_bool()) != Some(true) {
+                let state_ctx = parse_foreground_from_app_state(&extract_mcp_text(&state_res));
+                if let Some(state_app) = state_ctx.app.as_deref() {
+                    if !state_app.eq_ignore_ascii_case(active_app) {
+                        return Err((
+                            format!("foreground_probe_conflict:list={active_app},state={state_app}"),
+                            false,
+                        ));
                     }
-                    if ctx.window_title.is_none() {
-                        ctx.window_title = state_ctx.window_title;
-                    }
+                }
+                if ctx.window_title.is_none() {
+                    ctx.window_title = state_ctx.window_title;
                 }
             }
         }
@@ -9410,19 +9582,49 @@ fn check_foreground_guard(
     baseline: Option<&ForegroundContext>,
     stop_on_window_change: bool,
     expected_app: Option<&str>,
+    target_app: Option<&str>,
     expected_window_title: Option<&str>,
 ) -> Option<String> {
-    if let Some(exp_app) = expected_app {
-        let exp_norm = exp_app.trim().to_ascii_lowercase();
-        let cur_norm = current
-            .app
+    let Some(cur_app) = current.app.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some("foreground_identity_unavailable:missing_app".to_string());
+    };
+    if stop_on_window_change {
+        let Some(cur_title) = current
+            .window_title
             .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase());
-        if cur_norm.as_deref() != Some(exp_norm.as_str()) {
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Some("foreground_identity_unavailable:missing_window_title".to_string());
+        };
+        if let Some(base) = baseline {
+            if let Some(base_app) = base.app.as_deref().map(str::trim) {
+                if !cur_app.eq_ignore_ascii_case(base_app) {
+                    return Some(format!("window_changed:app:expected={base_app},actual={cur_app}"));
+                }
+            }
+            if let Some(base_title) = base.window_title.as_deref().map(str::trim) {
+                if cur_title != base_title {
+                    return Some(format!(
+                        "window_changed:title:expected={base_title},actual={cur_title}"
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(exp_app) = expected_app {
+        if !cur_app.eq_ignore_ascii_case(exp_app.trim()) {
             return Some(format!(
-                "unexpected_app:expected={},actual={}",
+                "unexpected_app:expected={},actual={cur_app}",
                 exp_app.trim(),
-                current.app.as_deref().unwrap_or("unknown")
+            ));
+        }
+    }
+    if let Some(t_app) = target_app {
+        if !cur_app.eq_ignore_ascii_case(t_app.trim()) {
+            return Some(format!(
+                "unexpected_app:target={},actual={cur_app}",
+                t_app.trim(),
             ));
         }
     }
@@ -9440,32 +9642,6 @@ fn check_foreground_guard(
             ));
         }
     }
-    if stop_on_window_change {
-        if let Some(base) = baseline {
-            if base.app.is_some()
-                && current
-                    .app
-                    .as_deref()
-                    .map(str::to_ascii_lowercase)
-                    != base.app.as_deref().map(str::to_ascii_lowercase)
-            {
-                return Some(format!(
-                    "window_changed:app:expected={},actual={}",
-                    base.app.as_deref().unwrap_or("unknown"),
-                    current.app.as_deref().unwrap_or("unknown")
-                ));
-            }
-            if base.window_title.is_some()
-                && current.window_title.as_deref() != base.window_title.as_deref()
-            {
-                return Some(format!(
-                    "window_changed:title:expected={},actual={}",
-                    base.window_title.as_deref().unwrap_or("unknown"),
-                    current.window_title.as_deref().unwrap_or("unknown")
-                ));
-            }
-        }
-    }
     None
 }
 
@@ -9474,9 +9650,9 @@ async fn run_ocu_action_batch(
     args: &Map<String, Value>,
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
-) -> Result<ComputerUseResultPayload, String> {
+) -> Result<(ComputerUseResultPayload, bool), String> {
     let Some(steps) = args.get("steps").and_then(|v| v.as_array()) else {
-        return Ok(ComputerUseResultPayload::failure("invalid_steps", false));
+        return Ok((ComputerUseResultPayload::failure("invalid_steps", false), false));
     };
     let stop_on_window_change = args
         .get("stopOnWindowChange")
@@ -9484,10 +9660,11 @@ async fn run_ocu_action_batch(
         .unwrap_or(true);
     let expected_app = optional_nonempty_str(args, "expectedApp");
     let expected_window_title = optional_nonempty_str(args, "expectedWindowTitle");
-    let batch_app = optional_nonempty_str(args, "app").or(expected_app);
+    let explicit_target_app = optional_nonempty_str(args, "app");
+    let batch_app = explicit_target_app.or(expected_app);
     let return_state_after = match parse_return_state_after(args, "app_state") {
         Ok(mode) => mode,
-        Err(code) => return Ok(ComputerUseResultPayload::failure(code, false)),
+        Err(code) => return Ok((ComputerUseResultPayload::failure(code, false), false)),
     };
 
     let need_guard =
@@ -9502,6 +9679,7 @@ async fn run_ocu_action_batch(
     let mut stop_reason: Option<String> = None;
     let mut failed_step_index: Option<usize> = None;
     let mut timed_out = false;
+    let mut client_broken = false;
 
     for (idx, step_val) in steps.iter().enumerate() {
         if remaining_until(deadline).is_zero() {
@@ -9511,33 +9689,6 @@ async fn run_ocu_action_batch(
             failed_step_index = Some(idx);
             break;
         }
-        if need_guard {
-            let current_ctx = probe_foreground_context(
-                client,
-                batch_app,
-                need_window_title,
-                deadline,
-                cancel_rx,
-            )
-            .await?;
-            latest_ctx = current_ctx.clone();
-            if let Some(reason) = check_foreground_guard(
-                &current_ctx,
-                baseline.as_ref(),
-                stop_on_window_change,
-                expected_app,
-                expected_window_title,
-            ) {
-                stopped_early = true;
-                stop_reason = Some(reason);
-                failed_step_index = Some(idx);
-                break;
-            }
-            if baseline.is_none() {
-                baseline = Some(current_ctx);
-            }
-        }
-
         let Some(step) = step_val.as_object() else {
             stopped_early = true;
             stop_reason = Some(format!("step_failed:{idx}:invalid_step"));
@@ -9556,6 +9707,42 @@ async fn run_ocu_action_batch(
             .get("arguments")
             .and_then(|v| v.as_object())
             .unwrap_or(&empty_map);
+        let step_target_app = optional_nonempty_str(raw_step_args, "app").or(explicit_target_app);
+
+        if need_guard {
+            match probe_foreground_context(client, need_window_title, deadline, cancel_rx).await {
+                Ok(current_ctx) => {
+                    latest_ctx = current_ctx.clone();
+                    if let Some(reason) = check_foreground_guard(
+                        &current_ctx,
+                        baseline.as_ref(),
+                        stop_on_window_change,
+                        expected_app,
+                        step_target_app,
+                        expected_window_title,
+                    ) {
+                        stopped_early = true;
+                        stop_reason = Some(reason);
+                        failed_step_index = Some(idx);
+                        break;
+                    }
+                    if baseline.is_none() {
+                        baseline = Some(current_ctx);
+                    }
+                }
+                Err((err, broken)) => {
+                    if err == "authority_revoked" {
+                        return Err(err);
+                    }
+                    client_broken |= broken;
+                    stopped_early = true;
+                    timed_out |= err.contains("timeout") || remaining_until(deadline).is_zero();
+                    stop_reason = Some(format!("step_failed:{idx}:{err}"));
+                    failed_step_index = Some(idx);
+                    break;
+                }
+            }
+        }
 
         if step_tool == "sleep" {
             let ms = match validate_sleep_ms(step, raw_step_args) {
@@ -9589,7 +9776,7 @@ async fn run_ocu_action_batch(
 
         let mut step_args = raw_step_args.clone();
         if !step_args.contains_key("app") {
-            if let Some(app_name) = batch_app.or_else(|| latest_ctx.app.as_deref()) {
+            if let Some(app_name) = latest_ctx.app.as_deref().or(batch_app) {
                 step_args.insert("app".to_string(), json!(app_name));
             }
         }
@@ -9616,7 +9803,8 @@ async fn run_ocu_action_batch(
 
         let helper_tool = helper_tool_name(step_tool);
         let forwarded = forwarded_ocu_args(step_tool, &step_args);
-        let step_res = tokio::select! {
+        let mut retry_cancel = cancel_rx.clone();
+        let step_call_res: Result<Value, String> = tokio::select! {
             res = async {
                 let mut res = client
                     .request(
@@ -9641,7 +9829,25 @@ async fn run_ocu_action_batch(
                                 }),
                                 deadline,
                             )
-                            .await;
+                            .await?;
+                        if need_guard {
+                            let recheck = probe_foreground_context(client, need_window_title, deadline, &mut retry_cancel)
+                                .await
+                                .map_err(|(err, _)| err)?;
+                            if let Some(reason) = check_foreground_guard(
+                                &recheck,
+                                baseline.as_ref(),
+                                stop_on_window_change,
+                                expected_app,
+                                step_target_app,
+                                expected_window_title,
+                            ) {
+                                return Err(reason);
+                            }
+                        }
+                        if remaining_until(deadline).is_zero() {
+                            return Err("deadline_exceeded".to_string());
+                        }
                         res = client
                             .request(
                                 "tools/call",
@@ -9652,8 +9858,29 @@ async fn run_ocu_action_batch(
                     }
                 }
                 Ok::<Value, String>(res)
-            } => res?,
+            } => res,
             _ = wait_cancel_changed(cancel_rx) => return Err("authority_revoked".to_string()),
+        };
+
+        let step_res = match step_call_res {
+            Ok(v) => v,
+            Err(err) => {
+                if err == "authority_revoked" {
+                    return Err(err);
+                }
+                // Preserve completedSteps so callers know 0..idx succeeded before transport/step error.
+                if !err.starts_with("window_changed")
+                    && !err.starts_with("unexpected_")
+                    && !err.starts_with("foreground_")
+                {
+                    client_broken = true;
+                }
+                stopped_early = true;
+                timed_out |= err.contains("timeout") || remaining_until(deadline).is_zero();
+                stop_reason = Some(format!("step_failed:{idx}:{err}"));
+                failed_step_index = Some(idx);
+                break;
+            }
         };
 
         if step_res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
@@ -9671,54 +9898,89 @@ async fn run_ocu_action_batch(
         completed_steps += 1;
     }
 
-    let summary_json = json!({
-        "ok": !stopped_early,
-        "stoppedEarly": stopped_early,
-        "stopReason": stop_reason,
-        "completedSteps": completed_steps,
-        "totalSteps": total_steps,
-        "failedStepIndex": failed_step_index,
-        "activeApp": latest_ctx.app,
-        "windowTitle": latest_ctx.window_title,
-    });
-    let summary_str = serde_json::to_string(&summary_json).unwrap_or_else(|_| "{}".to_string());
-    let (summary_text, mut truncated) =
-        truncate_utf8_bytes(&summary_str, COMPUTER_USE_MAX_TEXT_BYTES);
-    let mut content = vec![json!({ "type": "text", "text": summary_text })];
-
+    let mut post_state_raw: Option<Value> = None;
     if return_state_after != "none"
+        && !client_broken
         && !timed_out
         && remaining_until(deadline) > Duration::from_millis(100)
     {
-        let target_app = latest_ctx.app.as_deref().or(batch_app);
-        let state_res = tokio::select! {
-            res = fetch_trailing_app_state(client, target_app, args, deadline) => res,
-            _ = wait_cancel_changed(cancel_rx) => return Err("authority_revoked".to_string()),
-        };
-        if let Ok(raw_state) = state_res {
-            let mut norm_args = args.clone();
-            if return_state_after == "snapshot" {
-                norm_args.insert("includeImage".to_string(), json!(true));
+        if !stopped_early && remaining_until(deadline) > Duration::from_millis(150) {
+            match probe_foreground_context(client, false, deadline, cancel_rx).await {
+                Ok(post_ctx) if post_ctx.app.is_some() => {
+                    latest_ctx.app = post_ctx.app;
+                    if post_ctx.window_title.is_some() {
+                        latest_ctx.window_title = post_ctx.window_title;
+                    }
+                }
+                Err((err, broken)) => {
+                    if err == "authority_revoked" {
+                        return Err(err);
+                    }
+                    client_broken |= broken;
+                }
+                _ => {}
             }
-            norm_args.insert("includeState".to_string(), json!(true));
-            let state_payload = normalize_ocu_result("get_app_state", &norm_args, &raw_state);
-            if state_payload.ok {
-                truncated |= state_payload.truncated;
-                content.extend(state_payload.content);
+        }
+        if !client_broken && remaining_until(deadline) > Duration::from_millis(100) {
+            let target_app = latest_ctx.app.as_deref().or(batch_app);
+            let state_res = tokio::select! {
+                res = fetch_trailing_app_state(client, target_app, args, deadline) => res,
+                _ = wait_cancel_changed(cancel_rx) => return Err("authority_revoked".to_string()),
+            };
+            match state_res {
+                Ok(raw_state) => {
+                    if latest_ctx.window_title.is_none() || !stopped_early {
+                        let parsed_post = parse_foreground_from_app_state(&extract_mcp_text(&raw_state));
+                        if parsed_post.app.is_some() {
+                            latest_ctx.app = parsed_post.app;
+                        }
+                        if parsed_post.window_title.is_some() {
+                            latest_ctx.window_title = parsed_post.window_title;
+                        }
+                    }
+                    post_state_raw = Some(raw_state);
+                }
+                Err(_) => {
+                    client_broken = true;
+                }
             }
+        }
+    }
+
+    let (summary_text, mut truncated) = serialize_bounded_batch_summary(
+        !stopped_early,
+        stopped_early,
+        stop_reason.as_deref(),
+        completed_steps,
+        total_steps,
+        failed_step_index,
+        Some(&latest_ctx),
+        None,
+        COMPUTER_USE_MAX_TEXT_BYTES,
+    );
+    let mut content = vec![json!({ "type": "text", "text": summary_text })];
+
+    if let Some(raw_state) = post_state_raw {
+        let mut norm_args = args.clone();
+        if return_state_after == "snapshot" {
+            norm_args.insert("includeImage".to_string(), json!(true));
+        }
+        norm_args.insert("includeState".to_string(), json!(true));
+        let state_payload = normalize_ocu_result("get_app_state", &norm_args, &raw_state);
+        if state_payload.ok {
+            truncated |= state_payload.truncated;
+            content.extend(state_payload.content);
         }
     }
 
     if stopped_early {
         let err = stop_reason.unwrap_or_else(|| "action_batch_stopped_early".to_string());
-        Ok(ComputerUseResultPayload::failure_with_content(
-            err,
-            timed_out,
-            content,
-            truncated,
+        Ok((
+            ComputerUseResultPayload::failure_with_content(err, timed_out, content, truncated),
+            client_broken,
         ))
     } else {
-        Ok(ComputerUseResultPayload::success(content, truncated))
+        Ok((ComputerUseResultPayload::success(content, truncated), client_broken))
     }
 }
 
@@ -14337,7 +14599,7 @@ mod tests {
         assert_eq!(validate_computer_use_frame(&bad_snap_flag).unwrap_err().2, "invalid_returnSnapshotAfter");
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn action_batch_enforces_fail_closed_early_stop_deadline_and_return_state_after() {
         use std::os::unix::fs::PermissionsExt;
@@ -14814,6 +15076,417 @@ done
         assert_eq!(res_4["content"].as_array().unwrap().len(), 2);
         assert!(res_4["content"][1]["text"].as_str().unwrap().contains("Batch Page"));
         assert_eq!(ws_connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        mgr.cancel_all().await;
+        srv.abort();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn action_batch_counterexamples_missing_identity_modal_target_conflict_retry_disconnect_and_post_app_state() {
+        use std::os::unix::fs::PermissionsExt;
+        let _env_guard = TEST_OCU_ENV_LOCK.lock().await;
+        let dir = std::env::temp_dir().join(format!("imcodes_ocu2_ce_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_file = dir.join("calls.log");
+        let list_mode_file = dir.join("list_mode.txt");
+        let click_mode_file = dir.join("click_mode.txt");
+        let type_mode_file = dir.join("type_mode.txt");
+        let stub = dir.join("fake-ocu-ce.sh");
+
+        let script = format!(
+            r#"#!/bin/sh
+LOG="{log}"
+LMODE="{lmode}"
+CMODE="{cmode}"
+TMODE="{tmode}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":"2024-11-05","capabilities":{{}},"serverInfo":{{"name":"fake-ocu","version":"1.0"}}}}}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      tool=$(printf '%s' "$line" | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
+      printf '%s:%s\n' "$tool" "$line" >> "$LOG"
+      lmode=$(cat "$LMODE" 2>/dev/null || echo "notes_main")
+      cmode=$(cat "$CMODE" 2>/dev/null || echo "normal")
+      tmode=$(cat "$TMODE" 2>/dev/null || echo "normal")
+      if [ "$tool" = "list_apps" ]; then
+        if [ "$lmode" = "error" ]; then
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"isError":true,"content":[{{"type":"text","text":"list_apps_down"}}]}}}}\n' "$id"
+        elif [ "$lmode" = "empty" ]; then
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[]}}}}\n' "$id"
+        elif [ "$lmode" = "no_title" ]; then
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"{{\\"activeApp\\":\\"Notes\\"}}"}}]}}}}\n' "$id"
+        elif [ "$lmode" = "notes_modal" ]; then
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"{{\\"activeApp\\":\\"Notes\\",\\"windowTitle\\":\\"Confirm Delete?\\"}}"}}]}}}}\n' "$id"
+        elif [ "$lmode" = "calculator" ]; then
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"{{\\"activeApp\\":\\"Calculator\\",\\"windowTitle\\":\\"Calc\\"}}"}}]}}}}\n' "$id"
+        elif [ "$lmode" = "terminal" ]; then
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"{{\\"activeApp\\":\\"Terminal\\",\\"windowTitle\\":\\"zsh\\"}}"}}]}}}}\n' "$id"
+        else
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"{{\\"activeApp\\":\\"Notes\\",\\"windowTitle\\":\\"Inbox\\"}}"}}]}}}}\n' "$id"
+        fi
+      elif [ "$tool" = "get_app_state" ]; then
+        if [ "$lmode" = "no_title" ]; then
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"App: Notes\\n[0] button \\"OK\\""}}]}}}}\n' "$id"
+        elif [ "$cmode" = "retry_switch_to_terminal" ]; then
+          printf 'terminal' > "$LMODE"
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"App: Terminal\\nWindow: zsh"}}]}}}}\n' "$id"
+        elif printf '%s' "$line" | grep -q '"app":"Calculator"'; then
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"App: Calculator\\nWindow: Calc\\n[0] button \\"=\\""}}]}}}}\n' "$id"
+        else
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"App: Notes\\nWindow: Inbox\\n[0] button \\"Save\\""}}]}}}}\n' "$id"
+        fi
+      elif [ "$tool" = "click" ]; then
+        if [ "$cmode" = "json_ack" ]; then
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"{{\\"ok\\":true}}"}}]}}}}\n' "$id"
+        elif [ "$cmode" = "modal_after_click" ]; then
+          printf 'notes_modal' > "$LMODE"
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"clicked"}}]}}}}\n' "$id"
+        elif [ "$cmode" = "switch_to_calc_after_click" ]; then
+          printf 'calculator' > "$LMODE"
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"clicked"}}]}}}}\n' "$id"
+        elif [ "$cmode" = "retry_switch_to_terminal" ]; then
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"isError":true,"content":[{{"type":"text","text":"No app state is available"}}]}}}}\n' "$id"
+        else
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"clicked"}}]}}}}\n' "$id"
+        fi
+      elif [ "$tool" = "type_text" ]; then
+        if [ "$tmode" = "disconnect" ]; then
+          exit 0
+        fi
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"typed"}}]}}}}\n' "$id"
+      else
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"%s completed"}}]}}}}\n' "$id" "$tool"
+      fi
+      ;;
+  esac
+done
+"#,
+            log = log_file.display(),
+            lmode = list_mode_file.display(),
+            cmode = click_mode_file.display(),
+            tmode = type_mode_file.display()
+        );
+        std::fs::write(&stub, script).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let prev = std::env::var_os("IMCODES_COMPUTER_USE_EXE");
+        std::env::set_var("IMCODES_COMPUTER_USE_EXE", &stub);
+
+        let mut mgr_inner = ComputerUseManager::new();
+        mgr_inner.test_allow_headless_linux_ocu = true;
+        let mgr = Arc::new(mgr_inner);
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        // 1a. list_apps returns isError or empty -> stops BEFORE step 0
+        for mode in ["error", "empty"] {
+            std::fs::write(&list_mode_file, mode).unwrap();
+            std::fs::write(&click_mode_file, "normal").unwrap();
+            std::fs::write(&type_mode_file, "normal").unwrap();
+            std::fs::write(&log_file, "").unwrap();
+            mgr.dispatch(
+                json!({
+                    "type": "computer.use",
+                    "correlationId": format!("corr_ce_1a_{mode}"),
+                    "tool": "action_batch",
+                    "arguments": { "app": "Notes", "steps": [{ "tool": "click", "arguments": { "x": 1, "y": 1 } }] },
+                    "timeoutMs": 5000
+                }),
+                out_tx.clone(),
+                auth_rx.clone(),
+            ).await;
+            let res = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+            assert_eq!(res["ok"], false, "{res}");
+            let summary: Value = serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(summary["stoppedEarly"], true);
+            assert_eq!(summary["completedSteps"], 0);
+            let log = std::fs::read_to_string(&log_file).unwrap();
+            assert!(!log.contains("click:"), "must not click when list_apps={mode}: {log}");
+        }
+
+        // 1b. missing windowTitle while stopOnWindowChange=true -> stops BEFORE step 0
+        std::fs::write(&list_mode_file, "no_title").unwrap();
+        std::fs::write(&log_file, "").unwrap();
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_ce_1b_notitle",
+                "tool": "action_batch",
+                "arguments": { "steps": [{ "tool": "click", "arguments": { "x": 1, "y": 1 } }] },
+                "timeoutMs": 5000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        ).await;
+        let res_1b = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res_1b["ok"], false, "{res_1b}");
+        assert!(res_1b["error"].as_str().unwrap().contains("missing_window_title"), "{res_1b}");
+        assert!(!std::fs::read_to_string(&log_file).unwrap().contains("click:"));
+
+        // 1c. same-app modal popup changes windowTitle after step 0 -> step 1 never executes
+        std::fs::write(&list_mode_file, "notes_main").unwrap();
+        std::fs::write(&click_mode_file, "modal_after_click").unwrap();
+        std::fs::write(&log_file, "").unwrap();
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_ce_1c_modal",
+                "tool": "action_batch",
+                "arguments": {
+                    "steps": [
+                        { "tool": "click", "arguments": { "x": 1, "y": 1 } },
+                        { "tool": "press_key", "arguments": { "key": "Return" } }
+                    ]
+                },
+                "timeoutMs": 5000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        ).await;
+        let res_1c = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res_1c["ok"], false, "{res_1c}");
+        assert!(res_1c["error"].as_str().unwrap().contains("window_changed:title"), "{res_1c}");
+        let log_1c = std::fs::read_to_string(&log_file).unwrap();
+        assert!(!log_1c.contains("press_key:"), "modal popup must abort before press_key: {log_1c}");
+
+        // 1d. target conflict (args.app="Notes" vs active="Terminal") -> stops BEFORE step 0
+        std::fs::write(&list_mode_file, "terminal").unwrap();
+        std::fs::write(&click_mode_file, "normal").unwrap();
+        std::fs::write(&log_file, "").unwrap();
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_ce_1d_conflict",
+                "tool": "action_batch",
+                "arguments": { "app": "Notes", "steps": [{ "tool": "click", "arguments": { "x": 1, "y": 1 } }] },
+                "timeoutMs": 5000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        ).await;
+        let res_1d = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res_1d["ok"], false, "{res_1d}");
+        assert!(res_1d["error"].as_str().unwrap().contains("unexpected_app"), "{res_1d}");
+        assert!(!std::fs::read_to_string(&log_file).unwrap().contains("click:"));
+
+        // 1e. No app state retry re-verifies foreground guard before re-clicking
+        std::fs::write(&list_mode_file, "notes_main").unwrap();
+        std::fs::write(&click_mode_file, "retry_switch_to_terminal").unwrap();
+        std::fs::write(&log_file, "").unwrap();
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_ce_1e_retry",
+                "tool": "action_batch",
+                "arguments": { "app": "Notes", "steps": [{ "tool": "click", "arguments": { "x": 1, "y": 1 } }] },
+                "timeoutMs": 5000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        ).await;
+        let res_1e = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res_1e["ok"], false, "{res_1e}");
+        let log_1e = std::fs::read_to_string(&log_file).unwrap();
+        assert_eq!(log_1e.matches("click:").count(), 1, "retry click must be blocked after foreground switched: {log_1e}");
+
+        // 4. Mid-batch helper disconnect on step 1 -> preserves completedSteps=1, failedStepIndex=1, step 2 not executed
+        std::fs::write(&list_mode_file, "notes_main").unwrap();
+        std::fs::write(&click_mode_file, "normal").unwrap();
+        std::fs::write(&type_mode_file, "disconnect").unwrap();
+        std::fs::write(&log_file, "").unwrap();
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_ce_4_disconnect",
+                "tool": "action_batch",
+                "arguments": {
+                    "steps": [
+                        { "tool": "click", "arguments": { "x": 1, "y": 1 } },
+                        { "tool": "type_text", "arguments": { "text": "drop" } },
+                        { "tool": "press_key", "arguments": { "key": "Return" } }
+                    ]
+                },
+                "timeoutMs": 5000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        ).await;
+        let res_4 = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res_4["ok"], false, "{res_4}");
+        let summary_4: Value = serde_json::from_str(res_4["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(summary_4["stoppedEarly"], true);
+        assert_eq!(summary_4["completedSteps"], 1);
+        assert_eq!(summary_4["failedStepIndex"], 1);
+        assert!(!std::fs::read_to_string(&log_file).unwrap().contains("press_key:"));
+
+        // 6a. Single-step click returning bare {"ok":true} JSON ack with returnStateAfter="app_state" still fetches get_app_state
+        std::fs::write(&list_mode_file, "notes_main").unwrap();
+        std::fs::write(&click_mode_file, "json_ack").unwrap();
+        std::fs::write(&type_mode_file, "normal").unwrap();
+        std::fs::write(&log_file, "").unwrap();
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_ce_6a_json_ack",
+                "tool": "click",
+                "arguments": { "app": "Notes", "x": 1, "y": 1, "returnStateAfter": "app_state" },
+                "timeoutMs": 5000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        ).await;
+        let res_6a = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res_6a["ok"], true, "{res_6a}");
+        let text_6a: String = res_6a["content"].as_array().unwrap().iter().filter_map(|i| i["text"].as_str()).collect::<Vec<_>>().join("\n");
+        assert!(text_6a.contains("App: Notes"), "must fetch get_app_state after bare json ok ack: {text_6a}");
+
+        // 6b. Final-step focus transition Notes -> Calculator fetches trailing Calculator state instead of stale Notes
+        std::fs::write(&list_mode_file, "notes_main").unwrap();
+        std::fs::write(&click_mode_file, "switch_to_calc_after_click").unwrap();
+        std::fs::write(&log_file, "").unwrap();
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_ce_6b_post_app",
+                "tool": "action_batch",
+                "arguments": { "steps": [{ "tool": "click", "arguments": { "x": 1, "y": 1 } }] },
+                "timeoutMs": 5000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        ).await;
+        let res_6b = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res_6b["ok"], true, "{res_6b}");
+        let text_6b: String = res_6b["content"].as_array().unwrap().iter().filter_map(|i| i["text"].as_str()).collect::<Vec<_>>().join("\n");
+        assert!(text_6b.contains("App: Calculator"), "trailing app_state must target post-batch foreground app: {text_6b}");
+
+        mgr.cancel_all().await;
+        if let Some(p) = prev {
+            std::env::set_var("IMCODES_COMPUTER_USE_EXE", p);
+        } else {
+            std::env::remove_var("IMCODES_COMPUTER_USE_EXE");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn browser_batch_oversized_chinese_eval_before_early_stop_stays_valid_parseable_json() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_endpoint = format!("ws://127.0.0.1:{}/devtools/page/p_big", addr.port());
+        let http_base = format!("http://127.0.0.1:{}", addr.port());
+        let ws_c = ws_endpoint.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let ws_ep = ws_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if req.to_ascii_lowercase().contains("upgrade: websocket") {
+                        let key = req
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("sec-websocket-key").then(|| v.trim().to_string())
+                            })
+                            .unwrap_or_default();
+                        let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+                        let hs = format!(
+                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                        );
+                        if stream.write_all(hs.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                            stream,
+                            tokio_tungstenite::tungstenite::protocol::Role::Server,
+                            None,
+                        )
+                        .await;
+                        while let Some(Ok(msg)) = ws.next().await {
+                            let Message::Text(txt) = msg else { continue };
+                            let Ok(val) = serde_json::from_str::<Value>(&txt) else { continue };
+                            let id = val["id"].as_u64().unwrap_or(0);
+                            let method = val["method"].as_str().unwrap_or("");
+                            let result = match method {
+                                "Runtime.evaluate" => {
+                                    let expr = val["params"]["expression"].as_str().unwrap_or("");
+                                    if expr.contains("hasVisibleText") {
+                                        json!({ "result": { "value": false } })
+                                    } else if expr.contains("visibleText") {
+                                        json!({ "result": { "value": { "url": "https://b.test/", "title": "Big", "visibleText": "OK", "elements": [] } } })
+                                    } else if expr.contains("bigUtf8") {
+                                        let huge = "中文状态输出".repeat(55_000);
+                                        json!({ "result": { "value": huge } })
+                                    } else {
+                                        json!({ "result": { "value": "HeadlessChrome/130.0.0.0" } })
+                                    }
+                                }
+                                _ => json!({}),
+                            };
+                            let _ = ws.send(Message::Text(json!({ "id": id, "result": result }).to_string().into())).await;
+                        }
+                        return;
+                    }
+                    let (status, body) = if req.contains("GET /json/version") {
+                        ("200 OK", json!({ "User-Agent": "HeadlessChrome/130.0.0.0" }))
+                    } else if req.contains("/json/new") {
+                        ("200 OK", json!({ "webSocketDebuggerUrl": ws_ep }))
+                    } else {
+                        ("404 Not Found", json!({}))
+                    };
+                    let body_str = serde_json::to_string(&body).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_str.len(),
+                        body_str
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mgr = Arc::new(ComputerUseManager::new());
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_bb_huge_utf8",
+                "tool": "browser_batch",
+                "arguments": {
+                    "cdpEndpoint": http_base,
+                    "steps": [
+                        { "tool": "browser_evaluate", "arguments": { "script": "bigUtf8()" } },
+                        { "tool": "browser_wait_for", "arguments": { "selector": "#missing", "timeoutMs": 120, "pollIntervalMs": 30 } }
+                    ]
+                },
+                "timeoutMs": 5000
+            }),
+            out_tx,
+            auth_rx,
+        ).await;
+        let res = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res["ok"], false, "{res}");
+        assert_eq!(res["truncated"], true, "{res}");
+        let parsed: Value = serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).expect("summary JSON must remain valid parseable JSON");
+        assert_eq!(parsed["stoppedEarly"], true);
+        assert_eq!(parsed["completedSteps"], 1);
+        assert_eq!(parsed["failedStepIndex"], 1);
+        assert_eq!(parsed["evaluateResultsTruncated"], true);
 
         mgr.cancel_all().await;
         srv.abort();
