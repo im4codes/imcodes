@@ -1534,9 +1534,12 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         if (!isSession && !isCsrf) return;
         if (removed) {
           if (isSession && cause !== 'overwrite') {
-            localNodeController.resetAutoClaimCooldown(origin);
+            localNodeController.notifyAuthSessionEnded(origin);
           }
           return;
+        }
+        if (isSession) {
+          localNodeController.notifyAuthSessionCookieUpdated(origin, cookie.value);
         }
         void localNodeController.tryAutoClaimLocalNode();
       });

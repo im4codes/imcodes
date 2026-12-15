@@ -3107,4 +3107,119 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
     await shell.dispose();
     rmSync(userDataDir, { recursive: true, force: true });
   });
+
+  it('invalidates in-flight shell auto-claim on logout and replays with the newly logged-in account', async () => {
+    const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-pc-shell-acct-switch-'));
+    const idPath = path.join(userDataDir, 'public-identity.json');
+    const origin = 'https://app.im.codes';
+    writeFileSync(idPath, JSON.stringify({ version: 1, nodeId: '1234567890', serverUrl: origin }));
+
+    const cookieStore = new Map<string, string>();
+    const cookies = Object.assign(new EventEmitter(), {
+      get: vi.fn(async ({ name }: { url: string; name?: string }) => {
+        if (name && cookieStore.has(name)) {
+          return [{ name, value: cookieStore.get(name)!, domain: 'app.im.codes', path: '/', secure: true }];
+        }
+        return [];
+      }),
+    }) as unknown as CookiesChangeEventLike & EventEmitter;
+
+    let releaseFirstState!: () => void;
+    let firstStatePaused = false;
+    const firstStateGate = new Promise<void>((resolve) => { releaseFirstState = resolve; });
+    const confirmCookiesSeen: Array<string | null> = [];
+    const fetchCalls: string[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const headers = new Headers(init?.headers);
+      fetchCalls.push(`${method} ${url}`);
+      if (url === 'http://127.0.0.1:43751/') {
+        const res = new Response('<script>var B={"csrf":"shell-csrf-2"};</script>', {
+          status: 200,
+          headers: { 'set-cookie': 'aidesk-local-session=shell-local-2; HttpOnly; SameSite=Strict; Path=/' },
+        });
+        Object.defineProperty(res, 'url', { value: url });
+        return res;
+      }
+      if (url === 'http://127.0.0.1:43751/api/state') {
+        if (!firstStatePaused) {
+          firstStatePaused = true;
+          await firstStateGate;
+        }
+        const res = new Response(JSON.stringify({ publicNodeId: '1234567890', claimState: 'unclaimed' }), { status: 200 });
+        Object.defineProperty(res, 'url', { value: url });
+        return res;
+      }
+      if (url === 'http://127.0.0.1:43751/api/action') {
+        const res = new Response(JSON.stringify({
+          ok: true,
+          qrClaim: {
+            status: 'pending',
+            qrUrl: `${origin}/qr-auth?s=0123456789abcdef01234567&t=secretTokenValue_1234567890abcd`,
+          },
+        }), { status: 200 });
+        Object.defineProperty(res, 'url', { value: url });
+        return res;
+      }
+      if (url === `${origin}/api/qr-auth/confirm`) {
+        confirmCookiesSeen.push(headers.get('cookie'));
+        const res = new Response(JSON.stringify({ ok: true, claimState: 'claimed' }), { status: 200 });
+        Object.defineProperty(res, 'url', { value: url });
+        return res;
+      }
+      return new Response('', { status: 404 });
+    });
+
+    const shell = createPcAppShell({
+      platform: 'linux',
+      appName: 'IM.codes',
+      userDataDir,
+      bindDeps: {
+        existsSync: () => false,
+        runCli: vi.fn(async () => ({ exitCode: 0, stdout: '', stderr: '' })),
+      },
+      localNodeDeps: {
+        identityPaths: [idPath],
+        fetchImpl: fetchMock as unknown as typeof fetch,
+        runCommand: vi.fn(async () => {}),
+        pollAttempts: 2,
+        pollIntervalMs: 0,
+      },
+      createMainWindow: (opts) => createFakeShellWindow({ webPreferences: opts.webPreferences, cookies }),
+      createPromptWindow: () => { throw new Error('unused'); },
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: async () => ({ response: 0 }),
+    });
+
+    await shell.addAndSelectServer(origin);
+    cookieStore.set(COOKIE_SESSION, 'sess-user-A');
+    cookieStore.set(COOKIE_CSRF, 'csrf-user-A');
+    cookies.emit('changed', {}, { name: COOKIE_SESSION, value: 'sess-user-A', domain: 'app.im.codes' } satisfies CookieLike, 'explicit', false);
+
+    await vi.waitFor(() => {
+      expect(fetchCalls).toContain('GET http://127.0.0.1:43751/api/state');
+    });
+
+    // User A logs out, then User B logs in while User A's local panel request is still suspended.
+    cookieStore.delete(COOKIE_SESSION);
+    cookieStore.delete(COOKIE_CSRF);
+    cookies.emit('changed', {}, { name: COOKIE_SESSION, value: 'sess-user-A', domain: 'app.im.codes' } satisfies CookieLike, 'explicit', true);
+
+    cookieStore.set(COOKIE_SESSION, 'sess-user-B');
+    cookieStore.set(COOKIE_CSRF, 'csrf-user-B');
+    cookies.emit('changed', {}, { name: COOKIE_SESSION, value: 'sess-user-B', domain: 'app.im.codes' } satisfies CookieLike, 'explicit', false);
+
+    releaseFirstState();
+    await vi.waitFor(() => {
+      expect(confirmCookiesSeen).toHaveLength(1);
+    });
+    expect(confirmCookiesSeen).toEqual(['rcc_session=sess-user-B; rcc_csrf=csrf-user-B']);
+
+    await shell.dispose();
+    rmSync(userDataDir, { recursive: true, force: true });
+  });
 });

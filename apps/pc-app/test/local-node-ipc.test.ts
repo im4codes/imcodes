@@ -935,4 +935,221 @@ describe('PC App local controlled-node IPC', () => {
     expect(await raceCtrl.tryAutoClaimLocalNode()).toEqual({ outcome: 'untrusted_origin', nodeId: '1234567890' });
     expect(raceHarness.calls.some((c) => c.url.includes('/api/qr-auth/confirm'))).toBe(false);
   });
+
+  it('aborts in-flight claim on mid-flight logout or same-origin account switch and confirms only with the latest session', async () => {
+    // 1. Mid-flight logout during suspended local panel /api/state must never send confirm.
+    const logoutDir = makeTempDir('pc-app-midflight-logout-');
+    const logoutIdPath = join(logoutDir, 'public-identity.json');
+    writeFileSync(logoutIdPath, JSON.stringify({ version: 1, nodeId: '1234567890', serverUrl: 'https://im.example' }));
+
+    let logoutCookies: { sessionValue: string | null; csrfValue: string | null } = {
+      sessionValue: 'sess-user-A',
+      csrfValue: 'csrf-user-A',
+    };
+    let releaseLogoutState!: () => void;
+    const logoutStateGate = new Promise<void>((resolve) => { releaseLogoutState = resolve; });
+    const logoutFetchCalls: string[] = [];
+    const logoutFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      logoutFetchCalls.push(`${init?.method ?? 'GET'} ${url}`);
+      if (url === 'http://127.0.0.1:43751/') {
+        const res = new Response('<script>var B={"csrf":"local-csrf"};</script>', {
+          status: 200,
+          headers: { 'set-cookie': 'aidesk-local-session=local-sess; HttpOnly' },
+        });
+        Object.defineProperty(res, 'url', { value: url });
+        return res;
+      }
+      if (url === 'http://127.0.0.1:43751/api/state') {
+        await logoutStateGate;
+        const res = new Response(JSON.stringify({ publicNodeId: '1234567890', claimState: 'unclaimed' }), { status: 200 });
+        Object.defineProperty(res, 'url', { value: url });
+        return res;
+      }
+      if (url === 'http://127.0.0.1:43751/api/action') {
+        const res = new Response(JSON.stringify({
+          ok: true,
+          qrClaim: { qrUrl: 'https://im.example/qr-auth?s=0123456789abcdef01234567&t=secretTokenValue_1234567890abcd' },
+        }), { status: 200 });
+        Object.defineProperty(res, 'url', { value: url });
+        return res;
+      }
+      if (url === 'https://im.example/api/qr-auth/confirm') {
+        const res = new Response(JSON.stringify({ ok: true }), { status: 200 });
+        Object.defineProperty(res, 'url', { value: url });
+        return res;
+      }
+      return new Response('', { status: 404 });
+    });
+
+    const logoutCtrl = createPcAppLocalNodeController(makeDeps({
+      identityPaths: [logoutIdPath],
+      getSessionCookies: async () => logoutCookies,
+      fetchImpl: logoutFetch as unknown as typeof fetch,
+    }));
+    const logoutRun = logoutCtrl.tryAutoClaimLocalNode();
+    await vi.waitFor(() => {
+      expect(logoutFetchCalls).toContain('GET http://127.0.0.1:43751/api/state');
+    });
+    // Simulate silent cookie clear (even without notifyAuthSessionEnded) while /api/state hangs.
+    logoutCookies = { sessionValue: null, csrfValue: null };
+    releaseLogoutState();
+    expect(await logoutRun).toEqual({ outcome: 'untrusted_origin', nodeId: '1234567890' });
+    expect(logoutFetchCalls.some((c) => c.includes('/api/qr-auth/confirm'))).toBe(false);
+
+    // 2. Mid-flight same-origin account switch (User A -> User B) while /api/action hangs:
+    //    User A's in-flight claim must abort before confirm, and User B's queued claim confirms with User B's cookies.
+    const switchDir = makeTempDir('pc-app-midflight-acct-');
+    const switchIdPath = join(switchDir, 'public-identity.json');
+    writeFileSync(switchIdPath, JSON.stringify({ version: 1, nodeId: '1234567890', serverUrl: 'https://im.example' }));
+
+    let activeCookies = { sessionValue: 'sess-user-A', csrfValue: 'csrf-user-A' };
+    let claimState: 'unclaimed' | 'claimed' = 'unclaimed';
+    let releaseAction!: () => void;
+    let blockedOnce = false;
+    const actionGate = new Promise<void>((resolve) => { releaseAction = resolve; });
+    const confirmCookiesSeen: Array<{ cookie: string | null; csrf: string | null }> = [];
+    const switchFetchCalls: string[] = [];
+
+    const switchFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      switchFetchCalls.push(`${init?.method ?? 'GET'} ${url}`);
+      if (url === 'http://127.0.0.1:43751/') {
+        const res = new Response('<script>var B={"csrf":"local-csrf"};</script>', {
+          status: 200,
+          headers: { 'set-cookie': 'aidesk-local-session=local-sess; HttpOnly' },
+        });
+        Object.defineProperty(res, 'url', { value: url });
+        return res;
+      }
+      if (url === 'http://127.0.0.1:43751/api/state') {
+        const res = new Response(JSON.stringify({ publicNodeId: '1234567890', claimState }), { status: 200 });
+        Object.defineProperty(res, 'url', { value: url });
+        return res;
+      }
+      if (url === 'http://127.0.0.1:43751/api/action') {
+        if (!blockedOnce) {
+          blockedOnce = true;
+          await actionGate;
+        }
+        const res = new Response(JSON.stringify({
+          ok: true,
+          qrClaim: { qrUrl: 'https://im.example/qr-auth?s=0123456789abcdef01234567&t=secretTokenValue_1234567890abcd' },
+        }), { status: 200 });
+        Object.defineProperty(res, 'url', { value: url });
+        return res;
+      }
+      if (url === 'https://im.example/api/qr-auth/confirm') {
+        confirmCookiesSeen.push({ cookie: headers.get('cookie'), csrf: headers.get('x-csrf-token') });
+        claimState = 'claimed';
+        const res = new Response(JSON.stringify({ ok: true }), { status: 200 });
+        Object.defineProperty(res, 'url', { value: url });
+        return res;
+      }
+      return new Response('', { status: 404 });
+    });
+
+    const switchCtrl = createPcAppLocalNodeController(makeDeps({
+      identityPaths: [switchIdPath],
+      getSessionCookies: async () => activeCookies,
+      fetchImpl: switchFetch as unknown as typeof fetch,
+    }));
+
+    const runA = switchCtrl.tryAutoClaimLocalNode();
+    await vi.waitFor(() => {
+      expect(switchFetchCalls).toContain('POST http://127.0.0.1:43751/api/action');
+    });
+
+    // Switch account on same origin while User A's action is in flight.
+    activeCookies = { sessionValue: 'sess-user-B', csrfValue: 'csrf-user-B' };
+    switchCtrl.notifyAuthSessionCookieUpdated('https://im.example', 'sess-user-B');
+    const runBTrigger = await switchCtrl.tryAutoClaimLocalNode();
+    expect(runBTrigger).toEqual({ outcome: 'in_flight', nodeId: '1234567890' });
+
+    releaseAction();
+    expect(await runA).toEqual({ outcome: 'untrusted_origin', nodeId: '1234567890' });
+
+    await vi.waitFor(() => {
+      expect(confirmCookiesSeen).toHaveLength(1);
+    });
+    expect(confirmCookiesSeen).toEqual([
+      { cookie: 'rcc_session=sess-user-B; rcc_csrf=csrf-user-B', csrf: 'csrf-user-B' },
+    ]);
+  });
+
+  it('replays pending auto-claim for newly switched server after an older origin install or claim finishes', async () => {
+    const dir = makeTempDir('pc-app-server-switch-replay-');
+    const idPath = join(dir, 'public-identity.json');
+    // Pre-deployed node belongs to Server B, while Server A is currently running installThisComputer.
+    writeFileSync(idPath, JSON.stringify({ version: 1, nodeId: '1234567890', serverUrl: 'https://server-b.example' }));
+
+    let currentOrigin: string | null = 'https://server-a.example';
+    let releaseServerAMe!: () => void;
+    const serverAMeGate = new Promise<void>((resolve) => { releaseServerAMe = resolve; });
+    const fetchCalls: string[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      fetchCalls.push(`${init?.method ?? 'GET'} ${url}`);
+      if (url === 'https://server-a.example/api/auth/user/me') {
+        await serverAMeGate;
+        const res = new Response(JSON.stringify({ id: 'usr_a' }), { status: 200 });
+        Object.defineProperty(res, 'url', { value: url });
+        return res;
+      }
+      if (url === 'http://127.0.0.1:43751/') {
+        const res = new Response('<script>var B={"csrf":"local-csrf"};</script>', {
+          status: 200,
+          headers: { 'set-cookie': 'aidesk-local-session=local-sess; HttpOnly' },
+        });
+        Object.defineProperty(res, 'url', { value: url });
+        return res;
+      }
+      if (url === 'http://127.0.0.1:43751/api/state') {
+        const res = new Response(JSON.stringify({ publicNodeId: '1234567890', claimState: 'unclaimed' }), { status: 200 });
+        Object.defineProperty(res, 'url', { value: url });
+        return res;
+      }
+      if (url === 'http://127.0.0.1:43751/api/action') {
+        const res = new Response(JSON.stringify({
+          ok: true,
+          qrClaim: { qrUrl: 'https://server-b.example/qr-auth?s=0123456789abcdef01234567&t=secretTokenValue_1234567890abcd' },
+        }), { status: 200 });
+        Object.defineProperty(res, 'url', { value: url });
+        return res;
+      }
+      if (url === 'https://server-b.example/api/qr-auth/confirm') {
+        const res = new Response(JSON.stringify({ ok: true }), { status: 200 });
+        Object.defineProperty(res, 'url', { value: url });
+        return res;
+      }
+      return new Response('', { status: 404 });
+    });
+
+    const ctrl = createPcAppLocalNodeController(makeDeps({
+      identityPaths: [idPath],
+      getCurrentTrustedOrigin: () => currentOrigin,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    }));
+
+    const installA = ctrl.installThisComputer();
+    await vi.waitFor(() => {
+      expect(fetchCalls).toContain('GET https://server-a.example/api/auth/user/me');
+    });
+
+    // Switch to Server B (already signed in) and trigger auto-claim BEFORE Server A's fetch settles.
+    currentOrigin = 'https://server-b.example';
+    ctrl.invalidateOriginContext();
+    const triggerB = await ctrl.tryAutoClaimLocalNode();
+    expect(triggerB).toEqual({ outcome: 'in_flight', nodeId: '1234567890' });
+
+    // Server A finishes and releases lock -> Server B's pending auto-claim must replay automatically.
+    releaseServerAMe();
+    expect(await installA).toEqual({ ok: false, errorCode: 'untrusted_origin' });
+
+    await vi.waitFor(() => {
+      expect(fetchCalls).toContain('POST https://server-b.example/api/qr-auth/confirm');
+    });
+  });
 });

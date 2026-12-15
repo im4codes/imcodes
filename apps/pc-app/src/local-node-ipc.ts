@@ -132,6 +132,8 @@ export interface PcAppLocalNodeController {
   getStatus: () => PcAppLocalNodeStatus;
   tryAutoClaimLocalNode: () => Promise<PcAppLocalNodeAutoClaimResult>;
   resetAutoClaimCooldown: (origin?: string | null) => void;
+  notifyAuthSessionEnded: (origin?: string | null) => void;
+  notifyAuthSessionCookieUpdated: (origin?: string | null, sessionValue?: string | null) => void;
   installThisComputer: () => Promise<PcAppLocalNodeInstallResult>;
   invalidateOriginContext: () => void;
   notifyChanged: () => void;
@@ -432,7 +434,10 @@ export function createPcAppLocalNodeController(
   let originEpoch = 0;
   let registeredIpc: PcAppIpcMainLike | null = null;
   let activeAutoClaim: Promise<PcAppLocalNodeAutoClaimResult> | null = null;
-  let pendingAutoClaimRetry = false;
+  let activeClaimOrigin: string | null = null;
+  let activeClaimSessionHash: string | null = null;
+  let pendingAutoClaimTarget: { origin: string; epoch: number } | null = null;
+  let lastRunAbortedForAuthChange = false;
   const autoClaimStates = new Map<
     string,
     { outcome: PcAppLocalNodeAutoClaimOutcome; at: number; sessionHash: string }
@@ -481,6 +486,39 @@ export function createPcAppLocalNodeController(
     }
   };
 
+  const notifyAuthSessionEnded = (origin?: string | null): void => {
+    const normalized = origin ? normalizeHttpOrigin(origin) : null;
+    const currentOrigin = normalizeHttpOrigin(deps.getCurrentTrustedOrigin());
+    if (!normalized || normalized === currentOrigin) {
+      originEpoch += 1;
+      if (pendingAutoClaimTarget && (!normalized || pendingAutoClaimTarget.origin === normalized)) {
+        pendingAutoClaimTarget = null;
+      }
+    }
+    resetAutoClaimCooldown(normalized);
+  };
+
+  const notifyAuthSessionCookieUpdated = (origin?: string | null, sessionValue?: string | null): void => {
+    const normalized = origin ? normalizeHttpOrigin(origin) : null;
+    const currentOrigin = normalizeHttpOrigin(deps.getCurrentTrustedOrigin());
+    if (normalized && currentOrigin && normalized !== currentOrigin) return;
+    const nextHash = typeof sessionValue === 'string' && sessionValue.trim()
+      ? hashSessionCookie(sessionValue.trim())
+      : null;
+    if (
+      activeAutoClaim !== null
+      && activeClaimOrigin === (normalized ?? currentOrigin)
+      && nextHash !== null
+      && activeClaimSessionHash !== null
+      && nextHash !== activeClaimSessionHash
+    ) {
+      // Same-origin account switch while an older claim probe is still in flight:
+      // invalidate the stale in-flight context and clear non-claimed cooldowns.
+      originEpoch += 1;
+      resetAutoClaimCooldown(normalized ?? currentOrigin);
+    }
+  };
+
   const getStatusForOrigin = (originOverride?: string | null): PcAppLocalNodeStatus => {
     const currentOrigin = originOverride !== undefined
       ? normalizeHttpOrigin(originOverride)
@@ -517,8 +555,27 @@ export function createPcAppLocalNodeController(
 
   const invalidateOriginContext = (): void => {
     originEpoch += 1;
-    pendingAutoClaimRetry = false;
+    if (pendingAutoClaimTarget && pendingAutoClaimTarget.epoch < originEpoch) {
+      pendingAutoClaimTarget = null;
+    }
     notifyChanged();
+  };
+
+  const drainPendingAutoClaim = (
+    finishedOrigin: string,
+    finishedEpoch: number,
+    outcome?: PcAppLocalNodeAutoClaimOutcome,
+    abortedForAuthChange = false,
+  ): void => {
+    if (!pendingAutoClaimTarget || installing || activeAutoClaim) return;
+    const pending = pendingAutoClaimTarget;
+    pendingAutoClaimTarget = null;
+    const currentOrigin = normalizeHttpOrigin(deps.getCurrentTrustedOrigin());
+    if (currentOrigin !== pending.origin || originEpoch !== pending.epoch) return;
+    const switchedContext = pending.origin !== finishedOrigin || pending.epoch !== finishedEpoch;
+    if (switchedContext || abortedForAuthChange || outcome === 'not_authenticated') {
+      void tryAutoClaimLocalNode();
+    }
   };
 
   const executeZeroElevationClaim = async (
@@ -685,7 +742,28 @@ export function createPcAppLocalNodeController(
       return { outcome: 'untrusted_origin', nodeId: identity.nodeId };
     }
 
-    // Step 4: Confirm the claim against initiatedOrigin using the authenticated user session cookies.
+    // Step 4: Re-verify live auth cookies right before confirming so mid-flight logout
+    // or same-origin account switch can never confirm with a stale session.
+    try {
+      const liveCookies = await deps.getSessionCookies(initiatedOrigin);
+      if (!isSameTrustedContext()) {
+        return { outcome: 'untrusted_origin', nodeId: identity.nodeId };
+      }
+      const liveSession = liveCookies.sessionValue?.trim() ?? '';
+      const liveCsrf = liveCookies.csrfValue?.trim() ?? '';
+      if (!liveSession || !liveCsrf) {
+        lastRunAbortedForAuthChange = true;
+        return { outcome: 'untrusted_origin', nodeId: identity.nodeId };
+      }
+      if (liveSession !== auth.sessionValue || liveCsrf !== auth.csrfValue) {
+        lastRunAbortedForAuthChange = true;
+        return { outcome: 'untrusted_origin', nodeId: identity.nodeId };
+      }
+    } catch {
+      return { outcome: 'untrusted_origin', nodeId: identity.nodeId };
+    }
+
+    // Confirm the claim against initiatedOrigin using the verified current session cookies.
     try {
       const confirmRes = await fetchStrict(
         `${initiatedOrigin}/api/qr-auth/confirm`,
@@ -783,14 +861,19 @@ export function createPcAppLocalNodeController(
       return { outcome: 'not_applicable', nodeId: null };
     }
     if (installing) {
+      pendingAutoClaimTarget = { origin: initiatedOrigin, epoch: initiatedEpoch };
       return { outcome: 'in_flight', nodeId: identity.nodeId };
     }
     if (activeAutoClaim) {
-      // Queue one follow-up check if a second auth cookie (e.g. rcc_csrf) landed while in flight.
-      pendingAutoClaimRetry = true;
+      // Preserve the latest trusted context (same-origin cookie arrival, account switch,
+      // or server switch) so releasing the single-flight lock replays it once cleanly.
+      pendingAutoClaimTarget = { origin: initiatedOrigin, epoch: initiatedEpoch };
       return { outcome: 'in_flight', nodeId: identity.nodeId };
     }
 
+    lastRunAbortedForAuthChange = false;
+    activeClaimOrigin = initiatedOrigin;
+    activeClaimSessionHash = null;
     const promise = (async (): Promise<PcAppLocalNodeAutoClaimResult> => {
       const cookies = await deps.getSessionCookies(initiatedOrigin);
       if (originEpoch !== initiatedEpoch || normalizeHttpOrigin(deps.getCurrentTrustedOrigin()) !== initiatedOrigin) {
@@ -801,6 +884,7 @@ export function createPcAppLocalNodeController(
       if (!sessionValue || !csrfValue) {
         return { outcome: 'not_authenticated', nodeId: identity.nodeId };
       }
+      activeClaimSessionHash = hashSessionCookie(sessionValue);
       return executeZeroElevationClaim(
         initiatedOrigin,
         initiatedEpoch,
@@ -816,20 +900,14 @@ export function createPcAppLocalNodeController(
       finalResult = await promise;
       return finalResult;
     } finally {
+      const authAborted = lastRunAbortedForAuthChange;
+      lastRunAbortedForAuthChange = false;
       if (activeAutoClaim === promise) {
         activeAutoClaim = null;
+        activeClaimOrigin = null;
+        activeClaimSessionHash = null;
       }
-      const shouldRetry = pendingAutoClaimRetry;
-      pendingAutoClaimRetry = false;
-      if (
-        shouldRetry
-        && finalResult?.outcome === 'not_authenticated'
-        && !installing
-        && originEpoch === initiatedEpoch
-        && normalizeHttpOrigin(deps.getCurrentTrustedOrigin()) === initiatedOrigin
-      ) {
-        void tryAutoClaimLocalNode();
-      }
+      drainPendingAutoClaim(initiatedOrigin, initiatedEpoch, finalResult?.outcome, authAborted);
     }
   };
 
@@ -1112,6 +1190,7 @@ export function createPcAppLocalNodeController(
     } finally {
       installing = false;
       notifyChanged();
+      drainPendingAutoClaim(initiatedOrigin, initiatedEpoch);
     }
   };
 
@@ -1150,6 +1229,8 @@ export function createPcAppLocalNodeController(
     getStatus,
     tryAutoClaimLocalNode,
     resetAutoClaimCooldown,
+    notifyAuthSessionEnded,
+    notifyAuthSessionCookieUpdated,
     installThisComputer,
     invalidateOriginContext,
     notifyChanged,
