@@ -10638,21 +10638,32 @@ function UserMessageText({
     ...sharedRichOptions,
     hoistImagePreviews: compactPathBadge,
   });
-  const MAX_COLLAPSED_USER_IMAGES = 2;
+  const MAX_COLLAPSED_SPLIT_USER_IMAGES = 2;
+  const MAX_COLLAPSED_PURE_USER_IMAGES = 6;
   const totalUserImages = richContent.imagePreviews.length;
   const hasImages = !isAgent && totalUserImages > 0;
   const hasMultiImages = !isAgent && totalUserImages > 1;
-  const hasOverflowImages = !isAgent && totalUserImages > MAX_COLLAPSED_USER_IMAGES;
-  const hiddenImagesCount = hasOverflowImages ? totalUserImages - MAX_COLLAPSED_USER_IMAGES : 0;
+  const hasSplitLayout = hasImages && richContent.hasNonBadgeProse;
+  const collapsedImageLimit = hasSplitLayout ? MAX_COLLAPSED_SPLIT_USER_IMAGES : MAX_COLLAPSED_PURE_USER_IMAGES;
+  const hasOverflowImages = !isAgent && totalUserImages > collapsedImageLimit;
+  const hiddenImagesCount = hasOverflowImages ? totalUserImages - collapsedImageLimit : 0;
   useEffect(() => {
     if (!hasOverflowImages && imagesExpanded) {
       setImagesExpanded(false);
     }
   }, [hasOverflowImages, imagesExpanded]);
   const visibleImagePreviews = hasOverflowImages && !imagesExpanded
-    ? richContent.imagePreviews.slice(0, MAX_COLLAPSED_USER_IMAGES)
+    ? richContent.imagePreviews.slice(0, collapsedImageLimit)
     : richContent.imagePreviews;
-  const hasSplitLayout = hasImages && richContent.hasNonBadgeProse;
+  const pureCollapsedGridClass = !hasSplitLayout && !imagesExpanded && visibleImagePreviews.length >= 2
+    ? (visibleImagePreviews.length === 2
+        ? ' is-grid-2'
+        : visibleImagePreviews.length === 3
+          ? ' is-grid-3'
+          : visibleImagePreviews.length === 4
+            ? ' is-grid-4'
+            : ' is-grid-6')
+    : '';
   const disableFold = hasImages && !richContent.hasBodyNodes;
   const lineLimit = isAgent
     ? AGENT_MESSAGE_COLLAPSE_LINE_LIMIT
@@ -10737,7 +10748,7 @@ function UserMessageText({
         >
           {hasImages ? (
             <div class="chat-user-split-layout">
-              <div class={`chat-user-media-pane${hasOverflowImages ? ' has-overflow-images' : ''}${imagesExpanded ? ' is-expanded' : ''}`}>
+              <div class={`chat-user-media-pane${pureCollapsedGridClass}${hasOverflowImages ? ' has-overflow-images' : ''}${imagesExpanded ? ' is-expanded' : ''}`}>
                 {visibleImagePreviews}
                 {hasOverflowImages && (
                   <button
