@@ -16889,5 +16889,89 @@ afterEach(() => {
       expect(sent.text).toContain('$$(review@team/review) verify login');
       expect(screen.queryByTestId('composer-mounted-skill-review')).toBeNull();
     });
+
+    it('merges mounted skills once into direct Team combo and workflow sends even when a pending @ delegate target is selected', async () => {
+      listAgentSkillsMock.mockResolvedValue([
+        { name: 'review', description: 'Review skill', source: 'team/review', layer: 'project' },
+      ]);
+      getUserPrefMock.mockImplementation(async (key: unknown) => {
+        if (typeof key === 'string' && key.startsWith('p2p_session_config:')) {
+          return JSON.stringify({
+            sessions: { deck_sub_reviewer: { enabled: true, mode: 'audit' } },
+            rounds: 1,
+            workflowLibrary: [{
+              id: 'wf_skill',
+              schemaVersion: 1,
+              title: 'Skill Flow',
+              nodes: [{ id: 'n1', title: 'N', nodeKind: 'llm', preset: 'discuss', permissionScope: 'analysis_only' }],
+              edges: [],
+              rootNodeId: 'n1',
+            }],
+          });
+        }
+        return null;
+      });
+      const ws = makeWs();
+      render(
+        <SessionControls
+          ws={ws as any}
+          serverId="srv-combo-del"
+          activeSession={makeTransportSession({ name: 'deck_proj_brain', role: 'brain' })}
+          subSessions={[
+            { sessionName: 'deck_sub_reviewer', type: 'codex-sdk', label: 'Reviewer', state: 'idle', parentSession: 'deck_proj_brain' },
+          ]}
+          quickData={makeQuickData() as any}
+        />,
+      );
+      await flushAsync();
+
+      // 1. Mount skill + select @ delegate target, then launch Team combo directly -> cancel keeps chip, confirm sends skill ONCE & clears chip/storage
+      fireEvent.click(screen.getByTestId('quick-skills-btn'));
+      fireEvent.click(screen.getByTestId('mock-qp-skill-review'));
+      const input = screen.getByRole('textbox') as HTMLDivElement;
+      input.textContent = '@';
+      fireEvent.input(input);
+      fireEvent.click(screen.getByText('agents'));
+      fireEvent.click(screen.getByText('Reviewer'));
+      input.textContent = 'check auth';
+      fireEvent.input(input);
+
+      fireEvent.click(screen.getByRole('button', { name: /^team$/i }));
+      fireEvent.click(screen.getByText(/mode_audit→mode_review→mode_plan/i));
+      expect(screen.getByText('combo_send_confirm_title')).toBeDefined();
+      fireEvent.click(screen.getByRole('button', { name: /^cancel$/i }));
+      expect(gatherSendCalls(ws)).toHaveLength(0);
+      expect(screen.getByTestId('composer-mounted-skill-review')).toBeTruthy();
+      expect(sessionStorage.getItem('rcc_draft_skills_srv-combo-del:session:deck_proj_brain')).toBeTruthy();
+
+      fireEvent.click(screen.getByRole('button', { name: /^team$/i }));
+      fireEvent.click(screen.getByText(/mode_audit→mode_review→mode_plan/i));
+      const confirmBtn = screen.getAllByRole('button', { name: /^send$/i }).at(-1)!;
+      fireEvent.click(confirmBtn);
+      const comboSent = gatherSendCalls(ws).at(-1)!;
+      expect(comboSent.text).toBe('$$(review@team/review) check auth');
+      expect(comboSent.text.match(/\$\$\(review@team\/review\)/g)).toHaveLength(1);
+      expect(screen.queryByTestId('composer-mounted-skill-review')).toBeNull();
+      expect(sessionStorage.getItem('rcc_draft_skills_srv-combo-del:session:deck_proj_brain')).toBeNull();
+
+      // 2. Mount skill + select @ delegate target, then launch saved Workflow directly -> merges skill ONCE & clears chip/storage
+      fireEvent.click(screen.getByTestId('quick-skills-btn'));
+      fireEvent.click(screen.getByTestId('mock-qp-skill-review'));
+      input.textContent = '@';
+      fireEvent.input(input);
+      fireEvent.click(screen.getByText('agents'));
+      fireEvent.click(screen.getByText('Reviewer'));
+      input.textContent = 'check workflow';
+      fireEvent.input(input);
+
+      fireEvent.click(screen.getByRole('button', { name: /^team$/i }));
+      fireEvent.click(screen.getByTestId('p2p-dropdown-tab-workflows'));
+      fireEvent.click(screen.getByTestId('p2p-dropdown-workflow-wf_skill'));
+      const wfSent = gatherSendCalls(ws).at(-1)!;
+      expect(wfSent.text).toBe('$$(review@team/review) check workflow');
+      expect(wfSent.text.match(/\$\$\(review@team\/review\)/g)).toHaveLength(1);
+      expect(screen.queryByTestId('composer-mounted-skill-review')).toBeNull();
+      expect(sessionStorage.getItem('rcc_draft_skills_srv-combo-del:session:deck_proj_brain')).toBeNull();
+    });
   });
 });

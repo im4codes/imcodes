@@ -8887,8 +8887,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       (!!syntheticModeOverride && isComboMode(syntheticModeOverride))
     );
     const hasMountedSkills = !isShellLike && mountedSkills.length > 0;
-    const isRawSlashControl = !pendingDelegateTarget
-      && !normalizedOptions.syntheticAtTargets
+    const isDelegationSend = Boolean(pendingDelegateTarget && !normalizedOptions.syntheticAtTargets);
+    const isRawSlashControl = !isDelegationSend
       && !isShellLike
       && isSlashControlCommandText(composerBody);
     if (((!text && attachments.length === 0 && !hasMountedSkills && !pendingDelegateTarget) && !allowEmptyCombo) || !activeSession) return null;
@@ -8900,7 +8900,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       : [...pendingAtTargetsRef.current];
 
     let delegation: PendingSendPayload['delegation'];
-    if (pendingDelegateTarget && !normalizedOptions.syntheticAtTargets) {
+    if (isDelegationSend && pendingDelegateTarget) {
       const rawTask = text.trim();
       const task = !isShellLike && !isDelegationUnsupportedControlText(rawTask)
         ? mergeMountedSkillMarkers(rawTask, composerBody, mountedSkills, agentSkills)
@@ -8999,9 +8999,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       const quoteBlock = effectiveQuotes.map((q) => `> ${q.replace(/\n/g, '\n> ')}`).join('\n\n');
       text = text ? `${quoteBlock}\n\n${text}` : quoteBlock;
     }
-    // Prepend mounted skill markers unless this send is a raw slash control
-    // command (/stop, /compact, /clear, /handoff, /model ...) or inline delegation.
-    if (!pendingDelegateTarget && !isShellLike && !isRawSlashControl && mountedSkills.length > 0) {
+    // Prepend mounted skill markers whenever delegation did not already merge
+    // them (including synthetic Team combo/workflow launches that override a
+    // pending @ delegate target) and this is not a raw slash control command.
+    if (!delegation && !isShellLike && !isRawSlashControl && mountedSkills.length > 0) {
       text = mergeMountedSkillMarkers(text, composerBody, mountedSkills, agentSkills);
     }
     // Prepend attachment references.
