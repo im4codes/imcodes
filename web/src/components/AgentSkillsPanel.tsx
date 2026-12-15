@@ -1,5 +1,5 @@
 import { Fragment } from 'preact';
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
   AGENT_SKILLS_ACTION,
@@ -57,6 +57,11 @@ type AuditState =
   | { state: 'ready'; verdicts: AgentSkillAuditVerdict[] }
   | { state: 'unavailable' };
 
+type SkillsSnapshot = {
+  machineId: string | undefined;
+  items: AgentSkillEntry[];
+};
+
 const KNOWN_ERRORS = new Set<string>([...Object.values(AGENT_SKILLS_ERROR), 'forbidden', 'not_found']);
 const KNOWN_RISKS = new Set(['safe', 'low', 'medium', 'high', 'critical']);
 /** The auditors skills.sh reports, by their product names. */
@@ -72,9 +77,22 @@ export function AgentSkillsPanel({ serverId, refreshSignal }: Props) {
   const { t } = useTranslation();
   const { machines, onlineMachines, machineName } = useDaemonMachines();
   const { targets, toggle: toggleTarget } = useMachineTargets(serverId);
+  const onlineMachineIds = useMemo(
+    () => new Set(onlineMachines.map((machine) => machine.id)),
+    [onlineMachines],
+  );
+  const effectiveTargetIds = useMemo(
+    () => [...targets].filter((id) => onlineMachineIds.has(id)),
+    [targets, onlineMachineIds],
+  );
+  const effectiveTargets = useMemo(
+    () => new Set(effectiveTargetIds),
+    [effectiveTargetIds],
+  );
   const [machineId, setMachineId] = useState<string | undefined>(serverId);
   const lastRefreshSignalRef = useRef(refreshSignal ?? 0);
-  const [skills, setSkills] = useState<AgentSkillEntry[]>([]);
+  const [skillsSnapshot, setSkillsSnapshot] = useState<SkillsSnapshot>({ machineId: serverId, items: [] });
+  const visibleSkills = machineId && skillsSnapshot.machineId === machineId ? skillsSnapshot.items : [];
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState(false);
   const [source, setSource] = useState('');
@@ -105,7 +123,7 @@ export function AgentSkillsPanel({ serverId, refreshSignal }: Props) {
   const commitLoadedSkills = useCallback((targetMachineId: string | undefined, nextSkills: AgentSkillEntry[]) => {
     if (!targetMachineId || currentMachineIdRef.current !== targetMachineId) return;
     loadGenerationRef.current += 1;
-    setSkills(nextSkills);
+    setSkillsSnapshot({ machineId: targetMachineId, items: nextSkills });
     setLoadError(false);
     setLoading(false);
   }, []);
@@ -113,20 +131,21 @@ export function AgentSkillsPanel({ serverId, refreshSignal }: Props) {
   const loadForMachine = useCallback(async (targetMachineId: string | undefined) => {
     const generation = ++loadGenerationRef.current;
     if (!targetMachineId) {
-      setSkills([]);
+      setSkillsSnapshot({ machineId: undefined, items: [] });
       setLoadError(false);
       setLoading(false);
       return;
     }
+    setSkillsSnapshot((prev) => (prev.machineId === targetMachineId ? prev : { machineId: targetMachineId, items: [] }));
     setLoading(true);
     setLoadError(false);
     try {
       const nextSkills = await listAgentSkills(targetMachineId);
       if (loadGenerationRef.current !== generation || currentMachineIdRef.current !== targetMachineId) return;
-      setSkills(nextSkills);
+      setSkillsSnapshot({ machineId: targetMachineId, items: nextSkills });
     } catch {
       if (loadGenerationRef.current !== generation || currentMachineIdRef.current !== targetMachineId) return;
-      setSkills([]);
+      setSkillsSnapshot({ machineId: targetMachineId, items: [] });
       setLoadError(true);
     } finally {
       if (loadGenerationRef.current === generation) {
@@ -162,15 +181,27 @@ export function AgentSkillsPanel({ serverId, refreshSignal }: Props) {
     setResults([]);
     const operatedOn = new Set(ids);
     try {
-      const settled = await Promise.all(ids.map(async (id) => ({ serverId: id, ...(await runAgentSkills(id, request)) })));
+      const settled = await Promise.all(ids.map(async (id) => {
+        const response = await runAgentSkills(id, request);
+        const committed = Boolean(
+          response.skills
+          && mountedRef.current
+          && currentMachineIdRef.current === id,
+        );
+        if (committed && response.skills) {
+          commitLoadedSkills(id, response.skills);
+        }
+        return {
+          result: { serverId: id, ...response } satisfies MachineResult,
+          committed,
+        };
+      }));
       if (!mountedRef.current) return;
-      setResults(settled);
+      setResults(settled.map((entry) => entry.result));
       const activeMachineId = currentMachineIdRef.current;
       if (!activeMachineId || !operatedOn.has(activeMachineId)) return;
-      const current = settled.find((result) => result.serverId === activeMachineId);
-      if (current?.skills) {
-        commitLoadedSkills(activeMachineId, current.skills);
-      } else {
+      const current = settled.find((entry) => entry.result.serverId === activeMachineId);
+      if (!current?.committed) {
         await loadForMachine(activeMachineId);
       }
     } finally {
@@ -187,7 +218,7 @@ export function AgentSkillsPanel({ serverId, refreshSignal }: Props) {
 
   const isFeaturedInstalled = (entry: AgentSkillFeaturedEntry) => (
     Boolean(machineId)
-    && skills.some((skill) => skill.name === entry.name && (!skill.source || skill.source === entry.source))
+    && visibleSkills.some((skill) => skill.name === entry.name && (!skill.source || skill.source === entry.source))
   );
 
   const toggleFeaturedSelection = (entry: AgentSkillFeaturedEntry) => {
@@ -225,33 +256,40 @@ export function AgentSkillsPanel({ serverId, refreshSignal }: Props) {
   };
 
   const installFeaturedOne = (entry: AgentSkillFeaturedEntry) => {
-    if (targets.size === 0 || busy !== null) return;
+    if (effectiveTargetIds.length === 0 || busy !== null) return;
     void runOn(
-      [...targets],
+      effectiveTargetIds,
       { action: AGENT_SKILLS_ACTION.ADD, source: entry.source, names: [entry.name] },
       `install-featured:${featuredKey(entry)}`,
     );
   };
 
   const installFeaturedBatch = async () => {
-    if (selectedFeaturedEntries.length === 0 || targets.size === 0 || busy !== null) return;
+    if (selectedFeaturedEntries.length === 0 || effectiveTargetIds.length === 0 || busy !== null) return;
     const groups = groupAgentSkillSelectionsBySource(selectedFeaturedEntries);
-    const ids = [...targets];
+    const ids = [...effectiveTargetIds];
     const operatedOn = new Set(ids);
     setBusy('install-featured-batch');
     setResults([]);
     try {
-      const latestSkillsByMachine = new Map<string, AgentSkillEntry[]>();
-      const settledPerMachine = await Promise.all(ids.map(async (id): Promise<MachineResult[]> => {
+      const settledPerMachine = await Promise.all(ids.map(async (id): Promise<{
+        machineId: string;
+        machineResults: MachineResult[];
+        lastGroupCommitted: boolean;
+      }> => {
         const machineResults: MachineResult[] = [];
+        let lastGroupCommitted = false;
         for (const group of groups) {
           const response = await runAgentSkills(id, {
             action: AGENT_SKILLS_ACTION.ADD,
             source: group.source,
             names: group.names,
           });
-          if (response.skills) {
-            latestSkillsByMachine.set(id, response.skills);
+          if (response.skills && mountedRef.current && currentMachineIdRef.current === id) {
+            commitLoadedSkills(id, response.skills);
+            lastGroupCommitted = true;
+          } else {
+            lastGroupCommitted = false;
           }
           machineResults.push({
             serverId: id,
@@ -260,16 +298,14 @@ export function AgentSkillsPanel({ serverId, refreshSignal }: Props) {
             ...response,
           });
         }
-        return machineResults;
+        return { machineId: id, machineResults, lastGroupCommitted };
       }));
       if (!mountedRef.current) return;
-      setResults(settledPerMachine.flat());
+      setResults(settledPerMachine.flatMap((entry) => entry.machineResults));
       const activeMachineId = currentMachineIdRef.current;
       if (!activeMachineId || !operatedOn.has(activeMachineId)) return;
-      const latestForActive = latestSkillsByMachine.get(activeMachineId);
-      if (latestForActive) {
-        commitLoadedSkills(activeMachineId, latestForActive);
-      } else {
+      const activeOutcome = settledPerMachine.find((entry) => entry.machineId === activeMachineId);
+      if (!activeOutcome?.lastGroupCommitted) {
         await loadForMachine(activeMachineId);
       }
     } finally {
@@ -308,12 +344,12 @@ export function AgentSkillsPanel({ serverId, refreshSignal }: Props) {
 
   const sourceValid = isAgentSkillSource(source.trim());
   const install = () => {
-    if (!sourceValid || targets.size === 0) return;
-    void runOn([...targets], { action: AGENT_SKILLS_ACTION.ADD, source: source.trim() }, 'install');
+    if (!sourceValid || effectiveTargetIds.length === 0) return;
+    void runOn(effectiveTargetIds, { action: AGENT_SKILLS_ACTION.ADD, source: source.trim() }, 'install');
   };
   const installSelected = () => {
-    if (!selected || targets.size === 0) return;
-    void runOn([...targets], { action: AGENT_SKILLS_ACTION.ADD, source: selected.source, names: [selected.name] }, 'install-selected');
+    if (!selected || effectiveTargetIds.length === 0) return;
+    void runOn(effectiveTargetIds, { action: AGENT_SKILLS_ACTION.ADD, source: selected.source, names: [selected.name] }, 'install-selected');
   };
 
   const remove = (skill: AgentSkillEntry) => {
@@ -351,7 +387,7 @@ export function AgentSkillsPanel({ serverId, refreshSignal }: Props) {
         <button
           class="capability-button"
           type="button"
-          disabled={!machineId || busy !== null || skills.length === 0}
+          disabled={!machineId || busy !== null || visibleSkills.length === 0}
           onClick={() => machineId && void runOn([machineId], { action: AGENT_SKILLS_ACTION.UPDATE }, 'update-all')}
         >
           {busy === 'update-all' ? t('capabilities.working') : t('sharedContext.management.agentSkills.updateAll')}
@@ -369,11 +405,11 @@ export function AgentSkillsPanel({ serverId, refreshSignal }: Props) {
         <div class="capability-empty">{t('sharedContext.management.capabilityInventory.noServer')}</div>
       ) : loading ? (
         <div class="capability-empty" aria-busy="true">{t('common.loading')}</div>
-      ) : skills.length === 0 && !loadError ? (
+      ) : visibleSkills.length === 0 && !loadError ? (
         <div class="capability-empty">{t('sharedContext.management.agentSkills.empty')}</div>
       ) : (
         <div class="capability-inventory" data-testid="agent-skills-inventory">
-          {skills.map((skill) => (
+          {visibleSkills.map((skill) => (
             <article key={skill.name} class="capability-item">
               <header>
                 <div><h3>{skill.name}</h3></div>
@@ -417,7 +453,7 @@ export function AgentSkillsPanel({ serverId, refreshSignal }: Props) {
 
         <MachineTargets
           machines={onlineMachines}
-          targets={targets}
+          targets={effectiveTargets}
           onToggle={toggleTarget}
           legend={t('sharedContext.management.agentSkills.machinesLabel')}
         />
@@ -476,7 +512,7 @@ export function AgentSkillsPanel({ serverId, refreshSignal }: Props) {
             <button
               type="button"
               class="capability-button capability-button-primary"
-              disabled={selectedFeaturedEntries.length === 0 || targets.size === 0 || busy !== null}
+              disabled={selectedFeaturedEntries.length === 0 || effectiveTargets.size === 0 || busy !== null}
               data-testid="agent-skills-featured-batch-install"
               onClick={() => void installFeaturedBatch()}
             >
@@ -484,7 +520,7 @@ export function AgentSkillsPanel({ serverId, refreshSignal }: Props) {
                 ? t('sharedContext.management.agentSkills.installing')
                 : t('sharedContext.management.agentSkills.featured.batchInstall', {
                   count: selectedFeaturedEntries.length,
-                  machines: targets.size,
+                  machines: effectiveTargets.size,
                 })}
             </button>
           </div>
@@ -528,7 +564,7 @@ export function AgentSkillsPanel({ serverId, refreshSignal }: Props) {
                     <button
                       type="button"
                       class="capability-button"
-                      disabled={targets.size === 0 || busy !== null}
+                      disabled={effectiveTargets.size === 0 || busy !== null}
                       data-testid={`agent-skill-featured-install-${entry.name}`}
                       onClick={() => installFeaturedOne(entry)}
                     >
@@ -590,12 +626,12 @@ export function AgentSkillsPanel({ serverId, refreshSignal }: Props) {
               <button
                 class="capability-button"
                 type="button"
-                disabled={targets.size === 0 || busy !== null}
+                disabled={effectiveTargets.size === 0 || busy !== null}
                 onClick={installSelected}
               >
                 {busy === 'install-selected'
                   ? t('sharedContext.management.agentSkills.installing')
-                  : t('sharedContext.management.agentSkills.installSelected', { name: selected.name, count: targets.size })}
+                  : t('sharedContext.management.agentSkills.installSelected', { name: selected.name, count: effectiveTargets.size })}
               </button>
             </header>
             <p class="capability-muted">{t('sharedContext.management.agentSkills.auditTitle')}</p>
@@ -634,7 +670,7 @@ export function AgentSkillsPanel({ serverId, refreshSignal }: Props) {
             <button
               class="capability-button"
               type="button"
-              disabled={!sourceValid || targets.size === 0 || busy !== null}
+              disabled={!sourceValid || effectiveTargets.size === 0 || busy !== null}
               onClick={install}
             >
               {busy === 'install' ? t('sharedContext.management.agentSkills.installing') : t('sharedContext.management.agentSkills.install')}

@@ -17,9 +17,16 @@ const SERVERS = [
   { id: 'gone', name: 'old-box', status: 'offline', lastHeartbeatAt: 0 },
 ];
 
-const listAgentSkills = vi.fn(async (_serverId: string) => [
+const defaultListAgentSkills = async (_serverId: string) => [
   { name: 'wecomcli-doc', description: 'WeCom docs', source: 'WeComTeam/wecom-cli', missingBins: ['wecom-cli'] },
-]);
+];
+const defaultRunAgentSkills = async (serverId: string, _request: unknown) => (
+  serverId === 'linux'
+    ? { ok: false, error: 'cli_failed', output: 'git clone failed' }
+    : { ok: true, output: 'Installed', skills: [{ name: 'wecomcli-doc', description: 'WeCom docs' }, { name: 'fresh', description: 'new' }] }
+);
+
+const listAgentSkills = vi.fn(defaultListAgentSkills);
 const searchDirectory = vi.fn(async (_query: string) => [
   { name: 'pdf', source: 'anthropics/skills', installs: 198154 },
   { name: 'pdf', source: 'openai/skills', installs: 12547 },
@@ -30,15 +37,13 @@ const auditSkills = vi.fn(async (_source: string, _skills: string[]) => ({
     { auditor: 'snyk', risk: 'medium' },
   ],
 }));
-const runAgentSkills = vi.fn(async (serverId: string, _request: unknown) => (
-  serverId === 'linux'
-    ? { ok: false, error: 'cli_failed', output: 'git clone failed' }
-    : { ok: true, output: 'Installed', skills: [{ name: 'wecomcli-doc', description: 'WeCom docs' }, { name: 'fresh', description: 'new' }] }
-));
+const runAgentSkills = vi.fn(defaultRunAgentSkills);
+
+const apiFetch = vi.fn(async () => ({ servers: SERVERS }));
 
 vi.mock('../../src/api.js', async (importOriginal) => ({
   ...(await importOriginal() as Record<string, unknown>),
-  apiFetch: vi.fn(async () => ({ servers: SERVERS })),
+  apiFetch: (...args: unknown[]) => apiFetch(...(args as [])),
 }));
 vi.mock('../../src/api/agent-skills.js', () => ({
   listAgentSkills: (serverId: string) => listAgentSkills(serverId),
@@ -55,8 +60,12 @@ vi.mock('react-i18next', () => ({
 const { AgentSkillsPanel } = await import('../../src/components/AgentSkillsPanel.js');
 
 beforeEach(() => {
-  listAgentSkills.mockClear();
-  runAgentSkills.mockClear();
+  apiFetch.mockReset();
+  apiFetch.mockImplementation(async () => ({ servers: SERVERS }));
+  listAgentSkills.mockReset();
+  listAgentSkills.mockImplementation(defaultListAgentSkills);
+  runAgentSkills.mockReset();
+  runAgentSkills.mockImplementation(defaultRunAgentSkills);
   searchDirectory.mockClear();
   auditSkills.mockClear();
 });
@@ -532,5 +541,189 @@ describe('AgentSkillsPanel', () => {
       return keys;
     });
     for (const ks of keysets.slice(1)) expect(ks).toEqual(keysets[0]);
+  });
+
+  it('excludes offline or unloaded initial serverId from effective targets and blocks installs until an online machine is selected', async () => {
+    apiFetch.mockRejectedValueOnce(new Error('network_down'));
+    const failedView = render(h(AgentSkillsPanel, { serverId: 'gone' }));
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByTestId('agent-skills-featured-select-office'));
+    fireEvent.input(screen.getByLabelText('sharedContext.management.agentSkills.sourceLabel'), {
+      target: { value: 'anthropics/skills' },
+    });
+
+    const failedBatchBtn = screen.getByTestId('agent-skills-featured-batch-install') as HTMLButtonElement;
+    const failedOneBtn = screen.getByTestId('agent-skill-featured-install-docx') as HTMLButtonElement;
+    const failedManualBtn = screen.getByText('sharedContext.management.agentSkills.install').closest('button') as HTMLButtonElement;
+    expect(failedBatchBtn.disabled).toBe(true);
+    expect(failedBatchBtn.textContent).toContain('"machines":0');
+    expect(failedOneBtn.disabled).toBe(true);
+    expect(failedManualBtn.disabled).toBe(true);
+    fireEvent.click(failedBatchBtn);
+    fireEvent.click(failedOneBtn);
+    fireEvent.click(failedManualBtn);
+    expect(runAgentSkills).not.toHaveBeenCalled();
+    failedView.unmount();
+
+    // When machine list loads with initial serverId='gone' offline, effective targets remain 0 until online vm-124 is ticked.
+    render(h(AgentSkillsPanel, { serverId: 'gone' }));
+    const linuxCheckbox = await screen.findByRole('checkbox', { name: 'vm-124' }) as HTMLInputElement;
+    expect(linuxCheckbox.checked).toBe(false);
+    expect(screen.queryByRole('checkbox', { name: 'old-box' })).toBeNull();
+
+    fireEvent.click(screen.getByTestId('agent-skills-featured-select-office'));
+    const batchBtn = screen.getByTestId('agent-skills-featured-batch-install') as HTMLButtonElement;
+    expect(batchBtn.disabled).toBe(true);
+    expect(batchBtn.textContent).toContain('"machines":0');
+    expect((screen.getByTestId('agent-skill-featured-install-docx') as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.click(linuxCheckbox);
+    expect(batchBtn.disabled).toBe(false);
+    expect(batchBtn.textContent).toContain('"machines":1');
+
+    fireEvent.click(batchBtn);
+    await waitFor(() => expect(runAgentSkills).toHaveBeenCalledTimes(1));
+    expect(runAgentSkills).toHaveBeenCalledWith('linux', {
+      action: 'add',
+      source: 'anthropics/skills',
+      names: ['docx', 'xlsx', 'pptx', 'pdf'],
+    });
+    expect(runAgentSkills).not.toHaveBeenCalledWith('gone', expect.anything());
+  });
+
+  it('clears previous machine skills and featured installed badges immediately when switching machines while loading', async () => {
+    listAgentSkills.mockResolvedValueOnce([
+      { name: 'docx', description: 'Word', source: 'anthropics/skills' },
+    ]);
+    render(h(AgentSkillsPanel, { serverId: 'mac' }));
+    expect(await screen.findByTestId('agent-skill-featured-installed-docx')).toBeDefined();
+    const updateAllBtn = screen.getByText('sharedContext.management.agentSkills.updateAll').closest('button') as HTMLButtonElement;
+    expect(updateAllBtn.disabled).toBe(false);
+
+    let resolveLinux!: (rows: Array<{ name: string; description: string; source?: string }>) => void;
+    listAgentSkills.mockReturnValueOnce(new Promise((res) => { resolveLinux = res; }));
+
+    const machineSelect = await screen.findByLabelText('sharedContext.management.agentSkills.machineLabel') as HTMLSelectElement;
+    await screen.findByRole('option', { name: 'vm-124' });
+    machineSelect.value = 'linux';
+    fireEvent(machineSelect, new Event('change', { bubbles: true }));
+
+    // Immediately during loading on linux, mac's installed badge and updateAll availability must be cleared.
+    expect(screen.getByText('common.loading')).toBeDefined();
+    expect(screen.queryByTestId('agent-skill-featured-installed-docx')).toBeNull();
+    expect(updateAllBtn.disabled).toBe(true);
+
+    resolveLinux([{ name: 'agent-browser', description: 'Browser', source: 'vercel-labs/agent-browser' }]);
+    expect(await screen.findByTestId('agent-skill-featured-installed-agent-browser')).toBeDefined();
+    expect(screen.queryByTestId('agent-skill-featured-installed-docx')).toBeNull();
+    expect(updateAllBtn.disabled).toBe(false);
+  });
+
+  it('does not revert newer refreshed skills back to an earlier batch group when the final group lacks skills', async () => {
+    listAgentSkills.mockResolvedValueOnce([]);
+    const view = render(h(AgentSkillsPanel, { serverId: 'mac', refreshSignal: 0 }));
+    await screen.findByText('sharedContext.management.agentSkills.empty');
+
+    let resolveGroup2!: (res: Awaited<ReturnType<typeof runAgentSkills>>) => void;
+    const pendingGroup2 = new Promise<Awaited<ReturnType<typeof runAgentSkills>>>((res) => {
+      resolveGroup2 = res;
+    });
+    runAgentSkills
+      .mockResolvedValueOnce({
+        ok: true,
+        output: 'Group 1 done',
+        skills: [{ name: 'docx', description: 'Word', source: 'anthropics/skills' }],
+      })
+      .mockReturnValueOnce(pendingGroup2);
+
+    fireEvent.click(screen.getByRole('checkbox', {
+      name: /"name":"docx","source":"anthropics\/skills"/,
+    }));
+    fireEvent.click(screen.getByRole('checkbox', {
+      name: /"name":"agent-browser","source":"vercel-labs\/agent-browser"/,
+    }));
+    fireEvent.click(screen.getByTestId('agent-skills-featured-batch-install'));
+
+    // Group 1 commits immediately while Group 2 is pending.
+    expect(await screen.findByTestId('agent-skill-featured-installed-docx')).toBeDefined();
+
+    // Concurrent refresh resolves with newer inventory [docx, agent-browser].
+    listAgentSkills.mockResolvedValueOnce([
+      { name: 'docx', description: 'Word', source: 'anthropics/skills' },
+      { name: 'agent-browser', description: 'Browser', source: 'vercel-labs/agent-browser' },
+    ]);
+    view.rerender(h(AgentSkillsPanel, { serverId: 'mac', refreshSignal: 1 }));
+    expect(await screen.findByTestId('agent-skill-featured-installed-agent-browser')).toBeDefined();
+
+    // Final group returns failure without skills snapshot -> fallback loadForMachine runs and must never revert to Group 1.
+    listAgentSkills.mockResolvedValueOnce([
+      { name: 'docx', description: 'Word', source: 'anthropics/skills' },
+      { name: 'agent-browser', description: 'Browser', source: 'vercel-labs/agent-browser' },
+    ]);
+    resolveGroup2({ ok: false, error: 'daemon_offline' });
+    await waitFor(() => expect(screen.queryByText('sharedContext.management.agentSkills.installing')).toBeNull());
+
+    expect(screen.getByTestId('agent-skill-featured-installed-docx')).toBeDefined();
+    expect(screen.getByTestId('agent-skill-featured-installed-agent-browser')).toBeDefined();
+  });
+
+  it('does not overwrite active machine refreshes when a slower sibling machine finishes later in a batch', async () => {
+    listAgentSkills.mockResolvedValueOnce([]);
+    const view = render(h(AgentSkillsPanel, { serverId: 'mac', refreshSignal: 0 }));
+    await screen.findByText('sharedContext.management.agentSkills.empty');
+
+    let resolveLinuxGroup1!: (res: Awaited<ReturnType<typeof runAgentSkills>>) => void;
+    const pendingLinuxGroup1 = new Promise<Awaited<ReturnType<typeof runAgentSkills>>>((res) => {
+      resolveLinuxGroup1 = res;
+    });
+    runAgentSkills.mockImplementation(async (serverId, req) => {
+      const request = req as { source?: string };
+      if (serverId === 'mac' && request.source === 'anthropics/skills') {
+        return {
+          ok: true,
+          output: 'mac g1',
+          skills: [{ name: 'docx', description: 'Word', source: 'anthropics/skills' }],
+        };
+      }
+      if (serverId === 'mac') {
+        return {
+          ok: true,
+          output: 'mac g2',
+          skills: [
+            { name: 'docx', description: 'Word', source: 'anthropics/skills' },
+            { name: 'agent-browser', description: 'Browser', source: 'vercel-labs/agent-browser' },
+          ],
+        };
+      }
+      return pendingLinuxGroup1;
+    });
+
+    fireEvent.click(await screen.findByRole('checkbox', { name: 'vm-124' }));
+    fireEvent.click(screen.getByRole('checkbox', {
+      name: /"name":"docx","source":"anthropics\/skills"/,
+    }));
+    fireEvent.click(screen.getByRole('checkbox', {
+      name: /"name":"agent-browser","source":"vercel-labs\/agent-browser"/,
+    }));
+    fireEvent.click(screen.getByTestId('agent-skills-featured-batch-install'));
+
+    // Mac completes both groups while Linux is still pending.
+    expect(await screen.findByTestId('agent-skill-featured-installed-agent-browser')).toBeDefined();
+
+    // Concurrent refresh on mac brings an even newer skill (`playwright-cli`).
+    listAgentSkills.mockResolvedValueOnce([
+      { name: 'docx', description: 'Word', source: 'anthropics/skills' },
+      { name: 'agent-browser', description: 'Browser', source: 'vercel-labs/agent-browser' },
+      { name: 'playwright-cli', description: 'Playwright', source: 'microsoft/playwright-cli' },
+    ]);
+    view.rerender(h(AgentSkillsPanel, { serverId: 'mac', refreshSignal: 1 }));
+    expect(await screen.findByTestId('agent-skill-featured-installed-playwright-cli')).toBeDefined();
+
+    // Slow sibling finishes later -> must not replay mac's older G2 snapshot over `playwright-cli`.
+    resolveLinuxGroup1({ ok: true, output: 'linux done', skills: [{ name: 'linux-skill', description: 'Linux' }] });
+    await waitFor(() => expect(screen.queryByText('sharedContext.management.agentSkills.installing')).toBeNull());
+    expect(screen.getByTestId('agent-skill-featured-installed-playwright-cli')).toBeDefined();
+    expect(screen.getByTestId('agent-skill-featured-installed-agent-browser')).toBeDefined();
   });
 });
