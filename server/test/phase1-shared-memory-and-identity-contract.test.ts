@@ -561,8 +561,8 @@ describe('Phase 1 server contracts, repository hierarchy, retirement & plugin ho
     const deps = buildEnterpriseHostDeps();
     expect(typeof deps.normalizeCanonicalRepoId).toBe('function');
     expect(deps.normalizeCanonicalRepoId?.('https://github.com/Acme/Api.git')).toBe('github.com/acme/api');
-    expect(deps.normalizeCanonicalRepoId?.('ssh://git@172.16.253.211:2224/root/imcodes-enterprise.git'))
-      .toBe('172.16.253.211:2224/root/imcodes-enterprise');
+    expect(deps.normalizeCanonicalRepoId?.('ssh://git@198.51.100.10:2224/org/sample-repo.git'))
+      .toBe('198.51.100.10:2224/org/sample-repo');
     expect(deps.normalizeCanonicalRepoId?.('not a valid repo')).toBeNull();
     expect(deps.normalizeCanonicalRepoId?.('ftp://example.com/org/repo.git')).toBeNull();
   });

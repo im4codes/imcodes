@@ -22,7 +22,7 @@ describe('canonical repository ID parsing and normalization', () => {
       ['git@github.com:acme/api.git', 'github.com/acme/api'],
       ['git@github.com:Acme/API.GIT', 'github.com/acme/api'],
       ['ssh://git@github.com:22/acme/api.git', 'github.com/acme/api'],
-      ['ssh://git@172.16.253.211:2224/root/imcodes-enterprise.git', '172.16.253.211:2224/root/imcodes-enterprise'],
+      ['ssh://git@198.51.100.10:2224/org/sample-repo.git', '198.51.100.10:2224/org/sample-repo'],
       ['https://gitlab.corp.com/org/team/sub/repo.git', 'gitlab.corp.com/org/team/sub/repo'],
       ['git@gitlab.corp.com:org/team/sub/repo.git', 'gitlab.corp.com/org/team/sub/repo'],
       ['https://[::1]/acme/repo.git', '[::1]/acme/repo'],
@@ -42,7 +42,7 @@ describe('canonical repository ID parsing and normalization', () => {
       ['github.com/acme/api', 'github.com/acme/api'],
       ['github.com/Acme/Api.git', 'github.com/acme/api'],
       ['github.com/Acme/API.GIT', 'github.com/acme/api'],
-      ['172.16.253.211:2224/root/imcodes-enterprise', '172.16.253.211:2224/root/imcodes-enterprise'],
+      ['198.51.100.10:2224/org/sample-repo', '198.51.100.10:2224/org/sample-repo'],
     ];
 
     for (const [input, expected] of validCases) {

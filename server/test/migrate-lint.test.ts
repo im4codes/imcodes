@@ -725,7 +725,7 @@ describe('migration zero-downtime lint & engine unit guards', () => {
     const symlinkDotDot = `${layoutRoot}/link/../migrations`;
 
     const primaryPlugin: EnterpriseServerPlugin = {
-      name: 'imcodes-enterprise',
+      name: 'test-enterprise-plugin',
       migrationsDir: primaryEeDir,
       schemaCompat: [1, 1],
       registerRoutes() {},
@@ -859,7 +859,7 @@ describe('migration zero-downtime lint & engine unit guards', () => {
 
     // 5. buildStartupMigrationOptions + applyOrVerifyStartupMigrations deduplicate env + plugin paths
     const fakePlugin: EnterpriseServerPlugin = {
-      name: 'imcodes-enterprise',
+      name: 'test-enterprise-plugin',
       migrationsDir: eeDir,
       schemaCompat: [1, 1],
       registerRoutes() {},
