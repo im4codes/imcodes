@@ -170,11 +170,14 @@ describe('PC App electron-builder schema validation', () => {
     expect(nsh).toContain('WinShell::SetLnkAUMI');
     expect(nsh).toContain('WriteRegStr SHELL_CONTEXT "${INSTALL_REGISTRY_KEY}" ShortcutName');
     expect(nsh).toContain('Shell32::SHChangeNotify');
+    expect(nsh).toContain('ReadEnvStr $2 "ProgramData"');
+    expect(nsh).toContain('$2\\IM.codes\\node\\credential.json');
+    expect(nsh).toContain('$2\\imcodes-node\\credential.json');
     expect(nsh).toContain('$INSTDIR\\resources\\controlled-node\\imcodes-edge.exe');
     expect(nsh).toContain('$INSTDIR\\resources\\controlled-node\\locale-servers.ini');
     expect(nsh).toContain('ReadINIStr');
     expect(nsh).toContain('IMCODES_SKIP_POST_INSTALL_ONBOARDING');
-    expect(nsh).toContain('nsExec::ExecToLog');
+    expect(nsh).toContain('nsExec::ExecToLog /TIMEOUT=30000');
     expect(nsh).toContain('install --anonymous --server-url "$1" --with-remote-desktop --json');
     expect(nsh).toContain('ClearErrors');
     expect(nsh).not.toContain('aiDesk.to');

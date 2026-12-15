@@ -58,13 +58,31 @@ export function resolveDaemonR2BaseUrl(
   return parsed.toString().replace(/\/+$/, '');
 }
 
-function normalizeR2Prefix(raw?: string): string | null {
+export function normalizeR2Prefix(raw?: string): string | null {
   const trimmed = raw?.trim().replace(/^\/+|\/+$/g, '') ?? '';
   if (!trimmed) return '';
   if (!SAFE_PREFIX_RE.test(trimmed) || trimmed.split('/').some((seg) => !seg || seg === '.' || seg === '..')) {
     return null;
   }
   return `${trimmed}/`;
+}
+
+export function resolveControlledNodeR2ChannelBaseUrl(input: {
+  channel: DaemonR2Channel;
+  baseUrl?: string;
+  r2Prefix?: string;
+  env?: Record<string, string | undefined>;
+}): string | null {
+  const effectiveEnv = input.env ?? process.env;
+  const resolvedBase = input.baseUrl !== undefined
+    ? resolveDaemonR2BaseUrl({ ...effectiveEnv, CONTROLLED_NODE_ARTIFACT_R2_BASE_URL: input.baseUrl })
+    : resolveDaemonR2BaseUrl(effectiveEnv);
+  if (!resolvedBase) return null;
+  const prefix = normalizeR2Prefix(
+    input.r2Prefix ?? effectiveEnv.CONTROLLED_NODE_ARTIFACT_R2_PREFIX ?? effectiveEnv.R2_PREFIX,
+  );
+  if (prefix === null) return null;
+  return `${resolvedBase}/${prefix}${input.channel}`;
 }
 
 export function daemonR2NpmBaseUrl(

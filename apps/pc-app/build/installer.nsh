@@ -388,70 +388,82 @@ FunctionEnd
 
   System::Call 'Shell32::SHChangeNotify(i 0x8000000, i 0, i 0, i 0)'
 
-  ; Auto-deploy bundled controlled node anonymously & non-interactively while preserving
-  ; any existing credential.json. Failures (e.g., offline network) are logged and ignored
-  ; so PC App installation never fails or rolls back.
+  ; Auto-deploy bundled controlled node anonymously & non-interactively with a bounded timeout,
+  ; skipping completely when any pre-existing system/legacy credential.json is found so bound
+  ; controlled nodes are never modified. Failures/timeouts are logged and ignored so PC App
+  ; installation never fails or rolls back.
   ${If} ${FileExists} "$INSTDIR\resources\controlled-node\imcodes-edge.exe"
     Push $4
-    StrCpy $1 "https://app.im.codes"
-    ${If} ${FileExists} "$INSTDIR\resources\controlled-node\locale-servers.ini"
-      ClearErrors
-      ReadINIStr $2 "$INSTDIR\resources\controlled-node\locale-servers.ini" "servers" "default"
-      ${IfNot} ${Errors}
-      ${AndIf} $2 != ""
-        StrCpy $1 "$2"
-      ${EndIf}
-
-      StrCpy $2 ""
-      System::Call 'kernel32::GetUserDefaultLocaleName(w .r2, i 85) i .r3'
-      StrCpy $4 ""
-      ${If} $3 > 0
-      ${AndIf} $2 != ""
+    ReadEnvStr $2 "ProgramData"
+    ${If} $2 == ""
+      StrCpy $2 "C:\ProgramData"
+    ${EndIf}
+    ${If} ${FileExists} "$2\IM.codes\node\credential.json"
+    ${OrIf} ${FileExists} "$2\imcodes-node\credential.json"
+      DetailPrint "Existing controlled-node credential detected; skipping controlled-node installation."
+    ${Else}
+      StrCpy $1 "https://app.im.codes"
+      ${If} ${FileExists} "$INSTDIR\resources\controlled-node\locale-servers.ini"
         ClearErrors
-        ReadINIStr $4 "$INSTDIR\resources\controlled-node\locale-servers.ini" "servers" "$2"
-        ${If} ${Errors}
-          StrCpy $4 ""
+        ReadINIStr $2 "$INSTDIR\resources\controlled-node\locale-servers.ini" "servers" "default"
+        ${IfNot} ${Errors}
+        ${AndIf} $2 != ""
+          StrCpy $1 "$2"
         ${EndIf}
-        ${If} $4 == ""
-          StrCpy $3 0
-          ${Do}
-            StrCpy $R9 $2 1 $3
-            ${If} $R9 == ""
-            ${OrIf} $R9 == "-"
-            ${OrIf} $R9 == "_"
-              ${Break}
-            ${EndIf}
-            IntOp $3 $3 + 1
-          ${Loop}
-          ${If} $3 > 0
-            StrCpy $R9 $2 $3
-            ClearErrors
-            ReadINIStr $4 "$INSTDIR\resources\controlled-node\locale-servers.ini" "servers" "$R9"
-            ${If} ${Errors}
-              StrCpy $4 ""
+
+        StrCpy $2 ""
+        System::Call 'kernel32::GetUserDefaultLocaleName(w .r2, i 85) i .r3'
+        StrCpy $4 ""
+        ${If} $3 > 0
+        ${AndIf} $2 != ""
+          ClearErrors
+          ReadINIStr $4 "$INSTDIR\resources\controlled-node\locale-servers.ini" "servers" "$2"
+          ${If} ${Errors}
+            StrCpy $4 ""
+          ${EndIf}
+          ${If} $4 == ""
+            StrCpy $3 0
+            ${Do}
+              StrCpy $R9 $2 1 $3
+              ${If} $R9 == ""
+              ${OrIf} $R9 == "-"
+              ${OrIf} $R9 == "_"
+                ${Break}
+              ${EndIf}
+              IntOp $3 $3 + 1
+            ${Loop}
+            ${If} $3 > 0
+              StrCpy $R9 $2 $3
+              ClearErrors
+              ReadINIStr $4 "$INSTDIR\resources\controlled-node\locale-servers.ini" "servers" "$R9"
+              ${If} ${Errors}
+                StrCpy $4 ""
+              ${EndIf}
             ${EndIf}
           ${EndIf}
         ${EndIf}
-      ${EndIf}
-      ${If} $4 == ""
-      ${AndIf} $0 == "1"
-        ClearErrors
-        ReadINIStr $4 "$INSTDIR\resources\controlled-node\locale-servers.ini" "servers" "zh"
-        ${If} ${Errors}
-          StrCpy $4 ""
+        ${If} $4 == ""
+        ${AndIf} $0 == "1"
+          ClearErrors
+          ReadINIStr $4 "$INSTDIR\resources\controlled-node\locale-servers.ini" "servers" "zh"
+          ${If} ${Errors}
+            StrCpy $4 ""
+          ${EndIf}
+        ${EndIf}
+        ${If} $4 != ""
+          StrCpy $1 "$4"
         ${EndIf}
       ${EndIf}
-      ${If} $4 != ""
-        StrCpy $1 "$4"
-      ${EndIf}
-    ${EndIf}
 
-    System::Call 'kernel32::SetEnvironmentVariable(t "IMCODES_SKIP_POST_INSTALL_ONBOARDING", t "1")'
-    nsExec::ExecToLog '"$INSTDIR\resources\controlled-node\imcodes-edge.exe" install --anonymous --server-url "$1" --with-remote-desktop --json'
-    Pop $2
-    System::Call 'kernel32::SetEnvironmentVariable(t "IMCODES_SKIP_POST_INSTALL_ONBOARDING", p 0)'
-    ${If} $2 != "0"
-      DetailPrint "Controlled node setup skipped or deferred (exit=$2); continuing PC App installation."
+      System::Call 'kernel32::SetEnvironmentVariable(t "IMCODES_SKIP_POST_INSTALL_ONBOARDING", t "1")'
+      nsExec::ExecToLog /TIMEOUT=30000 '"$INSTDIR\resources\controlled-node\imcodes-edge.exe" install --anonymous --server-url "$1" --with-remote-desktop --json'
+      Pop $2
+      System::Call 'kernel32::SetEnvironmentVariable(t "IMCODES_SKIP_POST_INSTALL_ONBOARDING", p 0)'
+      ${If} $2 == "timeout"
+        DetailPrint "Controlled node setup timed out after 30s; continuing PC App installation."
+      ${ElseIf} $2 != "0"
+        DetailPrint "Controlled node setup skipped or deferred (exit=$2); continuing PC App installation."
+      ${EndIf}
     ${EndIf}
     ClearErrors
     Pop $4

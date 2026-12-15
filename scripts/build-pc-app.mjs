@@ -65,6 +65,10 @@ import {
   controlledNodeReleaseArtifactEntryKey,
 } from '../shared/controlled-node-artifacts.ts';
 import { CONTROLLED_NODE_ABI_EDGE } from '../shared/controlled-node-abi.ts';
+import {
+  DEFAULT_DAEMON_R2_BASE_URL,
+  resolveControlledNodeR2ChannelBaseUrl,
+} from '../shared/daemon-r2-package.ts';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(SCRIPT_DIR, '..');
@@ -100,7 +104,10 @@ export function parseBuildPcAppArgs(
     winDir: '',
     installerExe: '',
     channel: '',
+    r2Prefix: process.env.CONTROLLED_NODE_ARTIFACT_R2_PREFIX?.trim() || process.env.R2_PREFIX?.trim() || '',
+    r2BaseUrl: process.env.CONTROLLED_NODE_ARTIFACT_R2_BASE_URL?.trim() || '',
     fetchEdge: false,
+    allowBareEdgeNode: false,
     requireEdgeNode: false,
     requireSign: false,
     requireNotarize: false,
@@ -126,6 +133,14 @@ export function parseBuildPcAppArgs(
       opts.edgeNodeApp = resolve(argv[++i]);
     } else if (arg === '--channel' && argv[i + 1]) {
       opts.channel = String(argv[++i]).trim();
+    } else if (arg === '--r2-prefix' && argv[i + 1] !== undefined) {
+      opts.r2Prefix = String(argv[++i]).trim();
+    } else if (arg === '--r2-base-url' && argv[i + 1]) {
+      opts.r2BaseUrl = String(argv[++i]).trim();
+    } else if (arg === '--fetch-edge') {
+      opts.fetchEdge = true;
+    } else if (arg === '--allow-bare-edge-node') {
+      opts.allowBareEdgeNode = true;
     } else if (arg === '--tmux-dir' && argv[i + 1]) {
       opts.tmuxDir = resolve(argv[++i]);
     } else if (arg === '--out-dir' && argv[i + 1]) {
@@ -138,8 +153,6 @@ export function parseBuildPcAppArgs(
       opts.winDir = resolve(argv[++i]);
     } else if (arg === '--installer-exe' && argv[i + 1]) {
       opts.installerExe = resolve(argv[++i]);
-    } else if (arg === '--fetch-edge') {
-      opts.fetchEdge = true;
     } else if (arg === '--require-edge-node') {
       opts.requireEdgeNode = true;
     } else if (arg === '--require-sign') {
@@ -167,6 +180,9 @@ export function parseBuildPcAppArgs(
   }
   if (!opts.stageDir) {
     opts.stageDir = join(DEFAULT_STAGE_ROOT, opts.platform);
+  }
+  if ((opts.requireSign || opts.requireNotarize) && opts.allowBareEdgeNode) {
+    throw new Error('--allow-bare-edge-node cannot be combined with --require-sign or --require-notarize');
   }
   return opts;
 }
@@ -1286,10 +1302,14 @@ export async function fetchVerifiedEdgeArtifactsForPcApp({
   channel,
   platform,
   outDir,
-  baseUrl = 'https://dl.im.codes',
+  baseUrl,
+  r2Prefix,
+  env = process.env,
+  allowBareEdgeFallback = false,
   fetchFn = fetch,
   execFn = execFileSync,
   hostPlatform = process.platform,
+  verifyBundleSignature = hostPlatform === 'darwin',
   retryDelayMs = 2000,
 }) {
   if (channel !== 'dev' && channel !== 'master') {
@@ -1300,8 +1320,20 @@ export async function fetchVerifiedEdgeArtifactsForPcApp({
   }
   const absOutDir = resolve(outDir);
   mkdirSync(absOutDir, { recursive: true });
-  const normalizedBase = validateHttpsArtifactBaseUrl(baseUrl);
-  const manifestUrl = `${normalizedBase}/${channel}/${CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_FILENAME}`;
+  const effectiveBaseInput = baseUrl ?? env.CONTROLLED_NODE_ARTIFACT_R2_BASE_URL ?? DEFAULT_DAEMON_R2_BASE_URL;
+  validateHttpsArtifactBaseUrl(effectiveBaseInput);
+  const channelBaseUrl = resolveControlledNodeR2ChannelBaseUrl({
+    channel,
+    baseUrl: effectiveBaseInput,
+    r2Prefix,
+    env,
+  });
+  if (!channelBaseUrl) {
+    throw new Error(
+      `Invalid controlled-node R2 URL or prefix configuration (base=${String(effectiveBaseInput)}, prefix=${String(r2Prefix ?? env.CONTROLLED_NODE_ARTIFACT_R2_PREFIX ?? '')})`,
+    );
+  }
+  const manifestUrl = `${channelBaseUrl}/${CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_FILENAME}`;
   const manifestBuf = await fetchBufferWithRetries(fetchFn, manifestUrl, { retryDelayMs });
   let manifest;
   try {
@@ -1327,7 +1359,7 @@ export async function fetchVerifiedEdgeArtifactsForPcApp({
     if (!/^[0-9a-f]{64}$/u.test(expectedSha) || !Number.isFinite(expectedSize) || expectedSize <= 0) {
       throw new Error(`Invalid checksum metadata for manifest key ${key}`);
     }
-    const artifactUrl = `${normalizedBase}/${channel}/${filename}`;
+    const artifactUrl = `${channelBaseUrl}/${filename}`;
     const bytes = await fetchBufferWithRetries(fetchFn, artifactUrl, { retryDelayMs });
     if (bytes.byteLength !== expectedSize) {
       throw new Error(
@@ -1378,6 +1410,9 @@ export async function fetchVerifiedEdgeArtifactsForPcApp({
   });
 
   const downloadedAppZip = await downloadVerifiedEntry(appKey);
+  if (!downloadedAppZip && !allowBareEdgeFallback) {
+    throw new Error(`Missing required signed macOS bundle ${appKey} in ${manifestUrl}`);
+  }
   let edgeNodeApp = '';
   if (downloadedAppZip) {
     if (hostPlatform === 'darwin' && existsSync('/usr/bin/ditto')) {
@@ -1390,17 +1425,19 @@ export async function fetchVerifiedEdgeArtifactsForPcApp({
     if (!existsSync(extractedExe)) {
       throw new Error(`Extracted ${downloadedAppZip.filename} missing ${extractedExe}`);
     }
-    if (hostPlatform === 'darwin') {
+    if (verifyBundleSignature) {
       execFn('codesign', ['--verify', '--deep', '--strict', extractedApp], { stdio: 'pipe' });
     }
     edgeNodeApp = extractedApp;
   }
 
-  const downloadedBare = await downloadVerifiedEntry(exeKey);
   let edgeNodeExe = '';
-  if (downloadedBare) {
-    chmodSync(downloadedBare.destPath, 0o755);
-    edgeNodeExe = downloadedBare.destPath;
+  if (!edgeNodeApp && allowBareEdgeFallback) {
+    const downloadedBare = await downloadVerifiedEntry(exeKey);
+    if (downloadedBare) {
+      chmodSync(downloadedBare.destPath, 0o755);
+      edgeNodeExe = downloadedBare.destPath;
+    }
   }
 
   if (!edgeNodeApp && !edgeNodeExe) {
@@ -1413,7 +1450,7 @@ export async function fetchVerifiedEdgeArtifactsForPcApp({
     manifestUrl,
     ...(edgeNodeApp ? { edgeNodeApp } : {}),
     ...(edgeNodeExe ? { edgeNodeExe } : {}),
-    version: downloadedAppZip?.entry.version ?? downloadedBare?.entry.version ?? manifest.version ?? '',
+    version: downloadedAppZip?.entry.version ?? manifest.version ?? '',
   };
 }
 
@@ -1426,6 +1463,14 @@ if [ -x "$DIR/controlled-node/${macosNodeAppConfig.macosAppName}/Contents/MacOS/
 elif [ -x "$DIR/controlled-node/imcodes-edge-macos" ]; then
   EDGE_BIN="$DIR/controlled-node/imcodes-edge-macos"
 else
+  exit 0
+fi
+
+ROOT_PREFIX="\${IMCODES_ISOLATED_ROOT:-}"
+if [ -f "$ROOT_PREFIX/etc/imcodes/node/credential.json" ] \
+  || [ -f "$ROOT_PREFIX/Library/Application Support/imcodes-node/credential.json" ] \
+  || [ -f "$ROOT_PREFIX/Library/Application Support/IM.codes/node/credential.json" ]; then
+  echo "[IM.codes pkg postinstall] existing controlled-node credential detected; skipping node installation" >&2
   exit 0
 fi
 
@@ -1497,11 +1542,38 @@ if [ -r "$INI_FILE" ]; then
   esac
 fi
 
+EDGE_TIMEOUT_SEC="\${IMCODES_PKG_EDGE_TIMEOUT_SEC:-30}"
+case "$EDGE_TIMEOUT_SEC" in
+  ''|*[!0-9]*|0) EDGE_TIMEOUT_SEC=30 ;;
+esac
+
 IMCODES_SKIP_POST_INSTALL_ONBOARDING=1 "$EDGE_BIN" install \\
   --anonymous \\
   --server-url "$SERVER_URL" \\
   --with-remote-desktop \\
-  --json >/dev/null 2>&1 || echo "[IM.codes pkg postinstall] controlled-node setup deferred or failed; continuing" >&2
+  --json >/dev/null 2>&1 &
+EDGE_PID=$!
+
+(
+  elapsed=0
+  while [ "$elapsed" -lt "$EDGE_TIMEOUT_SEC" ]; do
+    kill -0 "$EDGE_PID" 2>/dev/null || exit 0
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+  kill -TERM "$EDGE_PID" 2>/dev/null || true
+  sleep 1
+  kill -KILL "$EDGE_PID" 2>/dev/null || true
+) >/dev/null 2>&1 &
+WATCHDOG_PID=$!
+
+wait "$EDGE_PID" 2>/dev/null
+EDGE_RC=$?
+kill "$WATCHDOG_PID" 2>/dev/null || true
+wait "$WATCHDOG_PID" 2>/dev/null || true
+if [ "$EDGE_RC" -ne 0 ]; then
+  echo "[IM.codes pkg postinstall] controlled-node setup deferred, failed, or timed out (exit=$EDGE_RC); continuing" >&2
+fi
 exit 0
 `;
 }
@@ -1603,16 +1675,21 @@ export function buildMacosPcAppPkg({
   stageDir,
   edgeNodeExe = '',
   edgeNodeApp = '',
+  allowBareEdgeFallback = false,
   requireEdgeNode = false,
   requireSign = false,
   requireNotarize = false,
   emitStageOnly = false,
   hostPlatform = process.platform,
+  verifyBundleSignature = hostPlatform === 'darwin',
   env = process.env,
   execFn = execFileSync,
   signInstallerPackageFn = signInstallerPackage,
   notarizeAndStapleFn = notarizeAndStaple,
 }) {
+  if ((requireSign || requireNotarize) && allowBareEdgeFallback) {
+    throw new Error('--allow-bare-edge-node cannot be combined with --require-sign or --require-notarize');
+  }
   const absAppPath = resolve(appPath);
   if (!existsSync(absAppPath)) {
     throw new Error(`Cannot build macOS .pkg: IM.codes.app missing at ${absAppPath}`);
@@ -1658,6 +1735,9 @@ export function buildMacosPcAppPkg({
       throw new Error(`Controlled-node macOS binary missing at ${edgeNodeExe}`);
     }
     if (hasEdgeApp) {
+      if (verifyBundleSignature) {
+        execFn('codesign', ['--verify', '--deep', '--strict', resolve(edgeNodeApp)], { stdio: 'pipe' });
+      }
       mkdirSync(controlledNodeScriptsDir, { recursive: true });
       const destEdgeApp = join(controlledNodeScriptsDir, macosNodeAppConfig.macosAppName);
       if (hostPlatform === 'darwin' && existsSync('/usr/bin/ditto')) {
@@ -1668,6 +1748,11 @@ export function buildMacosPcAppPkg({
       writeLocaleServersIni({ env, outFile: join(controlledNodeScriptsDir, 'locale-servers.ini') });
       hasEdgeNode = true;
     } else if (hasEdgeExe) {
+      if (!allowBareEdgeFallback) {
+        throw new Error(
+          `macOS .pkg requires signed ${macosNodeAppConfig.macosAppName} (--edge-node-app); bare --edge-node-exe is allowed only in explicit local non-release mode (--allow-bare-edge-node)`,
+        );
+      }
       mkdirSync(controlledNodeScriptsDir, { recursive: true });
       const destEdgeExe = join(controlledNodeScriptsDir, 'imcodes-edge-macos');
       cpSync(resolve(edgeNodeExe), destEdgeExe);
@@ -1675,7 +1760,7 @@ export function buildMacosPcAppPkg({
       writeLocaleServersIni({ env, outFile: join(controlledNodeScriptsDir, 'locale-servers.ini') });
       hasEdgeNode = true;
     } else if (requireEdgeNode) {
-      throw new Error('Bundled controlled-node macOS artifact missing for .pkg (--require-edge-node)');
+      throw new Error(`Bundled ${macosNodeAppConfig.macosAppName} missing for macOS .pkg (--require-edge-node)`);
     }
 
     const componentPkgFilename = `imcodes-pc-app-${arch}.component.pkg`;
@@ -1988,6 +2073,7 @@ export async function runBuildPcApp(opts, deps = {}) {
         outDir: opts.outDir,
         edgeNodeExe: opts.edgeNodeExe || '',
         edgeNodeApp: opts.edgeNodeApp || '',
+        allowBareEdgeFallback: Boolean(opts.allowBareEdgeNode),
         requireEdgeNode: Boolean(opts.requireEdgeNode),
         requireSign: Boolean(opts.requireSign),
         requireNotarize: Boolean(opts.requireNotarize),
@@ -2035,6 +2121,9 @@ async function main() {
       channel: opts.channel,
       platform: opts.platform,
       outDir: opts.outDir,
+      ...(opts.r2BaseUrl ? { baseUrl: opts.r2BaseUrl } : {}),
+      ...(opts.r2Prefix ? { r2Prefix: opts.r2Prefix } : {}),
+      allowBareEdgeFallback: Boolean(opts.allowBareEdgeNode),
     });
     process.stdout.write(`${JSON.stringify(fetched, null, 2)}\n`);
     return;

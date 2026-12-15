@@ -20,6 +20,7 @@ on:
       - 'apps/pc-app/package-lock.json'
       - 'apps/pc-app/electron-builder.config.mjs'
       - 'shared/locale-default-servers.ts'
+      - 'shared/daemon-r2-package.ts'
       - 'shared/controlled-node-macos-app.json'
       - 'scripts/build-pc-app.mjs'
       - 'scripts/build-macos-bundled-tmux.mjs'
@@ -138,11 +139,14 @@ jobs:
             node scripts/macos-release-signing.mjs import-installer >/dev/null
           fi
       - name: Download and verify macOS controlled-node edge artifacts
+        env:
+          CONTROLLED_NODE_ARTIFACT_R2_PREFIX: ${{ vars.CONTROLLED_NODE_ARTIFACT_R2_PREFIX }}
         run: |
           set -euo pipefail
           node scripts/build-pc-app.mjs \
             --fetch-edge \
             --channel "${{ needs.check-shell.outputs.channel }}" \
+            --r2-prefix "${CONTROLLED_NODE_ARTIFACT_R2_PREFIX:-}" \
             --platform darwin \
             --out-dir dist-node-exe/pc-app-edge
       - name: Write macOS notary API key
@@ -170,19 +174,14 @@ jobs:
           IMCODES_MACOS_TEAM_ID: ${{ secrets.IMCODES_MACOS_TEAM_ID }}
         run: |
           set -euo pipefail
-          EDGE_ARGS=(--require-edge-node)
-          if [ -d "dist-node-exe/pc-app-edge/IM.codes Node.app" ]; then
-            EDGE_ARGS+=(--edge-node-app "dist-node-exe/pc-app-edge/IM.codes Node.app")
-          fi
-          if [ -f "dist-node-exe/pc-app-edge/imcodes-edge-macos" ]; then
-            EDGE_ARGS+=(--edge-node-exe "dist-node-exe/pc-app-edge/imcodes-edge-macos")
-          fi
+          test -d "dist-node-exe/pc-app-edge/IM.codes Node.app"
           node scripts/build-pc-app.mjs \
             --platform darwin \
             --arch universal \
             --version "$IMCODES_BUILD_VERSION" \
             --tmux-dir dist-node-exe/bundled-tmux-macos \
-            "${EDGE_ARGS[@]}" \
+            --edge-node-app "dist-node-exe/pc-app-edge/IM.codes Node.app" \
+            --require-edge-node \
             --require-sign \
             --require-notarize \
             --require-mlx
@@ -287,11 +286,14 @@ jobs:
           profile: ${{ secrets.AZURE_ARTIFACT_SIGNING_PROFILE }}
       - name: Download and verify Windows controlled-node edge binary
         shell: bash
+        env:
+          CONTROLLED_NODE_ARTIFACT_R2_PREFIX: ${{ vars.CONTROLLED_NODE_ARTIFACT_R2_PREFIX }}
         run: |
           set -euo pipefail
           node scripts/build-pc-app.mjs \
             --fetch-edge \
             --channel "${{ needs.check-shell.outputs.channel }}" \
+            --r2-prefix "${CONTROLLED_NODE_ARTIFACT_R2_PREFIX:-}" \
             --platform win32 \
             --out-dir dist-node-exe/pc-app-edge
       - name: Build, sign, and verify Windows PC App .exe
