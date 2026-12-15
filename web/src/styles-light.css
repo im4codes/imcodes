@@ -1772,6 +1772,282 @@ html[data-theme="light"] .fb-preview-md {
   color: var(--light-text);
 }
 
+html[data-theme="light"] .fb-preview-md h1,
+html[data-theme="light"] .fb-preview-md h2,
+html[data-theme="light"] .fb-preview-md h3,
+html[data-theme="light"] .fb-preview-md h4,
+html[data-theme="light"] .fb-preview-md h5,
+html[data-theme="light"] .fb-preview-md h6,
+html[data-theme="light"] .fb-preview-md strong {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .fb-preview-md p,
+html[data-theme="light"] .fb-preview-md li {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .fb-preview-md code {
+  background: #eef2f6;
+  color: #be185d;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+}
+
+html[data-theme="light"] .fb-preview-md pre {
+  background: #f1f5f9;
+  border-color: rgba(15, 23, 42, 0.12);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .fb-preview-md pre code {
+  background: none;
+  border: 0;
+  color: #0f172a;
+}
+
+html[data-theme="light"] .fb-preview-md a {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .fb-preview-md a:hover {
+  color: #0284c7;
+}
+
+html[data-theme="light"] .fb-preview-md blockquote {
+  border-left-color: #94a3b8;
+  color: #475569;
+  background: #f8fafc;
+}
+
+html[data-theme="light"] .fb-preview-md th,
+html[data-theme="light"] .fb-preview-md td {
+  border-color: rgba(15, 23, 42, 0.14);
+}
+
+html[data-theme="light"] .fb-preview-md th {
+  background: #eef2f6;
+  color: #0f172a;
+}
+
+html[data-theme="light"] .fb-preview-md td {
+  background: #ffffff;
+  color: #334155;
+}
+
+html[data-theme="light"] .fb-preview-code {
+  background: #f8fafc;
+  color: #0f172a;
+}
+
+html[data-theme="light"] .mobile-fb-overlay,
+html[data-theme="light"] .fb-body-split .fb-preview {
+  background: #ffffff;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .mobile-fb-header,
+html[data-theme="light"] .fb-preview-header {
+  background: #f8fafc;
+  border-bottom-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .fb-preview-name,
+html[data-theme="light"] .fb-preview-back,
+html[data-theme="light"] .fb-close,
+html[data-theme="light"] .fb-breadcrumb-seg,
+html[data-theme="light"] .fb-breadcrumb-ellipsis,
+html[data-theme="light"] .fb-changes-refresh,
+html[data-theme="light"] .fb-changes-item-name,
+html[data-theme="light"] .fb-changes-load-more,
+html[data-theme="light"] .fb-nav-hidden-toggle,
+html[data-theme="light"] .fb-nav-search-clear {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .fb-inline-doc-select,
+html[data-theme="light"] .fb-inline-action-btn:not(.is-primary),
+html[data-theme="light"] .fb-new-folder-bar input {
+  background: #ffffff;
+  color: var(--light-text);
+  border-color: var(--light-border);
+}
+
+html[data-theme="light"] .fb-context-menu {
+  background: #ffffff;
+  border-color: var(--light-border);
+  box-shadow: var(--light-shadow-lg);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+html[data-theme="light"] .fb-context-menu button {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .fb-context-menu button:hover {
+  background: var(--light-bg-muted);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .fb-context-menu button.danger {
+  color: #dc2626;
+}
+
+html[data-theme="light"] .fb-diff {
+  background: #ffffff;
+  color: #0f172a;
+}
+
+html[data-theme="light"] .diff-ln {
+  color: #64748b;
+  border-right-color: rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .diff-ln-del {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+html[data-theme="light"] .diff-ln-add {
+  background: #dcfce7;
+  color: #166534;
+}
+
+html[data-theme="light"] .diff-cell.diff-del {
+  background: #fef2f2;
+  color: #991b1b;
+}
+
+html[data-theme="light"] .diff-cell.diff-add {
+  background: #f0fdf4;
+  color: #166534;
+}
+
+html[data-theme="light"] .diff-cell.diff-ctx {
+  color: #334155;
+}
+
+html[data-theme="light"] .diff-cell.diff-empty,
+html[data-theme="light"] .diff-file-header {
+  background: #f8fafc;
+  color: #475569;
+  border-color: rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .diff-hunk-header {
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+
+html[data-theme="light"] .hljs {
+  background: #f1f5f9;
+  color: #0f172a;
+}
+
+html[data-theme="light"] .hljs-keyword,
+html[data-theme="light"] .hljs-selector-tag,
+html[data-theme="light"] .hljs-built_in {
+  color: #7c3aed;
+}
+
+html[data-theme="light"] .hljs-string,
+html[data-theme="light"] .hljs-attr,
+html[data-theme="light"] .hljs-regexp {
+  color: #047857;
+}
+
+html[data-theme="light"] .hljs-number,
+html[data-theme="light"] .hljs-literal,
+html[data-theme="light"] .hljs-symbol {
+  color: #c2410c;
+}
+
+html[data-theme="light"] .hljs-comment,
+html[data-theme="light"] .hljs-doctag {
+  color: #64748b;
+}
+
+html[data-theme="light"] .hljs-function .hljs-title,
+html[data-theme="light"] .hljs-title.function_,
+html[data-theme="light"] .hljs-punctuation {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .hljs-class .hljs-title,
+html[data-theme="light"] .hljs-title.class_,
+html[data-theme="light"] .hljs-type,
+html[data-theme="light"] .hljs-property,
+html[data-theme="light"] .hljs-tag,
+html[data-theme="light"] .hljs-name {
+  color: #b45309;
+}
+
+html[data-theme="light"] .hljs-variable,
+html[data-theme="light"] .hljs-params {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .qp-add-label,
+html[data-theme="light"] .qp-manage-btn,
+html[data-theme="light"] .qp-sub-header-toggle,
+html[data-theme="light"] .qp-chip-default,
+html[data-theme="light"] .qp-scope-btn,
+html[data-theme="light"] .qp-section-title-wrap > .qp-section-count {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .qp-card-edit-btn {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .qp-card-del-btn,
+html[data-theme="light"] .qp-toolbar-btn-danger,
+html[data-theme="light"] .qp-alias-error {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .subcard-size-input,
+html[data-theme="light"] .subcard-terminal-text-preview,
+html[data-theme="light"] .subcard-scroll-bottom,
+html[data-theme="light"] .subsession-vertical-rail-header,
+html[data-theme="light"] .subsession-vertical-rail-dock-button,
+html[data-theme="light"] .subsession-minimize-btn,
+html[data-theme="light"] .subsession-input,
+html[data-theme="light"] .subsession-type-btn,
+html[data-theme="light"] .chat-cron-run-next-time,
+html[data-theme="light"] .chat-cron-run-toggle,
+html[data-theme="light"] .delegation-reply-card-findings > li,
+html[data-theme="light"] .peer-audit-result-objective,
+html[data-theme="light"] .ask-source-name {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .subcard-seq,
+html[data-theme="light"] .subsession-card-seq,
+html[data-theme="light"] .subsession-card-team,
+html[data-theme="light"] .subsession-pair-role,
+html[data-theme="light"] .ask-source-kind {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .subcard-model {
+  color: #6d28d9;
+}
+
+html[data-theme="light"] .subsession-context-menu button {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .subsession-context-menu button:hover {
+  background: var(--light-bg-muted);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .subsession-context-menu .subsession-context-menu-danger {
+  color: #dc2626;
+}
+
 /* ── 7. Common Modals, Dialogs & Toasts ────────────────────────────────── */
 html[data-theme="light"] .dialog-overlay,
 html[data-theme="light"] .fb-overlay {
@@ -1831,10 +2107,32 @@ html[data-theme="light"] .workspace-picker-tab {
 html[data-theme="light"] .session-settings-label,
 html[data-theme="light"] .session-settings-section-title,
 html[data-theme="light"] .session-settings-card-title,
+html[data-theme="light"] .session-settings-pool-option-copy strong,
+html[data-theme="light"] .session-settings-intro-item-title,
 html[data-theme="light"] .share-field-label,
 html[data-theme="light"] .share-list-title,
-html[data-theme="light"] .share-list-name {
+html[data-theme="light"] .share-list-name,
+html[data-theme="light"] .share-dialog-tab,
+html[data-theme="light"] .share-choice,
+html[data-theme="light"] .share-scope-hint,
+html[data-theme="light"] .share-list-scope {
   color: var(--light-text);
+}
+
+html[data-theme="light"] .share-choice-count {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .share-security-warning {
+  background: #fffbeb;
+  border-color: rgba(217, 119, 6, 0.36);
+  color: #92400e;
+}
+
+html[data-theme="light"] .share-trust-disclosure,
+html[data-theme="light"] .share-trust-disclosure strong,
+html[data-theme="light"] .share-error {
+  color: #b91c1c;
 }
 
 html[data-theme="light"] .session-settings-subtitle,

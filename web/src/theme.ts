@@ -1,20 +1,22 @@
-import { useCallback, useEffect, useState } from 'preact/hooks';
+import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import {
   APP_THEME_DARK_META_COLOR,
   APP_THEME_DARK_PRO_META_COLOR,
   APP_THEME_LIGHT_META_COLOR,
   APP_THEME_MODE,
+  APP_THEME_PREF_KEY,
   APP_THEME_STORAGE_KEY,
-  DEFAULT_APP_THEME_MODE,
   normalizeAppThemeMode,
   RESOLVED_APP_THEME,
   resolveAppTheme,
   type AppThemeMode,
   type ResolvedAppTheme,
 } from '@shared/theme.js';
+import { useSyncedPreference } from './hooks/useSyncedPreference.js';
 
 export const APP_THEME_EVENT = 'imcodes:appThemeChanged';
 export const SYSTEM_LIGHT_MEDIA_QUERY = '(prefers-color-scheme: light)';
+export type AppThemeChangeSource = 'user' | 'remote';
 
 /** Check whether the OS currently prefers a light color scheme, defaulting to `false`. */
 export function getSystemPrefersLight(): boolean {
@@ -28,13 +30,14 @@ export function getSystemPrefersLight(): boolean {
   }
 }
 
-/** Read the persisted theme mode from localStorage, defaulting safely to `'system'`. */
+/** Read the persisted theme mode from localStorage, defaulting to `'system'` when unset or `'dark'` on storage failure. */
 export function readAppThemeMode(): AppThemeMode {
   try {
-    const raw = globalThis.localStorage?.getItem(APP_THEME_STORAGE_KEY);
-    return normalizeAppThemeMode(raw);
+    const storage = globalThis.localStorage;
+    if (!storage) return APP_THEME_MODE.DARK;
+    return normalizeAppThemeMode(storage.getItem(APP_THEME_STORAGE_KEY));
   } catch {
-    return DEFAULT_APP_THEME_MODE;
+    return APP_THEME_MODE.DARK;
   }
 }
 
@@ -100,8 +103,11 @@ export function applyAppTheme(
   return resolved;
 }
 
-/** Persist and apply a new theme mode, broadcasting a custom event to all active hooks. */
-export function writeAppThemeMode(mode: AppThemeMode): AppThemeMode {
+/** Persist and apply a new theme mode, broadcasting a custom event with update source to all active hooks. */
+export function writeAppThemeMode(
+  mode: AppThemeMode,
+  source: AppThemeChangeSource = 'user',
+): AppThemeMode {
   const normalized = normalizeAppThemeMode(mode);
   try {
     globalThis.localStorage?.setItem(APP_THEME_STORAGE_KEY, normalized);
@@ -110,7 +116,7 @@ export function writeAppThemeMode(mode: AppThemeMode): AppThemeMode {
   }
   applyAppTheme(normalized);
   try {
-    globalThis.dispatchEvent?.(new CustomEvent(APP_THEME_EVENT, { detail: { mode: normalized } }));
+    globalThis.dispatchEvent?.(new CustomEvent(APP_THEME_EVENT, { detail: { mode: normalized, source } }));
   } catch {
     // Ignore environments without CustomEvent dispatch support.
   }
@@ -193,12 +199,53 @@ export function useAppTheme(): {
   }, []);
 
   const setMode = useCallback((next: AppThemeMode) => {
-    const written = writeAppThemeMode(next);
+    const written = writeAppThemeMode(next, 'user');
     setModeState(written);
   }, []);
 
   const resolved = resolveAppTheme(mode, systemPrefersLight);
   return { mode, resolved, setMode };
+}
+
+/**
+ * Bidirectional cross-device preference sync for the root authenticated shell.
+ * Keeps remote updates as `'remote'` mirrors (never writing stale local state back)
+ * and persists only explicit `'user'` theme selections to the server.
+ */
+export function useAppThemeSync(userId: string | null | undefined, localScope: string): void {
+  const [syncedAppTheme, setSyncedAppTheme, appThemeHydrated] = useSyncedPreference<AppThemeMode>(
+    APP_THEME_PREF_KEY,
+    readAppThemeMode(),
+    0,
+    localScope,
+  );
+  const userIdRef = useRef<string | null>(userId ?? null);
+  userIdRef.current = userId ?? null;
+  const syncedThemeRef = useRef<AppThemeMode>(syncedAppTheme);
+  syncedThemeRef.current = syncedAppTheme;
+
+  useEffect(() => {
+    const onThemeChanged = (e: Event) => {
+      const detail = (e as CustomEvent<{ mode?: unknown; source?: AppThemeChangeSource }>).detail;
+      if (detail?.source !== 'user') return;
+      const nextMode = normalizeAppThemeMode(detail.mode);
+      if (userIdRef.current && normalizeAppThemeMode(syncedThemeRef.current) !== nextMode) {
+        setSyncedAppTheme(nextMode);
+      }
+    };
+    globalThis.addEventListener?.(APP_THEME_EVENT, onThemeChanged);
+    return () => {
+      globalThis.removeEventListener?.(APP_THEME_EVENT, onThemeChanged);
+    };
+  }, [setSyncedAppTheme]);
+
+  useEffect(() => {
+    if (!appThemeHydrated) return;
+    const normalized = normalizeAppThemeMode(syncedAppTheme);
+    if (normalized !== readAppThemeMode()) {
+      writeAppThemeMode(normalized, 'remote');
+    }
+  }, [appThemeHydrated, syncedAppTheme]);
 }
 
 export { APP_THEME_MODE };

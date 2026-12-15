@@ -255,11 +255,7 @@ import {
 import { applyGlobalFontPrefs, DEFAULT_CHAT_FONT, useFontPrefs } from './components/FontPrefsDropdown.js';
 import { UiScaleOnboardingCard } from './components/UiScaleOnboardingCard.js';
 import { applyGlobalFontDelta, useGlobalFontDelta } from './global-font.js';
-import {
-  APP_THEME_PREF_KEY,
-  normalizeAppThemeMode,
-  type AppThemeMode,
-} from '@shared/theme.js';
+import { resolveAppTheme } from '@shared/theme.js';
 import {
   applyAppTheme,
   getSystemPrefersLight,
@@ -267,9 +263,8 @@ import {
   resolveThemeMetaColor,
   syncNativeStatusBar,
   useAppTheme,
-  writeAppThemeMode,
+  useAppThemeSync,
 } from './theme.js';
-import { resolveAppTheme } from '@shared/theme.js';
 import {
   UI_SCALE_EVENT,
   UI_SCALE_PROMPT_EVENT,
@@ -1644,7 +1639,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   useEffect(() => {
     applyGlobalFontDelta(globalFontDelta);
   }, [globalFontDelta]);
-  const { mode: appThemeMode } = useAppTheme();
+  useAppTheme();
   const [uiScale] = useUiScale();
   useEffect(() => {
     applyUiScale(uiScale);
@@ -5973,28 +5968,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [newDevicePushPrompts, showErrorToast, trans]);
   const [newUserGuidePref, setNewUserGuidePref] = useSyncedPreference<NewUserGuidePref>('new_user_guide', DEFAULT_NEW_USER_GUIDE_PREF, 0);
   const [teamDiscussionGuidePref, setTeamDiscussionGuidePref] = useSyncedPreference<TeamDiscussionGuidePref>('team_discussion_guide', DEFAULT_TEAM_DISCUSSION_GUIDE_PREF, 0);
-  const [syncedAppTheme, setSyncedAppTheme, appThemeHydrated] = useSyncedPreference<AppThemeMode>(
-    APP_THEME_PREF_KEY,
-    readAppThemeMode(),
-    0,
-    serverPreferenceScope,
-  );
-  const lastSyncedAppThemeRef = useRef<AppThemeMode>(readAppThemeMode());
-  useEffect(() => {
-    if (!appThemeHydrated) return;
-    const normalized = normalizeAppThemeMode(syncedAppTheme);
-    if (normalized !== lastSyncedAppThemeRef.current) {
-      lastSyncedAppThemeRef.current = normalized;
-      writeAppThemeMode(normalized);
-    }
-  }, [appThemeHydrated, syncedAppTheme]);
-  useEffect(() => {
-    const normalized = normalizeAppThemeMode(appThemeMode);
-    lastSyncedAppThemeRef.current = normalized;
-    if (auth?.userId && normalizeAppThemeMode(syncedAppTheme) !== normalized) {
-      setSyncedAppTheme(normalized);
-    }
-  }, [appThemeMode, auth?.userId, setSyncedAppTheme, syncedAppTheme]);
+  useAppThemeSync(auth?.userId, serverPreferenceScope);
   const [featureAnnouncementsPending, setFeatureAnnouncementsPending] = useState(true);
   const [showNewUserGuidePrompt, setShowNewUserGuidePrompt] = useState(false);
   const [showNewUserGuide, setShowNewUserGuide] = useState(false);

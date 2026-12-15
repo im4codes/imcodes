@@ -17,13 +17,25 @@ import {
 } from '@shared/theme.js';
 import {
   applyAppTheme,
+  initAppTheme,
   readAppThemeMode,
   SYSTEM_LIGHT_MEDIA_QUERY,
   useAppTheme,
+  useAppThemeSync,
   writeAppThemeMode,
 } from '../src/theme.js';
 import { DEFAULT_CHAT_FONT, FontPrefsDropdown } from '../src/components/FontPrefsDropdown.js';
 import { SUPPORTED_LOCALES } from '../src/i18n/locales/index.js';
+
+const apiSpies = vi.hoisted(() => ({
+  getUserPref: vi.fn(async () => null as unknown),
+  saveUserPref: vi.fn(async () => undefined),
+}));
+
+vi.mock('../src/api.js', () => ({
+  getUserPref: apiSpies.getUserPref,
+  saveUserPref: apiSpies.saveUserPref,
+}));
 
 const statusBarSpies = vi.hoisted(() => ({
   setStyle: vi.fn(),
@@ -180,6 +192,10 @@ describe('global light theme infrastructure & isolation', () => {
     document.head.innerHTML = '<meta name="theme-color" content="#0a0e1a" />';
     statusBarSpies.setStyle.mockClear();
     statusBarSpies.setBackgroundColor.mockClear();
+    apiSpies.getUserPref.mockReset();
+    apiSpies.getUserPref.mockResolvedValue(null);
+    apiSpies.saveUserPref.mockReset();
+    apiSpies.saveUserPref.mockResolvedValue(undefined);
   });
 
   afterEach(() => {
@@ -277,7 +293,8 @@ describe('global light theme infrastructure & isolation', () => {
     });
   });
 
-  it('fails soft to system/dark if localStorage throws SecurityError', () => {
+  it('fails soft to dark (even on light OS) if localStorage throws SecurityError at runtime', () => {
+    const mm = installMatchMediaStub(true);
     const getSpy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
       throw new DOMException('blocked', 'SecurityError');
     });
@@ -285,20 +302,91 @@ describe('global light theme infrastructure & isolation', () => {
       throw new DOMException('blocked', 'SecurityError');
     });
 
-    expect(readAppThemeMode()).toBe('system');
-    expect(() => writeAppThemeMode('light')).not.toThrow();
-    expect(document.documentElement.dataset.theme).toBe('light');
+    try {
+      expect(readAppThemeMode()).toBe('dark');
+      expect(initAppTheme()).toBe('dark');
+      expect(document.documentElement.dataset.theme).toBe('dark');
 
-    getSpy.mockRestore();
-    setSpy.mockRestore();
+      function Harness() {
+        const { mode, resolved } = useAppTheme();
+        return <span data-testid="err-state">{`${mode}:${resolved}`}</span>;
+      }
+      render(<Harness />);
+      expect(screen.getByTestId('err-state').textContent).toBe('dark:dark');
+
+      act(() => {
+        mm.emitChange(true);
+      });
+      expect(document.documentElement.dataset.theme).toBe('dark');
+
+      expect(() => writeAppThemeMode('light')).not.toThrow();
+      expect(document.documentElement.dataset.theme).toBe('light');
+    } finally {
+      getSpy.mockRestore();
+      setSpy.mockRestore();
+      mm.restore();
+    }
   });
 
-  it('restores light or system theme synchronously in index.html pre-paint script without breaking dark boot', () => {
+  it('converges on initial remote hydration and subsequent remote updates without stale PUT writebacks', async () => {
+    const mm = installMatchMediaStub(false);
+    let remoteStep = 0;
+    apiSpies.getUserPref.mockImplementation(async () => {
+      if (remoteStep === 0) return JSON.stringify({ v: 'light', t: 5000 });
+      return JSON.stringify({ v: 'dark', t: 9000 });
+    });
+
+    try {
+      function SyncHarness() {
+        const { mode, resolved } = useAppTheme();
+        useAppThemeSync('user-1', 'user-1');
+        return (
+          <div>
+            <span data-testid="sync-mode">{`${mode}:${resolved}`}</span>
+            <FontPrefsDropdown prefs={DEFAULT_CHAT_FONT} onChange={vi.fn()} />
+          </div>
+        );
+      }
+
+      render(<SyncHarness />);
+
+      // Initial hydration pulls remote 'light' -> converges without writing stale 'system' back
+      await waitFor(() => {
+        expect(screen.getByTestId('sync-mode').textContent).toBe('light:light');
+      });
+      expect(document.documentElement.dataset.theme).toBe('light');
+      expect(apiSpies.saveUserPref).not.toHaveBeenCalled();
+
+      // Subsequent remote update on focus pushes 'dark' -> converges without writing stale 'light' back
+      remoteStep = 1;
+      act(() => {
+        window.dispatchEvent(new Event('focus'));
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('sync-mode').textContent).toBe('dark:dark');
+      });
+      expect(document.documentElement.dataset.theme).toBe('dark');
+      expect(apiSpies.saveUserPref).not.toHaveBeenCalled();
+
+      // Explicit user selection DOES persist to synced prefs
+      fireEvent.click(screen.getByRole('button', { name: 'Aa' }));
+      fireEvent.click(screen.getByTestId('theme-mode-light'));
+      await waitFor(() => {
+        expect(apiSpies.saveUserPref).toHaveBeenCalledTimes(1);
+      });
+      expect(apiSpies.saveUserPref.mock.calls[0]?.[0]).toBe('app_theme');
+      expect(JSON.parse(String(apiSpies.saveUserPref.mock.calls[0]?.[1]))).toMatchObject({ v: 'light' });
+    } finally {
+      mm.restore();
+    }
+  });
+
+  it('restores light or system theme synchronously in index.html pre-paint script and falls back to dark on storage throw', () => {
     const indexHtml = readFileSync(resolve(__dirname, '../index.html'), 'utf8');
     const headScript = indexHtml.match(/<script>\s*([\s\S]*?)<\/script>\s*<\/head>/)?.[1] ?? '';
     expect(headScript).toContain(APP_THEME_STORAGE_KEY);
 
-    const runHead = (opts: { storedTheme?: string | null; proUnlocked?: string | null; prefersLight?: boolean }) => {
+    const runHead = (opts: { storedTheme?: string | null; proUnlocked?: string | null; prefersLight?: boolean; throwStorage?: boolean }) => {
       const dataset: Record<string, string> = {};
       const classes = new Set<string>();
       const meta: Record<string, string> = { content: '#0a0e1a' };
@@ -309,12 +397,20 @@ describe('global light theme infrastructure & isolation', () => {
         },
         querySelector: (sel: string) => (sel === 'meta[name="theme-color"]' ? { setAttribute: (k: string, v: string) => { meta[k] = v; } } : null),
       };
-      const fakeWin = {
-        localStorage: {
-          getItem: (k: string) => (k === APP_THEME_STORAGE_KEY ? (opts.storedTheme ?? null) : (k === 'imcodes_pro_theme_unlocked' ? (opts.proUnlocked ?? null) : null)),
-        },
+      const fakeWin: Record<string, unknown> = {
         matchMedia: opts.prefersLight === undefined ? undefined : () => ({ matches: opts.prefersLight }),
       };
+      if (opts.throwStorage) {
+        Object.defineProperty(fakeWin, 'localStorage', {
+          get() {
+            throw new DOMException('blocked', 'SecurityError');
+          },
+        });
+      } else {
+        fakeWin.localStorage = {
+          getItem: (k: string) => (k === APP_THEME_STORAGE_KEY ? (opts.storedTheme ?? null) : (k === 'imcodes_pro_theme_unlocked' ? (opts.proUnlocked ?? null) : null)),
+        };
+      }
       new Function('window', 'document', headScript)(fakeWin, fakeDoc);
       return { theme: dataset.theme, metaColor: meta.content, pro: classes.has('pro-unlocked') };
     };
@@ -323,9 +419,10 @@ describe('global light theme infrastructure & isolation', () => {
     expect(runHead({ prefersLight: true })).toEqual({ theme: 'light', metaColor: '#f8fafc', pro: false });
     expect(runHead({ storedTheme: 'dark', prefersLight: true, proUnlocked: '1' })).toEqual({ theme: 'dark', metaColor: '#080b10', pro: true });
     expect(runHead({ storedTheme: 'light', prefersLight: false, proUnlocked: '1' })).toEqual({ theme: 'light', metaColor: '#f8fafc', pro: true });
+    expect(runHead({ throwStorage: true, prefersLight: true })).toEqual({ theme: 'dark', metaColor: '#0a0e1a', pro: false });
   });
 
-  it('strictly scopes EVERY rule in styles-light.css under html[data-theme="light"] with zero backdrop-filter blur and dark Remote Desktop stage preserved', () => {
+  it('strictly scopes EVERY rule in styles-light.css under html[data-theme="light"] with zero backdrop-filter blur, readable FileBrowser markdown preview children, and dark Remote Desktop stage preserved', () => {
     const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8');
     const mainTsx = readFileSync(resolve(__dirname, '../src/main.tsx'), 'utf8');
 
@@ -340,6 +437,14 @@ describe('global light theme infrastructure & isolation', () => {
       expect(sel.startsWith('html[data-theme="light"]'), `Unscoped selector in styles-light.css: ${sel}`).toBe(true);
     }
 
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.fb-preview-md\s+h1/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.fb-preview-md\s+th/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.fb-preview-md\s+a\s*\{/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.fb-preview-md\s+code\s*\{/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.fb-preview-md\s+pre\s*\{/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.fb-preview-md\s+blockquote\s*\{/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.fb-preview-code\s*\{/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.hljs\s*\{/);
     expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.remote-desktop-stage/);
     expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.remote-desktop-toolbar-shell/);
   });

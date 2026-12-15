@@ -411,10 +411,16 @@
       try {
         var docElTheme = document.documentElement;
         var savedTheme = null;
+        var themeStorageFailed = false;
         try {
           if (window.localStorage) savedTheme = window.localStorage.getItem('imcodes_app_theme');
-        } catch (e) {}
-        var themeMode = (savedTheme === 'light' || savedTheme === 'dark' || savedTheme === 'system') ? savedTheme : 'system';
+          else themeStorageFailed = true;
+        } catch (e) {
+          themeStorageFailed = true;
+        }
+        var themeMode = themeStorageFailed
+          ? 'dark'
+          : ((savedTheme === 'light' || savedTheme === 'dark' || savedTheme === 'system') ? savedTheme : 'system');
         var sysPrefersLight = false;
         try {
           sysPrefersLight = !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
