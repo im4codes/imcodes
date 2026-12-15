@@ -751,14 +751,24 @@ describe('workspace-aggregate pure helpers', () => {
     const paletteSize = WORKSPACE_AGGREGATE_SERVER_COLOR_PALETTE.length;
     expect(paletteSize).toBe(8);
 
-    // Refined mineral/metallic palette must exclude garish primaries/neons and duplicate reddish-pinks
+    // High-clarity chromatic palette must exclude gray/washed-out slots, garish primaries, and duplicate reddish-pinks
     const ids = WORKSPACE_AGGREGATE_SERVER_COLOR_PALETTE.map((c) => c.id);
     const rgbs = WORKSPACE_AGGREGATE_SERVER_COLOR_PALETTE.map((c) => c.rgb);
     expect(new Set(ids).size).toBe(8);
     expect(new Set(rgbs).size).toBe(8);
-    for (const excluded of ['fuchsia', 'rose', 'pink', 'lime', 'emerald', 'red', 'green']) {
+    for (const excluded of ['fuchsia', 'rose', 'pink', 'lime', 'emerald', 'red', 'green', 'titanium', 'sage']) {
       expect(ids).not.toContain(excluded);
     }
+
+    // Real 3-server cluster hashes must resolve to sharply distinct warm/cool hues
+    const clusterColors = resolveWorkspaceAggregateServerColors([
+      '6f380811d06730a7d21cba1c876185ac',
+      'adef966cde7ce9f2b2f6c199fe10453b',
+      '5a2e4b8b9b8d41f5670c3d9122464e1a',
+    ]);
+    expect(clusterColors.get('6f380811d06730a7d21cba1c876185ac')?.id).toBe('cobalt');
+    expect(clusterColors.get('adef966cde7ce9f2b2f6c199fe10453b')?.id).toBe('amber');
+    expect(clusterColors.get('5a2e4b8b9b8d41f5670c3d9122464e1a')?.id).toBe('coral');
 
     // Same serverId hashes consistently across repeated calls
     expect(hashWorkspaceServerId('srv-alpha')).toBe(hashWorkspaceServerId(' srv-alpha '));

@@ -3511,15 +3511,15 @@ describe('styles.css regression contracts', () => {
     expect(cssWithoutComments).not.toMatch(/\.tab-workspace-offline\s*\{\s*opacity:/);
     expect(cssWithoutComments).toMatch(/\.tab-workspace-offline\s+\.tab-top-left-badges\s*>\s*:not\(\.tab-server-badge\)[\s\S]*?opacity:\s*0\.72/);
 
-    expect(cssWithoutComments).toMatch(/\.tab-bar\.is-workspace-aggregate\s+\.tab-server-badge\[data-server-color-slot\][^{]*\{[^}]*color:\s*var\(--agg-server-badge-fg/);
-    expect(cssWithoutComments).toMatch(/html\.pro-unlocked\s+\.layout\s+\.tab-bar\.is-workspace-aggregate\s+\.tab\.active\s+\.tab-server-badge\[data-server-color-slot\][^{]*\{[^}]*color:\s*var\(--agg-server-active-fg/);
-    expect(cssWithoutComments).toMatch(/\.tab-bar\.is-workspace-aggregate\s+\.tab-server-badge\[data-server-color-slot\]\.is-offline[^{]*\{[^}]*border-color:\s*rgba\(var\(--agg-server-rgb\)/);
-    expect(cssWithoutComments).toMatch(/html\.pro-unlocked\s+\.layout\.layout-mobile\s+\.tab-bar\.is-workspace-aggregate\s+\.tab\.active\s+\.tab-server-badge\[data-server-color-slot\]\.is-offline[^{]*\{[^}]*color:\s*var\(--agg-server-active-fg/);
+    expect(cssWithoutComments).toMatch(/\.tab-bar\.is-workspace-aggregate\s+\.tab-server-badge\[data-server-color-slot\][^{]*\{[^}]*color:\s*var\(--agg-server-badge-fg[^}]*rgba\(var\(--agg-server-rgb\),\s*0\.44\)/);
+    expect(cssWithoutComments).toMatch(/html\.pro-unlocked\s+\.layout\s+\.tab-bar\.is-workspace-aggregate\s+\.tab\.active\s+\.tab-server-badge\[data-server-color-slot\][^{]*\{[^}]*color:\s*var\(--agg-server-active-fg[^}]*rgba\(var\(--agg-server-rgb\),\s*0\.56\)/);
+    expect(cssWithoutComments).toMatch(/\.tab-bar\.is-workspace-aggregate\s+\.tab-server-badge\[data-server-color-slot\]\.is-offline[^{]*\{[^}]*rgba\(var\(--agg-server-rgb\),\s*0\.28\)[^}]*border-color:\s*rgba\(var\(--agg-server-rgb\),\s*0\.65\)/);
+    expect(cssWithoutComments).toMatch(/html\.pro-unlocked\s+\.layout\.layout-mobile\s+\.tab-bar\.is-workspace-aggregate\s+\.tab\.active\s+\.tab-server-badge\[data-server-color-slot\]\.is-offline[^{]*\{[^}]*color:\s*var\(--agg-server-active-fg[^}]*rgba\(var\(--agg-server-rgb\),\s*0\.36\)/);
 
-    expect(lightCssWithoutComments).toMatch(/html\[data-theme="light"\]\s+\.tab-bar\.is-workspace-aggregate\s+\.tab-server-badge\[data-server-color-slot\][^{]*\{[^}]*background:\s*rgba\(var\(--agg-server-rgb\)/);
-    expect(lightCssWithoutComments).toMatch(/html\[data-theme="light"\]\.pro-unlocked\s+\.layout\s+\.tab-bar\.is-workspace-aggregate\s+\.tab\.active\s+\.tab-server-badge\[data-server-color-slot\][^{]*\{[^}]*border-color:\s*rgba\(var\(--agg-server-rgb\)/);
-    expect(lightCssWithoutComments).toMatch(/html\[data-theme="light"\]\s+\.tab-bar\.is-workspace-aggregate\s+\.tab-server-badge\[data-server-color-slot\]\.is-offline[^{]*\{[^}]*background:\s*rgba\(var\(--agg-server-rgb\)/);
-    expect(lightCssWithoutComments).toMatch(/html\[data-theme="light"\]\.pro-unlocked\s+\.layout\.layout-mobile\s+\.tab-bar\.is-workspace-aggregate\s+\.tab\.active\s+\.tab-server-badge\[data-server-color-slot\]\.is-offline[^{]*\{[^}]*background:\s*rgba\(var\(--agg-server-rgb\)/);
+    expect(lightCssWithoutComments).toMatch(/html\[data-theme="light"\]\s+\.tab-bar\.is-workspace-aggregate\s+\.tab-server-badge\[data-server-color-slot\][^{]*\{[^}]*background:\s*rgba\(var\(--agg-server-rgb\),\s*0\.20\)/);
+    expect(lightCssWithoutComments).toMatch(/html\[data-theme="light"\]\.pro-unlocked\s+\.layout\s+\.tab-bar\.is-workspace-aggregate\s+\.tab\.active\s+\.tab-server-badge\[data-server-color-slot\][^{]*\{[^}]*background:\s*rgba\(var\(--agg-server-rgb\),\s*0\.26\)[^}]*border-color:\s*rgb\(var\(--agg-server-rgb\)\)/);
+    expect(lightCssWithoutComments).toMatch(/html\[data-theme="light"\]\s+\.tab-bar\.is-workspace-aggregate\s+\.tab-server-badge\[data-server-color-slot\]\.is-offline[^{]*\{[^}]*background:\s*rgba\(var\(--agg-server-rgb\),\s*0\.12\)/);
+    expect(lightCssWithoutComments).toMatch(/html\[data-theme="light"\]\.pro-unlocked\s+\.layout\.layout-mobile\s+\.tab-bar\.is-workspace-aggregate\s+\.tab\.active\s+\.tab-server-badge\[data-server-color-slot\]\.is-offline[^{]*\{[^}]*background:\s*rgba\(var\(--agg-server-rgb\),\s*0\.16\)/);
   });
 
   it('keeps login-card unclipped, adds toolbar styling, and prevents .login-card .btn from crushing inline-row inputs', () => {

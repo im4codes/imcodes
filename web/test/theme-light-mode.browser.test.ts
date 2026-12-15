@@ -279,31 +279,31 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                     <span class="tab-top-left-badges"><span
                       class="tab-server-badge"
                       data-server-color-slot="cobalt"
-                      style="--agg-server-rgb: 100, 158, 226; --agg-server-badge-fg: #b6d4f8; --agg-server-active-fg: #e2effd;"
+                      style="--agg-server-rgb: 48, 138, 250; --agg-server-badge-fg: #f0f7ff; --agg-server-active-fg: #ffffff;"
                     >srv-a</span></span>
                     <span class="tab-agg-main"><span class="tab-label-text">Worker A</span></span>
                   </button></div>
                   <div class="tab-wrap"><button id="agg-tab-active" class="tab active">
                     <span class="tab-top-left-badges"><span
                       class="tab-server-badge"
-                      data-server-color-slot="sage"
-                      style="--agg-server-rgb: 128, 168, 152; --agg-server-badge-fg: #b2cfc3; --agg-server-active-fg: #dfece6;"
+                      data-server-color-slot="jade"
+                      style="--agg-server-rgb: 42, 184, 122; --agg-server-badge-fg: #effcf5; --agg-server-active-fg: #ffffff;"
                     >srv-b</span></span>
                     <span class="tab-agg-main"><span class="tab-label-text">Worker B</span></span>
                   </button></div>
                   <div class="tab-wrap"><button id="agg-tab-brain-active" class="tab brain active">
                     <span class="tab-top-left-badges"><span
                       class="tab-server-badge"
-                      data-server-color-slot="champagne"
-                      style="--agg-server-rgb: 212, 174, 112; --agg-server-badge-fg: #ebd2a6; --agg-server-active-fg: #f8ecd6;"
+                      data-server-color-slot="amber"
+                      style="--agg-server-rgb: 226, 162, 34; --agg-server-badge-fg: #fff9eb; --agg-server-active-fg: #ffffff;"
                     >srv-c</span></span>
                     <span class="tab-agg-main"><span class="tab-label-text">Brain C</span></span>
                   </button></div>
                   <div class="tab-wrap"><button id="agg-tab-offline" class="tab tab-workspace-offline">
                     <span class="tab-top-left-badges"><span
                       class="tab-server-badge is-offline"
-                      data-server-color-slot="copper"
-                      style="--agg-server-rgb: 204, 134, 106; --agg-server-badge-fg: #e6b9a6; --agg-server-active-fg: #f6e1d7;"
+                      data-server-color-slot="coral"
+                      style="--agg-server-rgb: 236, 104, 58; --agg-server-badge-fg: #fff4ef; --agg-server-active-fg: #ffffff;"
                     >srv-d</span></span>
                     <span class="tab-agg-main"><span class="tab-label-text">Offline D</span></span>
                   </button></div>
@@ -315,7 +315,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                     <span class="tab-top-left-badges"><span
                       class="tab-server-badge"
                       data-server-color-slot="amethyst"
-                      style="--agg-server-rgb: 164, 138, 224; --agg-server-badge-fg: #cec0f4; --agg-server-active-fg: #ebe4fc;"
+                      style="--agg-server-rgb: 160, 96, 246; --agg-server-badge-fg: #f6f2ff; --agg-server-active-fg: #ffffff;"
                     >srv-m</span></span>
                     <span class="tab-agg-main"><span class="tab-label-text">Mobile M</span></span>
                   </button></div>
@@ -574,11 +574,11 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
       });
       expect(lightTabVsBadge.aggInactive).toEqual(lightTabVsBadge.plainInactive);
       expect(lightTabVsBadge.aggActive).toEqual(lightTabVsBadge.plainActive);
-      expect(lightTabVsBadge.badgeInactive.borderTopColor).toContain('100, 158, 226');
-      expect(lightTabVsBadge.badgeActive.borderTopColor).toContain('128, 168, 152');
-      expect(lightTabVsBadge.badgeBrainActive.borderTopColor).toContain('212, 174, 112');
-      expect(lightTabVsBadge.badgeOffline.borderTopColor).toContain('204, 134, 106');
-      expect(lightTabVsBadge.badgeMobileActive.borderTopColor).toContain('164, 138, 224');
+      expect(lightTabVsBadge.badgeInactive.borderTopColor).toContain('48, 138, 250');
+      expect(lightTabVsBadge.badgeActive.borderTopColor).toContain('42, 184, 122');
+      expect(lightTabVsBadge.badgeBrainActive.borderTopColor).toContain('226, 162, 34');
+      expect(lightTabVsBadge.badgeOffline.borderTopColor).toContain('236, 104, 58');
+      expect(lightTabVsBadge.badgeMobileActive.borderTopColor).toContain('160, 96, 246');
 
       for (const sel of darkPreservedSelectors) {
         const entry = lightReport[sel];
@@ -626,9 +626,9 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
       expect(darkTabVsBadge.aggInactiveBg).toBe(darkTabVsBadge.plainInactiveBg);
       expect(darkTabVsBadge.aggActiveBorder).toBe(darkTabVsBadge.plainActiveBorder);
       expect(darkTabVsBadge.aggActiveColor).toBe(darkTabVsBadge.plainActiveColor);
-      expect(darkReport['#agg-tab-inactive .tab-server-badge'].color).toBe('rgb(182, 212, 248)');
-      expect(darkReport['#agg-tab-active .tab-server-badge'].color).toBe('rgb(223, 236, 230)');
-      expect(darkReport['#agg-tab-brain-active .tab-server-badge'].color).toBe('rgb(248, 236, 214)');
+      expect(darkReport['#agg-tab-inactive .tab-server-badge'].color).toBe('rgb(240, 247, 255)');
+      expect(darkReport['#agg-tab-active .tab-server-badge'].color).toBe('rgb(255, 255, 255)');
+      expect(darkReport['#agg-tab-brain-active .tab-server-badge'].color).toBe('rgb(255, 255, 255)');
 
       // Confirm dark-mode inline banner text colors stay exact
       expect(darkReport['#launch-sdk-rec [role="note"] strong'].color).toBe('rgb(134, 239, 172)');
