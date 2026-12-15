@@ -41,6 +41,7 @@ import {
   validateRemoteDesktopDaemonCommand,
   validateRemoteDesktopDaemonMessage,
   validateRemoteDesktopDataMessage,
+  validateRemoteDesktopIceServersUpdate,
   validateRemoteDesktopServerMessage,
 } from '../../shared/remote-desktop.js';
 import { WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN } from '../../shared/remote-desktop-qualification.js';
@@ -1210,6 +1211,64 @@ describe('remote desktop production contract', () => {
         preset: REMOTE_DESKTOP_QUALITY_PRESET.P1080_30, encoderClass: REMOTE_DESKTOP_ENCODER_CLASS.SOFTWARE,
         width: 1, height: 1, fps: 1, bitrateBps: 1, droppedFrames: 0, rttMs: 0,
       }).ok).toBe(false);
+    });
+  });
+
+  describe('remote_desktop.ice_servers_update live authority update contract', () => {
+    const validUpdate = {
+      type: REMOTE_DESKTOP_MSG.ICE_SERVERS_UPDATE,
+      requestId,
+      sessionId,
+      capability,
+      iceServers: [
+        'stun:stun.example.test:3478',
+        { urls: ['turn:turn.example.test:3478?transport=udp'], username: 'u', credential: 'p' },
+      ],
+      restartIce: true,
+      relayBitrateCapBps: 2_000_000,
+      expiresAt: 100_000,
+      serverTime: 95_000,
+    };
+
+    it('accepts valid server-to-browser ICE_SERVERS_UPDATE with exact required and optional keys', () => {
+      const minimal = {
+        type: REMOTE_DESKTOP_MSG.ICE_SERVERS_UPDATE,
+        requestId,
+        sessionId,
+        capability,
+        iceServers: ['stun:stun.example.test:3478'],
+      };
+      expect(validateRemoteDesktopIceServersUpdate(minimal)).toEqual({ ok: true, value: minimal });
+      expect(validateRemoteDesktopServerMessage(validUpdate)).toEqual({ ok: true, value: validUpdate });
+    });
+
+    it('rejects extra keys, missing fields, bad iceServers/restartIce/cap, oversized lists, and daemon direction', () => {
+      const tooManyIce = Array.from(
+        { length: REMOTE_DESKTOP_LIMITS.ICE_SERVER_ENTRIES + 1 },
+        (_, i) => `stun:stun${i}.example.test:3478`,
+      );
+      for (const bad of [
+        { ...validUpdate, extraField: true },
+        { ...validUpdate, requestId: undefined },
+        { ...validUpdate, iceServers: 'stun:stun.example.test:3478' },
+        { ...validUpdate, iceServers: [{ urls: ['http://not-ice.example.test'] }] },
+        { ...validUpdate, iceServers: tooManyIce },
+        { ...validUpdate, restartIce: 'yes' },
+        { ...validUpdate, relayBitrateCapBps: 0 },
+        { ...validUpdate, relayBitrateCapBps: 12.5 },
+        { ...validUpdate, expiresAt: -1 },
+        { ...validUpdate, serverTime: 1.5 },
+      ]) {
+        expect(validateRemoteDesktopIceServersUpdate(bad)).toEqual({
+          ok: false,
+          error: REMOTE_DESKTOP_ERROR.INVALID_REQUEST,
+        });
+      }
+      // Server -> browser only; daemons must never accept ICE_SERVERS_UPDATE as a daemon command.
+      expect(validateRemoteDesktopDaemonCommand(validUpdate)).toEqual({
+        ok: false,
+        error: REMOTE_DESKTOP_ERROR.INVALID_REQUEST,
+      });
     });
   });
 });

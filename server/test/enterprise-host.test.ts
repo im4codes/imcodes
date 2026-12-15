@@ -27,9 +27,11 @@ import {
   isEnterpriseDrainRequested,
   loadEnterpriseServerPlugin,
   markEnterpriseDrainRequested,
+  notifyEnterpriseIceRelayEvent,
   readAppliedEeMigrationState,
   readMaxAppliedEeMigration,
   resetEnterpriseDrainForTests,
+  resolveEnterpriseIceServerAuthority,
   withEnterpriseGuardedTransaction,
 } from '../src/enterprise-host.js';
 import { MIGRATIONS_TRY_XACT_SHARED_LOCK_SQL } from '../src/db/migrate.js';
@@ -519,9 +521,79 @@ describe('enterprise migration helpers & host loader', () => {
       'mapPgUniqueConstraintError',
       'nextSessionValidAfter',
       'publishAccountRevocationTx',
+      'updateActiveRemoteDesktopIceServers',
     ] as const;
     for (const key of expectedFunctions) {
       expect(typeof deps[key]).toBe('function');
     }
+  });
+
+  it('forwards resolveEnterpriseIceServerAuthority and notifyEnterpriseIceRelayEvent safely and catches hook errors', async () => {
+    const db = {} as Database;
+    expect(await resolveEnterpriseIceServerAuthority(db, {
+      purpose: 'remote_desktop',
+      userId: 'u-1',
+    })).toBeNull();
+    await expect(notifyEnterpriseIceRelayEvent(db, {
+      type: 'route_connected',
+      purpose: 'remote_desktop',
+      userId: 'u-1',
+      serverId: 'srv-1',
+      sessionId: 'sess-1',
+      pathKind: 'relay',
+    })).resolves.toBeUndefined();
+
+    const events: unknown[] = [];
+    const plugin: EnterpriseServerPlugin = {
+      name: 'ice-events-ee',
+      schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 0 },
+      registerRoutes() {},
+      async resolveIceServerAuthority(passedDb, ctx) {
+        if (!passedDb) return null;
+        return {
+          iceServers: [`stun:${ctx.purpose}.example.test:3478`],
+          credentialExpiresAt: 123_456,
+        };
+      },
+      async onIceRelayEvent(passedDb, event) {
+        events.push({ passedDb, event });
+        throw new Error('non-fatal telemetry failure');
+      },
+    };
+    __setLoadedEnterpriseServerPluginForTests(plugin);
+
+    expect(await resolveEnterpriseIceServerAuthority(null, {
+      purpose: 'remote_desktop',
+      userId: 'u-1',
+    })).toBeNull();
+    expect(await resolveEnterpriseIceServerAuthority(db, {
+      purpose: 'direct_file',
+      userId: 'u-1',
+      leaseId: 'lease-1',
+    })).toEqual({
+      iceServers: ['stun:direct_file.example.test:3478'],
+      credentialExpiresAt: 123_456,
+    });
+
+    await expect(notifyEnterpriseIceRelayEvent(db, {
+      type: 'route_released',
+      purpose: 'remote_desktop',
+      userId: 'u-1',
+      serverId: 'srv-1',
+      sessionId: 'sess-1',
+      reason: 'closed',
+    })).resolves.toBeUndefined();
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      passedDb: db,
+      event: {
+        type: 'route_released',
+        purpose: 'remote_desktop',
+        userId: 'u-1',
+        serverId: 'srv-1',
+        sessionId: 'sess-1',
+        reason: 'closed',
+      },
+    });
   });
 });

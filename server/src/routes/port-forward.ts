@@ -40,7 +40,7 @@ import {
   TURN_AUTHORITY_INVALIDATED_REASON,
 } from '../../../shared/shared-machine-authority.js';
 import { isUserStatusActive } from '../../../shared/user-status.js';
-import { createTurnIceServerAuthority } from '../ws/turn-credentials.js';
+import { resolveTurnIceServerAuthority } from '../ws/turn-credentials.js';
 import { defaultPortForwardRouter, type PortForwardRouter } from '../ws/port-forward-router.js';
 
 interface ServerRow {
@@ -304,7 +304,16 @@ export function createPortForwardRoutes(
   router: PortForwardRouter = defaultPortForwardRouter,
 ) {
   router.configure({
-    getIceServers: (userId) => createTurnIceServerAuthority(userId).iceServers,
+    getIceServers: async (userId, context) => {
+      const authority = await resolveTurnIceServerAuthority((context?.db as Database | undefined) ?? null, {
+        purpose: 'port_forward',
+        userId,
+        serverId: context?.listenServerId,
+        leaseId: context?.tunnelId,
+        routeMode: context?.transportPref,
+      });
+      return authority.iceServers;
+    },
   });
 
   const routes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
@@ -488,6 +497,7 @@ export function createPortForwardRoutes(
       ttlSeconds: req.ttlSeconds,
       transport: req.transport,
       ...(req.label ? { label: req.label } : {}),
+      db: c.env.DB,
     });
 
     if (!result.ok) {

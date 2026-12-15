@@ -224,7 +224,8 @@ import type {
   RemoteDesktopGuestOutboxExecutionTarget,
   RemoteDesktopPreservedRouteRef,
 } from '../services/remote-desktop-guest-outbox-worker.js';
-import { createTurnIceServerAuthority } from './turn-credentials.js';
+import { resolveTurnIceServerAuthority, type TurnIceServerAuthority } from './turn-credentials.js';
+import { notifyEnterpriseIceRelayEvent } from '../enterprise-host.js';
 import {
   DIRECT_FILE_TRANSFER_REQUIRED_CAPABILITIES,
   isDirectConnectivityRuntimeStatus,
@@ -4116,7 +4117,12 @@ export class WsBridge {
     )),
     daemonGeneration: () => this.daemonGeneration,
     resumeTicketSigningKey: () => this.directFileTransferTicketSigningKey,
-    iceServers: (userId) => createTurnIceServerAuthority(userId),
+    iceServers: (userId, context) => resolveTurnIceServerAuthority(this.db, {
+      purpose: 'direct_file',
+      userId,
+      serverId: context?.serverId ?? this.serverId,
+      ...(context?.leaseId !== undefined ? { leaseId: context.leaseId } : {}),
+    }),
     sendDaemon: (message, generation) => this.trySendDirectFileTransfer(message, generation),
     sendBrowser: (socket, message) => { safeSend(socket, JSON.stringify(message)); },
     authorizeIdentityOperation: (socket, scope, scopeKey, sessionName) => {
@@ -4163,7 +4169,20 @@ export class WsBridge {
       process.env.NODE_ENV,
     ),
     daemonGeneration: () => this.daemonGeneration,
-    iceServers: (userId) => createTurnIceServerAuthority(userId),
+    iceServers: (userId, context) => resolveTurnIceServerAuthority(this.db, {
+      purpose: 'remote_desktop',
+      userId,
+      serverId: context?.serverId ?? this.serverId,
+      ...(context?.sessionId !== undefined ? { sessionId: context.sessionId } : {}),
+      ...(context?.routeMode !== undefined ? { routeMode: context.routeMode } : {}),
+      ...(context?.clientIp !== undefined ? { clientIp: context.clientIp } : {}),
+    }),
+    onIceRelayEvent: (event) => {
+      void notifyEnterpriseIceRelayEvent(this.db, {
+        ...event,
+        purpose: 'remote_desktop',
+      });
+    },
     sendDaemon: (message, generation) => this.trySendRemoteDesktop(message, generation),
     sendBrowser: (socket, message) => { safeSend(socket, JSON.stringify(message)); },
     redeemGuestBootstrap: async ({ proof, routeGeneration, clientIp, now }) => {
@@ -22172,6 +22191,28 @@ export class WsBridge {
     await WsBridge.broadcastSessionIdentityUserPush(userId, (bridge) => {
       bridge.sendToDaemon(serialized);
     });
+  }
+
+  static async updateActiveRemoteDesktopIceServers(params: {
+    serverId?: string;
+    sessionId?: string;
+    userId?: string;
+    authority: TurnIceServerAuthority;
+    restartIce?: boolean;
+  }): Promise<number> {
+    let updated = 0;
+    for (const bridge of WsBridge.instances.values()) {
+      if (params.serverId !== undefined && bridge.serverId !== params.serverId) continue;
+      updated += bridge.remoteDesktopRouter.updateRouteIceServers(
+        {
+          ...(params.sessionId !== undefined ? { sessionId: params.sessionId } : {}),
+          ...(params.userId !== undefined ? { userId: params.userId } : {}),
+        },
+        params.authority,
+        { restartIce: params.restartIce },
+      );
+    }
+    return updated;
   }
 
   /**

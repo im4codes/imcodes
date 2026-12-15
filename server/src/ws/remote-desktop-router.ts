@@ -30,6 +30,7 @@ import {
   REMOTE_DESKTOP_LIMITS,
   REMOTE_DESKTOP_MSG,
   REMOTE_DESKTOP_MODE_REASON,
+  REMOTE_DESKTOP_ROUTE,
   REMOTE_DESKTOP_STATE,
   REMOTE_DESKTOP_TERMINAL_REASON,
   isRemoteDesktopEndOfCandidates,
@@ -89,6 +90,24 @@ type AccessResolver = (
   now: number,
 ) => Promise<ControlledMachineAccessRow | null>;
 
+export interface RemoteDesktopIceServerRequestContext {
+  userId: string;
+  serverId: string;
+  sessionId?: string;
+  routeMode?: RemoteDesktopAccessMode;
+  clientIp?: string;
+}
+
+export interface RemoteDesktopIceRelayLifecycleEvent {
+  kind: 'route_connected' | 'route_released';
+  userId: string;
+  serverId: string;
+  sessionId: string;
+  pathKind?: 'direct' | 'relay' | 'unknown';
+  routeGeneration?: number;
+  reason?: string;
+}
+
 export interface RemoteDesktopRouterHooks {
   serverId(): string;
   database(): Database | null;
@@ -99,7 +118,11 @@ export interface RemoteDesktopRouterHooks {
   featureEnabled?(): boolean;
   daemonGeneration(): number;
   allocateRouteGeneration?(db: Database): Promise<number>;
-  iceServers(userId: string): TurnIceServerAuthority;
+  iceServers(
+    userId: string,
+    context?: RemoteDesktopIceServerRequestContext,
+  ): Promise<TurnIceServerAuthority> | TurnIceServerAuthority;
+  onIceRelayEvent?(event: RemoteDesktopIceRelayLifecycleEvent): Promise<void> | void;
   sendDaemon(message: Record<string, unknown>, generation: number): boolean;
   sendBrowser(socket: WebSocket, message: Record<string, unknown>): void;
   resolveAccess?: AccessResolver;
@@ -346,6 +369,8 @@ interface RemoteDesktopRoute {
   renewalTimer: ReturnType<typeof setInterval>;
   browserReconnectTimer: ReturnType<typeof setTimeout> | null;
   autoUnlockNotified: boolean;
+  lastReportedConnectedPathKind?: 'direct' | 'relay';
+  releaseEventEmitted: boolean;
 }
 
 interface PendingGuestAdmission {
@@ -356,6 +381,7 @@ interface PendingGuestAdmission {
   stage: 'awaiting_start' | 'authorizing' | 'awaiting_consent';
   expiresAt: number;
   admissionTimer: ReturnType<typeof setTimeout> | null;
+  clientIp?: string;
 }
 
 interface ReattachableRouteEntry {
@@ -608,6 +634,7 @@ export class RemoteDesktopRouter {
       stage: 'awaiting_start',
       expiresAt: now + admissionTtlMs,
       admissionTimer: null,
+      clientIp,
     };
     pending.admissionTimer = setTimeout(() => {
       this.expirePendingGuest(socket, pending);
@@ -872,18 +899,31 @@ export class RemoteDesktopRouter {
       };
       if (connectionReady) {
         clearTimeout(route.negotiationTimer);
+        const pathKind: 'direct' | 'relay' =
+          route.state === REMOTE_DESKTOP_STATE.RELAYED || parsed.value.route === REMOTE_DESKTOP_ROUTE.RELAY
+            ? 'relay'
+            : 'direct';
         if (previousState !== route.state) {
           this.audit(REMOTE_DESKTOP_AUDIT_EVENT.CONNECTED, route, {
             relayed: route.state === REMOTE_DESKTOP_STATE.RELAYED,
-            route: parsed.value.route ?? (
-              route.state === REMOTE_DESKTOP_STATE.RELAYED ? 'relay' : 'direct'
-            ),
+            route: parsed.value.route ?? pathKind,
             browserIceCandidates: route.browserIceCandidates,
             daemonIceCandidates: route.daemonIceCandidates,
             peerConnected: true,
             dataChannelsReady: true,
             mediaStarted: true,
             firstFramePresented: true,
+          });
+        }
+        if (route.lastReportedConnectedPathKind !== pathKind) {
+          route.lastReportedConnectedPathKind = pathKind;
+          this.emitIceRelayEvent({
+            kind: 'route_connected',
+            userId: route.userId ?? route.actor.auditId,
+            serverId: this.hooks.serverId(),
+            sessionId: route.sessionId,
+            pathKind,
+            routeGeneration: route.registryIdentity.routeGeneration,
           });
         }
       }
@@ -909,7 +949,7 @@ export class RemoteDesktopRouter {
         route,
         { reason: parsed.value.reason },
       );
-      this.deleteRoute(route);
+      this.deleteRoute(route, false, parsed.value.reason);
     }
     return true;
   }
@@ -988,7 +1028,7 @@ export class RemoteDesktopRouter {
       const key = `${route.sessionId}#${route.registryIdentity.routeGeneration}`;
       if (route.registryIdentity.hostId !== hostId || !keys.has(key)) continue;
       this.sendError(route.socket, route.requestId, REMOTE_DESKTOP_ERROR.CAPABILITY_UNAVAILABLE, true);
-      this.deleteRoute(route);
+      this.deleteRoute(route, false, 'cancelled');
       deletedRoute = true;
       cancelled++;
     }
@@ -1116,7 +1156,13 @@ export class RemoteDesktopRouter {
         // database replacement.  A send failure can then close the exact new
         // rows rather than leaking an unreferenced shielding incarnation.
         for (const route of routes) {
-          const iceAuthority = this.hooks.iceServers(route.userId ?? route.actor.auditId);
+          const iceAuthority = await this.resolveIceServers(route.userId ?? route.actor.auditId, {
+            sessionId: route.sessionId,
+            routeMode: route.mode,
+          });
+          if (this.routesBySession.get(route.sessionId) !== route || route.daemonGeneration !== daemonGeneration) {
+            throw new Error('route_replacement_stale');
+          }
           const capability = this.routeCapability(route);
           const authority = {
             requestId: route.requestId,
@@ -1167,6 +1213,10 @@ export class RemoteDesktopRouter {
         if (!acknowledged) throw new Error('replacement_shield_ack_timeout');
 
         for (const route of routes) {
+          const replacementIce = await this.resolveIceServers(route.userId ?? route.actor.auditId, {
+            sessionId: route.sessionId,
+            routeMode: route.mode,
+          });
           if (this.routesBySession.get(route.sessionId) !== route
             || route.expiresAt <= this.now()
             || route.leaseExpiresAt <= this.now()) {
@@ -1174,7 +1224,6 @@ export class RemoteDesktopRouter {
           }
           route.daemonSuspended = false;
           const capability = this.routeCapability(route);
-          const replacementIce = this.hooks.iceServers(route.userId ?? route.actor.auditId);
           this.hooks.sendBrowser(route.socket, {
             type: REMOTE_DESKTOP_MSG.AUTHORIZED,
             serverTime: this.now(),
@@ -1241,9 +1290,22 @@ export class RemoteDesktopRouter {
 
     let iceAuthority: TurnIceServerAuthority;
     try {
-      iceAuthority = this.hooks.iceServers(route.userId ?? route.actor.auditId);
+      iceAuthority = await this.resolveIceServers(route.userId ?? route.actor.auditId, {
+        sessionId: route.sessionId,
+        routeMode: route.mode,
+      });
     } catch {
       this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INTERNAL_ERROR, true);
+      return false;
+    }
+    if (this.routesBySession.get(route.sessionId) !== route
+      || route.expiresAt <= this.now()
+      || route.leaseExpiresAt <= this.now()
+      || route.daemonSuspended
+      || route.daemonGeneration !== this.hooks.daemonGeneration()
+      || !this.hooks.daemonAvailable()
+      || !this.hooks.daemonSupportsRemoteDesktop()
+      || (typeof socket.readyState === 'number' && socket.readyState !== 1)) {
       return false;
     }
 
@@ -1587,7 +1649,7 @@ export class RemoteDesktopRouter {
           browserDisconnected: true,
           reconnectGraceExpired: true,
         });
-        this.deleteRoute(route, awaitTerminal);
+        this.deleteRoute(route, awaitTerminal, 'reconnect_grace_expired');
       }
     }, REMOTE_DESKTOP_LIMITS.SIGNALING_RECONNECT_GRACE_MS);
   }
@@ -1689,6 +1751,60 @@ export class RemoteDesktopRouter {
     if (!route || route.userId !== userId) return false;
     this.failRoute(route, REMOTE_DESKTOP_TERMINAL_REASON.STOPPED_BY_CONTROLLER, true);
     return true;
+  }
+
+  /**
+   * Push refreshed ICE server configuration (and optional ICE restart signal) to
+   * matching active browser sessions without touching daemon-side commands.
+   */
+  updateRouteIceServers(
+    selector: { sessionId?: string; userId?: string },
+    authority: TurnIceServerAuthority,
+    opts: { restartIce?: boolean } = {},
+  ): number {
+    const now = this.now();
+    let updated = 0;
+    for (const route of [...this.routesBySession.values()]) {
+      if (selector.sessionId !== undefined && route.sessionId !== selector.sessionId) continue;
+      const routeUserId = route.userId ?? route.actor.auditId;
+      if (selector.userId !== undefined && routeUserId !== selector.userId) continue;
+      if (authority.credentialExpiresAt !== undefined) {
+        const hardIceExpiry = authority.credentialExpiresAt - TURN_SERVICE_DEFAULTS.CREDENTIAL_EXPIRY_SAFETY_MS;
+        if (hardIceExpiry <= now) {
+          this.failRoute(route, REMOTE_DESKTOP_TERMINAL_REASON.AUTHORITY_EXPIRED, true);
+          continue;
+        }
+        if (hardIceExpiry < route.expiresAt) {
+          route.expiresAt = hardIceExpiry;
+          clearTimeout(route.absoluteTimer);
+          route.absoluteTimer = this.timer(() => {
+            if (this.routesBySession.get(route.sessionId) === route) {
+              this.failRoute(route, REMOTE_DESKTOP_TERMINAL_REASON.AUTHORITY_EXPIRED, true);
+            }
+          }, Math.max(0, route.expiresAt - this.now()));
+          const nextLease = Math.min(route.leaseExpiresAt, route.expiresAt);
+          if (nextLease < route.leaseExpiresAt) {
+            route.leaseExpiresAt = nextLease;
+            clearTimeout(route.leaseTimer);
+            route.leaseTimer = this.scheduleLeaseExpiry(route);
+          }
+        }
+      }
+      if (route.browserDetached) continue;
+      this.hooks.sendBrowser(route.socket, {
+        type: REMOTE_DESKTOP_MSG.ICE_SERVERS_UPDATE,
+        requestId: route.requestId,
+        sessionId: route.sessionId,
+        capability: this.routeCapability(route),
+        iceServers: authority.iceServers,
+        ...(opts.restartIce !== undefined ? { restartIce: opts.restartIce } : {}),
+        ...this.relayCapForBrowser(authority),
+        ...(authority.credentialExpiresAt !== undefined ? { expiresAt: route.expiresAt } : {}),
+        serverTime: now,
+      });
+      updated++;
+    }
+    return updated;
   }
 
   /**
@@ -1957,11 +2073,28 @@ export class RemoteDesktopRouter {
           this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.SESSION_LIMIT, true);
           return;
         }
+        const attemptSessionId = mintOpaque();
+        const attemptAccessCeiling = this.accessModeCeiling(snapshot.access!);
+        const attemptRouteMode = attemptAccessCeiling === REMOTE_DESKTOP_ACCESS_MODE.VIEW
+          ? REMOTE_DESKTOP_ACCESS_MODE.VIEW
+          : this.admittedMode();
         let iceAuthority: TurnIceServerAuthority;
         try {
-          iceAuthority = this.hooks.iceServers(userId);
+          iceAuthority = await this.resolveIceServers(userId, {
+            sessionId: attemptSessionId,
+            routeMode: attemptRouteMode,
+          });
         } catch {
           this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.INTERNAL_ERROR, true);
+          return;
+        }
+        if (snapshot.epoch !== this.authorizationEpoch) {
+          continue;
+        }
+        if (generation !== this.hooks.daemonGeneration()
+          || !this.hooks.daemonAvailable()
+          || !this.hooks.daemonSupportsRemoteDesktop()) {
+          this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.DAEMON_OFFLINE, true);
           return;
         }
         const hardIceExpiry = iceAuthority.credentialExpiresAt === undefined
@@ -2003,7 +2136,6 @@ export class RemoteDesktopRouter {
           this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.ACCESS_DENIED, false);
           return;
         }
-        const attemptSessionId = mintOpaque();
         const attemptCapability = this.deriveCapability(start.requestId, attemptSessionId);
         let registryIdentity: RemoteDesktopRouteRegistryIdentity;
         try {
@@ -2190,11 +2322,24 @@ export class RemoteDesktopRouter {
       return;
     }
 
+    const sessionId = mintOpaque();
+    const fallbackRouteMode = this.accessModeCeiling(access!) === REMOTE_DESKTOP_ACCESS_MODE.VIEW
+      ? REMOTE_DESKTOP_ACCESS_MODE.VIEW
+      : this.admittedMode();
     let iceAuthority: TurnIceServerAuthority;
     try {
-      iceAuthority = this.hooks.iceServers(userId);
+      iceAuthority = await this.resolveIceServers(userId, {
+        sessionId,
+        routeMode: fallbackRouteMode,
+      });
     } catch {
       this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.INTERNAL_ERROR, true);
+      return;
+    }
+    if (generation !== this.hooks.daemonGeneration()
+      || !this.hooks.daemonAvailable()
+      || !this.hooks.daemonSupportsRemoteDesktop()) {
+      this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.DAEMON_OFFLINE, true);
       return;
     }
     const hardIceExpiry = iceAuthority.credentialExpiresAt === undefined
@@ -2209,7 +2354,6 @@ export class RemoteDesktopRouter {
       return;
     }
 
-    const sessionId = mintOpaque();
     const capability = this.deriveCapability(start.requestId, sessionId);
     const leaseExpiresAt = Math.min(
       authorizedAt + REMOTE_DESKTOP_LIMITS.LEASE_DURATION_MS,
@@ -2266,7 +2410,7 @@ export class RemoteDesktopRouter {
         now: this.now(),
       });
     } catch {
-      this.deleteRoute(route);
+      this.deleteRoute(route, false, 'activation_failed');
       this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.CAPABILITY_UNAVAILABLE, true);
       return;
     }
@@ -2434,10 +2578,24 @@ export class RemoteDesktopRouter {
       pending.admissionTimer.unref?.();
     }
 
+    const initialMode = pending.actor.modeCeiling === REMOTE_DESKTOP_ACCESS_MODE.VIEW
+      ? REMOTE_DESKTOP_ACCESS_MODE.VIEW
+      : this.admittedMode();
     let iceAuthority: TurnIceServerAuthority;
     try {
-      iceAuthority = this.hooks.iceServers(pending.actor.auditId);
+      iceAuthority = await this.resolveIceServers(pending.actor.auditId, {
+        sessionId: pending.sessionId,
+        routeMode: initialMode,
+        ...(pending.clientIp ? { clientIp: pending.clientIp } : {}),
+      });
     } catch {
+      this.rejectPendingGuest(socket, pending, start.requestId);
+      return;
+    }
+    if (this.pendingGuestBySocket.get(socket) !== pending
+      || generation !== this.hooks.daemonGeneration()
+      || !this.hooks.daemonAvailable()
+      || !this.hooks.daemonSupportsRemoteDesktop()) {
       this.rejectPendingGuest(socket, pending, start.requestId);
       return;
     }
@@ -2452,9 +2610,6 @@ export class RemoteDesktopRouter {
       return;
     }
     const capability = this.deriveCapability(start.requestId, pending.sessionId);
-    const initialMode = pending.actor.modeCeiling === REMOTE_DESKTOP_ACCESS_MODE.VIEW
-      ? REMOTE_DESKTOP_ACCESS_MODE.VIEW
-      : this.admittedMode();
     const route = this.createRoute({
       requestId: start.requestId,
       sessionId: pending.sessionId,
@@ -2487,7 +2642,7 @@ export class RemoteDesktopRouter {
         now: this.now(),
       });
     } catch {
-      this.deleteRoute(route);
+      this.deleteRoute(route, false, 'activation_failed');
       this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.CAPABILITY_UNAVAILABLE, true);
       return;
     }
@@ -2663,7 +2818,7 @@ export class RemoteDesktopRouter {
           ? { aggregateBytesReceived: message.aggregateBytesReceived }
           : {}),
       });
-      this.deleteRoute(route, awaitTerminal);
+      this.deleteRoute(route, awaitTerminal, message.type === REMOTE_DESKTOP_MSG.STOP ? message.stopOrigin : 'cancelled');
       return;
     }
     if (message.type === REMOTE_DESKTOP_MSG.MODE_SET) {
@@ -2805,6 +2960,7 @@ export class RemoteDesktopRouter {
       registryCloseStarted: false,
       browserReconnectTimer: null,
       autoUnlockNotified: false,
+      releaseEventEmitted: false,
     });
     route.negotiationTimer = peerConnected
       ? this.timer(() => {}, 0)
@@ -3152,7 +3308,7 @@ export class RemoteDesktopRouter {
         daemonIceCandidates: route.daemonIceCandidates,
       },
     );
-    this.deleteRoute(route, awaitTerminal);
+    this.deleteRoute(route, awaitTerminal, reason);
   }
 
   private countActiveRoutes(socket: WebSocket, userId: string): {
@@ -3190,7 +3346,7 @@ export class RemoteDesktopRouter {
       const awaitTerminal = this.shouldAwaitDaemonTerminalForRoute(stale, true);
       this.stopDaemon(stale);
       closePromises.push(this.closeRegisteredRoute(stale));
-      this.deleteRoute(stale, awaitTerminal);
+      this.deleteRoute(stale, awaitTerminal, 'evicted_for_new_start');
       this.audit(REMOTE_DESKTOP_AUDIT_EVENT.STOPPED, stale, {
         browserDisconnected: true,
         evictedForNewStart: true,
@@ -3201,8 +3357,19 @@ export class RemoteDesktopRouter {
     }
   }
 
-  private deleteRoute(route: RemoteDesktopRoute, awaitDaemonTerminal = false): void {
+  private deleteRoute(route: RemoteDesktopRoute, awaitDaemonTerminal = false, reason?: string): void {
     const wasActive = this.hasActiveSessions();
+    if (!route.releaseEventEmitted) {
+      route.releaseEventEmitted = true;
+      this.emitIceRelayEvent({
+        kind: 'route_released',
+        userId: route.userId ?? route.actor.auditId,
+        serverId: this.hooks.serverId(),
+        sessionId: route.sessionId,
+        routeGeneration: route.registryIdentity.routeGeneration,
+        ...(reason ? { reason } : {}),
+      });
+    }
     if (awaitDaemonTerminal) {
       const now = this.now();
       const ttlMs = Math.min(route.expiresAt, route.leaseExpiresAt) - now;
@@ -3390,6 +3557,28 @@ export class RemoteDesktopRouter {
     this.auditWindowCount++;
     return this.auditWindowCount
       <= REMOTE_DESKTOP_LIMITS.MAX_AUDITS_PER_MACHINE_PER_MINUTE;
+  }
+
+  private async resolveIceServers(
+    userId: string,
+    context?: Omit<RemoteDesktopIceServerRequestContext, 'userId' | 'serverId'>,
+  ): Promise<TurnIceServerAuthority> {
+    return await this.hooks.iceServers(userId, {
+      userId,
+      serverId: this.hooks.serverId(),
+      ...context,
+    });
+  }
+
+  private emitIceRelayEvent(event: RemoteDesktopIceRelayLifecycleEvent): void {
+    try {
+      const pending = this.hooks.onIceRelayEvent?.(event);
+      if (pending && typeof (pending as Promise<void>).catch === 'function') {
+        void (pending as Promise<void>).catch(() => {});
+      }
+    } catch {
+      // Telemetry is best-effort and must never break route lifecycle handling.
+    }
   }
 
   private now(): number {

@@ -1929,6 +1929,44 @@ export class RemoteDesktopClient {
       return;
     }
     if (!this.matchesAuthority(message)) return;
+    if (message.type === REMOTE_DESKTOP_MSG.ICE_SERVERS_UPDATE) {
+      if (this.authorized) {
+        this.authorized = {
+          ...this.authorized,
+          iceServers: message.iceServers,
+          ...(message.expiresAt !== undefined ? { expiresAt: message.expiresAt } : {}),
+          ...(message.relayBitrateCapBps !== undefined ? { relayBitrateCapBps: message.relayBitrateCapBps } : {}),
+        };
+      }
+      if (message.expiresAt !== undefined) {
+        const nextExpiresAt = this.serverDeadlineToLocal(message.expiresAt, message.serverTime);
+        if (nextExpiresAt < this.expiresAt) {
+          this.expiresAt = nextExpiresAt;
+        }
+      }
+      if (message.relayBitrateCapBps !== undefined) {
+        this.publish({ relayBitrateCapBps: message.relayBitrateCapBps });
+      }
+      const peer = this.peer;
+      if (!peer) return;
+      const peerState = peer.connectionState;
+      try {
+        peer.setConfiguration({ iceServers: toWebRtcIceServers(message.iceServers) });
+      } catch {
+        if (message.restartIce || this.pendingIceRestart || peerState === 'disconnected' || peerState === 'failed') {
+          this.fail(REMOTE_DESKTOP_TERMINAL_REASON.PEER_FAILED);
+          return;
+        }
+      }
+      if (message.restartIce) {
+        if (this.iceRestartInFlight) {
+          this.pendingIceRestart = true;
+        } else {
+          await this.restartIce(peer);
+        }
+      }
+      return;
+    }
     if (message.type === REMOTE_DESKTOP_MSG.RENEGOTIATE) {
       await this.renegotiate();
       return;

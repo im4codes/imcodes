@@ -154,6 +154,7 @@ class FakePeer extends EventTarget {
   stats: Array<Record<string, unknown>> = [];
   offerOptions: Array<RTCOfferOptions | undefined> = [];
   configuration: RTCConfiguration = {};
+  configurationUpdates: RTCConfiguration[] = [];
 
   lastTransceiverReceiver: { jitterBufferTarget?: number; playoutDelayHint?: number } = {};
   transceiverReceiversByKind: Record<string, { jitterBufferTarget?: number; playoutDelayHint?: number }> = {};
@@ -200,7 +201,10 @@ class FakePeer extends EventTarget {
     } as unknown as RTCStatsReport;
   }
   getConfiguration(): RTCConfiguration { return this.configuration; }
-  setConfiguration(configuration: RTCConfiguration): void { this.configuration = configuration; }
+  setConfiguration(configuration: RTCConfiguration): void {
+    this.configuration = configuration;
+    this.configurationUpdates.push(configuration);
+  }
   connect(): void {
     this.connectionState = 'connected';
     this.dispatchEvent(new Event('connectionstatechange'));
@@ -5721,6 +5725,131 @@ describe('remote desktop transport traffic', () => {
       expect(client.noteFirstFramePresented(1920, 1080, 1)).toBe(false);
     } finally {
       clearRemoteDesktopBrowserDiagnostics('first-frame-mac');
+    }
+  });
+
+  it('handles ICE_SERVERS_UPDATE by calling peer.setConfiguration, tightening expiry, updating cap, and triggering restartIce only when requested', async () => {
+    clearRemoteDesktopBrowserDiagnostics('ice-update-mac');
+    let now = 20_000;
+    let socket!: FakeSocket;
+    let peer!: FakePeer;
+    let lastSnapshot: ReturnType<RemoteDesktopClient['current']> | null = null;
+
+    const client = new RemoteDesktopClient('ice-update-mac', {
+      onSnapshot: (snap) => { lastSnapshot = snap; },
+    }, {
+      now: () => now,
+      fetchTicket: async () => 'ticket-ice-update',
+      createSocket: () => {
+        socket = new FakeSocket();
+        queueMicrotask(() => socket.open());
+        return socket as unknown as WebSocket;
+      },
+      createPeer: () => {
+        peer = new FakePeer();
+        return peer as unknown as RTCPeerConnection;
+      },
+    });
+
+    try {
+      await client.start();
+      const startMsg = JSON.parse(socket.sent[0]!) as { requestId: string };
+      const auth = {
+        requestId: startMsg.requestId,
+        sessionId: 'session_ice_upd_0001',
+        capability: 'g'.repeat(43),
+      };
+      socket.receive({
+        type: REMOTE_DESKTOP_MSG.AUTHORIZED,
+        ...auth,
+        expiresAt: 120_000,
+        leaseExpiresAt: 60_000,
+        daemonGeneration: 1,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 1,
+        iceServers: ['stun:stun.example.test:3478'],
+        serverTime: now,
+      });
+      await vi.waitFor(() => expect(peer).toBeDefined());
+      await vi.waitFor(() => expect(socket.sent.map((raw) => JSON.parse(raw).type)).toContain(REMOTE_DESKTOP_MSG.OFFER));
+      socket.receive({ type: REMOTE_DESKTOP_MSG.ANSWER, ...auth, sdp: 'v=0\r\n' });
+      await vi.waitFor(() => expect(peer.remoteDescription?.sdp).toBe('v=0\r\n'));
+      peer.connect();
+      const offersBeforeUpdate = peer.offerOptions.length;
+
+      // Mismatched capability or sessionId must be ignored.
+      socket.receive({
+        type: REMOTE_DESKTOP_MSG.ICE_SERVERS_UPDATE,
+        requestId: auth.requestId,
+        sessionId: auth.sessionId,
+        capability: 'x'.repeat(43),
+        iceServers: ['stun:ignored.example.test:3478'],
+        restartIce: true,
+      });
+      expect(peer.configurationUpdates).toHaveLength(0);
+      expect(peer.offerOptions).toHaveLength(offersBeforeUpdate);
+
+      // Update without restartIce: updates peer configuration and bitrate cap without restarting ICE.
+      socket.receive({
+        type: REMOTE_DESKTOP_MSG.ICE_SERVERS_UPDATE,
+        requestId: auth.requestId,
+        sessionId: auth.sessionId,
+        capability: auth.capability,
+        iceServers: [
+          'stun:stun.example.test:3478',
+          { urls: ['turn:new-relay.example.test:3478?transport=udp'], username: 'u1', credential: 'p1' },
+        ],
+        restartIce: false,
+        relayBitrateCapBps: 2_500_000,
+        expiresAt: 90_000,
+        serverTime: now,
+      });
+      expect(peer.configurationUpdates).toHaveLength(1);
+      expect(peer.configurationUpdates[0]).toEqual({
+        iceServers: [
+          { urls: 'stun:stun.example.test:3478' },
+          { urls: ['turn:new-relay.example.test:3478?transport=udp'], username: 'u1', credential: 'p1' },
+        ],
+      });
+      expect(peer.offerOptions).toHaveLength(offersBeforeUpdate);
+      expect(lastSnapshot?.relayBitrateCapBps).toBe(2_500_000);
+
+      // Update with restartIce: true calls createOffer({ iceRestart: true }) and publishes reconnecting state cleanly.
+      socket.receive({
+        type: REMOTE_DESKTOP_MSG.ICE_SERVERS_UPDATE,
+        requestId: auth.requestId,
+        sessionId: auth.sessionId,
+        capability: auth.capability,
+        iceServers: [
+          { urls: ['turn:restarted.example.test:3478?transport=tcp'], username: 'u2', credential: 'p2' },
+        ],
+        restartIce: true,
+        expiresAt: 150_000, // Never expands past tightened 90_000
+        serverTime: now,
+      });
+      expect(peer.configurationUpdates).toHaveLength(2);
+      await vi.waitFor(() => expect(peer.offerOptions).toHaveLength(offersBeforeUpdate + 1));
+      expect(peer.offerOptions.at(-1)).toEqual({ iceRestart: true });
+      expect(lastSnapshot?.reconnectCount).toBe(1);
+
+      // If setConfiguration throws while restartIce is requested, client transitions cleanly to failed error state.
+      peer.setConfiguration = () => {
+        throw new DOMException('cannot apply updated iceServers', 'OperationError');
+      };
+      socket.receive({
+        type: REMOTE_DESKTOP_MSG.ICE_SERVERS_UPDATE,
+        requestId: auth.requestId,
+        sessionId: auth.sessionId,
+        capability: auth.capability,
+        iceServers: ['stun:broken.example.test:3478'],
+        restartIce: true,
+      });
+      expect(lastSnapshot?.state).toBe(REMOTE_DESKTOP_STATE.FAILED);
+      expect(lastSnapshot?.error).toBe(REMOTE_DESKTOP_TERMINAL_REASON.PEER_FAILED);
+
+      client.stop(REMOTE_DESKTOP_STOP_ORIGIN.USER_CLOSE);
+    } finally {
+      clearRemoteDesktopBrowserDiagnostics('ice-update-mac');
     }
   });
 });

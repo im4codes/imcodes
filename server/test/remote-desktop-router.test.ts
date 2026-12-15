@@ -8,6 +8,8 @@ import {
   RemoteDesktopRouter,
   postgresRouteRegistry,
   type RemoteDesktopAutoUnlockEvent,
+  type RemoteDesktopIceRelayLifecycleEvent,
+  type RemoteDesktopIceServerRequestContext,
   type RemoteDesktopRouterHooks,
   type RemoteDesktopRouteRegistry,
   type RemoteDesktopRouteRegistryIdentity,
@@ -3989,5 +3991,270 @@ describe('RemoteDesktopRouter fast admitAccountRoute path', () => {
     } finally {
       await runtime.stop();
     }
+  });
+});
+
+describe('RemoteDesktopRouter async ICE authority, lifecycle events, and live ICE updates', () => {
+  it('resolves async ICE authority before admitAccountRoute, passes route context, and emits lifecycle events without duplicates', async () => {
+    const iceContexts: Array<{ userId: string; context?: RemoteDesktopIceServerRequestContext }> = [];
+    const relayEvents: RemoteDesktopIceRelayLifecycleEvent[] = [];
+    const callOrder: string[] = [];
+    let currentTime = 50_000;
+    const browserA = {} as WebSocket;
+    const browserMessages: Array<Record<string, unknown>> = [];
+    const daemonMessages: Array<Record<string, unknown>> = [];
+
+    const router = new RemoteDesktopRouter({
+      serverId: () => 'controlled-win',
+      database: () => ({}) as Database,
+      daemonAvailable: () => true,
+      daemonSupportsRemoteDesktop: () => true,
+      daemonRemoteDesktopCapabilities: () => [],
+      featureEnabled: () => true,
+      daemonGeneration: () => 7,
+      allocateRouteGeneration: async () => 7,
+      now: () => currentTime,
+      iceServers: async (userId, context) => {
+        callOrder.push('iceServers');
+        iceContexts.push({ userId, context });
+        return {
+          iceServers: [
+            'stun:stun.example.test:3478',
+            { urls: ['turn:async-relay.example.test:3478?transport=udp'], username: 'u-async', credential: 'c-async' },
+          ],
+          credentialExpiresAt: currentTime + 1_200_000,
+          relayBitrateCapBps: 3_000_000,
+        };
+      },
+      onIceRelayEvent: (event) => {
+        relayEvents.push(event);
+      },
+      sendDaemon: (message) => {
+        daemonMessages.push(message);
+        return true;
+      },
+      sendBrowser: (_socket, message) => {
+        browserMessages.push(message);
+      },
+      resolveAccess: async () => validAccess(currentTime),
+      routeRegistry: {
+        admitAccountRoute: async () => {
+          callOrder.push('admitAccountRoute');
+          return {
+            hostId: 'host-async-1',
+            routeGeneration: 7,
+            authority: { actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ACCOUNT },
+          };
+        },
+        reserve: async () => { throw new Error('unexpected reserve'); },
+        activate: async () => {},
+        close: async () => {},
+      },
+      audit: () => {},
+    });
+
+    await router.handleBrowser(browserA, 'owner-user', start);
+
+    // Async ICE resolution MUST complete before admitAccountRoute commits.
+    expect(callOrder).toEqual(['iceServers', 'admitAccountRoute']);
+    expect(iceContexts).toHaveLength(1);
+    expect(iceContexts[0]).toMatchObject({
+      userId: 'owner-user',
+      context: {
+        userId: 'owner-user',
+        serverId: 'controlled-win',
+        routeMode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+      },
+    });
+    expect(iceContexts[0]?.context?.sessionId).toEqual(expect.any(String));
+
+    const authorized = browserMessages.find((m) => m.type === REMOTE_DESKTOP_MSG.AUTHORIZED);
+    expect(authorized).toBeDefined();
+    expect(authorized?.iceServers).toEqual([
+      'stun:stun.example.test:3478',
+      { urls: ['turn:async-relay.example.test:3478?transport=udp'], username: 'u-async', credential: 'c-async' },
+    ]);
+    expect(relayEvents).toEqual([]);
+
+    const correlation = {
+      requestId: authorized!.requestId as string,
+      sessionId: authorized!.sessionId as string,
+      capability: authorized!.capability as string,
+    };
+
+    // Duplicate STATUS with same settled pathKind emits route_connected only once;
+    // transitioning direct -> relay emits again for the new pathKind.
+    router.handleDaemon({
+      type: REMOTE_DESKTOP_MSG.STATUS,
+      ...correlation,
+      mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+      inputEpoch: 1,
+      state: REMOTE_DESKTOP_STATE.DIRECT,
+      route: 'direct',
+      peerConnected: true,
+      dataChannelsReady: true,
+      mediaStarted: true,
+      firstFramePresented: true,
+      inputEnabled: true,
+    }, 7);
+    router.handleDaemon({
+      type: REMOTE_DESKTOP_MSG.STATUS,
+      ...correlation,
+      mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+      inputEpoch: 1,
+      state: REMOTE_DESKTOP_STATE.DIRECT,
+      route: 'direct',
+      peerConnected: true,
+      dataChannelsReady: true,
+      mediaStarted: true,
+      firstFramePresented: true,
+      inputEnabled: true,
+    }, 7);
+    router.handleDaemon({
+      type: REMOTE_DESKTOP_MSG.STATUS,
+      ...correlation,
+      mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+      inputEpoch: 1,
+      state: REMOTE_DESKTOP_STATE.RELAYED,
+      route: 'relay',
+      peerConnected: true,
+      dataChannelsReady: true,
+      mediaStarted: true,
+      firstFramePresented: true,
+      inputEnabled: true,
+    }, 7);
+
+    // live ICE update sends REMOTE_DESKTOP_MSG.ICE_SERVERS_UPDATE ONLY to active browser sockets (not daemon)
+    // and monotonically tightens expiresAt.
+    const daemonCountBeforeUpdate = daemonMessages.length;
+    const updatedCount = router.updateRouteIceServers(
+      { sessionId: correlation.sessionId },
+      {
+        iceServers: [{ urls: ['turn:rebalanced.example.test:3478?transport=tcp'], username: 'u2', credential: 'c2' }],
+        credentialExpiresAt: currentTime + 600_000,
+        relayBitrateCapBps: 1_500_000,
+      },
+      { restartIce: true },
+    );
+    expect(updatedCount).toBe(1);
+    expect(daemonMessages).toHaveLength(daemonCountBeforeUpdate);
+    const liveUpdate = browserMessages.at(-1)!;
+      expect(liveUpdate).toMatchObject({
+      type: REMOTE_DESKTOP_MSG.ICE_SERVERS_UPDATE,
+      requestId: correlation.requestId,
+      sessionId: correlation.sessionId,
+      capability: correlation.capability,
+      iceServers: [{ urls: ['turn:rebalanced.example.test:3478?transport=tcp'], username: 'u2', credential: 'c2' }],
+      restartIce: true,
+      relayBitrateCapBps: 1_500_000,
+      expiresAt: currentTime + 540_000,
+      serverTime: currentTime,
+    });
+    // Monotonic non-expansion: longer credentialExpiresAt cannot extend a tightened route deadline.
+    expect(router.updateRouteIceServers(
+      { sessionId: correlation.sessionId },
+      {
+        iceServers: [{ urls: ['turn:rebalanced-2.example.test:3478?transport=tcp'], username: 'u3', credential: 'c3' }],
+        credentialExpiresAt: currentTime + 900_000,
+      },
+    )).toBe(1);
+    expect(browserMessages.at(-1)).toMatchObject({
+      type: REMOTE_DESKTOP_MSG.ICE_SERVERS_UPDATE,
+      expiresAt: currentTime + 540_000,
+    });
+
+    // Duplicate TERMINAL + stop emits route_released AT MOST ONCE.
+    router.handleDaemon({
+      type: REMOTE_DESKTOP_MSG.TERMINAL,
+      ...correlation,
+      reason: REMOTE_DESKTOP_TERMINAL_REASON.WORKER_FAILED,
+    }, 7);
+    router.handleDaemon({
+      type: REMOTE_DESKTOP_MSG.TERMINAL,
+      ...correlation,
+      reason: REMOTE_DESKTOP_TERMINAL_REASON.WORKER_FAILED,
+    }, 7);
+    await router.handleBrowser(browserA, 'owner-user', {
+      type: REMOTE_DESKTOP_MSG.STOP,
+      protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+      ...correlation,
+      origin: REMOTE_DESKTOP_STOP_ORIGIN.USER_CLOSE,
+    });
+
+    expect(relayEvents).toEqual([
+      {
+        kind: 'route_connected',
+        userId: 'owner-user',
+        serverId: 'controlled-win',
+        sessionId: correlation.sessionId,
+        pathKind: 'direct',
+        routeGeneration: 7,
+      },
+      {
+        kind: 'route_connected',
+        userId: 'owner-user',
+        serverId: 'controlled-win',
+        sessionId: correlation.sessionId,
+        pathKind: 'relay',
+        routeGeneration: 7,
+      },
+      {
+        kind: 'route_released',
+        userId: 'owner-user',
+        serverId: 'controlled-win',
+        sessionId: correlation.sessionId,
+        routeGeneration: 7,
+        reason: REMOTE_DESKTOP_TERMINAL_REASON.WORKER_FAILED,
+      },
+    ]);
+  });
+
+  it('aborts async authorization cleanly without calling admitAccountRoute when daemon disconnects mid-await', async () => {
+    let available = true;
+    let admitted = false;
+    let resolveIce!: (value: { iceServers: ['stun:stun.example.test:3478'] }) => void;
+    const browserA = {} as WebSocket;
+    const browserMessages: Array<Record<string, unknown>> = [];
+
+    const router = new RemoteDesktopRouter({
+      serverId: () => 'controlled-win',
+      database: () => ({}) as Database,
+      daemonAvailable: () => available,
+      daemonSupportsRemoteDesktop: () => true,
+      daemonRemoteDesktopCapabilities: () => [],
+      featureEnabled: () => true,
+      daemonGeneration: () => 7,
+      iceServers: () => new Promise((resolve) => { resolveIce = resolve; }),
+      sendDaemon: () => true,
+      sendBrowser: (_socket, message) => { browserMessages.push(message); },
+      resolveAccess: async () => validAccess(),
+      routeRegistry: {
+        admitAccountRoute: async () => {
+          admitted = true;
+          return {
+            hostId: 'host-late',
+            routeGeneration: 7,
+            authority: { actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ACCOUNT },
+          };
+        },
+        reserve: async () => { throw new Error('unexpected reserve'); },
+        activate: async () => {},
+        close: async () => {},
+      },
+      audit: () => {},
+    });
+
+    const pending = router.handleBrowser(browserA, 'owner-user', start);
+    await vi.waitFor(() => expect(resolveIce).toBeDefined());
+    available = false;
+    resolveIce({ iceServers: ['stun:stun.example.test:3478'] });
+    await pending;
+
+    expect(admitted).toBe(false);
+    expect(browserMessages.at(-1)).toMatchObject({
+      type: REMOTE_DESKTOP_MSG.ERROR,
+      error: REMOTE_DESKTOP_ERROR.DAEMON_OFFLINE,
+    });
+    expect(router.stats().active).toBe(0);
   });
 });

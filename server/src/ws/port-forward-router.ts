@@ -32,7 +32,19 @@ export interface PortForwardBridgeEndpoint {
 }
 
 export type PortForwardBridgeLookup = (serverId: string) => PortForwardBridgeEndpoint | undefined;
-export type PortForwardIceServerProvider = (userId: string) => DirectFileTransferIceServerConfig[];
+export interface PortForwardIceServerRequestContext {
+  userId: string;
+  tunnelId: string;
+  listenServerId: string;
+  targetServerId: string;
+  transportPref: PortForwardTransportPref;
+  db?: unknown;
+}
+
+export type PortForwardIceServerProvider = (
+  userId: string,
+  context?: PortForwardIceServerRequestContext,
+) => Promise<DirectFileTransferIceServerConfig[]> | DirectFileTransferIceServerConfig[];
 export type PortForwardCloseSideState = 'pending' | 'acked' | 'offline' | 'timed_out';
 export type PortForwardSendFailureReason = 'offline' | 'generation_mismatch' | 'overflow' | 'write_failed' | 'cancelled';
 export interface PortForwardCloseSettlement {
@@ -158,6 +170,7 @@ export interface PortForwardRouterOpenInput {
   ttlSeconds: number;
   transport: PortForwardTransportPref;
   label?: string;
+  db?: unknown;
 }
 
 export type PortForwardRouterOpenResult =
@@ -1118,7 +1131,19 @@ export class PortForwardRouter {
 
     const tunnelId = `pf_${randomBytes(16).toString('hex')}`;
     const capability = randomBytes(32).toString('base64url');
-    const iceServers = this.getIceServers(input.userId);
+    let iceServers: DirectFileTransferIceServerConfig[] = [];
+    try {
+      iceServers = await this.getIceServers(input.userId, {
+        userId: input.userId,
+        tunnelId,
+        listenServerId: input.listenServerId,
+        targetServerId: input.targetServerId,
+        transportPref: input.transport,
+        ...(input.db !== undefined ? { db: input.db } : {}),
+      });
+    } catch {
+      iceServers = [];
+    }
     const createdAt = Date.now();
     const ttlMs = input.ttlSeconds * 1000;
     const expiresAt = createdAt + ttlMs;

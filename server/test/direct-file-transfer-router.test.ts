@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type WebSocket from 'ws';
-import { DirectFileTransferRouter } from '../src/ws/direct-file-transfer-router.js';
+import {
+  DirectFileTransferRouter,
+  type DirectFileTransferIceServerRequestContext,
+} from '../src/ws/direct-file-transfer-router.js';
 import { createTurnIceServerAuthority } from '../src/ws/turn-credentials.js';
 import logger from '../src/util/logger.js';
 import { getCounter, resetMetricsForTests, snapshotCounters } from '../src/util/metrics.js';
@@ -1724,5 +1727,79 @@ describe('a relay-required browser receives real relay material', () => {
       'turn:deck.example.com:3480?transport=tcp',
     ]);
     expect(JSON.stringify(messages)).not.toContain(PRODUCTION_TURN_ENV.TURN_SHARED_SECRET);
+  });
+
+  it('supports async iceServers hooks with lease context and aborts cleanly if socket drops mid-await', async () => {
+    const seenContexts: Array<{ userId: string; context?: DirectFileTransferIceServerRequestContext }> = [];
+    const browserA = {} as WebSocket;
+    const browserB = {} as WebSocket;
+    const sentToBrowser: Array<{ socket: WebSocket; msg: Record<string, unknown> }> = [];
+    const daemonMessages: Array<Record<string, unknown>> = [];
+    let pendingResolve!: (value: { iceServers: ['stun:async-df.example.test:3478'] }) => void;
+    let deferSecondCall = false;
+
+    const router = new DirectFileTransferRouter({
+      serverId: () => SERVER_ID,
+      daemonAvailable: () => true,
+      daemonSupportsDirect: () => true,
+      daemonGeneration: () => 3,
+      resumeTicketSigningKey: () => 'test-direct-file-transfer-resume-signing-key',
+      iceServers: async (userId, context) => {
+        seenContexts.push({ userId, context });
+        if (deferSecondCall) {
+          return new Promise((resolve) => { pendingResolve = resolve; });
+        }
+        return {
+          iceServers: [
+            'stun:stun.example.test:3478',
+            { urls: ['turn:async-df.example.test:3478?transport=udp'], username: 'df-u', credential: 'df-c' },
+          ],
+          credentialExpiresAt: Date.now() + 60_000,
+        };
+      },
+      sendDaemon: (message) => { daemonMessages.push(message as Record<string, unknown>); return true; },
+      sendBrowser: (socket, message) => { sentToBrowser.push({ socket, msg: message as Record<string, unknown> }); },
+      authorizeIdentityOperation: () => true,
+    });
+
+    expect(router.handleBrowser(browserA, 'user-async', leaseInit('req-async-1', TAB_A))).toBe(true);
+    await vi.waitFor(() => expect(daemonMessages).toHaveLength(1));
+    expect(seenContexts[0]).toMatchObject({
+      userId: 'user-async',
+      context: {
+        userId: 'user-async',
+        serverId: SERVER_ID,
+        browserTabId: TAB_A,
+      },
+    });
+    expect(seenContexts[0]?.context?.leaseId).toEqual(expect.any(String));
+
+    const prepare = daemonMessages[0]!;
+    router.handleDaemon({
+      type: DIRECT_FILE_TRANSFER_MSG.LEASE_PREPARED,
+      protocolVersion: DIRECT_FILE_TRANSFER_PROTOCOL_VERSION,
+      requestId: 'req-async-1',
+      serverId: SERVER_ID,
+      browserTabId: TAB_A,
+      leaseId: prepare.leaseId,
+      leaseGeneration: prepare.leaseGeneration,
+      daemonGeneration: prepare.daemonGeneration,
+    }, prepare.daemonGeneration as number);
+
+    const ready = sentToBrowser.find((entry) => entry.msg.type === DIRECT_FILE_TRANSFER_MSG.LEASE_READY);
+    expect(ready?.msg.iceServers).toEqual([
+      'stun:stun.example.test:3478',
+      { urls: ['turn:async-df.example.test:3478?transport=udp'], username: 'df-u', credential: 'df-c' },
+    ]);
+
+    // Drop socket mid-await before async iceServers resolves: must not send LEASE_PREPARE.
+    deferSecondCall = true;
+    expect(router.handleBrowser(browserB, 'user-async-2', leaseInit('req-async-2', 'browser-tab-b1'))).toBe(true);
+    await vi.waitFor(() => expect(pendingResolve).toBeDefined());
+    router.dropSocket(browserB);
+    pendingResolve({ iceServers: ['stun:async-df.example.test:3478'] });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(daemonMessages).toHaveLength(1);
   });
 });

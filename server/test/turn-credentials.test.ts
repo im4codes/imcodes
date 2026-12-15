@@ -1,10 +1,14 @@
 import { createHash, createHmac } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import {
   createTurnIceServerAuthority,
   createTurnIceServers,
   readTurnServiceConfig,
+  resolveTurnIceServerAuthority,
 } from '../src/ws/turn-credentials.js';
+import { __setLoadedEnterpriseServerPluginForTests } from '../src/enterprise-host.js';
+import type { Database } from '../src/db/client.js';
+import type { EnterpriseIceServerAuthorityContext, EnterpriseServerPlugin } from '../src/enterprise-contract.js';
 import { TURN_SERVICE_DEFAULTS } from '../../shared/turn-service.js';
 
 const env = {
@@ -172,5 +176,122 @@ describe('the production relay range is a valid relay range', () => {
     });
     expect(relayTransports(off.iceServers)).toEqual([]);
     expect(off.iceServers).toEqual(['stun:stun.cloudflare.com:3478']);
+  });
+});
+
+describe('resolveTurnIceServerAuthority plugin hook and fallback', () => {
+  afterEach(() => {
+    __setLoadedEnterpriseServerPluginForTests(null);
+  });
+
+  const fakeDb = {} as Database;
+
+  it('passes distinct purpose contexts to plugin resolveIceServerAuthority asynchronously', async () => {
+    const seenContexts: EnterpriseIceServerAuthorityContext[] = [];
+    const plugin: EnterpriseServerPlugin = {
+      name: 'ice-authority-test-plugin',
+      schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 0 },
+      registerRoutes() {},
+      async resolveIceServerAuthority(db, ctx) {
+        expect(db).toBe(fakeDb);
+        seenContexts.push(ctx);
+        if (ctx.purpose === 'remote_desktop') {
+          return {
+            iceServers: [{ urls: ['turn:rd-relay.example.test:3478?transport=udp'], username: 'rd-u', credential: 'rd-p' }],
+            credentialExpiresAt: 1_900_000_000_000,
+            relayBitrateCapBps: 4_000_000,
+          };
+        }
+        if (ctx.purpose === 'direct_file') {
+          return {
+            iceServers: [{ urls: ['turn:df-relay.example.test:3478?transport=tcp'], username: 'df-u', credential: 'df-p' }],
+            credentialExpiresAt: 1_900_000_100_000,
+          };
+        }
+        return {
+          iceServers: [{ urls: ['turn:pf-relay.example.test:3478?transport=udp'], username: 'pf-u', credential: 'pf-p' }],
+          credentialExpiresAt: 1_900_000_200_000,
+        };
+      },
+    };
+    __setLoadedEnterpriseServerPluginForTests(plugin);
+
+    const rd = await resolveTurnIceServerAuthority(fakeDb, {
+      purpose: 'remote_desktop',
+      userId: 'user-1',
+      serverId: 'srv-rd',
+      sessionId: 'sess-1',
+      routeMode: 'account',
+      clientIp: '198.51.100.10',
+    });
+    const df = await resolveTurnIceServerAuthority(fakeDb, {
+      purpose: 'direct_file',
+      userId: 'user-1',
+      serverId: 'srv-df',
+      leaseId: 'lease-1',
+      routeMode: 'direct',
+    });
+    const pf = await resolveTurnIceServerAuthority(fakeDb, {
+      purpose: 'port_forward',
+      userId: 'user-1',
+      serverId: 'srv-pf',
+      leaseId: 'tun-1',
+      routeMode: 'auto',
+    });
+
+    expect(seenContexts.map((c) => c.purpose)).toEqual(['remote_desktop', 'direct_file', 'port_forward']);
+    expect(seenContexts[0]).toMatchObject({ serverId: 'srv-rd', sessionId: 'sess-1', routeMode: 'account', clientIp: '198.51.100.10' });
+    expect(rd).toEqual({
+      iceServers: [{ urls: ['turn:rd-relay.example.test:3478?transport=udp'], username: 'rd-u', credential: 'rd-p' }],
+      credentialExpiresAt: 1_900_000_000_000,
+      relayBitrateCapBps: 4_000_000,
+    });
+    expect(df.iceServers).toEqual([{ urls: ['turn:df-relay.example.test:3478?transport=tcp'], username: 'df-u', credential: 'df-p' }]);
+    expect(pf.iceServers).toEqual([{ urls: ['turn:pf-relay.example.test:3478?transport=udp'], username: 'pf-u', credential: 'pf-p' }]);
+  });
+
+  it('falls back to createTurnIceServerAuthority when no plugin, null/empty result, or hook throws', async () => {
+    const nowMs = 1_780_000_000_000;
+    const expectedFallback = createTurnIceServerAuthority('user-fallback', { env: PRODUCTION_ENV, nowMs });
+
+    expect(await resolveTurnIceServerAuthority(fakeDb, {
+      purpose: 'remote_desktop',
+      userId: 'user-fallback',
+    }, { env: PRODUCTION_ENV, nowMs })).toEqual(expectedFallback);
+
+    __setLoadedEnterpriseServerPluginForTests({
+      name: 'null-plugin',
+      schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 0 },
+      registerRoutes() {},
+      resolveIceServerAuthority: async () => null,
+    });
+    expect(await resolveTurnIceServerAuthority(fakeDb, {
+      purpose: 'direct_file',
+      userId: 'user-fallback',
+    }, { env: PRODUCTION_ENV, nowMs })).toEqual(expectedFallback);
+
+    __setLoadedEnterpriseServerPluginForTests({
+      name: 'empty-plugin',
+      schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 0 },
+      registerRoutes() {},
+      resolveIceServerAuthority: async () => ({ iceServers: [] }),
+    });
+    expect(await resolveTurnIceServerAuthority(fakeDb, {
+      purpose: 'port_forward',
+      userId: 'user-fallback',
+    }, { env: PRODUCTION_ENV, nowMs })).toEqual(expectedFallback);
+
+    __setLoadedEnterpriseServerPluginForTests({
+      name: 'throwing-plugin',
+      schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 0 },
+      registerRoutes() {},
+      resolveIceServerAuthority: async () => {
+        throw new Error('plugin unavailable');
+      },
+    });
+    expect(await resolveTurnIceServerAuthority(fakeDb, {
+      purpose: 'remote_desktop',
+      userId: 'user-fallback',
+    }, { env: PRODUCTION_ENV, nowMs })).toEqual(expectedFallback);
   });
 });

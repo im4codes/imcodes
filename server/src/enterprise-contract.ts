@@ -23,6 +23,31 @@ import type {
 } from '../../shared/enterprise-delegation.js';
 import type { ContextModelConfig } from '../../shared/context-types.js';
 import type { CompanionAccountInfo, CompanionAccountSource } from '../../shared/multi-account.js';
+import type { TurnIceServerAuthority } from './ws/turn-credentials.js';
+
+export type EnterpriseIceAuthorityPurpose = 'remote_desktop' | 'direct_file' | 'port_forward';
+
+export interface EnterpriseIceServerAuthorityContext {
+  purpose: EnterpriseIceAuthorityPurpose;
+  userId: string;
+  serverId?: string;
+  sessionId?: string;
+  leaseId?: string;
+  routeMode?: string;
+  clientIp?: string;
+}
+
+export interface EnterpriseIceRelayLifecycleEvent {
+  kind: 'route_connected' | 'route_released';
+  purpose: EnterpriseIceAuthorityPurpose;
+  userId: string;
+  serverId?: string;
+  sessionId?: string;
+  leaseId?: string;
+  pathKind?: 'direct' | 'relay' | 'unknown';
+  routeGeneration?: number;
+  reason?: string;
+}
 
 export type {
   EnterpriseDelegationPayload,
@@ -419,6 +444,13 @@ export interface EnterpriseHostDeps {
   mapPgUniqueConstraintError: typeof import('./routes/auth.js').mapPgUniqueConstraintError;
   nextSessionValidAfter: typeof import('./security/user-status.js').nextSessionValidAfter;
   publishAccountRevocationTx: typeof import('./ws/account-watch.js').publishAccountRevocationTx;
+  updateActiveRemoteDesktopIceServers?: (params: {
+    serverId?: string;
+    sessionId?: string;
+    userId?: string;
+    authority: TurnIceServerAuthority;
+    restartIce?: boolean;
+  }) => Promise<number>;
 }
 
 /**
@@ -622,6 +654,14 @@ export interface EnterpriseServerPlugin {
   distributedRateLimiter?: DistributedRateLimiter;
   /** Optional distributed short-lived token/nonce store. */
   ephemeralTokenStore?: EphemeralTokenStore;
+  resolveIceServerAuthority?: (
+    db: Database,
+    ctx: EnterpriseIceServerAuthorityContext,
+  ) => Promise<TurnIceServerAuthority | null>;
+  onIceRelayEvent?: (
+    db: Database,
+    event: EnterpriseIceRelayLifecycleEvent,
+  ) => Promise<void> | void;
   registerRoutes: (app: Hono<{ Bindings: Env; Variables: any }>, deps: EnterpriseHostDeps) => void;
 }
 

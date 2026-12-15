@@ -4,6 +4,9 @@ import {
   DIRECT_FILE_TRANSFER_ICE_SERVERS,
   type DirectFileTransferIceServerConfig,
 } from '../../../shared/direct-file-transfer.js';
+import type { Database } from '../db/client.js';
+import type { EnterpriseIceServerAuthorityContext } from '../enterprise-contract.js';
+import { resolveEnterpriseIceServerAuthority } from '../enterprise-host.js';
 import {
   TURN_SERVICE_DEFAULTS,
   TURN_SERVICE_ENV,
@@ -125,4 +128,21 @@ export function createTurnIceServers(
   options: { env?: NodeJS.ProcessEnv; nowMs?: number } = {},
 ): DirectFileTransferIceServerConfig[] {
   return createTurnIceServerAuthority(userId, options).iceServers;
+}
+
+/**
+ * Resolve ICE server authority asynchronously through any loaded enterprise plugin,
+ * falling back cleanly to `createTurnIceServerAuthority` when no plugin is active
+ * or the hook returns null/empty/throws.
+ */
+export async function resolveTurnIceServerAuthority(
+  db: Database | null | undefined,
+  ctx: EnterpriseIceServerAuthorityContext,
+  options: { env?: NodeJS.ProcessEnv; nowMs?: number } = {},
+): Promise<TurnIceServerAuthority> {
+  const custom = await resolveEnterpriseIceServerAuthority(db, ctx);
+  if (custom && Array.isArray(custom.iceServers) && custom.iceServers.length > 0) {
+    return custom;
+  }
+  return createTurnIceServerAuthority(ctx.userId, options);
 }

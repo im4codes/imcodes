@@ -56,6 +56,7 @@ export const REMOTE_DESKTOP_MSG = {
   // its mounted PeerConnection and ICE-restarts it toward the replacement.
   // Carries no new grant: session, lease and input epoch all continue unchanged.
   RENEGOTIATE: 'remote_desktop.renegotiate',
+  ICE_SERVERS_UPDATE: 'remote_desktop.ice_servers_update',
   ACTIVE_ROUTES: 'remote_desktop.active_routes',
   TERMINAL: 'remote_desktop.terminal',
   ERROR: 'remote_desktop.error',
@@ -685,6 +686,19 @@ export interface RemoteDesktopResumed extends RemoteDesktopAuthority {
   serverTime?: number;
 }
 
+export interface RemoteDesktopIceServersUpdate {
+  type: typeof REMOTE_DESKTOP_MSG.ICE_SERVERS_UPDATE;
+  requestId: string;
+  sessionId: string;
+  capability: string;
+  iceServers: DirectFileTransferIceServerConfig[];
+  restartIce?: boolean;
+  relayBitrateCapBps?: number;
+  expiresAt?: number;
+  /** Server clock at send; see RemoteDesktopAuthorized.serverTime. */
+  serverTime?: number;
+}
+
 export interface RemoteDesktopPrepare extends RemoteDesktopAuthority {
   type: typeof REMOTE_DESKTOP_MSG.PREPARE;
   /**
@@ -1067,7 +1081,7 @@ export interface RemoteDesktopHeldInput extends RemoteDesktopInputBase {
 export type RemoteDesktopBrowserMessage = RemoteDesktopStart | RemoteDesktopResume | RemoteDesktopOffer | RemoteDesktopIce | RemoteDesktopModeSet | RemoteDesktopCancel | RemoteDesktopStop;
 export type RemoteDesktopDaemonCommand = RemoteDesktopPrepare | RemoteDesktopOffer | RemoteDesktopIce | RemoteDesktopLease | RemoteDesktopModeState | RemoteDesktopCancel | RemoteDesktopDaemonStop;
 export type RemoteDesktopDaemonMessage = RemoteDesktopAnswer | RemoteDesktopIce | RemoteDesktopModeState | RemoteDesktopStatus | RemoteDesktopRenegotiate | RemoteDesktopTerminal;
-export type RemoteDesktopServerMessage = RemoteDesktopBootstrapRedeemed | RemoteDesktopAuthorized | RemoteDesktopResumed | RemoteDesktopAnswer | RemoteDesktopIce | RemoteDesktopModeState | RemoteDesktopStatus | RemoteDesktopRenegotiate | RemoteDesktopTerminal | RemoteDesktopError;
+export type RemoteDesktopServerMessage = RemoteDesktopBootstrapRedeemed | RemoteDesktopAuthorized | RemoteDesktopResumed | RemoteDesktopIceServersUpdate | RemoteDesktopAnswer | RemoteDesktopIce | RemoteDesktopModeState | RemoteDesktopStatus | RemoteDesktopRenegotiate | RemoteDesktopTerminal | RemoteDesktopError;
 export type RemoteDesktopDataMessage = RemoteDesktopDisplayTopology | RemoteDesktopQuality | RemoteDesktopEncoderInfo | RemoteDesktopClipboard | RemoteDesktopClipboardUpdate | RemoteDesktopPointer | RemoteDesktopKeyboard | RemoteDesktopControl | RemoteDesktopReleaseAll | RemoteDesktopHeldInput | RemoteDesktopControlRejected;
 
 export type RemoteDesktopValidationResult<T> = { ok: true; value: T } | { ok: false; error: typeof REMOTE_DESKTOP_ERROR.INVALID_REQUEST };
@@ -1430,6 +1444,27 @@ export function validateRemoteDesktopResumed(value: unknown): RemoteDesktopValid
   return { ok: true, value: value as unknown as RemoteDesktopResumed };
 }
 
+export function validateRemoteDesktopIceServersUpdate(
+  value: unknown,
+): RemoteDesktopValidationResult<RemoteDesktopIceServersUpdate> {
+  if (!isRecord(value)
+    || value.type !== REMOTE_DESKTOP_MSG.ICE_SERVERS_UPDATE
+    || !hasExactKeys(
+      value,
+      ['type', 'requestId', 'sessionId', 'capability', 'iceServers'],
+      ['restartIce', 'relayBitrateCapBps', 'expiresAt', 'serverTime'],
+    )
+    || !hasSessionCorrelation(value)
+    || !Array.isArray(value.iceServers)
+    || value.iceServers.length > REMOTE_DESKTOP_LIMITS.ICE_SERVER_ENTRIES
+    || !value.iceServers.every(isDirectFileTransferIceServerConfig)
+    || (value.restartIce !== undefined && typeof value.restartIce !== 'boolean')
+    || (value.relayBitrateCapBps !== undefined && !isRelayBitrateCap(value.relayBitrateCapBps))
+    || (value.expiresAt !== undefined && !isSafePositive(value.expiresAt))
+    || (value.serverTime !== undefined && !isSafePositive(value.serverTime))) return invalid();
+  return { ok: true, value: value as unknown as RemoteDesktopIceServersUpdate };
+}
+
 export function validateRemoteDesktopServerMessage(value: unknown): RemoteDesktopValidationResult<RemoteDesktopServerMessage> {
   if (isRecord(value)
     && value.type === REMOTE_DESKTOP_MSG.BOOTSTRAP_REDEEMED
@@ -1440,6 +1475,8 @@ export function validateRemoteDesktopServerMessage(value: unknown): RemoteDeskto
   if (authorized.ok) return authorized;
   const resumed = validateRemoteDesktopResumed(value);
   if (resumed.ok) return resumed;
+  const iceServersUpdate = validateRemoteDesktopIceServersUpdate(value);
+  if (iceServersUpdate.ok) return iceServersUpdate;
   const daemon = validateRemoteDesktopDaemonMessage(value);
   if (daemon.ok) return daemon;
   const command = validateRemoteDesktopDaemonCommand(value);

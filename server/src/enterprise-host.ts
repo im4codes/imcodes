@@ -11,11 +11,14 @@ import type {
   ClusterPubSubBus,
   CreateEnterprisePlugin,
   DistributedRateLimiter,
+  EnterpriseIceRelayLifecycleEvent,
+  EnterpriseIceServerAuthorityContext,
   EnterpriseServerPlugin,
   EphemeralTokenStore,
   PresenceRouteStore,
   TaskPairAuditEventContext,
 } from './enterprise-contract.js';
+import type { TurnIceServerAuthority } from './ws/turn-credentials.js';
 import type { GlobalTaskSummaryRow } from '../../shared/global-task-mode.js';
 import logger from './util/logger.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
@@ -129,6 +132,54 @@ export async function notifyEnterpriseTaskPairSummaryUpdated(
     logger.warn(
       { err, serverId: summary.serverId, taskId: summary.taskId },
       'Enterprise onTaskPairSummaryUpdated failed',
+    );
+  }
+}
+
+export async function resolveEnterpriseIceServerAuthority(
+  db: Database | null | undefined,
+  ctx: EnterpriseIceServerAuthorityContext,
+): Promise<TurnIceServerAuthority | null> {
+  const hook = loadedEnterprisePlugin?.resolveIceServerAuthority;
+  if (!hook || !db) return null;
+  try {
+    const resolved = await hook(db, ctx);
+    return resolved ?? null;
+  } catch (err) {
+    logger.warn(
+      {
+        err,
+        purpose: ctx.purpose,
+        userId: ctx.userId,
+        serverId: ctx.serverId,
+        sessionId: ctx.sessionId,
+        leaseId: ctx.leaseId,
+      },
+      'Enterprise resolveIceServerAuthority failed; falling back to default ICE authority',
+    );
+    return null;
+  }
+}
+
+export async function notifyEnterpriseIceRelayEvent(
+  db: Database | null | undefined,
+  event: EnterpriseIceRelayLifecycleEvent,
+): Promise<void> {
+  const hook = loadedEnterprisePlugin?.onIceRelayEvent;
+  if (!hook || !db) return;
+  try {
+    await hook(db, event);
+  } catch (err) {
+    logger.warn(
+      {
+        err,
+        kind: event.kind,
+        purpose: event.purpose,
+        userId: event.userId,
+        serverId: event.serverId,
+        sessionId: event.sessionId,
+      },
+      'Enterprise onIceRelayEvent failed',
     );
   }
 }

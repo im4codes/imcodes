@@ -132,13 +132,23 @@ type PendingLeaseRequest = {
   mode: 'init' | 'rebind' | 'keepalive';
 };
 
+export interface DirectFileTransferIceServerRequestContext {
+  userId: string;
+  serverId: string;
+  leaseId: string;
+  browserTabId: string;
+}
+
 export interface DirectFileTransferRouterHooks {
   serverId(): string;
   daemonAvailable(): boolean;
   daemonSupportsDirect(): boolean;
   daemonGeneration(): number;
   resumeTicketSigningKey(): string | null;
-  iceServers?(userId: string): DirectFileTransferIceServerAuthority;
+  iceServers?(
+    userId: string,
+    context?: DirectFileTransferIceServerRequestContext,
+  ): Promise<DirectFileTransferIceServerAuthority> | DirectFileTransferIceServerAuthority;
   sendDaemon(message: Record<string, unknown>, generation: number): boolean;
   sendBrowser(socket: WebSocket, message: Record<string, unknown>): void;
   now?(): number;
@@ -160,6 +170,10 @@ export interface DirectFileTransferRouterHooks {
     scopeKey: string,
     sessionName: string | undefined,
   ): boolean;
+}
+
+function isThenable<T>(value: Promise<T> | T): value is Promise<T> {
+  return Boolean(value && typeof value === 'object' && typeof (value as Promise<T>).then === 'function');
 }
 
 function hashOpaque(value: string): Buffer {
@@ -221,6 +235,7 @@ export class DirectFileTransferRouter {
   private readonly recoveryQueries = new Map<string, DirectFileTransferRecoveryQueryRoute>();
   private readonly leaseRequestIds = new Map<string, PendingLeaseRequest>();
   private readonly leaseSignalRequestIds = new Map<string, string>();
+  private readonly droppedSockets = new WeakSet<WebSocket>();
 
   constructor(private readonly hooks: DirectFileTransferRouterHooks) {}
 
@@ -229,6 +244,7 @@ export class DirectFileTransferRouter {
   }
 
   handleBrowser(socket: WebSocket, userId: string, message: unknown): boolean {
+    this.droppedSockets.delete(socket);
     const type = (message as { type?: unknown } | null)?.type;
     if (!this.handlesType(type)) return false;
 
@@ -436,12 +452,18 @@ export class DirectFileTransferRouter {
 
   /** Browser WebSocket loss is recoverable: retain lease/operation state until TTL. */
   dropSocket(socket: WebSocket): void {
+    this.droppedSockets.add(socket);
     for (const lease of this.leases.values()) {
       if (lease.socket === socket) {
         lease.socket = undefined;
         this.touchLease(lease);
       }
     }
+  }
+
+  private isSocketAborted(socket: WebSocket): boolean {
+    return this.droppedSockets.has(socket)
+      || (typeof socket.readyState === 'number' && socket.readyState !== 1);
   }
 
   private createLease(
@@ -490,44 +512,96 @@ export class DirectFileTransferRouter {
     }
 
     const generation = this.hooks.daemonGeneration();
-    const resolvedIce = this.resolveIceServers(userId);
-    const authorityExpiresAt = now + DIRECT_FILE_TRANSFER_LIMITS.AUTHORITY_TTL_MS;
     const leaseId = mintOpaque(24);
-    const ticket = this.mintResumeTicket({
+    const finalizeCreateLease = (resolvedIce: DirectFileTransferIceServerAuthority): void => {
+      if (this.isSocketAborted(socket)) return;
+      if (!this.hooks.daemonAvailable()) {
+        this.sendLeaseError(socket, init.requestId, DIRECT_FILE_TRANSFER_ERROR.DAEMON_OFFLINE, true);
+        return;
+      }
+      if (!this.hooks.daemonSupportsDirect()) {
+        this.sendLeaseError(socket, init.requestId, DIRECT_FILE_TRANSFER_ERROR.CAPABILITY_UNAVAILABLE, true);
+        return;
+      }
+      if (this.hooks.daemonGeneration() !== generation) {
+        this.sendLeaseError(socket, init.requestId, DIRECT_FILE_TRANSFER_ERROR.DAEMON_OFFLINE, true);
+        return;
+      }
+      if (!this.hooks.resumeTicketSigningKey()) {
+        this.sendLeaseError(socket, init.requestId, DIRECT_FILE_TRANSFER_ERROR.INTERNAL_ERROR, true);
+        return;
+      }
+      const finalizeNow = this.now();
+      const concurrentExisting = [...this.leases.values()].find((lease) => (
+        lease.userId === userId && lease.browserTabId === init.browserTabId
+        && lease.prepared && !lease.needsRebind && lease.ticketExpiresAt > finalizeNow
+      ));
+      if (concurrentExisting) {
+        concurrentExisting.socket = socket;
+        concurrentExisting.prepared = false;
+        concurrentExisting.needsRebind = true;
+        concurrentExisting.authorityExpiresAt = finalizeNow + DIRECT_FILE_TRANSFER_LIMITS.AUTHORITY_TTL_MS;
+        this.touchLease(concurrentExisting);
+        this.observeLease('reused');
+        if (!this.sendLeasePrepare(concurrentExisting, init.requestId, 'init')) {
+          this.deleteLease(concurrentExisting);
+          this.sendLeaseError(socket, init.requestId, DIRECT_FILE_TRANSFER_ERROR.DAEMON_OFFLINE, true);
+        }
+        return;
+      }
+      const authorityExpiresAt = finalizeNow + DIRECT_FILE_TRANSFER_LIMITS.AUTHORITY_TTL_MS;
+      const ticket = this.mintResumeTicket({
+        userId,
+        browserTabId: init.browserTabId,
+        leaseId,
+        leaseGeneration: 1,
+      }, finalizeNow);
+      if (!ticket) {
+        this.sendLeaseError(socket, init.requestId, DIRECT_FILE_TRANSFER_ERROR.INTERNAL_ERROR, true);
+        return;
+      }
+      const lease = this.newLeaseRoute({
+        leaseId,
+        browserTabId: init.browserTabId,
+        userId,
+        daemonGeneration: generation,
+        leaseGeneration: 1,
+        resumeTicket: ticket.resumeTicket,
+        ticketExpiresAt: ticket.ticketExpiresAt,
+        authorityExpiresAt,
+        iceServers: resolvedIce.iceServers,
+        socket,
+        lastActivityAt: finalizeNow,
+        idleExpiresAt: finalizeNow + DIRECT_FILE_TRANSFER_LIMITS.LEASE_IDLE_TTL_MS,
+        needsRebind: false,
+        prepared: false,
+      });
+      this.leases.set(lease.leaseId, lease);
+      this.observeLease('created');
+      if (!this.sendLeasePrepare(lease, init.requestId, 'init')) {
+        this.deleteLease(lease);
+        this.sendLeaseError(socket, init.requestId, DIRECT_FILE_TRANSFER_ERROR.DAEMON_OFFLINE, true);
+      }
+      // LEASE_READY is deliberately deferred until the daemon has acknowledged
+      // LEASE_PREPARE.  Until then there is no peer to which an inert browser
+      // offer could safely be relayed.
+    };
+
+    const resolvedIceOrPromise = this.resolveIceServers(userId, {
       userId,
-      browserTabId: init.browserTabId,
-      leaseId,
-      leaseGeneration: 1,
-    }, now);
-    if (!ticket) {
-      this.sendLeaseError(socket, init.requestId, DIRECT_FILE_TRANSFER_ERROR.INTERNAL_ERROR, true);
-      return;
-    }
-    const lease = this.newLeaseRoute({
+      serverId: this.hooks.serverId(),
       leaseId,
       browserTabId: init.browserTabId,
-      userId,
-      daemonGeneration: generation,
-      leaseGeneration: 1,
-      resumeTicket: ticket.resumeTicket,
-      ticketExpiresAt: ticket.ticketExpiresAt,
-      authorityExpiresAt,
-      iceServers: resolvedIce.iceServers,
-      socket,
-      lastActivityAt: now,
-      idleExpiresAt: now + DIRECT_FILE_TRANSFER_LIMITS.LEASE_IDLE_TTL_MS,
-      needsRebind: false,
-      prepared: false,
     });
-    this.leases.set(lease.leaseId, lease);
-    this.observeLease('created');
-    if (!this.sendLeasePrepare(lease, init.requestId, 'init')) {
-      this.deleteLease(lease);
-      this.sendLeaseError(socket, init.requestId, DIRECT_FILE_TRANSFER_ERROR.DAEMON_OFFLINE, true);
+    if (isThenable(resolvedIceOrPromise)) {
+      void resolvedIceOrPromise.then(finalizeCreateLease, () => {
+        if (!this.isSocketAborted(socket)) {
+          this.sendLeaseError(socket, init.requestId, DIRECT_FILE_TRANSFER_ERROR.INTERNAL_ERROR, true);
+        }
+      });
+    } else {
+      finalizeCreateLease(resolvedIceOrPromise);
     }
-    // LEASE_READY is deliberately deferred until the daemon has acknowledged
-    // LEASE_PREPARE.  Until then there is no peer to which an inert browser
-    // offer could safely be relayed.
   }
 
   private rebindLease(socket: WebSocket, userId: string, rebind: DirectFileTransferLeaseRebind): void {
@@ -553,50 +627,99 @@ export class DirectFileTransferRouter {
       return;
     }
     const generation = this.hooks.daemonGeneration();
-    const ticket = this.mintResumeTicket({
-      userId,
-      browserTabId: claims.browserTabId,
-      leaseId: claims.leaseId,
-      leaseGeneration: claims.leaseGeneration,
-    }, now);
-    if (!ticket) {
-      this.sendLeaseError(socket, rebind.requestId, DIRECT_FILE_TRANSFER_ERROR.INTERNAL_ERROR, true);
+    const finalizeRebind = (resolvedIce?: DirectFileTransferIceServerAuthority): void => {
+      if (this.isSocketAborted(socket)) return;
+      if (rebind.serverId !== this.hooks.serverId() || !this.hooks.daemonAvailable()) {
+        this.sendLeaseError(socket, rebind.requestId, rebind.serverId === this.hooks.serverId()
+          ? DIRECT_FILE_TRANSFER_ERROR.DAEMON_OFFLINE
+          : DIRECT_FILE_TRANSFER_ERROR.INVALID_AUTHORITY, rebind.serverId === this.hooks.serverId());
+        return;
+      }
+      if (this.hooks.daemonGeneration() !== generation) {
+        this.sendLeaseError(socket, rebind.requestId, DIRECT_FILE_TRANSFER_ERROR.DAEMON_OFFLINE, true);
+        return;
+      }
+      const finalizeNow = this.now();
+      if (claims.expiresAt <= finalizeNow) {
+        this.sendLeaseError(socket, rebind.requestId, DIRECT_FILE_TRANSFER_ERROR.LEASE_REBIND_FAILED, false);
+        return;
+      }
+      const latestCurrent = this.leases.get(claims.leaseId);
+      if (latestCurrent && (latestCurrent.userId !== userId || latestCurrent.browserTabId !== claims.browserTabId
+        || latestCurrent.leaseGeneration !== claims.leaseGeneration)) {
+        this.sendLeaseError(socket, rebind.requestId, DIRECT_FILE_TRANSFER_ERROR.LEASE_REBIND_FAILED, false);
+        return;
+      }
+      if (!this.hooks.resumeTicketSigningKey()) {
+        this.sendLeaseError(socket, rebind.requestId, DIRECT_FILE_TRANSFER_ERROR.INTERNAL_ERROR, true);
+        return;
+      }
+      const ticket = this.mintResumeTicket({
+        userId,
+        browserTabId: claims.browserTabId,
+        leaseId: claims.leaseId,
+        leaseGeneration: claims.leaseGeneration,
+      }, finalizeNow);
+      if (!ticket) {
+        this.sendLeaseError(socket, rebind.requestId, DIRECT_FILE_TRANSFER_ERROR.INTERNAL_ERROR, true);
+        return;
+      }
+      const lease = latestCurrent ?? this.newLeaseRoute({
+        leaseId: claims.leaseId,
+        browserTabId: claims.browserTabId,
+        userId,
+        daemonGeneration: generation,
+        leaseGeneration: claims.leaseGeneration,
+        resumeTicket: ticket.resumeTicket,
+        ticketExpiresAt: ticket.ticketExpiresAt,
+        authorityExpiresAt: finalizeNow + DIRECT_FILE_TRANSFER_LIMITS.AUTHORITY_TTL_MS,
+        iceServers: resolvedIce?.iceServers ?? [...DIRECT_FILE_TRANSFER_ICE_SERVERS],
+        socket,
+        lastActivityAt: finalizeNow,
+        idleExpiresAt: finalizeNow + DIRECT_FILE_TRANSFER_LIMITS.LEASE_IDLE_TTL_MS,
+        needsRebind: true,
+        prepared: false,
+      });
+      if (!latestCurrent) this.leases.set(lease.leaseId, lease);
+      lease.resumeTicket = ticket.resumeTicket;
+      lease.ticketExpiresAt = ticket.ticketExpiresAt;
+      lease.authorityExpiresAt = finalizeNow + DIRECT_FILE_TRANSFER_LIMITS.AUTHORITY_TTL_MS;
+      lease.socket = socket;
+      lease.daemonGeneration = generation;
+      // A signed ticket restores only the Server-side route.  Do not accept a
+      // new offer, operation, or status request until this generation has
+      // explicitly acknowledged the rebind on the daemon control link.
+      lease.needsRebind = true;
+      lease.prepared = false;
+      this.touchLease(lease);
+      this.observeLease('rebind_requested');
+      // A reconnecting Server has no right to assume the daemon's old peer is
+      // still present.  LEASE_PREPARE is daemon-only and idempotently creates or
+      // reuses that inert peer; a browser ticket is never forwarded or logged.
+      if (!this.sendLeasePrepare(lease, rebind.requestId, 'rebind')) {
+        this.sendLeaseError(socket, rebind.requestId, DIRECT_FILE_TRANSFER_ERROR.DAEMON_OFFLINE, true);
+      }
+    };
+
+    if (current) {
+      finalizeRebind();
       return;
     }
-    const lease = current ?? this.newLeaseRoute({
+
+    const resolvedIceOrPromise = this.resolveIceServers(userId, {
+      userId,
+      serverId: this.hooks.serverId(),
       leaseId: claims.leaseId,
       browserTabId: claims.browserTabId,
-      userId,
-      daemonGeneration: generation,
-      leaseGeneration: claims.leaseGeneration,
-      resumeTicket: ticket.resumeTicket,
-      ticketExpiresAt: ticket.ticketExpiresAt,
-      authorityExpiresAt: now + DIRECT_FILE_TRANSFER_LIMITS.AUTHORITY_TTL_MS,
-      iceServers: this.resolveIceServers(userId).iceServers,
-      socket,
-      lastActivityAt: now,
-      idleExpiresAt: now + DIRECT_FILE_TRANSFER_LIMITS.LEASE_IDLE_TTL_MS,
-      needsRebind: true,
-      prepared: false,
     });
-    if (!current) this.leases.set(lease.leaseId, lease);
-    lease.resumeTicket = ticket.resumeTicket;
-    lease.ticketExpiresAt = ticket.ticketExpiresAt;
-    lease.authorityExpiresAt = now + DIRECT_FILE_TRANSFER_LIMITS.AUTHORITY_TTL_MS;
-    lease.socket = socket;
-    lease.daemonGeneration = generation;
-    // A signed ticket restores only the Server-side route.  Do not accept a
-    // new offer, operation, or status request until this generation has
-    // explicitly acknowledged the rebind on the daemon control link.
-    lease.needsRebind = true;
-    lease.prepared = false;
-    this.touchLease(lease);
-    this.observeLease('rebind_requested');
-    // A reconnecting Server has no right to assume the daemon's old peer is
-    // still present.  LEASE_PREPARE is daemon-only and idempotently creates or
-    // reuses that inert peer; a browser ticket is never forwarded or logged.
-    if (!this.sendLeasePrepare(lease, rebind.requestId, 'rebind')) {
-      this.sendLeaseError(socket, rebind.requestId, DIRECT_FILE_TRANSFER_ERROR.DAEMON_OFFLINE, true);
+    if (isThenable(resolvedIceOrPromise)) {
+      void resolvedIceOrPromise.then(finalizeRebind, () => {
+        if (!this.isSocketAborted(socket)) {
+          this.sendLeaseError(socket, rebind.requestId, DIRECT_FILE_TRANSFER_ERROR.INTERNAL_ERROR, true);
+        }
+      });
+    } else {
+      finalizeRebind(resolvedIceOrPromise);
     }
   }
 
@@ -1274,12 +1397,23 @@ export class DirectFileTransferRouter {
       : mintOpaque(12);
   }
 
-  private resolveIceServers(userId: string): DirectFileTransferIceServerAuthority {
-    try {
-      const configured = this.hooks.iceServers?.(userId);
-      return configured && configured.iceServers.length > 0
+  private resolveIceServers(
+    userId: string,
+    context?: DirectFileTransferIceServerRequestContext,
+  ): Promise<DirectFileTransferIceServerAuthority> | DirectFileTransferIceServerAuthority {
+    const normalize = (configured: DirectFileTransferIceServerAuthority | undefined): DirectFileTransferIceServerAuthority => (
+      configured && configured.iceServers.length > 0
         ? configured
-        : { iceServers: [...DIRECT_FILE_TRANSFER_ICE_SERVERS] };
+        : { iceServers: [...DIRECT_FILE_TRANSFER_ICE_SERVERS] }
+    );
+    try {
+      const configuredOrPromise = this.hooks.iceServers?.(userId, context);
+      if (isThenable(configuredOrPromise)) {
+        return configuredOrPromise
+          .then((configured) => normalize(configured))
+          .catch(() => ({ iceServers: [...DIRECT_FILE_TRANSFER_ICE_SERVERS] }));
+      }
+      return normalize(configuredOrPromise);
     } catch {
       return { iceServers: [...DIRECT_FILE_TRANSFER_ICE_SERVERS] };
     }

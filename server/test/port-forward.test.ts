@@ -25,7 +25,8 @@ import { issueOwnerMachineAuthority } from '../src/share/shared-machine-authorit
 import { createPortForwardRoutes } from '../src/routes/port-forward.js';
 import { WsBridge } from '../src/ws/bridge.js';
 import { InMemoryPortForwardClusterStore } from '../src/ws/port-forward-cluster.js';
-import { PortForwardRouter, defaultPortForwardRouter, type PortForwardBridgeEndpoint } from '../src/ws/port-forward-router.js';
+import { PortForwardRouter, defaultPortForwardRouter, type PortForwardBridgeEndpoint, type PortForwardIceServerRequestContext } from '../src/ws/port-forward-router.js';
+import { __setLoadedEnterpriseServerPluginForTests } from '../src/enterprise-host.js';
 import type { Database } from '../src/db/client.js';
 
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
@@ -2909,5 +2910,86 @@ describe('server port-forward router & HTTP control plane', () => {
 
     const extraKeyRes = validatePortForwardWireMessage({ ...readyBase, seq: 3, unexpectedField: true });
     expect(extraKeyRes).toEqual({ ok: false, error: 'invalid_keys' });
+  });
+
+  it('resolves port-forward ICE servers asynchronously with purpose=port_forward context and falls back cleanly', async () => {
+    const seenContexts: Array<{ userId: string; context?: PortForwardIceServerRequestContext }> = [];
+    const seenPluginContexts: Array<{ purpose: string; serverId?: string; leaseId?: string; routeMode?: string }> = [];
+    const env = await setupTopology({ useDefaultRouter: false });
+
+    try {
+      __setLoadedEnterpriseServerPluginForTests({
+        name: 'pf-ice-test-plugin',
+        schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 0 },
+        registerRoutes() {},
+        async resolveIceServerAuthority(_db, ctx) {
+          seenPluginContexts.push({
+            purpose: ctx.purpose,
+            serverId: ctx.serverId,
+            leaseId: ctx.leaseId,
+            routeMode: ctx.routeMode,
+          });
+          return {
+            iceServers: [`stun:${ctx.purpose}.example.test:3478`],
+          };
+        },
+      });
+
+      const resPlugin = await env.app.request(PORT_FORWARD_API_PATH, {
+        method: 'POST',
+        headers: {
+          'X-Server-Id': env.full1Id,
+          authorization: `Bearer ${env.full1Token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ targetNode: env.full2Id, targetPort: 8123, transport: PORT_FORWARD_TRANSPORT_PREF.AUTO }),
+      });
+      expect(resPlugin.status).toBe(200);
+      const pluginBody = await resPlugin.json() as { tunnel: { tunnelId: string } };
+      expect(
+        env.nodes.full1.engine.listTunnels().find((t) => t.tunnelId === pluginBody.tunnel.tunnelId),
+      ).toBeDefined();
+      expect(seenPluginContexts).toEqual([
+        {
+          purpose: 'port_forward',
+          serverId: env.full1Id,
+          leaseId: pluginBody.tunnel.tunnelId,
+          routeMode: PORT_FORWARD_TRANSPORT_PREF.AUTO,
+        },
+      ]);
+
+      // Verify custom async getIceServers receives full context and falls back cleanly to [] on rejection.
+      env.router.configure({
+        getIceServers: async (userId, context) => {
+          seenContexts.push({ userId, context });
+          if (context?.transportPref === PORT_FORWARD_TRANSPORT_PREF.P2P_ONLY) {
+            throw new Error('simulated async failure');
+          }
+          return ['stun:custom-async-pf.example.test:3478'];
+        },
+      });
+      const resFallback = await env.app.request(PORT_FORWARD_API_PATH, {
+        method: 'POST',
+        headers: {
+          'X-Server-Id': env.full1Id,
+          authorization: `Bearer ${env.full1Token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ targetNode: env.full2Id, targetPort: 8124, transport: PORT_FORWARD_TRANSPORT_PREF.P2P_ONLY }),
+      });
+      expect(resFallback.status).toBe(200);
+      expect(seenContexts.at(-1)).toMatchObject({
+        userId: 'user_a',
+        context: {
+          listenServerId: env.full1Id,
+          targetServerId: env.full2Id,
+          transportPref: PORT_FORWARD_TRANSPORT_PREF.P2P_ONLY,
+        },
+      });
+      expect(seenContexts.at(-1)?.context?.tunnelId).toEqual(expect.any(String));
+      expect(seenContexts.at(-1)?.context?.db).toBeDefined();
+    } finally {
+      __setLoadedEnterpriseServerPluginForTests(null);
+    }
   });
 });

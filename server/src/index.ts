@@ -327,6 +327,8 @@ export function buildEnterpriseHostDeps(options: {
     isEnterpriseSchemaGuardHttpError,
     mapPgUniqueConstraintError,
     nextSessionValidAfter,
+    updateActiveRemoteDesktopIceServers: (params) =>
+      WsBridge.updateActiveRemoteDesktopIceServers(params),
   };
 }
 
