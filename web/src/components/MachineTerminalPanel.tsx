@@ -1518,7 +1518,7 @@ export function MachineTerminalSession({
               keyboardLabel={t('machine_terminal.focus_keyboard', { defaultValue: 'Keyboard' })}
             />
           </div>
-          {!showMobileKeyboard && (
+          {!readOnly && !showMobileKeyboard && (
             <div class="machine-terminal-quick-keys-scroll">
               {MOBILE_QUICK_KEYS.map((item) => (
                 <button

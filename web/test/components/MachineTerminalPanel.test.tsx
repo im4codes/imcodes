@@ -294,6 +294,8 @@ describe('MachineTerminalPanel', () => {
       expect(screen.getByTestId('machine-terminal-status').textContent).toContain('/bin/bash · PID 4242');
     });
     expect(screen.getByTestId(`mock-terminal-view-machine:srv-linux:${openCall.terminalId}`).textContent).toContain('hello world');
+    expect(screen.queryByTestId('machine-terminal-quick-keys')).toBeNull();
+    expect(screen.getByTestId(`mock-terminal-view-machine:srv-linux:${openCall.terminalId}`).getAttribute('data-has-mobile-tap')).toBe('false');
 
     // Input & resize flow through transport
     const latestTransport = capturedTransports[capturedTransports.length - 1]!.transport!;
@@ -2075,7 +2077,10 @@ describe('MachineTerminalPanel', () => {
       const openCalls = fakeWs.openMachineTerminal.mock.calls.map((c) => c[0] as { terminalId: string });
       const [macCall, bsdCall] = openCalls as [{ terminalId: string }, { terminalId: string }];
 
-      // Before OPENED (readOnly=true): virtual keyboard toggle is disabled and cannot open via button or tap
+      // Before OPENED (readOnly=true): virtual keyboard toggle is disabled, quick-key scroll strip is NOT rendered, and tap cannot open
+      const macSessionEl = screen.getByTestId('machine-terminal-session-srv-mac');
+      expect(macSessionEl.querySelector('.machine-terminal-quick-keys-scroll')).toBeNull();
+      expect(Array.from(macSessionEl.querySelectorAll('button')).some((b) => b.textContent === 'Esc')).toBe(false);
       const toggleBtnsPre = screen.getAllByTestId('machine-terminal-virtual-keyboard-btn') as HTMLButtonElement[];
       expect(toggleBtnsPre[0]!.disabled).toBe(true);
       const macTermPre = screen.getByTestId(`mock-terminal-view-machine:srv-mac:${macCall.terminalId}`);
@@ -2102,8 +2107,9 @@ describe('MachineTerminalPanel', () => {
         });
       });
 
-      const macSessionEl = screen.getByTestId('machine-terminal-session-srv-mac');
       const macTermView = screen.getByTestId(`mock-terminal-view-machine:srv-mac:${macCall.terminalId}`);
+      expect(macSessionEl.querySelector('.machine-terminal-quick-keys-scroll')).toBeTruthy();
+      expect(Array.from(macSessionEl.querySelectorAll('button')).some((b) => b.textContent === 'Esc')).toBe(true);
       expect(macTermView.getAttribute('data-mobile-input')).toBe('false');
       expect(macTermView.getAttribute('data-has-mobile-tap')).toBe('true');
 
@@ -2226,7 +2232,7 @@ describe('MachineTerminalPanel', () => {
       expect(bsdBtn('WIN')).toBeTruthy();
       expect(bsdBtn('CTRL').getAttribute('data-modifier-state')).toBeNull();
 
-      // Exited / readOnly transition automatically closes MobileComputerKeyboard
+      // Exited / readOnly transition automatically closes MobileComputerKeyboard, hides quick-key scroll strip, and clears onMobileTap
       act(() => {
         fakeWs.emitMachineEvent(bsdCall.terminalId, {
           type: MACHINE_TERMINAL_MSG.EXIT,
@@ -2235,7 +2241,11 @@ describe('MachineTerminalPanel', () => {
         });
       });
       expect(bsdSessionEl.querySelector('.machine-terminal-mobile-keyboard')).toBeNull();
+      expect(bsdSessionEl.querySelector('.machine-terminal-quick-keys-scroll')).toBeNull();
+      expect(Array.from(bsdSessionEl.querySelectorAll('button')).some((b) => b.textContent === 'Esc')).toBe(false);
       expect(bsdKbToggle.disabled).toBe(true);
+      const bsdTermExited = screen.getByTestId(`mock-terminal-view-machine:srv-bsd:${bsdCall.terminalId}`);
+      expect(bsdTermExited.getAttribute('data-has-mobile-tap')).toBe('false');
 
       // Switching back to active Mac tab and closing virtual keyboard triggers refit & restores onMobileTap while keeping mobileInput=false
       view.rerender(
@@ -2258,6 +2268,33 @@ describe('MachineTerminalPanel', () => {
         while (rafCallbacks.length > 0) rafCallbacks.shift()!(32);
       });
       expect(fitSpy).toHaveBeenCalled();
+
+      // Reconnecting (readOnly=true) on active Mac tab hides quick-key scroll strip and clears onMobileTap until re-opened
+      act(() => {
+        fakeWs.disconnect();
+        fakeWs.emitSessionEvent({ type: 'session.event', event: 'disconnected', reason: 'network_drop' });
+      });
+      expect(macSessionEl.querySelector('.machine-terminal-quick-keys-scroll')).toBeNull();
+      expect(Array.from(macSessionEl.querySelectorAll('button')).some((b) => b.textContent === 'Esc')).toBe(false);
+      expect(macTermView.getAttribute('data-has-mobile-tap')).toBe('false');
+      expect(macKbToggle.disabled).toBe(true);
+      act(() => {
+        fakeWs.connect();
+        fireEvent.click(macSessionEl.querySelector('[data-testid="machine-terminal-reconnect-btn"]')!);
+      });
+      await waitFor(() => expect(fakeWs.openMachineTerminal).toHaveBeenCalledTimes(3));
+      const reconnectCall = fakeWs.openMachineTerminal.mock.calls[2]![0] as { terminalId: string };
+      act(() => {
+        fakeWs.emitMachineEvent(reconnectCall.terminalId, {
+          type: MACHINE_TERMINAL_MSG.OPENED,
+          terminalId: reconnectCall.terminalId,
+          shell: 'zsh',
+          cols: 110,
+          rows: 32,
+        });
+      });
+      expect(macSessionEl.querySelector('.machine-terminal-quick-keys-scroll')).toBeTruthy();
+      expect(Array.from(macSessionEl.querySelectorAll('button')).some((b) => b.textContent === 'Esc')).toBe(true);
 
       view.unmount();
     } finally {
