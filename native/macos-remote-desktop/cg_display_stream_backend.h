@@ -17,6 +17,7 @@
 #ifndef IMCODES_MACOS_REMOTE_DESKTOP_CG_DISPLAY_STREAM_BACKEND_H_
 #define IMCODES_MACOS_REMOTE_DESKTOP_CG_DISPLAY_STREAM_BACKEND_H_
 
+#include <functional>
 #include <memory>
 
 #include "screen_capture_kit_adapter.h"
@@ -32,6 +33,16 @@ namespace imcodes::remote_desktop::macos {
  */
 [[nodiscard]] std::unique_ptr<ScreenCaptureKitBackend>
 CreateCgDisplayStreamBackend();
+
+// Test-only factory that constructs a CgDisplayStreamHandle with a live GCD
+// serial queue and repeat timer (no hardware display required) for ASan/UBSan
+// teardown and re-entrancy tests.
+[[nodiscard]] std::unique_ptr<ScreenCaptureKitBackendStream>
+CreateCgDisplayStreamLifecycleTestStream(
+    ScreenCaptureKitBackendFrameSink frame_sink,
+    ScreenCaptureKitBackendErrorSink error_sink,
+    std::function<void(common::CapturedFrame)>* deliver_seed_frame_out = nullptr,
+    std::function<void()>* trigger_repeat_out = nullptr);
 
 }  // namespace imcodes::remote_desktop::macos
 

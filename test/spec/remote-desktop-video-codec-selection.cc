@@ -136,6 +136,62 @@ void AnOfferWithoutVp9FallsThroughToTheNextBestCodec() {
   Require(first_answered({"AV1"}) == "none", "nothing we can send");
 }
 
+void ReorderAnswerVideoCodecsPrioritizesVp9WithRtxForRawMacs() {
+  // Real MacPro6,1 answer shape where libwebrtc preserved offer order (H264 first).
+  const std::string h264_first_answer =
+      "v=0\r\no=- 3 4 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
+      "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:0\r\n"
+      "m=video 9 UDP/TLS/RTP/SAVPF 109 114 96 97 98 99 100 101 45 46 127 125\r\n"
+      "c=IN IP4 0.0.0.0\r\na=mid:1\r\na=sendonly\r\n"
+      "a=rtpmap:109 H264/90000\r\na=rtpmap:114 rtx/90000\r\na=fmtp:114 apt=109;rtx-time=3000\r\n"
+      "a=rtpmap:96 VP8/90000\r\na=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\n"
+      "a=rtpmap:98 VP9/90000\r\na=fmtp:98 profile-id=0\r\n"
+      "a=rtpmap:99 rtx/90000\r\na=fmtp:99 apt=98\r\n"
+      "a=rtpmap:100 VP9/90000\r\na=fmtp:100 profile-id=2\r\n"
+      "a=rtpmap:101 rtx/90000\r\na=fmtp:101 apt=100\r\n"
+      "a=rtpmap:45 AV1/90000\r\na=rtpmap:46 rtx/90000\r\n"
+      "a=rtpmap:127 red/90000\r\na=rtpmap:125 ulpfec/90000\r\n";
+
+  // Hardware-H264 Mac (raw_allowed == false): leaves H.264 answer untouched.
+  Require(macos::ReorderAnswerVideoCodecs(h264_first_answer, false) == h264_first_answer,
+          "raw_allowed=false must leave H.264-first answer unchanged");
+  Require(macos::ParseAnsweredVideoCodec(
+              macos::ReorderAnswerVideoCodecs(h264_first_answer, false)) ==
+              NegotiatedVideoCodec::kH264,
+          "raw_allowed=false stays H.264");
+
+  // Software-only Mac (raw_allowed == true): moves VP9 (+ apt RTX) first, then VP8 (+ RTX), then H264 (+ RTX).
+  const std::string reordered = macos::ReorderAnswerVideoCodecs(h264_first_answer, true);
+  Require(reordered.find("m=video 9 UDP/TLS/RTP/SAVPF 98 99 100 101 96 97 109 114 45 46 127 125\r\n") !=
+              std::string::npos,
+          "VP9 + RTX pairs must move ahead of VP8 + RTX and H264 + RTX");
+  Require(macos::ParseAnsweredVideoCodec(reordered) == NegotiatedVideoCodec::kVp9,
+          "reordered answer selects VP9");
+
+  // Offer without VP9 selects VP8 first.
+  const std::string no_vp9 = Answer(
+      "m=video 9 UDP/TLS/RTP/SAVPF 109 114 96 97",
+      "a=rtpmap:109 H264/90000\r\na=rtpmap:114 rtx/90000\r\na=fmtp:114 apt=109\r\n"
+      "a=rtpmap:96 VP8/90000\r\na=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\n");
+  const std::string no_vp9_reordered = macos::ReorderAnswerVideoCodecs(no_vp9, true);
+  Require(no_vp9_reordered.find("m=video 9 UDP/TLS/RTP/SAVPF 96 97 109 114\r\n") !=
+              std::string::npos,
+          "offer without VP9 falls through to VP8 + RTX before H264");
+  Require(macos::ParseAnsweredVideoCodec(no_vp9_reordered) == NegotiatedVideoCodec::kVp8,
+          "offer without VP9 negotiates VP8");
+
+  // Offer with only H264 remains valid H264; rejected m=video 0 stays untouched.
+  const std::string h264_only = Answer(
+      "m=video 9 UDP/TLS/RTP/SAVPF 109 114",
+      "a=rtpmap:109 H264/90000\r\na=rtpmap:114 rtx/90000\r\na=fmtp:114 apt=109\r\n");
+  Require(macos::ReorderAnswerVideoCodecs(h264_only, true) == h264_only,
+          "H264-only answer stays unchanged");
+  const std::string rejected = Answer("m=video 0 UDP/TLS/RTP/SAVPF 109 98",
+                                      "a=rtpmap:109 H264/90000\r\na=rtpmap:98 VP9/90000\r\n");
+  Require(macos::ReorderAnswerVideoCodecs(rejected, true) == rejected,
+          "rejected video section stays untouched");
+}
+
 }  // namespace
 
 int main() {
@@ -144,6 +200,7 @@ int main() {
   ANodeWithoutHardwareAnswersVp9ThenVp8ThenH264();
   AHardwareNodeAppliesNoPreferenceAtAll();
   AnOfferWithoutVp9FallsThroughToTheNextBestCodec();
+  ReorderAnswerVideoCodecsPrioritizesVp9WithRtxForRawMacs();
   std::cout << "video codec selection counterfactuals passed\n";
   return 0;
 }

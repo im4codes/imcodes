@@ -65,6 +65,23 @@ describe('macOS SessionCore composition', () => {
       /CreatePeerConnection|RTCPeerConnection|RtpPacket|UdpSocket|TurnClient/,
     );
 
+    // Media callbacks execute on ScreenCaptureKit / CGDisplayStream / VideoToolbox
+    // compressionQueue; synchronous TerminateLocked there self-deadlocks Stop().
+    const onCapturedFrame = source.slice(
+      source.indexOf('void OnCapturedFrame('),
+      source.indexOf('void OnAccessUnit('),
+    );
+    const onAccessUnit = source.slice(
+      source.indexOf('void OnAccessUnit('),
+      source.indexOf('void DispatchLifecycleEvent('),
+    );
+    expect(onCapturedFrame).not.toContain('TerminateLocked(');
+    expect(onAccessUnit).not.toContain('TerminateLocked(');
+    expect(onCapturedFrame).toContain('ScheduleTerminateFromCallbackLocked(');
+    expect(onAccessUnit).toContain('ScheduleTerminateFromCallbackLocked(');
+    expect(onCapturedFrame).toContain('if (frame.capture_time_us <= last_captured_timestamp_us_)');
+    expect(onAccessUnit).toContain('force_next_keyframe_ = true');
+
     const build = read('native/macos-remote-desktop/BUILD.gn');
     const targetStart = build.indexOf('source_set("macos_remote_desktop_session")');
     expect(targetStart).toBeGreaterThanOrEqual(0);
@@ -171,7 +188,7 @@ describe('macOS SessionCore composition', () => {
         // The only stderr allowed is the session's own one-line diagnostics for
         // dropped or refused frames, which the transient-failure case provokes.
         const unexpected = run.stderr.split('\n').filter((line) => line !== ''
-          && !/^macos_remote_desktop_session_(frame_dropped|encode_refused)\b/.test(line));
+          && !/^macos_remote_desktop_session_(frame_dropped|encode_refused|submit_refused)\b/.test(line));
         expect(unexpected).toEqual([]);
       } finally {
         rmSync(directory, { recursive: true, force: true });

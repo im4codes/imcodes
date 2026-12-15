@@ -1378,6 +1378,10 @@ class MacosRemoteDesktopSession::Impl final
   }
 
   bool StartMediaLocked() {
+    if (cleaned_ || terminating_async_)
+      return false;
+    consecutive_encode_failures_ = 0;
+    consecutive_submit_failures_ = 0;
     const common::DisplayTopology* display =
         exposed_topology_.FindDisplay(selected_display_id_);
     if (display == nullptr)
@@ -1486,6 +1490,8 @@ class MacosRemoteDesktopSession::Impl final
     ++audio_request_seq_;
     media_started_ = false;
     force_next_keyframe_ = false;
+    consecutive_encode_failures_ = 0;
+    consecutive_submit_failures_ = 0;
     last_captured_frame_.reset();
     last_captured_epoch_ = 0;
     last_captured_shield_generation_ = 0;
@@ -1548,8 +1554,10 @@ class MacosRemoteDesktopSession::Impl final
     // shield generation are cached so replay can never cross a shield boundary
     // or satisfy post-release freshness without a genuinely new capture.
     const bool shielded = privacy_shielded_.load(std::memory_order_acquire);
-    last_captured_timestamp_us_ =
-        std::max(last_captured_timestamp_us_, frame.capture_time_us);
+    if (frame.capture_time_us <= last_captured_timestamp_us_) {
+      frame.capture_time_us = last_captured_timestamp_us_ + 1;
+    }
+    last_captured_timestamp_us_ = frame.capture_time_us;
     if (shielded) {
       last_captured_frame_.reset();
       last_captured_epoch_ = 0;
@@ -1576,24 +1584,38 @@ class MacosRemoteDesktopSession::Impl final
       std::fprintf(stderr, "macos_remote_desktop_session_encode_refused\n");
     }
     if (consecutive_encode_failures_ >= kMaximumConsecutiveEncodeFailures) {
-      TerminateLocked(Error(TerminalErrorCode::kEncoderUnavailable,
-                            "captured frames could not be encoded"),
-                      MacosSessionEndReason::kAdapterFailure);
+      ScheduleTerminateFromCallbackLocked(
+          Error(TerminalErrorCode::kEncoderUnavailable,
+                "captured frames could not be encoded"),
+          MacosSessionEndReason::kAdapterFailure);
     }
   }
 
   void OnAccessUnit(std::uint64_t epoch, common::H264AccessUnit access_unit) {
     std::unique_lock lock(mutex_, std::try_to_lock);
     if (!lock.owns_lock() || !ActiveLocked() || epoch != media_epoch_ ||
-        !media_started_) {
+        !media_started_ || terminating_async_) {
       return;
     }
     if (!access_unit.IsValid() ||
         !dependencies_.media_sender.Submit(epoch, std::move(access_unit))) {
-      TerminateLocked(Error(TerminalErrorCode::kEncoderUnavailable,
-                            "encoded frame sender rejected access unit"),
-                      MacosSessionEndReason::kAdapterFailure);
+      // Transient backpressure or out-of-order/stale presentation timestamps
+      // recover by dropping the unit and requesting a keyframe. Never invoke
+      // TerminateLocked / encoder.Stop synchronously on VideoToolbox's
+      // compressionQueue, which self-deadlocks VTCompressionSessionCompleteFrames.
+      force_next_keyframe_ = true;
+      if (++consecutive_submit_failures_ == 1) {
+        std::fprintf(stderr, "macos_remote_desktop_session_submit_refused\n");
+      }
+      if (consecutive_submit_failures_ >= kMaximumConsecutiveSubmitFailures) {
+        ScheduleTerminateFromCallbackLocked(
+            Error(TerminalErrorCode::kEncoderUnavailable,
+                  "encoded frame sender rejected access unit"),
+            MacosSessionEndReason::kAdapterFailure);
+      }
+      return;
     }
+    consecutive_submit_failures_ = 0;
   }
 
   void DispatchLifecycleEvent(GraphicalSessionEvent event) {
@@ -1758,6 +1780,22 @@ class MacosRemoteDesktopSession::Impl final
                           ? MacosSessionEndReason::kShutdown
                           : MacosSessionEndReason::kAdapterFailure);
     }
+  }
+
+  void ScheduleTerminateFromCallbackLocked(
+      TerminalError error, MacosSessionEndReason reason) noexcept {
+    if (cleaned_ || terminating_async_)
+      return;
+    terminating_async_ = true;
+    ++media_epoch_;
+    media_started_ = false;
+    DispatchAsync([weak = weak_from_this(), error = std::move(error),
+                   reason]() mutable {
+      if (const auto self = weak.lock()) {
+        std::lock_guard blocking_lock(self->mutex_);
+        self->TerminateLocked(std::move(error), reason);
+      }
+    });
   }
 
   void TerminateLocked(TerminalError error,
@@ -2009,8 +2047,11 @@ class MacosRemoteDesktopSession::Impl final
     return shield;
   }
   static constexpr std::uint32_t kMaximumConsecutiveEncodeFailures = 60;
+  static constexpr std::uint32_t kMaximumConsecutiveSubmitFailures = 60;
   std::uint32_t consecutive_encode_failures_ = 0;
+  std::uint32_t consecutive_submit_failures_ = 0;
   bool reported_frame_mismatch_ = false;
+  bool terminating_async_ = false;
   bool cleaned_ = false;
 };
 

@@ -84,18 +84,26 @@ class FakeCapture final : public common::CaptureAdapter {
     return start_result;
   }
   void Stop() noexcept override {
+    if (in_emit) stop_called_inside_callback = true;
     ++stop_count;
     sink = {};
   }
-  void Emit(common::PixelSize pixels) {
-    if (sink) sink(Frame(pixels));
+  void Emit(common::PixelSize pixels, std::int64_t capture_time_us = 10) {
+    if (!sink) return;
+    in_emit = true;
+    common::CapturedFrame f = Frame(pixels);
+    f.capture_time_us = capture_time_us;
+    sink(std::move(f));
+    in_emit = false;
   }
 
   common::ReadinessState readiness = common::ReadinessState::kReady;
   common::CapturedFrameSink sink;
   std::string started_display;
   int start_count = 0;
-  int stop_count = 0;
+  std::atomic<int> stop_count{0};
+  std::atomic<bool> stop_called_inside_callback{false};
+  bool in_emit = false;
   bool start_result = true;
 };
 
@@ -114,13 +122,16 @@ class FakeEncoder final : public common::EncoderAdapter {
     if (request_keyframe) ++keyframe_request_count;
     last_frame = frame;
     if (!encode_result || !frame.IsValid() || !sink) return false;
+    in_callback = true;
     sink({.bytes = {std::byte{0x01}},
           .presentation_time_us = frame.capture_time_us,
           .profile = configuration.profile,
           .keyframe = encode_count == 1 || request_keyframe});
+    in_callback = false;
     return true;
   }
   void Stop() noexcept override {
+    if (in_callback) stop_called_inside_callback = true;
     ++stop_count;
     sink = {};
   }
@@ -131,7 +142,9 @@ class FakeEncoder final : public common::EncoderAdapter {
   int configure_count = 0;
   int encode_count = 0;
   int keyframe_request_count = 0;
-  int stop_count = 0;
+  std::atomic<int> stop_count{0};
+  std::atomic<bool> stop_called_inside_callback{false};
+  bool in_callback = false;
   bool configure_result = true;
   bool encode_result = true;
   common::CapturedFrame last_frame;
@@ -735,6 +748,16 @@ void TestLifecycleBoundaryPerformsTerminalCleanupOnce() {
           "later wake/Stop cannot revive or duplicate cleanup");
 }
 
+void WaitForTerminal(const macos::MacosRemoteDesktopSession& session,
+                     int timeout_ms = 2'000) {
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(timeout_ms);
+  while (std::chrono::steady_clock::now() < deadline &&
+         session.state() != common::SessionState::kTerminal) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+}
+
 void TestReadinessAndMediaFailuresFailClosed() {
   Fixture not_ready;
   not_ready.readiness_gate.remove_capture = true;
@@ -743,14 +766,62 @@ void TestReadinessAndMediaFailuresFailClosed() {
               not_ready.capture.start_count == 0 && not_ready.sender.start_count == 0,
           "readiness failure must occur before media starts");
 
-  Fixture sender_failure;
-  Require(sender_failure.session.Start(Request()), "sender-failure fixture should start");
-  sender_failure.sender.submit_result = false;
-  sender_failure.capture.Emit({1920, 1080});
-  Require(sender_failure.session.state() == common::SessionState::kTerminal &&
-              sender_failure.session.terminal_error().code ==
-                  common::TerminalErrorCode::kEncoderUnavailable,
-          "pinned sender rejection must be terminal, never custom fallback");
+  // Transient Submit rejections (backpressure or stale timestamp) must drop cleanly,
+  // request a recovery keyframe on the next frame, and keep the live session alive.
+  Fixture transient_sender;
+  const macos::MacosRemoteDesktopStartRequest transient_req = Request();
+  const common::TransportCallbackStamp transient_stamp = StampFor(transient_req);
+  Require(transient_sender.session.Start(transient_req),
+          "transient sender fixture should start");
+  transient_sender.capture.Emit({1920, 1080}, 10);
+  const std::int64_t ts_after_first = transient_sender.sender.last_unit.presentation_time_us;
+  // Simulate StaticRefresh (via kConnected) bumping timestamp, followed by a stale
+  // live capture frame carrying an older timestamp (10).
+  Require(transient_sender.session.OnPeerConnectionState(
+              transient_stamp, common::PeerConnectionState::kConnected,
+              {.unix_ms = 110, .monotonic_ms = 110}),
+          "kConnected static refresh should succeed");
+  const std::int64_t ts_after_refresh = transient_sender.sender.last_unit.presentation_time_us;
+  Require(ts_after_refresh > ts_after_first,
+          "static refresh must advance presentation timestamp");
+  transient_sender.capture.Emit({1920, 1080}, 10);
+  Require(transient_sender.sender.last_unit.presentation_time_us > ts_after_refresh,
+          "live capture frame after StaticRefresh must stay strictly monotonic");
+
+  const int keyframes_before = transient_sender.encoder.keyframe_request_count;
+  transient_sender.sender.submit_result = false;
+  for (int i = 0; i < 5; ++i) {
+    transient_sender.capture.Emit({1920, 1080}, 20 + i);
+  }
+  Require(transient_sender.session.state() != common::SessionState::kTerminal &&
+              !transient_sender.encoder.stop_called_inside_callback.load() &&
+              !transient_sender.capture.stop_called_inside_callback.load(),
+          "transient Submit rejections must not terminate or stop encoder synchronously");
+  Require(transient_sender.encoder.keyframe_request_count > keyframes_before,
+          "Submit rejection must request a recovery keyframe on subsequent frame");
+  transient_sender.sender.submit_result = true;
+  transient_sender.capture.Emit({1920, 1080}, 30);
+  // Resetting consecutive submit failures means another short burst still survives.
+  transient_sender.sender.submit_result = false;
+  for (int i = 0; i < 59; ++i) {
+    transient_sender.capture.Emit({1920, 1080}, 40 + i);
+  }
+  Require(transient_sender.session.state() != common::SessionState::kTerminal,
+          "successful Submit must reset consecutive submit failure counter");
+
+  // Sustained consecutive Submit rejections (>= 60) must terminate asynchronously off
+  // the encoder callback queue so VideoToolbox compressionQueue never self-deadlocks.
+  transient_sender.capture.Emit({1920, 1080}, 200);
+  Require(!transient_sender.encoder.stop_called_inside_callback.load() &&
+              !transient_sender.capture.stop_called_inside_callback.load(),
+          "OnAccessUnit must never call Stop synchronously on callback stack");
+  WaitForTerminal(transient_sender.session);
+  Require(transient_sender.session.state() == common::SessionState::kTerminal &&
+              transient_sender.session.terminal_error().code ==
+                  common::TerminalErrorCode::kEncoderUnavailable &&
+              !transient_sender.encoder.stop_called_inside_callback.load() &&
+              !transient_sender.capture.stop_called_inside_callback.load(),
+          "sustained Submit rejection must fail closed asynchronously with kEncoderUnavailable");
 }
 
 void TestPrivacyShieldReplacesEveryFrameBeforeEncoding() {
@@ -834,10 +905,16 @@ void TestTransientCaptureAndEncodeFailuresDoNotEndSession() {
   Require(fixture.session.state() != common::SessionState::kTerminal,
           "a successful encode resets the refusal run");
   for (int i = 0; i < 2; ++i) fixture.capture.Emit({1920, 1080});
+  Require(!fixture.capture.stop_called_inside_callback.load() &&
+              !fixture.encoder.stop_called_inside_callback.load(),
+          "OnCapturedFrame must never call Stop synchronously on capture callback stack");
+  WaitForTerminal(fixture.session);
   Require(fixture.session.state() == common::SessionState::kTerminal &&
               fixture.session.terminal_error().code ==
-                  common::TerminalErrorCode::kEncoderUnavailable,
-          "a sustained run of encoder refusals ends the session");
+                  common::TerminalErrorCode::kEncoderUnavailable &&
+              !fixture.capture.stop_called_inside_callback.load() &&
+              !fixture.encoder.stop_called_inside_callback.load(),
+          "a sustained run of encoder refusals ends the session asynchronously");
 }
 
 void TestRouteAuthorityActivityModeAndExpiryUseCommonTransportCore() {

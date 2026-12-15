@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <map>
 #include <optional>
+#include <set>
 #include <utility>
 
 namespace imcodes::remote_desktop::macos {
@@ -46,7 +47,34 @@ std::optional<int> ParseInt(std::string_view text) {
 struct VideoSection {
   std::vector<int> payload_order;
   std::map<int, std::string> names;  // payload type -> upper-case codec name
+  std::map<int, int> rtx_apt;        // rtx payload type -> associated media pt
 };
+
+std::optional<int> ParseAptParam(std::string_view params) {
+  std::size_t pos = 0;
+  while (pos < params.size()) {
+    while (pos < params.size() &&
+           (params[pos] == ' ' || params[pos] == '\t' || params[pos] == ';')) {
+      ++pos;
+    }
+    if (pos >= params.size()) break;
+    std::size_t end = params.find(';', pos);
+    std::size_t sp = params.find(' ', pos);
+    if (sp != std::string_view::npos &&
+        (end == std::string_view::npos || sp < end)) {
+      end = sp;
+    }
+    const std::string_view token =
+        params.substr(pos, end == std::string_view::npos ? std::string_view::npos
+                                                         : end - pos);
+    if (token.rfind("apt=", 0) == 0) {
+      return ParseInt(token.substr(4));
+    }
+    if (end == std::string_view::npos) break;
+    pos = end + 1;
+  }
+  return std::nullopt;
+}
 
 std::optional<VideoSection> FirstVideoSection(std::string_view sdp) {
   VideoSection section;
@@ -70,23 +98,38 @@ std::optional<VideoSection> FirstVideoSection(std::string_view sdp) {
       const std::optional<int> port = ParseInt(fields[1]);
       if (!port.has_value() || *port == 0) return std::nullopt;  // rejected
       for (std::size_t i = 3; i < fields.size(); ++i) {
-        if (const std::optional<int> pt = ParseInt(fields[i]))
+        if (const std::optional<int> pt = ParseInt(fields[i])) {
           section.payload_order.push_back(*pt);
+        } else {
+          return std::nullopt;
+        }
       }
       in_video = true;
       found = true;
       continue;
     }
-    if (!in_video || line.rfind("a=rtpmap:", 0) != 0) continue;
-    // a=rtpmap:<pt> <name>/<clock>[/<channels>]
-    const std::string_view rest = line.substr(9);
-    const std::size_t space = rest.find(' ');
-    if (space == std::string_view::npos) continue;
-    const std::optional<int> pt = ParseInt(rest.substr(0, space));
-    if (!pt.has_value()) continue;
-    std::string_view name = rest.substr(space + 1);
-    name = name.substr(0, name.find('/'));
-    section.names[*pt] = Upper(name);
+    if (!in_video) continue;
+    if (line.rfind("a=rtpmap:", 0) == 0) {
+      // a=rtpmap:<pt> <name>/<clock>[/<channels>]
+      const std::string_view rest = line.substr(9);
+      const std::size_t space = rest.find(' ');
+      if (space == std::string_view::npos) continue;
+      const std::optional<int> pt = ParseInt(rest.substr(0, space));
+      if (!pt.has_value()) continue;
+      std::string_view name = rest.substr(space + 1);
+      name = name.substr(0, name.find('/'));
+      section.names[*pt] = Upper(name);
+    } else if (line.rfind("a=fmtp:", 0) == 0) {
+      // a=fmtp:<pt> <params>
+      const std::string_view rest = line.substr(7);
+      const std::size_t space = rest.find(' ');
+      if (space == std::string_view::npos) continue;
+      const std::optional<int> pt = ParseInt(rest.substr(0, space));
+      if (!pt.has_value()) continue;
+      if (const std::optional<int> apt = ParseAptParam(rest.substr(space + 1))) {
+        section.rtx_apt[*pt] = *apt;
+      }
+    }
   }
   if (!found) return std::nullopt;
   return section;
@@ -123,6 +166,107 @@ NegotiatedVideoCodec ParseAnsweredVideoCodec(std::string_view answer_sdp) {
     return NegotiatedVideoCodec::kUnknown;  // a codec this node does not produce
   }
   return NegotiatedVideoCodec::kUnknown;
+}
+
+std::string ReorderAnswerVideoCodecs(std::string_view answer_sdp,
+                                     bool raw_allowed) {
+  if (!raw_allowed || answer_sdp.empty()) return std::string(answer_sdp);
+  const std::optional<VideoSection> section = FirstVideoSection(answer_sdp);
+  if (!section.has_value() || section->payload_order.size() <= 1) {
+    return std::string(answer_sdp);
+  }
+
+  std::set<int> valid_pts(section->payload_order.begin(),
+                          section->payload_order.end());
+  std::map<int, std::vector<int>> rtx_children;
+  std::set<int> attached_rtx;
+  for (const int pt : section->payload_order) {
+    const auto name_it = section->names.find(pt);
+    if (name_it == section->names.end() || name_it->second != "RTX") continue;
+    const auto apt_it = section->rtx_apt.find(pt);
+    if (apt_it == section->rtx_apt.end()) continue;
+    const int parent = apt_it->second;
+    if (parent == pt || valid_pts.find(parent) == valid_pts.end()) continue;
+    const auto parent_name_it = section->names.find(parent);
+    if (parent_name_it != section->names.end() &&
+        IsUtilityCodec(parent_name_it->second)) {
+      continue;
+    }
+    rtx_children[parent].push_back(pt);
+    attached_rtx.insert(pt);
+  }
+
+  struct CodecGroup {
+    int rank = 3;
+    std::vector<int> pts;
+  };
+  std::vector<CodecGroup> groups;
+  groups.reserve(section->payload_order.size());
+  for (const int pt : section->payload_order) {
+    if (attached_rtx.find(pt) != attached_rtx.end()) continue;
+    const auto name_it = section->names.find(pt);
+    const std::string codec_name =
+        name_it != section->names.end() ? name_it->second : std::string{};
+    CodecGroup group;
+    group.rank = AnswerCodecRank(codec_name, true);
+    group.pts.push_back(pt);
+    const auto child_it = rtx_children.find(pt);
+    if (child_it != rtx_children.end()) {
+      for (const int rtx_pt : child_it->second) group.pts.push_back(rtx_pt);
+    }
+    groups.push_back(std::move(group));
+  }
+
+  std::stable_sort(groups.begin(), groups.end(),
+                   [](const CodecGroup& a, const CodecGroup& b) {
+                     return a.rank < b.rank;
+                   });
+
+  std::vector<int> reordered_pts;
+  reordered_pts.reserve(section->payload_order.size());
+  for (const CodecGroup& group : groups) {
+    for (const int pt : group.pts) reordered_pts.push_back(pt);
+  }
+  if (reordered_pts == section->payload_order) {
+    return std::string(answer_sdp);
+  }
+
+  // Locate the first active `m=video ` line and replace only its payload-type
+  // list, preserving the rest of the SDP and exact line endings.
+  std::size_t pos = 0;
+  while (pos < answer_sdp.size()) {
+    const std::size_t nl = answer_sdp.find('\n', pos);
+    const std::size_t line_end = nl == std::string_view::npos ? answer_sdp.size() : nl;
+    std::string_view raw_line = answer_sdp.substr(pos, line_end - pos);
+    std::string_view trimmed = raw_line;
+    while (!trimmed.empty() && (trimmed.back() == '\r' || trimmed.back() == ' ')) {
+      trimmed.remove_suffix(1);
+    }
+    if (trimmed.rfind("m=video ", 0) == 0) {
+      const std::vector<std::string_view> fields = Split(trimmed, ' ');
+      if (fields.size() >= 4) {
+        std::string rebuilt;
+        rebuilt.reserve(answer_sdp.size());
+        rebuilt.append(answer_sdp.substr(0, pos));
+        rebuilt.append(fields[0]);
+        rebuilt.push_back(' ');
+        rebuilt.append(fields[1]);
+        rebuilt.push_back(' ');
+        rebuilt.append(fields[2]);
+        for (const int pt : reordered_pts) {
+          rebuilt.push_back(' ');
+          rebuilt.append(std::to_string(pt));
+        }
+        if (!raw_line.empty() && raw_line.back() == '\r') rebuilt.push_back('\r');
+        rebuilt.append(answer_sdp.substr(line_end));
+        return rebuilt;
+      }
+      break;
+    }
+    if (nl == std::string_view::npos) break;
+    pos = nl + 1;
+  }
+  return std::string(answer_sdp);
 }
 
 }  // namespace imcodes::remote_desktop::macos

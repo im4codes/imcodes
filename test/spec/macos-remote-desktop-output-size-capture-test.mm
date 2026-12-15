@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "cg_display_stream_backend.h"
 #include "screen_capture_kit_adapter.h"
 
 namespace capture = imcodes::remote_desktop::macos;
@@ -410,6 +411,83 @@ bool TestTheDefaultIsBgraAndARunningStreamKeepsItsFormat() {
   return ok && Check(rig.adapter->SetPixelFormat(common::PixelFormat::kNv12), "accepted again once stopped");
 }
 
+bool TestCgDisplayStreamLifecycleTeardownAndReentrancy() {
+  class SeedBytes final : public common::FrameStorage {
+   public:
+    SeedBytes() : bytes_(64, std::byte{0x22}) {}
+    const std::byte* data() const noexcept override { return bytes_.data(); }
+    std::size_t size() const noexcept override { return bytes_.size(); }
+   private:
+    std::vector<std::byte> bytes_;
+  };
+  auto make_seed = []() {
+    return common::CapturedFrame{
+        .encoded_pixels = {4, 4},
+        .pixel_format = common::PixelFormat::kBgra8888,
+        .row_bytes = 16,
+        .capture_time_us = 1000,
+        .color_primaries = common::ColorPrimaries::kBt709,
+        .storage = std::make_shared<SeedBytes>(),
+    };
+  };
+
+  // 1. Concurrent Stop(0) + immediate destruction while repeat callbacks are queued
+  //    must never UAF, call sink after Stop(), or trigger std::terminate().
+  for (int iter = 0; iter < 10; ++iter) {
+    std::atomic<bool> stopped{false};
+    std::atomic<bool> post_stop_delivery{false};
+    std::function<void(common::CapturedFrame)> deliver_seed;
+    std::function<void()> trigger_repeat;
+    auto stream = capture::CreateCgDisplayStreamLifecycleTestStream(
+        [&](common::CapturedFrame) {
+          if (stopped.load(std::memory_order_acquire)) {
+            post_stop_delivery.store(true, std::memory_order_release);
+          }
+        },
+        [](capture::CaptureError) {},
+        &deliver_seed,
+        &trigger_repeat);
+    if (!Check(stream != nullptr && deliver_seed && trigger_repeat,
+               "test stream factory must succeed")) {
+      return false;
+    }
+    deliver_seed(make_seed());
+    trigger_repeat();
+    stream->Stop(0);
+    stopped.store(true, std::memory_order_release);
+    stream.reset();
+    trigger_repeat();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    if (!Check(!post_stop_delivery.load(std::memory_order_acquire),
+               "stopped CGDisplayStreamHandle must never invoke sink after Stop")) {
+      return false;
+    }
+  }
+
+  // 2. Re-entrant Stop() called inside frame_sink on to.aidesk.remote-desktop.cgdisplaystream
+  //    must return immediately without self-deadlocking on dispatch_semaphore_wait.
+  std::unique_ptr<capture::ScreenCaptureKitBackendStream> reentrant_stream;
+  std::atomic<bool> reentrant_stop_finished{false};
+  std::function<void(common::CapturedFrame)> deliver_seed;
+  reentrant_stream = capture::CreateCgDisplayStreamLifecycleTestStream(
+      [&](common::CapturedFrame) {
+        if (reentrant_stream) {
+          reentrant_stream->Stop(2'000);
+          reentrant_stop_finished.store(true, std::memory_order_release);
+        }
+      },
+      [](capture::CaptureError) {},
+      &deliver_seed,
+      nullptr);
+  deliver_seed(make_seed());
+  if (!Check(WaitFor([&] { return reentrant_stop_finished.load(std::memory_order_acquire); }, 2000),
+             "re-entrant Stop() on cgdisplaystream queue must not self-deadlock")) {
+    return false;
+  }
+  reentrant_stream.reset();
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -424,7 +502,8 @@ int main() {
                   TestAStaleStreamNeverFeedsTheNextSession() &&
                   TestAFormatTheBackendCanDeliverReachesEveryStream() &&
                   TestABackendWithoutTheFormatKeepsDeliveringBgra() &&
-                  TestTheDefaultIsBgraAndARunningStreamKeepsItsFormat();
+                  TestTheDefaultIsBgraAndARunningStreamKeepsItsFormat() &&
+                  TestCgDisplayStreamLifecycleTeardownAndReentrancy();
   if (ok) std::cout << "macos output-size capture counterfactuals passed\n";
   return ok ? 0 : 1;
 }

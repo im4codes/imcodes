@@ -48,6 +48,13 @@ void SortByAnswerPreference(std::vector<Codec>& codecs, NameOf name_of,
 [[nodiscard]] NegotiatedVideoCodec ParseAnsweredVideoCodec(
     std::string_view answer_sdp);
 
+// Reorders payload types on the first active m=video line of `answer_sdp` so
+// VP9 (with its associated apt=<pt> RTX), then VP8 (with its RTX), then H.264
+// (with its RTX), then any remaining utility/other codecs appear in order.
+// When `raw_allowed` is false, returns `answer_sdp` unchanged.
+[[nodiscard]] std::string ReorderAnswerVideoCodecs(std::string_view answer_sdp,
+                                                   bool raw_allowed);
+
 }  // namespace imcodes::remote_desktop::macos
 
 #endif  // IMCODES_MACOS_REMOTE_DESKTOP_VIDEO_CODEC_SELECTION_H_

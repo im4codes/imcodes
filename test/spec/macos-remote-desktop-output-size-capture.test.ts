@@ -103,6 +103,17 @@ describe('macOS output-size capture (CGDisplayStream scales in WindowServer)', (
     expect(cg).not.toMatch(/std::vector<std::byte> bytes\(row_bytes \* height\)/);
   });
 
+  it('isolates CGDisplayStream callback lifetime from CgDisplayStreamHandle without raw this capture', () => {
+    expect(cg).toContain('struct CgDisplayStreamCallbackState');
+    expect(cg).toContain('std::shared_ptr<CgDisplayStreamCallbackState> state = state_;');
+    expect(cg).toContain('dispatch_queue_set_specific(queue_, &kCgDisplayStreamQueueKey');
+    expect(cg).toContain('dispatch_get_specific(&kCgDisplayStreamQueueKey)');
+    expect(cg).toContain('state->HandleFrame(status, surface);');
+    expect(cg).toContain('state->RepeatLastFrame();');
+    expect(cg).not.toContain('^{ RepeatLastFrame(); }');
+    expect(cg).not.toMatch(/CGDisplayStreamCreateWithDispatchQueue\([\s\S]*?[^>]HandleFrame\(/);
+  });
+
   it('compiles, links and runs the injected-backend switching fake (darwin only)', async () => {
     if (process.platform !== 'darwin') return;
     const directory = mkdtempSync(resolve(tmpdir(), 'imcodes-macos-output-size-test-'));
@@ -123,6 +134,7 @@ describe('macOS output-size capture (CGDisplayStream scales in WindowServer)', (
         '-I', resolve(ROOT, 'native/macos-remote-desktop'),
         '-I', resolve(ROOT, 'native/remote-desktop-common'),
         resolve(ROOT, 'test/spec/macos-remote-desktop-output-size-capture-test.mm'),
+        resolve(ROOT, 'native/macos-remote-desktop/cg_display_stream_backend.mm'),
         resolve(ROOT, 'native/macos-remote-desktop/screen_capture_kit_adapter.mm'),
         resolve(ROOT, 'native/macos-remote-desktop/screen_capture_kit_limits.cc'),
         resolve(ROOT, 'native/remote-desktop-common/value_types.cc'),

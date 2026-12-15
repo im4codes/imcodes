@@ -115,6 +115,8 @@ describe('macOS raw (libvpx) video path wiring', () => {
       const remote = transport.slice(transport.indexOf('class SetRemoteObserver'));
       expect(remote.indexOf('prepare_answer(*peer)')).toBeLessThan(remote.indexOf('peer->CreateAnswer('));
       const answer = transport.slice(transport.indexOf('class CreateAnswerObserver'), transport.indexOf('class SetRemoteObserver'));
+      expect(answer).toContain('ReorderAnswerVideoCodecs(');
+      expect(answer.indexOf('ReorderAnswerVideoCodecs(')).toBeLessThan(answer.indexOf('on_answer(serialized)'));
       expect(answer.indexOf('on_answer(serialized)')).toBeGreaterThanOrEqual(0);
       expect(answer.indexOf('on_answer(serialized)')).toBeLessThan(answer.indexOf('peer->SetLocalDescription('));
     });

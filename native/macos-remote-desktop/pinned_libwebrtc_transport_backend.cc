@@ -682,6 +682,7 @@ struct NegotiationState {
   bool finished = false;
   bool succeeded = false;
   bool cancelled = false;
+  bool reprioritize_answer = false;
   std::string answer_sdp;
   webrtc::scoped_refptr<webrtc::PeerConnectionInterface> peer;
   // Run on the signaling thread, between SetRemoteDescription and CreateAnswer:
@@ -768,16 +769,32 @@ class CreateAnswerObserver : public webrtc::CreateSessionDescriptionObserver {
     }
     webrtc::scoped_refptr<webrtc::PeerConnectionInterface> peer;
     std::function<void(const std::string&)> on_answer;
+    bool reprioritize_answer = false;
     {
       std::lock_guard lock(state_->mutex);
       if (state_->finished)
         return;
       peer = state_->peer;
       on_answer = state_->on_answer;
+      reprioritize_answer = state_->reprioritize_answer;
     }
     if (peer == nullptr) {
       state_->Fail();
       return;
+    }
+    if (reprioritize_answer) {
+      std::string reordered =
+          ReorderAnswerVideoCodecs(serialized, /*raw_allowed=*/true);
+      if (reordered != serialized) {
+        webrtc::SdpParseError parse_error;
+        std::unique_ptr<webrtc::SessionDescriptionInterface> reparsed =
+            webrtc::CreateSessionDescription(webrtc::SdpType::kAnswer,
+                                             reordered, &parse_error);
+        if (reparsed != nullptr) {
+          answer = std::move(reparsed);
+          serialized = std::move(reordered);
+        }
+      }
     }
     if (on_answer) on_answer(serialized);
     peer->SetLocalDescription(std::move(answer),
@@ -1194,6 +1211,7 @@ class PinnedLibwebrtcTransportBackend final
               [factory = factory_](webrtc::PeerConnectionInterface& peer) {
                 ApplyRawCodecAnswerOrder(peer, *factory);
               };
+          state->reprioritize_answer = true;
         }
         state->on_answer = [raw](const std::string& answer) {
           raw->SetNegotiatedCodec(ParseAnsweredVideoCodec(answer));

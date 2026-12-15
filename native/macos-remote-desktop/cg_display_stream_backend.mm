@@ -126,6 +126,149 @@ class SurfaceStorage final : public common::FrameStorage {
   return copied;
 }
 
+static constexpr std::int64_t kRepeatIntervalUs = 500'000;
+static const int kCgDisplayStreamQueueKey = 0;
+
+struct CgDisplayStreamCallbackState {
+  CgDisplayStreamCallbackState(std::uint32_t max_pending_frames,
+                               common::PixelFormat format,
+                               ScreenCaptureKitBackendFrameSink frame_sink,
+                               ScreenCaptureKitBackendErrorSink error_sink)
+      : max_pending_(max_pending_frames),
+        pixel_format_(format),
+        frame_sink_(std::move(frame_sink)),
+        error_sink_(std::move(error_sink)) {}
+
+  void MarkStoppedAndClearSinks() noexcept {
+    stopped_.store(true, std::memory_order_release);
+    started_.store(false, std::memory_order_release);
+    {
+      std::lock_guard lock(sink_mutex_);
+      frame_sink_ = {};
+      error_sink_ = {};
+    }
+    {
+      std::lock_guard lock(frame_mutex_);
+      failed_ = true;
+    }
+    first_frame_.notify_all();
+  }
+
+  void RepeatLastFrame() {
+    if (stopped_.load(std::memory_order_acquire) ||
+        !started_.load(std::memory_order_acquire) ||
+        last_frame_.storage == nullptr) {
+      return;
+    }
+    const std::int64_t now = NowMicroseconds();
+    if (now - last_delivery_us_ < kRepeatIntervalUs) return;
+    if (pending_.load(std::memory_order_relaxed) >= max_pending_) return;
+    common::CapturedFrame frame = last_frame_;  // shares the immutable storage
+    frame.capture_time_us = now;
+    // Nothing changed on screen: say so, so the encoder can tell that the
+    // picture has settled.
+    frame.repeated_unchanged = true;
+    last_delivery_us_ = now;
+    DeliverFrame(std::move(frame));
+  }
+
+  void HandleFrame(CGDisplayStreamFrameStatus status, IOSurfaceRef surface) {
+    if (stopped_.load(std::memory_order_acquire)) return;
+    if (status == kCGDisplayStreamFrameStatusStopped) return;
+    if (status == kCGDisplayStreamFrameStatusFrameBlank
+        || status == kCGDisplayStreamFrameStatusFrameIdle) {
+      // Not an error and not a frame: the screen simply did not change. The
+      // repeat timer keeps the stream alive.
+      return;
+    }
+    if (surface == nullptr) {
+      Fail("cgdisplaystream_null_surface");
+      return;
+    }
+    // Backpressure: the same bound the SCK path uses. Dropping here is
+    // deliberate -- queueing without a bound turns a slow encoder into
+    // unbounded memory growth on a machine nobody is logged into.
+    if (pending_.load(std::memory_order_relaxed) >= max_pending_) return;
+
+    common::CapturedFrame frame;
+    if (!CopySurface(surface, pixel_format_, &frame) || !frame.IsValid()) {
+      Fail("cgdisplaystream_unreadable_surface");
+      return;
+    }
+    if (stopped_.load(std::memory_order_acquire)) return;
+    {
+      std::lock_guard lock(frame_mutex_);
+      saw_frame_ = true;
+    }
+    first_frame_.notify_all();
+    last_frame_ = frame;
+    last_delivery_us_ = frame.capture_time_us;
+    DeliverFrame(std::move(frame));
+  }
+
+  void DeliverFrame(common::CapturedFrame frame) noexcept {
+    if (stopped_.load(std::memory_order_acquire)) return;
+    ScreenCaptureKitBackendFrameSink sink;
+    {
+      std::lock_guard lock(sink_mutex_);
+      if (stopped_.load(std::memory_order_acquire) || !frame_sink_) return;
+      sink = frame_sink_;
+    }
+    pending_.fetch_add(1, std::memory_order_relaxed);
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
+    try {
+      sink(std::move(frame));
+    } catch (...) {
+    }
+#else
+    sink(std::move(frame));
+#endif
+    pending_.fetch_sub(1, std::memory_order_relaxed);
+  }
+
+  void Fail(const char* code) noexcept {
+    {
+      std::lock_guard lock(frame_mutex_);
+      failed_ = true;
+    }
+    first_frame_.notify_all();
+    if (stopped_.load(std::memory_order_acquire)) return;
+    ScreenCaptureKitBackendErrorSink sink;
+    {
+      std::lock_guard lock(sink_mutex_);
+      if (stopped_.load(std::memory_order_acquire) || !error_sink_) return;
+      sink = error_sink_;
+    }
+    CaptureError error;
+    error.code = CaptureErrorCode::kInvalidFrame;
+    error.detail = code;
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
+    try {
+      sink(std::move(error));
+    } catch (...) {
+    }
+#else
+    sink(std::move(error));
+#endif
+  }
+
+  std::uint32_t max_pending_ = 2;
+  common::PixelFormat pixel_format_ = common::PixelFormat::kBgra8888;
+  std::mutex sink_mutex_;
+  ScreenCaptureKitBackendFrameSink frame_sink_;
+  ScreenCaptureKitBackendErrorSink error_sink_;
+  std::atomic<bool> started_{false};
+  std::atomic<bool> stopped_{false};
+  std::atomic<std::uint32_t> pending_{0};
+  std::mutex frame_mutex_;
+  std::condition_variable first_frame_;
+  bool saw_frame_ = false;
+  bool failed_ = false;
+  // Owned by the serial queue: touched only from HandleFrame, RepeatLastFrame, or queue drain.
+  common::CapturedFrame last_frame_;
+  std::int64_t last_delivery_us_ = 0;
+};
+
 class CgDisplayStreamHandle final : public ScreenCaptureKitBackendStream {
  public:
   CgDisplayStreamHandle(CGDirectDisplayID display,
@@ -133,12 +276,16 @@ class CgDisplayStreamHandle final : public ScreenCaptureKitBackendStream {
                         ScreenCaptureKitBackendFrameSink frame_sink,
                         ScreenCaptureKitBackendErrorSink error_sink)
       : display_(display),
-        max_pending_(configuration.max_pending_frames),
-        pixel_format_(configuration.pixel_format),
-        frame_sink_(std::move(frame_sink)),
-        error_sink_(std::move(error_sink)) {
+        state_(std::make_shared<CgDisplayStreamCallbackState>(
+            configuration.max_pending_frames,
+            configuration.pixel_format,
+            std::move(frame_sink),
+            std::move(error_sink))) {
     queue_ = dispatch_queue_create("to.aidesk.remote-desktop.cgdisplaystream",
                                    DISPATCH_QUEUE_SERIAL);
+    if (queue_ != nullptr) {
+      dispatch_queue_set_specific(queue_, &kCgDisplayStreamQueueKey, state_.get(), nullptr);
+    }
   }
 
   ~CgDisplayStreamHandle() override {
@@ -188,6 +335,7 @@ class CgDisplayStreamHandle final : public ScreenCaptureKitBackendStream {
                            &kCFTypeDictionaryValueCallBacks);
     if (frame_time != nullptr) CFRelease(frame_time);
 
+    std::shared_ptr<CgDisplayStreamCallbackState> state = state_;
     stream_ = CGDisplayStreamCreateWithDispatchQueue(
         display_, width, height,
         nv12 ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
@@ -195,7 +343,7 @@ class CgDisplayStreamHandle final : public ScreenCaptureKitBackendStream {
         properties, queue_,
         ^(CGDisplayStreamFrameStatus status, uint64_t /*display_time*/,
           IOSurfaceRef surface, CGDisplayStreamUpdateRef /*update*/) {
-          HandleFrame(status, surface);
+          state->HandleFrame(status, surface);
         });
     if (properties != nullptr) CFRelease(properties);
     if (stream_ == nullptr) {
@@ -207,7 +355,7 @@ class CgDisplayStreamHandle final : public ScreenCaptureKitBackendStream {
 
   bool Start(std::uint32_t timeout_ms, std::string* error) override {
     (void)timeout_ms;
-    if (stream_ == nullptr) {
+    if (stream_ == nullptr || state_->stopped_.load(std::memory_order_acquire)) {
       if (error != nullptr) *error = "cgdisplaystream_not_created";
       return false;
     }
@@ -215,17 +363,18 @@ class CgDisplayStreamHandle final : public ScreenCaptureKitBackendStream {
       if (error != nullptr) *error = "cgdisplaystream_start_failed";
       return false;
     }
-    started_ = true;
+    stream_started_ = true;
+    state_->started_.store(true, std::memory_order_release);
     StartRepeatTimer();
     return true;
   }
 
   bool WaitForFirstFrame(std::uint32_t timeout_ms, std::string* error) override {
-    std::unique_lock lock(mutex_);
-    const bool arrived = first_frame_.wait_for(
+    std::unique_lock lock(state_->frame_mutex_);
+    const bool arrived = state_->first_frame_.wait_for(
         lock, std::chrono::milliseconds(timeout_ms),
-        [this] { return saw_frame_ || failed_; });
-    if (!arrived || failed_) {
+        [&] { return state_->saw_frame_ || state_->failed_; });
+    if (!arrived || state_->failed_) {
       if (error != nullptr) *error = "cgdisplaystream_no_first_frame";
       return false;
     }
@@ -233,136 +382,102 @@ class CgDisplayStreamHandle final : public ScreenCaptureKitBackendStream {
   }
 
   void Stop(std::uint32_t timeout_ms) noexcept override {
-    if (stream_ == nullptr) return;
+    state_->MarkStoppedAndClearSinks();
     if (repeat_timer_ != nullptr) {
       dispatch_source_cancel(repeat_timer_);
       repeat_timer_ = nullptr;
     }
-    if (started_) {
-      (void)CGDisplayStreamStop(stream_);
-      started_ = false;
-      // The handler may already be executing on the serial queue. Draining it
-      // within the bound is what makes teardown safe: releasing the stream with
-      // a live handler would free the sink out from under it.
-      if (queue_ != nullptr) {
+    if (stream_ != nullptr) {
+      if (stream_started_) {
+        (void)CGDisplayStreamStop(stream_);
+        stream_started_ = false;
+      }
+    }
+    // Always drain `queue_` on first stop (even if not started or stream is null)
+    // unless already running on `queue_` (prevents re-entrant semaphore self-deadlock).
+    if (queue_ != nullptr && !queue_drained_) {
+      std::shared_ptr<CgDisplayStreamCallbackState> state = state_;
+      if (dispatch_get_specific(&kCgDisplayStreamQueueKey) == state.get()) {
+        state->last_frame_ = {};
+        queue_drained_ = true;
+      } else {
         dispatch_semaphore_t drained = dispatch_semaphore_create(0);
-        dispatch_async(queue_, ^{ dispatch_semaphore_signal(drained); });
-        (void)dispatch_semaphore_wait(
+        dispatch_async(queue_, ^{
+          state->last_frame_ = {};
+          dispatch_semaphore_signal(drained);
+        });
+        const long wait_result = dispatch_semaphore_wait(
             drained, dispatch_time(DISPATCH_TIME_NOW,
                                    static_cast<int64_t>(timeout_ms) * NSEC_PER_MSEC));
+        if (wait_result == 0) {
+          queue_drained_ = true;
+        }
         // `drained` is ARC-managed; it is released when this scope ends.
       }
     }
-    CFRelease(stream_);
-    stream_ = nullptr;
+    if (stream_ != nullptr) {
+      CFRelease(stream_);
+      stream_ = nullptr;
+    }
+  }
+
+  void EnableLifecycleTestTimer(
+      std::function<void(common::CapturedFrame)>* deliver_seed_frame_out,
+      std::function<void()>* trigger_repeat_out) {
+    state_->started_.store(true, std::memory_order_release);
+    StartRepeatTimer();
+    std::shared_ptr<CgDisplayStreamCallbackState> state = state_;
+    dispatch_queue_t queue = queue_;
+    if (deliver_seed_frame_out != nullptr) {
+      *deliver_seed_frame_out = [state, queue](common::CapturedFrame frame) {
+        if (queue == nullptr) return;
+        dispatch_async(queue, ^{
+          if (state->stopped_.load(std::memory_order_acquire)) return;
+          state->last_frame_ = frame;
+          state->last_delivery_us_ = frame.capture_time_us;
+          state->DeliverFrame(frame);
+        });
+      };
+    }
+    if (trigger_repeat_out != nullptr) {
+      *trigger_repeat_out = [state, queue]() {
+        if (queue == nullptr) return;
+        dispatch_async(queue, ^{
+          state->last_delivery_us_ = 0;
+          state->RepeatLastFrame();
+        });
+      };
+    }
   }
 
  private:
   static constexpr std::uint32_t kDestructorStopTimeoutMs = 2'000;
 
-  // CGDisplayStream delivers only on change. A static screen -- the lock
-  // screen above all -- then produces no frame at all, the encoder emits
-  // nothing, and the viewer declares the stream dead within seconds.
-  // ScreenCaptureKit keeps a steady cadence; this gives the same guarantee by
-  // re-delivering the last frame while the display is idle. It runs on the
-  // stream's own serial queue, so it never overlaps a real delivery.
-  static constexpr std::int64_t kRepeatIntervalUs = 500'000;
-
   void StartRepeatTimer() {
-    if (queue_ == nullptr || repeat_timer_ != nullptr) return;
+    if (queue_ == nullptr || repeat_timer_ != nullptr ||
+        state_->stopped_.load(std::memory_order_acquire)) {
+      return;
+    }
     repeat_timer_ = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue_);
     if (repeat_timer_ == nullptr) return;
     dispatch_source_set_timer(
         repeat_timer_,
         dispatch_time(DISPATCH_TIME_NOW, kRepeatIntervalUs * NSEC_PER_USEC),
         kRepeatIntervalUs * NSEC_PER_USEC, 50 * NSEC_PER_MSEC);
-    dispatch_source_set_event_handler(repeat_timer_, ^{ RepeatLastFrame(); });
+    std::shared_ptr<CgDisplayStreamCallbackState> state = state_;
+    dispatch_source_set_event_handler(repeat_timer_, ^{
+      state->RepeatLastFrame();
+    });
     dispatch_resume(repeat_timer_);
   }
 
-  void RepeatLastFrame() {
-    if (!started_ || last_frame_.storage == nullptr || !frame_sink_) return;
-    const std::int64_t now = NowMicroseconds();
-    if (now - last_delivery_us_ < kRepeatIntervalUs) return;
-    if (pending_.load(std::memory_order_relaxed) >= max_pending_) return;
-    common::CapturedFrame frame = last_frame_;  // shares the immutable storage
-    frame.capture_time_us = now;
-    // Nothing changed on screen: say so, so the encoder can tell that the
-    // picture has settled.
-    frame.repeated_unchanged = true;
-    last_delivery_us_ = now;
-    pending_.fetch_add(1, std::memory_order_relaxed);
-    frame_sink_(std::move(frame));
-    pending_.fetch_sub(1, std::memory_order_relaxed);
-  }
-
-  void HandleFrame(CGDisplayStreamFrameStatus status, IOSurfaceRef surface) {
-    if (status == kCGDisplayStreamFrameStatusStopped) return;
-    if (status == kCGDisplayStreamFrameStatusFrameBlank
-        || status == kCGDisplayStreamFrameStatusFrameIdle) {
-      // Not an error and not a frame: the screen simply did not change. The
-      // repeat timer keeps the stream alive.
-      return;
-    }
-    if (surface == nullptr) {
-      Fail("cgdisplaystream_null_surface");
-      return;
-    }
-    // Backpressure: the same bound the SCK path uses. Dropping here is
-    // deliberate -- queueing without a bound turns a slow encoder into
-    // unbounded memory growth on a machine nobody is logged into.
-    if (pending_.load(std::memory_order_relaxed) >= max_pending_) return;
-
-    common::CapturedFrame frame;
-    if (!CopySurface(surface, pixel_format_, &frame) || !frame.IsValid()) {
-      Fail("cgdisplaystream_unreadable_surface");
-      return;
-    }
-    {
-      std::lock_guard lock(mutex_);
-      saw_frame_ = true;
-    }
-    first_frame_.notify_all();
-    last_frame_ = frame;
-    last_delivery_us_ = frame.capture_time_us;
-    if (frame_sink_) {
-      pending_.fetch_add(1, std::memory_order_relaxed);
-      frame_sink_(std::move(frame));
-      pending_.fetch_sub(1, std::memory_order_relaxed);
-    }
-  }
-
-  void Fail(const char* code) {
-    {
-      std::lock_guard lock(mutex_);
-      failed_ = true;
-    }
-    first_frame_.notify_all();
-    if (error_sink_) {
-      CaptureError error;
-      error.code = CaptureErrorCode::kInvalidFrame;
-      error.detail = code;
-      error_sink_(std::move(error));
-    }
-  }
-
   CGDirectDisplayID display_ = 0;
-  std::uint32_t max_pending_ = 2;
-  common::PixelFormat pixel_format_ = common::PixelFormat::kBgra8888;
-  ScreenCaptureKitBackendFrameSink frame_sink_;
-  ScreenCaptureKitBackendErrorSink error_sink_;
+  std::shared_ptr<CgDisplayStreamCallbackState> state_;
   dispatch_queue_t queue_ = nullptr;
   CGDisplayStreamRef stream_ = nullptr;
-  bool started_ = false;
-  std::atomic<std::uint32_t> pending_{0};
-  std::mutex mutex_;
-  std::condition_variable first_frame_;
-  bool saw_frame_ = false;
-  bool failed_ = false;
-  // Owned by the serial queue: touched only from HandleFrame and the timer.
+  bool stream_started_ = false;
+  bool queue_drained_ = false;
   dispatch_source_t repeat_timer_ = nullptr;
-  common::CapturedFrame last_frame_;
-  std::int64_t last_delivery_us_ = 0;
 };
 
 class CgDisplayStreamBackend final : public ScreenCaptureKitBackend {
@@ -475,6 +590,19 @@ std::unique_ptr<ScreenCaptureKitBackend> CreateCgDisplayStreamBackend() {
     return nullptr;
   }
   return std::make_unique<CgDisplayStreamBackend>();
+}
+
+std::unique_ptr<ScreenCaptureKitBackendStream>
+CreateCgDisplayStreamLifecycleTestStream(
+    ScreenCaptureKitBackendFrameSink frame_sink,
+    ScreenCaptureKitBackendErrorSink error_sink,
+    std::function<void(common::CapturedFrame)>* deliver_seed_frame_out,
+    std::function<void()>* trigger_repeat_out) {
+  ScreenCaptureKitStreamConfiguration config;
+  auto handle = std::make_unique<CgDisplayStreamHandle>(
+      0, config, std::move(frame_sink), std::move(error_sink));
+  handle->EnableLifecycleTestTimer(deliver_seed_frame_out, trigger_repeat_out);
+  return handle;
 }
 
 }  // namespace imcodes::remote_desktop::macos
