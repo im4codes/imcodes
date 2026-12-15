@@ -1668,4 +1668,147 @@ describePg('collab quota persistence & race safety on real PostgreSQL', () => {
       dateSpy.mockRestore();
     }
   }, 30_000);
+
+  it('never lets non-switching subsession.sync or subsession.sync.batch inherit another writer quota_switch_version for pre-switch delayed observations', async () => {
+    const tSwitch = Date.now() + 150_000;
+    const tPre = tSwitch - 10;
+    const dateSpy = vi.spyOn(Date, 'now').mockReturnValue(tPre);
+    try {
+      await upsertDbSession(db, 's-presw-main', SRC_ID, 'deck_presw_pg_brain', 'pgpresw', 'brain', 'codex-sdk', '/tmp/pgpresw', 'idle');
+      await upsertSubSessionWithResult(db, 'sub-presw-single', SRC_ID, 'codex-sdk', null, '/tmp/pgpresw', 'PreSwSingle', null, null, 'deck_presw_pg_brain');
+      await createSubSessionsBatch(db, [{
+        id: 'sub-presw-batch',
+        serverId: SRC_ID,
+        type: 'codex-sdk',
+        shellBin: null,
+        cwd: '/tmp/pgpresw',
+        label: 'PreSwBatch',
+        ccSessionId: null,
+        parentSession: 'deck_presw_pg_brain',
+      }]);
+
+      let singleArrivedResolve!: () => void;
+      let batchArrivedResolve!: () => void;
+      const singleArrived = new Promise<void>((resolve) => { singleArrivedResolve = resolve; });
+      const batchArrived = new Promise<void>((resolve) => { batchArrivedResolve = resolve; });
+      let singleGateResolve!: () => void;
+      let batchGateResolve!: () => void;
+      const singleGate = new Promise<void>((resolve) => { singleGateResolve = resolve; });
+      const batchGate = new Promise<void>((resolve) => { batchGateResolve = resolve; });
+      let gateSingleInsert = true;
+      let gateBatchInsert = true;
+      let subQuotaUpdates = 0;
+
+      const gatedDb: Database = {
+        exec: (sql) => db.exec(sql),
+        execute: (sql, params) => db.execute(sql, params),
+        queryOne: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T | null> => {
+          if (gateSingleInsert && sql.includes('INSERT INTO sub_sessions')) {
+            gateSingleInsert = false;
+            singleArrivedResolve();
+            await singleGate;
+          }
+          return db.queryOne<T>(sql, params);
+        },
+        transaction: (fn) => db.transaction(fn),
+        withConnection: (fn) => db.withConnection(fn),
+        close: () => db.close(),
+        query: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => {
+          if (gateBatchInsert && sql.includes('INSERT INTO sub_sessions')) {
+            gateBatchInsert = false;
+            batchArrivedResolve();
+            await batchGate;
+          }
+          if (sql.startsWith('UPDATE sub_sessions AS t')) {
+            subQuotaUpdates += 1;
+          }
+          return db.query<T>(sql, params);
+        },
+      } as Database;
+
+      const conn = await attachMockDaemon(SRC_ID, SRC_TOK, gatedDb);
+
+      // 1. Emit delayed codex-sdk quota frames captured at tPre = tSwitch - 10, paused before INSERT INTO sub_sessions.
+      conn.emitRaw({
+        type: 'subsession.sync',
+        id: 'sub-presw-single',
+        sessionType: 'codex-sdk',
+        parentSession: 'deck_presw_pg_brain',
+        cwd: '/tmp/pgpresw',
+        quotaLabel: '7d 77%',
+        quotaMeta: { primary: { usedPercent: 77, windowDurationMins: 10_080 } },
+      });
+      conn.emitRaw({
+        type: 'subsession.sync.batch',
+        items: [{
+          id: 'sub-presw-batch',
+          sessionType: 'codex-sdk',
+          parentSession: 'deck_presw_pg_brain',
+          cwd: '/tmp/pgpresw',
+          quotaLabel: '7d 78%',
+          quotaMeta: { primary: { usedPercent: 78, windowDurationMins: 10_080 } },
+        }],
+      });
+
+      await Promise.all([singleArrived, batchArrived]);
+
+      // 2. External writer switches codex-sdk -> claude-code-sdk at tSwitch - 5, then back to codex-sdk at tSwitch.
+      dateSpy.mockReturnValue(tSwitch - 5);
+      await updateSubSession(db, 'sub-presw-single', SRC_ID, { type: 'claude-code-sdk' });
+      await updateSubSession(db, 'sub-presw-batch', SRC_ID, { type: 'claude-code-sdk' });
+      dateSpy.mockReturnValue(tSwitch);
+      await updateSubSession(db, 'sub-presw-single', SRC_ID, { type: 'codex-sdk' });
+      await updateSubSession(db, 'sub-presw-batch', SRC_ID, { type: 'codex-sdk' });
+
+      // 3. Release paused non-switching upserts; neither may inherit switch privilege nor overwrite quota or consume quota_switch_version.
+      singleGateResolve();
+      batchGateResolve();
+      for (let i = 0; i < 60; i++) {
+        if (subQuotaUpdates >= 2) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      await new Promise((r) => setTimeout(r, 50));
+      expect(subQuotaUpdates).toBeGreaterThanOrEqual(2);
+
+      const singleMid = await getSubSessionById(db, 'sub-presw-single', SRC_ID);
+      const batchMid = await getSubSessionById(db, 'sub-presw-batch', SRC_ID);
+      expect(singleMid?.quota_label).toBeNull();
+      expect(batchMid?.quota_label).toBeNull();
+      expect(Number(singleMid?.quota_updated_at)).toBe(tSwitch);
+      expect(Number(batchMid?.quota_updated_at)).toBe(tSwitch);
+      expect(Number(singleMid?.quota_switch_version)).toBe(tSwitch);
+      expect(Number(batchMid?.quota_switch_version)).toBe(tSwitch);
+
+      // 4. Genuine post-switch tSwitch frames still commit cleanly and consume quota_switch_version.
+      const genuine = await updateSubSessionsQuotaBatch(db, SRC_ID, [
+        {
+          key: 'sub-presw-single',
+          quotaLabel: '7d 12%',
+          quotaUsageLabel: null,
+          quotaMeta: { primary: { usedPercent: 12, windowDurationMins: 10_080 } },
+          quotaUpdatedAt: tSwitch,
+          expectedAgentType: 'codex-sdk',
+        },
+        {
+          key: 'sub-presw-batch',
+          quotaLabel: '7d 13%',
+          quotaUsageLabel: null,
+          quotaMeta: { primary: { usedPercent: 13, windowDurationMins: 10_080 } },
+          quotaUpdatedAt: tSwitch,
+          expectedAgentType: 'codex-sdk',
+        },
+      ]);
+      expect(Array.from(genuine ?? []).sort()).toEqual(['sub-presw-batch', 'sub-presw-single']);
+      const singleEnd = await getSubSessionById(db, 'sub-presw-single', SRC_ID);
+      const batchEnd = await getSubSessionById(db, 'sub-presw-batch', SRC_ID);
+      expect(singleEnd?.quota_label).toBe('7d 12%');
+      expect(batchEnd?.quota_label).toBe('7d 13%');
+      expect(Number(singleEnd?.quota_updated_at)).toBe(tSwitch + 1);
+      expect(Number(batchEnd?.quota_updated_at)).toBe(tSwitch + 1);
+      expect(singleEnd?.quota_switch_version).toBeNull();
+      expect(batchEnd?.quota_switch_version).toBeNull();
+    } finally {
+      dateSpy.mockRestore();
+    }
+  }, 30_000);
 });

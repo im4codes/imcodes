@@ -2201,7 +2201,7 @@ export async function upsertSubSessionWithResult(
         transportConfigVersion: committedVersion,
         quotaUpdatedAt: committedQuotaUpdatedAt,
         quotaEmpty: committed.quota_label == null && committed.quota_usage_label == null && committed.quota_meta == null,
-        switchedOrReopened: committedSwitchVersion !== null && committedQuotaUpdatedAt !== null && committedQuotaUpdatedAt === committedSwitchVersion,
+        switchedOrReopened: committedSwitchVersion !== null && committedQuotaUpdatedAt !== null && committedQuotaUpdatedAt === committedVersion && committedQuotaUpdatedAt === committedSwitchVersion,
       }
     : null;
 
@@ -2372,7 +2372,7 @@ export async function createSubSessionsBatch(
         transportConfigVersion: version,
         quotaUpdatedAt,
         quotaEmpty: row.quota_label == null && row.quota_usage_label == null && row.quota_meta == null,
-        switchedOrReopened: switchVersion !== null && quotaUpdatedAt !== null && quotaUpdatedAt === switchVersion,
+        switchedOrReopened: switchVersion !== null && quotaUpdatedAt !== null && quotaUpdatedAt === version && quotaUpdatedAt === switchVersion,
       });
     }
     return confirmedById;
