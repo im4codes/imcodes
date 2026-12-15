@@ -480,6 +480,7 @@ xdpyinfo() {
       // Keep all conditions, command status, loops, heredocs and set -e intact.
       // The owned root is validated above; no host path is opened for writing.
       const relocated = source.replaceAll('/etc/', '${FIXTURE_ROOT}/etc/')
+        .replaceAll('/run/', '${FIXTURE_ROOT}/run/')
         .replaceAll('/usr/local/', '${FIXTURE_ROOT}/usr/local/')
         .replaceAll('/usr/share/', '${FIXTURE_ROOT}/usr/share/')
         .replaceAll('"$EUID"', '"$FIXTURE_EUID"')

@@ -1402,6 +1402,8 @@ AT_SPI_PID=""
 XFCE_PID=""
 OWNED_BUS_SOCKET=""
 OWNED_BUS_SOCKET_ID=""
+OWNED_PRIVATE_SOCKET=""
+OWNED_PRIVATE_SOCKET_ID=""
 CLEANUP_DONE=0
 
 validate_safe_runtime_dir() {
@@ -1427,32 +1429,65 @@ else
 fi
 
 cleanup_owned_bus_socket() {
-  [[ -n "\$OWNED_BUS_SOCKET" && -n "\$OWNED_BUS_SOCKET_ID" ]] || return 0
-  if [[ -S "\$OWNED_BUS_SOCKET" && ! -L "\$OWNED_BUS_SOCKET" ]]; then
-    local cur_id=""
-    cur_id="\$(stat -c '%d:%i:%u' "\$OWNED_BUS_SOCKET" 2>/dev/null || true)"
-    if [[ "\$cur_id" == "\$OWNED_BUS_SOCKET_ID" ]]; then
-      rm -f "\$OWNED_BUS_SOCKET" 2>/dev/null || true
+  if [[ -n "\$OWNED_BUS_SOCKET" && -n "\$OWNED_BUS_SOCKET_ID" ]]; then
+    if [[ -S "\$OWNED_BUS_SOCKET" && ! -L "\$OWNED_BUS_SOCKET" ]]; then
+      local cur_id=""
+      cur_id="\$(stat -c '%d:%i:%u' "\$OWNED_BUS_SOCKET" 2>/dev/null || true)"
+      if [[ "\$cur_id" == "\$OWNED_BUS_SOCKET_ID" ]]; then
+        rm -f "\$OWNED_BUS_SOCKET" 2>/dev/null || true
+      fi
+    fi
+  fi
+  if [[ -n "\$OWNED_PRIVATE_SOCKET" ]]; then
+    if [[ -S "\$OWNED_PRIVATE_SOCKET" && ! -L "\$OWNED_PRIVATE_SOCKET" ]]; then
+      local priv_id="" cur_uid=""
+      if [[ -n "\$OWNED_PRIVATE_SOCKET_ID" ]]; then
+        priv_id="\$(stat -c '%d:%i:%u' "\$OWNED_PRIVATE_SOCKET" 2>/dev/null || true)"
+        if [[ "\$priv_id" == "\$OWNED_PRIVATE_SOCKET_ID" ]]; then
+          rm -f "\$OWNED_PRIVATE_SOCKET" 2>/dev/null || true
+        fi
+      else
+        cur_uid="\$(id -u 2>/dev/null || true)"
+        priv_id="\$(stat -c '%u' "\$OWNED_PRIVATE_SOCKET" 2>/dev/null || true)"
+        if [[ -n "\$cur_uid" && "\$priv_id" == "\$cur_uid" ]]; then
+          rm -f "\$OWNED_PRIVATE_SOCKET" 2>/dev/null || true
+        fi
+      fi
     fi
   fi
   OWNED_BUS_SOCKET=""
   OWNED_BUS_SOCKET_ID=""
+  OWNED_PRIVATE_SOCKET=""
+  OWNED_PRIVATE_SOCKET_ID=""
+}
+
+cleanup_failed_dbus_start() {
+  if [[ -n "\$DBUS_DAEMON_PID" ]]; then
+    kill "\$DBUS_DAEMON_PID" 2>/dev/null || true
+    wait "\$DBUS_DAEMON_PID" 2>/dev/null || true
+    DBUS_DAEMON_PID=""
+  fi
+  cleanup_owned_bus_socket
 }
 
 cleanup_session_processes() {
   [[ "\$CLEANUP_DONE" -eq 0 ]] || return 0
   CLEANUP_DONE=1
+  trap '' TERM INT
   if [[ -n "\$XFCE_PID" ]]; then
     kill "\$XFCE_PID" 2>/dev/null || true
     wait "\$XFCE_PID" 2>/dev/null || true
+    XFCE_PID=""
   fi
   if [[ -n "\$AT_SPI_PID" ]]; then
     kill "\$AT_SPI_PID" 2>/dev/null || true
     wait "\$AT_SPI_PID" 2>/dev/null || true
+    AT_SPI_PID=""
   fi
   if [[ -n "\$DBUS_DAEMON_PID" ]]; then
     kill "\$DBUS_DAEMON_PID" 2>/dev/null || true
     wait "\$DBUS_DAEMON_PID" 2>/dev/null || true
+    DBUS_DAEMON_PID=""
   fi
   cleanup_owned_bus_socket
 }
@@ -1481,6 +1516,7 @@ probe_dbus_socket_state() {
 
 start_fixed_xdg_dbus_daemon() {
   command -v dbus-daemon >/dev/null 2>&1 || return 1
+  command -v ln >/dev/null 2>&1 || return 1
   validate_safe_runtime_dir "\${XDG_RUNTIME_DIR:-}" || return 1
   local cur_uid=""
   cur_uid="\$(id -u 2>/dev/null || true)"
@@ -1519,47 +1555,77 @@ start_fixed_xdg_dbus_daemon() {
     fi
   fi
 
-  local daemon_pid=""
-  dbus-daemon --session --nofork --address="unix:path=\${bus_socket}" >/dev/null 2>&1 &
-  daemon_pid=\$!
+  # Bind dbus-daemon to an exclusive per-launch private socket in \$XDG_RUNTIME_DIR, then atomically
+  # publish it at \$XDG_RUNTIME_DIR/bus via non-overwriting hard link (ln -P -T) after chmod 0600.
+  # Thus dbus-daemon only unlinks its private path on exit and never deletes a replacement bus.
+  local private_sock="" try_n=0 candidate=""
+  for try_n in 0 1 2 3 4; do
+    if [[ "\$try_n" -eq 0 ]]; then
+      candidate="\${XDG_RUNTIME_DIR}/.b\$\$"
+    else
+      candidate="\${XDG_RUNTIME_DIR}/.b\$\$.\${try_n}"
+    fi
+    if [[ ! -e "\$candidate" && ! -L "\$candidate" ]]; then
+      private_sock="\$candidate"
+      break
+    fi
+  done
+  [[ -n "\$private_sock" && \${#private_sock} -le 107 ]] || return 1
+
+  OWNED_PRIVATE_SOCKET="\$private_sock"
+  OWNED_PRIVATE_SOCKET_ID=""
+  dbus-daemon --session --nofork --address="unix:path=\${private_sock}" >/dev/null 2>&1 &
+  DBUS_DAEMON_PID=\$!
 
   local _wait_i=0 ready=0
   for _wait_i in \$(seq 1 40); do
-    if [[ -S "\$bus_socket" && ! -L "\$bus_socket" ]]; then
+    if [[ -S "\$private_sock" && ! -L "\$private_sock" ]]; then
       ready=1
       break
     fi
-    if ! kill -0 "\$daemon_pid" 2>/dev/null; then
+    if ! kill -0 "\$DBUS_DAEMON_PID" 2>/dev/null; then
       break
     fi
     sleep 0.05
   done
   if [[ "\$ready" -ne 1 ]]; then
-    kill "\$daemon_pid" 2>/dev/null || true
-    wait "\$daemon_pid" 2>/dev/null || true
+    cleanup_failed_dbus_start
     return 1
   fi
 
   local created_id="" created_mode=""
-  created_id="\$(stat -c '%d:%i:%u' "\$bus_socket" 2>/dev/null || true)"
+  created_id="\$(stat -c '%d:%i:%u' "\$private_sock" 2>/dev/null || true)"
   if [[ -z "\$created_id" || "\${created_id##*:}" != "\$cur_uid" ]]; then
-    kill "\$daemon_pid" 2>/dev/null || true
-    wait "\$daemon_pid" 2>/dev/null || true
+    cleanup_failed_dbus_start
+    return 1
+  fi
+  OWNED_PRIVATE_SOCKET_ID="\$created_id"
+
+  chmod 0600 "\$private_sock" 2>/dev/null || true
+  created_mode="\$(stat -c '%a' "\$private_sock" 2>/dev/null || true)"
+  if [[ ! "\$created_mode" =~ ^0*600\$ ]]; then
+    cleanup_failed_dbus_start
+    return 1
+  fi
+
+  if [[ -e "\$bus_socket" || -L "\$bus_socket" ]]; then
+    cleanup_failed_dbus_start
+    return 1
+  fi
+  if ! ln -P -T "\$private_sock" "\$bus_socket" 2>/dev/null; then
+    cleanup_failed_dbus_start
+    return 1
+  fi
+
+  local published_id=""
+  published_id="\$(stat -c '%d:%i:%u' "\$bus_socket" 2>/dev/null || true)"
+  if [[ -z "\$published_id" || "\$published_id" != "\$created_id" ]]; then
+    cleanup_failed_dbus_start
     return 1
   fi
 
   OWNED_BUS_SOCKET="\$bus_socket"
-  OWNED_BUS_SOCKET_ID="\$created_id"
-  chmod 0600 "\$bus_socket" 2>/dev/null || true
-  created_mode="\$(stat -c '%a' "\$bus_socket" 2>/dev/null || true)"
-  if [[ ! "\$created_mode" =~ ^0*600\$ ]]; then
-    kill "\$daemon_pid" 2>/dev/null || true
-    wait "\$daemon_pid" 2>/dev/null || true
-    cleanup_owned_bus_socket
-    return 1
-  fi
-
-  DBUS_DAEMON_PID="\$daemon_pid"
+  OWNED_BUS_SOCKET_ID="\$published_id"
   export DBUS_SESSION_BUS_ADDRESS="unix:path=\${bus_socket}"
   return 0
 }
