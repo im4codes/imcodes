@@ -200,25 +200,33 @@ class Nv12GpuPool final
                        ID3D11VideoDevice* video_device,
                        ID3D11VideoProcessorEnumerator* vp_enum,
                        int width,
-                       int height) {
+                       int height,
+                       bool allow_stub_without_video_device = false) {
     const int even_width = width & ~1;
     const int even_height = height & ~1;
-    if (!device || !video_device || !vp_enum || even_width < 2 ||
-        even_height < 2) {
+    if (!device || even_width < 2 || even_height < 2) {
+      return {};
+    }
+    if (!allow_stub_without_video_device && (!video_device || !vp_enum)) {
       return {};
     }
     std::lock_guard<std::mutex> lock(mutex_);
     if (device_.Get() != device || width_ != even_width ||
-        height_ != even_height) {
+        height_ != even_height ||
+        stub_mode_ != allow_stub_without_video_device) {
       slots_.clear();
       device_ = device;
       width_ = even_width;
       height_ = even_height;
+      stub_mode_ = allow_stub_without_video_device;
       ++generation_;
     }
     for (size_t index = 0; index < slots_.size(); ++index) {
+      const bool has_required_view =
+          allow_stub_without_video_device ||
+          static_cast<bool>(slots_[index].output_view);
       if (!slots_[index].in_use && slots_[index].texture &&
-          slots_[index].output_view) {
+          has_required_view) {
         slots_[index].in_use = true;
         return {slots_[index].texture, slots_[index].output_view, index,
                 generation_};
@@ -228,7 +236,8 @@ class Nv12GpuPool final
       ComPtr<ID3D11Texture2D> texture;
       ComPtr<ID3D11VideoProcessorOutputView> output_view;
       if (!CreateSlotResources(device, video_device, vp_enum, even_width,
-                               even_height, &texture, &output_view)) {
+                               even_height, allow_stub_without_video_device,
+                               &texture, &output_view)) {
         return {};
       }
       slots_.push_back({texture, output_view, true});
@@ -273,6 +282,7 @@ class Nv12GpuPool final
       ID3D11VideoProcessorEnumerator* vp_enum,
       int width,
       int height,
+      bool allow_stub_without_video_device,
       ComPtr<ID3D11Texture2D>* out_texture,
       ComPtr<ID3D11VideoProcessorOutputView>* out_view) {
     D3D11_TEXTURE2D_DESC desc{};
@@ -288,7 +298,21 @@ class Nv12GpuPool final
     desc.MiscFlags = 0;
     ComPtr<ID3D11Texture2D> texture;
     if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture))) {
-      return false;
+      if (!allow_stub_without_video_device) {
+        return false;
+      }
+      // On headless WARP devices without NV12 render-target texture support,
+      // test-stub mode falls back to BGRA so pooled ID3D11Texture2D /
+      // MFCreateDXGISurfaceBuffer / Nv12SampleLease lifecycle still runs real.
+      desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+      if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture))) {
+        return false;
+      }
+    }
+    if (allow_stub_without_video_device) {
+      *out_texture = std::move(texture);
+      out_view->Reset();
+      return true;
     }
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC view_desc{};
     view_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
@@ -307,6 +331,7 @@ class Nv12GpuPool final
   ComPtr<ID3D11Device> device_;
   int width_ = 0;
   int height_ = 0;
+  bool stub_mode_ = false;
   uint64_t generation_ = 0;
   std::vector<Slot> slots_;
 };
@@ -1155,6 +1180,7 @@ void MfH264Encoder::ResetD3D11PipelineLocked() {
   d3d_vp_dst_width_ = 0;
   d3d_vp_dst_height_ = 0;
   d3d11_zero_copy_active_ = false;
+  d3d_vp_stub_active_ = false;
 }
 
 bool MfH264Encoder::EnsureVideoProcessorForDeviceLocked(
@@ -1168,16 +1194,46 @@ bool MfH264Encoder::EnsureVideoProcessorForDeviceLocked(
       dst_width < 2 || dst_height < 2) {
     return false;
   }
+  const bool allow_stub =
+      test_hooks_ && test_hooks_->allow_d3d11_video_processor_stub_for_test;
+  const bool has_real_vp = d3d_video_device_ && d3d_video_context_ &&
+                           d3d_vp_enum_ && d3d_vp_;
+  const bool has_stub_vp = d3d_vp_stub_active_ && allow_stub;
   if (d3d_device_.Get() == device && d3d_context_.Get() == context &&
-      d3d_video_device_ && d3d_video_context_ && d3d_vp_enum_ && d3d_vp_ &&
       nv12_gpu_pool_ && d3d_vp_src_width_ == source_width &&
       d3d_vp_src_height_ == source_height && d3d_vp_dst_width_ == dst_width &&
-      d3d_vp_dst_height_ == dst_height) {
+      d3d_vp_dst_height_ == dst_height && (has_real_vp || has_stub_vp)) {
+    if (FAILED(device->GetDeviceRemovedReason()) ||
+        !EnsureD3D11MultithreadProtected(context)) {
+      return false;
+    }
     return true;
   }
 
+  auto try_activate_stub = [&]() -> bool {
+    if (!allow_stub) return false;
+    if (FAILED(device->GetDeviceRemovedReason()) ||
+        !EnsureD3D11MultithreadProtected(context)) {
+      return false;
+    }
+    d3d_vp_.Reset();
+    d3d_vp_enum_.Reset();
+    d3d_video_context_.Reset();
+    d3d_video_device_.Reset();
+    d3d_device_ = device;
+    d3d_context_ = context;
+    d3d_vp_stub_active_ = true;
+    if (!nv12_gpu_pool_) nv12_gpu_pool_ = std::make_shared<Nv12GpuPool>();
+    d3d_vp_src_width_ = source_width;
+    d3d_vp_src_height_ = source_height;
+    d3d_vp_dst_width_ = dst_width;
+    d3d_vp_dst_height_ = dst_height;
+    return true;
+  };
+
   d3d_vp_.Reset();
   d3d_vp_enum_.Reset();
+  d3d_vp_stub_active_ = false;
   if (d3d_device_.Get() != device || d3d_context_.Get() != context ||
       !d3d_video_device_ || !d3d_video_context_) {
     if (FAILED(device->GetDeviceRemovedReason()) ||
@@ -1193,7 +1249,7 @@ bool MfH264Encoder::EnsureVideoProcessorForDeviceLocked(
         !d3d_video_context_) {
       d3d_video_context_.Reset();
       d3d_video_device_.Reset();
-      return false;
+      return try_activate_stub();
     }
     d3d_device_ = device;
     d3d_context_ = context;
@@ -1215,7 +1271,7 @@ bool MfH264Encoder::EnsureVideoProcessorForDeviceLocked(
           &content_desc, &d3d_vp_enum_)) ||
       !d3d_vp_enum_) {
     d3d_vp_enum_.Reset();
-    return false;
+    return try_activate_stub();
   }
   UINT input_support = 0;
   UINT output_support = 0;
@@ -1226,14 +1282,14 @@ bool MfH264Encoder::EnsureVideoProcessorForDeviceLocked(
                                                      &output_support)) ||
       !(output_support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT)) {
     d3d_vp_enum_.Reset();
-    return false;
+    return try_activate_stub();
   }
   if (FAILED(d3d_video_device_->CreateVideoProcessor(d3d_vp_enum_.Get(), 0,
                                                      &d3d_vp_)) ||
       !d3d_vp_) {
     d3d_vp_.Reset();
     d3d_vp_enum_.Reset();
-    return false;
+    return try_activate_stub();
   }
 
   const RECT src_rect{0, 0, source_width, source_height};
@@ -1428,8 +1484,14 @@ bool MfH264Encoder::ConvertD3D11FrameLocked(
     IMFSample** output,
     bool* device_lost) {
   if (device_lost) *device_lost = false;
-  if (!output || !d3d11_zero_copy_active_ || !d3d_device_ || !d3d_video_device_ ||
-      !d3d_video_context_ || !d3d_vp_enum_ || !d3d_vp_ || !nv12_gpu_pool_) {
+  const bool stub_active =
+      d3d_vp_stub_active_ && test_hooks_ &&
+      test_hooks_->allow_d3d11_video_processor_stub_for_test;
+  if (!output || !d3d11_zero_copy_active_ || !d3d_device_ || !nv12_gpu_pool_) {
+    return false;
+  }
+  if (!stub_active &&
+      (!d3d_video_device_ || !d3d_video_context_ || !d3d_vp_enum_ || !d3d_vp_)) {
     return false;
   }
   *output = nullptr;
@@ -1443,8 +1505,10 @@ bool MfH264Encoder::ConvertD3D11FrameLocked(
 
   Nv12GpuPool::AcquiredSlot nv12_slot = nv12_gpu_pool_->Acquire(
       d3d_device_.Get(), d3d_video_device_.Get(), d3d_vp_enum_.Get(), width_,
-      height_);
-  if (!nv12_slot.texture || !nv12_slot.output_view) return false;
+      height_, stub_active);
+  if (!nv12_slot.texture || (!stub_active && !nv12_slot.output_view)) {
+    return false;
+  }
 
   // Bind the pool slot lifetime to a single RAII lease immediately so any
   // early return cleanly frees the NV12 slot without double-release.
@@ -1452,33 +1516,36 @@ bool MfH264Encoder::ConvertD3D11FrameLocked(
   lease.Attach(new Nv12SampleLease(nv12_gpu_pool_, nv12_slot.slot_index,
                                    nv12_slot.generation));
 
-  D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input_view_desc{};
-  input_view_desc.FourCC = 0;
-  input_view_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-  input_view_desc.Texture2D.MipSlice = 0;
-  input_view_desc.Texture2D.ArraySlice = 0;
-  ComPtr<ID3D11VideoProcessorInputView> input_view;
-  HRESULT hr = d3d_video_device_->CreateVideoProcessorInputView(
-      frame_texture, d3d_vp_enum_.Get(), &input_view_desc, &input_view);
-  if (FAILED(hr) || !input_view) {
-    if (IsDeviceRemovedError(hr) ||
-        FAILED(frame_device->GetDeviceRemovedReason())) {
-      if (device_lost) *device_lost = true;
+  HRESULT hr = S_OK;
+  if (!stub_active) {
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input_view_desc{};
+    input_view_desc.FourCC = 0;
+    input_view_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+    input_view_desc.Texture2D.MipSlice = 0;
+    input_view_desc.Texture2D.ArraySlice = 0;
+    ComPtr<ID3D11VideoProcessorInputView> input_view;
+    hr = d3d_video_device_->CreateVideoProcessorInputView(
+        frame_texture, d3d_vp_enum_.Get(), &input_view_desc, &input_view);
+    if (FAILED(hr) || !input_view) {
+      if (IsDeviceRemovedError(hr) ||
+          FAILED(frame_device->GetDeviceRemovedReason())) {
+        if (device_lost) *device_lost = true;
+      }
+      return false;
     }
-    return false;
-  }
 
-  D3D11_VIDEO_PROCESSOR_STREAM stream{};
-  stream.Enable = TRUE;
-  stream.pInputSurface = input_view.Get();
-  hr = d3d_video_context_->VideoProcessorBlt(
-      d3d_vp_.Get(), nv12_slot.output_view.Get(), 0, 1, &stream);
-  if (FAILED(hr)) {
-    if (IsDeviceRemovedError(hr) ||
-        FAILED(frame_device->GetDeviceRemovedReason())) {
-      if (device_lost) *device_lost = true;
+    D3D11_VIDEO_PROCESSOR_STREAM stream{};
+    stream.Enable = TRUE;
+    stream.pInputSurface = input_view.Get();
+    hr = d3d_video_context_->VideoProcessorBlt(
+        d3d_vp_.Get(), nv12_slot.output_view.Get(), 0, 1, &stream);
+    if (FAILED(hr)) {
+      if (IsDeviceRemovedError(hr) ||
+          FAILED(frame_device->GetDeviceRemovedReason())) {
+        if (device_lost) *device_lost = true;
+      }
+      return false;
     }
-    return false;
   }
 
   ComPtr<IMFMediaBuffer> media_buffer;

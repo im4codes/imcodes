@@ -131,6 +131,9 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
                           IMFMediaBuffer* buffer,
                           IUnknown* lease)>
         attach_lease;
+    // Test-only opt-in for headless WARP environments without D3D11
+    // VideoProcessor NV12 support. Production and unhooked tests stay false.
+    bool allow_d3d11_video_processor_stub_for_test = false;
   };
   void SetTestHooksForTest(std::shared_ptr<const TestHooks> hooks);
   size_t Nv12PoolInUseCountForTest() const;
@@ -220,6 +223,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   bool mft_d3d11_aware_ = false;
   bool d3d11_zero_copy_disqualified_ = false;
   bool d3d11_zero_copy_active_ = false;
+  bool d3d_vp_stub_active_ = false;
   bool async_ = false;
   UINT d3d_reset_token_ = 0;
   Microsoft::WRL::ComPtr<IMFDXGIDeviceManager> dxgi_device_manager_;

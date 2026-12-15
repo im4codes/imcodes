@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstring>
 #include <iomanip>
+#include <initializer_list>
 #include <iostream>
 #include <iterator>
 #include <thread>
@@ -154,9 +155,57 @@ class TestD3D11TextureBuffer : public D3D11TextureBufferInterface {
   const int rotation_degrees_;
 };
 
-bool CreateTestD3D11DeviceAndTexture(
+bool ForceWarpD3D11ForTest() {
+  wchar_t value[8] = {};
+  const DWORD length = GetEnvironmentVariableW(
+      L"IMCODES_TEST_FORCE_D3D11_WARP", value, std::size(value));
+  return length > 0 && length < std::size(value) && value[0] == L'1';
+}
+
+bool WarpHasRealVideoProcessor(ID3D11Device* device,
+                               ID3D11DeviceContext* context) {
+  if (!device || !context) return false;
+  Microsoft::WRL::ComPtr<ID3D11VideoDevice> video_device;
+  Microsoft::WRL::ComPtr<ID3D11VideoContext> video_context;
+  if (FAILED(device->QueryInterface(IID_PPV_ARGS(&video_device))) ||
+      !video_device ||
+      FAILED(context->QueryInterface(IID_PPV_ARGS(&video_context))) ||
+      !video_context) {
+    return false;
+  }
+  D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};
+  desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+  desc.InputFrameRate = {30, 1};
+  desc.InputWidth = 640;
+  desc.InputHeight = 360;
+  desc.OutputFrameRate = {30, 1};
+  desc.OutputWidth = 640;
+  desc.OutputHeight = 360;
+  desc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
+  Microsoft::WRL::ComPtr<ID3D11VideoProcessorEnumerator> vp_enum;
+  if (FAILED(video_device->CreateVideoProcessorEnumerator(&desc, &vp_enum)) ||
+      !vp_enum) {
+    return false;
+  }
+  UINT input_support = 0;
+  UINT output_support = 0;
+  if (FAILED(vp_enum->CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                                                &input_support)) ||
+      !(input_support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT) ||
+      FAILED(vp_enum->CheckVideoProcessorFormat(DXGI_FORMAT_NV12,
+                                                &output_support)) ||
+      !(output_support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT)) {
+    return false;
+  }
+  Microsoft::WRL::ComPtr<ID3D11VideoProcessor> vp;
+  return SUCCEEDED(video_device->CreateVideoProcessor(vp_enum.Get(), 0, &vp)) &&
+         vp;
+}
+
+bool CreateTestD3D11DeviceAndTextureWithDrivers(
     int width,
     int height,
+    std::initializer_list<D3D_DRIVER_TYPE> driver_types,
     Microsoft::WRL::ComPtr<ID3D11Device>* out_device,
     Microsoft::WRL::ComPtr<ID3D11DeviceContext>* out_context,
     Microsoft::WRL::ComPtr<ID3D11Texture2D>* out_texture) {
@@ -166,8 +215,7 @@ bool CreateTestD3D11DeviceAndTexture(
                                       D3D_FEATURE_LEVEL_10_0};
   D3D_FEATURE_LEVEL selected{};
   const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-  for (D3D_DRIVER_TYPE type :
-       {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP}) {
+  for (D3D_DRIVER_TYPE type : driver_types) {
     if (SUCCEEDED(D3D11CreateDevice(nullptr, type, nullptr, flags, levels,
                                     ARRAYSIZE(levels), D3D11_SDK_VERSION,
                                     out_device->ReleaseAndGetAddressOf(),
@@ -193,6 +241,22 @@ bool CreateTestD3D11DeviceAndTexture(
     }
   }
   return false;
+}
+
+bool CreateTestD3D11DeviceAndTexture(
+    int width,
+    int height,
+    Microsoft::WRL::ComPtr<ID3D11Device>* out_device,
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext>* out_context,
+    Microsoft::WRL::ComPtr<ID3D11Texture2D>* out_texture) {
+  if (ForceWarpD3D11ForTest()) {
+    return CreateTestD3D11DeviceAndTextureWithDrivers(
+        width, height, {D3D_DRIVER_TYPE_WARP}, out_device, out_context,
+        out_texture);
+  }
+  return CreateTestD3D11DeviceAndTextureWithDrivers(
+      width, height, {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP},
+      out_device, out_context, out_texture);
 }
 
 class RecordingCallback final : public webrtc::EncodedImageCallback {
@@ -1559,6 +1623,7 @@ TEST_F(MfH264EncoderTest,
   Microsoft::WRL::ComPtr<MockH264Transform> mft_fail;
   mft_fail.Attach(new MockH264Transform(fail_cfg));
   auto fail_hooks = std::make_shared<MfH264Encoder::TestHooks>();
+  fail_hooks->allow_d3d11_video_processor_stub_for_test = true;
   fail_hooks->activate_transform =
       [mft_fail](bool, Microsoft::WRL::ComPtr<IMFTransform>* out) {
         *out = mft_fail;
@@ -1600,6 +1665,7 @@ TEST_F(MfH264EncoderTest,
   Microsoft::WRL::ComPtr<MockH264Transform> mft_hold;
   mft_hold.Attach(new MockH264Transform(hold_cfg));
   auto hold_hooks = std::make_shared<MfH264Encoder::TestHooks>();
+  hold_hooks->allow_d3d11_video_processor_stub_for_test = true;
   hold_hooks->activate_transform =
       [mft_hold](bool, Microsoft::WRL::ComPtr<IMFTransform>* out) {
         *out = mft_hold;
@@ -1660,6 +1726,7 @@ TEST_F(MfH264EncoderTest,
 
   int hw_activations = 0;
   auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
+  hooks->allow_d3d11_video_processor_stub_for_test = true;
   hooks->activate_transform =
       [&](bool hardware, Microsoft::WRL::ComPtr<IMFTransform>* out) {
         if (hardware) {
@@ -1750,6 +1817,7 @@ TEST_F(MfH264EncoderTest,
 
     int act = 0;
     auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
+    hooks->allow_d3d11_video_processor_stub_for_test = true;
     hooks->activate_transform =
         [&](bool hardware, Microsoft::WRL::ComPtr<IMFTransform>* out) {
           if (!hardware) return false;
@@ -1817,6 +1885,7 @@ TEST_F(MfH264EncoderTest,
 
     int act = 0;
     auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
+    hooks->allow_d3d11_video_processor_stub_for_test = true;
     hooks->activate_transform =
         [&](bool hardware, Microsoft::WRL::ComPtr<IMFTransform>* out) {
           if (!hardware) return false;
@@ -1882,6 +1951,7 @@ TEST_F(MfH264EncoderTest,
 
     int act = 0;
     auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
+    hooks->allow_d3d11_video_processor_stub_for_test = true;
     hooks->activate_transform =
         [&](bool hardware, Microsoft::WRL::ComPtr<IMFTransform>* out) {
           if (!hardware) return false;
@@ -1947,6 +2017,7 @@ TEST_F(MfH264EncoderTest,
 
     int act = 0;
     auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
+    hooks->allow_d3d11_video_processor_stub_for_test = true;
     hooks->activate_transform =
         [&](bool hardware, Microsoft::WRL::ComPtr<IMFTransform>* out) {
           if (!hardware) return false;
@@ -2006,6 +2077,7 @@ TEST_F(MfH264EncoderTest, AsyncTransientNeedInputWaitPreservesD3D11ZeroCopy) {
 
   int act = 0;
   auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
+  hooks->allow_d3d11_video_processor_stub_for_test = true;
   hooks->activate_transform =
       [&](bool hardware, Microsoft::WRL::ComPtr<IMFTransform>* out) {
         if (!hardware) return false;
@@ -2094,6 +2166,7 @@ TEST_F(MfH264EncoderTest,
 
   int act = 0;
   auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
+  hooks->allow_d3d11_video_processor_stub_for_test = true;
   hooks->activate_transform =
       [&](bool hardware, Microsoft::WRL::ComPtr<IMFTransform>* out) {
         if (!hardware) return false;
@@ -2162,6 +2235,164 @@ TEST_F(MfH264EncoderTest,
   EXPECT_EQ(MfH264Encoder::IsHardwareEncoderAllowedForProcess(),
             hw_allowed_before);
   EXPECT_EQ(enc.Release(), WEBRTC_VIDEO_CODEC_OK);
+}
+
+TEST_F(MfH264EncoderTest,
+       WarpDeviceRequiresOptInStubHookAndPreservesPoolAndSecurityChecks) {
+  Microsoft::WRL::ComPtr<ID3D11Device> warp_device;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> warp_ctx;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> warp_tex;
+  if (!CreateTestD3D11DeviceAndTextureWithDrivers(
+          640, 360, {D3D_DRIVER_TYPE_WARP}, &warp_device, &warp_ctx,
+          &warp_tex)) {
+    GTEST_SKIP() << "no WARP D3D11 device available";
+  }
+  const bool warp_has_vp =
+      WarpHasRealVideoProcessor(warp_device.Get(), warp_ctx.Get());
+  auto warp_buf = webrtc::make_ref_counted<TestD3D11TextureBuffer>(
+      warp_device, warp_ctx, warp_tex, 640, 360, 0);
+  const webrtc::VideoEncoder::Settings settings(
+      webrtc::VideoEncoder::Capabilities(false), 2, 1200);
+  webrtc::VideoCodec codec = MakeTestH264Codec(640, 360);
+
+  // 1. Default TestHooks (allow_d3d11_video_processor_stub_for_test = false) and
+  //    production (no hooks) never activate stub mode on WARP without real VP.
+  if (!warp_has_vp) {
+    MockH264Transform::Config prod_cfg{};
+    Microsoft::WRL::ComPtr<MockH264Transform> mft_prod;
+    mft_prod.Attach(new MockH264Transform(prod_cfg));
+    auto no_stub_hooks = std::make_shared<MfH264Encoder::TestHooks>();
+    EXPECT_FALSE(no_stub_hooks->allow_d3d11_video_processor_stub_for_test);
+    no_stub_hooks->activate_transform =
+        [mft_prod](bool, Microsoft::WRL::ComPtr<IMFTransform>* out) {
+          *out = mft_prod;
+          return true;
+        };
+    MfH264Encoder enc_no_stub(true, "warp-no-stub");
+    enc_no_stub.SetTestHooksForTest(no_stub_hooks);
+    RecordingCallback cb_no_stub;
+    ASSERT_EQ(enc_no_stub.RegisterEncodeCompleteCallback(&cb_no_stub),
+              WEBRTC_VIDEO_CODEC_OK);
+    ASSERT_EQ(enc_no_stub.InitEncode(&codec, settings), WEBRTC_VIDEO_CODEC_OK);
+    webrtc::VideoFrame f0 = webrtc::VideoFrame::Builder()
+                                .set_video_frame_buffer(warp_buf)
+                                .set_timestamp_us(50'000)
+                                .set_rtp_timestamp(4500)
+                                .build();
+    ASSERT_EQ(enc_no_stub.Encode(f0, nullptr), WEBRTC_VIDEO_CODEC_OK);
+    EXPECT_FALSE(enc_no_stub.d3d11_zero_copy_active());
+    EXPECT_EQ(mft_prod->gpu_inputs(), 0);
+    EXPECT_GE(mft_prod->cpu_inputs(), 1);
+    EXPECT_EQ(enc_no_stub.Nv12PoolInUseCountForTest(), 0u);
+    EXPECT_EQ(enc_no_stub.Release(), WEBRTC_VIDEO_CODEC_OK);
+  }
+
+  // 2. With allow_d3d11_video_processor_stub_for_test = true on WARP,
+  //    zero-copy bind and Nv12GpuPool kMaxSlots lease lifecycle succeed.
+  {
+    MockH264Transform::Config hold_cfg{};
+    hold_cfg.async = true;
+    hold_cfg.hold_samples = true;
+    hold_cfg.detach_buffer_on_hold = true;
+    Microsoft::WRL::ComPtr<MockH264Transform> mft_hold;
+    mft_hold.Attach(new MockH264Transform(hold_cfg));
+    auto stub_hooks = std::make_shared<MfH264Encoder::TestHooks>();
+    stub_hooks->allow_d3d11_video_processor_stub_for_test = true;
+    stub_hooks->activate_transform =
+        [mft_hold](bool, Microsoft::WRL::ComPtr<IMFTransform>* out) {
+          *out = mft_hold;
+          return true;
+        };
+    MfH264Encoder enc_stub(true, "warp-stub-pool");
+    enc_stub.SetTestHooksForTest(stub_hooks);
+    RecordingCallback cb_stub;
+    ASSERT_EQ(enc_stub.RegisterEncodeCompleteCallback(&cb_stub),
+              WEBRTC_VIDEO_CODEC_OK);
+    ASSERT_EQ(enc_stub.InitEncode(&codec, settings), WEBRTC_VIDEO_CODEC_OK);
+    const size_t cap = enc_stub.Nv12PoolCapacityForTest();
+    for (size_t i = 0; i < cap + 1; ++i) {
+      webrtc::VideoFrame fi =
+          webrtc::VideoFrame::Builder()
+              .set_video_frame_buffer(warp_buf)
+              .set_timestamp_us(static_cast<int64_t>(i + 1) * 50'000)
+              .set_rtp_timestamp(static_cast<uint32_t>(i + 1) * 4500)
+              .build();
+      ASSERT_EQ(enc_stub.Encode(fi, nullptr), WEBRTC_VIDEO_CODEC_OK);
+    }
+    EXPECT_TRUE(enc_stub.d3d11_zero_copy_active());
+    EXPECT_EQ(mft_hold->gpu_inputs(), static_cast<int>(cap));
+    EXPECT_EQ(mft_hold->cpu_inputs(), 1);
+    EXPECT_EQ(enc_stub.Nv12PoolInUseCountForTest(), cap);
+    mft_hold->ReleaseHeldResources();
+    EXPECT_EQ(enc_stub.Nv12PoolInUseCountForTest(), 0u);
+    EXPECT_EQ(enc_stub.Release(), WEBRTC_VIDEO_CODEC_OK);
+  }
+
+  // 3. Even with allow_d3d11_video_processor_stub_for_test = true, an
+  //    unprotected ID3D11DeviceContext is still rejected cleanly.
+  {
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> unprotected_ctx;
+    unprotected_ctx.Attach(new UnprotectedStubContext());
+    class UnprotectedWarpBuffer : public D3D11TextureBufferInterface {
+     public:
+      UnprotectedWarpBuffer(Microsoft::WRL::ComPtr<ID3D11Device> d,
+                            Microsoft::WRL::ComPtr<ID3D11DeviceContext> u,
+                            Microsoft::WRL::ComPtr<ID3D11Texture2D> t)
+          : d_(std::move(d)), u_(std::move(u)), t_(std::move(t)) {}
+      Type type() const override { return Type::kNative; }
+      std::string storage_representation() const override {
+        return std::string(kD3D11TextureBufferStorageTag);
+      }
+      int width() const override { return 640; }
+      int height() const override { return 360; }
+      webrtc::scoped_refptr<webrtc::I420BufferInterface> ToI420() override {
+        auto b = webrtc::I420Buffer::Create(640, 360);
+        if (b) webrtc::I420Buffer::SetBlack(b.get());
+        return b;
+      }
+      ID3D11Device* d3d11_device() const noexcept override { return d_.Get(); }
+      ID3D11DeviceContext* d3d11_context() const noexcept override {
+        return u_.Get();
+      }
+      ID3D11Texture2D* d3d11_texture() const noexcept override {
+        return t_.Get();
+      }
+      int texture_width() const noexcept override { return 640; }
+      int texture_height() const noexcept override { return 360; }
+      int rotation_degrees() const noexcept override { return 0; }
+      Microsoft::WRL::ComPtr<ID3D11Device> d_;
+      Microsoft::WRL::ComPtr<ID3D11DeviceContext> u_;
+      Microsoft::WRL::ComPtr<ID3D11Texture2D> t_;
+    };
+    auto bad_buf = webrtc::make_ref_counted<UnprotectedWarpBuffer>(
+        warp_device, unprotected_ctx, warp_tex);
+    MockH264Transform::Config cfg{};
+    Microsoft::WRL::ComPtr<MockH264Transform> mft_bad;
+    mft_bad.Attach(new MockH264Transform(cfg));
+    auto stub_hooks = std::make_shared<MfH264Encoder::TestHooks>();
+    stub_hooks->allow_d3d11_video_processor_stub_for_test = true;
+    stub_hooks->activate_transform =
+        [mft_bad](bool, Microsoft::WRL::ComPtr<IMFTransform>* out) {
+          *out = mft_bad;
+          return true;
+        };
+    MfH264Encoder enc_bad(true, "warp-unprotected");
+    enc_bad.SetTestHooksForTest(stub_hooks);
+    RecordingCallback cb_bad;
+    ASSERT_EQ(enc_bad.RegisterEncodeCompleteCallback(&cb_bad),
+              WEBRTC_VIDEO_CODEC_OK);
+    ASSERT_EQ(enc_bad.InitEncode(&codec, settings), WEBRTC_VIDEO_CODEC_OK);
+    webrtc::VideoFrame f_bad = webrtc::VideoFrame::Builder()
+                                   .set_video_frame_buffer(bad_buf)
+                                   .set_timestamp_us(50'000)
+                                   .set_rtp_timestamp(4500)
+                                   .build();
+    ASSERT_EQ(enc_bad.Encode(f_bad, nullptr), WEBRTC_VIDEO_CODEC_OK);
+    EXPECT_FALSE(enc_bad.d3d11_zero_copy_active());
+    EXPECT_EQ(mft_bad->gpu_inputs(), 0);
+    EXPECT_EQ(mft_bad->cpu_inputs(), 1);
+    EXPECT_EQ(enc_bad.Release(), WEBRTC_VIDEO_CODEC_OK);
+  }
 }
 
 }  // namespace
