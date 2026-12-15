@@ -5,7 +5,78 @@ import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { inflateSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
+import { WORKSPACE_AGGREGATE_SERVER_COLOR_PALETTE } from '../src/workspace-aggregate-colors.js';
+
+function decodePngPixels(pngBuffer: Buffer): { width: number; height: number; getRgb: (x: number, y: number) => [number, number, number] } {
+  const ihdrLen = pngBuffer.readUInt32BE(8);
+  const width = pngBuffer.readUInt32BE(16);
+  const height = pngBuffer.readUInt32BE(20);
+  const colorType = pngBuffer[25];
+  const bpp = colorType === 6 ? 4 : colorType === 2 ? 3 : 0;
+  if (!bpp) throw new Error(`Unsupported PNG colorType=${colorType}`);
+  const idatChunks: Buffer[] = [];
+  let offset = 8;
+  while (offset + 8 <= pngBuffer.length) {
+    const len = pngBuffer.readUInt32BE(offset);
+    const type = pngBuffer.subarray(offset + 4, offset + 8).toString('ascii');
+    if (type === 'IDAT') idatChunks.push(pngBuffer.subarray(offset + 8, offset + 8 + len));
+    if (type === 'IEND') break;
+    offset += 12 + len;
+  }
+  const raw = inflateSync(Buffer.concat(idatChunks));
+  const stride = width * bpp;
+  const recon = Buffer.alloc(height * stride);
+  const paeth = (a: number, b: number, c: number): number => {
+    const p = a + b - c;
+    const pa = Math.abs(p - a);
+    const pb = Math.abs(p - b);
+    const pc = Math.abs(p - c);
+    return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+  };
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (stride + 1)];
+    const rowStart = y * (stride + 1) + 1;
+    const outStart = y * stride;
+    for (let x = 0; x < stride; x++) {
+      const val = raw[rowStart + x]!;
+      const a = x >= bpp ? recon[outStart + x - bpp]! : 0;
+      const b = y > 0 ? recon[outStart - stride + x]! : 0;
+      const c = x >= bpp && y > 0 ? recon[outStart - stride + x - bpp]! : 0;
+      let outVal = val;
+      if (filter === 1) outVal = (val + a) & 0xff;
+      else if (filter === 2) outVal = (val + b) & 0xff;
+      else if (filter === 3) outVal = (val + ((a + b) >> 1)) & 0xff;
+      else if (filter === 4) outVal = (val + paeth(a, b, c)) & 0xff;
+      recon[outStart + x] = outVal;
+    }
+  }
+  return {
+    width,
+    height,
+    getRgb(x: number, y: number): [number, number, number] {
+      const px = Math.max(0, Math.min(width - 1, Math.round(x)));
+      const py = Math.max(0, Math.min(height - 1, Math.round(y)));
+      const idx = py * stride + px * bpp;
+      return [recon[idx]!, recon[idx + 1]!, recon[idx + 2]!];
+    },
+  };
+}
+
+function rgbLuminance([r, g, b]: readonly [number, number, number]): number {
+  const f = (v: number) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+}
+
+function rgbContrast(a: readonly [number, number, number], b: readonly [number, number, number]): number {
+  const l1 = rgbLuminance(a);
+  const l2 = rgbLuminance(b);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
 
 const TEST_HTML = `<!doctype html>
 <html>
@@ -200,54 +271,54 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               </div>
               <div class="layout">
                 <div class="tab-bar">
-                  <button id="plain-tab-inactive" class="tab"><span class="tab-label-text">Plain</span></button>
-                  <button id="plain-tab-active" class="tab active"><span class="tab-label-text">Plain Active</span></button>
+                  <div class="tab-wrap"><button id="plain-tab-inactive" class="tab"><span class="tab-label-text">Plain</span></button></div>
+                  <div class="tab-wrap"><button id="plain-tab-active" class="tab active"><span class="tab-label-text">Plain Active</span></button></div>
                 </div>
                 <div class="tab-bar is-workspace-aggregate">
-                  <button id="agg-tab-inactive" class="tab">
-                    <span
+                  <div class="tab-wrap"><button id="agg-tab-inactive" class="tab">
+                    <span class="tab-top-left-badges"><span
                       class="tab-server-badge"
                       data-server-color-slot="cobalt"
                       style="--agg-server-rgb: 100, 158, 226; --agg-server-badge-fg: #b6d4f8; --agg-server-active-fg: #e2effd;"
-                    >srv-a</span>
-                    <span class="tab-label-text">Worker A</span>
-                  </button>
-                  <button id="agg-tab-active" class="tab active">
-                    <span
+                    >srv-a</span></span>
+                    <span class="tab-agg-main"><span class="tab-label-text">Worker A</span></span>
+                  </button></div>
+                  <div class="tab-wrap"><button id="agg-tab-active" class="tab active">
+                    <span class="tab-top-left-badges"><span
                       class="tab-server-badge"
                       data-server-color-slot="sage"
                       style="--agg-server-rgb: 128, 168, 152; --agg-server-badge-fg: #b2cfc3; --agg-server-active-fg: #dfece6;"
-                    >srv-b</span>
-                    <span class="tab-label-text">Worker B</span>
-                  </button>
-                  <button id="agg-tab-brain-active" class="tab brain active">
-                    <span
+                    >srv-b</span></span>
+                    <span class="tab-agg-main"><span class="tab-label-text">Worker B</span></span>
+                  </button></div>
+                  <div class="tab-wrap"><button id="agg-tab-brain-active" class="tab brain active">
+                    <span class="tab-top-left-badges"><span
                       class="tab-server-badge"
                       data-server-color-slot="champagne"
                       style="--agg-server-rgb: 212, 174, 112; --agg-server-badge-fg: #ebd2a6; --agg-server-active-fg: #f8ecd6;"
-                    >srv-c</span>
-                    <span class="tab-label-text">Brain C</span>
-                  </button>
-                  <button id="agg-tab-offline" class="tab tab-workspace-offline">
-                    <span
+                    >srv-c</span></span>
+                    <span class="tab-agg-main"><span class="tab-label-text">Brain C</span></span>
+                  </button></div>
+                  <div class="tab-wrap"><button id="agg-tab-offline" class="tab tab-workspace-offline">
+                    <span class="tab-top-left-badges"><span
                       class="tab-server-badge is-offline"
                       data-server-color-slot="copper"
                       style="--agg-server-rgb: 204, 134, 106; --agg-server-badge-fg: #e6b9a6; --agg-server-active-fg: #f6e1d7;"
-                    >srv-d</span>
-                    <span class="tab-label-text">Offline D</span>
-                  </button>
+                    >srv-d</span></span>
+                    <span class="tab-agg-main"><span class="tab-label-text">Offline D</span></span>
+                  </button></div>
                 </div>
               </div>
               <div class="layout layout-mobile">
                 <div class="tab-bar is-workspace-aggregate">
-                  <button id="agg-tab-mobile-active" class="tab brain active">
-                    <span
+                  <div class="tab-wrap"><button id="agg-tab-mobile-active" class="tab brain active">
+                    <span class="tab-top-left-badges"><span
                       class="tab-server-badge"
                       data-server-color-slot="amethyst"
                       style="--agg-server-rgb: 164, 138, 224; --agg-server-badge-fg: #cec0f4; --agg-server-active-fg: #ebe4fc;"
-                    >srv-m</span>
-                    <span class="tab-label-text">Mobile M</span>
-                  </button>
+                    >srv-m</span></span>
+                    <span class="tab-agg-main"><span class="tab-label-text">Mobile M</span></span>
+                  </button></div>
                 </div>
               </div>
             \`;
@@ -558,11 +629,158 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
       expect(darkReport['#agg-tab-inactive .tab-server-badge'].color).toBe('rgb(182, 212, 248)');
       expect(darkReport['#agg-tab-active .tab-server-badge'].color).toBe('rgb(223, 236, 230)');
       expect(darkReport['#agg-tab-brain-active .tab-server-badge'].color).toBe('rgb(248, 236, 214)');
+
       // Confirm dark-mode inline banner text colors stay exact
       expect(darkReport['#launch-sdk-rec [role="note"] strong'].color).toBe('rgb(134, 239, 172)');
       expect(darkReport['#launch-sdk-rec [role="note"]'].color).toBe('rgb(187, 247, 208)');
       expect(darkReport['#launch-cli-warn [role="note"] strong'].color).toBe('rgb(252, 165, 165)');
       expect(darkReport['#launch-cli-warn [role="note"]'].color).toBe('rgb(254, 202, 202)');
+
+      // 3. Dedicated overlay-free Chromium compositor check for all 8 palette colors x 4 states
+      // (normal, active, offline, active+offline) across desktop & mobile under Light iOS Pro, Dark default, and Dark iOS Pro.
+      const matrixPage = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+      await matrixPage.setContent(
+        `<!doctype html><html><head><meta charset="utf-8"><style>${stylesCss}\n${lightCss}</style></head><body style="margin:0;"><div id="agg-contrast-matrix"></div></body></html>`,
+      );
+      await matrixPage.evaluate((palette) => {
+        const host = document.getElementById('agg-contrast-matrix')!;
+        const states = [
+          { key: 'normal', tabCls: 'tab', badgeCls: 'tab-server-badge' },
+          { key: 'active', tabCls: 'tab active', badgeCls: 'tab-server-badge' },
+          { key: 'offline', tabCls: 'tab tab-workspace-offline', badgeCls: 'tab-server-badge is-offline' },
+          { key: 'active_offline', tabCls: 'tab active tab-workspace-offline', badgeCls: 'tab-server-badge is-offline' },
+        ];
+        const buildSection = (layoutCls: string, tag: string) => {
+          const layout = document.createElement('div');
+          layout.className = layoutCls;
+          layout.style.height = 'auto';
+          layout.style.flexDirection = 'column';
+          for (const st of states) {
+            const bar = document.createElement('div');
+            bar.className = 'tab-bar is-workspace-aggregate';
+            bar.style.overflow = 'visible';
+            bar.style.paddingTop = '8px';
+            for (const c of palette) {
+              const wrap = document.createElement('div');
+              wrap.className = 'tab-wrap';
+              const btn = document.createElement('button');
+              btn.className = st.tabCls;
+              const topBadges = document.createElement('span');
+              topBadges.className = 'tab-top-left-badges';
+              const seq = document.createElement('sup');
+              seq.className = 'session-tab-seq';
+              seq.textContent = '1';
+              const badge = document.createElement('span');
+              badge.className = st.badgeCls;
+              badge.setAttribute('data-server-color-slot', c.id);
+              badge.setAttribute('data-matrix-badge', `${tag}:${st.key}:${c.id}`);
+              badge.style.setProperty('--agg-server-rgb', c.rgb);
+              badge.style.setProperty('--agg-server-badge-fg', c.badgeFg);
+              badge.style.setProperty('--agg-server-active-fg', c.activeFg);
+              badge.style.display = 'inline-flex';
+              badge.style.gap = '2px';
+              const fgSwatch = document.createElement('span');
+              fgSwatch.setAttribute('data-swatch', 'fg');
+              fgSwatch.style.cssText = 'display:inline-block;width:10px;height:10px;background:currentColor;';
+              const bgSwatch = document.createElement('span');
+              bgSwatch.setAttribute('data-swatch', 'bg');
+              bgSwatch.style.cssText = 'display:inline-block;width:10px;height:10px;background:transparent;';
+              badge.append(fgSwatch, bgSwatch);
+              topBadges.append(seq, badge);
+              const main = document.createElement('span');
+              main.className = 'tab-agg-main';
+              const label = document.createElement('span');
+              label.className = 'tab-label-text';
+              label.textContent = c.id;
+              main.append(label);
+              btn.append(topBadges, main);
+              wrap.append(btn);
+              bar.append(wrap);
+            }
+            layout.append(bar);
+          }
+          return layout;
+        };
+        host.append(
+          buildSection('layout', 'desktop'),
+          buildSection('layout layout-mobile', 'mobile'),
+        );
+      }, [...WORKSPACE_AGGREGATE_SERVER_COLOR_PALETTE]);
+
+      const verifyMatrixCompositedContrast = async (modeLabel: string) => {
+        await matrixPage.evaluate(async () => {
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const transitions = document.getAnimations({ subtree: true })
+            .filter((a) => typeof CSSTransition !== 'undefined' && a instanceof CSSTransition);
+          await Promise.race([
+            Promise.all(transitions.map((a) => a.finished.catch(() => undefined))),
+            new Promise((r) => setTimeout(r, 500)),
+          ]);
+        });
+        const matrixEl = matrixPage.locator('#agg-contrast-matrix');
+        const pngBuf = await matrixEl.screenshot({ type: 'png' });
+        const png = decodePngPixels(pngBuf);
+        const rects = await matrixPage.evaluate(() => {
+          const hostRect = document.getElementById('agg-contrast-matrix')!.getBoundingClientRect();
+          const out: Array<{ key: string; badgeOpacity: string; mainOpacity: string; fgX: number; fgY: number; bgX: number; bgY: number }> = [];
+          for (const badge of document.querySelectorAll('#agg-contrast-matrix [data-matrix-badge]')) {
+            const key = badge.getAttribute('data-matrix-badge')!;
+            const fgR = badge.querySelector('[data-swatch="fg"]')!.getBoundingClientRect();
+            const bgR = badge.querySelector('[data-swatch="bg"]')!.getBoundingClientRect();
+            const mainEl = badge.closest('.tab')!.querySelector('.tab-agg-main')!;
+            out.push({
+              key,
+              badgeOpacity: getComputedStyle(badge).opacity,
+              mainOpacity: getComputedStyle(mainEl).opacity,
+              fgX: fgR.left - hostRect.left + fgR.width / 2,
+              fgY: fgR.top - hostRect.top + fgR.height / 2,
+              bgX: bgR.left - hostRect.left + bgR.width / 2,
+              bgY: bgR.top - hostRect.top + bgR.height / 2,
+            });
+          }
+          return out;
+        });
+        expect(rects.length).toBe(2 * WORKSPACE_AGGREGATE_SERVER_COLOR_PALETTE.length * 4);
+        for (const item of rects) {
+          expect(item.fgX, `${modeLabel} ${item.key} fgX inside screenshot`).toBeGreaterThan(0);
+          expect(item.fgX, `${modeLabel} ${item.key} fgX within PNG width`).toBeLessThan(png.width);
+          expect(item.bgX, `${modeLabel} ${item.key} bgX within PNG width`).toBeLessThan(png.width);
+          expect(item.badgeOpacity, `${modeLabel} ${item.key} badge opacity`).toBe('1');
+          if (item.key.includes('offline')) {
+            expect(Number(item.mainOpacity), `${modeLabel} ${item.key} dimmed title`).toBeCloseTo(0.72, 2);
+          } else {
+            expect(item.mainOpacity, `${modeLabel} ${item.key} normal title`).toBe('1');
+          }
+          const fg = png.getRgb(item.fgX, item.fgY);
+          const bg = png.getRgb(item.bgX, item.bgY);
+          const ratio = rgbContrast(fg, bg);
+          expect(
+            ratio,
+            `${modeLabel} ${item.key} composited pixel contrast ${ratio.toFixed(2)} < 4.5 (fg=${fg.join(',')}, bg=${bg.join(',')})`,
+          ).toBeGreaterThanOrEqual(4.5);
+        }
+      };
+
+      await matrixPage.evaluate(() => {
+        document.documentElement.dataset.theme = 'light';
+        document.documentElement.setAttribute('data-native-platform', 'ios');
+        document.documentElement.classList.add('pro-unlocked');
+      });
+      await verifyMatrixCompositedContrast('light-ios-pro');
+
+      await matrixPage.evaluate(() => {
+        document.documentElement.dataset.theme = 'dark';
+        document.documentElement.removeAttribute('data-native-platform');
+        document.documentElement.classList.remove('pro-unlocked');
+      });
+      await verifyMatrixCompositedContrast('dark-default');
+
+      await matrixPage.evaluate(() => {
+        document.documentElement.dataset.theme = 'dark';
+        document.documentElement.setAttribute('data-native-platform', 'ios');
+        document.documentElement.classList.add('pro-unlocked');
+      });
+      await verifyMatrixCompositedContrast('dark-ios-pro');
     } finally {
       await browser.close();
     }

@@ -706,7 +706,9 @@ html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab-server-bad
 html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab-server-badge[data-server-color-slot].is-offline,
 html[data-theme="light"] .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot].is-offline,
 html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot].is-offline,
-html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot].is-offline {
+html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot].is-offline,
+html[data-theme="light"].pro-unlocked .layout .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot].is-offline,
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot].is-offline {
   color: #334155;
   background: rgba(var(--agg-server-rgb), 0.09);
   border-color: rgba(var(--agg-server-rgb), 0.36);

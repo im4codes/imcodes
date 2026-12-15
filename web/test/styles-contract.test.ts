@@ -3494,13 +3494,17 @@ describe('styles.css regression contracts', () => {
       .replace(/\/\*[\s\S]*?\*\//g, '');
     expect(cssWithoutComments).not.toMatch(/\.tab(?:\.brain)?\[data-server-color-slot\]/);
     expect(lightCssWithoutComments).not.toMatch(/\.tab(?:\.brain)?\[data-server-color-slot\]/);
+    expect(cssWithoutComments).not.toMatch(/\.tab-workspace-offline\s*\{\s*opacity:/);
+    expect(cssWithoutComments).toMatch(/\.tab-workspace-offline\s+\.tab-top-left-badges\s*>\s*:not\(\.tab-server-badge\)[\s\S]*?opacity:\s*0\.72/);
 
     expect(cssWithoutComments).toMatch(/\.tab-bar\.is-workspace-aggregate\s+\.tab-server-badge\[data-server-color-slot\][^{]*\{[^}]*color:\s*var\(--agg-server-badge-fg/);
     expect(cssWithoutComments).toMatch(/html\.pro-unlocked\s+\.layout\s+\.tab-bar\.is-workspace-aggregate\s+\.tab\.active\s+\.tab-server-badge\[data-server-color-slot\][^{]*\{[^}]*color:\s*var\(--agg-server-active-fg/);
     expect(cssWithoutComments).toMatch(/\.tab-bar\.is-workspace-aggregate\s+\.tab-server-badge\[data-server-color-slot\]\.is-offline[^{]*\{[^}]*border-color:\s*rgba\(var\(--agg-server-rgb\)/);
+    expect(cssWithoutComments).toMatch(/html\.pro-unlocked\s+\.layout\.layout-mobile\s+\.tab-bar\.is-workspace-aggregate\s+\.tab\.active\s+\.tab-server-badge\[data-server-color-slot\]\.is-offline[^{]*\{[^}]*color:\s*var\(--agg-server-active-fg/);
 
     expect(lightCssWithoutComments).toMatch(/html\[data-theme="light"\]\s+\.tab-bar\.is-workspace-aggregate\s+\.tab-server-badge\[data-server-color-slot\][^{]*\{[^}]*background:\s*rgba\(var\(--agg-server-rgb\)/);
     expect(lightCssWithoutComments).toMatch(/html\[data-theme="light"\]\.pro-unlocked\s+\.layout\s+\.tab-bar\.is-workspace-aggregate\s+\.tab\.active\s+\.tab-server-badge\[data-server-color-slot\][^{]*\{[^}]*border-color:\s*rgba\(var\(--agg-server-rgb\)/);
     expect(lightCssWithoutComments).toMatch(/html\[data-theme="light"\]\s+\.tab-bar\.is-workspace-aggregate\s+\.tab-server-badge\[data-server-color-slot\]\.is-offline[^{]*\{[^}]*background:\s*rgba\(var\(--agg-server-rgb\)/);
+    expect(lightCssWithoutComments).toMatch(/html\[data-theme="light"\]\.pro-unlocked\s+\.layout\.layout-mobile\s+\.tab-bar\.is-workspace-aggregate\s+\.tab\.active\s+\.tab-server-badge\[data-server-color-slot\]\.is-offline[^{]*\{[^}]*background:\s*rgba\(var\(--agg-server-rgb\)/);
   });
 });

@@ -37797,23 +37797,30 @@ html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb:hover {
 .tab-status-dot.is-stopped {
   background: #64748b;
 }
-.tab-workspace-offline {
+.tab-workspace-offline .tab-top-left-badges > :not(.tab-server-badge),
+.tab-workspace-offline .tab-pin,
+.tab-workspace-offline .tab-agg-main {
   opacity: 0.72;
 }
 .tab-bar.is-workspace-aggregate .tab-server-badge[data-server-color-slot] {
   color: var(--agg-server-badge-fg, #b6d4f8);
-  background: rgba(var(--agg-server-rgb), 0.16);
+  background: linear-gradient(0deg, rgba(var(--agg-server-rgb), 0.16), rgba(var(--agg-server-rgb), 0.16)), rgba(15, 23, 42, 0.90);
   border-color: rgba(var(--agg-server-rgb), 0.48);
 }
 .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot] {
   color: var(--agg-server-active-fg, #e2effd);
-  background: rgba(var(--agg-server-rgb), 0.26);
+  background: linear-gradient(0deg, rgba(var(--agg-server-rgb), 0.24), rgba(var(--agg-server-rgb), 0.24)), rgba(15, 23, 42, 0.90);
   border-color: rgba(var(--agg-server-rgb), 0.80);
 }
 .tab-bar.is-workspace-aggregate .tab-server-badge[data-server-color-slot].is-offline {
   color: var(--agg-server-badge-fg, #cbd5e1);
-  background: rgba(var(--agg-server-rgb), 0.10);
-  border-color: rgba(var(--agg-server-rgb), 0.32);
+  background: linear-gradient(0deg, rgba(var(--agg-server-rgb), 0.10), rgba(var(--agg-server-rgb), 0.10)), rgba(15, 23, 42, 0.92);
+  border-color: rgba(var(--agg-server-rgb), 0.34);
+}
+.tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot].is-offline {
+  color: var(--agg-server-active-fg, #e2effd);
+  background: linear-gradient(0deg, rgba(var(--agg-server-rgb), 0.14), rgba(var(--agg-server-rgb), 0.14)), rgba(15, 23, 42, 0.92);
+  border-color: rgba(var(--agg-server-rgb), 0.46);
 }
 .tab-label-text {
   min-width: 0;
@@ -40579,7 +40586,7 @@ html.pro-unlocked .layout .session-ctx-bar {
 .layout .tab-bar.is-workspace-aggregate .tab-server-badge[data-server-color-slot],
 .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab-server-badge[data-server-color-slot] {
   color: var(--agg-server-badge-fg, #b6d4f8);
-  background: rgba(var(--agg-server-rgb), 0.16);
+  background: linear-gradient(0deg, rgba(var(--agg-server-rgb), 0.16), rgba(var(--agg-server-rgb), 0.16)), rgba(15, 23, 42, 0.90);
   border-color: rgba(var(--agg-server-rgb), 0.48);
 }
 
@@ -40588,15 +40595,22 @@ html.pro-unlocked .layout .session-ctx-bar {
 html.pro-unlocked .layout .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot],
 html.pro-unlocked .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot] {
   color: var(--agg-server-active-fg, #e2effd);
-  background: rgba(var(--agg-server-rgb), 0.26);
+  background: linear-gradient(0deg, rgba(var(--agg-server-rgb), 0.24), rgba(var(--agg-server-rgb), 0.24)), rgba(15, 23, 42, 0.90);
   border-color: rgba(var(--agg-server-rgb), 0.80);
 }
 
 .layout .tab-bar.is-workspace-aggregate .tab-server-badge[data-server-color-slot].is-offline,
-.layout.layout-mobile .tab-bar.is-workspace-aggregate .tab-server-badge[data-server-color-slot].is-offline,
-.layout .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot].is-offline,
-.layout.layout-mobile .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot].is-offline {
+.layout.layout-mobile .tab-bar.is-workspace-aggregate .tab-server-badge[data-server-color-slot].is-offline {
   color: var(--agg-server-badge-fg, #cbd5e1);
-  background: rgba(var(--agg-server-rgb), 0.10);
-  border-color: rgba(var(--agg-server-rgb), 0.32);
+  background: linear-gradient(0deg, rgba(var(--agg-server-rgb), 0.10), rgba(var(--agg-server-rgb), 0.10)), rgba(15, 23, 42, 0.92);
+  border-color: rgba(var(--agg-server-rgb), 0.34);
+}
+
+.layout .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot].is-offline,
+.layout.layout-mobile .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot].is-offline,
+html.pro-unlocked .layout .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot].is-offline,
+html.pro-unlocked .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab.active .tab-server-badge[data-server-color-slot].is-offline {
+  color: var(--agg-server-active-fg, #e2effd);
+  background: linear-gradient(0deg, rgba(var(--agg-server-rgb), 0.14), rgba(var(--agg-server-rgb), 0.14)), rgba(15, 23, 42, 0.92);
+  border-color: rgba(var(--agg-server-rgb), 0.46);
 }
