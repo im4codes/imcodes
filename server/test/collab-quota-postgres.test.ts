@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../src/index.js';
 import { createDatabase, type Database } from '../src/db/client.js';
 import { splitSqlStatements } from '../src/db/sql-lexer.js';
@@ -1108,5 +1108,235 @@ describePg('collab quota persistence & race safety on real PostgreSQL', () => {
     });
     await waitFor(async () => (await getSubSessionById(db, 'sub-ov-s-same', SRC_ID))?.quota_label === '5h 7% · 7d 18%');
     expect(subQuotaUpdateCount).toBe(writesAfterDrain + 1);
+  }, 30_000);
+
+  it('commits same-millisecond provider switch quota for main and sub sessions while preserving stale, old-provider, and cold-clear guards', async () => {
+    const pinnedInit = Date.now() + 50_000;
+    const pinnedSwitch = pinnedInit + 1000;
+    const dateSpy = vi.spyOn(Date, 'now').mockReturnValue(pinnedInit);
+    try {
+      await upsertDbSession(db, 's-samems-main', SRC_ID, 'deck_samems_pg_brain', 'pgsamems', 'brain', 'codex-sdk', '/tmp/pgsamems', 'idle');
+      await upsertSubSessionWithResult(db, 'sub-samems-1', SRC_ID, 'codex-sdk', null, '/tmp/pgsamems', 'SameMs1', null, null, 'deck_samems_pg_brain');
+      await createSubSessionsBatch(db, [
+        {
+          id: 'sub-samems-2',
+          serverId: SRC_ID,
+          type: 'codex-sdk',
+          shellBin: null,
+          cwd: '/tmp/pgsamems',
+          label: 'SameMs2',
+          ccSessionId: null,
+          parentSession: 'deck_samems_pg_brain',
+        },
+        {
+          id: 'sub-samems-3',
+          serverId: SRC_ID,
+          type: 'codex-sdk',
+          shellBin: null,
+          cwd: '/tmp/pgsamems',
+          label: 'SameMs3',
+          ccSessionId: null,
+          parentSession: 'deck_samems_pg_brain',
+        },
+      ]);
+
+      const conn = await attachMockDaemon(SRC_ID, SRC_TOK);
+
+      // 1. Seed initial codex-sdk quota at pinnedInit.
+      conn.emitRaw({
+        type: 'session_list',
+        sessions: [{
+          name: 'deck_samems_pg_brain',
+          state: 'idle',
+          project: 'pgsamems',
+          agentType: 'codex-sdk',
+          quotaLabel: '7d 21%',
+          quotaMeta: { primary: { usedPercent: 21, windowDurationMins: 10_080 } },
+        }],
+      });
+      await waitFor(async () => (await getDbSessionByName(db, SRC_ID, 'deck_samems_pg_brain'))?.quota_label === '7d 21%');
+
+      await updateSubSessionsQuotaBatch(db, SRC_ID, [
+        {
+          key: 'sub-samems-1',
+          quotaLabel: '7d 15%',
+          quotaUsageLabel: null,
+          quotaMeta: { primary: { usedPercent: 15, windowDurationMins: 10_080 } },
+          quotaUpdatedAt: pinnedInit,
+          expectedAgentType: 'codex-sdk',
+        },
+        {
+          key: 'sub-samems-2',
+          quotaLabel: '7d 16%',
+          quotaUsageLabel: null,
+          quotaMeta: { primary: { usedPercent: 16, windowDurationMins: 10_080 } },
+          quotaUpdatedAt: pinnedInit,
+          expectedAgentType: 'codex-sdk',
+        },
+        {
+          key: 'sub-samems-3',
+          quotaLabel: '7d 17%',
+          quotaUsageLabel: null,
+          quotaMeta: { primary: { usedPercent: 17, windowDurationMins: 10_080 } },
+          quotaUpdatedAt: pinnedInit,
+          expectedAgentType: 'codex-sdk',
+        },
+      ]);
+
+      // 2. Pin Date.now to the exact switch millisecond `pinnedSwitch` across upsertDbSession + session_list + sub-session updates.
+      dateSpy.mockReturnValue(pinnedSwitch);
+
+      await upsertDbSession(db, 's-samems-main', SRC_ID, 'deck_samems_pg_brain', 'pgsamems', 'brain', 'claude-code-sdk', '/tmp/pgsamems', 'idle');
+      const mainSwitched = await getDbSessionByName(db, SRC_ID, 'deck_samems_pg_brain');
+      expect(mainSwitched?.quota_label).toBeNull();
+      expect(mainSwitched?.quota_updated_at).toBe(pinnedSwitch);
+      expect(mainSwitched?.updated_at).toBeGreaterThanOrEqual(pinnedSwitch);
+
+      conn.emitRaw({
+        type: 'session_list',
+        sessions: [{
+          name: 'deck_samems_pg_brain',
+          state: 'idle',
+          project: 'pgsamems',
+          agentType: 'claude-code-sdk',
+          quotaLabel: '5h 4% · 7d 9%',
+          quotaMeta: {
+            primary: { usedPercent: 4, windowDurationMins: 300 },
+            secondary: { usedPercent: 9, windowDurationMins: 10_080 },
+          },
+        }],
+      });
+      // waitFor polls with real setTimeout; wait up to ~3s even while Date.now is pinned.
+      let committedMain = null;
+      for (let i = 0; i < 60; i++) {
+        const row = await getDbSessionByName(db, SRC_ID, 'deck_samems_pg_brain');
+        if (row?.agent_type === 'claude-code-sdk' && row.quota_label === '5h 4% · 7d 9%') {
+          committedMain = row;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(committedMain?.quota_label).toBe('5h 4% · 7d 9%');
+      expect(committedMain?.quota_updated_at).toBe(pinnedSwitch);
+
+      // Next millisecond frame after a same-ms tie-breaker commit must also succeed.
+      const nextMsCommit = await updateSessionsQuotaBatch(db, SRC_ID, [{
+        key: 'deck_samems_pg_brain',
+        quotaLabel: '5h 6% · 7d 10%',
+        quotaUsageLabel: null,
+        quotaMeta: { primary: { usedPercent: 6, windowDurationMins: 300 } },
+        quotaUpdatedAt: pinnedSwitch + 1,
+        expectedAgentType: 'claude-code-sdk',
+      }]);
+      expect(Array.from(nextMsCommit ?? [])).toEqual(['deck_samems_pg_brain']);
+
+      // Stale timestamp & old-provider writes against main session remain rejected.
+      const rejectedMain = await updateSessionsQuotaBatch(db, SRC_ID, [
+        {
+          key: 'deck_samems_pg_brain',
+          quotaLabel: '7d 99%',
+          quotaUsageLabel: null,
+          quotaMeta: null,
+          quotaUpdatedAt: pinnedSwitch + 5000,
+          expectedAgentType: 'codex-sdk',
+        },
+        {
+          key: 'deck_samems_pg_brain',
+          quotaLabel: '5h 99%',
+          quotaUsageLabel: null,
+          quotaMeta: null,
+          quotaUpdatedAt: pinnedSwitch,
+          expectedAgentType: 'claude-code-sdk',
+        },
+      ]);
+      expect(Array.from(rejectedMain ?? [])).toEqual([]);
+      expect((await getDbSessionByName(db, SRC_ID, 'deck_samems_pg_brain'))?.quota_label).toBe('5h 6% · 7d 10%');
+
+      // 3. Sub-sessions: updateSubSession / createSubSessionsBatch / upsertSubSessionWithResult at exact same ms without expectedSwitchVersion.
+      await updateSubSession(db, 'sub-samems-1', SRC_ID, { type: 'claude-code-sdk' });
+      await createSubSessionsBatch(db, [{
+        id: 'sub-samems-2',
+        serverId: SRC_ID,
+        type: 'claude-code-sdk',
+        shellBin: null,
+        cwd: '/tmp/pgsamems',
+        label: 'SameMs2',
+        ccSessionId: null,
+        parentSession: 'deck_samems_pg_brain',
+      }]);
+      await upsertSubSessionWithResult(db, 'sub-samems-3', SRC_ID, 'qwen', null, '/tmp/pgsamems', 'SameMs3', null, null, 'deck_samems_pg_brain');
+
+      const committedSubs = await updateSubSessionsQuotaBatch(db, SRC_ID, [
+        {
+          key: 'sub-samems-1',
+          quotaLabel: '5h 2%',
+          quotaUsageLabel: null,
+          quotaMeta: { primary: { usedPercent: 2, windowDurationMins: 300 } },
+          quotaUpdatedAt: pinnedSwitch,
+          expectedAgentType: 'claude-code-sdk',
+        },
+        {
+          key: 'sub-samems-2',
+          quotaLabel: '5h 8% · 7d 12%',
+          quotaUsageLabel: null,
+          quotaMeta: { primary: { usedPercent: 8, windowDurationMins: 300 } },
+          quotaUpdatedAt: pinnedSwitch,
+          expectedAgentType: 'claude-code-sdk',
+        },
+        {
+          key: 'sub-samems-3',
+          quotaLabel: '5h 3%',
+          quotaUsageLabel: null,
+          quotaMeta: { primary: { usedPercent: 3, windowDurationMins: 300 } },
+          quotaUpdatedAt: pinnedSwitch,
+          expectedAgentType: 'qwen',
+        },
+      ]);
+      expect(Array.from(committedSubs ?? []).sort()).toEqual(['sub-samems-1', 'sub-samems-2', 'sub-samems-3']);
+      expect((await getSubSessionById(db, 'sub-samems-1', SRC_ID))?.quota_label).toBe('5h 2%');
+      expect((await getSubSessionById(db, 'sub-samems-2', SRC_ID))?.quota_label).toBe('5h 8% · 7d 12%');
+      expect((await getSubSessionById(db, 'sub-samems-3', SRC_ID))?.quota_label).toBe('5h 3%');
+
+      // 4. Cold explicit NULL clear ahead of updated_at keeps older and same-clear-ms writes rejected.
+      const clearTs = pinnedSwitch + 200;
+      await updateSubSessionsQuotaBatch(db, SRC_ID, [{
+        key: 'sub-samems-1',
+        quotaLabel: null,
+        quotaUsageLabel: null,
+        quotaMeta: null,
+        quotaUpdatedAt: clearTs,
+        expectedAgentType: 'claude-code-sdk',
+      }]);
+      const rejectedAfterClear = await updateSubSessionsQuotaBatch(db, SRC_ID, [
+        {
+          key: 'sub-samems-1',
+          quotaLabel: '5h 99%',
+          quotaUsageLabel: null,
+          quotaMeta: null,
+          quotaUpdatedAt: clearTs - 50,
+          expectedAgentType: 'claude-code-sdk',
+        },
+        {
+          key: 'sub-samems-1',
+          quotaLabel: '5h 98%',
+          quotaUsageLabel: null,
+          quotaMeta: null,
+          quotaUpdatedAt: clearTs,
+          expectedAgentType: 'claude-code-sdk',
+        },
+        {
+          key: 'sub-samems-2',
+          quotaLabel: '7d 99%',
+          quotaUsageLabel: null,
+          quotaMeta: null,
+          quotaUpdatedAt: pinnedSwitch + 5000,
+          expectedAgentType: 'codex-sdk',
+        },
+      ]);
+      expect(Array.from(rejectedAfterClear ?? [])).toEqual([]);
+      expect((await getSubSessionById(db, 'sub-samems-1', SRC_ID))?.quota_label).toBeNull();
+    } finally {
+      dateSpy.mockRestore();
+    }
   }, 30_000);
 });

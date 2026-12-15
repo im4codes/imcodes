@@ -2516,11 +2516,26 @@ async function updateEntityQuotaBatch(
        t.quota_updated_at IS NULL
        OR t.quota_updated_at < v.quota_updated_at
        OR (
-         v.expected_switch_version IS NOT NULL
-         AND t.quota_updated_at = v.expected_switch_version
-         AND t.quota_label IS NULL
+         t.quota_label IS NULL
          AND t.quota_usage_label IS NULL
          AND t.quota_meta IS NULL
+         AND (
+           (
+             v.expected_switch_version IS NOT NULL
+             AND t.quota_updated_at = v.expected_switch_version
+           )
+           OR (
+             v.expected_agent_type IS NOT NULL
+             AND t.quota_updated_at = v.quota_updated_at
+             AND t.updated_at IS NOT NULL
+             AND t.updated_at >= t.quota_updated_at
+             AND (
+               v.quota_label IS NOT NULL
+               OR v.quota_usage_label IS NOT NULL
+               OR v.quota_meta IS NOT NULL
+             )
+           )
+         )
        )
      )
      AND (v.expected_agent_type IS NULL OR t.${agentCol} = v.expected_agent_type)`;

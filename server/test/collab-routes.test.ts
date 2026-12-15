@@ -381,11 +381,21 @@ function makeCollabTestEnv() {
               row.quota_updated_at == null
               || row.quota_updated_at < qUpdatedAt
               || (
-                expectedSwitchVersion != null
-                && row.quota_updated_at === expectedSwitchVersion
-                && row.quota_label == null
+                row.quota_label == null
                 && row.quota_usage_label == null
                 && row.quota_meta == null
+                && (
+                  (
+                    expectedSwitchVersion != null
+                    && row.quota_updated_at === expectedSwitchVersion
+                  )
+                  || (
+                    expectedAgentType != null
+                    && row.quota_updated_at === qUpdatedAt
+                    && (row.updated_at == null || row.updated_at >= row.quota_updated_at)
+                    && (qLabel != null || qUsage != null || qMeta != null)
+                  )
+                )
               )
             )
             && (expectedAgentType == null || row.agent_type === expectedAgentType)
@@ -418,11 +428,21 @@ function makeCollabTestEnv() {
               row.quota_updated_at == null
               || row.quota_updated_at < qUpdatedAt
               || (
-                expectedSwitchVersion != null
-                && row.quota_updated_at === expectedSwitchVersion
-                && row.quota_label == null
+                row.quota_label == null
                 && row.quota_usage_label == null
                 && row.quota_meta == null
+                && (
+                  (
+                    expectedSwitchVersion != null
+                    && row.quota_updated_at === expectedSwitchVersion
+                  )
+                  || (
+                    expectedAgentType != null
+                    && row.quota_updated_at === qUpdatedAt
+                    && (row.updated_at == null || row.updated_at >= row.quota_updated_at)
+                    && (qLabel != null || qUsage != null || qMeta != null)
+                  )
+                )
               )
             )
             && (expectedAgentType == null || row.type === expectedAgentType)
