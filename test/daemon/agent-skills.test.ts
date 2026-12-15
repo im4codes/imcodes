@@ -10,7 +10,9 @@ import {
   AGENT_SKILLS_ERROR,
   AGENT_SKILLS_FEATURED_CATALOG,
   AGENT_SKILLS_FEATURED_CATEGORY,
+  AGENT_SKILLS_LIMITS,
   AGENT_SKILLS_MSG,
+  AGENT_SKILL_OP_PHASE,
   groupAgentSkillSelectionsBySource,
   isAgentSkillName,
   isAgentSkillRepository,
@@ -18,7 +20,12 @@ import {
   readAgentSkillsRunRequest,
 } from '../../shared/agent-skills.js';
 import {
+  INSTALLER_MIRROR_NPM_REGISTRY,
+  INSTALLER_OFFICIAL_NPM_REGISTRY,
+} from '../../shared/installer-contract.js';
+import {
   agentSkillsCliArguments,
+  createAgentSkillsCliRunner,
   createAgentSkillsRunner,
   expandAgentSkillReferences,
   handleAgentSkillsCommand,
@@ -194,20 +201,23 @@ describe('agent skill requests', () => {
     expect(readAgentSkillsRunRequest({ action: 'exec', source: 'a/b' })).toBeNull();
   });
 
-  it('runs one CLI at a time on a machine and returns the skills afterwards', async () => {
+  it('serializes CLI calls without returning BUSY and returns updated skills', async () => {
     const root = await home();
-    let release!: () => void;
+    const releases: Array<() => void> = [];
     const runCli = vi.fn(() => new Promise<{ ok: boolean; output: string }>((resolve) => {
-      release = () => resolve({ ok: true, output: 'Installed 1 skill' });
+      releases.push(() => resolve({ ok: true, output: `CLI done ${releases.length}` }));
     }));
-    const run = createAgentSkillsRunner({ homeDir: root, runCli });
+    const run = createAgentSkillsRunner({ homeDir: root, runCli, preferNative: false });
     const first = run({ action: AGENT_SKILLS_ACTION.ADD, source: 'owner/repo' });
-    expect(await run({ action: AGENT_SKILLS_ACTION.UPDATE })).toEqual({ ok: false, error: AGENT_SKILLS_ERROR.BUSY, skills: [] });
+    await vi.waitFor(() => expect(releases).toHaveLength(1));
+    const second = run({ action: AGENT_SKILLS_ACTION.UPDATE });
+    await Promise.resolve();
+    expect(releases).toHaveLength(1); // serialized behind first CLI call, not rejected with BUSY
     await skill(root, 'fresh', 'description: fresh');
-    release();
-    expect(await first).toEqual({
+    releases[0]!();
+    expect(await first).toMatchObject({
       ok: true,
-      output: 'Installed 1 skill',
+      output: 'CLI done 1',
       skills: [{
         name: 'fresh',
         description: 'fresh',
@@ -216,7 +226,161 @@ describe('agent skill requests', () => {
         uri: 'skill://user_default/fresh',
       }],
     });
-    expect(runCli).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(releases).toHaveLength(2));
+    releases[1]!();
+    expect(await second).toMatchObject({ ok: true, output: 'CLI done 2' });
+    expect(runCli).toHaveBeenCalledTimes(2);
+  });
+
+  it('tracks activeOps on LIST_REQUEST, supports CANCEL action, and returns BUSY past MAX_ACTIVE_OPS', async () => {
+    const root = await home();
+    const { EventEmitter } = await import('node:events');
+    const killedCalls: number[] = [];
+    let spawnCount = 0;
+    const cliRunner = createAgentSkillsCliRunner({
+      resolveNpmCli: () => '/mock/npm-cli.js',
+      probeConnectivity: async () => true,
+      spawnImpl: vi.fn(() => {
+        spawnCount += 1;
+        const idx = spawnCount;
+        const child = new EventEmitter() as EventEmitter & { stdout: EventEmitter; stderr: EventEmitter; kill: () => void };
+        child.stdout = new EventEmitter();
+        child.stderr = new EventEmitter();
+        child.kill = () => { killedCalls.push(idx); };
+        return child as never;
+      }) as never,
+      env: { PATH: '/usr/bin' },
+    });
+
+    const run = createAgentSkillsRunner({ homeDir: root, runCli: cliRunner, preferNative: false });
+    const runningPromise = run({ action: AGENT_SKILLS_ACTION.ADD, source: 'https://gitlab.com/team/skills', names: ['docx'], opId: 'op-cli-cancel-1' });
+    await vi.waitFor(() => expect(spawnCount).toBe(1));
+
+    const listSent: Array<Record<string, unknown>> = [];
+    await handleAgentSkillsCommand(
+      { type: AGENT_SKILLS_MSG.LIST_REQUEST, requestId: 'list-1' },
+      (msg) => listSent.push(msg),
+      run,
+      { homeDir: root },
+    );
+    expect(listSent[0]?.activeOps).toEqual([
+      expect.objectContaining({
+        opId: 'op-cli-cancel-1',
+        action: AGENT_SKILLS_ACTION.ADD,
+        source: 'https://gitlab.com/team/skills',
+        names: ['docx'],
+        phase: AGENT_SKILL_OP_PHASE.CLI_FALLBACK,
+      }),
+    ]);
+
+    const cancelSent: Array<Record<string, unknown>> = [];
+    await handleAgentSkillsCommand(
+      { type: AGENT_SKILLS_MSG.RUN_REQUEST, requestId: 'cancel-1', action: AGENT_SKILLS_ACTION.CANCEL, opId: 'op-cli-cancel-1' },
+      (msg) => cancelSent.push(msg),
+      run,
+      { homeDir: root },
+    );
+    expect(cancelSent[0]).toMatchObject({ type: AGENT_SKILLS_MSG.RUN_RESPONSE, requestId: 'cancel-1', ok: true, opId: 'op-cli-cancel-1' });
+    const res = await runningPromise;
+    expect(res).toMatchObject({ ok: false, error: AGENT_SKILLS_ERROR.CANCELLED, opId: 'op-cli-cancel-1' });
+    expect(killedCalls).toEqual([1]);
+    expect(run.getActiveOps()).toEqual([]);
+
+    // Filling MAX_ACTIVE_OPS slots rejects the next request with BUSY
+    const slotReleases: Array<() => void> = [];
+    const capRunner = createAgentSkillsRunner({
+      homeDir: root,
+      preferNative: false,
+      runCli: () => new Promise<{ ok: boolean; output: string }>((resolve) => {
+        slotReleases.push(() => resolve({ ok: true, output: 'done' }));
+      }),
+    });
+    const pending: Array<Promise<unknown>> = [];
+    for (let i = 0; i < AGENT_SKILLS_LIMITS.MAX_ACTIVE_OPS; i += 1) {
+      pending.push(capRunner({ action: AGENT_SKILLS_ACTION.ADD, source: `owner/repo-${i}`, opId: `cap-${i}` }));
+    }
+    const overflow = await capRunner({ action: AGENT_SKILLS_ACTION.ADD, source: 'owner/overflow', opId: 'cap-overflow' });
+    expect(overflow).toMatchObject({ ok: false, error: AGENT_SKILLS_ERROR.BUSY, opId: 'cap-overflow' });
+    for (let i = 0; i < AGENT_SKILLS_LIMITS.MAX_ACTIVE_OPS; i += 1) {
+      await vi.waitFor(() => expect(slotReleases.length).toBeGreaterThan(i));
+      slotReleases[i]!();
+    }
+    await Promise.all(pending);
+    expect(capRunner.getActiveOps()).toEqual([]);
+  });
+
+  it('probes INSTALLER_PROBE_URL before CLI fallback, caches probe results, and respects explicit registry env', async () => {
+    const { EventEmitter } = await import('node:events');
+    const recordedRegistries: Array<string | undefined> = [];
+    const spawnFailThenOk = vi.fn((_cmd: string, _args: readonly string[], opts: { env?: NodeJS.ProcessEnv }) => {
+      recordedRegistries.push(opts.env?.npm_config_registry);
+      const child = new EventEmitter() as EventEmitter & { stdout: EventEmitter; stderr: EventEmitter; kill: () => void };
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = () => {};
+      queueMicrotask(() => {
+        if (recordedRegistries.length % 2 === 1) {
+          child.stderr.emit('data', Buffer.from('first registry failed'));
+          child.emit('close', 1);
+        } else {
+          child.stdout.emit('data', Buffer.from('second registry ok'));
+          child.emit('close', 0);
+        }
+      });
+      return child as never;
+    });
+
+    // 1. Unreachable probe -> Tencent mirror first, then official npm fallback + 5 min cache
+    let fakeNow = 10_000;
+    const probeFalse = vi.fn(async () => false);
+    const cliUnreachable = createAgentSkillsCliRunner({
+      resolveNpmCli: () => '/mock/npm-cli.js',
+      spawnImpl: spawnFailThenOk as never,
+      env: { PATH: '/usr/bin' },
+      probeConnectivity: probeFalse,
+      probeCacheTtlMs: 300_000,
+      nowMs: () => fakeNow,
+    });
+    const r1 = await cliUnreachable(['add', 'https://gitlab.com/team/a', '--global', '--yes']);
+    expect(r1.ok).toBe(true);
+    expect(recordedRegistries).toEqual([INSTALLER_MIRROR_NPM_REGISTRY, INSTALLER_OFFICIAL_NPM_REGISTRY]);
+    expect(probeFalse).toHaveBeenCalledTimes(1);
+
+    fakeNow += 60_000;
+    await cliUnreachable(['add', 'https://gitlab.com/team/b', '--global', '--yes']);
+    expect(probeFalse).toHaveBeenCalledTimes(1); // served from 5-min cache
+
+    fakeNow += 300_000;
+    await cliUnreachable(['add', 'https://gitlab.com/team/c', '--global', '--yes']);
+    expect(probeFalse).toHaveBeenCalledTimes(2); // expired cache re-probes
+
+    // 2. Reachable probe -> official first (undefined override), then Tencent mirror
+    recordedRegistries.length = 0;
+    const probeTrue = vi.fn(async () => true);
+    const cliReachable = createAgentSkillsCliRunner({
+      resolveNpmCli: () => '/mock/npm-cli.js',
+      spawnImpl: spawnFailThenOk as never,
+      env: { PATH: '/usr/bin' },
+      probeConnectivity: probeTrue,
+    });
+    const r2 = await cliReachable(['add', 'https://gitlab.com/team/d', '--global', '--yes']);
+    expect(r2.ok).toBe(true);
+    expect(recordedRegistries).toEqual([undefined, INSTALLER_MIRROR_NPM_REGISTRY]);
+    expect(probeTrue).toHaveBeenCalledTimes(1);
+
+    // 3. Explicit npm_config_registry bypasses probe completely
+    recordedRegistries.length = 0;
+    const probeUnused = vi.fn(async () => false);
+    const cliExplicit = createAgentSkillsCliRunner({
+      resolveNpmCli: () => '/mock/npm-cli.js',
+      spawnImpl: spawnFailThenOk as never,
+      env: { PATH: '/usr/bin', npm_config_registry: 'https://custom.registry.example/' },
+      probeConnectivity: probeUnused,
+    });
+    const r3 = await cliExplicit(['add', 'https://gitlab.com/team/e', '--global', '--yes']);
+    expect(r3.ok).toBe(false);
+    expect(probeUnused).not.toHaveBeenCalled();
+    expect(recordedRegistries).toEqual(['https://custom.registry.example/']);
   });
 
   it('answers an invalid run request without running anything', async () => {

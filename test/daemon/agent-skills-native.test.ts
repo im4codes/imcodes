@@ -13,6 +13,7 @@ import {
   AGENT_SKILLS_ACTION,
   AGENT_SKILLS_ERROR,
   AGENT_SKILLS_GITHUB_ARCHIVE_MIRROR_ENV,
+  AGENT_SKILL_OP_PHASE,
 } from '../../shared/agent-skills.js';
 import { INSTALLER_MIRROR_NPM_REGISTRY } from '../../shared/installer-contract.js';
 import {
@@ -577,12 +578,12 @@ describe('createAgentSkillsRunner & createAgentSkillsCliRunner fallback/mirror i
 
     const first = run({ action: AGENT_SKILLS_ACTION.ADD, source: 'owner/repo' });
     await gate;
-    const concurrent = await run({ action: AGENT_SKILLS_ACTION.UPDATE });
-    expect(concurrent).toMatchObject({ ok: false, error: AGENT_SKILLS_ERROR.BUSY });
+    const concurrent = run({ action: AGENT_SKILLS_ACTION.UPDATE });
     resolveDownload();
 
-    const firstRes = await first;
+    const [firstRes, concurrentRes] = await Promise.all([first, concurrent]);
     expect(firstRes.ok).toBe(true);
+    expect(concurrentRes.ok).toBe(true);
     expect(firstRes.skills.map((s) => s.name)).toEqual(['native-one']);
     expect(runCli).not.toHaveBeenCalled();
 
@@ -622,6 +623,7 @@ describe('createAgentSkillsRunner & createAgentSkillsCliRunner fallback/mirror i
       resolveNpmCli: () => '/mock/npm-cli.js',
       spawnImpl: spawnImpl as never,
       env: { PATH: '/usr/bin' },
+      probeConnectivity: async () => true,
     });
     const res1 = await autoMirrorCli(['add', 'https://gitlab.com/team/skills', '--global', '--yes']);
     expect(res1.ok).toBe(true);
@@ -974,6 +976,7 @@ describe('createAgentSkillsRunner & createAgentSkillsCliRunner fallback/mirror i
         env: { PATH: '/usr/bin' },
         timeoutMs: 300_000,
         nowMs: nowFn,
+        probeConnectivity: async () => true,
       });
 
       const p1 = cliRunner(['add', 'https://gitlab.com/team/skills', '--global', '--yes']);
@@ -1021,7 +1024,7 @@ describe('createAgentSkillsRunner & createAgentSkillsCliRunner fallback/mirror i
         homeDir,
         runNative: async (_req, opts) => {
           expect(opts.timeoutMs).toBe(300_000);
-          await vi.advanceTimersByTimeAsync(220_000);
+          await new Promise<void>((resolve) => { setTimeout(resolve, 220_000); });
           return { ok: false, output: '', fallbackToCli: true };
         },
         runCli: slowHybridCli,
@@ -1032,7 +1035,8 @@ describe('createAgentSkillsRunner & createAgentSkillsCliRunner fallback/mirror i
 
       const pHybrid = runner({ action: AGENT_SKILLS_ACTION.ADD, source: 'https://gitlab.com/team/skills' });
       // Native takes 220s, then explicit registry CLI gets remaining 80s -> expires right at 300s without retry!
-      await vi.advanceTimersByTimeAsync(300_000);
+      await vi.advanceTimersByTimeAsync(220_000);
+      await vi.advanceTimersByTimeAsync(80_000);
       const resHybrid = await pHybrid;
       expect(resHybrid.ok).toBe(false);
       expect(resHybrid.error).toBe(AGENT_SKILLS_ERROR.TIMEOUT);
@@ -1669,5 +1673,140 @@ describe('createAgentSkillsRunner & createAgentSkillsCliRunner fallback/mirror i
     expect(cliMixedFail.ok).toBe(false);
     expect(cliMixedFail.error).toBe(AGENT_SKILLS_ERROR.INVALID_REQUEST);
     expect(runCli).toHaveBeenCalledTimes(1);
+  });
+
+  it('runs concurrent native ADD downloads in parallel and serializes .skill-lock.json commits without clobbering', async () => {
+    const homeDir = await makeTempHome();
+    const started: string[] = [];
+    let releaseA!: () => void;
+    let releaseB!: () => void;
+    let bothStarted!: () => void;
+    const gateBoth = new Promise<void>((resolve) => { bothStarted = resolve; });
+
+    const fetchImpl = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('org-a/repo-a')) {
+        started.push('a');
+        if (started.length === 2) bothStarted();
+        await new Promise<void>((resolve) => { releaseA = resolve; });
+        return binaryResponse(buildTarGz([
+          { name: 'repo-main/skills/docx/SKILL.md', content: '---\nname: docx\ndescription: Docx\n---\n# Docx\n' },
+        ]));
+      }
+      started.push('b');
+      if (started.length === 2) bothStarted();
+      await new Promise<void>((resolve) => { releaseB = resolve; });
+      return binaryResponse(buildTarGz([
+        { name: 'repo-main/skills/xlsx/SKILL.md', content: '---\nname: xlsx\ndescription: Xlsx\n---\n# Xlsx\n' },
+      ]));
+    });
+
+    const run = createAgentSkillsRunner({
+      homeDir,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      env: {},
+    });
+
+    const pA = run({ action: AGENT_SKILLS_ACTION.ADD, source: 'org-a/repo-a', names: ['docx'] });
+    const pB = run({ action: AGENT_SKILLS_ACTION.ADD, source: 'org-b/repo-b', names: ['xlsx'] });
+    await gateBoth;
+    // Finish B before A so out-of-order commits verify lockfile serialization
+    releaseB();
+    const resB = await pB;
+    expect(resB.ok).toBe(true);
+    releaseA();
+    const resA = await pA;
+    expect(resA.ok).toBe(true);
+
+    const lockRaw = JSON.parse(await readFile(join(homeDir, '.agents', '.skill-lock.json'), 'utf8')) as { skills: Record<string, unknown> };
+    expect(Object.keys(lockRaw.skills).sort()).toEqual(['docx', 'xlsx']);
+  });
+
+  it('aborts stalled archive stream fast via stallTimeoutMs, skips timed-out host, and reports streaming progress + cancel', async () => {
+    const homeDir = await makeTempHome();
+    const attemptedUrls: string[] = [];
+
+    const stallFetch = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      attemptedUrls.push(url);
+      if (url.startsWith('https://codeload.github.com/')) {
+        // Stream opens but never pushes a byte until aborted by stall timeout
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            init?.signal?.addEventListener('abort', () => {
+              try { controller.error(new Error('aborted')); } catch { /* ignore */ }
+            }, { once: true });
+          },
+        });
+        return new Response(stream, { status: 200 });
+      }
+      return binaryResponse(buildTarGz([
+        { name: 'repo-main/skills/fast-fallback/SKILL.md', content: '---\nname: fast-fallback\ndescription: Fast\n---\n# Fast\n' },
+      ]));
+    });
+
+    const runStall = createAgentSkillsRunner({
+      homeDir,
+      fetchImpl: stallFetch as unknown as typeof fetch,
+      stallTimeoutMs: 50,
+      timeoutMs: 10_000,
+      env: {},
+    });
+    const resStall = await runStall({ action: AGENT_SKILLS_ACTION.ADD, source: 'owner/stalled' });
+    expect(resStall.ok).toBe(true);
+    // Skipped second codeload branch attempt (refs/heads/master) after refs/heads/main timed out on codeload.github.com
+    expect(attemptedUrls.filter((u) => u.startsWith('https://codeload.github.com/'))).toHaveLength(1);
+    expect(attemptedUrls.some((u) => u.startsWith('https://api.github.com/'))).toBe(true);
+
+    // Streaming progress + mid-flight cancel
+    let pushSecondChunk!: () => void;
+    let chunk1Read!: () => void;
+    const gateChunk1 = new Promise<void>((r) => { chunk1Read = r; });
+    const fullArchive = buildTarGz([
+      { name: 'repo-main/skills/cancellable/SKILL.md', content: '---\nname: cancellable\ndescription: Cancel\n---\n# Cancel\n' },
+    ]);
+    const half = Math.max(1, Math.floor(fullArchive.length / 2));
+    const progressFetch = vi.fn(async (_input: string | URL, init?: RequestInit) => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(fullArchive.subarray(0, half));
+          chunk1Read();
+          pushSecondChunk = () => {
+            controller.enqueue(fullArchive.subarray(half));
+            controller.close();
+          };
+          init?.signal?.addEventListener('abort', () => {
+            try { controller.error(new Error('cancelled')); } catch { /* ignore */ }
+          }, { once: true });
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'content-length': String(fullArchive.length) },
+      });
+    });
+
+    const runCancel = createAgentSkillsRunner({
+      homeDir,
+      fetchImpl: progressFetch as unknown as typeof fetch,
+      timeoutMs: 10_000,
+      env: {},
+    });
+    const opPromise = runCancel({ action: AGENT_SKILLS_ACTION.ADD, source: 'owner/cancel-repo', opId: 'op-stream-1' });
+    await gateChunk1;
+    await vi.waitFor(() => {
+      const active = runCancel.getActiveOps();
+      expect(active).toHaveLength(1);
+      expect(active[0]?.phase).toBe(AGENT_SKILL_OP_PHASE.DOWNLOADING);
+      expect(active[0]?.progressPct).toBeGreaterThan(0);
+      expect(active[0]?.progressPct).toBeLessThan(100);
+    });
+    expect(runCancel.cancel?.('op-stream-1')).toMatchObject({ ok: true, opId: 'op-stream-1' });
+    const cancelledRes = await opPromise;
+    expect(cancelledRes).toMatchObject({ ok: false, error: AGENT_SKILLS_ERROR.CANCELLED, opId: 'op-stream-1' });
+    expect(runCancel.getActiveOps()).toEqual([]);
+    const entries = await readdir(join(homeDir, '.agents', 'skills'));
+    expect(entries.some((e) => e.startsWith('.tmp-install-'))).toBe(false);
+    void pushSecondChunk;
   });
 });

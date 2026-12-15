@@ -13,6 +13,7 @@ import type { Env } from '../env.js';
 import { requireAuth } from '../security/authorization.js';
 import { askOwnedDaemon, ownedDaemonServerId } from './owned-daemon-request.js';
 import {
+  AGENT_SKILLS_ACTION,
   AGENT_SKILLS_DIRECTORY,
   AGENT_SKILLS_DIRECTORY_ERROR,
   AGENT_SKILLS_ERROR,
@@ -40,7 +41,10 @@ agentSkillsRoutes.get('/agent-skills', requireAuth({ refuseDaemonCredential: tru
     LIST_TIMEOUT_MS,
   );
   if ('error' in answer) return c.json({ error: answer.error }, 409);
-  return c.json({ skills: Array.isArray(answer.reply.skills) ? answer.reply.skills : [] });
+  return c.json({
+    skills: Array.isArray(answer.reply.skills) ? answer.reply.skills : [],
+    ...(Array.isArray(answer.reply.activeOps) ? { activeOps: answer.reply.activeOps } : {}),
+  });
 });
 
 agentSkillsRoutes.post('/agent-skills/run', requireAuth({ refuseDaemonCredential: true }), async (c) => {
@@ -52,6 +56,28 @@ agentSkillsRoutes.post('/agent-skills/run', requireAuth({ refuseDaemonCredential
     target.serverId,
     { type: AGENT_SKILLS_MSG.RUN_REQUEST, requestId: `agent-skills-${randomUUID()}`, ...request },
     RUN_TIMEOUT_MS,
+  );
+  if ('error' in answer) return c.json({ ok: false, error: answer.error }, 409);
+  return c.json(answer.reply);
+});
+
+agentSkillsRoutes.post('/agent-skills/cancel', requireAuth({ refuseDaemonCredential: true }), async (c) => {
+  const body = await c.req.json().catch(() => null);
+  const opId = body && typeof body === 'object' && !Array.isArray(body) ? (body as { opId?: unknown }).opId : undefined;
+  const request = readAgentSkillsRunRequest({ action: AGENT_SKILLS_ACTION.CANCEL, opId });
+  if (!request || !request.opId) {
+    return c.json({ error: AGENT_SKILLS_ERROR.INVALID_REQUEST }, 400);
+  }
+  const target = await ownedDaemonServerId(c);
+  if ('response' in target) return target.response;
+  const answer = await askOwnedDaemon(
+    target.serverId,
+    {
+      type: AGENT_SKILLS_MSG.RUN_REQUEST,
+      requestId: `agent-skills-${randomUUID()}`,
+      ...request,
+    },
+    10_000,
   );
   if ('error' in answer) return c.json({ ok: false, error: answer.error }, 409);
   return c.json(answer.reply);

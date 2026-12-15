@@ -21,6 +21,7 @@ import { createGunzip, inflateRawSync } from 'node:zlib';
 import { parseDocument } from 'yaml';
 import {
   AGENT_SKILL_FILE_NAME,
+  AGENT_SKILL_OP_PHASE,
   AGENT_SKILLS_ACTION,
   AGENT_SKILLS_ARCHIVE_LIMITS,
   AGENT_SKILLS_DIRECTORY_SEGMENTS,
@@ -29,6 +30,7 @@ import {
   AGENT_SKILLS_LIMITS,
   AGENT_SKILLS_LOCK_FILE_SEGMENTS,
   isAgentSkillName,
+  type AgentSkillOpPhase,
   type AgentSkillsError,
   type AgentSkillsRunRequest,
 } from '../../shared/agent-skills.js';
@@ -92,6 +94,13 @@ export interface AgentSkillsNativeResult {
   fallbackNames?: string[];
 }
 
+export interface AgentSkillsNativeProgress {
+  phase?: AgentSkillOpPhase;
+  downloadedBytes?: number;
+  totalBytes?: number;
+  progressPct?: number;
+}
+
 export interface AgentSkillsNativeOptions {
   homeDir?: string;
   env?: NodeJS.ProcessEnv;
@@ -100,6 +109,10 @@ export interface AgentSkillsNativeOptions {
   proxyTransportHooks?: ProxyTransportHooks;
   lookupHost?: HostLookupFn;
   timeoutMs?: number;
+  stallTimeoutMs?: number;
+  signal?: AbortSignal;
+  onProgress?: (progress: AgentSkillsNativeProgress) => void;
+  runWithCommitLock?: <T>(fn: () => Promise<T>) => Promise<T>;
   fsOps?: NativeFsOps;
 }
 
@@ -561,22 +574,49 @@ async function fetchWithSafeRedirects(
   throw new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, 'too_many_redirects');
 }
 
-async function readBoundedResponseBuffer(response: Response, maxBytes: number): Promise<Buffer> {
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (!signal?.aborted) return;
+  if (signal.reason instanceof NativeSkillError) throw signal.reason;
+  if (signal.reason === AGENT_SKILLS_ERROR.CANCELLED) {
+    throw new NativeSkillError(AGENT_SKILLS_ERROR.CANCELLED, 'Skills operation cancelled.');
+  }
+  throw new NativeSkillError(AGENT_SKILLS_ERROR.TIMEOUT, 'archive_download_timeout');
+}
+
+async function readBoundedResponseBuffer(
+  response: Response,
+  maxBytes: number,
+  opts: {
+    signal?: AbortSignal;
+    onProgress?: (downloadedBytes: number, totalBytes?: number) => void;
+  } = {},
+): Promise<Buffer> {
+  throwIfAborted(opts.signal);
   const lenHeader = response.headers?.get?.('content-length');
+  let declaredTotal: number | undefined;
   if (lenHeader) {
     const declared = Number(lenHeader);
     if (Number.isFinite(declared) && declared > maxBytes) {
       await response.body?.cancel?.().catch(() => {});
       throw new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, `archive_download_limit_exceeded:${declared}`);
     }
+    if (Number.isFinite(declared) && declared > 0) {
+      declaredTotal = declared;
+    }
   }
   if (response.body && typeof response.body.getReader === 'function') {
     const reader = response.body.getReader();
     const chunks: Buffer[] = [];
     let total = 0;
+    const onAbort = () => {
+      void reader.cancel(opts.signal?.reason).catch(() => {});
+    };
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
     try {
       while (true) {
+        throwIfAborted(opts.signal);
         const step = await reader.read();
+        throwIfAborted(opts.signal);
         if (step.done) break;
         const chunk = Buffer.from(step.value);
         total += chunk.length;
@@ -585,16 +625,38 @@ async function readBoundedResponseBuffer(response: Response, maxBytes: number): 
           throw new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, `archive_download_limit_exceeded:${total}`);
         }
         chunks.push(chunk);
+        opts.onProgress?.(total, declaredTotal);
       }
     } finally {
+      opts.signal?.removeEventListener('abort', onAbort);
       reader.releaseLock();
     }
     return Buffer.concat(chunks, total);
   }
-  const ab = await response.arrayBuffer();
+  const ab = await new Promise<ArrayBuffer>((resolveBuf, rejectBuf) => {
+    const onAbort = () => {
+      try {
+        throwIfAborted(opts.signal);
+      } catch (err) {
+        rejectBuf(err);
+      }
+    };
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
+    response.arrayBuffer().then(
+      (buf) => {
+        opts.signal?.removeEventListener('abort', onAbort);
+        resolveBuf(buf);
+      },
+      (err) => {
+        opts.signal?.removeEventListener('abort', onAbort);
+        rejectBuf(err);
+      },
+    );
+  });
   if (ab.byteLength > maxBytes) {
     throw new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, `archive_download_limit_exceeded:${ab.byteLength}`);
   }
+  opts.onProgress?.(ab.byteLength, declaredTotal ?? (ab.byteLength > 0 ? ab.byteLength : undefined));
   return Buffer.from(ab);
 }
 
@@ -1651,6 +1713,48 @@ async function commitSkillTransactions(opts: {
   }
 }
 
+function createAttemptStallController(
+  outerSignal: AbortSignal | undefined,
+  stallTimeoutMs: number,
+): {
+  signal: AbortSignal;
+  resetIdleTimer: () => void;
+  didStallTimeout: () => boolean;
+  cleanup: () => void;
+} {
+  const ctrl = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let stalled = false;
+  const onOuterAbort = () => {
+    if (timer) clearTimeout(timer);
+    ctrl.abort(outerSignal?.reason);
+  };
+  const resetIdleTimer = () => {
+    if (timer) clearTimeout(timer);
+    if (ctrl.signal.aborted) return;
+    timer = setTimeout(() => {
+      stalled = true;
+      ctrl.abort(new NativeSkillError(AGENT_SKILLS_ERROR.TIMEOUT, 'archive_download_stall_timeout'));
+    }, Math.max(1, stallTimeoutMs));
+    timer.unref?.();
+  };
+  if (outerSignal?.aborted) {
+    ctrl.abort(outerSignal.reason);
+  } else {
+    outerSignal?.addEventListener('abort', onOuterAbort, { once: true });
+    resetIdleTimer();
+  }
+  return {
+    signal: ctrl.signal,
+    resetIdleTimer,
+    didStallTimeout: () => stalled,
+    cleanup: () => {
+      if (timer) clearTimeout(timer);
+      outerSignal?.removeEventListener('abort', onOuterAbort);
+    },
+  };
+}
+
 async function downloadAndStageArchive(
   parsed: Extract<ParsedNativeSkillSource, { kind: 'github' | 'archive' }>,
   stagingDir: string,
@@ -1661,10 +1765,13 @@ async function downloadAndStageArchive(
     proxyTransportHooks?: ProxyTransportHooks;
     lookupHost?: HostLookupFn;
     signal?: AbortSignal;
+    stallTimeoutMs?: number;
+    onProgress?: (progress: AgentSkillsNativeProgress) => void;
   },
 ): Promise<{ extractDir: string; resolvedArchiveUrl: string }> {
   const lookupHost = resolveEffectiveLookupHost(opts);
   const httpsRequestImpl = opts.httpsRequestImpl ?? https.request;
+  const stallTimeoutMs = opts.stallTimeoutMs ?? AGENT_SKILLS_LIMITS.DOWNLOAD_STALL_TIMEOUT_MS;
 
   const candidateUrls = parsed.kind === 'github'
     ? buildGitHubArchiveCandidates(parsed, opts.env)
@@ -1672,7 +1779,14 @@ async function downloadAndStageArchive(
 
   let lastError: unknown;
   let downloaded: { buf: Buffer; finalUrl: string } | null = null;
+  const timedOutHosts = new Set<string>();
   for (const candidateUrl of candidateUrls) {
+    throwIfAborted(opts.signal);
+    const candidateHost = new URL(candidateUrl).hostname;
+    if (timedOutHosts.has(candidateHost)) continue;
+
+    opts.onProgress?.({ phase: AGENT_SKILL_OP_PHASE.DOWNLOADING });
+    const attempt = createAttemptStallController(opts.signal, stallTimeoutMs);
     try {
       const { response, finalUrl } = await fetchWithSafeRedirects(candidateUrl, {
         env: opts.env,
@@ -1680,22 +1794,44 @@ async function downloadAndStageArchive(
         httpsRequestImpl,
         proxyTransportHooks: opts.proxyTransportHooks,
         lookupHost,
-        signal: opts.signal,
+        signal: attempt.signal,
       });
+      attempt.resetIdleTimer();
       if (!response.ok || response.status === 204 || response.status === 205) {
         await response.body?.cancel?.().catch(() => {});
         lastError = new NativeSkillError(AGENT_SKILLS_ERROR.CLI_FAILED, `archive_http_${response.status}:${candidateUrl}`);
         continue;
       }
-      const buf = await readBoundedResponseBuffer(response, AGENT_SKILLS_ARCHIVE_LIMITS.MAX_DOWNLOAD_BYTES);
+      const buf = await readBoundedResponseBuffer(response, AGENT_SKILLS_ARCHIVE_LIMITS.MAX_DOWNLOAD_BYTES, {
+        signal: attempt.signal,
+        onProgress: (downloadedBytes, totalBytes) => {
+          attempt.resetIdleTimer();
+          const progressPct = totalBytes && totalBytes > 0
+            ? Math.min(99, Math.round((downloadedBytes / totalBytes) * 100))
+            : undefined;
+          opts.onProgress?.({
+            phase: AGENT_SKILL_OP_PHASE.DOWNLOADING,
+            downloadedBytes,
+            ...(totalBytes ? { totalBytes } : {}),
+            ...(progressPct !== undefined ? { progressPct } : {}),
+          });
+        },
+      });
       downloaded = { buf, finalUrl };
       break;
     } catch (err) {
       if (err instanceof NativeSkillError && err.securityBlocked) throw err;
-      if (opts.signal?.aborted || (err instanceof NativeSkillError && err.errorCode === AGENT_SKILLS_ERROR.TIMEOUT)) {
-        throw new NativeSkillError(AGENT_SKILLS_ERROR.TIMEOUT, 'archive_download_timeout');
+      throwIfAborted(opts.signal);
+      if (attempt.didStallTimeout() || (err instanceof NativeSkillError && err.errorCode === AGENT_SKILLS_ERROR.TIMEOUT)) {
+        timedOutHosts.add(candidateHost);
+        lastError = err instanceof NativeSkillError && err.errorCode === AGENT_SKILLS_ERROR.TIMEOUT
+          ? err
+          : new NativeSkillError(AGENT_SKILLS_ERROR.TIMEOUT, 'archive_download_stalled');
+      } else {
+        lastError = err;
       }
-      lastError = err;
+    } finally {
+      attempt.cleanup();
     }
   }
 
@@ -1706,6 +1842,14 @@ async function downloadAndStageArchive(
       lastError instanceof Error ? lastError.message : 'archive_download_failed',
     );
   }
+
+  throwIfAborted(opts.signal);
+  opts.onProgress?.({
+    phase: AGENT_SKILL_OP_PHASE.EXTRACTING,
+    downloadedBytes: downloaded.buf.length,
+    totalBytes: downloaded.buf.length,
+    progressPct: 100,
+  });
 
   const format = detectArchiveFormat(
     downloaded.buf,
@@ -1742,6 +1886,8 @@ async function prepareSourceStagePlans(input: {
   proxyTransportHooks?: ProxyTransportHooks;
   lookupHost?: HostLookupFn;
   signal?: AbortSignal;
+  stallTimeoutMs?: number;
+  onProgress?: (progress: AgentSkillsNativeProgress) => void;
   fsOps?: NativeFsOps;
 }): Promise<PreparedStagePlan[]> {
   const mkdirFn = input.fsOps?.mkdir ?? mkdir;
@@ -1753,6 +1899,8 @@ async function prepareSourceStagePlans(input: {
     proxyTransportHooks: input.proxyTransportHooks,
     lookupHost: input.lookupHost,
     signal: input.signal,
+    stallTimeoutMs: input.stallTimeoutMs,
+    onProgress: input.onProgress,
   });
   const { repoRoot, unwrappedDirName } = await resolveArchiveRoot(extractDir);
   const realRepoRoot = await realpath(repoRoot);
@@ -1799,74 +1947,85 @@ async function prepareSourceStagePlans(input: {
 async function runNativeRemove(
   names: readonly string[],
   homeDir: string,
-  fsOps: NativeFsOps = {},
+  opts: {
+    fsOps?: NativeFsOps;
+    signal?: AbortSignal;
+    onProgress?: (progress: AgentSkillsNativeProgress) => void;
+    runWithCommitLock?: <T>(fn: () => Promise<T>) => Promise<T>;
+  } = {},
 ): Promise<AgentSkillsNativeResult> {
+  const fsOps = opts.fsOps ?? {};
   if (names.length === 0 || !names.every(isAgentSkillName)) {
     return { ok: false, error: AGENT_SKILLS_ERROR.INVALID_REQUEST, output: 'Invalid skill names for remove.' };
   }
-  const { realHome, agentsDir, skillsDir, realSkillsDir } = await ensureSafeSkillsRootDirs(homeDir);
-  const lockPath = join(homeDir, ...AGENT_SKILLS_LOCK_FILE_SEGMENTS);
-  const lockData = await readLockFileStrict(lockPath, realHome, fsOps);
-  const lstatFn = fsOps.lstat ?? lstat;
+  const withCommitLock = opts.runWithCommitLock ?? (async <T>(fn: () => Promise<T>) => await fn());
+  return await withCommitLock(async () => {
+    throwIfAborted(opts.signal);
+    opts.onProgress?.({ phase: AGENT_SKILL_OP_PHASE.INSTALLING });
+    const { realHome, agentsDir, skillsDir, realSkillsDir } = await ensureSafeSkillsRootDirs(homeDir);
+    const lockPath = join(homeDir, ...AGENT_SKILLS_LOCK_FILE_SEGMENTS);
+    const lockData = await readLockFileStrict(lockPath, realHome, fsOps);
+    const lstatFn = fsOps.lstat ?? lstat;
 
-  const removeTargets: Array<{ name: string; candidatePath: string }> = [];
-  const seenTargets = new Set<string>();
-  for (const name of names) {
-    if (seenTargets.has(name)) continue;
-    seenTargets.add(name);
-    if (name.includes('/') || name.includes('\\') || name.includes('..') || !isAgentSkillName(name)) {
-      return { ok: false, error: AGENT_SKILLS_ERROR.INVALID_REQUEST, output: `Unsafe skill name: ${name}` };
-    }
-    const candidate = join(skillsDir, name);
-    if (dirname(resolve(candidate)) !== resolve(skillsDir) || basename(resolve(candidate)) !== name) {
-      return { ok: false, error: AGENT_SKILLS_ERROR.INVALID_REQUEST, output: `Path outside skills directory: ${name}` };
-    }
-    let st;
-    try {
-      st = await lstatFn(candidate);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') continue;
-      throw err;
-    }
-    if (st.isSymbolicLink()) {
-      const realTarget = await realpath(candidate).catch(() => null);
-      if (realTarget && !isWithinRealRoot(realTarget, realHome, process.platform)) {
-        return { ok: false, error: AGENT_SKILLS_ERROR.INVALID_REQUEST, output: `Refusing to remove symlink escaping home: ${name}` };
+    const removeTargets: Array<{ name: string; candidatePath: string }> = [];
+    const seenTargets = new Set<string>();
+    for (const name of names) {
+      if (seenTargets.has(name)) continue;
+      seenTargets.add(name);
+      if (name.includes('/') || name.includes('\\') || name.includes('..') || !isAgentSkillName(name)) {
+        return { ok: false, error: AGENT_SKILLS_ERROR.INVALID_REQUEST, output: `Unsafe skill name: ${name}` };
+      }
+      const candidate = join(skillsDir, name);
+      if (dirname(resolve(candidate)) !== resolve(skillsDir) || basename(resolve(candidate)) !== name) {
+        return { ok: false, error: AGENT_SKILLS_ERROR.INVALID_REQUEST, output: `Path outside skills directory: ${name}` };
+      }
+      let st;
+      try {
+        st = await lstatFn(candidate);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') continue;
+        throw err;
+      }
+      if (st.isSymbolicLink()) {
+        const realTarget = await realpath(candidate).catch(() => null);
+        if (realTarget && !isWithinRealRoot(realTarget, realHome, process.platform)) {
+          return { ok: false, error: AGENT_SKILLS_ERROR.INVALID_REQUEST, output: `Refusing to remove symlink escaping home: ${name}` };
+        }
+        removeTargets.push({ name, candidatePath: candidate });
+        continue;
+      }
+      const realTarget = await realpath(candidate);
+      if (!isWithinRealRoot(realTarget, realSkillsDir, process.platform) || dirname(realTarget) !== realSkillsDir) {
+        return { ok: false, error: AGENT_SKILLS_ERROR.INVALID_REQUEST, output: `Refusing to remove target outside skills root: ${name}` };
       }
       removeTargets.push({ name, candidatePath: candidate });
-      continue;
     }
-    const realTarget = await realpath(candidate);
-    if (!isWithinRealRoot(realTarget, realSkillsDir, process.platform) || dirname(realTarget) !== realSkillsDir) {
-      return { ok: false, error: AGENT_SKILLS_ERROR.INVALID_REQUEST, output: `Refusing to remove target outside skills root: ${name}` };
+
+    const uniqueNames = [...seenTargets];
+    const removeLockKeys = uniqueNames.filter((n) => Object.prototype.hasOwnProperty.call(lockData.skills, n));
+    if (removeTargets.length === 0 && removeLockKeys.length === 0) {
+      return { ok: true, output: 'No matching installed skills found.' };
     }
-    removeTargets.push({ name, candidatePath: candidate });
-  }
 
-  const uniqueNames = [...seenTargets];
-  const removeLockKeys = uniqueNames.filter((n) => Object.prototype.hasOwnProperty.call(lockData.skills, n));
-  if (removeTargets.length === 0 && removeLockKeys.length === 0) {
-    return { ok: true, output: 'No matching installed skills found.' };
-  }
-
-  await withTransactionStagingRoot(agentsDir, '.tmp-remove', fsOps, async (stagingRoot) => {
-    await commitSkillTransactions({
-      agentsDir,
-      skillsDir,
-      lockPath,
-      initialLockData: lockData,
-      stagingRoot,
-      removeTargets,
-      removeLockKeys,
-      fsOps,
+    await withTransactionStagingRoot(agentsDir, '.tmp-remove', fsOps, async (stagingRoot) => {
+      await commitSkillTransactions({
+        agentsDir,
+        skillsDir,
+        lockPath,
+        initialLockData: lockData,
+        stagingRoot,
+        removeTargets,
+        removeLockKeys,
+        fsOps,
+      });
     });
-  });
 
-  const removedNames = [...new Set([...removeTargets.map((t) => t.name), ...removeLockKeys])];
-  return {
-    ok: true,
-    output: removedNames.length > 0 ? `Removed ${removedNames.join(', ')}` : 'No matching installed skills found.',
-  };
+    const removedNames = [...new Set([...removeTargets.map((t) => t.name), ...removeLockKeys])];
+    return {
+      ok: true,
+      output: removedNames.length > 0 ? `Removed ${removedNames.join(', ')}` : 'No matching installed skills found.',
+    };
+  });
 }
 
 function buildUpdateSourceFromLock(entry: Record<string, unknown>): {
@@ -1914,12 +2073,16 @@ async function runNativeUpdate(
     proxyTransportHooks?: ProxyTransportHooks;
     lookupHost?: HostLookupFn;
     signal?: AbortSignal;
+    stallTimeoutMs?: number;
+    onProgress?: (progress: AgentSkillsNativeProgress) => void;
+    runWithCommitLock?: <T>(fn: () => Promise<T>) => Promise<T>;
     fsOps?: NativeFsOps;
   },
 ): Promise<AgentSkillsNativeResult> {
   const { realHome, agentsDir, skillsDir } = await ensureSafeSkillsRootDirs(opts.homeDir);
   const lockPath = join(opts.homeDir, ...AGENT_SKILLS_LOCK_FILE_SEGMENTS);
-  const lockData = await readLockFileStrict(lockPath, realHome, opts.fsOps);
+  const withCommitLock = opts.runWithCommitLock ?? (async <T>(fn: () => Promise<T>) => await fn());
+  const lockData = await withCommitLock(async () => await readLockFileStrict(lockPath, realHome, opts.fsOps));
 
   let targets: string[];
   if (names && names.length > 0) {
@@ -2023,6 +2186,8 @@ async function runNativeUpdate(
         proxyTransportHooks: opts.proxyTransportHooks,
         lookupHost: opts.lookupHost,
         signal: opts.signal,
+        stallTimeoutMs: opts.stallTimeoutMs,
+        onProgress: opts.onProgress,
         fsOps: opts.fsOps,
       });
       for (const plan of groupPlans) {
@@ -2033,14 +2198,19 @@ async function runNativeUpdate(
       }
     }
 
-    await commitSkillTransactions({
-      agentsDir,
-      skillsDir,
-      lockPath,
-      initialLockData: lockData,
-      stagingRoot,
-      stagePlans: allPlans,
-      fsOps: opts.fsOps,
+    await withCommitLock(async () => {
+      throwIfAborted(opts.signal);
+      opts.onProgress?.({ phase: AGENT_SKILL_OP_PHASE.INSTALLING });
+      const latestLockData = await readLockFileStrict(lockPath, realHome, opts.fsOps);
+      await commitSkillTransactions({
+        agentsDir,
+        skillsDir,
+        lockPath,
+        initialLockData: latestLockData,
+        stagingRoot,
+        stagePlans: allPlans,
+        fsOps: opts.fsOps,
+      });
     });
 
     return allPlans.map((p) => p.skillName);
@@ -2065,19 +2235,44 @@ export async function runAgentSkillsNative(
   const homeDir = options.homeDir ?? homedir();
   const env = options.env ?? process.env;
   const timeoutMs = options.timeoutMs ?? AGENT_SKILLS_LIMITS.RUN_TIMEOUT_MS;
+  if (options.signal?.aborted) {
+    const cancelled = options.signal.reason === AGENT_SKILLS_ERROR.CANCELLED
+      || (options.signal.reason instanceof NativeSkillError && options.signal.reason.errorCode === AGENT_SKILLS_ERROR.CANCELLED);
+    return {
+      ok: false,
+      error: cancelled ? AGENT_SKILLS_ERROR.CANCELLED : AGENT_SKILLS_ERROR.TIMEOUT,
+      output: cancelled ? 'Skills operation cancelled.' : 'Skills operation timeout budget exhausted.',
+    };
+  }
   if (timeoutMs <= 0) {
     return { ok: false, error: AGENT_SKILLS_ERROR.TIMEOUT, output: 'Skills operation timeout budget exhausted.' };
   }
   const abortController = new AbortController();
+  const onExternalAbort = () => {
+    const cancelled = options.signal?.reason === AGENT_SKILLS_ERROR.CANCELLED
+      || (options.signal?.reason instanceof NativeSkillError && options.signal.reason.errorCode === AGENT_SKILLS_ERROR.CANCELLED);
+    abortController.abort(
+      cancelled
+        ? new NativeSkillError(AGENT_SKILLS_ERROR.CANCELLED, 'Skills operation cancelled.')
+        : new NativeSkillError(AGENT_SKILLS_ERROR.TIMEOUT, 'archive_download_timeout'),
+    );
+  };
+  options.signal?.addEventListener('abort', onExternalAbort, { once: true });
   const timeoutTimer = setTimeout(() => {
     abortController.abort(new NativeSkillError(AGENT_SKILLS_ERROR.TIMEOUT, 'archive_download_timeout'));
   }, timeoutMs);
   timeoutTimer.unref?.();
   const signal = abortController.signal;
+  const withCommitLock = options.runWithCommitLock ?? (async <T>(fn: () => Promise<T>) => await fn());
 
   try {
     if (request.action === AGENT_SKILLS_ACTION.REMOVE) {
-      return await runNativeRemove(request.names ?? [], homeDir, options.fsOps);
+      return await runNativeRemove(request.names ?? [], homeDir, {
+        fsOps: options.fsOps,
+        signal,
+        onProgress: options.onProgress,
+        runWithCommitLock: withCommitLock,
+      });
     }
 
     if (request.action === AGENT_SKILLS_ACTION.UPDATE) {
@@ -2089,6 +2284,9 @@ export async function runAgentSkillsNative(
         proxyTransportHooks: options.proxyTransportHooks,
         lookupHost: options.lookupHost,
         signal,
+        stallTimeoutMs: options.stallTimeoutMs,
+        onProgress: options.onProgress,
+        runWithCommitLock: withCommitLock,
         fsOps: options.fsOps,
       });
     }
@@ -2110,7 +2308,11 @@ export async function runAgentSkillsNative(
 
       const { realHome, agentsDir, skillsDir } = await ensureSafeSkillsRootDirs(homeDir);
       const lockPath = join(homeDir, ...AGENT_SKILLS_LOCK_FILE_SEGMENTS);
-      const initialLockData = await readLockFileStrict(lockPath, realHome, options.fsOps);
+      // Validate existing lockfile early before downloading, then re-read the
+      // latest lockfile inside the commit mutex so concurrent adds merge cleanly.
+      await withCommitLock(async () => {
+        await readLockFileStrict(lockPath, realHome, options.fsOps);
+      });
 
       const plans = await withTransactionStagingRoot(agentsDir, '.tmp-install', options.fsOps, async (stagingRoot) => {
         const prepared = await prepareSourceStagePlans({
@@ -2123,16 +2325,23 @@ export async function runAgentSkillsNative(
           proxyTransportHooks: options.proxyTransportHooks,
           lookupHost: options.lookupHost,
           signal,
+          stallTimeoutMs: options.stallTimeoutMs,
+          onProgress: options.onProgress,
           fsOps: options.fsOps,
         });
-        await commitSkillTransactions({
-          agentsDir,
-          skillsDir,
-          lockPath,
-          initialLockData,
-          stagingRoot,
-          stagePlans: prepared,
-          fsOps: options.fsOps,
+        await withCommitLock(async () => {
+          throwIfAborted(signal);
+          options.onProgress?.({ phase: AGENT_SKILL_OP_PHASE.INSTALLING });
+          const latestLockData = await readLockFileStrict(lockPath, realHome, options.fsOps);
+          await commitSkillTransactions({
+            agentsDir,
+            skillsDir,
+            lockPath,
+            initialLockData: latestLockData,
+            stagingRoot,
+            stagePlans: prepared,
+            fsOps: options.fsOps,
+          });
         });
         return prepared;
       });
@@ -2158,5 +2367,6 @@ export async function runAgentSkillsNative(
     };
   } finally {
     clearTimeout(timeoutTimer);
+    options.signal?.removeEventListener('abort', onExternalAbort);
   }
 }

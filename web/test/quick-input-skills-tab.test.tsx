@@ -3,14 +3,19 @@
  */
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
 import { createRef } from 'preact';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { AgentSkillEntry } from '@shared/agent-skills.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AGENT_SKILLS_ACTION, AGENT_SKILLS_ERROR, AGENT_SKILL_OP_PHASE, type AgentSkillEntry } from '@shared/agent-skills.js';
+import { resetAgentSkillsStoreForTests } from '../src/api/agent-skills-store.js';
 
 const searchDirectoryMock = vi.fn();
 const runAgentSkillsMock = vi.fn();
+const listAgentSkillsStateMock = vi.fn(async () => ({ skills: [], remoteFinished: false }));
+const cancelAgentSkillOpMock = vi.fn(async (_serverId: string, opId: string) => ({ ok: true, opId }));
 vi.mock('../src/api/agent-skills.js', () => ({
   searchAgentSkillsDirectory: (...args: unknown[]) => searchDirectoryMock(...args),
   runAgentSkills: (...args: unknown[]) => runAgentSkillsMock(...args),
+  listAgentSkillsState: (...args: unknown[]) => listAgentSkillsStateMock(...args),
+  cancelAgentSkillOp: (...args: unknown[]) => cancelAgentSkillOpMock(...args),
 }));
 
 vi.mock('react-i18next', () => ({
@@ -29,6 +34,14 @@ vi.mock('../src/util/clipboard.js', () => ({
 }));
 
 import { QuickInputPanel } from '../src/components/QuickInputPanel.js';
+
+beforeEach(() => {
+  resetAgentSkillsStoreForTests();
+  listAgentSkillsStateMock.mockReset();
+  listAgentSkillsStateMock.mockResolvedValue({ skills: [], remoteFinished: false });
+  cancelAgentSkillOpMock.mockReset();
+  cancelAgentSkillOpMock.mockImplementation(async (_serverId: string, opId: string) => ({ ok: true, opId }));
+});
 
 function props(over: Record<string, unknown> = {}) {
   return {
@@ -465,6 +478,7 @@ describe('QuickInputPanel skills tab', () => {
         action: 'add',
         source: 'microsoft/playwright-cli',
         names: ['playwright-cli'],
+        opId: expect.any(String),
       });
     });
     expect(onRefreshSkills).toHaveBeenCalledTimes(1);
@@ -591,5 +605,127 @@ describe('QuickInputPanel skills tab', () => {
       openTabRequest: { tab: 'skills', seq: 1 },
     })} />);
     expect(document.body.querySelector<HTMLButtonElement>('[data-testid="qp-skill-npx-install-gamma-skill"]')!.disabled).toBe(false);
+  });
+
+  it('supports concurrent multi-skill installs, close/reopen persistence with elapsed timer, and per-item cancel', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      vi.setSystemTime(1_000_000);
+      runAgentSkillsMock.mockReset();
+
+      const pendingResolvers = new Map<string, (val: unknown) => void>();
+      runAgentSkillsMock.mockImplementation((_srv: string, req: { names?: string[]; opId: string }) => {
+        const key = req.names?.[0] ?? req.opId;
+        return new Promise((resolve) => {
+          pendingResolvers.set(key, resolve);
+        });
+      });
+
+      const view = render(<QuickInputPanel {...props({
+        skills: [],
+        serverId: 'srv-concurrent',
+        onInsertSkill: vi.fn(),
+        onRefreshSkills: vi.fn(),
+        openTabRequest: { tab: 'skills', seq: 1 },
+      })} />);
+
+      fireEvent.click(document.body.querySelector('[data-testid="qp-skill-subtab-marketplace"]')!);
+      const docxBtn = () => document.body.querySelector<HTMLButtonElement>('[data-testid="qp-skill-npx-install-docx"]')!;
+      const xlsxBtn = () => document.body.querySelector<HTMLButtonElement>('[data-testid="qp-skill-npx-install-xlsx"]')!;
+
+      // Clicking docx does NOT block clicking xlsx concurrently
+      fireEvent.click(docxBtn());
+      fireEvent.click(xlsxBtn());
+
+      expect(runAgentSkillsMock).toHaveBeenCalledTimes(2);
+      expect(docxBtn().disabled).toBe(true);
+      expect(xlsxBtn().disabled).toBe(true);
+      expect(document.body.querySelector('[data-testid="qp-skill-npx-cancel-docx"]')).toBeTruthy();
+      expect(document.body.querySelector('[data-testid="qp-skill-npx-cancel-xlsx"]')).toBeTruthy();
+
+      // Unmount / close panel and advance 5s, then reopen -> installing state and elapsed timer persist!
+      view.unmount();
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      const reopened = render(<QuickInputPanel {...props({
+        skills: [],
+        serverId: 'srv-concurrent',
+        onInsertSkill: vi.fn(),
+        onRefreshSkills: vi.fn(),
+        openTabRequest: { tab: 'skills', seq: 2 },
+      })} />);
+      fireEvent.click(document.body.querySelector('[data-testid="qp-skill-subtab-marketplace"]')!);
+      expect(docxBtn().disabled).toBe(true);
+      expect(docxBtn().textContent).toContain('"elapsed":"5s"');
+      expect(xlsxBtn().disabled).toBe(true);
+      expect(xlsxBtn().textContent).toContain('"elapsed":"5s"');
+
+      // Cancelling docx only clears docx; xlsx continues installing
+      fireEvent.click(document.body.querySelector('[data-testid="qp-skill-npx-cancel-docx"]')!);
+      await waitFor(() => {
+        expect(cancelAgentSkillOpMock).toHaveBeenCalledTimes(1);
+        expect(docxBtn().disabled).toBe(false);
+      });
+      pendingResolvers.get('docx')?.({ ok: false, error: AGENT_SKILLS_ERROR.CANCELLED });
+      await Promise.resolve();
+      expect(xlsxBtn().disabled).toBe(true);
+      expect(document.body.querySelector('[data-testid="qp-skill-npx-notice"]')).toBeNull();
+
+      pendingResolvers.get('xlsx')?.({ ok: true, output: 'installed xlsx', skills: [] });
+      await waitFor(() => {
+        expect(xlsxBtn().textContent).toBe('quick_input.skills_npx_installed');
+      });
+      reopened.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('hydrates activeOps from daemon LIST_RESPONSE with progress percentage and elapsed time across reload', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const now = 2_000_000;
+      vi.setSystemTime(now);
+      listAgentSkillsStateMock.mockImplementation(async (serverId: string) => {
+        const { syncServerAgentSkillOps } = await import('../src/api/agent-skills-store.js');
+        syncServerAgentSkillOps(serverId, [{
+          opId: 'op-daemon-1',
+          action: AGENT_SKILLS_ACTION.ADD,
+          source: 'anthropics/skills',
+          names: ['pdf'],
+          startedAt: now - 12_000,
+          phase: AGENT_SKILL_OP_PHASE.DOWNLOADING,
+          downloadedBytes: 45,
+          totalBytes: 100,
+          progressPct: 45,
+        }]);
+        return { skills: [], remoteFinished: false };
+      });
+
+      const view = render(<QuickInputPanel {...props({
+        skills: [],
+        serverId: 'srv-reload',
+        onInsertSkill: vi.fn(),
+        onRefreshSkills: vi.fn(),
+        openTabRequest: { tab: 'skills', seq: 1 },
+      })} />);
+      fireEvent.click(document.body.querySelector('[data-testid="qp-skill-subtab-marketplace"]')!);
+
+      await waitFor(() => {
+        const pdfBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="qp-skill-npx-install-pdf"]')!;
+        expect(pdfBtn.disabled).toBe(true);
+        expect(pdfBtn.textContent).toContain('"progress":45');
+        expect(pdfBtn.textContent).toContain('"elapsed":"12s"');
+      });
+
+      fireEvent.click(document.body.querySelector('[data-testid="qp-skill-npx-cancel-pdf"]')!);
+      await waitFor(() => {
+        expect(cancelAgentSkillOpMock).toHaveBeenCalledWith('srv-reload', 'op-daemon-1');
+        expect(document.body.querySelector<HTMLButtonElement>('[data-testid="qp-skill-npx-install-pdf"]')!.disabled).toBe(false);
+      });
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

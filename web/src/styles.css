@@ -16034,6 +16034,27 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   opacity: 0.6;
   cursor: default;
 }
+.qp-skill-npx-install-btn.is-installing:disabled {
+  opacity: 0.9;
+  font-variant-numeric: tabular-nums;
+}
+.qp-skill-npx-cancel-btn {
+  flex-shrink: 0;
+  padding: 3px 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(248, 113, 113, 0.42);
+  background: rgba(239, 68, 68, 0.14);
+  color: #fecaca;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.qp-skill-npx-cancel-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
 .qp-skill-items {
   display: block;
   flex: 1 1 auto;
@@ -16320,7 +16341,8 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
     padding-block: 1px;
   }
   .qp-skill-market-attach-btn,
-  .qp-skill-npx-install-btn {
+  .qp-skill-npx-install-btn,
+  .qp-skill-npx-cancel-btn {
     padding: 2px 7px;
     font-size: 10.5px;
   }

@@ -76,8 +76,18 @@ export const AGENT_SKILLS_ACTION = {
   ADD: 'add',
   UPDATE: 'update',
   REMOVE: 'remove',
+  CANCEL: 'cancel',
 } as const;
 export type AgentSkillsAction = typeof AGENT_SKILLS_ACTION[keyof typeof AGENT_SKILLS_ACTION];
+
+export const AGENT_SKILL_OP_PHASE = {
+  QUEUED: 'queued',
+  DOWNLOADING: 'downloading',
+  EXTRACTING: 'extracting',
+  INSTALLING: 'installing',
+  CLI_FALLBACK: 'cli_fallback',
+} as const;
+export type AgentSkillOpPhase = typeof AGENT_SKILL_OP_PHASE[keyof typeof AGENT_SKILL_OP_PHASE];
 
 export const AGENT_SKILLS_ERROR = {
   INVALID_REQUEST: 'invalid_request',
@@ -85,6 +95,8 @@ export const AGENT_SKILLS_ERROR = {
   TIMEOUT: MACHINE_CONFIG_REQUEST_ERROR.TIMEOUT,
   /** Another add, update or remove is still running on that machine. */
   BUSY: 'busy',
+  /** Cancelled by the user while running or queued. */
+  CANCELLED: 'cancelled',
   /** npm could not be found beside the daemon's Node.js. */
   CLI_UNAVAILABLE: 'cli_unavailable',
   CLI_FAILED: 'cli_failed',
@@ -95,14 +107,24 @@ export type AgentSkillsError = typeof AGENT_SKILLS_ERROR[keyof typeof AGENT_SKIL
 export const AGENT_SKILLS_LIMITS = {
   SOURCE_CHARS: 300,
   NAME_CHARS: 64,
+  OP_ID_CHARS: 128,
   TITLE_CHARS: 120,
   AUTHOR_CHARS: 80,
   DESCRIPTION_CHARS: 1024,
   SKILLS: 500,
   /** The tail of the CLI's output returned with a run, for the person to read. */
   OUTPUT_CHARS: 4000,
-  /** Cloning a repository can take a while on a slow link. */
-  RUN_TIMEOUT_MS: 5 * 60_000,
+  /** Per-operation execution timeout cap on a machine. */
+  RUN_TIMEOUT_MS: 120_000,
+  /** Connect / socket-idle stall timeout per archive download attempt. */
+  DOWNLOAD_STALL_TIMEOUT_MS: 25_000,
+  /** Maximum parallel network archive downloads on one machine. */
+  MAX_CONCURRENT_DOWNLOADS: 4,
+  /** Maximum active + queued skill operations before returning BUSY. */
+  MAX_ACTIVE_OPS: 16,
+  /** Connectivity probe timeout & cache TTL for CLI npm registry routing. */
+  CLI_PROBE_TIMEOUT_MS: 1_800,
+  CLI_PROBE_CACHE_TTL_MS: 5 * 60_000,
 } as const;
 
 /** Environment variable optionally naming an HTTPS GitHub archive mirror base URL. */
@@ -188,10 +210,23 @@ export interface AgentSkillAuditVerdict {
   analyzedAt?: string;
 }
 
+export interface AgentSkillActiveOp {
+  opId: string;
+  action: AgentSkillsAction;
+  source?: string;
+  names?: string[];
+  startedAt: number;
+  phase?: AgentSkillOpPhase;
+  progressPct?: number;
+  downloadedBytes?: number;
+  totalBytes?: number;
+}
+
 export interface AgentSkillsListResponse {
   type: typeof AGENT_SKILLS_MSG.LIST_RESPONSE;
   requestId: string;
   skills: AgentSkillEntry[];
+  activeOps?: AgentSkillActiveOp[];
 }
 
 export interface AgentSkillsListRequest {
@@ -206,6 +241,8 @@ export interface AgentSkillsRunRequest {
   type: typeof AGENT_SKILLS_MSG.RUN_REQUEST;
   requestId: string;
   action: AgentSkillsAction;
+  /** Optional caller-assigned operation ID for tracking progress and cancellation. */
+  opId?: string;
   /** For add: a GitHub shorthand (owner/repo[/path]) or an https URL. */
   source?: string;
   /** For remove; optionally for update, and for add to install only these skills of the source. */
@@ -216,6 +253,7 @@ export interface AgentSkillsRunResponse {
   type: typeof AGENT_SKILLS_MSG.RUN_RESPONSE;
   requestId: string;
   ok: boolean;
+  opId?: string;
   error?: AgentSkillsError;
   /** The tail of the CLI's output, ANSI stripped. */
   output?: string;
@@ -224,7 +262,12 @@ export interface AgentSkillsRunResponse {
 }
 
 const SKILL_NAME = /^[a-z0-9][a-z0-9._-]*$/u;
+const OP_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/u;
 const SHORTHAND = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*(?:@[A-Za-z0-9_./-]+)?$/u;
+
+export function isAgentSkillOpId(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= AGENT_SKILLS_LIMITS.OP_ID_CHARS && OP_ID_PATTERN.test(value);
+}
 
 /** A skill directory name the CLI can be told to update or remove. */
 export function isAgentSkillName(value: unknown): value is string {
@@ -267,6 +310,15 @@ export function readAgentSkillsRunRequest(value: unknown): Omit<AgentSkillsRunRe
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
   if (!isAgentSkillsAction(record.action)) return null;
+  const rawOpId = record.opId;
+  if (rawOpId !== undefined && !isAgentSkillOpId(rawOpId)) return null;
+  const opId = rawOpId as string | undefined;
+
+  if (record.action === AGENT_SKILLS_ACTION.CANCEL) {
+    if (!opId || record.source !== undefined || record.names !== undefined) return null;
+    return { action: record.action, opId };
+  }
+
   const names = record.names === undefined ? undefined : record.names;
   if (names !== undefined
     && (!Array.isArray(names) || names.length > AGENT_SKILLS_LIMITS.SKILLS || !names.every(isAgentSkillName))) {
@@ -275,12 +327,21 @@ export function readAgentSkillsRunRequest(value: unknown): Omit<AgentSkillsRunRe
   if (record.action === AGENT_SKILLS_ACTION.ADD) {
     // With names, only those skills of the source; without, all of them.
     return isAgentSkillSource(record.source)
-      ? { action: record.action, source: record.source, ...(names && names.length > 0 ? { names: names as string[] } : {}) }
+      ? {
+          action: record.action,
+          source: record.source,
+          ...(names && names.length > 0 ? { names: names as string[] } : {}),
+          ...(opId ? { opId } : {}),
+        }
       : null;
   }
   if (record.source !== undefined) return null;
   if (record.action === AGENT_SKILLS_ACTION.REMOVE && (!names || names.length === 0)) return null;
-  return { action: record.action, ...(names ? { names: names as string[] } : {}) };
+  return {
+    action: record.action,
+    ...(names ? { names: names as string[] } : {}),
+    ...(opId ? { opId } : {}),
+  };
 }
 
 export const AGENT_SKILLS_FEATURED_CATEGORY = {

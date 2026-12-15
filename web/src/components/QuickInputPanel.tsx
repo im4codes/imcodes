@@ -42,7 +42,6 @@ import {
   isSyncableQuickDataEntry,
 } from '@shared/quick-data.js';
 import {
-  AGENT_SKILLS_ACTION,
   AGENT_SKILLS_DIRECTORY,
   AGENT_SKILLS_ERROR,
   AGENT_SKILLS_FEATURED_CATALOG,
@@ -54,6 +53,15 @@ import {
   type AgentSkillSearchResult,
 } from '@shared/agent-skills.js';
 const KNOWN_AGENT_SKILL_ERRORS = new Set<string>([...Object.values(AGENT_SKILLS_ERROR), 'forbidden', 'not_found']);
+
+function optionalAgentSkillApiFn<K extends keyof typeof agentSkillsApi>(key: K): (typeof agentSkillsApi)[K] | undefined {
+  try {
+    const candidate = agentSkillsApi[key];
+    return typeof candidate === 'function' ? candidate : undefined;
+  } catch {
+    return undefined;
+  }
+}
 import {
   AGENT_SKILL_CATEGORY,
   AGENT_SKILL_GROUP_MODE,
@@ -71,6 +79,18 @@ import {
   parseAgentSkillSearchQuery,
 } from '@shared/agent-skill-references.js';
 import * as agentSkillsApi from '../api/agent-skills.js';
+import {
+  cancelTrackedAgentSkillOp,
+  clearServerSkillsRecentlyInstalled,
+  findMatchingSkillOp,
+  formatSkillElapsed,
+  getSkillInstallTargetKey,
+  startTrackedAgentSkillInstall,
+  subscribeServerSkillRefresh,
+  type TrackedAgentSkillOp,
+  useServerAgentSkillOps,
+  useServerRecentlyInstalledSkills,
+} from '../api/agent-skills-store.js';
 import { MACHINE_IDENTITY_UNAVAILABLE } from '@shared/machine-reference.js';
 import { VERIFICATION_MACHINE_KINDS, VERIFICATION_MACHINE_SCOPES, type VerificationMachineProfile, type VerificationMachineScope } from '@shared/verification-machine.js';
 import { REMOTE_DESKTOP_POINTER_OVERLAY_CLASS } from '../remote-desktop-pointer-overlay.js';
@@ -2645,9 +2665,8 @@ export function QuickInputPanel({
     | { status: 'ready'; query: string; results: AgentSkillSearchResult[] }
     | { status: 'error'; query: string }
   >({ status: 'idle' });
-  const [onlineInstallBusyKey, setOnlineInstallBusyKey] = useState<string | null>(null);
   const [onlineInstallMessage, setOnlineInstallMessage] = useState<string | null>(null);
-  const [recentlyInstalledKeys, setRecentlyInstalledKeys] = useState<Record<string, boolean>>({});
+  const [opTickNow, setOpTickNow] = useState(() => Date.now());
 
   const skillsMountedRef = useRef(true);
   useEffect(() => {
@@ -2673,10 +2692,52 @@ export function QuickInputPanel({
     loading: skillsLoading,
   });
 
+  const activeSkillOps = useServerAgentSkillOps(effectiveServerId);
+  const recentlyInstalledSet = useServerRecentlyInstalledSkills(effectiveServerId);
+
   useEffect(() => {
-    setOnlineInstallBusyKey(null);
     setOnlineInstallMessage(null);
   }, [skillContextKey]);
+
+  useEffect(() => {
+    if (!effectiveServerId) return;
+    return subscribeServerSkillRefresh(effectiveServerId, () => {
+      if (skillsMountedRef.current) {
+        onRefreshSkillsRef.current?.();
+      }
+    });
+  }, [effectiveServerId]);
+
+  useEffect(() => {
+    if (!open || activeTab !== 'skills' || activeSkillOps.length === 0) return;
+    setOpTickNow(Date.now());
+    const timer = setInterval(() => setOpTickNow(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, [open, activeTab, activeSkillOps.length]);
+
+  const hasActiveSkillOps = activeSkillOps.length > 0;
+  useEffect(() => {
+    if (!open || activeTab !== 'skills' || !effectiveServerId) return;
+    const listStateFn = optionalAgentSkillApiFn('listAgentSkillsState');
+    if (!listStateFn) return;
+    const reqCtxKey = skillContextKey;
+    const reqServerId = effectiveServerId;
+    const ctx = {
+      ...(sessionName ? { sessionName } : {}),
+      ...(sessionCwd ? { projectDir: sessionCwd } : {}),
+    };
+    const syncOnce = () => {
+      void listStateFn(reqServerId, ctx).then((state) => {
+        if (skillsMountedRef.current && skillContextKeyRef.current === reqCtxKey && state.remoteFinished) {
+          onRefreshSkillsRef.current?.();
+        }
+      }).catch(() => {});
+    };
+    syncOnce();
+    if (!hasActiveSkillOps) return;
+    const timer = setInterval(syncOnce, 2_500);
+    return () => clearInterval(timer);
+  }, [open, activeTab, effectiveServerId, sessionName, sessionCwd, skillContextKey, hasActiveSkillOps]);
 
   useEffect(() => {
     const prev = prevSkillsSyncRef.current;
@@ -2684,15 +2745,7 @@ export function QuickInputPanel({
     const refreshed = sameServer && (prev.skills !== skills || (prev.loading && !skillsLoading));
     prevSkillsSyncRef.current = { serverId: effectiveServerId, skills, loading: skillsLoading };
     if (refreshed && effectiveServerId) {
-      const serverPrefix = `${effectiveServerId}\0`;
-      setRecentlyInstalledKeys((curr) => {
-        if (!Object.keys(curr).some((k) => k.startsWith(serverPrefix))) return curr;
-        const next: Record<string, boolean> = {};
-        for (const [k, v] of Object.entries(curr)) {
-          if (!k.startsWith(serverPrefix)) next[k] = v;
-        }
-        return next;
-      });
+      clearServerSkillsRecentlyInstalled(effectiveServerId);
     }
   }, [effectiveServerId, skills, skillsLoading]);
 
@@ -2881,7 +2934,7 @@ export function QuickInputPanel({
     invalidateMarketplaceSearch();
   }, [invalidateMarketplaceSearch]);
 
-  const installOnlineSkill = useCallback(async (source: string, skillName?: string) => {
+  const installOnlineSkill = useCallback((source: string, skillName?: string) => {
     const cleanSource = source.trim();
     const cleanName = skillName?.trim();
     if (!isAgentSkillSource(cleanSource)) return;
@@ -2896,33 +2949,47 @@ export function QuickInputPanel({
     }
     const reqCtxKey = skillContextKey;
     const reqServerId = effectiveServerId;
-    const scopedInstallKey = `${reqServerId}\0${cleanSource}:${cleanName ?? '*'}`;
-    const busyKey = `${reqCtxKey}\0${cleanSource}:${cleanName ?? '*'}`;
-    setOnlineInstallBusyKey(busyKey);
+    setOpTickNow(Date.now());
     setOnlineInstallMessage(null);
-    try {
-      const result = await agentSkillsApi.runAgentSkills(reqServerId, {
-        action: AGENT_SKILLS_ACTION.ADD,
-        source: cleanSource,
-        ...(cleanName ? { names: [cleanName] } : {}),
-      });
-      if (!skillsMountedRef.current || skillContextKeyRef.current !== reqCtxKey) return;
-      if (!result.ok) {
-        const errCode = result.error && KNOWN_AGENT_SKILL_ERRORS.has(result.error) ? result.error : 'generic';
-        setOnlineInstallMessage(t(`sharedContext.management.agentSkills.errors.${errCode}`));
-        return;
-      }
-      setRecentlyInstalledKeys((prev) => ({ ...prev, [scopedInstallKey]: true }));
-      onRefreshSkillsRef.current?.();
-    } catch {
-      if (!skillsMountedRef.current || skillContextKeyRef.current !== reqCtxKey) return;
-      setOnlineInstallMessage(t('sharedContext.management.agentSkills.errors.generic'));
-    } finally {
-      if (skillsMountedRef.current && skillContextKeyRef.current === reqCtxKey) {
-        setOnlineInstallBusyKey((curr) => (curr === busyKey ? null : curr));
-      }
-    }
+    void startTrackedAgentSkillInstall({
+      serverId: reqServerId,
+      source: cleanSource,
+      name: cleanName,
+      runFn: agentSkillsApi.runAgentSkills,
+      onFinish: (result) => {
+        if (!skillsMountedRef.current || skillContextKeyRef.current !== reqCtxKey) return;
+        if (!result.ok) {
+          if (result.error === AGENT_SKILLS_ERROR.CANCELLED) return;
+          const errCode = result.error && KNOWN_AGENT_SKILL_ERRORS.has(result.error) ? result.error : 'generic';
+          setOnlineInstallMessage(t(`sharedContext.management.agentSkills.errors.${errCode}`));
+        }
+      },
+    });
   }, [effectiveServerId, skillContextKey, t]);
+
+  const cancelOnlineSkillOp = useCallback((opId: string) => {
+    if (!effectiveServerId) return;
+    const cancelFn = optionalAgentSkillApiFn('cancelAgentSkillOp')
+      ?? (async () => ({ ok: false, error: AGENT_SKILLS_ERROR.DAEMON_OFFLINE }));
+    const reqCtxKey = skillContextKey;
+    void cancelTrackedAgentSkillOp(effectiveServerId, opId, cancelFn).then((res) => {
+      if (!res.ok && skillsMountedRef.current && skillContextKeyRef.current === reqCtxKey) {
+        const errCode = res.error && KNOWN_AGENT_SKILL_ERRORS.has(res.error) ? res.error : 'generic';
+        setOnlineInstallMessage(t(`sharedContext.management.agentSkills.errors.${errCode}`));
+      }
+    });
+  }, [effectiveServerId, skillContextKey, t]);
+
+  const formatInstallingLabel = useCallback((op: TrackedAgentSkillOp): string => {
+    const elapsed = formatSkillElapsed(op.startedAt, opTickNow);
+    if (typeof op.progressPct === 'number' && Number.isFinite(op.progressPct)) {
+      return t('quick_input.skills_npx_installing_progress', {
+        progress: Math.max(0, Math.min(100, Math.round(op.progressPct))),
+        elapsed,
+      });
+    }
+    return t('quick_input.skills_npx_installing_elapsed', { elapsed });
+  }, [opTickNow, t]);
   const machineGroup = resolveMachineGroup(rememberedMachineGroup, machines);
   // Legacy peers without groups still show every machine, just as before.
   const machineGroups = machineGroupsOf(machines);
@@ -3959,27 +4026,40 @@ export function QuickInputPanel({
                 {(parsedMarketQuery.npxSource || onlineInstallMessage) && (
                   <div class="qp-skill-market-banner">
                     {parsedMarketQuery.npxSource && isAgentSkillSource(parsedMarketQuery.npxSource) && (() => {
-                      const scopedKey = `${effectiveServerId}\0${parsedMarketQuery.npxSource}:${parsedMarketQuery.npxSkill ?? '*'}`;
-                      const repoBusyKey = `${skillContextKey}\0${parsedMarketQuery.npxSource}:${parsedMarketQuery.npxSkill ?? '*'}`;
-                      const repoBusy = onlineInstallBusyKey === repoBusyKey;
-                      const repoInstalled = Boolean(effectiveServerId && recentlyInstalledKeys[scopedKey]);
+                      const targetKey = getSkillInstallTargetKey(parsedMarketQuery.npxSource, parsedMarketQuery.npxSkill);
+                      const repoOp = findMatchingSkillOp(activeSkillOps, parsedMarketQuery.npxSource, parsedMarketQuery.npxSkill);
+                      const repoInstalled = Boolean(effectiveServerId && recentlyInstalledSet.has(targetKey));
+                      const repoBusy = !repoInstalled && Boolean(repoOp);
                       return (
-                        <button
-                          type="button"
-                          class="qp-skill-npx-install-btn"
-                          data-testid="qp-skill-npx-install-repo"
-                          disabled={repoBusy || repoInstalled}
-                          title={!effectiveServerId ? t('quick_input.skills_npx_no_server') : undefined}
-                          onClick={() => void installOnlineSkill(parsedMarketQuery.npxSource!, parsedMarketQuery.npxSkill)}
-                        >
-                          {repoInstalled
-                            ? t('quick_input.skills_npx_installed')
-                            : repoBusy
-                              ? t('quick_input.skills_npx_installing')
-                              : parsedMarketQuery.npxSkill
-                                ? t('quick_input.skills_npx_install_repo', { source: `${parsedMarketQuery.npxSource}@${parsedMarketQuery.npxSkill}` })
-                                : t('quick_input.skills_npx_install_repo', { source: parsedMarketQuery.npxSource })}
-                        </button>
+                        <div class="qp-skill-market-actions">
+                          <button
+                            type="button"
+                            class={`qp-skill-npx-install-btn${repoBusy ? ' is-installing' : ''}`}
+                            data-testid="qp-skill-npx-install-repo"
+                            disabled={repoBusy || repoInstalled}
+                            title={!effectiveServerId ? t('quick_input.skills_npx_no_server') : undefined}
+                            onClick={() => installOnlineSkill(parsedMarketQuery.npxSource!, parsedMarketQuery.npxSkill)}
+                          >
+                            {repoInstalled
+                              ? t('quick_input.skills_npx_installed')
+                              : repoOp
+                                ? formatInstallingLabel(repoOp)
+                                : parsedMarketQuery.npxSkill
+                                  ? t('quick_input.skills_npx_install_repo', { source: `${parsedMarketQuery.npxSource}@${parsedMarketQuery.npxSkill}` })
+                                  : t('quick_input.skills_npx_install_repo', { source: parsedMarketQuery.npxSource })}
+                          </button>
+                          {repoBusy && repoOp && (
+                            <button
+                              type="button"
+                              class="qp-skill-npx-cancel-btn"
+                              data-testid="qp-skill-npx-cancel-repo"
+                              disabled={Boolean(repoOp.cancelling)}
+                              onClick={() => cancelOnlineSkillOp(repoOp.opId)}
+                            >
+                              {repoOp.cancelling ? t('quick_input.skills_npx_cancelling') : t('quick_input.skills_npx_cancel')}
+                            </button>
+                          )}
+                        </div>
                       );
                     })()}
                     {onlineInstallMessage && (
@@ -4015,11 +4095,11 @@ export function QuickInputPanel({
                         <div class="qp-skill-npx-list">
                           {onlineSearchState.results.map((result) => {
                             const installKey = `${result.source}:${result.name}`;
-                            const scopedKey = `${effectiveServerId}\0${installKey}`;
-                            const busyKey = `${skillContextKey}\0${installKey}`;
+                            const targetKey = getSkillInstallTargetKey(result.source, result.name);
+                            const activeOp = findMatchingSkillOp(activeSkillOps, result.source, result.name);
                             const localMatch = findInstalledSkillMatch(result.name, result.source);
-                            const isInstalled = Boolean(localMatch) || Boolean(effectiveServerId && recentlyInstalledKeys[scopedKey]);
-                            const isBusy = onlineInstallBusyKey === busyKey;
+                            const isInstalled = Boolean(localMatch) || Boolean(effectiveServerId && recentlyInstalledSet.has(targetKey));
+                            const isBusy = !isInstalled && Boolean(activeOp);
                             return (
                               <div key={installKey} class="qp-skill-npx-row" data-testid={`qp-skill-npx-result-${result.name}`}>
                                 <div class="qp-skill-npx-meta">
@@ -4042,18 +4122,29 @@ export function QuickInputPanel({
                                   )}
                                   <button
                                     type="button"
-                                    class="qp-skill-npx-install-btn"
+                                    class={`qp-skill-npx-install-btn${isBusy ? ' is-installing' : ''}`}
                                     data-testid={`qp-skill-npx-install-${result.name}`}
                                     disabled={isInstalled || isBusy}
                                     title={!effectiveServerId && !isInstalled ? t('quick_input.skills_npx_no_server') : undefined}
-                                    onClick={() => void installOnlineSkill(result.source, result.name)}
+                                    onClick={() => installOnlineSkill(result.source, result.name)}
                                   >
                                     {isInstalled
                                       ? t('quick_input.skills_npx_installed')
-                                      : isBusy
-                                        ? t('quick_input.skills_npx_installing')
+                                      : isBusy && activeOp
+                                        ? formatInstallingLabel(activeOp)
                                         : t('quick_input.skills_npx_install')}
                                   </button>
+                                  {isBusy && activeOp && (
+                                    <button
+                                      type="button"
+                                      class="qp-skill-npx-cancel-btn"
+                                      data-testid={`qp-skill-npx-cancel-${result.name}`}
+                                      disabled={Boolean(activeOp.cancelling)}
+                                      onClick={() => cancelOnlineSkillOp(activeOp.opId)}
+                                    >
+                                      {activeOp.cancelling ? t('quick_input.skills_npx_cancelling') : t('quick_input.skills_npx_cancel')}
+                                    </button>
+                                  )}
                                 </div>
                               </div>
                             );
@@ -4069,11 +4160,11 @@ export function QuickInputPanel({
                       ) : (
                         filteredFeaturedCatalog.map((entry) => {
                           const installKey = `${entry.source}:${entry.name}`;
-                          const scopedKey = `${effectiveServerId}\0${installKey}`;
-                          const busyKey = `${skillContextKey}\0${installKey}`;
+                          const targetKey = getSkillInstallTargetKey(entry.source, entry.name);
+                          const activeOp = findMatchingSkillOp(activeSkillOps, entry.source, entry.name);
                           const localMatch = findInstalledSkillMatch(entry.name, entry.source);
-                          const isInstalled = Boolean(localMatch) || Boolean(effectiveServerId && recentlyInstalledKeys[scopedKey]);
-                          const isBusy = onlineInstallBusyKey === busyKey;
+                          const isInstalled = Boolean(localMatch) || Boolean(effectiveServerId && recentlyInstalledSet.has(targetKey));
+                          const isBusy = !isInstalled && Boolean(activeOp);
                           return (
                             <div key={installKey} class="qp-skill-npx-row qp-skill-featured-row" data-testid={`qp-skill-featured-${entry.name}`}>
                               <div class="qp-skill-npx-meta">
@@ -4099,18 +4190,29 @@ export function QuickInputPanel({
                                 )}
                                 <button
                                   type="button"
-                                  class="qp-skill-npx-install-btn"
+                                  class={`qp-skill-npx-install-btn${isBusy ? ' is-installing' : ''}`}
                                   data-testid={`qp-skill-npx-install-${entry.name}`}
                                   disabled={isInstalled || isBusy}
                                   title={!effectiveServerId && !isInstalled ? t('quick_input.skills_npx_no_server') : undefined}
-                                  onClick={() => void installOnlineSkill(entry.source, entry.name)}
+                                  onClick={() => installOnlineSkill(entry.source, entry.name)}
                                 >
                                   {isInstalled
                                     ? t('quick_input.skills_npx_installed')
-                                    : isBusy
-                                      ? t('quick_input.skills_npx_installing')
+                                    : isBusy && activeOp
+                                      ? formatInstallingLabel(activeOp)
                                       : t('quick_input.skills_npx_install')}
                                 </button>
+                                {isBusy && activeOp && (
+                                  <button
+                                    type="button"
+                                    class="qp-skill-npx-cancel-btn"
+                                    data-testid={`qp-skill-npx-cancel-${entry.name}`}
+                                    disabled={Boolean(activeOp.cancelling)}
+                                    onClick={() => cancelOnlineSkillOp(activeOp.opId)}
+                                  >
+                                    {activeOp.cancelling ? t('quick_input.skills_npx_cancelling') : t('quick_input.skills_npx_cancel')}
+                                  </button>
+                                )}
                               </div>
                             </div>
                           );

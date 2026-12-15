@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
 import { access, readFile, readdir, realpath, stat } from 'node:fs/promises';
@@ -6,6 +7,7 @@ import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:pa
 import { parseDocument } from 'yaml';
 import {
   AGENT_SKILL_FILE_NAME,
+  AGENT_SKILL_OP_PHASE,
   AGENT_SKILLS_ACTION,
   AGENT_SKILLS_CLI_PACKAGE,
   AGENT_SKILLS_ERROR,
@@ -20,7 +22,10 @@ import {
   isAgentSkillBinName,
   isAgentSkillName,
   readAgentSkillsRunRequest,
+  type AgentSkillActiveOp,
   type AgentSkillEntry,
+  type AgentSkillOpPhase,
+  type AgentSkillsAction,
   type AgentSkillsError,
   type AgentSkillsRunRequest,
 } from '../../shared/agent-skills.js';
@@ -35,7 +40,17 @@ import { resolveNpmCliJs } from '../util/npm-cli-paths.mjs';
 import { getSkillRegistryManagementSnapshot } from '../context/skill-registry.js';
 import { assertSafeRegistryPayloadPathSync } from '../context/managed-skill-path.js';
 import type { SkillLayer } from '../../shared/skill-store.js';
-import { INSTALLER_MIRROR_NPM_REGISTRY } from '../../shared/installer-contract.js';
+import {
+  INSTALLER_MIRROR_NPM_REGISTRY,
+  INSTALLER_PROBE_URL,
+} from '../../shared/installer-contract.js';
+import {
+  hasExplicitNpmRegistryEnv,
+  NPM_REGISTRY_ENV_KEYS,
+  OFFICIAL_NPM_REGISTRY,
+  readExplicitNpmRegistry,
+  resolveConfiguredNpmRegistryOverride,
+} from '../../shared/npm-registry.js';
 import { readEnvCaseInsensitive, type ProxyTransportHooks } from '../node/cli-install-helpers.js';
 import {
   runAgentSkillsNative,
@@ -549,11 +564,15 @@ export interface AgentSkillsCliRunnerOptions {
   mirrorRegistry?: string;
   timeoutMs?: number;
   nowMs?: () => number;
+  probeConnectivity?: (signal: AbortSignal) => Promise<boolean>;
+  probeTimeoutMs?: number;
+  probeCacheTtlMs?: number;
+  fetchImpl?: typeof fetch;
 }
 
 const budgetAwareCliRunners = new WeakMap<
   AgentSkillsCliRunner,
-  (args: readonly string[], budgetTimeoutMs: number) => Promise<{ ok: boolean; output: string; error?: AgentSkillsError }>
+  (args: readonly string[], budgetTimeoutMs: number, signal?: AbortSignal) => Promise<{ ok: boolean; output: string; error?: AgentSkillsError }>
 >();
 
 function stripRegistryEnvKeys(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -565,13 +584,44 @@ function stripRegistryEnvKeys(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return out;
 }
 
+async function defaultProbeInstallerConnectivity(signal: AbortSignal, fetchFn: typeof fetch = fetch): Promise<boolean> {
+  try {
+    const res = await fetchFn(INSTALLER_PROBE_URL, {
+      method: 'GET',
+      redirect: 'manual',
+      signal,
+    });
+    await res.body?.cancel?.().catch(() => {});
+    return res.status === 204 || res.ok;
+  } catch {
+    return false;
+  }
+}
+
+function isAbortCancelled(signal: AbortSignal | undefined): boolean {
+  if (!signal?.aborted) return false;
+  if (signal.reason === AGENT_SKILLS_ERROR.CANCELLED) return true;
+  if (signal.reason && typeof signal.reason === 'object' && 'errorCode' in signal.reason) {
+    return (signal.reason as { errorCode?: unknown }).errorCode === AGENT_SKILLS_ERROR.CANCELLED;
+  }
+  return false;
+}
+
 function runNpmSkillsOnce(
   npmCli: string,
   args: readonly string[],
   env: NodeJS.ProcessEnv,
   spawnFn: typeof spawn,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<{ ok: boolean; output: string; error?: AgentSkillsError }> {
+  if (signal?.aborted) {
+    return Promise.resolve({
+      ok: false,
+      output: '',
+      error: isAbortCancelled(signal) ? AGENT_SKILLS_ERROR.CANCELLED : AGENT_SKILLS_ERROR.TIMEOUT,
+    });
+  }
   if (timeoutMs <= 0) {
     return Promise.resolve({ ok: false, output: '', error: AGENT_SKILLS_ERROR.TIMEOUT });
   }
@@ -592,15 +642,30 @@ function runNpmSkillsOnce(
     child.stderr?.on('data', append);
     let settled = false;
     let timedOut = false;
+    let cancelled = false;
+    const onAbort = () => {
+      cancelled = isAbortCancelled(signal);
+      timedOut = !cancelled;
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      finish({
+        ok: false,
+        output: tail(output),
+        error: cancelled ? AGENT_SKILLS_ERROR.CANCELLED : AGENT_SKILLS_ERROR.TIMEOUT,
+      });
+    };
     const finish = (res: { ok: boolean; output: string; error?: AgentSkillsError }) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       resolveRun(res);
     };
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill('SIGKILL');
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
       finish({ ok: false, output: tail(output), error: AGENT_SKILLS_ERROR.TIMEOUT });
     }, timeoutMs);
     timer.unref?.();
@@ -608,7 +673,8 @@ function runNpmSkillsOnce(
       finish({ ok: false, output: tail(output), error: AGENT_SKILLS_ERROR.CLI_UNAVAILABLE });
     });
     child.once('close', (code) => {
-      if (timedOut) finish({ ok: false, output: tail(output), error: AGENT_SKILLS_ERROR.TIMEOUT });
+      if (cancelled) finish({ ok: false, output: tail(output), error: AGENT_SKILLS_ERROR.CANCELLED });
+      else if (timedOut) finish({ ok: false, output: tail(output), error: AGENT_SKILLS_ERROR.TIMEOUT });
       else if (code === 0) finish({ ok: true, output: tail(output) });
       else finish({ ok: false, output: tail(output), error: AGENT_SKILLS_ERROR.CLI_FAILED });
     });
@@ -617,9 +683,10 @@ function runNpmSkillsOnce(
 
 /**
  * Create an npm CLI fallback runner (`npm exec --yes skills@<pinned> -- ...`).
- * When no explicit `npm_config_registry` is configured, reserves half of the
- * caller's deadline budget for a single retry against the Tencent npm mirror so
- * total elapsed time never exceeds the request deadline.
+ * When no explicit `npm_config_registry` or `IMCODES_NPM_REGISTRY` is configured,
+ * probes `INSTALLER_PROBE_URL` (bounded ~1.8s, cached ~5m):
+ * - reachable -> official registry first, falling back to `INSTALLER_MIRROR_NPM_REGISTRY`.
+ * - unreachable -> `INSTALLER_MIRROR_NPM_REGISTRY` first, falling back to official registry.
  */
 export function createAgentSkillsCliRunner(options: AgentSkillsCliRunnerOptions = {}): AgentSkillsCliRunner {
   const resolveNpm = options.resolveNpmCli ?? resolveNpmCliJs;
@@ -627,14 +694,65 @@ export function createAgentSkillsCliRunner(options: AgentSkillsCliRunnerOptions 
   const mirrorRegistry = options.mirrorRegistry ?? INSTALLER_MIRROR_NPM_REGISTRY;
   const defaultTimeoutMs = options.timeoutMs ?? AGENT_SKILLS_LIMITS.RUN_TIMEOUT_MS;
   const now = options.nowMs ?? Date.now;
+  const probeTimeoutMs = options.probeTimeoutMs ?? AGENT_SKILLS_LIMITS.CLI_PROBE_TIMEOUT_MS;
+  const probeCacheTtlMs = options.probeCacheTtlMs ?? AGENT_SKILLS_LIMITS.CLI_PROBE_CACHE_TTL_MS;
+  const probeFn = options.probeConnectivity
+    ?? ((sig: AbortSignal) => defaultProbeInstallerConnectivity(sig, options.fetchImpl ?? fetch));
+
+  let probeCache: { reachable: boolean; expiresAt: number } | null = null;
+  let inFlightProbe: Promise<boolean> | null = null;
+
+  const isOfficialReachable = async (outerSignal?: AbortSignal): Promise<boolean> => {
+    const t = now();
+    if (probeCache && t < probeCache.expiresAt) {
+      return probeCache.reachable;
+    }
+    if (inFlightProbe) {
+      return await inFlightProbe;
+    }
+    const probeCtrl = new AbortController();
+    const onOuter = () => probeCtrl.abort(outerSignal?.reason);
+    outerSignal?.addEventListener('abort', onOuter, { once: true });
+    const timer = setTimeout(() => probeCtrl.abort(new Error('probe_timeout')), probeTimeoutMs);
+    timer.unref?.();
+    const pending = Promise.resolve()
+      .then(() => probeFn(probeCtrl.signal))
+      .then((reachable) => {
+        if (!outerSignal?.aborted) {
+          probeCache = { reachable: Boolean(reachable), expiresAt: now() + probeCacheTtlMs };
+        }
+        return Boolean(reachable);
+      })
+      .catch(() => {
+        if (!outerSignal?.aborted) {
+          probeCache = { reachable: false, expiresAt: now() + probeCacheTtlMs };
+        }
+        return false;
+      })
+      .finally(() => {
+        clearTimeout(timer);
+        outerSignal?.removeEventListener('abort', onOuter);
+        if (inFlightProbe === pending) inFlightProbe = null;
+      });
+    inFlightProbe = pending;
+    return await pending;
+  };
 
   const executeWithBudget = async (
     args: readonly string[],
     budgetTimeoutMs: number,
+    signal?: AbortSignal,
   ): Promise<{ ok: boolean; output: string; error?: AgentSkillsError }> => {
     const npmCli = resolveNpm(undefined);
     if (!npmCli) {
       return { ok: false, output: '', error: AGENT_SKILLS_ERROR.CLI_UNAVAILABLE };
+    }
+    if (signal?.aborted) {
+      return {
+        ok: false,
+        output: '',
+        error: isAbortCancelled(signal) ? AGENT_SKILLS_ERROR.CANCELLED : AGENT_SKILLS_ERROR.TIMEOUT,
+      };
     }
     if (budgetTimeoutMs <= 0) {
       return { ok: false, output: '', error: AGENT_SKILLS_ERROR.TIMEOUT };
@@ -642,13 +760,52 @@ export function createAgentSkillsCliRunner(options: AgentSkillsCliRunnerOptions 
 
     const cliDeadline = now() + budgetTimeoutMs;
     const baseEnv = options.env ?? process.env;
-    const explicitRegistry = readEnvCaseInsensitive(baseEnv, 'npm_config_registry')?.trim();
-    const firstBudgetMs = explicitRegistry
-      ? budgetTimeoutMs
-      : Math.max(1, Math.floor(budgetTimeoutMs / 2));
+    const hasExplicitRegistry = hasExplicitNpmRegistryEnv(baseEnv);
+    const explicitValid = readExplicitNpmRegistry(baseEnv);
 
-    const first = await runNpmSkillsOnce(npmCli, args, baseEnv, spawnFn, firstBudgetMs);
-    if (first.ok || first.error === AGENT_SKILLS_ERROR.CLI_UNAVAILABLE || explicitRegistry) {
+    if (hasExplicitRegistry) {
+      return await runNpmSkillsOnce(npmCli, args, baseEnv, spawnFn, cliDeadline - now(), signal);
+    }
+
+    const imcodesOverride = resolveConfiguredNpmRegistryOverride(
+      readEnvCaseInsensitive(baseEnv, NPM_REGISTRY_ENV_KEYS.IMCODES_NPM_REGISTRY),
+    );
+    let primaryRegistry: string | undefined;
+    let fallbackRegistry: string;
+    if (imcodesOverride) {
+      primaryRegistry = imcodesOverride === OFFICIAL_NPM_REGISTRY ? undefined : imcodesOverride;
+      fallbackRegistry = imcodesOverride === mirrorRegistry ? OFFICIAL_NPM_REGISTRY : mirrorRegistry;
+    } else {
+      const reachable = await isOfficialReachable(signal);
+      if (signal?.aborted) {
+        return {
+          ok: false,
+          output: '',
+          error: isAbortCancelled(signal) ? AGENT_SKILLS_ERROR.CANCELLED : AGENT_SKILLS_ERROR.TIMEOUT,
+        };
+      }
+      if (reachable) {
+        primaryRegistry = undefined;
+        fallbackRegistry = mirrorRegistry;
+      } else {
+        primaryRegistry = mirrorRegistry;
+        fallbackRegistry = OFFICIAL_NPM_REGISTRY;
+      }
+    }
+
+    const remainingBeforeFirst = cliDeadline - now();
+    if (remainingBeforeFirst <= 0) {
+      return { ok: false, output: '', error: AGENT_SKILLS_ERROR.TIMEOUT };
+    }
+    const firstBudgetMs = explicitValid
+      ? remainingBeforeFirst
+      : Math.max(1, Math.floor(remainingBeforeFirst / 2));
+    const firstEnv = primaryRegistry
+      ? { ...stripRegistryEnvKeys(baseEnv), npm_config_registry: primaryRegistry }
+      : baseEnv;
+
+    const first = await runNpmSkillsOnce(npmCli, args, firstEnv, spawnFn, firstBudgetMs, signal);
+    if (first.ok || first.error === AGENT_SKILLS_ERROR.CLI_UNAVAILABLE || first.error === AGENT_SKILLS_ERROR.CANCELLED) {
       return first;
     }
 
@@ -657,11 +814,11 @@ export function createAgentSkillsCliRunner(options: AgentSkillsCliRunnerOptions 
       return { ok: false, output: first.output, error: AGENT_SKILLS_ERROR.TIMEOUT };
     }
 
-    const mirrorEnv = {
+    const fallbackEnv = {
       ...stripRegistryEnvKeys(baseEnv),
-      npm_config_registry: mirrorRegistry,
+      npm_config_registry: fallbackRegistry,
     };
-    const retry = await runNpmSkillsOnce(npmCli, args, mirrorEnv, spawnFn, remainingMs);
+    const retry = await runNpmSkillsOnce(npmCli, args, fallbackEnv, spawnFn, remainingMs, signal);
     if (retry.ok) return retry;
     const mergedOutput = tail([first.output, retry.output].filter(Boolean).join('\n'));
     return {
@@ -687,19 +844,36 @@ async function invokeCliWithRemainingBudget(
   cliRunner: AgentSkillsCliRunner,
   args: readonly string[],
   remainingMs: number,
+  signal?: AbortSignal,
 ): Promise<{ ok: boolean; output: string; error?: AgentSkillsError }> {
+  if (signal?.aborted) {
+    return {
+      ok: false,
+      output: 'Skills operation cancelled.',
+      error: isAbortCancelled(signal) ? AGENT_SKILLS_ERROR.CANCELLED : AGENT_SKILLS_ERROR.TIMEOUT,
+    };
+  }
   if (remainingMs <= 0) {
     return { ok: false, output: 'Skills operation timeout budget exhausted.', error: AGENT_SKILLS_ERROR.TIMEOUT };
   }
   const budgetFn = budgetAwareCliRunners.get(cliRunner);
   if (budgetFn) {
-    return await budgetFn(args, remainingMs);
+    return await budgetFn(args, remainingMs, signal);
   }
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
   try {
     return await Promise.race([
       cliRunner(args),
       new Promise<{ ok: boolean; output: string; error?: AgentSkillsError }>((resolveTimeout) => {
+        onAbort = () => {
+          resolveTimeout({
+            ok: false,
+            output: isAbortCancelled(signal) ? 'Skills operation cancelled.' : 'Skills operation timed out.',
+            error: isAbortCancelled(signal) ? AGENT_SKILLS_ERROR.CANCELLED : AGENT_SKILLS_ERROR.TIMEOUT,
+          });
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
         timer = setTimeout(() => {
           resolveTimeout({ ok: false, output: 'Skills operation timed out.', error: AGENT_SKILLS_ERROR.TIMEOUT });
         }, remainingMs);
@@ -708,12 +882,94 @@ async function invokeCliWithRemainingBudget(
     ]);
   } finally {
     if (timer) clearTimeout(timer);
+    if (onAbort) signal?.removeEventListener('abort', onAbort);
   }
 }
 
+function createAbortableSemaphore(limit: number) {
+  let inUse = 0;
+  const waiters: Array<{ tryGrant: () => boolean }> = [];
+  return {
+    isIdle: () => inUse === 0 && waiters.length === 0,
+    acquire(signal: AbortSignal): Promise<() => void> {
+      if (signal.aborted) {
+        return Promise.reject(
+          new Error(isAbortCancelled(signal) ? AGENT_SKILLS_ERROR.CANCELLED : AGENT_SKILLS_ERROR.TIMEOUT),
+        );
+      }
+      const makeRelease = () => {
+        let released = false;
+        return () => {
+          if (released) return;
+          released = true;
+          inUse -= 1;
+          while (waiters.length > 0) {
+            const next = waiters.shift()!;
+            if (next.tryGrant()) break;
+          }
+        };
+      };
+      if (inUse < limit) {
+        inUse += 1;
+        return Promise.resolve(makeRelease());
+      }
+      return new Promise<() => void>((resolveAcquire, rejectAcquire) => {
+        let settled = false;
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          const idx = waiters.indexOf(entry);
+          if (idx >= 0) waiters.splice(idx, 1);
+          rejectAcquire(
+            new Error(isAbortCancelled(signal) ? AGENT_SKILLS_ERROR.CANCELLED : AGENT_SKILLS_ERROR.TIMEOUT),
+          );
+        };
+        const entry = {
+          tryGrant: () => {
+            if (settled) return false;
+            settled = true;
+            signal.removeEventListener('abort', onAbort);
+            inUse += 1;
+            resolveAcquire(makeRelease());
+            return true;
+          },
+        };
+        waiters.push(entry);
+        signal.addEventListener('abort', onAbort, { once: true });
+      });
+    },
+  };
+}
+
+interface InternalActiveOp {
+  opId: string;
+  action: AgentSkillsAction;
+  source?: string;
+  names?: string[];
+  startedAt: number;
+  phase: AgentSkillOpPhase;
+  progressPct?: number;
+  downloadedBytes?: number;
+  totalBytes?: number;
+  abortController: AbortController;
+  cancelled: boolean;
+}
+
+export type AgentSkillsRunner = ((request: Omit<AgentSkillsRunRequest, 'type' | 'requestId'>) => Promise<{
+  ok: boolean;
+  opId?: string;
+  error?: AgentSkillsError;
+  output?: string;
+  skills: AgentSkillEntry[];
+}>) & {
+  getActiveOps?: () => AgentSkillActiveOp[];
+  cancel?: (opId: string) => { ok: boolean; opId: string; error?: AgentSkillsError; output?: string };
+};
+
 /**
- * One add, update or remove at a time on a machine: two installers rewriting the
- * same directory and lock file would leave either one's result half applied.
+ * Manage agent-skills add/update/remove on a machine with bounded parallel downloads,
+ * per-target deduplication, short lockfile commit serialization, live progress, and cancel.
  */
 export function createAgentSkillsRunner(options: {
   homeDir?: string;
@@ -727,53 +983,183 @@ export function createAgentSkillsRunner(options: {
   fsOps?: NativeFsOps;
   preferNative?: boolean;
   timeoutMs?: number;
+  stallTimeoutMs?: number;
+  maxConcurrentDownloads?: number;
+  maxActiveOps?: number;
   nowMs?: () => number;
-} = {}) {
-  let running = false;
+} = {}): AgentSkillsRunner {
   const totalBudgetMs = options.timeoutMs ?? AGENT_SKILLS_LIMITS.RUN_TIMEOUT_MS;
+  const maxConcurrentDownloads = Math.max(1, options.maxConcurrentDownloads ?? AGENT_SKILLS_LIMITS.MAX_CONCURRENT_DOWNLOADS);
+  const maxActiveOps = Math.max(1, options.maxActiveOps ?? AGENT_SKILLS_LIMITS.MAX_ACTIVE_OPS);
   const now = options.nowMs ?? Date.now;
 
-  return async (request: Omit<AgentSkillsRunRequest, 'type' | 'requestId'>): Promise<{
-    ok: boolean;
-    error?: AgentSkillsError;
-    output?: string;
-    skills: AgentSkillEntry[];
-  }> => {
-    if (running) {
-      return { ok: false, error: AGENT_SKILLS_ERROR.BUSY, skills: await listAgentSkills(options.homeDir) };
-    }
-    running = true;
-    const deadlineMs = now() + totalBudgetMs;
+  const activeOps = new Map<string, InternalActiveOp>();
+  const downloadSemaphore = createAbortableSemaphore(maxConcurrentDownloads);
+  const commitMutex = createAbortableSemaphore(1);
+  const targetMutexes = new Map<string, ReturnType<typeof createAbortableSemaphore>>();
+
+  const acquireTargetLocks = async (keys: readonly string[], signal: AbortSignal): Promise<() => void> => {
+    const releases: Array<() => void> = [];
+    const uniqueSorted = [...new Set(keys)].sort();
     try {
+      for (const key of uniqueSorted) {
+        let sem = targetMutexes.get(key);
+        if (!sem) {
+          sem = createAbortableSemaphore(1);
+          targetMutexes.set(key, sem);
+        }
+        const rel = await sem.acquire(signal);
+        releases.push(() => {
+          rel();
+          const cur = targetMutexes.get(key);
+          if (cur && cur.isIdle()) targetMutexes.delete(key);
+        });
+      }
+      return () => {
+        for (let i = releases.length - 1; i >= 0; i -= 1) {
+          releases[i]!();
+        }
+      };
+    } catch (err) {
+      for (let i = releases.length - 1; i >= 0; i -= 1) {
+        releases[i]!();
+      }
+      throw err;
+    }
+  };
+
+  const withCommitLock = async <T>(signal: AbortSignal, fn: () => Promise<T>): Promise<T> => {
+    const release = await commitMutex.acquire(signal);
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
+
+  const getActiveOps = (): AgentSkillActiveOp[] => Array.from(activeOps.values(), (op) => ({
+    opId: op.opId,
+    action: op.action,
+    ...(op.source ? { source: op.source } : {}),
+    ...(op.names && op.names.length > 0 ? { names: [...op.names] } : {}),
+    startedAt: op.startedAt,
+    phase: op.phase,
+    ...(op.progressPct !== undefined ? { progressPct: op.progressPct } : {}),
+    ...(op.downloadedBytes !== undefined ? { downloadedBytes: op.downloadedBytes } : {}),
+    ...(op.totalBytes !== undefined ? { totalBytes: op.totalBytes } : {}),
+  }));
+
+  const cancel = (opId: string): { ok: boolean; opId: string; error?: AgentSkillsError; output?: string } => {
+    const op = activeOps.get(opId);
+    if (!op) {
+      return { ok: true, opId, output: 'No active operation with that opId.' };
+    }
+    op.cancelled = true;
+    activeOps.delete(opId);
+    op.abortController.abort(AGENT_SKILLS_ERROR.CANCELLED);
+    return { ok: true, opId, output: 'Cancelled skills operation.' };
+  };
+
+  const run: AgentSkillsRunner = async (request) => {
+    if (request.action === AGENT_SKILLS_ACTION.CANCEL) {
+      const targetOpId = request.opId?.trim();
+      if (!targetOpId) {
+        return { ok: false, error: AGENT_SKILLS_ERROR.INVALID_REQUEST, skills: await listAgentSkills(options.homeDir) };
+      }
+      const res = cancel(targetOpId);
+      return { ...res, skills: await listAgentSkills(options.homeDir) };
+    }
+
+    const opId = request.opId?.trim() || randomUUID();
+    if (activeOps.has(opId)) {
+      return { ok: false, opId, error: AGENT_SKILLS_ERROR.INVALID_REQUEST, skills: await listAgentSkills(options.homeDir) };
+    }
+    if (activeOps.size >= maxActiveOps) {
+      return { ok: false, opId, error: AGENT_SKILLS_ERROR.BUSY, skills: await listAgentSkills(options.homeDir) };
+    }
+
+    const startedAt = now();
+    const deadlineMs = startedAt + totalBudgetMs;
+    const op: InternalActiveOp = {
+      opId,
+      action: request.action,
+      ...(request.source ? { source: request.source } : {}),
+      ...(request.names && request.names.length > 0 ? { names: [...request.names] } : {}),
+      startedAt,
+      phase: AGENT_SKILL_OP_PHASE.QUEUED,
+      abortController: new AbortController(),
+      cancelled: false,
+    };
+    activeOps.set(opId, op);
+
+    let releaseTargetLocks: (() => void) | null = null;
+    try {
+      const targetKeys = request.action === AGENT_SKILLS_ACTION.ADD
+        ? (request.names && request.names.length > 0
+          ? request.names.map((n) => `skill:${n}`)
+          : [`source:${request.source ?? ''}`])
+        : [];
+      if (targetKeys.length > 0) {
+        releaseTargetLocks = await acquireTargetLocks(targetKeys, op.abortController.signal);
+      }
+
       const useCliDirectly = Boolean(options.runCli) && !options.runNative && !options.preferNative;
       let result: { ok: boolean; output: string; error?: AgentSkillsError };
       if (useCliDirectly) {
-        result = await invokeCliWithRemainingBudget(
-          options.runCli!,
-          agentSkillsCliArguments(request),
-          deadlineMs - now(),
-        );
+        op.phase = AGENT_SKILL_OP_PHASE.CLI_FALLBACK;
+        result = await withCommitLock(op.abortController.signal, async () => {
+          return await invokeCliWithRemainingBudget(
+            options.runCli!,
+            agentSkillsCliArguments(request),
+            deadlineMs - now(),
+            op.abortController.signal,
+          );
+        });
       } else {
         const nativeRunner = options.runNative ?? runAgentSkillsNative;
-        const nativeRes = await nativeRunner(request, {
-          homeDir: options.homeDir,
-          env: options.env,
-          fetchImpl: options.fetchImpl,
-          httpsRequestImpl: options.httpsRequestImpl,
-          proxyTransportHooks: options.proxyTransportHooks,
-          lookupHost: options.lookupHost,
-          fsOps: options.fsOps,
-          timeoutMs: Math.max(0, deadlineMs - now()),
-        });
-        if (nativeRes.fallbackToCli) {
+        const needsDownloadSlot = request.action === AGENT_SKILLS_ACTION.ADD || request.action === AGENT_SKILLS_ACTION.UPDATE;
+        const releaseDownload = needsDownloadSlot ? await downloadSemaphore.acquire(op.abortController.signal) : null;
+        let nativeRes: Awaited<ReturnType<typeof runAgentSkillsNative>>;
+        try {
+          op.phase = request.action === AGENT_SKILLS_ACTION.REMOVE
+            ? AGENT_SKILL_OP_PHASE.INSTALLING
+            : AGENT_SKILL_OP_PHASE.DOWNLOADING;
+          nativeRes = await nativeRunner(request, {
+            homeDir: options.homeDir,
+            env: options.env,
+            fetchImpl: options.fetchImpl,
+            httpsRequestImpl: options.httpsRequestImpl,
+            proxyTransportHooks: options.proxyTransportHooks,
+            lookupHost: options.lookupHost,
+            fsOps: options.fsOps,
+            timeoutMs: Math.max(0, deadlineMs - now()),
+            ...(options.stallTimeoutMs !== undefined ? { stallTimeoutMs: options.stallTimeoutMs } : {}),
+            signal: op.abortController.signal,
+            runWithCommitLock: (fn) => withCommitLock(op.abortController.signal, fn),
+            onProgress: (progress) => {
+              if (progress.phase) op.phase = progress.phase;
+              if (progress.downloadedBytes !== undefined) op.downloadedBytes = progress.downloadedBytes;
+              if (progress.totalBytes !== undefined) op.totalBytes = progress.totalBytes;
+              if (progress.progressPct !== undefined) op.progressPct = progress.progressPct;
+            },
+          });
+        } finally {
+          releaseDownload?.();
+        }
+
+        if (nativeRes.fallbackToCli && !op.cancelled && !op.abortController.signal.aborted) {
+          op.phase = AGENT_SKILL_OP_PHASE.CLI_FALLBACK;
           const cliRequest = nativeRes.fallbackNames && nativeRes.fallbackNames.length > 0 && request.action === AGENT_SKILLS_ACTION.UPDATE
             ? { action: AGENT_SKILLS_ACTION.UPDATE, names: nativeRes.fallbackNames }
             : request;
-          const cliRes = await invokeCliWithRemainingBudget(
-            options.runCli ?? runAgentSkillsCli,
-            agentSkillsCliArguments(cliRequest),
-            deadlineMs - now(),
-          );
+          const cliRes = await withCommitLock(op.abortController.signal, async () => {
+            return await invokeCliWithRemainingBudget(
+              options.runCli ?? runAgentSkillsCli,
+              agentSkillsCliArguments(cliRequest),
+              deadlineMs - now(),
+              op.abortController.signal,
+            );
+          });
           const combinedOut = [nativeRes.output, cliRes.output].filter(Boolean).join('\n');
           result = {
             ok: cliRes.ok,
@@ -786,21 +1172,39 @@ export function createAgentSkillsRunner(options: {
       }
       return {
         ok: result.ok,
+        opId,
         ...(result.error ? { error: result.error } : {}),
         ...(result.output ? { output: result.output } : {}),
         skills: await listAgentSkills(options.homeDir),
       };
+    } catch (err) {
+      const isCancelled = op.cancelled || isAbortCancelled(op.abortController.signal)
+        || (err instanceof Error && err.message === AGENT_SKILLS_ERROR.CANCELLED);
+      return {
+        ok: false,
+        opId,
+        error: isCancelled ? AGENT_SKILLS_ERROR.CANCELLED : AGENT_SKILLS_ERROR.TIMEOUT,
+        output: isCancelled ? 'Skills operation cancelled.' : (err instanceof Error ? err.message : String(err)),
+        skills: await listAgentSkills(options.homeDir),
+      };
     } finally {
-      running = false;
+      releaseTargetLocks?.();
+      if (activeOps.get(opId) === op) {
+        activeOps.delete(opId);
+      }
     }
   };
+
+  run.getActiveOps = getActiveOps;
+  run.cancel = cancel;
+  return run;
 }
 
-let agentSkillsRunnerOverrideForTests: ReturnType<typeof createAgentSkillsRunner> | undefined;
+let agentSkillsRunnerOverrideForTests: AgentSkillsRunner | undefined;
 
 /** Test-only hook to inject isolated native HTTP/DNS transport into `runAgentSkillsOnThisMachine`. */
 export function setAgentSkillsRunnerForTests(
-  runner: ReturnType<typeof createAgentSkillsRunner> | undefined,
+  runner: AgentSkillsRunner | undefined,
 ): void {
   agentSkillsRunnerOverrideForTests = runner;
 }
@@ -809,10 +1213,18 @@ const defaultAgentSkillsRunner = createAgentSkillsRunner();
 
 /**
  * This machine's one runner, shared by the server-routed requests and the
- * agent-facing install tool so both honour the same one-at-a-time rule.
+ * agent-facing install tool so bounded concurrency and lockfile commits share state.
  */
-export const runAgentSkillsOnThisMachine: ReturnType<typeof createAgentSkillsRunner> = (request) =>
-  (agentSkillsRunnerOverrideForTests ?? defaultAgentSkillsRunner)(request);
+export const runAgentSkillsOnThisMachine: AgentSkillsRunner = Object.assign(
+  ((request: Omit<AgentSkillsRunRequest, 'type' | 'requestId'>) =>
+    (agentSkillsRunnerOverrideForTests ?? defaultAgentSkillsRunner)(request)) as AgentSkillsRunner,
+  {
+    getActiveOps: () => (agentSkillsRunnerOverrideForTests ?? defaultAgentSkillsRunner).getActiveOps?.() ?? [],
+    cancel: (opId: string) =>
+      (agentSkillsRunnerOverrideForTests ?? defaultAgentSkillsRunner).cancel?.(opId)
+      ?? { ok: true, opId, output: 'No active operation with that opId.' },
+  },
+);
 
 /**
  * Answer one agent-skills request from the server. The request comes from a
@@ -822,13 +1234,19 @@ export const runAgentSkillsOnThisMachine: ReturnType<typeof createAgentSkillsRun
 export async function handleAgentSkillsCommand(
   cmd: Record<string, unknown>,
   send: (message: Record<string, unknown>) => void,
-  run: ReturnType<typeof createAgentSkillsRunner> = runAgentSkillsOnThisMachine,
+  run: AgentSkillsRunner = runAgentSkillsOnThisMachine,
 ): Promise<void> {
   const requestId = typeof cmd.requestId === 'string' && cmd.requestId.length <= 128 ? cmd.requestId : undefined;
   if (!requestId) return;
   if (cmd.type === AGENT_SKILLS_MSG.LIST_REQUEST) {
     const projectDir = typeof cmd.projectDir === 'string' && cmd.projectDir.length < 4096 ? cmd.projectDir : undefined;
-    send({ type: AGENT_SKILLS_MSG.LIST_RESPONSE, requestId, skills: await listAgentSkills(homedir(), { projectDir }) });
+    const activeOps = run.getActiveOps?.() ?? [];
+    send({
+      type: AGENT_SKILLS_MSG.LIST_RESPONSE,
+      requestId,
+      skills: await listAgentSkills(homedir(), { projectDir }),
+      activeOps,
+    });
     return;
   }
   if (cmd.type !== AGENT_SKILLS_MSG.RUN_REQUEST) return;
