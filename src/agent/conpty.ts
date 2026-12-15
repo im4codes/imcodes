@@ -9,7 +9,7 @@
  *   Subscribers are wrapped in Readable streams by tmux.ts for terminal streaming.
  */
 
-import { dirname, join } from 'path';
+import { dirname, join, win32 as winPath } from 'path';
 
 import logger from '../util/logger.js';
 import { terminalStageTrace } from '../util/terminal-stage-trace.js';
@@ -120,24 +120,32 @@ function feedRingBuffer(session: ConptySession, data: string): void {
  */
 function buildWindowsEnv(extraEnv?: Record<string, string>): Record<string, string> {
   const merged = mergeWindowsEnv(process.env, extraEnv);
+  const prePathKey = Object.keys(merged).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
+  const preEntries = (merged[prePathKey] ?? '').split(';').filter(Boolean);
+
+  const appData = getWindowsEnvValue(merged, 'APPDATA');
+  const npmBin = appData
+    ? (/^[A-Za-z]:/.test(appData) || appData.includes('\\')
+      ? winPath.join(appData, 'npm')
+      : join(appData, 'npm'))
+    : '';
+  if (npmBin && !preEntries.some((entry) => entry.toLowerCase() === npmBin.toLowerCase())) {
+    // Append global npm bin AFTER explicit PATH/Path entries so caller overrides win,
+    // and strictly BEFORE standalone daemon-runtime bin directories.
+    preEntries.push(npmBin);
+  }
+  if (preEntries.length > 0 || prePathKey in merged) {
+    merged[prePathKey] = preEntries.join(';');
+  }
+
   const env = augmentEnvWithBundledNodeToolchain(merged, { platform: 'win32' });
   const pathKey = Object.keys(env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
-  const current = env[pathKey] ?? '';
-  const entries = current.split(';').filter(Boolean);
-
+  const entries = (env[pathKey] ?? '').split(';').filter(Boolean);
   const nodeDir = dirname(process.execPath);
   if (nodeDir && !entries.some((entry) => entry.toLowerCase() === nodeDir.toLowerCase())) {
     entries.push(nodeDir);
+    env[pathKey] = entries.join(';');
   }
-
-  const appData = getWindowsEnvValue(env, 'APPDATA');
-  const npmBin = appData ? join(appData, 'npm') : '';
-  if (npmBin && !entries.some((entry) => entry.toLowerCase() === npmBin.toLowerCase())) {
-    // Append global npm bin AFTER explicit PATH/Path entries so caller overrides win.
-    entries.push(npmBin);
-  }
-
-  env[pathKey] = entries.join(';');
   return env;
 }
 

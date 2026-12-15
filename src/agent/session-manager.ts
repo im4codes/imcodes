@@ -71,6 +71,7 @@ import {
 } from '../store/session-store.js';
 import { authorizeClosedSessionRemoval } from '../store/session-removal-auth.js';
 import { markSessionLaunchIdentity } from '../../shared/session-resource-lifecycle.js';
+import { mergeProcessEnv } from '../../shared/hook-session-credential.js';
 import { hookCredentialEnv, mintHookCredential } from '../daemon/hook-session-credential.js';
 import logger from '../util/logger.js';
 import { incrementCounter } from '../util/metrics.js';
@@ -2360,7 +2361,7 @@ function buildTransportSessionEnv(
 }
 
 export async function resolveLaunchAuthContext(providerId: string, extraEnv?: Record<string, string>): Promise<LocalAuthContext | undefined> {
-  const env = { ...process.env, ...(extraEnv ?? {}) };
+  const env = mergeProcessEnv(process.env, extraEnv);
   const candidate = hasLocalAuthCandidate(providerId, env);
   // Known providers without a proven adapter still receive an explicit
   // unsupported context at launch. This keeps status and runtime behavior

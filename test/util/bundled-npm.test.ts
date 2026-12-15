@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -163,5 +163,86 @@ describe('bundled npm/npx runtime resolution and env augmentation', () => {
       PATH: `/usr/bin:${binDir}`,
       npm_config_registry: TENCENT_NPM_MIRROR_REGISTRY,
     });
+  });
+
+  it('demotes standalone daemon-runtime dirs (current/bin and releases/ver/bin) AFTER system dirs on PATH', () => {
+    const root = makeTempDir('imcodes-standalone-demote-');
+    const releaseRoot = join(root, 'daemon-runtime', 'releases', '0.1.2');
+    const releaseBin = join(releaseRoot, 'bin');
+    const oldReleaseRoot = join(root, 'daemon-runtime', 'releases', '0.1.1');
+    const oldReleaseBin = join(oldReleaseRoot, 'bin');
+    const currentRoot = join(root, 'daemon-runtime', 'current');
+    const currentBin = join(currentRoot, 'bin');
+    const npmBinDir = join(releaseRoot, 'lib', 'node_modules', 'npm', 'bin');
+    mkdirSync(releaseBin, { recursive: true });
+    mkdirSync(oldReleaseBin, { recursive: true });
+    mkdirSync(npmBinDir, { recursive: true });
+    mkdirSync(join(releaseRoot, 'package', 'dist', 'src'), { recursive: true });
+    mkdirSync(join(oldReleaseRoot, 'package', 'dist', 'src'), { recursive: true });
+    writeFileSync(join(releaseRoot, 'package', 'package.json'), JSON.stringify({ name: 'imcodes', version: '0.1.2' }));
+    writeFileSync(join(releaseRoot, 'package', 'dist', 'src', 'index.js'), 'export {};\n');
+    writeFileSync(join(oldReleaseRoot, 'package', 'package.json'), JSON.stringify({ name: 'imcodes', version: '0.1.1' }));
+    writeFileSync(join(oldReleaseRoot, 'package', 'dist', 'src', 'index.js'), 'export {};\n');
+    writeFileSync(join(releaseBin, 'node'), 'fake-node');
+    writeFileSync(join(releaseBin, 'npx'), '#!/bin/sh\n');
+    writeFileSync(join(npmBinDir, 'npm-cli.js'), '// npm');
+    writeFileSync(join(npmBinDir, 'npx-cli.js'), '// npx');
+    symlinkSync(releaseRoot, currentRoot);
+
+    const augmented = augmentEnvWithBundledNodeToolchain(
+      { PATH: `${oldReleaseBin}:${releaseBin}:${currentBin}:/usr/local/bin:/usr/bin`, Path: '/unrelated/custom/var' },
+      { nodeExecPath: join(currentBin, 'node'), platform: 'linux', configRegistry: null },
+    );
+    // Standalone dirs move strictly AFTER system dirs (and current/release symlink alias deduplicates), while POSIX `Path` stays untouched!
+    expect(augmented.PATH).toBe(`/usr/local/bin:/usr/bin:${currentBin}:${oldReleaseBin}`);
+    expect(augmented.Path).toBe('/unrelated/custom/var');
+  });
+
+  it('prevents dual Windows Path/PATH overrides and forwards daemon-level registry into sparse overrides', () => {
+    const root = makeTempDir('imcodes-win-sparse-');
+    const npmBinDir = join(root, 'node_modules', 'npm', 'bin');
+    mkdirSync(npmBinDir, { recursive: true });
+    mkdirSync(join(root, 'package', 'dist', 'src'), { recursive: true });
+    writeFileSync(join(root, 'package', 'package.json'), JSON.stringify({ name: 'imcodes', version: '0.1.2' }));
+    writeFileSync(join(root, 'package', 'dist', 'src', 'index.js'), 'export {};\n');
+    const winNode = join(root, 'node.exe');
+    writeFileSync(winNode, 'fake-win-node');
+    writeFileSync(join(root, 'npx.cmd'), '@ECHO off\r\n');
+    writeFileSync(join(npmBinDir, 'npm-cli.js'), '// npm');
+    writeFileSync(join(npmBinDir, 'npx-cli.js'), '// npx');
+
+    // Counterexample: baseEnv uses Windows `Path` (including bundled dir) while extraEnv passes uppercase `PATH`.
+    const baseEnv = {
+      Path: `C:\\Windows\\System32;${root}`,
+      npm_config_registry: TENCENT_NPM_MIRROR_REGISTRY,
+    };
+    const overrides = buildBundledNodeToolchainEnvOverrides(
+      { PATH: 'C:\\agent\\bin' },
+      { baseEnv, nodeExecPath: winNode, platform: 'win32', configRegistry: null },
+    );
+    expect(Object.keys(overrides).filter((k) => k.toUpperCase() === 'PATH')).toEqual(['Path']);
+    expect(overrides.Path).toBe(`C:\\agent\\bin;${root}`);
+    // Sparse overrides MUST still carry daemon's active npm_config_registry for pre-existing mux hosts.
+    expect(overrides.npm_config_registry).toBe(TENCENT_NPM_MIRROR_REGISTRY);
+    const mergedWithBase = { ...baseEnv, ...overrides };
+    expect(Object.keys(mergedWithBase).filter((k) => k.toUpperCase() === 'PATH')).toEqual(['Path']);
+
+    // Empty lowercase npm_config_registry='' in baseEnv does not hide explicit NPM_CONFIG_REGISTRY.
+    const explicitOverrides = buildBundledNodeToolchainEnvOverrides(
+      {},
+      {
+        baseEnv: {
+          PATH: '/usr/bin',
+          npm_config_registry: '',
+          NPM_CONFIG_REGISTRY: 'https://corp.npm.example/',
+          LANG: 'zh_CN.UTF-8',
+        },
+        nodeExecPath: winNode,
+        platform: 'win32',
+        preferMirror: true,
+      },
+    );
+    expect(explicitOverrides.NPM_CONFIG_REGISTRY).toBe('https://corp.npm.example/');
+    expect(explicitOverrides.npm_config_registry).toBeUndefined();
   });
 });

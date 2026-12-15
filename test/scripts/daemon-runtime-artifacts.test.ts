@@ -24,6 +24,7 @@ import { parseNpmCmdShim } from '../../src/agent/transport-paths.js';
 import {
   DAEMON_RUNTIME_FILES_FILENAME,
   WINDOWS_ZIP_SCRIPT_PATH,
+  buildBundledWindowsCmdWrapper,
   buildWindowsZipPowerShellArgs,
   collectBundleFileEntries,
   createArchiveFromDir,
@@ -1381,5 +1382,36 @@ describe('Windows .cmd/.bat command invocation resolution', () => {
     // Removing npx.cmd causes partial npm toolchain check to fail closed.
     rmSync(npxCmdPath);
     await expect(createDaemonRuntimeFilesDocument(opts)).rejects.toThrow(/missing required npm toolchain entry: npx\.cmd/);
+  });
+
+  it('generates non-parenthesized Windows .cmd wrappers so %ERRORLEVEL% propagates accurately after node.exe exits', () => {
+    for (const cliScript of ['npm-cli.js', 'npx-cli.js'] as const) {
+      const cmdText = buildBundledWindowsCmdWrapper(cliScript);
+      // Parenthesized IF (...) blocks expand %ERRORLEVEL% before executing node.exe in cmd.exe!
+      expect(cmdText).not.toMatch(/IF EXIST[^\r\n]*\([\s\S]*EXIT \/B %ERRORLEVEL%/i);
+      expect(cmdText).toContain('IF EXIST "%~dp0node.exe" GOTO :use_bundled');
+      expect(cmdText).toContain(`"%~dp0node.exe" "%~dp0\\node_modules\\npm\\bin\\${cliScript}" %*`);
+      expect(cmdText).toContain('GOTO :done');
+      expect(cmdText).toContain(':use_bundled');
+      expect(cmdText).toContain(':done');
+      expect(cmdText.trimEnd().endsWith('EXIT /B %ERRORLEVEL%')).toBe(true);
+    }
+
+    if (process.platform === 'win32') {
+      const work = tempDir();
+      mkdirSync(join(work, 'node_modules', 'npm', 'bin'), { recursive: true });
+      writeFileSync(join(work, 'node.exe'), 'placeholder');
+      // Use a small Windows batch stub named differently via COMSPEC? No — real node.exe exists on Windows test host!
+      copyFileSync(process.execPath, join(work, 'node.exe'));
+      writeFileSync(join(work, 'node_modules', 'npm', 'bin', 'npx-cli.js'), 'process.exit(7);\n');
+      writeFileSync(join(work, 'npx.cmd'), buildBundledWindowsCmdWrapper('npx-cli.js'));
+      let code = 0;
+      try {
+        execFileSync(process.env.COMSPEC || 'cmd.exe', ['/d', '/c', join(work, 'npx.cmd'), '--version'], { stdio: 'ignore' });
+      } catch (err) {
+        code = (err as { status?: number }).status ?? 0;
+      }
+      expect(code).toBe(7);
+    }
   });
 });

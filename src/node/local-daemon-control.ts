@@ -45,6 +45,7 @@ import { compareImcodesVersions, parseImcodesVersion } from '../../shared/imcode
 import { parseDaemonRuntimeStatus, type DaemonRuntimeStatus } from '../util/daemon-status.js';
 import { IMCODES_HOME_ENV, imcodesStateDir, imcodesStateDirForHome } from '../util/imcodes-state-dir.js';
 import { resolvePosixDaemonServicePaths } from '../util/posix-daemon-service.js';
+import { isStandaloneDaemonRuntimeBinDir } from '../util/bundled-npm.js';
 import { resolveActiveLinuxDesktopUser, resolveLinuxDesktopSessionEnv } from './linux-desktop-session.js';
 import {
   MACOS_LAUNCHCTL_PATH,
@@ -1020,15 +1021,48 @@ function buildUserServicePath(
   platform: NodeJS.Platform,
   existingPath?: string,
 ): string {
-  if (platform === 'win32') return existingPath ?? '';
-  const dirs: Array<string | undefined> = [];
+  const runtimeDirs: string[] = [];
   if (runtime) {
-    dirs.push(dirname(runtime.executable));
+    runtimeDirs.push(dirname(runtime.executable));
     try {
-      dirs.push(dirname(realpathSync(runtime.executable)));
+      const realExecDir = dirname(realpathSync(runtime.executable));
+      if (realExecDir && !runtimeDirs.includes(realExecDir)) {
+        runtimeDirs.push(realExecDir);
+      }
     } catch {
       // ignore unresolvable executable symlink
     }
+  }
+  const isBundleRuntime = runtime !== null && (
+    runtime.source === REMOTE_DESKTOP_LOCAL_DAEMON_RUNTIME_SOURCE.BUNDLE
+    || runtimeDirs.some((dir) => isStandaloneDaemonRuntimeBinDir(dir, platform))
+  );
+
+  if (platform === 'win32') {
+    if (!existingPath || !isBundleRuntime) return existingPath ?? '';
+    const bundleSet = new Set(runtimeDirs.map((d) => d.trim().replace(/[\\/]+$/, '').toLowerCase()));
+    const rawParts = existingPath.split(';').map((s) => s.trim()).filter(Boolean);
+    const nonBundle: string[] = [];
+    const seen = new Set<string>();
+    for (const part of rawParts) {
+      const norm = part.replace(/[\\/]+$/, '').toLowerCase();
+      if (bundleSet.has(norm) || isStandaloneDaemonRuntimeBinDir(part, 'win32')) continue;
+      if (seen.has(norm)) continue;
+      seen.add(norm);
+      nonBundle.push(part);
+    }
+    for (const dir of runtimeDirs) {
+      const norm = dir.trim().replace(/[\\/]+$/, '').toLowerCase();
+      if (!norm || seen.has(norm)) continue;
+      seen.add(norm);
+      nonBundle.push(dir);
+    }
+    return nonBundle.join(';');
+  }
+
+  const dirs: Array<string | undefined> = [];
+  if (runtime && !isBundleRuntime) {
+    dirs.push(...runtimeDirs);
   }
   dirs.push(
     join(user.home, '.local', 'bin'),
@@ -1037,10 +1071,20 @@ function buildUserServicePath(
   );
   if (platform === 'darwin') dirs.push('/opt/homebrew/bin');
   dirs.push('/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin');
+  const bundleDirNormSet = new Set(runtimeDirs.map((d) => d.replace(/\/+$/, '') || '/'));
   if (existingPath) {
-    for (const seg of existingPath.split(':')) {
-      if (seg.trim()) dirs.push(seg.trim());
+    for (const rawSeg of existingPath.split(':')) {
+      const seg = rawSeg.trim();
+      if (!seg) continue;
+      const segNorm = seg.replace(/\/+$/, '') || '/';
+      if (isBundleRuntime && (bundleDirNormSet.has(segNorm) || isStandaloneDaemonRuntimeBinDir(seg, platform))) {
+        continue;
+      }
+      dirs.push(seg);
     }
+  }
+  if (isBundleRuntime) {
+    dirs.push(...runtimeDirs);
   }
   return uniquePaths(dirs).join(':');
 }

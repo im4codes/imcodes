@@ -7,6 +7,8 @@ import {
   envWithoutAmbientHookCredential,
   hookCredentialHeaders,
   mergeEnvWithoutAmbientHookCredential,
+  mergeEnvWithoutAmbientHookCredentialForPlatform,
+  mergeProcessEnvForPlatform,
 } from '../../shared/hook-session-credential.js';
 import { MEMORY_MCP_SESSION_MODEL_LIST_HOOK_PATH } from '../../shared/memory-mcp-contracts.js';
 
@@ -228,5 +230,32 @@ describe('hook session credential', () => {
       { 'x-imcodes-session': owner.name, ...hookCredentialHeaders({}) },
     );
     expect(missingResponse).toEqual({ status: 403, body: { ok: false, error: HOOK_SESSION_CREDENTIAL_ERROR } });
+  });
+
+  it('folds Windows Path/PATH case-insensitively while preserving POSIX Path as distinct', () => {
+    const winHookMerged = mergeEnvWithoutAmbientHookCredentialForPlatform(
+      'win32',
+      { Path: 'C:\\Windows\\System32', [HOOK_SESSION_CREDENTIAL_ENV]: 'secret' },
+      { PATH: 'C:\\agent\\bin' },
+    );
+    expect(Object.keys(winHookMerged).filter((k) => k.toUpperCase() === 'PATH')).toEqual(['PATH']);
+    expect(winHookMerged.PATH).toBe('C:\\agent\\bin');
+    expect(winHookMerged[HOOK_SESSION_CREDENTIAL_ENV]).toBeUndefined();
+
+    const winProcessMerged = mergeProcessEnvForPlatform(
+      'win32',
+      { Path: 'C:\\Windows\\System32', EXTRA: '1' },
+      { PATH: 'C:\\custom\\bin' },
+    );
+    expect(Object.keys(winProcessMerged).filter((k) => k.toUpperCase() === 'PATH')).toEqual(['PATH']);
+    expect(winProcessMerged.EXTRA).toBe('1');
+
+    const posixMerged = mergeEnvWithoutAmbientHookCredentialForPlatform(
+      'linux',
+      { Path: '/unrelated/custom', PATH: '/usr/bin' },
+      { PATH: '/opt/bin' },
+    );
+    expect(posixMerged.Path).toBe('/unrelated/custom');
+    expect(posixMerged.PATH).toBe('/opt/bin');
   });
 });

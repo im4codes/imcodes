@@ -221,11 +221,13 @@ export function buildBundledWindowsCmdWrapper(cliScriptName) {
   return [
     '@ECHO off',
     'SETLOCAL',
-    'IF EXIST "%~dp0node.exe" (',
-    `  "%~dp0node.exe" "%~dp0\\node_modules\\npm\\bin\\${cliScriptName}" %*`,
-    '  EXIT /B %ERRORLEVEL%',
-    ')',
+    'IF EXIST "%~dp0node.exe" GOTO :use_bundled',
     `node.exe "%~dp0\\node_modules\\npm\\bin\\${cliScriptName}" %*`,
+    'GOTO :done',
+    ':use_bundled',
+    `"%~dp0node.exe" "%~dp0\\node_modules\\npm\\bin\\${cliScriptName}" %*`,
+    ':done',
+    'EXIT /B %ERRORLEVEL%',
     '',
   ].join('\r\n');
 }

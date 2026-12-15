@@ -7,7 +7,7 @@
  */
 
 import { claudeAuthUdsEnv } from './claude-auth-uds.js';
-import { HOOK_SESSION_CREDENTIAL_ENV } from '../../shared/hook-session-credential.js';
+import { HOOK_SESSION_CREDENTIAL_ENV, mergeProcessEnv } from '../../shared/hook-session-credential.js';
 import { IMCODES_HOME_ENV } from '../../shared/imcodes-home-env.js';
 import { IMCODES_DAEMON_SESSION_NAME_ENV } from '../../shared/memory-mcp-env.js';
 import { IMCODES_SESSION_ENV, IMCODES_SESSION_LABEL_ENV } from '../../shared/imcodes-send.js';
@@ -92,6 +92,13 @@ export function buildAgentEnv(agentSpecificVars: Record<string, string> = {}): R
       console.warn(`[env-isolation] Blocked env var "${k}" — pass via agent config, not env`);
       continue;
     }
+    if (process.platform === 'win32' && k.toUpperCase() === 'PATH') {
+      for (const existingKey of Object.keys(env)) {
+        if (existingKey.toUpperCase() === 'PATH' && existingKey !== k) {
+          delete env[existingKey];
+        }
+      }
+    }
     env[k] = v;
   }
 
@@ -170,7 +177,7 @@ export function buildClaudeAgentEnv(extra: Record<string, string> = {}): Record<
     }
   }
   if (hookCredential) safe[HOOK_SESSION_CREDENTIAL_ENV] = hookCredential;
-  Object.assign(safe, claudeAuthUdsEnv({ ...process.env, ...extra }));
+  Object.assign(safe, claudeAuthUdsEnv(mergeProcessEnv(process.env, extra)));
   return safe;
 }
 

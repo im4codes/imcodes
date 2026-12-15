@@ -1,3 +1,4 @@
+import { mergeProcessEnv } from '../../../shared/hook-session-credential.js';
 import { DEFAULT_CLAUDE_CODE_MODEL_ID } from '../../shared/models/options.js';
 import { setSessionIncognito, withSessionPrivacy } from '../../../shared/session-incognito-context.js';
 import { confirmPromiseStop, bindCapturedChildStop, confirmCapturedChildExit } from '../provider-stop-confirmation.js';
@@ -637,7 +638,7 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
     const existing = config.fresh ? undefined : this.sessions.get(routeId);
     setSessionIncognito(routeId, config.incognito === true || existing?.incognito === true);
     const resumeId = config.resumeId ?? existing?.resumeId ?? routeId;
-    const authEnv = { ...process.env, ...(config.env ?? existing?.env ?? {}) };
+    const authEnv = mergeProcessEnv(process.env, config.env ?? existing?.env ?? {});
     const localAuthContext = config.authContext
       ?? (hasLocalAuthCandidate(this.id, authEnv) ? await detectLocalAuthContext(this.id, authEnv) : existing?.localAuthContext);
     if ((config.authContext !== undefined || hasLocalAuthCandidate(this.id, authEnv))

@@ -235,6 +235,60 @@ describe('conpty backend', () => {
         else process.env.COMSPEC = origComspec;
       }
     });
+
+    it('orders APPDATA\\npm BEFORE standalone daemon-runtime bin dirs on Windows ConPTY PATH', async () => {
+      const fs = await import('node:fs');
+      const os = await import('node:os');
+      const path = await import('node:path');
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'imcodes-conpty-winpath-'));
+      const bundleDir = path.join(root, 'daemon-runtime');
+      const npmBinDir = path.join(bundleDir, 'node_modules', 'npm', 'bin');
+      fs.mkdirSync(npmBinDir, { recursive: true });
+      fs.mkdirSync(path.join(bundleDir, 'package', 'dist', 'src'), { recursive: true });
+      fs.writeFileSync(path.join(bundleDir, 'package', 'package.json'), JSON.stringify({ name: 'imcodes', version: '1.0.0' }));
+      fs.writeFileSync(path.join(bundleDir, 'package', 'dist', 'src', 'index.js'), 'export {};\n');
+      const fakeNode = path.join(bundleDir, 'node.exe');
+      fs.writeFileSync(fakeNode, 'fake');
+      fs.writeFileSync(path.join(bundleDir, 'npx.cmd'), '@ECHO off\r\n');
+      fs.writeFileSync(path.join(npmBinDir, 'npm-cli.js'), '// npm');
+      fs.writeFileSync(path.join(npmBinDir, 'npx-cli.js'), '// npx');
+
+      const origPlatform = process.platform;
+      const origMux = process.env.IMCODES_MUX;
+      const origAppData = process.env.APPDATA;
+      const origNodeBin = process.env.IMCODES_NODE_BIN;
+      const origPath = process.env.PATH;
+      Object.defineProperty(process, 'platform', { value: 'win32' });
+      process.env.IMCODES_MUX = 'conpty';
+      process.env.APPDATA = 'C:\\Users\\k\\AppData\\Roaming';
+      process.env.IMCODES_NODE_BIN = fakeNode;
+      process.env.PATH = `${bundleDir};C:\\Windows\\System32`;
+
+      try {
+        await conpty.conptyNewSession('win-appdata-order', 'cmd');
+        const spawnedEnv = spawnMock.mock.calls.at(-1)?.[2]?.env as Record<string, string>;
+        const pathKeys = Object.keys(spawnedEnv).filter((k) => k.toUpperCase() === 'PATH');
+        expect(pathKeys).toHaveLength(1);
+        const entries = spawnedEnv[pathKeys[0]!].split(';');
+        const idxSys = entries.indexOf('C:\\Windows\\System32');
+        const idxNpm = entries.indexOf('C:\\Users\\k\\AppData\\Roaming\\npm');
+        const idxBundle = entries.indexOf(bundleDir);
+        expect(idxSys).toBeGreaterThanOrEqual(0);
+        expect(idxNpm).toBeGreaterThan(idxSys);
+        expect(idxBundle).toBeGreaterThan(idxNpm);
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+        Object.defineProperty(process, 'platform', { value: origPlatform });
+        if (origMux === undefined) delete process.env.IMCODES_MUX;
+        else process.env.IMCODES_MUX = origMux;
+        if (origAppData === undefined) delete process.env.APPDATA;
+        else process.env.APPDATA = origAppData;
+        if (origNodeBin === undefined) delete process.env.IMCODES_NODE_BIN;
+        else process.env.IMCODES_NODE_BIN = origNodeBin;
+        if (origPath === undefined) delete process.env.PATH;
+        else process.env.PATH = origPath;
+      }
+    });
   });
 
   describe('conptySessionExists / conptyListSessions', () => {

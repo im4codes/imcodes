@@ -1,3 +1,4 @@
+import { mergeProcessEnv } from '../../../shared/hook-session-credential.js';
 import type {
   ProviderConfig,
   ProviderDelegationNotification,
@@ -140,7 +141,7 @@ export class TraeCliProvider extends KimiSdkProvider {
 
   override async connect(config: ProviderConfig): Promise<void> {
     const env = config.env && typeof config.env === 'object'
-      ? { ...process.env, ...(config.env as Record<string, string>) }
+      ? mergeProcessEnv(process.env, config.env as Record<string, string>)
       : process.env;
     await super.connect({
       ...config,
@@ -150,7 +151,7 @@ export class TraeCliProvider extends KimiSdkProvider {
 
   protected override resolveBinaryPath(config: ProviderConfig | null): string {
     const env = config?.env && typeof config.env === 'object'
-      ? { ...process.env, ...(config.env as Record<string, string>) }
+      ? mergeProcessEnv(process.env, config.env as Record<string, string>)
       : process.env;
     return resolveTraeCliBinaryPath(config, { env });
   }

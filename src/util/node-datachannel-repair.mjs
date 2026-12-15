@@ -57,10 +57,19 @@ function run(command, args, options = {}) {
 function getEnvCaseInsensitive(env, targetKey) {
   if (!env || typeof env !== 'object') return undefined;
   const exact = env[targetKey];
-  if (typeof exact === 'string') return exact;
+  if (typeof exact === 'string' && exact.trim().length > 0) return exact;
+  const upper = targetKey.toUpperCase();
+  if (upper !== targetKey) {
+    const upperVal = env[upper];
+    if (typeof upperVal === 'string' && upperVal.trim().length > 0) return upperVal;
+  }
   const lower = targetKey.toLowerCase();
+  if (lower !== targetKey && lower !== upper) {
+    const lowerVal = env[lower];
+    if (typeof lowerVal === 'string' && lowerVal.trim().length > 0) return lowerVal;
+  }
   for (const [k, v] of Object.entries(env)) {
-    if (k.toLowerCase() === lower && typeof v === 'string') return v;
+    if (k.toLowerCase() === lower && typeof v === 'string' && v.trim().length > 0) return v;
   }
   return undefined;
 }

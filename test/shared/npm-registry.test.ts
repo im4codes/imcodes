@@ -53,6 +53,29 @@ describe('shared npm registry policy', () => {
     expect(hasExplicitNpmRegistryEnv({ npm_config_registry: 'not-a-valid-registry' })).toBe(true);
     expect(malformed.explicit).toBe(true);
     expect(malformed.shouldInjectChildEnv).toBe(false);
+
+    // Empty lowercase npm_config_registry='' must NOT mask non-empty uppercase NPM_CONFIG_REGISTRY.
+    const emptyLowerNonEmptyUpper = {
+      npm_config_registry: '',
+      NPM_CONFIG_REGISTRY: 'https://example.org/',
+      LANG: 'zh_CN.UTF-8',
+    };
+    expect(hasExplicitNpmRegistryEnv(emptyLowerNonEmptyUpper)).toBe(true);
+    expect(readExplicitNpmRegistry(emptyLowerNonEmptyUpper)).toBe('https://example.org/');
+    const upperPlan = resolveNpmRegistryPlan({ env: emptyLowerNonEmptyUpper, preferMirror: true });
+    expect(upperPlan.explicit).toBe(true);
+    expect(upperPlan.primary).toBe('https://example.org/');
+    expect(upperPlan.shouldInjectChildEnv).toBe(false);
+
+    // Reverse key order must behave identically.
+    const reverseOrder = {
+      NPM_CONFIG_REGISTRY: 'https://example.org/',
+      npm_config_registry: '   ',
+      LANG: 'zh_CN.UTF-8',
+    };
+    expect(hasExplicitNpmRegistryEnv(reverseOrder)).toBe(true);
+    expect(readExplicitNpmRegistry(reverseOrder)).toBe('https://example.org/');
+    expect(resolveNpmRegistryPlan({ env: reverseOrder, preferMirror: true }).primary).toBe('https://example.org/');
   });
 
   it('supports IMCODES_NPM_REGISTRY overrides, aliases, configRegistry, Chinese locale/TZ mirror fallback, and official default', () => {

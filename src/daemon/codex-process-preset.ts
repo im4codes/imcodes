@@ -1,3 +1,4 @@
+import { mergeProcessEnv } from '../../shared/hook-session-credential.js';
 import {
   isCodexCompatibleCcPreset,
   mergeCcPresetModelIds,
@@ -73,7 +74,7 @@ export async function resolveProcessPresetLaunchState(opts: {
         contextWindow: preset?.contextWindow,
         codexToolMode: preset?.codexToolMode,
         codexSupportsSearchTool: preset?.codexSupportsSearchTool,
-        env: { ...process.env, ...env },
+        env: mergeProcessEnv(process.env, env),
       });
     const codexContextWindow = opts.agentType === 'codex'
       ? (preset?.contextWindow ?? (generateCatalog ? CODEX_DEFAULT_CONTEXT_WINDOW : undefined))

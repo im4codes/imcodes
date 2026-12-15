@@ -53,16 +53,55 @@ export interface NpmRegistryPlan {
   shouldInjectChildEnv: boolean;
 }
 
-function getEnvCaseInsensitive(
+export function getNonEmptyEnvCaseInsensitive(
   env: Readonly<Record<string, string | undefined>>,
   targetKey: string,
 ): string | undefined {
   const exact = env[targetKey];
-  if (typeof exact === 'string') return exact;
+  if (typeof exact === 'string' && exact.trim().length > 0) return exact;
+  const upper = targetKey.toUpperCase();
+  if (upper !== targetKey) {
+    const upperVal = env[upper];
+    if (typeof upperVal === 'string' && upperVal.trim().length > 0) return upperVal;
+  }
   const lower = targetKey.toLowerCase();
+  if (lower !== targetKey && lower !== upper) {
+    const lowerVal = env[lower];
+    if (typeof lowerVal === 'string' && lowerVal.trim().length > 0) return lowerVal;
+  }
   for (const [key, value] of Object.entries(env)) {
-    if (key.toLowerCase() === lower && typeof value === 'string') {
+    if (key.toLowerCase() === lower && typeof value === 'string' && value.trim().length > 0) {
       return value;
+    }
+  }
+  return undefined;
+}
+
+export function findNonEmptyEnvEntryCaseInsensitive(
+  env: Readonly<Record<string, string | undefined>>,
+  targetKey: string,
+): { key: string; value: string } | undefined {
+  const exact = env[targetKey];
+  if (typeof exact === 'string' && exact.trim().length > 0) {
+    return { key: targetKey, value: exact };
+  }
+  const upper = targetKey.toUpperCase();
+  if (upper !== targetKey) {
+    const upperVal = env[upper];
+    if (typeof upperVal === 'string' && upperVal.trim().length > 0) {
+      return { key: upper, value: upperVal };
+    }
+  }
+  const lower = targetKey.toLowerCase();
+  if (lower !== targetKey && lower !== upper) {
+    const lowerVal = env[lower];
+    if (typeof lowerVal === 'string' && lowerVal.trim().length > 0) {
+      return { key: lower, value: lowerVal };
+    }
+  }
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === lower && typeof value === 'string' && value.trim().length > 0) {
+      return { key, value };
     }
   }
   return undefined;
@@ -75,19 +114,19 @@ function getEnvCaseInsensitive(
 export function hasExplicitNpmRegistryEnv(
   env: Readonly<Record<string, string | undefined>> = {},
 ): boolean {
-  const raw = getEnvCaseInsensitive(env, NPM_REGISTRY_ENV_KEYS.NPM_CONFIG_REGISTRY);
+  const raw = getNonEmptyEnvCaseInsensitive(env, NPM_REGISTRY_ENV_KEYS.NPM_CONFIG_REGISTRY);
   return typeof raw === 'string' && raw.trim().length > 0;
 }
 
 /**
  * Parse the caller's explicit `npm_config_registry` / `NPM_CONFIG_REGISTRY` if set
- * to a valid HTTP(S) registry URL, respecting lowercase exact key first.
+ * to a valid HTTP(S) registry URL, preferring non-empty lowercase then uppercase.
  */
 export function readExplicitNpmRegistry(
   env: Readonly<Record<string, string | undefined>> = {},
 ): string | null {
   return normalizeRegistryBase(
-    getEnvCaseInsensitive(env, NPM_REGISTRY_ENV_KEYS.NPM_CONFIG_REGISTRY),
+    getNonEmptyEnvCaseInsensitive(env, NPM_REGISTRY_ENV_KEYS.NPM_CONFIG_REGISTRY),
   );
 }
 
@@ -169,7 +208,7 @@ export function resolveNpmRegistryPlan(options: ResolveNpmRegistryOptions = {}):
   }
 
   const override = resolveConfiguredNpmRegistryOverride(
-    getEnvCaseInsensitive(env, NPM_REGISTRY_ENV_KEYS.IMCODES_NPM_REGISTRY),
+    getNonEmptyEnvCaseInsensitive(env, NPM_REGISTRY_ENV_KEYS.IMCODES_NPM_REGISTRY),
   );
   if (override) {
     const fallback = override === TENCENT_NPM_MIRROR_REGISTRY

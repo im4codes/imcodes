@@ -1,3 +1,4 @@
+import { mergeProcessEnv } from '../../../shared/hook-session-credential.js';
 import { accessSync, constants as fsConstants, existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -708,7 +709,7 @@ abstract class CodeBuddyProvider extends KimiSdkProvider {
       ? config.env as Record<string, string>
       : {};
     const effectiveDeps: CodeBuddyBinaryResolutionDeps | undefined = discoveryDepsOverride
-      ?? (config.env ? { env: { ...process.env, ...env } } : undefined);
+      ?? (config.env ? { env: mergeProcessEnv(process.env, env) } : undefined);
     try {
       await super.connect({
         ...config,

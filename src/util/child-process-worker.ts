@@ -1,3 +1,4 @@
+import { mergeProcessEnv } from '../../shared/hook-session-credential.js';
 import { fork, type ChildProcess } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -86,7 +87,7 @@ export function spawnChildProcessWorker(
     // owns node:sqlite on Windows and prevents accidental PATH resolution.
     execPath: process.execPath,
     execArgv: [],
-    env: { ...process.env, ...options.env },
+    env: mergeProcessEnv(process.env, options.env),
     serialization: 'advanced',
     stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
   });

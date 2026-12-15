@@ -158,7 +158,7 @@ import {
   resolveExecutableForSpawn,
 } from '../transport-paths.js';
 import { getDefaultAcpMcpServers } from './getDefaultMcpServers.js';
-import { mergeEnvWithoutAmbientHookCredential } from '../../../shared/hook-session-credential.js';
+import { mergeEnvWithoutAmbientHookCredential, mergeProcessEnv } from '../../../shared/hook-session-credential.js';
 import {
   buildGenericRuntimeSubagentTool,
   buildSdkBackgroundShellToolEvent,
@@ -5506,7 +5506,7 @@ export class KimiSdkProvider implements TransportProvider {
     _options?: { refresh?: boolean },
   ): ReturnType<typeof resolveExecutableForSpawn> {
     const cfgEnv = config?.env && typeof config.env === 'object'
-      ? { ...process.env, ...(config.env as Record<string, string>) }
+      ? mergeProcessEnv(process.env, config.env as Record<string, string>)
       : process.env;
     return resolveExecutableForSpawn(this.resolveBinaryPath(config), cfgEnv);
   }

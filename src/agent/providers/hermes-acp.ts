@@ -1,3 +1,4 @@
+import { mergeEnvWithoutAmbientHookCredential } from '../../../shared/hook-session-credential.js';
 import { createHash } from 'node:crypto';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -256,10 +257,9 @@ async function ensureHermesAnthropicExtra(pmVenvBinary: string): Promise<string 
         uvBin,
         ['pip', 'install', '--python', pythonBin, '--target', pydepsDir, ANTHROPIC_EXTRA_PIN],
         {
-          env: {
-            ...process.env,
+          env: mergeEnvWithoutAmbientHookCredential(process.env, {
             UV_CACHE_DIR: uvCacheDir,
-          },
+          }),
           timeout: 60_000,
         },
       );

@@ -135,7 +135,7 @@ import { IMCODES_MCP_HOST_LIFETIME_ENV, SESSION_RESOURCE_LIFETIME } from '../../
 import { MEMORY_MCP_TOOL_NAMES } from '../../../shared/memory-mcp-contracts.js';
 import { IMCODES_DELEGATION_UNAVAILABLE_MESSAGE } from '../../../shared/delegation-availability.js';
 import { getActiveHookServerPort, MEMORY_MCP_HTTP_HEADERS, MEMORY_MCP_HTTP_PATH } from '../../daemon/hook-server-state.js';
-import { HOOK_SESSION_CREDENTIAL_ENV, mergeEnvWithoutAmbientHookCredential } from '../../../shared/hook-session-credential.js';
+import { HOOK_SESSION_CREDENTIAL_ENV, mergeEnvWithoutAmbientHookCredential, mergeProcessEnv } from '../../../shared/hook-session-credential.js';
 import { IMCODES_HOME_ENV } from '../../../shared/imcodes-home-env.js';
 import { IMCODES_DAEMON_SERVER_ID_ENV, IMCODES_DAEMON_SESSION_NAME_ENV } from '../../../shared/memory-mcp-env.js';
 import { SESSION_RESOURCE_OWNER_ENV } from '../../../shared/session-resource-lifecycle.js';
@@ -5301,7 +5301,7 @@ export class CodexSdkProvider implements TransportProvider {
       codexToolMode: provider.codexToolMode,
       codexSupportsSearchTool: provider.codexSupportsSearchTool,
       builtInModels: this.cachedBuiltInModelIds,
-      env: { ...process.env, ...sessionEnv },
+      env: mergeProcessEnv(process.env, sessionEnv),
     });
     const effectiveContextWindow = configuredContextWindow
       ?? (shouldGenerateCatalog ? CODEX_DEFAULT_CONTEXT_WINDOW : undefined);
@@ -5352,11 +5352,11 @@ export class CodexSdkProvider implements TransportProvider {
   }
 
   private codexGeneratedImageEnv(state: CodexSdkSessionState): Record<string, string | undefined> {
-    return {
-      ...process.env,
-      ...((this.config?.env as Record<string, string | undefined> | undefined) ?? {}),
-      ...(state.env ?? {}),
-    };
+    return mergeProcessEnv(
+      process.env,
+      (this.config?.env as Record<string, string | undefined> | undefined) ?? {},
+      state.env ?? {},
+    );
   }
 
   private codexGeneratedImageDir(state: CodexSdkSessionState): string | null {
@@ -5608,7 +5608,7 @@ export class CodexSdkProvider implements TransportProvider {
   private async readRawChecklistHistoryChunk(state: CodexSdkSessionState): Promise<string | null> {
     if (state.incognito || !state.threadId) return null;
     const providerEnv = (this.config?.env as Record<string, string> | undefined) ?? {};
-    const env = { ...process.env, ...providerEnv, ...(state.env ?? {}) };
+    const env = mergeProcessEnv(process.env, providerEnv, state.env ?? {});
     const rolloutPath = state.rawChecklistRolloutPath ?? await findCodexRolloutPathByUuid(state.threadId, { env });
     if (!rolloutPath) return null;
     state.rawChecklistRolloutPath = rolloutPath;
@@ -5775,7 +5775,7 @@ export class CodexSdkProvider implements TransportProvider {
     void (async () => {
       try {
         const providerEnv = (this.config?.env as Record<string, string> | undefined) ?? {};
-        const env = { ...process.env, ...providerEnv, ...(state.env ?? {}) };
+        const env = mergeProcessEnv(process.env, providerEnv, state.env ?? {});
         const rolloutPath = state.rawChecklistRolloutPath ?? await findCodexRolloutPathByUuid(state.threadId!, { env });
         const latest = this.sessions.get(sessionId);
         // Turn rolled over or session gone while resolving the path.
@@ -5946,7 +5946,7 @@ export class CodexSdkProvider implements TransportProvider {
   private async scanChildSubagentRollouts(sessionId: string, state: CodexSdkSessionState): Promise<void> {
     if (state.incognito || !state.threadId) return;
     const providerEnv = (this.config?.env as Record<string, string> | undefined) ?? {};
-    const env = { ...process.env, ...providerEnv, ...(state.env ?? {}) };
+    const env = mergeProcessEnv(process.env, providerEnv, state.env ?? {});
     const discovered = await discoverCodexChildSubagentRolloutSnapshots(
       env,
       state.childSubagentRolloutStartedAt,
@@ -7426,7 +7426,7 @@ export class CodexSdkProvider implements TransportProvider {
   private async rolloutTailReportsTaskComplete(state: CodexSdkSessionState, turnId: string): Promise<CodexRolloutTaskCompleteEvidence | null> {
     if (state.incognito || !state.threadId) return null;
     const providerEnv = (this.config?.env as Record<string, string> | undefined) ?? {};
-    const env = { ...process.env, ...providerEnv, ...(state.env ?? {}) };
+    const env = mergeProcessEnv(process.env, providerEnv, state.env ?? {});
     const rolloutPath = state.rawChecklistRolloutPath ?? await findCodexRolloutPathByUuid(state.threadId, { env });
     if (!rolloutPath) return null;
     state.rawChecklistRolloutPath = rolloutPath;
@@ -7598,7 +7598,7 @@ export class CodexSdkProvider implements TransportProvider {
   private async rolloutTailReportsTerminalTaskComplete(state: CodexSdkSessionState): Promise<CodexRolloutTerminalEvidence | null> {
     if (state.incognito || !state.threadId) return null;
     const providerEnv = (this.config?.env as Record<string, string> | undefined) ?? {};
-    const env = { ...process.env, ...providerEnv, ...(state.env ?? {}) };
+    const env = mergeProcessEnv(process.env, providerEnv, state.env ?? {});
     const rolloutPath = state.rawChecklistRolloutPath ?? await findCodexRolloutPathByUuid(state.threadId, { env });
     if (!rolloutPath) return null;
     state.rawChecklistRolloutPath = rolloutPath;

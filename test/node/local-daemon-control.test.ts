@@ -1395,4 +1395,60 @@ describe('local-daemon-control F1-F5 security & lifecycle boundaries', () => {
     pidAlive = false;
     expect(await ctl.readFdaState?.()).toBe('unknown');
   });
+
+  it('places standalone BUNDLE runtime bin AFTER user and system PATH entries on macOS plist and Linux systemd', async () => {
+    const root = makeTempDir('imcodes-bundle-path-order-');
+    const homeMac = join(root, 'Users', 'alice');
+    mkdirSync(join(homeMac, '.imcodes'), { recursive: true });
+    writeFileSync(join(homeMac, '.imcodes', 'server.json'), JSON.stringify({ serverId: 's1', token: 't', workerUrl: 'https://x.test' }));
+    const macBundle = createFakeBundle(join(root, 'mac'), '1.4.0', 'darwin');
+    const macBundleBin = join(macBundle, 'bin');
+
+    const macCtl = createLocalDaemonController({
+      platform: 'darwin',
+      env: { PATH: `${macBundleBin}:/usr/bin` },
+      bundleDirs: [macBundle],
+      currentUid: () => 0,
+      currentGid: () => 0,
+      activeUser: { platform: 'darwin', username: 'alice', home: homeMac, uid: 501, gid: 20, tempDir: root },
+      isPidAlive: () => false,
+      execText: async () => ({ stdout: '', stderr: '' }),
+      killProcess: safeKillProcess,
+      spawnDetached: safeSpawnDetached,
+    });
+    const macRes = await macCtl.performAction(REMOTE_DESKTOP_LOCAL_DAEMON_ACTION.START);
+    expect(macRes.ok).toBe(true);
+    const plist = readFileSync(join(homeMac, 'Library', 'LaunchAgents', 'imcodes.daemon.plist'), 'utf8');
+    const plistPathVal = plist.match(/<key>PATH<\/key>\s*<string>([^<]+)<\/string>/)?.[1] ?? '';
+    const plistEntries = plistPathVal.split(':');
+    expect(plistEntries.indexOf('/opt/homebrew/bin')).toBeLessThan(plistEntries.indexOf(macBundleBin));
+    expect(plistEntries.indexOf('/usr/bin')).toBeLessThan(plistEntries.indexOf(macBundleBin));
+    expect(plistEntries.at(-1)).toBe(macBundleBin);
+
+    const homeLin = join(root, 'home', 'bob');
+    mkdirSync(join(homeLin, '.imcodes'), { recursive: true });
+    writeFileSync(join(homeLin, '.imcodes', 'server.json'), JSON.stringify({ serverId: 's2', token: 't', workerUrl: 'https://x.test' }));
+    const linBundle = createFakeBundle(join(root, 'lin'), '1.4.0', 'linux');
+    const linBundleBin = join(linBundle, 'bin');
+    const linCtl = createLocalDaemonController({
+      platform: 'linux',
+      env: { PATH: `${linBundleBin}:/usr/local/bin:/usr/bin` },
+      bundleDirs: [linBundle],
+      currentUid: () => 0,
+      currentGid: () => 0,
+      activeUser: { platform: 'linux', username: 'bob', home: homeLin, uid: 1001, gid: 1001 },
+      isPidAlive: () => false,
+      execText: async () => ({ stdout: 'enabled', stderr: '' }),
+      killProcess: safeKillProcess,
+      spawnDetached: safeSpawnDetached,
+    });
+    const linRes = await linCtl.performAction(REMOTE_DESKTOP_LOCAL_DAEMON_ACTION.START);
+    expect(linRes.ok).toBe(true);
+    const unitText = readFileSync(join(homeLin, '.config', 'systemd', 'user', 'imcodes.service'), 'utf8');
+    const unitPathMatch = unitText.match(/Environment="PATH=([^"]+)"/) ?? unitText.match(/Environment=PATH=([^\n]+)/);
+    const unitEntries = (unitPathMatch?.[1] ?? '').split(':');
+    expect(unitEntries.indexOf('/usr/local/bin')).toBeLessThan(unitEntries.indexOf(linBundleBin));
+    expect(unitEntries.indexOf('/usr/bin')).toBeLessThan(unitEntries.indexOf(linBundleBin));
+    expect(unitEntries.at(-1)).toBe(linBundleBin);
+  });
 });

@@ -23,6 +23,86 @@ function isHookCredentialEnvKey(key: string): boolean {
   return key.toUpperCase() === HOOK_SESSION_CREDENTIAL_ENV;
 }
 
+function copyBaseEnv(
+  sourceEnv: NodeJS.ProcessEnv | Record<string, string | undefined>,
+  stripHookCredential: boolean,
+  isWindows: boolean,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  if (!isWindows) {
+    for (const [key, value] of Object.entries(sourceEnv)) {
+      if (typeof value === 'string' && (!stripHookCredential || !isHookCredentialEnvKey(key))) {
+        env[key] = value;
+      }
+    }
+    return env;
+  }
+
+  // On Windows, collapse case-variant Path/PATH keys cleanly so downstream
+  // child spawns never emit duplicate case-colliding entries in CreateProcess.
+  const pathKeys: string[] = [];
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (typeof value !== 'string') continue;
+    if (stripHookCredential && isHookCredentialEnvKey(key)) continue;
+    if (key.toUpperCase() === 'PATH') {
+      pathKeys.push(key);
+      continue;
+    }
+    env[key] = value;
+  }
+  if (pathKeys.length === 1) {
+    const k = pathKeys[0]!;
+    env[k] = sourceEnv[k]!;
+  } else if (pathKeys.length > 1) {
+    const canonical = pathKeys.includes('PATH') ? 'PATH' : pathKeys[0]!;
+    const mergedParts: string[] = [];
+    const seen = new Set<string>();
+    for (const k of pathKeys) {
+      for (const part of (sourceEnv[k] ?? '').split(';')) {
+        const trimmed = part.trim();
+        if (!trimmed) continue;
+        const norm = trimmed.replace(/[\\/]+$/, '').toLowerCase();
+        if (seen.has(norm)) continue;
+        seen.add(norm);
+        mergedParts.push(trimmed);
+      }
+    }
+    env[canonical] = mergedParts.join(';');
+  }
+  return env;
+}
+
+function mergeEnvLayersInternal(
+  platform: NodeJS.Platform,
+  stripAmbientHook: boolean,
+  sourceEnv: NodeJS.ProcessEnv | Record<string, string | undefined>,
+  explicitLayers: Array<Record<string, string | undefined> | undefined>,
+): Record<string, string> {
+  const isWindows = platform === 'win32';
+  const env = copyBaseEnv(sourceEnv, stripAmbientHook, isWindows);
+  for (const layer of explicitLayers) {
+    if (!layer) continue;
+    for (const [key, value] of Object.entries(layer)) {
+      if (typeof value !== 'string') continue;
+      if (stripAmbientHook && isHookCredentialEnvKey(key)) {
+        const trimmed = value.trim();
+        if (trimmed) env[HOOK_SESSION_CREDENTIAL_ENV] = trimmed;
+        else delete env[HOOK_SESSION_CREDENTIAL_ENV];
+        continue;
+      }
+      if (isWindows && key.toUpperCase() === 'PATH') {
+        for (const existingKey of Object.keys(env)) {
+          if (existingKey.toUpperCase() === 'PATH' && existingKey !== key) {
+            delete env[existingKey];
+          }
+        }
+      }
+      env[key] = value;
+    }
+  }
+  return env;
+}
+
 /**
  * Copy ambient environment entries while excluding `HOOK_SESSION_CREDENTIAL_ENV`
  * (case-insensitively, matching Windows environment semantics) so shared
@@ -32,13 +112,34 @@ function isHookCredentialEnvKey(key: string): boolean {
 export function envWithoutAmbientHookCredential(
   sourceEnv: NodeJS.ProcessEnv | Record<string, string | undefined> = process.env,
 ): Record<string, string> {
-  const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(sourceEnv)) {
-    if (typeof value === 'string' && !isHookCredentialEnvKey(key)) {
-      env[key] = value;
-    }
-  }
-  return env;
+  return copyBaseEnv(sourceEnv, true, process.platform === 'win32');
+}
+
+/**
+ * Merge environment layers on top of a base environment, folding Windows `Path`/`PATH`
+ * keys case-insensitively (`platform === 'win32'`) while keeping POSIX `PATH` case-sensitive.
+ */
+export function mergeProcessEnvForPlatform(
+  platform: NodeJS.Platform,
+  sourceEnv: NodeJS.ProcessEnv | Record<string, string | undefined>,
+  ...explicitLayers: Array<Record<string, string | undefined> | undefined>
+): Record<string, string> {
+  return mergeEnvLayersInternal(platform, false, sourceEnv, explicitLayers);
+}
+
+export function mergeProcessEnv(
+  sourceEnv: NodeJS.ProcessEnv | Record<string, string | undefined>,
+  ...explicitLayers: Array<Record<string, string | undefined> | undefined>
+): Record<string, string> {
+  return mergeEnvLayersInternal(process.platform, false, sourceEnv, explicitLayers);
+}
+
+export function mergeEnvWithoutAmbientHookCredentialForPlatform(
+  platform: NodeJS.Platform,
+  sourceEnv: NodeJS.ProcessEnv | Record<string, string | undefined>,
+  ...explicitLayers: Array<Record<string, string | undefined> | undefined>
+): Record<string, string> {
+  return mergeEnvLayersInternal(platform, true, sourceEnv, explicitLayers);
 }
 
 /**
@@ -50,19 +151,5 @@ export function mergeEnvWithoutAmbientHookCredential(
   sourceEnv: NodeJS.ProcessEnv | Record<string, string | undefined>,
   ...explicitLayers: Array<Record<string, string | undefined> | undefined>
 ): Record<string, string> {
-  const env = envWithoutAmbientHookCredential(sourceEnv);
-  for (const layer of explicitLayers) {
-    if (!layer) continue;
-    for (const [key, value] of Object.entries(layer)) {
-      if (typeof value !== 'string') continue;
-      if (isHookCredentialEnvKey(key)) {
-        const trimmed = value.trim();
-        if (trimmed) env[HOOK_SESSION_CREDENTIAL_ENV] = trimmed;
-        else delete env[HOOK_SESSION_CREDENTIAL_ENV];
-        continue;
-      }
-      env[key] = value;
-    }
-  }
-  return env;
+  return mergeEnvLayersInternal(process.platform, true, sourceEnv, explicitLayers);
 }

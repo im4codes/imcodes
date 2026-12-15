@@ -1,3 +1,4 @@
+import { mergeProcessEnv } from '../../../shared/hook-session-credential.js';
 import {
   PROVIDER_ERROR_CODES,
   type ProviderConfig,
@@ -155,7 +156,7 @@ export class DoubaoCliProvider extends KimiSdkProvider {
     const env = config.env && typeof config.env === 'object'
       ? { ...(config.env as Record<string, string>) }
       : {};
-    const mergedEnv = { ...process.env, ...env };
+    const mergedEnv = mergeProcessEnv(process.env, env);
     await super.connect({
       ...config,
       binaryPath: resolveDoubaoCliBinaryPath(config, { env: mergedEnv }),
@@ -168,7 +169,7 @@ export class DoubaoCliProvider extends KimiSdkProvider {
 
   protected override resolveBinaryPath(config: ProviderConfig | null): string {
     const env = config?.env && typeof config.env === 'object'
-      ? { ...process.env, ...(config.env as Record<string, string>) }
+      ? mergeProcessEnv(process.env, config.env as Record<string, string>)
       : process.env;
     return resolveDoubaoCliBinaryPath(config, { env });
   }
