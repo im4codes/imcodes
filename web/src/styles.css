@@ -15750,16 +15750,20 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   flex-shrink: 0;
 }
 .qp-skill-market-body {
-  display: flex;
-  flex-direction: column;
+  display: block;
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  overscroll-behavior-y: contain;
   padding: 8px 10px 10px;
 }
 .qp-skill-featured-list {
   display: flex;
   flex-direction: column;
+  flex: 0 0 auto;
   gap: 6px;
 }
 .qp-skill-featured-heading {
@@ -15939,6 +15943,7 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex: 0 0 auto;
   gap: 8px;
   padding: 4px 6px;
   border-radius: 6px;
@@ -15953,6 +15958,8 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   font-size: 11.5px;
   font-weight: 600;
   color: #f1f5f9;
+  line-height: 1.35;
+  padding-block: 1px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -15982,19 +15989,26 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   cursor: default;
 }
 .qp-skill-items {
-  display: flex;
-  flex-direction: column;
+  display: block;
   flex: 1 1 auto;
-  gap: 10px;
   min-height: 0;
   padding: 8px 10px 10px;
   overflow: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  overscroll-behavior-y: contain;
 }
 .qp-skill-group {
   display: flex;
   flex-direction: column;
+  flex: 0 0 auto;
   gap: 6px;
   min-width: 0;
+}
+.qp-skill-group + .qp-skill-group,
+.qp-skill-items > .qp-skill-market-jump-footer {
+  margin-top: 9px;
 }
 .qp-skill-group-header {
   display: flex;
@@ -16122,6 +16136,7 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   font-family: inherit;
   font-size: 12px;
   font-weight: 500;
+  line-height: 1.3;
   cursor: pointer;
   transition: color 0.12s, background 0.12s;
 }
@@ -16132,6 +16147,8 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .qp-skill-title {
   flex: 1 1 auto;
   min-width: 0;
+  line-height: 1.35;
+  padding-block: 1px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -16188,149 +16205,47 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 }
 @media (max-width: 640px) {
   .qp-skill-items {
-    padding: 6px 8px 8px;
-    gap: 8px;
+    padding: 6px 8px 10px;
   }
-  .qp-skill-subtabs {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 10px 0;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.09);
-  background: rgba(12, 15, 20, 0.45);
-  flex-shrink: 0;
-}
-.qp-skill-subtab {
-  position: relative;
-  padding: 6px 10px 7px;
-  border: none;
-  border-bottom: 2px solid transparent;
-  background: transparent;
-  color: #94a3b8;
-  font-family: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-}
-.qp-skill-subtab:hover {
-  color: #e2e8f0;
-}
-.qp-skill-subtab.active {
-  color: #7dd3fc;
-  font-weight: 600;
-  border-bottom-color: #38bdf8;
-}
-.qp-skill-subtabs .qp-skill-refresh-btn {
-  margin-left: auto;
-  margin-bottom: 5px;
-}
-.qp-skill-empty-state {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
-}
-.qp-skill-market-jump-footer {
-  display: flex;
-  justify-content: center;
-  padding-top: 4px;
-}
-.qp-skill-goto-marketplace-btn {
-  padding: 5px 10px;
-  border-radius: 7px;
-  border: 1px solid rgba(56, 189, 248, 0.38);
-  background: rgba(56, 189, 248, 0.12);
-  color: #7dd3fc;
-  font-family: inherit;
-  font-size: 11.5px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background 0.12s, border-color 0.12s;
-}
-.qp-skill-goto-marketplace-btn:hover {
-  background: rgba(56, 189, 248, 0.2);
-  border-color: rgba(56, 189, 248, 0.56);
-}
-.qp-skill-marketplace {
-  display: flex;
-  flex-direction: column;
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow: hidden;
-}
-.qp-skill-market-banner {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  padding: 6px 10px 0;
-  flex-shrink: 0;
-}
-.qp-skill-market-body {
-  display: flex;
-  flex-direction: column;
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 8px 10px 10px;
-}
-.qp-skill-featured-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.qp-skill-featured-heading {
-  font-size: 11px;
-  font-weight: 600;
-  color: #94a3b8;
-  padding: 0 2px 2px;
-}
-.qp-skill-featured-title-line {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-.qp-skill-market-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  flex-shrink: 0;
-}
-.qp-skill-market-attach-btn {
-  padding: 3px 8px;
-  border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  background: rgba(255, 255, 255, 0.08);
-  color: #e2e8f0;
-  font-family: inherit;
-  font-size: 11px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-}
-.qp-skill-market-attach-btn:hover {
-  border-color: rgba(56, 189, 248, 0.45);
-  color: #7dd3fc;
-}
-.qp-skill-toolbar {
-    padding: 5px 8px;
-    gap: 6px;
+  .qp-skill-group + .qp-skill-group,
+  .qp-skill-items > .qp-skill-market-jump-footer {
+    margin-top: 7px;
   }
-  .qp-skill-hint {
+  .qp-skill-group {
+    gap: 5px;
+  }
+  .qp-skill-group-header {
+    padding: 4px 7px;
+    font-size: 11px;
+  }
+  .qp-skill-toolbar {
+    padding: 4px 8px;
+    gap: 4px;
+  }
+  .qp-skill-hint,
+  .qp-skill-scope-badge,
+  .qp-skill-group-dir,
+  .qp-skill-disambig,
+  .qp-skill-featured-heading,
+  .qp-skill-npx-source {
     display: none;
   }
   .qp-skill-filter-bar {
-    padding: 5px 8px 4px;
+    padding: 4px 8px 3px;
   }
   .qp-skill-group-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 6px;
+    gap: 5px;
+  }
+  .qp-skill-item,
+  .qp-pill.qp-alias-item.qp-skill-item {
+    min-height: 28px;
+    border-radius: 7px;
   }
   .qp-skill-item-btn {
-    padding: 5px 5px 5px 7px;
-    font-size: 11.5px;
+    padding: 3px 4px 3px 6px;
+    font-size: 11px;
+    line-height: 1.3;
   }
   .qp-skill-mounted-badge {
     width: 7px;
@@ -16343,7 +16258,25 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
     border-color: #7dd3fc;
   }
   .qp-skill-copy-btn {
-    width: 22px;
+    width: 20px;
+    font-size: 10px;
+  }
+  .qp-skill-market-body {
+    padding: 6px 8px 10px;
+  }
+  .qp-skill-npx-row {
+    padding: 4px 6px;
+    gap: 6px;
+  }
+  .qp-skill-npx-name {
+    font-size: 11.5px;
+    line-height: 1.35;
+    padding-block: 1px;
+  }
+  .qp-skill-market-attach-btn,
+  .qp-skill-npx-install-btn {
+    padding: 2px 7px;
+    font-size: 10.5px;
   }
 }
 .qp-verification-authorize {

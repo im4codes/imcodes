@@ -3415,10 +3415,24 @@ describe('styles.css regression contracts', () => {
     const tabsRule = cssWithoutComments.match(/\.qp-tabs\s*\{([^}]*)\}/)?.[1] ?? '';
     expect(tabsRule).toContain('overflow-x: auto');
     expect(cssWithoutComments).toMatch(/\.qp-skill-panel\s*\{[^}]*display:\s*flex/);
-    expect(cssWithoutComments).toMatch(/\.qp-skill-items\s*\{[^}]*overflow:\s*auto/);
+    const skillItemsRule = cssWithoutComments.match(/\.qp-skill-items\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(skillItemsRule).toContain('overflow: auto');
+    expect(skillItemsRule).toContain('display: block');
+    expect(skillItemsRule).toContain('min-height: 0');
+    expect(skillItemsRule).toContain('-webkit-overflow-scrolling: touch');
+    expect(skillItemsRule).toContain('touch-action: pan-y');
+    const marketBodyRule = cssWithoutComments.match(/\.qp-skill-market-body\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(marketBodyRule).toContain('display: block');
+    expect(marketBodyRule).toContain('min-height: 0');
+    expect(marketBodyRule).toContain('overflow-y: auto');
+    expect(marketBodyRule).toContain('-webkit-overflow-scrolling: touch');
+    expect(marketBodyRule).toContain('touch-action: pan-y');
     expect(cssWithoutComments).toMatch(/\.qp-skill-group-grid\s*\{[^}]*repeat\(\s*5/);
     expect(cssWithoutComments).toMatch(/\.qp-skill-item\s*\{[^}]*display:\s*flex/);
-    expect(cssWithoutComments).toMatch(/\.qp-skill-title\s*\{[^}]*text-overflow:\s*ellipsis/);
+    const skillTitleRule = cssWithoutComments.match(/\.qp-skill-title\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(skillTitleRule).toContain('text-overflow: ellipsis');
+    expect(skillTitleRule).toMatch(/line-height:\s*1\.35/);
+    expect(skillTitleRule).toMatch(/padding-block:\s*1px/);
 
     const tabletBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(\s*max-width:\s*960px\s*\)/);
     const skillTabletBlock = tabletBlocks.find((b) => b.includes('.qp-skill-group-grid'));
@@ -3431,6 +3445,11 @@ describe('styles.css regression contracts', () => {
     expect(extractDirectStyleRule(qpMobileBlock!, /\.qp-tabs/)).toContain('overflow-x: auto');
     const skillMobileBlock = mobileBlocks.find((b) => b.includes('.qp-skill-group-grid'));
     expect(skillMobileBlock).toBeDefined();
+    expect(skillMobileBlock).not.toContain('.qp-skill-subtabs');
     expect(extractDirectStyleRule(skillMobileBlock!, /\.qp-skill-group-grid/)).toContain('repeat(3');
+    expect(skillMobileBlock).toMatch(/\.qp-pill\.qp-alias-item\.qp-skill-item[\s\S]*min-height:\s*28px/);
+    expect(skillMobileBlock).toMatch(/\.qp-skill-npx-source[\s\S]*display:\s*none/);
+    expect(skillMobileBlock).toMatch(/\.qp-skill-group-dir[\s\S]*display:\s*none/);
+    expect(skillMobileBlock).toMatch(/\.qp-skill-scope-badge[\s\S]*display:\s*none/);
   });
 });
