@@ -622,4 +622,22 @@ describe('ServerSetupPage locale-default servers', () => {
       await waitFor(() => expect(onConnect).toHaveBeenCalledWith(expected));
     }
   });
+
+  it('renders LanguageSwitcher in the setup card toolbar and switches between follow-system and explicit locales', async () => {
+    const { container } = render(<ServerSetupPage onConnect={vi.fn()} />);
+    const select = container.querySelector('.login-card.server-setup-card .login-card-toolbar select.lang-switcher') as HTMLSelectElement | null;
+    expect(select).not.toBeNull();
+    expect(select!.value).toBe('system');
+    expect(Array.from(select!.options).map((o) => o.value)).toEqual([
+      'system', 'en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko',
+    ]);
+
+    fireEvent.change(select!, { target: { value: 'ja' } });
+    expect(select!.value).toBe('ja');
+    expect(localStorage.getItem('imcodes_lang')).toBe('ja');
+
+    fireEvent.change(select!, { target: { value: 'system' } });
+    expect(select!.value).toBe('system');
+    expect(localStorage.getItem('imcodes_lang')).toBeNull();
+  });
 });

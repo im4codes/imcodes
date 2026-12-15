@@ -19,6 +19,7 @@ import {
   isDefaultServerUrl,
   isBuiltInDefaultServerUrl,
 } from '../native.js';
+import { LanguageSwitcher } from '../components/LanguageSwitcher.js';
 import { readFromClipboard } from '../util/clipboard.js';
 import {
   hasNativeProPlugin,
@@ -254,6 +255,9 @@ export function ServerSetupPage({ onConnect }: Props) {
   return (
     <div class="login-page">
       <div class="login-card server-setup-card">
+        <div class="login-card-toolbar">
+          <LanguageSwitcher />
+        </div>
         <div class="server-setup-header">
           <h1>IM.codes</h1>
           <p class="server-setup-subtitle">

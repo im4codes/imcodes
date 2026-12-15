@@ -1,4 +1,5 @@
 import type { Database } from './db/client.js';
+import type { OAuthGithubPlacement, OAuthProvidersConfig } from '../../shared/oauth-config.js';
 import { getEmailConfigStatus } from './services/email.js';
 
 /** Environment config loaded from process.env (no DB, that's injected at runtime). */
@@ -36,10 +37,13 @@ export interface EnvConfig {
   BOT_ENCRYPTION_KEY: string;
 
   // GitHub OAuth (optional — disables GitHub login if absent)
+  AUTH_GITHUB_ENABLED?: string;
+  AUTH_GITHUB_PLACEMENT?: string;
   GITHUB_CLIENT_ID?: string;
   GITHUB_CLIENT_SECRET?: string;
 
   // Google OAuth (optional — falls back to AUTH_RELAY_URL if absent)
+  AUTH_GOOGLE_ENABLED?: string;
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
 
@@ -335,8 +339,11 @@ export function loadEnv(): EnvConfig {
     DATABASE_URL: process.env.DATABASE_URL!,
     JWT_SIGNING_KEY: process.env.JWT_SIGNING_KEY!,
     BOT_ENCRYPTION_KEY: process.env.BOT_ENCRYPTION_KEY ?? '',
+    AUTH_GITHUB_ENABLED: process.env.AUTH_GITHUB_ENABLED,
+    AUTH_GITHUB_PLACEMENT: process.env.AUTH_GITHUB_PLACEMENT,
     GITHUB_CLIENT_ID: process.env.GITHUB_CLIENT_ID,
     GITHUB_CLIENT_SECRET: process.env.GITHUB_CLIENT_SECRET,
+    AUTH_GOOGLE_ENABLED: process.env.AUTH_GOOGLE_ENABLED,
     GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID,
     GOOGLE_CLIENT_SECRET: process.env.GOOGLE_CLIENT_SECRET,
     AUTH_RELAY_URL: process.env.AUTH_RELAY_URL ?? 'https://app.im.codes',
@@ -452,4 +459,28 @@ export function isCloudDocAiWritesEnabled(env: Pick<EnvConfig, 'CLOUD_DOC_AI_WRI
  */
 export function isEmailAuthEnabled(env: Partial<EnvConfig>): boolean {
   return env.EMAIL_AUTH_ENABLED?.trim().toLowerCase() === 'true' && getEmailConfigStatus(env).configured;
+}
+
+function isOAuthProviderEnabled(flagRaw: string | undefined, clientIdRaw: string | undefined): boolean {
+  const flag = flagRaw?.trim().toLowerCase();
+  if (flag === 'false' || flag === '0') return false;
+  if (flag === 'true' || flag === '1') return true;
+  return Boolean(clientIdRaw?.trim());
+}
+
+function normalizeGithubPlacement(raw: string | undefined): OAuthGithubPlacement {
+  return raw?.trim().toLowerCase() === 'bottom' ? 'bottom' : 'default';
+}
+
+/**
+ * Determine which primary OAuth providers are available on this deployment.
+ * Explicit `AUTH_*_ENABLED=false|0` always disables; `true|1` enables (for relay-backed
+ * deployments without local client IDs); otherwise enabled when the client ID is configured.
+ */
+export function getOAuthProvidersStatus(env: Partial<EnvConfig>): OAuthProvidersConfig & { githubPlacement: OAuthGithubPlacement } {
+  return {
+    github: isOAuthProviderEnabled(env.AUTH_GITHUB_ENABLED, env.GITHUB_CLIENT_ID),
+    google: isOAuthProviderEnabled(env.AUTH_GOOGLE_ENABLED, env.GOOGLE_CLIENT_ID),
+    githubPlacement: normalizeGithubPlacement(env.AUTH_GITHUB_PLACEMENT),
+  };
 }

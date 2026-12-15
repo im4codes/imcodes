@@ -31,6 +31,7 @@ import {
   type NativeSpeechRecognition,
   type VoiceRecognitionEngine,
 } from '../voice-recognition-backend.js';
+import { UI_LOCALE_FOLLOW_SYSTEM } from '@shared/ui-locale.js';
 import {
   REMOTE_VOICE_ERROR_CODES,
   type RemoteVoiceProviderInfo,
@@ -145,8 +146,11 @@ function resolvePreferredLanguageTag(preferredLang?: string): string {
   }
   try {
     const saved = globalThis.localStorage?.getItem('imcodes_lang');
-    if (typeof saved === 'string' && saved.trim()) {
-      return saved.trim();
+    if (typeof saved === 'string') {
+      const trimmed = saved.trim();
+      if (trimmed && trimmed !== UI_LOCALE_FOLLOW_SYSTEM) {
+        return trimmed;
+      }
     }
   } catch { /* localStorage may be unavailable in restricted contexts */ }
   // Prefer system/browser language before static <html lang="en"> from index.html when imcodes_lang is unset,

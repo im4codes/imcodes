@@ -1,5 +1,6 @@
-import { useState, useEffect, useRef } from 'preact/hooks';
+import { useCallback, useState, useEffect, useRef } from 'preact/hooks';
 import { DESKTOP_SETUP_CALLBACK_QUERY_PARAM, parseDesktopSetupCallbackUrl } from '@shared/desktop-setup-auth.js';
+import type { OAuthGithubPlacement, OAuthProvidersConfig } from '@shared/oauth-config.js';
 import { useTranslation } from 'react-i18next';
 import type { SavedAccountInfo } from '@shared/multi-account.js';
 import { startRegistration, startAuthentication } from '@simplewebauthn/browser';
@@ -39,6 +40,8 @@ import {
   isValidEmail,
   isValidEmailOtp,
 } from '@shared/email-auth.js';
+import { fetchOAuthConfig } from '../api/oauth-config.js';
+import { LanguageSwitcher } from '../components/LanguageSwitcher.js';
 import { enterprisePlugin } from '@enterprise';
 import type { LoginAuthMode, LoginAuthSurface, LoginNativeSubmission } from '../enterprise/contract.js';
 import { LOGIN_SESSION_NOT_STUCK_KEY } from '../login-session-not-stuck.js';
@@ -56,6 +59,18 @@ export interface LoginAuthAttempt {
   finish: () => void;
 }
 
+function normalizeGithubPlacement(value: unknown): OAuthGithubPlacement {
+  return value === 'bottom' ? 'bottom' : 'default';
+}
+
+function renderGithubIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0 0 24 12c0-6.63-5.37-12-12-12z"/>
+    </svg>
+  );
+}
+
 export type NativeLoginSubmission = LoginNativeSubmission;
 
 interface Props {
@@ -71,6 +86,8 @@ interface Props {
   initialMode?: LoginMode;
   /** Disable external OAuth when a caller must resume exact in-tab state. */
   showGithub?: boolean;
+  /** Deployment OAuth provider availability override (when omitted, queried from /api/auth/oauth/config). */
+  oauthProviders?: Partial<OAuthProvidersConfig>;
   /** Deployment email-auth availability override (when omitted, queried from /api/auth/email/config). */
   emailAuthEnabled?: boolean;
   /**
@@ -156,6 +173,7 @@ export function LoginPage({
   completionMode = 'reload',
   initialMode = 'buttons',
   showGithub = true,
+  oauthProviders: oauthProvidersProp,
   emailAuthEnabled: emailAuthEnabledProp,
   sessionNotStuck = false,
   addAccountMode = false,
@@ -165,17 +183,35 @@ export function LoginPage({
   quickSwitchError = null,
   onBeforeWebComplete,
 }: Props) {
-  const completeWebLogin = (options?: { markSessionNotStuck?: boolean }) => {
-    onLogin?.();
-    if (completionMode === 'callback') return;
-    onBeforeWebComplete?.();
+  const { t, i18n } = useTranslation();
+  const tRef = useRef(t);
+  tRef.current = t;
+  const onLoginRef = useRef(onLogin);
+  onLoginRef.current = onLogin;
+  const completionModeRef = useRef(completionMode);
+  completionModeRef.current = completionMode;
+  const onBeforeWebCompleteRef = useRef(onBeforeWebComplete);
+  onBeforeWebCompleteRef.current = onBeforeWebComplete;
+  const onCommitNativeLoginRef = useRef(onCommitNativeLogin);
+  onCommitNativeLoginRef.current = onCommitNativeLogin;
+  const onLoginSuccessRef = useRef(onLoginSuccess);
+  onLoginSuccessRef.current = onLoginSuccess;
+
+  const completeWebLogin = useCallback((options?: { markSessionNotStuck?: boolean }) => {
+    onLoginRef.current?.();
+    if (completionModeRef.current === 'callback') return;
+    onBeforeWebCompleteRef.current?.();
     if (options?.markSessionNotStuck) {
       try { sessionStorage.setItem(LOGIN_SESSION_NOT_STUCK_KEY, '1'); } catch { /* ignore */ }
     }
     window.location.reload();
-  };
-  const { t, i18n } = useTranslation();
+  }, []);
   const [mode, setMode] = useState<LoginMode>(initialMode);
+  const [oauthProviders, setOauthProviders] = useState<OAuthProvidersConfig & { githubPlacement: OAuthGithubPlacement }>(() => ({
+    github: oauthProvidersProp?.github ?? true,
+    google: oauthProvidersProp?.google ?? true,
+    githubPlacement: normalizeGithubPlacement(oauthProvidersProp?.githubPlacement),
+  }));
   const [emailAuthEnabled, setEmailAuthEnabled] = useState(emailAuthEnabledProp === true);
   const [email, setEmail] = useState('');
   const [emailCode, setEmailCode] = useState('');
@@ -185,6 +221,8 @@ export function LoginPage({
   const [displayName, setDisplayName] = useState('');
   const [deviceName, setDeviceName] = useState('');
   const multiAccountIsolationActive = addAccountMode || savedAccounts.length > 0;
+  const multiAccountIsolationRef = useRef(multiAccountIsolationActive);
+  multiAccountIsolationRef.current = multiAccountIsolationActive;
   // Hydrate username + password only for single-account cold login. In addAccountMode
   // or when multi-account switcher entries exist, never pre-fill another account's
   // remembered credentials.
@@ -224,9 +262,9 @@ export function LoginPage({
 
   const activeLoginAttemptRef = useRef<LoginAuthAttempt | null>(null);
 
-  const submitNativeCredentials = async (submission: NativeLoginSubmission) => {
-    if (onCommitNativeLogin) {
-      await onCommitNativeLogin(submission, activeLoginAttemptRef.current ?? undefined);
+  const submitNativeCredentials = useCallback(async (submission: NativeLoginSubmission) => {
+    if (onCommitNativeLoginRef.current) {
+      await onCommitNativeLoginRef.current(submission, activeLoginAttemptRef.current ?? undefined);
       return;
     }
     const { configureApiKey } = await import('../api.js');
@@ -244,11 +282,11 @@ export function LoginPage({
       displayName: submission.displayName ?? null,
     });
     if (submission.r2RelayEnabled !== undefined) {
-      onLoginSuccess?.(submission.userId, submission.serverUrl, submission.r2RelayEnabled);
+      onLoginSuccessRef.current?.(submission.userId, submission.serverUrl, submission.r2RelayEnabled);
     } else {
-      onLoginSuccess?.(submission.userId, submission.serverUrl);
+      onLoginSuccessRef.current?.(submission.userId, submission.serverUrl);
     }
-  };
+  }, []);
   // Only show this once the app confirms mount verification actually failed
   // for a login that had just completed (see the `sessionNotStuck` prop doc);
   // never derived eagerly at mount, or a session that DID stick would flash
@@ -451,22 +489,23 @@ export function LoginPage({
     };
   }, [mode, qrRefreshSeq]);
   const [rememberPassword, setRememberPassword] = useState(readRememberPreference);
-  const authErrorMessage = (err: unknown, options?: { mapOldPasswordError?: boolean }): string => {
+  const authErrorMessage = useCallback((err: unknown, options?: { mapOldPasswordError?: boolean }): string => {
+    const translate = tRef.current;
     const { code, retryAfterMs, apiError } = extractAuthErrorDetails(err);
-    const emailMsg = mapEmailAuthErrorCode(t, 'login', code, retryAfterMs);
+    const emailMsg = mapEmailAuthErrorCode(translate, 'login', code, retryAfterMs);
     if (emailMsg) return emailMsg;
     if (code === AUTH_ERROR_CODES.TOO_MANY_ATTEMPTS) {
       const minutes = Math.max(1, Math.ceil((retryAfterMs ?? 60_000) / 60_000));
-      return t('login.too_many_attempts', { minutes });
+      return translate('login.too_many_attempts', { minutes });
     }
     if (
       code === AUTH_ERROR_CODES.INVALID_CREDENTIALS
       || (options?.mapOldPasswordError && code === AUTH_ERROR_CODES.INVALID_OLD_PASSWORD)
     ) {
-      return t('login.invalid_credentials');
+      return translate('login.invalid_credentials');
     }
-    if (code === AUTH_ERROR_CODES.ACCOUNT_PENDING) return t('login.account_pending');
-    if (code === AUTH_ERROR_CODES.ACCOUNT_DISABLED) return t('login.account_disabled');
+    if (code === AUTH_ERROR_CODES.ACCOUNT_PENDING) return translate('login.account_pending');
+    if (code === AUTH_ERROR_CODES.ACCOUNT_DISABLED) return translate('login.account_disabled');
     // A real ApiError with no ok status (5xx, or 0 for a fetch()-level
     // failure) is network/server-shaped by construction. A non-ApiError throw
     // (a JS error unrelated to the request) only counts as network/server-shaped
@@ -476,16 +515,16 @@ export function LoginPage({
     const isNetworkLike = apiError
       ? (apiError.status >= 500 || apiError.status === 0)
       : /network|fetch/i.test(String(err));
-    if (isNetworkLike) return t('login.network_error');
-    if (code) return t('login.login_failed_code', { code });
-    return t('login.login_failed');
-  };
+    if (isNetworkLike) return translate('login.network_error');
+    if (code) return translate('login.login_failed_code', { code });
+    return translate('login.login_failed');
+  }, []);
   const LoginAuthExtension = enterprisePlugin.enabled ? enterprisePlugin.LoginAuthExtension : undefined;
-  const handlePersistRememberedCredentials = (remember: boolean, nextUsername: string, nextPassword: string) => {
-    if (!multiAccountIsolationActive) {
+  const handlePersistRememberedCredentials = useCallback((remember: boolean, nextUsername: string, nextPassword: string) => {
+    if (!multiAccountIsolationRef.current) {
       persistRememberedCredentials(remember, nextUsername, nextPassword);
     }
-  };
+  }, []);
   const renderLoginAuthExtension = (surface: LoginAuthSurface) =>
     LoginAuthExtension ? (
       <LoginAuthExtension
@@ -550,6 +589,43 @@ export function LoginPage({
     activeLoginAttemptRef.current = wrapped;
     return wrapped;
   };
+
+  useEffect(() => {
+    if (
+      oauthProvidersProp?.github !== undefined
+      || oauthProvidersProp?.google !== undefined
+      || oauthProvidersProp?.githubPlacement !== undefined
+    ) {
+      setOauthProviders({
+        github: oauthProvidersProp?.github ?? true,
+        google: oauthProvidersProp?.google ?? true,
+        githubPlacement: normalizeGithubPlacement(oauthProvidersProp?.githubPlacement),
+      });
+    }
+    if (oauthProvidersProp?.github !== undefined && oauthProvidersProp?.google !== undefined) {
+      return;
+    }
+    let cancelled = false;
+    void fetchOAuthConfig()
+      .then((res) => {
+        if (cancelled || !res || typeof res !== 'object') return;
+        const hasGithub = typeof res.github === 'boolean';
+        const hasGoogle = typeof res.google === 'boolean';
+        const hasPlacement = res.githubPlacement === 'default' || res.githubPlacement === 'bottom';
+        if (!hasGithub && !hasGoogle && !hasPlacement) return;
+        setOauthProviders({
+          github: oauthProvidersProp?.github ?? (hasGithub ? res.github : true),
+          google: oauthProvidersProp?.google ?? (hasGoogle ? res.google : true),
+          githubPlacement: oauthProvidersProp?.githubPlacement !== undefined
+            ? normalizeGithubPlacement(oauthProvidersProp.githubPlacement)
+            : (hasPlacement ? res.githubPlacement! : 'default'),
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [oauthProvidersProp?.github, oauthProvidersProp?.google, oauthProvidersProp?.githubPlacement]);
 
   useEffect(() => {
     if (emailAuthEnabledProp !== undefined) {
@@ -1189,6 +1265,9 @@ export function LoginPage({
   return (
     <div class="login-page">
       <div class="login-card">
+        <div class="login-card-toolbar">
+          <LanguageSwitcher />
+        </div>
         <div class="login-brand">
           <div class="login-brand-logo-wrap">
             <svg
@@ -1352,35 +1431,33 @@ export function LoginPage({
               </>
             )}
 
-            {!isNative() && showGithub && (
-              <>
-                <button
-                  class="btn btn-ghost"
-                  style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, marginBottom: 10 }}
-                  onClick={handleGithub}
-                  disabled={loading && !passkeyPromptPending}
-                >
-                  <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
-                    <path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0 0 24 12c0-6.63-5.37-12-12-12z"/>
-                  </svg>
-                  {t('login.github_signin')}
-                </button>
+            {!isNative() && showGithub && oauthProviders.github && oauthProviders.githubPlacement !== 'bottom' && (
+              <button
+                class="btn btn-ghost"
+                style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, marginBottom: 10 }}
+                onClick={handleGithub}
+                disabled={loading && !passkeyPromptPending}
+              >
+                {renderGithubIcon()}
+                {t('login.github_signin')}
+              </button>
+            )}
 
-                <button
-                  class="btn btn-ghost"
-                  style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, marginBottom: 10 }}
-                  onClick={handleGoogle}
-                  disabled={loading && !passkeyPromptPending}
-                >
-                  <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
-                    <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"/>
-                    <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"/>
-                    <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"/>
-                    <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"/>
-                  </svg>
-                  {t('login.google_signin')}
-                </button>
-              </>
+            {!isNative() && showGithub && oauthProviders.google && (
+              <button
+                class="btn btn-ghost"
+                style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, marginBottom: 10 }}
+                onClick={handleGoogle}
+                disabled={loading && !passkeyPromptPending}
+              >
+                <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+                  <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"/>
+                  <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"/>
+                  <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"/>
+                  <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"/>
+                </svg>
+                {t('login.google_signin')}
+              </button>
             )}
 
             <button
@@ -1422,6 +1499,22 @@ export function LoginPage({
             >
               {t('login.password_signin')}
             </button>
+
+            {!isNative() && showGithub && oauthProviders.github && oauthProviders.githubPlacement === 'bottom' && (
+              <div class="login-github-bottom-row">
+                <button
+                  type="button"
+                  class="btn btn-ghost login-github-bottom-btn"
+                  data-testid="login-github-bottom-btn"
+                  aria-label={t('login.github_signin')}
+                  title={t('login.github_signin')}
+                  onClick={handleGithub}
+                  disabled={loading && !passkeyPromptPending}
+                >
+                  {renderGithubIcon()}
+                </button>
+              </div>
+            )}
           </>
         )}
 
@@ -1728,7 +1821,7 @@ export function LoginPage({
                   value={email}
                   onInput={(e) => setEmail((e.target as HTMLInputElement).value)}
                 />
-                <div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
+                <div class="login-inline-row">
                   <input
                     class="input"
                     style={{ flex: 1, minWidth: 0, boxSizing: 'border-box' }}
@@ -1830,7 +1923,7 @@ export function LoginPage({
               onInput={(e) => setEmail((e.target as HTMLInputElement).value)}
               autoFocus
             />
-            <div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
+            <div class="login-inline-row">
               <input
                 class="input"
                 style={{ flex: 1, minWidth: 0, boxSizing: 'border-box' }}

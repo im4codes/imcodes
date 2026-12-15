@@ -75,7 +75,7 @@ describe('LoginPage Electron PC App passkey bridge flow', () => {
     vi.stubGlobal('fetch', fetchMock);
     const onLogin = vi.fn();
 
-    render(<LoginPage serverUrl="https://app.im.codes" emailAuthEnabled={false} completionMode="callback" onLogin={onLogin} />);
+    render(<LoginPage serverUrl="https://app.im.codes" emailAuthEnabled={false} oauthProviders={{ github: true, google: true }} completionMode="callback" onLogin={onLogin} />);
     fireEvent.click(screen.getByRole('button', { name: 'login.passkey_signin' }));
 
     await waitFor(() => expect(onLogin).toHaveBeenCalledTimes(1));
@@ -96,7 +96,7 @@ describe('LoginPage Electron PC App passkey bridge flow', () => {
     vi.stubGlobal('fetch', fetchMock);
     const onLogin = vi.fn();
 
-    render(<LoginPage serverUrl="https://app.im.codes" emailAuthEnabled={false} completionMode="callback" onLogin={onLogin} />);
+    render(<LoginPage serverUrl="https://app.im.codes" emailAuthEnabled={false} oauthProviders={{ github: true, google: true }} completionMode="callback" onLogin={onLogin} />);
     fireEvent.click(screen.getByRole('button', { name: 'login.passkey_create' }));
     fireEvent.input(screen.getByPlaceholderText('login.display_name_placeholder'), { target: { value: 'Alice' } });
     fireEvent.input(screen.getByPlaceholderText('login.device_name_placeholder'), { target: { value: 'Windows Laptop' } });
@@ -131,7 +131,7 @@ describe('LoginPage Electron PC App passkey bridge flow', () => {
     const fetchMock = vi.fn(async () => jsonResponse({ error: 'invalid_or_expired_nonce' }, 401));
     vi.stubGlobal('fetch', fetchMock);
 
-    const view = render(<LoginPage serverUrl="https://app.im.codes" emailAuthEnabled={false} completionMode="callback" onLogin={vi.fn()} />);
+    const view = render(<LoginPage serverUrl="https://app.im.codes" emailAuthEnabled={false} oauthProviders={{ github: true, google: true }} completionMode="callback" onLogin={vi.fn()} />);
 
     // 1. Cancel shows no error
     fireEvent.click(screen.getByRole('button', { name: 'login.passkey_signin' }));
@@ -171,7 +171,7 @@ describe('LoginPage Electron PC App passkey bridge flow', () => {
       vi.stubGlobal('fetch', fetchMock);
       const onLogin = vi.fn();
 
-      render(<LoginPage serverUrl="https://app.im.codes" emailAuthEnabled={false} completionMode="callback" onLogin={onLogin} />);
+      render(<LoginPage serverUrl="https://app.im.codes" emailAuthEnabled={false} oauthProviders={{ github: true, google: true }} completionMode="callback" onLogin={onLogin} />);
       fireEvent.click(screen.getByRole('button', { name: 'login.passkey_signin' }));
 
       await waitFor(() => expect(onLogin).toHaveBeenCalledTimes(1));

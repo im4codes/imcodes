@@ -74,6 +74,7 @@ import {
 import type { PasswordChangeRequest, PasswordChangeResponse } from '@shared/enterprise-contract.js';
 import { AUTH_IDENTITY_ERRORS } from '@shared/auth-identity.js';
 import { AUTH_ERROR_CODES } from '@shared/auth-error-codes.js';
+import { AUTH_OAUTH_CONFIG_PATH } from '@shared/oauth-config.js';
 import {
   CONTROLLED_NODE_MINT_ERRORS,
   CONTROLLED_NODE_TARGET_GROUP_ROLLOUT_PENDING,
@@ -1482,6 +1483,7 @@ export async function clearSessionIdentityProfile(
 const NON_SESSION_AUTH_PATHS = new Set([
   '/api/auth/refresh',
   '/api/auth/register',
+  AUTH_OAUTH_CONFIG_PATH,
   '/api/auth/email/config',
   '/api/auth/password/login',
   '/api/auth/password/register',

@@ -3507,4 +3507,20 @@ describe('styles.css regression contracts', () => {
     expect(lightCssWithoutComments).toMatch(/html\[data-theme="light"\]\s+\.tab-bar\.is-workspace-aggregate\s+\.tab-server-badge\[data-server-color-slot\]\.is-offline[^{]*\{[^}]*background:\s*rgba\(var\(--agg-server-rgb\)/);
     expect(lightCssWithoutComments).toMatch(/html\[data-theme="light"\]\.pro-unlocked\s+\.layout\.layout-mobile\s+\.tab-bar\.is-workspace-aggregate\s+\.tab\.active\s+\.tab-server-badge\[data-server-color-slot\]\.is-offline[^{]*\{[^}]*background:\s*rgba\(var\(--agg-server-rgb\)/);
   });
+
+  it('keeps login-card unclipped, adds toolbar styling, and prevents .login-card .btn from crushing inline-row inputs', () => {
+    const loginCard = cssWithoutComments.match(/\.login-card\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(loginCard).toContain('overflow: visible');
+    expect(loginCard).toContain('flex-shrink: 0');
+    expect(cssWithoutComments).toMatch(/\.login-card-toolbar\s*\{[^}]*justify-content:\s*flex-end/);
+    expect(cssWithoutComments).toMatch(/\.login-card\s+\.login-inline-row\s*\{[^}]*display:\s*flex/);
+    expect(cssWithoutComments).toMatch(/\.login-card\s+\.login-inline-row\s*>\s*\.input[^{]*\{[^}]*min-width:\s*0/);
+    expect(cssWithoutComments).toMatch(/\.login-card\s+\.login-inline-row\s*>\s*\.btn[\s\S]*width:\s*auto/);
+    expect(cssWithoutComments).toMatch(/\.login-github-bottom-row\s*\{[^}]*justify-content:\s*center/);
+    expect(cssWithoutComments).toMatch(/\.login-card\s+\.btn\.login-github-bottom-btn\s*\{[^}]*width:\s*auto/);
+
+    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8');
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.lang-switcher\s*\{/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.login-card\s+\.btn\.login-github-bottom-btn\s*\{/);
+  });
 });

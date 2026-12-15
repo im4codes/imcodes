@@ -5,6 +5,7 @@
  */
 
 import { isLoopbackServerHostname, resolveLocaleDefaultServers, type LocaleDefaultServerRule } from '@shared/locale-default-servers.js';
+import { isUiLocale } from '@shared/ui-locale.js';
 import { detectUiLanguage } from './i18n/detect-language.js';
 
 export const DEFAULT_SERVER_URL = 'https://app.im.codes';
@@ -21,7 +22,7 @@ function resolveActiveDefaultServerLocale(explicitLocale?: string): string {
   const trimmedExplicit = explicitLocale?.trim();
   if (trimmedExplicit) return trimmedExplicit;
   const savedLang = readLocalStorageValue('imcodes_lang')?.trim();
-  if (savedLang) return savedLang;
+  if (savedLang && isUiLocale(savedLang)) return savedLang;
   try {
     const docLang = typeof document !== 'undefined' ? document.documentElement?.lang?.trim() : '';
     if (docLang) return docLang;

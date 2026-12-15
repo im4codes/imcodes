@@ -433,6 +433,7 @@ describe('Fix 5: JWT_SIGNING_KEY minimum length validation', () => {
 describe('OAuth origin allowlist', () => {
   it('GET /api/auth/github redirects to GitHub with state JWT containing only allowlisted origin', async () => {
     const env = makeEnv({
+      GITHUB_CLIENT_ID: 'gh-test-id',
       SERVER_URL: 'https://app.im.codes',
       ALLOWED_ORIGINS: 'https://im.codes,https://app.im.codes',
       NODE_ENV: 'production',
@@ -510,6 +511,7 @@ describe('OAuth origin allowlist', () => {
 
   it('resolvedHost middleware does not trust x-forwarded-host without trusted proxy', async () => {
     const env = makeEnv({
+      GITHUB_CLIENT_ID: 'gh-test-id',
       SERVER_URL: 'https://app.im.codes',
       ALLOWED_ORIGINS: 'https://im.codes',
       TRUSTED_PROXIES: '', // no trusted proxies

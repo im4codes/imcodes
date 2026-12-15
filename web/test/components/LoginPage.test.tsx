@@ -1123,4 +1123,160 @@ describe('LoginPage completionMode', () => {
       vi.resetModules();
     }
   });
+
+  it('gates GitHub and Google sign-in buttons from /api/auth/oauth/config and renders LanguageSwitcher', async () => {
+    nativeState.value = false;
+    localStorage.clear();
+    const { apiFetch } = await import('../../src/api.js');
+    vi.mocked(apiFetch).mockImplementation(async (path: string) => {
+      if (path === '/api/auth/oauth/config') {
+        return { github: true, google: false };
+      }
+      return { emailAuthEnabled: false };
+    });
+
+    const view = render(<LoginPage serverUrl="https://app.im.codes" onLogin={vi.fn()} />);
+
+    expect(view.container.querySelector('.login-card-toolbar select.lang-switcher')).toBeTruthy();
+    expect(view.getByRole('button', { name: 'login.github_signin' })).toBeTruthy();
+    await waitFor(() => {
+      expect(view.queryByRole('button', { name: 'login.google_signin' })).toBeNull();
+    });
+    expect(view.getByRole('button', { name: 'login.github_signin' })).toBeTruthy();
+
+    // Verify language switcher interactive switching on LoginPage.
+    const langSelect = view.container.querySelector('select.lang-switcher') as HTMLSelectElement;
+    expect(langSelect.value).toBe('system');
+    fireEvent.change(langSelect, { target: { value: 'zh-CN' } });
+    expect(localStorage.getItem('imcodes_lang')).toBe('zh-CN');
+    expect(langSelect.value).toBe('zh-CN');
+    fireEvent.change(langSelect, { target: { value: 'system' } });
+    expect(localStorage.getItem('imcodes_lang')).toBeNull();
+    expect(langSelect.value).toBe('system');
+
+    view.unmount();
+    vi.mocked(apiFetch).mockResolvedValue({ emailAuthEnabled: false });
+  });
+
+  it('hides both OAuth buttons when /api/auth/oauth/config reports false and keeps .login-inline-row on code rows', async () => {
+    nativeState.value = false;
+    const { apiFetch } = await import('../../src/api.js');
+    vi.mocked(apiFetch).mockImplementation(async (path: string) => {
+      if (path === '/api/auth/oauth/config') {
+        return { github: false, google: false };
+      }
+      return { emailAuthEnabled: true };
+    });
+
+    const view = render(<LoginPage serverUrl="https://app.im.codes" onLogin={vi.fn()} initialMode="password_register" />);
+    await waitFor(() => {
+      expect(view.getByPlaceholderText('login.email_code_placeholder')).toBeTruthy();
+    });
+    const codeInput = view.getByPlaceholderText('login.email_code_placeholder');
+    expect(codeInput.parentElement?.classList.contains('login-inline-row')).toBe(true);
+
+    // Switch back to buttons and confirm both OAuth providers stay hidden.
+    fireEvent.click(view.getByRole('button', { name: 'common.cancel' }));
+    fireEvent.click(view.getByRole('button', { name: 'common.cancel' }));
+    await waitFor(() => {
+      expect(view.queryByRole('button', { name: 'login.github_signin' })).toBeNull();
+      expect(view.queryByRole('button', { name: 'login.google_signin' })).toBeNull();
+    });
+
+    view.unmount();
+    vi.mocked(apiFetch).mockResolvedValue({ emailAuthEnabled: false });
+  });
+
+  it('keeps onAuthErrorMessage and other LoginAuthExtension callback identities stable across re-renders without stale translations', async () => {
+    nativeState.value = false;
+    vi.resetModules();
+    let currentLang = 'en';
+    vi.doMock('react-i18next', () => ({
+      useTranslation: () => ({
+        t: (key: string) => `${currentLang}:${key}`,
+      }),
+    }));
+    const captured: Array<Record<string, unknown>> = [];
+    vi.doMock('@enterprise', () => ({
+      enterprisePlugin: {
+        enabled: true,
+        LoginAuthExtension: (props: Record<string, unknown>) => {
+          captured.push(props);
+          return (
+            <button
+              type="button"
+              data-testid="ee-stable-trigger"
+              onClick={() => (props.setMode as (m: string) => void)('custom_mode')}
+            >
+              ext
+            </button>
+          );
+        },
+      },
+    }));
+
+    try {
+      const { LoginPage: StableLoginPage } = await import('../../src/pages/LoginPage.js');
+      const view = render(
+        <StableLoginPage serverUrl="https://app.im.codes" completionMode="callback" onLogin={vi.fn()} />,
+      );
+      expect(captured.length).toBeGreaterThanOrEqual(1);
+      const firstProps = captured[0]!;
+      const firstErrMsgFn = firstProps.onAuthErrorMessage as (err: unknown) => string;
+      expect(firstErrMsgFn(new Error('boom'))).toBe('en:login.login_failed');
+
+      currentLang = 'ja';
+      fireEvent.click(view.getByTestId('ee-stable-trigger'));
+      await waitFor(() => expect(captured.length).toBeGreaterThanOrEqual(2));
+      const latestProps = captured[captured.length - 1]!;
+      expect(latestProps.onAuthErrorMessage).toBe(firstProps.onAuthErrorMessage);
+      expect(latestProps.onCompleteWebLogin).toBe(firstProps.onCompleteWebLogin);
+      expect(latestProps.onSubmitNativeCredentials).toBe(firstProps.onSubmitNativeCredentials);
+      expect(latestProps.onPersistRememberedCredentials).toBe(firstProps.onPersistRememberedCredentials);
+      expect(firstErrMsgFn(new Error('boom'))).toBe('ja:login.login_failed');
+
+      view.unmount();
+    } finally {
+      vi.doUnmock('@enterprise');
+      vi.doMock('react-i18next', () => ({
+        useTranslation: () => ({ t: (key: string) => key }),
+      }));
+      vi.resetModules();
+    }
+  });
+
+  it('moves GitHub sign-in to a compact bottom icon button when /api/auth/oauth/config returns githubPlacement: bottom', async () => {
+    nativeState.value = false;
+    const { apiFetch } = await import('../../src/api.js');
+    vi.mocked(apiFetch).mockImplementation(async (path: string) => {
+      if (path === '/api/auth/oauth/config') {
+        return { github: true, google: false, githubPlacement: 'bottom' };
+      }
+      return { emailAuthEnabled: false };
+    });
+
+    const view = render(<LoginPage serverUrl="https://app.im.codes" onLogin={vi.fn()} />);
+    await waitFor(() => {
+      expect(view.queryByTestId('login-github-bottom-btn')).toBeTruthy();
+    });
+
+    // Upper full-width GitHub button and disabled Google button are both omitted.
+    const bottomBtn = view.getByTestId('login-github-bottom-btn') as HTMLButtonElement;
+    expect(bottomBtn.getAttribute('type')).toBe('button');
+    expect(bottomBtn.getAttribute('aria-label')).toBe('login.github_signin');
+    expect(bottomBtn.getAttribute('title')).toBe('login.github_signin');
+    expect(bottomBtn.classList.contains('login-github-bottom-btn')).toBe(true);
+    expect(bottomBtn.textContent?.trim()).toBe('');
+    expect(view.getAllByRole('button', { name: 'login.github_signin' })).toHaveLength(1);
+    expect(view.queryByRole('button', { name: 'login.google_signin' })).toBeNull();
+
+    // Bottom icon button appears after password sign-in button inside the card.
+    const passwordBtn = view.getByRole('button', { name: 'login.password_signin' });
+    expect(
+      passwordBtn.compareDocumentPosition(bottomBtn) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    view.unmount();
+    vi.mocked(apiFetch).mockResolvedValue({ emailAuthEnabled: false });
+  });
 });

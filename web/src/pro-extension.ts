@@ -1,4 +1,5 @@
 import type { PluginListenerHandle } from '@capacitor/core';
+import { isUiLocale } from '@shared/ui-locale.js';
 import {
   buildLiveActivityActiveItems,
   MAX_LIVE_ACTIVITY_ACTIVE_ITEMS,
@@ -1720,7 +1721,7 @@ export function resolveAppPreferredLiveActivityLocale(options?: {
     const explicitLang = typeof localStorage !== 'undefined'
       ? localStorage.getItem('imcodes_lang')?.trim()
       : undefined;
-    if (explicitLang) return explicitLang;
+    if (explicitLang && isUiLocale(explicitLang)) return explicitLang;
   } catch {
     // Ignore restricted localStorage environments.
   }

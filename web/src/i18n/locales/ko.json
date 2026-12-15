@@ -1820,6 +1820,7 @@
   },
   "language": {
     "label": "언어",
+    "system": "시스템 설정 따르기",
     "en": "English",
     "zh_CN": "中文（简体）",
     "zh_TW": "中文（繁體）",

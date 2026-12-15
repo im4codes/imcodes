@@ -3,7 +3,7 @@ import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { DESKTOP_SETUP_CALLBACK_QUERY_PARAM, parseDesktopSetupCallbackUrl } from '../../../shared/desktop-setup-auth.js';
 import { ACCOUNT_SESSION_JWT_TYPE } from '../../../shared/auth-token-types.js';
 import { AUTH_ERROR_CODES } from '../../../shared/auth-error-codes.js';
-import type { Env } from '../env.js';
+import { getOAuthProvidersStatus, type Env } from '../env.js';
 import { createUser, getSetting, getUserByPlatformId, updateUserStatus, upsertPlatformIdentity, withTransaction } from '../db/queries.js';
 import { randomHex, sha256Hex, signJwt, verifyJwt } from '../security/crypto.js';
 import { allowedServerOrigins as allowedOAuthOrigins } from '../security/server-url.js';
@@ -61,6 +61,9 @@ export function createPrimaryOAuthRoutes(config: PrimaryOAuthConfig) {
   const normalizedServerRedirectUri = (env: Env) => `${env.SERVER_URL.replace(/\/$/, '')}${config.callbackPath}`;
 
   routes.get('/', async (c): Promise<Response> => {
+    if (!getOAuthProvidersStatus(c.env)[config.provider]) {
+      return c.json({ error: AUTH_ERROR_CODES.OAUTH_PROVIDER_DISABLED }, 404);
+    }
     const explicitOrigin = c.req.query('origin');
     const normalizedExplicit = explicitOrigin?.replace(/\/$/, '');
     const currentOrigin = normalizedExplicit && allowedOAuthOrigins(c.env).has(normalizedExplicit)

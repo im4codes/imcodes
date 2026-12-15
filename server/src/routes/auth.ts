@@ -1,7 +1,7 @@
 import { Hono, type Context } from 'hono';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import type { Env } from '../env.js';
-import { isEmailAuthEnabled } from '../env.js';
+import { getOAuthProvidersStatus, isEmailAuthEnabled } from '../env.js';
 import type { Database } from '../db/client.js';
 import {
   createUser,
@@ -113,7 +113,7 @@ authRoutes.use('/*', async (c, next): Promise<Response | void> => {
   const path = c.req.path;
   const method = c.req.method;
   const isDocCollabAllowedAuthPath =
-    (method === 'GET' && path.endsWith('/user/me')) ||
+    (method === 'GET' && (path.endsWith('/user/me') || path.endsWith('/oauth/config') || path.endsWith('/email/config'))) ||
     (method === 'POST' && (path.endsWith('/refresh') || path.endsWith('/logout') || path.endsWith('/relay/verify'))) ||
     path.includes('/github') ||
     path.includes('/google');
@@ -1086,6 +1086,11 @@ authRoutes.delete('/user/me', async (c) => {
 });
 
 // ── Email verification & password auth ────────────────────────────────────
+
+// GET /api/auth/oauth/config — expose non-secret OAuth provider availability toggles
+authRoutes.get('/oauth/config', (c) => {
+  return c.json(getOAuthProvidersStatus(c.env));
+});
 
 // GET /api/auth/email/config — expose only non-secret deployment toggle
 authRoutes.get('/email/config', (c) => {
@@ -2826,6 +2831,9 @@ async function handleCentralDocRelayCallback(
 }
 
 authRoutes.get('/github', async (c, next) => {
+  if (!getOAuthProvidersStatus(c.env).github) {
+    return c.json({ error: AUTH_ERROR_CODES.OAUTH_PROVIDER_DISABLED }, 404);
+  }
   if (c.req.query('callback_path')) {
     if (c.req.query(DESKTOP_SETUP_CALLBACK_QUERY_PARAM)) {
       return c.json({ error: 'invalid_desktop_callback' }, 400);
@@ -2847,6 +2855,9 @@ authRoutes.get('/github/callback', async (c, next) => {
 });
 
 authRoutes.get('/google', async (c, next) => {
+  if (!getOAuthProvidersStatus(c.env).google) {
+    return c.json({ error: AUTH_ERROR_CODES.OAUTH_PROVIDER_DISABLED }, 404);
+  }
   if (c.req.query('callback_path')) {
     if (c.req.query(DESKTOP_SETUP_CALLBACK_QUERY_PARAM)) {
       return c.json({ error: 'invalid_desktop_callback' }, 400);

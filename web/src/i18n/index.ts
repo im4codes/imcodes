@@ -7,13 +7,25 @@ import es from './locales/es.json';
 import ru from './locales/ru.json';
 import ja from './locales/ja.json';
 import ko from './locales/ko.json';
+import { isUiLocale, systemLanguagesOf, uiLocaleFromPreference } from '@shared/ui-locale.js';
 import { installTranslationCache } from './translation-cache.js';
-import { detectUiLanguage } from './detect-language.js';
+import {
+  detectUiLanguage,
+  UI_LANG_PREF_CHANGED_EVENT,
+  UI_LANG_STORAGE_KEY,
+} from './detect-language.js';
 import { enterprisePlugin } from '@enterprise';
 
+export { UI_LANG_PREF_CHANGED_EVENT, UI_LANG_STORAGE_KEY };
+
 const savedLang = (() => {
-  try { return localStorage.getItem('imcodes_lang') ?? undefined; } catch { return undefined; }
+  try { return localStorage.getItem(UI_LANG_STORAGE_KEY) ?? undefined; } catch { return undefined; }
 })();
+
+const initialUiLocale = uiLocaleFromPreference(
+  savedLang,
+  systemLanguagesOf(typeof navigator === 'undefined' ? null : navigator),
+);
 
 i18n
   .use(initReactI18next)
@@ -27,7 +39,7 @@ i18n
       ja: { translation: ja },
       ko: { translation: ko },
     },
-    lng: savedLang ?? detectUiLanguage(),
+    lng: initialUiLocale,
     fallbackLng: 'en',
     interpolation: { escapeValue: false },
   });
@@ -39,17 +51,37 @@ export function syncLanguageCookie(lng: string): void {
   try {
     if (typeof document === 'undefined') return;
     const resolved = (lng || 'en').trim() || 'en';
-    document.cookie = `imcodes_lang=${encodeURIComponent(resolved)}; path=/; max-age=31536000; SameSite=Lax`;
+    document.cookie = `${UI_LANG_STORAGE_KEY}=${encodeURIComponent(resolved)}; path=/; max-age=31536000; SameSite=Lax`;
   } catch {
     // Ignore restricted/SSR document.cookie environments.
   }
 }
 
-const initialResolvedLang = i18n.resolvedLanguage || i18n.language || savedLang || 'en';
+export function syncSystemLanguageOnChange(): void {
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(UI_LANG_STORAGE_KEY) : null;
+    if (isUiLocale(raw)) return;
+    const detected = detectUiLanguage();
+    if (i18n.language !== detected) {
+      void i18n.changeLanguage(detected);
+    }
+  } catch {
+    // Ignore restricted window/storage environments.
+  }
+}
+
+const initialResolvedLang = uiLocaleFromPreference(
+  i18n.resolvedLanguage || i18n.language || savedLang,
+  systemLanguagesOf(typeof navigator === 'undefined' ? null : navigator),
+);
 if (typeof document !== 'undefined' && document.documentElement) {
   document.documentElement.lang = initialResolvedLang;
 }
 syncLanguageCookie(initialResolvedLang);
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('languagechange', syncSystemLanguageOnChange);
+}
 
 i18n.on('languageChanged', (lng) => {
   const next = lng || 'en';

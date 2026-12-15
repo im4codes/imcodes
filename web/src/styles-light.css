@@ -206,6 +206,33 @@ html[data-theme="light"] .login-card h1 {
   color: var(--light-text);
 }
 
+html[data-theme="light"] .lang-switcher {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.16);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .lang-switcher:hover {
+  background: #f1f5f9;
+  border-color: rgba(15, 23, 42, 0.28);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .login-card-toolbar .lang-switcher option {
+  background: #ffffff;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .login-card .btn.login-github-bottom-btn {
+  color: var(--light-text-secondary);
+  border-color: rgba(15, 23, 42, 0.16);
+}
+
+html[data-theme="light"] .login-card .btn.login-github-bottom-btn:hover:not(:disabled) {
+  color: var(--light-text);
+  border-color: rgba(15, 23, 42, 0.28);
+}
+
 html[data-theme="light"] .login-brand-logo {
   background: #f8fafc;
   border-color: rgba(15, 23, 42, 0.14);
