@@ -1994,6 +1994,14 @@ describe('styles.css regression contracts', () => {
     expect(tabbarRules).not.toMatch(/backdrop-filter/);
     expect(toolbarRules).not.toMatch(/backdrop-filter/);
     expect(qualityPopoverRule).not.toMatch(/backdrop-filter/);
+    expect(toolbarRules).toMatch(/flex-wrap:\s*nowrap/);
+
+    const mobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*720px\)/);
+    const mobileRdCss = mobileBlocks.find((b) => b.includes('.remote-desktop-toolbar-primary')) ?? '';
+    expect(mobileRdCss).toBeTruthy();
+    expect(mobileRdCss).toMatch(/\.remote-desktop-toolbar\s*\{[^}]*flex-wrap:\s*nowrap[^}]*min-height:\s*36px/);
+    expect(mobileRdCss).toMatch(/\.remote-desktop-toolbar-shell:not\(\.is-tools-open\)\s+\.remote-desktop-toolbar-secondary\s*\{\s*display:\s*none;\s*\}/);
+    expect(mobileRdCss).toMatch(/\.remote-desktop-toolbar-shell\.is-tools-open\s+\.remote-desktop-toolbar-secondary\s*\{[^}]*position:\s*absolute[^}]*max-width:\s*calc\(100%\s*-\s*16px\)/);
   });
 
   it('keeps CloudDocs mini-chat flex wrappers bounded (min-height: 0) and inner .chat-view touch/wheel scrollable', () => {

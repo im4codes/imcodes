@@ -5342,6 +5342,7 @@
     "audio_volume": "Volumen del audio remoto",
     "audio_autoplay_blocked": "El navegador bloqueó la reproducción de audio — haz clic de nuevo para permitir",
     "audio_retry": "Reintentar",
+    "more_tools": "Más herramientas",
     "mode_label": "Modo de interacción",
     "view_mode": "Ver",
     "control_mode": "Controlar",

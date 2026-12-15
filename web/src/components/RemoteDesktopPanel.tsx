@@ -585,7 +585,7 @@ export function RemoteDesktopPanel({
   // fraction of the screen. "Actual size" stays one toolbar tap away. A
   // remembered preference for this machine overrides the default so a
   // session doesn't reset to it every time.
-  const [viewScale, setViewScale] = useState<ViewScale>(() => storedZoomPreference?.viewScale ?? 'fit');
+  const [rawViewScale, setRawViewScale] = useState<ViewScale>(() => storedZoomPreference?.viewScale ?? 'fit');
   const [mobileInputMode, setMobileInputMode] = useState<MobileInputMode>('touch');
   const [viewport, setViewport] = useState<RemoteDesktopViewport>(() => (
     storedZoomPreference
@@ -827,6 +827,10 @@ export function RemoteDesktopPanel({
   // containing element rather than identity.
   const [insideFullscreen, setInsideFullscreen] = useState(false);
   const [mobileDevice, setMobileDevice] = useState(() => isMobileDevice());
+  const viewScale: ViewScale = mobileDevice ? 'fit' : rawViewScale;
+  const [toolsTrayOpen, setToolsTrayOpen] = useState(false);
+  const toolsTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const toolsTrayRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => subscribeDeviceLayoutChange(() => setMobileDevice(isMobileDevice()), { includeResize: false }), []);
   useEffect(() => {
     const syncFullscreen = () => {
@@ -1514,11 +1518,30 @@ export function RemoteDesktopPanel({
   useEffect(() => {
     if (!effectiveMenuBarHidden) return;
     setQualityCustomOpen(false);
+    setToolsTrayOpen(false);
     quickInputBindingRef.current = null;
     quickInputSentRef.current = false;
     setQuickInputOpen(false);
     setDisplayModeMenu(null);
   }, [effectiveMenuBarHidden]);
+
+  useEffect(() => {
+    if (!toolsTrayOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node;
+      if (toolsTriggerRef.current?.contains(target) || toolsTrayRef.current?.contains(target)) return;
+      setToolsTrayOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setToolsTrayOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [toolsTrayOpen]);
 
   useEffect(() => () => {
     if (!connectionManager) manager.stopAll(REMOTE_DESKTOP_STOP_ORIGIN.PANEL_UNMOUNT);
@@ -4263,7 +4286,7 @@ export function RemoteDesktopPanel({
           : undefined}
       >
         <div
-          class={`remote-desktop-toolbar-shell${mobileTextOpen ? ' is-keyboard-open' : ''}${mobileToolbarExpanded ? ' is-toolbar-expanded' : ''}`}
+          class={`remote-desktop-toolbar-shell${mobileTextOpen ? ' is-keyboard-open' : ''}${mobileToolbarExpanded ? ' is-toolbar-expanded' : ''}${toolsTrayOpen ? ' is-tools-open' : ''}`}
           hidden={effectiveMenuBarHidden}
         >
           {mobileTextOpen && (
@@ -4275,7 +4298,10 @@ export function RemoteDesktopPanel({
                 : 'remote_desktop.expand_toolbar')}
               aria-controls={`remote-desktop-toolbar-${machine.serverId}`}
               aria-expanded={mobileToolbarExpanded}
-              onClick={() => setMobileToolbarExpanded((expanded) => !expanded)}
+              onClick={() => {
+                setToolsTrayOpen(false);
+                setMobileToolbarExpanded((expanded) => !expanded);
+              }}
             ><span aria-hidden="true">{mobileToolbarExpanded ? '⌃' : '⌄'}</span></button>
           )}
         <div
@@ -4283,6 +4309,7 @@ export function RemoteDesktopPanel({
           class="remote-desktop-toolbar"
           hidden={mobileTextOpen && !mobileToolbarExpanded}
         >
+          <div class="remote-desktop-toolbar-primary">
           <div class="remote-desktop-display-tabs" role="tablist" aria-label={t('remote_desktop.displays')}>
             {snapshot.displays.map((display) => (
               <button
@@ -4337,83 +4364,6 @@ export function RemoteDesktopPanel({
               onClick={() => setMode(REMOTE_DESKTOP_ACCESS_MODE.CONTROL)}
             >{t('remote_desktop.control_mode')}</button>
           </div>
-          <div class="remote-desktop-view-switch" role="group" aria-label={t('remote_desktop.scale_label')}>
-            <button type="button" aria-pressed={viewScale === 'fit'} onClick={() => setViewScale('fit')}>{t('remote_desktop.fit')}</button>
-            <button type="button" aria-pressed={viewScale === 'actual'} onClick={() => setViewScale('actual')}>{t('remote_desktop.actual_size')}</button>
-            {fullscreen.supported && !mobileDevice && (
-              <button
-                type="button"
-                aria-pressed={fullscreen.active}
-                title={keyboardLockSupported() && snapshot.inputEnabled
-                  ? t('remote_desktop.fullscreen_captures_shortcuts')
-                  : undefined}
-                onClick={() => { void fullscreen.toggle(); }}
-              >{t(fullscreen.active ? 'remote_desktop.exit_fullscreen' : 'remote_desktop.fullscreen')}</button>
-            )}
-          </div>
-          <div class="remote-desktop-clipboard-switch" role="group" aria-label={t('remote_desktop.clipboard_label')}>
-            <button
-              type="button"
-              class={`remote-desktop-clipboard-sync-toggle${clipboardSyncEnabled ? ' is-active' : ''}`}
-              aria-pressed={clipboardSyncEnabled}
-              title={t(clipboardSyncEnabled ? 'remote_desktop.clipboard_sync_hint_on' : 'remote_desktop.clipboard_sync_hint_off')}
-              onClick={toggleClipboardSync}
-            >{t('remote_desktop.clipboard_sync')}</button>
-            <button
-              type="button"
-              disabled={!snapshot.inputEnabled || clipboardStatus === 'copying'}
-              title={inputBlockedHint()}
-              onClick={() => { void copyRemoteSelection(); }}
-            >{t('common.copy')}</button>
-            <button
-              ref={pasteButtonRef}
-              type="button"
-              disabled={!snapshot.inputEnabled || clipboardStatus === 'pasting'}
-              title={inputBlockedHint()}
-              onClick={() => { void pasteLocalClipboard(); }}
-            >{t('remote_desktop.paste_local_clipboard')}</button>
-            {clipboardStatus !== 'idle' && (
-              <span class="remote-desktop-clipboard-toast" role="status" aria-live="polite">
-                {t(`remote_desktop.clipboard_${clipboardStatus}`)}
-              </span>
-            )}
-          </div>
-          <div class="remote-desktop-audio-switch" role="group" aria-label={t('remote_desktop.audio_label')}>
-            <button
-              type="button"
-              class={`remote-desktop-audio-toggle${audioEnabled ? ' is-active' : ''}${audioBlocked ? ' is-blocked' : ''}`}
-              aria-pressed={audioEnabled}
-              title={audioBlocked
-                ? t('remote_desktop.audio_autoplay_blocked')
-                : t(audioEnabled ? 'remote_desktop.audio_hint_on' : 'remote_desktop.audio_hint_off')}
-              onClick={toggleAudio}
-            >
-              <span class="remote-desktop-audio-icon" aria-hidden="true">
-                {audioEnabled ? '🔊' : '🔇'}
-              </span>
-              <span>{t(audioEnabled ? 'remote_desktop.audio_on' : 'remote_desktop.audio_off')}</span>
-            </button>
-            {audioEnabled && audioBlocked && (
-              <button
-                type="button"
-                class="remote-desktop-audio-retry"
-                title={t('remote_desktop.audio_autoplay_blocked')}
-                aria-label={t('remote_desktop.audio_retry')}
-                onClick={retryAudioPlay}
-              >{t('remote_desktop.audio_retry')}</button>
-            )}
-            <input
-              type="range"
-              class="remote-desktop-audio-volume"
-              min="0"
-              max="1"
-              step="0.05"
-              value={audioVolume}
-              aria-label={t('remote_desktop.audio_volume')}
-              onInput={(event) => handleAudioVolumeChange(Number((event.target as HTMLInputElement).value))}
-              onChange={(event) => handleAudioVolumeChange(Number((event.target as HTMLInputElement).value))}
-            />
-          </div>
           <div class="remote-desktop-quality-switch" ref={qualityCustomRef}>
             <button
               ref={qualityTriggerRef}
@@ -4426,7 +4376,10 @@ export function RemoteDesktopPanel({
               title={snapshot.qualityPreferenceSupported === false
                 ? t('remote_desktop.quality_unsupported')
                 : relayCapped ? relayCapText : t('remote_desktop.quality_label')}
-              onClick={() => setQualityCustomOpen((open) => !open)}
+              onClick={() => {
+                setToolsTrayOpen(false);
+                setQualityCustomOpen((open) => !open);
+              }}
             >
               <span>{t(`remote_desktop.quality_short_${qualityChoice.mode}`)}</span>
               <span class="remote-desktop-quality-caret" aria-hidden="true">▾</span>
@@ -4540,11 +4493,6 @@ export function RemoteDesktopPanel({
             // In fullscreen only the fullscreen element's subtree is painted.
             ), document.fullscreenElement ?? document.body)}
           </div>
-          <div class="remote-desktop-zoom-switch" role="group" aria-label={t('remote_desktop.zoom_label')}>
-            <button type="button" aria-label={t('remote_desktop.zoom_out')} disabled={viewport.scale <= 1} onClick={() => changeZoom(-0.5)}>−</button>
-            <button type="button" aria-label={t('remote_desktop.zoom_reset')} disabled={viewport.scale === 1 && viewport.x === 0 && viewport.y === 0} onClick={() => commitViewport(INITIAL_REMOTE_DESKTOP_VIEWPORT)}>{Math.round(viewport.scale * 100)}%</button>
-            <button type="button" aria-label={t('remote_desktop.zoom_in')} disabled={viewport.scale >= 4} onClick={() => changeZoom(0.5)}>+</button>
-          </div>
           <div class="remote-desktop-mobile-input-switch" role="group" aria-label={t('remote_desktop.mobile_input_mode')}>
             <button
               type="button"
@@ -4581,7 +4529,11 @@ export function RemoteDesktopPanel({
               aria-expanded={quickInputOpen}
               disabled={!hasQuickInputAuthority(clientRef.current)}
               title={inputBlockedHint()}
-              onClick={() => quickInputOpen ? closeQuickInput() : openQuickInput()}
+              onClick={() => {
+                setToolsTrayOpen(false);
+                if (quickInputOpen) closeQuickInput();
+                else openQuickInput();
+              }}
             >{t('remote_desktop.quick_input')}</button>
             <QuickInputPanel
               open={quickInputOpen}
@@ -4611,8 +4563,146 @@ export function RemoteDesktopPanel({
             class="remote-desktop-files-trigger"
             aria-expanded={filePanelOpen}
             aria-pressed={filePanelOpen}
-            onClick={() => setFilePanelOpen((open) => !open)}
+            onClick={() => {
+              setToolsTrayOpen(false);
+              setFilePanelOpen((open) => !open);
+            }}
           >{t('remote_desktop.files')}</button>
+          </div>
+          <div
+            ref={toolsTrayRef}
+            id={`remote-desktop-tools-tray-${machine.serverId}`}
+            class="remote-desktop-toolbar-secondary"
+          >
+            {!mobileDevice && (
+              <div class="remote-desktop-view-switch" role="group" aria-label={t('remote_desktop.scale_label')}>
+                <button type="button" aria-pressed={viewScale === 'fit'} onClick={() => setRawViewScale('fit')}>{t('remote_desktop.fit')}</button>
+                <button type="button" aria-pressed={viewScale === 'actual'} onClick={() => setRawViewScale('actual')}>{t('remote_desktop.actual_size')}</button>
+                {fullscreen.supported && (
+                  <button
+                    type="button"
+                    aria-pressed={fullscreen.active}
+                    title={keyboardLockSupported() && snapshot.inputEnabled
+                      ? t('remote_desktop.fullscreen_captures_shortcuts')
+                      : undefined}
+                    onClick={() => { void fullscreen.toggle(); }}
+                  >{t(fullscreen.active ? 'remote_desktop.exit_fullscreen' : 'remote_desktop.fullscreen')}</button>
+                )}
+              </div>
+            )}
+            <div class="remote-desktop-clipboard-switch" role="group" aria-label={t('remote_desktop.clipboard_label')}>
+              <button
+                type="button"
+                class={`remote-desktop-clipboard-sync-toggle${clipboardSyncEnabled ? ' is-active' : ''}`}
+                aria-pressed={clipboardSyncEnabled}
+                title={t(clipboardSyncEnabled ? 'remote_desktop.clipboard_sync_hint_on' : 'remote_desktop.clipboard_sync_hint_off')}
+                onClick={toggleClipboardSync}
+              >{t('remote_desktop.clipboard_sync')}</button>
+              <button
+                type="button"
+                disabled={!snapshot.inputEnabled || clipboardStatus === 'copying'}
+                title={inputBlockedHint()}
+                onClick={() => { void copyRemoteSelection(); }}
+              >{t('common.copy')}</button>
+              <button
+                ref={pasteButtonRef}
+                type="button"
+                disabled={!snapshot.inputEnabled || clipboardStatus === 'pasting'}
+                title={inputBlockedHint()}
+                onClick={() => { void pasteLocalClipboard(); }}
+              >{t('remote_desktop.paste_local_clipboard')}</button>
+            </div>
+            <div class="remote-desktop-audio-switch" role="group" aria-label={t('remote_desktop.audio_label')}>
+              <button
+                type="button"
+                class={`remote-desktop-audio-toggle${audioEnabled ? ' is-active' : ''}${audioBlocked ? ' is-blocked' : ''}`}
+                aria-pressed={audioEnabled}
+                title={audioBlocked
+                  ? t('remote_desktop.audio_autoplay_blocked')
+                  : t(audioEnabled ? 'remote_desktop.audio_hint_on' : 'remote_desktop.audio_hint_off')}
+                onClick={toggleAudio}
+              >
+                <span class="remote-desktop-audio-icon" aria-hidden="true">
+                  {audioEnabled ? (
+                    <svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                      <polygon points="3 7.5 6.8 7.5 11.5 3.8 11.5 16.2 6.8 12.5 3 12.5" fill="currentColor" stroke="none" />
+                      <path d="M14.2 7.2a4.2 4.2 0 0 1 0 5.6" />
+                      <path d="M16.5 5a7.2 7.2 0 0 1 0 10" />
+                    </svg>
+                  ) : (
+                    <svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                      <polygon points="3 7.5 6.8 7.5 11.5 3.8 11.5 16.2 6.8 12.5 3 12.5" fill="currentColor" stroke="none" />
+                      <path d="m14.2 7.6 3.8 4.8" />
+                      <path d="m18 7.6-3.8 4.8" />
+                    </svg>
+                  )}
+                </span>
+                <span>{t(audioEnabled ? 'remote_desktop.audio_on' : 'remote_desktop.audio_off')}</span>
+              </button>
+              {audioEnabled && audioBlocked && (
+                <button
+                  type="button"
+                  class="remote-desktop-audio-retry"
+                  title={t('remote_desktop.audio_autoplay_blocked')}
+                  aria-label={t('remote_desktop.audio_retry')}
+                  onClick={retryAudioPlay}
+                >{t('remote_desktop.audio_retry')}</button>
+              )}
+              <input
+                type="range"
+                class="remote-desktop-audio-volume"
+                min="0"
+                max="1"
+                step="0.05"
+                value={audioVolume}
+                aria-label={t('remote_desktop.audio_volume')}
+                onInput={(event) => handleAudioVolumeChange(Number((event.target as HTMLInputElement).value))}
+                onChange={(event) => handleAudioVolumeChange(Number((event.target as HTMLInputElement).value))}
+              />
+            </div>
+            {!mobileDevice && (
+              <div class="remote-desktop-zoom-switch" role="group" aria-label={t('remote_desktop.zoom_label')}>
+                <button type="button" aria-label={t('remote_desktop.zoom_out')} disabled={viewport.scale <= 1} onClick={() => changeZoom(-0.5)}>−</button>
+                <button type="button" aria-label={t('remote_desktop.zoom_reset')} disabled={viewport.scale === 1 && viewport.x === 0 && viewport.y === 0} onClick={() => commitViewport(INITIAL_REMOTE_DESKTOP_VIEWPORT)}>{Math.round(viewport.scale * 100)}%</button>
+                <button type="button" aria-label={t('remote_desktop.zoom_in')} disabled={viewport.scale >= 4} onClick={() => changeZoom(0.5)}>+</button>
+              </div>
+            )}
+          </div>
+          {audioEnabled && audioBlocked && !toolsTrayOpen && (
+            <button
+              type="button"
+              class="remote-desktop-audio-retry-quick"
+              title={t('remote_desktop.audio_autoplay_blocked')}
+              aria-label={t('remote_desktop.audio_retry')}
+              onClick={retryAudioPlay}
+            >{t('remote_desktop.audio_retry')}</button>
+          )}
+          <button
+            ref={toolsTriggerRef}
+            type="button"
+            class={`remote-desktop-tools-trigger${toolsTrayOpen ? ' is-open' : ''}${clipboardSyncEnabled || audioEnabled ? ' has-active' : ''}${audioEnabled && audioBlocked ? ' has-warning' : ''}`}
+            aria-haspopup="dialog"
+            aria-expanded={toolsTrayOpen}
+            aria-controls={`remote-desktop-tools-tray-${machine.serverId}`}
+            aria-label={t('remote_desktop.more_tools')}
+            title={t('remote_desktop.more_tools')}
+            onClick={() => {
+              setQualityCustomOpen(false);
+              setToolsTrayOpen((open) => !open);
+            }}
+          >
+            <svg viewBox="0 0 20 20" width="14" height="14" fill="currentColor" aria-hidden="true">
+              <circle cx="4.5" cy="10" r="1.5" />
+              <circle cx="10" cy="10" r="1.5" />
+              <circle cx="15.5" cy="10" r="1.5" />
+            </svg>
+            {(clipboardSyncEnabled || audioEnabled) && (
+              <span class="remote-desktop-tools-dots" aria-hidden="true">
+                {clipboardSyncEnabled && <span class="is-cyan" />}
+                {audioEnabled && <span class={audioBlocked ? 'is-amber' : 'is-emerald'} />}
+              </span>
+            )}
+          </button>
           {!embedded && (
             <div class="remote-desktop-window-actions">
               <button
@@ -4658,6 +4748,11 @@ export function RemoteDesktopPanel({
             </div>
           )}
         </div>
+        {clipboardStatus !== 'idle' && (
+          <span class="remote-desktop-clipboard-toast" role="status" aria-live="polite">
+            {t(`remote_desktop.clipboard_${clipboardStatus}`)}
+          </span>
+        )}
         </div>
 
         {!embedded && effectiveMenuBarHidden && (

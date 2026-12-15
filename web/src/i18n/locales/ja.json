@@ -5342,6 +5342,7 @@
     "audio_volume": "リモート音声の音量",
     "audio_autoplay_blocked": "ブラウザにより音声再生がブロックされました — もう一度クリックして許可してください",
     "audio_retry": "再試行",
+    "more_tools": "その他のツール",
     "mode_label": "操作モード",
     "view_mode": "表示",
     "control_mode": "操作",

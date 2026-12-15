@@ -5342,6 +5342,7 @@
     "audio_volume": "遠端音量",
     "audio_autoplay_blocked": "瀏覽器攔截了音訊播放 — 請再次點擊允許播放",
     "audio_retry": "重試",
+    "more_tools": "更多工具",
     "mode_label": "互動模式",
     "view_mode": "觀看",
     "control_mode": "控制",

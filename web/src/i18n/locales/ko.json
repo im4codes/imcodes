@@ -5342,6 +5342,7 @@
     "audio_volume": "원격 오디오 음량",
     "audio_autoplay_blocked": "브라우저가 오디오 재생을 차단했습니다 — 다시 클릭하여 허용하세요",
     "audio_retry": "다시 시도",
+    "more_tools": "추가 도구",
     "mode_label": "상호작용 모드",
     "view_mode": "보기",
     "control_mode": "제어",

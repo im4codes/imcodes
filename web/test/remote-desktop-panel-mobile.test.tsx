@@ -8647,4 +8647,153 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
       }
     });
   });
+
+  describe('compact HUD toolbar, mobile control pruning & secondary tools tray', () => {
+    it('omits fit/actual and zoom buttons on mobile, preserves pinch-to-zoom, and manages secondary tools tray & status indicators', async () => {
+      const originalUserAgent = Object.getOwnPropertyDescriptor(navigator, 'userAgent');
+      Object.defineProperty(navigator, 'userAgent', {
+        configurable: true,
+        value: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
+      });
+      localStorage.setItem(
+        'imcodes.web.remote-desktop.zoom.v1.server-1',
+        JSON.stringify({ version: 1, viewScale: 'actual', scale: 1 }),
+      );
+
+      let rendered!: Awaited<ReturnType<typeof renderPanel>>;
+      try {
+        rendered = await renderPanel();
+        const { container, stage, video } = rendered;
+
+        // 1. Mobile removes fit/actual and zoom ratio controls completely, and forces fit mode
+        expect(container.querySelector('.remote-desktop-view-switch')).toBeNull();
+        expect(container.querySelector('.remote-desktop-zoom-switch')).toBeNull();
+        expect(stage.classList.contains('is-fit')).toBe(true);
+        expect(stage.classList.contains('is-actual')).toBe(false);
+
+        // 2. Two-finger pinch-to-zoom still works natively with zoom buttons removed
+        act(() => {
+          pointer(stage, 'pointerdown', { pointerId: 11, clientX: 140, clientY: 150 });
+          pointer(stage, 'pointerdown', { pointerId: 12, clientX: 260, clientY: 150 });
+          pointer(stage, 'pointermove', { pointerId: 11, clientX: 80, clientY: 150 });
+          pointer(stage, 'pointermove', { pointerId: 12, clientX: 320, clientY: 150 });
+          pointer(stage, 'pointerup', { pointerId: 11, clientX: 80, clientY: 150 });
+          pointer(stage, 'pointerup', { pointerId: 12, clientX: 320, clientY: 150 });
+        });
+        const scaleMatch = video.style.transform.match(/scale\(([\d.]+)\)/);
+        expect(Number(scaleMatch?.[1] ?? 1)).toBeGreaterThan(1.2);
+
+        // 3. Tools trigger toggles .is-tools-open, houses clipboard + audio, and shows active micro-dots
+        const shell = container.querySelector('.remote-desktop-toolbar-shell') as HTMLElement;
+        const toolsTrigger = container.querySelector('.remote-desktop-tools-trigger') as HTMLButtonElement;
+        const tray = container.querySelector('.remote-desktop-toolbar-secondary') as HTMLElement;
+        expect(toolsTrigger).toBeTruthy();
+        expect(toolsTrigger.getAttribute('aria-label')).toBe('remote_desktop.more_tools');
+        expect(toolsTrigger.getAttribute('aria-expanded')).toBe('false');
+        expect(shell.classList.contains('is-tools-open')).toBe(false);
+        expect(toolsTrigger.querySelector('.remote-desktop-tools-dots .is-cyan')).toBeTruthy();
+        expect(tray.querySelector('.remote-desktop-clipboard-switch')).toBeTruthy();
+        expect(tray.querySelector('.remote-desktop-audio-switch')).toBeTruthy();
+
+        act(() => { fireEvent.click(toolsTrigger); });
+        expect(shell.classList.contains('is-tools-open')).toBe(true);
+        expect(toolsTrigger.getAttribute('aria-expanded')).toBe('true');
+
+        const audioEl = container.querySelector('audio') as HTMLAudioElement;
+        act(() => {
+          clientHooks[clientHooks.length - 1]!.onSnapshot({
+            state: REMOTE_DESKTOP_STATE.DIRECT,
+            mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+            inputEpoch: 1,
+            inputEnabled: true,
+            displays: [
+              {
+                id: 'display-primary', label: 'Display 1', primary: true, available: true,
+                width: 1920, height: 1080, dpiScale: 2.25, rotation: 0,
+              },
+            ],
+            selectedDisplayId: 'display-primary',
+            layoutRevision: 1,
+            stream: null,
+            audioStream: {} as MediaStream,
+          });
+        });
+
+        // Clipboard sync defaults to ON: toggling once disables it, toggling again re-enables it
+        act(() => {
+          fireEvent.click(tray.querySelector('.remote-desktop-clipboard-sync-toggle')!);
+        });
+        expect(toolsTrigger.querySelector('.remote-desktop-tools-dots .is-cyan')).toBeNull();
+        act(() => {
+          fireEvent.click(tray.querySelector('.remote-desktop-clipboard-sync-toggle')!);
+        });
+        const playSpy = vi.fn()
+          .mockRejectedValueOnce(new DOMException('NotAllowedError', 'NotAllowedError'))
+          .mockRejectedValueOnce(new DOMException('NotAllowedError', 'NotAllowedError'))
+          .mockResolvedValue(undefined);
+        Object.defineProperty(audioEl, 'play', { configurable: true, value: playSpy });
+        await act(async () => {
+          fireEvent.click(tray.querySelector('.remote-desktop-audio-toggle')!);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(playSpy).toHaveBeenCalled();
+
+        // Clicking outside (on the stage) closes the tray, exposing glanceable dots + quick audio retry + clipboard toast
+        act(() => {
+          fireEvent.pointerDown(stage, { bubbles: true });
+        });
+        expect(shell.classList.contains('is-tools-open')).toBe(false);
+        expect(toolsTrigger.querySelector('.remote-desktop-tools-dots .is-cyan')).toBeTruthy();
+        expect(toolsTrigger.querySelector('.remote-desktop-tools-dots .is-amber')).toBeTruthy();
+
+        const quickRetry = container.querySelector('.remote-desktop-audio-retry-quick') as HTMLButtonElement;
+        expect(quickRetry).toBeTruthy();
+        await act(async () => {
+          fireEvent.click(quickRetry);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(toolsTrigger.querySelector('.remote-desktop-tools-dots .is-emerald')).toBeTruthy();
+        expect(container.querySelector('.remote-desktop-audio-retry-quick')).toBeNull();
+
+        // Re-open and close with Escape & quality trigger
+        act(() => { fireEvent.click(toolsTrigger); });
+        expect(shell.classList.contains('is-tools-open')).toBe(true);
+        act(() => {
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        });
+        expect(shell.classList.contains('is-tools-open')).toBe(false);
+
+        act(() => { fireEvent.click(toolsTrigger); });
+        act(() => { fireEvent.click(container.querySelector('.remote-desktop-quality-trigger')!); });
+        expect(shell.classList.contains('is-tools-open')).toBe(false);
+      } finally {
+        rendered?.unmount();
+        if (originalUserAgent) Object.defineProperty(navigator, 'userAgent', originalUserAgent);
+        else delete (navigator as { userAgent?: string }).userAgent;
+      }
+    });
+
+    it('keeps fit/actual and zoom on desktop and verifies actual vs fit toggles stage scaling', async () => {
+      const { container, stage, video, getByRole } = await renderPanel();
+      expect(container.querySelector('.remote-desktop-view-switch')).toBeTruthy();
+      expect(container.querySelector('.remote-desktop-zoom-switch')).toBeTruthy();
+      expect(stage.classList.contains('is-fit')).toBe(true);
+
+      act(() => {
+        fireEvent.click(getByRole('button', { name: 'remote_desktop.actual_size' }));
+      });
+      expect(stage.classList.contains('is-actual')).toBe(true);
+      expect(video.style.width).toBe('1920px');
+      expect(video.style.height).toBe('1080px');
+
+      act(() => {
+        fireEvent.click(getByRole('button', { name: 'remote_desktop.fit' }));
+      });
+      expect(stage.classList.contains('is-fit')).toBe(true);
+      expect(video.style.width).toBe('');
+      expect(video.style.height).toBe('');
+    });
+  });
 });

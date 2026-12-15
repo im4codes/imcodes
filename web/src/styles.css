@@ -20171,14 +20171,16 @@ button.quick-agent-delegation-preset.active {
 .remote-desktop-window-actions {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 6px;
   margin-left: auto;
+  flex: 0 0 auto;
 }
 
 .remote-desktop-toolbar-shell {
   position: relative;
   min-width: 0;
   grid-row: 1;
+  z-index: 20;
 }
 
 .remote-desktop-toolbar-shell[hidden] {
@@ -20412,17 +20414,47 @@ button.quick-agent-delegation-preset.active {
 }
 
 .remote-desktop-toolbar {
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 8px 12px;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  padding: 5px 10px;
+  min-height: 38px;
+  overflow-x: auto;
+  scrollbar-width: none;
   background:
-    radial-gradient(100% 130% at 50% -25%, rgb(34 211 238 / 8%), transparent 62%),
+    radial-gradient(100% 130% at 50% -25%, rgb(34 211 238 / 6%), transparent 62%),
     linear-gradient(180deg, var(--chrome-panel) 0%, var(--chrome-bg) 100%);
-  border-bottom: 1px solid rgb(34 211 238 / 22%);
+  border-bottom: 1px solid rgb(148 163 184 / 16%);
   box-shadow:
-    inset 0 1px 0 rgb(125 211 252 / 7%),
+    inset 0 1px 0 rgb(255 255 255 / 5%),
     inset 0 -1px 0 rgb(0 0 0 / 45%),
-    0 6px 18px rgb(2 8 18 / 36%);
+    0 4px 14px rgb(2 8 18 / 32%);
+}
+
+.remote-desktop-toolbar::-webkit-scrollbar {
+  display: none;
+}
+
+.remote-desktop-toolbar-primary,
+.remote-desktop-toolbar-secondary {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+}
+
+.remote-desktop-toolbar-primary {
+  min-width: 0;
+}
+
+.remote-desktop-toolbar-primary::-webkit-scrollbar {
+  display: none;
+}
+
+.remote-desktop-tools-trigger,
+.remote-desktop-audio-retry-quick {
+  display: none;
 }
 
 .remote-desktop-readiness {
@@ -20565,8 +20597,8 @@ button.quick-agent-delegation-preset.active {
   flex: 1 1 156px;
 }
 
-/* Each toolbar group is a dark-glass HUD instrument module matching IM.codes
-   --chrome-* cockpit tokens with crisp cyan hairline framing. */
+/* Each toolbar group is a sleek dark frosted HUD module matching IM.codes
+   cockpit tokens with restrained hairline borders; cyan/emerald accents illuminate active state. */
 .remote-desktop-display-tabs,
 .remote-desktop-mode-switch,
 .remote-desktop-view-switch,
@@ -20578,14 +20610,10 @@ button.quick-agent-delegation-preset.active {
   display: inline-flex;
   align-items: stretch;
   flex: 0 0 auto;
-  border: 1px solid rgb(56 189 248 / 24%);
-  border-radius: 9px;
-  background:
-    linear-gradient(180deg, rgb(16 37 60 / 88%) 0%, rgb(8 20 35 / 94%) 100%);
-  box-shadow:
-    inset 0 1px 0 rgb(125 211 252 / 12%),
-    inset 0 -1px 0 rgb(0 0 0 / 42%),
-    0 2px 6px rgb(2 8 18 / 42%);
+  border: 1px solid rgb(148 163 184 / 15%);
+  border-radius: 8px;
+  background: rgb(255 255 255 / 4%);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 5%);
   overflow: hidden;
 }
 
@@ -20787,13 +20815,13 @@ button.quick-agent-delegation-preset.active {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 34px;
-  padding: 6px 12px;
-  color: #9cc3dc;
+  min-height: 28px;
+  padding: 4px 9px;
+  color: #94a3b8;
   background: transparent;
   border: 0;
   border-radius: 0;
-  font-size: 12.5px;
+  font-size: 11.5px;
   font-weight: 500;
   letter-spacing: .015em;
   font-variant-numeric: tabular-nums;
@@ -20801,7 +20829,7 @@ button.quick-agent-delegation-preset.active {
   transition: color .14s ease, background .14s ease, box-shadow .14s ease;
 }
 
-/* Crisp cyan hairline between segments, never before the first one. */
+/* Crisp hairline between segments, never before the first one. */
 .remote-desktop-toolbar :is(
   .remote-desktop-display-tabs,
   .remote-desktop-mode-switch,
@@ -20811,12 +20839,12 @@ button.quick-agent-delegation-preset.active {
   .remote-desktop-clipboard-switch,
   .remote-desktop-mobile-input-switch
 ) button + button {
-  border-left: 1px solid rgb(56 189 248 / 16%);
+  border-left: 1px solid rgb(148 163 184 / 13%);
 }
 
 .remote-desktop-toolbar button:hover:not(:disabled) {
-  color: #e6f9ff;
-  background: linear-gradient(180deg, rgb(34 211 238 / 14%), rgb(14 116 144 / 8%));
+  color: #e2e8f0;
+  background: rgb(255 255 255 / 6%);
 }
 
 /* Telemetry highlight aligned with IM.codes --chrome-accent cyan plasma beam. */
@@ -20869,18 +20897,66 @@ button.quick-agent-delegation-preset.active {
   white-space: nowrap;
 }
 
-/* Standalone actions share the exact dark-glass HUD instrument housing. */
+/* Standalone actions share the exact restrained dark-glass HUD housing. */
 .remote-desktop-toolbar .remote-desktop-files-trigger,
 .remote-desktop-toolbar .remote-desktop-unlock-trigger,
-.remote-desktop-toolbar .remote-desktop-quick-input {
-  border: 1px solid rgb(56 189 248 / 24%);
-  border-radius: 9px;
-  background:
-    linear-gradient(180deg, rgb(16 37 60 / 88%) 0%, rgb(8 20 35 / 94%) 100%);
-  box-shadow:
-    inset 0 1px 0 rgb(125 211 252 / 12%),
-    inset 0 -1px 0 rgb(0 0 0 / 42%),
-    0 2px 6px rgb(2 8 18 / 42%);
+.remote-desktop-toolbar .remote-desktop-quick-input,
+.remote-desktop-toolbar .remote-desktop-tools-trigger,
+.remote-desktop-toolbar .remote-desktop-audio-retry-quick {
+  border: 1px solid rgb(148 163 184 / 15%);
+  border-radius: 8px;
+  background: rgb(255 255 255 / 4%);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 5%);
+}
+
+.remote-desktop-toolbar .remote-desktop-tools-trigger {
+  gap: 5px;
+  min-width: 30px;
+  padding-inline: 8px;
+}
+
+.remote-desktop-toolbar .remote-desktop-tools-trigger.has-active {
+  border-color: rgb(34 211 238 / 28%);
+}
+
+.remote-desktop-toolbar .remote-desktop-tools-trigger.has-warning {
+  border-color: rgb(245 158 11 / 52%);
+  color: #fde68a;
+}
+
+.remote-desktop-tools-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.remote-desktop-tools-dots > span {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+}
+
+.remote-desktop-tools-dots > span.is-cyan {
+  background: #22d3ee;
+  box-shadow: 0 0 6px rgb(34 211 238 / 75%);
+}
+
+.remote-desktop-tools-dots > span.is-emerald {
+  background: #34d399;
+  box-shadow: 0 0 6px rgb(52 211 153 / 75%);
+}
+
+.remote-desktop-tools-dots > span.is-amber {
+  background: #f59e0b;
+  box-shadow: 0 0 6px rgb(245 158 11 / 85%);
+}
+
+.remote-desktop-toolbar .remote-desktop-audio-retry-quick {
+  color: #fde68a;
+  border-color: rgb(245 158 11 / 52%);
+  background: rgb(120 53 15 / 42%);
+  padding-inline: 8px;
+  font-weight: 600;
 }
 
 .remote-desktop-quick-input {
@@ -21115,7 +21191,14 @@ button.quick-agent-delegation-preset.active {
 }
 
 .remote-desktop-audio-toggle {
-  gap: 4px;
+  gap: 5px;
+}
+
+.remote-desktop-audio-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
 }
 
 .remote-desktop-audio-toggle.is-blocked {
@@ -21128,29 +21211,28 @@ button.quick-agent-delegation-preset.active {
 }
 
 .remote-desktop-audio-volume {
-  width: 54px;
-  height: 16px;
-  accent-color: #67e8f9;
+  width: 50px;
+  height: 14px;
+  accent-color: #38bdf8;
   cursor: pointer;
 }
 
-/* A result toast, not a reserved toolbar column: it floats below the button
-   group instead of widening it, and only exists in the DOM while a result is
-   showing, so there is nothing to keep empty between copies. */
+/* A result toast, not a reserved toolbar column: floated right below the
+   toolbar shell so overflow scrolling or a collapsed mobile tools tray never hides it. */
 .remote-desktop-clipboard-toast {
   position: absolute;
-  top: 100%;
-  right: 0;
-  margin-top: 6px;
-  padding: 3px 8px;
-  border: 1px solid rgb(94 165 214 / 22%);
-  border-radius: 6px;
-  background: rgb(12 27 44 / 92%);
-  color: #9bdfff;
+  top: calc(100% + 5px);
+  right: 10px;
+  padding: 3px 9px;
+  border: 1px solid rgb(148 163 184 / 22%);
+  border-radius: 7px;
+  background: rgb(9 15 26 / 94%);
+  color: #a5f3fc;
+  box-shadow: 0 6px 18px rgb(0 0 0 / 48%);
   font-size: 11px;
   white-space: nowrap;
   pointer-events: none;
-  z-index: 1;
+  z-index: 24;
   animation: toast-in .18s ease-out;
 }
 
@@ -23230,42 +23312,74 @@ button.quick-agent-delegation-preset.active {
     display: none;
   }
 
-  /* Every control on screen, in full rows -- but kept as compact as a touch
-     target reasonably allows: once the docked mobile keyboard is open too,
-     the toolbar's height stops being free (letterboxing only covers so
-     much) and starts coming directly out of the video's own share of a
-     short portrait screen. */
+  /* On mobile phones, collapse the toolbar to ONE compact ~36px primary HUD bar
+     plus an on-demand floating tools tray so the remote desktop canvas keeps
+     maximum vertical real estate even with the keyboard open. */
   .remote-desktop-toolbar {
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     gap: 5px;
-    padding: 6px 8px;
+    padding: 4px 8px;
+    min-height: 36px;
     overflow: visible;
   }
 
-  /* Groups stretch to close the row, and their segments share that width, so a
-     row ends flush instead of trailing off into ragged space. */
-  .remote-desktop-toolbar > * {
+  .remote-desktop-toolbar-primary {
+    display: flex;
+    align-items: center;
+    gap: 5px;
     flex: 1 1 auto;
+    min-width: 0;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
   }
 
-  .remote-desktop-toolbar > * > button {
-    flex: 1 1 auto;
+  .remote-desktop-toolbar-primary > * {
+    flex: 0 0 auto;
+  }
+
+  .remote-desktop-toolbar-shell:not(.is-tools-open) .remote-desktop-toolbar-secondary {
+    display: none;
+  }
+
+  .remote-desktop-toolbar-shell.is-tools-open .remote-desktop-toolbar-secondary {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 8px;
+    right: 8px;
+    z-index: 30;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    max-width: calc(100% - 16px);
+    box-sizing: border-box;
+    padding: 8px 10px;
+    border: 1px solid rgb(148 163 184 / 20%);
+    border-radius: 11px;
+    background: linear-gradient(180deg, var(--chrome-panel-2) 0%, var(--chrome-bg) 100%);
+    box-shadow:
+      0 14px 32px rgb(0 0 0 / 58%),
+      inset 0 1px 0 rgb(255 255 255 / 7%);
+  }
+
+  .remote-desktop-toolbar .remote-desktop-tools-trigger,
+  .remote-desktop-toolbar .remote-desktop-audio-retry-quick {
+    display: inline-flex;
+    flex: 0 0 auto;
+  }
+
+  .remote-desktop-display-tabs {
+    max-width: none;
+  }
+
+  .remote-desktop-display-tabs button {
+    max-width: 14ch;
   }
 
   .remote-desktop-view-switch {
     width: auto;
     overflow: visible;
-  }
-
-  .remote-desktop-display-tabs {
-    max-width: none;
-    flex: 1 1 40%;
-  }
-
-  /* The desktop cap on a display name leaves a hole once the group stretches to
-     close a row. */
-  .remote-desktop-display-tabs button {
-    max-width: none;
   }
 
   .remote-desktop-zoom-switch {
@@ -23278,9 +23392,9 @@ button.quick-agent-delegation-preset.active {
   }
 
   .remote-desktop-toolbar button {
-    min-height: 32px;
+    min-height: 28px;
     padding-inline: 8px;
-    font-size: 12px;
+    font-size: 11.5px;
   }
 
   .remote-desktop-mobile-input-switch {
@@ -23366,32 +23480,37 @@ button.quick-agent-delegation-preset.active {
 
 /* Sideways, the picture is limited by the short edge instead of the long one,
    so every toolbar row comes straight out of it. Give the height back and let
-   the controls swipe. */
+   the controls swipe in one compact HUD strip. */
 @media (max-height: 520px) {
   .remote-desktop-toolbar {
     flex-wrap: nowrap;
-    gap: 7px;
-    padding: 6px 10px;
+    gap: 6px;
+    padding: 4px 8px;
+    min-height: 34px;
+  }
+
+  .remote-desktop-toolbar > *,
+  .remote-desktop-toolbar-primary > * {
+    flex: 0 0 auto;
+  }
+
+  .remote-desktop-toolbar button {
+    min-height: 28px;
+  }
+
+  .remote-desktop-footer { height: 44px; min-height: 44px; max-height: 44px; }
+}
+
+@media (max-height: 520px) and (min-width: 721px) {
+  .remote-desktop-toolbar {
     overflow-x: auto;
     overscroll-behavior-x: contain;
     scrollbar-width: none;
-    mask-image: linear-gradient(90deg, transparent 0, #000 14px, #000 calc(100% - 22px), transparent 100%);
   }
 
   .remote-desktop-toolbar::-webkit-scrollbar {
     display: none;
   }
-
-  .remote-desktop-toolbar > *,
-  .remote-desktop-toolbar > * > button {
-    flex: 0 0 auto;
-  }
-
-  .remote-desktop-toolbar button {
-    min-height: 32px;
-  }
-
-  .remote-desktop-footer { height: 44px; min-height: 44px; max-height: 44px; }
 }
 
 @media (pointer: coarse) {

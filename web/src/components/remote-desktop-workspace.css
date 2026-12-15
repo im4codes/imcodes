@@ -115,43 +115,42 @@
   justify-content: flex-start;
   cursor: move;
   align-items: flex-end;
-  padding: 7px 12px 0;
+  padding: 5px 10px 0;
   background:
     linear-gradient(180deg, #12161c 0%, var(--chrome-bg) 100%);
-  border-bottom: 1px solid rgb(34 211 238 / 20%);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  border-bottom: 1px solid rgb(34 211 238 / 16%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
 }
 
 .remote-desktop-workspace-tabbar > .remote-desktop-workspace-add,
 .remote-desktop-workspace-tabbar > .remote-desktop-workspace-actions {
   align-self: center;
-  margin-bottom: 5px;
+  margin-bottom: 4px;
 }
 
 .remote-desktop-workspace-icon-button,
 .remote-desktop-workspace-chrome-button {
   display: inline-grid;
-  min-width: 30px;
-  min-height: 30px;
+  min-width: 26px;
+  min-height: 26px;
   place-items: center;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 7px;
   color: #cbd5e1;
-  background: linear-gradient(155deg, rgba(255, 255, 255, 0.115), rgba(255, 255, 255, 0.045));
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.08),
-    0 2px 6px rgb(0 0 0 / 32%);
+  background: rgba(255, 255, 255, 0.045);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
   transition: border-color 140ms ease, color 140ms ease, background 140ms ease, box-shadow 140ms ease, transform 140ms ease;
 }
 
 .remote-desktop-workspace-tab {
   display: inline-flex;
-  min-height: 34px;
+  min-height: 30px;
   align-items: center;
-  padding-inline: 14px 8px;
+  padding-inline: 12px 6px;
   border: 0;
   color: #94a3b8;
   background: transparent;
+  font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
   transition: color 140ms ease;
@@ -685,7 +684,7 @@
 
   .remote-desktop-workspace-tabbar {
     gap: 4px;
-    padding: 6px 6px 0;
+    padding: 4px 6px 0;
   }
 
   .remote-desktop-workspace-host-tab {
