@@ -1193,4 +1193,128 @@ describe('computer use runner browser user agent', () => {
     expect(normalizeBrowserUserAgent(normal)).toBe(normal);
     expect(normalizeBrowserUserAgent('')).toBe('');
   });
+
+  it('reuses a single CDP WS in browser_batch, stops fail-closed on wait timeout, and supports returnSnapshotAfter', async () => {
+    const http = await import('node:http');
+    const { WebSocketServer } = await import('ws');
+    const { runComputerUseTool } = await import('../../src/node/computer-use-runner.js');
+
+    let wsConnections = 0;
+    let waitReady = true;
+    const ops: string[] = [];
+
+    const server = http.createServer((req, res) => {
+      if (req.url === '/json/version') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ 'User-Agent': 'HeadlessChrome/130.0.0.0' }));
+        return;
+      }
+      if (req.url?.startsWith('/json/new')) {
+        const addr = server.address() as { port: number };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${addr.port}/devtools/page/p1` }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const wss = new WebSocketServer({ server });
+    wss.on('connection', (ws) => {
+      wsConnections += 1;
+      ws.on('message', (data) => {
+        const msg = JSON.parse(data.toString()) as { id: number; method: string; params?: { expression?: string; type?: string } };
+        if (msg.method === 'Page.navigate') {
+          ops.push('navigate');
+          ws.send(JSON.stringify({ id: msg.id, result: { frameId: 'f1' } }));
+          ws.send(JSON.stringify({ method: 'Page.loadEventFired', params: { timestamp: 1 } }));
+          return;
+        }
+        if (msg.method === 'Runtime.evaluate') {
+          const expr = msg.params?.expression ?? '';
+          if (expr.includes('visibleText') && expr.includes('elements')) {
+            ops.push('snapshot');
+            ws.send(JSON.stringify({ id: msg.id, result: { result: { value: { url: 'https://node.test/', title: 'Node Batch', visibleText: 'OK', elements: [] } } } }));
+            return;
+          }
+          if (expr.includes('hasVisibleText')) {
+            ops.push('wait_check');
+            ws.send(JSON.stringify({ id: msg.id, result: { result: { value: waitReady } } }));
+            return;
+          }
+          if (expr.includes("'fill'")) { ops.push('fill'); ws.send(JSON.stringify({ id: msg.id, result: { result: { value: true } } })); return; }
+          if (expr.includes("'click'")) { ops.push('click'); ws.send(JSON.stringify({ id: msg.id, result: { result: { value: true } } })); return; }
+          ops.push('eval');
+          ws.send(JSON.stringify({ id: msg.id, result: { result: { value: 'node-ok' } } }));
+          return;
+        }
+        ws.send(JSON.stringify({ id: msg.id, result: {} }));
+      });
+    });
+    await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', () => resolveListen()));
+    const addr = server.address() as { port: number };
+    const httpBase = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const okBatch = await runComputerUseTool({
+        correlationId: 'corr_node_bb_1',
+        tool: 'browser_batch',
+        arguments: {
+          cdpEndpoint: httpBase,
+          steps: [
+            { tool: 'browser_navigate', arguments: { url: 'https://node.test/' } },
+            { tool: 'browser_wait_for', arguments: { selector: '#ready', timeoutMs: 300 } },
+            { tool: 'browser_fill', arguments: { selector: '#u', value: 'alice' } },
+            { tool: 'browser_click', arguments: { selector: '#btn' } },
+            { tool: 'browser_evaluate', arguments: { script: '1+1' } },
+          ],
+        },
+        timeoutMs: 5000,
+      });
+      expect(okBatch.ok).toBe(true);
+      expect(wsConnections).toBe(1);
+      expect(JSON.parse(okBatch.content[0]!.text!)).toMatchObject({ stoppedEarly: false, completedSteps: 5 });
+      expect(okBatch.content[1]!.text).toContain('Node Batch');
+
+      ops.length = 0;
+      waitReady = false;
+      const failBatch = await runComputerUseTool({
+        correlationId: 'corr_node_bb_wait_fail',
+        tool: 'browser_batch',
+        arguments: {
+          steps: [
+            { tool: 'browser_wait_for', arguments: { selector: '#never', timeoutMs: 120, pollIntervalMs: 30 } },
+            { tool: 'browser_click', arguments: { selector: '#danger' } },
+          ],
+        },
+        timeoutMs: 5000,
+      });
+      expect(failBatch.ok).toBe(false);
+      expect(failBatch.error).toContain('wait_timeout');
+      expect(ops).not.toContain('click');
+
+      const legacyClick = await runComputerUseTool({
+        correlationId: 'corr_node_click_legacy',
+        tool: 'browser_click',
+        arguments: { selector: '#btn' },
+        timeoutMs: 5000,
+      });
+      expect(legacyClick).toMatchObject({ ok: true, content: [{ type: 'text', text: 'browser_click completed' }] });
+
+      const snapClick = await runComputerUseTool({
+        correlationId: 'corr_node_click_snap',
+        tool: 'browser_click',
+        arguments: { selector: '#btn', returnSnapshotAfter: true },
+        timeoutMs: 5000,
+      });
+      expect(snapClick.ok).toBe(true);
+      expect(snapClick.content).toHaveLength(2);
+      expect(snapClick.content[1]!.text).toContain('Node Batch');
+      expect(wsConnections).toBe(1);
+
+      await runComputerUseTool({ correlationId: 'corr_node_close', tool: 'browser_close', arguments: {}, timeoutMs: 5000 });
+    } finally {
+      wss.close();
+      server.close();
+    }
+  });
 });

@@ -7,9 +7,11 @@ import { basename, dirname, isAbsolute, join, relative, resolve, win32 as pathWi
 import WebSocket from 'ws';
 import { attachPipeStdinErrorHandler } from '../util/child-stdin.js';
 import {
-  COMPUTER_USE_DEFAULT_TIMEOUT_MS,
   COMPUTER_USE_DRAG_DURATION_MAX_MS,
   COMPUTER_USE_DRAG_DURATION_MIN_MS,
+  COMPUTER_USE_BROWSER_WAIT_DEFAULT_MS,
+  COMPUTER_USE_BROWSER_WAIT_MAX_MS,
+  COMPUTER_USE_BROWSER_WAIT_MIN_MS,
   COMPUTER_USE_MAX_ERROR_BYTES,
   COMPUTER_USE_MAX_TIMEOUT_MS,
   COMPUTER_USE_MAX_TEXT_BYTES,
@@ -19,6 +21,7 @@ import {
   COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
   computerUseDefaultTimeoutMs,
   computerUseMaxTimeoutMs,
+  validateComputerUseArguments,
   type ComputerUseContentItem,
   type ComputerUseRequest,
   type ComputerUseResult,
@@ -319,6 +322,8 @@ interface ComputerUseReturnOptions {
 const COMPUTER_USE_INTERNAL_ARG_KEYS = new Set([
   'includeImage',
   'includeState',
+  'returnStateAfter',
+  'returnSnapshotAfter',
   'imageFormat',
   'imageQuality',
   'imageMaxWidth',
@@ -345,9 +350,10 @@ function parseReturnOptions(tool: string, args: Record<string, unknown> | null):
   const format = args?.imageFormat;
   const quality = args?.imageQuality;
   const maxWidth = args?.imageMaxWidth;
+  const returnStateAfter = typeof args?.returnStateAfter === 'string' ? args.returnStateAfter : 'none';
   return {
-    includeImage: args?.includeImage === true,
-    includeState: args?.includeState === true || !isActionTool(tool),
+    includeImage: args?.includeImage === true || returnStateAfter === 'snapshot',
+    includeState: args?.includeState === true || returnStateAfter !== 'none' || !isActionTool(tool),
     imageFormat: format === 'png' || format === 'webp' || format === 'jpeg' ? format : 'jpeg',
     imageQuality: typeof quality === 'number' && Number.isFinite(quality)
       ? Math.min(Math.max(Math.round(quality), 1), 100)
@@ -1339,6 +1345,7 @@ const BROWSER_USE_TOOLS = new Set<string>([
   'browser_fill',
   'browser_press',
   'browser_evaluate',
+  'browser_batch',
   'browser_close',
 ]);
 
@@ -1392,6 +1399,40 @@ export function browserCdpExceptionMessageForTest(details: BrowserCdpExceptionDe
 }
 
 type BrowserSelectorAction = 'click' | 'fill' | 'focus';
+
+function browserWaitCheckScript(args: Record<string, unknown>): string {
+  const selector = optionalStringArg(args, 'selector');
+  const text = optionalStringArg(args, 'text');
+  const exact = args.exact === true;
+  return `(() => {
+    const selector = ${JSON.stringify(selector ?? null)};
+    const explicitText = ${JSON.stringify(text ?? null)};
+    const exact = ${JSON.stringify(exact)};
+    function visible(el) { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }
+    function hasVisibleText(wanted) {
+      if (!wanted) return false;
+      const all = Array.from(document.querySelectorAll('a,button,input,textarea,select,[role="button"],[role="link"],label,[tabindex],span,div,p,h1,h2,h3,h4,li,td,th'));
+      for (const candidate of all) {
+        if (!visible(candidate)) continue;
+        const t = (candidate.innerText || candidate.textContent || candidate.getAttribute('aria-label') || candidate.getAttribute('placeholder') || '').trim();
+        if (exact ? t === wanted : t.includes(wanted)) return true;
+      }
+      return false;
+    }
+    if (selector) {
+      if (selector.startsWith('text=')) {
+        if (hasVisibleText(selector.slice('text='.length).trim())) return true;
+      } else {
+        let el = null;
+        try { el = document.querySelector(selector); }
+        catch (error) { throw new Error('invalid_selector: ' + (error instanceof Error ? error.message : String(error))); }
+        if (el && visible(el)) return true;
+      }
+    }
+    if (explicitText && hasVisibleText(explicitText)) return true;
+    return false;
+  })()`;
+}
 
 function browserSelectorScript(args: Record<string, unknown>, action: BrowserSelectorAction): string {
   const selector = optionalStringArg(args, 'selector');
@@ -2511,16 +2552,27 @@ class BrowserUseController {
       const url = optionalStringArg(args, 'url');
       if (tool === 'browser_navigate' && !url) throw new Error('url_required');
       if (url) await this.navigate(client, url, timeoutMs);
+      if (args.returnSnapshotAfter === false) {
+        return { content: [{ type: 'text', text: `${tool} completed` }] };
+      }
       return this.snapshot(client, args, timeoutMs);
     }
     if (tool === 'browser_snapshot') return this.snapshot(client, args, timeoutMs);
     if (tool === 'browser_click') {
       await this.evalInPage(client, browserSelectorScript(args, 'click'), timeoutMs);
+      if (args.returnSnapshotAfter === true) {
+        const snap = await this.snapshot(client, args, timeoutMs);
+        return { content: [{ type: 'text', text: 'browser_click completed' }, ...snap.content], ...(snap.truncated ? { truncated: true } : {}) };
+      }
       return { content: [{ type: 'text', text: 'browser_click completed' }] };
     }
     if (tool === 'browser_fill') {
       if (typeof args.value !== 'string') throw new Error('value_required');
       await this.evalInPage(client, browserSelectorScript(args, 'fill'), timeoutMs);
+      if (args.returnSnapshotAfter === true) {
+        const snap = await this.snapshot(client, args, timeoutMs);
+        return { content: [{ type: 'text', text: 'browser_fill completed' }, ...snap.content], ...(snap.truncated ? { truncated: true } : {}) };
+      }
       return { content: [{ type: 'text', text: 'browser_fill completed' }] };
     }
     if (tool === 'browser_press') {
@@ -2530,6 +2582,10 @@ class BrowserUseController {
       if (selector) await this.evalInPage(client, browserSelectorScript(args, 'focus'), timeoutMs);
       await client.call('Input.dispatchKeyEvent', { type: 'keyDown', key }, Math.min(timeoutMs, 30_000));
       await client.call('Input.dispatchKeyEvent', { type: 'keyUp', key }, Math.min(timeoutMs, 30_000));
+      if (args.returnSnapshotAfter === true) {
+        const snap = await this.snapshot(client, args, timeoutMs);
+        return { content: [{ type: 'text', text: 'browser_press completed' }, ...snap.content], ...(snap.truncated ? { truncated: true } : {}) };
+      }
       return { content: [{ type: 'text', text: 'browser_press completed' }] };
     }
     if (tool === 'browser_evaluate') {
@@ -2537,9 +2593,152 @@ class BrowserUseController {
       if (!script) throw new Error('script_required');
       const result = await this.evalInPage(client, script, timeoutMs);
       const output = truncateJsonText(result);
+      if (args.returnSnapshotAfter === true) {
+        const snap = await this.snapshot(client, args, timeoutMs);
+        return {
+          content: [{ type: 'text', text: output.text }, ...snap.content],
+          ...(output.truncated || snap.truncated ? { truncated: true } : {}),
+        };
+      }
       return { content: [{ type: 'text', text: output.text }], ...(output.truncated ? { truncated: true } : {}) };
     }
+    if (tool === 'browser_batch') {
+      return this.runBatch(client, args, timeoutMs);
+    }
     throw new Error(`unsupported_browser_tool:${tool}`);
+  }
+
+  private async runBatch(
+    client: CdpClient,
+    args: Record<string, unknown>,
+    timeoutMs: number,
+  ): Promise<{ content: ComputerUseContentItem[]; truncated?: boolean; error?: string; timedOut?: boolean }> {
+    const steps = Array.isArray(args.steps) ? args.steps as Record<string, unknown>[] : [];
+    const deadlineMs = Date.now() + timeoutMs;
+    const returnSnapshotAfter = args.returnSnapshotAfter !== false;
+    const evalResults: Array<{ step: number; value: unknown }> = [];
+    let completedSteps = 0;
+    let stoppedEarly = false;
+    let stopReason: string | null = null;
+    let failedStepIndex: number | null = null;
+    let timedOut = false;
+
+    for (let idx = 0; idx < steps.length; idx += 1) {
+      const remMs = deadlineMs - Date.now();
+      if (remMs <= 0) {
+        stoppedEarly = true;
+        timedOut = true;
+        stopReason = 'browser_timeout';
+        failedStepIndex = idx;
+        break;
+      }
+      const step = steps[idx]!;
+      const stepTool = String(step.tool ?? '');
+      const stepArgs = (step.arguments && typeof step.arguments === 'object' && !Array.isArray(step.arguments)
+        ? step.arguments
+        : {}) as Record<string, unknown>;
+      try {
+        if (stepTool === 'sleep') {
+          const ms = Number(stepArgs.ms ?? step.ms);
+          if (remMs < ms) {
+            await new Promise((r) => setTimeout(r, remMs));
+            stoppedEarly = true;
+            timedOut = true;
+            stopReason = 'browser_timeout';
+            failedStepIndex = idx;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, ms));
+        } else if (stepTool === 'browser_navigate') {
+          const url = optionalStringArg(stepArgs, 'url');
+          if (!url) throw new Error('url_required');
+          await this.navigate(client, url, remMs);
+        } else if (stepTool === 'browser_wait_for') {
+          const waitMs = boundedInteger(stepArgs.timeoutMs, COMPUTER_USE_BROWSER_WAIT_DEFAULT_MS, COMPUTER_USE_BROWSER_WAIT_MAX_MS);
+          const pollMs = typeof stepArgs.pollIntervalMs === 'number' ? Math.min(Math.max(Math.round(stepArgs.pollIntervalMs), 25), 1_000) : 50;
+          const waitDeadline = Math.min(deadlineMs, Date.now() + Math.max(waitMs, COMPUTER_USE_BROWSER_WAIT_MIN_MS));
+          const script = browserWaitCheckScript(stepArgs);
+          let matched = false;
+          while (true) {
+            const iterRem = Math.max(1, waitDeadline - Date.now());
+            let found: unknown;
+            try {
+              found = await this.evalInPage(client, script, iterRem);
+            } catch (waitErr) {
+              const waitMsg = waitErr instanceof Error ? waitErr.message : String(waitErr);
+              if (/timeout/iu.test(waitMsg)) {
+                const target = optionalStringArg(stepArgs, 'selector') ?? optionalStringArg(stepArgs, 'text') ?? 'target';
+                if (Date.now() >= deadlineMs) timedOut = true;
+                throw new Error(`wait_timeout:${target}`);
+              }
+              throw waitErr;
+            }
+            if (found === true) { matched = true; break; }
+            const now = Date.now();
+            if (now >= waitDeadline || now >= deadlineMs) {
+              const target = optionalStringArg(stepArgs, 'selector') ?? optionalStringArg(stepArgs, 'text') ?? 'target';
+              if (now >= deadlineMs) timedOut = true;
+              throw new Error(`wait_timeout:${target}`);
+            }
+            await new Promise((r) => setTimeout(r, Math.min(pollMs, waitDeadline - now)));
+          }
+          if (!matched) throw new Error('wait_timeout');
+        } else if (stepTool === 'browser_click') {
+          await this.evalInPage(client, browserSelectorScript(stepArgs, 'click'), remMs);
+        } else if (stepTool === 'browser_fill') {
+          if (typeof stepArgs.value !== 'string') throw new Error('value_required');
+          await this.evalInPage(client, browserSelectorScript(stepArgs, 'fill'), remMs);
+        } else if (stepTool === 'browser_press') {
+          const key = optionalStringArg(stepArgs, 'key');
+          if (!key) throw new Error('key_required');
+          if (optionalStringArg(stepArgs, 'selector') || optionalStringArg(stepArgs, 'text')) {
+            await this.evalInPage(client, browserSelectorScript(stepArgs, 'focus'), remMs);
+          }
+          await client.call('Input.dispatchKeyEvent', { type: 'keyDown', key }, Math.min(remMs, 30_000));
+          await client.call('Input.dispatchKeyEvent', { type: 'keyUp', key }, Math.min(Math.max(1, deadlineMs - Date.now()), 30_000));
+        } else if (stepTool === 'browser_evaluate') {
+          const script = optionalStringArg(stepArgs, 'script');
+          if (!script) throw new Error('script_required');
+          const value = await this.evalInPage(client, script, remMs);
+          evalResults.push({ step: idx, value });
+        } else {
+          throw new Error(`unsupported_step_tool:${stepTool}`);
+        }
+        completedSteps += 1;
+      } catch (err) {
+        stoppedEarly = true;
+        stopReason = `step_failed:${idx}:${err instanceof Error ? err.message : String(err)}`;
+        failedStepIndex = idx;
+        break;
+      }
+    }
+
+    const summary = truncateJsonText({
+      ok: !stoppedEarly,
+      stoppedEarly,
+      stopReason,
+      completedSteps,
+      totalSteps: steps.length,
+      failedStepIndex,
+      evaluateResults: evalResults,
+    });
+    const content: ComputerUseContentItem[] = [{ type: 'text', text: summary.text }];
+    let truncated = summary.truncated;
+    const remAfter = deadlineMs - Date.now();
+    if (returnSnapshotAfter && !timedOut && remAfter > 100) {
+      try {
+        const snap = await this.snapshot(client, args, remAfter);
+        truncated ||= snap.truncated === true;
+        content.push(...snap.content);
+      } catch {
+        // Ignore trailing snapshot error on batch summary.
+      }
+    }
+    return {
+      content,
+      ...(truncated ? { truncated: true } : {}),
+      ...(stoppedEarly ? { error: stopReason ?? 'browser_batch_stopped_early', timedOut } : {}),
+    };
   }
 
   private async ensureClient(args: Record<string, unknown>, timeoutMs: number): Promise<CdpClient> {
@@ -2783,7 +2982,25 @@ export async function closeComputerUseRuntimeForProcessExit(): Promise<void> {
 async function runBrowserUseTool(request: ComputerUseRequest, timeoutMs: number, started: number): Promise<ComputerUseResult> {
   try {
     const owner = request.resourceOwner ?? sessionResourceOwnerFromEnv();
-    const result = await browserUseController(owner).run(request.tool, request.arguments ?? {}, timeoutMs);
+    const result = await browserUseController(owner).run(request.tool, request.arguments ?? {}, timeoutMs) as {
+      content: ComputerUseContentItem[];
+      truncated?: boolean;
+      error?: string;
+      timedOut?: boolean;
+    };
+    if (result.error) {
+      const normalized = normalizeError(result.error, request.tool);
+      return {
+        correlationId: request.correlationId,
+        ok: false,
+        tool: request.tool,
+        content: result.content,
+        durationMs: Date.now() - started,
+        error: normalized.error,
+        ...(result.timedOut ? { timedOut: true } : {}),
+        ...(result.truncated || normalized.truncated ? { truncated: true } : {}),
+      };
+    }
     return {
       correlationId: request.correlationId,
       ok: true,
@@ -2791,6 +3008,293 @@ async function runBrowserUseTool(request: ComputerUseRequest, timeoutMs: number,
       content: result.content,
       durationMs: Date.now() - started,
       ...(result.truncated ? { truncated: true } : {}),
+    };
+  } catch (error) {
+    const normalized = normalizeError(error instanceof Error ? error.message : String(error), request.tool);
+    return {
+      correlationId: request.correlationId,
+      ok: false,
+      tool: request.tool,
+      content: [],
+      durationMs: Date.now() - started,
+      error: normalized.error,
+      ...(normalized.truncated ? { truncated: true } : {}),
+    };
+  }
+}
+
+function extractMcpTextItems(parsed: unknown): string {
+  const rawContent = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+    ? (parsed as { content?: unknown }).content
+    : undefined;
+  if (!Array.isArray(rawContent)) return '';
+  return rawContent
+    .flatMap((item) => (
+      item && typeof item === 'object' && !Array.isArray(item)
+      && (item as { type?: unknown }).type === 'text'
+      && typeof (item as { text?: unknown }).text === 'string'
+        ? [(item as { text: string }).text]
+        : []
+    ))
+    .join('\n');
+}
+
+function parseForegroundContextFromListApps(text: string): { app?: string; windowTitle?: string } {
+  const trimmed = text.trim();
+  if (!trimmed) return {};
+  try {
+    const json = JSON.parse(trimmed) as unknown;
+    if (Array.isArray(json)) {
+      const active = json.find((e) => e && typeof e === 'object' && (e.isActive === true || e.active === true || e.frontmost === true || e.focused === true)) as Record<string, unknown> | undefined;
+      if (active) {
+        return {
+          ...(typeof (active.name ?? active.app ?? active.id) === 'string' ? { app: String(active.name ?? active.app ?? active.id).trim() } : {}),
+          ...(typeof (active.windowTitle ?? active.title ?? active.window) === 'string' ? { windowTitle: String(active.windowTitle ?? active.title ?? active.window).trim() } : {}),
+        };
+      }
+    } else if (json && typeof json === 'object') {
+      const rec = json as Record<string, unknown>;
+      if (typeof (rec.activeApp ?? rec.frontmostApp) === 'string') {
+        return {
+          app: String(rec.activeApp ?? rec.frontmostApp).trim(),
+          ...(typeof (rec.windowTitle ?? rec.activeWindow ?? rec.title) === 'string' ? { windowTitle: String(rec.windowTitle ?? rec.activeWindow ?? rec.title).trim() } : {}),
+        };
+      }
+      if (Array.isArray(rec.apps)) {
+        return parseForegroundContextFromListApps(JSON.stringify(rec.apps));
+      }
+    }
+  } catch {
+    // plain text fallback below
+  }
+  const out: { app?: string; windowTitle?: string } = {};
+  for (const line of trimmed.split(/\r?\n/u).map((l) => l.trim()).filter(Boolean)) {
+    const lower = line.toLowerCase();
+    for (const prefix of ['active app:', 'active_app:', 'frontmost:', 'active:']) {
+      if (lower.startsWith(prefix)) {
+        const val = line.slice(prefix.length).trim();
+        if (val) out.app = val;
+      }
+    }
+    for (const prefix of ['window title:', 'window_title:', 'window:']) {
+      if (lower.startsWith(prefix)) {
+        const val = line.slice(prefix.length).trim();
+        if (val) out.windowTitle = val;
+      }
+    }
+    if (!out.app && line.startsWith('* ')) out.app = line.slice(2).trim();
+  }
+  return out;
+}
+
+function parseForegroundContextFromAppState(text: string): { app?: string; windowTitle?: string } {
+  const trimmed = text.trim();
+  if (!trimmed) return {};
+  try {
+    const json = JSON.parse(trimmed) as unknown;
+    if (json && typeof json === 'object' && !Array.isArray(json)) {
+      const rec = json as Record<string, unknown>;
+      return {
+        ...(typeof (rec.app ?? rec.appName ?? rec.activeApp ?? rec.name) === 'string' ? { app: String(rec.app ?? rec.appName ?? rec.activeApp ?? rec.name).trim() } : {}),
+        ...(typeof (rec.windowTitle ?? rec.window_title ?? rec.window ?? rec.title) === 'string' ? { windowTitle: String(rec.windowTitle ?? rec.window_title ?? rec.window ?? rec.title).trim() } : {}),
+      };
+    }
+  } catch {
+    // plain text fallback below
+  }
+  const out: { app?: string; windowTitle?: string } = {};
+  for (const line of trimmed.split(/\r?\n/u).map((l) => l.trim()).filter(Boolean)) {
+    const lower = line.toLowerCase();
+    for (const prefix of ['active app:', 'app:', 'application:']) {
+      if (!out.app && lower.startsWith(prefix)) out.app = line.slice(prefix.length).trim() || undefined;
+    }
+    for (const prefix of ['window title:', 'window_title:', 'window:']) {
+      if (!out.windowTitle && lower.startsWith(prefix)) out.windowTitle = line.slice(prefix.length).trim() || undefined;
+    }
+  }
+  return out;
+}
+
+async function runActionBatchTool(
+  request: ComputerUseRequest,
+  argsObject: Record<string, unknown>,
+  timeoutMs: number,
+  started: number,
+): Promise<ComputerUseResult> {
+  const deadlineMs = started + timeoutMs;
+  const owner = request.resourceOwner ?? sessionResourceOwnerFromEnv();
+  const steps = Array.isArray(argsObject.steps) ? argsObject.steps as Record<string, unknown>[] : [];
+  const stopOnWindowChange = argsObject.stopOnWindowChange !== false;
+  const expectedApp = optionalStringArg(argsObject, 'expectedApp');
+  const expectedWindowTitle = optionalStringArg(argsObject, 'expectedWindowTitle');
+  const batchApp = optionalStringArg(argsObject, 'app') ?? expectedApp;
+  const returnStateAfter = typeof argsObject.returnStateAfter === 'string' ? argsObject.returnStateAfter : 'app_state';
+  const needGuard = stopOnWindowChange || Boolean(expectedApp) || Boolean(expectedWindowTitle);
+
+  let baseline: { app?: string; windowTitle?: string } | null = null;
+  let latestCtx: { app?: string; windowTitle?: string } = {};
+  let completedSteps = 0;
+  let stoppedEarly = false;
+  let stopReason: string | null = null;
+  let failedStepIndex: number | null = null;
+  let timedOut = false;
+
+  const probeForeground = async (): Promise<{ app?: string; windowTitle?: string }> => {
+    const rem = Math.max(1, deadlineMs - Date.now());
+    const listRaw = await callOpenComputerUseMcpTool('list_apps', {}, rem, owner);
+    const ctx = parseForegroundContextFromListApps(extractMcpTextItems(listRaw));
+    if ((stopOnWindowChange || expectedWindowTitle) && !ctx.windowTitle) {
+      const appName = ctx.app ?? batchApp;
+      if (appName && deadlineMs - Date.now() > 50) {
+        try {
+          const stateRaw = await callOpenComputerUseMcpTool(
+            'get_app_state',
+            { app: appName, text_limit: 400, max_tree_nodes: 30, max_tree_depth: 5 },
+            Math.max(1, deadlineMs - Date.now()),
+            owner,
+          );
+          const stateCtx = parseForegroundContextFromAppState(extractMcpTextItems(stateRaw));
+          if (!ctx.app && stateCtx.app) ctx.app = stateCtx.app;
+          if (!ctx.windowTitle && stateCtx.windowTitle) ctx.windowTitle = stateCtx.windowTitle;
+        } catch {
+          // Best-effort window title probe.
+        }
+      }
+    }
+    return ctx;
+  };
+
+  try {
+    for (let idx = 0; idx < steps.length; idx += 1) {
+      const remMs = deadlineMs - Date.now();
+      if (remMs <= 0) {
+        stoppedEarly = true;
+        timedOut = true;
+        stopReason = 'deadline_exceeded';
+        failedStepIndex = idx;
+        break;
+      }
+      if (needGuard) {
+        const current = await probeForeground();
+        latestCtx = current;
+        if (expectedApp && current.app?.toLowerCase() !== expectedApp.toLowerCase()) {
+          stoppedEarly = true;
+          stopReason = `unexpected_app:expected=${expectedApp},actual=${current.app ?? 'unknown'}`;
+          failedStepIndex = idx;
+          break;
+        }
+        if (expectedWindowTitle && !current.windowTitle?.toLowerCase().includes(expectedWindowTitle.toLowerCase())) {
+          stoppedEarly = true;
+          stopReason = `unexpected_window_title:expected=${expectedWindowTitle},actual=${current.windowTitle ?? 'unknown'}`;
+          failedStepIndex = idx;
+          break;
+        }
+        if (stopOnWindowChange && baseline) {
+          if (baseline.app && current.app?.toLowerCase() !== baseline.app.toLowerCase()) {
+            stoppedEarly = true;
+            stopReason = `window_changed:app:expected=${baseline.app},actual=${current.app ?? 'unknown'}`;
+            failedStepIndex = idx;
+            break;
+          }
+          if (baseline.windowTitle && current.windowTitle !== baseline.windowTitle) {
+            stoppedEarly = true;
+            stopReason = `window_changed:title:expected=${baseline.windowTitle},actual=${current.windowTitle ?? 'unknown'}`;
+            failedStepIndex = idx;
+            break;
+          }
+        }
+        baseline ??= current;
+      }
+
+      const step = steps[idx]!;
+      const stepTool = String(step.tool ?? '');
+      const rawStepArgs = (step.arguments && typeof step.arguments === 'object' && !Array.isArray(step.arguments)
+        ? step.arguments
+        : {}) as Record<string, unknown>;
+      if (stepTool === 'sleep') {
+        const ms = Number(rawStepArgs.ms ?? step.ms);
+        const remSleep = deadlineMs - Date.now();
+        if (remSleep < ms) {
+          await new Promise((r) => setTimeout(r, Math.max(0, remSleep)));
+          stoppedEarly = true;
+          timedOut = true;
+          stopReason = 'deadline_exceeded';
+          failedStepIndex = idx;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, ms));
+        completedSteps += 1;
+        continue;
+      }
+
+      const stepArgs = {
+        ...rawStepArgs,
+        ...(!rawStepArgs.app && (batchApp ?? latestCtx.app) ? { app: batchApp ?? latestCtx.app } : {}),
+      };
+      const parsed = await callOpenComputerUseMcpTool(
+        helperToolName(stepTool),
+        forwardedComputerUseArgs(stepTool, stepArgs),
+        Math.max(1, deadlineMs - Date.now()),
+        owner,
+      );
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (parsed as { isError?: unknown }).isError) {
+        stoppedEarly = true;
+        const detail = extractMcpTextItems(parsed).trim().slice(0, 160) || 'step_failed';
+        stopReason = `step_failed:${idx}:${detail}`;
+        failedStepIndex = idx;
+        break;
+      }
+      completedSteps += 1;
+    }
+
+    const summary = truncateJsonText({
+      ok: !stoppedEarly,
+      stoppedEarly,
+      stopReason,
+      completedSteps,
+      totalSteps: steps.length,
+      failedStepIndex,
+      activeApp: latestCtx.app ?? null,
+      windowTitle: latestCtx.windowTitle ?? null,
+    });
+    const content: ComputerUseContentItem[] = [{ type: 'text', text: summary.text }];
+    let truncated = summary.truncated;
+
+    const remAfter = deadlineMs - Date.now();
+    if (returnStateAfter !== 'none' && !timedOut && remAfter > 100) {
+      try {
+        const stateRaw = await callOpenComputerUseMcpTool(
+          'get_app_state',
+          forwardedComputerUseArgs('get_app_state', {
+            ...(latestCtx.app ?? batchApp ? { app: latestCtx.app ?? batchApp } : {}),
+            ...(argsObject.maxNodes !== undefined ? { maxNodes: argsObject.maxNodes } : {}),
+            ...(argsObject.maxDepth !== undefined ? { maxDepth: argsObject.maxDepth } : {}),
+          }),
+          remAfter,
+          owner,
+        );
+        const normalizedState = await normalizeOpenComputerUseParsedResult('get_app_state', {
+          ...argsObject,
+          includeState: true,
+          ...(returnStateAfter === 'snapshot' ? { includeImage: true } : {}),
+        }, stateRaw);
+        if (!normalizedState.isError) {
+          truncated ||= normalizedState.truncated;
+          content.push(...normalizedState.content);
+        }
+      } catch {
+        // Keep batch summary even if trailing state fetch fails.
+      }
+    }
+
+    return {
+      correlationId: request.correlationId,
+      ok: !stoppedEarly,
+      tool: request.tool,
+      content,
+      durationMs: Date.now() - started,
+      ...(truncated ? { truncated: true } : {}),
+      ...(stoppedEarly ? { error: stopReason ?? 'action_batch_stopped_early', timedOut } : {}),
     };
   } catch (error) {
     const normalized = normalizeError(error instanceof Error ? error.message : String(error), request.tool);
@@ -2824,9 +3328,23 @@ export async function runComputerUseTool(request: ComputerUseRequest): Promise<C
       error: 'arguments_too_large',
     };
   }
+  if (request.arguments !== undefined || request.tool === 'action_batch' || request.tool === 'browser_batch') {
+    const argsValidation = validateComputerUseArguments(request.tool, request.arguments);
+    if (!argsValidation.ok) {
+      return {
+        correlationId: request.correlationId,
+        ok: false,
+        tool: request.tool,
+        content: [],
+        durationMs: Date.now() - started,
+        error: argsValidation.error,
+      };
+    }
+  }
 
   if (request.tool === 'shell_session1') return runShellSession1(request, timeoutMs, started);
   if (isBrowserUseTool(request.tool)) return runBrowserUseTool(request, timeoutMs, started);
+  if (request.tool === 'action_batch') return runActionBatchTool(request, argsObject, timeoutMs, started);
 
   if (request.tool === 'drag' && argsObject.duration_ms !== undefined) {
     const durationMs = argsObject.duration_ms;
@@ -2971,6 +3489,42 @@ export async function runComputerUseTool(request: ComputerUseRequest): Promise<C
         error: normalized.error,
         ...(normalizedResult.truncated || normalized.truncated ? { truncated: true } : {}),
       };
+    }
+    const returnStateAfter = typeof argsObject.returnStateAfter === 'string' ? argsObject.returnStateAfter : 'none';
+    const hasRichStateText = normalizedResult.content.some((item) => (
+      item.type === 'text' && typeof item.text === 'string'
+      && (item.text.includes('\n') || item.text.trim().startsWith('{') || item.text.trim().startsWith('[') || item.text.length > 80)
+    ));
+    const hasImage = normalizedResult.content.some((item) => item.type === 'image');
+    const needFollowUp = isActionTool(request.tool)
+      && returnStateAfter !== 'none'
+      && (!hasRichStateText || (returnStateAfter === 'snapshot' && !hasImage));
+    const remMs = timeoutMs - (Date.now() - started);
+    if (needFollowUp && remMs > 100) {
+      try {
+        const owner = request.resourceOwner ?? sessionResourceOwnerFromEnv();
+        const stateRaw = await callOpenComputerUseMcpTool(
+          'get_app_state',
+          forwardedComputerUseArgs('get_app_state', {
+            ...(typeof argsObject.app === 'string' && argsObject.app.trim() ? { app: argsObject.app.trim() } : {}),
+            ...(argsObject.maxNodes !== undefined ? { maxNodes: argsObject.maxNodes } : {}),
+            ...(argsObject.maxDepth !== undefined ? { maxDepth: argsObject.maxDepth } : {}),
+          }),
+          remMs,
+          owner,
+        );
+        const stateNorm = await normalizeOpenComputerUseParsedResult('get_app_state', {
+          ...argsObject,
+          includeState: true,
+          ...(returnStateAfter === 'snapshot' ? { includeImage: true } : {}),
+        }, stateRaw);
+        if (!stateNorm.isError) {
+          normalizedResult.content.push(...stateNorm.content);
+          normalizedResult.truncated ||= stateNorm.truncated;
+        }
+      } catch {
+        // Action already completed; ignore optional post-action state error.
+      }
     }
     return {
       correlationId: request.correlationId,

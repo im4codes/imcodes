@@ -19,6 +19,7 @@ export const COMPUTER_USE_TOOLS = [
   'type_text',
   'press_key',
   'set_value',
+  'action_batch',
   'shell_session1',
   'browser_open',
   'browser_navigate',
@@ -27,6 +28,7 @@ export const COMPUTER_USE_TOOLS = [
   'browser_fill',
   'browser_press',
   'browser_evaluate',
+  'browser_batch',
   'browser_close',
 ] as const;
 
@@ -82,6 +84,42 @@ export const COMPUTER_USE_MAX_ERROR_BYTES = 8 * 1024;
 /** Optional cursor travel duration for coordinate drag actions. */
 export const COMPUTER_USE_DRAG_DURATION_MIN_MS = 100;
 export const COMPUTER_USE_DRAG_DURATION_MAX_MS = 20_000;
+/** Bounded fast-control batch limits and defaults (OCU 2.0). */
+export const COMPUTER_USE_ACTION_BATCH_MAX_STEPS = 12;
+export const COMPUTER_USE_BROWSER_BATCH_MAX_STEPS = 16;
+export const COMPUTER_USE_BATCH_SLEEP_MIN_MS = 10;
+export const COMPUTER_USE_BATCH_SLEEP_MAX_MS = 2_000;
+export const COMPUTER_USE_BROWSER_WAIT_MIN_MS = 100;
+export const COMPUTER_USE_BROWSER_WAIT_MAX_MS = 10_000;
+export const COMPUTER_USE_BROWSER_WAIT_DEFAULT_MS = 3_000;
+export const COMPUTER_USE_ACTION_BATCH_ALLOWED_STEP_TOOLS = [
+  'click',
+  'perform_secondary_action',
+  'scroll',
+  'drag',
+  'type_text',
+  'press_key',
+  'set_value',
+  'sleep',
+] as const;
+export const COMPUTER_USE_BROWSER_BATCH_ALLOWED_STEP_TOOLS = [
+  'browser_navigate',
+  'browser_wait_for',
+  'browser_click',
+  'browser_fill',
+  'browser_press',
+  'browser_evaluate',
+  'sleep',
+] as const;
+export const COMPUTER_USE_POST_STATE_MODES = ['none', 'app_state', 'snapshot'] as const;
+export type ComputerUsePostStateMode = (typeof COMPUTER_USE_POST_STATE_MODES)[number];
+/** Recommended reasoning effort and low-tier subscription models for OCU GUI loops (zero extra API cost). */
+export const COMPUTER_USE_DEFAULT_MODEL_EFFORT = 'low' as const;
+export const COMPUTER_USE_RECOMMENDED_SUBSCRIPTION_LOW_MODELS = {
+  'agy-sdk': 'gemini-4-hydrogen-low',
+  'claude-code-sdk': 'haiku',
+  'codex-sdk': 'terra',
+} as const;
 export const COMPUTER_USE_IMAGE_MIME_TYPES = ['image/png', 'image/jpeg', 'image/webp'] as const;
 export const COMPUTER_USE_HTTP_PROTOCOL = 'imcodes.computer_use.http.v1' as const;
 export const COMPUTER_USE_HTTP_ENVELOPE_VERSION = 1 as const;
@@ -198,6 +236,184 @@ const COMPUTER_USE_RESULT_KEYS = new Set(['type', 'correlationId', 'ok', 'tool',
 const COMPUTER_USE_HTTP_ENVELOPE_KEYS = new Set(['protocol', 'version', 'outcome', 'result', 'reason']);
 const COMPUTER_USE_HTTP_REASONS: ReadonlySet<string> = new Set(Object.values(COMPUTER_USE_HTTP_REASON));
 
+const DESKTOP_ACTION_TOOLS = new Set<string>([
+  'click',
+  'perform_secondary_action',
+  'scroll',
+  'drag',
+  'type_text',
+  'press_key',
+  'set_value',
+  'action_batch',
+]);
+
+const BROWSER_POST_SNAPSHOT_TOOLS = new Set<string>([
+  'browser_open',
+  'browser_navigate',
+  'browser_click',
+  'browser_fill',
+  'browser_press',
+  'browser_evaluate',
+  'browser_batch',
+]);
+
+export function isBrowserComputerUseTool(tool: string): boolean {
+  return tool.startsWith('browser_');
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function validateSleepStep(step: Record<string, unknown>, stepArgs: Record<string, unknown>, index: number): string | null {
+  const argsMs = stepArgs.ms;
+  const topMs = step.ms;
+  if (argsMs !== undefined && topMs !== undefined && argsMs !== topMs) {
+    return `invalid_sleep_ms:${index}`;
+  }
+  const ms = argsMs !== undefined ? argsMs : topMs;
+  if (typeof ms !== 'number'
+    || !Number.isInteger(ms)
+    || ms < COMPUTER_USE_BATCH_SLEEP_MIN_MS
+    || ms > COMPUTER_USE_BATCH_SLEEP_MAX_MS) {
+    return `invalid_sleep_ms:${index}`;
+  }
+  return null;
+}
+
+export function validateComputerUseArguments(
+  tool: ComputerUseToolName,
+  args: Record<string, unknown> | undefined,
+): ValidationResult<Record<string, unknown> | undefined> {
+  if (args === undefined) {
+    if (tool === 'action_batch' || tool === 'browser_batch') {
+      return { ok: false, error: 'invalid_steps' };
+    }
+    return { ok: true, value: undefined };
+  }
+
+  if (args.returnStateAfter !== undefined) {
+    if (!DESKTOP_ACTION_TOOLS.has(tool)
+      || typeof args.returnStateAfter !== 'string'
+      || !(COMPUTER_USE_POST_STATE_MODES as readonly string[]).includes(args.returnStateAfter)) {
+      return { ok: false, error: 'invalid_returnStateAfter' };
+    }
+  }
+  if (args.returnSnapshotAfter !== undefined) {
+    if (!BROWSER_POST_SNAPSHOT_TOOLS.has(tool) || typeof args.returnSnapshotAfter !== 'boolean') {
+      return { ok: false, error: 'invalid_returnSnapshotAfter' };
+    }
+  }
+
+  if (tool === 'action_batch') {
+    if (args.stopOnWindowChange !== undefined && typeof args.stopOnWindowChange !== 'boolean') {
+      return { ok: false, error: 'invalid_stopOnWindowChange' };
+    }
+    if (args.expectedApp !== undefined && !isNonEmptyString(args.expectedApp)) {
+      return { ok: false, error: 'invalid_expectedApp' };
+    }
+    if (args.expectedWindowTitle !== undefined && !isNonEmptyString(args.expectedWindowTitle)) {
+      return { ok: false, error: 'invalid_expectedWindowTitle' };
+    }
+    if (args.app !== undefined && !isNonEmptyString(args.app)) {
+      return { ok: false, error: 'invalid_app' };
+    }
+    if (!Array.isArray(args.steps)
+      || args.steps.length === 0
+      || args.steps.length > COMPUTER_USE_ACTION_BATCH_MAX_STEPS) {
+      return { ok: false, error: 'invalid_steps' };
+    }
+    for (let i = 0; i < args.steps.length; i += 1) {
+      const step = args.steps[i];
+      if (!isRecord(step)) return { ok: false, error: `invalid_step:${i}` };
+      if (typeof step.tool !== 'string'
+        || !(COMPUTER_USE_ACTION_BATCH_ALLOWED_STEP_TOOLS as readonly string[]).includes(step.tool)) {
+        return { ok: false, error: `invalid_step_tool:${i}` };
+      }
+      if (step.arguments !== undefined && !isRecord(step.arguments)) {
+        return { ok: false, error: `invalid_step_arguments:${i}` };
+      }
+      const stepArgs = isRecord(step.arguments) ? step.arguments : {};
+      if (step.tool === 'sleep') {
+        const sleepErr = validateSleepStep(step, stepArgs, i);
+        if (sleepErr) return { ok: false, error: sleepErr };
+      } else if (step.tool === 'drag' && stepArgs.duration_ms !== undefined) {
+        const d = stepArgs.duration_ms;
+        if (typeof d !== 'number'
+          || !Number.isInteger(d)
+          || d < COMPUTER_USE_DRAG_DURATION_MIN_MS
+          || d > COMPUTER_USE_DRAG_DURATION_MAX_MS) {
+          return { ok: false, error: `invalid_drag_duration_ms:${i}` };
+        }
+      }
+    }
+  } else if (tool === 'browser_batch') {
+    if (args.cdpEndpoint !== undefined && !isNonEmptyString(args.cdpEndpoint)) {
+      return { ok: false, error: 'invalid_cdpEndpoint' };
+    }
+    if (args.url !== undefined && !isNonEmptyString(args.url)) {
+      return { ok: false, error: 'invalid_url' };
+    }
+    if (!Array.isArray(args.steps)
+      || args.steps.length === 0
+      || args.steps.length > COMPUTER_USE_BROWSER_BATCH_MAX_STEPS) {
+      return { ok: false, error: 'invalid_steps' };
+    }
+    for (let i = 0; i < args.steps.length; i += 1) {
+      const step = args.steps[i];
+      if (!isRecord(step)) return { ok: false, error: `invalid_step:${i}` };
+      if (typeof step.tool !== 'string'
+        || !(COMPUTER_USE_BROWSER_BATCH_ALLOWED_STEP_TOOLS as readonly string[]).includes(step.tool)) {
+        return { ok: false, error: `invalid_step_tool:${i}` };
+      }
+      if (step.arguments !== undefined && !isRecord(step.arguments)) {
+        return { ok: false, error: `invalid_step_arguments:${i}` };
+      }
+      const stepArgs = isRecord(step.arguments) ? step.arguments : {};
+      if (step.tool === 'sleep') {
+        const sleepErr = validateSleepStep(step, stepArgs, i);
+        if (sleepErr) return { ok: false, error: sleepErr };
+      } else if (step.tool === 'browser_wait_for') {
+        if (!isNonEmptyString(stepArgs.selector) && !isNonEmptyString(stepArgs.text)) {
+          return { ok: false, error: `invalid_wait_target:${i}` };
+        }
+        if (stepArgs.timeoutMs !== undefined) {
+          const wt = stepArgs.timeoutMs;
+          if (typeof wt !== 'number'
+            || !Number.isInteger(wt)
+            || wt < COMPUTER_USE_BROWSER_WAIT_MIN_MS
+            || wt > COMPUTER_USE_BROWSER_WAIT_MAX_MS) {
+            return { ok: false, error: `invalid_wait_timeoutMs:${i}` };
+          }
+        }
+        if (stepArgs.pollIntervalMs !== undefined) {
+          const pi = stepArgs.pollIntervalMs;
+          if (typeof pi !== 'number' || !Number.isInteger(pi) || pi < 25 || pi > 1_000) {
+            return { ok: false, error: `invalid_wait_pollIntervalMs:${i}` };
+          }
+        }
+      } else if (step.tool === 'browser_navigate') {
+        if (!isNonEmptyString(stepArgs.url)) return { ok: false, error: `invalid_step_url:${i}` };
+      } else if (step.tool === 'browser_click') {
+        if (!isNonEmptyString(stepArgs.selector) && !isNonEmptyString(stepArgs.text)) {
+          return { ok: false, error: `invalid_step_target:${i}` };
+        }
+      } else if (step.tool === 'browser_fill') {
+        if (typeof stepArgs.value !== 'string'
+          || (!isNonEmptyString(stepArgs.selector) && !isNonEmptyString(stepArgs.text))) {
+          return { ok: false, error: `invalid_step_fill:${i}` };
+        }
+      } else if (step.tool === 'browser_press') {
+        if (!isNonEmptyString(stepArgs.key)) return { ok: false, error: `invalid_step_key:${i}` };
+      } else if (step.tool === 'browser_evaluate') {
+        if (!isNonEmptyString(stepArgs.script)) return { ok: false, error: `invalid_step_script:${i}` };
+      }
+    }
+  }
+
+  return { ok: true, value: args };
+}
+
 export function validateComputerUseFrame(raw: unknown): ValidationResult<ComputerUseFrame> {
   if (!isRecord(raw)) return { ok: false, error: 'not_object' };
   for (const key of Object.keys(raw)) if (!COMPUTER_USE_REQUEST_KEYS.has(key)) return { ok: false, error: `unknown_field:${key}` };
@@ -206,6 +422,8 @@ export function validateComputerUseFrame(raw: unknown): ValidationResult<Compute
   if (!isComputerUseTool(raw.tool)) return { ok: false, error: 'invalid_tool' };
   if (raw.arguments !== undefined && !isRecord(raw.arguments)) return { ok: false, error: 'invalid_arguments' };
   if (raw.arguments !== undefined && utf8ByteLength(JSON.stringify(raw.arguments)) > COMPUTER_USE_MAX_ARGUMENT_BYTES) return { ok: false, error: 'arguments_too_large' };
+  const argsCheck = validateComputerUseArguments(raw.tool, raw.arguments);
+  if (!argsCheck.ok) return argsCheck;
   const timeoutMs = raw.timeoutMs;
   const maxTimeoutMs = computerUseMaxTimeoutMs(raw.tool);
   if (timeoutMs !== undefined
@@ -311,6 +529,8 @@ export function computerUseDocs(topic: ComputerUseDocTopic): string {
       return [
         'Computer Use controls GUI apps either on the current full imcodes daemon host (machine=local) or on a controlled machine through a typed helper running in the active user desktop session.',
         'The agent never receives shell access for this surface: call computer_use_call with one named tool and JSON arguments.',
+        'OCU 2.0 runs strictly on existing user subscriptions with zero per-usage Realtime/Live video API fees. Default the OCU vision/control loop to low reasoning effort (effort="low") and lightweight subscription models: agy-sdk gemini-4-hydrogen-low (hy low), claude-code-sdk haiku with low reasoning effort (haiku low), or codex-sdk terra with low reasoning effort (terra low).',
+        'Keep only a sliding 1-2 recent compressed states/frames in context and combine action+observe into a single turn via returnStateAfter / returnSnapshotAfter, action_batch, and browser_batch.',
         'A request that names a CLI, executable, script, terminal command, or shell operation is not a GUI request. Route it through exec_remote for session-0/SYSTEM, or through shell_session1 only when it genuinely requires the active signed-in user session; never select OCU merely because the target is a Windows machine.',
         'An OCU/helper error proves that the GUI route failed, not that the machine is unauthorized or uncontrollable. If the original intent is a shell command and exec_remote is authorized, use that correct route rather than reporting an authorization refusal.',
         'Target controlled machines use their canonical 10-digit nodeId or complete ^^(nodeId) marker. A deprecated noncanonical legacy ref_name remains accepted only for migration compatibility. When the message already contains a marker, pass either form without calling list_machines first; use list_machines only for discovery or an explicit status request. On full imcodes daemons, machine=local/localhost/self/this controls the daemon host directly. Results are bounded text/image MCP-style content.',
@@ -322,11 +542,13 @@ export function computerUseDocs(topic: ComputerUseDocTopic): string {
         'Recommended workflow:',
         '1. Use machine=local/localhost/self/this for this daemon host. For a controlled node, pass its canonical 10-digit nodeId or complete ^^(nodeId) marker directly; a deprecated noncanonical legacy ref_name is compatibility-only. Call list_machines only when no exact target is available or the user asks for status.',
         '2. Classify intent before selecting a tool: executable/CLI/script/terminal work uses exec_remote (SYSTEM/session 0), or shell_session1 only for required active-user semantics. Use OCU only for actual GUI interaction.',
-        '3. computer_use_docs for the relevant topic/tool details only.',
-        '4. computer_use_call tool=list_apps to discover app ids.',
-        '5. For semantic observation, call computer_use_call tool=accessibility_tree with an app id. For element/index actions, call tool=get_app_state first to discover stable element indexes; pure coordinate click can use the fast path directly when the target is known.',
-        '6. Prefer element/index based actions when precision matters; use coordinate actions for low-latency direct control and verify when needed.',
-        '7. For web pages, prefer browser_* tools and pull computer_use_docs topic=browser only when browser automation details are needed.',
+        `3. Run OCU visual/control turns on your existing subscription with reasoning effort=${COMPUTER_USE_DEFAULT_MODEL_EFFORT} (agy-sdk: ${COMPUTER_USE_RECOMMENDED_SUBSCRIPTION_LOW_MODELS['agy-sdk']}, claude-code-sdk: ${COMPUTER_USE_RECOMMENDED_SUBSCRIPTION_LOW_MODELS['claude-code-sdk']} low, codex-sdk: ${COMPUTER_USE_RECOMMENDED_SUBSCRIPTION_LOW_MODELS['codex-sdk']} low) and retain only the newest 1-2 compact states/screenshots.`,
+        '4. computer_use_docs for the relevant topic/tool details only.',
+        '5. computer_use_call tool=list_apps to discover app ids.',
+        '6. For semantic observation, call computer_use_call tool=accessibility_tree with an app id. For element/index actions, call tool=get_app_state first to discover stable element indexes; pure coordinate click can use the fast path directly when the target is known.',
+        '7. When performing a known deterministic sequence on the ALREADY VISIBLE window or page (e.g. multi-field form fill, click+type+Enter, or browser_wait_for -> browser_fill -> browser_click), prefer action_batch or browser_batch with returnStateAfter="app_state" / returnSnapshotAfter=true so observe+act completes in fewer rounds. NEVER blindly batch coordinates across unshown/unknown pages.',
+        '8. For single-step GUI actions that transition UI, pass returnStateAfter="app_state" (desktop) or returnSnapshotAfter=true (browser) instead of issuing a separate observe call.',
+        '9. For web pages, prefer browser_* / browser_batch tools and pull computer_use_docs topic=browser only when browser automation details are needed.',
       ].join('\n');
     case 'tools':
       return [
@@ -337,8 +559,9 @@ export function computerUseDocs(topic: ComputerUseDocTopic): string {
         'accessibility_tree: read-only semantic UI observation through the signed helper accessibility tree (AX on macOS, UI Automation on Windows, AT-SPI when available). It is an explicit alias of get_app_state; permissions or unsupported platforms return an actionable error and do not affect screenshot/input tools.',
         `click, perform_secondary_action, scroll, drag: pointer/UI actions. On Windows, coordinate drag accepts optional duration_ms=${COMPUTER_USE_DRAG_DURATION_MIN_MS}..${COMPUTER_USE_DRAG_DURATION_MAX_MS} for cursor travel duration; omit it for normal speed.`,
         'type_text, press_key, set_value: keyboard/value actions.',
+        `action_batch: fail-closed desktop batch (1..${COMPUTER_USE_ACTION_BATCH_MAX_STEPS} steps). Allowed step tools: ${COMPUTER_USE_ACTION_BATCH_ALLOWED_STEP_TOOLS.join(', ')} (sleep ms=${COMPUTER_USE_BATCH_SLEEP_MIN_MS}..${COMPUTER_USE_BATCH_SLEEP_MAX_MS}; shell_session1 and nested batches forbidden). Checks stopOnWindowChange (default true) and optional expectedApp/expectedWindowTitle before every step and aborts remaining steps immediately on window change or failure, returning stoppedEarly/stopReason/completedSteps/failedStepIndex plus trailing state when returnStateAfter="app_state" (default) or "snapshot" (or "none"). Older edge helpers without batch support return an unknown-tool error cleanly; fall back to single-step tools there.`,
         'Arguments are open-computer-use-compatible. Call accessibility_tree or get_app_state first to find app ids and element indexes; only displayed element indexes are safe to reuse. If a target was omitted, narrow the app/window or increase maxNodes and refresh state. Pure coordinate click may skip state and uses a Windows fast path when possible.',
-        'Action results omit screenshots and full UI state by default for low-latency control. Pass arguments.includeState=true to return state text, or includeImage=true to request a compressed image; optional imageFormat=jpeg|webp|png, imageQuality=1..100, imageMaxWidth=320..3840.',
+        'Single-step desktop actions omit screenshots and full UI state by default (returnStateAfter="none") for low-latency control. Pass arguments.returnStateAfter="app_state"|"snapshot" (or includeState=true / includeImage=true; optional imageFormat=jpeg|webp|png, imageQuality=1..100, imageMaxWidth=320..3840) to return the post-action state in the same response.',
         `GUI and browser methods keep the ${COMPUTER_USE_MIN_TIMEOUT_MS.toLocaleString('en-US')}..${COMPUTER_USE_MAX_TIMEOUT_MS.toLocaleString('en-US')} ms timeout range; only shell_session1 permits up to ${COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS.toLocaleString('en-US')} ms (defaults to ${COMPUTER_USE_SHELL_SESSION1_DEFAULT_TIMEOUT_MS.toLocaleString('en-US')} ms).`,
         `exec_remote accepts timeoutMs=${REMOTE_EXEC_MIN_TIMEOUT_MS}..${REMOTE_EXEC_MAX_TIMEOUT_MS} ms and rejects the unknown timeout field. Also self-limit the command inside command with the target shell/platform timeout facility (for example GNU timeout 30s command).`,
       ].join('\n');
@@ -347,10 +570,12 @@ export function computerUseDocs(topic: ComputerUseDocTopic): string {
         'Browser control uses Chrome DevTools Protocol (CDP), the mature browser automation protocol used by Chrome/Edge tooling, and is more deterministic for web pages than screen coordinates.',
         'For the current daemon host use computer_use_call with machine=local. browser_* is IM.codes\' built-in CDP path, separate from the integrated Open Computer Use desktop-app path; do not replace it with shell-launched Playwright.',
         'Use browser_open first with url. Optional arguments: channel=chrome|msedge|chromium, executablePath, headless=true|false, noSandbox=false, cdpEndpoint to attach to an existing browser target websocket.',
-        'Then use browser_navigate, browser_snapshot, browser_click, browser_fill, browser_press, browser_evaluate, browser_close.',
+        'Then use browser_navigate, browser_snapshot, browser_click, browser_fill, browser_press, browser_evaluate, browser_batch, browser_close.',
+        `browser_batch: execute 1..${COMPUTER_USE_BROWSER_BATCH_MAX_STEPS} deterministic browser steps over a single persistent CDP WebSocket connection. Allowed step tools: ${COMPUTER_USE_BROWSER_BATCH_ALLOWED_STEP_TOOLS.join(', ')} (sleep ms=${COMPUTER_USE_BATCH_SLEEP_MIN_MS}..${COMPUTER_USE_BATCH_SLEEP_MAX_MS}; browser_wait_for waits for CSS selector or text up to timeoutMs=${COMPUTER_USE_BROWSER_WAIT_MIN_MS}..${COMPUTER_USE_BROWSER_WAIT_MAX_MS}, default ${COMPUTER_USE_BROWSER_WAIT_DEFAULT_MS} ms). Stops immediately fail-closed on first wait timeout or step failure and returns a single trailing browser_snapshot when returnSnapshotAfter=true (default true; optionally includeImage=true within byte caps).`,
+        'Single-step browser actions (browser_click, browser_fill, browser_press, browser_evaluate) keep returnSnapshotAfter=false by default for backwards compatibility; pass returnSnapshotAfter=true to fold the post-action snapshot into the same call.',
         'Every browser snapshot includes automation.cdpEndpoint, cdpHost, and cdpPort. A local Python/Node script may attach to that loopback CDP endpoint (for example Playwright connect_over_cdp) to run complex logic against the same browser instance instead of launching another browser.',
         'The daemon-managed endpoint listens on 127.0.0.1 only. Coordinate MCP browser calls and external scripts so they do not race, and do not terminate the shared browser until the task is finished.',
-        'Selectors are CSS selectors first. For click/fill, the text argument performs visible-text matching; selector falls back to visible-text matching when CSS finds nothing or is invalid, including a text= prefix. Prefer stable CSS selectors. Failures are classified as invalid_selector, element_not_found, or page_exception with a bounded real cause.',
+        'Selectors are CSS selectors first. For click/fill/wait, the text argument performs visible-text matching; selector falls back to visible-text matching when CSS finds nothing or is invalid, including a text= prefix. Prefer stable CSS selectors. Failures are classified as invalid_selector, element_not_found, or page_exception with a bounded real cause.',
         'Linux without DISPLAY/WAYLAND defaults to headless and uses no-sandbox/dev-shm-safe flags unless noSandbox=false is passed.',
         'browser_open, browser_navigate, and browser_snapshot return url/title, bounded visible text, and common links/buttons/inputs. Pass includeImage=true only when visual evidence is needed; the optional viewport screenshot is delivered as model-visible image content.',
         'Search fallback: Bing /search?q=<keywords>; then Google or DuckDuckGo.',
@@ -368,6 +593,8 @@ export function computerUseDocs(topic: ComputerUseDocTopic): string {
     case 'safety':
       return [
         'Ask the user before destructive or externally visible actions such as sending messages, deleting data, purchases, or changing account/security settings.',
+        'Never blindly queue coordinate clicks across unshown pages or modal dialogs. Batch only deterministic actions on the already-visible screen, leave stopOnWindowChange=true (and set expectedApp/expectedWindowTitle when targeting a specific window), and check the trailing returnStateAfter / returnSnapshotAfter state before continuing.',
+        'action_batch and browser_batch are GUI_INPUT (execute-class) actions, not read-only; shell_session1 and nested batches are rejected inside action_batch, overall timeoutMs deadline cuts off slow steps, and server audit logs hash/redact all step text/value/script inputs without storing plaintext.',
         `Shell is intentionally split: exec_remote is session-0/SYSTEM; shell_session1 is active-user/session-1. Both are explicit typed methods with bounded JSON arguments/results. exec_remote accepts timeoutMs=${REMOTE_EXEC_MIN_TIMEOUT_MS}..${REMOTE_EXEC_MAX_TIMEOUT_MS} ms and rejects timeout; also put a shell-native timeout in command so the command self-limits.`,
         'If the UI state is ambiguous, call accessibility_tree or get_app_state again instead of guessing.',
       ].join('\n');

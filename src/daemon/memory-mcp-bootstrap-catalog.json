@@ -5104,6 +5104,7 @@
               "type_text",
               "press_key",
               "set_value",
+              "action_batch",
               "shell_session1",
               "browser_open",
               "browser_navigate",
@@ -5112,11 +5113,12 @@
               "browser_fill",
               "browser_press",
               "browser_evaluate",
+              "browser_batch",
               "browser_close"
             ]
           },
           "arguments": {
-            "description": "Drag duration_ms=100..20000.",
+            "description": "Drag 100..20000ms; batch<=12/16.",
             "type": "object",
             "propertyNames": {
               "type": "string"
@@ -5124,7 +5126,7 @@
             "additionalProperties": {}
           },
           "timeoutMs": {
-            "description": "GUI<=120000, shell_session1<=3600000.",
+            "description": "GUI<=120000, shell<=3600000.",
             "type": "integer",
             "minimum": 1000,
             "maximum": 3600000
@@ -5177,6 +5179,7 @@
                   "type_text",
                   "press_key",
                   "set_value",
+                  "action_batch",
                   "shell_session1",
                   "browser_open",
                   "browser_navigate",
@@ -5185,6 +5188,7 @@
                   "browser_fill",
                   "browser_press",
                   "browser_evaluate",
+                  "browser_batch",
                   "browser_close"
                 ]
               },

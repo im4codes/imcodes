@@ -60,6 +60,7 @@ pub const COMPUTER_USE_TOOLS: &[&str] = &[
     "type_text",
     "press_key",
     "set_value",
+    "action_batch",
     "shell_session1",
     "browser_open",
     "browser_navigate",
@@ -68,8 +69,17 @@ pub const COMPUTER_USE_TOOLS: &[&str] = &[
     "browser_fill",
     "browser_press",
     "browser_evaluate",
+    "browser_batch",
     "browser_close",
 ];
+
+pub const COMPUTER_USE_ACTION_BATCH_MAX_STEPS: usize = 12;
+pub const COMPUTER_USE_BROWSER_BATCH_MAX_STEPS: usize = 16;
+pub const COMPUTER_USE_BATCH_SLEEP_MIN_MS: u64 = 10;
+pub const COMPUTER_USE_BATCH_SLEEP_MAX_MS: u64 = 2_000;
+pub const COMPUTER_USE_BROWSER_WAIT_MIN_MS: u64 = 100;
+pub const COMPUTER_USE_BROWSER_WAIT_MAX_MS: u64 = 10_000;
+pub const COMPUTER_USE_BROWSER_WAIT_DEFAULT_MS: u64 = 3_000;
 
 fn is_computer_use_tool(tool: &str) -> bool {
     COMPUTER_USE_TOOLS.contains(&tool)
@@ -85,6 +95,7 @@ fn is_browser_tool(tool: &str) -> bool {
             | "browser_fill"
             | "browser_press"
             | "browser_evaluate"
+            | "browser_batch"
             | "browser_close"
     )
 }
@@ -100,6 +111,243 @@ fn is_action_tool(tool: &str) -> bool {
             | "press_key"
             | "set_value"
     )
+}
+
+fn is_action_batch_step_tool(tool: &str) -> bool {
+    is_action_tool(tool) || tool == "sleep"
+}
+
+fn is_browser_batch_step_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "browser_navigate"
+            | "browser_wait_for"
+            | "browser_click"
+            | "browser_fill"
+            | "browser_press"
+            | "browser_evaluate"
+            | "sleep"
+    )
+}
+
+fn parse_return_state_after<'a>(
+    args: &'a Map<String, Value>,
+    default_mode: &'a str,
+) -> Result<&'a str, &'static str> {
+    match args.get("returnStateAfter") {
+        None => Ok(default_mode),
+        Some(Value::String(s)) if matches!(s.as_str(), "none" | "app_state" | "snapshot") => {
+            Ok(s.as_str())
+        }
+        Some(_) => Err("invalid_returnStateAfter"),
+    }
+}
+
+fn parse_return_snapshot_after(
+    args: &Map<String, Value>,
+    default_value: bool,
+) -> Result<bool, &'static str> {
+    match args.get("returnSnapshotAfter") {
+        None => Ok(default_value),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err("invalid_returnSnapshotAfter"),
+    }
+}
+
+fn validate_sleep_ms(step: &Map<String, Value>, step_args: &Map<String, Value>) -> Result<u64, &'static str> {
+    let args_ms = step_args.get("ms");
+    let top_ms = step.get("ms");
+    if let (Some(a), Some(t)) = (args_ms, top_ms) {
+        if a != t {
+            return Err("invalid_sleep_ms");
+        }
+    }
+    let raw = args_ms.or(top_ms).ok_or("invalid_sleep_ms")?;
+    let Some(ms) = raw.as_u64() else {
+        return Err("invalid_sleep_ms");
+    };
+    if raw.as_f64().is_none() || !(COMPUTER_USE_BATCH_SLEEP_MIN_MS..=COMPUTER_USE_BATCH_SLEEP_MAX_MS).contains(&ms) {
+        return Err("invalid_sleep_ms");
+    }
+    Ok(ms)
+}
+
+fn validate_computer_use_arguments(
+    tool: &str,
+    args: &Map<String, Value>,
+) -> Result<(), &'static str> {
+    if let Some(raw_mode) = args.get("returnStateAfter") {
+        if !(is_action_tool(tool) || tool == "action_batch") {
+            return Err("invalid_returnStateAfter");
+        }
+        if !matches!(
+            raw_mode.as_str(),
+            Some("none" | "app_state" | "snapshot")
+        ) {
+            return Err("invalid_returnStateAfter");
+        }
+    }
+    if let Some(raw_snap) = args.get("returnSnapshotAfter") {
+        let allowed = matches!(
+            tool,
+            "browser_open"
+                | "browser_navigate"
+                | "browser_click"
+                | "browser_fill"
+                | "browser_press"
+                | "browser_evaluate"
+                | "browser_batch"
+        );
+        if !allowed || !raw_snap.is_boolean() {
+            return Err("invalid_returnSnapshotAfter");
+        }
+    }
+
+    if tool == "action_batch" {
+        if let Some(v) = args.get("stopOnWindowChange") {
+            if !v.is_boolean() {
+                return Err("invalid_stopOnWindowChange");
+            }
+        }
+        for key in ["expectedApp", "expectedWindowTitle", "app"] {
+            if let Some(v) = args.get(key) {
+                if !v.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                    return Err("invalid_arguments");
+                }
+            }
+        }
+        let Some(steps) = args.get("steps").and_then(|v| v.as_array()) else {
+            return Err("invalid_steps");
+        };
+        if steps.is_empty() || steps.len() > COMPUTER_USE_ACTION_BATCH_MAX_STEPS {
+            return Err("invalid_steps");
+        }
+        for step_val in steps {
+            let Some(step) = step_val.as_object() else {
+                return Err("invalid_step");
+            };
+            let Some(step_tool) = step.get("tool").and_then(|v| v.as_str()) else {
+                return Err("invalid_step_tool");
+            };
+            if !is_action_batch_step_tool(step_tool) {
+                return Err("invalid_step_tool");
+            }
+            let empty = Map::new();
+            let step_args = match step.get("arguments") {
+                None => &empty,
+                Some(Value::Object(m)) => m,
+                Some(_) => return Err("invalid_step_arguments"),
+            };
+            if step_tool == "sleep" {
+                let _ = validate_sleep_ms(step, step_args)?;
+            } else if step_tool == "drag" {
+                if let Some(d_val) = step_args.get("duration_ms") {
+                    let Some(d) = d_val.as_i64() else {
+                        return Err("invalid_drag_duration_ms");
+                    };
+                    if !(COMPUTER_USE_DRAG_DURATION_MIN_MS..=COMPUTER_USE_DRAG_DURATION_MAX_MS)
+                        .contains(&d)
+                    {
+                        return Err("invalid_drag_duration_ms");
+                    }
+                }
+            }
+        }
+    } else if tool == "browser_batch" {
+        for key in ["cdpEndpoint", "url"] {
+            if let Some(v) = args.get(key) {
+                if !v.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                    return Err("invalid_arguments");
+                }
+            }
+        }
+        let Some(steps) = args.get("steps").and_then(|v| v.as_array()) else {
+            return Err("invalid_steps");
+        };
+        if steps.is_empty() || steps.len() > COMPUTER_USE_BROWSER_BATCH_MAX_STEPS {
+            return Err("invalid_steps");
+        }
+        for step_val in steps {
+            let Some(step) = step_val.as_object() else {
+                return Err("invalid_step");
+            };
+            let Some(step_tool) = step.get("tool").and_then(|v| v.as_str()) else {
+                return Err("invalid_step_tool");
+            };
+            if !is_browser_batch_step_tool(step_tool) {
+                return Err("invalid_step_tool");
+            }
+            let empty = Map::new();
+            let step_args = match step.get("arguments") {
+                None => &empty,
+                Some(Value::Object(m)) => m,
+                Some(_) => return Err("invalid_step_arguments"),
+            };
+            match step_tool {
+                "sleep" => {
+                    let _ = validate_sleep_ms(step, step_args)?;
+                }
+                "browser_wait_for" => {
+                    if optional_nonempty_str(step_args, "selector").is_none()
+                        && optional_nonempty_str(step_args, "text").is_none()
+                    {
+                        return Err("invalid_wait_target");
+                    }
+                    if let Some(wt_val) = step_args.get("timeoutMs") {
+                        let Some(wt) = wt_val.as_u64() else {
+                            return Err("invalid_wait_timeoutMs");
+                        };
+                        if !(COMPUTER_USE_BROWSER_WAIT_MIN_MS..=COMPUTER_USE_BROWSER_WAIT_MAX_MS)
+                            .contains(&wt)
+                        {
+                            return Err("invalid_wait_timeoutMs");
+                        }
+                    }
+                    if let Some(pi_val) = step_args.get("pollIntervalMs") {
+                        let Some(pi) = pi_val.as_u64() else {
+                            return Err("invalid_wait_pollIntervalMs");
+                        };
+                        if !(25..=1_000).contains(&pi) {
+                            return Err("invalid_wait_pollIntervalMs");
+                        }
+                    }
+                }
+                "browser_navigate" => {
+                    if optional_nonempty_str(step_args, "url").is_none() {
+                        return Err("invalid_step_url");
+                    }
+                }
+                "browser_click" => {
+                    if optional_nonempty_str(step_args, "selector").is_none()
+                        && optional_nonempty_str(step_args, "text").is_none()
+                    {
+                        return Err("invalid_step_target");
+                    }
+                }
+                "browser_fill" => {
+                    if step_args.get("value").and_then(|v| v.as_str()).is_none()
+                        || (optional_nonempty_str(step_args, "selector").is_none()
+                            && optional_nonempty_str(step_args, "text").is_none())
+                    {
+                        return Err("invalid_step_fill");
+                    }
+                }
+                "browser_press" => {
+                    if optional_nonempty_str(step_args, "key").is_none() {
+                        return Err("invalid_step_key");
+                    }
+                }
+                "browser_evaluate" => {
+                    if optional_nonempty_str(step_args, "script").is_none() {
+                        return Err("invalid_step_script");
+                    }
+                }
+                _ => return Err("invalid_step_tool"),
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn default_timeout_ms_for(tool: &str) -> u64 {
@@ -204,6 +452,15 @@ impl ComputerUseResultPayload {
     }
 
     fn failure(error: impl Into<String>, timed_out: bool) -> Self {
+        Self::failure_with_content(error, timed_out, Vec::new(), false)
+    }
+
+    fn failure_with_content(
+        error: impl Into<String>,
+        timed_out: bool,
+        content: Vec<Value>,
+        extra_truncated: bool,
+    ) -> Self {
         let raw = error.into();
         let trimmed = raw.trim();
         let msg = if trimmed.is_empty() {
@@ -214,14 +471,14 @@ impl ComputerUseResultPayload {
         let (cut, truncated) = truncate_utf8_bytes(msg, COMPUTER_USE_MAX_ERROR_BYTES);
         Self {
             ok: false,
-            content: Vec::new(),
+            content,
             error: Some(if cut.is_empty() {
                 "computer use tool failed".to_string()
             } else {
                 cut
             }),
             timed_out,
-            truncated,
+            truncated: truncated || extra_truncated,
         }
     }
 
@@ -299,6 +556,9 @@ pub fn validate_computer_use_frame(
         }
         Some(_) => return Err((Some(correlation_id), raw_tool, "invalid_arguments")),
     };
+    if let Err(err_code) = validate_computer_use_arguments(&raw_tool, &arguments) {
+        return Err((Some(correlation_id), raw_tool, err_code));
+    }
 
     let max_t = max_timeout_ms_for(&raw_tool);
     let timeout_ms = match obj.get("timeoutMs") {
@@ -864,6 +1124,22 @@ impl ComputerUseManager {
         }
 
         let client = guard.as_mut().unwrap();
+        if tool == "action_batch" {
+            return match run_ocu_action_batch(client, args, deadline, &mut cancel_rx).await {
+                Ok(payload) => payload,
+                Err(e) => {
+                    if e != "authority_revoked" {
+                        if let Some(mut broken) = guard.take() {
+                            broken.close().await;
+                        }
+                    }
+                    let timed_out = e.contains("timeout");
+                    ComputerUseResultPayload::failure(e, timed_out)
+                }
+            };
+        }
+
+        let return_state_after = parse_return_state_after(args, "none").unwrap_or("none");
         let helper_tool = helper_tool_name(tool);
         let forwarded = forwarded_ocu_args(tool, args);
         let outcome = tokio::select! {
@@ -901,13 +1177,55 @@ impl ComputerUseManager {
                             .await?;
                     }
                 }
-                Ok::<Value, String>(res)
+                let mut follow_up_state: Option<Value> = None;
+                let action_ok = res.get("isError").and_then(|v| v.as_bool()) != Some(true);
+                if action_ok
+                    && is_action_tool(tool)
+                    && return_state_after != "none"
+                    && !ocu_response_has_useful_state(&res, return_state_after == "snapshot")
+                    && remaining_until(deadline) > Duration::from_millis(100)
+                {
+                    if let Ok(state_res) = fetch_trailing_app_state(
+                        client,
+                        optional_nonempty_str(args, "app"),
+                        args,
+                        deadline,
+                    )
+                    .await
+                    {
+                        follow_up_state = Some(state_res);
+                    }
+                }
+                Ok::<(Value, Option<Value>), String>((res, follow_up_state))
             } => res,
             _ = wait_cancel_changed(&mut cancel_rx) => Err("authority_revoked".to_string()),
         };
 
         match outcome {
-            Ok(raw) => normalize_ocu_result(tool, args, &raw),
+            Ok((raw, Some(state_raw))) => {
+                let mut payload = normalize_ocu_result(tool, args, &raw);
+                if payload.ok {
+                    let state_payload = normalize_ocu_result("get_app_state", args, &state_raw);
+                    if state_payload.ok {
+                        if let Some(first_text) = payload.content.first() {
+                            let is_generic_ack = first_text
+                                .get("text")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|t| t == format!("{tool} completed"));
+                            if is_generic_ack && payload.content.len() == 1 {
+                                payload.content.extend(state_payload.content);
+                            } else {
+                                payload.content.extend(state_payload.content);
+                            }
+                        } else {
+                            payload.content = state_payload.content;
+                        }
+                        payload.truncated |= state_payload.truncated;
+                    }
+                }
+                payload
+            }
+            Ok((raw, None)) => normalize_ocu_result(tool, args, &raw),
             Err(e) => {
                 if let Some(mut broken) = guard.take() {
                     broken.close().await;
@@ -4690,7 +5008,14 @@ impl BrowserController {
                 if let Some(target_url) = url {
                     self.navigate(target_url, deadline).await?;
                 }
-                self.snapshot(args, deadline).await.map_err(|e| (e, false))
+                if parse_return_snapshot_after(args, true).unwrap_or(true) {
+                    self.snapshot(args, deadline).await.map_err(|e| (e, false))
+                } else {
+                    Ok(ComputerUseResultPayload::success(
+                        vec![json!({ "type": "text", "text": format!("{tool} completed") })],
+                        false,
+                    ))
+                }
             }
             "browser_snapshot" => self.snapshot(args, deadline).await.map_err(|e| (e, false)),
             "browser_click" => {
@@ -4698,10 +5023,18 @@ impl BrowserController {
                 self.eval_in_page(&script, deadline)
                     .await
                     .map_err(|e| (e, false))?;
-                Ok(ComputerUseResultPayload::success(
+                let mut payload = ComputerUseResultPayload::success(
                     vec![json!({ "type": "text", "text": "browser_click completed" })],
                     false,
-                ))
+                );
+                if parse_return_snapshot_after(args, false).unwrap_or(false)
+                    && remaining_until(deadline) > Duration::from_millis(100)
+                {
+                    let snap = self.snapshot(args, deadline).await.map_err(|e| (e, false))?;
+                    payload.content.extend(snap.content);
+                    payload.truncated |= snap.truncated;
+                }
+                Ok(payload)
             }
             "browser_fill" => {
                 if args.get("value").and_then(|v| v.as_str()).is_none() {
@@ -4711,10 +5044,18 @@ impl BrowserController {
                 self.eval_in_page(&script, deadline)
                     .await
                     .map_err(|e| (e, false))?;
-                Ok(ComputerUseResultPayload::success(
+                let mut payload = ComputerUseResultPayload::success(
                     vec![json!({ "type": "text", "text": "browser_fill completed" })],
                     false,
-                ))
+                );
+                if parse_return_snapshot_after(args, false).unwrap_or(false)
+                    && remaining_until(deadline) > Duration::from_millis(100)
+                {
+                    let snap = self.snapshot(args, deadline).await.map_err(|e| (e, false))?;
+                    payload.content.extend(snap.content);
+                    payload.truncated |= snap.truncated;
+                }
+                Ok(payload)
             }
             "browser_press" => {
                 let Some(key) = optional_nonempty_str(args, "key") else {
@@ -4749,10 +5090,18 @@ impl BrowserController {
                     )
                     .await
                     .map_err(|e| (e, false))?;
-                Ok(ComputerUseResultPayload::success(
+                let mut payload = ComputerUseResultPayload::success(
                     vec![json!({ "type": "text", "text": "browser_press completed" })],
                     false,
-                ))
+                );
+                if parse_return_snapshot_after(args, false).unwrap_or(false)
+                    && remaining_until(deadline) > Duration::from_millis(100)
+                {
+                    let snap = self.snapshot(args, deadline).await.map_err(|e| (e, false))?;
+                    payload.content.extend(snap.content);
+                    payload.truncated |= snap.truncated;
+                }
+                Ok(payload)
             }
             "browser_evaluate" => {
                 let Some(script) = optional_nonempty_str(args, "script") else {
@@ -4764,11 +5113,20 @@ impl BrowserController {
                     .map_err(|e| (e, false))?;
                 let json_str = serde_json::to_string(&val).unwrap_or_else(|_| "null".to_string());
                 let (text, truncated) = truncate_utf8_bytes(&json_str, COMPUTER_USE_MAX_TEXT_BYTES);
-                Ok(ComputerUseResultPayload::success(
+                let mut payload = ComputerUseResultPayload::success(
                     vec![json!({ "type": "text", "text": text })],
                     truncated,
-                ))
+                );
+                if parse_return_snapshot_after(args, false).unwrap_or(false)
+                    && remaining_until(deadline) > Duration::from_millis(100)
+                {
+                    let snap = self.snapshot(args, deadline).await.map_err(|e| (e, false))?;
+                    payload.content.extend(snap.content);
+                    payload.truncated |= snap.truncated;
+                }
+                Ok(payload)
             }
+            "browser_batch" => self.run_browser_batch(args, deadline).await,
             _ => Err((format!("unsupported_browser_tool:{tool}"), false)),
         }
     }
@@ -5054,6 +5412,277 @@ impl BrowserController {
             text_trunc || img_trunc,
         ))
     }
+
+    async fn run_browser_batch(
+        &self,
+        args: &Map<String, Value>,
+        deadline: Instant,
+    ) -> Result<ComputerUseResultPayload, (String, bool)> {
+        let Some(steps) = args.get("steps").and_then(|v| v.as_array()) else {
+            return Err(("invalid_steps".to_string(), false));
+        };
+        let return_snapshot_after = parse_return_snapshot_after(args, true)
+            .map_err(|e| (e.to_string(), false))?;
+        let total_steps = steps.len();
+        let mut completed_steps: usize = 0;
+        let mut stopped_early = false;
+        let mut stop_reason: Option<String> = None;
+        let mut failed_step_index: Option<usize> = None;
+        let mut eval_outputs: Vec<Value> = Vec::new();
+        let mut timed_out = false;
+
+        for (idx, step_val) in steps.iter().enumerate() {
+            if remaining_until(deadline).is_zero() {
+                stopped_early = true;
+                timed_out = true;
+                stop_reason = Some("browser_timeout".to_string());
+                failed_step_index = Some(idx);
+                break;
+            }
+            let Some(step) = step_val.as_object() else {
+                stopped_early = true;
+                stop_reason = Some(format!("step_failed:{idx}:invalid_step"));
+                failed_step_index = Some(idx);
+                break;
+            };
+            let step_tool = step.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+            let empty_map = Map::new();
+            let step_args = step
+                .get("arguments")
+                .and_then(|v| v.as_object())
+                .unwrap_or(&empty_map);
+
+            match step_tool {
+                "sleep" => {
+                    let ms = match validate_sleep_ms(step, step_args) {
+                        Ok(ms) => ms,
+                        Err(e) => {
+                            stopped_early = true;
+                            stop_reason = Some(format!("step_failed:{idx}:{e}"));
+                            failed_step_index = Some(idx);
+                            break;
+                        }
+                    };
+                    let rem = remaining_until(deadline);
+                    if rem < Duration::from_millis(ms) {
+                        tokio::time::sleep(rem).await;
+                        stopped_early = true;
+                        timed_out = true;
+                        stop_reason = Some("browser_timeout".to_string());
+                        failed_step_index = Some(idx);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+                "browser_navigate" => {
+                    let Some(url) = optional_nonempty_str(step_args, "url") else {
+                        stopped_early = true;
+                        stop_reason = Some(format!("step_failed:{idx}:url_required"));
+                        failed_step_index = Some(idx);
+                        break;
+                    };
+                    if let Err((err, to)) = self.navigate(url, deadline).await {
+                        stopped_early = true;
+                        timed_out |= to;
+                        stop_reason = Some(format!("step_failed:{idx}:{err}"));
+                        failed_step_index = Some(idx);
+                        break;
+                    }
+                }
+                "browser_wait_for" => {
+                    let wait_ms = clamp_i64(
+                        step_args.get("timeoutMs"),
+                        COMPUTER_USE_BROWSER_WAIT_DEFAULT_MS as i64,
+                        COMPUTER_USE_BROWSER_WAIT_MIN_MS as i64,
+                        COMPUTER_USE_BROWSER_WAIT_MAX_MS as i64,
+                    ) as u64;
+                    let poll_ms = clamp_i64(step_args.get("pollIntervalMs"), 50, 25, 1_000) as u64;
+                    let wait_deadline = deadline.min(Instant::now() + Duration::from_millis(wait_ms));
+                    let check_script = browser_wait_check_script(step_args);
+                    let mut matched = false;
+                    loop {
+                        match self.eval_in_page(&check_script, wait_deadline).await {
+                            Ok(Value::Bool(true)) => {
+                                matched = true;
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                stopped_early = true;
+                                timed_out |= remaining_until(deadline).is_zero();
+                                if err.contains("timeout") {
+                                    let target = optional_nonempty_str(step_args, "selector")
+                                        .or_else(|| optional_nonempty_str(step_args, "text"))
+                                        .unwrap_or("target");
+                                    stop_reason = Some(format!("step_failed:{idx}:wait_timeout:{target}"));
+                                } else {
+                                    stop_reason = Some(format!("step_failed:{idx}:{err}"));
+                                }
+                                failed_step_index = Some(idx);
+                                break;
+                            }
+                        }
+                        let now = Instant::now();
+                        if now >= wait_deadline || remaining_until(deadline).is_zero() {
+                            stopped_early = true;
+                            timed_out |= remaining_until(deadline).is_zero();
+                            let target = optional_nonempty_str(step_args, "selector")
+                                .or_else(|| optional_nonempty_str(step_args, "text"))
+                                .unwrap_or("target");
+                            stop_reason = Some(format!("step_failed:{idx}:wait_timeout:{target}"));
+                            failed_step_index = Some(idx);
+                            break;
+                        }
+                        let sleep_for = Duration::from_millis(poll_ms)
+                            .min(wait_deadline.saturating_duration_since(now))
+                            .min(remaining_until(deadline));
+                        if !sleep_for.is_zero() {
+                            tokio::time::sleep(sleep_for).await;
+                        }
+                    }
+                    if !matched {
+                        break;
+                    }
+                }
+                "browser_click" => {
+                    let script = browser_selector_script(step_args, "click");
+                    if let Err(err) = self.eval_in_page(&script, deadline).await {
+                        stopped_early = true;
+                        timed_out |= remaining_until(deadline).is_zero();
+                        stop_reason = Some(format!("step_failed:{idx}:{err}"));
+                        failed_step_index = Some(idx);
+                        break;
+                    }
+                }
+                "browser_fill" => {
+                    if step_args.get("value").and_then(|v| v.as_str()).is_none() {
+                        stopped_early = true;
+                        stop_reason = Some(format!("step_failed:{idx}:value_required"));
+                        failed_step_index = Some(idx);
+                        break;
+                    }
+                    let script = browser_selector_script(step_args, "fill");
+                    if let Err(err) = self.eval_in_page(&script, deadline).await {
+                        stopped_early = true;
+                        timed_out |= remaining_until(deadline).is_zero();
+                        stop_reason = Some(format!("step_failed:{idx}:{err}"));
+                        failed_step_index = Some(idx);
+                        break;
+                    }
+                }
+                "browser_press" => {
+                    let Some(key) = optional_nonempty_str(step_args, "key") else {
+                        stopped_early = true;
+                        stop_reason = Some(format!("step_failed:{idx}:key_required"));
+                        failed_step_index = Some(idx);
+                        break;
+                    };
+                    if optional_nonempty_str(step_args, "selector").is_some()
+                        || optional_nonempty_str(step_args, "text").is_some()
+                    {
+                        let script = browser_selector_script(step_args, "focus");
+                        if let Err(err) = self.eval_in_page(&script, deadline).await {
+                            stopped_early = true;
+                            timed_out |= remaining_until(deadline).is_zero();
+                            stop_reason = Some(format!("step_failed:{idx}:{err}"));
+                            failed_step_index = Some(idx);
+                            break;
+                        }
+                    }
+                    let Some(client) = self.client.as_ref() else {
+                        stopped_early = true;
+                        stop_reason = Some(format!("step_failed:{idx}:browser_cdp_not_connected"));
+                        failed_step_index = Some(idx);
+                        break;
+                    };
+                    let rem = remaining_until(deadline).min(Duration::from_secs(30));
+                    if let Err(err) = client
+                        .call("Input.dispatchKeyEvent", json!({ "type": "keyDown", "key": key }), rem)
+                        .await
+                    {
+                        stopped_early = true;
+                        timed_out |= err.contains("timeout");
+                        stop_reason = Some(format!("step_failed:{idx}:{err}"));
+                        failed_step_index = Some(idx);
+                        break;
+                    }
+                    let rem_up = remaining_until(deadline).min(Duration::from_secs(30));
+                    if let Err(err) = client
+                        .call("Input.dispatchKeyEvent", json!({ "type": "keyUp", "key": key }), rem_up)
+                        .await
+                    {
+                        stopped_early = true;
+                        timed_out |= err.contains("timeout");
+                        stop_reason = Some(format!("step_failed:{idx}:{err}"));
+                        failed_step_index = Some(idx);
+                        break;
+                    }
+                }
+                "browser_evaluate" => {
+                    let Some(script) = optional_nonempty_str(step_args, "script") else {
+                        stopped_early = true;
+                        stop_reason = Some(format!("step_failed:{idx}:script_required"));
+                        failed_step_index = Some(idx);
+                        break;
+                    };
+                    match self.eval_in_page(script, deadline).await {
+                        Ok(val) => eval_outputs.push(json!({ "step": idx, "value": val })),
+                        Err(err) => {
+                            stopped_early = true;
+                            timed_out |= remaining_until(deadline).is_zero();
+                            stop_reason = Some(format!("step_failed:{idx}:{err}"));
+                            failed_step_index = Some(idx);
+                            break;
+                        }
+                    }
+                }
+                other => {
+                    stopped_early = true;
+                    stop_reason = Some(format!("step_failed:{idx}:unsupported_step_tool:{other}"));
+                    failed_step_index = Some(idx);
+                    break;
+                }
+            }
+            completed_steps += 1;
+        }
+
+        let summary_json = json!({
+            "ok": !stopped_early,
+            "stoppedEarly": stopped_early,
+            "stopReason": stop_reason,
+            "completedSteps": completed_steps,
+            "totalSteps": total_steps,
+            "failedStepIndex": failed_step_index,
+            "evaluateResults": eval_outputs,
+        });
+        let summary_str = serde_json::to_string(&summary_json).unwrap_or_else(|_| "{}".to_string());
+        let (summary_text, mut truncated) =
+            truncate_utf8_bytes(&summary_str, COMPUTER_USE_MAX_TEXT_BYTES);
+        let mut content = vec![json!({ "type": "text", "text": summary_text })];
+
+        if return_snapshot_after
+            && !timed_out
+            && remaining_until(deadline) > Duration::from_millis(100)
+            && self.client.as_ref().is_some_and(CdpClient::is_alive)
+        {
+            if let Ok(snap) = self.snapshot(args, deadline).await {
+                truncated |= snap.truncated;
+                content.extend(snap.content);
+            }
+        }
+
+        if stopped_early {
+            let err = stop_reason.unwrap_or_else(|| "browser_batch_stopped_early".to_string());
+            Ok(ComputerUseResultPayload::failure_with_content(
+                err,
+                timed_out,
+                content,
+                truncated,
+            ))
+        } else {
+            Ok(ComputerUseResultPayload::success(content, truncated))
+        }
+    }
 }
 
 fn remaining_until(deadline: Instant) -> Duration {
@@ -5337,6 +5966,42 @@ async fn capture_browser_screenshot(
         used_fallback = true;
     }
     Ok((None, true))
+}
+
+fn browser_wait_check_script(args: &Map<String, Value>) -> String {
+    let selector = serde_json::to_string(&optional_nonempty_str(args, "selector")).unwrap_or_else(|_| "null".into());
+    let text = serde_json::to_string(&optional_nonempty_str(args, "text")).unwrap_or_else(|_| "null".into());
+    let exact = args.get("exact").and_then(|v| v.as_bool()) == Some(true);
+    format!(
+        r#"(() => {{
+            const selector = {selector};
+            const explicitText = {text};
+            const exact = {exact};
+            function visible(el) {{ const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; }}
+            function hasVisibleText(wanted) {{
+                if (!wanted) return false;
+                const all = Array.from(document.querySelectorAll('a,button,input,textarea,select,[role="button"],[role="link"],label,[tabindex],span,div,p,h1,h2,h3,h4,li,td,th'));
+                for (const candidate of all) {{
+                    if (!visible(candidate)) continue;
+                    const t = (candidate.innerText || candidate.textContent || candidate.getAttribute('aria-label') || candidate.getAttribute('placeholder') || '').trim();
+                    if (exact ? t === wanted : t.includes(wanted)) return true;
+                }}
+                return false;
+            }}
+            if (selector) {{
+                if (selector.startsWith('text=')) {{
+                    if (hasVisibleText(selector.slice('text='.length).trim())) return true;
+                }} else {{
+                    let el = null;
+                    try {{ el = document.querySelector(selector); }}
+                    catch (error) {{ throw new Error('invalid_selector: ' + (error instanceof Error ? error.message : String(error))); }}
+                    if (el && visible(el)) return true;
+                }}
+            }}
+            if (explicitText && hasVisibleText(explicitText)) return true;
+            return false;
+        }})()"#
+    )
 }
 
 fn browser_selector_script(args: &Map<String, Value>, action: &str) -> String {
@@ -8304,6 +8969,7 @@ fn forwarded_ocu_args(tool: &str, args: &Map<String, Value>) -> Map<String, Valu
             k.as_str(),
             "includeImage"
                 | "includeState"
+                | "returnStateAfter"
                 | "imageFormat"
                 | "imageQuality"
                 | "imageMaxWidth"
@@ -8383,8 +9049,11 @@ fn normalize_ocu_result(
     args: &Map<String, Value>,
     raw: &Value,
 ) -> ComputerUseResultPayload {
-    let include_image = args.get("includeImage").and_then(|v| v.as_bool()) == Some(true);
+    let return_state_after = parse_return_state_after(args, "none").unwrap_or("none");
+    let include_image = args.get("includeImage").and_then(|v| v.as_bool()) == Some(true)
+        || return_state_after == "snapshot";
     let include_state = args.get("includeState").and_then(|v| v.as_bool()) == Some(true)
+        || return_state_after != "none"
         || !is_action_tool(tool);
     let is_error = raw.get("isError").and_then(|v| v.as_bool()) == Some(true);
     let items = raw
@@ -8450,6 +9119,607 @@ fn normalize_ocu_result(
     }
 
     ComputerUseResultPayload::success(content, truncated)
+}
+
+fn extract_mcp_text(raw: &Value) -> String {
+    raw.get("content")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    (item.get("type").and_then(|v| v.as_str()) == Some("text"))
+                        .then(|| item.get("text").and_then(|v| v.as_str()))
+                        .flatten()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+fn ocu_response_has_useful_state(raw: &Value, need_image: bool) -> bool {
+    let items = raw
+        .get("content")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let has_text = items.iter().any(|item| {
+        item.get("type").and_then(|v| v.as_str()) == Some("text")
+            && item
+                .get("text")
+                .and_then(|v| v.as_str())
+                .is_some_and(|t| {
+                    let trimmed = t.trim();
+                    !trimmed.is_empty()
+                        && (trimmed.contains('\n')
+                            || trimmed.starts_with('{')
+                            || trimmed.starts_with('[')
+                            || trimmed.len() > 80)
+                })
+    });
+    if !has_text {
+        return false;
+    }
+    if need_image {
+        return items
+            .iter()
+            .any(|item| item.get("type").and_then(|v| v.as_str()) == Some("image"));
+    }
+    true
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ForegroundContext {
+    app: Option<String>,
+    window_title: Option<String>,
+}
+
+fn first_nonempty_json_str(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(s) = map.get(*key).and_then(|v| v.as_str()).map(str::trim) {
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_foreground_from_list_apps(text: &str) -> ForegroundContext {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return ForegroundContext::default();
+    }
+    if let Ok(json_val) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(obj) = json_val.as_object() {
+            let app = first_nonempty_json_str(obj, &["activeApp", "frontmostApp", "active_app"]);
+            let title = first_nonempty_json_str(
+                obj,
+                &["windowTitle", "window_title", "activeWindow", "window", "title"],
+            );
+            if app.is_some() || title.is_some() {
+                return ForegroundContext {
+                    app,
+                    window_title: title,
+                };
+            }
+            if let Some(arr) = obj.get("apps").and_then(|v| v.as_array()) {
+                return parse_foreground_from_app_array(arr);
+            }
+        } else if let Some(arr) = json_val.as_array() {
+            return parse_foreground_from_app_array(arr);
+        }
+    }
+
+    let mut ctx = ForegroundContext::default();
+    for line in trimmed.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let lower = line.to_ascii_lowercase();
+        for prefix in ["active app:", "active_app:", "frontmost:", "active:"] {
+            if let Some(rest) = lower.starts_with(prefix).then(|| line[prefix.len()..].trim()) {
+                if !rest.is_empty() {
+                    ctx.app = Some(rest.to_string());
+                }
+            }
+        }
+        for prefix in ["window title:", "window_title:", "window:"] {
+            if let Some(rest) = lower.starts_with(prefix).then(|| line[prefix.len()..].trim()) {
+                if !rest.is_empty() {
+                    ctx.window_title = Some(rest.to_string());
+                }
+            }
+        }
+        if ctx.app.is_none() && line.starts_with("* ") {
+            let name = line[2..].trim();
+            if !name.is_empty() {
+                ctx.app = Some(name.to_string());
+            }
+        }
+        if ctx.app.is_none() && (lower.contains("(active)") || lower.contains("[active]")) {
+            let cleaned = line
+                .replace("(active)", "")
+                .replace("(Active)", "")
+                .replace("[active]", "")
+                .replace("[Active]", "")
+                .trim()
+                .to_string();
+            if !cleaned.is_empty() {
+                ctx.app = Some(cleaned);
+            }
+        }
+    }
+    ctx
+}
+
+fn parse_foreground_from_app_array(arr: &[Value]) -> ForegroundContext {
+    let pick = |item: &Map<String, Value>| ForegroundContext {
+        app: first_nonempty_json_str(item, &["name", "app", "appName", "id", "bundleId"]),
+        window_title: first_nonempty_json_str(
+            item,
+            &["windowTitle", "window_title", "activeWindow", "window", "title"],
+        ),
+    };
+    for entry in arr {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let is_active = ["isActive", "active", "frontmost", "focused", "is_active"]
+            .iter()
+            .any(|k| obj.get(*k).and_then(|v| v.as_bool()) == Some(true));
+        if is_active {
+            return pick(obj);
+        }
+    }
+    ForegroundContext::default()
+}
+
+fn parse_foreground_from_app_state(text: &str) -> ForegroundContext {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return ForegroundContext::default();
+    }
+    if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
+        return ForegroundContext {
+            app: first_nonempty_json_str(&obj, &["app", "appName", "activeApp", "name"]),
+            window_title: first_nonempty_json_str(
+                &obj,
+                &["windowTitle", "window_title", "window", "title"],
+            ),
+        };
+    }
+
+    let mut ctx = ForegroundContext::default();
+    for line in trimmed.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let lower = line.to_ascii_lowercase();
+        for prefix in ["active app:", "app:", "application:"] {
+            if ctx.app.is_none() && lower.starts_with(prefix) {
+                let val = line[prefix.len()..].trim();
+                if !val.is_empty() {
+                    ctx.app = Some(val.to_string());
+                }
+            }
+        }
+        for prefix in ["window title:", "window_title:", "window:"] {
+            if ctx.window_title.is_none() && lower.starts_with(prefix) {
+                let val = line[prefix.len()..].trim();
+                if !val.is_empty() {
+                    ctx.window_title = Some(val.to_string());
+                }
+            }
+        }
+        if ctx.window_title.is_none()
+            && (line.contains("AXWindow") || line.contains("[Window]") || lower.contains("role=window"))
+        {
+            if let Some(start) = line.find('"') {
+                if let Some(rel_end) = line[start + 1..].find('"') {
+                    let quoted = line[start + 1..start + 1 + rel_end].trim();
+                    if !quoted.is_empty() {
+                        ctx.window_title = Some(quoted.to_string());
+                    }
+                }
+            }
+        }
+    }
+    ctx
+}
+
+async fn fetch_trailing_app_state(
+    client: &mut OcuMcpClient,
+    preferred_app: Option<&str>,
+    args: &Map<String, Value>,
+    deadline: Instant,
+) -> Result<Value, String> {
+    let mut state_args = Map::new();
+    if let Some(app_name) = preferred_app {
+        state_args.insert("app".to_string(), json!(app_name));
+    }
+    if let Some(v) = args.get("maxNodes") {
+        state_args.insert("maxNodes".to_string(), v.clone());
+    }
+    if let Some(v) = args.get("maxDepth") {
+        state_args.insert("maxDepth".to_string(), v.clone());
+    }
+    let forwarded = forwarded_ocu_args("get_app_state", &state_args);
+    client
+        .request(
+            "tools/call",
+            json!({ "name": "get_app_state", "arguments": forwarded }),
+            deadline,
+        )
+        .await
+}
+
+async fn probe_foreground_context(
+    client: &mut OcuMcpClient,
+    preferred_app: Option<&str>,
+    need_window_title: bool,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> Result<ForegroundContext, String> {
+    let list_res = tokio::select! {
+        res = client.request("tools/call", json!({ "name": "list_apps", "arguments": {} }), deadline) => res?,
+        _ = wait_cancel_changed(cancel_rx) => return Err("authority_revoked".to_string()),
+    };
+    let mut ctx = if list_res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+        ForegroundContext::default()
+    } else {
+        parse_foreground_from_list_apps(&extract_mcp_text(&list_res))
+    };
+
+    if need_window_title && ctx.window_title.is_none() {
+        let lookup_app = ctx
+            .app
+            .as_deref()
+            .or(preferred_app);
+        if let Some(app_name) = lookup_app {
+            let state_res = tokio::select! {
+                res = client.request(
+                    "tools/call",
+                    json!({
+                        "name": "get_app_state",
+                        "arguments": {
+                            "app": app_name,
+                            "text_limit": 400,
+                            "max_tree_nodes": 30,
+                            "max_tree_depth": 5,
+                        }
+                    }),
+                    deadline,
+                ) => res,
+                _ = wait_cancel_changed(cancel_rx) => return Err("authority_revoked".to_string()),
+            };
+            if let Ok(raw) = state_res {
+                if raw.get("isError").and_then(|v| v.as_bool()) != Some(true) {
+                    let state_ctx = parse_foreground_from_app_state(&extract_mcp_text(&raw));
+                    if ctx.app.is_none() {
+                        ctx.app = state_ctx.app;
+                    }
+                    if ctx.window_title.is_none() {
+                        ctx.window_title = state_ctx.window_title;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(ctx)
+}
+
+fn check_foreground_guard(
+    current: &ForegroundContext,
+    baseline: Option<&ForegroundContext>,
+    stop_on_window_change: bool,
+    expected_app: Option<&str>,
+    expected_window_title: Option<&str>,
+) -> Option<String> {
+    if let Some(exp_app) = expected_app {
+        let exp_norm = exp_app.trim().to_ascii_lowercase();
+        let cur_norm = current
+            .app
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase());
+        if cur_norm.as_deref() != Some(exp_norm.as_str()) {
+            return Some(format!(
+                "unexpected_app:expected={},actual={}",
+                exp_app.trim(),
+                current.app.as_deref().unwrap_or("unknown")
+            ));
+        }
+    }
+    if let Some(exp_title) = expected_window_title {
+        let exp_norm = exp_title.trim().to_ascii_lowercase();
+        let matched = current
+            .window_title
+            .as_deref()
+            .is_some_and(|t| t.trim().to_ascii_lowercase().contains(&exp_norm));
+        if !matched {
+            return Some(format!(
+                "unexpected_window_title:expected={},actual={}",
+                exp_title.trim(),
+                current.window_title.as_deref().unwrap_or("unknown")
+            ));
+        }
+    }
+    if stop_on_window_change {
+        if let Some(base) = baseline {
+            if base.app.is_some()
+                && current
+                    .app
+                    .as_deref()
+                    .map(str::to_ascii_lowercase)
+                    != base.app.as_deref().map(str::to_ascii_lowercase)
+            {
+                return Some(format!(
+                    "window_changed:app:expected={},actual={}",
+                    base.app.as_deref().unwrap_or("unknown"),
+                    current.app.as_deref().unwrap_or("unknown")
+                ));
+            }
+            if base.window_title.is_some()
+                && current.window_title.as_deref() != base.window_title.as_deref()
+            {
+                return Some(format!(
+                    "window_changed:title:expected={},actual={}",
+                    base.window_title.as_deref().unwrap_or("unknown"),
+                    current.window_title.as_deref().unwrap_or("unknown")
+                ));
+            }
+        }
+    }
+    None
+}
+
+async fn run_ocu_action_batch(
+    client: &mut OcuMcpClient,
+    args: &Map<String, Value>,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> Result<ComputerUseResultPayload, String> {
+    let Some(steps) = args.get("steps").and_then(|v| v.as_array()) else {
+        return Ok(ComputerUseResultPayload::failure("invalid_steps", false));
+    };
+    let stop_on_window_change = args
+        .get("stopOnWindowChange")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let expected_app = optional_nonempty_str(args, "expectedApp");
+    let expected_window_title = optional_nonempty_str(args, "expectedWindowTitle");
+    let batch_app = optional_nonempty_str(args, "app").or(expected_app);
+    let return_state_after = match parse_return_state_after(args, "app_state") {
+        Ok(mode) => mode,
+        Err(code) => return Ok(ComputerUseResultPayload::failure(code, false)),
+    };
+
+    let need_guard =
+        stop_on_window_change || expected_app.is_some() || expected_window_title.is_some();
+    let need_window_title = stop_on_window_change || expected_window_title.is_some();
+
+    let mut baseline: Option<ForegroundContext> = None;
+    let mut latest_ctx = ForegroundContext::default();
+    let total_steps = steps.len();
+    let mut completed_steps: usize = 0;
+    let mut stopped_early = false;
+    let mut stop_reason: Option<String> = None;
+    let mut failed_step_index: Option<usize> = None;
+    let mut timed_out = false;
+
+    for (idx, step_val) in steps.iter().enumerate() {
+        if remaining_until(deadline).is_zero() {
+            stopped_early = true;
+            timed_out = true;
+            stop_reason = Some("deadline_exceeded".to_string());
+            failed_step_index = Some(idx);
+            break;
+        }
+        if need_guard {
+            let current_ctx = probe_foreground_context(
+                client,
+                batch_app,
+                need_window_title,
+                deadline,
+                cancel_rx,
+            )
+            .await?;
+            latest_ctx = current_ctx.clone();
+            if let Some(reason) = check_foreground_guard(
+                &current_ctx,
+                baseline.as_ref(),
+                stop_on_window_change,
+                expected_app,
+                expected_window_title,
+            ) {
+                stopped_early = true;
+                stop_reason = Some(reason);
+                failed_step_index = Some(idx);
+                break;
+            }
+            if baseline.is_none() {
+                baseline = Some(current_ctx);
+            }
+        }
+
+        let Some(step) = step_val.as_object() else {
+            stopped_early = true;
+            stop_reason = Some(format!("step_failed:{idx}:invalid_step"));
+            failed_step_index = Some(idx);
+            break;
+        };
+        let step_tool = step.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+        if !is_action_batch_step_tool(step_tool) {
+            stopped_early = true;
+            stop_reason = Some(format!("step_failed:{idx}:invalid_step_tool"));
+            failed_step_index = Some(idx);
+            break;
+        }
+        let empty_map = Map::new();
+        let raw_step_args = step
+            .get("arguments")
+            .and_then(|v| v.as_object())
+            .unwrap_or(&empty_map);
+
+        if step_tool == "sleep" {
+            let ms = match validate_sleep_ms(step, raw_step_args) {
+                Ok(ms) => ms,
+                Err(e) => {
+                    stopped_early = true;
+                    stop_reason = Some(format!("step_failed:{idx}:{e}"));
+                    failed_step_index = Some(idx);
+                    break;
+                }
+            };
+            let rem = remaining_until(deadline);
+            if rem < Duration::from_millis(ms) {
+                tokio::select! {
+                    _ = tokio::time::sleep(rem) => {}
+                    _ = wait_cancel_changed(cancel_rx) => return Err("authority_revoked".to_string()),
+                }
+                stopped_early = true;
+                timed_out = true;
+                stop_reason = Some("deadline_exceeded".to_string());
+                failed_step_index = Some(idx);
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(ms)) => {}
+                _ = wait_cancel_changed(cancel_rx) => return Err("authority_revoked".to_string()),
+            }
+            completed_steps += 1;
+            continue;
+        }
+
+        let mut step_args = raw_step_args.clone();
+        if !step_args.contains_key("app") {
+            if let Some(app_name) = batch_app.or_else(|| latest_ctx.app.as_deref()) {
+                step_args.insert("app".to_string(), json!(app_name));
+            }
+        }
+        if step_tool == "drag" {
+            if let Some(dur) = step_args.get("duration_ms") {
+                if !cfg!(windows) {
+                    stopped_early = true;
+                    stop_reason = Some(format!("step_failed:{idx}:drag_duration_unsupported_platform"));
+                    failed_step_index = Some(idx);
+                    break;
+                }
+                let valid = dur.as_i64().is_some_and(|d| {
+                    (COMPUTER_USE_DRAG_DURATION_MIN_MS..=COMPUTER_USE_DRAG_DURATION_MAX_MS).contains(&d)
+                        && d + 2_000 <= remaining_until(deadline).as_millis() as i64
+                });
+                if !valid {
+                    stopped_early = true;
+                    stop_reason = Some(format!("step_failed:{idx}:invalid_drag_duration_ms"));
+                    failed_step_index = Some(idx);
+                    break;
+                }
+            }
+        }
+
+        let helper_tool = helper_tool_name(step_tool);
+        let forwarded = forwarded_ocu_args(step_tool, &step_args);
+        let step_res = tokio::select! {
+            res = async {
+                let mut res = client
+                    .request(
+                        "tools/call",
+                        json!({ "name": helper_tool, "arguments": forwarded }),
+                        deadline,
+                    )
+                    .await?;
+                if is_action_tool(step_tool) && is_no_app_state_error(&res) {
+                    if let Some(app_name) = optional_nonempty_str(&step_args, "app") {
+                        let _ = client
+                            .request(
+                                "tools/call",
+                                json!({
+                                    "name": "get_app_state",
+                                    "arguments": {
+                                        "app": app_name,
+                                        "text_limit": 1_000,
+                                        "max_tree_nodes": 1_500,
+                                        "max_tree_depth": 80,
+                                    }
+                                }),
+                                deadline,
+                            )
+                            .await;
+                        res = client
+                            .request(
+                                "tools/call",
+                                json!({ "name": helper_tool, "arguments": forwarded_ocu_args(step_tool, &step_args) }),
+                                deadline,
+                            )
+                            .await?;
+                    }
+                }
+                Ok::<Value, String>(res)
+            } => res?,
+            _ = wait_cancel_changed(cancel_rx) => return Err("authority_revoked".to_string()),
+        };
+
+        if step_res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+            let err_detail = extract_mcp_text(&step_res);
+            let detail = if err_detail.trim().is_empty() {
+                "step_failed".to_string()
+            } else {
+                err_detail.trim().chars().take(160).collect::<String>()
+            };
+            stopped_early = true;
+            stop_reason = Some(format!("step_failed:{idx}:{detail}"));
+            failed_step_index = Some(idx);
+            break;
+        }
+        completed_steps += 1;
+    }
+
+    let summary_json = json!({
+        "ok": !stopped_early,
+        "stoppedEarly": stopped_early,
+        "stopReason": stop_reason,
+        "completedSteps": completed_steps,
+        "totalSteps": total_steps,
+        "failedStepIndex": failed_step_index,
+        "activeApp": latest_ctx.app,
+        "windowTitle": latest_ctx.window_title,
+    });
+    let summary_str = serde_json::to_string(&summary_json).unwrap_or_else(|_| "{}".to_string());
+    let (summary_text, mut truncated) =
+        truncate_utf8_bytes(&summary_str, COMPUTER_USE_MAX_TEXT_BYTES);
+    let mut content = vec![json!({ "type": "text", "text": summary_text })];
+
+    if return_state_after != "none"
+        && !timed_out
+        && remaining_until(deadline) > Duration::from_millis(100)
+    {
+        let target_app = latest_ctx.app.as_deref().or(batch_app);
+        let state_res = tokio::select! {
+            res = fetch_trailing_app_state(client, target_app, args, deadline) => res,
+            _ = wait_cancel_changed(cancel_rx) => return Err("authority_revoked".to_string()),
+        };
+        if let Ok(raw_state) = state_res {
+            let mut norm_args = args.clone();
+            if return_state_after == "snapshot" {
+                norm_args.insert("includeImage".to_string(), json!(true));
+            }
+            norm_args.insert("includeState".to_string(), json!(true));
+            let state_payload = normalize_ocu_result("get_app_state", &norm_args, &raw_state);
+            if state_payload.ok {
+                truncated |= state_payload.truncated;
+                content.extend(state_payload.content);
+            }
+        }
+    }
+
+    if stopped_early {
+        let err = stop_reason.unwrap_or_else(|| "action_batch_stopped_early".to_string());
+        Ok(ComputerUseResultPayload::failure_with_content(
+            err,
+            timed_out,
+            content,
+            truncated,
+        ))
+    } else {
+        Ok(ComputerUseResultPayload::success(content, truncated))
+    }
 }
 
 // Free-function `run_ocu_tool` moved into `impl ComputerUseManager` above.
@@ -12960,5 +14230,592 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn ocu_2_protocol_validation_enforces_batch_guardrails_and_return_modes() {
+        let valid_action = json!({
+            "type": "computer.use",
+            "correlationId": "corr_ocu2_action_ok",
+            "tool": "action_batch",
+            "arguments": {
+                "app": "Notes",
+                "expectedApp": "Notes",
+                "stopOnWindowChange": true,
+                "returnStateAfter": "app_state",
+                "steps": [
+                    { "tool": "click", "arguments": { "x": 10, "y": 20 } },
+                    { "tool": "sleep", "arguments": { "ms": 20 } },
+                    { "tool": "type_text", "arguments": { "text": "hello" } }
+                ]
+            }
+        });
+        assert!(validate_computer_use_frame(&valid_action).is_ok());
+
+        // Reject shell_session1, nested batch, oversized step list, out-of-bounds sleep, bad returnStateAfter
+        let bad_shell = json!({
+            "type": "computer.use",
+            "correlationId": "corr_ocu2_bad_shell",
+            "tool": "action_batch",
+            "arguments": { "steps": [{ "tool": "shell_session1", "arguments": { "command": "id" } }] }
+        });
+        assert_eq!(validate_computer_use_frame(&bad_shell).unwrap_err().2, "invalid_step_tool");
+
+        let bad_nested = json!({
+            "type": "computer.use",
+            "correlationId": "corr_ocu2_bad_nested",
+            "tool": "action_batch",
+            "arguments": { "steps": [{ "tool": "action_batch", "arguments": { "steps": [] } }] }
+        });
+        assert_eq!(validate_computer_use_frame(&bad_nested).unwrap_err().2, "invalid_step_tool");
+
+        let too_many: Vec<Value> = (0..13)
+            .map(|_| json!({ "tool": "press_key", "arguments": { "key": "Tab" } }))
+            .collect();
+        let bad_len = json!({
+            "type": "computer.use",
+            "correlationId": "corr_ocu2_too_many",
+            "tool": "action_batch",
+            "arguments": { "steps": too_many }
+        });
+        assert_eq!(validate_computer_use_frame(&bad_len).unwrap_err().2, "invalid_steps");
+
+        let bad_sleep = json!({
+            "type": "computer.use",
+            "correlationId": "corr_ocu2_bad_sleep",
+            "tool": "action_batch",
+            "arguments": { "steps": [{ "tool": "sleep", "arguments": { "ms": 9 } }] }
+        });
+        assert_eq!(validate_computer_use_frame(&bad_sleep).unwrap_err().2, "invalid_sleep_ms");
+
+        let bad_return_mode = json!({
+            "type": "computer.use",
+            "correlationId": "corr_ocu2_bad_mode",
+            "tool": "click",
+            "arguments": { "returnStateAfter": "raw_dump" }
+        });
+        assert_eq!(validate_computer_use_frame(&bad_return_mode).unwrap_err().2, "invalid_returnStateAfter");
+
+        // browser_batch validation boundaries
+        let valid_browser = json!({
+            "type": "computer.use",
+            "correlationId": "corr_ocu2_browser_ok",
+            "tool": "browser_batch",
+            "arguments": {
+                "returnSnapshotAfter": true,
+                "steps": [
+                    { "tool": "browser_wait_for", "arguments": { "selector": "#ready", "timeoutMs": 200 } },
+                    { "tool": "browser_fill", "arguments": { "selector": "#name", "value": "alice" } },
+                    { "tool": "browser_click", "arguments": { "selector": "#submit" } }
+                ]
+            }
+        });
+        assert!(validate_computer_use_frame(&valid_browser).is_ok());
+
+        let bad_wait = json!({
+            "type": "computer.use",
+            "correlationId": "corr_ocu2_bad_wait",
+            "tool": "browser_batch",
+            "arguments": { "steps": [{ "tool": "browser_wait_for", "arguments": { "timeoutMs": 500 } }] }
+        });
+        assert_eq!(validate_computer_use_frame(&bad_wait).unwrap_err().2, "invalid_wait_target");
+
+        let bad_wait_ms = json!({
+            "type": "computer.use",
+            "correlationId": "corr_ocu2_bad_wait_ms",
+            "tool": "browser_batch",
+            "arguments": { "steps": [{ "tool": "browser_wait_for", "arguments": { "selector": "#x", "timeoutMs": 99 } }] }
+        });
+        assert_eq!(validate_computer_use_frame(&bad_wait_ms).unwrap_err().2, "invalid_wait_timeoutMs");
+
+        let bad_snap_flag = json!({
+            "type": "computer.use",
+            "correlationId": "corr_ocu2_bad_snap",
+            "tool": "browser_click",
+            "arguments": { "selector": "#x", "returnSnapshotAfter": "yes" }
+        });
+        assert_eq!(validate_computer_use_frame(&bad_snap_flag).unwrap_err().2, "invalid_returnSnapshotAfter");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn action_batch_enforces_fail_closed_early_stop_deadline_and_return_state_after() {
+        use std::os::unix::fs::PermissionsExt;
+        let _env_guard = TEST_OCU_ENV_LOCK.lock().await;
+        let dir = std::env::temp_dir().join(format!("imcodes_ocu2_ab_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_file = dir.join("calls.log");
+        let mode_file = dir.join("mode.txt");
+        let active_app_file = dir.join("active_app.txt");
+        let stub = dir.join("fake-ocu.sh");
+
+        let script = format!(
+            r#"#!/bin/sh
+LOG="{log}"
+MODE_FILE="{mode}"
+APP_FILE="{app}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":"2024-11-05","capabilities":{{}},"serverInfo":{{"name":"fake-ocu","version":"1.0"}}}}}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      tool=$(printf '%s' "$line" | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
+      printf '%s\n' "$tool" >> "$LOG"
+      mode=$(cat "$MODE_FILE" 2>/dev/null || echo "normal")
+      active=$(cat "$APP_FILE" 2>/dev/null || echo "Notes")
+      if [ "$tool" = "list_apps" ]; then
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"{{\\"activeApp\\":\\"%s\\",\\"windowTitle\\":\\"Main - %s\\"}}"}}]}}}}\n' "$id" "$active" "$active"
+      elif [ "$tool" = "get_app_state" ]; then
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"App: %s\\nWindow: Main - %s\\n[0] button \\"Save\\""}}]}}}}\n' "$id" "$active" "$active"
+      elif [ "$tool" = "click" ]; then
+        if [ "$mode" = "switch_after_click" ]; then
+          printf 'Terminal' > "$APP_FILE"
+        fi
+        if [ "$mode" = "fail_click" ]; then
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"isError":true,"content":[{{"type":"text","text":"element_missing"}}]}}}}\n' "$id"
+        else
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"click completed"}}]}}}}\n' "$id"
+        fi
+      else
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"%s completed"}}]}}}}\n' "$id" "$tool"
+      fi
+      ;;
+  esac
+done
+"#,
+            log = log_file.display(),
+            mode = mode_file.display(),
+            app = active_app_file.display()
+        );
+        std::fs::write(&stub, script).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let prev = std::env::var_os("IMCODES_COMPUTER_USE_EXE");
+        std::env::set_var("IMCODES_COMPUTER_USE_EXE", &stub);
+
+        let mut mgr_inner = ComputerUseManager::new();
+        mgr_inner.test_allow_headless_linux_ocu = true;
+        let mgr = Arc::new(mgr_inner);
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        // Case A: normal 3-step batch returns ok=true, stoppedEarly=false, trailing app_state
+        std::fs::write(&mode_file, "normal").unwrap();
+        std::fs::write(&active_app_file, "Notes").unwrap();
+        std::fs::write(&log_file, "").unwrap();
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_ab_case_a",
+                "tool": "action_batch",
+                "arguments": {
+                    "app": "Notes",
+                    "expectedApp": "Notes",
+                    "steps": [
+                        { "tool": "click", "arguments": { "x": 10, "y": 10 } },
+                        { "tool": "sleep", "arguments": { "ms": 15 } },
+                        { "tool": "type_text", "arguments": { "text": "ok" } }
+                    ]
+                },
+                "timeoutMs": 5000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let res_a = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res_a["ok"], true, "{res_a}");
+        let summary_a: Value = serde_json::from_str(res_a["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(summary_a["stoppedEarly"], false);
+        assert_eq!(summary_a["completedSteps"], 3);
+        let all_text_a: String = res_a["content"].as_array().unwrap().iter().filter_map(|i| i["text"].as_str()).collect::<Vec<_>>().join("\n");
+        assert!(all_text_a.contains("App: Notes"), "{all_text_a}");
+
+        // Case B: active window switches after step 0 -> step 1 (type_text) NEVER runs
+        std::fs::write(&mode_file, "switch_after_click").unwrap();
+        std::fs::write(&active_app_file, "Notes").unwrap();
+        std::fs::write(&log_file, "").unwrap();
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_ab_case_b",
+                "tool": "action_batch",
+                "arguments": {
+                    "app": "Notes",
+                    "steps": [
+                        { "tool": "click", "arguments": { "x": 10, "y": 10 } },
+                        { "tool": "type_text", "arguments": { "text": "must-not-run" } }
+                    ]
+                },
+                "timeoutMs": 5000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let res_b = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res_b["ok"], false, "{res_b}");
+        assert!(res_b["error"].as_str().unwrap().contains("window_changed"), "{res_b}");
+        let log_b = std::fs::read_to_string(&log_file).unwrap();
+        assert!(!log_b.contains("type_text"), "step 1 should not execute after window switch: {log_b}");
+        let summary_b: Value = serde_json::from_str(res_b["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(summary_b["stoppedEarly"], true);
+        assert_eq!(summary_b["completedSteps"], 1);
+        assert_eq!(summary_b["failedStepIndex"], 1);
+
+        // Case C: expectedApp mismatch before step 0 -> zero action steps execute
+        std::fs::write(&mode_file, "normal").unwrap();
+        std::fs::write(&active_app_file, "Safari").unwrap();
+        std::fs::write(&log_file, "").unwrap();
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_ab_case_c",
+                "tool": "action_batch",
+                "arguments": {
+                    "expectedApp": "Notes",
+                    "steps": [{ "tool": "click", "arguments": { "x": 5, "y": 5 } }]
+                },
+                "timeoutMs": 5000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let res_c = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res_c["ok"], false, "{res_c}");
+        assert!(res_c["error"].as_str().unwrap().contains("unexpected_app"), "{res_c}");
+        let log_c = std::fs::read_to_string(&log_file).unwrap();
+        assert!(!log_c.contains("click"), "click must not run when expectedApp mismatches: {log_c}");
+
+        // Case D: step failure stops batch fail-closed before subsequent steps
+        std::fs::write(&mode_file, "fail_click").unwrap();
+        std::fs::write(&active_app_file, "Notes").unwrap();
+        std::fs::write(&log_file, "").unwrap();
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_ab_case_d",
+                "tool": "action_batch",
+                "arguments": {
+                    "steps": [
+                        { "tool": "click", "arguments": { "x": 1, "y": 1 } },
+                        { "tool": "type_text", "arguments": { "text": "never" } }
+                    ]
+                },
+                "timeoutMs": 5000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let res_d = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res_d["ok"], false, "{res_d}");
+        assert!(res_d["error"].as_str().unwrap().contains("element_missing"), "{res_d}");
+        let log_d = std::fs::read_to_string(&log_file).unwrap();
+        assert!(!log_d.contains("type_text"), "step after failed click must not run: {log_d}");
+
+        // Case E: overall deadline truncates oversized batch sleep
+        std::fs::write(&mode_file, "normal").unwrap();
+        std::fs::write(&active_app_file, "Notes").unwrap();
+        let t_dl = Instant::now();
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_ab_case_e",
+                "tool": "action_batch",
+                "arguments": {
+                    "stopOnWindowChange": false,
+                    "steps": [{ "tool": "sleep", "arguments": { "ms": 2000 } }]
+                },
+                "timeoutMs": 1000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let res_e = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res_e["ok"], false, "{res_e}");
+        assert_eq!(res_e["timedOut"], true, "{res_e}");
+        assert!(t_dl.elapsed() < Duration::from_millis(1700), "sleep should abort at deadline");
+
+        // Case F: single-step click default vs returnStateAfter="app_state"
+        std::fs::write(&log_file, "").unwrap();
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_single_legacy",
+                "tool": "click",
+                "arguments": { "app": "Notes", "x": 10, "y": 10 },
+                "timeoutMs": 5000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let res_f1 = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res_f1["ok"], true);
+        assert_eq!(res_f1["content"].as_array().unwrap().len(), 1);
+        assert_eq!(res_f1["content"][0]["text"], "click completed");
+
+        std::fs::write(&log_file, "").unwrap();
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_single_state_after",
+                "tool": "click",
+                "arguments": { "app": "Notes", "x": 10, "y": 10, "returnStateAfter": "app_state" },
+                "timeoutMs": 5000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let res_f2 = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res_f2["ok"], true, "{res_f2}");
+        let f2_text: String = res_f2["content"].as_array().unwrap().iter().filter_map(|i| i["text"].as_str()).collect::<Vec<_>>().join("\n");
+        assert!(f2_text.contains("App: Notes"), "{f2_text}");
+
+        mgr.cancel_all().await;
+        if let Some(p) = prev {
+            std::env::set_var("IMCODES_COMPUTER_USE_EXE", p);
+        } else {
+            std::env::remove_var("IMCODES_COMPUTER_USE_EXE");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn browser_batch_reuses_single_cdp_ws_and_stops_early_on_wait_timeout_plus_single_step_return_snapshot() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_endpoint = format!("ws://127.0.0.1:{}/devtools/page/p_batch", addr.port());
+        let http_base = format!("http://127.0.0.1:{}", addr.port());
+        let ws_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wait_ready = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let ops_log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+        let ws_c = ws_endpoint.clone();
+        let wsc_c = Arc::clone(&ws_connections);
+        let wr_c = Arc::clone(&wait_ready);
+        let log_c = Arc::clone(&ops_log);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let ws_ep = ws_c.clone();
+                let wsc = Arc::clone(&wsc_c);
+                let wr = Arc::clone(&wr_c);
+                let log = Arc::clone(&log_c);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if req.to_ascii_lowercase().contains("upgrade: websocket") {
+                        wsc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let key = req
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("sec-websocket-key").then(|| v.trim().to_string())
+                            })
+                            .unwrap_or_default();
+                        let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+                        let hs = format!(
+                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                        );
+                        if stream.write_all(hs.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                            stream,
+                            tokio_tungstenite::tungstenite::protocol::Role::Server,
+                            None,
+                        )
+                        .await;
+                        while let Some(Ok(msg)) = ws.next().await {
+                            let Message::Text(txt) = msg else { continue };
+                            let Ok(val) = serde_json::from_str::<Value>(&txt) else { continue };
+                            let id = val["id"].as_u64().unwrap_or(0);
+                            let method = val["method"].as_str().unwrap_or("");
+                            let result = match method {
+                                "Page.enable" | "Runtime.enable" | "Emulation.setUserAgentOverride" => json!({}),
+                                "Page.navigate" => {
+                                    log.lock().unwrap().push("navigate".to_string());
+                                    let resp = json!({ "id": id, "result": { "frameId": "f1" } });
+                                    let _ = ws.send(Message::Text(resp.to_string().into())).await;
+                                    let ev = json!({ "method": "Page.loadEventFired", "params": { "timestamp": 1 } });
+                                    let _ = ws.send(Message::Text(ev.to_string().into())).await;
+                                    continue;
+                                }
+                                "Input.dispatchKeyEvent" => {
+                                    let kind = val["params"]["type"].as_str().unwrap_or("");
+                                    log.lock().unwrap().push(format!("key:{kind}"));
+                                    json!({})
+                                }
+                                "Runtime.evaluate" => {
+                                    let expr = val["params"]["expression"].as_str().unwrap_or("");
+                                    if expr.contains("visibleText") && expr.contains("elements") {
+                                        log.lock().unwrap().push("snapshot".to_string());
+                                        json!({
+                                            "result": {
+                                                "value": {
+                                                    "url": "https://batch.test/",
+                                                    "title": "Batch Page",
+                                                    "visibleText": "Ready",
+                                                    "elements": []
+                                                }
+                                            }
+                                        })
+                                    } else if expr.contains("hasVisibleText") {
+                                        log.lock().unwrap().push("wait_check".to_string());
+                                        json!({ "result": { "value": wr.load(std::sync::atomic::Ordering::SeqCst) } })
+                                    } else if expr.contains("'fill'") {
+                                        log.lock().unwrap().push("fill".to_string());
+                                        json!({ "result": { "value": true } })
+                                    } else if expr.contains("'click'") {
+                                        log.lock().unwrap().push("click".to_string());
+                                        json!({ "result": { "value": true } })
+                                    } else {
+                                        log.lock().unwrap().push(format!("eval:{expr}"));
+                                        json!({ "result": { "value": "done" } })
+                                    }
+                                }
+                                _ => json!({}),
+                            };
+                            let resp = json!({ "id": id, "result": result });
+                            if ws.send(Message::Text(resp.to_string().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        return;
+                    }
+                    let (status, body) = if req.contains("GET /json/version") {
+                        ("200 OK", json!({ "User-Agent": "HeadlessChrome/130.0.0.0" }))
+                    } else if req.contains("/json/new") {
+                        ("200 OK", json!({ "webSocketDebuggerUrl": ws_ep }))
+                    } else {
+                        ("404 Not Found", json!({}))
+                    };
+                    let body_str = serde_json::to_string(&body).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_str.len(),
+                        body_str
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mgr = Arc::new(ComputerUseManager::new());
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        // 1. Complete browser_batch over ONE single WebSocket connection + trailing snapshot
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_bb_ok_1",
+                "tool": "browser_batch",
+                "arguments": {
+                    "cdpEndpoint": http_base,
+                    "steps": [
+                        { "tool": "browser_navigate", "arguments": { "url": "https://batch.test/" } },
+                        { "tool": "browser_wait_for", "arguments": { "selector": "#ready", "timeoutMs": 300 } },
+                        { "tool": "browser_fill", "arguments": { "selector": "#input", "value": "hello" } },
+                        { "tool": "browser_click", "arguments": { "selector": "#go" } },
+                        { "tool": "browser_press", "arguments": { "key": "Enter" } },
+                        { "tool": "browser_evaluate", "arguments": { "script": "document.title" } }
+                    ]
+                },
+                "timeoutMs": 5000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let res_1 = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res_1["ok"], true, "{res_1}");
+        assert_eq!(ws_connections.load(std::sync::atomic::Ordering::SeqCst), 1, "entire browser_batch must reuse single CDP WS");
+        let summary_1: Value = serde_json::from_str(res_1["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(summary_1["completedSteps"], 6);
+        assert_eq!(summary_1["stoppedEarly"], false);
+        assert!(res_1["content"][1]["text"].as_str().unwrap().contains("Batch Page"));
+
+        // 2. browser_wait_for timeout aborts fail-closed BEFORE browser_click runs
+        ops_log.lock().unwrap().clear();
+        wait_ready.store(false, std::sync::atomic::Ordering::SeqCst);
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_bb_wait_timeout",
+                "tool": "browser_batch",
+                "arguments": {
+                    "steps": [
+                        { "tool": "browser_wait_for", "arguments": { "selector": "#never", "timeoutMs": 120, "pollIntervalMs": 30 } },
+                        { "tool": "browser_click", "arguments": { "selector": "#danger" } }
+                    ]
+                },
+                "timeoutMs": 5000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let res_2 = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res_2["ok"], false, "{res_2}");
+        assert!(res_2["error"].as_str().unwrap().contains("wait_timeout"), "{res_2}");
+        let logged_ops = ops_log.lock().unwrap().clone();
+        assert!(!logged_ops.iter().any(|op| op == "click"), "click after wait timeout must never run: {logged_ops:?}");
+        let summary_2: Value = serde_json::from_str(res_2["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(summary_2["stoppedEarly"], true);
+        assert_eq!(summary_2["completedSteps"], 0);
+        assert_eq!(summary_2["failedStepIndex"], 0);
+
+        // 3. Single-step browser_click default vs returnSnapshotAfter=true (still reuses single WS!)
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_bclick_legacy",
+                "tool": "browser_click",
+                "arguments": { "selector": "#go" },
+                "timeoutMs": 5000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let res_3 = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res_3["ok"], true);
+        assert_eq!(res_3["content"].as_array().unwrap().len(), 1);
+
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_bclick_snap",
+                "tool": "browser_click",
+                "arguments": { "selector": "#go", "returnSnapshotAfter": true },
+                "timeoutMs": 5000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let res_4 = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(res_4["ok"], true, "{res_4}");
+        assert_eq!(res_4["content"].as_array().unwrap().len(), 2);
+        assert!(res_4["content"][1]["text"].as_str().unwrap().contains("Batch Page"));
+        assert_eq!(ws_connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        mgr.cancel_all().await;
+        srv.abort();
     }
 }

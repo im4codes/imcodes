@@ -133,6 +133,8 @@ import {
   type RemoteExecOutputChunk,
 } from '../../shared/remote-exec.js';
 import {
+  COMPUTER_USE_ACTION_BATCH_MAX_STEPS,
+  COMPUTER_USE_BROWSER_BATCH_MAX_STEPS,
   COMPUTER_USE_DOC_TOPICS,
   COMPUTER_USE_DRAG_DURATION_MAX_MS,
   COMPUTER_USE_DRAG_DURATION_MIN_MS,
@@ -148,6 +150,7 @@ import {
   COMPUTER_USE_IMAGE_MIME_TYPES,
   computerUseDocs,
   computerUseMaxTimeoutMs,
+  validateComputerUseArguments,
   type ComputerUseDocTopic,
   type ComputerUseToolName,
   type ComputerUseOutcome,
@@ -6460,6 +6463,13 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       if (toolArgs !== undefined && utf8ByteLength(JSON.stringify(toolArgs)) > COMPUTER_USE_MAX_ARGUMENT_BYTES) {
         return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `arguments must be at most ${COMPUTER_USE_MAX_ARGUMENT_BYTES} UTF-8 bytes`);
       }
+      const argsCheck = validateComputerUseArguments(
+        toolRaw as ComputerUseToolName,
+        toolArgs as Record<string, unknown> | undefined,
+      );
+      if (!argsCheck.ok) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `invalid computer use arguments (${argsCheck.error})`);
+      }
       const timeoutMs = numberArg(args, 'timeoutMs');
       const maxTimeoutMs = computerUseMaxTimeoutMs(toolRaw as ComputerUseToolName);
       if (timeoutMs !== undefined && (!Number.isInteger(timeoutMs) || timeoutMs < COMPUTER_USE_MIN_TIMEOUT_MS || timeoutMs > maxTimeoutMs)) {
@@ -7743,11 +7753,15 @@ const schemas = {
   [MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL]: z.strictObject({
     machine: machineTargetRuntimeSchema,
     tool: z.enum(COMPUTER_USE_TOOLS),
-    arguments: z.record(z.string(), z.unknown()).optional().describe(`Drag duration_ms=${COMPUTER_USE_DRAG_DURATION_MIN_MS}..${COMPUTER_USE_DRAG_DURATION_MAX_MS}.`),
-    timeoutMs: z.number().int().min(COMPUTER_USE_MIN_TIMEOUT_MS).max(COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS).optional().describe(`GUI<=${COMPUTER_USE_MAX_TIMEOUT_MS}, shell_session1<=${COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS}.`),
+    arguments: z.record(z.string(), z.unknown()).optional().describe(`Drag ${COMPUTER_USE_DRAG_DURATION_MIN_MS}..${COMPUTER_USE_DRAG_DURATION_MAX_MS}ms; batch<=${COMPUTER_USE_ACTION_BATCH_MAX_STEPS}/${COMPUTER_USE_BROWSER_BATCH_MAX_STEPS}.`),
+    timeoutMs: z.number().int().min(COMPUTER_USE_MIN_TIMEOUT_MS).max(COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS).optional().describe(`GUI<=${COMPUTER_USE_MAX_TIMEOUT_MS}, shell<=${COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS}.`),
   }).superRefine((value, ctx) => {
     if (value.timeoutMs !== undefined && value.timeoutMs > computerUseMaxTimeoutMs(value.tool)) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['timeoutMs'], message: `timeoutMs exceeds the maximum for ${value.tool}` });
+    }
+    const argsCheck = validateComputerUseArguments(value.tool, value.arguments);
+    if (!argsCheck.ok) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['arguments'], message: `invalid computer use arguments (${argsCheck.error})` });
     }
   }),
   [MEMORY_MCP_TOOL_NAMES.CLOUD_DOCS]: z.strictObject({

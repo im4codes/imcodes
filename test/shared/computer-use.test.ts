@@ -70,4 +70,134 @@ describe('computer use protocol', () => {
       durationMs: 0,
     })).toMatchObject({ ok: false });
   });
+
+  it('registers action_batch and browser_batch as GUI_INPUT (never read-only) and enforces OCU 2.0 boundaries', async () => {
+    const {
+      COMPUTER_USE_ACTION_BATCH_MAX_STEPS,
+      COMPUTER_USE_BROWSER_BATCH_MAX_STEPS,
+      COMPUTER_USE_DEFAULT_MODEL_EFFORT,
+      COMPUTER_USE_RECOMMENDED_SUBSCRIPTION_LOW_MODELS,
+      isReadOnlyComputerUseTool,
+      validateComputerUseFrame,
+    } = await import('../../shared/computer-use.js');
+    const { DAEMON_COMMAND_TYPES } = await import('../../shared/daemon-command-types.js');
+    const { MACHINE_ACTION, machineActionForComputerUseTool } = await import('../../shared/machine-access-policy.js');
+
+    expect(COMPUTER_USE_TOOLS).toEqual(expect.arrayContaining(['action_batch', 'browser_batch']));
+    expect(isReadOnlyComputerUseTool('action_batch')).toBe(false);
+    expect(isReadOnlyComputerUseTool('browser_batch')).toBe(false);
+    expect(machineActionForComputerUseTool('action_batch')).toBe(MACHINE_ACTION.GUI_INPUT);
+    expect(machineActionForComputerUseTool('browser_batch')).toBe(MACHINE_ACTION.GUI_INPUT);
+    expect(COMPUTER_USE_DEFAULT_MODEL_EFFORT).toBe('low');
+    expect(COMPUTER_USE_RECOMMENDED_SUBSCRIPTION_LOW_MODELS).toEqual({
+      'agy-sdk': 'gemini-4-hydrogen-low',
+      'claude-code-sdk': 'haiku',
+      'codex-sdk': 'terra',
+    });
+
+    expect(validateComputerUseFrame({
+      type: DAEMON_COMMAND_TYPES.COMPUTER_USE,
+      correlationId: 'corr_ocu2_ab_valid',
+      tool: 'action_batch',
+      arguments: {
+        app: 'Notes',
+        expectedApp: 'Notes',
+        stopOnWindowChange: true,
+        returnStateAfter: 'app_state',
+        steps: [
+          { tool: 'click', arguments: { x: 10, y: 10 } },
+          { tool: 'sleep', arguments: { ms: 25 } },
+          { tool: 'type_text', arguments: { text: 'hello' } },
+        ],
+      },
+    })).toMatchObject({ ok: true });
+
+    // Counterexamples: shell_session1, nested batch, >max steps, invalid sleep, invalid returnStateAfter
+    for (const badFrame of [
+      {
+        tool: 'action_batch',
+        arguments: { steps: [{ tool: 'shell_session1', arguments: { command: 'rm -rf /' } }] },
+      },
+      {
+        tool: 'action_batch',
+        arguments: { steps: [{ tool: 'action_batch', arguments: { steps: [] } }] },
+      },
+      {
+        tool: 'action_batch',
+        arguments: { steps: [{ tool: 'browser_batch', arguments: { steps: [] } }] },
+      },
+      {
+        tool: 'action_batch',
+        arguments: { steps: Array.from({ length: COMPUTER_USE_ACTION_BATCH_MAX_STEPS + 1 }, () => ({ tool: 'press_key', arguments: { key: 'Tab' } })) },
+      },
+      {
+        tool: 'action_batch',
+        arguments: { steps: [{ tool: 'sleep', arguments: { ms: 5 } }] },
+      },
+      {
+        tool: 'action_batch',
+        arguments: { steps: [{ tool: 'sleep', arguments: { ms: 2001 } }] },
+      },
+      {
+        tool: 'click',
+        arguments: { x: 1, y: 1, returnStateAfter: 'bogus' },
+      },
+      {
+        tool: 'browser_click',
+        arguments: { selector: '#go', returnStateAfter: 'app_state' },
+      },
+      {
+        tool: 'browser_batch',
+        arguments: { steps: [{ tool: 'browser_wait_for', arguments: { timeoutMs: 200 } }] },
+      },
+      {
+        tool: 'browser_batch',
+        arguments: { steps: [{ tool: 'browser_wait_for', arguments: { selector: '#x', timeoutMs: 50 } }] },
+      },
+      {
+        tool: 'browser_batch',
+        arguments: { steps: Array.from({ length: COMPUTER_USE_BROWSER_BATCH_MAX_STEPS + 1 }, () => ({ tool: 'browser_press', arguments: { key: 'Tab' } })) },
+      },
+      {
+        tool: 'browser_click',
+        arguments: { selector: '#go', returnSnapshotAfter: 'yes' },
+      },
+    ]) {
+      expect(validateComputerUseFrame({
+        type: DAEMON_COMMAND_TYPES.COMPUTER_USE,
+        correlationId: 'corr_ocu2_invalid_01',
+        ...badFrame,
+      })).toMatchObject({ ok: false });
+    }
+  });
+
+  it('documents OCU 2.0 deterministic batching, early stop, returnStateAfter/returnSnapshotAfter, and subscription low tier', () => {
+    const overview = computerUseDocs('overview');
+    const workflow = computerUseDocs('workflow');
+    const tools = computerUseDocs('tools');
+    const browser = computerUseDocs('browser');
+    const safety = computerUseDocs('safety');
+
+    expect(overview).toContain('gemini-4-hydrogen-low');
+    expect(overview).toContain('haiku');
+    expect(overview).toContain('terra');
+    expect(overview).toMatch(/low reasoning effort/i);
+    expect(overview).toMatch(/zero per-usage Realtime\/Live/i);
+
+    expect(workflow).toContain('action_batch');
+    expect(workflow).toContain('browser_batch');
+    expect(workflow).toMatch(/NEVER blindly batch coordinates/i);
+
+    expect(tools).toContain('action_batch');
+    expect(tools).toContain('returnStateAfter');
+    expect(tools).toContain('stopOnWindowChange');
+
+    expect(browser).toContain('browser_batch');
+    expect(browser).toContain('browser_wait_for');
+    expect(browser).toContain('returnSnapshotAfter');
+
+    expect(safety).toContain('GUI_INPUT');
+    expect(safety).toContain('shell_session1');
+    expect(safety).toContain('stopOnWindowChange');
+  });
 });

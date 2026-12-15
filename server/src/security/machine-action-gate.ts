@@ -53,6 +53,52 @@ export function resetMachineActionGateForTests(): void {
 
 export const sha256Hex = (value: string): string => createHash('sha256').update(value).digest('hex');
 
+const COMPUTER_USE_SENSITIVE_ARG_KEYS = new Set([
+  'text',
+  'value',
+  'script',
+  'expression',
+  'command',
+  'input',
+  'password',
+]);
+
+function redactStepForAudit(step: unknown): { tool: string } {
+  if (typeof step !== 'object' || step === null || Array.isArray(step)) return { tool: 'unknown' };
+  const tool = typeof (step as { tool?: unknown }).tool === 'string'
+    ? (step as { tool: string }).tool
+    : 'unknown';
+  return { tool };
+}
+
+/**
+ * Redact sensitive user inputs inside Computer Use payloads (including `action_batch` and
+ * `browser_batch` step text/value/script fields) so plaintexts are never emitted into logs.
+ */
+export function redactComputerUsePayloadForAudit(
+  tool: string,
+  args: unknown,
+): { tool: string; redactedArguments?: Record<string, unknown> } {
+  if (typeof args !== 'object' || args === null || Array.isArray(args)) {
+    return { tool };
+  }
+  const src = args as Record<string, unknown>;
+  const redacted: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(src)) {
+    if (key === 'steps' && Array.isArray(val)) {
+      redacted.stepCount = val.length;
+      redacted.steps = val.map(redactStepForAudit);
+      continue;
+    }
+    if (COMPUTER_USE_SENSITIVE_ARG_KEYS.has(key)) {
+      redacted[key] = '[REDACTED]';
+      continue;
+    }
+    redacted[key] = val;
+  }
+  return { tool, redactedArguments: redacted };
+}
+
 /** What the audit may hold about an action's payload: a hash and a length, never the content. */
 export function describeActionPayload(payload: string): { commandSha256: string; commandLength: number } {
   return { commandSha256: sha256Hex(payload), commandLength: Buffer.byteLength(payload, 'utf8') };
