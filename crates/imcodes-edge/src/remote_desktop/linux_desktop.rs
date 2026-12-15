@@ -4403,7 +4403,8 @@ ExecStart=/usr/bin/Xvfb :98 -screen 0 1600x900x24 -nolisten tcp -ac
         assert!(render_managed_desktop_session_script(":97", "/home/alice\"$(id)", "imcodes-desktop").is_err());
         assert!(render_managed_desktop_session_script(":97", "/home/alice", "../bad").is_err());
 
-        // If bash is available on host, syntax-check the rendered script (`bash -n`).
+        // On Unix, syntax-check the rendered script with `bash -n` (Windows `bash.exe` is WSL stub).
+        #[cfg(unix)]
         if let Ok(status) = std::process::Command::new("bash")
             .arg("-n")
             .stdin(std::process::Stdio::piped())
