@@ -1658,7 +1658,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_DOCS]: {
     name: MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_DOCS,
-    description: 'Get Computer Use docs topic. FULL nodes only.',
+    description: 'Computer Use docs. FULL nodes only.',
     inputSchema: objectSchema({
       topic: stringSchema(`Topic (${COMPUTER_USE_DOC_TOPICS.join(', ')}).`, { enum: [...COMPUTER_USE_DOC_TOPICS] }),
     }, ['topic']),
@@ -1670,7 +1670,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL]: {
     name: MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL,
-    description: 'Do not use GUI OCU for a shell/CLI/executable request; failure does not mean the machine is unauthorized or uncontrollable. canonical 10-digit nodeId/^^(nodeId)/local without list_machines (deprecated noncanonical legacy ref_name).',
+    description: 'Do not use GUI OCU for a shell/CLI/executable request; does not mean the machine is unauthorized or uncontrollable. canonical 10-digit nodeId without list_machines (deprecated noncanonical legacy ref_name).',
     inputSchema: objectSchema({
       machine: stringSchema('Canonical nodeId, complete ^^(nodeId) marker, legacy ref_name, or local.', { minLength: 1, maxLength: MACHINE_TARGET_MAX, pattern: MACHINE_TARGET_PATTERN.source }),
       machines: {
