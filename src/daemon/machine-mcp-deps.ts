@@ -193,6 +193,8 @@ async function defaultLocalComputerUseCall(input: { tool: Parameters<NonNullable
     ...(input.arguments ? { arguments: input.arguments } : {}),
     ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
     ...(input.resourceOwner ? { resourceOwner: input.resourceOwner } : {}),
+  }, {
+    ...(input.signal ? { signal: input.signal } : {}),
   });
   return { outcome: result.ok ? 'completed' : 'tool_error', result };
 }
@@ -253,6 +255,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
     creds: DaemonCredential,
     includeOffline: boolean,
     sharedMachineAuthority: string | null,
+    signal?: AbortSignal,
   ): Promise<Awaited<ReturnType<typeof list>>> => {
     const machines = await list({
       serverUrl: creds.serverUrl,
@@ -260,6 +263,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       sourceToken: creds.token,
       ...(sharedMachineAuthority ? { sharedMachineAuthority } : {}),
       ...(includeOffline ? { includeOffline: true } : {}),
+      ...(signal ? { signal } : {}),
     });
     return machines;
   };
@@ -308,22 +312,29 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
   const listWithActiveAuthority = async (
     creds: DaemonCredential,
     includeOffline: boolean,
+    signal?: AbortSignal,
   ): Promise<{ machines: Awaited<ReturnType<typeof list>>; sharedMachineAuthority: string | null }> => {
+    if (signal?.aborted) {
+      throw new MachineControlPlaneError('transport', 'machines API request aborted');
+    }
     // Read the private turn context before discovery. A participant turn whose
     // authority hand-off is unavailable must fail here rather than listing the
     // owner's devices and later falling back to an owner-authored action.
     const sharedMachineAuthority = await loadSharedMachineAuthority();
+    if (signal?.aborted) {
+      throw new MachineControlPlaneError('transport', 'machines API request aborted');
+    }
     try {
       return {
-        machines: await listWithAuthority(creds, includeOffline, sharedMachineAuthority),
+        machines: await listWithAuthority(creds, includeOffline, sharedMachineAuthority, signal),
         sharedMachineAuthority,
       };
     } catch (err) {
-      if (isConfirmed403ControlPlaneError(err)) {
+      if (!signal?.aborted && isConfirmed403ControlPlaneError(err)) {
         const retry = await resolveRetryAuthority(sharedMachineAuthority);
-        if (retry.retry) {
+        if (!signal?.aborted && retry.retry) {
           return {
-            machines: await listWithAuthority(creds, includeOffline, retry.authority),
+            machines: await listWithAuthority(creds, includeOffline, retry.authority, signal),
             sharedMachineAuthority: retry.authority,
           };
         }
@@ -586,10 +597,11 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
     // surface maps them consistently with the exec path: `unbound` →
     // FEATURE_DISABLED, a real control-plane failure (transport/http/malformed) →
     // CONTROL_PLANE_UNAVAILABLE — never a silent empty "no machines" list.
-    async listMachines({ includeOffline }): Promise<MachineSummaryForTool[]> {
+    async listMachines({ includeOffline, signal }): Promise<MachineSummaryForTool[]> {
+      if (signal?.aborted) throw new MachineControlPlaneError('transport', 'machines API request aborted');
       const creds = await load();
       if (!creds) throw new MachineControlPlaneError('unbound', 'daemon is not bound to a server');
-      const { machines } = await listWithActiveAuthority(creds, includeOffline === true);
+      const { machines } = await listWithActiveAuthority(creds, includeOffline === true, signal);
       return machines.map(toSummary);
     },
 
@@ -755,9 +767,31 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       }
     },
 
-    async resolveComputerUseTargets({ machines }) {
+    async resolveComputerUseTargets({ machines, signal }) {
+      const makeAbortedPreflight = (machine: string, creds: DaemonCredential | null) => ({
+        machine,
+        canonicalKey: isLocalComputerUseTarget(machine, creds) && creds?.serverId
+          ? `server:${creds.serverId}`
+          : isLocalComputerUseTarget(machine, creds)
+            ? `local:${LOCAL_COMPUTER_USE_TARGETS[0]}`
+            : `unresolved:${machine}`,
+        preflightError: {
+          outcome: 'not_dispatched' as const,
+          reason: MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
+          error: 'computer use call aborted',
+        },
+      });
+      if (signal?.aborted) {
+        return machines.map((machine) => makeAbortedPreflight(machine, null));
+      }
       const creds = await load();
+      if (signal?.aborted) {
+        return machines.map((machine) => makeAbortedPreflight(machine, creds));
+      }
       const sharedMachineAuthority = await loadSharedMachineAuthority();
+      if (signal?.aborted) {
+        return machines.map((machine) => makeAbortedPreflight(machine, creds));
+      }
       const participantTurn = await (async () => {
         if (!overrides.participantTurnRequired) return false;
         try {
@@ -766,6 +800,9 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
           return true;
         }
       })();
+      if (signal?.aborted) {
+        return machines.map((machine) => makeAbortedPreflight(machine, creds));
+      }
       const isOwnerTurn = overrides.isOwnerTurnAuthority
         ? await (async () => {
             try {
@@ -775,6 +812,9 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
             }
           })()
         : isOwnerMachineAuthorityToken(sharedMachineAuthority);
+      if (signal?.aborted) {
+        return machines.map((machine) => makeAbortedPreflight(machine, creds));
+      }
       const allowLocalByAuthority = !sharedMachineAuthority || isOwnerTurn;
 
       const localCanonicalKey = () => (
@@ -812,16 +852,22 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       let all: Awaited<ReturnType<typeof list>> | null = null;
       let listFailure: { reason: MCPErrorReason; error: string } | null = null;
       try {
-        all = await listWithAuthority(creds, true, activeAuthority);
+        all = await listWithAuthority(creds, true, activeAuthority, signal);
       } catch (err) {
-        if (isConfirmed403ControlPlaneError(err)) {
+        if (signal?.aborted) {
+          listFailure = { reason: MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, error: 'computer use call aborted' };
+        } else if (isConfirmed403ControlPlaneError(err)) {
           const retry = await resolveRetryAuthority(activeAuthority);
-          if (retry.retry) {
+          if (signal?.aborted) {
+            listFailure = { reason: MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, error: 'computer use call aborted' };
+          } else if (retry.retry) {
             activeAuthority = retry.authority;
             try {
-              all = await listWithAuthority(creds, true, retry.authority);
+              all = await listWithAuthority(creds, true, retry.authority, signal);
             } catch (retryErr) {
-              if (retryErr instanceof MachineControlPlaneError) {
+              if (signal?.aborted) {
+                listFailure = { reason: MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, error: 'computer use call aborted' };
+              } else if (retryErr instanceof MachineControlPlaneError) {
                 const reason = retryErr.kind === 'unbound' ? MCP_ERROR_REASONS.FEATURE_DISABLED : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
                 listFailure = { reason, error: formatControlPlaneFailure(retryErr) };
               } else {
@@ -894,7 +940,14 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
     },
 
     async computerUseCall({ machine, pinnedServerId, tool, arguments: args, timeoutMs, signal }) {
+      const abortedResult = () => ({
+        outcome: 'not_dispatched' as const,
+        reason: MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
+        error: 'computer use call aborted',
+      });
+      if (signal?.aborted) return abortedResult();
       const creds = await load();
+      if (signal?.aborted) return abortedResult();
       // Resolve the private turn context before classifying any target as
       // local. A participant turn executes inside the owner's daemon, so
       // local/localhost/self/this/sourceServerId would otherwise bypass the
@@ -902,6 +955,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       // expiry and revocation state. A required context that cannot be loaded
       // throws here and MUST NOT degrade into an owner-authored local call.
       const sharedMachineAuthority = await loadSharedMachineAuthority();
+      if (signal?.aborted) return abortedResult();
       const participantTurn = await (async () => {
         if (!overrides.participantTurnRequired) return false;
         try {
@@ -910,6 +964,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
           return true;
         }
       })();
+      if (signal?.aborted) return abortedResult();
       // Owner local tools remain local (even when an owner-turn tree grant is active).
       // A participant turn or non-owner authority NEVER falls back to the owner's local backend.
       const isOwnerTurn = overrides.isOwnerTurnAuthority
@@ -921,6 +976,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
             }
           })()
         : isOwnerMachineAuthorityToken(sharedMachineAuthority);
+      if (signal?.aborted) return abortedResult();
       const allowLocalByAuthority = !sharedMachineAuthority || isOwnerTurn;
       const targetIsSelfServer = Boolean(creds?.serverId && pinnedServerId === creds.serverId);
       if ((isLocalComputerUseTarget(machine, creds) || targetIsSelfServer) && allowLocalByAuthority && !participantTurn) {
@@ -936,15 +992,18 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       let activeAuthority = sharedMachineAuthority;
       let all: Awaited<ReturnType<typeof list>>;
       try {
-        all = await listWithAuthority(creds, true, activeAuthority);
+        all = await listWithAuthority(creds, true, activeAuthority, signal);
       } catch (err) {
+        if (signal?.aborted) return abortedResult();
         if (isConfirmed403ControlPlaneError(err)) {
           const retry = await resolveRetryAuthority(activeAuthority);
+          if (signal?.aborted) return abortedResult();
           if (retry.retry) {
             activeAuthority = retry.authority;
             try {
-              all = await listWithAuthority(creds, true, retry.authority);
+              all = await listWithAuthority(creds, true, retry.authority, signal);
             } catch (retryErr) {
+              if (signal?.aborted) return abortedResult();
               if (retryErr instanceof MachineControlPlaneError) {
                 const reason = retryErr.kind === 'unbound' ? MCP_ERROR_REASONS.FEATURE_DISABLED : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
                 return { outcome: 'not_dispatched', reason, error: formatControlPlaneFailure(retryErr) };
@@ -962,6 +1021,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
           throw err;
         }
       }
+      if (signal?.aborted) return abortedResult();
       const matches = pinnedServerId
         ? all.filter((candidate) => candidate.serverId === pinnedServerId)
         : isLocalComputerUseTarget(machine, creds)
@@ -990,9 +1050,9 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
         ...(resourceOwner ? { resourceOwner } : {}),
       });
       let remote = await runComputerUse(activeAuthority);
-      if (isConfirmed403DispatchInvalidation(remote)) {
+      if (!signal?.aborted && isConfirmed403DispatchInvalidation(remote)) {
         const retry = await resolveRetryAuthority(activeAuthority);
-        if (retry.retry) {
+        if (!signal?.aborted && retry.retry) {
           remote = await runComputerUse(retry.authority);
         }
       }

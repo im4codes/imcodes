@@ -9867,42 +9867,135 @@ struct ForegroundContext {
     window_title: Option<String>,
 }
 
-fn strip_trailing_app_status_tags(line: &str) -> (&str, bool) {
-    let mut s = line.trim();
-    let mut is_active_flag = false;
-    loop {
-        let trimmed = s.trim_end();
-        let open_ch = if trimmed.ends_with(']') {
-            '['
-        } else if trimmed.ends_with(')') {
-            '('
-        } else {
-            break;
-        };
-        let Some(open_idx) = trimmed.rfind(open_ch) else {
-            break;
-        };
-        let inner = trimmed[open_idx + 1..trimmed.len() - 1].trim();
-        let lower_inner = inner.to_ascii_lowercase();
-        let has_active_token = lower_inner
-            .split(|c: char| c == ',' || c == ';' || c.is_ascii_whitespace())
-            .any(|tok| matches!(tok, "frontmost" | "active" | "focused"));
-        let looks_like_status_tag = has_active_token
-            || lower_inner
-                .split(|c: char| c == ',' || c == ';')
-                .any(|part| {
-                    let p = part.trim();
-                    matches!(p, "running" | "inactive" | "hidden" | "background")
-                        || p.starts_with("last-used=")
-                        || p.starts_with("uses=")
-                });
-        if !looks_like_status_tag {
+fn split_status_and_window(inner: &str) -> (Vec<String>, Option<String>) {
+    let trimmed = inner.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let mut win_idx: Option<usize> = None;
+    if lower.starts_with("window=") {
+        win_idx = Some(0);
+    } else {
+        for sep in [',', ';'] {
+            let mut search_start = 0usize;
+            while let Some(rel) = trimmed[search_start..].find(sep) {
+                let idx = search_start + rel;
+                let after = lower[idx + 1..].trim_start();
+                if after.starts_with("window=") {
+                    if win_idx.is_none_or(|cur| idx < cur) {
+                        win_idx = Some(idx);
+                    }
+                    break;
+                }
+                search_start = idx + 1;
+            }
+        }
+    }
+    let (meta_part, win_part) = match win_idx {
+        Some(idx) => {
+            let meta = trimmed[..idx].trim();
+            let rest = trimmed[idx..]
+                .trim_start_matches(|c: char| c == ',' || c == ';' || c.is_ascii_whitespace());
+            let win_val = if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("window=") {
+                Some(rest[7..].trim().to_string())
+            } else {
+                None
+            };
+            (meta, win_val)
+        }
+        None => (trimmed, None),
+    };
+    let meta_tokens = meta_part
+        .split(|c: char| c == ',' || c == ';')
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    (meta_tokens, win_part)
+}
+
+fn is_valid_status_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "frontmost" | "active" | "focused" | "running" | "inactive" | "hidden" | "background"
+    ) || tok
+        .strip_prefix("pid=")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+        || tok.starts_with("last-used=")
+        || tok.starts_with("uses=")
+}
+
+struct ParsedTrailingStatusTag {
+    prefix: String,
+    is_active_flag: bool,
+    is_excluded: bool,
+    has_running: bool,
+    has_pid: bool,
+    window_title: Option<String>,
+}
+
+fn parse_list_apps_trailing_tag(line: &str) -> Option<ParsedTrailingStatusTag> {
+    let trimmed = line.trim();
+    let open_ch = if trimmed.ends_with(']') {
+        '['
+    } else if trimmed.ends_with(')') {
+        '('
+    } else {
+        return None;
+    };
+    let bytes = trimmed.as_bytes();
+    let mut pos = 0usize;
+    while pos < trimmed.len() {
+        let rel = trimmed[pos..].find(open_ch)?;
+        let open_idx = pos + rel;
+        pos = open_idx + 1;
+        if open_idx >= trimmed.len() - 1 {
             break;
         }
-        is_active_flag |= has_active_token;
-        s = trimmed[..open_idx].trim_end();
+        if open_idx > 0 && !trimmed[..open_idx].chars().next_back().is_some_and(char::is_whitespace) {
+            continue;
+        }
+        let inner = trimmed[open_idx + 1..bytes.len() - 1].trim();
+        if inner.is_empty() {
+            continue;
+        }
+        let (meta_tokens, raw_window) = split_status_and_window(inner);
+        if meta_tokens.is_empty() || !meta_tokens.iter().all(|t| is_valid_status_token(t)) {
+            continue;
+        }
+        let is_active_flag = meta_tokens
+            .iter()
+            .any(|t| matches!(t.as_str(), "frontmost" | "active" | "focused"));
+        let is_excluded = meta_tokens
+            .iter()
+            .any(|t| matches!(t.as_str(), "inactive" | "hidden" | "background"));
+        let has_running = meta_tokens.iter().any(|t| t == "running");
+        let has_pid = meta_tokens.iter().any(|t| t.starts_with("pid="));
+        let window_title = raw_window.and_then(|raw| {
+            let unquoted = unquote_window_title(&raw);
+            if unquoted.is_empty() || unquoted.eq_ignore_ascii_case("untitled") {
+                None
+            } else {
+                Some(unquoted)
+            }
+        });
+        return Some(ParsedTrailingStatusTag {
+            prefix: trimmed[..open_idx].trim().to_string(),
+            is_active_flag,
+            is_excluded,
+            has_running,
+            has_pid,
+            window_title,
+        });
     }
-    (s.trim(), is_active_flag)
+    None
+}
+
+fn strip_trailing_app_status_tags(line: &str) -> (String, bool) {
+    let mut s = line.trim().to_string();
+    let mut is_active_flag = false;
+    while let Some(tag) = parse_list_apps_trailing_tag(&s) {
+        is_active_flag |= tag.is_active_flag;
+        s = tag.prefix;
+    }
+    (s.trim().to_string(), is_active_flag)
 }
 
 fn split_app_display_and_id(raw: &str) -> (String, Option<String>) {
@@ -9923,43 +10016,18 @@ fn split_app_display_and_id(raw: &str) -> (String, Option<String>) {
 }
 
 fn extract_running_window_candidate(line: &str) -> Option<ForegroundContext> {
-    let trimmed = line.trim();
-    if !trimmed.ends_with(']') {
+    let tag = parse_list_apps_trailing_tag(line)?;
+    if !tag.has_running || !tag.has_pid || tag.is_excluded || tag.prefix.is_empty() {
         return None;
     }
-    let open_idx = trimmed.find(" [")?;
-    let prefix = trimmed[..open_idx].trim();
-    let inner = trimmed[open_idx + 2..trimmed.len() - 1].trim();
-    let lower_inner = inner.to_ascii_lowercase();
-    let tokens: Vec<&str> = lower_inner
-        .split(|c: char| c == ',' || c == ';')
-        .map(str::trim)
-        .collect();
-    let has_running = tokens.iter().any(|t| *t == "running");
-    let has_pid = tokens.iter().any(|t| t.starts_with("pid="));
-    let has_excluded = tokens
-        .iter()
-        .any(|t| matches!(*t, "inactive" | "hidden" | "background"));
-    if !has_running || !has_pid || has_excluded || prefix.is_empty() {
-        return None;
-    }
-    let (app, app_id) = split_app_display_and_id(prefix);
+    let (app, app_id) = split_app_display_and_id(&tag.prefix);
     if app.is_empty() {
         return None;
     }
-    let window_title = lower_inner.find("window=").and_then(|rel| {
-        let raw_win = inner[rel + "window=".len()..].trim();
-        let unquoted = unquote_window_title(raw_win);
-        if unquoted.is_empty() || unquoted.eq_ignore_ascii_case("untitled") {
-            None
-        } else {
-            Some(unquoted)
-        }
-    });
     Some(ForegroundContext {
         app: Some(app),
         app_id,
-        window_title,
+        window_title: tag.window_title,
     })
 }
 
@@ -10056,7 +10124,7 @@ fn parse_foreground_from_list_apps(text: &str) -> ForegroundContext {
             if let Some(rest) = lower.starts_with(prefix).then(|| line[prefix.len()..].trim()) {
                 if !rest.is_empty() {
                     let (stripped, _) = strip_trailing_app_status_tags(rest);
-                    let (name, id) = split_app_display_and_id(stripped);
+                    let (name, id) = split_app_display_and_id(&stripped);
                     if !name.is_empty() {
                         ctx.app = Some(name);
                         if id.is_some() {
@@ -10075,7 +10143,7 @@ fn parse_foreground_from_list_apps(text: &str) -> ForegroundContext {
         }
         if ctx.app.is_none() && line.starts_with("* ") {
             let (stripped, _) = strip_trailing_app_status_tags(&line[2..]);
-            let (name, id) = split_app_display_and_id(stripped);
+            let (name, id) = split_app_display_and_id(&stripped);
             if !name.is_empty() {
                 ctx.app = Some(name);
                 ctx.app_id = id;
@@ -10084,7 +10152,7 @@ fn parse_foreground_from_list_apps(text: &str) -> ForegroundContext {
         if ctx.app.is_none() {
             let (stripped, has_active_flag) = strip_trailing_app_status_tags(line);
             if has_active_flag && !stripped.is_empty() {
-                let (name, id) = split_app_display_and_id(stripped);
+                let (name, id) = split_app_display_and_id(&stripped);
                 if !name.is_empty() {
                     ctx.app = Some(name);
                     ctx.app_id = id;
@@ -16600,10 +16668,17 @@ done
         assert_eq!(win_single.app_id.as_deref(), Some("ApplicationFrameHost"));
         assert_eq!(win_single.window_title.as_deref(), Some("\u{8bbe}\u{7f6e}"));
 
-        // Multiple Windows [running, pid=...] lines without explicit active flag remain ambiguous (fail-closed)
-        let win_multi = parse_foreground_from_list_apps(
-            "ApplicationFrameHost -- ApplicationFrameHost [running, pid=12796, window=Settings]\nnotepad -- notepad [running, pid=4321, window=Untitled - Notepad]",
+        // Multiple Windows [running, pid=...] lines remain ambiguous EVEN when titles contain active/focused/frontmost/inactive/commas/parens/brackets
+        let win_multi_keywords = parse_foreground_from_list_apps(
+            "editor -- editor [running, pid=1234, window=Project active (focused), [inactive]]\nnotes -- notes [running, pid=4231, window=Memo frontmost]",
         );
-        assert!(win_multi.app.is_none());
+        assert!(win_multi_keywords.app.is_none());
+
+        // Single Windows line whose title contains 'inactive' / 'hidden' must NOT be falsely excluded
+        let win_single_inactive_title = parse_foreground_from_list_apps(
+            "editor -- editor [running, pid=1234, window=Notes, inactive (hidden) draft]",
+        );
+        assert_eq!(win_single_inactive_title.app.as_deref(), Some("editor"));
+        assert_eq!(win_single_inactive_title.window_title.as_deref(), Some("Notes, inactive (hidden) draft"));
     }
 }

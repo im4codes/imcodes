@@ -775,4 +775,136 @@ describe('exec_remote / list_machines handlers (10.12)', () => {
       vi.useRealTimers();
     }
   });
+
+  it('aborts hung listMachines fetch inside real createDaemonMachineToolDeps + releases guard slot cleanly and forwards signal to local runner', async () => {
+    const { createDaemonMachineToolDeps } = await import('../../src/daemon/machine-mcp-deps.js');
+    const { listMachines } = await import('../../src/daemon/machine-exec-client.js');
+
+    let observedFetchSignal: AbortSignal | undefined;
+    let fetchRejectsOnAbort = false;
+    const hangingFetch: typeof fetch = (_input, init) => new Promise((_resolve, reject) => {
+      observedFetchSignal = init?.signal as AbortSignal | undefined;
+      observedFetchSignal?.addEventListener('abort', () => {
+        fetchRejectsOnAbort = true;
+        reject(new Error('fetch aborted'));
+      }, { once: true });
+    });
+
+    const realDeps = createDaemonMachineToolDeps({
+      loadCredential: async () => ({
+        serverUrl: 'http://127.0.0.1:19999',
+        serverId: 'srv-local',
+        token: 'tok-local',
+      }),
+      listMachines: (opts) => listMachines({ ...opts, fetchImpl: hangingFetch }),
+    });
+
+    const guard = new MemoryMcpResourceGuard({ maxRssBytes: 512 * 1024 * 1024, requestTimeoutMs: 5_000, maxConcurrent: 1 });
+    const mcpServer = createMemoryMcpServer({ ...caller(), transport: 'stdio' }, { machineDeps: realDeps }, {}, {}, {
+      toolCatalogMode: 'static_full',
+      resourceGuard: guard,
+    });
+    const mcpClient = new Client({ name: 'test-real-abort', version: '1.0.0' });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([mcpClient.connect(a), mcpServer.connect(b)]);
+    try {
+      // 1. Pre-resolution listMachines hangs -> external AbortController aborts -> real fetch aborted & slot freed immediately
+      const acList = new AbortController();
+      setTimeout(() => acList.abort(), 50);
+      const tList = Date.now();
+      await expect(mcpClient.callTool({
+        name: computerUseCall,
+        arguments: { machines: ['7454097385'], tool: 'list_apps' },
+      }, undefined, { signal: acList.signal, timeout: 10_000 })).rejects.toThrow();
+      expect(Date.now() - tList).toBeLessThan(1_000);
+      expect(observedFetchSignal?.aborted).toBe(true);
+      expect(fetchRejectsOnAbort).toBe(true);
+      await vi.waitFor(async () => {
+        expect(await guard.run('verify-slot-after-list-abort', () => 'freed')).toBe('freed');
+      }, { timeout: 300 });
+
+      // 2. Guard slot (maxConcurrent: 1) is truly free and defaultLocalComputerUseCall forwards real AbortSignal into runComputerUseTool
+      const acLocal = new AbortController();
+      setTimeout(() => acLocal.abort(), 50);
+      const tLocal = Date.now();
+      await expect(mcpClient.callTool({
+        name: computerUseCall,
+        arguments: {
+          machines: ['local'],
+          tool: 'action_batch',
+          arguments: { stopOnWindowChange: false, steps: [{ tool: 'sleep', arguments: { ms: 2_000 } }] },
+        },
+      }, undefined, { signal: acLocal.signal, timeout: 10_000 })).rejects.toThrow();
+      expect(Date.now() - tLocal).toBeLessThan(1_000);
+      await vi.waitFor(async () => {
+        expect(await guard.run('verify-slot-after-local-abort', () => 'freed')).toBe('freed');
+      }, { timeout: 300 });
+
+      // 3. Direct resolveComputerUseTargets honors signal without waiting
+      observedFetchSignal = undefined;
+      fetchRejectsOnAbort = false;
+      const acResolve = new AbortController();
+      setTimeout(() => acResolve.abort(), 40);
+      const resResolve = await realDeps.resolveComputerUseTargets!({ machines: ['7454097385'], signal: acResolve.signal });
+      expect(resResolve).toMatchObject([{
+        machine: '7454097385',
+        canonicalKey: 'unresolved:7454097385',
+        preflightError: {
+          outcome: 'not_dispatched',
+          reason: 'control_plane_unavailable',
+          error: 'computer use call aborted',
+        },
+      }]);
+      expect(observedFetchSignal?.aborted).toBe(true);
+      expect(fetchRejectsOnAbort).toBe(true);
+    } finally {
+      await mcpClient.close();
+      await mcpServer.close();
+    }
+
+    // 4. Server-side MemoryMcpResourceGuard timeout also aborts hung listMachines fetch and immediately frees maxConcurrent: 1 slot
+    observedFetchSignal = undefined;
+    fetchRejectsOnAbort = false;
+    const timeoutGuard = new MemoryMcpResourceGuard({ maxRssBytes: 512 * 1024 * 1024, requestTimeoutMs: 80, maxConcurrent: 1 });
+    const mcpServerTimeout = createMemoryMcpServer({ ...caller(), transport: 'stdio' }, { machineDeps: realDeps }, {}, {}, {
+      toolCatalogMode: 'static_full',
+      resourceGuard: timeoutGuard,
+    });
+    const mcpClientTimeout = new Client({ name: 'test-real-timeout', version: '1.0.0' });
+    const [ta, tb] = InMemoryTransport.createLinkedPair();
+    await Promise.all([mcpClientTimeout.connect(ta), mcpServerTimeout.connect(tb)]);
+    try {
+      const tTimeout = Date.now();
+      const timeoutRes = await mcpClientTimeout.callTool({
+        name: MEMORY_MCP_TOOL_NAMES.LIST_MACHINES,
+        arguments: {},
+      });
+      expect(Date.now() - tTimeout).toBeLessThan(1_000);
+      expect((timeoutRes as { isError?: boolean }).isError).toBe(true);
+      expect(JSON.stringify(timeoutRes)).toContain('memory_mcp_request_timeout');
+      expect(observedFetchSignal?.aborted).toBe(true);
+      expect(fetchRejectsOnAbort).toBe(true);
+      await vi.waitFor(async () => {
+        expect(await timeoutGuard.run('verify-slot-after-server-timeout', () => 'freed')).toBe('freed');
+      }, { timeout: 300 });
+
+      observedFetchSignal = undefined;
+      fetchRejectsOnAbort = false;
+      const tDirectTimeout = Date.now();
+      await expect(timeoutGuard.run(
+        computerUseCall,
+        (guardSignal) => realDeps.computerUseCall!({ machines: ['7454097385'], tool: 'list_apps', signal: guardSignal }),
+        80,
+      )).rejects.toThrow('memory_mcp_request_timeout');
+      expect(Date.now() - tDirectTimeout).toBeLessThan(1_000);
+      expect(observedFetchSignal?.aborted).toBe(true);
+      expect(fetchRejectsOnAbort).toBe(true);
+      await vi.waitFor(async () => {
+        expect(await timeoutGuard.run('verify-slot-after-cuc-timeout', () => 'freed')).toBe('freed');
+      }, { timeout: 300 });
+    } finally {
+      await mcpClientTimeout.close();
+      await mcpServerTimeout.close();
+    }
+  });
 });

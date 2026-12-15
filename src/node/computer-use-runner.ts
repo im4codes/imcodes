@@ -419,12 +419,98 @@ function isNoAppStateError(raw: unknown): boolean {
     && (item as { text: string }).text.includes('No app state is available')));
 }
 
+function throwIfSignalAborted(signal?: AbortSignal, message = 'aborted'): void {
+  if (signal?.aborted) {
+    throw new Error(message);
+  }
+}
+
+function sleepCancellable(ms: number, signal?: AbortSignal, abortMessage = 'aborted'): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new Error(abortMessage));
+  }
+  const waitMs = Math.max(0, ms);
+  if (waitMs === 0) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error(abortMessage));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, waitMs);
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+  onAbortCleanup?: () => void,
+  abortMessage = 'aborted',
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    onAbortCleanup?.();
+    return Promise.reject(new Error(abortMessage));
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      onAbortCleanup?.();
+      reject(new Error(abortMessage));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+function combinedFetchSignal(timeoutMs: number, signal?: AbortSignal): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error('timeout')), Math.max(1, timeoutMs));
+  timer.unref?.();
+  const onAbort = () => controller.abort(signal?.reason ?? new Error('aborted'));
+  if (signal) {
+    if (signal.aborted) {
+      clearTimeout(timer);
+      controller.abort(signal.reason ?? new Error('aborted'));
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  }
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    },
+  };
+}
+
 interface JsonRpcResponse { id?: unknown; result?: unknown; error?: { message?: unknown } | unknown }
 
 type PendingMcp = {
   resolve: (value: JsonRpcResponse) => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+  cleanupAbort?: () => void;
 };
 
 class OpenComputerUseMcpClient {
@@ -445,16 +531,19 @@ class OpenComputerUseMcpClient {
     args: Record<string, unknown>,
     deadlineMsOrTimeout: number,
     isAbsoluteDeadline = false,
+    signal?: AbortSignal,
   ): Promise<unknown> {
+    throwIfSignalAborted(signal);
     const deadlineMs = isAbsoluteDeadline ? deadlineMsOrTimeout : (Date.now() + deadlineMsOrTimeout);
     remainingMsOrThrow(deadlineMs, 'open_computer_use_mcp_timeout:tools/call');
-    await this.ensureStarted(deadlineMs);
+    await this.ensureStarted(deadlineMs, signal);
+    throwIfSignalAborted(signal);
     const rem = remainingMsOrThrow(deadlineMs, 'open_computer_use_mcp_timeout:tools/call');
     const helperTool = helperToolName(tool);
     return await this.request('tools/call', {
       name: helperTool,
       arguments: openComputerUseMcpToolArgs(helperTool, args),
-    }, rem);
+    }, rem, signal);
   }
 
   async close(): Promise<void> {
@@ -467,7 +556,8 @@ class OpenComputerUseMcpClient {
     this.buffer = '';
   }
 
-  private async ensureStarted(deadlineMs: number): Promise<void> {
+  private async ensureStarted(deadlineMs: number, signal?: AbortSignal): Promise<void> {
+    throwIfSignalAborted(signal);
     if (this.child && !this.child.killed && this.child.exitCode === null) return;
     if (!this.starting) {
       this.starting = this.start(deadlineMs).finally(() => {
@@ -477,13 +567,19 @@ class OpenComputerUseMcpClient {
     const rem = remainingMsOrThrow(deadlineMs, 'open_computer_use_mcp_timeout:initialize');
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await Promise.race([
-        this.starting,
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error('open_computer_use_mcp_timeout:initialize')), rem);
-          timer.unref?.();
-        }),
-      ]);
+      await raceWithAbort(
+        Promise.race([
+          this.starting,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('open_computer_use_mcp_timeout:initialize')), rem);
+            timer.unref?.();
+          }),
+        ]),
+        signal,
+        () => {
+          void this.close().catch(() => {});
+        },
+      );
     } finally {
       if (timer) clearTimeout(timer);
     }
@@ -554,19 +650,30 @@ class OpenComputerUseMcpClient {
     }
   }
 
-  private request(method: string, params: unknown, timeoutMs: number): Promise<unknown> {
+  private request(method: string, params: unknown, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
+    if (signal?.aborted) return Promise.reject(new Error('aborted'));
     if (timeoutMs <= 0) return Promise.reject(new Error(`open_computer_use_mcp_timeout:${method}`));
     const child = this.child;
     if (!child || child.killed || child.exitCode !== null) return Promise.reject(new Error('open_computer_use_mcp_not_running'));
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        const pending = this.pending.get(id);
+        if (!pending) return;
+        clearTimeout(pending.timer);
+        this.pending.delete(id);
+        reject(new Error('aborted'));
+      };
       const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
         this.pending.delete(id);
         reject(new Error(`open_computer_use_mcp_timeout:${method}`));
       }, timeoutMs);
       timer.unref?.();
+      signal?.addEventListener('abort', onAbort, { once: true });
       this.pending.set(id, {
         resolve: (message) => {
+          signal?.removeEventListener('abort', onAbort);
           if (message.error) {
             const err = message.error;
             const text = err && typeof err === 'object' && !Array.isArray(err) && typeof (err as { message?: unknown }).message === 'string'
@@ -577,11 +684,18 @@ class OpenComputerUseMcpClient {
           }
           resolve(message.result);
         },
-        reject,
+        reject: (err) => {
+          signal?.removeEventListener('abort', onAbort);
+          reject(err);
+        },
         timer,
+        cleanupAbort: () => {
+          signal?.removeEventListener('abort', onAbort);
+        },
       });
       try { this.send({ jsonrpc: '2.0', id, method, params }); }
       catch (error) {
+        signal?.removeEventListener('abort', onAbort);
         clearTimeout(timer);
         this.pending.delete(id);
         reject(error instanceof Error ? error : new Error(String(error)));
@@ -609,6 +723,7 @@ class OpenComputerUseMcpClient {
       const pending = this.pending.get(parsed.id);
       if (!pending) continue;
       clearTimeout(pending.timer);
+      pending.cleanupAbort?.();
       this.pending.delete(parsed.id);
       pending.resolve(parsed);
     }
@@ -617,6 +732,7 @@ class OpenComputerUseMcpClient {
   private rejectAll(error: Error): void {
     for (const [id, pending] of this.pending) {
       clearTimeout(pending.timer);
+      pending.cleanupAbort?.();
       pending.reject(error);
       this.pending.delete(id);
     }
@@ -681,19 +797,23 @@ async function callOpenComputerUseMcpTool(
   args: Record<string, unknown>,
   timeoutMs: number,
   owner: SessionResourceOwner | null,
-  options?: { deadlineMs?: number; skipNoAppStateRetry?: boolean },
+  options?: { deadlineMs?: number; skipNoAppStateRetry?: boolean; signal?: AbortSignal },
 ): Promise<unknown> {
   if (owner) ensureComputerUseExpirySweep();
+  throwIfSignalAborted(options?.signal);
   const deadlineMs = options?.deadlineMs ?? (Date.now() + timeoutMs);
   remainingMsOrThrow(deadlineMs, 'open_computer_use_mcp_timeout');
-  const client = await openComputerUseMcpClient(owner);
+  const client = await raceWithAbort(openComputerUseMcpClient(owner), options?.signal);
+  throwIfSignalAborted(options?.signal);
   remainingMsOrThrow(deadlineMs, 'open_computer_use_mcp_timeout');
-  const result = await client.callTool(tool, args, deadlineMs, true);
+  const result = await client.callTool(tool, args, deadlineMs, true, options?.signal);
   if (!options?.skipNoAppStateRetry && isActionTool(tool) && typeof args.app === 'string' && args.app.trim() && isNoAppStateError(result)) {
+    throwIfSignalAborted(options?.signal);
     remainingMsOrThrow(deadlineMs, 'open_computer_use_mcp_timeout');
-    await client.callTool('get_app_state', { app: args.app, text_limit: 1_000, max_tree_nodes: 1_500, max_tree_depth: 80 }, deadlineMs, true);
+    await client.callTool('get_app_state', { app: args.app, text_limit: 1_000, max_tree_nodes: 1_500, max_tree_depth: 80 }, deadlineMs, true, options?.signal);
+    throwIfSignalAborted(options?.signal);
     remainingMsOrThrow(deadlineMs, 'open_computer_use_mcp_timeout');
-    return await client.callTool(tool, args, deadlineMs, true);
+    return await client.callTool(tool, args, deadlineMs, true, options?.signal);
   }
   return result;
 }
@@ -860,20 +980,28 @@ async function compressImageBase64(
   options: ComputerUseReturnOptions,
   ctx?: { deadlineMs?: number; signal?: AbortSignal },
 ): Promise<{ data: string; mimeType: string; truncated: boolean }> {
+  throwIfSignalAborted(ctx?.signal);
   if (process.platform === 'win32') {
-    const compressed = await compressImageBase64WithWindowsDrawing(data, options, ctx).catch(() => null);
+    const compressed = await compressImageBase64WithWindowsDrawing(data, options, ctx).catch((err) => {
+      if (ctx?.signal?.aborted || (err instanceof Error && err.message === 'image_compress_aborted')) {
+        throw new Error('aborted');
+      }
+      return null;
+    });
+    if (ctx?.signal?.aborted) throw new Error('aborted');
     if (compressed) {
       return { data: compressed.data, mimeType: compressed.mimeType, truncated: compressed.truncated };
     }
-    if (ctx?.signal?.aborted || (ctx?.deadlineMs !== undefined && ctx.deadlineMs - Date.now() <= 0)) {
+    if (ctx?.deadlineMs !== undefined && ctx.deadlineMs - Date.now() <= 0) {
       return { data: '', mimeType: 'image/png', truncated: true };
     }
   } else if (process.platform === 'darwin') {
     const compressed = await compressImageBase64WithMacSips(data, options, ctx).catch(() => null);
+    if (ctx?.signal?.aborted) throw new Error('aborted');
     if (compressed) {
       return { data: compressed.data, mimeType: compressed.mimeType, truncated: compressed.truncated };
     }
-    if (ctx?.signal?.aborted || (ctx?.deadlineMs !== undefined && ctx.deadlineMs - Date.now() <= 0)) {
+    if (ctx?.deadlineMs !== undefined && ctx.deadlineMs - Date.now() <= 0) {
       return { data: '', mimeType: 'image/png', truncated: true };
     }
   }
@@ -1136,9 +1264,16 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
 
 let fastPointerClient: FastWindowsPointerClient | null = null;
 
-function runFastWindowsCoordinatePointerAction(tool: 'click' | 'drag', args: Record<string, unknown>, timeoutMs: number): Promise<boolean> {
+function runFastWindowsCoordinatePointerAction(
+  tool: 'click' | 'drag',
+  args: Record<string, unknown>,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (signal?.aborted) return Promise.reject(new Error('aborted'));
   fastPointerClient ??= new FastWindowsPointerClient();
-  return tool === 'drag' ? fastPointerClient.drag(args, timeoutMs) : fastPointerClient.click(args, timeoutMs);
+  const pending = tool === 'drag' ? fastPointerClient.drag(args, timeoutMs) : fastPointerClient.click(args, timeoutMs);
+  return raceWithAbort(pending, signal);
 }
 
 
@@ -1394,6 +1529,7 @@ async function normalizeContent(
     }
     if (record.type === 'image' && typeof record.data === 'string') {
       if (!options.includeImage) continue;
+      throwIfSignalAborted(ctx?.signal);
       const image = await compressImageBase64(record.data, options, ctx);
       truncated ||= image.truncated;
       if (image.data) {
@@ -1494,9 +1630,12 @@ function shellCommandForPlatform(shell: string | undefined, command: string): { 
   return { file: shell === 'bash' ? 'bash' : 'sh', args: ['-lc', command] };
 }
 
-function runSessionShell(args: Record<string, unknown>, timeoutMs: number): Promise<{ exitCode: number | null; stdout: string; stderr: string; timedOut: boolean; truncated: boolean; error?: string }> {
+function runSessionShell(args: Record<string, unknown>, timeoutMs: number, signal?: AbortSignal): Promise<{ exitCode: number | null; stdout: string; stderr: string; timedOut: boolean; truncated: boolean; error?: string }> {
   const command = typeof args.command === 'string' ? args.command : '';
   if (!command) return Promise.resolve({ exitCode: null, stdout: '', stderr: '', timedOut: false, truncated: false, error: 'command is required' });
+  if (signal?.aborted) {
+    return Promise.resolve({ exitCode: null, stdout: '', stderr: '', timedOut: false, truncated: false, error: 'aborted' });
+  }
   const cwd = typeof args.cwd === 'string' && args.cwd ? args.cwd : undefined;
   const shell = typeof args.shell === 'string' ? args.shell : undefined;
   const spec = shellCommandForPlatform(shell, command);
@@ -1508,12 +1647,22 @@ function runSessionShell(args: Record<string, unknown>, timeoutMs: number): Prom
     let stderrBytes = 0;
     let truncated = false;
     let settled = false;
-    const timer = setTimeout(() => {
+    const onAbort = () => {
+      if (settled) return;
       settled = true;
+      clearTimeout(timer);
+      child.kill();
+      resolve({ exitCode: null, stdout: Buffer.concat(stdoutChunks).toString('utf8'), stderr: Buffer.concat(stderrChunks).toString('utf8'), timedOut: false, truncated, error: 'aborted' });
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
       child.kill();
       resolve({ exitCode: null, stdout: Buffer.concat(stdoutChunks).toString('utf8'), stderr: Buffer.concat(stderrChunks).toString('utf8'), timedOut: true, truncated, error: 'shell_session1_timeout' });
     }, timeoutMs);
     timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
     const collect = (chunks: Buffer[], which: 'stdout' | 'stderr') => (chunk: Buffer) => {
       const max = SHELL_SESSION1_OUTPUT_MAX_BYTES;
       const current = which === 'stdout' ? stdoutBytes : stderrBytes;
@@ -1531,12 +1680,14 @@ function runSessionShell(args: Record<string, unknown>, timeoutMs: number): Prom
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       resolve({ exitCode: null, stdout: Buffer.concat(stdoutChunks).toString('utf8'), stderr: Buffer.concat(stderrChunks).toString('utf8'), timedOut: false, truncated, error: err.message });
     });
     child.on('close', (code) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       resolve({
         exitCode: code,
         stdout: Buffer.concat(stdoutChunks).toString('utf8'),
@@ -1548,8 +1699,8 @@ function runSessionShell(args: Record<string, unknown>, timeoutMs: number): Prom
   });
 }
 
-async function runShellSession1(request: ComputerUseRequest, timeoutMs: number, started: number): Promise<ComputerUseResult> {
-  const result = await runSessionShell(request.arguments ?? {}, timeoutMs);
+async function runShellSession1(request: ComputerUseRequest, timeoutMs: number, started: number, signal?: AbortSignal): Promise<ComputerUseResult> {
+  const result = await runSessionShell(request.arguments ?? {}, timeoutMs, signal);
   const payload = {
     exitCode: result.exitCode,
     stdout: result.stdout,
@@ -2673,12 +2824,17 @@ async function captureBrowserViewport(
   client: BrowserCdpCaller,
   args: Record<string, unknown>,
   deadlineMsOrTimeout: number,
-  options?: { isAbsoluteDeadline?: boolean },
+  options?: { isAbsoluteDeadline?: boolean; signal?: AbortSignal },
 ): Promise<BrowserViewportScreenshot> {
   if (args.includeImage !== true) return { truncated: false };
-  const deadlineMs = options?.isAbsoluteDeadline ? deadlineMsOrTimeout : Date.now() + deadlineMsOrTimeout;
-  const maxCallMs = () => Math.min(remainingMsOrThrow(deadlineMs), 30_000);
-  const metrics = await client.call('Page.getLayoutMetrics', {}, maxCallMs()).catch((err) => {
+  throwIfSignalAborted(options?.signal);
+  const maxCallMs = () => (
+    options?.isAbsoluteDeadline
+      ? Math.min(remainingMsOrThrow(deadlineMsOrTimeout), 30_000)
+      : Math.min(deadlineMsOrTimeout, 30_000)
+  );
+  const metrics = await raceWithAbort(client.call('Page.getLayoutMetrics', {}, maxCallMs()), options?.signal).catch((err) => {
+    if (options?.signal?.aborted || (err instanceof Error && err.message === 'aborted')) throw err;
     if (err instanceof Error && /timeout/i.test(err.message)) throw err;
     return null;
   }) as {
@@ -2709,13 +2865,14 @@ async function captureBrowserViewport(
 
   let usedFallback = false;
   for (const attempt of attempts) {
-    const raw = await client.call('Page.captureScreenshot', {
+    throwIfSignalAborted(options?.signal);
+    const raw = await raceWithAbort(client.call('Page.captureScreenshot', {
       format: attempt.format,
       ...(attempt.quality !== undefined ? { quality: attempt.quality } : {}),
       fromSurface: true,
       captureBeyondViewport: false,
       ...(clip ? { clip } : {}),
-    }, maxCallMs()) as { data?: unknown };
+    }, maxCallMs()), options?.signal) as { data?: unknown };
     if (typeof raw?.data !== 'string' || raw.data.length === 0) throw new Error('browser_screenshot_missing_data');
     if (utf8Bytes(raw.data) <= COMPUTER_USE_MAX_IMAGE_BASE64_BYTES) {
       return {
@@ -2814,37 +2971,44 @@ class BrowserUseController {
 
   constructor(private readonly resourceOwner: SessionResourceOwner | null) {}
 
-  async run(tool: ComputerUseToolName, args: Record<string, unknown>, timeoutMs: number): Promise<{ content: ComputerUseContentItem[]; truncated?: boolean; error?: string; timedOut?: boolean }> {
+  async run(
+    tool: ComputerUseToolName,
+    args: Record<string, unknown>,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<{ content: ComputerUseContentItem[]; truncated?: boolean; error?: string; timedOut?: boolean }> {
     if (tool === 'browser_close') {
       await this.close();
       return { content: [{ type: 'text', text: 'browser closed' }] };
     }
+    throwIfSignalAborted(signal);
     const deadlineMs = Date.now() + timeoutMs;
-    const client = await this.ensureClient(args, deadlineMs);
+    const client = await this.ensureClient(args, deadlineMs, signal);
+    throwIfSignalAborted(signal);
     if (this.resourceId) await touchSessionResource(this.resourceId);
     if (tool === 'browser_open' || tool === 'browser_navigate') {
       const url = optionalStringArg(args, 'url');
       if (tool === 'browser_navigate' && !url) throw new Error('url_required');
-      if (url) await this.navigate(client, url, deadlineMs);
+      if (url) await this.navigate(client, url, deadlineMs, signal);
       if (args.returnSnapshotAfter === false) {
         return { content: [{ type: 'text', text: `${tool} completed` }] };
       }
-      return this.snapshot(client, args, deadlineMs);
+      return this.snapshot(client, args, deadlineMs, signal);
     }
-    if (tool === 'browser_snapshot') return this.snapshot(client, args, deadlineMs);
+    if (tool === 'browser_snapshot') return this.snapshot(client, args, deadlineMs, signal);
     if (tool === 'browser_click') {
-      await this.evalInPage(client, browserSelectorScript(args, 'click'), deadlineMs);
-      if (args.returnSnapshotAfter === true && deadlineMs - Date.now() > 100) {
-        const snap = await this.snapshot(client, args, deadlineMs);
+      await this.evalInPage(client, browserSelectorScript(args, 'click'), deadlineMs, signal);
+      if (args.returnSnapshotAfter === true && !signal?.aborted && deadlineMs - Date.now() > 100) {
+        const snap = await this.snapshot(client, args, deadlineMs, signal);
         return { content: [{ type: 'text', text: 'browser_click completed' }, ...snap.content], ...(snap.truncated ? { truncated: true } : {}) };
       }
       return { content: [{ type: 'text', text: 'browser_click completed' }] };
     }
     if (tool === 'browser_fill') {
       if (typeof args.value !== 'string') throw new Error('value_required');
-      await this.evalInPage(client, browserSelectorScript(args, 'fill'), deadlineMs);
-      if (args.returnSnapshotAfter === true && deadlineMs - Date.now() > 100) {
-        const snap = await this.snapshot(client, args, deadlineMs);
+      await this.evalInPage(client, browserSelectorScript(args, 'fill'), deadlineMs, signal);
+      if (args.returnSnapshotAfter === true && !signal?.aborted && deadlineMs - Date.now() > 100) {
+        const snap = await this.snapshot(client, args, deadlineMs, signal);
         return { content: [{ type: 'text', text: 'browser_fill completed' }, ...snap.content], ...(snap.truncated ? { truncated: true } : {}) };
       }
       return { content: [{ type: 'text', text: 'browser_fill completed' }] };
@@ -2853,11 +3017,11 @@ class BrowserUseController {
       const key = optionalStringArg(args, 'key');
       if (!key) throw new Error('key_required');
       const selector = optionalStringArg(args, 'selector');
-      if (selector) await this.evalInPage(client, browserSelectorScript(args, 'focus'), deadlineMs);
-      await client.call('Input.dispatchKeyEvent', { type: 'keyDown', key }, Math.min(remainingMsOrThrow(deadlineMs), 30_000));
-      await client.call('Input.dispatchKeyEvent', { type: 'keyUp', key }, Math.min(remainingMsOrThrow(deadlineMs), 30_000));
-      if (args.returnSnapshotAfter === true && deadlineMs - Date.now() > 100) {
-        const snap = await this.snapshot(client, args, deadlineMs);
+      if (selector) await this.evalInPage(client, browserSelectorScript(args, 'focus'), deadlineMs, signal);
+      await raceWithAbort(client.call('Input.dispatchKeyEvent', { type: 'keyDown', key }, Math.min(remainingMsOrThrow(deadlineMs), 30_000)), signal);
+      await raceWithAbort(client.call('Input.dispatchKeyEvent', { type: 'keyUp', key }, Math.min(remainingMsOrThrow(deadlineMs), 30_000)), signal);
+      if (args.returnSnapshotAfter === true && !signal?.aborted && deadlineMs - Date.now() > 100) {
+        const snap = await this.snapshot(client, args, deadlineMs, signal);
         return { content: [{ type: 'text', text: 'browser_press completed' }, ...snap.content], ...(snap.truncated ? { truncated: true } : {}) };
       }
       return { content: [{ type: 'text', text: 'browser_press completed' }] };
@@ -2865,10 +3029,10 @@ class BrowserUseController {
     if (tool === 'browser_evaluate') {
       const script = optionalStringArg(args, 'script');
       if (!script) throw new Error('script_required');
-      const result = await this.evalInPage(client, script, deadlineMs);
+      const result = await this.evalInPage(client, script, deadlineMs, signal);
       const output = truncateJsonText(result);
-      if (args.returnSnapshotAfter === true && deadlineMs - Date.now() > 100) {
-        const snap = await this.snapshot(client, args, deadlineMs);
+      if (args.returnSnapshotAfter === true && !signal?.aborted && deadlineMs - Date.now() > 100) {
+        const snap = await this.snapshot(client, args, deadlineMs, signal);
         return {
           content: [{ type: 'text', text: output.text }, ...snap.content],
           ...(output.truncated || snap.truncated ? { truncated: true } : {}),
@@ -2877,7 +3041,7 @@ class BrowserUseController {
       return { content: [{ type: 'text', text: output.text }], ...(output.truncated ? { truncated: true } : {}) };
     }
     if (tool === 'browser_batch') {
-      return this.runBatch(client, args, deadlineMs);
+      return this.runBatch(client, args, deadlineMs, signal);
     }
     throw new Error(`unsupported_browser_tool:${tool}`);
   }
@@ -2886,6 +3050,7 @@ class BrowserUseController {
     client: CdpClient,
     args: Record<string, unknown>,
     deadlineMs: number,
+    signal?: AbortSignal,
   ): Promise<{ content: ComputerUseContentItem[]; truncated?: boolean; error?: string; timedOut?: boolean }> {
     const steps = Array.isArray(args.steps) ? args.steps as Record<string, unknown>[] : [];
     const returnSnapshotAfter = args.returnSnapshotAfter !== false;
@@ -2897,6 +3062,12 @@ class BrowserUseController {
     let timedOut = false;
 
     for (let idx = 0; idx < steps.length; idx += 1) {
+      if (signal?.aborted) {
+        stoppedEarly = true;
+        stopReason = `step_failed:${idx}:aborted`;
+        failedStepIndex = idx;
+        break;
+      }
       const remMs = deadlineMs - Date.now();
       if (remMs <= 0) {
         stoppedEarly = true;
@@ -2914,18 +3085,18 @@ class BrowserUseController {
         if (stepTool === 'sleep') {
           const ms = Number(stepArgs.ms ?? step.ms);
           if (remMs < ms) {
-            await new Promise((r) => setTimeout(r, remMs));
+            await sleepCancellable(remMs, signal);
             stoppedEarly = true;
             timedOut = true;
             stopReason = 'browser_timeout';
             failedStepIndex = idx;
             break;
           }
-          await new Promise((r) => setTimeout(r, ms));
+          await sleepCancellable(ms, signal);
         } else if (stepTool === 'browser_navigate') {
           const url = optionalStringArg(stepArgs, 'url');
           if (!url) throw new Error('url_required');
-          await this.navigate(client, url, deadlineMs);
+          await this.navigate(client, url, deadlineMs, signal);
         } else if (stepTool === 'browser_wait_for') {
           const waitMs = boundedInteger(stepArgs.timeoutMs, COMPUTER_USE_BROWSER_WAIT_DEFAULT_MS, COMPUTER_USE_BROWSER_WAIT_MAX_MS);
           const pollMs = typeof stepArgs.pollIntervalMs === 'number' ? Math.min(Math.max(Math.round(stepArgs.pollIntervalMs), 25), 1_000) : 50;
@@ -2933,6 +3104,7 @@ class BrowserUseController {
           const script = browserWaitCheckScript(stepArgs);
           let matched = false;
           while (true) {
+            throwIfSignalAborted(signal);
             if (Date.now() >= waitDeadline || Date.now() >= deadlineMs) {
               const target = optionalStringArg(stepArgs, 'selector') ?? optionalStringArg(stepArgs, 'text') ?? 'target';
               if (Date.now() >= deadlineMs) timedOut = true;
@@ -2940,7 +3112,7 @@ class BrowserUseController {
             }
             let found: unknown;
             try {
-              found = await this.evalInPage(client, script, waitDeadline);
+              found = await this.evalInPage(client, script, waitDeadline, signal);
             } catch (waitErr) {
               const waitMsg = waitErr instanceof Error ? waitErr.message : String(waitErr);
               if (/timeout/iu.test(waitMsg)) {
@@ -2957,26 +3129,26 @@ class BrowserUseController {
               if (now >= deadlineMs) timedOut = true;
               throw new Error(`wait_timeout:${target}`);
             }
-            await new Promise((r) => setTimeout(r, Math.min(pollMs, waitDeadline - now)));
+            await sleepCancellable(Math.min(pollMs, waitDeadline - now), signal);
           }
           if (!matched) throw new Error('wait_timeout');
         } else if (stepTool === 'browser_click') {
-          await this.evalInPage(client, browserSelectorScript(stepArgs, 'click'), deadlineMs);
+          await this.evalInPage(client, browserSelectorScript(stepArgs, 'click'), deadlineMs, signal);
         } else if (stepTool === 'browser_fill') {
           if (typeof stepArgs.value !== 'string') throw new Error('value_required');
-          await this.evalInPage(client, browserSelectorScript(stepArgs, 'fill'), deadlineMs);
+          await this.evalInPage(client, browserSelectorScript(stepArgs, 'fill'), deadlineMs, signal);
         } else if (stepTool === 'browser_press') {
           const key = optionalStringArg(stepArgs, 'key');
           if (!key) throw new Error('key_required');
           if (optionalStringArg(stepArgs, 'selector') || optionalStringArg(stepArgs, 'text')) {
-            await this.evalInPage(client, browserSelectorScript(stepArgs, 'focus'), deadlineMs);
+            await this.evalInPage(client, browserSelectorScript(stepArgs, 'focus'), deadlineMs, signal);
           }
-          await client.call('Input.dispatchKeyEvent', { type: 'keyDown', key }, Math.min(remainingMsOrThrow(deadlineMs), 30_000));
-          await client.call('Input.dispatchKeyEvent', { type: 'keyUp', key }, Math.min(remainingMsOrThrow(deadlineMs), 30_000));
+          await raceWithAbort(client.call('Input.dispatchKeyEvent', { type: 'keyDown', key }, Math.min(remainingMsOrThrow(deadlineMs), 30_000)), signal);
+          await raceWithAbort(client.call('Input.dispatchKeyEvent', { type: 'keyUp', key }, Math.min(remainingMsOrThrow(deadlineMs), 30_000)), signal);
         } else if (stepTool === 'browser_evaluate') {
           const script = optionalStringArg(stepArgs, 'script');
           if (!script) throw new Error('script_required');
-          const value = await this.evalInPage(client, script, deadlineMs);
+          const value = await this.evalInPage(client, script, deadlineMs, signal);
           evalResults.push({ step: idx, value });
         } else {
           throw new Error(`unsupported_step_tool:${stepTool}`);
@@ -3006,9 +3178,9 @@ class BrowserUseController {
     const content: ComputerUseContentItem[] = [{ type: 'text', text: summary.text }];
     let truncated = summary.truncated;
     const remAfter = deadlineMs - Date.now();
-    if (returnSnapshotAfter && !timedOut && remAfter > 100) {
+    if (returnSnapshotAfter && !timedOut && !signal?.aborted && remAfter > 100) {
       try {
-        const snap = await this.snapshot(client, args, deadlineMs);
+        const snap = await this.snapshot(client, args, deadlineMs, signal);
         truncated ||= snap.truncated === true;
         content.push(...snap.content);
       } catch {
@@ -3022,19 +3194,22 @@ class BrowserUseController {
     };
   }
 
-  private async ensureClient(args: Record<string, unknown>, deadlineMs: number): Promise<CdpClient> {
+  private async ensureClient(args: Record<string, unknown>, deadlineMs: number, signal?: AbortSignal): Promise<CdpClient> {
+    throwIfSignalAborted(signal);
     remainingMsOrThrow(deadlineMs);
     if (this.client) return this.client;
-    if (this.starting) return this.starting;
-    this.starting = this.start(args, deadlineMs);
+    if (this.starting) return raceWithAbort(this.starting, signal);
+    this.starting = this.start(args, deadlineMs, signal);
     try { return await this.starting; } finally { this.starting = null; }
   }
 
-  private async start(args: Record<string, unknown>, deadlineMs: number): Promise<CdpClient> {
+  private async start(args: Record<string, unknown>, deadlineMs: number, signal?: AbortSignal): Promise<CdpClient> {
+    throwIfSignalAborted(signal);
     const cdpEndpoint = optionalStringArg(args, 'cdpEndpoint');
-    if (cdpEndpoint) return this.attach(cdpEndpoint, args, deadlineMs);
+    if (cdpEndpoint) return this.attach(cdpEndpoint, args, deadlineMs, signal);
 
     const browser = await firstExistingBrowser(args);
+    throwIfSignalAborted(signal);
     remainingMsOrThrow(deadlineMs);
     this.userDataDir = await mkdtemp(join(tmpdir(), 'imcodes-browser-'));
     try {
@@ -3042,6 +3217,7 @@ class BrowserUseController {
       // `reserveFreePort` for why the DevToolsActivePort handshake is unusable
       // for confined (snap/flatpak/container) browsers.
       const port = await reserveFreePort();
+      throwIfSignalAborted(signal);
       const launchArgs = browserLaunchArgs(this.userDataDir, args, process.platform, process.env, port);
       this.child = spawn(browser, launchArgs, {
         windowsHide: true,
@@ -3065,9 +3241,9 @@ class BrowserUseController {
         void this.releaseResource();
       });
       const base = `http://127.0.0.1:${port}`;
-      const browserUserAgent = await this.waitForCdp(base, Math.min(deadlineMs, Date.now() + 30_000));
-      const target = await this.newPageTarget(base, optionalStringArg(args, 'url') ?? 'about:blank', deadlineMs);
-      const client = await this.connectPage(target.webSocketDebuggerUrl, args, deadlineMs, browserUserAgent);
+      const browserUserAgent = await this.waitForCdp(base, Math.min(deadlineMs, Date.now() + 30_000), signal);
+      const target = await this.newPageTarget(base, optionalStringArg(args, 'url') ?? 'about:blank', deadlineMs, signal);
+      const client = await this.connectPage(target.webSocketDebuggerUrl, args, deadlineMs, browserUserAgent, signal);
       this.cdpHttpEndpoint = base;
       return client;
     } catch (error) {
@@ -3080,10 +3256,15 @@ class BrowserUseController {
   }
 
   /** Attach to an already-running browser over CDP. */
-  private async attach(cdpEndpoint: string, args: Record<string, unknown>, deadlineMs: number): Promise<CdpClient> {
+  private async attach(cdpEndpoint: string, args: Record<string, unknown>, deadlineMs: number, signal?: AbortSignal): Promise<CdpClient> {
+    throwIfSignalAborted(signal);
     const parsedEndpoint = browserAttachEndpoint(cdpEndpoint);
     const { base } = parsedEndpoint;
-    const browserUserAgent = await this.waitForCdp(base, Math.min(deadlineMs, Date.now() + 10_000)).catch(() => '');
+    const browserUserAgent = await this.waitForCdp(base, Math.min(deadlineMs, Date.now() + 10_000), signal).catch((err) => {
+      if (signal?.aborted || (err instanceof Error && err.message === 'aborted')) throw err;
+      return '';
+    });
+    throwIfSignalAborted(signal);
     remainingMsOrThrow(deadlineMs);
     let endpoint = parsedEndpoint.endpoint;
     // A browser-level endpoint (`/devtools/browser/<id>`) carries only the
@@ -3092,10 +3273,10 @@ class BrowserUseController {
     // Snapshot automation.cdpEndpoint is an HTTP base and needs the same page
     // target step; passing it straight to WebSocket yields a misleading 404.
     if (parsedEndpoint.needsPageTarget) {
-      const target = await this.newPageTarget(base, optionalStringArg(args, 'url') ?? 'about:blank', deadlineMs);
+      const target = await this.newPageTarget(base, optionalStringArg(args, 'url') ?? 'about:blank', deadlineMs, signal);
       endpoint = target.webSocketDebuggerUrl;
     }
-    const client = await this.connectPage(endpoint, args, deadlineMs, browserUserAgent);
+    const client = await this.connectPage(endpoint, args, deadlineMs, browserUserAgent, signal);
     this.cdpHttpEndpoint = base;
     return client;
   }
@@ -3105,12 +3286,16 @@ class BrowserUseController {
     args: Record<string, unknown>,
     deadlineMs: number,
     browserUserAgent: string,
+    signal?: AbortSignal,
   ): Promise<CdpClient> {
+    throwIfSignalAborted(signal);
     const client = new CdpClient(wsUrl);
-    await client.connect(Math.min(remainingMsOrThrow(deadlineMs), 30_000));
-    await client.call('Page.enable', {}, Math.min(remainingMsOrThrow(deadlineMs), 30_000)).catch(() => {});
-    await client.call('Runtime.enable', {}, Math.min(remainingMsOrThrow(deadlineMs), 30_000)).catch(() => {});
-    await this.applyNormalUserAgent(client, args, browserUserAgent, deadlineMs);
+    await raceWithAbort(client.connect(Math.min(remainingMsOrThrow(deadlineMs), 30_000)), signal, () => client.close());
+    await raceWithAbort(client.call('Page.enable', {}, Math.min(remainingMsOrThrow(deadlineMs), 30_000)), signal).catch(() => {});
+    throwIfSignalAborted(signal);
+    await raceWithAbort(client.call('Runtime.enable', {}, Math.min(remainingMsOrThrow(deadlineMs), 30_000)), signal).catch(() => {});
+    throwIfSignalAborted(signal);
+    await this.applyNormalUserAgent(client, args, browserUserAgent, deadlineMs, signal);
     this.client = client;
     return client;
   }
@@ -3134,15 +3319,22 @@ class BrowserUseController {
     args: Record<string, unknown>,
     browserUserAgent: string,
     deadlineMs: number,
+    signal?: AbortSignal,
   ): Promise<void> {
     const pageUserAgent = async (): Promise<string> => String(
-      await this.evalInPage(client, 'navigator.userAgent', deadlineMs).catch(() => '') ?? '',
+      await this.evalInPage(client, 'navigator.userAgent', deadlineMs, signal).catch((err) => {
+        if (signal?.aborted || (err instanceof Error && err.message === 'aborted')) throw err;
+        return '';
+      }) ?? '',
     );
     const source = optionalStringArg(args, 'userAgent') ?? (browserUserAgent || await pageUserAgent());
     const userAgent = normalizeBrowserUserAgent(source);
     if (!userAgent) throw new Error('browser_user_agent_unavailable');
-    await client.call('Emulation.setUserAgentOverride', { userAgent }, Math.min(remainingMsOrThrow(deadlineMs), 30_000))
-      .catch(() => client.call('Network.setUserAgentOverride', { userAgent }, Math.min(remainingMsOrThrow(deadlineMs), 30_000)));
+    await raceWithAbort(
+      client.call('Emulation.setUserAgentOverride', { userAgent }, Math.min(remainingMsOrThrow(deadlineMs), 30_000))
+        .catch(() => client.call('Network.setUserAgentOverride', { userAgent }, Math.min(remainingMsOrThrow(deadlineMs), 30_000))),
+      signal,
+    );
     const effective = await pageUserAgent();
     if (/headless/i.test(effective)) throw new Error(`browser_user_agent_override_failed:${effective}`);
   }
@@ -3152,36 +3344,59 @@ class BrowserUseController {
    * User-Agent it reports. Replaces the DevToolsActivePort file handshake: the
    * port is ours, so readiness is just "does /json/version answer".
    */
-  private async waitForCdp(base: string, deadline: number): Promise<string> {
+  private async waitForCdp(base: string, deadline: number, signal?: AbortSignal): Promise<string> {
     while (Date.now() < deadline) {
+      throwIfSignalAborted(signal);
       const rem = deadline - Date.now();
-      const version = await fetch(`${base}/json/version`, { signal: AbortSignal.timeout(Math.max(1, rem)) })
-        .then(async (response) => (response.ok ? await response.json() as Record<string, unknown> : null))
-        .catch(() => null);
+      const combined = combinedFetchSignal(rem, signal);
+      let version: Record<string, unknown> | null = null;
+      try {
+        version = await fetch(`${base}/json/version`, { signal: combined.signal })
+          .then(async (response) => (response.ok ? await response.json() as Record<string, unknown> : null))
+          .catch(() => null);
+      } finally {
+        combined.cleanup();
+      }
+      throwIfSignalAborted(signal);
       if (version) {
         const userAgent = version['User-Agent'];
         return typeof userAgent === 'string' ? userAgent : '';
       }
       const sleepMs = Math.min(100, Math.max(0, deadline - Date.now()));
-      if (sleepMs > 0) await new Promise((resolve) => setTimeout(resolve, sleepMs));
+      if (sleepMs > 0) await sleepCancellable(sleepMs, signal);
     }
+    throwIfSignalAborted(signal);
     throw new Error('browser_debug_port_unavailable');
   }
 
-  private async newPageTarget(base: string, url: string, deadlineMs: number): Promise<{ webSocketDebuggerUrl: string }> {
+  private async newPageTarget(base: string, url: string, deadlineMs: number, signal?: AbortSignal): Promise<{ webSocketDebuggerUrl: string }> {
+    throwIfSignalAborted(signal);
     const rem = remainingMsOrThrow(deadlineMs);
-    const response = await fetch(`${base}/json/new?${encodeURIComponent(url)}`, {
-      method: 'PUT',
-      signal: AbortSignal.timeout(rem),
-    });
+    const combined = combinedFetchSignal(rem, signal);
+    let response: Response;
+    try {
+      response = await fetch(`${base}/json/new?${encodeURIComponent(url)}`, {
+        method: 'PUT',
+        signal: combined.signal,
+      });
+    } catch (err) {
+      if (signal?.aborted) throw new Error('aborted');
+      throw err;
+    } finally {
+      combined.cleanup();
+    }
     if (!response.ok) throw new Error(`browser_target_failed:${response.status}`);
     const json = await response.json() as { webSocketDebuggerUrl?: unknown };
     if (typeof json.webSocketDebuggerUrl !== 'string') throw new Error('browser_target_missing_ws');
     return { webSocketDebuggerUrl: json.webSocketDebuggerUrl };
   }
 
-  private async navigate(client: CdpClient, url: string, deadlineMs: number): Promise<void> {
-    const prevUrlRaw = await this.evalInPage(client, 'location.href', deadlineMs).catch(() => null);
+  private async navigate(client: CdpClient, url: string, deadlineMs: number, signal?: AbortSignal): Promise<void> {
+    throwIfSignalAborted(signal);
+    const prevUrlRaw = await this.evalInPage(client, 'location.href', deadlineMs, signal).catch((err) => {
+      if (signal?.aborted || (err instanceof Error && err.message === 'aborted')) throw err;
+      return null;
+    });
     const prevUrl = typeof prevUrlRaw === 'string' ? prevUrlRaw : null;
     const isSameDocumentHash = (() => {
       if (!prevUrl || !url.includes('#')) return false;
@@ -3197,7 +3412,11 @@ class BrowserUseController {
     const wait = client.waitForEvent('Page.loadEventFired', Math.min(remainingMsOrThrow(deadlineMs), 30_000));
     let navRes: { frameId?: unknown; loaderId?: unknown; errorText?: unknown } | undefined;
     try {
-      navRes = await client.call('Page.navigate', { url }, Math.min(remainingMsOrThrow(deadlineMs), 30_000)) as {
+      navRes = await raceWithAbort(
+        client.call('Page.navigate', { url }, Math.min(remainingMsOrThrow(deadlineMs), 30_000)),
+        signal,
+        () => wait.cancel(),
+      ) as {
         frameId?: unknown;
         loaderId?: unknown;
         errorText?: unknown;
@@ -3214,7 +3433,7 @@ class BrowserUseController {
       wait.cancel();
       return;
     }
-    const outcome = await wait.promise;
+    const outcome = await raceWithAbort(wait.promise, signal, () => wait.cancel());
     if (outcome.status === 'closed') {
       throw outcome.error;
     }
@@ -3223,11 +3442,12 @@ class BrowserUseController {
     }
   }
 
-  private async evalInPage(client: CdpClient, expression: string, deadlineMs: number): Promise<unknown> {
-    return evaluateBrowserExpression(client, expression, remainingMsOrThrow(deadlineMs));
+  private async evalInPage(client: CdpClient, expression: string, deadlineMs: number, signal?: AbortSignal): Promise<unknown> {
+    throwIfSignalAborted(signal);
+    return raceWithAbort(evaluateBrowserExpression(client, expression, remainingMsOrThrow(deadlineMs)), signal);
   }
 
-  private async snapshot(client: CdpClient, args: Record<string, unknown>, deadlineMs: number): Promise<{ content: ComputerUseContentItem[]; truncated?: boolean }> {
+  private async snapshot(client: CdpClient, args: Record<string, unknown>, deadlineMs: number, signal?: AbortSignal): Promise<{ content: ComputerUseContentItem[]; truncated?: boolean }> {
     const textLimitRaw = args.textLimit;
     const textLimit = typeof textLimitRaw === 'number' && Number.isFinite(textLimitRaw)
       ? Math.min(Math.max(Math.round(textLimitRaw), 1_000), COMPUTER_USE_MAX_TEXT_BYTES)
@@ -3273,7 +3493,7 @@ class BrowserUseController {
         elements,
         ...(omittedElements > 0 ? { elementsTruncated: true, omittedElements } : {}),
       };
-    })()`, deadlineMs);
+    })()`, deadlineMs, signal);
     const elementsTruncated = Boolean(
       result
       && typeof result === 'object'
@@ -3281,7 +3501,7 @@ class BrowserUseController {
       && (result as { elementsTruncated?: unknown }).elementsTruncated === true,
     );
     const output = truncateJsonText(browserSnapshotPayload(result, this.cdpHttpEndpoint));
-    const screenshot = await captureBrowserViewport(client, args, deadlineMs, { isAbsoluteDeadline: true });
+    const screenshot = await captureBrowserViewport(client, args, deadlineMs, { isAbsoluteDeadline: true, signal });
     return {
       content: [
         { type: 'text', text: output.text },
@@ -3340,10 +3560,11 @@ export async function closeComputerUseRuntimeForProcessExit(): Promise<void> {
   stopComputerUseExpirySweep = null;
 }
 
-async function runBrowserUseTool(request: ComputerUseRequest, timeoutMs: number, started: number): Promise<ComputerUseResult> {
+async function runBrowserUseTool(request: ComputerUseRequest, timeoutMs: number, started: number, signal?: AbortSignal): Promise<ComputerUseResult> {
   try {
+    throwIfSignalAborted(signal);
     const owner = request.resourceOwner ?? sessionResourceOwnerFromEnv();
-    const result = await browserUseController(owner).run(request.tool, request.arguments ?? {}, timeoutMs) as {
+    const result = await browserUseController(owner).run(request.tool, request.arguments ?? {}, timeoutMs, signal) as {
       content: ComputerUseContentItem[];
       truncated?: boolean;
       error?: string;
@@ -3402,35 +3623,90 @@ function extractMcpTextItems(parsed: unknown): string {
 
 type ForegroundContext = { app?: string; appId?: string; windowTitle?: string };
 
+function splitStatusAndWindow(inner: string): { metaTokens: string[]; windowTitle?: string } {
+  const trimmed = inner.trim();
+  const lower = trimmed.toLowerCase();
+  let winIdx = -1;
+  if (lower.startsWith('window=')) {
+    winIdx = 0;
+  } else {
+    const m = /[,;]\s*window=/iu.exec(trimmed);
+    if (m) winIdx = m.index;
+  }
+  const metaPart = (winIdx >= 0 ? trimmed.slice(0, winIdx) : trimmed).trim();
+  const winPart = winIdx >= 0
+    ? trimmed.slice(winIdx).replace(/^[,;\s]*window=/iu, '').trim()
+    : undefined;
+  const metaTokens = metaPart
+    ? metaPart.split(/[,;]+/u).map((t) => t.trim().toLowerCase()).filter(Boolean)
+    : [];
+  return { metaTokens, ...(winPart !== undefined ? { windowTitle: winPart } : {}) };
+}
+
+function isValidStatusToken(tok: string): boolean {
+  return tok === 'frontmost'
+    || tok === 'active'
+    || tok === 'focused'
+    || tok === 'running'
+    || tok === 'inactive'
+    || tok === 'hidden'
+    || tok === 'background'
+    || /^pid=\d+$/u.test(tok)
+    || tok.startsWith('last-used=')
+    || tok.startsWith('uses=');
+}
+
+type ParsedTrailingStatusTag = {
+  prefix: string;
+  isActiveFlag: boolean;
+  isExcluded: boolean;
+  hasRunning: boolean;
+  hasPid: boolean;
+  windowTitle?: string;
+};
+
+function parseListAppsTrailingTag(line: string): ParsedTrailingStatusTag | null {
+  const trimmed = line.trim();
+  const openCh = trimmed.endsWith(']') ? '[' : trimmed.endsWith(')') ? '(' : null;
+  if (!openCh) return null;
+  let pos = 0;
+  while (pos < trimmed.length) {
+    const openIdx = trimmed.indexOf(openCh, pos);
+    if (openIdx < 0 || openIdx >= trimmed.length - 1) break;
+    pos = openIdx + 1;
+    if (openIdx > 0 && !/\s/u.test(trimmed[openIdx - 1]!)) continue;
+    const inner = trimmed.slice(openIdx + 1, -1).trim();
+    if (!inner) continue;
+    const { metaTokens, windowTitle: rawWindow } = splitStatusAndWindow(inner);
+    if (metaTokens.length === 0 || !metaTokens.every(isValidStatusToken)) {
+      continue;
+    }
+    const isActiveFlag = metaTokens.some((t) => t === 'frontmost' || t === 'active' || t === 'focused');
+    const isExcluded = metaTokens.some((t) => t === 'inactive' || t === 'hidden' || t === 'background');
+    const hasRunning = metaTokens.includes('running');
+    const hasPid = metaTokens.some((t) => t.startsWith('pid='));
+    const unquoted = rawWindow !== undefined ? unquoteWindowTitle(rawWindow) : '';
+    const windowTitle = unquoted && unquoted.toLowerCase() !== 'untitled' ? unquoted : undefined;
+    return {
+      prefix: trimmed.slice(0, openIdx).trim(),
+      isActiveFlag,
+      isExcluded,
+      hasRunning,
+      hasPid,
+      ...(windowTitle ? { windowTitle } : {}),
+    };
+  }
+  return null;
+}
+
 function stripTrailingAppStatusTags(line: string): { text: string; isActiveFlag: boolean } {
   let s = line.trim();
   let isActiveFlag = false;
   while (true) {
-    const trimmed = s.trimEnd();
-    const openCh = trimmed.endsWith(']') ? '[' : trimmed.endsWith(')') ? '(' : null;
-    if (!openCh) break;
-    const openIdx = trimmed.lastIndexOf(openCh);
-    if (openIdx < 0) break;
-    const inner = trimmed.slice(openIdx + 1, -1).trim();
-    const lowerInner = inner.toLowerCase();
-    const hasActiveToken = lowerInner
-      .split(/[,;\s]+/u)
-      .some((tok) => tok === 'frontmost' || tok === 'active' || tok === 'focused');
-    const looksLikeStatusTag = hasActiveToken
-      || lowerInner
-        .split(/[,;]+/u)
-        .some((part) => {
-          const p = part.trim();
-          return p === 'running'
-            || p === 'inactive'
-            || p === 'hidden'
-            || p === 'background'
-            || p.startsWith('last-used=')
-            || p.startsWith('uses=');
-        });
-    if (!looksLikeStatusTag) break;
-    if (hasActiveToken) isActiveFlag = true;
-    s = trimmed.slice(0, openIdx).trimEnd();
+    const tag = parseListAppsTrailingTag(s);
+    if (!tag) break;
+    if (tag.isActiveFlag) isActiveFlag = true;
+    s = tag.prefix;
   }
   return { text: s.trim(), isActiveFlag };
 }
@@ -3451,27 +3727,14 @@ function splitAppDisplayAndId(raw: string): { app: string; appId?: string } {
 }
 
 function extractRunningWindowCandidate(line: string): ForegroundContext | null {
-  const trimmed = line.trim();
-  if (!trimmed.endsWith(']')) return null;
-  const openIdx = trimmed.indexOf(' [');
-  if (openIdx < 0) return null;
-  const prefix = trimmed.slice(0, openIdx).trim();
-  const inner = trimmed.slice(openIdx + 2, -1).trim();
-  const lowerInner = inner.toLowerCase();
-  const tokens = lowerInner.split(/[,;]+/u).map((t) => t.trim());
-  const hasRunning = tokens.includes('running');
-  const hasPid = tokens.some((t) => t.startsWith('pid='));
-  const hasExcluded = tokens.some((t) => t === 'inactive' || t === 'hidden' || t === 'background');
-  if (!hasRunning || !hasPid || hasExcluded || !prefix) return null;
-  const parsed = splitAppDisplayAndId(prefix);
+  const tag = parseListAppsTrailingTag(line);
+  if (!tag || !tag.hasRunning || !tag.hasPid || tag.isExcluded || !tag.prefix) return null;
+  const parsed = splitAppDisplayAndId(tag.prefix);
   if (!parsed.app) return null;
-  const winRel = lowerInner.indexOf('window=');
-  const rawWin = winRel >= 0 ? unquoteWindowTitle(inner.slice(winRel + 'window='.length)) : '';
-  const windowTitle = rawWin && rawWin.toLowerCase() !== 'untitled' ? rawWin : undefined;
   return {
     app: parsed.app,
     ...(parsed.appId ? { appId: parsed.appId } : {}),
-    ...(windowTitle ? { windowTitle } : {}),
+    ...(tag.windowTitle ? { windowTitle: tag.windowTitle } : {}),
   };
 }
 
@@ -3763,6 +4026,7 @@ async function runActionBatchTool(
   argsObject: Record<string, unknown>,
   timeoutMs: number,
   started: number,
+  signal?: AbortSignal,
 ): Promise<ComputerUseResult> {
   const deadlineMs = started + timeoutMs;
   const owner = request.resourceOwner ?? sessionResourceOwnerFromEnv();
@@ -3786,9 +4050,10 @@ async function runActionBatchTool(
   let transportBroken = false;
 
   const probeForeground = async (): Promise<ForegroundContext> => {
+    throwIfSignalAborted(signal);
     const rem = deadlineMs - Date.now();
     if (rem <= 0) throw new Error('deadline_exceeded');
-    const listRaw = await callOpenComputerUseMcpTool('list_apps', {}, rem, owner, { deadlineMs });
+    const listRaw = await callOpenComputerUseMcpTool('list_apps', {}, rem, owner, { deadlineMs, signal });
     if (listRaw && typeof listRaw === 'object' && !Array.isArray(listRaw) && (listRaw as { isError?: unknown }).isError) {
       const detail = extractMcpTextItems(listRaw).trim().slice(0, 120) || 'list_apps_failed';
       throw new Error(`foreground_probe_failed:${detail}`);
@@ -3796,6 +4061,7 @@ async function runActionBatchTool(
     const ctx = parseForegroundContextFromListApps(extractMcpTextItems(listRaw));
     // Never substitute target/expected app if list_apps did not verify an active foreground app.
     if (needWindowTitle && !ctx.windowTitle && ctx.app) {
+      throwIfSignalAborted(signal);
       const remState = deadlineMs - Date.now();
       if (remState <= 0) throw new Error('deadline_exceeded');
       const stateRaw = await callOpenComputerUseMcpTool(
@@ -3803,7 +4069,7 @@ async function runActionBatchTool(
         { app: ctx.app, text_limit: 400, max_tree_nodes: 30, max_tree_depth: 5 },
         remState,
         owner,
-        { deadlineMs },
+        { deadlineMs, signal },
       );
       if (stateRaw && typeof stateRaw === 'object' && !Array.isArray(stateRaw) && !(stateRaw as { isError?: unknown }).isError) {
         const stateCtx = parseForegroundContextFromAppState(extractMcpTextItems(stateRaw));
@@ -3845,6 +4111,12 @@ async function runActionBatchTool(
   };
 
   for (let idx = 0; idx < steps.length; idx += 1) {
+    if (signal?.aborted) {
+      stoppedEarly = true;
+      stopReason = `step_failed:${idx}:aborted`;
+      failedStepIndex = idx;
+      break;
+    }
     const remMs = deadlineMs - Date.now();
     if (remMs <= 0) {
       stoppedEarly = true;
@@ -3874,7 +4146,7 @@ async function runActionBatchTool(
         baseline ??= current;
       } catch (probeErr) {
         const msg = probeErr instanceof Error ? probeErr.message : String(probeErr);
-        if (!msg.startsWith('foreground_probe_')) transportBroken = true;
+        if (!msg.startsWith('foreground_probe_') && msg !== 'aborted') transportBroken = true;
         stoppedEarly = true;
         if (/timeout|deadline/i.test(msg) || deadlineMs - Date.now() <= 0) timedOut = true;
         stopReason = `step_failed:${idx}:${msg}`;
@@ -3886,17 +4158,24 @@ async function runActionBatchTool(
     if (stepTool === 'sleep') {
       const ms = Number(rawStepArgs.ms ?? step.ms);
       const remSleep = deadlineMs - Date.now();
-      if (remSleep < ms) {
-        await new Promise((r) => setTimeout(r, Math.max(0, remSleep)));
+      try {
+        if (remSleep < ms) {
+          await sleepCancellable(remSleep, signal);
+          stoppedEarly = true;
+          timedOut = true;
+          stopReason = 'deadline_exceeded';
+          failedStepIndex = idx;
+          break;
+        }
+        await sleepCancellable(ms, signal);
+        completedSteps += 1;
+        continue;
+      } catch (sleepErr) {
         stoppedEarly = true;
-        timedOut = true;
-        stopReason = 'deadline_exceeded';
+        stopReason = `step_failed:${idx}:${sleepErr instanceof Error ? sleepErr.message : String(sleepErr)}`;
         failedStepIndex = idx;
         break;
       }
-      await new Promise((r) => setTimeout(r, ms));
-      completedSteps += 1;
-      continue;
     }
 
     const stepArgs = {
@@ -3904,6 +4183,7 @@ async function runActionBatchTool(
       ...(!rawStepArgs.app && (latestCtx.app ?? batchApp) ? { app: latestCtx.app ?? batchApp } : {}),
     };
     try {
+      throwIfSignalAborted(signal);
       const stepRem = deadlineMs - Date.now();
       if (stepRem <= 0) throw new Error('deadline_exceeded');
       let parsed = await callOpenComputerUseMcpTool(
@@ -3911,9 +4191,10 @@ async function runActionBatchTool(
         forwardedComputerUseArgs(stepTool, stepArgs),
         stepRem,
         owner,
-        { deadlineMs, skipNoAppStateRetry: true },
+        { deadlineMs, skipNoAppStateRetry: true, signal },
       );
       if (isActionTool(stepTool) && typeof stepArgs.app === 'string' && stepArgs.app.trim() && isNoAppStateError(parsed)) {
+        throwIfSignalAborted(signal);
         const remState = deadlineMs - Date.now();
         if (remState <= 0) throw new Error('deadline_exceeded');
         await callOpenComputerUseMcpTool(
@@ -3921,13 +4202,14 @@ async function runActionBatchTool(
           { app: stepArgs.app, text_limit: 1_000, max_tree_nodes: 1_500, max_tree_depth: 80 },
           remState,
           owner,
-          { deadlineMs },
+          { deadlineMs, signal },
         );
         if (needGuard) {
           const recheck = await probeForeground();
           const guardErr = checkGuard(recheck, stepTargetApp);
           if (guardErr) throw new Error(guardErr);
         }
+        throwIfSignalAborted(signal);
         const remRetry = deadlineMs - Date.now();
         if (remRetry <= 0) throw new Error('deadline_exceeded');
         parsed = await callOpenComputerUseMcpTool(
@@ -3935,7 +4217,7 @@ async function runActionBatchTool(
           forwardedComputerUseArgs(stepTool, stepArgs),
           remRetry,
           owner,
-          { deadlineMs, skipNoAppStateRetry: true },
+          { deadlineMs, skipNoAppStateRetry: true, signal },
         );
       }
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (parsed as { isError?: unknown }).isError) {
@@ -3948,7 +4230,7 @@ async function runActionBatchTool(
       completedSteps += 1;
     } catch (stepErr) {
       const msg = stepErr instanceof Error ? stepErr.message : String(stepErr);
-      if (!msg.startsWith('window_changed') && !msg.startsWith('unexpected_') && !msg.startsWith('foreground_')) {
+      if (!msg.startsWith('window_changed') && !msg.startsWith('unexpected_') && !msg.startsWith('foreground_') && msg !== 'aborted') {
         transportBroken = true;
       }
       stoppedEarly = true;
@@ -3962,23 +4244,24 @@ async function runActionBatchTool(
   let postStateContent: ComputerUseContentItem[] = [];
   let postStateTruncated = false;
   const remAfter = deadlineMs - Date.now();
-  if (returnStateAfter !== 'none' && !transportBroken && !timedOut && remAfter > 100) {
+  if (returnStateAfter !== 'none' && !transportBroken && !timedOut && !signal?.aborted && remAfter > 100) {
     try {
       if ((!stoppedEarly || !latestCtx.app) && deadlineMs - Date.now() > 150) {
         try {
-          const listRaw = await callOpenComputerUseMcpTool('list_apps', {}, deadlineMs - Date.now(), owner, { deadlineMs });
+          const listRaw = await callOpenComputerUseMcpTool('list_apps', {}, deadlineMs - Date.now(), owner, { deadlineMs, signal });
           if (listRaw && typeof listRaw === 'object' && !Array.isArray(listRaw) && !(listRaw as { isError?: unknown }).isError) {
             const postCtx = parseForegroundContextFromListApps(extractMcpTextItems(listRaw));
             if (postCtx.app) latestCtx.app = postCtx.app;
             if (postCtx.appId) latestCtx.appId = postCtx.appId;
             if (postCtx.windowTitle) latestCtx.windowTitle = postCtx.windowTitle;
           }
-        } catch {
+        } catch (err) {
+          if (signal?.aborted || (err instanceof Error && err.message === 'aborted')) throw err;
           // Best-effort post-batch foreground probe.
         }
       }
       const remFetch = deadlineMs - Date.now();
-      if (remFetch > 100) {
+      if (remFetch > 100 && !signal?.aborted) {
         const stateRaw = await callOpenComputerUseMcpTool(
           'get_app_state',
           forwardedComputerUseArgs('get_app_state', {
@@ -3988,7 +4271,7 @@ async function runActionBatchTool(
           }),
           remFetch,
           owner,
-          { deadlineMs },
+          { deadlineMs, signal },
         );
         const stateText = extractMcpTextItems(stateRaw);
         const parsedPost = parseForegroundContextFromAppState(stateText);
@@ -3998,7 +4281,7 @@ async function runActionBatchTool(
           ...argsObject,
           includeState: true,
           ...(returnStateAfter === 'snapshot' ? { includeImage: true } : {}),
-        }, stateRaw, { deadlineMs });
+        }, stateRaw, { deadlineMs, signal });
         if (!normalizedState.isError) {
           postStateTruncated = normalizedState.truncated;
           postStateContent = normalizedState.content;
@@ -4040,8 +4323,21 @@ async function runActionBatchTool(
   };
 }
 
-export async function runComputerUseTool(request: ComputerUseRequest): Promise<ComputerUseResult> {
+export async function runComputerUseTool(request: ComputerUseRequest, runContext?: { signal?: AbortSignal }): Promise<ComputerUseResult> {
   const started = Date.now();
+  const signal = runContext?.signal;
+  if (signal?.aborted) {
+    const normalized = normalizeError('aborted', request.tool);
+    return {
+      correlationId: request.correlationId,
+      ok: false,
+      tool: request.tool,
+      content: [],
+      durationMs: 0,
+      error: normalized.error,
+      ...(normalized.truncated ? { truncated: true } : {}),
+    };
+  }
   const timeoutMs = Math.min(
     Math.max(request.timeoutMs ?? computerUseDefaultTimeoutMs(request.tool), COMPUTER_USE_MIN_TIMEOUT_MS),
     computerUseMaxTimeoutMs(request.tool),
@@ -4072,9 +4368,9 @@ export async function runComputerUseTool(request: ComputerUseRequest): Promise<C
     }
   }
 
-  if (request.tool === 'shell_session1') return runShellSession1(request, timeoutMs, started);
-  if (isBrowserUseTool(request.tool)) return runBrowserUseTool(request, timeoutMs, started);
-  if (request.tool === 'action_batch') return runActionBatchTool(request, argsObject, timeoutMs, started);
+  if (request.tool === 'shell_session1') return runShellSession1(request, timeoutMs, started, signal);
+  if (isBrowserUseTool(request.tool)) return runBrowserUseTool(request, timeoutMs, started, signal);
+  if (request.tool === 'action_batch') return runActionBatchTool(request, argsObject, timeoutMs, started, signal);
 
   if (request.tool === 'drag' && argsObject.duration_ms !== undefined) {
     const durationMs = argsObject.duration_ms;
@@ -4116,13 +4412,25 @@ export async function runComputerUseTool(request: ComputerUseRequest): Promise<C
   if (isFastWindowsCoordinatePointerActionForTest(request.tool, argsObject)) {
     let completed = false;
     try {
-      completed = await runFastWindowsCoordinatePointerAction(request.tool as 'click' | 'drag', argsObject, timeoutMs);
-    } catch {
+      completed = await runFastWindowsCoordinatePointerAction(request.tool as 'click' | 'drag', argsObject, timeoutMs, signal);
+    } catch (fastErr) {
+      if (signal?.aborted) {
+        const normalized = normalizeError('aborted', request.tool);
+        return {
+          correlationId: request.correlationId,
+          ok: false,
+          tool: request.tool,
+          content: [],
+          durationMs: Date.now() - started,
+          error: normalized.error,
+          ...(normalized.truncated ? { truncated: true } : {}),
+        };
+      }
       // Fall back to open-computer-use for apps/windows that the fast Win32 path cannot target.
     }
     if (completed) {
       const returnOptions = parseReturnOptions(request.tool, argsObject);
-      if (returnOptions.includeState || returnOptions.includeImage) {
+      if ((returnOptions.includeState || returnOptions.includeImage) && !signal?.aborted) {
         try {
           const snapshotArgs = forwardedComputerUseArgs('get_app_state', {
             app: argsObject.app,
@@ -4134,13 +4442,13 @@ export async function runComputerUseTool(request: ComputerUseRequest): Promise<C
             const snapshot = await callOpenComputerUseMcpTool(
               'get_app_state', snapshotArgs, remFast,
               request.resourceOwner ?? sessionResourceOwnerFromEnv(),
-              { deadlineMs: started + timeoutMs },
+              { deadlineMs: started + timeoutMs, signal },
             );
             const normalized = await normalizeContent(
               snapshot,
               returnOptions,
               returnOptions.includeState ? argsObject : undefined,
-              { deadlineMs: started + timeoutMs },
+              { deadlineMs: started + timeoutMs, signal },
             );
             return {
               correlationId: request.correlationId,
@@ -4168,6 +4476,7 @@ export async function runComputerUseTool(request: ComputerUseRequest): Promise<C
   }
 
   try {
+    throwIfSignalAborted(signal);
     let parsed: unknown;
     try {
       parsed = await callOpenComputerUseMcpTool(
@@ -4175,13 +4484,16 @@ export async function runComputerUseTool(request: ComputerUseRequest): Promise<C
         forwardedComputerUseArgs(request.tool, argsObject),
         timeoutMs,
         request.resourceOwner ?? sessionResourceOwnerFromEnv(),
-        { deadlineMs: started + timeoutMs },
+        { deadlineMs: started + timeoutMs, signal },
       );
     } catch (mcpErr) {
+      if (signal?.aborted) throw mcpErr;
       const remFallback = started + timeoutMs - Date.now();
       if (remFallback <= 0) throw mcpErr;
       const bin = await resolveOpenComputerUseBinary();
-      const proc = await execFileBounded(bin, openComputerUseCallArgs(request.tool, argsJson), remFallback + 1_000, openComputerUseEnv(request.tool));
+      throwIfSignalAborted(signal);
+      const proc = await execFileBounded(bin, openComputerUseCallArgs(request.tool, argsJson), remFallback + 1_000, openComputerUseEnv(request.tool), signal);
+      throwIfSignalAborted(signal);
       const durationMs = Date.now() - started;
       try { parsed = JSON.parse(proc.stdout); } catch {
         if (proc.error) {
@@ -4210,12 +4522,13 @@ export async function runComputerUseTool(request: ComputerUseRequest): Promise<C
       }
       parsed = selectOpenComputerUseResult(parsed);
     }
+    throwIfSignalAborted(signal);
     const durationMs = Date.now() - started;
     const normalizedResult = await normalizeOpenComputerUseParsedResult(
       request.tool,
       argsObject,
       parsed,
-      { deadlineMs: started + timeoutMs },
+      { deadlineMs: started + timeoutMs, signal },
     );
     if (normalizedResult.isError) {
       const text = normalizedResult.content.find((item) => item.type === 'text')?.text ?? 'computer use tool failed';
@@ -4240,7 +4553,7 @@ export async function runComputerUseTool(request: ComputerUseRequest): Promise<C
       && returnStateAfter !== 'none'
       && (!hasRichStateText || (returnStateAfter === 'snapshot' && !hasImage));
     const remMs = started + timeoutMs - Date.now();
-    if (needFollowUp && remMs > 100) {
+    if (needFollowUp && !signal?.aborted && remMs > 100) {
       try {
         const owner = request.resourceOwner ?? sessionResourceOwnerFromEnv();
         const stateRaw = await callOpenComputerUseMcpTool(
@@ -4252,13 +4565,13 @@ export async function runComputerUseTool(request: ComputerUseRequest): Promise<C
           }),
           remMs,
           owner,
-          { deadlineMs: started + timeoutMs },
+          { deadlineMs: started + timeoutMs, signal },
         );
         const stateNorm = await normalizeOpenComputerUseParsedResult('get_app_state', {
           ...argsObject,
           includeState: true,
           ...(returnStateAfter === 'snapshot' ? { includeImage: true } : {}),
-        }, stateRaw, { deadlineMs: started + timeoutMs });
+        }, stateRaw, { deadlineMs: started + timeoutMs, signal });
         if (!stateNorm.isError) {
           normalizedResult.content.push(...stateNorm.content);
           normalizedResult.truncated ||= stateNorm.truncated;

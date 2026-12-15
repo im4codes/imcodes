@@ -722,7 +722,7 @@ export type MachineGroupMembershipToolResult =
   | { ok: false; reason: MCPErrorReason; error?: string };
 
 export interface MachineToolDeps {
-  listMachines: (input: { includeOffline?: boolean }) => Promise<MachineSummaryForTool[]> | MachineSummaryForTool[];
+  listMachines: (input: { includeOffline?: boolean; signal?: AbortSignal }) => Promise<MachineSummaryForTool[]> | MachineSummaryForTool[];
   execRemote: (input: {
     machine: string;
     command: string;
@@ -755,6 +755,7 @@ export interface MachineToolDeps {
   }) => Promise<MachineFileToolResult> | MachineFileToolResult;
   resolveComputerUseTargets?: (input: {
     machines: string[];
+    signal?: AbortSignal;
   }) => Promise<Array<{
     machine: string;
     canonicalKey: string;
@@ -6410,7 +6411,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       if ('status' in options) return options;
       return resumeCron(id, options) as unknown as Promise<ToolResult>;
     },
-    [MEMORY_MCP_TOOL_NAMES.LIST_MACHINES]: async (input) => {
+    [MEMORY_MCP_TOOL_NAMES.LIST_MACHINES]: async (input, context) => {
       if (!deps.machineDeps) return error(MCP_ERROR_REASONS.FEATURE_DISABLED, 'machine control is not available on this node');
       const args = pickAllowedMcpArgs(input, ['includeOffline']);
       const includeOffline = boolArg(args, 'includeOffline') ?? false;
@@ -6419,7 +6420,10 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       // empty "no machines" list. Kept consistent with the exec path.
       let machines: MachineSummaryForTool[];
       try {
-        machines = await deps.machineDeps.listMachines({ includeOffline });
+        machines = await deps.machineDeps.listMachines({
+          includeOffline,
+          ...(context?.signal ? { signal: context.signal } : {}),
+        });
       } catch (err) {
         const kind = (err as { kind?: string }).kind;
         const reason = kind === 'unbound' ? MCP_ERROR_REASONS.FEATURE_DISABLED : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
@@ -6683,9 +6687,18 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           error: string;
         };
       };
+      if (context?.signal?.aborted) {
+        return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'computer use call aborted');
+      }
       const resolvedTargets: ResolvedBatchTarget[] = [];
-      if (deps.machineDeps.resolveComputerUseTargets && !context?.signal?.aborted) {
-        const resolved = await deps.machineDeps.resolveComputerUseTargets({ machines: syntaxDeduped });
+      if (deps.machineDeps.resolveComputerUseTargets) {
+        const resolved = await deps.machineDeps.resolveComputerUseTargets({
+          machines: syntaxDeduped,
+          ...(context?.signal ? { signal: context.signal } : {}),
+        });
+        if (context?.signal?.aborted) {
+          return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'computer use call aborted');
+        }
         const seenCanonicalKeys = new Set<string>();
         for (const item of resolved) {
           if (seenCanonicalKeys.has(item.canonicalKey)) continue;

@@ -2037,5 +2037,168 @@ done
     expect(parseForegroundContextFromListAppsForTest(
       'ApplicationFrameHost -- ApplicationFrameHost [running, pid=12796, window=Settings]\nnotepad -- notepad [running, pid=4321, window=Untitled - Notepad]',
     )).toEqual({});
+
+    // Counterexample: free-text words inside window= (active/focused/frontmost/inactive, commas, parens, brackets)
+    // MUST NEVER be parsed as status flags or exclusions in multi-window or single-window listings.
+    expect(parseForegroundContextFromListAppsForTest(
+      'editor -- editor [running, pid=1234, window=Project active tasks]\nnotes -- notes [running, pid=4231, window=Memo]',
+    )).toEqual({});
+    expect(parseForegroundContextFromListAppsForTest(
+      'editor -- editor [running, pid=1234, window=Project active (focused), [inactive]]\nnotes -- notes [running, pid=4231, window=Memo frontmost]',
+    )).toEqual({});
+    expect(parseForegroundContextFromListAppsForTest(
+      'editor -- editor [running, pid=1234, window=Notes, inactive (hidden) draft]',
+    )).toEqual({
+      app: 'editor',
+      appId: 'editor',
+      windowTitle: 'Notes, inactive (hidden) draft',
+    });
+  });
+
+  it.skipIf(process.platform !== 'linux')('stops multi-window Windows keyword title ambiguity fail-closed and propagates AbortSignal across action_batch & browser_batch without trailing work', async () => {
+    const http = await import('node:http');
+    const { WebSocketServer } = await import('ws');
+    const { runComputerUseTool, closeComputerUseRuntimeForProcessExit } = await import('../../src/node/computer-use-runner.js');
+
+    // 1. Multi-window Windows list_apps where first title contains "active (focused)" MUST fail closed and dispatch ZERO clicks
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-abort-ocu-'));
+    const callsFile = join(dir, 'calls.log');
+    const stub = join(dir, 'fake-ocu-abort.sh');
+    writeFileSync(stub, `#!/bin/sh
+LOG="${callsFile}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"fake-abort-ocu","version":"1.0"}}}\\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      tool=$(printf '%s' "$line" | sed -n 's/.*"name":"\\([^"]*\\)".*/\\1/p')
+      printf '%s\\n' "$tool" >> "$LOG"
+      if [ "$tool" = "list_apps" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"editor -- editor [running, pid=1234, window=Project active (focused), [inactive]]\\\\nnotes -- notes [running, pid=4231, window=Memo]"}]}}\\n' "$id"
+      elif [ "$tool" = "get_app_state" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"App: editor\\\\nWindow: Project"}]}}\\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"ok"}]}}\\n' "$id"
+      fi
+      ;;
+  esac
+done
+`, { mode: 0o755 });
+    const prevEnv = process.env.IMCODES_COMPUTER_USE_EXE;
+    process.env.IMCODES_COMPUTER_USE_EXE = stub;
+    await closeComputerUseRuntimeForProcessExit();
+    try {
+      writeFileSync(callsFile, '');
+      const ambigRes = await runComputerUseTool({
+        correlationId: 'corr_multi_win_keywords',
+        tool: 'action_batch',
+        arguments: {
+          steps: [{ tool: 'click', arguments: { x: 10, y: 20 } }],
+          returnStateAfter: 'app_state',
+        },
+        timeoutMs: 5_000,
+      });
+      expect(ambigRes.ok).toBe(false);
+      expect(ambigRes.error).toContain('foreground_identity_unavailable:missing_app');
+      const recorded = readFileSync(callsFile, 'utf8').trim().split(/\r?\n/).filter(Boolean);
+      expect(recorded).toContain('list_apps');
+      expect(recorded).not.toContain('click');
+
+      // 2. action_batch sleep abort settles promptly (<500ms), cancels remaining steps and trailing get_app_state
+      writeFileSync(callsFile, '');
+      const acDesktop = new AbortController();
+      setTimeout(() => acDesktop.abort(), 40);
+      const t0 = Date.now();
+      const desktopAborted = await runComputerUseTool({
+        correlationId: 'corr_desktop_sleep_abort',
+        tool: 'action_batch',
+        arguments: {
+          stopOnWindowChange: false,
+          returnStateAfter: 'snapshot',
+          steps: [
+            { tool: 'sleep', arguments: { ms: 2_000 } },
+            { tool: 'click', arguments: { x: 1, y: 2 } },
+          ],
+        },
+        timeoutMs: 5_000,
+      }, { signal: acDesktop.signal });
+      expect(Date.now() - t0).toBeLessThan(1_000);
+      expect(desktopAborted.ok).toBe(false);
+      expect(desktopAborted.error).toContain('aborted');
+      const desktopSummary = JSON.parse(desktopAborted.content[0]!.text!);
+      expect(desktopSummary).toMatchObject({ stoppedEarly: true, completedSteps: 0 });
+      const desktopCalls = readFileSync(callsFile, 'utf8').trim().split(/\r?\n/).filter(Boolean);
+      expect(desktopCalls).toEqual([]);
+    } finally {
+      if (prevEnv === undefined) delete process.env.IMCODES_COMPUTER_USE_EXE;
+      else process.env.IMCODES_COMPUTER_USE_EXE = prevEnv;
+      await closeComputerUseRuntimeForProcessExit();
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // 3. browser_batch AbortSignal interrupts browser_wait_for / sleep immediately and skips trailing snapshot
+    const server = http.createServer((req, res) => {
+      if (req.url === '/json/version') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ 'User-Agent': 'HeadlessChrome/130.0.0.0' }));
+        return;
+      }
+      if (req.url?.startsWith('/json/new')) {
+        const addr = server.address() as { port: number };
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${addr.port}/page` }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const wss = new WebSocketServer({ server });
+    const cdpMethods: string[] = [];
+    wss.on('connection', (ws) => {
+      ws.on('message', (raw) => {
+        const req = JSON.parse(String(raw)) as { id: number; method: string; params?: { expression?: string } };
+        cdpMethods.push(req.method);
+        let result: unknown = {};
+        if (req.method === 'Runtime.evaluate') {
+          const expr = req.params?.expression ?? '';
+          result = expr === 'navigator.userAgent'
+            ? { result: { value: 'Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36' } }
+            : { result: { value: false } };
+        }
+        ws.send(JSON.stringify({ id: req.id, result }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address() as { port: number };
+    const base = `http://127.0.0.1:${addr.port}`;
+    try {
+      await runComputerUseTool({ correlationId: 'corr_ab_open', tool: 'browser_open', arguments: { cdpEndpoint: base, returnSnapshotAfter: false }, timeoutMs: 3_000 });
+      cdpMethods.length = 0;
+      const acBrowser = new AbortController();
+      setTimeout(() => acBrowser.abort(), 60);
+      const t1 = Date.now();
+      const browserAborted = await runComputerUseTool({
+        correlationId: 'corr_ab_wait_abort',
+        tool: 'browser_batch',
+        arguments: {
+          returnSnapshotAfter: true,
+          steps: [
+            { tool: 'browser_wait_for', arguments: { selector: '#never', timeoutMs: 5_000, pollIntervalMs: 1_000 } },
+            { tool: 'browser_click', arguments: { selector: '#after' } },
+          ],
+        },
+        timeoutMs: 8_000,
+      }, { signal: acBrowser.signal });
+      expect(Date.now() - t1).toBeLessThan(1_000);
+      expect(browserAborted.ok).toBe(false);
+      expect(browserAborted.error).toContain('aborted');
+      expect(cdpMethods).not.toContain('Page.captureScreenshot');
+      await runComputerUseTool({ correlationId: 'corr_ab_close', tool: 'browser_close', arguments: {}, timeoutMs: 3_000 });
+    } finally {
+      wss.close();
+      server.close();
+    }
   });
 });

@@ -855,16 +855,23 @@ function isValidMachineListItem(v: unknown): v is MachineListItem {
  * only a valid, bounded `{machines:[...]}` is a real (possibly empty) list.
  */
 export async function listMachines(opts: {
-  serverUrl: string; sourceServerId: string; sourceToken: string; sharedMachineAuthority?: string; includeOffline?: boolean; fetchImpl?: typeof fetch;
+  serverUrl: string; sourceServerId: string; sourceToken: string; sharedMachineAuthority?: string; includeOffline?: boolean; signal?: AbortSignal; fetchImpl?: typeof fetch;
 }): Promise<MachineListItem[]> {
+  if (opts.signal?.aborted) {
+    throw new MachineControlPlaneError('transport', 'machines API request aborted');
+  }
   const doFetch = opts.fetchImpl ?? fetch;
   const base = opts.serverUrl.replace(/\/+$/, '');
   let res: Response;
   try {
     res = await doFetch(`${base}/api/machines?serverId=${encodeURIComponent(opts.sourceServerId)}`, {
       headers: authHeaders(opts.sourceServerId, opts.sourceToken, opts.sharedMachineAuthority),
+      ...(opts.signal ? { signal: opts.signal } : {}),
     });
   } catch (err) {
+    if (opts.signal?.aborted) {
+      throw new MachineControlPlaneError('transport', 'machines API request aborted');
+    }
     throw new MachineControlPlaneError(
       'transport',
       formatRemoteControlGuidanceMessage(
