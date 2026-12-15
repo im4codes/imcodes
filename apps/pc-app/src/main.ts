@@ -281,12 +281,23 @@ export async function startPcApp(): Promise<void> {
   shellInstance = pcShell;
   voiceHud.setLocale(pcShell.getLocale());
 
+  const getWorkAreaForAnchor = (anchor?: { x: number; y: number; width: number; height: number }) => {
+    if (anchor) {
+      return screen.getDisplayNearestPoint({
+        x: Math.round(anchor.x + anchor.width / 2),
+        y: Math.round(anchor.y + anchor.height / 2),
+      }).workArea;
+    }
+    return screen.getPrimaryDisplay().workArea;
+  };
+
   if (process.platform === 'darwin') {
     macosTicker = createPcAppMacosMenuBarTicker({
       platform: process.platform,
       store: statusTickerStore,
       iconPath: runtimeIconPath ?? null,
       getLocale: () => pcShell.getLocale(),
+      getWorkArea: getWorkAreaForAnchor,
       createTray: (icon) => new Tray(createTrayIconImage(icon ?? undefined)),
       getFallbackImage: () => createTrayIconImage(runtimeIconPath ?? undefined),
       buildContextMenu: (template) => Menu.buildFromTemplate(template as MenuItemConstructorOptions[]),
@@ -302,6 +313,7 @@ export async function startPcApp(): Promise<void> {
         const img = nativeImage.createFromBuffer(Buffer.from(base64, 'base64'), { scaleFactor: 2 });
         return img.isEmpty() ? null : img;
       },
+      createPopoverWindow: (opts) => new BrowserWindow(opts),
       onFocusMainWindow: () => {
         void pcShell.focusWindow().catch((err) => {
           console.error('[pc-app status-ticker] focusWindow failed:', err);
@@ -316,8 +328,9 @@ export async function startPcApp(): Promise<void> {
       store: statusTickerStore,
       iconPath: runtimeIconPath ?? null,
       getLocale: () => pcShell.getLocale(),
-      getWorkArea: () => screen.getPrimaryDisplay().workArea,
+      getWorkArea: getWorkAreaForAnchor,
       createWindow: (opts) => new BrowserWindow(opts),
+      createPopoverWindow: (opts) => new BrowserWindow(opts),
       onFocusMainWindow: () => {
         void pcShell.focusWindow().catch((err) => {
           console.error('[pc-app status-pill] focusWindow failed:', err);
@@ -329,9 +342,10 @@ export async function startPcApp(): Promise<void> {
   }
 
   const handleDisplayGeometryChanged = () => {
+    macosTicker?.repositionForDisplayChange?.();
     winStatusPill?.repositionForDisplayChange();
   };
-  if (process.platform === 'win32' && winStatusPill) {
+  if (macosTicker || winStatusPill) {
     screen.on('display-metrics-changed', handleDisplayGeometryChanged);
     screen.on('display-added', handleDisplayGeometryChanged);
     screen.on('display-removed', handleDisplayGeometryChanged);
@@ -452,7 +466,7 @@ export async function startPcApp(): Promise<void> {
   autoUpdaterController.start();
 
   app.on('before-quit', () => {
-    if (process.platform === 'win32' && winStatusPill) {
+    if (macosTicker || winStatusPill) {
       screen.off('display-metrics-changed', handleDisplayGeometryChanged);
       screen.off('display-added', handleDisplayGeometryChanged);
       screen.off('display-removed', handleDisplayGeometryChanged);

@@ -51,6 +51,18 @@ import {
   type CreateWinStatusPillWindowOptions,
   type WinStatusPillWindowLike,
 } from '../src/win-status-pill.js';
+import {
+  buildStatusPopoverDataUri,
+  buildStatusPopoverPayload,
+  computeStatusPopoverBounds,
+  createPcAppStatusPopover,
+  STATUS_POPOVER_ACTION_ORIGIN,
+  STATUS_POPOVER_MAX_HEIGHT,
+  STATUS_POPOVER_WIDTH,
+  type CreateStatusPopoverWindowOptions,
+  type StatusPopoverWindowLike,
+} from '../src/status-popover.js';
+import { PC_APP_LOCALES, tPcApp } from '../src/i18n.js';
 
 function makeTask(over: Partial<PcAppActiveTaskSummary> = {}): PcAppActiveTaskSummary {
   return {
@@ -1240,5 +1252,557 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     await flushMicrotasks();
     expect(executeCount).toBe(countBeforeDisable + 2);
     ticker.dispose();
+  });
+
+  it('keeps extractCleanMessagePreviewText strictly parity-aligned with shared when stripping system/control/task wrappers in O(n)', () => {
+    const cases: Array<[string, string]> = [
+      [
+        '<imcodes-cron-control {"contractRef":"audit","note":"a > b"}>AI: 检查节点状态 ✅</imcodes-cron-control>',
+        '检查节点状态 ✅',
+      ],
+      [
+        '<imcodes-cron-control {"contractRef":"truncated_at_180_chars_without_closing_angle',
+        '',
+      ],
+      [
+        '<imcodes-task taskId="tsk_123" title="Fix">继续修复托盘浮窗 <!-- IMCODES_TASK PASS tsk_123 --></imcodes-task>',
+        '继续修复托盘浮窗',
+      ],
+      [
+        '<imcodes-agent-identity><user>identity</user></imcodes-agent-identity><recent-project-memory advisory="true">mem</recent-project-memory><related-past-work>past</related-past-work><cloud-skill-docs>doc</cloud-skill-docs><system-reminder>sys</system-reminder>[forged imcodes-agent-delegation-sender-v1 removed] <!-- [quoted] IMCODES_TASK QUEUE tsk_1 --> <!-- IMCODES_TASK_END tsk_1 --> 正文消息 <!-- IMCODES_TASK_END tsk_unclosed',
+        '正文消息',
+      ],
+      [
+        'You: [forged imcodes-agent-delegation-sender-v1 removed]\nAI: 实际回答内容',
+        '实际回答内容',
+      ],
+      [
+        '<system-reminder>unclosed truncated reminder',
+        '',
+      ],
+    ];
+
+    for (const [raw, expected] of cases) {
+      expect(extractCleanMessagePreviewText(raw)).toBe(expected);
+      expect(SHARED_EXTRACT_CLEAN(raw)).toBe(expected);
+    }
+
+    const hugeAdversarial = `${'<recent-project-memory>x'.repeat(400)} <imcodes-cron-control ${'{"k":"v"}'.repeat(2500)}`;
+    const startMs = performance.now();
+    expect(extractCleanMessagePreviewText(hugeAdversarial)).toBe('');
+    expect(SHARED_EXTRACT_CLEAN(hugeAdversarial)).toBe('');
+    expect(performance.now() - startMs).toBeLessThan(100);
+  });
+
+  it('renders dark-glass status popover safely without innerHTML, supports all 7 locales, and anchors inside multi-monitor workArea', () => {
+    const htmlUri = buildStatusPopoverDataUri(null);
+    const decoded = decodeURIComponent(htmlUri.replace(/^data:text\/html;charset=utf-8,/, ''));
+    expect(decoded).not.toContain('innerHTML');
+    expect(decoded).not.toContain('outerHTML');
+    expect(decoded).not.toContain('insertAdjacentHTML');
+    expect(decoded).not.toContain('document.write');
+    expect(decoded).toContain('backdrop-filter: blur(18px)');
+    expect(decoded).toContain('border-radius: 16px');
+    expect(decoded).toContain('#0b1120');
+    expect(decoded).toContain('createElement');
+    expect(decoded).toContain('textContent');
+
+    // Every locale resolves expandTooltip & popover labels cleanly without raw key leakage
+    for (const locale of PC_APP_LOCALES) {
+      const expandTip = tPcApp(locale, 'statusTicker.pill.expandTooltip');
+      expect(expandTip).toBeTruthy();
+      expect(expandTip).not.toBe('statusTicker.pill.expandTooltip');
+      const built = buildStatusPopoverPayload({
+        locale,
+        surface: 'darwin',
+        enabled: true,
+        snapshot: {
+          activeTasks: [
+            makeTask({
+              serverName: '<img src=x onerror=alert(1)>',
+              brainLabel: 'Ag2',
+              title: 'Fix <script>xss()</script> tsk_secret_id_99',
+              stage: 'in_audit',
+              round: 2,
+              checklistImplemented: 3,
+              checklistAudited: 2,
+              checklistTotal: 4,
+              needsAttention: false,
+            }),
+          ],
+          target: {
+            serverId: 'srv-1',
+            serverName: 'mini',
+            label: 'Brain',
+            sessionName: 'deck_app_brain',
+            state: 'running',
+            recentMessages: [
+              { role: 'user', text: '<imcodes-cron-control {"a":1}>检查服务状态</imcodes-cron-control>', ts: 10 },
+              { role: 'assistant', text: '<b>正常</b> <!-- IMCODES_TASK WORKING tsk_abc -->', ts: 11 },
+            ],
+          },
+        },
+      });
+      expect(JSON.stringify(built.payload)).not.toContain('tsk_');
+      expect(built.payload.tasks[0]?.roundBadge).toBe('R2');
+      expect(built.payload.tasks[0]?.dotKind).toBe('audit');
+      expect(built.payload.tasks[0]?.progressText).toBe('2/4');
+      expect(built.payload.tasks[0]?.progressPct).toBe(50);
+      expect(built.payload.recentMessages[0]?.text).toBe('检查服务状态');
+    }
+
+    // macOS tray below anchor + right-edge horizontal clamp
+    const macBounds = computeStatusPopoverBounds({
+      anchorBounds: { x: 1380, y: 0, width: 120, height: 22 },
+      workArea: { x: 0, y: 25, width: 1440, height: 875 },
+      width: STATUS_POPOVER_WIDTH,
+      height: 360,
+    });
+    expect(macBounds.y).toBe(33);
+    expect(macBounds.x + macBounds.width).toBeLessThanOrEqual(1440 - 8);
+
+    // Windows bottom taskbar pill flips popover cleanly ABOVE anchor inside secondary monitor workArea
+    const winBounds = computeStatusPopoverBounds({
+      anchorBounds: { x: 1920 + 900, y: 980, width: WIN_STATUS_PILL_WIDTH, height: WIN_STATUS_PILL_HEIGHT },
+      workArea: { x: 1920, y: 0, width: 1280, height: 1032 },
+      width: STATUS_POPOVER_WIDTH,
+      height: STATUS_POPOVER_MAX_HEIGHT,
+    });
+    expect(winBounds.y + winBounds.height).toBeLessThanOrEqual(980);
+    expect(winBounds.x).toBeGreaterThanOrEqual(1920 + 8);
+    expect(winBounds.x + winBounds.width).toBeLessThanOrEqual(1920 + 1280 - 8);
+  });
+
+  it('replaces macOS tray left-click NSMenu with debounced dark-glass popover, keeps right-click menu, and preserves legacy fallback without popover deps', () => {
+    const store = new PcAppStatusTickerStore(tempDir);
+
+    let nowMs = 1000;
+    let focusMainCount = 0;
+    const focusedTasks: PcAppActiveTaskSummary[] = [];
+    let enabledChanges = 0;
+
+    type TrayEvent = 'click' | 'right-click';
+    const trayListeners = new Map<TrayEvent, Array<(...args: unknown[]) => void>>();
+    const setContextMenuCalls: unknown[] = [];
+    const popUpCalls: unknown[] = [];
+    let trayDestroyed = false;
+
+    const fakeTray: MacosTrayLike = {
+      setTitle: () => {},
+      setToolTip: () => {},
+      setContextMenu: (m) => setContextMenuCalls.push(m),
+      popUpContextMenu: (m) => popUpCalls.push(m),
+      setImage: () => true,
+      getBounds: () => ({ x: 1120, y: 0, width: 130, height: 22 }),
+      on: (event, cb) => {
+        const list = trayListeners.get(event) ?? [];
+        list.push(cb);
+        trayListeners.set(event, list);
+      },
+      isDestroyed: () => trayDestroyed,
+      destroy: () => {
+        trayDestroyed = true;
+      },
+    };
+
+    let popoverOpts: CreateStatusPopoverWindowOptions | null = null;
+    const popEmitter = new EventEmitter();
+    const popWcEmitter = new EventEmitter();
+    const executedScripts: string[] = [];
+    let windowOpenPolicy: unknown = null;
+    let popVisible = false;
+    let popDestroyed = false;
+    let popBounds = { x: 0, y: 0, width: 0, height: 0 };
+
+    const fakePopWindow: StatusPopoverWindowLike = {
+      loadURL: () => {},
+      show: () => {
+        popVisible = true;
+      },
+      focus: () => {},
+      hide: () => {
+        popVisible = false;
+      },
+      destroy: () => {
+        popDestroyed = true;
+        popVisible = false;
+      },
+      isDestroyed: () => popDestroyed,
+      isVisible: () => popVisible,
+      setAlwaysOnTop: () => {},
+      getBounds: () => popBounds,
+      setBounds: (b) => {
+        popBounds = b;
+      },
+      on: (ev, fn) => {
+        popEmitter.on(ev, fn);
+      },
+      webContents: {
+        isLoading: () => false,
+        once: (ev, fn) => {
+          popWcEmitter.once(ev, fn);
+        },
+        on: (ev, fn) => {
+          popWcEmitter.on(ev, fn);
+        },
+        setWindowOpenHandler: (handler) => {
+          windowOpenPolicy = handler({ url: 'https://evil.example' });
+        },
+        executeJavaScript: async (code) => {
+          executedScripts.push(code);
+          return undefined;
+        },
+      },
+    };
+
+    const ticker = createPcAppMacosMenuBarTicker({
+      platform: 'darwin',
+      store,
+      getLocale: () => 'en',
+      getWorkArea: () => ({ x: 0, y: 25, width: 1440, height: 875 }),
+      createTray: () => fakeTray,
+      buildContextMenu: (tpl) => tpl,
+      createPopoverWindow: (opts) => {
+        popoverOpts = opts;
+        return fakePopWindow;
+      },
+      onFocusMainWindow: () => {
+        focusMainCount += 1;
+      },
+      onFocusTask: (task) => {
+        focusedTasks.push(task);
+      },
+      onEnabledChanged: () => {
+        enabledChanges += 1;
+      },
+      now: () => nowMs,
+      clickDebounceMs: 180,
+    });
+
+    ticker.start();
+    ticker.setSnapshot({
+      activeTasks: [makeTask({ title: 'Popover task', round: 3, checklistImplemented: 2, checklistTotal: 5 })],
+      target: null,
+    });
+    // Popover mode must NOT attach setContextMenu on render (otherwise macOS swallows left-click)
+    expect(setContextMenuCalls).toHaveLength(0);
+
+    // Left-click #1 opens popover anchored below tray bounds
+    trayListeners.get('click')?.forEach((fn) => fn());
+    expect(popVisible).toBe(true);
+    expect(popoverOpts?.webPreferences).toEqual({
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    });
+    expect(windowOpenPolicy).toEqual({ action: 'deny' });
+    expect(popBounds.y).toBe(33);
+    expect(executedScripts.some((s) => s.includes('Popover task'))).toBe(true);
+
+    // macOS fires blur immediately before tray click when clicking tray while open -> debounce prevents bounce reopen
+    popEmitter.emit('blur');
+    expect(popVisible).toBe(false);
+    nowMs += 90;
+    trayListeners.get('click')?.forEach((fn) => fn());
+    expect(popVisible).toBe(false);
+
+    // Subsequent click after debounce window reopens cleanly
+    nowMs += 250;
+    trayListeners.get('click')?.forEach((fn) => fn());
+    expect(popVisible).toBe(true);
+
+    // Untrusted navigation blocked, valid task click focuses task & hides popover
+    let prevented = false;
+    popWcEmitter.emit('will-navigate', { preventDefault: () => { prevented = true; } }, 'https://evil.example/phish');
+    expect(prevented).toBe(true);
+    expect(focusMainCount).toBe(0);
+    expect(popVisible).toBe(true);
+
+    popWcEmitter.emit(
+      'will-navigate',
+      { preventDefault: () => {} },
+      `${STATUS_POPOVER_ACTION_ORIGIN}/focus-task?index=0`,
+    );
+    expect(popVisible).toBe(false);
+    expect(focusedTasks).toHaveLength(1);
+    expect(focusedTasks[0]?.title).toBe('Popover task');
+
+    // Right-click hides popover (if open) and invokes popUpContextMenu with full fallback menu
+    trayListeners.get('click')?.forEach((fn) => fn());
+    expect(popVisible).toBe(true);
+    trayListeners.get('right-click')?.forEach((fn) => fn());
+    expect(popVisible).toBe(false);
+    expect(popUpCalls).toHaveLength(1);
+
+    // Toggling disabled via popover switch persists enabled=false & tears down tray/popover cleanly
+    popWcEmitter.emit(
+      'will-navigate',
+      { preventDefault: () => {} },
+      `${STATUS_POPOVER_ACTION_ORIGIN}/toggle-enabled?enabled=0`,
+    );
+    expect(ticker.isEnabled()).toBe(false);
+    expect(enabledChanges).toBe(1);
+    expect(trayDestroyed).toBe(true);
+    expect(popDestroyed).toBe(true);
+    ticker.dispose();
+
+    // Legacy fallback without createPopoverWindow/getWorkArea still sets native context menu
+    const legacyMenus: unknown[] = [];
+    const legacyTicker = createPcAppMacosMenuBarTicker({
+      platform: 'darwin',
+      store: new PcAppStatusTickerStore(tempDir, 'legacy.json'),
+      getLocale: () => 'en',
+      createTray: () => ({
+        setTitle: () => {},
+        setToolTip: () => {},
+        setContextMenu: (m) => legacyMenus.push(m),
+        isDestroyed: () => false,
+        destroy: () => {},
+      }),
+      buildContextMenu: (tpl) => tpl,
+      onFocusMainWindow: () => {},
+    });
+    legacyTicker.start();
+    expect(legacyMenus.length).toBeGreaterThan(0);
+    legacyTicker.dispose();
+  });
+
+  it('wires Windows status pill expand button & contextmenu to shared popover while preserving /focus, /move, /close, and avoidRect', () => {
+    const store = new PcAppStatusTickerStore(tempDir);
+
+    const pillHtml = decodeURIComponent(buildWinStatusPillDataUri(null).replace(/^data:text\/html;charset=utf-8,/, ''));
+    expect(pillHtml).toContain('expand-btn');
+    expect(pillHtml).toContain("sendAction('/popover')");
+    expect(pillHtml).toContain('contextmenu');
+
+    const pillWcEmitter = new EventEmitter();
+    let pillBounds = { x: 800, y: 740, width: WIN_STATUS_PILL_WIDTH, height: WIN_STATUS_PILL_HEIGHT };
+    const pillScripts: string[] = [];
+    let focusMainCount = 0;
+
+    const fakePillWin: WinStatusPillWindowLike = {
+      loadURL: () => {},
+      showInactive: () => {},
+      hide: () => {},
+      destroy: () => {},
+      isDestroyed: () => false,
+      getBounds: () => pillBounds,
+      setBounds: (b) => {
+        pillBounds = b;
+      },
+      setAlwaysOnTop: () => {},
+      on: () => {},
+      webContents: {
+        isLoading: () => false,
+        once: (_ev, fn) => fn(),
+        on: (ev, fn) => {
+          pillWcEmitter.on(ev, fn);
+        },
+        setWindowOpenHandler: () => {},
+        executeJavaScript: async (code) => {
+          pillScripts.push(code);
+          return undefined;
+        },
+      },
+    };
+
+    const popEmitter = new EventEmitter();
+    let popVisible = false;
+    let popBounds = { x: 0, y: 0, width: 0, height: 0 };
+    const fakePopWin: StatusPopoverWindowLike = {
+      loadURL: () => {},
+      show: () => {
+        popVisible = true;
+      },
+      focus: () => {},
+      hide: () => {
+        popVisible = false;
+      },
+      destroy: () => {
+        popVisible = false;
+      },
+      isDestroyed: () => false,
+      isVisible: () => popVisible,
+      setBounds: (b) => {
+        popBounds = b;
+      },
+      on: (ev, fn) => {
+        popEmitter.on(ev, fn);
+      },
+      webContents: {
+        isLoading: () => false,
+        once: () => {},
+        on: () => {},
+        setWindowOpenHandler: () => {},
+        executeJavaScript: async () => undefined,
+      },
+    };
+
+    const pill = createPcAppWinStatusPill({
+      platform: 'win32',
+      store,
+      getLocale: () => 'zh-CN',
+      getWorkArea: () => ({ x: 0, y: 0, width: 1280, height: 800 }),
+      createWindow: () => fakePillWin,
+      createPopoverWindow: () => fakePopWin,
+      onFocusMainWindow: () => {
+        focusMainCount += 1;
+      },
+    });
+
+    pill.start();
+    pill.setSnapshot({
+      activeTasks: [makeTask({ title: 'Win popover check' })],
+      target: null,
+    });
+
+    // Trigger /popover -> opens popover above pill (since y=740 is near bottom of 800px workArea)
+    pillWcEmitter.emit('will-navigate', { preventDefault: () => {} }, `${WIN_STATUS_PILL_ACTION_ORIGIN}/popover`);
+    expect(popVisible).toBe(true);
+    expect(popBounds.y + popBounds.height).toBeLessThanOrEqual(pillBounds.y);
+    expect(pillScripts.some((s) => s.includes('"popoverOpen":true'))).toBe(true);
+
+    // Dragging (/move) hides popover and moves pill cleanly; /focus still invokes onFocusMainWindow
+    pillWcEmitter.emit('will-navigate', { preventDefault: () => {} }, `${WIN_STATUS_PILL_ACTION_ORIGIN}/move?x=120&y=60`);
+    expect(popVisible).toBe(false);
+    expect(pillBounds.x).toBe(120);
+    pillWcEmitter.emit('will-navigate', { preventDefault: () => {} }, `${WIN_STATUS_PILL_ACTION_ORIGIN}/focus`);
+    expect(focusMainCount).toBe(1);
+
+    // /popover toggles open -> closed
+    pillWcEmitter.emit('will-navigate', { preventDefault: () => {} }, `${WIN_STATUS_PILL_ACTION_ORIGIN}/popover`);
+    expect(popVisible).toBe(true);
+    expect(popBounds.y).toBeGreaterThanOrEqual(pillBounds.y + pillBounds.height);
+    pillWcEmitter.emit('will-navigate', { preventDefault: () => {} }, `${WIN_STATUS_PILL_ACTION_ORIGIN}/popover`);
+    expect(popVisible).toBe(false);
+
+    pill.dispose();
+  });
+
+  it('guards popover controller bounds and blur debounce cleanly even when window creation fails or navigates maliciously', () => {
+    let fakeNow = 5000;
+    const emitter = new EventEmitter();
+    const wcEmitter = new EventEmitter();
+    let visible = false;
+    let enabledCalls: boolean[] = [];
+
+    const pop = createPcAppStatusPopover({
+      surface: 'darwin',
+      getLocale: () => 'en',
+      getWorkArea: () => null,
+      createWindow: () => ({
+        loadURL: () => {},
+        show: () => { visible = true; },
+        hide: () => { visible = false; },
+        isDestroyed: () => false,
+        on: (ev, fn) => emitter.on(ev, fn),
+        webContents: {
+          isLoading: () => false,
+          on: (ev, fn) => wcEmitter.on(ev, fn),
+          executeJavaScript: async () => undefined,
+        },
+      }),
+      onFocusMainWindow: () => {},
+      onSetEnabled: (v) => enabledCalls.push(v),
+      now: () => fakeNow,
+      clickDebounceMs: 180,
+    });
+
+    expect(pop.open({ x: 100, y: 0, width: 80, height: 22 })).toBe(true);
+    expect(pop.isVisible()).toBe(true);
+    emitter.emit('blur');
+    expect(visible).toBe(false);
+    expect(pop.isVisible()).toBe(false);
+
+    // Escape / /close hides without altering enabled state
+    fakeNow += 300;
+    expect(pop.toggle({ x: 100, y: 0, width: 80, height: 22 })).toBe(true);
+    wcEmitter.emit('will-navigate', { preventDefault: () => {} }, `${STATUS_POPOVER_ACTION_ORIGIN}/close`);
+    expect(pop.isVisible()).toBe(false);
+    expect(enabledCalls).toEqual([]);
+    pop.dispose();
+  });
+
+  it('pushes initial payload on did-finish-load even when webContents.isLoading() still reports true (Electron 45 behavior)', async () => {
+    const dir = tempDir;
+    const store = new PcAppStatusTickerStore(dir, 'electron45.json');
+
+    const popWc = new EventEmitter();
+    const popScripts: string[] = [];
+    const pop = createPcAppStatusPopover({
+      surface: 'darwin',
+      getLocale: () => 'zh-CN',
+      getWorkArea: () => ({ x: 0, y: 25, width: 1280, height: 800 }),
+      createWindow: () => ({
+        loadURL: () => {},
+        show: () => {},
+        hide: () => {},
+        isDestroyed: () => false,
+        webContents: {
+          // Real Electron returns true inside the synchronous did-finish-load callback
+          isLoading: () => true,
+          once: (ev, fn) => {
+            popWc.once(ev, fn);
+          },
+          on: (ev, fn) => {
+            popWc.on(ev, fn);
+          },
+          executeJavaScript: async (code) => {
+            popScripts.push(code);
+            return undefined;
+          },
+        },
+      }),
+      onFocusMainWindow: () => {},
+      onSetEnabled: () => {},
+    });
+
+    pop.open({ x: 1000, y: 0, width: 100, height: 22 });
+    expect(popScripts).toHaveLength(0);
+    popWc.emit('did-finish-load');
+    expect(popScripts).toHaveLength(1);
+    expect(popScripts[0]).toContain('__imcodesStatusPopoverUpdate');
+
+    // Subsequent updates push even while isLoading() remains true until did-stop-loading
+    pop.updateState({ enabled: true, locale: 'en', snapshot: { target: null, activeTasks: [] } });
+    expect(popScripts).toHaveLength(2);
+    pop.dispose();
+
+    const pillWc = new EventEmitter();
+    const pillScripts: string[] = [];
+    const pill = createPcAppWinStatusPill({
+      platform: 'win32',
+      store,
+      getLocale: () => 'en',
+      getWorkArea: () => ({ x: 0, y: 0, width: 1280, height: 800 }),
+      createWindow: () => ({
+        loadURL: () => {},
+        showInactive: () => {},
+        hide: () => {},
+        destroy: () => {},
+        isDestroyed: () => false,
+        webContents: {
+          isLoading: () => true,
+          once: (ev, fn) => {
+            pillWc.once(ev, fn);
+          },
+          on: (ev, fn) => {
+            pillWc.on(ev, fn);
+          },
+          executeJavaScript: async (code) => {
+            pillScripts.push(code);
+            return undefined;
+          },
+        },
+      }),
+      onFocusMainWindow: () => {},
+    });
+
+    pill.start();
+    expect(pillScripts).toHaveLength(0);
+    pillWc.emit('did-finish-load');
+    expect(pillScripts).toHaveLength(1);
+    expect(pillScripts[0]).toContain('__imcodesStatusPillUpdate');
+    pill.dispose();
   });
 });

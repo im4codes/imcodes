@@ -1,11 +1,17 @@
-import { existsSync, readFileSync } from 'node:fs';
-import path from 'node:path';
 import { normalizePcAppLocale, tPcApp } from './i18n.js';
 import {
+  createPcAppStatusPopover,
+  type CreateStatusPopoverWindowOptions,
+  type PcAppStatusPopoverController,
+  type StatusPopoverWindowLike,
+} from './status-popover.js';
+import {
+  buildPcAppStatusIconUrl,
   clampWinStatusPillPosition,
   defaultWinStatusPillPosition,
   formatPcAppStatusSnapshot,
   resolveNonOverlappingWinPillPosition,
+  type PcAppActiveTaskSummary,
   type PcAppDesktopStatusSnapshot,
   type PcAppStatusTickerPosition,
   type PcAppStatusTickerStore,
@@ -13,7 +19,7 @@ import {
   type PcAppWorkArea,
 } from './status-ticker-core.js';
 
-export const WIN_STATUS_PILL_WIDTH = 348;
+export const WIN_STATUS_PILL_WIDTH = 364;
 export const WIN_STATUS_PILL_HEIGHT = 34;
 export const WIN_STATUS_PILL_ACTION_ORIGIN = 'https://imcodes-status-pill.local';
 
@@ -70,10 +76,14 @@ export interface PcAppWinStatusPillDeps {
   store: PcAppStatusTickerStore;
   iconPath?: string | null;
   getLocale: () => string;
-  getWorkArea: () => PcAppWorkArea | null;
+  getWorkArea: (anchorBounds?: PcAppWorkArea) => PcAppWorkArea | null;
   createWindow: (options: CreateWinStatusPillWindowOptions) => WinStatusPillWindowLike | null;
+  createPopoverWindow?: (options: CreateStatusPopoverWindowOptions) => StatusPopoverWindowLike | null;
   onFocusMainWindow: () => void;
+  onFocusTask?: (task: PcAppActiveTaskSummary) => void;
   onEnabledChanged?: (enabled: boolean) => void;
+  now?: () => number;
+  clickDebounceMs?: number;
 }
 
 export interface PcAppWinStatusPillController {
@@ -88,33 +98,13 @@ export interface PcAppWinStatusPillController {
   dispose(): void;
 }
 
-function buildPillIconUrl(iconPath: string | null | undefined): string {
-  if (iconPath && existsSync(iconPath)) {
-    try {
-      const ext = path.extname(iconPath).toLowerCase();
-      const mime = ext === '.png' ? 'image/png' : ext === '.ico' ? 'image/x-icon' : '';
-      if (mime) {
-        return `data:${mime};base64,${readFileSync(iconPath).toString('base64')}`;
-      }
-    } catch {
-      // Fallback to inline SVG icon below.
-    }
-  }
-  return (
-    'data:image/svg+xml;utf8,'
-    + encodeURIComponent(
-      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#1e293b"/><circle cx="11" cy="15" r="2.5" fill="#22d3ee"/><circle cx="21" cy="15" r="2.5" fill="#22d3ee"/><rect x="10" y="21" width="12" height="2" rx="1" fill="#94a3b8"/></svg>',
-    )
-  );
-}
-
 /**
  * Build the self-contained data-URI UI for the Windows always-on-top compact status pill.
  * Renders the 5 #2-style cross-machine task count pills with tabular numeric counts updated
  * exclusively via `textContent` (zero `innerHTML` / XSS risk) and zero scrolling marquee timers.
  */
 export function buildWinStatusPillDataUri(iconPath?: string | null): string {
-  const imgUrl = buildPillIconUrl(iconPath);
+  const imgUrl = buildPcAppStatusIconUrl(iconPath);
   const html = `<!doctype html>
 <html>
 <head>
@@ -185,14 +175,17 @@ export function buildWinStatusPillDataUri(iconPath?: string | null): string {
   .viewport.is-dense .count-pill { padding: 2px 3.5px; gap: 2px; }
   .viewport.is-dense .count-icon svg { width: 9px; height: 9px; }
   .viewport.is-dense .count-num { font-size: 9.5px; }
-  .close-btn {
+  .close-btn, .expand-btn {
     width: 16px; height: 16px; border-radius: 9999px; border: 0; padding: 0;
     background: transparent; color: rgba(148, 163, 184, 0.85);
     font-size: 13px; line-height: 16px; text-align: center;
     cursor: pointer; flex-shrink: 0; -webkit-app-region: no-drag;
     display: inline-flex; align-items: center; justify-content: center;
   }
-  .close-btn:hover { background: rgba(148, 163, 184, 0.20); color: #f8fafc; }
+  .close-btn:hover, .expand-btn:hover { background: rgba(148, 163, 184, 0.20); color: #f8fafc; }
+  .expand-btn svg { transition: transform 140ms ease; }
+  .expand-btn.is-open { color: #38bdf8; background: rgba(56, 189, 248, 0.14); }
+  .expand-btn.is-open svg { transform: rotate(180deg); }
 </style>
 </head>
 <body>
@@ -225,6 +218,9 @@ export function buildWinStatusPillDataUri(iconPath?: string | null): string {
         </span>
       </div>
     </div>
+    <button id="expand-btn" class="expand-btn" type="button" aria-expanded="false">
+      <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+    </button>
     <button id="close-btn" class="close-btn" type="button">&times;</button>
   </div>
   <script>
@@ -237,6 +233,7 @@ export function buildWinStatusPillDataUri(iconPath?: string | null): string {
     const numWorkingEl = document.getElementById('num-working');
     const numAuditEl = document.getElementById('num-audit');
     const numDoneEl = document.getElementById('num-done');
+    const expandBtn = document.getElementById('expand-btn');
     const closeBtn = document.getElementById('close-btn');
     const pillEl = document.getElementById('pill');
 
@@ -309,12 +306,25 @@ export function buildWinStatusPillDataUri(iconPath?: string | null): string {
     viewportEl.addEventListener('pointerup', function (ev) { finishPointer(ev, false); });
     viewportEl.addEventListener('pointercancel', function (ev) { finishPointer(ev, true); });
 
+    expandBtn.addEventListener('pointerdown', function (ev) {
+      ev.stopPropagation();
+    });
+    expandBtn.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      sendAction('/popover');
+    });
+
     closeBtn.addEventListener('pointerdown', function (ev) {
       ev.stopPropagation();
     });
     closeBtn.addEventListener('click', function (ev) {
       ev.stopPropagation();
       sendAction('/close');
+    });
+
+    pillEl.addEventListener('contextmenu', function (ev) {
+      ev.preventDefault();
+      sendAction('/popover');
     });
 
     function toCountStr(n) {
@@ -358,6 +368,13 @@ export function buildWinStatusPillDataUri(iconPath?: string | null): string {
         closeBtn.title = state.closeLabel;
         closeBtn.setAttribute('aria-label', state.closeLabel);
       }
+      if (typeof state.expandLabel === 'string') {
+        expandBtn.title = state.expandLabel;
+        expandBtn.setAttribute('aria-label', state.expandLabel);
+      }
+      var isPopoverOpen = Boolean(state.popoverOpen);
+      expandBtn.classList.toggle('is-open', isPopoverOpen);
+      expandBtn.setAttribute('aria-expanded', isPopoverOpen ? 'true' : 'false');
       fitPillsToViewport();
     };
   </script>
@@ -370,6 +387,8 @@ interface WinPillRenderPayload {
   counts: PcAppTaskCounts;
   tooltip: string;
   closeLabel: string;
+  expandLabel: string;
+  popoverOpen: boolean;
 }
 
 /**
@@ -392,6 +411,53 @@ export function createPcAppWinStatusPill(
   let currentSnapshot: PcAppDesktopStatusSnapshot = { target: null, activeTasks: [] };
   let pendingPayload: WinPillRenderPayload | null = null;
   let lastPushedJson = '';
+  let isWindowLoaded = false;
+  const hasPopoverSupport = typeof deps.createPopoverWindow === 'function';
+  let popover: PcAppStatusPopoverController | null = null;
+
+  const currentPillAnchorBounds = (): PcAppWorkArea => {
+    const b = win?.getBounds?.();
+    if (
+      b
+      && Number.isFinite(b.x)
+      && Number.isFinite(b.y)
+      && Number.isFinite(b.width)
+      && Number.isFinite(b.height)
+    ) {
+      return {
+        x: Math.round(b.x),
+        y: Math.round(b.y),
+        width: Math.max(1, Math.round(b.width)),
+        height: Math.max(1, Math.round(b.height)),
+      };
+    }
+    const pos = resolveClampedPosition();
+    return { x: pos.x, y: pos.y, width: WIN_STATUS_PILL_WIDTH, height: WIN_STATUS_PILL_HEIGHT };
+  };
+
+  const ensurePopover = (): PcAppStatusPopoverController | null => {
+    if (!hasPopoverSupport || disposed) return null;
+    if (!popover) {
+      popover = createPcAppStatusPopover({
+        surface: 'win32',
+        iconPath: deps.iconPath,
+        getLocale: () => currentLocale,
+        getWorkArea: deps.getWorkArea,
+        createWindow: deps.createPopoverWindow!,
+        onFocusMainWindow: deps.onFocusMainWindow,
+        onFocusTask: deps.onFocusTask,
+        onSetEnabled: (nextEnabled) => controller.setEnabled(nextEnabled),
+        onVisibilityChanged: () => {
+          if (!disposed && deps.platform === 'win32' && enabled && win && !win.isDestroyed?.()) {
+            render();
+          }
+        },
+        now: deps.now,
+        clickDebounceMs: deps.clickDebounceMs,
+      });
+    }
+    return popover;
+  };
 
   const persistState = (): void => {
     deps.store.save({
@@ -437,9 +503,13 @@ export function createPcAppWinStatusPill(
     }
   };
 
-  const pushPayload = (targetWin: WinStatusPillWindowLike, payload: WinPillRenderPayload): void => {
+  const pushPayload = (
+    targetWin: WinStatusPillWindowLike,
+    payload: WinPillRenderPayload,
+    force = false,
+  ): void => {
     pendingPayload = payload;
-    if (targetWin.isDestroyed?.() || targetWin.webContents.isLoading?.()) return;
+    if (targetWin.isDestroyed?.() || (!force && !isWindowLoaded && targetWin.webContents.isLoading?.())) return;
     const json = JSON.stringify(payload);
     if (json === lastPushedJson) return;
     lastPushedJson = json;
@@ -456,7 +526,19 @@ export function createPcAppWinStatusPill(
       return;
     }
     if (parsed.pathname === '/focus') {
+      popover?.hide();
       deps.onFocusMainWindow();
+      return;
+    }
+    if (parsed.pathname === '/popover') {
+      const activePopover = ensurePopover();
+      if (!activePopover) return;
+      activePopover.updateState({
+        snapshot: currentSnapshot,
+        locale: currentLocale,
+        enabled,
+      });
+      activePopover.toggle(currentPillAnchorBounds());
       return;
     }
     if (parsed.pathname === '/close') {
@@ -464,6 +546,7 @@ export function createPcAppWinStatusPill(
       return;
     }
     if (parsed.pathname === '/move' || parsed.pathname === '/move-end') {
+      popover?.hide();
       const rawX = Number(parsed.searchParams.get('x'));
       const rawY = Number(parsed.searchParams.get('y'));
       if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) return;
@@ -514,6 +597,7 @@ export function createPcAppWinStatusPill(
     if (!created) return null;
     win = created;
     lastPushedJson = '';
+    isWindowLoaded = false;
     created.setAlwaysOnTop?.(true, 'screen-saver');
     created.webContents.setWindowOpenHandler?.(() => ({ action: 'deny' }));
     created.webContents.on?.('will-navigate', (...args: unknown[]) => {
@@ -540,8 +624,11 @@ export function createPcAppWinStatusPill(
       persistState();
     });
     created.webContents.once?.('did-finish-load', () => {
-      if (pendingPayload && win === created && !created.isDestroyed?.()) {
-        pushPayload(created, pendingPayload);
+      if (win === created && !created.isDestroyed?.()) {
+        isWindowLoaded = true;
+        if (pendingPayload) {
+          pushPayload(created, pendingPayload, true);
+        }
       }
     });
     void Promise.resolve(created.loadURL(buildWinStatusPillDataUri(deps.iconPath))).catch(() => {});
@@ -554,10 +641,13 @@ export function createPcAppWinStatusPill(
   };
 
   const destroyWindow = (): void => {
+    popover?.dispose();
+    popover = null;
     const activeWin = win;
     win = null;
     pendingPayload = null;
     lastPushedJson = '';
+    isWindowLoaded = false;
     if (!activeWin || activeWin.isDestroyed?.()) return;
     try {
       activeWin.hide?.();
@@ -576,10 +666,17 @@ export function createPcAppWinStatusPill(
     const targetWin = ensureWindow();
     if (!targetWin) return;
     const formatted = formatPcAppStatusSnapshot(currentSnapshot, currentLocale);
+    popover?.updateState({
+      snapshot: currentSnapshot,
+      locale: currentLocale,
+      enabled,
+    });
     pushPayload(targetWin, {
       counts: formatted.taskCounts,
       tooltip: formatted.tooltipText,
       closeLabel: tPcApp(currentLocale, 'statusTicker.pill.closeTooltip'),
+      expandLabel: tPcApp(currentLocale, 'statusTicker.pill.expandTooltip'),
+      popoverOpen: Boolean(popover?.isVisible()),
     });
   };
 
@@ -643,7 +740,16 @@ export function createPcAppWinStatusPill(
         avoidRect = null;
       }
       if (!disposed && deps.platform === 'win32' && enabled && win && !win.isDestroyed?.()) {
-        applyBounds(resolveClampedPosition());
+        const nextPos = resolveClampedPosition();
+        applyBounds(nextPos);
+        if (popover?.isVisible()) {
+          popover.reposition({
+            x: nextPos.x,
+            y: nextPos.y,
+            width: WIN_STATUS_PILL_WIDTH,
+            height: WIN_STATUS_PILL_HEIGHT,
+          });
+        }
       }
     },
 
@@ -660,7 +766,16 @@ export function createPcAppWinStatusPill(
         );
         persistState();
       }
-      applyBounds(resolveClampedPosition());
+      const nextPos = resolveClampedPosition();
+      applyBounds(nextPos);
+      if (popover?.isVisible()) {
+        popover.reposition({
+          x: nextPos.x,
+          y: nextPos.y,
+          width: WIN_STATUS_PILL_WIDTH,
+          height: WIN_STATUS_PILL_HEIGHT,
+        });
+      }
     },
 
     getLastPosition() {

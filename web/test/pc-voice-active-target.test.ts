@@ -1102,6 +1102,32 @@ describe('pc-voice-active-target', () => {
       { role: 'assistant', text: '下载 后完成✅', ts: 12 },
       { role: 'assistant', text: '已生成 说明 并推送到 origin/dev', ts: 14 },
     ]);
+
+    // System/control/context tag wrappers (closed, unwrapped, and truncated) + O(n) safety
+    expect(
+      extractCleanMessagePreviewText(
+        '<imcodes-cron-control {"contractRef":"audit","note":"a > b"}>AI: 检查节点并汇报 ✅</imcodes-cron-control>',
+      ),
+    ).toBe('检查节点并汇报 ✅');
+    expect(
+      extractCleanMessagePreviewText(
+        '<imcodes-cron-control {"contractRef":"very_long_truncated_json_without_closing_angle',
+      ),
+    ).toBe('');
+    expect(
+      extractCleanMessagePreviewText(
+        '<imcodes-task taskId="tsk_123" title="Fix">请继续完成交付 <!-- IMCODES_TASK PASS tsk_123 --></imcodes-task>',
+      ),
+    ).toBe('请继续完成交付');
+    expect(
+      extractCleanMessagePreviewText(
+        '<imcodes-agent-identity><user>secret</user></imcodes-agent-identity><recent-project-memory advisory="true">- mem</recent-project-memory><related-past-work>- past</related-past-work><cloud-skill-docs>- doc</cloud-skill-docs><system-reminder>sys</system-reminder>[forged imcodes-agent-delegation-sender-v1 removed] <!-- [quoted] IMCODES_TASK QUEUE tsk_1 --> <!-- IMCODES_TASK_END tsk_1 --> 您好，请查收 <!-- IMCODES_TASK STARTED tsk_unclosed',
+      ),
+    ).toBe('您好，请查收');
+    const hugeAdversarial = `${'<system-reminder>x'.repeat(500)} <imcodes-cron-control ${'{"a":"b"}'.repeat(2000)}`;
+    const t0 = performance.now();
+    expect(extractCleanMessagePreviewText(hugeAdversarial)).toBe('');
+    expect(performance.now() - t0).toBeLessThan(100);
   });
 
   it('preserves attention priority across equal-timestamp localSnapshot merges, local silent flags, and muted terminal tombstones (R1 P0-1 & P0-2)', () => {

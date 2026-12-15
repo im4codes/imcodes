@@ -1,19 +1,30 @@
 import { normalizePcAppLocale, tPcApp } from './i18n.js';
 import type { MenuItemOptionsLike } from './menu.js';
 import {
+  createPcAppStatusPopover,
+  type CreateStatusPopoverWindowOptions,
+  type PcAppStatusPopoverController,
+  type StatusPopoverWindowLike,
+} from './status-popover.js';
+import {
   formatPcAppStatusSnapshot,
   sanitizeTickerText,
+  type PcAppActiveTaskSummary,
   type PcAppDesktopStatusSnapshot,
   type PcAppFormattedStatus,
   type PcAppStatusTickerStore,
   type PcAppTaskCounts,
+  type PcAppWorkArea,
 } from './status-ticker-core.js';
 
 export interface MacosTrayLike {
   setTitle(title: string, options?: { fontType?: 'monospaced' | 'monospacedDigit' | 'default' }): void;
   setToolTip(toolTip: string): void;
   setContextMenu(menu: unknown): void;
+  popUpContextMenu?(menu?: unknown): void;
   setImage?(image: unknown): boolean | void;
+  getBounds?(): { x: number; y: number; width: number; height: number };
+  on?(event: 'click' | 'right-click', listener: (...args: unknown[]) => void): unknown;
   isDestroyed?(): boolean;
   destroy(): void;
 }
@@ -28,8 +39,13 @@ export interface PcAppMacosMenuBarTickerDeps {
   buildContextMenu: (template: MenuItemOptionsLike[]) => unknown;
   executeInRenderer?: (code: string) => Promise<unknown>;
   nativeImageFromDataUrl?: (dataUrl: string) => unknown;
+  createPopoverWindow?: (options: CreateStatusPopoverWindowOptions) => StatusPopoverWindowLike | null;
+  getWorkArea?: (anchorBounds?: PcAppWorkArea) => PcAppWorkArea | null;
   onFocusMainWindow: () => void;
+  onFocusTask?: (task: PcAppActiveTaskSummary) => void;
   onEnabledChanged?: (enabled: boolean) => void;
+  now?: () => number;
+  clickDebounceMs?: number;
 }
 
 export interface PcAppMacosMenuBarTickerController {
@@ -39,6 +55,7 @@ export interface PcAppMacosMenuBarTickerController {
   setSnapshot(snapshot: PcAppDesktopStatusSnapshot): void;
   setLocale(locale: string): void;
   notifyMainWindowReady(): void;
+  repositionForDisplayChange?(): void;
   dispose(): void;
 }
 
@@ -182,6 +199,47 @@ export function createPcAppMacosMenuBarTicker(
   let hasRenderedPillImage = false;
   let renderSeq = 0;
   const imageCache = new Map<string, unknown>();
+  const hasPopoverSupport = typeof deps.createPopoverWindow === 'function' && typeof deps.getWorkArea === 'function';
+  let popover: PcAppStatusPopoverController | null = null;
+
+  const ensurePopover = (): PcAppStatusPopoverController | null => {
+    if (!hasPopoverSupport || disposed) return null;
+    if (!popover) {
+      popover = createPcAppStatusPopover({
+        surface: 'darwin',
+        iconPath: deps.iconPath,
+        getLocale: () => currentLocale,
+        getWorkArea: deps.getWorkArea!,
+        createWindow: deps.createPopoverWindow!,
+        onFocusMainWindow: deps.onFocusMainWindow,
+        onFocusTask: deps.onFocusTask,
+        onSetEnabled: (nextEnabled) => controller.setEnabled(nextEnabled),
+        now: deps.now,
+        clickDebounceMs: deps.clickDebounceMs,
+      });
+    }
+    return popover;
+  };
+
+  const resolveTrayAnchorBounds = (): PcAppWorkArea => {
+    const bounds = tray?.getBounds?.();
+    if (
+      bounds
+      && Number.isFinite(bounds.x)
+      && Number.isFinite(bounds.y)
+      && Number.isFinite(bounds.width)
+      && Number.isFinite(bounds.height)
+    ) {
+      return {
+        x: Math.round(bounds.x),
+        y: Math.round(bounds.y),
+        width: Math.max(1, Math.round(bounds.width)),
+        height: Math.max(1, Math.round(bounds.height)),
+      };
+    }
+    const wa = deps.getWorkArea?.() ?? { x: 0, y: 0, width: 1280, height: 800 };
+    return { x: wa.x + wa.width - 140, y: wa.y, width: 120, height: 22 };
+  };
 
   const applyTitle = (title: string): void => {
     if (!tray || tray.isDestroyed?.() || disposed) return;
@@ -314,6 +372,8 @@ export function createPcAppMacosMenuBarTicker(
   };
 
   const destroyTray = (): void => {
+    popover?.dispose();
+    popover = null;
     renderSeq += 1;
     imageCache.clear();
     lastMenuSignature = '';
@@ -458,6 +518,35 @@ export function createPcAppMacosMenuBarTicker(
       lastMenuSignature = '';
       renderedImageKey = '';
       hasRenderedPillImage = false;
+      if (hasPopoverSupport) {
+        const createdTray = tray;
+        createdTray.on?.('click', () => {
+          if (disposed || !enabled || tray !== createdTray || createdTray.isDestroyed?.()) return;
+          const activePopover = ensurePopover();
+          if (!activePopover) return;
+          activePopover.updateState({
+            snapshot: currentSnapshot,
+            locale: currentLocale,
+            enabled,
+          });
+          activePopover.toggle(resolveTrayAnchorBounds());
+        });
+        createdTray.on?.('right-click', () => {
+          if (disposed || !enabled || tray !== createdTray || createdTray.isDestroyed?.()) return;
+          popover?.hide();
+          const currentFormatted = formatPcAppStatusSnapshot(currentSnapshot, currentLocale);
+          const menu = deps.buildContextMenu(buildMenuTemplate(currentFormatted));
+          try {
+            if (typeof createdTray.popUpContextMenu === 'function') {
+              createdTray.popUpContextMenu(menu);
+            } else {
+              createdTray.setContextMenu(menu);
+            }
+          } catch {
+            // Ignore disposed tray edge cases.
+          }
+        });
+      }
     }
 
     const formatted = formatPcAppStatusSnapshot(currentSnapshot, currentLocale);
@@ -470,6 +559,15 @@ export function createPcAppMacosMenuBarTicker(
       } catch {
         // Ignore disposed tray edge cases.
       }
+    }
+
+    if (hasPopoverSupport) {
+      popover?.updateState({
+        snapshot: currentSnapshot,
+        locale: currentLocale,
+        enabled,
+      });
+      return;
     }
 
     const template = buildMenuTemplate(formatted);
@@ -544,9 +642,18 @@ export function createPcAppMacosMenuBarTicker(
       }
     },
 
+    repositionForDisplayChange() {
+      if (disposed || deps.platform !== 'darwin' || !enabled) return;
+      if (popover?.isVisible()) {
+        popover.reposition(resolveTrayAnchorBounds());
+      }
+    },
+
     dispose() {
       if (disposed) return;
       disposed = true;
+      popover?.dispose();
+      popover = null;
       imageCache.clear();
       destroyTray();
     },

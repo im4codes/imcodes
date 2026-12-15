@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import {
   sliceUnicodeSafe,
@@ -198,6 +198,26 @@ function inferStageFromStatus(status: string, needsAttention: boolean): PcAppAct
     default:
       return needsAttention ? 'awaiting_brain_decision' : 'working';
   }
+}
+
+export function buildPcAppStatusIconUrl(iconPath?: string | null): string {
+  if (iconPath && existsSync(iconPath)) {
+    try {
+      const ext = path.extname(iconPath).toLowerCase();
+      const mime = ext === '.png' ? 'image/png' : ext === '.ico' ? 'image/x-icon' : '';
+      if (mime) {
+        return `data:${mime};base64,${readFileSync(iconPath).toString('base64')}`;
+      }
+    } catch {
+      // Fallback to inline SVG icon below.
+    }
+  }
+  return (
+    'data:image/svg+xml;utf8,'
+    + encodeURIComponent(
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#1e293b"/><circle cx="11" cy="15" r="2.5" fill="#22d3ee"/><circle cx="21" cy="15" r="2.5" fill="#22d3ee"/><rect x="10" y="21" width="12" height="2" rx="1" fill="#94a3b8"/></svg>',
+    )
+  );
 }
 
 /**
@@ -867,6 +887,226 @@ function stripLeadingRolePrefixes(text: string): string {
   return out;
 }
 
+const PREVIEW_DISCARD_BLOCK_TAGS = [
+  'imcodes-agent-identity',
+  'recent-project-memory',
+  'related-past-work',
+  'cloud-skill-docs',
+  'system-reminder',
+] as const;
+
+const PREVIEW_UNWRAP_TAGS = [
+  'imcodes-cron-control',
+  'imcodes-task',
+] as const;
+
+const PREVIEW_FORGED_MARKER = '[forged imcodes-agent-delegation-sender-v1 removed]';
+const PREVIEW_FORGED_TRUNC_PREFIX = '[forged imcodes-agent-delegation';
+const PREVIEW_TRUNCATED_WRAPPER_PREFIXES = [
+  '<imcodes-cron-control',
+  '<imcodes-task',
+  '<imcodes-agent-identity',
+  '<recent-project-memory',
+  '<related-past-work',
+  '<cloud-skill-docs',
+  '<system-reminder',
+  '</imcodes-cron-control>',
+  '</imcodes-task>',
+  '<!-- imcodes_task',
+  '<!-- [quoted] imcodes_task',
+] as const;
+
+function isTagNameBoundaryChar(ch: string | undefined): boolean {
+  return (
+    ch === undefined
+    || ch === ' '
+    || ch === '\t'
+    || ch === '\r'
+    || ch === '\n'
+    || ch === '>'
+    || ch === '/'
+    || ch === '{'
+    || ch === '='
+  );
+}
+
+function findOpeningTagEndLinear(text: string, start: number): number {
+  let quote: '"' | '\'' | null = null;
+  for (let p = start; p < text.length; p += 1) {
+    const ch = text[p]!;
+    if (quote !== null) {
+      if (ch === '\\') {
+        p += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === '\'') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '>') {
+      return p;
+    }
+  }
+  return -1;
+}
+
+function findDiscardBlockEndLinear(text: string, lower: string, tagName: string, bodyStart: number): number {
+  const openPrefix = `<${tagName}`;
+  const closePrefix = `</${tagName}`;
+  let depth = 1;
+  let cursor = bodyStart;
+  while (cursor < text.length) {
+    const nextOpen = lower.indexOf(openPrefix, cursor);
+    const nextClose = lower.indexOf(closePrefix, cursor);
+    if (nextClose === -1) return text.length;
+    if (nextOpen !== -1 && nextOpen < nextClose) {
+      if (isTagNameBoundaryChar(lower[nextOpen + openPrefix.length])) {
+        const gt = findOpeningTagEndLinear(text, nextOpen + openPrefix.length);
+        if (gt === -1) return text.length;
+        if (text[gt - 1] !== '/') {
+          depth += 1;
+        }
+        cursor = gt + 1;
+        continue;
+      }
+      cursor = nextOpen + openPrefix.length;
+      continue;
+    }
+    if (isTagNameBoundaryChar(lower[nextClose + closePrefix.length])) {
+      const closeGt = text.indexOf('>', nextClose + closePrefix.length);
+      if (closeGt === -1) return text.length;
+      depth -= 1;
+      cursor = closeGt + 1;
+      if (depth <= 0) return cursor;
+      continue;
+    }
+    cursor = nextClose + closePrefix.length;
+  }
+  return text.length;
+}
+
+function matchImcodesTaskComment(lower: string, idx: number): boolean {
+  let p = idx + 4;
+  while (p < lower.length && (lower[p] === ' ' || lower[p] === '\t' || lower[p] === '\r' || lower[p] === '\n')) {
+    p += 1;
+  }
+  if (lower.startsWith('[quoted]', p)) {
+    p += 8;
+    while (p < lower.length && (lower[p] === ' ' || lower[p] === '\t' || lower[p] === '\r' || lower[p] === '\n')) {
+      p += 1;
+    }
+  }
+  if (!lower.startsWith('imcodes_task', p)) return false;
+  const nextCh = lower[p + 12];
+  return (
+    nextCh === undefined
+    || nextCh === ' '
+    || nextCh === '\t'
+    || nextCh === '\r'
+    || nextCh === '\n'
+    || nextCh === '_'
+    || nextCh === '-'
+    || nextCh === '>'
+    || nextCh === ':'
+    || nextCh === '='
+  );
+}
+
+/** Matches shared/pc-voice-global.ts stripImcodesSystemWrappersLinear without breaking pc-app's rootDir. */
+function stripImcodesSystemWrappersLinear(text: string): string {
+  const lower = text.toLowerCase();
+  let out = '';
+  let i = 0;
+
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === '[') {
+      if (lower.startsWith(PREVIEW_FORGED_MARKER, i)) {
+        out += ' ';
+        i += PREVIEW_FORGED_MARKER.length;
+        continue;
+      }
+      if (lower.startsWith(PREVIEW_FORGED_TRUNC_PREFIX, i) && text.indexOf(']', i) === -1) {
+        out += ' ';
+        break;
+      }
+    } else if (ch === '<') {
+      if (text.startsWith('<!--', i) && matchImcodesTaskComment(lower, i)) {
+        const closeIdx = text.indexOf('-->', i + 4);
+        out += ' ';
+        if (closeIdx === -1) break;
+        i = closeIdx + 3;
+        continue;
+      }
+
+      let matched = false;
+      for (const tagName of PREVIEW_DISCARD_BLOCK_TAGS) {
+        const openPrefix = `<${tagName}`;
+        if (lower.startsWith(openPrefix, i) && isTagNameBoundaryChar(lower[i + openPrefix.length])) {
+          const gtIdx = findOpeningTagEndLinear(text, i + openPrefix.length);
+          out += ' ';
+          if (gtIdx === -1) {
+            i = text.length;
+          } else if (text[gtIdx - 1] === '/') {
+            i = gtIdx + 1;
+          } else {
+            i = findDiscardBlockEndLinear(text, lower, tagName, gtIdx + 1);
+          }
+          matched = true;
+          break;
+        }
+        const closePrefix = `</${tagName}`;
+        if (lower.startsWith(closePrefix, i) && isTagNameBoundaryChar(lower[i + closePrefix.length])) {
+          const closeGt = text.indexOf('>', i + closePrefix.length);
+          out += ' ';
+          i = closeGt === -1 ? text.length : closeGt + 1;
+          matched = true;
+          break;
+        }
+      }
+      if (matched) continue;
+
+      for (const tagName of PREVIEW_UNWRAP_TAGS) {
+        const openPrefix = `<${tagName}`;
+        if (lower.startsWith(openPrefix, i) && isTagNameBoundaryChar(lower[i + openPrefix.length])) {
+          const gtIdx = findOpeningTagEndLinear(text, i + openPrefix.length);
+          out += ' ';
+          i = gtIdx === -1 ? text.length : gtIdx + 1;
+          matched = true;
+          break;
+        }
+        const closePrefix = `</${tagName}`;
+        if (lower.startsWith(closePrefix, i) && isTagNameBoundaryChar(lower[i + closePrefix.length])) {
+          const closeGt = text.indexOf('>', i + closePrefix.length);
+          out += ' ';
+          i = closeGt === -1 ? text.length : closeGt + 1;
+          matched = true;
+          break;
+        }
+      }
+      if (matched) continue;
+
+      if (text.length - i >= 6 && text.indexOf('>', i) === -1 && text.indexOf('\n', i) === -1) {
+        const tail = lower.slice(i);
+        if (PREVIEW_TRUNCATED_WRAPPER_PREFIXES.some((prefix) => prefix.startsWith(tail))) {
+          out += ' ';
+          break;
+        }
+      }
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
 /** Matches shared/pc-voice-global.ts extractCleanMessagePreviewText without breaking pc-app's rootDir. */
 export function extractCleanMessagePreviewText(
   rawText: string,
@@ -878,6 +1118,8 @@ export function extractCleanMessagePreviewText(
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\uE000\uE001]/g, ' ');
   if (!text.trim()) return '';
 
+  text = stripLeadingRolePrefixes(text);
+  text = stripImcodesSystemWrappersLinear(text);
   text = stripLeadingRolePrefixes(text);
   text = stripAttachmentMarkersLinear(text);
   const unwrapped = unwrapMarkdownLinksWithGuards(text);
@@ -1041,7 +1283,7 @@ export function sliceByDisplayColumns(text: string, startCol: number, maxCols: n
   return out;
 }
 
-function formatTaskStageText(task: PcAppActiveTaskSummary, locale: PcAppLocale): string {
+export function formatTaskStageText(task: PcAppActiveTaskSummary, locale: PcAppLocale): string {
   const base = (() => {
     switch (task.stage) {
       case 'blocked':
@@ -1069,14 +1311,14 @@ function formatTaskStageText(task: PcAppActiveTaskSummary, locale: PcAppLocale):
   return base;
 }
 
-function formatTaskChecklistProgress(task: PcAppActiveTaskSummary): string {
+export function formatTaskChecklistProgress(task: PcAppActiveTaskSummary): string {
   if (task.checklistTotal <= 0) return '';
   const useAudit = task.stage === 'in_audit' || (task.stage === 'passed' && task.checklistAudited > 0);
   const done = useAudit ? task.checklistAudited : task.checklistImplemented;
   return `${Math.min(task.checklistTotal, Math.max(0, done))}/${task.checklistTotal}`;
 }
 
-function dotKindForTaskStage(stage: PcAppActiveTaskStage): PcAppStatusDotKind {
+export function dotKindForTaskStage(stage: PcAppActiveTaskStage): PcAppStatusDotKind {
   switch (stage) {
     case 'blocked':
       return 'blocked';
@@ -1096,7 +1338,7 @@ function dotKindForTaskStage(stage: PcAppActiveTaskStage): PcAppStatusDotKind {
   }
 }
 
-function formatSessionStateLabel(state: GlobalVoiceActiveSessionState, locale: PcAppLocale): string {
+export function formatSessionStateLabel(state: GlobalVoiceActiveSessionState, locale: PcAppLocale): string {
   switch (state) {
     case 'running':
       return tPcApp(locale, 'statusTicker.sessionState.running');
@@ -1112,7 +1354,7 @@ function formatSessionStateLabel(state: GlobalVoiceActiveSessionState, locale: P
   }
 }
 
-function dotKindForSessionState(state: GlobalVoiceActiveSessionState): PcAppStatusDotKind {
+export function dotKindForSessionState(state: GlobalVoiceActiveSessionState): PcAppStatusDotKind {
   switch (state) {
     case 'running':
       return 'running';
