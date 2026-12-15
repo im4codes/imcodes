@@ -23,6 +23,7 @@ import {
 import { CRON_DELIVERY_LEDGER_CAPABILITY_V2, CRON_EXACT_SEND_CAPABILITY_V1 } from '../../shared/cron-types.js';
 import { R2_RELAY_CAPABILITY } from '../../shared/r2-relay.js';
 import { TURN_AUTHORITY_REVOKE_CAPABILITY_V1 } from '../../shared/shared-machine-authority.js';
+import { COLLAB_PARTICIPANT_INBOUND_CAPABILITY_V1 } from '../../shared/cross-server-collab.js';
 import { FS_CONDITIONAL_WRITE_CAPABILITY_V1 } from '../../shared/office-engine.js';
 import { SESSION_IDENTITY_CAPABILITY_PROJECT_SYNC_V1 } from '../../shared/session-identity-ws.js';
 import type {
@@ -202,6 +203,7 @@ const EXPECTED_STATIC_DAEMON_CAPABILITIES = [
   CRON_EXACT_SEND_CAPABILITY_V1,
   CRON_DELIVERY_LEDGER_CAPABILITY_V2,
   TURN_AUTHORITY_REVOKE_CAPABILITY_V1,
+  COLLAB_PARTICIPANT_INBOUND_CAPABILITY_V1,
   FS_CONDITIONAL_WRITE_CAPABILITY_V1,
   SESSION_IDENTITY_CAPABILITY_PROJECT_SYNC_V1,
 ] as const;

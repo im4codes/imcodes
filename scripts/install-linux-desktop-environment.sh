@@ -1406,15 +1406,39 @@ OWNED_PRIVATE_SOCKET=""
 OWNED_PRIVATE_SOCKET_ID=""
 CLEANUP_DONE=0
 
+imcodes_stat_uid() {
+  if [[ "\${OSTYPE:-}" == darwin* ]]; then
+    stat -f '%u' "\$1" 2>/dev/null || true
+    return
+  fi
+  stat -c '%u' "\$1" 2>/dev/null || true
+}
+
+imcodes_stat_mode() {
+  if [[ "\${OSTYPE:-}" == darwin* ]]; then
+    stat -f '%Lp' "\$1" 2>/dev/null || true
+    return
+  fi
+  stat -c '%a' "\$1" 2>/dev/null || true
+}
+
+imcodes_stat_dev_ino_uid() {
+  if [[ "\${OSTYPE:-}" == darwin* ]]; then
+    stat -f '%d:%i:%u' "\$1" 2>/dev/null || true
+    return
+  fi
+  stat -c '%d:%i:%u' "\$1" 2>/dev/null || true
+}
+
 validate_safe_runtime_dir() {
   local dir="\${1:-}"
   [[ -n "\$dir" && -d "\$dir" && ! -L "\$dir" ]] || return 1
   local cur_uid="" dir_uid="" dir_mode=""
   cur_uid="\$(id -u 2>/dev/null || true)"
-  dir_uid="\$(stat -c '%u' "\$dir" 2>/dev/null || true)"
+  dir_uid="\$(imcodes_stat_uid "\$dir")"
   [[ -n "\$cur_uid" && "\$dir_uid" == "\$cur_uid" ]] || return 1
   chmod 0700 "\$dir" 2>/dev/null || true
-  dir_mode="\$(stat -c '%a' "\$dir" 2>/dev/null || true)"
+  dir_mode="\$(imcodes_stat_mode "\$dir")"
   [[ "\$dir_mode" =~ ^0*700\$ ]] || return 1
   return 0
 }
@@ -1432,7 +1456,7 @@ cleanup_owned_bus_socket() {
   if [[ -n "\$OWNED_BUS_SOCKET" && -n "\$OWNED_BUS_SOCKET_ID" ]]; then
     if [[ -S "\$OWNED_BUS_SOCKET" && ! -L "\$OWNED_BUS_SOCKET" ]]; then
       local cur_id=""
-      cur_id="\$(stat -c '%d:%i:%u' "\$OWNED_BUS_SOCKET" 2>/dev/null || true)"
+      cur_id="\$(imcodes_stat_dev_ino_uid "\$OWNED_BUS_SOCKET")"
       if [[ "\$cur_id" == "\$OWNED_BUS_SOCKET_ID" ]]; then
         rm -f "\$OWNED_BUS_SOCKET" 2>/dev/null || true
       fi
@@ -1442,13 +1466,13 @@ cleanup_owned_bus_socket() {
     if [[ -S "\$OWNED_PRIVATE_SOCKET" && ! -L "\$OWNED_PRIVATE_SOCKET" ]]; then
       local priv_id="" cur_uid=""
       if [[ -n "\$OWNED_PRIVATE_SOCKET_ID" ]]; then
-        priv_id="\$(stat -c '%d:%i:%u' "\$OWNED_PRIVATE_SOCKET" 2>/dev/null || true)"
+        priv_id="\$(imcodes_stat_dev_ino_uid "\$OWNED_PRIVATE_SOCKET")"
         if [[ "\$priv_id" == "\$OWNED_PRIVATE_SOCKET_ID" ]]; then
           rm -f "\$OWNED_PRIVATE_SOCKET" 2>/dev/null || true
         fi
       else
         cur_uid="\$(id -u 2>/dev/null || true)"
-        priv_id="\$(stat -c '%u' "\$OWNED_PRIVATE_SOCKET" 2>/dev/null || true)"
+        priv_id="\$(imcodes_stat_uid "\$OWNED_PRIVATE_SOCKET")"
         if [[ -n "\$cur_uid" && "\$priv_id" == "\$cur_uid" ]]; then
           rm -f "\$OWNED_PRIVATE_SOCKET" 2>/dev/null || true
         fi
@@ -1533,7 +1557,7 @@ start_fixed_xdg_dbus_daemon() {
 
   if [[ -S "\$bus_socket" ]]; then
     local stale_id="" probe_rc=0
-    stale_id="\$(stat -c '%d:%i:%u' "\$bus_socket" 2>/dev/null || true)"
+    stale_id="\$(imcodes_stat_dev_ino_uid "\$bus_socket")"
     [[ -n "\$stale_id" && "\${stale_id##*:}" == "\$cur_uid" ]] || return 1
     probe_dbus_socket_state "\$bus_socket" || probe_rc=\$?
     if [[ "\$probe_rc" -eq 0 ]]; then
@@ -1543,7 +1567,7 @@ start_fixed_xdg_dbus_daemon() {
     elif [[ "\$probe_rc" -eq 1 ]]; then
       # Confirmed dead socket with no listener (ECONNREFUSED): unlink only if identity is unchanged.
       local cur_id=""
-      cur_id="\$(stat -c '%d:%i:%u' "\$bus_socket" 2>/dev/null || true)"
+      cur_id="\$(imcodes_stat_dev_ino_uid "\$bus_socket")"
       if [[ -S "\$bus_socket" && ! -L "\$bus_socket" && "\$cur_id" == "\$stale_id" ]]; then
         rm -f "\$bus_socket" 2>/dev/null || return 1
       else
@@ -1594,7 +1618,7 @@ start_fixed_xdg_dbus_daemon() {
   fi
 
   local created_id="" created_mode=""
-  created_id="\$(stat -c '%d:%i:%u' "\$private_sock" 2>/dev/null || true)"
+  created_id="\$(imcodes_stat_dev_ino_uid "\$private_sock")"
   if [[ -z "\$created_id" || "\${created_id##*:}" != "\$cur_uid" ]]; then
     cleanup_failed_dbus_start
     return 1
@@ -1602,7 +1626,7 @@ start_fixed_xdg_dbus_daemon() {
   OWNED_PRIVATE_SOCKET_ID="\$created_id"
 
   chmod 0600 "\$private_sock" 2>/dev/null || true
-  created_mode="\$(stat -c '%a' "\$private_sock" 2>/dev/null || true)"
+  created_mode="\$(imcodes_stat_mode "\$private_sock")"
   if [[ ! "\$created_mode" =~ ^0*600\$ ]]; then
     cleanup_failed_dbus_start
     return 1
@@ -1612,13 +1636,18 @@ start_fixed_xdg_dbus_daemon() {
     cleanup_failed_dbus_start
     return 1
   fi
-  if ! ln -P -T "\$private_sock" "\$bus_socket" 2>/dev/null; then
+  if [[ "\${OSTYPE:-}" == darwin* ]]; then
+    if ! ln "\$private_sock" "\$bus_socket" 2>/dev/null; then
+      cleanup_failed_dbus_start
+      return 1
+    fi
+  elif ! ln -P -T "\$private_sock" "\$bus_socket" 2>/dev/null; then
     cleanup_failed_dbus_start
     return 1
   fi
 
   local published_id=""
-  published_id="\$(stat -c '%d:%i:%u' "\$bus_socket" 2>/dev/null || true)"
+  published_id="\$(imcodes_stat_dev_ino_uid "\$bus_socket")"
   if [[ -z "\$published_id" || "\$published_id" != "\$created_id" ]]; then
     cleanup_failed_dbus_start
     return 1

@@ -204,9 +204,9 @@ function applyBundledDirPlacement(
   const regularEntries: string[] = [];
   const otherStandaloneEntries: string[] = [];
   for (const entry of entries) {
-    const norm = normalizePathEntryForCompare(entry, isWindows);
+    const entryNorms = resolveDirWithRealpath(entry).map((dir) => normalizePathEntryForCompare(dir, isWindows));
     const entryIsStandalone = isStandaloneDaemonRuntimeBinDir(entry, platform);
-    if (isStandalone && equivNorms.has(norm)) {
+    if (isStandalone && entryNorms.some((norm) => equivNorms.has(norm))) {
       continue;
     }
     if (entryIsStandalone) {
@@ -217,17 +217,26 @@ function applyBundledDirPlacement(
   }
 
   const next = [...regularEntries];
+  const emittedNorms = new Set<string>();
+  const recordEmitted = (candidate: string): void => {
+    for (const dir of resolveDirWithRealpath(candidate)) {
+      emittedNorms.add(normalizePathEntryForCompare(dir, isWindows));
+    }
+  };
+  for (const item of next) recordEmitted(item);
+
   if (bundledBinDir) {
-    const targetNorm = normalizePathEntryForCompare(bundledBinDir, isWindows);
-    const alreadyPresent = next.some((e) => normalizePathEntryForCompare(e, isWindows) === targetNorm);
-    if (!alreadyPresent) {
+    const targetNorms = resolveDirWithRealpath(bundledBinDir).map((dir) => normalizePathEntryForCompare(dir, isWindows));
+    if (!targetNorms.some((norm) => emittedNorms.has(norm))) {
       next.push(bundledBinDir);
+      recordEmitted(bundledBinDir);
     }
   }
   for (const stale of otherStandaloneEntries) {
-    const staleNorm = normalizePathEntryForCompare(stale, isWindows);
-    if (!next.some((e) => normalizePathEntryForCompare(e, isWindows) === staleNorm)) {
+    const staleNorms = resolveDirWithRealpath(stale).map((dir) => normalizePathEntryForCompare(dir, isWindows));
+    if (!staleNorms.some((norm) => emittedNorms.has(norm))) {
       next.push(stale);
+      recordEmitted(stale);
     }
   }
   return next;

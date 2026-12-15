@@ -270,9 +270,10 @@ public protocol CAPBridgeProtocol: AnyObject {
     func plugin(withName: String) -> CAPPlugin?
     func registerPluginInstance(_ plugin: CAPBridgePlugin)
 }
-class CAPBridgeViewController: UIViewController {
-    var bridge: CAPBridgeProtocol?
-    func setServerBasePath(path: String) {}
+open class CAPBridgeViewController: UIViewController {
+    open var bridge: CAPBridgeProtocol?
+    open func capacitorDidLoad() {}
+    open func setServerBasePath(path: String) {}
 }
 class ApplicationDelegateProxy {
     static let shared = ApplicationDelegateProxy()

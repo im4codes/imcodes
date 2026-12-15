@@ -47,6 +47,7 @@ import { KimiSdkProvider } from '../../src/agent/providers/kimi-sdk.js';
 import {
   DoubaoCliProvider,
   getDoubaoNativeAppRoot,
+  getDoubaoNativeBinaryCandidates,
   resolveDoubaoCliBinaryPath,
   resolveDoubaoCliBinaryPathAsync,
 } from '../../src/agent/providers/doubao-cli.js';
@@ -342,11 +343,12 @@ describe('TraeCliProvider & DoubaoCliProvider', () => {
       // Bare command overrides (both env var and config.binaryPath) MUST resolve identically across
       // async probe, sync resolver, and real provider connect()/spawn — even with empty PATH or PATH shims!
       const isolatedHome = path.join(tempRoot, 'isolated-bare');
-      const isolatedCurrentDoubao = path.join(isolatedHome, '.local', 'share', 'doubao_cli', 'app', 'current', 'doubao');
+      const isolatedLinuxCurrentDoubao = path.join(isolatedHome, '.local', 'share', 'doubao_cli', 'app', 'current', 'doubao');
+      const isolatedMacosCurrentDoubao = getDoubaoNativeBinaryCandidates({ platform: 'darwin', env: { HOME: isolatedHome }, homeDir: isolatedHome })[0]!;
       const isolatedStandaloneTrae = path.join(isolatedHome, '.local', 'bin', 'traecli');
       const isolatedPathShimDir = path.join(tempRoot, 'isolated-path-shim');
       const isolatedDoubaoShim = path.join(isolatedPathShimDir, 'doubao');
-      for (const p of [isolatedCurrentDoubao, isolatedStandaloneTrae, isolatedDoubaoShim]) {
+      for (const p of [isolatedLinuxCurrentDoubao, isolatedMacosCurrentDoubao, isolatedStandaloneTrae, isolatedDoubaoShim]) {
         await mkdir(path.dirname(p), { recursive: true });
         await writeFile(p, '#!/bin/sh\nexit 0\n', 'utf8');
         await chmod(p, 0o755);
@@ -360,9 +362,13 @@ describe('TraeCliProvider & DoubaoCliProvider', () => {
         [TRAE_CLI_PATH_ENV]: 'traecli',
       };
       expect(resolveDoubaoCliBinaryPath(undefined, { platform: 'linux', env: emptyPathEnv, homeDir: isolatedHome }))
-        .toBe(isolatedCurrentDoubao);
+        .toBe(isolatedLinuxCurrentDoubao);
       await expect(resolveDoubaoCliBinaryPathAsync(undefined, { platform: 'linux', env: emptyPathEnv, homeDir: isolatedHome }))
-        .resolves.toBe(isolatedCurrentDoubao);
+        .resolves.toBe(isolatedLinuxCurrentDoubao);
+      expect(resolveDoubaoCliBinaryPath(undefined, { platform: 'darwin', env: emptyPathEnv, homeDir: isolatedHome }))
+        .toBe(isolatedMacosCurrentDoubao);
+      await expect(resolveDoubaoCliBinaryPathAsync(undefined, { platform: 'darwin', env: emptyPathEnv, homeDir: isolatedHome }))
+        .resolves.toBe(isolatedMacosCurrentDoubao);
       expect(resolveTraeCliBinaryPath(undefined, { platform: 'linux', env: emptyPathEnv, homeDir: isolatedHome }))
         .toBe(isolatedStandaloneTrae);
       await expect(resolveTraeCliBinaryPathAsync(undefined, { platform: 'linux', env: emptyPathEnv, homeDir: isolatedHome }))
@@ -374,9 +380,17 @@ describe('TraeCliProvider & DoubaoCliProvider', () => {
         PATH: `${isolatedPathShimDir}:/usr/bin`,
       };
       expect(resolveDoubaoCliBinaryPath(undefined, { platform: 'linux', env: shimPathEnv, homeDir: isolatedHome }))
-        .toBe(isolatedCurrentDoubao);
+        .toBe(isolatedLinuxCurrentDoubao);
       await expect(resolveDoubaoCliBinaryPathAsync(undefined, { platform: 'linux', env: shimPathEnv, homeDir: isolatedHome }))
-        .resolves.toBe(isolatedCurrentDoubao);
+        .resolves.toBe(isolatedLinuxCurrentDoubao);
+      expect(resolveDoubaoCliBinaryPath(undefined, { platform: 'darwin', env: shimPathEnv, homeDir: isolatedHome }))
+        .toBe(isolatedMacosCurrentDoubao);
+      await expect(resolveDoubaoCliBinaryPathAsync(undefined, { platform: 'darwin', env: shimPathEnv, homeDir: isolatedHome }))
+        .resolves.toBe(isolatedMacosCurrentDoubao);
+
+      const expectedHostDoubao = process.platform === 'darwin'
+        ? isolatedMacosCurrentDoubao
+        : isolatedLinuxCurrentDoubao;
 
       const spawnedBareCommands: string[] = [];
       spawnHook.impl = (command) => {
@@ -406,8 +420,8 @@ describe('TraeCliProvider & DoubaoCliProvider', () => {
       await traeBareCfgProvider.disconnect();
 
       expect(spawnedBareCommands).toEqual([
-        isolatedCurrentDoubao,
-        isolatedCurrentDoubao,
+        expectedHostDoubao,
+        expectedHostDoubao,
         isolatedStandaloneTrae,
         isolatedStandaloneTrae,
       ]);

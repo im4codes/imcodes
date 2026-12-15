@@ -711,11 +711,23 @@ export function createAgentSkillsRunner(options: {
   };
 }
 
+let agentSkillsRunnerOverrideForTests: ReturnType<typeof createAgentSkillsRunner> | undefined;
+
+/** Test-only hook to inject isolated native HTTP/DNS transport into `runAgentSkillsOnThisMachine`. */
+export function setAgentSkillsRunnerForTests(
+  runner: ReturnType<typeof createAgentSkillsRunner> | undefined,
+): void {
+  agentSkillsRunnerOverrideForTests = runner;
+}
+
+const defaultAgentSkillsRunner = createAgentSkillsRunner();
+
 /**
  * This machine's one runner, shared by the server-routed requests and the
  * agent-facing install tool so both honour the same one-at-a-time rule.
  */
-export const runAgentSkillsOnThisMachine = createAgentSkillsRunner();
+export const runAgentSkillsOnThisMachine: ReturnType<typeof createAgentSkillsRunner> = (request) =>
+  (agentSkillsRunnerOverrideForTests ?? defaultAgentSkillsRunner)(request);
 
 /**
  * Answer one agent-skills request from the server. The request comes from a

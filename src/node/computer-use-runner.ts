@@ -39,6 +39,7 @@ import {
   WINDOWS_COMPILED_RELEASE_SIGNER_SHA256,
   verifyWindowsAuthenticodeSigners,
 } from './windows-artifact-trust.js';
+import { TIMELINE_HISTORY_ERROR_REASONS } from '../../shared/timeline-history-errors.js';
 import {
   MACOS_AIDESK_APP_NAME,
   MACOS_COMPUTER_USE_APP_NAME,
@@ -4174,7 +4175,7 @@ async function runActionBatchTool(
   const probeForeground = async (): Promise<ForegroundContext> => {
     throwIfSignalAborted(signal);
     const rem = deadlineMs - Date.now();
-    if (rem <= 0) throw new Error('deadline_exceeded');
+    if (rem <= 0) throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
     const listRaw = await callOpenComputerUseMcpTool('list_apps', {}, rem, owner, { deadlineMs, signal });
     if (listRaw && typeof listRaw === 'object' && !Array.isArray(listRaw) && (listRaw as { isError?: unknown }).isError) {
       const detail = extractMcpTextItems(listRaw).trim().slice(0, 120) || 'list_apps_failed';
@@ -4185,7 +4186,7 @@ async function runActionBatchTool(
     if (needWindowTitle && !ctx.windowTitle && ctx.app) {
       throwIfSignalAborted(signal);
       const remState = deadlineMs - Date.now();
-      if (remState <= 0) throw new Error('deadline_exceeded');
+      if (remState <= 0) throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
       const stateRaw = await callOpenComputerUseMcpTool(
         'get_app_state',
         { app: ctx.app, text_limit: 400, max_tree_nodes: 30, max_tree_depth: 5 },
@@ -4243,7 +4244,7 @@ async function runActionBatchTool(
     if (remMs <= 0) {
       stoppedEarly = true;
       timedOut = true;
-      stopReason = 'deadline_exceeded';
+      stopReason = TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED;
       failedStepIndex = idx;
       break;
     }
@@ -4285,7 +4286,7 @@ async function runActionBatchTool(
           await sleepCancellable(remSleep, signal);
           stoppedEarly = true;
           timedOut = true;
-          stopReason = 'deadline_exceeded';
+          stopReason = TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED;
           failedStepIndex = idx;
           break;
         }
@@ -4307,7 +4308,7 @@ async function runActionBatchTool(
     try {
       throwIfSignalAborted(signal);
       const stepRem = deadlineMs - Date.now();
-      if (stepRem <= 0) throw new Error('deadline_exceeded');
+      if (stepRem <= 0) throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
       let parsed = await callOpenComputerUseMcpTool(
         helperToolName(stepTool),
         forwardedComputerUseArgs(stepTool, stepArgs),
@@ -4318,7 +4319,7 @@ async function runActionBatchTool(
       if (isActionTool(stepTool) && typeof stepArgs.app === 'string' && stepArgs.app.trim() && isNoAppStateError(parsed)) {
         throwIfSignalAborted(signal);
         const remState = deadlineMs - Date.now();
-        if (remState <= 0) throw new Error('deadline_exceeded');
+        if (remState <= 0) throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
         await callOpenComputerUseMcpTool(
           'get_app_state',
           { app: stepArgs.app, text_limit: 1_000, max_tree_nodes: 1_500, max_tree_depth: 80 },
@@ -4333,7 +4334,7 @@ async function runActionBatchTool(
         }
         throwIfSignalAborted(signal);
         const remRetry = deadlineMs - Date.now();
-        if (remRetry <= 0) throw new Error('deadline_exceeded');
+        if (remRetry <= 0) throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
         parsed = await callOpenComputerUseMcpTool(
           helperToolName(stepTool),
           forwardedComputerUseArgs(stepTool, stepArgs),

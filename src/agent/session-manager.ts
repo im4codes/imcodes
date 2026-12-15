@@ -1352,7 +1352,7 @@ export async function respawnSession(record: SessionRecord): Promise<boolean> {
     }),
     ...hookCredentialEnv(hookCredential),
     ...shellHistoryEnv(record.name, effectiveRecord.agentType, effectiveRecord.shellBin),
-  });
+  }, BACKEND === 'conpty' ? { platform: 'win32' } : undefined);
 
   const releaseProxyLaunch = beginSessionCodexProxyLaunch(record.name, sessionProxyOwnerToken);
   let registeredProxyOwnerToken: string | undefined;
@@ -1713,7 +1713,7 @@ async function prepareProcessLaunchBeforeTeardown(params: {
           ...launchPresetState.env,
           ...imcodesStateDirEnv(),
           IMCODES_SESSION: params.name,
-        }));
+        }, { platform: 'win32' }));
       }
     }
   }
@@ -6641,7 +6641,7 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
     ...resourceOwnerEnv({ sessionName: name, sessionInstanceId: resourceSessionInstanceId, runtimeEpoch: resourceRuntimeEpoch }),
     ...hookCredentialEnv(hookCredential),
     ...shellHistoryEnv(name, agentType, opts.shellBin),
-  });
+  }, BACKEND === 'conpty' ? { platform: 'win32' } : undefined);
 
   const releaseRecovery = (!fresh && !exists && opts.onPostLaunchReady && agentType !== 'shell' && agentType !== 'script')
     ? claimProcessRestartContinuationRecovery(name, resourceRuntimeEpoch)

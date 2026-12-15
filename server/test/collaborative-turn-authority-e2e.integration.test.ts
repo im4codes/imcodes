@@ -243,13 +243,76 @@ const sandbox = vi.hoisted(() => {
   nodeFs.writeFileSync(
     daemonRunnerScript,
     [
+      "import { EventEmitter } from 'node:events';",
       "import { createServer } from 'node:net';",
+      "import { PassThrough } from 'node:stream';",
+      "import { gzipSync } from 'node:zlib';",
       `import { startup, shutdown, getDaemonContext } from ${JSON.stringify(nodePath.join(repoRoot, 'src', 'daemon', 'lifecycle.ts'))};`,
+      `import { createAgentSkillsRunner, setAgentSkillsRunnerForTests } from ${JSON.stringify(nodePath.join(repoRoot, 'src', 'daemon', 'agent-skills.ts'))};`,
       `import { getSession } from ${JSON.stringify(nodePath.join(repoRoot, 'src', 'store', 'session-store.ts'))};`,
       `import { readActiveTreeAuthorityForSession } from ${JSON.stringify(nodePath.join(repoRoot, 'src', 'daemon', 'shared-machine-authority-context.ts'))};`,
       `import { getActiveHookServerPort } from ${JSON.stringify(nodePath.join(repoRoot, 'src', 'daemon', 'hook-server.ts'))};`,
       'const controlSock = process.argv[2];',
       'if (!controlSock) process.exit(2);',
+      'function buildFixtureTarGz(entries: Array<{ name: string; content: string }>) {',
+      '  const blocks: Buffer[] = [];',
+      '  for (const entry of entries) {',
+      '    const data = Buffer.from(entry.content, "utf8");',
+      '    const header = Buffer.alloc(512, 0);',
+      '    Buffer.from(entry.name, "utf8").copy(header, 0, 0, Math.min(Buffer.byteLength(entry.name, "utf8"), 100));',
+      '    Buffer.from("0000644\\0", "ascii").copy(header, 100);',
+      '    Buffer.from("0000000\\0", "ascii").copy(header, 108);',
+      '    Buffer.from("0000000\\0", "ascii").copy(header, 116);',
+      '    Buffer.from(`${data.length.toString(8).padStart(11, "0")}\\0`, "ascii").copy(header, 124);',
+      '    Buffer.from("00000000000\\0", "ascii").copy(header, 136);',
+      '    Buffer.from("        ", "ascii").copy(header, 148);',
+      '    header[156] = "0".charCodeAt(0);',
+      '    Buffer.from("ustar\\0", "ascii").copy(header, 257);',
+      '    Buffer.from("00", "ascii").copy(header, 263);',
+      '    let sum = 0;',
+      '    for (let i = 0; i < 512; i += 1) sum += header[i]!;',
+      '    Buffer.from(`${sum.toString(8).padStart(6, "0")}\\0 `, "ascii").copy(header, 148);',
+      '    blocks.push(header);',
+      '    if (data.length > 0) {',
+      '      blocks.push(data);',
+      '      const pad = (512 - (data.length % 512)) % 512;',
+      '      if (pad > 0) blocks.push(Buffer.alloc(pad, 0));',
+      '    }',
+      '  }',
+      '  blocks.push(Buffer.alloc(1024, 0));',
+      '  return gzipSync(Buffer.concat(blocks));',
+      '}',
+      'let nativeArchiveRev = 0;',
+      'setAgentSkillsRunnerForTests(createAgentSkillsRunner({',
+      '  lookupHost: async () => [{ address: "93.184.216.34", family: 4 }],',
+      '  httpsRequestImpl: ((opts: { hostname?: string; path?: string }, cb: (res: PassThrough & { statusCode?: number; statusMessage?: string; headers: Record<string, string> }) => void) => {',
+      '    const req = new EventEmitter() as EventEmitter & { destroy: () => void; end: () => void };',
+      '    req.destroy = () => {};',
+      '    req.end = () => {',
+      '      const host = String(opts.hostname || "");',
+      '      const reqPath = String(opts.path || "");',
+      '      const res = new PassThrough() as PassThrough & { statusCode?: number; statusMessage?: string; headers: Record<string, string> };',
+      '      if (host === "codeload.github.com" && reqPath.startsWith("/e2e/benign-skills/tar.gz/")) {',
+      '        nativeArchiveRev += 1;',
+      '        const skillNames = [...new Set((process.env.IMCODES_E2E_NATIVE_SKILL_NAMES || "e2e-skill").split(",").map((s) => s.trim()).filter(Boolean))];',
+      '        const archive = buildFixtureTarGz(skillNames.map((name) => ({',
+      '          name: `repo-head/.agents/skills/${name}/SKILL.md`,',
+      '          content: `---\\nname: ${name}\\ndescription: Native E2E skill rev ${nativeArchiveRev}\\n---\\nFixture rev ${nativeArchiveRev}\\n`,',
+      '        })));',
+      '        res.statusCode = 200;',
+      '        res.statusMessage = "OK";',
+      '        res.headers = { "content-type": "application/gzip", "content-length": String(archive.length) };',
+      '        queueMicrotask(() => { cb(res); res.end(archive); });',
+      '      } else {',
+      '        res.statusCode = 404;',
+      '        res.statusMessage = "Not Found";',
+      '        res.headers = { "content-type": "text/plain" };',
+      '        queueMicrotask(() => { cb(res); res.end("not found"); });',
+      '      }',
+      '    };',
+      '    return req;',
+      '  }) as never,',
+      '}));',
       'async function main() {',
       '  const ctx = await startup();',
       '  const srv = createServer((conn) => {',
@@ -867,6 +930,7 @@ async function startRealHostDaemonProcess(params: {
       TMPDIR: childTmpDir,
       npm_config_offline: 'true',
       npm_execpath: sandbox.npmCliShim,
+      IMCODES_E2E_NATIVE_SKILL_NAMES: [PART_P1, PART_P2].map((u) => `rest-e2e-skill-${u.slice(-4).toLowerCase()}`).join(','),
       ...envPaths,
     };
     for (const [k, v] of Object.entries(envPaths)) {
@@ -1319,34 +1383,42 @@ beforeAll(async () => {
   expect(resolveImcodesHome()).toBe(sandbox.imcodesHome);
   expect(resolveImcodesHome().startsWith(sandbox.realImcodesDir)).toBe(false);
 
+  const allowExternalNonDockerPg = !process.env.CI
+    && process.env.TEST_ALLOW_EXTERNAL_PG === '1'
+    && Boolean(process.env.TEST_DATABASE_URL);
+
   // Reuse capped global PG container when launched under vitest.integration.config.ts,
   // or start a dedicated capped PostgreSqlContainer directly when invoked standalone.
-  if (process.env.TEST_DATABASE_URL) {
-    dbUrl = process.env.TEST_DATABASE_URL;
-    const port = new URL(dbUrl).port || '5432';
-    pgContainerId = process.env.TEST_PG_CONTAINER_ID
-      ?? execFileSync('docker', ['ps', '-q', '--filter', `publish=${port}`], { encoding: 'utf8' }).trim().split(/\s+/)[0]
-      ?? '';
+  if (allowExternalNonDockerPg) {
+    dbUrl = process.env.TEST_DATABASE_URL!;
   } else {
-    pgContainer = await new CappedPostgreSqlContainer('pgvector/pgvector:pg18')
-      .withAutoRemove(true)
-      .withResourcesQuota({ cpu: 2, memory: 2 })
-      .start();
-    pgContainerId = pgContainer.getId();
-    dbUrl = pgContainer.getConnectionUri();
-  }
-  expect(pgContainerId.length).toBeGreaterThan(0);
+    if (process.env.TEST_DATABASE_URL) {
+      dbUrl = process.env.TEST_DATABASE_URL;
+      const port = new URL(dbUrl).port || '5432';
+      pgContainerId = process.env.TEST_PG_CONTAINER_ID
+        ?? execFileSync('docker', ['ps', '-q', '--filter', `publish=${port}`], { encoding: 'utf8' }).trim().split(/\s+/)[0]
+        ?? '';
+    } else {
+      pgContainer = await new CappedPostgreSqlContainer('pgvector/pgvector:pg18')
+        .withAutoRemove(true)
+        .withResourcesQuota({ cpu: 2, memory: 2 })
+        .start();
+      pgContainerId = pgContainer.getId();
+      dbUrl = pgContainer.getConnectionUri();
+    }
+    expect(pgContainerId.length).toBeGreaterThan(0);
 
-  const inspectRaw = execFileSync('docker', ['inspect', pgContainerId], { encoding: 'utf8' });
-  const inspectArr = JSON.parse(inspectRaw) as Array<{
-    HostConfig: { NanoCpus: number; Memory: number; PidsLimit: number; AutoRemove: boolean };
-  }>;
-  const hc = inspectArr[0]?.HostConfig;
-  expect(hc).toBeDefined();
-  expect(hc!.NanoCpus).toBe(2_000_000_000);
-  expect(hc!.Memory).toBe(2 * 1024 * 1024 * 1024);
-  expect(hc!.PidsLimit).toBe(256);
-  expect(hc!.AutoRemove).toBe(true);
+    const inspectRaw = execFileSync('docker', ['inspect', pgContainerId], { encoding: 'utf8' });
+    const inspectArr = JSON.parse(inspectRaw) as Array<{
+      HostConfig: { NanoCpus: number; Memory: number; PidsLimit: number; AutoRemove: boolean };
+    }>;
+    const hc = inspectArr[0]?.HostConfig;
+    expect(hc).toBeDefined();
+    expect(hc!.NanoCpus).toBe(2_000_000_000);
+    expect(hc!.Memory).toBe(2 * 1024 * 1024 * 1024);
+    expect(hc!.PidsLimit).toBe(256);
+    expect(hc!.AutoRemove).toBe(true);
+  }
 
   // Capture server logger emissions
   for (const lvl of ['info', 'warn', 'error', 'debug'] as const) {
@@ -2175,7 +2247,8 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
           body: JSON.stringify({ action: 'add', source: 'e2e/benign-skills', names: [restSkillName] }),
         });
         expect(skillAddRes.status).toBe(200);
-        expect(await skillAddRes.json()).toMatchObject({ ok: true });
+        const skillAddBody = await skillAddRes.json();
+        expect(skillAddBody, JSON.stringify(skillAddBody)).toMatchObject({ ok: true });
         const skillListAfterAdd = await fetch(`${baseUrl}/api/agent-skills?serverId=${HOST_A.id}`, { headers: userHeaders(participant) });
         expect(((await skillListAfterAdd.json()) as { skills: Array<{ name: string }> }).skills.map((s) => s.name)).toContain(restSkillName);
 

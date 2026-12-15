@@ -958,7 +958,7 @@ describe.skipIf(process.platform === 'win32')('AT-SPI2 packages, fixed XDG_RUNTI
     expect((await fixture.run(script, ['--no-firefox'])).code).toBe(0);
     const sessionScript = join(fixture.root, 'usr/local/lib/imcodes/imcodes-desktop-session.sh');
 
-    const work = await mkdtemp(join(tmpdir(), 'imcodes-a11y-session-'));
+    const work = await mkdtemp(join(process.platform === 'darwin' ? '/tmp' : tmpdir(), 'imc-a11y-'));
     dirs.push(work);
     const binDir = join(work, 'bin');
     const xdgDir = join(work, 'xdg');
@@ -1048,7 +1048,7 @@ printf 'xfconf-query %s\\n' "$*" >> '${logFile}'
       join(binDir, 'startxfce4'),
       `#!/usr/bin/env bash
 env | sort > '${capturedEnvFile}'
-stat -c '%a' '${staleSocketPath}' > '${sockModeFile}'
+{ stat -c '%a' '${staleSocketPath}' 2>/dev/null || stat -f '%Lp' '${staleSocketPath}'; } > '${sockModeFile}'
 printf 'startxfce4-ran\\n' >> '${logFile}'
 sleep 0.2
 `,
@@ -1101,7 +1101,7 @@ sleep 0.2
     expect((await fixture.run(script, ['--no-firefox'])).code).toBe(0);
     const sessionScript = join(fixture.root, 'usr/local/lib/imcodes/imcodes-desktop-session.sh');
 
-    const work = await mkdtemp(join(tmpdir(), 'imcodes-a11y-preserve-'));
+    const work = await mkdtemp(join(process.platform === 'darwin' ? '/tmp' : tmpdir(), 'imc-a11y-p-'));
     dirs.push(work);
     const binDir = join(work, 'bin');
     const xdgUncertain = join(work, 'xdg-uncertain');
@@ -1193,7 +1193,7 @@ printf 'dbus-daemon-should-not-run\\n' >> '${logFile}'
     };
 
     const runReplacementScenario = async (mode: 'term' | 'normal') => {
-      const scenarioWork = await mkdtemp(join(work, `scenario-${mode}-`));
+      const scenarioWork = await mkdtemp(join(work, `sc-${mode}-`));
       const sBinDir = join(scenarioWork, 'bin');
       const sXdg = join(scenarioWork, 'xdg');
       await mkdir(sBinDir, { recursive: true });
@@ -1255,7 +1255,7 @@ exit 0
       );
 
       const targetBus = join(sXdg, 'bus');
-      const replRawSock = join(scenarioWork, 'replacement-listener.sock');
+      const replRawSock = join(scenarioWork, 'repl.sock');
       let replProc: ReturnType<typeof spawn> | null = null;
       let replSrv: ReturnType<typeof createServer> | null = null;
       if (useRealDbus) {
@@ -1382,7 +1382,7 @@ touch '${startupXfceMarker}'
     expect((await fixture.run(script, ['--no-firefox'])).code).toBe(0);
     const sessionScript = join(fixture.root, 'usr/local/lib/imcodes/imcodes-desktop-session.sh');
 
-    const work = await mkdtemp(join(tmpdir(), 'imcodes-a11y-symbus-'));
+    const work = await mkdtemp(join(process.platform === 'darwin' ? '/tmp' : tmpdir(), 'imc-a11y-sb-'));
     dirs.push(work);
     const binDir = join(work, 'bin');
     const xdgDir = join(work, 'xdg');
@@ -1446,7 +1446,7 @@ printf 'xfce addr=%s a11y=%s\\n' "\${DBUS_SESSION_BUS_ADDRESS:-}" "\${ACCESSIBIL
     const relocatedManagedRunDir = join(fixture.root, 'run/imcodes-desktop');
     expect(await readFile(sessionScript, 'utf8')).toContain(relocatedManagedRunDir);
 
-    const work = await mkdtemp(join(tmpdir(), 'imcodes-a11y-xdg-sec-'));
+    const work = await mkdtemp(join(process.platform === 'darwin' ? '/tmp' : tmpdir(), 'imc-a11y-xs-'));
     dirs.push(work);
     const binDir = join(work, 'bin');
     const outsideDir = join(work, 'outside-dir');
