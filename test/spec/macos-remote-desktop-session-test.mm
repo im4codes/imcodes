@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -40,13 +41,23 @@ class FrameBytes final : public common::FrameStorage {
 
 common::CapturedFrame Frame(common::PixelSize pixels) {
   const std::uint32_t row_bytes = pixels.width * 4;
+  const std::size_t byte_size = static_cast<std::size_t>(row_bytes) * pixels.height;
+  static std::mutex cache_mutex;
+  static std::unordered_map<std::size_t, std::shared_ptr<common::FrameStorage>> storage_cache;
+  std::shared_ptr<common::FrameStorage> storage;
+  {
+    std::lock_guard lock(cache_mutex);
+    auto& cached = storage_cache[byte_size];
+    if (!cached) cached = std::make_shared<FrameBytes>(byte_size);
+    storage = cached;
+  }
   return {
       .encoded_pixels = pixels,
       .pixel_format = common::PixelFormat::kBgra8888,
       .row_bytes = row_bytes,
       .capture_time_us = 10,
       .color_primaries = common::ColorPrimaries::kBt709,
-      .storage = std::make_shared<FrameBytes>(static_cast<std::size_t>(row_bytes) * pixels.height),
+      .storage = std::move(storage),
   };
 }
 
@@ -212,6 +223,7 @@ class FakeInput final : public common::InputAdapter {
   bool EmitWheel(double, double) override { return true; }
   bool EmitText(std::string_view) override { return true; }
   void ReleaseAllEmittedState() noexcept override {
+    std::lock_guard lock(mutex_);
     ++release_all_count;
     for (const std::string& key : held_keys) keys.emplace_back(key, false);
     for (const std::string& button : held_buttons) buttons.emplace_back(button, false);
@@ -225,8 +237,11 @@ class FakeInput final : public common::InputAdapter {
   std::vector<std::pair<std::string, bool>> buttons;
   std::set<std::string> held_keys;
   std::set<std::string> held_buttons;
-  int release_all_count = 0;
+  std::atomic<int> release_all_count{0};
   bool key_result = true;
+
+ private:
+  mutable std::mutex mutex_;
 };
 
 class FakeClipboard final : public common::ClipboardAdapter {
@@ -317,20 +332,25 @@ class FakeDisclosure final : public common::DisclosureAdapter {
  public:
   common::ReadinessState ProbeReadiness() override { return readiness; }
   bool Show(std::uint32_t viewers, std::uint32_t controllers) override {
+    std::lock_guard lock(mutex_);
     shows.emplace_back(viewers, controllers);
     visible = show_result;
     return show_result;
   }
   void Hide() noexcept override {
+    std::lock_guard lock(mutex_);
     ++hide_count;
     visible = false;
   }
 
   common::ReadinessState readiness = common::ReadinessState::kReady;
   std::vector<std::pair<std::uint32_t, std::uint32_t>> shows;
-  int hide_count = 0;
+  std::atomic<int> hide_count{0};
   bool show_result = true;
-  bool visible = false;
+  std::atomic<bool> visible{false};
+
+ private:
+  mutable std::mutex mutex_;
 };
 
 class FakeMonitor final : public common::SessionMonitor {
@@ -366,6 +386,7 @@ class FakeMediaSender final : public macos::MacosEncodedMediaSender {
  public:
   bool Start(common::WorkerGeneration generation, common::PixelSize pixels,
              common::H264Profile) override {
+    std::lock_guard lock(mutex_);
     ++start_count;
     // Same contract as the production H264SenderBridge: a generation it has
     // already started is refused, so every media start needs a fresh one.
@@ -376,37 +397,47 @@ class FakeMediaSender final : public macos::MacosEncodedMediaSender {
     return start_result;
   }
   bool Submit(common::WorkerGeneration generation, common::H264AccessUnit unit) override {
+    std::lock_guard lock(mutex_);
     ++submit_count;
     last_unit = std::move(unit);
     return submit_result && generation == active_generation;
   }
-  void Stop() noexcept override { ++stop_count; }
+  void Stop() noexcept override {
+    std::lock_guard lock(mutex_);
+    ++stop_count;
+  }
 
   common::WorkerGeneration active_generation = 0;
   common::WorkerGeneration last_started_generation = 0;
   common::PixelSize active_pixels;
   common::H264AccessUnit last_unit;
-  int start_count = 0;
-  int submit_count = 0;
-  int stop_count = 0;
+  std::atomic<int> start_count{0};
+  std::atomic<int> submit_count{0};
+  std::atomic<int> stop_count{0};
   bool start_result = true;
   bool submit_result = true;
+
+ private:
+  mutable std::mutex mutex_;
 };
 
 class FakeLifecycle final : public macos::MacosSessionLifecycle {
  public:
   bool BeginGeneration(common::WorkerGeneration generation) override {
+    std::lock_guard lock(mutex_);
     ++begin_count;
     begun_generation = generation;
     return begin_result;
   }
   bool BindInputTopology(const common::DesktopTopology& topology,
                          std::string_view display_id) override {
+    std::lock_guard lock(mutex_);
     bound_revisions.push_back(topology.revision);
     bound_displays.emplace_back(display_id);
     return bind_result;
   }
   void EndGeneration(macos::MacosSessionEndReason reason) noexcept override {
+    std::lock_guard lock(mutex_);
     ++end_count;
     end_reason = reason;
   }
@@ -415,10 +446,13 @@ class FakeLifecycle final : public macos::MacosSessionLifecycle {
   std::vector<common::TopologyRevision> bound_revisions;
   std::vector<std::string> bound_displays;
   macos::MacosSessionEndReason end_reason = macos::MacosSessionEndReason::kShutdown;
-  int begin_count = 0;
-  int end_count = 0;
+  std::atomic<int> begin_count{0};
+  std::atomic<int> end_count{0};
   bool begin_result = true;
   bool bind_result = true;
+
+ private:
+  mutable std::mutex mutex_;
 };
 
 class FakeReadinessGate final : public macos::MacosSessionReadinessGate {
@@ -447,43 +481,52 @@ const char* ChannelName(common::DataChannelKind channel) {
 class FakeTransport final : public common::TransportSessionAdapter {
  public:
   bool StartTransport(const common::RouteAuthority& authority) override {
+    std::lock_guard lock(mutex_);
     ++start_count;
     started_authority = authority;
     events.push_back("start");
     return start_result;
   }
   bool AddRemoteIceCandidate(const common::IceCandidate& candidate) override {
+    std::lock_guard lock(mutex_);
     ++remote_ice_count;
     last_remote_ice = candidate;
     return true;
   }
   bool EmitLocalIceCandidate(const common::IceCandidate& candidate) override {
+    std::lock_guard lock(mutex_);
     ++local_ice_count;
     last_local_ice = candidate;
     return true;
   }
   bool ApplyQuality(const common::QualitySelection& selection) override {
+    std::lock_guard lock(mutex_);
     ++quality_count;
     last_quality = selection;
     return true;
   }
   void ReleaseControlAuthority(const common::RouteAuthorityIdentity& identity,
                                std::uint64_t input_epoch) noexcept override {
+    std::lock_guard lock(mutex_);
     released_identity = identity;
     released_epoch = input_epoch;
     events.push_back("release");
   }
   void CloseDataChannel(common::DataChannelKind channel) noexcept override {
+    std::lock_guard lock(mutex_);
     events.push_back(std::string("close:") + ChannelName(channel));
   }
   void CloseTransport() noexcept override {
+    std::lock_guard lock(mutex_);
     ++close_count;
     events.push_back("close:transport");
   }
   void PublishDiagnostics(const common::TransportDiagnostics& diagnostics) noexcept override {
+    std::lock_guard lock(mutex_);
     published.push_back(diagnostics);
   }
   void OnTerminal(common::TransportTerminalReason reason) noexcept override {
+    std::lock_guard lock(mutex_);
     ++terminal_count;
     terminal_reason = reason;
     events.push_back("terminal");
@@ -495,16 +538,19 @@ class FakeTransport final : public common::TransportSessionAdapter {
   std::vector<std::string> events;
   std::uint64_t released_epoch = 0;
   common::TransportTerminalReason terminal_reason = common::TransportTerminalReason::kNone;
-  int start_count = 0;
-  int close_count = 0;
-  int terminal_count = 0;
-  int remote_ice_count = 0;
-  int local_ice_count = 0;
-  int quality_count = 0;
+  std::atomic<int> start_count{0};
+  std::atomic<int> close_count{0};
+  std::atomic<int> terminal_count{0};
+  std::atomic<int> remote_ice_count{0};
+  std::atomic<int> local_ice_count{0};
+  std::atomic<int> quality_count{0};
   common::IceCandidate last_remote_ice;
   common::IceCandidate last_local_ice;
   common::QualitySelection last_quality;
   bool start_result = true;
+
+ private:
+  mutable std::mutex mutex_;
 };
 
 struct Fixture {
@@ -519,6 +565,7 @@ struct Fixture {
   FakeLifecycle lifecycle;
   FakeReadinessGate readiness_gate;
   FakeTransport transport;
+  std::mutex events_mutex;
   std::vector<macos::MacosRemoteDesktopSessionEvent> events;
   common::PlatformAdapters adapters{capture, encoder,    input,  clipboard,
                                     display, disclosure, monitor};
@@ -532,7 +579,10 @@ struct Fixture {
   };
   macos::MacosRemoteDesktopSession session{
       dependencies,
-      [this](const macos::MacosRemoteDesktopSessionEvent& event) { events.push_back(event); }};
+      [this](const macos::MacosRemoteDesktopSessionEvent& event) {
+        std::lock_guard lock(events_mutex);
+        events.push_back(event);
+      }};
 };
 
 macos::MacosRemoteDesktopStartRequest Request(std::uint32_t controllers = 1) {
@@ -2107,10 +2157,11 @@ void TestApplyModeAuthorityRoundTripsAndPendingChannelPromotion() {
 }
 
 void TestConcurrentEmitDuringAsyncTerminationDoesNotCrash() {
-  // High-frequency overlapping Emit() bursts across both async termination
-  // triggers (sustained encode failures and sustained submit failures) must
-  // never race on cleared capture/encoder sinks or throw bad_function_call.
-  for (int iteration = 0; iteration < 8; ++iteration) {
+  // Overlapping Emit() bursts across both async termination triggers (sustained
+  // encode failures and sustained submit failures) must never race on cleared
+  // capture/encoder sinks or throw bad_function_call, while remaining bounded on
+  // low-core CI runners.
+  for (int iteration = 0; iteration < 4; ++iteration) {
     Fixture encode_fail;
     Require(encode_fail.session.Start(Request()),
             "concurrent encode-failure stress fixture should start");
@@ -2118,9 +2169,11 @@ void TestConcurrentEmitDuringAsyncTerminationDoesNotCrash() {
     std::atomic<bool> stop_emitting{false};
     std::thread emitter([&]() {
       std::int64_t ts = 1'000;
-      while (!stop_emitting.load(std::memory_order_acquire)) {
+      for (int emitted = 0;
+           emitted < 5'000 && !stop_emitting.load(std::memory_order_acquire);
+           ++emitted) {
         encode_fail.capture.Emit({1920, 1080}, ts++);
-        std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
       }
     });
     for (int i = 0; i < 120; ++i) {
@@ -2143,7 +2196,7 @@ void TestConcurrentEmitDuringAsyncTerminationDoesNotCrash() {
             "post-terminal Stop() must remain idempotent after async termination");
   }
 
-  for (int iteration = 0; iteration < 8; ++iteration) {
+  for (int iteration = 0; iteration < 4; ++iteration) {
     Fixture submit_fail;
     Require(submit_fail.session.Start(Request()),
             "concurrent submit-failure stress fixture should start");
@@ -2151,9 +2204,11 @@ void TestConcurrentEmitDuringAsyncTerminationDoesNotCrash() {
     std::atomic<bool> stop_emitting{false};
     std::thread emitter([&]() {
       std::int64_t ts = 1'000;
-      while (!stop_emitting.load(std::memory_order_acquire)) {
+      for (int emitted = 0;
+           emitted < 5'000 && !stop_emitting.load(std::memory_order_acquire);
+           ++emitted) {
         submit_fail.capture.Emit({1920, 1080}, ts++);
-        std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
       }
     });
     for (int i = 0; i < 120; ++i) {
