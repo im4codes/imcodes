@@ -22303,7 +22303,8 @@ button.quick-agent-delegation-preset.active {
   white-space: nowrap;
 }
 
-.remote-desktop-file-drawer button:not([class*="fb-"]) {
+.remote-desktop-file-drawer:where(:not(.is-mobile)) button,
+.remote-desktop-file-drawer:where(.is-mobile) button:where(:not([class*="fb-"])) {
   min-height: 34px;
   padding: 6px 10px;
   color: #dff6ff;
@@ -22312,7 +22313,8 @@ button.quick-agent-delegation-preset.active {
   border-radius: 8px;
 }
 
-.remote-desktop-file-drawer button:not([class*="fb-"]):disabled {
+.remote-desktop-file-drawer:where(:not(.is-mobile)) button:disabled,
+.remote-desktop-file-drawer:where(.is-mobile) button:where(:not([class*="fb-"])):disabled {
   opacity: .45;
 }
 

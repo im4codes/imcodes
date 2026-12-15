@@ -402,13 +402,45 @@ describe('mobile file drawer contracts and 7-locale i18n', () => {
     'mobile_close_queue',
   ] as const;
 
-  it('bounds the mobile drawer to a grid with the remote browser filling minmax(0, 1fr) and spares FileBrowser buttons', () => {
+  it('bounds the mobile drawer to a grid with the remote browser filling minmax(0, 1fr) and spares FileBrowser buttons only on mobile', () => {
     const mobileDrawer = ruleBody('.remote-desktop-file-drawer.is-mobile');
     expect(mobileDrawer).toMatch(/display:\s*grid/);
     expect(mobileDrawer).toMatch(/grid-template-rows:\s*auto\s+minmax\(0,\s*1fr\)\s+auto/);
     expect(mobileDrawer).toMatch(/overflow:\s*hidden/);
     expect(ruleBody('.remote-desktop-mobile-explorer')).toMatch(/min-height:\s*0/);
-    expect(styles).toContain('.remote-desktop-file-drawer button:not([class*="fb-"])');
+
+    // Desktop file drawer button rule must remain unscoped to :not([class*="fb-"]) so desktop keeps exact styling;
+    // only .is-mobile excludes FileBrowser's fb-* buttons.
+    expect(styles).toContain('.remote-desktop-file-drawer:where(:not(.is-mobile)) button,');
+    expect(styles).toContain('.remote-desktop-file-drawer:where(.is-mobile) button:where(:not([class*="fb-"]))');
+    expect(styles).toContain('.remote-desktop-file-drawer:where(:not(.is-mobile)) button:disabled,');
+    expect(styles).toContain('.remote-desktop-file-drawer:where(.is-mobile) button:where(:not([class*="fb-"])):disabled');
+    expect(styles).not.toMatch(/\.remote-desktop-file-drawer\s+button:not\(\[class\*="fb-"\]\)/);
+
+    const desktopDrawer = document.createElement('aside');
+    desktopDrawer.className = 'remote-desktop-file-drawer';
+    const desktopFbBtn = document.createElement('button');
+    desktopFbBtn.className = 'fb-nav-btn';
+    desktopDrawer.appendChild(desktopFbBtn);
+
+    const mobileDrawerEl = document.createElement('aside');
+    mobileDrawerEl.className = 'is-mobile remote-desktop-file-drawer';
+    const mobileFbBtn = document.createElement('button');
+    mobileFbBtn.className = 'fb-nav-btn';
+    const mobileActionBtn = document.createElement('button');
+    mobileActionBtn.className = 'remote-desktop-mobile-action-btn';
+    mobileDrawerEl.append(mobileFbBtn, mobileActionBtn);
+
+    document.body.append(desktopDrawer, mobileDrawerEl);
+    try {
+      const selector = '.remote-desktop-file-drawer:where(:not(.is-mobile)) button, .remote-desktop-file-drawer:where(.is-mobile) button:where(:not([class*="fb-"]))';
+      expect(desktopFbBtn.matches(selector)).toBe(true);
+      expect(mobileFbBtn.matches(selector)).toBe(false);
+      expect(mobileActionBtn.matches(selector)).toBe(true);
+    } finally {
+      desktopDrawer.remove();
+      mobileDrawerEl.remove();
+    }
   });
 
   it('provides translated mobile file transfer labels in all 7 locales', () => {
