@@ -4432,6 +4432,39 @@
           "high": "高リスク",
           "critical": "重大",
           "unknown": "不明"
+        },
+        "featured": {
+          "title": "人気のオープンソーススキル",
+          "subtitle": "定番のオープンソーススキルを上流の GitHub リポジトリから直接 ~/.agents/skills にインストールします（サードパーティ製コードは同梱しません）。",
+          "categories": {
+            "all": "すべて",
+            "office": "オフィス文書",
+            "automation": "自動化",
+            "engineering": "エンジニアリング",
+            "design": "デザイン・スライド"
+          },
+          "selectOffice": "オフィス一括選択（docx/xlsx/pptx/pdf）",
+          "selectCategory": "カテゴリを全選択",
+          "clearSelection": "選択をクリア",
+          "batchInstall": "選択中 ({{count}}) を {{machines}} 台に一括インストール",
+          "installOne": "インストール",
+          "installed": "インストール済み",
+          "checkboxLabel": "{{name}}（{{source}}）を選択",
+          "summaries": {
+            "docx": "書式や変更履歴を含めて Word (.docx) 文書を作成・編集・解析します。",
+            "xlsx": "Excel (.xlsx) の表や数式チェック、グラフ生成を行います。",
+            "pptx": "PowerPoint (.pptx) のスライド構成・レイアウト・発表者ノートを作成・編集します。",
+            "pdf": "PDF からテキスト・表を抽出し、結合・分割・フォーム入力を安定して行います。",
+            "agentBrowser": "画面遷移・クリック・フォーム入力・スクリーンショット対応のヘッドレスブラウザ CLI。",
+            "playwrightCli": "Playwright CLI で Chromium/WebKit ブラウザを自動操作します。",
+            "research": "根拠付きの比較・調査結果をまとめる構造化技術リサーチワークフロー。",
+            "brainstorming": "実装前に曖昧なアイデアを明確な仕様と設計トレードオフへ整理します。",
+            "writingPlans": "開発タスクを検証可能なステップごとの実装計画に分解します。",
+            "skillCreator": "オープン仕様に沿って再利用可能な Agent Skills を作成・構成・テストします。",
+            "frontendDesign": "統一感のある本番品質の UI レイアウトとタイポグラフィを設計します。",
+            "canvasDesign": "高解像度ポスター・図表・ビジュアル作品をプログラムで生成します。",
+            "slideshow": "アニメーション付きのプレゼンテーションや複数スライドの資料を作成します。"
+          }
         }
       },
       "agentMcp": {

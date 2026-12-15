@@ -4432,6 +4432,39 @@
           "high": "Riesgo alto",
           "critical": "Crítico",
           "unknown": "Desconocido"
+        },
+        "featured": {
+          "title": "Skills de código abierto destacados",
+          "subtitle": "Instala skills populares directamente desde sus repositorios de GitHub en ~/.agents/skills (sin código de terceros incluido).",
+          "categories": {
+            "all": "Todos",
+            "office": "Ofimática",
+            "automation": "Automatización",
+            "engineering": "Ingeniería",
+            "design": "Diseño y presentaciones"
+          },
+          "selectOffice": "Marcar suite de oficina (docx/xlsx/pptx/pdf)",
+          "selectCategory": "Seleccionar categoría",
+          "clearSelection": "Limpiar selección",
+          "batchInstall": "Instalar seleccionados ({{count}}) en {{machines}} máquina(s)",
+          "installOne": "Instalar",
+          "installed": "Instalado",
+          "checkboxLabel": "Seleccionar {{name}} ({{source}})",
+          "summaries": {
+            "docx": "Crea, edita y analiza documentos Word (.docx) con formato y control de cambios.",
+            "xlsx": "Crea, verifica fórmulas y transforma hojas de cálculo y gráficos Excel (.xlsx).",
+            "pptx": "Genera y edita presentaciones PowerPoint (.pptx), diseños y notas del orador.",
+            "pdf": "Extrae texto y tablas, une, divide y rellena documentos PDF con fiabilidad.",
+            "agentBrowser": "CLI de navegador sin interfaz para navegar, hacer clic, rellenar formularios y capturar pantalla.",
+            "playwrightCli": "Controla navegadores Chromium/WebKit con Playwright CLI para tareas web completas.",
+            "research": "Flujo estructurado de investigación técnica con hallazgos citados y comparativas.",
+            "brainstorming": "Convierte ideas iniciales en especificaciones claras y decisiones de arquitectura antes de programar.",
+            "writingPlans": "Divide tareas de ingeniería en planes de implementación verificables paso a paso.",
+            "skillCreator": "Redacta, estructura y prueba Agent Skills reutilizables según la especificación abierta.",
+            "frontendDesign": "Diseña interfaces web de nivel productivo con tipografía y acabado visual coherentes.",
+            "canvasDesign": "Compón pósteres, diagramas y piezas visuales de alta resolución por programación.",
+            "slideshow": "Crea presentaciones animadas y secuencias visuales multipágina."
+          }
         }
       },
       "agentMcp": {

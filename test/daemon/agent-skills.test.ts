@@ -8,7 +8,12 @@ import { getSkillRegistryManagementSnapshot, getSkillRegistryPathsForManagement,
 import {
   AGENT_SKILLS_ACTION,
   AGENT_SKILLS_ERROR,
+  AGENT_SKILLS_FEATURED_CATALOG,
+  AGENT_SKILLS_FEATURED_CATEGORY,
   AGENT_SKILLS_MSG,
+  groupAgentSkillSelectionsBySource,
+  isAgentSkillName,
+  isAgentSkillRepository,
   isAgentSkillSource,
   readAgentSkillsRunRequest,
 } from '../../shared/agent-skills.js';
@@ -480,5 +485,61 @@ describe('composer skill references', () => {
     expect(expanded.text).toContain('NESTED_CHILD_OK');
     expect(expanded.expanded).toEqual(['linked-local', 'child']);
     expect(expanded.unresolved).toEqual(['user-linked', 'proj-linked', 'tampered-direct', 'tampered-non-agent-link']);
+  });
+});
+
+describe('AGENT_SKILLS_FEATURED_CATALOG & groupAgentSkillSelectionsBySource', () => {
+  it('validates all 13 curated open-source skills as pure metadata with zero bundled source code', () => {
+    expect(AGENT_SKILLS_FEATURED_CATALOG).toHaveLength(13);
+    expect(Object.values(AGENT_SKILLS_FEATURED_CATEGORY)).toEqual([
+      'office',
+      'automation',
+      'engineering',
+      'design',
+    ]);
+    const summaryKeys = new Set<string>();
+    const pairs = new Set<string>();
+    for (const entry of AGENT_SKILLS_FEATURED_CATALOG) {
+      expect(isAgentSkillName(entry.name), entry.name).toBe(true);
+      expect(isAgentSkillRepository(entry.source), entry.source).toBe(true);
+      expect(Object.values(AGENT_SKILLS_FEATURED_CATEGORY)).toContain(entry.category);
+      expect(entry.summaryKey.startsWith('sharedContext.management.agentSkills.featured.summaries.')).toBe(true);
+      expect(Object.keys(entry).sort()).toEqual(['category', 'name', 'source', 'summaryKey']);
+      summaryKeys.add(entry.summaryKey);
+      pairs.add(`${entry.source}/${entry.name}`);
+    }
+    expect(summaryKeys.size).toBe(13);
+    expect(pairs.size).toBe(13);
+    expect(pairs.has('anthropics/skills/docx')).toBe(true);
+    expect(pairs.has('anthropics/skills/xlsx')).toBe(true);
+    expect(pairs.has('anthropics/skills/pptx')).toBe(true);
+    expect(pairs.has('anthropics/skills/pdf')).toBe(true);
+    expect(pairs.has('vercel-labs/agent-browser/agent-browser')).toBe(true);
+    expect(pairs.has('microsoft/playwright-cli/playwright-cli')).toBe(true);
+    expect(pairs.has('mattpocock/skills/research')).toBe(true);
+    expect(pairs.has('obra/superpowers/brainstorming')).toBe(true);
+    expect(pairs.has('obra/superpowers/writing-plans')).toBe(true);
+    expect(pairs.has('anthropics/skills/skill-creator')).toBe(true);
+    expect(pairs.has('anthropics/skills/frontend-design')).toBe(true);
+    expect(pairs.has('anthropics/skills/canvas-design')).toBe(true);
+    expect(pairs.has('heygen-com/hyperframes/slideshow')).toBe(true);
+  });
+
+  it('groups selected skills by source in first-appearance order and deduplicates repeated entries', () => {
+    expect(groupAgentSkillSelectionsBySource([])).toEqual([]);
+    expect(groupAgentSkillSelectionsBySource([
+      { source: 'anthropics/skills', name: 'docx' },
+      { source: 'vercel-labs/agent-browser', name: 'agent-browser' },
+      { source: 'anthropics/skills', name: 'xlsx' },
+      { source: 'anthropics/skills', name: 'docx' },
+      { source: 'obra/superpowers', name: 'brainstorming' },
+      { source: 'vercel-labs/agent-browser', name: 'agent-browser' },
+      { source: '', name: 'ignored' },
+      { source: 'obra/superpowers', name: '' },
+    ])).toEqual([
+      { source: 'anthropics/skills', names: ['docx', 'xlsx'] },
+      { source: 'vercel-labs/agent-browser', names: ['agent-browser'] },
+      { source: 'obra/superpowers', names: ['brainstorming'] },
+    ]);
   });
 });

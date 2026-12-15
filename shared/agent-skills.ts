@@ -276,3 +276,127 @@ export function readAgentSkillsRunRequest(value: unknown): Omit<AgentSkillsRunRe
   if (record.action === AGENT_SKILLS_ACTION.REMOVE && (!names || names.length === 0)) return null;
   return { action: record.action, ...(names ? { names: names as string[] } : {}) };
 }
+
+export const AGENT_SKILLS_FEATURED_CATEGORY = {
+  OFFICE: 'office',
+  AUTOMATION: 'automation',
+  ENGINEERING: 'engineering',
+  DESIGN: 'design',
+} as const;
+export type AgentSkillFeaturedCategory =
+  typeof AGENT_SKILLS_FEATURED_CATEGORY[keyof typeof AGENT_SKILLS_FEATURED_CATEGORY];
+
+export interface AgentSkillFeaturedEntry {
+  name: string;
+  source: string;
+  category: AgentSkillFeaturedCategory;
+  summaryKey: string;
+}
+
+/**
+ * Pure metadata catalog of curated open-source Agent Skills (no third-party
+ * skill source or scripts bundled). Users install directly from upstream repos.
+ */
+export const AGENT_SKILLS_FEATURED_CATALOG: readonly AgentSkillFeaturedEntry[] = [
+  {
+    name: 'docx',
+    source: 'anthropics/skills',
+    category: AGENT_SKILLS_FEATURED_CATEGORY.OFFICE,
+    summaryKey: 'sharedContext.management.agentSkills.featured.summaries.docx',
+  },
+  {
+    name: 'xlsx',
+    source: 'anthropics/skills',
+    category: AGENT_SKILLS_FEATURED_CATEGORY.OFFICE,
+    summaryKey: 'sharedContext.management.agentSkills.featured.summaries.xlsx',
+  },
+  {
+    name: 'pptx',
+    source: 'anthropics/skills',
+    category: AGENT_SKILLS_FEATURED_CATEGORY.OFFICE,
+    summaryKey: 'sharedContext.management.agentSkills.featured.summaries.pptx',
+  },
+  {
+    name: 'pdf',
+    source: 'anthropics/skills',
+    category: AGENT_SKILLS_FEATURED_CATEGORY.OFFICE,
+    summaryKey: 'sharedContext.management.agentSkills.featured.summaries.pdf',
+  },
+  {
+    name: 'agent-browser',
+    source: 'vercel-labs/agent-browser',
+    category: AGENT_SKILLS_FEATURED_CATEGORY.AUTOMATION,
+    summaryKey: 'sharedContext.management.agentSkills.featured.summaries.agentBrowser',
+  },
+  {
+    name: 'playwright-cli',
+    source: 'microsoft/playwright-cli',
+    category: AGENT_SKILLS_FEATURED_CATEGORY.AUTOMATION,
+    summaryKey: 'sharedContext.management.agentSkills.featured.summaries.playwrightCli',
+  },
+  {
+    name: 'research',
+    source: 'mattpocock/skills',
+    category: AGENT_SKILLS_FEATURED_CATEGORY.ENGINEERING,
+    summaryKey: 'sharedContext.management.agentSkills.featured.summaries.research',
+  },
+  {
+    name: 'brainstorming',
+    source: 'obra/superpowers',
+    category: AGENT_SKILLS_FEATURED_CATEGORY.ENGINEERING,
+    summaryKey: 'sharedContext.management.agentSkills.featured.summaries.brainstorming',
+  },
+  {
+    name: 'writing-plans',
+    source: 'obra/superpowers',
+    category: AGENT_SKILLS_FEATURED_CATEGORY.ENGINEERING,
+    summaryKey: 'sharedContext.management.agentSkills.featured.summaries.writingPlans',
+  },
+  {
+    name: 'skill-creator',
+    source: 'anthropics/skills',
+    category: AGENT_SKILLS_FEATURED_CATEGORY.ENGINEERING,
+    summaryKey: 'sharedContext.management.agentSkills.featured.summaries.skillCreator',
+  },
+  {
+    name: 'frontend-design',
+    source: 'anthropics/skills',
+    category: AGENT_SKILLS_FEATURED_CATEGORY.DESIGN,
+    summaryKey: 'sharedContext.management.agentSkills.featured.summaries.frontendDesign',
+  },
+  {
+    name: 'canvas-design',
+    source: 'anthropics/skills',
+    category: AGENT_SKILLS_FEATURED_CATEGORY.DESIGN,
+    summaryKey: 'sharedContext.management.agentSkills.featured.summaries.canvasDesign',
+  },
+  {
+    name: 'slideshow',
+    source: 'heygen-com/hyperframes',
+    category: AGENT_SKILLS_FEATURED_CATEGORY.DESIGN,
+    summaryKey: 'sharedContext.management.agentSkills.featured.summaries.slideshow',
+  },
+] as const;
+
+/**
+ * Groups selected featured skills by `source` in first-appearance order and
+ * deduplicates repeated `(source, name)` selections.
+ */
+export function groupAgentSkillSelectionsBySource(
+  entries: readonly { source: string; name: string }[],
+): Array<{ source: string; names: string[] }> {
+  const grouped = new Map<string, { names: string[]; seen: Set<string> }>();
+  for (const entry of entries) {
+    if (!entry.source || !entry.name) continue;
+    let bucket = grouped.get(entry.source);
+    if (!bucket) {
+      bucket = { names: [], seen: new Set() };
+      grouped.set(entry.source, bucket);
+    }
+    if (!bucket.seen.has(entry.name)) {
+      bucket.seen.add(entry.name);
+      bucket.names.push(entry.name);
+    }
+  }
+  return Array.from(grouped.entries(), ([source, { names }]) => ({ source, names }));
+}

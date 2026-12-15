@@ -5,9 +5,14 @@ import {
   AGENT_SKILLS_ACTION,
   AGENT_SKILLS_DIRECTORY,
   AGENT_SKILLS_ERROR,
+  AGENT_SKILLS_FEATURED_CATALOG,
+  AGENT_SKILLS_FEATURED_CATEGORY,
+  groupAgentSkillSelectionsBySource,
   isAgentSkillSource,
   type AgentSkillAuditVerdict,
   type AgentSkillEntry,
+  type AgentSkillFeaturedCategory,
+  type AgentSkillFeaturedEntry,
   type AgentSkillSearchResult,
 } from '@shared/agent-skills.js';
 import {
@@ -29,6 +34,22 @@ interface Props {
 
 interface MachineResult extends AgentSkillsRunResult {
   serverId: string;
+  source?: string;
+  names?: string[];
+}
+
+type FeaturedFilter = 'all' | AgentSkillFeaturedCategory;
+
+const FEATURED_FILTERS: readonly FeaturedFilter[] = [
+  'all',
+  AGENT_SKILLS_FEATURED_CATEGORY.OFFICE,
+  AGENT_SKILLS_FEATURED_CATEGORY.AUTOMATION,
+  AGENT_SKILLS_FEATURED_CATEGORY.ENGINEERING,
+  AGENT_SKILLS_FEATURED_CATEGORY.DESIGN,
+];
+
+function featuredKey(entry: { source: string; name: string }): string {
+  return `${entry.source}/${entry.name}`;
 }
 
 type AuditState =
@@ -65,11 +86,15 @@ export function AgentSkillsPanel({ serverId, refreshSignal }: Props) {
   const [found, setFound] = useState<AgentSkillSearchResult[] | null>(null);
   const [selected, setSelected] = useState<AgentSkillSearchResult | null>(null);
   const [audit, setAudit] = useState<AuditState | null>(null);
+  const [featuredCategory, setFeaturedCategory] = useState<FeaturedFilter>('all');
+  const [featuredSelected, setFeaturedSelected] = useState<Set<string>>(() => new Set());
+  const mountedRef = useRef(true);
   const currentMachineIdRef = useRef(machineId);
   currentMachineIdRef.current = machineId;
   const loadGenerationRef = useRef(0);
 
   useEffect(() => () => {
+    mountedRef.current = false;
     loadGenerationRef.current += 1;
   }, []);
 
@@ -138,6 +163,7 @@ export function AgentSkillsPanel({ serverId, refreshSignal }: Props) {
     const operatedOn = new Set(ids);
     try {
       const settled = await Promise.all(ids.map(async (id) => ({ serverId: id, ...(await runAgentSkills(id, request)) })));
+      if (!mountedRef.current) return;
       setResults(settled);
       const activeMachineId = currentMachineIdRef.current;
       if (!activeMachineId || !operatedOn.has(activeMachineId)) return;
@@ -148,7 +174,106 @@ export function AgentSkillsPanel({ serverId, refreshSignal }: Props) {
         await loadForMachine(activeMachineId);
       }
     } finally {
-      setBusy(null);
+      if (mountedRef.current) setBusy(null);
+    }
+  };
+
+  const visibleFeatured = featuredCategory === 'all'
+    ? AGENT_SKILLS_FEATURED_CATALOG
+    : AGENT_SKILLS_FEATURED_CATALOG.filter((entry) => entry.category === featuredCategory);
+  const selectedFeaturedEntries = AGENT_SKILLS_FEATURED_CATALOG.filter(
+    (entry) => featuredSelected.has(featuredKey(entry)),
+  );
+
+  const isFeaturedInstalled = (entry: AgentSkillFeaturedEntry) => (
+    Boolean(machineId)
+    && skills.some((skill) => skill.name === entry.name && (!skill.source || skill.source === entry.source))
+  );
+
+  const toggleFeaturedSelection = (entry: AgentSkillFeaturedEntry) => {
+    const key = featuredKey(entry);
+    setFeaturedSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const selectFeaturedCategory = () => {
+    setFeaturedSelected((prev) => {
+      const next = new Set(prev);
+      for (const entry of visibleFeatured) next.add(featuredKey(entry));
+      return next;
+    });
+  };
+
+  const selectOfficeSuite = () => {
+    setFeaturedSelected((prev) => {
+      const next = new Set(prev);
+      for (const entry of AGENT_SKILLS_FEATURED_CATALOG) {
+        if (entry.category === AGENT_SKILLS_FEATURED_CATEGORY.OFFICE) {
+          next.add(featuredKey(entry));
+        }
+      }
+      return next;
+    });
+  };
+
+  const clearFeaturedSelection = () => {
+    setFeaturedSelected(new Set());
+  };
+
+  const installFeaturedOne = (entry: AgentSkillFeaturedEntry) => {
+    if (targets.size === 0 || busy !== null) return;
+    void runOn(
+      [...targets],
+      { action: AGENT_SKILLS_ACTION.ADD, source: entry.source, names: [entry.name] },
+      `install-featured:${featuredKey(entry)}`,
+    );
+  };
+
+  const installFeaturedBatch = async () => {
+    if (selectedFeaturedEntries.length === 0 || targets.size === 0 || busy !== null) return;
+    const groups = groupAgentSkillSelectionsBySource(selectedFeaturedEntries);
+    const ids = [...targets];
+    const operatedOn = new Set(ids);
+    setBusy('install-featured-batch');
+    setResults([]);
+    try {
+      const latestSkillsByMachine = new Map<string, AgentSkillEntry[]>();
+      const settledPerMachine = await Promise.all(ids.map(async (id): Promise<MachineResult[]> => {
+        const machineResults: MachineResult[] = [];
+        for (const group of groups) {
+          const response = await runAgentSkills(id, {
+            action: AGENT_SKILLS_ACTION.ADD,
+            source: group.source,
+            names: group.names,
+          });
+          if (response.skills) {
+            latestSkillsByMachine.set(id, response.skills);
+          }
+          machineResults.push({
+            serverId: id,
+            source: group.source,
+            names: group.names,
+            ...response,
+          });
+        }
+        return machineResults;
+      }));
+      if (!mountedRef.current) return;
+      setResults(settledPerMachine.flat());
+      const activeMachineId = currentMachineIdRef.current;
+      if (!activeMachineId || !operatedOn.has(activeMachineId)) return;
+      const latestForActive = latestSkillsByMachine.get(activeMachineId);
+      if (latestForActive) {
+        commitLoadedSkills(activeMachineId, latestForActive);
+      } else {
+        await loadForMachine(activeMachineId);
+      }
+    } finally {
+      if (mountedRef.current) setBusy(null);
     }
   };
 
@@ -297,6 +422,127 @@ export function AgentSkillsPanel({ serverId, refreshSignal }: Props) {
           legend={t('sharedContext.management.agentSkills.machinesLabel')}
         />
 
+        <div class="agent-skills-featured" data-testid="agent-skills-featured">
+          <div class="agent-skills-featured-header">
+            <div>
+              <h4>{t('sharedContext.management.agentSkills.featured.title')}</h4>
+              <p class="capability-muted">{t('sharedContext.management.agentSkills.featured.subtitle')}</p>
+            </div>
+          </div>
+
+          <div class="agent-skills-featured-tabs" role="group" aria-label={t('sharedContext.management.agentSkills.featured.title')}>
+            {FEATURED_FILTERS.map((filter) => (
+              <button
+                key={filter}
+                type="button"
+                class={`capability-button agent-skills-featured-tab${featuredCategory === filter ? ' is-active' : ''}`}
+                aria-pressed={featuredCategory === filter}
+                data-testid={`agent-skills-featured-tab-${filter}`}
+                onClick={() => setFeaturedCategory(filter)}
+              >
+                {t(`sharedContext.management.agentSkills.featured.categories.${filter}`)}
+              </button>
+            ))}
+          </div>
+
+          <div class="agent-skills-featured-actions">
+            <button
+              type="button"
+              class="capability-button"
+              disabled={busy !== null}
+              data-testid="agent-skills-featured-select-office"
+              onClick={selectOfficeSuite}
+            >
+              {t('sharedContext.management.agentSkills.featured.selectOffice')}
+            </button>
+            <button
+              type="button"
+              class="capability-button"
+              disabled={busy !== null || visibleFeatured.length === 0}
+              data-testid="agent-skills-featured-select-category"
+              onClick={selectFeaturedCategory}
+            >
+              {t('sharedContext.management.agentSkills.featured.selectCategory')}
+            </button>
+            <button
+              type="button"
+              class="capability-button"
+              disabled={busy !== null || featuredSelected.size === 0}
+              data-testid="agent-skills-featured-clear"
+              onClick={clearFeaturedSelection}
+            >
+              {t('sharedContext.management.agentSkills.featured.clearSelection')}
+            </button>
+            <button
+              type="button"
+              class="capability-button capability-button-primary"
+              disabled={selectedFeaturedEntries.length === 0 || targets.size === 0 || busy !== null}
+              data-testid="agent-skills-featured-batch-install"
+              onClick={() => void installFeaturedBatch()}
+            >
+              {busy === 'install-featured-batch'
+                ? t('sharedContext.management.agentSkills.installing')
+                : t('sharedContext.management.agentSkills.featured.batchInstall', {
+                  count: selectedFeaturedEntries.length,
+                  machines: targets.size,
+                })}
+            </button>
+          </div>
+
+          <div class="agent-skills-featured-grid">
+            {visibleFeatured.map((entry) => {
+              const key = featuredKey(entry);
+              const checked = featuredSelected.has(key);
+              const installed = isFeaturedInstalled(entry);
+              const busyOne = busy === `install-featured:${key}`;
+              return (
+                <article key={key} class="capability-item agent-skills-featured-card" data-testid={`agent-skill-featured-${entry.name}`}>
+                  <div class="agent-skills-featured-card-top">
+                    <label class="agent-skills-featured-check">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={busy !== null}
+                        aria-label={t('sharedContext.management.agentSkills.featured.checkboxLabel', {
+                          name: entry.name,
+                          source: entry.source,
+                        })}
+                        onChange={() => toggleFeaturedSelection(entry)}
+                      />
+                      <span class="agent-skills-featured-meta">
+                        <strong>{entry.name}</strong>
+                        <span class="capability-muted agent-skills-featured-source">{entry.source}</span>
+                      </span>
+                    </label>
+                    {installed ? (
+                      <span
+                        class="capability-state capability-state-installed"
+                        data-testid={`agent-skill-featured-installed-${entry.name}`}
+                      >
+                        {t('sharedContext.management.agentSkills.featured.installed')}
+                      </span>
+                    ) : null}
+                  </div>
+                  <p class="capability-muted agent-skills-featured-summary">{t(entry.summaryKey)}</p>
+                  <div class="agent-skills-featured-card-actions">
+                    <button
+                      type="button"
+                      class="capability-button"
+                      disabled={targets.size === 0 || busy !== null}
+                      data-testid={`agent-skill-featured-install-${entry.name}`}
+                      onClick={() => installFeaturedOne(entry)}
+                    >
+                      {busyOne
+                        ? t('sharedContext.management.agentSkills.installing')
+                        : t('sharedContext.management.agentSkills.featured.installOne')}
+                    </button>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </div>
+
         <div class="capability-inventory-toolbar">
           <input
             type="search"
@@ -402,10 +648,15 @@ export function AgentSkillsPanel({ serverId, refreshSignal }: Props) {
 
       {results.length > 0 ? (
         <div class="capability-binding-list" data-testid="agent-skills-results" role="status">
-          {results.map((result) => (
-            <div key={result.serverId} class="capability-binding-row">
+          {results.map((result, index) => (
+            <div key={`${result.serverId}:${result.source ?? 'run'}:${index}`} class="capability-binding-row">
               <div>
                 <strong>{machineName(result.serverId)}</strong>{' '}
+                {result.source ? (
+                  <span class="capability-muted">
+                    {result.source}{result.names?.length ? ` (${result.names.join(', ')})` : ''}
+                  </span>
+                ) : null}{' '}
                 <span class="capability-muted">
                   {result.ok ? t('sharedContext.management.agentSkills.done') : errorText(result.error)}
                 </span>

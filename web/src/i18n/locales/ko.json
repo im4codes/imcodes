@@ -4432,6 +4432,39 @@
           "high": "높은 위험",
           "critical": "심각",
           "unknown": "알 수 없음"
+        },
+        "featured": {
+          "title": "인기 오픈소스 스킬",
+          "subtitle": "인기 오픈소스 스킬을 업스트림 GitHub 저장소에서 ~/.agents/skills로 바로 설치합니다(서드파티 소스 코드 미포함).",
+          "categories": {
+            "all": "전체",
+            "office": "오피스 문서",
+            "automation": "자동화",
+            "engineering": "엔지니어링",
+            "design": "디자인·슬라이드"
+          },
+          "selectOffice": "오피스 세트 한 번에 선택 (docx/xlsx/pptx/pdf)",
+          "selectCategory": "현재 분류 전체 선택",
+          "clearSelection": "선택 해제",
+          "batchInstall": "선택 항목 ({{count}}) {{machines}}대에 일괄 설치",
+          "installOne": "설치",
+          "installed": "설치됨",
+          "checkboxLabel": "{{name}} ({{source}}) 선택",
+          "summaries": {
+            "docx": "서식과 변경 추적 기능을 포함해 Word (.docx) 문서를 생성·편집·분석합니다.",
+            "xlsx": "Excel (.xlsx) 스프레드시트와 수식 검증, 차트 작업을 처리합니다.",
+            "pptx": "PowerPoint (.pptx) 슬라이드와 레이아웃, 발표자 노트를 생성·편집합니다.",
+            "pdf": "PDF 텍스트와 표를 안정적으로 추출하고 병합·분할·양식 입력을 수행합니다.",
+            "agentBrowser": "웹 탐색, 클릭, 양식 입력, 스크린샷을 지원하는 헤드리스 브라우저 CLI입니다.",
+            "playwrightCli": "Playwright CLI로 Chromium/WebKit 브라우저를 제어해 웹 작업을 자동화합니다.",
+            "research": "출처 근거와 비교 분석이 포함된 구조화된 심층 기술 리서치 워크플로입니다.",
+            "brainstorming": "구현 전에 모호한 아이디어를 명확한 사양과 아키텍처 트레이드오프로 정리합니다.",
+            "writingPlans": "엔지니어링 작업을 단계별 검증 가능한 구현 계획으로 세분화합니다.",
+            "skillCreator": "개방형 사양에 맞춰 재사용 가능한 Agent Skills를 작성·구성·테스트합니다.",
+            "frontendDesign": "일관되고 완성도 높은 프로덕션 수준 UI 레이아웃과 타이포그래피를 구현합니다.",
+            "canvasDesign": "고해상도 포스터, 다이어그램, 시각 아트워크를 프로그래밍 방식으로 생성합니다.",
+            "slideshow": "애니메이션 전환과 다중 슬라이드 시각 프레젠테이션을 제작합니다."
+          }
         }
       },
       "agentMcp": {

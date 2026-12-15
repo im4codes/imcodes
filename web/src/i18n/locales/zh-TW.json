@@ -4432,6 +4432,39 @@
           "high": "高風險",
           "critical": "嚴重",
           "unknown": "未知"
+        },
+        "featured": {
+          "title": "熱門開源技能",
+          "subtitle": "直接從上游開源倉庫一鍵安裝到機器 ~/.agents/skills（本產品不內建任何第三方技能原始碼）。",
+          "categories": {
+            "all": "全部",
+            "office": "辦公文件",
+            "automation": "自動化",
+            "engineering": "工程研發",
+            "design": "設計簡報"
+          },
+          "selectOffice": "一鍵勾選辦公套件（docx/xlsx/pptx/pdf）",
+          "selectCategory": "全選目前分類",
+          "clearSelection": "清空選擇",
+          "batchInstall": "批次安裝已選 ({{count}}) 到 {{machines}} 台機器",
+          "installOne": "一鍵安裝",
+          "installed": "已安裝",
+          "checkboxLabel": "勾選 {{name}}（{{source}}）",
+          "summaries": {
+            "docx": "建立、編輯與解析 Word (.docx) 文件，支援排版與追蹤修訂。",
+            "xlsx": "製作、驗證公式並處理 Excel (.xlsx) 試算表與圖表。",
+            "pptx": "產生與編輯 PowerPoint (.pptx) 投影片、版面與備忘稿。",
+            "pdf": "穩定擷取 PDF 文字與表格，支援合併、拆分與填表。",
+            "agentBrowser": "專為 Agent 設計的瀏覽器自動化 CLI，支援導覽、填表與截圖。",
+            "playwrightCli": "透過 Playwright CLI 驅動瀏覽器執行端對端網頁操作與擷取。",
+            "research": "結構化深度技術調研工作流，輸出附來源依據的比較結論。",
+            "brainstorming": "編碼前將模糊構想整理為清晰規格與架構權衡。",
+            "writingPlans": "將工程任務拆解為可逐步執行與驗證的實作計畫。",
+            "skillCreator": "依開放規範撰寫、組織與測試可重複使用的 Agent Skills。",
+            "frontendDesign": "打造風格一致、細節精緻的生產級前端介面與視覺設計。",
+            "canvasDesign": "以程式化方式合成高解析度海報、圖示與視覺作品。",
+            "slideshow": "製作含動態轉場的簡報與多頁視覺敘事投影片。"
+          }
         }
       },
       "agentMcp": {

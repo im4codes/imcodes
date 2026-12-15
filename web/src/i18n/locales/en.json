@@ -4432,6 +4432,39 @@
           "high": "High risk",
           "critical": "Critical",
           "unknown": "Unknown"
+        },
+        "featured": {
+          "title": "Featured Open-Source Skills",
+          "subtitle": "Install popular open-source skills straight from upstream GitHub repositories into ~/.agents/skills (no third-party source code bundled).",
+          "categories": {
+            "all": "All",
+            "office": "Office Docs",
+            "automation": "Automation",
+            "engineering": "Engineering",
+            "design": "Design & Slides"
+          },
+          "selectOffice": "Tick Office Suite (docx/xlsx/pptx/pdf)",
+          "selectCategory": "Select category",
+          "clearSelection": "Clear selection",
+          "batchInstall": "Install selected ({{count}}) on {{machines}} machine(s)",
+          "installOne": "Install",
+          "installed": "Installed",
+          "checkboxLabel": "Select {{name}} ({{source}})",
+          "summaries": {
+            "docx": "Create, edit, and analyze Word (.docx) documents with formatting and tracked changes.",
+            "xlsx": "Build, formula-check, and transform Excel (.xlsx) spreadsheets and charts.",
+            "pptx": "Generate and edit PowerPoint (.pptx) decks, slide layouts, and speaker notes.",
+            "pdf": "Extract text and tables, merge, split, and fill PDF documents reliably.",
+            "agentBrowser": "Headless browser automation CLI for web navigation, clicks, forms, and screenshots.",
+            "playwrightCli": "Drive Chromium/WebKit browsers via Playwright CLI for end-to-end web tasks.",
+            "research": "Structured deep technical research workflow with cited findings and comparisons.",
+            "brainstorming": "Turn rough ideas into clear specs and architectural trade-offs before coding.",
+            "writingPlans": "Break engineering tasks into verifiable, step-by-step implementation plans.",
+            "skillCreator": "Author, structure, and test reusable Agent Skills following the open spec.",
+            "frontendDesign": "Craft cohesive, production-grade UI layouts, typography, and visual polish.",
+            "canvasDesign": "Compose high-resolution posters, diagrams, and visual artwork programmatically.",
+            "slideshow": "Build animated presentations and multi-slide visual storytelling decks."
+          }
         }
       },
       "agentMcp": {
