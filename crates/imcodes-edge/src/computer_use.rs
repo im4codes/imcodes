@@ -8152,6 +8152,23 @@ pub const INTERNAL_SPAWN_DISCLAIMED_FLAG: &str = "--internal-spawn-disclaimed";
 
 #[cfg(any(target_os = "macos", test))]
 #[allow(dead_code)]
+pub(crate) fn is_macos_aidesk_ocu_binary(binary: &Path) -> bool {
+    let Some(contents_dir) = binary.parent() else {
+        return false;
+    };
+    if contents_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return false;
+    }
+    let Some(app_bundle) = contents_dir.parent().and_then(|p| p.parent()) else {
+        return false;
+    };
+    let app_name = app_bundle.file_name().and_then(|n| n.to_str());
+    let file_name = binary.file_name().and_then(|n| n.to_str());
+    app_name == Some(MACOS_AIDESK_APP_NAME) && file_name == Some(MACOS_AIDESK_EXECUTABLE)
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[allow(dead_code)]
 fn is_macos_disclaimed_ocu_target(binary: &Path) -> bool {
     let Some(app_bundle) = binary.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) else {
         return false;
@@ -8843,6 +8860,19 @@ impl OcuMcpClient {
                         MacosOcuSpawnTarget::NonRootCurrentUser
                     }
                 };
+                if is_macos_aidesk_ocu_binary(&binary) {
+                    let reclaim_uid = match &target {
+                        MacosOcuSpawnTarget::RootAqua { uid, .. } => *uid,
+                        MacosOcuSpawnTarget::NonRootCurrentUser => unsafe { libc::geteuid() as u32 },
+                    };
+                    let _ = tokio::time::timeout_at(
+                        tokio::time::Instant::from_std(deadline),
+                        crate::macos_aidesk_refresh::reclaim_legacy_ocu_app_agent_if_needed(
+                            reclaim_uid,
+                        ),
+                    )
+                    .await;
+                }
                 let trampoline = resolve_accessible_disclaimed_trampoline(&binary, &target);
                 let (prog, prog_args) =
                     build_macos_ocu_spawn_command_spec(&target, &binary, trampoline.as_deref());
@@ -13736,6 +13766,17 @@ mod tests {
         assert!(is_macos_disclaimed_ocu_target(&aidesk_bin));
         assert!(is_macos_disclaimed_ocu_target(&ocu_bin));
         assert!(!is_macos_disclaimed_ocu_target(Path::new("/tmp/open-computer-use")));
+
+        // Legacy reclaim guard must ONLY match aiDesk.to by IM.codes.app/Contents/MacOS/aidesk-agent
+        // and NEVER trigger when falling back to standalone Open Computer Use.app.
+        assert!(is_macos_aidesk_ocu_binary(&aidesk_bin));
+        assert!(!is_macos_aidesk_ocu_binary(&ocu_bin));
+        assert!(!is_macos_aidesk_ocu_binary(Path::new(
+            "/Library/Application Support/aidesk/aiDesk.to by IM.codes.app/Contents/Helpers/OpenComputerUse"
+        )));
+        assert!(!is_macos_aidesk_ocu_binary(Path::new(
+            "/usr/local/bin/open-computer-use"
+        )));
 
         // 1. Validation rejects empty, relative, null-byte, and unverified executables.
         assert_eq!(

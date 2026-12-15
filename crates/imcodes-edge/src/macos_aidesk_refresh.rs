@@ -30,7 +30,17 @@ pub const AIDESK_HELPER_SYNC_STATE_FILE: &str = "aidesk-helper-sync.json";
 pub const AIDESK_HELPER_SYNC_SETTLED_INTERVAL_MS: u64 = 6 * 60 * 60 * 1000;
 pub const AIDESK_HELPER_SYNC_RETRY_BASE_MS: u64 = 60 * 1000;
 pub const AIDESK_HELPER_SYNC_RETRY_MAX_MS: u64 = 60 * 60 * 1000;
+pub const LEGACY_OCU_APP_AGENT_FLAG: &str = "__open-computer-use-app-agent";
+pub const LEGACY_OCU_SOCKET_FILE_PREFIX: &str = "open-computer-use-agent";
+pub const LEGACY_OCU_RECLAIM_WAIT_MS: u64 = 2_000;
+pub const LEGACY_OCU_RECLAIM_POLL_MS: u64 = 100;
+pub const LEGACY_OCU_RECLAIM_DEBOUNCE_MS: u64 = 30_000;
 const QUIET_LOG_TICKS: u32 = 12;
+
+const LEGACY_OCU_EXECUTABLE_PATHS: [&str; 2] = [
+    "/Library/Application Support/imcodes-node-computer-use/Open Computer Use.app/Contents/MacOS/OpenComputerUse",
+    "/Library/Application Support/imcodes-node-computer-use/Open Computer Use.app/Contents/MacOS/OpenComputerUseLegacy",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AideskAppRefreshReason {
@@ -146,6 +156,331 @@ pub fn parse_aidesk_menu_bar_processes(
         found.push(AideskAppProcess { pid, args });
     }
     found
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyOcuAgentProcess {
+    pub pid: u32,
+    pub executable_path: String,
+    pub socket_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReclaimLegacyOcuOutcome {
+    pub matched: usize,
+    pub terminated: usize,
+    pub timed_out: usize,
+    pub sockets_removed: usize,
+}
+
+fn find_standalone_arg_end(haystack: &str, flag: &str) -> Option<usize> {
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(flag) {
+        let idx = start + rel;
+        let end = idx + flag.len();
+        let before_ok = idx == 0
+            || haystack[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace);
+        let after_ok = end == haystack.len()
+            || haystack[end..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace);
+        if before_ok && after_ok {
+            return Some(end);
+        }
+        start = end;
+    }
+    None
+}
+
+fn extract_legacy_ocu_socket_arg(after_flag: &str) -> Option<PathBuf> {
+    let rest = after_flag.trim_start();
+    if rest.is_empty() || rest.starts_with('-') {
+        return None;
+    }
+    if rest.starts_with('/') {
+        let mut search_from = 0;
+        while let Some(rel) = rest[search_from..].find(".sock") {
+            let end = search_from + rel + ".sock".len();
+            if end == rest.len()
+                || rest[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_whitespace)
+            {
+                return Some(PathBuf::from(&rest[..end]));
+            }
+            search_from = end;
+        }
+    }
+    rest.split_whitespace().next().map(PathBuf::from)
+}
+
+/// Parses `ps -axo pid=,uid=,command=` output and returns ONLY standalone legacy
+/// `/Library/Application Support/imcodes-node-computer-use/Open Computer Use.app/...`
+/// processes carrying `__open-computer-use-app-agent` under `uid`.
+/// Never matches `aiDesk.to by IM.codes.app` processes or any other UID/path.
+pub fn parse_legacy_ocu_app_agent_processes(
+    ps_output: &str,
+    uid: u32,
+) -> Vec<LegacyOcuAgentProcess> {
+    let mut found = Vec::new();
+    for line in ps_output.lines() {
+        let trimmed = line.trim_start();
+        let Some(pid_end) = trimmed.find(char::is_whitespace) else {
+            continue;
+        };
+        let Ok(pid) = trimmed[..pid_end].parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 {
+            continue;
+        }
+        let after_pid = trimmed[pid_end..].trim_start();
+        let Some(uid_end) = after_pid.find(char::is_whitespace) else {
+            continue;
+        };
+        let Ok(line_uid) = after_pid[..uid_end].parse::<u32>() else {
+            continue;
+        };
+        if line_uid != uid {
+            continue;
+        }
+        let command = after_pid[uid_end..].trim_start().trim_end();
+        let Some(matched_prefix) = LEGACY_OCU_EXECUTABLE_PATHS
+            .iter()
+            .copied()
+            .find(|prefix| command.starts_with(prefix))
+        else {
+            continue;
+        };
+        let rest = &command[matched_prefix.len()..];
+        if !rest.chars().next().is_some_and(char::is_whitespace) {
+            continue;
+        }
+        let Some(flag_end) = find_standalone_arg_end(rest, LEGACY_OCU_APP_AGENT_FLAG) else {
+            continue;
+        };
+        let socket_path = extract_legacy_ocu_socket_arg(&rest[flag_end..]);
+        found.push(LegacyOcuAgentProcess {
+            pid,
+            executable_path: matched_prefix.to_string(),
+            socket_path,
+        });
+    }
+    found
+}
+
+/// Validates that `path` is a safe per-user macOS temporary Unix socket path under
+/// `/var/folders/.../T/open-computer-use-agent*.sock` without traversal components.
+pub fn is_safe_legacy_ocu_socket_path(path: &Path) -> bool {
+    use std::path::Component;
+
+    let Some(raw) = path.to_str() else {
+        return false;
+    };
+    if raw.contains('\0') || !path.is_absolute() {
+        return false;
+    }
+    let components: Vec<Component<'_>> = path.components().collect();
+    // Require at least `/var/folders/<bucket>/T/open-computer-use-agent*.sock`.
+    if components.len() < 6 {
+        return false;
+    }
+    if components.iter().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) {
+        return false;
+    }
+    if components[0] != Component::RootDir
+        || components[1] != Component::Normal(std::ffi::OsStr::new("var"))
+        || components[2] != Component::Normal(std::ffi::OsStr::new("folders"))
+    {
+        return false;
+    }
+    let parent_idx = components.len() - 2;
+    if components[parent_idx] != Component::Normal(std::ffi::OsStr::new("T")) {
+        return false;
+    }
+    for comp in &components[3..parent_idx] {
+        let Component::Normal(seg) = comp else {
+            return false;
+        };
+        if seg.is_empty() {
+            return false;
+        }
+    }
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    !file_name.is_empty()
+        && !file_name.contains('/')
+        && file_name.starts_with(LEGACY_OCU_SOCKET_FILE_PREFIX)
+        && file_name.ends_with(".sock")
+}
+
+#[cfg(unix)]
+fn unlink_legacy_socket_verified_in_allowed_roots(
+    path: &Path,
+    expected_uid: u32,
+    allowed_canonical_roots: &[&Path],
+) -> Result<bool, String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("legacy_ocu_socket_stat:{e}")),
+    };
+    if meta.file_type().is_symlink() {
+        return Err("legacy_ocu_socket_symlink_rejected".to_string());
+    }
+    if !meta.file_type().is_socket() {
+        return Err("legacy_ocu_socket_not_unix_socket".to_string());
+    }
+    if meta.uid() != expected_uid {
+        return Err("legacy_ocu_socket_uid_mismatch".to_string());
+    }
+    let Some(parent) = path.parent() else {
+        return Err("legacy_ocu_socket_missing_parent".to_string());
+    };
+    let parent_meta = std::fs::symlink_metadata(parent)
+        .map_err(|e| format!("legacy_ocu_socket_parent_stat:{e}"))?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return Err("legacy_ocu_socket_parent_untrusted".to_string());
+    }
+    let canon_parent = std::fs::canonicalize(parent)
+        .map_err(|e| format!("legacy_ocu_socket_parent_canonicalize:{e}"))?;
+    if canon_parent.file_name().and_then(|n| n.to_str()) != Some("T")
+        || !allowed_canonical_roots
+            .iter()
+            .any(|root| canon_parent.starts_with(root))
+    {
+        return Err("legacy_ocu_socket_parent_escaped_root".to_string());
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("legacy_ocu_socket_unlink:{e}")),
+    }
+}
+
+pub fn unlink_safe_legacy_ocu_socket(path: &Path, expected_uid: u32) -> Result<bool, String> {
+    if !is_safe_legacy_ocu_socket_path(path) {
+        return Err("legacy_ocu_socket_unsafe_path".to_string());
+    }
+    #[cfg(unix)]
+    {
+        unlink_legacy_socket_verified_in_allowed_roots(
+            path,
+            expected_uid,
+            &[Path::new("/private/var/folders"), Path::new("/var/folders")],
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = expected_uid;
+        Ok(false)
+    }
+}
+
+pub async fn reclaim_legacy_ocu_app_agent_from_ps_with<
+    FTerm,
+    FAlive,
+    FSleep,
+    FSleepFut,
+    FUnlink,
+>(
+    ps_output: &str,
+    uid: u32,
+    max_wait_ms: u64,
+    poll_ms: u64,
+    mut terminate_fn: FTerm,
+    mut is_alive_fn: FAlive,
+    mut sleep_fn: FSleep,
+    mut unlink_fn: FUnlink,
+) -> ReclaimLegacyOcuOutcome
+where
+    FTerm: FnMut(u32) -> Result<(), String>,
+    FAlive: FnMut(u32) -> bool,
+    FSleep: FnMut(u64) -> FSleepFut,
+    FSleepFut: Future<Output = ()>,
+    FUnlink: FnMut(&Path, u32) -> Result<bool, String>,
+{
+    let targets = parse_legacy_ocu_app_agent_processes(ps_output, uid);
+    if targets.is_empty() {
+        return ReclaimLegacyOcuOutcome::default();
+    }
+
+    let mut outcome = ReclaimLegacyOcuOutcome {
+        matched: targets.len(),
+        ..ReclaimLegacyOcuOutcome::default()
+    };
+
+    let mut pending = Vec::with_capacity(targets.len());
+    for proc in targets {
+        match terminate_fn(proc.pid) {
+            Ok(()) => pending.push(proc),
+            Err(err) => {
+                if !is_alive_fn(proc.pid) {
+                    outcome.terminated += 1;
+                    if let Some(sock) = proc.socket_path.as_deref() {
+                        match unlink_fn(sock, uid) {
+                            Ok(true) => outcome.sockets_removed += 1,
+                            Ok(false) => {}
+                            Err(uerr) => eprintln!(
+                                "imcodes-edge: legacy_ocu_reclaim socket_skip uid={uid} pid={} path={} err={uerr}",
+                                proc.pid,
+                                sock.display()
+                            ),
+                        }
+                    }
+                } else {
+                    outcome.timed_out += 1;
+                    eprintln!(
+                        "imcodes-edge: legacy_ocu_reclaim sigterm_failed uid={uid} pid={} err={err}",
+                        proc.pid
+                    );
+                }
+            }
+        }
+    }
+
+    if !pending.is_empty() && max_wait_ms > 0 {
+        let step_ms = poll_ms.max(1);
+        let mut waited_ms: u64 = 0;
+        while waited_ms < max_wait_ms && pending.iter().any(|p| is_alive_fn(p.pid)) {
+            let next_sleep = step_ms.min(max_wait_ms - waited_ms);
+            sleep_fn(next_sleep).await;
+            waited_ms = waited_ms.saturating_add(next_sleep);
+        }
+    }
+
+    for proc in pending {
+        if is_alive_fn(proc.pid) {
+            outcome.timed_out += 1;
+            eprintln!(
+                "imcodes-edge: legacy_ocu_reclaim timeout uid={uid} pid={} wait_ms={max_wait_ms}",
+                proc.pid
+            );
+            continue;
+        }
+        outcome.terminated += 1;
+        if let Some(sock) = proc.socket_path.as_deref() {
+            match unlink_fn(sock, uid) {
+                Ok(true) => outcome.sockets_removed += 1,
+                Ok(false) => {}
+                Err(err) => eprintln!(
+                    "imcodes-edge: legacy_ocu_reclaim socket_skip uid={uid} pid={} path={} err={err}",
+                    proc.pid,
+                    sock.display()
+                ),
+            }
+        }
+    }
+
+    outcome
 }
 
 /// Extracts the running bundle version from `lsappinfo info -only version -app pid:<pid>`
@@ -655,6 +990,13 @@ pub trait AideskAppRefreshHooks: Send + Sync {
         app_path: &'a Path,
     ) -> RefreshBoxFuture<'a, Result<(), String>>;
     fn consume_pending_onboarding<'a>(&'a self, app_path: &'a Path) -> RefreshBoxFuture<'a, bool>;
+    fn reclaim_legacy_ocu_agents<'a>(
+        &'a self,
+        _user: &'a MacosConsoleUser,
+        _ps_output: &'a str,
+    ) -> RefreshBoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }
 
 fn is_shutdown(shutdown_rx: Option<&watch::Receiver<bool>>) -> bool {
@@ -832,6 +1174,22 @@ pub async fn refresh_macos_aidesk_app_with(
             };
         }
     };
+
+    if installed_version.is_some()
+        && app_path.file_name().and_then(|n| n.to_str())
+            == Some(crate::computer_use::MACOS_AIDESK_APP_NAME)
+    {
+        if await_or_shutdown(
+            shutdown_rx.as_deref_mut(),
+            hooks.reclaim_legacy_ocu_agents(&user, &ps_output),
+        )
+        .await
+        .is_none()
+            || is_shutdown(shutdown_rx.as_deref())
+        {
+            return shutdown_refresh_result();
+        }
+    }
 
     let executable_path = app_path
         .join("Contents")
@@ -1495,7 +1853,123 @@ mod macos_real {
         fn consume_pending_onboarding<'a>(&'a self, _app_path: &'a Path) -> RefreshBoxFuture<'a, bool> {
             Box::pin(async move { consume_queued_macos_permission_onboarding().await })
         }
+
+        fn reclaim_legacy_ocu_agents<'a>(
+            &'a self,
+            user: &'a MacosConsoleUser,
+            ps_output: &'a str,
+        ) -> RefreshBoxFuture<'a, ()> {
+            let uid = user.uid;
+            Box::pin(async move {
+                let _ = reclaim_legacy_ocu_app_agent_from_ps(ps_output, uid).await;
+            })
+        }
     }
+
+    static LEGACY_RECLAIM_LOCK: std::sync::OnceLock<
+        tokio::sync::Mutex<std::collections::HashMap<u32, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+
+    fn reclaim_lock() -> &'static tokio::sync::Mutex<std::collections::HashMap<u32, std::time::Instant>> {
+        LEGACY_RECLAIM_LOCK.get_or_init(|| tokio::sync::Mutex::new(std::collections::HashMap::new()))
+    }
+
+    fn is_macos_pid_alive(pid: u32) -> bool {
+        let Some(pid_t) = libc::pid_t::try_from(pid).ok().filter(|&p| p > 0) else {
+            return false;
+        };
+        let rc = unsafe { libc::kill(pid_t, 0) };
+        if rc == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+
+    async fn run_reclaim_on_ps(ps_output: &str, uid: u32) -> ReclaimLegacyOcuOutcome {
+        reclaim_legacy_ocu_app_agent_from_ps_with(
+            ps_output,
+            uid,
+            LEGACY_OCU_RECLAIM_WAIT_MS,
+            LEGACY_OCU_RECLAIM_POLL_MS,
+            terminate_macos_pid,
+            is_macos_pid_alive,
+            |ms| tokio::time::sleep(Duration::from_millis(ms)),
+            unlink_safe_legacy_ocu_socket,
+        )
+        .await
+    }
+
+    pub async fn reclaim_legacy_ocu_app_agent_from_ps(
+        ps_output: &str,
+        uid: u32,
+    ) -> ReclaimLegacyOcuOutcome {
+        if parse_legacy_ocu_app_agent_processes(ps_output, uid).is_empty() {
+            return ReclaimLegacyOcuOutcome::default();
+        }
+        let mut guard = reclaim_lock().lock().await;
+        let outcome = run_reclaim_on_ps(ps_output, uid).await;
+        if outcome.matched > 0 {
+            eprintln!(
+                "imcodes-edge: legacy_ocu_reclaim source=refresh uid={uid} matched={} terminated={} timed_out={} sockets_removed={}",
+                outcome.matched,
+                outcome.terminated,
+                outcome.timed_out,
+                outcome.sockets_removed
+            );
+        }
+        if outcome.timed_out == 0 {
+            guard.insert(uid, std::time::Instant::now());
+        }
+        outcome
+    }
+
+    pub async fn reclaim_legacy_ocu_app_agent_if_needed(uid: u32) -> ReclaimLegacyOcuOutcome {
+        let mut guard = reclaim_lock().lock().await;
+        let now = std::time::Instant::now();
+        if guard
+            .get(&uid)
+            .is_some_and(|prev| now.saturating_duration_since(*prev) < Duration::from_millis(LEGACY_OCU_RECLAIM_DEBOUNCE_MS))
+        {
+            return ReclaimLegacyOcuOutcome::default();
+        }
+        let ps_output = match exec_text_bounded(
+            "/bin/ps",
+            &["-axo".to_string(), "pid=,uid=,command=".to_string()],
+        )
+        .await
+        {
+            Ok(out) => out,
+            Err(err) => {
+                eprintln!("imcodes-edge: legacy_ocu_reclaim ps_failed uid={uid} err={err}");
+                return ReclaimLegacyOcuOutcome::default();
+            }
+        };
+        let outcome = run_reclaim_on_ps(&ps_output, uid).await;
+        if outcome.matched > 0 {
+            eprintln!(
+                "imcodes-edge: legacy_ocu_reclaim source=ocu_spawn uid={uid} matched={} terminated={} timed_out={} sockets_removed={}",
+                outcome.matched,
+                outcome.terminated,
+                outcome.timed_out,
+                outcome.sockets_removed
+            );
+        }
+        if outcome.timed_out == 0 {
+            guard.insert(uid, std::time::Instant::now());
+        }
+        outcome
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub async fn reclaim_legacy_ocu_app_agent_if_needed(uid: u32) -> ReclaimLegacyOcuOutcome {
+    macos_real::reclaim_legacy_ocu_app_agent_if_needed(uid).await
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+pub async fn reclaim_legacy_ocu_app_agent_if_needed(_uid: u32) -> ReclaimLegacyOcuOutcome {
+    ReclaimLegacyOcuOutcome::default()
 }
 
 pub fn should_spawn_macos_aidesk_app_refresh(
@@ -2828,5 +3302,395 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_legacy_ocu_app_agent_processes_isolates_uid_path_and_flag() {
+        let legacy_exe = "/Library/Application Support/imcodes-node-computer-use/Open Computer Use.app/Contents/MacOS/OpenComputerUse";
+        let legacy_alt = "/Library/Application Support/imcodes-node-computer-use/Open Computer Use.app/Contents/MacOS/OpenComputerUseLegacy";
+        let aidesk_exe = "/Library/Application Support/aidesk/aiDesk.to by IM.codes.app/Contents/MacOS/aidesk-agent";
+        let aidesk_helper = "/Library/Application Support/aidesk/aiDesk.to by IM.codes.app/Contents/Helpers/OpenComputerUse";
+        let ps = format!(
+            "\
+  46135   501 {legacy_exe} __open-computer-use-app-agent /var/folders/zz/zyx123/T/open-computer-use-agent.sock\n\
+  46136   501 {legacy_alt} -psn_0_12 __open-computer-use-app-agent /var/folders/ab/cd/T/open-computer-use-agent-2.sock --extra\n\
+  46137   501 {legacy_exe} __open-computer-use-app-agent\n\
+  46138   501 {legacy_exe} __open-computer-use-app-agent /var/folders/zz/my dir/T/open-computer-use-agent.sock\n\
+  46139   502 {legacy_exe} __open-computer-use-app-agent /var/folders/zz/other/T/open-computer-use-agent.sock\n\
+  46140   501 {legacy_exe} mcp\n\
+  46141   501 {legacy_exe} __open-computer-use-app-agent-v2 /var/folders/zz/bad/T/open-computer-use-agent.sock\n\
+  46142   501 {legacy_exe}Evil __open-computer-use-app-agent /var/folders/zz/bad2/T/open-computer-use-agent.sock\n\
+  46143   501 {aidesk_exe} mcp\n\
+  46144   501 {aidesk_helper} __open-computer-use-app-agent /var/folders/zz/aidesk/T/open-computer-use-agent.sock\n"
+        );
+        let parsed = parse_legacy_ocu_app_agent_processes(&ps, 501);
+        assert_eq!(
+            parsed,
+            vec![
+                LegacyOcuAgentProcess {
+                    pid: 46135,
+                    executable_path: legacy_exe.to_string(),
+                    socket_path: Some(PathBuf::from(
+                        "/var/folders/zz/zyx123/T/open-computer-use-agent.sock"
+                    )),
+                },
+                LegacyOcuAgentProcess {
+                    pid: 46136,
+                    executable_path: legacy_alt.to_string(),
+                    socket_path: Some(PathBuf::from(
+                        "/var/folders/ab/cd/T/open-computer-use-agent-2.sock"
+                    )),
+                },
+                LegacyOcuAgentProcess {
+                    pid: 46137,
+                    executable_path: legacy_exe.to_string(),
+                    socket_path: None,
+                },
+                LegacyOcuAgentProcess {
+                    pid: 46138,
+                    executable_path: legacy_exe.to_string(),
+                    socket_path: Some(PathBuf::from(
+                        "/var/folders/zz/my dir/T/open-computer-use-agent.sock"
+                    )),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn is_safe_legacy_ocu_socket_path_enforces_tmpdir_prefix_and_rejects_traversal() {
+        assert!(is_safe_legacy_ocu_socket_path(Path::new(
+            "/var/folders/zz/zyxvpxvq6csfxvn/T/open-computer-use-agent.sock"
+        )));
+        assert!(is_safe_legacy_ocu_socket_path(Path::new(
+            "/var/folders/zz/zyx/T/open-computer-use-agent-123.sock"
+        )));
+
+        // Reject traversal, relative paths, outside /var/folders/.../T, wrong prefix/suffix, and NUL
+        assert!(!is_safe_legacy_ocu_socket_path(Path::new(
+            "/var/folders/zz/../etc/T/open-computer-use-agent.sock"
+        )));
+        assert!(!is_safe_legacy_ocu_socket_path(Path::new(
+            "/var/folders/zz/./T/open-computer-use-agent.sock"
+        )));
+        assert!(!is_safe_legacy_ocu_socket_path(Path::new(
+            "var/folders/zz/yy/T/open-computer-use-agent.sock"
+        )));
+        assert!(!is_safe_legacy_ocu_socket_path(Path::new(
+            "/tmp/open-computer-use-agent.sock"
+        )));
+        assert!(!is_safe_legacy_ocu_socket_path(Path::new(
+            "/var/folders/zz/yy/open-computer-use-agent.sock"
+        )));
+        assert!(!is_safe_legacy_ocu_socket_path(Path::new(
+            "/var/folders/zz/yy/T/other-agent.sock"
+        )));
+        assert!(!is_safe_legacy_ocu_socket_path(Path::new(
+            "/var/folders/zz/yy/T/open-computer-use-agent.txt"
+        )));
+        assert!(!is_safe_legacy_ocu_socket_path(Path::new(
+            "/var/folders/zz/yy/T/open-computer-use-agent\0.sock"
+        )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlink_legacy_socket_verified_only_removes_owned_unix_sockets_not_symlinks_or_files() {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("imcodes-legacy-sock-{}", Uuid::new_v4()));
+        let bucket_t = dir.join("folders").join("zz").join("yy").join("T");
+        std::fs::create_dir_all(&bucket_t).unwrap();
+        let uid = std::fs::metadata(&bucket_t).unwrap().uid();
+        let allowed_root = std::fs::canonicalize(dir.join("folders")).unwrap();
+
+        // 1. Lexical safe-path guard rejects paths outside /var/folders/.../T
+        let non_var_sock = bucket_t.join("open-computer-use-agent.sock");
+        let listener = UnixListener::bind(&non_var_sock).unwrap();
+        drop(listener);
+        assert_eq!(
+            unlink_safe_legacy_ocu_socket(&non_var_sock, uid).unwrap_err(),
+            "legacy_ocu_socket_unsafe_path"
+        );
+        assert!(non_var_sock.exists());
+
+        // 2. Real Unix socket inside allowed canonical root IS removed cleanly
+        assert_eq!(
+            unlink_legacy_socket_verified_in_allowed_roots(&non_var_sock, uid, &[&allowed_root]),
+            Ok(true)
+        );
+        assert!(!non_var_sock.exists());
+
+        // 3. Regular file must NEVER be deleted
+        let regular_file = bucket_t.join("open-computer-use-agent-reg.sock");
+        std::fs::write(&regular_file, b"keep-me").unwrap();
+        assert_eq!(
+            unlink_legacy_socket_verified_in_allowed_roots(&regular_file, uid, &[&allowed_root]),
+            Err("legacy_ocu_socket_not_unix_socket".to_string())
+        );
+        assert!(regular_file.exists());
+
+        // 4. Symlink pointing to a file or socket must NEVER be deleted
+        let symlink_path = bucket_t.join("open-computer-use-agent-link.sock");
+        std::os::unix::fs::symlink(&regular_file, &symlink_path).unwrap();
+        assert_eq!(
+            unlink_legacy_socket_verified_in_allowed_roots(&symlink_path, uid, &[&allowed_root]),
+            Err("legacy_ocu_socket_symlink_rejected".to_string())
+        );
+        assert!(regular_file.exists());
+        assert!(std::fs::symlink_metadata(&symlink_path).is_ok());
+
+        // 5. Wrong UID must be rejected without deleting socket
+        let uid_sock = bucket_t.join("open-computer-use-agent-uid.sock");
+        let _l2 = UnixListener::bind(&uid_sock).unwrap();
+        assert_eq!(
+            unlink_legacy_socket_verified_in_allowed_roots(
+                &uid_sock,
+                uid.wrapping_add(1),
+                &[&allowed_root]
+            ),
+            Err("legacy_ocu_socket_uid_mismatch".to_string())
+        );
+        assert!(uid_sock.exists());
+
+        // 6. Symlinked T directory escaping allowed root must be rejected
+        let escaped_dir = dir.join("escaped");
+        std::fs::create_dir_all(&escaped_dir).unwrap();
+        let sym_t_parent = dir.join("folders").join("zz").join("symbucket");
+        std::fs::create_dir_all(&sym_t_parent).unwrap();
+        let sym_t = sym_t_parent.join("T");
+        std::os::unix::fs::symlink(&escaped_dir, &sym_t).unwrap();
+        let escaped_sock = sym_t.join("open-computer-use-agent.sock");
+        let _l3 = UnixListener::bind(&escaped_sock).unwrap();
+        assert_eq!(
+            unlink_legacy_socket_verified_in_allowed_roots(&escaped_sock, uid, &[&allowed_root]),
+            Err("legacy_ocu_socket_parent_untrusted".to_string())
+        );
+        assert!(escaped_sock.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reclaim_legacy_ocu_app_agent_from_ps_with_terminates_unlinks_and_bounds_timeouts() {
+        let legacy_exe = "/Library/Application Support/imcodes-node-computer-use/Open Computer Use.app/Contents/MacOS/OpenComputerUse";
+        let sock_ok = "/var/folders/zz/zyx/T/open-computer-use-agent.sock";
+        let sock_stuck = "/var/folders/zz/stuck/T/open-computer-use-agent.sock";
+
+        // 1. Clean exit removes stale socket
+        let ps_clean = format!("  4101   501 {legacy_exe} __open-computer-use-app-agent {sock_ok}\n");
+        let term_calls = StdMutex::new(Vec::<u32>::new());
+        let unlink_calls = StdMutex::new(Vec::<(PathBuf, u32)>::new());
+        let alive_polls = AtomicUsize::new(0);
+        let outcome = reclaim_legacy_ocu_app_agent_from_ps_with(
+            &ps_clean,
+            501,
+            2_000,
+            100,
+            |pid| {
+                term_calls.lock().unwrap().push(pid);
+                Ok(())
+            },
+            |_| alive_polls.fetch_add(1, Ordering::AcqRel) < 2,
+            |_| async {},
+            |path, uid| {
+                unlink_calls.lock().unwrap().push((path.to_path_buf(), uid));
+                Ok(true)
+            },
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            ReclaimLegacyOcuOutcome {
+                matched: 1,
+                terminated: 1,
+                timed_out: 0,
+                sockets_removed: 1,
+            }
+        );
+        assert_eq!(*term_calls.lock().unwrap(), vec![4101]);
+        assert_eq!(
+            *unlink_calls.lock().unwrap(),
+            vec![(PathBuf::from(sock_ok), 501)]
+        );
+
+        // 2. Stuck process bounds wait at 2_000ms and never deletes live socket
+        let ps_stuck = format!("  4102   501 {legacy_exe} __open-computer-use-app-agent {sock_stuck}\n");
+        let sleep_total_ms = AtomicU64::new(0);
+        let stuck_unlinks = StdMutex::new(Vec::<PathBuf>::new());
+        let stuck_outcome = reclaim_legacy_ocu_app_agent_from_ps_with(
+            &ps_stuck,
+            501,
+            2_000,
+            500,
+            |_| Ok(()),
+            |_| true,
+            |ms| {
+                sleep_total_ms.fetch_add(ms, Ordering::AcqRel);
+                async {}
+            },
+            |path, _| {
+                stuck_unlinks.lock().unwrap().push(path.to_path_buf());
+                Ok(true)
+            },
+        )
+        .await;
+        assert_eq!(
+            stuck_outcome,
+            ReclaimLegacyOcuOutcome {
+                matched: 1,
+                terminated: 0,
+                timed_out: 1,
+                sockets_removed: 0,
+            }
+        );
+        assert_eq!(sleep_total_ms.load(Ordering::Acquire), 2_000);
+        assert!(stuck_unlinks.lock().unwrap().is_empty());
+
+        // 3. No matching legacy processes returns immediately with zero syscalls/sleeps
+        let ps_clean_only = "  515   501 /Library/Application Support/aidesk/aiDesk.to by IM.codes.app/Contents/MacOS/aidesk-agent mcp\n";
+        let no_sleeps = AtomicU64::new(0);
+        let noop_outcome = reclaim_legacy_ocu_app_agent_from_ps_with(
+            ps_clean_only,
+            501,
+            2_000,
+            100,
+            |_| unreachable!("must not terminate"),
+            |_| unreachable!("must not poll"),
+            |ms| {
+                no_sleeps.fetch_add(ms, Ordering::AcqRel);
+                async {}
+            },
+            |_, _| unreachable!("must not unlink"),
+        )
+        .await;
+        assert_eq!(noop_outcome, ReclaimLegacyOcuOutcome::default());
+        assert_eq!(no_sleeps.load(Ordering::Acquire), 0);
+    }
+
+    struct ReclaimTrackingHooks {
+        inner: MockRefreshHooks,
+        app_path_override: PathBuf,
+        reclaim_calls: StdMutex<Vec<(u32, String)>>,
+    }
+
+    impl AideskAppRefreshHooks for ReclaimTrackingHooks {
+        fn is_macos(&self) -> bool {
+            self.inner.is_macos()
+        }
+        fn app_path(&self) -> PathBuf {
+            self.app_path_override.clone()
+        }
+        fn now_ms(&self) -> u64 {
+            self.inner.now_ms()
+        }
+        fn stage_pending_archive(&self) -> RefreshBoxFuture<'_, Result<(), String>> {
+            self.inner.stage_pending_archive()
+        }
+        fn ensure_installed(&self) -> RefreshBoxFuture<'_, Result<bool, String>> {
+            self.inner.ensure_installed()
+        }
+        fn resolve_user(&self) -> RefreshBoxFuture<'_, Option<MacosConsoleUser>> {
+            self.inner.resolve_user()
+        }
+        fn read_installed_version<'a>(
+            &'a self,
+            app_path: &'a Path,
+        ) -> RefreshBoxFuture<'a, Option<String>> {
+            self.inner.read_installed_version(app_path)
+        }
+        fn list_processes(&self) -> RefreshBoxFuture<'_, Result<String, String>> {
+            self.inner.list_processes()
+        }
+        fn read_running_version<'a>(
+            &'a self,
+            user: &'a MacosConsoleUser,
+            pid: u32,
+        ) -> RefreshBoxFuture<'a, Option<String>> {
+            self.inner.read_running_version(user, pid)
+        }
+        fn active_connections(&self) -> RefreshBoxFuture<'_, usize> {
+            self.inner.active_connections()
+        }
+        fn read_state(&self) -> AideskAppRefreshState {
+            self.inner.read_state()
+        }
+        fn write_state(&self, state: &AideskAppRefreshState) -> Result<(), String> {
+            self.inner.write_state(state)
+        }
+        fn terminate(&self, pid: u32) -> Result<(), String> {
+            self.inner.terminate(pid)
+        }
+        fn try_terminate_if_idle(
+            &self,
+            pid: u32,
+            shutdown_rx: Option<watch::Receiver<bool>>,
+        ) -> RefreshBoxFuture<'_, Result<(), TryRunIdleError>> {
+            self.inner.try_terminate_if_idle(pid, shutdown_rx)
+        }
+        fn is_alive(&self, pid: u32) -> bool {
+            self.inner.is_alive(pid)
+        }
+        fn sleep(&self, ms: u64) -> RefreshBoxFuture<'_, ()> {
+            self.inner.sleep(ms)
+        }
+        fn launch<'a>(
+            &'a self,
+            user: &'a MacosConsoleUser,
+            app_path: &'a Path,
+        ) -> RefreshBoxFuture<'a, Result<(), String>> {
+            self.inner.launch(user, app_path)
+        }
+        fn consume_pending_onboarding<'a>(
+            &'a self,
+            app_path: &'a Path,
+        ) -> RefreshBoxFuture<'a, bool> {
+            self.inner.consume_pending_onboarding(app_path)
+        }
+        fn reclaim_legacy_ocu_agents<'a>(
+            &'a self,
+            user: &'a MacosConsoleUser,
+            ps_output: &'a str,
+        ) -> RefreshBoxFuture<'a, ()> {
+            let uid = user.uid;
+            let ps = ps_output.to_string();
+            Box::pin(async move {
+                self.reclaim_calls.lock().unwrap().push((uid, ps));
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_macos_aidesk_app_reclaims_legacy_ocu_only_when_aidesk_is_installed() {
+        let installed_hooks = ReclaimTrackingHooks {
+            inner: MockRefreshHooks::new(Some("200"), Some("200")),
+            app_path_override: PathBuf::from(TEST_APP_PATH),
+            reclaim_calls: StdMutex::new(Vec::new()),
+        };
+        let res = refresh_macos_aidesk_app_with(&installed_hooks, None).await;
+        assert_eq!(res.outcome, AideskAppRefreshReason::Current);
+        assert_eq!(installed_hooks.reclaim_calls.lock().unwrap().len(), 1);
+        assert_eq!(installed_hooks.reclaim_calls.lock().unwrap()[0].0, 501);
+
+        // When aiDesk.to is NOT installed (or running legacy Open Computer Use.app), do NOT reclaim
+        let not_installed_hooks = ReclaimTrackingHooks {
+            inner: MockRefreshHooks::new(None, None),
+            app_path_override: PathBuf::from(TEST_APP_PATH),
+            reclaim_calls: StdMutex::new(Vec::new()),
+        };
+        let res_missing = refresh_macos_aidesk_app_with(&not_installed_hooks, None).await;
+        assert_eq!(res_missing.outcome, AideskAppRefreshReason::NoAppInstalled);
+        assert!(not_installed_hooks.reclaim_calls.lock().unwrap().is_empty());
+
+        let legacy_bundle_hooks = ReclaimTrackingHooks {
+            inner: MockRefreshHooks::new(Some("200"), None),
+            app_path_override: PathBuf::from(
+                "/Library/Application Support/imcodes-node-computer-use/Open Computer Use.app",
+            ),
+            reclaim_calls: StdMutex::new(Vec::new()),
+        };
+        let _ = refresh_macos_aidesk_app_with(&legacy_bundle_hooks, None).await;
+        assert!(legacy_bundle_hooks.reclaim_calls.lock().unwrap().is_empty());
     }
 }
