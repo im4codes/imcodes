@@ -390,6 +390,7 @@ describe('task-pair marker grammar', () => {
     expect(TASK_PAIR_ANALYZE_BEFORE_DISPATCH_RULE).toContain('Before calling pair_create, Brain MUST perform foundational read-only analysis');
     expect(TASK_PAIR_ANALYZE_BEFORE_DISPATCH_RULE).toContain('without editing product code');
     expect(TASK_PAIR_ANALYZE_BEFORE_DISPATCH_RULE).toContain('formulate a concrete DIRECTION and PLAN');
+    expect(TASK_PAIR_ANALYZE_BEFORE_DISPATCH_RULE).toContain('If read-only triage exceeds a few quick checks (3–5 tool calls or ~30–60s), emit a 1-line heads-up before continuing instead of running silently for minutes.');
     expect(TASK_PAIR_ANALYZE_BEFORE_DISPATCH_RULE).toContain('decide for themselves whenever the evidence makes the decision clear');
     expect(TASK_PAIR_ANALYZE_BEFORE_DISPATCH_RULE).toContain('report the findings with options and a recommendation to Brain for a new direction');
     expect(TASK_PAIR_ANALYZE_BEFORE_DISPATCH_RULE).toContain('analyze further itself, change the direction, or let the pair execute');

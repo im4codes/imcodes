@@ -141,8 +141,12 @@ describe('buildProviderContextPayload', () => {
     expect(payload.systemText).not.toMatch(/\bcall (?:search_memory|get_memory_sources)\b/);
     expect(payload.systemText).toContain('sourceLookup object');
     expect(payload.systemText).toContain('Keep work updates short and high-signal');
-    expect(payload.systemText).toContain('at least every 5 minutes or every 15 tool calls');
-    expect(payload.systemText).toContain('Give brief progress updates during long tool runs; do not stay silent until the end.');
+    expect(payload.systemText).toContain('Fast initial acknowledgement:');
+    expect(payload.systemText).toContain('within ~30–60 seconds (or within the first 3–5 tool calls');
+    expect(payload.systemText).toContain('Calm ongoing cadence:');
+    expect(payload.systemText).toContain('do not spam every minute');
+    expect(payload.systemText).toContain('at least every ~3 minutes (~10–12 tool calls)');
+    expect(payload.systemText).toContain('Fast initial acknowledgement & calm progress cadence:');
     expect(payload.systemText).toContain('"contractId":"file_output_v1"');
     expect(payload.systemText).toContain('[display name](/absolute/full/path)');
     expect(payload.systemText).toContain('"scope":"local_files_only_never_cloud_docs"');
@@ -443,17 +447,29 @@ describe('buildProviderContextPayload', () => {
     expect(slashControl.sessionSystemText ?? '').not.toContain(body);
   });
 
-  // Field complaint: long tasks ran for many minutes with no user-visible word.
-  // The old guidance only said "sparse, key boundaries only" and set no ceiling.
-  it('bounds how long a session may work without a user-visible progress update', () => {
+  // Field complaint: long tasks ran silently from start to finish and mid-turn
+  // follow-up messages went unacknowledged; users want a quick initial heads-up
+  // (~30-60s / 3-5 tools) and a calm ~3-minute cadence rather than 1-minute spam.
+  it('enforces a fast initial user-visible acknowledgement and calm ~3-minute progress cadence', () => {
     const payload = buildProviderContextPayload(makeProvider('full-normalized-context-injection', AGY_SDK_PROVIDER_ID), {
       userMessage: 'run the full regression and deploy',
       namespace: { scope: 'personal', projectId: 'repo-1' },
     });
     const text = payload.sessionSystemText ?? '';
     expect(text).toContain('Keep work updates short and high-signal');
-    expect(text).toContain('at least every 5 minutes or every 15 tool calls');
-    expect(text).toContain('Give brief progress updates during long tool runs; do not stay silent until the end.');
+    expect(text).toContain('Fast initial acknowledgement:');
+    expect(text).toContain('including a follow-up message arriving mid-turn');
+    expect(text).toContain('within ~30–60 seconds (or within the first 3–5 tool calls, paired with your next tool call in the same turn)');
+    expect(text).toContain('clearly tell the user up front if the work will take a while');
+    expect(text).toContain('Calm ongoing cadence:');
+    expect(text).toContain('do not spam every minute');
+    expect(text).toContain('at least every ~3 minutes (~10–12 tool calls)');
+    expect(text).toContain('always paired with your next tool call so the turn never stalls prematurely');
+    expect(text).toContain('Fast initial acknowledgement & calm progress cadence:');
+    expect(text).toContain('after receiving a user message or mid-turn follow-up');
+    expect(text).toContain('within ~30–60 seconds (or 3–5 tool calls, paired with your next tool call)');
+    expect(text).toContain('without spamming every minute, always paired with your next tool call');
+    expect(text).not.toContain('every 5 minutes or every 15 tool calls');
   });
 
   it('prioritizes compact autonomous-work guidance without removing destructive-action or user-pause boundaries', () => {
@@ -531,9 +547,9 @@ describe('buildProviderContextPayload', () => {
       expect(payload.systemText).toContain('Keep work updates short and high-signal');
       expect(payload.systemText).toContain('skip routine narration and repeated summaries');
       if (providerId === AGY_SDK_PROVIDER_ID) {
-        expect(payload.systemText).toContain('Give brief progress updates during long tool runs; do not stay silent until the end.');
+        expect(payload.systemText).toContain('Fast initial acknowledgement & calm progress cadence:');
       } else {
-        expect(payload.systemText).not.toContain('Give brief progress updates during long tool runs; do not stay silent until the end.');
+        expect(payload.systemText).not.toContain('Fast initial acknowledgement & calm progress cadence:');
       }
       expect(payload.systemText?.split(buildFileOutputContract())).toHaveLength(2);
       expect(payload.systemText?.split(buildCloudDocOutputContract())).toHaveLength(2);
@@ -577,7 +593,8 @@ describe('buildProviderContextPayload', () => {
     expect(payload.systemText).not.toContain(MCP_MEMORY_SEARCH_SYSTEM_GUIDANCE);
     expect(payload.systemText).not.toContain('Before asking a clarifying question about information that may already have been discussed or agreed');
     expect(payload.systemText).toContain('Keep work updates short and high-signal');
-    expect(payload.systemText).toContain('Give brief progress updates during long tool runs; do not stay silent until the end.');
+    expect(payload.systemText).toContain('Fast initial acknowledgement & calm progress cadence:');
+    expect(payload.systemText).toContain('without spamming every minute, always paired with your next tool call.');
   });
 
   it('renders startup memory and message recall into messagePreamble without mutating userMessage', () => {
@@ -1209,7 +1226,7 @@ describe('buildProviderContextPayload', () => {
       const memoryIdx = systemText.indexOf('Use the available memory MCP tools');
       const realDeviceIdx = systemText.indexOf('REAL-DEVICE TESTING PRIORITY');
       const progressIdx = systemText.indexOf('Keep work updates short and high-signal');
-      const agyProgressIdx = systemText.indexOf('Give brief progress updates during long tool runs; do not stay silent until the end.');
+      const agyProgressIdx = systemText.indexOf('Fast initial acknowledgement & calm progress cadence:');
       expect(userAuthorityIdx).toBe(0);
       expect(capabilityIdx).toBeGreaterThan(userAuthorityIdx);
       expect(systemText).toContain('Never rewrite, replace, narrow, or override any third-party provider or SDK tool definition');
