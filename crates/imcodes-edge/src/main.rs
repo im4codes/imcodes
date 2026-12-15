@@ -48,7 +48,7 @@ use crate::port_forward::crypto::{
     PORT_FORWARD_TRUSTED_PEERS_BASENAME,
 };
 use crate::service::install_service_definition;
-use crate::ws_client::{run_ws_loop_with_state_lock_and_warning, ConnectionExitReason};
+use crate::ws_client::{run_ws_loop_with_state_lock_warning_and_a11y, ConnectionExitReason};
 use std::future::Future;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -2329,9 +2329,16 @@ async fn async_main(args: Vec<String>) {
         current_exe.clone(),
         shutdown_rx.clone(),
     );
+    let linux_a11y_coord = Arc::new(remote_desktop::linux_desktop::LinuxDesktopA11yCoordination::new());
     let macos_refresh_task = macos_aidesk_refresh::spawn_macos_aidesk_app_refresh_task(
         cfg.clone(),
         Arc::clone(&dyn_bridge),
+        shutdown_rx.clone(),
+    );
+    let linux_a11y_task = remote_desktop::linux_desktop::spawn_linux_desktop_a11y_repair_task(
+        cfg.clone(),
+        Arc::clone(&dyn_bridge),
+        Arc::clone(&linux_a11y_coord),
         shutdown_rx.clone(),
     );
     let panel_open_state_dir = if open_local_panel_fallback {
@@ -2400,7 +2407,7 @@ async fn async_main(args: Vec<String>) {
     });
     let shutdown_tx_cleanup = shutdown_tx.clone();
     let bridge_cleanup = Arc::clone(&dyn_bridge);
-    match run_ws_loop_with_state_lock_and_warning(
+    match run_ws_loop_with_state_lock_warning_and_a11y(
         cfg,
         cred_shared,
         dyn_bridge,
@@ -2410,6 +2417,7 @@ async fn async_main(args: Vec<String>) {
         Some(ws_state_tx),
         Some(server_conn_tx),
         instance_lock.clone(),
+        Some(linux_a11y_coord),
     )
     .await
     {
@@ -2430,7 +2438,13 @@ async fn async_main(args: Vec<String>) {
                         let _ = task.await;
                     }
                 };
-                let (_rd_res, (), (), ()) = tokio::join!(rd, panel, sidecar, macos_refresh);
+                let linux_a11y = async {
+                    if let Some(task) = linux_a11y_task {
+                        let _ = task.await;
+                    }
+                };
+                let (_rd_res, (), (), (), ()) =
+                    tokio::join!(rd, panel, sidecar, macos_refresh, linux_a11y);
             })
             .await;
             if let Some(ref lock) = instance_lock {
@@ -2452,6 +2466,9 @@ async fn async_main(args: Vec<String>) {
                 let _ = tokio::time::timeout(tokio::time::Duration::from_secs(2), task).await;
             }
             if let Some(task) = macos_refresh_task {
+                let _ = tokio::time::timeout(tokio::time::Duration::from_secs(2), task).await;
+            }
+            if let Some(task) = linux_a11y_task {
                 let _ = tokio::time::timeout(tokio::time::Duration::from_secs(2), task).await;
             }
             if let Some(ref lock) = instance_lock {

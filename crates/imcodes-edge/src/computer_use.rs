@@ -4,9 +4,11 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Map, Value};
+use crate::remote_desktop::linux_desktop::LinuxDesktopA11yCoordination;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
@@ -676,8 +678,29 @@ pub struct ComputerUseManager {
     ocu_provision_lock: Arc<Mutex<()>>,
     state_dir: Option<PathBuf>,
     cred_shared: Option<Arc<Mutex<ControlledNodeCredential>>>,
+    remote_desktop_bridge: Option<Arc<dyn RemoteDesktopBridge>>,
+    linux_a11y_coord: Arc<LinuxDesktopA11yCoordination>,
     #[cfg(test)]
     test_allow_headless_linux_ocu: bool,
+}
+
+struct ActiveDesktopOpGuard {
+    coord: Arc<LinuxDesktopA11yCoordination>,
+}
+
+impl ActiveDesktopOpGuard {
+    fn new(coord: &Arc<LinuxDesktopA11yCoordination>) -> Self {
+        coord.active_ocu_ops.fetch_add(1, Ordering::AcqRel);
+        Self {
+            coord: Arc::clone(coord),
+        }
+    }
+}
+
+impl Drop for ActiveDesktopOpGuard {
+    fn drop(&mut self) {
+        self.coord.active_ocu_ops.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Default for ComputerUseManager {
@@ -699,6 +722,8 @@ impl ComputerUseManager {
             ocu_provision_lock: Arc::new(Mutex::new(())),
             state_dir: None,
             cred_shared: None,
+            remote_desktop_bridge: None,
+            linux_a11y_coord: Arc::new(LinuxDesktopA11yCoordination::new()),
             #[cfg(test)]
             test_allow_headless_linux_ocu: false,
         }
@@ -712,6 +737,16 @@ impl ComputerUseManager {
         mgr.state_dir = Some(state_dir);
         mgr.cred_shared = Some(cred_shared);
         mgr
+    }
+
+    pub fn with_remote_desktop_bridge(mut self, bridge: Arc<dyn RemoteDesktopBridge>) -> Self {
+        self.remote_desktop_bridge = Some(bridge);
+        self
+    }
+
+    pub fn with_linux_a11y_coordination(mut self, coord: Arc<LinuxDesktopA11yCoordination>) -> Self {
+        self.linux_a11y_coord = coord;
+        self
     }
 
     pub async fn dispatch(
@@ -821,6 +856,7 @@ impl ComputerUseManager {
             .await;
         }
         if is_browser_tool(&req.tool) {
+            let _desktop_op_guard = ActiveDesktopOpGuard::new(&self.linux_a11y_coord);
             if req.tool == "browser_close" {
                 let maybe = {
                     let map = match Self::acquire_mutex_with_deadline(
@@ -953,14 +989,23 @@ impl ComputerUseManager {
                 )
                 .await;
         }
-        self.run_ocu_tool(
-            &req.tool,
-            &req.arguments,
-            &req.owner_key,
-            deadline,
-            cancel_rx,
-        )
-        .await
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut payload = {
+            let _desktop_op_guard = ActiveDesktopOpGuard::new(&self.linux_a11y_coord);
+            self.run_ocu_tool(
+                &req.tool,
+                &req.arguments,
+                &req.owner_key,
+                deadline,
+                cancel_rx,
+            )
+            .await
+        };
+        #[cfg(target_os = "linux")]
+        {
+            self.maybe_trigger_linux_desktop_a11y_self_heal(&req.tool, &mut payload);
+        }
+        payload
     }
 
     async fn run_ocu_tool(
@@ -1111,6 +1156,8 @@ impl ComputerUseManager {
         let desired_linux_uid = pre_resolved_linux_ctx
             .as_ref()
             .and_then(|c| c.user.as_ref().map(|u| u.uid));
+        #[cfg(target_os = "linux")]
+        let desired_linux_a11y_epoch = self.linux_a11y_coord.current_bus_epoch();
         if guard.as_mut().is_some_and(|c| {
             c.binary != binary
                 || c.owner_key != owner_key
@@ -1119,6 +1166,7 @@ impl ComputerUseManager {
                     #[cfg(target_os = "linux")]
                     {
                         c.linux_uid != desired_linux_uid
+                            || c.linux_a11y_bus_epoch != desired_linux_a11y_epoch
                     }
                     #[cfg(not(target_os = "linux"))]
                     {
@@ -1155,7 +1203,15 @@ impl ComputerUseManager {
                 .await
             };
             match start_res {
-                Ok(client) => *guard = Some(client),
+                #[cfg(target_os = "linux")]
+                Ok(mut client) => {
+                    client.linux_a11y_bus_epoch = desired_linux_a11y_epoch;
+                    *guard = Some(client);
+                }
+                #[cfg(not(target_os = "linux"))]
+                Ok(client) => {
+                    *guard = Some(client);
+                }
                 Err(e) => {
                     let timed_out = e.contains("timeout");
                     return ComputerUseResultPayload::failure(e, timed_out);
@@ -1406,6 +1462,197 @@ impl ComputerUseManager {
             }
         }
         Ok(ctrl)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn maybe_trigger_linux_desktop_a11y_self_heal(
+        &self,
+        tool: &str,
+        payload: &mut ComputerUseResultPayload,
+    ) {
+        let (Some(state_dir), Some(bridge)) =
+            (self.state_dir.as_ref(), self.remote_desktop_bridge.as_ref())
+        else {
+            return;
+        };
+        let state_dir_check = state_dir.clone();
+        let state_dir_run = state_dir.clone();
+        let bridge_run = Arc::clone(bridge);
+        let coord_run = Arc::clone(&self.linux_a11y_coord);
+        trigger_linux_desktop_a11y_self_heal_with(
+            tool,
+            payload,
+            &self.linux_a11y_coord,
+            || {
+                crate::remote_desktop::linux_desktop::peek_linux_desktop_a11y_repair_eligibility(
+                    &state_dir_check,
+                )
+            },
+            move |coord| {
+                tokio::spawn(async move {
+                    struct ResetInFlight(Arc<LinuxDesktopA11yCoordination>);
+                    impl Drop for ResetInFlight {
+                        fn drop(&mut self) {
+                            self.0.repair_in_flight.store(false, Ordering::Release);
+                        }
+                    }
+                    let _reset = ResetInFlight(Arc::clone(&coord));
+                    let outcome =
+                        crate::remote_desktop::linux_desktop::run_linux_desktop_a11y_repair_once(
+                            state_dir_run,
+                            bridge_run,
+                            coord_run,
+                            None,
+                        )
+                        .await;
+                    eprintln!(
+                        "imcodes-edge: ocu_triggered linux_desktop_a11y_repair outcome={}",
+                        outcome.as_str()
+                    );
+                });
+            },
+        );
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn is_linux_at_spi_accessibility_failure(payload: &ComputerUseResultPayload) -> bool {
+    if payload.ok {
+        return false;
+    }
+    let mut combined = payload
+        .error
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    for item in &payload.content {
+        if item.get("type").and_then(|v| v.as_str()) == Some("text") {
+            if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str(&text.to_ascii_lowercase());
+            }
+        }
+    }
+    if combined.is_empty() {
+        return false;
+    }
+    const DIRECT_PATTERNS: &[&str] = &[
+        "at-spi",
+        "atspi",
+        "at_spi",
+        "org.a11y",
+        "a11y bus",
+        "a11y_bus",
+        "dbus_session_bus_address",
+        "org.freedesktop.dbus",
+        "dbus-daemon",
+        "session bus",
+        "no dbus",
+        "no app state is available",
+        "assistive technolog",
+    ];
+    if DIRECT_PATTERNS.iter().any(|p| combined.contains(p)) {
+        return true;
+    }
+    if combined.contains("accessibility")
+        && [
+            "bus",
+            "service",
+            "unavailable",
+            "disabled",
+            "failed",
+            "not enabled",
+            "not running",
+            "missing",
+            "bridge",
+            "tree",
+        ]
+        .iter()
+        .any(|kw| combined.contains(kw))
+    {
+        return true;
+    }
+    false
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn append_ocu_diagnostic_note(payload: &mut ComputerUseResultPayload, note: &str) {
+    if let Some(ref mut err) = payload.error {
+        if !err.is_empty() {
+            err.push('\n');
+        }
+        err.push_str(note);
+        let (cut, _) = truncate_utf8_bytes(err, COMPUTER_USE_MAX_ERROR_BYTES);
+        *err = cut;
+    }
+    payload.content.push(json!({ "type": "text", "text": note }));
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn trigger_linux_desktop_a11y_self_heal_with<FElig, FSpawn>(
+    tool: &str,
+    payload: &mut ComputerUseResultPayload,
+    coord: &Arc<LinuxDesktopA11yCoordination>,
+    check_eligibility: FElig,
+    spawn_repair: FSpawn,
+) -> bool
+where
+    FElig: FnOnce() -> crate::remote_desktop::linux_desktop::LinuxDesktopA11yRepairEligibility,
+    FSpawn: FnOnce(Arc<LinuxDesktopA11yCoordination>),
+{
+    use crate::remote_desktop::linux_desktop::LinuxDesktopA11yRepairEligibility;
+
+    if tool != "accessibility_tree" && tool != "get_app_state" {
+        return false;
+    }
+    if !is_linux_at_spi_accessibility_failure(payload) {
+        return false;
+    }
+    match check_eligibility() {
+        LinuxDesktopA11yRepairEligibility::NotApplicable
+        | LinuxDesktopA11yRepairEligibility::AlreadyRepaired => false,
+        LinuxDesktopA11yRepairEligibility::CapReached {
+            last_reason,
+            manual_hint,
+        } => {
+            let reason_suffix = last_reason
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| format!(" ({s})"))
+                .unwrap_or_default();
+            append_ocu_diagnostic_note(
+                payload,
+                &format!(
+                    "[imcodes] Managed Linux desktop AT-SPI2 auto-repair reached max retry limit{reason_suffix}. Run manually: {manual_hint}"
+                ),
+            );
+            false
+        }
+        LinuxDesktopA11yRepairEligibility::Eligible => {
+            if coord
+                .repair_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                eprintln!(
+                    "imcodes-edge: triggering background linux_desktop_a11y_repair after {tool} failure"
+                );
+                spawn_repair(Arc::clone(coord));
+                append_ocu_diagnostic_note(
+                    payload,
+                    "[imcodes] Legacy managed Linux desktop missing AT-SPI2/D-Bus; background self-heal triggered (applies once idle — retry shortly).",
+                );
+                true
+            } else {
+                append_ocu_diagnostic_note(
+                    payload,
+                    "[imcodes] Managed Linux desktop AT-SPI2 background self-heal is already running — retry shortly.",
+                );
+                false
+            }
+        }
     }
 }
 
@@ -8654,6 +8901,8 @@ struct OcuMcpClient {
     owner_key: String,
     #[cfg(target_os = "linux")]
     linux_uid: Option<u32>,
+    #[cfg(target_os = "linux")]
+    linux_a11y_bus_epoch: u64,
     process: OcuProcessHandle,
     stdin: OcuStdin,
     line_rx: mpsc::UnboundedReceiver<String>,
@@ -8991,6 +9240,8 @@ impl OcuMcpClient {
                 owner_key,
                 #[cfg(target_os = "linux")]
                 linux_uid: spawned_linux_uid,
+                #[cfg(target_os = "linux")]
+                linux_a11y_bus_epoch: 0,
                 process: OcuProcessHandle::TokioChild { child, pid },
                 stdin: OcuStdin::Tokio(stdin),
                 line_rx,
@@ -16680,5 +16931,119 @@ done
         );
         assert_eq!(win_single_inactive_title.app.as_deref(), Some("editor"));
         assert_eq!(win_single_inactive_title.window_title.as_deref(), Some("Notes, inactive (hidden) draft"));
+    }
+
+    #[test]
+    fn at_spi_failure_classifier_and_ocu_self_heal_trigger_behave_accurately() {
+        use crate::remote_desktop::linux_desktop::LinuxDesktopA11yRepairEligibility;
+
+        assert!(is_linux_at_spi_accessibility_failure(
+            &ComputerUseResultPayload::failure("Failed to connect to AT-SPI2 bus", false)
+        ));
+        assert!(is_linux_at_spi_accessibility_failure(
+            &ComputerUseResultPayload::failure("org.a11y.Bus name has no owner", false)
+        ));
+        assert!(is_linux_at_spi_accessibility_failure(
+            &ComputerUseResultPayload::failure(
+                "DBUS_SESSION_BUS_ADDRESS unset; accessibility unavailable",
+                false,
+            )
+        ));
+        assert!(is_linux_at_spi_accessibility_failure(
+            &ComputerUseResultPayload::failure("No app state is available", false)
+        ));
+        assert!(!is_linux_at_spi_accessibility_failure(
+            &ComputerUseResultPayload::failure("open_computer_use_mcp_timeout:tools/call", true)
+        ));
+        assert!(!is_linux_at_spi_accessibility_failure(
+            &ComputerUseResultPayload::success(vec![json!({"type":"text","text":"AT-SPI ok"})], false)
+        ));
+
+        let coord = Arc::new(LinuxDesktopA11yCoordination::new());
+        let spawned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        // 1. Non-a11y tool (click) does NOT trigger self-heal
+        let mut click_payload = ComputerUseResultPayload::failure("AT-SPI bus missing", false);
+        let sp1 = Arc::clone(&spawned);
+        assert!(!trigger_linux_desktop_a11y_self_heal_with(
+            "click",
+            &mut click_payload,
+            &coord,
+            || LinuxDesktopA11yRepairEligibility::Eligible,
+            move |_| {
+                sp1.fetch_add(1, Ordering::AcqRel);
+            },
+        ));
+        assert_eq!(spawned.load(Ordering::Acquire), 0);
+
+        // 2. accessibility_tree AT-SPI failure when eligible triggers ONCE and guards re-entrancy
+        let mut tree_payload = ComputerUseResultPayload::failure("org.a11y.Bus unavailable", false);
+        let sp2 = Arc::clone(&spawned);
+        assert!(trigger_linux_desktop_a11y_self_heal_with(
+            "accessibility_tree",
+            &mut tree_payload,
+            &coord,
+            || LinuxDesktopA11yRepairEligibility::Eligible,
+            move |_| {
+                sp2.fetch_add(1, Ordering::AcqRel);
+            },
+        ));
+        assert_eq!(spawned.load(Ordering::Acquire), 1);
+        assert!(tree_payload
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("background self-heal triggered"));
+
+        // Second call while repair_in_flight == true MUST NOT duplicate spawn
+        let mut state_payload = ComputerUseResultPayload::failure("No app state is available", false);
+        let sp3 = Arc::clone(&spawned);
+        assert!(!trigger_linux_desktop_a11y_self_heal_with(
+            "get_app_state",
+            &mut state_payload,
+            &coord,
+            || LinuxDesktopA11yRepairEligibility::Eligible,
+            move |_| {
+                sp3.fetch_add(1, Ordering::AcqRel);
+            },
+        ));
+        assert_eq!(spawned.load(Ordering::Acquire), 1);
+        assert!(state_payload
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("already running"));
+
+        // 3. CapReached surfaces actionable manual command hint without spawning repair
+        coord.repair_in_flight.store(false, Ordering::Release);
+        let mut capped_payload = ComputerUseResultPayload::failure("AT-SPI missing", false);
+        let sp4 = Arc::clone(&spawned);
+        assert!(!trigger_linux_desktop_a11y_self_heal_with(
+            "get_app_state",
+            &mut capped_payload,
+            &coord,
+            || LinuxDesktopA11yRepairEligibility::CapReached {
+                last_reason: Some("dpkg_locked".to_string()),
+                manual_hint: "sudo apt-get install -y at-spi2-core libatk-adaptor".to_string(),
+            },
+            move |_| {
+                sp4.fetch_add(1, Ordering::AcqRel);
+            },
+        ));
+        assert_eq!(spawned.load(Ordering::Acquire), 1);
+        let err_msg = capped_payload.error.as_deref().unwrap();
+        assert!(err_msg.contains("max retry limit (dpkg_locked)"));
+        assert!(err_msg.contains("sudo apt-get install -y at-spi2-core libatk-adaptor"));
+
+        // 4. ActiveDesktopOpGuard increments/decrements & epoch bumps cleanly
+        assert!(coord.is_ocu_idle());
+        {
+            let _g = ActiveDesktopOpGuard::new(&coord);
+            assert!(!coord.is_ocu_idle());
+        }
+        assert!(coord.is_ocu_idle());
+        assert_eq!(coord.current_bus_epoch(), 0);
+        assert_eq!(coord.bump_bus_epoch(), 1);
+        assert_eq!(coord.current_bus_epoch(), 1);
     }
 }

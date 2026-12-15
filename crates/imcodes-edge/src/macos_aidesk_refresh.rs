@@ -705,77 +705,15 @@ pub fn resolve_aidesk_app_refresh_state_path(cfg: &EdgeConfig) -> PathBuf {
         .join(AIDESK_APP_REFRESH_STATE_FILE)
 }
 
-fn read_json_state_file<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return T::default();
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return T::default();
-    }
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return T::default();
-    };
-    serde_json::from_str::<T>(&raw).unwrap_or_default()
-}
-
-fn write_json_state_file<T: Serialize>(path: &Path, state: &T, tmp_prefix: &str) -> Result<(), String> {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(format!("{tmp_prefix}_symlink_forbidden"));
-        }
-    }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| format!("{tmp_prefix}_missing_parent"))?;
-    std::fs::create_dir_all(parent).map_err(|e| format!("{tmp_prefix}_mkdir:{e}"))?;
-    let serialized = serde_json::to_string(state).map_err(|e| format!("{tmp_prefix}_json:{e}"))?;
-    let temp = parent.join(format!(
-        "{tmp_prefix}.{}.{}.tmp",
-        std::process::id(),
-        uuid::Uuid::new_v4()
-    ));
-    let write_res = (|| -> Result<(), String> {
-        use std::io::Write;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts
-            .open(&temp)
-            .map_err(|e| format!("{tmp_prefix}_tmp_open:{e}"))?;
-        f.write_all(format!("{serialized}\n").as_bytes())
-            .map_err(|e| format!("{tmp_prefix}_tmp_write:{e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600));
-        }
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&temp);
-        return Err(err);
-    }
-    std::fs::rename(&temp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&temp);
-        format!("{tmp_prefix}_rename:{e}")
-    })?;
-    Ok(())
-}
-
 pub fn read_aidesk_app_refresh_state(path: &Path) -> AideskAppRefreshState {
-    read_json_state_file(path)
+    crate::config::read_json_state_file(path)
 }
 
 pub fn write_aidesk_app_refresh_state(
     path: &Path,
     state: &AideskAppRefreshState,
 ) -> Result<(), String> {
-    write_json_state_file(path, state, AIDESK_APP_REFRESH_STATE_FILE)
+    crate::config::write_json_state_file(path, state, AIDESK_APP_REFRESH_STATE_FILE)
 }
 
 /// Persisted throttling/backoff state for edge background syncing of `open-computer-use.app.zip`.
@@ -802,14 +740,14 @@ pub fn resolve_aidesk_helper_sync_state_path(cfg: &EdgeConfig) -> PathBuf {
 }
 
 pub fn read_aidesk_helper_sync_state(path: &Path) -> AideskHelperSyncState {
-    read_json_state_file(path)
+    crate::config::read_json_state_file(path)
 }
 
 pub fn write_aidesk_helper_sync_state(
     path: &Path,
     state: &AideskHelperSyncState,
 ) -> Result<(), String> {
-    write_json_state_file(path, state, AIDESK_HELPER_SYNC_STATE_FILE)
+    crate::config::write_json_state_file(path, state, AIDESK_HELPER_SYNC_STATE_FILE)
 }
 
 /// Decides whether the edge background loop should fetch/verify the latest remote

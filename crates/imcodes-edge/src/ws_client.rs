@@ -927,7 +927,35 @@ pub async fn run_ws_loop_with_state_lock_and_warning(
     server_conn_tx: Option<watch::Sender<Option<ServerConnectionWarning>>>,
     instance_lock: Option<crate::instance_lock::InstanceLockHandle>,
 ) -> ConnectionExitReason {
-    run_ws_loop_with_heartbeat(
+    run_ws_loop_with_state_lock_warning_and_a11y(
+        cfg,
+        cred_shared,
+        bridge,
+        shutdown_rx,
+        shutdown_tx,
+        cred_watch_tx,
+        ws_state_tx,
+        server_conn_tx,
+        instance_lock,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_ws_loop_with_state_lock_warning_and_a11y(
+    cfg: EdgeConfig,
+    cred_shared: Arc<Mutex<ControlledNodeCredential>>,
+    bridge: Arc<dyn RemoteDesktopBridge>,
+    shutdown_rx: watch::Receiver<bool>,
+    shutdown_tx: watch::Sender<bool>,
+    cred_watch_tx: Option<watch::Sender<ControlledNodeCredential>>,
+    ws_state_tx: Option<watch::Sender<String>>,
+    server_conn_tx: Option<watch::Sender<Option<ServerConnectionWarning>>>,
+    instance_lock: Option<crate::instance_lock::InstanceLockHandle>,
+    linux_a11y_coord: Option<Arc<crate::remote_desktop::linux_desktop::LinuxDesktopA11yCoordination>>,
+) -> ConnectionExitReason {
+    run_ws_loop_with_heartbeat_and_a11y(
         cfg,
         cred_shared,
         bridge,
@@ -938,6 +966,7 @@ pub async fn run_ws_loop_with_state_lock_and_warning(
         server_conn_tx,
         HEARTBEAT_INTERVAL_MS,
         instance_lock,
+        linux_a11y_coord,
     )
     .await
 }
@@ -1366,7 +1395,7 @@ async fn run_ws_loop_with_heartbeat(
     cfg: EdgeConfig,
     cred_shared: Arc<Mutex<ControlledNodeCredential>>,
     bridge: Arc<dyn RemoteDesktopBridge>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
     shutdown_tx: watch::Sender<bool>,
     cred_watch_tx: Option<watch::Sender<ControlledNodeCredential>>,
     ws_state_tx: Option<watch::Sender<String>>,
@@ -1374,15 +1403,48 @@ async fn run_ws_loop_with_heartbeat(
     heartbeat_interval_ms: u64,
     instance_lock: Option<crate::instance_lock::InstanceLockHandle>,
 ) -> ConnectionExitReason {
+    run_ws_loop_with_heartbeat_and_a11y(
+        cfg,
+        cred_shared,
+        bridge,
+        shutdown_rx,
+        shutdown_tx,
+        cred_watch_tx,
+        ws_state_tx,
+        server_conn_tx,
+        heartbeat_interval_ms,
+        instance_lock,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ws_loop_with_heartbeat_and_a11y(
+    cfg: EdgeConfig,
+    cred_shared: Arc<Mutex<ControlledNodeCredential>>,
+    bridge: Arc<dyn RemoteDesktopBridge>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_tx: watch::Sender<bool>,
+    cred_watch_tx: Option<watch::Sender<ControlledNodeCredential>>,
+    ws_state_tx: Option<watch::Sender<String>>,
+    server_conn_tx: Option<watch::Sender<Option<ServerConnectionWarning>>>,
+    heartbeat_interval_ms: u64,
+    instance_lock: Option<crate::instance_lock::InstanceLockHandle>,
+    linux_a11y_coord: Option<Arc<crate::remote_desktop::linux_desktop::LinuxDesktopA11yCoordination>>,
+) -> ConnectionExitReason {
     #[allow(deprecated)] // ring avoids aws-lc-rs CMake/NASM build requirements across musl/Windows targets
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let initial_cred = cred_shared.lock().await.clone();
     let exec_worker = MachineExecWorker::with_bound_user(initial_cred.bound_user.clone());
-    let computer_use = Arc::new(ComputerUseManager::with_provisioning(
-        cfg.state_dir.clone(),
-        cred_shared.clone(),
-    ));
+    let mut cu_mgr =
+        ComputerUseManager::with_provisioning(cfg.state_dir.clone(), cred_shared.clone())
+            .with_remote_desktop_bridge(Arc::clone(&bridge));
+    if let Some(coord) = linux_a11y_coord {
+        cu_mgr = cu_mgr.with_linux_a11y_coordination(coord);
+    }
+    let computer_use = Arc::new(cu_mgr);
     let terminal_manager = Arc::new(MachineTerminalManager::with_bound_user(
         initial_cred.bound_user.clone(),
     ));

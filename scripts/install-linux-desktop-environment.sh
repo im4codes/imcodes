@@ -1355,6 +1355,7 @@ DISPLAY_NUM_BARE="${DISPLAY_NUM#:}"
 install -d -m 0755 /usr/local/lib/imcodes
 cat > /usr/local/lib/imcodes/imcodes-desktop-session.sh <<SESSION
 #!/usr/bin/env bash
+# imcodes-linux-desktop-a11y-version: 1
 # Launched by imcodes-desktop-session.service, as \$TARGET_USER, once Xvfb on
 # \$DISPLAY_NUM is already up (After=imcodes-desktop-xvfb.service). Starts a
 # dbus session bus (Firefox, XFCE, and AT-SPI2 all expect one; prefers binding

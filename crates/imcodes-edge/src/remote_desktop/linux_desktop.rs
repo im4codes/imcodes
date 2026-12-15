@@ -1,18 +1,31 @@
 #![allow(dead_code)]
 
+use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::{watch, Mutex};
 use uuid::Uuid;
 
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 #[cfg(target_os = "linux")]
+use crate::config::now_epoch_ms;
+use crate::config::{read_json_state_file, write_json_state_file, EdgeConfig};
+use crate::extension::RemoteDesktopBridge;
+#[cfg(target_os = "linux")]
 use crate::remote_desktop::artifact::{LinuxSharedLibVerifier, RealLinuxSharedLibVerifier};
 use crate::remote_desktop::artifact::{
     run_tail_bounded_command_with_timeout_cancellable, BoundedCommandError,
     WorkerInstallCancelContext,
+};
+use crate::remote_desktop::ipc::{
+    LINUX_DESKTOP_DISPLAY_MARKER_PATH, LINUX_DESKTOP_SESSION_SCRIPT_PATH,
+    LINUX_DESKTOP_SESSION_SERVICE_PATH, LINUX_RUNTIME_ROOT_DIR,
 };
 #[cfg(unix)]
 use crate::remote_desktop::ipc::{
@@ -734,6 +747,1482 @@ pub async fn ensure_linux_desktop_if_needed(
     worker_path: Option<&Path>,
 ) -> Option<LinuxDesktopProvisionResult> {
     ensure_linux_desktop_if_needed_cancellable(worker_path, WorkerInstallCancelContext::never()).await
+}
+
+// ---------------------------------------------------------------------------
+// Managed Linux desktop AT-SPI2 / fixed D-Bus self-heal
+// ---------------------------------------------------------------------------
+
+pub const LINUX_DESKTOP_A11Y_VERSION: u32 = 1;
+pub const LINUX_DESKTOP_A11Y_VERSION_MARKER_PREFIX: &str = "# imcodes-linux-desktop-a11y-version:";
+pub const LINUX_DESKTOP_A11Y_REPAIR_STATE_FILE: &str = "linux-desktop-a11y-repair.json";
+pub const LINUX_DESKTOP_XVFB_SERVICE_PATH: &str =
+    "/etc/systemd/system/imcodes-desktop-xvfb.service";
+pub const LINUX_DESKTOP_A11Y_MAX_ATTEMPTS: u32 = 3;
+pub const LINUX_DESKTOP_A11Y_RETRY_BASE_MS: u64 = 5 * 60 * 1000;
+pub const LINUX_DESKTOP_A11Y_INITIAL_DELAY_MS: u64 = 20_000;
+pub const LINUX_DESKTOP_A11Y_PENDING_INTERVAL_MS: u64 = 5 * 60 * 1000;
+pub const LINUX_DESKTOP_A11Y_SETTLED_INTERVAL_MS: u64 = 60 * 60 * 1000;
+pub const LINUX_DESKTOP_A11Y_BUS_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const LINUX_DESKTOP_A11Y_BUS_WAIT_POLL: Duration = Duration::from_millis(200);
+pub const LINUX_DESKTOP_A11Y_INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
+pub const LINUX_DESKTOP_A11Y_RESTART_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_MANAGED_DESKTOP_RUNTIME_DIR_NAME: &str = "imcodes-desktop";
+pub const IMCODES_SKIP_LINUX_DESKTOP_A11Y_REPAIR_ENV: &str =
+    "IMCODES_SKIP_LINUX_DESKTOP_A11Y_REPAIR";
+
+pub const AT_SPI_BUS_LAUNCHER_CANDIDATES: [&str; 3] = [
+    "/usr/libexec/at-spi-bus-launcher",
+    "/usr/lib/at-spi2-core/at-spi-bus-launcher",
+    "/usr/lib64/at-spi2-core/at-spi-bus-launcher",
+];
+
+#[derive(Debug, Default)]
+pub struct LinuxDesktopA11yCoordination {
+    pub active_ocu_ops: AtomicUsize,
+    pub bus_epoch: AtomicU64,
+    pub repair_in_flight: AtomicBool,
+    pub repair_lock: Mutex<()>,
+}
+
+impl LinuxDesktopA11yCoordination {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_ocu_idle(&self) -> bool {
+        self.active_ocu_ops.load(Ordering::Acquire) == 0
+    }
+
+    pub fn current_bus_epoch(&self) -> u64 {
+        self.bus_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn bump_bus_epoch(&self) -> u64 {
+        self.bus_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinuxDesktopA11yRepairState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repaired_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_version: Option<u32>,
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedLinuxDesktopConfig {
+    pub display: String,
+    pub target_user: Option<String>,
+    pub target_home: String,
+    pub runtime_dir_name: String,
+    pub resolution: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxDesktopA11yRepairPlan {
+    pub config: ManagedLinuxDesktopConfig,
+    pub missing_at_spi_launcher: bool,
+    pub needs_session_script_update: bool,
+    pub needs_session_restart: bool,
+    pub bus_socket_path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinuxManagedDesktopA11yGap {
+    NotManagedDesktop,
+    UnsafePath { path: PathBuf, reason: &'static str },
+    InvalidConfig { detail: String },
+    UpToDate,
+    NeedsRepair(LinuxDesktopA11yRepairPlan),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinuxDesktopA11yRepairOutcome {
+    UnsupportedPlatform,
+    NotManagedDesktop,
+    UpToDate,
+    AlreadyRepaired,
+    Unprivileged,
+    UnsafePath(String),
+    InvalidConfig(String),
+    CapReached,
+    RetryWait { remaining_ms: u64 },
+    ActiveSession,
+    Repaired { restarted_service: bool },
+    Failed { reason: &'static str, detail: String },
+}
+
+impl LinuxDesktopA11yRepairOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::UnsupportedPlatform => "unsupported_platform",
+            Self::NotManagedDesktop => "not_managed_desktop",
+            Self::UpToDate => "up_to_date",
+            Self::AlreadyRepaired => "already_repaired",
+            Self::Unprivileged => "unprivileged",
+            Self::UnsafePath(_) => "unsafe_path",
+            Self::InvalidConfig(_) => "invalid_config",
+            Self::CapReached => "cap_reached",
+            Self::RetryWait { .. } => "retry_wait",
+            Self::ActiveSession => "active_session",
+            Self::Repaired { .. } => "repaired",
+            Self::Failed { reason, .. } => reason,
+        }
+    }
+}
+
+pub fn linux_desktop_a11y_retry_backoff_ms(attempts: u32) -> u64 {
+    if attempts == 0 {
+        return 0;
+    }
+    let shift = attempts.saturating_sub(1).min(6);
+    LINUX_DESKTOP_A11Y_RETRY_BASE_MS.saturating_mul(1u64 << shift)
+}
+
+pub fn resolve_linux_desktop_a11y_repair_state_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(LINUX_DESKTOP_A11Y_REPAIR_STATE_FILE)
+}
+
+pub fn read_linux_desktop_a11y_repair_state(path: &Path) -> LinuxDesktopA11yRepairState {
+    read_json_state_file(path)
+}
+
+pub fn write_linux_desktop_a11y_repair_state(
+    path: &Path,
+    state: &LinuxDesktopA11yRepairState,
+) -> Result<(), String> {
+    write_json_state_file(path, state, LINUX_DESKTOP_A11Y_REPAIR_STATE_FILE)
+}
+
+pub fn parse_managed_desktop_a11y_version(script_content: &str) -> Option<u32> {
+    for line in script_content.lines().take(24) {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(LINUX_DESKTOP_A11Y_VERSION_MARKER_PREFIX) {
+            if let Ok(ver) = rest.trim().parse::<u32>() {
+                return Some(ver);
+            }
+        }
+    }
+    None
+}
+
+pub fn script_has_required_a11y_and_bus_support(script_content: &str) -> bool {
+    parse_managed_desktop_a11y_version(script_content)
+        .is_some_and(|v| v >= LINUX_DESKTOP_A11Y_VERSION)
+        && script_content.contains("export ACCESSIBILITY_ENABLED=1")
+        && script_content.contains("export QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1")
+        && script_content.contains("at-spi-bus-launcher")
+        && script_content.contains("start_fixed_xdg_dbus_daemon")
+        && (script_content.contains("${XDG_RUNTIME_DIR}/bus")
+            || script_content.contains("$XDG_RUNTIME_DIR/bus"))
+}
+
+fn strip_shell_var_quotes(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
+fn is_valid_x11_display_string(display: &str) -> bool {
+    let Some(rest) = display.strip_prefix(':') else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_safe_target_home(home: &str) -> bool {
+    !home.is_empty()
+        && home.starts_with('/')
+        && !home.chars().any(|c| {
+            matches!(c, '\0' | '\r' | '\n' | '"' | '\'' | '`' | '$' | '\\') || c.is_control()
+        })
+}
+
+fn is_safe_runtime_dir_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn parse_exported_shell_var<'a>(script_content: &'a str, var_name: &str) -> Option<&'a str> {
+    let prefix = format!("export {var_name}=");
+    for raw_line in script_content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix(&prefix) {
+            let val_trimmed = rest.trim_start();
+            if let Some(quote) = val_trimmed.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                if let Some(end_idx) = val_trimmed[1..].find(quote) {
+                    return Some(&val_trimmed[1..1 + end_idx]);
+                }
+            }
+            let unquoted = val_trimmed
+                .split_once('#')
+                .map(|(head, _)| head)
+                .unwrap_or(val_trimmed);
+            return Some(strip_shell_var_quotes(unquoted));
+        }
+    }
+    None
+}
+
+fn parse_runtime_dir_name_from_script(script_content: &str) -> Option<String> {
+    for raw_line in script_content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if !trimmed.contains("XDG_RUNTIME_DIR") && !trimmed.contains("REQUESTED_RUNTIME_DIR") {
+            continue;
+        }
+        if let Some(idx) = trimmed.find("/run/") {
+            let tail = &trimmed[idx + 5..];
+            let candidate: String = tail
+                .chars()
+                .take_while(|&c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
+                })
+                .collect();
+            if is_safe_runtime_dir_name(&candidate) && candidate != "user" {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_resolution_from_xvfb_unit(unit_content: &str) -> Option<String> {
+    for raw_line in unit_content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix("ExecStart=") else {
+            continue;
+        };
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        for win in tokens.windows(3) {
+            if win[0] == "-screen" && win[1].bytes().all(|b| b.is_ascii_digit()) {
+                let res = win[2];
+                if !res.is_empty() && res.contains('x') {
+                    return Some(res.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_managed_desktop_session_config_with<FPasswdHome>(
+    script_content: &str,
+    display_marker_content: Option<&str>,
+    session_unit_content: Option<&str>,
+    xvfb_unit_content: Option<&str>,
+    lookup_passwd_home: FPasswdHome,
+) -> Result<ManagedLinuxDesktopConfig, String>
+where
+    FPasswdHome: FnOnce(&str) -> Option<String>,
+{
+    let display = parse_exported_shell_var(script_content, "DISPLAY")
+        .filter(|d| is_valid_x11_display_string(d))
+        .map(str::to_string)
+        .or_else(|| {
+            display_marker_content
+                .map(str::trim)
+                .filter(|d| is_valid_x11_display_string(d))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| ":99".to_string());
+
+    let parsed_unit = session_unit_content.and_then(|u| {
+        let mut user: Option<String> = None;
+        let mut runtime_dir_name: Option<String> = None;
+        let mut in_service = false;
+        for raw_line in u.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                in_service = line == "[Service]";
+                continue;
+            }
+            if !in_service {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let key = k.trim();
+            let val = v.trim();
+            if key == "User" && !val.is_empty() && val != "root" {
+                user = Some(val.to_string());
+            } else if key == "RuntimeDirectory" && !val.is_empty() {
+                if let Some(first) = val.split_whitespace().next() {
+                    if is_safe_runtime_dir_name(first) {
+                        runtime_dir_name = Some(first.to_string());
+                    }
+                }
+            }
+        }
+        Some((user, runtime_dir_name))
+    });
+
+    let target_user = parsed_unit.as_ref().and_then(|(u, _)| u.clone());
+    let runtime_dir_name = parsed_unit
+        .as_ref()
+        .and_then(|(_, r)| r.clone())
+        .or_else(|| parse_runtime_dir_name_from_script(script_content))
+        .unwrap_or_else(|| DEFAULT_MANAGED_DESKTOP_RUNTIME_DIR_NAME.to_string());
+    if !is_safe_runtime_dir_name(&runtime_dir_name) {
+        return Err("invalid_runtime_dir_name".to_string());
+    }
+
+    let script_home = parse_exported_shell_var(script_content, "HOME")
+        .filter(|h| is_safe_target_home(h))
+        .map(str::to_string);
+    let target_home = script_home
+        .or_else(|| {
+            target_user
+                .as_deref()
+                .and_then(lookup_passwd_home)
+                .filter(|h| is_safe_target_home(h))
+        })
+        .ok_or_else(|| "missing_target_home".to_string())?;
+
+    let resolution = xvfb_unit_content.and_then(parse_resolution_from_xvfb_unit);
+
+    Ok(ManagedLinuxDesktopConfig {
+        display,
+        target_user,
+        target_home,
+        runtime_dir_name,
+        resolution,
+    })
+}
+
+pub fn extract_managed_desktop_session_template() -> Result<&'static str, String> {
+    const START_MARKER: &str = "cat > /usr/local/lib/imcodes/imcodes-desktop-session.sh <<SESSION\n";
+    const END_MARKER: &str = "\nSESSION\n";
+    let start_idx = INSTALL_LINUX_DESKTOP_SCRIPT
+        .find(START_MARKER)
+        .ok_or_else(|| "session_template_start_not_found".to_string())?;
+    let body_start = start_idx + START_MARKER.len();
+    let rest = &INSTALL_LINUX_DESKTOP_SCRIPT[body_start..];
+    let end_rel = rest
+        .find(END_MARKER)
+        .ok_or_else(|| "session_template_end_not_found".to_string())?;
+    Ok(&rest[..end_rel + 1])
+}
+
+/// Renders the canonical `/usr/local/lib/imcodes/imcodes-desktop-session.sh` directly from the
+/// embedded `scripts/install-linux-desktop-environment.sh` heredoc, preserving `display`,
+/// `target_home`, and `runtime_dir_name` with bash unquoted-heredoc unescaping parity.
+pub fn render_managed_desktop_session_script(
+    display: &str,
+    target_home: &str,
+    runtime_dir_name: &str,
+) -> Result<String, String> {
+    if !is_valid_x11_display_string(display) {
+        return Err(format!("invalid_display:{display}"));
+    }
+    if !is_safe_target_home(target_home) {
+        return Err("invalid_target_home".to_string());
+    }
+    if !is_safe_runtime_dir_name(runtime_dir_name) {
+        return Err("invalid_runtime_dir_name".to_string());
+    }
+
+    let raw = extract_managed_desktop_session_template()?;
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'\n' => {
+                    i += 2;
+                    continue;
+                }
+                b'$' | b'`' | b'\\' => {
+                    out.push(bytes[i + 1] as char);
+                    i += 2;
+                    continue;
+                }
+                _ => {
+                    out.push('\\');
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        if bytes[i] == b'$' {
+            let rem = &raw[i + 1..];
+            let next_boundary = |suffix_len: usize| -> bool {
+                rem.as_bytes()
+                    .get(suffix_len)
+                    .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+            };
+            if rem.starts_with("DISPLAY_NUM") && next_boundary("DISPLAY_NUM".len()) {
+                out.push_str(display);
+                i += 1 + "DISPLAY_NUM".len();
+                continue;
+            }
+            if rem.starts_with("TARGET_HOME") && next_boundary("TARGET_HOME".len()) {
+                out.push_str(target_home);
+                i += 1 + "TARGET_HOME".len();
+                continue;
+            }
+            if rem.starts_with("RUNTIME_DIR_NAME") && next_boundary("RUNTIME_DIR_NAME".len()) {
+                out.push_str(runtime_dir_name);
+                i += 1 + "RUNTIME_DIR_NAME".len();
+                continue;
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SafePathKind {
+    Missing,
+    RegularFile,
+    Directory,
+    Socket,
+    Unsafe,
+}
+
+pub fn inspect_path_no_follow(path: &Path) -> SafePathKind {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return SafePathKind::Missing,
+        Err(_) => return SafePathKind::Unsafe,
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        return SafePathKind::Unsafe;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if ft.is_socket() {
+            return SafePathKind::Socket;
+        }
+    }
+    if meta.is_file() {
+        SafePathKind::RegularFile
+    } else if meta.is_dir() {
+        SafePathKind::Directory
+    } else {
+        SafePathKind::Unsafe
+    }
+}
+
+pub fn find_at_spi_bus_launcher_with<F>(path_var: Option<&str>, is_safe_exec: F) -> Option<PathBuf>
+where
+    F: Fn(&Path) -> bool,
+{
+    for cand in AT_SPI_BUS_LAUNCHER_CANDIDATES {
+        let p = Path::new(cand);
+        if is_safe_exec(p) {
+            return Some(p.to_path_buf());
+        }
+    }
+    if let Some(raw_path) = path_var {
+        for dir in std::env::split_paths(raw_path) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let cand = dir.join("at-spi-bus-launcher");
+            if is_safe_exec(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+pub fn is_safe_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+pub fn default_find_at_spi_bus_launcher() -> Option<PathBuf> {
+    let path_var = std::env::var("PATH").ok();
+    find_at_spi_bus_launcher_with(path_var.as_deref(), is_safe_executable_file)
+}
+
+pub fn is_safe_bus_unix_socket(socket_path: &Path, expected_uid: Option<u32>) -> bool {
+    let Some(parent) = socket_path.parent() else {
+        return false;
+    };
+    let Ok(parent_meta) = std::fs::symlink_metadata(parent) else {
+        return false;
+    };
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(socket_path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        if !meta.file_type().is_socket() {
+            return false;
+        }
+        if let Some(uid) = expected_uid {
+            if meta.uid() != uid {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = expected_uid;
+        false
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LinuxDesktopInspectPaths {
+    pub session_script_path: PathBuf,
+    pub display_marker_path: PathBuf,
+    pub session_service_path: PathBuf,
+    pub xvfb_service_path: PathBuf,
+    pub runtime_root_dir: PathBuf,
+}
+
+impl Default for LinuxDesktopInspectPaths {
+    fn default() -> Self {
+        Self {
+            session_script_path: PathBuf::from(LINUX_DESKTOP_SESSION_SCRIPT_PATH),
+            display_marker_path: PathBuf::from(LINUX_DESKTOP_DISPLAY_MARKER_PATH),
+            session_service_path: PathBuf::from(LINUX_DESKTOP_SESSION_SERVICE_PATH),
+            xvfb_service_path: PathBuf::from(LINUX_DESKTOP_XVFB_SERVICE_PATH),
+            runtime_root_dir: PathBuf::from(LINUX_RUNTIME_ROOT_DIR),
+        }
+    }
+}
+
+pub trait LinuxDesktopEnvironmentProbe {
+    fn inspect_path(&self, path: &Path) -> SafePathKind;
+    fn read_file(&self, path: &Path) -> Result<String, String>;
+    fn find_at_spi_launcher(&self) -> Option<PathBuf>;
+    fn is_session_service_active(&self) -> bool;
+    fn is_bus_socket_ready(&self, socket_path: &Path, expected_uid: Option<u32>) -> bool;
+    fn lookup_user_home_and_uid(&self, username: &str) -> Option<(u32, String)>;
+}
+
+pub struct RealLinuxDesktopEnvironmentProbe;
+
+impl LinuxDesktopEnvironmentProbe for RealLinuxDesktopEnvironmentProbe {
+    fn inspect_path(&self, path: &Path) -> SafePathKind {
+        inspect_path_no_follow(path)
+    }
+
+    fn read_file(&self, path: &Path) -> Result<String, String> {
+        if inspect_path_no_follow(path) != SafePathKind::RegularFile {
+            return Err("unsafe_or_missing_file".to_string());
+        }
+        std::fs::read_to_string(path).map_err(|e| format!("read_file:{e}"))
+    }
+
+    fn find_at_spi_launcher(&self) -> Option<PathBuf> {
+        default_find_at_spi_bus_launcher()
+    }
+
+    fn is_session_service_active(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            std::process::Command::new("systemctl")
+                .args(["is-active", "--quiet", "imcodes-desktop-session.service"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    fn is_bus_socket_ready(&self, socket_path: &Path, expected_uid: Option<u32>) -> bool {
+        is_safe_bus_unix_socket(socket_path, expected_uid)
+    }
+
+    fn lookup_user_home_and_uid(&self, username: &str) -> Option<(u32, String)> {
+        #[cfg(unix)]
+        {
+            crate::user_context::lookup_unix_user(username)
+                .ok()
+                .map(|u| (u.uid, u.home_dir))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = username;
+            None
+        }
+    }
+}
+
+pub fn detect_managed_linux_desktop_a11y_gap_with(
+    paths: &LinuxDesktopInspectPaths,
+    probe: &dyn LinuxDesktopEnvironmentProbe,
+) -> LinuxManagedDesktopA11yGap {
+    if let Some(parent) = paths.session_script_path.parent() {
+        match probe.inspect_path(parent) {
+            SafePathKind::Missing => return LinuxManagedDesktopA11yGap::NotManagedDesktop,
+            SafePathKind::Directory => {}
+            SafePathKind::Unsafe | SafePathKind::RegularFile | SafePathKind::Socket => {
+                return LinuxManagedDesktopA11yGap::UnsafePath {
+                    path: parent.to_path_buf(),
+                    reason: "session_script_parent_unsafe",
+                };
+            }
+        }
+    }
+
+    match probe.inspect_path(&paths.session_script_path) {
+        SafePathKind::Missing => return LinuxManagedDesktopA11yGap::NotManagedDesktop,
+        SafePathKind::RegularFile => {}
+        SafePathKind::Unsafe | SafePathKind::Directory | SafePathKind::Socket => {
+            return LinuxManagedDesktopA11yGap::UnsafePath {
+                path: paths.session_script_path.clone(),
+                reason: "session_script_unsafe",
+            };
+        }
+    }
+
+    let script_content = match probe.read_file(&paths.session_script_path) {
+        Ok(c) => c,
+        Err(err) => return LinuxManagedDesktopA11yGap::InvalidConfig { detail: err },
+    };
+
+    let display_marker_content = match probe.inspect_path(&paths.display_marker_path) {
+        SafePathKind::Missing => None,
+        SafePathKind::RegularFile => probe.read_file(&paths.display_marker_path).ok(),
+        SafePathKind::Unsafe | SafePathKind::Directory | SafePathKind::Socket => {
+            return LinuxManagedDesktopA11yGap::UnsafePath {
+                path: paths.display_marker_path.clone(),
+                reason: "display_marker_unsafe",
+            };
+        }
+    };
+
+    let session_unit_content = match probe.inspect_path(&paths.session_service_path) {
+        SafePathKind::RegularFile => probe.read_file(&paths.session_service_path).ok(),
+        _ => None,
+    };
+    let xvfb_unit_content = match probe.inspect_path(&paths.xvfb_service_path) {
+        SafePathKind::RegularFile => probe.read_file(&paths.xvfb_service_path).ok(),
+        _ => None,
+    };
+
+    let config = match parse_managed_desktop_session_config_with(
+        &script_content,
+        display_marker_content.as_deref(),
+        session_unit_content.as_deref(),
+        xvfb_unit_content.as_deref(),
+        |user| probe.lookup_user_home_and_uid(user).map(|(_, h)| h),
+    ) {
+        Ok(cfg) => cfg,
+        Err(detail) => return LinuxManagedDesktopA11yGap::InvalidConfig { detail },
+    };
+
+    let expected_uid = config
+        .target_user
+        .as_deref()
+        .and_then(|u| probe.lookup_user_home_and_uid(u).map(|(uid, _)| uid));
+    let bus_socket_path = paths
+        .runtime_root_dir
+        .join(&config.runtime_dir_name)
+        .join("bus");
+
+    let missing_at_spi_launcher = probe.find_at_spi_launcher().is_none();
+    let needs_session_script_update = !script_has_required_a11y_and_bus_support(&script_content);
+    let service_active = probe.is_session_service_active();
+    let bus_socket_ready = probe.is_bus_socket_ready(&bus_socket_path, expected_uid);
+    let needs_session_restart = service_active
+        && (missing_at_spi_launcher || needs_session_script_update || !bus_socket_ready);
+
+    if !missing_at_spi_launcher && !needs_session_script_update && !needs_session_restart {
+        return LinuxManagedDesktopA11yGap::UpToDate;
+    }
+
+    LinuxManagedDesktopA11yGap::NeedsRepair(LinuxDesktopA11yRepairPlan {
+        config,
+        missing_at_spi_launcher,
+        needs_session_script_update,
+        needs_session_restart,
+        bus_socket_path,
+    })
+}
+
+pub fn detect_managed_linux_desktop_a11y_gap() -> LinuxManagedDesktopA11yGap {
+    detect_managed_linux_desktop_a11y_gap_with(
+        &LinuxDesktopInspectPaths::default(),
+        &RealLinuxDesktopEnvironmentProbe,
+    )
+}
+
+/// Atomically replaces an existing non-symlink managed `imcodes-desktop-session.sh` file,
+/// enforcing `0o755` permissions and rejecting symlinks on both parent dir and target file.
+pub fn atomic_replace_managed_desktop_session_script(
+    script_path: &Path,
+    content: &str,
+) -> Result<(), String> {
+    let parent = script_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "missing_session_script_parent".to_string())?;
+    if inspect_path_no_follow(parent) != SafePathKind::Directory {
+        return Err("session_script_parent_unsafe_or_missing".to_string());
+    }
+    if inspect_path_no_follow(script_path) != SafePathKind::RegularFile {
+        return Err("session_script_target_unsafe_or_missing".to_string());
+    }
+
+    let tmp_path = parent.join(format!(
+        ".imcodes-desktop-session.sh.{}.{}.tmp",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    let write_res = (|| -> Result<(), String> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o755);
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("session_script_tmp_open:{e}"))?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("session_script_tmp_write:{e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("session_script_tmp_sync:{e}"))?;
+        #[cfg(unix)]
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("session_script_tmp_chmod:{e}"))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if inspect_path_no_follow(script_path) != SafePathKind::RegularFile {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err("session_script_target_changed_before_rename".to_string());
+    }
+
+    std::fs::rename(&tmp_path, script_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("session_script_rename:{e}")
+    })?;
+    Ok(())
+}
+
+pub type A11yBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub struct RdIdleCommitGuard {
+    on_drop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl RdIdleCommitGuard {
+    pub fn new<F: FnOnce() + Send + 'static>(f: F) -> Self {
+        Self {
+            on_drop: Some(Box::new(f)),
+        }
+    }
+
+    pub fn noop() -> Self {
+        Self { on_drop: None }
+    }
+}
+
+impl Drop for RdIdleCommitGuard {
+    fn drop(&mut self) {
+        if let Some(f) = self.on_drop.take() {
+            f();
+        }
+    }
+}
+
+pub trait LinuxDesktopA11yRepairHooks: Send + Sync {
+    fn is_linux(&self) -> bool;
+    fn is_privileged(&self) -> bool;
+    fn now_ms(&self) -> u64;
+    fn detect_gap(&self) -> LinuxManagedDesktopA11yGap;
+    fn detect_package_manager(&self) -> Option<LinuxPackageManager>;
+    fn read_state(&self) -> LinuxDesktopA11yRepairState;
+    fn write_state(&self, state: &LinuxDesktopA11yRepairState) -> Result<(), String>;
+    fn is_idle_for_repair(&self) -> A11yBoxFuture<'_, bool>;
+    fn try_acquire_restart_fence(&self) -> A11yBoxFuture<'_, Option<RdIdleCommitGuard>>;
+    fn install_at_spi2_packages(&self, pkg_mgr: LinuxPackageManager) -> A11yBoxFuture<'_, Result<(), String>>;
+    fn write_session_script(&self, content: &str) -> A11yBoxFuture<'_, Result<(), String>>;
+    fn restart_session_service(&self) -> A11yBoxFuture<'_, Result<(), String>>;
+    fn wait_for_bus_socket(
+        &self,
+        bus_socket_path: &Path,
+        expected_user: Option<&str>,
+    ) -> A11yBoxFuture<'_, Result<(), String>>;
+    fn on_service_restarted(&self) {}
+    fn sleep(&self, ms: u64) -> A11yBoxFuture<'_, ()>;
+}
+
+pub async fn repair_managed_linux_desktop_a11y_with(
+    hooks: &dyn LinuxDesktopA11yRepairHooks,
+    shutdown_rx: Option<&watch::Receiver<bool>>,
+) -> LinuxDesktopA11yRepairOutcome {
+    if !hooks.is_linux() {
+        return LinuxDesktopA11yRepairOutcome::UnsupportedPlatform;
+    }
+    if shutdown_rx.is_some_and(|rx| *rx.borrow()) {
+        return LinuxDesktopA11yRepairOutcome::Failed {
+            reason: "shutdown",
+            detail: "shutdown requested".to_string(),
+        };
+    }
+
+    let plan = match hooks.detect_gap() {
+        LinuxManagedDesktopA11yGap::NotManagedDesktop => {
+            return LinuxDesktopA11yRepairOutcome::NotManagedDesktop;
+        }
+        LinuxManagedDesktopA11yGap::UnsafePath { path, reason } => {
+            return LinuxDesktopA11yRepairOutcome::UnsafePath(format!(
+                "{reason}:{}",
+                path.display()
+            ));
+        }
+        LinuxManagedDesktopA11yGap::InvalidConfig { detail } => {
+            return LinuxDesktopA11yRepairOutcome::InvalidConfig(detail);
+        }
+        LinuxManagedDesktopA11yGap::UpToDate => {
+            return LinuxDesktopA11yRepairOutcome::UpToDate;
+        }
+        LinuxManagedDesktopA11yGap::NeedsRepair(plan) => plan,
+    };
+
+    if !hooks.is_privileged() {
+        return LinuxDesktopA11yRepairOutcome::Unprivileged;
+    }
+
+    let prev_state = hooks.read_state();
+    if prev_state.repaired_version == Some(LINUX_DESKTOP_A11Y_VERSION) {
+        return LinuxDesktopA11yRepairOutcome::AlreadyRepaired;
+    }
+
+    let prev_attempts = if prev_state.target_version == Some(LINUX_DESKTOP_A11Y_VERSION) {
+        prev_state.attempts
+    } else {
+        0
+    };
+    if prev_attempts >= LINUX_DESKTOP_A11Y_MAX_ATTEMPTS {
+        return LinuxDesktopA11yRepairOutcome::CapReached;
+    }
+
+    let now_ms = hooks.now_ms();
+    if prev_attempts > 0 {
+        if let Some(last_attempt_at_ms) = prev_state.last_attempt_at_ms {
+            let backoff = linux_desktop_a11y_retry_backoff_ms(prev_attempts);
+            let elapsed = now_ms.saturating_sub(last_attempt_at_ms);
+            if elapsed < backoff {
+                return LinuxDesktopA11yRepairOutcome::RetryWait {
+                    remaining_ms: backoff - elapsed,
+                };
+            }
+        }
+    }
+
+    if !hooks.is_idle_for_repair().await {
+        return LinuxDesktopA11yRepairOutcome::ActiveSession;
+    }
+
+    let rendered_script = if plan.needs_session_script_update {
+        match render_managed_desktop_session_script(
+            &plan.config.display,
+            &plan.config.target_home,
+            &plan.config.runtime_dir_name,
+        ) {
+            Ok(s) => Some(s),
+            Err(detail) => {
+                return LinuxDesktopA11yRepairOutcome::InvalidConfig(detail);
+            }
+        }
+    } else {
+        None
+    };
+
+    let attempt_num = prev_attempts.saturating_add(1);
+    let in_progress_state = LinuxDesktopA11yRepairState {
+        repaired_version: None,
+        target_version: Some(LINUX_DESKTOP_A11Y_VERSION),
+        attempts: attempt_num,
+        last_attempt_at_ms: Some(now_ms),
+        last_reason: Some("in_progress".to_string()),
+    };
+    if let Err(detail) = hooks.write_state(&in_progress_state) {
+        return LinuxDesktopA11yRepairOutcome::Failed {
+            reason: "write_state_failed",
+            detail,
+        };
+    }
+
+    let record_failure = |reason: &'static str, detail: String| {
+        let fail_state = LinuxDesktopA11yRepairState {
+            repaired_version: None,
+            target_version: Some(LINUX_DESKTOP_A11Y_VERSION),
+            attempts: attempt_num,
+            last_attempt_at_ms: Some(now_ms),
+            last_reason: Some(format!("{reason}: {detail}")),
+        };
+        let _ = hooks.write_state(&fail_state);
+        LinuxDesktopA11yRepairOutcome::Failed { reason, detail }
+    };
+
+    if plan.missing_at_spi_launcher {
+        let Some(pkg_mgr) = hooks.detect_package_manager() else {
+            return record_failure(
+                "unsupported_pkg_mgr",
+                "no apt-get/dnf/yum found for at-spi2-core install".to_string(),
+            );
+        };
+        if let Err(detail) = hooks.install_at_spi2_packages(pkg_mgr).await {
+            return record_failure("install_at_spi2_failed", detail);
+        }
+    }
+
+    if let Some(script_text) = rendered_script {
+        if let Err(detail) = hooks.write_session_script(&script_text).await {
+            return record_failure("write_session_script_failed", detail);
+        }
+    }
+
+    if plan.needs_session_restart {
+        let Some(_rd_guard) = hooks.try_acquire_restart_fence().await else {
+            // An interactive RD or OCU session became active during step 1/2: do not interrupt it
+            // and do not penalize the 3-attempt failure budget.
+            let deferred_state = LinuxDesktopA11yRepairState {
+                repaired_version: None,
+                target_version: Some(LINUX_DESKTOP_A11Y_VERSION),
+                attempts: prev_attempts,
+                last_attempt_at_ms: prev_state.last_attempt_at_ms,
+                last_reason: Some("active_session_deferred".to_string()),
+            };
+            let _ = hooks.write_state(&deferred_state);
+            return LinuxDesktopA11yRepairOutcome::ActiveSession;
+        };
+
+        if let Err(detail) = hooks.restart_session_service().await {
+            return record_failure("restart_session_failed", detail);
+        }
+        if let Err(detail) = hooks
+            .wait_for_bus_socket(&plan.bus_socket_path, plan.config.target_user.as_deref())
+            .await
+        {
+            return record_failure("bus_socket_timeout", detail);
+        }
+        hooks.on_service_restarted();
+    }
+
+    let done_state = LinuxDesktopA11yRepairState {
+        repaired_version: Some(LINUX_DESKTOP_A11Y_VERSION),
+        target_version: Some(LINUX_DESKTOP_A11Y_VERSION),
+        attempts: attempt_num,
+        last_attempt_at_ms: Some(now_ms),
+        last_reason: Some("repaired".to_string()),
+    };
+    let _ = hooks.write_state(&done_state);
+
+    LinuxDesktopA11yRepairOutcome::Repaired {
+        restarted_service: plan.needs_session_restart,
+    }
+}
+
+/// Fast non-blocking status precheck for OCU error handling: avoids spawning package managers
+/// inside an OCU request timeout and reveals whether the retry cap has already been reached.
+pub fn peek_linux_desktop_a11y_repair_eligibility(state_dir: &Path) -> LinuxDesktopA11yRepairEligibility {
+    if !cfg!(target_os = "linux") {
+        return LinuxDesktopA11yRepairEligibility::NotApplicable;
+    }
+    if !is_linux_root_user() {
+        return LinuxDesktopA11yRepairEligibility::NotApplicable;
+    }
+    let gap = detect_managed_linux_desktop_a11y_gap();
+    let LinuxManagedDesktopA11yGap::NeedsRepair(_) = gap else {
+        return LinuxDesktopA11yRepairEligibility::NotApplicable;
+    };
+    let state = read_linux_desktop_a11y_repair_state(&resolve_linux_desktop_a11y_repair_state_path(
+        state_dir,
+    ));
+    if state.repaired_version == Some(LINUX_DESKTOP_A11Y_VERSION) {
+        return LinuxDesktopA11yRepairEligibility::AlreadyRepaired;
+    }
+    let attempts = if state.target_version == Some(LINUX_DESKTOP_A11Y_VERSION) {
+        state.attempts
+    } else {
+        0
+    };
+    if attempts >= LINUX_DESKTOP_A11Y_MAX_ATTEMPTS {
+        return LinuxDesktopA11yRepairEligibility::CapReached {
+            last_reason: state.last_reason,
+            manual_hint: get_at_spi_manual_repair_command(detect_linux_package_manager()),
+        };
+    }
+    LinuxDesktopA11yRepairEligibility::Eligible
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinuxDesktopA11yRepairEligibility {
+    NotApplicable,
+    AlreadyRepaired,
+    CapReached {
+        last_reason: Option<String>,
+        manual_hint: String,
+    },
+    Eligible,
+}
+
+pub fn get_at_spi_manual_repair_command(pkg_mgr: Option<LinuxPackageManager>) -> String {
+    match pkg_mgr {
+        Some(LinuxPackageManager::Dnf) => {
+            "sudo dnf install -y at-spi2-core at-spi2-atk && sudo systemctl restart imcodes-desktop-session.service".to_string()
+        }
+        Some(LinuxPackageManager::Yum) => {
+            "sudo yum install -y at-spi2-core at-spi2-atk && sudo systemctl restart imcodes-desktop-session.service".to_string()
+        }
+        Some(LinuxPackageManager::Apt) | None => {
+            "sudo apt-get update && sudo apt-get install -y at-spi2-core libatk-adaptor && sudo systemctl restart imcodes-desktop-session.service".to_string()
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub struct RealLinuxDesktopA11yRepairHooks {
+    pub state_dir: PathBuf,
+    pub bridge: Arc<dyn RemoteDesktopBridge>,
+    pub coord: Arc<LinuxDesktopA11yCoordination>,
+    pub paths: LinuxDesktopInspectPaths,
+}
+
+#[cfg(target_os = "linux")]
+impl RealLinuxDesktopA11yRepairHooks {
+    async fn run_cmd(program: &str, args: &[&str], timeout: Duration) -> Result<(), String> {
+        let res = run_supervised_tail_command(
+            std::ffi::OsString::from(program),
+            args.iter().map(std::ffi::OsString::from).collect(),
+            Some(("DEBIAN_FRONTEND".to_string(), "noninteractive".to_string())),
+            timeout,
+            OUTPUT_TAIL_BYTES,
+            WorkerInstallCancelContext::never(),
+        )
+        .await;
+        if res.code == 0 {
+            Ok(())
+        } else {
+            Err(format!("exit={} out={}", res.code, res.output.trim()))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxDesktopA11yRepairHooks for RealLinuxDesktopA11yRepairHooks {
+    fn is_linux(&self) -> bool {
+        true
+    }
+
+    fn is_privileged(&self) -> bool {
+        is_linux_root_user()
+    }
+
+    fn now_ms(&self) -> u64 {
+        now_epoch_ms()
+    }
+
+    fn detect_gap(&self) -> LinuxManagedDesktopA11yGap {
+        detect_managed_linux_desktop_a11y_gap_with(&self.paths, &RealLinuxDesktopEnvironmentProbe)
+    }
+
+    fn detect_package_manager(&self) -> Option<LinuxPackageManager> {
+        detect_linux_package_manager()
+    }
+
+    fn read_state(&self) -> LinuxDesktopA11yRepairState {
+        let p = resolve_linux_desktop_a11y_repair_state_path(&self.state_dir);
+        read_linux_desktop_a11y_repair_state(&p)
+    }
+
+    fn write_state(&self, state: &LinuxDesktopA11yRepairState) -> Result<(), String> {
+        let p = resolve_linux_desktop_a11y_repair_state_path(&self.state_dir);
+        write_linux_desktop_a11y_repair_state(&p, state)
+    }
+
+    fn is_idle_for_repair(&self) -> A11yBoxFuture<'_, bool> {
+        Box::pin(async move {
+            if !self.coord.is_ocu_idle() {
+                return false;
+            }
+            if self.bridge.is_upgrade_blocked() {
+                return false;
+            }
+            self.bridge
+                .try_run_when_idle_sync(Box::new(|| Ok(())))
+                .await
+                .is_ok()
+        })
+    }
+
+    fn try_acquire_restart_fence(&self) -> A11yBoxFuture<'_, Option<RdIdleCommitGuard>> {
+        Box::pin(async move {
+            if !self.coord.is_ocu_idle() {
+                return None;
+            }
+            if self
+                .bridge
+                .try_run_when_idle_sync(Box::new(|| Ok(())))
+                .await
+                .is_err()
+            {
+                return None;
+            }
+            if !self.bridge.try_begin_node_upgrade_commit() {
+                return None;
+            }
+            if !self.coord.is_ocu_idle() {
+                self.bridge.end_node_upgrade_commit();
+                return None;
+            }
+            let bridge = Arc::clone(&self.bridge);
+            Some(RdIdleCommitGuard::new(move || {
+                bridge.end_node_upgrade_commit();
+            }))
+        })
+    }
+
+    fn install_at_spi2_packages(
+        &self,
+        pkg_mgr: LinuxPackageManager,
+    ) -> A11yBoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            match pkg_mgr {
+                LinuxPackageManager::Apt => {
+                    let _ = Self::run_cmd(
+                        "apt-get",
+                        &["update", "-qq"],
+                        LINUX_DESKTOP_A11Y_INSTALL_TIMEOUT,
+                    )
+                    .await;
+                    Self::run_cmd(
+                        "apt-get",
+                        &[
+                            "install",
+                            "-y",
+                            "-qq",
+                            "-o",
+                            "DPkg::Lock::Timeout=60",
+                            "at-spi2-core",
+                        ],
+                        LINUX_DESKTOP_A11Y_INSTALL_TIMEOUT,
+                    )
+                    .await?;
+                    for opt in [
+                        "libatk-adaptor",
+                        "libatk-bridge2.0-0",
+                        "libatk-bridge2.0-0t64",
+                        "dbus",
+                        "dbus-daemon",
+                    ] {
+                        let _ = Self::run_cmd(
+                            "apt-get",
+                            &["install", "-y", "-qq", "-o", "DPkg::Lock::Timeout=60", opt],
+                            LINUX_DESKTOP_A11Y_INSTALL_TIMEOUT,
+                        )
+                        .await;
+                    }
+                }
+                LinuxPackageManager::Dnf | LinuxPackageManager::Yum => {
+                    let bin = match pkg_mgr {
+                        LinuxPackageManager::Dnf => "dnf",
+                        LinuxPackageManager::Yum => "yum",
+                        LinuxPackageManager::Apt => unreachable!(),
+                    };
+                    Self::run_cmd(
+                        bin,
+                        &["install", "-y", "-q", "at-spi2-core"],
+                        LINUX_DESKTOP_A11Y_INSTALL_TIMEOUT,
+                    )
+                    .await?;
+                    for opt in ["at-spi2-atk", "dbus-daemon", "dbus"] {
+                        let _ = Self::run_cmd(
+                            bin,
+                            &["install", "-y", "-q", opt],
+                            LINUX_DESKTOP_A11Y_INSTALL_TIMEOUT,
+                        )
+                        .await;
+                    }
+                }
+            }
+            if default_find_at_spi_bus_launcher().is_none() {
+                return Err("at-spi-bus-launcher still missing after package install".to_string());
+            }
+            Ok(())
+        })
+    }
+
+    fn write_session_script(&self, content: &str) -> A11yBoxFuture<'_, Result<(), String>> {
+        let script_path = self.paths.session_script_path.clone();
+        let owned = content.to_string();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                atomic_replace_managed_desktop_session_script(&script_path, &owned)
+            })
+            .await
+            .map_err(|e| format!("write_session_script_join:{e}"))?
+        })
+    }
+
+    fn restart_session_service(&self) -> A11yBoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            Self::run_cmd(
+                "systemctl",
+                &["restart", "imcodes-desktop-session.service"],
+                LINUX_DESKTOP_A11Y_RESTART_TIMEOUT,
+            )
+            .await
+        })
+    }
+
+    fn wait_for_bus_socket(
+        &self,
+        bus_socket_path: &Path,
+        expected_user: Option<&str>,
+    ) -> A11yBoxFuture<'_, Result<(), String>> {
+        let bus_path = bus_socket_path.to_path_buf();
+        let expected_uid = expected_user
+            .and_then(|u| crate::user_context::lookup_unix_user(u).ok().map(|p| p.uid));
+        Box::pin(async move {
+            let deadline = tokio::time::Instant::now() + LINUX_DESKTOP_A11Y_BUS_WAIT_TIMEOUT;
+            loop {
+                if is_safe_bus_unix_socket(&bus_path, expected_uid) {
+                    return Ok(());
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "bus socket did not appear at {} within {:?}",
+                        bus_path.display(),
+                        LINUX_DESKTOP_A11Y_BUS_WAIT_TIMEOUT
+                    ));
+                }
+                tokio::time::sleep(LINUX_DESKTOP_A11Y_BUS_WAIT_POLL).await;
+            }
+        })
+    }
+
+    fn on_service_restarted(&self) {
+        self.coord.bump_bus_epoch();
+    }
+
+    fn sleep(&self, ms: u64) -> A11yBoxFuture<'_, ()> {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub async fn run_linux_desktop_a11y_repair_once(
+    state_dir: PathBuf,
+    bridge: Arc<dyn RemoteDesktopBridge>,
+    coord: Arc<LinuxDesktopA11yCoordination>,
+    shutdown_rx: Option<&watch::Receiver<bool>>,
+) -> LinuxDesktopA11yRepairOutcome {
+    let _single_flight = coord.repair_lock.lock().await;
+    let hooks = RealLinuxDesktopA11yRepairHooks {
+        state_dir,
+        bridge,
+        coord: Arc::clone(&coord),
+        paths: LinuxDesktopInspectPaths::default(),
+    };
+    repair_managed_linux_desktop_a11y_with(&hooks, shutdown_rx).await
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn run_linux_desktop_a11y_repair_once(
+    _state_dir: PathBuf,
+    _bridge: Arc<dyn RemoteDesktopBridge>,
+    _coord: Arc<LinuxDesktopA11yCoordination>,
+    _shutdown_rx: Option<&watch::Receiver<bool>>,
+) -> LinuxDesktopA11yRepairOutcome {
+    LinuxDesktopA11yRepairOutcome::UnsupportedPlatform
+}
+
+pub fn should_spawn_linux_desktop_a11y_repair_task(
+    is_linux: bool,
+    imcodes_home: Option<&str>,
+    skip_flag: Option<&str>,
+) -> bool {
+    is_linux
+        && imcodes_home.is_none_or(|v| v.trim().is_empty())
+        && skip_flag.is_none_or(|v| v.trim() != "1")
+}
+
+pub fn next_linux_desktop_a11y_delay_ms(outcome: &LinuxDesktopA11yRepairOutcome) -> u64 {
+    match outcome {
+        LinuxDesktopA11yRepairOutcome::ActiveSession | LinuxDesktopA11yRepairOutcome::Failed { .. } => {
+            LINUX_DESKTOP_A11Y_PENDING_INTERVAL_MS
+        }
+        LinuxDesktopA11yRepairOutcome::RetryWait { remaining_ms } => {
+            (*remaining_ms).clamp(1_000, LINUX_DESKTOP_A11Y_SETTLED_INTERVAL_MS)
+        }
+        _ => LINUX_DESKTOP_A11Y_SETTLED_INTERVAL_MS,
+    }
+}
+
+async fn run_linux_desktop_a11y_scheduler_loop(
+    state_dir: PathBuf,
+    bridge: Arc<dyn RemoteDesktopBridge>,
+    coord: Arc<LinuxDesktopA11yCoordination>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    initial_delay_ms: u64,
+) {
+    if *shutdown_rx.borrow() {
+        return;
+    }
+    let interrupted = tokio::select! {
+        changed = shutdown_rx.changed() => changed.is_err() || *shutdown_rx.borrow(),
+        _ = tokio::time::sleep(Duration::from_millis(initial_delay_ms)) => *shutdown_rx.borrow(),
+    };
+    if interrupted {
+        return;
+    }
+
+    let mut last_logged = String::new();
+    loop {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        let outcome = run_linux_desktop_a11y_repair_once(
+            state_dir.clone(),
+            Arc::clone(&bridge),
+            Arc::clone(&coord),
+            Some(&shutdown_rx),
+        )
+        .await;
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        let tag = outcome.as_str().to_string();
+        if tag != last_logged
+            || matches!(
+                outcome,
+                LinuxDesktopA11yRepairOutcome::Repaired { .. }
+                    | LinuxDesktopA11yRepairOutcome::Failed { .. }
+            )
+        {
+            match &outcome {
+                LinuxDesktopA11yRepairOutcome::NotManagedDesktop
+                | LinuxDesktopA11yRepairOutcome::UpToDate
+                | LinuxDesktopA11yRepairOutcome::AlreadyRepaired
+                | LinuxDesktopA11yRepairOutcome::UnsupportedPlatform => {}
+                LinuxDesktopA11yRepairOutcome::Repaired { restarted_service } => eprintln!(
+                    "imcodes-edge: linux_desktop_a11y_repair outcome=repaired restarted_service={restarted_service}"
+                ),
+                LinuxDesktopA11yRepairOutcome::Failed { reason, detail } => eprintln!(
+                    "imcodes-edge: linux_desktop_a11y_repair outcome=failed reason={reason} detail={detail}"
+                ),
+                other => eprintln!(
+                    "imcodes-edge: linux_desktop_a11y_repair outcome={}",
+                    other.as_str()
+                ),
+            }
+            last_logged = tag;
+        }
+
+        let delay_ms = next_linux_desktop_a11y_delay_ms(&outcome);
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return;
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+        }
+    }
+}
+
+pub fn spawn_linux_desktop_a11y_repair_task(
+    cfg: EdgeConfig,
+    bridge: Arc<dyn RemoteDesktopBridge>,
+    coord: Arc<LinuxDesktopA11yCoordination>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let imcodes_home = std::env::var(crate::macos_privacy::IMCODES_HOME_ENV).ok();
+    let skip_flag = std::env::var(IMCODES_SKIP_LINUX_DESKTOP_A11Y_REPAIR_ENV).ok();
+    if !should_spawn_linux_desktop_a11y_repair_task(
+        cfg!(target_os = "linux"),
+        imcodes_home.as_deref(),
+        skip_flag.as_deref(),
+    ) {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Some(tokio::spawn(run_linux_desktop_a11y_scheduler_loop(
+            cfg.state_dir,
+            bridge,
+            coord,
+            shutdown_rx,
+            LINUX_DESKTOP_A11Y_INITIAL_DELAY_MS,
+        )))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (cfg, bridge, coord, shutdown_rx);
+        None
+    }
 }
 
 #[cfg(test)]
@@ -1471,5 +2960,528 @@ zero_gid:x:1004:0:zg:/home/zg:/bin/bash
             !td.exists(),
             "temp dir must be removed on bounded scope exit"
         );
+    }
+
+    struct MockEnvProbe {
+        existing_files: std::collections::HashMap<PathBuf, String>,
+        dirs: HashSet<PathBuf>,
+        symlinks: HashSet<PathBuf>,
+        sockets: HashMap<PathBuf, u32>,
+        launcher: Option<PathBuf>,
+        service_active: bool,
+        passwd_homes: HashMap<String, (u32, String)>,
+    }
+
+    impl Default for MockEnvProbe {
+        fn default() -> Self {
+            Self {
+                existing_files: HashMap::new(),
+                dirs: HashSet::new(),
+                symlinks: HashSet::new(),
+                sockets: HashMap::new(),
+                launcher: None,
+                service_active: false,
+                passwd_homes: HashMap::new(),
+            }
+        }
+    }
+
+    use std::collections::HashMap;
+
+    impl LinuxDesktopEnvironmentProbe for MockEnvProbe {
+        fn inspect_path(&self, path: &Path) -> SafePathKind {
+            if self.symlinks.contains(path) {
+                return SafePathKind::Unsafe;
+            }
+            if self.sockets.contains_key(path) {
+                return SafePathKind::Socket;
+            }
+            if self.existing_files.contains_key(path) {
+                return SafePathKind::RegularFile;
+            }
+            if self.dirs.contains(path) {
+                return SafePathKind::Directory;
+            }
+            SafePathKind::Missing
+        }
+
+        fn read_file(&self, path: &Path) -> Result<String, String> {
+            if self.symlinks.contains(path) {
+                return Err("symlink_forbidden".to_string());
+            }
+            self.existing_files
+                .get(path)
+                .cloned()
+                .ok_or_else(|| "not_found".to_string())
+        }
+
+        fn find_at_spi_launcher(&self) -> Option<PathBuf> {
+            self.launcher.clone()
+        }
+
+        fn is_session_service_active(&self) -> bool {
+            self.service_active
+        }
+
+        fn is_bus_socket_ready(&self, socket_path: &Path, expected_uid: Option<u32>) -> bool {
+            if self.symlinks.contains(socket_path) {
+                return false;
+            }
+            match self.sockets.get(socket_path) {
+                Some(&uid) => expected_uid.is_none_or(|exp| exp == uid),
+                None => false,
+            }
+        }
+
+        fn lookup_user_home_and_uid(&self, username: &str) -> Option<(u32, String)> {
+            self.passwd_homes.get(username).cloned()
+        }
+    }
+
+    fn test_paths() -> LinuxDesktopInspectPaths {
+        LinuxDesktopInspectPaths::default()
+    }
+
+    const LEGACY_SESSION_SCRIPT: &str = "\
+#!/usr/bin/env bash
+set -euo pipefail
+export DISPLAY=\":98\"
+export HOME=\"/home/customuser\"
+export XDG_SESSION_TYPE=\"x11\"
+export XDG_DATA_DIRS=\"${XDG_DATA_DIRS:-/usr/local/share:/usr/share}:/var/lib/snapd/desktop:/var/lib/flatpak/exports/share\"
+export XDG_RUNTIME_DIR=\"${XDG_RUNTIME_DIR:-/run/imcodes-desktop}\"
+
+exec dbus-launch --exit-with-session bash -c '
+  pulseaudio --start --exit-idle-time=-1 2>/dev/null || true
+  exec startxfce4
+'
+";
+
+    const SAMPLE_SESSION_UNIT: &str = "\
+[Unit]
+Description=IM.codes desktop session (XFCE) on :98
+
+[Service]
+Type=simple
+User=customuser
+Group=customuser
+RuntimeDirectory=imcodes-desktop
+RuntimeDirectoryMode=0700
+ExecStart=/usr/local/lib/imcodes/imcodes-desktop-session.sh
+";
+
+    const SAMPLE_XVFB_UNIT: &str = "\
+[Service]
+ExecStart=/usr/bin/Xvfb :98 -screen 0 1600x900x24 -nolisten tcp -ac
+";
+
+    #[test]
+    fn detector_distinguishes_unmanaged_legacy_and_uptodate_managed_desktops() {
+        let paths = test_paths();
+
+        // 1. Unmanaged standard Linux desktop (no /usr/local/lib/imcodes/imcodes-desktop-session.sh)
+        let unmanaged = MockEnvProbe {
+            dirs: [PathBuf::from("/usr/local/lib/imcodes")].into_iter().collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            detect_managed_linux_desktop_a11y_gap_with(&paths, &unmanaged),
+            LinuxManagedDesktopA11yGap::NotManagedDesktop
+        );
+
+        // 2. Legacy managed desktop (missing AT-SPI2 / a11y version marker / fixed D-Bus / launcher / socket)
+        let mut legacy = MockEnvProbe {
+            dirs: [PathBuf::from("/usr/local/lib/imcodes")].into_iter().collect(),
+            service_active: true,
+            ..Default::default()
+        };
+        legacy
+            .existing_files
+            .insert(paths.session_script_path.clone(), LEGACY_SESSION_SCRIPT.to_string());
+        legacy
+            .existing_files
+            .insert(paths.display_marker_path.clone(), ":98\n".to_string());
+        legacy
+            .existing_files
+            .insert(paths.session_service_path.clone(), SAMPLE_SESSION_UNIT.to_string());
+        legacy
+            .existing_files
+            .insert(paths.xvfb_service_path.clone(), SAMPLE_XVFB_UNIT.to_string());
+        legacy
+            .passwd_homes
+            .insert("customuser".to_string(), (1005, "/home/customuser".to_string()));
+
+        let gap = detect_managed_linux_desktop_a11y_gap_with(&paths, &legacy);
+        let LinuxManagedDesktopA11yGap::NeedsRepair(plan) = gap else {
+            panic!("expected NeedsRepair, got {gap:?}");
+        };
+        assert!(plan.missing_at_spi_launcher);
+        assert!(plan.needs_session_script_update);
+        assert!(plan.needs_session_restart);
+        assert_eq!(plan.config.display, ":98");
+        assert_eq!(plan.config.target_user.as_deref(), Some("customuser"));
+        assert_eq!(plan.config.target_home, "/home/customuser");
+        assert_eq!(plan.config.runtime_dir_name, "imcodes-desktop");
+        assert_eq!(plan.config.resolution.as_deref(), Some("1600x900x24"));
+        assert_eq!(plan.bus_socket_path, PathBuf::from("/run/imcodes-desktop/bus"));
+
+        // 3. Up-to-date AT-SPI2 managed desktop -> UpToDate
+        let rendered =
+            render_managed_desktop_session_script(":98", "/home/customuser", "imcodes-desktop")
+                .expect("render session script");
+        let mut upto = legacy;
+        upto.existing_files.insert(paths.session_script_path.clone(), rendered);
+        upto.launcher = Some(PathBuf::from("/usr/libexec/at-spi-bus-launcher"));
+        upto.sockets
+            .insert(PathBuf::from("/run/imcodes-desktop/bus"), 1005);
+        assert_eq!(
+            detect_managed_linux_desktop_a11y_gap_with(&paths, &upto),
+            LinuxManagedDesktopA11yGap::UpToDate
+        );
+
+        // 4. Up-to-date script + launcher, service active, ONLY bus socket missing -> NeedsRepair (restart only)
+        upto.sockets.clear();
+        let socket_gap = detect_managed_linux_desktop_a11y_gap_with(&paths, &upto);
+        let LinuxManagedDesktopA11yGap::NeedsRepair(restart_plan) = socket_gap else {
+            panic!("expected NeedsRepair when bus socket missing while active, got {socket_gap:?}");
+        };
+        assert!(!restart_plan.missing_at_spi_launcher);
+        assert!(!restart_plan.needs_session_script_update);
+        assert!(restart_plan.needs_session_restart);
+
+        // 5. Symlinked session script -> UnsafePath
+        let mut sym = upto;
+        sym.symlinks.insert(paths.session_script_path.clone());
+        assert!(matches!(
+            detect_managed_linux_desktop_a11y_gap_with(&paths, &sym),
+            LinuxManagedDesktopA11yGap::UnsafePath {
+                reason: "session_script_unsafe",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn rendered_session_script_preserves_custom_config_and_passes_bash_syntax() {
+        let rendered =
+            render_managed_desktop_session_script(":97", "/home/alice_desk", "imcodes-desktop")
+                .expect("render script");
+        assert!(script_has_required_a11y_and_bus_support(&rendered));
+        assert!(rendered.contains("export DISPLAY=\":97\""));
+        assert!(rendered.contains("export HOME=\"/home/alice_desk\""));
+        assert!(rendered.contains("/run/imcodes-desktop"));
+        assert!(rendered.contains("# $DISPLAY_NUM is already up"));
+        assert!(!rendered.contains("export DISPLAY=\"$DISPLAY_NUM\""));
+        assert!(!rendered.contains("export HOME=\"$TARGET_HOME\""));
+        assert!(!rendered.contains("$RUNTIME_DIR_NAME"));
+        assert!(!rendered.contains("\\${XDG_RUNTIME_DIR}"));
+        assert!(rendered.contains("${XDG_RUNTIME_DIR}/bus"));
+
+        // Invalid custom inputs fail closed
+        assert!(render_managed_desktop_session_script("97", "/home/alice", "imcodes-desktop").is_err());
+        assert!(render_managed_desktop_session_script(":97", "relative/home", "imcodes-desktop").is_err());
+        assert!(render_managed_desktop_session_script(":97", "/home/alice\"$(id)", "imcodes-desktop").is_err());
+        assert!(render_managed_desktop_session_script(":97", "/home/alice", "../bad").is_err());
+
+        // If bash is available on host, syntax-check the rendered script (`bash -n`).
+        if let Ok(status) = std::process::Command::new("bash")
+            .arg("-n")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin.write_all(rendered.as_bytes())?;
+                }
+                child.wait()
+            })
+        {
+            assert!(status.success(), "rendered script failed `bash -n` syntax check");
+        }
+    }
+
+    #[test]
+    fn atomic_replace_rejects_symlinks_and_preserves_0755_permissions() {
+        let dir = TempDirGuard::create_private("imcodes_a11y_atomic_").unwrap();
+        let target = dir.path().join("imcodes-desktop-session.sh");
+        let decoy = dir.path().join("decoy.txt");
+        std::fs::write(&decoy, "decoy").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&decoy, &target).unwrap();
+            let err = atomic_replace_managed_desktop_session_script(&target, "#!/bin/bash\n")
+                .unwrap_err();
+            assert!(err.contains("unsafe_or_missing"), "unexpected err: {err}");
+            assert_eq!(std::fs::read_to_string(&decoy).unwrap(), "decoy");
+            std::fs::remove_file(&target).unwrap();
+        }
+
+        // Regular existing file is atomically replaced with 0755
+        std::fs::write(&target, "#!/bin/bash\nold\n").unwrap();
+        atomic_replace_managed_desktop_session_script(&target, "#!/bin/bash\nnew\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "#!/bin/bash\nnew\n");
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+
+        // State JSON write/read also rejects symlinks
+        #[cfg(unix)]
+        {
+            let state_link = dir.path().join("state.json");
+            std::os::unix::fs::symlink(&decoy, &state_link).unwrap();
+            assert!(write_linux_desktop_a11y_repair_state(
+                &state_link,
+                &LinuxDesktopA11yRepairState::default()
+            )
+            .is_err());
+            assert_eq!(std::fs::read_to_string(&decoy).unwrap(), "decoy");
+        }
+    }
+
+    struct MockRepairHooks {
+        is_linux: bool,
+        is_privileged: bool,
+        now_ms: std::sync::atomic::AtomicU64,
+        gap: Mutex<LinuxManagedDesktopA11yGap>,
+        pkg_mgr: Option<LinuxPackageManager>,
+        state: Mutex<LinuxDesktopA11yRepairState>,
+        idle: std::sync::atomic::AtomicBool,
+        fence_idle: std::sync::atomic::AtomicBool,
+        install_result: Mutex<Result<(), String>>,
+        write_result: Mutex<Result<(), String>>,
+        restart_result: Mutex<Result<(), String>>,
+        wait_bus_result: Mutex<Result<(), String>>,
+        install_calls: std::sync::atomic::AtomicUsize,
+        write_calls: std::sync::atomic::AtomicUsize,
+        restart_calls: std::sync::atomic::AtomicUsize,
+        restarted_callbacks: std::sync::atomic::AtomicUsize,
+        written_script: Mutex<Option<String>>,
+    }
+
+    impl MockRepairHooks {
+        fn new_legacy() -> Self {
+            Self {
+                is_linux: true,
+                is_privileged: true,
+                now_ms: std::sync::atomic::AtomicU64::new(10_000_000),
+                gap: Mutex::new(LinuxManagedDesktopA11yGap::NeedsRepair(
+                    LinuxDesktopA11yRepairPlan {
+                        config: ManagedLinuxDesktopConfig {
+                            display: ":98".to_string(),
+                            target_user: Some("customuser".to_string()),
+                            target_home: "/home/customuser".to_string(),
+                            runtime_dir_name: "imcodes-desktop".to_string(),
+                            resolution: Some("1600x900x24".to_string()),
+                        },
+                        missing_at_spi_launcher: true,
+                        needs_session_script_update: true,
+                        needs_session_restart: true,
+                        bus_socket_path: PathBuf::from("/run/imcodes-desktop/bus"),
+                    },
+                )),
+                pkg_mgr: Some(LinuxPackageManager::Apt),
+                state: Mutex::new(LinuxDesktopA11yRepairState::default()),
+                idle: std::sync::atomic::AtomicBool::new(true),
+                fence_idle: std::sync::atomic::AtomicBool::new(true),
+                install_result: Mutex::new(Ok(())),
+                write_result: Mutex::new(Ok(())),
+                restart_result: Mutex::new(Ok(())),
+                wait_bus_result: Mutex::new(Ok(())),
+                install_calls: std::sync::atomic::AtomicUsize::new(0),
+                write_calls: std::sync::atomic::AtomicUsize::new(0),
+                restart_calls: std::sync::atomic::AtomicUsize::new(0),
+                restarted_callbacks: std::sync::atomic::AtomicUsize::new(0),
+                written_script: Mutex::new(None),
+            }
+        }
+    }
+
+    impl LinuxDesktopA11yRepairHooks for MockRepairHooks {
+        fn is_linux(&self) -> bool {
+            self.is_linux
+        }
+        fn is_privileged(&self) -> bool {
+            self.is_privileged
+        }
+        fn now_ms(&self) -> u64 {
+            self.now_ms.load(std::sync::atomic::Ordering::Acquire)
+        }
+        fn detect_gap(&self) -> LinuxManagedDesktopA11yGap {
+            self.gap.lock().unwrap().clone()
+        }
+        fn detect_package_manager(&self) -> Option<LinuxPackageManager> {
+            self.pkg_mgr
+        }
+        fn read_state(&self) -> LinuxDesktopA11yRepairState {
+            self.state.lock().unwrap().clone()
+        }
+        fn write_state(&self, state: &LinuxDesktopA11yRepairState) -> Result<(), String> {
+            *self.state.lock().unwrap() = state.clone();
+            Ok(())
+        }
+        fn is_idle_for_repair(&self) -> A11yBoxFuture<'_, bool> {
+            let idle = self.idle.load(std::sync::atomic::Ordering::Acquire);
+            Box::pin(async move { idle })
+        }
+        fn try_acquire_restart_fence(&self) -> A11yBoxFuture<'_, Option<RdIdleCommitGuard>> {
+            let fence_idle = self.fence_idle.load(std::sync::atomic::Ordering::Acquire);
+            Box::pin(async move { fence_idle.then(RdIdleCommitGuard::noop) })
+        }
+        fn install_at_spi2_packages(
+            &self,
+            _pkg_mgr: LinuxPackageManager,
+        ) -> A11yBoxFuture<'_, Result<(), String>> {
+            self.install_calls
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let res = self.install_result.lock().unwrap().clone();
+            Box::pin(async move { res })
+        }
+        fn write_session_script(&self, content: &str) -> A11yBoxFuture<'_, Result<(), String>> {
+            self.write_calls
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            *self.written_script.lock().unwrap() = Some(content.to_string());
+            let res = self.write_result.lock().unwrap().clone();
+            Box::pin(async move { res })
+        }
+        fn restart_session_service(&self) -> A11yBoxFuture<'_, Result<(), String>> {
+            self.restart_calls
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let res = self.restart_result.lock().unwrap().clone();
+            Box::pin(async move { res })
+        }
+        fn wait_for_bus_socket(
+            &self,
+            _bus_socket_path: &Path,
+            _expected_user: Option<&str>,
+        ) -> A11yBoxFuture<'_, Result<(), String>> {
+            let res = self.wait_bus_result.lock().unwrap().clone();
+            Box::pin(async move { res })
+        }
+        fn on_service_restarted(&self) {
+            self.restarted_callbacks
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        fn sleep(&self, _ms: u64) -> A11yBoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    #[tokio::test]
+    async fn repair_skips_unmanaged_defers_active_session_caps_retries_and_stays_idempotent() {
+        // 1. Unmanaged host -> zero changes, zero attempts
+        let unmanaged = MockRepairHooks::new_legacy();
+        *unmanaged.gap.lock().unwrap() = LinuxManagedDesktopA11yGap::NotManagedDesktop;
+        assert_eq!(
+            repair_managed_linux_desktop_a11y_with(&unmanaged, None).await,
+            LinuxDesktopA11yRepairOutcome::NotManagedDesktop
+        );
+        assert_eq!(unmanaged.install_calls.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert_eq!(unmanaged.write_calls.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert_eq!(unmanaged.restart_calls.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert_eq!(unmanaged.read_state().attempts, 0);
+
+        // 2. Active RD/OCU session -> defers WITHOUT consuming attempt cap
+        let active = MockRepairHooks::new_legacy();
+        active.idle.store(false, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            repair_managed_linux_desktop_a11y_with(&active, None).await,
+            LinuxDesktopA11yRepairOutcome::ActiveSession
+        );
+        assert_eq!(active.install_calls.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert_eq!(active.restart_calls.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert_eq!(active.read_state().attempts, 0);
+
+        // 3. Session arrives mid-install before systemctl restart -> does not restart & does not burn retry budget
+        let raced = MockRepairHooks::new_legacy();
+        raced.fence_idle.store(false, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            repair_managed_linux_desktop_a11y_with(&raced, None).await,
+            LinuxDesktopA11yRepairOutcome::ActiveSession
+        );
+        assert_eq!(raced.install_calls.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert_eq!(raced.write_calls.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert_eq!(raced.restart_calls.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert_eq!(raced.read_state().attempts, 0);
+        assert_eq!(
+            raced.read_state().last_reason.as_deref(),
+            Some("active_session_deferred")
+        );
+
+        // 4. Failure retry limit = 3 with exponential backoff + CapReached
+        let failing = MockRepairHooks::new_legacy();
+        *failing.install_result.lock().unwrap() = Err("dpkg_locked".to_string());
+        let r1 = repair_managed_linux_desktop_a11y_with(&failing, None).await;
+        assert!(matches!(r1, LinuxDesktopA11yRepairOutcome::Failed { reason: "install_at_spi2_failed", .. }));
+        assert_eq!(failing.read_state().attempts, 1);
+
+        // Too soon -> RetryWait (no extra install call)
+        assert!(matches!(
+            repair_managed_linux_desktop_a11y_with(&failing, None).await,
+            LinuxDesktopA11yRepairOutcome::RetryWait { .. }
+        ));
+        assert_eq!(failing.install_calls.load(std::sync::atomic::Ordering::Acquire), 1);
+
+        // After 5 min -> Attempt 2
+        failing.now_ms.fetch_add(LINUX_DESKTOP_A11Y_RETRY_BASE_MS, std::sync::atomic::Ordering::AcqRel);
+        let r2 = repair_managed_linux_desktop_a11y_with(&failing, None).await;
+        assert!(matches!(r2, LinuxDesktopA11yRepairOutcome::Failed { .. }));
+        assert_eq!(failing.read_state().attempts, 2);
+
+        // After +5 min (< 10 min) -> still RetryWait
+        failing.now_ms.fetch_add(LINUX_DESKTOP_A11Y_RETRY_BASE_MS, std::sync::atomic::Ordering::AcqRel);
+        assert!(matches!(
+            repair_managed_linux_desktop_a11y_with(&failing, None).await,
+            LinuxDesktopA11yRepairOutcome::RetryWait { .. }
+        ));
+
+        // After +10 min total -> Attempt 3
+        failing.now_ms.fetch_add(LINUX_DESKTOP_A11Y_RETRY_BASE_MS, std::sync::atomic::Ordering::AcqRel);
+        let r3 = repair_managed_linux_desktop_a11y_with(&failing, None).await;
+        assert!(matches!(r3, LinuxDesktopA11yRepairOutcome::Failed { .. }));
+        assert_eq!(failing.read_state().attempts, 3);
+        assert_eq!(failing.install_calls.load(std::sync::atomic::Ordering::Acquire), 3);
+
+        // 4th try -> CapReached forever for this version
+        failing.now_ms.fetch_add(100_000_000, std::sync::atomic::Ordering::AcqRel);
+        assert_eq!(
+            repair_managed_linux_desktop_a11y_with(&failing, None).await,
+            LinuxDesktopA11yRepairOutcome::CapReached
+        );
+        assert_eq!(failing.install_calls.load(std::sync::atomic::Ordering::Acquire), 3);
+
+        // 5. Full success + config preservation + idempotent skip on subsequent runs
+        let ok = MockRepairHooks::new_legacy();
+        assert_eq!(
+            repair_managed_linux_desktop_a11y_with(&ok, None).await,
+            LinuxDesktopA11yRepairOutcome::Repaired { restarted_service: true }
+        );
+        let written = ok.written_script.lock().unwrap().clone().unwrap();
+        assert!(written.contains("export DISPLAY=\":98\""));
+        assert!(written.contains("export HOME=\"/home/customuser\""));
+        assert_eq!(ok.restarted_callbacks.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert_eq!(
+            ok.read_state().repaired_version,
+            Some(LINUX_DESKTOP_A11Y_VERSION)
+        );
+        // Subsequent call skips idempotently even if gap was checked
+        assert_eq!(
+            repair_managed_linux_desktop_a11y_with(&ok, None).await,
+            LinuxDesktopA11yRepairOutcome::AlreadyRepaired
+        );
+        assert_eq!(ok.install_calls.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert_eq!(ok.write_calls.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert_eq!(ok.restart_calls.load(std::sync::atomic::Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn spawn_gate_honors_linux_imcodes_home_and_skip_env() {
+        assert!(should_spawn_linux_desktop_a11y_repair_task(true, None, None));
+        assert!(should_spawn_linux_desktop_a11y_repair_task(true, Some("  "), Some("0")));
+        assert!(!should_spawn_linux_desktop_a11y_repair_task(false, None, None));
+        assert!(!should_spawn_linux_desktop_a11y_repair_task(true, Some("/tmp/iso"), None));
+        assert!(!should_spawn_linux_desktop_a11y_repair_task(true, None, Some("1")));
     }
 }
