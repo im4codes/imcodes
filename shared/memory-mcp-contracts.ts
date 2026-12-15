@@ -22,6 +22,7 @@ import {
   MACHINE_LIST_MAX_ITEMS,
 } from './remote-exec.js';
 import {
+  COMPUTER_USE_DEFAULT_TIMEOUT_MS,
   COMPUTER_USE_DOC_TOPICS,
   COMPUTER_USE_DRAG_DURATION_MAX_MS,
   COMPUTER_USE_DRAG_DURATION_MIN_MS,
@@ -31,6 +32,7 @@ import {
   COMPUTER_USE_MULTI_MACHINE_DEFAULT_CONCURRENCY,
   COMPUTER_USE_MULTI_MACHINE_MAX_CONCURRENCY,
   COMPUTER_USE_MULTI_MACHINE_MAX_TARGETS,
+  COMPUTER_USE_SHELL_SESSION1_DEFAULT_TIMEOUT_MS,
   COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS,
   COMPUTER_USE_OUTCOMES,
   COMPUTER_USE_TOOLS,
@@ -1668,7 +1670,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL]: {
     name: MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL,
-    description: 'GUI/browser control (machine or machines[]). Never for shell/CLI (exec_remote/shell_session1). Pass nodeId/^^(nodeId) or local.',
+    description: 'GUI/browser control (machine or machines[]). Do not use GUI OCU for a shell/CLI/executable request (exec_remote/shell_session1). Helper failure does not mean the machine is unauthorized or uncontrollable. Pass nodeId/^^(nodeId) or local.',
     inputSchema: objectSchema({
       machine: stringSchema('nodeId, ^^(nodeId), or local.', { minLength: 1, maxLength: MACHINE_TARGET_MAX, pattern: MACHINE_TARGET_PATTERN.source }),
       machines: {
@@ -1680,7 +1682,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       },
       tool: stringSchema(`Method (${COMPUTER_USE_TOOLS.join(', ')}).`, { enum: [...COMPUTER_USE_TOOLS] }),
       arguments: { type: 'object', description: `JSON args (<= ${COMPUTER_USE_MAX_ARGUMENT_BYTES}B; drag ${COMPUTER_USE_DRAG_DURATION_MIN_MS}..${COMPUTER_USE_DRAG_DURATION_MAX_MS}ms).`, additionalProperties: true },
-      timeoutMs: numberSchema(`ms: GUI [${COMPUTER_USE_MIN_TIMEOUT_MS}..${COMPUTER_USE_MAX_TIMEOUT_MS}], shell [..${COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS}].`, { minimum: COMPUTER_USE_MIN_TIMEOUT_MS, maximum: COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS }),
+      timeoutMs: numberSchema(`Timeout ms: GUI/browser [${COMPUTER_USE_MIN_TIMEOUT_MS}, ${COMPUTER_USE_MAX_TIMEOUT_MS}] (default ${COMPUTER_USE_DEFAULT_TIMEOUT_MS}), shell_session1 [${COMPUTER_USE_MIN_TIMEOUT_MS}, ${COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS}] (default ${COMPUTER_USE_SHELL_SESSION1_DEFAULT_TIMEOUT_MS}).`, { minimum: COMPUTER_USE_MIN_TIMEOUT_MS, maximum: COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS }),
       maxConcurrency: numberSchema(`Workers 1..${COMPUTER_USE_MULTI_MACHINE_MAX_CONCURRENCY} (default ${COMPUTER_USE_MULTI_MACHINE_DEFAULT_CONCURRENCY}).`, { minimum: 1, maximum: COMPUTER_USE_MULTI_MACHINE_MAX_CONCURRENCY }),
       continueOnError: { type: 'boolean', description: 'Keep going on error.' },
     }, ['tool']),
