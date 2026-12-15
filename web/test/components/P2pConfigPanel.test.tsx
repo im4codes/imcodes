@@ -1996,4 +1996,85 @@ describe('P2pConfigPanel', () => {
       expect(values).toContain('deck_sub_worker');
     });
   });
+
+  describe('participant model & effort badge display', () => {
+    it('shows effective model and non-duplicate effort for main and sub-sessions, omitting empty badges', async () => {
+      render(
+          <P2pConfigPanel
+          sessions={[
+            {
+              name: 'deck_proj_w1',
+              agentType: 'claude-code-sdk',
+              state: 'running',
+              role: 'worker',
+              project: 'proj-a',
+              activeModel: 'claude-sonnet-4-6',
+              requestedModel: 'claude-opus-4-6',
+              effort: 'high',
+            },
+          ]}
+          subSessions={[
+            {
+              sessionName: 'deck_sub_ag',
+              type: 'agy-sdk',
+              label: 'ag-low',
+              state: 'idle',
+              parentSession: 'deck_proj_w1',
+              requestedModel: 'gemini-4-hydrogen-low',
+              effort: 'low',
+            },
+            {
+              sessionName: 'deck_sub_codex',
+              type: 'codex-sdk',
+              label: 'cx',
+              state: 'idle',
+              parentSession: 'deck_proj_w1',
+              modelDisplay: 'gpt-5.4-codex',
+              effort: 'auto',
+            },
+            {
+              sessionName: 'deck_sub_qwen',
+              type: 'qwen',
+              label: 'qw',
+              state: 'idle',
+              parentSession: 'deck_proj_w1',
+              qwenModel: 'qwen3-coder-plus',
+            },
+            {
+              sessionName: 'deck_sub_nomodel',
+              type: 'codex-sdk',
+              label: 'no-model-sub',
+              state: 'idle',
+              parentSession: 'deck_proj_w1',
+            },
+          ]}
+          onClose={vi.fn()}
+          onSave={vi.fn()}
+          daemonCapabilitySource={freshCapabilitySource()}
+        />,
+      );
+      await flush();
+
+      // Main session: activeModel wins over requestedModel + non-duplicate effort
+      const workerModel = screen.getByTestId('p2p-agent-model-deck_proj_w1');
+      expect(workerModel.textContent).toBe('claude-sonnet-4-6 · high');
+      expect(workerModel.getAttribute('title')).toBe('claude-sonnet-4-6 · high');
+
+      // Sub-session: model already ends with -low -> do NOT duplicate "· low"
+      const agModel = screen.getByTestId('p2p-agent-model-deck_sub_ag');
+      expect(agModel.textContent).toBe('gemini-4-hydrogen-low');
+
+      // Sub-session: effort=auto is omitted
+      const codexModel = screen.getByTestId('p2p-agent-model-deck_sub_codex');
+      expect(codexModel.textContent).toBe('gpt-5.4-codex');
+
+      // Sub-session: qwenModel fallback works
+      const qwenModel = screen.getByTestId('p2p-agent-model-deck_sub_qwen');
+      expect(qwenModel.textContent).toBe('qwen3-coder-plus');
+
+      // Sub-session with no model metadata: card renders, no empty model badge rendered
+      expect(screen.getByText('no-model-sub')).toBeTruthy();
+      expect(screen.queryByTestId('p2p-agent-model-deck_sub_nomodel')).toBeNull();
+    });
+  });
 });

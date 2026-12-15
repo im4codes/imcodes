@@ -18457,6 +18457,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           state: s.state,
           project: s.project,
           role: s.role,
+          label: s.label,
+          ccPreset: s.ccPreset,
+          qwenModel: s.qwenModel,
+          requestedModel: s.requestedModel,
+          activeModel: s.activeModel,
+          modelDisplay: s.modelDisplay,
+          effort: s.effort,
           executionTemplateEligible: s.executionTemplateEligible,
           executionTemplateIneligibleReason: s.executionTemplateIneligibleReason,
         }))}

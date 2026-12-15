@@ -52,6 +52,30 @@ import type {
   P2pContextReducerMode,
 } from '@shared/p2p-advanced.js';
 import { EXECUTION_CLONE_KIND } from '@shared/execution-clone.js';
+import { resolveEffectiveSessionModel } from '@shared/session-model.js';
+
+function formatParticipantModelLabel(session: {
+  activeModel?: string | null;
+  requestedModel?: string | null;
+  modelDisplay?: string | null;
+  qwenModel?: string | null;
+  ccPreset?: string | null;
+  ccPresetId?: string | null;
+  effort?: string | null;
+}): string | null {
+  const model = resolveEffectiveSessionModel(session, session.ccPreset, session.ccPresetId);
+  if (!model) return null;
+  const effort = session.effort?.trim();
+  if (!effort || effort.toLowerCase() === 'auto') {
+    return model;
+  }
+  const lowerModel = model.toLowerCase();
+  const lowerEffort = effort.toLowerCase();
+  if (lowerModel.endsWith(`-${lowerEffort}`) || lowerModel.endsWith(`(${lowerEffort})`)) {
+    return model;
+  }
+  return `${model} · ${effort}`;
+}
 
 interface SessionRow {
   name: string;
@@ -65,6 +89,7 @@ interface SessionRow {
   requestedModel?: string | null;
   activeModel?: string | null;
   modelDisplay?: string | null;
+  effort?: string | null;
   /** DAEMON-AUTHORITATIVE execution-template eligibility (optional; absent on
    *  legacy daemons). When present it overrides client-side recomputation. */
   executionTemplateEligible?: boolean;
@@ -82,6 +107,7 @@ interface SubSessionRow {
   activeModel?: string | null;
   modelDisplay?: string | null;
   qwenModel?: string | null;
+  effort?: string | null;
   executionCloneKind?: string | null;
   parentRunId?: string | null;
   /** DAEMON-AUTHORITATIVE execution-template eligibility (optional). */
@@ -511,7 +537,13 @@ export function P2pConfigPanel({
     }
     return activeSession;
   })();
-  const allEligible: Array<{ key: string; shortName: string; agentType: string; flavor: AgentFlavorFilter }> = [];
+  const allEligible: Array<{
+    key: string;
+    shortName: string;
+    agentType: string;
+    flavor: AgentFlavorFilter;
+    modelLabel: string | null;
+  }> = [];
   const seen = new Set<string>();
 
   for (const s of sessions) {
@@ -521,7 +553,13 @@ export function P2pConfigPanel({
     if (seen.has(s.name)) continue;
     seen.add(s.name);
     const shortName = s.name.split('_').pop() || s.name;
-    allEligible.push({ key: s.name, shortName, agentType: s.agentType, flavor: getAgentFlavor(s.agentType) });
+    allEligible.push({
+      key: s.name,
+      shortName,
+      agentType: s.agentType,
+      flavor: getAgentFlavor(s.agentType),
+      modelLabel: formatParticipantModelLabel(s),
+    });
   }
 
   for (const s of subSessions) {
@@ -531,7 +569,13 @@ export function P2pConfigPanel({
     if (seen.has(s.sessionName)) continue;
     seen.add(s.sessionName);
     const shortName = s.label || s.sessionName;
-    allEligible.push({ key: s.sessionName, shortName, agentType: s.type, flavor: getAgentFlavor(s.type) });
+    allEligible.push({
+      key: s.sessionName,
+      shortName,
+      agentType: s.type,
+      flavor: getAgentFlavor(s.type),
+      modelLabel: formatParticipantModelLabel(s),
+    });
   }
 
   const visibleEligible = allEligible.filter((entry) => entry.flavor === agentFlavorFilter);
@@ -1208,7 +1252,30 @@ export function P2pConfigPanel({
                         />
                         <div style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4 }}>
                           <span style={{ fontSize: 13, color: '#e2e8f0', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis' }}>{e.shortName}</span>
-                          <span style={{ ...badgeStyle, width: 'fit-content', fontSize: 10 }}>{e.agentType}</span>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 4, minWidth: 0 }}>
+                            <span style={{ ...badgeStyle, width: 'fit-content', fontSize: 10 }}>{e.agentType}</span>
+                            {e.modelLabel && (
+                              <span
+                                data-testid={`p2p-agent-model-${e.key}`}
+                                title={e.modelLabel}
+                                style={{
+                                  ...badgeStyle,
+                                  background: 'rgba(56, 189, 248, 0.14)',
+                                  color: '#bae6fd',
+                                  border: '1px solid rgba(56, 189, 248, 0.25)',
+                                  fontSize: 10,
+                                  maxWidth: '100%',
+                                  minWidth: 0,
+                                  flexShrink: 1,
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                }}
+                              >
+                                {e.modelLabel}
+                              </span>
+                            )}
+                          </div>
                         </div>
                         <select
                           style={{ ...selectStyle, width: '100%', minWidth: 110, fontSize: 12, padding: '5px 8px' }}
