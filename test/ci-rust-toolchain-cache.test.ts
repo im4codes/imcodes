@@ -1,12 +1,13 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
 
 const SCRIPT_PATH = resolve('.github/actions/setup-rust-toolchain/setup-rust-toolchain.sh');
 const ACTION_PATH = resolve('.github/actions/setup-rust-toolchain/action.yml');
+const DEFAULT_HOST_TRIPLE = 'x86_64-unknown-linux-gnu';
 
 type WorkflowStep = {
   id?: string;
@@ -36,26 +37,59 @@ afterEach(() => {
   }
 });
 
+/** Build an isolated POSIX tool bin dir without any host rustup/rustc/cargo/curl leaking into PATH. */
+function buildIsolatedPosixBin(root: string): string {
+  const isoDir = join(root, 'posix-bin');
+  mkdirSync(isoDir, { recursive: true });
+  const tools = ['awk', 'bash', 'cat', 'chmod', 'dirname', 'grep', 'mkdir', 'rm', 'sed', 'sh', 'sleep', 'sort', 'timeout', 'tr', 'uname'];
+  const pathDirs = (process.env.PATH ?? '/usr/bin:/bin').split(delimiter).filter(Boolean);
+  for (const tool of tools) {
+    for (const dir of pathDirs) {
+      const candidate = join(dir, tool);
+      if (existsSync(candidate)) {
+        symlinkSync(candidate, join(isoDir, tool));
+        break;
+      }
+    }
+  }
+  return isoDir;
+}
+
+function populateTargetStdlib(rustupHome: string, toolchainDir: string, triple: string, options?: { omitStd?: boolean }): void {
+  const libDir = join(rustupHome, 'toolchains', toolchainDir, 'lib', 'rustlib', triple, 'lib');
+  mkdirSync(libDir, { recursive: true });
+  writeFileSync(join(libDir, 'libcore-000.rlib'), 'mock-core');
+  if (!options?.omitStd) {
+    writeFileSync(join(libDir, 'libstd-000.rlib'), 'mock-std');
+  }
+}
+
 function createMockBinaries(opts: {
   root: string;
   initialToolchain?: string;
   initialTargets?: string[];
+  hostTriple?: string;
   brokenToolchain?: boolean;
+  missingStdlibTarget?: string;
   failInstallCount?: number;
   installedAfterSuccess?: string;
   targetsAfterSuccess?: string[];
+  reinstallOmitsStdTarget?: string;
 }): {
   binDir: string;
+  posixDir: string;
   rustupHome: string;
   cargoHome: string;
   stateDir: string;
   logFile: string;
 } {
   const binDir = join(opts.root, 'mock-bin');
+  const posixDir = buildIsolatedPosixBin(opts.root);
   const rustupHome = join(opts.root, 'rustup');
   const cargoHome = join(opts.root, 'cargo');
   const stateDir = join(opts.root, 'state');
   const logFile = join(stateDir, 'calls.log');
+  const hostTriple = opts.hostTriple ?? DEFAULT_HOST_TRIPLE;
 
   mkdirSync(binDir, { recursive: true });
   mkdirSync(join(rustupHome, 'toolchains'), { recursive: true });
@@ -66,6 +100,12 @@ function createMockBinaries(opts: {
   if (opts.initialToolchain) {
     mkdirSync(join(rustupHome, 'toolchains', opts.initialToolchain), { recursive: true });
     writeFileSync(join(stateDir, 'toolchain'), opts.initialToolchain);
+    populateTargetStdlib(rustupHome, opts.initialToolchain, hostTriple);
+    for (const target of opts.initialTargets ?? []) {
+      populateTargetStdlib(rustupHome, opts.initialToolchain, target, {
+        omitStd: opts.missingStdlibTarget === target,
+      });
+    }
   }
   if (opts.initialTargets && opts.initialTargets.length > 0) {
     writeFileSync(join(stateDir, 'targets'), `${opts.initialTargets.join('\n')}\n`);
@@ -84,12 +124,17 @@ set -euo pipefail
 STATE_DIR=${JSON.stringify(stateDir)}
 RUSTUP_HOME_DIR=${JSON.stringify(rustupHome)}
 LOG_FILE=${JSON.stringify(logFile)}
+HOST_TRIPLE=${JSON.stringify(hostTriple)}
+OMIT_STD_TARGET=${JSON.stringify(opts.reinstallOmitsStdTarget ?? '')}
 echo "rustup $*" >> "$LOG_FILE"
 
 cmd="\${1:-}"
 shift || true
 
 case "$cmd" in
+  --version)
+    echo "rustup 1.28.2"
+    ;;
   toolchain)
     sub="\${1:-}"
     shift || true
@@ -121,7 +166,9 @@ case "$cmd" in
 
         rm -f "$STATE_DIR/broken"
         installed_tc=${JSON.stringify(opts.installedAfterSuccess ?? '1.100.1-x86_64-unknown-linux-gnu')}
-        mkdir -p "$RUSTUP_HOME_DIR/toolchains/$installed_tc"
+        mkdir -p "$RUSTUP_HOME_DIR/toolchains/$installed_tc/lib/rustlib/$HOST_TRIPLE/lib"
+        echo "mock-core" > "$RUSTUP_HOME_DIR/toolchains/$installed_tc/lib/rustlib/$HOST_TRIPLE/lib/libcore-000.rlib"
+        echo "mock-std" > "$RUSTUP_HOME_DIR/toolchains/$installed_tc/lib/rustlib/$HOST_TRIPLE/lib/libstd-000.rlib"
         echo "$installed_tc" > "$STATE_DIR/toolchain"
         if [ -n ${JSON.stringify(opts.targetsAfterSuccess?.join(',') ?? '')} ]; then
           printf '%s\n' ${JSON.stringify(opts.targetsAfterSuccess?.join(',') ?? '')} | tr ',' '\n' > "$STATE_DIR/targets"
@@ -135,6 +182,14 @@ case "$cmd" in
             prev="$arg"
           done
         fi
+        while IFS= read -r tgt; do
+          [ -z "$tgt" ] && continue
+          mkdir -p "$RUSTUP_HOME_DIR/toolchains/$installed_tc/lib/rustlib/$tgt/lib"
+          echo "mock-core" > "$RUSTUP_HOME_DIR/toolchains/$installed_tc/lib/rustlib/$tgt/lib/libcore-000.rlib"
+          if [ "$tgt" != "$OMIT_STD_TARGET" ]; then
+            echo "mock-std" > "$RUSTUP_HOME_DIR/toolchains/$installed_tc/lib/rustlib/$tgt/lib/libstd-000.rlib"
+          fi
+        done < "$STATE_DIR/targets"
         ;;
     esac
     ;;
@@ -154,13 +209,35 @@ esac
   const rustcScript = `#!/usr/bin/env bash
 set -euo pipefail
 STATE_DIR=${JSON.stringify(stateDir)}
+RUSTUP_HOME_DIR=${JSON.stringify(rustupHome)}
 LOG_FILE=${JSON.stringify(logFile)}
+HOST_TRIPLE=${JSON.stringify(hostTriple)}
 echo "rustc $*" >> "$LOG_FILE"
 if [ -f "$STATE_DIR/broken" ]; then
   exit 1
 fi
 if [ ! -f "$STATE_DIR/toolchain" ]; then
   exit 1
+fi
+tc_override=""
+print_kind=""
+target_triple=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    +*) tc_override="\${1#+}" ;;
+    --print) shift; print_kind="\${1:-}" ;;
+    --target) shift; target_triple="\${1:-}" ;;
+  esac
+  shift || true
+done
+if [ "$print_kind" = "target-libdir" ]; then
+  active_tc="$tc_override"
+  if [ -z "$active_tc" ]; then
+    active_tc="$(cat "$STATE_DIR/toolchain")"
+  fi
+  triple="\${target_triple:-$HOST_TRIPLE}"
+  echo "$RUSTUP_HOME_DIR/toolchains/$active_tc/lib/rustlib/$triple/lib"
+  exit 0
 fi
 echo "rustc 1.100.1 (20ddd0171 2026-11-25)"
 `;
@@ -189,7 +266,7 @@ echo "cargo 1.100.1"
     chmodSync(filePath, 0o755);
   }
 
-  return { binDir, rustupHome, cargoHome, stateDir, logFile };
+  return { binDir, posixDir, rustupHome, cargoHome, stateDir, logFile };
 }
 
 function runActionScript(
@@ -276,7 +353,7 @@ describe('CI Rust toolchain caching and network retry action', () => {
       HOME: root,
       RUSTUP_HOME: mock.rustupHome,
       CARGO_HOME: mock.cargoHome,
-      PATH: `${mock.binDir}:${process.env.PATH ?? ''}`,
+      PATH: `${mock.binDir}:${mock.posixDir}`,
     };
 
     expect(
@@ -317,10 +394,11 @@ describe('CI Rust toolchain caching and network retry action', () => {
     expect(parsedEmpty).toContain('targets_key=host\n');
   });
 
-  it('skips rustup toolchain install on cache hit with matching targets and exports Cargo CI env', () => {
+  it('skips rustup toolchain install on cache hit with intact target stdlibs and exports Cargo CI env', () => {
     const root = makeTempDir('imcodes-rust-hit-');
     const mock = createMockBinaries({
       root,
+      hostTriple: 'x86_64-apple-darwin',
       initialToolchain: '1.100.1-x86_64-apple-darwin',
       initialTargets: ['aarch64-apple-darwin', 'x86_64-apple-darwin'],
     });
@@ -338,7 +416,7 @@ describe('CI Rust toolchain caching and network retry action', () => {
       INPUT_TARGETS: 'aarch64-apple-darwin x86_64-apple-darwin',
       GITHUB_ENV: githubEnv,
       GITHUB_PATH: githubPath,
-      PATH: `${mock.binDir}:${process.env.PATH ?? ''}`,
+      PATH: `${mock.binDir}:${mock.posixDir}`,
     };
 
     const installRes = runActionScript('install-or-verify', env);
@@ -350,6 +428,7 @@ describe('CI Rust toolchain caching and network retry action', () => {
     const calls = readFileSync(mock.logFile, 'utf8');
     expect(calls).not.toContain('rustup toolchain install');
     expect(calls).toContain('rustup default 1.100.1-x86_64-apple-darwin');
+    expect(calls).toContain('--print target-libdir --target aarch64-apple-darwin');
     expect(readFileSync(join(mock.stateDir, 'attempts'), 'utf8').trim()).toBe('0');
 
     const exportedEnv = readFileSync(githubEnv, 'utf8');
@@ -366,6 +445,7 @@ describe('CI Rust toolchain caching and network retry action', () => {
     const root = makeTempDir('imcodes-rust-retry-');
     const mock = createMockBinaries({
       root,
+      hostTriple: 'x86_64-apple-darwin',
       initialToolchain: '1.100.1-x86_64-apple-darwin',
       initialTargets: ['x86_64-apple-darwin'], // missing aarch64-apple-darwin
       failInstallCount: 2,
@@ -384,7 +464,7 @@ describe('CI Rust toolchain caching and network retry action', () => {
       INPUT_TARGETS: 'aarch64-apple-darwin x86_64-apple-darwin',
       IMCODES_RUSTUP_RETRY_DELAYS: '0 0 0 0',
       IMCODES_RUSTUP_MAX_ATTEMPTS: '5',
-      PATH: `${mock.binDir}:${process.env.PATH ?? ''}`,
+      PATH: `${mock.binDir}:${mock.posixDir}`,
     });
 
     expect(res.status, res.stderr).toBe(0);
@@ -415,12 +495,216 @@ describe('CI Rust toolchain caching and network retry action', () => {
       INPUT_TOOLCHAIN: '1.100.1',
       INPUT_TARGETS: 'x86_64-unknown-linux-musl',
       IMCODES_RUSTUP_RETRY_DELAYS: '0 0 0 0',
-      PATH: `${mock.binDir}:${process.env.PATH ?? ''}`,
+      PATH: `${mock.binDir}:${mock.posixDir}`,
     });
 
     expect(res.status, res.stderr).toBe(0);
     expect(existsSync(join(mock.rustupHome, 'toolchains', '1.100.1-x86_64-unknown-linux-gnu', 'corrupt.marker'))).toBe(false);
     expect(readFileSync(join(mock.stateDir, 'attempts'), 'utf8').trim()).toBe('1');
+  });
+
+  it('does not treat a cache hit with intact manifest yet missing target stdlib rlibs as ready and heals via reinstall', () => {
+    const root = makeTempDir('imcodes-rust-missing-stdlib-');
+    const mock = createMockBinaries({
+      root,
+      hostTriple: 'x86_64-apple-darwin',
+      initialToolchain: '1.100.1-x86_64-apple-darwin',
+      initialTargets: ['aarch64-apple-darwin', 'x86_64-apple-darwin'],
+      missingStdlibTarget: 'aarch64-apple-darwin',
+      installedAfterSuccess: '1.100.1-x86_64-apple-darwin',
+      targetsAfterSuccess: ['aarch64-apple-darwin', 'x86_64-apple-darwin'],
+    });
+
+    const res = runActionScript('install-or-verify', {
+      HOME: root,
+      RUSTUP_HOME: mock.rustupHome,
+      CARGO_HOME: mock.cargoHome,
+      META_RUSTUP_HOME_HOST: mock.rustupHome,
+      META_CARGO_HOME_HOST: mock.cargoHome,
+      CACHE_HIT: 'true',
+      INPUT_TOOLCHAIN: '1.100.1',
+      INPUT_TARGETS: 'aarch64-apple-darwin x86_64-apple-darwin',
+      IMCODES_RUSTUP_RETRY_DELAYS: '0 0 0 0',
+      PATH: `${mock.binDir}:${mock.posixDir}`,
+    });
+
+    expect(res.status, res.stderr).toBe(0);
+    expect(readFileSync(join(mock.stateDir, 'attempts'), 'utf8').trim()).toBe('1');
+    expect(existsSync(join(mock.rustupHome, 'toolchains', '1.100.1-x86_64-apple-darwin', 'lib', 'rustlib', 'aarch64-apple-darwin', 'lib', 'libstd-000.rlib'))).toBe(true);
+    expect(readFileSync(join(mock.stateDir, 'default_toolchain'), 'utf8').trim()).toBe('1.100.1-x86_64-apple-darwin');
+  });
+
+  it('fails closed when installed target stdlib stays missing after reinstall attempts', () => {
+    const root = makeTempDir('imcodes-rust-persist-corrupt-');
+    const mock = createMockBinaries({
+      root,
+      hostTriple: 'x86_64-apple-darwin',
+      initialToolchain: '1.100.1-x86_64-apple-darwin',
+      initialTargets: ['aarch64-apple-darwin', 'x86_64-apple-darwin'],
+      missingStdlibTarget: 'aarch64-apple-darwin',
+      installedAfterSuccess: '1.100.1-x86_64-apple-darwin',
+      targetsAfterSuccess: ['aarch64-apple-darwin', 'x86_64-apple-darwin'],
+      reinstallOmitsStdTarget: 'aarch64-apple-darwin',
+    });
+
+    const res = runActionScript('install-or-verify', {
+      HOME: root,
+      RUSTUP_HOME: mock.rustupHome,
+      CARGO_HOME: mock.cargoHome,
+      META_RUSTUP_HOME_HOST: mock.rustupHome,
+      META_CARGO_HOME_HOST: mock.cargoHome,
+      CACHE_HIT: 'true',
+      INPUT_TOOLCHAIN: '1.100.1',
+      INPUT_TARGETS: 'aarch64-apple-darwin x86_64-apple-darwin',
+      IMCODES_RUSTUP_RETRY_DELAYS: '0 0 0 0',
+      IMCODES_RUSTUP_MAX_ATTEMPTS: '5',
+      PATH: `${mock.binDir}:${mock.posixDir}`,
+    });
+
+    expect(res.status).not.toBe(0);
+    expect(readFileSync(join(mock.stateDir, 'attempts'), 'utf8').trim()).toBe('5');
+    expect(existsSync(join(mock.stateDir, 'default_toolchain'))).toBe(false);
+  });
+
+  it('fails closed and emits no GITHUB_OUTPUT when rustup is missing and curl times out 5 times', () => {
+    const root = makeTempDir('imcodes-rust-bootstrap-timeout-');
+    const posixDir = buildIsolatedPosixBin(root);
+    const curlDir = join(root, 'curl-bin');
+    const rustupHome = join(root, 'rustup');
+    const cargoHome = join(root, 'cargo');
+    const githubOutput = join(root, 'github-output.txt');
+    const curlAttemptsFile = join(root, 'curl-attempts.txt');
+
+    mkdirSync(curlDir, { recursive: true });
+    writeFileSync(curlAttemptsFile, '0');
+    writeFileSync(
+      join(curlDir, 'curl'),
+      `#!/usr/bin/env bash
+set -euo pipefail
+n="$(cat ${JSON.stringify(curlAttemptsFile)})"
+echo $(( n + 1 )) > ${JSON.stringify(curlAttemptsFile)}
+echo "curl: (28) Operation timed out" >&2
+exit 28
+`,
+    );
+    chmodSync(join(curlDir, 'curl'), 0o755);
+
+    const res = runActionScript('meta', {
+      HOME: root,
+      RUSTUP_HOME: rustupHome,
+      CARGO_HOME: cargoHome,
+      GITHUB_OUTPUT: githubOutput,
+      IMCODES_RUSTUP_RETRY_DELAYS: '0 0 0 0',
+      IMCODES_RUSTUP_MAX_ATTEMPTS: '5',
+      PATH: `${curlDir}:${posixDir}`,
+    });
+
+    expect(res.status).toBe(28);
+    expect(readFileSync(curlAttemptsFile, 'utf8').trim()).toBe('5');
+    expect(existsSync(githubOutput)).toBe(false);
+  });
+
+  it('fails closed and writes no cache outputs if rustup bootstrap installer exits 0 without creating rustup', () => {
+    const root = makeTempDir('imcodes-rust-bootstrap-noop-');
+    const posixDir = buildIsolatedPosixBin(root);
+    const curlDir = join(root, 'curl-bin');
+    const rustupHome = join(root, 'rustup');
+    const cargoHome = join(root, 'cargo');
+    const githubOutput = join(root, 'github-output.txt');
+    const curlAttemptsFile = join(root, 'curl-attempts.txt');
+
+    mkdirSync(curlDir, { recursive: true });
+    writeFileSync(curlAttemptsFile, '0');
+    writeFileSync(
+      join(curlDir, 'curl'),
+      `#!/usr/bin/env bash
+set -euo pipefail
+n="$(cat ${JSON.stringify(curlAttemptsFile)})"
+echo $(( n + 1 )) > ${JSON.stringify(curlAttemptsFile)}
+out=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then shift; out="$1"; fi
+  shift || true
+done
+cat <<'EOF' > "$out"
+#!/usr/bin/env sh
+exit 0
+EOF
+chmod +x "$out"
+`,
+    );
+    chmodSync(join(curlDir, 'curl'), 0o755);
+
+    const res = runActionScript('meta', {
+      HOME: root,
+      RUSTUP_HOME: rustupHome,
+      CARGO_HOME: cargoHome,
+      GITHUB_OUTPUT: githubOutput,
+      IMCODES_RUSTUP_RETRY_DELAYS: '0 0 0 0',
+      IMCODES_RUSTUP_MAX_ATTEMPTS: '5',
+      PATH: `${curlDir}:${posixDir}`,
+    });
+
+    expect(res.status).not.toBe(0);
+    expect(readFileSync(curlAttemptsFile, 'utf8').trim()).toBe('5');
+    expect(existsSync(githubOutput)).toBe(false);
+  });
+
+  it('retries rustup bootstrap failures and succeeds when rustup becomes available on attempt 3', () => {
+    const root = makeTempDir('imcodes-rust-bootstrap-recover-');
+    const posixDir = buildIsolatedPosixBin(root);
+    const curlDir = join(root, 'curl-bin');
+    const rustupHome = join(root, 'rustup');
+    const cargoHome = join(root, 'cargo');
+    const githubOutput = join(root, 'github-output.txt');
+    const curlAttemptsFile = join(root, 'curl-attempts.txt');
+
+    mkdirSync(curlDir, { recursive: true });
+    writeFileSync(curlAttemptsFile, '0');
+    writeFileSync(
+      join(curlDir, 'curl'),
+      `#!/usr/bin/env bash
+set -euo pipefail
+n="$(cat ${JSON.stringify(curlAttemptsFile)})"
+n=$(( n + 1 ))
+echo "$n" > ${JSON.stringify(curlAttemptsFile)}
+if [ "$n" -le 2 ]; then
+  echo "curl: (28) Operation timed out" >&2
+  exit 28
+fi
+out=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then shift; out="$1"; fi
+  shift || true
+done
+cat <<'EOF' > "$out"
+#!/usr/bin/env sh
+set -eu
+mkdir -p "$CARGO_HOME/bin"
+cat <<'INNER' > "$CARGO_HOME/bin/rustup"
+#!/usr/bin/env sh
+echo "rustup 1.28.2"
+INNER
+chmod +x "$CARGO_HOME/bin/rustup"
+EOF
+chmod +x "$out"
+`,
+    );
+    chmodSync(join(curlDir, 'curl'), 0o755);
+
+    const res = runActionScript('meta', {
+      HOME: root,
+      RUSTUP_HOME: rustupHome,
+      CARGO_HOME: cargoHome,
+      GITHUB_OUTPUT: githubOutput,
+      IMCODES_RUSTUP_RETRY_DELAYS: '0 0 0 0',
+      IMCODES_RUSTUP_MAX_ATTEMPTS: '5',
+      PATH: `${curlDir}:${posixDir}`,
+    });
+
+    expect(res.status, res.stderr).toBe(0);
+    expect(readFileSync(curlAttemptsFile, 'utf8').trim()).toBe('3');
+    expect(readFileSync(githubOutput, 'utf8')).toContain(`toolchain_cache_path=${rustupHome}/toolchains/1.100.1-*\n`);
   });
 
   it('fails closed after exhausting maximum retry attempts', () => {
@@ -441,7 +725,7 @@ describe('CI Rust toolchain caching and network retry action', () => {
       INPUT_TARGETS: 'x86_64-unknown-linux-musl',
       IMCODES_RUSTUP_RETRY_DELAYS: '0 0 0 0',
       IMCODES_RUSTUP_MAX_ATTEMPTS: '5',
-      PATH: `${mock.binDir}:${process.env.PATH ?? ''}`,
+      PATH: `${mock.binDir}:${mock.posixDir}`,
     });
 
     expect(res.status).not.toBe(0);

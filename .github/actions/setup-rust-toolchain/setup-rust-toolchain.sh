@@ -163,7 +163,7 @@ run_with_optional_timeout() {
 }
 
 install_rustup_with_retry() {
-  if command -v rustup >/dev/null 2>&1; then
+  if command -v rustup >/dev/null 2>&1 && rustup --version >/dev/null 2>&1; then
     return 0
   fi
   mkdir -p "$RUSTUP_HOME_POSIX" "$CARGO_HOME_POSIX" "$CARGO_BIN_POSIX"
@@ -171,31 +171,52 @@ install_rustup_with_retry() {
   local max_attempts="${IMCODES_RUSTUP_MAX_ATTEMPTS:-5}"
   case "$max_attempts" in ''|*[!0-9]*|0) max_attempts=5 ;; esac
 
+  local tmp_dir="${RUSTUP_HOME_POSIX}/tmp"
   local attempt=1
   local status=0
   while true; do
-    rm -rf "${RUSTUP_HOME_POSIX}/tmp"
+    rm -rf "$tmp_dir"
+    mkdir -p "$tmp_dir"
     echo "rustup not found on PATH; bootstrapping rustup (attempt ${attempt}/${max_attempts})" >&2
     status=0
     if is_windows_shell; then
-      local init_exe="${RUNNER_TEMP:-/tmp}/rustup-init-$$.exe"
+      local init_exe
+      init_exe="$(to_posix_path "${RUNNER_TEMP:-$tmp_dir}")/rustup-init-$$-${attempt}.exe"
       if run_with_optional_timeout curl --proto '=https' --tlsv1.2 -fsSL -o "$init_exe" https://win.rustup.rs/x86_64; then
-        run_with_optional_timeout "$init_exe" -y --no-modify-path --profile minimal --default-toolchain none || status=$?
+        if [ -s "$init_exe" ]; then
+          run_with_optional_timeout "$init_exe" -y --no-modify-path --profile minimal --default-toolchain none || status=$?
+        else
+          status=1
+        fi
       else
         status=$?
       fi
       rm -f "$init_exe" || true
     else
-      run_with_optional_timeout bash -c \
-        'curl --proto "=https" --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain none' \
-        || status=$?
+      local init_sh="${tmp_dir}/rustup-init-$$-${attempt}.sh"
+      if run_with_optional_timeout curl --proto '=https' --tlsv1.2 -fsSL -o "$init_sh" https://sh.rustup.rs; then
+        if [ -s "$init_sh" ]; then
+          run_with_optional_timeout sh "$init_sh" -y --no-modify-path --profile minimal --default-toolchain none || status=$?
+        else
+          status=1
+        fi
+      else
+        status=$?
+      fi
+      rm -f "$init_sh" || true
     fi
-    if [ "$status" -eq 0 ] && command -v rustup >/dev/null 2>&1; then
+    if [ "$status" -eq 0 ] && command -v rustup >/dev/null 2>&1 && rustup --version >/dev/null 2>&1; then
+      rm -rf "$tmp_dir"
       return 0
+    fi
+    if [ "$status" -eq 0 ]; then
+      echo "rustup installer exited 0 without producing a usable rustup binary." >&2
+      status=1
     fi
     if [ "$attempt" -ge "$max_attempts" ]; then
       echo "Failed to install rustup after ${max_attempts} attempts (exit ${status})." >&2
-      return "${status:-1}"
+      rm -rf "$tmp_dir"
+      return "$status"
     fi
     sleep_for_retry "$attempt"
     attempt=$(( attempt + 1 ))
@@ -228,6 +249,33 @@ resolve_installed_toolchain() {
   '
 }
 
+has_matching_file() {
+  local dir="$1"
+  local pattern="$2"
+  local f
+  for f in "$dir"/$pattern; do
+    [ -f "$f" ] && return 0
+  done
+  return 1
+}
+
+check_target_stdlib_present() {
+  local resolved="$1"
+  local triple="${2:-}"
+  local libdir_raw=""
+  if [ -n "$triple" ]; then
+    libdir_raw="$(rustc "+${resolved}" --print target-libdir --target "$triple" 2>/dev/null | tr -d '\r' || true)"
+  else
+    libdir_raw="$(rustc "+${resolved}" --print target-libdir 2>/dev/null | tr -d '\r' || true)"
+  fi
+  local libdir_posix
+  libdir_posix="$(to_posix_path "$libdir_raw")"
+  [ -n "$libdir_posix" ] && [ -d "$libdir_posix" ] || return 1
+  has_matching_file "$libdir_posix" "libcore-*.rlib" || return 1
+  has_matching_file "$libdir_posix" "libstd-*.rlib" || return 1
+  return 0
+}
+
 check_toolchain_ready() {
   local tc="$1"
   shift
@@ -243,12 +291,24 @@ check_toolchain_ready() {
   if ! cargo "+${resolved}" --version >/dev/null 2>&1; then
     return 2
   fi
+  if ! check_target_stdlib_present "$resolved" ""; then
+    return 2
+  fi
   if [ "${#targets[@]}" -gt 0 ]; then
     local installed_targets
     if ! installed_targets="$(rustup target list --toolchain "$resolved" --installed 2>/dev/null)"; then
       return 2
     fi
     local target
+    # Detect corrupted targets first (listed as installed in manifest but stdlib rlibs missing on disk).
+    for target in "${targets[@]}"; do
+      if printf '%s\n' "$installed_targets" | grep -Fxq "$target"; then
+        if ! check_target_stdlib_present "$resolved" "$target"; then
+          return 2
+        fi
+      fi
+    done
+    # Then check for any cleanly absent target that can be added without purging the toolchain.
     for target in "${targets[@]}"; do
       if ! printf '%s\n' "$installed_targets" | grep -Fxq "$target"; then
         return 3
@@ -387,7 +447,8 @@ cmd_install_or_verify() {
 
     if [ "$attempt" -ge "$max_attempts" ]; then
       echo "Giving up installing Rust toolchain ${tc} after ${max_attempts} attempts." >&2
-      return "$status"
+      rm -rf "${RUSTUP_HOME_POSIX}/tmp"
+      [ "$status" -ne 0 ] && return "$status" || return 1
     fi
     sleep_for_retry "$attempt"
     attempt=$(( attempt + 1 ))
@@ -430,14 +491,15 @@ cmd_export_env() {
   installed_targets="$(rustup target list --installed)"
   printf '%s\n' "$installed_targets"
 
+  local ready_rc=0
   if [ "${#targets[@]}" -gt 0 ]; then
-    local target
-    for target in "${targets[@]}"; do
-      if ! printf '%s\n' "$installed_targets" | grep -Fxq "$target"; then
-        echo "Expected Rust target ${target} for toolchain ${tc} is not installed." >&2
-        exit 1
-      fi
-    done
+    check_toolchain_ready "$tc" "${targets[@]}" >/dev/null || ready_rc=$?
+  else
+    check_toolchain_ready "$tc" >/dev/null || ready_rc=$?
+  fi
+  if [ "$ready_rc" -ne 0 ]; then
+    echo "Active Rust toolchain ${tc} failed verification (ready_rc=${ready_rc})." >&2
+    exit 1
   fi
 }
 
