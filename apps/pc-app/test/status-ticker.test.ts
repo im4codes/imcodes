@@ -1996,4 +1996,212 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     expect(pill.isEnabled()).toBe(true);
     pill.dispose();
   });
+
+  it('embeds IM.codes logo on left of macOS menu bar pills, caches iconPath read once, and supports Image success + fallback paths', async () => {
+    const iconPngPath = path.resolve(__dirname, '../build/icon.png');
+    const iconPngBytes = readFileSync(iconPngPath);
+    const tempIconPath = path.join(tempDir, 'tray-icon.png');
+    writeFileSync(tempIconPath, iconPngBytes);
+
+    // 1. Single-arg backwards compatibility avoids inline SVG data URIs (uses pure Canvas2D fallback) and zero innerHTML
+    const defaultScript = buildMacosTrayPillsCanvasScript({ all: 5, attention: 0, working: 2, audit: 1, done: 2 });
+    expect(defaultScript).not.toContain('data:image/svg+xml');
+    expect(defaultScript).not.toContain('innerHTML');
+
+    // 2. Real PNG iconPath is read once at controller creation and cached across snapshot renders
+    const scriptsExecuted: string[] = [];
+    const store = new PcAppStatusTickerStore(tempDir);
+    const ticker = createPcAppMacosMenuBarTicker({
+      platform: 'darwin',
+      store,
+      iconPath: tempIconPath,
+      getLocale: () => 'en',
+      executeInRenderer: async (code) => {
+        scriptsExecuted.push(code);
+        return 'data:image/png;base64,ok';
+      },
+      nativeImageFromDataUrl: (url) => ({ url }),
+      createTray: () => ({
+        setTitle: () => {},
+        setToolTip: () => {},
+        setContextMenu: () => {},
+        setImage: () => true,
+        isDestroyed: () => false,
+        destroy: () => {},
+      }),
+      buildContextMenu: (tpl) => tpl,
+      onFocusMainWindow: () => {},
+    });
+
+    ticker.start();
+    // Delete the file after controller creation: second snapshot must still have the cached PNG data URL
+    rmSync(tempIconPath);
+    ticker.setSnapshot({ target: null, activeTasks: [], taskCounts: { all: 10, attention: 1, working: 4, audit: 2, done: 3 } });
+    await Promise.resolve();
+    await Promise.resolve();
+    ticker.dispose();
+
+    const expectedPngPrefix = `data:image/png;base64,${iconPngBytes.toString('base64').slice(0, 32)}`;
+    expect(scriptsExecuted).toHaveLength(2);
+    expect(scriptsExecuted[0]).toContain(expectedPngPrefix);
+    expect(scriptsExecuted[1]).toContain(expectedPngPrefix);
+
+    // 3. Execute generated script in a Canvas2D + Path2D + Image harness (success, error, and missing-Image fallback)
+    const runCanvasHarness = async (opts: {
+      script: string;
+      imageMode: 'onload' | 'onerror' | 'none' | 'draw_throws';
+    }) => {
+      const roundRectCalls: Array<{ x: number; y: number; w: number; h: number; r: number }> = [];
+      const drawImageCalls: Array<{ x: number; y: number; w: number; h: number }> = [];
+      const fillTextCalls: Array<{ text: string; x: number; y: number }> = [];
+      const fillStylesUsed: string[] = [];
+      const strokeStylesUsed: string[] = [];
+      const arcCalls: Array<{ x: number; y: number; r: number }> = [];
+      let clipped = 0;
+
+      class FakePath2D {
+        d?: string;
+        constructor(d?: string) {
+          this.d = d;
+        }
+        roundRect(x: number, y: number, w: number, h: number, r: number) {
+          roundRectCalls.push({ x, y, w, h, r });
+        }
+      }
+
+      const canvasObj = {
+        width: 0,
+        height: 0,
+        getContext: () => ({
+          font: '',
+          textBaseline: '',
+          _fillStyle: '',
+          _strokeStyle: '',
+          lineWidth: 1,
+          lineCap: 'butt',
+          lineJoin: 'miter',
+          set fillStyle(v: string) {
+            this._fillStyle = v;
+            fillStylesUsed.push(v);
+          },
+          get fillStyle() {
+            return this._fillStyle;
+          },
+          set strokeStyle(v: string) {
+            this._strokeStyle = v;
+            strokeStylesUsed.push(v);
+          },
+          get strokeStyle() {
+            return this._strokeStyle;
+          },
+          measureText: (t: string) => ({ width: t.length * 6.5 }),
+          scale: () => {},
+          save: () => {},
+          restore: () => {},
+          translate: () => {},
+          clip: () => {
+            clipped += 1;
+          },
+          beginPath: () => {},
+          arc: (x: number, y: number, r: number) => {
+            arcCalls.push({ x, y, r });
+          },
+          fill: () => {},
+          stroke: () => {},
+          drawImage: (_img: unknown, x: number, y: number, w: number, h: number) => {
+            if (opts.imageMode === 'draw_throws') throw new Error('decode failed');
+            drawImageCalls.push({ x, y, w, h });
+          },
+          fillText: (text: string, x: number, y: number) => {
+            fillTextCalls.push({ text, x, y });
+          },
+        }),
+        toDataURL: (mime: string) => `${mime};base64,MOCK_PNG`,
+      };
+
+      const FakeImage = opts.imageMode === 'none'
+        ? undefined
+        : class {
+            onload: (() => void) | null = null;
+            onerror: (() => void) | null = null;
+            complete = false;
+            naturalWidth = 0;
+            set src(_value: string) {
+              queueMicrotask(() => {
+                if (opts.imageMode === 'onerror') {
+                  this.onerror?.();
+                } else {
+                  this.complete = true;
+                  this.naturalWidth = 64;
+                  this.onload?.();
+                }
+              });
+            }
+          };
+
+      const fn = new Function(
+        'document',
+        'Path2D',
+        'Image',
+        `return ${opts.script.replace(/;\s*$/, '')}`,
+      ) as (d: unknown, p: unknown, i: unknown) => Promise<string | null>;
+
+      const dataUrl = await fn(
+        { createElement: () => canvasObj },
+        FakePath2D,
+        FakeImage,
+      );
+
+      return {
+        dataUrl,
+        canvasWidthPt: canvasObj.width / 2,
+        canvasHeightPt: canvasObj.height / 2,
+        roundRectCalls,
+        drawImageCalls,
+        fillTextCalls,
+        fillStylesUsed,
+        strokeStylesUsed,
+        arcCalls,
+        clipped,
+      };
+    };
+
+    const largeCounts = { all: 1234, attention: 12, working: 345, audit: 67, done: 890 };
+    const largeScript = buildMacosTrayPillsCanvasScript(largeCounts, `data:image/png;base64,${iconPngBytes.toString('base64')}`);
+
+    // Success path: clips rounded logo at x=0, draws logo 18x18, starts 5 pills at x >= 22.5 without clipping right pill
+    const successRes = await runCanvasHarness({ script: largeScript, imageMode: 'onload' });
+    expect(successRes.dataUrl).toBe('image/png;base64,MOCK_PNG');
+    expect(successRes.canvasHeightPt).toBe(22);
+    expect(successRes.clipped).toBe(1);
+    expect(successRes.drawImageCalls).toEqual([{ x: 0, y: 2, w: 18, h: 18 }]);
+    expect(successRes.strokeStylesUsed).toContain('rgba(103, 232, 249, 0.34)');
+    expect(successRes.strokeStylesUsed).toContain('rgba(251, 191, 36, 0.5)');
+    expect(successRes.fillTextCalls.map((c) => c.text)).toEqual(['1234', '12', '345', '67', '890']);
+    expect(successRes.fillTextCalls[0]!.x).toBeGreaterThan(22.5);
+    expect(successRes.roundRectCalls.some((r) => r.x === 0.5 && r.y === 2.5 && r.w === 17 && r.h === 17)).toBe(true);
+    const pillBgRects = successRes.roundRectCalls.filter((r) => r.y === 2.5 && r.x >= 22.5);
+    expect(pillBgRects).toHaveLength(5);
+    expect(pillBgRects[0]!.x).toBe(23); // 22.5 + 0.5
+    const lastPill = pillBgRects[4]!;
+    expect(lastPill.x + lastPill.w).toBeLessThanOrEqual(successRes.canvasWidthPt);
+
+    // Fallback paths (onerror, missing Image, drawImage throws): draws Canvas2D brand tile and all 5 pills cleanly
+    for (const [script, mode] of [
+      [largeScript, 'onerror'],
+      [largeScript, 'none'],
+      [largeScript, 'draw_throws'],
+      [defaultScript, 'onload'],
+    ] as const) {
+      const fbRes = await runCanvasHarness({ script, imageMode: mode });
+      expect(fbRes.dataUrl).toBe('image/png;base64,MOCK_PNG');
+      expect(fbRes.drawImageCalls).toEqual([]);
+      expect(fbRes.fillStylesUsed).toContain('#1e293b');
+      expect(fbRes.fillStylesUsed).toContain('#22d3ee');
+      expect(fbRes.arcCalls).toHaveLength(2);
+      const fbPillRects = fbRes.roundRectCalls.filter((r) => r.y === 2.5 && r.x >= 22.5);
+      expect(fbPillRects).toHaveLength(5);
+      expect(fbPillRects[0]!.x).toBe(23);
+    }
+  });
 });

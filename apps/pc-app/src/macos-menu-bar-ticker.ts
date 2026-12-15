@@ -7,6 +7,7 @@ import {
   type StatusPopoverWindowLike,
 } from './status-popover.js';
 import {
+  buildPcAppStatusIconUrl,
   formatPcAppStatusSnapshot,
   sanitizeTickerText,
   type PcAppActiveTaskSummary,
@@ -70,9 +71,10 @@ function taskCountsCacheKey(counts: PcAppTaskCounts): string {
 
 /**
  * Build a CSP-safe Canvas2D + Path2D script executed in the renderer to produce a
- * 22pt (@2x = 44px) PNG data URL showing the 5 #2-style cross-machine task count pills.
+ * 22pt (@2x = 44px) PNG data URL showing the IM.codes logo on the left followed by
+ * the 5 #2-style cross-machine task count pills.
  */
-export function buildMacosTrayPillsCanvasScript(counts: PcAppTaskCounts): string {
+export function buildMacosTrayPillsCanvasScript(counts: PcAppTaskCounts, logoUrl?: string | null): string {
   const payload = JSON.stringify({
     all: Math.max(0, Math.floor(counts.all)),
     attention: Math.max(0, Math.floor(counts.attention)),
@@ -80,8 +82,14 @@ export function buildMacosTrayPillsCanvasScript(counts: PcAppTaskCounts): string
     audit: Math.max(0, Math.floor(counts.audit)),
     done: Math.max(0, Math.floor(counts.done)),
   });
-  return `(() => {
+  const trimmedLogoUrl = typeof logoUrl === 'string' ? logoUrl.trim() : '';
+  const resolvedLogoUrl = trimmedLogoUrl && !trimmedLogoUrl.startsWith('data:image/svg+xml')
+    ? trimmedLogoUrl
+    : null;
+  const serializedLogoUrl = JSON.stringify(resolvedLogoUrl);
+  return `(async () => {
     const counts = ${payload};
+    const logoUrl = ${serializedLogoUrl};
     const pills = [
       { kind: 'all', count: String(counts.all), color: '#94a3b8', alert: false },
       { kind: 'attention', count: String(counts.attention), color: counts.attention > 0 ? '#fbbf24' : '#94a3b8', alert: counts.attention > 0 },
@@ -91,6 +99,11 @@ export function buildMacosTrayPillsCanvasScript(counts: PcAppTaskCounts): string
     ];
     const scale = 2;
     const totalH = ${MACOS_TRAY_PILL_HEIGHT_PT};
+    const logoSize = 18;
+    const logoY = (totalH - logoSize) / 2;
+    const logoRadius = 4.5;
+    const logoGap = 4.5;
+    const pillsStartX = logoSize + logoGap;
     const pillH = 18;
     const pillY = (totalH - pillH) / 2;
     const padX = 5.5;
@@ -106,7 +119,7 @@ export function buildMacosTrayPillsCanvasScript(counts: PcAppTaskCounts): string
       const textW = Math.ceil(ctx.measureText(p.count).width);
       return Math.ceil(padX * 2 + iconSize + iconGap + textW);
     });
-    const totalW = Math.max(1, Math.ceil(widths.reduce((a, b) => a + b, 0) + pillGap * (pills.length - 1)));
+    const totalW = Math.max(1, Math.ceil(pillsStartX + widths.reduce((a, b) => a + b, 0) + pillGap * (pills.length - 1)));
     canvas.width = totalW * scale;
     canvas.height = totalH * scale;
     ctx.scale(scale, scale);
@@ -117,6 +130,69 @@ export function buildMacosTrayPillsCanvasScript(counts: PcAppTaskCounts): string
       p.roundRect(x, y, w, h, r);
       return p;
     };
+    const drawFallbackLogo = (x, y, size, r) => {
+      const tile = roundRectPath(x, y, size, size, r);
+      ctx.fillStyle = '#1e293b';
+      ctx.fill(tile);
+      const s = size / 32;
+      ctx.fillStyle = '#22d3ee';
+      ctx.beginPath();
+      ctx.arc(x + 11 * s, y + 15 * s, 2.5 * s, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(x + 21 * s, y + 15 * s, 2.5 * s, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#94a3b8';
+      ctx.fill(roundRectPath(x + 10 * s, y + 21 * s, 12 * s, 2 * s, 1 * s));
+      const border = roundRectPath(x + 0.5, y + 0.5, size - 1, size - 1, Math.max(0.5, r - 0.5));
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = 'rgba(103, 232, 249, 0.34)';
+      ctx.stroke(border);
+    };
+    const loadLogoImage = (src) => {
+      if (typeof Image !== 'function' || !src) return Promise.resolve(null);
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = (value) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(value);
+        };
+        const timer = setTimeout(() => finish(null), 500);
+        try {
+          const img = new Image();
+          img.onload = () => finish(img);
+          img.onerror = () => finish(null);
+          img.src = src;
+          if (img.complete && img.naturalWidth > 0) {
+            finish(img);
+          }
+        } catch {
+          finish(null);
+        }
+      });
+    };
+    const loadedLogo = await loadLogoImage(logoUrl);
+    let drewLogo = false;
+    if (loadedLogo) {
+      try {
+        ctx.save();
+        ctx.clip(roundRectPath(0, logoY, logoSize, logoSize, logoRadius));
+        ctx.drawImage(loadedLogo, 0, logoY, logoSize, logoSize);
+        ctx.restore();
+        const border = roundRectPath(0.5, logoY + 0.5, logoSize - 1, logoSize - 1, Math.max(0.5, logoRadius - 0.5));
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = 'rgba(103, 232, 249, 0.34)';
+        ctx.stroke(border);
+        drewLogo = true;
+      } catch {
+        ctx.restore();
+      }
+    }
+    if (!drewLogo) {
+      drawFallbackLogo(0, logoY, logoSize, logoRadius);
+    }
     const drawIcon = (kind, x, y, size, color) => {
       ctx.save();
       ctx.translate(x, y);
@@ -144,7 +220,7 @@ export function buildMacosTrayPillsCanvasScript(counts: PcAppTaskCounts): string
       }
       ctx.restore();
     };
-    let cursorX = 0;
+    let cursorX = pillsStartX;
     for (let i = 0; i < pills.length; i += 1) {
       const p = pills[i];
       const w = widths[i];
@@ -198,6 +274,8 @@ export function createPcAppMacosMenuBarTicker(
   let renderedImageKey = '';
   let hasRenderedPillImage = false;
   let renderSeq = 0;
+  const rawTrayLogoUrl = buildPcAppStatusIconUrl(deps.iconPath);
+  const trayLogoUrl = rawTrayLogoUrl.startsWith('data:image/svg+xml') ? null : rawTrayLogoUrl;
   const imageCache = new Map<string, unknown>();
   const hasPopoverSupport = typeof deps.createPopoverWindow === 'function' && typeof deps.getWorkArea === 'function';
   let popover: PcAppStatusPopoverController | null = null;
@@ -333,7 +411,7 @@ export function createPcAppMacosMenuBarTicker(
     }
 
     const seq = ++renderSeq;
-    const script = buildMacosTrayPillsCanvasScript(counts);
+    const script = buildMacosTrayPillsCanvasScript(counts, trayLogoUrl);
     void Promise.resolve(deps.executeInRenderer(script))
       .then((result) => {
         if (
