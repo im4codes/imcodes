@@ -17,9 +17,9 @@ import {
   type PcAppWorkArea,
 } from './status-ticker-core.js';
 
-export const STATUS_POPOVER_WIDTH = 368;
+export const STATUS_POPOVER_WIDTH = 520;
 export const STATUS_POPOVER_MIN_HEIGHT = 216;
-export const STATUS_POPOVER_MAX_HEIGHT = 480;
+export const STATUS_POPOVER_MAX_HEIGHT = 560;
 export const STATUS_POPOVER_GAP_PX = 6;
 export const STATUS_POPOVER_MARGIN_PX = 8;
 export const STATUS_POPOVER_CLICK_DEBOUNCE_MS = 180;
@@ -226,7 +226,7 @@ export function computeStatusPopoverHeight(
   if (payload.tasks.length > 0) {
     h += 24;
     for (const task of payload.tasks) {
-      h += (task.progressText ? 60 : 44) + 6;
+      h += (task.progressText ? 68 : 50) + (task.title.length > 34 ? 18 : 0) + 6;
     }
     if (payload.moreTasksText) {
       h += 22;
@@ -234,7 +234,10 @@ export function computeStatusPopoverHeight(
   }
   if (payload.hasSession) {
     h += 30;
-    h += payload.recentMessages.length * 36;
+    for (const msg of payload.recentMessages) {
+      const extraLines = msg.text.length > 96 ? 2 : msg.text.length > 48 ? 1 : 0;
+      h += 36 + extraLines * 16;
+    }
     if (payload.recentMessages.length === 0 && payload.tasks.length === 0) {
       h += 44;
     }
@@ -405,7 +408,7 @@ export function buildStatusPopoverPayload(params: {
     const done = total > 0 ? Math.min(total, Math.max(0, useAudit ? task.checklistAudited : task.checklistImplemented)) : 0;
     const progressText = total > 0 ? `${done}/${total}` : '';
     const progressPct = total > 0 ? Math.round((done / total) * 100) : 0;
-    const cleanTitle = sanitizeTaskField(task.title, 120);
+    const cleanTitle = sanitizeTaskField(task.title, 180);
     const stageLabel = formatTaskStageText(task, locale);
     return {
       index: idx,
@@ -428,7 +431,7 @@ export function buildStatusPopoverPayload(params: {
       roleLabel: item.role === 'assistant'
         ? tPcApp(locale, 'statusTicker.role.assistant')
         : tPcApp(locale, 'statusTicker.role.user'),
-      text: sanitizeTaskField(item.text, 180),
+      text: sanitizeTaskField(item.text, 280),
     }))
     .filter((item) => item.text.length > 0);
 
@@ -587,7 +590,7 @@ export function buildStatusPopoverDataUri(iconPath?: string | null): string {
     background: rgba(15, 23, 42, 0.65);
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 6px; padding: 1.5px 5.5px;
-    max-width: 175px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .task-badges { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
   .stage-badge {
@@ -609,7 +612,8 @@ export function buildStatusPopoverDataUri(iconPath?: string | null): string {
   }
   .task-title {
     font-size: 12px; font-weight: 600; line-height: 1.35; color: #f8fafc;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow: hidden; word-break: break-word; overflow-wrap: anywhere;
   }
   .task-progress {
     display: flex; align-items: center; gap: 7px;
@@ -656,8 +660,8 @@ export function buildStatusPopoverDataUri(iconPath?: string | null): string {
   .msg-role[data-role="assistant"] { color: #6ee7b7; background: rgba(110, 231, 183, 0.14); }
   .msg-text {
     min-width: 0; flex: 1 1 auto;
-    overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
-    word-break: break-word;
+    overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
+    word-break: break-word; overflow-wrap: anywhere;
   }
   .empty-card {
     padding: 14px 10px; border-radius: 10px; text-align: center;
@@ -685,7 +689,7 @@ export function buildStatusPopoverDataUri(iconPath?: string | null): string {
   }
   .toggle-label {
     font-size: 10.5px; color: #94a3b8;
-    max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .switch-btn {
     appearance: none; position: relative; width: 30px; height: 17px; padding: 0;

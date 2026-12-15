@@ -55,6 +55,7 @@ import {
   buildStatusPopoverDataUri,
   buildStatusPopoverPayload,
   computeStatusPopoverBounds,
+  computeStatusPopoverHeight,
   createPcAppStatusPopover,
   STATUS_POPOVER_ACTION_ORIGIN,
   STATUS_POPOVER_MAX_HEIGHT,
@@ -2203,5 +2204,82 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
       expect(fbPillRects).toHaveLength(5);
       expect(fbPillRects[0]!.x).toBe(23);
     }
+  });
+
+  it('uses widened 520x560 popover budget, supports 2-line titles and 3-line messages, and clamps cleanly on narrow screens', () => {
+    expect(STATUS_POPOVER_WIDTH).toBe(520);
+    expect(STATUS_POPOVER_MAX_HEIGHT).toBe(560);
+
+    const html = decodeURIComponent(
+      buildStatusPopoverDataUri(null).replace(/^data:text\/html;charset=utf-8,/, ''),
+    );
+    expect(html).toContain('.task-source {');
+    expect(html).toContain('max-width: 260px;');
+    expect(html).toContain('.task-title {');
+    expect(html).toContain('-webkit-line-clamp: 2;');
+    expect(html).toContain('overflow-wrap: anywhere;');
+    expect(html).not.toContain('.task-title {\n    font-size: 12px; font-weight: 600; line-height: 1.35; color: #f8fafc;\n    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;');
+    expect(html).toContain('-webkit-line-clamp: 3;');
+    expect(html).toContain('max-width: 240px;');
+
+    // Narrow workArea (< 520px) clamps width and height safely inside margins
+    const narrowWorkArea = { x: 0, y: 0, width: 420, height: 480 };
+    const narrowBounds = computeStatusPopoverBounds({
+      anchorBounds: { x: 200, y: 0, width: 40, height: 24 },
+      workArea: narrowWorkArea,
+      width: STATUS_POPOVER_WIDTH,
+      height: STATUS_POPOVER_MAX_HEIGHT,
+    });
+    expect(narrowBounds.width).toBeLessThanOrEqual(narrowWorkArea.width - 16);
+    expect(narrowBounds.height).toBeLessThanOrEqual(narrowWorkArea.height - 16);
+    expect(narrowBounds.x).toBeGreaterThanOrEqual(8);
+    expect(narrowBounds.y).toBeGreaterThanOrEqual(8);
+
+    // Height estimate reflects multi-line titles and longer messages while staying capped at MAX_HEIGHT
+    const shortSnap = buildStatusPopoverPayload({
+      locale: 'zh-CN',
+      surface: 'darwin',
+      enabled: true,
+      snapshot: {
+        activeTasks: [makeTask({ title: '短标题' })],
+        target: {
+          serverId: 'srv-1',
+          serverName: 'mini',
+          label: 'Brain',
+          sessionName: 'deck_app_brain',
+          state: 'idle',
+          recentMessages: [{ role: 'assistant', text: '短消息', ts: 1 }],
+        },
+      },
+    });
+    const longSnap = buildStatusPopoverPayload({
+      locale: 'zh-CN',
+      surface: 'darwin',
+      enabled: true,
+      snapshot: {
+        activeTasks: [
+          makeTask({
+            title: '修复桌面端状态栏暗色玻璃下拉浮窗过窄导致长中文任务标题被截断的问题并补充完整回归测试',
+          }),
+        ],
+        target: {
+          serverId: 'srv-1',
+          serverName: 'mini',
+          label: 'Brain',
+          sessionName: 'deck_app_brain',
+          state: 'running',
+          recentMessages: [
+            {
+              role: 'assistant',
+              text: '已完成状态栏下拉浮窗加宽至 520px 的布局调整，任务标题支持两行折行、来源标签放宽至 260px、最近消息支持三行显示，并在窄屏下保持安全夹紧边界。',
+            },
+          ],
+        },
+      },
+    });
+    const shortHeight = computeStatusPopoverHeight(shortSnap.payload, { x: 0, y: 0, width: 1440, height: 900 });
+    const longHeight = computeStatusPopoverHeight(longSnap.payload, { x: 0, y: 0, width: 1440, height: 900 });
+    expect(longHeight).toBeGreaterThan(shortHeight);
+    expect(longHeight).toBeLessThanOrEqual(STATUS_POPOVER_MAX_HEIGHT);
   });
 });
