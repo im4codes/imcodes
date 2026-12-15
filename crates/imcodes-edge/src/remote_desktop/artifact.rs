@@ -6117,7 +6117,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[cfg(unix)]
     fn wait_for_pid_file(pid_file: &Path, timeout: Duration) -> i32 {
         let deadline = std::time::Instant::now() + timeout;
         while std::time::Instant::now() < deadline {
@@ -6140,6 +6139,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn bounded_command_kills_hanging_subprocess_and_staging_guard_cleans_up() {
         let dir = std::env::temp_dir().join(format!("rd_bounded_cmd_{}", Uuid::new_v4()));
@@ -6167,7 +6167,6 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(3));
         }
         assert!(!stage_dir.exists());
-        #[cfg(unix)]
         assert_pid_file_not_alive_if_present(&pid_file);
         let _ = fs::remove_dir_all(&dir);
     }
