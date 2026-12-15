@@ -12,7 +12,6 @@ import {
   addWorkspaceAggregateItem,
   decodeWorkspaceAggregateTabId,
   encodeWorkspaceAggregateTabId,
-  estimateWorkspaceAggregateTabMinWidthPx,
   formatWorkspaceAggregateServerBadge,
   hasWorkspaceAggregateItem,
   isAuthorizedWorkspaceBrain,
@@ -653,18 +652,12 @@ describe('workspace-aggregate pure helpers', () => {
     expect(formatWorkspaceAggregateServerBadge('prod-east-cluster-01')).toBe('prod..01');
     expect(formatWorkspaceAggregateServerBadge('  prod-east-cluster-01  ')).toBe('prod..01');
     expect(formatWorkspaceAggregateServerBadge('生产环境核心管理主机')).toBe('生产环境..主机');
+    const bmpEmojiShort = formatWorkspaceAggregateServerBadge('⚡⚡⚡⚡⚡A');
+    expect(bmpEmojiShort).toBe('⚡⚡⚡⚡⚡A');
+    const bmpEmojiLong = formatWorkspaceAggregateServerBadge('⚡⚡⚡⚡-host-⚡⚡');
+    expect(bmpEmojiLong).toBe('⚡⚡⚡⚡..⚡⚡');
     const emojiTruncated = formatWorkspaceAggregateServerBadge('🚀alpha-beta-01');
     expect(emojiTruncated).toBe('🚀alp..01');
     expect(Array.from(emojiTruncated.replace('..', '')).length).toBeGreaterThanOrEqual(6);
-
-    const asciiMin = estimateWorkspaceAggregateTabMinWidthPx('k1-srv', { seq: 1 });
-    const longAsciiMin = estimateWorkspaceAggregateTabMinWidthPx('prod..01', { seq: 1 });
-    const cjkMin = estimateWorkspaceAggregateTabMinWidthPx('生产环境..主机', { seq: 1 });
-    const sharedMin = estimateWorkspaceAggregateTabMinWidthPx('k1-srv', { seq: 10, hasSharedIndicator: true });
-    expect(asciiMin).toBeGreaterThanOrEqual(90);
-    expect(longAsciiMin).toBeGreaterThan(asciiMin);
-    expect(cjkMin).toBeGreaterThan(longAsciiMin);
-    expect(sharedMin).toBeGreaterThan(asciiMin);
-    expect(estimateWorkspaceAggregateTabMinWidthPx('')).toBe(0);
   });
 });

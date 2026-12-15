@@ -643,35 +643,3 @@ export function formatWorkspaceAggregateServerBadge(serverName: string): string 
   if (chars.length <= WORKSPACE_SERVER_BADGE_MAX_CHARS) return trimmed;
   return `${chars.slice(0, WORKSPACE_SERVER_BADGE_HEAD_CHARS).join('')}..${chars.slice(-WORKSPACE_SERVER_BADGE_TAIL_CHARS).join('')}`;
 }
-
-function isWideBadgeGlyph(ch: string): boolean {
-  const cp = ch.codePointAt(0);
-  if (cp === undefined || cp < 0x1100) return false;
-  return cp >= 0x1f000 || /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe6f\uff00-\uff60\uffe0-\uffe6]/.test(ch);
-}
-
-/**
- * Estimates the minimum width (in CSS px) needed for an aggregate `.tab` button
- * so its `.tab-top-left-badges` strip (`seq + agent + serverBadge [+ shared]`)
- * fits without crushing `.tab-server-badge` when the session label is very short.
- */
-export function estimateWorkspaceAggregateTabMinWidthPx(
-  badgeText: string,
-  options?: { seq?: number; hasSharedIndicator?: boolean },
-): number {
-  const chars = Array.from(badgeText);
-  if (chars.length === 0) return 0;
-  const seqDigits = Math.max(1, String(Math.max(1, options?.seq ?? 1)).length);
-  const seqWidth = seqDigits * 6 + 8;
-  const agentBadgeWidth = 22;
-  const sharedWidth = options?.hasSharedIndicator ? 14 : 0;
-  const gapsWidth = options?.hasSharedIndicator ? 6 : 4;
-  const badgeChromeAndMargin = 16;
-  let glyphWidth = 0;
-  for (const ch of chars) {
-    if (ch === '.') glyphWidth += 3.5;
-    else if (isWideBadgeGlyph(ch)) glyphWidth += 9.5;
-    else glyphWidth += 6.5;
-  }
-  return Math.ceil(seqWidth + agentBadgeWidth + sharedWidth + gapsWidth + badgeChromeAndMargin + glyphWidth);
-}

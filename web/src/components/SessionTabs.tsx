@@ -13,7 +13,6 @@ import { appendMissingOrderIds, reorderOrderIdsPreservingHidden, sameOrderIds } 
 import { readLegacyTabOrder, sortSessionsByTabOrder } from '../keyboard-shortcuts.js';
 import { triggerHaptic } from '../util/haptics.js';
 import {
-  estimateWorkspaceAggregateTabMinWidthPx,
   formatWorkspaceAggregateServerBadge,
   hasWorkspaceAggregateItem,
   type ResolvedWorkspaceAggregateTab,
@@ -944,12 +943,6 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
           ? `${aggTab.serverName} · ${s.agentType}${s.agentVersion ? ` ${s.agentVersion}` : ''} — ${aggTab.serverMissing ? t('workspace.server_missing') : aggTab.sessionMissing ? t('workspace.session_missing') : !aggTab.serverOnline ? t('workspace.server_offline') : aggTab.state}`
           : `${s.agentType}${s.agentVersion ? ` ${s.agentVersion}` : ''} — ${s.state}${isPinned ? ' (pinned)' : ''}`;
         const aggServerBadgeText = aggTab ? formatWorkspaceAggregateServerBadge(aggTab.serverName) : '';
-        const aggTabMinWidthPx = aggTab && aggServerBadgeText
-          ? estimateWorkspaceAggregateTabMinWidthPx(aggServerBadgeText, {
-              seq: idx + 1,
-              hasSharedIndicator: Boolean(s.sharedState),
-            })
-          : 0;
 
         return (
           <div
@@ -997,7 +990,6 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
             ) : (
               <button
                 class={classes}
-                style={aggTabMinWidthPx ? { minWidth: `${aggTabMinWidthPx}px` } : undefined}
                 role="tab"
                 aria-selected={isActive}
                 onClick={() => {
@@ -1039,25 +1031,43 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
                   <SharedStateIndicator state={s.sharedState} compact iconOnly />
                 </span>
                 {isPinned && <span class="tab-pin" aria-hidden="true">📌</span>}
-                {aggTab && aggStatusKind && (
-                  <span
-                    class={`tab-status-dot is-${aggStatusKind}`}
-                    data-testid={`workspace-tab-status-${aggTab.tabId}`}
-                    aria-hidden="true"
-                  />
-                )}
-                <span class="tab-label-text">{aggTab ? aggTab.displayLabel : getLabel(s)}</span>
-                {effectiveState === 'error' && (
-                  <span
-                    class="tab-session-error"
-                    role="img"
-                    aria-label={s.error ?? t('session.state_error')}
-                    title={s.error ?? t('session.state_error')}
-                  >
-                    ⚠️
+                {aggTab ? (
+                  <span class="tab-agg-main">
+                    {aggStatusKind && (
+                      <span
+                        class={`tab-status-dot is-${aggStatusKind}`}
+                        data-testid={`workspace-tab-status-${aggTab.tabId}`}
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span class="tab-label-text">{aggTab.displayLabel}</span>
+                    {effectiveState === 'error' && (
+                      <span
+                        class="tab-session-error"
+                        role="img"
+                        aria-label={s.error ?? t('session.state_error')}
+                        title={s.error ?? t('session.state_error')}
+                      >
+                        ⚠️
+                      </span>
+                    )}
                   </span>
+                ) : (
+                  <>
+                    <span class="tab-label-text">{getLabel(s)}</span>
+                    {effectiveState === 'error' && (
+                      <span
+                        class="tab-session-error"
+                        role="img"
+                        aria-label={s.error ?? t('session.state_error')}
+                        title={s.error ?? t('session.state_error')}
+                      >
+                        ⚠️
+                      </span>
+                    )}
+                    {p2pSessionLabels?.has(s.name) && <span class="p2p-tag">{t('session.p2p_tag')}</span>}
+                  </>
                 )}
-                {!aggTab && p2pSessionLabels?.has(s.name) && <span class="p2p-tag">{t('session.p2p_tag')}</span>}
                 {/* tool call indicator removed — too flashy */}
               </button>
             )}

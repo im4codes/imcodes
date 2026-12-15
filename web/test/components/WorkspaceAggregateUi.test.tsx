@@ -930,19 +930,15 @@ describe('WorkspaceAggregate UI components', () => {
     expect(badge3.textContent).toBe('k1-srv');
     expect(badge4.textContent).toBe('100管理机');
 
-    // Full server name preserved on button title
+    // Aggregate tabs use .tab-agg-main grid layout and preserve full serverName in button title
     expect(tabEls[0]!.getAttribute('title')).toContain('prod-east-cluster-01');
     expect(tabEls[1]!.getAttribute('title')).toContain('生产环境核心管理主机');
-
-    // Each aggregate tab computes an explicit non-crushing minWidth >= 90px
     for (const tabEl of tabEls) {
-      expect(Number.parseInt(tabEl.style.minWidth, 10)).toBeGreaterThanOrEqual(90);
+      expect(tabEl.querySelector('.tab-agg-main')).toBeTruthy();
+      expect(tabEl.style.minWidth).toBe('');
     }
-    expect(Number.parseInt(tabEls[1]!.style.minWidth, 10)).toBeGreaterThan(
-      Number.parseInt(tabEls[0]!.style.minWidth, 10),
-    );
 
-    // Normal non-aggregate tabs must NOT get aggregate class or inflated inline minWidth
+    // Normal non-aggregate tabs must NOT get aggregate class or .tab-agg-main
     cleanup();
     const normalRender = render(
       <SessionTabs
@@ -962,12 +958,14 @@ describe('WorkspaceAggregate UI components', () => {
     const normalBar = normalRender.container.querySelector('.tab-bar')!;
     expect(normalBar.classList.contains('is-workspace-aggregate')).toBe(false);
     const normalTab = normalRender.container.querySelector<HTMLButtonElement>('[role="tab"]')!;
+    expect(normalTab.querySelector('.tab-agg-main')).toBeNull();
     expect(normalTab.style.minWidth).toBe('');
 
-    // CSS contract: .tab-server-badge must not shrink or clamp to 60px, and aggregate tabs have min-width fallback
+    // CSS contract: .tab-server-badge must not shrink or clamp to 60px, and aggregate tabs size via CSS Grid
     const css = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../../src/styles.css'), 'utf8');
     expect(css).toMatch(/\.tab-server-badge\s*\{[^}]*max-width:\s*none;[^}]*flex-shrink:\s*0;/s);
-    expect(css).toMatch(/\.tab-bar\.is-workspace-aggregate\s+\.tab\s*\{\s*min-width:\s*84px;/s);
-    expect(css).toMatch(/\.layout\s+\.tab-bar\.is-workspace-aggregate\s+\.tab,\s*\.layout\.layout-mobile\s+\.tab-bar\.is-workspace-aggregate\s+\.tab\s*\{\s*min-width:\s*84px;/s);
+    expect(css).toMatch(/\.tab-bar\.is-workspace-aggregate\s+\.tab\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*auto;[^}]*padding:\s*0;/s);
+    expect(css).toMatch(/\.tab-bar\.is-workspace-aggregate\s+\.tab-top-left-badges\s*\{[^}]*position:\s*relative;[^}]*width:\s*max-content;/s);
+    expect(css).toMatch(/\.layout\s+\.tab-bar\.is-workspace-aggregate\s+\.tab,\s*\.layout\.layout-mobile\s+\.tab-bar\.is-workspace-aggregate\s+\.tab\s*\{\s*padding:\s*0;/s);
   });
 });

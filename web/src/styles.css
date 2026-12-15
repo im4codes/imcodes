@@ -31024,6 +31024,14 @@ html.native-mac-desktop .remote-desktop-window-blocked {
     font-size: 11px;
   }
 
+  html[data-native-platform="android"] .tab-bar.is-workspace-aggregate .tab {
+    padding: 0;
+  }
+
+  html[data-native-platform="android"] .tab-bar.is-workspace-aggregate .tab-agg-main {
+    padding: 0 10px;
+  }
+
   html[data-native-platform="android"] .tab-tool {
     max-width: 48px;
     font-size: 8.5px;
@@ -36689,8 +36697,42 @@ html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb:hover {
   background: rgba(30, 41, 59, 0.92);
   border-color: rgba(148, 163, 184, 0.35);
 }
+.tab-bar.is-workspace-aggregate .tab-wrap {
+  flex-shrink: 0;
+}
 .tab-bar.is-workspace-aggregate .tab {
-  min-width: 84px;
+  display: grid;
+  grid-template-columns: auto;
+  grid-template-rows: 1fr;
+  align-items: center;
+  justify-items: center;
+  padding: 0;
+  flex-shrink: 0;
+}
+.tab-bar.is-workspace-aggregate .tab-top-left-badges {
+  position: relative;
+  grid-row: 1;
+  grid-column: 1;
+  align-self: start;
+  justify-self: start;
+  top: -3px;
+  left: 0;
+  width: max-content;
+  max-width: none;
+  margin-right: 4px;
+}
+.tab-bar.is-workspace-aggregate .tab-agg-main {
+  grid-row: 1;
+  grid-column: 1;
+  align-self: center;
+  justify-self: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 0 15px;
 }
 .tab-status-dot {
   width: 7px;
@@ -38293,7 +38335,12 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
 
 .layout .tab-bar.is-workspace-aggregate .tab,
 .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab {
-  min-width: 84px;
+  padding: 0;
+}
+
+.layout .tab-bar.is-workspace-aggregate .tab-agg-main,
+.layout.layout-mobile .tab-bar.is-workspace-aggregate .tab-agg-main {
+  padding: 0 12px;
 }
 
 .layout .tab:not(.incognito),
