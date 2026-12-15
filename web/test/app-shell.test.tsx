@@ -29082,4 +29082,216 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     expect(await screen.findByTestId('session-pane-deck_x')).toBeTruthy();
     view.unmount();
   }, 20_000);
+
+  it('syncs setServerR2RelayEnabled from fetchMe after native cached startup /me 1500ms timeout, recovers on WS reconnect / visibility, and stays generation-isolated & fail-closed', async () => {
+    nativeState.value = true;
+
+    // 1. Native cached startup: verifyStartupMe (apiFetch /me) times out at 1500ms, then fetchMe completes with r2RelayEnabled: true -> enables R2 relay
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://native.example.com' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    getServerUrlMock.mockResolvedValue('https://native.example.com');
+    getAuthKeyMock.mockResolvedValue('valid-cached-key');
+
+    const { ApiError } = await import('../src/api.js');
+    let resolveDelayedFetchMe!: (val: { id: string; is_admin: boolean; display_name: string | null; username: string | null; has_password: boolean; r2RelayEnabled?: boolean }) => void;
+    apiFetchMock.mockImplementation(async (path: string, opts?: { signal?: AbortSignal }) => {
+      if (path === '/api/auth/user/me') {
+        return new Promise((_resolve, reject) => {
+          if (opts?.signal?.aborted) {
+            reject(opts.signal.reason ?? new ApiError(504, 'startup_me_timeout'));
+            return;
+          }
+          opts?.signal?.addEventListener('abort', () => {
+            reject(opts.signal?.reason ?? new ApiError(504, 'startup_me_timeout'));
+          }, { once: true });
+        });
+      }
+      if (path === '/api/server') return serverList();
+      if (path === '/api/server/srv-1/sessions') return sessionList();
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+    fetchMeMock.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveDelayedFetchMe = resolve;
+    }));
+
+    const { App } = await importApp();
+    const { isServerR2RelayEnabled, setServerR2RelayEnabled } = await import('../src/r2-relay-preference.js');
+    setServerR2RelayEnabled(false);
+    let view = render(<App />);
+    try {
+      expect(await screen.findByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+      expect(resolveDelayedFetchMe).toBeTypeOf('function');
+      expect(isServerR2RelayEnabled()).toBe(false);
+
+      await act(async () => {
+        resolveDelayedFetchMe({
+          id: 'user-1',
+          is_admin: false,
+          display_name: 'Ada',
+          username: 'ada',
+          has_password: true,
+          r2RelayEnabled: true,
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(isServerR2RelayEnabled()).toBe(true));
+
+      // Unmount and reset for scenario 2: transient offline startup where BOTH startup /me and initial fetchMe fail -> WS connected recovers
+      view.unmount();
+      cleanup();
+      setServerR2RelayEnabled(false);
+
+      let offlinePhase = true;
+      apiFetchMock.mockImplementation(async (path: string) => {
+        if (path === '/api/auth/user/me' && offlinePhase) {
+          throw new Error('network_offline');
+        }
+        if (path === '/api/server') return serverList();
+        if (path === '/api/server/srv-1/sessions') return sessionList();
+        if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+        return { id: 'user-1', r2RelayEnabled: true };
+      });
+      fetchMeMock.mockReset();
+      fetchMeMock.mockImplementation(async () => {
+        if (offlinePhase) {
+          throw new Error('network_offline');
+        }
+        return {
+          id: 'user-1',
+          is_admin: false,
+          display_name: 'Ada',
+          username: 'ada',
+          has_password: true,
+          r2RelayEnabled: true,
+        };
+      });
+
+      const addDocSpy = vi.spyOn(document, 'addEventListener');
+      const removeDocSpy = vi.spyOn(document, 'removeEventListener');
+      try {
+        view = render(<App />);
+        expect(await screen.findByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+        await waitFor(() => expect(fetchMeMock).toHaveBeenCalledTimes(1));
+        expect(isServerR2RelayEnabled()).toBe(false);
+
+        // Cooldown (< 1500ms) keeps rapid visibilitychange from tight-looping while offline
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+        act(() => {
+          document.dispatchEvent(new Event('visibilitychange'));
+        });
+        expect(fetchMeMock).toHaveBeenCalledTimes(1);
+
+        // Network recovers and WS connects -> retry fetchMe runs and enables R2 relay
+        offlinePhase = false;
+        const wsClient = await getActiveWsClient();
+        await act(async () => {
+          wsClient.emit({ type: 'session.event', event: 'connected' });
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        await waitFor(() => expect(isServerR2RelayEnabled()).toBe(true));
+        expect(fetchMeMock).toHaveBeenCalledTimes(2);
+
+        // Logout resets serverR2RelayEnabled fail-closed to false
+        fireEvent.click(screen.getByRole('button', { name: 'Log Out' }));
+        await waitFor(() => expect(localStorage.getItem('rcc_auth')).toBeNull());
+        expect(isServerR2RelayEnabled()).toBe(false);
+      } finally {
+        view.unmount();
+        const visAdded = addDocSpy.mock.calls.filter(([evt]) => evt === 'visibilitychange').length;
+        const visRemoved = removeDocSpy.mock.calls.filter(([evt]) => evt === 'visibilitychange').length;
+        expect(visRemoved).toBeGreaterThanOrEqual(visAdded);
+        addDocSpy.mockRestore();
+        removeDocSpy.mockRestore();
+      }
+
+      // 3. Stale-generation response (r2RelayEnabled: true) after Logout is ignored, and r2RelayEnabled: false / omitted stays fail-closed
+      cleanup();
+      setServerR2RelayEnabled(false);
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://native.example.com' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+      apiFetchMock.mockImplementation(async (path: string) => {
+        if (path === '/api/auth/user/me') return new Promise(() => {});
+        if (path === '/api/server') return serverList();
+        if (path === '/api/server/srv-1/sessions') return sessionList();
+        if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+        return {};
+      });
+      let resolveStaleMe!: (val: { id: string; is_admin: boolean; display_name: string | null; username: string | null; has_password: boolean; r2RelayEnabled?: boolean }) => void;
+      fetchMeMock.mockReset();
+      fetchMeMock.mockImplementationOnce(() => new Promise((resolve) => {
+        resolveStaleMe = resolve;
+      }));
+
+      view = render(<App />);
+      expect(await screen.findByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+      expect(resolveStaleMe).toBeTypeOf('function');
+
+      fireEvent.click(screen.getByRole('button', { name: 'Log Out' }));
+      await waitFor(() => expect(localStorage.getItem('rcc_auth')).toBeNull());
+      await act(async () => {
+        resolveStaleMe({
+          id: 'user-1',
+          is_admin: true,
+          display_name: 'Ada',
+          username: 'ada',
+          has_password: true,
+          r2RelayEnabled: true,
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(isServerR2RelayEnabled()).toBe(false);
+      view.unmount();
+
+      // 4. Visibility resume recovery when initial fetchMe failed transiently, plus fail-closed when r2RelayEnabled is omitted/false
+      cleanup();
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://native.example.com' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+      const nowSpy = vi.spyOn(Date, 'now');
+      let fakeNow = 100_000;
+      nowSpy.mockImplementation(() => fakeNow);
+      let visPhaseFail = true;
+      fetchMeMock.mockReset();
+      fetchMeMock.mockImplementation(async () => {
+        if (visPhaseFail) throw new Error('offline_boot');
+        return {
+          id: 'user-1',
+          is_admin: false,
+          display_name: 'Ada',
+          username: 'ada',
+          has_password: true,
+          r2RelayEnabled: false,
+        };
+      });
+      try {
+        view = render(<App />);
+        expect(await screen.findByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+        await waitFor(() => expect(fetchMeMock).toHaveBeenCalledTimes(1));
+        expect(isServerR2RelayEnabled()).toBe(false);
+
+        visPhaseFail = false;
+        fakeNow += 2_000;
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+        await act(async () => {
+          document.dispatchEvent(new Event('visibilitychange'));
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        await waitFor(() => expect(fetchMeMock).toHaveBeenCalledTimes(2));
+        expect(isServerR2RelayEnabled()).toBe(false);
+      } finally {
+        nowSpy.mockRestore();
+        view.unmount();
+      }
+    } finally {
+      setServerR2RelayEnabled(false);
+      nativeState.value = false;
+    }
+  }, 20_000);
 });

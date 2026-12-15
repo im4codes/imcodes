@@ -13892,8 +13892,10 @@ afterEach(() => {
       expect(container.querySelector('.controls-composer-mobile-expanded .composer-upload-split')).toBeTruthy();
       expect(input.classList.contains('controls-input-with-trailing-5')).toBe(true);
 
-      // When r2RelayAvailable is false, mobile falls back cleanly to a single direct upload trigger
-      setServerR2RelayEnabled(false);
+      // When r2RelayAvailable is false, mobile falls back cleanly to a single direct upload trigger, and restores split buttons reactively when enabled later
+      await act(async () => {
+        setServerR2RelayEnabled(false);
+      });
       rerender(
         <SessionControls
           ws={ws as any}
@@ -13905,6 +13907,12 @@ afterEach(() => {
       expect(screen.queryByTestId('composer-r2-upload-btn')).toBeNull();
       expect(screen.queryByTestId('composer-upload-menu-btn')).toBeNull();
       expect(container.querySelector('.btn-attachment-embedded')).toBeTruthy();
+
+      await act(async () => {
+        setServerR2RelayEnabled(true);
+      });
+      expect(screen.getByTestId('composer-upload-direct-btn')).toBeTruthy();
+      expect(screen.getByTestId('composer-r2-upload-btn')).toBeTruthy();
     } finally {
       directFileTransferMocks.useUploadFileWithDirectFallbackMock = false;
       setServerR2RelayEnabled(false);

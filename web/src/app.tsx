@@ -568,6 +568,7 @@ import {
   configureApiKey,
   clearApiKey,
   fetchMe,
+  type MeResponse,
   getApiKey,
   normalizeLocalWebPreviewPath,
   listP2pRuns,
@@ -1728,6 +1729,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // flash the message for the instant LoginPage mounts ahead of /me).
   const [sessionNotStuck, setSessionNotStuck] = useState(false);
   const authMutationGenerationRef = useRef(0);
+  const meProfileSyncRef = useRef<{
+    key: string;
+    inFlight: boolean;
+    succeeded: boolean;
+    lastFailedAt: number;
+  } | null>(null);
+  const applySyncedMeProfileRef = useRef<((
+    me: MeResponse,
+    expectedGen: number,
+    expectedUserId: string,
+    expectedBaseUrl: string,
+    isCancelled?: () => boolean,
+  ) => void) | null>(null);
   const activeAuthAttemptSettlementsRef = useRef(new Set<Promise<void>>());
   const authCredentialCleanupCountRef = useRef(0);
   const [authCredentialCleanupPending, setAuthCredentialCleanupPending] = useState(false);
@@ -4057,6 +4071,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const expectedGen = authMutationGenerationRef.current;
       const expectedUserId = auth.userId;
       const expectedBaseUrl = auth.baseUrl;
+      const contextKey = `${expectedGen}:${expectedUserId}:${expectedBaseUrl}`;
+      if (
+        meProfileSyncRef.current?.key === contextKey
+        && (meProfileSyncRef.current.inFlight || !meProfileSyncRef.current.succeeded)
+      ) {
+        verifyInFlight = false;
+        return;
+      }
       const isCurrentContext = () => (
         appMountedRef.current
         && authMutationGenerationRef.current === expectedGen
@@ -4064,7 +4086,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         && authRef.current?.baseUrl === expectedBaseUrl
       );
       try {
-        await fetchMe({ expectedUserId, shouldNotifyAuthExpired: isCurrentContext });
+        const me = await fetchMe({ expectedUserId, shouldNotifyAuthExpired: isCurrentContext });
+        applySyncedMeProfileRef.current?.(me, expectedGen, expectedUserId, expectedBaseUrl);
       } catch (err) {
         if (err instanceof ApiError && err.status === 401 && isCurrentContext()) {
           await clearAuthState(reason, { credentialServerUrl: expectedBaseUrl });
@@ -4234,6 +4257,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         ...serverAccountScope(server),
       });
       setServers((prev) => prev.filter((s) => s.id !== server.id));
+      primaryServersRef.current = primaryServersRef.current.filter((s) => s.id !== server.id);
       ownedServerIdsRef.current.delete(server.id);
       knownOwnedServerIdsRef.current?.delete(server.id);
       setNewDevicePushPrompts((prev) => prev.filter((item) => item.id !== server.id));
@@ -4434,7 +4458,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       && authRef.current?.userId === expectedUserId
       && authRef.current?.baseUrl === expectedBaseUrl
     );
-    void fetchMe({ expectedUserId, shouldNotifyAuthExpired: isCurrentContext }).catch(async (err) => {
+    void fetchMe({ expectedUserId, shouldNotifyAuthExpired: isCurrentContext }).then((me) => {
+      applySyncedMeProfileRef.current?.(me, expectedGen, expectedUserId, expectedBaseUrl);
+    }).catch(async (err) => {
       if (err instanceof ApiError && err.status === 401 && isCurrentContext()) {
         await clearAuthState('server_offline_verify_401', { credentialServerUrl: expectedBaseUrl });
       }
@@ -6664,14 +6690,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const targetUrl = authRef.current?.baseUrl ?? nativeServerUrlRef.current;
       if (!targetUrl) {
         setSavedAccounts([]);
-        setCompanionAccounts([]);
+        setCompanionAccounts((prev) => (prev.length === 0 ? prev : []));
         return;
       }
       const list = await listSavedAccounts(targetUrl).catch(() => [] as SavedAccountInfo[]);
       if (isStaleAccountRefresh()) return;
       setSavedAccounts(list);
       setMaxSavedAccounts(MAX_MULTI_ACCOUNTS);
-      setCompanionAccounts([]);
+      setCompanionAccounts((prev) => (prev.length === 0 ? prev : []));
       return;
     }
     try {
@@ -6686,7 +6712,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const companions = Array.isArray(res?.companionAccounts)
         ? res.companionAccounts.filter((c) => c.userId && c.userId !== activeUserId)
         : [];
-      setCompanionAccounts(companions);
+      setCompanionAccounts((prev) => (prev.length === 0 && companions.length === 0 ? prev : companions));
     } catch {
       // Ignore network/mock failures on auxiliary account slot lookup
     }
@@ -6705,8 +6731,122 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setAccountSwitchError(null);
   }, [auth?.userId, auth?.baseUrl]);
 
+  const applySyncedMeProfile = useCallback((
+    me: MeResponse,
+    expectedGen: number,
+    expectedUserId: string,
+    expectedBaseUrl: string,
+    isCancelled?: () => boolean,
+  ) => {
+    if (
+      isCancelled?.()
+      || !appMountedRef.current
+      || authMutationGenerationRef.current !== expectedGen
+      || authRef.current?.userId !== expectedUserId
+      || authRef.current?.baseUrl !== expectedBaseUrl
+      || me.id !== expectedUserId
+    ) {
+      return;
+    }
+    const contextKey = `${expectedGen}:${expectedUserId}:${expectedBaseUrl}`;
+    meProfileSyncRef.current = {
+      key: contextKey,
+      inFlight: false,
+      succeeded: true,
+      lastFailedAt: 0,
+    };
+    setIsAdmin(Boolean(me.is_admin));
+    setIsDocCollaborator(me.scope === 'doc_collaborator');
+    setCurrentUserMe(me as ClientUserMeResponse);
+    setUserDisplayName(me.display_name ?? null);
+    setUsername(me.username ?? null);
+    setUserHasPassword(me.has_password === true);
+    setServerR2RelayEnabled(me.r2RelayEnabled === true);
+    if (isNative() && expectedBaseUrl) {
+      void syncSavedAccountProfile(expectedBaseUrl, {
+        userId: me.id,
+        username: me.username,
+        displayName: me.display_name,
+        enterprise: (me as ClientUserMeResponse).enterprise ?? null,
+      }).then(() => {
+        if (
+          isCancelled?.()
+          || !appMountedRef.current
+          || authMutationGenerationRef.current !== expectedGen
+          || authRef.current?.userId !== expectedUserId
+          || authRef.current?.baseUrl !== expectedBaseUrl
+        ) {
+          return;
+        }
+        return refreshSavedAccounts();
+      });
+    } else {
+      void refreshSavedAccounts();
+    }
+  }, [refreshSavedAccounts]);
+  applySyncedMeProfileRef.current = applySyncedMeProfile;
+
+  const syncCurrentUserMe = useCallback((mode: 'mount' | 'recovery' | 'ws_connected'): (() => void) | undefined => {
+    const activeAuth = authRef.current;
+    if (!activeAuth || (isNative() && !nativeReadyRef.current)) return undefined;
+    let localCancelled = false;
+    const expectedGen = authMutationGenerationRef.current;
+    const expectedUserId = activeAuth.userId;
+    const expectedBaseUrl = activeAuth.baseUrl;
+    const contextKey = `${expectedGen}:${expectedUserId}:${expectedBaseUrl}`;
+    const prev = meProfileSyncRef.current;
+    if (prev?.key === contextKey) {
+      if (prev.inFlight) return undefined;
+      if (mode !== 'mount' && prev.succeeded) return undefined;
+      if (mode === 'recovery' && prev.lastFailedAt > 0 && Date.now() - prev.lastFailedAt < 1_500) {
+        return undefined;
+      }
+    }
+    meProfileSyncRef.current = {
+      key: contextKey,
+      inFlight: true,
+      succeeded: prev?.key === contextKey ? prev.succeeded : false,
+      lastFailedAt: prev?.key === contextKey ? prev.lastFailedAt : 0,
+    };
+    const isCurrentContext = () => (
+      !localCancelled
+      && appMountedRef.current
+      && authMutationGenerationRef.current === expectedGen
+      && authRef.current?.userId === expectedUserId
+      && authRef.current?.baseUrl === expectedBaseUrl
+    );
+    fetchMe({ expectedUserId, shouldNotifyAuthExpired: isCurrentContext }).then((me) => {
+      if (!isCurrentContext() || me.id !== expectedUserId) {
+        if (meProfileSyncRef.current?.key === contextKey && meProfileSyncRef.current.inFlight) {
+          meProfileSyncRef.current = { ...meProfileSyncRef.current, inFlight: false };
+        }
+        return;
+      }
+      applySyncedMeProfile(me, expectedGen, expectedUserId, expectedBaseUrl, () => localCancelled);
+    }).catch((err) => {
+      if (meProfileSyncRef.current?.key === contextKey) {
+        meProfileSyncRef.current = {
+          key: contextKey,
+          inFlight: false,
+          succeeded: false,
+          lastFailedAt: Date.now(),
+        };
+      }
+      if (err instanceof ApiError && err.status === 401 && isCurrentContext()) {
+        void clearAuthState('me_profile_401', { credentialServerUrl: expectedBaseUrl });
+      }
+    });
+    return () => {
+      localCancelled = true;
+      if (meProfileSyncRef.current?.key === contextKey && meProfileSyncRef.current.inFlight) {
+        meProfileSyncRef.current = { ...meProfileSyncRef.current, inFlight: false };
+      }
+    };
+  }, [applySyncedMeProfile, clearAuthState]);
+
   useEffect(() => {
     if (!auth) {
+      meProfileSyncRef.current = null;
       setIsAdmin(false);
       setIsDocCollaborator(false);
       setCurrentUserMe(null);
@@ -6720,56 +6860,28 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return;
     }
     if (isNative() && !nativeReady) return;
-    let cancelled = false;
-    const expectedGen = authMutationGenerationRef.current;
-    const expectedUserId = auth.userId;
-    const expectedBaseUrl = auth.baseUrl;
-    const isCurrentContext = () => (
-      !cancelled
-      && appMountedRef.current
-      && authMutationGenerationRef.current === expectedGen
-      && authRef.current?.userId === expectedUserId
-      && authRef.current?.baseUrl === expectedBaseUrl
-    );
-    fetchMe({ expectedUserId, shouldNotifyAuthExpired: isCurrentContext }).then((me) => {
-      if (!isCurrentContext() || me.id !== expectedUserId) {
-        return;
-      }
-      setIsAdmin(me.is_admin);
-      setIsDocCollaborator(me.scope === 'doc_collaborator');
-      setCurrentUserMe(me as ClientUserMeResponse);
-      setUserDisplayName(me.display_name);
-      setUsername(me.username);
-      setUserHasPassword(me.has_password);
-      if (isNative() && expectedBaseUrl) {
-        void syncSavedAccountProfile(expectedBaseUrl, {
-          userId: me.id,
-          username: me.username,
-          displayName: me.display_name,
-          enterprise: (me as ClientUserMeResponse).enterprise ?? null,
-        }).then(() => {
-          if (
-            cancelled
-            || !appMountedRef.current
-            || authMutationGenerationRef.current !== expectedGen
-            || authRef.current?.userId !== expectedUserId
-          ) {
-            return;
-          }
-          return refreshSavedAccounts();
-        });
-      } else {
-        void refreshSavedAccounts();
-      }
-    }).catch((err) => {
-      if (err instanceof ApiError && err.status === 401 && isCurrentContext()) {
-        void clearAuthState('me_profile_401', { credentialServerUrl: expectedBaseUrl });
-      }
-    });
-    return () => {
-      cancelled = true;
+    return syncCurrentUserMe('mount');
+  }, [auth, nativeReady, refreshSavedAccounts, syncCurrentUserMe]);
+
+  useEffect(() => {
+    if (!auth || (isNative() && !nativeReady)) return;
+    let cancelRecovery: (() => void) | undefined;
+    if (connected) {
+      cancelRecovery = syncCurrentUserMe('ws_connected');
+    }
+    const onRecover = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      cancelRecovery?.();
+      cancelRecovery = syncCurrentUserMe('recovery');
     };
-  }, [auth, clearAuthState, nativeReady, refreshSavedAccounts]);
+    document.addEventListener('visibilitychange', onRecover);
+    window.addEventListener('online', onRecover);
+    return () => {
+      cancelRecovery?.();
+      document.removeEventListener('visibilitychange', onRecover);
+      window.removeEventListener('online', onRecover);
+    };
+  }, [auth, connected, nativeReady, syncCurrentUserMe]);
 
   const EnterpriseConsoleComponent = enterprisePlugin.enabled ? enterprisePlugin.EnterpriseConsole : undefined;
   const canAccessEnterpriseConsole = Boolean(
