@@ -6,6 +6,7 @@ export const TIMELINE_OPTIMISTIC_EVENT_ID_PREFIX = 'optimistic:';
 export const TIMELINE_SEND_METADATA_FIELDS = [
   'commandId', 'clientMessageId', 'sharedActor', 'messageOrigin', 'aliasAudit',
   'attachments', 'queueAppended', 'pendingMessageVersion', 'uiLocale',
+  'askToolUseId', 'askAnswerCommandId',
 ] as const;
 
 /** Identity of one send, not its body, label, timestamp or delivery attempt.

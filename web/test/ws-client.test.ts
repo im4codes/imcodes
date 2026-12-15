@@ -4389,4 +4389,26 @@ describe('WsClient', () => {
       vi.useRealTimers();
     }
   });
+
+  it('sendSessionMessage returns false when disconnected and true with optional askToolUseId when open', async () => {
+    const client = new WsClient('http://localhost', 'srv-1');
+    expect(client.sendSessionMessage('deck_alpha_brain', 'offline')).toBe(false);
+
+    const connected = await connectClient();
+    lastWs!.send.mockClear();
+    expect(connected.sendSessionMessage('deck_alpha_brain', '[Env] Staging', { askToolUseId: 'tu-ws-1' })).toBe(true);
+    expect(lastWs!.send).toHaveBeenCalledTimes(1);
+    const frame = JSON.parse(lastWs!.send.mock.calls[0]![0] as string) as Record<string, unknown>;
+    expect(frame).toMatchObject({
+      type: 'session.send',
+      sessionName: 'deck_alpha_brain',
+      text: '[Env] Staging',
+      askToolUseId: 'tu-ws-1',
+    });
+
+    // Socket drop returns false rather than pretending it was sent
+    lastWs!.emit('close', { code: 1006, reason: 'drop' });
+    expect(connected.sendSessionMessage('deck_alpha_brain', 'dropped')).toBe(false);
+    connected.disconnect();
+  });
 });

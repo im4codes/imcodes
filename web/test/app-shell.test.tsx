@@ -955,6 +955,7 @@ vi.mock('../src/components/SessionTabs.js', () => ({
   ),
 }));
 let inlineAskChatView: typeof import('../src/components/ChatView.js').ChatView | null = null;
+let inlineAskFixtureEvents: Array<Record<string, unknown>> | null = null;
 
 function InlineAskFixture({ serverId, sessionId, eventId, onAskAnswer }: {
   serverId: string;
@@ -964,12 +965,13 @@ function InlineAskFixture({ serverId, sessionId, eventId, onAskAnswer }: {
 }) {
   const ChatView = inlineAskChatView;
   if (!ChatView) return null;
+  const events = (inlineAskFixtureEvents ?? [{
+    eventId, sessionId, ts: 1_700_000_000_000, seq: 1, epoch: 1, source: 'daemon', confidence: 'high',
+    type: 'ask.question', payload: { toolUseId: '', questions: [{ question: 'Fixture question?' }] },
+  }]) as never;
   return (
     <div data-testid={`inline-ask-${sessionId}`}>
-      <ChatView serverId={serverId} sessionId={sessionId} loading={false} onAskAnswer={onAskAnswer} events={[{
-        eventId, sessionId, ts: 1_700_000_000_000, seq: 1, epoch: 1, source: 'daemon', confidence: 'high',
-        type: 'ask.question', payload: { toolUseId: '', questions: [{ question: 'Fixture question?' }] },
-      }]} />
+      <ChatView serverId={serverId} sessionId={sessionId} loading={false} onAskAnswer={onAskAnswer} events={events} />
     </div>
   );
 }
@@ -2013,6 +2015,7 @@ async function getActiveWsClient() {
 beforeEach(() => {
   vi.resetModules();
   inlineAskChatView = null;
+  inlineAskFixtureEvents = null;
   syncedPrefs.enabled = false;
   machineTerminalHarnessState.realComponent = null;
   machineTerminalHarnessState.emitConnectOnConnect = false;
@@ -8052,8 +8055,73 @@ describe('App shell', () => {
       expect(failed.textContent).toContain('askQuestion.answerFailed.failed');
 
       fireEvent.click(screen.getByText('askQuestion.answerFailed.sendAsMessage'));
-      expect(ws.sendSessionMessage).toHaveBeenCalledWith('deck_alpha_brain', 'answer');
+      expect(ws.sendSessionMessage).toHaveBeenCalledWith('deck_alpha_brain', 'answer', { askToolUseId: 'toolu_refused' });
       expect(screen.queryByTestId('ask-answer-failed')).toBeNull();
+    }, 20_000);
+
+    it('synchronizes inline non-blocking ChatView card immediately from floating AskQuestionDialog submit, rolls back on delivery failure, and resolves via AskAnswerFailedDialog sendAsMessage', async () => {
+      inlineAskChatView = (await import('../src/components/ChatView.js')).ChatView;
+      const now = Date.now();
+      const nonBlockingAskEvent = {
+        eventId: 'evt-nb-sync-flow',
+        ts: now,
+        seq: 1,
+        epoch: 1,
+        sessionId: 'deck_alpha_brain',
+        source: 'daemon',
+        confidence: 'high',
+        type: 'ask.question',
+        payload: {
+          toolUseId: 'toolu_nb_sync',
+          nonBlocking: true,
+          mcpAskUser: true,
+          questions: [{ header: 'Deploy', question: 'Confirm deploy?', options: [{ label: 'Staging' }] }],
+        },
+      };
+      inlineAskFixtureEvents = [nonBlockingAskEvent];
+      const ws = await openQuestion('toolu_nb_sync', { nonBlocking: true });
+      ws.askAnswer.mockReturnValue({ ok: true, commandId: 'ans-nb-sync' });
+
+      const inlinePane = screen.getByTestId('inline-ask-deck_alpha_brain');
+      const cardBefore = inlinePane.querySelector('[data-event-id="evt-nb-sync-flow"]') as HTMLElement;
+      expect(cardBefore?.getAttribute('data-ask-state')).toBe('pending');
+
+      // Submit via floating AskQuestionDialog -> inline card immediately becomes answered with text
+      fireEvent.click(screen.getByText('ask-submit'));
+      expect(screen.queryByText('ask-question-dialog')).toBeNull();
+      await waitFor(() => {
+        const cardAfter = inlinePane.querySelector('[data-event-id="evt-nb-sync-flow"]') as HTMLElement;
+        expect(cardAfter?.getAttribute('data-ask-state')).toBe('answered');
+        expect(cardAfter?.querySelector('.ask-question-compact-answer')?.textContent).toBe('answer');
+      });
+
+      // Delivery failure rolls back optimistic closure + answer so inline card becomes interactive again
+      await act(async () => {
+        ws.emit({ type: 'command.ack', commandId: 'ans-nb-sync', status: 'error', error: 'ask_answer_delivery_failed', session: 'deck_alpha_brain' });
+      });
+      await screen.findByTestId('ask-answer-failed');
+      await waitFor(() => {
+        const cardRolledBack = inlinePane.querySelector('[data-event-id="evt-nb-sync-flow"]') as HTMLElement;
+        expect(cardRolledBack?.getAttribute('data-ask-state')).toBe('pending');
+      });
+
+      // Disconnected "Send as message" must NOT mark answered or close AskAnswerFailedDialog
+      ws.sendSessionMessage.mockReturnValueOnce(false);
+      fireEvent.click(screen.getByText('askQuestion.answerFailed.sendAsMessage'));
+      expect(ws.sendSessionMessage).toHaveBeenCalledWith('deck_alpha_brain', 'answer', { askToolUseId: 'toolu_nb_sync' });
+      expect(screen.getByTestId('ask-answer-failed')).toBeTruthy();
+      expect(await screen.findByText('askQuestion.answerNotSent')).toBeTruthy();
+      expect((inlinePane.querySelector('[data-event-id="evt-nb-sync-flow"]') as HTMLElement)?.getAttribute('data-ask-state')).toBe('pending');
+
+      // Send as message once connected marks answered with askToolUseId and settles the inline card cleanly
+      ws.sendSessionMessage.mockReturnValueOnce(true);
+      fireEvent.click(screen.getByText('askQuestion.answerFailed.sendAsMessage'));
+      expect(ws.sendSessionMessage).toHaveBeenCalledWith('deck_alpha_brain', 'answer', { askToolUseId: 'toolu_nb_sync' });
+      await waitFor(() => {
+        const cardResent = inlinePane.querySelector('[data-event-id="evt-nb-sync-flow"]') as HTMLElement;
+        expect(cardResent?.getAttribute('data-ask-state')).toBe('answered');
+        expect(cardResent?.querySelector('.ask-question-compact-answer')?.textContent).toBe('answer');
+      });
     }, 20_000);
 
     it('does not offer a resend when another device already answered the question', async () => {

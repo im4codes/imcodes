@@ -1556,9 +1556,30 @@ export class WsClient {
    * Send session.send command with an auto-generated commandId for dedup/ack.
    * Only session.send injects commandId — session.input does not.
    */
-  sendSessionMessage(sessionName: string, text: string): void {
+  sendSessionMessage(sessionName: string, text: string, opts?: { askToolUseId?: string }): boolean {
+    if (!this._connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
     const commandId = crypto.randomUUID();
-    this.send({ type: 'session.send', sessionName, text, commandId });
+    const askToolUseId = typeof opts?.askToolUseId === 'string' ? opts.askToolUseId.trim() : '';
+    const msg = {
+      type: 'session.send',
+      sessionName,
+      text,
+      commandId,
+      ...(askToolUseId ? { askToolUseId } : {}),
+    };
+    try {
+      const json = this.serializeOutboundMessage(msg);
+      if (this.shouldStaggerNonCriticalMessage(msg)) {
+        this.enqueueNonCriticalSend(json);
+      } else {
+        this.sendJsonNow(json);
+      }
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** Send raw keyboard input (from xterm onData) to a tmux session. */

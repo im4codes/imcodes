@@ -491,15 +491,16 @@ describe('resolveAskQuestionAnswerMap', () => {
   it('expires async questions on >= 2 unattributed human messages, post-user completed turn, or > 30m age while keeping explicit askToolUseId answers safe', () => {
     const q1 = { ...ask({ nonBlocking: true, toolUseId: 'q1' }), eventId: 'async-1' };
     const q2 = { ...ask({ nonBlocking: true, toolUseId: 'q2' }), eventId: 'async-2' };
+    const unrelatedUser = () => ({ type: 'user.message', payload: { text: 'Other unrelated chat' } });
 
-    expect(findPendingAsyncQuestions([q1, user(), user()])).toEqual([]);
-    expect(findPendingAsyncQuestions([q1, user(), q2, user()]).map((q) => q.toolUseId)).toEqual(['q2']);
-    expect(findPendingAsyncQuestions([q1, user(), text(false)])).toEqual([]);
-    expect(findPendingAsyncQuestions([q1, user(), state()])).toEqual([]);
+    expect(findPendingAsyncQuestions([q1, unrelatedUser(), unrelatedUser()])).toEqual([]);
+    expect(findPendingAsyncQuestions([q1, unrelatedUser(), q2, unrelatedUser()]).map((q) => q.toolUseId)).toEqual(['q2']);
+    expect(findPendingAsyncQuestions([q1, unrelatedUser(), text(false)])).toEqual([]);
+    expect(findPendingAsyncQuestions([q1, unrelatedUser(), state()])).toEqual([]);
 
     // Non-human messages and streaming assistant text do not expire async questions.
     expect(findPendingAsyncQuestions([q1, ciCallback, ciCallback, text(true)]).map((q) => q.toolUseId)).toEqual(['q1']);
-    expect(findPendingAsyncQuestions([q1, user(), text(true)]).map((q) => q.toolUseId)).toEqual(['q1']);
+    expect(findPendingAsyncQuestions([q1, unrelatedUser(), text(true)]).map((q) => q.toolUseId)).toEqual(['q1']);
 
     // Age expiry relative to options.nowMs or later timeline event ts, preserving legacy 1_700_000_000_000 fixtures when no nowMs is passed.
     const baseTs = 1_700_000_000_000;
@@ -1662,5 +1663,233 @@ describe('resolveAskQuestionAnswerMap', () => {
     expect(
       findTrailingAskQuestionWithBoundary([blockingB, emptyBPlaceholder, unidentifiedAskFail], 0, { skipAsyncFallbackMcpCalls: true }).question,
     ).toBeNull();
+  });
+
+  it('resolves non-blocking asks from unattributed structured [Header] replies while ignoring unrelated plain messages and preventing double-claims', () => {
+    const t0 = 1_700_100_000_000;
+    const askEnv = {
+      eventId: 'nb-env',
+      type: 'ask.question',
+      ts: t0,
+      payload: {
+        toolUseId: 'tu-nb-env',
+        nonBlocking: true,
+        questions: [{ header: 'Env', question: 'Deploy target?', options: [{ label: 'Staging' }, { label: 'Prod' }] }],
+      },
+    };
+    const askScope = {
+      eventId: 'nb-scope',
+      type: 'ask.question',
+      ts: t0 + 100,
+      payload: {
+        toolUseId: 'tu-nb-scope',
+        nonBlocking: true,
+        questions: [
+          { header: 'Scope', question: 'Select scope?', options: [{ label: 'Web' }] },
+          { header: 'Mode', question: 'Select mode?', options: [{ label: 'Fast' }] },
+        ],
+      },
+    };
+    const unrelatedChat = {
+      eventId: 'u-unrelated',
+      type: 'user.message',
+      ts: t0 + 200,
+      payload: { text: '好的，顺便查一下日志' },
+    };
+
+    // 1. Unrelated plain chat message keeps both non-blocking asks pending
+    expect(resolveAskQuestionAnswerMap([askEnv, askScope, unrelatedChat]).size).toBe(0);
+    expect(findPendingAsyncQuestions([askEnv, askScope, unrelatedChat], { includeExpiredAndSuppressed: true }).map((q) => q.toolUseId)).toEqual([
+      'tu-nb-env',
+      'tu-nb-scope',
+    ]);
+
+    // 2. Unattributed structured [Env] Prod resolves askEnv ONLY and keeps askScope pending
+    const envReply = {
+      eventId: 'u-env-reply',
+      type: 'user.message',
+      ts: t0 + 300,
+      payload: { text: '[Env] Prod' },
+    };
+    const afterEnv = [askEnv, askScope, unrelatedChat, envReply];
+    const mapAfterEnv = resolveAskQuestionAnswerMap(afterEnv);
+    expect(mapAfterEnv.get('nb-env')).toBe('[Env] Prod');
+    expect(mapAfterEnv.has('nb-scope')).toBe(false);
+    expect(findPendingAsyncQuestions(afterEnv, { includeExpiredAndSuppressed: true }).map((q) => q.toolUseId)).toEqual([
+      'tu-nb-scope',
+    ]);
+    const snapAfterEnv = collectHistoryAskQuestionSnapshot(afterEnv, { includeExpiredAndSuppressed: true });
+    expect(snapAfterEnv.answeredToolIds.has('tu-nb-env')).toBe(true);
+    expect(snapAfterEnv.answeredToolIds.has('tu-nb-scope')).toBe(false);
+
+    // 3. Multi-question structured reply resolves askScope across reload/history snapshot too
+    const scopeReply = {
+      eventId: 'u-scope-reply',
+      type: 'user.message',
+      ts: t0 + 400,
+      payload: { text: '[Scope] Web\n[Mode] Fast' },
+    };
+    const afterBoth = [...afterEnv, scopeReply];
+    const mapAfterBoth = resolveAskQuestionAnswerMap(afterBoth);
+    expect(mapAfterBoth.get('nb-scope')).toBe('[Scope] Web\n[Mode] Fast');
+    expect(findPendingAsyncQuestions(afterBoth, { includeExpiredAndSuppressed: true })).toEqual([]);
+    expect(collectHistoryAskQuestionSnapshot(afterBoth, { includeExpiredAndSuppressed: true }).answeredToolIds.has('tu-nb-scope')).toBe(true);
+
+    // 4. Two identical-header asks followed by ONE structured reply: only ONE ask claims the reply
+    const askDup1 = {
+      eventId: 'nb-dup-1',
+      type: 'ask.question',
+      ts: t0 + 1_000,
+      payload: { toolUseId: 'tu-dup-1', nonBlocking: true, questions: [{ header: 'Mode', question: 'Q1?' }] },
+    };
+    const askDup2 = {
+      eventId: 'nb-dup-2',
+      type: 'ask.question',
+      ts: t0 + 1_100,
+      payload: { toolUseId: 'tu-dup-2', nonBlocking: true, questions: [{ header: 'Mode', question: 'Q2?' }] },
+    };
+    const oneModeReply = {
+      eventId: 'u-mode-one',
+      type: 'user.message',
+      ts: t0 + 1_200,
+      payload: { text: '[Mode] Fast' },
+    };
+    const dupMap = resolveAskQuestionAnswerMap([askDup1, askDup2, oneModeReply]);
+    expect(dupMap.size).toBe(1);
+    expect(findPendingAsyncQuestions([askDup1, askDup2, oneModeReply], { includeExpiredAndSuppressed: true })).toHaveLength(1);
+
+    // 5. Respects wasDismissed so locally inline-dismissed non-blocking asks do not claim unattributed replies
+    const dismissedMap = resolveAskQuestionAnswerMap(
+      [askEnv, envReply],
+      undefined,
+      (eventId) => eventId === 'nb-env',
+    );
+    expect(dismissedMap.has('nb-env')).toBe(false);
+
+    // 6. Headerless unique exact-option match resolves both live and history snapshots,
+    //    while multi-candidate headerless ambiguity and unrelated plain chat keep asks open
+    const askHeaderlessUnique = {
+      eventId: 'nb-hl-unique',
+      type: 'ask.question',
+      ts: t0 + 2_000,
+      payload: {
+        toolUseId: 'tu-hl-unique',
+        nonBlocking: true,
+        questions: [{ question: '请选择部署目标', options: [{ label: '部署到预发布环境' }, { label: '部署到生产' }] }],
+      },
+    };
+    const headerlessReply = {
+      eventId: 'u-hl-reply',
+      type: 'user.message',
+      ts: t0 + 2_100,
+      payload: { text: '部署到预发布环境' },
+    };
+    expect(resolveAskQuestionAnswerMap([askHeaderlessUnique, headerlessReply]).get('nb-hl-unique')).toBe('部署到预发布环境');
+    expect(findPendingAsyncQuestions([askHeaderlessUnique, headerlessReply], { includeExpiredAndSuppressed: true })).toEqual([]);
+    expect(collectHistoryAskQuestionSnapshot([askHeaderlessUnique, headerlessReply], { includeExpiredAndSuppressed: true }).answeredToolIds.has('tu-hl-unique')).toBe(true);
+
+    // MultiSelect headerless exact-option combination also resolves when unique
+    const askHeaderlessMulti = {
+      eventId: 'nb-hl-multi',
+      type: 'ask.question',
+      ts: t0 + 2_200,
+      payload: {
+        toolUseId: 'tu-hl-multi',
+        nonBlocking: true,
+        questions: [{
+          question: '选择启用的模块',
+          multiSelect: true,
+          options: [{ label: 'Alpha, Inc' }, { label: 'Beta' }, { label: 'Gamma' }],
+        }],
+      },
+    };
+    const multiReply = {
+      eventId: 'u-hl-multi',
+      type: 'user.message',
+      ts: t0 + 2_300,
+      payload: { text: 'Alpha, Inc, Gamma' },
+    };
+    expect(resolveAskQuestionAnswerMap([askHeaderlessMulti, multiReply]).get('nb-hl-multi')).toBe('Alpha, Inc, Gamma');
+    expect(findPendingAsyncQuestions([askHeaderlessMulti, multiReply], { includeExpiredAndSuppressed: true })).toEqual([]);
+
+    // Ambiguous multi-candidate headerless asks: both match '部署到预发布环境' -> neither closes
+    const askHeaderlessOther = {
+      eventId: 'nb-hl-other',
+      type: 'ask.question',
+      ts: t0 + 2_050,
+      payload: {
+        toolUseId: 'tu-hl-other',
+        nonBlocking: true,
+        questions: [{ question: '第二个环境确认', options: [{ label: '部署到预发布环境' }] }],
+      },
+    };
+    expect(resolveAskQuestionAnswerMap([askHeaderlessUnique, askHeaderlessOther, headerlessReply]).size).toBe(0);
+    expect(findPendingAsyncQuestions([askHeaderlessUnique, askHeaderlessOther, headerlessReply], { includeExpiredAndSuppressed: true })).toHaveLength(2);
+
+    // 7. Pass-1 pre-reservation: answering ONLY the second same-header ask (submittedAskAnswers)
+    //    reserves its unattributed echo so the earlier ask cannot steal it
+    const modeA = {
+      eventId: 'nb-mode-a',
+      type: 'ask.question',
+      ts: t0 + 3_000,
+      payload: { toolUseId: 'tu-mode-a', nonBlocking: true, questions: [{ header: 'Mode', question: 'Mode A?' }] },
+    };
+    const modeB = {
+      eventId: 'nb-mode-b',
+      type: 'ask.question',
+      ts: t0 + 3_100,
+      payload: { toolUseId: 'tu-mode-b', nonBlocking: true, questions: [{ header: 'Mode', question: 'Mode B?' }] },
+    };
+    const modeFastEcho = {
+      eventId: 'u-mode-fast',
+      type: 'user.message',
+      ts: t0 + 3_200,
+      payload: { text: '[Mode] Fast' },
+    };
+    const modeMap = resolveAskQuestionAnswerMap([modeA, modeB, modeFastEcho], { 'tu-mode-b': '[Mode] Fast' });
+    expect(modeMap.has('nb-mode-a')).toBe(false);
+    expect(modeMap.get('nb-mode-b')).toBe('[Mode] Fast');
+
+    // 8. Point-in-time unambiguity for headerless asks: an earlier headerless option
+    //    sent while TWO matching asks were open must NOT retroactively close ask 2 after
+    //    ask 1 is answered later, whereas an unattributed reply AFTER ask 1 closes DOES close ask 2.
+    const earlierAmbiguousHeaderlessReply = {
+      eventId: 'u-hl-ambig-early',
+      type: 'user.message',
+      ts: t0 + 2_100,
+      payload: { text: '部署到预发布环境' },
+    };
+    const explicitAsk1Answer = {
+      eventId: 'u-hl-explicit-1',
+      type: 'user.message',
+      ts: t0 + 2_200,
+      payload: { text: '部署到预发布环境', askToolUseId: 'tu-hl-unique' },
+    };
+    expect(
+      findPendingAsyncQuestions(
+        [askHeaderlessUnique, askHeaderlessOther, earlierAmbiguousHeaderlessReply, explicitAsk1Answer],
+        { includeExpiredAndSuppressed: true },
+      ).map((q) => q.toolUseId),
+    ).toEqual(['tu-hl-other']);
+    const laterUnambiguousHeaderlessReply = {
+      eventId: 'u-hl-unambig-after',
+      type: 'user.message',
+      ts: t0 + 2_400,
+      payload: { text: '部署到预发布环境' },
+    };
+    const sequentialResolved = resolveAskQuestionAnswerMap([
+      askHeaderlessUnique,
+      askHeaderlessOther,
+      explicitAsk1Answer,
+      laterUnambiguousHeaderlessReply,
+    ]);
+    expect(sequentialResolved.get('nb-hl-unique')).toBe('部署到预发布环境');
+    expect(sequentialResolved.get('nb-hl-other')).toBe('部署到预发布环境');
+    expect(
+      findPendingAsyncQuestions(
+        [askHeaderlessUnique, askHeaderlessOther, explicitAsk1Answer, laterUnambiguousHeaderlessReply],
+        { includeExpiredAndSuppressed: true },
+      ),
+    ).toEqual([]);
   });
 });

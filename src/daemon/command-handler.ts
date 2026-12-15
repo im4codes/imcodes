@@ -5983,6 +5983,11 @@ async function handleSendBound(
     liveCommandAuthorities,
     liveAuthorityCmd,
   } = extractCommandAuthorities(cmd);
+  const rawCmdAskToolUseId = !isSharedParticipantActor(sharedActor) && typeof cmd.askToolUseId === 'string'
+    ? cmd.askToolUseId.trim()
+    : '';
+  const effectiveAskToolUseId = internalAskMetadata?.askToolUseId || rawCmdAskToolUseId || undefined;
+  const effectiveAskAnswerCommandId = internalAskMetadata?.askAnswerCommandId;
   const shareScope = cmd.shareScope && typeof cmd.shareScope === 'object'
     ? cmd.shareScope as SharedP2pRunScope
     : undefined;
@@ -6942,8 +6947,8 @@ async function handleSendBound(
       ...(targetMachineNodeId ? { targetMachineNodeId } : {}),
       ...(sharedActor ? { sharedActor } : {}),
       ...liveCommandAuthorities(),
-      ...(internalAskMetadata?.askToolUseId ? { askToolUseId: internalAskMetadata.askToolUseId } : {}),
-      ...(internalAskMetadata?.askAnswerCommandId ? { askAnswerCommandId: internalAskMetadata.askAnswerCommandId } : {}),
+      ...(effectiveAskToolUseId ? { askToolUseId: effectiveAskToolUseId } : {}),
+      ...(effectiveAskAnswerCommandId ? { askAnswerCommandId: effectiveAskAnswerCommandId } : {}),
       commandId: effectiveId,
       ...(inboundClientMessageId ? { clientMessageId: inboundClientMessageId } : {}),
       ...(requestedDeliveryMode ? { deliveryMode: requestedDeliveryMode } : {}),
@@ -7070,8 +7075,8 @@ async function handleSendBound(
       ...(targetMachineNodeId ? { targetMachineNodeId } : {}),
       ...(sharedActor ? { sharedActor } : {}),
       ...liveCommandAuthorities(),
-      ...(internalAskMetadata?.askToolUseId ? { askToolUseId: internalAskMetadata.askToolUseId } : {}),
-      ...(internalAskMetadata?.askAnswerCommandId ? { askAnswerCommandId: internalAskMetadata.askAnswerCommandId } : {}),
+      ...(effectiveAskToolUseId ? { askToolUseId: effectiveAskToolUseId } : {}),
+      ...(effectiveAskAnswerCommandId ? { askAnswerCommandId: effectiveAskAnswerCommandId } : {}),
       commandId: effectiveId,
       ...(inboundClientMessageId ? { clientMessageId: inboundClientMessageId } : {}),
       ...(requestedDeliveryMode ? { deliveryMode: requestedDeliveryMode } : {}),
@@ -7286,8 +7291,8 @@ async function handleSendBound(
       // queued/resent message emits its user.message later from session-manager,
       // which can only anchor what the entry carries.
       const hasAskMeta = Boolean(
-        internalAskMetadata?.askToolUseId
-        || internalAskMetadata?.askAnswerCommandId
+        effectiveAskToolUseId
+        || effectiveAskAnswerCommandId
         || internalAskMetadata?.providerText,
       );
       const effectiveProviderText = aliasProviderText ?? internalAskMetadata?.providerText;
@@ -7299,8 +7304,8 @@ async function handleSendBound(
             ...(aliasAudit ? { aliasAudit } : {}),
             ...(requestedDeliveryMode ? { deliveryMode: requestedDeliveryMode } : {}),
             ...(targetMachineNodeId ? { targetMachineNodeId } : {}),
-            ...(internalAskMetadata?.askToolUseId ? { askToolUseId: internalAskMetadata.askToolUseId } : {}),
-            ...(internalAskMetadata?.askAnswerCommandId ? { askAnswerCommandId: internalAskMetadata.askAnswerCommandId } : {}),
+            ...(effectiveAskToolUseId ? { askToolUseId: effectiveAskToolUseId } : {}),
+            ...(effectiveAskAnswerCommandId ? { askAnswerCommandId: effectiveAskAnswerCommandId } : {}),
           }
         : undefined;
       const result = agentMessagePreamble
@@ -7348,8 +7353,8 @@ async function handleSendBound(
               clientMessageId: effectiveId,
               ...(attachments.length > 0 ? { attachments } : {}),
               ...aliasAuditExtra,
-              ...(internalAskMetadata?.askToolUseId ? { askToolUseId: internalAskMetadata.askToolUseId } : {}),
-              ...(internalAskMetadata?.askAnswerCommandId ? { askAnswerCommandId: internalAskMetadata.askAnswerCommandId } : {}),
+              ...(effectiveAskToolUseId ? { askToolUseId: effectiveAskToolUseId } : {}),
+              ...(effectiveAskAnswerCommandId ? { askAnswerCommandId: effectiveAskAnswerCommandId } : {}),
             },
             transportUserEventId(effectiveId),
           );
@@ -7464,6 +7469,13 @@ async function handleSendBound(
   }
 
   try {
+    const processUserMetadata = (sharedActor || effectiveAskToolUseId || effectiveAskAnswerCommandId)
+      ? {
+          ...(sharedActor ? { sharedActor } : {}),
+          ...(effectiveAskToolUseId ? { askToolUseId: effectiveAskToolUseId } : {}),
+          ...(effectiveAskAnswerCommandId ? { askAnswerCommandId: effectiveAskAnswerCommandId } : {}),
+        }
+      : undefined;
     await sendProcessSessionMessage(sessionName, finalText, attachments, {
       onTyped: () => authorityBinding.current?.typed(),
       originalText: displayText,
@@ -7474,7 +7486,7 @@ async function handleSendBound(
       serverLink,
       ...(aliasAudit ? { aliasAudit } : {}),
       ...(isVerbatimRequested ? { verbatim: true } : {}),
-      ...(sharedActor ? { userMessageMetadata: { sharedActor } } : {}),
+      ...(processUserMetadata ? { userMessageMetadata: processUserMetadata } : {}),
     });
   } catch (err) {
     logger.error({ sessionName, err }, 'session.send failed');
@@ -7510,6 +7522,22 @@ function emitCommandAck(
   if (!sent) {
     logger.warn({ commandId }, 'command.ack not sent, queued for retry');
   }
+}
+
+function emitProcessUserMessageEvent(
+  sessionName: string,
+  text: string,
+  extra?: Record<string, unknown>,
+  eventId?: string,
+) {
+  const payload: Record<string, unknown> = { text, ...(extra ?? {}) };
+  return eventId
+    ? timelineEmitter.emit(sessionName, 'user.message', payload, {
+        source: 'daemon',
+        confidence: 'high',
+        eventId,
+      })
+    : timelineEmitter.emit(sessionName, 'user.message', payload);
 }
 
 async function sendProcessSessionMessage(
@@ -7557,6 +7585,10 @@ async function sendProcessSessionMessage(
       messageOrigin?: ChatMessageOrigin;
       /** Non-server shared actor stamp matching transport user.message events. */
       sharedActor?: SharedActorEnvelope;
+      /** Question identity when this human message answers an interactive ask card. */
+      askToolUseId?: string;
+      /** Command identity of the original ask.answer attempt, when applicable. */
+      askAnswerCommandId?: string;
     }>;
   },
 ): Promise<boolean> {
@@ -7565,16 +7597,16 @@ async function sendProcessSessionMessage(
   // BEFORE memory recall, BEFORE any tmux work — so the spinner clears in one
   // WS RTT regardless of how busy the agent or daemon is. The actual delivery
   // to the agent happens in the background.
-  const payload: Record<string, unknown> = { text: options?.originalText ?? finalText };
-  if (attachments.length > 0) payload.attachments = attachments;
-  if (options?.commandId) payload.commandId = options.commandId;
+  const extra: Record<string, unknown> = {};
+  if (attachments.length > 0) extra.attachments = attachments;
+  if (options?.commandId) extra.commandId = options.commandId;
   // RV-C: attach the alias audit anchor to the human-facing user.message. It
   // carries only referenced names + a hash of resolved values, never plaintext.
-  if (options?.aliasAudit) payload.aliasAudit = options.aliasAudit;
-  if (options?.userMessageMetadata) Object.assign(payload, options.userMessageMetadata);
+  if (options?.aliasAudit) extra.aliasAudit = options.aliasAudit;
+  if (options?.userMessageMetadata) Object.assign(extra, options.userMessageMetadata);
   const userEvent = options?.suppressTimeline
     ? undefined
-    : timelineEmitter.emit(sessionName, 'user.message', payload);
+    : emitProcessUserMessageEvent(sessionName, options?.originalText ?? finalText, extra);
   if (options?.commandId && !options.ackAlreadySent) {
     const status = options.isLegacy ? 'accepted_legacy' : 'accepted';
     emitCommandAck(sessionName, options.commandId, status, undefined, options.serverLink);
@@ -7858,6 +7890,10 @@ export async function sendProcessSessionMessageForAutomation(
       messageOrigin?: ChatMessageOrigin;
       /** Non-server shared actor stamp matching transport user.message events. */
       sharedActor?: SharedActorEnvelope;
+      /** Question identity when this human message answers an interactive ask card. */
+      askToolUseId?: string;
+      /** Command identity of the original ask.answer attempt, when applicable. */
+      askAnswerCommandId?: string;
     }>;
   },
 ): Promise<'sent' | 'queued' | 'aborted'> {
@@ -10789,7 +10825,7 @@ async function deliverAskAnswer(
   // open tab/device can close its copy of the card.
   const echoExtra: Record<string, unknown> = {
     ...(toolUseId ? { askToolUseId: toolUseId } : {}),
-    ...(commandId ? { askAnswerCommandId: commandId } : {}),
+    ...(commandId ? { askAnswerCommandId: commandId, clientMessageId: commandId } : {}),
     ...(authority.sharedActor ? { sharedActor: authority.sharedActor } : {}),
   };
   const isParticipant = isSharedParticipantActor(authority.sharedActor);
@@ -10846,7 +10882,7 @@ async function deliverAskAnswer(
       // queues on unsupported/stale admission without cancelling any turn.
       deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
     });
-    emitTransportUserMessageEvent(sessionName, answer, { ...echoExtra, ...(commandId ? { clientMessageId: commandId } : {}) });
+    emitTransportUserMessageEvent(sessionName, answer, echoExtra);
     return result === 'sent' ? ASK_ANSWER_DELIVERY.SENT : ASK_ANSWER_DELIVERY.QUEUED;
   }
 
@@ -11097,6 +11133,7 @@ async function deliverAskAnswer(
     return ASK_ANSWER_DELIVERY.SENT;
   }
   if (!record) throw new Error(`ask.answer: session not found: ${sessionName}`);
+  if (!answer.trim()) return 'empty';
   // Process/TUI path: ESC to dismiss the dialog, then send the answer text + Enter.
   const processBinding = bindProcessSharedMachineCommand(
     sessionName,
@@ -11110,6 +11147,12 @@ async function deliverAskAnswer(
     await new Promise<void>((r) => setTimeout(r, 150));
     await sendKeys(sessionName, answer, resolveProcessSendOptions(sessionName, record.agentType));
     processBinding.typed();
+    emitProcessUserMessageEvent(
+      sessionName,
+      answer,
+      echoExtra,
+      commandId ? `process-ask-user:${commandId}` : undefined,
+    );
     return ASK_ANSWER_DELIVERY.TERMINAL;
   } finally {
     processBinding.settle();

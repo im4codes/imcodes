@@ -62,6 +62,7 @@ export type AskQuestionDisposition = 'dismissed' | 'inline_dismissed' | 'answere
 export const AskQuestionDismissContext = createContext<{
   serverId: string;
   closedQuestions: ReadonlyMap<string, AskQuestionDisposition> | undefined;
+  submittedAnswers?: ReadonlyMap<string, string>;
   dismiss: (sessionName: string, toolUseId: string, eventId: string) => void;
   dismissInline?: (sessionName: string, toolUseId: string, eventId: string) => void;
 } | null>(null);
@@ -193,6 +194,23 @@ export function persistAskQuestionDismissal(
   const cap = Math.max(1, Math.floor(maxEntries));
   const bounded = remaining.length > cap ? remaining.slice(-cap) : remaining;
   return safeLocalStorageSetItem(ASK_QUESTION_DISMISS_STORAGE_KEY, JSON.stringify(bounded));
+}
+
+export function removePersistedAskDismissal(
+  scope: string | null | undefined,
+  cardKey: string,
+): void {
+  if (!scope || !cardKey) return;
+  const entries = readPersistedAskEntries();
+  const remaining = entries.filter(
+    ([entryScope, entryKey]) => !(entryScope === scope && entryKey === cardKey),
+  );
+  if (remaining.length === entries.length) return;
+  if (remaining.length === 0) {
+    safeLocalStorageRemoveItem(ASK_QUESTION_DISMISS_STORAGE_KEY);
+    return;
+  }
+  safeLocalStorageSetItem(ASK_QUESTION_DISMISS_STORAGE_KEY, JSON.stringify(remaining));
 }
 
 export function clearPersistedAskDismissals(accountUserId?: string | null): void {

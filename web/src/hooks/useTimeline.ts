@@ -7829,17 +7829,45 @@ export function useTimeline(
               return withoutPending;
             }
             // No pending event — check for confirmed dedup (JSONL re-emit)
-            const isDup = text.length > 0 && !echoCommandId && !allowDuplicate && base.some(
-              (e) =>
-                e.type === 'user.message' &&
-                e.payload.allowDuplicate !== true &&
-                !isLocalOptimisticUserMessage(e) &&
-                !e.payload.pending &&
-                !e.payload.failed &&
-                Math.abs(e.ts - event.ts) < USER_MSG_DEDUP_WINDOW_MS &&
-                String(e.payload.text ?? '').trim() === text,
-            );
-            if (isDup) skipAppend = true;
+            const incomingAskToolUseId = typeof event.payload.askToolUseId === 'string'
+              ? event.payload.askToolUseId.trim()
+              : '';
+            const incomingAskAnswerCommandId = typeof event.payload.askAnswerCommandId === 'string'
+              ? event.payload.askAnswerCommandId.trim()
+              : '';
+            const dupIdx = (text.length > 0 && !echoCommandId && !allowDuplicate)
+              ? base.findIndex(
+                  (e) =>
+                    e.type === 'user.message' &&
+                    e.payload.allowDuplicate !== true &&
+                    !isLocalOptimisticUserMessage(e) &&
+                    !e.payload.pending &&
+                    !e.payload.failed &&
+                    Math.abs(e.ts - event.ts) < USER_MSG_DEDUP_WINDOW_MS &&
+                    String(e.payload.text ?? '').trim() === text &&
+                    (!incomingAskToolUseId || !e.payload.askToolUseId || String(e.payload.askToolUseId).trim() === incomingAskToolUseId),
+                )
+              : -1;
+            if (dupIdx >= 0) {
+              skipAppend = true;
+              const matched = base[dupIdx]!;
+              const missingAskToolId = Boolean(incomingAskToolUseId && !matched.payload.askToolUseId);
+              const missingAskCmdId = Boolean(incomingAskAnswerCommandId && !matched.payload.askAnswerCommandId);
+              if (missingAskToolId || missingAskCmdId) {
+                const enriched: TimelineEvent = {
+                  ...matched,
+                  payload: {
+                    ...matched.payload,
+                    ...(missingAskToolId ? { askToolUseId: incomingAskToolUseId } : {}),
+                    ...(missingAskCmdId ? { askAnswerCommandId: incomingAskAnswerCommandId } : {}),
+                  },
+                };
+                const updated = base.map((item, idx) => (idx === dupIdx ? enriched : item));
+                if (cacheKeyRef.current) setCachedEvents(cacheKeyRef.current, updated);
+                idbPutEvents([enriched]);
+                return updated;
+              }
+            }
             return base;
           });
           if (skipAppend) return;

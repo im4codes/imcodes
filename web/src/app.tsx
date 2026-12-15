@@ -337,6 +337,7 @@ import {
   loadPersistedBlockingAskSuppressions,
   persistAskQuestionDismissal,
   persistBlockingAskSuppression,
+  removePersistedAskDismissal,
   removePersistedBlockingAskSuppression,
   shouldDismissBlockingQuestionOnUserMessage,
   shouldDismissPendingQuestion,
@@ -6819,6 +6820,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // Questions the user already answered/dismissed (persisted per account+server) —
   // so re-hydrating from history or reopening after reload never re-pops them.
   const dismissedQuestionsRef = useRef(new Map<string, ReadonlyMap<string, AskQuestionDisposition>>());
+  const submittedAnswersRef = useRef(new Map<string, ReadonlyMap<string, string>>());
   // Inferred blocking-only suppressions caused by plain unattributed user.message before idle.
   // Never blocks promoted (nonBlocking: true) prompts or explicit inline answerability.
   const blockingSuppressedQuestionsRef = useRef(new Map<string, Set<string>>());
@@ -6840,6 +6842,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       dismissedQuestionsRef.current.set(scope, map);
     }
     return map;
+  }, []);
+  const getSubmittedAnswersForServer = useCallback((
+    serverId: string | null | undefined,
+    accountUserId?: string | null,
+  ): ReadonlyMap<string, string> | undefined => {
+    const scope = buildAskQuestionDismissScope(
+      accountUserId !== undefined ? accountUserId : activeAskAccountUserIdRef.current,
+      serverId,
+    );
+    if (!scope) return undefined;
+    return submittedAnswersRef.current.get(scope);
   }, []);
   const getBlockingSuppressedForServer = useCallback((
     serverId: string | null | undefined,
@@ -6890,11 +6903,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // Answers sent to the daemon but not yet confirmed, and the one (if any) that
   // turned out refused/lost — shown with the user's text so it is never silent.
   const [askAnswerFailure, setAskAnswerFailure] = useState<AskAnswerFailure | null>(null);
+  const rollbackAnsweredQuestionRef = useRef<(failure: AskAnswerFailure) => void>(() => {});
   const askAnswerTrackerRef = useRef<AskAnswerTracker | null>(null);
   if (!askAnswerTrackerRef.current) {
     askAnswerTrackerRef.current = new AskAnswerTracker(
       ASK_ANSWER_ACK_WAIT_MS,
-      setAskAnswerFailure,
+      (failure) => {
+        setAskAnswerFailure(failure);
+        if (failure.reason !== 'already_answered') {
+          rollbackAnsweredQuestionRef.current(failure);
+        }
+      },
       (confirmed) => {
         const tid = confirmed.toolUseId.trim();
         if (confirmed.serverId && confirmed.sessionName && tid) {
@@ -9367,6 +9386,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     askAnswerTrackerRef.current?.dispose();
     if (!preservePendingNavForServerId) {
       dismissedQuestionsRef.current.clear();
+      submittedAnswersRef.current.clear();
       blockingSuppressedQuestionsRef.current.clear();
       historyPendingKeysRef.current.clear();
       setDismissedQuestionsRev((rev) => rev + 1);
@@ -10759,6 +10779,73 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return { map: workingMap, changed };
   }, [getDismissedQuestionsForServer]);
 
+  const recordSubmittedQuestionAnswer = useCallback((
+    serverId: string | null | undefined,
+    sessionName: string,
+    toolUseId: string,
+    eventId: string | undefined,
+    answer: string,
+    deferRevUpdate = false,
+  ): void => {
+    const scope = buildAskQuestionDismissScope(activeAskAccountUserIdRef.current, serverId);
+    const trimmed = answer.trim();
+    if (!scope || !trimmed || !hasPendingQuestionIdentity(toolUseId, eventId)) return;
+    const cardKey = getPendingQuestionKey(sessionName, toolUseId, eventId);
+    const existing = submittedAnswersRef.current.get(scope);
+    if (existing?.get(cardKey) === trimmed) return;
+    const next = new Map(existing);
+    next.set(cardKey, trimmed);
+    while (next.size > 512) {
+      const oldest = next.keys().next().value;
+      if (oldest === undefined) break;
+      next.delete(oldest);
+    }
+    submittedAnswersRef.current.set(scope, next);
+    if (deferRevUpdate) {
+      queueMicrotask(() => setDismissedQuestionsRev((rev) => rev + 1));
+    } else {
+      setDismissedQuestionsRev((rev) => rev + 1);
+    }
+  }, []);
+
+  const rollbackAnsweredQuestion = useCallback((
+    serverId: string | null | undefined,
+    sessionName: string,
+    toolUseId: string,
+    eventId?: string,
+  ): void => {
+    const scope = buildAskQuestionDismissScope(activeAskAccountUserIdRef.current, serverId);
+    if (!scope || !hasPendingQuestionIdentity(toolUseId, eventId)) return;
+    const cardKey = getPendingQuestionKey(sessionName, toolUseId, eventId);
+    let changed = false;
+    const dismissedMap = getDismissedQuestionsForServer(serverId);
+    if (dismissedMap?.get(cardKey) === 'answered') {
+      const nextDismissed = new Map(dismissedMap);
+      nextDismissed.delete(cardKey);
+      dismissedQuestionsRef.current.set(scope, nextDismissed);
+      removePersistedAskDismissal(scope, cardKey);
+      changed = true;
+    }
+    const submittedMap = submittedAnswersRef.current.get(scope);
+    if (submittedMap?.has(cardKey)) {
+      const nextSubmitted = new Map(submittedMap);
+      nextSubmitted.delete(cardKey);
+      submittedAnswersRef.current.set(scope, nextSubmitted);
+      changed = true;
+    }
+    if (changed) {
+      setDismissedQuestionsRev((rev) => rev + 1);
+    }
+  }, [getDismissedQuestionsForServer]);
+  rollbackAnsweredQuestionRef.current = (failure) => {
+    rollbackAnsweredQuestion(
+      failure.serverId ?? selectedServerIdRef.current,
+      failure.sessionName,
+      failure.toolUseId,
+      failure.eventId,
+    );
+  };
+
   const recordBlockingSuppressions = useCallback((
     sessionName: string,
     keys: ReadonlyArray<string>,
@@ -10900,14 +10987,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         serverId: selectedServerIdRef.current ?? undefined,
         sessionName,
         toolUseId,
+        ...(eventId ? { eventId } : {}),
         answer,
       });
     }
+    recordSubmittedQuestionAnswer(selectedServerIdRef.current, sessionName, toolUseId, eventId, answer);
     // Keep optimistic local card dismissal while deferring native notification
     // cleanup until accepted ACK, authoritative user.message, or tool.result.
     dismissPendingQuestionCard(sessionName, toolUseId, eventId, 'answered', { skipNativeNotificationCleanup: true });
     return true;
-  }, [dismissPendingQuestionCard]);
+  }, [dismissPendingQuestionCard, recordSubmittedQuestionAnswer]);
 
   // Re-surface still-pending questions in the DEDICATED dialog from timeline
   // history — `pendingQuestions` is otherwise only set from live WS events, so a
@@ -11615,9 +11704,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [selectedServerId, activeAskAccountUserId, dismissedQuestionsRev, getDismissedQuestionsForServer],
   );
+  const submittedAnswers = useMemo(
+    () => getSubmittedAnswersForServer(selectedServerId, activeAskAccountUserId),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [selectedServerId, activeAskAccountUserId, dismissedQuestionsRev, getSubmittedAnswersForServer],
+  );
   const askQuestionDismissal = useMemo(() => selectedServerId ? {
     serverId: selectedServerId,
     closedQuestions,
+    submittedAnswers,
     dismiss: (sessionName: string, toolUseId: string, eventId: string) => {
       if (selectedServerIdRef.current === selectedServerId) {
         dismissPendingQuestionCard(sessionName, toolUseId, eventId);
@@ -11628,7 +11723,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         dismissPendingQuestionCard(sessionName, toolUseId, eventId, 'inline_dismissed');
       }
     },
-  } : null, [selectedServerId, closedQuestions, dismissPendingQuestionCard]);
+  } : null, [selectedServerId, closedQuestions, submittedAnswers, dismissPendingQuestionCard]);
 
   const selectedCompanionInvalidated = Boolean(
     selectedServerId
@@ -23607,7 +23702,36 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         <AskAnswerFailedDialog
           failure={askAnswerFailure}
           onSendAsMessage={(answer) => {
-            wsRef.current?.sendSessionMessage(askAnswerFailure.sessionName, answer);
+            const ws = wsRef.current;
+            const trimmedToolUseId = askAnswerFailure.toolUseId.trim();
+            const sent = ws
+              ? (trimmedToolUseId
+                  ? ws.sendSessionMessage(askAnswerFailure.sessionName, answer, { askToolUseId: trimmedToolUseId })
+                  : ws.sendSessionMessage(askAnswerFailure.sessionName, answer))
+              : false;
+            if (!ws || (sent as unknown) === false) {
+              const toastId = Date.now() + Math.random();
+              setToasts((prev) => [...prev, {
+                id: toastId,
+                kind: 'notification',
+                title: trans('askQuestion.answerNotSent'),
+              }]);
+              setTimeout(() => setToasts((prev) => prev.filter((x) => x.id !== toastId)), 8000);
+              return;
+            }
+            recordSubmittedQuestionAnswer(
+              askAnswerFailure.serverId ?? selectedServerIdRef.current,
+              askAnswerFailure.sessionName,
+              askAnswerFailure.toolUseId,
+              askAnswerFailure.eventId,
+              answer,
+            );
+            dismissPendingQuestionCard(
+              askAnswerFailure.sessionName,
+              askAnswerFailure.toolUseId,
+              askAnswerFailure.eventId,
+              'answered',
+            );
             setAskAnswerFailure(null);
           }}
           onDismiss={() => setAskAnswerFailure(null)}

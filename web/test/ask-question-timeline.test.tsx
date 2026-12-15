@@ -2963,4 +2963,101 @@ describe('ask.question timeline card option clickability & indicators', () => {
     expect(settledB?.getAttribute('data-ask-state')).toBe('answered');
     expect(settledB?.querySelector('.ask-question-compact-answer')?.textContent).toBe('Deploy');
   });
+
+  it('transitions inline non-blocking card immediately when AskQuestionDismissContext provides answered disposition and submittedAnswers, and rolls back on failure', () => {
+    const t0 = 1_700_200_000_000;
+    const sessionId = 'deck_sub_float_sync';
+    const serverId = 'srv-float-sync';
+    const askEvent: TimelineEvent = {
+      eventId: 'evt-nb-float-sync',
+      sessionId,
+      ts: t0,
+      seq: 1,
+      type: 'ask.question',
+      source: 'daemon',
+      confidence: 'high',
+      payload: {
+        toolUseId: 'tu-nb-float-sync',
+        nonBlocking: true,
+        mcpAskUser: true,
+        questions: [{
+          header: 'Target',
+          question: 'Pick deploy target?',
+          options: [{ label: 'Staging' }, { label: 'Prod' }],
+        }],
+      },
+    };
+    const renderPane = (
+      events: TimelineEvent[],
+      ctxServerId: string,
+      closed?: Map<string, AskQuestionDisposition>,
+      submitted?: Map<string, string>,
+    ) => (
+      <AskQuestionDismissContext.Provider
+        value={{
+          serverId: ctxServerId,
+          closedQuestions: closed,
+          submittedAnswers: submitted,
+          dismiss: vi.fn(),
+          dismissInline: vi.fn(),
+        }}
+      >
+        <ChatView
+          events={events}
+          sessionId={sessionId}
+          serverId={serverId}
+          loading={false}
+          onAskAnswer={vi.fn(() => true)}
+        />
+      </AskQuestionDismissContext.Provider>
+    );
+
+    const initial = markTimelineHistoryReset([askEvent]);
+    const { container, rerender } = render(renderPane(initial, serverId));
+
+    // Initially pending & interactive (both timeline card and dock)
+    const timelineCard = container.querySelector('.chat-view [data-event-id="evt-nb-float-sync"]') as HTMLElement;
+    expect(timelineCard.getAttribute('data-ask-state')).toBe('pending');
+    expect(timelineCard.querySelector('button.ask-btn-submit')).not.toBeNull();
+    expect(container.querySelector('[data-testid="chat-pending-ask-dock"]')).not.toBeNull();
+
+    // Another server's context must NOT prematurely close this card
+    const key = getPendingQuestionKey(sessionId, 'tu-nb-float-sync', 'evt-nb-float-sync');
+    const closed = new Map<string, AskQuestionDisposition>([[key, 'answered']]);
+    const submitted = new Map<string, string>([[key, '[Target] Staging']]);
+    rerender(renderPane(initial, 'srv-other', closed, submitted));
+    expect((container.querySelector('.chat-view [data-event-id="evt-nb-float-sync"]') as HTMLElement).getAttribute('data-ask-state')).toBe('pending');
+
+    // Matching serverId floating dialog submit immediately transitions card to compact answered state with chosen answer (even before user.message arrives)
+    rerender(renderPane(initial, serverId, closed, submitted));
+    expect(container.querySelector('[data-testid="chat-pending-ask-dock"]')).toBeNull();
+    const answeredCard = container.querySelector('.chat-view [data-event-id="evt-nb-float-sync"]') as HTMLElement;
+    expect(answeredCard.getAttribute('data-ask-state')).toBe('answered');
+    expect(answeredCard.querySelector('button.ask-btn-submit')).toBeNull();
+    expect(answeredCard.querySelector('.ask-question-compact-answer')?.textContent).toBe('[Target] Staging');
+
+    // Failed answer rollback clears closure + submittedAnswers -> card returns to pending interactive state
+    rerender(renderPane(initial, serverId, new Map(), new Map()));
+    const rolledBackCard = container.querySelector('.chat-view [data-event-id="evt-nb-float-sync"]') as HTMLElement;
+    expect(rolledBackCard.getAttribute('data-ask-state')).toBe('pending');
+    expect(rolledBackCard.querySelector('button.ask-btn-submit')).not.toBeNull();
+
+    // Unattributed structured [Target] Staging user.message (after "Send as message" on legacy daemon) resolves card even without AskQuestionDismissContext
+    const unattributedAnswer: TimelineEvent = {
+      eventId: 'u-nb-float-unattr',
+      sessionId,
+      ts: t0 + 2_000,
+      seq: 2,
+      type: 'user.message',
+      source: 'user',
+      confidence: 'high',
+      payload: { text: '[Target] Staging' },
+    };
+    const afterUnattr = markTimelineTailUpdate(initial, [...initial, unattributedAnswer], initial.length);
+    rerender(renderPane(afterUnattr, serverId));
+    expect(container.querySelector('[data-testid="chat-pending-ask-dock"]')).toBeNull();
+    const settledAfterMsg = container.querySelector('.chat-view [data-event-id="evt-nb-float-sync"]') as HTMLElement;
+    expect(settledAfterMsg.getAttribute('data-ask-state')).toBe('answered');
+    expect(settledAfterMsg.querySelector('.ask-question-compact-answer')?.textContent).toBe('[Target] Staging');
+  });
 });

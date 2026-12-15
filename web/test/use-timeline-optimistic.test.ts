@@ -35,6 +35,7 @@ vi.mock('../src/api.js', async (importOriginal) => {
 import {
   __clearPersistedTimelineSnapshotsForTests,
   __getTimelineHistoryAfterTsForTests,
+  __mergeTimelineEventsForTests,
   __resetTimelineCacheForTests,
   useTimeline,
   type UseTimelineResult,
@@ -2642,6 +2643,86 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
       expect(lostBubble?.payload.failed).toBe(true);
       expect(queuedBubble()?.payload.queued).toBe(true);
       expect(queuedBubble()?.payload.failed).toBeFalsy();
+    });
+
+    it('preserves askToolUseId and askAnswerCommandId across mergeTimelineEvents and JSONL user.message dedup', async () => {
+      const ref = { current: null as HookRef };
+      const handlerBox = { fn: null as ((msg: ServerMessage) => void) | null };
+      const { Probe } = captureHookRef(ref, handlerBox);
+      const sessionId = 'deck_ask_attr_dedup';
+      render(h(Probe, { sessionId }));
+
+      const t0 = Date.now();
+      // 1. Live unattributed JSONL user.message lands first, then authoritative event with askToolUseId within dedup window -> enriches instead of dropping
+      act(() => {
+        handlerBox.fn?.({
+          type: 'timeline.event',
+          event: {
+            eventId: 'u-jsonl-1',
+            sessionId,
+            ts: t0,
+            epoch: 1,
+            seq: 1,
+            source: 'daemon',
+            confidence: 'high',
+            type: 'user.message',
+            payload: { text: '[Deploy] Staging' },
+          },
+        } as unknown as ServerMessage);
+      });
+      act(() => {
+        handlerBox.fn?.({
+          type: 'timeline.event',
+          event: {
+            eventId: 'u-live-attr-1',
+            sessionId,
+            ts: t0 + 100,
+            epoch: 1,
+            seq: 2,
+            source: 'daemon',
+            confidence: 'high',
+            type: 'user.message',
+            payload: { text: '[Deploy] Staging', askToolUseId: 'tu-dedup-1', askAnswerCommandId: 'cmd-dedup-1' },
+          },
+        } as unknown as ServerMessage);
+      });
+      expect(ref.current!.events.filter((e) => e.type === 'user.message')).toHaveLength(1);
+      expect(ref.current!.events.find((e) => e.type === 'user.message')?.payload).toMatchObject({
+        text: '[Deploy] Staging',
+        askToolUseId: 'tu-dedup-1',
+        askAnswerCommandId: 'cmd-dedup-1',
+      });
+
+      // 2. mergeTimelineEvents carries askToolUseId & askAnswerCommandId from alternate copy sharing the same clientMessageId
+      const merged = __mergeTimelineEventsForTests(
+        [{
+          eventId: 'transport-user:cmd-merge-1',
+          sessionId,
+          ts: t0 + 1_000,
+          epoch: 1,
+          seq: 10,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'user.message',
+          payload: { text: 'Proceed', clientMessageId: 'cmd-merge-1', askToolUseId: 'tu-merge-1', askAnswerCommandId: 'cmd-merge-1' },
+        }],
+        [{
+          eventId: 'evt-server-newer-1',
+          sessionId,
+          ts: t0 + 1_000,
+          epoch: 2,
+          seq: 11,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'user.message',
+          payload: { text: 'Proceed', clientMessageId: 'cmd-merge-1' },
+        }],
+      );
+      expect(merged).toHaveLength(1);
+      expect(merged[0]!.payload).toMatchObject({
+        askToolUseId: 'tu-merge-1',
+        askAnswerCommandId: 'cmd-merge-1',
+      });
     });
   });
 });

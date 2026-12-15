@@ -2671,6 +2671,115 @@ describe('handleWebCommand transport queue behavior', () => {
       clearAllResend();
     });
 
+    it('propagates askToolUseId on owner session.send while ignoring client askToolUseId from shared participants', async () => {
+      const send = vi.fn(() => 'sent');
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-transport',
+        send,
+        cancel: vi.fn(async () => {}),
+      });
+
+      handleWebCommand({
+        type: 'session.send',
+        sessionName: 'deck_transport_brain',
+        text: '[Deploy] Staging',
+        commandId: 'send-ask-owner-1',
+        askToolUseId: 'toolu_send_owner',
+      }, serverLink as any);
+      await flushAsync();
+
+      expect(userMessageEmits().some((call) =>
+        call[2]?.commandId === 'send-ask-owner-1' && call[2]?.askToolUseId === 'toolu_send_owner',
+      )).toBe(true);
+
+      handleWebCommand({
+        type: 'session.send',
+        sessionName: 'deck_transport_brain',
+        text: 'Participant message',
+        commandId: 'send-ask-participant-1',
+        askToolUseId: 'toolu_spoofed',
+        sharedActor: {
+          actorUserId: 'guest-1',
+          actorLabel: 'Guest',
+          effectiveActorRole: 'participant',
+          shareTargetKind: 'main',
+          actionId: 'act-1',
+          issuedAt: Date.now(),
+        },
+      }, serverLink as any);
+      await flushAsync();
+
+      const participantEmit = userMessageEmits().find((call) => call[2]?.commandId === 'send-ask-participant-1');
+      expect(participantEmit).toBeDefined();
+      expect(participantEmit?.[2]).not.toHaveProperty('askToolUseId');
+    });
+
+    it('emits correlated user.message on direct TERMINAL ask.answer success and omits echo when sendKeys fails', async () => {
+      const { sendKey, sendKeys } = await import('../../src/agent/tmux.js');
+      vi.mocked(sendKey).mockClear();
+      vi.mocked(sendKeys).mockClear();
+      getSessionMock.mockReturnValue({
+        name: 'deck_proc_brain',
+        runtimeType: 'process',
+        agentType: 'claude-code',
+      });
+      getTransportRuntimeMock.mockReturnValue(undefined);
+
+      // 1. Direct TERMINAL success -> accepted ack + correlated user.message echo
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_proc_brain',
+        answer: '[Target] Staging',
+        commandId: 'ans-proc-ok-1',
+        toolUseId: 'toolu_proc_1',
+      }, serverLink as any);
+      await vi.waitFor(() => {
+        expect(ackCalls('ans-proc-ok-1')).toHaveLength(1);
+      }, { timeout: 2_000 });
+
+      expect(sendKey).toHaveBeenCalledWith('deck_proc_brain', 'Escape');
+      expect(sendKeys).toHaveBeenCalledWith('deck_proc_brain', '[Target] Staging', undefined);
+      expect(ackCalls('ans-proc-ok-1')).toEqual([expect.objectContaining({
+        status: 'accepted',
+        delivery: ASK_ANSWER_DELIVERY.TERMINAL,
+        session: 'deck_proc_brain',
+      })]);
+      expect(userMessageEmits()).toContainEqual([
+        'deck_proc_brain',
+        'user.message',
+        expect.objectContaining({
+          text: '[Target] Staging',
+          askToolUseId: 'toolu_proc_1',
+          askAnswerCommandId: 'ans-proc-ok-1',
+          clientMessageId: 'ans-proc-ok-1',
+        }),
+        expect.objectContaining({
+          eventId: 'process-ask-user:ans-proc-ok-1',
+        }),
+      ]);
+
+      // 2. Direct TERMINAL failure (sendKeys throws) -> DELIVERY_FAILED ack and ZERO user.message echo
+      emitMock.mockClear();
+      vi.mocked(sendKeys).mockRejectedValueOnce(new Error('pane exited'));
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_proc_brain',
+        answer: '[Target] Prod',
+        commandId: 'ans-proc-fail-1',
+        toolUseId: 'toolu_proc_2',
+      }, serverLink as any);
+      await vi.waitFor(() => {
+        expect(ackCalls('ans-proc-fail-1')).toHaveLength(1);
+      }, { timeout: 2_000 });
+
+      expect(ackCalls('ans-proc-fail-1')).toEqual([expect.objectContaining({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED,
+        session: 'deck_proc_brain',
+      })]);
+      expect(userMessageEmits()).toHaveLength(0);
+    });
+
     it('skips timelineStore.readByTypesPreferred for live blocking questions and keeps QUESTION_MISMATCH on superseded IDs', async () => {
       getSessionMock.mockReturnValue({
         name: 'deck_transport_brain',

@@ -10,6 +10,7 @@ export interface PendingAskAnswer {
   serverId?: string;
   sessionName: string;
   toolUseId: string;
+  eventId?: string;
   answer: string;
 }
 
@@ -23,8 +24,10 @@ export type AskAnswerFailureReason =
   | 'failed';
 
 export interface AskAnswerFailure {
+  serverId?: string;
   sessionName: string;
   toolUseId: string;
+  eventId?: string;
   answer: string;
   reason: AskAnswerFailureReason;
 }
@@ -110,7 +113,14 @@ export class AskAnswerTracker {
     const entry = this.pending.get(commandId);
     if (!entry) return;
     this.drop(commandId);
-    const { sessionName, toolUseId, answer } = entry.answer;
-    this.onFailure({ sessionName, toolUseId, answer, reason });
+    const { serverId, sessionName, toolUseId, eventId, answer } = entry.answer;
+    this.onFailure({
+      ...(serverId ? { serverId } : {}),
+      sessionName,
+      toolUseId,
+      ...(eventId ? { eventId } : {}),
+      answer,
+      reason,
+    });
   }
 }
