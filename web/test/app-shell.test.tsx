@@ -23263,8 +23263,8 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
           label: 'Local working task',
           badge: 'cc',
           colorHex: '#7c3aed',
-          state: 'waiting',
-          stage: 'blocked',
+          state: 'running',
+          stage: 'rework',
           round: 2,
           startedAt: 1_700_000_500_000,
           detail: 'Confirm scope decision',
@@ -23633,9 +23633,9 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
 
       await waitFor(() => {
         const lastCall = updateLiveActivityMock.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;
-        expect(lastCall?.runningCount).toBe(1); // Custom Worker sub opted in
-        expect(lastCall?.waitingCount).toBe(2); // Blocked Task + Alpha main permission
-        expect(lastCall?.totalCount).toBe(3);
+        expect(lastCall?.runningCount).toBe(1); // Custom Worker sub + Blocked Task deduplicated onto same active task/worker slot
+        expect(lastCall?.waitingCount).toBe(1); // Alpha main permission only (internal pair blocked does not alert user)
+        expect(lastCall?.totalCount).toBe(2);
         expect(lastCall?.completedCount).toBe(7);
       });
 
