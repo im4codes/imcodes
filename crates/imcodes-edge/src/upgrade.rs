@@ -2484,6 +2484,9 @@ imcodes_verify_staged() {
       echo "staged_wd_plist_missing"; return 1
     fi
   else
+    case "$IMCODES_DST" in
+      *.app/Contents/MacOS/*) echo "sealed_app_bare_overwrite_forbidden"; return 1;;
+    esac
     [ -f "$IMCODES_SRC" ] || { echo "staged_binary_missing"; return 1; }
     if [ -n "$IMCODES_SHA" ] && [ "$(imcodes_sha256 "$IMCODES_SRC")" != "$IMCODES_SHA" ]; then
       echo "staged_sha256_mismatch"; return 1
@@ -3064,6 +3067,20 @@ fn launch_windows_self_upgrade(
     )
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn decide_macos_app_archive_fallback(
+    current_exe: Option<&Path>,
+    reason: &str,
+) -> Result<(), &'static str> {
+    if reason != "artifact_http_404" && reason != "artifact_http_400" {
+        return Err("fail_closed");
+    }
+    if current_exe.is_some_and(|p| macos_app_bundle_root_for_executable(p).is_some()) {
+        return Err("macos_app_archive_required");
+    }
+    Ok(())
+}
+
 #[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 pub fn launch_macos_launchd_upgrade_with_bundle(
@@ -3080,6 +3097,9 @@ pub fn launch_macos_launchd_upgrade_with_bundle(
     run_launchctl: &dyn Fn(&[&str]) -> Result<(), String>,
     spawn_detached: &dyn Fn(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
+    if bundle_migration.is_none() && macos_app_bundle_root_for_executable(current_exe).is_some() {
+        return Err("macos_sealed_app_bare_overwrite_forbidden".to_string());
+    }
     // Synchronous preflight BEFORE registering/starting launchd helper or exiting parent daemon
     if staged_bin.is_file() {
         probe_binary_version(staged_bin, target_version, DEFAULT_VERSION_PROBE_TIMEOUT_MS)?;
@@ -4005,6 +4025,13 @@ impl UpgradeCoordinator {
         let client = build_artifact_http_client().map_err(|e| block(e, None))?;
 
         #[cfg(target_os = "macos")]
+        let current_exe_probe = self
+            .cfg
+            .binary_path
+            .clone()
+            .or_else(|| std::env::current_exe().ok())
+            .and_then(|p| resolve_safe_upgrade_target_exe(&p).ok());
+        #[cfg(target_os = "macos")]
         let macos_launchd_ctx = if self.cfg.binary_path.is_none() {
             tokio::task::spawn_blocking(detect_macos_launchd_context)
                 .await
@@ -4013,6 +4040,17 @@ impl UpgradeCoordinator {
         } else {
             None
         };
+        #[cfg(target_os = "macos")]
+        if macos_launchd_ctx.is_none()
+            && current_exe_probe
+                .as_deref()
+                .is_some_and(|p| macos_app_bundle_root_for_executable(p).is_some())
+        {
+            return Err(block(
+                "macos_sealed_app_bare_overwrite_forbidden".to_string(),
+                None,
+            ));
+        }
 
         #[allow(unused_mut)]
         let mut downloaded_app_archive = false;
@@ -4046,39 +4084,50 @@ impl UpgradeCoordinator {
                     download_file = app_archive_name;
                     res
                 }
-                Err((reason, _)) if reason == "artifact_http_404" || reason == "artifact_http_400" => {
-                    let artifact_url = format!(
-                        "{origin}/api/enroll/v2/node-artifact?serverId={}&os={os}&arch={artifact_arch}&abiProfile={ABI_PROFILE_EDGE}&asset=node",
-                        cred.server_id
-                    );
-                    download_verified_artifact(
-                        &client,
-                        &artifact_url,
-                        &cred,
-                        os,
-                        arch,
-                        expected_file,
-                        target_version,
-                        false,
-                        ORIGIN_TRANSIENT_RETRY_DELAYS_MS,
-                        &mut auth_rx,
-                    )
-                    .await
-                    .map_err(|(reason, parsed_ver)| {
-                        if reason == "session_revoked" {
+                Err((reason, parsed_ver)) => match decide_macos_app_archive_fallback(
+                    current_exe_probe.as_deref(),
+                    &reason,
+                ) {
+                    Ok(()) => {
+                        let artifact_url = format!(
+                            "{origin}/api/enroll/v2/node-artifact?serverId={}&os={os}&arch={artifact_arch}&abiProfile={ABI_PROFILE_EDGE}&asset=node",
+                            cred.server_id
+                        );
+                        download_verified_artifact(
+                            &client,
+                            &artifact_url,
+                            &cred,
+                            os,
+                            arch,
+                            expected_file,
+                            target_version,
+                            false,
+                            ORIGIN_TRANSIENT_RETRY_DELAYS_MS,
+                            &mut auth_rx,
+                        )
+                        .await
+                        .map_err(|(reason, parsed_ver)| {
+                            if reason == "session_revoked" {
+                                ExecuteUpgradeError::SessionRevoked
+                            } else {
+                                block(reason, parsed_ver.as_deref())
+                            }
+                        })?
+                    }
+                    Err("macos_app_archive_required") => {
+                        return Err(block(
+                            "macos_app_archive_required".to_string(),
+                            parsed_ver.as_deref(),
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(if reason == "session_revoked" {
                             ExecuteUpgradeError::SessionRevoked
                         } else {
                             block(reason, parsed_ver.as_deref())
-                        }
-                    })?
-                }
-                Err((reason, parsed_ver)) => {
-                    return Err(if reason == "session_revoked" {
-                        ExecuteUpgradeError::SessionRevoked
-                    } else {
-                        block(reason, parsed_ver.as_deref())
-                    });
-                }
+                        });
+                    }
+                },
             }
         } else {
             let artifact_url = format!(
@@ -4441,6 +4490,15 @@ impl UpgradeCoordinator {
 
         #[cfg(not(target_os = "windows"))]
         {
+            #[cfg(target_os = "macos")]
+            if macos_app_bundle_root_for_executable(&current_exe).is_some() {
+                let _ = fs::remove_dir_all(&staging_dir);
+                self.bridge.cancel_upgrade_shutdown();
+                return Err(block(
+                    "macos_sealed_app_bare_overwrite_forbidden".to_string(),
+                    Some(&target_ver_for_err),
+                ));
+            }
             let cred_arg = self.cfg.credential_path.to_string_lossy().to_string();
             let state_arg = self.cfg.state_dir.to_string_lossy().to_string();
             let health_path = self.cfg.health_lease_path();
@@ -7963,6 +8021,188 @@ exit 0
 
         run_case("rollback", false);
         run_case("commit", true);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sealed_macos_app_bundle_forbids_bare_fallback_and_inplace_overwrite_across_layers() {
+        let dir = std::env::temp_dir().join(format!("imcodes_sealed_guard_{}", Uuid::new_v4()));
+        let app_dir = dir.join("IM.codes Node.app");
+        let app_exe = app_dir.join("Contents").join("MacOS").join("imcodes-node-macos");
+        let bare_exe = dir.join("imcodes-edge-macos");
+        let stage_dir = dir.join("stage");
+        fs::create_dir_all(app_exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(&stage_dir).unwrap();
+        fs::write(&app_exe, b"orig-app-exe").unwrap();
+        fs::write(&bare_exe, b"orig-bare-exe").unwrap();
+
+        // 1. Bare binary fallback allowed on 404/400, blocked on non-404/400.
+        assert_eq!(decide_macos_app_archive_fallback(Some(&bare_exe), "artifact_http_404"), Ok(()));
+        assert_eq!(decide_macos_app_archive_fallback(Some(&bare_exe), "artifact_http_400"), Ok(()));
+        assert_eq!(
+            decide_macos_app_archive_fallback(Some(&bare_exe), "artifact_http_500"),
+            Err("fail_closed")
+        );
+
+        // 2. Running .app bundle MUST refuse bare fallback on 404/400 and fail closed on 500.
+        assert_eq!(
+            decide_macos_app_archive_fallback(Some(&app_exe), "artifact_http_404"),
+            Err("macos_app_archive_required")
+        );
+        assert_eq!(
+            decide_macos_app_archive_fallback(Some(&app_exe), "artifact_http_400"),
+            Err("macos_app_archive_required")
+        );
+        assert_eq!(
+            decide_macos_app_archive_fallback(Some(&app_exe), "session_revoked"),
+            Err("fail_closed")
+        );
+
+        // 3. launch_macos_launchd_upgrade_with_bundle rejects bundle_migration=None for .app target BEFORE touching staging/launchd.
+        let cfg = make_test_edge_config(&dir, Some(app_exe.clone()));
+        let ctx = MacosLaunchdContext {
+            domain: "system".into(),
+            label: "cc.imcodes.node".into(),
+            plist_path: dir.join("cc.imcodes.node.plist"),
+            watchdog_label: None,
+            watchdog_plist_path: None,
+            current_pid: 4242,
+        };
+        let manifest = ArtifactManifest {
+            schema_version: 1,
+            build: ArtifactBuildInfo {
+                version: "0.2.0".into(),
+                source: Some("test".into()),
+            },
+            artifact: ArtifactMetadata {
+                file_name: "imcodes-edge-macos".into(),
+                os: "mac".into(),
+                arch: "universal".into(),
+                abi_profile: ABI_PROFILE_EDGE.into(),
+                size: 12,
+                sha256: "a".repeat(64),
+                authenticode_signer_sha256: None,
+            },
+        };
+        let staged_bin = stage_dir.join("imcodes-edge-macos");
+        fs::write(&staged_bin, b"new-bare-bin").unwrap();
+        let launchctl_called = std::cell::Cell::new(false);
+        let err = launch_macos_launchd_upgrade_with_bundle(
+            &ctx,
+            &cfg,
+            &app_exe,
+            &staged_bin,
+            &stage_dir,
+            &dir.join("imcodes-node-macos.manifest.json"),
+            &manifest,
+            "0.2.0",
+            &"a".repeat(64),
+            None,
+            &|_args| {
+                launchctl_called.set(true);
+                Ok(())
+            },
+            &|_p| {
+                launchctl_called.set(true);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "macos_sealed_app_bare_overwrite_forbidden");
+        assert!(!launchctl_called.get());
+        assert!(!stage_dir.join("upgrade.sh").exists());
+        assert_eq!(fs::read(&app_exe).unwrap(), b"orig-app-exe");
+
+        // 4. Rendered shell script also aborts before bootout/overwrite if IMCODES_APP_DST is empty and IMCODES_DST is inside *.app/Contents/MacOS/*.
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script = render_macos_launchd_upgrade_script_with_bundle(
+                &MacosLaunchdUpgradeScriptInput {
+                    ctx: &ctx,
+                    target_exe: &app_exe,
+                    staged_bin: &staged_bin,
+                    manifest_path: &dir.join("imcodes-node-macos.manifest.json"),
+                    staged_manifest_path: &stage_dir.join("manifest.json"),
+                    health_lease_path: &cfg.health_lease_path(),
+                    liveness_lease_path: &cfg.liveness_lease_path(),
+                    upgrade_result_path: &cfg.upgrade_result_path(),
+                    staging_dir: &stage_dir,
+                    helper_label: "",
+                    helper_plist_path: None,
+                    target_version: "0.2.0",
+                    expected_sha256: &sha256_hex(b"new-bare-bin"),
+                    health_timeout_ms: 500,
+                },
+                None,
+            );
+            let script_path = stage_dir.join("guard.sh");
+            fs::write(&script_path, script).unwrap();
+            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+            let out = std::process::Command::new("/bin/sh").arg(&script_path).output().unwrap();
+            assert!(!out.status.success());
+            assert_eq!(fs::read(&app_exe).unwrap(), b"orig-app-exe");
+            let res_txt = fs::read_to_string(cfg.upgrade_result_path()).unwrap();
+            assert!(res_txt.contains("sealed_app_bare_overwrite_forbidden"), "{res_txt}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn execute_upgrade_on_sealed_app_bundle_refuses_bare_overwrite_without_modifying_bundle() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = std::env::temp_dir().join(format!("imcodes_exec_sealed_{}", Uuid::new_v4()));
+        let app_dir = dir.join("IM.codes Node.app");
+        let app_exe = app_dir.join("Contents").join("MacOS").join("imcodes-node-macos");
+        let code_res = app_dir.join("Contents").join("_CodeSignature").join("CodeResources");
+        fs::create_dir_all(app_exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(code_res.parent().unwrap()).unwrap();
+        fs::write(&app_exe, b"sealed-app-binary-bytes").unwrap();
+        fs::write(&code_res, b"sealed-code-resources").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = accepted_hits.clone();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
+            }
+        });
+
+        let cfg = make_test_edge_config(&dir, Some(app_exe.clone()));
+        let cred = make_test_cred(format!("http://{addr}"));
+        let coord = UpgradeCoordinator::new(
+            cfg,
+            Arc::new(Mutex::new(cred)),
+            Arc::new(AllowUpgradeBridge),
+        );
+        let (outbound_tx, _outbound_rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        let err = coord
+            .execute_upgrade("0.2.0", &outbound_tx, &shutdown_tx, auth_rx)
+            .await
+            .unwrap_err();
+        match err {
+            ExecuteUpgradeError::Blocked { reason, .. } => {
+                assert_eq!(reason, "macos_sealed_app_bare_overwrite_forbidden");
+            }
+            ExecuteUpgradeError::SessionRevoked => {
+                panic!("unexpected ExecuteUpgradeError::SessionRevoked");
+            }
+        }
+        assert!(!*shutdown_rx.borrow());
+        assert_eq!(accepted_hits.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert_eq!(fs::read(&app_exe).unwrap(), b"sealed-app-binary-bytes");
+        assert_eq!(fs::read(&code_res).unwrap(), b"sealed-code-resources");
+
+        srv.abort();
         let _ = fs::remove_dir_all(&dir);
     }
 }
