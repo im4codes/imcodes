@@ -138,19 +138,6 @@ int64_t SteadyNowUs() {
       .count();
 }
 
-int64_t MfH264Encoder::NowMs() const {
-  return (test_hooks_ && test_hooks_->now_ms) ? test_hooks_->now_ms()
-                                              : SteadyNowMs();
-}
-
-void MfH264Encoder::ResetHardwareStallCountersLocked() {
-  hardware_stall_polls_ = 0;
-  hardware_inputs_without_output_ = 0;
-  hardware_output_stream_changes_ = 0;
-  first_hardware_input_at_ms_ = 0;
-  hardware_produced_output_ = false;
-}
-
 VARIANT UInt32Variant(uint32_t value) {
   VARIANT variant;
   VariantInit(&variant);
@@ -195,6 +182,19 @@ bool IsDeviceRemovedError(HRESULT hr) {
 #endif
 
 }  // namespace
+
+int64_t MfH264Encoder::NowMs() const {
+  return (test_hooks_ && test_hooks_->now_ms) ? test_hooks_->now_ms()
+                                              : SteadyNowMs();
+}
+
+void MfH264Encoder::ResetHardwareStallCountersLocked() {
+  hardware_stall_polls_ = 0;
+  hardware_inputs_without_output_ = 0;
+  hardware_output_stream_changes_ = 0;
+  first_hardware_input_at_ms_ = 0;
+  hardware_produced_output_ = false;
+}
 
 class Nv12GpuPool final
     : public std::enable_shared_from_this<Nv12GpuPool> {
