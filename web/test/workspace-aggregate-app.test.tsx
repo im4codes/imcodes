@@ -712,7 +712,7 @@ describe('App Workspace Aggregate integration', () => {
     await waitFor(() => {
       expect(screen.getByTestId('session-pane-deck_shared_b').getAttribute('data-active')).toBe('true');
     });
-    expect(openedShareTargets[0]).toEqual({ kind: 'main', sessionName: 'deck_shared_b' });
+    expect(openedShareTargets[0]).toEqual({ kind: 'main', serverId: 'srv-shared', sessionName: 'deck_shared_b' });
     expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
 
     // Same-server switch from Shared B to Shared A opens grant A AND preserves Workspace perspective!
@@ -722,7 +722,7 @@ describe('App Workspace Aggregate integration', () => {
     await waitFor(() => {
       expect(screen.getByTestId('session-pane-deck_shared_a').getAttribute('data-active')).toBe('true');
     });
-    expect(openedShareTargets[1]).toEqual({ kind: 'main', sessionName: 'deck_shared_a' });
+    expect(openedShareTargets[1]).toEqual({ kind: 'main', serverId: 'srv-shared', sessionName: 'deck_shared_a' });
     expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
 
     // Picker lists both explicit shared grants even without brain snapshot entries
@@ -803,7 +803,7 @@ describe('App Workspace Aggregate integration', () => {
       expect(screen.getByTestId('workspace-degraded-state')).toBeTruthy();
     });
     // Must NEVER fall back to grant A (deck_shared_a) or leave Workspace!
-    expect(openedShareTargets).toEqual([{ kind: 'main', sessionName: 'deck_shared_b' }]);
+    expect(openedShareTargets).toEqual([{ kind: 'main', serverId: 'srv-shared', sessionName: 'deck_shared_b' }]);
     expect(screen.queryByTestId('session-pane-deck_shared_a')).toBeNull();
     expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
   }, 15_000);
@@ -949,7 +949,7 @@ describe('App Workspace Aggregate integration', () => {
       expect(screen.queryByTestId('session-pane-deck_shared_a')).toBeNull();
     });
     // Must stay in Workspace and must NOT open or switch to grant A (deck_shared_a)
-    expect(openedShareTargets).toEqual([{ kind: 'main', sessionName: 'deck_shared_b' }]);
+    expect(openedShareTargets).toEqual([{ kind: 'main', serverId: 'srv-shared', sessionName: 'deck_shared_b' }]);
     expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
   }, 15_000);
 
@@ -1107,7 +1107,7 @@ describe('App Workspace Aggregate integration', () => {
       expect(screen.getByTestId('workspace-degraded-retry-btn')).toBeTruthy();
       expect(screen.getByTestId('workspace-degraded-remove-btn')).toBeTruthy();
     });
-    expect(openedShareTargets).toEqual([{ kind: 'main', sessionName: 'deck_shared_b' }]);
+    expect(openedShareTargets).toEqual([{ kind: 'main', serverId: 'srv-shared', sessionName: 'deck_shared_b' }]);
     expect(screen.queryByTestId('session-pane-deck_alpha_brain')).toBeNull();
     expect(screen.queryByTestId('session-pane-deck_shared_a')).toBeNull();
     expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
@@ -1329,7 +1329,7 @@ describe('App Workspace Aggregate integration', () => {
         });
       }
       // Shared A must NEVER have been requested or activated!
-      expect(openedShareTargets).toEqual([{ kind: 'main', sessionName: 'deck_shared_b' }]);
+      expect(openedShareTargets).toEqual([{ kind: 'main', serverId: 'srv-shared', sessionName: 'deck_shared_b' }]);
       expect(screen.queryByTestId('session-pane-deck_shared_a')).toBeNull();
       expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
     };
@@ -1455,8 +1455,8 @@ describe('App Workspace Aggregate integration', () => {
     });
     expect(openedShareTargets).toEqual([
       { kind: 'server', serverId: 'srv-shared' },
-      { kind: 'main', sessionName: 'deck_shared_b' },
-      { kind: 'main', sessionName: 'deck_shared_b' },
+      { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_shared_b' },
+      { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_shared_b' },
     ]);
 
     fireEvent.click(screen.getByTestId('workspace-degraded-retry-btn'));
@@ -2073,8 +2073,8 @@ describe('App Workspace Aggregate integration', () => {
       expect(screen.getByTestId('session-pane-deck_shared_a').getAttribute('data-active')).toBe('true');
     });
     expect(openedShareTargets).toEqual([
-      { kind: 'main', sessionName: 'deck_shared_b' },
-      { kind: 'main', sessionName: 'deck_shared_a' },
+      { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_shared_b' },
+      { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_shared_a' },
     ]);
     expect(localStorage.getItem('rcc_session_srv-1')).toBe('deck_alpha_other');
 
