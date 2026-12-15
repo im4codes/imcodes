@@ -1774,7 +1774,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     entry: SharedEntrySummary,
     serverId: string,
     sessionName: string,
-    options?: { isFallbackRecovery?: boolean; pendingNavSeq?: number; resolvingSubSessionTarget?: string },
+    options?: { isFallbackRecovery?: boolean; pendingNavSeq?: number },
   ) => void>(() => {});
   const isWorkspaceSharedServerNavRef = useRef<(serverId: string) => boolean>(() => false);
   const sharedSubProbeSeqRef = useRef(0);
@@ -7093,7 +7093,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       skipLeavePersist?: boolean;
       workspaceReqSeq?: number;
       pendingNavSeq?: number;
-      resolvingSubSessionTarget?: string;
     },
   ) => Promise<SharedOpenResultStatus>) | null>(null);
   const switchToOwnedServerInAppRef = useRef<((serverId: string, serverName?: string | null) => void) | null>(null);
@@ -9459,7 +9458,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       skipLeavePersist?: boolean;
       workspaceReqSeq?: number;
       pendingNavSeq?: number;
-      resolvingSubSessionTarget?: string;
     },
   ): Promise<SharedOpenResultStatus> => {
     if (options?.workspaceReqSeq !== undefined && workspaceOpenSeqRef.current !== options.workspaceReqSeq) {
@@ -9836,7 +9834,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         options?.workspaceReqSeq !== undefined
         && workspaceOpenInFlightRef.current?.reqSeq === options.workspaceReqSeq
       )
-        ? (workspaceOpenInFlightRef.current.pendingNavSeq ?? options?.pendingNavSeq)
+        ? workspaceOpenInFlightRef.current.pendingNavSeq
         : options?.pendingNavSeq;
       if (!isDefinitiveShareDenial(err)) {
         sharedOpenIntentRef.current = null;
@@ -9882,7 +9880,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       );
       if (shouldSwitchOffEntry) {
         const recoveryExcluded = new Set<string>([...nextDenied, ...nextAttempted]);
-        const targetWorkspaceSession = options?.preferredSessionName ?? preferredSession;
         const knownSubsForEntryServer = getKnownSubSessionsForServer(entry.serverId);
         const navForThisOpen = (
           activeNavSeq !== undefined
@@ -9890,8 +9887,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           && pendingNavRef.current?.serverId === entry.serverId
           && pendingNavRef.current?.requiredSharedEntryId === entry.id
         ) ? pendingNavRef.current : null;
-        const resolvingSubTarget = options?.resolvingSubSessionTarget
-          ?? (navForThisOpen && isSubSessionName(navForThisOpen.session) ? navForThisOpen.session : null);
+        // When an authoritative navigation owns this open request, derive the
+        // target/sub-session solely from navForThisOpen.session so an in-flight
+        // shared open reuse cannot retain an earlier click's stale hints.
+        const targetWorkspaceSession = navForThisOpen
+          ? navForThisOpen.session
+          : (options?.preferredSessionName ?? preferredSession);
+        const resolvingSubTarget = navForThisOpen && isSubSessionName(navForThisOpen.session)
+          ? navForThisOpen.session
+          : null;
         const resolvedSubKnownParent = resolvingSubTarget
           ? resolveNavigationSubSession(resolvingSubTarget, knownSubsForEntryServer).sub?.parentSession ?? null
           : null;
@@ -9947,6 +9951,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
 
         const effectiveTargetMain = resolvedSubKnownParent ?? targetWorkspaceSession;
+        const effectiveOpenSubSessionId = navForThisOpen
+          ? (resolvingSubTarget
+              ? (resolvingSubTarget.match(/^deck_sub_(.+)$/)?.[1] ?? resolvingSubTarget)
+              : undefined)
+          : options?.openSubSessionId;
         const nextCandidate = options?.preserveAggregateView
           ? (effectiveTargetMain
               ? resolveSharedEntryForWorkspaceSession(
@@ -9960,11 +9969,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           : (hasFallbackBeforeServer
               ? fallbackBeforeServer!
               : (
-                  (options?.openSubSessionId
+                  (effectiveOpenSubSessionId
                     ? findSharedEntryForServerSubSession(
                         sharedEntriesRef.current,
                         entry.serverId,
-                        options.openSubSessionId,
+                        effectiveOpenSubSessionId,
                         recoveryExcluded,
                       )
                     : null)
@@ -10015,7 +10024,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           return handleOpenSharedEntry(nextCandidate, {
             restoreFromHash: options?.restoreFromHash,
             preferredSessionName: effectiveTargetMain,
-            openSubSessionId: options?.openSubSessionId,
+            openSubSessionId: effectiveOpenSubSessionId,
             openSubSessionLayout: options?.openSubSessionLayout,
             isFallbackRecovery: true,
             fallbackEntry: null,
@@ -15839,7 +15848,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             const candidateMain = workspaceAggregateItemsRef.current.find((item) => item.serverId === sid)?.sessionName ?? session;
             openWorkspaceSharedTargetRef.current(wholeShareEntry, sid, candidateMain, {
               ...(queuedNavSeq !== undefined ? { pendingNavSeq: queuedNavSeq } : {}),
-              resolvingSubSessionTarget: session,
             });
           } else {
             void handleOpenSharedEntryLatestRef.current?.(wholeShareEntry, {
@@ -15847,7 +15855,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               preserveAggregateView: false,
               skipLeavePersist: wasAggregateView,
               ...(queuedNavSeq !== undefined ? { pendingNavSeq: queuedNavSeq } : {}),
-              resolvingSubSessionTarget: session,
             })?.then((status) => {
               if (status === 'denied' && queuedNavSeq !== undefined && pendingNavRef.current?.navSeq === queuedNavSeq && pendingNavRef.current.requiredSharedEntryId) {
                 clearFailedPendingSharedNav(pendingNavRef.current.requiredSharedEntryId, sid, queuedNavSeq);
@@ -15868,7 +15875,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             preserveAggregateView: preferWorkspaceAggregate ? wasAggregateView : false,
             skipLeavePersist: wasAggregateView,
             ...(queuedNavSeq !== undefined ? { pendingNavSeq: queuedNavSeq } : {}),
-            resolvingSubSessionTarget: session,
           })?.then((status) => {
             if (status === 'denied' && queuedNavSeq !== undefined && pendingNavRef.current?.navSeq === queuedNavSeq && pendingNavRef.current.requiredSharedEntryId) {
               clearFailedPendingSharedNav(pendingNavRef.current.requiredSharedEntryId, sid, queuedNavSeq);
@@ -18011,7 +18017,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     entry: SharedEntrySummary,
     serverId: string,
     sessionName: string,
-    options?: { isFallbackRecovery?: boolean; pendingNavSeq?: number; resolvingSubSessionTarget?: string },
+    options?: { isFallbackRecovery?: boolean; pendingNavSeq?: number },
   ) => {
     const inFlight = workspaceOpenInFlightRef.current;
     if (
@@ -18026,9 +18032,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     ) {
       // Reuse the live in-flight request for the exact same (serverId, sessionName, entry)
       // so repeated clicks preserve the real request's settlement instead of returning 'duplicate'.
-      if (options?.pendingNavSeq !== undefined) {
-        inFlight.pendingNavSeq = options.pendingNavSeq;
-      }
+      inFlight.pendingNavSeq = options?.pendingNavSeq;
       pendingAggregateTargetRef.current = { serverId, sessionName };
       setWorkspaceFailedTarget(null);
       return;
@@ -18068,10 +18072,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       workspaceReqSeq: reqSeq,
       ...(options?.isFallbackRecovery ? { isFallbackRecovery: true } : {}),
       ...(options?.pendingNavSeq !== undefined ? { pendingNavSeq: options.pendingNavSeq } : {}),
-      ...(options?.resolvingSubSessionTarget ? { resolvingSubSessionTarget: options.resolvingSubSessionTarget } : {}),
     }).then((status) => {
       const activeNavSeq = workspaceOpenInFlightRef.current?.reqSeq === reqSeq
-        ? (workspaceOpenInFlightRef.current.pendingNavSeq ?? options?.pendingNavSeq)
+        ? workspaceOpenInFlightRef.current.pendingNavSeq
         : options?.pendingNavSeq;
       if (workspaceOpenSeqRef.current !== reqSeq || status === 'duplicate') {
         if (workspaceOpenInFlightRef.current?.reqSeq === reqSeq) {
@@ -18119,7 +18122,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
     }).catch(() => {
       const activeNavSeq = workspaceOpenInFlightRef.current?.reqSeq === reqSeq
-        ? (workspaceOpenInFlightRef.current.pendingNavSeq ?? options?.pendingNavSeq)
+        ? workspaceOpenInFlightRef.current.pendingNavSeq
         : options?.pendingNavSeq;
       if (workspaceOpenSeqRef.current !== reqSeq) {
         if (workspaceOpenInFlightRef.current?.reqSeq === reqSeq) {
