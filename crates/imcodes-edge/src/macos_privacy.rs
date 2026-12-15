@@ -2911,7 +2911,7 @@ mod tests {
         let now = Arc::new(AtomicU64::new(1_000));
         let calls = Arc::new(AtomicUsize::new(0));
 
-        // 1st call exceeds 80ms budget cleanly, resets in_flight, and returns Unknown without blocking;
+        // 1st call stays pending until the 80ms budget cancels it, resets in_flight, and returns Unknown without blocking;
         // 2nd call past 4s retry window succeeds with Granted.
         let provider = Arc::new(MacosLocalPanelExtrasProvider::with_probe_budget(
             true,
@@ -2922,7 +2922,7 @@ mod tests {
                     Box::pin(async move {
                         let attempt = calls.fetch_add(1, Ordering::SeqCst) + 1;
                         if attempt == 1 {
-                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            std::future::pending::<()>().await;
                         }
                         MacosExtrasProbeSnapshot {
                             worker_permissions: Some(MacosPermissionReadiness {
@@ -2942,19 +2942,41 @@ mod tests {
             Duration::from_millis(80),
         ));
 
-        let t0 = std::time::Instant::now();
         let first = provider.snapshot_and_maybe_refresh();
-        assert!(t0.elapsed() < Duration::from_millis(200));
+        // Before yielding to the single-threaded runtime, the spawned probe has not run yet,
+        // in_flight is true, and no result has been committed — proving synchronous non-blocking return.
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        {
+            let guard = provider.state.lock().unwrap();
+            assert!(guard.in_flight);
+            assert!(guard.checked_at_ms.is_none());
+        }
         assert_eq!(first.permissions.as_ref().unwrap()["screenRecording"], "unknown");
 
-        // Wait past 80ms budget on single-threaded runtime while yielding
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Let the spawned task start and hit the 80ms budget, then verify in_flight is reset.
+        tokio::task::yield_now().await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        for _ in 0..50 {
+            if !provider.state.lock().unwrap().in_flight {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        {
+            let guard = provider.state.lock().unwrap();
+            assert!(!guard.in_flight, "in_flight should reset after probe timeout");
+            assert_eq!(guard.checked_at_ms, Some(1_000));
+        }
 
         // Retry past 4s cooldown succeeds cleanly because in_flight was reset on timeout!
         now.store(6_000, Ordering::SeqCst);
         let _ = provider.snapshot_and_maybe_refresh();
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+            if calls.load(Ordering::SeqCst) == 2 && !provider.state.lock().unwrap().in_flight {
+                break;
+            }
+        }
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         let ready = provider.snapshot_and_maybe_refresh();
         assert_eq!(ready.permissions.as_ref().unwrap()["screenRecording"], "granted");
@@ -2963,12 +2985,17 @@ mod tests {
         // Ready state enforces 30s TTL
         now.store(20_000, Ordering::SeqCst);
         let _ = provider.snapshot_and_maybe_refresh();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::task::yield_now().await;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
         now.store(38_000, Ordering::SeqCst);
         let _ = provider.snapshot_and_maybe_refresh();
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+            if calls.load(Ordering::SeqCst) == 3 && !provider.state.lock().unwrap().in_flight {
+                break;
+            }
+        }
         assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
