@@ -135,6 +135,7 @@ import {
 import {
   COMPUTER_USE_DOC_TOPICS,
   COMPUTER_USE_TOOLS,
+  COMPUTER_USE_UNLOCK_SCREEN_TOOL,
   COMPUTER_USE_OUTCOMES,
   COMPUTER_USE_MIN_TIMEOUT_MS,
   COMPUTER_USE_MULTI_MACHINE_DEFAULT_CONCURRENCY,
@@ -6620,6 +6621,12 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       if (hasSingle) {
         const machine = machineArg(args);
         if (!machine) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'machine must be a canonical nodeId, deprecated legacy alias, or local alias');
+        if (tool === COMPUTER_USE_UNLOCK_SCREEN_TOOL && isLocalComputerUseAlias(machine)) {
+          return error(
+            MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+            'unlock_screen cannot target machine=local; pass an authorized controlled nodeId instead',
+          );
+        }
         const injectedResult = await deps.machineDeps.computerUseCall({
           machine,
           tool,
@@ -6648,6 +6655,12 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         const normalized = typeof rawTarget === 'string' ? normalizeMachineTarget(rawTarget) : null;
         if (!normalized) {
           return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `machines[${i}] must be a canonical nodeId, deprecated legacy alias, or local alias`);
+        }
+        if (tool === COMPUTER_USE_UNLOCK_SCREEN_TOOL && isLocalComputerUseAlias(normalized)) {
+          return error(
+            MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+            'unlock_screen cannot target machine=local; pass an authorized controlled nodeId instead',
+          );
         }
         const canonicalTarget = isLocalComputerUseAlias(normalized) ? LOCAL_COMPUTER_USE_TARGETS[0] : normalized;
         if (!seenSyntax.has(canonicalTarget)) {

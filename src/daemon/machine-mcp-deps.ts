@@ -23,7 +23,7 @@ import {
 import type { RefreshSharedMachineAuthorityFn, RefreshSharedMachineAuthorityResult } from './shared-machine-authority.js';
 import { MACHINE_DENIAL_REASON, machineActionForComputerUseTool, machineActionRequiresExecute } from '../../shared/machine-access-policy.js';
 import { NODE_ROLE, defaultRemoteExecShellForOs, type MachineExecHttpReason } from '../../shared/remote-exec.js';
-import type { ComputerUseHttpReason } from '../../shared/computer-use.js';
+import { COMPUTER_USE_UNLOCK_SCREEN_TOOL, type ComputerUseHttpReason } from '../../shared/computer-use.js';
 import { FS_GENERIC_ERROR_CODES } from '../../shared/fs-error-codes.js';
 import { FILE_PATH_HANDLE_ERROR } from '../../shared/transport/file-transfer.js';
 import {
@@ -186,6 +186,13 @@ function machineDispatchFailureReason(
 }
 
 async function defaultLocalComputerUseCall(input: { tool: Parameters<NonNullable<MachineToolDeps['computerUseCall']>>[0]['tool']; arguments?: Record<string, unknown>; timeoutMs?: number; signal?: AbortSignal; resourceOwner?: SessionResourceOwnerIdentity }): Promise<ComputerUseToolResult> {
+  if (input.tool === COMPUTER_USE_UNLOCK_SCREEN_TOOL) {
+    return {
+      outcome: 'not_dispatched',
+      reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+      error: 'unlock_screen cannot target machine=local; pass an authorized controlled nodeId instead',
+    };
+  }
   if (input.signal?.aborted) return { outcome: 'not_dispatched', reason: MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, error: 'computer use call aborted' };
   const result = await runComputerUseTool({
     correlationId: `local-${randomBytes(12).toString('hex')}`,
@@ -979,6 +986,13 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       if (signal?.aborted) return abortedResult();
       const allowLocalByAuthority = !sharedMachineAuthority || isOwnerTurn;
       const targetIsSelfServer = Boolean(creds?.serverId && pinnedServerId === creds.serverId);
+      if ((isLocalComputerUseTarget(machine, creds) || targetIsSelfServer) && tool === COMPUTER_USE_UNLOCK_SCREEN_TOOL) {
+        return {
+          outcome: 'not_dispatched',
+          reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+          error: 'unlock_screen cannot target machine=local or the host itself; pass an authorized controlled nodeId instead',
+        };
+      }
       if ((isLocalComputerUseTarget(machine, creds) || targetIsSelfServer) && allowLocalByAuthority && !participantTurn) {
         return localComputerUse({
           tool,

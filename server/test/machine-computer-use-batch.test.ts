@@ -94,10 +94,17 @@ describe('machine computer use OCU 2.0 gate & audit redaction', () => {
 
   it('persists only hashed audit metadata for action_batch and browser_batch with zero plaintext leakage', async () => {
     const auditParams: unknown[][] = [];
+    const insertSqlParams: unknown[][] = [];
+    const updateSqlParams: unknown[][] = [];
     const mockDb = {
       query: vi.fn(async () => []),
-      execute: vi.fn(async (_sql: string, params: unknown[]) => {
+      execute: vi.fn(async (sql: string, params: unknown[]) => {
         auditParams.push(params);
+        if (/insert\s+into\s+machine_exec_audit/i.test(sql)) {
+          insertSqlParams.push(params);
+        } else if (/update\s+machine_exec_audit/i.test(sql)) {
+          updateSqlParams.push(params);
+        }
         return { changes: 1 };
       }),
     } as unknown as Database;
@@ -157,7 +164,9 @@ describe('machine computer use OCU 2.0 gate & audit redaction', () => {
     }
 
     const serializedAudit = JSON.stringify(auditParams);
-    expect(auditParams.length).toBe(2);
+    expect(insertSqlParams.length).toBe(2);
+    expect(updateSqlParams.length).toBe(2);
+    expect(auditParams.length).toBe(4);
     expect(serializedAudit).not.toContain(desktopSecret);
     expect(serializedAudit).not.toContain(browserSecret);
     expect(serializedAudit).toContain(MACHINE_ACTION.GUI_INPUT);
@@ -174,6 +183,7 @@ describe('machine computer use OCU 2.0 gate & audit redaction', () => {
       }),
     });
     expect(r3.status).toBe(400);
-    expect(auditParams.length).toBe(2);
+    expect(insertSqlParams.length).toBe(2);
+    expect(auditParams.length).toBe(4);
   });
 });

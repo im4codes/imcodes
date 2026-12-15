@@ -193,12 +193,91 @@ bool IsLocalSystemProcess() {
   return IsWellKnownSid(user->User.Sid, WinLocalSystemSid) != FALSE;
 }
 
+bool BindThreadToCurrentInputDesktop(HDESK* held_desktop,
+                                     std::wstring* desktop_name) {
+  if (desktop_name) desktop_name->clear();
+  HDESK input = OpenInputDesktop(0, FALSE, GENERIC_ALL);
+  if (!input) return false;
+  if (!SetThreadDesktop(input)) {
+    CloseDesktop(input);
+    return false;
+  }
+  if (held_desktop) {
+    if (*held_desktop && *held_desktop != input) {
+      CloseDesktop(*held_desktop);
+    }
+    *held_desktop = input;
+  }
+  if (desktop_name) {
+    wchar_t name[64]{};
+    DWORD needed = 0;
+    if (GetUserObjectInformationW(input, UOI_NAME, name, sizeof(name),
+                                  &needed) != FALSE) {
+      *desktop_name = name;
+    }
+  }
+  return true;
+}
+
 // Owner id for input the node types on its own behalf. It is separate from any
 // session so a viewer disconnecting cannot release, replay, or inherit it.
 constexpr char kAutoUnlockOwner[] = "imcodes-auto-unlock";
 // The desktop Windows puts the credential box on. The lock curtain is not here
 // — it lives on the user's own desktop until a keystroke arrives.
 constexpr wchar_t kSignInDesktop[] = L"Winlogon";
+
+int RunPerformAutoUnlock() {
+  if (!IsLocalSystemProcess()) return 18;
+  const std::optional<bool> locked = CurrentSessionLockedState();
+  if (locked.has_value() && !*locked) return 20;
+  if (!UnlockSecret::Configured()) return 22;
+
+  HDESK held_desktop = nullptr;
+  std::wstring desktop_name;
+  BindThreadToCurrentInputDesktop(&held_desktop, &desktop_name);
+  if (desktop_name.empty()) desktop_name = CurrentInputDesktopName();
+
+  InputArbiter input;
+  if (desktop_name != kSignInDesktop) {
+    input.KeyDown(kAutoUnlockOwner, "Space", false);
+    input.KeyUp(kAutoUnlockOwner, "Space");
+    for (int step = 0; step < 30; ++step) {
+      Sleep(100);
+      const std::optional<bool> polled_locked = CurrentSessionLockedState();
+      if (polled_locked.has_value() && !*polled_locked) return 20;
+      if (CurrentInputDesktopName() == kSignInDesktop) {
+        BindThreadToCurrentInputDesktop(&held_desktop, &desktop_name);
+        Sleep(150);
+        break;
+      }
+    }
+  }
+  if (desktop_name != kSignInDesktop) {
+    desktop_name = CurrentInputDesktopName();
+    if (desktop_name == kSignInDesktop) {
+      BindThreadToCurrentInputDesktop(&held_desktop, &desktop_name);
+    }
+  }
+  if (desktop_name != kSignInDesktop) return 24;
+
+  input.ReleaseLatchedModifiers();
+  std::wstring secret;
+  if (!UnlockSecret::Load(&secret)) {
+    SecureZeroMemory(secret.data(), secret.size() * sizeof(wchar_t));
+    secret.clear();
+    return 21;
+  }
+  std::u16string typed(secret.begin(), secret.end());
+  SecureZeroMemory(secret.data(), secret.size() * sizeof(wchar_t));
+  secret.clear();
+  const bool typed_ok = input.Text(typed);
+  SecureZeroMemory(typed.data(), typed.size() * sizeof(char16_t));
+  typed.clear();
+  if (!typed_ok) return 23;
+  const bool enter_down = input.KeyDown(kAutoUnlockOwner, "Enter", false);
+  const bool enter_up = input.KeyUp(kAutoUnlockOwner, "Enter");
+  return (enter_down && enter_up) ? 0 : 23;
+}
 
 // Crash reporting. A structured exception inside libwebrtc or a platform
 // subsystem would otherwise close the pipe and look exactly like an ordinary
@@ -1772,6 +1851,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   const bool report_unlock_secret =
       raw_arguments && raw_count == 2 &&
       lstrcmpW(raw_arguments[1], L"--unlock-secret-state") == 0;
+  const bool perform_auto_unlock =
+      raw_arguments && raw_count == 2 &&
+      lstrcmpW(raw_arguments[1], L"--perform-auto-unlock") == 0;
   if (raw_arguments) LocalFree(raw_arguments);
   if (release_only) {
     return ReleaseAllSupportedInput() ? 0 : 13;
@@ -1793,6 +1875,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     // Exit code only: the secret itself is never readable, not even by the
     // service that stored it.
     return UnlockSecret::Configured() ? 0 : 22;
+  }
+  if (perform_auto_unlock) {
+    return RunPerformAutoUnlock();
   }
   if (virtual_display_controller) return RunVirtualDisplayController();
   if (activate_virtual_display) {

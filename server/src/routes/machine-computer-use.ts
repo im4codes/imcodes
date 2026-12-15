@@ -9,9 +9,11 @@ import { registerPendingComputerUse, cancelPendingComputerUse } from '../ws/comp
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
 import {
   COMPUTER_USE_HTTP_REASON,
+  COMPUTER_USE_UNLOCK_SCREEN_TOOL,
   computerUseDefaultTimeoutMs,
   computerUseMaxTimeoutMs,
   encodeComputerUseHttpEnvelope,
+  parseUnlockScreenResult,
   validateComputerUseFrame,
   validateComputerUseResultFrame,
   type ComputerUseFrame,
@@ -19,6 +21,8 @@ import {
   type ComputerUseOutcome,
   type ComputerUseResult,
 } from '../../../shared/computer-use.js';
+import { CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY } from '../../../shared/controlled-node-auto-unlock.js';
+import { validateControlledNodeCapabilities } from '../../../shared/controlled-node-capabilities.js';
 import { DAEMON_MSG } from '../../../shared/daemon-events.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import {
@@ -28,7 +32,15 @@ import {
 } from '../../../shared/shared-machine-authority.js';
 import { admitMachineAction } from '../share/shared-machine-authority.js';
 import { describeActionPayload, gateMachineAction } from '../security/machine-action-gate.js';
-import { recordMachineActionAuthorized } from '../security/machine-exec-audit.js';
+import {
+  recordMachineActionAuthorized,
+  recordMachineActionDenial,
+  updateMachineExecAuditResult,
+  type MachineExecAuditResult,
+} from '../security/machine-exec-audit.js';
+import { logAudit } from '../security/audit.js';
+import { isHostCliControlAutoUnlockEnabled } from '../share/host-cli-control.js';
+import { notifyMcpAutoUnlock } from '../services/remote-desktop-auto-unlock-notification.js';
 import {
   MACHINE_ACTION_RATE_LIMIT,
   MACHINE_DENIAL_REASON,
@@ -86,6 +98,58 @@ export function computerUseRelayDeadlineMs(frame: Pick<ComputerUseFrame, 'tool' 
   return nodeTimeout + DEFAULT_RELAY_DEADLINE_BUFFER_MS;
 }
 
+async function settleExecAuditResultSafe(
+  db: Database,
+  targetServerId: string,
+  correlationId: string,
+  result: MachineExecAuditResult,
+): Promise<void> {
+  try {
+    const updated = await updateMachineExecAuditResult(db, correlationId, result);
+    if (!updated) {
+      logger.warn(
+        { serverId: targetServerId, correlationId, outcome: result.outcome },
+        'machine exec audit row was not updated',
+      );
+    }
+  } catch (err) {
+    logger.warn(
+      {
+        serverId: targetServerId,
+        correlationId,
+        outcome: result.outcome,
+        error: err instanceof Error ? err.message : String(err),
+      },
+      'machine exec audit update failed',
+    );
+  }
+}
+
+async function recordActionDenialSafe(
+  db: Database,
+  denial: Parameters<typeof recordMachineActionDenial>[1],
+): Promise<void> {
+  try {
+    const inserted = await recordMachineActionDenial(db, denial);
+    if (!inserted) {
+      logger.warn(
+        { serverId: denial.targetServerId, correlationId: denial.correlationId, reason: denial.reason },
+        'machine action denial row was not persisted',
+      );
+    }
+  } catch (err) {
+    logger.warn(
+      {
+        serverId: denial.targetServerId,
+        correlationId: denial.correlationId,
+        reason: denial.reason,
+        error: err instanceof Error ? err.message : String(err),
+      },
+      'machine action denial audit failed',
+    );
+  }
+}
+
 export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatcher) {
   const routes = new Hono<{ Bindings: Env }>();
 
@@ -113,6 +177,10 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
     if (!v.ok) return c.json(pre(COMPUTER_USE_HTTP_REASON.INVALID_REQUEST), 400);
 
     const now = Date.now();
+    const isUnlockScreen = v.value.tool === COMPUTER_USE_UNLOCK_SCREEN_TOOL;
+    const payloadSummary = describeActionPayload(
+      JSON.stringify({ tool: v.value.tool, arguments: v.value.arguments ?? null }),
+    );
     // The verb decides: reading the screen is VIEW; a shell, a click, a keystroke, a navigation is EXECUTE-class
     // (shared/machine-access-policy.ts). What is typed or run is never logged: a hash and a length.
     const action = machineActionForComputerUseTool(v.value.tool);
@@ -127,7 +195,7 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
     };
     const gate = await gateMachineAction(c.env.DB, {
       ...admissionInput,
-      payload: describeActionPayload(JSON.stringify({ tool: v.value.tool, arguments: v.value.arguments ?? null })),
+      payload: payloadSummary,
     });
     if (!gate.ok) {
       if (gate.status === 429) c.header('Retry-After', String(MACHINE_ACTION_RATE_LIMIT.WINDOW_MS / 1000));
@@ -143,7 +211,59 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
       );
     }
     const operational = gate.admission;
-    if (machineActionRequiresExecute(action)) {
+    const isTargetAutoUnlockReady = (target: {
+      auto_unlock_configured?: boolean | null;
+      controlled_capabilities?: unknown;
+    } | null | undefined): boolean => {
+      if (!target || target.auto_unlock_configured !== true) return false;
+      const caps = validateControlledNodeCapabilities(target.controlled_capabilities);
+      return caps.ok && caps.value.includes(CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY);
+    };
+    const denyUnlockScreen = async (reasonDetail: string, postAuthorize = false) => {
+      if (postAuthorize) {
+        await settleExecAuditResultSafe(c.env.DB, targetId, correlationId, {
+          outcome: 'not_dispatched',
+          exitCode: null,
+          timedOut: false,
+          durationMs: 0,
+          now: Date.now(),
+        });
+      }
+      await recordActionDenialSafe(c.env.DB, {
+        correlationId: postAuthorize ? randomBytes(16).toString('hex') : correlationId,
+        userId: auth.userId,
+        sourceServerId,
+        targetServerId: targetId,
+        action,
+        reason: MACHINE_DENIAL_REASON.EXECUTE_NOT_GRANTED,
+        ...payloadSummary,
+        ...(operational.delegatedActorUserId ? { delegatedActorUserId: operational.delegatedActorUserId } : {}),
+        accessSource: operational.target.access_source,
+        now: Date.now(),
+      });
+      const ip = (c.get('clientIp' as never) as string | undefined) ?? 'unknown';
+      logAudit({
+        userId: auth.userId,
+        action: 'machine.mcp_auto_unlock_denied',
+        ip,
+        details: { sourceServerId, targetServerId: targetId, reason: reasonDetail },
+      }, c.env.DB).catch(() => {});
+      return c.json(pre(COMPUTER_USE_HTTP_REASON.TARGET_FORBIDDEN), 403);
+    };
+    if (isUnlockScreen) {
+      if (operational.delegatedActorUserId) {
+        return denyUnlockScreen('participant_turn_forbidden');
+      }
+      const hostAutoUnlockEnabled = await isHostCliControlAutoUnlockEnabled(c.env.DB, sourceServerId);
+      if (!hostAutoUnlockEnabled) {
+        return denyUnlockScreen('host_auto_unlock_disabled');
+      }
+      if (!isTargetAutoUnlockReady(operational.target)) {
+        return denyUnlockScreen('target_auto_unlock_not_configured');
+      }
+    }
+    const requiresExecuteAudit = machineActionRequiresExecute(action);
+    if (requiresExecuteAudit) {
       // Recorded BEFORE it runs and fail closed, like exec: an action that cannot be audited does not run.
       try {
         await recordMachineActionAuthorized(c.env.DB, {
@@ -151,7 +271,7 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
           userId: auth.userId,
           sourceServerId,
           targetServerId: targetId,
-          ...describeActionPayload(JSON.stringify({ tool: v.value.tool, arguments: v.value.arguments ?? null })),
+          ...payloadSummary,
           shell: action,
           now,
           action,
@@ -165,6 +285,34 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
       // Kill switch: access is read again immediately before the dispatch.
       const recheck = await admitMachineAction(c.env.DB, { ...admissionInput, now: Date.now() });
       if (!recheck.ok) {
+        await settleExecAuditResultSafe(c.env.DB, targetId, correlationId, {
+          outcome: 'not_dispatched',
+          exitCode: null,
+          timedOut: false,
+          durationMs: 0,
+          now: Date.now(),
+        });
+        await recordActionDenialSafe(c.env.DB, {
+          correlationId: randomBytes(16).toString('hex'),
+          userId: auth.userId,
+          sourceServerId,
+          targetServerId: targetId,
+          action,
+          reason: recheck.reason,
+          ...payloadSummary,
+          ...(operational.delegatedActorUserId ? { delegatedActorUserId: operational.delegatedActorUserId } : {}),
+          accessSource: operational.target.access_source,
+          now: Date.now(),
+        });
+        if (isUnlockScreen) {
+          const ip = (c.get('clientIp' as never) as string | undefined) ?? 'unknown';
+          logAudit({
+            userId: auth.userId,
+            action: 'machine.mcp_auto_unlock_denied',
+            ip,
+            details: { sourceServerId, targetServerId: targetId, reason: recheck.reason },
+          }, c.env.DB).catch(() => {});
+        }
         if (recheck.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED) {
           c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
         }
@@ -174,6 +322,22 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
             ? COMPUTER_USE_HTTP_REASON.SCOPED_AUTH
             : COMPUTER_USE_HTTP_REASON.TARGET_FORBIDDEN), 403);
       }
+      if (isUnlockScreen) {
+        const recheckHostAllowed = await isHostCliControlAutoUnlockEnabled(c.env.DB, sourceServerId);
+        if (!recheckHostAllowed) {
+          return denyUnlockScreen('host_auto_unlock_revoked', true);
+        }
+        const freshTarget = await c.env.DB.queryOne<{
+          auto_unlock_configured: boolean | null;
+          controlled_capabilities: unknown;
+        }>(
+          'SELECT auto_unlock_configured, controlled_capabilities FROM servers WHERE id = $1 AND revoked_at IS NULL',
+          [targetId],
+        );
+        if (!isTargetAutoUnlockReady(freshTarget)) {
+          return denyUnlockScreen('target_auto_unlock_revoked', true);
+        }
+      }
     }
 
     let dispatch: { online: boolean; result?: ComputerUseResult };
@@ -181,14 +345,73 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
       const dispatchToTarget = dispatcher ?? defaultDispatcher.bind(null, c.env.DB);
       dispatch = await dispatchToTarget(targetId, v.value, computerUseRelayDeadlineMs(v.value));
     } catch {
+      if (requiresExecuteAudit) {
+        await settleExecAuditResultSafe(c.env.DB, targetId, correlationId, {
+          outcome: 'dispatched_no_result',
+          exitCode: null,
+          timedOut: false,
+          durationMs: 0,
+          now: Date.now(),
+        });
+      }
       return c.json(encodeComputerUseHttpEnvelope('dispatched_no_result', undefined, COMPUTER_USE_HTTP_REASON.INVALID_RESULT));
     }
 
     if (dispatch.result) {
       const normalized = validateComputerUseResultFrame({ type: DAEMON_MSG.COMPUTER_USE_RESULT, ...dispatch.result });
-      if (!normalized.ok) return c.json(encodeComputerUseHttpEnvelope('dispatched_no_result', undefined, COMPUTER_USE_HTTP_REASON.INVALID_RESULT));
+      if (!normalized.ok) {
+        if (requiresExecuteAudit) {
+          await settleExecAuditResultSafe(c.env.DB, targetId, correlationId, {
+            outcome: 'dispatched_no_result',
+            exitCode: null,
+            timedOut: false,
+            durationMs: 0,
+            now: Date.now(),
+          });
+        }
+        return c.json(encodeComputerUseHttpEnvelope('dispatched_no_result', undefined, COMPUTER_USE_HTTP_REASON.INVALID_RESULT));
+      }
     }
     const outcome = outcomeFor(dispatch);
+    if (requiresExecuteAudit) {
+      const mappedOutcome = outcome === 'completed'
+        ? 'completed'
+        : outcome === 'tool_error'
+          ? (dispatch.result?.timedOut ? 'node_timeout' : 'spawn_error')
+          : outcome;
+      await settleExecAuditResultSafe(c.env.DB, targetId, correlationId, {
+        outcome: mappedOutcome,
+        exitCode: null,
+        timedOut: Boolean(dispatch.result?.timedOut),
+        durationMs: dispatch.result?.durationMs ?? 0,
+        now: Date.now(),
+      });
+    }
+    if (isUnlockScreen && outcome === 'completed' && dispatch.result) {
+      const unlockOutcome = parseUnlockScreenResult(dispatch.result);
+      const ip = (c.get('clientIp' as never) as string | undefined) ?? 'unknown';
+      if (unlockOutcome?.unlocked === true && !unlockOutcome.alreadyUnlocked) {
+        await notifyMcpAutoUnlock(c.env.DB, c.env, {
+          targetServerId: targetId,
+          sourceServerId,
+          userId: auth.userId,
+          ...(operational.delegatedActorUserId ? { delegatedActorUserId: operational.delegatedActorUserId } : {}),
+        });
+        logAudit({
+          userId: auth.userId,
+          action: 'machine.mcp_auto_unlock',
+          ip,
+          details: { sourceServerId, targetServerId: targetId, unlocked: true, alreadyUnlocked: false },
+        }, c.env.DB).catch(() => {});
+      } else if (unlockOutcome?.alreadyUnlocked === true) {
+        logAudit({
+          userId: auth.userId,
+          action: 'machine.mcp_auto_unlock',
+          ip,
+          details: { sourceServerId, targetServerId: targetId, unlocked: false, alreadyUnlocked: true },
+        }, c.env.DB).catch(() => {});
+      }
+    }
     return c.json(encodeComputerUseHttpEnvelope(
       outcome,
       dispatch.result,

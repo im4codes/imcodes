@@ -1409,7 +1409,56 @@ describe('daemon machine tool deps — fail-closed resolution (10.12 / 10.11)', 
     await deps.execRemote({ machine: '1000000001', command: 'dir', shell: 'cmd' });
     expect(exec).toHaveBeenLastCalledWith(expect.objectContaining({ targetServerId: 'srv-win', shell: 'cmd' }));
 
-    await deps.execRemote({ machine: '1000000002', command: 'echo hi', shell: 'bash' });
+    await expect(deps.execRemote({ machine: '1000000002', command: 'echo hi', shell: 'bash' })).resolves.toBeDefined();
     expect(exec).toHaveBeenLastCalledWith(expect.objectContaining({ targetServerId: 'srv-mac', shell: 'bash' }));
+  });
+
+  it('refuses unlock_screen on machine=local and self host (including runComputerUseTool) while forwarding valid remote unlock_screen', async () => {
+    const { runComputerUseTool } = await import('../../src/node/computer-use-runner.js');
+    const localRun = await runComputerUseTool({
+      correlationId: 'cu_local_unlock',
+      tool: 'unlock_screen',
+      arguments: {},
+    });
+    expect(localRun.ok).toBe(false);
+    expect(localRun.error).toBe('unlock_screen_local_forbidden');
+
+    const localComputerUse = vi.fn(async () => ({ outcome: 'completed' as const }));
+    const remoteComputerUse = vi.fn(async () => ({
+      outcome: 'completed' as const,
+      result: {
+        correlationId: 'cu_remote_unlock',
+        ok: true,
+        tool: 'unlock_screen' as const,
+        content: [{ type: 'text' as const, text: JSON.stringify({ ok: true, unlocked: true, alreadyUnlocked: false }) }],
+        durationMs: 20,
+      },
+    }));
+    const deps = createDaemonMachineToolDeps({
+      loadCredential: async () => creds,
+      listMachines: async () => [
+        m({ serverId: 'srv-win', nodeId: '1000000001', os: 'win' }),
+      ],
+      localComputerUseCall: localComputerUse as never,
+      computerUseCall: remoteComputerUse as never,
+    });
+
+    await expect(deps.computerUseCall?.({ machine: 'local', tool: 'unlock_screen' })).resolves.toMatchObject({
+      outcome: 'not_dispatched',
+      reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+    });
+    await expect(deps.computerUseCall?.({ machine: creds.serverId, tool: 'unlock_screen' })).resolves.toMatchObject({
+      outcome: 'not_dispatched',
+      reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+    });
+    expect(localComputerUse).not.toHaveBeenCalled();
+
+    await expect(deps.computerUseCall?.({ machine: '1000000001', tool: 'unlock_screen' })).resolves.toMatchObject({
+      outcome: 'completed',
+    });
+    expect(remoteComputerUse).toHaveBeenCalledWith(expect.objectContaining({
+      targetServerId: 'srv-win',
+      tool: 'unlock_screen',
+    }));
   });
 });

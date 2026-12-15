@@ -179,8 +179,11 @@ describe('exec_remote / list_machines handlers (10.12)', () => {
 
     expect(await handlers[computerUseCall]({ machine: '^^(m)', tool: 'shell_session1', timeoutMs: 3_600_000 })).toMatchObject({ status: 'ok', outcome: 'completed' });
     expect(computerUse).toHaveBeenCalledWith(expect.objectContaining({ machine: 'm', tool: 'shell_session1', timeoutMs: 3_600_000 }));
-    expect(await handlers[computerUseCall]({ machine: 'm', tool: 'shell_session1', timeoutMs: 3_600_001 })).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED });
-    expect(computerUse).toHaveBeenCalledTimes(1);
+    await expect(handlers[computerUseCall]({ machine: 'm', tool: 'shell_session1', timeoutMs: 3_600_001 })).resolves.toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED });
+    await expect(handlers[computerUseCall]({ machine: 'm', tool: 'unlock_screen', arguments: { password: 'secret' } })).resolves.toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED });
+    await expect(handlers[computerUseCall]({ machine: 'm', tool: 'unlock_screen' })).resolves.toMatchObject({ status: 'ok', outcome: 'completed' });
+    expect(computerUse).toHaveBeenCalledWith(expect.objectContaining({ machine: 'm', tool: 'unlock_screen' }));
+    expect(computerUse).toHaveBeenCalledTimes(2);
   });
 
   it('computer_use_call maps typed pre-dispatch reasons to MCP errors and passes completed results through', async () => {

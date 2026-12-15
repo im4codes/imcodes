@@ -27,6 +27,7 @@ import {
   COMPUTER_USE_STATE_DEFAULT_MAX_NODES,
   COMPUTER_USE_STATE_MAX_DEPTH,
   COMPUTER_USE_STATE_MAX_NODES,
+  COMPUTER_USE_UNLOCK_SCREEN_TOOL,
   computerUseDefaultTimeoutMs,
   computerUseMaxTimeoutMs,
   validateComputerUseArguments,
@@ -4491,6 +4492,16 @@ export async function runComputerUseTool(request: ComputerUseRequest, runContext
     }
   }
 
+  if (request.tool === COMPUTER_USE_UNLOCK_SCREEN_TOOL) {
+    return {
+      correlationId: request.correlationId,
+      ok: false,
+      tool: request.tool,
+      content: [],
+      durationMs: Date.now() - started,
+      error: 'unlock_screen_local_forbidden',
+    };
+  }
   if (request.tool === 'shell_session1') return runShellSession1(request, timeoutMs, started, signal);
   if (isBrowserUseTool(request.tool)) return runBrowserUseTool(request, timeoutMs, started, signal);
   if (request.tool === 'action_batch') return runActionBatchTool(request, argsObject, timeoutMs, started, signal);

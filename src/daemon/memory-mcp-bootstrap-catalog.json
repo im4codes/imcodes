@@ -5125,7 +5125,8 @@
               "browser_press",
               "browser_evaluate",
               "browser_batch",
-              "browser_close"
+              "browser_close",
+              "unlock_screen"
             ]
           },
           "arguments": {
@@ -5205,7 +5206,8 @@
                   "browser_press",
                   "browser_evaluate",
                   "browser_batch",
-                  "browser_close"
+                  "browser_close",
+                  "unlock_screen"
                 ]
               },
               "content": {

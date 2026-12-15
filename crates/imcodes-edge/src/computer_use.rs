@@ -3,6 +3,7 @@ use crate::extension::{RemoteDesktopBridge, TryRunIdleError};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 #[cfg(target_os = "linux")]
 use crate::remote_desktop::linux_desktop::should_enable_linux_desktop_a11y_self_heal_env;
@@ -15,7 +16,7 @@ use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::sync::OwnedRwLockReadGuard;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
 use tokio::sync::{mpsc, oneshot, watch, Mutex, Semaphore};
 use tokio_tungstenite::tungstenite::Message;
@@ -79,7 +80,14 @@ pub const COMPUTER_USE_TOOLS: &[&str] = &[
     "browser_evaluate",
     "browser_batch",
     "browser_close",
+    "unlock_screen",
 ];
+
+pub const COMPUTER_USE_UNLOCK_SCREEN_MAX_ATTEMPTS: u32 = 3;
+pub const COMPUTER_USE_UNLOCK_SCREEN_LOCKOUT_MS: u64 = 15 * 60 * 1_000;
+const COMPUTER_USE_UNLOCK_ATTEMPTS_FILE: &str = "mcp-unlock-attempts.json";
+const COMPUTER_USE_UNLOCK_POLL_MAX_MS: u64 = 10_000;
+const COMPUTER_USE_UNLOCK_POLL_INTERVAL_MS: u64 = 250;
 
 pub const COMPUTER_USE_ACTION_BATCH_MAX_STEPS: usize = 12;
 pub const COMPUTER_USE_BROWSER_BATCH_MAX_STEPS: usize = 16;
@@ -184,6 +192,12 @@ fn validate_computer_use_arguments(
     tool: &str,
     args: &Map<String, Value>,
 ) -> Result<(), &'static str> {
+    if tool == "unlock_screen" {
+        if !args.is_empty() {
+            return Err("invalid_unlock_arguments");
+        }
+        return Ok(());
+    }
     if let Some(raw_mode) = args.get("returnStateAfter") {
         if !(is_action_tool(tool) || tool == "action_batch") {
             return Err("invalid_returnStateAfter");
@@ -681,12 +695,15 @@ pub struct ComputerUseManager {
     browser_cleanups: BrowserCleanupTracker,
     ocu_client: Arc<Mutex<Option<OcuMcpClient>>>,
     ocu_provision_lock: Arc<Mutex<()>>,
+    unlock_mutex: Arc<Mutex<()>>,
     state_dir: Option<PathBuf>,
     cred_shared: Option<Arc<Mutex<ControlledNodeCredential>>>,
     remote_desktop_bridge: Option<Arc<dyn RemoteDesktopBridge>>,
     linux_a11y_coord: Arc<LinuxDesktopA11yCoordination>,
     #[cfg(test)]
     test_allow_headless_linux_ocu: bool,
+    #[cfg(test)]
+    test_unlock_backend: Option<Arc<dyn TestUnlockBackend>>,
 }
 
 struct ActiveDesktopOpGuard {
@@ -731,12 +748,15 @@ impl ComputerUseManager {
             browser_cleanups: BrowserCleanupTracker::default(),
             ocu_client: Arc::new(Mutex::new(None)),
             ocu_provision_lock: Arc::new(Mutex::new(())),
+            unlock_mutex: Arc::new(Mutex::new(())),
             state_dir: None,
             cred_shared: None,
             remote_desktop_bridge: None,
             linux_a11y_coord: Arc::new(LinuxDesktopA11yCoordination::new()),
             #[cfg(test)]
             test_allow_headless_linux_ocu: false,
+            #[cfg(test)]
+            test_unlock_backend: None,
         }
     }
 
@@ -856,6 +876,9 @@ impl ComputerUseManager {
         deadline: Instant,
         mut cancel_rx: watch::Receiver<u64>,
     ) -> ComputerUseResultPayload {
+        if req.tool == "unlock_screen" {
+            return self.run_unlock_screen(deadline, cancel_rx).await;
+        }
         if req.tool == "shell_session1" {
             let bound_user = self.configured_bound_user().await;
             return run_shell_session1(
@@ -1688,7 +1711,12 @@ where
 }
 
 async fn wait_cancel_changed(rx: &mut watch::Receiver<u64>) {
-    let _ = rx.changed().await;
+    if rx.has_changed().unwrap_or(false) {
+        return;
+    }
+    if rx.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -11108,6 +11136,1524 @@ async fn run_ocu_action_batch(
 
 // Free-function `run_ocu_tool` moved into `impl ComputerUseManager` above.
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+enum UnlockPlatformState {
+    Unlocked,
+    Locked,
+    Inactive,
+    Unavailable(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+enum UnlockPerformOutcome {
+    Dispatched,
+    AlreadyUnlocked,
+    NotConfigured,
+    WorkerUnsupported,
+    NotAttempted(String),
+    AttemptedFailed(String),
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+const MACOS_NATIVE_AUTOLOCK_DIR: &str = "/var/db/aidesk-autounlock";
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+const MACOS_NATIVE_LEDGER_VERSION: &str = "aidesk-auto-unlock-ledger-v1";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+struct UnlockAttemptLedger {
+    #[serde(default)]
+    failures: u32,
+    #[serde(default)]
+    first_failure_at_ms: Option<u64>,
+    #[serde(default)]
+    locked_until_ms: Option<u64>,
+    #[serde(default)]
+    synced_native_attempts: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+struct NativeAutoUnlockLedgerRecord {
+    attempts: u32,
+    locked_out_until_ms: u64,
+    last_nonce: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+enum LedgerLoadOutcome<T> {
+    Absent,
+    Present(T),
+    FailClosed(String),
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+fn parse_macos_native_ledger_text(text: &str) -> Option<NativeAutoUnlockLedgerRecord> {
+    if text.is_empty() {
+        return None;
+    }
+    let fields: Vec<&str> = text.split('\n').collect();
+    // Preserve compatibility with C++ `ParseAutoUnlockLedger` (std::getline skips trailing empty field).
+    if fields.len() != 4 || fields[0] != MACOS_NATIVE_LEDGER_VERSION || fields[1].is_empty() || fields[2].is_empty() {
+        return None;
+    }
+    let attempts = fields[1].parse::<u32>().ok()?;
+    let locked_out_until_ms = fields[2].parse::<u64>().ok()?;
+    Some(NativeAutoUnlockLedgerRecord {
+        attempts,
+        locked_out_until_ms,
+        last_nonce: fields[3].to_string(),
+    })
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+fn serialize_macos_native_ledger_text(record: &NativeAutoUnlockLedgerRecord) -> Option<String> {
+    if record.last_nonce.contains('\n') || record.last_nonce.contains('\0') {
+        return None;
+    }
+    let nonce = if record.last_nonce.is_empty() {
+        "mcp-unlock"
+    } else {
+        record.last_nonce.as_str()
+    };
+    Some(format!(
+        "{MACOS_NATIVE_LEDGER_VERSION}\n{}\n{}\n{nonce}",
+        record.attempts, record.locked_out_until_ms
+    ))
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+fn unlock_attempts_file_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(COMPUTER_USE_UNLOCK_ATTEMPTS_FILE)
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+fn load_unlock_attempt_ledger_strict(state_dir: &Path) -> LedgerLoadOutcome<UnlockAttemptLedger> {
+    let path = unlock_attempts_file_path(state_dir);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LedgerLoadOutcome::Absent,
+        Err(_) => return LedgerLoadOutcome::FailClosed("unlock_ledger_unreadable".to_string()),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 8 * 1024 {
+        return LedgerLoadOutcome::FailClosed("unlock_ledger_unsafe".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid || (meta.mode() & 0o077) != 0 {
+            return LedgerLoadOutcome::FailClosed("unlock_ledger_unsafe".to_string());
+        }
+    }
+    let raw = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(_) => return LedgerLoadOutcome::FailClosed("unlock_ledger_unreadable".to_string()),
+    };
+    match serde_json::from_slice::<UnlockAttemptLedger>(&raw) {
+        Ok(ledger) if ledger.failures <= 1_000 && ledger.synced_native_attempts <= 1_000 => {
+            LedgerLoadOutcome::Present(ledger)
+        }
+        _ => LedgerLoadOutcome::FailClosed("unlock_ledger_corrupt".to_string()),
+    }
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn inspect_unix_native_ledger_dir(dir: &Path, expected_uid: u32) -> LedgerLoadOutcome<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LedgerLoadOutcome::Absent,
+        Err(_) => {
+            return LedgerLoadOutcome::FailClosed("unlock_native_ledger_unreadable".to_string());
+        }
+    };
+    if meta.file_type().is_symlink()
+        || !meta.is_dir()
+        || meta.uid() != expected_uid
+        || (meta.mode() & 0o077) != 0
+    {
+        return LedgerLoadOutcome::FailClosed("unlock_native_ledger_unsafe".to_string());
+    }
+    LedgerLoadOutcome::Present(())
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn load_macos_native_ledger_strict(
+    native_dir: &Path,
+    target_uid: u32,
+    expected_owner_uid: u32,
+) -> LedgerLoadOutcome<NativeAutoUnlockLedgerRecord> {
+    use std::ffi::CString;
+    use std::io::Read;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::FromRawFd;
+
+    match inspect_unix_native_ledger_dir(native_dir, expected_owner_uid) {
+        LedgerLoadOutcome::Absent => return LedgerLoadOutcome::Absent,
+        LedgerLoadOutcome::FailClosed(err) => return LedgerLoadOutcome::FailClosed(err),
+        LedgerLoadOutcome::Present(()) => {}
+    }
+
+    let path = native_dir.join(format!("ledger-{target_uid}"));
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return LedgerLoadOutcome::FailClosed("unlock_native_ledger_unsafe".to_string());
+    };
+    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return LedgerLoadOutcome::Absent;
+        }
+        return LedgerLoadOutcome::FailClosed("unlock_native_ledger_unreadable".to_string());
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return LedgerLoadOutcome::FailClosed("unlock_native_ledger_unreadable".to_string());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || st.st_uid != expected_owner_uid
+        || (st.st_mode & 0o077) != 0
+        || st.st_nlink != 1
+        || st.st_size <= 0
+        || st.st_size > 4096
+    {
+        return LedgerLoadOutcome::FailClosed("unlock_native_ledger_unsafe".to_string());
+    }
+    let mut contents = String::new();
+    if (&mut file).take(4097).read_to_string(&mut contents).is_err() || contents.len() > 4096 {
+        return LedgerLoadOutcome::FailClosed("unlock_native_ledger_unreadable".to_string());
+    }
+    match parse_macos_native_ledger_text(&contents) {
+        Some(rec) => LedgerLoadOutcome::Present(rec),
+        None => LedgerLoadOutcome::FailClosed("unlock_native_ledger_corrupt".to_string()),
+    }
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn save_macos_native_ledger(
+    native_dir: &Path,
+    target_uid: u32,
+    expected_owner_uid: u32,
+    record: &NativeAutoUnlockLedgerRecord,
+) -> Result<bool, String> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    match inspect_unix_native_ledger_dir(native_dir, expected_owner_uid) {
+        LedgerLoadOutcome::Absent => return Ok(false),
+        LedgerLoadOutcome::FailClosed(err) => return Err(err),
+        LedgerLoadOutcome::Present(()) => {}
+    }
+    let euid = unsafe { libc::geteuid() };
+    if euid != expected_owner_uid {
+        return Err("unlock_native_ledger_unprivileged".to_string());
+    }
+    let body = serialize_macos_native_ledger_text(record)
+        .ok_or_else(|| "unlock_native_ledger_encode".to_string())?;
+    let path = native_dir.join(format!("ledger-{target_uid}"));
+    let tmp_path = native_dir.join(format!(
+        "ledger-{target_uid}.{}.{}.tmp",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW);
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::rename(&tmp_path, &path)
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("unlock_native_ledger_write_failed:{e}"));
+    }
+    Ok(true)
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+fn save_unlock_attempt_ledger(state_dir: &Path, ledger: &UnlockAttemptLedger) -> Result<(), String> {
+    use std::io::Write;
+
+    if let Err(e) = std::fs::create_dir_all(state_dir) {
+        return Err(format!("unlock_ledger_dir_failed:{e}"));
+    }
+    let path = unlock_attempts_file_path(state_dir);
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("unlock_ledger_unsafe".to_string());
+        }
+    }
+    let tmp_path = state_dir.join(format!(
+        "{COMPUTER_USE_UNLOCK_ATTEMPTS_FILE}.{}.{}.tmp",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    let body = serde_json::to_vec(ledger).map_err(|e| format!("unlock_ledger_encode:{e}"))?;
+    let write_res = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW);
+            let mut f = opts.open(&tmp_path)?;
+            f.write_all(&body)?;
+            f.sync_all()?;
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        #[cfg(not(unix))]
+        {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            let mut f = opts.open(&tmp_path)?;
+            f.write_all(&body)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp_path, &path)
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("unlock_ledger_write_failed:{e}"));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+struct UnlockLedgerConfig {
+    native_ledger_dir: Option<PathBuf>,
+    native_uid: Option<u32>,
+    native_expected_owner_uid: u32,
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+impl UnlockLedgerConfig {
+    fn platform_default() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let console_uid = std::fs::metadata("/dev/console")
+                .ok()
+                .map(|m| m.uid())
+                .filter(|&u| u > 0);
+            Self {
+                native_ledger_dir: Some(PathBuf::from(MACOS_NATIVE_AUTOLOCK_DIR)),
+                native_uid: console_uid,
+                native_expected_owner_uid: 0,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self {
+                native_ledger_dir: None,
+                native_uid: None,
+                native_expected_owner_uid: 0,
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+struct CombinedUnlockAttemptSnapshot {
+    had_mcp_file: bool,
+    prev_mcp: UnlockAttemptLedger,
+    prev_native: Option<NativeAutoUnlockLedgerRecord>,
+    effective_attempts: u32,
+    effective_first_failure_ms: Option<u64>,
+    is_locked_out: bool,
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+fn load_combined_unlock_attempt_snapshot(
+    state_dir: &Path,
+    cfg: &UnlockLedgerConfig,
+    now_ms: u64,
+) -> Result<CombinedUnlockAttemptSnapshot, String> {
+    let (had_mcp_file, prev_mcp) = match load_unlock_attempt_ledger_strict(state_dir) {
+        LedgerLoadOutcome::Absent => (false, UnlockAttemptLedger::default()),
+        LedgerLoadOutcome::Present(l) => (true, l),
+        LedgerLoadOutcome::FailClosed(err) => return Err(err),
+    };
+
+    #[cfg(unix)]
+    let prev_native = match (&cfg.native_ledger_dir, cfg.native_uid) {
+        (Some(dir), Some(uid)) => {
+            match load_macos_native_ledger_strict(dir, uid, cfg.native_expected_owner_uid) {
+                LedgerLoadOutcome::Absent => None,
+                LedgerLoadOutcome::Present(rec) => Some(rec),
+                LedgerLoadOutcome::FailClosed(err) => return Err(err),
+            }
+        }
+        _ => None,
+    };
+    #[cfg(not(unix))]
+    let prev_native: Option<NativeAutoUnlockLedgerRecord> = {
+        let _ = cfg;
+        None
+    };
+
+    let mcp_locked = prev_mcp.locked_until_ms.is_some_and(|u| now_ms < u);
+    let native_locked = prev_native
+        .as_ref()
+        .is_some_and(|n| n.locked_out_until_ms > now_ms);
+    if mcp_locked || native_locked {
+        return Ok(CombinedUnlockAttemptSnapshot {
+            had_mcp_file,
+            prev_mcp,
+            prev_native,
+            effective_attempts: COMPUTER_USE_UNLOCK_SCREEN_MAX_ATTEMPTS,
+            effective_first_failure_ms: Some(now_ms),
+            is_locked_out: true,
+        });
+    }
+
+    let mcp_expired_window = prev_mcp
+        .first_failure_at_ms
+        .is_some_and(|first| now_ms.saturating_sub(first) >= COMPUTER_USE_UNLOCK_SCREEN_LOCKOUT_MS);
+    let mcp_expired_lock = prev_mcp.locked_until_ms.is_some_and(|u| now_ms >= u);
+    let mcp_active = if mcp_expired_window || mcp_expired_lock {
+        0
+    } else {
+        prev_mcp.failures
+    };
+    let mcp_first = if mcp_expired_window || mcp_expired_lock {
+        None
+    } else {
+        prev_mcp.first_failure_at_ms
+    };
+
+    let native_active = prev_native.as_ref().map_or(0, |n| {
+        if n.locked_out_until_ms > 0 && n.locked_out_until_ms <= now_ms {
+            0
+        } else {
+            n.attempts
+        }
+    });
+    let native_delta = native_active.saturating_sub(prev_mcp.synced_native_attempts);
+    let effective_attempts = mcp_active.saturating_add(native_delta).max(native_active);
+
+    Ok(CombinedUnlockAttemptSnapshot {
+        had_mcp_file,
+        prev_mcp,
+        prev_native,
+        effective_attempts,
+        effective_first_failure_ms: mcp_first,
+        is_locked_out: effective_attempts >= COMPUTER_USE_UNLOCK_SCREEN_MAX_ATTEMPTS,
+    })
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn remove_macos_native_ledger_if_present(
+    native_dir: &Path,
+    target_uid: u32,
+    expected_owner_uid: u32,
+) -> Result<(), String> {
+    match inspect_unix_native_ledger_dir(native_dir, expected_owner_uid) {
+        LedgerLoadOutcome::Absent => return Ok(()),
+        LedgerLoadOutcome::FailClosed(err) => return Err(err),
+        LedgerLoadOutcome::Present(()) => {}
+    }
+    let euid = unsafe { libc::geteuid() };
+    if euid != expected_owner_uid {
+        return Err("unlock_native_ledger_unprivileged".to_string());
+    }
+    let path = native_dir.join(format!("ledger-{target_uid}"));
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) => {
+            if m.file_type().is_symlink() || !m.is_file() {
+                return Err("unlock_native_ledger_unsafe".to_string());
+            }
+            std::fs::remove_file(&path)
+                .map_err(|e| format!("unlock_native_ledger_remove_failed:{e}"))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("unlock_native_ledger_remove_failed:{e}")),
+    }
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+struct UnlockAttemptReceipt {
+    snap: CombinedUnlockAttemptSnapshot,
+    native_written: bool,
+    written_native_attempts: u32,
+    written_native_nonce: String,
+    mcp_written: bool,
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+fn restore_native_ledger_from_parts(
+    cfg: &UnlockLedgerConfig,
+    prev_native: &Option<NativeAutoUnlockLedgerRecord>,
+    written_attempts: u32,
+    written_nonce: &str,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    if let (Some(dir), Some(uid)) = (&cfg.native_ledger_dir, cfg.native_uid) {
+        match load_macos_native_ledger_strict(dir, uid, cfg.native_expected_owner_uid) {
+            LedgerLoadOutcome::Present(current) => {
+                // Avoid clobbering concurrent updates from another writer (e.g. native SecurityAgent).
+                if current.attempts != written_attempts || current.last_nonce != written_nonce {
+                    return Ok(());
+                }
+            }
+            LedgerLoadOutcome::Absent => return Ok(()),
+            LedgerLoadOutcome::FailClosed(err) => return Err(err),
+        }
+        match prev_native {
+            Some(prev_nat) => {
+                save_macos_native_ledger(dir, uid, cfg.native_expected_owner_uid, prev_nat)?;
+            }
+            None => {
+                remove_macos_native_ledger_if_present(dir, uid, cfg.native_expected_owner_uid)?;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (cfg, prev_native, written_attempts, written_nonce);
+    Ok(())
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+fn persist_recorded_unlock_attempt(
+    state_dir: &Path,
+    cfg: &UnlockLedgerConfig,
+    snap: &CombinedUnlockAttemptSnapshot,
+    now_ms: u64,
+) -> Result<UnlockAttemptReceipt, String> {
+    let next_attempts = snap.effective_attempts.saturating_add(1);
+    let next_locked_until = if next_attempts >= COMPUTER_USE_UNLOCK_SCREEN_MAX_ATTEMPTS {
+        Some(now_ms.saturating_add(COMPUTER_USE_UNLOCK_SCREEN_LOCKOUT_MS))
+    } else {
+        None
+    };
+    let written_nonce = snap
+        .prev_native
+        .as_ref()
+        .map(|n| n.last_nonce.clone())
+        .unwrap_or_else(|| "mcp-unlock".to_string());
+    #[cfg(unix)]
+    let native_written = if let (Some(dir), Some(uid)) = (&cfg.native_ledger_dir, cfg.native_uid) {
+        let next_native = NativeAutoUnlockLedgerRecord {
+            attempts: next_attempts,
+            locked_out_until_ms: next_locked_until.unwrap_or(0),
+            last_nonce: written_nonce.clone(),
+        };
+        save_macos_native_ledger(dir, uid, cfg.native_expected_owner_uid, &next_native)?
+    } else {
+        false
+    };
+    #[cfg(not(unix))]
+    let native_written = {
+        let _ = cfg;
+        false
+    };
+
+    let next_mcp = UnlockAttemptLedger {
+        failures: next_attempts,
+        first_failure_at_ms: Some(snap.effective_first_failure_ms.unwrap_or(now_ms)),
+        locked_until_ms: next_locked_until,
+        synced_native_attempts: if native_written { next_attempts } else { 0 },
+    };
+    if let Err(mcp_err) = save_unlock_attempt_ledger(state_dir, &next_mcp) {
+        if native_written {
+            if let Err(comp_err) = restore_native_ledger_from_parts(
+                cfg,
+                &snap.prev_native,
+                next_attempts,
+                &written_nonce,
+            ) {
+                return Err(format!("{mcp_err};rollback_failed:{comp_err}"));
+            }
+        }
+        return Err(mcp_err);
+    }
+    Ok(UnlockAttemptReceipt {
+        snap: snap.clone(),
+        native_written,
+        written_native_attempts: next_attempts,
+        written_native_nonce: written_nonce,
+        mcp_written: true,
+    })
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+fn restore_unlock_attempt_snapshot(
+    state_dir: &Path,
+    cfg: &UnlockLedgerConfig,
+    receipt: &UnlockAttemptReceipt,
+) -> Result<(), String> {
+    let mut errs: Vec<String> = Vec::new();
+    if receipt.mcp_written {
+        let res = if receipt.snap.had_mcp_file {
+            save_unlock_attempt_ledger(state_dir, &receipt.snap.prev_mcp)
+        } else {
+            let p = unlock_attempts_file_path(state_dir);
+            match std::fs::symlink_metadata(&p) {
+                Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+                    Err("unlock_ledger_unsafe".to_string())
+                }
+                Ok(_) => std::fs::remove_file(&p)
+                    .map_err(|e| format!("unlock_ledger_remove_failed:{e}")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!("unlock_ledger_remove_failed:{e}")),
+            }
+        };
+        if let Err(e) = res {
+            errs.push(e);
+        }
+    }
+    if receipt.native_written {
+        if let Err(e) = restore_native_ledger_from_parts(
+            cfg,
+            &receipt.snap.prev_native,
+            receipt.written_native_attempts,
+            &receipt.written_native_nonce,
+        ) {
+            errs.push(e);
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("unlock_ledger_rollback_failed:{}", errs.join(";")))
+    }
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+fn clear_unlock_attempt_ledger(state_dir: &Path, cfg: &UnlockLedgerConfig) {
+    let path = unlock_attempts_file_path(state_dir);
+    let _ = std::fs::remove_file(path);
+    #[cfg(unix)]
+    if let (Some(dir), Some(uid)) = (&cfg.native_ledger_dir, cfg.native_uid) {
+        if let LedgerLoadOutcome::Present(prev_nat) =
+            load_macos_native_ledger_strict(dir, uid, cfg.native_expected_owner_uid)
+        {
+            let reset = NativeAutoUnlockLedgerRecord {
+                attempts: 0,
+                locked_out_until_ms: 0,
+                last_nonce: prev_nat.last_nonce,
+            };
+            let _ = save_macos_native_ledger(dir, uid, cfg.native_expected_owner_uid, &reset);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = cfg;
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+fn parse_macos_readiness_unlock_state(stdout: &str) -> UnlockPlatformState {
+    let Ok(val) = serde_json::from_str::<Value>(stdout) else {
+        return UnlockPlatformState::Unavailable("auto_unlock_readiness_invalid".to_string());
+    };
+    let state = val
+        .get("sessionState")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if state == "active_unlocked" {
+        return UnlockPlatformState::Unlocked;
+    }
+    if state == "inactive" || state.is_empty() {
+        return UnlockPlatformState::Inactive;
+    }
+    if val.get("accessibility").and_then(|v| v.as_bool()) == Some(false) {
+        return UnlockPlatformState::Unavailable(
+            "auto_unlock_accessibility_unavailable".to_string(),
+        );
+    }
+    UnlockPlatformState::Locked
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+fn unlock_success_payload(unlocked: bool, already_unlocked: bool) -> ComputerUseResultPayload {
+    let text = json!({
+        "ok": true,
+        "unlocked": unlocked,
+        "alreadyUnlocked": already_unlocked,
+    })
+    .to_string();
+    ComputerUseResultPayload::success(vec![json!({ "type": "text", "text": text })], false)
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+struct UnlockProbeResult {
+    state: UnlockPlatformState,
+    reaper: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+struct UnlockConfigResult {
+    configured: Result<bool, String>,
+    reaper: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+struct UnlockPerformResult {
+    outcome: UnlockPerformOutcome,
+    reaper: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[cfg(test)]
+trait TestUnlockBackend: Send + Sync {
+    fn probe_state<'a>(
+        &'a self,
+        deadline: Instant,
+        cancel_rx: &'a mut watch::Receiver<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UnlockPlatformState> + Send + 'a>>;
+    fn probe_state_tracked<'a>(
+        &'a self,
+        deadline: Instant,
+        cancel_rx: &'a mut watch::Receiver<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UnlockProbeResult> + Send + 'a>> {
+        let fut = self.probe_state(deadline, cancel_rx);
+        Box::pin(async move {
+            UnlockProbeResult {
+                state: fut.await,
+                reaper: None,
+            }
+        })
+    }
+    fn is_configured<'a>(
+        &'a self,
+        deadline: Instant,
+        cancel_rx: &'a mut watch::Receiver<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>>;
+    fn is_configured_tracked<'a>(
+        &'a self,
+        deadline: Instant,
+        cancel_rx: &'a mut watch::Receiver<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UnlockConfigResult> + Send + 'a>> {
+        let fut = self.is_configured(deadline, cancel_rx);
+        Box::pin(async move {
+            UnlockConfigResult {
+                configured: fut.await,
+                reaper: None,
+            }
+        })
+    }
+    fn perform_unlock<'a>(
+        &'a self,
+        deadline: Instant,
+        cancel_rx: &'a mut watch::Receiver<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UnlockPerformOutcome> + Send + 'a>>;
+    fn perform_unlock_tracked<'a>(
+        &'a self,
+        deadline: Instant,
+        cancel_rx: &'a mut watch::Receiver<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UnlockPerformResult> + Send + 'a>> {
+        let fut = self.perform_unlock(deadline, cancel_rx);
+        Box::pin(async move {
+            UnlockPerformResult {
+                outcome: fut.await,
+                reaper: None,
+            }
+        })
+    }
+    fn now_ms(&self) -> u64 {
+        now_unix_ms()
+    }
+    fn now_instant(&self) -> Instant {
+        Instant::now()
+    }
+    fn poll_interval(&self) -> Duration {
+        Duration::from_millis(10)
+    }
+    fn ledger_config(&self) -> UnlockLedgerConfig {
+        UnlockLedgerConfig {
+            native_ledger_dir: None,
+            native_uid: None,
+            native_expected_owner_uid: 0,
+        }
+    }
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+trait UnlockBackend: Send + Sync {
+    fn probe_state_tracked<'a>(
+        &'a self,
+        deadline: Instant,
+        cancel_rx: &'a mut watch::Receiver<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UnlockProbeResult> + Send + 'a>>;
+    fn is_configured_tracked<'a>(
+        &'a self,
+        deadline: Instant,
+        cancel_rx: &'a mut watch::Receiver<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UnlockConfigResult> + Send + 'a>>;
+    fn perform_unlock_tracked<'a>(
+        &'a self,
+        deadline: Instant,
+        cancel_rx: &'a mut watch::Receiver<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UnlockPerformResult> + Send + 'a>>;
+    fn now_ms(&self) -> u64 {
+        now_unix_ms()
+    }
+    fn now_instant(&self) -> Instant {
+        Instant::now()
+    }
+    fn poll_interval(&self) -> Duration {
+        Duration::from_millis(COMPUTER_USE_UNLOCK_POLL_INTERVAL_MS)
+    }
+    fn ledger_config(&self) -> UnlockLedgerConfig {
+        UnlockLedgerConfig::platform_default()
+    }
+}
+
+#[cfg(test)]
+struct TestUnlockBackendAdapter(Arc<dyn TestUnlockBackend>);
+
+#[cfg(test)]
+impl UnlockBackend for TestUnlockBackendAdapter {
+    fn probe_state_tracked<'a>(
+        &'a self,
+        deadline: Instant,
+        cancel_rx: &'a mut watch::Receiver<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UnlockProbeResult> + Send + 'a>> {
+        self.0.probe_state_tracked(deadline, cancel_rx)
+    }
+    fn is_configured_tracked<'a>(
+        &'a self,
+        deadline: Instant,
+        cancel_rx: &'a mut watch::Receiver<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UnlockConfigResult> + Send + 'a>> {
+        self.0.is_configured_tracked(deadline, cancel_rx)
+    }
+    fn perform_unlock_tracked<'a>(
+        &'a self,
+        deadline: Instant,
+        cancel_rx: &'a mut watch::Receiver<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UnlockPerformResult> + Send + 'a>> {
+        self.0.perform_unlock_tracked(deadline, cancel_rx)
+    }
+    fn now_ms(&self) -> u64 {
+        self.0.now_ms()
+    }
+    fn now_instant(&self) -> Instant {
+        self.0.now_instant()
+    }
+    fn poll_interval(&self) -> Duration {
+        self.0.poll_interval()
+    }
+    fn ledger_config(&self) -> UnlockLedgerConfig {
+        self.0.ledger_config()
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn resolve_verified_rd_worker_exe(state_dir: &Path) -> Result<PathBuf, String> {
+    let feature_enabled = crate::remote_desktop::is_remote_desktop_feature_enabled();
+    let override_exe = std::env::var("IMCODES_REMOTE_DESKTOP_WORKER_EXE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    crate::remote_desktop::artifact::verify_worker_executable_for_launch(
+        state_dir,
+        feature_enabled,
+        override_exe.as_deref(),
+    )
+    .map_err(|_| "unlock_worker_unavailable".to_string())
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn map_windows_config_run_to_result(
+    run: crate::remote_desktop::windows_session::WindowsUnlockRunResult,
+) -> UnlockConfigResult {
+    use crate::remote_desktop::windows_session::WindowsUnlockRunOutcome;
+    let configured = match run.outcome {
+        WindowsUnlockRunOutcome::Exited(0) => Ok(true),
+        WindowsUnlockRunOutcome::Exited(22) => Ok(false),
+        WindowsUnlockRunOutcome::Exited(2) => Err("unlock_worker_unsupported".to_string()),
+        WindowsUnlockRunOutcome::Exited(_) => Err("unlock_state_check_failed".to_string()),
+        WindowsUnlockRunOutcome::NotLaunched(r) | WindowsUnlockRunOutcome::FailedAfterLaunch(r) => {
+            Err(r)
+        }
+        WindowsUnlockRunOutcome::CancelledAfterLaunch => Err("authority_revoked".to_string()),
+        WindowsUnlockRunOutcome::TimedOutAfterLaunch => Err("unlock_timeout".to_string()),
+    };
+    UnlockConfigResult {
+        configured,
+        reaper: run.reaper,
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn map_windows_perform_run_to_result(
+    run: crate::remote_desktop::windows_session::WindowsUnlockRunResult,
+) -> UnlockPerformResult {
+    use crate::remote_desktop::windows_session::WindowsUnlockRunOutcome;
+    let outcome = match run.outcome {
+        WindowsUnlockRunOutcome::Exited(0) => UnlockPerformOutcome::Dispatched,
+        WindowsUnlockRunOutcome::Exited(20) => UnlockPerformOutcome::AlreadyUnlocked,
+        WindowsUnlockRunOutcome::Exited(22) => UnlockPerformOutcome::NotConfigured,
+        WindowsUnlockRunOutcome::Exited(2) => UnlockPerformOutcome::WorkerUnsupported,
+        WindowsUnlockRunOutcome::Exited(18) => {
+            UnlockPerformOutcome::NotAttempted("unlock_requires_system_service".to_string())
+        }
+        WindowsUnlockRunOutcome::Exited(24) => {
+            UnlockPerformOutcome::NotAttempted("unlock_signin_desktop_unavailable".to_string())
+        }
+        WindowsUnlockRunOutcome::Exited(_) => {
+            UnlockPerformOutcome::AttemptedFailed("unlock_worker_failed".to_string())
+        }
+        WindowsUnlockRunOutcome::NotLaunched(r) => UnlockPerformOutcome::NotAttempted(r),
+        WindowsUnlockRunOutcome::FailedAfterLaunch(e) => UnlockPerformOutcome::AttemptedFailed(e),
+        WindowsUnlockRunOutcome::CancelledAfterLaunch => {
+            UnlockPerformOutcome::AttemptedFailed("authority_revoked".to_string())
+        }
+        WindowsUnlockRunOutcome::TimedOutAfterLaunch => {
+            UnlockPerformOutcome::AttemptedFailed("unlock_timeout".to_string())
+        }
+    };
+    UnlockPerformResult {
+        outcome,
+        reaper: run.reaper,
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct WindowsUnlockBackend {
+    worker_exe: PathBuf,
+}
+
+#[cfg(target_os = "windows")]
+impl UnlockBackend for WindowsUnlockBackend {
+    fn probe_state_tracked<'a>(
+        &'a self,
+        deadline: Instant,
+        cancel_rx: &'a mut watch::Receiver<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UnlockProbeResult> + Send + 'a>> {
+        Box::pin(async move {
+            let mut fut = tokio::task::spawn_blocking(
+                crate::remote_desktop::windows_session::query_console_session_locked,
+            );
+            let await_or_handoff = |handle: tokio::task::JoinHandle<Result<Option<bool>, String>>| async move {
+                let mut h = handle;
+                match tokio::time::timeout(Duration::from_secs(3), &mut h).await {
+                    Ok(_) => None,
+                    Err(_) => Some(tokio::spawn(async move {
+                        let _ = h.await;
+                    })),
+                }
+            };
+            tokio::select! {
+                _ = wait_cancel_changed(cancel_rx) => UnlockProbeResult {
+                    state: UnlockPlatformState::Unavailable("authority_revoked".to_string()),
+                    reaper: await_or_handoff(fut).await,
+                },
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => UnlockProbeResult {
+                    state: UnlockPlatformState::Unavailable("unlock_timeout".to_string()),
+                    reaper: await_or_handoff(fut).await,
+                },
+                res = &mut fut => UnlockProbeResult {
+                    state: match res {
+                        Ok(Ok(Some(false))) => UnlockPlatformState::Unlocked,
+                        Ok(Ok(Some(true))) | Ok(Ok(None)) => UnlockPlatformState::Locked,
+                        Ok(Err(e)) => UnlockPlatformState::Unavailable(e),
+                        Err(_) => UnlockPlatformState::Unavailable("unlock_probe_failed".to_string()),
+                    },
+                    reaper: None,
+                },
+            }
+        })
+    }
+
+    fn is_configured_tracked<'a>(
+        &'a self,
+        deadline: Instant,
+        cancel_rx: &'a mut watch::Receiver<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UnlockConfigResult> + Send + 'a>> {
+        Box::pin(async move {
+            let probe_deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+            let run = crate::remote_desktop::windows_session::run_windows_unlock_worker_flag(
+                &self.worker_exe,
+                "--unlock-secret-state",
+                probe_deadline,
+                cancel_rx,
+            )
+            .await;
+            map_windows_config_run_to_result(run)
+        })
+    }
+
+    fn perform_unlock_tracked<'a>(
+        &'a self,
+        deadline: Instant,
+        cancel_rx: &'a mut watch::Receiver<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UnlockPerformResult> + Send + 'a>> {
+        Box::pin(async move {
+            let run = crate::remote_desktop::windows_session::run_windows_unlock_worker_flag(
+                &self.worker_exe,
+                "--perform-auto-unlock",
+                deadline,
+                cancel_rx,
+            )
+            .await;
+            map_windows_perform_run_to_result(run)
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct MacosUnlockBackend {
+    worker_exe: PathBuf,
+    unlock_dir: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl UnlockBackend for MacosUnlockBackend {
+    fn probe_state_tracked<'a>(
+        &'a self,
+        deadline: Instant,
+        cancel_rx: &'a mut watch::Receiver<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UnlockProbeResult> + Send + 'a>> {
+        use crate::remote_desktop::ipc::UnixOneShotError;
+        Box::pin(async move {
+            let probe_deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+            let run = crate::remote_desktop::ipc::run_macos_worker_one_shot(
+                &self.worker_exe,
+                "--imcodes-readiness-v1",
+                None,
+                probe_deadline,
+                cancel_rx,
+            )
+            .await;
+            let state = match run.output {
+                Ok(out) => {
+                    if out.status_code == 64 {
+                        UnlockPlatformState::Unavailable("unlock_worker_unsupported".to_string())
+                    } else if out.status_code != 0 && out.stdout.is_empty() {
+                        UnlockPlatformState::Unavailable("unlock_readiness_failed".to_string())
+                    } else {
+                        parse_macos_readiness_unlock_state(&out.stdout)
+                    }
+                }
+                Err(UnixOneShotError::NotLaunched(e)) | Err(UnixOneShotError::FailedAfterLaunch(e)) => {
+                    UnlockPlatformState::Unavailable(e)
+                }
+                Err(UnixOneShotError::CancelledAfterLaunch) => {
+                    UnlockPlatformState::Unavailable("authority_revoked".to_string())
+                }
+                Err(UnixOneShotError::TimedOutAfterLaunch) => {
+                    UnlockPlatformState::Unavailable("unlock_timeout".to_string())
+                }
+            };
+            UnlockProbeResult {
+                state,
+                reaper: run.reaper,
+            }
+        })
+    }
+
+    fn is_configured_tracked<'a>(
+        &'a self,
+        deadline: Instant,
+        cancel_rx: &'a mut watch::Receiver<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UnlockConfigResult> + Send + 'a>> {
+        Box::pin(async move {
+            if cancel_rx.has_changed().unwrap_or(false) {
+                return UnlockConfigResult {
+                    configured: Err("authority_revoked".to_string()),
+                    reaper: None,
+                };
+            }
+            if Instant::now() >= deadline {
+                return UnlockConfigResult {
+                    configured: Err("unlock_timeout".to_string()),
+                    reaper: None,
+                };
+            }
+            UnlockConfigResult {
+                configured: Ok(crate::remote_desktop::ipc::read_macos_unlock_secret(&self.unlock_dir, false).0),
+                reaper: None,
+            }
+        })
+    }
+
+    fn perform_unlock_tracked<'a>(
+        &'a self,
+        deadline: Instant,
+        cancel_rx: &'a mut watch::Receiver<u64>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UnlockPerformResult> + Send + 'a>> {
+        use crate::remote_desktop::ipc::UnixOneShotError;
+        Box::pin(async move {
+            if cancel_rx.has_changed().unwrap_or(false) {
+                return UnlockPerformResult {
+                    outcome: UnlockPerformOutcome::NotAttempted("authority_revoked".to_string()),
+                    reaper: None,
+                };
+            }
+            if Instant::now() >= deadline {
+                return UnlockPerformResult {
+                    outcome: UnlockPerformOutcome::NotAttempted("unlock_timeout".to_string()),
+                    reaper: None,
+                };
+            }
+            let Some(secret_bytes) =
+                crate::remote_desktop::ipc::read_macos_unlock_secret_bytes(&self.unlock_dir)
+            else {
+                return UnlockPerformResult {
+                    outcome: UnlockPerformOutcome::NotConfigured,
+                    reaper: None,
+                };
+            };
+            let run = crate::remote_desktop::ipc::run_macos_worker_one_shot(
+                &self.worker_exe,
+                "--imcodes-perform-auto-unlock-v1",
+                Some(secret_bytes),
+                deadline,
+                cancel_rx,
+            )
+            .await;
+            let outcome = match run.output {
+                Ok(out) => match out.status_code {
+                    0 => UnlockPerformOutcome::Dispatched,
+                    20 => UnlockPerformOutcome::AlreadyUnlocked,
+                    64 => UnlockPerformOutcome::WorkerUnsupported,
+                    65 => UnlockPerformOutcome::NotConfigured,
+                    69 => {
+                        if out
+                            .stderr
+                            .contains("macos_sign_in_unlock_accessibility_unavailable")
+                        {
+                            UnlockPerformOutcome::NotAttempted(
+                                "auto_unlock_accessibility_unavailable".to_string(),
+                            )
+                        } else if out.stderr.contains("macos_sign_in_unlock_session_inactive") {
+                            UnlockPerformOutcome::NotAttempted(
+                                "auto_unlock_session_inactive".to_string(),
+                            )
+                        } else {
+                            UnlockPerformOutcome::NotAttempted("unlock_worker_unavailable".to_string())
+                        }
+                    }
+                    _ => UnlockPerformOutcome::AttemptedFailed("unlock_worker_failed".to_string()),
+                },
+                Err(UnixOneShotError::NotLaunched(e)) => UnlockPerformOutcome::NotAttempted(e),
+                Err(UnixOneShotError::CancelledAfterLaunch) => {
+                    UnlockPerformOutcome::AttemptedFailed("authority_revoked".to_string())
+                }
+                Err(UnixOneShotError::TimedOutAfterLaunch) => {
+                    UnlockPerformOutcome::AttemptedFailed("unlock_timeout".to_string())
+                }
+                Err(UnixOneShotError::FailedAfterLaunch(e)) => {
+                    UnlockPerformOutcome::AttemptedFailed(e)
+                }
+            };
+            UnlockPerformResult {
+                outcome,
+                reaper: run.reaper,
+            }
+        })
+    }
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+fn handoff_unlock_reapers_to_guard(
+    mut guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    reapers: Vec<tokio::task::JoinHandle<()>>,
+) {
+    if reapers.is_empty() {
+        return;
+    }
+    if let Some(held) = guard.take() {
+        tokio::spawn(async move {
+            let _keep_locked = held;
+            for handle in reapers {
+                let _ = handle.await;
+            }
+        });
+    }
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+async fn execute_unlock_screen_flow(
+    state_dir: &Path,
+    backend: &dyn UnlockBackend,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+    guard: tokio::sync::OwnedMutexGuard<()>,
+) -> ComputerUseResultPayload {
+    struct UnlockFlowCleanup {
+        guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+        reapers: Vec<tokio::task::JoinHandle<()>>,
+    }
+    impl Drop for UnlockFlowCleanup {
+        fn drop(&mut self) {
+            let reapers = std::mem::take(&mut self.reapers);
+            handoff_unlock_reapers_to_guard(self.guard.take(), reapers);
+        }
+    }
+    let mut cleanup = UnlockFlowCleanup {
+        guard: Some(guard),
+        reapers: Vec::new(),
+    };
+
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return ComputerUseResultPayload::failure("authority_revoked", false);
+    }
+    if backend.now_instant() >= deadline {
+        return ComputerUseResultPayload::failure("unlock_timeout", true);
+    }
+
+    let initial_probe = backend.probe_state_tracked(deadline, cancel_rx).await;
+    if let Some(r) = initial_probe.reaper {
+        cleanup.reapers.push(r);
+    }
+    match initial_probe.state {
+        UnlockPlatformState::Unlocked => {
+            if backend.now_instant() > deadline {
+                return ComputerUseResultPayload::failure("unlock_timeout", true);
+            }
+            return unlock_success_payload(false, true);
+        }
+        UnlockPlatformState::Inactive => {
+            return ComputerUseResultPayload::failure("auto_unlock_session_inactive", false);
+        }
+        UnlockPlatformState::Unavailable(err) => {
+            return ComputerUseResultPayload::failure(err.clone(), err.contains("timeout"));
+        }
+        UnlockPlatformState::Locked => {}
+    }
+
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return ComputerUseResultPayload::failure("authority_revoked", false);
+    }
+    if backend.now_instant() >= deadline {
+        return ComputerUseResultPayload::failure("unlock_timeout", true);
+    }
+
+    let now_ms = backend.now_ms();
+    let ledger_cfg = backend.ledger_config();
+    let prev_snap = match load_combined_unlock_attempt_snapshot(state_dir, &ledger_cfg, now_ms) {
+        Ok(s) => s,
+        Err(err) => return ComputerUseResultPayload::failure(err, false),
+    };
+    if prev_snap.is_locked_out {
+        return ComputerUseResultPayload::failure("unlock_rate_limited", false);
+    }
+
+    let cfg_check = backend.is_configured_tracked(deadline, cancel_rx).await;
+    if let Some(r) = cfg_check.reaper {
+        cleanup.reapers.push(r);
+    }
+    match cfg_check.configured {
+        Ok(true) => {}
+        Ok(false) => {
+            return ComputerUseResultPayload::failure("auto_unlock_not_configured", false);
+        }
+        Err(err) => return ComputerUseResultPayload::failure(err.clone(), err.contains("timeout")),
+    }
+
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return ComputerUseResultPayload::failure("authority_revoked", false);
+    }
+    if backend.now_instant() >= deadline {
+        return ComputerUseResultPayload::failure("unlock_timeout", true);
+    }
+
+    let receipt = match persist_recorded_unlock_attempt(state_dir, &ledger_cfg, &prev_snap, now_ms) {
+        Ok(r) => r,
+        Err(err) => return ComputerUseResultPayload::failure(err, false),
+    };
+
+    let perform_res = backend.perform_unlock_tracked(deadline, cancel_rx).await;
+    if let Some(r) = perform_res.reaper {
+        cleanup.reapers.push(r);
+    }
+
+    match perform_res.outcome {
+        UnlockPerformOutcome::AlreadyUnlocked => {
+            if let Err(err) = restore_unlock_attempt_snapshot(state_dir, &ledger_cfg, &receipt) {
+                return ComputerUseResultPayload::failure(err, false);
+            }
+            unlock_success_payload(false, true)
+        }
+        UnlockPerformOutcome::NotConfigured => {
+            if let Err(err) = restore_unlock_attempt_snapshot(state_dir, &ledger_cfg, &receipt) {
+                return ComputerUseResultPayload::failure(format!("auto_unlock_not_configured:{err}"), false);
+            }
+            ComputerUseResultPayload::failure("auto_unlock_not_configured", false)
+        }
+        UnlockPerformOutcome::WorkerUnsupported => {
+            if let Err(err) = restore_unlock_attempt_snapshot(state_dir, &ledger_cfg, &receipt) {
+                return ComputerUseResultPayload::failure(format!("unlock_worker_unsupported:{err}"), false);
+            }
+            ComputerUseResultPayload::failure("unlock_worker_unsupported", false)
+        }
+        UnlockPerformOutcome::NotAttempted(err) => {
+            let timed_out = err.contains("timeout");
+            if let Err(rb_err) = restore_unlock_attempt_snapshot(state_dir, &ledger_cfg, &receipt) {
+                return ComputerUseResultPayload::failure(format!("{err}:{rb_err}"), timed_out);
+            }
+            ComputerUseResultPayload::failure(err, timed_out)
+        }
+        UnlockPerformOutcome::AttemptedFailed(err) => {
+            let timed_out = err.contains("timeout");
+            ComputerUseResultPayload::failure(err, timed_out)
+        }
+        UnlockPerformOutcome::Dispatched => {
+            let poll_limit =
+                backend.now_instant() + Duration::from_millis(COMPUTER_USE_UNLOCK_POLL_MAX_MS);
+            let poll_deadline = if deadline < poll_limit {
+                deadline
+            } else {
+                poll_limit
+            };
+            let poll_step = backend.poll_interval();
+            loop {
+                if cancel_rx.has_changed().unwrap_or(false) {
+                    return ComputerUseResultPayload::failure("authority_revoked", false);
+                }
+                let now_check = backend.now_instant();
+                if now_check >= poll_deadline {
+                    return ComputerUseResultPayload::failure(
+                        "unlock_verification_failed",
+                        now_check >= deadline,
+                    );
+                }
+                let poll_probe = backend.probe_state_tracked(poll_deadline, cancel_rx).await;
+                if let Some(r) = poll_probe.reaper {
+                    cleanup.reapers.push(r);
+                }
+                match poll_probe.state {
+                    UnlockPlatformState::Unlocked => {
+                        let completed_at = backend.now_instant();
+                        if completed_at > poll_deadline {
+                            return ComputerUseResultPayload::failure(
+                                "unlock_verification_failed",
+                                completed_at >= deadline,
+                            );
+                        }
+                        clear_unlock_attempt_ledger(state_dir, &ledger_cfg);
+                        return unlock_success_payload(true, false);
+                    }
+                    UnlockPlatformState::Inactive => {
+                        return ComputerUseResultPayload::failure(
+                            "auto_unlock_session_inactive",
+                            false,
+                        );
+                    }
+                    UnlockPlatformState::Unavailable(err) => {
+                        let timed_out = err.contains("timeout");
+                        return ComputerUseResultPayload::failure(err, timed_out);
+                    }
+                    UnlockPlatformState::Locked => {}
+                }
+                let now_after = backend.now_instant();
+                if now_after >= poll_deadline {
+                    return ComputerUseResultPayload::failure(
+                        "unlock_verification_failed",
+                        now_after >= deadline,
+                    );
+                }
+                let sleep_for = poll_deadline.saturating_duration_since(now_after).min(poll_step);
+                tokio::select! {
+                    _ = wait_cancel_changed(cancel_rx) => {
+                        return ComputerUseResultPayload::failure("authority_revoked", false);
+                    }
+                    _ = tokio::time::sleep(sleep_for) => {}
+                }
+            }
+        }
+    }
+}
+
+impl ComputerUseManager {
+    async fn acquire_owned_mutex_with_deadline<T>(
+        mutex: &Arc<Mutex<T>>,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+        timeout_err: &str,
+    ) -> Result<tokio::sync::OwnedMutexGuard<T>, (&'static str, String)> {
+        tokio::select! {
+            _ = wait_cancel_changed(cancel_rx) => Err(("authority_revoked", "authority_revoked".to_string())),
+            res = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), Arc::clone(mutex).lock_owned()) => {
+                match res {
+                    Ok(g) => Ok(g),
+                    Err(_) => Err(("timeout", timeout_err.to_string())),
+                }
+            }
+        }
+    }
+
+    async fn run_unlock_screen(
+        &self,
+        deadline: Instant,
+        mut cancel_rx: watch::Receiver<u64>,
+    ) -> ComputerUseResultPayload {
+        let guard = match Self::acquire_owned_mutex_with_deadline(
+            &self.unlock_mutex,
+            deadline,
+            &mut cancel_rx,
+            "unlock_timeout",
+        )
+        .await
+        {
+            Ok(g) => g,
+            Err(("authority_revoked", msg)) => return ComputerUseResultPayload::failure(msg, false),
+            Err((_, msg)) => return ComputerUseResultPayload::failure(msg, true),
+        };
+
+        let Some(ref state_dir) = self.state_dir else {
+            return ComputerUseResultPayload::failure("unlock_state_dir_unavailable", false);
+        };
+
+        #[cfg(test)]
+        if let Some(ref mock) = self.test_unlock_backend {
+            let adapter = TestUnlockBackendAdapter(Arc::clone(mock));
+            return execute_unlock_screen_flow(state_dir, &adapter, deadline, &mut cancel_rx, guard).await;
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let worker_exe = match resolve_verified_rd_worker_exe(state_dir) {
+                Ok(p) => p,
+                Err(e) => return ComputerUseResultPayload::failure(e, false),
+            };
+            let backend = WindowsUnlockBackend { worker_exe };
+            return execute_unlock_screen_flow(state_dir, &backend, deadline, &mut cancel_rx, guard).await;
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let worker_exe = match resolve_verified_rd_worker_exe(state_dir) {
+                Ok(p) => p,
+                Err(e) => return ComputerUseResultPayload::failure(e, false),
+            };
+            let unlock_dir =
+                state_dir.join(crate::remote_desktop::ipc::MACOS_UNLOCK_SECRET_DIR);
+            let backend = MacosUnlockBackend {
+                worker_exe,
+                unlock_dir,
+            };
+            return execute_unlock_screen_flow(state_dir, &backend, deadline, &mut cancel_rx, guard).await;
+        }
+
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let _ = (state_dir, guard);
+            ComputerUseResultPayload::failure("unsupported_platform", false)
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -17238,5 +18784,1784 @@ done
         let decoded = String::from_utf16(&u16s).expect("valid utf-16le");
         assert!(decoded.starts_with("$ProgressPreference = 'SilentlyContinue'\n$ErrorActionPreference = 'Stop'\n"));
         assert!(decoded.contains("[Console]::In.ReadToEnd() | ConvertFrom-Json"));
+    }
+
+    struct MockUnlockBackend {
+        secret_value: &'static str,
+        state_seq: std::sync::Mutex<std::collections::VecDeque<UnlockPlatformState>>,
+        configured: std::sync::Mutex<Result<bool, String>>,
+        perform_outcome: std::sync::Mutex<Vec<UnlockPerformOutcome>>,
+        perform_calls: std::sync::atomic::AtomicUsize,
+        configured_calls: std::sync::atomic::AtomicUsize,
+        now_ms: std::sync::atomic::AtomicU64,
+        clock_origin: Instant,
+        clock_advance_ms: std::sync::atomic::AtomicU64,
+        probe_advance_ms: std::sync::atomic::AtomicU64,
+        perform_delay: Duration,
+        probe_delay: Duration,
+        active_execs: std::sync::atomic::AtomicUsize,
+        max_concurrent_execs: std::sync::atomic::AtomicUsize,
+        ledger_cfg: UnlockLedgerConfig,
+    }
+
+    impl MockUnlockBackend {
+        fn new(
+            states: Vec<UnlockPlatformState>,
+            configured: Result<bool, String>,
+            outcomes: Vec<UnlockPerformOutcome>,
+        ) -> Self {
+            Self {
+                secret_value: "TopSecret_Unlock_991!",
+                state_seq: std::sync::Mutex::new(states.into_iter().collect()),
+                configured: std::sync::Mutex::new(configured),
+                perform_outcome: std::sync::Mutex::new(outcomes),
+                perform_calls: std::sync::atomic::AtomicUsize::new(0),
+                configured_calls: std::sync::atomic::AtomicUsize::new(0),
+                now_ms: std::sync::atomic::AtomicU64::new(1_700_000_000_000),
+                clock_origin: Instant::now(),
+                clock_advance_ms: std::sync::atomic::AtomicU64::new(0),
+                probe_advance_ms: std::sync::atomic::AtomicU64::new(0),
+                perform_delay: Duration::from_millis(0),
+                probe_delay: Duration::from_millis(0),
+                active_execs: std::sync::atomic::AtomicUsize::new(0),
+                max_concurrent_execs: std::sync::atomic::AtomicUsize::new(0),
+                ledger_cfg: UnlockLedgerConfig {
+                    native_ledger_dir: None,
+                    native_uid: None,
+                    native_expected_owner_uid: 0,
+                },
+            }
+        }
+    }
+
+    impl TestUnlockBackend for MockUnlockBackend {
+        fn probe_state<'a>(
+            &'a self,
+            deadline: Instant,
+            cancel_rx: &'a mut watch::Receiver<u64>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UnlockPlatformState> + Send + 'a>>
+        {
+            Box::pin(async move {
+                if !self.probe_delay.is_zero() {
+                    tokio::select! {
+                        _ = wait_cancel_changed(cancel_rx) => {
+                            return UnlockPlatformState::Unavailable("authority_revoked".to_string());
+                        }
+                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                            return UnlockPlatformState::Unavailable("unlock_timeout".to_string());
+                        }
+                        _ = tokio::time::sleep(self.probe_delay) => {}
+                    }
+                }
+                let adv = self.probe_advance_ms.load(std::sync::atomic::Ordering::SeqCst);
+                if adv > 0 {
+                    self.clock_advance_ms.fetch_add(adv, std::sync::atomic::Ordering::SeqCst);
+                }
+                let mut q = self.state_seq.lock().unwrap();
+                if q.len() > 1 {
+                    q.pop_front().unwrap()
+                } else {
+                    q.front()
+                        .cloned()
+                        .unwrap_or(UnlockPlatformState::Locked)
+                }
+            })
+        }
+
+        fn is_configured<'a>(
+            &'a self,
+            deadline: Instant,
+            cancel_rx: &'a mut watch::Receiver<u64>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                if cancel_rx.has_changed().unwrap_or(false) {
+                    return Err("authority_revoked".to_string());
+                }
+                if self.now_instant() >= deadline {
+                    return Err("unlock_timeout".to_string());
+                }
+                self.configured_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.configured.lock().unwrap().clone()
+            })
+        }
+
+        fn perform_unlock<'a>(
+            &'a self,
+            deadline: Instant,
+            cancel_rx: &'a mut watch::Receiver<u64>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UnlockPerformOutcome> + Send + 'a>>
+        {
+            Box::pin(async move {
+                let cur = self
+                    .active_execs
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                let prev_max = self
+                    .max_concurrent_execs
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                if cur > prev_max {
+                    self.max_concurrent_execs
+                        .store(cur, std::sync::atomic::Ordering::SeqCst);
+                }
+                let outcome_override = if !self.perform_delay.is_zero() {
+                    tokio::select! {
+                        _ = wait_cancel_changed(cancel_rx) => {
+                            Some(UnlockPerformOutcome::NotAttempted("authority_revoked".to_string()))
+                        }
+                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                            Some(UnlockPerformOutcome::NotAttempted("unlock_timeout".to_string()))
+                        }
+                        _ = tokio::time::sleep(self.perform_delay) => None
+                    }
+                } else {
+                    None
+                };
+                self.active_execs
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(early) = outcome_override {
+                    return early;
+                }
+                let idx = self
+                    .perform_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = self.secret_value;
+                let outcomes = self.perform_outcome.lock().unwrap();
+                outcomes
+                    .get(idx)
+                    .or_else(|| outcomes.last())
+                    .cloned()
+                    .unwrap_or(UnlockPerformOutcome::Dispatched)
+            })
+        }
+
+        fn now_ms(&self) -> u64 {
+            self.now_ms.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn now_instant(&self) -> Instant {
+            let extra = self.clock_advance_ms.load(std::sync::atomic::Ordering::SeqCst);
+            if extra == 0 {
+                Instant::now()
+            } else {
+                self.clock_origin + Duration::from_millis(extra)
+            }
+        }
+
+        fn poll_interval(&self) -> Duration {
+            Duration::from_millis(5)
+        }
+
+        fn ledger_config(&self) -> UnlockLedgerConfig {
+            self.ledger_cfg.clone()
+        }
+    }
+
+    fn temp_unlock_state_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "imcodes-unlock-test-{label}-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn unlock_screen_validates_empty_arguments_and_parses_macos_readiness() {
+        assert!(COMPUTER_USE_TOOLS.contains(&"unlock_screen"));
+        assert_eq!(validate_computer_use_arguments("unlock_screen", &Map::new()), Ok(()));
+        let mut bad = Map::new();
+        bad.insert("password".to_string(), json!("secret"));
+        assert_eq!(
+            validate_computer_use_arguments("unlock_screen", &bad),
+            Err("invalid_unlock_arguments")
+        );
+
+        assert_eq!(
+            parse_macos_readiness_unlock_state(
+                r#"{"sessionState":"active_unlocked","accessibility":false}"#
+            ),
+            UnlockPlatformState::Unlocked
+        );
+        assert_eq!(
+            parse_macos_readiness_unlock_state(
+                r#"{"sessionState":"locked","accessibility":true}"#
+            ),
+            UnlockPlatformState::Locked
+        );
+        assert_eq!(
+            parse_macos_readiness_unlock_state(
+                r#"{"sessionState":"locked","accessibility":false}"#
+            ),
+            UnlockPlatformState::Unavailable(
+                "auto_unlock_accessibility_unavailable".to_string()
+            )
+        );
+        assert_eq!(
+            parse_macos_readiness_unlock_state(r#"{"sessionState":"inactive"}"#),
+            UnlockPlatformState::Inactive
+        );
+    }
+
+    #[tokio::test]
+    async fn unlock_screen_rejects_linux_unsupported_and_non_empty_args_on_dispatch() {
+        let dir = temp_unlock_state_dir("linux");
+        let mut mgr_inner = ComputerUseManager::new();
+        mgr_inner.state_dir = Some(dir.clone());
+        let mgr = Arc::new(mgr_inner);
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_unlock_bad_args",
+                "tool": "unlock_screen",
+                "arguments": { "secret": "abc" },
+                "timeoutMs": 5000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let bad_res = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bad_res["ok"], false);
+        assert_eq!(bad_res["error"], "invalid_unlock_arguments");
+
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            mgr.dispatch(
+                json!({
+                    "type": "computer.use",
+                    "correlationId": "corr_unlock_linux",
+                    "tool": "unlock_screen",
+                    "arguments": {},
+                    "timeoutMs": 5000
+                }),
+                out_tx,
+                auth_rx,
+            )
+            .await;
+            let linux_res = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(linux_res["ok"], false);
+            assert_eq!(linux_res["error"], "unsupported_platform");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unlock_screen_already_unlocked_is_idempotent_without_reading_secret() {
+        let dir = temp_unlock_state_dir("already-unlocked");
+        let mock = Arc::new(MockUnlockBackend::new(
+            vec![UnlockPlatformState::Unlocked],
+            Ok(false),
+            vec![UnlockPerformOutcome::Dispatched],
+        ));
+        let mut mgr_inner = ComputerUseManager::new();
+        mgr_inner.state_dir = Some(dir.clone());
+        mgr_inner.test_unlock_backend = Some(mock.clone());
+        let mgr = Arc::new(mgr_inner);
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_unlock_idle",
+                "tool": "unlock_screen",
+                "arguments": {},
+                "timeoutMs": 5000
+            }),
+            out_tx,
+            auth_rx,
+        )
+        .await;
+        let res = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(res["ok"], true, "{res}");
+        let parsed: Value = serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["unlocked"], false);
+        assert_eq!(parsed["alreadyUnlocked"], true);
+        assert_eq!(
+            mock.configured_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            mock.perform_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unlock_screen_handles_missing_secret_old_worker_and_successful_poll_reset() {
+        let dir = temp_unlock_state_dir("flows");
+        // 1. Not configured
+        let mock_missing = Arc::new(MockUnlockBackend::new(
+            vec![UnlockPlatformState::Locked],
+            Ok(false),
+            vec![],
+        ));
+        let mut m1 = ComputerUseManager::new();
+        m1.state_dir = Some(dir.clone());
+        m1.test_unlock_backend = Some(mock_missing);
+        let (_tx, cancel_rx) = watch::channel(0u64);
+        let res1 = Arc::new(m1)
+            .run_unlock_screen(Instant::now() + Duration::from_secs(5), cancel_rx.clone())
+            .await;
+        assert!(!res1.ok);
+        assert_eq!(res1.error.as_deref(), Some("auto_unlock_not_configured"));
+
+        // 2. Old worker unsupported does not consume lockout quota or leak secrets
+        let mock_old = Arc::new(MockUnlockBackend::new(
+            vec![UnlockPlatformState::Locked],
+            Ok(true),
+            vec![UnlockPerformOutcome::WorkerUnsupported],
+        ));
+        let mut m2 = ComputerUseManager::new();
+        m2.state_dir = Some(dir.clone());
+        m2.test_unlock_backend = Some(mock_old.clone());
+        let res2 = Arc::new(m2)
+            .run_unlock_screen(Instant::now() + Duration::from_secs(5), cancel_rx.clone())
+            .await;
+        assert!(!res2.ok);
+        assert_eq!(res2.error.as_deref(), Some("unlock_worker_unsupported"));
+        assert!(matches!(
+            load_unlock_attempt_ledger_strict(&dir),
+            LedgerLoadOutcome::Absent
+        ));
+
+        // 3. Locked -> Dispatched -> Locked -> Unlocked clears prior failures and emits unlocked=true
+        save_unlock_attempt_ledger(
+            &dir,
+            &UnlockAttemptLedger {
+                failures: 2,
+                first_failure_at_ms: Some(1_700_000_000_000),
+                locked_until_ms: None,
+                synced_native_attempts: 0,
+            },
+        )
+        .unwrap();
+        let mock_ok = Arc::new(MockUnlockBackend::new(
+            vec![
+                UnlockPlatformState::Locked,
+                UnlockPlatformState::Locked,
+                UnlockPlatformState::Unlocked,
+            ],
+            Ok(true),
+            vec![UnlockPerformOutcome::Dispatched],
+        ));
+        let mut m3 = ComputerUseManager::new();
+        m3.state_dir = Some(dir.clone());
+        m3.test_unlock_backend = Some(mock_ok.clone());
+        let res3 = Arc::new(m3)
+            .run_unlock_screen(Instant::now() + Duration::from_secs(5), cancel_rx)
+            .await;
+        assert!(res3.ok, "{:?}", res3.error);
+        let text = res3.content[0]["text"].as_str().unwrap();
+        assert!(!text.contains(mock_ok.secret_value));
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["unlocked"], true);
+        assert_eq!(parsed["alreadyUnlocked"], false);
+        assert!(matches!(
+            load_unlock_attempt_ledger_strict(&dir),
+            LedgerLoadOutcome::Absent
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unlock_screen_enforces_persistent_3_attempt_lockout_and_serializes_concurrent_calls() {
+        let dir = temp_unlock_state_dir("lockout-mutex");
+        let mock = Arc::new(MockUnlockBackend::new(
+            vec![UnlockPlatformState::Locked],
+            Ok(true),
+            vec![UnlockPerformOutcome::AttemptedFailed("unlock_worker_failed".to_string())],
+        ));
+        let mut mgr_inner = ComputerUseManager::new();
+        mgr_inner.state_dir = Some(dir.clone());
+        mgr_inner.test_unlock_backend = Some(mock.clone());
+        let mgr = Arc::new(mgr_inner);
+        let (_tx, cancel_rx) = watch::channel(0u64);
+
+        for attempt in 1..=3 {
+            let res = mgr
+                .run_unlock_screen(Instant::now() + Duration::from_secs(5), cancel_rx.clone())
+                .await;
+            assert!(!res.ok);
+            assert_eq!(res.error.as_deref(), Some("unlock_worker_failed"), "attempt {attempt}");
+        }
+        // 4th attempt is locked out and never invokes worker
+        let locked_res = mgr
+            .run_unlock_screen(Instant::now() + Duration::from_secs(5), cancel_rx.clone())
+            .await;
+        assert!(!locked_res.ok);
+        assert_eq!(locked_res.error.as_deref(), Some("unlock_rate_limited"));
+        assert_eq!(
+            mock.perform_calls.load(std::sync::atomic::Ordering::SeqCst),
+            3
+        );
+        // Persists across manager recreation
+        let mut fresh_inner = ComputerUseManager::new();
+        fresh_inner.state_dir = Some(dir.clone());
+        fresh_inner.test_unlock_backend = Some(mock.clone());
+        let fresh_res = Arc::new(fresh_inner)
+            .run_unlock_screen(Instant::now() + Duration::from_secs(5), cancel_rx.clone())
+            .await;
+        assert_eq!(fresh_res.error.as_deref(), Some("unlock_rate_limited"));
+
+        // After 15 minutes pass, lockout expires cleanly
+        mock.now_ms.fetch_add(
+            COMPUTER_USE_UNLOCK_SCREEN_LOCKOUT_MS + 1,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        *mock.perform_outcome.lock().unwrap() =
+            vec![UnlockPerformOutcome::AttemptedFailed("unlock_worker_failed".to_string())];
+        let after_expiry = mgr
+            .run_unlock_screen(Instant::now() + Duration::from_secs(5), cancel_rx.clone())
+            .await;
+        assert_eq!(after_expiry.error.as_deref(), Some("unlock_worker_failed"));
+
+        // Concurrency serialization check
+        clear_unlock_attempt_ledger(&dir, &mock.ledger_config());
+        let mut conc_mock = MockUnlockBackend::new(
+            vec![UnlockPlatformState::Locked],
+            Ok(true),
+            vec![UnlockPerformOutcome::AlreadyUnlocked],
+        );
+        conc_mock.perform_delay = Duration::from_millis(30);
+        let conc_mock = Arc::new(conc_mock);
+        let mut cmgr_inner = ComputerUseManager::new();
+        cmgr_inner.state_dir = Some(dir.clone());
+        cmgr_inner.test_unlock_backend = Some(conc_mock.clone());
+        let cmgr = Arc::new(cmgr_inner);
+        let (r1, r2) = tokio::join!(
+            cmgr.run_unlock_screen(Instant::now() + Duration::from_secs(5), cancel_rx.clone()),
+            cmgr.run_unlock_screen(Instant::now() + Duration::from_secs(5), cancel_rx),
+        );
+        assert!(r1.ok && r2.ok);
+        assert_eq!(
+            conc_mock
+                .max_concurrent_execs
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unlock_screen_deadline_and_poll_clock_counterexamples() {
+        let dir = temp_unlock_state_dir("deadline-clock");
+        let (_tx, cancel_rx) = watch::channel(0u64);
+
+        // 1. Timeout during perform_unlock before actual attempt -> NotAttempted charges 0 attempts
+        let mut slow_mock = MockUnlockBackend::new(
+            vec![UnlockPlatformState::Locked],
+            Ok(true),
+            vec![UnlockPerformOutcome::Dispatched],
+        );
+        slow_mock.perform_delay = Duration::from_millis(250);
+        let slow_mock = Arc::new(slow_mock);
+        let mut m1 = ComputerUseManager::new();
+        m1.state_dir = Some(dir.clone());
+        m1.test_unlock_backend = Some(slow_mock.clone());
+        let res_timeout = Arc::new(m1)
+            .run_unlock_screen(Instant::now() + Duration::from_millis(40), cancel_rx.clone())
+            .await;
+        assert!(!res_timeout.ok);
+        assert_eq!(res_timeout.error.as_deref(), Some("unlock_timeout"));
+        assert!(res_timeout.timed_out);
+        assert!(matches!(
+            load_unlock_attempt_ledger_strict(&dir),
+            LedgerLoadOutcome::Absent
+        ));
+
+        // 2. Clock crosses deadline inside final probe_state -> Unlocked after deadline MUST be rejected
+        let late_probe = MockUnlockBackend::new(
+            vec![UnlockPlatformState::Locked, UnlockPlatformState::Unlocked],
+            Ok(true),
+            vec![UnlockPerformOutcome::Dispatched],
+        );
+        // Probe call #1 (pre-check Locked): advances +5ms; Probe call #2 (post-dispatch Unlocked): advances +200ms past 100ms deadline
+        late_probe
+            .probe_advance_ms
+            .store(60, std::sync::atomic::Ordering::SeqCst);
+        let late_probe = Arc::new(late_probe);
+        let mut m2 = ComputerUseManager::new();
+        m2.state_dir = Some(dir.clone());
+        m2.test_unlock_backend = Some(late_probe.clone());
+        let fake_deadline = late_probe.clock_origin + Duration::from_millis(100);
+        let res_late = Arc::new(m2)
+            .run_unlock_screen(fake_deadline, cancel_rx.clone())
+            .await;
+        assert!(!res_late.ok, "Unlocked observed past deadline must not succeed");
+        assert_eq!(res_late.error.as_deref(), Some("unlock_verification_failed"));
+
+        // 3. Blocking final probe_state respects deadline instead of hanging past timeout
+        let mut hang_backend = MockUnlockBackend::new(
+            vec![UnlockPlatformState::Unlocked],
+            Ok(true),
+            vec![UnlockPerformOutcome::Dispatched],
+        );
+        hang_backend.probe_delay = Duration::from_secs(5);
+        let mut m3 = ComputerUseManager::new();
+        m3.state_dir = Some(dir.clone());
+        m3.test_unlock_backend = Some(Arc::new(hang_backend));
+        let start = Instant::now();
+        let res_hung = Arc::new(m3)
+            .run_unlock_screen(start + Duration::from_millis(60), cancel_rx)
+            .await;
+        assert!(!res_hung.ok);
+        assert_eq!(res_hung.error.as_deref(), Some("unlock_timeout"));
+        assert!(start.elapsed() < Duration::from_secs(1));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unlock_screen_corrupt_symlink_and_ledger_fail_closed() {
+        let dir = temp_unlock_state_dir("ledger-fail-closed");
+        let mock = Arc::new(MockUnlockBackend::new(
+            vec![UnlockPlatformState::Locked],
+            Ok(true),
+            vec![UnlockPerformOutcome::Dispatched],
+        ));
+        let mut mgr_inner = ComputerUseManager::new();
+        mgr_inner.state_dir = Some(dir.clone());
+        mgr_inner.test_unlock_backend = Some(mock.clone());
+        let mgr = Arc::new(mgr_inner);
+        let (_tx, cancel_rx) = watch::channel(0u64);
+
+        // Corrupt JSON (with strict 0o600 permissions on unix) fails closed and never invokes worker
+        let corrupt_path = unlock_attempts_file_path(&dir);
+        std::fs::write(&corrupt_path, "{corrupt").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&corrupt_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let res_corrupt = mgr
+            .run_unlock_screen(Instant::now() + Duration::from_secs(5), cancel_rx.clone())
+            .await;
+        assert!(!res_corrupt.ok);
+        assert_eq!(res_corrupt.error.as_deref(), Some("unlock_ledger_corrupt"));
+        assert_eq!(
+            mock.perform_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        // Corrupt file was not silently deleted/reset
+        assert!(corrupt_path.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            // World/group-readable permissions fail closed as unsafe
+            std::fs::set_permissions(&corrupt_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let res_mode = mgr
+                .run_unlock_screen(Instant::now() + Duration::from_secs(5), cancel_rx.clone())
+                .await;
+            assert_eq!(res_mode.error.as_deref(), Some("unlock_ledger_unsafe"));
+
+            let _ = std::fs::remove_file(&corrupt_path);
+            let decoy = dir.join("decoy.txt");
+            std::fs::write(&decoy, "x").unwrap();
+            symlink(&decoy, &corrupt_path).unwrap();
+            let res_sym = mgr
+                .run_unlock_screen(Instant::now() + Duration::from_secs(5), cancel_rx.clone())
+                .await;
+            assert!(!res_sym.ok);
+            assert_eq!(res_sym.error.as_deref(), Some("unlock_ledger_unsafe"));
+
+            // Unified macOS native ledger cross-entry tests
+            let _ = std::fs::remove_file(&corrupt_path);
+            let native_dir = dir.join("native-aidesk");
+            std::fs::create_dir_all(&native_dir).unwrap();
+            std::fs::set_permissions(&native_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let my_uid = unsafe { libc::geteuid() };
+            let mut u_mock = MockUnlockBackend::new(
+                vec![UnlockPlatformState::Locked],
+                Ok(true),
+                vec![UnlockPerformOutcome::AttemptedFailed("unlock_worker_failed".to_string())],
+            );
+            u_mock.ledger_cfg = UnlockLedgerConfig {
+                native_ledger_dir: Some(native_dir.clone()),
+                native_uid: Some(my_uid),
+                native_expected_owner_uid: my_uid,
+            };
+            let u_mock = Arc::new(u_mock);
+            let mut umgr_inner = ComputerUseManager::new();
+            umgr_inner.state_dir = Some(dir.clone());
+            umgr_inner.test_unlock_backend = Some(u_mock.clone());
+            let umgr = Arc::new(umgr_inner);
+
+            // (a) Native ledger locked out (3 attempts) blocks MCP immediately
+            save_macos_native_ledger(
+                &native_dir,
+                my_uid,
+                my_uid,
+                &NativeAutoUnlockLedgerRecord {
+                    attempts: 3,
+                    locked_out_until_ms: 1_700_000_050_000,
+                    last_nonce: "native-nonce".to_string(),
+                },
+            )
+            .unwrap();
+            let r_nat_locked = umgr
+                .run_unlock_screen(Instant::now() + Duration::from_secs(5), cancel_rx.clone())
+                .await;
+            assert_eq!(r_nat_locked.error.as_deref(), Some("unlock_rate_limited"));
+            assert_eq!(
+                u_mock.perform_calls.load(std::sync::atomic::Ordering::SeqCst),
+                0
+            );
+
+            // (b) Native 2 + MCP 1 locks out both & updates native attempts=3 preserving nonce
+            save_macos_native_ledger(
+                &native_dir,
+                my_uid,
+                my_uid,
+                &NativeAutoUnlockLedgerRecord {
+                    attempts: 2,
+                    locked_out_until_ms: 0,
+                    last_nonce: "nonce-2".to_string(),
+                },
+            )
+            .unwrap();
+            let r_one_more = umgr
+                .run_unlock_screen(Instant::now() + Duration::from_secs(5), cancel_rx.clone())
+                .await;
+            assert_eq!(r_one_more.error.as_deref(), Some("unlock_worker_failed"));
+            match load_macos_native_ledger_strict(&native_dir, my_uid, my_uid) {
+                LedgerLoadOutcome::Present(rec) => {
+                    assert_eq!(rec.attempts, 3);
+                    assert!(rec.locked_out_until_ms > 1_700_000_000_000);
+                    assert_eq!(rec.last_nonce, "nonce-2");
+                }
+                other => panic!("unexpected native ledger state: {other:?}"),
+            }
+            let r_locked_both = umgr
+                .run_unlock_screen(Instant::now() + Duration::from_secs(5), cancel_rx.clone())
+                .await;
+            assert_eq!(r_locked_both.error.as_deref(), Some("unlock_rate_limited"));
+
+            // (c) Corrupt native ledger fails closed
+            std::fs::write(native_dir.join(format!("ledger-{my_uid}")), "bad").unwrap();
+            let r_nat_corrupt = umgr
+                .run_unlock_screen(Instant::now() + Duration::from_secs(5), cancel_rx.clone())
+                .await;
+            assert_eq!(
+                r_nat_corrupt.error.as_deref(),
+                Some("unlock_native_ledger_corrupt")
+            );
+
+            // (d) Confirmed unlock resets BOTH MCP & native ledger and persists cleanly
+            clear_unlock_attempt_ledger(&dir, &u_mock.ledger_config());
+            save_macos_native_ledger(
+                &native_dir,
+                my_uid,
+                my_uid,
+                &NativeAutoUnlockLedgerRecord {
+                    attempts: 2,
+                    locked_out_until_ms: 0,
+                    last_nonce: "nonce-ok".to_string(),
+                },
+            )
+            .unwrap();
+            save_unlock_attempt_ledger(
+                &dir,
+                &UnlockAttemptLedger {
+                    failures: 2,
+                    first_failure_at_ms: Some(1_700_000_000_000),
+                    locked_until_ms: None,
+                    synced_native_attempts: 2,
+                },
+            )
+            .unwrap();
+            *u_mock.perform_outcome.lock().unwrap() = vec![UnlockPerformOutcome::Dispatched];
+            *u_mock.state_seq.lock().unwrap() = vec![
+                UnlockPlatformState::Locked,
+                UnlockPlatformState::Unlocked,
+            ]
+            .into_iter()
+            .collect();
+            let r_success = umgr
+                .run_unlock_screen(Instant::now() + Duration::from_secs(5), cancel_rx)
+                .await;
+            assert!(r_success.ok, "{:?}", r_success.error);
+            assert!(matches!(
+                load_unlock_attempt_ledger_strict(&dir),
+                LedgerLoadOutcome::Absent
+            ));
+            match load_macos_native_ledger_strict(&native_dir, my_uid, my_uid) {
+                LedgerLoadOutcome::Present(rec) => {
+                    assert_eq!(rec.attempts, 0);
+                    assert_eq!(rec.locked_out_until_ms, 0);
+                }
+                other => panic!("unexpected native ledger after reset: {other:?}"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unlock_screen_cancel_kills_real_child_and_holds_mutex_until_reaped() {
+        struct RealChildUnlockBackend {
+            pid_file: PathBuf,
+            active: std::sync::atomic::AtomicUsize,
+            max_active: std::sync::atomic::AtomicUsize,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        impl TestUnlockBackend for RealChildUnlockBackend {
+            fn probe_state<'a>(
+                &'a self,
+                _deadline: Instant,
+                _cancel_rx: &'a mut watch::Receiver<u64>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UnlockPlatformState> + Send + 'a>>
+            {
+                Box::pin(async { UnlockPlatformState::Locked })
+            }
+            fn is_configured<'a>(
+                &'a self,
+                _deadline: Instant,
+                _cancel_rx: &'a mut watch::Receiver<u64>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>>
+            {
+                Box::pin(async { Ok(true) })
+            }
+            fn perform_unlock<'a>(
+                &'a self,
+                deadline: Instant,
+                cancel_rx: &'a mut watch::Receiver<u64>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UnlockPerformOutcome> + Send + 'a>>
+            {
+                Box::pin(async move {
+                    let cur = self.active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    self.max_active.fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
+                    let call_idx = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let outcome = if call_idx == 0 {
+                        let script = format!("echo $$ > \"{}\"; sleep 30", self.pid_file.display());
+                        let res = crate::remote_desktop::ipc::run_unix_one_shot_command(
+                            std::ffi::OsStr::new("sh"),
+                            &[std::ffi::OsString::from("-c"), std::ffi::OsString::from(script)],
+                            None,
+                            deadline,
+                            cancel_rx,
+                        )
+                        .await;
+                        match res {
+                            Err(crate::remote_desktop::ipc::UnixOneShotError::CancelledAfterLaunch) => {
+                                UnlockPerformOutcome::AttemptedFailed("authority_revoked".to_string())
+                            }
+                            Err(crate::remote_desktop::ipc::UnixOneShotError::TimedOutAfterLaunch) => {
+                                UnlockPerformOutcome::AttemptedFailed("unlock_timeout".to_string())
+                            }
+                            _ => UnlockPerformOutcome::Dispatched,
+                        }
+                    } else {
+                        UnlockPerformOutcome::AlreadyUnlocked
+                    };
+                    self.active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    outcome
+                })
+            }
+        }
+
+        let dir = temp_unlock_state_dir("cancel-reap");
+        let pid_file = dir.join("child.pid");
+        let backend = Arc::new(RealChildUnlockBackend {
+            pid_file: pid_file.clone(),
+            active: std::sync::atomic::AtomicUsize::new(0),
+            max_active: std::sync::atomic::AtomicUsize::new(0),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut mgr_inner = ComputerUseManager::new();
+        mgr_inner.state_dir = Some(dir.clone());
+        mgr_inner.test_unlock_backend = Some(backend.clone());
+        let mgr = Arc::new(mgr_inner);
+
+        let (cancel_tx, cancel_rx1) = watch::channel(0u64);
+        let (_ok_tx, cancel_rx2) = watch::channel(0u64);
+
+        let m1 = Arc::clone(&mgr);
+        let h1 = tokio::spawn(async move {
+            m1.run_unlock_screen(Instant::now() + Duration::from_secs(10), cancel_rx1)
+                .await
+        });
+
+        // Wait until child pid is written so we know subprocess is alive & holding mutex
+        for _ in 0..100 {
+            if pid_file.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let pid_str = std::fs::read_to_string(&pid_file).expect("child pid should exist");
+        let child_pid: libc::pid_t = pid_str.trim().parse().unwrap();
+
+        // Spawn 2nd caller while 1st holds mutex; it must wait until 1st cancels + reaps child
+        let m2 = Arc::clone(&mgr);
+        let h2 = tokio::spawn(async move {
+            m2.run_unlock_screen(Instant::now() + Duration::from_secs(10), cancel_rx2)
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = cancel_tx.send(1);
+
+        let (r1, r2) = tokio::join!(h1, h2);
+        let r1 = r1.unwrap();
+        let r2 = r2.unwrap();
+        assert!(!r1.ok);
+        assert_eq!(r1.error.as_deref(), Some("authority_revoked"));
+        assert!(r2.ok, "follow-up call should succeed after mutex released: {:?}", r2.error);
+        assert_eq!(backend.max_active.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Verify cancelled child was actually killed & reaped
+        let alive = unsafe { libc::kill(child_pid, 0) } == 0;
+        assert!(!alive, "cancelled child pid {child_pid} must not survive");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unlock_screen_ledger_rollback_and_compensation_counterexamples() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = temp_unlock_state_dir("ledger-rollback-comp");
+        let native_dir = dir.join("native-aidesk");
+        std::fs::create_dir_all(&native_dir).unwrap();
+        std::fs::set_permissions(&native_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let my_uid = unsafe { libc::geteuid() };
+        let cfg = UnlockLedgerConfig {
+            native_ledger_dir: Some(native_dir.clone()),
+            native_uid: Some(my_uid),
+            native_expected_owner_uid: my_uid,
+        };
+        let native_file = native_dir.join(format!("ledger-{my_uid}"));
+        let mcp_file = unlock_attempts_file_path(&dir);
+
+        // Case 1a: Direct persist + restore when neither native file nor MCP file existed previously.
+        let snap0 = load_combined_unlock_attempt_snapshot(&dir, &cfg, 10_000).unwrap();
+        assert_eq!(snap0.effective_attempts, 0);
+        assert!(snap0.prev_native.is_none());
+        let receipt0 = persist_recorded_unlock_attempt(&dir, &cfg, &snap0, 10_000).unwrap();
+        assert!(native_file.exists(), "persist should create native ledger");
+        assert!(mcp_file.exists(), "persist should create MCP ledger");
+        restore_unlock_attempt_snapshot(&dir, &cfg, &receipt0).unwrap();
+        assert!(!native_file.exists(), "rollback must remove newly-created native ledger");
+        assert!(!mcp_file.exists(), "rollback must remove newly-created MCP ledger");
+        let after1 = load_combined_unlock_attempt_snapshot(&dir, &cfg, 10_001).unwrap();
+        assert_eq!(after1.effective_attempts, 0);
+
+        // Case 1b: Full flow NotAttempted + AlreadyUnlocked with configured native ledger leaves zero residue.
+        let mut mock_not_attempted = MockUnlockBackend::new(
+            vec![UnlockPlatformState::Locked],
+            Ok(true),
+            vec![UnlockPerformOutcome::NotAttempted("worker_not_launched".to_string())],
+        );
+        mock_not_attempted.ledger_cfg = cfg.clone();
+        let mut mgr_na = ComputerUseManager::new();
+        mgr_na.state_dir = Some(dir.clone());
+        mgr_na.test_unlock_backend = Some(Arc::new(mock_not_attempted));
+        let (_tx1, cancel_rx1) = watch::channel(0u64);
+        let res_na = Arc::new(mgr_na)
+            .run_unlock_screen(Instant::now() + Duration::from_secs(5), cancel_rx1)
+            .await;
+        assert!(!res_na.ok);
+        assert!(!native_file.exists(), "NotAttempted must remove newly-created native ledger");
+        assert!(!mcp_file.exists(), "NotAttempted must remove newly-created MCP ledger");
+
+        let mut mock_already = MockUnlockBackend::new(
+            vec![UnlockPlatformState::Locked],
+            Ok(true),
+            vec![UnlockPerformOutcome::AlreadyUnlocked],
+        );
+        mock_already.ledger_cfg = cfg.clone();
+        let mut mgr_au = ComputerUseManager::new();
+        mgr_au.state_dir = Some(dir.clone());
+        mgr_au.test_unlock_backend = Some(Arc::new(mock_already));
+        let (_tx2, cancel_rx2) = watch::channel(0u64);
+        let res_au = Arc::new(mgr_au)
+            .run_unlock_screen(Instant::now() + Duration::from_secs(5), cancel_rx2)
+            .await;
+        assert!(res_au.ok);
+        assert!(!native_file.exists(), "AlreadyUnlocked must remove newly-created native ledger");
+        assert!(!mcp_file.exists(), "AlreadyUnlocked must remove newly-created MCP ledger");
+
+        // Case 2: External concurrent native writer between persist and restore must NOT be clobbered.
+        save_macos_native_ledger(
+            &native_dir,
+            my_uid,
+            my_uid,
+            &NativeAutoUnlockLedgerRecord {
+                attempts: 1,
+                locked_out_until_ms: 0,
+                last_nonce: "n1".to_string(),
+            },
+        )
+        .unwrap();
+        let snap2 = load_combined_unlock_attempt_snapshot(&dir, &cfg, 20_000).unwrap();
+        assert_eq!(snap2.effective_attempts, 1);
+        let receipt2 = persist_recorded_unlock_attempt(&dir, &cfg, &snap2, 20_000).unwrap();
+        assert!(receipt2.native_written);
+        assert_eq!(receipt2.written_native_attempts, 2);
+        save_macos_native_ledger(
+            &native_dir,
+            my_uid,
+            my_uid,
+            &NativeAutoUnlockLedgerRecord {
+                attempts: 3,
+                locked_out_until_ms: 0,
+                last_nonce: "n-ext".to_string(),
+            },
+        )
+        .unwrap();
+        restore_unlock_attempt_snapshot(&dir, &cfg, &receipt2).unwrap();
+        let kept_native = load_macos_native_ledger_strict(&native_dir, my_uid, my_uid);
+        match kept_native {
+            LedgerLoadOutcome::Present(rec) => {
+                assert_eq!(rec.attempts, 3);
+                assert_eq!(rec.last_nonce, "n-ext");
+            }
+            other => panic!("expected external native ledger preserved, got {other:?}"),
+        }
+
+        // Case 3: Second-store write (MCP ledger) fails after native write succeeds -> native ledger compensated.
+        let _ = std::fs::remove_file(&native_file);
+        let _ = std::fs::remove_file(&mcp_file);
+        let decoy = dir.join("mcp-decoy.txt");
+        std::fs::write(&decoy, "decoy").unwrap();
+        symlink(&decoy, &mcp_file).unwrap();
+
+        // 3a: Prior native absent -> compensation removes newly-created native file.
+        let snap3a = CombinedUnlockAttemptSnapshot {
+            had_mcp_file: false,
+            prev_mcp: UnlockAttemptLedger::default(),
+            prev_native: None,
+            effective_attempts: 0,
+            effective_first_failure_ms: None,
+            is_locked_out: false,
+        };
+        let err3a = persist_recorded_unlock_attempt(&dir, &cfg, &snap3a, 30_000).unwrap_err();
+        assert!(err3a.contains("unlock_ledger_unsafe"), "unexpected err3a: {err3a}");
+        assert!(!native_file.exists(), "compensation must delete native file when prev_native=None");
+
+        // 3b: Prior native had attempts=1, nonce="n1" -> compensation restores prior record.
+        let prev_rec = NativeAutoUnlockLedgerRecord {
+            attempts: 1,
+            locked_out_until_ms: 0,
+            last_nonce: "n1".to_string(),
+        };
+        save_macos_native_ledger(&native_dir, my_uid, my_uid, &prev_rec).unwrap();
+        let snap3b = CombinedUnlockAttemptSnapshot {
+            had_mcp_file: false,
+            prev_mcp: UnlockAttemptLedger::default(),
+            prev_native: Some(prev_rec.clone()),
+            effective_attempts: 1,
+            effective_first_failure_ms: None,
+            is_locked_out: false,
+        };
+        let err3b = persist_recorded_unlock_attempt(&dir, &cfg, &snap3b, 30_001).unwrap_err();
+        assert!(err3b.contains("unlock_ledger_unsafe"), "unexpected err3b: {err3b}");
+        match load_macos_native_ledger_strict(&native_dir, my_uid, my_uid) {
+            LedgerLoadOutcome::Present(rec) => {
+                assert_eq!(rec.attempts, 1);
+                assert_eq!(rec.last_nonce, "n1");
+            }
+            other => panic!("expected native ledger compensated to n1, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unlock_screen_unreaped_reaper_retains_mutex_until_finished_and_not_launched_restores_count() {
+        struct ReaperHoldBackend {
+            active_execs: Arc<std::sync::atomic::AtomicUsize>,
+            max_active_execs: Arc<std::sync::atomic::AtomicUsize>,
+            perform_calls: Arc<std::sync::atomic::AtomicUsize>,
+            reaper_delay: Duration,
+            first_outcome: UnlockPerformOutcome,
+            probe_unlocked_after_first: bool,
+        }
+
+        impl TestUnlockBackend for ReaperHoldBackend {
+            fn probe_state<'a>(
+                &'a self,
+                _deadline: Instant,
+                _cancel_rx: &'a mut watch::Receiver<u64>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UnlockPlatformState> + Send + 'a>> {
+                let calls = self.perform_calls.load(std::sync::atomic::Ordering::SeqCst);
+                let unlocked = self.probe_unlocked_after_first && calls >= 1;
+                Box::pin(async move {
+                    if unlocked {
+                        UnlockPlatformState::Unlocked
+                    } else {
+                        UnlockPlatformState::Locked
+                    }
+                })
+            }
+
+            fn is_configured<'a>(
+                &'a self,
+                _deadline: Instant,
+                _cancel_rx: &'a mut watch::Receiver<u64>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>> {
+                Box::pin(async { Ok(true) })
+            }
+
+            fn perform_unlock<'a>(
+                &'a self,
+                _deadline: Instant,
+                _cancel_rx: &'a mut watch::Receiver<u64>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UnlockPerformOutcome> + Send + 'a>> {
+                Box::pin(async { UnlockPerformOutcome::AlreadyUnlocked })
+            }
+
+            fn perform_unlock_tracked<'a>(
+                &'a self,
+                _deadline: Instant,
+                _cancel_rx: &'a mut watch::Receiver<u64>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UnlockPerformResult> + Send + 'a>> {
+                let active_execs = Arc::clone(&self.active_execs);
+                let max_active_execs = Arc::clone(&self.max_active_execs);
+                let perform_calls = Arc::clone(&self.perform_calls);
+                let reaper_delay = self.reaper_delay;
+                let first_outcome = self.first_outcome.clone();
+                Box::pin(async move {
+                    let cur = active_execs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    max_active_execs.fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
+                    let idx = perform_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if idx == 0 {
+                        let reaper = tokio::spawn(async move {
+                            tokio::time::sleep(reaper_delay).await;
+                            active_execs.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        });
+                        UnlockPerformResult {
+                            outcome: first_outcome,
+                            reaper: Some(reaper),
+                        }
+                    } else {
+                        active_execs.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        UnlockPerformResult {
+                            outcome: UnlockPerformOutcome::AlreadyUnlocked,
+                            reaper: None,
+                        }
+                    }
+                })
+            }
+        }
+
+        // Case 1: AttemptedFailed with lingering reaper returns immediately while holding unlock_mutex until reaper completes.
+        let dir1 = temp_unlock_state_dir("reaper-hold-mutex");
+        let active1 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max1 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls1 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend1 = Arc::new(ReaperHoldBackend {
+            active_execs: Arc::clone(&active1),
+            max_active_execs: Arc::clone(&max1),
+            perform_calls: Arc::clone(&calls1),
+            reaper_delay: Duration::from_millis(180),
+            first_outcome: UnlockPerformOutcome::AttemptedFailed("unlock_timeout".to_string()),
+            probe_unlocked_after_first: false,
+        });
+        let mut mgr1_inner = ComputerUseManager::new();
+        mgr1_inner.state_dir = Some(dir1.clone());
+        mgr1_inner.test_unlock_backend = Some(backend1);
+        let mgr1 = Arc::new(mgr1_inner);
+        let (_tx1, cancel_rx1) = watch::channel(0u64);
+
+        let t0 = Instant::now();
+        let r1 = mgr1
+            .run_unlock_screen(t0 + Duration::from_secs(2), cancel_rx1.clone())
+            .await;
+        assert!(!r1.ok);
+        assert_eq!(r1.error.as_deref(), Some("unlock_timeout"));
+        assert!(
+            t0.elapsed() < Duration::from_millis(100),
+            "caller should not block on slow reaper handoff"
+        );
+        assert_eq!(active1.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Call 2 arrives immediately with 40ms budget while reaper holds mutex -> times out waiting on mutex without entering backend.
+        let r2 = mgr1
+            .run_unlock_screen(Instant::now() + Duration::from_millis(40), cancel_rx1.clone())
+            .await;
+        assert!(!r2.ok);
+        assert_eq!(r2.error.as_deref(), Some("unlock_timeout"));
+        assert_eq!(calls1.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Call 3 waits past reaper completion and runs with zero overlap.
+        let r3 = mgr1
+            .run_unlock_screen(Instant::now() + Duration::from_millis(800), cancel_rx1)
+            .await;
+        assert!(r3.ok, "call 3 should succeed after reaper releases mutex: {:?}", r3.error);
+        assert_eq!(calls1.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(max1.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir1);
+
+        // Case 2: NotAttempted with lingering reaper holds mutex AND restores attempt count (0 charges).
+        let dir2 = temp_unlock_state_dir("reaper-not-launched");
+        let active2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend2 = Arc::new(ReaperHoldBackend {
+            active_execs: Arc::clone(&active2),
+            max_active_execs: Arc::clone(&max2),
+            perform_calls: Arc::clone(&calls2),
+            reaper_delay: Duration::from_millis(150),
+            first_outcome: UnlockPerformOutcome::NotAttempted("unlock_timeout".to_string()),
+            probe_unlocked_after_first: true,
+        });
+        let mut mgr2_inner = ComputerUseManager::new();
+        mgr2_inner.state_dir = Some(dir2.clone());
+        mgr2_inner.test_unlock_backend = Some(backend2.clone());
+        let mgr2 = Arc::new(mgr2_inner);
+        let (_tx2, cancel_rx2) = watch::channel(0u64);
+
+        let na1 = mgr2
+            .run_unlock_screen(Instant::now() + Duration::from_secs(2), cancel_rx2.clone())
+            .await;
+        assert!(!na1.ok);
+        assert_eq!(na1.error.as_deref(), Some("unlock_timeout"));
+        assert_eq!(active2.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let na2 = mgr2
+            .run_unlock_screen(Instant::now() + Duration::from_millis(35), cancel_rx2.clone())
+            .await;
+        assert!(!na2.ok);
+        assert_eq!(na2.error.as_deref(), Some("unlock_timeout"));
+
+        let na3 = mgr2
+            .run_unlock_screen(Instant::now() + Duration::from_millis(800), cancel_rx2)
+            .await;
+        assert!(na3.ok, "follow-up should succeed after NotAttempted reaper finishes: {:?}", na3.error);
+        assert_eq!(max2.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let snap = load_combined_unlock_attempt_snapshot(
+            &dir2,
+            &backend2.ledger_config(),
+            now_unix_ms(),
+        )
+        .unwrap();
+        assert_eq!(snap.effective_attempts, 0, "NotAttempted must not charge attempts");
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[tokio::test]
+    async fn unlock_screen_windows_production_driver_process_lifecycle_counterexamples() {
+        use crate::remote_desktop::windows_session::{
+            run_windows_unlock_driver, UnlockAsyncChild, UnlockBlockingProcess, UnlockLaunchDriver,
+            UnlockPreparedSession,
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Mutex as StdMutex;
+
+        #[derive(Clone, Copy)]
+        enum FakeBlockingMode {
+            /// First wait times out, second post-terminate wait ALSO times out, exits only after `exit_ready` flips true.
+            DoubleWaitTimeoutDelayedExit,
+            /// `wait_exit_timeout` errors initially after launch until `exit_ready` flips true.
+            WaitErrorDelayedExit,
+            /// `wait_exit_timeout` ignores initial terminate and only confirms exit after `exit_ready` flips true (for outer cancel/timeout).
+            SlowCancelExit,
+            /// Succeeds immediately (follow-up call).
+            ImmediateAlreadyUnlocked,
+        }
+
+        struct FakeBlockingProcess {
+            mode: FakeBlockingMode,
+            exit_ready: Arc<AtomicBool>,
+            terminated: Arc<AtomicBool>,
+            active: Arc<AtomicUsize>,
+            dropped_alive: Arc<AtomicBool>,
+        }
+
+        impl UnlockBlockingProcess for FakeBlockingProcess {
+            fn terminate(&self) {
+                self.terminated.store(true, Ordering::SeqCst);
+            }
+
+            fn wait_exit_timeout(&self, _timeout_ms: u32) -> Result<Option<i32>, String> {
+                if self.exit_ready.load(Ordering::SeqCst) {
+                    if self.dropped_alive.swap(false, Ordering::SeqCst) {
+                        self.active.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    return Ok(Some(match self.mode {
+                        FakeBlockingMode::ImmediateAlreadyUnlocked => 20,
+                        _ => 1,
+                    }));
+                }
+                match self.mode {
+                    FakeBlockingMode::DoubleWaitTimeoutDelayedExit => Ok(None),
+                    FakeBlockingMode::WaitErrorDelayedExit => {
+                        Err("wait_worker_failed:injected".to_string())
+                    }
+                    FakeBlockingMode::SlowCancelExit => {
+                        std::thread::sleep(Duration::from_millis(25));
+                        Ok(None)
+                    }
+                    FakeBlockingMode::ImmediateAlreadyUnlocked => Ok(Some(20)),
+                }
+            }
+        }
+
+        struct FakePreparedSession {
+            mode: FakeBlockingMode,
+            exit_ready: Arc<AtomicBool>,
+            terminated: Arc<AtomicBool>,
+            active: Arc<AtomicUsize>,
+            max_active: Arc<AtomicUsize>,
+            spawn_calls: Arc<AtomicUsize>,
+        }
+
+        impl UnlockPreparedSession for FakePreparedSession {
+            fn spawn_worker(
+                self: Box<Self>,
+                _exe: &Path,
+                _flag: &str,
+            ) -> Result<Arc<dyn UnlockBlockingProcess>, String> {
+                self.spawn_calls.fetch_add(1, Ordering::SeqCst);
+                let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_active.fetch_max(cur, Ordering::SeqCst);
+                let proc_obj = Arc::new(FakeBlockingProcess {
+                    mode: self.mode,
+                    exit_ready: Arc::clone(&self.exit_ready),
+                    terminated: Arc::clone(&self.terminated),
+                    active: Arc::clone(&self.active),
+                    dropped_alive: Arc::new(AtomicBool::new(true)),
+                });
+                if matches!(self.mode, FakeBlockingMode::ImmediateAlreadyUnlocked) {
+                    self.exit_ready.store(true, Ordering::SeqCst);
+                }
+                Ok(proc_obj)
+            }
+        }
+
+        struct FakeFallbackChild {
+            fail_wait_until_ready: bool,
+            wait_err_calls: usize,
+            exit_ready: Arc<AtomicBool>,
+            active: Arc<AtomicUsize>,
+            alive: bool,
+            exit_code: i32,
+        }
+
+        impl UnlockAsyncChild for FakeFallbackChild {
+            fn start_kill(&mut self) {}
+
+            fn wait<'a>(
+                &'a mut self,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<i32, String>> + Send + 'a>> {
+                Box::pin(async move {
+                    if self.fail_wait_until_ready && !self.exit_ready.load(Ordering::SeqCst) {
+                        self.wait_err_calls += 1;
+                        return Err("unlock_worker_wait_failed:injected".to_string());
+                    }
+                    if self.alive {
+                        self.alive = false;
+                        self.active.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    Ok(self.exit_code)
+                })
+            }
+        }
+
+        enum FakeDriverBehavior {
+            PreparedBlocking {
+                modes: StdMutex<Vec<FakeBlockingMode>>,
+                prepare_release: Option<Arc<AtomicBool>>,
+                exit_ready: Arc<AtomicBool>,
+                terminated: Arc<AtomicBool>,
+            },
+            FallbackAsync {
+                fail_first_wait_only: bool,
+                exit_ready: Arc<AtomicBool>,
+            },
+        }
+
+        struct FakeDriver {
+            behavior: FakeDriverBehavior,
+            active: Arc<AtomicUsize>,
+            max_active: Arc<AtomicUsize>,
+            spawn_calls: Arc<AtomicUsize>,
+            backend_calls: Arc<AtomicUsize>,
+        }
+
+        impl UnlockLaunchDriver for FakeDriver {
+            fn prepare(&self) -> Result<Option<Box<dyn UnlockPreparedSession>>, String> {
+                match &self.behavior {
+                    FakeDriverBehavior::PreparedBlocking {
+                        modes,
+                        prepare_release,
+                        exit_ready,
+                        terminated,
+                    } => {
+                        if let Some(rel) = prepare_release {
+                            while !rel.load(Ordering::SeqCst) {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                        }
+                        let mut q = modes.lock().unwrap();
+                        let mode = if q.is_empty() {
+                            FakeBlockingMode::ImmediateAlreadyUnlocked
+                        } else {
+                            q.remove(0)
+                        };
+                        Ok(Some(Box::new(FakePreparedSession {
+                            mode,
+                            exit_ready: Arc::clone(exit_ready),
+                            terminated: Arc::clone(terminated),
+                            active: Arc::clone(&self.active),
+                            max_active: Arc::clone(&self.max_active),
+                            spawn_calls: Arc::clone(&self.spawn_calls),
+                        })))
+                    }
+                    FakeDriverBehavior::FallbackAsync { .. } => Ok(None),
+                }
+            }
+
+            fn spawn_fallback(
+                &self,
+                _exe: &Path,
+                _flag: &str,
+            ) -> Result<Box<dyn UnlockAsyncChild>, String> {
+                match &self.behavior {
+                    FakeDriverBehavior::FallbackAsync {
+                        fail_first_wait_only,
+                        exit_ready,
+                    } => {
+                        let idx = self.spawn_calls.fetch_add(1, Ordering::SeqCst);
+                        let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                        self.max_active.fetch_max(cur, Ordering::SeqCst);
+                        Ok(Box::new(FakeFallbackChild {
+                            fail_wait_until_ready: *fail_first_wait_only && idx == 0,
+                            wait_err_calls: 0,
+                            exit_ready: Arc::clone(exit_ready),
+                            active: Arc::clone(&self.active),
+                            alive: true,
+                            exit_code: if idx == 0 { 1 } else { 20 },
+                        }))
+                    }
+                    FakeDriverBehavior::PreparedBlocking { .. } => {
+                        Err("unexpected_fallback".to_string())
+                    }
+                }
+            }
+        }
+
+        struct ProductionDriverUnlockBackend {
+            driver: Arc<FakeDriver>,
+            reap_grace: Duration,
+        }
+
+        impl TestUnlockBackend for ProductionDriverUnlockBackend {
+            fn probe_state<'a>(
+                &'a self,
+                _deadline: Instant,
+                _cancel_rx: &'a mut watch::Receiver<u64>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UnlockPlatformState> + Send + 'a>> {
+                Box::pin(async { UnlockPlatformState::Locked })
+            }
+
+            fn is_configured<'a>(
+                &'a self,
+                _deadline: Instant,
+                _cancel_rx: &'a mut watch::Receiver<u64>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>> {
+                Box::pin(async { Ok(true) })
+            }
+
+            fn perform_unlock<'a>(
+                &'a self,
+                _deadline: Instant,
+                _cancel_rx: &'a mut watch::Receiver<u64>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UnlockPerformOutcome> + Send + 'a>> {
+                Box::pin(async { UnlockPerformOutcome::AlreadyUnlocked })
+            }
+
+            fn perform_unlock_tracked<'a>(
+                &'a self,
+                deadline: Instant,
+                cancel_rx: &'a mut watch::Receiver<u64>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UnlockPerformResult> + Send + 'a>> {
+                let driver = Arc::clone(&self.driver);
+                let reap_grace = self.reap_grace;
+                driver.backend_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    let run = run_windows_unlock_driver(
+                        driver,
+                        Path::new("worker.exe"),
+                        "--perform-auto-unlock",
+                        deadline,
+                        cancel_rx,
+                        reap_grace,
+                    )
+                    .await;
+                    map_windows_perform_run_to_result(run)
+                })
+            }
+        }
+
+        // 1. SystemSession: second wait_exit_timeout(inline) still times out -> charges 1 attempt and holds mutex until delayed exit confirms.
+        {
+            let dir = temp_unlock_state_dir("win-drv-double-timeout");
+            let exit_ready = Arc::new(AtomicBool::new(false));
+            let terminated = Arc::new(AtomicBool::new(false));
+            let driver = Arc::new(FakeDriver {
+                behavior: FakeDriverBehavior::PreparedBlocking {
+                    modes: StdMutex::new(vec![
+                        FakeBlockingMode::DoubleWaitTimeoutDelayedExit,
+                        FakeBlockingMode::ImmediateAlreadyUnlocked,
+                    ]),
+                    prepare_release: None,
+                    exit_ready: Arc::clone(&exit_ready),
+                    terminated: Arc::clone(&terminated),
+                },
+                active: Arc::new(AtomicUsize::new(0)),
+                max_active: Arc::new(AtomicUsize::new(0)),
+                spawn_calls: Arc::new(AtomicUsize::new(0)),
+                backend_calls: Arc::new(AtomicUsize::new(0)),
+            });
+            let backend = Arc::new(ProductionDriverUnlockBackend {
+                driver: Arc::clone(&driver),
+                reap_grace: Duration::from_millis(20),
+            });
+            let mut mgr_inner = ComputerUseManager::new();
+            mgr_inner.state_dir = Some(dir.clone());
+            mgr_inner.test_unlock_backend = Some(backend);
+            let mgr = Arc::new(mgr_inner);
+            let (_tx, cancel_rx) = watch::channel(0u64);
+
+            let r1 = mgr
+                .run_unlock_screen(Instant::now() + Duration::from_secs(2), cancel_rx.clone())
+                .await;
+            assert!(!r1.ok);
+            assert_eq!(r1.error.as_deref(), Some("unlock_timeout"));
+            assert!(terminated.load(Ordering::SeqCst));
+            assert_eq!(driver.active.load(Ordering::SeqCst), 1, "process still live while caller returns");
+
+            // While process exit is unconfirmed, overlapping request fails waiting on mutex without touching backend.
+            let r2 = mgr
+                .run_unlock_screen(Instant::now() + Duration::from_millis(45), cancel_rx.clone())
+                .await;
+            assert!(!r2.ok);
+            assert_eq!(r2.error.as_deref(), Some("unlock_timeout"));
+            assert_eq!(driver.backend_calls.load(Ordering::SeqCst), 1);
+
+            let snap_mid = load_combined_unlock_attempt_snapshot(
+                &dir,
+                &UnlockLedgerConfig {
+                    native_ledger_dir: None,
+                    native_uid: None,
+                    native_expected_owner_uid: 0,
+                },
+                now_unix_ms(),
+            )
+            .unwrap();
+            assert_eq!(snap_mid.effective_attempts, 1, "post-launch timeout must keep charge");
+
+            // Confirm process exit after delay -> follow-up request runs with zero overlap.
+            let er = Arc::clone(&exit_ready);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                er.store(true, Ordering::SeqCst);
+            });
+            let r3 = mgr
+                .run_unlock_screen(Instant::now() + Duration::from_secs(2), cancel_rx)
+                .await;
+            assert!(r3.ok, "follow-up should succeed once reaper confirms exit: {:?}", r3.error);
+            assert_eq!(driver.max_active.load(Ordering::SeqCst), 1);
+            assert_eq!(driver.backend_calls.load(Ordering::SeqCst), 2);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 2. SystemSession: wait_exit_timeout returns Err after launch -> never rolls back as NotAttempted AND holds mutex until confirmed exit.
+        {
+            let dir = temp_unlock_state_dir("win-drv-wait-err");
+            let exit_ready = Arc::new(AtomicBool::new(false));
+            let terminated = Arc::new(AtomicBool::new(false));
+            let driver = Arc::new(FakeDriver {
+                behavior: FakeDriverBehavior::PreparedBlocking {
+                    modes: StdMutex::new(vec![
+                        FakeBlockingMode::WaitErrorDelayedExit,
+                        FakeBlockingMode::ImmediateAlreadyUnlocked,
+                    ]),
+                    prepare_release: None,
+                    exit_ready: Arc::clone(&exit_ready),
+                    terminated: Arc::clone(&terminated),
+                },
+                active: Arc::new(AtomicUsize::new(0)),
+                max_active: Arc::new(AtomicUsize::new(0)),
+                spawn_calls: Arc::new(AtomicUsize::new(0)),
+                backend_calls: Arc::new(AtomicUsize::new(0)),
+            });
+            let backend = Arc::new(ProductionDriverUnlockBackend {
+                driver: Arc::clone(&driver),
+                reap_grace: Duration::from_millis(20),
+            });
+            let mut mgr_inner = ComputerUseManager::new();
+            mgr_inner.state_dir = Some(dir.clone());
+            mgr_inner.test_unlock_backend = Some(backend);
+            let mgr = Arc::new(mgr_inner);
+            let (_tx, cancel_rx) = watch::channel(0u64);
+
+            let r1 = mgr
+                .run_unlock_screen(Instant::now() + Duration::from_secs(2), cancel_rx.clone())
+                .await;
+            assert!(!r1.ok);
+            assert_eq!(r1.error.as_deref(), Some("wait_worker_failed:injected"));
+            assert_eq!(driver.active.load(Ordering::SeqCst), 1);
+
+            let r2 = mgr
+                .run_unlock_screen(Instant::now() + Duration::from_millis(45), cancel_rx.clone())
+                .await;
+            assert!(!r2.ok);
+            assert_eq!(r2.error.as_deref(), Some("unlock_timeout"));
+            assert_eq!(driver.backend_calls.load(Ordering::SeqCst), 1);
+
+            let snap_err = load_combined_unlock_attempt_snapshot(
+                &dir,
+                &UnlockLedgerConfig {
+                    native_ledger_dir: None,
+                    native_uid: None,
+                    native_expected_owner_uid: 0,
+                },
+                now_unix_ms(),
+            )
+            .unwrap();
+            assert_eq!(
+                snap_err.effective_attempts, 1,
+                "post-launch wait error must NOT be rolled back"
+            );
+
+            let er = Arc::clone(&exit_ready);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                er.store(true, Ordering::SeqCst);
+            });
+            let r3 = mgr
+                .run_unlock_screen(Instant::now() + Duration::from_secs(2), cancel_rx)
+                .await;
+            assert!(r3.ok, "{:?}", r3.error);
+            assert_eq!(driver.max_active.load(Ordering::SeqCst), 1);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 3. Fallback async branch: child.wait() Err after spawn -> FailedAfterLaunch (not rolled back), and holds mutex while reap is delayed.
+        {
+            let dir = temp_unlock_state_dir("win-drv-fallback-wait-err");
+            let exit_ready = Arc::new(AtomicBool::new(false));
+            let driver = Arc::new(FakeDriver {
+                behavior: FakeDriverBehavior::FallbackAsync {
+                    fail_first_wait_only: true,
+                    exit_ready: Arc::clone(&exit_ready),
+                },
+                active: Arc::new(AtomicUsize::new(0)),
+                max_active: Arc::new(AtomicUsize::new(0)),
+                spawn_calls: Arc::new(AtomicUsize::new(0)),
+                backend_calls: Arc::new(AtomicUsize::new(0)),
+            });
+            let backend = Arc::new(ProductionDriverUnlockBackend {
+                driver: Arc::clone(&driver),
+                reap_grace: Duration::from_millis(20),
+            });
+            let mut mgr_inner = ComputerUseManager::new();
+            mgr_inner.state_dir = Some(dir.clone());
+            mgr_inner.test_unlock_backend = Some(backend);
+            let mgr = Arc::new(mgr_inner);
+            let (_tx, cancel_rx) = watch::channel(0u64);
+
+            let r1 = mgr
+                .run_unlock_screen(Instant::now() + Duration::from_secs(2), cancel_rx.clone())
+                .await;
+            assert!(!r1.ok);
+            assert_eq!(r1.error.as_deref(), Some("unlock_worker_wait_failed:injected"));
+            assert_eq!(driver.active.load(Ordering::SeqCst), 1);
+
+            let r2 = mgr
+                .run_unlock_screen(Instant::now() + Duration::from_millis(45), cancel_rx.clone())
+                .await;
+            assert!(!r2.ok);
+            assert_eq!(r2.error.as_deref(), Some("unlock_timeout"));
+            assert_eq!(driver.backend_calls.load(Ordering::SeqCst), 1);
+
+            let snap_fb = load_combined_unlock_attempt_snapshot(
+                &dir,
+                &UnlockLedgerConfig {
+                    native_ledger_dir: None,
+                    native_uid: None,
+                    native_expected_owner_uid: 0,
+                },
+                now_unix_ms(),
+            )
+            .unwrap();
+            assert_eq!(snap_fb.effective_attempts, 1, "fallback post-launch wait error must charge 1");
+
+            let er = Arc::clone(&exit_ready);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                er.store(true, Ordering::SeqCst);
+            });
+            let r3 = mgr
+                .run_unlock_screen(Instant::now() + Duration::from_secs(2), cancel_rx)
+                .await;
+            assert!(r3.ok, "{:?}", r3.error);
+            assert_eq!(driver.max_active.load(Ordering::SeqCst), 1);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 4. Outer cancel while SystemSession worker ignores terminate past REAP_GRACE -> holds mutex until confirmed exit and charges 1 attempt.
+        {
+            let dir = temp_unlock_state_dir("win-drv-delayed-cancel");
+            let exit_ready = Arc::new(AtomicBool::new(false));
+            let terminated = Arc::new(AtomicBool::new(false));
+            let driver = Arc::new(FakeDriver {
+                behavior: FakeDriverBehavior::PreparedBlocking {
+                    modes: StdMutex::new(vec![
+                        FakeBlockingMode::SlowCancelExit,
+                        FakeBlockingMode::ImmediateAlreadyUnlocked,
+                    ]),
+                    prepare_release: None,
+                    exit_ready: Arc::clone(&exit_ready),
+                    terminated: Arc::clone(&terminated),
+                },
+                active: Arc::new(AtomicUsize::new(0)),
+                max_active: Arc::new(AtomicUsize::new(0)),
+                spawn_calls: Arc::new(AtomicUsize::new(0)),
+                backend_calls: Arc::new(AtomicUsize::new(0)),
+            });
+            let backend = Arc::new(ProductionDriverUnlockBackend {
+                driver: Arc::clone(&driver),
+                reap_grace: Duration::from_millis(20),
+            });
+            let mut mgr_inner = ComputerUseManager::new();
+            mgr_inner.state_dir = Some(dir.clone());
+            mgr_inner.test_unlock_backend = Some(backend);
+            let mgr = Arc::new(mgr_inner);
+            let (cancel_tx, cancel_rx1) = watch::channel(0u64);
+            let (_tx2, cancel_rx2) = watch::channel(0u64);
+
+            let m1 = Arc::clone(&mgr);
+            let h1 = tokio::spawn(async move {
+                m1.run_unlock_screen(Instant::now() + Duration::from_secs(5), cancel_rx1)
+                    .await
+            });
+            for _ in 0..100 {
+                if driver.spawn_calls.load(Ordering::SeqCst) > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let _ = cancel_tx.send(1);
+            let r1 = h1.await.unwrap();
+            assert!(!r1.ok);
+            assert_eq!(r1.error.as_deref(), Some("authority_revoked"));
+            assert_eq!(driver.active.load(Ordering::SeqCst), 1);
+
+            let r2 = mgr
+                .run_unlock_screen(Instant::now() + Duration::from_millis(45), cancel_rx2.clone())
+                .await;
+            assert!(!r2.ok);
+            assert_eq!(r2.error.as_deref(), Some("unlock_timeout"));
+            assert_eq!(driver.backend_calls.load(Ordering::SeqCst), 1);
+
+            let er = Arc::clone(&exit_ready);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                er.store(true, Ordering::SeqCst);
+            });
+            let r3 = mgr
+                .run_unlock_screen(Instant::now() + Duration::from_secs(2), cancel_rx2)
+                .await;
+            assert!(r3.ok, "{:?}", r3.error);
+            assert_eq!(driver.max_active.load(Ordering::SeqCst), 1);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 5. Queued cancel before spawn (prepare delayed behind flag) -> NotLaunched, never spawns, rolls back attempt count to 0.
+        {
+            let dir = temp_unlock_state_dir("win-drv-queued-cancel");
+            let prepare_release = Arc::new(AtomicBool::new(false));
+            let exit_ready = Arc::new(AtomicBool::new(true));
+            let terminated = Arc::new(AtomicBool::new(false));
+            let driver = Arc::new(FakeDriver {
+                behavior: FakeDriverBehavior::PreparedBlocking {
+                    modes: StdMutex::new(vec![FakeBlockingMode::ImmediateAlreadyUnlocked]),
+                    prepare_release: Some(Arc::clone(&prepare_release)),
+                    exit_ready,
+                    terminated,
+                },
+                active: Arc::new(AtomicUsize::new(0)),
+                max_active: Arc::new(AtomicUsize::new(0)),
+                spawn_calls: Arc::new(AtomicUsize::new(0)),
+                backend_calls: Arc::new(AtomicUsize::new(0)),
+            });
+            let backend = Arc::new(ProductionDriverUnlockBackend {
+                driver: Arc::clone(&driver),
+                reap_grace: Duration::from_millis(20),
+            });
+            let mut mgr_inner = ComputerUseManager::new();
+            mgr_inner.state_dir = Some(dir.clone());
+            mgr_inner.test_unlock_backend = Some(backend);
+            let mgr = Arc::new(mgr_inner);
+            let (cancel_tx, cancel_rx) = watch::channel(0u64);
+
+            let m1 = Arc::clone(&mgr);
+            let h1 = tokio::spawn(async move {
+                m1.run_unlock_screen(Instant::now() + Duration::from_secs(5), cancel_rx)
+                    .await
+            });
+            for _ in 0..100 {
+                if driver.backend_calls.load(Ordering::SeqCst) > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let _ = cancel_tx.send(1);
+            let r1 = h1.await.unwrap();
+            assert!(!r1.ok);
+            assert_eq!(r1.error.as_deref(), Some("authority_revoked"));
+
+            // Prepare handle still unwinding -> follow-up call must still wait on unlock_mutex
+            let (_tx2, cancel_rx2) = watch::channel(0u64);
+            let r2 = mgr
+                .run_unlock_screen(Instant::now() + Duration::from_millis(45), cancel_rx2.clone())
+                .await;
+            assert!(!r2.ok);
+            assert_eq!(r2.error.as_deref(), Some("unlock_timeout"));
+
+            prepare_release.store(true, Ordering::SeqCst);
+            let r3 = mgr
+                .run_unlock_screen(Instant::now() + Duration::from_secs(2), cancel_rx2)
+                .await;
+            assert!(r3.ok, "follow-up should succeed once prepare reaper finishes: {:?}", r3.error);
+            assert_eq!(driver.spawn_calls.load(Ordering::SeqCst), 1, "only r3 should spawn, never cancelled r1");
+            let snap_q = load_combined_unlock_attempt_snapshot(
+                &dir,
+                &UnlockLedgerConfig {
+                    native_ledger_dir: None,
+                    native_uid: None,
+                    native_expected_owner_uid: 0,
+                },
+                now_unix_ms(),
+            )
+            .unwrap();
+            assert_eq!(
+                snap_q.effective_attempts, 0,
+                "queued cancel before spawn must roll back attempt count"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

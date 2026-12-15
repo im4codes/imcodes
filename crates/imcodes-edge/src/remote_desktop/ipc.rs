@@ -798,6 +798,388 @@ pub(crate) async fn resolve_macos_root_session_with(
         .map(MacosLaunchSessionContext::RootAquaUser)
 }
 
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) fn build_macos_one_shot_command(
+    exe: &Path,
+    arg: &str,
+    session: &MacosLaunchSessionContext,
+) -> Result<(OsString, Vec<OsString>), String> {
+    match session {
+        MacosLaunchSessionContext::NonRoot { .. } => {
+            Ok((exe.as_os_str().to_os_string(), vec![OsString::from(arg)]))
+        }
+        MacosLaunchSessionContext::RootAquaUser(user) => Ok((
+            OsString::from(MACOS_LAUNCHCTL_PATH),
+            vec![
+                OsString::from("asuser"),
+                OsString::from(user.uid.to_string()),
+                OsString::from(MACOS_SUDO_PATH),
+                OsString::from("-n"),
+                OsString::from("-u"),
+                OsString::from(&user.name),
+                OsString::from(MACOS_ENV_PATH),
+                OsString::from(format!("HOME={}", user.home)),
+                OsString::from(format!("TMPDIR={}", user.temp_dir)),
+                exe.as_os_str().to_os_string(),
+                OsString::from(arg),
+            ],
+        )),
+        MacosLaunchSessionContext::GlobalBootstrap { .. } => {
+            Err("auto_unlock_session_inactive".to_string())
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) struct ZeroizingSecretBytes {
+    bytes: Vec<u8>,
+    #[cfg(test)]
+    zeroize_observer: Option<std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>>,
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+impl ZeroizingSecretBytes {
+    pub(crate) fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            #[cfg(test)]
+            zeroize_observer: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_zeroize_observer(
+        &mut self,
+        observer: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+    ) {
+        self.zeroize_observer = Some(observer);
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ZeroizingSecretBytes {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.bytes);
+        #[cfg(test)]
+        if let Some(observer) = self.zeroize_observer.take() {
+            *observer.lock().unwrap() = Some(self.bytes.clone());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MacosOneShotOutput {
+    pub status_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UnixOneShotError {
+    NotLaunched(String),
+    CancelledAfterLaunch,
+    TimedOutAfterLaunch,
+    FailedAfterLaunch(String),
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+async fn wait_one_shot_cancel_changed(cancel_rx: &mut watch::Receiver<u64>) {
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return;
+    }
+    if cancel_rx.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) struct UnixOneShotRunResult {
+    pub output: Result<MacosOneShotOutput, UnixOneShotError>,
+    pub reaper: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+async fn reap_unix_child_or_handoff(
+    mut child: tokio::process::Child,
+    reap_grace: Duration,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let _ = child.start_kill();
+    if !reap_grace.is_zero() {
+        if let Ok(Ok(_)) = tokio::time::timeout(reap_grace, child.wait()).await {
+            return None;
+        }
+    }
+    Some(tokio::spawn(async move {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }))
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) async fn run_unix_one_shot_command(
+    program: &OsStr,
+    args: &[OsString],
+    stdin_secret: Option<ZeroizingSecretBytes>,
+    deadline: std::time::Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> Result<MacosOneShotOutput, UnixOneShotError> {
+    run_unix_one_shot_command_tracked(
+        program,
+        args,
+        stdin_secret,
+        deadline,
+        cancel_rx,
+        Duration::from_secs(3),
+    )
+    .await
+    .output
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) async fn run_unix_one_shot_command_tracked(
+    program: &OsStr,
+    args: &[OsString],
+    mut stdin_secret: Option<ZeroizingSecretBytes>,
+    deadline: std::time::Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+    reap_grace: Duration,
+) -> UnixOneShotRunResult {
+    use tokio::io::AsyncReadExt;
+
+    if cancel_rx.has_changed().unwrap_or(false) {
+        drop(stdin_secret.take());
+        return UnixOneShotRunResult {
+            output: Err(UnixOneShotError::NotLaunched("authority_revoked".to_string())),
+            reaper: None,
+        };
+    }
+    if std::time::Instant::now() >= deadline {
+        drop(stdin_secret.take());
+        return UnixOneShotRunResult {
+            output: Err(UnixOneShotError::NotLaunched("unlock_timeout".to_string())),
+            reaper: None,
+        };
+    }
+
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if stdin_secret.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            drop(stdin_secret.take());
+            return UnixOneShotRunResult {
+                output: Err(UnixOneShotError::NotLaunched(format!(
+                    "macos_one_shot_spawn_failed:{e}"
+                ))),
+                reaper: None,
+            };
+        }
+    };
+
+    if let Some(secret_bytes) = stdin_secret.take() {
+        if let Some(mut stdin) = child.stdin.take() {
+            let write_fut = async {
+                stdin.write_all(secret_bytes.as_bytes()).await?;
+                stdin.shutdown().await
+            };
+            let tokio_deadline = Instant::from_std(deadline);
+            let outcome = tokio::select! {
+                _ = wait_one_shot_cancel_changed(cancel_rx) => {
+                    drop(secret_bytes);
+                    drop(stdin);
+                    let reaper = reap_unix_child_or_handoff(child, reap_grace).await;
+                    return UnixOneShotRunResult {
+                        output: Err(UnixOneShotError::CancelledAfterLaunch),
+                        reaper,
+                    };
+                }
+                _ = tokio::time::sleep_until(tokio_deadline) => {
+                    drop(secret_bytes);
+                    drop(stdin);
+                    let reaper = reap_unix_child_or_handoff(child, reap_grace).await;
+                    return UnixOneShotRunResult {
+                        output: Err(UnixOneShotError::TimedOutAfterLaunch),
+                        reaper,
+                    };
+                }
+                res = write_fut => res,
+            };
+            drop(secret_bytes);
+            drop(stdin);
+            if let Err(e) = outcome {
+                let reaper = reap_unix_child_or_handoff(child, reap_grace).await;
+                return UnixOneShotRunResult {
+                    output: Err(UnixOneShotError::FailedAfterLaunch(format!(
+                        "macos_one_shot_stdin_failed:{e}"
+                    ))),
+                    reaper,
+                };
+            }
+        } else {
+            drop(secret_bytes);
+            let reaper = reap_unix_child_or_handoff(child, reap_grace).await;
+            return UnixOneShotRunResult {
+                output: Err(UnixOneShotError::FailedAfterLaunch(
+                    "macos_one_shot_stdin_missing".to_string(),
+                )),
+                reaper,
+            };
+        }
+    }
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(out) = stdout_pipe {
+            let _ = out.take(64 * 1024).read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(err) = stderr_pipe {
+            let _ = err.take(64 * 1024).read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
+    let status = tokio::select! {
+        _ = wait_one_shot_cancel_changed(cancel_rx) => {
+            stdout_task.abort();
+            stderr_task.abort();
+            let reaper = reap_unix_child_or_handoff(child, reap_grace).await;
+            return UnixOneShotRunResult {
+                output: Err(UnixOneShotError::CancelledAfterLaunch),
+                reaper,
+            };
+        }
+        _ = tokio::time::sleep_until(Instant::from_std(deadline)) => {
+            stdout_task.abort();
+            stderr_task.abort();
+            let reaper = reap_unix_child_or_handoff(child, reap_grace).await;
+            return UnixOneShotRunResult {
+                output: Err(UnixOneShotError::TimedOutAfterLaunch),
+                reaper,
+            };
+        }
+        res = child.wait() => match res {
+            Ok(s) => s,
+            Err(e) => {
+                stdout_task.abort();
+                stderr_task.abort();
+                let reaper = reap_unix_child_or_handoff(child, reap_grace).await;
+                return UnixOneShotRunResult {
+                    output: Err(UnixOneShotError::FailedAfterLaunch(format!("macos_one_shot_wait_failed:{e}"))),
+                    reaper,
+                };
+            }
+        }
+    };
+    let stdout_bytes = stdout_task.await.unwrap_or_default();
+    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    UnixOneShotRunResult {
+        output: Ok(MacosOneShotOutput {
+            status_code: status.code().unwrap_or(1),
+            stdout: String::from_utf8_lossy(&stdout_bytes).trim().to_string(),
+            stderr: String::from_utf8_lossy(&stderr_bytes).trim().to_string(),
+        }),
+        reaper: None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn run_macos_worker_one_shot(
+    exe: &Path,
+    arg: &str,
+    stdin_secret: Option<ZeroizingSecretBytes>,
+    deadline: std::time::Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> UnixOneShotRunResult {
+    if cancel_rx.has_changed().unwrap_or(false) {
+        drop(stdin_secret);
+        return UnixOneShotRunResult {
+            output: Err(UnixOneShotError::NotLaunched("authority_revoked".to_string())),
+            reaper: None,
+        };
+    }
+    if std::time::Instant::now() >= deadline {
+        drop(stdin_secret);
+        return UnixOneShotRunResult {
+            output: Err(UnixOneShotError::NotLaunched("unlock_timeout".to_string())),
+            reaper: None,
+        };
+    }
+    let session = tokio::select! {
+        _ = wait_one_shot_cancel_changed(cancel_rx) => {
+            drop(stdin_secret);
+            return UnixOneShotRunResult {
+                output: Err(UnixOneShotError::NotLaunched("authority_revoked".to_string())),
+                reaper: None,
+            };
+        }
+        _ = tokio::time::sleep_until(Instant::from_std(deadline)) => {
+            drop(stdin_secret);
+            return UnixOneShotRunResult {
+                output: Err(UnixOneShotError::NotLaunched("unlock_timeout".to_string())),
+                reaper: None,
+            };
+        }
+        res = resolve_macos_launch_session_context() => match res {
+            Ok(s) => s,
+            Err(e) => {
+                drop(stdin_secret);
+                return UnixOneShotRunResult {
+                    output: Err(UnixOneShotError::NotLaunched(e)),
+                    reaper: None,
+                };
+            }
+        }
+    };
+    let (program, args) = match build_macos_one_shot_command(exe, arg, &session) {
+        Ok(pair) => pair,
+        Err(e) => {
+            drop(stdin_secret);
+            return UnixOneShotRunResult {
+                output: Err(UnixOneShotError::NotLaunched(e)),
+                reaper: None,
+            };
+        }
+    };
+    run_unix_one_shot_command_tracked(
+        &program,
+        &args,
+        stdin_secret,
+        deadline,
+        cancel_rx,
+        Duration::from_secs(3),
+    )
+    .await
+}
+
 #[cfg(target_os = "macos")]
 async fn resolve_macos_launch_session_context() -> Result<MacosLaunchSessionContext, String> {
     use std::os::unix::fs::MetadataExt;
@@ -3187,7 +3569,7 @@ struct MacosUnlockReplyEnvelope {
     secret: String,
 }
 
-fn zeroize_bytes(buf: &mut [u8]) {
+pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         unsafe {
             std::ptr::write_volatile(b, 0);
@@ -3239,30 +3621,24 @@ fn open_trusted_unlock_dir(unlock_dir: &Path, expected_uid: u32) -> Option<UnixF
 }
 
 #[cfg(unix)]
-pub fn read_macos_unlock_secret(unlock_dir: &Path, reveal: bool) -> (bool, String) {
+pub(crate) fn read_macos_unlock_secret_bytes(unlock_dir: &Path) -> Option<ZeroizingSecretBytes> {
     use std::ffi::CString;
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::io::FromRawFd;
 
     let euid = unsafe { libc::geteuid() };
-    let Some(dir_fd) = open_trusted_unlock_dir(unlock_dir, euid) else {
-        return (false, String::new());
-    };
+    let dir_fd = open_trusted_unlock_dir(unlock_dir, euid)?;
     let secret_path = unlock_dir.join(MACOS_UNLOCK_SECRET_FILE);
-    let Ok(f_meta) = std::fs::symlink_metadata(&secret_path) else {
-        return (false, String::new());
-    };
+    let f_meta = std::fs::symlink_metadata(&secret_path).ok()?;
     if f_meta.file_type().is_symlink()
         || !f_meta.is_file()
         || f_meta.uid() != euid
         || (f_meta.mode() & 0o077) != 0
     {
-        return (false, String::new());
+        return None;
     }
-    let Ok(c_name) = CString::new(MACOS_UNLOCK_SECRET_FILE) else {
-        return (false, String::new());
-    };
+    let c_name = CString::new(MACOS_UNLOCK_SECRET_FILE).ok()?;
     let file_fd = unsafe {
         libc::openat(
             dir_fd.0,
@@ -3271,12 +3647,12 @@ pub fn read_macos_unlock_secret(unlock_dir: &Path, reveal: bool) -> (bool, Strin
         )
     };
     if file_fd < 0 {
-        return (false, String::new());
+        return None;
     }
     let mut file = unsafe { std::fs::File::from_raw_fd(file_fd) };
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(file_fd, &mut st) } != 0 {
-        return (false, String::new());
+        return None;
     }
     if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
         || st.st_uid != euid
@@ -3284,7 +3660,7 @@ pub fn read_macos_unlock_secret(unlock_dir: &Path, reveal: bool) -> (bool, Strin
         || st.st_size <= 0
         || st.st_size > MACOS_UNLOCK_SECRET_MAX_BYTES as libc::off_t
     {
-        return (false, String::new());
+        return None;
     }
     let mut raw = Vec::with_capacity((st.st_size as usize).min(MACOS_UNLOCK_SECRET_MAX_BYTES) + 1);
     if (&mut file)
@@ -3293,24 +3669,32 @@ pub fn read_macos_unlock_secret(unlock_dir: &Path, reveal: bool) -> (bool, Strin
         .is_err()
     {
         zeroize_bytes(&mut raw);
-        return (false, String::new());
+        return None;
     }
     if raw.is_empty() || raw.len() > MACOS_UNLOCK_SECRET_MAX_BYTES {
         zeroize_bytes(&mut raw);
-        return (false, String::new());
+        return None;
     }
-    let res = match std::str::from_utf8(&raw) {
-        Ok(s) if is_acceptable_macos_unlock_secret(s) => {
-            if reveal {
-                (true, URL_SAFE_NO_PAD.encode(s.as_bytes()))
-            } else {
-                (true, String::new())
-            }
-        }
-        _ => (false, String::new()),
+    let valid = std::str::from_utf8(&raw)
+        .ok()
+        .is_some_and(is_acceptable_macos_unlock_secret);
+    if !valid {
+        zeroize_bytes(&mut raw);
+        return None;
+    }
+    Some(ZeroizingSecretBytes::new(raw))
+}
+
+#[cfg(unix)]
+pub fn read_macos_unlock_secret(unlock_dir: &Path, reveal: bool) -> (bool, String) {
+    let Some(raw) = read_macos_unlock_secret_bytes(unlock_dir) else {
+        return (false, String::new());
     };
-    zeroize_bytes(&mut raw);
-    res
+    if reveal {
+        (true, URL_SAFE_NO_PAD.encode(raw.as_bytes()))
+    } else {
+        (true, String::new())
+    }
 }
 
 #[cfg(not(unix))]
@@ -9868,5 +10252,148 @@ time.sleep(30)
         assert_eq!(spec.program, exe.as_os_str());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn builds_macos_one_shot_commands_for_aqua_and_rejects_global_bootstrap() {
+        let exe = Path::new("/usr/local/bin/imcodes-remote-desktop-worker");
+        let (prog1, args1) = build_macos_one_shot_command(
+            exe,
+            "--imcodes-readiness-v1",
+            &MacosLaunchSessionContext::NonRoot {
+                uid: 501,
+                audit_session_id: 100001,
+            },
+        )
+        .unwrap();
+        assert_eq!(prog1, exe.as_os_str());
+        assert_eq!(args1, vec![OsString::from("--imcodes-readiness-v1")]);
+
+        let (prog2, args2) = build_macos_one_shot_command(
+            exe,
+            "--imcodes-perform-auto-unlock-v1",
+            &MacosLaunchSessionContext::RootAquaUser(MacosAquaUserSession {
+                name: "k".to_string(),
+                uid: 501,
+                gid: 20,
+                home: "/Users/k".to_string(),
+                temp_dir: "/var/folders/xx/T".to_string(),
+                audit_session_id: 100001,
+            }),
+        )
+        .unwrap();
+        assert_eq!(prog2, OsString::from(MACOS_LAUNCHCTL_PATH));
+        assert!(args2.contains(&OsString::from("--imcodes-perform-auto-unlock-v1")));
+        assert!(args2.contains(&OsString::from("501")));
+
+        let err = build_macos_one_shot_command(
+            exe,
+            "--imcodes-perform-auto-unlock-v1",
+            &MacosLaunchSessionContext::GlobalBootstrap {
+                uid: 0,
+                audit_session_id: 100,
+                pid_version: 1,
+                session_type: MacosGraphicalSessionType::LoginWindow,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "auto_unlock_session_inactive");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn zeroizing_secret_bytes_wipes_memory_on_async_cancellation_and_kills_child() {
+        let obs1 = std::sync::Arc::new(std::sync::Mutex::new(None::<Vec<u8>>));
+        let mut secret = ZeroizingSecretBytes::new(b"synth-tok".to_vec());
+        secret.set_zeroize_observer(obs1.clone());
+        // Heap allocation stays valid while `secret` lives; confirm Drop zeroes every byte before deallocation.
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _held = secret;
+            let _ = rx.await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        task.abort();
+        let _ = task.await;
+        drop(tx);
+        let observed1 = obs1.lock().unwrap().take().expect("Drop observer must fire on task abort");
+        assert_eq!(observed1, vec![0u8; 9], "secret bytes must be zeroized before deallocation");
+
+        // Real fake child process cancelled mid-run: ensure secret is wiped AND child is killed & reaped promptly.
+        let dir = std::env::temp_dir().join(format!("imcodes-oneshot-kill-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("child.pid");
+        let script = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
+        let (cancel_tx, mut cancel_rx) = watch::channel(0u64);
+        let obs2 = std::sync::Arc::new(std::sync::Mutex::new(None::<Vec<u8>>));
+        let mut secret2 = ZeroizingSecretBytes::new(b"synthetic-marker-bytes".to_vec());
+        secret2.set_zeroize_observer(obs2.clone());
+        let expected_len2 = secret2.as_bytes().len();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let pid_check = pid_file.clone();
+        tokio::spawn(async move {
+            for _ in 0..50 {
+                if pid_check.exists() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let _ = cancel_tx.send(1);
+        });
+        let run = run_unix_one_shot_command_tracked(
+            OsStr::new("/bin/sh"),
+            &[OsString::from("-c"), OsString::from(script)],
+            Some(secret2),
+            deadline,
+            &mut cancel_rx,
+            Duration::from_secs(3),
+        )
+        .await;
+        assert_eq!(run.output.unwrap_err(), UnixOneShotError::CancelledAfterLaunch);
+        assert!(run.reaper.is_none());
+        let observed2 = obs2.lock().unwrap().take().expect("secret2 Drop observer must fire");
+        assert_eq!(observed2, vec![0u8; expected_len2]);
+        if let Ok(pid_str) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = pid_str.trim().parse::<libc::pid_t>() {
+                // Process must already be dead/reaped when run_unix_one_shot_command returns.
+                let alive = unsafe { libc::kill(pid, 0) } == 0;
+                assert!(!alive, "cancelled child process {pid} still alive!");
+            }
+        }
+
+        // Unreaped child within zero reap_grace returns a JoinHandle reaper that cleanly kills & reaps on await.
+        let pid_file3 = dir.join("child3.pid");
+        let script3 = format!("echo $$ > '{}'; exec sleep 30", pid_file3.display());
+        let (cancel_tx3, mut cancel_rx3) = watch::channel(0u64);
+        let pid_check3 = pid_file3.clone();
+        tokio::spawn(async move {
+            for _ in 0..50 {
+                if pid_check3.exists() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let _ = cancel_tx3.send(1);
+        });
+        let run3 = run_unix_one_shot_command_tracked(
+            OsStr::new("/bin/sh"),
+            &[OsString::from("-c"), OsString::from(script3)],
+            None,
+            std::time::Instant::now() + std::time::Duration::from_secs(10),
+            &mut cancel_rx3,
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(run3.output.unwrap_err(), UnixOneShotError::CancelledAfterLaunch);
+        let reaper = run3.reaper.expect("zero reap_grace must return lingering reaper handle");
+        reaper.await.unwrap();
+        if let Ok(pid_str) = std::fs::read_to_string(&pid_file3) {
+            if let Ok(pid) = pid_str.trim().parse::<libc::pid_t>() {
+                let alive = unsafe { libc::kill(pid, 0) } == 0;
+                assert!(!alive, "child process {pid} still alive after reaper completed!");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

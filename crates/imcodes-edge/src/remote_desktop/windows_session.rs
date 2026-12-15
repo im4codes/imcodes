@@ -844,9 +844,13 @@ mod win32 {
     const SW_HIDE: WORD = 0;
     const SW_SHOWNORMAL: WORD = 1;
     const INFINITE: DWORD = 0xFFFF_FFFF;
+    const WAIT_OBJECT_0_CODE: DWORD = 0;
     const WAIT_TIMEOUT: DWORD = 0x0000_0102;
     const SDDL_REVISION_1: DWORD = 1;
     const WTS_CURRENT_SERVER_HANDLE: HANDLE = ptr::null_mut();
+    const WTS_SESSION_INFO_EX_CLASS: i32 = 25;
+    const WTS_SESSIONSTATE_LOCK: i32 = 0;
+    const WTS_SESSIONSTATE_UNLOCK: i32 = 1;
     const GENERIC_READ: DWORD = 0x8000_0000;
     const GENERIC_WRITE: DWORD = 0x4000_0000;
     const FILE_SHARE_READ: DWORD = 0x0000_0001;
@@ -870,6 +874,35 @@ mod win32 {
         SessionId: DWORD,
         pWinStationName: LPWSTR,
         State: u32,
+    }
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct WTSINFOEX_LEVEL1_W {
+        SessionId: DWORD,
+        SessionState: i32,
+        SessionFlags: i32,
+        WinStationName: [u16; 33],
+        UserName: [u16; 21],
+        DomainName: [u16; 18],
+        LogonTime: i64,
+        ConnectTime: i64,
+        DisconnectTime: i64,
+        LastInputTime: i64,
+        CurrentTime: i64,
+        IncomingBytes: DWORD,
+        OutgoingBytes: DWORD,
+        IncomingFrames: DWORD,
+        OutgoingFrames: DWORD,
+        IncomingCompressedBytes: DWORD,
+        OutgoingCompressedBytes: DWORD,
+    }
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct WTSINFOEXW {
+        Level: DWORD,
+        Data: WTSINFOEX_LEVEL1_W,
     }
 
     #[repr(C)]
@@ -1091,6 +1124,13 @@ mod win32 {
         ) -> BOOL;
         fn WTSFreeMemory(pMemory: PVOID);
         fn WTSQueryUserToken(SessionId: DWORD, phToken: *mut HANDLE) -> BOOL;
+        fn WTSQuerySessionInformationW(
+            hServer: HANDLE,
+            SessionId: DWORD,
+            WTSInfoClass: i32,
+            ppBuffer: *mut LPWSTR,
+            pBytesReturned: *mut DWORD,
+        ) -> BOOL;
     }
 
     #[link(name = "userenv")]
@@ -1231,6 +1271,28 @@ mod win32 {
                 let _ = TerminateProcess(self.process_handle.as_raw(), 1);
             }
         }
+
+        pub fn wait_exit_timeout(&self, timeout_ms: u32) -> Result<Option<i32>, String> {
+            let wait = unsafe { WaitForSingleObject(self.process_handle.as_raw(), timeout_ms) };
+            if wait == WAIT_OBJECT_0_CODE {
+                let mut code: DWORD = 1;
+                let ok = unsafe { GetExitCodeProcess(self.process_handle.as_raw(), &mut code) };
+                if ok == 0 {
+                    return Err(format!(
+                        "get_exit_code_failed:{}",
+                        io::Error::last_os_error()
+                    ));
+                }
+                Ok(Some(code as i32))
+            } else if wait == WAIT_TIMEOUT {
+                Ok(None)
+            } else {
+                Err(format!(
+                    "wait_worker_failed:{}",
+                    io::Error::last_os_error()
+                ))
+            }
+        }
     }
 
     /// Resolved console-session `LocalSystem` primary token (`TokenSessionId` set)
@@ -1289,6 +1351,25 @@ mod win32 {
             pipe_path: &str,
             nonce: &str,
         ) -> Result<SystemSessionWorkerProcess, String> {
+            let cmd_str =
+                build_worker_command_line(worker_exe, pipe_path, nonce, self.plan.secure_console());
+            self.spawn_command_line(worker_exe, &cmd_str)
+        }
+
+        pub fn spawn_unlock_flag(
+            self,
+            worker_exe: &Path,
+            flag: &str,
+        ) -> Result<SystemSessionWorkerProcess, String> {
+            let cmd_str = build_windows_command_line(worker_exe, &[flag.to_string()]);
+            self.spawn_command_line(worker_exe, &cmd_str)
+        }
+
+        fn spawn_command_line(
+            self,
+            worker_exe: &Path,
+            cmd_str: &str,
+        ) -> Result<SystemSessionWorkerProcess, String> {
             let mut raw_env: LPVOID = ptr::null_mut();
             let env_ok =
                 unsafe { CreateEnvironmentBlock(&mut raw_env, self.primary_token.as_raw(), 0) };
@@ -1304,10 +1385,8 @@ mod win32 {
                 .encode_wide()
                 .chain(std::iter::once(0))
                 .collect();
-            let cmd_str =
-                build_worker_command_line(worker_exe, pipe_path, nonce, self.plan.secure_console());
             // CreateProcessAsUserW requires mutable UTF-16 lpCommandLine.
-            let mut cmd_wide = to_wide_null(&cmd_str);
+            let mut cmd_wide = to_wide_null(cmd_str);
 
             let mut si = STARTUPINFOW {
                 cb: std::mem::size_of::<STARTUPINFOW>() as DWORD,
@@ -3011,6 +3090,117 @@ mod win32 {
         }
         Ok(())
     }
+
+    pub fn query_session_locked_state(session_id: u32) -> Option<bool> {
+        let mut raw_ptr: LPWSTR = ptr::null_mut();
+        let mut bytes: DWORD = 0;
+        let ok = unsafe {
+            WTSQuerySessionInformationW(
+                WTS_CURRENT_SERVER_HANDLE,
+                session_id,
+                WTS_SESSION_INFO_EX_CLASS,
+                &mut raw_ptr,
+                &mut bytes,
+            )
+        };
+        if ok == 0 || raw_ptr.is_null() {
+            return None;
+        }
+        let _guard = WtsMemoryGuard(raw_ptr.cast::<c_void>());
+        if (bytes as usize) < std::mem::size_of::<WTSINFOEXW>() {
+            return None;
+        }
+        let info = unsafe { &*(raw_ptr.cast::<WTSINFOEXW>()) };
+        if info.Level != 1 {
+            return None;
+        }
+        match info.Data.SessionFlags {
+            WTS_SESSIONSTATE_LOCK => Some(true),
+            WTS_SESSIONSTATE_UNLOCK => Some(false),
+            _ => None,
+        }
+    }
+
+    pub fn query_console_session_locked() -> Result<Option<bool>, String> {
+        let sid = match resolve_console_session_plan() {
+            Ok(plan) => plan.session_id(),
+            Err(_) => {
+                let active = unsafe { WTSGetActiveConsoleSessionId() };
+                if !super::is_valid_session_id(active) {
+                    return Ok(None);
+                }
+                active
+            }
+        };
+        Ok(query_session_locked_state(sid))
+    }
+
+    impl super::UnlockBlockingProcess for SystemSessionWorkerProcess {
+        fn terminate(&self) {
+            SystemSessionWorkerProcess::terminate(self);
+        }
+
+        fn wait_exit_timeout(&self, timeout_ms: u32) -> Result<Option<i32>, String> {
+            SystemSessionWorkerProcess::wait_exit_timeout(self, timeout_ms)
+        }
+    }
+
+    impl super::UnlockPreparedSession for PreparedSystemSessionLaunch {
+        fn spawn_worker(
+            self: Box<Self>,
+            exe: &Path,
+            flag: &str,
+        ) -> Result<Arc<dyn super::UnlockBlockingProcess>, String> {
+            let proc_handle = (*self).spawn_unlock_flag(exe, flag)?;
+            Ok(Arc::new(proc_handle))
+        }
+    }
+
+    struct Win32UnlockLaunchDriver;
+
+    impl super::UnlockLaunchDriver for Win32UnlockLaunchDriver {
+        fn prepare(&self) -> Result<Option<Box<dyn super::UnlockPreparedSession>>, String> {
+            match prepare_system_session_launch()? {
+                Some(prep) => Ok(Some(Box::new(prep) as Box<dyn super::UnlockPreparedSession>)),
+                None => Ok(None),
+            }
+        }
+
+        fn spawn_fallback(
+            &self,
+            exe: &Path,
+            flag: &str,
+        ) -> Result<Box<dyn super::UnlockAsyncChild>, String> {
+            let mut cmd = tokio::process::Command::new(exe);
+            cmd.arg(flag)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .creation_flags(CREATE_NO_WINDOW);
+            let child = cmd
+                .spawn()
+                .map_err(|e| format!("unlock_worker_spawn_failed:{e}"))?;
+            Ok(Box::new(child))
+        }
+    }
+
+    pub async fn run_windows_unlock_worker_flag(
+        worker_exe: &Path,
+        flag: &str,
+        deadline: std::time::Instant,
+        cancel_rx: &mut tokio::sync::watch::Receiver<u64>,
+    ) -> super::WindowsUnlockRunResult {
+        super::run_windows_unlock_driver(
+            Arc::new(Win32UnlockLaunchDriver),
+            worker_exe,
+            flag,
+            deadline,
+            cancel_rx,
+            Duration::from_secs(3),
+        )
+        .await
+    }
 }
 
 #[cfg(windows)]
@@ -3018,14 +3208,564 @@ mod win32 {
 pub(crate) use win32::{
     active_desktop_user_sid, create_process_as_user_raw, create_restricted_temp_file,
     grant_path_access_to_user_sid, has_active_desktop_user_session, is_service_process,
-    launch_windows_user_host, prepare_system_session_launch,
+    launch_windows_user_host, prepare_system_session_launch, query_console_session_locked,
     resolve_active_desktop_user_session_id, run_cu_session_proxy_cli,
-    spawn_in_active_user_session, spawn_piped_in_active_user_session,
-    spawn_piped_in_current_session, ActiveUserPipedProcess, ActiveUserProcessGuard, OwnedHandle,
-    WindowsHostLaunchOutcome,
+    run_windows_unlock_worker_flag, spawn_in_active_user_session,
+    spawn_piped_in_active_user_session, spawn_piped_in_current_session, ActiveUserPipedProcess,
+    ActiveUserProcessGuard, OwnedHandle, WindowsHostLaunchOutcome,
 };
 #[cfg(all(windows, test))]
 pub(crate) use win32::is_pid_alive;
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowsUnlockRunOutcome {
+    Exited(i32),
+    NotLaunched(String),
+    FailedAfterLaunch(String),
+    TimedOutAfterLaunch,
+    CancelledAfterLaunch,
+}
+
+#[cfg(any(windows, test))]
+pub struct WindowsUnlockRunResult {
+    pub outcome: WindowsUnlockRunOutcome,
+    pub reaper: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) trait UnlockBlockingProcess: Send + Sync + 'static {
+    fn terminate(&self);
+    fn wait_exit_timeout(&self, timeout_ms: u32) -> Result<Option<i32>, String>;
+}
+
+#[cfg(any(windows, test))]
+pub(crate) trait UnlockPreparedSession: Send + 'static {
+    fn spawn_worker(
+        self: Box<Self>,
+        exe: &Path,
+        flag: &str,
+    ) -> Result<std::sync::Arc<dyn UnlockBlockingProcess>, String>;
+}
+
+#[cfg(any(windows, test))]
+pub(crate) trait UnlockAsyncChild: Send + 'static {
+    fn start_kill(&mut self);
+    fn wait<'a>(
+        &'a mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<i32, String>> + Send + 'a>>;
+}
+
+#[cfg(any(windows, test))]
+impl UnlockAsyncChild for tokio::process::Child {
+    fn start_kill(&mut self) {
+        let _ = tokio::process::Child::start_kill(self);
+    }
+
+    fn wait<'a>(
+        &'a mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<i32, String>> + Send + 'a>> {
+        Box::pin(async move {
+            tokio::process::Child::wait(self)
+                .await
+                .map(|s| s.code().unwrap_or(1))
+                .map_err(|e| format!("unlock_worker_wait_failed:{e}"))
+        })
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) trait UnlockLaunchDriver: Send + Sync + 'static {
+    fn prepare(&self) -> Result<Option<Box<dyn UnlockPreparedSession>>, String>;
+    fn spawn_fallback(
+        &self,
+        exe: &Path,
+        flag: &str,
+    ) -> Result<Box<dyn UnlockAsyncChild>, String>;
+}
+
+#[cfg(any(windows, test))]
+async fn wait_unlock_cancel_changed(cancel_rx: &mut tokio::sync::watch::Receiver<u64>) {
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return;
+    }
+    if cancel_rx.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(any(windows, test))]
+async fn reap_async_child_or_handoff(
+    mut child: Box<dyn UnlockAsyncChild>,
+    reap_grace: Duration,
+) -> Option<tokio::task::JoinHandle<()>> {
+    child.start_kill();
+    if !reap_grace.is_zero() {
+        if let Ok(Ok(_)) = tokio::time::timeout(reap_grace, child.wait()).await {
+            return None;
+        }
+    }
+    Some(tokio::spawn(async move {
+        loop {
+            child.start_kill();
+            if child.wait().await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }))
+}
+
+#[cfg(any(windows, test))]
+fn spawn_blocking_process_reaper(
+    proc_handle: std::sync::Arc<dyn UnlockBlockingProcess>,
+    slot: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<dyn UnlockBlockingProcess>>>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || loop {
+            proc_handle.terminate();
+            let t0 = std::time::Instant::now();
+            match proc_handle.wait_exit_timeout(200) {
+                Ok(Some(_)) => {
+                    *slot.lock().unwrap() = None;
+                    break;
+                }
+                Ok(None) => {
+                    if t0.elapsed() < Duration::from_millis(10) {
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                }
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        })
+        .await;
+    })
+}
+
+#[cfg(any(windows, test))]
+pub(crate) async fn run_windows_unlock_driver(
+    driver: std::sync::Arc<dyn UnlockLaunchDriver>,
+    worker_exe: &Path,
+    flag: &str,
+    deadline: std::time::Instant,
+    cancel_rx: &mut tokio::sync::watch::Receiver<u64>,
+    reap_grace: Duration,
+) -> WindowsUnlockRunResult {
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum LaunchStage {
+        NotLaunched,
+        Launching,
+        Launched,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum AbortKind {
+        None,
+        Cancelled,
+        TimedOut,
+    }
+
+    struct LaunchGate {
+        abort_kind: AbortKind,
+        stage: LaunchStage,
+    }
+
+    enum BlockingRunResult {
+        Done(WindowsUnlockRunOutcome),
+        NeedsReap {
+            proc_handle: Arc<dyn UnlockBlockingProcess>,
+            outcome: WindowsUnlockRunOutcome,
+        },
+    }
+
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return WindowsUnlockRunResult {
+            outcome: WindowsUnlockRunOutcome::NotLaunched("authority_revoked".to_string()),
+            reaper: None,
+        };
+    }
+    if std::time::Instant::now() >= deadline {
+        return WindowsUnlockRunResult {
+            outcome: WindowsUnlockRunOutcome::NotLaunched("unlock_timeout".to_string()),
+            reaper: None,
+        };
+    }
+
+    let prep_gate = Arc::new(StdMutex::new(LaunchGate {
+        abort_kind: AbortKind::None,
+        stage: LaunchStage::NotLaunched,
+    }));
+    let prep_gate_blocking = Arc::clone(&prep_gate);
+    let driver_for_prepare = Arc::clone(&driver);
+    let mut prepare_handle = tokio::task::spawn_blocking(move || {
+        if prep_gate_blocking.lock().unwrap().abort_kind != AbortKind::None {
+            return Ok(None);
+        }
+        driver_for_prepare.prepare()
+    });
+
+    let prepare_res = tokio::select! {
+        _ = wait_unlock_cancel_changed(cancel_rx) => {
+            prep_gate.lock().unwrap().abort_kind = AbortKind::Cancelled;
+            let reaper = match tokio::time::timeout(reap_grace, &mut prepare_handle).await {
+                Ok(_) => None,
+                Err(_) => Some(tokio::spawn(async move {
+                    let _ = prepare_handle.await;
+                })),
+            };
+            return WindowsUnlockRunResult {
+                outcome: WindowsUnlockRunOutcome::NotLaunched("authority_revoked".to_string()),
+                reaper,
+            };
+        }
+        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+            prep_gate.lock().unwrap().abort_kind = AbortKind::TimedOut;
+            let reaper = match tokio::time::timeout(reap_grace, &mut prepare_handle).await {
+                Ok(_) => None,
+                Err(_) => Some(tokio::spawn(async move {
+                    let _ = prepare_handle.await;
+                })),
+            };
+            return WindowsUnlockRunResult {
+                outcome: WindowsUnlockRunOutcome::NotLaunched("unlock_timeout".to_string()),
+                reaper,
+            };
+        }
+        res = &mut prepare_handle => match res {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(e)) => {
+                return WindowsUnlockRunResult {
+                    outcome: WindowsUnlockRunOutcome::NotLaunched(e),
+                    reaper: None,
+                };
+            }
+            Err(e) => {
+                return WindowsUnlockRunResult {
+                    outcome: WindowsUnlockRunOutcome::NotLaunched(format!(
+                        "unlock_prepare_join_failed:{e}"
+                    )),
+                    reaper: None,
+                };
+            }
+        }
+    };
+
+    if let Some(prepared) = prepare_res {
+        if cancel_rx.has_changed().unwrap_or(false) {
+            return WindowsUnlockRunResult {
+                outcome: WindowsUnlockRunOutcome::NotLaunched("authority_revoked".to_string()),
+                reaper: None,
+            };
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return WindowsUnlockRunResult {
+                outcome: WindowsUnlockRunOutcome::NotLaunched("unlock_timeout".to_string()),
+                reaper: None,
+            };
+        }
+
+        let timeout_ms = remaining.as_millis().clamp(1, u32::MAX as u128) as u32;
+        let exe_for_blocking = worker_exe.to_path_buf();
+        let flag_for_blocking = flag.to_string();
+        let gate = Arc::new(StdMutex::new(LaunchGate {
+            abort_kind: AbortKind::None,
+            stage: LaunchStage::NotLaunched,
+        }));
+        let active_proc: Arc<StdMutex<Option<Arc<dyn UnlockBlockingProcess>>>> =
+            Arc::new(StdMutex::new(None));
+        let blocking_gate = Arc::clone(&gate);
+        let blocking_proc = Arc::clone(&active_proc);
+        let inline_check_ms = reap_grace.min(Duration::from_millis(50)).as_millis() as u32;
+
+        let mut join_handle = tokio::task::spawn_blocking(move || -> BlockingRunResult {
+            {
+                let mut g = blocking_gate.lock().unwrap();
+                match g.abort_kind {
+                    AbortKind::Cancelled => {
+                        return BlockingRunResult::Done(WindowsUnlockRunOutcome::NotLaunched(
+                            "authority_revoked".to_string(),
+                        ));
+                    }
+                    AbortKind::TimedOut => {
+                        return BlockingRunResult::Done(WindowsUnlockRunOutcome::NotLaunched(
+                            "unlock_timeout".to_string(),
+                        ));
+                    }
+                    AbortKind::None => {
+                        g.stage = LaunchStage::Launching;
+                    }
+                }
+            }
+
+            let proc_handle = match prepared.spawn_worker(&exe_for_blocking, &flag_for_blocking) {
+                Ok(p) => p,
+                Err(e) => {
+                    blocking_gate.lock().unwrap().stage = LaunchStage::NotLaunched;
+                    return BlockingRunResult::Done(WindowsUnlockRunOutcome::NotLaunched(e));
+                }
+            };
+
+            *blocking_proc.lock().unwrap() = Some(Arc::clone(&proc_handle));
+            let abort_now = {
+                let mut g = blocking_gate.lock().unwrap();
+                g.stage = LaunchStage::Launched;
+                g.abort_kind
+            };
+            if abort_now != AbortKind::None {
+                proc_handle.terminate();
+            }
+
+            match proc_handle.wait_exit_timeout(timeout_ms) {
+                Ok(Some(code)) => {
+                    *blocking_proc.lock().unwrap() = None;
+                    let outcome = match blocking_gate.lock().unwrap().abort_kind {
+                        AbortKind::None => WindowsUnlockRunOutcome::Exited(code),
+                        AbortKind::Cancelled => WindowsUnlockRunOutcome::CancelledAfterLaunch,
+                        AbortKind::TimedOut => WindowsUnlockRunOutcome::TimedOutAfterLaunch,
+                    };
+                    BlockingRunResult::Done(outcome)
+                }
+                Ok(None) => {
+                    proc_handle.terminate();
+                    let abort_kind = blocking_gate.lock().unwrap().abort_kind;
+                    let outcome = match abort_kind {
+                        AbortKind::Cancelled => WindowsUnlockRunOutcome::CancelledAfterLaunch,
+                        AbortKind::TimedOut | AbortKind::None => {
+                            WindowsUnlockRunOutcome::TimedOutAfterLaunch
+                        }
+                    };
+                    if inline_check_ms > 0 {
+                        if let Ok(Some(_)) = proc_handle.wait_exit_timeout(inline_check_ms) {
+                            *blocking_proc.lock().unwrap() = None;
+                            return BlockingRunResult::Done(outcome);
+                        }
+                    }
+                    BlockingRunResult::NeedsReap {
+                        proc_handle,
+                        outcome,
+                    }
+                }
+                Err(e) => {
+                    proc_handle.terminate();
+                    let abort_kind = blocking_gate.lock().unwrap().abort_kind;
+                    let outcome = match abort_kind {
+                        AbortKind::Cancelled => WindowsUnlockRunOutcome::CancelledAfterLaunch,
+                        AbortKind::TimedOut => WindowsUnlockRunOutcome::TimedOutAfterLaunch,
+                        AbortKind::None => WindowsUnlockRunOutcome::FailedAfterLaunch(e),
+                    };
+                    if inline_check_ms > 0 {
+                        if let Ok(Some(_)) = proc_handle.wait_exit_timeout(inline_check_ms) {
+                            *blocking_proc.lock().unwrap() = None;
+                            return BlockingRunResult::Done(outcome);
+                        }
+                    }
+                    BlockingRunResult::NeedsReap {
+                        proc_handle,
+                        outcome,
+                    }
+                }
+            }
+        });
+
+        fn finalize_joined(
+            res: Result<BlockingRunResult, tokio::task::JoinError>,
+            gate: &Arc<StdMutex<LaunchGate>>,
+            active_proc: &Arc<StdMutex<Option<Arc<dyn UnlockBlockingProcess>>>>,
+            fallback_abort: AbortKind,
+        ) -> WindowsUnlockRunResult {
+            match res {
+                Ok(BlockingRunResult::Done(outcome)) => WindowsUnlockRunResult {
+                    outcome,
+                    reaper: None,
+                },
+                Ok(BlockingRunResult::NeedsReap {
+                    proc_handle,
+                    outcome,
+                }) => WindowsUnlockRunResult {
+                    outcome,
+                    reaper: Some(spawn_blocking_process_reaper(
+                        proc_handle,
+                        Arc::clone(active_proc),
+                    )),
+                },
+                Err(e) => {
+                    let stage = gate.lock().unwrap().stage;
+                    let remaining_proc = active_proc.lock().unwrap().clone();
+                    if stage == LaunchStage::NotLaunched && remaining_proc.is_none() {
+                        WindowsUnlockRunResult {
+                            outcome: WindowsUnlockRunOutcome::NotLaunched(format!(
+                                "unlock_worker_join_failed:{e}"
+                            )),
+                            reaper: None,
+                        }
+                    } else {
+                        let reaper = remaining_proc.map(|p| {
+                            spawn_blocking_process_reaper(p, Arc::clone(active_proc))
+                        });
+                        let outcome = match fallback_abort {
+                            AbortKind::Cancelled => WindowsUnlockRunOutcome::CancelledAfterLaunch,
+                            AbortKind::TimedOut => WindowsUnlockRunOutcome::TimedOutAfterLaunch,
+                            AbortKind::None => WindowsUnlockRunOutcome::FailedAfterLaunch(format!(
+                                "unlock_worker_join_failed:{e}"
+                            )),
+                        };
+                        WindowsUnlockRunResult { outcome, reaper }
+                    }
+                }
+            }
+        }
+
+        async fn abort_driver_and_wait(
+            abort_kind: AbortKind,
+            mut join_handle: tokio::task::JoinHandle<BlockingRunResult>,
+            gate: Arc<StdMutex<LaunchGate>>,
+            active_proc: Arc<StdMutex<Option<Arc<dyn UnlockBlockingProcess>>>>,
+            reap_grace: Duration,
+        ) -> WindowsUnlockRunResult {
+            let stage_at_abort = {
+                let mut g = gate.lock().unwrap();
+                g.abort_kind = abort_kind;
+                g.stage
+            };
+            let proc_to_terminate = active_proc.lock().unwrap().as_ref().cloned();
+            if let Some(proc_handle) = proc_to_terminate {
+                proc_handle.terminate();
+            }
+            match tokio::time::timeout(reap_grace, &mut join_handle).await {
+                Ok(res) => finalize_joined(res, &gate, &active_proc, abort_kind),
+                Err(_) => {
+                    let stage_now = gate.lock().unwrap().stage;
+                    let outcome = if stage_now == LaunchStage::NotLaunched
+                        && stage_at_abort == LaunchStage::NotLaunched
+                        && active_proc.lock().unwrap().is_none()
+                    {
+                        match abort_kind {
+                            AbortKind::Cancelled => {
+                                WindowsUnlockRunOutcome::NotLaunched("authority_revoked".to_string())
+                            }
+                            AbortKind::TimedOut | AbortKind::None => {
+                                WindowsUnlockRunOutcome::NotLaunched("unlock_timeout".to_string())
+                            }
+                        }
+                    } else {
+                        match abort_kind {
+                            AbortKind::Cancelled => WindowsUnlockRunOutcome::CancelledAfterLaunch,
+                            AbortKind::TimedOut | AbortKind::None => {
+                                WindowsUnlockRunOutcome::TimedOutAfterLaunch
+                            }
+                        }
+                    };
+                    let active_proc_reap = Arc::clone(&active_proc);
+                    let reaper = tokio::spawn(async move {
+                        let joined = join_handle.await;
+                        match joined {
+                            Ok(BlockingRunResult::NeedsReap { proc_handle, .. }) => {
+                                let _ = spawn_blocking_process_reaper(proc_handle, active_proc_reap)
+                                    .await;
+                            }
+                            Ok(BlockingRunResult::Done(_)) => {}
+                            Err(_) => {
+                                let remaining_proc = active_proc_reap.lock().unwrap().clone();
+                                if let Some(p) = remaining_proc {
+                                    let _ = spawn_blocking_process_reaper(p, active_proc_reap)
+                                        .await;
+                                }
+                            }
+                        }
+                    });
+                    WindowsUnlockRunResult {
+                        outcome,
+                        reaper: Some(reaper),
+                    }
+                }
+            }
+        }
+
+        return tokio::select! {
+            _ = wait_unlock_cancel_changed(cancel_rx) => {
+                abort_driver_and_wait(
+                    AbortKind::Cancelled,
+                    join_handle,
+                    Arc::clone(&gate),
+                    Arc::clone(&active_proc),
+                    reap_grace,
+                ).await
+            }
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                abort_driver_and_wait(
+                    AbortKind::TimedOut,
+                    join_handle,
+                    Arc::clone(&gate),
+                    Arc::clone(&active_proc),
+                    reap_grace,
+                ).await
+            }
+            res = &mut join_handle => {
+                finalize_joined(res, &gate, &active_proc, AbortKind::None)
+            }
+        };
+    }
+
+    if cancel_rx.has_changed().unwrap_or(false) {
+        return WindowsUnlockRunResult {
+            outcome: WindowsUnlockRunOutcome::NotLaunched("authority_revoked".to_string()),
+            reaper: None,
+        };
+    }
+    if std::time::Instant::now() >= deadline {
+        return WindowsUnlockRunResult {
+            outcome: WindowsUnlockRunOutcome::NotLaunched("unlock_timeout".to_string()),
+            reaper: None,
+        };
+    }
+
+    let mut child = match driver.spawn_fallback(worker_exe, flag) {
+        Ok(c) => c,
+        Err(e) => {
+            return WindowsUnlockRunResult {
+                outcome: WindowsUnlockRunOutcome::NotLaunched(e),
+                reaper: None,
+            };
+        }
+    };
+
+    tokio::select! {
+        _ = wait_unlock_cancel_changed(cancel_rx) => {
+            let reaper = reap_async_child_or_handoff(child, reap_grace).await;
+            WindowsUnlockRunResult {
+                outcome: WindowsUnlockRunOutcome::CancelledAfterLaunch,
+                reaper,
+            }
+        }
+        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+            let reaper = reap_async_child_or_handoff(child, reap_grace).await;
+            WindowsUnlockRunResult {
+                outcome: WindowsUnlockRunOutcome::TimedOutAfterLaunch,
+                reaper,
+            }
+        }
+        wait_res = child.wait() => {
+            match wait_res {
+                Ok(code) => WindowsUnlockRunResult {
+                    outcome: WindowsUnlockRunOutcome::Exited(code),
+                    reaper: None,
+                },
+                Err(e) => {
+                    let reaper = reap_async_child_or_handoff(child, reap_grace).await;
+                    WindowsUnlockRunResult {
+                        outcome: WindowsUnlockRunOutcome::FailedAfterLaunch(e),
+                        reaper,
+                    }
+                }
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

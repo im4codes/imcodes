@@ -199,6 +199,65 @@ describe('computer use protocol', () => {
     expect(safety).toContain('GUI_INPUT');
     expect(safety).toContain('shell_session1');
     expect(safety).toContain('stopOnWindowChange');
+    expect(safety).toContain('unlock_screen');
+    expect(tools).toContain('unlock_screen');
+  });
+
+  it('registers unlock_screen as non-read-only GUI_INPUT, rejects non-empty args, and parses unlock results', async () => {
+    const {
+      COMPUTER_USE_UNLOCK_SCREEN_TOOL,
+      isReadOnlyComputerUseTool,
+      parseUnlockScreenResult,
+      validateComputerUseFrame,
+    } = await import('../../shared/computer-use.js');
+    const { DAEMON_COMMAND_TYPES } = await import('../../shared/daemon-command-types.js');
+    const { MACHINE_ACTION, machineActionForComputerUseTool } = await import('../../shared/machine-access-policy.js');
+
+    expect(COMPUTER_USE_TOOLS).toContain(COMPUTER_USE_UNLOCK_SCREEN_TOOL);
+    expect(isReadOnlyComputerUseTool(COMPUTER_USE_UNLOCK_SCREEN_TOOL)).toBe(false);
+    expect(machineActionForComputerUseTool(COMPUTER_USE_UNLOCK_SCREEN_TOOL)).toBe(MACHINE_ACTION.GUI_INPUT);
+
+    expect(validateComputerUseFrame({
+      type: DAEMON_COMMAND_TYPES.COMPUTER_USE,
+      correlationId: 'corr_unlock_ok',
+      tool: 'unlock_screen',
+      arguments: {},
+    })).toMatchObject({ ok: true });
+
+    expect(validateComputerUseFrame({
+      type: DAEMON_COMMAND_TYPES.COMPUTER_USE,
+      correlationId: 'corr_unlock_bad',
+      tool: 'unlock_screen',
+      arguments: { password: 'leak' },
+    })).toMatchObject({ ok: false, error: 'invalid_unlock_arguments' });
+
+    expect(parseUnlockScreenResult({
+      correlationId: 'corr_unlock_1',
+      ok: true,
+      tool: 'unlock_screen',
+      content: [
+        { type: 'text', text: 'not-json' },
+        { type: 'text', text: JSON.stringify({ ok: true, unlocked: true, alreadyUnlocked: false }) },
+      ],
+      durationMs: 120,
+    })).toEqual({ ok: true, unlocked: true, alreadyUnlocked: false });
+
+    expect(parseUnlockScreenResult({
+      correlationId: 'corr_unlock_2',
+      ok: true,
+      tool: 'unlock_screen',
+      content: [{ type: 'text', text: JSON.stringify({ ok: true, unlocked: false, alreadyUnlocked: true }) }],
+      durationMs: 4,
+    })).toEqual({ ok: true, unlocked: false, alreadyUnlocked: true });
+
+    expect(parseUnlockScreenResult({
+      correlationId: 'corr_unlock_fail',
+      ok: false,
+      tool: 'unlock_screen',
+      content: [{ type: 'text', text: JSON.stringify({ ok: true, unlocked: true, alreadyUnlocked: false }) }],
+      error: 'unlock_rate_limited',
+      durationMs: 2,
+    })).toBeNull();
   });
 
   it('exports multi-machine batch constants and validates ComputerUseRecipeV1 + dual-channel options', async () => {

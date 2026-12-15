@@ -7,6 +7,7 @@ import {
 import { REMOTE_EXEC_MAX_TIMEOUT_MS, REMOTE_EXEC_MIN_TIMEOUT_MS } from './remote-exec.js';
 
 export const COMPUTER_USE_ACCESSIBILITY_TREE_TOOL = 'accessibility_tree' as const;
+export const COMPUTER_USE_UNLOCK_SCREEN_TOOL = 'unlock_screen' as const;
 
 export const COMPUTER_USE_TOOLS = [
   'list_apps',
@@ -30,6 +31,7 @@ export const COMPUTER_USE_TOOLS = [
   'browser_evaluate',
   'browser_batch',
   'browser_close',
+  COMPUTER_USE_UNLOCK_SCREEN_TOOL,
 ] as const;
 
 export type ComputerUseToolName = (typeof COMPUTER_USE_TOOLS)[number];
@@ -228,6 +230,34 @@ export function utf8ByteLength(value: string): number {
   return Buffer.byteLength(value, 'utf8');
 }
 
+export interface ComputerUseUnlockResultPayload {
+  ok: boolean;
+  unlocked: boolean;
+  alreadyUnlocked: boolean;
+}
+
+export function parseUnlockScreenResult(
+  result: ComputerUseResult | undefined,
+): ComputerUseUnlockResultPayload | null {
+  if (!result || !result.ok || result.tool !== COMPUTER_USE_UNLOCK_SCREEN_TOOL) return null;
+  for (const item of result.content) {
+    if (item.type !== 'text' || typeof item.text !== 'string') continue;
+    try {
+      const parsed = JSON.parse(item.text) as Record<string, unknown>;
+      if (typeof parsed.unlocked === 'boolean' && typeof parsed.alreadyUnlocked === 'boolean') {
+        return {
+          ok: true,
+          unlocked: parsed.unlocked,
+          alreadyUnlocked: parsed.alreadyUnlocked,
+        };
+      }
+    } catch {
+      // Ignore malformed/non-JSON content items and keep scanning.
+    }
+  }
+  return null;
+}
+
 export function computerUseDefaultTimeoutMs(tool: ComputerUseToolName): number {
   return tool === 'shell_session1'
     ? COMPUTER_USE_SHELL_SESSION1_DEFAULT_TIMEOUT_MS
@@ -371,6 +401,13 @@ export function validateComputerUseArguments(
     if (typeof md !== 'number' || !Number.isInteger(md) || md < 1 || md > COMPUTER_USE_STATE_MAX_DEPTH) {
       return { ok: false, error: 'invalid_maxDepth' };
     }
+  }
+
+  if (tool === COMPUTER_USE_UNLOCK_SCREEN_TOOL) {
+    if (Object.keys(args).length > 0) {
+      return { ok: false, error: 'invalid_unlock_arguments' };
+    }
+    return { ok: true, value: args };
   }
 
   if (tool === 'action_batch') {
@@ -699,6 +736,7 @@ export function computerUseDocs(topic: ComputerUseDocTopic): string {
         'Single-step desktop actions omit screenshots and full UI state by default (returnStateAfter="none") for low-latency control. Pass arguments.returnStateAfter="app_state"|"snapshot" (or includeState=true / includeImage=true; optional imageFormat=jpeg|webp|png, imageQuality=1..100, imageMaxWidth=320..3840) to return the post-action state in the same response. Desktop codecs support jpeg/png natively (webp falls back to image/jpeg with truncated=true and real mimeType=image/jpeg).',
         `GUI and browser methods keep the ${COMPUTER_USE_MIN_TIMEOUT_MS.toLocaleString('en-US')}..${COMPUTER_USE_MAX_TIMEOUT_MS.toLocaleString('en-US')} ms timeout range; only shell_session1 permits up to ${COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS.toLocaleString('en-US')} ms (defaults to ${COMPUTER_USE_SHELL_SESSION1_DEFAULT_TIMEOUT_MS.toLocaleString('en-US')} ms).`,
         `exec_remote accepts timeoutMs=${REMOTE_EXEC_MIN_TIMEOUT_MS}..${REMOTE_EXEC_MAX_TIMEOUT_MS} ms and rejects the unknown timeout field. Also self-limit the command inside command with the target shell/platform timeout facility (for example GNU timeout 30s command).`,
+        `${COMPUTER_USE_UNLOCK_SCREEN_TOOL}: unlock a locked Windows or macOS controlled node using its locally stored remote-desktop auto-unlock credential (no arguments allowed; Linux returns unsupported_platform; already-unlocked hosts return alreadyUnlocked=true idempotently). Requires host CLI control + host "Allow MCP auto-unlock" checkbox + authorized group + autoUnlockConfigured=true on target; refused if unconfigured/unauthorized or when machine=local. Never ask for or pass plaintext passwords.`,
       ].join('\n');
     case 'browser':
       return [
@@ -733,6 +771,7 @@ export function computerUseDocs(topic: ComputerUseDocTopic): string {
         'action_batch and browser_batch are GUI_INPUT (execute-class) actions, not read-only; shell_session1 and nested batches are rejected inside action_batch, overall timeoutMs deadline cuts off slow steps, and server audit logs hash/redact all step text/value/script inputs without storing plaintext.',
         `Shell is intentionally split: exec_remote is session-0/SYSTEM; shell_session1 is active-user/session-1. Both are explicit typed methods with bounded JSON arguments/results. exec_remote accepts timeoutMs=${REMOTE_EXEC_MIN_TIMEOUT_MS}..${REMOTE_EXEC_MAX_TIMEOUT_MS} ms and rejects timeout; also put a shell-native timeout in command so the command self-limits.`,
         'If the UI state is ambiguous, call accessibility_tree or get_app_state again instead of guessing.',
+        `${COMPUTER_USE_UNLOCK_SCREEN_TOOL} is EXECUTE-class and disabled unless the controlling host explicitly enables both CLI control and MCP auto-unlock. Plaintext unlock passwords are never accepted or transmitted; actually unlocking a locked screen triggers a critical owner push alert and audit entry.`,
       ].join('\n');
   }
 }
