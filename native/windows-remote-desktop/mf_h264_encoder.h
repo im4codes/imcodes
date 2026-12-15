@@ -29,6 +29,7 @@
 #include "api/video_codecs/sdp_video_format.h"
 #include "api/video_codecs/video_encoder.h"
 #include "api/video_codecs/video_encoder_factory.h"
+#include "third_party/imcodes_remote_desktop/common/encode_speed_governor.h"
 #include "third_party/imcodes_remote_desktop/common/protocol_contracts.h"
 #include "third_party/imcodes_remote_desktop/d3d11_frame_buffer.h"
 #include "third_party/imcodes_remote_desktop/quality_ladder.h"
@@ -167,6 +168,11 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   bool RebindHardwareWithoutD3D11Locked();
   bool ActivateSoftwareFallbackLocked(const char* reason,
                                       bool blacklist_hardware);
+  bool StepDownHardwareResolutionLocked(const char* reason);
+  QualityPreference EffectiveQualityPreferenceLocked(bool cap_to_1080p) const;
+  QualitySelection SelectEffectiveQualityLocked(uint32_t target_bps,
+                                                bool cap_to_1080p) const;
+  void ApplySoftwareResolutionCapLocked();
   bool RecoverFromD3D11FailureLocked(bool device_lost,
                                        const char* reason,
                                        bool permanently_disable_d3d11);
@@ -222,6 +228,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   // runtime failure also burns the process-level fuse so replacement encoder
   // objects cannot thrash the same driver during this worker lifetime.
   bool hardware_disqualified_ = false;
+  bool hardware_resolution_capped_ = false;
   bool hardware_ = false;
   bool mft_d3d11_aware_ = false;
   bool d3d11_zero_copy_disqualified_ = false;

@@ -846,6 +846,33 @@ int main() {
   Require(floor.width >= rd::kMinimumVideoWidth &&
               floor.height >= rd::kMinimumVideoHeight,
           "capable source keeps the 1080p floor under congestion");
+  rd::QualityPreference low_bwe_1080;
+  low_bwe_1080.max_height = 1080;
+  low_bwe_1080.max_fps = 30;
+  low_bwe_1080.priority = rd::QualityPriority::kFramerate;
+  const rd::QualitySelection intel_congested_1080 =
+      rd::SelectQuality(691'000, 3840, 2160, low_bwe_1080);
+  Require(intel_congested_1080.height == 1080 &&
+              intel_congested_1080.width == 1920 &&
+              std::string(intel_congested_1080.id) == "1080p30",
+          "low BWE on 4K with max_height=1080 must select 1080p30, never 2160p30");
+  rd::QualityPreference low_bwe_native;
+  low_bwe_native.max_height = 0;
+  low_bwe_native.max_fps = 30;
+  const rd::QualitySelection intel_congested_native =
+      rd::SelectQuality(691'000, 3840, 2160, low_bwe_native);
+  Require(intel_congested_native.height == 1080 &&
+              intel_congested_native.width == 1920 &&
+              std::string(intel_congested_native.id) == "1080p30",
+          "low BWE on 4K with max_height=0 must pick lowest-pixel 1080p floor");
+  rd::QualityPreference nvidia_qhd;
+  nvidia_qhd.max_height = 0;
+  nvidia_qhd.max_fps = 60;
+  const rd::QualitySelection nvidia_1440 =
+      rd::SelectQuality(15'000'000, 2560, 1440, nvidia_qhd);
+  Require(nvidia_1440.height == 1440 && nvidia_1440.width == 2560 &&
+              std::string(nvidia_1440.id) == "1440p60",
+          "2560x1440 native at 15 Mbps preserves 1440p60");
   rd::QualityPreference legacy;
   legacy.max_height = 720;
   legacy.max_fps = 15;

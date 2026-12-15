@@ -210,6 +210,50 @@ void AQuietLinkDoesNotChangeTheSizeAtAll() {
   Require(changes == 0, "jitter that stays below the threshold never steps the size");
 }
 
+void WindowsHardwareOverdueAndSoftwareCapPoliciesHold() {
+  Require(rd::kHardwareFirstOutputTimeoutMs == 1'500,
+          "hardware first-output timeout matches bounded 1500ms constant");
+  Require(!rd::IsHardwareFirstOutputOverdue(0, 5'000),
+          "zero timestamp is never overdue");
+  Require(!rd::IsHardwareFirstOutputOverdue(1'000, 1'250),
+          "250ms Haswell cold-start must not trigger premature hardware disqualification");
+  Require(!rd::IsHardwareFirstOutputOverdue(1'000, 2'499),
+          "1499ms stays below timeout");
+  Require(rd::IsHardwareFirstOutputOverdue(1'000, 2'500),
+          "1500ms triggers hardware fallback well inside browser watchdog");
+  Require(!rd::IsHardwareFirstOutputOverdue(2'000, 1'500),
+          "non-monotonic timestamps never trigger overdue");
+
+  const rd::EncodeSize uhd = rd::ClampSoftwareEncodeDimensions(3840, 2160);
+  Require(uhd.width == 1920 && uhd.height == 1080,
+          "4K software fallback clamps cleanly to 1920x1080");
+  const rd::EncodeSize qhd = rd::ClampSoftwareEncodeDimensions(2560, 1440);
+  Require(qhd.width == 1920 && qhd.height == 1080,
+          "1440p software fallback clamps cleanly to 1920x1080");
+  const rd::EncodeSize fhd = rd::ClampSoftwareEncodeDimensions(1920, 1080);
+  Require(fhd.width == 1920 && fhd.height == 1080,
+          "1080p software encode stays untouched");
+  const rd::EncodeSize hd = rd::ClampSoftwareEncodeDimensions(1366, 768);
+  Require(hd.width == 1366 && hd.height == 768,
+          "sub-1080p software encode stays untouched");
+  const rd::EncodeSize portrait4k = rd::ClampSoftwareEncodeDimensions(2160, 3840);
+  Require(portrait4k.width <= 1920 && portrait4k.height <= 1080 &&
+              portrait4k.width >= 2 && portrait4k.height >= 2 &&
+              portrait4k.width % 2 == 0 && portrait4k.height % 2 == 0,
+          "4K portrait software clamp produces even dimensions within 1920x1080");
+
+  Require(rd::ShouldStepDownHardwareResolutionBeforeFallback(true, false, 3840, 2160),
+          "4K hardware failure steps down to 1080p hardware before disqualification");
+  Require(rd::ShouldStepDownHardwareResolutionBeforeFallback(true, false, 2560, 1440),
+          "1440p hardware failure steps down to 1080p hardware before disqualification");
+  Require(!rd::ShouldStepDownHardwareResolutionBeforeFallback(true, true, 3840, 2160),
+          "already resolution-capped hardware does not loop step-down");
+  Require(!rd::ShouldStepDownHardwareResolutionBeforeFallback(true, false, 1920, 1080),
+          "1080p hardware failure proceeds directly to software fallback");
+  Require(!rd::ShouldStepDownHardwareResolutionBeforeFallback(false, false, 3840, 2160),
+          "software mode never enters hardware step-down");
+}
+
 }  // namespace
 
 int main() {
@@ -225,6 +269,7 @@ int main() {
   NonFiniteSamplesAreRejected();
   AJitteryNetworkCannotMakeTheSizeFlipFlop();
   AQuietLinkDoesNotChangeTheSizeAtAll();
+  WindowsHardwareOverdueAndSoftwareCapPoliciesHold();
   std::cout << "encode speed governor counterfactuals passed\n";
   return 0;
 }

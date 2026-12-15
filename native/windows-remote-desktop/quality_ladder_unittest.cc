@@ -97,11 +97,12 @@ TEST(QualityLadderTest, SmoothKeepsFrameRateWhenNoLowerRungIsAllowed) {
   smooth.priority = QualityPriority::kFramerate;
   EXPECT_STREQ(SelectQuality(15'000'000, 5120, 2880, smooth).id, "1080p30");
   EXPECT_STREQ(SelectQuality(2'000'000, 5120, 2880, smooth).id, "1080p15");
-  // The 1080p floor prevents a capable source from descending to the old
-  // sub-1080 rungs; these very low targets retain the source's 2160p30 rung.
-  EXPECT_STREQ(SelectQuality(800'000, 5120, 2880, smooth).id, "2160p30");
-  EXPECT_STREQ(SelectQuality(500'000, 5120, 2880, smooth).id, "2160p30");
-  EXPECT_EQ(SelectQuality(500'000, 5120, 2880, smooth).height, 2160);
+  // The 1080p floor prevents a capable source from descending to sub-1080 rungs,
+  // while congestion fallback still honors max_height and picks the lowest-pixel
+  // 1080p rung rather than jumping up to 2160p30.
+  EXPECT_STREQ(SelectQuality(800'000, 5120, 2880, smooth).id, "1080p30");
+  EXPECT_STREQ(SelectQuality(500'000, 5120, 2880, smooth).id, "1080p30");
+  EXPECT_EQ(SelectQuality(500'000, 5120, 2880, smooth).height, 1080);
 }
 
 TEST(QualityLadderTest, SharpKeepsResolutionByShedFrameRate) {
@@ -342,6 +343,46 @@ TEST(QualityLadderTest, UncappedPreferenceTightenedForRelayDoesNotRequireRelayCe
       SelectQuality(4'000'000, 1920, 1080, preference);
   EXPECT_TRUE(low_bw.meets_preference_floor);
   EXPECT_EQ(low_bw.fps, 15);
+}
+
+TEST(QualityLadderTest, LowBandwidthCongestionHonorsMaxHeightAndAvoids4k) {
+  QualityPreference cap1080;
+  cap1080.max_height = 1080;
+  cap1080.max_fps = 30;
+  cap1080.priority = QualityPriority::kFramerate;
+  const QualitySelection congested_1080 =
+      SelectQuality(691'000, 3840, 2160, cap1080);
+  EXPECT_STREQ(congested_1080.id, "1080p30");
+  EXPECT_EQ(congested_1080.width, 1920);
+  EXPECT_EQ(congested_1080.height, 1080);
+
+  QualityPreference native_pref;
+  native_pref.max_height = 0;
+  native_pref.max_fps = 30;
+  const QualitySelection congested_native =
+      SelectQuality(691'000, 3840, 2160, native_pref);
+  EXPECT_STREQ(congested_native.id, "1080p30");
+  EXPECT_EQ(congested_native.width, 1920);
+  EXPECT_EQ(congested_native.height, 1080);
+
+  QualityPreference saver;
+  saver.max_height = 1080;
+  saver.max_fps = 15;
+  const QualitySelection congested_saver =
+      SelectQuality(691'000, 3840, 2160, saver);
+  EXPECT_STREQ(congested_saver.id, "1080p15");
+  EXPECT_EQ(congested_saver.width, 1920);
+  EXPECT_EQ(congested_saver.height, 1080);
+  EXPECT_EQ(congested_saver.fps, 15);
+
+  // High-BWE native 1440p remains unaffected.
+  QualityPreference qhd;
+  qhd.max_height = 0;
+  qhd.max_fps = 60;
+  const QualitySelection qhd60 = SelectQuality(15'000'000, 2560, 1440, qhd);
+  EXPECT_STREQ(qhd60.id, "1440p60");
+  EXPECT_EQ(qhd60.width, 2560);
+  EXPECT_EQ(qhd60.height, 1440);
 }
 
 }  // namespace

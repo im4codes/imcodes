@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { REMOTE_DESKTOP_LIMITS } from '../../shared/remote-desktop.js';
 import { readSource } from '../helpers/read-source.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -113,8 +114,17 @@ describe.skipIf(process.platform === 'win32')('remote-desktop common conformance
       'an empty declaration releases all that was held before it',
       'undeclared shared key is released once, for every owner',
       'a refused release is reported and the claim is dropped',
+      'low BWE on 4K with max_height=1080 must select 1080p30, never 2160p30',
+      'low BWE on 4K with max_height=0 must pick lowest-pixel 1080p floor',
+      '2560x1440 native at 15 Mbps preserves 1440p60',
     ]) {
       expect(fake).toContain(assertion);
     }
+  });
+
+  it('keeps the 2 GiB worker job-object memory cap aligned between C++ and shared TS', () => {
+    const jsonProtocol = readSource(resolve(COMMON, 'json_protocol.h'));
+    expect(jsonProtocol).toMatch(/kMaxWorkerMemoryBytes\s*=\s*2ULL\s*\*\s*1024ULL\s*\*\s*1024ULL\s*\*\s*1024ULL/);
+    expect(REMOTE_DESKTOP_LIMITS.MAX_WORKER_MEMORY_BYTES).toBe(2 * 1024 * 1024 * 1024);
   });
 });

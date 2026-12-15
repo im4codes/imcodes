@@ -216,27 +216,38 @@ QualitySelection SelectQuality(uint32_t target_bitrate_bps,
   }
   // Congestion may leave no rung whose historical bitrate threshold is
   // affordable. For a capable source, keep the 1080p floor and shed frame
-  // rate instead of dropping to a blurry 720p rung. The fallback is still
-  // bounded by the viewer's FPS ceiling and source dimensions.
+  // rate instead of dropping to a blurry 720p rung. Always honor max_height
+  // and pick the lowest-pixel floor rung (preferring higher fps up to the
+  // congestion cap on equal resolution) so low BWE never jumps up to 4K.
   if (preset == nullptr && source_can_hold_floor) {
-    const int congestion_fps_cap = std::min(max_fps, 30);
-    for (const Preset& candidate : kLadder) {
-      if (candidate.height >= kMinimumVideoHeight &&
-          candidate.height <= source_height && candidate.width <= source_width &&
-          candidate.fps <= congestion_fps_cap) {
-        preset = &candidate;
-        break;
-      }
-    }
-    if (preset == nullptr) {
+    const auto pick_congestion_floor = [&](int fps_cap) -> const Preset* {
+      const Preset* best = nullptr;
       for (const Preset& candidate : kLadder) {
-        if (candidate.height >= kMinimumVideoHeight &&
-            candidate.height <= source_height &&
-            candidate.width <= source_width && candidate.fps <= max_fps) {
-          preset = &candidate;
-          break;
+        if (candidate.height < kMinimumVideoHeight ||
+            candidate.height > source_height ||
+            candidate.width > source_width ||
+            (normalized.max_height > 0 &&
+             candidate.height > normalized.max_height) ||
+            candidate.fps > fps_cap) {
+          continue;
+        }
+        const uint64_t pixels =
+            static_cast<uint64_t>(candidate.width) * candidate.height;
+        const uint64_t best_pixels =
+            best == nullptr
+                ? 0
+                : static_cast<uint64_t>(best->width) * best->height;
+        if (best == nullptr || pixels < best_pixels ||
+            (pixels == best_pixels && candidate.fps > best->fps)) {
+          best = &candidate;
         }
       }
+      return best;
+    };
+    const int congestion_fps_cap = std::min(max_fps, 30);
+    preset = pick_congestion_floor(congestion_fps_cap);
+    if (preset == nullptr) {
+      preset = pick_congestion_floor(max_fps);
     }
   }
   if (preset == nullptr) preset = &kLadder.back();

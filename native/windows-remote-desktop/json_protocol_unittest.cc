@@ -181,5 +181,9 @@ TEST(JsonProtocolTest, StrictJsonParserRejectsTrailingContent) {
   EXPECT_FALSE(ParseJson("[]", &value));
 }
 
+TEST(JsonProtocolTest, WorkerMemoryCapSupports4kUmaIntegratedGpus) {
+  EXPECT_EQ(kMaxWorkerMemoryBytes, 2ULL * 1024ULL * 1024ULL * 1024ULL);
+}
+
 }  // namespace
 }  // namespace imcodes::rd

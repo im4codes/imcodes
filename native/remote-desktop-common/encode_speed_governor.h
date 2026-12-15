@@ -47,6 +47,12 @@ inline constexpr int kEncodeMaxLevel = 4;
 // levels available.
 inline constexpr int kEncodeMinWidth = 1920;
 inline constexpr int kEncodeMinHeight = 1080;
+inline constexpr int kSoftwareEncoderMaxWidth = 1920;
+inline constexpr int kSoftwareEncoderMaxHeight = 1080;
+// Long enough for older integrated hardware MFTs (e.g. Haswell QuickSync on 4K)
+// to emit their first frame after cold start/reconfigure, yet well below the
+// browser's 10-second receive watchdog.
+inline constexpr std::int64_t kHardwareFirstOutputTimeoutMs = 1'500;
 inline constexpr std::size_t kEncodeWindowFrames = 12;
 inline constexpr std::int64_t kEncodeStepDownHoldMs = 4'000;
 inline constexpr std::int64_t kEncodeStepUpHoldMs = 20'000;
@@ -146,6 +152,44 @@ class EncodeSpeedGovernor {
   int max_level_ = kEncodeMaxLevel;
   std::int64_t last_change_ms_ = std::numeric_limits<std::int64_t>::min() / 2;
 };
+
+inline bool IsHardwareFirstOutputOverdue(std::int64_t first_input_at_ms,
+                                         std::int64_t now_ms) noexcept {
+  return first_input_at_ms > 0 && now_ms >= first_input_at_ms &&
+         now_ms - first_input_at_ms >= kHardwareFirstOutputTimeoutMs;
+}
+
+inline EncodeSize ClampDimensionsToMaxBounds(int width,
+                                             int height,
+                                             int max_width,
+                                             int max_height) noexcept {
+  const int safe_width = EvenAtLeastTwoGovernor(std::max(2, width));
+  const int safe_height = EvenAtLeastTwoGovernor(std::max(2, height));
+  if (max_width <= 0 || max_height <= 0 ||
+      (safe_width <= max_width && safe_height <= max_height)) {
+    return EncodeSize{safe_width, safe_height};
+  }
+  const double scale = std::min(
+      static_cast<double>(max_width) / static_cast<double>(safe_width),
+      static_cast<double>(max_height) / static_cast<double>(safe_height));
+  return EncodeSize{EvenAtLeastTwoGovernor(safe_width * scale),
+                    EvenAtLeastTwoGovernor(safe_height * scale)};
+}
+
+inline EncodeSize ClampSoftwareEncodeDimensions(int width, int height) noexcept {
+  return ClampDimensionsToMaxBounds(width, height, kSoftwareEncoderMaxWidth,
+                                      kSoftwareEncoderMaxHeight);
+}
+
+inline bool ShouldStepDownHardwareResolutionBeforeFallback(
+    bool hardware,
+    bool hardware_resolution_capped,
+    int width,
+    int height) noexcept {
+  return hardware && !hardware_resolution_capped &&
+         (width > kSoftwareEncoderMaxWidth ||
+          height > kSoftwareEncoderMaxHeight);
+}
 
 }  // namespace imcodes::rd
 

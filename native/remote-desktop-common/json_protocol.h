@@ -32,7 +32,12 @@ inline constexpr size_t kMaxSessions = 4;
 inline constexpr size_t kMaxCaptureSources = 4;
 inline constexpr size_t kMaxGpuCaptureSurfaces = 4;
 inline constexpr size_t kMaxEncoderQueueFrames = 3;
-inline constexpr size_t kMaxWorkerMemoryBytes = 1024ULL * 1024ULL * 1024ULL;
+// Unified memory ceiling enforced by the Windows Job Object. On UMA integrated
+// GPUs (Intel HD/UHD/Iris, AMD iGPU) driving 4K displays, D3D11/DXGI/QuickSync
+// driver surfaces count against PrivateMemorySize64 (~600-930 MB peak), so 1 GiB
+// triggered spurious AlignedMalloc OOM crashes; 2 GiB accommodates 4K UMA
+// surfaces while still bounding genuine leaks.
+inline constexpr size_t kMaxWorkerMemoryBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
 inline constexpr uint32_t kMaxVideoBitrateBps = 15'000'000;
 inline constexpr uint32_t kMaxAggregateVideoBitrateBps = 800'000'000;
 
