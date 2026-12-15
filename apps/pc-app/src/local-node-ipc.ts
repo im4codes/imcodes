@@ -433,11 +433,10 @@ export function createPcAppLocalNodeController(
   let installing = false;
   let originEpoch = 0;
   let registeredIpc: PcAppIpcMainLike | null = null;
-  let activeAutoClaim: Promise<PcAppLocalNodeAutoClaimResult> | null = null;
+  let activeAutoClaim: Promise<PcAppLocalNodeAutoClaimResult & { authChanged?: boolean }> | null = null;
   let activeClaimOrigin: string | null = null;
   let activeClaimSessionHash: string | null = null;
   let pendingAutoClaimTarget: { origin: string; epoch: number } | null = null;
-  let lastRunAbortedForAuthChange = false;
   const autoClaimStates = new Map<
     string,
     { outcome: PcAppLocalNodeAutoClaimOutcome; at: number; sessionHash: string }
@@ -506,7 +505,7 @@ export function createPcAppLocalNodeController(
       ? hashSessionCookie(sessionValue.trim())
       : null;
     if (
-      activeAutoClaim !== null
+      (activeAutoClaim !== null || installing)
       && activeClaimOrigin === (normalized ?? currentOrigin)
       && nextHash !== null
       && activeClaimSessionHash !== null
@@ -584,7 +583,7 @@ export function createPcAppLocalNodeController(
     identity: LocalNodePublicIdentity,
     auth: { sessionValue: string; csrfValue: string },
     source: 'auto' | 'manual',
-  ): Promise<PcAppLocalNodeAutoClaimResult> => {
+  ): Promise<PcAppLocalNodeAutoClaimResult & { authChanged?: boolean }> => {
     const isSameTrustedContext = () => (
       originEpoch === initiatedEpoch
       && normalizeHttpOrigin(deps.getCurrentTrustedOrigin()) === initiatedOrigin
@@ -752,12 +751,10 @@ export function createPcAppLocalNodeController(
       const liveSession = liveCookies.sessionValue?.trim() ?? '';
       const liveCsrf = liveCookies.csrfValue?.trim() ?? '';
       if (!liveSession || !liveCsrf) {
-        lastRunAbortedForAuthChange = true;
-        return { outcome: 'untrusted_origin', nodeId: identity.nodeId };
+        return { outcome: 'untrusted_origin', nodeId: identity.nodeId, authChanged: true };
       }
       if (liveSession !== auth.sessionValue || liveCsrf !== auth.csrfValue) {
-        lastRunAbortedForAuthChange = true;
-        return { outcome: 'untrusted_origin', nodeId: identity.nodeId };
+        return { outcome: 'untrusted_origin', nodeId: identity.nodeId, authChanged: true };
       }
     } catch {
       return { outcome: 'untrusted_origin', nodeId: identity.nodeId };
@@ -871,10 +868,9 @@ export function createPcAppLocalNodeController(
       return { outcome: 'in_flight', nodeId: identity.nodeId };
     }
 
-    lastRunAbortedForAuthChange = false;
     activeClaimOrigin = initiatedOrigin;
     activeClaimSessionHash = null;
-    const promise = (async (): Promise<PcAppLocalNodeAutoClaimResult> => {
+    const promise = (async (): Promise<PcAppLocalNodeAutoClaimResult & { authChanged?: boolean }> => {
       const cookies = await deps.getSessionCookies(initiatedOrigin);
       if (originEpoch !== initiatedEpoch || normalizeHttpOrigin(deps.getCurrentTrustedOrigin()) !== initiatedOrigin) {
         return { outcome: 'untrusted_origin', nodeId: identity.nodeId };
@@ -895,19 +891,24 @@ export function createPcAppLocalNodeController(
     })();
 
     activeAutoClaim = promise;
-    let finalResult: PcAppLocalNodeAutoClaimResult | null = null;
+    let finalResult: (PcAppLocalNodeAutoClaimResult & { authChanged?: boolean }) | null = null;
     try {
       finalResult = await promise;
-      return finalResult;
+      return { outcome: finalResult.outcome, nodeId: finalResult.nodeId };
     } finally {
-      const authAborted = lastRunAbortedForAuthChange;
-      lastRunAbortedForAuthChange = false;
       if (activeAutoClaim === promise) {
         activeAutoClaim = null;
-        activeClaimOrigin = null;
-        activeClaimSessionHash = null;
+        if (!installing) {
+          activeClaimOrigin = null;
+          activeClaimSessionHash = null;
+        }
       }
-      drainPendingAutoClaim(initiatedOrigin, initiatedEpoch, finalResult?.outcome, authAborted);
+      drainPendingAutoClaim(
+        initiatedOrigin,
+        initiatedEpoch,
+        finalResult?.outcome,
+        Boolean(finalResult?.authChanged),
+      );
     }
   };
 
@@ -926,11 +927,18 @@ export function createPcAppLocalNodeController(
 
     installing = true;
     notifyChanged();
+    let manualOutcome: PcAppLocalNodeAutoClaimOutcome | undefined;
+    let manualAuthChanged = false;
     try {
       if (activeAutoClaim) {
-        const bgResult = await activeAutoClaim.catch(() => ({ outcome: 'failed' as const, nodeId: null }));
-        if (!isSameTrustedContext()) return { ok: false, errorCode: 'untrusted_origin' };
+        const bgResult = await activeAutoClaim.catch(() => ({ outcome: 'failed' as const, nodeId: null, authChanged: false }));
+        if (bgResult.authChanged) manualAuthChanged = true;
+        if (!isSameTrustedContext()) {
+          manualOutcome = 'untrusted_origin';
+          return { ok: false, errorCode: 'untrusted_origin' };
+        }
         if (bgResult.outcome === 'claimed') {
+          manualOutcome = 'claimed';
           return {
             ok: true,
             nodeId: bgResult.nodeId,
@@ -939,13 +947,20 @@ export function createPcAppLocalNodeController(
         }
       }
 
+      activeClaimOrigin = initiatedOrigin;
+      activeClaimSessionHash = null;
       const cookies = await deps.getSessionCookies(initiatedOrigin);
-      if (!isSameTrustedContext()) return { ok: false, errorCode: 'untrusted_origin' };
+      if (!isSameTrustedContext()) {
+        manualOutcome = 'untrusted_origin';
+        return { ok: false, errorCode: 'untrusted_origin' };
+      }
       const sessionValue = cookies.sessionValue?.trim() ?? '';
       const csrfValue = cookies.csrfValue?.trim() ?? '';
       if (!sessionValue || !csrfValue) {
+        manualOutcome = 'not_authenticated';
         return { ok: false, errorCode: 'not_authenticated' };
       }
+      activeClaimSessionHash = hashSessionCookie(sessionValue);
 
       // Fast path: if a same-origin unclaimed pre-deployed node is running locally, claim it with zero elevation.
       const localIdentity = readLocalNodePublicIdentity(getCandidatePaths());
@@ -957,6 +972,8 @@ export function createPcAppLocalNodeController(
           { sessionValue, csrfValue },
           'manual',
         );
+        manualOutcome = claimResult.outcome;
+        if (claimResult.authChanged) manualAuthChanged = true;
         if (claimResult.outcome === 'untrusted_origin') {
           return { ok: false, errorCode: 'untrusted_origin' };
         }
@@ -1189,8 +1206,12 @@ export function createPcAppLocalNodeController(
       return { ok: true, nodeId: finalStatus.nodeId, localBoundServerId: finalStatus.localBoundServerId };
     } finally {
       installing = false;
+      if (!activeAutoClaim) {
+        activeClaimOrigin = null;
+        activeClaimSessionHash = null;
+      }
       notifyChanged();
-      drainPendingAutoClaim(initiatedOrigin, initiatedEpoch);
+      drainPendingAutoClaim(initiatedOrigin, initiatedEpoch, manualOutcome, manualAuthChanged);
     }
   };
 

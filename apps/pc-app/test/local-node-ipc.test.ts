@@ -1152,4 +1152,87 @@ describe('PC App local controlled-node IPC', () => {
       expect(fetchCalls).toContain('POST https://server-b.example/api/qr-auth/confirm');
     });
   });
+
+  it('replays pending auto-claim for newly switched same-origin account after manual install fast-path suspends and aborts', async () => {
+    for (const withNotify of [true, false] as const) {
+      const dir = makeTempDir(`pc-app-manual-acct-switch-${withNotify ? 'notify' : 'silent'}-`);
+      const idPath = join(dir, 'public-identity.json');
+      writeFileSync(idPath, JSON.stringify({ version: 1, nodeId: '1234567890', serverUrl: 'https://im.example' }));
+
+      let activeCookies = { sessionValue: 'sess-user-A', csrfValue: 'csrf-user-A' };
+      let claimState: 'unclaimed' | 'claimed' = 'unclaimed';
+      let releaseAction!: () => void;
+      let blockedOnce = false;
+      const actionGate = new Promise<void>((resolve) => { releaseAction = resolve; });
+      const confirmCookiesSeen: Array<{ cookie: string | null; csrf: string | null }> = [];
+      const fetchCalls: string[] = [];
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const headers = new Headers(init?.headers);
+        fetchCalls.push(`${init?.method ?? 'GET'} ${url}`);
+        if (url === 'http://127.0.0.1:43751/') {
+          const res = new Response('<script>var B={"csrf":"local-csrf"};</script>', {
+            status: 200,
+            headers: { 'set-cookie': 'aidesk-local-session=local-sess; HttpOnly' },
+          });
+          Object.defineProperty(res, 'url', { value: url });
+          return res;
+        }
+        if (url === 'http://127.0.0.1:43751/api/state') {
+          const res = new Response(JSON.stringify({ publicNodeId: '1234567890', claimState }), { status: 200 });
+          Object.defineProperty(res, 'url', { value: url });
+          return res;
+        }
+        if (url === 'http://127.0.0.1:43751/api/action') {
+          if (!blockedOnce) {
+            blockedOnce = true;
+            await actionGate;
+          }
+          const res = new Response(JSON.stringify({
+            ok: true,
+            qrClaim: { qrUrl: 'https://im.example/qr-auth?s=0123456789abcdef01234567&t=secretTokenValue_1234567890abcd' },
+          }), { status: 200 });
+          Object.defineProperty(res, 'url', { value: url });
+          return res;
+        }
+        if (url === 'https://im.example/api/qr-auth/confirm') {
+          confirmCookiesSeen.push({ cookie: headers.get('cookie'), csrf: headers.get('x-csrf-token') });
+          claimState = 'claimed';
+          const res = new Response(JSON.stringify({ ok: true }), { status: 200 });
+          Object.defineProperty(res, 'url', { value: url });
+          return res;
+        }
+        return new Response('', { status: 404 });
+      });
+
+      const ctrl = createPcAppLocalNodeController(makeDeps({
+        identityPaths: [idPath],
+        getSessionCookies: async () => activeCookies,
+        fetchImpl: fetchMock as unknown as typeof fetch,
+      }));
+
+      const manualA = ctrl.installThisComputer();
+      await vi.waitFor(() => {
+        expect(fetchCalls).toContain('POST http://127.0.0.1:43751/api/action');
+      });
+
+      // Switch account on the same origin while manual fast-path claim is suspended.
+      activeCookies = { sessionValue: 'sess-user-B', csrfValue: 'csrf-user-B' };
+      if (withNotify) {
+        ctrl.notifyAuthSessionCookieUpdated('https://im.example', 'sess-user-B');
+      }
+      expect(await ctrl.tryAutoClaimLocalNode()).toEqual({ outcome: 'in_flight', nodeId: '1234567890' });
+
+      releaseAction();
+      expect(await manualA).toEqual({ ok: false, errorCode: 'untrusted_origin' });
+
+      await vi.waitFor(() => {
+        expect(confirmCookiesSeen).toHaveLength(1);
+      });
+      expect(confirmCookiesSeen).toEqual([
+        { cookie: 'rcc_session=sess-user-B; rcc_csrf=csrf-user-B', csrf: 'csrf-user-B' },
+      ]);
+    }
+  });
 });
