@@ -1292,21 +1292,27 @@ describe('welcome-session-bootstrap', () => {
     process.env.IMCODES_OPENCODE_TRANSPORT = 'embedded';
     resetOpenCodeCliCache();
 
-    const makeMockRuntime = (port: number, opts?: { hangList?: boolean; blockStart?: boolean }) => {
+    const makeMockRuntime = (port: number, opts?: { hangList?: boolean; blockStart?: boolean; onListStarted?: () => void }) => {
       const serverClose = vi.fn(async () => {});
       let resolveStart!: (val: any) => void;
       const startGate = new Promise<any>((resolve) => { resolveStart = resolve; });
       const runtime = {
         client: {
           provider: {
-            list: vi.fn(() => (opts?.hangList
-              ? new Promise(() => {})
-              : Promise.resolve({ data: [{ id: 'opencode', name: 'OpenCode', activation: 'enabled' }] }))),
+            list: vi.fn(() => {
+              opts?.onListStarted?.();
+              return opts?.hangList
+                ? new Promise(() => {})
+                : Promise.resolve({ data: [{ id: 'opencode', name: 'OpenCode', activation: 'enabled' }] });
+            }),
           },
           model: {
-            list: vi.fn(() => (opts?.hangList
-              ? new Promise(() => {})
-              : Promise.resolve({ data: [{ providerID: 'opencode', modelID: 'big-pickle', name: 'Big Pickle', enabled: true, type: 'chat' }] }))),
+            list: vi.fn(() => {
+              opts?.onListStarted?.();
+              return opts?.hangList
+                ? new Promise(() => {})
+                : Promise.resolve({ data: [{ providerID: 'opencode', modelID: 'big-pickle', name: 'Big Pickle', enabled: true, type: 'chat' }] });
+            }),
             default: vi.fn(async () => ({ data: { providerID: 'opencode', modelID: 'big-pickle' } })),
           },
           event: { subscribe: vi.fn(async () => ({ stream: (async function* () {})() })) },
@@ -1350,16 +1356,19 @@ describe('welcome-session-bootstrap', () => {
       expect(healthyAfterAbort.serverClose).toHaveBeenCalledTimes(1);
 
       // 2) Concurrent real user session joins DURING probe listModels -> probe timeout MUST NOT disconnect shared instance!
-      const sharedRuntime = makeMockRuntime(42183, { hangList: true });
+      let notifyListStarted!: () => void;
+      const listStarted = new Promise<void>((resolve) => { notifyListStarted = resolve; });
+      const sharedRuntime = makeMockRuntime(42183, { hangList: true, onListStarted: notifyListStarted });
       openCodeSdkRuntimeHooks.start = vi.fn(async () => sharedRuntime.runtime);
       const probePromise = probeWelcomeSdkCandidate('opencode-sdk', {
         installedAgents: { 'opencode-sdk': { installed: true } },
-        timeoutMs: 60,
+        timeoutMs: 250,
         cleanupTimeoutMs: 50,
         ensureProviderConnected: (id, cfg, opts) => providerRegistry.ensureProviderConnected(id, cfg, { ...opts, probe: true }),
         disconnectOwnedProvider: (id, provider) => providerRegistry.disconnectOwnedProbeProvider(id, provider),
       });
-      await vi.waitFor(() => expect(providerRegistry.getProvider('opencode-sdk')).toBeDefined());
+      await listStarted;
+      expect(providerRegistry.getProvider('opencode-sdk')).toBeDefined();
       const concurrentUserProvider = await providerRegistry.ensureProviderConnected('opencode-sdk', {});
       expect(await probePromise).toBeNull();
       // Shared instance MUST remain connected & live for the real user session

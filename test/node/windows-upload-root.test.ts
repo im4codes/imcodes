@@ -542,11 +542,14 @@ describe('Windows LocalSystem upload staging root (Option 1 partition)', () => {
 
     let releaseAliceStream!: () => void;
     const aliceStreamGate = new Promise<void>((resolve) => { releaseAliceStream = resolve; });
+    let markAliceRequestArrived!: () => void;
+    const aliceRequestArrived = new Promise<void>((resolve) => { markAliceRequestArrived = resolve; });
     const payloadA = Buffer.from('from-alice-concurrent');
     const payloadB = Buffer.from('from-bob-concurrent');
 
     const server = createServer((req, res) => {
       if (req.url === '/alice-slow') {
+        markAliceRequestArrived();
         res.writeHead(200, { 'content-type': 'text/plain', 'content-length': String(payloadA.length) });
         void aliceStreamGate.then(() => {
           res.end(payloadA);
@@ -576,8 +579,8 @@ describe('Windows LocalSystem upload staging root (Option 1 partition)', () => {
       downloadUrl: `http://127.0.0.1:${port}/alice-slow`,
     }, { send: (msg) => sentAlice.push(msg as Record<string, unknown>) });
 
-    // Wait a tick so Alice is past ensureUploadDirectory and blocked on HTTP stream; now switch user to Bob!
-    await new Promise((r) => setTimeout(r, 30));
+    // Deterministically wait until /alice-slow is received (proving ensureUploadDirectory has already pinned aliceUploads) before switching user to Bob!
+    await aliceRequestArrived;
     currentRoot = bobUploads;
 
     const sentBob: Array<Record<string, unknown>> = [];
