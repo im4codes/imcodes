@@ -9,6 +9,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -2545,6 +2546,82 @@ exit 0
     expect(r3.status, r3.stderr).toBe(0);
     expect(readFileSync(resumeCallsLog, 'utf8').trim().split('\n')).toHaveLength(2);
 
+    // 3e. Existing credential.json paired with untrusted pending markers (0666 file, 0775 dir, or symlink) MUST skip Edge
+    for (const badCase of ['world-writable-file', 'group-writable-dir', 'symlink-file'] as const) {
+      const untrustedIso = join(work, `iso-untrusted-${badCase}`);
+      const untrustedCred = join(untrustedIso, 'etc', 'imcodes', 'node', 'credential.json');
+      const untrustedAppSup = join(untrustedIso, 'Library', 'Application Support');
+      const untrustedImcodesDir = join(untrustedAppSup, 'IM.codes');
+      const untrustedStateDir = join(untrustedImcodesDir, 'pc-app');
+      const untrustedMarker = join(untrustedStateDir, 'edge-install.pending');
+      mkdirSync(join(untrustedCred, '..'), { recursive: true });
+      writeFileSync(untrustedCred, '{"nodeId":"bound-existing"}\n', 'utf8');
+      mkdirSync(untrustedStateDir, { recursive: true });
+      chmodSync(untrustedAppSup, 0o755);
+      chmodSync(untrustedImcodesDir, 0o755);
+      if (badCase === 'world-writable-file') {
+        chmodSync(untrustedStateDir, 0o755);
+        writeFileSync(untrustedMarker, 'pending\n', 'utf8');
+        chmodSync(untrustedMarker, 0o666);
+      } else if (badCase === 'group-writable-dir') {
+        chmodSync(untrustedStateDir, 0o775);
+        writeFileSync(untrustedMarker, 'pending\n', 'utf8');
+        chmodSync(untrustedMarker, 0o644);
+      } else {
+        chmodSync(untrustedStateDir, 0o755);
+        const decoy = join(work, `decoy-${badCase}`);
+        writeFileSync(decoy, 'pending\n', 'utf8');
+        symlinkSync(decoy, untrustedMarker);
+      }
+      const callsBeforeUntrusted = readFileSync(resumeCallsLog, 'utf8').trim().split('\n').length;
+      const uRes = spawnSync('/bin/sh', [join(resumeDir, 'postinstall')], {
+        env: {
+          PATH: `${mockBinDir}:/usr/bin:/bin`,
+          LC_ALL: 'en_US.UTF-8',
+          IMCODES_ISOLATED_ROOT: untrustedIso,
+        },
+        encoding: 'utf8',
+        timeout: 10000,
+      });
+      expect(uRes.status, uRes.stderr).toBe(0);
+      expect(readFileSync(resumeCallsLog, 'utf8').trim().split('\n')).toHaveLength(callsBeforeUntrusted);
+    }
+
+    // 3f. Clean host where pending marker cannot be written (read-only parent or symlink path) MUST skip launching Edge
+    for (const writeFailCase of ['readonly-parent', 'symlink-target'] as const) {
+      const failWriteIso = join(work, `iso-write-fail-${writeFailCase}`);
+      const failImcodesDir = join(failWriteIso, 'Library', 'Application Support', 'IM.codes');
+      const callsBeforeFailWrite = readFileSync(resumeCallsLog, 'utf8').trim().split('\n').length;
+      if (writeFailCase === 'readonly-parent') {
+        mkdirSync(failImcodesDir, { recursive: true });
+        chmodSync(join(failWriteIso, 'Library', 'Application Support'), 0o755);
+        chmodSync(failImcodesDir, 0o555);
+      } else {
+        const failStateDir = join(failImcodesDir, 'pc-app');
+        mkdirSync(failStateDir, { recursive: true });
+        chmodSync(join(failWriteIso, 'Library', 'Application Support'), 0o755);
+        chmodSync(failImcodesDir, 0o755);
+        chmodSync(failStateDir, 0o755);
+        const linkTarget = join(work, 'write-fail-decoy');
+        writeFileSync(linkTarget, '', 'utf8');
+        symlinkSync(linkTarget, join(failStateDir, 'edge-install.pending'));
+      }
+      const wfRes = spawnSync('/bin/sh', [join(resumeDir, 'postinstall')], {
+        env: {
+          PATH: `${mockBinDir}:/usr/bin:/bin`,
+          LC_ALL: 'en_US.UTF-8',
+          IMCODES_ISOLATED_ROOT: failWriteIso,
+        },
+        encoding: 'utf8',
+        timeout: 10000,
+      });
+      if (writeFailCase === 'readonly-parent') {
+        chmodSync(failImcodesDir, 0o755);
+      }
+      expect(wfRes.status, wfRes.stderr).toBe(0);
+      expect(readFileSync(resumeCallsLog, 'utf8').trim().split('\n')).toHaveLength(callsBeforeFailWrite);
+    }
+
     // 4. Mocked macOS pkgbuild + productbuild + sign + notarize + latest-mac.yml keeps .zip and appends .pkg
     mkdirSync(outDir, { recursive: true });
     const latestYamlPath = join(outDir, 'latest-mac.yml');
@@ -2667,10 +2744,16 @@ exit 0
     expect(ps1Text).toContain('taskkill /PID');
     expect(ps1Text).toContain('exit 124');
     expect(ps1Text).toContain("IMCODES_SKIP_POST_INSTALL_ONBOARDING = '1'");
-    expect(ps1Text).toContain('edge-install.pending');
+    expect(ps1Text).toContain('OpenBaseKey');
+    expect(ps1Text).toContain('LocalMachine');
+    expect(ps1Text).toContain('Registry64');
+    expect(ps1Text).toContain('Registry32');
     expect(ps1Text).toContain('EdgeInstallPending');
     expect(ps1Text).toContain('Test-NoReparsePoint');
-    expect(ps1Text).toContain('Remove-Item -LiteralPath $pendingFile');
+    expect(ps1Text).toContain('Write-PendingMarker');
+    expect(ps1Text).toContain('Clear-PendingMarker');
+    expect(ps1Text).not.toContain('IMCODES_ISOLATED_ROOT');
+    expect(ps1Text).not.toContain('imcodes-pc-app');
 
     mkdirSync(join(winUnpacked, 'resources', 'controlled-node'), { recursive: true });
     writeFileSync(join(winUnpacked, 'IM.codes.exe'), 'MZ-shell');
@@ -2710,7 +2793,7 @@ exit 0
       const tPs0 = Date.now();
       const psRun = runPowerShell(
         pwsh,
-        `$env:IMCODES_ISOLATED_ROOT = '${psIsoRoot}'; & "${staged.installEdgePs1!}" -EdgeExe "${noisyStub}" -ServerUrl "https://app.im.codes" -TimeoutMs 800`,
+        `& "${staged.installEdgePs1!}" -EdgeExe "${noisyStub}" -ServerUrl "https://app.im.codes" -TimeoutMs 800 -TestStateDir "${psIsoRoot}"`,
       );
       const psElapsedMs = Date.now() - tPs0;
       expect(psRun.status).toBe(124);
@@ -2721,25 +2804,42 @@ exit 0
       expect(Number.isInteger(psHungPid) && psHungPid > 0).toBe(true);
       expect(() => process.kill(psHungPid, 0)).toThrow();
 
-      // Resume-after-post-credential-timeout & existing-node skip counterexamples
+      // Existing credential paired with an untrusted ProgramData pending file MUST skip Edge completely
       const psBoundIso = join(work, 'ps-iso-bound');
       const psBoundCred = join(psBoundIso, 'ProgramData', 'imcodes-node', 'credential.json');
+      const psUntrustedFile = join(psBoundIso, 'ProgramData', 'imcodes-pc-app', 'edge-install.pending');
       const psSkipLog = join(work, 'ps-skip.log');
       const psSkipStub = join(work, 'ps-skip-stub.sh');
       mkdirSync(join(psBoundCred, '..'), { recursive: true });
       writeFileSync(psBoundCred, '{"nodeId":"win-bound"}\n', 'utf8');
+      mkdirSync(join(psUntrustedFile, '..'), { recursive: true });
+      writeFileSync(psUntrustedFile, '1\n', 'utf8');
       writeFileSync(psSkipStub, `#!/bin/sh\necho called >> "${psSkipLog}"\nexit 0\n`, { mode: 0o755 });
       const skipRun = runPowerShell(
         pwsh,
-        `$env:IMCODES_ISOLATED_ROOT = '${psBoundIso}'; & "${staged.installEdgePs1!}" -EdgeExe "${psSkipStub}" -ServerUrl "https://app.im.codes" -TimeoutMs 2000`,
+        `& "${staged.installEdgePs1!}" -EdgeExe "${psSkipStub}" -ServerUrl "https://app.im.codes" -TimeoutMs 2000 -TestStateDir "${psBoundIso}"`,
       );
       expect(skipRun.status).toBe(0);
       expect(existsSync(psSkipLog)).toBe(false);
 
+      // Failure to persist pending marker MUST abort BEFORE launching Edge
+      const psWriteFailIso = join(work, 'ps-iso-write-fail');
+      const psWriteFailProtected = join(psWriteFailIso, 'protected-hklm');
+      mkdirSync(psWriteFailProtected, { recursive: true });
+      chmodSync(psWriteFailProtected, 0o555);
+      const writeFailRun = runPowerShell(
+        pwsh,
+        `& "${staged.installEdgePs1!}" -EdgeExe "${psSkipStub}" -ServerUrl "https://app.im.codes" -TimeoutMs 2000 -TestStateDir "${psWriteFailIso}"`,
+      );
+      chmodSync(psWriteFailProtected, 0o755);
+      expect(writeFailRun.status).toBe(1);
+      expect(existsSync(psSkipLog)).toBe(false);
+
+      // Resume-after-post-credential-timeout preserving credential.json byte-for-byte, then skipping next run
       const psResumeIso = join(work, 'ps-iso-resume');
       const psResumeCred = join(psResumeIso, 'ProgramData', 'imcodes-node', 'credential.json');
       const psResumeSvc = join(psResumeIso, 'var', 'service-registered.flag');
-      const psResumePending = join(psResumeIso, 'ProgramData', 'imcodes-pc-app', 'edge-install.pending');
+      const psResumePending = join(psResumeIso, 'protected-hklm', 'edge-install.pending');
       const psResumeLog = join(work, 'ps-resume.log');
       const psResumeStub = join(work, 'ps-resume-stub.sh');
       writeFileSync(
@@ -2767,7 +2867,7 @@ exit 0
       );
       const wr1 = runPowerShell(
         pwsh,
-        `$env:IMCODES_ISOLATED_ROOT = '${psResumeIso}'; & "${staged.installEdgePs1!}" -EdgeExe "${psResumeStub}" -ServerUrl "https://app.im.codes" -TimeoutMs 800`,
+        `& "${staged.installEdgePs1!}" -EdgeExe "${psResumeStub}" -ServerUrl "https://app.im.codes" -TimeoutMs 800 -TestStateDir "${psResumeIso}"`,
       );
       expect(wr1.status).toBe(124);
       expect(existsSync(psResumeCred)).toBe(true);
@@ -2777,7 +2877,7 @@ exit 0
 
       const wr2 = runPowerShell(
         pwsh,
-        `$env:IMCODES_ISOLATED_ROOT = '${psResumeIso}'; & "${staged.installEdgePs1!}" -EdgeExe "${psResumeStub}" -ServerUrl "https://app.im.codes" -TimeoutMs 2000`,
+        `& "${staged.installEdgePs1!}" -EdgeExe "${psResumeStub}" -ServerUrl "https://app.im.codes" -TimeoutMs 2000 -TestStateDir "${psResumeIso}"`,
       );
       expect(wr2.status).toBe(0);
       expect(existsSync(psResumeSvc)).toBe(true);
@@ -2786,7 +2886,7 @@ exit 0
 
       const wr3 = runPowerShell(
         pwsh,
-        `$env:IMCODES_ISOLATED_ROOT = '${psResumeIso}'; & "${staged.installEdgePs1!}" -EdgeExe "${psResumeStub}" -ServerUrl "https://app.im.codes" -TimeoutMs 2000`,
+        `& "${staged.installEdgePs1!}" -EdgeExe "${psResumeStub}" -ServerUrl "https://app.im.codes" -TimeoutMs 2000 -TestStateDir "${psResumeIso}"`,
       );
       expect(wr3.status).toBe(0);
       expect(readFileSync(psResumeLog, 'utf8').trim().split('\n')).toHaveLength(2);

@@ -1476,29 +1476,134 @@ else
 fi
 
 ROOT_PREFIX="\${IMCODES_ISOLATED_ROOT:-}"
-STATE_DIR="$ROOT_PREFIX/Library/Application Support/IM.codes/pc-app"
+LIB_DIR="$ROOT_PREFIX/Library"
+APP_SUPPORT_DIR="$LIB_DIR/Application Support"
+IMCODES_SUPPORT_DIR="$APP_SUPPORT_DIR/IM.codes"
+STATE_DIR="$IMCODES_SUPPORT_DIR/pc-app"
 PENDING_MARKER="$STATE_DIR/edge-install.pending"
+CALLER_UID="$(id -u 2>/dev/null || echo 1)"
+
+read_uid_mode() {
+  p="$1"
+  out="$(stat -c '%u:%a' "$p" 2>/dev/null || stat -f '%u:%Lp' "$p" 2>/dev/null || true)"
+  [ -n "$out" ] || return 1
+  printf '%s\\n' "$out"
+}
+
+is_protected_node() {
+  p="$1"
+  allow_group_write="$2"
+  expect_type="$3"
+  [ -e "$p" ] && [ ! -L "$p" ] || return 1
+  if [ "$expect_type" = "dir" ]; then
+    [ -d "$p" ] || return 1
+  elif [ "$expect_type" = "file" ]; then
+    [ -f "$p" ] || return 1
+  fi
+  um="$(read_uid_mode "$p")" || return 1
+  p_uid="\${um%%:*}"
+  p_mode="\${um#*:}"
+  case "$p_mode" in
+    ?) p_mode="000$p_mode" ;;
+    ??) p_mode="00$p_mode" ;;
+    ???) p_mode="0$p_mode" ;;
+  esac
+  if [ "$CALLER_UID" = "0" ] && [ "$p_uid" != "0" ]; then
+    return 1
+  fi
+  case "$p_mode" in
+    *[2367]) return 1 ;;
+  esac
+  if [ "$allow_group_write" != "1" ]; then
+    g_part="\${p_mode%?}"
+    case "$g_part" in
+      *[2367]) return 1 ;;
+    esac
+  fi
+  return 0
+}
+
+pending_marker_trusted() {
+  if [ -e "$LIB_DIR" ]; then
+    is_protected_node "$LIB_DIR" 1 dir || return 1
+  fi
+  is_protected_node "$APP_SUPPORT_DIR" 1 dir || return 1
+  is_protected_node "$IMCODES_SUPPORT_DIR" 0 dir || return 1
+  is_protected_node "$STATE_DIR" 0 dir || return 1
+  is_protected_node "$PENDING_MARKER" 0 file || return 1
+  return 0
+}
+
 HAS_CRED=0
 if [ -f "$ROOT_PREFIX/etc/imcodes/node/credential.json" ] \
   || [ -f "$ROOT_PREFIX/Library/Application Support/imcodes-node/credential.json" ] \
   || [ -f "$ROOT_PREFIX/Library/Application Support/IM.codes/node/credential.json" ]; then
   HAS_CRED=1
 fi
-if [ "$HAS_CRED" -eq 1 ] && [ ! -f "$PENDING_MARKER" ]; then
-  echo "[IM.codes pkg postinstall] existing controlled-node credential detected; skipping node installation" >&2
+if [ "$HAS_CRED" -eq 1 ]; then
+  if ! pending_marker_trusted; then
+    echo "[IM.codes pkg postinstall] existing controlled-node credential detected; skipping node installation" >&2
+    exit 0
+  fi
+fi
+
+# Verify parent system directory is protected and persist the pending marker BEFORE launching Edge.
+# If creating the directory or persisting/verifying the marker fails, skip Edge cleanly.
+if [ -e "$LIB_DIR" ]; then
+  if ! is_protected_node "$LIB_DIR" 1 dir; then
+    echo "[IM.codes pkg postinstall] unsafe Library directory; skipping controlled-node installation" >&2
+    exit 0
+  fi
+fi
+if [ ! -e "$APP_SUPPORT_DIR" ]; then
+  mkdir -p "$APP_SUPPORT_DIR" 2>/dev/null || {
+    echo "[IM.codes pkg postinstall] failed to create Application Support directory; skipping controlled-node installation" >&2
+    exit 0
+  }
+  chmod 0755 "$APP_SUPPORT_DIR" 2>/dev/null || true
+fi
+if ! is_protected_node "$APP_SUPPORT_DIR" 1 dir; then
+  echo "[IM.codes pkg postinstall] unsafe Application Support directory; skipping controlled-node installation" >&2
   exit 0
 fi
 
-if [ -L "$STATE_DIR" ] || [ -L "$PENDING_MARKER" ]; then
-  echo "[IM.codes pkg postinstall] refusing symlink pending marker path; skipping node installation" >&2
+for protected_sub in "$IMCODES_SUPPORT_DIR" "$STATE_DIR"; do
+  if [ -L "$protected_sub" ] || { [ -e "$protected_sub" ] && [ ! -d "$protected_sub" ]; }; then
+    echo "[IM.codes pkg postinstall] unsafe pending state directory; skipping controlled-node installation" >&2
+    exit 0
+  fi
+  if [ ! -d "$protected_sub" ]; then
+    mkdir "$protected_sub" 2>/dev/null || {
+      echo "[IM.codes pkg postinstall] failed to create pending state directory; skipping controlled-node installation" >&2
+      exit 0
+    }
+    chmod 0755 "$protected_sub" 2>/dev/null || {
+      echo "[IM.codes pkg postinstall] failed to secure pending state directory; skipping controlled-node installation" >&2
+      exit 0
+    }
+  fi
+  if ! is_protected_node "$protected_sub" 0 dir; then
+    echo "[IM.codes pkg postinstall] untrusted pending state directory permissions or owner; skipping controlled-node installation" >&2
+    exit 0
+  fi
+done
+
+if [ -L "$PENDING_MARKER" ] || { [ -e "$PENDING_MARKER" ] && [ ! -f "$PENDING_MARKER" ]; }; then
+  echo "[IM.codes pkg postinstall] unsafe pending marker path; skipping controlled-node installation" >&2
   exit 0
 fi
-mkdir -p "$STATE_DIR" 2>/dev/null || true
-if [ -L "$STATE_DIR" ] || [ -L "$PENDING_MARKER" ]; then
-  echo "[IM.codes pkg postinstall] refusing symlink pending marker path; skipping node installation" >&2
+if ! printf 'pending\\n' > "$PENDING_MARKER" 2>/dev/null; then
+  echo "[IM.codes pkg postinstall] failed to write pending marker; skipping controlled-node installation" >&2
   exit 0
 fi
-: > "$PENDING_MARKER" 2>/dev/null || true
+chmod 0644 "$PENDING_MARKER" 2>/dev/null || {
+  echo "[IM.codes pkg postinstall] failed to secure pending marker; skipping controlled-node installation" >&2
+  exit 0
+}
+if ! pending_marker_trusted; then
+  echo "[IM.codes pkg postinstall] failed to verify protected pending marker; skipping controlled-node installation" >&2
+  exit 0
+fi
 
 read_apple_lang_tag() {
   plist="$1"

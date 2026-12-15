@@ -389,13 +389,14 @@ FunctionEnd
   System::Call 'Shell32::SHChangeNotify(i 0x8000000, i 0, i 0, i 0)'
 
   ; Auto-deploy bundled controlled node anonymously & non-interactively with a bounded timeout,
-  ; skipping completely when any pre-existing system/legacy credential.json is found without an
-  ; unfinished installer-owned pending marker so bound controlled nodes are never modified.
-  ; If a prior installer run timed out or failed after writing credential.json but before service
-  ; registration finished, resume setup while imcodes-edge preserves credential.json. Failures and
+  ; skipping completely when any pre-existing system/legacy credential.json is found without a
+  ; protected HKLM pending marker so bound controlled nodes are never modified.
+  ; Only the HKLM registry marker (unified 64-bit view) proves an unfinished deployment started by
+  ; this installer; if persisting the marker fails, edge setup is skipped fail-closed. Failures and
   ; timeouts are logged and ignored so PC App installation never fails or rolls back.
   ${If} ${FileExists} "$INSTDIR\resources\controlled-node\imcodes-edge.exe"
     Push $4
+    SetRegView 64
     ReadEnvStr $2 "ProgramData"
     ${If} $2 == ""
       StrCpy $2 "C:\ProgramData"
@@ -405,93 +406,103 @@ FunctionEnd
     ${If} ${Errors}
       StrCpy $4 ""
     ${EndIf}
-    StrCpy $3 "0"
-    ${If} $4 == "1"
-    ${OrIf} ${FileExists} "$2\imcodes-pc-app\edge-install.pending"
-      StrCpy $3 "1"
-    ${EndIf}
-    ${If} $3 == "0"
+    ${If} $4 != "1"
     ${AndIf} ${FileExists} "$2\IM.codes\node\credential.json"
       DetailPrint "Existing controlled-node credential detected; skipping controlled-node installation."
-    ${ElseIf} $3 == "0"
+    ${ElseIf} $4 != "1"
     ${AndIf} ${FileExists} "$2\imcodes-node\credential.json"
       DetailPrint "Existing controlled-node credential detected; skipping controlled-node installation."
     ${Else}
+      ClearErrors
       WriteRegStr HKLM "Software\IM.codes\ControlledNode" "EdgeInstallPending" "1"
-      StrCpy $1 "https://app.im.codes"
-      ${If} ${FileExists} "$INSTDIR\resources\controlled-node\locale-servers.ini"
-        ClearErrors
-        ReadINIStr $2 "$INSTDIR\resources\controlled-node\locale-servers.ini" "servers" "default"
-        ${IfNot} ${Errors}
-        ${AndIf} $2 != ""
-          StrCpy $1 "$2"
-        ${EndIf}
-
-        StrCpy $2 ""
-        System::Call 'kernel32::GetUserDefaultLocaleName(w .r2, i 85) i .r3'
+      ${If} ${Errors}
         StrCpy $4 ""
-        ${If} $3 > 0
-        ${AndIf} $2 != ""
+      ${Else}
+        ClearErrors
+        ReadRegStr $4 HKLM "Software\IM.codes\ControlledNode" "EdgeInstallPending"
+        ${If} ${Errors}
+          StrCpy $4 ""
+        ${EndIf}
+      ${EndIf}
+      ${If} $4 != "1"
+        DetailPrint "Failed to persist controlled-node pending marker in HKLM; skipping controlled-node installation."
+      ${Else}
+        StrCpy $1 "https://app.im.codes"
+        ${If} ${FileExists} "$INSTDIR\resources\controlled-node\locale-servers.ini"
           ClearErrors
-          ReadINIStr $4 "$INSTDIR\resources\controlled-node\locale-servers.ini" "servers" "$2"
-          ${If} ${Errors}
-            StrCpy $4 ""
+          ReadINIStr $2 "$INSTDIR\resources\controlled-node\locale-servers.ini" "servers" "default"
+          ${IfNot} ${Errors}
+          ${AndIf} $2 != ""
+            StrCpy $1 "$2"
           ${EndIf}
-          ${If} $4 == ""
-            StrCpy $3 0
-            ${Do}
-              StrCpy $R9 $2 1 $3
-              ${If} $R9 == ""
-              ${OrIf} $R9 == "-"
-              ${OrIf} $R9 == "_"
-                ${Break}
-              ${EndIf}
-              IntOp $3 $3 + 1
-            ${Loop}
-            ${If} $3 > 0
-              StrCpy $R9 $2 $3
-              ClearErrors
-              ReadINIStr $4 "$INSTDIR\resources\controlled-node\locale-servers.ini" "servers" "$R9"
-              ${If} ${Errors}
-                StrCpy $4 ""
+
+          StrCpy $2 ""
+          System::Call 'kernel32::GetUserDefaultLocaleName(w .r2, i 85) i .r3'
+          StrCpy $4 ""
+          ${If} $3 > 0
+          ${AndIf} $2 != ""
+            ClearErrors
+            ReadINIStr $4 "$INSTDIR\resources\controlled-node\locale-servers.ini" "servers" "$2"
+            ${If} ${Errors}
+              StrCpy $4 ""
+            ${EndIf}
+            ${If} $4 == ""
+              StrCpy $3 0
+              ${Do}
+                StrCpy $R9 $2 1 $3
+                ${If} $R9 == ""
+                ${OrIf} $R9 == "-"
+                ${OrIf} $R9 == "_"
+                  ${Break}
+                ${EndIf}
+                IntOp $3 $3 + 1
+              ${Loop}
+              ${If} $3 > 0
+                StrCpy $R9 $2 $3
+                ClearErrors
+                ReadINIStr $4 "$INSTDIR\resources\controlled-node\locale-servers.ini" "servers" "$R9"
+                ${If} ${Errors}
+                  StrCpy $4 ""
+                ${EndIf}
               ${EndIf}
             ${EndIf}
           ${EndIf}
-        ${EndIf}
-        ${If} $4 == ""
-        ${AndIf} $0 == "1"
-          ClearErrors
-          ReadINIStr $4 "$INSTDIR\resources\controlled-node\locale-servers.ini" "servers" "zh"
-          ${If} ${Errors}
-            StrCpy $4 ""
+          ${If} $4 == ""
+          ${AndIf} $0 == "1"
+            ClearErrors
+            ReadINIStr $4 "$INSTDIR\resources\controlled-node\locale-servers.ini" "servers" "zh"
+            ${If} ${Errors}
+              StrCpy $4 ""
+            ${EndIf}
+          ${EndIf}
+          ${If} $4 != ""
+            StrCpy $1 "$4"
           ${EndIf}
         ${EndIf}
-        ${If} $4 != ""
-          StrCpy $1 "$4"
-        ${EndIf}
-      ${EndIf}
 
-      StrCpy $R9 "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
-      ${IfNot} ${FileExists} "$R9"
-        StrCpy $R9 "powershell.exe"
-      ${EndIf}
-      ${If} ${FileExists} "$INSTDIR\resources\controlled-node\install-edge.ps1"
-        nsExec::ExecToLog /TIMEOUT=45000 '"$R9" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\resources\controlled-node\install-edge.ps1" -EdgeExe "$INSTDIR\resources\controlled-node\imcodes-edge.exe" -ServerUrl "$1" -TimeoutMs 30000'
-        Pop $2
-        ${If} $2 == "0"
-          DeleteRegValue HKLM "Software\IM.codes\ControlledNode" "EdgeInstallPending"
-          DeleteRegKey /ifempty HKLM "Software\IM.codes\ControlledNode"
-          DeleteRegKey /ifempty HKLM "Software\IM.codes"
-        ${ElseIf} $2 == "124"
-        ${OrIf} $2 == "timeout"
-          DetailPrint "Controlled node setup timed out after 30s; continuing PC App installation."
-        ${Else}
-          DetailPrint "Controlled node setup skipped or deferred (exit=$2); continuing PC App installation."
+        StrCpy $R9 "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
+        ${IfNot} ${FileExists} "$R9"
+          StrCpy $R9 "powershell.exe"
         ${EndIf}
-      ${Else}
-        DetailPrint "Controlled node runner script missing; skipping controlled-node installation."
+        ${If} ${FileExists} "$INSTDIR\resources\controlled-node\install-edge.ps1"
+          nsExec::ExecToLog /TIMEOUT=45000 '"$R9" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\resources\controlled-node\install-edge.ps1" -EdgeExe "$INSTDIR\resources\controlled-node\imcodes-edge.exe" -ServerUrl "$1" -TimeoutMs 30000'
+          Pop $2
+          ${If} $2 == "0"
+            DeleteRegValue HKLM "Software\IM.codes\ControlledNode" "EdgeInstallPending"
+            DeleteRegKey /ifempty HKLM "Software\IM.codes\ControlledNode"
+            DeleteRegKey /ifempty HKLM "Software\IM.codes"
+          ${ElseIf} $2 == "124"
+          ${OrIf} $2 == "timeout"
+            DetailPrint "Controlled node setup timed out after 30s; continuing PC App installation."
+          ${Else}
+            DetailPrint "Controlled node setup skipped or deferred (exit=$2); continuing PC App installation."
+          ${EndIf}
+        ${Else}
+          DetailPrint "Controlled node runner script missing; skipping controlled-node installation."
+        ${EndIf}
       ${EndIf}
     ${EndIf}
+    SetRegView lastused
     ClearErrors
     Pop $4
   ${EndIf}

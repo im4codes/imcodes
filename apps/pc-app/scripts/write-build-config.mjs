@@ -86,16 +86,18 @@ export function renderWindowsEdgeInstallPs1() {
   return `param(
   [Parameter(Mandatory = $true)][string]$EdgeExe,
   [Parameter(Mandatory = $true)][string]$ServerUrl,
-  [int]$TimeoutMs = 30000
+  [int]$TimeoutMs = 30000,
+  [string]$TestStateDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
 if ($TimeoutMs -le 0) { $TimeoutMs = 30000 }
 
 $onWindows = ($env:OS -eq 'Windows_NT') -or ($IsWindows -eq $true)
-$rootPrefix = $env:IMCODES_ISOLATED_ROOT
-$programDataDir = if (-not [string]::IsNullOrWhiteSpace($rootPrefix)) {
-  Join-Path $rootPrefix 'ProgramData'
+$isIsolatedTest = -not [string]::IsNullOrWhiteSpace($TestStateDir)
+
+$programDataDir = if ($isIsolatedTest) {
+  Join-Path $TestStateDir 'ProgramData'
 } elseif (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) {
   $env:ProgramData
 } else {
@@ -106,14 +108,6 @@ $credPaths = @(
   (Join-Path (Join-Path (Join-Path $programDataDir 'IM.codes') 'node') 'credential.json'),
   (Join-Path (Join-Path $programDataDir 'imcodes-node') 'credential.json')
 )
-$pendingDir = Join-Path $programDataDir 'imcodes-pc-app'
-$pendingFile = Join-Path $pendingDir 'edge-install.pending'
-
-function Test-NoReparsePoint([string]$path) {
-  if (-not (Test-Path -LiteralPath $path)) { return $true }
-  $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
-  return (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)
-}
 
 $hasCred = $false
 foreach ($cp in $credPaths) {
@@ -123,41 +117,125 @@ foreach ($cp in $credPaths) {
   }
 }
 
-$hasPending = Test-Path -LiteralPath $pendingFile
-if (-not $hasPending -and $onWindows -and [string]::IsNullOrWhiteSpace($rootPrefix)) {
-  foreach ($regPath in @(
-    'HKLM:\\Software\\IM.codes\\ControlledNode',
-    'HKLM:\\Software\\WOW6432Node\\IM.codes\\ControlledNode'
-  )) {
-    try {
-      $regVal = (Get-ItemProperty -LiteralPath $regPath -Name 'EdgeInstallPending' -ErrorAction SilentlyContinue).EdgeInstallPending
-      if ($regVal -eq '1') {
-        $hasPending = $true
-        break
-      }
-    } catch {
+$regView = if ([Environment]::Is64BitOperatingSystem) {
+  [Microsoft.Win32.RegistryView]::Registry64
+} else {
+  [Microsoft.Win32.RegistryView]::Registry32
+}
+$regSubKey = 'Software\\IM.codes\\ControlledNode'
+$regValueName = 'EdgeInstallPending'
+
+$testProtectedDir = if ($isIsolatedTest) { Join-Path $TestStateDir 'protected-hklm' } else { '' }
+$testPendingFile = if ($isIsolatedTest) { Join-Path $testProtectedDir 'edge-install.pending' } else { '' }
+
+function Test-NoReparsePoint([string]$path) {
+  if (-not (Test-Path -LiteralPath $path)) { return $true }
+  $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+  return (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)
+}
+
+function Read-PendingMarker {
+  if ($isIsolatedTest) {
+    if (-not (Test-NoReparsePoint $testProtectedDir) -or -not (Test-NoReparsePoint $testPendingFile)) {
+      return $false
     }
+    return (Test-Path -LiteralPath $testPendingFile -PathType Leaf)
+  }
+  $hklm = $null
+  $sub = $null
+  try {
+    $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $regView)
+    $sub = $hklm.OpenSubKey($regSubKey, $false)
+    if ($null -eq $sub) { return $false }
+    $val = $sub.GetValue($regValueName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    return ($val -eq '1')
+  } catch {
+    return $false
+  } finally {
+    if ($null -ne $sub) { $sub.Dispose() }
+    if ($null -ne $hklm) { $hklm.Dispose() }
   }
 }
 
+function Write-PendingMarker {
+  if ($isIsolatedTest) {
+    if (-not (Test-NoReparsePoint $testProtectedDir)) {
+      throw "Refusing reparse point at $testProtectedDir"
+    }
+    if (-not (Test-Path -LiteralPath $testProtectedDir)) {
+      New-Item -ItemType Directory -Path $testProtectedDir -Force | Out-Null
+    }
+    if (-not (Test-NoReparsePoint $testProtectedDir) -or -not (Test-NoReparsePoint $testPendingFile)) {
+      throw "Refusing reparse point at $testPendingFile"
+    }
+    [System.IO.File]::WriteAllText($testPendingFile, "1\`n", [System.Text.UTF8Encoding]::new($false))
+    if (-not (Read-PendingMarker)) {
+      throw 'Failed to verify isolated pending marker'
+    }
+    return
+  }
+  $hklm = $null
+  $sub = $null
+  try {
+    $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $regView)
+    $sub = $hklm.CreateSubKey($regSubKey, $true)
+    if ($null -eq $sub) { throw "Failed to open HKLM\\\\$regSubKey" }
+    $sub.SetValue($regValueName, '1', [Microsoft.Win32.RegistryValueKind]::String)
+    $sub.Flush()
+    $confirmed = $sub.GetValue($regValueName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    if ($confirmed -ne '1') {
+      throw "Failed to verify HKLM\\\\$regSubKey\\\\$regValueName"
+    }
+  } finally {
+    if ($null -ne $sub) { $sub.Dispose() }
+    if ($null -ne $hklm) { $hklm.Dispose() }
+  }
+}
+
+function Clear-PendingMarker {
+  if ($isIsolatedTest) {
+    Remove-Item -LiteralPath $testPendingFile -Force -ErrorAction SilentlyContinue
+    try {
+      if ((Test-Path -LiteralPath $testProtectedDir) -and ((Get-ChildItem -LiteralPath $testProtectedDir -Force | Measure-Object).Count -eq 0)) {
+        Remove-Item -LiteralPath $testProtectedDir -Force -ErrorAction SilentlyContinue
+      }
+    } catch {
+    }
+    return
+  }
+  $hklm = $null
+  $sub = $null
+  try {
+    $hklm = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $regView)
+    $sub = $hklm.OpenSubKey($regSubKey, $true)
+    if ($null -ne $sub) {
+      $sub.DeleteValue($regValueName, $false)
+      $isEmpty = ($sub.ValueCount -eq 0 -and $sub.SubKeyCount -eq 0)
+      $sub.Dispose()
+      $sub = $null
+      if ($isEmpty) {
+        $hklm.DeleteSubKey($regSubKey, $false)
+      }
+    }
+  } catch {
+  } finally {
+    if ($null -ne $sub) { $sub.Dispose() }
+    if ($null -ne $hklm) { $hklm.Dispose() }
+  }
+}
+
+$hasPending = Read-PendingMarker
 if ($hasCred -and -not $hasPending) {
   Write-Output 'Existing controlled-node credential detected; skipping controlled-node installation.'
   exit 0
 }
 
-if (-not (Test-NoReparsePoint $pendingDir)) {
-  throw "Refusing reparse point at $pendingDir"
+try {
+  Write-PendingMarker
+} catch {
+  Write-Output ("Failed to persist controlled-node pending marker; skipping controlled-node installation: " + $_.Exception.Message)
+  exit 1
 }
-if (-not (Test-Path -LiteralPath $pendingDir)) {
-  New-Item -ItemType Directory -Path $pendingDir -Force | Out-Null
-  if ($onWindows -and [string]::IsNullOrWhiteSpace($rootPrefix)) {
-    & icacls $pendingDir /inheritance:r /grant '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' 2>$null | Out-Null
-  }
-}
-if (-not (Test-NoReparsePoint $pendingDir) -or -not (Test-NoReparsePoint $pendingFile)) {
-  throw "Refusing reparse point at $pendingFile"
-}
-[System.IO.File]::WriteAllText($pendingFile, "pending\`n", [System.Text.UTF8Encoding]::new($false))
 
 $outFile = [System.IO.Path]::GetTempFileName()
 $errFile = [System.IO.Path]::GetTempFileName()
@@ -224,13 +302,7 @@ try {
   Write-BoundedLog 'stderr' $errFile
   $exitInt = if ($null -eq $code) { 0 } else { [int]$code }
   if ($exitInt -eq 0) {
-    Remove-Item -LiteralPath $pendingFile -Force -ErrorAction SilentlyContinue
-    try {
-      if ((Test-Path -LiteralPath $pendingDir) -and ((Get-ChildItem -LiteralPath $pendingDir -Force | Measure-Object).Count -eq 0)) {
-        Remove-Item -LiteralPath $pendingDir -Force -ErrorAction SilentlyContinue
-      }
-    } catch {
-    }
+    Clear-PendingMarker
   }
   exit $exitInt
 } finally {
