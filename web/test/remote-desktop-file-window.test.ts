@@ -390,3 +390,36 @@ describe('menu bar hide/show contracts and locales', () => {
     }
   });
 });
+
+describe('mobile file drawer contracts and 7-locale i18n', () => {
+  const locales = { en, es, ja, ko, ru, 'zh-CN': zhCN, 'zh-TW': zhTW };
+  const requiredMobileKeys = [
+    'mobile_choose_upload',
+    'mobile_send_count',
+    'mobile_download_selected',
+    'mobile_transfers_pill',
+    'mobile_add_more_files',
+    'mobile_close_queue',
+  ] as const;
+
+  it('bounds the mobile drawer to a grid with the remote browser filling minmax(0, 1fr) and spares FileBrowser buttons', () => {
+    const mobileDrawer = ruleBody('.remote-desktop-file-drawer.is-mobile');
+    expect(mobileDrawer).toMatch(/display:\s*grid/);
+    expect(mobileDrawer).toMatch(/grid-template-rows:\s*auto\s+minmax\(0,\s*1fr\)\s+auto/);
+    expect(mobileDrawer).toMatch(/overflow:\s*hidden/);
+    expect(ruleBody('.remote-desktop-mobile-explorer')).toMatch(/min-height:\s*0/);
+    expect(styles).toContain('.remote-desktop-file-drawer button:not([class*="fb-"])');
+  });
+
+  it('provides translated mobile file transfer labels in all 7 locales', () => {
+    for (const [name, bundle] of Object.entries(locales)) {
+      const rd = (bundle as Record<string, Record<string, string>>).remote_desktop;
+      for (const key of requiredMobileKeys) {
+        expect(rd?.[key], `${name}.remote_desktop.${key}`).toBeTruthy();
+        if (name !== 'en') {
+          expect(rd[key], `${name}.remote_desktop.${key}`).not.toBe(en.remote_desktop[key]);
+        }
+      }
+    }
+  });
+});

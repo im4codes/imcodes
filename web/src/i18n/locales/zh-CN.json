@@ -5487,6 +5487,12 @@
     "transfer_status_error": "失败",
     "cancel_transfer": "取消传输 {{name}}",
     "file_transfer_failed": "文件传输失败",
+    "mobile_choose_upload": "选择上传",
+    "mobile_send_count": "发送 ({{count}})",
+    "mobile_download_selected": "下载已选",
+    "mobile_transfers_pill": "传输任务",
+    "mobile_add_more_files": "添加",
+    "mobile_close_queue": "收起队列",
     "state": {
       "authorizing": "正在授权",
       "preparing": "正在准备",

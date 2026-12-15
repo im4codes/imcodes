@@ -5487,6 +5487,12 @@
     "transfer_status_error": "실패",
     "cancel_transfer": "{{name}} 전송 취소",
     "file_transfer_failed": "파일 전송 실패",
+    "mobile_choose_upload": "업로드 선택",
+    "mobile_send_count": "전송 ({{count}})",
+    "mobile_download_selected": "다운로드",
+    "mobile_transfers_pill": "전송",
+    "mobile_add_more_files": "추가",
+    "mobile_close_queue": "대기열 접기",
     "state": {
       "authorizing": "권한 확인 중",
       "preparing": "준비 중",

@@ -5487,6 +5487,12 @@
     "transfer_status_error": "失敗",
     "cancel_transfer": "{{name}} の転送をキャンセル",
     "file_transfer_failed": "ファイル転送に失敗しました",
+    "mobile_choose_upload": "アップロード選択",
+    "mobile_send_count": "送信 ({{count}})",
+    "mobile_download_selected": "ダウンロード",
+    "mobile_transfers_pill": "転送",
+    "mobile_add_more_files": "追加",
+    "mobile_close_queue": "キューを閉じる",
     "state": {
       "authorizing": "認証中",
       "preparing": "準備中",

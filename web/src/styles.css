@@ -22303,7 +22303,7 @@ button.quick-agent-delegation-preset.active {
   white-space: nowrap;
 }
 
-.remote-desktop-file-drawer button {
+.remote-desktop-file-drawer button:not([class*="fb-"]) {
   min-height: 34px;
   padding: 6px 10px;
   color: #dff6ff;
@@ -22312,7 +22312,7 @@ button.quick-agent-delegation-preset.active {
   border-radius: 8px;
 }
 
-.remote-desktop-file-drawer button:disabled {
+.remote-desktop-file-drawer button:not([class*="fb-"]):disabled {
   opacity: .45;
 }
 
@@ -22793,6 +22793,325 @@ button.quick-agent-delegation-preset.active {
 
 .remote-desktop-transfer-row progress {
   width: 100%;
+}
+
+/* Mobile-first file transfer drawer: remote browser takes the dominant area,
+   no drag-and-drop dropzone, compact bottom staged strip + thumb-friendly actions,
+   and collapsible transfer queue sheet. */
+.remote-desktop-file-drawer.is-mobile {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: 8px;
+  padding: 10px;
+  overflow: hidden;
+  border-radius: 0;
+  border-left: 0;
+  border-right: 0;
+  background:
+    linear-gradient(160deg, rgb(10 24 38 / 96%), rgb(4 12 20 / 98%));
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-file-drawer-head {
+  align-items: center;
+  gap: 8px;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-file-drawer-copy span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  color: #8fdcf8;
+}
+
+.remote-desktop-mobile-explorer {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-file-pane {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-remote-browser {
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-legacy-fetch {
+  min-height: 0;
+  height: 100%;
+  align-content: start;
+  padding: 14px;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-remote-browser .fb-quick-access {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  gap: 6px;
+  padding: 6px 8px 3px;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-remote-browser .fb-quick-access::-webkit-scrollbar {
+  display: none;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-remote-browser .fb-quick-access-btn {
+  flex: 0 0 auto;
+  padding: 3px 9px;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-remote-browser .fb-nav {
+  padding: 4px 8px;
+  gap: 4px;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-remote-browser .fb-breadcrumb-row {
+  padding: 0 8px 6px;
+}
+
+.remote-desktop-mobile-dock {
+  position: relative;
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.remote-desktop-mobile-transfer-error,
+.remote-desktop-mobile-queue-error {
+  padding: 6px 9px;
+  color: #fecdd3;
+  background: rgb(127 29 44 / 42%);
+  border: 1px solid rgb(251 113 133 / 44%);
+  border-radius: 8px;
+  font-size: 11px;
+}
+
+.remote-desktop-mobile-staged-strip {
+  min-width: 0;
+  max-height: 46px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  background: rgb(7 22 35 / 84%);
+  border: 1px solid rgb(91 207 255 / 26%);
+  border-radius: 10px;
+}
+
+.remote-desktop-mobile-staged-chips {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.remote-desktop-mobile-staged-chips::-webkit-scrollbar {
+  display: none;
+}
+
+.remote-desktop-mobile-staged-chip {
+  flex: 0 0 auto;
+  max-width: 190px;
+  height: 30px;
+  padding: 0 4px 0 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: rgb(16 48 70 / 82%);
+  border: 1px solid rgb(95 205 248 / 32%);
+  border-radius: 999px;
+  color: #e2f6ff;
+  font-size: 11px;
+}
+
+.remote-desktop-mobile-staged-chip > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-desktop-mobile-staged-chip > small {
+  flex: 0 0 auto;
+  color: #8bb4ca;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-staged-chip > button {
+  flex: 0 0 auto;
+  width: 22px;
+  min-width: 22px;
+  height: 22px;
+  min-height: 22px;
+  padding: 0;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 999px;
+  border-color: rgb(126 203 238 / 28%);
+  background: rgb(8 27 42 / 78%);
+  font-size: 13px;
+  line-height: 1;
+}
+
+.remote-desktop-mobile-staged-controls {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-chip-btn {
+  min-height: 28px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  white-space: nowrap;
+  background: rgb(13 38 56 / 84%);
+  border-color: rgb(91 207 255 / 26%);
+}
+
+.remote-desktop-mobile-action-bar {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: 7px;
+  align-items: stretch;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-action-btn,
+.remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-queue-pill {
+  min-width: 0;
+  min-height: 42px;
+  padding: 6px 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 600;
+  background: rgb(13 38 56 / 86%);
+  border: 1px solid rgb(91 207 255 / 30%);
+  color: #e6f8ff;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-action-btn.is-primary {
+  color: #041d2e;
+  background: linear-gradient(135deg, #7be0ff, #42c4f6);
+  border-color: #a9edff;
+  font-weight: 700;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-action-btn.is-download.is-ready {
+  color: #d6fff0;
+  background: linear-gradient(135deg, rgb(18 89 69 / 90%), rgb(12 62 49 / 92%));
+  border-color: rgb(74 222 168 / 55%);
+}
+
+.remote-desktop-mobile-action-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-queue-pill {
+  flex: 0 0 auto;
+  padding: 6px 11px;
+  white-space: nowrap;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-queue-pill.is-open {
+  background: rgb(22 64 90 / 92%);
+  border-color: rgb(109 216 255 / 62%);
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-queue-pill.is-active {
+  border-color: rgb(93 219 255 / 70%);
+}
+
+.remote-desktop-mobile-queue-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #5eead4;
+  box-shadow: 0 0 8px rgb(94 234 212 / 80%);
+}
+
+.remote-desktop-mobile-queue-count {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 999px;
+  background: rgb(91 207 255 / 18%);
+  color: #9be8ff;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.remote-desktop-mobile-queue-sheet {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 6px);
+  z-index: 4;
+  max-height: min(44vh, 270px);
+  overflow: hidden;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  background: rgb(6 19 31 / 96%);
+  border: 1px solid rgb(94 206 248 / 45%);
+  border-radius: 12px;
+  box-shadow: 0 18px 44px rgb(0 0 0 / 72%), inset 0 1px 0 rgb(255 255 255 / 8%);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+
+.remote-desktop-mobile-queue-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.remote-desktop-mobile-queue-sheet .remote-desktop-transfer-list {
+  max-height: none;
+  min-height: 0;
+  overflow: auto;
+  padding: 0 8px 8px;
+}
+
+.remote-desktop-mobile-queue-sheet .remote-desktop-transfer-row {
+  grid-template-columns: minmax(90px, 1fr) auto auto;
+}
+
+.remote-desktop-mobile-queue-sheet .remote-desktop-transfer-row progress,
+.remote-desktop-mobile-queue-sheet .remote-desktop-transfer-meta,
+.remote-desktop-mobile-queue-sheet .remote-desktop-transfer-paths {
+  grid-column: 1 / -1;
 }
 
 .remote-desktop-files input:not([type="file"]) {
@@ -31107,6 +31426,8 @@ html.native-ios-mac .view-toggle.mobile-cloud-docs-marquee-btn {
 :is(html.native-ios-mac, html.native-mac-desktop) .cloud-docs-context-menu,
 :is(html.native-ios-mac, html.native-mac-desktop) .layout .mobile-server-menu,
 :is(html.native-ios-mac, html.native-mac-desktop) .layout .mobile-server-menu-language,
+:is(html.native-ios-mac, html.native-mac-desktop) .remote-desktop-file-drawer.is-mobile,
+:is(html.native-ios-mac, html.native-mac-desktop) .remote-desktop-mobile-queue-sheet,
 html[data-native-platform="ios"] .queue-append-success-toast,
 html[data-native-platform="ios"] .session-file-drop-overlay,
 html[data-native-platform="ios"] .agent-todos,
@@ -31155,7 +31476,9 @@ html[data-native-platform="ios"] .fb-context-menu,
 html[data-native-platform="ios"] .cloud-docs-popover-menu,
 html[data-native-platform="ios"] .cloud-docs-context-menu,
 html[data-native-platform="ios"] .layout .mobile-server-menu,
-html[data-native-platform="ios"] .layout .mobile-server-menu-language {
+html[data-native-platform="ios"] .layout .mobile-server-menu-language,
+html[data-native-platform="ios"] .remote-desktop-file-drawer.is-mobile,
+html[data-native-platform="ios"] .remote-desktop-mobile-queue-sheet {
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
 }

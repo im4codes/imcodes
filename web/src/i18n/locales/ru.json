@@ -5487,6 +5487,12 @@
     "transfer_status_error": "Ошибка",
     "cancel_transfer": "Отменить передачу {{name}}",
     "file_transfer_failed": "Ошибка передачи файла",
+    "mobile_choose_upload": "Выбрать файл",
+    "mobile_send_count": "Отправить ({{count}})",
+    "mobile_download_selected": "Скачать",
+    "mobile_transfers_pill": "Передачи",
+    "mobile_add_more_files": "Добавить",
+    "mobile_close_queue": "Свернуть",
     "state": {
       "authorizing": "Авторизация",
       "preparing": "Подготовка",

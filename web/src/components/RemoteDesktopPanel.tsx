@@ -636,6 +636,7 @@ export function RemoteDesktopPanel({
   const [transferError, setTransferError] = useState<string | null>(null);
   const [filePanelOpen, setFilePanelOpen] = useState(false);
   const [fileDrawerMinimized, setFileDrawerMinimized] = useState(false);
+  const [mobileQueueOpen, setMobileQueueOpen] = useState(false);
   const [destinationDirectory, setDestinationDirectory] = useState('');
   const [selectedLocalFiles, setSelectedLocalFiles] = useState<File[]>([]);
   const [selectedRemoteFile, setSelectedRemoteFile] = useState('');
@@ -4095,6 +4096,112 @@ export function RemoteDesktopPanel({
     transferControllersRef.current.get(id)?.abort();
   };
 
+  const hasFinishedTransfers = transfers.some((transfer) => transfer.status !== 'transferring');
+  const activeTransferCount = transfers.filter((transfer) => transfer.status === 'transferring').length;
+  const clearCompletedTransfers = () => {
+    setTransfers((current) => {
+      for (const transfer of current) {
+        if (transfer.status !== 'transferring') savedFetchFilesRef.current.delete(transfer.id);
+      }
+      return current.filter((transfer) => transfer.status === 'transferring');
+    });
+  };
+
+  const renderRemoteBrowserContent = () => {
+    if (supportsDirectoryTransfer) {
+      return (
+        <FileBrowser
+          ws={machineDirectoryAdapter.asWsClient()}
+          mode="file-single"
+          layout="panel"
+          initialPath={FILE_TRANSFER_DIRECTORY_PATH.WINDOWS_DRIVES}
+          serverId={machine.serverId}
+          readOnly
+          hideFooter
+          hideBreadcrumbConfirm
+          quickAccess
+          listView
+          directoryQuery={supportsDirectoryQuery}
+          onCurrentPathChange={handleRemotePathChange}
+          onSelectedPathChange={handleRemoteSelectionChange}
+          onPreviewFile={() => {}}
+          onConfirm={(paths) => setSelectedRemoteFile(paths[0] ?? '')}
+        />
+      );
+    }
+    if (supportsPathHandleTransfer) {
+      return (
+        <label class="remote-desktop-legacy-fetch">
+          <span>{t('remote_desktop.fetch_path')}</span>
+          <input
+            value={legacyFetchPath}
+            onInput={(event) => setLegacyFetchPath((event.currentTarget as HTMLInputElement).value)}
+            placeholder={t('remote_desktop.fetch_path')}
+            aria-label={t('remote_desktop.fetch_path')}
+            autoComplete="off"
+            spellcheck={false}
+          />
+          <small>{t('remote_desktop.file_destination_upgrade_hint')}</small>
+        </label>
+      );
+    }
+    return (
+      <div class="remote-desktop-file-empty is-compatibility">
+        <strong>{t('remote_desktop.file_destination_upgrade_hint')}</strong>
+      </div>
+    );
+  };
+
+  const renderTransferList = () => (
+    <div class="remote-desktop-transfer-list" aria-live="polite">
+      {transfers.length === 0 ? (
+        <div class="remote-desktop-transfer-empty">{t('remote_desktop.no_transfer_tasks')}</div>
+      ) : transfers.map((transfer) => (
+        <div class="remote-desktop-transfer-row" key={transfer.id}>
+          <span class="remote-desktop-transfer-name">{transfer.name}</span>
+          <span class={`remote-desktop-transfer-direction is-${transfer.direction}`}>
+            {t(`remote_desktop.transfer_direction_${transfer.direction}`)}
+          </span>
+          <span>{t(`upload.transport.${transfer.transport}`)}</span>
+          <progress
+            value={transfer.progress}
+            max={100}
+            aria-label={t('remote_desktop.transfer_progress', { progress: transfer.progress })}
+          />
+          <span class="remote-desktop-transfer-meta">
+            {transfer.progress}%
+            {transfer.status === 'transferring' && transfer.bytesPerSecond
+              ? ` · ${formatByteRate(transfer.bytesPerSecond)}`
+              : ''}
+            {transfer.sizeBytes ? ` · ${formatByteSize(transfer.sizeBytes)}` : ''}
+          </span>
+          <span class="remote-desktop-transfer-paths" title={`${transfer.sourcePath} → ${transfer.destinationPath}`}>
+            {transfer.sourcePath} → {transfer.destinationPath}
+          </span>
+          <span>{t(`remote_desktop.transfer_status_${transfer.status}`)}</span>
+          {transfer.status === 'transferring' && (
+            <button
+              type="button"
+              aria-label={t('remote_desktop.cancel_transfer', { name: transfer.name })}
+              onClick={() => cancelTransfer(transfer.id)}
+            >{t('upload.cancel')}</button>
+          )}
+          {transfer.direction === 'fetch' && transfer.status === 'done'
+            && savedFetchFilesRef.current.has(transfer.id) && canRevealSavedDownload() && (
+            <button
+              type="button"
+              title={t('downloads.open_folder_hint')}
+              onClick={() => {
+                const savedFile = savedFetchFilesRef.current.get(transfer.id);
+                if (savedFile) revealSavedDownload(savedFile);
+              }}
+            >{t('downloads.open_folder')}</button>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+
   const connected = snapshot.state === REMOTE_DESKTOP_STATE.DIRECT
     || snapshot.state === REMOTE_DESKTOP_STATE.RELAYED;
   const selectedDisplay = snapshot.displays.find((display) => display.id === snapshot.selectedDisplayId);
@@ -5115,13 +5222,25 @@ export function RemoteDesktopPanel({
           // edges and could not move anyway once it was this large, so the size
           // that makes it useful is the size that makes a window pointless.
           <aside
-            class={`remote-desktop-file-drawer ${REMOTE_DESKTOP_OVERLAY_CLASS}`}
+            class={`${mobileDevice ? 'is-mobile ' : ''}remote-desktop-file-drawer ${REMOTE_DESKTOP_OVERLAY_CLASS}`}
             aria-label={t('remote_desktop.files')}
           >
             <div class="remote-desktop-file-drawer-head">
               <div class="remote-desktop-file-drawer-copy">
                 <strong>{t('remote_desktop.files')}</strong>
-                <span>{t('remote_desktop.file_transfer_hint')}</span>
+                <span
+                  title={mobileDevice
+                    ? ((supportsDirectoryTransfer ? destinationDirectory : fetchSourcePath) || undefined)
+                    : undefined}
+                >
+                  {mobileDevice
+                    ? `${machine.displayName} · ${supportsDirectoryTransfer
+                      ? (destinationDirectory || t('remote_desktop.choose_destination_folder'))
+                      : supportsPathHandleTransfer
+                        ? (fetchSourcePath || t('remote_desktop.fetch_path'))
+                        : t('remote_desktop.file_destination_upgrade_hint')}`
+                    : t('remote_desktop.file_transfer_hint')}
+                </span>
               </div>
               <div class="remote-desktop-file-drawer-actions">
                 <button
@@ -5160,216 +5279,260 @@ export function RemoteDesktopPanel({
                 (event.currentTarget as HTMLInputElement).value = '';
               }}
             />
-            <div class="remote-desktop-file-explorer">
-              <section class="remote-desktop-file-pane remote-desktop-file-pane-local" aria-label={t('remote_desktop.local_files')}>
-                <div class="remote-desktop-file-pane-head">
-                  <div>
-                    <span>{t('remote_desktop.local_badge')}</span>
-                    <strong>{t('remote_desktop.local_files')}</strong>
-                  </div>
-                  <div class="remote-desktop-file-pane-actions">
-                    <button type="button" onClick={() => fileInputRef.current?.click()}>
-                      {t('remote_desktop.choose_local_files')}
+
+            {mobileDevice ? (
+              <>
+                <div class="remote-desktop-mobile-explorer">
+                  <section class="remote-desktop-file-pane remote-desktop-file-pane-remote" aria-label={t('remote_desktop.remote_files')}>
+                    <div class="remote-desktop-remote-browser">
+                      {renderRemoteBrowserContent()}
+                    </div>
+                  </section>
+                </div>
+
+                <div class="remote-desktop-mobile-dock">
+                  {mobileQueueOpen && (
+                    <section class="remote-desktop-mobile-queue-sheet" aria-label={t('remote_desktop.transfer_queue')}>
+                      <div class="remote-desktop-transfer-queue-head">
+                        <div>
+                          <strong>{t('remote_desktop.transfer_queue')}</strong>
+                          <span>{t('remote_desktop.transfer_queue_count', { count: transfers.length })}</span>
+                        </div>
+                        <div class="remote-desktop-mobile-queue-head-actions">
+                          <button
+                            type="button"
+                            disabled={!hasFinishedTransfers}
+                            onClick={clearCompletedTransfers}
+                          >{t('remote_desktop.clear_completed_transfers')}</button>
+                          <button
+                            type="button"
+                            aria-label={t('remote_desktop.mobile_close_queue')}
+                            title={t('remote_desktop.mobile_close_queue')}
+                            onClick={() => setMobileQueueOpen(false)}
+                          >×</button>
+                        </div>
+                      </div>
+                      {renderTransferList()}
+                      {transferError && <span class="remote-desktop-mobile-queue-error" role="alert">{transferError}</span>}
+                    </section>
+                  )}
+
+                  {transferError && !mobileQueueOpen && (
+                    <div class="remote-desktop-mobile-transfer-error" role="alert">{transferError}</div>
+                  )}
+                  {selectedLocalFiles.length > 0 && (
+                    <div class="remote-desktop-mobile-staged-strip" aria-label={t('remote_desktop.local_files')}>
+                      <div class="remote-desktop-mobile-staged-chips">
+                        {selectedLocalFiles.map((file) => (
+                          <div class="remote-desktop-mobile-staged-chip" key={`${file.name}:${file.size}:${file.lastModified}`}>
+                            <span title={file.name}>{file.name}</span>
+                            <small>{formatByteSize(file.size)}</small>
+                            <button
+                              type="button"
+                              aria-label={t('remote_desktop.remove_selected_file', { name: file.name })}
+                              onClick={() => setSelectedLocalFiles((current) => current.filter((candidate) => candidate !== file))}
+                            >×</button>
+                          </div>
+                        ))}
+                      </div>
+                      <div class="remote-desktop-mobile-staged-controls">
+                        <button
+                          type="button"
+                          class="remote-desktop-mobile-chip-btn"
+                          onClick={() => fileInputRef.current?.click()}
+                        >+ {t('remote_desktop.mobile_add_more_files')}</button>
+                        <button
+                          type="button"
+                          class="remote-desktop-mobile-chip-btn"
+                          onClick={() => setSelectedLocalFiles([])}
+                        >{t('remote_desktop.clear_selection')}</button>
+                      </div>
+                    </div>
+                  )}
+                  <div class="remote-desktop-mobile-action-bar" aria-label={t('remote_desktop.transfer_actions')}>
+                    {selectedLocalFiles.length === 0 ? (
+                      <button
+                        type="button"
+                        class="remote-desktop-mobile-action-btn is-upload"
+                        onClick={() => fileInputRef.current?.click()}
+                      >
+                        <span aria-hidden="true">↑</span>
+                        <span class="remote-desktop-mobile-action-label">{t('remote_desktop.mobile_choose_upload')}</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        class="remote-desktop-mobile-action-btn is-primary"
+                        aria-label={t('remote_desktop.send_to_remote')}
+                        title={supportsDirectoryTransfer && !destinationDirectory
+                          ? t('remote_desktop.choose_destination_first')
+                          : t('remote_desktop.send_to_remote')}
+                        disabled={supportsDirectoryTransfer && !destinationDirectory}
+                        onClick={sendSelectedFiles}
+                      >
+                        <span aria-hidden="true">↑</span>
+                        <span class="remote-desktop-mobile-action-label">
+                          {t('remote_desktop.mobile_send_count', { count: selectedLocalFiles.length })}
+                        </span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      class={`remote-desktop-mobile-action-btn is-download${fetchSourcePath ? ' is-ready' : ''}`}
+                      aria-label={t('remote_desktop.fetch_to_local')}
+                      title={fetchSourcePath || t('remote_desktop.select_remote_file')}
+                      disabled={!fetchSourcePath}
+                      onClick={() => { void fetchFile(fetchSourcePath); }}
+                    >
+                      <span aria-hidden="true">↓</span>
+                      <span class="remote-desktop-mobile-action-label">
+                        {fetchSourcePath
+                          ? (fetchSourcePath.split(/[/\\]/).pop() || t('remote_desktop.mobile_download_selected'))
+                          : t('remote_desktop.mobile_download_selected')}
+                      </span>
                     </button>
                     <button
                       type="button"
-                      disabled={selectedLocalFiles.length === 0}
-                      onClick={() => setSelectedLocalFiles([])}
-                    >{t('remote_desktop.clear_selection')}</button>
-                  </div>
-                </div>
-                <div class="remote-desktop-file-path">{t('remote_desktop.browser_selected_files')}</div>
-                <div
-                  class={`remote-desktop-local-file-list${fileDropActive ? ' is-active' : ''}`}
-                  onDragEnter={(event) => {
-                    event.preventDefault();
-                    setFileDropActive(true);
-                  }}
-                  onDragOver={(event) => {
-                    event.preventDefault();
-                    if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
-                    setFileDropActive(true);
-                  }}
-                  onDragLeave={(event) => {
-                    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setFileDropActive(false);
-                  }}
-                  onDrop={(event) => {
-                    event.preventDefault();
-                    setFileDropActive(false);
-                    stageLocalFiles(Array.from(event.dataTransfer?.files ?? []));
-                  }}
-                >
-                  {selectedLocalFiles.length === 0 ? (
-                    <button type="button" class="remote-desktop-file-empty" onClick={() => fileInputRef.current?.click()}>
-                      <strong>{t('remote_desktop.drop_files_here')}</strong>
-                      <small>{t('remote_desktop.local_selection_hint')}</small>
+                      class={`remote-desktop-mobile-queue-pill${mobileQueueOpen ? ' is-open' : ''}${activeTransferCount > 0 ? ' is-active' : ''}`}
+                      aria-expanded={mobileQueueOpen}
+                      aria-label={t('remote_desktop.transfer_queue')}
+                      onClick={() => setMobileQueueOpen((open) => !open)}
+                    >
+                      {activeTransferCount > 0 && <span class="remote-desktop-mobile-queue-dot" aria-hidden="true" />}
+                      <span>{t('remote_desktop.mobile_transfers_pill')}</span>
+                      <span class="remote-desktop-mobile-queue-count">{transfers.length}</span>
                     </button>
-                  ) : selectedLocalFiles.map((file) => (
-                    <div class="remote-desktop-local-file-row" key={`${file.name}:${file.size}:${file.lastModified}`}>
-                      <span title={file.name}>{file.name}</span>
-                      <small>{formatByteSize(file.size)}</small>
-                      <button
-                        type="button"
-                        aria-label={t('remote_desktop.remove_selected_file', { name: file.name })}
-                        onClick={() => setSelectedLocalFiles((current) => current.filter((candidate) => candidate !== file))}
-                      >{t('remote_desktop.remove_file')}</button>
-                    </div>
-                  ))}
-                </div>
-              </section>
-
-              <div class="remote-desktop-file-direction-actions" aria-label={t('remote_desktop.transfer_actions')}>
-                <button
-                  type="button"
-                  aria-label={t('remote_desktop.send_to_remote')}
-                  disabled={selectedLocalFiles.length === 0 || (supportsDirectoryTransfer && !destinationDirectory)}
-                  onClick={sendSelectedFiles}
-                >
-                  <strong>{t('remote_desktop.send_to_remote')}</strong>
-                  <small>{selectedLocalFiles.length > 0
-                    ? t('remote_desktop.selected_files_count', { count: selectedLocalFiles.length })
-                    : t('remote_desktop.select_local_files')}</small>
-                </button>
-                <button
-                  type="button"
-                  aria-label={t('remote_desktop.fetch_to_local')}
-                  disabled={!fetchSourcePath}
-                  onClick={() => { void fetchFile(fetchSourcePath); }}
-                >
-                  <strong>{t('remote_desktop.fetch_to_local')}</strong>
-                  <small>{fetchSourcePath
-                    ? fetchSourcePath.split(/[/\\]/).pop()
-                    : t('remote_desktop.select_remote_file')}</small>
-                </button>
-              </div>
-
-              <section class="remote-desktop-file-pane remote-desktop-file-pane-remote" aria-label={t('remote_desktop.remote_files')}>
-                <div class="remote-desktop-file-pane-head">
-                  <div>
-                    <span class="is-remote">{t('remote_desktop.remote_badge')}</span>
-                    <strong>{machine.displayName}</strong>
                   </div>
-                  <small>{supportsDirectoryTransfer
-                    ? t('remote_desktop.remote_folder_ready')
-                    : supportsPathHandleTransfer
-                      ? t('remote_desktop.fetch_path')
-                      : t('remote_desktop.file_destination_upgrade_hint')}</small>
                 </div>
-                <div
-                  class="remote-desktop-file-path"
-                  title={(supportsDirectoryTransfer ? destinationDirectory : fetchSourcePath) || undefined}
-                >
-                  {supportsDirectoryTransfer
-                    ? destinationDirectory || t('remote_desktop.choose_destination_folder')
-                    : fetchSourcePath || t('remote_desktop.fetch_path')}
-                </div>
-                <div class="remote-desktop-remote-browser">
-                  {supportsDirectoryTransfer ? (
-                    <FileBrowser
-                      ws={machineDirectoryAdapter.asWsClient()}
-                      mode="file-single"
-                      layout="panel"
-                      initialPath={FILE_TRANSFER_DIRECTORY_PATH.WINDOWS_DRIVES}
-                      serverId={machine.serverId}
-                      readOnly
-                      hideFooter
-                      hideBreadcrumbConfirm
-                      quickAccess
-                      listView
-                      directoryQuery={supportsDirectoryQuery}
-                      onCurrentPathChange={handleRemotePathChange}
-                      onSelectedPathChange={handleRemoteSelectionChange}
-                      onPreviewFile={() => {}}
-                      onConfirm={(paths) => setSelectedRemoteFile(paths[0] ?? '')}
-                    />
-                  ) : supportsPathHandleTransfer ? (
-                    <label class="remote-desktop-legacy-fetch">
-                      <span>{t('remote_desktop.fetch_path')}</span>
-                      <input
-                        value={legacyFetchPath}
-                        onInput={(event) => setLegacyFetchPath((event.currentTarget as HTMLInputElement).value)}
-                        placeholder={t('remote_desktop.fetch_path')}
-                        aria-label={t('remote_desktop.fetch_path')}
-                        autoComplete="off"
-                        spellcheck={false}
-                      />
-                      <small>{t('remote_desktop.file_destination_upgrade_hint')}</small>
-                    </label>
-                  ) : (
-                    <div class="remote-desktop-file-empty is-compatibility">
-                      <strong>{t('remote_desktop.file_destination_upgrade_hint')}</strong>
+              </>
+            ) : (
+              <>
+                <div class="remote-desktop-file-explorer">
+                  <section class="remote-desktop-file-pane remote-desktop-file-pane-local" aria-label={t('remote_desktop.local_files')}>
+                    <div class="remote-desktop-file-pane-head">
+                      <div>
+                        <span>{t('remote_desktop.local_badge')}</span>
+                        <strong>{t('remote_desktop.local_files')}</strong>
+                      </div>
+                      <div class="remote-desktop-file-pane-actions">
+                        <button type="button" onClick={() => fileInputRef.current?.click()}>
+                          {t('remote_desktop.choose_local_files')}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={selectedLocalFiles.length === 0}
+                          onClick={() => setSelectedLocalFiles([])}
+                        >{t('remote_desktop.clear_selection')}</button>
+                      </div>
                     </div>
-                  )}
-                </div>
-              </section>
-            </div>
+                    <div class="remote-desktop-file-path">{t('remote_desktop.browser_selected_files')}</div>
+                    <div
+                      class={`remote-desktop-local-file-list${fileDropActive ? ' is-active' : ''}`}
+                      onDragEnter={(event) => {
+                        event.preventDefault();
+                        setFileDropActive(true);
+                      }}
+                      onDragOver={(event) => {
+                        event.preventDefault();
+                        if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+                        setFileDropActive(true);
+                      }}
+                      onDragLeave={(event) => {
+                        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setFileDropActive(false);
+                      }}
+                      onDrop={(event) => {
+                        event.preventDefault();
+                        setFileDropActive(false);
+                        stageLocalFiles(Array.from(event.dataTransfer?.files ?? []));
+                      }}
+                    >
+                      {selectedLocalFiles.length === 0 ? (
+                        <button type="button" class="remote-desktop-file-empty" onClick={() => fileInputRef.current?.click()}>
+                          <strong>{t('remote_desktop.drop_files_here')}</strong>
+                          <small>{t('remote_desktop.local_selection_hint')}</small>
+                        </button>
+                      ) : selectedLocalFiles.map((file) => (
+                        <div class="remote-desktop-local-file-row" key={`${file.name}:${file.size}:${file.lastModified}`}>
+                          <span title={file.name}>{file.name}</span>
+                          <small>{formatByteSize(file.size)}</small>
+                          <button
+                            type="button"
+                            aria-label={t('remote_desktop.remove_selected_file', { name: file.name })}
+                            onClick={() => setSelectedLocalFiles((current) => current.filter((candidate) => candidate !== file))}
+                          >{t('remote_desktop.remove_file')}</button>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
 
-            <section class="remote-desktop-transfer-queue" aria-label={t('remote_desktop.transfer_queue')}>
-              <div class="remote-desktop-transfer-queue-head">
-                <div>
-                  <strong>{t('remote_desktop.transfer_queue')}</strong>
-                  <span>{t('remote_desktop.transfer_queue_count', { count: transfers.length })}</span>
-                </div>
-                <button
-                  type="button"
-                  disabled={!transfers.some((transfer) => transfer.status !== 'transferring')}
-                  onClick={() => setTransfers((current) => {
-                    for (const transfer of current) {
-                      if (transfer.status !== 'transferring') savedFetchFilesRef.current.delete(transfer.id);
-                    }
-                    return current.filter((transfer) => transfer.status === 'transferring');
-                  })}
-                >{t('remote_desktop.clear_completed_transfers')}</button>
-              </div>
-              <div class="remote-desktop-transfer-list" aria-live="polite">
-                {transfers.length === 0 ? (
-                  <div class="remote-desktop-transfer-empty">{t('remote_desktop.no_transfer_tasks')}</div>
-                ) : transfers.map((transfer) => (
-                  <div class="remote-desktop-transfer-row" key={transfer.id}>
-                    <span class="remote-desktop-transfer-name">{transfer.name}</span>
-                    <span class={`remote-desktop-transfer-direction is-${transfer.direction}`}>
-                      {t(`remote_desktop.transfer_direction_${transfer.direction}`)}
-                    </span>
-                    <span>{t(`upload.transport.${transfer.transport}`)}</span>
-                    <progress
-                      value={transfer.progress}
-                      max={100}
-                      aria-label={t('remote_desktop.transfer_progress', { progress: transfer.progress })}
-                    />
-                    <span class="remote-desktop-transfer-meta">
-                      {transfer.progress}%
-                      {transfer.status === 'transferring' && transfer.bytesPerSecond
-                        ? ` · ${formatByteRate(transfer.bytesPerSecond)}`
-                        : ''}
-                      {transfer.sizeBytes ? ` · ${formatByteSize(transfer.sizeBytes)}` : ''}
-                    </span>
-                    <span class="remote-desktop-transfer-paths" title={`${transfer.sourcePath} → ${transfer.destinationPath}`}>
-                      {transfer.sourcePath} → {transfer.destinationPath}
-                    </span>
-                    <span>{t(`remote_desktop.transfer_status_${transfer.status}`)}</span>
-                    {transfer.status === 'transferring' && (
-                      <button
-                        type="button"
-                        aria-label={t('remote_desktop.cancel_transfer', { name: transfer.name })}
-                        onClick={() => cancelTransfer(transfer.id)}
-                      >{t('upload.cancel')}</button>
-                    )}
-                    {transfer.direction === 'fetch' && transfer.status === 'done'
-                      && savedFetchFilesRef.current.has(transfer.id) && canRevealSavedDownload() && (
-                      <button
-                        type="button"
-                        title={t('downloads.open_folder_hint')}
-                        onClick={() => {
-                          const savedFile = savedFetchFilesRef.current.get(transfer.id);
-                          if (savedFile) revealSavedDownload(savedFile);
-                        }}
-                      >{t('downloads.open_folder')}</button>
-                    )}
+                  <div class="remote-desktop-file-direction-actions" aria-label={t('remote_desktop.transfer_actions')}>
+                    <button
+                      type="button"
+                      aria-label={t('remote_desktop.send_to_remote')}
+                      disabled={selectedLocalFiles.length === 0 || (supportsDirectoryTransfer && !destinationDirectory)}
+                      onClick={sendSelectedFiles}
+                    >
+                      <strong>{t('remote_desktop.send_to_remote')}</strong>
+                      <small>{selectedLocalFiles.length > 0
+                        ? t('remote_desktop.selected_files_count', { count: selectedLocalFiles.length })
+                        : t('remote_desktop.select_local_files')}</small>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={t('remote_desktop.fetch_to_local')}
+                      disabled={!fetchSourcePath}
+                      onClick={() => { void fetchFile(fetchSourcePath); }}
+                    >
+                      <strong>{t('remote_desktop.fetch_to_local')}</strong>
+                      <small>{fetchSourcePath
+                        ? fetchSourcePath.split(/[/\\]/).pop()
+                        : t('remote_desktop.select_remote_file')}</small>
+                    </button>
                   </div>
-                ))}
-              </div>
-              {transferError && <span role="alert">{transferError}</span>}
-            </section>
+
+                  <section class="remote-desktop-file-pane remote-desktop-file-pane-remote" aria-label={t('remote_desktop.remote_files')}>
+                    <div class="remote-desktop-file-pane-head">
+                      <div>
+                        <span class="is-remote">{t('remote_desktop.remote_badge')}</span>
+                        <strong>{machine.displayName}</strong>
+                      </div>
+                      <small>{supportsDirectoryTransfer
+                        ? t('remote_desktop.remote_folder_ready')
+                        : supportsPathHandleTransfer
+                          ? t('remote_desktop.fetch_path')
+                          : t('remote_desktop.file_destination_upgrade_hint')}</small>
+                    </div>
+                    <div
+                      class="remote-desktop-file-path"
+                      title={(supportsDirectoryTransfer ? destinationDirectory : fetchSourcePath) || undefined}
+                    >
+                      {supportsDirectoryTransfer
+                        ? destinationDirectory || t('remote_desktop.choose_destination_folder')
+                        : fetchSourcePath || t('remote_desktop.fetch_path')}
+                    </div>
+                    <div class="remote-desktop-remote-browser">
+                      {renderRemoteBrowserContent()}
+                    </div>
+                  </section>
+                </div>
+
+                <section class="remote-desktop-transfer-queue" aria-label={t('remote_desktop.transfer_queue')}>
+                  <div class="remote-desktop-transfer-queue-head">
+                    <div>
+                      <strong>{t('remote_desktop.transfer_queue')}</strong>
+                      <span>{t('remote_desktop.transfer_queue_count', { count: transfers.length })}</span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!hasFinishedTransfers}
+                      onClick={clearCompletedTransfers}
+                    >{t('remote_desktop.clear_completed_transfers')}</button>
+                  </div>
+                  {renderTransferList()}
+                  {transferError && <span role="alert">{transferError}</span>}
+                </section>
+              </>
+            )}
           </aside>
         )}
 

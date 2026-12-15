@@ -5487,6 +5487,12 @@
     "transfer_status_error": "Failed",
     "cancel_transfer": "Cancel transfer of {{name}}",
     "file_transfer_failed": "File transfer failed",
+    "mobile_choose_upload": "Choose upload",
+    "mobile_send_count": "Send ({{count}})",
+    "mobile_download_selected": "Download",
+    "mobile_transfers_pill": "Transfers",
+    "mobile_add_more_files": "Add",
+    "mobile_close_queue": "Collapse queue",
     "state": {
       "authorizing": "Authorizing",
       "preparing": "Preparing",

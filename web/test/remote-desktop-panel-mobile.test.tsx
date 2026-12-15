@@ -1440,6 +1440,180 @@ describe('RemoteDesktopPanel mobile gestures', () => {
     ));
   });
 
+  describe('mobile file transfer drawer redesign', () => {
+    function withMobileUserAgent<T>(fn: () => Promise<T>): Promise<T> {
+      const originalUserAgent = Object.getOwnPropertyDescriptor(navigator, 'userAgent');
+      Object.defineProperty(navigator, 'userAgent', {
+        configurable: true,
+        value: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
+      });
+      return fn().finally(() => {
+        if (originalUserAgent) Object.defineProperty(navigator, 'userAgent', originalUserAgent);
+        else delete (navigator as { userAgent?: string }).userAgent;
+      });
+    }
+
+    it('removes the drag-and-drop dropzone on mobile and elevates the remote file browser', async () => {
+      await withMobileUserAgent(async () => {
+        const { container, getByRole, queryByText } = await renderPanel(undefined, [
+          REMOTE_DESKTOP_CAPABILITY,
+          FILE_TRANSFER_PATH_HANDLE_CAPABILITY,
+          FILE_TRANSFER_DIRECTORY_CAPABILITY,
+        ]);
+        act(() => { (getByRole('button', { name: 'remote_desktop.files' }) as HTMLButtonElement).click(); });
+
+        const drawer = container.querySelector('.remote-desktop-file-drawer');
+        expect(drawer?.classList.contains('is-mobile')).toBe(true);
+        expect(container.querySelector('.remote-desktop-file-pane-local')).toBeNull();
+        expect(container.querySelector('.remote-desktop-file-empty')).toBeNull();
+        expect(queryByText('remote_desktop.drop_files_here')).toBeNull();
+        expect(container.querySelector('.remote-desktop-mobile-explorer [data-testid="remote-file-browser"]')).toBeTruthy();
+        expect(container.querySelector('.remote-desktop-mobile-queue-sheet')).toBeNull();
+        expect(getByRole('button', { name: 'remote_desktop.mobile_choose_upload' })).toBeTruthy();
+        expect((getByRole('button', { name: 'remote_desktop.fetch_to_local' }) as HTMLButtonElement).disabled).toBe(true);
+      });
+    });
+
+    it('stages selected local files as compact chips, sends them to the remote folder, and downloads selected remote files on mobile', async () => {
+      uploadFileWithDirectFallback.mockImplementation(async (options: {
+        onMode?(mode: string): void;
+        onProgress?(progress: number): void;
+      }) => {
+        options.onMode?.('relay');
+        options.onProgress?.(100);
+        return { ok: true, attachment: { id: 'att-mobile-1' } };
+      });
+      fileApiMocks.createMachineFileHandle.mockResolvedValue({ id: 'mobile-handle-1' });
+      fileApiMocks.downloadAttachment.mockResolvedValue(undefined);
+
+      await withMobileUserAgent(async () => {
+        const { container, getAllByRole, getByRole } = await renderPanel(undefined, [
+          REMOTE_DESKTOP_CAPABILITY,
+          FILE_TRANSFER_PATH_HANDLE_CAPABILITY,
+          FILE_TRANSFER_DIRECTORY_CAPABILITY,
+        ]);
+        act(() => { (getByRole('button', { name: 'remote_desktop.files' }) as HTMLButtonElement).click(); });
+
+        const uploadBtn = getByRole('button', { name: 'remote_desktop.mobile_choose_upload' }) as HTMLButtonElement;
+        const input = container.querySelector('input[type="file"]') as HTMLInputElement;
+        const clickSpy = vi.spyOn(input, 'click');
+        act(() => { uploadBtn.click(); });
+        expect(clickSpy).toHaveBeenCalledTimes(1);
+
+        const files = [
+          new File(['one'], 'alpha-very-long-mobile-filename.txt', { lastModified: 1 }),
+          new File(['two-bytes'], 'beta.png', { lastModified: 2 }),
+        ];
+        Object.defineProperty(input, 'files', { value: files, configurable: true });
+        act(() => { input.dispatchEvent(new Event('change', { bubbles: true })); });
+
+        const chips = container.querySelectorAll('.remote-desktop-mobile-staged-chip');
+        expect(chips).toHaveLength(2);
+        const removeFirst = getAllByRole('button', { name: 'remote_desktop.remove_selected_file' })[0];
+        act(() => { (removeFirst as HTMLButtonElement).click(); });
+        expect(container.querySelectorAll('.remote-desktop-mobile-staged-chip')).toHaveLength(1);
+
+        // Send remains gated until a real remote folder is navigated to (not sentinel :drives:).
+        const sendBtn = getByRole('button', { name: 'remote_desktop.send_to_remote' }) as HTMLButtonElement;
+        expect(sendBtn.disabled).toBe(true);
+        expect(sendBtn.textContent).toContain('remote_desktop.mobile_send_count');
+
+        // Navigate/select remote file in the dominant remote browser.
+        act(() => { (getByRole('button', { name: 'select-remote-file' }) as HTMLButtonElement).click(); });
+        expect(sendBtn.disabled).toBe(false);
+
+        const fetchBtn = getByRole('button', { name: 'remote_desktop.fetch_to_local' }) as HTMLButtonElement;
+        expect(fetchBtn.disabled).toBe(false);
+        expect(fetchBtn.textContent).toContain('report.txt');
+
+        // Send staged local file into C:\Users\admin\Desktop
+        act(() => { sendBtn.click(); });
+        await vi.waitFor(() => expect(uploadFileWithDirectFallback).toHaveBeenCalledWith(expect.objectContaining({
+          serverId: 'server-1',
+          destinationDirectory: 'C:\\Users\\admin\\Desktop',
+        })));
+        expect(container.querySelectorAll('.remote-desktop-mobile-staged-chip')).toHaveLength(0);
+
+        // Download selected remote file
+        act(() => { fetchBtn.click(); });
+        await vi.waitFor(() => expect(fileApiMocks.createMachineFileHandle).toHaveBeenCalledWith(
+          'server-1',
+          'C:\\Users\\admin\\Desktop\\report.txt',
+          expect.any(AbortSignal),
+        ));
+        await vi.waitFor(() => expect(fileApiMocks.downloadAttachment).toHaveBeenCalledTimes(1));
+
+        // Expand collapsible transfer queue pill to inspect both tasks and clear completed
+        const queuePill = getByRole('button', { name: 'remote_desktop.transfer_queue' }) as HTMLButtonElement;
+        expect(queuePill.getAttribute('aria-expanded')).toBe('false');
+        expect(queuePill.querySelector('.remote-desktop-mobile-queue-count')?.textContent).toBe('2');
+
+        act(() => { queuePill.click(); });
+        expect(queuePill.getAttribute('aria-expanded')).toBe('true');
+        expect(container.querySelector('.remote-desktop-mobile-queue-sheet')).toBeTruthy();
+        await vi.waitFor(() => {
+          const rows = Array.from(container.querySelectorAll('.remote-desktop-mobile-queue-sheet .remote-desktop-transfer-row'));
+          expect(rows).toHaveLength(2);
+          for (const row of rows) {
+            expect(row.textContent).toContain('remote_desktop.transfer_status_done');
+          }
+        });
+
+        const clearBtn = getByRole('button', { name: 'remote_desktop.clear_completed_transfers' }) as HTMLButtonElement;
+        act(() => { clearBtn.click(); });
+        expect(container.querySelectorAll('.remote-desktop-mobile-queue-sheet .remote-desktop-transfer-row')).toHaveLength(0);
+
+        const collapseBtn = getByRole('button', { name: 'remote_desktop.mobile_close_queue' }) as HTMLButtonElement;
+        act(() => { collapseBtn.click(); });
+        expect(container.querySelector('.remote-desktop-mobile-queue-sheet')).toBeNull();
+      });
+    });
+
+    it('keeps legacy path-handle fetch, compatibility fallback, multi-file staging, and collapsed error banners working on mobile', async () => {
+      fileApiMocks.createMachineFileHandle.mockResolvedValue({ id: 'mobile-legacy-handle' });
+      fileApiMocks.downloadAttachment.mockResolvedValue(undefined);
+      uploadFileWithDirectFallback.mockRejectedValueOnce(new Error('network_failure'));
+
+      await withMobileUserAgent(async () => {
+        const { container, getByRole } = await renderPanel(undefined, [
+          REMOTE_DESKTOP_CAPABILITY,
+          FILE_TRANSFER_PATH_HANDLE_CAPABILITY,
+        ]);
+        act(() => { (getByRole('button', { name: 'remote_desktop.files' }) as HTMLButtonElement).click(); });
+        expect(container.querySelector('.remote-desktop-legacy-fetch')).toBeTruthy();
+
+        // Stage 6 files at once: horizontally scrollable strip renders cleanly and supports clear_selection
+        const input = container.querySelector('input[type="file"]') as HTMLInputElement;
+        const manyFiles = Array.from({ length: 6 }, (_, idx) => new File(['x'], `mobile-file-${idx + 1}.log`, { lastModified: idx + 1 }));
+        Object.defineProperty(input, 'files', { value: manyFiles, configurable: true });
+        act(() => { input.dispatchEvent(new Event('change', { bubbles: true })); });
+        expect(container.querySelectorAll('.remote-desktop-mobile-staged-chip')).toHaveLength(6);
+        act(() => { (getByRole('button', { name: 'remote_desktop.clear_selection' }) as HTMLButtonElement).click(); });
+        expect(container.querySelectorAll('.remote-desktop-mobile-staged-chip')).toHaveLength(0);
+
+        // Failed upload surfaces alert even while queue is collapsed
+        Object.defineProperty(input, 'files', { value: [new File(['err'], 'fail.bin', { lastModified: 99 })], configurable: true });
+        act(() => { input.dispatchEvent(new Event('change', { bubbles: true })); });
+        act(() => { (getByRole('button', { name: 'remote_desktop.send_to_remote' }) as HTMLButtonElement).click(); });
+        await vi.waitFor(() => expect(container.querySelector('.remote-desktop-mobile-transfer-error[role="alert"]')).toBeTruthy());
+
+        const exactPath = getByRole('textbox', { name: 'remote_desktop.fetch_path' }) as HTMLInputElement;
+        act(() => {
+          exactPath.value = 'C:\\Users\\admin\\legacy.bin';
+          exactPath.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        const fetchBtn = getByRole('button', { name: 'remote_desktop.fetch_to_local' }) as HTMLButtonElement;
+        expect(fetchBtn.disabled).toBe(false);
+        act(() => { fetchBtn.click(); });
+        await vi.waitFor(() => expect(fileApiMocks.createMachineFileHandle).toHaveBeenCalledWith(
+          'server-1',
+          'C:\\Users\\admin\\legacy.bin',
+          expect.any(AbortSignal),
+        ));
+      });
+    });
+  });
+
   it('shows bounded connection diagnostics without rendering signaling or authority secrets', async () => {
     const { container } = await renderPanel();
     act(() => clientHooks[0]!.onSnapshot({

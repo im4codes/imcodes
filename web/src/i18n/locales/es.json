@@ -5487,6 +5487,12 @@
     "transfer_status_error": "Fallido",
     "cancel_transfer": "Cancelar transferencia de {{name}}",
     "file_transfer_failed": "Error en la transferencia",
+    "mobile_choose_upload": "Subir archivo",
+    "mobile_send_count": "Enviar ({{count}})",
+    "mobile_download_selected": "Descargar",
+    "mobile_transfers_pill": "Envíos",
+    "mobile_add_more_files": "Añadir",
+    "mobile_close_queue": "Ocultar cola",
     "state": {
       "authorizing": "Autorizando",
       "preparing": "Preparando",
