@@ -329,7 +329,7 @@ async function sweepExpiredResumableUploads(now = Date.now()): Promise<void> {
       .catch(() => undefined);
     const fallbackExpiry = await stat(dir).then((entry) => entry.mtimeMs + fileTransferStagedUploadTtlMs()).catch(() => 0);
     if ((typeof expiresAt === 'number' ? expiresAt : fallbackExpiry) < now) {
-      await rm(dir, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true }).catch(() => {});
     }
   }));
 }
