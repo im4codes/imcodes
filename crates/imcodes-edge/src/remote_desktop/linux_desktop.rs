@@ -5001,9 +5001,8 @@ ExecStart=/usr/bin/Xvfb :98 -screen 0 1600x900x24 -nolisten tcp -ac
     #[cfg(unix)]
     #[tokio::test]
     async fn bus_socket_backlog_full_probe_is_bounded_and_wait_times_out_releasing_locks() {
-        use std::os::fd::{FromRawFd, OwnedFd};
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::net::UnixStream;
 
         let short_id = &Uuid::new_v4().simple().to_string()[..8];
         let base_dir = std::env::temp_dir().join(format!("icb_{short_id}"));
@@ -5013,7 +5012,8 @@ ExecStart=/usr/bin/Xvfb :98 -screen 0 1600x900x24 -nolisten tcp -ac
         std::fs::set_permissions(&rt_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let sock_path = rt_dir.join("bus");
 
-        // Bind a tiny backlog=1 listener and NEVER call accept(), then saturate its backlog.
+        // Bind a tiny backlog=1 listener and NEVER call accept(), then saturate its backlog
+        // strictly with O_NONBLOCK sockets so test setup itself never hangs.
         let path_bytes = sock_path.as_os_str().as_bytes();
         let mut un: libc::sockaddr_un = unsafe { std::mem::zeroed() };
         assert!(path_bytes.len() < un.sun_path.len());
@@ -5038,19 +5038,45 @@ ExecStart=/usr/bin/Xvfb :98 -screen 0 1600x900x24 -nolisten tcp -ac
         );
         assert_eq!(unsafe { libc::listen(listen_raw, 1) }, 0);
 
-        let mut held_conns: Vec<UnixStream> = Vec::new();
-        for _ in 0..32 {
-            if !connect_unix_socket_bounded(&sock_path, Duration::from_millis(20)) {
+        let connect_nonblocking_keep = || -> Option<OwnedFd> {
+            let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+            if raw < 0 {
+                return None;
+            }
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            let fl = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+            if fl < 0
+                || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK) } < 0
+            {
+                return None;
+            }
+            let rc = unsafe {
+                libc::connect(
+                    fd.as_raw_fd(),
+                    (&un as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                    addr_len,
+                )
+            };
+            if rc == 0 {
+                Some(fd)
+            } else {
+                None
+            }
+        };
+
+        let mut held_conns: Vec<OwnedFd> = Vec::new();
+        for _ in 0..64 {
+            if let Some(fd) = connect_nonblocking_keep() {
+                held_conns.push(fd);
+            } else {
                 break;
             }
-            if let Ok(s) = UnixStream::connect(&sock_path) {
-                held_conns.push(s);
-            }
         }
-        // If kernel still accepts small nonblocking sockets directly, verify bounded probe never hangs:
+        assert!(!held_conns.is_empty(), "at least one backlog connection must succeed");
+
         let cur_uid = unsafe { libc::geteuid() };
         let start_probe = std::time::Instant::now();
-        let _saturated_res = is_live_bus_unix_socket_under_with_timeout(
+        let saturated_probe = is_live_bus_unix_socket_under_with_timeout(
             &base_dir,
             &sock_path,
             Some(cur_uid),
@@ -5061,28 +5087,13 @@ ExecStart=/usr/bin/Xvfb :98 -screen 0 1600x900x24 -nolisten tcp -ac
             "bounded unix connect probe took {:?}",
             start_probe.elapsed()
         );
+        #[cfg(target_os = "linux")]
+        assert!(
+            !saturated_probe,
+            "Linux AF_UNIX saturated backlog must return false boundedly"
+        );
 
-        // Saturate via connect() loop until our bounded probe sees full backlog = false (Linux EAGAIN).
-        while held_conns.len() < 128
-            && is_live_bus_unix_socket_under_with_timeout(
-                &base_dir,
-                &sock_path,
-                Some(cur_uid),
-                Duration::from_millis(25),
-            )
-        {
-            if let Ok(s) = UnixStream::connect(&sock_path) {
-                held_conns.push(s);
-            } else {
-                break;
-            }
-        }
-        if !is_live_bus_unix_socket_under_with_timeout(
-            &base_dir,
-            &sock_path,
-            Some(cur_uid),
-            Duration::from_millis(25),
-        ) {
+        if !saturated_probe {
             let coord = Arc::new(LinuxDesktopA11yCoordination::new());
             let rd_idle_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let rd_flag = Arc::clone(&rd_idle_released);
