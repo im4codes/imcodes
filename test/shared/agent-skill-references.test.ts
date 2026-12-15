@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   agentSkillSourceLabel,
   buildAgentSkillMarker,
+  deduplicateAgentSkillMarkersAgainstText,
   isTopLevelAgentSkillEntry,
   parseAgentSkillMarkers,
   parseAgentSkillReference,
+  resolveAgentSkillReference,
 } from '../../shared/agent-skill-references.js';
 
 describe('agent skill reference markers', () => {
@@ -105,5 +107,57 @@ describe('agent skill reference markers', () => {
     ];
     for (const displayPath of topLevel) expect(isTopLevelAgentSkillEntry({ displayPath })).toBe(true);
     for (const displayPath of nested) expect(isTopLevelAgentSkillEntry({ displayPath })).toBe(false);
+  });
+
+  it('deduplicates canonical mounted markers against equivalent bare or alternate text references without suppressing ambiguous duplicates', () => {
+    const uniqueReview = {
+      name: 'review',
+      source: 'team/review',
+      uri: 'skill://project/review',
+      layer: 'project' as const,
+    };
+    const projDeploy = {
+      name: 'deploy',
+      source: 'project/deploy',
+      uri: 'skill://project/deploy',
+      layer: 'project' as const,
+    };
+    const userDeploy = {
+      name: 'deploy',
+      source: 'user/deploy',
+      uri: 'skill://user/deploy',
+      layer: 'user' as const,
+    };
+    const all = [uniqueReview, projDeploy, userDeploy];
+
+    expect(resolveAgentSkillReference({ name: 'review' }, all)).toBe(uniqueReview);
+    expect(resolveAgentSkillReference({ name: 'deploy' }, all)).toBeUndefined();
+    expect(resolveAgentSkillReference({ name: 'deploy', source: 'project/deploy' }, all)).toBe(projDeploy);
+
+    // Bare $$(review) or alternate uri matches unique $$(review@team/review) -> deduplicated
+    expect(
+      deduplicateAgentSkillMarkersAgainstText(['$$(review@team/review)'], 'run $$(review) now', all),
+    ).toEqual([]);
+    expect(
+      deduplicateAgentSkillMarkersAgainstText(['$$(review@team/review)'], 'run $$(review@skill://project/review)', all),
+    ).toEqual([]);
+
+    // Ambiguous bare $$(deploy) does NOT drop explicit qualified mounts
+    expect(
+      deduplicateAgentSkillMarkersAgainstText(
+        ['$$(deploy@project/deploy)', '$$(deploy@user/deploy)'],
+        'run $$(deploy)',
+        all,
+      ),
+    ).toEqual(['$$(deploy@project/deploy)', '$$(deploy@user/deploy)']);
+
+    // Explicit qualified $$(deploy@project/deploy) drops only project/deploy and retains user/deploy
+    expect(
+      deduplicateAgentSkillMarkersAgainstText(
+        ['$$(deploy@project/deploy)', '$$(deploy@user/deploy)'],
+        'run $$(deploy@project/deploy)',
+        all,
+      ),
+    ).toEqual(['$$(deploy@user/deploy)']);
   });
 });

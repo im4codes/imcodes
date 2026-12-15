@@ -230,9 +230,40 @@ vi.mock('../../src/direct-file-transfer.js', async (importOriginal) => {
   };
 });
 
+const listAgentSkillsMock = vi.fn().mockResolvedValue([]);
+vi.mock('../../src/api/agent-skills.js', () => ({
+  listAgentSkills: (...args: unknown[]) => listAgentSkillsMock(...args),
+}));
+
 vi.mock('../../src/components/QuickInputPanel.js', () => ({
-  QuickInputPanel: ({ open, onSend }: { open: boolean; onSend: (text: string) => void }) => open ? (
-    <button onClick={() => onSend('quick combo message')}>quick-panel-send</button>
+  QuickInputPanel: ({
+    open,
+    onSend,
+    onClose,
+    skills,
+    onInsertSkill,
+  }: {
+    open: boolean;
+    onSend: (text: string) => void;
+    onClose?: () => void;
+    skills?: Array<{ name: string; source?: string; layer?: string }>;
+    onInsertSkill?: (skill: { name: string; source?: string; layer?: string }) => void;
+  }) => open ? (
+    <div>
+      <button onClick={() => onSend('quick combo message')}>quick-panel-send</button>
+      {skills?.map((s) => (
+        <button
+          key={`${s.name}:${s.source ?? s.layer ?? ''}`}
+          data-testid={`mock-qp-skill-${s.name}`}
+          onClick={() => {
+            onInsertSkill?.(s);
+            onClose?.();
+          }}
+        >
+          {s.name}
+        </button>
+      ))}
+    </div>
   ) : null,
   EMPTY_QUICK_DATA: { history: [], sessionHistory: {}, commands: [], phrases: [] },
   getNavigableHistory: (data: { history: string[]; sessionHistory: Record<string, string[]> }, sessionName?: string) => {
@@ -695,7 +726,8 @@ afterEach(() => {
     patchSessionMock.mockResolvedValue(undefined);
     patchSessionSupervisionMock.mockImplementation(async (_serverId: unknown, _sessionName: unknown, supervision: unknown) => ({ supervision }));
     patchSubSessionMock.mockResolvedValue(undefined);
-    sendSessionViaHttpMock.mockReset().mockResolvedValue(undefined);
+    listAgentSkillsMock.mockReset().mockResolvedValue([]);
+  sendSessionViaHttpMock.mockReset().mockResolvedValue(undefined);
     cancelSessionViaHttpMock.mockReset().mockResolvedValue(undefined);
     directFileTransferMocks.prewarmDirectFileLease.mockReset().mockReturnValue(undefined);
     directFileTransferMocks.uploadFileWithDirectFallback.mockReset();
@@ -16664,6 +16696,198 @@ afterEach(() => {
         if (prevClipboard) Object.defineProperty(navigator, 'clipboard', prevClipboard);
         else delete (navigator as unknown as { clipboard?: unknown }).clipboard;
       }
+    });
+  });
+
+  describe('Mounted skill composer integration', () => {
+    it('clears pending combo confirmation across cross-server same-named session and sub-session switches while isolating skill drafts', async () => {
+      listAgentSkillsMock.mockResolvedValue([
+        { name: 'review', description: 'Review skill', source: 'team/review', layer: 'project' },
+      ]);
+      const ws = makeWs();
+      const view = render(
+        <SessionControls
+          ws={ws as any}
+          serverId="srv-a"
+          activeSession={makeTransportSession({ name: 'my-session', agentType: 'qwen', role: 'brain' })}
+          sessions={[]}
+          subSessions={[
+            { sessionName: 'deck_sub_w1', type: 'codex-sdk', label: 'Worker', state: 'idle', parentSession: 'my-session' },
+          ]}
+          quickData={makeQuickData() as any}
+        />,
+      );
+      await flushAsync();
+
+      fireEvent.click(screen.getByTestId('quick-skills-btn'));
+      fireEvent.click(screen.getByTestId('mock-qp-skill-review'));
+      expect(screen.getByTestId('composer-mounted-skill-review')).toBeTruthy();
+
+      const input = screen.getByRole('textbox') as HTMLDivElement;
+      input.textContent = 'run combo';
+      fireEvent.input(input);
+      fireEvent.click(screen.getByRole('button', { name: /^team$/i }));
+      fireEvent.click(screen.getByText(/mode_audit→mode_review→mode_plan/i));
+      expect(screen.getByText('combo_send_confirm_title')).toBeDefined();
+
+      // Switch in-place to SAME session name on DIFFERENT server -> confirmation dialog and ref must clear immediately
+      view.rerender(
+        <SessionControls
+          ws={ws as any}
+          serverId="srv-b"
+          activeSession={makeTransportSession({ name: 'my-session', agentType: 'qwen', role: 'brain' })}
+          sessions={[]}
+          subSessions={[]}
+          quickData={makeQuickData() as any}
+        />,
+      );
+      expect(screen.queryByText('combo_send_confirm_title')).toBeNull();
+      expect(screen.queryByTestId('composer-mounted-skill-review')).toBeNull();
+
+      // Mount a separate skill on srv-b, start combo confirm, then switch to a sub-session -> also clears pending confirm & isolates draft
+      await flushAsync();
+      fireEvent.click(screen.getByTestId('quick-skills-btn'));
+      fireEvent.click(screen.getByTestId('mock-qp-skill-review'));
+      input.textContent = 'combo on b';
+      fireEvent.input(input);
+      fireEvent.click(screen.getByRole('button', { name: /^team$/i }));
+      fireEvent.click(screen.getByText(/mode_audit→mode_review→mode_plan/i));
+      expect(screen.getByText('combo_send_confirm_title')).toBeDefined();
+
+      view.rerender(
+        <SessionControls
+          ws={ws as any}
+          serverId="srv-b"
+          subSessionId="sub-1"
+          hideWorkflowControls
+          activeSession={makeTransportSession({ name: 'deck_sub_w1', agentType: 'qwen', role: 'worker' })}
+          sessions={[]}
+          subSessions={[]}
+          quickData={makeQuickData() as any}
+        />,
+      );
+      expect(screen.queryByText('combo_send_confirm_title')).toBeNull();
+      expect(screen.queryByTestId('composer-mounted-skill-review')).toBeNull();
+
+      // Switching back to srv-a my-session restores srv-a's mounted skill draft with NO stale combo confirm
+      view.rerender(
+        <SessionControls
+          ws={ws as any}
+          serverId="srv-a"
+          activeSession={makeTransportSession({ name: 'my-session', agentType: 'qwen', role: 'brain' })}
+          sessions={[]}
+          subSessions={[]}
+          quickData={makeQuickData() as any}
+        />,
+      );
+      await waitFor(() => expect(screen.getByTestId('composer-mounted-skill-review')).toBeTruthy());
+      expect(screen.queryByText('combo_send_confirm_title')).toBeNull();
+      expect(gatherSendCalls(ws)).toHaveLength(0);
+    });
+
+    it('preserves mounted skill chips and storage across synchronous dual-channel send failure, keeps failed bubble, and clears after retry succeeds', async () => {
+      listAgentSkillsMock.mockResolvedValue([
+        { name: 'review', description: 'Review skill', source: 'team/review', layer: 'project' },
+      ]);
+      const ws = makeWs();
+      ws.sendSessionCommandUrgent.mockImplementationOnce(() => { throw new Error('ws offline'); });
+      sendSessionViaHttpMock.mockImplementationOnce(() => { throw new Error('http offline'); });
+      const onSend = vi.fn();
+      render(
+        <SessionControls
+          ws={ws as any}
+          serverId="srv-fail"
+          activeSession={makeTransportSession({ name: 'fail-sess', agentType: 'qwen' })}
+          quickData={makeQuickData() as any}
+          onSend={onSend}
+        />,
+      );
+      await flushAsync();
+
+      fireEvent.click(screen.getByTestId('quick-skills-btn'));
+      fireEvent.click(screen.getByTestId('mock-qp-skill-review'));
+      const input = screen.getByRole('textbox') as HTMLDivElement;
+      input.textContent = 'audit diff';
+      fireEvent.input(input);
+      fireEvent.keyDown(input, { key: 'Enter' });
+
+      // Failed optimistic bubble emitted, but mounted chip & sessionStorage draft preserved for retry!
+      expect(onSend).toHaveBeenCalledWith('fail-sess', '$$(review@team/review) audit diff', expect.objectContaining({
+        localFailure: 'http offline',
+      }));
+      expect(screen.getByTestId('composer-mounted-skill-review')).toBeTruthy();
+      expect(sessionStorage.getItem('rcc_draft_skills_srv-fail:session:fail-sess')).toBeTruthy();
+
+      // Retry succeeds cleanly and clears chips + draft storage
+      input.textContent = 'retry audit diff';
+      fireEvent.input(input);
+      fireEvent.keyDown(input, { key: 'Enter' });
+      expect(sendSessionViaHttpMock).toHaveBeenCalledTimes(1);
+      expect(gatherSendCalls(ws).at(-1)!.text).toBe('$$(review@team/review) retry audit diff');
+      expect(screen.queryByTestId('composer-mounted-skill-review')).toBeNull();
+      expect(sessionStorage.getItem('rcc_draft_skills_srv-fail:session:fail-sess')).toBeNull();
+    });
+
+    it('merges mounted skills into composer @ delegation in both orders while keeping standalone Quick Audit isolated', async () => {
+      listAgentSkillsMock.mockResolvedValue([
+        { name: 'review', description: 'Review skill', source: 'team/review', layer: 'project' },
+      ]);
+      const ws = makeWs();
+      render(
+        <SessionControls
+          ws={ws as any}
+          serverId="srv-del"
+          activeSession={makeTransportSession({ name: 'deck_proj_brain', role: 'brain' })}
+          subSessions={[
+            { sessionName: 'deck_sub_reviewer', type: 'codex-sdk', label: 'Reviewer', state: 'idle', parentSession: 'deck_proj_brain' },
+          ]}
+          quickData={makeQuickData() as any}
+        />,
+      );
+      await flushAsync();
+
+      // Order 1: Mount skill FIRST, then pick @ delegate agent
+      fireEvent.click(screen.getByTestId('quick-skills-btn'));
+      fireEvent.click(screen.getByTestId('mock-qp-skill-review'));
+      const input = screen.getByRole('textbox') as HTMLDivElement;
+      input.textContent = '@';
+      fireEvent.input(input);
+      fireEvent.click(screen.getByText('agents'));
+      fireEvent.click(screen.getByText('Reviewer'));
+
+      input.textContent = 'check auth';
+      fireEvent.input(input);
+      fireEvent.click(screen.getByRole('button', { name: /^send$/i }));
+
+      let sent = gatherSendCalls(ws).at(-1)!;
+      expect(sent.text).toContain('Target ID (pass directly to send_message; do not look it up): deck_sub_reviewer');
+      expect(sent.text).toContain('$$(review@team/review) check auth');
+      expect(screen.queryByTestId('composer-mounted-skill-review')).toBeNull();
+
+      // Order 2: Pick @ delegate agent FIRST, then mount skill; standalone Quick Audit must remain isolated and keep mounted skill intact
+      input.textContent = '@';
+      fireEvent.input(input);
+      fireEvent.click(screen.getByText('agents'));
+      fireEvent.click(screen.getByText('Reviewer'));
+      fireEvent.click(screen.getByTestId('quick-skills-btn'));
+      fireEvent.click(screen.getByTestId('mock-qp-skill-review'));
+      expect(screen.getByTestId('composer-mounted-skill-review')).toBeTruthy();
+
+      // Standalone Quick Audit does NOT leak or consume composer mounted skills
+      fireEvent.click(screen.getByRole('button', { name: /^Auto$/ }));
+      fireEvent.click(screen.getByTestId('peer-audit-menu-item'));
+      fireEvent.click(screen.getByTestId('quick-agent-delegation-candidate'));
+      const quickAuditSent = gatherSendCalls(ws).at(-1)!;
+      expect(quickAuditSent.text).not.toContain('$$(review@team/review)');
+      expect(screen.getByTestId('composer-mounted-skill-review')).toBeTruthy();
+
+      // Send composer @ delegation -> includes mounted skill and clears chip
+      input.textContent = 'verify login';
+      fireEvent.input(input);
+      fireEvent.click(screen.getByRole('button', { name: /^send$/i }));
+      sent = gatherSendCalls(ws).at(-1)!;
+      expect(sent.text).toContain('$$(review@team/review) verify login');
+      expect(screen.queryByTestId('composer-mounted-skill-review')).toBeNull();
     });
   });
 });

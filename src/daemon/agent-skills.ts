@@ -24,7 +24,12 @@ import {
   type AgentSkillsError,
   type AgentSkillsRunRequest,
 } from '../../shared/agent-skills.js';
-import { isTopLevelAgentSkillEntry, parseAgentSkillMarkers, parseAgentSkillReference } from '../../shared/agent-skill-references.js';
+import {
+  isTopLevelAgentSkillEntry,
+  parseAgentSkillMarkers,
+  parseAgentSkillReference,
+  resolveAgentSkillReference,
+} from '../../shared/agent-skill-references.js';
 import { resolveNpmCliJs } from '../util/node-datachannel-repair.mjs';
 import { getSkillRegistryManagementSnapshot } from '../context/skill-registry.js';
 import { assertSafeRegistryPayloadPathSync } from '../context/managed-skill-path.js';
@@ -72,17 +77,7 @@ export interface AgentSkillExpansion {
   expanded: string[];
 }
 
-/** Resolve a marker without silently choosing between same-name sources. */
-export function resolveAgentSkillReference(
-  reference: { name: string; source?: string },
-  skills: readonly AgentSkillEntry[],
-): AgentSkillEntry | undefined {
-  const candidates = skills.filter((skill) => skill.name === reference.name);
-  if (reference.source) {
-    return candidates.find((skill) => skill.source === reference.source || skill.sourceUrl === reference.source || skill.uri === reference.source || skill.displayPath === reference.source || `${skill.layer ?? ''}:${skill.name}` === reference.source);
-  }
-  return candidates.length === 1 ? candidates[0] : undefined;
-}
+export { resolveAgentSkillReference };
 
 function firstString(record: Record<string, unknown>, key: string, max: number): string | undefined {
   const value = record[key];

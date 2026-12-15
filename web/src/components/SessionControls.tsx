@@ -90,7 +90,13 @@ import {
 import { AtPicker } from './AtPicker.js';
 import { listAgentSkills } from '../api/agent-skills.js';
 import type { AgentSkillEntry } from '@shared/agent-skills.js';
-import { agentSkillSourceLabel, buildAgentSkillMarker, filterAgentSkills, parseAgentSkillMarkers } from '@shared/agent-skill-references.js';
+import {
+  agentSkillSourceLabel,
+  buildAgentSkillMarker,
+  deduplicateAgentSkillMarkersAgainstText,
+  filterAgentSkills,
+  parseAgentSkillMarkers,
+} from '@shared/agent-skill-references.js';
 import { FS_SESSION_ROOT_PATH } from '../../../src/shared/transport/fs.js';
 import { CURSOR_HEADLESS_MODEL_IDS } from '../../../src/shared/models/options.js';
 import { QuickAgentDelegationDialog, type QuickAgentDelegationCandidate } from './QuickAgentDelegationDialog.js';
@@ -2092,6 +2098,23 @@ function mountedSkillDisplayLabel(
   return skill.name;
 }
 
+function mergeMountedSkillMarkers(
+  baseText: string,
+  composerBody: string,
+  mountedSkills: readonly MountedComposerSkill[],
+  availableSkills: readonly AgentSkillEntry[],
+): string {
+  if (mountedSkills.length === 0) return baseText;
+  const pendingMarkers = deduplicateAgentSkillMarkersAgainstText(
+    mountedSkills.map((skill) => skill.marker),
+    composerBody,
+    availableSkills,
+  );
+  if (pendingMarkers.length === 0) return baseText;
+  const skillRefs = pendingMarkers.join(' ');
+  return baseText ? `${skillRefs} ${baseText}` : skillRefs;
+}
+
 /** Bespoke 24x24 wireframe icon representing an AI agent skill. */
 function SkillSparkIcon({ class: className }: { class?: string }) {
   return (
@@ -3441,6 +3464,7 @@ interface PendingDelegateTarget {
 interface PendingSendPayload {
   text: string;
   extra: Record<string, unknown>;
+  preservesMountedSkills?: boolean;
   delegation?: {
     targetSession: string;
     targetLabel: string;
@@ -3460,6 +3484,7 @@ interface BuildSendPayloadOptions {
 }
 
 interface PendingComboSendConfirmation {
+  contextKey: string;
   payload: PendingSendPayload;
   modeLabel: string;
   clearComposer: boolean;
@@ -6901,13 +6926,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     return ws.onMessage(handleRealtimeQueueMessage);
   }, [activeSession?.name, onRemoveOptimisticMessage, showAppendSuccessNotice, showSendWarning, transportQueueAppendFailedLabel, ws]);
 
-  // Reset P2P mode on session change
-  useEffect(() => { setP2pMode('solo'); setP2pOpen(false); }, [activeSession?.name]);
-  useEffect(() => { setCloneDialogOpen(false); }, [activeSession?.name]);
+  // Reset P2P mode, delegation target, and pending combo confirmation across server/session context changes
+  useEffect(() => { setP2pMode('solo'); setP2pOpen(false); }, [mountedSkillsContextKey]);
+  useEffect(() => { setCloneDialogOpen(false); }, [mountedSkillsContextKey]);
   useEffect(() => {
+    setPendingDelegateTarget(null);
+    pendingComboSendConfirmRef.current = null;
     setPendingComboSendConfirm(null);
     setRememberComboSendChoice(false);
-  }, [activeSession?.name]);
+  }, [mountedSkillsContextKey]);
   useEffect(() => () => clearOpenSpecRequestTimer(), [clearOpenSpecRequestTimer]);
   useEffect(() => {
     clearOpenSpecRequestTimer();
@@ -8860,6 +8887,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       (!!syntheticModeOverride && isComboMode(syntheticModeOverride))
     );
     const hasMountedSkills = !isShellLike && mountedSkills.length > 0;
+    const isRawSlashControl = !pendingDelegateTarget
+      && !normalizedOptions.syntheticAtTargets
+      && !isShellLike
+      && isSlashControlCommandText(composerBody);
     if (((!text && attachments.length === 0 && !hasMountedSkills && !pendingDelegateTarget) && !allowEmptyCombo) || !activeSession) return null;
 
     // Build P2P routing as structured WS fields — keep text clean for display.
@@ -8870,7 +8901,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
     let delegation: PendingSendPayload['delegation'];
     if (pendingDelegateTarget && !normalizedOptions.syntheticAtTargets) {
-      const task = text.trim();
+      const rawTask = text.trim();
+      const task = !isShellLike && !isDelegationUnsupportedControlText(rawTask)
+        ? mergeMountedSkillMarkers(rawTask, composerBody, mountedSkills, agentSkills)
+        : rawTask;
       delegation = {
         targetSession: pendingDelegateTarget.session,
         targetLabel: pendingDelegateTarget.label,
@@ -8965,19 +8999,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       const quoteBlock = effectiveQuotes.map((q) => `> ${q.replace(/\n/g, '\n> ')}`).join('\n\n');
       text = text ? `${quoteBlock}\n\n${text}` : quoteBlock;
     }
-    // Prepend mounted skill markers (deduplicating any identical marker already typed in composerBody).
-    if (!pendingDelegateTarget && !isShellLike && mountedSkills.length > 0) {
-      const existingBodies = new Set(parseAgentSkillMarkers(composerBody));
-      const pendingMarkers = mountedSkills
-        .map((skill) => skill.marker)
-        .filter((marker) => {
-          const [body] = parseAgentSkillMarkers(marker);
-          return !body || !existingBodies.has(body);
-        });
-      if (pendingMarkers.length > 0) {
-        const skillRefs = pendingMarkers.join(' ');
-        text = text ? `${skillRefs} ${text}` : skillRefs;
-      }
+    // Prepend mounted skill markers unless this send is a raw slash control
+    // command (/stop, /compact, /clear, /handoff, /model ...) or inline delegation.
+    if (!pendingDelegateTarget && !isShellLike && !isRawSlashControl && mountedSkills.length > 0) {
+      text = mergeMountedSkillMarkers(text, composerBody, mountedSkills, agentSkills);
     }
     // Prepend attachment references.
     // R3 v2 PR-ρ/υ — Keep the compact user-facing tag (`#1`, `#2`, ...)
@@ -9018,8 +9043,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (!isShellLike) {
       Object.assign(extra, buildMachineSendExtra(composerBody, machineAll, liveSelectedTargetMachine));
     }
-    return { text, extra, ...(delegation ? { delegation } : {}) };
-  }, [activeSession, aliasAll, aliasError, aliasLoaded, isShellLike, liveSelectedTargetMachine, machineAll, applySavedP2pConfigSelection, attachments, mountedSkills, pendingDelegateTarget, executionRouting.enabled, executionRouting.templateSessionName, executionRouting.limits, i18n?.language, onRemoveQuote, onRemoveTaskQuote, p2pExcludeSameType, p2pMode, p2pSavedConfig, quotes, refetchAliases, rootSession, sessions, showSendWarning, subSessions, t, taskQuote]);
+    return {
+      text,
+      extra,
+      ...(isRawSlashControl && hasMountedSkills ? { preservesMountedSkills: true } : {}),
+      ...(delegation ? { delegation } : {}),
+    };
+  }, [activeSession, agentSkills, aliasAll, aliasError, aliasLoaded, isShellLike, liveSelectedTargetMachine, machineAll, applySavedP2pConfigSelection, attachments, mountedSkills, pendingDelegateTarget, executionRouting.enabled, executionRouting.templateSessionName, executionRouting.limits, i18n?.language, onRemoveQuote, onRemoveTaskQuote, p2pExcludeSameType, p2pMode, p2pSavedConfig, quotes, refetchAliases, rootSession, sessions, showSendWarning, subSessions, t, taskQuote]);
 
   const buildModeOnlySendPayload = useCallback((rawText: string, modeOverride?: string): PendingSendPayload | null => {
     const text = rawText.trim();
@@ -9311,7 +9341,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const effectiveSendExtra = directAppendRequested
       ? { ...payload.extra, deliveryMode: SESSION_SEND_DELIVERY_MODES.APPEND }
       : payload.extra;
-    const clearComposerState = () => {
+    const clearComposerState = (clearOpts?: { preserveMountedSkills?: boolean }) => {
       pendingAtTargetsRef.current = [];
       pendingConfigOverrideRef.current = null;
       setPendingDelegateTarget(null);
@@ -9325,7 +9355,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       setMobileComposerMultiline(false);
       setAttachments([]);
       setAttachmentsExpanded(false);
-      setMountedSkillsState({ contextKey: mountedSkillsContextKey, skills: [] });
+      if (!clearOpts?.preserveMountedSkills) {
+        setMountedSkillsState({ contextKey: mountedSkillsContextKey, skills: [] });
+      }
       if (quotes && quotes.length > 0) {
         for (let i = quotes.length - 1; i >= 0; i--) onRemoveQuote?.(i);
       }
@@ -9342,12 +9374,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       historyEditsRef.current.clear();
       if (draftKey) safeSessionStorageRemoveItem(draftKey);
       if (attachmentDraftKey) safeSessionStorageRemoveItem(attachmentDraftKey);
-      if (skillDraftKey) safeSessionStorageRemoveItem(skillDraftKey);
+      if (skillDraftKey && !clearOpts?.preserveMountedSkills) safeSessionStorageRemoveItem(skillDraftKey);
     };
     if (effectiveRuntimeType === 'transport' && !isP2pSend && !isDelegationSend && payload.text.trim() === '/stop') {
       showStopFeedback();
       if (!cancelActiveTransportTurn()) return 'rejected';
-      if (options?.clearComposer) clearComposerState();
+      if (options?.clearComposer) clearComposerState({ preserveMountedSkills: Boolean(payload.preservesMountedSkills) });
       return 'accepted';
     }
     if (editingQueuedMessageId && effectiveRuntimeType === 'transport' && !options?.programmaticDelegation) {
@@ -9379,7 +9411,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         ));
       });
       if (options?.clearComposer) {
-        clearComposerState();
+        clearComposerState({ preserveMountedSkills: Boolean(payload.preservesMountedSkills) });
       }
       return 'accepted';
     }
@@ -9441,7 +9473,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       });
     }
     if (options?.clearComposer && (!localFailure || !options.retainOnRejection)) {
-      clearComposerState();
+      clearComposerState({ preserveMountedSkills: Boolean(payload.preservesMountedSkills || localFailure) });
     }
     return localFailure ? 'rejected' : 'accepted';
   }, [activeSession, attachmentDraftKey, cancelActiveTransportTurn, directAppendMode, dismissInlineMachinePicker, draftKey, editingQueuedMessageId, effectiveRuntimeType, getUploadSendWarning, incomingQueuedTransportEntries, incomingQueuedTransportVersion, makeCommandId, mountedSkillsContextKey, onRemoveQuote, onRemoveTaskQuote, onSend, publishComposerText, quickData, queuedTransportEntries, quotes, sendQueuedMessageMutation, sendSessionMessage, serverId, showSendWarning, showStopFeedback, skillDraftKey, t, taskQuote, transportSendShouldQueue]);
@@ -9733,6 +9765,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       }
       setRememberComboSendChoice(false);
       const confirmation: PendingComboSendConfirmation = {
+        contextKey: mountedSkillsContextKey,
         payload,
         modeLabel: getP2pModeLabel(comboMode, t),
         clearComposer: !!options?.clearComposer,
@@ -9746,7 +9779,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       return 'pending';
     }
     return finalizeSend(payload, options);
-  }, [clearSendWarning, closeQuickSuggestions, finalizeSend, getSendValidationError, getUploadSendWarning, showSendWarning, skipComboSendConfirm, t]);
+  }, [clearSendWarning, closeQuickSuggestions, finalizeSend, getSendValidationError, getUploadSendWarning, mountedSkillsContextKey, showSendWarning, skipComboSendConfirm, t]);
 
   const setVoiceInputModelLoadingHandler = useCallback(
     (cb: ((loading: boolean, variant?: string) => void) | null) => {
@@ -10104,16 +10137,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     // Consume the authority before sending. A repeated click or stale handler
     // can therefore never dispatch the same voice transcript twice.
     pendingComboSendConfirmRef.current = null;
-    maybePersistComboSendSkip();
     setPendingComboSendConfirm(null);
     setRememberComboSendChoice(false);
+    if (pending.contextKey !== mountedSkillsContextKey) return;
+    maybePersistComboSendSkip();
     const outcome = finalizeSend(pending.payload, {
       clearComposer: pending.clearComposer,
       retainOnRejection: pending.retainOnRejection,
     });
     if (outcome === 'accepted') pending.onConfirmedAccepted?.();
     else pending.onConfirmedRejected?.();
-  }, [finalizeSend, maybePersistComboSendSkip]);
+  }, [finalizeSend, maybePersistComboSendSkip, mountedSkillsContextKey]);
 
   const sendOpenSpecPrompt = useCallback((text: string) => {
     finalizeSend({ text, extra: {} }, { clearComposer: false });
@@ -18234,7 +18268,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         />
       )}
     </div>
-    {pendingComboSendConfirm && (
+    {pendingComboSendConfirm?.contextKey === mountedSkillsContextKey && (
       <div class="dialog-overlay">
         <div class="dialog" style={{ maxWidth: 420 }}>
           <div class="dialog-header">

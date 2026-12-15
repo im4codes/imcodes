@@ -128,6 +128,51 @@ export function parseAgentSkillMarkers(text: string): string[] {
   return found;
 }
 
+/** Resolve a marker without silently choosing between same-name sources. */
+export function resolveAgentSkillReference<T extends AgentSkillMarkerFields>(
+  reference: AgentSkillReference,
+  skills: readonly T[],
+): T | undefined {
+  const candidates = skills.filter((skill) => skill.name === reference.name);
+  if (reference.source) {
+    return candidates.find((skill) => skillMatchesQualification(skill, reference.source!));
+  }
+  return candidates.length === 1 ? candidates[0] : undefined;
+}
+
+/**
+ * Filter candidate `$$(...)` markers so neither exact body matches nor
+ * canonical references resolving to the exact same skill in `existingText`
+ * (e.g. bare `$$(review)` vs qualified `$$(review@team/review)` when unique)
+ * are emitted twice. Ambiguous bare names do not suppress qualified mounts.
+ */
+export function deduplicateAgentSkillMarkersAgainstText(
+  markers: readonly string[],
+  existingText: string,
+  skills: readonly AgentSkillMarkerFields[] = [],
+): string[] {
+  const existingBodies = new Set(parseAgentSkillMarkers(existingText));
+  const existingResolved = new Set<AgentSkillMarkerFields>();
+  for (const body of existingBodies) {
+    const ref = parseAgentSkillReference(body);
+    const resolved = ref ? resolveAgentSkillReference(ref, skills) : undefined;
+    if (resolved) existingResolved.add(resolved);
+  }
+  const kept: string[] = [];
+  for (const marker of markers) {
+    const [body] = parseAgentSkillMarkers(marker);
+    if (!body) continue;
+    if (existingBodies.has(body)) continue;
+    const ref = parseAgentSkillReference(body);
+    const resolved = ref ? resolveAgentSkillReference(ref, skills) : undefined;
+    if (resolved && existingResolved.has(resolved)) continue;
+    existingBodies.add(body);
+    if (resolved) existingResolved.add(resolved);
+    kept.push(marker);
+  }
+  return kept;
+}
+
 /** Human-facing source label, with a stable fallback for hand-made skills. */
 export function agentSkillSourceLabel(skill: Pick<AgentSkillEntry, 'name' | 'source' | 'sourceUrl' | 'uri' | 'displayPath' | 'layer'>): string {
   return skill.source?.trim()

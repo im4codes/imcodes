@@ -1804,4 +1804,81 @@ describe('inline ^ controlled-node paste filtering', () => {
     const skillsBtn = screen.getByTestId('quick-skills-btn') as HTMLButtonElement;
     expect(skillsBtn.disabled).toBe(true);
   });
+
+  it('deduplicates unique bare $$(review) against mounted $$(review@team/review) while preserving ambiguous duplicate-name mounts and slash control commands', async () => {
+    const apiMod = await import('../../src/api.js');
+    const apiFetchMock = vi.mocked(apiMod.apiFetch);
+    apiFetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/agent-skills')) {
+        return Promise.resolve({
+          skills: [
+            { name: 'review', description: 'Unique review', source: 'team/review', layer: 'project' },
+            { name: 'deploy', description: 'Proj deploy', source: 'project/deploy', layer: 'project' },
+            { name: 'deploy', description: 'User deploy', source: 'user/deploy', layer: 'user' },
+          ],
+        });
+      }
+      return Promise.resolve({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] } });
+    });
+
+    try {
+      const ws = {
+        connected: true,
+        send: vi.fn(),
+        sendSessionCommand: vi.fn(),
+        sendSessionCommandUrgent: vi.fn(),
+        sendInput: vi.fn(),
+        onMessage: vi.fn(() => () => {}),
+      } as any;
+      render(
+        <SessionControls
+          ws={ws}
+          connected
+          activeSession={makeSession({ name: 'sess-dedup', agentType: 'qwen', projectDir: '/repo-dedup', state: 'running' })}
+          quickData={makeQuickData()}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-dedup"
+        />,
+      );
+
+      // Mount unique 'review' and 'deploy (project/deploy)'
+      fireEvent.click(screen.getByTestId('quick-skills-btn'));
+      await waitFor(() => expect(document.body.querySelectorAll('.qp-skill-item-btn')).toHaveLength(3));
+      fireEvent.click(document.body.querySelectorAll<HTMLButtonElement>('.qp-skill-item-btn')[0]!);
+      fireEvent.click(screen.getByTestId('quick-skills-btn'));
+      fireEvent.click(document.body.querySelectorAll<HTMLButtonElement>('.qp-skill-item-btn')[1]!);
+
+      // 1. `/stop` dispatches urgent cancel (NOT send) and keeps unconsumed mounted skills in state + storage
+      const input = screen.getByRole('textbox') as HTMLDivElement;
+      input.textContent = '/stop';
+      fireEvent.input(input);
+      fireEvent.keyDown(input, { key: 'Enter' });
+      expect(ws.sendSessionCommandUrgent).toHaveBeenCalledWith('cancel', expect.objectContaining({ sessionName: 'sess-dedup' }));
+      expect(ws.sendSessionCommandUrgent.mock.calls.some(([cmd]) => cmd === 'send')).toBe(false);
+      expect(screen.getByTestId('composer-mounted-skill-review')).toBeTruthy();
+      expect(screen.getByTestId('composer-mounted-skill-deploy')).toBeTruthy();
+      expect(sessionStorage.getItem('rcc_draft_skills_srv-dedup:session:sess-dedup')).toBeTruthy();
+
+      // 2. `/compact` sends verbatim `/compact` (never prefixed with mounted skills) and preserves unconsumed chips
+      ws.sendSessionCommandUrgent.mockClear();
+      input.textContent = '/compact';
+      fireEvent.input(input);
+      fireEvent.keyDown(input, { key: 'Enter' });
+      expect(ws.sendSessionCommandUrgent).toHaveBeenCalledWith('send', expect.objectContaining({ text: '/compact' }));
+      expect(screen.getByTestId('composer-mounted-skill-review')).toBeTruthy();
+      expect(screen.getByTestId('composer-mounted-skill-deploy')).toBeTruthy();
+
+      // 3. Hand-typing bare `$$(review)` deduplicates `$$(review@team/review)`, while ambiguous bare `$$(deploy)` does NOT drop `$$(deploy@project/deploy)`
+      ws.sendSessionCommandUrgent.mockClear();
+      input.textContent = '$$(review) $$(deploy) please';
+      fireEvent.input(input);
+      fireEvent.keyDown(input, { key: 'Enter' });
+      const sentText = (ws.sendSessionCommandUrgent.mock.calls.at(-1)?.[1] as { text?: string } | undefined)?.text;
+      expect(sentText).toBe('$$(deploy@project/deploy) $$(review) $$(deploy) please');
+      expect(screen.queryByTestId('composer-mounted-skills')).toBeNull();
+    } finally {
+      apiFetchMock.mockResolvedValue({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] } });
+    }
+  });
 });
