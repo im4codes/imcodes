@@ -94,7 +94,7 @@ namespace macos = imcodes::remote_desktop::macos;
 // One definition, in the header that also owns the dispatch reading it.
 constexpr const char* kLaunchAgentArgument = macos::kAiDeskLaunchAgentArgument;
 constexpr char kPerformSignInUnlockArgument[] = "--imcodes-perform-auto-unlock-v1";
-constexpr std::size_t kSignInSecretMaxBytes = 1024;
+constexpr std::size_t kSignInTextMaxBytes = 1024;
 constexpr std::size_t kReadChunkBytes = 8 * 1024;
 // Matches MACOS_VIRTUAL_DISPLAY_PROXY_TIMEOUT_MS on the daemon side. A silent
 // agent is a false answer, so the wait is bounded on both ends.
@@ -678,7 +678,7 @@ void WipeString(std::string* value) noexcept {
   value->clear();
 }
 
-bool ReadSignInSecretFromStdin(std::string* out) {
+bool ReadSignInTextFromStdin(std::string* out) {
   if (out == nullptr)
     return false;
   out->clear();
@@ -686,7 +686,7 @@ bool ReadSignInSecretFromStdin(std::string* out) {
   while (true) {
     const ssize_t n = ::read(STDIN_FILENO, chunk.data(), chunk.size());
     if (n > 0) {
-      if (out->size() + static_cast<std::size_t>(n) > kSignInSecretMaxBytes) {
+      if (out->size() + static_cast<std::size_t>(n) > kSignInTextMaxBytes) {
         std::fill(chunk.begin(), chunk.end(), '\0');
         WipeString(out);
         return false;
@@ -719,14 +719,14 @@ int RunPerformSignInUnlock() {
     std::cerr << "macos_sign_in_unlock_accessibility_unavailable\n";
     return EX_UNAVAILABLE;
   }
-  std::string secret;
-  if (!ReadSignInSecretFromStdin(&secret)) {
-    WipeString(&secret);
-    std::cerr << "macos_sign_in_unlock_secret_invalid\n";
+  std::string sign_in;
+  if (!ReadSignInTextFromStdin(&sign_in)) {
+    WipeString(&sign_in);
+    std::cerr << "macos_sign_in_unlock_input_invalid\n";
     return EX_DATAERR;
   }
-  TypeSignIn(secret);
-  WipeString(&secret);
+  TypeSignIn(sign_in);
+  WipeString(&sign_in);
   return EX_OK;
 }
 
