@@ -1080,48 +1080,95 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
 .shortcut-btn-keyboard.is-active { border-color: rgba(56, 189, 248, 0.72); background: rgba(14, 116, 144, 0.28); color: #e0f2fe; }
 .shortcut-btn-stop {
   position: relative;
-  width: 44px;
-  min-width: 44px;
-  font-size: 18px;
-  line-height: 1;
-  border-color: rgba(248,113,113,0.55);
-  color: #fecaca;
-  background: linear-gradient(162deg, rgba(127, 29, 29, 0.72), rgba(30, 41, 59, 0.75));
-  box-shadow: inset 0 0 0 1px rgba(248, 113, 113, 0.18), 0 8px 16px rgba(0, 0, 0, 0.22), 0 0 14px rgba(248, 113, 113, 0.18);
-  text-shadow: 0 0 8px rgba(254, 202, 202, 0.45);
+  width: 34px;
+  min-width: 34px;
+  height: 26px;
+  padding: 0;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: visible;
+  border-color: rgba(248, 113, 113, 0.44);
+  color: #fca5a5;
+  background: linear-gradient(155deg, rgba(153, 27, 27, 0.36), rgba(15, 23, 42, 0.86));
+  box-shadow: inset 0 1px 0 rgba(254, 202, 202, 0.22), inset 0 -1px 0 rgba(0, 0, 0, 0.36), 0 4px 12px rgba(2, 6, 23, 0.42), 0 0 10px rgba(239, 68, 68, 0.14);
+  transition: transform 0.14s ease, border-color 0.16s ease, color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease, opacity 0.16s ease;
 }
 
-.shortcut-btn-stop::before,
-.shortcut-btn-stop::after {
-  content: '';
-  position: absolute;
+.shortcut-btn-stop-icon {
+  position: relative;
+  z-index: 1;
+  width: 13px;
+  height: 13px;
+  display: block;
+  flex-shrink: 0;
   pointer-events: none;
-  border-radius: inherit;
-  transition: opacity 0.2s ease;
+  transition: transform 0.16s ease, filter 0.16s ease;
+}
+
+.shortcut-btn-stop-ring {
+  opacity: 0.38;
+  transition: opacity 0.16s ease;
 }
 
 .shortcut-btn-stop::before {
+  content: '';
+  position: absolute;
   inset: 0;
-  background: linear-gradient(125deg, rgba(248, 113, 113, 0.16), rgba(56, 189, 248, 0.06), rgba(255,255,255,0.02), rgba(248, 113, 113, 0.16));
+  overflow: hidden;
+  pointer-events: none;
+  border-radius: inherit;
+  background: linear-gradient(125deg, rgba(248, 113, 113, 0.18), rgba(56, 189, 248, 0.08), rgba(255, 255, 255, 0.03), rgba(248, 113, 113, 0.18));
   background-size: 260% 100%;
   opacity: 0;
+  transition: opacity 0.2s ease;
   animation: shortcut-btn-stop-scan 2.2s linear infinite;
 }
 
-.shortcut-btn-stop::after {
-  inset: 0;
-  border: 1px solid rgba(254, 202, 202, 0.6);
-  box-shadow: 0 0 10px rgba(248, 113, 113, 0.35), inset 0 0 12px rgba(254, 202, 202, 0.17);
-}
-
 .shortcut-btn-stop:hover:not(:disabled) {
-  transform: translateY(-1px);
-  border-color: rgba(252, 165, 165, 0.84);
-  color: #fff7ed;
-  box-shadow: 0 9px 18px rgba(248, 113, 113, 0.4), inset 0 1px 0 rgba(254, 202, 202, 0.22), 0 0 0 1px rgba(252, 165, 165, 0.28);
+  transform: translateY(-0.5px);
+  border-color: rgba(252, 165, 165, 0.78);
+  color: #fecaca;
+  background: linear-gradient(155deg, rgba(185, 28, 28, 0.48), rgba(15, 23, 42, 0.90));
+  box-shadow: inset 0 1px 0 rgba(254, 202, 202, 0.30), 0 6px 14px rgba(239, 68, 68, 0.24), 0 0 12px rgba(248, 113, 113, 0.22);
 }
 
 .shortcut-btn-stop:hover:not(:disabled)::before { opacity: 1; }
+
+.shortcut-btn-stop:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+.shortcut-btn-stop.is-running {
+  color: #fb7185;
+  border-color: rgba(251, 113, 133, 0.64);
+  box-shadow: inset 0 1px 0 rgba(254, 202, 202, 0.28), 0 0 12px rgba(244, 63, 94, 0.24);
+}
+
+.shortcut-btn-stop.is-running .shortcut-btn-stop-ring {
+  opacity: 0.64;
+}
+
+.shortcut-btn-stop.is-running .shortcut-btn-stop-icon {
+  filter: drop-shadow(0 0 4px rgba(251, 113, 133, 0.65));
+}
+
+.shortcut-btn-stop:disabled {
+  opacity: 0.38;
+  filter: saturate(0.45);
+  box-shadow: none;
+  transform: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shortcut-btn-stop::before,
+  .shortcut-btn-stop-pending {
+    animation: none;
+    transform: none;
+    opacity: 1;
+  }
+}
 
 @keyframes shortcut-btn-stop-scan {
   from { background-position: 0% 0; }
@@ -1129,23 +1176,20 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
 }
 .shortcut-btn-stop-queue-count {
   position: absolute;
-  /* Above the ::after ring, which paints after the element's children. */
-  z-index: 1;
-  top: -7px;
-  right: -7px;
+  top: -6px;
+  right: -6px;
   z-index: 3;
-  min-width: 18px;
-  height: 18px;
+  min-width: 16px;
+  height: 16px;
   padding: 0 4px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: #07131d;
   background: linear-gradient(135deg, #67e8f9, #38bdf8 58%, #22d3ee);
   border: 1px solid rgba(226, 232, 240, 0.42);
   border-radius: 999px;
   box-shadow: 0 0 10px rgba(56, 189, 248, 0.78), 0 0 16px rgba(14, 165, 233, 0.2);
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 800;
   letter-spacing: 0;
   line-height: 1;
@@ -3856,25 +3900,23 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
      scroll container flex-end can make the leading items unreachable, whereas
      the auto margin collapses to 0 once content overflows. */
   .shortcuts-meta-scroll > :first-child { margin-inline-start: auto; }
-  /* Bigger stop tap-target on mobile. Extra height comes from padding that is
-     cancelled by equal negative vertical margins, so the button's margin-box
-     (which drives the toolbar row height) is unchanged — the toolbar does not
-     grow; the button just extends a few px above/below (overflow:visible
-     above keeps it from being clipped). */
+  /* Sleek compact Stop capsule on mobile aligned with the pill shortcuts row. */
   .shortcut-btn-icon.shortcut-btn-stop {
-    min-width: 48px;
-    width: 48px;
-    min-height: 44px;
-    padding-top: 10px;
-    padding-bottom: 10px;
-    margin-top: -8px;
-    margin-bottom: -8px;
-    font-size: 20px;
-    line-height: 1;
-    border-radius: 8px;
+    min-width: 36px;
+    width: 36px;
+    min-height: 30px;
+    height: 30px;
+    padding: 0;
+    margin-top: 0;
+    margin-bottom: 0;
+    border-radius: 999px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
+  }
+  .shortcut-btn-icon.shortcut-btn-stop .shortcut-btn-stop-icon {
+    width: 13.5px;
+    height: 13.5px;
   }
   .shortcut-btn-target-machine { max-width: 96px; padding: 0 5px; font-size: 10px; }
   .shortcuts-model { padding: 4px 4px 4px 0; }

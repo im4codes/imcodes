@@ -1427,6 +1427,50 @@ html[data-theme="light"] .layout .controls .btn-secondary:hover:not(:disabled) {
   color: #0f172a;
 }
 
+html[data-theme="light"] .layout .shortcut-btn-stop {
+  background: linear-gradient(155deg, rgba(254, 226, 226, 0.92), rgba(255, 255, 255, 0.96));
+  border-color: rgba(220, 38, 38, 0.32);
+  color: #dc2626;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 1px 3px rgba(220, 38, 38, 0.12), 0 0 0 1px rgba(254, 202, 202, 0.4);
+}
+
+html[data-theme="light"] .layout .shortcut-btn-stop:hover:not(:disabled) {
+  background: linear-gradient(155deg, rgba(254, 202, 202, 0.94), rgba(255, 241, 242, 0.98));
+  border-color: rgba(220, 38, 38, 0.56);
+  color: #b91c1c;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.96), 0 3px 10px rgba(220, 38, 38, 0.18);
+}
+
+html[data-theme="light"] .layout .shortcut-btn-stop.is-running {
+  background: linear-gradient(155deg, rgba(254, 202, 202, 0.95), rgba(255, 241, 242, 0.98));
+  border-color: rgba(225, 29, 72, 0.56);
+  color: #e11d48;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 0 10px rgba(225, 29, 72, 0.22);
+}
+
+html[data-theme="light"] .layout .shortcut-btn-stop.is-running .shortcut-btn-stop-icon {
+  filter: drop-shadow(0 0 3px rgba(225, 29, 72, 0.35));
+}
+
+html[data-theme="light"] .layout .shortcut-btn-stop-pending {
+  background: linear-gradient(155deg, rgba(254, 202, 202, 0.98), rgba(254, 226, 226, 0.98)) !important;
+  border-color: rgba(220, 38, 38, 0.85) !important;
+  color: #991b1b !important;
+}
+
+html[data-theme="light"] .layout .shortcut-btn-stop:disabled {
+  opacity: 0.42;
+  filter: saturate(0.45);
+  box-shadow: none;
+}
+
+html[data-theme="light"] .layout .shortcut-btn-stop-queue-count {
+  background: linear-gradient(135deg, #0284c7, #0ea5e9);
+  border-color: #ffffff;
+  color: #ffffff;
+  box-shadow: 0 1px 4px rgba(2, 132, 199, 0.35);
+}
+
 html[data-theme="light"] .layout .controls .btn-primary {
   background: #0284c7;
   border-color: #0284c7;

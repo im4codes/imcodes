@@ -914,8 +914,21 @@ describe('styles.css regression contracts', () => {
 
     const stopButtonRule = css.match(/\.shortcut-btn-stop\s*\{[^}]*\}/);
     expect(stopButtonRule).not.toBeNull();
-    expect(stopButtonRule![0]).toMatch(/width:\s*44px/);
-    expect(stopButtonRule![0]).toMatch(/min-width:\s*44px/);
+    expect(stopButtonRule![0]).toMatch(/width:\s*34px/);
+    expect(stopButtonRule![0]).toMatch(/min-width:\s*34px/);
+    expect(stopButtonRule![0]).toMatch(/height:\s*26px/);
+    expect(stopButtonRule![0]).toMatch(/border-radius:\s*999px/);
+    expect(stopButtonRule![0]).toMatch(/overflow:\s*visible/);
+    expect(css).not.toMatch(/\.shortcut-btn-stop::after\s*\{/);
+    expect(css).toMatch(/\.shortcut-btn-stop-icon\s*\{[^}]*width:\s*13px[^}]*height:\s*13px/);
+    expect(css).toMatch(/\.shortcut-btn-stop\.is-running\s*\{/);
+    expect(css).toMatch(/\.shortcut-btn-stop:disabled\s*\{/);
+    expect(css).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*\.shortcut-btn-stop::before,\s*\.shortcut-btn-stop-pending\s*\{[^}]*animation:\s*none/);
+
+    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8');
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.layout\s+\.shortcut-btn-stop\s*\{/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.layout\s+\.shortcut-btn-stop\.is-running\s*\{/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.layout\s+\.shortcut-btn-stop-queue-count\s*\{/);
 
     const mobileTransportShortcutRule = Array.from(css.matchAll(/\.shortcuts-transport\s*\{[^}]*\}/g))
       .map((match) => match[0])
@@ -2691,7 +2704,8 @@ describe('styles.css regression contracts', () => {
     expect(cssWithoutComments).toMatch(/\.target-machine-dropdown\s*\{[^}]*overflow-y:\s*auto/);
     expect(cssWithoutComments).toMatch(/\.controls-machine-pinned\s*\{[^}]*display:\s*flex/);
     const mobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*640px\)/).join('\n');
-    expect(mobileBlocks).toMatch(/\.shortcut-btn-icon\.shortcut-btn-stop\s*\{[^}]*min-width:\s*48px[^}]*width:\s*48px[^}]*min-height:\s*44px[^}]*font-size:\s*20px/);
+    expect(mobileBlocks).toMatch(/\.shortcut-btn-icon\.shortcut-btn-stop\s*\{[^}]*min-width:\s*36px[^}]*width:\s*36px[^}]*min-height:\s*30px[^}]*height:\s*30px[^}]*margin-top:\s*0[^}]*margin-bottom:\s*0[^}]*border-radius:\s*999px/);
+    expect(mobileBlocks).toMatch(/\.shortcut-btn-icon\.shortcut-btn-stop\s+\.shortcut-btn-stop-icon\s*\{[^}]*width:\s*13\.5px[^}]*height:\s*13\.5px/);
     expect(mobileBlocks).toMatch(/\.shortcut-btn-target-machine\s*\{[^}]*max-width:\s*96px[^}]*padding:\s*0 5px/);
   });
 

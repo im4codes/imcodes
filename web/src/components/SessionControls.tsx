@@ -14896,7 +14896,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         const stopControl = (
           <button
             type="button"
-            class={`shortcut-btn shortcut-btn-icon shortcut-btn-stop${stopRequested ? ' shortcut-btn-stop-pending' : ''}`}
+            class={`shortcut-btn shortcut-btn-icon shortcut-btn-stop${stopRequested ? ' shortcut-btn-stop-pending' : ''}${activeSessionLiveStatus.sweep ? ' is-running' : ''}`}
             title={isTransport && appendableQueuedTransportEntries.length > 0
               ? `${t('session.stop_plain')} · ${t('session.transport_send_queued_count', { count: appendableQueuedTransportEntries.length })}`
               : isTransport
@@ -14919,9 +14919,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               stopPointerActivationRef.current = false;
               handleStopButtonPress({ haptic: true });
             }}
-            style={activeSessionLiveStatus.sweep ? { color: '#f87171' } : undefined}
           >
-            <span aria-hidden="true">■</span>
+            <svg class="shortcut-btn-stop-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+              <circle class="shortcut-btn-stop-ring" cx="8" cy="8" r="6.35" fill="none" stroke="currentColor" stroke-width="1.15" />
+              <rect class="shortcut-btn-stop-core" x="4.75" y="4.75" width="6.5" height="6.5" rx="1.6" fill="currentColor" />
+            </svg>
             {isTransport && appendableQueuedTransportEntries.length > 0 && (
               <span class="shortcut-btn-stop-queue-count" aria-hidden="true">
                 {appendableQueuedTransportEntries.length > 99 ? '99+' : appendableQueuedTransportEntries.length}

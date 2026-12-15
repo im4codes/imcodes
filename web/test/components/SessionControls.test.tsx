@@ -8428,7 +8428,12 @@ afterEach(() => {
     );
 
     const stopBtn = screen.getByRole('button', { name: /^stop$/i }) as HTMLButtonElement;
-    expect(stopBtn.textContent).toBe('■');
+    const stopIcon = stopBtn.querySelector('.shortcut-btn-stop-icon');
+    expect(stopIcon).toBeTruthy();
+    expect(stopIcon?.querySelector('.shortcut-btn-stop-ring')).toBeTruthy();
+    expect(stopIcon?.querySelector('.shortcut-btn-stop-core')).toBeTruthy();
+    expect(stopBtn.classList.contains('is-running')).toBe(false);
+    expect(stopBtn.getAttribute('style')).toBeNull();
     expect(stopBtn.disabled).toBe(false);
     fireEvent.click(stopBtn);
     expectUrgentCancelPayload(ws, { sessionName: 'codex-sdk-session' });
@@ -8436,6 +8441,33 @@ afterEach(() => {
       sessionName: 'codex-sdk-session',
       text: '/stop',
     }));
+  });
+
+  it('applies .is-running class without inline color style and formats 99+ queued badge on Stop button', () => {
+    const ws = makeWs();
+    const queuedEntries = Array.from({ length: 105 }, (_, idx) => ({
+      clientMessageId: `q-${idx}`,
+      text: `msg-${idx}`,
+    }));
+    render(
+      <SessionControls
+        ws={ws as any}
+        activeSession={makeSession({
+          name: 'codex-sdk-session',
+          agentType: 'codex-sdk',
+          runtimeType: 'transport',
+          state: 'running',
+          transportPendingMessageEntries: queuedEntries,
+        })}
+        quickData={makeQuickData() as any}
+      />,
+    );
+
+    const stopBtn = screen.getByRole('button', { name: /^stop$/i }) as HTMLButtonElement;
+    expect(stopBtn.classList.contains('is-running')).toBe(true);
+    expect(stopBtn.getAttribute('style')).toBeNull();
+    expect(stopBtn.querySelector('.shortcut-btn-stop-icon')).toBeTruthy();
+    expect(stopBtn.querySelector('.shortcut-btn-stop-queue-count')?.textContent).toBe('99+');
   });
 
   it('keeps the mobile transport Stop outside the scrollable metadata controls', () => {
