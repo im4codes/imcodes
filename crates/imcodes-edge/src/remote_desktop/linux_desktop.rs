@@ -4510,6 +4510,7 @@ ExecStart=/usr/bin/Xvfb :98 -screen 0 1600x900x24 -nolisten tcp -ac
         restart_calls: std::sync::atomic::AtomicUsize,
         restarted_callbacks: std::sync::atomic::AtomicUsize,
         written_script: Mutex<Option<String>>,
+        auto_clear_on_action: std::sync::atomic::AtomicBool,
     }
 
     impl MockRepairHooks {
@@ -4559,10 +4560,13 @@ ExecStart=/usr/bin/Xvfb :98 -screen 0 1600x900x24 -nolisten tcp -ac
                 restart_calls: std::sync::atomic::AtomicUsize::new(0),
                 restarted_callbacks: std::sync::atomic::AtomicUsize::new(0),
                 written_script: Mutex::new(None),
+                auto_clear_on_action: std::sync::atomic::AtomicBool::new(true),
             }
         }
 
         fn set_gaps(&self, gaps: Vec<LinuxManagedDesktopA11yGap>) {
+            self.auto_clear_on_action
+                .store(false, std::sync::atomic::Ordering::Release);
             *self.gap_queue.lock().unwrap() = gaps;
         }
     }
@@ -4616,12 +4620,10 @@ ExecStart=/usr/bin/Xvfb :98 -screen 0 1600x900x24 -nolisten tcp -ac
             self.install_calls
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             let res = self.install_result.lock().unwrap().clone();
-            if res.is_ok() {
+            if res.is_ok() && self.auto_clear_on_action.load(std::sync::atomic::Ordering::Acquire) {
                 let mut q = self.gap_queue.lock().unwrap();
-                if q.len() == 1 {
-                    if let LinuxManagedDesktopA11yGap::NeedsRepair(p) = &mut q[0] {
-                        p.missing_at_spi_launcher = false;
-                    }
+                if let Some(LinuxManagedDesktopA11yGap::NeedsRepair(p)) = q.get_mut(0) {
+                    p.missing_at_spi_launcher = false;
                 }
             }
             Box::pin(async move { res })
@@ -4631,12 +4633,10 @@ ExecStart=/usr/bin/Xvfb :98 -screen 0 1600x900x24 -nolisten tcp -ac
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             *self.written_script.lock().unwrap() = Some(content.to_string());
             let res = self.write_result.lock().unwrap().clone();
-            if res.is_ok() {
+            if res.is_ok() && self.auto_clear_on_action.load(std::sync::atomic::Ordering::Acquire) {
                 let mut q = self.gap_queue.lock().unwrap();
-                if q.len() == 1 {
-                    if let LinuxManagedDesktopA11yGap::NeedsRepair(p) = &mut q[0] {
-                        p.needs_session_script_update = false;
-                    }
+                if let Some(LinuxManagedDesktopA11yGap::NeedsRepair(p)) = q.get_mut(0) {
+                    p.needs_session_script_update = false;
                 }
             }
             Box::pin(async move { res })
