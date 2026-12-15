@@ -309,21 +309,28 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
       await page.goto('https://imcodes.test/');
       await page.addScriptTag({ content: bundleCode });
 
+      const waitForResolvedTheme = (expected: 'light' | 'dark') =>
+        page.waitForFunction(
+          (theme) => document.documentElement.dataset.theme === theme,
+          expected,
+          { timeout: 5_000 },
+        );
+
       // 1. Default 'system' mode follows prefers-color-scheme on init and live after mount
       await page.evaluate(() => {
         localStorage.clear();
         (window as any).__initTheme();
         (window as any).__mountThemeDemo();
       });
-      await page.waitForTimeout(50);
+      await waitForResolvedTheme('light');
       expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe('light');
 
       await page.emulateMedia({ colorScheme: 'dark' });
-      await page.waitForTimeout(50);
+      await waitForResolvedTheme('dark');
       expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe('dark');
 
       await page.emulateMedia({ colorScheme: 'light' });
-      await page.waitForTimeout(50);
+      await waitForResolvedTheme('light');
       expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe('light');
 
       // Helper in browser context to inspect computed effective background + text luminance & WCAG contrast
