@@ -42,7 +42,8 @@ CreateCgDisplayStreamLifecycleTestStream(
     ScreenCaptureKitBackendFrameSink frame_sink,
     ScreenCaptureKitBackendErrorSink error_sink,
     std::function<void(common::CapturedFrame)>* deliver_seed_frame_out = nullptr,
-    std::function<void()>* trigger_repeat_out = nullptr);
+    std::function<void()>* trigger_repeat_out = nullptr,
+    std::function<void(const char*)>* trigger_error_out = nullptr);
 
 }  // namespace imcodes::remote_desktop::macos
 

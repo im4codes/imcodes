@@ -81,6 +81,15 @@ describe('macOS SessionCore composition', () => {
     expect(onAccessUnit).toContain('ScheduleTerminateFromCallbackLocked(');
     expect(onCapturedFrame).toContain('if (frame.capture_time_us <= last_captured_timestamp_us_)');
     expect(onAccessUnit).toContain('force_next_keyframe_ = true');
+    const encodeHelper = source.slice(
+      source.indexOf('bool EncodeFrameLocked('),
+      source.indexOf('void ForceImmediateKeyframeLocked('),
+    );
+    expect(encodeHelper).toContain('force_next_keyframe_ = false;');
+    expect(encodeHelper.indexOf('force_next_keyframe_ = false;')).toBeLessThan(
+      encodeHelper.indexOf('dependencies_.adapters.encoder.Encode('),
+    );
+    expect(encodeHelper).toContain('if (request_keyframe) {\n      force_next_keyframe_ = true;');
 
     const build = read('native/macos-remote-desktop/BUILD.gn');
     const targetStart = build.indexOf('source_set("macos_remote_desktop_session")');

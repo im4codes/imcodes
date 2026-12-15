@@ -105,6 +105,8 @@ describe('macOS output-size capture (CGDisplayStream scales in WindowServer)', (
 
   it('isolates CGDisplayStream callback lifetime from CgDisplayStreamHandle without raw this capture', () => {
     expect(cg).toContain('struct CgDisplayStreamCallbackState');
+    expect(cg).toContain('struct PendingDecrementGuard');
+    expect(cg).toContain('static void RunNoThrow(');
     expect(cg).toContain('std::shared_ptr<CgDisplayStreamCallbackState> state = state_;');
     expect(cg).toContain('dispatch_queue_set_specific(queue_, &kCgDisplayStreamQueueKey');
     expect(cg).toContain('dispatch_get_specific(&kCgDisplayStreamQueueKey)');
@@ -112,6 +114,17 @@ describe('macOS output-size capture (CGDisplayStream scales in WindowServer)', (
     expect(cg).toContain('state->RepeatLastFrame();');
     expect(cg).not.toContain('^{ RepeatLastFrame(); }');
     expect(cg).not.toMatch(/CGDisplayStreamCreateWithDispatchQueue\([\s\S]*?[^>]HandleFrame\(/);
+    const deliverFrame = cg.slice(
+      cg.indexOf('void DeliverFrame('),
+      cg.indexOf('void Fail('),
+    );
+    const failFn = cg.slice(
+      cg.indexOf('void Fail('),
+      cg.indexOf('std::uint32_t max_pending_ = '),
+    );
+    expect(deliverFrame).toContain('RunNoThrow([');
+    expect(deliverFrame).toContain('PendingDecrementGuard guard{pending_};');
+    expect(failFn).toContain('RunNoThrow([');
   });
 
   it('compiles, links and runs the injected-backend switching fake (darwin only)', async () => {

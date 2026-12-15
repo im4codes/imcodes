@@ -1454,6 +1454,23 @@ class MacosRemoteDesktopSession::Impl final
     return true;
   }
 
+  bool EncodeFrameLocked(common::CapturedFrame frame, bool force_keyframe) {
+    // Consume the pending keyframe flag BEFORE Encode() so a synchronous
+    // OnAccessUnit callback setting force_next_keyframe_ = true during
+    // Encode() is preserved, while a failed Encode() restores it.
+    const bool request_keyframe = force_keyframe || force_next_keyframe_;
+    force_next_keyframe_ = false;
+    if (dependencies_.adapters.encoder.Encode(std::move(frame),
+                                              request_keyframe)) {
+      consecutive_encode_failures_ = 0;
+      return true;
+    }
+    if (request_keyframe) {
+      force_next_keyframe_ = true;
+    }
+    return false;
+  }
+
   void ForceImmediateKeyframeLocked() noexcept {
     force_next_keyframe_ = true;
     if (!ActiveLocked() || !media_started_ ||
@@ -1479,10 +1496,7 @@ class MacosRemoteDesktopSession::Impl final
     }
     common::CapturedFrame replay = *last_captured_frame_;
     replay.capture_time_us = ++last_captured_timestamp_us_;
-    if (dependencies_.adapters.encoder.Encode(std::move(replay), true)) {
-      force_next_keyframe_ = false;
-      consecutive_encode_failures_ = 0;
-    }
+    (void)EncodeFrameLocked(std::move(replay), /*force_keyframe=*/true);
   }
 
   void StopMediaLocked() noexcept {
@@ -1568,11 +1582,7 @@ class MacosRemoteDesktopSession::Impl final
       last_captured_epoch_ = epoch;
       last_captured_shield_generation_ = privacy_shield_generation_;
     }
-    const bool request_keyframe = force_next_keyframe_;
-    if (dependencies_.adapters.encoder.Encode(std::move(frame),
-                                              request_keyframe)) {
-      force_next_keyframe_ = false;
-      consecutive_encode_failures_ = 0;
+    if (EncodeFrameLocked(std::move(frame), /*force_keyframe=*/false)) {
       if (!shielded)
         real_frames_encoded_.fetch_add(1, std::memory_order_release);
       return;

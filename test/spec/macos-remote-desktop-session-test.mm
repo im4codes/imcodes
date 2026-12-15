@@ -84,17 +84,18 @@ class FakeCapture final : public common::CaptureAdapter {
     return start_result;
   }
   void Stop() noexcept override {
-    if (in_emit) stop_called_inside_callback = true;
+    if (ActiveEmitOwner() == this) stop_called_inside_callback = true;
     ++stop_count;
     sink = {};
   }
   void Emit(common::PixelSize pixels, std::int64_t capture_time_us = 10) {
     if (!sink) return;
-    in_emit = true;
+    const void* previous_owner = ActiveEmitOwner();
+    ActiveEmitOwner() = this;
     common::CapturedFrame f = Frame(pixels);
     f.capture_time_us = capture_time_us;
     sink(std::move(f));
-    in_emit = false;
+    ActiveEmitOwner() = previous_owner;
   }
 
   common::ReadinessState readiness = common::ReadinessState::kReady;
@@ -103,8 +104,13 @@ class FakeCapture final : public common::CaptureAdapter {
   int start_count = 0;
   std::atomic<int> stop_count{0};
   std::atomic<bool> stop_called_inside_callback{false};
-  bool in_emit = false;
   bool start_result = true;
+
+ private:
+  static const void*& ActiveEmitOwner() noexcept {
+    thread_local const void* owner = nullptr;
+    return owner;
+  }
 };
 
 class FakeEncoder final : public common::EncoderAdapter {
@@ -119,19 +125,21 @@ class FakeEncoder final : public common::EncoderAdapter {
   }
   bool Encode(common::CapturedFrame frame, bool request_keyframe) override {
     ++encode_count;
+    last_request_keyframe = request_keyframe;
     if (request_keyframe) ++keyframe_request_count;
     last_frame = frame;
     if (!encode_result || !frame.IsValid() || !sink) return false;
-    in_callback = true;
+    const void* previous_owner = ActiveCallbackOwner();
+    ActiveCallbackOwner() = this;
     sink({.bytes = {std::byte{0x01}},
           .presentation_time_us = frame.capture_time_us,
           .profile = configuration.profile,
           .keyframe = encode_count == 1 || request_keyframe});
-    in_callback = false;
+    ActiveCallbackOwner() = previous_owner;
     return true;
   }
   void Stop() noexcept override {
-    if (in_callback) stop_called_inside_callback = true;
+    if (ActiveCallbackOwner() == this) stop_called_inside_callback = true;
     ++stop_count;
     sink = {};
   }
@@ -142,12 +150,18 @@ class FakeEncoder final : public common::EncoderAdapter {
   int configure_count = 0;
   int encode_count = 0;
   int keyframe_request_count = 0;
+  bool last_request_keyframe = false;
   std::atomic<int> stop_count{0};
   std::atomic<bool> stop_called_inside_callback{false};
-  bool in_callback = false;
   bool configure_result = true;
   bool encode_result = true;
   common::CapturedFrame last_frame;
+
+ private:
+  static const void*& ActiveCallbackOwner() noexcept {
+    thread_local const void* owner = nullptr;
+    return owner;
+  }
 };
 
 class FakeInput final : public common::InputAdapter {
@@ -797,10 +811,32 @@ void TestReadinessAndMediaFailuresFailClosed() {
               !transient_sender.encoder.stop_called_inside_callback.load() &&
               !transient_sender.capture.stop_called_inside_callback.load(),
           "transient Submit rejections must not terminate or stop encoder synchronously");
-  Require(transient_sender.encoder.keyframe_request_count > keyframes_before,
-          "Submit rejection must request a recovery keyframe on subsequent frame");
+  Require(transient_sender.encoder.keyframe_request_count == keyframes_before + 4,
+          "synchronous OnAccessUnit Submit rejection must preserve force_next_keyframe_ across Encode return");
+  // Even if Encode refuses while force_next_keyframe_ is pending, it stays armed.
+  transient_sender.encoder.encode_result = false;
+  transient_sender.capture.Emit({1920, 1080}, 28);
+  Require(transient_sender.encoder.last_request_keyframe,
+          "refused Encode must receive pending keyframe request");
+  transient_sender.encoder.encode_result = true;
   transient_sender.sender.submit_result = true;
   transient_sender.capture.Emit({1920, 1080}, 30);
+  Require(transient_sender.encoder.last_request_keyframe,
+          "recovery frame after Submit/Encode refusal must carry request_keyframe=true");
+  transient_sender.capture.Emit({1920, 1080}, 31);
+  Require(!transient_sender.encoder.last_request_keyframe,
+          "frame after clean recovery should clear request_keyframe");
+  // StaticRefresh cached replay whose synchronous OnAccessUnit fails Submit must
+  // also preserve force_next_keyframe_ for the following live frame.
+  transient_sender.sender.submit_result = false;
+  Require(transient_sender.session.OnPeerConnectionState(
+              transient_stamp, common::PeerConnectionState::kConnected,
+              {.unix_ms = 120, .monotonic_ms = 120}),
+          "kConnected static refresh should succeed even if synchronous Submit fails");
+  transient_sender.sender.submit_result = true;
+  transient_sender.capture.Emit({1920, 1080}, 35);
+  Require(transient_sender.encoder.last_request_keyframe,
+          "live frame after StaticRefresh Submit failure must carry request_keyframe=true");
   // Resetting consecutive submit failures means another short burst still survives.
   transient_sender.sender.submit_result = false;
   for (int i = 0; i < 59; ++i) {

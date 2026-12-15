@@ -8,6 +8,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -485,6 +486,89 @@ bool TestCgDisplayStreamLifecycleTeardownAndReentrancy() {
     return false;
   }
   reentrant_stream.reset();
+
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
+  // 3. Exceptions thrown while copying or invoking frame_sink / error_sink on
+  //    to.aidesk.remote-desktop.cgdisplaystream must be contained at the GCD
+  //    entry boundary without std::terminate(), and must always restore pending_.
+  struct ThrowingCopyCallable {
+    std::atomic<int>* calls = nullptr;
+    bool throw_on_copy = false;
+    ThrowingCopyCallable(std::atomic<int>* c, bool toc)
+        : calls(c), throw_on_copy(toc) {}
+    ThrowingCopyCallable(ThrowingCopyCallable&&) noexcept = default;
+    ThrowingCopyCallable(const ThrowingCopyCallable& other)
+        : calls(other.calls), throw_on_copy(other.throw_on_copy) {
+      if (throw_on_copy) {
+        if (calls != nullptr) calls->fetch_add(1, std::memory_order_relaxed);
+        throw std::runtime_error("copy_boom");
+      }
+    }
+    void operator()(common::CapturedFrame) const {
+      if (calls != nullptr) calls->fetch_add(1, std::memory_order_relaxed);
+      throw std::runtime_error("frame_sink_boom");
+    }
+    void operator()(capture::CaptureError) const {
+      if (calls != nullptr) calls->fetch_add(1, std::memory_order_relaxed);
+      throw std::runtime_error("error_sink_boom");
+    }
+  };
+
+  {
+    std::atomic<int> invoke_count{0};
+    std::atomic<int> error_count{0};
+    std::function<void(common::CapturedFrame)> throw_deliver;
+    std::function<void()> throw_repeat;
+    std::function<void(const char*)> throw_error;
+    auto throw_stream = capture::CreateCgDisplayStreamLifecycleTestStream(
+        ThrowingCopyCallable{&invoke_count, /*throw_on_copy=*/false},
+        ThrowingCopyCallable{&error_count, /*throw_on_copy=*/false},
+        &throw_deliver,
+        &throw_repeat,
+        &throw_error);
+    // Run > max_pending_ (2) throwing frames + repeats + errors to prove
+    // pending_ is released on unwind and std::terminate() never triggers.
+    for (int i = 0; i < 4; ++i) {
+      throw_deliver(make_seed());
+      throw_repeat();
+      throw_error("simulated_error");
+    }
+    if (!Check(WaitFor([&] {
+                 return invoke_count.load(std::memory_order_acquire) >= 4 &&
+                        error_count.load(std::memory_order_acquire) >= 4;
+               }, 2000),
+               "throwing frame_sink/error_sink must stay contained and not leak pending_")) {
+      return false;
+    }
+    throw_stream->Stop(2'000);
+    throw_stream.reset();
+  }
+
+  {
+    std::atomic<int> copy_attempts{0};
+    std::atomic<int> error_copy_attempts{0};
+    std::function<void(common::CapturedFrame)> copy_deliver;
+    std::function<void(const char*)> copy_error;
+    auto copy_throw_stream = capture::CreateCgDisplayStreamLifecycleTestStream(
+        ThrowingCopyCallable{&copy_attempts, /*throw_on_copy=*/true},
+        ThrowingCopyCallable{&error_copy_attempts, /*throw_on_copy=*/true},
+        &copy_deliver,
+        nullptr,
+        &copy_error);
+    copy_deliver(make_seed());
+    copy_error("copy_error_boom");
+    if (!Check(WaitFor([&] {
+                 return copy_attempts.load(std::memory_order_acquire) >= 1 &&
+                        error_copy_attempts.load(std::memory_order_acquire) >= 1;
+               }, 2000),
+               "sink copy constructor throw inside DeliverFrame/Fail must not terminate")) {
+      return false;
+    }
+    copy_throw_stream->Stop(2'000);
+    copy_throw_stream.reset();
+  }
+#endif
+
   return true;
 }
 
