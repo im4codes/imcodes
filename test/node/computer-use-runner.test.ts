@@ -2023,5 +2023,19 @@ done
     expect(parseForegroundContextFromListAppsForTest(
       'Finder \u2014 com.apple.finder [running, inactive]',
     )).toEqual({});
+
+    // Windows open-computer-use single capturable running window format
+    expect(parseForegroundContextFromListAppsForTest(
+      'ApplicationFrameHost -- ApplicationFrameHost [running, pid=12796, window=\u8bbe\u7f6e]',
+    )).toEqual({
+      app: 'ApplicationFrameHost',
+      appId: 'ApplicationFrameHost',
+      windowTitle: '\u8bbe\u7f6e',
+    });
+
+    // Multiple Windows [running, pid=...] lines remain ambiguous (fail-closed)
+    expect(parseForegroundContextFromListAppsForTest(
+      'ApplicationFrameHost -- ApplicationFrameHost [running, pid=12796, window=Settings]\nnotepad -- notepad [running, pid=4321, window=Untitled - Notepad]',
+    )).toEqual({});
   });
 });

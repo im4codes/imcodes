@@ -9907,17 +9907,60 @@ fn strip_trailing_app_status_tags(line: &str) -> (&str, bool) {
 
 fn split_app_display_and_id(raw: &str) -> (String, Option<String>) {
     let trimmed = raw.trim();
-    if let Some((left, right)) = trimmed.split_once(" \u{2014} ") {
-        let l = left.trim();
-        let r = right.trim();
-        if !l.is_empty() {
-            return (
-                l.to_string(),
-                if r.is_empty() { None } else { Some(r.to_string()) },
-            );
+    for sep in [" \u{2014} ", " -- "] {
+        if let Some((left, right)) = trimmed.split_once(sep) {
+            let l = left.trim();
+            let r = right.trim();
+            if !l.is_empty() {
+                return (
+                    l.to_string(),
+                    if r.is_empty() { None } else { Some(r.to_string()) },
+                );
+            }
         }
     }
     (trimmed.to_string(), None)
+}
+
+fn extract_running_window_candidate(line: &str) -> Option<ForegroundContext> {
+    let trimmed = line.trim();
+    if !trimmed.ends_with(']') {
+        return None;
+    }
+    let open_idx = trimmed.find(" [")?;
+    let prefix = trimmed[..open_idx].trim();
+    let inner = trimmed[open_idx + 2..trimmed.len() - 1].trim();
+    let lower_inner = inner.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower_inner
+        .split(|c: char| c == ',' || c == ';')
+        .map(str::trim)
+        .collect();
+    let has_running = tokens.iter().any(|t| *t == "running");
+    let has_pid = tokens.iter().any(|t| t.starts_with("pid="));
+    let has_excluded = tokens
+        .iter()
+        .any(|t| matches!(*t, "inactive" | "hidden" | "background"));
+    if !has_running || !has_pid || has_excluded || prefix.is_empty() {
+        return None;
+    }
+    let (app, app_id) = split_app_display_and_id(prefix);
+    if app.is_empty() {
+        return None;
+    }
+    let window_title = lower_inner.find("window=").and_then(|rel| {
+        let raw_win = inner[rel + "window=".len()..].trim();
+        let unquoted = unquote_window_title(raw_win);
+        if unquoted.is_empty() || unquoted.eq_ignore_ascii_case("untitled") {
+            None
+        } else {
+            Some(unquoted)
+        }
+    });
+    Some(ForegroundContext {
+        app: Some(app),
+        app_id,
+        window_title,
+    })
 }
 
 fn unquote_window_title(raw: &str) -> String {
@@ -10006,6 +10049,7 @@ fn parse_foreground_from_list_apps(text: &str) -> ForegroundContext {
     }
 
     let mut ctx = ForegroundContext::default();
+    let mut running_window_candidates: Vec<ForegroundContext> = Vec::new();
     for line in trimmed.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let lower = line.to_ascii_lowercase();
         for prefix in ["active app:", "active_app:", "frontmost:", "active:"] {
@@ -10045,8 +10089,13 @@ fn parse_foreground_from_list_apps(text: &str) -> ForegroundContext {
                     ctx.app = Some(name);
                     ctx.app_id = id;
                 }
+            } else if let Some(candidate) = extract_running_window_candidate(line) {
+                running_window_candidates.push(candidate);
             }
         }
+    }
+    if ctx.app.is_none() && running_window_candidates.len() == 1 {
+        return running_window_candidates.into_iter().next().unwrap_or_default();
     }
     ctx
 }
@@ -16542,5 +16591,19 @@ done
             "Finder \u{2014} com.apple.finder [running, inactive]",
         );
         assert!(inactive_only.app.is_none());
+
+        // Windows open-computer-use single capturable running window format
+        let win_single = parse_foreground_from_list_apps(
+            "ApplicationFrameHost -- ApplicationFrameHost [running, pid=12796, window=\u{8bbe}\u{7f6e}]",
+        );
+        assert_eq!(win_single.app.as_deref(), Some("ApplicationFrameHost"));
+        assert_eq!(win_single.app_id.as_deref(), Some("ApplicationFrameHost"));
+        assert_eq!(win_single.window_title.as_deref(), Some("\u{8bbe}\u{7f6e}"));
+
+        // Multiple Windows [running, pid=...] lines without explicit active flag remain ambiguous (fail-closed)
+        let win_multi = parse_foreground_from_list_apps(
+            "ApplicationFrameHost -- ApplicationFrameHost [running, pid=12796, window=Settings]\nnotepad -- notepad [running, pid=4321, window=Untitled - Notepad]",
+        );
+        assert!(win_multi.app.is_none());
     }
 }

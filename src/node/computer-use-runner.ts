@@ -3437,16 +3437,42 @@ function stripTrailingAppStatusTags(line: string): { text: string; isActiveFlag:
 
 function splitAppDisplayAndId(raw: string): { app: string; appId?: string } {
   const trimmed = raw.trim();
-  const sep = ' \u2014 ';
-  const idx = trimmed.indexOf(sep);
-  if (idx >= 0) {
-    const left = trimmed.slice(0, idx).trim();
-    const right = trimmed.slice(idx + sep.length).trim();
-    if (left) {
-      return { app: left, ...(right ? { appId: right } : {}) };
+  for (const sep of [' \u2014 ', ' -- ']) {
+    const idx = trimmed.indexOf(sep);
+    if (idx >= 0) {
+      const left = trimmed.slice(0, idx).trim();
+      const right = trimmed.slice(idx + sep.length).trim();
+      if (left) {
+        return { app: left, ...(right ? { appId: right } : {}) };
+      }
     }
   }
   return { app: trimmed };
+}
+
+function extractRunningWindowCandidate(line: string): ForegroundContext | null {
+  const trimmed = line.trim();
+  if (!trimmed.endsWith(']')) return null;
+  const openIdx = trimmed.indexOf(' [');
+  if (openIdx < 0) return null;
+  const prefix = trimmed.slice(0, openIdx).trim();
+  const inner = trimmed.slice(openIdx + 2, -1).trim();
+  const lowerInner = inner.toLowerCase();
+  const tokens = lowerInner.split(/[,;]+/u).map((t) => t.trim());
+  const hasRunning = tokens.includes('running');
+  const hasPid = tokens.some((t) => t.startsWith('pid='));
+  const hasExcluded = tokens.some((t) => t === 'inactive' || t === 'hidden' || t === 'background');
+  if (!hasRunning || !hasPid || hasExcluded || !prefix) return null;
+  const parsed = splitAppDisplayAndId(prefix);
+  if (!parsed.app) return null;
+  const winRel = lowerInner.indexOf('window=');
+  const rawWin = winRel >= 0 ? unquoteWindowTitle(inner.slice(winRel + 'window='.length)) : '';
+  const windowTitle = rawWin && rawWin.toLowerCase() !== 'untitled' ? rawWin : undefined;
+  return {
+    app: parsed.app,
+    ...(parsed.appId ? { appId: parsed.appId } : {}),
+    ...(windowTitle ? { windowTitle } : {}),
+  };
 }
 
 function unquoteWindowTitle(raw: string): string {
@@ -3501,6 +3527,7 @@ function parseForegroundContextFromListApps(text: string): ForegroundContext {
     // plain text fallback below
   }
   const out: ForegroundContext = {};
+  const runningCandidates: ForegroundContext[] = [];
   for (const line of trimmed.split(/\r?\n/u).map((l) => l.trim()).filter(Boolean)) {
     const lower = line.toLowerCase();
     for (const prefix of ['active app:', 'active_app:', 'frontmost:', 'active:']) {
@@ -3538,8 +3565,14 @@ function parseForegroundContextFromListApps(text: string): ForegroundContext {
           out.app = parsed.app;
           if (parsed.appId) out.appId = parsed.appId;
         }
+      } else {
+        const candidate = extractRunningWindowCandidate(line);
+        if (candidate) runningCandidates.push(candidate);
       }
     }
+  }
+  if (!out.app && runningCandidates.length === 1) {
+    return runningCandidates[0]!;
   }
   return out;
 }
