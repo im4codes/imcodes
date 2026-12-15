@@ -676,3 +676,28 @@ describe('/api/auth/user/me r2RelayEnabled capability', () => {
     expect('R2_SECRET_ACCESS_KEY' in parsed).toBe(false);
   });
 });
+
+describe('/api/auth/user/me httpFileRelayEnabled capability', () => {
+  it('defaults httpFileRelayEnabled to true when unset and returns false when explicitly disabled', async () => {
+    const { signJwt } = await import('../src/security/crypto.js');
+
+    for (const [override, expected] of [
+      [{}, true],
+      [{ FILE_TRANSFER_HTTP_RELAY_ENABLED: 'true' }, true],
+      [{ FILE_TRANSFER_HTTP_RELAY_ENABLED: '1' }, true],
+      [{ FILE_TRANSFER_HTTP_RELAY_ENABLED: 'false' }, false],
+      [{ FILE_TRANSFER_HTTP_RELAY_ENABLED: ' FALSE ' }, false],
+      [{ FILE_TRANSFER_HTTP_RELAY_ENABLED: '0' }, false],
+    ] as const) {
+      const env = { ...makeEnv(), ...override };
+      const app = buildApp(env);
+      const registered = await app.request('/api/auth/register', { method: 'POST' });
+      const { userId } = await registered.json() as { userId: string };
+      const token = signJwt({ sub: userId }, env.JWT_SIGNING_KEY, 60);
+      const res = await app.request('/api/auth/user/me', { headers: { Authorization: `Bearer ${token}` } });
+      expect(res.status).toBe(200);
+      const body = await res.json() as Record<string, unknown>;
+      expect(body.httpFileRelayEnabled).toBe(expected);
+    }
+  });
+});

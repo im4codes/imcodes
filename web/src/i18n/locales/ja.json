@@ -2664,7 +2664,8 @@
     "download_error_with_attempts": "{{message}} — 試行した場所: {{locations}}",
     "download_resolved_to": "{{path}} に解決しました",
     "download_resolved_multiple": "{{path}} に解決しました（{{count}} 件のうち最新）",
-    "daemon_offline": "デーモンがオフラインです"
+    "daemon_offline": "デーモンがオフラインです",
+    "http_file_relay_disabled": "このサーバーでは HTTP ファイル中継が無効化されています。直接 P2P 接続または中継ストレージをご利用ください。"
   },
   "settings": {
     "title": "設定",

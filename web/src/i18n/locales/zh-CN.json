@@ -2664,7 +2664,8 @@
     "download_error_with_attempts": "{{message}} — 已尝试：{{locations}}",
     "download_resolved_to": "已解析到 {{path}}",
     "download_resolved_multiple": "已解析到 {{path}}（{{count}} 个匹配中选择最新文件）",
-    "daemon_offline": "守护进程离线"
+    "daemon_offline": "守护进程离线",
+    "http_file_relay_disabled": "当前服务器已禁用 HTTP 文件中转，请改用直连传输或中转存储。"
   },
   "settings": {
     "title": "设置",

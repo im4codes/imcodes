@@ -12,7 +12,7 @@ import {
   syncVoiceHotwordsFromServer,
   type VoiceHotwordProjectInput,
 } from './voice-hotwords.js';
-import { setFileRelayUser, setServerR2RelayEnabled } from './r2-relay-preference.js';
+import { setFileRelayUser, setServerHttpFileRelayEnabled, setServerR2RelayEnabled } from './r2-relay-preference.js';
 import { suppressHoverPreviewsUntilPointerMove } from './hover-preview-gate.js';
 import { DesktopAuthBridge } from './pages/DesktopAuthBridge.js';
 import { DESKTOP_SETUP_CALLBACK_QUERY_PARAM, parseDesktopSetupCallbackUrl } from '@shared/desktop-setup-auth.js';
@@ -1930,6 +1930,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     configureExpectedUserId(null);
     setFileRelayUser(null);
     setServerR2RelayEnabled(false);
+    setServerHttpFileRelayEnabled(true);
     safeLocalStorageRemoveItem('rcc_auth');
     safeLocalStorageRemoveItem('rcc_server');
     safeLocalStorageRemoveItem('rcc_server_name');
@@ -2075,6 +2076,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     configureExpectedUserId(null);
     setFileRelayUser(null);
     setServerR2RelayEnabled(false);
+    setServerHttpFileRelayEnabled(true);
     clearMeProfileRetryTimer();
     meProfileSyncRef.current = null;
     lastAccountSyncMetaRef.current = null;
@@ -2085,7 +2087,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (!storedKey || !attempt.isCurrent()) return;
       configureApiKey(storedKey);
       try {
-        const user = await apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me');
+        const user = await apiFetch<{ id: string; r2RelayEnabled?: boolean; httpFileRelayEnabled?: boolean }>('/api/auth/user/me');
         if (!attempt.isCurrent()) return;
         const authState: AuthState = { userId: user.id, baseUrl: url };
         authMutationGenerationRef.current += 1;
@@ -2095,6 +2097,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         configureExpectedUserId(user.id);
         setFileRelayUser(user.id);
         setServerR2RelayEnabled(user.r2RelayEnabled === true);
+        setServerHttpFileRelayEnabled(user.httpFileRelayEnabled !== false);
         localStorage.setItem('rcc_auth', JSON.stringify(authState));
         setAuth(authState);
       } catch (err) {
@@ -3611,7 +3614,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   reject(timeoutErr);
                 }, NATIVE_STARTUP_ME_TIMEOUT_MS);
               });
-              const meRequest = apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me', {
+              const meRequest = apiFetch<{ id: string; r2RelayEnabled?: boolean; httpFileRelayEnabled?: boolean }>('/api/auth/user/me', {
                 bearerToken: storedKey,
                 skipAuthExpired: true,
                 ...(cachedUserId ? { expectedUserId: cachedUserId } : {}),
@@ -3629,6 +3632,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               configureExpectedUserId(user.id);
               setFileRelayUser(user.id);
               setServerR2RelayEnabled(user.r2RelayEnabled === true);
+              setServerHttpFileRelayEnabled(user.httpFileRelayEnabled !== false);
               localStorage.setItem('rcc_auth', JSON.stringify(authState));
               setAuth((prev) => (prev && prev.userId === authState.userId && prev.baseUrl === authState.baseUrl ? prev : authState));
             } catch (err) {
@@ -3971,7 +3975,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const baseUrl = window.location.origin;
     configureApi(baseUrl);
     console.warn('[auth] mount: verifying session via /api/auth/user/me');
-    void apiFetch<{ id: string; scope?: 'doc_collaborator' | null; r2RelayEnabled?: boolean }>(
+    void apiFetch<{ id: string; scope?: 'doc_collaborator' | null; r2RelayEnabled?: boolean; httpFileRelayEnabled?: boolean }>(
       '/api/auth/user/me',
       { skipAuthExpired: !authRef.current },
     ).then((user) => {
@@ -3997,6 +4001,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       configureExpectedUserId(user.id);
       setFileRelayUser(user.id);
       setServerR2RelayEnabled(user.r2RelayEnabled === true);
+      setServerHttpFileRelayEnabled(user.httpFileRelayEnabled !== false);
       if (typeof syncWebCookieUserMarker === 'function') {
         syncWebCookieUserMarker(user.id, { broadcastIfChanged: true });
       }
@@ -6849,6 +6854,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setUsername(me.username ?? null);
     setUserHasPassword(me.has_password === true);
     setServerR2RelayEnabled(me.r2RelayEnabled === true);
+    setServerHttpFileRelayEnabled(me.httpFileRelayEnabled !== false);
     if (options?.refreshAccounts !== true) {
       return;
     }
@@ -14448,6 +14454,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     configureExpectedUserId(null);
     setFileRelayUser(null);
     setServerR2RelayEnabled(false);
+    setServerHttpFileRelayEnabled(true);
     clearMeProfileRetryTimer();
     meProfileSyncRef.current = null;
     lastAccountSyncMetaRef.current = null;
@@ -14586,6 +14593,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     configureExpectedUserId(null);
     setFileRelayUser(null);
     setServerR2RelayEnabled(false);
+    setServerHttpFileRelayEnabled(true);
     clearMeProfileRetryTimer();
     meProfileSyncRef.current = null;
     lastAccountSyncMetaRef.current = null;
@@ -14669,9 +14677,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         await refreshSavedAccounts();
         return;
       }
-      let me: { id: string; r2RelayEnabled?: boolean };
+      let me: { id: string; r2RelayEnabled?: boolean; httpFileRelayEnabled?: boolean };
       try {
-        me = await apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me', {
+        me = await apiFetch<{ id: string; r2RelayEnabled?: boolean; httpFileRelayEnabled?: boolean }>('/api/auth/user/me', {
           bearerToken: creds.apiKey,
           expectedUserId: targetUserId,
           skipAuthExpired: true,
@@ -14725,6 +14733,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         configureExpectedUserId(me.id);
         setFileRelayUser(me.id);
         setServerR2RelayEnabled(me.r2RelayEnabled === true);
+        setServerHttpFileRelayEnabled(me.httpFileRelayEnabled !== false);
         localStorage.setItem('rcc_auth', JSON.stringify(nextAuth));
         setAuth(nextAuth);
         authRef.current = nextAuth;
@@ -14785,6 +14794,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     configureExpectedUserId(null);
     setFileRelayUser(null);
     setServerR2RelayEnabled(false);
+    setServerHttpFileRelayEnabled(true);
     clearMeProfileRetryTimer();
     meProfileSyncRef.current = null;
     lastAccountSyncMetaRef.current = null;
@@ -17612,7 +17622,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     try {
       if (!isCurrentNativeContext()) return;
       configureApi(targetServerUrl);
-      const me = await apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me', {
+      const me = await apiFetch<{ id: string; r2RelayEnabled?: boolean; httpFileRelayEnabled?: boolean }>('/api/auth/user/me', {
         bearerToken: submission.apiKey,
         expectedUserId: submission.userId,
         skipAuthExpired: true,
@@ -17665,6 +17675,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         configureExpectedUserId(me.id);
         setFileRelayUser(me.id);
         setServerR2RelayEnabled(submission.r2RelayEnabled ?? me.r2RelayEnabled === true);
+        setServerHttpFileRelayEnabled((submission.httpFileRelayEnabled ?? me.httpFileRelayEnabled) !== false);
         localStorage.setItem('rcc_auth', JSON.stringify(nextAuth));
         setAuth((prev) => (
           prev && prev.userId === nextAuth.userId && prev.baseUrl === nextAuth.baseUrl ? prev : nextAuth
@@ -17693,6 +17704,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     url: string,
     r2RelayEnabled?: boolean,
     expectedGeneration?: number,
+    httpFileRelayEnabled?: boolean,
   ) => {
     if (!appMountedRef.current) return;
     if (expectedGeneration !== undefined && authMutationGenerationRef.current !== expectedGeneration) {
@@ -17718,6 +17730,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     configureExpectedUserId(userId);
     setFileRelayUser(userId);
     setServerR2RelayEnabled(r2RelayEnabled === true);
+    setServerHttpFileRelayEnabled(httpFileRelayEnabled !== false);
     localStorage.setItem('rcc_auth', JSON.stringify(authState));
     setAuth((prev) => (
       prev && prev.userId === authState.userId && prev.baseUrl === authState.baseUrl ? prev : authState
@@ -17727,9 +17740,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return;
     }
     if (r2RelayEnabled === undefined) {
-      void apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me').then((me) => {
+      void apiFetch<{ id: string; r2RelayEnabled?: boolean; httpFileRelayEnabled?: boolean }>('/api/auth/user/me').then((me) => {
         if (!appMountedRef.current || authMutationGenerationRef.current !== nextGeneration || me.id !== userId) return;
         setServerR2RelayEnabled(me.r2RelayEnabled === true);
+        setServerHttpFileRelayEnabled(me.httpFileRelayEnabled !== false);
       }).catch(() => { /* fail-closed false already set */ });
     }
     void refreshSavedAccounts();
@@ -23548,7 +23562,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           onWebLogin={() => {
             const expectedGeneration = authMutationGenerationRef.current;
             const targetServerUrl = authRef.current?.baseUrl ?? nativeServerUrlRef.current ?? window.location.origin;
-            void apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me').then((me) => {
+            void apiFetch<{ id: string; r2RelayEnabled?: boolean; httpFileRelayEnabled?: boolean }>('/api/auth/user/me').then((me) => {
               const currentTargetUrl = authRef.current?.baseUrl ?? nativeServerUrlRef.current ?? window.location.origin;
               if (
                 !appMountedRef.current
@@ -23557,7 +23571,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               ) {
                 return;
               }
-              handleAppLoginSuccess(me.id, targetServerUrl, me.r2RelayEnabled === true, expectedGeneration);
+              handleAppLoginSuccess(me.id, targetServerUrl, me.r2RelayEnabled === true, expectedGeneration, me.httpFileRelayEnabled !== false);
             }).catch(() => {});
           }}
           zIndex={20000}

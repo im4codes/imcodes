@@ -35,6 +35,7 @@ export interface ClientUserMeResponse {
   password_must_change?: boolean;
   scope?: 'doc_collaborator' | null;
   r2RelayEnabled?: boolean;
+  httpFileRelayEnabled?: boolean;
   enterprise?: EnterpriseUserSummary | null;
 }
 

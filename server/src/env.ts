@@ -4,6 +4,8 @@ import { getEmailConfigStatus } from './services/email.js';
 
 /** Environment config loaded from process.env (no DB, that's injected at runtime). */
 export interface EnvConfig {
+  /** Optional server-side central HTTP file relay proxy toggle (default enabled; 'false' or '0' disables). */
+  FILE_TRANSFER_HTTP_RELAY_ENABLED?: string;
   /** Explicit deployment opt-in; users must additionally select R2 in the UI. */
   USE_R2_RELAY?: string;
   R2_ACCOUNT_ID?: string;
@@ -320,6 +322,7 @@ export function loadEnv(): EnvConfig {
   }
 
   return {
+    FILE_TRANSFER_HTTP_RELAY_ENABLED: process.env.FILE_TRANSFER_HTTP_RELAY_ENABLED,
     USE_R2_RELAY: process.env.USE_R2_RELAY,
     R2_ACCOUNT_ID: process.env.R2_ACCOUNT_ID,
     R2_BUCKET: process.env.R2_BUCKET,
@@ -450,6 +453,16 @@ export function isAutoMigrateEnabled(env: Partial<EnvConfig>): boolean {
 
 export function isCloudDocAiWritesEnabled(env: Pick<EnvConfig, 'CLOUD_DOC_AI_WRITES_ENABLED'>): boolean {
   const flag = env.CLOUD_DOC_AI_WRITES_ENABLED?.trim().toLowerCase();
+  return flag !== 'false' && flag !== '0';
+}
+
+/**
+ * True unless `FILE_TRANSFER_HTTP_RELAY_ENABLED` is explicitly disabled (`false` or `0`).
+ */
+export function isHttpFileRelayEnabled(
+  env: Partial<Pick<EnvConfig, 'FILE_TRANSFER_HTTP_RELAY_ENABLED'>> | undefined,
+): boolean {
+  const flag = env?.FILE_TRANSFER_HTTP_RELAY_ENABLED?.trim().toLowerCase();
   return flag !== 'false' && flag !== '0';
 }
 

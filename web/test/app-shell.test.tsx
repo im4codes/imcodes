@@ -29195,8 +29195,14 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
 
     vi.useFakeTimers();
     const { App } = await importApp();
-    const { isServerR2RelayEnabled, setServerR2RelayEnabled } = await import('../src/r2-relay-preference.js');
+    const {
+      isServerHttpFileRelayEnabled,
+      isServerR2RelayEnabled,
+      setServerHttpFileRelayEnabled,
+      setServerR2RelayEnabled,
+    } = await import('../src/r2-relay-preference.js');
     setServerR2RelayEnabled(false);
+    setServerHttpFileRelayEnabled(false);
     let view = render(<App />);
     try {
       for (let i = 0; i < 10 && !screen.queryByTestId('session-pane-deck_alpha_brain'); i++) {
@@ -29208,6 +29214,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(startupMeSignal?.aborted).toBe(false);
       expect(resolveDelayedFetchMe).toBeTypeOf('function');
       expect(isServerR2RelayEnabled()).toBe(false);
+      expect(isServerHttpFileRelayEnabled()).toBe(false);
 
       // Advance past the 1500ms NATIVE_STARTUP_ME_TIMEOUT_MS so startup /me actually aborts first
       await act(async () => {
@@ -29229,12 +29236,15 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         await Promise.resolve();
       });
       expect(isServerR2RelayEnabled()).toBe(true);
+      // Omitted httpFileRelayEnabled from older server must resolve true
+      expect(isServerHttpFileRelayEnabled()).toBe(true);
       vi.useRealTimers();
 
       // Unmount and reset for scenario 2: transient offline startup where BOTH startup /me and initial fetchMe fail -> WS connected recovers
       view.unmount();
       cleanup();
       setServerR2RelayEnabled(false);
+      setServerHttpFileRelayEnabled(true);
 
       let offlinePhase = true;
       apiFetchMock.mockImplementation(async (path: string) => {
@@ -29359,6 +29369,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
           username: 'ada',
           has_password: true,
           r2RelayEnabled: false,
+          httpFileRelayEnabled: false,
         };
       });
       try {
@@ -29366,6 +29377,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         expect(await screen.findByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
         await waitFor(() => expect(fetchMeMock).toHaveBeenCalledTimes(1));
         expect(isServerR2RelayEnabled()).toBe(false);
+        expect(isServerHttpFileRelayEnabled()).toBe(true);
 
         visPhaseFail = false;
         fakeNow += 2_000;
@@ -29377,9 +29389,11 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         });
         await waitFor(() => expect(fetchMeMock).toHaveBeenCalledTimes(2));
         expect(isServerR2RelayEnabled()).toBe(false);
+        expect(isServerHttpFileRelayEnabled()).toBe(false);
       } finally {
         nowSpy.mockRestore();
         view.unmount();
+        setServerHttpFileRelayEnabled(true);
       }
     } finally {
       vi.useRealTimers();

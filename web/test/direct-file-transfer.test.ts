@@ -17,6 +17,7 @@ import {
 } from '../../shared/direct-file-transfer.js';
 import type { ServerMessage, WsClient } from '../src/ws-client.js';
 import { FILE_RELAY_MODE } from '../../shared/r2-relay.js';
+import { FILE_TRANSFER_HTTP_RELAY_ERROR } from '../../shared/transport/file-transfer.js';
 
 const apiMocks = vi.hoisted(() => ({
   ApiError: class ApiError extends Error {
@@ -5140,4 +5141,97 @@ describe('direct file transfer v2 browser broker', () => {
       setFileRelayUser(null);
     }
   }, 15_000);
+
+  it('blocks direct->HTTP fallback with 403 http_file_relay_disabled when HTTP relay is disabled while preserving direct->R2 fallback', async () => {
+    const {
+      uploadFileWithDirectFallback,
+      downloadPreviewWithDirectFallback,
+    } = await import('../src/direct-file-transfer.js');
+    const {
+      setServerHttpFileRelayEnabled,
+      setServerR2RelayEnabled,
+      setFileRelayUser,
+    } = await import('../src/r2-relay-preference.js');
+
+    setFileRelayUser('http-relay-off-user');
+    try {
+      // 1. Direct upload unavailable + HTTP relay disabled + R2 enabled (no destinationDirectory) -> R2 succeeds
+      setServerHttpFileRelayEnabled(false);
+      setServerR2RelayEnabled(true);
+      apiMocks.tryUploadR2File.mockReset().mockResolvedValueOnce({ ok: true, attachment: { id: 'r2-ok' } });
+      apiMocks.uploadFile.mockReset();
+      const file = new File(['hello'], 'hello.txt', { type: 'text/plain' });
+      await expect(uploadFileWithDirectFallback({
+        ws: null,
+        serverId: 'server-1',
+        file,
+      })).resolves.toMatchObject({ attachment: { id: 'r2-ok' } });
+      expect(apiMocks.tryUploadR2File).toHaveBeenCalledTimes(1);
+      expect(apiMocks.uploadFile).not.toHaveBeenCalled();
+
+      // 2. Direct upload unavailable + destinationDirectory + HTTP relay disabled -> immediate 403 without uploadFile or R2
+      apiMocks.tryUploadR2File.mockReset();
+      apiMocks.uploadFile.mockReset();
+      await expect(uploadFileWithDirectFallback({
+        ws: null,
+        serverId: 'server-1',
+        file,
+        destinationDirectory: '/tmp/dest',
+      })).rejects.toMatchObject({
+        status: 403,
+        code: FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED,
+      });
+      expect(apiMocks.tryUploadR2File).not.toHaveBeenCalled();
+      expect(apiMocks.uploadFile).not.toHaveBeenCalled();
+
+      // 3. Direct download unavailable + HTTP relay disabled + R2 disabled -> fails closed BEFORE opening writer or hitting HTTP
+      setServerR2RelayEnabled(false);
+      apiMocks.prepareR2AttachmentDownload.mockReset();
+      apiMocks.streamAttachmentDownloadToWritable.mockReset();
+      apiMocks.downloadAttachment.mockReset();
+      const { ws: noDirectWs } = createWs(null);
+      const createWritable = vi.fn();
+      await expect(downloadPreviewWithDirectFallback({
+        ws: noDirectWs,
+        serverId: 'server-1',
+        previewHandle: 'dl-no-http-relay',
+        destination: { handle: { createWritable } },
+      })).rejects.toMatchObject({
+        status: 403,
+        code: FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED,
+      });
+      expect(createWritable).not.toHaveBeenCalled();
+      expect(apiMocks.streamAttachmentDownloadToWritable).not.toHaveBeenCalled();
+      expect(apiMocks.downloadAttachment).not.toHaveBeenCalled();
+
+      // 4. Direct download unavailable without destination (browser fallback) -> uses R2 if ready, or fails closed with 403 if R2 unavailable
+      setServerR2RelayEnabled(true);
+      apiMocks.prepareR2AttachmentDownload.mockResolvedValueOnce('https://r2.example/dl-ok');
+      apiMocks.handoffR2Download.mockResolvedValueOnce(undefined);
+      await downloadPreviewWithDirectFallback({
+        ws: noDirectWs,
+        serverId: 'server-1',
+        previewHandle: 'dl-r2-fallback-ok',
+        destination: null,
+      });
+      expect(apiMocks.handoffR2Download).toHaveBeenCalledWith('https://r2.example/dl-ok', undefined);
+      expect(apiMocks.downloadAttachment).not.toHaveBeenCalled();
+
+      apiMocks.prepareR2AttachmentDownload.mockResolvedValueOnce(null);
+      await expect(downloadPreviewWithDirectFallback({
+        ws: noDirectWs,
+        serverId: 'server-1',
+        previewHandle: 'dl-r2-none-http-off',
+        destination: null,
+      })).rejects.toMatchObject({
+        status: 403,
+        code: FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED,
+      });
+      expect(apiMocks.downloadAttachment).not.toHaveBeenCalled();
+    } finally {
+      setServerHttpFileRelayEnabled(true);
+      setServerR2RelayEnabled(false);
+      setFileRelayUser(null);
+    }
+  });
 });

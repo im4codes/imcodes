@@ -1,4 +1,4 @@
-import { getFileRelayUser, isFileRelaySelected, isServerR2RelayEnabled } from './r2-relay-preference.js';
+import { getFileRelayUser, isFileRelaySelected, isServerHttpFileRelayEnabled, isServerR2RelayEnabled } from './r2-relay-preference.js';
 import { hasSavedR2MultipartUpload, type R2UploadPhase } from './r2-resumable-upload.js';
 import { R2_RELAY_ERROR, FILE_RELAY_MODE, type R2RelayProgress } from '@shared/r2-relay.js';
 import {
@@ -53,6 +53,7 @@ import {
   FILE_TRANSFER_LIMITS,
   FILE_TRANSFER_RESUMABLE_UPLOAD_ERROR,
 } from '@shared/transport/file-transfer.js';
+import { httpFileRelayDisabledBody } from './upload-error.js';
 import {
   prepareR2AttachmentDownload,
   handoffR2Download,
@@ -2974,6 +2975,9 @@ export function uploadFileWithDirectFallback(options: {
     if (options.file.size > FILE_TRANSFER_LIMITS.MAX_FILE_SIZE) {
       throw directError(DIRECT_FILE_TRANSFER_ERROR.INTERNAL_ERROR, false, 'relay_size_limit');
     }
+    if (!isServerHttpFileRelayEnabled()) {
+      throw new ApiError(403, httpFileRelayDisabledBody());
+    }
     options.onMode?.(FILE_UPLOAD_TRANSPORT_MODE.RELAY);
     const result = options.destinationDirectory !== undefined
       ? await uploadFile(options.serverId, options.file, options.onProgress, clientUploadId, options.signal, options.sessionName, options.destinationDirectory)
@@ -3330,6 +3334,9 @@ export async function downloadPreviewWithDirectFallback(options: {
         return;
       }
     }
+    if (!isServerHttpFileRelayEnabled()) {
+      throw new ApiError(403, httpFileRelayDisabledBody());
+    }
     options.onMode?.(FILE_DOWNLOAD_TRANSPORT_MODE.BROWSER);
     await (options.httpFallback ?? (() => downloadAttachment(
       options.serverId,
@@ -3354,6 +3361,9 @@ export async function downloadPreviewWithDirectFallback(options: {
     : null;
   if (storedResume && !initialResume) clearDownloadResumeState(resumeStorageKey);
   const runHttpToDestination = async (resumeFromBytes: number, emitFallingBack: boolean): Promise<void> => {
+    if (!isServerHttpFileRelayEnabled()) {
+      throw new ApiError(403, httpFileRelayDisabledBody());
+    }
     let writer: FileSystemWritableFileStreamLike;
     try {
       writer = await createPreviewWriter(destination, resumeFromBytes);

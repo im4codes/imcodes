@@ -1,7 +1,7 @@
 import { Hono, type Context } from 'hono';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import type { Env } from '../env.js';
-import { getOAuthProvidersStatus, isEmailAuthEnabled } from '../env.js';
+import { getOAuthProvidersStatus, isEmailAuthEnabled, isHttpFileRelayEnabled } from '../env.js';
 import type { Database } from '../db/client.js';
 import {
   createUser,
@@ -471,10 +471,11 @@ authRoutes.get('/user/me', async (c) => {
     : null;
   const clientUser = toClientUser(user, enterprise);
   const r2RelayEnabled = r2RelayConfig(c.env) !== null;
+  const httpFileRelayEnabled = isHttpFileRelayEnabled(c.env);
   return c.json(
     resolution.auth?.scope === 'doc_collaborator' && clientUser
-      ? { ...clientUser, scope: 'doc_collaborator' as const, r2RelayEnabled }
-      : { ...clientUser, r2RelayEnabled },
+      ? { ...clientUser, scope: 'doc_collaborator' as const, r2RelayEnabled, httpFileRelayEnabled }
+      : { ...clientUser, r2RelayEnabled, httpFileRelayEnabled },
   );
 });
 

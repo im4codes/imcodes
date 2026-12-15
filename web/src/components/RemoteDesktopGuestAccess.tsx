@@ -46,7 +46,13 @@ export interface RemoteDesktopGuestAccessProps {
   serverUrl?: string | null;
   accountUserId?: string | null;
   beginAuthAttempt?: () => LoginAuthAttempt;
-  onLoginSuccess?: (userId: string, serverUrl: string, r2RelayEnabled?: boolean) => void;
+  onLoginSuccess?: (
+    userId: string,
+    serverUrl: string,
+    r2RelayEnabled?: boolean,
+    expectedGeneration?: number,
+    httpFileRelayEnabled?: boolean,
+  ) => void;
   onWebLogin?: () => void;
   onExit?: () => void;
 }
@@ -442,9 +448,9 @@ export function RemoteDesktopGuestAccess({
             onWebLogin?.();
             handleEmbeddedAuthComplete();
           } : undefined}
-          onLoginSuccess={!standalone ? (userId, resolvedUrl, r2RelayEnabled) => {
+          onLoginSuccess={!standalone ? (userId, resolvedUrl, r2RelayEnabled, expectedGeneration, httpFileRelayEnabled) => {
             loginUserIdRef.current = typeof userId === 'string' && userId.trim() ? userId.trim() : null;
-            onLoginSuccess?.(userId, resolvedUrl, r2RelayEnabled);
+            onLoginSuccess?.(userId, resolvedUrl, r2RelayEnabled, expectedGeneration, httpFileRelayEnabled);
             handleEmbeddedAuthComplete();
           } : undefined}
         />

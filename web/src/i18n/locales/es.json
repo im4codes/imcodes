@@ -2664,7 +2664,8 @@
     "download_error_with_attempts": "{{message}} — Intentos: {{locations}}",
     "download_resolved_to": "Resuelto como {{path}}",
     "download_resolved_multiple": "Resuelto como {{path}} (el más reciente de {{count}} resultados)",
-    "daemon_offline": "Daemon desconectado"
+    "daemon_offline": "Daemon desconectado",
+    "http_file_relay_disabled": "La retransmisión de archivos por HTTP está desactivada en este servidor. Usa una conexión directa P2P o el almacenamiento de retransmisión."
   },
   "settings": {
     "title": "Configuración",

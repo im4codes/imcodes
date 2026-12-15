@@ -12,6 +12,7 @@ export function saveFileRelayMode(userId: string | null, mode: FileRelayMode): v
 
 let currentUserId: string | null = null;
 let serverR2RelayEnabled = false;
+let serverHttpFileRelayEnabled = true;
 const listeners = new Set<() => void>();
 
 function notifyR2RelayState(): void {
@@ -31,6 +32,13 @@ export function setServerR2RelayEnabled(enabled: boolean): void {
   notifyR2RelayState();
 }
 export function isServerR2RelayEnabled(): boolean { return serverR2RelayEnabled; }
+export function setServerHttpFileRelayEnabled(enabled: boolean): void {
+  const next = enabled !== false;
+  if (serverHttpFileRelayEnabled === next) return;
+  serverHttpFileRelayEnabled = next;
+  notifyR2RelayState();
+}
+export function isServerHttpFileRelayEnabled(): boolean { return serverHttpFileRelayEnabled; }
 export function subscribeR2RelayState(listener: () => void): () => void {
   listeners.add(listener);
   return () => { listeners.delete(listener); };

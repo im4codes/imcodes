@@ -79,7 +79,13 @@ export type NativeLoginSubmission = LoginNativeSubmission;
 interface Props {
   onLogin?: () => void;
   serverUrl?: string | null;
-  onLoginSuccess?: (userId: string, serverUrl: string, r2RelayEnabled?: boolean) => void;
+  onLoginSuccess?: (
+    userId: string,
+    serverUrl: string,
+    r2RelayEnabled?: boolean,
+    expectedGeneration?: number,
+    httpFileRelayEnabled?: boolean,
+  ) => void;
   onCommitNativeLogin?: (submission: NativeLoginSubmission, attempt?: LoginAuthAttempt) => Promise<void> | void;
   onChangeServer?: () => void | Promise<void>;
   beginAuthAttempt?: () => LoginAuthAttempt;
@@ -301,7 +307,13 @@ export function LoginPage({
       displayName: submission.displayName ?? null,
     });
     if (submission.r2RelayEnabled !== undefined) {
-      onLoginSuccessRef.current?.(submission.userId, submission.serverUrl, submission.r2RelayEnabled);
+      onLoginSuccessRef.current?.(
+        submission.userId,
+        submission.serverUrl,
+        submission.r2RelayEnabled,
+        undefined,
+        submission.httpFileRelayEnabled,
+      );
     } else {
       onLoginSuccessRef.current?.(submission.userId, submission.serverUrl);
     }
@@ -1260,7 +1272,7 @@ export function LoginPage({
         if (resolvedApiKey && resolvedKeyId && resolvedUserId) {
           setPendingNativeAccessToken(null);
           setPendingNativeCredentials(null);
-          const me = await apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me', {
+          const me = await apiFetch<{ id: string; r2RelayEnabled?: boolean; httpFileRelayEnabled?: boolean }>('/api/auth/user/me', {
             bearerToken: resolvedApiKey,
             expectedUserId: resolvedUserId,
             skipAuthExpired: true,
@@ -1273,6 +1285,7 @@ export function LoginPage({
             keyId: resolvedKeyId,
             username: username.trim() || null,
             r2RelayEnabled: me.r2RelayEnabled === true,
+            httpFileRelayEnabled: me.httpFileRelayEnabled !== false,
           });
           return;
         }
@@ -1280,7 +1293,7 @@ export function LoginPage({
         const { getAuthKey, getAuthKeyId } = await import('../biometric-auth.js');
         const key = await getAuthKey(serverUrl);
         if (key) {
-          const me = await apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me', {
+          const me = await apiFetch<{ id: string; r2RelayEnabled?: boolean; httpFileRelayEnabled?: boolean }>('/api/auth/user/me', {
             bearerToken: key,
             expectedUserId: null,
             skipAuthExpired: true,
@@ -1295,9 +1308,10 @@ export function LoginPage({
               keyId: fallbackKeyId,
               username: username.trim() || null,
               r2RelayEnabled: me.r2RelayEnabled === true,
+              httpFileRelayEnabled: me.httpFileRelayEnabled !== false,
             }, activeLoginAttemptRef.current ?? undefined);
           } else {
-            onLoginSuccess?.(me.id, serverUrl, me.r2RelayEnabled === true);
+            onLoginSuccess?.(me.id, serverUrl, me.r2RelayEnabled === true, undefined, me.httpFileRelayEnabled !== false);
           }
           return;
         }

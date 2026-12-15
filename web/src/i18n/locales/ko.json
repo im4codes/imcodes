@@ -2664,7 +2664,8 @@
     "download_error_with_attempts": "{{message}} — 시도한 위치: {{locations}}",
     "download_resolved_to": "{{path}}(으)로 확인됨",
     "download_resolved_multiple": "{{path}}(으)로 확인됨 ({{count}}개 중 최신)",
-    "daemon_offline": "데몬 오프라인"
+    "daemon_offline": "데몬 오프라인",
+    "http_file_relay_disabled": "이 서버에서는 HTTP 파일 릴레이가 비활성화되어 있습니다. 직접 P2P 연결 또는 릴레이 스토리지를 사용하세요."
   },
   "settings": {
     "title": "설정",

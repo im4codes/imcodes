@@ -18,6 +18,7 @@ import {
   FILE_TRANSFER_SHARED_ACTOR_CAPABILITY,
   FILE_TRANSFER_UPLOAD_FETCH_CAPABILITY,
   FILE_TRANSFER_RELAY_HEADER,
+  FILE_TRANSFER_HTTP_RELAY_ERROR,
   formatFileTransferRangeRequest,
 } from '../../shared/transport/file-transfer.js';
 import {
@@ -101,7 +102,7 @@ vi.mock('../src/security/crypto.js', () => ({
 import { fileTransferRoutes } from '../src/routes/file-transfer.js';
 import logger from '../src/util/logger.js';
 
-function makeApp(serverUrl = 'http://localhost', r2Enabled = false): Hono {
+function makeApp(serverUrl = 'http://localhost', r2Enabled = false, extraEnv: Record<string, string | undefined> = {}): Hono {
   const app = new Hono();
   app.use('/*', async (c, next) => {
     (c as never as { env: { DB: unknown; SERVER_URL: string } }).env = {
@@ -110,6 +111,7 @@ function makeApp(serverUrl = 'http://localhost', r2Enabled = false): Hono {
       SERVER_URL: serverUrl,
       ...(r2Enabled ? { USE_R2_RELAY: 'true', R2_ACCOUNT_ID: 'a'.repeat(32), R2_BUCKET: 'staging-test',
         R2_ACCESS_KEY_ID: 'test-access', R2_SECRET_ACCESS_KEY: 'test-secret' } : {}),
+      ...extraEnv,
     };
     return next();
   });
@@ -3297,5 +3299,139 @@ describe('F1 sharedActor server->daemon propagation and capability gating', () =
     });
     expect(ungrantedRes.status).toBe(403);
     await expect(ungrantedRes.json()).resolves.toEqual({ error: 'forbidden' });
+  });
+});
+
+describe('FILE_TRANSFER_HTTP_RELAY_ENABLED toggle and bypass guard', () => {
+  beforeEach(() => {
+    sendFileTransferRequestMock.mockReset();
+    isDaemonConnectedMock.mockReset().mockReturnValue(true);
+    hasDaemonCapabilityMock.mockReset().mockReturnValue(true);
+    daemonConnectionGenerationMock.mockReset().mockReturnValue(1);
+    mockResolveServerMemberAccessOrShareDeny.mockResolvedValue({ ok: true, role: 'owner' });
+    mockResolveHttpShareAccess.mockReset().mockResolvedValue({ membership: 'none', actor: { kind: 'none' } });
+    mockResolveHttpShareAccessForCoveredSession.mockReset();
+    queryOneMock.mockReset().mockResolvedValue({
+      user_id: 'user-1',
+      node_role: 'full',
+      exec_enabled: true,
+      revoked_at: null,
+      access_role: 'owner',
+      access_source: 'owner',
+      exec_granted: false,
+    });
+    executeMock.mockClear();
+  });
+
+  it('rejects HTTP proxy upload, download-token, and download with 403 before parsing multipart or touching daemon when disabled', async () => {
+    const app = makeApp('http://localhost', true, { FILE_TRANSFER_HTTP_RELAY_ENABLED: 'false' });
+
+    // Oversized / malformed multipart payload must still return 403 before 413 / formData parsing
+    const uploadRes = await app.request('/api/server/srv-1/upload', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer test',
+        'content-type': 'multipart/form-data; boundary=broken',
+        'content-length': String(FILE_TRANSFER_LIMITS.MAX_FILE_SIZE + 50_000_000),
+      },
+      body: 'not-valid-multipart',
+    });
+    expect(uploadRes.status).toBe(403);
+    await expect(uploadRes.json()).resolves.toEqual({ error: FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED });
+
+    const attachmentId = '0123456789abcdef0123456789abcdef.txt';
+    const tokenRes = await app.request(`/api/server/srv-1/uploads/${attachmentId}/download-token`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer test' },
+    });
+    expect(tokenRes.status).toBe(403);
+    await expect(tokenRes.json()).resolves.toEqual({ error: FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED });
+
+    const downloadRes = await app.request(`/api/server/srv-1/uploads/${attachmentId}/download`, {
+      headers: { Authorization: 'Bearer test' },
+    });
+    expect(downloadRes.status).toBe(403);
+    await expect(downloadRes.json()).resolves.toEqual({ error: FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED });
+    expect(sendFileTransferRequestMock).not.toHaveBeenCalled();
+
+    // Unauthenticated callers still receive 401 before HTTP relay gate
+    const unauthRes = await app.request('/api/server/srv-1/upload', { method: 'POST' });
+    expect(unauthRes.status).toBe(401);
+  });
+
+  it('keeps R2 relay, daemon direct RPCs, and DELETE cleanup functional when HTTP relay is disabled', async () => {
+    const app = makeApp('http://localhost', true, { FILE_TRANSFER_HTTP_RELAY_ENABLED: '0' });
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => stagedObjectHead(init, 10)));
+    try {
+      const attachmentId = '0123456789abcdef0123456789abcdef.txt';
+      const directRequest = {
+        type: MACHINE_DIRECT_FILE_TRANSFER_MSG.REQUEST,
+        requestId: 'r'.repeat(32),
+        clientUploadId: 'c'.repeat(32),
+        capability: 'A'.repeat(43),
+        candidates: [{ host: '192.168.2.145', port: 45678 }],
+        originalName: 'report.txt',
+        size: 5,
+        expiresAt: Date.now() + 10_000,
+      };
+      sendFileTransferRequestMock
+        .mockResolvedValueOnce({
+          type: R2_RELAY_MSG.DONE,
+          ready: { url: 'https://r2.example/signed-get' },
+        })
+        .mockResolvedValueOnce({
+          type: FILE_TRANSFER_MSG.DELETE_DONE,
+          requestId: 'a'.repeat(32),
+        })
+        .mockResolvedValueOnce({
+          type: MACHINE_DIRECT_FILE_TRANSFER_MSG.DONE,
+          requestId: directRequest.requestId,
+          attachment: {
+            id: 'b'.repeat(32), source: 'upload', serverId: '', daemonPath: '/uploads/report.txt',
+            originalName: 'report.txt', size: 5, createdAt: new Date().toISOString(), downloadable: true,
+          },
+        })
+        .mockResolvedValueOnce({
+          type: FILE_TRANSFER_MSG.DIRECTORY_LIST_DONE,
+          requestId: 'a'.repeat(32),
+          path: '/tmp',
+          resolvedPath: '/tmp',
+          entries: [],
+        });
+
+      const r2Res = await app.request(`/api/server/srv-1/r2-relay/downloads/${attachmentId}`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer test' },
+      });
+      expect(r2Res.status).toBe(200);
+      const r2Lines = (await r2Res.text()).trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>);
+      expect(r2Lines.some((e) => e.phase === R2_RELAY_PHASE.READY)).toBe(true);
+
+      const delRes = await app.request(`/api/server/srv-1/uploads/${attachmentId}`, {
+        method: 'DELETE',
+        headers: { Authorization: 'Bearer test' },
+      });
+      expect(delRes.status).toBe(200);
+
+      queryOneMock.mockResolvedValue({
+        user_id: 'user-1', node_role: 'controlled', exec_enabled: true, revoked_at: null,
+        access_role: 'owner', access_source: 'owner', exec_granted: false,
+      });
+      const directRes = await app.request('/api/server/controlled-1/machine-direct-upload', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer source', 'X-Server-Id': 'full-1', 'Content-Type': 'application/json' },
+        body: JSON.stringify(directRequest),
+      });
+      expect(directRes.status).toBe(200);
+
+      const listRes = await app.request('/api/server/controlled-1/machine-file-list', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer test', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: '/tmp' }),
+      });
+      expect(listRes.status).toBe(200);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

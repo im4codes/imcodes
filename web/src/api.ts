@@ -39,7 +39,15 @@ import {
 } from './upload-suspend-wait.js';
 import { FILE_RELAY_MODE, R2_RELAY_API, R2_RELAY_PHASE, R2_RELAY_ERROR, type R2RelayProgress, type R2RelayReady } from '@shared/r2-relay.js';
 import { FS_GENERIC_ERROR_CODES } from '@shared/fs-error-codes.js';
-import { isServerR2RelayEnabled, readFileRelayMode, setFileRelayUser } from './r2-relay-preference.js';
+import {
+  isServerHttpFileRelayEnabled,
+  isServerR2RelayEnabled,
+  readFileRelayMode,
+  setFileRelayUser,
+  setServerHttpFileRelayEnabled,
+} from './r2-relay-preference.js';
+import { httpFileRelayDisabledBody, isHttpFileRelayDisabledError } from './upload-error.js';
+export { isHttpFileRelayDisabledError, isServerHttpFileRelayEnabled, setServerHttpFileRelayEnabled };
 import { executeResumableR2Upload, hasSavedR2MultipartUpload, type R2ResumableUploadDeps, type R2UploadPhase } from './r2-resumable-upload.js';
 import {
   registerVoiceHotwordsSyncClient,
@@ -610,7 +618,18 @@ function withSessionName(path: string, sessionName?: string): string {
   return `${path}${separator}sessionName=${encodeURIComponent(sessionName.trim())}`;
 }
 
+export function createHttpFileRelayDisabledError(): ApiError {
+  return new ApiError(403, httpFileRelayDisabledBody());
+}
+
+function assertHttpFileRelayEnabled(): void {
+  if (!isServerHttpFileRelayEnabled()) {
+    throw createHttpFileRelayDisabledError();
+  }
+}
+
 export async function buildAttachmentDownloadUrl(serverId: string, attachmentId: string, sessionName?: string): Promise<string> {
+  assertHttpFileRelayEnabled();
   const encodedServerId = encodeURIComponent(serverId);
   const encodedAttachmentId = encodeURIComponent(attachmentId);
   const baseUrl = _baseUrl || window.location.origin;
@@ -3636,6 +3655,7 @@ export interface MeResponse {
   has_password: boolean;
   scope?: 'doc_collaborator' | null;
   r2RelayEnabled?: boolean;
+  httpFileRelayEnabled?: boolean;
 }
 
 export async function fetchMe(opts?: ApiRequestInit): Promise<MeResponse> {
@@ -4123,6 +4143,7 @@ export async function uploadFile(
       }
       if (preferR2) throw new ApiError(503, R2_RELAY_ERROR.FAILED);
     }
+    assertHttpFileRelayEnabled();
     let highestProgress = -1;
     const emitProgress = (pct: number) => {
       const rounded = Math.max(0, Math.min(100, Math.round(pct)));
@@ -4182,6 +4203,8 @@ export async function uploadFile(
           continue;
         }
         const retryable = error instanceof ApiError
+          && error.status !== 403
+          && !isHttpFileRelayDisabledError(error)
           && (error.status === 0 || RESUMABLE_DOWNLOAD_STATUSES.has(error.status)
             || (error instanceof ResumableUploadOffsetError && error.committedBytes === offset));
         if (!retryable) throw error;
@@ -4457,6 +4480,7 @@ function throwIfDownloadAborted(signal?: AbortSignal): void {
 }
 
 function isResumableDownloadFailure(error: unknown): boolean {
+  if (isHttpFileRelayDisabledError(error)) return false;
   if (error instanceof AttachmentDownloadInterrupted) return true;
   return error instanceof ApiError && RESUMABLE_DOWNLOAD_STATUSES.has(error.status);
 }
@@ -4491,6 +4515,7 @@ export async function streamAttachmentDownloadToWritable(
   resumeFromBytes = 0,
 ): Promise<void> {
   throwIfDownloadAborted(signal);
+  assertHttpFileRelayEnabled();
   const path = withSessionName(`/api/server/${encodeURIComponent(serverId)}/uploads/${encodeURIComponent(attachmentId)}/download`, sessionName);
   if (!Number.isSafeInteger(resumeFromBytes) || resumeFromBytes < 0) {
     throw new ApiError(400, 'download_resume_offset_invalid');
@@ -4681,6 +4706,7 @@ export async function downloadAttachment(
     }
   }
   // Native: acquire a one-time token and hand off to the system browser.
+  assertHttpFileRelayEnabled();
   if (isNative()) {
     await openNativeAttachmentDownload(serverId, attachmentId, sessionName, signal);
     return;
@@ -4800,6 +4826,7 @@ export async function downloadAttachmentToCenter(
         }
       }
 
+      assertHttpFileRelayEnabled();
       if (isNative()) {
         updateDownloadTransfer(transfer.id, DOWNLOAD_TRANSFER_ROUTE.BROWSER, DOWNLOAD_TRANSFER_STATUS.PREPARING, Date.now(), signal);
         await openNativeAttachmentDownload(serverId, attachmentId, sessionName, signal);

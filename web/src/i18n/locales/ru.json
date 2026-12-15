@@ -2664,7 +2664,8 @@
     "download_error_with_attempts": "{{message}} — Проверено: {{locations}}",
     "download_resolved_to": "Разрешено в {{path}}",
     "download_resolved_multiple": "Разрешено в {{path}} (самый новый из {{count}} совпадений)",
-    "daemon_offline": "Демон недоступен"
+    "daemon_offline": "Демон недоступен",
+    "http_file_relay_disabled": "HTTP-передача файлов через сервер отключена. Используйте прямое P2P-соединение или ретрансляционное хранилище."
   },
   "settings": {
     "title": "Настройки",

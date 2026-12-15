@@ -53,6 +53,7 @@ export interface LoginNativeSubmission {
   username?: string | null;
   displayName?: string | null;
   r2RelayEnabled?: boolean;
+  httpFileRelayEnabled?: boolean;
 }
 
 export interface LoginAuthExtensionProps {

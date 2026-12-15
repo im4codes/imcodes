@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FILE_RELAY_MODE, R2_RELAY_LIMITS, R2_RELAY_PHASE } from '@shared/r2-relay.js';
+import { FILE_TRANSFER_HTTP_RELAY_ERROR } from '@shared/transport/file-transfer.js';
 
 const capacitorState = vi.hoisted(() => ({
   isNative: false,
@@ -29,25 +30,39 @@ vi.mock('@capacitor/browser', () => ({
 
 import {
   getCurrentServerDefaultUploadTransport,
+  isServerHttpFileRelayEnabled,
   readFileRelayMode,
   readServerDefaultUploadTransport,
   saveFileRelayMode,
   saveServerDefaultUploadTransport,
   setFileRelayUser,
+  setServerHttpFileRelayEnabled,
   setServerR2RelayEnabled,
   subscribeR2RelayState,
 } from '../src/r2-relay-preference.js';
-import { configureExpectedUserId, prepareR2AttachmentDownload, tryUploadR2File, isR2RelaySelected, downloadAttachment, uploadFile } from '../src/api.js';
+import {
+  configureExpectedUserId,
+  prepareR2AttachmentDownload,
+  tryUploadR2File,
+  isR2RelaySelected,
+  downloadAttachment,
+  downloadAttachmentToCenter,
+  buildAttachmentDownloadUrl,
+  streamAttachmentDownloadToWritable,
+  uploadFile,
+} from '../src/api.js';
+import { localizeChatDownloadError } from '../src/chat-download-error.js';
+import { isHttpFileRelayDisabledError } from '../src/upload-error.js';
 import { beginDownloadTransfer, getDownloadTransfers, __resetDownloadTransfersForTests, cancelDownloadTransfer,
   reportR2Preparation, updateDownloadTransfer, reportDownloadTransferProgress, DOWNLOAD_TRANSFER_ROUTE, DOWNLOAD_TRANSFER_STATUS } from '../src/download-transfer-store.js';
 import { createDownloadTransferWiring } from '../src/download-transfer-wiring.js';
 const fetchMock = vi.fn();
 beforeEach(() => {
-  localStorage.clear(); configureExpectedUserId('user-a'); setServerR2RelayEnabled(true); fetchMock.mockReset();
+  localStorage.clear(); configureExpectedUserId('user-a'); setServerR2RelayEnabled(true); setServerHttpFileRelayEnabled(true); fetchMock.mockReset();
   vi.stubGlobal('fetch', fetchMock); vi.stubGlobal('Headers', new Response().headers.constructor);
   __resetDownloadTransfersForTests();
 });
-afterEach(() => { __resetDownloadTransfersForTests(); setServerR2RelayEnabled(false); configureExpectedUserId(null); vi.unstubAllGlobals(); });
+afterEach(() => { __resetDownloadTransfersForTests(); setServerR2RelayEnabled(false); setServerHttpFileRelayEnabled(true); configureExpectedUserId(null); vi.unstubAllGlobals(); });
 describe('R2 user routing and progress', () => {
   it('defaults to direct and does not request R2 or emit phases when disabled', async () => {
     const progress = vi.fn();
@@ -1363,5 +1378,180 @@ describe('R2 upload liveness', () => {
       preferRelay: true,
     })).rejects.toMatchObject({ status: 503 });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('HTTP file relay toggle gating in api.ts and i18n error handling', () => {
+  it('defaults isServerHttpFileRelayEnabled to true and keeps omitted values true for older servers', () => {
+    expect(isServerHttpFileRelayEnabled()).toBe(true);
+    setServerHttpFileRelayEnabled(false);
+    expect(isServerHttpFileRelayEnabled()).toBe(false);
+    setServerHttpFileRelayEnabled(undefined !== false);
+    expect(isServerHttpFileRelayEnabled()).toBe(true);
+  });
+
+  it('blocks HTTP upload (including destinationDirectory) without opening XHR when disabled while keeping R2 uploads working', async () => {
+    setServerHttpFileRelayEnabled(false);
+    const openXhr = vi.fn();
+    class NoHttpXhr {
+      upload = {};
+      open(...args: unknown[]) {
+        openXhr(...args);
+      }
+      setRequestHeader() {}
+      send() {}
+      abort() {}
+    }
+    vi.stubGlobal('XMLHttpRequest', NoHttpXhr);
+
+    // 1. destinationDirectory skips R2 and must fail immediately without XHR
+    await expect(uploadFile(
+      'srv',
+      new File(['hello'], 'dir.txt'),
+      undefined,
+      'upload-dir-1',
+      undefined,
+      undefined,
+      '/tmp/target-dir',
+    )).rejects.toMatchObject({
+      status: 403,
+      code: FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED,
+    });
+    expect(openXhr).not.toHaveBeenCalled();
+
+    // 2. HTTP-only upload when R2 is disabled fails immediately without XHR or retry
+    setServerR2RelayEnabled(false);
+    await expect(uploadFile(
+      'srv',
+      new File(['hello'], 'plain.txt'),
+      undefined,
+      'upload-plain-1',
+    )).rejects.toMatchObject({
+      status: 403,
+      code: FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED,
+    });
+    expect(openXhr).not.toHaveBeenCalled();
+
+    // 3. With server R2 enabled (and no destinationDirectory), R2 upload still succeeds even when HTTP relay is disabled
+    setServerR2RelayEnabled(true);
+    fetchMock
+      .mockResolvedValueOnce(Response.json({
+        id: 'r2-only-ticket',
+        mode: 'multipart',
+        partSize: R2_RELAY_LIMITS.MULTIPART_PART_SIZE_BYTES,
+        totalParts: 1,
+        completed: true,
+      }))
+      .mockResolvedValueOnce(Response.json({ ok: true, attachment: { id: 'r2-att-1' } }));
+    await expect(uploadFile('srv', new File(['hello'], 'r2-ok.txt'), undefined, 'upload-r2-ok')).resolves.toMatchObject({
+      ok: true,
+      attachment: { id: 'r2-att-1' },
+    });
+    expect(openXhr).not.toHaveBeenCalled();
+  });
+
+  it('never retries server 403 http_file_relay_disabled responses in uploadFile or streamAttachmentDownloadToWritable', async () => {
+    setServerR2RelayEnabled(false);
+    setServerHttpFileRelayEnabled(true);
+    let xhrCalls = 0;
+    class Forbidden403Xhr {
+      upload = {};
+      status = 403;
+      responseText = JSON.stringify({ error: FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED });
+      onload?: () => void;
+      open() { xhrCalls += 1; }
+      setRequestHeader() {}
+      send() { queueMicrotask(() => this.onload?.()); }
+      abort() {}
+    }
+    vi.stubGlobal('XMLHttpRequest', Forbidden403Xhr);
+
+    await expect(uploadFile('srv', new File(['abc'], 'a.txt'), undefined, 'retry-guard-up')).rejects.toMatchObject({
+      status: 403,
+      code: FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED,
+    });
+    expect(xhrCalls).toBe(1);
+
+    const writeSpy = vi.fn(async () => undefined);
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ error: FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED }), { status: 403 }));
+    await expect(streamAttachmentDownloadToWritable('srv', 'att-1', { write: writeSpy })).rejects.toMatchObject({
+      status: 403,
+      code: FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(writeSpy).not.toHaveBeenCalled();
+  });
+
+  it('skips HTTP download-token/download loops when disabled while preserving R2 download handoff', async () => {
+    setServerHttpFileRelayEnabled(false);
+    setServerR2RelayEnabled(false);
+    capacitorState.isNative = true;
+    capacitorState.platform = 'android';
+    capacitorState.pluginsAvailable = true;
+    const prevGlobalCap = (globalThis as { Capacitor?: unknown }).Capacitor;
+    (globalThis as { Capacitor?: unknown }).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      isPluginAvailable: () => true,
+    };
+    capacitorState.browserOpen.mockReset();
+
+    try {
+      await expect(buildAttachmentDownloadUrl('srv', 'att-1')).rejects.toMatchObject({
+        status: 403,
+        code: FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED,
+      });
+      await expect(streamAttachmentDownloadToWritable('srv', 'att-1', { write: vi.fn(async () => undefined) })).rejects.toMatchObject({
+        status: 403,
+        code: FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED,
+      });
+      await expect(downloadAttachment('srv', 'att-1')).rejects.toMatchObject({
+        status: 403,
+        code: FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED,
+      });
+      const createWritable = vi.fn();
+      await expect(downloadAttachmentToCenter('srv', 'att-1', 'f.txt', undefined, {
+        handle: { createWritable } as unknown as FileSystemFileHandle,
+      })).rejects.toMatchObject({
+        status: 403,
+        code: FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED,
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(createWritable).not.toHaveBeenCalled();
+
+      // With R2 enabled and selected, downloadAttachment still completes via R2 without HTTP download-token
+      setServerR2RelayEnabled(true);
+      saveFileRelayMode('user-a', FILE_RELAY_MODE.R2);
+      const signedUrl = 'https://r2.example/signed-r2-download';
+      fetchMock.mockResolvedValueOnce(new Response(`${JSON.stringify({ phase: R2_RELAY_PHASE.READY, url: signedUrl })}\n`));
+      await downloadAttachment('srv', 'att-1');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls[0]?.[0]).toContain('/r2-relay/downloads/att-1');
+      expect(capacitorState.browserOpen).toHaveBeenCalledWith({ url: signedUrl });
+    } finally {
+      if (prevGlobalCap === undefined) delete (globalThis as { Capacitor?: unknown }).Capacitor;
+      else (globalThis as { Capacitor?: unknown }).Capacitor = prevGlobalCap;
+      capacitorState.isNative = false;
+      capacitorState.platform = 'web';
+      capacitorState.pluginsAvailable = false;
+      capacitorState.browserOpen.mockReset();
+    }
+  });
+
+  it('localizes http_file_relay_disabled and defines upload.http_file_relay_disabled in all 7 locale files', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const localesDir = path.resolve(import.meta.dirname, '../src/i18n/locales');
+    for (const code of ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko']) {
+      const json = JSON.parse(fs.readFileSync(path.join(localesDir, `${code}.json`), 'utf8')) as {
+        upload?: Record<string, unknown>;
+      };
+      expect(typeof json.upload?.http_file_relay_disabled, `${code} upload.http_file_relay_disabled`).toBe('string');
+      expect(String(json.upload?.http_file_relay_disabled).trim().length).toBeGreaterThan(0);
+    }
+
+    const fakeErr = new Error(`API 403: ${FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED}`);
+    expect(isHttpFileRelayDisabledError(fakeErr)).toBe(true);
+    expect(localizeChatDownloadError(fakeErr, (key) => key)).toBe('upload.http_file_relay_disabled');
   });
 });

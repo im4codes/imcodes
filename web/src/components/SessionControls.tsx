@@ -159,7 +159,7 @@ import {
 } from '../util/model-dropdown-style.js';
 
 export { computeModelDropdownStyle, resolveQuickSdkDropdownOptions };
-import { isInsufficientCapacityError } from '../upload-error.js';
+import { isHttpFileRelayDisabledError, isInsufficientCapacityError } from '../upload-error.js';
 import { MobileDpad, DPAD_ARROW_SEQUENCES } from './MobileDpad.js';
 import { P2pConfigPanel, buildP2pWorkflowLaunchEnvelopeFromConfig } from './P2pConfigPanel.js';
 import { useExecutionRouting } from '../hooks/useExecutionRouting.js';
@@ -13068,6 +13068,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           errorMessage = t('upload.insufficient_capacity');
         } else if (body.includes('daemon_offline')) {
           errorMessage = t('upload.daemon_offline');
+        } else if (isHttpFileRelayDisabledError(err)) {
+          errorMessage = t('upload.http_file_relay_disabled');
+          retryable = false;
+          persistAbortController.abort();
+          void deletePendingUpload(clientUploadId);
         } else if (body.includes('file_too_large')) {
           errorMessage = t('upload.file_too_large', { max: MAX_UPLOAD_SIZE_MB });
           retryable = false;

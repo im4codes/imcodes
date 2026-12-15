@@ -84,6 +84,7 @@ import {
   type DocShareBrowseEntry,
   type SharedWithMeDocItem,
 } from '../api.js';
+import { isHttpFileRelayDisabledError } from '../upload-error.js';
 import { DocShareDialog, ExternalDocShareSpace } from './DocShareDialog.js';
 import {
   downloadPreviewWithDirectFallback,
@@ -2873,7 +2874,8 @@ export function FileBrowser({
           failDownloadTransfer(transfer.id, canceled);
           if (canceled) return;
           if (mountedRef.current) {
-            if (msg.includes('daemon_offline') || msg.includes('503')) setDownloadError(t('upload.daemon_offline'));
+            if (isHttpFileRelayDisabledError(failure)) setDownloadError(t('upload.http_file_relay_disabled'));
+            else if (msg.includes('daemon_offline') || msg.includes('503')) setDownloadError(t('upload.daemon_offline'));
             else if (staleHandle) setDownloadError(t('upload.download_expired'));
             else if (msg.includes('504') || msg.includes('timeout')) setDownloadError(t('upload.download_timeout'));
             else setDownloadError(t('upload.download_failed'));

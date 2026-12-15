@@ -2664,7 +2664,8 @@
     "download_error_with_attempts": "{{message}} — Tried: {{locations}}",
     "download_resolved_to": "Resolved to {{path}}",
     "download_resolved_multiple": "Resolved to {{path}} (newest of {{count}} matches)",
-    "daemon_offline": "Daemon is offline"
+    "daemon_offline": "Daemon is offline",
+    "http_file_relay_disabled": "HTTP file relay is disabled on this server. Use direct peer-to-peer connection or relay storage instead."
   },
   "settings": {
     "title": "Settings",

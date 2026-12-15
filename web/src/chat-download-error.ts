@@ -1,5 +1,5 @@
 import { FS_READ_ERROR_CODES } from '@shared/fs-read-error-codes.js';
-import { FILE_PATH_HANDLE_ERROR } from '@shared/transport/file-transfer.js';
+import { FILE_PATH_HANDLE_ERROR, FILE_TRANSFER_HTTP_RELAY_ERROR } from '@shared/transport/file-transfer.js';
 
 type Translate = (key: string, options?: Record<string, unknown>) => string;
 
@@ -24,6 +24,7 @@ export function localizeChatDownloadError(
   options: { pathRequest?: boolean } = {},
 ): string {
   const message = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  if (message.includes(FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED)) return t('upload.http_file_relay_disabled');
   if (message.includes('daemon_offline') || message.includes('503')) return t('upload.daemon_offline');
   if (
     message.includes(FS_READ_ERROR_CODES.FORBIDDEN_PATH)

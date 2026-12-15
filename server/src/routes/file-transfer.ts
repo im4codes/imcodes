@@ -33,7 +33,7 @@ import { AUTH_IDENTITY_ERRORS } from '../../../shared/auth-identity.js';
 import { ACCEPT_ENCODING_HEADER } from '../../../shared/http-header-names.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { Hono, type Context } from 'hono';
-import type { Env } from '../env.js';
+import { isHttpFileRelayEnabled, type Env } from '../env.js';
 import { requireAuth, resolveAuthOutcomeFresh } from '../security/authorization.js';
 import { isRequestAccountWebSessionRevoked } from '../services/remote-desktop-account-auth.js';
 import { resolveHttpShareAccess, resolveHttpShareAccessForCoveredSession, resolveServerMemberAccessOrShareDeny } from './share-http-auth.js';
@@ -56,6 +56,7 @@ import {
   FILE_TRANSFER_RELAY_HEADER,
   FILE_TRANSFER_RESUMABLE_UPLOAD_FIELD,
   FILE_TRANSFER_RESUMABLE_UPLOAD_ERROR,
+  FILE_TRANSFER_HTTP_RELAY_ERROR,
   FILE_TRANSFER_DOWNLOAD_RESUME,
   formatFileTransferContentRange,
   parseFileTransferRangeRequest,
@@ -1634,6 +1635,9 @@ fileTransferRoutes.post('/:id/machine-direct-fetch', async (c) => {
 });
 
 fileTransferRoutes.post('/:id/upload', async (c) => {
+  if (!isHttpFileRelayEnabled(c.env)) {
+    return c.json({ error: FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED }, 403);
+  }
   const userId = c.get('userId' as never) as string;
   const serverId = c.req.param('id')!;
 
@@ -2079,6 +2083,9 @@ fileTransferRoutes.delete('/:id/uploads/:attachmentId', async (c) => {
 // Generate a one-time token for downloading without cookies (iOS native app).
 
 fileTransferRoutes.post('/:id/uploads/:attachmentId/download-token', async (c) => {
+  if (!isHttpFileRelayEnabled(c.env)) {
+    return c.json({ error: FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED }, 403);
+  }
   const userId = c.get('userId' as never) as string;
   const serverId = c.req.param('id')!;
   const attachmentId = c.req.param('attachmentId')!;
@@ -2140,6 +2147,9 @@ fileTransferRoutes.get('/:id/uploads/:attachmentId/download', async (c) => {
   const tokenAttachmentId = c.get('tokenAttachmentId' as never) as string | undefined;
   if (tokenServerId && (tokenServerId !== serverId || tokenAttachmentId !== attachmentId)) {
     return c.json({ error: 'token_resource_mismatch' }, 403);
+  }
+  if (!isHttpFileRelayEnabled(c.env)) {
+    return c.json({ error: FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED }, 403);
   }
 
   const controlledGate = await authorizeControlledFileTarget(

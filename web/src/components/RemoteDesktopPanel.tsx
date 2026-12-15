@@ -47,6 +47,7 @@ import {
 } from '../remote-desktop-coords.js';
 import { WINDOW_DRAGGING_CLASS } from './window-drag.js';
 import { downloadAttachment, getApiBaseUrl, resolveExplicitTargetAccountScope } from '../api.js';
+import { isHttpFileRelayDisabledError } from '../upload-error.js';
 import { isElectronPcApp } from '../desktop-notifications.js';
 import { isNative } from '../native.js';
 import { getPcAppBridge, isPcAppDesktop } from '../native-platform.js';
@@ -3776,7 +3777,11 @@ export function RemoteDesktopPanel({
         return;
       }
       updateTransfer(id, { status: 'error' });
-      setTransferError(t('remote_desktop.file_transfer_failed'));
+      setTransferError(
+        isHttpFileRelayDisabledError(error)
+          ? t('upload.http_file_relay_disabled')
+          : t('remote_desktop.file_transfer_failed'),
+      );
     } finally {
       transferControllersRef.current.delete(id);
     }
@@ -4109,7 +4114,11 @@ export function RemoteDesktopPanel({
         return;
       }
       updateTransfer(id, { status: 'error' });
-      setTransferError(t('remote_desktop.file_transfer_failed'));
+      setTransferError(
+        isHttpFileRelayDisabledError(error)
+          ? t('upload.http_file_relay_disabled')
+          : t('remote_desktop.file_transfer_failed'),
+      );
     } finally {
       transferControllersRef.current.delete(id);
     }

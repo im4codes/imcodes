@@ -227,6 +227,12 @@ export const FILE_TRANSFER_RESUMABLE_UPLOAD_ERROR = {
   EXPIRED: 'upload_expired',
 } as const;
 
+export const FILE_TRANSFER_HTTP_RELAY_ENV = 'FILE_TRANSFER_HTTP_RELAY_ENABLED' as const;
+
+export const FILE_TRANSFER_HTTP_RELAY_ERROR = {
+  DISABLED: 'http_file_relay_disabled',
+} as const;
+
 export const FILE_TRANSFER_DOWNLOAD_RESUME = {
   MAX_ATTEMPTS_WITHOUT_PROGRESS: 4,
   MAX_RESUMES: 40,
