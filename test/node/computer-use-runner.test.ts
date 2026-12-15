@@ -11,6 +11,7 @@ import {
   browserAutomationEndpointForTest,
   browserAttachEndpointForTest,
   browserLaunchArgsForTest,
+  buildMacosBrowserLaunchCommandForTest,
   browserCdpExceptionMessageForTest,
   browserSelectorScriptForTest,
   browserSnapshotPayloadForTest,
@@ -31,8 +32,13 @@ import {
   resolveOpenComputerUseBinaryForCurrentProcessForTest,
   resolveOpenComputerUseBinaryForTest,
   selectOpenComputerUseBinaryForTest,
+  verifyMacosBrowserBinaryForTest,
   verifyOpenComputerUseBinaryForLaunchForTest,
 } from '../../src/node/computer-use-runner.js';
+import {
+  buildBrowserUserAgentMetadata,
+  findTrustedMacosBrowserSpec,
+} from '../../shared/browser-cdp-config.js';
 
 describe('computer use runner open-computer-use CLI', () => {
   it('bounds accessibility state by default and reports the exact omitted node count', () => {
@@ -1063,11 +1069,117 @@ describe('computer use runner open-computer-use CLI', () => {
     expect(call).not.toHaveBeenCalled();
   });
 
-  it('drops the navigator.webdriver automation tell on every platform', () => {
+  it('passes --disable-blink-features=AutomationControlled on all platforms', () => {
     for (const platform of ['linux', 'darwin', 'win32'] as const) {
-      expect(browserLaunchArgsForTest('/tmp/profile', {}, platform, {}, 1234))
-        .toContain('--disable-blink-features=AutomationControlled');
+      const args = browserLaunchArgsForTest('/tmp/profile', {}, platform, {}, 1234);
+      expect(args).toContain('--disable-blink-features=AutomationControlled');
     }
+  });
+
+  it('builds structured Client Hints userAgentMetadata without HeadlessChrome', () => {
+    const normalized = normalizeBrowserUserAgent(
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/131.0.6778.86 Safari/537.36',
+    );
+    expect(normalized).not.toContain('HeadlessChrome');
+    const meta = buildBrowserUserAgentMetadata(normalized, 'arm64');
+    expect(meta).toEqual({
+      brands: [
+        { brand: 'Chromium', version: '131' },
+        { brand: 'Google Chrome', version: '131' },
+        { brand: 'Not_A Brand', version: '24' },
+      ],
+      fullVersionList: [
+        { brand: 'Chromium', version: '131.0.6778.86' },
+        { brand: 'Google Chrome', version: '131.0.6778.86' },
+        { brand: 'Not_A Brand', version: '24.0.0.0' },
+      ],
+      platform: 'macOS',
+      platformVersion: '15.0.0',
+      architecture: 'arm',
+      model: '',
+      mobile: false,
+      bitness: '64',
+      wow64: false,
+    });
+    expect(buildBrowserUserAgentMetadata('CustomAgent/1.0')).toBeUndefined();
+  });
+
+  it('validates macOS disclaimed browser whitelist and builds RootAqua/NonRoot launch specs', async () => {
+    const chrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+    const trampoline = '/Library/Application Support/imcodes-node/imcodes-node-macos';
+    expect(findTrustedMacosBrowserSpec(chrome)?.bundleId).toBe('com.google.Chrome');
+    expect(findTrustedMacosBrowserSpec('/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge')?.teamId).toBe('UBF8T346G9');
+    expect(findTrustedMacosBrowserSpec('/Applications/Chromium.app/Contents/MacOS/Chromium')?.bundleId).toBe('org.chromium.Chromium');
+    expect(findTrustedMacosBrowserSpec('/tmp/Google Chrome')).toBeNull();
+    expect(findTrustedMacosBrowserSpec('/Applications/Google Chrome.app/Contents/MacOS/../../MacOS/Google Chrome')).toBeNull();
+
+    await expect(verifyMacosBrowserBinaryForTest(chrome, {
+      pathHasNoSymlinks: async () => true,
+      isExecutable: async () => true,
+      verifySignature: async () => true,
+    })).resolves.toBe(true);
+    await expect(verifyMacosBrowserBinaryForTest(chrome, {
+      pathHasNoSymlinks: async () => false,
+      isExecutable: async () => true,
+      verifySignature: async () => true,
+    })).resolves.toBe(false);
+    await expect(verifyMacosBrowserBinaryForTest('/tmp/custom-chrome', {
+      pathHasNoSymlinks: async () => true,
+      isExecutable: async () => true,
+      verifySignature: async () => true,
+    })).resolves.toBe(false);
+
+    const launchArgs = ['--remote-debugging-port=9222', 'about:blank'];
+    const rootSpec = await buildMacosBrowserLaunchCommandForTest({
+      browser: chrome,
+      launchArgs,
+      uid: 0,
+      aquaUser: { name: 'k', uid: 501, gid: 20, home: '/Users/k', tempDir: '/var/folders/tmp' },
+      trampoline,
+      securityDeps: {
+        pathHasNoSymlinks: async () => true,
+        isExecutable: async () => true,
+        verifySignature: async () => true,
+      },
+    });
+    expect(rootSpec.command).toBe('/bin/launchctl');
+    expect(rootSpec.args).toContain('--internal-spawn-disclaimed');
+    expect(rootSpec.args.slice(-5)).toEqual([
+      trampoline,
+      '--internal-spawn-disclaimed',
+      chrome,
+      '--remote-debugging-port=9222',
+      'about:blank',
+    ]);
+
+    const userSpec = await buildMacosBrowserLaunchCommandForTest({
+      browser: chrome,
+      launchArgs,
+      uid: 501,
+      trampoline,
+      securityDeps: {
+        pathHasNoSymlinks: async () => true,
+        isExecutable: async () => true,
+        verifySignature: async () => true,
+      },
+    });
+    expect(userSpec.command).toBe(trampoline);
+    expect(userSpec.args).toEqual(['--internal-spawn-disclaimed', chrome, ...launchArgs]);
+
+    // Untrusted browser path must NEVER be wrapped by --internal-spawn-disclaimed.
+    const untrustedSpec = await buildMacosBrowserLaunchCommandForTest({
+      browser: '/tmp/untrusted-browser',
+      launchArgs,
+      uid: 501,
+      trampoline,
+      securityDeps: {
+        pathHasNoSymlinks: async () => true,
+        isExecutable: async () => true,
+        verifySignature: async () => true,
+      },
+    });
+    expect(untrustedSpec.command).toBe('/tmp/untrusted-browser');
+    expect(untrustedSpec.args).not.toContain('--internal-spawn-disclaimed');
   });
 
   it('pins an explicit user agent at launch, normalized, so no target can miss it', () => {
@@ -2339,6 +2451,7 @@ done
         timeoutMs: 2_000,
       });
       expect(recovered.ok).toBe(true);
+      expect(cdpMethods).not.toContain('Runtime.enable');
       expect(openClients()).toHaveLength(1);
       await runComputerUseTool({ correlationId: 'corr_cdp_recover_close', tool: 'browser_close', arguments: {}, timeoutMs: 2_000 });
       await vi.waitFor(() => expect(openClients()).toHaveLength(0), { timeout: 500 });
@@ -2347,6 +2460,127 @@ done
       for (const client of wss.clients) client.terminate();
       wss.close();
       server.close();
+    }
+  });
+
+  it('opens blank target, configures userAgentMetadata before navigate, skips Runtime.enable, and falls back when userAgentMetadata fails', async () => {
+    const http = await import('node:http');
+    const { WebSocketServer } = await import('ws');
+    const { runComputerUseTool, closeComputerUseRuntimeForProcessExit } = await import('../../src/node/computer-use-runner.js');
+
+    const newTargetUrls: string[] = [];
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const server = http.createServer((req, res) => {
+      if (req.url === '/json/version') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ 'User-Agent': 'HeadlessChrome/130.0.0.0' }));
+        return;
+      }
+      if (req.url?.startsWith('/json/new')) {
+        newTargetUrls.push(req.url);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${(server.address() as { port: number }).port}/devtools/page/new1`, id: 'new1' }));
+        return;
+      }
+      if (req.url?.startsWith('/json/close/')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({}));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const wss = new WebSocketServer({ noServer: true });
+    server.on('upgrade', (req, socket, head) => {
+      wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+    });
+    wss.on('connection', (ws) => {
+      ws.on('message', (raw) => {
+        const req = JSON.parse(String(raw)) as { id: number; method: string; params?: Record<string, unknown> };
+        const params = req.params ?? {};
+        calls.push({ method: req.method, params });
+        if (req.method === 'Emulation.setUserAgentOverride' && params.userAgentMetadata !== undefined) {
+          ws.send(JSON.stringify({ id: req.id, error: { code: -32602, message: 'userAgentMetadata not supported' } }));
+          return;
+        }
+        if (req.method === 'Page.navigate') {
+          ws.send(JSON.stringify({ id: req.id, result: { frameId: 'f1', loaderId: 'l1' } }));
+          ws.send(JSON.stringify({ method: 'Page.loadEventFired', params: { timestamp: 1 } }));
+          return;
+        }
+        if (req.method === 'Runtime.evaluate') {
+          const expr = String(params.expression ?? '');
+          const value = expr === 'navigator.userAgent'
+            ? 'Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36'
+            : expr === 'location.href'
+              ? 'about:blank'
+              : null;
+          ws.send(JSON.stringify({ id: req.id, result: { result: { value } } }));
+          return;
+        }
+        ws.send(JSON.stringify({ id: req.id, result: {} }));
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address() as { port: number };
+    try {
+      const openRes = await runComputerUseTool({
+        correlationId: 'corr_stealth_order',
+        tool: 'browser_open',
+        arguments: {
+          cdpEndpoint: `http://127.0.0.1:${addr.port}`,
+          url: 'https://example.test/target',
+          returnSnapshotAfter: false,
+        },
+        timeoutMs: 3_000,
+      });
+      expect(openRes.ok).toBe(true);
+      expect(newTargetUrls).toEqual(['/json/new?about%3Ablank']);
+      const methods = calls.map((c) => c.method);
+      expect(methods).not.toContain('Runtime.enable');
+      expect(methods).not.toContain('Page.addScriptToEvaluateOnNewDocument');
+      const pageEnableIdx = methods.indexOf('Page.enable');
+      const uaIdx = methods.indexOf('Emulation.setUserAgentOverride');
+      const navigateIdx = methods.indexOf('Page.navigate');
+      expect(pageEnableIdx).toBeGreaterThanOrEqual(0);
+      expect(uaIdx).toBeGreaterThan(pageEnableIdx);
+      expect(navigateIdx).toBeGreaterThan(uaIdx);
+      const uaCalls = calls.filter((c) => c.method === 'Emulation.setUserAgentOverride');
+      expect(uaCalls).toHaveLength(2);
+      expect(uaCalls[0]!.params.userAgentMetadata).toBeDefined();
+      expect(uaCalls[1]!.params.userAgentMetadata).toBeUndefined();
+      expect(String(uaCalls[1]!.params.userAgent)).not.toContain('HeadlessChrome');
+      await runComputerUseTool({ correlationId: 'corr_stealth_close', tool: 'browser_close', arguments: {}, timeoutMs: 2_000 });
+      await closeComputerUseRuntimeForProcessExit();
+    } finally {
+      for (const client of wss.clients) client.terminate();
+      wss.close();
+      server.close();
+    }
+  });
+
+  it('fails fast without waiting full CDP timeout when spawned browser process exits before CDP opens', async () => {
+    if (process.platform === 'win32') return;
+    const { runComputerUseTool, closeComputerUseRuntimeForProcessExit } = await import('../../src/node/computer-use-runner.js');
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-cu-fast-exit-'));
+    try {
+      const exe = join(dir, 'exit2.sh');
+      writeFileSync(exe, '#!/bin/sh\nexit 2\n', 'utf8');
+      chmodSync(exe, 0o755);
+      const t0 = Date.now();
+      const res = await runComputerUseTool({
+        correlationId: 'corr_fast_exit',
+        tool: 'browser_open',
+        arguments: { executablePath: exe, returnSnapshotAfter: false },
+        timeoutMs: 10_000,
+      });
+      expect(res.ok).toBe(false);
+      expect(res.error).toContain('browser_process_exited_before_cdp:code_2');
+      expect(Date.now() - t0).toBeLessThan(2_500);
+      await closeComputerUseRuntimeForProcessExit();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

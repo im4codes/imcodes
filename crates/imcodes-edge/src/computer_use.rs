@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::OwnedRwLockReadGuard;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
@@ -57,6 +57,137 @@ pub const MACOS_COMPUTER_USE_EXECUTABLE: &str = "OpenComputerUse";
 pub const MACOS_COMPUTER_USE_LEGACY_EXECUTABLE: &str = "OpenComputerUseLegacy";
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub const MACOS_SONOMA_DARWIN_MAJOR: u32 = 23;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+struct TrustedMacosBrowserSpec {
+    path: String,
+    bundle_id: String,
+    team_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserCdpConfig {
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    trusted_macos_browsers: Vec<TrustedMacosBrowserSpec>,
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn browser_cdp_config() -> &'static BrowserCdpConfig {
+    static CONFIG: OnceLock<BrowserCdpConfig> = OnceLock::new();
+    CONFIG.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../shared/browser-cdp-config.json"))
+            .expect("valid shared/browser-cdp-config.json")
+    })
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn trusted_macos_browser_specs() -> &'static [TrustedMacosBrowserSpec] {
+    &browser_cdp_config().trusted_macos_browsers
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn find_trusted_macos_browser_spec(binary: &Path) -> Option<&'static TrustedMacosBrowserSpec> {
+    use std::path::Component;
+    if !binary.is_absolute() {
+        return None;
+    }
+    let raw = binary.to_str()?;
+    if raw.contains('\0')
+        || binary
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return None;
+    }
+    trusted_macos_browser_specs()
+        .iter()
+        .find(|spec| spec.path == raw)
+}
+
+fn extract_ua_token_version<'a>(user_agent: &'a str, prefix: &str) -> Option<&'a str> {
+    let idx = user_agent.find(prefix)?;
+    let rest = &user_agent[idx + prefix.len()..];
+    let len = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_digit() || *b == b'.')
+        .count();
+    let ver = &rest[..len];
+    let valid = !ver.is_empty()
+        && ver.as_bytes()[0].is_ascii_digit()
+        && !ver.ends_with('.')
+        && !ver.contains("..");
+    valid.then_some(ver)
+}
+
+pub fn build_browser_user_agent_metadata(user_agent: &str) -> Option<Value> {
+    let chrome_full = extract_ua_token_version(user_agent, "Chrome/");
+    let edge_full = extract_ua_token_version(user_agent, "Edg/");
+    if chrome_full.is_none() && edge_full.is_none() {
+        return None;
+    }
+    let primary_full = edge_full.or(chrome_full).unwrap_or("131.0.0.0");
+    let chrome_full_resolved = chrome_full.unwrap_or(primary_full);
+    let primary_major = primary_full.split('.').next().filter(|s| !s.is_empty()).unwrap_or("131");
+    let chrome_major = chrome_full_resolved
+        .split('.')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(primary_major);
+    let primary_brand = if edge_full.is_some() {
+        "Microsoft Edge"
+    } else {
+        "Google Chrome"
+    };
+
+    let is_android = user_agent.contains("Android");
+    let is_windows = user_agent.contains("Windows");
+    let is_mac = user_agent.contains("Macintosh") || user_agent.contains("Mac OS X");
+    let (platform, platform_version) = if is_android {
+        ("Android", "14.0.0")
+    } else if is_windows {
+        ("Windows", "10.0.0")
+    } else if is_mac {
+        ("macOS", "15.0.0")
+    } else {
+        ("Linux", "")
+    };
+
+    let architecture = if is_windows {
+        let lower = user_agent.to_ascii_lowercase();
+        if lower.contains("arm") || lower.contains("aarch64") {
+            "arm"
+        } else {
+            "x86"
+        }
+    } else if is_android || matches!(std::env::consts::ARCH, "aarch64" | "arm") {
+        "arm"
+    } else {
+        "x86"
+    };
+
+    Some(json!({
+        "brands": [
+            { "brand": "Chromium", "version": chrome_major },
+            { "brand": primary_brand, "version": primary_major },
+            { "brand": "Not_A Brand", "version": "24" }
+        ],
+        "fullVersionList": [
+            { "brand": "Chromium", "version": chrome_full_resolved },
+            { "brand": primary_brand, "version": primary_full },
+            { "brand": "Not_A Brand", "version": "24.0.0.0" }
+        ],
+        "platform": platform,
+        "platformVersion": platform_version,
+        "architecture": architecture,
+        "model": "",
+        "mobile": is_android && user_agent.contains("Mobile"),
+        "bitness": "64",
+        "wow64": false
+    }))
+}
 
 pub const COMPUTER_USE_TOOLS: &[&str] = &[
     "list_apps",
@@ -4923,6 +5054,61 @@ enum CdpCommand {
     },
 }
 
+async fn apply_cdp_user_agent_override(
+    client: &CdpClient,
+    ua: &str,
+    ua_meta: Option<&Value>,
+    timeout_dur: Duration,
+) -> Result<(), String> {
+    if ua.is_empty() {
+        return Ok(());
+    }
+    let mut params = Map::new();
+    params.insert("userAgent".to_string(), json!(ua));
+    if let Some(meta) = ua_meta {
+        params.insert("userAgentMetadata".to_string(), meta.clone());
+    }
+    let primary_res = client
+        .call(
+            "Emulation.setUserAgentOverride",
+            Value::Object(params),
+            timeout_dur,
+        )
+        .await;
+    if primary_res.is_ok() {
+        return Ok(());
+    }
+    let primary_err = primary_res.err().unwrap_or_default();
+    if primary_err.contains("timeout") || primary_err.contains("closed") {
+        return Err(primary_err);
+    }
+    if ua_meta.is_some() {
+        let retry_res = client
+            .call(
+                "Emulation.setUserAgentOverride",
+                json!({ "userAgent": ua }),
+                timeout_dur,
+            )
+            .await;
+        if retry_res.is_ok() {
+            return Ok(());
+        }
+        if let Err(err) = retry_res {
+            if err.contains("timeout") || err.contains("closed") {
+                return Err(err);
+            }
+        }
+    }
+    client
+        .call(
+            "Network.setUserAgentOverride",
+            json!({ "userAgent": ua }),
+            timeout_dur,
+        )
+        .await
+        .map(|_| ())
+}
+
 impl CdpClient {
     async fn connect(ws_url: &str, timeout_dur: Duration) -> Result<Self, String> {
         let (ws_stream, _) = tokio::time::timeout(
@@ -4988,15 +5174,17 @@ impl CdpClient {
                                         }
                                     }
                                 } else if let Some(method) = val.get("method").and_then(|v| v.as_str()) {
-                                    let mut remaining = Vec::with_capacity(waiters.len());
-                                    for (w_method, tx) in waiters.drain(..) {
-                                        if w_method == method {
-                                            let _ = tx.send(());
-                                        } else {
-                                            remaining.push((w_method, tx));
+                                    if val.get("sessionId").is_none() {
+                                        let mut remaining = Vec::with_capacity(waiters.len());
+                                        for (w_method, tx) in waiters.drain(..) {
+                                            if w_method == method {
+                                                let _ = tx.send(());
+                                            } else {
+                                                remaining.push((w_method, tx));
+                                            }
                                         }
+                                        waiters = remaining;
                                     }
-                                    waiters = remaining;
                                 }
                             }
                             Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
@@ -5043,6 +5231,41 @@ impl CdpClient {
     fn close(self) {
         self.reader_task.abort();
     }
+}
+
+async fn remove_browser_profile_dir_retry(dir: &Path, deadline: Option<Instant>) -> Result<(), String> {
+    let mut last_err = None;
+    for attempt in 0..6 {
+        let res = match deadline {
+            Some(dl) => {
+                match tokio::time::timeout_at(tokio::time::Instant::from_std(dl), tokio::fs::remove_dir_all(dir)).await {
+                    Ok(inner) => inner,
+                    Err(_) => return Err("browser_timeout".to_string()),
+                }
+            }
+            None => tokio::fs::remove_dir_all(dir).await,
+        };
+        match res {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 5 {
+                    let sleep_dur = match deadline {
+                        Some(dl) => remaining_until(dl).min(Duration::from_millis(50)),
+                        None => Duration::from_millis(50),
+                    };
+                    if sleep_dur.is_zero() {
+                        break;
+                    }
+                    tokio::time::sleep(sleep_dur).await;
+                }
+            }
+        }
+    }
+    Err(last_err
+        .map(|e| format!("browser_profile_cleanup_failed:{e}"))
+        .unwrap_or_else(|| "browser_profile_cleanup_failed".to_string()))
 }
 
 struct BrowserCleanupState {
@@ -5112,7 +5335,7 @@ impl BrowserCleanupState {
         self.created_target_id = None;
         self.cdp_http_endpoint = None;
         if let Some(dir) = self.user_data_dir.take() {
-            let _ = tokio::fs::remove_dir_all(dir).await;
+            let _ = remove_browser_profile_dir_retry(&dir, None).await;
         }
     }
 
@@ -5255,15 +5478,11 @@ impl BrowserController {
             handle.kill();
         }
         if let Some(dir) = self.user_data_dir.take() {
-            if tokio::time::timeout_at(
-                tokio::time::Instant::from_std(deadline),
-                tokio::fs::remove_dir_all(&dir),
-            )
-            .await
-            .is_err()
-            {
-                self.user_data_dir = Some(dir);
-                return Err(("browser_timeout".to_string(), true));
+            if let Err(err) = remove_browser_profile_dir_retry(&dir, Some(deadline)).await {
+                if err == "browser_timeout" {
+                    self.user_data_dir = Some(dir);
+                    return Err(("browser_timeout".to_string(), true));
+                }
             }
         }
         Ok(())
@@ -5531,8 +5750,7 @@ impl BrowserController {
             let needs_page_target =
                 matches!(scheme, "http" | "https") || parsed.path().contains("/devtools/browser/");
             let (ws_url, created_target_id) = if needs_page_target {
-                let target_url = optional_nonempty_str(args, "url").unwrap_or("about:blank");
-                new_page_target(&http, &base, target_url, deadline).await?
+                new_page_target(&http, &base, "about:blank", deadline).await?
             } else {
                 (cdp_endpoint.to_string(), None)
             };
@@ -5540,7 +5758,8 @@ impl BrowserController {
             // cancellation or post-create errors never orphan the newly opened browser tab.
             self.cdp_http_endpoint = Some(base);
             self.created_target_id = created_target_id;
-            let client = match connect_and_configure_page(&ws_url, args, &version_ua, deadline).await {
+            let client = match connect_and_configure_page(&ws_url, args, &version_ua, deadline).await
+            {
                 Ok(c) => c,
                 Err(e) => {
                     let state = self.take_cleanup_state();
@@ -5641,13 +5860,11 @@ impl BrowserController {
         let base = format!("http://127.0.0.1:{port}");
         let setup_res = async {
             let version_ua = wait_for_cdp(&http, &base, self.child.as_mut(), deadline).await?;
-            let target_url = optional_nonempty_str(args, "url").unwrap_or("about:blank");
             let (ws_url, created_target_id) =
-                new_page_target(&http, &base, target_url, deadline).await?;
+                new_page_target(&http, &base, "about:blank", deadline).await?;
             self.cdp_http_endpoint = Some(base.clone());
             self.created_target_id = created_target_id;
-            let client = connect_and_configure_page(&ws_url, args, &version_ua, deadline).await?;
-            Ok::<CdpClient, String>(client)
+            connect_and_configure_page(&ws_url, args, &version_ua, deadline).await
         }
         .await;
 
@@ -6205,13 +6422,6 @@ async fn connect_and_configure_page(
             remaining_until(deadline).min(Duration::from_secs(30)),
         )
         .await;
-    let _ = client
-        .call(
-            "Runtime.enable",
-            json!({}),
-            remaining_until(deadline).min(Duration::from_secs(30)),
-        )
-        .await;
 
     let explicit_ua = optional_nonempty_str(args, "userAgent").map(ToString::to_string);
     let source_ua = match explicit_ua {
@@ -6229,22 +6439,14 @@ async fn connect_and_configure_page(
     };
     let ua = normalize_browser_user_agent(&source_ua);
     if !ua.is_empty() {
-        let override_res = client
-            .call(
-                "Emulation.setUserAgentOverride",
-                json!({ "userAgent": ua }),
-                remaining_until(deadline).min(Duration::from_secs(15)),
-            )
-            .await;
-        if override_res.is_err() {
-            let _ = client
-                .call(
-                    "Network.setUserAgentOverride",
-                    json!({ "userAgent": ua }),
-                    remaining_until(deadline).min(Duration::from_secs(15)),
-                )
-                .await;
-        }
+        let ua_meta = build_browser_user_agent_metadata(&ua);
+        let _ = apply_cdp_user_agent_override(
+            &client,
+            &ua,
+            ua_meta.as_ref(),
+            remaining_until(deadline).min(Duration::from_secs(15)),
+        )
+        .await;
     }
     Ok(client)
 }
@@ -6693,37 +6895,24 @@ async fn spawn_browser_process(
                 .map_err(ToString::to_string)?,
         };
         let launch_args = build_browser_launch_args_for_display(user_data_dir, args, false, true, port);
-        match identity {
-            MacosExecutionIdentity::RootAqua(aqua) => {
-                use crate::remote_desktop::ipc::{MACOS_ENV_PATH, MACOS_LAUNCHCTL_PATH, MACOS_SUDO_PATH};
-                let mut cmd = tokio::process::Command::new(MACOS_LAUNCHCTL_PATH);
-                cmd.args([
-                    "asuser",
-                    &aqua.uid.to_string(),
-                    MACOS_SUDO_PATH,
-                    "-n",
-                    "-u",
-                    &aqua.name,
-                    MACOS_ENV_PATH,
-                    &format!("HOME={}", aqua.home),
-                    &format!("TMPDIR={}", aqua.temp_dir),
-                    &browser_exe.to_string_lossy(),
-                ]);
-                cmd.args(&launch_args)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                apply_unix_pgid_and_drop(&mut cmd, None);
-                let child = cmd
-                    .spawn()
-                    .map_err(|e| format!("browser_spawn_failed:{e}"))?;
-                let pid = child.id().unwrap_or(0);
-                return Ok(SpawnedBrowserHandle::TokioChild { child, pid });
-            }
-            MacosExecutionIdentity::NonRootCurrentUser => {}
-        }
-        let mut cmd = tokio::process::Command::new(browser_exe);
-        cmd.args(&launch_args)
+        let target = match identity {
+            MacosExecutionIdentity::RootAqua(aqua) => MacosOcuSpawnTarget::RootAqua {
+                uid: aqua.uid,
+                name: aqua.name,
+                home: aqua.home,
+                temp_dir: aqua.temp_dir,
+            },
+            MacosExecutionIdentity::NonRootCurrentUser => MacosOcuSpawnTarget::NonRootCurrentUser,
+        };
+        let trampoline = resolve_accessible_disclaimed_trampoline(browser_exe, &target);
+        let (prog, prog_args) = build_macos_browser_spawn_command_spec(
+            &target,
+            browser_exe,
+            &launch_args,
+            trampoline.as_deref(),
+        );
+        let mut cmd = tokio::process::Command::new(prog);
+        cmd.args(prog_args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -6732,7 +6921,7 @@ async fn spawn_browser_process(
             .spawn()
             .map_err(|e| format!("browser_spawn_failed:{e}"))?;
         let pid = child.id().unwrap_or(0);
-        Ok(SpawnedBrowserHandle::TokioChild { child, pid })
+        return Ok(SpawnedBrowserHandle::TokioChild { child, pid });
     }
 
     #[cfg(windows)]
@@ -6945,13 +7134,63 @@ where
     None
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[allow(dead_code)]
+fn verify_macos_disclaimed_browser_candidate_with<FNoSymlink, FExec, FVerifySig>(
+    candidate: &Path,
+    no_symlink_components: FNoSymlink,
+    is_exec: FExec,
+    verify_sig: FVerifySig,
+) -> Option<PathBuf>
+where
+    FNoSymlink: Fn(&Path) -> bool,
+    FExec: Fn(&Path) -> bool,
+    FVerifySig: Fn(&Path, &TrustedMacosBrowserSpec) -> bool,
+{
+    let spec = find_trusted_macos_browser_spec(candidate)?;
+    if !no_symlink_components(candidate) || !is_exec(candidate) {
+        return None;
+    }
+    if !verify_sig(candidate, spec) {
+        return None;
+    }
+    Some(candidate.to_path_buf())
+}
+
+#[cfg(target_os = "macos")]
+fn path_has_no_symlink_components(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let mut cur = PathBuf::new();
+    let components: Vec<_> = path.components().collect();
+    for (idx, comp) in components.iter().enumerate() {
+        cur.push(comp.as_os_str());
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+        let is_last = idx + 1 == components.len();
+        if is_last {
+            if !meta.file_type().is_file() {
+                return false;
+            }
+        } else if !meta.file_type().is_dir() {
+            return false;
+        }
+    }
+    std::fs::canonicalize(path).ok().as_deref() == Some(path)
+}
+
 #[cfg(target_os = "macos")]
 fn verify_macos_candidate(candidate: &Path, darwin_release: Option<&str>) -> Option<PathBuf> {
     use crate::remote_desktop::ipc::{
         verify_macos_responsible_app_identity_with, MacosResponsibleAppVerifier,
         RealMacosResponsibleAppVerifier,
     };
-    verify_macos_candidate_with(
+    if let Some(ocu_path) = verify_macos_candidate_with(
         candidate,
         darwin_release,
         |app_bundle| {
@@ -6976,6 +7215,38 @@ fn verify_macos_candidate(candidate: &Path, darwin_release: Option<&str>) -> Opt
         },
         macos_aidesk_bundle_has_required_helper,
         is_executable_file,
+    ) {
+        return Some(ocu_path);
+    }
+
+    verify_macos_disclaimed_browser_candidate_with(
+        candidate,
+        path_has_no_symlink_components,
+        is_executable_file,
+        |bin, spec| {
+            let expected_req = match spec.team_id.as_deref() {
+                Some(team_id) => {
+                    crate::remote_desktop::artifact::apple_designated_requirement(
+                        &spec.bundle_id,
+                        team_id,
+                    )
+                }
+                None => format!(
+                    "identifier {}",
+                    if spec.bundle_id.chars().all(|c| c.is_ascii_alphanumeric()) {
+                        spec.bundle_id.clone()
+                    } else {
+                        format!("\"{}\"", spec.bundle_id)
+                    }
+                ),
+            };
+            crate::remote_desktop::artifact::verify_macos_executable_signature(
+                bin,
+                spec.team_id.as_deref(),
+                &expected_req,
+            )
+            .is_ok()
+        },
     )
 }
 
@@ -8557,6 +8828,18 @@ fn is_macos_disclaimed_ocu_target(binary: &Path) -> bool {
 
 #[cfg(any(target_os = "macos", test))]
 #[allow(dead_code)]
+fn is_macos_disclaimed_browser_target(binary: &Path) -> bool {
+    find_trusted_macos_browser_spec(binary).is_some()
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[allow(dead_code)]
+fn is_macos_disclaimed_target(binary: &Path) -> bool {
+    is_macos_disclaimed_ocu_target(binary) || is_macos_disclaimed_browser_target(binary)
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[allow(dead_code)]
 pub fn validate_disclaimed_macos_spawn_args_with<FVerify>(
     args: &[String],
     verify_binary: FVerify,
@@ -8661,9 +8944,10 @@ enum MacosOcuSpawnTarget {
 
 #[cfg(any(target_os = "macos", test))]
 #[allow(dead_code)]
-fn build_macos_ocu_spawn_command_spec(
+fn build_macos_disclaimed_spawn_command_spec(
     target: &MacosOcuSpawnTarget,
     binary: &Path,
+    child_args: &[String],
     trampoline_exe: Option<&Path>,
 ) -> (PathBuf, Vec<String>) {
     let binary_str = binary.to_string_lossy().into_owned();
@@ -8691,24 +8975,47 @@ fn build_macos_ocu_spawn_command_spec(
                 args.push(INTERNAL_SPAWN_DISCLAIMED_FLAG.to_string());
             }
             args.push(binary_str);
-            args.push("mcp".to_string());
+            args.extend(child_args.iter().cloned());
             (PathBuf::from("/bin/launchctl"), args)
         }
         MacosOcuSpawnTarget::NonRootCurrentUser => {
             if let Some(trampoline) = trampoline_exe {
-                (
-                    trampoline.to_path_buf(),
-                    vec![
-                        INTERNAL_SPAWN_DISCLAIMED_FLAG.to_string(),
-                        binary_str,
-                        "mcp".to_string(),
-                    ],
-                )
+                let mut args = Vec::with_capacity(2 + child_args.len());
+                args.push(INTERNAL_SPAWN_DISCLAIMED_FLAG.to_string());
+                args.push(binary_str);
+                args.extend(child_args.iter().cloned());
+                (trampoline.to_path_buf(), args)
             } else {
-                (binary.to_path_buf(), vec!["mcp".to_string()])
+                (binary.to_path_buf(), child_args.to_vec())
             }
         }
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[allow(dead_code)]
+fn build_macos_ocu_spawn_command_spec(
+    target: &MacosOcuSpawnTarget,
+    binary: &Path,
+    trampoline_exe: Option<&Path>,
+) -> (PathBuf, Vec<String>) {
+    build_macos_disclaimed_spawn_command_spec(
+        target,
+        binary,
+        &["mcp".to_string()],
+        trampoline_exe,
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[allow(dead_code)]
+fn build_macos_browser_spawn_command_spec(
+    target: &MacosOcuSpawnTarget,
+    binary: &Path,
+    launch_args: &[String],
+    trampoline_exe: Option<&Path>,
+) -> (PathBuf, Vec<String>) {
+    build_macos_disclaimed_spawn_command_spec(target, binary, launch_args, trampoline_exe)
 }
 
 #[cfg(target_os = "macos")]
@@ -8717,7 +9024,7 @@ fn resolve_accessible_disclaimed_trampoline(
     target: &MacosOcuSpawnTarget,
 ) -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt;
-    if cfg!(test) || !is_macos_disclaimed_ocu_target(binary) {
+    if cfg!(test) || !is_macos_disclaimed_target(binary) {
         return None;
     }
     let exe = std::env::current_exe().ok()?;
@@ -16512,6 +16819,226 @@ mod tests {
                 "mcp",
             ]
         );
+    }
+
+    #[test]
+    fn browser_launch_args_keeps_automation_controlled_and_builds_ua_metadata() {
+        let dir = Path::new("/tmp/test-browser-profile");
+        let empty = Map::new();
+        for (is_linux, has_display) in [(false, true), (true, true), (true, false)] {
+            let launch_args = build_browser_launch_args_for_display(dir, &empty, is_linux, has_display, 9222);
+            assert!(
+                launch_args
+                    .iter()
+                    .any(|a| a == "--disable-blink-features=AutomationControlled"),
+                "must retain --disable-blink-features=AutomationControlled: {launch_args:?}"
+            );
+        }
+
+        let normalized_ua = normalize_browser_user_agent(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/131.0.6778.86 Safari/537.36",
+        );
+        assert!(!normalized_ua.contains("HeadlessChrome"));
+        let meta = build_browser_user_agent_metadata(&normalized_ua).expect("chrome metadata");
+        assert_eq!(meta["platform"], json!("macOS"));
+        assert_eq!(meta["mobile"], json!(false));
+        assert_eq!(meta["bitness"], json!("64"));
+        let brands = meta["brands"].as_array().unwrap();
+        assert!(brands.iter().any(|b| b["brand"] == json!("Google Chrome") && b["version"] == json!("131")));
+        assert!(!meta.to_string().contains("HeadlessChrome"));
+
+        let edge_meta = build_browser_user_agent_metadata(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.2903.51",
+        )
+        .expect("edge metadata");
+        assert_eq!(edge_meta["platform"], json!("Windows"));
+        assert!(edge_meta["brands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["brand"] == json!("Microsoft Edge")));
+
+        assert!(build_browser_user_agent_metadata("CustomAgent/1.0").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_disclaimed_browser_whitelist_and_command_specs() {
+        let chrome = PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+        let edge = PathBuf::from("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge");
+        let chromium = PathBuf::from("/Applications/Chromium.app/Contents/MacOS/Chromium");
+        let trampoline = PathBuf::from("/Library/Application Support/imcodes-node/imcodes-node-macos");
+
+        assert!(is_macos_disclaimed_browser_target(&chrome));
+        assert!(is_macos_disclaimed_browser_target(&edge));
+        assert!(is_macos_disclaimed_browser_target(&chromium));
+        assert!(is_macos_disclaimed_target(&chrome));
+
+        // Reject untrusted /tmp, relative, traversal, symlink, or unsigned override paths.
+        assert!(!is_macos_disclaimed_browser_target(Path::new("/tmp/Google Chrome")));
+        assert!(!is_macos_disclaimed_browser_target(Path::new("Google Chrome")));
+        assert!(!is_macos_disclaimed_browser_target(Path::new(
+            "/Applications/Google Chrome.app/Contents/MacOS/../../MacOS/Google Chrome"
+        )));
+        assert!(!is_macos_disclaimed_browser_target(Path::new(
+            "/Users/k/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+        )));
+
+        assert!(verify_macos_disclaimed_browser_candidate_with(
+            &chrome,
+            |_| true,
+            |_| true,
+            |_, spec| spec.bundle_id == "com.google.Chrome" && spec.team_id.as_deref() == Some("EQHXZ8M8AV"),
+        )
+        .is_some());
+        assert!(verify_macos_disclaimed_browser_candidate_with(
+            &chrome,
+            |_| false, // symlink present
+            |_| true,
+            |_, _| true,
+        )
+        .is_none());
+        assert!(verify_macos_disclaimed_browser_candidate_with(
+            &chrome,
+            |_| true,
+            |_| true,
+            |_, _| false, // bad signature
+        )
+        .is_none());
+
+        let launch_args = vec![
+            "--remote-debugging-port=9222".to_string(),
+            "--no-first-run".to_string(),
+            "about:blank".to_string(),
+        ];
+        let root_target = MacosOcuSpawnTarget::RootAqua {
+            uid: 501,
+            name: "k".to_string(),
+            home: "/Users/k".to_string(),
+            temp_dir: "/var/folders/tmp".to_string(),
+        };
+        let (r_prog, r_args) = build_macos_browser_spawn_command_spec(
+            &root_target,
+            &chrome,
+            &launch_args,
+            Some(&trampoline),
+        );
+        assert_eq!(r_prog, PathBuf::from("/bin/launchctl"));
+        assert!(r_args.contains(&INTERNAL_SPAWN_DISCLAIMED_FLAG.to_string()));
+        assert!(r_args.ends_with(&[
+            "/Library/Application Support/imcodes-node/imcodes-node-macos".to_string(),
+            "--internal-spawn-disclaimed".to_string(),
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".to_string(),
+            "--remote-debugging-port=9222".to_string(),
+            "--no-first-run".to_string(),
+            "about:blank".to_string(),
+        ]));
+
+        let (nr_prog, nr_args) = build_macos_browser_spawn_command_spec(
+            &MacosOcuSpawnTarget::NonRootCurrentUser,
+            &chrome,
+            &launch_args,
+            Some(&trampoline),
+        );
+        assert_eq!(nr_prog, trampoline);
+        assert_eq!(nr_args[0], INTERNAL_SPAWN_DISCLAIMED_FLAG);
+        assert_eq!(nr_args[1], chrome.to_string_lossy());
+        assert_eq!(&nr_args[2..], launch_args.as_slice());
+    }
+
+    #[tokio::test]
+    async fn cdp_session_config_skips_runtime_enable_and_falls_back_without_metadata() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_url = format!("ws://127.0.0.1:{}/devtools/page/1", addr.port());
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+        let recorded_srv = Arc::clone(&recorded);
+
+        let srv = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let key = req
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("sec-websocket-key").then(|| v.trim().to_string())
+                })
+                .unwrap_or_default();
+            let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+            let hs = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            stream.write_all(hs.as_bytes()).await.unwrap();
+            let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                stream,
+                tokio_tungstenite::tungstenite::protocol::Role::Server,
+                None,
+            )
+            .await;
+            while let Some(Ok(msg)) = ws.next().await {
+                let Message::Text(txt) = msg else { continue };
+                let Ok(val) = serde_json::from_str::<Value>(&txt) else { continue };
+                let id = val["id"].as_u64().unwrap_or(0);
+                let method = val["method"].as_str().unwrap_or("").to_string();
+                let params = val["params"].clone();
+                recorded_srv.lock().unwrap().push((method.clone(), params.clone()));
+                if method == "Emulation.setUserAgentOverride" && params.get("userAgentMetadata").is_some() {
+                    let err_resp = json!({
+                        "id": id,
+                        "error": { "code": -32602, "message": "Invalid parameters: userAgentMetadata unsupported" }
+                    });
+                    let _ = ws.send(Message::Text(err_resp.to_string().into())).await;
+                    continue;
+                }
+                let result = if method == "Runtime.evaluate" {
+                    json!({ "result": { "value": null } })
+                } else {
+                    json!({})
+                };
+                if ws
+                    .send(Message::Text(json!({ "id": id, "result": result }).to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let empty = Map::new();
+        let client = connect_and_configure_page(
+            &ws_url,
+            &empty,
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/130.0.0.0 Safari/537.36",
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        client.close();
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+
+        let calls = recorded.lock().unwrap();
+        let methods: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
+        assert!(!methods.contains(&"Runtime.enable"), "must not unconditionally call Runtime.enable: {methods:?}");
+        let ua_calls: Vec<&Value> = calls
+            .iter()
+            .filter(|(m, _)| m == "Emulation.setUserAgentOverride")
+            .map(|(_, p)| p)
+            .collect();
+        assert_eq!(ua_calls.len(), 2);
+        assert!(ua_calls[0].get("userAgentMetadata").is_some());
+        assert_eq!(
+            ua_calls[1]["userAgent"].as_str().unwrap().contains("HeadlessChrome"),
+            false
+        );
+        assert!(ua_calls[1].get("userAgentMetadata").is_none());
     }
 
     #[cfg(unix)]

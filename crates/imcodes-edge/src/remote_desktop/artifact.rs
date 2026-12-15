@@ -845,6 +845,40 @@ mod macos_security_native {
         expected_team_id: Option<&str>,
         expected_designated_requirement: &str,
     ) -> Result<(), String> {
+        verify_component_with_team_policy_and_flags(
+            path,
+            expected_team_id,
+            expected_designated_requirement,
+            K_SEC_CS_CHECK_ALL_ARCHITECTURES
+                | K_SEC_CS_STRICT_VALIDATE
+                | K_SEC_CS_CHECK_NESTED_CODE,
+        )
+    }
+
+    /// Verify a macOS Mach-O executable without `--strict` / nested bundle scanning.
+    ///
+    /// System browsers installed under `/Applications/*.app` legitimately carry Finder/macl/provenance
+    /// xattrs that cause `kSecCSStrictValidate` (`codesign --strict`) to fail with detritus errors,
+    /// and deep nested scans of ~500 MB browser bundles can exceed launch budgets.
+    pub(crate) fn verify_macos_executable_signature(
+        path: &Path,
+        expected_team_id: Option<&str>,
+        expected_designated_requirement: &str,
+    ) -> Result<(), String> {
+        verify_component_with_team_policy_and_flags(
+            path,
+            expected_team_id,
+            expected_designated_requirement,
+            K_SEC_CS_CHECK_ALL_ARCHITECTURES,
+        )
+    }
+
+    fn verify_component_with_team_policy_and_flags(
+        path: &Path,
+        expected_team_id: Option<&str>,
+        expected_designated_requirement: &str,
+        validity_flags: u32,
+    ) -> Result<(), String> {
         if expected_team_id.is_some_and(|t| t.trim().is_empty()) {
             return Err("codesign_team_id_mismatch".to_string());
         }
@@ -906,9 +940,7 @@ mod macos_security_native {
         let validity_st = unsafe {
             SecStaticCodeCheckValidityWithErrors(
                 static_code.as_ptr(),
-                K_SEC_CS_CHECK_ALL_ARCHITECTURES
-                    | K_SEC_CS_STRICT_VALIDATE
-                    | K_SEC_CS_CHECK_NESTED_CODE,
+                validity_flags,
                 req.as_ptr(),
                 &mut raw_err,
             )
@@ -1122,6 +1154,27 @@ impl MacosCodeSignVerifier for RealMacosCodeSignVerifier {
             let _ = (path, expected_team_id, expected_designated_requirement);
             Err("macos_codesign_requires_macos".to_string())
         }
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn verify_macos_executable_signature(
+    path: &Path,
+    expected_team_id: Option<&str>,
+    expected_designated_requirement: &str,
+) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_security_native::verify_macos_executable_signature(
+            path,
+            expected_team_id,
+            expected_designated_requirement,
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (path, expected_team_id, expected_designated_requirement);
+        Err("macos_codesign_requires_macos".to_string())
     }
 }
 

@@ -1,0 +1,19 @@
+{
+  "trustedMacosBrowsers": [
+    {
+      "path": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "bundleId": "com.google.Chrome",
+      "teamId": "EQHXZ8M8AV"
+    },
+    {
+      "path": "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+      "bundleId": "com.microsoft.edgemac",
+      "teamId": "UBF8T346G9"
+    },
+    {
+      "path": "/Applications/Chromium.app/Contents/MacOS/Chromium",
+      "bundleId": "org.chromium.Chromium",
+      "teamId": null
+    }
+  ]
+}

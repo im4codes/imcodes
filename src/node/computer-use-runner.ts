@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { constants as fsConstants, realpathSync } from 'node:fs';
-import { access, lstat, mkdtemp, open, readdir, readFile, readlink, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { access, chmod, chown, lstat, mkdtemp, open, readdir, readFile, readlink, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, win32 as pathWin32 } from 'node:path';
@@ -47,6 +47,17 @@ import {
   MACOS_COMPUTER_USE_RUNTIME_ROOT,
   verifyMacosComputerUseExecutable,
 } from './macos-computer-use.js';
+import {
+  buildBrowserUserAgentMetadata,
+  findTrustedMacosBrowserSpec,
+} from '../../shared/browser-cdp-config.js';
+import { appleDesignatedRequirement } from '../../shared/macos-code-requirement.js';
+import {
+  MACOS_LAUNCHCTL_PATH,
+  macosUserSessionLaunchctlArgs,
+  resolveMacosUserSession,
+  type MacosUserSession,
+} from './user-session-launcher.js';
 import {
   allowLinuxComputerUseHelperFiles,
   resolveActiveLinuxDesktopUser,
@@ -1997,7 +2008,11 @@ class CdpClient {
     });
   }
 
-  call(method: string, params: Record<string, unknown> = {}, timeoutMs: number = 30_000): Promise<unknown> {
+  call(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs: number = 30_000,
+  ): Promise<unknown> {
     if (timeoutMs <= 0) return Promise.reject(new Error(`browser_cdp_timeout:${method}`));
     const ws = this.ws;
     if (!ws || ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error('browser_cdp_not_connected'));
@@ -2077,10 +2092,12 @@ class CdpClient {
       return;
     }
     if (message.method) {
-      const waiters = this.eventWaiters.splice(0);
-      for (const waiter of waiters) {
-        if (waiter.method === message.method) waiter.settle({ status: 'fired' });
-        else this.eventWaiters.push(waiter);
+      if (!(message as { sessionId?: unknown }).sessionId) {
+        const waiters = this.eventWaiters.splice(0);
+        for (const waiter of waiters) {
+          if (waiter.method === message.method) waiter.settle({ status: 'fired' });
+          else this.eventWaiters.push(waiter);
+        }
       }
     }
   }
@@ -3042,6 +3059,194 @@ export function browserSnapshotPayloadForTest(result: unknown, cdpEndpoint: stri
   return browserSnapshotPayload(result, cdpEndpoint);
 }
 
+const MACOS_INTERNAL_SPAWN_DISCLAIMED_FLAG = '--internal-spawn-disclaimed';
+const MACOS_CODESIGN_PATH = '/usr/bin/codesign';
+
+function macosBrowserDesignatedRequirement(bundleId: string, teamId: string | null): string {
+  if (teamId) {
+    return appleDesignatedRequirement(bundleId, teamId);
+  }
+  const literal = /^[A-Za-z][A-Za-z0-9]*$/u.test(bundleId) ? bundleId : `"${bundleId}"`;
+  return `identifier ${literal}`;
+}
+
+async function pathHasNoSymlinks(targetPath: string): Promise<boolean> {
+  if (!isAbsolute(targetPath) || targetPath.includes('\0')) return false;
+  const parts = targetPath.split('/').filter(Boolean);
+  if (parts.length < 2) return false;
+  let cur = '';
+  for (let i = 0; i < parts.length; i += 1) {
+    cur += `/${parts[i]}`;
+    const st = await lstat(cur).catch(() => null);
+    if (!st || st.isSymbolicLink()) return false;
+    const isLast = i + 1 === parts.length;
+    if (isLast ? !st.isFile() : !st.isDirectory()) return false;
+  }
+  const resolved = await realpath(targetPath).catch(() => null);
+  return resolved === targetPath;
+}
+
+function unixModeAllowsExec(mode: number, fileUid: number, fileGid: number, uid: number, gid: number): boolean {
+  if (uid === 0) return (mode & 0o111) !== 0;
+  if (fileUid === uid) return (mode & 0o100) !== 0;
+  if (fileGid === gid) return (mode & 0o010) !== 0;
+  return (mode & 0o001) !== 0;
+}
+
+async function isPathExecutableByUnixUser(targetPath: string, uid: number, gid: number): Promise<boolean> {
+  if (!isAbsolute(targetPath)) return false;
+  const parts = targetPath.split('/').filter(Boolean);
+  if (parts.length === 0) return false;
+  const rootMeta = await stat('/').catch(() => null);
+  if (!rootMeta || !rootMeta.isDirectory() || !unixModeAllowsExec(rootMeta.mode, rootMeta.uid, rootMeta.gid, uid, gid)) {
+    return false;
+  }
+  let cur = '';
+  for (let i = 0; i < parts.length; i += 1) {
+    cur += `/${parts[i]}`;
+    const st = await stat(cur).catch(() => null);
+    if (!st) return false;
+    const isLast = i + 1 === parts.length;
+    if (isLast ? !st.isFile() : !st.isDirectory()) return false;
+    if (!unixModeAllowsExec(st.mode, st.uid, st.gid, uid, gid)) return false;
+  }
+  return true;
+}
+
+export interface MacosBrowserSecurityDeps {
+  pathHasNoSymlinks?: (path: string) => Promise<boolean>;
+  isExecutable?: (path: string) => Promise<boolean>;
+  verifySignature?: (path: string, bundleId: string, teamId: string | null) => Promise<boolean>;
+}
+
+async function verifyMacosBrowserSignatureDefault(
+  binaryPath: string,
+  bundleId: string,
+  teamId: string | null,
+): Promise<boolean> {
+  const req = macosBrowserDesignatedRequirement(bundleId, teamId);
+  try {
+    await execFileBounded(MACOS_CODESIGN_PATH, ['--verify', `-R=${req}`, binaryPath], 15_000);
+    if (teamId) {
+      const details = await execFileBounded(MACOS_CODESIGN_PATH, ['-dv', '--verbose=2', binaryPath], 15_000);
+      const combined = `${details.stdout}\n${details.stderr}`;
+      if (!combined.split(/\r?\n/).some((line) => line.trim() === `TeamIdentifier=${teamId}`)) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function verifyMacosBrowserBinaryForDisclaimedSpawn(
+  binaryPath: string,
+  deps: MacosBrowserSecurityDeps = {},
+): Promise<boolean> {
+  const spec = findTrustedMacosBrowserSpec(binaryPath);
+  if (!spec) return false;
+  if (!await (deps.pathHasNoSymlinks ?? pathHasNoSymlinks)(binaryPath)) return false;
+  if (!await (deps.isExecutable ?? isExecutableRegularFile)(binaryPath)) return false;
+  return await (deps.verifySignature ?? verifyMacosBrowserSignatureDefault)(binaryPath, spec.bundleId, spec.teamId);
+}
+
+function macosDisclaimedTrampolineCandidates(env: NodeJS.ProcessEnv = process.env, cwd: string = process.cwd()): string[] {
+  const key = platformArchKey('darwin', process.arch);
+  const candidates: Array<string | undefined> = [env.IMCODES_EDGE_BIN?.trim()];
+  const bases = [cwd, process.argv[1] ? dirname(resolve(process.argv[1])) : undefined, dirname(process.execPath)];
+  for (const base of bases) {
+    if (!base) continue;
+    candidates.push(
+      resolve(base, 'dist', 'edge-helper', key, 'imcodes-edge'),
+      resolve(base, 'edge-helper', key, 'imcodes-edge'),
+      resolve(base, 'crates', 'imcodes-edge', 'target', 'release', 'imcodes-edge'),
+      resolve(base, 'crates', 'imcodes-edge', 'target', 'debug', 'imcodes-edge'),
+      resolve(base, '..', '..', 'crates', 'imcodes-edge', 'target', 'release', 'imcodes-edge'),
+      resolve(base, '..', '..', 'crates', 'imcodes-edge', 'target', 'debug', 'imcodes-edge'),
+    );
+  }
+  candidates.push(
+    '/Library/Application Support/imcodes-node/imcodes-node-macos',
+    '/usr/local/bin/imcodes-node-macos',
+    '/usr/local/bin/imcodes-edge',
+    '/opt/homebrew/bin/imcodes-edge',
+  );
+  const seen = new Set<string>();
+  return candidates.filter((c): c is string => Boolean(c && !seen.has(c) && seen.add(c)));
+}
+
+async function resolveMacosDisclaimedTrampolineForBrowser(options: {
+  aquaUser?: MacosUserSession | null;
+  env?: NodeJS.ProcessEnv;
+  cwd?: string;
+} = {}): Promise<string | null> {
+  for (const candidate of macosDisclaimedTrampolineCandidates(options.env, options.cwd)) {
+    const canon = await realpath(candidate).catch(() => null);
+    if (!canon) continue;
+    if (options.aquaUser) {
+      if (await isPathExecutableByUnixUser(canon, options.aquaUser.uid, options.aquaUser.gid)) {
+        return canon;
+      }
+    } else if (await isExecutableRegularFile(canon)) {
+      return canon;
+    }
+  }
+  return null;
+}
+
+export interface MacosBrowserLaunchCommandSpec {
+  command: string;
+  args: string[];
+}
+
+function buildMacosBrowserLaunchCommand(options: {
+  browser: string;
+  launchArgs: readonly string[];
+  uid?: number;
+  aquaUser?: MacosUserSession | null;
+  trampoline?: string | null;
+}): MacosBrowserLaunchCommandSpec {
+  const innerExecutable = options.trampoline ?? options.browser;
+  const innerArgs = options.trampoline
+    ? [MACOS_INTERNAL_SPAWN_DISCLAIMED_FLAG, options.browser, ...options.launchArgs]
+    : [...options.launchArgs];
+  if (options.uid === 0) {
+    if (!options.aquaUser) {
+      throw new Error('computer_use_no_active_gui_session');
+    }
+    return {
+      command: MACOS_LAUNCHCTL_PATH,
+      args: macosUserSessionLaunchctlArgs(options.aquaUser, {
+        executable: innerExecutable,
+        args: innerArgs,
+        environment: [['PATH', '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin']],
+      }),
+    };
+  }
+  return { command: innerExecutable, args: innerArgs };
+}
+
+export async function verifyMacosBrowserBinaryForTest(
+  binaryPath: string,
+  deps?: MacosBrowserSecurityDeps,
+): Promise<boolean> {
+  return verifyMacosBrowserBinaryForDisclaimedSpawn(binaryPath, deps);
+}
+
+export async function buildMacosBrowserLaunchCommandForTest(options: {
+  browser: string;
+  launchArgs: readonly string[];
+  uid?: number;
+  aquaUser?: MacosUserSession | null;
+  trampoline?: string | null;
+  securityDeps?: MacosBrowserSecurityDeps;
+}): Promise<MacosBrowserLaunchCommandSpec> {
+  const trusted = await verifyMacosBrowserBinaryForDisclaimedSpawn(options.browser, options.securityDeps);
+  const trampoline = trusted ? (options.trampoline ?? null) : null;
+  return buildMacosBrowserLaunchCommand({ ...options, trampoline });
+}
+
 class BrowserUseController {
   private child: ChildProcess | null = null;
   private userDataDir: string | null = null;
@@ -3307,7 +3512,19 @@ class BrowserUseController {
     const browser = await firstExistingBrowser(args);
     throwIfSignalAborted(signal);
     remainingMsOrThrow(deadlineMs);
-    this.userDataDir = await mkdtemp(join(tmpdir(), 'imcodes-browser-'));
+    let macosAquaUser: MacosUserSession | null = null;
+    const isDarwin = process.platform === 'darwin';
+    const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+    if (isDarwin && uid === 0) {
+      macosAquaUser = await resolveMacosUserSession();
+      throwIfSignalAborted(signal);
+      remainingMsOrThrow(deadlineMs);
+      this.userDataDir = await mkdtemp(join(macosAquaUser.tempDir, 'imcodes-browser-'));
+      await chmod(this.userDataDir, 0o700);
+      await chown(this.userDataDir, macosAquaUser.uid, macosAquaUser.gid);
+    } else {
+      this.userDataDir = await mkdtemp(join(tmpdir(), 'imcodes-browser-'));
+    }
     try {
       // Pin a known port instead of `--remote-debugging-port=0`; see
       // `reserveFreePort` for why the DevToolsActivePort handshake is unusable
@@ -3315,31 +3532,63 @@ class BrowserUseController {
       const port = await reserveFreePort();
       throwIfSignalAborted(signal);
       const launchArgs = browserLaunchArgs(this.userDataDir, args, process.platform, process.env, port);
-      this.child = spawn(browser, launchArgs, {
-        windowsHide: true,
-        stdio: 'ignore',
-        detached: process.platform !== 'win32',
-      });
-      if (this.resourceOwner && this.child.pid) {
-        try {
-          this.resourceId = await registerBrowserProcessResource(this.resourceOwner, this.child.pid);
-        } catch (error) {
-          this.child.kill();
-          this.child = null;
-          throw error;
-        }
+      let spawnExe = browser;
+      let spawnArgs = launchArgs;
+      let usedDisclaimedTrampoline = false;
+      if (isDarwin) {
+        const trusted = await verifyMacosBrowserBinaryForDisclaimedSpawn(browser);
+        const trampoline = trusted
+          ? await resolveMacosDisclaimedTrampolineForBrowser({ aquaUser: macosAquaUser })
+          : null;
+        usedDisclaimedTrampoline = Boolean(trampoline);
+        const spec = buildMacosBrowserLaunchCommand({
+          browser,
+          launchArgs,
+          uid,
+          aquaUser: macosAquaUser,
+          trampoline,
+        });
+        spawnExe = spec.command;
+        spawnArgs = spec.args;
       }
-      this.child.once('exit', () => {
-        this.client?.close();
-        this.client = null;
-        this.cdpHttpEndpoint = null;
-        this.child = null;
-        void this.releaseResource();
-      });
       const base = `http://127.0.0.1:${port}`;
-      const browserUserAgent = await this.waitForCdp(base, Math.min(deadlineMs, Date.now() + 30_000), signal);
-      const target = await this.newPageTarget(base, optionalStringArg(args, 'url') ?? 'about:blank', deadlineMs, signal);
-      const client = await this.connectPage(target.webSocketDebuggerUrl, args, deadlineMs, browserUserAgent, signal);
+      let browserUserAgent: string;
+      try {
+        browserUserAgent = await this.spawnAndWaitForCdp(spawnExe, spawnArgs, base, deadlineMs, signal);
+      } catch (spawnErr) {
+        if (
+          !usedDisclaimedTrampoline
+          || signal?.aborted
+          || !(spawnErr instanceof Error)
+          || !spawnErr.message.startsWith('browser_process_exited_before_cdp:')
+        ) {
+          throw spawnErr;
+        }
+        // Older installed imcodes-node-macos trampolines reject browsers with exit code 2
+        // (unverified_target_binary); fall back to direct browser launch rather than stalling.
+        const fallbackSpec = buildMacosBrowserLaunchCommand({
+          browser,
+          launchArgs,
+          uid,
+          aquaUser: macosAquaUser,
+          trampoline: null,
+        });
+        browserUserAgent = await this.spawnAndWaitForCdp(
+          fallbackSpec.command,
+          fallbackSpec.args,
+          base,
+          deadlineMs,
+          signal,
+        );
+      }
+      const target = await this.newPageTarget(base, 'about:blank', deadlineMs, signal);
+      const client = await this.connectPage(
+        target.webSocketDebuggerUrl,
+        args,
+        deadlineMs,
+        browserUserAgent,
+        signal,
+      );
       this.cdpHttpEndpoint = base;
       return client;
     } catch (error) {
@@ -3349,6 +3598,51 @@ class BrowserUseController {
       await this.close().catch(() => {});
       throw error;
     }
+  }
+
+  private async spawnAndWaitForCdp(
+    spawnExe: string,
+    spawnArgs: string[],
+    base: string,
+    deadlineMs: number,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const child = spawn(spawnExe, spawnArgs, {
+      windowsHide: true,
+      stdio: 'ignore',
+      detached: process.platform !== 'win32',
+    });
+    this.child = child;
+    let exitedReason: string | null = null;
+    if (this.resourceOwner && child.pid) {
+      try {
+        this.resourceId = await registerBrowserProcessResource(this.resourceOwner, child.pid);
+      } catch (error) {
+        child.kill();
+        if (this.child === child) this.child = null;
+        throw error;
+      }
+    }
+    child.once('error', (err) => {
+      if (!exitedReason) {
+        exitedReason = `browser_process_exited_before_cdp:spawn_error:${err instanceof Error ? err.message : String(err)}`;
+      }
+      if (this.child === child) this.child = null;
+      void this.releaseResource();
+    });
+    child.once('exit', (code, sig) => {
+      if (!exitedReason) {
+        exitedReason = `browser_process_exited_before_cdp:${code !== null ? `code_${code}` : `signal_${sig ?? 'unknown'}`}`;
+      }
+      if (this.child === child) {
+        this.client?.close();
+        this.client = null;
+        this.cdpHttpEndpoint = null;
+        this.child = null;
+      }
+      void this.releaseResource();
+    });
+    return this.waitForCdp(base, Math.min(deadlineMs, Date.now() + 30_000), signal, () => exitedReason);
   }
 
   /** Attach to an already-running browser over CDP. */
@@ -3369,10 +3663,16 @@ class BrowserUseController {
     // Snapshot automation.cdpEndpoint is an HTTP base and needs the same page
     // target step; passing it straight to WebSocket yields a misleading 404.
     if (parsedEndpoint.needsPageTarget) {
-      const target = await this.newPageTarget(base, optionalStringArg(args, 'url') ?? 'about:blank', deadlineMs, signal);
+      const target = await this.newPageTarget(base, 'about:blank', deadlineMs, signal);
       endpoint = target.webSocketDebuggerUrl;
     }
-    const client = await this.connectPage(endpoint, args, deadlineMs, browserUserAgent, signal);
+    const client = await this.connectPage(
+      endpoint,
+      args,
+      deadlineMs,
+      browserUserAgent,
+      signal,
+    );
     this.cdpHttpEndpoint = base;
     return client;
   }
@@ -3392,14 +3692,6 @@ class BrowserUseController {
       await raceWithAbort(client.connect(Math.min(remainingMsOrThrow(deadlineMs), 30_000)), signal, () => client.close());
       await raceWithAbort(
         client.call('Page.enable', {}, Math.min(remainingMsOrThrow(deadlineMs), 30_000)),
-        signal,
-        () => client.close(),
-      ).catch((err) => {
-        if (signal?.aborted || isCdpAbortOrClosedError(err) || (err instanceof Error && /timeout/i.test(err.message))) throw err;
-      });
-      throwIfSignalAborted(signal);
-      await raceWithAbort(
-        client.call('Runtime.enable', {}, Math.min(remainingMsOrThrow(deadlineMs), 30_000)),
         signal,
         () => client.close(),
       ).catch((err) => {
@@ -3437,7 +3729,7 @@ class BrowserUseController {
     browserUserAgent: string,
     deadlineMs: number,
     signal?: AbortSignal,
-  ): Promise<void> {
+  ): Promise<string> {
     const pageUserAgent = async (): Promise<string> => String(
       await this.evalInPage(client, 'navigator.userAgent', deadlineMs, signal).catch((err) => {
         if (signal?.aborted || isCdpAbortOrClosedError(err) || (err instanceof Error && /timeout/i.test(err.message))) throw err;
@@ -3447,17 +3739,34 @@ class BrowserUseController {
     const source = optionalStringArg(args, 'userAgent') ?? (browserUserAgent || await pageUserAgent());
     const userAgent = normalizeBrowserUserAgent(source);
     if (!userAgent) throw new Error('browser_user_agent_unavailable');
+    const userAgentMetadata = buildBrowserUserAgentMetadata(userAgent);
+    const isFatalCdpErr = (err: unknown): boolean => Boolean(
+      signal?.aborted
+      || isCdpAbortOrClosedError(err)
+      || (err instanceof Error && /timeout/i.test(err.message)),
+    );
     await raceWithAbort(
-      client.call('Emulation.setUserAgentOverride', { userAgent }, Math.min(remainingMsOrThrow(deadlineMs), 30_000))
-        .catch((err) => {
-          if (signal?.aborted || isCdpAbortOrClosedError(err) || (err instanceof Error && /timeout/i.test(err.message))) throw err;
-          return client.call('Network.setUserAgentOverride', { userAgent }, Math.min(remainingMsOrThrow(deadlineMs), 30_000));
-        }),
+      client.call(
+        'Emulation.setUserAgentOverride',
+        { userAgent, ...(userAgentMetadata ? { userAgentMetadata } : {}) },
+        Math.min(remainingMsOrThrow(deadlineMs), 30_000),
+      ).catch((err) => {
+        if (isFatalCdpErr(err)) throw err;
+        if (userAgentMetadata) {
+          return client.call('Emulation.setUserAgentOverride', { userAgent }, Math.min(remainingMsOrThrow(deadlineMs), 30_000))
+            .catch((retryErr) => {
+              if (isFatalCdpErr(retryErr)) throw retryErr;
+              return client.call('Network.setUserAgentOverride', { userAgent }, Math.min(remainingMsOrThrow(deadlineMs), 30_000));
+            });
+        }
+        return client.call('Network.setUserAgentOverride', { userAgent }, Math.min(remainingMsOrThrow(deadlineMs), 30_000));
+      }),
       signal,
       () => client.close(),
     );
     const effective = await pageUserAgent();
     if (/headless/i.test(effective)) throw new Error(`browser_user_agent_override_failed:${effective}`);
+    return userAgent;
   }
 
   /**
@@ -3465,9 +3774,15 @@ class BrowserUseController {
    * User-Agent it reports. Replaces the DevToolsActivePort file handshake: the
    * port is ours, so readiness is just "does /json/version answer".
    */
-  private async waitForCdp(base: string, deadline: number, signal?: AbortSignal): Promise<string> {
+  private async waitForCdp(
+    base: string,
+    deadline: number,
+    signal?: AbortSignal,
+    getEarlyExitReason?: () => string | null,
+  ): Promise<string> {
     while (Date.now() < deadline) {
       throwIfSignalAborted(signal);
+      const earlyExit = getEarlyExitReason?.() ?? null;
       const rem = deadline - Date.now();
       const combined = combinedFetchSignal(rem, signal);
       let version: Record<string, unknown> | null = null;
@@ -3482,6 +3797,9 @@ class BrowserUseController {
       if (version) {
         const userAgent = version['User-Agent'];
         return typeof userAgent === 'string' ? userAgent : '';
+      }
+      if (earlyExit) {
+        throw new Error(earlyExit);
       }
       const sleepMs = Math.min(100, Math.max(0, deadline - Date.now()));
       if (sleepMs > 0) await sleepCancellable(sleepMs, signal);
@@ -3636,16 +3954,25 @@ class BrowserUseController {
     this.startAbort?.abort(new Error('browser_cdp_closed'));
     this.pendingClient?.close();
     this.pendingClient = null;
-    this.client?.close();
+    const activeClient = this.client;
     this.client = null;
+    if (activeClient && this.child) {
+      await activeClient.call('Browser.close', {}, 800).catch(() => {});
+    }
+    activeClient?.close();
     this.cdpHttpEndpoint = null;
     const child = this.child;
     this.child = null;
     await this.releaseResource();
-    child?.kill();
+    if (child) {
+      if (process.platform !== 'win32' && child.pid) {
+        try { process.kill(-child.pid, 'SIGTERM'); } catch {}
+      }
+      child.kill();
+    }
     const dir = this.userDataDir;
     this.userDataDir = null;
-    if (dir) await rm(dir, { recursive: true, force: true }).catch(() => {});
+    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => {});
   }
 
   private async releaseResource(): Promise<void> {
