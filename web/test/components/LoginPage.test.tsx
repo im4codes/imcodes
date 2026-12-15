@@ -1030,4 +1030,97 @@ describe('LoginPage completionMode', () => {
     expect(screen.getByTestId('passkey-cancel-pending')).toBeDefined();
     regView.unmount();
   });
+
+  it('keeps button.btn-ghost.last() as password sign-in when enterprisePlugin is disabled and mounts LoginAuthExtension slots when enabled', async () => {
+    nativeState.value = false;
+
+    // 1. Default public build (enterprisePlugin.enabled === false): identical button layout
+    const defaultView = render(<LoginPage serverUrl="https://custom.example.com" completionMode="callback" onLogin={vi.fn()} />);
+    const defaultGhosts = Array.from(defaultView.container.querySelectorAll('button.btn-ghost'));
+    expect(defaultGhosts.length).toBeGreaterThan(0);
+    expect(defaultGhosts[defaultGhosts.length - 1]?.textContent).toBe('login.password_signin');
+    defaultView.unmount();
+
+    // 2. Enabled enterprise plugin with LoginAuthExtension renders buttons before password ghost button and panel when switched
+    const receivedProps: Array<Record<string, unknown>> = [];
+    vi.resetModules();
+    vi.doMock('@enterprise', () => ({
+      enterprisePlugin: {
+        enabled: true,
+        LoginAuthExtension: (props: Record<string, unknown>) => {
+          receivedProps.push(props);
+          if (props.surface === 'buttons') {
+            return (
+              <button
+                type="button"
+                class="btn btn-ghost"
+                data-testid="ee-login-ext-btn"
+                onClick={() => (props.setMode as (m: string) => void)('custom-ext')}
+              >
+                Enterprise Auth Method
+              </button>
+            );
+          }
+          return (
+            <div data-testid="ee-login-ext-panel">
+              <button
+                type="button"
+                data-testid="ee-login-ext-back"
+                onClick={() => (props.setMode as (m: string) => void)('buttons')}
+              >
+                Back
+              </button>
+            </div>
+          );
+        },
+      },
+    }));
+
+    try {
+      const { LoginPage: EnabledLoginPage } = await import('../../src/pages/LoginPage.js');
+      const eeView = render(
+        <EnabledLoginPage
+          serverUrl="https://custom.example.com"
+          completionMode="callback"
+          onLogin={vi.fn()}
+        />,
+      );
+      const ghosts = Array.from(eeView.container.querySelectorAll('button.btn-ghost'));
+      expect(ghosts.length).toBeGreaterThanOrEqual(2);
+      expect(ghosts[ghosts.length - 1]?.textContent).toBe('login.password_signin');
+      expect(eeView.getByTestId('ee-login-ext-btn')).toBeDefined();
+
+      expect(receivedProps[0]).toMatchObject({
+        mode: 'buttons',
+        surface: 'buttons',
+        native: false,
+        serverUrl: 'https://custom.example.com',
+        loading: false,
+        error: null,
+        addAccountMode: false,
+        emailAuthEnabled: false,
+        rememberPassword: true,
+      });
+      expect(typeof receivedProps[0]?.setMode).toBe('function');
+      expect(typeof receivedProps[0]?.setLoading).toBe('function');
+      expect(typeof receivedProps[0]?.setError).toBe('function');
+      expect(typeof receivedProps[0]?.onPersistRememberedCredentials).toBe('function');
+      expect(typeof receivedProps[0]?.onCompleteWebLogin).toBe('function');
+      expect(typeof receivedProps[0]?.onSubmitNativeCredentials).toBe('function');
+      expect(typeof receivedProps[0]?.onAuthErrorMessage).toBe('function');
+
+      // Clicking extension button switches mode to custom panel
+      fireEvent.click(eeView.getByTestId('ee-login-ext-btn'));
+      expect(await eeView.findByTestId('ee-login-ext-panel')).toBeDefined();
+      expect(eeView.queryByText('login.password_signin')).toBeNull();
+
+      // Returning mode to 'buttons' restores standard login options
+      fireEvent.click(eeView.getByTestId('ee-login-ext-back'));
+      expect(await eeView.findByText('login.password_signin')).toBeDefined();
+      eeView.unmount();
+    } finally {
+      vi.doUnmock('@enterprise');
+      vi.resetModules();
+    }
+  });
 });

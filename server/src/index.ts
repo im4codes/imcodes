@@ -48,6 +48,7 @@ import {
   closeConnectionsOfInactiveUsers,
   evictStaleUserBrowserSockets,
   getAccountRevocationPodEpoch,
+  publishAccountRevocationTx,
   revokeAccountEverywhere,
   revokeCompanionWsSessions,
   startAccountConnectionWatch,
@@ -79,17 +80,30 @@ import { gzip as gzipCallback } from 'node:zlib';
 const gzipAsync = promisify(gzipCallback);
 import { STATUS_CODES, type IncomingMessage } from 'node:http';
 
-import { createConfiguredSshAliasResolver, loadEnv, isAutoMigrateEnabled, type Env, type EnvConfig } from './env.js';
+import { createConfiguredSshAliasResolver, loadEnv, isAutoMigrateEnabled, isEmailAuthEnabled, type Env, type EnvConfig } from './env.js';
 import { createDatabase, type Database } from './db/client.js';
 import {
   disableUserEndingSessions,
   disableUserEndingSessionsTx,
   flushAllSessionTextTailCacheWrites,
+  getSetting,
+  getUserById,
+  getUserByUsername,
 } from './db/queries.js';
 import { dedupeMigrationDirs, runMigrations, verifyMigrationsUpToDate } from './db/migrate.js';
 import { migratePlaintextAliasesToEncrypted } from './db/alias-queries.js';
-import { randomHex, hashPassword, encryptSecret, decryptSecret } from './security/crypto.js';
-import { authRoutes, initializeAuthNonceCleanup } from './routes/auth.js';
+import { randomHex, hashPassword, verifyPassword, encryptSecret, decryptSecret } from './security/crypto.js';
+import { validatePasswordComplexity } from '../../shared/password-rules.js';
+import { checkAuthLockout, recordAuthFailure } from './security/lockout.js';
+import { getEmailConfigStatus, sendEmail } from './services/email.js';
+import {
+  authRoutes,
+  initializeAuthNonceCleanup,
+  issueUserAuthSession,
+  logAuthAudit,
+  mapPgUniqueConstraintError,
+  resolveAccountAuth,
+} from './routes/auth.js';
 import { githubAuthRoutes } from './routes/github-auth.js';
 import { googleAuthRoutes } from './routes/google-auth.js';
 import { adminRoutes } from './routes/admin.js';
@@ -233,7 +247,9 @@ import {
   checkEnterpriseSchemaAtStartup,
   getLoadedEnterpriseServerPlugin,
   isEnterpriseDrainRequested,
+  isEnterpriseSchemaGuardHttpError,
   loadEnterpriseServerPlugin,
+  withEnterpriseGuardedTransaction,
 } from './enterprise-host.js';
 import type { EnterpriseHostDeps, EnterpriseWsUpgradeContext } from './enterprise-contract.js';
 import { parseAndNormalizeCanonicalRepoId } from '../../shared/canonical-repo.js';
@@ -262,7 +278,8 @@ export function buildEnterpriseHostDeps(options: {
     mutateAndRevalidateMachineGroupAccess,
     pauseRevokedSharedCronJobs,
     revokeAllGuestLinksForOwnerTx,
-    revokeAccountEverywhere,
+    publishAccountRevocationTx,
+  revokeAccountEverywhere,
     revokeCompanionWsSessions: (db, opts) => revokeCompanionWsSessions(db, opts),
     pushEffectiveUserIdentityToOnlineDaemons: (db, userId) =>
       WsBridge.pushEffectiveUserIdentityToOnlineDaemons(db, userId),
@@ -293,6 +310,23 @@ export function buildEnterpriseHostDeps(options: {
     deliverEnterpriseDelegationToDaemon: (db, params) =>
       WsBridge.deliverEnterpriseDelegationToDaemon(db, params),
     normalizeCanonicalRepoId: parseAndNormalizeCanonicalRepoId,
+    sendEmail,
+    getEmailConfigStatus,
+    isEmailAuthEnabled,
+    issueUserAuthSession,
+    resolveAccountAuth,
+    checkAuthLockout,
+    recordAuthFailure,
+    logAuthAudit,
+    verifyPassword,
+    validatePasswordComplexity,
+    getSetting,
+    getUserByUsername,
+    getUserById,
+    withEnterpriseGuardedTransaction,
+    isEnterpriseSchemaGuardHttpError,
+    mapPgUniqueConstraintError,
+    nextSessionValidAfter,
   };
 }
 

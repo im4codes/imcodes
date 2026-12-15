@@ -12,6 +12,7 @@ import { Hono } from 'hono';
 import type { Context } from 'hono';
 import { isCloudDocAiWritesEnabled, type Env } from '../env.js';
 import { authFailureResponse, resolveAuthOutcome } from '../security/authorization.js';
+import { resolveRequestServerOrigin } from '../security/server-url.js';
 import { alignedSessionIssuedAt, evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import { USER_STATUS, userStatusDenialCode } from '../../../shared/user-status.js';
 import { randomHex, sha256Hex, signJwt, verifyJwt } from '../security/crypto.js';
@@ -2052,7 +2053,7 @@ function buildInternalOnlyOfficeDocUrl(
     c.env.JWT_SIGNING_KEY,
     300,
   );
-  const serverBaseUrl = (c.env.SERVER_URL || 'http://localhost:19138').replace(/\/$/, '');
+  const serverBaseUrl = resolveRequestServerOrigin(c, c.env) || 'http://localhost:19138';
   return `${serverBaseUrl}${CLOUD_DOCS_ONLYOFFICE_FILE_PATH}/${fileToken}`;
 }
 
@@ -3989,9 +3990,10 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
       return c.json({ error: 'cloud_doc_invalid_version' }, 500);
     }
     const isMobile = parseOnlyOfficeMobileParam(c.req.query('mobile'));
+    const requestOrigin = resolveRequestServerOrigin(c, c.env);
     let collaboraDiscovery: Awaited<ReturnType<typeof getCollaboraDiscoveryActionUrl>> | null = null;
     if (engine === 'collabora') {
-      collaboraDiscovery = await getCollaboraDiscoveryActionUrl(c.env, meta.fileType, effectiveMode);
+      collaboraDiscovery = await getCollaboraDiscoveryActionUrl(c.env, meta.fileType, effectiveMode, { requestOrigin });
     }
 
     const shouldAdmitSession =
@@ -4083,7 +4085,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
       4 * 3600,
     );
 
-    const serverBaseUrl = (c.env.SERVER_URL || 'http://localhost:19138').replace(/\/$/, '');
+    const serverBaseUrl = requestOrigin || 'http://localhost:19138';
     const publicUrl = (c.env.ONLYOFFICE_PUBLIC_URL || `${serverBaseUrl}/onlyoffice`).replace(/\/$/, '');
     const scriptUrl = `${publicUrl}/web-apps/apps/api/documents/api.js`;
     const fileUrl = `${serverBaseUrl}/api/cloud-docs/onlyoffice/file/${docToken}`;
@@ -4142,7 +4144,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
         // Do not block opening document if recent history write fails transiently
       }
 
-      const { publicUrl: collaboraPublicUrl, wopiHostUrl } = resolveCollaboraUrls(c.env);
+      const { publicUrl: collaboraPublicUrl, wopiHostUrl } = resolveCollaboraUrls(c.env, requestOrigin);
       const wopiSrc = `${wopiHostUrl}/api/wopi/files/${encodeURIComponent(fileId)}`;
       const postMessageOrigin = resolveRequestWopiPostMessageOrigin(
         c.req.header('origin'),

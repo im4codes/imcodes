@@ -401,6 +401,24 @@ export interface EnterpriseHostDeps {
     },
   ) => Promise<{ ok: true } | { ok: false; reason: string }>;
   normalizeCanonicalRepoId?: (raw: string) => string | null;
+  sendEmail: typeof import('./services/email.js').sendEmail;
+  getEmailConfigStatus: typeof import('./services/email.js').getEmailConfigStatus;
+  isEmailAuthEnabled: typeof import('./env.js').isEmailAuthEnabled;
+  issueUserAuthSession: typeof import('./routes/auth.js').issueUserAuthSession;
+  resolveAccountAuth: typeof import('./routes/auth.js').resolveAccountAuth;
+  checkAuthLockout: typeof import('./security/lockout.js').checkAuthLockout;
+  recordAuthFailure: typeof import('./security/lockout.js').recordAuthFailure;
+  logAuthAudit: typeof import('./routes/auth.js').logAuthAudit;
+  verifyPassword: typeof import('./security/crypto.js').verifyPassword;
+  validatePasswordComplexity: typeof import('../../shared/password-rules.js').validatePasswordComplexity;
+  getSetting: typeof import('./db/queries.js').getSetting;
+  getUserByUsername: typeof import('./db/queries.js').getUserByUsername;
+  getUserById: typeof import('./db/queries.js').getUserById;
+  withEnterpriseGuardedTransaction: typeof import('./enterprise-host.js').withEnterpriseGuardedTransaction;
+  isEnterpriseSchemaGuardHttpError: typeof import('./enterprise-host.js').isEnterpriseSchemaGuardHttpError;
+  mapPgUniqueConstraintError: typeof import('./routes/auth.js').mapPgUniqueConstraintError;
+  nextSessionValidAfter: typeof import('./security/user-status.js').nextSessionValidAfter;
+  publishAccountRevocationTx: typeof import('./ws/account-watch.js').publishAccountRevocationTx;
 }
 
 /**

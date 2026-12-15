@@ -42,3 +42,69 @@ export function allowedServerOrigins(env: { SERVER_URL?: string; ALLOWED_ORIGINS
   }
   return origins;
 }
+
+/**
+ * Resolve the effective canonical server origin for an HTTP request.
+ *
+ * Uses trusted `resolvedHost` (or the incoming `Host` header) when it forms a
+ * canonical origin present in `allowedServerOrigins(env)`, and otherwise falls
+ * back to `env.SERVER_URL`. Unlisted or malformed Host headers never override `SERVER_URL`.
+ */
+export function resolveRequestServerOrigin(
+  c: {
+    get?: (key: string) => unknown;
+    req?: { header?: (name: string) => string | undefined };
+  } | null | undefined,
+  env: { SERVER_URL?: string; ALLOWED_ORIGINS?: string; NODE_ENV?: string },
+): string {
+  const fallback = (env.SERVER_URL ?? '').trim().replace(/\/+$/, '');
+  const rawHost = ((c?.get?.('resolvedHost') as string | null | undefined)?.trim()
+    || c?.req?.header?.('host')?.trim()
+    || '');
+  if (!rawHost || /[\s/\\?#@]/.test(rawHost)) {
+    return fallback;
+  }
+
+  const firstColon = rawHost.indexOf(':');
+  const lastColon = rawHost.lastIndexOf(':');
+  const isBareIpv6 = !rawHost.startsWith('[') && firstColon !== -1 && firstColon !== lastColon;
+  const authority = isBareIpv6 ? `[${rawHost}]` : rawHost;
+
+  let parsedForHost: URL;
+  try {
+    parsedForHost = new URL(`http://${authority}`);
+  } catch {
+    return fallback;
+  }
+  if (
+    parsedForHost.username
+    || parsedForHost.password
+    || parsedForHost.pathname !== '/'
+    || parsedForHost.search
+    || parsedForHost.hash
+  ) {
+    return fallback;
+  }
+
+  const hostname = parsedForHost.hostname.toLowerCase();
+  const isLoopback = hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
+  const schemes: Array<'http' | 'https'> = isLoopback
+    ? ['http', 'https']
+    : env.NODE_ENV === 'production'
+      ? ['https']
+      : ['http', 'https'];
+  const allowed = allowedServerOrigins(env);
+
+  for (const scheme of schemes) {
+    try {
+      const candidate = new URL(`${scheme}://${authority}`).origin;
+      if (allowed.has(candidate) && isCanonicalServerOrigin(candidate)) {
+        return candidate;
+      }
+    } catch {
+      // Ignore unparseable host/scheme combinations and fall back safely.
+    }
+  }
+
+  return fallback;
+}

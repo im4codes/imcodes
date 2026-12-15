@@ -486,4 +486,71 @@ describe('SettingsPage', () => {
     await waitFor(() => expect(saveUserPrefMock).toHaveBeenCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS, true));
     expect(toggle.getAttribute('aria-checked')).toBe('true');
   });
+
+  it('mounts AccountSecurityExtension in the Account security tab only when enterprisePlugin is enabled', async () => {
+    const defaultView = render(
+      <SettingsPage
+        displayName="Alice"
+        username="alice"
+        hasPassword
+        serverUrl="https://app.im.codes"
+        initialTab="security"
+        onBack={vi.fn()}
+        onDisplayNameChanged={vi.fn()}
+        onUserAuthUpdated={vi.fn()}
+      />,
+    );
+    expect(defaultView.getByText('settings.change_password')).toBeDefined();
+    expect(defaultView.getByText('passkey.title')).toBeDefined();
+    expect(defaultView.queryByTestId('ee-account-security-slot')).toBeNull();
+    defaultView.unmount();
+
+    const receivedProps: Array<Record<string, unknown>> = [];
+    vi.resetModules();
+    vi.doMock('@enterprise', () => ({
+      enterprisePlugin: {
+        enabled: true,
+        AccountSecurityExtension: (props: Record<string, unknown>) => {
+          receivedProps.push(props);
+          return <div data-testid="ee-account-security-slot">Account Security Slot</div>;
+        },
+      },
+    }));
+
+    try {
+      const { SettingsPage: EnabledSettingsPage } = await import('../../src/pages/SettingsPage.js');
+      const eeView = render(
+        <EnabledSettingsPage
+          displayName="Alice"
+          username="alice"
+          hasPassword
+          serverUrl="https://app.im.codes"
+          activeUserId="u-1"
+          initialTab="security"
+          onBack={vi.fn()}
+          onDisplayNameChanged={vi.fn()}
+          onUserAuthUpdated={vi.fn()}
+        />,
+      );
+      const changePwHeading = eeView.getByText('settings.change_password');
+      const extSlot = eeView.getByTestId('ee-account-security-slot');
+      const passkeyHeading = eeView.getByText('passkey.title');
+      expect(changePwHeading.compareDocumentPosition(extSlot) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(extSlot.compareDocumentPosition(passkeyHeading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(receivedProps[0]).toMatchObject({
+        serverUrl: 'https://app.im.codes',
+        username: 'alice',
+        displayName: 'Alice',
+        email: null,
+        emailVerified: false,
+        emailAuthEnabled: false,
+        hasPassword: true,
+        activeUserId: 'u-1',
+      });
+      eeView.unmount();
+    } finally {
+      vi.doUnmock('@enterprise');
+      vi.resetModules();
+    }
+  });
 });

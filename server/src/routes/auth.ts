@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import type { Env } from '../env.js';
 import { isEmailAuthEnabled } from '../env.js';
@@ -134,9 +134,9 @@ authRoutes.use('/*', async (c, next): Promise<Response | void> => {
 // ── Shared auth helper ────────────────────────────────────────────────────
 // Resolves the authenticated user ID from cookie (browser) or Bearer token (API key / CLI).
 // Accepts any Hono Context with Bindings: Env — Variables generic is intentionally widened.
-type AnyAuthContext = { req: { header(name: string): string | undefined }; env: Env; get?: (key: string) => unknown; json?: (data: unknown, status?: number) => Response };
+export type AnyAuthContext = { req: { header(name: string): string | undefined }; env: Env; get?: (key: string) => unknown; json?: (data: unknown, status?: number) => Response };
 
-async function resolveAccountAuth(
+export async function resolveAccountAuth(
   c: AnyAuthContext,
   options?: ResolveAuthOptions,
 ): Promise<{ ok: true; userId: string } | { ok: false; response: Response }> {
@@ -197,7 +197,7 @@ function toClientUser(
   };
 }
 
-function mapPgUniqueConstraintError(err: unknown): (typeof AUTH_ERROR_CODES)[keyof typeof AUTH_ERROR_CODES] | null {
+export function mapPgUniqueConstraintError(err: unknown): (typeof AUTH_ERROR_CODES)[keyof typeof AUTH_ERROR_CODES] | null {
   if (!err || typeof err !== 'object' || !('code' in err) || (err as { code?: unknown }).code !== '23505') {
     return null;
   }
@@ -216,6 +216,116 @@ function getAuthRequestMetadata(c: AnyAuthContext): AuthRequestMetadata {
   const appVersion = (c.req.header('X-App-Version') ?? c.req.header('x-app-version') ?? 'unknown').trim() || 'unknown';
   const bundleVersion = (c.req.header('X-Bundle-Version') ?? c.req.header('x-bundle-version') ?? 'none').trim() || 'none';
   return { platform, appVersion, bundleVersion };
+}
+
+export interface IssueUserAuthSessionOptions {
+  userId: string;
+  db?: Database;
+  native?: boolean;
+  deferredNative?: boolean;
+  sessionsValidAfter?: number;
+  apiKeyLabel?: string;
+  now?: number;
+  setCookies?: boolean;
+}
+
+export interface IssuedUserAuthSession {
+  userId: string;
+  accessToken: string;
+  refreshToken?: string;
+  apiKey?: string;
+  keyId?: string;
+  applyCookies: () => void;
+}
+
+/**
+ * Issue a user auth session (access JWT, optional refresh token + DB row, optional native API key,
+ * and browser session/CSRF/multi-account cookies).
+ */
+export async function issueUserAuthSession(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  c: Context<any>,
+  options: IssueUserAuthSessionOptions,
+): Promise<IssuedUserAuthSession> {
+  const env = c.env as Env;
+  const db = options.db ?? env.DB;
+  const now = options.now ?? Date.now();
+  const deferredNative = Boolean(options.deferredNative);
+  const native = Boolean(options.native);
+  const iat = options.sessionsValidAfter !== undefined
+    ? alignedSessionIssuedAt(options.sessionsValidAfter, now)
+    : undefined;
+  const accessToken = signJwt(
+    {
+      sub: options.userId,
+      type: ACCOUNT_SESSION_JWT_TYPE,
+      ...(iat !== undefined ? { iat } : {}),
+    },
+    env.JWT_SIGNING_KEY,
+    deferredNative ? 15 * 60 : 4 * 3600,
+  );
+
+  let refreshRaw: string | undefined;
+  if (!deferredNative) {
+    refreshRaw = randomHex(32);
+    const refreshHash = sha256Hex(refreshRaw);
+    await db.execute(
+      'INSERT INTO refresh_tokens (id, user_id, token_hash, family_id, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6)',
+      [randomHex(16), options.userId, refreshHash, randomHex(16), now + 30 * 24 * 3600 * 1000, now],
+    );
+  }
+
+  let apiKey: string | undefined;
+  let keyId: string | undefined;
+  if (native && !deferredNative) {
+    keyId = randomHex(16);
+    const rawKey = `deck_${randomHex(32)}`;
+    const keyHash = sha256Hex(rawKey);
+    await db.execute(
+      'INSERT INTO api_keys (id, user_id, key_hash, label, created_at) VALUES ($1, $2, $3, $4, $5)',
+      [keyId, options.userId, keyHash, options.apiKeyLabel ?? 'native-session', now],
+    );
+    apiKey = rawKey;
+  }
+
+  const applyCookies = (): void => {
+    if (deferredNative || !refreshRaw) return;
+    const isSecure = isSecureCookieRequest(c);
+    setCookie(c, COOKIE_SESSION, accessToken, {
+      httpOnly: true,
+      secure: isSecure,
+      sameSite: 'Lax',
+      path: '/',
+      maxAge: 4 * 3600,
+    });
+    setCookie(c, 'rcc_refresh', refreshRaw, {
+      httpOnly: true,
+      secure: isSecure,
+      sameSite: 'Lax',
+      path: '/',
+      maxAge: 30 * 86400,
+    });
+    setCookie(c, COOKIE_CSRF, randomHex(32), {
+      httpOnly: false,
+      secure: isSecure,
+      sameSite: 'Lax',
+      path: '/',
+      maxAge: 30 * 86400,
+    });
+    upsertAccountSlotCookie(c, options.userId, refreshRaw, isSecure);
+  };
+
+  if (options.setCookies !== false) {
+    applyCookies();
+  }
+
+  return {
+    userId: options.userId,
+    accessToken,
+    ...(refreshRaw ? { refreshToken: refreshRaw } : {}),
+    ...(apiKey && keyId ? { apiKey, keyId } : {}),
+    applyCookies,
+  };
 }
 
 export async function logAuthAudit(c: AnyAuthContext, entry: AuthAuditEntry, db: Database): Promise<void> {
@@ -1351,43 +1461,16 @@ authRoutes.post('/password/register', async (c) => {
   }
 
   // Issue session
-  const isSecure = isSecureCookieRequest(c);
-  const accessToken = signJwt({ sub: userId, type: ACCOUNT_SESSION_JWT_TYPE }, c.env.JWT_SIGNING_KEY, 4 * 3600);
-  const refreshRaw = randomHex(32);
-  const refreshHash = sha256Hex(refreshRaw);
-  await c.env.DB.execute(
-    'INSERT INTO refresh_tokens (id, user_id, token_hash, family_id, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6)',
-    [randomHex(16), userId, refreshHash, randomHex(16), now + 30 * 86400000, now],
-  );
-
-  setCookie(c, COOKIE_SESSION, accessToken, {
-    httpOnly: true, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 15 * 60,
+  const session = await issueUserAuthSession(c, {
+    userId,
+    native,
+    apiKeyLabel: 'native-password-register',
+    now,
   });
-  setCookie(c, 'rcc_refresh', refreshRaw, {
-    httpOnly: true, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 30 * 86400,
-  });
-  setCookie(c, COOKIE_CSRF, randomHex(16), {
-    httpOnly: false, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 30 * 86400,
-  });
-  upsertAccountSlotCookie(c, userId, refreshRaw, isSecure);
-
-  // Native apps need API key
-  let apiKey: string | undefined;
-  let keyId: string | undefined;
-  if (native) {
-    keyId = randomHex(16);
-    const rawKey = `deck_${randomHex(32)}`;
-    const keyHash = sha256Hex(rawKey);
-    await c.env.DB.execute(
-      'INSERT INTO api_keys (id, user_id, key_hash, label, created_at) VALUES ($1, $2, $3, $4, $5)',
-      [keyId, userId, keyHash, 'native-password-register', now],
-    );
-    apiKey = rawKey;
-  }
 
   return c.json({
     ok: true,
-    ...(native ? { apiKey, keyId, userId } : {}),
+    ...(native ? { apiKey: session.apiKey, keyId: session.keyId, userId } : {}),
   });
 });
 
@@ -1421,22 +1504,22 @@ authRoutes.post('/password/login', async (c) => {
     if (isEmailAuthEnabled(c.env)) {
       user = await getUserByVerifiedEmail(c.env.DB, normalizedUsername);
     }
-    if (!user) {
-      try {
-        user = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
-          await assertEnterpriseSchemaGuardInTx(tx, plugin);
-          return plugin?.resolveLoginUser ? await plugin.resolveLoginUser(tx, normalizedUsername) : null;
-        });
-      } catch (err) {
-        const guardErr = isEnterpriseSchemaGuardHttpError(err);
-        if (guardErr) {
-          return c.json({ error: guardErr.code }, guardErr.status);
-        }
-        throw err;
-      }
-    }
   } else {
     user = await getUserByUsername(c.env.DB, normalizedUsername);
+  }
+  if (!user && (normalizedUsername.includes('@') || plugin?.resolveLoginUser)) {
+    try {
+      user = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
+        await assertEnterpriseSchemaGuardInTx(tx, plugin);
+        return plugin?.resolveLoginUser ? await plugin.resolveLoginUser(tx, normalizedUsername) : null;
+      });
+    } catch (err) {
+      const guardErr = isEnterpriseSchemaGuardHttpError(err);
+      if (guardErr) {
+        return c.json({ error: guardErr.code }, guardErr.status);
+      }
+      throw err;
+    }
   }
   if (!user || !user.password_hash) {
     // Unified failure: record against the attempted username even when it does
@@ -1470,15 +1553,8 @@ authRoutes.post('/password/login', async (c) => {
     .includes(DEFERRED_NATIVE_PASSWORD_CHANGE_CAPABILITY);
 
   // Lock users row before issuing tokens and confirm the password hash is still the one verified above.
-  const refreshRaw = randomHex(32);
-  const refreshHash = sha256Hex(refreshRaw);
-  const familyId = randomHex(16);
-  const refreshId = randomHex(16);
-  const rawKey = native ? `deck_${randomHex(32)}` : undefined;
-  const keyId = native ? randomHex(16) : undefined;
-
   let loginTx:
-    | { ok: true; accessToken: string; passwordMustChange: boolean; deferredNative: boolean }
+    | { ok: true; session: IssuedUserAuthSession; passwordMustChange: boolean; deferredNative: boolean }
     | { ok: false; status: 401 | 403 | 426 | 429; error: string; retryAfterMs?: number };
   try {
     loginTx = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
@@ -1519,27 +1595,17 @@ authRoutes.post('/password/login', async (c) => {
         };
       }
 
-      const txNow = Date.now();
-      const iat = alignedSessionIssuedAt(Number(lockedUser.sessions_valid_after ?? 0) || 0, txNow);
       const deferredNative = Boolean(native && passwordMustChange);
-      const accessToken = signJwt(
-        { sub: user.id, type: ACCOUNT_SESSION_JWT_TYPE, iat },
-        c.env.JWT_SIGNING_KEY,
-        deferredNative ? 15 * 60 : 4 * 3600,
-      );
-      if (!deferredNative) {
-        await tx.execute(
-          'INSERT INTO refresh_tokens (id, user_id, token_hash, family_id, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6)',
-          [refreshId, user.id, refreshHash, familyId, txNow + 30 * 24 * 3600 * 1000, txNow],
-        );
-      }
-      if (native && !passwordMustChange && rawKey && keyId) {
-        await tx.execute(
-          'INSERT INTO api_keys (id, user_id, key_hash, label, created_at) VALUES ($1, $2, $3, $4, $5)',
-          [keyId, user.id, sha256Hex(rawKey), 'native-password-login', txNow],
-        );
-      }
-      return { ok: true as const, accessToken, passwordMustChange, deferredNative };
+      const session = await issueUserAuthSession(c, {
+        db: tx,
+        userId: user.id,
+        native,
+        deferredNative,
+        sessionsValidAfter: Number(lockedUser.sessions_valid_after ?? 0) || 0,
+        apiKeyLabel: 'native-password-login',
+        setCookies: false,
+      });
+      return { ok: true as const, session, passwordMustChange, deferredNative };
     });
   } catch (err) {
     const guardErr = isEnterpriseSchemaGuardHttpError(err);
@@ -1556,29 +1622,21 @@ authRoutes.post('/password/login', async (c) => {
     return c.json({ error: loginTx.error }, loginTx.status);
   }
 
-  const { accessToken, passwordMustChange, deferredNative } = loginTx;
-  const isSecure = isSecureCookieRequest(c);
-  if (!deferredNative) {
-    setCookie(c, COOKIE_SESSION, accessToken, {
-      httpOnly: true, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 4 * 3600,
-    });
-    setCookie(c, 'rcc_refresh', refreshRaw, {
-      httpOnly: true, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 30 * 86400,
-    });
-    setCookie(c, COOKIE_CSRF, randomHex(32), {
-      httpOnly: false, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 30 * 86400,
-    });
-    upsertAccountSlotCookie(c, user.id, refreshRaw, isSecure);
-  }
+  const { session, passwordMustChange, deferredNative } = loginTx;
+  session.applyCookies();
 
   await logAuthAudit(c, { userId: user.id, action: 'auth.password_login', ip }, c.env.DB);
 
   return c.json({
     ok: true,
     passwordMustChange,
-    accessToken,
-    ...(deferredNative ? {} : { refreshToken: refreshRaw }),
-    ...(native && !passwordMustChange ? { apiKey: rawKey, keyId, userId: user.id } : native ? { userId: user.id } : {}),
+    accessToken: session.accessToken,
+    ...(deferredNative || !session.refreshToken ? {} : { refreshToken: session.refreshToken }),
+    ...(native && !passwordMustChange
+      ? { apiKey: session.apiKey, keyId: session.keyId, userId: user.id }
+      : native
+        ? { userId: user.id }
+        : {}),
   });
 });
 

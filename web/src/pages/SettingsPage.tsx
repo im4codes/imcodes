@@ -73,6 +73,7 @@ import {
   type DesktopNotificationPermission,
 } from '../desktop-notifications.js';
 import { GuidePage } from './GuidePage.js';
+import { enterprisePlugin } from '@enterprise';
 import { PasskeyManager } from '../components/PasskeyManager.js';
 import { AccountSwitcher } from '../components/AccountSwitcher.js';
 import type { SavedAccountInfo } from '@shared/multi-account.js';
@@ -216,6 +217,7 @@ export function SettingsPage({
   onSignOutAll,
 }: Props) {
   const { t, i18n } = useTranslation();
+  const AccountSecurityExtension = enterprisePlugin.enabled ? enterprisePlugin.AccountSecurityExtension : undefined;
   const currentLang = i18n?.language;
   const [globalFontDelta, setGlobalFontDelta] = useGlobalFontDelta();
   const [uiScale, setUiScale, defaultUiScale] = useUiScale();
@@ -2503,6 +2505,19 @@ export function SettingsPage({
                     </div>
                   )}
                 </div>
+              )}
+
+              {AccountSecurityExtension && (
+                <AccountSecurityExtension
+                  serverUrl={serverUrl}
+                  username={username}
+                  displayName={displayName}
+                  email={boundEmail}
+                  emailVerified={boundEmailVerified}
+                  emailAuthEnabled={emailAuthEnabled}
+                  hasPassword={hasPassword}
+                  activeUserId={activeUserId}
+                />
               )}
 
               <PasskeyManager />

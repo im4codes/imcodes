@@ -42,6 +42,7 @@ import {
 import { CLOUD_DOC_ERROR_CODES, CLOUD_DOCS_MAX_UPLOAD_BYTES } from '../../shared/cloud-docs.js';
 import { FS_CONDITIONAL_WRITE_CAPABILITY_V1, resolveOfficeEngine } from '../../shared/office-engine.js';
 import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
+import { resolveRequestServerOrigin } from '../src/security/server-url.js';
 import { createProjectFileHandleFromValidatedPath, handleFileDownloadStream } from '../../src/daemon/file-transfer-handler.js';
 
 const JWT_KEY = 'collabora-wopi-test-signing-key-32chars!!';
@@ -511,6 +512,68 @@ describe('Shared Office Engine selector', () => {
       COLLABORA_WOPI_HOST_URL: '',
     });
     expect(resolved.wopiHostUrl).toBe('http://127.0.0.1:19139');
+  });
+
+  it('resolves allowed multi-origin request hosts and rejects unlisted hosts safely', () => {
+    const prodEnv = {
+      SERVER_URL: 'https://primary.example.com',
+      ALLOWED_ORIGINS: 'https://alt.example.org, https://portal.example.net',
+      NODE_ENV: 'production',
+    };
+    expect(
+      resolveRequestServerOrigin(
+        { get: (k) => (k === 'resolvedHost' ? 'alt.example.org' : undefined) },
+        prodEnv,
+      ),
+    ).toBe('https://alt.example.org');
+    expect(
+      resolveRequestServerOrigin(
+        { req: { header: (h) => (h.toLowerCase() === 'host' ? 'portal.example.net' : undefined) } },
+        prodEnv,
+      ),
+    ).toBe('https://portal.example.net');
+    expect(
+      resolveRequestServerOrigin(
+        { get: (k) => (k === 'resolvedHost' ? 'evil.example.org' : undefined) },
+        prodEnv,
+      ),
+    ).toBe('https://primary.example.com');
+    expect(
+      resolveRequestServerOrigin(
+        { req: { header: (h) => (h.toLowerCase() === 'host' ? 'bad host/path' : undefined) } },
+        prodEnv,
+      ),
+    ).toBe('https://primary.example.com');
+    expect(
+      resolveRequestServerOrigin(
+        { get: (k) => (k === 'resolvedHost' ? '127.0.0.1:3000' : undefined) },
+        { SERVER_URL: 'https://primary.example.com', ALLOWED_ORIGINS: 'http://127.0.0.1:3000', NODE_ENV: 'development' },
+      ),
+    ).toBe('http://127.0.0.1:3000');
+  });
+
+  it('rewrites default or same-origin Collabora publicUrl to allowed requestOrigin while preserving distinct custom COLLABORA_PUBLIC_URL', () => {
+    const envUnset = {
+      SERVER_URL: 'https://primary.example.com',
+      ALLOWED_ORIGINS: 'https://alt.example.org',
+      COLLABORA_PUBLIC_URL: '',
+      COLLABORA_INTERNAL_URL: '',
+      COLLABORA_WOPI_HOST_URL: '',
+    };
+    expect(resolveCollaboraUrls(envUnset, 'https://alt.example.org').publicUrl).toBe('https://alt.example.org/collabora');
+    expect(resolveCollaboraUrls(envUnset, 'https://evil.example.com').publicUrl).toBe('https://primary.example.com/collabora');
+
+    const envSameOrigin = {
+      ...envUnset,
+      COLLABORA_PUBLIC_URL: 'https://primary.example.com/office',
+    };
+    expect(resolveCollaboraUrls(envSameOrigin, 'https://alt.example.org').publicUrl).toBe('https://alt.example.org/office');
+
+    const envDistinctCustom = {
+      ...envUnset,
+      COLLABORA_PUBLIC_URL: 'https://docs.example.net/collabora',
+    };
+    expect(resolveCollaboraUrls(envDistinctCustom, 'https://alt.example.org').publicUrl).toBe('https://docs.example.net/collabora');
   });
 });
 

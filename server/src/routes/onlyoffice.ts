@@ -7,6 +7,7 @@ import { deleteCookie, getCookie } from 'hono/cookie';
 import type { Env } from '../env.js';
 import { randomHex, sha256Hex, signJwt, verifyJwt } from '../security/crypto.js';
 import { authFailureResponse, resolveAuthOutcome } from '../security/authorization.js';
+import { resolveRequestServerOrigin } from '../security/server-url.js';
 import {
   companionTicketClaims,
   parseCompanionTicketClaims,
@@ -1673,7 +1674,8 @@ onlyofficeRoutes.get('/onlyoffice/status', async (c): Promise<Response> => {
     return c.json({ enabled: false, engine: 'none' });
   }
   if (engine === 'collabora') {
-    const { publicUrl } = resolveCollaboraUrls(c.env);
+    const requestOrigin = resolveRequestServerOrigin(c, c.env);
+    const { publicUrl } = resolveCollaboraUrls(c.env, requestOrigin);
     return c.json({ enabled: true, engine: 'collabora', publicUrl });
   }
   const { publicUrl, scriptUrl } = resolveOnlyOfficePublicUrls(c.env);
@@ -1851,10 +1853,13 @@ onlyofficeRoutes.get('/server/:id/onlyoffice/config', async (c): Promise<Respons
   const isMobile = parseOnlyOfficeMobileParam(c.req.query('mobile'));
 
   if (engine === 'collabora') {
+    const requestOrigin = resolveRequestServerOrigin(c, c.env);
     const supportsConditionalWrite = daemonSupportsConditionalWrite(serverId);
     const requestedCollaboraMode: 'view' | 'edit' =
       canEditDocument && supportsConditionalWrite ? 'edit' : 'view';
-    const discovery = await getCollaboraDiscoveryActionUrl(c.env, meta.fileType, requestedCollaboraMode);
+    const discovery = await getCollaboraDiscoveryActionUrl(c.env, meta.fileType, requestedCollaboraMode, {
+      requestOrigin,
+    });
     if (discovery.status !== 'ok') {
       return c.json({
         enabled: false,
@@ -1904,7 +1909,7 @@ onlyofficeRoutes.get('/server/:id/onlyoffice/config', async (c): Promise<Respons
     }
 
     const fileId = buildWopiServerFileId(serverId, normPath);
-    const { publicUrl: collaboraPublicUrl, wopiHostUrl } = resolveCollaboraUrls(c.env);
+    const { publicUrl: collaboraPublicUrl, wopiHostUrl } = resolveCollaboraUrls(c.env, requestOrigin);
     const wopiSrc = `${wopiHostUrl}/api/wopi/files/${encodeURIComponent(fileId)}?serverId=${encodeURIComponent(serverId)}`;
     const postMessageOrigin = resolveRequestWopiPostMessageOrigin(
       c.req.header('origin'),

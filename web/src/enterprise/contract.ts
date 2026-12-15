@@ -33,6 +33,58 @@ export interface EnterpriseProThemeSyncParams {
   hasNativeProPlugin: boolean;
 }
 
+export type LoginAuthMode =
+  | 'buttons'
+  | 'register'
+  | 'password'
+  | 'password_register'
+  | 'change_password'
+  | 'forgot_password'
+  | 'qr'
+  | (string & {});
+
+export type LoginAuthSurface = 'buttons' | 'panel';
+
+export interface LoginNativeSubmission {
+  userId: string;
+  serverUrl: string;
+  apiKey: string;
+  keyId: string;
+  username?: string | null;
+  displayName?: string | null;
+  r2RelayEnabled?: boolean;
+}
+
+export interface LoginAuthExtensionProps {
+  surface: LoginAuthSurface;
+  mode: LoginAuthMode;
+  setMode: (mode: LoginAuthMode) => void;
+  native: boolean;
+  serverUrl?: string | null;
+  loading: boolean;
+  setLoading: (loading: boolean) => void;
+  error: string | null;
+  setError: (error: string | null) => void;
+  addAccountMode: boolean;
+  emailAuthEnabled: boolean;
+  rememberPassword: boolean;
+  onPersistRememberedCredentials: (remember: boolean, username: string, password: string) => void;
+  onCompleteWebLogin: (options?: { markSessionNotStuck?: boolean }) => void;
+  onSubmitNativeCredentials: (submission: LoginNativeSubmission) => Promise<void>;
+  onAuthErrorMessage: (err: unknown, options?: { mapOldPasswordError?: boolean }) => string;
+}
+
+export interface AccountSecurityExtensionProps {
+  serverUrl?: string | null;
+  username?: string | null;
+  displayName?: string | null;
+  email?: string | null;
+  emailVerified?: boolean;
+  emailAuthEnabled: boolean;
+  hasPassword: boolean;
+  activeUserId?: string | null;
+}
+
 export interface EnterpriseWebPlugin {
   readonly enabled: boolean;
   readonly panelLabel?: string;
@@ -45,6 +97,8 @@ export interface EnterpriseWebPlugin {
   ) => string | null;
   useSyncedProTheme?: (params: EnterpriseProThemeSyncParams) => boolean;
   EnterpriseConsole?: ComponentType<EnterpriseConsoleProps>;
+  LoginAuthExtension?: ComponentType<LoginAuthExtensionProps>;
+  AccountSecurityExtension?: ComponentType<AccountSecurityExtensionProps>;
 }
 
 export function resolveEnterpriseAccountBadge(

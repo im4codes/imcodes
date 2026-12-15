@@ -2,11 +2,15 @@
  * Tests for password authentication (Task 10) and account deletion (Task 13).
  * Uses the real crypto module (scrypt hashing), no mocks.
  */
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { Hono } from 'hono';
 import { buildApp } from '../src/index.js';
 import type { Env } from '../src/env.js';
 import type { Database } from '../src/db/client.js';
-import { hashPassword } from '../src/security/crypto.js';
+import { hashPassword, verifyJwt } from '../src/security/crypto.js';
+import { __setLoadedEnterpriseServerPluginForTests } from '../src/enterprise-host.js';
+import type { EnterpriseServerPlugin } from '../src/enterprise-contract.js';
+import { issueUserAuthSession } from '../src/routes/auth.js';
 import { CLIENT_TIMEZONE_PREF_KEY } from '../../shared/client-timezone.js';
 import { CLIENT_TIMEZONE_HEADER } from '../../shared/http-header-names.js';
 
@@ -102,6 +106,9 @@ function makeMemDb(): Database {
       if (s.includes('from user_preferences where user_id')) {
         const value = userPrefs.get(`${String(params[0])}:${String(params[1])}`);
         return (value === undefined ? null : { value }) as T | null;
+      }
+      if (s.includes('from _migrations') && s.includes('ee_')) {
+        return { ee_count: 1, min_ee: 1, max_ee: 1 } as T;
       }
       return null;
     },
@@ -262,6 +269,10 @@ describe('Password authentication', () => {
     app = buildApp(env);
     // Seed a test user with password
     await seedPasswordUser(db, 'user1', 'admin', 'imcodes', true);
+  });
+
+  afterEach(() => {
+    __setLoadedEnterpriseServerPluginForTests(null);
   });
 
   it('logs in with correct username and password', async () => {
@@ -646,5 +657,138 @@ describe('Password complexity enforcement', () => {
       body: JSON.stringify({ username: 'good1', password: 'GoodPass1' }),
     });
     expect(res.status).toBe(200);
+  });
+
+  it('delegates unmatched non-@ login identifiers to enterprise plugin resolveLoginUser inside guarded tx', async () => {
+    await seedPasswordUser(db, 'alias-user-1', 'canonical_alias_user', 'AliasPass1!', false);
+    const seenIdentifiers: string[] = [];
+    const plugin: EnterpriseServerPlugin = {
+      name: 'test-login-resolver',
+      schemaCompat: { minRequiredEeMigration: 1, maxSupportedEeMigration: 1 },
+      registerRoutes() {},
+      async resolveLoginUser(tx, identifier) {
+        seenIdentifiers.push(identifier);
+        if (identifier === 'ext-id-42') {
+          return tx.queryOne('SELECT * FROM users WHERE id = $1', ['alias-user-1']);
+        }
+        return null;
+      },
+    };
+    __setLoadedEnterpriseServerPluginForTests(plugin);
+
+    const hitRes = await app.request('/api/auth/password/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'EXT-ID-42', password: 'AliasPass1!' }),
+    });
+    expect(hitRes.status).toBe(200);
+    const hitBody = await hitRes.json() as { ok: boolean; accessToken: string };
+    expect(hitBody.ok).toBe(true);
+    expect(hitBody.accessToken).toBeTruthy();
+    const jwtPayload = verifyJwt(hitBody.accessToken, env.JWT_SIGNING_KEY);
+    expect(jwtPayload?.sub).toBe('alias-user-1');
+    expect(seenIdentifiers).toEqual(['ext-id-42']);
+
+    // Miss returns 401 invalid_credentials cleanly
+    const missRes = await app.request('/api/auth/password/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'unknown-ext-id', password: 'AliasPass1!' }),
+    });
+    expect(missRes.status).toBe(401);
+
+    // Identifiers containing @ still preserve fallback to resolveLoginUser too
+    const atRes = await app.request('/api/auth/password/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'user@example.com', password: 'AliasPass1!' }),
+    });
+    expect(atRes.status).toBe(401);
+    expect(seenIdentifiers).toEqual(['ext-id-42', 'unknown-ext-id', 'user@example.com']);
+  });
+
+  it('enforces assertEnterpriseSchemaGuardInTx when resolveLoginUser plugin fails schema compat', async () => {
+    const mismatchPlugin: EnterpriseServerPlugin = {
+      name: 'mismatch-login-resolver',
+      schemaCompat: { minRequiredEeMigration: 99, maxSupportedEeMigration: 99 },
+      registerRoutes() {},
+      async resolveLoginUser() {
+        return null;
+      },
+    };
+    __setLoadedEnterpriseServerPluginForTests(mismatchPlugin);
+
+    const res = await app.request('/api/auth/password/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'anyone', password: 'Password1!' }),
+    });
+    expect(res.status).toBe(503);
+  });
+
+  it('issues JWT, refresh token, cookies, and native API keys via issueUserAuthSession (immediate and deferred)', async () => {
+    await seedPasswordUser(db, 'sess-u1', 'sessuser', 'SessPass1!', false);
+    const helperApp = new Hono<{ Bindings: Env }>();
+    helperApp.post('/test-issue', async (c) => {
+      const user = await c.env.DB.queryOne<{
+        id: string;
+        username: string | null;
+        display_name: string | null;
+        is_admin: boolean;
+        status: string;
+      }>('SELECT * FROM users WHERE id = $1', ['sess-u1']);
+      const mode = c.req.query('mode');
+      const issued = await issueUserAuthSession(c, {
+        db: c.env.DB,
+        userId: user!.id,
+        native: c.req.query('native') === '1',
+        setCookies: mode !== 'deferred',
+      });
+      if (mode === 'deferred') {
+        issued.applyCookies();
+      }
+      return c.json({
+        ok: true,
+        userId: issued.userId,
+        hasAccessToken: issued.accessToken.length > 0,
+        hasRefreshToken: typeof issued.refreshToken === 'string' && issued.refreshToken.length > 0,
+        hasApiKey: typeof issued.apiKey === 'string' && issued.apiKey.startsWith('deck_'),
+        hasKeyId: typeof issued.keyId === 'string' && issued.keyId.length > 0,
+      });
+    });
+
+    const immediateRes = await helperApp.fetch(
+      new Request('http://localhost/test-issue?native=1', { method: 'POST' }),
+      env,
+    );
+    expect(immediateRes.status).toBe(200);
+    expect(await immediateRes.json()).toEqual({
+      ok: true,
+      userId: 'sess-u1',
+      hasAccessToken: true,
+      hasRefreshToken: true,
+      hasApiKey: true,
+      hasKeyId: true,
+    });
+    const immediateCookies = immediateRes.headers.getSetCookie();
+    expect(immediateCookies.some((c) => c.startsWith('rcc_session='))).toBe(true);
+    expect(immediateCookies.some((c) => c.startsWith('rcc_refresh='))).toBe(true);
+
+    const deferredRes = await helperApp.fetch(
+      new Request('http://localhost/test-issue?mode=deferred', { method: 'POST' }),
+      env,
+    );
+    expect(deferredRes.status).toBe(200);
+    expect(await deferredRes.json()).toEqual({
+      ok: true,
+      userId: 'sess-u1',
+      hasAccessToken: true,
+      hasRefreshToken: true,
+      hasApiKey: false,
+      hasKeyId: false,
+    });
+    const deferredCookies = deferredRes.headers.getSetCookie();
+    expect(deferredCookies.some((c) => c.startsWith('rcc_session='))).toBe(true);
+    expect(deferredCookies.some((c) => c.startsWith('rcc_csrf='))).toBe(true);
   });
 });

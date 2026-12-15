@@ -39,6 +39,8 @@ import {
   isValidEmail,
   isValidEmailOtp,
 } from '@shared/email-auth.js';
+import { enterprisePlugin } from '@enterprise';
+import type { LoginAuthMode, LoginAuthSurface, LoginNativeSubmission } from '../enterprise/contract.js';
 import { LOGIN_SESSION_NOT_STUCK_KEY } from '../login-session-not-stuck.js';
 import {
   PASSKEY_SLOW_PROMPT_MS,
@@ -54,15 +56,7 @@ export interface LoginAuthAttempt {
   finish: () => void;
 }
 
-export interface NativeLoginSubmission {
-  userId: string;
-  serverUrl: string;
-  apiKey: string;
-  keyId: string;
-  username?: string | null;
-  displayName?: string | null;
-  r2RelayEnabled?: boolean;
-}
+export type NativeLoginSubmission = LoginNativeSubmission;
 
 interface Props {
   onLogin?: () => void;
@@ -99,7 +93,7 @@ interface Props {
   onBeforeWebComplete?: () => void;
 }
 
-type LoginMode = 'buttons' | 'register' | 'password' | 'password_register' | 'change_password' | 'forgot_password' | 'qr';
+type LoginMode = LoginAuthMode;
 
 // localStorage keys for the optional "remember password" feature on the
 // password login form. Cleartext storage is opt-in via the checkbox; the
@@ -486,6 +480,33 @@ export function LoginPage({
     if (code) return t('login.login_failed_code', { code });
     return t('login.login_failed');
   };
+  const LoginAuthExtension = enterprisePlugin.enabled ? enterprisePlugin.LoginAuthExtension : undefined;
+  const handlePersistRememberedCredentials = (remember: boolean, nextUsername: string, nextPassword: string) => {
+    if (!multiAccountIsolationActive) {
+      persistRememberedCredentials(remember, nextUsername, nextPassword);
+    }
+  };
+  const renderLoginAuthExtension = (surface: LoginAuthSurface) =>
+    LoginAuthExtension ? (
+      <LoginAuthExtension
+        surface={surface}
+        mode={mode}
+        setMode={setMode}
+        native={isNative()}
+        serverUrl={serverUrl}
+        loading={loading}
+        setLoading={setLoading}
+        error={error}
+        setError={setError}
+        addAccountMode={addAccountMode}
+        emailAuthEnabled={emailAuthEnabled}
+        rememberPassword={rememberPassword}
+        onPersistRememberedCredentials={handlePersistRememberedCredentials}
+        onCompleteWebLogin={completeWebLogin}
+        onSubmitNativeCredentials={submitNativeCredentials}
+        onAuthErrorMessage={authErrorMessage}
+      />
+    ) : null;
   // `loading` only becomes visible after a render. Enter and click events can
   // otherwise admit a second auth flow in the same render, invalidating a
   // native attempt after it has begun writing Secure Storage/Preferences.
@@ -1385,6 +1406,8 @@ export function LoginPage({
               {t('login.qr_signin')}
             </button>
 
+            {renderLoginAuthExtension('buttons')}
+
             <button
               class="btn btn-ghost"
               style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8 }}
@@ -1993,6 +2016,7 @@ export function LoginPage({
             </button>
           </>
         )}
+        {mode !== 'buttons' && renderLoginAuthExtension('panel')}
       {onChangeServer && (
         <div style={{ marginTop: 20, textAlign: 'center' }}>
           <span style={{ fontSize: 12, color: '#475569' }}>

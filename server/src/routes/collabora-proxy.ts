@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import type { Env } from '../env.js';
+import { resolveRequestServerOrigin } from '../security/server-url.js';
 import { PayloadTooLargeError, readResponseBytesBounded, readStreamBytesBounded } from '../util/bounded-stream.js';
 import {
   CSP_TRUSTED_NATIVE_FRAME_ANCESTORS,
@@ -335,7 +336,7 @@ export function createCollaboraBrowserProxyRoutes(): Hono<{ Bindings: Env }> {
       return c.text('Not found', 404);
     }
 
-    const { internalUrl, publicUrl } = resolveCollaboraUrls(c.env);
+    const { internalUrl, publicUrl } = resolveCollaboraUrls(c.env, resolveRequestServerOrigin(c, c.env));
     const prefixes = resolveCandidateDiscoveryPrefixes(internalUrl, publicUrl);
     const incomingUrl = new URL(c.req.url);
     const method = c.req.method.toUpperCase();

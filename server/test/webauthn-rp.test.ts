@@ -159,6 +159,45 @@ describe('resolveWebAuthnRpId', () => {
       visitingHostname: 'dev.custom.local',
     });
   });
+
+  it('supports comma-separated WEBAUTHN_RP_ID with longest match and safe fallback', () => {
+    expect(resolveWebAuthnRpId('example.org, sub.example.org', 'app.sub.example.org')).toEqual({
+      rpId: 'sub.example.org',
+      matchedConfigured: true,
+      fallbackReason: null,
+      visitingHostname: 'app.sub.example.org',
+    });
+    expect(resolveWebAuthnRpId('example.org, sub.example.org', 'web.example.org')).toEqual({
+      rpId: 'example.org',
+      matchedConfigured: true,
+      fallbackReason: null,
+      visitingHostname: 'web.example.org',
+    });
+    expect(resolveWebAuthnRpId('example.org, .alt.example.net', 'portal.alt.example.net')).toEqual({
+      rpId: 'alt.example.net',
+      matchedConfigured: true,
+      fallbackReason: null,
+      visitingHostname: 'portal.alt.example.net',
+    });
+    expect(resolveWebAuthnRpId('example.org, sub.example.org', 'other.test:8443')).toEqual({
+      rpId: 'other.test',
+      matchedConfigured: false,
+      fallbackReason: 'domain_mismatch',
+      visitingHostname: 'other.test',
+    });
+    expect(resolveWebAuthnRpId('example.org, https://bad.example.net', 'other.test')).toEqual({
+      rpId: 'other.test',
+      matchedConfigured: false,
+      fallbackReason: 'invalid_configured_rp_id',
+      visitingHostname: 'other.test',
+    });
+    expect(resolveWebAuthnRpId('https://bad.example.net, 127.0.0.1', 'app.example.org')).toEqual({
+      rpId: 'app.example.org',
+      matchedConfigured: false,
+      fallbackReason: 'invalid_configured_rp_id',
+      visitingHostname: 'app.example.org',
+    });
+  });
 });
 
 describe('resolveWebAuthnRpInfo & passkey route integration', () => {

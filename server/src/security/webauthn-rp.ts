@@ -96,9 +96,12 @@ export function resolveWebAuthnRpId(
   visitingHost: string | null | undefined,
 ): ResolvedWebAuthnRpId {
   const visitingHostname = extractHostname(visitingHost);
-  const candidate = normalizeConfiguredRpId(configuredRpId);
+  const rawEntries = (configuredRpId ?? '')
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
 
-  if (candidate === null) {
+  if (rawEntries.length === 0) {
     return {
       rpId: visitingHostname,
       matchedConfigured: false,
@@ -107,7 +110,18 @@ export function resolveWebAuthnRpId(
     };
   }
 
-  if (candidate === '') {
+  const validCandidates: string[] = [];
+  let hasInvalid = false;
+  for (const entry of rawEntries) {
+    const candidate = normalizeConfiguredRpId(entry);
+    if (candidate === null || candidate === '') {
+      hasInvalid = true;
+    } else {
+      validCandidates.push(candidate);
+    }
+  }
+
+  if (validCandidates.length === 0) {
     return {
       rpId: visitingHostname,
       matchedConfigured: false,
@@ -125,9 +139,18 @@ export function resolveWebAuthnRpId(
     };
   }
 
-  if (visitingHostname === candidate || visitingHostname.endsWith(`.${candidate}`)) {
+  let bestMatch: string | null = null;
+  for (const candidate of validCandidates) {
+    if (visitingHostname === candidate || visitingHostname.endsWith(`.${candidate}`)) {
+      if (!bestMatch || candidate.length > bestMatch.length) {
+        bestMatch = candidate;
+      }
+    }
+  }
+
+  if (bestMatch) {
     return {
-      rpId: candidate,
+      rpId: bestMatch,
       matchedConfigured: true,
       fallbackReason: null,
       visitingHostname,
@@ -137,7 +160,7 @@ export function resolveWebAuthnRpId(
   return {
     rpId: visitingHostname,
     matchedConfigured: false,
-    fallbackReason: 'domain_mismatch',
+    fallbackReason: hasInvalid ? 'invalid_configured_rp_id' : 'domain_mismatch',
     visitingHostname,
   };
 }

@@ -9,7 +9,7 @@ import {
   type DbWopiLockRow,
 } from '../db/cloud-docs.js';
 import { sha256Hex, signJwt, verifyJwt } from '../security/crypto.js';
-import { allowedServerOrigins } from '../security/server-url.js';
+import { allowedServerOrigins, isCanonicalServerOrigin } from '../security/server-url.js';
 import { PayloadTooLargeError, readResponseBytesBounded } from '../util/bounded-stream.js';
 import { getMimeTypeForFilename, OnlyOfficeServiceError } from './onlyoffice-docbuilder.js';
 import {
@@ -140,10 +140,37 @@ export function resolveCollaboraUrls(
     | 'COLLABORA_INTERNAL_URL'
     | 'COLLABORA_WOPI_HOST_URL'
     | 'COLLABORA_WOPI_INTERNAL_PORT'
-  >,
+  > & Partial<Pick<Env, 'ALLOWED_ORIGINS'>>,
+  requestOrigin?: string,
 ): CollaboraResolvedUrls {
-  const serverBaseUrl = (env.SERVER_URL?.trim() || 'http://localhost:19138').replace(/\/+$/, '');
-  const publicUrl = (env.COLLABORA_PUBLIC_URL?.trim() || defaultCollaboraPublicUrl(serverBaseUrl)).replace(/\/+$/, '');
+  const configuredServerBaseUrl = (env.SERVER_URL?.trim() || 'http://localhost:19138').replace(/\/+$/, '');
+  const trimmedRequestOrigin = requestOrigin?.trim().replace(/\/+$/, '') || '';
+  const allowedOrigins = allowedServerOrigins(env);
+  const hasAllowedRequestOrigin = Boolean(
+    trimmedRequestOrigin
+    && allowedOrigins.has(trimmedRequestOrigin)
+    && isCanonicalServerOrigin(trimmedRequestOrigin),
+  );
+  const serverBaseUrl = hasAllowedRequestOrigin ? trimmedRequestOrigin : configuredServerBaseUrl;
+
+  const explicitPublicUrl = env.COLLABORA_PUBLIC_URL?.trim() || '';
+  let publicUrl = (explicitPublicUrl || defaultCollaboraPublicUrl(configuredServerBaseUrl)).replace(/\/+$/, '');
+  if (hasAllowedRequestOrigin) {
+    if (!explicitPublicUrl) {
+      publicUrl = defaultCollaboraPublicUrl(trimmedRequestOrigin).replace(/\/+$/, '');
+    } else {
+      try {
+        const pubParsed = new URL(explicitPublicUrl);
+        const srvParsed = new URL(configuredServerBaseUrl);
+        if (pubParsed.origin === srvParsed.origin) {
+          const cleanPath = pubParsed.pathname.replace(/\/+$/, '');
+          publicUrl = `${trimmedRequestOrigin}${cleanPath}`;
+        }
+      } catch {
+        // Keep configured publicUrl if URL parsing fails
+      }
+    }
+  }
   const internalUrl = (env.COLLABORA_INTERNAL_URL?.trim() || OFFICE_ENGINE_DEFAULTS.COLLABORA_INTERNAL_URL).replace(
     /\/+$/,
     '',
@@ -651,10 +678,11 @@ async function fetchCollaboraDiscoveryCached(
 }
 
 export async function getCollaboraDiscoveryActionUrl(
-  env: Pick<Env, 'SERVER_URL' | 'COLLABORA_PUBLIC_URL' | 'COLLABORA_INTERNAL_URL' | 'COLLABORA_WOPI_HOST_URL'>,
+  env: Pick<Env, 'SERVER_URL' | 'COLLABORA_PUBLIC_URL' | 'COLLABORA_INTERNAL_URL' | 'COLLABORA_WOPI_HOST_URL'> &
+    Partial<Pick<Env, 'ALLOWED_ORIGINS'>>,
   extWithoutDot: string,
   mode: 'view' | 'edit',
-  options?: { now?: () => number },
+  options?: { now?: () => number; requestOrigin?: string },
 ): Promise<
   | { status: 'ok'; actionUrl: string; resolvedMode: 'view' | 'edit' }
   | { status: 'unavailable' }
@@ -696,7 +724,7 @@ export async function getCollaboraDiscoveryActionUrl(
   if (!rawActionUrl) {
     return { status: 'unsupported' };
   }
-  const { publicUrl, internalUrl } = resolveCollaboraUrls(env);
+  const { publicUrl, internalUrl } = resolveCollaboraUrls(env, options?.requestOrigin);
   const rewritten = rewriteCollaboraActionUrl(rawActionUrl, publicUrl, internalUrl);
   if (!rewritten) {
     return { status: 'unavailable' };

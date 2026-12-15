@@ -11,6 +11,7 @@ import {
   withEnterpriseGuardedTransaction,
 } from '../enterprise-host.js';
 import { resolveWebAuthnRpInfo } from '../security/webauthn-rp.js';
+import { resolveRequestServerOrigin } from '../security/server-url.js';
 import { resolveUserByIdentifier } from '../db/user-lookup.js';
 import { createUser, getUserByPlatformId, upsertPlatformIdentity } from '../db/queries.js';
 import { ACCOUNT_SESSION_JWT_TYPE } from '../../../shared/auth-token-types.js';
@@ -337,7 +338,7 @@ documentSharingRoutes.post('/server/:id/doc-shares', requireAuth(), async (c): P
       ? { ...createdShare, targetTeamId: matchedGroup.id, targetTeamName: matchedGroup.name }
       : createdShare;
 
-    const serverBaseUrl = (c.env.SERVER_URL || '').replace(/\/$/, '');
+    const serverBaseUrl = resolveRequestServerOrigin(c, c.env);
     const sharePath = rawShareToken ? `/doc-share/${rawShareToken}` : null;
     const shareUrl = rawShareToken ? `${serverBaseUrl}${sharePath}` : null;
 
@@ -723,7 +724,7 @@ documentSharingRoutes.get('/doc-shares/auth-relay/callback', async (c): Promise<
   deleteCookie(c, 'doc_oauth_state', { path: '/' });
 
   const stateClaims: Record<string, unknown> = verifiedState;
-  const serverBaseUrl = (c.env.SERVER_URL || 'http://localhost:19138').replace(/\/$/, '');
+  const serverBaseUrl = resolveRequestServerOrigin(c, c.env) || 'http://localhost:19138';
 
   let userId = '';
   const provider = (typeof stateClaims.provider === 'string' ? stateClaims.provider : 'github') as string;
@@ -907,7 +908,7 @@ documentSharingRoutes.get('/doc-shares/auth-relay/:provider', async (c): Promise
   const shareToken = c.req.query('shareToken')?.trim() || '';
   const redirectPath = normalizeSafeRedirectPath(c.req.query('redirect'), shareToken);
   const nonce = randomHex(16);
-  const serverBaseUrl = (c.env.SERVER_URL || 'http://localhost:19138').replace(/\/$/, '');
+  const serverBaseUrl = resolveRequestServerOrigin(c, c.env) || 'http://localhost:19138';
 
   const stateJwt = signJwt(
     {

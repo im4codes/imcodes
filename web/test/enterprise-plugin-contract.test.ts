@@ -1028,4 +1028,11 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
       hasNativeProPlugin: false,
     });
   });
+
+  it('keeps public noop disabled with no LoginAuthExtension or AccountSecurityExtension', async () => {
+    const { enterprisePlugin: noopPlugin } = await import('../src/enterprise/noop.js');
+    expect(noopPlugin).toEqual({ enabled: false });
+    expect(noopPlugin.LoginAuthExtension).toBeUndefined();
+    expect(noopPlugin.AccountSecurityExtension).toBeUndefined();
+  });
 });

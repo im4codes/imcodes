@@ -34,6 +34,7 @@ import {
 } from '../src/enterprise-host.js';
 import { MIGRATIONS_TRY_XACT_SHARED_LOCK_SQL } from '../src/db/migrate.js';
 import type { EnterpriseServerPlugin } from '../src/enterprise-contract.js';
+import { buildEnterpriseHostDeps } from '../src/index.js';
 
 function createTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -491,5 +492,36 @@ describe('enterprise migration helpers & host loader', () => {
       }\n`,
     );
     await expect(loadEnterpriseServerPlugin(badTokenStoreFile)).rejects.toThrow(/ephemeralTokenStore\.consumeOnce/);
+  });
+
+  it('exposes auth, email, and session helpers on buildEnterpriseHostDeps', () => {
+    const deps = buildEnterpriseHostDeps({
+      env: {
+        BOT_ENCRYPTION_KEY: 'abcdef0123456789'.repeat(2),
+      },
+    });
+    const expectedFunctions = [
+      'sendEmail',
+      'getEmailConfigStatus',
+      'isEmailAuthEnabled',
+      'issueUserAuthSession',
+      'resolveAccountAuth',
+      'checkAuthLockout',
+      'recordAuthFailure',
+      'logAuthAudit',
+      'verifyPassword',
+      'validatePasswordComplexity',
+      'getSetting',
+      'getUserByUsername',
+      'getUserById',
+      'withEnterpriseGuardedTransaction',
+      'isEnterpriseSchemaGuardHttpError',
+      'mapPgUniqueConstraintError',
+      'nextSessionValidAfter',
+      'publishAccountRevocationTx',
+    ] as const;
+    for (const key of expectedFunctions) {
+      expect(typeof deps[key]).toBe('function');
+    }
   });
 });
