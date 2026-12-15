@@ -42,11 +42,11 @@ export function LinuxDesktopManualInstallDialog({ machine, onClose }: LinuxDeskt
       onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
     >
       <div class="ask-dialog" style={{ maxWidth: '640px', width: '90%' }}>
-        <h3 style={{ margin: '0 0 12px 0', fontSize: '18px', fontWeight: 600, color: 'var(--text-primary, #e2e8f0)' }}>
+        <h3 style={{ margin: '0 0 12px 0', fontSize: '18px', fontWeight: 600, color: 'var(--light-text, #e2e8f0)' }}>
           {t('remote_desktop.linux_manual_install_title')}
         </h3>
 
-        <p style={{ margin: '0 0 12px 0', fontSize: '14px', color: 'var(--text-secondary, #94a3b8)', lineHeight: 1.5 }}>
+        <p style={{ margin: '0 0 12px 0', fontSize: '14px', color: 'var(--light-text-secondary, #94a3b8)', lineHeight: 1.5 }}>
           {sudoRequired
             ? t('remote_desktop.linux_manual_install_sudo_notice')
             : t('remote_desktop.linux_manual_install_desc')}
@@ -59,9 +59,9 @@ export function LinuxDesktopManualInstallDialog({ machine, onClose }: LinuxDeskt
             style={{
               padding: '6px 14px',
               borderRadius: '6px',
-              border: '1px solid var(--border-color, rgba(255,255,255,0.15))',
-              background: distro === 'ubuntu' ? 'rgba(56, 189, 248, 0.2)' : 'rgba(255,255,255,0.05)',
-              color: distro === 'ubuntu' ? '#38bdf8' : 'inherit',
+              border: '1px solid var(--light-border, rgba(255,255,255,0.15))',
+              background: distro === 'ubuntu' ? 'var(--light-bg-active, rgba(56, 189, 248, 0.2))' : 'var(--light-bg-subtle, rgba(255,255,255,0.05))',
+              color: distro === 'ubuntu' ? 'var(--light-info, #38bdf8)' : 'inherit',
               cursor: 'pointer',
               fontWeight: 500,
             }}
@@ -75,9 +75,9 @@ export function LinuxDesktopManualInstallDialog({ machine, onClose }: LinuxDeskt
             style={{
               padding: '6px 14px',
               borderRadius: '6px',
-              border: '1px solid var(--border-color, rgba(255,255,255,0.15))',
-              background: distro === 'centos' ? 'rgba(56, 189, 248, 0.2)' : 'rgba(255,255,255,0.05)',
-              color: distro === 'centos' ? '#38bdf8' : 'inherit',
+              border: '1px solid var(--light-border, rgba(255,255,255,0.15))',
+              background: distro === 'centos' ? 'var(--light-bg-active, rgba(56, 189, 248, 0.2))' : 'var(--light-bg-subtle, rgba(255,255,255,0.05))',
+              color: distro === 'centos' ? 'var(--light-info, #38bdf8)' : 'inherit',
               cursor: 'pointer',
               fontWeight: 500,
             }}
@@ -90,7 +90,7 @@ export function LinuxDesktopManualInstallDialog({ machine, onClose }: LinuxDeskt
         <div style={{
           position: 'relative',
           background: 'var(--light-bg-subtle, rgba(0, 0, 0, 0.4))',
-          border: '1px solid var(--light-border, var(--border-color, rgba(255,255,255,0.1)))',
+          border: '1px solid var(--light-border, rgba(255,255,255,0.1))',
           borderRadius: '8px',
           padding: '12px 14px',
           marginBottom: '16px',
@@ -109,7 +109,7 @@ export function LinuxDesktopManualInstallDialog({ machine, onClose }: LinuxDeskt
         </div>
 
         <div class="ask-actions" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <span style={{ fontSize: '12px', color: 'var(--text-muted, #64748b)' }}>
+          <span style={{ fontSize: '12px', color: 'var(--light-text-muted, #64748b)' }}>
             {t('remote_desktop.linux_manual_install_done_hint')}
           </span>
           <div style={{ display: 'flex', gap: '8px' }}>

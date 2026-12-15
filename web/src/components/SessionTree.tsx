@@ -113,11 +113,11 @@ function splitChildren(children: SubSession[]): {
 // ── State dot ────────────────────────────────────────────────────────────────
 function StateDot({ state }: { state: string }) {
   let color: string;
-  if (isWorkingSessionState(state)) color = '#4ade80';
-  else if (state === 'idle') color = '#64748b';
-  else if (state === 'stopping') color = '#f59e0b';
-  else if (state === 'stopped' || state === 'error') color = '#ef4444';
-  else color = '#64748b';
+  if (isWorkingSessionState(state)) color = 'var(--light-success, #4ade80)';
+  else if (state === 'idle') color = 'var(--light-text-muted, #64748b)';
+  else if (state === 'stopping') color = 'var(--light-warn, #f59e0b)';
+  else if (state === 'stopped' || state === 'error') color = 'var(--light-danger, #ef4444)';
+  else color = 'var(--light-text-muted, #64748b)';
   return (
     <span
       class="session-tree-state-dot"

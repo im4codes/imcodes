@@ -632,7 +632,7 @@ export function AdvancedWorkflowCanvasEditor({ value, onChange, readOnly }: Adva
     if (!selection) {
       return (
         <div
-          style={{ ...inspectorCardStyle, color: '#64748b', fontSize: 12 }}
+          style={{ ...inspectorCardStyle, color: 'var(--light-text-muted, #64748b)', fontSize: 12 }}
           data-testid="p2p-editor-inspector-empty"
         >
           {t('p2p.workflow.editor.inspector_empty', 'Select a node or edge to edit its properties.')}
@@ -1000,7 +1000,7 @@ export function AdvancedWorkflowCanvasEditor({ value, onChange, readOnly }: Adva
       )}
 
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-        <div style={{ fontSize: 11, color: '#64748b' }} data-testid="p2p-editor-canvas-hint">
+        <div style={{ fontSize: 11, color: 'var(--light-text-muted, #64748b)' }} data-testid="p2p-editor-canvas-hint">
           {t('p2p.workflow.editor.canvas_hint', 'Drag nodes to position. Drag from the right anchor (●) to another node to create an edge. Mouse wheel or pinch to zoom.')}
         </div>
         {/*
@@ -1065,7 +1065,7 @@ export function AdvancedWorkflowCanvasEditor({ value, onChange, readOnly }: Adva
         preserveAspectRatio="xMinYMin meet"
         width="100%"
         style={{
-          display: 'block', background: '#080b10', border: '1px solid rgba(255, 255, 255, 0.12)',
+          display: 'block', background: 'var(--light-bg, #080b10)', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))',
           borderRadius: 6, touchAction: 'none', userSelect: 'none',
           minHeight: 320,
         }}
@@ -1086,19 +1086,19 @@ export function AdvancedWorkflowCanvasEditor({ value, onChange, readOnly }: Adva
             id="p2p-edge-arrow" viewBox="0 0 10 10" refX="9" refY="5"
             markerWidth="8" markerHeight="8" orient="auto-start-reverse"
           >
-            <path d="M 0 0 L 10 5 L 0 10 z" fill="#64748b" />
+            <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--light-text-muted, #64748b)" />
           </marker>
           <marker
             id="p2p-edge-arrow-conditional" viewBox="0 0 10 10" refX="9" refY="5"
             markerWidth="8" markerHeight="8" orient="auto-start-reverse"
           >
-            <path d="M 0 0 L 10 5 L 0 10 z" fill="#f59e0b" />
+            <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--light-warn, #f59e0b)" />
           </marker>
           <marker
             id="p2p-edge-arrow-selected" viewBox="0 0 10 10" refX="9" refY="5"
             markerWidth="8" markerHeight="8" orient="auto-start-reverse"
           >
-            <path d="M 0 0 L 10 5 L 0 10 z" fill="#38bdf8" />
+            <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--light-info, #38bdf8)" />
           </marker>
         </defs>
 
@@ -1116,7 +1116,7 @@ export function AdvancedWorkflowCanvasEditor({ value, onChange, readOnly }: Adva
           const controlOffset = Math.max(40, Math.abs(endX - startX) / 2);
           const path = `M ${startX} ${startY} C ${startX + controlOffset} ${startY}, ${endX - controlOffset} ${endY}, ${endX} ${endY}`;
           const isSelected = selection?.kind === 'edge' && selection.id === edge.id;
-          const stroke = isSelected ? '#38bdf8' : edge.edgeKind === 'conditional' ? '#f59e0b' : '#64748b';
+          const stroke = isSelected ? 'var(--light-info, #38bdf8)' : edge.edgeKind === 'conditional' ? 'var(--light-warn, #f59e0b)' : 'var(--light-text-muted, #64748b)';
           const markerId = isSelected
             ? 'url(#p2p-edge-arrow-selected)'
             : edge.edgeKind === 'conditional'
@@ -1138,7 +1138,7 @@ export function AdvancedWorkflowCanvasEditor({ value, onChange, readOnly }: Adva
               {edge.edgeKind === 'conditional' && edge.condition && (
                 <text
                   x={(startX + endX) / 2} y={(startY + endY) / 2 - 6}
-                  textAnchor="middle" fill="#fbbf24" fontSize="10"
+                  textAnchor="middle" fill="var(--light-warn, #fbbf24)" fontSize="10"
                   pointerEvents="none"
                 >
                   {edge.condition.kind}={edge.condition.equals || '?'}
@@ -1160,7 +1160,7 @@ export function AdvancedWorkflowCanvasEditor({ value, onChange, readOnly }: Adva
               const endY = dragState.cursorY ?? startY;
               return `M ${startX} ${startY} L ${endX} ${endY}`;
             })()}
-            fill="none" stroke="#38bdf8" strokeWidth={2} strokeDasharray="4 3"
+            fill="none" stroke="var(--light-info, #38bdf8)" strokeWidth={2} strokeDasharray="4 3"
             pointerEvents="none"
           />
         )}
@@ -1169,10 +1169,10 @@ export function AdvancedWorkflowCanvasEditor({ value, onChange, readOnly }: Adva
           const pos = positions[node.id] ?? { x: 0, y: 0 };
           const isSelected = selection?.kind === 'node' && selection.id === node.id;
           const fill = node.nodeKind === 'script'
-            ? '#1d2733'
+            ? 'var(--light-bg-subtle, #1d2733)'
             : node.nodeKind === 'logic'
-              ? '#241e2e'
-              : '#14181f';
+              ? 'var(--light-bg-muted, #241e2e)'
+              : 'var(--light-bg-elevated, #14181f)';
           return (
             <g
               key={node.id}
@@ -1188,24 +1188,24 @@ export function AdvancedWorkflowCanvasEditor({ value, onChange, readOnly }: Adva
                 width={CANVAS_NODE_WIDTH} height={CANVAS_NODE_HEIGHT}
                 rx={8} ry={8}
                 fill={fill}
-                stroke={isSelected ? '#38bdf8' : '#334155'}
+                stroke={isSelected ? 'var(--light-info, #38bdf8)' : 'var(--light-border, #334155)'}
                 strokeWidth={isSelected ? 2.5 : 1.2}
                 onPointerDown={(event) => beginNodeDrag(event as unknown as PointerEvent, node.id)}
               />
               <text
-                x={8} y={18} fill="#e2e8f0" fontSize="11" fontWeight="600"
+                x={8} y={18} fill="var(--light-text, #e2e8f0)" fontSize="11" fontWeight="600"
                 pointerEvents="none"
               >
                 {(node.title ?? node.id).slice(0, 18)}
               </text>
               <text
-                x={8} y={33} fill="#94a3b8" fontSize="9"
+                x={8} y={33} fill="var(--light-text-muted, #94a3b8)" fontSize="9"
                 pointerEvents="none"
               >
                 {node.nodeKind} · {node.preset}
               </text>
               <text
-                x={8} y={47} fill="#64748b" fontSize="9"
+                x={8} y={47} fill="var(--light-text-muted, #64748b)" fontSize="9"
                 pointerEvents="none"
               >
                 {node.permissionScope ?? 'analysis_only'}
@@ -1214,7 +1214,7 @@ export function AdvancedWorkflowCanvasEditor({ value, onChange, readOnly }: Adva
               {!readOnly && (
                 <circle
                   cx={CANVAS_NODE_WIDTH} cy={CANVAS_NODE_HEIGHT / 2} r={6}
-                  fill="#38bdf8" stroke="#080b10" strokeWidth={1.5}
+                  fill="var(--light-info, #38bdf8)" stroke="var(--light-bg, #080b10)" strokeWidth={1.5}
                   data-testid={`p2p-editor-node-anchor-${node.id}`}
                   onPointerDown={(event) => beginEdgeCreate(event as unknown as PointerEvent, node.id)}
                   style={{ cursor: 'crosshair' }}

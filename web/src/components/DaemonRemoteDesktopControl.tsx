@@ -576,7 +576,7 @@ export function DaemonRemoteDesktopControl({
         {control}
         <button
           class="view-toggle daemon-remote-desktop-btn"
-          style={failed ? { color: '#f87171', borderColor: '#7f1d1d' } : undefined}
+          style={failed ? { color: 'var(--light-danger, #f87171)', borderColor: 'var(--light-danger, #7f1d1d)' } : undefined}
           disabled={installing}
           title={failed
             ? t(`remote_desktop.login_screen_error_${loginScreen?.error ?? 'download_failed'}`, {
@@ -701,7 +701,7 @@ export function DaemonRemoteDesktopControl({
       class={`view-toggle daemon-remote-desktop-btn${configuringState ? ' is-configuring' : ''}`}
       // Inline rather than a class: styles.css is shared and this is the only
       // rule the control needs beyond `view-toggle`.
-      style={failed ? { color: '#f87171', borderColor: '#7f1d1d' } : undefined}
+      style={failed ? { color: 'var(--light-danger, #f87171)', borderColor: 'var(--light-danger, #7f1d1d)' } : undefined}
       disabled={downloading}
       title={configuringState ? t('remote_desktop.configuring') : failed ? failureLabel : t('remote_desktop.install_worker')}
       onClick={() => {

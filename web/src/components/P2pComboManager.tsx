@@ -44,13 +44,13 @@ const sectionStyle: Record<string, string | number> = {
 const sectionLabelStyle: Record<string, string | number> = {
   fontSize: 11,
   fontWeight: 700,
-  color: '#94a3b8',
+  color: 'var(--light-text-muted, #94a3b8)',
   textTransform: 'uppercase',
   letterSpacing: '0.05em',
 };
 
 const emptyStateStyle: Record<string, string | number> = {
-  color: '#64748b',
+  color: 'var(--light-text-muted, #64748b)',
   fontSize: 12,
 };
 
@@ -169,7 +169,7 @@ export function P2pComboManager({
                       borderRadius: '0 6px 6px 0',
                       borderLeft: 'none',
                       padding: compact ? '2px 4px' : '3px 6px',
-                      color: '#64748b',
+                      color: 'var(--light-text-muted, #64748b)',
                     }}
                     title={t('common.delete')}
                     onClick={() => onCustomCombosChange(customCombos.filter((combo) => combo !== key))}
@@ -198,7 +198,7 @@ export function P2pComboManager({
                 style={{
                   ...(compact ? compactChipStyle : chipStyle),
                   padding: compact ? '1px 4px' : '2px 6px',
-                  color: '#64748b',
+                  color: 'var(--light-text-muted, #64748b)',
                 }}
                 onClick={() => setBuildingCombo((combo) => combo.slice(0, -1))}
               >
@@ -211,8 +211,8 @@ export function P2pComboManager({
                 style={{
                   ...(compact ? compactChipStyle : chipStyle),
                   padding: compact ? '1px 6px' : '2px 8px',
-                  borderColor: canSaveBuilding ? '#22c55e' : '#475569',
-                  color: canSaveBuilding ? '#22c55e' : '#64748b',
+                  borderColor: canSaveBuilding ? 'var(--light-success, #22c55e)' : 'var(--light-border, #475569)',
+                  color: canSaveBuilding ? 'var(--light-success, #22c55e)' : 'var(--light-text-muted, #64748b)',
                   cursor: canSaveBuilding ? 'pointer' : 'not-allowed',
                 }}
                 disabled={!canSaveBuilding}
@@ -233,7 +233,7 @@ export function P2pComboManager({
                   style={{
                     ...(compact ? compactChipStyle : chipStyle),
                     padding: compact ? '1px 6px' : '2px 8px',
-                    color: alreadyExists ? '#94a3b8' : chipStyle.color,
+                    color: alreadyExists ? 'var(--light-text-muted, #94a3b8)' : chipStyle.color,
                   }}
                   onClick={() => setBuildingCombo((combo) => [...combo, mode])}
                 >

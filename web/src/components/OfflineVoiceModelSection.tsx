@@ -248,7 +248,7 @@ export function OfflineVoiceModelSection() {
               style={{
                 width: `${pct}%`,
                 height: '100%',
-                background: '#38bdf8',
+                background: 'var(--light-info, #38bdf8)',
                 transition: 'width 150ms ease',
               }}
             />

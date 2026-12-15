@@ -17,8 +17,8 @@ function StatBox({ label, value, valueColor }: StatBoxProps) {
     <div
       class="stats-bar__box"
       style={{
-        background: 'rgba(255, 255, 255, 0.045)',
-        border: '1px solid rgba(255, 255, 255, 0.12)',
+        background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.045))',
+        border: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))',
         borderRadius: '6px',
         padding: '10px 16px',
         flex: 1,
@@ -28,13 +28,13 @@ function StatBox({ label, value, valueColor }: StatBoxProps) {
     >
       <div
         class="stats-bar__value"
-        style={{ fontSize: '22px', fontWeight: 700, color: valueColor ?? '#e2e8f0', lineHeight: 1.2 }}
+        style={{ fontSize: '22px', fontWeight: 700, color: valueColor ?? 'var(--light-text, #e2e8f0)', lineHeight: 1.2 }}
       >
         {value}
       </div>
       <div
         class="stats-bar__label"
-        style={{ fontSize: '11px', color: '#64748b', marginTop: '2px', textTransform: 'uppercase', letterSpacing: '0.05em' }}
+        style={{ fontSize: '11px', color: 'var(--light-text-muted, #64748b)', marginTop: '2px', textTransform: 'uppercase', letterSpacing: '0.05em' }}
       >
         {label}
       </div>
@@ -52,7 +52,7 @@ function formatDuration(ms: number): string {
 
 export function StatsBar({ total, active, completed, failed, avgDurationMs }: StatsBarProps) {
   const successRate = completed > 0 ? Math.round(((completed - failed) / completed) * 100) : 0;
-  const successRateColor = successRate >= 80 ? '#4ade80' : '#f87171';
+  const successRateColor = successRate >= 80 ? 'var(--light-success, #4ade80)' : 'var(--light-danger, #f87171)';
 
   return (
     <div
@@ -60,9 +60,9 @@ export function StatsBar({ total, active, completed, failed, avgDurationMs }: St
       style={{ display: 'flex', gap: '8px', padding: '8px 0', flexWrap: 'wrap' }}
     >
       <StatBox label="Total" value={total} />
-      <StatBox label="Active" value={active} valueColor="#60a5fa" />
-      <StatBox label="Completed" value={completed} valueColor="#4ade80" />
-      <StatBox label="Failed" value={failed} valueColor={failed > 0 ? '#f87171' : '#e2e8f0'} />
+      <StatBox label="Active" value={active} valueColor="var(--light-info, #60a5fa)" />
+      <StatBox label="Completed" value={completed} valueColor="var(--light-success, #4ade80)" />
+      <StatBox label="Failed" value={failed} valueColor={failed > 0 ? 'var(--light-danger, #f87171)' : 'var(--light-text, #e2e8f0)'} />
       <StatBox
         label="Success Rate"
         value={`${successRate}%`}
@@ -72,7 +72,7 @@ export function StatsBar({ total, active, completed, failed, avgDurationMs }: St
         <StatBox
           label="Avg Duration"
           value={formatDuration(avgDurationMs)}
-          valueColor="#a78bfa"
+          valueColor="var(--light-info, #a78bfa)"
         />
       )}
     </div>

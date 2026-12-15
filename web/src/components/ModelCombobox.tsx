@@ -88,10 +88,10 @@ export function ModelCombobox({
             top: 'calc(100% + 2px)',
             maxHeight: 240,
             overflowY: 'auto',
-            background: '#14181f',
-            border: '1px solid rgba(255, 255, 255, 0.16)',
+            background: 'var(--light-bg-elevated, #14181f)',
+            border: '1px solid var(--light-border, rgba(255, 255, 255, 0.16))',
             borderRadius: 4,
-            boxShadow: '0 8px 24px rgba(0,0,0,.45)',
+            boxShadow: 'var(--light-shadow-md, 0 8px 24px rgba(0,0,0,.45))',
           }}
         >
           {filteredOptions.map((option) => (

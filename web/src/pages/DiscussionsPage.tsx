@@ -607,7 +607,7 @@ export function DiscussionsPage({ ws, initialSelectedId, initialTab = 'team', re
                     {row.visibility === 'conflict' ? row.owningMainSessionName : (row.changeName ?? row.runId)}
                   </div>
                   <div class="discussions-list-meta">
-                    <span style={{ color: '#64748b', fontSize: 11 }}>{formatAutoStage(row.stage)}</span>
+                    <span style={{ color: 'var(--light-text-muted, #64748b)', fontSize: 11 }}>{formatAutoStage(row.stage)}</span>
                     <span class="discussions-list-time">{formatAutoStatus(row.status)}</span>
                   </div>
                 </div>
@@ -625,7 +625,7 @@ export function DiscussionsPage({ ws, initialSelectedId, initialTab = 'team', re
                 >
                   <div class="discussions-list-topic">{d.preview}</div>
                   <div class="discussions-list-meta">
-                    <span style={{ color: '#64748b', fontSize: 11 }}>{d.id}</span>
+                    <span style={{ color: 'var(--light-text-muted, #64748b)', fontSize: 11 }}>{d.id}</span>
                     <span class="discussions-list-time">{formatTime(d.mtime)}</span>
                   </div>
                 </div>

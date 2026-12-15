@@ -47,10 +47,17 @@ function categorize(status: string): StatusCategory {
 }
 
 const STATUS_COLORS: Record<StatusCategory, string> = {
-  completed: '#4ade80',
-  failed: '#f87171',
-  active: '#facc15',
-  queued: '#64748b',
+  completed: 'var(--light-success, #4ade80)',
+  failed: 'var(--light-danger, #f87171)',
+  active: 'var(--light-warn, #facc15)',
+  queued: 'var(--light-text-muted, #64748b)',
+};
+
+const STATUS_BORDER_COLORS: Record<StatusCategory, string> = {
+  completed: 'rgba(74, 222, 128, 0.2)',
+  failed: 'rgba(248, 113, 113, 0.2)',
+  active: 'rgba(250, 204, 21, 0.2)',
+  queued: 'rgba(100, 116, 139, 0.2)',
 };
 
 const STATUS_ICON: Record<StatusCategory, string> = {
@@ -91,13 +98,13 @@ const hopStyle: Record<string, string | number> = {
   gap: 3,
   padding: '1px 6px',
   borderRadius: 4,
-  background: 'rgba(255, 255, 255, 0.06)',
-  border: '1px solid rgba(255, 255, 255, 0.12)',
+  background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.06))',
+  border: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))',
   whiteSpace: 'nowrap',
 };
 
 const arrowStyle: Record<string, string | number> = {
-  color: '#475569',
+  color: 'var(--light-text-muted, #475569)',
   fontSize: 11,
   margin: '0 2px',
 };
@@ -113,15 +120,15 @@ const badgeStyle = (cat: StatusCategory): Record<string, string | number> => ({
     : cat === 'active' ? 'rgba(250, 204, 21, 0.15)'
     : 'rgba(100, 116, 139, 0.15)',
   color: STATUS_COLORS[cat],
-  border: `1px solid ${STATUS_COLORS[cat]}33`,
+  border: `1px solid ${STATUS_BORDER_COLORS[cat]}`,
 });
 
 const cancelBtnStyle: Record<string, string | number> = {
   padding: '3px 10px',
   borderRadius: 6,
-  border: '1px solid #ef4444',
-  background: 'rgba(239, 68, 68, 0.1)',
-  color: '#f87171',
+  border: '1px solid var(--light-danger, #ef4444)',
+  background: 'var(--light-danger-bg, rgba(239, 68, 68, 0.1))',
+  color: 'var(--light-danger, #f87171)',
   fontSize: 12,
   cursor: 'pointer',
   marginLeft: 8,
@@ -130,10 +137,10 @@ const cancelBtnStyle: Record<string, string | number> = {
 const resultStyle: Record<string, string | number> = {
   marginTop: 6,
   padding: '6px 8px',
-  background: '#080b10',
+  background: 'var(--light-bg, #080b10)',
   borderRadius: 4,
   fontSize: 12,
-  color: '#94a3b8',
+  color: 'var(--light-text-muted, #94a3b8)',
   whiteSpace: 'pre-wrap',
   maxHeight: 120,
   overflowY: 'auto',
@@ -142,8 +149,8 @@ const resultStyle: Record<string, string | number> = {
 
 const errorStyle: Record<string, string | number> = {
   ...resultStyle,
-  color: '#f87171',
-  borderLeft: '2px solid #ef4444',
+  color: 'var(--light-danger, #f87171)',
+  borderLeft: '2px solid var(--light-danger, #ef4444)',
 };
 
 // ── Helpers ────────────────────────────────────────────────────────────────
@@ -176,13 +183,14 @@ export function P2pChainStatus({ run, onCancel }: P2pChainStatusProps) {
 
   // Build chain nodes: initiator -> each target -> initiator (return)
   const chainNodes = useMemo(() => {
-    const nodes: Array<{ label: string; mode?: string; icon: string; color: string }> = [];
+    const nodes: Array<{ label: string; mode?: string; icon: string; color: string; borderColor?: string }> = [];
 
     // Initiator (start)
     nodes.push({
       label: initiatorDisplay,
       icon: '',
-      color: '#60a5fa',
+      color: 'var(--light-info, #60a5fa)',
+      borderColor: 'rgba(96, 165, 250, 0.4)',
     });
 
     // Current target (if any)
@@ -193,6 +201,7 @@ export function P2pChainStatus({ run, onCancel }: P2pChainStatusProps) {
         mode: run.mode_key,
         icon: isCurrent ? STATUS_ICON.active : STATUS_ICON.completed,
         color: isCurrent ? STATUS_COLORS.active : STATUS_COLORS.completed,
+        borderColor: isCurrent ? 'rgba(250, 204, 21, 0.4)' : 'rgba(74, 222, 128, 0.4)',
       });
     }
 
@@ -203,6 +212,7 @@ export function P2pChainStatus({ run, onCancel }: P2pChainStatusProps) {
         mode: tgt.mode,
         icon: STATUS_ICON.queued,
         color: STATUS_COLORS.queued,
+        borderColor: 'rgba(100, 116, 139, 0.4)',
       });
     }
 
@@ -211,6 +221,7 @@ export function P2pChainStatus({ run, onCancel }: P2pChainStatusProps) {
       label: initiatorDisplay,
       icon: cat === 'completed' ? STATUS_ICON.completed : STATUS_ICON.queued,
       color: cat === 'completed' ? STATUS_COLORS.completed : STATUS_COLORS.queued,
+      borderColor: cat === 'completed' ? 'rgba(74, 222, 128, 0.4)' : 'rgba(100, 116, 139, 0.4)',
     });
 
     return nodes;
@@ -223,11 +234,11 @@ export function P2pChainStatus({ run, onCancel }: P2pChainStatusProps) {
         {chainNodes.map((node, idx) => (
           <>
             {idx > 0 && <span style={arrowStyle}>&rarr;</span>}
-            <span style={{ ...hopStyle, borderColor: node.color + '66' }}>
+            <span style={{ ...hopStyle, borderColor: node.borderColor }}>
               {node.icon && <span style={{ color: node.color, fontSize: 11 }}>{node.icon}</span>}
               <span style={{ fontWeight: 500 }}>{node.label}</span>
               {node.mode && (
-                <span style={{ color: '#64748b', fontSize: 10, marginLeft: 2 }}>
+                <span style={{ color: 'var(--light-text-muted, #64748b)', fontSize: 10, marginLeft: 2 }}>
                   ({t(`p2p.mode.${node.mode}`, node.mode)})
                 </span>
               )}
@@ -240,7 +251,7 @@ export function P2pChainStatus({ run, onCancel }: P2pChainStatusProps) {
       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
         <span style={badgeStyle(cat)}>{run.status}</span>
         {run.total_rounds != null && run.total_rounds > 0 && (
-          <span style={{ fontSize: 11, color: '#94a3b8' }}>
+          <span style={{ fontSize: 11, color: 'var(--light-text-muted, #94a3b8)' }}>
             {t('p2p.chain.round', { current: run.current_round ?? 1, total: run.total_rounds, defaultValue: 'Round {{current}}/{{total}}' })}
             {run.total_count != null && run.total_count > 2 && (
               <> · {t('p2p.chain.hop', { completed: run.completed_hops_count ?? 0, total: run.total_count - 2, defaultValue: 'Hop {{completed}}/{{total}}' })}</>
@@ -257,7 +268,7 @@ export function P2pChainStatus({ run, onCancel }: P2pChainStatusProps) {
             confirmLabel={t('p2p.confirm_cancel')}
             onConfirm={() => onCancel(run.id)}
             style={cancelBtnStyle}
-            confirmStyle={{ ...cancelBtnStyle, background: 'rgba(239, 68, 68, 0.3)', borderColor: '#ef4444' }}
+            confirmStyle={{ ...cancelBtnStyle, background: 'rgba(239, 68, 68, 0.3)', borderColor: 'var(--light-danger, #ef4444)' }}
           />
         )}
       </div>

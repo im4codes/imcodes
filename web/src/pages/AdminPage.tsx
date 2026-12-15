@@ -217,15 +217,20 @@ export function AdminPage({ onBack }: Props) {
   });
 
   const statusBadge = (status: string): Record<string, string> => {
-    const colors: Record<string, string> = { active: '#4ade80', pending: '#fbbf24', disabled: '#f87171' };
+    const badgeStyles: Record<string, { color: string; bg: string }> = {
+      active: { color: 'var(--light-success, #4ade80)', bg: 'rgba(74, 222, 128, 0.13)' },
+      pending: { color: 'var(--light-warn, #fbbf24)', bg: 'rgba(251, 191, 36, 0.13)' },
+      disabled: { color: 'var(--light-danger, #f87171)', bg: 'rgba(248, 113, 113, 0.13)' },
+    };
+    const style = badgeStyles[status];
     return {
       display: 'inline-block',
       padding: '2px 8px',
       borderRadius: '9999px',
       fontSize: '11px',
       fontWeight: '600',
-      background: (colors[status] ?? '#64748b') + '22',
-      color: colors[status] ?? '#64748b',
+      background: style?.bg ?? 'rgba(100, 116, 139, 0.13)',
+      color: style?.color ?? 'var(--light-text-muted, #64748b)',
     };
   };
 
@@ -245,13 +250,13 @@ export function AdminPage({ onBack }: Props) {
         <h1 style={{ fontSize: '24px', fontWeight: '700', marginBottom: '24px' }}>{t('admin.title')}</h1>
 
         {error && (
-          <div style={{ padding: '10px 16px', background: '#f8717122', color: '#f87171', borderRadius: '8px', marginBottom: '16px', fontSize: '13px' }}>
+          <div style={{ padding: '10px 16px', background: 'var(--light-danger-bg, #f8717122)', color: 'var(--light-danger, #f87171)', borderRadius: '8px', marginBottom: '16px', fontSize: '13px' }}>
             {error}
           </div>
         )}
 
         {loading ? (
-          <div style={{ textAlign: 'center', padding: '40px', color: '#64748b' }}>{t('common.loading')}</div>
+          <div style={{ textAlign: 'center', padding: '40px', color: 'var(--light-text-muted, #64748b)' }}>{t('common.loading')}</div>
         ) : (
           <>
             {/* Settings */}
@@ -263,7 +268,7 @@ export function AdminPage({ onBack }: Props) {
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px' }}>
                 <div>
                   <div style={{ fontSize: '14px', fontWeight: '500' }}>{t('admin.registration_enabled')}</div>
-                  <div style={{ fontSize: '12px', color: '#64748b' }}>{t('admin.registration_enabled_desc')}</div>
+                  <div style={{ fontSize: '12px', color: 'var(--light-text-muted, #64748b)' }}>{t('admin.registration_enabled_desc')}</div>
                 </div>
                 <ToggleSwitch
                   checked={registrationEnabled}
@@ -274,7 +279,7 @@ export function AdminPage({ onBack }: Props) {
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <div style={{ opacity: registrationEnabled ? 1 : 0.5 }}>
                   <div style={{ fontSize: '14px', fontWeight: '500' }}>{t('admin.require_approval')}</div>
-                  <div style={{ fontSize: '12px', color: '#64748b' }}>
+                  <div style={{ fontSize: '12px', color: 'var(--light-text-muted, #64748b)' }}>
                     {registrationEnabled ? t('admin.require_approval_desc') : t('admin.require_approval_disabled')}
                   </div>
                 </div>
@@ -288,15 +293,15 @@ export function AdminPage({ onBack }: Props) {
               {targetGroupRollout && (
                 <div
                   data-testid="admin-target-group-rollout-row"
-                  style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '12px', paddingTop: '12px', borderTop: '1px solid #334155', gap: '12px' }}
+                  style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '12px', paddingTop: '12px', borderTop: '1px solid var(--light-border, #334155)', gap: '12px' }}
                 >
                   <div>
                     <div style={{ fontSize: '14px', fontWeight: '500' }}>{t('admin.controlled_node_target_group')}</div>
-                    <div style={{ fontSize: '12px', color: '#64748b' }}>
+                    <div style={{ fontSize: '12px', color: 'var(--light-text-muted, #64748b)' }}>
                       {t('admin.controlled_node_target_group_desc')}
                     </div>
                     {targetGroupRollout.targetGroupRedeemReady && !targetGroupRollout.effectiveReady && (
-                      <div style={{ fontSize: '12px', color: '#fbbf24', marginTop: '4px' }}>
+                      <div style={{ fontSize: '12px', color: 'var(--light-warn, #fbbf24)', marginTop: '4px' }}>
                         {t('admin.controlled_node_target_group_env_blocked')}
                       </div>
                     )}
@@ -348,9 +353,9 @@ export function AdminPage({ onBack }: Props) {
                         }}
                         style={{
                           padding: '6px 10px', borderRadius: '9999px', cursor: 'pointer', fontSize: '12px',
-                          border: selected ? '1px solid rgba(56, 189, 248, 0.55)' : '1px solid rgba(255, 255, 255, 0.14)',
-                          background: selected ? 'rgba(56, 189, 248, 0.16)' : 'rgba(255, 255, 255, 0.05)',
-                          color: selected ? '#93c5fd' : '#94a3b8',
+                          border: selected ? '1px solid var(--light-info, rgba(56, 189, 248, 0.55))' : '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
+                          background: selected ? 'var(--light-bg-active, rgba(56, 189, 248, 0.16))' : 'var(--light-bg-subtle, rgba(255, 255, 255, 0.05))',
+                          color: selected ? 'var(--light-info, #93c5fd)' : 'var(--light-text-muted, #94a3b8)',
                         }}
                       >
                         {t(`admin.filter_${filter}`)} ({statusCounts[filter]})
@@ -363,7 +368,7 @@ export function AdminPage({ onBack }: Props) {
               <div style={{ overflowX: 'auto' }}>
                 <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
                   <thead>
-                    <tr style={{ borderBottom: '1px solid #334155', textAlign: 'left' }}>
+                    <tr style={{ borderBottom: '1px solid var(--light-border, #334155)', textAlign: 'left' }}>
                       <th style={{ padding: '8px 8px', color: 'var(--light-text-muted, #94a3b8)', fontWeight: '500' }}>{t('admin.col_username')}</th>
                       <th style={{ padding: '8px 8px', color: 'var(--light-text-muted, #94a3b8)', fontWeight: '500' }}>{t('admin.col_display_name')}</th>
                       <th style={{ padding: '8px 8px', color: 'var(--light-text-muted, #94a3b8)', fontWeight: '500' }}>{t('admin.col_status')}</th>
@@ -374,7 +379,7 @@ export function AdminPage({ onBack }: Props) {
                   </thead>
                   <tbody>
                     {visibleUsers.map((user) => (
-                      <tr key={user.id} style={{ borderBottom: '1px solid rgba(255, 255, 255, 0.08)' }}>
+                      <tr key={user.id} style={{ borderBottom: '1px solid var(--light-border-soft, rgba(255, 255, 255, 0.08))' }}>
                         <td style={{ padding: '10px 8px' }}>{user.username ?? '-'}</td>
                         <td style={{ padding: '10px 8px', color: 'var(--light-text-muted, #94a3b8)' }}>{user.displayName ?? '-'}</td>
                         <td style={{ padding: '10px 8px' }}>
@@ -382,12 +387,12 @@ export function AdminPage({ onBack }: Props) {
                         </td>
                         <td style={{ padding: '10px 8px' }}>
                           {user.isAdmin && (
-                            <span style={{ ...statusBadge('active'), background: '#3b82f622', color: '#60a5fa' }}>
+                            <span style={{ ...statusBadge('active'), background: 'rgba(59, 130, 246, 0.13)', color: 'var(--light-info, #60a5fa)' }}>
                               Admin
                             </span>
                           )}
                         </td>
-                        <td style={{ padding: '10px 8px', color: '#64748b', fontSize: '12px' }}>
+                        <td style={{ padding: '10px 8px', color: 'var(--light-text-muted, #64748b)', fontSize: '12px' }}>
                           {new Date(user.createdAt).toLocaleDateString()}
                         </td>
                         <td style={{ padding: '10px 8px' }}>
@@ -413,7 +418,7 @@ export function AdminPage({ onBack }: Props) {
                     ))}
                     {filteredUsers.length === 0 && (
                       <tr>
-                        <td colSpan={6} style={{ padding: '24px 8px', textAlign: 'center', color: '#64748b' }}>
+                        <td colSpan={6} style={{ padding: '24px 8px', textAlign: 'center', color: 'var(--light-text-muted, #64748b)' }}>
                           {t('admin.no_users_found')}
                         </td>
                       </tr>

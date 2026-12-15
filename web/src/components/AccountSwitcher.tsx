@@ -92,8 +92,8 @@ export function AccountSwitcher({
           gap: 8,
           padding: compact ? '6px 8px' : '8px 10px',
           borderRadius: 6,
-          background: isCurrent ? 'rgba(56, 189, 248, 0.16)' : 'rgba(255, 255, 255, 0.045)',
-          border: isCurrent ? '1px solid rgba(56, 189, 248, 0.45)' : '1px solid rgba(255, 255, 255, 0.12)',
+          background: isCurrent ? 'var(--light-bg-active, rgba(56, 189, 248, 0.16))' : 'var(--light-bg-subtle, rgba(255, 255, 255, 0.045))',
+          border: isCurrent ? '1px solid var(--light-info, rgba(56, 189, 248, 0.45))' : '1px solid var(--light-border, rgba(255, 255, 255, 0.12))',
         }}
       >
         <button
@@ -126,8 +126,8 @@ export function AccountSwitcher({
               width: 26,
               height: 26,
               borderRadius: '50%',
-              background: isCurrent ? '#2563eb' : '#334155',
-              color: '#f8fafc',
+              background: isCurrent ? '#2563eb' : 'var(--light-bg-muted, #334155)',
+              color: isCurrent ? '#f8fafc' : 'var(--light-text, #f8fafc)',
               fontSize: 11,
               fontWeight: 600,
               display: 'inline-flex',
@@ -196,7 +196,7 @@ export function AccountSwitcher({
       </div>
 
       {error && (
-        <div role="alert" style={{ fontSize: 11, color: 'var(--light-danger, #f87171)', padding: '4px 6px', borderRadius: 4, background: 'rgba(248, 113, 113, 0.12)' }}>
+        <div role="alert" style={{ fontSize: 11, color: 'var(--light-danger, #f87171)', padding: '4px 6px', borderRadius: 4, background: 'var(--light-danger-bg, rgba(248, 113, 113, 0.12))' }}>
           {error}
         </div>
       )}
@@ -284,9 +284,9 @@ export function AccountSwitcher({
           gap: 8,
           padding: '6px 8px',
           borderRadius: 6,
-          background: 'rgba(255, 255, 255, 0.06)',
-          border: '1px solid rgba(255, 255, 255, 0.14)',
-          color: '#e2e8f0',
+          background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.06))',
+          border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
+          color: 'var(--light-text, #e2e8f0)',
           cursor: 'pointer',
           textAlign: 'left',
         }}
@@ -313,13 +313,13 @@ export function AccountSwitcher({
           <span style={{ fontSize: 11, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
             {triggerLabel}
           </span>
-          <span style={{ fontSize: 10, color: '#94a3b8' }}>
+          <span style={{ fontSize: 10, color: 'var(--light-text-muted, #94a3b8)' }}>
             {accounts.length > 1
               ? t('account.switch_count_hint', { count: accounts.length })
               : t('account.switch_account')}
           </span>
         </span>
-        <span aria-hidden="true" style={{ fontSize: 10, color: '#94a3b8' }}>{open ? '▾' : '▸'}</span>
+        <span aria-hidden="true" style={{ fontSize: 10, color: 'var(--light-text-muted, #94a3b8)' }}>{open ? '▾' : '▸'}</span>
       </button>
 
       {open && (
@@ -329,9 +329,9 @@ export function AccountSwitcher({
             marginTop: 6,
             padding: 8,
             borderRadius: 8,
-            background: '#14181f',
-            border: '1px solid rgba(255, 255, 255, 0.16)',
-            boxShadow: '0 8px 24px rgba(0, 0, 0, 0.35)',
+            background: 'var(--light-bg-elevated, #14181f)',
+            border: '1px solid var(--light-border, rgba(255, 255, 255, 0.16))',
+            boxShadow: 'var(--light-shadow-md, 0 8px 24px rgba(0, 0, 0, 0.35))',
           }}
         >
           {body}

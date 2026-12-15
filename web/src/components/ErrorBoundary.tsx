@@ -79,12 +79,12 @@ export class ErrorBoundary extends Component<Props, State> {
       const chunkLoadFailure = isChunkLoadFailure(this.state.error);
       const detail = this.state.error?.message ? String(this.state.error.message) : String(this.state.error);
       return this.props.fallback ?? (
-        <div style={{ padding: 12, fontSize: 11, color: '#ef4444', textAlign: 'center' }}>
+        <div style={{ padding: 12, fontSize: 11, color: 'var(--light-danger, #ef4444)', textAlign: 'center' }}>
           {chunkLoadFailure
             ? i18next.t('appUpdate.error_reload_message', 'App updated — reload to continue')
             : i18next.t('appUpdate.error_retry_message', 'Component error — tap to retry')}
           <button
-            style={{ display: 'block', margin: '8px auto', background: 'rgba(255, 255, 255, 0.06)', border: '1px solid rgba(255, 255, 255, 0.14)', color: '#94a3b8', padding: '4px 12px', borderRadius: 4, cursor: 'pointer', fontSize: 11 }}
+            style={{ display: 'block', margin: '8px auto', background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.06))', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))', color: 'var(--light-text-muted, #94a3b8)', padding: '4px 12px', borderRadius: 4, cursor: 'pointer', fontSize: 11 }}
             onClick={() => chunkLoadFailure ? window.location.reload() : this.setState({ error: null })}
           >
             {chunkLoadFailure
@@ -94,7 +94,7 @@ export class ErrorBoundary extends Component<Props, State> {
           {!chunkLoadFailure && (
             // Raw error message (dynamic data, not a translatable label) so a
             // screenshot of this fallback is enough to identify the crash.
-            <div style={{ marginTop: 6, fontSize: 10, color: '#64748b', wordBreak: 'break-all', maxWidth: 480, marginLeft: 'auto', marginRight: 'auto' }}>
+            <div style={{ marginTop: 6, fontSize: 10, color: 'var(--light-text-muted, #64748b)', wordBreak: 'break-all', maxWidth: 480, marginLeft: 'auto', marginRight: 'auto' }}>
               {detail.slice(0, 300)}
             </div>
           )}

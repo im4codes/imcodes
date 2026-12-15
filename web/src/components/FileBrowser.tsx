@@ -3822,7 +3822,7 @@ export function FileBrowser({
             <button
               class="fb-diff-toggle"
               title={downloadError || t('upload.download_file')}
-              style={downloadError ? { color: '#ef4444' } : undefined}
+              style={downloadError ? { color: 'var(--light-danger, #ef4444)' } : undefined}
               onClick={() => {
                 void downloadCurrentPreview().catch(() => undefined);
               }}
@@ -4470,9 +4470,9 @@ export function FileBrowser({
           value={newDocType}
           onChange={(e) => setNewDocType((e.target as HTMLSelectElement).value as '' | '.docx' | '.xlsx' | '.pptx' | '.md')}
           style={{
-            background: '#080b10',
-            color: '#e2e8f0',
-            border: '1px solid rgba(255, 255, 255, 0.14)',
+            background: 'var(--light-input-bg, #080b10)',
+            color: 'var(--light-text, #e2e8f0)',
+            border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
             borderRadius: 4,
             padding: '3px 6px',
             fontSize: 12,
@@ -4516,15 +4516,15 @@ export function FileBrowser({
       data-testid="fb-shared-docs-panel"
       style={{
         padding: '8px 12px',
-        background: '#14181f',
-        borderBottom: '1px solid rgba(255, 255, 255, 0.09)',
+        background: 'var(--light-bg-elevated, #14181f)',
+        borderBottom: '1px solid var(--light-border-soft, rgba(255, 255, 255, 0.09))',
         maxHeight: 180,
         overflowY: 'auto',
         fontSize: 12,
       }}
     >
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-        <strong style={{ color: '#e2e8f0' }}>{t('doc_share.shared_docs_title', 'Team Shared Documents & Folders')}</strong>
+        <strong style={{ color: 'var(--light-text, #e2e8f0)' }}>{t('doc_share.shared_docs_title', 'Team Shared Documents & Folders')}</strong>
         <button
           type="button"
           class="fb-close"
@@ -4535,9 +4535,9 @@ export function FileBrowser({
         </button>
       </div>
       {sharedDocsLoading ? (
-        <div style={{ color: '#64748b' }}>…</div>
+        <div style={{ color: 'var(--light-text-muted, #64748b)' }}>…</div>
       ) : sharedDocs.length === 0 ? (
-        <div style={{ color: '#64748b' }}>{t('doc_share.no_shared_docs', 'No shared documents or folders yet.')}</div>
+        <div style={{ color: 'var(--light-text-muted, #64748b)' }}>{t('doc_share.no_shared_docs', 'No shared documents or folders yet.')}</div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
           {sharedDocs.map((item) => (
@@ -4581,16 +4581,16 @@ export function FileBrowser({
                 justifyContent: 'space-between',
                 padding: '4px 8px',
                 borderRadius: 4,
-                background: 'rgba(255, 255, 255, 0.06)',
+                background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.06))',
                 cursor: 'pointer',
-                color: '#e2e8f0',
+                color: 'var(--light-text, #e2e8f0)',
               }}
             >
               <span>
                 {item.targetKind === 'folder' ? '📁 ' : '📄 '}
                 {item.label || item.targetPath.split('/').pop() || item.targetPath}
               </span>
-              <span style={{ fontSize: 11, color: '#94a3b8' }}>
+              <span style={{ fontSize: 11, color: 'var(--light-text-muted, #94a3b8)' }}>
                 {item.role === 'editor' ? t('doc_share.role_editor', 'Editor') : t('doc_share.role_viewer', 'Viewer')}
               </span>
             </div>
@@ -4601,15 +4601,15 @@ export function FileBrowser({
               style={{
                 marginTop: 6,
                 padding: 8,
-                background: '#080b10',
-                border: '1px solid rgba(255, 255, 255, 0.12)',
+                background: 'var(--light-bg-subtle, #080b10)',
+                border: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))',
                 borderRadius: 4,
                 display: 'flex',
                 flexDirection: 'column',
                 gap: 4,
               }}
             >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11, color: '#94a3b8' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11, color: 'var(--light-text-muted, #94a3b8)' }}>
                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 160 }}>{sharedFolderView.currentPath}</span>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
                   {sharedFolderView.role === 'editor' && (
@@ -4617,7 +4617,7 @@ export function FileBrowser({
                       type="button"
                       data-testid="shared-folder-create-toggle"
                       onClick={() => setSharedShowCreate((prev) => !prev)}
-                      style={{ background: 'transparent', border: 'none', color: '#38bdf8', cursor: 'pointer', fontSize: 11, fontWeight: 600 }}
+                      style={{ background: 'transparent', border: 'none', color: 'var(--light-info, #38bdf8)', cursor: 'pointer', fontSize: 11, fontWeight: 600 }}
                       title={t('doc_share.new_doc_btn')}
                     >
                       +
@@ -4636,7 +4636,7 @@ export function FileBrowser({
                           setSharedFolderView((prev) => (prev && prev.serverId === targetServer) ? { ...prev, currentPath: res.path, entries: res.entries } : null);
                         });
                       }}
-                      style={{ background: 'transparent', border: 'none', color: '#60a5fa', cursor: 'pointer', fontSize: 11 }}
+                      style={{ background: 'transparent', border: 'none', color: 'var(--light-info, #60a5fa)', cursor: 'pointer', fontSize: 11 }}
                     >
                       ↑ {t('doc_share.up_dir', 'Up')}
                     </button>
@@ -4686,12 +4686,12 @@ export function FileBrowser({
                     value={sharedNewName}
                     onInput={(e) => setSharedNewName((e.target as HTMLInputElement).value)}
                     placeholder={t('doc_share.new_file_name', 'Name...')}
-                    style={{ flex: 1, minWidth: 80, padding: '3px 6px', background: '#080b10', color: '#e2e8f0', border: '1px solid rgba(255, 255, 255, 0.14)', borderRadius: 4, fontSize: 11 }}
+                    style={{ flex: 1, minWidth: 80, padding: '3px 6px', background: 'var(--light-input-bg, #080b10)', color: 'var(--light-text, #e2e8f0)', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))', borderRadius: 4, fontSize: 11 }}
                   />
                   <select
                     value={sharedNewKind}
                     onChange={(e) => setSharedNewKind((e.target as HTMLSelectElement).value as any)}
-                    style={{ padding: '3px', background: '#080b10', color: '#e2e8f0', border: '1px solid rgba(255, 255, 255, 0.14)', borderRadius: 4, fontSize: 11 }}
+                    style={{ padding: '3px', background: 'var(--light-input-bg, #080b10)', color: 'var(--light-text, #e2e8f0)', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))', borderRadius: 4, fontSize: 11 }}
                   >
                     <option value="docx">.docx</option>
                     <option value="xlsx">.xlsx</option>
@@ -4736,13 +4736,13 @@ export function FileBrowser({
                     justifyContent: 'space-between',
                     padding: '3px 6px',
                     borderRadius: 3,
-                    background: 'rgba(255, 255, 255, 0.055)',
+                    background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.055))',
                     cursor: 'pointer',
-                    color: '#e2e8f0',
+                    color: 'var(--light-text, #e2e8f0)',
                   }}
                 >
                   <span>{entry.isDir ? `📁 ${entry.name}` : `📄 ${entry.name}`}</span>
-                  <span style={{ fontSize: 10, color: '#94a3b8' }}>{entry.role ?? sharedFolderView.role}</span>
+                  <span style={{ fontSize: 10, color: 'var(--light-text-muted, #94a3b8)' }}>{entry.role ?? sharedFolderView.role}</span>
                 </div>
               ))}
             </div>
@@ -4779,7 +4779,7 @@ export function FileBrowser({
     >
       <div class="dialog" style={{ maxWidth: '400px' }} onClick={(e) => e.stopPropagation()}>
         <div class="dialog-body" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-          <div style={{ fontSize: '14px', color: '#e2e8f0', lineHeight: 1.5 }}>{pendingConfirm.message}</div>
+          <div style={{ fontSize: '14px', color: 'var(--light-text, #e2e8f0)', lineHeight: 1.5 }}>{pendingConfirm.message}</div>
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
             <button
               type="button"

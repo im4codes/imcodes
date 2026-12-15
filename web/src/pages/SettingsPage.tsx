@@ -1007,7 +1007,7 @@ export function SettingsPage({
     verticalAlign: 'middle',
   };
 
-  const messageColor = (type: 'ok' | 'err'): string => (type === 'ok' ? '#4ade80' : '#f87171');
+  const messageColor = (type: 'ok' | 'err'): string => (type === 'ok' ? 'var(--light-success, #4ade80)' : 'var(--light-danger, #f87171)');
 
   return (
     <div
@@ -1978,10 +1978,10 @@ export function SettingsPage({
                             ? 'rgba(239, 68, 68, 0.18)'
                             : 'rgba(148, 163, 184, 0.16)',
                         color: androidBgStatus?.connectionState === 'connected'
-                          ? '#4ade80'
+                          ? 'var(--light-success, #4ade80)'
                           : androidBgStatus?.connectionState === 'auth_error'
-                            ? '#f87171'
-                            : '#cbd5e1',
+                            ? 'var(--light-danger, #f87171)'
+                            : 'var(--light-text-secondary, #cbd5e1)',
                       }}
                     >
                       {t(

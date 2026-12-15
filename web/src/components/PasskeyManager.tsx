@@ -137,7 +137,7 @@ export function PasskeyManager() {
         <div class="dashboard-error">{error}</div>
       )}
       {slowNotice && (
-        <div role="status" class="dashboard-muted" style={{ color: '#fbbf24', marginBottom: 10 }}>
+        <div role="status" class="dashboard-muted" style={{ color: 'var(--light-warn, #fbbf24)', marginBottom: 10 }}>
           <span>{slowNotice}</span>
           {promptPending && (
             <button
@@ -164,7 +164,7 @@ export function PasskeyManager() {
               {credentials.map((cred) => (
                 <div key={cred.id} class="passkey-row">
                   <div class="passkey-row-main">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#94a3b8" stroke-width="2" style={{ flexShrink: 0 }}>
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--light-text-muted, #94a3b8)" stroke-width="2" style={{ flexShrink: 0 }}>
                       <path d="M12 2C9.24 2 7 4.24 7 7c0 2.08 1.26 3.86 3.08 4.63L9 22h6l-1.08-10.37C15.74 10.86 17 9.08 17 7c0-2.76-2.24-5-5-5z"/>
                       <circle cx="12" cy="7" r="2"/>
                     </svg>
@@ -187,7 +187,7 @@ export function PasskeyManager() {
                         </button>
                       </>
                     ) : (
-                      <button type="button" class="btn btn-ghost" style={{ fontSize: 12, padding: '4px 10px', color: '#f87171' }} onClick={() => setConfirmDelete(cred.id)}>
+                      <button type="button" class="btn btn-ghost" style={{ fontSize: 12, padding: '4px 10px', color: 'var(--light-danger, #f87171)' }} onClick={() => setConfirmDelete(cred.id)}>
                         {t('common.delete')}
                       </button>
                     )}

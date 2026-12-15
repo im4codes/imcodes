@@ -1377,8 +1377,8 @@ export function LoginPage({
         )}
 
         {!addAccountMode && savedAccounts.length > 0 && onQuickSwitchAccount && (
-          <div style={{ marginBottom: 16, padding: 10, borderRadius: 8, background: 'rgba(255, 255, 255, 0.045)', border: '1px solid rgba(255, 255, 255, 0.12)' }}>
-            <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 8 }}>{t('account.saved_accounts_signin')}</div>
+          <div style={{ marginBottom: 16, padding: 10, borderRadius: 8, background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.045))', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))' }}>
+            <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', marginBottom: 8 }}>{t('account.saved_accounts_signin')}</div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               {savedAccounts.map((acc) => (
                 <button
@@ -1392,7 +1392,7 @@ export function LoginPage({
                 >
                   <span>{acc.displayName?.trim() || acc.username?.trim() || acc.userId}</span>
                   {acc.enterprise?.enterpriseName && (
-                    <span style={{ fontSize: 11, color: '#94a3b8' }}>{acc.enterprise.enterpriseName}</span>
+                    <span style={{ fontSize: 11, color: 'var(--light-text-muted, #94a3b8)' }}>{acc.enterprise.enterpriseName}</span>
                   )}
                 </button>
               ))}
@@ -1401,7 +1401,7 @@ export function LoginPage({
         )}
 
         {(error || quickSwitchError) && (
-          <div role="alert" style={{ color: '#f87171', marginBottom: 16, textAlign: 'center', fontSize: 14 }}>
+          <div role="alert" style={{ color: 'var(--light-danger, #f87171)', marginBottom: 16, textAlign: 'center', fontSize: 14 }}>
             {error || quickSwitchError}
           </div>
         )}
@@ -1409,7 +1409,7 @@ export function LoginPage({
           <div
             role="status"
             data-testid="passkey-slow-prompt-notice"
-            style={{ color: '#fbbf24', marginBottom: 16, textAlign: 'center', fontSize: 13, lineHeight: 1.5 }}
+            style={{ color: 'var(--light-warn, #fbbf24)', marginBottom: 16, textAlign: 'center', fontSize: 13, lineHeight: 1.5 }}
           >
             <div>{passkeySlowNotice}</div>
             {passkeyPromptPending && (
@@ -1426,7 +1426,7 @@ export function LoginPage({
           </div>
         )}
         {resetSuccessMsg && (
-          <div style={{ color: '#4ade80', marginBottom: 16, textAlign: 'center', fontSize: 14 }}>
+          <div style={{ color: 'var(--light-success, #4ade80)', marginBottom: 16, textAlign: 'center', fontSize: 14 }}>
             {resetSuccessMsg}
           </div>
         )}
@@ -1438,9 +1438,9 @@ export function LoginPage({
                 role="status"
                 data-testid="passkey-unavailable-notice"
                 style={{
-                  color: '#fbbf24',
-                  background: 'rgba(251, 191, 36, 0.08)',
-                  border: '1px solid rgba(251, 191, 36, 0.25)',
+                  color: 'var(--light-warn, #fbbf24)',
+                  background: 'var(--light-bg-muted, rgba(251, 191, 36, 0.08))',
+                  border: '1px solid var(--light-warn, rgba(251, 191, 36, 0.25))',
                   borderRadius: 8,
                   padding: '10px 12px',
                   marginBottom: 14,
@@ -1482,9 +1482,9 @@ export function LoginPage({
                 </button>
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 16 }}>
-                  <div style={{ flex: 1, height: 1, background: '#334155' }} />
-                  <span style={{ color: '#64748b', fontSize: 12 }}>{t('login.or')}</span>
-                  <div style={{ flex: 1, height: 1, background: '#334155' }} />
+                  <div style={{ flex: 1, height: 1, background: 'var(--light-border, #334155)' }} />
+                  <span style={{ color: 'var(--light-text-muted, #64748b)', fontSize: 12 }}>{t('login.or')}</span>
+                  <div style={{ flex: 1, height: 1, background: 'var(--light-border, #334155)' }} />
                 </div>
               </>
             )}
@@ -1583,10 +1583,10 @@ export function LoginPage({
           const countdownText = `${mins}:${secs.toString().padStart(2, '0')}`;
           return (
             <div data-testid="login-qr-panel" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12 }}>
-              <div style={{ fontSize: 15, fontWeight: 600, color: '#f8fafc', textAlign: 'center' }}>
+              <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--light-text, #f8fafc)', textAlign: 'center' }}>
                 {t('login.qr_title')}
               </div>
-              <p style={{ color: '#94a3b8', fontSize: 13, textAlign: 'center', margin: 0, lineHeight: 1.5 }}>
+              <p style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: 13, textAlign: 'center', margin: 0, lineHeight: 1.5 }}>
                 {t('login.qr_hint')}
               </p>
 
@@ -1657,11 +1657,11 @@ export function LoginPage({
               </div>
 
               {qrConfirming ? (
-                <div data-testid="login-qr-confirming" style={{ color: '#4ade80', fontSize: 13, fontWeight: 500 }}>
+                <div data-testid="login-qr-confirming" style={{ color: 'var(--light-success, #4ade80)', fontSize: 13, fontWeight: 500 }}>
                   {t('login.qr_confirming')}
                 </div>
               ) : qrSession && !qrExpired && !qrLoading ? (
-                <div data-testid="login-qr-countdown" style={{ color: '#94a3b8', fontSize: 12 }}>
+                <div data-testid="login-qr-countdown" style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: 12 }}>
                   {t('login.qr_expires_in', { time: countdownText })}
                 </div>
               ) : null}
@@ -1725,7 +1725,7 @@ export function LoginPage({
                   display: 'flex',
                   alignItems: 'center',
                   gap: 8,
-                  color: '#94a3b8',
+                  color: 'var(--light-text-muted, #94a3b8)',
                   fontSize: 13,
                   cursor: 'pointer',
                   userSelect: 'none',
@@ -1750,7 +1750,7 @@ export function LoginPage({
               {emailAuthEnabled && (
                 <button
                   type="button"
-                  style={{ background: 'none', border: 'none', color: '#60a5fa', fontSize: 13, cursor: 'pointer', padding: 0 }}
+                  style={{ background: 'none', border: 'none', color: 'var(--light-info, #60a5fa)', fontSize: 13, cursor: 'pointer', padding: 0 }}
                   onClick={() => {
                     setMode('forgot_password');
                     setError(null);
@@ -1847,7 +1847,7 @@ export function LoginPage({
 
         {mode === 'password_register' && (
           <>
-            <p style={{ color: '#94a3b8', fontSize: 13, marginBottom: 16 }}>
+            <p style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: 13, marginBottom: 16 }}>
               {emailAuthEnabled ? t('login.password_register_email_hint') : t('login.password_register_hint')}
             </p>
             <input
@@ -1969,7 +1969,7 @@ export function LoginPage({
 
         {mode === 'forgot_password' && (
           <>
-            <p style={{ color: '#94a3b8', fontSize: 13, marginBottom: 16 }}>
+            <p style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: 13, marginBottom: 16 }}>
               {t('login.forgot_password_hint')}
             </p>
             <input
@@ -2063,7 +2063,7 @@ export function LoginPage({
 
         {mode === 'change_password' && (
           <>
-            <p style={{ color: '#f59e0b', fontSize: 14, marginBottom: 16, textAlign: 'center' }}>
+            <p style={{ color: 'var(--light-warn, #f59e0b)', fontSize: 14, marginBottom: 16, textAlign: 'center' }}>
               {t('login.must_change_password')}
             </p>
             <input
@@ -2097,7 +2097,7 @@ export function LoginPage({
 
         {mode === 'register' && (
           <>
-            <p style={{ color: '#94a3b8', fontSize: 14, marginBottom: 16 }}>
+            <p style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: 14, marginBottom: 16 }}>
               {t('login.passkey_register_hint')}
             </p>
             <input
@@ -2170,11 +2170,11 @@ export function LoginPage({
         {mode !== 'buttons' && renderLoginAuthExtension('panel')}
       {onChangeServer && (
         <div style={{ marginTop: 20, textAlign: 'center' }}>
-          <span style={{ fontSize: 12, color: '#475569' }}>
+          <span style={{ fontSize: 12, color: 'var(--light-text-muted, #475569)' }}>
             {serverUrl}&nbsp;
           </span>
           <button
-            style={{ background: 'none', border: 'none', color: '#64748b', fontSize: 12, cursor: 'pointer', textDecoration: 'underline', padding: 0 }}
+            style={{ background: 'none', border: 'none', color: 'var(--light-text-muted, #64748b)', fontSize: 12, cursor: 'pointer', textDecoration: 'underline', padding: 0 }}
             onClick={handleChangeServerClick}
             disabled={loading && !passkeyPromptPending}
           >
@@ -2187,7 +2187,7 @@ export function LoginPage({
             href="https://im.codes/privacy.html"
             target="_blank"
             rel="noopener noreferrer"
-            style={{ color: '#64748b', fontSize: 12, textDecoration: 'none', marginRight: 16 }}
+            style={{ color: 'var(--light-text-muted, #64748b)', fontSize: 12, textDecoration: 'none', marginRight: 16 }}
           >
             {t('settings.privacy_policy')}
           </a>
@@ -2195,7 +2195,7 @@ export function LoginPage({
             href="https://im.codes/terms.html"
             target="_blank"
             rel="noopener noreferrer"
-            style={{ color: '#64748b', fontSize: 12, textDecoration: 'none' }}
+            style={{ color: 'var(--light-text-muted, #64748b)', fontSize: 12, textDecoration: 'none' }}
           >
             {t('settings.terms_of_service')}
           </a>

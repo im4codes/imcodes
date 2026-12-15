@@ -260,23 +260,45 @@ function formatDateTimeLocalInput(ts: number | null | undefined): string {
 }
 
 const statusColors: Record<string, string> = {
-  [CRON_STATUS.ACTIVE]: '#4ade80',
-  [CRON_STATUS.PAUSED]: '#94a3b8',
-  [CRON_STATUS.EXPIRED]: '#fbbf24',
-  [CRON_STATUS.ERROR]: '#f87171',
+  [CRON_STATUS.ACTIVE]: 'var(--light-success, #4ade80)',
+  [CRON_STATUS.PAUSED]: 'var(--light-text-muted, #94a3b8)',
+  [CRON_STATUS.EXPIRED]: 'var(--light-warn, #fbbf24)',
+  [CRON_STATUS.ERROR]: 'var(--light-danger, #f87171)',
 };
 
-function jobStatusDisplay(job: CronJob, t: (key: string) => string): { label: string; color: string; variant: string } {
+const statusPillRgba: Record<string, { borderColor: string; background: string }> = {
+  [CRON_STATUS.ACTIVE]: { borderColor: 'rgba(74, 222, 128, 0.27)', background: 'rgba(74, 222, 128, 0.08)' },
+  [CRON_STATUS.PAUSED]: { borderColor: 'rgba(148, 163, 184, 0.27)', background: 'rgba(148, 163, 184, 0.08)' },
+  [CRON_STATUS.EXPIRED]: { borderColor: 'rgba(251, 191, 36, 0.27)', background: 'rgba(251, 191, 36, 0.08)' },
+  [CRON_STATUS.ERROR]: { borderColor: 'rgba(248, 113, 113, 0.27)', background: 'rgba(248, 113, 113, 0.08)' },
+};
+
+function jobStatusDisplay(job: CronJob, t: (key: string) => string): { label: string; color: string; borderColor: string; background: string; variant: string } {
   const hasPending = Boolean(job.has_pending_delivery || job.pending_delivery_status);
   if (job.pending_delivery_status === 'awaiting_retry') {
-    return { label: t('cron.pending_retry'), color: '#38bdf8', variant: 'retrying' };
+    return {
+      label: t('cron.pending_retry'),
+      color: 'var(--light-info, #38bdf8)',
+      borderColor: 'rgba(56, 189, 248, 0.27)',
+      background: 'rgba(56, 189, 248, 0.08)',
+      variant: 'retrying',
+    };
   }
   if (hasPending && (job.status === CRON_STATUS.EXPIRED || (job.expires_at != null && job.expires_at <= Date.now()))) {
-    return { label: t('cron.pending_delivery'), color: '#38bdf8', variant: 'pending' };
+    return {
+      label: t('cron.pending_delivery'),
+      color: 'var(--light-info, #38bdf8)',
+      borderColor: 'rgba(56, 189, 248, 0.27)',
+      background: 'rgba(56, 189, 248, 0.08)',
+      variant: 'pending',
+    };
   }
+  const rgba = statusPillRgba[job.status] ?? { borderColor: 'rgba(148, 163, 184, 0.27)', background: 'rgba(148, 163, 184, 0.08)' };
   return {
     label: t(`cron.${job.status}`),
-    color: statusColors[job.status] ?? '#94a3b8',
+    color: statusColors[job.status] ?? 'var(--light-text-muted, #94a3b8)',
+    borderColor: rgba.borderColor,
+    background: rgba.background,
     variant: job.status,
   };
 }
@@ -645,7 +667,7 @@ export function CronManager({ serverId, projectName, sessions, subSessions = [],
                     )}
                     <span
                       class="cron-task-status-pill"
-                      style={{ color: statusColor, borderColor: `${statusColor}44`, background: `${statusColor}14` }}
+                      style={{ color: statusColor, borderColor: statusDisplay.borderColor, background: statusDisplay.background }}
                     >
                       {statusDisplay.label}
                     </span>
@@ -838,7 +860,7 @@ function CrossJobExecutionList({ executions, loading, serverNameMap, showAllServ
                 <span class="cron-execution-card-title">
                 {exec.job_name}
                 </span>
-                <span class="cron-execution-status" style={{ color: execStatusColor(exec.status, exec.receipt_state), borderColor: `${execStatusColor(exec.status, exec.receipt_state)}55`, background: `${execStatusColor(exec.status, exec.receipt_state)}12` }}>
+                <span class="cron-execution-status" style={execStatusPillStyle(exec.status, exec.receipt_state)}>
                 {execStatusLabel(exec.status, t, exec.receipt_state)}
                 </span>
               </div>
@@ -906,15 +928,35 @@ function CrossJobExecutionList({ executions, loading, serverNameMap, showAllServ
 
 const execStatusColor = (status: string, receiptState?: string | null): string => {
   if (status === 'dispatched') {
-    if (receiptState === 'awaiting_receipt' || receiptState === 'accepted') return '#38bdf8';
-    return '#4ade80';
+    if (receiptState === 'awaiting_receipt' || receiptState === 'accepted') return 'var(--light-info, #38bdf8)';
+    return 'var(--light-success, #4ade80)';
   }
-  if (status === 'manual_trigger') return '#60a5fa';
+  if (status === 'manual_trigger') return 'var(--light-info, #60a5fa)';
   if (status === 'awaiting_retry' || status === 'pending_dispatch' || status === 'dispatching' || status === 'sending') {
-    return '#38bdf8';
+    return 'var(--light-info, #38bdf8)';
   }
-  if (status === 'error') return '#f87171';
-  return '#fbbf24';
+  if (status === 'error') return 'var(--light-danger, #f87171)';
+  return 'var(--light-warn, #fbbf24)';
+};
+
+const execStatusPillStyle = (status: string, receiptState?: string | null): { color: string; borderColor: string; background: string } => {
+  const color = execStatusColor(status, receiptState);
+  if (status === 'dispatched') {
+    if (receiptState === 'awaiting_receipt' || receiptState === 'accepted') {
+      return { color, borderColor: 'rgba(56, 189, 248, 0.33)', background: 'rgba(56, 189, 248, 0.07)' };
+    }
+    return { color, borderColor: 'rgba(74, 222, 128, 0.33)', background: 'rgba(74, 222, 128, 0.07)' };
+  }
+  if (status === 'manual_trigger') {
+    return { color, borderColor: 'rgba(96, 165, 250, 0.33)', background: 'rgba(96, 165, 250, 0.07)' };
+  }
+  if (status === 'awaiting_retry' || status === 'pending_dispatch' || status === 'dispatching' || status === 'sending') {
+    return { color, borderColor: 'rgba(56, 189, 248, 0.33)', background: 'rgba(56, 189, 248, 0.07)' };
+  }
+  if (status === 'error') {
+    return { color, borderColor: 'rgba(248, 113, 113, 0.33)', background: 'rgba(248, 113, 113, 0.07)' };
+  }
+  return { color, borderColor: 'rgba(251, 191, 36, 0.33)', background: 'rgba(251, 191, 36, 0.07)' };
 };
 
 function CronHistoryPanel({ executions, job, onViewDiscussion, onNavigateSession, t, subPanelZIndex, onWindowFocus, portalSubPanels }: {
@@ -983,7 +1025,7 @@ function CronHistoryPanel({ executions, job, onViewDiscussion, onNavigateSession
             <div class="cron-execution-card-body">
               <div class="cron-execution-card-title-row">
                 <span class="cron-execution-time">◷ {fmtTime(exec.created_at)}</span>
-                <span class="cron-execution-status" style={{ color: execStatusColor(exec.status, exec.receipt_state), borderColor: `${execStatusColor(exec.status, exec.receipt_state)}55`, background: `${execStatusColor(exec.status, exec.receipt_state)}12` }}>
+                <span class="cron-execution-status" style={execStatusPillStyle(exec.status, exec.receipt_state)}>
                 {execStatusLabel(exec.status, t, exec.receipt_state)}
                 </span>
               </div>
@@ -1161,7 +1203,7 @@ export function ExecDetailView({
             <span class="cron-execution-hero-icon" style={{ fontSize: '13px', width: '20px', height: '20px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>⌁</span>
             {jobName || t('cron.title')}
           </span>
-          <span class="cron-execution-status" style={{ color: execStatusColor(exec.status, exec.receipt_state), borderColor: `${execStatusColor(exec.status, exec.receipt_state)}55`, background: `${execStatusColor(exec.status, exec.receipt_state)}12` }}>
+          <span class="cron-execution-status" style={execStatusPillStyle(exec.status, exec.receipt_state)}>
             <span class="cron-execution-status-dot" style={{ background: execStatusColor(exec.status, exec.receipt_state) }} />
             {execStatusLabel(exec.status, t, exec.receipt_state)}
           </span>

@@ -1869,8 +1869,8 @@ function RepoPageInner({ ws, sessionId, projectDir, serverId, callbackTargets, f
   }
 
   function renderPRDetail(detail: any) {
-    const reviewColor = detail.reviewDecision === 'APPROVED' ? '#4ade80' : detail.reviewDecision === 'CHANGES_REQUESTED' ? '#ef4444' : '#f59e0b';
-    const checksColor = detail.checksStatus === 'success' ? '#4ade80' : detail.checksStatus === 'failure' ? '#ef4444' : detail.checksStatus === 'pending' ? '#f59e0b' : '#6b7280';
+    const reviewColor = detail.reviewDecision === 'APPROVED' ? 'var(--light-success, #4ade80)' : detail.reviewDecision === 'CHANGES_REQUESTED' ? 'var(--light-danger, #ef4444)' : 'var(--light-warn, #f59e0b)';
+    const checksColor = detail.checksStatus === 'success' ? 'var(--light-success, #4ade80)' : detail.checksStatus === 'failure' ? 'var(--light-danger, #ef4444)' : detail.checksStatus === 'pending' ? 'var(--light-warn, #f59e0b)' : 'var(--light-text-muted, #6b7280)';
     return (
       <div class="repo-detail-panel">
         {detail.body && (
@@ -1948,12 +1948,22 @@ function RepoPageInner({ ws, sessionId, projectDir, serverId, callbackTargets, f
   };
 
   const actionStatusColor = (status: string, conclusion: string | null | undefined) => {
-    if (status === 'in_progress' || status === 'running') return '#f59e0b';
-    if (status === 'queued' || status === 'waiting' || status === 'pending') return '#94a3b8';
-    if (conclusion === 'success') return '#4ade80';
-    if (conclusion === 'failure') return '#ef4444';
-    if (conclusion === 'cancelled') return '#6b7280';
-    return '#94a3b8';
+    if (status === 'in_progress' || status === 'running') return 'var(--light-warn, #f59e0b)';
+    if (status === 'queued' || status === 'waiting' || status === 'pending') return 'var(--light-text-muted, #94a3b8)';
+    if (conclusion === 'success') return 'var(--light-success, #4ade80)';
+    if (conclusion === 'failure') return 'var(--light-danger, #ef4444)';
+    if (conclusion === 'cancelled') return 'var(--light-text-muted, #6b7280)';
+    return 'var(--light-text-muted, #94a3b8)';
+  };
+
+  const actionStatusBorder = (status: string, conclusion: string | null | undefined, alpha: '33' | '44') => {
+    const a = alpha === '33' ? '0.2' : '0.27';
+    if (status === 'in_progress' || status === 'running') return `rgba(245, 158, 11, ${a})`;
+    if (status === 'queued' || status === 'waiting' || status === 'pending') return `rgba(148, 163, 184, ${a})`;
+    if (conclusion === 'success') return `rgba(74, 222, 128, ${a})`;
+    if (conclusion === 'failure') return `rgba(239, 68, 68, ${a})`;
+    if (conclusion === 'cancelled') return `rgba(107, 114, 128, ${a})`;
+    return `rgba(148, 163, 184, ${a})`;
   };
 
   const actionStatusLabel = (status: unknown, conclusion: unknown) => {
@@ -1966,6 +1976,7 @@ function RepoPageInner({ ws, sessionId, projectDir, serverId, callbackTargets, f
 
   const renderJobStatusIcon = (status: string, conclusion: string | null | undefined) => {
     const color = actionStatusColor(status, conclusion);
+    const trackColor = actionStatusBorder(status, conclusion, '33');
     const label = actionStatusLabel(status, conclusion);
     if (status === 'running' || status === 'in_progress') {
       return (
@@ -1974,7 +1985,7 @@ function RepoPageInner({ ws, sessionId, projectDir, serverId, callbackTargets, f
           title={label}
           class="repo-job-spinner"
           style={{
-            border: `2px solid ${color}33`,
+            border: `2px solid ${trackColor}`,
             borderTopColor: color,
           }}
         />
@@ -1991,12 +2002,13 @@ function RepoPageInner({ ws, sessionId, projectDir, serverId, callbackTargets, f
     );
   };
 
-  const EVENT_COLORS: Record<string, string> = {
-    push: '#3b82f6',
-    pull_request: '#a78bfa',
-    schedule: '#f59e0b',
-    workflow_dispatch: '#14b8a6',
+  const EVENT_CHIP_STYLES: Record<string, { color: string; bg: string; border: string }> = {
+    push: { color: 'var(--light-info, #3b82f6)', bg: 'rgba(59, 130, 246, 0.13)', border: 'rgba(59, 130, 246, 0.27)' },
+    pull_request: { color: 'var(--light-info, #a78bfa)', bg: 'rgba(167, 139, 250, 0.13)', border: 'rgba(167, 139, 250, 0.27)' },
+    schedule: { color: 'var(--light-warn, #f59e0b)', bg: 'rgba(245, 158, 11, 0.13)', border: 'rgba(245, 158, 11, 0.27)' },
+    workflow_dispatch: { color: 'var(--light-success, #14b8a6)', bg: 'rgba(20, 184, 166, 0.13)', border: 'rgba(20, 184, 166, 0.27)' },
   };
+  const FALLBACK_EVENT_CHIP_STYLE = { color: 'var(--light-text-muted, #64748b)', bg: 'rgba(100, 116, 139, 0.13)', border: 'rgba(100, 116, 139, 0.27)' };
 
   const renderActionItem = (item: any) => {
     const color = actionStatusColor(item.status, item.conclusion);
@@ -2007,7 +2019,7 @@ function RepoPageInner({ ws, sessionId, projectDir, serverId, callbackTargets, f
     const commitMsg = item.commitMessage ?? item.headCommit?.message;
     const fullCommitMsg = item.headCommitMessage ?? commitMsg;
     const actor = typeof item.actor === 'string' ? item.actor : item.actor?.login;
-    const eventColor = item.event ? (EVENT_COLORS[item.event] ?? '#64748b') : undefined;
+    const eventStyle = item.event ? (EVENT_CHIP_STYLES[item.event] ?? FALLBACK_EVENT_CHIP_STYLE) : undefined;
     const actionKey = `actions:${item.id}`;
     const isExpanded = expandedKey === actionKey;
     const actionDetail = detailData.get(actionKey);
@@ -2042,13 +2054,13 @@ function RepoPageInner({ ws, sessionId, projectDir, serverId, callbackTargets, f
             {item.runNumber && (
               <span class="repo-num-chip">#{item.runNumber}</span>
             )}
-            {item.event && (
+            {item.event && eventStyle && (
               <span
                 class="repo-event-chip"
                 style={{
-                  background: `${eventColor}20`,
-                  color: eventColor,
-                  borderColor: `${eventColor}44`,
+                  background: eventStyle.bg,
+                  color: eventStyle.color,
+                  borderColor: eventStyle.border,
                 }}
               >
                 {item.event}
@@ -2072,10 +2084,10 @@ function RepoPageInner({ ws, sessionId, projectDir, serverId, callbackTargets, f
             {actor && <span>{actor}</span>}
             {duration != null && duration > 0 && <span>⏱ {formatDuration(duration)}</span>}
             {(item.status === 'running' || item.status === 'queued') && item.createdAt && (
-              <span style={{ color: '#f59e0b' }}>⏱ {formatDuration(Date.now() - item.createdAt)}</span>
+              <span style={{ color: 'var(--light-warn, #f59e0b)' }}>⏱ {formatDuration(Date.now() - item.createdAt)}</span>
             )}
             {item.runAttempt && item.runAttempt > 1 && (
-              <span style={{ color: '#f59e0b' }}>attempt #{item.runAttempt}</span>
+              <span style={{ color: 'var(--light-warn, #f59e0b)' }}>attempt #{item.runAttempt}</span>
             )}
             {item.createdAt && <span>{formatTime(item.createdAt)} ({formatRelativeTs(item.createdAt)})</span>}
           </div>
@@ -2087,13 +2099,13 @@ function RepoPageInner({ ws, sessionId, projectDir, serverId, callbackTargets, f
           {!isExpanded && visibleJobs.length > 0 && (
             <div class="repo-job-pills">
               {visibleJobs.map((job: any) => {
-                const jobColor = actionStatusColor(job.status, job.conclusion);
+                const jobBorder = actionStatusBorder(job.status, job.conclusion, '44');
                 return (
                   <span
                     key={job.id}
                     title={`${job.name} · ${actionStatusLabel(job.status, job.conclusion)}`}
                     class="repo-job-pill"
-                    style={{ borderColor: `${jobColor}44` }}
+                    style={{ borderColor: jobBorder }}
                   >
                     {renderJobStatusIcon(job.status, job.conclusion)}
                     <span class="repo-job-pill-name">{job.name}</span>
@@ -2248,7 +2260,7 @@ function RepoPageInner({ ws, sessionId, projectDir, serverId, callbackTargets, f
           {tab.items.map(renderer)}
         </div>
         {tab.loading && !tab.refreshing && (
-          <div style={{ padding: 12, textAlign: 'center', color: '#94a3b8', fontSize: 12 }}>
+          <div style={{ padding: 12, textAlign: 'center', color: 'var(--light-text-muted, #94a3b8)', fontSize: 12 }}>
             {t('common.loading')}
           </div>
         )}

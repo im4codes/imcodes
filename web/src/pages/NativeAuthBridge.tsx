@@ -240,13 +240,13 @@ export function NativeAuthBridge({ callbackUrl }: Props) {
         </div>
 
         {status && (
-          <div style={{ color: '#60a5fa', marginBottom: 12, textAlign: 'center', fontSize: 12, fontFamily: 'monospace' }}>
+          <div style={{ color: 'var(--light-info, #60a5fa)', marginBottom: 12, textAlign: 'center', fontSize: 12, fontFamily: 'monospace' }}>
             {status}
           </div>
         )}
 
         {error && (
-          <div style={{ color: '#f87171', marginBottom: 16, textAlign: 'center', fontSize: 14, wordBreak: 'break-all' }}>
+          <div style={{ color: 'var(--light-danger, #f87171)', marginBottom: 16, textAlign: 'center', fontSize: 14, wordBreak: 'break-all' }}>
             {error}
           </div>
         )}
@@ -256,7 +256,7 @@ export function NativeAuthBridge({ callbackUrl }: Props) {
           <div style={{ marginBottom: 16, textAlign: 'center' }}>
             <a
               href={callbackLink}
-              style={{ color: '#60a5fa', fontSize: 14, textDecoration: 'underline' }}
+              style={{ color: 'var(--light-info, #60a5fa)', fontSize: 14, textDecoration: 'underline' }}
             >
               {t('login.native_callback_fallback')}
             </a>
@@ -290,7 +290,7 @@ export function NativeAuthBridge({ callbackUrl }: Props) {
 
         {mode === 'register' && (
           <>
-            <p style={{ color: '#94a3b8', fontSize: 14, marginBottom: 16 }}>
+            <p style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: 14, marginBottom: 16 }}>
               {t('login.passkey_register_hint')}
             </p>
             <input

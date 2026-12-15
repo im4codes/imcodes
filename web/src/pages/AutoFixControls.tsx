@@ -95,7 +95,7 @@ export function AutoFixControls({ apiKey, serverId, projectName, isRunning, onSt
     }
   }
 
-  const priorityColors: Record<number, string> = { 0: '#ef4444', 1: '#f97316', 2: '#eab308', 3: '#6b7280' };
+  const priorityColors: Record<number, string> = { 0: 'var(--light-danger, #ef4444)', 1: 'var(--light-warn, #f97316)', 2: 'var(--light-warn, #eab308)', 3: 'var(--light-text-muted, #6b7280)' };
   const priorityLabels: Record<number, string> = { 0: 'P0', 1: 'P1', 2: 'P2', 3: 'P3' };
 
   return (

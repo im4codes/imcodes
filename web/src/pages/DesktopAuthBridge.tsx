@@ -57,9 +57,9 @@ export function DesktopAuthBridge({ callbackUrl }: Props) {
     <div class="login-page">
       <div class="login-card">
         <h1>IM.codes</h1>
-        <p style={{ color: '#94a3b8', marginBottom: 16, textAlign: 'center' }}>{status}</p>
+        <p style={{ color: 'var(--light-text-muted, #94a3b8)', marginBottom: 16, textAlign: 'center' }}>{status}</p>
         {error && (
-          <div style={{ color: '#f87171', marginBottom: 16, textAlign: 'center', fontSize: 14 }}>
+          <div style={{ color: 'var(--light-danger, #f87171)', marginBottom: 16, textAlign: 'center', fontSize: 14 }}>
             {error}
           </div>
         )}

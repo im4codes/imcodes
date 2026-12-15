@@ -145,9 +145,9 @@ function DiscussionActionButton({ active, compact, onAction }: ActionButtonProps
         class="discussions-progress-stop"
         style={{
           ...(compact ? { padding: '2px 7px', fontSize: '10px' } : {}),
-          background: 'rgba(239,68,68,0.3)',
-          borderColor: '#ef4444',
-          color: '#f87171',
+          background: 'var(--light-danger-bg, rgba(239,68,68,0.3))',
+          borderColor: 'var(--light-danger, #ef4444)',
+          color: 'var(--light-danger, #f87171)',
         }}
         onClick={(e) => {
           e.stopPropagation();
@@ -555,7 +555,7 @@ export const P2pProgressCard = memo(function P2pProgressCard({
       {discussion.state === 'failed' && (discussion.displayReasonKey || discussion.error) && (
         <div class="discussion-card-body">
           <div class="discussion-status failed">✕ {t('discussion.failed_status')}</div>
-          <div class="discussion-conclusion" style={{ color: '#f87171' }}>
+          <div class="discussion-conclusion" style={{ color: 'var(--light-danger, #f87171)' }}>
             {discussion.displayReasonKey ? t(discussion.displayReasonKey) : discussion.error}
           </div>
         </div>

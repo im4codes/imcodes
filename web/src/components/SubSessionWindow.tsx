@@ -1254,7 +1254,7 @@ export function SubSessionWindow({
           <span class="subsession-title"><SubSessionTaskTitle sessionName={sub.sessionName} serverId={serverId ?? sub.serverId} fallback={typeLabel} /></span>
         )}
         {inP2p && <span class="p2p-tag">{t('session.p2p_tag')}</span>}
-        {sub.ccPresetId && <span style={{ fontSize: 11, color: '#f59e0b' }} title={`Custom API: ${sub.ccPresetId}`}>◉</span>}
+        {sub.ccPresetId && <span style={{ fontSize: 11, color: 'var(--light-warn, #f59e0b)' }} title={`Custom API: ${sub.ccPresetId}`}>◉</span>}
         <div style={{ marginLeft: 'auto', display: 'flex', gap: 10 }}>
           {!isMobile && onClosePairSplit && <button
             type="button"

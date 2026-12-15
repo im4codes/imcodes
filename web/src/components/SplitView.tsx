@@ -15,7 +15,7 @@ export function SplitView({ tasks, onAbort, onRetry }: SplitViewProps) {
     return (
       <div
         class="split-view split-view--empty"
-        style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '200px', color: '#64748b', fontSize: '14px' }}
+        style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '200px', color: 'var(--light-text-muted, #64748b)', fontSize: '14px' }}
       >
         No active tasks
       </div>
@@ -76,7 +76,7 @@ export function SplitView({ tasks, onAbort, onRetry }: SplitViewProps) {
           <div
             key={task.id}
             class="split-view__item"
-            style={{ background: 'rgba(255, 255, 255, 0.045)', borderRadius: '8px', border: '1px solid rgba(255, 255, 255, 0.12)', padding: '12px', display: 'flex', flexDirection: 'column', gap: '10px' }}
+            style={{ background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.045))', borderRadius: '8px', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))', padding: '12px', display: 'flex', flexDirection: 'column', gap: '10px' }}
           >
             <TaskCard
               task={task}
@@ -87,14 +87,14 @@ export function SplitView({ tasks, onAbort, onRetry }: SplitViewProps) {
             <div
               class="split-view__mini-terminal"
               style={{
-                background: '#0f0f13',
+                background: 'var(--light-bg, #0f0f13)',
                 borderRadius: '4px',
-                border: '1px solid #334155',
+                border: '1px solid var(--light-border, #334155)',
                 padding: '8px 12px',
                 minHeight: '60px',
                 display: 'flex',
                 alignItems: 'center',
-                color: '#334155',
+                color: 'var(--light-text-muted, #334155)',
                 fontSize: '11px',
               }}
             >

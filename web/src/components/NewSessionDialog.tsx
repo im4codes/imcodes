@@ -1621,7 +1621,7 @@ export function NewSessionDialog({
                   style={{
                     background: "none",
                     border: "none",
-                    color: "#3b82f6",
+                    color: "var(--light-info, #3b82f6)",
                     cursor: "pointer",
                     fontSize: 12,
                     padding: 0,
@@ -1670,7 +1670,7 @@ export function NewSessionDialog({
               )}
               {ccPresets.length === 0 && !showPresetEditor && (
                 <div
-                  style={{ fontSize: 12, color: "#475569", padding: "4px 0" }}
+                  style={{ fontSize: 12, color: "var(--light-text-muted, #475569)", padding: "4px 0" }}
                 >
                   {t("new_session.api_provider_default_help")}
                 </div>
@@ -1925,10 +1925,10 @@ export function NewSessionDialog({
               color: "var(--light-danger, #f87171)",
               fontSize: 13,
               margin: "0 0 12px",
-              background: "#450a0a",
+              background: "var(--light-danger-bg, #450a0a)",
               padding: "8px 12px",
               borderRadius: 4,
-              border: "1px solid #7f1d1d",
+              border: "1px solid var(--light-danger, #7f1d1d)",
             }}
           >
             {error}

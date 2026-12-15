@@ -976,7 +976,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
               <div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
                   <span style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)' }}>{providerPresetLabel}</span>
-                  <button type="button" style={{ background: 'none', border: 'none', color: '#3b82f6', cursor: 'pointer', fontSize: 11, padding: 0 }} onClick={() => setShowPresetEditor(!showPresetEditor)}>
+                  <button type="button" style={{ background: 'none', border: 'none', color: 'var(--light-info, #3b82f6)', cursor: 'pointer', fontSize: 11, padding: 0 }} onClick={() => setShowPresetEditor(!showPresetEditor)}>
                     {showPresetEditor ? `▾ ${t('common.close')}` : t('new_session.api_provider_add_edit')}
                   </button>
                 </div>
@@ -986,7 +986,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
 	                    {ccPresets.map((p) => <option key={p.name} value={p.name}>{p.name}{getCcPresetEffectiveModel(p) ? ` (${getCcPresetEffectiveModel(p)})` : ''}</option>)}
 	                  </select>
                 ) : !showPresetEditor && (
-                  <div style={{ fontSize: 11, color: '#475569' }}>{t('new_session.api_provider_default')}</div>
+                  <div style={{ fontSize: 11, color: 'var(--light-text-muted, #475569)' }}>{t('new_session.api_provider_default')}</div>
                 )}
                 {isCodexPresetIncompatible && (
                   <div role="alert" class="cc-preset-alert" style={{ marginTop: 8 }}>

@@ -106,7 +106,7 @@ export function SessionUsagePanel({ targetSessionName, onClose }: Props) {
           <>
             <div style={headlineStyle}>
               <div style={{ fontSize: 11, color: 'var(--light-text-muted, #94a3b8)' }}>{t('sessionUsage.group')}</div>
-              <div style={{ fontSize: 26, fontWeight: 700, color: '#f8fafc' }}>{formatUsageNumber(total.totalTokens)}</div>
+              <div style={{ fontSize: 26, fontWeight: 700, color: 'var(--light-text, #f8fafc)' }}>{formatUsageNumber(total.totalTokens)}</div>
               <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', marginBottom: 8 }}>{formatUsageCost(total.costUsdMicros, unknown)}</div>
               {/* input/cache/output as separate tiles (each its own count +
                   share of the total) instead of one crammed inline line --
@@ -184,7 +184,7 @@ function RowList({ rows, unknown, emptyLabel }: {
       {rows.map((r, i) => (
         <div
           key={`${r.label}:${i}`}
-          style={{ ...rowStyle, borderColor: r.highlight ? '#38bdf8' : '#1f2937' }}
+          style={{ ...rowStyle, borderColor: r.highlight ? 'var(--light-info, #38bdf8)' : 'var(--light-border, #1f2937)' }}
         >
           <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
             <span style={{ color: 'var(--light-text, #e2e8f0)', fontWeight: 600 }}>{r.label}</span>
@@ -220,9 +220,9 @@ function Chip({ active, onClick, children }: { active: boolean; onClick: () => v
         padding: '3px 10px',
         borderRadius: 6,
         cursor: 'pointer',
-        border: `1px solid ${active ? 'rgba(255, 255, 255, 0.22)' : 'rgba(255, 255, 255, 0.10)'}`,
-        background: active ? 'rgba(255, 255, 255, 0.10)' : 'transparent',
-        color: active ? '#f8fafc' : '#94a3b8',
+        border: `1px solid ${active ? 'var(--light-border-strong, rgba(255, 255, 255, 0.22))' : 'var(--light-border, rgba(255, 255, 255, 0.10))'}`,
+        background: active ? 'var(--light-bg-active, rgba(255, 255, 255, 0.10))' : 'transparent',
+        color: active ? 'var(--light-text, #f8fafc)' : 'var(--light-text-muted, #94a3b8)',
       }}
     >
       {children}
@@ -280,7 +280,7 @@ function shortName(sessionName: string): string {
 }
 
 const mutedStyle = { color: 'var(--light-text-muted, #94a3b8)', fontSize: 13, padding: 20, textAlign: 'center' } as const;
-const headlineStyle = { background: 'rgba(255, 255, 255, 0.045)', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))', borderRadius: 8, padding: 12 } as const;
+const headlineStyle = { background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.045))', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))', borderRadius: 8, padding: 12 } as const;
 const sectionTitleStyle = { fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', fontWeight: 600, margin: '14px 0 6px' } as const;
 const rowStyle = {
   display: 'grid',

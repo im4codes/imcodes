@@ -312,7 +312,7 @@ function shortMountLabel(mount: string): string {
 }
 
 function diskUsageColor(usedPercent: number): string | undefined {
-  return usedPercent >= 90 ? '#f87171' : usedPercent >= 75 ? '#fbbf24' : undefined;
+  return usedPercent >= 90 ? 'var(--light-danger, #f87171)' : usedPercent >= 75 ? 'var(--light-warn, #fbbf24)' : undefined;
 }
 
 /**
@@ -332,7 +332,7 @@ function renderShortRefAlert(health: MemoryShortRefHealth | null | undefined, t:
   return (
     <span
       class="daemon-stat-shortref-alert"
-      style={{ color: '#f87171' }}
+      style={{ color: 'var(--light-danger, #f87171)' }}
       title={t('memory.short_ref_failure_detail', { stage: health.stage, failures: health.failures, when, error: health.lastError })}
     >
       <span style={{ fontSize: '0.65em', verticalAlign: 'middle' }}>⚠️</span>

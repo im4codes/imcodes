@@ -37,20 +37,20 @@ interface Style {
 
 function pickStyle(status: EmbeddingStatus | null | undefined): Style {
   if (!status) {
-    return { emoji: '◌', color: '#64748b', titleKey: 'embedding.status_unknown', titleFallback: 'Embedding status unknown (older daemon or disconnected)' };
+    return { emoji: '◌', color: 'var(--light-text-muted, #64748b)', titleKey: 'embedding.status_unknown', titleFallback: 'Embedding status unknown (older daemon or disconnected)' };
   }
   switch (status.state) {
     case 'ready':
       return { emoji: '✨', color: '#4ade80', titleKey: 'embedding.status_ready', titleFallback: 'Embedding: local pipeline ready' };
     case 'loading':
-      return { emoji: '⌛', color: '#fbbf24', titleKey: 'embedding.status_loading', titleFallback: 'Embedding: loading model…' };
+      return { emoji: '⌛', color: 'var(--light-warn, #fbbf24)', titleKey: 'embedding.status_loading', titleFallback: 'Embedding: loading model…' };
     case 'fallback':
-      return { emoji: '☁️', color: '#fbbf24', titleKey: 'embedding.status_fallback', titleFallback: 'Embedding: local unavailable, using server fallback' };
+      return { emoji: '☁️', color: 'var(--light-warn, #fbbf24)', titleKey: 'embedding.status_fallback', titleFallback: 'Embedding: local unavailable, using server fallback' };
     case 'unavailable':
-      return { emoji: '⚠️', color: '#f87171', titleKey: 'embedding.status_unavailable', titleFallback: 'Embedding unavailable — semantic search disabled' };
+      return { emoji: '⚠️', color: 'var(--light-danger, #f87171)', titleKey: 'embedding.status_unavailable', titleFallback: 'Embedding unavailable — semantic search disabled' };
     case 'idle':
     default:
-      return { emoji: '◌', color: '#64748b', titleKey: 'embedding.status_idle', titleFallback: 'Embedding: idle (not yet used)' };
+      return { emoji: '◌', color: 'var(--light-text-muted, #64748b)', titleKey: 'embedding.status_idle', titleFallback: 'Embedding: idle (not yet used)' };
   }
 }
 

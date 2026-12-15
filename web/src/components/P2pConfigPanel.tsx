@@ -488,7 +488,7 @@ const footerStyle: Record<string, string | number> = {
 const btnSecondaryStyle: Record<string, string | number> = {
   padding: '6px 16px',
   borderRadius: 6,
-  border: '1px solid #475569',
+  border: '1px solid var(--light-border, #475569)',
   background: 'none',
   color: 'var(--light-text-muted, #94a3b8)',
   fontSize: 13,
@@ -1260,9 +1260,9 @@ export function P2pConfigPanel({
                                 title={e.modelLabel}
                                 style={{
                                   ...badgeStyle,
-                                  background: 'rgba(56, 189, 248, 0.14)',
-                                  color: '#bae6fd',
-                                  border: '1px solid rgba(56, 189, 248, 0.25)',
+                                  background: 'var(--light-bg-active, rgba(56, 189, 248, 0.14))',
+                                  color: 'var(--light-info, #bae6fd)',
+                                  border: '1px solid var(--light-border, rgba(56, 189, 248, 0.25))',
                                   fontSize: 10,
                                   maxWidth: '100%',
                                   minWidth: 0,
@@ -1477,7 +1477,7 @@ export function P2pConfigPanel({
                   )}
                   {templateReselectRequired && (
                     <div
-                      style={{ fontSize: 11, color: '#fbbf24', marginTop: 6, lineHeight: 1.5 }}
+                      style={{ fontSize: 11, color: 'var(--light-warn, #fbbf24)', marginTop: 6, lineHeight: 1.5 }}
                       data-testid="exec-routing-reselect"
                     >
                       {t('settings.executionRouting.reselectRequired')}
@@ -1517,7 +1517,7 @@ export function P2pConfigPanel({
                 </div>
 
                 {(advancedMigrationNeeded || workflowLaunchEnvelope) && (
-                  <div style={{ ...sectionCardStyle, marginTop: 12, borderColor: advancedMigrationNeeded ? '#f59e0b' : '#334155' }}>
+                  <div style={{ ...sectionCardStyle, marginTop: 12, borderColor: advancedMigrationNeeded ? 'var(--light-warn, #f59e0b)' : 'var(--light-border, #334155)' }}>
                     <div style={{ ...sectionLabelStyle, marginTop: 0 }}>
                       {t('p2p.settings_workflow_migration_title')}
                     </div>
@@ -1653,8 +1653,8 @@ export function P2pConfigPanel({
                             data-active={isActive ? 'true' : 'false'}
                             style={{
                               display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6,
-                              background: isActive ? 'rgba(56, 189, 248, 0.16)' : 'rgba(255, 255, 255, 0.04)',
-                              border: `1px solid ${isActive ? 'rgba(56, 189, 248, 0.55)' : 'rgba(255, 255, 255, 0.10)'}`,
+                              background: isActive ? 'var(--light-bg-active, rgba(56, 189, 248, 0.16))' : 'var(--light-bg-subtle, rgba(255, 255, 255, 0.04))',
+                              border: `1px solid ${isActive ? 'var(--light-info, rgba(56, 189, 248, 0.55))' : 'var(--light-border, rgba(255, 255, 255, 0.10))'}`,
                               borderRadius: 5, padding: '6px 10px',
                               cursor: 'pointer',
                             }}
@@ -1669,7 +1669,7 @@ export function P2pConfigPanel({
                               {entry.title?.trim() ? entry.title : t('p2p.tab.advanced_workflow_starter_title', P2P_WORKFLOW_DEFAULT_TITLE)}
                             </span>
                             {isActive && (
-                              <span style={{ ...badgeStyle, background: '#1e3a8a', color: '#bfdbfe', fontSize: 10 }}>
+                              <span style={{ ...badgeStyle, background: 'var(--light-bg-active, #1e3a8a)', color: 'var(--light-info, #bfdbfe)', fontSize: 10 }}>
                                 {t('p2p.workflow.library.active_badge', 'Active')}
                               </span>
                             )}
@@ -1787,14 +1787,14 @@ export function P2pConfigPanel({
                         {allowedExecutables.length > 0 && (
                           <span style={{
                             fontSize: 10, fontWeight: 600, padding: '1px 6px', borderRadius: 999,
-                            background: '#1e3a8a', color: '#bfdbfe',
+                            background: 'var(--light-bg-active, #1e3a8a)', color: 'var(--light-info, #bfdbfe)',
                           }}>
                             {allowedExecutables.length}
                           </span>
                         )}
                       </div>
                       {workflowHasScriptNode && allowedExecutables.length === 0 && (
-                        <span style={{ fontSize: 10, color: '#fbbf24' }}>
+                        <span style={{ fontSize: 10, color: 'var(--light-warn, #fbbf24)' }}>
                           {t('p2p.workflow.allowed_executables.script_nodes_need_entries', 'Required for script nodes')}
                         </span>
                       )}
@@ -1917,11 +1917,11 @@ export function P2pConfigPanel({
 
                 {hasAdvancedConfig && futureSchemaDetected && (
                   <div
-                    style={{ ...sectionCardStyle, marginTop: 12, borderColor: '#f97316' }}
+                    style={{ ...sectionCardStyle, marginTop: 12, borderColor: 'var(--light-warn, #f97316)' }}
                     role="alert"
                     data-testid="p2p-future-schema-banner"
                   >
-                    <div style={{ ...sectionLabelStyle, marginTop: 0, color: '#fdba74' }}>
+                    <div style={{ ...sectionLabelStyle, marginTop: 0, color: 'var(--light-warn, #fdba74)' }}>
                       {t('p2p.workflow.diagnostics.unsupported_schema_version')}
                     </div>
                     <div style={{ fontSize: 12, color: 'var(--light-text-secondary, #cbd5e1)', lineHeight: 1.5 }}>
@@ -1932,7 +1932,7 @@ export function P2pConfigPanel({
 
                 {hasAdvancedConfig && !futureSchemaDetected && capabilityStale && (
                   <div
-                    style={{ ...sectionCardStyle, marginTop: 12, borderColor: '#f59e0b' }}
+                    style={{ ...sectionCardStyle, marginTop: 12, borderColor: 'var(--light-warn, #f59e0b)' }}
                     role="alert"
                     data-testid="p2p-capability-stale-banner"
                   >
@@ -1944,7 +1944,7 @@ export function P2pConfigPanel({
 
                 {hasAdvancedConfig && !futureSchemaDetected && !capabilityStale && missingRequiredCapability && (
                   <div
-                    style={{ ...sectionCardStyle, marginTop: 12, borderColor: '#f87171' }}
+                    style={{ ...sectionCardStyle, marginTop: 12, borderColor: 'var(--light-danger, #f87171)' }}
                     role="alert"
                     data-testid="p2p-missing-capability-banner"
                   >
@@ -1964,7 +1964,7 @@ export function P2pConfigPanel({
         {/* Footer */}
         <div style={isMobile ? mobileFooterStyle : footerStyle}>
           {(saveError || saveWarning) && (
-            <div style={{ flex: 1, alignSelf: 'center', color: saveError ? '#fca5a5' : '#fcd34d', fontSize: 12, paddingRight: 12 }}>
+            <div style={{ flex: 1, alignSelf: 'center', color: saveError ? 'var(--light-danger, #fca5a5)' : 'var(--light-warn, #fcd34d)', fontSize: 12, paddingRight: 12 }}>
               {saveError ?? saveWarning}
             </div>
           )}
@@ -1979,7 +1979,7 @@ export function P2pConfigPanel({
            *     users who want one click to save + dismiss.
            */}
           <button
-            style={{ ...btnSecondaryStyle, color: 'var(--light-info, #bfdbfe)', borderColor: '#3b82f6', opacity: saving || saveBlocked ? 0.6 : 1, cursor: saveBlocked ? 'not-allowed' : 'pointer' }}
+            style={{ ...btnSecondaryStyle, color: 'var(--light-info, #bfdbfe)', borderColor: 'var(--light-info, #3b82f6)', opacity: saving || saveBlocked ? 0.6 : 1, cursor: saveBlocked ? 'not-allowed' : 'pointer' }}
             onClick={() => { void handleSave({ keepOpen: true }); }}
             disabled={saving || loading || saveBlocked}
             data-testid="p2p-save-keep-open"

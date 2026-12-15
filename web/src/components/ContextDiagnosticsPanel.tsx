@@ -127,8 +127,8 @@ const metaGridStyle = {
 
 const metaCardStyle = {
   borderRadius: 10,
-  border: '1px solid rgba(255,255,255,0.10)',
-  background: 'rgba(255,255,255,0.035)',
+  border: '1px solid var(--light-border, rgba(255,255,255,0.10))',
+  background: 'var(--light-bg-subtle, rgba(255,255,255,0.035))',
   padding: '8px 10px',
   display: 'flex',
   flexDirection: 'column',
@@ -160,9 +160,9 @@ interface Props {
 function StatCard({ label, value, detail }: { label: string; value: string | number; detail?: string }) {
   return (
     <div style={statCardStyle}>
-      <span style={{ color: '#94a3b8', fontSize: 12, textTransform: 'uppercase', letterSpacing: '0.08em' }}>{label}</span>
+      <span style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: 12, textTransform: 'uppercase', letterSpacing: '0.08em' }}>{label}</span>
       <strong style={{ fontSize: 22, lineHeight: 1.1 }}>{value}</strong>
-      {detail ? <span style={{ color: '#94a3b8', fontSize: 12 }}>{detail}</span> : null}
+      {detail ? <span style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: 12 }}>{detail}</span> : null}
     </div>
   );
 }
@@ -170,8 +170,8 @@ function StatCard({ label, value, detail }: { label: string; value: string | num
 function MetaCard({ label, value }: { label: string; value: string | number | boolean }) {
   return (
     <div style={metaCardStyle}>
-      <span style={{ color: '#94a3b8', fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.06em' }}>{label}</span>
-      <span style={{ color: '#e2e8f0', fontSize: 13, lineHeight: 1.4 }}>{String(value)}</span>
+      <span style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.06em' }}>{label}</span>
+      <span style={{ color: 'var(--light-text, #e2e8f0)', fontSize: 13, lineHeight: 1.4 }}>{String(value)}</span>
     </div>
   );
 }
@@ -324,7 +324,7 @@ export function ContextDiagnosticsPanel(props: Props) {
                       <strong>{binding.mode} · {binding.scope}</strong>
                       <span style={helperTextStyle}>{binding.documentVersionId}</span>
                     </div>
-                    <pre style={{ whiteSpace: 'pre-wrap', margin: 0, color: '#cbd5e1', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12.5, lineHeight: 1.5 }}>
+                    <pre style={{ whiteSpace: 'pre-wrap', margin: 0, color: 'var(--light-text-secondary, #cbd5e1)', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 12.5, lineHeight: 1.5 }}>
                       {binding.content}
                     </pre>
                   </div>

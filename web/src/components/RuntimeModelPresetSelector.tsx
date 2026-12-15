@@ -140,7 +140,7 @@ const dimensionLabelStyle = {
   fontWeight: 700,
   letterSpacing: '0.1em',
   textTransform: 'uppercase',
-  color: '#64748b',
+  color: 'var(--light-text-muted, #64748b)',
   marginBottom: 4,
 } as const;
 
@@ -162,8 +162,8 @@ const fallbackBadgeStyle = {
   fontWeight: 700,
   letterSpacing: '0.05em',
   textTransform: 'uppercase',
-  color: '#b45309',
-  border: '1px solid #b45309',
+  color: 'var(--light-warn, #b45309)',
+  border: '1px solid var(--light-warn, #b45309)',
   borderRadius: 4,
   padding: '1px 4px',
 } as const;

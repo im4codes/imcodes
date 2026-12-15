@@ -234,14 +234,14 @@ export function ResetCreditsPopover({
               )}
             </div>
           )}
-          {loading && <div style={{ color: '#9ca3af' }}>{t(`${i18nPrefix}.loading`)}</div>}
+          {loading && <div style={{ color: 'var(--light-text-muted, #9ca3af)' }}>{t(`${i18nPrefix}.loading`)}</div>}
           {!loading && error && (
-            <div style={{ color: '#f87171' }}>
+            <div style={{ color: 'var(--light-danger, #f87171)' }}>
               {t(`${i18nPrefix}.error_${error}`, { defaultValue: t(`${i18nPrefix}.error_generic`) })}
             </div>
           )}
           {!loading && !error && credits && credits.length === 0 && (
-            <div style={{ color: '#9ca3af' }}>{t(`${i18nPrefix}.none`)}</div>
+            <div style={{ color: 'var(--light-text-muted, #9ca3af)' }}>{t(`${i18nPrefix}.none`)}</div>
           )}
           {!loading && credits && credits.map((c) => {
             const isAvailable = c.status === 'available' && c.claimable !== false;
@@ -253,14 +253,14 @@ export function ResetCreditsPopover({
             const needsAuthToClaim = Boolean(authSection && !authSection.optedIn);
 
             return (
-              <div key={c.id} class="codex-credits-item" style={{ padding: '4px 0', borderTop: '1px solid #374151' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: '#e5e7eb' }}>
+              <div key={c.id} class="codex-credits-item" style={{ padding: '4px 0', borderTop: '1px solid var(--light-border, #374151)' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--light-text, #e5e7eb)' }}>
                   <span>{c.title || t(`${i18nPrefix}.item_default_title`)}</span>
                   {c.remainingCount != null && c.remainingCount > 1 && (
                     <span class="reset-credits-count-badge">×{c.remainingCount}</span>
                   )}
                 </div>
-                <div style={{ color: '#9ca3af', fontSize: 10 }}>
+                <div style={{ color: 'var(--light-text-muted, #9ca3af)', fontSize: 10 }}>
                   {statusText}{expiresSuffix}
                 </div>
                 {c.bucketIds && c.bucketIds.length > 0 && (
@@ -283,7 +283,7 @@ export function ResetCreditsPopover({
                 {isAvailable && !needsAuthToClaim && (
                   confirmId === c.id ? (
                     <div style={{ marginTop: 4, display: 'flex', gap: 6, alignItems: 'center' }}>
-                      <span style={{ color: '#fbbf24', fontSize: 10 }}>{t(`${i18nPrefix}.confirm`)}</span>
+                      <span style={{ color: 'var(--light-warn, #fbbf24)', fontSize: 10 }}>{t(`${i18nPrefix}.confirm`)}</span>
                       <button
                         type="button"
                         onClick={() => onConsume(c.id)}
@@ -296,7 +296,7 @@ export function ResetCreditsPopover({
                         type="button"
                         onClick={() => setConfirmId(null)}
                         disabled={consuming}
-                        style={{ background: 'none', color: '#9ca3af', border: 'none', cursor: 'pointer', fontSize: 10 }}
+                        style={{ background: 'none', color: 'var(--light-text-muted, #9ca3af)', border: 'none', cursor: 'pointer', fontSize: 10 }}
                       >
                         {t(`${i18nPrefix}.cancel`)}
                       </button>
@@ -306,7 +306,7 @@ export function ResetCreditsPopover({
                       type="button"
                       disabled={!connected || consuming}
                       onClick={() => { onClearOutcome(); setConfirmId(c.id); }}
-                      style={{ marginTop: 4, background: '#374151', color: '#e5e7eb', border: 'none', borderRadius: 4, padding: '2px 8px', cursor: 'pointer', fontSize: 10 }}
+                      style={{ marginTop: 4, background: 'var(--light-bg-muted, #374151)', color: 'var(--light-text, #e5e7eb)', border: 'none', borderRadius: 4, padding: '2px 8px', cursor: 'pointer', fontSize: 10 }}
                     >
                       {t(`${i18nPrefix}.reset_now`)}
                     </button>
@@ -328,7 +328,7 @@ export function ResetCreditsPopover({
             );
           })}
           {outcomeText && (
-            <div style={{ marginTop: 6, paddingTop: 6, borderTop: '1px solid #374151', color: outcome === 'reset' ? '#34d399' : '#fbbf24', fontSize: 10 }}>
+            <div style={{ marginTop: 6, paddingTop: 6, borderTop: '1px solid var(--light-border, #374151)', color: outcome === 'reset' ? 'var(--light-success, #34d399)' : 'var(--light-warn, #fbbf24)', fontSize: 10 }}>
               {outcomeText}
             </div>
           )}

@@ -145,7 +145,7 @@ export function ServerList({
                     </span>
                   )}
                 </span>
-                <span class="dashboard-server-status" style={{ color: online ? '#22c55e' : '#64748b' }}>
+                <span class="dashboard-server-status" style={{ color: online ? 'var(--light-success, #22c55e)' : 'var(--light-text-muted, #64748b)' }}>
                   {online ? `● ${t('server.online')}` : `○ ${t('server.offline')}`}
                 </span>
               </div>
@@ -359,8 +359,8 @@ export function ServerList({
                       data-testid={`delete-server-${s.id}`}
                       style={{
                         flex: online ? '0 0 auto' : 1,
-                        color: '#f87171',
-                        borderColor: 'rgba(248, 113, 113, 0.35)',
+                        color: 'var(--light-danger, #f87171)',
+                        borderColor: 'var(--light-danger, rgba(248, 113, 113, 0.35))',
                       }}
                       onClick={() => onDeleteServer(s)}
                     >

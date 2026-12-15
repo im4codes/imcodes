@@ -17817,7 +17817,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           alignItems: 'center',
           justifyContent: 'center',
           gap: 12,
-          color: '#94a3b8',
+          color: 'var(--light-text-muted, #94a3b8)',
         }}
       >
         <div class="spinner" aria-hidden="true" />
@@ -21315,17 +21315,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       ? sharedEntriesError
       : null;
     return (
-      <div style={{ position: 'fixed', inset: 0, width: 'var(--imcodes-ui-vw, 100%)', height: 'var(--vvh, var(--imcodes-ui-dvh))', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#080b10', flexDirection: 'column', gap: 16 }}>
+      <div style={{ position: 'fixed', inset: 0, width: 'var(--imcodes-ui-vw, 100%)', height: 'var(--vvh, var(--imcodes-ui-dvh))', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--light-bg, #080b10)', flexDirection: 'column', gap: 16 }}>
         <div class="spinner" style={{ width: 32, height: 32 }} />
-        <div style={{ color: sharedRestoreError ? '#fca5a5' : '#64748b', fontSize: 14 }}>
+        <div style={{ color: sharedRestoreError ? 'var(--light-danger, #fca5a5)' : 'var(--light-text-muted, #64748b)', fontSize: 14 }}>
           {sharedRestoreError ?? (connecting ? trans('common.reconnecting') : trans('common.loading'))}
         </div>
         {(connectTimeout || sharedRestoreError) && (
           <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
-            <button class="btn" style={{ background: '#334155', color: '#e2e8f0', fontSize: 12 }} onClick={handleBackToDashboard}>
+            <button class="btn" style={{ background: 'var(--light-bg-muted, #334155)', color: 'var(--light-text, #e2e8f0)', fontSize: 12 }} onClick={handleBackToDashboard}>
               ← Back
             </button>
-            <button class="btn" style={{ background: '#334155', color: '#e2e8f0', fontSize: 12 }} onClick={() => window.location.reload()}>
+            <button class="btn" style={{ background: 'var(--light-bg-muted, #334155)', color: 'var(--light-text, #e2e8f0)', fontSize: 12 }} onClick={() => window.location.reload()}>
               Retry
             </button>
           </div>
@@ -21636,7 +21636,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               )}
               <button
                 class="btn"
-                style={{ background: '#334155', color: '#e2e8f0', fontSize: 12 }}
+                style={{ background: 'var(--light-bg-muted, #334155)', color: 'var(--light-text, #e2e8f0)', fontSize: 12 }}
                 onClick={() => {
                   setSharedContextManagementProps((prev) => ({ ...prev, serverId: selectedServerId }));
                   setShowSharedContextManagement(true);
@@ -21649,7 +21649,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   type="button"
                   class="btn desktop-enterprise-console-btn"
                   data-testid="desktop-enterprise-console-btn"
-                  style={{ background: '#334155', color: '#e2e8f0', fontSize: 12 }}
+                  style={{ background: 'var(--light-bg-muted, #334155)', color: 'var(--light-text, #e2e8f0)', fontSize: 12 }}
                   onClick={() => setShowEnterpriseConsole(true)}
                   title={enterprisePanelTitle}
                 >
@@ -21661,7 +21661,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   type="button"
                   class="btn desktop-cc-presets-btn"
                   data-testid="desktop-cc-presets-btn"
-                  style={{ background: '#334155', color: '#e2e8f0', fontSize: 12 }}
+                  style={{ background: 'var(--light-bg-muted, #334155)', color: 'var(--light-text, #e2e8f0)', fontSize: 12 }}
                   onClick={openCcPresetManager}
                   title={trans('ccPreset.managerTitle')}
                 >
@@ -21727,7 +21727,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               {/* Session-list show/hide toggle — same as the mobile sidebar ⊞ button */}
               <button
                 class="btn"
-                style={{ background: '#334155', color: mobileHideTabBar ? '#64748b' : 'var(--chrome-accent)', fontSize: 12, marginLeft: 'auto' }}
+                style={{ background: 'var(--light-bg-muted, #334155)', color: mobileHideTabBar ? 'var(--light-text-muted, #64748b)' : 'var(--chrome-accent)', fontSize: 12, marginLeft: 'auto' }}
                 onClick={() => setMobileHideTabBar((p) => { const v = !p; localStorage.setItem('mobile_hide_tab_bar', v ? '1' : ''); return v; })}
                 title={trans('sidebar.sessionTree', 'Session tree')}
                 aria-pressed={!mobileHideTabBar}
@@ -21787,7 +21787,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
             {/* Pinned panels — server-bound panels filtered by current server; follow-current panels wait until target server hydrates */}
             {renderSidebarPinnedPanels()}
-            <div style={{ marginTop: 'auto', padding: '10px 12px 6px', borderTop: '1px solid rgba(255, 255, 255, 0.08)' }}>
+            <div style={{ marginTop: 'auto', padding: '10px 12px 6px', borderTop: '1px solid var(--light-border-soft, rgba(255, 255, 255, 0.08))' }}>
               <AccountSwitcher
                 compact
                 accounts={savedAccounts}
@@ -21829,13 +21829,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               <button
                 onClick={() => setShowAdminPage(true)}
                 title="Admin"
-                style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: '14px', padding: '2px 4px', color: '#94a3b8' }}
+                style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: '14px', padding: '2px 4px', color: 'var(--light-text-muted, #94a3b8)' }}
               >&#x1f6e1;</button>
             )}
             <button
               onClick={() => setShowSettingsPage(true)}
               title="Settings"
-              style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: '14px', padding: '2px 4px', color: '#94a3b8' }}
+              style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: '14px', padding: '2px 4px', color: 'var(--light-text-muted, #94a3b8)' }}
             >&#x2699;</button>
           </span>
         </div>
@@ -21845,7 +21845,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           {renderMobileFoldedServerToggle(foldedSidebarServers)}
           {mobileFoldedOpen && foldedSidebarServers.map(renderMobileSidebarServer)}
           {servers.length === 0 && (
-            <div style={{ padding: '12px 16px', fontSize: 12, color: '#475569' }}>No devices</div>
+            <div style={{ padding: '12px 16px', fontSize: 12, color: 'var(--light-text-muted, #475569)' }}>No devices</div>
           )}
           {renderMobileAddServerButton('sidebar-add-api-key')}
         </div>
@@ -21865,7 +21865,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             {daemonVersionForDisplay && (
               <div class="sidebar-stats-row">
                 {/* Tooltip surfaces the full version (incl. dev counter) for support. */}
-                <span style={{ color: '#94a3b8' }} title={`Daemon v${daemonVersionForDisplay}`}>
+                <span style={{ color: 'var(--light-text-muted, #94a3b8)' }} title={`Daemon v${daemonVersionForDisplay}`}>
                   Daemon v{formatDaemonVersionShort(daemonVersionForDisplay)}
                 </span>
                 {daemonUpgrading && (
@@ -21878,33 +21878,33 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             )}
             {daemonStats && (
               <div class="sidebar-stats-row">
-                <span style={{ color: { danger: '#f87171', warn: '#fbbf24', ok: '#4ade80', unknown: '#94a3b8' }[cpuSeverity(daemonStats.cpu) ?? 'unknown'] }}>
+                <span style={{ color: { danger: 'var(--light-danger, #f87171)', warn: 'var(--light-warn, #fbbf24)', ok: 'var(--light-success, #4ade80)', unknown: 'var(--light-text-muted, #94a3b8)' }[cpuSeverity(daemonStats.cpu) ?? 'unknown'] }}>
                   CPU {formatCpuPercent(daemonStats.cpu)}
                 </span>
-                <span style={{ color: '#a78bfa' }}>
+                <span style={{ color: 'var(--light-info, #a78bfa)' }}>
                   Load {formatStatNumber(daemonStats.load1)}
                 </span>
               </div>
             )}
             {daemonStats && (
               <div class="sidebar-stats-row">
-                <span style={{ color: '#60a5fa' }}>
+                <span style={{ color: 'var(--light-info, #60a5fa)' }}>
                   Mem {formatMemoryCompact(daemonStats.memUsed)}/{formatMemoryCompact(daemonStats.memTotal)}
                 </span>
                 {isDaemonMainLoopBusy(daemonStats) && (
-                  <span style={{ color: '#fb923c' }} title="Main daemon event loop is busy">
+                  <span style={{ color: 'var(--light-warn, #fb923c)' }} title="Main daemon event loop is busy">
                     Busy {Math.round(daemonStats.mainEventLoopBlockedMs ?? daemonStats.mainEventLoopLagMs ?? 0)}ms
                   </span>
                 )}
-                <span style={{ color: '#94a3b8' }}>
+                <span style={{ color: 'var(--light-text-muted, #94a3b8)' }}>
                   {formatDaemonUptime(daemonStats.uptime)}
                 </span>
               </div>
             )}
           </div>
         )}
-        <div style={{ padding: '12px 16px', borderTop: '1px solid #334155' }}>
-          <div style={{ fontSize: 10, color: '#475569', marginBottom: 8, textAlign: 'center' }}>
+        <div style={{ padding: '12px 16px', borderTop: '1px solid var(--light-border, #334155)' }}>
+          <div style={{ fontSize: 10, color: 'var(--light-text-muted, #475569)', marginBottom: 8, textAlign: 'center' }}>
             {(() => { try { const d = new Date(__BUILD_TIME__); return `Build: ${d.getMonth()+1}/${d.getDate()} ${d.getHours().toString().padStart(2,'0')}:${d.getMinutes().toString().padStart(2,'0')}`; } catch { return ''; } })()}
           </div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 6 }}>
@@ -21937,7 +21937,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         <PcAppUpdateBanner onOpenDownloads={() => setShowDownloadsModal(true)} />
         <AndroidUpdateBanner onOpenDownloads={() => setShowDownloadsModal(true)} />
         {!selectedServerId && !aggregateViewActive && !manualDashboard && (!serversLoaded || autoEnteringRecent || servers.length > 0) ? (
-          <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#64748b', flexDirection: 'column', gap: 12 }}>
+          <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--light-text-muted, #64748b)', flexDirection: 'column', gap: 12 }}>
             <div class="spinner" />
             <div>{trans('common.loading')}</div>
           </div>
@@ -21952,7 +21952,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 onClick={toggleMobileSidebar}
               >≡</button>
             )}
-            <Suspense fallback={<div style={{ textAlign: 'center', padding: 48, color: '#64748b' }}>Loading...</div>}>
+            <Suspense fallback={<div style={{ textAlign: 'center', padding: 48, color: 'var(--light-text-muted, #64748b)' }}>Loading...</div>}>
               <DashboardPage
                 servers={orderedServers}
                 onSelectServer={handleSelectServer}
@@ -22481,7 +22481,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
               {!effectiveResolvedActiveSessionExists && (() => {
                 const renderDaemonWaitingState = () => (
-                  <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#475569', flexDirection: 'column', gap: 12 }}>
+                  <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--light-text-muted, #475569)', flexDirection: 'column', gap: 12 }}>
                     <div class="spinner" />
                     <div>{connected ? trans('workspace.waiting_for_daemon') : trans('workspace.connecting')}</div>
                   </div>
@@ -22543,7 +22543,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   return renderDaemonWaitingState();
                 }
                 return (
-                  <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#475569', flexDirection: 'column', gap: 12 }}>
+                  <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--light-text-muted, #475569)', flexDirection: 'column', gap: 12 }}>
                     <div style={{ fontSize: 32 }}>⌨</div>
                     <div>Select a session or start a new one</div>
                     {canCreateMainSession && (
@@ -22871,7 +22871,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           <div ref={sidebarPanelRef} class="mobile-sidebar-panel">
             <div class="mobile-sidebar-header">
               <div class="mobile-sidebar-brand-group">
-                <span style={{ fontWeight: 700, fontSize: 14, color: '#e2e8f0' }}>IM.codes</span>
+                <span style={{ fontWeight: 700, fontSize: 14, color: 'var(--light-text, #e2e8f0)' }}>IM.codes</span>
                 {hasNativeProPlugin() && (
                   <button
                     type="button"
@@ -22978,7 +22978,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               <ErrorBoundary>
               {/* Server switcher — collapsible via sidebar toggle */}
               {(aggregateViewActive || workspaceAggregateItems.length > 0 || unifiedServers.length > 0 || sharedEntriesLoading || sharedEntriesError !== null || restrictedSharedEntries.length > 0) && !mobileHideServerBar && (
-                <div style={{ padding: '8px 12px', borderBottom: '1px solid rgba(255, 255, 255, 0.08)' }}>
+                <div style={{ padding: '8px 12px', borderBottom: '1px solid var(--light-border-soft, rgba(255, 255, 255, 0.08))' }}>
                   {renderWorkspaceSidebarItem('mobile-sidebar-workspace-entry', true)}
                   {unfoldedServers.map(renderMobileSidebarServer)}
                   {renderMobileFoldedServerToggle()}
@@ -23112,7 +23112,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               </div>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
                 <LanguageSwitcher /><VoiceLanguageSwitcher /><R2RelayToggle />
-                <span style={{ fontSize: 10, color: '#475569' }}>
+                <span style={{ fontSize: 10, color: 'var(--light-text-muted, #475569)' }}>
                   {(() => { try { const d = new Date(__BUILD_TIME__); return `${d.getMonth()+1}/${d.getDate()} ${d.getHours().toString().padStart(2,'0')}:${d.getMinutes().toString().padStart(2,'0')}`; } catch { return ''; } })()}
                 </span>
               </div>
@@ -23131,7 +23131,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           zIndex={getDesktopWindowZIndex(DESKTOP_WINDOW_IDS.discussions, isMobile ? 6500 : 5040)}
           onFocus={() => bringDesktopWindowToFront(DESKTOP_WINDOW_IDS.discussions)}
         >
-          <Suspense fallback={<div style={{ textAlign: 'center', padding: 48, color: '#64748b' }}>Loading...</div>}>
+          <Suspense fallback={<div style={{ textAlign: 'center', padding: 48, color: 'var(--light-text-muted, #64748b)' }}>Loading...</div>}>
             <DiscussionsPage
               ws={wsRef.current}
               serverId={selectedServerId}
@@ -23265,7 +23265,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           style={{
             position: 'fixed', inset: 0, zIndex: 9999, display: 'flex', flexDirection: 'column',
             width: 'var(--imcodes-ui-vw, 100%)', height: 'var(--vvh, var(--imcodes-ui-dvh))', maxHeight: 'var(--vvh, var(--imcodes-ui-dvh))', minHeight: 0, boxSizing: 'border-box',
-            background: '#080b10', paddingTop: 'var(--sat, 0px)', overflow: 'hidden',
+            background: 'var(--light-bg, #080b10)', paddingTop: 'var(--sat, 0px)', overflow: 'hidden',
           }}
         >
           <SettingsPage
@@ -23308,7 +23308,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           style={{
             position: 'fixed', inset: 0, zIndex: 10000,
             width: 'var(--imcodes-ui-vw, 100%)', height: 'var(--vvh, var(--imcodes-ui-dvh))', maxHeight: 'var(--vvh, var(--imcodes-ui-dvh))',
-            background: '#080b10', paddingTop: 'var(--sat, 0px)', overflowY: 'auto', boxSizing: 'border-box',
+            background: 'var(--light-bg, #080b10)', paddingTop: 'var(--sat, 0px)', overflowY: 'auto', boxSizing: 'border-box',
           }}
         >
           <LoginPage
@@ -23335,10 +23335,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           style={{
             position: 'fixed', inset: 0, zIndex: 9999,
             width: 'var(--imcodes-ui-vw, 100%)', height: 'var(--vvh, var(--imcodes-ui-dvh))', maxHeight: 'var(--vvh, var(--imcodes-ui-dvh))',
-            background: '#080b10', paddingTop: 'var(--sat, 0px)', overflowY: 'auto', boxSizing: 'border-box',
+            background: 'var(--light-bg, #080b10)', paddingTop: 'var(--sat, 0px)', overflowY: 'auto', boxSizing: 'border-box',
           }}
         >
-          <Suspense fallback={<div style={{ textAlign: 'center', padding: 48, color: '#64748b' }}>{trans('common.loading')}</div>}>
+          <Suspense fallback={<div style={{ textAlign: 'center', padding: 48, color: 'var(--light-text-muted, #64748b)' }}>{trans('common.loading')}</div>}>
             <UsageSummaryPage onBack={() => setShowUsageSummaryPage(false)} />
           </Suspense>
         </div>
@@ -23661,7 +23661,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           style={{
             position: 'fixed', inset: 0, zIndex: 9999, display: 'flex', flexDirection: 'column',
             width: 'var(--imcodes-ui-vw, 100%)', height: 'var(--vvh, var(--imcodes-ui-dvh))', maxHeight: 'var(--vvh, var(--imcodes-ui-dvh))', minHeight: 0, boxSizing: 'border-box',
-            background: '#080b10', paddingTop: 'var(--sat, 0px)', overflow: 'hidden',
+            background: 'var(--light-bg, #080b10)', paddingTop: 'var(--sat, 0px)', overflow: 'hidden',
           }}
         >
           <AdminPage onBack={() => setShowAdminPage(false)} />
@@ -23674,7 +23674,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           style={{
             position: 'fixed', inset: 0, zIndex: 9999, display: mobileRemoteSurfaceActive ? 'none' : 'flex', flexDirection: 'column',
             width: 'var(--imcodes-ui-vw, 100%)', height: 'var(--vvh, var(--imcodes-ui-dvh))', maxHeight: 'var(--vvh, var(--imcodes-ui-dvh))', minHeight: 0, boxSizing: 'border-box',
-            background: '#080b10', paddingTop: 'var(--sat, 0px)', overflow: 'hidden',
+            background: 'var(--light-bg, #080b10)', paddingTop: 'var(--sat, 0px)', overflow: 'hidden',
           }}
         >
           <EnterpriseConsoleComponent
@@ -24379,19 +24379,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             bottom: 16,
             zIndex: 10050,
             width: 'min(360px, calc(var(--imcodes-ui-vw, 100vw) - 32px))',
-            background: '#14181f',
-            border: '1px solid rgba(255, 255, 255, 0.16)',
+            background: 'var(--light-bg-elevated, #14181f)',
+            border: '1px solid var(--light-border, rgba(255, 255, 255, 0.16))',
             borderRadius: 10,
-            boxShadow: '0 18px 42px rgba(0,0,0,0.55)',
+            boxShadow: 'var(--light-shadow-lg, 0 18px 42px rgba(0,0,0,0.55))',
             padding: 14,
-            color: '#e2e8f0',
+            color: 'var(--light-text, #e2e8f0)',
             display: 'flex',
             flexDirection: 'column',
             gap: 10,
           }}
         >
           <div style={{ fontSize: 13, fontWeight: 700 }}>{trans('appUpdate.banner_title', { defaultValue: 'IM.codes has been updated' })}</div>
-          <div style={{ fontSize: 12, color: '#94a3b8', lineHeight: 1.45 }}>
+          <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', lineHeight: 1.45 }}>
             {trans('appUpdate.banner_body', { defaultValue: 'Refresh to use the latest version. Your sessions will stay available.' })}
           </div>
           <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
@@ -24428,15 +24428,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           <div
             style={{
               width: 'min(460px, 100%)',
-              background: '#14181f',
-              border: '1px solid rgba(255, 255, 255, 0.16)',
+              background: 'var(--light-bg-elevated, #14181f)',
+              border: '1px solid var(--light-border, rgba(255, 255, 255, 0.16))',
               borderRadius: 12,
-              boxShadow: '0 24px 60px rgba(0,0,0,0.55)',
+              boxShadow: 'var(--light-shadow-lg, 0 24px 60px rgba(0,0,0,0.55))',
               padding: 20,
               display: 'flex',
               flexDirection: 'column',
               gap: 14,
-              color: '#e2e8f0',
+              color: 'var(--light-text, #e2e8f0)',
             }}
           >
             <div style={{ fontSize: 16, fontWeight: 800 }}>
@@ -24444,7 +24444,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 ? trans('appUpdate.chunk_title', { defaultValue: 'Refresh required' })
                 : trans('appUpdate.blocking_title', { defaultValue: 'Refresh before continuing' })}
             </div>
-            <div style={{ fontSize: 13, color: '#cbd5e1', lineHeight: 1.55 }}>
+            <div style={{ fontSize: 13, color: 'var(--light-text-secondary, #cbd5e1)', lineHeight: 1.55 }}>
               {appUpdateNotice.reason === 'chunk_load_failed'
                 ? trans('appUpdate.chunk_body', { defaultValue: 'This page is running an older frontend and could not load a required app file. Refresh to recover cleanly.' })
                 : trans('appUpdate.blocking_body', {

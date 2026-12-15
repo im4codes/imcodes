@@ -1829,7 +1829,7 @@ function OnlyOfficeEditorSlot({
               setScriptError(null);
               setRetryCount((c) => c + 1);
             }}
-            style={{ padding: '6px 14px', background: '#334155', color: 'var(--light-text, #e2e8f0)', border: '1px solid #475569', borderRadius: 4, cursor: 'pointer', fontSize: 12 }}
+            style={{ padding: '6px 14px', background: 'var(--light-bg-muted, #334155)', color: 'var(--light-text, #e2e8f0)', border: '1px solid var(--light-border, #475569)', borderRadius: 4, cursor: 'pointer', fontSize: 12 }}
           >
             {t('common.retry', 'Retry')}
           </button>
@@ -2089,8 +2089,8 @@ function OnlyOfficeEmbeddedEditor({
               borderRadius: 999,
               fontSize: 11,
               fontWeight: 600,
-              background: canEdit ? '#065f46' : '#334155',
-              color: canEdit ? '#6ee7b7' : '#cbd5e1',
+              background: canEdit ? 'var(--light-bg-active, #065f46)' : 'var(--light-bg-muted, #334155)',
+              color: canEdit ? 'var(--light-success, #6ee7b7)' : 'var(--light-text-secondary, #cbd5e1)',
             }}
           >
             {canEdit
@@ -2098,7 +2098,7 @@ function OnlyOfficeEmbeddedEditor({
               : t('office_preview.role_viewer', 'Read-only Viewer')}
           </span>
           {canEdit && (
-            <div className="office-preview-mode-toggle" style={{ display: 'inline-flex', borderRadius: 4, overflow: 'hidden', border: '1px solid #475569' }}>
+            <div className="office-preview-mode-toggle" style={{ display: 'inline-flex', borderRadius: 4, overflow: 'hidden', border: '1px solid var(--light-border, #475569)' }}>
               <button
                 type="button"
                 className={`office-preview-mode-btn${mode === 'view' ? ' is-active' : ''}`}
@@ -2112,7 +2112,7 @@ function OnlyOfficeEmbeddedEditor({
                   border: 'none',
                   cursor: 'pointer',
                   background: mode === 'view' ? '#3b82f6' : 'transparent',
-                  color: mode === 'view' ? '#fff' : '#cbd5e1',
+                  color: mode === 'view' ? '#fff' : 'var(--light-text-secondary, #cbd5e1)',
                 }}
               >
                 <span className="office-preview-btn-icon" aria-hidden="true"><PreviewEyeIcon /></span>
@@ -2131,7 +2131,7 @@ function OnlyOfficeEmbeddedEditor({
                   border: 'none',
                   cursor: 'pointer',
                   background: mode === 'edit' ? '#3b82f6' : 'transparent',
-                  color: mode === 'edit' ? '#fff' : '#cbd5e1',
+                  color: mode === 'edit' ? '#fff' : 'var(--light-text-secondary, #cbd5e1)',
                 }}
               >
                 <span className="office-preview-btn-icon" aria-hidden="true"><EditDocIcon /></span>
@@ -2173,7 +2173,7 @@ function OnlyOfficeEmbeddedEditor({
               title={downloadLabel}
               style={{
                 padding: '3px 10px',
-                background: '#334155',
+                background: 'var(--light-bg-muted, #334155)',
                 color: 'var(--light-text, #e2e8f0)',
                 border: 'none',
                 borderRadius: 4,
@@ -2194,7 +2194,7 @@ function OnlyOfficeEmbeddedEditor({
               title={downloadLabel}
               style={{
                 padding: '3px 10px',
-                background: '#334155',
+                background: 'var(--light-bg-muted, #334155)',
                 color: 'var(--light-text, #e2e8f0)',
                 textDecoration: 'none',
                 borderRadius: 4,
@@ -2236,7 +2236,7 @@ function OnlyOfficeEmbeddedEditor({
             onClick={onToggleFullscreen}
             style={{
               padding: '3px 10px',
-              background: '#334155',
+              background: 'var(--light-bg-muted, #334155)',
               color: 'var(--light-text, #e2e8f0)',
               border: 'none',
               borderRadius: 4,
@@ -2271,11 +2271,11 @@ function OnlyOfficeEmbeddedEditor({
               gap: 8,
               padding: '6px 10px',
               borderRadius: 6,
-              background: 'rgba(20, 24, 31, 0.94)',
-              border: '1px solid #f59e0b',
-              color: '#fef3c7',
+              background: 'var(--light-bg-elevated, rgba(20, 24, 31, 0.94))',
+              border: '1px solid var(--light-warn, #f59e0b)',
+              color: 'var(--light-warn, #fef3c7)',
               fontSize: 12,
-              boxShadow: '0 4px 12px rgba(0, 0, 0, 0.35)',
+              boxShadow: 'var(--light-shadow-md, 0 4px 12px rgba(0, 0, 0, 0.35))',
             }}
           >
             <span>{t('office_preview.external_update_banner', 'Updated externally')}</span>
@@ -3337,7 +3337,7 @@ function OfficePreviewDocument({
 
   if (authDeniedError) {
     return (
-      <div style={{ color: '#ef4444', padding: 16 }} data-testid="office-preview-auth-error">
+      <div style={{ color: 'var(--light-danger, #ef4444)', padding: 16 }} data-testid="office-preview-auth-error">
         {authDeniedError}
       </div>
     );
@@ -3523,7 +3523,7 @@ function OfficePreviewDocument({
 
   if (!effectiveSrcUrl) {
     return (
-      <div style={{ color: '#ef4444', padding: 16, textAlign: 'center' }} data-testid="office-preview-unavailable">
+      <div style={{ color: 'var(--light-danger, #ef4444)', padding: 16, textAlign: 'center' }} data-testid="office-preview-unavailable">
         <div>{ooConfigError || t('office_preview.unavailable', 'Document preview is currently unavailable')}</div>
         {retryOnlyOfficeButton && <div style={{ marginTop: 8 }}>{retryOnlyOfficeButton}</div>}
       </div>
@@ -3532,7 +3532,7 @@ function OfficePreviewDocument({
 
   if (error) {
     return (
-      <div style={{ color: '#ef4444', padding: 12 }}>
+      <div style={{ color: 'var(--light-danger, #ef4444)', padding: 12 }}>
         <div>{error}</div>
         {retryOnlyOfficeButton && <div style={{ marginTop: 8 }}>{retryOnlyOfficeButton}</div>}
       </div>

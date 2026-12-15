@@ -365,7 +365,7 @@ export function SharedVoiceSection() {
                         </span>
                       )}
                     </div>
-                    <div style={{ fontSize: '11px', color: provider.ready ? '#86efac' : '#fbbf24', marginTop: 2 }}>
+                    <div style={{ fontSize: '11px', color: provider.ready ? 'var(--light-success, #86efac)' : 'var(--light-warn, #fbbf24)', marginTop: 2 }}>
                       {statusText}
                     </div>
                   </div>
@@ -869,7 +869,7 @@ export function SharedVoiceSection() {
           style={{
             marginTop: 8,
             fontSize: '12px',
-            color: feedback.type === 'ok' ? '#86efac' : '#f87171',
+            color: feedback.type === 'ok' ? 'var(--light-success, #86efac)' : 'var(--light-danger, #f87171)',
           }}
         >
           {feedback.text}

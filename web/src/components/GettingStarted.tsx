@@ -104,7 +104,7 @@ export function GettingStarted({ keys, onKeyCreated, onDeviceAppeared }: Props) 
 
       {/* Step 1 */}
       <div style={{ marginBottom: 20 }}>
-        <div style={{ fontWeight: 600, marginBottom: 10, color: hasBindUrl ? '#94a3b8' : '#e2e8f0', fontSize: 15 }}>
+        <div style={{ fontWeight: 600, marginBottom: 10, color: hasBindUrl ? 'var(--light-text-muted, #94a3b8)' : 'var(--light-text, #e2e8f0)', fontSize: 15 }}>
           {hasBindUrl ? t('getting_started.step1_done') : t('getting_started.step1_pending')}
         </div>
         {!hasBindUrl && (
@@ -139,7 +139,7 @@ export function GettingStarted({ keys, onKeyCreated, onDeviceAppeared }: Props) 
           </div>
         </div>
         {hasBindUrl && (
-          <div style={{ marginTop: 14, fontSize: 13, color: '#94a3b8' }}>
+          <div style={{ marginTop: 14, fontSize: 13, color: 'var(--light-text-muted, #94a3b8)' }}>
             {t('getting_started.waiting_device')}
           </div>
         )}

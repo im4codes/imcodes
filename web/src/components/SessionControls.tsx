@@ -3013,10 +3013,10 @@ const aliasPickerContainerStyle: Record<string, string | number> = {
   right: 0,
   maxHeight: 280,
   overflowY: 'auto',
-  background: '#14181f',
-  border: '1px solid rgba(255, 255, 255, 0.16)',
+  background: 'var(--light-bg-elevated, #14181f)',
+  border: '1px solid var(--light-border, rgba(255, 255, 255, 0.16))',
   borderRadius: 8,
-  boxShadow: '0 -4px 16px rgba(0,0,0,0.48)',
+  boxShadow: 'var(--light-shadow-lg, 0 -4px 16px rgba(0,0,0,0.48))',
   zIndex: 50,
   padding: '4px 0',
 };
@@ -3024,7 +3024,7 @@ const aliasPickerGroupLabelStyle: Record<string, string | number> = {
   padding: '4px 10px 2px',
   fontSize: 10,
   fontWeight: 600,
-  color: '#64748b',
+  color: 'var(--light-text-muted, #64748b)',
   textTransform: 'uppercase',
   letterSpacing: '0.05em',
 };
@@ -3035,15 +3035,15 @@ const aliasPickerItemStyle: Record<string, string | number> = {
   padding: '5px 10px',
   cursor: 'pointer',
   fontSize: 13,
-  color: '#e2e8f0',
+  color: 'var(--light-text, #e2e8f0)',
   whiteSpace: 'nowrap',
 };
 const aliasPickerItemHighlightStyle: Record<string, string | number> = {
   ...aliasPickerItemStyle,
-  background: '#334155',
+  background: 'var(--light-bg-active, #334155)',
 };
 const aliasPickerDimStyle: Record<string, string | number> = {
-  color: '#64748b',
+  color: 'var(--light-text-muted, #64748b)',
   fontSize: 11,
   overflow: 'hidden',
   textOverflow: 'ellipsis',
@@ -3051,7 +3051,7 @@ const aliasPickerDimStyle: Record<string, string | number> = {
 };
 const aliasPickerEmptyStyle: Record<string, string | number> = {
   ...aliasPickerItemStyle,
-  color: '#64748b',
+  color: 'var(--light-text-muted, #64748b)',
   justifyContent: 'center',
   cursor: 'default',
 };
@@ -3378,7 +3378,8 @@ const AGY_SDK_MODEL_SUGGESTIONS = [...AGY_MODEL_IDS] as const;
 const P2P_BASE_MODES = ['solo', 'audit', 'review', 'plan', 'brainstorm', 'discuss', P2P_CONFIG_MODE] as const;
 const P2P_DROPDOWN_ROUND_OPTIONS = [1, 2, 3, 5] as const;
 const P2P_MODE_I18N: Record<string, string> = { solo: 'p2p.mode_solo', audit: 'p2p.mode_audit', review: 'p2p.mode_review', plan: 'p2p.mode_plan', brainstorm: 'p2p.mode_brainstorm', discuss: 'p2p.mode_discuss', [P2P_CONFIG_MODE]: 'p2p.mode_config' };
-const P2P_SINGLE_COLORS: Record<string, string> = { solo: '#dbe7f5', audit: '#f59e0b', review: '#3b82f6', plan: '#06b6d4', brainstorm: '#a78bfa', discuss: '#22c55e', [P2P_CONFIG_MODE]: '#94a3b8' };
+const P2P_SINGLE_COLORS: Record<string, string> = { solo: 'var(--light-text, #dbe7f5)', audit: 'var(--light-warn, #f59e0b)', review: 'var(--light-info, #3b82f6)', plan: 'var(--light-info, #06b6d4)', brainstorm: 'var(--light-info, #a78bfa)', discuss: 'var(--light-success, #22c55e)', [P2P_CONFIG_MODE]: 'var(--light-text-muted, #94a3b8)' };
+const P2P_SINGLE_GLOW_COLORS: Record<string, string> = { solo: 'rgba(219, 231, 245, 0.25)', audit: 'rgba(245, 158, 11, 0.25)', review: 'rgba(59, 130, 246, 0.25)', plan: 'rgba(6, 182, 212, 0.25)', brainstorm: 'rgba(167, 139, 250, 0.25)', discuss: 'rgba(34, 197, 94, 0.25)', [P2P_CONFIG_MODE]: 'rgba(148, 163, 184, 0.25)' };
 
 function getP2pSoloDisplayLabel(): string {
   return 'Team';
@@ -3389,9 +3390,18 @@ function getP2pModeColor(mode: string): string {
   // Combo: use color of the last step (the deliverable)
   if (mode.includes(COMBO_SEPARATOR)) {
     const last = mode.split(COMBO_SEPARATOR).pop()?.trim();
-    return last ? (P2P_SINGLE_COLORS[last] ?? '#94a3b8') : '#94a3b8';
+    return last ? (P2P_SINGLE_COLORS[last] ?? 'var(--light-text-muted, #94a3b8)') : 'var(--light-text-muted, #94a3b8)';
   }
-  return '#94a3b8';
+  return 'var(--light-text-muted, #94a3b8)';
+}
+
+function getP2pModeGlowColor(mode: string): string {
+  if (P2P_SINGLE_GLOW_COLORS[mode]) return P2P_SINGLE_GLOW_COLORS[mode];
+  if (mode.includes(COMBO_SEPARATOR)) {
+    const last = mode.split(COMBO_SEPARATOR).pop()?.trim();
+    return last ? (P2P_SINGLE_GLOW_COLORS[last] ?? 'rgba(148, 163, 184, 0.25)') : 'rgba(148, 163, 184, 0.25)';
+  }
+  return 'rgba(148, 163, 184, 0.25)';
 }
 
 function getP2pModeLabel(mode: string, t: (key: string) => string): string {
@@ -3408,7 +3418,7 @@ function getP2pModeLabel(mode: string, t: (key: string) => string): string {
 }
 
 function getP2pMenuItemColor(mode: string, active: boolean): string {
-  if (mode === 'solo') return active ? '#f8fafc' : '#dbe7f5';
+  if (mode === 'solo') return active ? 'var(--light-info, #f8fafc)' : 'var(--light-text, #dbe7f5)';
   return getP2pModeColor(mode);
 }
 
@@ -15063,7 +15073,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                                 {entry.online !== null && (
                                   <span
                                     class="target-machine-status-dot"
-                                    style={{ background: entry.online ? '#22c55e' : '#64748b' }}
+                                    style={{ background: entry.online ? 'var(--light-success, #22c55e)' : 'var(--light-text-muted, #64748b)' }}
                                     title={entry.online ? t('machine.online') : t('machine.offline')}
                                   />
                                 )}
@@ -15161,7 +15171,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                               <span class="target-machine-row-title">
                                 <span
                                   class="target-machine-status-dot"
-                                  style={{ background: m.online ? '#22c55e' : '#64748b' }}
+                                  style={{ background: m.online ? 'var(--light-success, #22c55e)' : 'var(--light-text-muted, #64748b)' }}
                                   title={m.online ? t('machine.online') : t('machine.offline')}
                                 />
                                 <span>{m.displayName}</span>
@@ -15514,7 +15524,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               }}
               disabled={disabled}
               title={t('openspec.changes_title')}
-              style={{ color: '#f97316', fontSize: 10, fontWeight: 600 }}
+              style={{ color: 'var(--light-warn, #f97316)', fontSize: 10, fontWeight: 600 }}
             >
               {t('openspec.title')}
             </button>
@@ -15713,7 +15723,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               })}
               disabled={effectiveModelSwitchDisabled}
               title={displayedClaudeModel ? `Model: ${displayedClaudeModel}` : 'Model: Unknown — tap to select'}
-              style={{ color: displayedClaudeModel ? '#a78bfa' : '#6b7280', fontSize: 10 }}
+              style={{ color: displayedClaudeModel ? 'var(--light-info, #a78bfa)' : 'var(--light-text-muted, #6b7280)', fontSize: 10 }}
             >
               {quickSdkSwitching
                 ? t('session.quickSwitch.switching')
@@ -15760,7 +15770,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               })}
               disabled={effectiveModelSwitchDisabled}
               title={displayedCodexModel ? `Model: ${displayedCodexModel}` : 'Model: default — tap to select'}
-              style={{ color: displayedCodexModel ? '#34d399' : '#6b7280', fontSize: 10 }}
+              style={{ color: displayedCodexModel ? 'var(--light-success, #34d399)' : 'var(--light-text-muted, #6b7280)', fontSize: 10 }}
             >
               {quickSdkSwitching
                 ? t('session.quickSwitch.switching')
@@ -15817,7 +15827,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               title={qwenModel
                 ? t('session.qwen_model_title', { tier: qwenTierLabel, model: qwenModel })
                 : t('session.qwen_source_title', { tier: qwenTierLabel })}
-              style={{ color: qwenModel ? '#f59e0b' : '#6b7280', fontSize: 10 }}
+              style={{ color: qwenModel ? 'var(--light-warn, #f59e0b)' : 'var(--light-text-muted, #6b7280)', fontSize: 10 }}
             >
               {quickSdkSwitching ? t('session.quickSwitch.switching') : qwenTierLabel}
             </button>
@@ -15860,7 +15870,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               onClick={() => toggleModelMenu({ refreshDynamic: true })}
               disabled={effectiveModelSwitchDisabled}
               title={genericTransportModel ? `Model: ${genericTransportModel}` : 'Model: default — tap to select'}
-              style={{ color: genericTransportModel ? '#34d399' : '#6b7280', fontSize: 10 }}
+              style={{ color: genericTransportModel ? 'var(--light-success, #34d399)' : 'var(--light-text-muted, #6b7280)', fontSize: 10 }}
             >
               {quickSdkSwitching
                 ? t('session.quickSwitch.switching')
@@ -15909,7 +15919,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   onClick={() => toggleModelMenu({ refreshDynamic: false })}
                   disabled={effectiveModelSwitchDisabled}
                   title={`SDK: ${sdkLabel}`}
-                  style={{ color: '#22d3ee', fontSize: 10 }}
+                  style={{ color: 'var(--light-info, #22d3ee)', fontSize: 10 }}
                 >
                   {quickSdkSwitching ? t('session.quickSwitch.switching') : (shortModelLabel(genericTransportModel) ?? genericTransportModel ?? sdkLabel)}
                 </button>
@@ -15949,7 +15959,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               onClick={() => setThinkingOpen((o) => !o)}
               disabled={participantControlDisabled}
               title={currentThinking ? t('session.thinking_title', { value: currentThinking }) : t('session.thinking')}
-              style={{ color: currentThinking ? '#38bdf8' : '#6b7280', fontSize: 10 }}
+              style={{ color: currentThinking ? 'var(--light-info, #38bdf8)' : 'var(--light-text-muted, #6b7280)', fontSize: 10 }}
             >
               {currentThinking ?? t('session.thinking')}
             </button>
@@ -16083,7 +16093,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               {dropdownActiveTab === 'combos' ? (
                 <>
                   {!hasConfiguredP2pParticipants && (
-                    <div class="p2p-menu-section-label" style={{ textTransform: 'none', letterSpacing: 'normal', color: '#fbbf24', marginTop: 4 }}>
+                    <div class="p2p-menu-section-label" style={{ textTransform: 'none', letterSpacing: 'normal', color: 'var(--light-warn, #fbbf24)', marginTop: 4 }}>
                       {t('p2p.combo_requires_participants_hint')}
                     </div>
                   )}
@@ -16123,14 +16133,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               ) : (
                 <div data-testid="p2p-dropdown-workflows-body">
                   {!hasConfiguredP2pParticipants && (
-                    <div class="p2p-menu-section-label" style={{ textTransform: 'none', letterSpacing: 'normal', color: '#fbbf24', marginTop: 4 }}>
+                    <div class="p2p-menu-section-label" style={{ textTransform: 'none', letterSpacing: 'normal', color: 'var(--light-warn, #fbbf24)', marginTop: 4 }}>
                       {t('p2p.combo_requires_participants_hint')}
                     </div>
                   )}
                   {workflowLibraryItems.length === 0 ? (
                     <div
                       class="p2p-menu-section-label"
-                      style={{ textTransform: 'none', letterSpacing: 'normal', color: '#94a3b8', padding: '8px 12px', whiteSpace: 'normal' }}
+                      style={{ textTransform: 'none', letterSpacing: 'normal', color: 'var(--light-text-muted, #94a3b8)', padding: '8px 12px', whiteSpace: 'normal' }}
                       data-testid="p2p-dropdown-workflows-empty"
                     >
                       {t('p2p.dropdown.workflows_empty', 'No saved workflows yet. Open Settings → Advanced Workflow to design one.')}
@@ -16155,7 +16165,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                             fontSize: 12,
                             opacity: hasConfiguredP2pParticipants ? 1 : 0.45,
                             cursor: hasConfiguredP2pParticipants ? 'pointer' : 'not-allowed',
-                            color: isActive ? '#bfdbfe' : '#e2e8f0',
+                            color: isActive ? 'var(--light-info, #bfdbfe)' : 'var(--light-text, #e2e8f0)',
                             fontWeight: isActive ? 600 : 500,
                           }}
                         >
@@ -16206,27 +16216,27 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             alignItems: 'center',
             gap: 8,
             borderRadius: 8,
-            border: '1px solid rgba(56, 189, 248, 0.35)',
-            background: 'rgba(20, 24, 31, 0.88)',
-            color: '#e2e8f0',
+            border: '1px solid var(--light-border, rgba(56, 189, 248, 0.35))',
+            background: 'var(--light-bg-elevated, rgba(20, 24, 31, 0.88))',
+            color: 'var(--light-text, #e2e8f0)',
             fontSize: 12,
             lineHeight: 1.25,
           }}
         >
           <div style={{ flex: 1, minWidth: 0 }}>
             <div style={{ fontWeight: 600, marginBottom: 2 }}>{t('session.approval.pending')}</div>
-            <div style={{ color: '#cbd5e1', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+            <div style={{ color: 'var(--light-text-secondary, #cbd5e1)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
               {pendingTransportApproval.tool
                 ? t('session.approval.tool', { tool: pendingTransportApproval.tool })
                 : pendingTransportApproval.description}
             </div>
             {pendingTransportApproval.tool && pendingTransportApproval.description && (
-              <div style={{ color: '#cbd5e1', overflow: 'hidden', textOverflow: 'ellipsis', marginTop: 2 }}>
+              <div style={{ color: 'var(--light-text-secondary, #cbd5e1)', overflow: 'hidden', textOverflow: 'ellipsis', marginTop: 2 }}>
                 {pendingTransportApproval.description}
               </div>
             )}
             {pendingTransportApproval.provider && typeof pendingTransportApproval.providerGeneration === 'number' && pendingTransportApproval.providerToolUseId && (
-              <div style={{ color: '#94a3b8', overflow: 'hidden', textOverflow: 'ellipsis', marginTop: 2 }}>
+              <div style={{ color: 'var(--light-text-muted, #94a3b8)', overflow: 'hidden', textOverflow: 'ellipsis', marginTop: 2 }}>
                 {t('session.approval.scope', {
                   provider: pendingTransportApproval.provider,
                   generation: pendingTransportApproval.providerGeneration,
@@ -16235,7 +16245,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               </div>
             )}
             {pendingTransportApproval.inputPreview && (
-              <div style={{ color: '#94a3b8', overflow: 'hidden', textOverflow: 'ellipsis', marginTop: 2, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' }}>
+              <div style={{ color: 'var(--light-text-muted, #94a3b8)', overflow: 'hidden', textOverflow: 'ellipsis', marginTop: 2, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' }}>
                 {t('session.approval.input', { input: pendingTransportApproval.inputPreview })}
               </div>
             )}
@@ -16317,7 +16327,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                     confirmAriaLabel={t('upload.cancel_confirm', { name: item.name })}
                     className="composer-upload-cancel"
                     confirmClassName="composer-upload-cancel composer-upload-cancel-armed"
-                    confirmStyle={{ color: '#f87171', borderColor: 'rgba(248,113,113,0.45)' }}
+                    confirmStyle={{ color: 'var(--light-danger, #f87171)', borderColor: 'var(--light-danger, rgba(248,113,113,0.45))' }}
                     resetKey={item.id}
                     onConfirm={() => handleCancelUpload(item)}
                   />
@@ -16380,13 +16390,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
       {/* Upload error banner */}
       {uploadError && (
-        <div style={{ padding: '4px 12px', fontSize: 12, color: '#ef4444', background: 'rgba(239,68,68,0.1)', borderRadius: 4, margin: '0 8px 4px' }}>
+        <div style={{ padding: '4px 12px', fontSize: 12, color: 'var(--light-danger, #ef4444)', background: 'var(--light-danger-bg, rgba(239,68,68,0.1))', borderRadius: 4, margin: '0 8px 4px' }}>
           {uploadError}
         </div>
       )}
 
       {sendWarning && (
-        <div style={{ padding: '4px 12px', fontSize: 12, color: '#fbbf24', background: 'rgba(251,191,36,0.12)', borderRadius: 4, margin: '0 8px 4px', border: '1px solid rgba(251,191,36,0.25)' }}>
+        <div style={{ padding: '4px 12px', fontSize: 12, color: 'var(--light-warn, #fbbf24)', background: 'var(--light-bg-muted, rgba(251,191,36,0.12))', borderRadius: 4, margin: '0 8px 4px', border: '1px solid var(--light-warn, rgba(251,191,36,0.25))' }}>
           {sendWarning}
         </div>
       )}
@@ -16461,8 +16471,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             gap: '8px',
             padding: '4px 12px',
             fontSize: 12,
-            color: '#ef4444',
-            background: 'rgba(239,68,68,0.1)',
+            color: 'var(--light-danger, #ef4444)',
+            background: 'var(--light-danger-bg, rgba(239,68,68,0.1))',
             borderRadius: 4,
             margin: '0 8px 4px',
           }}
@@ -17120,7 +17130,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   }}
                   onMouseEnter={() => setAliasHighlightIdx(idx)}
                 >
-                  <span style={{ fontWeight: 500, color: '#e2e8f0' }}>{a.name}</span>
+                  <span style={{ fontWeight: 500, color: 'var(--light-text, #e2e8f0)' }}>{a.name}</span>
                   {a.description ? <span style={aliasPickerDimStyle}>{a.description}</span> : null}
                 </div>
               );
@@ -17173,13 +17183,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                               height: 6,
                               borderRadius: '50%',
                               flexShrink: 0,
-                              background: entry.online ? '#22c55e' : '#64748b',
+                              background: entry.online ? 'var(--light-success, #22c55e)' : 'var(--light-text-muted, #64748b)',
                             }}
                           />
                         )}
                         <span style={{ display: 'flex', flexDirection: 'column', minWidth: 0, flex: '1 1 auto', overflow: 'hidden' }}>
                           <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                            <span style={{ fontWeight: 500, color: '#e2e8f0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{label}</span>
+                            <span style={{ fontWeight: 500, color: 'var(--light-text, #e2e8f0)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{label}</span>
                             <span style={aliasPickerDimStyle}>
                               {entry.boundToDifferentServer
                                 ? t('target_machine.different_server', { origin: entry.identityServerOrigin ?? '' })
@@ -17200,7 +17210,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                             <span
                               class="server-remark-subtitle"
                               title={entry.machine.remark}
-                              style={{ fontSize: 10.5, color: '#94a3b8', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }}
+                              style={{ fontSize: 10.5, color: 'var(--light-text-muted, #94a3b8)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }}
                             >
                               {entry.machine.remark}
                             </span>
@@ -17291,13 +17301,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                         height: 6,
                         borderRadius: '50%',
                         flexShrink: 0,
-                        background: m.online ? '#22c55e' : '#64748b',
+                        background: m.online ? 'var(--light-success, #22c55e)' : 'var(--light-text-muted, #64748b)',
                       }}
                       title={m.online ? undefined : t('machine.offline')}
                     />
                     <span style={{ display: 'flex', flexDirection: 'column', minWidth: 0, flex: '1 1 auto', overflow: 'hidden' }}>
                       <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                        <span style={{ fontWeight: 500, color: '#e2e8f0', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.displayName}</span>
+                        <span style={{ fontWeight: 500, color: 'var(--light-text, #e2e8f0)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.displayName}</span>
                         <span style={aliasPickerDimStyle}>{m.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}</span>
                         {!m.online && <span style={aliasPickerDimStyle}>{t('machine.offline_hint')}</span>}
                         {otherGroupLabel && (
@@ -17314,7 +17324,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                         <span
                           class="server-remark-subtitle"
                           title={m.remark}
-                          style={{ fontSize: 10.5, color: '#94a3b8', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }}
+                          style={{ fontSize: 10.5, color: 'var(--light-text-muted, #94a3b8)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }}
                         >
                           {m.remark}
                         </span>
@@ -17410,12 +17420,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   }}
                   onMouseEnter={() => setCloudDocHighlightIdx(idx)}
                 >
-                  <span style={{ fontWeight: 500, color: '#e2e8f0', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  <span style={{ fontWeight: 500, color: 'var(--light-text, #e2e8f0)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                     {doc.name}
                   </span>
                   {doc.folderName ? <span style={aliasPickerDimStyle}>{doc.folderName}</span> : null}
                   {doc.shared ? (
-                    <span style={{ ...aliasPickerDimStyle, color: '#38bdf8' }}>
+                    <span style={{ ...aliasPickerDimStyle, color: 'var(--light-info, #38bdf8)' }}>
                       {t('cloud_docs.quote.reference_shared')}
                       {doc.ownerLabel ? ` · ${doc.ownerLabel}` : ''}
                     </span>
@@ -17478,7 +17488,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             spellcheck={false}
             enterkeyhint={isMobileLayout ? 'send' : undefined}
             style={{
-              ...(p2pMode !== 'solo' ? { borderColor: getP2pModeColor(p2pMode), boxShadow: `0 0 0 1px ${getP2pModeColor(p2pMode)}40` } : {}),
+              ...(p2pMode !== 'solo' ? { borderColor: getP2pModeColor(p2pMode), boxShadow: `0 0 0 1px ${getP2pModeGlowColor(p2pMode)}` } : {}),
               ...(sharedComposerHeight !== null && !isMobileLayout && !compact ? (
                 inlineVoiceActive || inlineVoiceExpanded
                   ? {
@@ -18302,10 +18312,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             <button class="dialog-close" onClick={handleComboSendCancel} aria-label={t('common.close')}>×</button>
           </div>
           <div class="dialog-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <div style={{ color: '#cbd5e1', fontSize: 13, lineHeight: 1.5 }}>
+            <div style={{ color: 'var(--light-text-secondary, #cbd5e1)', fontSize: 13, lineHeight: 1.5 }}>
               {t('p2p.combo_send_confirm_body', { mode: pendingComboSendConfirm.modeLabel })}
             </div>
-            <label style={{ display: 'flex', alignItems: 'center', gap: 8, color: '#94a3b8', fontSize: 13 }}>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--light-text-muted, #94a3b8)', fontSize: 13 }}>
               <input
                 type="checkbox"
                 checked={rememberComboSendChoice}

@@ -94,7 +94,7 @@ export function AuditFindings({ findings }: AuditFindingsProps) {
                   class={`audit-card audit-card--${entry.type}`}
                   style={{
                     borderLeft: `3px solid ${isFinding ? '#ef4444' : '#3b82f6'}`,
-                    background: isFinding ? '#1a0a0a' : '#0a0f1a',
+                    background: isFinding ? 'var(--light-danger-bg, #1a0a0a)' : 'var(--light-bg-subtle, #0a0f1a)',
                     borderRadius: '4px',
                     padding: '10px 14px',
                     marginBottom: '8px',
@@ -103,19 +103,19 @@ export function AuditFindings({ findings }: AuditFindingsProps) {
                   <div class="audit-card__header">
                     <span
                       class="audit-card__agent"
-                      style={{ color: isFinding ? '#f87171' : '#60a5fa', fontWeight: 700, fontSize: '12px' }}
+                      style={{ color: isFinding ? 'var(--light-danger, #f87171)' : 'var(--light-info, #60a5fa)', fontWeight: 700, fontSize: '12px' }}
                     >
                       {entry.agent}
                     </span>
-                    <span class="audit-card__time" style={{ color: '#64748b', fontSize: '11px', marginLeft: '8px' }}>
+                    <span class="audit-card__time" style={{ color: 'var(--light-text-muted, #64748b)', fontSize: '11px', marginLeft: '8px' }}>
                       {formatTime(entry.timestamp)}
                     </span>
                     <span
                       class={`audit-card__type-badge badge`}
                       style={{
                         marginLeft: '8px',
-                        background: isFinding ? '#450a0a' : '#1e3a5f',
-                        color: isFinding ? '#f87171' : '#93c5fd',
+                        background: isFinding ? 'var(--light-danger-bg, #450a0a)' : 'var(--light-bg-active, #1e3a5f)',
+                        color: isFinding ? 'var(--light-danger, #f87171)' : 'var(--light-info, #93c5fd)',
                         fontSize: '10px',
                       }}
                     >

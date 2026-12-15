@@ -103,7 +103,7 @@ const containerStyle: Record<string, string | number> = {
   background: 'var(--light-bg-elevated, #14181f)',
   border: '1px solid var(--light-border, rgba(255, 255, 255, 0.16))',
   borderRadius: 8,
-  boxShadow: '0 -4px 16px rgba(0,0,0,0.48)',
+  boxShadow: 'var(--light-shadow-md, 0 -4px 16px rgba(0,0,0,0.48))',
   zIndex: 50,
   padding: '4px 0',
 };
@@ -120,7 +120,7 @@ const categoryStyle: Record<string, string | number> = {
 
 const categoryHighlightStyle: Record<string, string | number> = {
   ...categoryStyle,
-  background: '#334155',
+  background: 'var(--light-bg-active, #334155)',
 };
 
 const groupLabelStyle: Record<string, string | number> = {
@@ -145,7 +145,7 @@ const itemStyle: Record<string, string | number> = {
 
 const itemHighlightStyle: Record<string, string | number> = {
   ...itemStyle,
-  background: '#334155',
+  background: 'var(--light-bg-active, #334155)',
 };
 
 const dimStyle: Record<string, string | number> = {
@@ -160,7 +160,7 @@ const busyDotStyle: Record<string, string | number> = {
   width: 6,
   height: 6,
   borderRadius: '50%',
-  background: '#f59e0b',
+  background: 'var(--light-warn, #f59e0b)',
   flexShrink: 0,
 };
 
@@ -700,7 +700,7 @@ export function AtPicker({
                     height: 6,
                     borderRadius: '50%',
                     flexShrink: 0,
-                    background: m.online ? '#22c55e' : '#64748b',
+                    background: m.online ? 'var(--light-success, #22c55e)' : 'var(--light-text-muted, #64748b)',
                   }}
                   title={m.online ? undefined : t('machine.offline')}
                 />

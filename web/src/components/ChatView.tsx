@@ -7469,8 +7469,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               padding: '4px 8px',
               minHeight: 30,
               flexShrink: 0,
-              borderBottom: '1px solid rgba(51,65,85,0.5)',
-              background: 'rgba(15,23,42,0.35)',
+              borderBottom: '1px solid var(--light-border, rgba(51,65,85,0.5))',
+              background: 'var(--light-bg-subtle, rgba(15,23,42,0.35))',
             }}
           >
             <FontPrefsDropdown
@@ -8173,9 +8173,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         <>
           <div class="chat-panel-drag resize-hover-surface" {...resizeHandleHoverEvents} onMouseDown={onDragStart} />
           <div class="chat-file-panel" style={{ width: `${filePanelWidth}px`, flexShrink: 0 }}>
-            <div style={{ display: 'flex', alignItems: 'center', padding: '4px 8px', background: '#1e293b', borderBottom: '1px solid #334155' }}>
-              <span style={{ flex: 1, fontSize: 11, color: '#64748b' }}>{t('picker.files')}</span>
-              <button onClick={() => { setShowFilePanel(false); try { localStorage.setItem(panelOpenKey(sessionId), '0'); } catch { /* ignore */ } }} style={{ background: 'none', border: 'none', color: '#64748b', cursor: 'pointer', fontSize: 14, padding: '2px 6px' }}>✕</button>
+            <div style={{ display: 'flex', alignItems: 'center', padding: '4px 8px', background: 'var(--light-bg-elevated, #1e293b)', borderBottom: '1px solid var(--light-border, #334155)' }}>
+              <span style={{ flex: 1, fontSize: 11, color: 'var(--light-text-muted, #64748b)' }}>{t('picker.files')}</span>
+              <button onClick={() => { setShowFilePanel(false); try { localStorage.setItem(panelOpenKey(sessionId), '0'); } catch { /* ignore */ } }} style={{ background: 'none', border: 'none', color: 'var(--light-text-muted, #64748b)', cursor: 'pointer', fontSize: 14, padding: '2px 6px' }}>✕</button>
             </div>
             <FileBrowser
               ws={ws}
@@ -9123,7 +9123,7 @@ export function AttachmentDownloadButton({
   return (
     <span
       class={`chat-attachment-row${badgePrefix ? ' chat-path-actions chat-path-actions-badge' : ''}`}
-      style={error ? { color: '#ef4444' } : undefined}
+      style={error ? { color: 'var(--light-danger, #ef4444)' } : undefined}
       title={badgePrefix && fullPathTitle ? fullPathTitle : undefined}
     >
       <button

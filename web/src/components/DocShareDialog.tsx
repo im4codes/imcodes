@@ -360,7 +360,7 @@ export function DocShareDialog({
           style={{
             display: 'flex',
             borderBottom: '1px solid var(--light-border, rgba(255, 255, 255, 0.09))',
-            background: 'rgba(255, 255, 255, 0.025)',
+            background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.025))',
             padding: '0 12px',
           }}
         >
@@ -372,8 +372,8 @@ export function DocShareDialog({
               padding: '10px 14px',
               background: 'transparent',
               border: 'none',
-              borderBottom: activeTab === 'internal' ? '2px solid #3b82f6' : '2px solid transparent',
-              color: activeTab === 'internal' ? '#60a5fa' : '#94a3b8',
+              borderBottom: activeTab === 'internal' ? '2px solid var(--light-info, #3b82f6)' : '2px solid transparent',
+              color: activeTab === 'internal' ? 'var(--light-info, #60a5fa)' : 'var(--light-text-muted, #94a3b8)',
               fontWeight: activeTab === 'internal' ? 600 : 400,
               fontSize: 13,
               cursor: 'pointer',
@@ -389,8 +389,8 @@ export function DocShareDialog({
               padding: '10px 14px',
               background: 'transparent',
               border: 'none',
-              borderBottom: activeTab === 'external' ? '2px solid #3b82f6' : '2px solid transparent',
-              color: activeTab === 'external' ? '#60a5fa' : '#94a3b8',
+              borderBottom: activeTab === 'external' ? '2px solid var(--light-info, #3b82f6)' : '2px solid transparent',
+              color: activeTab === 'external' ? 'var(--light-info, #60a5fa)' : 'var(--light-text-muted, #94a3b8)',
               fontWeight: activeTab === 'external' ? 600 : 400,
               fontSize: 13,
               cursor: 'pointer',
@@ -406,8 +406,8 @@ export function DocShareDialog({
               padding: '10px 14px',
               background: 'transparent',
               border: 'none',
-              borderBottom: activeTab === 'relay' ? '2px solid #3b82f6' : '2px solid transparent',
-              color: activeTab === 'relay' ? '#60a5fa' : '#94a3b8',
+              borderBottom: activeTab === 'relay' ? '2px solid var(--light-info, #3b82f6)' : '2px solid transparent',
+              color: activeTab === 'relay' ? 'var(--light-info, #60a5fa)' : 'var(--light-text-muted, #94a3b8)',
               fontWeight: activeTab === 'relay' ? 600 : 400,
               fontSize: 13,
               cursor: 'pointer',
@@ -423,8 +423,8 @@ export function DocShareDialog({
             <div
               style={{
                 padding: '8px 12px',
-                background: 'rgba(239, 68, 68, 0.15)',
-                border: '1px solid #ef4444',
+                background: 'var(--light-danger-bg, rgba(239, 68, 68, 0.15))',
+                border: '1px solid var(--light-danger, #ef4444)',
                 borderRadius: 6,
                 color: 'var(--light-danger, #fca5a5)',
                 marginBottom: 12,
@@ -468,9 +468,9 @@ export function DocShareDialog({
                       }}
                       style={{
                         padding: '5px 10px',
-                        background: '#334155',
+                        background: 'var(--light-bg-muted, #334155)',
                         color: 'var(--light-text, #e2e8f0)',
-                        border: '1px solid #475569',
+                        border: '1px solid var(--light-border, #475569)',
                         borderRadius: 4,
                         cursor: 'pointer',
                         fontSize: 12,
@@ -493,8 +493,8 @@ export function DocShareDialog({
                         style={{
                           padding: '2px 8px',
                           borderRadius: 999,
-                          background: 'rgba(37, 99, 235, 0.18)',
-                          border: '1px solid #3b82f6',
+                          background: 'var(--light-bg-active, rgba(37, 99, 235, 0.18))',
+                          border: '1px solid var(--light-info, #3b82f6)',
                           color: 'var(--light-info, #93c5fd)',
                           fontSize: 11,
                           fontWeight: 500,
@@ -517,7 +517,7 @@ export function DocShareDialog({
                       padding: '8px 10px',
                       background: 'var(--light-bg, #080b10)',
                       borderRadius: 6,
-                      border: '1px dashed rgba(255, 255, 255, 0.18)',
+                      border: '1px dashed var(--light-border, rgba(255, 255, 255, 0.18))',
                       color: 'var(--light-text-muted, #94a3b8)',
                       fontSize: 12,
                     }}
@@ -597,7 +597,7 @@ export function DocShareDialog({
                       </button>
                     </div>
                     {selectedGroup && !selectedGroup.boundToServer && (
-                      <div data-testid="doc-share-unbound-group-hint" style={{ fontSize: 11, color: '#fbbf24' }}>
+                      <div data-testid="doc-share-unbound-group-hint" style={{ fontSize: 11, color: 'var(--light-warn, #fbbf24)' }}>
                         {t('doc_share.unbound_group_hint')}
                       </div>
                     )}
@@ -677,8 +677,8 @@ export function DocShareDialog({
                               onClick={() => void handleRevokeShare(item.id)}
                               style={{
                                 padding: '4px 10px',
-                                background: '#7f1d1d',
-                                color: '#fecaca',
+                                background: 'var(--light-danger-bg, #7f1d1d)',
+                                color: 'var(--light-danger, #fecaca)',
                                 border: 'none',
                                 borderRadius: 4,
                                 cursor: 'pointer',
@@ -786,7 +786,7 @@ export function DocShareDialog({
                         alignItems: 'center',
                         justifyContent: 'space-between',
                         padding: '8px 12px',
-                        background: 'rgba(255, 255, 255, 0.045)',
+                        background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.045))',
                         borderRadius: 6,
                         border: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))',
                         gap: 8,
@@ -1048,7 +1048,7 @@ export function DocShareDialog({
                         alignItems: 'center',
                         justifyContent: 'space-between',
                         padding: '8px 12px',
-                        background: 'rgba(255, 255, 255, 0.045)',
+                        background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.045))',
                         borderRadius: 6,
                         border: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))',
                         gap: 8,
@@ -1115,7 +1115,7 @@ export function DocShareDialog({
                             onClick={() => void handleUpdateShare(item.id, { resetDeviceLock: true })}
                             style={{
                               padding: '4px 8px',
-                              background: '#334155',
+                              background: 'var(--light-bg-muted, #334155)',
                               color: 'var(--light-text, #e2e8f0)',
                               border: 'none',
                               borderRadius: 4,
@@ -1131,8 +1131,8 @@ export function DocShareDialog({
                           onClick={() => void handleRevokeShare(item.id)}
                           style={{
                             padding: '4px 10px',
-                            background: '#7f1d1d',
-                            color: '#fecaca',
+                            background: 'var(--light-danger-bg, #7f1d1d)',
+                            color: 'var(--light-danger, #fecaca)',
                             border: 'none',
                             borderRadius: 4,
                             cursor: 'pointer',
@@ -1188,7 +1188,7 @@ export function DocShareDialog({
                   data-testid="doc-share-relay-github"
                   style={{
                     padding: '8px 14px',
-                    background: '#334155',
+                    background: 'var(--light-bg-muted, #334155)',
                     color: 'var(--light-text, #e2e8f0)',
                     textDecoration: 'none',
                     borderRadius: 6,
@@ -1765,7 +1765,7 @@ export function ExternalDocShareSpace({ token }: { token: string }) {
                     style={{
                       textAlign: 'left',
                       padding: '6px 8px',
-                      background: activeFilePath === entry.path ? 'rgba(255, 255, 255, 0.10)' : 'transparent',
+                      background: activeFilePath === entry.path ? 'var(--light-bg-active, rgba(255, 255, 255, 0.10))' : 'transparent',
                       color: 'var(--light-text, #e2e8f0)',
                       border: 'none',
                       borderRadius: 4,
@@ -1835,9 +1835,9 @@ export function ExternalDocShareSpace({ token }: { token: string }) {
                     }}
                     style={{
                       padding: '4px 10px',
-                      background: selectedShareId === item.id ? 'rgba(56, 189, 248, 0.22)' : 'rgba(255, 255, 255, 0.06)',
+                      background: selectedShareId === item.id ? 'var(--light-bg-active, rgba(56, 189, 248, 0.22))' : 'var(--light-bg-subtle, rgba(255, 255, 255, 0.06))',
                       color: 'var(--light-text, #e2e8f0)',
-                      border: `1px solid ${selectedShareId === item.id ? 'rgba(56, 189, 248, 0.55)' : 'rgba(255, 255, 255, 0.14)'}`,
+                      border: `1px solid ${selectedShareId === item.id ? 'var(--light-info, rgba(56, 189, 248, 0.55))' : 'var(--light-border, rgba(255, 255, 255, 0.14))'}`,
                       borderRadius: 4,
                       cursor: 'pointer',
                       fontSize: 11,

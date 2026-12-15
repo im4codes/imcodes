@@ -12,17 +12,24 @@ interface IssueQueueProps {
 }
 
 const PRIORITY_COLORS: Record<number, string> = {
-  0: '#ef4444',
-  1: '#f97316',
-  2: '#eab308',
-  3: '#94a3b8',
+  0: 'var(--light-danger, #ef4444)',
+  1: 'var(--light-warn, #f97316)',
+  2: 'var(--light-warn, #eab308)',
+  3: 'var(--light-text-muted, #94a3b8)',
 };
 
 const PRIORITY_BG: Record<number, string> = {
-  0: '#450a0a',
-  1: '#431407',
-  2: '#422006',
-  3: 'rgba(255, 255, 255, 0.08)',
+  0: 'var(--light-danger-bg, #450a0a)',
+  1: 'var(--light-bg-muted, #431407)',
+  2: 'var(--light-bg-muted, #422006)',
+  3: 'var(--light-bg-muted, rgba(255, 255, 255, 0.08))',
+};
+
+const PRIORITY_BORDER: Record<number, string> = {
+  0: '#ef444440',
+  1: '#f9731640',
+  2: '#eab30840',
+  3: 'var(--light-border, #94a3b840)',
 };
 
 interface PriorityBadgeProps {
@@ -34,8 +41,8 @@ function PriorityBadge({ priority }: PriorityBadgeProps) {
     <span
       class="badge"
       style={{
-        background: PRIORITY_BG[priority] ?? 'rgba(255, 255, 255, 0.08)',
-        color: PRIORITY_COLORS[priority] ?? '#94a3b8',
+        background: PRIORITY_BG[priority] ?? 'var(--light-bg-muted, rgba(255, 255, 255, 0.08))',
+        color: PRIORITY_COLORS[priority] ?? 'var(--light-text-muted, #94a3b8)',
         fontSize: '10px',
       }}
     >
@@ -113,7 +120,7 @@ export function IssueQueue({ issues, currentIssueId, completedIssues }: IssueQue
             <div
               key={issue.id}
               class="issue-card issue-card--upcoming"
-              style={{ border: `1px solid ${PRIORITY_COLORS[issue.priority] ?? 'var(--light-border, rgba(255, 255, 255, 0.14))'}40`, borderRadius: '6px', padding: '8px 12px', background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.04))', marginBottom: '6px' }}
+              style={{ border: `1px solid ${PRIORITY_BORDER[issue.priority] ?? 'var(--light-border, rgba(255, 255, 255, 0.14))'}`, borderRadius: '6px', padding: '8px 12px', background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.04))', marginBottom: '6px' }}
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '2px' }}>
                 <PriorityBadge priority={issue.priority} />
@@ -133,16 +140,16 @@ export function IssueQueue({ issues, currentIssueId, completedIssues }: IssueQue
             <div
               key={c.id}
               class="issue-card issue-card--completed"
-              style={{ border: '1px solid #334155', borderRadius: '6px', padding: '6px 12px', background: '#0a0a0f', marginBottom: '4px', display: 'flex', alignItems: 'center', gap: '10px' }}
+              style={{ border: '1px solid var(--light-border, #334155)', borderRadius: '6px', padding: '6px 12px', background: 'var(--light-bg-elevated, #0a0a0f)', marginBottom: '4px', display: 'flex', alignItems: 'center', gap: '10px' }}
             >
               <span style={{ fontSize: '16px', lineHeight: 1 }}>
                 {c.success ? '✓' : '✗'}
               </span>
-              <span style={{ color: c.success ? '#4ade80' : '#f87171', fontSize: '11px', fontWeight: 700 }}>
+              <span style={{ color: c.success ? 'var(--light-success, #4ade80)' : 'var(--light-danger, #f87171)', fontSize: '11px', fontWeight: 700 }}>
                 {c.success ? 'PASS' : 'FAIL'}
               </span>
-              <span style={{ color: '#64748b', fontSize: '11px' }}>#{c.id}</span>
-              <span style={{ color: '#94a3b8', fontSize: '12px' }}>
+              <span style={{ color: 'var(--light-text-muted, #64748b)', fontSize: '11px' }}>#{c.id}</span>
+              <span style={{ color: 'var(--light-text-secondary, #94a3b8)', fontSize: '12px' }}>
                 {c.issue?.title ?? 'Unknown issue'}
               </span>
             </div>
@@ -151,7 +158,7 @@ export function IssueQueue({ issues, currentIssueId, completedIssues }: IssueQue
       )}
 
       {issues.length === 0 && completedIssues.length === 0 && (
-        <div class="empty-state" style={{ color: '#64748b', padding: '24px 0', textAlign: 'center' }}>
+        <div class="empty-state" style={{ color: 'var(--light-text-muted, #64748b)', padding: '24px 0', textAlign: 'center' }}>
           No issues in queue.
         </div>
       )}

@@ -614,13 +614,13 @@ export function CloneSessionGroupDialog({
           </div>
 
           {sourceRunning && (
-            <div style={{ border: '1px solid #92400e', background: '#291505', color: '#fbbf24', borderRadius: 6, padding: '8px 10px', fontSize: 12, lineHeight: 1.45, marginBottom: 12 }}>
+            <div style={{ border: '1px solid var(--light-border, #92400e)', background: 'var(--light-bg-muted, #291505)', color: 'var(--light-warn, #fbbf24)', borderRadius: 6, padding: '8px 10px', fontSize: 12, lineHeight: 1.45, marginBottom: 12 }}>
               {t('session.clone.runningWarning')}
             </div>
           )}
 
           {!capabilityReady && (
-            <div style={{ border: '1px solid #7f1d1d', background: '#1f0808', color: 'var(--light-danger, #fca5a5)', borderRadius: 6, padding: '8px 10px', fontSize: 12, lineHeight: 1.45, marginBottom: 12 }}>
+            <div style={{ border: '1px solid var(--light-border, #7f1d1d)', background: 'var(--light-danger-bg, #1f0808)', color: 'var(--light-danger, #fca5a5)', borderRadius: 6, padding: '8px 10px', fontSize: 12, lineHeight: 1.45, marginBottom: 12 }}>
               {t('session.clone.capabilityMissing', { capability: SESSION_GROUP_CLONE_CAPABILITY_V1 })}
             </div>
           )}
@@ -634,13 +634,13 @@ export function CloneSessionGroupDialog({
           )}
 
           {uiState.submission === 'succeeded' && uiState.clonedMainSessionName && (
-            <div style={{ border: '1px solid #166534', background: '#052e16', color: '#bbf7d0', borderRadius: 6, padding: '8px 10px', fontSize: 12, lineHeight: 1.45, marginBottom: 12 }}>
+            <div style={{ border: '1px solid var(--light-border, #166534)', background: 'var(--light-bg-muted, #052e16)', color: 'var(--light-success, #bbf7d0)', borderRadius: 6, padding: '8px 10px', fontSize: 12, lineHeight: 1.45, marginBottom: 12 }}>
               {t('session.clone.success', { session: uiState.clonedMainSessionName })}
             </div>
           )}
 
           {(uiState.cleanupRequired || uiState.submission === 'cleanup_required') && (
-            <div style={{ border: '1px solid #92400e', background: '#291505', color: '#fbbf24', borderRadius: 6, padding: '8px 10px', fontSize: 12, lineHeight: 1.45, marginBottom: 12 }}>
+            <div style={{ border: '1px solid var(--light-border, #92400e)', background: 'var(--light-bg-muted, #291505)', color: 'var(--light-warn, #fbbf24)', borderRadius: 6, padding: '8px 10px', fontSize: 12, lineHeight: 1.45, marginBottom: 12 }}>
               <strong>{t('session.clone.cleanupRequired')}</strong>
               <div>{t('session.clone.cleanupRequiredBody')}</div>
               {uiState.cleanupResources.length > 0 && (
@@ -654,13 +654,13 @@ export function CloneSessionGroupDialog({
           )}
 
           {(localError || errorText) && (
-            <div style={{ border: '1px solid #7f1d1d', background: '#1f0808', color: 'var(--light-danger, #fca5a5)', borderRadius: 6, padding: '8px 10px', fontSize: 12, lineHeight: 1.45, marginBottom: 12 }}>
+            <div style={{ border: '1px solid var(--light-border, #7f1d1d)', background: 'var(--light-danger-bg, #1f0808)', color: 'var(--light-danger, #fca5a5)', borderRadius: 6, padding: '8px 10px', fontSize: 12, lineHeight: 1.45, marginBottom: 12 }}>
               {localError ?? errorText}
             </div>
           )}
 
           {uiState.warnings.length > 0 && (
-            <div style={{ color: '#fbbf24', fontSize: 12, lineHeight: 1.5, marginBottom: 12 }}>
+            <div style={{ color: 'var(--light-warn, #fbbf24)', fontSize: 12, lineHeight: 1.5, marginBottom: 12 }}>
               <div>{t('session.clone.warningsTitle', { count: uiState.warnings.length })}</div>
               {uiState.warnings.slice(0, 6).map((warning, index) => (
                 <div key={`${warning.code}-${warning.fieldPath ?? ''}-${index}`}>

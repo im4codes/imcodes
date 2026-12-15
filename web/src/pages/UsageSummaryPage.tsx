@@ -127,7 +127,7 @@ export function UsageSummaryPage({ onBack }: Props) {
         {loading ? (
           <div style={mutedBlockStyle}>{t('common.loading')}</div>
         ) : error ? (
-          <div style={{ ...mutedBlockStyle, color: '#f87171' }}>{error}</div>
+          <div style={{ ...mutedBlockStyle, color: 'var(--light-danger, #f87171)' }}>{error}</div>
         ) : !summary || summary.accountTotal.factCount === 0 ? (
           <div style={mutedBlockStyle}>{t('usageSummary.empty')}</div>
         ) : (

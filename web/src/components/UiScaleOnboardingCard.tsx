@@ -61,9 +61,9 @@ export function UiScaleOnboardingCard() {
   const btnStyle = (active: boolean, disabled = false) => ({
     padding: '4px 8px',
     borderRadius: 6,
-    border: active ? '1px solid rgba(56, 189, 248, 0.65)' : '1px solid rgba(255, 255, 255, 0.14)',
-    background: active ? 'rgba(56, 189, 248, 0.18)' : 'rgba(255, 255, 255, 0.05)',
-    color: active ? '#e0f2fe' : '#cbd5e1',
+    border: active ? '1px solid var(--light-info, rgba(56, 189, 248, 0.65))' : '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
+    background: active ? 'var(--light-bg-active, rgba(56, 189, 248, 0.18))' : 'var(--light-bg-subtle, rgba(255, 255, 255, 0.05))',
+    color: active ? 'var(--light-info, #e0f2fe)' : 'var(--light-text-secondary, #cbd5e1)',
     opacity: disabled ? 0.45 : 1,
     cursor: disabled ? 'not-allowed' : 'pointer',
     fontSize: 'calc(12px + var(--imcodes-global-font-delta, 0px))',
@@ -82,12 +82,12 @@ export function UiScaleOnboardingCard() {
         right: 12,
         zIndex: 660,
         width: 'min(320px, calc(var(--imcodes-ui-vw, 100vw) - 24px))',
-        background: 'linear-gradient(180deg, rgba(24, 28, 34, 0.98), rgba(14, 17, 22, 0.98))',
+        background: 'var(--light-bg-elevated, linear-gradient(180deg, rgba(24, 28, 34, 0.98), rgba(14, 17, 22, 0.98)))',
         border: '1px solid var(--light-border, rgba(255, 255, 255, 0.18))',
         borderRadius: 10,
         padding: '12px 14px',
         color: 'var(--light-text, #e2e8f0)',
-        boxShadow: '0 14px 36px rgba(0, 0, 0, 0.60), inset 0 1px 0 rgba(255, 255, 255, 0.08)',
+        boxShadow: 'var(--light-shadow-lg, 0 14px 36px rgba(0, 0, 0, 0.60), inset 0 1px 0 rgba(255, 255, 255, 0.08))',
         display: 'flex',
         flexDirection: 'column',
         gap: 10,
@@ -95,7 +95,7 @@ export function UiScaleOnboardingCard() {
     >
       <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8 }}>
         <div style={{ minWidth: 0 }}>
-          <div style={{ fontSize: 'calc(13px + var(--imcodes-global-font-delta, 0px))', fontWeight: 700, color: '#f8fafc' }}>
+          <div style={{ fontSize: 'calc(13px + var(--imcodes-global-font-delta, 0px))', fontWeight: 700, color: 'var(--light-text, #f8fafc)' }}>
             {t('chat.font.uiScalePromptTitle', { defaultValue: 'Adjust UI scale' })}
           </div>
           <div style={{ fontSize: 'calc(12px + var(--imcodes-global-font-delta, 0px))', color: 'var(--light-text-muted, #94a3b8)', lineHeight: 1.4, marginTop: 2 }}>
@@ -143,7 +143,7 @@ export function UiScaleOnboardingCard() {
               fontVariantNumeric: 'tabular-nums',
               fontWeight: 700,
               fontSize: 'calc(13px + var(--imcodes-global-font-delta, 0px))',
-              color: '#f8fafc',
+              color: 'var(--light-text, #f8fafc)',
             }}
           >
             {formatUiScale(uiScale)}

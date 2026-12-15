@@ -106,9 +106,9 @@ function RevokeConfirmDialog({
           </>
         ) : (
           <>
-            <div style={{ fontSize: 13, color: '#94a3b8', marginBottom: 4 }}>
+            <div style={{ fontSize: 13, color: 'var(--light-text-muted, #94a3b8)', marginBottom: 4 }}>
               {t('api_key.revoke_dialog_confirm_prompt')}{' '}
-              <code style={{ color: '#f87171', background: 'rgba(255, 255, 255, 0.06)', padding: '2px 6px', borderRadius: 4 }}>{displayName}</code>
+              <code style={{ color: 'var(--light-danger, #f87171)', background: 'var(--light-danger-bg, rgba(255, 255, 255, 0.06))', padding: '2px 6px', borderRadius: 4 }}>{displayName}</code>
             </div>
             <input
               class="ask-custom-input"
@@ -311,7 +311,7 @@ export function ApiKeyManager({ keys, onKeysChanged, pageSize = API_KEYS_PAGE_SI
             <div class="api-key-banner-title">{t('api_key.save_once')}</div>
             <div class="api-key-banner-hint">{t('api_key.bind_only_hint')}</div>
             {bannerCopyFallback && (
-              <div class="api-key-banner-hint" style={{ color: '#fbbf24' }}>{t('api_key.clipboard_fallback_hint')}</div>
+              <div class="api-key-banner-hint" style={{ color: 'var(--light-warn, #fbbf24)' }}>{t('api_key.clipboard_fallback_hint')}</div>
             )}
             <DaemonInstallGuide
               commands={commands}
@@ -415,7 +415,7 @@ export function ApiKeyManager({ keys, onKeysChanged, pageSize = API_KEYS_PAGE_SI
                   </button>
                 </div>
                 {revealedBind.clipboardFallback && (
-                  <div class="api-key-banner-hint" style={{ color: '#fbbf24' }}>{t('api_key.clipboard_fallback_hint')}</div>
+                  <div class="api-key-banner-hint" style={{ color: 'var(--light-warn, #fbbf24)' }}>{t('api_key.clipboard_fallback_hint')}</div>
                 )}
                 <DaemonInstallGuide
                   commands={revealedBind.commands}
@@ -486,7 +486,7 @@ export function ApiKeyManager({ keys, onKeysChanged, pageSize = API_KEYS_PAGE_SI
                               <button
                                 type="button"
                                 class="btn btn-secondary"
-                                style={{ fontSize: 11, color: '#f87171', borderColor: 'rgba(248, 113, 113, 0.32)' }}
+                                style={{ fontSize: 11, color: 'var(--light-danger, #f87171)', borderColor: 'var(--light-border, rgba(248, 113, 113, 0.32))' }}
                                 onClick={() => { setRevokeError(null); setRevokeTarget({ id: k.id, label: k.label }); }}
                               >
                                 {t('api_key.revoke')}

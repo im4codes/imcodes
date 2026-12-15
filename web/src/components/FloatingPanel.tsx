@@ -363,13 +363,13 @@ export function FloatingPanel({
           maxHeight: isCloudDocsShell ? 'var(--vvh, 100%)' : 'var(--vvh, var(--imcodes-ui-dvh))',
           boxSizing: 'border-box',
           zIndex: mobileZIndex,
-          background: '#12161c',
+          background: 'var(--chrome-panel, #12161c)',
           display: 'flex',
           flexDirection: 'column',
         }}
       >
-        <div className="floating-panel-safe-area" style={{ height: 'max(var(--sat, 0px), var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px))', flexShrink: 0, background: '#12161c' }} />
-        {!hideTitleBar && <div className="floating-panel-titlebar" style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '3px 10px', minHeight: 28, background: '#181c22', borderBottom: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))', flexShrink: 0 }}>
+        <div className="floating-panel-safe-area" style={{ height: 'max(var(--sat, 0px), var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px))', flexShrink: 0, background: 'var(--chrome-panel, #12161c)' }} />
+        {!hideTitleBar && <div className="floating-panel-titlebar" style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '3px 10px', minHeight: 28, background: 'var(--chrome-panel-2, #181c22)', borderBottom: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))', flexShrink: 0 }}>
           <span
             title={title}
             style={{
@@ -447,18 +447,20 @@ export function FloatingPanel({
         zIndex: isFullViewportMaximized ? Math.max(zIndex, 9990) : zIndex,
         display: 'flex',
         flexDirection: 'column',
-        background: '#12161c',
-        border: isFullViewportMaximized
-          ? 'none'
+        background: 'var(--chrome-panel, #12161c)',
+        borderWidth: isFullViewportMaximized ? 0 : isDesktopMaximized ? '2px' : '1px',
+        borderStyle: isFullViewportMaximized ? 'none' : 'solid',
+        borderColor: isFullViewportMaximized
+          ? 'transparent'
           : isDesktopMaximized
-            ? '2px solid rgba(255, 255, 255, 0.36)'
-            : '1px solid rgba(255, 255, 255, 0.16)',
+            ? 'var(--light-border-strong, rgba(255, 255, 255, 0.36))'
+            : 'var(--light-border, rgba(255, 255, 255, 0.16))',
         borderRadius: isFullViewportMaximized ? 0 : 14,
         boxShadow: isFullViewportMaximized
           ? 'none'
           : isDesktopMaximized
-            ? '0 0 0 1px rgba(255, 255, 255, 0.12), 0 14px 44px rgba(0, 0, 0, 0.56)'
-            : '0 12px 40px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.05)',
+            ? 'var(--light-shadow-lg, 0 0 0 1px rgba(255, 255, 255, 0.12), 0 14px 44px rgba(0, 0, 0, 0.56))'
+            : 'var(--light-shadow-lg, 0 12px 40px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.05))',
         overflow: 'hidden',
         boxSizing: 'border-box',
       }}
@@ -475,7 +477,7 @@ export function FloatingPanel({
         onDblClick={onChromeDoubleClick}
         style={{
           display: 'flex', alignItems: 'center', gap: 8,
-          padding: '6px 12px', background: '#181c22', cursor: isDesktopMaximized ? 'default' : 'grab',
+          padding: '6px 12px', background: 'var(--chrome-panel-2, #181c22)', cursor: isDesktopMaximized ? 'default' : 'grab',
           borderBottom: '1px solid var(--light-border, rgba(255, 255, 255, 0.12))', flexShrink: 0, userSelect: 'none', WebkitUserSelect: 'none',
         }}
       >

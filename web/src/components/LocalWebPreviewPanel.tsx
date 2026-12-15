@@ -143,7 +143,7 @@ function InputWithHistory({ value, onValue, history, historyLabelKey, placeholde
           style={{
             position: 'absolute', top: '100%', left: 0, right: 0, zIndex: 20, margin: '2px 0 0', padding: 4,
             listStyle: 'none', maxHeight: 180, overflowY: 'auto',
-            background: 'var(--light-bg-elevated, #14181f)', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.16))', borderRadius: 6, boxShadow: '0 8px 20px rgba(0,0,0,0.48)',
+            background: 'var(--light-bg-elevated, #14181f)', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.16))', borderRadius: 6, boxShadow: 'var(--light-shadow-md, 0 8px 20px rgba(0,0,0,0.48))',
           }}
         >
           {history.map((item, index) => (
@@ -156,7 +156,7 @@ function InputWithHistory({ value, onValue, history, historyLabelKey, placeholde
               style={{
                 padding: '4px 8px', borderRadius: 4, cursor: 'pointer', fontSize: 12,
                 color: 'var(--light-text, #e2e8f0)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
-                background: index === activeIndex ? 'rgba(255, 255, 255, 0.10)' : 'transparent',
+                background: index === activeIndex ? 'var(--light-bg-active, rgba(255, 255, 255, 0.10))' : 'transparent',
               }}
             >
               {item}
@@ -560,7 +560,7 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
           </div>
 
           {error && (
-            <div style={{ color: '#fda4af', fontSize: 12, lineHeight: 1.4, background: '#450a0a', border: '1px solid #7f1d1d', borderRadius: 6, padding: '8px 10px' }}>
+            <div style={{ color: 'var(--light-danger, #fda4af)', fontSize: 12, lineHeight: 1.4, background: 'var(--light-danger-bg, #450a0a)', border: '1px solid var(--light-border, #7f1d1d)', borderRadius: 6, padding: '8px 10px' }}>
               {error}
             </div>
           )}
@@ -601,11 +601,11 @@ export function LocalWebPreviewPanel({ serverId, port, path, onDraftChange }: Pr
         </div>
       )}
 
-      <div style={{ flex: 1, minHeight: 0, position: 'relative', background: 'var(--light-bg, #080b10)', border: collapsed ? 'none' : '1px solid rgba(255, 255, 255, 0.12)', borderRadius: collapsed ? 0 : 8, overflow: 'hidden' }}>
+      <div style={{ flex: 1, minHeight: 0, position: 'relative', background: 'var(--light-bg, #080b10)', border: collapsed ? 'none' : '1px solid var(--light-border, rgba(255, 255, 255, 0.12))', borderRadius: collapsed ? 0 : 8, overflow: 'hidden' }}>
         {!collapsed && preview && (
           <button
             onClick={() => setCollapsed(true)}
-            style={{ position: 'absolute', top: 4, right: 4, zIndex: 10, background: 'rgba(20,24,31,0.78)', border: '1px solid var(--light-border, rgba(255,255,255,0.14))', borderRadius: 4, color: 'var(--light-text-muted, #94a3b8)', cursor: 'pointer', fontSize: 12, padding: '2px 6px', lineHeight: 1 }}
+            style={{ position: 'absolute', top: 4, right: 4, zIndex: 10, background: 'var(--light-bg-elevated, rgba(20,24,31,0.78))', border: '1px solid var(--light-border, rgba(255,255,255,0.14))', borderRadius: 4, color: 'var(--light-text-muted, #94a3b8)', cursor: 'pointer', fontSize: 12, padding: '2px 6px', lineHeight: 1 }}
             title={t('remote_desktop.collapse_toolbar')}
           >▴</button>
         )}

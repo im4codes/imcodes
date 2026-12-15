@@ -595,11 +595,12 @@ export function RepoCallbackModal({
           display: 'flex',
           flexDirection: 'column',
           background: '#14181f',
+          backgroundColor: 'var(--light-bg-elevated, #14181f)',
           color: 'var(--light-text, #e2e8f0)',
           border: '1px solid var(--light-border, rgba(255, 255, 255, 0.16))',
           borderRadius: 10,
           overflow: 'hidden',
-          boxShadow: '0 20px 50px rgba(0, 0, 0, 0.56)',
+          boxShadow: 'var(--light-shadow-lg, 0 20px 50px rgba(0, 0, 0, 0.56))',
         }}
       >
         {/* Header */}
@@ -618,7 +619,7 @@ export function RepoCallbackModal({
           <span style={{ fontWeight: 600, fontSize: 15, flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>
             {t('repo.callback_modal_title')}
           </span>
-          <span style={{ fontSize: 11, color: runtimeEnabled ? '#4ade80' : '#94a3b8', minWidth: 0, overflowWrap: 'anywhere' }}>
+          <span style={{ fontSize: 11, color: runtimeEnabled ? 'var(--light-success, #4ade80)' : 'var(--light-text-muted, #94a3b8)', minWidth: 0, overflowWrap: 'anywhere' }}>
             {checking
               ? t('repo.callback_checking')
               : runtimeEnabled
@@ -998,9 +999,9 @@ export function RepoCallbackModal({
                     style={{
                       fontSize: 11,
                       padding: '2px 8px',
-                      background: filter === key ? 'rgba(56, 189, 248, 0.22)' : 'rgba(255, 255, 255, 0.06)',
-                      color: filter === key ? '#ffffff' : '#cbd5e1',
-                      border: `1px solid ${filter === key ? 'rgba(56, 189, 248, 0.55)' : 'rgba(255, 255, 255, 0.14)'}`,
+                      background: filter === key ? 'var(--light-bg-active, rgba(56, 189, 248, 0.22))' : 'var(--light-bg-subtle, rgba(255, 255, 255, 0.06))',
+                      color: filter === key ? 'var(--light-info, #ffffff)' : 'var(--light-text-secondary, #cbd5e1)',
+                      border: `1px solid ${filter === key ? 'var(--light-info, rgba(56, 189, 248, 0.55))' : 'var(--light-border, rgba(255, 255, 255, 0.14))'}`,
                     }}
                   >
                     {t(`repo.callback_filter_${key}`)}
@@ -1165,7 +1166,7 @@ export function RepoCallbackModal({
                           fontSize: 11,
                           padding: '2px 10px',
                           background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.06))',
-                          color: safePage <= 1 ? '#64748b' : '#cbd5e1',
+                          color: safePage <= 1 ? 'var(--light-text-muted, #64748b)' : 'var(--light-text-secondary, #cbd5e1)',
                           border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
                           cursor: safePage <= 1 ? 'not-allowed' : 'pointer',
                         }}
@@ -1181,7 +1182,7 @@ export function RepoCallbackModal({
                           fontSize: 11,
                           padding: '2px 10px',
                           background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.06))',
-                          color: safePage >= totalPages ? '#64748b' : '#cbd5e1',
+                          color: safePage >= totalPages ? 'var(--light-text-muted, #64748b)' : 'var(--light-text-secondary, #cbd5e1)',
                           border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
                           cursor: safePage >= totalPages ? 'not-allowed' : 'pointer',
                         }}

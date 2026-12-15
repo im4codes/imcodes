@@ -173,17 +173,17 @@ export function CodexCreditBalance({ wsClient, connected, balance, unlimited }: 
               ↻
             </button>
           </div>
-          {loading && <div style={{ color: '#9ca3af' }}>{t('codex_credits.loading')}</div>}
-          {!loading && error && <div style={{ color: '#f87171' }}>{t('codex_credit_balance.error_generic')}</div>}
+          {loading && <div style={{ color: 'var(--light-text-muted, #9ca3af)' }}>{t('codex_credits.loading')}</div>}
+          {!loading && error && <div style={{ color: 'var(--light-danger, #f87171)' }}>{t('codex_credit_balance.error_generic')}</div>}
           {!loading && !error && events.length === 0 && (
-            <div style={{ color: '#9ca3af' }}>{t('codex_credit_balance.no_consumption')}</div>
+            <div style={{ color: 'var(--light-text-muted, #9ca3af)' }}>{t('codex_credit_balance.no_consumption')}</div>
           )}
           {!loading && !error && events.map((event) => (
-            <div key={event.atCapturedAt} class="codex-credit-balance-item" style={{ padding: '4px 0', borderTop: '1px solid #374151' }}>
-              <div style={{ color: '#e5e7eb' }}>
+            <div key={event.atCapturedAt} class="codex-credit-balance-item" style={{ padding: '4px 0', borderTop: '1px solid var(--light-border, #374151)' }}>
+              <div style={{ color: 'var(--light-text, #e5e7eb)' }}>
                 {t('codex_credit_balance.spent', { amount: formatCodexCreditBalance(event.spent) })}
               </div>
-              <div style={{ color: '#9ca3af', fontSize: 10 }}>
+              <div style={{ color: 'var(--light-text-muted, #9ca3af)', fontSize: 10 }}>
                 {formatCodexCreditSnapshotTime(event.atCapturedAt, i18n.resolvedLanguage ?? i18n.language)}
                 {' · '}
                 {t('codex_credit_balance.balance_now', { amount: formatCodexCreditBalance(event.toBalance) })}

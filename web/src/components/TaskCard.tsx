@@ -11,13 +11,33 @@ interface TaskCardProps {
 }
 
 const STATE_BORDER_COLORS: Record<string, string> = {
-  planning: '#94a3b8',
-  design_review: '#3b82f6',
-  implementing: '#a855f7',
-  code_review: '#f97316',
-  approved: '#22c55e',
-  done: '#22c55e',
-  failed: '#ef4444',
+  planning: 'var(--light-text-muted, #94a3b8)',
+  design_review: 'var(--light-info, #3b82f6)',
+  implementing: 'var(--light-info, #a855f7)',
+  code_review: 'var(--light-warn, #f97316)',
+  approved: 'var(--light-success, #22c55e)',
+  done: 'var(--light-success, #22c55e)',
+  failed: 'var(--light-danger, #ef4444)',
+};
+
+const STATE_BADGE_BG: Record<string, string> = {
+  planning: 'rgba(148, 163, 184, 0.13)',
+  design_review: 'rgba(59, 130, 246, 0.13)',
+  implementing: 'rgba(168, 85, 247, 0.13)',
+  code_review: 'rgba(249, 115, 22, 0.13)',
+  approved: 'rgba(34, 197, 94, 0.13)',
+  done: 'rgba(34, 197, 94, 0.13)',
+  failed: 'rgba(239, 68, 68, 0.13)',
+};
+
+const STATE_BADGE_BORDER: Record<string, string> = {
+  planning: 'rgba(148, 163, 184, 0.27)',
+  design_review: 'rgba(59, 130, 246, 0.27)',
+  implementing: 'rgba(168, 85, 247, 0.27)',
+  code_review: 'rgba(249, 115, 22, 0.27)',
+  approved: 'rgba(34, 197, 94, 0.27)',
+  done: 'rgba(34, 197, 94, 0.27)',
+  failed: 'rgba(239, 68, 68, 0.27)',
 };
 
 const STATE_LABELS: Record<string, string> = {
@@ -31,17 +51,17 @@ const STATE_LABELS: Record<string, string> = {
 };
 
 const PRIORITY_COLORS: Record<number, string> = {
-  0: '#ef4444',
-  1: '#f97316',
-  2: '#eab308',
-  3: '#94a3b8',
+  0: 'var(--light-danger, #ef4444)',
+  1: 'var(--light-warn, #f97316)',
+  2: 'var(--light-warn, #eab308)',
+  3: 'var(--light-text-muted, #94a3b8)',
 };
 
 const PRIORITY_BG: Record<number, string> = {
-  0: '#450a0a',
-  1: '#431407',
-  2: '#422006',
-  3: 'rgba(255, 255, 255, 0.08)',
+  0: 'var(--light-danger-bg, #450a0a)',
+  1: 'var(--light-bg-muted, #431407)',
+  2: 'var(--light-bg-muted, #422006)',
+  3: 'var(--light-bg-muted, rgba(255, 255, 255, 0.08))',
 };
 
 export function TaskCard({ task, priority, onAbort, onRetry }: TaskCardProps) {
@@ -59,14 +79,16 @@ export function TaskCard({ task, priority, onAbort, onRetry }: TaskCardProps) {
     now,
     terminal: isTerminal,
   }, { day: 'd', hour: 'h', minute: 'm', second: 's' });
-  const borderColor = STATE_BORDER_COLORS[task.state] ?? '#334155';
+  const borderColor = STATE_BORDER_COLORS[task.state] ?? 'var(--light-border, #334155)';
+  const badgeBg = STATE_BADGE_BG[task.state] ?? 'rgba(51, 65, 85, 0.13)';
+  const badgeBorder = STATE_BADGE_BORDER[task.state] ?? 'rgba(51, 65, 85, 0.27)';
 
   return (
     <div
       class={`task-card task-card--${task.state}`}
       style={{
         borderLeft: `4px solid ${borderColor}`,
-        background: 'rgba(255, 255, 255, 0.045)',
+        background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.045))',
         borderRadius: '6px',
         overflow: 'hidden',
         marginBottom: '8px',
@@ -83,7 +105,7 @@ export function TaskCard({ task, priority, onAbort, onRetry }: TaskCardProps) {
             {/* Phase label */}
             <span
               class="badge"
-              style={{ background: `${borderColor}22`, color: borderColor, border: `1px solid ${borderColor}44`, fontSize: '10px' }}
+              style={{ background: badgeBg, color: borderColor, border: `1px solid ${badgeBorder}`, fontSize: '10px' }}
             >
               {STATE_LABELS[task.state] ?? task.state}
             </span>
@@ -93,8 +115,8 @@ export function TaskCard({ task, priority, onAbort, onRetry }: TaskCardProps) {
               <span
                 class="badge"
                 style={{
-                  background: PRIORITY_BG[priority] ?? 'rgba(255, 255, 255, 0.08)',
-                  color: PRIORITY_COLORS[priority] ?? '#94a3b8',
+                  background: PRIORITY_BG[priority] ?? 'var(--light-bg-muted, rgba(255, 255, 255, 0.08))',
+                  color: PRIORITY_COLORS[priority] ?? 'var(--light-text-muted, #94a3b8)',
                   fontSize: '10px',
                 }}
               >
@@ -103,7 +125,7 @@ export function TaskCard({ task, priority, onAbort, onRetry }: TaskCardProps) {
             )}
 
             {task.issueId && (
-              <span style={{ color: '#64748b', fontSize: '11px' }}>#{task.issueId}</span>
+              <span style={{ color: 'var(--light-text-muted, #64748b)', fontSize: '11px' }}>#{task.issueId}</span>
             )}
           </div>
 
@@ -116,12 +138,12 @@ export function TaskCard({ task, priority, onAbort, onRetry }: TaskCardProps) {
         </div>
 
         {/* Elapsed time */}
-        <div style={{ color: '#64748b', fontSize: '11px', whiteSpace: 'nowrap', flexShrink: 0 }}>
+        <div style={{ color: 'var(--light-text-muted, #64748b)', fontSize: '11px', whiteSpace: 'nowrap', flexShrink: 0 }}>
           {elapsed}
         </div>
 
         {/* Expand chevron */}
-        <span style={{ color: '#64748b', fontSize: '10px', flexShrink: 0 }}>
+        <span style={{ color: 'var(--light-text-muted, #64748b)', fontSize: '10px', flexShrink: 0 }}>
           {expanded ? '▲' : '▼'}
         </span>
       </div>
@@ -130,32 +152,32 @@ export function TaskCard({ task, priority, onAbort, onRetry }: TaskCardProps) {
       {expanded && (
         <div
           class="task-card__details"
-          style={{ padding: '0 14px 12px', borderTop: '1px solid #334155' }}
+          style={{ padding: '0 14px 12px', borderTop: '1px solid var(--light-border, #334155)' }}
         >
           <div style={{ paddingTop: '10px', display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '12px' }}>
             {task.branch && (
               <div>
-                <span style={{ color: '#64748b' }}>Branch: </span>
-                <code style={{ color: '#a78bfa', background: '#1a1040', padding: '1px 5px', borderRadius: '3px' }}>
+                <span style={{ color: 'var(--light-text-muted, #64748b)' }}>Branch: </span>
+                <code style={{ color: 'var(--light-info, #a78bfa)', background: 'var(--light-bg-muted, #1a1040)', padding: '1px 5px', borderRadius: '3px' }}>
                   {task.branch}
                 </code>
               </div>
             )}
             {task.coderSession && (
               <div>
-                <span style={{ color: '#64748b' }}>Coder: </span>
-                <span style={{ color: '#60a5fa' }}>{task.coderSession}</span>
+                <span style={{ color: 'var(--light-text-muted, #64748b)' }}>Coder: </span>
+                <span style={{ color: 'var(--light-info, #60a5fa)' }}>{task.coderSession}</span>
               </div>
             )}
             {task.auditorSession && (
               <div>
-                <span style={{ color: '#64748b' }}>Auditor: </span>
-                <span style={{ color: '#34d399' }}>{task.auditorSession}</span>
+                <span style={{ color: 'var(--light-text-muted, #64748b)' }}>Auditor: </span>
+                <span style={{ color: 'var(--light-success, #34d399)' }}>{task.auditorSession}</span>
               </div>
             )}
             {task.error && (
               <div
-                style={{ background: '#1a0505', border: '1px solid #7f1d1d', borderRadius: '4px', padding: '6px 10px', color: '#f87171' }}
+                style={{ background: 'var(--light-danger-bg, #1a0505)', border: '1px solid var(--light-danger, #7f1d1d)', borderRadius: '4px', padding: '6px 10px', color: 'var(--light-danger, #f87171)' }}
               >
                 <span style={{ fontWeight: 700 }}>Error: </span>
                 {task.error}
