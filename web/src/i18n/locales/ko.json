@@ -578,6 +578,8 @@
     "tool_calls_choose_prompt": "보기 선택 ↓",
     "user_message_expand": "전체 보기",
     "user_message_collapse": "접기",
+    "user_images_expand": "+{{count}}장",
+    "user_images_collapse": "접기",
     "quoted_message": "인용",
     "quoted_messages_count": "인용 {{count}}건",
     "tool_chooser_title": "AI 활동을 어떻게 표시할까요?",

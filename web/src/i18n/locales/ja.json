@@ -578,6 +578,8 @@
     "tool_calls_choose_prompt": "表示を選択 ↓",
     "user_message_expand": "全文を表示",
     "user_message_collapse": "折りたたむ",
+    "user_images_expand": "+{{count}} 枚",
+    "user_images_collapse": "折りたたむ",
     "quoted_message": "引用",
     "quoted_messages_count": "{{count}} 件の引用",
     "tool_chooser_title": "AI の動作をどう表示しますか？",

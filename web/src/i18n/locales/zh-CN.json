@@ -578,6 +578,8 @@
     "tool_calls_choose_prompt": "选择视图 ↓",
     "user_message_expand": "展开全文",
     "user_message_collapse": "收起",
+    "user_images_expand": "+{{count}} 张",
+    "user_images_collapse": "收起",
     "quoted_message": "引用消息",
     "quoted_messages_count": "{{count}} 条引用",
     "tool_chooser_title": "AI 活动如何显示？",

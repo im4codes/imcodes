@@ -10145,6 +10145,49 @@ html.pro-unlocked .login-brand-logo {
   align-items: flex-start;
   min-width: 0;
 }
+.chat-user-media-overflow-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: center;
+  flex: 0 0 auto;
+  max-width: 100%;
+  padding: 4px 10px;
+  border: 1px solid rgba(186, 230, 253, 0.36);
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.52);
+  color: #e2e8f0;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+.chat-user-media-overflow-btn:hover {
+  background: rgba(56, 189, 248, 0.18);
+  border-color: rgba(186, 230, 253, 0.65);
+  color: #ffffff;
+}
+.chat-user-media-overflow-btn:active {
+  transform: translateY(1px);
+}
+.chat-user.chat-user-origin-user .chat-user-media-overflow-btn {
+  border-color: rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.10);
+  color: #f1f5f9;
+}
+.chat-user.chat-user-origin-user .chat-user-media-overflow-btn:hover {
+  background: rgba(255, 255, 255, 0.20);
+  border-color: rgba(255, 255, 255, 0.48);
+  color: #ffffff;
+}
+.chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout .chat-user-media-pane.has-overflow-images:not(.is-expanded) .chat-user-media-overflow-btn {
+  align-self: flex-start;
+}
 .chat-user-text-pane {
   position: relative;
   min-width: 0;
@@ -16808,6 +16851,9 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 }
 .chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images .chat-local-image-preview {
   max-width: min(210px, 100%);
+}
+.chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.has-overflow-images:not(.is-expanded) .chat-local-image-preview {
+  max-width: min(210px, calc(50% - 4px));
 }
 .chat-local-image-preview-img {
   display: block;

@@ -578,6 +578,8 @@
     "tool_calls_choose_prompt": "Elige vista ↓",
     "user_message_expand": "Mostrar completo",
     "user_message_collapse": "Contraer",
+    "user_images_expand": "+{{count}} más",
+    "user_images_collapse": "Contraer",
     "quoted_message": "Citado",
     "quoted_messages_count": "{{count}} citas",
     "tool_chooser_title": "¿Cómo mostrar la actividad de la IA?",

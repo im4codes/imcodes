@@ -578,6 +578,8 @@
     "tool_calls_choose_prompt": "選擇檢視 ↓",
     "user_message_expand": "展開全文",
     "user_message_collapse": "收起",
+    "user_images_expand": "+{{count}} 張",
+    "user_images_collapse": "收起",
     "quoted_message": "引用訊息",
     "quoted_messages_count": "{{count}} 則引用",
     "tool_chooser_title": "AI 活動如何顯示？",

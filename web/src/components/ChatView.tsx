@@ -10600,6 +10600,7 @@ function UserMessageText({
   const contentRef = useRef<HTMLDivElement>(null);
   const textPaneRef = useRef<HTMLDivElement>(null);
   const [quoteExpanded, setQuoteExpanded] = useState(false);
+  const [imagesExpanded, setImagesExpanded] = useState(false);
   const { prose, leadingSender, trailingReply } = parseDelegationProtocolMessage(text);
   let quotes: string[] = [];
   let displayProse = prose;
@@ -10637,8 +10638,20 @@ function UserMessageText({
     ...sharedRichOptions,
     hoistImagePreviews: compactPathBadge,
   });
-  const hasImages = !isAgent && richContent.imagePreviews.length > 0;
-  const hasMultiImages = !isAgent && richContent.imagePreviews.length > 1;
+  const MAX_COLLAPSED_USER_IMAGES = 2;
+  const totalUserImages = richContent.imagePreviews.length;
+  const hasImages = !isAgent && totalUserImages > 0;
+  const hasMultiImages = !isAgent && totalUserImages > 1;
+  const hasOverflowImages = !isAgent && totalUserImages > MAX_COLLAPSED_USER_IMAGES;
+  const hiddenImagesCount = hasOverflowImages ? totalUserImages - MAX_COLLAPSED_USER_IMAGES : 0;
+  useEffect(() => {
+    if (!hasOverflowImages && imagesExpanded) {
+      setImagesExpanded(false);
+    }
+  }, [hasOverflowImages, imagesExpanded]);
+  const visibleImagePreviews = hasOverflowImages && !imagesExpanded
+    ? richContent.imagePreviews.slice(0, MAX_COLLAPSED_USER_IMAGES)
+    : richContent.imagePreviews;
   const hasSplitLayout = hasImages && richContent.hasNonBadgeProse;
   const disableFold = hasImages && !richContent.hasBodyNodes;
   const lineLimit = isAgent
@@ -10724,8 +10737,24 @@ function UserMessageText({
         >
           {hasImages ? (
             <div class="chat-user-split-layout">
-              <div class="chat-user-media-pane">
-                {richContent.imagePreviews}
+              <div class={`chat-user-media-pane${hasOverflowImages ? ' has-overflow-images' : ''}${imagesExpanded ? ' is-expanded' : ''}`}>
+                {visibleImagePreviews}
+                {hasOverflowImages && (
+                  <button
+                    type="button"
+                    class={`chat-user-media-overflow-btn${imagesExpanded ? ' is-expanded' : ''}`}
+                    data-copy-ignore="true"
+                    aria-expanded={imagesExpanded}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setImagesExpanded((prev) => !prev);
+                    }}
+                  >
+                    {imagesExpanded
+                      ? t('chat.user_images_collapse')
+                      : t('chat.user_images_expand', { count: hiddenImagesCount })}
+                  </button>
+                )}
               </div>
               {richContent.hasBodyNodes && (
                 <div

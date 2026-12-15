@@ -578,6 +578,8 @@
     "tool_calls_choose_prompt": "Pick view ↓",
     "user_message_expand": "Show full",
     "user_message_collapse": "Collapse",
+    "user_images_expand": "+{{count}} more",
+    "user_images_collapse": "Collapse",
     "quoted_message": "Quoted",
     "quoted_messages_count": "{{count}} quoted",
     "tool_chooser_title": "How should AI activity show?",
