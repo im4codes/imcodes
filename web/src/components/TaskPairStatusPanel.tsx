@@ -959,7 +959,13 @@ export function TaskPairStatusPanel({
     const compactModel = resolveCompactModel(resolvedModel);
     return <button type="button" class="task-pair-status-session" data-session-name={id} onClick={() => {
       if (isFullscreen) persistCollapsed(true);
-      window.dispatchEvent(new CustomEvent('deck:navigate', { detail: { session: id } }));
+      window.dispatchEvent(new CustomEvent('deck:navigate', {
+        detail: {
+          ...(serverId ? { serverId } : {}),
+          session: id,
+          preferWorkspaceAggregate: true,
+        },
+      }));
     }}>
       <span class="task-pair-status-session-main">
         <span class="task-pair-status-session-label">{text}</span>
@@ -1288,6 +1294,7 @@ export function TaskPairStatusPanel({
                 session: targetSession,
                 ...(taskContext ? { taskContext } : {}),
                 taskPanelCollapseNonce: collapseNonce,
+                preferWorkspaceAggregate: true,
               },
             }));
           }}

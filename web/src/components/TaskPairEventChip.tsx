@@ -410,7 +410,9 @@ export function TaskPairEventChip({
     const text = compact && name ? name : fullName;
     return <button type="button" class="task-pair-chip-session" title={fullName} aria-label={fullName} onClick={(click) => {
       click.stopPropagation();
-      window.dispatchEvent(new CustomEvent('deck:navigate', { detail: { session: id } }));
+      window.dispatchEvent(new CustomEvent('deck:navigate', {
+        detail: { session: id, preferWorkspaceAggregate: true },
+      }));
     }}>{text}</button>;
   };
   const resolveModel = (id: unknown, payloadModel: unknown): string | undefined => {

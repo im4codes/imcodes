@@ -342,7 +342,9 @@ registerPanelType('cronmanager', {
         portalSubPanels
         onBack={() => {}}
         onNavigateSession={(sessionName, quote) => {
-          window.dispatchEvent(new CustomEvent('deck:navigate', { detail: { session: sessionName, quote } }));
+          window.dispatchEvent(new CustomEvent('deck:navigate', {
+            detail: { session: sessionName, quote, preferWorkspaceAggregate: true },
+          }));
         }}
         onViewDiscussion={(fileId) => {
           window.dispatchEvent(new CustomEvent('deck:view-discussion', { detail: { fileId } }));

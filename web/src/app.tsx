@@ -114,6 +114,7 @@ import {
   removeWorkspaceAggregateItem,
   reorderWorkspaceAggregateItems,
   resolveCurrentServerRailNavId,
+  resolveWorkspaceAggregateNavigationTarget,
   resolveWorkspaceAggregateTabs,
   resolveWorkspaceAggregateTargetForSession,
   toggleWorkspaceAggregateItem,
@@ -15601,6 +15602,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           serverId: selectedServerIdRef.current ?? undefined,
           session,
           quote,
+          ...(aggregateViewActiveRef.current ? { preferWorkspaceAggregate: true } : {}),
           ...(options?.rawPrefill ? { rawPrefill: options.rawPrefill } : {}),
           ...(options?.taskQuote ? { taskQuote: options.taskQuote } : {}),
           ...(resolvedCollapseTarget ? { collapseTarget: resolvedCollapseTarget } : {}),
@@ -15789,12 +15791,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         return true;
       }
       const aggMatch = selectedServerId
-        ? resolveWorkspaceAggregateTargetForSession(
-            workspaceAggregateItemsRef.current,
-            selectedServerId,
-            pendingNav.session,
-            matchedSub ? [matchedSub] : mergedSubSessionsRef.current,
-          )
+        ? resolveWorkspaceAggregateNavigationTarget({
+            items: workspaceAggregateItemsRef.current,
+            serverId: selectedServerId,
+            sessionName: pendingNav.session,
+            subSessions: matchedSub ? [matchedSub] : [...subSessionsRef.current, ...mergedSubSessionsRef.current],
+            inAggregateView: aggregateViewActiveRef.current,
+            activeMainSessionName: activeSessionRef.current,
+            preferWorkspaceAggregate: Boolean(pendingNav.preferWorkspaceAggregate),
+          })
         : null;
       if (!aggMatch) {
         if (!workspaceAggregateHydrated && !pendingNav.bypassAggregateHydrationWait) {
@@ -16138,17 +16143,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
     const subCandidates = scopedServerId
       ? (scopedServerId === selectedServerIdRef.current
-          ? mergedSubSessionsRef.current
+          ? [...subSessionsRef.current, ...mergedSubSessionsRef.current]
           : [...(visitedSharedSubSessionsByServerRef.current.get(scopedServerId)?.values() ?? [])])
       : undefined;
     const aggregateMatch: WorkspaceAggregateSessionMatch | null = (
       preferWorkspaceAggregate && scopedServerId && session
-        ? resolveWorkspaceAggregateTargetForSession(
-            workspaceAggregateItemsRef.current,
-            scopedServerId,
-            session,
-            subCandidates,
-          )
+        ? resolveWorkspaceAggregateNavigationTarget({
+            items: workspaceAggregateItemsRef.current,
+            serverId: scopedServerId,
+            sessionName: session,
+            subSessions: subCandidates,
+            inAggregateView: wasAggregateView && !needsServerSwitch,
+            activeMainSessionName: activeSessionRef.current,
+            preferWorkspaceAggregate,
+          })
         : null
     );
     if (
@@ -16452,7 +16460,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         && (
           needsServerSwitch
           || authoritativeSubSessionsServerIdRef.current !== scopedServerId
-          || !resolveNavigationSubSession(session, subSessionsRef.current).sub
+          || !resolveNavigationSubSession(session, subCandidates ?? subSessionsRef.current).sub
         ),
       );
       if (!mayResolveAsAggregateSub && wasAggregateView) {
@@ -16881,6 +16889,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         clearPendingTaskPanelCollapse();
         setPendingTaskPanelCollapse(null);
       }
+      const effectivePreferWorkspaceAggregate = (
+        preferWorkspaceAggregate === true
+        || (preferWorkspaceAggregate !== false && aggregateViewActiveRef.current)
+      );
       navigateToTargetServerAndSession(
         sid as string | undefined,
         session as string | undefined,
@@ -16890,7 +16902,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         undefined,
         undefined,
         undefined,
-        preferWorkspaceAggregate === true ? { preferWorkspaceAggregate: true } : undefined,
+        effectivePreferWorkspaceAggregate ? { preferWorkspaceAggregate: true } : undefined,
       );
     };
     window.addEventListener('deck:navigate', handler);
@@ -23296,8 +23308,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               readOnly={mainSharedAccessRole === 'viewer'}
               onNavigateSession={(sessionName, quote) => {
                 setShowCronManager(false);
-    setShowCcPresetManager(false);
-                window.dispatchEvent(new CustomEvent('deck:navigate', { detail: { session: sessionName, quote } }));
+                setShowCcPresetManager(false);
+                window.dispatchEvent(new CustomEvent('deck:navigate', {
+                  detail: { session: sessionName, quote, preferWorkspaceAggregate: true },
+                }));
               }}
               onBack={() => setShowCronManager(false)}
               onViewDiscussion={(fileId) => runVersionSensitiveAction(trans('p2p.discussions.title'), () => { setDiscussionInitialId(fileId); setShowDiscussionsPage(true); })}
@@ -24569,7 +24583,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 if (t.sessionName) {
                   // Reuse push notification navigation — handles sub-sessions, parent activation, etc.
                   window.dispatchEvent(new CustomEvent('deck:navigate', {
-                    detail: { session: t.sessionName, serverId: selectedServerId },
+                    detail: { session: t.sessionName, serverId: selectedServerId, preferWorkspaceAggregate: true },
                   }));
                 }
                 if (t.sessionName) {

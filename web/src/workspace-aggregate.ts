@@ -217,6 +217,50 @@ export function resolveWorkspaceAggregateTargetForSession(
   return null;
 }
 
+/**
+ * Resolve `sessionName` to a pinned aggregate tab, or when already inside Aggregated Workbench
+ * on the active server, keep an unparented/legacy sub-session attached to the active pinned main tab
+ * instead of ejecting the user back into single-server view.
+ */
+export function resolveWorkspaceAggregateNavigationTarget(params: {
+  items: readonly WorkspaceAggregateItem[];
+  serverId: string | null | undefined;
+  sessionName: string | null | undefined;
+  subSessions?: readonly Pick<SubSession, 'id' | 'sessionName' | 'parentSession'>[];
+  inAggregateView: boolean;
+  activeMainSessionName?: string | null;
+  preferWorkspaceAggregate?: boolean;
+}): WorkspaceAggregateSessionMatch | null {
+  if (!params.preferWorkspaceAggregate) return null;
+  const direct = resolveWorkspaceAggregateTargetForSession(
+    params.items,
+    params.serverId,
+    params.sessionName,
+    params.subSessions,
+  );
+  if (direct) return direct;
+  const sid = typeof params.serverId === 'string' ? params.serverId.trim() : '';
+  const target = typeof params.sessionName === 'string' ? params.sessionName.trim() : '';
+  const activeMain = typeof params.activeMainSessionName === 'string' ? params.activeMainSessionName.trim() : '';
+  if (!params.inAggregateView || !sid || !target || !activeMain) return null;
+  if (!hasWorkspaceAggregateItem(params.items, sid, activeMain)) return null;
+  const subIdMatch = target.match(/^deck_sub_(.+)$/);
+  const matchedSub = params.subSessions?.find((candidate) => (
+    candidate.sessionName === target
+    || (subIdMatch ? candidate.id === subIdMatch[1] : false)
+    || candidate.id === target
+  ));
+  if (!matchedSub) return null;
+  if (!matchedSub.parentSession || !matchedSub.parentSession.trim()) {
+    return {
+      serverId: sid,
+      mainSessionName: activeMain,
+      subSessionName: matchedSub.sessionName || target,
+    };
+  }
+  return null;
+}
+
 export function addWorkspaceAggregateItem(
   items: readonly WorkspaceAggregateItem[],
   input: WorkspaceAggregateItemInput,

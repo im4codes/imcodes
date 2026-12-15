@@ -2904,4 +2904,160 @@ describe('App Workspace Aggregate integration', () => {
     expect(alphaDotAfterSwitch.classList.contains('is-busy')).toBe(false);
     expect(alphaDotAfterSwitch.closest('.tab')?.classList.contains('busy')).toBe(false);
   }, 20_000);
+
+  it('keeps Aggregated Workbench active when opening parented, unparented, or cross-server sub-sessions via deck:navigate, while exiting on unpinned main sessions', async () => {
+    const now = Date.now();
+    srv1SessionsState.push(
+      { name: 'deck_alpha_other', project_name: 'alpha-other', role: 'brain', agent_type: 'claude-code', state: 'idle', label: 'Alpha Other' },
+    );
+    subSessionsByServerState.set('srv-1', [
+      {
+        id: 'alpha-1',
+        server_id: 'srv-1',
+        type: 'claude-code',
+        shell_bin: null,
+        runtime_type: 'transport',
+        provider_id: 'claude-code-sdk',
+        provider_session_id: null,
+        cwd: '/tmp/alpha',
+        label: 'Alpha Exec',
+        closed_at: null,
+        created_at: now,
+        updated_at: now,
+        cc_session_id: null,
+        gemini_session_id: null,
+        parent_session: 'deck_alpha_brain',
+        description: null,
+        cc_preset_id: null,
+        requested_model: null,
+        active_model: null,
+        effort: null,
+        transport_config: null,
+      },
+      {
+        id: 'legacy',
+        server_id: 'srv-1',
+        type: 'codex',
+        shell_bin: null,
+        runtime_type: 'transport',
+        provider_id: 'codex-sdk',
+        provider_session_id: null,
+        cwd: '/tmp/alpha',
+        label: 'Legacy Sub',
+        closed_at: null,
+        created_at: now,
+        updated_at: now,
+        cc_session_id: null,
+        gemini_session_id: null,
+        parent_session: null,
+        description: null,
+        cc_preset_id: null,
+        requested_model: null,
+        active_model: null,
+        effort: null,
+        transport_config: null,
+      },
+    ]);
+    subSessionsByServerState.set('srv-2', [
+      {
+        id: 'beta1',
+        server_id: 'srv-2',
+        type: 'codex',
+        shell_bin: null,
+        runtime_type: 'transport',
+        provider_id: 'codex-sdk',
+        provider_session_id: null,
+        cwd: '/tmp/beta',
+        label: 'Beta Worker',
+        closed_at: null,
+        created_at: now,
+        updated_at: now,
+        cc_session_id: null,
+        gemini_session_id: null,
+        parent_session: 'deck_beta_brain',
+        description: null,
+        cc_preset_id: null,
+        requested_model: null,
+        active_model: null,
+        effort: null,
+        transport_config: null,
+      },
+    ]);
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+
+    await waitFor(() => {
+      expect(wsInstances.some((w) => w.serverId === 'srv-1')).toBe(true);
+    });
+    act(() => {
+      wsInstances.findLast((w) => w.serverId === 'srv-1')!.emitMessage({ type: 'session.event', event: 'connected' });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+      expect(fetchMock.mock.calls.some((c) => String(c[0]).includes('/api/server/srv-1/sub-sessions'))).toBe(true);
+    });
+
+    // Enter Aggregated Workbench
+    fireEvent.click(await screen.findByTestId('server-icon-workspace'));
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('workspace-tab-server-srv-2::deck_beta_brain')).toBeTruthy();
+    });
+
+    // 1. Task Bar / chip click omitting preferWorkspaceAggregate -> stays in Aggregated Workbench and opens sub-session window
+    act(() => {
+      window.dispatchEvent(new CustomEvent('deck:navigate', {
+        detail: { session: 'deck_sub_alpha-1' },
+      }));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('workspace-tab-server-srv-2::deck_beta_brain')).toBeTruthy();
+      expect(screen.getByTestId('subsession-window-alpha-1').getAttribute('data-visible')).toBe('true');
+    });
+
+    // 2. Unparented same-server sub-session (parent_session: null) -> stays attached in Aggregated Workbench
+    act(() => {
+      window.dispatchEvent(new CustomEvent('deck:navigate', {
+        detail: { serverId: 'srv-1', session: 'deck_sub_legacy', preferWorkspaceAggregate: true },
+      }));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('workspace-tab-server-srv-2::deck_beta_brain')).toBeTruthy();
+      expect(screen.getByTestId('subsession-window-legacy').getAttribute('data-visible')).toBe('true');
+    });
+
+    // 3. Cross-server sub-session jump from Task Bar / audit modal -> switches aggregate tab and opens sub-session inside Aggregated Workbench
+    act(() => {
+      window.dispatchEvent(new CustomEvent('deck:navigate', {
+        detail: { serverId: 'srv-2', session: 'deck_sub_beta1', preferWorkspaceAggregate: true },
+      }));
+    });
+    await waitFor(() => {
+      expect(wsInstances.some((w) => w.serverId === 'srv-2')).toBe(true);
+    });
+    act(() => {
+      wsInstances.findLast((w) => w.serverId === 'srv-2')!.emitMessage({ type: 'session.event', event: 'connected' });
+      wsInstances.findLast((w) => w.serverId === 'srv-2')!.emitMessage({ type: 'session_list', sessions: srv2SessionsState });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active')).toBe('true');
+      expect(screen.getByTestId('workspace-tab-server-srv-1::deck_alpha_brain')).toBeTruthy();
+      expect(screen.getByTestId('subsession-window-beta1').getAttribute('data-visible')).toBe('true');
+    });
+
+    // 4. Negative boundary: navigating to an unpinned main session cleanly exits Aggregated Workbench
+    act(() => {
+      window.dispatchEvent(new CustomEvent('deck:navigate', {
+        detail: { serverId: 'srv-1', session: 'deck_alpha_other' },
+      }));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
+      expect(screen.getByTestId('session-pane-deck_alpha_other').getAttribute('data-active')).toBe('true');
+    });
+  }, 20_000);
 });

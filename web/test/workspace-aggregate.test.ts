@@ -23,6 +23,7 @@ import {
   reorderWorkspaceAggregateItems,
   resolveWorkspaceAggregateTabs,
   resolveWorkspaceAggregateTargetForSession,
+  resolveWorkspaceAggregateNavigationTarget,
   WORKSPACE_AGGREGATE_SERVER_COLOR_PALETTE,
   hashWorkspaceServerId,
   resolveWorkspaceAggregateServerColors,
@@ -808,5 +809,116 @@ describe('workspace-aggregate pure helpers', () => {
       expect(color).toBeDefined();
       expect(color?.rgb).toMatch(/^\d+,\s*\d+,\s*\d+$/);
     }
+  });
+});
+
+describe('resolveWorkspaceAggregateNavigationTarget', () => {
+  const items: WorkspaceAggregateItem[] = [
+    { serverId: 'srv-1', sessionName: 'deck_alpha_brain', addedAt: 1 },
+    { serverId: 'srv-2', sessionName: 'deck_beta_brain', addedAt: 2 },
+  ];
+
+  const subSessions = [
+    { id: 's1', sessionName: 'deck_sub_alpha1', parentSession: 'deck_alpha_brain' },
+    { id: 's2', sessionName: 'deck_sub_beta1', parentSession: 'deck_beta_brain' },
+    { id: 's_unparented', sessionName: 'deck_sub_legacy', parentSession: null },
+    { id: 's_other_main', sessionName: 'deck_sub_other', parentSession: 'deck_alpha_other' },
+  ];
+
+  it('resolves pinned main sessions and parented sub-sessions across servers', () => {
+    expect(resolveWorkspaceAggregateNavigationTarget({
+      items,
+      serverId: 'srv-1',
+      sessionName: 'deck_alpha_brain',
+      subSessions,
+      inAggregateView: true,
+      preferWorkspaceAggregate: true,
+    })).toEqual({
+      serverId: 'srv-1',
+      mainSessionName: 'deck_alpha_brain',
+      subSessionName: null,
+    });
+
+    expect(resolveWorkspaceAggregateNavigationTarget({
+      items,
+      serverId: 'srv-2',
+      sessionName: 'deck_sub_beta1',
+      subSessions,
+      inAggregateView: true,
+      preferWorkspaceAggregate: true,
+    })).toEqual({
+      serverId: 'srv-2',
+      mainSessionName: 'deck_beta_brain',
+      subSessionName: 'deck_sub_beta1',
+    });
+  });
+
+  it('keeps unparented sub-sessions on the active pinned main session while in aggregate view', () => {
+    expect(resolveWorkspaceAggregateNavigationTarget({
+      items,
+      serverId: 'srv-1',
+      sessionName: 'deck_sub_legacy',
+      subSessions,
+      inAggregateView: true,
+      activeMainSessionName: 'deck_alpha_brain',
+      preferWorkspaceAggregate: true,
+    })).toEqual({
+      serverId: 'srv-1',
+      mainSessionName: 'deck_alpha_brain',
+      subSessionName: 'deck_sub_legacy',
+    });
+
+    // Does not fabricate a cross-tab attachment when activeMainSessionName is not pinned on that server
+    expect(resolveWorkspaceAggregateNavigationTarget({
+      items,
+      serverId: 'srv-1',
+      sessionName: 'deck_sub_legacy',
+      subSessions,
+      inAggregateView: true,
+      activeMainSessionName: 'deck_beta_brain',
+      preferWorkspaceAggregate: true,
+    })).toBeNull();
+  });
+
+  it('returns null when unparented fallback is disabled, explicitly unpinned parent, unpinned main, or opted out', () => {
+    expect(resolveWorkspaceAggregateNavigationTarget({
+      items,
+      serverId: 'srv-1',
+      sessionName: 'deck_sub_legacy',
+      subSessions,
+      inAggregateView: false,
+      activeMainSessionName: 'deck_alpha_brain',
+      preferWorkspaceAggregate: true,
+    })).toBeNull();
+
+    expect(resolveWorkspaceAggregateNavigationTarget({
+      items,
+      serverId: 'srv-1',
+      sessionName: 'deck_sub_other',
+      subSessions,
+      inAggregateView: true,
+      activeMainSessionName: 'deck_alpha_brain',
+      preferWorkspaceAggregate: true,
+    })).toBeNull();
+
+    expect(resolveWorkspaceAggregateNavigationTarget({
+      items,
+      serverId: 'srv-1',
+      sessionName: 'deck_alpha_other',
+      subSessions,
+      inAggregateView: true,
+      activeMainSessionName: 'deck_alpha_brain',
+      preferWorkspaceAggregate: true,
+    })).toBeNull();
+
+    expect(resolveWorkspaceAggregateNavigationTarget({
+      items,
+      serverId: 'srv-1',
+      sessionName: 'deck_sub_alpha1',
+      subSessions,
+      inAggregateView: true,
+      activeMainSessionName: 'deck_alpha_brain',
+      preferWorkspaceAggregate: false,
+    })).toBeNull();
   });
 });

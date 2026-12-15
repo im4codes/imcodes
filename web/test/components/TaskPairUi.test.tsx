@@ -250,7 +250,7 @@ describe('TaskPairEventChip', () => {
 
   it('renders the title without task id and opens labelled sessions', () => {
     const navigate = vi.fn();
-    const listener = (event: Event) => navigate((event as CustomEvent).detail.session);
+    const listener = (event: Event) => navigate((event as CustomEvent).detail);
     window.addEventListener('deck:navigate', listener);
     const { container } = render(<TaskPairEventChip eventId="e-label" payload={{
       taskId: 'T7', title: 'Readable task', writer: 'brain', verb: 'DISPATCH',
@@ -263,7 +263,7 @@ describe('TaskPairEventChip', () => {
     expect(chip.textContent).not.toContain('T7');
     fireEvent.click(container.querySelector('.task-pair-card-toggle')!);
     fireEvent.click(screen.getByRole('button', { name: 'Cx6 (deck_sub_worker)' }));
-    expect(navigate).toHaveBeenCalledWith('deck_sub_worker');
+    expect(navigate).toHaveBeenCalledWith({ session: 'deck_sub_worker', preferWorkspaceAggregate: true });
     window.removeEventListener('deck:navigate', listener);
   });
 
@@ -1333,9 +1333,9 @@ describe('TaskPairStatusPanel', () => {
 
   it('shows live names and models, keeps exact routing ids, and navigates roles', () => {
     const navigate = vi.fn();
-    const listener = (event: Event) => navigate((event as CustomEvent).detail.session);
+    const listener = (event: Event) => navigate((event as CustomEvent).detail);
     window.addEventListener('deck:navigate', listener);
-    render(<TaskPairStatusPanel sessions={[{ name: 'deck_sub_exec', label: 'Cx1', requestedModel: 'gpt-6-luna' }, { name: 'deck_sub_aud', label: 'Auditor', activeModel: 'gpt-6-astra' }]} events={[{
+    render(<TaskPairStatusPanel serverId="srv-1" sessions={[{ name: 'deck_sub_exec', label: 'Cx1', requestedModel: 'gpt-6-luna' }, { name: 'deck_sub_aud', label: 'Auditor', activeModel: 'gpt-6-astra' }]} events={[{
       eventId: 'models', type: 'task_pair.event', ts: Date.now(),
       payload: { taskId: 'model-task', title: 'Models', toStatus: 'working', executor: 'deck_sub_exec', executorLabel: 'Executor', executorModel: 'gpt-6-sol', auditor: 'deck_sub_aud' },
     }] as never} />);
@@ -1347,7 +1347,7 @@ describe('TaskPairStatusPanel', () => {
     expect(screen.getByTitle('gpt-6-sol')).toBeTruthy();
     expect(screen.getByTitle('gpt-6-astra')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: /Cx1.*6-sol/ }));
-    expect(navigate).toHaveBeenCalledWith('deck_sub_exec');
+    expect(navigate).toHaveBeenCalledWith({ serverId: 'srv-1', session: 'deck_sub_exec', preferWorkspaceAggregate: true });
     window.removeEventListener('deck:navigate', listener);
   });
 

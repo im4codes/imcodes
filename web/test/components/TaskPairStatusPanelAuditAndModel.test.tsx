@@ -323,6 +323,7 @@ describe('TaskPairStatusPanel audit strip & compact model display', () => {
           status: 'rework',
         },
         taskPanelCollapseNonce: expect.any(Number),
+        preferWorkspaceAggregate: true,
       });
       expect(screen.queryByTestId('global-task-brief-hud')).toBeNull();
 
@@ -639,6 +640,7 @@ describe('TaskPairStatusPanel audit strip & compact model display', () => {
           status: 'rework',
         },
         taskPanelCollapseNonce: expect.any(Number),
+        preferWorkspaceAggregate: true,
       });
 
       // Case C: Timeline history includes an earlier role='brain' event (no globalTaskModeStore, no snapshot)
@@ -704,6 +706,7 @@ describe('TaskPairStatusPanel audit strip & compact model display', () => {
           status: 'rework',
         },
         taskPanelCollapseNonce: expect.any(Number),
+        preferWorkspaceAggregate: true,
       });
     } finally {
       window.removeEventListener('deck:navigate', onNavigate);
