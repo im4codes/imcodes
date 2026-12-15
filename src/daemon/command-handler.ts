@@ -57,13 +57,6 @@ import {
   type ProjectConfig,
 } from '../agent/session-manager.js';
 
-function getSessionManagerOptional<K extends keyof typeof sessionManagerMod>(
-  name: K,
-): (typeof sessionManagerMod)[K] | undefined {
-  return Object.keys(sessionManagerMod).includes(name as string)
-    ? sessionManagerMod[name]
-    : undefined;
-}
 import type { AppliedSessionRestartState } from '../../shared/session-restart-contract.js';
 import { buildTransportResumeLaunchOpts } from '../agent/transport-resume-opts.js';
 import { isTransportAgent, type AgentType } from '../agent/detect.js';
@@ -913,12 +906,6 @@ const sessionResetGenerations = new Map<string, number>();
 const sessionHandoffStopGenerations = new Map<string, number>();
 let nextSessionResetGeneration = 0;
 
-function bumpSessionHandoffStopGeneration(sessionName: string): number {
-  const next = (sessionHandoffStopGenerations.get(sessionName) ?? 0) + 1;
-  sessionHandoffStopGenerations.set(sessionName, next);
-  return next;
-}
-
 const MAX_PROCESS_AUTOMATION_QUEUE_DEPTH = 50;
 
 interface QueuedProcessAutomationMessage {
@@ -971,6 +958,21 @@ let activeCloudDocSummaryJob: CloudDocSummaryJob | null = null;
 let cloudDocSummaryActive = false;
 let cloudDocSummaryHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
 const DEFAULT_CLOUD_DOC_SUMMARY_WRITEBACK_TIMEOUT_MS = 15_000;
+const HANDOFF_AUTO_CONTINUE_PROMPT = 'Continue the interrupted work from the handoff context above.';
+
+function getSessionManagerOptional<K extends keyof typeof sessionManagerMod>(
+  name: K,
+): (typeof sessionManagerMod)[K] | undefined {
+  return Object.keys(sessionManagerMod).includes(name as string)
+    ? sessionManagerMod[name]
+    : undefined;
+}
+
+function bumpSessionHandoffStopGeneration(sessionName: string): number {
+  const next = (sessionHandoffStopGenerations.get(sessionName) ?? 0) + 1;
+  sessionHandoffStopGenerations.set(sessionName, next);
+  return next;
+}
 
 function inFlightSessionSendKey(sessionName: string, clientMessageId: string): string {
   return `${sessionName}\u0000${clientMessageId}`;
@@ -1717,8 +1719,6 @@ async function finalizeConversationReset(
   }
   return true;
 }
-
-const HANDOFF_AUTO_CONTINUE_PROMPT = 'Continue the interrupted work from the handoff context above.';
 
 function isSessionActiveBeforeHandoff(record: SessionRecord): boolean {
   const liveRecord = getSession(record.name);

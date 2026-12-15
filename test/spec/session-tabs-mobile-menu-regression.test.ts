@@ -21,7 +21,10 @@ describe('SessionTabs mobile context menu regression', () => {
     expect(source).toContain('onPointerDown={(e) => onTabPointerDown(e as PointerEvent, item)}');
     expect(source).toContain('onPointerMove={(e) => onTabPointerMove(e as PointerEvent)}');
     expect(source).toContain('onPointerCancel={(e) => onTabPointerCancel(e as PointerEvent)}');
-    expect(source).toContain('onPointerLeave={(e) => onTabPointerCancel(e as PointerEvent)}');
+    expect(source).toContain('onPointerLeave={(e) => onTabPointerLeave(e as PointerEvent)}');
+    expect(source).toMatch(
+      /const onTabPointerLeave\s*=\s*useCallback\([\s\S]*?if\s*\(pointerDragRef\.current\?\.pointerId\s*===\s*e\.pointerId\)\s*return;[\s\S]*?onTabPointerCancel\(e\)/,
+    );
     expect(source).toContain('onContextMenu={(e) => openCtx(e, item)}');
     expect(source).toContain('togglePin(ctx.session.name)');
   });

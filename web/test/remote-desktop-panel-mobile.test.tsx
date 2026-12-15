@@ -8762,7 +8762,7 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
 
         // Clicking outside (on the stage) closes the tray, exposing glanceable dots + quick audio retry + clipboard toast
         act(() => {
-          fireEvent.pointerDown(stage, { bubbles: true });
+          stage.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
         });
         expect(shell.classList.contains('is-tools-open')).toBe(false);
         expect(shell.querySelector('.remote-desktop-clipboard-toast')).toBeTruthy();
