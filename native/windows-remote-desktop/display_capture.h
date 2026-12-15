@@ -280,7 +280,14 @@ class DxgiDesktopSource : public webrtc::VideoTrackSource {
       const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& buffer) {
     std::lock_guard<std::recursive_mutex> lock(broadcast_mutex_);
     last_frame_ = buffer;
+    if (buffer) {
+      last_shield_width_ = buffer->width();
+      last_shield_height_ = buffer->height();
+    }
     last_broadcast_us_ = 0;
+  }
+  bool ReuseLastFrameAfterWaitForTest() {
+    return ReuseLastFrameAfterWait();
   }
 
   static bool EnableMultithreadProtectionForContext(
@@ -409,6 +416,8 @@ class DxgiDesktopSource : public webrtc::VideoTrackSource {
   CursorSnapshot last_cursor_snapshot_{};
   webrtc::scoped_refptr<webrtc::VideoFrameBuffer> last_frame_;
   int64_t last_broadcast_us_ = 0;
+  int last_shield_width_ = 0;
+  int last_shield_height_ = 0;
 
   HDC cursor_dc_ = nullptr;
   HBITMAP cursor_bitmap_ = nullptr;

@@ -602,6 +602,17 @@ pub async fn ensure_windows_rd_firewall_allowed(worker_exe: &Path) {
     let _ = ensure_windows_rd_firewall_allowed_impl(worker_exe).await;
 }
 
+#[allow(dead_code)]
+pub(crate) fn parse_windows_firewall_output_verified(success: bool, stderr: &str) -> bool {
+    if !success {
+        return false;
+    }
+    !stderr
+        .lines()
+        .map(str::trim)
+        .any(|line| line.starts_with("IMCODES_FW_ERROR:") || line.starts_with("IMCODES_FW_CONFLICT:"))
+}
+
 #[cfg(windows)]
 async fn ensure_windows_rd_firewall_allowed_impl(worker_exe: &Path) -> bool {
     if worker_exe.as_os_str().is_empty() {
@@ -638,12 +649,8 @@ async fn ensure_windows_rd_firewall_allowed_impl(worker_exe: &Path) -> bool {
     match tokio::time::timeout(WINDOWS_RD_FIREWALL_TIMEOUT, cmd.output()).await {
         Ok(Ok(out)) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            let mut saw_error = false;
             for line in stderr.lines().map(str::trim).filter(|l| !l.is_empty()) {
                 if line.starts_with("IMCODES_FW_CONFLICT:") || line.starts_with("IMCODES_FW_ERROR:") {
-                    if line.starts_with("IMCODES_FW_ERROR:") {
-                        saw_error = true;
-                    }
                     eprintln!(
                         "[imcodes-edge][rd-firewall] {line} worker={}",
                         worker_exe.display()
@@ -656,9 +663,8 @@ async fn ensure_windows_rd_firewall_allowed_impl(worker_exe: &Path) -> bool {
                     out.status.code(),
                     worker_exe.display()
                 );
-                return false;
             }
-            !saw_error
+            parse_windows_firewall_output_verified(out.status.success(), &stderr)
         }
         Ok(Err(err)) => {
             eprintln!(
@@ -4494,7 +4500,40 @@ mod tests {
         let cached_skip = ensure_windows_rd_firewall_allowed_with(cache, exe_a, |_| async { true }).await;
         assert!(cached_skip.is_none());
 
-        // 3. Dropped InFlight guard (e.g., cancelled task) clears InFlight state cleanly.
+        // 3. Admin-block conflict (exit 0 with IMCODES_FW_CONFLICT) must remain retryable (!Verified)
+        // so once an admin lifts the conflicting block, a subsequent connection can add Allow.
+        assert!(!parse_windows_firewall_output_verified(
+            true,
+            "IMCODES_FW_CONFLICT:existing_admin_block_rule\n"
+        ));
+        assert!(!parse_windows_firewall_output_verified(
+            true,
+            "IMCODES_FW_ERROR:access_denied\n"
+        ));
+        assert!(!parse_windows_firewall_output_verified(false, ""));
+        assert!(parse_windows_firewall_output_verified(true, ""));
+
+        let exe_conflict = Path::new(r"C:\ProgramData\IM.codes\rd-conflict\imcodes-remote-desktop-worker.exe");
+        let conflict_handle = ensure_windows_rd_firewall_allowed_with(cache, exe_conflict, |_| async {
+            parse_windows_firewall_output_verified(
+                true,
+                "IMCODES_FW_CONFLICT:existing_admin_block_rule\n",
+            )
+        })
+        .await
+        .expect("conflict check spawns");
+        conflict_handle.await.unwrap();
+        assert_eq!(cache.state(exe_conflict), None);
+
+        let cleared_handle = ensure_windows_rd_firewall_allowed_with(cache, exe_conflict, |_| async {
+            parse_windows_firewall_output_verified(true, "")
+        })
+        .await
+        .expect("subsequent connection retries after conflict");
+        cleared_handle.await.unwrap();
+        assert_eq!(cache.state(exe_conflict), Some(RdFirewallEnsureState::Verified));
+
+        // 4. Dropped InFlight guard (e.g., cancelled task) clears InFlight state cleanly.
         let exe_c = Path::new(r"C:\ProgramData\IM.codes\rd-v3\imcodes-remote-desktop-worker.exe");
         {
             let guard = cache.begin(exe_c).expect("exe_c begins");

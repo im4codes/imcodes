@@ -666,6 +666,8 @@ void DxgiDesktopSource::ResetDuplication() {
     std::lock_guard<std::recursive_mutex> lock(broadcast_mutex_);
     last_frame_ = nullptr;
     last_broadcast_us_ = 0;
+    last_shield_width_ = 0;
+    last_shield_height_ = 0;
   }
   has_dxgi_desktop_frame_ = false;
   duplication_multithread_protected_ = false;
@@ -816,11 +818,26 @@ bool DxgiDesktopSource::ReuseLastFrameAfterWait() {
   // time. Re-submit the last immutable buffer at a bounded cadence so an
   // upstream PLI/keyframe request can recover without turning capture into a
   // screenshot poll or continuously re-encoding an unchanged desktop.
+  // While privacy_shielded_ is engaged, last_frame_ is intentionally null so
+  // no real pixel is cached; synthesize and broadcast the shield frame from
+  // known geometry instead so static shielded desktops never go stale.
   std::lock_guard<std::recursive_mutex> lock(broadcast_mutex_);
   const int64_t now_us =
       webrtc::Clock::GetRealTimeClock()->TimeInMicroseconds();
-  if (last_frame_ && now_us - last_broadcast_us_ >= 2'000'000)
-    BroadcastFrame(last_frame_);
+  if (now_us - last_broadcast_us_ < 2'000'000) return true;
+  if (privacy_shielded_.load()) {
+    const int width =
+        last_shield_width_ > 0 ? last_shield_width_ : display_.width;
+    const int height =
+        last_shield_height_ > 0 ? last_shield_height_ : display_.height;
+    if (width > 0 && height > 0) {
+      if (auto shield = PrivacyFrame(width, height)) {
+        BroadcastFrame(shield);
+      }
+    }
+    return true;
+  }
+  if (last_frame_) BroadcastFrame(last_frame_);
   return true;
 }
 
@@ -1024,9 +1041,27 @@ bool DxgiDesktopSource::BroadcastBgraFrame(int width, int height) {
 
 void DxgiDesktopSource::EngagePrivacyShield() {
   std::lock_guard<std::recursive_mutex> lock(broadcast_mutex_);
+  const bool had_active_stream =
+      last_frame_ != nullptr || last_shield_width_ > 0 ||
+      captured_frames_.load() > 0;
+  const int width = last_frame_ && last_frame_->width() > 0
+                        ? last_frame_->width()
+                        : (last_shield_width_ > 0 ? last_shield_width_
+                                                  : display_.width);
+  const int height = last_frame_ && last_frame_->height() > 0
+                         ? last_frame_->height()
+                         : (last_shield_height_ > 0 ? last_shield_height_
+                                                    : display_.height);
   privacy_shielded_.store(true);
   last_frame_ = nullptr;
   last_broadcast_us_ = 0;
+  if (had_active_stream && width > 0 && height > 0) {
+    last_shield_width_ = width;
+    last_shield_height_ = height;
+    if (auto shield = PrivacyFrame(width, height)) {
+      BroadcastFrame(shield);
+    }
+  }
 }
 
 void DxgiDesktopSource::ReleasePrivacyShield() {
@@ -1034,6 +1069,8 @@ void DxgiDesktopSource::ReleasePrivacyShield() {
   privacy_shielded_.store(false);
   last_frame_ = nullptr;
   last_broadcast_us_ = 0;
+  last_shield_width_ = 0;
+  last_shield_height_ = 0;
 }
 
 /**
@@ -1227,6 +1264,10 @@ void DxgiDesktopSource::BroadcastFrame(
   // Single chokepoint: every capture path reaches libwebrtc through here, so
   // the shield cannot be bypassed by adding another source.
   webrtc::scoped_refptr<webrtc::VideoFrameBuffer> outgoing = buffer;
+  if (buffer && buffer->width() > 0 && buffer->height() > 0) {
+    last_shield_width_ = buffer->width();
+    last_shield_height_ = buffer->height();
+  }
   if (privacy_shielded_.load() && buffer) {
     outgoing = PrivacyFrame(buffer->width(), buffer->height());
     // If the substitute could not be allocated we drop the frame entirely

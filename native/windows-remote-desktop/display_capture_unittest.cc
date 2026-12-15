@@ -1214,21 +1214,33 @@ TEST(DisplayCaptureTest,
   EXPECT_EQ(sink.last_storage(), kD3D11TextureBufferStorageTag);
 
   // RequestImmediateFrame re-emits last_frame_ right away without waiting 2s,
-  // and never crosses EngagePrivacyShield/ReleasePrivacyShield boundaries.
+  // never crosses privacy boundaries, and EngagePrivacyShield + static refresh
+  // still emit synthetic shield frames with no DXGI pixel retention.
   EXPECT_FALSE(source->RequestImmediateFrame());
   source->StoreLastFrameForTest(buf);
   EXPECT_TRUE(source->RequestImmediateFrame());
   EXPECT_EQ(sink.frames(), 3u);
   EXPECT_EQ(sink.last_storage(), kD3D11TextureBufferStorageTag);
+
   source->EngagePrivacyShield();
+  EXPECT_EQ(sink.frames(), 4u);
+  EXPECT_NE(sink.last_storage(), kD3D11TextureBufferStorageTag);
   EXPECT_FALSE(source->RequestImmediateFrame());
+
+  // Static desktop while shielded: ReuseLastFrameAfterWait must continue
+  // broadcasting opaque shield frames with no new DXGI capture.
+  source->AgeLastBroadcastForTest();
+  EXPECT_TRUE(source->ReuseLastFrameAfterWaitForTest());
+  EXPECT_EQ(sink.frames(), 5u);
+  EXPECT_NE(sink.last_storage(), kD3D11TextureBufferStorageTag);
+
   source->StoreLastFrameForTest(buf);
   EXPECT_FALSE(source->RequestImmediateFrame());
   source->ReleasePrivacyShield();
   EXPECT_FALSE(source->RequestImmediateFrame());
   source->StoreLastFrameForTest(buf);
   EXPECT_TRUE(source->RequestImmediateFrame());
-  EXPECT_EQ(sink.frames(), 4u);
+  EXPECT_EQ(sink.frames(), 6u);
   EXPECT_EQ(sink.last_storage(), kD3D11TextureBufferStorageTag);
 
   source->RemoveSink(&sink);
