@@ -378,9 +378,19 @@ pub trait MacosCodeSignVerifier: Send + Sync {
         expected_team_id: &str,
         expected_designated_requirement: &str,
     ) -> Result<(), String>;
+
+    fn verify_component_with_resource(
+        &self,
+        path: &Path,
+        expected_team_id: &str,
+        expected_designated_requirement: &str,
+        _resource: Option<StagingDirGuard>,
+    ) -> Result<(), String> {
+        self.verify_component(path, expected_team_id, expected_designated_requirement)
+    }
 }
 
-#[cfg(test)]
+#[cfg(any(target_os = "macos", test))]
 const MACOS_CODESIGN_CMD_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(test)]
 const MACOS_CODESIGN_MAX_OUTPUT_BYTES: usize = 512 * 1024;
@@ -388,24 +398,140 @@ const MACOS_CODESIGN_MAX_OUTPUT_BYTES: usize = 512 * 1024;
 const WINDOWS_VD_UNZIP_TIMEOUT: Duration = Duration::from_secs(45);
 #[cfg(target_os = "windows")]
 const WINDOWS_VD_UNZIP_MAX_OUTPUT_BYTES: usize = 512 * 1024;
+const MAX_CONCURRENT_NATIVE_VERIFICATIONS: usize = 8;
 
-pub(crate) struct StagingDirGuard(Option<PathBuf>);
+struct StagingDirInner {
+    path: std::sync::Mutex<Option<PathBuf>>,
+}
 
-impl StagingDirGuard {
-    pub(crate) fn new(path: PathBuf) -> Self {
-        Self(Some(path))
-    }
-
-    pub(crate) fn disarm(&mut self) {
-        self.0 = None;
+impl Drop for StagingDirInner {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.lock().unwrap().take() {
+            let _ = fs::remove_dir_all(&path);
+        }
     }
 }
 
-impl Drop for StagingDirGuard {
-    fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = fs::remove_dir_all(&path);
+#[derive(Clone)]
+pub(crate) struct StagingDirGuard(std::sync::Arc<StagingDirInner>);
+
+impl StagingDirGuard {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self(std::sync::Arc::new(StagingDirInner {
+            path: std::sync::Mutex::new(Some(path)),
+        }))
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        *self.0.path.lock().unwrap() = None;
+    }
+}
+
+struct NativeVerifyLimiter {
+    active: std::sync::Mutex<usize>,
+    cv: std::sync::Condvar,
+}
+
+impl NativeVerifyLimiter {
+    fn global() -> &'static Self {
+        static LIMITER: std::sync::OnceLock<NativeVerifyLimiter> = std::sync::OnceLock::new();
+        LIMITER.get_or_init(|| Self {
+            active: std::sync::Mutex::new(0),
+            cv: std::sync::Condvar::new(),
+        })
+    }
+
+    fn acquire(
+        &self,
+        cap: Duration,
+        cancel: &WorkerInstallCancelContext,
+        timeout_err: &'static str,
+    ) -> Result<NativeVerifyPermitGuard, String> {
+        let mut active = self.active.lock().unwrap();
+        while *active >= MAX_CONCURRENT_NATIVE_VERIFICATIONS {
+            if cancel.is_cancelled() {
+                return Err(timeout_err.to_string());
+            }
+            let Some(rem) = cancel.remaining_timeout(cap) else {
+                return Err(timeout_err.to_string());
+            };
+            let wait_dur = rem.min(Duration::from_millis(20));
+            let (guard, _) = self.cv.wait_timeout(active, wait_dur).unwrap();
+            active = guard;
         }
+        *active += 1;
+        Ok(NativeVerifyPermitGuard)
+    }
+}
+
+struct NativeVerifyPermitGuard;
+
+impl Drop for NativeVerifyPermitGuard {
+    fn drop(&mut self) {
+        let limiter = NativeVerifyLimiter::global();
+        let mut active = limiter.active.lock().unwrap();
+        *active = active.saturating_sub(1);
+        limiter.cv.notify_all();
+    }
+}
+
+fn run_bounded_native_verify<T, F>(
+    cap: Duration,
+    cancel: &WorkerInstallCancelContext,
+    timeout_err: &'static str,
+    stage_resource: Option<StagingDirGuard>,
+    op: F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    if cancel.is_cancelled() {
+        return Err(timeout_err.to_string());
+    }
+    let permit = NativeVerifyLimiter::global().acquire(cap, cancel, timeout_err)?;
+    let state: std::sync::Arc<(std::sync::Mutex<Option<Result<T, String>>>, std::sync::Condvar)> =
+        std::sync::Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
+    let worker_state = std::sync::Arc::clone(&state);
+    let spawned = std::thread::Builder::new()
+        .name("imcodes-native-verify".to_string())
+        .spawn(move || {
+            let _permit = permit;
+            let _resource = stage_resource;
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(op)).unwrap_or_else(
+                |_| Err("native_verify_task_panicked".to_string()),
+            );
+            let (lock, cv) = &*worker_state;
+            *lock.lock().unwrap() = Some(res);
+            cv.notify_all();
+        });
+    if let Err(e) = spawned {
+        return Err(format!("native_verify_spawn:{e}"));
+    }
+
+    let wait_deadline = std::time::Instant::now() + cap;
+    let effective_deadline = match cancel.deadline {
+        Some(d) if d < wait_deadline => d,
+        _ => wait_deadline,
+    };
+    let (lock, cv) = &*state;
+    let mut guard = lock.lock().unwrap();
+    loop {
+        if cancel.is_cancelled() {
+            return Err(timeout_err.to_string());
+        }
+        if let Some(res) = guard.take() {
+            return res;
+        }
+        let now = std::time::Instant::now();
+        if now >= effective_deadline {
+            return Err(timeout_err.to_string());
+        }
+        let step = effective_deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(15));
+        let (next_guard, _) = cv.wait_timeout(guard, step).unwrap();
+        guard = next_guard;
     }
 }
 
@@ -556,6 +682,7 @@ mod macos_security_native {
     use std::path::Path;
 
     const K_SEC_CS_DEFAULT_FLAGS: u32 = 0x0;
+    const K_SEC_CS_CHECK_ALL_ARCHITECTURES: u32 = 0x1;
     const K_SEC_CS_CHECK_NESTED_CODE: u32 = 0x8;
     const K_SEC_CS_STRICT_VALIDATE: u32 = 0x10;
     const K_SEC_CS_SIGNING_INFORMATION: u32 = 0x2;
@@ -676,6 +803,21 @@ mod macos_security_native {
         if expected_team_id.trim().is_empty() {
             return Err("codesign_team_id_mismatch".to_string());
         }
+        verify_component_with_team_policy(
+            path,
+            Some(expected_team_id),
+            expected_designated_requirement,
+        )
+    }
+
+    pub(crate) fn verify_component_with_team_policy(
+        path: &Path,
+        expected_team_id: Option<&str>,
+        expected_designated_requirement: &str,
+    ) -> Result<(), String> {
+        if expected_team_id.is_some_and(|t| t.trim().is_empty()) {
+            return Err("codesign_team_id_mismatch".to_string());
+        }
         if expected_designated_requirement.trim().is_empty() {
             return Err("codesign_designated_requirement_mismatch".to_string());
         }
@@ -734,7 +876,9 @@ mod macos_security_native {
         let validity_st = unsafe {
             SecStaticCodeCheckValidityWithErrors(
                 static_code.as_ptr(),
-                K_SEC_CS_STRICT_VALIDATE | K_SEC_CS_CHECK_NESTED_CODE,
+                K_SEC_CS_CHECK_ALL_ARCHITECTURES
+                    | K_SEC_CS_STRICT_VALIDATE
+                    | K_SEC_CS_CHECK_NESTED_CODE,
                 req.as_ptr(),
                 &mut raw_err,
             )
@@ -747,25 +891,28 @@ mod macos_security_native {
             return Err(format!("codesign_verify_failed:{validity_st}"));
         }
 
-        let mut raw_info: *const c_void = std::ptr::null();
-        let info_st = unsafe {
-            SecCodeCopySigningInformation(
-                static_code.as_ptr(),
-                K_SEC_CS_SIGNING_INFORMATION,
-                &mut raw_info,
-            )
-        };
-        let info = unsafe { CfRef::from_create(raw_info) };
-        if info_st != 0 {
-            return Err("codesign_team_id_mismatch".to_string());
-        }
-        let info = info.ok_or_else(|| "codesign_team_id_mismatch".to_string())?;
+        if let Some(expected_tid) = expected_team_id {
+            let mut raw_info: *const c_void = std::ptr::null();
+            let info_st = unsafe {
+                SecCodeCopySigningInformation(
+                    static_code.as_ptr(),
+                    K_SEC_CS_SIGNING_INFORMATION,
+                    &mut raw_info,
+                )
+            };
+            let info = unsafe { CfRef::from_create(raw_info) };
+            if info_st != 0 {
+                return Err("codesign_team_id_mismatch".to_string());
+            }
+            let info = info.ok_or_else(|| "codesign_team_id_mismatch".to_string())?;
 
-        let team_val = unsafe { CFDictionaryGetValue(info.as_ptr(), kSecCodeInfoTeamIdentifier) };
-        let actual_team = unsafe { cf_string_to_string(team_val) }
-            .ok_or_else(|| "codesign_team_id_mismatch".to_string())?;
-        if actual_team != expected_team_id {
-            return Err("codesign_team_id_mismatch".to_string());
+            let team_val =
+                unsafe { CFDictionaryGetValue(info.as_ptr(), kSecCodeInfoTeamIdentifier) };
+            let actual_team = unsafe { cf_string_to_string(team_val) }
+                .ok_or_else(|| "codesign_team_id_mismatch".to_string())?;
+            if actual_team != expected_tid {
+                return Err("codesign_team_id_mismatch".to_string());
+            }
         }
         Ok(())
     }
@@ -823,6 +970,39 @@ struct BoundedMacosCodeSignVerifier {
     cancel: WorkerInstallCancelContext,
 }
 
+impl BoundedMacosCodeSignVerifier {
+    #[cfg(any(target_os = "macos", test))]
+    fn verify_component_bounded_with<F>(
+        &self,
+        path: &Path,
+        expected_team_id: &str,
+        expected_designated_requirement: &str,
+        resource: Option<StagingDirGuard>,
+        probe: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(&Path, &str, &str) -> Result<(), String> + Send + 'static,
+    {
+        if self.cancel.is_cancelled() {
+            return Err("codesign_verify_timeout".to_string());
+        }
+        let p = path.to_path_buf();
+        let tid = expected_team_id.to_string();
+        let req = expected_designated_requirement.to_string();
+        let res = run_bounded_native_verify(
+            MACOS_CODESIGN_CMD_TIMEOUT,
+            &self.cancel,
+            "codesign_verify_timeout",
+            resource,
+            move || probe(&p, &tid, &req),
+        )?;
+        if self.cancel.is_cancelled() {
+            return Err("codesign_verify_timeout".to_string());
+        }
+        Ok(res)
+    }
+}
+
 impl MacosCodeSignVerifier for BoundedMacosCodeSignVerifier {
     fn verify_component(
         &self,
@@ -830,24 +1010,34 @@ impl MacosCodeSignVerifier for BoundedMacosCodeSignVerifier {
         expected_team_id: &str,
         expected_designated_requirement: &str,
     ) -> Result<(), String> {
+        self.verify_component_with_resource(
+            path,
+            expected_team_id,
+            expected_designated_requirement,
+            None,
+        )
+    }
+
+    fn verify_component_with_resource(
+        &self,
+        path: &Path,
+        expected_team_id: &str,
+        expected_designated_requirement: &str,
+        resource: Option<StagingDirGuard>,
+    ) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         {
-            if self.cancel.is_cancelled() {
-                return Err("codesign_timeout".to_string());
-            }
-            let res = macos_security_native::verify_component(
+            self.verify_component_bounded_with(
                 path,
                 expected_team_id,
                 expected_designated_requirement,
-            );
-            if self.cancel.is_cancelled() {
-                return Err("codesign_timeout".to_string());
-            }
-            res
+                resource,
+                |p, tid, req| macos_security_native::verify_component(p, tid, req),
+            )
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (&self.cancel, path, expected_team_id, expected_designated_requirement);
+            let _ = (&self.cancel, path, expected_team_id, expected_designated_requirement, resource);
             Err("macos_codesign_requires_macos".to_string())
         }
     }
@@ -970,10 +1160,11 @@ fn parse_and_extract_macos_component_set_staged(
             return Err(format!("macos_component_symlink_refused:{}", comp.file_name));
         }
         atomic_write_bytes(&target_path, slice, true)?;
-        verifier.verify_component(
+        verifier.verify_component_with_resource(
             &target_path,
             &manifest.code_signature.team_id,
             &ident.designated_requirement,
+            Some(stage_guard.clone()),
         )?;
         if cancel.is_cancelled() {
             return Err("macos_install_cancelled_or_timed_out".to_string());
@@ -1123,9 +1314,19 @@ pub fn parse_and_validate_linux_manifest(json_bytes: &[u8]) -> Result<LinuxWorke
 
 pub trait WindowsAuthenticodeVerifier: Send + Sync {
     fn verify(&self, path: &Path, expected_signer_sha256: &str) -> Result<(), String>;
+
+    fn verify_with_resource(
+        &self,
+        path: &Path,
+        expected_signer_sha256: &str,
+        resource: Option<StagingDirGuard>,
+    ) -> Result<(), String> {
+        let _resource = resource;
+        self.verify(path, expected_signer_sha256)
+    }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 const WINDOWS_AUTHENTICODE_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(any(target_os = "windows", test))]
 const WINDOWS_AUTHENTICODE_MAX_OUTPUT_BYTES: usize = 64 * 1024;
@@ -1203,46 +1404,100 @@ struct BoundedWindowsAuthenticodeVerifier {
     cancel: WorkerInstallCancelContext,
 }
 
+impl BoundedWindowsAuthenticodeVerifier {
+    #[cfg(any(target_os = "windows", test))]
+    fn verify_bounded_with<N, F>(
+        &self,
+        path: &Path,
+        expected_signer_sha256: &str,
+        compiled_pin: Option<&str>,
+        resource: Option<StagingDirGuard>,
+        native_probe: N,
+        ps_anchor_fallback: F,
+    ) -> Result<(), String>
+    where
+        N: FnOnce(&Path, &str) -> crate::upgrade::NativeWvtOutcome + Send + 'static,
+        F: FnOnce(&WorkerInstallCancelContext) -> Result<(), String>,
+    {
+        if self.cancel.is_cancelled() {
+            return Err("authenticode_timeout".to_string());
+        }
+        let bytes = fs::read(path).map_err(|e| format!("win_read:{e}"))?;
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "exe" || ext == "dll" {
+            verify_windows_pe_has_pkcs_signature(&bytes)?;
+        }
+        if self.cancel.is_cancelled() {
+            return Err("authenticode_timeout".to_string());
+        }
+        let p = path.to_path_buf();
+        let sha = expected_signer_sha256.to_string();
+        let native_outcome = run_bounded_native_verify(
+            WINDOWS_AUTHENTICODE_TIMEOUT,
+            &self.cancel,
+            "authenticode_timeout",
+            resource,
+            move || Ok(native_probe(&p, &sha)),
+        )?;
+        // Re-check deadline/cancellation AFTER native probe returns so a late
+        // UntrustedRoot or Verified never triggers PowerShell fallback or commit.
+        if self.cancel.is_cancelled() {
+            return Err("authenticode_timeout".to_string());
+        }
+        let res = crate::upgrade::verify_windows_authenticode_with_native_and_fallback(
+            expected_signer_sha256,
+            compiled_pin,
+            move || native_outcome,
+            || ps_anchor_fallback(&self.cancel),
+        );
+        if self.cancel.is_cancelled() {
+            return Err("authenticode_timeout".to_string());
+        }
+        res
+    }
+}
+
 impl WindowsAuthenticodeVerifier for BoundedWindowsAuthenticodeVerifier {
     fn verify(&self, path: &Path, expected_signer_sha256: &str) -> Result<(), String> {
+        self.verify_with_resource(path, expected_signer_sha256, None)
+    }
+
+    fn verify_with_resource(
+        &self,
+        path: &Path,
+        expected_signer_sha256: &str,
+        resource: Option<StagingDirGuard>,
+    ) -> Result<(), String> {
         #[cfg(target_os = "windows")]
         {
-            if self.cancel.is_cancelled() {
-                return Err("authenticode_cancelled_or_timed_out".to_string());
-            }
-            let bytes = fs::read(path).map_err(|e| format!("win_read:{e}"))?;
-            let ext = path
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if ext == "exe" || ext == "dll" {
-                verify_windows_pe_has_pkcs_signature(&bytes)?;
-            }
-            if self.cancel.is_cancelled() {
-                return Err("authenticode_cancelled_or_timed_out".to_string());
-            }
-            let res = crate::upgrade::verify_windows_authenticode_trust_with_fallback(
+            let p = path.to_path_buf();
+            let sha = expected_signer_sha256.to_string();
+            self.verify_bounded_with(
                 path,
                 expected_signer_sha256,
-                || {
+                compiled_windows_signer_pin(),
+                resource,
+                |probe_path, probe_sha| {
+                    crate::upgrade::verify_windows_authenticode_native(probe_path, probe_sha)
+                },
+                move |cancel| {
                     run_windows_authenticode_ps_with_program(
                         std::ffi::OsStr::new("powershell.exe"),
-                        path,
-                        expected_signer_sha256,
+                        &p,
+                        &sha,
                         WINDOWS_AUTHENTICODE_TIMEOUT,
-                        &self.cancel,
+                        cancel,
                     )
                 },
-            );
-            if self.cancel.is_cancelled() {
-                return Err("authenticode_timeout".to_string());
-            }
-            res
+            )
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (&self.cancel, path, expected_signer_sha256);
+            let _ = (&self.cancel, path, expected_signer_sha256, resource);
             Err("windows_authenticode_verification_requires_windows_host".to_string())
         }
     }
@@ -1268,6 +1523,14 @@ impl WindowsAuthenticodeVerifier for RealWindowsAuthenticodeVerifier {
 pub fn validate_windows_worker_dir(
     worker_dir: &Path,
     verifier: &dyn WindowsAuthenticodeVerifier,
+) -> Result<WindowsWorkerManifest, String> {
+    validate_windows_worker_dir_with_resource(worker_dir, verifier, None)
+}
+
+fn validate_windows_worker_dir_with_resource(
+    worker_dir: &Path,
+    verifier: &dyn WindowsAuthenticodeVerifier,
+    resource: Option<&StagingDirGuard>,
 ) -> Result<WindowsWorkerManifest, String> {
     if is_symlink_path(worker_dir) {
         return Err("windows_worker_dir_symlink_refused".to_string());
@@ -1316,7 +1579,11 @@ pub fn validate_windows_worker_dir(
     if exe_bytes.len() != manifest.size || sha256_hex(&exe_bytes) != manifest.sha256 {
         return Err("windows_worker_sha256_mismatch".to_string());
     }
-    verifier.verify(&exe_path, &manifest.authenticode_signer_sha256)?;
+    verifier.verify_with_resource(
+        &exe_path,
+        &manifest.authenticode_signer_sha256,
+        resource.cloned(),
+    )?;
 
     let vd_zip_bytes = fs::read(&vd_zip_path).map_err(|e| format!("win_vd_zip_read:{e}"))?;
     if vd_zip_bytes.len() != manifest.virtual_display.size
@@ -1353,13 +1620,15 @@ pub fn validate_windows_worker_dir(
             return Err(format!("windows_vd_file_sha256_mismatch:{}", entry.name));
         }
     }
-    verifier.verify(
+    verifier.verify_with_resource(
         &vd_dir.join("imcodes-virtual-display.dll"),
         &manifest.authenticode_signer_sha256,
+        resource.cloned(),
     )?;
-    verifier.verify(
+    verifier.verify_with_resource(
         &vd_dir.join("imcodes-virtual-display.cat"),
         &manifest.authenticode_signer_sha256,
+        resource.cloned(),
     )?;
     Ok(manifest)
 }
@@ -2976,6 +3245,40 @@ fn windows_sidecar_stage_dir(sidecar_root: &Path) -> PathBuf {
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn run_cancellable_stage<T, Fut>(
+    cancel_ctx: &WorkerInstallCancelContext,
+    is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+    fut: Fut,
+) -> Option<T>
+where
+    Fut: std::future::Future<Output = T>,
+{
+    tokio::pin!(fut);
+    let mut poll_interval = tokio::time::interval(Duration::from_millis(25));
+    poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        if is_cancelled() || cancel_ctx.is_cancelled() {
+            cancel_ctx
+                .cancelled
+                .store(true, std::sync::atomic::Ordering::Release);
+            return None;
+        }
+        tokio::select! {
+            biased;
+            res = &mut fut => {
+                if is_cancelled() || cancel_ctx.is_cancelled() {
+                    cancel_ctx
+                        .cancelled
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    return None;
+                }
+                return Some(res);
+            }
+            _ = poll_interval.tick() => {}
+        }
+    }
+}
+
 async fn stage_and_promote_windows_worker(
     state_dir: &Path,
     current_version: Option<&str>,
@@ -3031,7 +3334,7 @@ async fn stage_and_promote_windows_worker(
     let stage_dir_for_blocking = stage_dir.clone();
     let manifest_file_owned = manifest_file.to_string();
     let cancel_for_blocking = cancel_ctx.clone();
-    let win_stage_res = tokio::task::spawn_blocking(
+    let win_stage_handle = tokio::task::spawn_blocking(
         move || -> Result<StagingDirGuard, (String, &'static str)> {
             if cancel_for_blocking.is_cancelled() {
                 return Err((
@@ -3128,7 +3431,12 @@ async fn stage_and_promote_windows_worker(
                     &default_verifier
                 }
             };
-            validate_windows_worker_dir(&stage_dir_for_blocking, verifier).map_err(|e| {
+            validate_windows_worker_dir_with_resource(
+                &stage_dir_for_blocking,
+                verifier,
+                Some(&stage_guard),
+            )
+            .map_err(|e| {
                 (
                     e,
                     crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
@@ -3142,15 +3450,23 @@ async fn stage_and_promote_windows_worker(
             }
             Ok(stage_guard)
         },
-    )
-    .await
-    .map_err(|e| {
-        (
-            format!("windows_stage_task:{e}"),
-            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
-        )
-    })
-    .and_then(|r| r);
+    );
+    let Some(win_stage_join) = run_cancellable_stage(cancel_ctx, is_cancelled, win_stage_handle).await
+    else {
+        return session_revoked_outcome(
+            current_version,
+            Some(target_version.to_string()),
+            Some(exe_sha256.to_string()),
+        );
+    };
+    let win_stage_res = win_stage_join
+        .map_err(|e| {
+            (
+                format!("windows_stage_task:{e}"),
+                crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+            )
+        })
+        .and_then(|r| r);
     let mut stage_guard = match win_stage_res {
         Ok(guard) => guard,
         Err((reason, code)) => {
@@ -3368,7 +3684,7 @@ async fn install_or_refresh_platform_worker_core(
             let arch_owned = arch.to_string();
             let staging_for_blocking = staging_dir.clone();
             let cancel_for_blocking = cancel_ctx.clone();
-            let extract_res = tokio::task::spawn_blocking(move || {
+            let extract_handle = tokio::task::spawn_blocking(move || {
                 let verifier = BoundedMacosCodeSignVerifier {
                     cancel: cancel_for_blocking.clone(),
                 };
@@ -3379,10 +3695,15 @@ async fn install_or_refresh_platform_worker_core(
                     &verifier,
                     &cancel_for_blocking,
                 )
-            })
-            .await
-            .map_err(|e| format!("macos_extract_task:{e}"))
-            .and_then(|r| r);
+            });
+            let Some(extract_join) =
+                run_cancellable_stage(&cancel_ctx, is_cancelled, extract_handle).await
+            else {
+                return session_revoked_outcome(current_version, dl.version, Some(dl.sha256));
+            };
+            let extract_res = extract_join
+                .map_err(|e| format!("macos_extract_task:{e}"))
+                .and_then(|r| r);
             let (manifest, set_sha, mut staging_guard) = match extract_res {
                 Ok(res) => res,
                 Err(err) => {
@@ -3659,7 +3980,7 @@ async fn install_or_refresh_platform_worker_core(
                 let manifest_bytes = m_dl.bytes;
                 let manifest_file_owned = manifest_file.clone();
                 let cancel_for_blocking = cancel_ctx.clone();
-                let linux_stage_res = tokio::task::spawn_blocking(
+                let linux_stage_handle = tokio::task::spawn_blocking(
                     move || -> Result<StagingDirGuard, (String, &'static str)> {
                         if cancel_for_blocking.is_cancelled() {
                             return Err((
@@ -3712,15 +4033,24 @@ async fn install_or_refresh_platform_worker_core(
                         }
                         Ok(guard)
                     },
-                )
-                .await
-                .map_err(|e| {
-                    (
-                        format!("linux_stage_task:{e}"),
-                        crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
-                    )
-                })
-                .and_then(|r| r);
+                );
+                let Some(linux_stage_join) =
+                    run_cancellable_stage(&cancel_ctx, is_cancelled, linux_stage_handle).await
+                else {
+                    return session_revoked_outcome(
+                        current_version,
+                        Some(manifest.build.version),
+                        Some(bin_dl.sha256),
+                    );
+                };
+                let linux_stage_res = linux_stage_join
+                    .map_err(|e| {
+                        (
+                            format!("linux_stage_task:{e}"),
+                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                        )
+                    })
+                    .and_then(|r| r);
                 match linux_stage_res {
                     Ok(guard) => guard,
                     Err((reason, code)) => {
@@ -6613,8 +6943,422 @@ mod tests {
                     "identifier \"com.apple.true\"",
                 )
                 .unwrap_err(),
-            "codesign_timeout"
+            "codesign_verify_timeout"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_native_security_verifier_verifies_all_universal_slices_and_rejects_single_slice_tampering()
+    {
+        fn parse_fat_slices(bytes: &[u8]) -> Vec<(u32, usize, usize)> {
+            assert!(bytes.len() >= 8);
+            let magic = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
+            let nfat = u32::from_be_bytes(bytes[4..8].try_into().unwrap()) as usize;
+            let mut slices = Vec::new();
+            if magic == 0xcafebabe {
+                for i in 0..nfat {
+                    let base = 8 + i * 20;
+                    let cputype = u32::from_be_bytes(bytes[base..base + 4].try_into().unwrap());
+                    let offset =
+                        u32::from_be_bytes(bytes[base + 8..base + 12].try_into().unwrap()) as usize;
+                    let size =
+                        u32::from_be_bytes(bytes[base + 12..base + 16].try_into().unwrap()) as usize;
+                    slices.push((cputype, offset, size));
+                }
+            } else if magic == 0xcafebabf {
+                for i in 0..nfat {
+                    let base = 8 + i * 32;
+                    let cputype = u32::from_be_bytes(bytes[base..base + 4].try_into().unwrap());
+                    let offset =
+                        u64::from_be_bytes(bytes[base + 8..base + 16].try_into().unwrap()) as usize;
+                    let size =
+                        u64::from_be_bytes(bytes[base + 16..base + 24].try_into().unwrap()) as usize;
+                    slices.push((cputype, offset, size));
+                }
+            } else {
+                panic!("expected universal Mach-O fat binary, got magic {magic:#x}");
+            }
+            slices
+        }
+
+        let dir = std::env::temp_dir().join(format!("rd_mac_uni_sec_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let original_bytes = fs::read("/usr/bin/true").unwrap();
+        let slices = parse_fat_slices(&original_bytes);
+        assert!(
+            slices.len() >= 2,
+            "expected multi-arch universal /usr/bin/true, found {} slices",
+            slices.len()
+        );
+        assert!(
+            slices.iter().any(|(cpu, _, _)| *cpu == 0x01000007),
+            "expected x86_64 slice in /usr/bin/true"
+        );
+        assert!(
+            slices.iter().any(|(cpu, _, _)| *cpu == 0x0100000c),
+            "expected arm64 slice in /usr/bin/true"
+        );
+
+        // 1. Untampered copied universal binary must PASS signature + designated requirement first.
+        let clean_copy = dir.join("true_clean");
+        fs::write(&clean_copy, &original_bytes).unwrap();
+        assert_eq!(
+            macos_security_native::verify_component_with_team_policy(
+                &clean_copy,
+                None,
+                "identifier \"com.apple.true\"",
+            ),
+            Ok(()),
+            "untampered universal binary must verify cleanly before single-slice tamper tests"
+        );
+
+        // 2. Tampering an interior byte of EACH architecture slice individually (including the
+        // non-host architecture slice!) must fail at signature verification.
+        for (idx, (cputype, offset, size)) in slices.iter().enumerate() {
+            assert!(*size > 0x200 && offset + size <= original_bytes.len());
+            let mut tampered = original_bytes.clone();
+            let tamper_pos = offset + (size / 2);
+            tampered[tamper_pos] ^= 0xff;
+            let tampered_path = dir.join(format!("true_tampered_slice_{idx}_{cputype:#x}"));
+            fs::write(&tampered_path, &tampered).unwrap();
+            let err = macos_security_native::verify_component_with_team_policy(
+                &tampered_path,
+                None,
+                "identifier \"com.apple.true\"",
+            )
+            .expect_err("single-slice tampering must be rejected by kSecCSCheckAllArchitectures");
+            assert!(
+                err.starts_with("codesign_verify_failed:"),
+                "slice {idx} ({cputype:#x}) tamper should fail signature check, got {err}"
+            );
+        }
+
+        // 3. Real wrong TeamIdentifier + wrong designated requirement checks against untampered universal copy.
+        let wrong_team = RealMacosCodeSignVerifier
+            .verify_component(&clean_copy, "WRONGTEAM9", "identifier \"com.apple.true\"")
+            .unwrap_err();
+        assert_eq!(wrong_team, "codesign_team_id_mismatch");
+
+        let wrong_req = RealMacosCodeSignVerifier
+            .verify_component(&clean_copy, REMOTE_DESKTOP_MACOS_TEAM_ID, "identifier \"com.imcodes.wrong\"")
+            .unwrap_err();
+        assert_eq!(wrong_req, "codesign_designated_requirement_mismatch");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_native_verify_keeps_staging_dir_until_late_probe_exits_and_never_runs_ps_fallback() {
+        let dir = std::env::temp_dir().join(format!("rd_bounded_native_{}", Uuid::new_v4()));
+        let mac_stage = dir.join("mac_stage");
+        fs::create_dir_all(&mac_stage).unwrap();
+        fs::write(mac_stage.join("dummy"), b"hello").unwrap();
+
+        let mac_guard = StagingDirGuard::new(mac_stage.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started_c = std::sync::Arc::clone(&started);
+        let cancel_ctx = WorkerInstallCancelContext::new(
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Some(std::time::Instant::now() + Duration::from_millis(60)),
+        );
+        let verifier = BoundedMacosCodeSignVerifier { cancel: cancel_ctx };
+
+        let start = std::time::Instant::now();
+        let err = verifier
+            .verify_component_bounded_with(
+                &mac_stage.join("dummy"),
+                "TEAMID1234",
+                "identifier \"test\"",
+                Some(mac_guard.clone()),
+                move |_, _, _| {
+                    started_c.store(true, std::sync::atomic::Ordering::Release);
+                    let _ = rx.recv_timeout(Duration::from_secs(2));
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err, "codesign_verify_timeout");
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert!(started.load(std::sync::atomic::Ordering::Acquire));
+        assert!(
+            mac_stage.exists(),
+            "staging dir must remain while detached native probe is still running"
+        );
+        drop(mac_guard);
+        assert!(
+            mac_stage.exists(),
+            "staging dir must still exist after caller drops its guard clone"
+        );
+        let _ = tx.send(());
+        let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while mac_stage.exists() && std::time::Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !mac_stage.exists(),
+            "staging dir must be deleted once late native probe releases its StagingDirGuard"
+        );
+
+        // Windows native verifier: timeout + mid-flight UntrustedRoot MUST NOT trigger PowerShell fallback.
+        let win_stage = dir.join("win_stage");
+        fs::create_dir_all(&win_stage).unwrap();
+        let mut pe = vec![0u8; 512];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x80 + 20..0x80 + 22].copy_from_slice(&240u16.to_le_bytes());
+        pe[0x80 + 24..0x80 + 26].copy_from_slice(&0x020bu16.to_le_bytes());
+        let cert_dd = 0x80 + 24 + 112 + 32;
+        pe[cert_dd..cert_dd + 4].copy_from_slice(&0x180u32.to_le_bytes());
+        pe[cert_dd + 4..cert_dd + 8].copy_from_slice(&16u32.to_le_bytes());
+        pe[0x180 + 6..0x180 + 8].copy_from_slice(&0x0002u16.to_le_bytes());
+        let fake_exe = win_stage.join("imcodes-remote-desktop.exe");
+        fs::write(&fake_exe, &pe).unwrap();
+
+        let pin = "5aedf20057238b95a27f714a1c8d7b038f42a0233189625d2f2c1fa251870b9a";
+        let ps_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ps_called_c = std::sync::Arc::clone(&ps_called);
+        let win_guard = StagingDirGuard::new(win_stage.clone());
+        let (wtx, wrx) = std::sync::mpsc::channel();
+        let win_cancel = WorkerInstallCancelContext::new(
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Some(std::time::Instant::now() + Duration::from_millis(60)),
+        );
+        let win_verifier = BoundedWindowsAuthenticodeVerifier { cancel: win_cancel };
+        let werr = win_verifier
+            .verify_bounded_with(
+                &fake_exe,
+                pin,
+                Some(pin),
+                Some(win_guard.clone()),
+                move |_, _| {
+                    let _ = wrx.recv_timeout(Duration::from_secs(2));
+                    crate::upgrade::NativeWvtOutcome::UntrustedRoot
+                },
+                |_| {
+                    ps_called_c.store(true, std::sync::atomic::Ordering::Release);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(werr, "authenticode_timeout");
+        assert!(win_stage.exists());
+        drop(win_guard);
+        let _ = wtx.send(());
+        let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while win_stage.exists() && std::time::Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!win_stage.exists());
+        assert!(
+            !ps_called.load(std::sync::atomic::Ordering::Acquire),
+            "late UntrustedRoot after timeout must never fall back to PowerShell"
+        );
+
+        // Even if native_probe completes with UntrustedRoot on the exact tick cancel flips true,
+        // the post-wait cancel re-check must abort before invoking PowerShell anchor fallback.
+        let fake_exe_race = dir.join("imcodes-remote-desktop-race.exe");
+        fs::write(&fake_exe_race, &pe).unwrap();
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag_in_probe = std::sync::Arc::clone(&flag);
+        let ps_called_race = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ps_called_race_c = std::sync::Arc::clone(&ps_called_race);
+        let race_verifier = BoundedWindowsAuthenticodeVerifier {
+            cancel: WorkerInstallCancelContext::new(flag, None),
+        };
+        let race_err = race_verifier
+            .verify_bounded_with(
+                &fake_exe_race,
+                pin,
+                Some(pin),
+                None,
+                move |_, _| {
+                    flag_in_probe.store(true, std::sync::atomic::Ordering::Release);
+                    crate::upgrade::NativeWvtOutcome::UntrustedRoot
+                },
+                |_| {
+                    ps_called_race_c.store(true, std::sync::atomic::Ordering::Release);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(race_err, "authenticode_timeout");
+        assert!(!ps_called_race.load(std::sync::atomic::Ordering::Acquire));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_cancellable_stage_aborts_promptly_on_origin_revoke_while_probe_unblocks() {
+        let external = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_ctx = WorkerInstallCancelContext::new(std::sync::Arc::clone(&external), None);
+        let revoked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let revoked_check = std::sync::Arc::clone(&revoked);
+
+        let dir = std::env::temp_dir().join(format!("rd_cancellable_stage_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let guard = StagingDirGuard::new(dir.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        let guard_in_task = guard.clone();
+        let handle = tokio::task::spawn_blocking(move || {
+            let _g = guard_in_task;
+            let _ = rx.recv_timeout(Duration::from_secs(2));
+            Ok::<_, ()>(())
+        });
+        drop(guard);
+
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            revoked.store(true, std::sync::atomic::Ordering::Release);
+        });
+
+        let start = std::time::Instant::now();
+        let out = run_cancellable_stage(
+            &cancel_ctx,
+            &|| revoked_check.load(std::sync::atomic::Ordering::Acquire),
+            handle,
+        )
+        .await;
+        trigger.await.unwrap();
+        assert!(out.is_none());
+        assert!(
+            start.elapsed() < Duration::from_millis(300),
+            "origin revoke must exit staging wait promptly, took {:?}",
+            start.elapsed()
+        );
+        assert!(external.load(std::sync::atomic::Ordering::Acquire));
+        assert!(dir.exists(), "detached task must keep dir until unblock");
+
+        let _ = tx.send(());
+        let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while dir.exists() && std::time::Instant::now() < wait_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!dir.exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[ignore]
+    #[test]
+    fn macos_native_security_vs_codesign_benchmark() {
+        fn copy_dir_recursive(src: &Path, dst: &Path) {
+            fs::create_dir_all(dst).unwrap();
+            for entry in fs::read_dir(src).unwrap() {
+                let entry = entry.unwrap();
+                let sp = entry.path();
+                let dp = dst.join(entry.file_name());
+                let ft = entry.file_type().unwrap();
+                if ft.is_symlink() {
+                    let target = fs::read_link(&sp).unwrap();
+                    let _ = std::os::unix::fs::symlink(&target, &dp);
+                } else if ft.is_dir() {
+                    copy_dir_recursive(&sp, &dp);
+                } else {
+                    fs::copy(&sp, &dp).unwrap();
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("rd_mac_bench_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cancel = WorkerInstallCancelContext::never();
+        let timeout = Duration::from_secs(30);
+        let prog = std::ffi::OsStr::new("/usr/bin/codesign");
+
+        let bench_target = |label: &str, path_native: &Path, path_cli: &Path, team_id: Option<&str>, req: &str| {
+            let run_native = || -> Result<(), String> {
+                if let Some(tid) = team_id {
+                    RealMacosCodeSignVerifier.verify_component(path_native, tid, req)
+                } else {
+                    macos_security_native::verify_component_with_team_policy(path_native, None, req)
+                }
+            };
+            let run_cli = || -> Result<(), String> {
+                let _ = run_codesign_step(
+                    prog,
+                    &[std::ffi::OsStr::new("--verify"), std::ffi::OsStr::new("--strict"), path_cli.as_os_str()],
+                    timeout,
+                    "verify",
+                    &cancel,
+                )?;
+                let req_text = run_codesign_step(
+                    prog,
+                    &[std::ffi::OsStr::new("-d"), std::ffi::OsStr::new("-r-"), path_cli.as_os_str()],
+                    timeout,
+                    "req",
+                    &cancel,
+                )?;
+                if !req_text.contains(req) {
+                    return Err("codesign_designated_requirement_mismatch".to_string());
+                }
+                let dv_text = run_codesign_step(
+                    prog,
+                    &[std::ffi::OsStr::new("-dvv"), path_cli.as_os_str()],
+                    timeout,
+                    "dv",
+                    &cancel,
+                )?;
+                if let Some(tid) = team_id {
+                    let expected_team_line = format!("TeamIdentifier={tid}");
+                    if !dv_text.lines().any(|l| l.trim() == expected_team_line) {
+                        return Err("codesign_team_id_mismatch".to_string());
+                    }
+                }
+                Ok(())
+            };
+
+            let t0 = std::time::Instant::now();
+            run_native().unwrap_or_else(|e| panic!("native bench failed on {label}: {e}"));
+            let native_cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let mut native_warm = Vec::new();
+            for _ in 0..3 {
+                let t = std::time::Instant::now();
+                run_native().unwrap();
+                native_warm.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            let native_warm_avg = native_warm.iter().sum::<f64>() / native_warm.len() as f64;
+
+            let tc0 = std::time::Instant::now();
+            run_cli().unwrap_or_else(|e| panic!("cli bench failed on {label}: {e}"));
+            let cli_cold_ms = tc0.elapsed().as_secs_f64() * 1000.0;
+
+            let mut cli_warm = Vec::new();
+            for _ in 0..3 {
+                let t = std::time::Instant::now();
+                run_cli().unwrap();
+                cli_warm.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            let cli_warm_avg = cli_warm.iter().sum::<f64>() / cli_warm.len() as f64;
+
+            eprintln!(
+                "MAC_BENCH_RUST_VS_CLI: target={label} rust_cold_ms={native_cold_ms:.3} rust_warm_avg_ms={native_warm_avg:.3} cli_cold_ms={cli_cold_ms:.3} cli_warm_avg_ms={cli_warm_avg:.3} speedup_cold={:.2}x speedup_warm={:.2}x",
+                cli_cold_ms / native_cold_ms.max(0.001),
+                cli_warm_avg / native_warm_avg.max(0.001)
+            );
+        };
+
+        // 1. Universal single binary (/usr/bin/true copied cleanly for independent cold runs)
+        let bin_n = dir.join("true_native");
+        let bin_c = dir.join("true_cli");
+        fs::copy("/usr/bin/true", &bin_n).unwrap();
+        fs::copy("/usr/bin/true", &bin_c).unwrap();
+        bench_target("universal_bin_true", &bin_n, &bin_c, None, "identifier \"com.apple.true\"");
+
+        // 2. Real signed TeamID .app bundle if available (or TextEdit/Calculator bundle fallback)
+        if Path::new("/System/Applications/Calculator.app").is_dir() {
+            let app_n = dir.join("Calc_native.app");
+            let app_c = dir.join("Calc_cli.app");
+            copy_dir_recursive(Path::new("/System/Applications/Calculator.app"), &app_n);
+            copy_dir_recursive(Path::new("/System/Applications/Calculator.app"), &app_c);
+            bench_target("apple_app_calculator", &app_n, &app_c, None, "identifier \"com.apple.calculator\"");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

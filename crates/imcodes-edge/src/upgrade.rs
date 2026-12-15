@@ -4295,38 +4295,163 @@ mod tests {
             Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
             Path::new(r"C:\Windows\System32\wintrust.dll"),
         ];
-        let mut tested_real = false;
-        for cand in candidates {
+        let mut tested_exe = false;
+        let mut tested_dll = false;
+        let mut tested_cat = false;
+
+        let verify_real_kind = |cand: &Path, label: &str, tmp_name: &str| -> Option<(String, f64)> {
             if !cand.is_file() {
-                continue;
+                return None;
             }
             let wrong_pin = "0".repeat(64);
             let res = verify_windows_authenticode_trust(cand, &wrong_pin);
-            if let Err(err_str) = res {
-                if let Some(actual_sha) = err_str.strip_prefix("authenticode_signer_mismatch:") {
-                    assert_eq!(actual_sha.len(), 64);
-                    let t0 = std::time::Instant::now();
-                    verify_windows_authenticode_trust(cand, actual_sha)
-                        .expect("real signed Windows binary must pass native WVT");
-                    let native_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let Err(err_str) = res else {
+                return None;
+            };
+            let actual_sha = err_str.strip_prefix("authenticode_signer_mismatch:")?;
+            assert_eq!(actual_sha.len(), 64);
+            let t0 = std::time::Instant::now();
+            verify_windows_authenticode_trust(cand, actual_sha)
+                .unwrap_or_else(|e| panic!("real signed {label} ({}) must pass native WVT: {e}", cand.display()));
+            let native_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-                    let tampered = dir.join("tampered_pe.exe");
-                    fs::copy(cand, &tampered).unwrap();
-                    let mut raw = fs::read(&tampered).unwrap();
-                    let tamper_idx = (raw.len() / 2).max(0x200).min(raw.len() - 1);
-                    raw[tamper_idx] ^= 0xff;
-                    fs::write(&tampered, &raw).unwrap();
-                    assert_eq!(
-                        verify_windows_authenticode_trust(&tampered, actual_sha).unwrap_err(),
-                        "authenticode_signature_invalid"
-                    );
-                    eprintln!("WIN_NATIVE_WVT_BENCH: path={} ms={:.3}", cand.display(), native_ms);
-                    tested_real = true;
+            let tampered = dir.join(tmp_name);
+            fs::copy(cand, &tampered).unwrap();
+            let mut raw = fs::read(&tampered).unwrap();
+            let tamper_idx = (raw.len() / 2).max(0x200).min(raw.len().saturating_sub(1));
+            raw[tamper_idx] ^= 0xff;
+            fs::write(&tampered, &raw).unwrap();
+            assert_eq!(
+                verify_windows_authenticode_trust(&tampered, actual_sha).unwrap_err(),
+                "authenticode_signature_invalid",
+                "tampered {label} must fail native WVT"
+            );
+            eprintln!("WIN_NATIVE_WVT_BENCH: kind={label} path={} ms={native_ms:.3}", cand.display());
+            Some((actual_sha.to_string(), native_ms))
+        };
+
+        for cand in candidates {
+            if verify_real_kind(cand, "exe", "tampered_pe.exe").is_some() {
+                tested_exe = true;
+                break;
+            }
+        }
+        assert!(tested_exe, "expected at least one embedded-signed Windows EXE for WVT check");
+
+        let dll_candidates = [
+            Path::new(r"C:\Program Files\Application Verifier\vrfauto.dll"),
+            Path::new(r"C:\Program Files\Windows Defender\MpClient.dll"),
+            Path::new(r"C:\Windows\System32\wintrust.dll"),
+        ];
+        for cand in dll_candidates {
+            if verify_real_kind(cand, "dll", "tampered_pe.dll").is_some() {
+                tested_dll = true;
+                break;
+            }
+        }
+        assert!(tested_dll, "expected at least one embedded-signed Windows DLL for WVT check");
+
+        let cat_root = Path::new(r"C:\Windows\System32\CatRoot\{F750E6C3-38EE-11D1-85E5-00C04FC295EE}");
+        if let Ok(entries) = fs::read_dir(cat_root) {
+            for entry in entries.flatten().take(32) {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("cat"))
+                {
+                    if verify_real_kind(&p, "cat", "tampered_catalog.cat").is_some() {
+                        tested_cat = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(tested_cat, "expected at least one signed Windows .cat catalog for WVT check");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[ignore]
+    #[test]
+    fn windows_native_wvt_vs_powershell_benchmark() {
+        let dir = std::env::temp_dir().join(format!("imcodes_wvt_bench_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let extract_sha = |p: &Path| -> Option<String> {
+            let Err(e) = verify_windows_authenticode_trust(p, &"0".repeat(64)) else {
+                return None;
+            };
+            e.strip_prefix("authenticode_signer_mismatch:")
+                .map(str::to_string)
+        };
+
+        let mut targets: Vec<(&'static str, std::path::PathBuf)> = Vec::new();
+        for p in [
+            Path::new(r"C:\Windows\explorer.exe"),
+            Path::new(r"C:\Windows\System32\consent.exe"),
+        ] {
+            if p.is_file() && extract_sha(p).is_some() {
+                targets.push(("exe", p.to_path_buf()));
+                break;
+            }
+        }
+        for p in [
+            Path::new(r"C:\Program Files\Application Verifier\vrfauto.dll"),
+            Path::new(r"C:\Program Files\Windows Defender\MpClient.dll"),
+        ] {
+            if p.is_file() && extract_sha(p).is_some() {
+                targets.push(("dll", p.to_path_buf()));
+                break;
+            }
+        }
+        let cat_root = Path::new(r"C:\Windows\System32\CatRoot\{F750E6C3-38EE-11D1-85E5-00C04FC295EE}");
+        if let Ok(entries) = fs::read_dir(cat_root) {
+            for entry in entries.flatten().take(32) {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("cat"))
+                    && extract_sha(&p).is_some()
+                {
+                    targets.push(("cat", p));
                     break;
                 }
             }
         }
-        assert!(tested_real, "expected at least one embedded-signed Windows system PE for WVT check");
+        assert_eq!(targets.len(), 3, "expected EXE, DLL, and CAT targets for benchmark");
+
+        for (kind, src) in &targets {
+            let sha = extract_sha(src).unwrap();
+            let copy_rust = dir.join(format!("rust_{kind}_{}", src.file_name().unwrap().to_string_lossy()));
+            let copy_ps = dir.join(format!("ps_{kind}_{}", src.file_name().unwrap().to_string_lossy()));
+            fs::copy(src, &copy_rust).unwrap();
+            fs::copy(src, &copy_ps).unwrap();
+
+            let t_rust_cold = std::time::Instant::now();
+            verify_windows_authenticode_trust(&copy_rust, &sha).unwrap();
+            let rust_cold_ms = t_rust_cold.elapsed().as_secs_f64() * 1000.0;
+
+            let mut rust_warm_samples = Vec::new();
+            for _ in 0..3 {
+                let t = std::time::Instant::now();
+                verify_windows_authenticode_trust(&copy_rust, &sha).unwrap();
+                rust_warm_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            let rust_warm_avg = rust_warm_samples.iter().sum::<f64>() / rust_warm_samples.len() as f64;
+
+            let ps_script = windows_authenticode_trust_ps_script_with_pin(&copy_ps, &sha, Some(&sha));
+            let t_ps = std::time::Instant::now();
+            let ps_out = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+                .output()
+                .unwrap();
+            let ps_ms = t_ps.elapsed().as_secs_f64() * 1000.0;
+            assert!(ps_out.status.success(), "PS failed for {kind}");
+            validate_windows_authenticode_output(&ps_out.stdout, &sha).unwrap();
+
+            eprintln!(
+                "WIN_BENCH_RUST_VS_PS: kind={kind} src={} rust_cold_ms={rust_cold_ms:.3} rust_warm_avg_ms={rust_warm_avg:.3} ps_ms={ps_ms:.3} speedup_cold={:.2}x speedup_warm={:.2}x",
+                src.display(),
+                ps_ms / rust_cold_ms.max(0.001),
+                ps_ms / rust_warm_avg.max(0.001)
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

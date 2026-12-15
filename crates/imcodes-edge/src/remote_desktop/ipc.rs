@@ -637,6 +637,30 @@ pub(crate) fn verify_macos_responsible_app_identity_with(
 
 #[cfg(unix)]
 #[allow(dead_code)]
+pub(crate) async fn resolve_responsible_app_for_launch(
+    exe: &Path,
+    app_path: &Path,
+    responsible_verifier: Arc<dyn MacosResponsibleAppVerifier>,
+) -> Result<(Option<PathBuf>, Result<PathBuf, String>), String> {
+    let exe_for_blocking = exe.to_path_buf();
+    let app_for_blocking = app_path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let canon_component_dir = std::fs::canonicalize(&exe_for_blocking)
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .filter(|dir| is_sealed_root_component_dir(dir));
+        let responsible_app_res = verify_macos_responsible_app_identity_with(
+            &app_for_blocking,
+            responsible_verifier.as_ref(),
+        );
+        (canon_component_dir, responsible_app_res)
+    })
+    .await
+    .map_err(|_| "macos_remote_desktop_responsible_app_verification_task_failed".to_string())
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
 pub(crate) fn build_macos_open_responsible_args(
     app_path: &Path,
     component_dir: &Path,
@@ -5549,32 +5573,13 @@ impl WorkerLauncher for PlatformWorkerLauncher {
                                 &env_pairs,
                             )?,
                             None => {
-                                let exe_for_blocking = exe.clone();
-                                let responsible_verifier = Arc::clone(&self.responsible_verifier);
                                 let (canon_component_dir, responsible_app_res) =
-                                    tokio::task::spawn_blocking(move || {
-                                        let canon_component_dir =
-                                            std::fs::canonicalize(&exe_for_blocking)
-                                                .ok()
-                                                .and_then(|p| p.parent().map(Path::to_path_buf))
-                                                .filter(|dir| is_sealed_root_component_dir(dir));
-                                        let responsible_app_res =
-                                            verify_macos_responsible_app_identity_with(
-                                                Path::new(MACOS_AIDESK_RESPONSIBLE_APP_PATH),
-                                                responsible_verifier.as_ref(),
-                                            );
-                                        (canon_component_dir, responsible_app_res)
-                                    })
-                                    .await
-                                    .unwrap_or_else(|_| {
-                                        (
-                                            None,
-                                            Err(
-                                                "macos_remote_desktop_responsible_app_unavailable"
-                                                    .to_string(),
-                                            ),
-                                        )
-                                    });
+                                    resolve_responsible_app_for_launch(
+                                        &exe,
+                                        Path::new(MACOS_AIDESK_RESPONSIBLE_APP_PATH),
+                                        Arc::clone(&self.responsible_verifier),
+                                    )
+                                    .await?;
                                 plan_macos_worker_launch(
                                     &exe,
                                     &session,
@@ -9800,6 +9805,68 @@ time.sleep(30)
         let (res, rel_res) = tokio::join!(launch_fut, releaser);
         rel_res.unwrap();
         assert_eq!(res.unwrap_err(), "blocking_verify_done");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn responsible_app_verification_panic_fails_closed_instead_of_falling_back() {
+        struct PanickingResponsibleAppVerifier;
+        impl MacosResponsibleAppVerifier for PanickingResponsibleAppVerifier {
+            fn verify_app(
+                &self,
+                _app_path: &Path,
+                _expected_bundle_id: &str,
+                _expected_team_id: &str,
+                _expected_designated_requirement: &str,
+            ) -> Result<(), String> {
+                panic!("simulated_responsible_app_verifier_panic");
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("rd_ipc_resp_panic_{}", Uuid::new_v4()));
+        let app_dir = dir.join("IMCodesAid.app");
+        let exec_dir = app_dir.join("Contents").join("MacOS");
+        fs::create_dir_all(&exec_dir).unwrap();
+        fs::write(exec_dir.join(MACOS_AIDESK_EXECUTABLE), b"stub").unwrap();
+        let exe = dir.join("imcodes-remote-desktop-worker");
+        fs::write(&exe, b"worker").unwrap();
+
+        let verifier: Arc<dyn MacosResponsibleAppVerifier> =
+            Arc::new(PanickingResponsibleAppVerifier);
+        let err = resolve_responsible_app_for_launch(&exe, &app_dir, verifier.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            "macos_remote_desktop_responsible_app_verification_task_failed"
+        );
+
+        // Contrast: genuinely missing responsible app returns Ok((..., Err("...unavailable"))),
+        // so plan_macos_worker_launch still falls back to direct worker launch.
+        let missing_app = dir.join("MissingAid.app");
+        let (canon_dir, res) =
+            resolve_responsible_app_for_launch(&exe, &missing_app, verifier)
+                .await
+                .expect("missing app should not return JoinError");
+        assert!(canon_dir.is_none());
+        assert_eq!(
+            res.as_deref().unwrap_err(),
+            "macos_remote_desktop_responsible_app_unavailable"
+        );
+        let spec = plan_macos_worker_launch(
+            &exe,
+            &MacosLaunchSessionContext::NonRoot {
+                uid: 501,
+                audit_session_id: 100001,
+            },
+            canon_dir.as_deref(),
+            res,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(spec.program, exe.as_os_str());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
