@@ -3454,6 +3454,8 @@
     "team_right_rail": "团队讨论",
     "show": "显示",
     "hide": "隐藏",
+    "expand_sub_sessions": "展开子窗口",
+    "collapse_sub_sessions": "收起子窗口",
     "layout_double": "双行",
     "layout_single": "单行",
     "card_size": "卡片尺寸",

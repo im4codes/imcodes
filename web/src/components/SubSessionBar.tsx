@@ -910,6 +910,20 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
   const collapsed = controlledCollapsed ?? internalCollapsed;
   const desktopLayout = requestedDesktopLayout ?? loadSubSessionDesktopLayout();
   const isVerticalRail = desktopLayoutCapable && desktopLayout === SUBSESSION_DESKTOP_LAYOUT.VERTICAL;
+  // Mobile disables preview card mode completely and toggles only its compact button strip.
+  const [mobileSubButtonsExpanded, setMobileSubButtonsExpanded] = useState<boolean>(() => !nonDeveloperMode);
+  const prevNonDevOrMobileRef = useRef({ nonDeveloperMode, isMobile });
+  useEffect(() => {
+    const prev = prevNonDevOrMobileRef.current;
+    if (prev.nonDeveloperMode !== nonDeveloperMode || (!prev.isMobile && isMobile)) {
+      setMobileSubButtonsExpanded(!nonDeveloperMode);
+    }
+    prevNonDevOrMobileRef.current = { nonDeveloperMode, isMobile };
+  }, [nonDeveloperMode, isMobile]);
+  const effectiveCardExpanded = !isMobile && !isVerticalRail && !collapsed;
+  const showCollapsedButtons = !isVerticalRail && (isMobile ? mobileSubButtonsExpanded : collapsed);
+  const showDesktopExpandedToolbar = !isMobile && !collapsed;
+  const showCompactDaemonStats = isMobile || collapsed;
   const [p2pHidden, setP2pHidden] = useState(() => load(P2P_MOBILE_COMPACT_STORAGE_KEY, false));
   const [p2pDesktopCompact, setP2pDesktopCompact] = useState(() => load(P2P_DESKTOP_COMPACT_STORAGE_KEY, false));
   const [showSizePanel, setShowSizePanel] = useState(false);
@@ -1333,7 +1347,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
 
   useEffect(() => {
     expandedPreviewKeyRef.current = orderedSessionIdsKey;
-    if (collapsed) {
+    if (!effectiveCardExpanded) {
       setExpandedPreviewBudget(0);
       return;
     }
@@ -1358,11 +1372,11 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [collapsed, orderedSessionIdsKey, expandedCardSessions.length]);
+  }, [effectiveCardExpanded, orderedSessionIdsKey, expandedCardSessions.length]);
 
   useEffect(() => {
-    save(SUBSESSION_BAR_COLLAPSED_STORAGE_KEY, collapsed);
-  }, [collapsed]);
+    if (!isMobile) save(SUBSESSION_BAR_COLLAPSED_STORAGE_KEY, collapsed);
+  }, [collapsed, isMobile]);
 
   const setCollapsed = useCallback((next: boolean | ((current: boolean) => boolean)) => {
     const resolved = typeof next === 'function' ? next(collapsed) : next;
@@ -1644,7 +1658,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
       el.removeEventListener('scroll', onScroll);
       el.removeEventListener('contextmenu', onContext);
     };
-  }, [collapsedBarElement, collapsed, getEntryGestureController, isVerticalRail, moveSubSessionInDragOrder, syncOrderToServer]);
+  }, [collapsedBarElement, showCollapsedButtons, getEntryGestureController, isVerticalRail, moveSubSessionInDragOrder, syncOrderToServer]);
 
   useEffect(() => {
     const installHorizontalEdgeGuard = (el: HTMLDivElement | null) => {
@@ -1700,7 +1714,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
       cleanupExpanded();
       expandedEl?.removeEventListener('scroll', onExpandedScroll);
     };
-  }, [collapsedBarElement, collapsed, getEntryGestureController, isVerticalRail, layout, orderedSessions.length]);
+  }, [collapsedBarElement, showCollapsedButtons, effectiveCardExpanded, getEntryGestureController, isVerticalRail, layout, orderedSessions.length]);
 
   useEffect(() => {
     // Another server (or socket) never inherits this one's disks, embedding,
@@ -1983,9 +1997,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
     : null;
 
   const hasSubSessions = subSessions.length > 0;
-  const inlineMobileFooterInToolbar = showMobileFooter
-    && !hasSubSessions
-    && (collapsed || (!onNew && discussions.length === 0));
+  const inlineMobileFooterInToolbar = showMobileFooter && !hasSubSessions;
 
   const renderMobileFooterStatus = (inline: boolean) => {
     if (!showMobileFooter || !daemonBadgeState) return null;
@@ -2028,13 +2040,42 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
     {verticalRail}
     {teamDiscussionRail}
     <div
-      class={`subcard-bar${isVerticalRail ? ' subcard-bar-vertical-mode' : ''}${isMobile ? ' subcard-bar-mobile' : ''}${isMobile && !hasSubSessions ? ' subcard-bar-mobile-empty' : ''}${inlineMobileFooterInToolbar ? ' subcard-bar-mobile-inline-footer' : ''}${isMobile && !collapsed ? ' subcard-bar-mobile-expanded' : ''}`}
+      class={`subcard-bar${isVerticalRail ? ' subcard-bar-vertical-mode' : ''}${isMobile ? ' subcard-bar-mobile' : ''}${isMobile && !hasSubSessions ? ' subcard-bar-mobile-empty' : ''}${inlineMobileFooterInToolbar ? ' subcard-bar-mobile-inline-footer' : ''}`}
     >
       {/* Toolbar */}
       <div class="subcard-toolbar">
-        {!isVerticalRail && <button class="subcard-toolbar-btn" onClick={() => setCollapsed(!collapsed)} title={collapsed ? t('subsessionBar.show') : t('subsessionBar.hide')}>
-          {collapsed ? '▲' : '▼'}
-        </button>}
+        {!isMobile && !isVerticalRail && (
+          <button
+            type="button"
+            class="subcard-toolbar-btn"
+            onClick={() => setCollapsed(!collapsed)}
+            title={collapsed ? t('subsessionBar.show') : t('subsessionBar.hide')}
+          >
+            {collapsed ? '▲' : '▼'}
+          </button>
+        )}
+        {isMobile && (
+          <button
+            type="button"
+            class="subcard-toolbar-btn"
+            data-testid="mobile-subsession-toggle"
+            aria-expanded={mobileSubButtonsExpanded}
+            aria-label={mobileSubButtonsExpanded ? t('subsessionBar.collapse_sub_sessions') : t('subsessionBar.expand_sub_sessions')}
+            title={mobileSubButtonsExpanded ? t('subsessionBar.collapse_sub_sessions') : t('subsessionBar.expand_sub_sessions')}
+            onClick={() => setMobileSubButtonsExpanded((prev) => !prev)}
+          >
+            <span aria-hidden="true">{mobileSubButtonsExpanded ? '▼' : '▲'}</span>
+            {!mobileSubButtonsExpanded && hasSubSessions && (
+              <span
+                class="subcard-toolbar-folded-count"
+                data-testid="mobile-subsession-folded-count"
+                style={{ marginLeft: 3, fontSize: 10, fontWeight: 700 }}
+              >
+                {subSessions.length}
+              </span>
+            )}
+          </button>
+        )}
         {!nonDeveloperMode && isMobile && discussions.length > 0 && (
           <button
             class={`subcard-toolbar-btn${p2pHidden ? ' subcard-toolbar-btn-active' : ''}`}
@@ -2057,7 +2098,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
             Team {p2pDesktopCompact ? '▾' : '▴'}
           </button>
         )}
-        {!collapsed && (
+        {showDesktopExpandedToolbar && (
           <>
             {!isVerticalRail && <button class="subcard-toolbar-btn" onClick={toggleLayout} title={layout === 'single' ? t('subsessionBar.layout_double') : t('subsessionBar.layout_single')}>
               {layout === 'single' ? '⊞' : '☰'}
@@ -2166,8 +2207,8 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
             <span aria-hidden="true">{isVerticalRail ? '⇆' : '⇅'}</span>
           </button>
         )}
-        {/* Collapsed toolbar: compact stats strip. */}
-        {collapsed && stats && (() => {
+        {/* Collapsed toolbar / mobile: compact stats strip. */}
+        {showCompactDaemonStats && stats && (() => {
           const totalGb = (stats.memTotal ?? 0) / (1024 ** 3);
           const useG = totalGb >= 1;
           const div = useG ? 1024 ** 3 : 1024 ** 2;
@@ -2355,7 +2396,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
       </div>
 
       {/* Size settings panel */}
-      {!isVerticalRail && !collapsed && showSizePanel && (
+      {effectiveCardExpanded && showSizePanel && (
         <div class="subcard-size-panel">
           <span class="subcard-size-label">{t('subsessionBar.card_size')}</span>
           <label class="subcard-size-field">
@@ -2422,8 +2463,8 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
           </div>
       )}
 
-      {/* Empty state: no sub-sessions and expanded */}
-      {!collapsed && subSessions.length === 0 && (nonDeveloperMode ? activeDiscussions.length === 0 : discussions.length === 0) && onNew && (
+      {/* Empty state: desktop card mode only when no sub-sessions and expanded */}
+      {!isMobile && !collapsed && subSessions.length === 0 && (nonDeveloperMode ? activeDiscussions.length === 0 : discussions.length === 0) && onNew && (
         <div class="subcard-empty-state">
           {t('subsessionBar.empty_prefix')} <strong>+</strong> {t('subsessionBar.empty_suffix')}
         </div>
@@ -2437,8 +2478,8 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
         </div>
       )}
 
-      {/* Collapsed: compact buttons (all platforms) — drag on desktop, long-press on touch */}
-      {!isVerticalRail && collapsed && subSessions.length > 0 && (
+      {/* Compact buttons (desktop collapsed & mobile button mode) — drag on desktop, long-press on touch */}
+      {showCollapsedButtons && subSessions.length > 0 && (
         <div class="subsession-row-with-close">
           {renderQuickSubWindowControl()}
           <div class="subsession-bar" style={{ borderTop: 'none' }} ref={setCollapsedBarElement}>
@@ -2447,8 +2488,8 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
         </div>
       )}
 
-      {/* Expanded: preview cards (all platforms) */}
-      {!isVerticalRail && !collapsed && orderedSessions.length > 0 && (
+      {/* Expanded: preview cards (desktop only) */}
+      {effectiveCardExpanded && orderedSessions.length > 0 && (
         <div class="subsession-row-with-close">
           {renderQuickSubWindowControl()}
           <div

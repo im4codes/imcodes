@@ -7,10 +7,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { h, type ComponentProps } from 'preact';
 import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
 
-const { probeDirectConnectivityMock, directFileStatusListeners, i18nOverrides } = vi.hoisted(() => ({
+const {
+  probeDirectConnectivityMock,
+  directFileStatusListeners,
+  i18nOverrides,
+  prefValues,
+  prefChangeListeners,
+} = vi.hoisted(() => ({
   probeDirectConnectivityMock: vi.fn(),
   directFileStatusListeners: new Set<(status: 'none' | 'direct' | 'relay') => void>(),
   i18nOverrides: {} as Record<string, string>,
+  prefValues: new Map<string, unknown>(),
+  prefChangeListeners: new Set<(key: string, value: unknown, meta?: { source?: string }) => void>(),
 }));
 
 vi.mock('react-i18next', () => ({
@@ -106,6 +114,15 @@ vi.mock('../../src/components/P2pProgressCard.js', () => ({
 
 vi.mock('../../src/api.js', () => ({
   reorderSubSessions: vi.fn().mockResolvedValue(undefined),
+  getUserPref: vi.fn((key: string) => Promise.resolve(prefValues.has(key) ? prefValues.get(key) : null)),
+  saveUserPref: vi.fn((key: string, value: unknown) => {
+    prefValues.set(key, value);
+    return Promise.resolve();
+  }),
+  onUserPrefChanged: vi.fn((listener: (key: string, value: unknown, meta?: { source?: string }) => void) => {
+    prefChangeListeners.add(listener);
+    return () => prefChangeListeners.delete(listener);
+  }),
 }));
 
 vi.mock('../../src/direct-file-transfer.js', () => ({
@@ -195,6 +212,8 @@ describe('SubSessionBar', () => {
   beforeEach(() => {
     localStorage.clear();
     localStorage.setItem('rcc_subcard_collapsed', 'false');
+    prefValues.clear();
+    prefChangeListeners.clear();
     vi.clearAllMocks();
     directFileStatusListeners.clear();
     probeDirectConnectivityMock.mockResolvedValue({
@@ -3317,7 +3336,7 @@ describe('SubSessionBar', () => {
       expect(collapsedMobile.getByTestId('mobile-subsession-footer-badge').classList.contains('badge-offline')).toBe(true);
       expect(collapsedMobile.getByTestId('mobile-subsession-footer-badge').textContent).toContain('Daemon Offline');
 
-      // Expanded empty with onNew keeps .subcard-empty-state and renders centered bottom footer below it
+      // Empty mobile even with collapsed=false stays compact inline (no card mode, no .subcard-empty-state)
       collapsedMobile.rerender(
         <SubSessionBar
           subSessions={[]}
@@ -3335,10 +3354,10 @@ describe('SubSessionBar', () => {
           onHistory={vi.fn()}
         />,
       );
-      const emptyExpandedFooter = collapsedMobile.getByTestId('mobile-subsession-footer-status');
-      expect(emptyExpandedFooter.classList.contains('subcard-mobile-footer-status-inline')).toBe(false);
-      const emptyHint = collapsedMobile.container.querySelector('.subcard-empty-state')!;
-      expect(emptyHint.compareDocumentPosition(emptyExpandedFooter) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      const emptyCollapsedFalseFooter = collapsedMobile.getByTestId('mobile-subsession-footer-status');
+      expect(emptyCollapsedFalseFooter.classList.contains('subcard-mobile-footer-status-inline')).toBe(true);
+      expect(collapsedMobile.container.querySelector('.subcard-empty-state')).toBeNull();
+      expect(collapsedMobile.container.querySelector('.subcard-bar-mobile-expanded')).toBeNull();
       collapsedMobile.unmount();
 
       // 2. Desktop horizontal & vertical rail -> never renders mobile footer status
@@ -3753,7 +3772,7 @@ describe('SubSessionBar', () => {
     expect(onRename).toHaveBeenCalledWith('sub-exp-1', 'expanded renamed');
     expect(document.body.querySelector('[data-testid="subsession-rename-dialog"]')).toBeNull();
 
-    // Mobile (desktopLayoutCapable=false) still suppresses expanded contextmenu
+    // Mobile (desktopLayoutCapable=false) never mounts expanded .subcard-drag-wrap cards and suppresses contextmenu
     view.rerender(
       <SubSessionBar
         subSessions={[makeSubSession({ id: 'sub-exp-1', sessionName: 'deck_sub_exp1', label: 'exp-one' })]}
@@ -3772,19 +3791,20 @@ describe('SubSessionBar', () => {
         onHistory={vi.fn()}
       />,
     );
-    fireEvent.contextMenu(view.container.querySelector('.subcard-drag-wrap') as HTMLDivElement, { clientX: 40, clientY: 50 });
+    expect(view.container.querySelector('.subcard-drag-wrap')).toBeNull();
+    fireEvent.contextMenu(view.container.querySelector('.subsession-card') as HTMLButtonElement, { clientX: 40, clientY: 50 });
     expect(document.body.querySelector('[data-testid="subsession-context-menu"]')).toBeNull();
     view.unmount();
   });
 
-  it('caps expanded preview cards at 8 on mobile while retaining 24-card capacity on desktop', () => {
+  it('never renders preview cards on mobile while retaining 24-card capacity on desktop', () => {
     const fourteenSubs = Array.from({ length: 14 }, (_, idx) => makeSubSession({
       id: `cap-${idx + 1}`,
       sessionName: `deck_sub_cap_${idx + 1}`,
       label: `cap-${idx + 1}`,
     }));
 
-    // Mobile (desktopLayoutCapable=false): max 8 expanded cards, remaining 6 as overflow pills
+    // Mobile (desktopLayoutCapable=false): preview card mode disabled completely even with collapsed=false
     const mobileView = render(
       <SubSessionBar
         subSessions={fourteenSubs}
@@ -3800,8 +3820,10 @@ describe('SubSessionBar', () => {
         onHistory={vi.fn()}
       />,
     );
-    expect(mobileView.container.querySelectorAll('[data-testid^="subsession-preview-"]')).toHaveLength(8);
-    expect(mobileView.getByTestId('subsession-overflow-pills').querySelectorAll('.subsession-pill')).toHaveLength(6);
+    expect(mobileView.container.querySelector('.subcard-scroll')).toBeNull();
+    expect(mobileView.container.querySelectorAll('[data-testid^="subsession-preview-"]')).toHaveLength(0);
+    expect(mobileView.queryByTestId('subsession-overflow-pills')).toBeNull();
+    expect(mobileView.container.querySelectorAll('.subsession-bar .subsession-card')).toHaveLength(14);
 
     // Desktop (desktopLayoutCapable=true): renders all 14 within the 24-card desktop budget
     mobileView.rerender(
@@ -3822,5 +3844,130 @@ describe('SubSessionBar', () => {
     expect(mobileView.queryByTestId('subsession-overflow-pills')).toBeNull();
     expect(mobileView.container.querySelectorAll('.subcard-drag-wrap')).toHaveLength(14);
     mobileView.unmount();
+  });
+
+  it('disables mobile card mode, toggles only mobile button strip, and defaults collapsed in Non-Developer Mode', async () => {
+    localStorage.setItem('rcc_subcard_collapsed', 'false');
+    const subs = [
+      makeSubSession({ id: 'sub-m1', sessionName: 'deck_sub_m1', label: 'worker-1' }),
+      makeSubSession({ id: 'sub-m2', sessionName: 'deck_sub_m2', label: 'worker-2' }),
+    ];
+
+    // 1. Mobile Developer Mode: buttons visible by default, zero preview cards even with collapsed=false,
+    //    and clicking left toggle collapses/expands ONLY buttons without altering rcc_subcard_collapsed.
+    const devView = render(
+      <SubSessionBar
+        subSessions={subs}
+        openIds={new Set()}
+        collapsed={false}
+        desktopLayoutCapable={false}
+        onOpen={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onNew={vi.fn()}
+        ws={null}
+        connected
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    expect(devView.container.querySelector('.subcard-scroll')).toBeNull();
+    expect(devView.container.querySelector('.subcard-bar-mobile-expanded')).toBeNull();
+    expect(devView.container.querySelector('button[title="subsessionBar.layout_double"], button[title="subsessionBar.layout_single"]')).toBeNull();
+    expect(devView.container.querySelector('button[title="subsessionBar.card_size"]')).toBeNull();
+    expect(devView.container.querySelector('.subsession-bar')).not.toBeNull();
+
+    const devToggle = devView.getByTestId('mobile-subsession-toggle') as HTMLButtonElement;
+    expect(devToggle.type).toBe('button');
+    expect(devToggle.getAttribute('aria-expanded')).toBe('true');
+    expect(devToggle.getAttribute('title')).toBe('subsessionBar.collapse_sub_sessions');
+    expect(devToggle.getAttribute('aria-label')).toBe('subsessionBar.collapse_sub_sessions');
+
+    fireEvent.click(devToggle);
+    expect(devToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(devToggle.getAttribute('title')).toBe('subsessionBar.expand_sub_sessions');
+    expect(devToggle.getAttribute('aria-label')).toBe('subsessionBar.expand_sub_sessions');
+    expect(devView.container.querySelector('.subsession-bar')).toBeNull();
+    expect(devView.container.querySelector('.subcard-scroll')).toBeNull();
+    expect(devView.getByTestId('mobile-subsession-folded-count').textContent).toBe('2');
+    expect(JSON.parse(localStorage.getItem('rcc_subcard_collapsed')!)).toBe(false);
+
+    fireEvent.click(devToggle);
+    expect(devToggle.getAttribute('aria-expanded')).toBe('true');
+    expect(devView.container.querySelector('.subsession-bar')).not.toBeNull();
+    expect(devView.container.querySelector('.subcard-scroll')).toBeNull();
+    expect(JSON.parse(localStorage.getItem('rcc_subcard_collapsed')!)).toBe(false);
+
+    // Turning Non-Developer Mode ON dynamically immediately collapses expanded mobile sub-session buttons.
+    act(() => {
+      prefValues.set('non_developer_mode', 'non_developer');
+      prefChangeListeners.forEach((listener) => listener('non_developer_mode', 'non_developer', { source: 'local' }));
+    });
+    await waitFor(() => {
+      expect(devToggle.getAttribute('aria-expanded')).toBe('false');
+    });
+    expect(devView.container.querySelector('.subsession-bar')).toBeNull();
+    expect(devView.getByTestId('mobile-subsession-folded-count').textContent).toBe('2');
+
+    // User can still expand & re-collapse buttons manually while Non-Developer Mode is active.
+    fireEvent.click(devToggle);
+    expect(devToggle.getAttribute('aria-expanded')).toBe('true');
+    expect(devView.container.querySelector('.subsession-bar')).not.toBeNull();
+    expect(devView.container.querySelector('.subcard-scroll')).toBeNull();
+
+    fireEvent.click(devToggle);
+    expect(devToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(devView.container.querySelector('.subsession-bar')).toBeNull();
+    devView.unmount();
+
+    // 2. Initial mount with Non-Developer Mode already enabled -> starts collapsed on mobile even with collapsed=false.
+    prefValues.set('non_developer_mode', 'non_developer');
+    const nonDevMount = render(
+      <SubSessionBar
+        subSessions={subs}
+        openIds={new Set()}
+        collapsed={false}
+        desktopLayoutCapable={false}
+        onOpen={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onNew={vi.fn()}
+        ws={null}
+        connected
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(nonDevMount.getByTestId('mobile-subsession-toggle').getAttribute('aria-expanded')).toBe('false');
+    });
+    expect(nonDevMount.container.querySelector('.subsession-bar')).toBeNull();
+    expect(nonDevMount.container.querySelector('.subcard-scroll')).toBeNull();
+    expect(nonDevMount.getByTestId('mobile-subsession-folded-count').textContent).toBe('2');
+
+    // Zero sub-sessions in Non-Developer Mode on mobile stays compact inline without empty-state box or folded count badge
+    nonDevMount.rerender(
+      <SubSessionBar
+        subSessions={[]}
+        openIds={new Set()}
+        collapsed={false}
+        desktopLayoutCapable={false}
+        daemonBadgeState="online"
+        onOpen={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onNew={vi.fn()}
+        ws={null}
+        connected
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    expect(nonDevMount.getByTestId('mobile-subsession-toggle').getAttribute('aria-expanded')).toBe('false');
+    expect(nonDevMount.queryByTestId('mobile-subsession-folded-count')).toBeNull();
+    expect(nonDevMount.getByTestId('mobile-subsession-footer-status').classList.contains('subcard-mobile-footer-status-inline')).toBe(true);
+    expect(nonDevMount.container.querySelector('.subcard-empty-state')).toBeNull();
+    expect(nonDevMount.container.querySelector('.subcard-scroll')).toBeNull();
+    nonDevMount.unmount();
   });
 });

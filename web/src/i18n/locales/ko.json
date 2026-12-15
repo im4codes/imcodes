@@ -3454,6 +3454,8 @@
     "team_right_rail": "팀 토론",
     "show": "표시",
     "hide": "숨기기",
+    "expand_sub_sessions": "하위 세션 펼치기",
+    "collapse_sub_sessions": "하위 세션 접기",
     "layout_double": "2줄",
     "layout_single": "1줄",
     "card_size": "카드 크기",

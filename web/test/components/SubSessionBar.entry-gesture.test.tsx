@@ -511,9 +511,21 @@ describe('SubSessionBar component entry gestures', () => {
     expect(onOpen).not.toHaveBeenCalled();
   });
 
-  it('opens expanded mobile preview entries on touchend even if no synthetic click follows', () => {
+  it('renders only compact buttons and never mounts preview cards on mobile even when collapsed=false', () => {
     const onOpen = vi.fn();
-    renderBar({ desktopLayoutCapable: false, collapsed: false, onOpen });
+    const { container } = renderBar({ desktopLayoutCapable: false, collapsed: false, onOpen });
+
+    expect(container.querySelector('.subcard-scroll')).toBeNull();
+    expect(screen.queryByTestId('subsession-card-preview-sub-1')).toBeNull();
+    const entry = screen.getByRole('button', { name: /worker/ });
+    fireEvent.touchStart(entry, { touches: [{ clientX: 10, clientY: 10 }] });
+    fireEvent.touchEnd(entry);
+    expect(onOpen).toHaveBeenCalledWith('sub-1');
+  });
+
+  it('opens expanded preview entries on touchend even if no synthetic click follows', () => {
+    const onOpen = vi.fn();
+    renderBar({ desktopLayoutCapable: true, collapsed: false, onOpen });
 
     const entry = screen.getByTestId('subsession-card-preview-sub-1').parentElement as HTMLElement;
     fireEvent.touchStart(entry, { touches: [{ clientX: 10, clientY: 10 }] });
@@ -524,9 +536,9 @@ describe('SubSessionBar component entry gestures', () => {
     expect(onOpen).toHaveBeenCalledTimes(1);
   });
 
-  it('does not open expanded mobile preview entries on touchcancel', () => {
+  it('does not open expanded preview entries on touchcancel', () => {
     const onOpen = vi.fn();
-    renderBar({ desktopLayoutCapable: false, collapsed: false, onOpen });
+    renderBar({ desktopLayoutCapable: true, collapsed: false, onOpen });
 
     const entry = screen.getByTestId('subsession-card-preview-sub-1').parentElement as HTMLElement;
     fireEvent.touchStart(entry, { touches: [{ clientX: 10, clientY: 10 }] });
@@ -574,9 +586,9 @@ describe('SubSessionBar component entry gestures', () => {
     expect(onOpen).toHaveBeenCalledWith('sub-1');
   });
 
-  it('opens expanded mobile preview cards when tapping internal blank chat areas with minor finger jitter', () => {
+  it('opens expanded preview cards when tapping internal blank chat areas with minor finger jitter', () => {
     const onOpen = vi.fn();
-    renderBar({ desktopLayoutCapable: false, collapsed: false, onOpen });
+    renderBar({ desktopLayoutCapable: true, collapsed: false, onOpen });
 
     const blankArea = screen.getByTestId('subsession-preview-blank-sub-1');
     firePointerDown(blankArea, 'touch');
@@ -593,9 +605,9 @@ describe('SubSessionBar component entry gestures', () => {
     expect(onOpen).toHaveBeenCalledTimes(1);
   });
 
-  it('opens expanded mobile preview cards on the next tap right after touchcancel or preview scroll', () => {
+  it('opens expanded preview cards on the next tap right after touchcancel or preview scroll', () => {
     const onOpen = vi.fn();
-    renderBar({ desktopLayoutCapable: false, collapsed: false, onOpen });
+    renderBar({ desktopLayoutCapable: true, collapsed: false, onOpen });
 
     const blankArea = screen.getByTestId('subsession-preview-blank-sub-1');
     firePointerDown(blankArea, 'touch');
@@ -613,9 +625,9 @@ describe('SubSessionBar component entry gestures', () => {
     expect(onOpen).toHaveBeenCalledWith('sub-1');
   });
 
-  it('does not open expanded mobile preview cards when scrolling the preview or tapping interactive controls', () => {
+  it('does not open expanded preview cards when scrolling the preview or tapping interactive controls', () => {
     const onOpen = vi.fn();
-    const { container } = renderBar({ desktopLayoutCapable: false, collapsed: false, onOpen });
+    const { container } = renderBar({ desktopLayoutCapable: true, collapsed: false, onOpen });
 
     const blankArea = screen.getByTestId('subsession-preview-blank-sub-1');
     const previewScroll = blankArea.parentElement as HTMLElement;

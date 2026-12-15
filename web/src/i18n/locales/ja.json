@@ -3454,6 +3454,8 @@
     "team_right_rail": "チームディスカッション",
     "show": "表示",
     "hide": "非表示",
+    "expand_sub_sessions": "サブセッションを展開",
+    "collapse_sub_sessions": "サブセッションを折りたたむ",
     "layout_double": "2段表示",
     "layout_single": "1段表示",
     "card_size": "カードサイズ",

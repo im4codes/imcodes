@@ -458,12 +458,45 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
       expect(mobileGeometry.subbar.found).toBe(true);
       expect(mobileGeometry.subbar.outOfBounds).toEqual([]);
       expect(mobileGeometry.subbar.overlaps).toEqual([]);
-      expect(mobileGeometry.subCard).not.toBeNull();
-      expect(mobileGeometry.subCard!.flexDirection).toBe('column');
-      expect(mobileGeometry.subCard!.cardRect.width).toBeLessThanOrEqual(68);
-      expect(mobileGeometry.subCard!.modelRect.top).toBeGreaterThanOrEqual(mobileGeometry.subCard!.labelRect.bottom - 2);
-      expect(mobileGeometry.subCard!.borderTopWidth).toBe('0px');
-      expect(mobileGeometry.subCard!.transform).toBe('none');
+      // Mobile Non-Developer Mode defaults sub-session buttons to collapsed with zero preview cards.
+      expect(mobileGeometry.subCard).toBeNull();
+      expect(await mobilePage.locator('.subcard-scroll').count()).toBe(0);
+      const mobileSubToggle = mobilePage.getByTestId('mobile-subsession-toggle');
+      expect(await mobileSubToggle.getAttribute('aria-expanded')).toBe('false');
+      expect(await mobilePage.getByTestId('mobile-subsession-folded-count').textContent()).toBe('1');
+
+      // Clicking the left toolbar button expands ONLY the compact button strip (never card mode).
+      await mobileSubToggle.tap();
+      await mobilePage.waitForSelector('.subsession-card:not(.subsession-card-rail)');
+      expect(await mobileSubToggle.getAttribute('aria-expanded')).toBe('true');
+      expect(await mobilePage.locator('.subcard-scroll').count()).toBe(0);
+
+      const expandedMobileSubCard = await mobilePage.evaluate(() => {
+        const card = document.querySelector('.subsession-card:not(.subsession-card-rail)') as HTMLElement | null;
+        const label = card?.querySelector('.subsession-card-label') as HTMLElement | null;
+        const model = card?.querySelector('.subsession-card-model') as HTMLElement | null;
+        if (!card || !label || !model) return null;
+        const cs = getComputedStyle(card);
+        return {
+          flexDirection: cs.flexDirection,
+          borderTopWidth: cs.borderTopWidth,
+          transform: cs.transform,
+          cardRect: card.getBoundingClientRect(),
+          labelRect: label.getBoundingClientRect(),
+          modelRect: model.getBoundingClientRect(),
+        };
+      });
+      expect(expandedMobileSubCard).not.toBeNull();
+      expect(expandedMobileSubCard!.flexDirection).toBe('column');
+      expect(expandedMobileSubCard!.cardRect.width).toBeLessThanOrEqual(68);
+      expect(expandedMobileSubCard!.modelRect.top).toBeGreaterThanOrEqual(expandedMobileSubCard!.labelRect.bottom - 2);
+      expect(expandedMobileSubCard!.borderTopWidth).toBe('0px');
+      expect(expandedMobileSubCard!.transform).toBe('none');
+
+      // Clicking again collapses the mobile button strip back cleanly.
+      await mobileSubToggle.tap();
+      await mobilePage.waitForSelector('.subsession-card', { state: 'hidden' });
+      expect(await mobileSubToggle.getAttribute('aria-expanded')).toBe('false');
 
       const mobileModelTrigger = mobilePage.getByTestId('session-model-trigger');
       await mobileModelTrigger.tap();

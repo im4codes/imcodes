@@ -3454,6 +3454,8 @@
     "team_right_rail": "Team discussions",
     "show": "Show",
     "hide": "Hide",
+    "expand_sub_sessions": "Expand sub-sessions",
+    "collapse_sub_sessions": "Collapse sub-sessions",
     "layout_double": "Double row",
     "layout_single": "Single row",
     "card_size": "Card size",

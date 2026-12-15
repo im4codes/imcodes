@@ -3454,6 +3454,8 @@
     "team_right_rail": "Discusiones del equipo",
     "show": "Mostrar",
     "hide": "Ocultar",
+    "expand_sub_sessions": "Expandir subsesiones",
+    "collapse_sub_sessions": "Contraer subsesiones",
     "layout_double": "Doble fila",
     "layout_single": "Fila única",
     "card_size": "Tamaño de tarjeta",

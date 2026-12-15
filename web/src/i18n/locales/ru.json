@@ -3454,6 +3454,8 @@
     "team_right_rail": "Командные обсуждения",
     "show": "Показать",
     "hide": "Скрыть",
+    "expand_sub_sessions": "Развернуть подсессии",
+    "collapse_sub_sessions": "Свернуть подсессии",
     "layout_double": "Две строки",
     "layout_single": "Одна строка",
     "card_size": "Размер карточки",

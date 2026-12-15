@@ -149,7 +149,7 @@ describe('SubSessionBar mobile footer status real Chromium layout & base/head he
         { name: 'collapsed', baseMaxBySab: { 0: 84, 34: 118 }, inline: false, hasRow: true, props: { subSessions, collapsed: true, desktopLayoutCapable: false, daemonBadgeState: 'online' } },
         { name: 'expanded_open_card', baseMaxBySab: { 0: 299, 34: 299 }, inline: false, hasRow: true, props: { subSessions, openIds: ['sub-1'], collapsed: false, desktopLayoutCapable: false, daemonBadgeState: 'online' } },
         { name: 'empty_collapsed', baseMaxBySab: { 0: 34, 34: 34 }, inline: true, hasRow: false, props: { subSessions: [], collapsed: true, desktopLayoutCapable: false, daemonBadgeState: 'offline' } },
-        { name: 'empty_expanded_onNew', baseMaxBySab: { 0: 64, 34: 64 }, inline: false, hasRow: false, props: { subSessions: [], collapsed: false, desktopLayoutCapable: false, daemonBadgeState: 'connecting' } },
+        { name: 'empty_expanded_onNew', baseMaxBySab: { 0: 64, 34: 64 }, inline: true, hasRow: false, props: { subSessions: [], collapsed: false, desktopLayoutCapable: false, daemonBadgeState: 'connecting' } },
         { name: 'empty_expanded_no_onNew', baseMaxBySab: { 0: 34, 34: 34 }, inline: true, hasRow: false, props: { subSessions: [], collapsed: false, withOnNew: false, desktopLayoutCapable: false, daemonBadgeState: 'online' } },
       ] as const;
 
@@ -199,6 +199,8 @@ describe('SubSessionBar mobile footer status real Chromium layout & base/head he
             const badge = document.querySelector('[data-testid="mobile-subsession-footer-badge"]') as HTMLElement;
             const ver = document.querySelector('[data-testid="mobile-subsession-footer-version"]') as HTMLElement;
             const card = document.querySelector('.subcard') as HTMLElement | null;
+            const cardScroll = document.querySelector('.subcard-scroll') as HTMLElement | null;
+            const mobileExpanded = document.querySelector('.subcard-bar-mobile-expanded') as HTMLElement | null;
             const inputArea = document.querySelector('.subcard-input-area') as HTMLElement | null;
             const br = bar.getBoundingClientRect();
             const rr = row?.getBoundingClientRect() ?? null;
@@ -259,10 +261,13 @@ describe('SubSessionBar mobile footer status real Chromium layout & base/head he
               overflowFooter: footer.scrollWidth > footer.clientWidth,
               viewportBottomClearance: window.innerHeight - contentBottom,
               toolbarOverlap,
+              hasPreviewCard: Boolean(card || cardScroll || mobileExpanded),
               inputClipped: cr && ir ? ir.bottom > cr.bottom + 0.5 : false,
               verText: ver.textContent,
             };
           }, item.hasRow);
+
+          expect(geom.hasPreviewCard, `${item.name} sab=${sab} must never render mobile preview cards`).toBe(false);
 
           expect(geom.verText).toBe('v11/14 22:10');
           expect(geom.verTruncated, `${item.name} sab=${sab} version truncated`).toBe(false);
@@ -385,6 +390,39 @@ describe('SubSessionBar mobile footer status real Chromium layout & base/head he
           }
         }
       }
+      // Mobile button-only toggle in real Chromium: toggles .subsession-bar only (never cards) without overflow
+      await page.evaluate(async (subs) => {
+        document.documentElement.classList.remove('kb-open');
+        const w = window as unknown as { __mountBar: (p: Record<string, unknown>) => Promise<void> };
+        await w.__mountBar({
+          subSessions: subs,
+          openIds: [],
+          collapsed: false,
+          desktopLayoutCapable: false,
+          daemonBadgeState: 'online',
+        });
+      }, subSessions);
+      const toggleBtn = page.getByTestId('mobile-subsession-toggle');
+      expect(await toggleBtn.getAttribute('aria-expanded')).toBe('true');
+      expect(await page.locator('.subsession-bar').count()).toBe(1);
+      expect(await page.locator('.subcard').count()).toBe(0);
+
+      await toggleBtn.click();
+      expect(await toggleBtn.getAttribute('aria-expanded')).toBe('false');
+      expect(await page.locator('.subsession-bar').count()).toBe(0);
+      expect(await page.locator('.subcard').count()).toBe(0);
+      expect(await page.getByTestId('mobile-subsession-folded-count').textContent()).toBe('2');
+      const foldedMetrics = await page.locator('.subcard-bar').evaluate((el) => ({
+        height: el.getBoundingClientRect().height,
+        overflow: el.scrollWidth > el.clientWidth,
+      }));
+      expect(foldedMetrics.overflow).toBe(false);
+      expect(foldedMetrics.height).toBeLessThanOrEqual(84);
+
+      await toggleBtn.click();
+      expect(await toggleBtn.getAttribute('aria-expanded')).toBe('true');
+      expect(await page.locator('.subsession-bar').count()).toBe(1);
+      expect(await page.locator('.subcard').count()).toBe(0);
     } finally {
       await browser.close();
     }
