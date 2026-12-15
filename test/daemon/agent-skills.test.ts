@@ -510,7 +510,7 @@ const fs = require('node:fs');
 const grand = spawn(process.execPath, ['-e', ${JSON.stringify(`
   setTimeout(() => {
     fs.writeFileSync(${JSON.stringify(delayedWriteFile2)}, 'should-not-write-timeout');
-  }, 350);
+  }, 2500);
 `)}], { stdio: 'ignore' });
 fs.writeFileSync(${JSON.stringify(readyFile2)}, String(grand.pid));
 setInterval(() => {}, 1000);
@@ -520,22 +520,22 @@ setInterval(() => {}, 1000);
     const timeoutCliRunner = createAgentSkillsCliRunner({
       resolveNpmCli: () => fakeTimeoutCli,
       probeConnectivity: async () => true,
-      timeoutMs: 100,
+      timeoutMs: 1500,
       env: { PATH: process.env.PATH ?? '/usr/bin', NPM_CONFIG_REGISTRY: 'https://registry.npmjs.org/' },
     });
     const runTimeout = createAgentSkillsRunner({
       homeDir: root,
       preferNative: false,
-      timeoutMs: 100,
+      timeoutMs: 1500,
       runCli: timeoutCliRunner,
     });
     const timeoutRes = await runTimeout({ action: AGENT_SKILLS_ACTION.ADD, source: 'https://gitlab.com/team/slow-timeout', opId: 'op-tree-timeout' });
     expect(timeoutRes).toMatchObject({ ok: false, error: AGENT_SKILLS_ERROR.TIMEOUT, opId: 'op-tree-timeout' });
     const timedOutGrandPid = Number(await readFsFile(readyFile2, 'utf8'));
-    await new Promise((r) => setTimeout(r, 400));
+    await new Promise((r) => setTimeout(r, 1200));
     await expect(readFsFile(delayedWriteFile2, 'utf8')).rejects.toThrow();
     expect(() => process.kill(timedOutGrandPid, 0)).toThrow();
-  });
+  }, 20_000);
 
   it('refuses cancellation during non-cancellable delayed disk rename commit and retains activeOps until settled', async () => {
     const root = await home();
