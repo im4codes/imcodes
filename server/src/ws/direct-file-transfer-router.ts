@@ -235,7 +235,10 @@ export class DirectFileTransferRouter {
   private readonly recoveryQueries = new Map<string, DirectFileTransferRecoveryQueryRoute>();
   private readonly leaseRequestIds = new Map<string, PendingLeaseRequest>();
   private readonly leaseSignalRequestIds = new Map<string, string>();
-  private readonly droppedSockets = new WeakSet<WebSocket>();
+  private readonly socketDisconnectEpoch = new WeakMap<WebSocket, number>();
+  private leaseControlSeq = 0;
+  private readonly latestControlSeqByTab = new Map<string, number>();
+  private readonly latestControlSeqByLease = new Map<string, number>();
 
   constructor(private readonly hooks: DirectFileTransferRouterHooks) {}
 
@@ -244,7 +247,6 @@ export class DirectFileTransferRouter {
   }
 
   handleBrowser(socket: WebSocket, userId: string, message: unknown): boolean {
-    this.droppedSockets.delete(socket);
     const type = (message as { type?: unknown } | null)?.type;
     if (!this.handlesType(type)) return false;
 
@@ -452,7 +454,7 @@ export class DirectFileTransferRouter {
 
   /** Browser WebSocket loss is recoverable: retain lease/operation state until TTL. */
   dropSocket(socket: WebSocket): void {
-    this.droppedSockets.add(socket);
+    this.socketDisconnectEpoch.set(socket, (this.socketDisconnectEpoch.get(socket) ?? 0) + 1);
     for (const lease of this.leases.values()) {
       if (lease.socket === socket) {
         lease.socket = undefined;
@@ -461,9 +463,13 @@ export class DirectFileTransferRouter {
     }
   }
 
-  private isSocketAborted(socket: WebSocket): boolean {
-    return this.droppedSockets.has(socket)
+  private isSocketAborted(socket: WebSocket, entryEpoch: number): boolean {
+    return (this.socketDisconnectEpoch.get(socket) ?? 0) !== entryEpoch
       || (typeof socket.readyState === 'number' && socket.readyState !== 1);
+  }
+
+  private tabControlKey(userId: string, browserTabId: string): string {
+    return `${userId}\0${browserTabId}`;
   }
 
   private createLease(
@@ -489,12 +495,17 @@ export class DirectFileTransferRouter {
       this.sendLeaseError(socket, init.requestId, DIRECT_FILE_TRANSFER_ERROR.INTERNAL_ERROR, true);
       return;
     }
+    const socketEpoch = this.socketDisconnectEpoch.get(socket) ?? 0;
+    const tabKey = this.tabControlKey(userId, init.browserTabId);
+    const controlSeq = ++this.leaseControlSeq;
+    this.latestControlSeqByTab.set(tabKey, controlSeq);
     const now = this.now();
     const existing = [...this.leases.values()].find((lease) => (
       lease.userId === userId && lease.browserTabId === init.browserTabId
       && lease.prepared && !lease.needsRebind && lease.ticketExpiresAt > now
     ));
     if (existing) {
+      this.latestControlSeqByLease.set(existing.leaseId, controlSeq);
       existing.socket = socket;
       // Socket activity extends only this Server route. The daemon's
       // independently armed idle timer may already have removed its peer, so
@@ -513,8 +524,12 @@ export class DirectFileTransferRouter {
 
     const generation = this.hooks.daemonGeneration();
     const leaseId = mintOpaque(24);
+    const isCurrentInitAttempt = (): boolean => (
+      !this.isSocketAborted(socket, socketEpoch)
+      && this.latestControlSeqByTab.get(tabKey) === controlSeq
+    );
     const finalizeCreateLease = (resolvedIce: DirectFileTransferIceServerAuthority): void => {
-      if (this.isSocketAborted(socket)) return;
+      if (!isCurrentInitAttempt()) return;
       if (!this.hooks.daemonAvailable()) {
         this.sendLeaseError(socket, init.requestId, DIRECT_FILE_TRANSFER_ERROR.DAEMON_OFFLINE, true);
         return;
@@ -537,6 +552,7 @@ export class DirectFileTransferRouter {
         && lease.prepared && !lease.needsRebind && lease.ticketExpiresAt > finalizeNow
       ));
       if (concurrentExisting) {
+        this.latestControlSeqByLease.set(concurrentExisting.leaseId, controlSeq);
         concurrentExisting.socket = socket;
         concurrentExisting.prepared = false;
         concurrentExisting.needsRebind = true;
@@ -576,6 +592,7 @@ export class DirectFileTransferRouter {
         needsRebind: false,
         prepared: false,
       });
+      this.latestControlSeqByLease.set(lease.leaseId, controlSeq);
       this.leases.set(lease.leaseId, lease);
       this.observeLease('created');
       if (!this.sendLeasePrepare(lease, init.requestId, 'init')) {
@@ -595,7 +612,7 @@ export class DirectFileTransferRouter {
     });
     if (isThenable(resolvedIceOrPromise)) {
       void resolvedIceOrPromise.then(finalizeCreateLease, () => {
-        if (!this.isSocketAborted(socket)) {
+        if (isCurrentInitAttempt()) {
           this.sendLeaseError(socket, init.requestId, DIRECT_FILE_TRANSFER_ERROR.INTERNAL_ERROR, true);
         }
       });
@@ -626,9 +643,19 @@ export class DirectFileTransferRouter {
       this.sendLeaseError(socket, rebind.requestId, DIRECT_FILE_TRANSFER_ERROR.LEASE_REBIND_FAILED, false);
       return;
     }
+    const socketEpoch = this.socketDisconnectEpoch.get(socket) ?? 0;
+    const tabKey = this.tabControlKey(userId, claims.browserTabId);
+    const controlSeq = ++this.leaseControlSeq;
+    this.latestControlSeqByTab.set(tabKey, controlSeq);
+    this.latestControlSeqByLease.set(claims.leaseId, controlSeq);
     const generation = this.hooks.daemonGeneration();
+    const isCurrentRebindAttempt = (): boolean => (
+      !this.isSocketAborted(socket, socketEpoch)
+      && this.latestControlSeqByTab.get(tabKey) === controlSeq
+      && this.latestControlSeqByLease.get(claims.leaseId) === controlSeq
+    );
     const finalizeRebind = (resolvedIce?: DirectFileTransferIceServerAuthority): void => {
-      if (this.isSocketAborted(socket)) return;
+      if (!isCurrentRebindAttempt()) return;
       if (rebind.serverId !== this.hooks.serverId() || !this.hooks.daemonAvailable()) {
         this.sendLeaseError(socket, rebind.requestId, rebind.serverId === this.hooks.serverId()
           ? DIRECT_FILE_TRANSFER_ERROR.DAEMON_OFFLINE
@@ -714,7 +741,7 @@ export class DirectFileTransferRouter {
     });
     if (isThenable(resolvedIceOrPromise)) {
       void resolvedIceOrPromise.then(finalizeRebind, () => {
-        if (!this.isSocketAborted(socket)) {
+        if (isCurrentRebindAttempt()) {
           this.sendLeaseError(socket, rebind.requestId, DIRECT_FILE_TRANSFER_ERROR.INTERNAL_ERROR, true);
         }
       });
@@ -1612,7 +1639,10 @@ export class DirectFileTransferRouter {
   private deleteLease(lease: DirectFileTransferLeaseRoute): void {
     if (lease.timer) clearTimeout(lease.timer);
     if (lease.renewTimer) clearTimeout(lease.renewTimer);
-    if (this.leases.get(lease.leaseId) === lease) this.leases.delete(lease.leaseId);
+    if (this.leases.get(lease.leaseId) === lease) {
+      this.leases.delete(lease.leaseId);
+      this.latestControlSeqByLease.delete(lease.leaseId);
+    }
     for (const [requestId, pending] of this.leaseRequestIds) {
       if (pending.leaseId === lease.leaseId) this.leaseRequestIds.delete(requestId);
     }

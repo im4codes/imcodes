@@ -1691,6 +1691,13 @@ const relayUrls = (servers: readonly unknown[]): string[] => servers
   .filter((url) => url.startsWith('turn:') || url.startsWith('turns:'));
 
 describe('a relay-required browser receives real relay material', () => {
+  beforeEach(() => {
+    vi.useRealTimers();
+  });
+
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+  };
   it('hands the lease UDP + TCP TURN from the production relay range', () => {
     const browser = {} as WebSocket;
     const messages: Array<Record<string, unknown>> = [];
@@ -1792,14 +1799,179 @@ describe('a relay-required browser receives real relay material', () => {
       { urls: ['turn:async-df.example.test:3478?transport=udp'], username: 'df-u', credential: 'df-c' },
     ]);
 
-    // Drop socket mid-await before async iceServers resolves: must not send LEASE_PREPARE.
+    // Drop socket mid-await before async iceServers resolves and drain full event loop: must not send LEASE_PREPARE.
     deferSecondCall = true;
     expect(router.handleBrowser(browserB, 'user-async-2', leaseInit('req-async-2', 'browser-tab-b1'))).toBe(true);
     await vi.waitFor(() => expect(pendingResolve).toBeDefined());
     router.dropSocket(browserB);
     pendingResolve({ iceServers: ['stun:async-df.example.test:3478'] });
-    await Promise.resolve();
-    await Promise.resolve();
+    await flushMicrotasks();
     expect(daemonMessages).toHaveLength(1);
+  });
+
+  it('prevents out-of-order LEASE_REBIND, stale LEASE_INIT, and expired-ticket awaits from overwriting newer leases', async () => {
+    let clock = 100_000;
+    const base = fixture(() => clock);
+    const ready = readyLease(base, base.browserA, 'user-a');
+
+    // Simulate rebuilt pod router with no local lease map yet.
+    const browserOld = {} as WebSocket;
+    const browserWinner = {} as WebSocket;
+    const sent = new Map<WebSocket, Array<Record<string, unknown>>>();
+    const daemonMessages: Array<Record<string, unknown>> = [];
+    const rebindResolvers: Array<(v: { iceServers: ['stun:df-rebind.example.test:3478'] }) => void> = [];
+
+    const rebuiltRouter = new DirectFileTransferRouter({
+      serverId: () => SERVER_ID,
+      daemonAvailable: () => true,
+      daemonSupportsDirect: () => true,
+      daemonGeneration: () => 3,
+      resumeTicketSigningKey: () => 'test-direct-file-transfer-resume-signing-key',
+      iceServers: async () => new Promise((resolve) => { rebindResolvers.push(resolve); }),
+      sendDaemon: (message) => { daemonMessages.push(message as Record<string, unknown>); return true; },
+      sendBrowser: (socket, message) => {
+        const list = sent.get(socket) ?? [];
+        list.push(message as Record<string, unknown>);
+        sent.set(socket, list);
+      },
+      authorizeIdentityOperation: () => true,
+      now: () => clock,
+    });
+
+    const rebindPayload = (requestId: string) => ({
+      type: DIRECT_FILE_TRANSFER_MSG.LEASE_REBIND,
+      protocolVersion: DIRECT_FILE_TRANSFER_PROTOCOL_VERSION,
+      requestId,
+      serverId: SERVER_ID,
+      browserTabId: TAB_A,
+      leaseId: ready.leaseId,
+      leaseGeneration: ready.leaseGeneration,
+      resumeTicket: ready.resumeTicket,
+    });
+
+    // Two concurrent REBINDs: browserOld enters first, browserWinner enters second and finishes FIRST.
+    expect(rebuiltRouter.handleBrowser(browserOld, 'user-a', rebindPayload('req-rebind-old'))).toBe(true);
+    expect(rebuiltRouter.handleBrowser(browserWinner, 'user-a', rebindPayload('req-rebind-win'))).toBe(true);
+    await vi.waitFor(() => expect(rebindResolvers).toHaveLength(2));
+
+    rebindResolvers[1]!({ iceServers: ['stun:df-rebind.example.test:3478'] });
+    await vi.waitFor(() => expect(daemonMessages).toHaveLength(1));
+    expect(daemonMessages[0]).toMatchObject({ requestId: 'req-rebind-win', leaseId: ready.leaseId });
+
+    rebuiltRouter.handleDaemon({
+      type: DIRECT_FILE_TRANSFER_MSG.LEASE_PREPARED,
+      protocolVersion: DIRECT_FILE_TRANSFER_PROTOCOL_VERSION,
+      requestId: 'req-rebind-win',
+      serverId: SERVER_ID,
+      browserTabId: TAB_A,
+      leaseId: ready.leaseId,
+      leaseGeneration: ready.leaseGeneration,
+      daemonGeneration: 3,
+    }, 3);
+    expect(sent.get(browserWinner)?.at(-1)).toMatchObject({
+      type: DIRECT_FILE_TRANSFER_MSG.LEASE_REBOUND,
+      requestId: 'req-rebind-win',
+    });
+
+    // Delayed browserOld settles and full callback chain runs -> MUST NOT overwrite browserWinner or re-prepare!
+    rebindResolvers[0]!({ iceServers: ['stun:df-rebind.example.test:3478'] });
+    await flushMicrotasks();
+    expect(daemonMessages).toHaveLength(1);
+    expect(sent.get(browserOld) ?? []).toHaveLength(0);
+
+    // Winner still owns the bound prepared lease and can immediately start OPERATION_INIT.
+    expect(rebuiltRouter.handleBrowser(browserWinner, 'user-a', downloadInit(ready, {
+      requestId: 'req-op-after-win',
+      attemptId: 'att-op-after-win',
+    }))).toBe(true);
+    expect(daemonMessages).toHaveLength(2);
+    expect(daemonMessages[1]).toMatchObject({
+      type: DIRECT_FILE_TRANSFER_MSG.PREPARE,
+      requestId: 'req-op-after-win',
+    });
+
+    // Mid-await ticket expiry when rebuilding on a pod with no current lease rejects cleanly with LEASE_REBIND_FAILED.
+    let resolveExpiredIce!: (v: { iceServers: ['stun:df-exp.example.test:3478'] }) => void;
+    const expiredRouter = new DirectFileTransferRouter({
+      serverId: () => SERVER_ID,
+      daemonAvailable: () => true,
+      daemonSupportsDirect: () => true,
+      daemonGeneration: () => 3,
+      resumeTicketSigningKey: () => 'test-direct-file-transfer-resume-signing-key',
+      iceServers: async () => new Promise((resolve) => { resolveExpiredIce = resolve; }),
+      sendDaemon: (m) => { daemonMessages.push(m as Record<string, unknown>); return true; },
+      sendBrowser: (socket, message) => {
+        const list = sent.get(socket) ?? [];
+        list.push(message as Record<string, unknown>);
+        sent.set(socket, list);
+      },
+      authorizeIdentityOperation: () => true,
+      now: () => clock,
+    });
+    const browserExpired = {} as WebSocket;
+    expect(expiredRouter.handleBrowser(browserExpired, 'user-a', {
+      ...rebindPayload('req-rebind-expired'),
+    })).toBe(true);
+    await vi.waitFor(() => expect(resolveExpiredIce).toBeDefined());
+    clock = ready.expiresAt + 1;
+    resolveExpiredIce({ iceServers: ['stun:df-exp.example.test:3478'] });
+    await flushMicrotasks();
+    expect(sent.get(browserExpired)?.at(-1)).toMatchObject({
+      type: DIRECT_FILE_TRANSFER_MSG.ERROR,
+      requestId: 'req-rebind-expired',
+      error: DIRECT_FILE_TRANSFER_ERROR.LEASE_REBIND_FAILED,
+    });
+    expect(daemonMessages).toHaveLength(2);
+
+    // Out-of-order delayed INIT on same (user, tab) cannot steal newer active lease via concurrentExisting.
+    const initResolvers: Array<(v: { iceServers: ['stun:df-init.example.test:3478'] }) => void> = [];
+    const initDaemon: Array<Record<string, unknown>> = [];
+    const initRouter = new DirectFileTransferRouter({
+      serverId: () => SERVER_ID,
+      daemonAvailable: () => true,
+      daemonSupportsDirect: () => true,
+      daemonGeneration: () => 3,
+      resumeTicketSigningKey: () => 'test-direct-file-transfer-resume-signing-key',
+      iceServers: async () => new Promise((resolve) => { initResolvers.push(resolve); }),
+      sendDaemon: (m) => { initDaemon.push(m as Record<string, unknown>); return true; },
+      sendBrowser: (socket, message) => {
+        const list = sent.get(socket) ?? [];
+        list.push(message as Record<string, unknown>);
+        sent.set(socket, list);
+      },
+      authorizeIdentityOperation: () => true,
+      now: () => 10_000,
+    });
+    const initOldSock = {} as WebSocket;
+    const initWinSock = {} as WebSocket;
+    expect(initRouter.handleBrowser(initOldSock, 'user-init', leaseInit('req-init-old', 'browser-tab-z1'))).toBe(true);
+    expect(initRouter.handleBrowser(initWinSock, 'user-init', leaseInit('req-init-win', 'browser-tab-z1'))).toBe(true);
+    await vi.waitFor(() => expect(initResolvers).toHaveLength(2));
+
+    initResolvers[1]!({ iceServers: ['stun:df-init.example.test:3478'] });
+    await vi.waitFor(() => expect(initDaemon).toHaveLength(1));
+    const winPrep = initDaemon[0]!;
+    initRouter.handleDaemon({
+      type: DIRECT_FILE_TRANSFER_MSG.LEASE_PREPARED,
+      protocolVersion: DIRECT_FILE_TRANSFER_PROTOCOL_VERSION,
+      requestId: 'req-init-win',
+      serverId: SERVER_ID,
+      browserTabId: 'browser-tab-z1',
+      leaseId: winPrep.leaseId,
+      leaseGeneration: winPrep.leaseGeneration,
+      daemonGeneration: winPrep.daemonGeneration,
+    }, 3);
+    const winReady = sent.get(initWinSock)?.at(-1) as DirectFileTransferLeaseReady;
+    expect(winReady).toMatchObject({ type: DIRECT_FILE_TRANSFER_MSG.LEASE_READY, requestId: 'req-init-win' });
+
+    initResolvers[0]!({ iceServers: ['stun:df-init.example.test:3478'] });
+    await flushMicrotasks();
+    expect(initDaemon).toHaveLength(1);
+    expect(initRouter.handleBrowser(initWinSock, 'user-init', downloadInit(winReady, {
+      browserTabId: 'browser-tab-z1',
+      requestId: 'req-init-op',
+      attemptId: 'att-init-op',
+    }))).toBe(true);
+    expect(initDaemon).toHaveLength(2);
   });
 });

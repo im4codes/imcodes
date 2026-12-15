@@ -4257,4 +4257,176 @@ describe('RemoteDesktopRouter async ICE authority, lifecycle events, and live IC
     });
     expect(router.stats().active).toBe(0);
   });
+
+  it('closes committed DB admission cleanly and skips PREPARE when dropSocket runs mid-START or mid-admitAccountRoute', async () => {
+    const browserA = {} as WebSocket;
+    const browserMessages: Array<Record<string, unknown>> = [];
+    const daemonMessages: Array<Record<string, unknown>> = [];
+    const registryLog: string[] = [];
+    let resolveAdmit!: (value: {
+      hostId: string;
+      routeGeneration: number;
+      authority: { actorSource: typeof REMOTE_DESKTOP_ACTOR_SOURCE.ACCOUNT };
+    }) => void;
+
+    const router = new RemoteDesktopRouter({
+      serverId: () => 'controlled-win',
+      database: () => ({}) as Database,
+      daemonAvailable: () => true,
+      daemonSupportsRemoteDesktop: () => true,
+      daemonRemoteDesktopCapabilities: () => [],
+      featureEnabled: () => true,
+      daemonGeneration: () => 7,
+      iceServers: async () => ({ iceServers: ['stun:stun.example.test:3478'] }),
+      sendDaemon: (m) => { daemonMessages.push(m); return true; },
+      sendBrowser: (_s, m) => { browserMessages.push(m); },
+      resolveAccess: async () => validAccess(),
+      routeRegistry: {
+        admitAccountRoute: async () => new Promise((resolve) => { resolveAdmit = resolve; }),
+        reserve: async () => { throw new Error('unexpected reserve'); },
+        activate: async () => {},
+        close: async (_db, input) => { registryLog.push(`close:${input.routeId}`); },
+      },
+      audit: () => {},
+    });
+
+    const pendingStart = router.handleBrowser(browserA, 'owner-user', { ...start, requestId: 'request_drop_mid_admit_01' });
+    await vi.waitFor(() => expect(resolveAdmit).toBeDefined());
+    router.dropSocket(browserA);
+    resolveAdmit({
+      hostId: 'host-drop-1',
+      routeGeneration: 7,
+      authority: { actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ACCOUNT },
+    });
+    await pendingStart;
+
+    expect(registryLog).toHaveLength(1);
+    expect(daemonMessages).toHaveLength(0);
+    expect(browserMessages).toHaveLength(0);
+    expect(router.stats().active).toBe(0);
+
+    // Also verify START dropping while awaiting async iceServers never admits or reserves a route.
+    let resolveStartIce!: (value: { iceServers: ['stun:stun.example.test:3478'] }) => void;
+    let reserveCalls = 0;
+    const browserB = {} as WebSocket;
+    const fallbackRouter = new RemoteDesktopRouter({
+      serverId: () => 'controlled-win',
+      database: () => ({}) as Database,
+      daemonAvailable: () => true,
+      daemonSupportsRemoteDesktop: () => true,
+      daemonRemoteDesktopCapabilities: () => [],
+      featureEnabled: () => true,
+      daemonGeneration: () => 7,
+      iceServers: () => new Promise((resolve) => { resolveStartIce = resolve; }),
+      sendDaemon: (m) => { daemonMessages.push(m); return true; },
+      sendBrowser: (_s, m) => { browserMessages.push(m); },
+      resolveAccess: async () => validAccess(),
+      routeRegistry: {
+        reserve: async () => {
+          reserveCalls++;
+          return {
+            hostId: 'host-drop-2',
+            routeGeneration: 7,
+            authority: { actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ACCOUNT },
+          };
+        },
+        activate: async () => {},
+        close: async () => {},
+      },
+      audit: () => {},
+    });
+    const pendingFallback = fallbackRouter.handleBrowser(browserB, 'owner-user', { ...start, requestId: 'request_drop_mid_ice_01' });
+    await vi.waitFor(() => expect(resolveStartIce).toBeDefined());
+    fallbackRouter.dropSocket(browserB);
+    resolveStartIce({ iceServers: ['stun:stun.example.test:3478'] });
+    await pendingFallback;
+
+    expect(reserveCalls).toBe(0);
+    expect(daemonMessages).toHaveLength(0);
+    expect(fallbackRouter.stats().active).toBe(0);
+  });
+
+  it('prevents an earlier slow RESUME from hijacking a route already resumed by a newer socket', async () => {
+    const browserA = {} as WebSocket;
+    const browserB = {} as WebSocket;
+    const browserC = {} as WebSocket;
+    const sent = new Map<WebSocket, Array<Record<string, unknown>>>();
+    const daemonMessages: Array<Record<string, unknown>> = [];
+    const deferredResumeResolves: Array<(value: { iceServers: ['stun:stun.example.test:3478'] }) => void> = [];
+    let deferResume = false;
+
+    const router = new RemoteDesktopRouter({
+      serverId: () => 'controlled-win',
+      database: () => ({}) as Database,
+      daemonAvailable: () => true,
+      daemonSupportsRemoteDesktop: () => true,
+      daemonRemoteDesktopCapabilities: () => [],
+      featureEnabled: () => true,
+      daemonGeneration: () => 7,
+      iceServers: async () => {
+        if (deferResume) {
+          return new Promise((resolve) => { deferredResumeResolves.push(resolve); });
+        }
+        return { iceServers: ['stun:stun.example.test:3478'] };
+      },
+      sendDaemon: (m) => { daemonMessages.push(m); return true; },
+      sendBrowser: (s, m) => {
+        const list = sent.get(s) ?? [];
+        list.push(m);
+        sent.set(s, list);
+      },
+      resolveAccess: async () => validAccess(),
+      routeRegistry: {
+        admitAccountRoute: async () => ({
+          hostId: 'host-resume-1',
+          routeGeneration: 7,
+          authority: { actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ACCOUNT },
+        }),
+        reserve: async () => { throw new Error('unexpected reserve'); },
+        activate: async () => {},
+        close: async () => {},
+      },
+      audit: () => {},
+    });
+
+    await router.handleBrowser(browserA, 'owner-user', { ...start, requestId: 'request_resume_race_01' });
+    const auth = sent.get(browserA)?.find((m) => m.type === REMOTE_DESKTOP_MSG.AUTHORIZED)!;
+    router.dropSocket(browserA);
+
+    deferResume = true;
+    const resumeMsg = {
+      type: REMOTE_DESKTOP_MSG.RESUME,
+      protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+      requestId: auth.requestId as string,
+      sessionId: auth.sessionId as string,
+      capability: auth.capability as string,
+    };
+    const staleResumePromise = router.handleBrowser(browserB, 'owner-user', resumeMsg);
+    await vi.waitFor(() => expect(deferredResumeResolves).toHaveLength(1));
+
+    const winnerResumePromise = router.handleBrowser(browserC, 'owner-user', resumeMsg);
+    await vi.waitFor(() => expect(deferredResumeResolves).toHaveLength(2));
+
+    // Winner (browserC) settles FIRST; stale browserB settles AFTERWARD.
+    deferredResumeResolves[1]!({ iceServers: ['stun:stun.example.test:3478'] });
+    await winnerResumePromise;
+    deferredResumeResolves[0]!({ iceServers: ['stun:stun.example.test:3478'] });
+    await staleResumePromise;
+
+    expect(sent.get(browserC)?.filter((m) => m.type === REMOTE_DESKTOP_MSG.RESUMED)).toHaveLength(1);
+    expect(sent.get(browserB)?.filter((m) => m.type === REMOTE_DESKTOP_MSG.RESUMED) ?? []).toHaveLength(0);
+
+    // Dropping stale browserB MUST NOT detach active winner browserC, and winner still owns signaling.
+    const daemonBeforeDropB = daemonMessages.length;
+    router.dropSocket(browserB);
+    expect(daemonMessages).toHaveLength(daemonBeforeDropB);
+    expect(await router.handleBrowser(browserC, 'owner-user', {
+      type: REMOTE_DESKTOP_MSG.OFFER,
+      requestId: auth.requestId as string,
+      sessionId: auth.sessionId as string,
+      capability: auth.capability as string,
+      sdp: 'v=0\r\na=ice-ufrag:resume',
+    })).toBe(true);
+    expect(daemonMessages.at(-1)?.type).toBe(REMOTE_DESKTOP_MSG.OFFER);
+  });
 });

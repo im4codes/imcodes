@@ -841,6 +841,8 @@ export class RemoteDesktopClient {
   private iceRestartCount = 0;
   private iceRestartInFlight = false;
   private pendingIceRestart = false;
+  private offerInFlight = false;
+  private peerBaseConfig: RTCConfiguration | null = null;
   private disconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private signalingReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private signalingReconnectAttempts = 0;
@@ -1867,7 +1869,7 @@ export class RemoteDesktopClient {
         this.requirePresentedFrameForCurrentTopology();
       }
       try {
-        this.peer.setConfiguration({ iceServers: toWebRtcIceServers(message.iceServers) });
+        this.applyPeerIceServers(this.peer, message.iceServers);
       } catch {
         // A connected direct path does not need fresh TURN credentials yet.
         // If recovery needs ICE now, however, continuing with credentials that
@@ -1900,8 +1902,12 @@ export class RemoteDesktopClient {
         });
       }
       if (this.pendingIceRestart || peerState === 'disconnected' || peerState === 'failed') {
-        this.pendingIceRestart = false;
-        await this.restartIce(this.peer);
+        if (this.iceRestartInFlight || this.offerInFlight || this.renegotiating) {
+          this.pendingIceRestart = true;
+        } else {
+          this.pendingIceRestart = false;
+          await this.restartIce(this.peer);
+        }
       }
       return;
     }
@@ -1951,7 +1957,7 @@ export class RemoteDesktopClient {
       if (!peer) return;
       const peerState = peer.connectionState;
       try {
-        peer.setConfiguration({ iceServers: toWebRtcIceServers(message.iceServers) });
+        this.applyPeerIceServers(peer, message.iceServers);
       } catch {
         if (message.restartIce || this.pendingIceRestart || peerState === 'disconnected' || peerState === 'failed') {
           this.fail(REMOTE_DESKTOP_TERMINAL_REASON.PEER_FAILED);
@@ -1959,7 +1965,7 @@ export class RemoteDesktopClient {
         }
       }
       if (message.restartIce) {
-        if (this.iceRestartInFlight) {
+        if (this.isPeerNegotiationBusy(peer)) {
           this.pendingIceRestart = true;
         } else {
           await this.restartIce(peer);
@@ -1972,11 +1978,12 @@ export class RemoteDesktopClient {
       return;
     }
     if (message.type === REMOTE_DESKTOP_MSG.ANSWER) {
-      if (!this.peer || !this.awaitingAnswer) return;
-      await this.peer.setRemoteDescription({ type: 'answer', sdp: message.sdp });
+      const peer = this.peer;
+      if (!peer || !this.awaitingAnswer) return;
+      await peer.setRemoteDescription({ type: 'answer', sdp: message.sdp });
+      if (this.stopped || this.peer !== peer) return;
       this.awaitingAnswer = false;
       this.recordConnectStage('answerMs', true);
-      const peer = this.peer;
       try {
         await this.pendingRemoteCandidates.flush(async (candidate) => {
           const key = this.remoteCandidateKey(candidate);
@@ -1986,6 +1993,21 @@ export class RemoteDesktopClient {
       } catch {
         // applyRemoteIceCandidate has already classified the failure. This
         // catch only protects the event callback from an unexpected exception.
+      }
+      if (this.stopped || this.peer !== peer) return;
+      // An ICE restart on an already-connected peer stays `connected` throughout,
+      // so no `connectionstatechange('connected')` edge fires after ANSWER.
+      if (peer.connectionState === 'connected') {
+        this.iceRestartInFlight = false;
+      }
+      if (this.pendingIceRestart
+        && !this.offerInFlight
+        && !this.renegotiating
+        && !this.awaitingAnswer
+        && peer.signalingState === 'stable') {
+        this.pendingIceRestart = false;
+        this.iceRestartInFlight = false;
+        await this.restartIce(peer);
       }
       return;
     }
@@ -2125,13 +2147,16 @@ export class RemoteDesktopClient {
       bundlePolicy: 'max-bundle',
     };
     const createPeer = this.deps.createPeer ?? ((configuration) => new RTCPeerConnection(configuration));
+    const preferredPeerConfig: RTCConfiguration = {
+      ...basePeerConfig,
+      iceCandidatePoolSize: DEFAULT_ICE_CANDIDATE_POOL_SIZE,
+    };
     let peer: RTCPeerConnection;
     try {
-      peer = createPeer({
-        ...basePeerConfig,
-        iceCandidatePoolSize: DEFAULT_ICE_CANDIDATE_POOL_SIZE,
-      });
+      this.peerBaseConfig = preferredPeerConfig;
+      peer = createPeer(preferredPeerConfig);
     } catch {
+      this.peerBaseConfig = basePeerConfig;
       peer = createPeer(basePeerConfig);
     }
     this.peer = peer;
@@ -2249,6 +2274,10 @@ export class RemoteDesktopClient {
         this.seamlessHandover = false;
         this.iceRestartInFlight = false;
         this.startStats(peer);
+        if (this.pendingIceRestart && !this.isPeerNegotiationBusy(peer)) {
+          this.pendingIceRestart = false;
+          void this.restartIce(peer);
+        }
       }
     });
     peer.addEventListener('iceconnectionstatechange', () => {
@@ -2272,20 +2301,25 @@ export class RemoteDesktopClient {
         signalingState: peer.signalingState,
       });
     });
-    const sdp = await this.createAndCommitLocalOffer(peer);
-    if (this.stopped || this.peer !== peer) return;
-    if (!sdp || !this.authorityReady()) {
-      this.fail(REMOTE_DESKTOP_ERROR.INTERNAL_ERROR);
-      return;
+    this.offerInFlight = true;
+    try {
+      const sdp = await this.createAndCommitLocalOffer(peer);
+      if (this.stopped || this.peer !== peer) return;
+      if (!sdp || !this.authorityReady()) {
+        this.fail(REMOTE_DESKTOP_ERROR.INTERNAL_ERROR);
+        return;
+      }
+      this.recordConnectStage('offerCreatedMs');
+      this.publish({ state: REMOTE_DESKTOP_STATE.CONNECTING, connectTimings: { ...this.connectTimings } });
+      this.awaitingAnswer = true;
+      this.signaling.send({
+        type: REMOTE_DESKTOP_MSG.OFFER,
+        ...this.authorityFields(),
+        sdp,
+      });
+    } finally {
+      this.offerInFlight = false;
     }
-    this.recordConnectStage('offerCreatedMs');
-    this.publish({ state: REMOTE_DESKTOP_STATE.CONNECTING, connectTimings: { ...this.connectTimings } });
-    this.awaitingAnswer = true;
-    this.signaling.send({
-      type: REMOTE_DESKTOP_MSG.OFFER,
-      ...this.authorityFields(),
-      sdp,
-    });
   }
 
   private createDataChannels(peer: RTCPeerConnection): void {
@@ -2850,8 +2884,28 @@ export class RemoteDesktopClient {
     if (verdict === 'slow') markPreferH264(store, this.deps.now?.() ?? Date.now());
   }
 
+  private applyPeerIceServers(
+    peer: RTCPeerConnection,
+    iceServers: Parameters<typeof toWebRtcIceServers>[0],
+  ): void {
+    const currentConfig = typeof peer.getConfiguration === 'function' ? peer.getConfiguration() : undefined;
+    peer.setConfiguration({
+      ...(this.peerBaseConfig ?? {}),
+      ...(currentConfig ?? {}),
+      iceServers: toWebRtcIceServers(iceServers),
+    });
+  }
+
+  private isPeerNegotiationBusy(peer: RTCPeerConnection): boolean {
+    return this.offerInFlight
+      || this.renegotiating
+      || this.awaitingAnswer
+      || this.iceRestartInFlight
+      || peer.signalingState !== 'stable';
+  }
+
   private async restartIce(peer: RTCPeerConnection): Promise<void> {
-    if (this.iceRestartInFlight) return;
+    if (this.iceRestartInFlight || this.offerInFlight || this.renegotiating) return;
     if (!this.signaling.isOpen()) {
       this.pendingIceRestart = true;
       this.releaseAll();
@@ -2866,6 +2920,7 @@ export class RemoteDesktopClient {
       return;
     }
     this.iceRestartInFlight = true;
+    this.offerInFlight = true;
     this.iceRestartCount++;
     // An ICE restart re-gathers a whole new candidate generation, just like
     // `renegotiate()`. The flood cap bounds one negotiation, so it has to be
@@ -2902,6 +2957,8 @@ export class RemoteDesktopClient {
       );
     } catch {
       this.fail(REMOTE_DESKTOP_TERMINAL_REASON.PEER_FAILED);
+    } finally {
+      this.offerInFlight = false;
     }
   }
 
@@ -3360,6 +3417,10 @@ export class RemoteDesktopClient {
     this.signalingReconnectInFlight = false;
     this.signalingDisconnectedAt = null;
     this.pendingIceRestart = false;
+    this.offerInFlight = false;
+    this.iceRestartInFlight = false;
+    this.awaitingAnswer = false;
+    this.peerBaseConfig = null;
     this.releaseAll();
     this.clearHeldInputTimers();
     try { this.controlChannel?.close(); } catch { /* closed */ }

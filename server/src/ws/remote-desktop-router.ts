@@ -466,6 +466,9 @@ export class RemoteDesktopRouter {
   private auditWindowCount = 0;
   private admissionQueue: Promise<void> = Promise.resolve();
   private authorizationEpoch = 0;
+  private readonly socketDisconnectEpoch = new WeakMap<WebSocket, number>();
+  private resumeAttemptSeq = 0;
+  private readonly latestResumeSeqBySession = new Map<string, number>();
   private readonly routeRegistry: RemoteDesktopRouteRegistry;
   private counters: Omit<RemoteDesktopRouterStats, 'active' | 'controlling'> = {
     admitted: 0,
@@ -1283,10 +1286,22 @@ export class RemoteDesktopRouter {
 
     // Re-check durable account/share authority before moving the process-local
     // socket. A capability proves continuity, never continued permission.
+    const socketEpoch = this.socketDisconnectEpoch.get(socket) ?? 0;
+    const resumeSeq = ++this.resumeAttemptSeq;
+    this.latestResumeSeqBySession.set(route.sessionId, resumeSeq);
+
+    const canCommitResume = (): boolean => (
+      this.routesBySession.get(route.sessionId) === route
+      && !this.isSocketStale(socket, socketEpoch)
+      && this.latestResumeSeqBySession.get(route.sessionId) === resumeSeq
+      && (route.browserDetached || route.socket === socket)
+      && route.expiresAt > this.now()
+      && route.leaseExpiresAt > this.now()
+      && !route.daemonSuspended
+    );
+
     await this.renewLease(route);
-    if (this.routesBySession.get(route.sessionId) !== route
-      || route.leaseExpiresAt <= this.now()
-      || route.daemonSuspended) return false;
+    if (!canCommitResume()) return false;
 
     let iceAuthority: TurnIceServerAuthority;
     try {
@@ -1295,19 +1310,19 @@ export class RemoteDesktopRouter {
         routeMode: route.mode,
       });
     } catch {
-      this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INTERNAL_ERROR, true);
+      if (!this.isSocketStale(socket, socketEpoch)
+        && this.latestResumeSeqBySession.get(route.sessionId) === resumeSeq) {
+        this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INTERNAL_ERROR, true);
+      }
       return false;
     }
-    if (this.routesBySession.get(route.sessionId) !== route
-      || route.expiresAt <= this.now()
-      || route.leaseExpiresAt <= this.now()
-      || route.daemonSuspended
+    if (!canCommitResume()
       || route.daemonGeneration !== this.hooks.daemonGeneration()
       || !this.hooks.daemonAvailable()
-      || !this.hooks.daemonSupportsRemoteDesktop()
-      || (typeof socket.readyState === 'number' && socket.readyState !== 1)) {
+      || !this.hooks.daemonSupportsRemoteDesktop()) {
       return false;
     }
+    this.latestResumeSeqBySession.delete(route.sessionId);
 
     if (route.browserReconnectTimer) clearTimeout(route.browserReconnectTimer);
     route.browserReconnectTimer = null;
@@ -1655,6 +1670,7 @@ export class RemoteDesktopRouter {
   }
 
   dropSocket(socket: WebSocket): void {
+    this.socketDisconnectEpoch.set(socket, (this.socketDisconnectEpoch.get(socket) ?? 0) + 1);
     const wasActive = this.hasActiveSessions();
     this.startsBySocket.delete(socket);
     this.guestPrincipalBySocket.delete(socket);
@@ -1916,6 +1932,7 @@ export class RemoteDesktopRouter {
   }
 
   private async authorize(socket: WebSocket, userId: string, start: RemoteDesktopStart): Promise<void> {
+    const socketEpoch = this.socketDisconnectEpoch.get(socket) ?? 0;
     if (!this.consumeStartBudget(socket, userId)) {
       this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.SESSION_LIMIT, true);
       return;
@@ -1929,6 +1946,7 @@ export class RemoteDesktopRouter {
     if (this.machineRouteLimitReached(counts.total)
       || counts.userCount >= REMOTE_DESKTOP_LIMITS.MAX_PER_USER) {
       await this.evictDetachedRoutesForLimits(socket, userId);
+      if (this.isSocketStale(socket, socketEpoch)) return;
       counts = this.countActiveRoutes(socket, userId);
     }
     if (this.machineRouteLimitReached(counts.total)
@@ -2044,8 +2062,10 @@ export class RemoteDesktopRouter {
           this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.INTERNAL_ERROR, true);
           return;
         }
+        if (this.isSocketStale(socket, socketEpoch)) return;
         const authorizedAt = this.now();
         const accessError = await this.admissionError(snapshot.access, authorizedAt);
+        if (this.isSocketStale(socket, socketEpoch)) return;
         if (accessError) {
           this.reject(socket, start.requestId, accessError.error, accessError.retryable);
           return;
@@ -2062,6 +2082,7 @@ export class RemoteDesktopRouter {
         }
         if (this.machineRouteLimitReached(this.routesBySession.size)) {
           await this.evictDetachedRoutesForLimits(socket, userId);
+          if (this.isSocketStale(socket, socketEpoch)) return;
           if (snapshot.epoch !== this.authorizationEpoch) {
             continue;
           }
@@ -2085,9 +2106,12 @@ export class RemoteDesktopRouter {
             routeMode: attemptRouteMode,
           });
         } catch {
-          this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.INTERNAL_ERROR, true);
+          if (!this.isSocketStale(socket, socketEpoch)) {
+            this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.INTERNAL_ERROR, true);
+          }
           return;
         }
+        if (this.isSocketStale(socket, socketEpoch)) return;
         if (snapshot.epoch !== this.authorizationEpoch) {
           continue;
         }
@@ -2121,6 +2145,7 @@ export class RemoteDesktopRouter {
         let customRouteGeneration: number | undefined;
         if (this.hooks.allocateRouteGeneration) {
           const allocated = await this.allocateRouteGeneration(db).catch(() => null);
+          if (this.isSocketStale(socket, socketEpoch)) return;
           if (allocated === null) {
             this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.INTERNAL_ERROR, true);
             return;
@@ -2147,6 +2172,7 @@ export class RemoteDesktopRouter {
             now: authorizedAt,
           });
         } catch (error) {
+          if (this.isSocketStale(socket, socketEpoch)) return;
           if (error instanceof AccountAdmissionStaleError) {
             continue;
           }
@@ -2155,8 +2181,16 @@ export class RemoteDesktopRouter {
         }
 
         // ZERO awaits after admitAccountRoute commits unless closing a stale/invalidated route:
-        // synchronously fence against concurrent revoke/downgrade, daemon disconnect, expiry,
+        // synchronously fence against browser disconnect, concurrent revoke/downgrade, daemon disconnect, expiry,
         // duplicate requestId, or limit exhaustion before registering and sending PREPARE.
+        if (this.isSocketStale(socket, socketEpoch)) {
+          await this.routeRegistry.close(db, {
+            ...registryIdentity,
+            routeId: attemptSessionId,
+            now: this.now(),
+          }).catch(() => {});
+          return;
+        }
         if (snapshot.epoch !== this.authorizationEpoch) {
           await this.routeRegistry.close(db, {
             ...registryIdentity,
@@ -2297,8 +2331,10 @@ export class RemoteDesktopRouter {
       this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.INTERNAL_ERROR, true);
       return;
     }
+    if (this.isSocketStale(socket, socketEpoch)) return;
     const authorizedAt = this.now();
     const accessError = await this.admissionError(access, authorizedAt);
+    if (this.isSocketStale(socket, socketEpoch)) return;
     if (accessError) {
       this.reject(socket, start.requestId, accessError.error, accessError.retryable);
       return;
@@ -2313,6 +2349,7 @@ export class RemoteDesktopRouter {
     // starts cannot oversubscribe peer/encoder/TURN resources.
     if (this.machineRouteLimitReached(this.routesBySession.size)) {
       await this.evictDetachedRoutesForLimits(socket, userId);
+      if (this.isSocketStale(socket, socketEpoch)) return;
     }
     const postAccessCounts = this.countActiveRoutes(socket, userId);
     if (this.machineRouteLimitReached(postAccessCounts.total)
@@ -2333,9 +2370,12 @@ export class RemoteDesktopRouter {
         routeMode: fallbackRouteMode,
       });
     } catch {
-      this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.INTERNAL_ERROR, true);
+      if (!this.isSocketStale(socket, socketEpoch)) {
+        this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.INTERNAL_ERROR, true);
+      }
       return;
     }
+    if (this.isSocketStale(socket, socketEpoch)) return;
     if (generation !== this.hooks.daemonGeneration()
       || !this.hooks.daemonAvailable()
       || !this.hooks.daemonSupportsRemoteDesktop()) {
@@ -2360,6 +2400,7 @@ export class RemoteDesktopRouter {
       expiresAt,
     );
     const routeGeneration = await this.allocateRouteGeneration(db).catch(() => null);
+    if (this.isSocketStale(socket, socketEpoch)) return;
     if (routeGeneration === null) {
       this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.INTERNAL_ERROR, true);
       return;
@@ -2373,17 +2414,29 @@ export class RemoteDesktopRouter {
         now: authorizedAt,
       });
     } catch (error) {
-      rejectAdmissionError(error);
+      if (!this.isSocketStale(socket, socketEpoch)) {
+        rejectAdmissionError(error);
+      }
       return;
     }
-    // Allocation/reservation awaits may straddle a revoke. No PREPARE may borrow the earlier authorization.
+    // Allocation/reservation awaits may straddle browser disconnect or a revoke. No PREPARE may borrow the earlier authorization.
+    if (this.isSocketStale(socket, socketEpoch)) {
+      await this.routeRegistry.close(db, { ...registryIdentity, routeId: sessionId, now: this.now() }).catch(() => {});
+      return;
+    }
     try { snapshot = await this.refreshAccountAccess(db, userId, snapshot); }
     catch { snapshot = { ...snapshot, access: null }; }
+    if (this.isSocketStale(socket, socketEpoch)) {
+      await this.routeRegistry.close(db, { ...registryIdentity, routeId: sessionId, now: this.now() }).catch(() => {});
+      return;
+    }
     access = snapshot.access;
     const changedAccessError = await this.admissionError(access, this.now());
-    if (changedAccessError) {
+    if (changedAccessError || this.isSocketStale(socket, socketEpoch)) {
       await this.routeRegistry.close(db, { ...registryIdentity, routeId: sessionId, now: this.now() }).catch(() => {});
-      this.reject(socket, start.requestId, changedAccessError.error, changedAccessError.retryable);
+      if (changedAccessError && !this.isSocketStale(socket, socketEpoch)) {
+        this.reject(socket, start.requestId, changedAccessError.error, changedAccessError.retryable);
+      }
       return;
     }
     const route = buildAccountRoute({
@@ -2415,11 +2468,21 @@ export class RemoteDesktopRouter {
       return;
     }
 
-    // Revalidation may have removed this pending route while activate awaited PG. Never resurrect it.
+    // Revalidation may have removed this pending route or disconnected browser while activate awaited PG. Never resurrect it.
     if (this.routesBySession.get(sessionId) !== route) return;
+    if (this.isSocketStale(socket, socketEpoch)) {
+      void this.closeRegisteredRoute(route);
+      this.deleteRoute(route, false, 'browser_disconnected');
+      return;
+    }
     try { snapshot = await this.refreshAccountAccess(db, userId, snapshot); }
     catch { snapshot = { ...snapshot, access: null }; }
     if (this.routesBySession.get(sessionId) !== route) return;
+    if (this.isSocketStale(socket, socketEpoch)) {
+      void this.closeRegisteredRoute(route);
+      this.deleteRoute(route, false, 'browser_disconnected');
+      return;
+    }
     const terminalReason = await this.revalidationFailure(snapshot.access);
     if (terminalReason) { this.failRoute(route, terminalReason, true); return; }
     // Re-check route ownership, controlled runtime readiness, share expiry, daemon and lifetime after async presence wait.
@@ -2491,7 +2554,8 @@ export class RemoteDesktopRouter {
     pending: PendingGuestAdmission,
     start: RemoteDesktopStart,
   ): Promise<void> {
-    if (this.pendingGuestBySocket.get(socket) !== pending) {
+    const socketEpoch = this.socketDisconnectEpoch.get(socket) ?? 0;
+    if (this.pendingGuestBySocket.get(socket) !== pending || this.isSocketStale(socket, socketEpoch)) {
       this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.ACCESS_DENIED, false);
       return;
     }
@@ -2593,6 +2657,7 @@ export class RemoteDesktopRouter {
       return;
     }
     if (this.pendingGuestBySocket.get(socket) !== pending
+      || this.isSocketStale(socket, socketEpoch)
       || generation !== this.hooks.daemonGeneration()
       || !this.hooks.daemonAvailable()
       || !this.hooks.daemonSupportsRemoteDesktop()) {
@@ -2647,6 +2712,11 @@ export class RemoteDesktopRouter {
       return;
     }
     if (this.routesBySession.get(route.sessionId) !== route) return;
+    if (this.isSocketStale(socket, socketEpoch)) {
+      void this.closeRegisteredRoute(route);
+      this.deleteRoute(route, false, 'browser_disconnected');
+      return;
+    }
     if (generation !== this.hooks.daemonGeneration()
       || !this.hooks.daemonAvailable()
       || !this.hooks.daemonSupportsRemoteDesktop()) {
@@ -3414,6 +3484,7 @@ export class RemoteDesktopRouter {
     clearTimeout(route.absoluteTimer);
     clearTimeout(route.leaseTimer);
     clearInterval(route.renewalTimer);
+    this.latestResumeSeqBySession.delete(route.sessionId);
     this.routesBySession.delete(route.sessionId);
     if (this.sessionByRequest.get(route.requestId) === route.sessionId) {
       this.sessionByRequest.delete(route.requestId);
@@ -3579,6 +3650,11 @@ export class RemoteDesktopRouter {
     } catch {
       // Telemetry is best-effort and must never break route lifecycle handling.
     }
+  }
+
+  private isSocketStale(socket: WebSocket, entryEpoch: number): boolean {
+    return (this.socketDisconnectEpoch.get(socket) ?? 0) !== entryEpoch
+      || (typeof socket.readyState === 'number' && socket.readyState !== 1);
   }
 
   private now(): number {

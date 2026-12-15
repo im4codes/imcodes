@@ -155,6 +155,17 @@ class FakePeer extends EventTarget {
   offerOptions: Array<RTCOfferOptions | undefined> = [];
   configuration: RTCConfiguration = {};
   configurationUpdates: RTCConfiguration[] = [];
+  private readonly enforceImmutableConfig: boolean;
+
+  constructor(initialConfiguration?: RTCConfiguration) {
+    super();
+    if (initialConfiguration !== undefined) {
+      this.configuration = { ...initialConfiguration };
+      this.enforceImmutableConfig = true;
+    } else {
+      this.enforceImmutableConfig = false;
+    }
+  }
 
   lastTransceiverReceiver: { jitterBufferTarget?: number; playoutDelayHint?: number } = {};
   transceiverReceiversByKind: Record<string, { jitterBufferTarget?: number; playoutDelayHint?: number }> = {};
@@ -180,10 +191,14 @@ class FakePeer extends EventTarget {
   }
   async setLocalDescription(value: RTCSessionDescriptionInit): Promise<void> {
     this.localDescription = value as RTCSessionDescription;
+    if (value.type === 'offer') this.signalingState = 'have-local-offer';
+    else if (value.type === 'answer') this.signalingState = 'stable';
   }
   async setRemoteDescription(value: RTCSessionDescriptionInit): Promise<void> {
     if (this.failRemoteDescription) throw new DOMException('invalid answer', 'OperationError');
     this.remoteDescription = value as RTCSessionDescription;
+    if (value.type === 'answer') this.signalingState = 'stable';
+    else if (value.type === 'offer') this.signalingState = 'have-remote-offer';
   }
   failNextIceCandidate = false;
   async addIceCandidate(value: RTCIceCandidateInit): Promise<void> {
@@ -202,6 +217,15 @@ class FakePeer extends EventTarget {
   }
   getConfiguration(): RTCConfiguration { return this.configuration; }
   setConfiguration(configuration: RTCConfiguration): void {
+    if (this.enforceImmutableConfig) {
+      if (configuration.bundlePolicy !== this.configuration.bundlePolicy) {
+        throw new DOMException('Cannot modify bundlePolicy after construction', 'InvalidModificationError');
+      }
+      if (this.configuration.iceCandidatePoolSize !== undefined
+        && configuration.iceCandidatePoolSize !== this.configuration.iceCandidatePoolSize) {
+        throw new DOMException('Cannot modify iceCandidatePoolSize after construction', 'InvalidModificationError');
+      }
+    }
     this.configuration = configuration;
     this.configurationUpdates.push(configuration);
   }
@@ -284,8 +308,8 @@ describe('RemoteDesktopClient', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
       isDocumentVisible: () => true,
@@ -376,8 +400,8 @@ describe('RemoteDesktopClient', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
     });
@@ -649,8 +673,8 @@ describe('RemoteDesktopClient', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
       requestAnimationFrame: (callback) => {
@@ -1367,8 +1391,8 @@ describe('RemoteDesktopClient', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
     });
@@ -1442,8 +1466,8 @@ describe('RemoteDesktopClient', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
     });
@@ -1505,8 +1529,8 @@ describe('RemoteDesktopClient', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
     });
@@ -1629,8 +1653,8 @@ describe('RemoteDesktopClient', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
       now: () => now,
@@ -1761,8 +1785,8 @@ describe('RemoteDesktopClient', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
       now: () => now,
@@ -1896,8 +1920,8 @@ describe('RemoteDesktopClient', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
       now: () => now,
@@ -1967,8 +1991,8 @@ describe('RemoteDesktopClient', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
       now: () => now,
@@ -2050,8 +2074,8 @@ describe('RemoteDesktopClient', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
       now: () => now,
@@ -2118,8 +2142,8 @@ describe('RemoteDesktopClient', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
       now: () => now,
@@ -2207,8 +2231,8 @@ describe('RemoteDesktopClient', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
       now: () => now,
@@ -2275,8 +2299,8 @@ describe('RemoteDesktopClient', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
     });
@@ -2365,8 +2389,8 @@ describe('RemoteDesktopClient', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
       now: () => now,
@@ -2483,8 +2507,8 @@ describe('RemoteDesktopClient', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
     });
@@ -2531,8 +2555,8 @@ describe('RemoteDesktopClient', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
     });
@@ -2589,8 +2613,8 @@ describe('RemoteDesktopClient', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
     });
@@ -2658,8 +2682,8 @@ describe('RemoteDesktopClient', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
     });
@@ -2714,8 +2738,8 @@ describe('RemoteDesktopClient', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
       now: () => now,
@@ -3020,8 +3044,8 @@ describe('RemoteDesktopClient', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
       now: () => now,
@@ -3119,8 +3143,8 @@ describe('RemoteDesktopClient', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
       now: () => now,
@@ -3220,8 +3244,8 @@ describe('RemoteDesktopClient', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
       now: () => now,
@@ -3323,8 +3347,8 @@ describe('RemoteDesktopClient translated shortcuts and paste', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
       requestAnimationFrame: () => 1,
@@ -4170,8 +4194,8 @@ describe('remote desktop transport traffic', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
     });
@@ -4554,8 +4578,8 @@ describe('remote desktop transport traffic', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
     });
@@ -4670,8 +4694,8 @@ describe('remote desktop transport traffic', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
     });
@@ -5066,8 +5090,8 @@ describe('remote desktop transport traffic', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
       now: () => now,
@@ -5626,8 +5650,8 @@ describe('remote desktop transport traffic', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
     });
@@ -5745,8 +5769,8 @@ describe('remote desktop transport traffic', () => {
         queueMicrotask(() => socket.open());
         return socket as unknown as WebSocket;
       },
-      createPeer: () => {
-        peer = new FakePeer();
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
         return peer as unknown as RTCPeerConnection;
       },
     });
@@ -5806,6 +5830,8 @@ describe('remote desktop transport traffic', () => {
       });
       expect(peer.configurationUpdates).toHaveLength(1);
       expect(peer.configurationUpdates[0]).toEqual({
+        bundlePolicy: 'max-bundle',
+        iceCandidatePoolSize: 2,
         iceServers: [
           { urls: 'stun:stun.example.test:3478' },
           { urls: ['turn:new-relay.example.test:3478?transport=udp'], username: 'u1', credential: 'p1' },
@@ -5850,6 +5876,123 @@ describe('remote desktop transport traffic', () => {
       client.stop(REMOTE_DESKTOP_STOP_ORIGIN.USER_CLOSE);
     } finally {
       clearRemoteDesktopBrowserDiagnostics('ice-update-mac');
+    }
+  });
+
+  it('preserves fallback peer config without iceCandidatePoolSize across ICE_SERVERS_UPDATE and RESUMED, and avoids concurrent offers while coalescing restarts cleanly', async () => {
+    clearRemoteDesktopBrowserDiagnostics('ice-coalesce-mac');
+    let socket!: FakeSocket;
+    let peer!: FakePeer;
+    let lastSnapshot: ReturnType<RemoteDesktopClient['current']> | null = null;
+    let createPeerAttempt = 0;
+
+    const client = new RemoteDesktopClient('ice-coalesce-mac', {
+      onSnapshot: (snap) => { lastSnapshot = snap; },
+    }, {
+      fetchTicket: async () => 'ticket-ice-coalesce',
+      createSocket: () => {
+        socket = new FakeSocket();
+        queueMicrotask(() => socket.open());
+        return socket as unknown as WebSocket;
+      },
+      createPeer: (configuration) => {
+        createPeerAttempt += 1;
+        if (createPeerAttempt === 1 && configuration.iceCandidatePoolSize !== undefined) {
+          throw new DOMException('pool unsupported', 'NotSupportedError');
+        }
+        peer = new FakePeer(configuration);
+        return peer as unknown as RTCPeerConnection;
+      },
+    });
+
+    try {
+      await client.start();
+      const startMsg = JSON.parse(socket.sent[0]!) as { requestId: string };
+      const auth = {
+        requestId: startMsg.requestId,
+        sessionId: 'session_ice_coalesce',
+        capability: 'h'.repeat(43),
+      };
+      socket.receive({
+        type: REMOTE_DESKTOP_MSG.AUTHORIZED,
+        ...auth,
+        expiresAt: Date.now() + 120_000,
+        leaseExpiresAt: Date.now() + 60_000,
+        daemonGeneration: 1,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 1,
+        iceServers: ['stun:stun.example.test:3478'],
+        serverTime: Date.now(),
+      });
+      await vi.waitFor(() => expect(peer).toBeDefined());
+      await vi.waitFor(() => expect(socket.sent.map((raw) => JSON.parse(raw).type)).toContain(REMOTE_DESKTOP_MSG.OFFER));
+      expect(peer.offerOptions).toHaveLength(1);
+
+      // Delay ANSWER #1: ICE_SERVERS_UPDATE(restartIce: true) during initial negotiation MUST NOT send a colliding Offer.
+      socket.receive({
+        type: REMOTE_DESKTOP_MSG.ICE_SERVERS_UPDATE,
+        ...auth,
+        iceServers: ['stun:init-update.example.test:3478'],
+        restartIce: true,
+      });
+      expect(peer.configurationUpdates).toHaveLength(1);
+      expect(peer.configurationUpdates[0]).toEqual({
+        bundlePolicy: 'max-bundle',
+        iceServers: [{ urls: 'stun:init-update.example.test:3478' }],
+      });
+      expect(peer.offerOptions).toHaveLength(1);
+
+      // Deliver ANSWER #1: triggers the deferred ICE restart cleanly once signalingState becomes stable.
+      socket.receive({ type: REMOTE_DESKTOP_MSG.ANSWER, ...auth, sdp: 'v=0\r\n' });
+      const countOffersSent = () => socket.sent.filter((raw) => JSON.parse(raw).type === REMOTE_DESKTOP_MSG.OFFER).length;
+      await vi.waitFor(() => expect(countOffersSent()).toBe(2));
+      expect(peer.offerOptions).toHaveLength(2);
+      expect(peer.offerOptions[1]).toEqual({ iceRestart: true });
+
+      // Answer #2 arrives while connected, keeping connectionState === 'connected' throughout.
+      peer.connect();
+      socket.receive({ type: REMOTE_DESKTOP_MSG.ANSWER, ...auth, sdp: 'v=0\r\n' });
+      await vi.waitFor(() => expect(peer.signalingState).toBe('stable'));
+
+      // Fire restart A and wait until Offer #3 is actually sent over signaling (awaitingAnswer === true).
+      socket.receive({
+        type: REMOTE_DESKTOP_MSG.ICE_SERVERS_UPDATE,
+        ...auth,
+        iceServers: [{ urls: ['turn:relay-a.example.test:3478?transport=udp'], username: 'a', credential: 'a' }],
+        restartIce: true,
+      });
+      await vi.waitFor(() => expect(countOffersSent()).toBe(3));
+      expect(peer.offerOptions).toHaveLength(3);
+
+      // While awaiting Answer A, fire consecutive B and C updates (NO RESUMED!).
+      socket.receive({
+        type: REMOTE_DESKTOP_MSG.ICE_SERVERS_UPDATE,
+        ...auth,
+        iceServers: [{ urls: ['turn:relay-b.example.test:3478?transport=udp'], username: 'b', credential: 'b' }],
+        restartIce: true,
+      });
+      socket.receive({
+        type: REMOTE_DESKTOP_MSG.ICE_SERVERS_UPDATE,
+        ...auth,
+        iceServers: [{ urls: ['turn:relay-c.example.test:3478?transport=udp'], username: 'c', credential: 'c' }],
+        restartIce: true,
+      });
+      expect(countOffersSent()).toBe(3);
+      expect(peer.configurationUpdates.at(-1)).toEqual({
+        bundlePolicy: 'max-bundle',
+        iceServers: [{ urls: ['turn:relay-c.example.test:3478?transport=udp'], username: 'c', credential: 'c' }],
+      });
+
+      // Answer A resolves while peer stays 'connected' (no connectionstatechange edge) -> must coalesce B+C into Offer #4.
+      socket.receive({ type: REMOTE_DESKTOP_MSG.ANSWER, ...auth, sdp: 'v=0\r\n' });
+      await vi.waitFor(() => expect(countOffersSent()).toBe(4));
+      expect(peer.offerOptions).toHaveLength(4);
+      expect(peer.offerOptions[3]).toEqual({ iceRestart: true });
+      expect(lastSnapshot?.reconnectCount).toBe(3);
+
+      client.stop(REMOTE_DESKTOP_STOP_ORIGIN.USER_CLOSE);
+    } finally {
+      clearRemoteDesktopBrowserDiagnostics('ice-coalesce-mac');
     }
   });
 });
