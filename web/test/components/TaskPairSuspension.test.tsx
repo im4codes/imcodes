@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { act, cleanup, render } from '@testing-library/preact';
+import { act, cleanup, fireEvent, render } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { TaskPairStatusPanel } from '../../src/components/TaskPairStatusPanel.js';
 import { projectPairScheduling, type TaskPairScheduling } from '@shared/task-pair-suspension.js';
@@ -24,6 +24,8 @@ describe('durable Pair wait presentation', () => {
   it('terminal lifecycle wins over retained suspension metadata', () => {
     (window as W).__imcodesTaskPairSnapshot = { tasks: [row(scheduling, 'done')] };
     const view = render(<TaskPairStatusPanel events={[]} serverId="source" />);
+    expect(view.container.querySelector('.task-pair-status-panel')?.classList.contains('is-collapsed')).toBe(true);
+    fireEvent.click(view.container.querySelector('.task-pair-status-toggle') as HTMLElement);
     expect(view.getByText('taskPair.status.done')).toBeTruthy(); expect(view.queryByText('taskPair.status.paused')).toBeNull();
   });
   it('resuming does not display stale pause note or blocker panel', () => {
