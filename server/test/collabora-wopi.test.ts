@@ -575,6 +575,94 @@ describe('Shared Office Engine selector', () => {
     };
     expect(resolveCollaboraUrls(envDistinctCustom, 'https://alt.example.org').publicUrl).toBe('https://docs.example.net/collabora');
   });
+
+  it('rewrites cached primary-origin Collabora discovery URLs across primary, allowed alternate, and unlisted origins without duplicating prefixes', async () => {
+    clearCollaboraDiscoveryCache();
+    const discoveryXml = `<?xml version="1.0" encoding="utf-8"?>
+<wopi-discovery>
+  <net-zone name="external-https">
+    <app name="wordprocessing">
+      <action ext="docx" name="edit" urlsrc="https://primary.example.org/office/browser/v/cool.html?x=1"/>
+    </app>
+  </net-zone>
+</wopi-discovery>`;
+    const fetchMock = vi.fn(async () => new Response(discoveryXml, { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const envConfig = {
+        SERVER_URL: 'https://primary.example.org',
+        ALLOWED_ORIGINS: 'https://second.example.org',
+        COLLABORA_PUBLIC_URL: 'https://primary.example.org/office',
+        COLLABORA_INTERNAL_URL: 'http://collabora.internal:9980',
+        COLLABORA_WOPI_HOST_URL: 'http://127.0.0.1:19139',
+      };
+
+      await expect(
+        getCollaboraDiscoveryActionUrl(envConfig, 'docx', 'edit', { requestOrigin: 'https://primary.example.org' }),
+      ).resolves.toEqual({
+        status: 'ok',
+        actionUrl: 'https://primary.example.org/office/browser/v/cool.html?x=1',
+        resolvedMode: 'edit',
+      });
+
+      await expect(
+        getCollaboraDiscoveryActionUrl(envConfig, 'docx', 'edit', { requestOrigin: 'https://second.example.org' }),
+      ).resolves.toEqual({
+        status: 'ok',
+        actionUrl: 'https://second.example.org/office/browser/v/cool.html?x=1',
+        resolvedMode: 'edit',
+      });
+
+      await expect(
+        getCollaboraDiscoveryActionUrl(envConfig, 'docx', 'edit', { requestOrigin: 'https://unlisted.example.com' }),
+      ).resolves.toEqual({
+        status: 'ok',
+        actionUrl: 'https://primary.example.org/office/browser/v/cool.html?x=1',
+        resolvedMode: 'edit',
+      });
+
+      // Distinct external COLLABORA_PUBLIC_URL remains untouched even for allowed alternate requestOrigin
+      clearCollaboraDiscoveryCache();
+      const externalEnv = {
+        ...envConfig,
+        COLLABORA_PUBLIC_URL: 'https://docs.example.net/office',
+      };
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () =>
+          new Response(
+            `<?xml version="1.0" encoding="utf-8"?><wopi-discovery><net-zone name="external-https"><app name="wordprocessing"><action ext="docx" name="edit" urlsrc="https://docs.example.net/office/browser/v/cool.html?x=1"/></app></net-zone></wopi-discovery>`,
+            { status: 200 },
+          ),
+        ),
+      );
+      await expect(
+        getCollaboraDiscoveryActionUrl(externalEnv, 'docx', 'edit', { requestOrigin: 'https://second.example.org' }),
+      ).resolves.toEqual({
+        status: 'ok',
+        actionUrl: 'https://docs.example.net/office/browser/v/cool.html?x=1',
+        resolvedMode: 'edit',
+      });
+
+      // Unrelated evil discovery origin still fails closed cleanly
+      clearCollaboraDiscoveryCache();
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () =>
+          new Response(
+            `<?xml version="1.0" encoding="utf-8"?><wopi-discovery><net-zone name="external-https"><app name="wordprocessing"><action ext="docx" name="edit" urlsrc="https://evil.example.com/office/browser/v/cool.html?x=1"/></app></net-zone></wopi-discovery>`,
+            { status: 200 },
+          ),
+        ),
+      );
+      await expect(
+        getCollaboraDiscoveryActionUrl(envConfig, 'docx', 'edit', { requestOrigin: 'https://second.example.org' }),
+      ).resolves.toEqual({ status: 'unavailable' });
+    } finally {
+      vi.unstubAllGlobals();
+      clearCollaboraDiscoveryCache();
+    }
+  });
 });
 
 describe('Collabora Discovery, Security & WOPI Lock Manager', () => {

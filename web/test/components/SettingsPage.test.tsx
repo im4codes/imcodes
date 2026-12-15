@@ -493,7 +493,7 @@ describe('SettingsPage', () => {
         displayName="Alice"
         username="alice"
         hasPassword
-        serverUrl="https://app.im.codes"
+        serverUrl="https://app.example.test"
         initialTab="security"
         onBack={vi.fn()}
         onDisplayNameChanged={vi.fn()}
@@ -524,7 +524,7 @@ describe('SettingsPage', () => {
           displayName="Alice"
           username="alice"
           hasPassword
-          serverUrl="https://app.im.codes"
+          serverUrl="https://app.example.test"
           activeUserId="u-1"
           initialTab="security"
           onBack={vi.fn()}
@@ -538,7 +538,7 @@ describe('SettingsPage', () => {
       expect(changePwHeading.compareDocumentPosition(extSlot) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
       expect(extSlot.compareDocumentPosition(passkeyHeading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
       expect(receivedProps[0]).toMatchObject({
-        serverUrl: 'https://app.im.codes',
+        serverUrl: 'https://app.example.test',
         username: 'alice',
         displayName: 'Alice',
         email: null,

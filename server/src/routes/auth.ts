@@ -227,6 +227,7 @@ export interface IssueUserAuthSessionOptions {
   apiKeyLabel?: string;
   now?: number;
   setCookies?: boolean;
+  sessionCookieMaxAgeSeconds?: number;
 }
 
 export interface IssuedUserAuthSession {
@@ -296,7 +297,7 @@ export async function issueUserAuthSession(
       secure: isSecure,
       sameSite: 'Lax',
       path: '/',
-      maxAge: 4 * 3600,
+      maxAge: options.sessionCookieMaxAgeSeconds ?? 4 * 3600,
     });
     setCookie(c, 'rcc_refresh', refreshRaw, {
       httpOnly: true,
@@ -1466,6 +1467,7 @@ authRoutes.post('/password/register', async (c) => {
     native,
     apiKeyLabel: 'native-password-register',
     now,
+    sessionCookieMaxAgeSeconds: 15 * 60,
   });
 
   return c.json({
@@ -1604,6 +1606,7 @@ authRoutes.post('/password/login', async (c) => {
         sessionsValidAfter: Number(lockedUser.sessions_valid_after ?? 0) || 0,
         apiKeyLabel: 'native-password-login',
         setCookies: false,
+        sessionCookieMaxAgeSeconds: 4 * 3600,
       });
       return { ok: true as const, session, passwordMustChange, deferredNative };
     });

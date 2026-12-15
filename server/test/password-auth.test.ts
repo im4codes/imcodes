@@ -258,6 +258,10 @@ function makeEnv(db?: Database): Env {
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
+afterEach(() => {
+  __setLoadedEnterpriseServerPluginForTests(null);
+});
+
 describe('Password authentication', () => {
   let db: Database;
   let app: ReturnType<typeof buildApp>;
@@ -269,10 +273,6 @@ describe('Password authentication', () => {
     app = buildApp(env);
     // Seed a test user with password
     await seedPasswordUser(db, 'user1', 'admin', 'imcodes', true);
-  });
-
-  afterEach(() => {
-    __setLoadedEnterpriseServerPluginForTests(null);
   });
 
   it('logs in with correct username and password', async () => {
@@ -529,6 +529,8 @@ describe('Password registration', () => {
     expect(res.status).toBe(200);
     const body = await res.json() as { ok: boolean };
     expect(body.ok).toBe(true);
+    const registerSessionCookie = res.headers.getSetCookie().find((c) => c.startsWith('rcc_session='));
+    expect(registerSessionCookie).toContain('Max-Age=900');
 
     // Verify login works with the registered credentials
     const loginRes = await app.request('/api/auth/password/login', {
@@ -537,6 +539,8 @@ describe('Password registration', () => {
       body: JSON.stringify({ username: 'alice', password: 'Alice123!' }),
     });
     expect(loginRes.status).toBe(200);
+    const loginSessionCookie = loginRes.headers.getSetCookie().find((c) => c.startsWith('rcc_session='));
+    expect(loginSessionCookie).toContain('Max-Age=14400');
   });
 
   it('rejects duplicate username', async () => {

@@ -494,6 +494,7 @@ export function rewriteCollaboraActionUrl(
   rawUrlSrc: string,
   publicUrl: string,
   internalUrl?: string,
+  extraAllowedOrigins?: Iterable<string>,
 ): string | null {
   const authorityEnd = rawUrlSrc.indexOf('://');
   const afterScheme = authorityEnd >= 0 ? rawUrlSrc.slice(authorityEnd + 3) : rawUrlSrc;
@@ -531,6 +532,19 @@ export function rewriteCollaboraActionUrl(
   const allowedOrigins = new Set<string>([pub.origin]);
   if (internal && (internal.protocol === 'http:' || internal.protocol === 'https:')) {
     allowedOrigins.add(internal.origin);
+  }
+  if (extraAllowedOrigins) {
+    for (const candidate of extraAllowedOrigins) {
+      if (!candidate?.trim()) continue;
+      try {
+        const parsed = new URL(candidate);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          allowedOrigins.add(parsed.origin);
+        }
+      } catch {
+        // Ignore unparseable candidate origin entries.
+      }
+    }
   }
   if (!allowedOrigins.has(raw.origin)) {
     return null;
@@ -724,8 +738,9 @@ export async function getCollaboraDiscoveryActionUrl(
   if (!rawActionUrl) {
     return { status: 'unsupported' };
   }
+  const baseUrls = resolveCollaboraUrls(env);
   const { publicUrl, internalUrl } = resolveCollaboraUrls(env, options?.requestOrigin);
-  const rewritten = rewriteCollaboraActionUrl(rawActionUrl, publicUrl, internalUrl);
+  const rewritten = rewriteCollaboraActionUrl(rawActionUrl, publicUrl, internalUrl, [baseUrls.publicUrl]);
   if (!rewritten) {
     return { status: 'unavailable' };
   }
