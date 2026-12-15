@@ -8,7 +8,8 @@
  * - Preserved origin-based alignment: human right, agent full-width stretch, system left
  * - Preserved user states: pending, queued, failed retry
  */
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { cleanup, render } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -190,7 +191,13 @@ describe('Human user message right-alignment in virtualized and non-virtualized 
     expect(css).toMatch(/\.chat-path-badge-index\s*\{[^}]*flex-shrink:\s*0;/);
     expect(css).toMatch(/\.chat-path-actions-badge\s+\.chat-path-link\s*\{[^}]*flex:\s*0 1 auto;[^}]*min-width:\s*0;[^}]*text-overflow:\s*ellipsis;/);
     expect(css).toMatch(/\.chat-path-actions-badge\s+\.chat-dl-btn\s*\{[^}]*flex-shrink:\s*0;/);
-    expect(css).toMatch(/@media\s*\(min-width:\s*720px\)\s*\{[^}]*\.chat-user\.chat-user-origin-user\s+\.chat-user-message-fold\.has-split-layout\s+\.chat-user-split-layout\s*\{[^}]*flex-direction:\s*row;/);
+    expect(css).toMatch(/\.chat-user\.chat-user-origin-user\s+\.chat-user-message-fold\.has-split-layout\s+\.chat-user-split-layout\s*\{[^}]*flex-direction:\s*row;[^}]*align-items:\s*flex-start;/);
+    expect(css).toMatch(/\.chat-user\.chat-user-origin-user\s+\.chat-user-message-fold\.has-split-layout\s+\.chat-user-media-pane\s*\{[^}]*flex:\s*0 0 auto;[^}]*max-width:\s*min\(140px,\s*40vw\);/);
+    expect(css).toMatch(/\.chat-user\.chat-user-origin-user\s+\.chat-user-message-fold\.has-split-layout\s+\.chat-user-text-pane\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-width:\s*0;/);
+    expect(css).toMatch(/\.chat-user-text-pane\s*\{[^}]*white-space:\s*pre-wrap;[^}]*word-break:\s*break-word;[^}]*overflow-wrap:\s*anywhere;/);
+    expect(css).toMatch(/\.chat-user-message-fold\.has-split-layout\s+\.chat-user-text-pane\.is-folded[\s\S]*?max-height:\s*calc\(1\.45em \* 10\);/);
+    expect(css).toMatch(/\.chat-user-message-fold\.has-split-layout\s+\.chat-user-text-pane\.is-folded::after\s*\{/);
+    expect(css).toMatch(/@media\s*\(min-width:\s*720px\)\s*\{[\s\S]*?\.chat-user\.chat-user-origin-user\s+\.chat-user-message-fold\.has-split-layout\s+\.chat-user-media-pane\s*\{[^}]*max-width:\s*min\(360px,\s*44%\);/);
     expect(css).toMatch(/\.chat-user-attachments\s*\{[^}]*display:\s*flex;[^}]*flex-wrap:\s*wrap;/);
     expect(css).toMatch(/\.chat-user\.chat-user-origin-user\s+\.chat-local-image-preview\s*\{[^}]*display:\s*inline-flex;[^}]*max-width:\s*min\(260px,\s*100%\);/);
     expect(css).toMatch(/\.chat-user\.chat-user-origin-user\s+\.chat-user-message-fold\.has-multi-images\s+\.chat-local-image-preview\s*\{[^}]*max-width:\s*min\(210px,\s*100%\);/);
@@ -281,12 +288,15 @@ describe('Human user message right-alignment in virtualized and non-virtualized 
     expect(userBubbles[2].querySelectorAll('.chat-user-media-pane .chat-local-image-preview')).toHaveLength(2);
     expect(Array.from(userBubbles[2].querySelectorAll('.chat-local-image-preview-caption .chat-path-link')).map((el) => el.textContent)).toEqual(['only1.png', 'only2.png']);
 
-    // 4. Unified 10-line fold threshold: 14 lines with image folds cleanly, short 3-line message stays unfolded
+    // 4. Unified 10-line fold threshold: 14 lines with image folds ONLY text pane cleanly, short 3-line message stays unfolded
     const fourteenLinesFold = userBubbles[3].querySelector('.chat-user-message-fold');
     expect(fourteenLinesFold?.classList.contains('is-foldable')).toBe(true);
     expect(fourteenLinesFold?.classList.contains('is-folded')).toBe(true);
+    expect(fourteenLinesFold?.querySelector('.chat-user-message-fold-content')?.classList.contains('is-folded')).toBe(false);
+    expect(fourteenLinesFold?.querySelector('.chat-user-text-pane')?.classList.contains('is-folded')).toBe(true);
     const shortLinesFold = userBubbles[4].querySelector('.chat-user-message-fold');
     expect(shortLinesFold?.classList.contains('is-foldable')).toBe(false);
+    expect(shortLinesFold?.querySelector('.chat-user-text-pane')?.textContent).toBe('line-1\nline-2');
 
     // 5. Incoming agent & system bubbles remain untouched (no basename badge collapse)
     const agentBubble = container.querySelector('.chat-user.chat-user-origin-agent');
@@ -496,5 +506,254 @@ describe('Human user message right-alignment in virtualized and non-virtualized 
     expect(guardBubble.querySelectorAll('.chat-path-actions-badge')).toHaveLength(0);
     expect(guardBubble.textContent).toContain('#1:(console.log)');
     expect(guardBubble.textContent).toContain('#2:(google.com)');
+  });
+
+  it('keeps short text beside a tall image unfolded even after async image height growth, while folding genuinely long right-pane text', async () => {
+    const { act, fireEvent, screen } = await import('@testing-library/preact');
+    const ws = {
+      fsReadFile: vi.fn(() => 'read-image-preview'),
+      onMessage: vi.fn(() => () => undefined),
+    };
+
+    let mediaScrollHeight = 260;
+    let textScrollHeight = 40;
+    const observers = new Set<ResizeObserverCallback>();
+    const originalResizeObserver = globalThis.ResizeObserver;
+    const originalGetComputedStyle = window.getComputedStyle.bind(window);
+    const scrollHeightSpy = vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockImplementation(function () {
+      if (this.classList.contains('chat-user-text-pane')) return textScrollHeight;
+      if (this.classList.contains('chat-user-message-fold-content')) return Math.max(mediaScrollHeight, textScrollHeight);
+      if (this.classList.contains('chat-user-media-pane')) return mediaScrollHeight;
+      return 0;
+    });
+    const computedStyleSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation((element, pseudoElement) => {
+      const style = originalGetComputedStyle(element, pseudoElement);
+      if (!element.classList.contains('chat-user-text-pane') && !element.classList.contains('chat-user-message-fold-content')) {
+        return style;
+      }
+      return new Proxy(style, {
+        get(target, property, receiver) {
+          if (property === 'lineHeight') return '20px';
+          if (property === 'fontSize') return '14px';
+          const value = Reflect.get(target, property, receiver);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+    });
+    class MockResizeObserver {
+      private cb: ResizeObserverCallback;
+      constructor(cb: ResizeObserverCallback) {
+        this.cb = cb;
+        observers.add(cb);
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {
+        observers.delete(this.cb);
+      }
+    }
+    Object.defineProperty(globalThis, 'ResizeObserver', {
+      configurable: true,
+      writable: true,
+      value: MockResizeObserver,
+    });
+
+    try {
+      const shortEvents = [
+        makeMessage({ text: '#1:(/Users/dev/.imcodes/uploads/a/tall-shot.png)\n升级完又报错了吗？\n看一下这个' }),
+        makeMessage({
+          text: `#1:(/Users/dev/.imcodes/uploads/a/ten.png)\n${Array.from({ length: 10 }, (_, i) => `ten-${i + 1}`).join('\n')}`,
+        }),
+      ];
+      const { container, unmount } = render(
+        <ChatView
+          events={shortEvents}
+          loading={false}
+          hasOlderHistory={false}
+          sessionId="s_split_fold_short"
+          serverId="srv-1"
+          ws={ws as any}
+          onPreviewFile={vi.fn()}
+        />,
+      );
+
+      const bubbles = container.querySelectorAll('.chat-user.chat-user-origin-user');
+      expect(bubbles).toHaveLength(2);
+      // Counterexample: fold-content scrollHeight is 260 (> 200.5) due to image height,
+      // yet text-pane is only 40 (2 lines) so both messages stay unfolded with zero toggle button.
+      expect(bubbles[0].querySelector('.chat-user-message-fold')?.classList.contains('is-foldable')).toBe(false);
+      expect(bubbles[0].querySelector('.chat-user-text-pane')?.classList.contains('is-folded')).toBe(false);
+      expect(bubbles[0].querySelector('.chat-user-text-pane')?.textContent).toBe('升级完又报错了吗？\n看一下这个');
+      // 10 lines of text after #1:(...) is NOT prematurely counted as 11 lines.
+      expect(bubbles[1].querySelector('.chat-user-message-fold')?.classList.contains('is-foldable')).toBe(false);
+      expect(screen.queryByRole('button', { name: 'chat.user_message_expand' })).toBeNull();
+
+      // Simulate async image finish load increasing media height further while text stays 2 lines
+      mediaScrollHeight = 320;
+      act(() => {
+        for (const cb of observers) cb([], {} as ResizeObserver);
+      });
+      expect(bubbles[0].querySelector('.chat-user-message-fold')?.classList.contains('is-foldable')).toBe(false);
+      unmount();
+      cleanup();
+
+      // Genuinely soft-wrapped long text (12 visual lines = 240px) next to image folds ONLY text pane and toggles cleanly
+      textScrollHeight = 240;
+      const longRender = render(
+        <ChatView
+          events={[makeMessage({ text: '#1:(/Users/dev/.imcodes/uploads/a/tall-shot.png) 这是一段在窄屏下会折行超过十行的长说明文字。' })]}
+          loading={false}
+          hasOlderHistory={false}
+          sessionId="s_split_fold_long"
+          serverId="srv-1"
+          ws={ws as any}
+          onPreviewFile={vi.fn()}
+        />,
+      );
+      const longFold = longRender.container.querySelector('.chat-user-message-fold');
+      const longContent = longRender.container.querySelector('.chat-user-message-fold-content');
+      const longTextPane = longRender.container.querySelector('.chat-user-text-pane');
+      expect(longFold?.classList.contains('has-split-layout')).toBe(true);
+      expect(longFold?.classList.contains('is-foldable')).toBe(true);
+      expect(longFold?.classList.contains('is-folded')).toBe(true);
+      expect(longContent?.classList.contains('is-folded')).toBe(false);
+      expect(longTextPane?.classList.contains('is-folded')).toBe(true);
+      expect(longTextPane?.textContent).toBe('这是一段在窄屏下会折行超过十行的长说明文字。');
+
+      const expandBtn = screen.getByRole('button', { name: 'chat.user_message_expand' });
+      fireEvent.click(expandBtn);
+      expect(longFold?.classList.contains('is-folded')).toBe(false);
+      expect(longTextPane?.classList.contains('is-folded')).toBe(false);
+
+      const collapseBtn = screen.getByRole('button', { name: 'chat.user_message_collapse' });
+      fireEvent.click(collapseBtn);
+      expect(longTextPane?.classList.contains('is-folded')).toBe(true);
+    } finally {
+      scrollHeightSpy.mockRestore();
+      computedStyleSpy.mockRestore();
+      Object.defineProperty(globalThis, 'ResizeObserver', {
+        configurable: true,
+        writable: true,
+        value: originalResizeObserver,
+      });
+    }
+  });
+
+  it('lays out image on the left and wrapped text on the right across narrow mobile (320px/390px) and desktop (1280px) in Chromium without false folding', { timeout: 30000 }, async () => {
+    const require = createRequire(import.meta.url);
+    let chromium: (typeof import('playwright'))['chromium'];
+    try {
+      ({ chromium } = require('playwright') as typeof import('playwright'));
+    } catch {
+      return;
+    }
+    if (!existsSync(chromium.executablePath())) return;
+
+    const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
+    const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
+    // Tall portrait SVG (180x360) and landscape SVG (400x220) embedded as data URIs
+    const portraitSrc = `data:image/svg+xml;utf8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="180" height="360"><rect width="180" height="360" fill="#1e293b"/></svg>')}`;
+    const landscapeSrc = `data:image/svg+xml;utf8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="400" height="220"><rect width="400" height="220" fill="#0f172a"/></svg>')}`;
+    const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body>
+      <div class="chat-view" style="width:100%;box-sizing:border-box;display:flex;flex-direction:column;gap:8px;padding:8px 10px;">
+        <div class="chat-event chat-user chat-user-origin-user" data-testid="short-portrait">
+          <div class="chat-user-message-fold has-images has-split-layout">
+            <div class="chat-bubble-content chat-user-message-fold-content">
+              <div class="chat-user-split-layout">
+                <div class="chat-user-media-pane">
+                  <span class="chat-local-image-preview">
+                    <img class="chat-local-image-preview-img" src="${portraitSrc}" alt="IMG_2339.png" />
+                    <span class="chat-local-image-preview-caption"><span class="chat-path-actions-badge"><span class="chat-path-badge-index">#1</span><span class="chat-path-link">IMG_2339.png</span></span></span>
+                  </span>
+                </div>
+                <div class="chat-user-text-pane">升级完又报错了吗？这里右边应该直接换行显示，不应该被折叠或者放到图片下面去。</div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="chat-event chat-user chat-user-origin-user" data-testid="multi-landscape">
+          <div class="chat-user-message-fold has-images has-multi-images has-split-layout">
+            <div class="chat-bubble-content chat-user-message-fold-content">
+              <div class="chat-user-split-layout">
+                <div class="chat-user-media-pane">
+                  <span class="chat-local-image-preview"><img class="chat-local-image-preview-img" src="${landscapeSrc}" alt="one.png" /><span class="chat-local-image-preview-caption">#1 one.png</span></span>
+                  <span class="chat-local-image-preview"><img class="chat-local-image-preview-img" src="${portraitSrc}" alt="two.png" /><span class="chat-local-image-preview-caption">#2 two.png</span></span>
+                </div>
+                <div class="chat-user-text-pane">多图场景也保持左图右文，并且不会挤压图片成一条细线。https://example.com/very-long-unbreakable-token-for-wrapping-check</div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="chat-event chat-user chat-user-origin-user" data-testid="long-folded">
+          <div class="chat-user-message-fold has-images has-split-layout is-foldable is-folded">
+            <div class="chat-bubble-content chat-user-message-fold-content">
+              <div class="chat-user-split-layout">
+                <div class="chat-user-media-pane">
+                  <span class="chat-local-image-preview"><img class="chat-local-image-preview-img" src="${portraitSrc}" alt="shot.png" /><span class="chat-local-image-preview-caption">#1 shot.png</span></span>
+                </div>
+                <div class="chat-user-text-pane is-folded">${Array.from({ length: 18 }, (_, i) => `第 ${i + 1} 行长文本内容`).join('\n')}</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </body></html>`;
+
+    const browser = await chromium.launch({ headless: true });
+    try {
+      const page = await browser.newPage();
+      await page.setContent(html, { waitUntil: 'load' });
+
+      for (const width of [320, 390, 1280]) {
+        await page.setViewportSize({ width, height: 844 });
+        const metrics = await page.evaluate(() => {
+          const readCase = (id: string) => {
+            const bubble = document.querySelector(`[data-testid="${id}"]`) as HTMLElement;
+            const media = bubble.querySelector('.chat-user-media-pane') as HTMLElement;
+            const text = bubble.querySelector('.chat-user-text-pane') as HTMLElement;
+            const img = bubble.querySelector('.chat-local-image-preview-img') as HTMLElement;
+            const cs = window.getComputedStyle(text);
+            const lh = Number.parseFloat(cs.lineHeight);
+            return {
+              bubbleRect: bubble.getBoundingClientRect().toJSON(),
+              mediaRect: media.getBoundingClientRect().toJSON(),
+              textRect: text.getBoundingClientRect().toJSON(),
+              imgRect: img.getBoundingClientRect().toJSON(),
+              textScrollHeight: text.scrollHeight,
+              textClientHeight: text.clientHeight,
+              textScrollWidth: text.scrollWidth,
+              textClientWidth: text.clientWidth,
+              lineHeight: lh,
+            };
+          };
+          return {
+            short: readCase('short-portrait'),
+            multi: readCase('multi-landscape'),
+            folded: readCase('long-folded'),
+          };
+        });
+
+        // Side-by-side: text sits strictly to the right of media, aligned at top, with usable wrapped width and no horizontal overflow
+        for (const key of ['short', 'multi', 'folded'] as const) {
+          const item = metrics[key];
+          expect(item.textRect.left, `${width}px ${key} text left >= media right`).toBeGreaterThanOrEqual(item.mediaRect.right - 1);
+          expect(Math.abs(item.textRect.top - item.mediaRect.top), `${width}px ${key} top aligned`).toBeLessThanOrEqual(4);
+          expect(item.textRect.width, `${width}px ${key} text width readable`).toBeGreaterThanOrEqual(110);
+          expect(item.textScrollWidth, `${width}px ${key} no horizontal overflow`).toBeLessThanOrEqual(item.textClientWidth + 1);
+          expect(item.mediaRect.width, `${width}px ${key} media not squished`).toBeGreaterThanOrEqual(45);
+          expect(item.imgRect.height, `${width}px ${key} img not clipped vertically`).toBeGreaterThanOrEqual(45);
+        }
+
+        // Short text beside tall portrait image does NOT exceed 10 lines -> would NOT trigger fold in live layout
+        expect(metrics.short.textScrollHeight).toBeLessThanOrEqual(metrics.short.lineHeight * 10);
+
+        // Long text (> 10 lines) folds ONLY the text pane while keeping left image preview unclipped
+        expect(metrics.folded.textScrollHeight).toBeGreaterThan(metrics.folded.textClientHeight + 20);
+        expect(metrics.folded.textClientHeight).toBeLessThanOrEqual(Math.ceil(metrics.folded.lineHeight * 10) + 2);
+        expect(metrics.folded.mediaRect.height).toBeGreaterThanOrEqual(120);
+      }
+    } finally {
+      await browser.close();
+    }
   });
 });

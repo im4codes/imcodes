@@ -10044,19 +10044,54 @@ html.pro-unlocked .login-brand-logo {
 .chat-user-text-pane {
   position: relative;
   min-width: 0;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 .chat-user-message-fold.has-images:not(.has-split-layout) .chat-user-text-pane {
   order: -1;
 }
+.chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout .chat-user-split-layout {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 10px;
+}
+.chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout .chat-user-media-pane {
+  flex: 0 0 auto;
+  max-width: min(140px, 40vw);
+  gap: 6px;
+}
+.chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout.has-multi-images .chat-user-media-pane {
+  max-width: min(148px, 42vw);
+}
+.chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout .chat-user-text-pane {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.chat-user-message-fold.has-split-layout .chat-user-text-pane.is-folded,
+.chat-user-message-fold.has-split-layout .chat-user-text-pane.is-measuring {
+  max-height: calc(1.45em * 10);
+  overflow: hidden;
+}
+@media (max-width: 259px) {
+  .chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout .chat-user-split-layout {
+    flex-direction: column;
+    gap: 8px;
+  }
+  .chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout .chat-user-media-pane,
+  .chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout.has-multi-images .chat-user-media-pane {
+    max-width: 100%;
+  }
+}
 @media (min-width: 720px) {
   .chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout .chat-user-split-layout {
-    flex-direction: row;
-    align-items: flex-start;
     gap: 12px;
   }
   .chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout .chat-user-media-pane {
-    flex: 0 1 auto;
+    flex: 0 0 auto;
     max-width: min(360px, 44%);
+    gap: 8px;
   }
   .chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout.has-multi-images .chat-user-media-pane {
     max-width: min(500px, 50%);
@@ -10075,6 +10110,17 @@ html.pro-unlocked .login-brand-logo {
 .chat-user.chat-user-origin-user.chat-pending .chat-user-message-fold.is-folded::after { background: linear-gradient(transparent, rgba(40, 96, 154, 0.56)); }
 .chat-user.chat-failed .chat-user-message-fold.is-folded::after { background: linear-gradient(transparent, #3a1a1a); }
 .chat-user.chat-user-origin-user.chat-failed .chat-user-message-fold.is-folded::after { background: linear-gradient(transparent, #3a1a1a); }
+.chat-user .chat-user-message-fold.has-split-layout.is-folded::after,
+.chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout.is-folded::after,
+.chat-user.chat-user-origin-user.chat-pending .chat-user-message-fold.has-split-layout.is-folded::after,
+.chat-user.chat-user-origin-user.chat-failed .chat-user-message-fold.has-split-layout.is-folded::after,
+.chat-user-message-fold.has-split-layout.is-folded::after { content: none; }
+.chat-user-message-fold.has-split-layout .chat-user-text-pane.is-folded::after { content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 28px; background: linear-gradient(transparent, #234b76); pointer-events: none; border-radius: 0 0 6px 6px; }
+.chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout .chat-user-text-pane.is-folded::after { background: linear-gradient(transparent, rgba(56, 65, 80, 0.96)); }
+.chat-user.chat-pending .chat-user-message-fold.has-split-layout .chat-user-text-pane.is-folded::after { background: linear-gradient(transparent, rgba(35, 75, 118, 0.56)); }
+.chat-user.chat-user-origin-user.chat-pending .chat-user-message-fold.has-split-layout .chat-user-text-pane.is-folded::after { background: linear-gradient(transparent, rgba(40, 96, 154, 0.56)); }
+.chat-user.chat-failed .chat-user-message-fold.has-split-layout .chat-user-text-pane.is-folded::after,
+.chat-user.chat-user-origin-user.chat-failed .chat-user-message-fold.has-split-layout .chat-user-text-pane.is-folded::after { background: linear-gradient(transparent, #3a1a1a); }
 .chat-user-message-fold-toggle { position: relative; z-index: 1; display: inline-flex; align-items: center; justify-content: center; margin-top: 6px; padding: 2px 8px; border: 1px solid rgba(255, 255, 255, 0.22); border-radius: 999px; background: rgba(255, 255, 255, 0.08); color: #e2e8f0; font-family: inherit; font-size: 11px; line-height: 1.4; cursor: pointer; -webkit-tap-highlight-color: transparent; }
 .chat-user-message-fold-toggle:hover { background: rgba(255, 255, 255, 0.16); border-color: rgba(255, 255, 255, 0.38); color: #ffffff; }
 .chat-user.chat-user-origin-user .chat-user-message-fold-toggle { border-color: rgba(255, 255, 255, 0.26); background: rgba(255, 255, 255, 0.10); color: #f1f5f9; }
@@ -16637,6 +16683,20 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 }
 .chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images .chat-local-image-preview-img {
   max-height: 112px;
+}
+.chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout .chat-local-image-preview-img {
+  max-height: 120px;
+}
+.chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout.has-multi-images .chat-local-image-preview-img {
+  max-height: 92px;
+}
+@media (min-width: 720px) {
+  .chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout .chat-local-image-preview-img {
+    max-height: 150px;
+  }
+  .chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout.has-multi-images .chat-local-image-preview-img {
+    max-height: 112px;
+  }
 }
 .chat-local-image-preview-caption {
   display: flex;

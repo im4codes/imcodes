@@ -32,17 +32,22 @@ export function useMessageLineFold(
   text: string,
   lineLimit: number,
   visible: boolean,
+  disabled = false,
 ) {
-  const hardLineOverflow = countHardLines(text) > lineLimit;
+  const hardLineOverflow = !disabled && countHardLines(text) > lineLimit;
   const [renderedOverflow, setRenderedOverflow] = useState<boolean | null>(
-    hardLineOverflow ? true : null,
+    disabled ? false : (hardLineOverflow ? true : null),
   );
   const [expanded, setExpanded] = useState(false);
-  const shouldFold = renderedOverflow === true;
-  const measuring = renderedOverflow === null;
+  const shouldFold = !disabled && renderedOverflow === true;
+  const measuring = !disabled && renderedOverflow === null;
   const folded = shouldFold && !expanded;
 
   useLayoutEffect(() => {
+    if (disabled) {
+      setRenderedOverflow((current) => current === false ? current : false);
+      return undefined;
+    }
     if (hardLineOverflow) {
       setRenderedOverflow((current) => current === true ? current : true);
       return undefined;
@@ -80,7 +85,7 @@ export function useMessageLineFold(
       window.removeEventListener('resize', measure);
       fonts?.removeEventListener?.('loadingdone', measure);
     };
-  }, [contentRef, hardLineOverflow, text, lineLimit, visible]);
+  }, [contentRef, hardLineOverflow, text, lineLimit, visible, disabled]);
 
   return {
     shouldFold,

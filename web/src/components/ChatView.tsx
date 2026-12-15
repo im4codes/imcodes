@@ -10563,6 +10563,7 @@ function UserMessageText({
 }) {
   const { t } = useTranslation();
   const contentRef = useRef<HTMLDivElement>(null);
+  const textPaneRef = useRef<HTMLDivElement>(null);
   const [quoteExpanded, setQuoteExpanded] = useState(false);
   const { prose, leadingSender, trailingReply } = parseDelegationProtocolMessage(text);
   let quotes: string[] = [];
@@ -10604,6 +10605,7 @@ function UserMessageText({
   const hasImages = !isAgent && richContent.imagePreviews.length > 0;
   const hasMultiImages = !isAgent && richContent.imagePreviews.length > 1;
   const hasSplitLayout = hasImages && richContent.hasNonBadgeProse;
+  const disableFold = hasImages && !richContent.hasBodyNodes;
   const lineLimit = isAgent
     ? AGENT_MESSAGE_COLLAPSE_LINE_LIMIT
     : USER_MESSAGE_COLLAPSE_LINE_LIMIT;
@@ -10613,7 +10615,13 @@ function UserMessageText({
     folded,
     expanded,
     toggleExpanded,
-  } = useMessageLineFold(contentRef, displayProse, lineLimit, visible);
+  } = useMessageLineFold(
+    hasSplitLayout ? textPaneRef : contentRef,
+    hasSplitLayout ? richContent.bodyText : displayProse,
+    lineLimit,
+    visible,
+    disableFold,
+  );
 
   const foldFooter = (isAgent || shouldFold) && (shouldFold || footerRight) ? (
     <div class="chat-user-footer">
@@ -10677,7 +10685,7 @@ function UserMessageText({
         )}
         <div
           ref={contentRef}
-          class={`chat-bubble-content chat-user-message-fold-content${folded ? ' is-folded' : ''}${measuring ? ' is-measuring' : ''}`}
+          class={`chat-bubble-content chat-user-message-fold-content${!hasSplitLayout && folded ? ' is-folded' : ''}${!hasSplitLayout && measuring ? ' is-measuring' : ''}`}
         >
           {hasImages ? (
             <div class="chat-user-split-layout">
@@ -10685,7 +10693,10 @@ function UserMessageText({
                 {richContent.imagePreviews}
               </div>
               {richContent.hasBodyNodes && (
-                <div class="chat-user-text-pane">
+                <div
+                  ref={textPaneRef}
+                  class={`chat-user-text-pane${hasSplitLayout && folded ? ' is-folded' : ''}${hasSplitLayout && measuring ? ' is-measuring' : ''}`}
+                >
                   {richContent.nodes}
                 </div>
               )}
@@ -10742,6 +10753,7 @@ interface SplitPathsAndUrlsResult {
   imagePreviews: h.JSX.Element[];
   hasNonBadgeProse: boolean;
   hasBodyNodes: boolean;
+  bodyText: string;
 }
 
 interface TaggedAttachmentSpan {
@@ -10857,6 +10869,7 @@ function splitPathsAndUrlsCore(
       imagePreviews: [],
       hasNonBadgeProse: hasProse,
       hasBodyNodes: hasProse,
+      bodyText: text,
     };
   }
   if (shouldSkipRichTextEnhancement(text)) {
@@ -10866,11 +10879,13 @@ function splitPathsAndUrlsCore(
       imagePreviews: [],
       hasNonBadgeProse: hasProse,
       hasBodyNodes: hasProse,
+      bodyText: text,
     };
   }
 
   const imagePreviews: h.JSX.Element[] = [];
   const nodes: h.JSX.Element[] = [];
+  const bodyTextParts: string[] = [];
   let hasNonBadgeProse = false;
   let hasBodyNodes = false;
 
@@ -10880,6 +10895,7 @@ function splitPathsAndUrlsCore(
     keyOffset: number,
     isTaggedAttachment: boolean,
     badgePrefix?: string,
+    trackBodyText = true,
   ) => {
     const useCompactBadge = compactPathBadge && isCompactBadgePath(path, isTaggedAttachment);
     const isImage = !!onImagePreview && isLocalChatPath(path) && isImagePreviewPath(path);
@@ -10907,24 +10923,34 @@ function splitPathsAndUrlsCore(
       );
       if (!useCompactBadge) {
         hasBodyNodes = true;
+        if (trackBodyText) bodyTextParts.push(path);
         targetNodes.push(badgeNode);
       }
     } else {
       hasBodyNodes = true;
+      if (trackBodyText) bodyTextParts.push(badgePrefix ? `${badgePrefix}:(${path})` : path);
       targetNodes.push(badgeNode);
     }
   };
 
   const renderGapRichSegment = (gapText: string, gapOffset: number, beforeHoisted: boolean) => {
     if (!gapText) return;
-    if (gapText.trim().length === 0) {
+    // Strip leading separator whitespace immediately after hoisted image tags
+    // so right-pane text starts cleanly at the top-left beside the thumbnail.
+    const normalizedGapText = (hoistImagePreviews && imagePreviews.length > 0 && nodes.length === 0)
+      ? gapText.replace(/^\s+/, '')
+      : gapText;
+    if (!normalizedGapText) return;
+    if (normalizedGapText.trim().length === 0) {
       if (!beforeHoisted && nodes.length > 0) {
-        nodes.push(<span key={`t${gapOffset}`}>{gapText}</span>);
+        bodyTextParts.push(normalizedGapText);
+        nodes.push(<span key={`t${gapOffset}`}>{normalizedGapText}</span>);
       }
       return;
     }
     let plainNodeCount = 0;
-    const segmentNodes = splitTextWithCloudDocsAndUrls(gapText, {
+    const segmentBodyParts: string[] = [];
+    const segmentNodes = splitTextWithCloudDocsAndUrls(normalizedGapText, {
       onCloudDocClick,
       onRemoteDesktopClick,
       onRemoteDesktopQuote,
@@ -10943,6 +10969,7 @@ function splitPathsAndUrlsCore(
             hasNonBadgeProse = true;
             hasBodyNodes = true;
           }
+          segmentBodyParts.push(chunkText);
           plainNodeCount += 1;
           return [<span key={`t${absBaseOffset}`}>{chunkText}</span>];
         }
@@ -10966,11 +10993,16 @@ function splitPathsAndUrlsCore(
           if (leadingSlice.trim().length > 0) {
             hasNonBadgeProse = true;
             hasBodyNodes = true;
+            segmentBodyParts.push(leadingSlice);
             parts.push(<span key={`t${absBaseOffset + pathLast}`}>{leadingSlice}</span>);
           } else if (leadingSlice && (!shouldHoist || parts.length > 0)) {
+            segmentBodyParts.push(leadingSlice);
             parts.push(<span key={`t${absBaseOffset + pathLast}`}>{leadingSlice}</span>);
           }
-          emitPathItem(parts, path, absBaseOffset + pm.index, false, undefined);
+          emitPathItem(parts, path, absBaseOffset + pm.index, false, undefined, false);
+          if (!(shouldHoist && compactPathBadge && isCompactBadgePath(path, false))) {
+            segmentBodyParts.push(path);
+          }
           pathLast = pm.index + pm[0].length;
         }
         if (pathLast < chunkText.length) {
@@ -10978,17 +11010,22 @@ function splitPathsAndUrlsCore(
           if (trailing.trim().length > 0) {
             hasNonBadgeProse = true;
             hasBodyNodes = true;
+            segmentBodyParts.push(trailing);
             parts.push(<span key={`t${absBaseOffset + pathLast}`}>{trailing}</span>);
           } else if (trailing && parts.length > 0) {
+            segmentBodyParts.push(trailing);
             parts.push(<span key={`t${absBaseOffset + pathLast}`}>{trailing}</span>);
           }
         }
         const resolved = parts.length
           ? parts
           : (!matchedAnyPath ? [<span key={`t${absBaseOffset}`}>{chunkText}</span>] : []);
-        if (!matchedAnyPath && chunkText.trim().length > 0) {
-          hasNonBadgeProse = true;
-          hasBodyNodes = true;
+        if (!matchedAnyPath) {
+          segmentBodyParts.push(chunkText);
+          if (chunkText.trim().length > 0) {
+            hasNonBadgeProse = true;
+            hasBodyNodes = true;
+          }
         }
         plainNodeCount += resolved.length;
         return resolved;
@@ -10997,6 +11034,9 @@ function splitPathsAndUrlsCore(
     if (segmentNodes.length > plainNodeCount) {
       hasNonBadgeProse = true;
       hasBodyNodes = true;
+      bodyTextParts.push(normalizedGapText);
+    } else if (segmentBodyParts.length > 0) {
+      bodyTextParts.push(segmentBodyParts.join(''));
     }
     nodes.push(...segmentNodes);
   };
@@ -11017,7 +11057,7 @@ function splitPathsAndUrlsCore(
     renderGapRichSegment(text.slice(cursor), cursor, false);
   }
 
-  return { nodes, imagePreviews, hasNonBadgeProse, hasBodyNodes };
+  return { nodes, imagePreviews, hasNonBadgeProse, hasBodyNodes, bodyText: bodyTextParts.join('') };
 }
 
 /** Split a plain-text segment into CloudDoc, RemoteDesktop, URL, path, and plain-text tokens. */
