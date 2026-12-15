@@ -25,6 +25,7 @@ import {
   type AgentSkillsRunRequest,
 } from '../../shared/agent-skills.js';
 import {
+  deduplicateAgentSkills,
   isTopLevelAgentSkillEntry,
   parseAgentSkillMarkers,
   parseAgentSkillReference,
@@ -84,6 +85,63 @@ function firstString(record: Record<string, unknown>, key: string, max: number):
   return typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : undefined;
 }
 
+function firstNestedString(record: Record<string, unknown>, outerKey: string, innerKey: string, max: number): string | undefined {
+  const outer = record[outerKey];
+  if (!outer || typeof outer !== 'object' || Array.isArray(outer)) return undefined;
+  return firstString(outer as Record<string, unknown>, innerKey, max);
+}
+
+function cleanMarkdownHeading(raw: string): string {
+  let s = raw.trim();
+  s = s.replace(/\s+#+$/u, '').trim();
+  s = s.replace(/\[([^\]]+)\]\([^)]*\)/gu, '$1').trim();
+  if (s.length >= 2 && s.startsWith('`') && s.endsWith('`')) {
+    s = s.slice(1, -1).trim();
+  }
+  return s.replace(/\s+/gu, ' ').trim();
+}
+
+function extractFirstMarkdownH1(body: string, skillName?: string): string | undefined {
+  let inFence = false;
+  let fenceChar = '';
+  for (const line of body.split(/\r?\n/u)) {
+    const trimmed = line.trim();
+    const fenceMatch = /^(`{3,}|~{3,})/u.exec(trimmed);
+    if (fenceMatch) {
+      const markerChar = fenceMatch[1]![0]!;
+      if (!inFence) {
+        inFence = true;
+        fenceChar = markerChar;
+      } else if (markerChar === fenceChar) {
+        inFence = false;
+        fenceChar = '';
+      }
+      continue;
+    }
+    if (inFence) continue;
+    const h1 = /^#\s+(.+)$/u.exec(line);
+    if (!h1) continue;
+    const cleaned = cleanMarkdownHeading(h1[1]!);
+    if (!cleaned) continue;
+    if (skillName) {
+      const cmp = cleaned.replace(/^\/+/u, '').toLocaleLowerCase();
+      if (cmp === skillName.trim().toLocaleLowerCase()) return undefined;
+    }
+    return cleaned.slice(0, AGENT_SKILLS_LIMITS.TITLE_CHARS);
+  }
+  return undefined;
+}
+
+function normalizeFrontMatterTitle(raw: string | undefined, skillName?: string): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = cleanMarkdownHeading(raw);
+  if (!cleaned) return undefined;
+  if (skillName && cleaned.replace(/^\/+/u, '').toLocaleLowerCase() === skillName.trim().toLocaleLowerCase()) {
+    return undefined;
+  }
+  return cleaned.slice(0, AGENT_SKILLS_LIMITS.TITLE_CHARS);
+}
+
 function stringList(value: unknown): string[] {
   return Array.isArray(value) ? value.filter(isAgentSkillBinName) : [];
 }
@@ -106,7 +164,10 @@ function requiredBins(frontMatter: Record<string, unknown>): string[] {
  * nothing else about the file is judged here: the agents that load it decide
  * what it means.
  */
-async function readFrontMatter(skillDirectory: string): Promise<{ description: string; bins: string[] }> {
+async function readFrontMatter(
+  skillDirectory: string,
+  skillName?: string,
+): Promise<{ description: string; bins: string[]; title?: string; author?: string }> {
   const none = { description: '', bins: [] };
   try {
     const path = join(skillDirectory, AGENT_SKILL_FILE_NAME);
@@ -114,13 +175,26 @@ async function readFrontMatter(skillDirectory: string): Promise<{ description: s
     if (!facts.isFile() || facts.size > MAX_SKILL_FILE_BYTES) return none;
     const text = await readFile(path, 'utf8');
     const match = text.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/u);
-    if (!match) return none;
-    const value = parseDocument(match[1], { prettyErrors: false }).toJS({ maxAliasCount: 0 }) as unknown;
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return none;
-    const record = value as Record<string, unknown>;
+    let record: Record<string, unknown> = {};
+    let body = text;
+    if (match) {
+      body = text.slice(match[0].length);
+      const value = parseDocument(match[1], { prettyErrors: false }).toJS({ maxAliasCount: 0 }) as unknown;
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        record = value as Record<string, unknown>;
+      }
+    }
+    const fmTitle = firstString(record, 'title', AGENT_SKILLS_LIMITS.TITLE_CHARS)
+      ?? firstString(record, 'displayName', AGENT_SKILLS_LIMITS.TITLE_CHARS)
+      ?? firstNestedString(record, 'metadata', 'title', AGENT_SKILLS_LIMITS.TITLE_CHARS);
+    const title = normalizeFrontMatterTitle(fmTitle, skillName) ?? extractFirstMarkdownH1(body, skillName);
+    const author = firstString(record, 'author', AGENT_SKILLS_LIMITS.AUTHOR_CHARS)
+      ?? firstNestedString(record, 'metadata', 'author', AGENT_SKILLS_LIMITS.AUTHOR_CHARS);
     return {
       description: firstString(record, 'description', AGENT_SKILLS_LIMITS.DESCRIPTION_CHARS) ?? '',
       bins: requiredBins(record),
+      ...(title ? { title } : {}),
+      ...(author ? { author } : {}),
     };
   } catch {
     return none;
@@ -299,7 +373,7 @@ async function listAgentSkillsInternal(
       }
 
       const locked = spec.lock[name] ?? {};
-      const frontMatter = await readFrontMatter(realDir);
+      const frontMatter = await readFrontMatter(realDir, name);
       const missingBins: string[] = [];
       for (const bin of frontMatter.bins) {
         if (!(await checkCommand(bin))) missingBins.push(bin);
@@ -308,6 +382,8 @@ async function listAgentSkillsInternal(
       const entry: AgentSkillEntry = {
         name,
         description: frontMatter.description,
+        ...(frontMatter.title ? { title: frontMatter.title } : {}),
+        ...(frontMatter.author ? { author: frontMatter.author } : {}),
         layer: spec.layer,
         displayPath: `${spec.displayPrefix}/${name}`,
         uri: `skill://${spec.layer}/${encodeURIComponent(name)}`,
@@ -355,7 +431,7 @@ async function listAgentSkillsInternal(
 
 /** List only the direct skills that the composer should offer. */
 export async function listAgentSkills(homeDir: string = homedir(), context: { projectDir?: string } = {}): Promise<AgentSkillEntry[]> {
-  return (await listAgentSkillsInternal(homeDir, context, true)).skills;
+  return deduplicateAgentSkills((await listAgentSkillsInternal(homeDir, context, true)).skills);
 }
 
 /**
@@ -375,6 +451,7 @@ export async function expandAgentSkillReferences(
   // Expansion keeps compatibility with explicit legacy/nested references;
   // only the picker-facing list is narrowed to top-level entries.
   const { skills, targetByEntry } = await listAgentSkillsInternal(homeDir, context, false);
+  const dedupedForBareFallback = deduplicateAgentSkills(skills);
   const resolvedHome = resolve(homeDir);
   const resolvedProject = context.projectDir?.trim() ? resolve(context.projectDir.trim()) : undefined;
   const unresolved: string[] = [];
@@ -390,7 +467,8 @@ export async function expandAgentSkillReferences(
     if (!reference) continue;
     result.push(text.slice(last, index));
     last = index + match[0].length;
-    const skill = resolveAgentSkillReference(reference, skills);
+    const skill = resolveAgentSkillReference(reference, skills)
+      ?? (!reference.source ? resolveAgentSkillReference(reference, dedupedForBareFallback) : undefined);
     if (!skill) {
       unresolved.push(body);
       result.push(match[0]);

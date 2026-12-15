@@ -134,7 +134,7 @@ describe('AgentSkillsPanel', () => {
     await screen.findByText('wecomcli-doc');
     fireEvent.click(await screen.findByRole('checkbox', { name: 'vm-124' }));
 
-    fireEvent.input(screen.getByLabelText('sharedContext.management.agentSkills.searchLabel'), { target: { value: 'pdf' } });
+    fireEvent.input(screen.getByLabelText('sharedContext.management.agentSkills.searchLabel'), { target: { value: 'npx skills find pdf' } });
     fireEvent.click(screen.getByText('sharedContext.management.agentSkills.search'));
     const found = await screen.findByTestId('agent-skills-search-results');
     expect(searchDirectory).toHaveBeenCalledWith('pdf');

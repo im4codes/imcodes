@@ -28,7 +28,12 @@ import { MachineGroupTabs } from './MachineGroupTabs.js';
 import { useListboxNavigation } from '../hooks/useListboxNavigation.js';
 import { MACHINE_IDENTITY_UNAVAILABLE } from '@shared/machine-reference.js';
 import { listAgentSkills } from '../api/agent-skills.js';
-import { agentSkillSourceLabel } from '@shared/agent-skill-references.js';
+import {
+  agentSkillDisplayTitle,
+  agentSkillSourceLabel,
+  deduplicateAgentSkills,
+  filterAgentSkills,
+} from '@shared/agent-skill-references.js';
 import type { AgentSkillEntry } from '@shared/agent-skills.js';
 import { useNonDeveloperMode } from '../hooks/useNonDeveloperMode.js';
 
@@ -308,11 +313,7 @@ export function AtPicker({
       .sort((a, b) => Number(a.disabled) - Number(b.disabled));
   }, [sessions, query, rootSession]);
 
-  const filteredSkills = useMemo(() => {
-    const needle = query.trim().toLocaleLowerCase();
-    return skillResults.filter((skill) => !needle || [skill.name, skill.description, skill.source, skill.sourceUrl]
-      .some((value) => value?.toLocaleLowerCase().includes(needle)));
-  }, [query, skillResults]);
+  const filteredSkills = useMemo(() => filterAgentSkills(skillResults, query), [query, skillResults]);
 
   const navigationItemCount = category === 'choose'
     ? chooserCategories.length
@@ -349,7 +350,7 @@ export function AtPicker({
     if (!visible || category !== 'skills' || !serverId) return;
     let cancelled = false;
     void listAgentSkills(serverId, (sessionName || projectDir) ? { sessionName, projectDir } : undefined).then((skills) => {
-      if (!cancelled) setSkillResults(skills);
+      if (!cancelled) setSkillResults(deduplicateAgentSkills(skills));
     }).catch(() => {
       if (!cancelled) setSkillResults([]);
     });
@@ -768,7 +769,7 @@ export function AtPicker({
                 onMouseEnter={() => setHighlightIdx(idx)}
                 title={skill.description || undefined}
               >
-                <span style={{ fontWeight: 500, color: '#e2e8f0' }}>{skill.name}</span>
+                <span style={{ fontWeight: 500, color: '#e2e8f0' }}>{agentSkillDisplayTitle(skill)}</span>
                 <span style={dimStyle}>{agentSkillSourceLabel(skill)}</span>
                 {skill.description ? <span style={dimStyle}>{skill.description}</span> : null}
               </div>

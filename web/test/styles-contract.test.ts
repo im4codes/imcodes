@@ -3411,17 +3411,26 @@ describe('styles.css regression contracts', () => {
     expect(tabRule).toContain('white-space: nowrap');
   });
 
-  it('keeps QuickInputPanel tabs horizontally scrollable on mobile and styles the Skills tab cards', () => {
+  it('keeps QuickInputPanel tabs horizontally scrollable on mobile and styles grouped compact Skills grid cards', () => {
     const tabsRule = cssWithoutComments.match(/\.qp-tabs\s*\{([^}]*)\}/)?.[1] ?? '';
     expect(tabsRule).toContain('overflow-x: auto');
     expect(cssWithoutComments).toMatch(/\.qp-skill-panel\s*\{[^}]*display:\s*flex/);
     expect(cssWithoutComments).toMatch(/\.qp-skill-items\s*\{[^}]*overflow:\s*auto/);
+    expect(cssWithoutComments).toMatch(/\.qp-skill-group-grid\s*\{[^}]*repeat\(\s*5/);
     expect(cssWithoutComments).toMatch(/\.qp-skill-item\s*\{[^}]*display:\s*flex/);
-    expect(cssWithoutComments).toMatch(/\.qp-skill-desc\s*\{[^}]*-webkit-line-clamp:\s*2/);
+    expect(cssWithoutComments).toMatch(/\.qp-skill-title\s*\{[^}]*text-overflow:\s*ellipsis/);
+
+    const tabletBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(\s*max-width:\s*960px\s*\)/);
+    const skillTabletBlock = tabletBlocks.find((b) => b.includes('.qp-skill-group-grid'));
+    expect(skillTabletBlock).toBeDefined();
+    expect(extractDirectStyleRule(skillTabletBlock!, /\.qp-skill-group-grid/)).toContain('repeat(4');
 
     const mobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(\s*max-width:\s*640px\s*\)/);
     const qpMobileBlock = mobileBlocks.find((b) => b.includes('.qp-tabs'));
     expect(qpMobileBlock).toBeDefined();
     expect(extractDirectStyleRule(qpMobileBlock!, /\.qp-tabs/)).toContain('overflow-x: auto');
+    const skillMobileBlock = mobileBlocks.find((b) => b.includes('.qp-skill-group-grid'));
+    expect(skillMobileBlock).toBeDefined();
+    expect(extractDirectStyleRule(skillMobileBlock!, /\.qp-skill-group-grid/)).toContain('repeat(3');
   });
 });

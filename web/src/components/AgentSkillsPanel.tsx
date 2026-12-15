@@ -16,6 +16,11 @@ import {
   type AgentSkillSearchResult,
 } from '@shared/agent-skills.js';
 import {
+  agentSkillDisplayTitle,
+  deduplicateAgentSkills,
+  parseAgentSkillSearchQuery,
+} from '@shared/agent-skill-references.js';
+import {
   auditAgentSkills,
   listAgentSkills,
   runAgentSkills,
@@ -142,7 +147,7 @@ export function AgentSkillsPanel({ serverId, refreshSignal }: Props) {
     try {
       const nextSkills = await listAgentSkills(targetMachineId);
       if (loadGenerationRef.current !== generation || currentMachineIdRef.current !== targetMachineId) return;
-      setSkillsSnapshot({ machineId: targetMachineId, items: nextSkills });
+      setSkillsSnapshot({ machineId: targetMachineId, items: deduplicateAgentSkills(nextSkills) });
     } catch {
       if (loadGenerationRef.current !== generation || currentMachineIdRef.current !== targetMachineId) return;
       setSkillsSnapshot({ machineId: targetMachineId, items: [] });
@@ -316,12 +321,14 @@ export function AgentSkillsPanel({ serverId, refreshSignal }: Props) {
   const search = async () => {
     const text = query.trim();
     if (!text) return;
+    const parsed = parseAgentSkillSearchQuery(text);
+    const searchQuery = (parsed.onlineQuery || parsed.npxSource || text).slice(0, AGENT_SKILLS_DIRECTORY.QUERY_CHARS);
     setSearching(true);
     setSearchError(false);
     setSelected(null);
     setAudit(null);
     try {
-      setFound(await searchAgentSkillsDirectory(text.slice(0, AGENT_SKILLS_DIRECTORY.QUERY_CHARS)));
+      setFound(await searchAgentSkillsDirectory(searchQuery));
     } catch {
       setFound(null);
       setSearchError(true);
@@ -412,7 +419,7 @@ export function AgentSkillsPanel({ serverId, refreshSignal }: Props) {
           {visibleSkills.map((skill) => (
             <article key={skill.name} class="capability-item">
               <header>
-                <div><h3>{skill.name}</h3></div>
+                <div><h3>{skill.title && skill.title !== skill.name ? `${agentSkillDisplayTitle(skill)} (${skill.name})` : skill.name}</h3></div>
                 <div class="capability-chip-row">
                   <button
                     class="capability-button"

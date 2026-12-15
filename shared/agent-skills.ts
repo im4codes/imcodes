@@ -95,6 +95,8 @@ export type AgentSkillsError = typeof AGENT_SKILLS_ERROR[keyof typeof AGENT_SKIL
 export const AGENT_SKILLS_LIMITS = {
   SOURCE_CHARS: 300,
   NAME_CHARS: 64,
+  TITLE_CHARS: 120,
+  AUTHOR_CHARS: 80,
   DESCRIPTION_CHARS: 1024,
   SKILLS: 500,
   /** The tail of the CLI's output returned with a run, for the person to read. */
@@ -121,6 +123,10 @@ export interface AgentSkillEntry {
   /** The skill's directory name, which is also the name the CLI removes it by. */
   name: string;
   description: string;
+  /** Optional human-readable title extracted from SKILL.md frontmatter or first `# H1` heading. */
+  title?: string;
+  /** Optional author extracted from SKILL.md frontmatter (`author` or `metadata.author`). */
+  author?: string;
   /** From the CLI's lock file when it installed the skill; absent for hand-made skills. */
   source?: string;
   sourceUrl?: string;

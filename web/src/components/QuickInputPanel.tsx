@@ -7,7 +7,7 @@ import {
   useRememberedMachineGroup,
 } from '../machine-grouping.js';
 import { filterMachines } from '../hooks/useMachines.js';
-import { useState, useRef, useEffect, useLayoutEffect, useMemo } from 'preact/hooks';
+import { useState, useRef, useEffect, useLayoutEffect, useMemo, useCallback } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
 import * as apiModule from '../api.js';
@@ -41,12 +41,34 @@ import {
   QUICK_DATA_HISTORY_MAX,
   isSyncableQuickDataEntry,
 } from '@shared/quick-data.js';
-import type { AgentSkillEntry } from '@shared/agent-skills.js';
 import {
+  AGENT_SKILLS_ACTION,
+  AGENT_SKILLS_DIRECTORY,
+  AGENT_SKILLS_FEATURED_CATALOG,
+  AGENT_SKILLS_FEATURED_CATEGORY,
+  isAgentSkillName,
+  isAgentSkillSource,
+  type AgentSkillEntry,
+  type AgentSkillFeaturedCategory,
+  type AgentSkillSearchResult,
+} from '@shared/agent-skills.js';
+import {
+  AGENT_SKILL_CATEGORY,
+  AGENT_SKILL_GROUP_MODE,
+  type AgentSkillCategoryKey,
+  type AgentSkillGroupMode,
+  agentSkillCategoryKey,
+  agentSkillDirectoryGroup,
+  agentSkillDisplayTitle,
+  agentSkillPrimaryGroup,
   agentSkillSourceLabel,
   buildAgentSkillMarker,
+  deduplicateAgentSkills,
   filterAgentSkills,
+  isProjectAgentSkillGroup,
+  parseAgentSkillSearchQuery,
 } from '@shared/agent-skill-references.js';
+import * as agentSkillsApi from '../api/agent-skills.js';
 import { MACHINE_IDENTITY_UNAVAILABLE } from '@shared/machine-reference.js';
 import { VERIFICATION_MACHINE_KINDS, VERIFICATION_MACHINE_SCOPES, type VerificationMachineProfile, type VerificationMachineScope } from '@shared/verification-machine.js';
 import { REMOTE_DESKTOP_POINTER_OVERLAY_CLASS } from '../remote-desktop-pointer-overlay.js';
@@ -2447,6 +2469,8 @@ interface Props {
   onClearSessionHistory: (sessionName: string) => void;
   /** When provided, enables the Files tab for browsing and inserting paths */
   ws?: WsClient | null;
+  /** Active server id used for online npx skill installation. */
+  serverId?: string;
   sessionCwd?: string;
   onAppendPaths?: (paths: string[]) => void;
   /** Insert a `;;(name)` alias marker into the composer (never the value). */
@@ -2544,7 +2568,7 @@ export function QuickInputPanel({
   data, loaded,
   onAddCommand, onAddPhrase, onRemoveCommand, onRemovePhrase,
   onRemoveHistory, onRemoveSessionHistory, onClearHistory, onClearSessionHistory,
-  ws, sessionCwd, onAppendPaths, onInsertAlias, machines = [], onInsertMachine,
+  ws, serverId, sessionCwd, onAppendPaths, onInsertAlias, machines = [], onInsertMachine,
   projectKey, onInsertVerificationMachine,
   skills = [], skillsLoading = false, onRefreshSkills, onInsertSkill,
   mountedSkillMarkers, openTabRequest, onActiveTabChange,
@@ -2605,7 +2629,243 @@ export function QuickInputPanel({
   const machineSearchInputRef = useRef<HTMLInputElement>(null);
   const [skillSearch, setSkillSearch] = useState('');
   const skillSearchInputRef = useRef<HTMLInputElement>(null);
-  const filteredSkills = useMemo(() => filterAgentSkills(skills, skillSearch), [skills, skillSearch]);
+  const [skillSubTab, setSkillSubTab] = useState<'installed' | 'marketplace'>('installed');
+  const [marketSearch, setMarketSearch] = useState('');
+  const marketSearchInputRef = useRef<HTMLInputElement>(null);
+  const [marketCategory, setMarketCategory] = useState<'all' | AgentSkillFeaturedCategory>('all');
+  const [skillGroupMode, setSkillGroupMode] = useState<AgentSkillGroupMode>(AGENT_SKILL_GROUP_MODE.DIR);
+  const [skillFilterKey, setSkillFilterKey] = useState<string>('all');
+  const [collapsedSkillGroups, setCollapsedSkillGroups] = useState<Record<string, boolean>>({});
+  const onlineSearchSeqRef = useRef(0);
+  const [onlineSearchState, setOnlineSearchState] = useState<
+    | { status: 'idle' }
+    | { status: 'loading'; query: string }
+    | { status: 'ready'; query: string; results: AgentSkillSearchResult[] }
+    | { status: 'error'; query: string }
+  >({ status: 'idle' });
+  const [onlineInstallBusyKey, setOnlineInstallBusyKey] = useState<string | null>(null);
+  const [onlineInstallMessage, setOnlineInstallMessage] = useState<string | null>(null);
+  const [recentlyInstalledKeys, setRecentlyInstalledKeys] = useState<Record<string, boolean>>({});
+
+  const effectiveServerId = useMemo(
+    () => serverId?.trim() || ws?.getServerId?.()?.trim() || (ws as { serverId?: string } | null)?.serverId?.trim() || '',
+    [serverId, ws],
+  );
+  const dedupedSkills = useMemo(() => deduplicateAgentSkills(skills), [skills]);
+  const parsedMarketQuery = useMemo(() => parseAgentSkillSearchQuery(marketSearch), [marketSearch]);
+  const searchableSkills = useMemo(
+    () => filterAgentSkills(dedupedSkills, skillSearch, { mountedMarkers: mountedSkillMarkers }),
+    [dedupedSkills, skillSearch, mountedSkillMarkers],
+  );
+  const getSkillCategoryLabel = useCallback((cat: AgentSkillCategoryKey): string => {
+    if (
+      cat === AGENT_SKILL_CATEGORY.OFFICE
+      || cat === AGENT_SKILL_CATEGORY.AUTOMATION
+      || cat === AGENT_SKILL_CATEGORY.ENGINEERING
+      || cat === AGENT_SKILL_CATEGORY.DESIGN
+    ) {
+      return t(`sharedContext.management.agentSkills.featured.categories.${cat}`);
+    }
+    return t(`quick_input.skills_categories.${cat}`);
+  }, [t]);
+
+  const skillFilterOptions = useMemo(() => {
+    const counts = new Map<string, { key: string; label: string; count: number; isProject: boolean }>();
+    for (const skill of searchableSkills) {
+      const key = skillGroupMode === AGENT_SKILL_GROUP_MODE.CATEGORY
+        ? agentSkillCategoryKey(skill)
+        : agentSkillPrimaryGroup(skill);
+      const existing = counts.get(key);
+      if (existing) {
+        existing.count += 1;
+        if (skillGroupMode === AGENT_SKILL_GROUP_MODE.DIR && isProjectAgentSkillGroup(key, skill)) {
+          existing.isProject = true;
+        }
+      } else {
+        counts.set(key, {
+          key,
+          label: skillGroupMode === AGENT_SKILL_GROUP_MODE.CATEGORY
+            ? getSkillCategoryLabel(key as AgentSkillCategoryKey)
+            : key,
+          count: 1,
+          isProject: skillGroupMode === AGENT_SKILL_GROUP_MODE.DIR ? isProjectAgentSkillGroup(key, skill) : false,
+        });
+      }
+    }
+    return [...counts.values()];
+  }, [searchableSkills, skillGroupMode, getSkillCategoryLabel]);
+
+  const effectiveSkillFilter = useMemo(
+    () => (skillFilterKey !== 'all' && skillFilterOptions.some((opt) => opt.key === skillFilterKey) ? skillFilterKey : 'all'),
+    [skillFilterKey, skillFilterOptions],
+  );
+
+  const visibleSkills = useMemo(() => {
+    if (effectiveSkillFilter === 'all') return searchableSkills;
+    return searchableSkills.filter((skill) => {
+      const key = skillGroupMode === AGENT_SKILL_GROUP_MODE.CATEGORY
+        ? agentSkillCategoryKey(skill)
+        : agentSkillPrimaryGroup(skill);
+      return key === effectiveSkillFilter;
+    });
+  }, [searchableSkills, effectiveSkillFilter, skillGroupMode]);
+
+  const groupedSkills = useMemo(() => {
+    const groups = new Map<string, {
+      key: string;
+      label: string;
+      isProject: boolean;
+      secondaryDirs: Set<string>;
+      items: AgentSkillEntry[];
+    }>();
+    for (const skill of visibleSkills) {
+      const key = skillGroupMode === AGENT_SKILL_GROUP_MODE.CATEGORY
+        ? agentSkillCategoryKey(skill)
+        : agentSkillPrimaryGroup(skill);
+      const dir = agentSkillDirectoryGroup(skill);
+      let group = groups.get(key);
+      if (!group) {
+        group = {
+          key,
+          label: skillGroupMode === AGENT_SKILL_GROUP_MODE.CATEGORY
+            ? getSkillCategoryLabel(key as AgentSkillCategoryKey)
+            : key,
+          isProject: skillGroupMode === AGENT_SKILL_GROUP_MODE.DIR ? isProjectAgentSkillGroup(key, skill) : false,
+          secondaryDirs: new Set<string>(),
+          items: [],
+        };
+        groups.set(key, group);
+      } else if (skillGroupMode === AGENT_SKILL_GROUP_MODE.DIR && isProjectAgentSkillGroup(key, skill)) {
+        group.isProject = true;
+      }
+      if (skillGroupMode === AGENT_SKILL_GROUP_MODE.DIR && dir && dir !== key) {
+        group.secondaryDirs.add(dir);
+      }
+      group.items.push(skill);
+    }
+    return [...groups.values()].map((group) => ({
+      key: group.key,
+      label: group.label,
+      isProject: group.isProject,
+      secondaryDir: group.secondaryDirs.size === 1 ? [...group.secondaryDirs][0] : undefined,
+      items: group.items,
+    }));
+  }, [visibleSkills, skillGroupMode, getSkillCategoryLabel]);
+
+  const visibleTitleCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const skill of visibleSkills) {
+      const label = agentSkillDisplayTitle(skill);
+      counts.set(label, (counts.get(label) ?? 0) + 1);
+    }
+    return counts;
+  }, [visibleSkills]);
+
+  const findInstalledSkillMatch = useCallback((name: string, source?: string): AgentSkillEntry | undefined => (
+    dedupedSkills.find((s) => s.name === name && (!source || !s.source || s.source === source))
+  ), [dedupedSkills]);
+
+  const filteredFeaturedCatalog = useMemo(() => {
+    const activeCategory = parsedMarketQuery.categoryFilter;
+    return AGENT_SKILLS_FEATURED_CATALOG.filter((entry) => {
+      if (marketCategory !== 'all' && entry.category !== marketCategory) return false;
+      if (activeCategory && !entry.category.toLocaleLowerCase().includes(activeCategory)) return false;
+      if (parsedMarketQuery.npxSkill && !entry.name.toLocaleLowerCase().includes(parsedMarketQuery.npxSkill)) return false;
+      if (parsedMarketQuery.npxSource && !entry.source.toLocaleLowerCase().includes(parsedMarketQuery.npxSource.toLocaleLowerCase())) return false;
+      if (parsedMarketQuery.terms.length > 0) {
+        const hay = `${entry.name} ${entry.source} ${entry.category} ${t(entry.summaryKey)}`.toLocaleLowerCase();
+        if (!parsedMarketQuery.terms.every((term) => hay.includes(term))) return false;
+      }
+      return true;
+    });
+  }, [marketCategory, parsedMarketQuery, t]);
+
+  useEffect(() => {
+    if (!open || activeTab !== 'skills') {
+      onlineSearchSeqRef.current += 1;
+      setOnlineSearchState({ status: 'idle' });
+      setOnlineInstallMessage(null);
+      setSkillSubTab('installed');
+    }
+  }, [open, activeTab]);
+
+  useEffect(() => {
+    if (!marketSearch.trim()) {
+      onlineSearchSeqRef.current += 1;
+      setOnlineSearchState({ status: 'idle' });
+      setOnlineInstallMessage(null);
+    }
+  }, [marketSearch]);
+
+  const marketOnlineTerm = parsedMarketQuery.onlineQuery || parsedMarketQuery.npxSource || '';
+  const canSearchMarketplace = marketOnlineTerm.trim().length > 0;
+
+  const runOnlineSkillSearch = useCallback(async (rawOverride?: string) => {
+    const parsed = rawOverride !== undefined ? parseAgentSkillSearchQuery(rawOverride) : parsedMarketQuery;
+    const queryStr = (parsed.onlineQuery || parsed.npxSource || parsed.raw || '')
+      .trim()
+      .slice(0, AGENT_SKILLS_DIRECTORY.QUERY_CHARS);
+    if (!queryStr) return;
+    if (typeof agentSkillsApi.searchAgentSkillsDirectory !== 'function') {
+      setOnlineSearchState({ status: 'error', query: queryStr });
+      return;
+    }
+    const seq = ++onlineSearchSeqRef.current;
+    setOnlineSearchState({ status: 'loading', query: queryStr });
+    setOnlineInstallMessage(null);
+    try {
+      const results = await agentSkillsApi.searchAgentSkillsDirectory(queryStr);
+      if (onlineSearchSeqRef.current !== seq) return;
+      setOnlineSearchState({ status: 'ready', query: queryStr, results });
+    } catch {
+      if (onlineSearchSeqRef.current !== seq) return;
+      setOnlineSearchState({ status: 'error', query: queryStr });
+    }
+  }, [parsedMarketQuery]);
+
+  const openMarketplaceWithQuery = useCallback((rawQuery?: string) => {
+    const next = (rawQuery ?? skillSearch).trim();
+    setSkillSubTab('marketplace');
+    if (next) {
+      setMarketSearch(next);
+      void runOnlineSkillSearch(next);
+    }
+  }, [skillSearch, runOnlineSkillSearch]);
+
+  const installOnlineSkill = useCallback(async (source: string, skillName?: string) => {
+    const cleanSource = source.trim();
+    const cleanName = skillName?.trim();
+    if (!isAgentSkillSource(cleanSource)) return;
+    if (cleanName && !isAgentSkillName(cleanName)) return;
+    if (!effectiveServerId) {
+      setOnlineInstallMessage(t('quick_input.skills_npx_no_server'));
+      return;
+    }
+    if (typeof agentSkillsApi.runAgentSkills !== 'function') {
+      setOnlineInstallMessage(t('quick_input.skills_npx_unavailable'));
+      return;
+    }
+    const busyKey = `${cleanSource}:${cleanName ?? '*'}`;
+    setOnlineInstallBusyKey(busyKey);
+    setOnlineInstallMessage(null);
+    try {
+      const result = await agentSkillsApi.runAgentSkills(effectiveServerId, {
+        action: AGENT_SKILLS_ACTION.ADD,
+        source: cleanSource,
+        ...(cleanName ? { names: [cleanName] } : {}),
+      });
+      if (!result.ok) {
+        setOnlineInstallMessage(result.output?.trim() || t('quick_input.skills_npx_unavailable'));
+        return;
+      }
+      setRecentlyInstalledKeys((prev) => ({ ...prev, [busyKey]: true }));
+      onRefreshSkills?.();
+    } catch {
+      setOnlineInstallMessage(t('quick_input.skills_npx_unavailable'));
+    } finally {
+      setOnlineInstallBusyKey((curr) => (curr === busyKey ? null : curr));
+    }
+  }, [effectiveServerId, onRefreshSkills, t]);
   const machineGroup = resolveMachineGroup(rememberedMachineGroup, machines);
   // Legacy peers without groups still show every machine, just as before.
   const machineGroups = machineGroupsOf(machines);
@@ -3292,41 +3552,35 @@ export function QuickInputPanel({
           </button>
         </div>}
 
-        {/* Skills tab — browse, filter, refresh, and insert $$(skill) markers. */}
+        {/* Skills tab — JetBrains-style Installed (local-first) | Marketplace (featured + npx/skills.sh). */}
         {activeTab === 'skills' && onInsertSkill && (
           <div class="qp-skill-panel">
-            <div class="qp-add-row qp-skill-search-row">
-              <input
-                ref={skillSearchInputRef}
-                type="search"
-                class="qp-add-input qp-machine-search-input"
-                data-testid="qp-skill-search"
-                value={skillSearch}
-                onInput={(e) => setSkillSearch((e.target as HTMLInputElement).value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Escape' && skillSearch) {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setSkillSearch('');
-                  }
+            <div class="qp-skill-subtabs" role="tablist" aria-label={t('quick_input.tab_skills')}>
+              <button
+                key="installed"
+                type="button"
+                role="tab"
+                aria-selected={skillSubTab === 'installed'}
+                data-testid="qp-skill-subtab-installed"
+                class={`qp-skill-subtab${skillSubTab === 'installed' ? ' active' : ''}`}
+                onClick={() => {
+                  onlineSearchSeqRef.current += 1;
+                  setSkillSubTab('installed');
                 }}
-                placeholder={t('quick_input.skills_search_placeholder')}
-                aria-label={t('quick_input.skills_search_placeholder')}
-              />
-              {skillSearch && (
-                <button
-                  type="button"
-                  class="qp-add-cancel qp-search-clear"
-                  data-testid="qp-skill-search-clear"
-                  aria-label={t('alias.cancel')}
-                  title={t('alias.cancel')}
-                  onClick={() => {
-                    setSkillSearch('');
-                    skillSearchInputRef.current?.focus();
-                  }}
-                >✕</button>
-              )}
-              <span class="qp-alias-count" data-testid="qp-skill-count">{filteredSkills.length}</span>
+              >
+                {t('quick_input.skills_tab_installed')} ({dedupedSkills.length})
+              </button>
+              <button
+                key="marketplace"
+                type="button"
+                role="tab"
+                aria-selected={skillSubTab === 'marketplace'}
+                data-testid="qp-skill-subtab-marketplace"
+                class={`qp-skill-subtab${skillSubTab === 'marketplace' ? ' active' : ''}`}
+                onClick={() => setSkillSubTab('marketplace')}
+              >
+                {t('quick_input.skills_tab_marketplace')}
+              </button>
               <button
                 type="button"
                 class="qp-toolbar-btn qp-skill-refresh-btn"
@@ -3340,74 +3594,477 @@ export function QuickInputPanel({
                 ↻ {t('common.refresh')}
               </button>
             </div>
-            <div class="qp-alias-hint">{t('quick_input.skills_usage_hint')}</div>
-            <div class="qp-skill-items" role="listbox" aria-label={t('quick_input.tab_skills')}>
-              {skillsLoading && skills.length === 0 ? (
-                <div class="qp-history-empty" data-testid="qp-skill-loading">{t('quick_input.loading')}</div>
-              ) : filteredSkills.length === 0 ? (
-                <div class="qp-history-empty" data-testid="qp-skill-empty">
-                  {skillSearch.trim() ? t('skill.no_results') : t('skill.empty')}
+
+            {skillSubTab === 'installed' ? (
+              <>
+                <div class="qp-add-row qp-skill-search-row">
+                  <input
+                    ref={skillSearchInputRef}
+                    type="search"
+                    class="qp-add-input qp-machine-search-input"
+                    data-testid="qp-skill-search"
+                    value={skillSearch}
+                    onInput={(e) => setSkillSearch((e.target as HTMLInputElement).value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape' && skillSearch) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setSkillSearch('');
+                      } else if (e.key === 'Enter' && visibleSkills.length === 0 && skillSearch.trim()) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        openMarketplaceWithQuery(skillSearch);
+                      }
+                    }}
+                    placeholder={t('quick_input.skills_search_placeholder')}
+                    aria-label={t('quick_input.skills_search_placeholder')}
+                  />
+                  {skillSearch && (
+                    <button
+                      type="button"
+                      class="qp-add-cancel qp-search-clear"
+                      data-testid="qp-skill-search-clear"
+                      aria-label={t('alias.cancel')}
+                      title={t('alias.cancel')}
+                      onClick={() => {
+                        setSkillSearch('');
+                        skillSearchInputRef.current?.focus();
+                      }}
+                    >✕</button>
+                  )}
+                  <span class="qp-alias-count" data-testid="qp-skill-count">{visibleSkills.length}</span>
                 </div>
-              ) : (
-                filteredSkills.map((skill, index) => {
-                  const marker = buildAgentSkillMarker(skill, skills);
-                  const sourceLabel = agentSkillSourceLabel(skill);
-                  const isMounted = Boolean(mountedSkillMarkers?.has(marker));
-                  const rowKey = `${skill.name}:${skill.uri ?? skill.displayPath ?? skill.source ?? skill.sourceUrl ?? skill.layer ?? index}`;
-                  const copyItemKey = `skill:${rowKey}`;
-                  const isCopied = copiedKey === copyItemKey;
-                  const missingBinsText = skill.missingBins && skill.missingBins.length > 0
-                    ? t('sharedContext.management.agentSkills.missingBins', { bins: skill.missingBins.join(', ') })
-                    : null;
-                  return (
-                    <div key={rowKey} class={`qp-skill-item${isMounted ? ' is-mounted' : ''}`}>
+
+                <div class="qp-skill-toolbar">
+                  <div class="qp-skill-mode-toggle" role="group" aria-label={t('quick_input.tab_skills')}>
+                    <button
+                      type="button"
+                      class={`qp-skill-mode-btn${skillGroupMode === AGENT_SKILL_GROUP_MODE.DIR ? ' active' : ''}`}
+                      data-testid="qp-skill-mode-dir"
+                      aria-pressed={skillGroupMode === AGENT_SKILL_GROUP_MODE.DIR}
+                      onClick={() => {
+                        setSkillGroupMode(AGENT_SKILL_GROUP_MODE.DIR);
+                        setSkillFilterKey('all');
+                      }}
+                    >
+                      {t('quick_input.skills_group_by_dir')}
+                    </button>
+                    <button
+                      type="button"
+                      class={`qp-skill-mode-btn${skillGroupMode === AGENT_SKILL_GROUP_MODE.CATEGORY ? ' active' : ''}`}
+                      data-testid="qp-skill-mode-category"
+                      aria-pressed={skillGroupMode === AGENT_SKILL_GROUP_MODE.CATEGORY}
+                      onClick={() => {
+                        setSkillGroupMode(AGENT_SKILL_GROUP_MODE.CATEGORY);
+                        setSkillFilterKey('all');
+                      }}
+                    >
+                      {t('quick_input.skills_group_by_category')}
+                    </button>
+                  </div>
+                  <div class="qp-alias-hint qp-skill-hint">{t('quick_input.skills_usage_hint')}</div>
+                </div>
+
+                {skillFilterOptions.length > 0 && (
+                  <div class="controlled-nodes-group-filter qp-skill-filter-bar" role="tablist" aria-label={t('quick_input.tab_skills')}>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={effectiveSkillFilter === 'all'}
+                      data-testid="qp-skill-filter-all"
+                      class={`controlled-nodes-team-chip${effectiveSkillFilter === 'all' ? ' is-active' : ''}`}
+                      onClick={() => setSkillFilterKey('all')}
+                    >
+                      {t('quick_input.all')}
+                      <span class="controlled-nodes-team-chip-count">{searchableSkills.length}</span>
+                    </button>
+                    {skillFilterOptions.map((opt, idx) => (
                       <button
+                        key={opt.key}
                         type="button"
-                        role="option"
-                        aria-selected={isMounted}
-                        class="qp-skill-item-btn"
-                        data-testid={`qp-skill-item-${skill.name}`}
-                        data-skill-marker={marker}
-                        title={skill.description ? `${skill.name} — ${skill.description}` : skill.name}
-                        onClick={() => {
-                          onInsertSkill(skill);
-                          onClose();
-                        }}
+                        role="tab"
+                        aria-selected={effectiveSkillFilter === opt.key}
+                        data-testid={`qp-skill-filter-${idx}`}
+                        data-skill-filter={opt.key}
+                        class={`controlled-nodes-team-chip${effectiveSkillFilter === opt.key ? ' is-active' : ''}`}
+                        title={opt.label}
+                        onClick={() => setSkillFilterKey((curr) => (curr === opt.key ? 'all' : opt.key))}
                       >
-                        <span class="qp-skill-item-heading">
-                          <strong>{skill.name}</strong>
-                          {isMounted && (
-                            <span class="qp-skill-mounted-badge" data-testid={`qp-skill-mounted-${skill.name}`}>
-                              {t('quick_input.skill_mounted')}
-                            </span>
-                          )}
-                          <span class="qp-skill-source-badge" title={sourceLabel}>{sourceLabel}</span>
-                          {missingBinsText && (
-                            <span class="qp-skill-missing-badge" title={missingBinsText}>
-                              {missingBinsText}
-                            </span>
-                          )}
-                        </span>
-                        {skill.description && (
-                          <span class="qp-skill-desc">{skill.description}</span>
-                        )}
-                        <code class="qp-skill-marker">{marker}</code>
+                        {opt.label}
+                        <span class="controlled-nodes-team-chip-count">{opt.count}</span>
                       </button>
-                      <button
-                        type="button"
-                        class={`qp-skill-copy-btn${isCopied ? ' is-copied' : ''}`}
-                        data-testid={`qp-skill-copy-${skill.name}`}
-                        title={isCopied ? t('quick_input.copied_item') : t('quick_input.copy_item')}
-                        aria-label={isCopied ? t('quick_input.copied_item') : t('quick_input.copy_item')}
-                        onClick={(e) => handleCopyItem('skill', marker, e, rowKey)}
-                      >
-                        {isCopied ? '✓' : <CopyCardIcon />}
-                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <div class="qp-skill-items" role="listbox" aria-label={t('quick_input.tab_skills')}>
+                  {skillsLoading && dedupedSkills.length === 0 ? (
+                    <div class="qp-history-empty" data-testid="qp-skill-loading">{t('quick_input.loading')}</div>
+                  ) : visibleSkills.length === 0 ? (
+                    <div class="qp-history-empty qp-skill-empty-state">
+                      <span data-testid="qp-skill-empty">{skillSearch.trim() ? t('skill.no_results') : t('skill.empty')}</span>
+                      {skillSearch.trim() && (
+                        <button
+                          type="button"
+                          class="qp-skill-goto-marketplace-btn"
+                          data-testid="qp-skill-goto-marketplace"
+                          onClick={() => openMarketplaceWithQuery(skillSearch)}
+                        >
+                          {t('quick_input.skills_search_marketplace_cta', { query: skillSearch.trim() })}
+                        </button>
+                      )}
                     </div>
-                  );
-                })
-              )}
-            </div>
+                  ) : (
+                    <>
+                      {groupedSkills.map((group) => {
+                        const isCollapsed = Boolean(collapsedSkillGroups[`${skillGroupMode}:${group.key}`]);
+                        return (
+                          <section key={group.key} class="qp-skill-group" data-skill-group={group.key}>
+                            <button
+                              type="button"
+                              class="qp-skill-group-header"
+                              data-testid="qp-skill-group-header"
+                              aria-expanded={!isCollapsed}
+                              aria-label={t('quick_input.skills_toggle_group', { name: group.label })}
+                              onClick={() => setCollapsedSkillGroups((prev) => ({
+                                ...prev,
+                                [`${skillGroupMode}:${group.key}`]: !prev[`${skillGroupMode}:${group.key}`],
+                              }))}
+                            >
+                              <span class="qp-skill-group-caret" aria-hidden="true">{isCollapsed ? '▸' : '▾'}</span>
+                              <span class="qp-skill-group-title">{group.label}</span>
+                              {skillGroupMode === AGENT_SKILL_GROUP_MODE.DIR && (
+                                <span class={`qp-skill-scope-badge${group.isProject ? ' is-project' : ''}`}>
+                                  {group.isProject ? t('quick_input.skills_scope_project') : t('quick_input.skills_scope_user')}
+                                </span>
+                              )}
+                              {group.secondaryDir && (
+                                <span class="qp-skill-group-dir" title={group.secondaryDir}>{group.secondaryDir}</span>
+                              )}
+                              <span class="qp-skill-group-count">{group.items.length}</span>
+                            </button>
+                            {!isCollapsed && (
+                              <div class="qp-skill-group-grid">
+                                {group.items.map((skill, index) => {
+                                  const marker = buildAgentSkillMarker(skill, dedupedSkills);
+                                  const sourceLabel = agentSkillSourceLabel(skill);
+                                  const displayTitle = agentSkillDisplayTitle(skill);
+                                  const isMounted = Boolean(mountedSkillMarkers?.has(marker));
+                                  const rowKey = `${skill.name}:${skill.uri ?? skill.displayPath ?? skill.source ?? skill.sourceUrl ?? skill.layer ?? index}`;
+                                  const copyItemKey = `skill:${rowKey}`;
+                                  const isCopied = copiedKey === copyItemKey;
+                                  const missingBinsText = skill.missingBins && skill.missingBins.length > 0
+                                    ? t('sharedContext.management.agentSkills.missingBins', { bins: skill.missingBins.join(', ') })
+                                    : null;
+                                  const showDisambig = (visibleTitleCounts.get(displayTitle) ?? 0) > 1;
+                                  const disambigHint = skill.source?.trim() || agentSkillDirectoryGroup(skill);
+                                  const tooltipParts = [
+                                    skill.title && skill.title !== skill.name ? `${skill.title} (${skill.name})` : skill.name,
+                                    skill.description?.trim() || '',
+                                    sourceLabel,
+                                    missingBinsText || '',
+                                    marker,
+                                  ].filter(Boolean);
+                                  return (
+                                    <div
+                                      key={rowKey}
+                                      class={`qp-pill qp-alias-item qp-skill-item${isMounted ? ' is-mounted' : ''}${missingBinsText ? ' has-missing-bins' : ''}`}
+                                    >
+                                      <button
+                                        type="button"
+                                        role="option"
+                                        aria-selected={isMounted}
+                                        class="qp-skill-item-btn"
+                                        data-testid={`qp-skill-item-${skill.name}`}
+                                        data-skill-marker={marker}
+                                        title={tooltipParts.join('\n')}
+                                        onClick={() => {
+                                          onInsertSkill(skill);
+                                          onClose();
+                                        }}
+                                      >
+                                        <span class="qp-skill-title">
+                                          {displayTitle}
+                                          {showDisambig && disambigHint ? (
+                                            <span class="qp-skill-disambig"> @{disambigHint}</span>
+                                          ) : null}
+                                        </span>
+                                        {isMounted && (
+                                          <span class="qp-skill-mounted-badge" data-testid={`qp-skill-mounted-${skill.name}`}>
+                                            {t('quick_input.skill_mounted')}
+                                          </span>
+                                        )}
+                                        {missingBinsText && (
+                                          <span class="qp-skill-missing-indicator" title={missingBinsText} aria-label={missingBinsText}>
+                                            <span aria-hidden="true">⚠</span>
+                                            <span class="qp-sr-only">{missingBinsText}</span>
+                                          </span>
+                                        )}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        class={`qp-skill-copy-btn${isCopied ? ' is-copied' : ''}`}
+                                        data-testid={`qp-skill-copy-${skill.name}`}
+                                        title={isCopied ? t('quick_input.copied_item') : t('quick_input.copy_item')}
+                                        aria-label={isCopied ? t('quick_input.copied_item') : t('quick_input.copy_item')}
+                                        onClick={(e) => handleCopyItem('skill', marker, e, rowKey)}
+                                      >
+                                        {isCopied ? '✓' : <CopyCardIcon />}
+                                      </button>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </section>
+                        );
+                      })}
+                      {skillSearch.trim() && (
+                        <div class="qp-skill-market-jump-footer">
+                          <button
+                            type="button"
+                            class="qp-skill-goto-marketplace-btn"
+                            data-testid="qp-skill-goto-marketplace"
+                            onClick={() => openMarketplaceWithQuery(skillSearch)}
+                          >
+                            {t('quick_input.skills_search_marketplace_cta', { query: skillSearch.trim() })}
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              </>
+            ) : (
+              <div class="qp-skill-marketplace" data-testid="qp-skill-marketplace-pane">
+                <div class="qp-add-row qp-skill-search-row">
+                  <input
+                    ref={marketSearchInputRef}
+                    type="search"
+                    class="qp-add-input qp-machine-search-input"
+                    data-testid="qp-skill-market-search"
+                    value={marketSearch}
+                    onInput={(e) => setMarketSearch((e.target as HTMLInputElement).value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape' && marketSearch) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setMarketSearch('');
+                      } else if (e.key === 'Enter' && canSearchMarketplace) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        void runOnlineSkillSearch();
+                      }
+                    }}
+                    placeholder={t('quick_input.skills_market_placeholder')}
+                    aria-label={t('quick_input.skills_market_placeholder')}
+                  />
+                  {marketSearch && (
+                    <button
+                      type="button"
+                      class="qp-add-cancel qp-search-clear"
+                      data-testid="qp-skill-market-clear"
+                      aria-label={t('alias.cancel')}
+                      title={t('alias.cancel')}
+                      onClick={() => {
+                        setMarketSearch('');
+                        marketSearchInputRef.current?.focus();
+                      }}
+                    >✕</button>
+                  )}
+                  <button
+                    type="button"
+                    class="qp-toolbar-btn qp-skill-npx-btn"
+                    data-testid="qp-skill-npx-search"
+                    disabled={!canSearchMarketplace || onlineSearchState.status === 'loading'}
+                    title={t('quick_input.skills_npx_search')}
+                    aria-label={t('quick_input.skills_npx_search')}
+                    onClick={() => void runOnlineSkillSearch()}
+                  >
+                    {onlineSearchState.status === 'loading' ? t('quick_input.skills_npx_searching') : t('quick_input.skills_npx_search')}
+                  </button>
+                </div>
+
+                <div class="controlled-nodes-group-filter qp-skill-filter-bar" role="tablist" aria-label={t('quick_input.skills_tab_marketplace')}>
+                  {(['all', ...Object.values(AGENT_SKILLS_FEATURED_CATEGORY)] as const).map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      role="tab"
+                      aria-selected={marketCategory === cat}
+                      data-testid={`qp-skill-market-cat-${cat}`}
+                      class={`controlled-nodes-team-chip${marketCategory === cat ? ' is-active' : ''}`}
+                      onClick={() => setMarketCategory(cat)}
+                    >
+                      {t(`sharedContext.management.agentSkills.featured.categories.${cat}`)}
+                    </button>
+                  ))}
+                </div>
+
+                {(parsedMarketQuery.npxSource || onlineInstallMessage) && (
+                  <div class="qp-skill-market-banner">
+                    {parsedMarketQuery.npxSource && isAgentSkillSource(parsedMarketQuery.npxSource) && (() => {
+                      const repoBusyKey = `${parsedMarketQuery.npxSource}:${parsedMarketQuery.npxSkill ?? '*'}`;
+                      const repoBusy = onlineInstallBusyKey === repoBusyKey;
+                      const repoInstalled = Boolean(recentlyInstalledKeys[repoBusyKey]);
+                      return (
+                        <button
+                          type="button"
+                          class="qp-skill-npx-install-btn"
+                          data-testid="qp-skill-npx-install-repo"
+                          disabled={repoBusy || repoInstalled}
+                          title={!effectiveServerId ? t('quick_input.skills_npx_no_server') : undefined}
+                          onClick={() => void installOnlineSkill(parsedMarketQuery.npxSource!, parsedMarketQuery.npxSkill)}
+                        >
+                          {repoInstalled
+                            ? t('quick_input.skills_npx_installed')
+                            : repoBusy
+                              ? t('quick_input.skills_npx_installing')
+                              : parsedMarketQuery.npxSkill
+                                ? t('quick_input.skills_npx_install_repo', { source: `${parsedMarketQuery.npxSource}@${parsedMarketQuery.npxSkill}` })
+                                : t('quick_input.skills_npx_install_repo', { source: parsedMarketQuery.npxSource })}
+                        </button>
+                      );
+                    })()}
+                    {onlineInstallMessage && (
+                      <div class="qp-skill-npx-notice" data-testid="qp-skill-npx-notice">{onlineInstallMessage}</div>
+                    )}
+                  </div>
+                )}
+
+                <div class="qp-skill-market-body">
+                  {onlineSearchState.status !== 'idle' ? (
+                    <div class="qp-skill-npx-results" data-testid="qp-skill-npx-panel">
+                      <div class="qp-skill-npx-header">
+                        <span class="qp-skill-npx-title">{t('quick_input.skills_npx_results_title')}</span>
+                        <button
+                          type="button"
+                          class="qp-skill-npx-close"
+                          data-testid="qp-skill-npx-close"
+                          aria-label={t('quick_input.skills_npx_close')}
+                          title={t('quick_input.skills_npx_close')}
+                          onClick={() => {
+                            onlineSearchSeqRef.current += 1;
+                            setOnlineSearchState({ status: 'idle' });
+                            setOnlineInstallMessage(null);
+                          }}
+                        >✕</button>
+                      </div>
+                      {onlineSearchState.status === 'loading' && (
+                        <div class="qp-skill-npx-status" data-testid="qp-skill-npx-loading">{t('quick_input.skills_npx_searching')}</div>
+                      )}
+                      {onlineSearchState.status === 'error' && (
+                        <div class="qp-skill-npx-status is-error" data-testid="qp-skill-npx-error">{t('quick_input.skills_npx_unavailable')}</div>
+                      )}
+                      {onlineSearchState.status === 'ready' && onlineSearchState.results.length === 0 && (
+                        <div class="qp-skill-npx-status" data-testid="qp-skill-npx-empty">{t('quick_input.skills_npx_empty')}</div>
+                      )}
+                      {onlineSearchState.status === 'ready' && onlineSearchState.results.length > 0 && (
+                        <div class="qp-skill-npx-list">
+                          {onlineSearchState.results.map((result) => {
+                            const installKey = `${result.source}:${result.name}`;
+                            const localMatch = findInstalledSkillMatch(result.name, result.source);
+                            const isInstalled = Boolean(localMatch) || Boolean(recentlyInstalledKeys[installKey]);
+                            const isBusy = onlineInstallBusyKey === installKey;
+                            return (
+                              <div key={installKey} class="qp-skill-npx-row" data-testid={`qp-skill-npx-result-${result.name}`}>
+                                <div class="qp-skill-npx-meta">
+                                  <span class="qp-skill-npx-name">{localMatch ? agentSkillDisplayTitle(localMatch) : result.name}</span>
+                                  <span class="qp-skill-npx-source">{result.source} · {t('quick_input.skills_npx_installs', { count: result.installs })}</span>
+                                </div>
+                                <div class="qp-skill-market-actions">
+                                  {localMatch && (
+                                    <button
+                                      type="button"
+                                      class="qp-skill-market-attach-btn"
+                                      data-testid={`qp-skill-market-attach-${result.name}`}
+                                      onClick={() => {
+                                        onInsertSkill(localMatch);
+                                        onClose();
+                                      }}
+                                    >
+                                      {t('quick_input.skills_market_attach')}
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    class="qp-skill-npx-install-btn"
+                                    data-testid={`qp-skill-npx-install-${result.name}`}
+                                    disabled={isInstalled || isBusy}
+                                    title={!effectiveServerId && !isInstalled ? t('quick_input.skills_npx_no_server') : undefined}
+                                    onClick={() => void installOnlineSkill(result.source, result.name)}
+                                  >
+                                    {isInstalled
+                                      ? t('quick_input.skills_npx_installed')
+                                      : isBusy
+                                        ? t('quick_input.skills_npx_installing')
+                                        : t('quick_input.skills_npx_install')}
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div class="qp-skill-featured-list" data-testid="qp-skill-featured-list">
+                      <div class="qp-skill-featured-heading">{t('quick_input.skills_market_featured_title')}</div>
+                      {filteredFeaturedCatalog.length === 0 ? (
+                        <div class="qp-history-empty">{t('skill.no_results')}</div>
+                      ) : (
+                        filteredFeaturedCatalog.map((entry) => {
+                          const installKey = `${entry.source}:${entry.name}`;
+                          const localMatch = findInstalledSkillMatch(entry.name, entry.source);
+                          const isInstalled = Boolean(localMatch) || Boolean(recentlyInstalledKeys[installKey]);
+                          const isBusy = onlineInstallBusyKey === installKey;
+                          return (
+                            <div key={installKey} class="qp-skill-npx-row qp-skill-featured-row" data-testid={`qp-skill-featured-${entry.name}`}>
+                              <div class="qp-skill-npx-meta">
+                                <div class="qp-skill-featured-title-line">
+                                  <span class="qp-skill-npx-name">{localMatch ? agentSkillDisplayTitle(localMatch) : entry.name}</span>
+                                  <span class="qp-skill-scope-badge">{t(`sharedContext.management.agentSkills.featured.categories.${entry.category}`)}</span>
+                                </div>
+                                <span class="qp-skill-npx-source">{entry.source} · {t(entry.summaryKey)}</span>
+                              </div>
+                              <div class="qp-skill-market-actions">
+                                {localMatch && (
+                                  <button
+                                    type="button"
+                                    class="qp-skill-market-attach-btn"
+                                    data-testid={`qp-skill-market-attach-${entry.name}`}
+                                    onClick={() => {
+                                      onInsertSkill(localMatch);
+                                      onClose();
+                                    }}
+                                  >
+                                    {t('quick_input.skills_market_attach')}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  class="qp-skill-npx-install-btn"
+                                  data-testid={`qp-skill-npx-install-${entry.name}`}
+                                  disabled={isInstalled || isBusy}
+                                  title={!effectiveServerId && !isInstalled ? t('quick_input.skills_npx_no_server') : undefined}
+                                  onClick={() => void installOnlineSkill(entry.source, entry.name)}
+                                >
+                                  {isInstalled
+                                    ? t('quick_input.skills_npx_installed')
+                                    : isBusy
+                                      ? t('quick_input.skills_npx_installing')
+                                      : t('quick_input.skills_npx_install')}
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         )}
 

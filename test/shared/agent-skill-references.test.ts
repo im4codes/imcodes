@@ -1,11 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import {
+  AGENT_SKILL_CATEGORY,
+  agentSkillCategoryKey,
+  agentSkillDirectoryGroup,
+  agentSkillDisplayTitle,
+  agentSkillPrimaryGroup,
   agentSkillSourceLabel,
   buildAgentSkillMarker,
   deduplicateAgentSkillMarkersAgainstText,
+  deduplicateAgentSkills,
+  filterAgentSkills,
+  isProjectAgentSkillGroup,
   isTopLevelAgentSkillEntry,
   parseAgentSkillMarkers,
   parseAgentSkillReference,
+  parseAgentSkillSearchQuery,
   resolveAgentSkillReference,
 } from '../../shared/agent-skill-references.js';
 
@@ -159,5 +168,132 @@ describe('agent skill reference markers', () => {
         all,
       ),
     ).toEqual(['$$(deploy@user/deploy)']);
+  });
+
+  it('extracts directory groups, project scope, and functional categories cleanly', () => {
+    expect(agentSkillDirectoryGroup({ displayPath: '.claude/skills/openspec-apply-change', layer: 'project' })).toBe('.claude/skills');
+    expect(agentSkillDirectoryGroup({ displayPath: '~/.agents/skills/wecomcli-calendar', layer: 'user' })).toBe('~/.agents/skills');
+    expect(agentSkillDirectoryGroup({ displayPath: '~/.claude/skills/agents-sdk', layer: 'user' })).toBe('~/.claude/skills');
+    expect(agentSkillDirectoryGroup({ displayPath: '~/.gemini/skills/graphify', layer: 'user' })).toBe('~/.gemini/skills');
+    expect(agentSkillDirectoryGroup({ displayPath: '.codex\\skills\\my-skill\\SKILL.md', layer: 'project' })).toBe('.codex/skills');
+    expect(agentSkillDirectoryGroup({ layer: 'project' })).toBe('project');
+    expect(agentSkillDirectoryGroup({ layer: 'user' })).toBe('user');
+    expect(agentSkillDirectoryGroup({})).toBe('other');
+
+    expect(agentSkillPrimaryGroup({ source: 'WeComTeam/wecom-cli', author: 'wecom', displayPath: '~/.agents/skills/wecomcli-calendar', layer: 'user_default' })).toBe('WeComTeam/wecom-cli');
+    expect(agentSkillPrimaryGroup({ author: 'openspec', displayPath: '.claude/skills/openspec-apply-change', layer: 'project_escape_hatch' })).toBe('openspec');
+    expect(agentSkillPrimaryGroup({ displayPath: '.claude/skills/openspec-apply-change', layer: 'project_escape_hatch' })).toBe('.claude/skills');
+    expect(agentSkillPrimaryGroup({ displayPath: '~/.claude/skills/agents-sdk', layer: 'user_default' })).toBe('~/.claude/skills');
+    expect(agentSkillPrimaryGroup({ layer: 'project_escape_hatch' })).toBe('project');
+    expect(agentSkillPrimaryGroup({ layer: 'user_default' })).toBe('user');
+    expect(agentSkillDisplayTitle({ name: 'wecomcli-calendar', title: '企业微信日程技能' })).toBe('企业微信日程技能');
+    expect(agentSkillDisplayTitle({ name: 'custom-tool' })).toBe('custom-tool');
+
+    expect(isProjectAgentSkillGroup('.claude/skills')).toBe(true);
+    expect(isProjectAgentSkillGroup('project')).toBe(true);
+    expect(isProjectAgentSkillGroup('~/.agents/skills')).toBe(false);
+    expect(isProjectAgentSkillGroup('WeComTeam/wecom-cli', { displayPath: '~/.agents/skills/wecomcli-doc', layer: 'user_default' })).toBe(false);
+    expect(isProjectAgentSkillGroup('user')).toBe(false);
+
+    expect(agentSkillCategoryKey({ name: 'docx', description: 'Word' })).toBe(AGENT_SKILL_CATEGORY.OFFICE);
+    expect(agentSkillCategoryKey({ name: 'wecomcli-calendar', description: 'Schedule', source: 'WeComTeam/wecom-cli' })).toBe(AGENT_SKILL_CATEGORY.COLLABORATION);
+    expect(agentSkillCategoryKey({ name: 'wrangler', description: 'Cloudflare Workers CLI' })).toBe(AGENT_SKILL_CATEGORY.CLOUD);
+    expect(agentSkillCategoryKey({ name: 'openspec-explore', description: 'Explore change' })).toBe(AGENT_SKILL_CATEGORY.ENGINEERING);
+    expect(agentSkillCategoryKey({ name: 'playwright-cli', description: 'Browser automation' })).toBe(AGENT_SKILL_CATEGORY.AUTOMATION);
+    expect(agentSkillCategoryKey({ name: 'frontend-design', description: 'Design UI' })).toBe(AGENT_SKILL_CATEGORY.DESIGN);
+    expect(agentSkillCategoryKey({ name: 'my-custom-tool', description: 'Internal helper' })).toBe(AGENT_SKILL_CATEGORY.OTHER);
+  });
+
+  it('parses npx commands, shorthands, and prefix qualifiers without breaking ordinary or $ filtering', () => {
+    expect(parseAgentSkillSearchQuery('npx skills find cloudflare')).toEqual({
+      raw: 'npx skills find cloudflare',
+      terms: ['cloudflare'],
+      isNpxCommand: true,
+      onlineQuery: 'cloudflare',
+    });
+    expect(parseAgentSkillSearchQuery('npx -y skills add anthropics/skills --skill pdf -g')).toEqual({
+      raw: 'npx -y skills add anthropics/skills --skill pdf -g',
+      terms: [],
+      npxSource: 'anthropics/skills',
+      npxSkill: 'pdf',
+      isNpxCommand: true,
+      onlineQuery: 'pdf',
+    });
+    expect(parseAgentSkillSearchQuery('skills i WeComTeam/wecom-cli@wecomcli-doc')).toEqual({
+      raw: 'skills i WeComTeam/wecom-cli@wecomcli-doc',
+      terms: [],
+      npxSource: 'WeComTeam/wecom-cli',
+      npxSkill: 'wecomcli-doc',
+      isNpxCommand: true,
+      onlineQuery: 'wecomcli-doc',
+    });
+    expect(parseAgentSkillSearchQuery('dir:.claude cat:engineering mounted:true apply')).toEqual({
+      raw: 'dir:.claude cat:engineering mounted:true apply',
+      terms: ['apply'],
+      dirFilter: '.claude',
+      categoryFilter: 'engineering',
+      mountedFilter: true,
+      isNpxCommand: false,
+      onlineQuery: 'apply',
+    });
+
+    const skills = [
+      {
+        name: 'openspec-apply-change',
+        description: 'Apply OpenSpec change',
+        displayPath: '.claude/skills/openspec-apply-change',
+        layer: 'project' as const,
+      },
+      {
+        name: 'wecomcli-doc',
+        description: 'WeCom doc helper',
+        source: 'WeComTeam/wecom-cli',
+        displayPath: '~/.agents/skills/wecomcli-doc',
+        layer: 'user' as const,
+      },
+      {
+        name: 'wrangler',
+        description: 'Cloudflare Workers CLI',
+        displayPath: '~/.claude/skills/wrangler',
+        layer: 'user' as const,
+      },
+    ];
+    expect(filterAgentSkills(skills, 'group:wecom-cli').map((s) => s.name)).toEqual(['wecomcli-doc']);
+    expect(filterAgentSkills(skills, 'dir:.claude/skills').map((s) => s.name)).toEqual(['openspec-apply-change']);
+    expect(filterAgentSkills(skills, 'dir:~/.claude').map((s) => s.name)).toEqual(['wrangler']);
+    expect(filterAgentSkills(skills, 'layer:project').map((s) => s.name)).toEqual(['openspec-apply-change']);
+    expect(filterAgentSkills(skills, 'cat:cloud').map((s) => s.name)).toEqual(['wrangler']);
+    expect(filterAgentSkills(skills, 'npx skills find wecom doc').map((s) => s.name)).toEqual(['wecomcli-doc']);
+    expect(filterAgentSkills(skills, 'npx skills add WeComTeam/wecom-cli --skill wecomcli-doc').map((s) => s.name)).toEqual(['wecomcli-doc']);
+    expect(
+      filterAgentSkills(skills, 'mounted:true', {
+        mountedMarkers: new Set([buildAgentSkillMarker(skills[2]!, skills)]),
+      }).map((s) => s.name),
+    ).toEqual(['wrangler']);
+  });
+
+  it('deduplicates copies across directories/registries while keeping distinct explicit sources', () => {
+    const deduped = deduplicateAgentSkills([
+      { name: 'wrangler', description: '', displayPath: '~/.imcodes/skills/wrangler', uri: 'skill://user/wrangler', layer: 'user' as const },
+      { name: 'wrangler', description: 'Cloudflare CLI', displayPath: '~/.claude/skills/wrangler', uri: 'skill://user_default/wrangler', layer: 'user_default' as const },
+      { name: 'openspec-apply-change', description: 'Global', displayPath: '~/.claude/skills/openspec-apply-change', layer: 'user_default' as const },
+      { name: 'openspec-apply-change', description: 'Project', displayPath: '.claude/skills/openspec-apply-change', layer: 'project_escape_hatch' as const },
+      { name: 'wecomcli-doc', description: 'User copy', displayPath: '~/.claude/skills/wecomcli-doc', layer: 'user_default' as const },
+      { name: 'wecomcli-doc', description: 'Repo copy', source: 'WeComTeam/wecom-cli', displayPath: '~/.agents/skills/wecomcli-doc', layer: 'user_default' as const },
+      { name: 'deploy', description: 'Team deploy', source: 'team/deploy', displayPath: '.claude/skills/deploy', layer: 'project_escape_hatch' as const },
+      { name: 'deploy', description: 'Personal deploy', source: 'user/personal', displayPath: '~/.claude/skills/deploy', layer: 'user_default' as const },
+      { name: 'writer', description: 'User writer', source: 'https://example.org/team(release)/writer', uri: 'skill://user/writer', layer: 'user' as const },
+      { name: 'writer', description: 'Project writer', source: 'https://example.org/' + 'a'.repeat(280), uri: 'skill://project/writer', layer: 'project' as const },
+    ]);
+
+    expect(deduped.map((s) => [s.name, s.source ?? s.displayPath])).toEqual([
+      ['wrangler', '~/.claude/skills/wrangler'],
+      ['openspec-apply-change', '.claude/skills/openspec-apply-change'],
+      ['wecomcli-doc', 'WeComTeam/wecom-cli'],
+      ['deploy', 'team/deploy'],
+      ['deploy', 'user/personal'],
+      ['writer', 'https://example.org/team(release)/writer'],
+      ['writer', 'https://example.org/' + 'a'.repeat(280)],
+    ]);
   });
 });

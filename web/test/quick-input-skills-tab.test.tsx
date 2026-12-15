@@ -1,10 +1,17 @@
 /**
  * @vitest-environment jsdom
  */
-import { cleanup, fireEvent, render } from '@testing-library/preact';
+import { cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
 import { createRef } from 'preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentSkillEntry } from '@shared/agent-skills.js';
+
+const searchDirectoryMock = vi.fn();
+const runAgentSkillsMock = vi.fn();
+vi.mock('../src/api/agent-skills.js', () => ({
+  searchAgentSkillsDirectory: (...args: unknown[]) => searchDirectoryMock(...args),
+  runAgentSkills: (...args: unknown[]) => runAgentSkillsMock(...args),
+}));
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string, opts?: Record<string, unknown>) => (opts ? `${key}:${JSON.stringify(opts)}` : key), i18n: { language: 'en', changeLanguage: vi.fn() } }),
@@ -294,5 +301,178 @@ describe('QuickInputPanel skills tab', () => {
     })} />);
     expect(document.body.querySelector('[data-testid="qp-tab-skills"]')).toBeNull();
     expect(document.body.querySelector('[data-testid="qp-skill-search"]')).toBeNull();
+  });
+
+  it('groups by package source/author/dir, displays readable titles without path clutter, and deduplicates copies', () => {
+    const groupedSkills: AgentSkillEntry[] = [
+      {
+        name: 'wecomcli-calendar',
+        title: '企业微信日程技能',
+        description: 'WeCom calendar',
+        source: 'WeComTeam/wecom-cli',
+        displayPath: '~/.agents/skills/wecomcli-calendar',
+        layer: 'user_default',
+      },
+      {
+        name: 'wecomcli-doc',
+        title: '企业微信文档',
+        description: 'WeCom docs',
+        source: 'WeComTeam/wecom-cli',
+        displayPath: '~/.agents/skills/wecomcli-doc',
+        layer: 'user_default',
+      },
+      {
+        name: 'openspec-apply-change',
+        author: 'openspec',
+        description: 'Apply change',
+        displayPath: '.claude/skills/openspec-apply-change',
+        layer: 'project_escape_hatch',
+      },
+      {
+        name: 'agents-sdk',
+        title: 'Cloudflare Agents SDK',
+        description: 'Agents SDK',
+        displayPath: '~/.claude/skills/agents-sdk',
+        layer: 'user_default',
+      },
+      {
+        name: 'agents-sdk',
+        description: 'Duplicate in gemini',
+        displayPath: '~/.gemini/skills/agents-sdk',
+        layer: 'user_default',
+      },
+    ];
+
+    render(<QuickInputPanel {...props({
+      skills: groupedSkills,
+      onInsertSkill: vi.fn(),
+      openTabRequest: { tab: 'skills', seq: 1 },
+    })} />);
+
+    // Deduplicated from 5 -> 4 items
+    expect(document.body.querySelector('[data-testid="qp-skill-count"]')?.textContent).toBe('4');
+    expect(document.body.querySelectorAll('.qp-skill-item-btn')).toHaveLength(4);
+
+    // Primary group titles: WeComTeam/wecom-cli, openspec, ~/.claude/skills
+    const groupEls = Array.from(document.body.querySelectorAll<HTMLElement>('.qp-skill-group'));
+    expect(groupEls.map((el) => el.getAttribute('data-skill-group'))).toEqual([
+      'WeComTeam/wecom-cli',
+      'openspec',
+      '~/.claude/skills',
+    ]);
+
+    // Pills show readable title instead of raw path name or repeated source badge
+    const calendarBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="qp-skill-item-wecomcli-calendar"]')!;
+    const sdkBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="qp-skill-item-agents-sdk"]')!;
+    expect(calendarBtn.textContent).toContain('企业微信日程技能');
+    expect(calendarBtn.textContent).not.toContain('WeComTeam/wecom-cli');
+    expect(calendarBtn.textContent).not.toContain('~/.agents/skills');
+    expect(sdkBtn.textContent).toContain('Cloudflare Agents SDK');
+    expect(sdkBtn.textContent).not.toContain('~/.claude/skills');
+    expect(calendarBtn.getAttribute('title')).toContain('企业微信日程技能 (wecomcli-calendar)');
+    expect(calendarBtn.getAttribute('title')).toContain('WeComTeam/wecom-cli');
+
+    // Collapsing first group hides its 2 pills
+    const firstHeader = groupEls[0]!.querySelector<HTMLButtonElement>('[data-testid="qp-skill-group-header"]')!;
+    expect(firstHeader.getAttribute('aria-expanded')).toBe('true');
+    fireEvent.click(firstHeader);
+    expect(firstHeader.getAttribute('aria-expanded')).toBe('false');
+    expect(document.body.querySelector('[data-testid="qp-skill-item-wecomcli-calendar"]')).toBeNull();
+
+    // Category mode regroups by functional category and filters with chips
+    fireEvent.click(document.body.querySelector('[data-testid="qp-skill-mode-category"]')!);
+    const catGroups = Array.from(document.body.querySelectorAll<HTMLElement>('.qp-skill-group')).map((el) => el.getAttribute('data-skill-group'));
+    expect(catGroups).toEqual(['collaboration', 'engineering', 'cloud']);
+
+    const cloudFilter = document.body.querySelector<HTMLButtonElement>('[data-skill-filter="cloud"]')!;
+    fireEvent.click(cloudFilter);
+    expect(document.body.querySelector('[data-testid="qp-skill-count"]')?.textContent).toBe('1');
+    expect(document.body.querySelector('[data-testid="qp-skill-item-agents-sdk"]')).toBeTruthy();
+  });
+
+  it('supports JetBrains-style Installed -> Marketplace handoff, npx search, 1-click install, serverId fallback, and race cancellation', async () => {
+    searchDirectoryMock.mockReset();
+    runAgentSkillsMock.mockReset();
+
+    let resolveStale!: (v: unknown) => void;
+    searchDirectoryMock
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveStale = resolve; }))
+      .mockResolvedValueOnce([
+        { name: 'playwright-cli', source: 'microsoft/playwright-cli', installs: 4200 },
+      ]);
+    runAgentSkillsMock.mockResolvedValue({ ok: true, output: 'installed', skills: [] });
+
+    const onRefreshSkills = vi.fn();
+    const onInsertSkill = vi.fn();
+    const installed: AgentSkillEntry[] = [
+      {
+        name: 'docx',
+        title: 'Word Documents',
+        description: 'Create and edit docx files',
+        source: 'anthropics/skills',
+        displayPath: '~/.agents/skills/docx',
+        layer: 'user_default',
+      },
+    ];
+
+    const { rerender } = render(<QuickInputPanel {...props({
+      skills: installed,
+      onInsertSkill,
+      onRefreshSkills,
+      openTabRequest: { tab: 'skills', seq: 1 },
+    })} />);
+
+    // Installed subtab active by default; local search filters without calling online directory
+    const localInput = document.body.querySelector<HTMLInputElement>('[data-testid="qp-skill-search"]')!;
+    fireEvent.input(localInput, { target: { value: 'playwright' } });
+    expect(searchDirectoryMock).not.toHaveBeenCalled();
+
+    // Jump to Marketplace with local zero-hit CTA -> triggers stale request #1
+    const ctaBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="qp-skill-goto-marketplace"]')!;
+    fireEvent.click(ctaBtn);
+    expect(searchDirectoryMock).toHaveBeenCalledWith('playwright');
+    expect(document.body.querySelector('[data-testid="qp-skill-marketplace-pane"]')).toBeTruthy();
+
+    // Trigger newer npx search before request #1 resolves -> stale response must be ignored
+    const marketInput = document.body.querySelector<HTMLInputElement>('[data-testid="qp-skill-market-search"]')!;
+    fireEvent.input(marketInput, { target: { value: 'npx skills find playwright-cli' } });
+    fireEvent.click(document.body.querySelector('[data-testid="qp-skill-npx-search"]')!);
+    expect(searchDirectoryMock).toHaveBeenLastCalledWith('playwright-cli');
+
+    resolveStale([{ name: 'stale-skill', source: 'old/repo', installs: 1 }]);
+    await waitFor(() => {
+      expect(document.body.querySelector('[data-testid="qp-skill-npx-result-playwright-cli"]')).toBeTruthy();
+    });
+    expect(document.body.querySelector('[data-testid="qp-skill-npx-result-stale-skill"]')).toBeNull();
+
+    // Without serverId, clicking install degrades cleanly without throwing
+    fireEvent.click(document.body.querySelector('[data-testid="qp-skill-npx-install-playwright-cli"]')!);
+    expect(runAgentSkillsMock).not.toHaveBeenCalled();
+    expect(document.body.querySelector('[data-testid="qp-skill-npx-notice"]')?.textContent).toBe('quick_input.skills_npx_no_server');
+
+    // Supply serverId -> install succeeds and refreshes skills
+    rerender(<QuickInputPanel {...props({
+      skills: installed,
+      serverId: 'srv-1',
+      onInsertSkill,
+      onRefreshSkills,
+      openTabRequest: { tab: 'skills', seq: 1 },
+    })} />);
+    onRefreshSkills.mockClear();
+    fireEvent.click(document.body.querySelector('[data-testid="qp-skill-npx-install-playwright-cli"]')!);
+    await waitFor(() => {
+      expect(runAgentSkillsMock).toHaveBeenCalledWith('srv-1', {
+        action: 'add',
+        source: 'microsoft/playwright-cli',
+        names: ['playwright-cli'],
+      });
+    });
+    expect(onRefreshSkills).toHaveBeenCalledTimes(1);
+
+    // Clearing marketplace search shows Featured catalog where locally installed `docx` has Attach CTA
+    fireEvent.click(document.body.querySelector('[data-testid="qp-skill-market-clear"]')!);
+    expect(document.body.querySelector('[data-testid="qp-skill-featured-docx"]')).toBeTruthy();
+    fireEvent.click(document.body.querySelector('[data-testid="qp-skill-market-attach-docx"]')!);
+    expect(onInsertSkill).toHaveBeenCalledWith(installed[0]);
   });
 });

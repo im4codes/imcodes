@@ -38,10 +38,10 @@ async function home(): Promise<string> {
   return dir;
 }
 
-async function skill(root: string, name: string, frontMatter: string): Promise<string> {
+async function skill(root: string, name: string, frontMatter: string, body: string = `\n# ${name}\n`): Promise<string> {
   const dir = join(root, '.agents', 'skills', name);
   await mkdir(dir, { recursive: true });
-  await writeFile(join(dir, 'SKILL.md'), `---\n${frontMatter}\n---\n\n# ${name}\n`);
+  await writeFile(join(dir, 'SKILL.md'), `---\n${frontMatter}\n---\n${body}`);
   return dir;
 }
 
@@ -389,6 +389,74 @@ describe('composer skill references', () => {
     expect(expanded.expanded).toEqual(['openspec-explore', 'repo-workflow']);
     expect(expanded.text).toContain('# Explore body');
     expect(expanded.text).toContain('# Repo Workflow Body');
+  });
+
+  it('deduplicates non-conflicting project/user/registry copies while preserving distinct explicit sources', async () => {
+    const root = await home();
+    const project = join(root, 'workspace');
+    await mkdir(join(root, '.claude', 'skills', 'shared-skill'), { recursive: true });
+    await writeFile(join(root, '.claude', 'skills', 'shared-skill', 'SKILL.md'), '---\ndescription: User copy\n---\nUSER_COPY\n');
+    await mkdir(join(project, '.claude', 'skills', 'shared-skill'), { recursive: true });
+    await writeFile(join(project, '.claude', 'skills', 'shared-skill', 'SKILL.md'), '---\ndescription: Project copy\n---\nPROJECT_COPY\n');
+
+    await mkdir(join(root, '.claude', 'skills', 'deploy'), { recursive: true });
+    await writeFile(join(root, '.claude', 'skills', 'deploy', 'SKILL.md'), '---\ndescription: Personal deploy\n---\nPERSONAL\n');
+    await mkdir(join(project, '.claude', 'skills', 'deploy'), { recursive: true });
+    await writeFile(join(project, '.claude', 'skills', 'deploy', 'SKILL.md'), '---\ndescription: Team deploy\n---\nTEAM\n');
+    await mkdir(join(root, '.agents'), { recursive: true });
+    await writeFile(join(root, '.agents', '.skill-lock.json'), JSON.stringify({
+      version: 1,
+      skills: { deploy: { source: 'user/personal' } },
+    }));
+    await writeFile(join(project, 'skills-lock.json'), JSON.stringify({
+      version: 1,
+      skills: { deploy: { source: 'team/deploy' } },
+    }));
+
+    const listed = await listAgentSkills(root, { projectDir: project });
+    const shared = listed.filter((s) => s.name === 'shared-skill');
+    expect(shared).toHaveLength(1);
+    expect(shared[0]?.displayPath).toBe('.claude/skills/shared-skill');
+    expect(listed.filter((s) => s.name === 'deploy').map((s) => s.source)).toEqual(['team/deploy', 'user/personal']);
+
+    const expanded = await expandAgentSkillReferences('run $$(shared-skill) and $$(deploy@team/deploy)', root, { projectDir: project });
+    expect(expanded.unresolved).toEqual([]);
+    expect(expanded.text).toContain('PROJECT_COPY');
+    expect(expanded.text).toContain('TEAM');
+  });
+
+  it('extracts SKILL.md readable titles and authors while skipping fenced code comments', async () => {
+    const root = await home();
+    await skill(
+      root,
+      'wecomcli-calendar',
+      'description: WeCom calendar',
+      '```bash\n# shell comment not heading\n```\n\n# 企业微信日程技能\n\nDetails here.\n',
+    );
+    await skill(
+      root,
+      'openspec-apply-change',
+      'description: Apply change\nmetadata:\n  author: openspec',
+      '## Secondary heading only\n',
+    );
+    await skill(
+      root,
+      'graphify',
+      'description: Knowledge graph',
+      '# /graphify\n',
+    );
+    const bodyOnlyDir = join(root, '.claude', 'skills', 'body-only');
+    await mkdir(bodyOnlyDir, { recursive: true });
+    await writeFile(join(bodyOnlyDir, 'SKILL.md'), '# Cloudflare Basin\nNo YAML frontmatter.\n');
+
+    const listed = await listAgentSkills(root);
+    const byName = Object.fromEntries(listed.map((s) => [s.name, s]));
+    expect(byName['wecomcli-calendar']?.title).toBe('企业微信日程技能');
+    expect(byName['openspec-apply-change']?.author).toBe('openspec');
+    expect(byName['openspec-apply-change']?.title).toBeUndefined();
+    expect(byName['graphify']?.title).toBeUndefined();
+    expect(byName['body-only']?.title).toBe('Cloudflare Basin');
+    expect(byName['body-only']?.description).toBe('');
   });
 
   it('rejects redirected or tampered registry entries escaping homeDir/projectDir during list and expansion while keeping scoped links and nested managed skills', async () => {

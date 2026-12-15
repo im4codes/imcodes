@@ -94,6 +94,7 @@ import {
   agentSkillSourceLabel,
   buildAgentSkillMarker,
   deduplicateAgentSkillMarkersAgainstText,
+  deduplicateAgentSkills,
   filterAgentSkills,
   parseAgentSkillMarkers,
 } from '@shared/agent-skill-references.js';
@@ -4617,7 +4618,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       activeSession ? { sessionName: activeSession.name, projectDir: activeSession.projectDir } : undefined,
     ).then((skills) => {
       if (agentSkillsReqGenRef.current === reqGen) {
-        setAgentSkillsState({ contextKey: targetContextKey, skills });
+        setAgentSkillsState({ contextKey: targetContextKey, skills: deduplicateAgentSkills(skills) });
       }
     }).catch(() => {
       if (agentSkillsReqGenRef.current === reqGen) {
@@ -16733,6 +16734,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             onClearHistory={quickData.clearHistory}
             onClearSessionHistory={quickData.clearSessionHistory}
             ws={ws}
+            serverId={serverId}
             sessionCwd={activeSession?.projectDir}
             onAppendPaths={appendToInput}
             onInsertAlias={insertAliasMarker}
