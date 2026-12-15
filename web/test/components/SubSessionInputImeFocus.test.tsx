@@ -291,10 +291,41 @@ describe('SubSessionCard / SubSessionBar / SubSessionWindow input, gesture isola
     fireEvent.touchEnd(previewBlank);
     expect(onOpen).toHaveBeenCalledWith('sub-fb');
 
-    // Fallback <input class="subcard-input"> inside .subcard-input-area (when quickData is absent)
+    // Fallback <input class="subcard-input"> inside .subcard-input-area (when quickData is absent, desktop horizontal card mode)
     cleanup();
     const fallbackOpen = vi.fn();
     const fallbackView = render(
+      <SubSessionBar
+        subSessions={[subFallback]}
+        openIds={new Set()}
+        collapsed={false}
+        desktopLayoutCapable={true}
+        desktopLayout={SUBSESSION_DESKTOP_LAYOUT.HORIZONTAL}
+        onOpen={fallbackOpen}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        ws={makeWsStub()}
+        connected={true}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    const fallbackInput = fallbackView.container.querySelector('.subcard-input-area input.subcard-input') as HTMLInputElement;
+    expect(fallbackInput).toBeTruthy();
+    const fallbackWrap = fallbackView.container.querySelector('.subcard-drag-wrap') as HTMLDivElement;
+    firePointer(fallbackInput, 'pointerdown', 'touch');
+    expect(fallbackWrap.draggable).toBe(false);
+    fireEvent.touchStart(fallbackInput, { touches: [{ clientX: 20, clientY: 20 }] });
+    fireEvent.touchEnd(fallbackInput);
+    fireEvent.click(fallbackInput);
+    fireEvent.dblClick(fallbackInput);
+    fallbackInput.focus();
+    expect(document.activeElement).toBe(fallbackInput);
+    expect(isSubSessionBarInputTarget(fallbackInput)).toBe(true);
+    expect(fallbackOpen).not.toHaveBeenCalled();
+
+    // Mobile disables card preview mode completely, so no .subcard-drag-wrap or .subcard-input-area renders.
+    fallbackView.rerender(
       <SubSessionBar
         subSessions={[subFallback]}
         openIds={new Set()}
@@ -309,19 +340,8 @@ describe('SubSessionCard / SubSessionBar / SubSessionWindow input, gesture isola
         onHistory={vi.fn()}
       />,
     );
-    const fallbackInput = fallbackView.container.querySelector('.subcard-input-area input.subcard-input') as HTMLInputElement;
-    expect(fallbackInput).toBeTruthy();
-    const fallbackWrap = fallbackView.container.querySelector('.subcard-drag-wrap') as HTMLDivElement;
-    expect(fallbackWrap.draggable).toBe(false);
-    firePointer(fallbackInput, 'pointerdown', 'touch');
-    fireEvent.touchStart(fallbackInput, { touches: [{ clientX: 20, clientY: 20 }] });
-    fireEvent.touchEnd(fallbackInput);
-    fireEvent.click(fallbackInput);
-    fireEvent.dblClick(fallbackInput);
-    fallbackInput.focus();
-    expect(document.activeElement).toBe(fallbackInput);
-    expect(isSubSessionBarInputTarget(fallbackInput)).toBe(true);
-    expect(fallbackOpen).not.toHaveBeenCalled();
+    expect(fallbackView.container.querySelector('.subcard-drag-wrap')).toBeNull();
+    expect(fallbackView.container.querySelector('.subcard-input-area')).toBeNull();
   });
 
   it('keeps SubSessionWindow composer focused with simulated IME while yielding .subcard-bar on mobile', async () => {
