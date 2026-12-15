@@ -53,6 +53,8 @@ const REQUIRED_CLI_CONTROL_KEYS = [
   'cli_control_clear_stale_groups',
   'cli_control_needs_reconfirm_warning',
   'cli_control_reconfirm_action',
+  'cli_control_auto_unlock_toggle',
+  'cli_control_auto_unlock_hint',
 ] as const;
 
 describe('Web Server CLI control UI and 7-locale i18n', () => {
@@ -451,6 +453,135 @@ describe('Web Server CLI control UI and 7-locale i18n', () => {
       />,
     );
     expect(screen.queryByTestId('server-cli-control-reconfirm-srv-dash')).toBeNull();
+  });
+
+  it('renders MCP auto-unlock checkbox unchecked by default only when CLI control is enabled, persists changes without flicker, and resets on disable', async () => {
+    vi.useFakeTimers();
+    try {
+      apiFetchMock.mockImplementation(async (path: string) => {
+        if (path === '/api/server') {
+          return {
+            servers: [{
+              id: 'srv-unlock',
+              name: 'Unlock Host',
+              status: 'online',
+              lastHeartbeatAt: Date.now(),
+              createdAt: 1_700_000_000_000,
+              isOwner: true,
+              cliControlEnabled: false,
+              cliControlAutoUnlockEnabled: false,
+              cliControlTeamIds: null,
+              defaultCliControlTeamIds: ['t1'],
+            }],
+          };
+        }
+        if (path === '/api/auth/user/me/keys') return { keys: [] };
+        return {};
+      });
+
+      updateServerCliControlMock
+        .mockResolvedValueOnce({
+          ok: true,
+          serverId: 'srv-unlock',
+          enabled: true,
+          autoUnlockEnabled: false,
+          runtimeStatus: 'unconfirmed',
+          teamIds: ['t1'],
+          defaultTeamIds: ['t1'],
+          availableTeams: [{ id: 't1', name: 'Ops', role: 'owner' }],
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          serverId: 'srv-unlock',
+          enabled: true,
+          autoUnlockEnabled: true,
+          runtimeStatus: 'unconfirmed',
+          teamIds: ['t1'],
+          defaultTeamIds: ['t1'],
+          availableTeams: [{ id: 't1', name: 'Ops', role: 'owner' }],
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          serverId: 'srv-unlock',
+          enabled: false,
+          autoUnlockEnabled: false,
+          runtimeStatus: 'disabled',
+          teamIds: ['t1'],
+          defaultTeamIds: ['t1'],
+          availableTeams: [{ id: 't1', name: 'Ops', role: 'owner' }],
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          serverId: 'srv-unlock',
+          enabled: true,
+          autoUnlockEnabled: false,
+          runtimeStatus: 'active',
+          teamIds: ['t1'],
+          defaultTeamIds: ['t1'],
+          availableTeams: [{ id: 't1', name: 'Ops', role: 'owner' }],
+        });
+
+      getServerCliControlMock.mockResolvedValue({
+        ok: true,
+        serverId: 'srv-unlock',
+        enabled: true,
+        autoUnlockEnabled: true,
+        runtimeStatus: 'active',
+        teamIds: ['t1'],
+        defaultTeamIds: ['t1'],
+        availableTeams: [{ id: 't1', name: 'Ops', role: 'owner' }],
+      });
+
+      render(
+        <DashboardPage
+          onSelectServer={vi.fn()}
+          onLogout={vi.fn()}
+          onOpenUsageSummary={vi.fn()}
+          sharedEntries={[]}
+          sharedEntriesLoading={false}
+          sharedEntriesLoaded={true}
+          sharedEntriesError={null}
+          openingSharedEntryId={null}
+          onOpenSharedEntry={vi.fn()}
+          onRefreshSharedEntries={vi.fn()}
+        />,
+      );
+
+      // Hidden when CLI control is disabled
+      const cliToggle = await screen.findByTestId('server-cli-control-toggle-srv-unlock') as HTMLInputElement;
+      expect(cliToggle.checked).toBe(false);
+      expect(screen.queryByTestId('server-cli-control-auto-unlock-srv-unlock')).toBeNull();
+
+      // Enable CLI control -> auto-unlock checkbox appears UNCHECKED by default
+      fireEvent.click(cliToggle);
+      const unlockCheckbox = await screen.findByTestId('server-cli-control-auto-unlock-srv-unlock') as HTMLInputElement;
+      expect(unlockCheckbox.checked).toBe(false);
+      expect(screen.getByText('server.cli_control_auto_unlock_toggle')).toBeTruthy();
+      expect(screen.getByText('server.cli_control_auto_unlock_hint')).toBeTruthy();
+
+      // Check auto-unlock -> persists enabled=true, autoUnlockEnabled=true and stays checked past 450ms refresh timer
+      fireEvent.click(unlockCheckbox);
+      await waitFor(() => {
+        expect(updateServerCliControlMock).toHaveBeenLastCalledWith('srv-unlock', { enabled: true, autoUnlockEnabled: true });
+      });
+      await waitFor(() => {
+        expect((screen.getByTestId('server-cli-control-auto-unlock-srv-unlock') as HTMLInputElement).checked).toBe(true);
+      });
+
+      await vi.advanceTimersByTimeAsync(500);
+      expect((screen.getByTestId('server-cli-control-auto-unlock-srv-unlock') as HTMLInputElement).checked).toBe(true);
+
+      // Disable CLI control -> auto-unlock hides; re-enabling keeps auto-unlock unchecked!
+      fireEvent.click(screen.getByTestId('server-cli-control-toggle-srv-unlock'));
+      await waitFor(() => {
+        expect(screen.queryByTestId('server-cli-control-auto-unlock-srv-unlock')).toBeNull();
+      });
+      fireEvent.click(screen.getByTestId('server-cli-control-toggle-srv-unlock'));
+      const reopenedUnlock = await screen.findByTestId('server-cli-control-auto-unlock-srv-unlock') as HTMLInputElement;
+      expect(reopenedUnlock.checked).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('provides all CLI control translation keys across all 7 locales', () => {

@@ -1,5 +1,8 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Hono } from 'hono';
 import type { Database } from '../src/db/client.js';
 import type { Env } from '../src/env.js';
@@ -13,7 +16,7 @@ import { createCloudDocsRoutes } from '../src/routes/cloud-docs.js';
 import { resolveDaemonCallerAuthority } from '../src/security/daemon-scope.js';
 import { admitMachineAction, issueSharedMachineAuthorityForSession } from '../src/share/shared-machine-authority.js';
 import { gateMachineAction, resetMachineActionGateForTests } from '../src/security/machine-action-gate.js';
-import { resolveHostCliControlPolicy, isControlledTargetWithinHostCliControlPolicy } from '../src/share/host-cli-control.js';
+import { resolveHostCliControlPolicy, isControlledTargetWithinHostCliControlPolicy, isHostCliControlAutoUnlockEnabled } from '../src/share/host-cli-control.js';
 import { isSharedOrContributedServer } from '../src/security/server-share-boundary.js';
 import { __setLoadedEnterpriseServerPluginForTests } from '../src/enterprise-host.js';
 import { buildEnterpriseHostDeps } from '../src/index.js';
@@ -55,6 +58,7 @@ type MockServerRow = {
   revoked_at: number | null;
   host_server_id: string | null;
   cli_control_enabled: boolean;
+  cli_control_auto_unlock_enabled: boolean;
   cli_control_team_ids: string[] | null;
   cli_control_runtime_status?: string | null;
 };
@@ -247,9 +251,24 @@ function createMockDb() {
         return {
           ...srv,
           server_status: srv.status,
+          cli_control_auto_unlock_enabled: srv.cli_control_auto_unlock_enabled === true,
           cli_control_runtime_status: srv.cli_control_runtime_status ?? (srv.cli_control_enabled ? 'unconfirmed' : 'disabled'),
           owner_status: owner.status,
         } as T;
+      }
+      // isHostCliControlAutoUnlockEnabled
+      if (normalized.includes('COALESCE(cli_control_auto_unlock_enabled, FALSE) = TRUE') && normalized.includes('FROM servers')) {
+        const srv = servers.get(String(params[0]));
+        if (
+          !srv
+          || srv.revoked_at != null
+          || srv.node_role === NODE_ROLE.CONTROLLED
+          || srv.cli_control_enabled !== true
+          || srv.cli_control_auto_unlock_enabled !== true
+        ) {
+          return null;
+        }
+        return { authorized: 1 } as T;
       }
       // resolveServerRole / getServerById
       if (normalized.includes('SELECT * FROM servers WHERE id = $1')) {
@@ -372,6 +391,7 @@ function createMockDb() {
         const teamIds = params[2] as string[] | null;
         const userId = String(params[3]);
         const runtimeStatus = params[4] !== undefined ? String(params[4]) : (enabled ? 'unconfirmed' : 'disabled');
+        const autoUnlockEnabled = params[5] !== undefined ? Boolean(params[5]) : (enabled ? undefined : false);
         const srv = servers.get(id);
         if (!srv || srv.user_id !== userId || srv.node_role === NODE_ROLE.CONTROLLED || srv.revoked_at != null) {
           return { changes: 0 };
@@ -379,6 +399,9 @@ function createMockDb() {
         srv.cli_control_enabled = enabled;
         srv.cli_control_team_ids = Array.isArray(teamIds) ? [...teamIds] : null;
         srv.cli_control_runtime_status = runtimeStatus;
+        if (autoUnlockEnabled !== undefined) {
+          srv.cli_control_auto_unlock_enabled = autoUnlockEnabled;
+        }
         return { changes: 1 };
       }
       if (normalized.startsWith('UPDATE servers SET cli_control_runtime_status =')) {
@@ -421,6 +444,7 @@ function createMockDb() {
       revoked_at: null,
       host_server_id: null,
       cli_control_enabled: false,
+      cli_control_auto_unlock_enabled: false,
       cli_control_team_ids: null,
       cli_control_runtime_status: 'disabled',
       ...partial,
@@ -1309,5 +1333,140 @@ describe('host CLI control & group authorization', () => {
     } finally {
       __setLoadedEnterpriseServerPluginForTests(null);
     }
+  });
+
+  it('defaults cli_control_auto_unlock_enabled to false, gates PATCH/GET/audit/reset, and enforces isHostCliControlAutoUnlockEnabled boundaries', async () => {
+    const testDir = dirname(fileURLToPath(import.meta.url));
+    const migrationSql = readFileSync(
+      resolve(testDir, '../src/db/migrations/154_server_cli_control_auto_unlock.sql'),
+      'utf8',
+    );
+    expect(migrationSql).toContain('ALTER TABLE servers ADD COLUMN IF NOT EXISTS cli_control_auto_unlock_enabled BOOLEAN NOT NULL DEFAULT FALSE;');
+
+    const state = createMockDb();
+    state.teams.set('team-a', { id: 'team-a', name: 'Team A' });
+    state.teamMembers.push({ team_id: 'team-a', user_id: 'owner-1', role: 'owner' });
+    // Existing host already upgraded with cli_control_enabled=true MUST still default autoUnlock to false.
+    state.addServer({
+      id: 'host-upgraded',
+      user_id: 'owner-1',
+      cli_control_enabled: true,
+      cli_control_auto_unlock_enabled: false,
+      cli_control_team_ids: ['team-a'],
+      cli_control_runtime_status: 'active',
+    });
+    state.addServer({
+      id: 'ctl-node',
+      user_id: 'owner-1',
+      node_role: NODE_ROLE.CONTROLLED,
+      node_id: '9000000099',
+      cli_control_enabled: true,
+      cli_control_auto_unlock_enabled: true,
+    });
+
+    const app = new Hono<{ Bindings: Env }>();
+    app.use('*', async (c, next) => {
+      c.env = { DB: state.db, JWT_SIGNING_KEY: JWT_KEY } as Env;
+      await next();
+    });
+    app.route('/api/server', serverRoutes);
+
+    // 1. Upgraded host reads false across GET /api/server, GET /:id/cli-control, and authoritative helper
+    const listBefore = await app.request('/api/server', { headers: webHeaders('owner-1') });
+    expect(listBefore.status).toBe(200);
+    await expect(listBefore.json()).resolves.toMatchObject({
+      servers: [{ id: 'host-upgraded', cliControlEnabled: true, cliControlAutoUnlockEnabled: false }],
+    });
+    const getBefore = await app.request('/api/server/host-upgraded/cli-control', { headers: webHeaders('owner-1') });
+    expect(getBefore.status).toBe(200);
+    await expect(getBefore.json()).resolves.toMatchObject({ enabled: true, autoUnlockEnabled: false });
+    expect(await isHostCliControlAutoUnlockEnabled(state.db, 'host-upgraded')).toBe(false);
+
+    // 2. Non-owner & daemon token are refused 403 when updating autoUnlockEnabled
+    const outsiderPatch = await app.request('/api/server/host-upgraded/cli-control', {
+      method: 'PATCH',
+      headers: webHeaders('outsider-1'),
+      body: JSON.stringify({ enabled: true, autoUnlockEnabled: true }),
+    });
+    expect(outsiderPatch.status).toBe(403);
+    const daemonPatch = await app.request('/api/server/host-upgraded/cli-control', {
+      method: 'PATCH',
+      headers: daemonHeaders('host-upgraded', 'tok-host-upgraded'),
+      body: JSON.stringify({ enabled: true, autoUnlockEnabled: true }),
+    });
+    expect(daemonPatch.status).toBe(403);
+
+    // 3. Contradictory { enabled: false, autoUnlockEnabled: true } returns 400 invalid_body without mutating state
+    const badCombo = await app.request('/api/server/host-upgraded/cli-control', {
+      method: 'PATCH',
+      headers: webHeaders('owner-1'),
+      body: JSON.stringify({ enabled: false, autoUnlockEnabled: true }),
+    });
+    expect(badCombo.status).toBe(400);
+    expect(state.servers.get('host-upgraded')!.cli_control_enabled).toBe(true);
+
+    // 4. Owner enables autoUnlockEnabled -> persists, audits, and returns true across API & helper
+    const enableUnlock = await app.request('/api/server/host-upgraded/cli-control', {
+      method: 'PATCH',
+      headers: webHeaders('owner-1'),
+      body: JSON.stringify({ enabled: true, autoUnlockEnabled: true }),
+    });
+    expect(enableUnlock.status).toBe(200);
+    await expect(enableUnlock.json()).resolves.toMatchObject({ enabled: true, autoUnlockEnabled: true, teamIds: ['team-a'] });
+    expect(state.auditLogs.at(-1)?.action).toBe('server.cli_control.update');
+    expect(JSON.parse(String(state.auditLogs.at(-1)?.details))).toEqual({
+      enabled: true,
+      teamIds: ['team-a'],
+      autoUnlockEnabled: true,
+    });
+    expect(await isHostCliControlAutoUnlockEnabled(state.db, 'host-upgraded')).toBe(true);
+
+    const listEnabled = await app.request('/api/server', { headers: webHeaders('owner-1') });
+    await expect(listEnabled.json()).resolves.toMatchObject({
+      servers: [{ id: 'host-upgraded', cliControlEnabled: true, cliControlAutoUnlockEnabled: true }],
+    });
+
+    // 5. Updating groups without autoUnlockEnabled (legacy client compat) preserves enabled autoUnlock=true
+    const teamEditCompat = await app.request('/api/server/host-upgraded/cli-control', {
+      method: 'PATCH',
+      headers: webHeaders('owner-1'),
+      body: JSON.stringify({ enabled: true, teamIds: ['team-a'] }),
+    });
+    expect(teamEditCompat.status).toBe(200);
+    await expect(teamEditCompat.json()).resolves.toMatchObject({ enabled: true, autoUnlockEnabled: true });
+
+    // 6. Disabling CLI control resets cli_control_auto_unlock_enabled = false; re-enabling without field stays false!
+    const disableRes = await app.request('/api/server/host-upgraded/cli-control', {
+      method: 'PATCH',
+      headers: webHeaders('owner-1'),
+      body: JSON.stringify({ enabled: false }),
+    });
+    expect(disableRes.status).toBe(200);
+    await expect(disableRes.json()).resolves.toMatchObject({ enabled: false, autoUnlockEnabled: false });
+    expect(state.servers.get('host-upgraded')!.cli_control_auto_unlock_enabled).toBe(false);
+    expect(await isHostCliControlAutoUnlockEnabled(state.db, 'host-upgraded')).toBe(false);
+
+    const reEnableRes = await app.request('/api/server/host-upgraded/cli-control', {
+      method: 'PATCH',
+      headers: webHeaders('owner-1'),
+      body: JSON.stringify({ enabled: true }),
+    });
+    expect(reEnableRes.status).toBe(200);
+    await expect(reEnableRes.json()).resolves.toMatchObject({ enabled: true, autoUnlockEnabled: false });
+
+    // 7. Authoritative helper edge bounds: controlled node, revoked host, cli_control_enabled=false, blank id
+    expect(await isHostCliControlAutoUnlockEnabled(state.db, 'ctl-node')).toBe(false);
+    expect(await isHostCliControlAutoUnlockEnabled(state.db, '')).toBe(false);
+    expect(await isHostCliControlAutoUnlockEnabled(state.db, null)).toBe(false);
+
+    const host = state.servers.get('host-upgraded')!;
+    host.cli_control_auto_unlock_enabled = true;
+    host.cli_control_enabled = false; // even if stale true in DB, disabled host fails closed
+    expect(await isHostCliControlAutoUnlockEnabled(state.db, 'host-upgraded')).toBe(false);
+
+    host.cli_control_enabled = true;
+    expect(await isHostCliControlAutoUnlockEnabled(state.db, 'host-upgraded')).toBe(true);
+    host.revoked_at = Date.now();
+    expect(await isHostCliControlAutoUnlockEnabled(state.db, 'host-upgraded')).toBe(false);
   });
 });

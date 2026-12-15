@@ -1420,7 +1420,9 @@
     "cli_control_stale_groups_warning": "選択済みグループのうち {{count}} 件は無効化されており、権限は付与されません。",
     "cli_control_clear_stale_groups": "無効グループを削除",
     "cli_control_needs_reconfirm_warning": "CLI 制御ライセンスのオンライン確認に失敗したため保護停止中です。再開するには再確認してください。",
-    "cli_control_reconfirm_action": "CLI 制御を再確認"
+    "cli_control_reconfirm_action": "CLI 制御を再確認",
+    "cli_control_auto_unlock_toggle": "MCP による管理対象 PC の自動ロック解除を許可",
+    "cli_control_auto_unlock_hint": "承認済みグループに属し、端末側で自動ロック解除が有効な管理対象 PC のみ MCP でロック解除できます。パスワードは端末外に出ず、実行ごとにセキュリティ警告と監査ログが記録されます。"
   },
   "mobile_menu": {
     "home": "← ホーム",

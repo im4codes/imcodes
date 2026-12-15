@@ -1420,7 +1420,9 @@
     "cli_control_stale_groups_warning": "{{count}} grupo(s) seleccionados anteriormente ya no están activos y se eliminarán.",
     "cli_control_clear_stale_groups": "Eliminar grupos inactivos",
     "cli_control_needs_reconfirm_warning": "Falló la verificación en línea del control por CLI; permanece bloqueado hasta volver a confirmarlo.",
-    "cli_control_reconfirm_action": "Reconfirmar control CLI"
+    "cli_control_reconfirm_action": "Reconfirmar control CLI",
+    "cli_control_auto_unlock_toggle": "Permitir desbloqueo automático por MCP para equipos controlados",
+    "cli_control_auto_unlock_hint": "Solo se pueden desbloquear por MCP los equipos controlados en grupos autorizados con el desbloqueo automático local activado. Las contraseñas permanecen en el dispositivo controlado y cada desbloqueo genera una alerta de seguridad y un registro de auditoría."
   },
   "mobile_menu": {
     "home": "← Inicio",

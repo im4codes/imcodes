@@ -56,6 +56,7 @@ interface ServerInfo {
   isOwner?: boolean;
   blockMyPrivateDevices?: boolean;
   cliControlEnabled?: boolean;
+  cliControlAutoUnlockEnabled?: boolean;
   cliControlTeamIds?: string[] | null;
   defaultCliControlTeamIds?: string[];
   cliControlRuntimeStatus?: import('../api.js').CliControlRuntimeStatus;
@@ -193,6 +194,7 @@ export function DashboardPage({
               ? {
                   ...srv,
                   cliControlEnabled: res.enabled,
+                  cliControlAutoUnlockEnabled: res.enabled && res.autoUnlockEnabled === true,
                   cliControlTeamIds: res.teamIds,
                   defaultCliControlTeamIds: res.defaultTeamIds,
                   cliControlRuntimeStatus: res.runtimeStatus,
@@ -224,7 +226,12 @@ export function DashboardPage({
     )));
   };
 
-  const handleUpdateCliControl = async (serverId: string, enabled: boolean, teamIds?: string[]) => {
+  const handleUpdateCliControl = async (
+    serverId: string,
+    enabled: boolean,
+    teamIds?: string[],
+    autoUnlockEnabled?: boolean,
+  ) => {
     setCliControlStateByServer((prev) => ({
       ...prev,
       [serverId]: { ...prev[serverId], saving: true, error: null },
@@ -233,6 +240,7 @@ export function DashboardPage({
       const res = await updateServerCliControl(serverId, {
         enabled,
         ...(teamIds !== undefined ? { teamIds } : {}),
+        ...(autoUnlockEnabled !== undefined ? { autoUnlockEnabled } : {}),
       });
       setCliControlStateByServer((prev) => ({
         ...prev,
@@ -252,6 +260,7 @@ export function DashboardPage({
           ? {
               ...srv,
               cliControlEnabled: res.enabled,
+              cliControlAutoUnlockEnabled: res.enabled && res.autoUnlockEnabled === true,
               cliControlTeamIds: res.teamIds,
               defaultCliControlTeamIds: res.defaultTeamIds,
               cliControlRuntimeStatus: res.runtimeStatus,
@@ -282,6 +291,7 @@ export function DashboardPage({
                   ? {
                       ...srv,
                       cliControlEnabled: fresh.enabled,
+                      cliControlAutoUnlockEnabled: fresh.enabled && fresh.autoUnlockEnabled === true,
                       cliControlTeamIds: fresh.teamIds,
                       defaultCliControlTeamIds: fresh.defaultTeamIds,
                       cliControlRuntimeStatus: fresh.runtimeStatus,

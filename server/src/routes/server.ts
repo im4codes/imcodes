@@ -925,6 +925,7 @@ serverRoutes.get('/', requireAuth(), async (c) => {
       ...(isOwner
         ? {
             cliControlEnabled: s.cli_control_enabled === true,
+            cliControlAutoUnlockEnabled: s.cli_control_enabled === true && s.cli_control_auto_unlock_enabled === true,
             cliControlTeamIds: Array.isArray(s.cli_control_team_ids) ? s.cli_control_team_ids : null,
             defaultCliControlTeamIds: defaultCliTeamIdsByServer.get(s.id) ?? [],
             cliControlRuntimeStatus: resolveCliControlRuntimeStatus({
@@ -978,6 +979,7 @@ serverRoutes.get('/:id/cli-control', requireAuth({ refuseDaemonCredential: true 
     ok: true,
     serverId,
     enabled: ctx.enabled,
+    autoUnlockEnabled: ctx.autoUnlockEnabled,
     teamIds: ctx.configuredTeamIds,
     defaultTeamIds: ctx.defaultTeamIds,
     availableTeams,
@@ -1000,8 +1002,12 @@ serverRoutes.patch('/:id/cli-control', requireAuth({ refuseDaemonCredential: tru
   const parsed = z.object({
     enabled: z.boolean(),
     teamIds: z.array(z.string().trim().min(1)).optional(),
+    autoUnlockEnabled: z.boolean().optional(),
   }).strict().safeParse(body);
   if (!parsed.success) return c.json({ error: 'invalid_body' }, 400);
+  if (!parsed.data.enabled && parsed.data.autoUnlockEnabled === true) {
+    return c.json({ error: 'invalid_body' }, 400);
+  }
 
   const role = await resolveServerMembershipRole(c.env.DB, serverId, userId);
   const ctx = await resolveHostCliControlContext(c.env.DB, { serverId, ownerUserId: userId });
@@ -1036,17 +1042,21 @@ serverRoutes.patch('/:id/cli-control', requireAuth({ refuseDaemonCredential: tru
     nextTeamIds = null;
   }
 
+  const nextAutoUnlockEnabled = parsed.data.enabled
+    ? (parsed.data.autoUnlockEnabled ?? (ctx.enabled ? ctx.autoUnlockEnabled : false))
+    : false;
   const nextPersistedStatus: CliControlRuntimeStatus = parsed.data.enabled ? 'unconfirmed' : 'disabled';
   const updateRes = await c.env.DB.execute(
     `UPDATE servers
         SET cli_control_enabled = $2,
             cli_control_team_ids = $3,
-            cli_control_runtime_status = $5
+            cli_control_runtime_status = $5,
+            cli_control_auto_unlock_enabled = $6
       WHERE id = $1
         AND user_id = $4
         AND COALESCE(node_role, 'full') <> 'controlled'
         AND revoked_at IS NULL`,
-    [serverId, parsed.data.enabled, nextTeamIds, userId, nextPersistedStatus],
+    [serverId, parsed.data.enabled, nextTeamIds, userId, nextPersistedStatus, nextAutoUnlockEnabled],
   );
   if (updateRes.changes === 0) {
     return c.json({ error: 'forbidden' }, 403);
@@ -1057,7 +1067,7 @@ serverRoutes.patch('/:id/cli-control', requireAuth({ refuseDaemonCredential: tru
     userId,
     serverId,
     action: 'server.cli_control.update',
-    details: { enabled: parsed.data.enabled, teamIds: nextTeamIds },
+    details: { enabled: parsed.data.enabled, teamIds: nextTeamIds, autoUnlockEnabled: nextAutoUnlockEnabled },
     ip,
   }, c.env.DB);
 
@@ -1068,6 +1078,7 @@ serverRoutes.patch('/:id/cli-control', requireAuth({ refuseDaemonCredential: tru
     ok: true,
     serverId,
     enabled: parsed.data.enabled,
+    autoUnlockEnabled: nextAutoUnlockEnabled,
     teamIds: nextTeamIds,
     defaultTeamIds: ctx.defaultTeamIds,
     availableTeams,

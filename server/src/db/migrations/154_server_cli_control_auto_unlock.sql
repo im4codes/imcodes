@@ -1,0 +1,1 @@
+ALTER TABLE servers ADD COLUMN IF NOT EXISTS cli_control_auto_unlock_enabled BOOLEAN NOT NULL DEFAULT FALSE;

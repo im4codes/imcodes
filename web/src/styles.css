@@ -26268,12 +26268,24 @@ button.quick-agent-delegation-preset.active {
   color: #e2e8f0;
   cursor: pointer;
 }
+.dashboard-server-cli-toggle span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .dashboard-server-cli-hint,
 .dashboard-server-cli-scope,
 .dashboard-server-cli-status {
   font-size: 11.5px;
   line-height: 1.4;
   color: #94a3b8;
+  overflow-wrap: anywhere;
+}
+.dashboard-server-cli-auto-unlock {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(148, 163, 184, 0.14);
 }
 .dashboard-server-cli-scope.is-warning,
 .dashboard-server-cli-error {

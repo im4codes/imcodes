@@ -30,6 +30,7 @@ interface ServerInfo {
   createdAt: number;
   isOwner?: boolean;
   cliControlEnabled?: boolean;
+  cliControlAutoUnlockEnabled?: boolean;
   cliControlTeamIds?: string[] | null;
   defaultCliControlTeamIds?: string[];
   cliControlRuntimeStatus?: CliControlRuntimeStatus;
@@ -43,7 +44,7 @@ interface Props {
   onDeleteServer?: (server: ServerInfo) => void;
   onUpdateRemark?: (server: ServerInfo, remark: string | null) => Promise<void> | void;
   cliControlStateByServer?: Record<string, ServerCliControlViewState | undefined>;
-  onUpdateCliControl?: (serverId: string, enabled: boolean, teamIds?: string[]) => Promise<void> | void;
+  onUpdateCliControl?: (serverId: string, enabled: boolean, teamIds?: string[], autoUnlockEnabled?: boolean) => Promise<void> | void;
 }
 
 function isOnline(server: ServerInfo): boolean {
@@ -114,6 +115,7 @@ export function ServerList({
           const isOwner = s.isOwner !== false;
           const cliState = cliControlStateByServer?.[s.id];
           const cliEnabled = s.cliControlEnabled === true;
+          const cliAutoUnlockEnabled = cliEnabled && s.cliControlAutoUnlockEnabled === true;
           const availableTeams = cliState?.availableTeams ?? [];
           const teamsLoaded = cliState?.availableTeams !== undefined;
           const availableTeamIdSet = new Set(availableTeams.map((team) => team.id));
@@ -288,6 +290,22 @@ export function ServerList({
                       ) : teamsLoaded && !cliState?.error ? (
                         <div class="dashboard-server-cli-scope">{t('server.cli_control_scope_solo')}</div>
                       ) : null}
+                      <div class="dashboard-server-cli-auto-unlock">
+                        <label class="dashboard-server-cli-toggle">
+                          <input
+                            type="checkbox"
+                            data-testid={`server-cli-control-auto-unlock-${s.id}`}
+                            checked={cliAutoUnlockEnabled}
+                            disabled={saving}
+                            onChange={(e) => {
+                              const nextAutoUnlock = (e.currentTarget as HTMLInputElement).checked;
+                              void onUpdateCliControl(s.id, true, undefined, nextAutoUnlock);
+                            }}
+                          />
+                          <span>{t('server.cli_control_auto_unlock_toggle')}</span>
+                        </label>
+                        <div class="dashboard-server-cli-hint">{t('server.cli_control_auto_unlock_hint')}</div>
+                      </div>
                       {needsReconfirm && (
                         <div class="dashboard-server-cli-stale" data-testid={`server-cli-control-reconfirm-box-${s.id}`} role="status">
                           <span>{t('server.cli_control_needs_reconfirm_warning')}</span>

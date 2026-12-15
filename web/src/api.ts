@@ -2495,7 +2495,7 @@ export async function getServerCliControl(serverId: string): Promise<HostCliCont
 
 export async function updateServerCliControl(
   serverId: string,
-  payload: { enabled: boolean; teamIds?: string[] },
+  payload: { enabled: boolean; teamIds?: string[]; autoUnlockEnabled?: boolean },
 ): Promise<HostCliControlPolicyResponse> {
   return apiFetch<HostCliControlPolicyResponse>(
     `/api/server/${encodeURIComponent(serverId)}/cli-control`,

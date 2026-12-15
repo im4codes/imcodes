@@ -16,6 +16,7 @@ export interface HostCliControlContext {
   serverId: string;
   ownerUserId: string;
   enabled: boolean;
+  autoUnlockEnabled: boolean;
   serverStatus?: string | null;
   persistedRuntimeStatus?: string | null;
   configuredTeamIds: string[] | null;
@@ -87,6 +88,7 @@ export async function resolveHostCliControlContext(
     node_role?: string | null;
     revoked_at?: number | null;
     cli_control_enabled?: boolean | null;
+    cli_control_auto_unlock_enabled?: boolean | null;
     cli_control_team_ids?: string[] | null;
     cli_control_runtime_status?: string | null;
     owner_status?: string | null;
@@ -97,6 +99,7 @@ export async function resolveHostCliControlContext(
             s.node_role,
             s.revoked_at,
             COALESCE(s.cli_control_enabled, FALSE) AS cli_control_enabled,
+            COALESCE(s.cli_control_auto_unlock_enabled, FALSE) AS cli_control_auto_unlock_enabled,
             s.cli_control_team_ids,
             COALESCE(
               s.cli_control_runtime_status,
@@ -145,6 +148,7 @@ export async function resolveHostCliControlContext(
     serverId: input.serverId,
     ownerUserId: input.ownerUserId,
     enabled: serverRow.cli_control_enabled === true,
+    autoUnlockEnabled: serverRow.cli_control_enabled === true && serverRow.cli_control_auto_unlock_enabled === true,
     serverStatus: serverRow.status ?? null,
     persistedRuntimeStatus: serverRow.cli_control_runtime_status ?? null,
     configuredTeamIds,
@@ -382,6 +386,32 @@ export async function isHostCliControlEnabled(
     && isUserStatusActive(row.owner_status)
     && row.cli_control_enabled === true,
   );
+}
+
+/**
+ * Authoritative DB check for whether MCP auto-unlock of controlled computers is
+ * explicitly authorized for an active, non-revoked FULL host daemon.
+ */
+export async function isHostCliControlAutoUnlockEnabled(
+  db: Database,
+  serverId: string | null | undefined,
+): Promise<boolean> {
+  const normalizedServerId = serverId?.trim();
+  if (!normalizedServerId || !hasUsableDb(db)) {
+    return false;
+  }
+  const row = await db.queryOne<Record<string, unknown>>(
+    `SELECT 1 AS authorized
+       FROM servers
+      WHERE id = $1
+        AND revoked_at IS NULL
+        AND COALESCE(node_role, 'full') <> 'controlled'
+        AND COALESCE(cli_control_enabled, FALSE) = TRUE
+        AND COALESCE(cli_control_auto_unlock_enabled, FALSE) = TRUE
+      LIMIT 1`,
+    [normalizedServerId],
+  );
+  return row != null;
 }
 
 /**

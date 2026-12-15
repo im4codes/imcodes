@@ -1420,7 +1420,9 @@
     "cli_control_stale_groups_warning": "이전에 선택한 {{count}}개 그룹이 더 이상 유효하지 않아 권한에서 제외됩니다.",
     "cli_control_clear_stale_groups": "만료된 그룹 제거",
     "cli_control_needs_reconfirm_warning": "CLI 제어 인증 확인에 실패하여 보호 중지 상태입니다. 재확인 후 복구할 수 있습니다.",
-    "cli_control_reconfirm_action": "CLI 제어 재확인"
+    "cli_control_reconfirm_action": "CLI 제어 재확인",
+    "cli_control_auto_unlock_toggle": "MCP의 제어 PC 자동 잠금 해제 허용",
+    "cli_control_auto_unlock_hint": "승인된 그룹에 속하고 로컬 자동 잠금 해제가 켜진 제어 PC만 MCP로 잠금 해제할 수 있습니다. 비밀번호는 제어 기기를 벗어나지 않으며 매 해제 시 보안 알림과 감사 로그가 기록됩니다."
   },
   "mobile_menu": {
     "home": "← 홈",

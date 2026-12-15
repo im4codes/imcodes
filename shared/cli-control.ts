@@ -15,6 +15,7 @@ export interface HostCliControlPolicyResponse {
   ok: boolean;
   serverId: string;
   enabled: boolean;
+  autoUnlockEnabled?: boolean;
   teamIds: string[] | null;
   defaultTeamIds: string[];
   availableTeams: CliControlTeamOption[];

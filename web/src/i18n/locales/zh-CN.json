@@ -1420,7 +1420,9 @@
     "cli_control_stale_groups_warning": "有 {{count}} 个已保存分组已失效，不再授予权限。",
     "cli_control_clear_stale_groups": "清理失效分组",
     "cli_control_needs_reconfirm_warning": "本机 CLI 控制授权在线确认失败，已保护性暂停，需重新确认后方可恢复。",
-    "cli_control_reconfirm_action": "重新确认 CLI 控制"
+    "cli_control_reconfirm_action": "重新确认 CLI 控制",
+    "cli_control_auto_unlock_toggle": "允许 MCP 自动解锁受控电脑",
+    "cli_control_auto_unlock_hint": "仅授权分组内且已开启本机自动解锁的受控电脑可被 MCP 解锁；密码不会离开受控端，且每次解锁都会触发安全告警并记录审计。"
   },
   "mobile_menu": {
     "home": "← 首页",

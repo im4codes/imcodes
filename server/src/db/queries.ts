@@ -70,6 +70,7 @@ export interface DbServer {
    */
   revoked_at?: number | null;
   cli_control_enabled?: boolean;
+  cli_control_auto_unlock_enabled?: boolean;
   cli_control_team_ids?: string[] | null;
   cli_control_runtime_status?: string | null;
   remark?: string | null;

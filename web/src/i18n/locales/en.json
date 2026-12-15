@@ -1420,7 +1420,9 @@
     "cli_control_stale_groups_warning": "{{count}} previously selected group(s) are no longer active and will be removed.",
     "cli_control_clear_stale_groups": "Remove inactive groups",
     "cli_control_needs_reconfirm_warning": "CLI control lease failed confirmation and is paused (fail-closed) until re-confirmed.",
-    "cli_control_reconfirm_action": "Re-confirm CLI control"
+    "cli_control_reconfirm_action": "Re-confirm CLI control",
+    "cli_control_auto_unlock_toggle": "Allow MCP auto-unlock for controlled computers",
+    "cli_control_auto_unlock_hint": "Only controlled computers in authorized groups with local auto-unlock enabled can be unlocked via MCP. Passwords stay on the controlled device, and every unlock triggers a security alert and audit log."
   },
   "mobile_menu": {
     "home": "← Home",
