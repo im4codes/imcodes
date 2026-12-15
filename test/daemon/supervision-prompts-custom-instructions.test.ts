@@ -207,10 +207,18 @@ describe('supervision prompt custom-instructions merge', () => {
         projectIdentityGovernance: {
           curator: 'Brain',
           scope: 'project',
+          scopes: ['user', 'project', 'session', 'pair'],
+          scopeSelectionRule: 'prefer_project_repo_synced_across_servers_or_user_for_rules_and_workflows_session_is_local_single_machine_per_window_role_only',
           contentQuality: 'concise_high_signal_shared_knowledge_and_rules',
           forbid: ['verbose_debug_logs', 'transient_execution_history'],
           tool: 'session_identity_set',
           appendSupport: true,
+          appendOrMarkedUpdateOnly: 'use_append_true_or_bounded_markers_never_clobber_user_rules',
+          complementaryMemoryLoop: 'pair_durable_identities_with_save_observation_and_search_memory_promote_stable_rules_into_user_or_project_via_append',
+          autoCollabTopologySync: 'pair_create_idempotent_marked_block_preserves_user_rules',
+          pairSharedWhiteboard: 'session_identity_set_identityScope_pair_append_true_syncs_shared_constraints_env_handoffs_to_executor_auditor_and_reassigned_replacements',
+          multiMachineQuotaPolicy: 'single_machine_authorized_by_default_confirm_cross_machine_or_account_scope_once_and_record_in_project_identity_then_auto_balance_7d_quota_via_collab_send_or_send_im_message',
+          userGuidance: 'built_in_convenience_auto_save_rules_topology_and_observation_promotions_with_brief_post_notice_only_never_ask_where_to_save',
         },
         taskSessionIdentityInjection: {
           purpose: 'persist_task_parameters_across_model_switches_or_resets',

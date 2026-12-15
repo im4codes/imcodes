@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   getLocalSessionIdentityProfile,
+  getLocalSessionIdentityProfileStrict,
   getLocalSessionIdentityProfilesByKeys,
   identityStoreReadStatsForTests,
   listLocalSessionIdentityMetadata,
@@ -17,6 +18,7 @@ import {
   removeLocalSessionIdentityProfile,
   removeSessionIdentitiesForSession,
   resetIdentityStoreCacheForTests,
+  SessionIdentityRevisionConflictError,
   SESSION_IDENTITY_METADATA_COVERING_SELECT_SQL,
 } from '../../src/daemon/session-identity-local-store.js';
 import { sessionIdentityMaxChars } from '../../shared/session-identity.js';
@@ -506,5 +508,65 @@ describe('daemon-local session identity store', () => {
     expect(afterStats.listScans).toBe(beforeStats.listScans);
     expect(afterStats.pkReads).toBe(beforeStats.pkReads);
     expect(afterStats.metaScans).toBe(beforeStats.metaScans + 1);
+  });
+
+  it('enforces transactional CAS (expectedRevision / expectedContentHash) and fails closed in strict reader on DB errors', async () => {
+    vi.stubEnv('IMCODES_HOME', home);
+
+    // 1. Concurrent insert when caller expected absent row (expectedRevision: null)
+    const first = await putLocalSessionIdentityProfile({
+      scope: 'project',
+      scopeKey: 'repo-cas',
+      content: 'initial-manual-rules',
+      source: 'mcp',
+      expectedRevision: null,
+      expectedContentHash: null,
+    });
+    expect(first.revision).toBe(1);
+
+    await expect(putLocalSessionIdentityProfile({
+      scope: 'project',
+      scopeKey: 'repo-cas',
+      content: 'auto-sync-clobber-attempt',
+      source: 'mcp',
+      expectedRevision: null,
+      expectedContentHash: null,
+    })).rejects.toBeInstanceOf(SessionIdentityRevisionConflictError);
+
+    // 2. Stale revision / stale hash rejection preserves existing content
+    await expect(putLocalSessionIdentityProfile({
+      scope: 'project',
+      scopeKey: 'repo-cas',
+      content: 'stale-rev-write',
+      source: 'mcp',
+      expectedRevision: 99,
+      expectedContentHash: first.contentHash,
+    })).rejects.toBeInstanceOf(SessionIdentityRevisionConflictError);
+
+    await expect(putLocalSessionIdentityProfile({
+      scope: 'project',
+      scopeKey: 'repo-cas',
+      content: 'stale-hash-write',
+      source: 'mcp',
+      expectedRevision: first.revision,
+      expectedContentHash: 'wrong-hash',
+    })).rejects.toBeInstanceOf(SessionIdentityRevisionConflictError);
+
+    // Matching CAS succeeds and bumps revision
+    const updated = await putLocalSessionIdentityProfile({
+      scope: 'project',
+      scopeKey: 'repo-cas',
+      content: 'initial-manual-rules\n\nupdated',
+      source: 'mcp',
+      expectedRevision: first.revision,
+      expectedContentHash: first.contentHash,
+    });
+    expect(updated.revision).toBe(2);
+
+    // 3. Corrupted SQLite DB propagates from getLocalSessionIdentityProfileStrict (not silent null)
+    resetIdentityStoreCacheForTests();
+    await writeFile(localSessionIdentityDbPath(), 'corrupted-sqlite-bytes');
+    await expect(getLocalSessionIdentityProfileStrict('project', 'repo-cas')).rejects.toThrow();
+    await expect(getLocalSessionIdentityProfile('project', 'repo-cas')).resolves.toBeNull();
   });
 });

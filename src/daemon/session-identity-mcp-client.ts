@@ -18,7 +18,9 @@ import {
 import { MCP_ERROR_REASONS, type MCPErrorReason } from '../../shared/memory-mcp-errors.js';
 import { sanitizeMcpErrorMessage } from '../../shared/mcp-error-sanitize.js';
 import {
+  SessionIdentityRevisionConflictError,
   getLocalSessionIdentityProfile,
+  getLocalSessionIdentityProfileStrict,
   listLocalSessionIdentityProfiles,
   putLocalSessionIdentityProfile,
   removeLocalSessionIdentityProfile,
@@ -68,7 +70,7 @@ export async function getSessionIdentityProfile(
   _options: SessionIdentityClientOptions = {},
 ): Promise<IdentityGetResult> {
   try {
-    return { status: 'ok', profile: await getLocalSessionIdentityProfile(scope, scopeKey) };
+    return { status: 'ok', profile: await getLocalSessionIdentityProfileStrict(scope, scopeKey) };
   } catch (err) {
     return failure(MCP_ERROR_REASONS.INTERNAL_ERROR, err instanceof Error ? err.message : String(err));
   }
@@ -86,17 +88,33 @@ export async function listSessionIdentityProfiles(
 }
 
 export async function setSessionIdentityProfile(
-  input: { scope: SessionIdentityScope; scopeKey: string; content: string; expectedRevision?: number; sourceFile?: string },
+  input: {
+    scope: SessionIdentityScope;
+    scopeKey: string;
+    content: string;
+    expectedRevision?: number | null;
+    expectedContentHash?: string | null;
+    sourceFile?: string;
+  },
   _options: SessionIdentityClientOptions = {},
 ): Promise<IdentityWriteResult> {
   try {
     const profile = await putLocalSessionIdentityProfile({
-      scope: input.scope, scopeKey: input.scopeKey, content: input.content, source: 'mcp', sourceFile: input.sourceFile,
+      scope: input.scope,
+      scopeKey: input.scopeKey,
+      content: input.content,
+      ...(input.expectedRevision !== undefined ? { expectedRevision: input.expectedRevision } : {}),
+      ...(input.expectedContentHash !== undefined ? { expectedContentHash: input.expectedContentHash } : {}),
+      source: 'mcp',
+      sourceFile: input.sourceFile,
     });
     return { status: 'ok', profile };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    return failure(MCP_ERROR_REASONS.VALIDATION_FAILED, message);
+    const reason = err instanceof SessionIdentityRevisionConflictError
+      ? MCP_ERROR_REASONS.REVISION_CONFLICT
+      : MCP_ERROR_REASONS.VALIDATION_FAILED;
+    return failure(reason, message);
   }
 }
 

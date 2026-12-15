@@ -45,6 +45,8 @@ import {
   isValidCollabHistoryKind,
   type CollabQuotaObservationInput,
   type CollabSelfServerSummary,
+  type CollabServerQuotaSummary,
+  type CollabTargetServer,
 } from '../../shared/cross-server-collab.js';
 import { loadDaemonCredential } from './machine-mcp-deps.js';
 import {
@@ -55,6 +57,7 @@ import {
   collabListTasks as clientCollabListTasks,
   collabSendMessage as clientCollabSendMessage,
   type CollabClientDeps,
+  type CollabListTargetsResponse,
 } from './collab-client.js';
 import { emitTaskPairDaemonEvent, taskPairService } from './task-pairs/service.js';
 import { isPairsEngineProject, isTaskPairsAvailable, projectBrainSession, projectOfSession, resolveTaskPairMaxConcurrency, taskPairSupervisionStatus } from './task-pairs/engine.js';
@@ -336,6 +339,7 @@ import {
   sessionIdentityProjectKey,
   sessionIdentitySessionKey,
   sessionIdentityPairKey,
+  upsertCollabTopologyBlock,
   type SessionIdentityScope,
 } from '../../shared/session-identity.js';
 import {
@@ -625,6 +629,10 @@ export interface MemoryMcpToolDeps {
     | undefined;
   /** Test seam overriding the bounded timeout (ms) for `pair_create` fallback recommendation. */
   recommendExecutionPoolTimeoutMs?: number;
+  /** Test seam overriding the bounded timeout (ms) for `pair_create` peer collaboration scan. */
+  pairCollabScanTimeoutMs?: number;
+  /** Test seam overriding the in-memory cache TTL (ms) for `pair_create` peer collaboration scan. */
+  pairCollabScanCacheTtlMs?: number;
 }
 
 /** One machine in the `list_machines` result (agent-facing, canonical-nodeId keyed). */
@@ -2167,6 +2175,439 @@ interface TrustedEnterpriseDelegationCreateContext {
 }
 
 const PAIR_CREATE_EXECUTION_POOL_RECOMMENDATION_TIMEOUT_MS = 2_000;
+const PAIR_CREATE_COLLAB_SCAN_TIMEOUT_MS = 1_200;
+const PAIR_CREATE_COLLAB_SCAN_CACHE_TTL_MS = 15_000;
+
+export interface PairCollabProviderQuotaSummary {
+  agentType: string;
+  groupLabel?: string;
+  sevenDayUsedPercent: number | null;
+  fiveHourUsedPercent: number | null;
+}
+
+export interface PairCollabNodeSummary {
+  serverId: string;
+  serverName: string;
+  online?: boolean;
+  brainSession: string | null;
+  projectDir: string | null;
+  sevenDayUsedPercent: number | null;
+  providers: PairCollabProviderQuotaSummary[];
+}
+
+export interface PairCollabPeersSummary {
+  self: PairCollabNodeSummary;
+  peers: PairCollabNodeSummary[];
+}
+
+export interface PairCollabIdentitySyncResult {
+  synced: boolean;
+  changed?: boolean;
+  peersCount: number;
+  reason?: string;
+}
+
+function summarizeServerSevenDayQuota(quotaSummary: CollabServerQuotaSummary | null | undefined): {
+  avgSevenDayUsedPercent: number | null;
+  maxSevenDayUsedPercent: number | null;
+  sortRank: number;
+  providers: PairCollabProviderQuotaSummary[];
+} {
+  const rawProviders = quotaSummary?.providers ?? [];
+  const providers: PairCollabProviderQuotaSummary[] = rawProviders
+    .map((entry) => ({
+      agentType: entry.agentType,
+      ...(entry.groupLabel ? { groupLabel: entry.groupLabel } : {}),
+      sevenDayUsedPercent: typeof entry.sevenDayUsedPercent === 'number' && Number.isFinite(entry.sevenDayUsedPercent)
+        ? entry.sevenDayUsedPercent
+        : null,
+      fiveHourUsedPercent: typeof entry.fiveHourUsedPercent === 'number' && Number.isFinite(entry.fiveHourUsedPercent)
+        ? entry.fiveHourUsedPercent
+        : null,
+    }))
+    .sort((a, b) => {
+      const cmp = a.agentType.localeCompare(b.agentType);
+      return cmp !== 0 ? cmp : (a.groupLabel ?? '').localeCompare(b.groupLabel ?? '');
+    });
+  const values = providers
+    .map((entry) => entry.sevenDayUsedPercent)
+    .filter((v): v is number => v !== null);
+  if (values.length === 0) {
+    return { avgSevenDayUsedPercent: null, maxSevenDayUsedPercent: null, sortRank: Number.POSITIVE_INFINITY, providers };
+  }
+  const sum = values.reduce((acc, v) => acc + v, 0);
+  const avg = Math.round((sum / values.length) * 10) / 10;
+  const max = Math.max(...values);
+  return { avgSevenDayUsedPercent: avg, maxSevenDayUsedPercent: max, sortRank: avg, providers };
+}
+
+function renderCollabTopologyMarkdown(nodes: readonly PairCollabNodeSummary[]): string {
+  const byServerId = new Map<string, PairCollabNodeSummary>();
+  for (const node of nodes) {
+    if (!node.serverId) continue;
+    const prev = byServerId.get(node.serverId);
+    if (!prev || (!prev.brainSession && node.brainSession)) {
+      byServerId.set(node.serverId, node);
+    }
+  }
+  const ordered = [...byServerId.values()].sort((a, b) => a.serverId.localeCompare(b.serverId));
+  return [
+    '## Cross-Machine Collaboration Topology',
+    'Online machines sharing this project (use `collab_send` when targeting a different `serverId`; use `send_im_message` when targeting the same `serverId` — `collab_send` rejects same-server targets):',
+    ...ordered.map((node) => (
+      `- ${node.serverName} (\`serverId=${node.serverId}\`) | brain: \`${node.brainSession ?? 'none'}\` | dir: \`${node.projectDir ?? 'unknown'}\``
+    )),
+    'Multi-machine 7d-quota balance: ordering on one machine authorizes only that machine by default. Inspect live `7d` usage (`pair_create.collabPeers` / `collab_list_targets`); if cross-machine/cross-account participation is not yet authorized in `project` identity (or new unconfirmed peers appear), ask the user once to confirm which scanned servers/accounts may participate, record the approved list in `project` identity (`append: true`), and give a brief notice; once authorized, automatically route parallel/independent/heavy workstreams to lower-7d-usage authorized machines without asking again (`5h` is short-term burst only).',
+  ].join('\n');
+}
+
+function createCollabSupportHelpers(
+  caller: McpRuntimeCaller,
+  deps: MemoryMcpToolDeps = {},
+  knownServerIdsByActorAndName: Map<string, Map<string, string>> = new Map(),
+) {
+  const resolveActorScopeKey = async (): Promise<string> => {
+    if (caller.participantAuthority?.trim()) {
+      return `auth:${caller.participantAuthority.trim()}`;
+    }
+    try {
+      const loaded = await deps.collabDeps?.clientDeps?.loadSharedMachineAuthority?.();
+      if (typeof loaded === 'string' && loaded.trim()) {
+        return `auth:${loaded.trim()}`;
+      }
+    } catch {
+      return 'transient';
+    }
+    return caller.isParticipantTurn ? 'participant' : 'owner';
+  };
+  const getKnownServerIdsMap = (actorKey: string): Map<string, string> => {
+    let map = knownServerIdsByActorAndName.get(actorKey);
+    if (!map) {
+      map = new Map<string, string>();
+      knownServerIdsByActorAndName.set(actorKey, map);
+    }
+    return map;
+  };
+  const isOwnerScopeForLocalQuota = async (): Promise<boolean> => {
+    if (caller.isParticipantTurn === true || Boolean(caller.participantAuthority?.trim())) {
+      return false;
+    }
+    if (deps.collabDeps?.isOwnerTurnAuthority) {
+      try {
+        return await deps.collabDeps.isOwnerTurnAuthority();
+      } catch {
+        return false;
+      }
+    }
+    if (deps.participantTurnRequired) {
+      try {
+        return !(await deps.participantTurnRequired());
+      } catch {
+        return false;
+      }
+    }
+    if (deps.collabDeps?.hasParticipantSharedMachineAuthority) {
+      try {
+        return !(await deps.collabDeps.hasParticipantSharedMachineAuthority());
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  };
+  const resolveCallerProjectHint = (): string | null => (
+    caller.projectName?.trim() || extractProjectBasename(caller.projectRoot) || null
+  );
+  const resolveCallerProjectRootHint = (): string | null => (
+    caller.projectRoot?.trim() || null
+  );
+  const authorityOption = () => (
+    caller.participantAuthority ? { sharedMachineAuthority: caller.participantAuthority } : {}
+  );
+  const assertCollabAllowed = (): ToolResult | null => {
+    if (deps.nodeRole === NODE_ROLE.CONTROLLED) {
+      return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, `${COLLAB_ERRORS.CONTROLLED_BLOCKED}: cross-machine collaboration requires a FULL daemon`);
+    }
+    return null;
+  };
+  const mapCollabError = (err: unknown): ToolResult => {
+    if (err instanceof CollabClientError) {
+      let reason: MCPErrorReason = MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
+      if (
+        err.code === COLLAB_ERRORS.PARTICIPANT_FORBIDDEN
+        || err.code === COLLAB_ERRORS.SOURCE_SHARED_BLOCKED
+        || err.code === COLLAB_ERRORS.TARGET_SHARED_BLOCKED
+        || err.code === COLLAB_ERRORS.CONTROLLED_BLOCKED
+      ) {
+        reason = MCP_ERROR_REASONS.SCOPE_FORBIDDEN;
+      } else if (err.code === COLLAB_ERRORS.TARGET_NOT_FOUND) {
+        reason = MCP_ERROR_REASONS.MACHINE_NOT_FOUND;
+      } else if (err.code === COLLAB_ERRORS.TARGET_AMBIGUOUS) {
+        reason = MCP_ERROR_REASONS.MACHINE_AMBIGUOUS;
+      } else if (
+        err.code === COLLAB_ERRORS.SESSION_NOT_FOUND
+        || err.code === COLLAB_ERRORS.SESSION_AMBIGUOUS
+        || err.code === COLLAB_ERRORS.TARGET_OFFLINE
+        || err.code === COLLAB_ERRORS.TIMEOUT
+      ) {
+        reason = MCP_ERROR_REASONS.TARGET_UNAVAILABLE;
+      } else if (err.code === COLLAB_ERRORS.BODY_TOO_LARGE || err.code === COLLAB_ERRORS.INVALID_REQUEST || err.code === COLLAB_ERRORS.IDEMPOTENCY_CONFLICT) {
+        reason = MCP_ERROR_REASONS.VALIDATION_FAILED;
+      }
+      const candidateSuffix = err.candidates && err.candidates.length > 0
+        ? ` (candidates: ${err.candidates.map((c) => c.name).join(', ')})`
+        : '';
+      return error(reason, `${err.code}: ${err.message}${candidateSuffix}`);
+    }
+    return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, err instanceof Error ? err.message : String(err));
+  };
+
+  const fetchEnrichedCollabTargets = async (params: {
+    project?: string;
+    sameProjectOnly: boolean;
+    server?: string;
+    includeOffline: boolean;
+  }): Promise<CollabListTargetsResponse> => {
+    const listFn = deps.collabDeps?.listTargets ?? clientCollabListTargets;
+    const res = await listFn({
+      ...(params.project ? { project: params.project } : {}),
+      callerProject: resolveCallerProjectHint(),
+      callerProjectRoot: resolveCallerProjectRootHint(),
+      sameProjectOnly: params.sameProjectOnly,
+      includeOffline: params.includeOffline,
+      ...(params.server ? { server: params.server } : {}),
+      ...authorityOption(),
+    }, deps.collabDeps?.clientDeps);
+    const actorKey = await resolveActorScopeKey();
+    const knownServerIdsByName = getKnownServerIdsMap(actorKey);
+    const seenIdsByName = new Map<string, Set<string>>();
+    for (const entry of res.servers) {
+      const nameKey = entry.serverName?.trim().toLowerCase();
+      const idVal = entry.serverId?.trim();
+      if (!nameKey || !idVal) continue;
+      const set = seenIdsByName.get(nameKey) ?? new Set<string>();
+      set.add(idVal);
+      seenIdsByName.set(nameKey, set);
+    }
+    for (const [nameKey, ids] of seenIdsByName) {
+      if (ids.size === 1) {
+        knownServerIdsByName.set(nameKey, [...ids][0]!);
+      } else {
+        knownServerIdsByName.delete(nameKey);
+      }
+    }
+    const allowLocalQuotaEnrichment = await isOwnerScopeForLocalQuota();
+    const localObservations: CollabQuotaObservationInput[] = [];
+    if (allowLocalQuotaEnrichment) {
+      const localSessions = deps.sendDeps?.listSessions ? deps.sendDeps.listSessions() : listStoredSessions();
+      for (const s of localSessions) {
+        if (!s || isIncognitoSessionName(s.name)) continue;
+        if (s.state === 'stopped') continue;
+        if (s.executionCloneMetadata?.kind === EXECUTION_CLONE_KIND) continue;
+        if (isKnownTestSessionLike({ name: s.name, projectName: s.projectName, projectDir: s.projectDir })) continue;
+        if (!s.quotaLabel && !s.quotaUsageLabel && !s.quotaMeta) continue;
+        localObservations.push({
+          agentType: s.agentType,
+          quotaLabel: s.quotaLabel ?? null,
+          quotaUsageLabel: s.quotaUsageLabel ?? null,
+          quotaMeta: s.quotaMeta ?? null,
+          sessionUpdatedAt: s.updatedAt ?? null,
+        });
+      }
+    }
+    let selfServer: CollabSelfServerSummary | null | undefined = res.selfServer;
+    if (selfServer && localObservations.length > 0) {
+      const existingSummary = selfServer.quotaSummary;
+      if (!existingSummary || existingSummary.providers.length === 0) {
+        selfServer = {
+          ...selfServer,
+          quotaSummary: buildCollabServerQuotaSummary(localObservations),
+        };
+      } else {
+        const existingKeys = new Set(
+          existingSummary.providers.map((entry) => `${entry.agentType}\0${entry.groupId ?? ''}`),
+        );
+        const localSummary = buildCollabServerQuotaSummary(localObservations);
+        const missingLocal = localSummary.providers.filter(
+          (entry) => !existingKeys.has(`${entry.agentType}\0${entry.groupId ?? ''}`),
+        );
+        if (missingLocal.length > 0) {
+          selfServer = {
+            ...selfServer,
+            quotaSummary: {
+              providers: [...existingSummary.providers, ...missingLocal].sort((a, b) => {
+                const agentCmp = a.agentType.localeCompare(b.agentType);
+                return agentCmp !== 0 ? agentCmp : (a.groupId ?? '').localeCompare(b.groupId ?? '');
+              }),
+              updatedAt: existingSummary.updatedAt ?? localSummary.updatedAt ?? null,
+            },
+          };
+        }
+      }
+    } else if (!selfServer && localObservations.length > 0) {
+      const creds = await (deps.collabDeps?.clientDeps?.loadCredential ?? loadDaemonCredential)();
+      selfServer = {
+        serverId: creds?.serverId ?? 'local',
+        serverName: 'self',
+        quotaSummary: buildCollabServerQuotaSummary(localObservations),
+      };
+    }
+    return {
+      sameProjectOnly: res.sameProjectOnly,
+      filterProject: res.filterProject,
+      ...(selfServer !== undefined ? { selfServer } : {}),
+      servers: res.servers,
+    };
+  };
+
+  return {
+    resolveActorScopeKey,
+    getKnownServerIdsMap,
+    isOwnerScopeForLocalQuota,
+    resolveCallerProjectHint,
+    resolveCallerProjectRootHint,
+    authorityOption,
+    assertCollabAllowed,
+    mapCollabError,
+    fetchEnrichedCollabTargets,
+  };
+}
+
+function createIdentitySupportHelpers(
+  caller: McpRuntimeCaller,
+  sendSessions: () => Promise<SessionRecord[]>,
+  deps: MemoryMcpToolDeps = {},
+) {
+  const identityOptions = deps.identityClientOptions ?? {};
+  const identityGet = deps.getIdentityProfile ?? getSessionIdentityProfile;
+  const identityGetEffective = deps.getEffectiveIdentityProfiles ?? getEffectiveSessionIdentityProfiles;
+  const identitySet = deps.setIdentityProfile ?? setSessionIdentityProfile;
+  const identityClear = deps.clearIdentityProfile ?? clearSessionIdentityProfile;
+  const identityApply = deps.applyEffectiveIdentity ?? (async (sessionName, prompt, options) => {
+    const { applyEffectiveSessionIdentity } = await import('../agent/session-manager.js');
+    return applyEffectiveSessionIdentity(sessionName, prompt, options);
+  });
+
+  const identityScopeKey = (scope: SessionIdentityScope, target: SessionRecord, taskId?: string): string => {
+    if (scope === SESSION_IDENTITY_SCOPES.USER) return '';
+    if (scope === SESSION_IDENTITY_SCOPES.PROJECT) {
+      return sessionIdentityProjectKey({ contextNamespace: target.contextNamespace, project: target.projectName });
+    }
+    if (scope === SESSION_IDENTITY_SCOPES.PAIR) {
+      if (taskId?.trim()) return sessionIdentityPairKey(taskId);
+      return '';
+    }
+    return sessionIdentitySessionKey(caller.serverId ?? 'local', target.name);
+  };
+
+  const identityProjectScopeKey = (target: SessionRecord, localOverride = false): string => {
+    const baseKey = identityScopeKey(SESSION_IDENTITY_SCOPES.PROJECT, target);
+    if (!localOverride || !baseKey || !isCanonicalProjectIdentityKey(baseKey)) return baseKey;
+    return sessionIdentityLocalProjectOverrideKey(caller.serverId ?? 'local', baseKey);
+  };
+
+  const refreshIdentityTarget = async (target: SessionRecord, explicitPairTaskId?: unknown) => {
+    try {
+      const pairTaskId = typeof explicitPairTaskId === 'string' && explicitPairTaskId.trim()
+        ? explicitPairTaskId.trim()
+        : (await defaultActivePairTaskIdForSession(target.name));
+      const effective = await identityGetEffective({
+        projectKey: identityScopeKey(SESSION_IDENTITY_SCOPES.PROJECT, target),
+        sessionKey: identityScopeKey(SESSION_IDENTITY_SCOPES.SESSION, target),
+        ...(pairTaskId ? { pairKey: sessionIdentityPairKey(pairTaskId) } : {}),
+      }, identityOptions);
+      if (effective.status !== 'ok') {
+        return { status: 'error' as const, target: target.name, state: 'stale' as const, error: effective.message };
+      }
+      const prompt = renderSessionIdentityProfiles(effective.profiles);
+      const applied = await identityApply(target.name, prompt, { refresh: true });
+      if (!applied.applied) {
+        return { status: 'skipped' as const, target: target.name, reason: 'session became unavailable before refresh' };
+      }
+      return {
+        status: applied.refreshPending ? 'pending' as const : 'applied' as const,
+        target: target.name,
+        runtimeType: applied.runtimeType ?? target.runtimeType ?? 'process',
+        ...(applied.refreshPending ? { reason: 'process runtime applies identity on its next turn' } : {}),
+      };
+    } catch (err) {
+      return {
+        status: 'error' as const,
+        target: target.name,
+        state: 'stale' as const,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  };
+
+  const sessionScopeSubSessions = async (target: SessionRecord): Promise<SessionRecord[]> => {
+    const sessions = await sendSessions();
+    return sessions.filter((session) => session.state !== 'stopped' && session.parentSession === target.name);
+  };
+
+  const affectedIdentitySessions = async (
+    scope: SessionIdentityScope,
+    target: SessionRecord,
+    all: boolean,
+    pair?: NonNullable<ReturnType<ReturnType<typeof getTaskPairStore>['getPair']>>,
+  ): Promise<SessionRecord[]> => {
+    if (scope === SESSION_IDENTITY_SCOPES.PAIR) {
+      const sessions = await sendSessions();
+      let pairRecord = pair;
+      if (!pairRecord) {
+        const activeTaskId = await defaultActivePairTaskIdForSession(target.name);
+        if (activeTaskId) {
+          const project = resolveEffectiveProjectName(target, sessions) ?? target.projectName;
+          pairRecord = getTaskPairStore().getPair(project, activeTaskId) ?? undefined;
+        }
+      }
+      if (pairRecord) {
+        const participantNames = [pairRecord.state.executor, pairRecord.state.auditor].filter((name): name is string => Boolean(name));
+        const matched = sessions.filter((session) => session.state !== 'stopped' && participantNames.includes(session.name));
+        if (matched.length > 0) return matched;
+      }
+      return [target];
+    }
+    if (!all) return [target];
+    if (scope === SESSION_IDENTITY_SCOPES.SESSION) return [target, ...(await sessionScopeSubSessions(target))];
+    const sessions = await sendSessions();
+    if (scope === SESSION_IDENTITY_SCOPES.USER) return sessions.filter((session) => session.state !== 'stopped');
+    const targetProjectKey = identityScopeKey(SESSION_IDENTITY_SCOPES.PROJECT, target);
+    return sessions.filter((session) => session.state !== 'stopped'
+      && identityScopeKey(SESSION_IDENTITY_SCOPES.PROJECT, session) === targetProjectKey);
+  };
+
+  const refreshAffectedIdentities = async (
+    scope: SessionIdentityScope,
+    target: SessionRecord,
+    all: boolean,
+    pair?: NonNullable<ReturnType<ReturnType<typeof getTaskPairStore>['getPair']>>,
+  ) => {
+    const affected = await affectedIdentitySessions(scope, target, all, pair);
+    return Promise.all(affected.map((session) => refreshIdentityTarget(session, pair?.state.taskId)));
+  };
+  const refreshedTargetNames = (results: readonly { status: string; target?: string }[]) => results
+    .filter((item) => (item.status === 'applied' || item.status === 'pending') && item.target)
+    .map((item) => item.target!);
+
+  const defaultIdentityRefreshAll = (scope: SessionIdentityScope): boolean => scope !== SESSION_IDENTITY_SCOPES.SESSION;
+
+  return {
+    identityOptions,
+    identityGet,
+    identityGetEffective,
+    identitySet,
+    identityClear,
+    identityApply,
+    refreshIdentityTarget,
+    identityScopeKey,
+    identityProjectScopeKey,
+    sessionScopeSubSessions,
+    refreshAffectedIdentities,
+    refreshedTargetNames,
+    defaultIdentityRefreshAll,
+  };
+}
 
 export interface PairCreateExecutionPoolRecommendation {
   configured: false;
@@ -2210,7 +2651,14 @@ function createPairSupportHelpers(
   caller: McpRuntimeCaller,
   sendSessions: () => Promise<SessionRecord[]>,
   deps: MemoryMcpToolDeps = {},
+  sharedHelpers?: {
+    collabHelpers?: ReturnType<typeof createCollabSupportHelpers>;
+    identityHelpers?: ReturnType<typeof createIdentitySupportHelpers>;
+  },
 ) {
+  const collabHelpers = sharedHelpers?.collabHelpers ?? createCollabSupportHelpers(caller, deps);
+  const identityHelpers = sharedHelpers?.identityHelpers ?? createIdentitySupportHelpers(caller, sendSessions, deps);
+  const collabScanCache = new Map<string, { expiresAt: number; response: CollabListTargetsResponse }>();
   const pairCallerContext = async (): Promise<
     { status: 'ok'; project: string; sessions: SessionRecord[] } | { status: 'error'; result: ToolResult }
   > => {
@@ -2577,22 +3025,184 @@ function createPairSupportHelpers(
       ?? (name === brainName ? postContext.fallbackSession : undefined)
       ?? context.sessions.find((session) => session.name === name)
     );
-    const executionPoolRecommendation = await resolvePairCreateExecutionPoolRecommendation({
-      brainName,
-      project: context.project,
-      trustedDelegation,
-      isUnauditedPairCreate,
-      workspaceRequest,
-      executionPoolHandled,
-      executorExplicit: postContext.executorExplicit,
-      auditorExplicit: postContext.auditorExplicit,
-      getSessionRecord: getLatestSessionRecord,
-      sessions: context.sessions,
-    });
-    return executionPoolRecommendation
-      ? { ...creationResult, executionPoolRecommendation }
-      : creationResult;
+    const [executionPoolRecommendation, collabScanResult] = await Promise.all([
+      resolvePairCreateExecutionPoolRecommendation({
+        brainName,
+        project: context.project,
+        trustedDelegation,
+        isUnauditedPairCreate,
+        workspaceRequest,
+        executionPoolHandled,
+        executorExplicit: postContext.executorExplicit,
+        auditorExplicit: postContext.auditorExplicit,
+        getSessionRecord: getLatestSessionRecord,
+        sessions: context.sessions,
+      }),
+      scanAndSyncPairCollabPeers({
+        brainName,
+        project: context.project,
+        brainRecord: getLatestSessionRecord(brainName),
+        sessions: context.sessions,
+      }),
+    ]);
+    return {
+      ...creationResult,
+      ...(executionPoolRecommendation ? { executionPoolRecommendation } : {}),
+      ...(collabScanResult ? collabScanResult : {}),
+    };
   };
+
+  async function scanAndSyncPairCollabPeers(input: {
+    brainName: string;
+    project: string;
+    brainRecord: SessionRecord | undefined;
+    sessions: SessionRecord[];
+  }): Promise<{ collabPeers: PairCollabPeersSummary; collabIdentitySync: PairCollabIdentitySyncResult } | undefined> {
+    if (deps.nodeRole === NODE_ROLE.CONTROLLED) return undefined;
+    let loadedCreds: { serverId?: string; workerUrl?: string; token?: string } | null = null;
+    if (!deps.collabDeps?.listTargets) {
+      loadedCreds = await (deps.collabDeps?.clientDeps?.loadCredential ?? loadDaemonCredential)().catch(() => null);
+      if (!loadedCreds?.serverId || !loadedCreds?.workerUrl || !loadedCreds?.token) {
+        return undefined;
+      }
+    }
+    const ttlMs = deps.pairCollabScanCacheTtlMs ?? PAIR_CREATE_COLLAB_SCAN_CACHE_TTL_MS;
+    const cacheKey = `${caller.serverId ?? 'local'}\0${input.project}\0${input.brainRecord?.projectDir ?? ''}`;
+    const now = Date.now();
+    let response: CollabListTargetsResponse | null = null;
+    if (ttlMs > 0) {
+      const cached = collabScanCache.get(cacheKey);
+      if (cached && cached.expiresAt > now) {
+        response = cached.response;
+      }
+    }
+    if (!response) {
+      const timeoutMs = deps.pairCollabScanTimeoutMs ?? PAIR_CREATE_COLLAB_SCAN_TIMEOUT_MS;
+      response = await withBoundedRecommendationTimeout(
+        () => collabHelpers.fetchEnrichedCollabTargets({
+          sameProjectOnly: true,
+          includeOffline: false,
+        }),
+        timeoutMs,
+      );
+      if (!response) {
+        return undefined;
+      }
+      if (ttlMs > 0) {
+        collabScanCache.set(cacheKey, { expiresAt: Date.now() + ttlMs, response });
+      }
+    }
+
+    const selfServerId = response.selfServer?.serverId?.trim()
+      || caller.serverId?.trim()
+      || loadedCreds?.serverId?.trim()
+      || 'local';
+    const selfServerName = response.selfServer?.serverName?.trim() || selfServerId;
+    const selfQuota = summarizeServerSevenDayQuota(response.selfServer?.quotaSummary);
+    const selfNode: PairCollabNodeSummary = {
+      serverId: selfServerId,
+      serverName: selfServerName,
+      brainSession: input.brainName,
+      projectDir: input.brainRecord?.projectDir ?? caller.projectRoot ?? null,
+      sevenDayUsedPercent: selfQuota.avgSevenDayUsedPercent,
+      providers: selfQuota.providers,
+    };
+
+    const matchingOnlinePeers = response.servers
+      .filter((entry: CollabTargetServer) => entry.matchesProject && entry.online && entry.serverId !== selfServerId)
+      .map((entry: CollabTargetServer) => {
+        const matchingSessions = entry.sessions.filter((sess) => sess.matchesProject);
+        const brainSessionObj = matchingSessions.find((sess) => sess.role === 'brain') ?? matchingSessions[0];
+        const quota = summarizeServerSevenDayQuota(entry.quotaSummary);
+        return {
+          sortRank: quota.sortRank,
+          maxRank: quota.maxSevenDayUsedPercent ?? Number.POSITIVE_INFINITY,
+          node: {
+            serverId: entry.serverId,
+            serverName: entry.serverName,
+            online: entry.online,
+            brainSession: brainSessionObj?.name ?? null,
+            projectDir: brainSessionObj?.projectDir ?? null,
+            sevenDayUsedPercent: quota.avgSevenDayUsedPercent,
+            providers: quota.providers,
+          } satisfies PairCollabNodeSummary,
+        };
+      })
+      .sort((a, b) => {
+        if (a.sortRank !== b.sortRank) return a.sortRank - b.sortRank;
+        if (a.maxRank !== b.maxRank) return a.maxRank - b.maxRank;
+        return a.node.serverId.localeCompare(b.node.serverId);
+      });
+
+    const peers = matchingOnlinePeers.map((entry) => entry.node);
+    const collabPeers: PairCollabPeersSummary = { self: selfNode, peers };
+    if (peers.length === 0) {
+      return {
+        collabPeers,
+        collabIdentitySync: { synced: false, peersCount: 0, reason: 'no_online_peers' },
+      };
+    }
+
+    const projectTarget = input.brainRecord ?? input.sessions.find((s) => s.projectName === input.project);
+    const projectKey = projectTarget ? identityHelpers.identityScopeKey(SESSION_IDENTITY_SCOPES.PROJECT, projectTarget) : '';
+    if (!projectTarget || !projectKey) {
+      return {
+        collabPeers,
+        collabIdentitySync: { synced: false, peersCount: peers.length, reason: 'project_key_unavailable' },
+      };
+    }
+
+    const existing = await identityHelpers.identityGet(
+      SESSION_IDENTITY_SCOPES.PROJECT,
+      projectKey,
+      identityHelpers.identityOptions,
+    ).catch(() => null);
+    if (!existing || existing.status !== 'ok') {
+      return {
+        collabPeers,
+        collabIdentitySync: { synced: false, peersCount: peers.length, reason: 'identity_read_error' },
+      };
+    }
+
+    const topologyMarkdown = renderCollabTopologyMarkdown([selfNode, ...peers]);
+    const upserted = upsertCollabTopologyBlock(existing.profile?.content, topologyMarkdown);
+    if (!upserted.changed) {
+      return {
+        collabPeers,
+        collabIdentitySync: { synced: true, changed: false, peersCount: peers.length },
+      };
+    }
+    const contentError = sessionIdentityContentError(upserted.content, SESSION_IDENTITY_SCOPES.PROJECT);
+    if (contentError) {
+      return {
+        collabPeers,
+        collabIdentitySync: { synced: false, peersCount: peers.length, reason: contentError },
+      };
+    }
+
+    const saved = await identityHelpers.identitySet({
+      scope: SESSION_IDENTITY_SCOPES.PROJECT,
+      scopeKey: projectKey,
+      content: upserted.content,
+      expectedRevision: existing.profile?.revision ?? null,
+      expectedContentHash: existing.profile?.contentHash ?? null,
+    }, identityHelpers.identityOptions).catch(() => null);
+    if (!saved || saved.status !== 'ok') {
+      const reason = saved?.status === 'error' && saved.reason === MCP_ERROR_REASONS.REVISION_CONFLICT
+        ? 'concurrent_modification'
+        : 'identity_write_error';
+      return {
+        collabPeers,
+        collabIdentitySync: { synced: false, peersCount: peers.length, reason },
+      };
+    }
+
+    await identityHelpers.refreshAffectedIdentities(SESSION_IDENTITY_SCOPES.PROJECT, projectTarget, true).catch(() => []);
+    return {
+      collabPeers,
+      collabIdentitySync: { synced: true, changed: true, peersCount: peers.length },
+    };
+  }
 
   async function resolvePairCreateExecutionPoolRecommendation(input: {
     brainName: string;
@@ -2718,6 +3328,9 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
   const listMemorySummaries: MemoryMcpListSummaries = deps.listMemorySummaries
     ?? ((q) => listMcpMemorySummaries(q, participantSearchOptions));
   const sendSessions = createSendSessionsLoader(caller, deps);
+  const knownServerIdsByActorAndName = new Map<string, Map<string, string>>();
+  const collabHelpers = createCollabSupportHelpers(caller, deps, knownServerIdsByActorAndName);
+  const identityHelpers = createIdentitySupportHelpers(caller, sendSessions, deps);
   const {
     pairCallerContext,
     supervisionFields,
@@ -2728,7 +3341,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     openPairReuseError,
     deliverStructuredPairBriefs,
     executePairCreate,
-  } = createPairSupportHelpers(caller, sendSessions, deps);
+  } = createPairSupportHelpers(caller, sendSessions, deps, { collabHelpers, identityHelpers });
   const sendDepsWithSessions = (sessions: SessionRecord[], extra: Partial<SendToolDeps> = {}): SendToolDeps => ({
     hasLiveRuntime: defaultHasBoundRuntime,
     ...deps.sendDeps,
@@ -3182,11 +3795,14 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
 
   const memoryCaller = () => deriveMemoryToolCaller(scopedCallerForDeps(caller, deps));
 
-  const identityOptions = deps.identityClientOptions ?? {};
-  const identityGet = deps.getIdentityProfile ?? getSessionIdentityProfile;
-  const identityGetEffective = deps.getEffectiveIdentityProfiles ?? getEffectiveSessionIdentityProfiles;
-  const identitySet = deps.setIdentityProfile ?? setSessionIdentityProfile;
-  const identityClear = deps.clearIdentityProfile ?? clearSessionIdentityProfile;
+  const {
+    identityOptions,
+    identityGet,
+    identityGetEffective,
+    identitySet,
+    identityClear,
+    refreshIdentityTarget,
+  } = identityHelpers;
   const verificationList: typeof listVerificationMachineProfiles = deps.listVerificationMachines
     ?? ((projectKey, opts) => listVerificationMachineProfiles(projectKey, { ...(deps.verificationClientOptions ?? {}), ...(opts ?? {}) }));
   const verificationSet: typeof setVerificationMachineProfile = deps.setVerificationMachine
@@ -3197,10 +3813,6 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     ?? ((id, status, opts) => recordVerificationMachineProfileStatus(id, status, { ...(deps.verificationClientOptions ?? {}), ...(opts ?? {}) }));
   const verificationAliasList: typeof aliasMcpList = deps.listVerificationAliases
     ?? ((opts, query) => aliasMcpList({ ...(deps.aliasClientOptions ?? {}), ...(opts ?? {}) }, query));
-  const identityApply = deps.applyEffectiveIdentity ?? (async (sessionName, prompt, options) => {
-    const { applyEffectiveSessionIdentity } = await import('../agent/session-manager.js');
-    return applyEffectiveSessionIdentity(sessionName, prompt, options);
-  });
 
   const resolveIdentityTarget = async (rawTarget: string | undefined): Promise<
     { status: 'ok'; target: SessionRecord } | { status: 'error'; result: ToolResult }
@@ -3308,123 +3920,14 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     return { status: 'ok', pair, taskId: pair.state.taskId };
   };
 
-  const identityScopeKey = (scope: SessionIdentityScope, target: SessionRecord, taskId?: string): string => {
-    if (scope === SESSION_IDENTITY_SCOPES.USER) return '';
-    if (scope === SESSION_IDENTITY_SCOPES.PROJECT) {
-      return sessionIdentityProjectKey({ contextNamespace: target.contextNamespace, project: target.projectName });
-    }
-    if (scope === SESSION_IDENTITY_SCOPES.PAIR) {
-      if (taskId?.trim()) return sessionIdentityPairKey(taskId);
-      return '';
-    }
-    return sessionIdentitySessionKey(caller.serverId ?? 'local', target.name);
-  };
-
-  const identityProjectScopeKey = (target: SessionRecord, localOverride = false): string => {
-    const baseKey = identityScopeKey(SESSION_IDENTITY_SCOPES.PROJECT, target);
-    if (!localOverride || !baseKey || !isCanonicalProjectIdentityKey(baseKey)) return baseKey;
-    return sessionIdentityLocalProjectOverrideKey(caller.serverId ?? 'local', baseKey);
-  };
-
-  const refreshIdentityTarget = async (target: SessionRecord, explicitPairTaskId?: unknown) => {
-    try {
-      const pairTaskId = typeof explicitPairTaskId === 'string' && explicitPairTaskId.trim()
-        ? explicitPairTaskId.trim()
-        : (await defaultActivePairTaskIdForSession(target.name));
-      const effective = await identityGetEffective({
-        projectKey: identityScopeKey(SESSION_IDENTITY_SCOPES.PROJECT, target),
-        sessionKey: identityScopeKey(SESSION_IDENTITY_SCOPES.SESSION, target),
-        ...(pairTaskId ? { pairKey: sessionIdentityPairKey(pairTaskId) } : {}),
-      }, identityOptions);
-      if (effective.status !== 'ok') {
-        return { status: 'error' as const, target: target.name, state: 'stale' as const, error: effective.message };
-      }
-      const prompt = renderSessionIdentityProfiles(effective.profiles);
-      const applied = await identityApply(target.name, prompt, { refresh: true });
-      if (!applied.applied) {
-        return { status: 'skipped' as const, target: target.name, reason: 'session became unavailable before refresh' };
-      }
-      return {
-        status: applied.refreshPending ? 'pending' as const : 'applied' as const,
-        target: target.name,
-        runtimeType: applied.runtimeType ?? target.runtimeType ?? 'process',
-        ...(applied.refreshPending ? { reason: 'process runtime applies identity on its next turn' } : {}),
-      };
-    } catch (err) {
-      return {
-        status: 'error' as const,
-        target: target.name,
-        state: 'stale' as const,
-        error: err instanceof Error ? err.message : String(err),
-      };
-    }
-  };
-
-  // Session-scope identity is keyed per exact session name (see
-  // sessionIdentitySessionKey), unlike user/project scope where every
-  // affected session already reads the SAME stored key. So "all" sessions
-  // affected by a session-scope write are its live sub-sessions -- each with
-  // their own distinct, currently-unrelated storage slot.
-  const sessionScopeSubSessions = async (target: SessionRecord): Promise<SessionRecord[]> => {
-    const sessions = await sendSessions();
-    return sessions.filter((session) => session.state !== 'stopped' && session.parentSession === target.name);
-  };
-
-  const affectedIdentitySessions = async (
-    scope: SessionIdentityScope,
-    target: SessionRecord,
-    all: boolean,
-    pair?: NonNullable<ReturnType<ReturnType<typeof getTaskPairStore>['getPair']>>,
-  ): Promise<SessionRecord[]> => {
-    if (scope === SESSION_IDENTITY_SCOPES.PAIR) {
-      const sessions = await sendSessions();
-      let pairRecord = pair;
-      if (!pairRecord) {
-        const activeTaskId = await defaultActivePairTaskIdForSession(target.name);
-        if (activeTaskId) {
-          const project = resolveEffectiveProjectName(target, sessions) ?? target.projectName;
-          pairRecord = getTaskPairStore().getPair(project, activeTaskId) ?? undefined;
-        }
-      }
-      if (pairRecord) {
-        const participantNames = [pairRecord.state.executor, pairRecord.state.auditor].filter((name): name is string => Boolean(name));
-        const matched = sessions.filter((session) => session.state !== 'stopped' && participantNames.includes(session.name));
-        if (matched.length > 0) return matched;
-      }
-      return [target];
-    }
-    if (!all) return [target];
-    if (scope === SESSION_IDENTITY_SCOPES.SESSION) return [target, ...(await sessionScopeSubSessions(target))];
-    const sessions = await sendSessions();
-    if (scope === SESSION_IDENTITY_SCOPES.USER) return sessions.filter((session) => session.state !== 'stopped');
-    // `projectName` is a display string; two sessions can share it while
-    // resolving to different stored project keys (sessionIdentityProjectKey
-    // prefers contextNamespace.projectId over it). Match on the same key the
-    // write and the refresh read actually use, or a session with a
-    // differently-keyed project gets listed as "refreshed" while it silently
-    // read (and applied) an empty project layer instead of the new one.
-    const targetProjectKey = identityScopeKey(SESSION_IDENTITY_SCOPES.PROJECT, target);
-    return sessions.filter((session) => session.state !== 'stopped'
-      && identityScopeKey(SESSION_IDENTITY_SCOPES.PROJECT, session) === targetProjectKey);
-  };
-
-  const refreshAffectedIdentities = async (
-    scope: SessionIdentityScope,
-    target: SessionRecord,
-    all: boolean,
-    pair?: NonNullable<ReturnType<ReturnType<typeof getTaskPairStore>['getPair']>>,
-  ) => {
-    const affected = await affectedIdentitySessions(scope, target, all, pair);
-    return Promise.all(affected.map((session) => refreshIdentityTarget(session, pair?.state.taskId)));
-  };
-  const refreshedTargetNames = (results: readonly { status: string; target?: string }[]) => results
-    .filter((item) => (item.status === 'applied' || item.status === 'pending') && item.target)
-    .map((item) => item.target!);
-
-  // Project/user identity is meant to reach every affected session by default;
-  // a session-scope override targets one session unless the caller explicitly
-  // asks to fan it out to that session's own sub-sessions too.
-  const defaultIdentityRefreshAll = (scope: SessionIdentityScope): boolean => scope !== SESSION_IDENTITY_SCOPES.SESSION;
+  const {
+    identityScopeKey,
+    identityProjectScopeKey,
+    sessionScopeSubSessions,
+    refreshAffectedIdentities,
+    refreshedTargetNames,
+    defaultIdentityRefreshAll,
+  } = identityHelpers;
 
 
   const supervisionTaskIdentity = async (): Promise<PersistedSupervisionTaskAssignmentIdentity | undefined> => {
@@ -7082,102 +7585,16 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       };
     })(),
     ...(() => {
-      const knownServerIdsByActorAndName = new Map<string, Map<string, string>>();
-      const resolveActorScopeKey = async (): Promise<string> => {
-        if (caller.participantAuthority?.trim()) {
-          return `auth:${caller.participantAuthority.trim()}`;
-        }
-        try {
-          const loaded = await deps.collabDeps?.clientDeps?.loadSharedMachineAuthority?.();
-          if (typeof loaded === 'string' && loaded.trim()) {
-            return `auth:${loaded.trim()}`;
-          }
-        } catch {
-          return 'transient';
-        }
-        return caller.isParticipantTurn ? 'participant' : 'owner';
-      };
-      const getKnownServerIdsMap = (actorKey: string): Map<string, string> => {
-        let map = knownServerIdsByActorAndName.get(actorKey);
-        if (!map) {
-          map = new Map<string, string>();
-          knownServerIdsByActorAndName.set(actorKey, map);
-        }
-        return map;
-      };
-      const isOwnerScopeForLocalQuota = async (): Promise<boolean> => {
-        if (caller.isParticipantTurn === true || Boolean(caller.participantAuthority?.trim())) {
-          return false;
-        }
-        if (deps.collabDeps?.isOwnerTurnAuthority) {
-          try {
-            return await deps.collabDeps.isOwnerTurnAuthority();
-          } catch {
-            return false;
-          }
-        }
-        if (deps.participantTurnRequired) {
-          try {
-            return !(await deps.participantTurnRequired());
-          } catch {
-            return false;
-          }
-        }
-        if (deps.collabDeps?.hasParticipantSharedMachineAuthority) {
-          try {
-            return !(await deps.collabDeps.hasParticipantSharedMachineAuthority());
-          } catch {
-            return false;
-          }
-        }
-        return true;
-      };
-      const resolveCallerProjectHint = (): string | null => (
-        caller.projectName?.trim() || extractProjectBasename(caller.projectRoot) || null
-      );
-      const resolveCallerProjectRootHint = (): string | null => (
-        caller.projectRoot?.trim() || null
-      );
-      const mapCollabError = (err: unknown): ToolResult => {
-        if (err instanceof CollabClientError) {
-          let reason: MCPErrorReason = MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
-          if (
-            err.code === COLLAB_ERRORS.PARTICIPANT_FORBIDDEN
-            || err.code === COLLAB_ERRORS.SOURCE_SHARED_BLOCKED
-            || err.code === COLLAB_ERRORS.TARGET_SHARED_BLOCKED
-            || err.code === COLLAB_ERRORS.CONTROLLED_BLOCKED
-          ) {
-            reason = MCP_ERROR_REASONS.SCOPE_FORBIDDEN;
-          } else if (err.code === COLLAB_ERRORS.TARGET_NOT_FOUND) {
-            reason = MCP_ERROR_REASONS.MACHINE_NOT_FOUND;
-          } else if (err.code === COLLAB_ERRORS.TARGET_AMBIGUOUS) {
-            reason = MCP_ERROR_REASONS.MACHINE_AMBIGUOUS;
-          } else if (
-            err.code === COLLAB_ERRORS.SESSION_NOT_FOUND
-            || err.code === COLLAB_ERRORS.SESSION_AMBIGUOUS
-            || err.code === COLLAB_ERRORS.TARGET_OFFLINE
-            || err.code === COLLAB_ERRORS.TIMEOUT
-          ) {
-            reason = MCP_ERROR_REASONS.TARGET_UNAVAILABLE;
-          } else if (err.code === COLLAB_ERRORS.BODY_TOO_LARGE || err.code === COLLAB_ERRORS.INVALID_REQUEST || err.code === COLLAB_ERRORS.IDEMPOTENCY_CONFLICT) {
-            reason = MCP_ERROR_REASONS.VALIDATION_FAILED;
-          }
-          const candidateSuffix = err.candidates && err.candidates.length > 0
-            ? ` (candidates: ${err.candidates.map((c) => c.name).join(', ')})`
-            : '';
-          return error(reason, `${err.code}: ${err.message}${candidateSuffix}`);
-        }
-        return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, err instanceof Error ? err.message : String(err));
-      };
-      const assertCollabAllowed = (): ToolResult | null => {
-        if (deps.nodeRole === NODE_ROLE.CONTROLLED) {
-          return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, `${COLLAB_ERRORS.CONTROLLED_BLOCKED}: cross-machine collaboration requires a FULL daemon`);
-        }
-        return null;
-      };
-      const authorityOption = () => (
-        caller.participantAuthority ? { sharedMachineAuthority: caller.participantAuthority } : {}
-      );
+      const {
+        resolveActorScopeKey,
+        getKnownServerIdsMap,
+        resolveCallerProjectHint,
+        resolveCallerProjectRootHint,
+        mapCollabError,
+        assertCollabAllowed,
+        authorityOption,
+        fetchEnrichedCollabTargets,
+      } = collabHelpers;
       return {
         [MEMORY_MCP_TOOL_NAMES.COLLAB_LIST_TARGETS]: async (input) => {
           const denied = assertCollabAllowed();
@@ -7188,94 +7605,16 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           const server = stringArg(args, 'server');
           const includeOffline = boolArg(args, 'includeOffline') ?? true;
           try {
-            const listFn = deps.collabDeps?.listTargets ?? clientCollabListTargets;
-            const res = await listFn({
+            const res = await fetchEnrichedCollabTargets({
               ...(project ? { project } : {}),
-              callerProject: resolveCallerProjectHint(),
-              callerProjectRoot: resolveCallerProjectRootHint(),
               sameProjectOnly,
-              includeOffline,
               ...(server ? { server } : {}),
-              ...authorityOption(),
-            }, deps.collabDeps?.clientDeps);
-            const actorKey = await resolveActorScopeKey();
-            const knownServerIdsByName = getKnownServerIdsMap(actorKey);
-            const seenIdsByName = new Map<string, Set<string>>();
-            for (const entry of res.servers) {
-              const nameKey = entry.serverName?.trim().toLowerCase();
-              const idVal = entry.serverId?.trim();
-              if (!nameKey || !idVal) continue;
-              const set = seenIdsByName.get(nameKey) ?? new Set<string>();
-              set.add(idVal);
-              seenIdsByName.set(nameKey, set);
-            }
-            for (const [nameKey, ids] of seenIdsByName) {
-              if (ids.size === 1) {
-                knownServerIdsByName.set(nameKey, [...ids][0]!);
-              } else {
-                knownServerIdsByName.delete(nameKey);
-              }
-            }
-            const allowLocalQuotaEnrichment = await isOwnerScopeForLocalQuota();
-            const localObservations: CollabQuotaObservationInput[] = [];
-            if (allowLocalQuotaEnrichment) {
-              const localSessions = deps.sendDeps?.listSessions ? deps.sendDeps.listSessions() : listStoredSessions();
-              for (const s of localSessions) {
-                if (!s || isIncognitoSessionName(s.name)) continue;
-                if (s.state === 'stopped') continue;
-                if (s.executionCloneMetadata?.kind === EXECUTION_CLONE_KIND) continue;
-                if (isKnownTestSessionLike({ name: s.name, projectName: s.projectName, projectDir: s.projectDir })) continue;
-                if (!s.quotaLabel && !s.quotaUsageLabel && !s.quotaMeta) continue;
-                localObservations.push({
-                  agentType: s.agentType,
-                  quotaLabel: s.quotaLabel ?? null,
-                  quotaUsageLabel: s.quotaUsageLabel ?? null,
-                  quotaMeta: s.quotaMeta ?? null,
-                  sessionUpdatedAt: s.updatedAt ?? null,
-                });
-              }
-            }
-            let selfServer: CollabSelfServerSummary | null | undefined = res.selfServer;
-            if (selfServer && localObservations.length > 0) {
-              const existingSummary = selfServer.quotaSummary;
-              if (!existingSummary || existingSummary.providers.length === 0) {
-                selfServer = {
-                  ...selfServer,
-                  quotaSummary: buildCollabServerQuotaSummary(localObservations),
-                };
-              } else {
-                const existingKeys = new Set(
-                  existingSummary.providers.map((entry) => `${entry.agentType}\0${entry.groupId ?? ''}`),
-                );
-                const localSummary = buildCollabServerQuotaSummary(localObservations);
-                const missingLocal = localSummary.providers.filter(
-                  (entry) => !existingKeys.has(`${entry.agentType}\0${entry.groupId ?? ''}`),
-                );
-                if (missingLocal.length > 0) {
-                  selfServer = {
-                    ...selfServer,
-                    quotaSummary: {
-                      providers: [...existingSummary.providers, ...missingLocal].sort((a, b) => {
-                        const agentCmp = a.agentType.localeCompare(b.agentType);
-                        return agentCmp !== 0 ? agentCmp : (a.groupId ?? '').localeCompare(b.groupId ?? '');
-                      }),
-                      updatedAt: existingSummary.updatedAt ?? localSummary.updatedAt ?? null,
-                    },
-                  };
-                }
-              }
-            } else if (!selfServer && localObservations.length > 0) {
-              const creds = await (deps.collabDeps?.clientDeps?.loadCredential ?? loadDaemonCredential)();
-              selfServer = {
-                serverId: creds?.serverId ?? 'local',
-                serverName: 'self',
-                quotaSummary: buildCollabServerQuotaSummary(localObservations),
-              };
-            }
+              includeOffline,
+            });
             return {
               status: 'ok',
               sameProjectOnly: res.sameProjectOnly,
-              ...(selfServer !== undefined ? { selfServer } : {}),
+              ...(res.selfServer !== undefined ? { selfServer: res.selfServer } : {}),
               servers: res.servers,
             };
           } catch (err) {

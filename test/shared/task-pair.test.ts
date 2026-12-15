@@ -23,6 +23,8 @@ import {
   TASK_PAIR_INTEGRATION_RULE,
   TASK_PAIR_MESSAGE_CAP_PER_ROUND,
   TASK_PAIR_PROJECT_PRECEDENCE_CLAUSE,
+  TASK_PAIR_MULTI_MACHINE_QUOTA_RULE,
+  TASK_PAIR_CUSTOM_IDENTITY_GUIDANCE_RULE,
   TASK_PAIR_STATUSES,
   TASK_PAIR_VERBS,
   TASK_PAIR_CHECKLIST_RULE,
@@ -49,6 +51,11 @@ import {
   hasTaskPairNeedsDecisionMarker,
   isTaskPairHeartbeatReason,
 } from '../../shared/task-pair.js';
+import {
+  IMCODES_COLLAB_TOPOLOGY_END,
+  IMCODES_COLLAB_TOPOLOGY_START,
+  upsertCollabTopologyBlock,
+} from '../../shared/session-identity.js';
 
 const BRAIN = 'deck_proj_brain';
 const EXEC = 'deck_sub_exec';
@@ -1156,5 +1163,52 @@ describe('capacity wait guards and atomic state-machine cleanup', () => {
     expect(clearTaskPairCapacityFlags(mutTarget)).toBe(true);
     expect(mutTarget).toEqual({ flags: ['blocked'] });
     expect(clearTaskPairCapacityFlags(mutTarget)).toBe(false);
+  });
+});
+
+describe('multi-machine 7d quota, identity guidance contracts, and collab topology upsert', () => {
+  it('includes closed-loop multi-machine 7d quota balancing, 4-scope identity guidance, and memory complement in contracts', () => {
+    const contract = buildTaskPairMarkerContract();
+    expect(contract).toContain(TASK_PAIR_MULTI_MACHINE_QUOTA_RULE);
+    expect(contract).toContain(TASK_PAIR_CUSTOM_IDENTITY_GUIDANCE_RULE);
+    expect(contract).toContain('sevenDayUsedPercent');
+    expect(contract).toContain('collab_send');
+    expect(contract).toContain('send_im_message');
+    expect(contract).toContain('append: true');
+    expect(contract).toContain('save_observation');
+    expect(contract).toContain('search_memory');
+    expect(contract).toContain('identityScope="pair"');
+    expect(contract).toContain('pair_reassign');
+    expect(contract).toMatch(/Prefer `project` or `user` scope/);
+    expect(contract).toMatch(/reserve `session`/);
+    expect(contract).toMatch(/brief one-line post-save notice/);
+    expect(contract).toMatch(/authorizes ONLY that machine by default/);
+    expect(contract).toMatch(/request user confirmation once first/);
+  });
+
+  it('upserts the bounded collab topology block idempotently while preserving user rules', () => {
+    const topoA = '## Cross-Machine Collaboration Topology\n- node A';
+    const topoB = '## Cross-Machine Collaboration Topology\n- node A\n- node B';
+    const blockA = `${IMCODES_COLLAB_TOPOLOGY_START}\n${topoA}\n${IMCODES_COLLAB_TOPOLOGY_END}`;
+    const blockB = `${IMCODES_COLLAB_TOPOLOGY_START}\n${topoB}\n${IMCODES_COLLAB_TOPOLOGY_END}`;
+
+    const inserted = upsertCollabTopologyBlock('User custom rule 1', topoA);
+    expect(inserted.changed).toBe(true);
+    expect(inserted.content).toBe(`User custom rule 1\n\n${blockA}`);
+
+    const unchanged = upsertCollabTopologyBlock(inserted.content, topoA);
+    expect(unchanged.changed).toBe(false);
+    expect(unchanged.content).toBe(inserted.content);
+
+    const wrapped = `Header rule\n\n${blockA}\n\nFooter rule`;
+    const updated = upsertCollabTopologyBlock(wrapped, topoB);
+    expect(updated.changed).toBe(true);
+    expect(updated.content).toBe(`Header rule\n\n${blockB}\n\nFooter rule`);
+
+    // Unclosed orphan start marker does not corrupt or truncate trailing user text
+    const orphan = `Rule before\n${IMCODES_COLLAB_TOPOLOGY_START}\nManual user text`;
+    const withOrphan = upsertCollabTopologyBlock(orphan, topoA);
+    expect(withOrphan.changed).toBe(true);
+    expect(withOrphan.content).toBe(`${orphan}\n\n${blockA}`);
   });
 });

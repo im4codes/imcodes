@@ -1,0 +1,473 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
+import {
+  IMCODES_COLLAB_TOPOLOGY_END,
+  IMCODES_COLLAB_TOPOLOGY_START,
+  sessionIdentityProjectKey,
+} from '../../shared/session-identity.js';
+import {
+  buildBrainSupervisedWorkDelegationContract,
+  BRAIN_PAIRS_SUPERVISED_WORK,
+} from '../../src/daemon/supervision-prompts.js';
+import { createMemoryMcpToolHandlers } from '../../src/daemon/memory-mcp-tools.js';
+import { resetIdentityStoreCacheForTests } from '../../src/daemon/session-identity-local-store.js';
+import {
+  getSessionIdentityProfile,
+  setSessionIdentityProfile,
+} from '../../src/daemon/session-identity-mcp-client.js';
+import { setTaskPairDeliveryDepsForTests } from '../../src/daemon/task-pairs/delivery.js';
+import { setTaskPairStoreForTests, TaskPairStore } from '../../src/daemon/task-pairs/store.js';
+import { removeSession, upsertSession, type SessionRecord } from '../../src/store/session-store.js';
+import type { CollabListTargetsResponse } from '../../src/daemon/collab-client.js';
+import type { McpRuntimeCaller } from '../../src/daemon/memory-mcp-caller.js';
+
+const PROJECT = 'collab-sync-proj';
+const BRAIN = `deck_${PROJECT}_brain`;
+const EXEC = `deck_${PROJECT}_w1`;
+const EXEC2 = `deck_${PROJECT}_w2`;
+const EXEC3 = `deck_${PROJECT}_w3`;
+const EXEC4 = `deck_${PROJECT}_w4`;
+const EXEC5 = `deck_${PROJECT}_w5`;
+const ALL_EXECS = [EXEC, EXEC2, EXEC3, EXEC4, EXEC5];
+const CONTEXT_NS = 'github.com/im4codes/test-collab-sync';
+
+function makeSession(name: string, role: SessionRecord['role'], projectDir: string): SessionRecord {
+  return {
+    name,
+    projectName: PROJECT,
+    contextNamespace: CONTEXT_NS,
+    role,
+    agentType: 'claude-code-sdk',
+    runtimeType: 'transport',
+    state: 'idle',
+    projectDir,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+}
+
+function makeCaller(serverId: string, projectDir: string): McpRuntimeCaller {
+  return {
+    sessionName: BRAIN,
+    serverId,
+    projectRoot: projectDir,
+  };
+}
+
+function makeQuotaSummary(sevenDay: number | null, fiveHour: number | null = 10) {
+  return {
+    updatedAt: 1_000,
+    providers: sevenDay === null && fiveHour === null
+      ? []
+      : [{
+          agentType: 'codex-sdk',
+          sevenDayUsedPercent: sevenDay,
+          fiveHourUsedPercent: fiveHour,
+        }],
+  };
+}
+
+describe('pair_create peer scan, 7d quota sorting, project identity sync, and supervision contracts', () => {
+  let home: string;
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'imcodes-pair-collab-sync-'));
+    vi.stubEnv('IMCODES_HOME', home);
+    vi.stubEnv('IMCODES_TASK_PAIR_ENGINE', 'pairs');
+    resetIdentityStoreCacheForTests();
+    setTaskPairStoreForTests(new TaskPairStore(':memory:'));
+    setTaskPairDeliveryDepsForTests({ send: vi.fn().mockResolvedValue(undefined) });
+    upsertSession(makeSession(BRAIN, 'brain', '/srv-a/repo'));
+    for (const ex of ALL_EXECS) upsertSession(makeSession(ex, 'w1', '/srv-a/repo'));
+  });
+
+  afterEach(async () => {
+    setTaskPairDeliveryDepsForTests(undefined);
+    setTaskPairStoreForTests(undefined);
+    for (const ex of ALL_EXECS) removeSession(ex);
+    removeSession(BRAIN);
+    resetIdentityStoreCacheForTests();
+    vi.unstubAllEnvs();
+    await rm(home, { recursive: true, force: true });
+  });
+
+  it('publishes multi-machine 7d quota balancing, 4-scope preference hierarchy, pair whiteboard, and memory loop in supervision contracts', () => {
+    expect(BRAIN_PAIRS_SUPERVISED_WORK.multiMachineQuotaBalance).toContain('7d');
+    expect(BRAIN_PAIRS_SUPERVISED_WORK.multiMachineQuotaBalance).toContain('collab_send');
+    expect(BRAIN_PAIRS_SUPERVISED_WORK.multiMachineQuotaBalance).toContain('send_im_message');
+    expect(BRAIN_PAIRS_SUPERVISED_WORK.multiMachineQuotaBalance).toContain('require_user_authorization_for_cross_machine');
+    expect(BRAIN_PAIRS_SUPERVISED_WORK.identityGuidance).toContain('built_in_convenience_auto_save');
+    expect(BRAIN_PAIRS_SUPERVISED_WORK.identityGuidance).toContain('append_true');
+    expect(BRAIN_PAIRS_SUPERVISED_WORK.identityGuidance).toContain('save_observation');
+
+    const contract = JSON.parse(buildBrainSupervisedWorkDelegationContract()) as {
+      projectIdentityGovernance: Record<string, unknown>;
+    };
+    expect(contract.projectIdentityGovernance.scopes).toEqual(['user', 'project', 'session', 'pair']);
+    expect(String(contract.projectIdentityGovernance.scopeSelectionRule)).toContain('prefer_project');
+    expect(String(contract.projectIdentityGovernance.scopeSelectionRule)).toContain('session_is_local');
+    expect(String(contract.projectIdentityGovernance.pairSharedWhiteboard)).toContain('identityScope_pair');
+    expect(String(contract.projectIdentityGovernance.complementaryMemoryLoop)).toContain('save_observation');
+    expect(String(contract.projectIdentityGovernance.multiMachineQuotaPolicy)).toContain('7d');
+    expect(String(contract.projectIdentityGovernance.multiMachineQuotaPolicy)).toContain('single_machine_authorized_by_default');
+    expect(String(contract.projectIdentityGovernance.userGuidance)).toContain('built_in_convenience_auto_save');
+  });
+
+  it('scans matching online peers sorted ascending by 7d usage, preserves user rules in project identity, and skips redundant rewrites (idempotency)', async () => {
+    const projectKey = sessionIdentityProjectKey({ contextNamespace: CONTEXT_NS, project: PROJECT });
+    const seedRes = await setSessionIdentityProfile({
+      scope: 'project',
+      scopeKey: projectKey,
+      content: 'User custom project rule: always run vitest before commit.',
+    });
+    expect(seedRes.status).toBe('ok');
+
+    const identitySetSpy = vi.fn(setSessionIdentityProfile);
+    const applyIdentitySpy = vi.fn().mockResolvedValue({ applied: true, runtimeType: 'transport' });
+
+    const targetsResponse: CollabListTargetsResponse = {
+      selfServer: {
+        serverId: 'srv-a',
+        serverName: 'mini',
+        quotaSummary: makeQuotaSummary(65, 5),
+      },
+      servers: [
+        {
+          serverId: 'srv-high-7d',
+          serverName: 'srv-high',
+          online: true,
+          matchesProject: true,
+          quotaSummary: makeQuotaSummary(82, 2), // Lower 5h (2%), higher 7d (82%) -> must sort AFTER srv-low-7d
+          sessions: [{ name: BRAIN, role: 'brain', state: 'idle', projectName: PROJECT, projectDir: '/srv-high/repo', matchesProject: true }],
+        },
+        {
+          serverId: 'srv-low-7d',
+          serverName: 'srv-low',
+          online: true,
+          matchesProject: true,
+          quotaSummary: makeQuotaSummary(12, 95), // Higher 5h (95%), lower 7d (12%) -> must rank FIRST
+          sessions: [{ name: BRAIN, role: 'brain', state: 'idle', projectName: PROJECT, projectDir: '/srv-low/repo', matchesProject: true }],
+        },
+        {
+          serverId: 'srv-offline',
+          serverName: 'srv-off',
+          online: false,
+          matchesProject: true,
+          quotaSummary: makeQuotaSummary(1, 1),
+          sessions: [{ name: BRAIN, role: 'brain', state: 'idle', projectName: PROJECT, projectDir: '/srv-off/repo', matchesProject: true }],
+        },
+        {
+          serverId: 'srv-other-proj',
+          serverName: 'srv-other',
+          online: true,
+          matchesProject: false,
+          quotaSummary: makeQuotaSummary(0, 0),
+          sessions: [{ name: 'deck_other_brain', role: 'brain', state: 'idle', projectName: 'other', projectDir: '/other', matchesProject: false }],
+        },
+      ],
+    };
+
+    const listTargets = vi.fn().mockResolvedValue(targetsResponse);
+    const sessions = [makeSession(BRAIN, 'brain', '/srv-a/repo'), ...ALL_EXECS.map((ex) => makeSession(ex, 'w1', '/srv-a/repo'))];
+    const handlers = createMemoryMcpToolHandlers(makeCaller('srv-a', '/srv-a/repo'), {
+      sendDeps: { listSessions: () => sessions },
+      collabDeps: { listTargets },
+      setIdentityProfile: identitySetSpy,
+      applyEffectiveIdentity: applyIdentitySpy,
+      pairCollabScanCacheTtlMs: 0, // exercise live idempotent check against DB on 2nd call
+    });
+
+    const first = await handlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'Balance build work',
+      brief: 'Verify multi-machine scan and identity sync.',
+      executor: EXEC,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+
+    expect(first.status).toBe('ok');
+    expect(first.collabIdentitySync).toEqual({ synced: true, changed: true, peersCount: 2 });
+    const collabPeers = first.collabPeers as {
+      self: { serverId: string; sevenDayUsedPercent: number };
+      peers: Array<{ serverId: string; sevenDayUsedPercent: number }>;
+    };
+    expect(collabPeers.self.serverId).toBe('srv-a');
+    expect(collabPeers.self.sevenDayUsedPercent).toBe(65);
+    expect(collabPeers.peers.map((p) => p.serverId)).toEqual(['srv-low-7d', 'srv-high-7d']);
+    expect(identitySetSpy).toHaveBeenCalledTimes(1);
+    expect(applyIdentitySpy).toHaveBeenCalled();
+
+    const stored = await getSessionIdentityProfile('project', projectKey);
+    expect(stored.status).toBe('ok');
+    if (stored.status !== 'ok') throw new Error('expected ok');
+    expect(stored.profile?.content).toContain('User custom project rule: always run vitest before commit.');
+    expect(stored.profile?.content).toContain(IMCODES_COLLAB_TOPOLOGY_START);
+    expect(stored.profile?.content).toContain(IMCODES_COLLAB_TOPOLOGY_END);
+    expect(stored.profile?.content).not.toContain('srv-offline');
+    expect(stored.profile?.content).not.toContain('srv-other-proj');
+    expect(stored.profile?.content).not.toContain('82%');
+    expect(stored.profile?.content).not.toContain('12%');
+
+    // Second pair_create with unchanged topology must skip identitySet and refresh completely
+    applyIdentitySpy.mockClear();
+    const second = await handlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'Second unchanged task',
+      brief: 'Verify unchanged topology is a no-op write.',
+      executor: EXEC2,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(second.status).toBe('ok');
+    expect(second.collabIdentitySync).toEqual({ synced: true, changed: false, peersCount: 2 });
+    expect(identitySetSpy).toHaveBeenCalledTimes(1);
+    expect(applyIdentitySpy).not.toHaveBeenCalled();
+  });
+
+  it('produces byte-for-byte identical topology from Machine A and Machine B (zero cross-machine ping-pong rewrites)', async () => {
+    const projectKey = sessionIdentityProjectKey({ contextNamespace: CONTEXT_NS, project: PROJECT });
+    const nodeAInfo = {
+      serverId: 'srv-a',
+      serverName: 'machine-a',
+      online: true,
+      matchesProject: true,
+      quotaSummary: makeQuotaSummary(20, 10),
+      sessions: [{ name: BRAIN, role: 'brain', state: 'idle', projectName: PROJECT, projectDir: '/path/on/a', matchesProject: true }],
+    };
+    const nodeBInfo = {
+      serverId: 'srv-b',
+      serverName: 'machine-b',
+      online: true,
+      matchesProject: true,
+      quotaSummary: makeQuotaSummary(75, 10),
+      sessions: [{ name: BRAIN, role: 'brain', state: 'idle', projectName: PROJECT, projectDir: '/path/on/b', matchesProject: true }],
+    };
+
+    const listTargetsA = vi.fn().mockResolvedValue({
+      selfServer: { serverId: 'srv-a', serverName: 'machine-a', quotaSummary: nodeAInfo.quotaSummary },
+      servers: [nodeBInfo],
+    } satisfies CollabListTargetsResponse);
+    const listTargetsB = vi.fn().mockResolvedValue({
+      selfServer: { serverId: 'srv-b', serverName: 'machine-b', quotaSummary: nodeBInfo.quotaSummary },
+      servers: [nodeAInfo],
+    } satisfies CollabListTargetsResponse);
+
+    // Run Machine A -> writes topology into shared project identity
+    upsertSession(makeSession(BRAIN, 'brain', '/path/on/a'));
+    const handlersA = createMemoryMcpToolHandlers(makeCaller('srv-a', '/path/on/a'), {
+      sendDeps: { listSessions: () => [makeSession(BRAIN, 'brain', '/path/on/a'), makeSession(EXEC, 'w1', '/path/on/a')] },
+      collabDeps: { listTargets: listTargetsA },
+      applyEffectiveIdentity: vi.fn().mockResolvedValue({ applied: true }),
+    });
+    const resA = await handlersA[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'From Machine A',
+      brief: 'Sync from A',
+      executor: EXEC,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(resA.collabIdentitySync).toEqual({ synced: true, changed: true, peersCount: 1 });
+
+    // Now Machine B reads that same project profile (simulating synced project identity) and runs pair_create
+    upsertSession(makeSession(BRAIN, 'brain', '/path/on/b'));
+    const identitySetB = vi.fn(setSessionIdentityProfile);
+    const handlersB = createMemoryMcpToolHandlers(makeCaller('srv-b', '/path/on/b'), {
+      sendDeps: { listSessions: () => [makeSession(BRAIN, 'brain', '/path/on/b'), makeSession(EXEC2, 'w1', '/path/on/b')] },
+      collabDeps: { listTargets: listTargetsB },
+      setIdentityProfile: identitySetB,
+      applyEffectiveIdentity: vi.fn().mockResolvedValue({ applied: true }),
+    });
+    const resB = await handlersB[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'From Machine B',
+      brief: 'Sync from B must see zero diff',
+      executor: EXEC2,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(resB.status).toBe('ok');
+    expect(resB.collabIdentitySync).toEqual({ synced: true, changed: false, peersCount: 1 });
+    expect(identitySetB).not.toHaveBeenCalled();
+
+    const stored = await getSessionIdentityProfile('project', projectKey);
+    expect(stored.status).toBe('ok');
+  });
+
+  it('fails open on timeout, offline error, missing credentials, identity read error, and concurrent modification without clobbering user edits', async () => {
+    const projectKey = sessionIdentityProjectKey({ contextNamespace: CONTEXT_NS, project: PROJECT });
+    const baseSessions = [makeSession(BRAIN, 'brain', '/srv-a/repo'), ...ALL_EXECS.map((ex) => makeSession(ex, 'w1', '/srv-a/repo'))];
+
+    // 1. No credentials and no collabDeps.listTargets -> instant skip, pair_create succeeds cleanly
+    const noCredHandlers = createMemoryMcpToolHandlers(makeCaller('srv-a', '/srv-a/repo'), {
+      sendDeps: { listSessions: () => baseSessions },
+      collabDeps: {
+        clientDeps: {
+          loadCredential: async () => null,
+        },
+      },
+    });
+    const noCredRes = await noCredHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'No creds skip',
+      brief: 'No credentials test',
+      executor: EXEC,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(noCredRes.status).toBe('ok');
+    expect(noCredRes.collabPeers).toBeUndefined();
+
+    // 2. Timeout -> fail open cleanly without failing pair_create
+    const timeoutHandlers = createMemoryMcpToolHandlers(makeCaller('srv-a', '/srv-a/repo'), {
+      sendDeps: { listSessions: () => baseSessions },
+      collabDeps: {
+        listTargets: () => new Promise(() => { /* hang past timeout */ }),
+      },
+      pairCollabScanTimeoutMs: 25,
+    });
+    const timeoutRes = await timeoutHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'Timeout fail-open',
+      brief: 'Slow server must not block pair_create',
+      executor: EXEC2,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(timeoutRes.status).toBe('ok');
+    expect(timeoutRes.collabPeers).toBeUndefined();
+
+    // 3. Network/offline error -> fail open cleanly
+    const offlineHandlers = createMemoryMcpToolHandlers(makeCaller('srv-a', '/srv-a/repo'), {
+      sendDeps: { listSessions: () => baseSessions },
+      collabDeps: {
+        listTargets: vi.fn().mockRejectedValue(new Error('ECONNREFUSED')),
+      },
+    });
+    const offlineRes = await offlineHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'Offline fail-open',
+      brief: 'Offline control plane must not block pair_create',
+      executor: EXEC3,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(offlineRes.status).toBe('ok');
+    expect(offlineRes.collabPeers).toBeUndefined();
+
+    // 4. Identity read error -> must NEVER treat DB error as empty profile and overwrite existing data
+    const onePeerResponse: CollabListTargetsResponse = {
+      selfServer: { serverId: 'srv-a', serverName: 'mini', quotaSummary: makeQuotaSummary(30, 10) },
+      servers: [{
+        serverId: 'srv-b',
+        serverName: 'b',
+        online: true,
+        matchesProject: true,
+        quotaSummary: makeQuotaSummary(10, 5),
+        sessions: [{ name: BRAIN, role: 'brain', state: 'idle', projectName: PROJECT, projectDir: '/srv-b/repo', matchesProject: true }],
+      }],
+    };
+    const setBlockedSpy = vi.fn();
+    const readErrHandlers = createMemoryMcpToolHandlers(makeCaller('srv-a', '/srv-a/repo'), {
+      sendDeps: { listSessions: () => baseSessions },
+      collabDeps: { listTargets: vi.fn().mockResolvedValue(onePeerResponse) },
+      getIdentityProfile: vi.fn().mockResolvedValue({
+        status: 'error',
+        reason: 'internal_error',
+        message: 'sqlite locked or corrupted',
+      }),
+      setIdentityProfile: setBlockedSpy,
+    });
+    const readErrRes = await readErrHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'Read error guard',
+      brief: 'Read failure aborts sync cleanly',
+      executor: EXEC4,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(readErrRes.status).toBe('ok');
+    expect(readErrRes.collabIdentitySync).toEqual({
+      synced: false,
+      peersCount: 1,
+      reason: 'identity_read_error',
+    });
+    expect(setBlockedSpy).not.toHaveBeenCalled();
+
+    // 5. Real concurrent write racing between identityGet and CAS identitySet -> aborted safely, concurrent edit preserved!
+    const concurrentHandlers = createMemoryMcpToolHandlers(makeCaller('srv-a', '/srv-a/repo'), {
+      sendDeps: { listSessions: () => baseSessions },
+      collabDeps: {
+        listTargets: vi.fn().mockImplementation(async () => {
+          // Concurrent user/agent writes project identity while collab scan is in flight
+          await setSessionIdentityProfile({
+            scope: 'project',
+            scopeKey: projectKey,
+            content: 'CONCURRENT_USER_EDIT_MUST_SURVIVE',
+          });
+          return onePeerResponse;
+        }),
+      },
+      // Simulate snapshot read before concurrent edit completed:
+      getIdentityProfile: vi.fn().mockResolvedValue({ status: 'ok', profile: null }),
+    });
+    const concurrentRes = await concurrentHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'Concurrent CAS guard',
+      brief: 'CAS conflict preserves concurrent user write',
+      executor: EXEC5,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(concurrentRes.status).toBe('ok');
+    expect(concurrentRes.collabIdentitySync).toEqual({
+      synced: false,
+      peersCount: 1,
+      reason: 'concurrent_modification',
+    });
+    const finalStored = await getSessionIdentityProfile('project', projectKey);
+    expect(finalStored).toMatchObject({
+      status: 'ok',
+      profile: { content: 'CONCURRENT_USER_EDIT_MUST_SURVIVE' },
+    });
+  });
+
+  it('caches scan targets within pairCollabScanCacheTtlMs so rapid repeated pair_create calls avoid extra network scans', async () => {
+    const listTargets = vi.fn().mockResolvedValue({
+      selfServer: { serverId: 'srv-a', serverName: 'mini', quotaSummary: makeQuotaSummary(30, 10) },
+      servers: [],
+    } satisfies CollabListTargetsResponse);
+    const sessions = [makeSession(BRAIN, 'brain', '/srv-a/repo'), makeSession(EXEC, 'w1', '/srv-a/repo'), makeSession(EXEC2, 'w1', '/srv-a/repo')];
+    const handlers = createMemoryMcpToolHandlers(makeCaller('srv-a', '/srv-a/repo'), {
+      sendDeps: { listSessions: () => sessions },
+      collabDeps: { listTargets },
+      pairCollabScanCacheTtlMs: 15_000,
+    });
+
+    const c1 = await handlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'Cache 1',
+      brief: 'First call hits listTargets',
+      executor: EXEC,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    const c2 = await handlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'Cache 2',
+      brief: 'Second call hits TTL cache',
+      executor: EXEC2,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(c1.status).toBe('ok');
+    expect(c2.status).toBe('ok');
+
+    expect(listTargets).toHaveBeenCalledTimes(1);
+  });
+});

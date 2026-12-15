@@ -332,3 +332,53 @@ export function renderSessionIdentityProfileSection(
   const normalized = content.trim();
   return normalized ? `<${scope}>\n${normalized}\n</${scope}>` : undefined;
 }
+
+export const IMCODES_COLLAB_TOPOLOGY_START = '<!-- IMCODES_COLLAB_TOPOLOGY_START -->' as const;
+export const IMCODES_COLLAB_TOPOLOGY_END = '<!-- IMCODES_COLLAB_TOPOLOGY_END -->' as const;
+
+/**
+ * Idempotently insert or replace the bounded cross-machine collaboration topology
+ * section inside a `project` identity profile without altering any user-authored
+ * content outside the markers.
+ */
+export function upsertCollabTopologyBlock(
+  existingContent: string | null | undefined,
+  topologyMarkdown: string,
+): { content: string; changed: boolean } {
+  const rawExisting = typeof existingContent === 'string' ? existingContent.normalize('NFC') : '';
+  const prevNormalized = normalizeSessionIdentityContent(rawExisting);
+  const trimmedTopology = typeof topologyMarkdown === 'string' ? topologyMarkdown.normalize('NFC').trim() : '';
+  const block = trimmedTopology
+    ? `${IMCODES_COLLAB_TOPOLOGY_START}\n${trimmedTopology}\n${IMCODES_COLLAB_TOPOLOGY_END}`
+    : '';
+
+  const startIdx = rawExisting.indexOf(IMCODES_COLLAB_TOPOLOGY_START);
+  const searchEndFrom = startIdx >= 0 ? startIdx + IMCODES_COLLAB_TOPOLOGY_START.length : -1;
+  const endIdx = searchEndFrom >= 0 ? rawExisting.indexOf(IMCODES_COLLAB_TOPOLOGY_END, searchEndFrom) : -1;
+
+  let nextRaw: string;
+  if (startIdx >= 0 && endIdx > startIdx) {
+    const before = rawExisting.slice(0, startIdx);
+    const after = rawExisting.slice(endIdx + IMCODES_COLLAB_TOPOLOGY_END.length);
+    if (block) {
+      nextRaw = `${before}${block}${after}`;
+    } else {
+      const beforeClean = before.replace(/\s+$/u, '');
+      const afterClean = after.replace(/^\s+/u, '');
+      nextRaw = beforeClean && afterClean
+        ? `${beforeClean}\n\n${afterClean}`
+        : `${beforeClean}${afterClean}`;
+    }
+  } else if (block) {
+    const existingClean = rawExisting.replace(/\s+$/u, '');
+    nextRaw = existingClean ? `${existingClean}\n\n${block}` : block;
+  } else {
+    nextRaw = rawExisting;
+  }
+
+  const nextNormalized = normalizeSessionIdentityContent(nextRaw);
+  return {
+    content: nextNormalized,
+    changed: nextNormalized !== prevNormalized,
+  };
+}

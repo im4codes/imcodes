@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { join } from 'node:path';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { rm } from 'node:fs/promises';
+import { rm, writeFile } from 'node:fs/promises';
 import {
   clearSessionIdentityProfile,
   getEffectiveSessionIdentityProfiles,
@@ -10,6 +10,10 @@ import {
   listSessionIdentityProfiles,
   setSessionIdentityProfile,
 } from '../../src/daemon/session-identity-mcp-client.js';
+import {
+  localSessionIdentityDbPath,
+  resetIdentityStoreCacheForTests,
+} from '../../src/daemon/session-identity-local-store.js';
 
 const home = mkdtempSync(join(tmpdir(), 'imcodes-identity-client-'));
 const endpoint = { workerUrl: 'https://im.example.test/', serverId: 'srv-1', token: 'secret-token' };
@@ -90,5 +94,40 @@ describe('session identity local-first client (never HTTP)', () => {
     await expect(getSessionIdentityProfile('project', 'never-written', { endpoint, fetchImpl }))
       .resolves.toEqual({ status: 'ok', profile: null });
     expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('propagates DB read errors as internal_error and maps CAS mismatches to revision_conflict', async () => {
+    vi.stubEnv('IMCODES_HOME', home);
+    const fetchImpl = vi.fn();
+    const initial = await setSessionIdentityProfile({
+      scope: 'project',
+      scopeKey: 'repo-client-cas',
+      content: 'seed-rules',
+      expectedRevision: null,
+      expectedContentHash: null,
+    }, { endpoint, fetchImpl });
+    expect(initial).toMatchObject({ status: 'ok', profile: { revision: 1 } });
+    if (initial.status !== 'ok') throw new Error('expected ok');
+
+    const conflict = await setSessionIdentityProfile({
+      scope: 'project',
+      scopeKey: 'repo-client-cas',
+      content: 'clobber',
+      expectedRevision: null,
+      expectedContentHash: null,
+    }, { endpoint, fetchImpl });
+    expect(conflict).toMatchObject({ status: 'error', reason: 'revision_conflict' });
+    expect(await getSessionIdentityProfile('project', 'repo-client-cas', { endpoint, fetchImpl }))
+      .toMatchObject({ status: 'ok', profile: { content: 'seed-rules', revision: 1 } });
+
+    resetIdentityStoreCacheForTests();
+    await writeFile(localSessionIdentityDbPath(), 'not-sqlite');
+    try {
+      const readErr = await getSessionIdentityProfile('project', 'repo-client-cas', { endpoint, fetchImpl });
+      expect(readErr).toMatchObject({ status: 'error', reason: 'internal_error' });
+    } finally {
+      resetIdentityStoreCacheForTests();
+      await rm(home, { recursive: true, force: true });
+    }
   });
 });

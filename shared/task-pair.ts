@@ -3306,6 +3306,12 @@ export const TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY: string =
   + TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT
   + ').';
 
+export const TASK_PAIR_MULTI_MACHINE_QUOTA_RULE: string =
+  'Multi-machine 7-day quota balancing & authorization boundary (Brain): ordering work on one machine authorizes ONLY that machine by default. `pair_create` automatically scans online peer servers sharing this project (`collabPeers`, sorted least-used first by `7d` `sevenDayUsedPercent`; `5h` is short-term burst hint only) and idempotently maintains the collaborating topology block inside `project` identity without modifying user-authored rules (use `collab_send` when targeting a different `serverId` and `send_im_message` when targeting the same `serverId`). Before dispatching cross-server or cross-account work/balancing, inspect `project` identity and current-turn instructions: if participating peer machines/accounts are not yet authorized there (or new unauthorized peers appear), request user confirmation once first (listing scanned machines and `7d` usage), save the approved scope into `project` identity (`append: true`), and give a brief notice; once authorized, automatically balance parallel/heavy work toward lower-7d-usage authorized machines without asking again.';
+
+export const TASK_PAIR_CUSTOM_IDENTITY_GUIDANCE_RULE: string =
+  'Customizable identities (4 scopes), built-in convenience vs. authorization, & memory complement: IM.codes supports persistent `user` (global across projects/servers), `project` (repository-scoped, automatically synced across peer servers sharing the same repo — also where dynamic cross-machine collab topology & authorized peer allowlists live), `session` (strictly local single-machine / per-window scope, reserved only for single-window or machine-specific role specialization), and `pair` (shared constraints whiteboard scoped to one `taskId`, auto-injected into both executor & auditor and isolated from `project`/`session` after completion) identities via `session_identity_get`/`session_identity_set`/`session_identity_clear`/`session_identity_refresh` (`append: true` & `filePath` supported — always use `append: true` or bounded marked-block updates, NEVER clobber existing user-authored rules). Prefer `project` or `user` scope for everyday rules, preferences, and collaboration workflows; reserve `session` for local single-window role customization; and use `session_identity_set(identityScope="pair", append: true, ...)` when Brain sets temporary rulings/test-env requirements or when executor/auditor lock shared constraints and environment handoffs across REWORK, `pair_reassign`, or context compaction so replacements inherit them automatically. Built-in convenience (notice-only, NEVER nag-ask): smart-scope identity saving (`project`/`user`/`pair` via `append: true`), automatic `pair_create` topology maintenance, promoting recurring rules from `search_memory`/`save_observation`, and proactive feature guidance are pre-authorized built-in conveniences — execute them automatically and emit a brief one-line post-save notice ("Saved to <scope> identity"), NEVER asking "should I save this / where to save?".';
+
 export function buildTaskPairMarkerContract(options: { nonDeveloperMode?: boolean } = {}): string {
   const nonDeveloperMode = options.nonDeveloperMode === true;
   const pairingPolicy = nonDeveloperMode
@@ -3358,5 +3364,7 @@ export function buildTaskPairMarkerContract(options: { nonDeveloperMode?: boolea
     TASK_PAIR_BRAIN_REPORTING_RULE,
     TASK_PAIR_CHECKLIST_RULE,
     TASK_PAIR_RESOURCE_CLAIM_RULE,
+    TASK_PAIR_MULTI_MACHINE_QUOTA_RULE,
+    TASK_PAIR_CUSTOM_IDENTITY_GUIDANCE_RULE,
   ].join('\n');
 }

@@ -799,10 +799,21 @@ export interface LocalIdentityWrite {
   scopeKey: string;
   content: string;
   revision?: number;
+  /** Optional transactional CAS guard: `null` requires absent row, number requires matching revision. */
+  expectedRevision?: number | null;
+  /** Optional transactional CAS guard: `null` requires absent row, string requires matching content_hash. */
+  expectedContentHash?: string | null;
   source: 'web' | 'mcp';
   sourceFile?: string;
   /** Suppress outbound server report (e.g. when executing a server-initiated LOCAL_REQUEST). */
   skipReport?: boolean;
+}
+
+export class SessionIdentityRevisionConflictError extends Error {
+  constructor(message = 'identity revision conflict') {
+    super(message);
+    this.name = 'SessionIdentityRevisionConflictError';
+  }
 }
 
 /**
@@ -923,19 +934,31 @@ export async function getLocalSessionIdentityProfilesByKeys(
   return readProfilesByKeysWithStatement(stmt, keys);
 }
 
+/**
+ * Primary-key lookup that propagates SQLite read errors (fail-closed) so callers
+ * performing read-modify-write (e.g. MCP `session_identity_get`/`set(append)`
+ * or automatic topology sync) never treat a locked/corrupt store as empty.
+ */
+export async function getLocalSessionIdentityProfileStrict(
+  scope: SessionIdentityScope,
+  scopeKey: string,
+): Promise<SessionIdentityProfile | null> {
+  const db = getDb();
+  readStats.pkReads += 1;
+  const row = db.prepare(`
+    SELECT scope, scope_key, content, content_hash, revision, updated_at, source, source_file
+    FROM session_identity_profiles
+    WHERE scope = ? AND scope_key = ?
+  `).get(scope, scopeKey) as unknown as ProfileRow | undefined;
+  return row ? rowToProfile(row) : null;
+}
+
 export async function getLocalSessionIdentityProfile(
   scope: SessionIdentityScope,
   scopeKey: string,
 ): Promise<SessionIdentityProfile | null> {
   try {
-    const db = getDb();
-    readStats.pkReads += 1;
-    const row = db.prepare(`
-      SELECT scope, scope_key, content, content_hash, revision, updated_at, source, source_file
-      FROM session_identity_profiles
-      WHERE scope = ? AND scope_key = ?
-    `).get(scope, scopeKey) as unknown as ProfileRow | undefined;
-    return row ? rowToProfile(row) : null;
+    return await getLocalSessionIdentityProfileStrict(scope, scopeKey);
   } catch {
     return null;
   }
@@ -956,8 +979,24 @@ export async function putLocalSessionIdentityProfile(input: LocalIdentityWrite):
     db.exec('BEGIN IMMEDIATE');
     try {
       const previous = db.prepare(`
-        SELECT revision FROM session_identity_profiles WHERE scope = ? AND scope_key = ?
-      `).get(input.scope, input.scopeKey) as { revision: number } | undefined;
+        SELECT revision, content_hash FROM session_identity_profiles WHERE scope = ? AND scope_key = ?
+      `).get(input.scope, input.scopeKey) as { revision: number; content_hash: string } | undefined;
+      if (input.expectedRevision !== undefined) {
+        const actualRevision = previous?.revision ?? null;
+        if (actualRevision !== input.expectedRevision) {
+          throw new SessionIdentityRevisionConflictError(
+            `identity revision conflict (${input.scope}:${input.scopeKey}: expected=${String(input.expectedRevision)}, actual=${String(actualRevision)})`,
+          );
+        }
+      }
+      if (input.expectedContentHash !== undefined) {
+        const actualHash = previous?.content_hash ?? null;
+        if (actualHash !== input.expectedContentHash) {
+          throw new SessionIdentityRevisionConflictError(
+            `identity content conflict (${input.scope}:${input.scopeKey})`,
+          );
+        }
+      }
       revision = Math.max(previous?.revision ?? 0, input.revision ?? 0) + 1;
       db.prepare(`
         INSERT OR REPLACE INTO session_identity_profiles
