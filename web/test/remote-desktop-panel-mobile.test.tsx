@@ -8651,9 +8651,17 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
   describe('compact HUD toolbar, mobile control pruning & secondary tools tray', () => {
     it('omits fit/actual and zoom buttons on mobile, preserves pinch-to-zoom, and manages secondary tools tray & status indicators', async () => {
       const originalUserAgent = Object.getOwnPropertyDescriptor(navigator, 'userAgent');
+      const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
       Object.defineProperty(navigator, 'userAgent', {
         configurable: true,
         value: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
+      });
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: {
+          writeText: vi.fn(async () => undefined),
+          readText: vi.fn(async () => ''),
+        },
       });
       localStorage.setItem(
         'imcodes.web.remote-desktop.zoom.v1.server-1',
@@ -8739,11 +8747,25 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
         });
         expect(playSpy).toHaveBeenCalled();
 
+        // Clicking Copy inside the open tray keeps the clipboard toast visible inside the shell while open AND after collapse
+        const copyBtn = Array.from(tray.querySelectorAll('.remote-desktop-clipboard-switch button'))
+          .find((el) => el.textContent === 'common.copy') as HTMLButtonElement;
+        expect(copyBtn).toBeTruthy();
+        await act(async () => {
+          fireEvent.click(copyBtn);
+          for (let i = 0; i < 6; i += 1) await Promise.resolve();
+        });
+        expect(shell.classList.contains('is-tools-open')).toBe(true);
+        const toastWhileOpen = shell.querySelector('.remote-desktop-clipboard-toast') as HTMLElement | null;
+        expect(toastWhileOpen).toBeTruthy();
+        expect(toastWhileOpen!.textContent).toBe('remote_desktop.clipboard_copied');
+
         // Clicking outside (on the stage) closes the tray, exposing glanceable dots + quick audio retry + clipboard toast
         act(() => {
           fireEvent.pointerDown(stage, { bubbles: true });
         });
         expect(shell.classList.contains('is-tools-open')).toBe(false);
+        expect(shell.querySelector('.remote-desktop-clipboard-toast')).toBeTruthy();
         expect(toolsTrigger.querySelector('.remote-desktop-tools-dots .is-cyan')).toBeTruthy();
         expect(toolsTrigger.querySelector('.remote-desktop-tools-dots .is-amber')).toBeTruthy();
 
@@ -8772,6 +8794,8 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
         rendered?.unmount();
         if (originalUserAgent) Object.defineProperty(navigator, 'userAgent', originalUserAgent);
         else delete (navigator as { userAgent?: string }).userAgent;
+        if (originalClipboard) Object.defineProperty(navigator, 'clipboard', originalClipboard);
+        else delete (navigator as { clipboard?: Clipboard }).clipboard;
       }
     });
 

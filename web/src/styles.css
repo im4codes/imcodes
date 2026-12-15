@@ -21232,7 +21232,7 @@ button.quick-agent-delegation-preset.active {
   font-size: 11px;
   white-space: nowrap;
   pointer-events: none;
-  z-index: 24;
+  z-index: 35;
   animation: toast-in .18s ease-out;
 }
 
@@ -23489,8 +23489,8 @@ button.quick-agent-delegation-preset.active {
     min-height: 34px;
   }
 
-  .remote-desktop-toolbar > *,
-  .remote-desktop-toolbar-primary > * {
+  .remote-desktop-toolbar-primary > *,
+  .remote-desktop-toolbar-secondary > * {
     flex: 0 0 auto;
   }
 
@@ -23506,6 +23506,10 @@ button.quick-agent-delegation-preset.active {
     overflow-x: auto;
     overscroll-behavior-x: contain;
     scrollbar-width: none;
+  }
+
+  .remote-desktop-toolbar > * {
+    flex: 0 0 auto;
   }
 
   .remote-desktop-toolbar::-webkit-scrollbar {

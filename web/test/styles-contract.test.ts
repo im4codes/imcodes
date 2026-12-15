@@ -2002,6 +2002,26 @@ describe('styles.css regression contracts', () => {
     expect(mobileRdCss).toMatch(/\.remote-desktop-toolbar\s*\{[^}]*flex-wrap:\s*nowrap[^}]*min-height:\s*36px/);
     expect(mobileRdCss).toMatch(/\.remote-desktop-toolbar-shell:not\(\.is-tools-open\)\s+\.remote-desktop-toolbar-secondary\s*\{\s*display:\s*none;\s*\}/);
     expect(mobileRdCss).toMatch(/\.remote-desktop-toolbar-shell\.is-tools-open\s+\.remote-desktop-toolbar-secondary\s*\{[^}]*position:\s*absolute[^}]*max-width:\s*calc\(100%\s*-\s*16px\)/);
+
+    // @media (max-height: 520px) must NOT set `.remote-desktop-toolbar > * { flex: 0 0 auto; }` on mobile <=720px
+    // (otherwise it overrides .remote-desktop-toolbar-primary flex: 1 1 auto and pushes pinned triggers off-screen).
+    const shortViewportBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-height:\s*520px\)(?!\s*and)/);
+    const shortViewportRdCss = shortViewportBlocks.find((b) => b.includes('.remote-desktop-toolbar')) ?? '';
+    expect(shortViewportRdCss).toBeTruthy();
+    expect(shortViewportRdCss).not.toMatch(/\.remote-desktop-toolbar\s*>\s*\*/);
+    expect(shortViewportRdCss).toMatch(/\.remote-desktop-toolbar-primary\s*>\s*\*/);
+
+    const wideShortViewportBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-height:\s*520px\)\s*and\s*\(min-width:\s*721px\)/);
+    const wideShortRdCss = wideShortViewportBlocks.find((b) => b.includes('.remote-desktop-toolbar')) ?? '';
+    expect(wideShortRdCss).toMatch(/\.remote-desktop-toolbar\s*\{[^}]*overflow-x:\s*auto/);
+    expect(wideShortRdCss).toMatch(/\.remote-desktop-toolbar\s*>\s*\*\s*\{[^}]*flex:\s*0\s+0\s+auto/);
+
+    // Clipboard status toast must stack above the open mobile secondary tools tray (which occupies the same top offset).
+    const toastZ = Number(cssWithoutComments.match(/\.remote-desktop-clipboard-toast\s*\{[^}]*z-index:\s*(\d+)/)?.[1] ?? 0);
+    const trayZ = Number(mobileRdCss.match(/\.remote-desktop-toolbar-shell\.is-tools-open\s+\.remote-desktop-toolbar-secondary\s*\{[^}]*z-index:\s*(\d+)/)?.[1] ?? 0);
+    expect(toastZ).toBeGreaterThan(0);
+    expect(trayZ).toBeGreaterThan(0);
+    expect(toastZ).toBeGreaterThan(trayZ);
   });
 
   it('keeps CloudDocs mini-chat flex wrappers bounded (min-height: 0) and inner .chat-view touch/wheel scrollable', () => {
