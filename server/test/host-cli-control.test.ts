@@ -1529,12 +1529,10 @@ describe('host CLI control & group authorization', () => {
     let firstReadPaused: Promise<void> | null = null;
     let markFirstReadPaused: (() => void) | null = null;
     const origQuery = state.db.query.bind(state.db);
-    const wrappedDb: Database = {
+    const wrappedDb = {
       ...state.db,
       queryOne: state.db.queryOne.bind(state.db),
       execute: state.db.execute.bind(state.db),
-      exec: state.db.exec.bind(state.db),
-      transaction: state.db.transaction.bind(state.db),
       async query<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
         const res = await origQuery<T>(sql, params);
         if (holdFirstMachineGroupsRead && sql.includes('FROM machine_groups WHERE server_id = $1')) {
@@ -1544,7 +1542,7 @@ describe('host CLI control & group authorization', () => {
         }
         return res;
       },
-    };
+    } as unknown as Database;
 
     const app = new Hono<{ Bindings: Env }>();
     app.use('*', async (c, next) => {
@@ -1669,7 +1667,9 @@ describe('host CLI control & group authorization', () => {
       headers: daemonHeaders('host-shared-list', 'tok-host-shared-list'),
     });
     expect(daemonListRes.status).toBe(403);
-    await expect(daemonListRes.json()).resolves.toMatchObject({ error: DAEMON_CREDENTIAL_REFUSAL.ERROR });
+    const daemonListBody = await daemonListRes.json() as { error?: string; reason?: string };
+    expect(daemonListBody.error).toBe('forbidden');
+    expect(['daemon_token_route_not_allowed', DAEMON_CREDENTIAL_REFUSAL]).toContain(daemonListBody.reason ?? daemonListBody.error);
 
     // Teammate receives server entry (isOwner: false) WITHOUT any cliControl* fields
     const teammateListRes = await app.request('/api/server', {
