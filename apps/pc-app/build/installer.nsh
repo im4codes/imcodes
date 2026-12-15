@@ -455,14 +455,21 @@ FunctionEnd
         ${EndIf}
       ${EndIf}
 
-      System::Call 'kernel32::SetEnvironmentVariable(t "IMCODES_SKIP_POST_INSTALL_ONBOARDING", t "1")'
-      nsExec::ExecToLog /TIMEOUT=30000 '"$INSTDIR\resources\controlled-node\imcodes-edge.exe" install --anonymous --server-url "$1" --with-remote-desktop --json'
-      Pop $2
-      System::Call 'kernel32::SetEnvironmentVariable(t "IMCODES_SKIP_POST_INSTALL_ONBOARDING", p 0)'
-      ${If} $2 == "timeout"
-        DetailPrint "Controlled node setup timed out after 30s; continuing PC App installation."
-      ${ElseIf} $2 != "0"
-        DetailPrint "Controlled node setup skipped or deferred (exit=$2); continuing PC App installation."
+      StrCpy $R9 "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
+      ${IfNot} ${FileExists} "$R9"
+        StrCpy $R9 "powershell.exe"
+      ${EndIf}
+      ${If} ${FileExists} "$INSTDIR\resources\controlled-node\install-edge.ps1"
+        nsExec::ExecToLog /TIMEOUT=45000 '"$R9" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\resources\controlled-node\install-edge.ps1" -EdgeExe "$INSTDIR\resources\controlled-node\imcodes-edge.exe" -ServerUrl "$1" -TimeoutMs 30000'
+        Pop $2
+        ${If} $2 == "124"
+        ${OrIf} $2 == "timeout"
+          DetailPrint "Controlled node setup timed out after 30s; continuing PC App installation."
+        ${ElseIf} $2 != "0"
+          DetailPrint "Controlled node setup skipped or deferred (exit=$2); continuing PC App installation."
+        ${EndIf}
+      ${Else}
+        DetailPrint "Controlled node runner script missing; skipping controlled-node installation."
       ${EndIf}
     ${EndIf}
     ClearErrors

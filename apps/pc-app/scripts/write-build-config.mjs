@@ -82,6 +82,103 @@ export function writeLocaleServersIni({
   return content;
 }
 
+export function renderWindowsEdgeInstallPs1() {
+  return `param(
+  [Parameter(Mandatory = $true)][string]$EdgeExe,
+  [Parameter(Mandatory = $true)][string]$ServerUrl,
+  [int]$TimeoutMs = 30000
+)
+
+$ErrorActionPreference = 'Stop'
+if ($TimeoutMs -le 0) { $TimeoutMs = 30000 }
+
+$outFile = [System.IO.Path]::GetTempFileName()
+$errFile = [System.IO.Path]::GetTempFileName()
+$hasPrevOnboarding = Test-Path Env:IMCODES_SKIP_POST_INSTALL_ONBOARDING
+$prevOnboarding = if ($hasPrevOnboarding) { $env:IMCODES_SKIP_POST_INSTALL_ONBOARDING } else { $null }
+$proc = $null
+
+function Write-BoundedLog($label, $path) {
+  if (-not (Test-Path -LiteralPath $path)) { return }
+  $lines = Get-Content -LiteralPath $path -TotalCount 20 -ErrorAction SilentlyContinue
+  if ($lines) {
+    Write-Output "[imcodes-edge $label]"
+    foreach ($line in $lines) {
+      if ($null -ne $line -and $line.Length -gt 512) {
+        Write-Output ($line.Substring(0, 512) + '...')
+      } else {
+        Write-Output $line
+      }
+    }
+  }
+}
+
+try {
+  $env:IMCODES_SKIP_POST_INSTALL_ONBOARDING = '1'
+  $argList = @('install', '--anonymous', '--server-url', $ServerUrl, '--with-remote-desktop', '--json')
+  $startParams = @{
+    FilePath = $EdgeExe
+    ArgumentList = $argList
+    RedirectStandardOutput = $outFile
+    RedirectStandardError = $errFile
+    PassThru = $true
+  }
+  $onWindows = ($env:OS -eq 'Windows_NT') -or ($IsWindows -eq $true)
+  if ($onWindows) {
+    $startParams['WindowStyle'] = 'Hidden'
+  }
+  $proc = Start-Process @startParams
+  $null = $proc.Handle
+
+  $finished = $proc.WaitForExit($TimeoutMs)
+  if (-not $finished) {
+    if ($onWindows) {
+      & taskkill /PID $proc.Id /T /F 2>$null | Out-Null
+    }
+    try {
+      if (-not $proc.HasExited) {
+        if ($PSVersionTable.PSVersion.Major -ge 7) {
+          $proc.Kill($true)
+        } else {
+          $proc.Kill()
+        }
+      }
+    } catch {
+    }
+    try { [void]$proc.WaitForExit(2000) } catch {}
+    Write-BoundedLog 'stdout' $outFile
+    Write-BoundedLog 'stderr' $errFile
+    Write-Output "Controlled-node setup timed out after \${TimeoutMs}ms."
+    exit 124
+  }
+
+  $proc.WaitForExit()
+  $code = $proc.ExitCode
+  Write-BoundedLog 'stdout' $outFile
+  Write-BoundedLog 'stderr' $errFile
+  if ($null -eq $code) { exit 0 }
+  exit ([int]$code)
+} finally {
+  if ($hasPrevOnboarding) {
+    $env:IMCODES_SKIP_POST_INSTALL_ONBOARDING = $prevOnboarding
+  } else {
+    Remove-Item Env:IMCODES_SKIP_POST_INSTALL_ONBOARDING -ErrorAction SilentlyContinue
+  }
+  Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
+}
+`;
+}
+
+export function writeWindowsEdgeInstallPs1({ outFile }) {
+  if (!outFile) {
+    throw new Error('writeWindowsEdgeInstallPs1 requires outFile');
+  }
+  const content = renderWindowsEdgeInstallPs1();
+  mkdirSync(dirname(outFile), { recursive: true });
+  writeFileSync(outFile, content, 'utf8');
+  return content;
+}
+
 export function writePcAppBuildConfig({
   env = process.env,
   outFile = DEFAULT_PC_APP_BUILD_CONFIG_PATH,

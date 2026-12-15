@@ -69,7 +69,11 @@ import {
   verifyPackagedWindowsDir,
 } from '../../scripts/build-pc-app.mjs';
 // @ts-expect-error ESM script module
-import { renderLocaleServersIni, writeLocaleServersIni } from '../../apps/pc-app/scripts/write-build-config.mjs';
+import {
+  renderLocaleServersIni,
+  renderWindowsEdgeInstallPs1,
+  writeLocaleServersIni,
+} from '../../apps/pc-app/scripts/write-build-config.mjs';
 // @ts-expect-error ESM script module
 import {
   BUNDLED_TMUX_REQUIRED_TERMS,
@@ -2450,14 +2454,14 @@ exit 0
       expect(countAfter, `edge must not run when ${relCredPath} exists`).toBe(countBefore);
     }
 
-    // 3c. Bounded timeout counterexample: hanging edge child process is terminated cleanly and postinstall still exits 0
+    // 3c. Bounded timeout counterexample: periodically printing hanging child is terminated at wall-clock deadline and postinstall still exits 0
     const hangDir = join(work, 'postinstall-hang');
     const hangPidFile = join(work, 'hang-child.pid');
     mkdirSync(join(hangDir, 'controlled-node'), { recursive: true });
     writeFileSync(join(hangDir, 'postinstall'), renderMacosPcAppPostinstallScript(), { mode: 0o755 });
     writeFileSync(
       join(hangDir, 'controlled-node', 'imcodes-edge-macos'),
-      `#!/bin/sh\necho $$ > "${hangPidFile}"\nsleep 30\nexit 0\n`,
+      `#!/bin/sh\necho $$ > "${hangPidFile}"\ni=0\nwhile [ "$i" -lt 150 ]; do\n  echo "periodic-output-$i"\n  i=$((i + 1))\n  sleep 0.2\ndone\nexit 0\n`,
       { mode: 0o755 },
     );
     const t0 = Date.now();
@@ -2588,8 +2592,18 @@ exit 0
       hostPlatform: 'linux',
       env: { IMCODES_LOCALE_DEFAULT_SERVERS: JSON.stringify([{ url: 'https://app.imcodes.cn', locales: ['zh'] }]) },
     });
+    expect(staged.installEdgePs1).toBeTruthy();
     expect(existsSync(staged.edgeNodeExePath!)).toBe(true);
     expect(existsSync(staged.localeServersIni!)).toBe(true);
+    expect(existsSync(staged.installEdgePs1!)).toBe(true);
+
+    const ps1Text = renderWindowsEdgeInstallPs1();
+    expect(ps1Text).toContain('WaitForExit($TimeoutMs)');
+    expect(ps1Text).toContain('RedirectStandardOutput');
+    expect(ps1Text).toContain('RedirectStandardError');
+    expect(ps1Text).toContain('taskkill /PID');
+    expect(ps1Text).toContain('exit 124');
+    expect(ps1Text).toContain("IMCODES_SKIP_POST_INSTALL_ONBOARDING = '1'");
 
     mkdirSync(join(winUnpacked, 'resources', 'controlled-node'), { recursive: true });
     writeFileSync(join(winUnpacked, 'IM.codes.exe'), 'MZ-shell');
@@ -2598,6 +2612,9 @@ exit 0
 
     cpSync(staged.edgeNodeExePath!, join(winUnpacked, 'resources', 'controlled-node', 'imcodes-edge.exe'));
     cpSync(staged.localeServersIni!, join(winUnpacked, 'resources', 'controlled-node', 'locale-servers.ini'));
+    expect(() => verifyPackagedWindowsDir(winUnpacked, { requireEdgeNode: true })).toThrow(/install-edge\.ps1 missing/);
+
+    cpSync(staged.installEdgePs1!, join(winUnpacked, 'resources', 'controlled-node', 'install-edge.ps1'));
     const verifyArgs: string[][] = [];
     const verified = verifyPackagedWindowsDir(winUnpacked, {
       requireEdgeNode: true,
@@ -2609,7 +2626,33 @@ exit 0
       },
     });
     expect(verified.bundledEdgePresent).toBe(true);
+    expect(verified.bundledEdgePs1).toBe(join(winUnpacked, 'resources', 'controlled-node', 'install-edge.ps1'));
     expect(verifyArgs.some((a) => a.some((part) => part.includes('imcodes-edge.exe')))).toBe(true);
+
+    // Bounded fixed-deadline execution test of install-edge.ps1 when pwsh is available (CI / Windows)
+    const pwsh = findPowerShell();
+    if (pwsh) {
+      const psPidFile = join(work, 'ps-noisy-edge.pid');
+      const noisyStub = join(work, 'noisy-edge.sh');
+      writeFileSync(
+        noisyStub,
+        `#!/bin/sh\necho $$ > "${psPidFile}"\ni=0\nwhile [ "$i" -lt 150 ]; do\n  echo "noisy-edge-tick-$i"\n  i=$((i + 1))\n  sleep 0.15\ndone\nexit 0\n`,
+        { mode: 0o755 },
+      );
+      const tPs0 = Date.now();
+      const psRun = runPowerShell(
+        pwsh,
+        `& "${staged.installEdgePs1!}" -EdgeExe "${noisyStub}" -ServerUrl "https://app.im.codes" -TimeoutMs 800`,
+      );
+      const psElapsedMs = Date.now() - tPs0;
+      expect(psRun.status).toBe(124);
+      expect(psElapsedMs).toBeLessThan(10_000);
+      expect(psRun.stdout).toContain('timed out after 800ms');
+      expect(psRun.stdout).toContain('noisy-edge-tick-');
+      const psHungPid = Number(readFileSync(psPidFile, 'utf8').trim());
+      expect(Number.isInteger(psHungPid) && psHungPid > 0).toBe(true);
+      expect(() => process.kill(psHungPid, 0)).toThrow();
+    }
 
     // Fail closed when requireSign=true lacks an Installer identity on .pkg build
     const appPath = join(work, 'IM.codes.app');

@@ -175,10 +175,12 @@ describe('PC App electron-builder schema validation', () => {
     expect(nsh).toContain('$2\\imcodes-node\\credential.json');
     expect(nsh).toContain('$INSTDIR\\resources\\controlled-node\\imcodes-edge.exe');
     expect(nsh).toContain('$INSTDIR\\resources\\controlled-node\\locale-servers.ini');
+    expect(nsh).toContain('$INSTDIR\\resources\\controlled-node\\install-edge.ps1');
     expect(nsh).toContain('ReadINIStr');
-    expect(nsh).toContain('IMCODES_SKIP_POST_INSTALL_ONBOARDING');
-    expect(nsh).toContain('nsExec::ExecToLog /TIMEOUT=30000');
-    expect(nsh).toContain('install --anonymous --server-url "$1" --with-remote-desktop --json');
+    expect(nsh).toContain('WindowsPowerShell\\v1.0\\powershell.exe');
+    expect(nsh).toContain('nsExec::ExecToLog /TIMEOUT=45000');
+    expect(nsh).toContain('-TimeoutMs 30000');
+    expect(nsh).toContain('$2 == "124"');
     expect(nsh).toContain('ClearErrors');
     expect(nsh).not.toContain('aiDesk.to');
 

@@ -50,6 +50,7 @@ import {
 import {
   writeLocaleServersIni,
   writePcAppBuildConfig,
+  writeWindowsEdgeInstallPs1,
 } from '../apps/pc-app/scripts/write-build-config.mjs';
 import { buildWindowsSigningPsArgs, resolveWindowsSigningConfig } from './windows-signing-config.mjs';
 import {
@@ -906,6 +907,7 @@ export function stagePcAppResources({
     }
     let stagedEdgeExe = null;
     let localeServersIni = null;
+    let installEdgePs1 = null;
     if (edgeNodeExePath) {
       const edgeInfo = inspectRegularFile(edgeNodeExePath);
       if (!edgeInfo.isFile || edgeInfo.size === 0) {
@@ -917,6 +919,8 @@ export function stagePcAppResources({
       cpSync(edgeNodeExePath, stagedEdgeExe);
       localeServersIni = join(controlledNodeDir, 'locale-servers.ini');
       writeLocaleServersIni({ env, outFile: localeServersIni });
+      installEdgePs1 = join(controlledNodeDir, 'install-edge.ps1');
+      writeWindowsEdgeInstallPs1({ outFile: installEdgePs1 });
     } else if (requireEdgeNode) {
       throw new Error(`Bundled imcodes-edge.exe missing for Windows staging at ${absStageDir} (--require-edge-node)`);
     }
@@ -924,7 +928,7 @@ export function stagePcAppResources({
       stageDir: absStageDir,
       imcodesPath: destExe,
       ...(destWinSpeech ? { winSpeechBinPath: destWinSpeech, winSpeechRuntimeDlls: stagedDlls } : {}),
-      ...(stagedEdgeExe ? { edgeNodeExePath: stagedEdgeExe, localeServersIni } : {}),
+      ...(stagedEdgeExe ? { edgeNodeExePath: stagedEdgeExe, localeServersIni, installEdgePs1 } : {}),
     };
   }
 
@@ -1131,6 +1135,7 @@ export function verifyPackagedWindowsDir(
 
   const bundledEdgeExe = join(resourcesDir, 'controlled-node', 'imcodes-edge.exe');
   const bundledEdgeIni = join(resourcesDir, 'controlled-node', 'locale-servers.ini');
+  const bundledEdgePs1 = join(resourcesDir, 'controlled-node', 'install-edge.ps1');
   const bundledEdgeInfo = inspectRegularFile(bundledEdgeExe);
   const bundledEdgePresent = bundledEdgeInfo.isFile && bundledEdgeInfo.size > 0;
   if (requireEdgeNode && !bundledEdgePresent) {
@@ -1140,6 +1145,10 @@ export function verifyPackagedWindowsDir(
     const iniInfo = inspectRegularFile(bundledEdgeIni);
     if (!iniInfo.isFile || iniInfo.size === 0) {
       throw new Error(`Bundled controlled-node locale-servers.ini missing at ${bundledEdgeIni}`);
+    }
+    const ps1Info = inspectRegularFile(bundledEdgePs1);
+    if (!ps1Info.isFile || ps1Info.size === 0) {
+      throw new Error(`Bundled controlled-node install-edge.ps1 missing at ${bundledEdgePs1}`);
     }
   }
 
@@ -1243,7 +1252,7 @@ export function verifyPackagedWindowsDir(
     winSpeechPresent,
     winAsrProbeVerified,
     bundledEdgePresent,
-    ...(bundledEdgePresent ? { bundledEdgeExe, bundledEdgeIni } : {}),
+    ...(bundledEdgePresent ? { bundledEdgeExe, bundledEdgeIni, bundledEdgePs1 } : {}),
     manifestVerified,
     ...(installerExePath ? { installerExePath: resolve(installerExePath) } : {}),
     daemonVersion,
