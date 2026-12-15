@@ -4232,6 +4232,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setServers((previous) => mergeServerNavigation(mergedIncoming, previous, sharedNavigationServerIdsRef.current, options));
   }, []);
 
+  const serverInventoryVersionRef = useRef(0);
+  const [serverInventoryMeta, setServerInventoryMeta] = useState<{ version: number; requestStartedAt?: number }>({ version: 0 });
+
   const applyServerInventory = useCallback((incoming: ServerInfo[], options?: { requestStartedAt?: number }) => {
     // Authoritative ownership, kept apart from `servers` on purpose.
     // `handleOpenSharedEntry` merges the shared server into `servers` so the
@@ -4279,6 +4282,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
 
     rebuildMergedServers(options);
+    const nextVersion = ++serverInventoryVersionRef.current;
+    setServerInventoryMeta({ version: nextVersion, requestStartedAt: options?.requestStartedAt });
   }, [rebuildMergedServers]);
 
   const serverLoadSeqRef = useRef(0);
@@ -19998,6 +20003,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 onLogout={handleLogout}
                 onOpenUsageSummary={() => setShowUsageSummaryPage(true)}
                 onServersLoaded={applyServerInventory}
+                serverInventoryVersion={serverInventoryMeta.version}
+                serverInventoryRequestStartedAt={serverInventoryMeta.requestStartedAt}
                 sharedEntries={restrictedSharedEntries}
                 sharedEntriesLoading={sharedEntriesLoading}
                 sharedEntriesLoaded={sharedEntriesLoaded}

@@ -399,13 +399,25 @@ function createMockDb() {
         const userId = String(params[3]);
         const runtimeStatus = params[4] !== undefined ? String(params[4]) : (enabled ? 'unconfirmed' : 'disabled');
         const explicitAutoUnlock = params[5] as boolean | null | undefined;
-        const shouldWriteTeamIds = params[6] !== undefined ? Boolean(params[6]) : true;
+        const explicitTeamIdsProvided = params[6] !== undefined ? Boolean(params[6]) : true;
+        const baselineRawConfiguredTeamIds = (params[7] as string[] | null | undefined) ?? null;
+        const hasStaleConfiguredTeams = params[8] !== undefined ? Boolean(params[8]) : false;
         const srv = servers.get(id);
         if (!srv || srv.user_id !== userId || srv.node_role === NODE_ROLE.CONTROLLED || srv.revoked_at != null) {
           return null;
         }
         const prevEnabled = srv.cli_control_enabled === true;
         const prevAutoUnlock = srv.cli_control_auto_unlock_enabled === true;
+        const rawUnchanged = (
+          (srv.cli_control_team_ids === null && baselineRawConfiguredTeamIds === null)
+          || (
+            Array.isArray(srv.cli_control_team_ids)
+            && Array.isArray(baselineRawConfiguredTeamIds)
+            && srv.cli_control_team_ids.length === baselineRawConfiguredTeamIds.length
+            && srv.cli_control_team_ids.every((tid, idx) => tid === baselineRawConfiguredTeamIds[idx])
+          )
+        );
+        const shouldWriteTeamIds = explicitTeamIdsProvided || (hasStaleConfiguredTeams && rawUnchanged);
         srv.cli_control_enabled = enabled;
         if (shouldWriteTeamIds || srv.cli_control_team_ids === null) {
           srv.cli_control_team_ids = Array.isArray(teamIds) ? [...teamIds] : null;
@@ -1710,5 +1722,114 @@ describe('host CLI control & group authorization', () => {
       cliControlEnabled: true,
       cliControlAutoUnlockEnabled: true,
     });
+  });
+
+  it('does not clobber a concurrent explicit teamIds update when stale teamIds cleanup races with an autoUnlockEnabled-only PATCH', async () => {
+    const state = createMockDb();
+    state.teams.set('team-a', { id: 'team-a', name: 'Team A' });
+    state.teamMembers.push({ team_id: 'team-a', user_id: 'owner-1', role: 'owner' });
+    state.addServer({
+      id: 'host-stale-race',
+      user_id: 'owner-1',
+      cli_control_enabled: true,
+      cli_control_auto_unlock_enabled: false,
+      cli_control_team_ids: ['team-a', 'team-stale'],
+      cli_control_runtime_status: 'active',
+    });
+    state.machineGroups.push({ server_id: 'host-stale-race', team_id: 'team-a' });
+
+    let pauseFirstUpdate = true;
+    let firstUpdateEntered!: () => void;
+    const firstUpdateEnteredPromise = new Promise<void>((resolve) => {
+      firstUpdateEntered = resolve;
+    });
+    let releaseFirstUpdate!: () => void;
+    const releaseFirstUpdatePromise = new Promise<void>((resolve) => {
+      releaseFirstUpdate = resolve;
+    });
+
+    const origQueryOne = state.db.queryOne.bind(state.db);
+    state.db.queryOne = async <T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T | null> => {
+      const normalized = sql.replace(/\s+/g, ' ').trim();
+      if (normalized.startsWith('UPDATE servers SET cli_control_enabled = $2') && pauseFirstUpdate) {
+        pauseFirstUpdate = false;
+        firstUpdateEntered();
+        await releaseFirstUpdatePromise;
+      }
+      return origQueryOne<T>(sql, params);
+    };
+
+    const app = new Hono<{ Bindings: Env }>();
+    app.use('*', async (c, next) => {
+      c.env = { DB: state.db, JWT_SIGNING_KEY: JWT_KEY } as Env;
+      await next();
+    });
+    app.route('/api/server', serverRoutes);
+
+    // Request 1: autoUnlock-only PATCH while DB still has ['team-a', 'team-stale']
+    const req1Promise = app.request('/api/server/host-stale-race/cli-control', {
+      method: 'PATCH',
+      headers: { ...webHeaders('owner-1'), 'content-type': 'application/json' },
+      body: JSON.stringify({ enabled: true, autoUnlockEnabled: true }),
+    });
+    await firstUpdateEnteredPromise;
+
+    // Request 2 commits explicit teamIds: [] while Request 1 is paused before UPDATE
+    const req2Res = await app.request('/api/server/host-stale-race/cli-control', {
+      method: 'PATCH',
+      headers: { ...webHeaders('owner-1'), 'content-type': 'application/json' },
+      body: JSON.stringify({ enabled: true, teamIds: [] }),
+    });
+    expect(req2Res.status).toBe(200);
+    await expect(req2Res.json()).resolves.toMatchObject({ enabled: true, teamIds: [] });
+
+    // Resume Request 1: IS NOT DISTINCT FROM check prevents restoring ['team-a'] over []
+    releaseFirstUpdate();
+    const req1Res = await req1Promise;
+    expect(req1Res.status).toBe(200);
+    await expect(req1Res.json()).resolves.toMatchObject({
+      enabled: true,
+      autoUnlockEnabled: true,
+      teamIds: [],
+    });
+    expect(state.servers.get('host-stale-race')!.cli_control_team_ids).toEqual([]);
+    expect(state.servers.get('host-stale-race')!.cli_control_auto_unlock_enabled).toBe(true);
+    const req1Audit = state.auditLogs[state.auditLogs.length - 1];
+    expect(JSON.parse(String(req1Audit?.details ?? '{}'))).toMatchObject({ autoUnlockEnabled: true, teamIds: [] });
+  });
+
+  it('still sanitizes stale teamIds on autoUnlockEnabled-only PATCH when no concurrent teamIds change occurred', async () => {
+    const state = createMockDb();
+    state.teams.set('team-a', { id: 'team-a', name: 'Team A' });
+    state.teamMembers.push({ team_id: 'team-a', user_id: 'owner-1', role: 'owner' });
+    state.addServer({
+      id: 'host-stale-clean',
+      user_id: 'owner-1',
+      cli_control_enabled: true,
+      cli_control_auto_unlock_enabled: false,
+      cli_control_team_ids: ['team-a', 'team-stale'],
+      cli_control_runtime_status: 'active',
+    });
+    state.machineGroups.push({ server_id: 'host-stale-clean', team_id: 'team-a' });
+
+    const app = new Hono<{ Bindings: Env }>();
+    app.use('*', async (c, next) => {
+      c.env = { DB: state.db, JWT_SIGNING_KEY: JWT_KEY } as Env;
+      await next();
+    });
+    app.route('/api/server', serverRoutes);
+
+    const res = await app.request('/api/server/host-stale-clean/cli-control', {
+      method: 'PATCH',
+      headers: { ...webHeaders('owner-1'), 'content-type': 'application/json' },
+      body: JSON.stringify({ enabled: true, autoUnlockEnabled: true }),
+    });
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toMatchObject({
+      enabled: true,
+      autoUnlockEnabled: true,
+      teamIds: ['team-a'],
+    });
+    expect(state.servers.get('host-stale-clean')!.cli_control_team_ids).toEqual(['team-a']);
   });
 });

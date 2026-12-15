@@ -803,6 +803,352 @@ describe('Web Server CLI control UI and 7-locale i18n', () => {
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
+  it('refreshes true -> local false -> remote true on authoritative serverInventoryVersion updates while rejecting pre-write snapshots and preserving WS heartbeats', async () => {
+    const initialSrv = {
+      id: 'srv-roundtrip',
+      name: 'Original Name',
+      status: 'online',
+      lastHeartbeatAt: 1000,
+      createdAt: 1_700_000_000_000,
+      isOwner: true,
+      cliControlEnabled: true,
+      cliControlAutoUnlockEnabled: true,
+      cliControlTeamIds: ['t1'],
+      cliControlRuntimeStatus: 'active' as const,
+    };
+    getServerCliControlMock.mockResolvedValue({
+      enabled: true,
+      autoUnlockEnabled: true,
+      runtimeStatus: 'active',
+      teamIds: ['t1'],
+      defaultTeamIds: ['t1'],
+      availableTeams: [{ id: 't1', name: 'Ops', role: 'owner' }],
+      hostHasBoundGroups: true,
+    });
+    updateServerCliControlMock.mockResolvedValueOnce({
+      ok: true,
+      serverId: 'srv-roundtrip',
+      enabled: true,
+      autoUnlockEnabled: false,
+      runtimeStatus: 'active',
+      teamIds: ['t1'],
+      defaultTeamIds: ['t1'],
+      availableTeams: [{ id: 't1', name: 'Ops', role: 'owner' }],
+      hostHasBoundGroups: true,
+    });
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/server') return { servers: [initialSrv] };
+      if (path === '/api/auth/user/me/keys') return { keys: [] };
+      return {};
+    });
+
+    const { rerender } = render(
+      <DashboardPage
+        servers={[initialSrv]}
+        serverInventoryVersion={1}
+        serverInventoryRequestStartedAt={1000}
+        onSelectServer={vi.fn()}
+        onLogout={vi.fn()}
+        onOpenUsageSummary={vi.fn()}
+        sharedEntries={[]}
+        sharedEntriesLoading={false}
+        sharedEntriesLoaded={true}
+        sharedEntriesError={null}
+        openingSharedEntryId={null}
+        onOpenSharedEntry={vi.fn()}
+        onRefreshSharedEntries={vi.fn()}
+      />,
+    );
+
+    const checkbox = await screen.findByTestId('server-cli-control-auto-unlock-srv-roundtrip') as HTMLInputElement;
+    expect(checkbox.checked).toBe(true);
+
+    // Local user disables auto-unlock
+    fireEvent.click(checkbox);
+    await waitFor(() => {
+      expect((screen.getByTestId('server-cli-control-auto-unlock-srv-roundtrip') as HTMLInputElement).checked).toBe(false);
+    });
+    expect(updateServerCliControlMock).toHaveBeenCalledWith('srv-roundtrip', { enabled: true, autoUnlockEnabled: false });
+
+    // WS heartbeat carries stale autoUnlockEnabled=true with the SAME serverInventoryVersion=1 -> must NOT clobber false
+    rerender(
+      <DashboardPage
+        servers={[{ ...initialSrv, lastHeartbeatAt: 2000, cliControlAutoUnlockEnabled: true }]}
+        serverInventoryVersion={1}
+        serverInventoryRequestStartedAt={1000}
+        onSelectServer={vi.fn()}
+        onLogout={vi.fn()}
+        onOpenUsageSummary={vi.fn()}
+        sharedEntries={[]}
+        sharedEntriesLoading={false}
+        sharedEntriesLoaded={true}
+        sharedEntriesError={null}
+        openingSharedEntryId={null}
+        onOpenSharedEntry={vi.fn()}
+        onRefreshSharedEntries={vi.fn()}
+      />,
+    );
+    expect((screen.getByTestId('server-cli-control-auto-unlock-srv-roundtrip') as HTMLInputElement).checked).toBe(false);
+
+    // Pre-write /api/server snapshot (requestStartedAt=500 < writeAt) -> must NOT clobber local confirmed false
+    rerender(
+      <DashboardPage
+        servers={[{ ...initialSrv, name: 'Stale Snapshot Name', cliControlAutoUnlockEnabled: true }]}
+        serverInventoryVersion={2}
+        serverInventoryRequestStartedAt={500}
+        onSelectServer={vi.fn()}
+        onLogout={vi.fn()}
+        onOpenUsageSummary={vi.fn()}
+        sharedEntries={[]}
+        sharedEntriesLoading={false}
+        sharedEntriesLoaded={true}
+        sharedEntriesError={null}
+        openingSharedEntryId={null}
+        onOpenSharedEntry={vi.fn()}
+        onRefreshSharedEntries={vi.fn()}
+      />,
+    );
+    expect((screen.getByTestId('server-cli-control-auto-unlock-srv-roundtrip') as HTMLInputElement).checked).toBe(false);
+
+    // Authoritative newer /api/server refresh where another client toggled autoUnlock back to true (extSig matches initial true!)
+    rerender(
+      <DashboardPage
+        servers={[{ ...initialSrv, name: 'Renamed Remotely', cliControlAutoUnlockEnabled: true }]}
+        serverInventoryVersion={3}
+        serverInventoryRequestStartedAt={Date.now() + 5000}
+        onSelectServer={vi.fn()}
+        onLogout={vi.fn()}
+        onOpenUsageSummary={vi.fn()}
+        sharedEntries={[]}
+        sharedEntriesLoading={false}
+        sharedEntriesLoaded={true}
+        sharedEntriesError={null}
+        openingSharedEntryId={null}
+        onOpenSharedEntry={vi.fn()}
+        onRefreshSharedEntries={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect((screen.getByTestId('server-cli-control-auto-unlock-srv-roundtrip') as HTMLInputElement).checked).toBe(true);
+    });
+    expect(screen.getByText('Renamed Remotely')).toBeTruthy();
+
+    // Subsequent heartbeat keeps refreshed true
+    rerender(
+      <DashboardPage
+        servers={[{ ...initialSrv, name: 'Renamed Remotely', lastHeartbeatAt: 9999, cliControlAutoUnlockEnabled: true }]}
+        serverInventoryVersion={3}
+        serverInventoryRequestStartedAt={Date.now() + 5000}
+        onSelectServer={vi.fn()}
+        onLogout={vi.fn()}
+        onOpenUsageSummary={vi.fn()}
+        sharedEntries={[]}
+        sharedEntriesLoading={false}
+        sharedEntriesLoaded={true}
+        sharedEntriesError={null}
+        openingSharedEntryId={null}
+        onOpenSharedEntry={vi.fn()}
+        onRefreshSharedEntries={vi.fn()}
+      />,
+    );
+    expect((screen.getByTestId('server-cli-control-auto-unlock-srv-roundtrip') as HTMLInputElement).checked).toBe(true);
+  });
+
+  it('refreshes false -> local true -> remote false on authoritative refresh and passes merged primary-only inventory to onServersLoaded', async () => {
+    const primarySrv = {
+      id: 'srv-rev-trip',
+      name: 'Primary Host',
+      status: 'online',
+      lastHeartbeatAt: 1000,
+      createdAt: 1_700_000_000_000,
+      isOwner: true,
+      cliControlEnabled: true,
+      cliControlAutoUnlockEnabled: false,
+      cliControlTeamIds: ['t1'],
+      cliControlRuntimeStatus: 'active' as const,
+    };
+    const companionSrv = {
+      id: 'srv-companion',
+      name: 'Companion Host',
+      status: 'online',
+      lastHeartbeatAt: 1000,
+      createdAt: 1_700_000_000_000,
+      accountUserId: 'acc-2',
+      accountBadge: 'work',
+    };
+    const onServersLoaded = vi.fn();
+    getServerCliControlMock.mockResolvedValue({
+      enabled: true,
+      autoUnlockEnabled: false,
+      runtimeStatus: 'active',
+      teamIds: ['t1'],
+      defaultTeamIds: ['t1'],
+      availableTeams: [{ id: 't1', name: 'Ops', role: 'owner' }],
+      hostHasBoundGroups: true,
+    });
+    updateServerCliControlMock.mockResolvedValueOnce({
+      ok: true,
+      serverId: 'srv-rev-trip',
+      enabled: true,
+      autoUnlockEnabled: true,
+      runtimeStatus: 'active',
+      teamIds: ['t1'],
+      defaultTeamIds: ['t1'],
+      availableTeams: [{ id: 't1', name: 'Ops', role: 'owner' }],
+      hostHasBoundGroups: true,
+    });
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/server') return { servers: [primarySrv] };
+      if (path === '/api/auth/user/me/keys') return { keys: [] };
+      return {};
+    });
+
+    const { rerender } = render(
+      <DashboardPage
+        servers={[primarySrv, companionSrv]}
+        serverInventoryVersion={1}
+        serverInventoryRequestStartedAt={1000}
+        onServersLoaded={onServersLoaded}
+        onSelectServer={vi.fn()}
+        onLogout={vi.fn()}
+        onOpenUsageSummary={vi.fn()}
+        sharedEntries={[]}
+        sharedEntriesLoading={false}
+        sharedEntriesLoaded={true}
+        sharedEntriesError={null}
+        openingSharedEntryId={null}
+        onOpenSharedEntry={vi.fn()}
+        onRefreshSharedEntries={vi.fn()}
+      />,
+    );
+
+    const checkbox = await screen.findByTestId('server-cli-control-auto-unlock-srv-rev-trip') as HTMLInputElement;
+    expect(checkbox.checked).toBe(false);
+    expect(onServersLoaded).toHaveBeenCalledWith(
+      [expect.objectContaining({ id: 'srv-rev-trip', cliControlAutoUnlockEnabled: false })],
+      { requestStartedAt: expect.any(Number) },
+    );
+    expect(onServersLoaded.mock.calls[0][0].some((s: { id: string }) => s.id === 'srv-companion')).toBe(false);
+
+    // Local check -> true
+    fireEvent.click(checkbox);
+    await waitFor(() => {
+      expect((screen.getByTestId('server-cli-control-auto-unlock-srv-rev-trip') as HTMLInputElement).checked).toBe(true);
+    });
+
+    // Authoritative newer refresh returns remote false (matching initial pre-toggle value)
+    rerender(
+      <DashboardPage
+        servers={[{ ...primarySrv, cliControlAutoUnlockEnabled: false }, companionSrv]}
+        serverInventoryVersion={2}
+        serverInventoryRequestStartedAt={Date.now() + 5000}
+        onServersLoaded={onServersLoaded}
+        onSelectServer={vi.fn()}
+        onLogout={vi.fn()}
+        onOpenUsageSummary={vi.fn()}
+        sharedEntries={[]}
+        sharedEntriesLoading={false}
+        sharedEntriesLoaded={true}
+        sharedEntriesError={null}
+        openingSharedEntryId={null}
+        onOpenSharedEntry={vi.fn()}
+        onRefreshSharedEntries={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect((screen.getByTestId('server-cli-control-auto-unlock-srv-rev-trip') as HTMLInputElement).checked).toBe(false);
+    });
+  });
+
+  it('clears stale confirmedCliControlRef on internal loadData() (e.g. ApiKeyManager onKeysChanged) even without serverInventoryVersion', async () => {
+    const initialSrv = {
+      id: 'srv-loaddata',
+      name: 'Initial Host',
+      status: 'online',
+      lastHeartbeatAt: 1000,
+      createdAt: 1_700_000_000_000,
+      isOwner: true,
+      cliControlEnabled: true,
+      cliControlAutoUnlockEnabled: true,
+      cliControlTeamIds: ['t1'],
+      cliControlRuntimeStatus: 'active' as const,
+    };
+    let serverGetCount = 0;
+    const onServersLoaded = vi.fn();
+    getServerCliControlMock.mockResolvedValue({
+      enabled: true,
+      autoUnlockEnabled: true,
+      runtimeStatus: 'active',
+      teamIds: ['t1'],
+      defaultTeamIds: ['t1'],
+      availableTeams: [{ id: 't1', name: 'Ops', role: 'owner' }],
+      hostHasBoundGroups: true,
+    });
+    updateServerCliControlMock.mockResolvedValueOnce({
+      ok: true,
+      serverId: 'srv-loaddata',
+      enabled: true,
+      autoUnlockEnabled: false,
+      runtimeStatus: 'active',
+      teamIds: ['t1'],
+      defaultTeamIds: ['t1'],
+      availableTeams: [{ id: 't1', name: 'Ops', role: 'owner' }],
+      hostHasBoundGroups: true,
+    });
+    apiFetchMock.mockImplementation(async (path: string, opts?: { method?: string }) => {
+      if (path === '/api/server') {
+        serverGetCount += 1;
+        if (serverGetCount === 1) return { servers: [initialSrv] };
+        return { servers: [{ ...initialSrv, name: 'Refreshed Host', cliControlAutoUnlockEnabled: true }] };
+      }
+      if (path === '/api/auth/user/me/keys' && opts?.method === 'POST') {
+        return { id: 'k-new', apiKey: 'imk_generated_test_key' };
+      }
+      if (path === '/api/auth/user/me/keys') {
+        return { keys: [] };
+      }
+      return {};
+    });
+
+    render(
+      <DashboardPage
+        servers={[initialSrv]}
+        onServersLoaded={onServersLoaded}
+        onSelectServer={vi.fn()}
+        onLogout={vi.fn()}
+        onOpenUsageSummary={vi.fn()}
+        sharedEntries={[]}
+        sharedEntriesLoading={false}
+        sharedEntriesLoaded={true}
+        sharedEntriesError={null}
+        openingSharedEntryId={null}
+        onOpenSharedEntry={vi.fn()}
+        onRefreshSharedEntries={vi.fn()}
+      />,
+    );
+
+    const checkbox = await screen.findByTestId('server-cli-control-auto-unlock-srv-loaddata') as HTMLInputElement;
+    expect(checkbox.checked).toBe(true);
+
+    // Local user unchecks auto-unlock -> confirmedCliControlRef = false
+    fireEvent.click(checkbox);
+    await waitFor(() => {
+      expect((screen.getByTestId('server-cli-control-auto-unlock-srv-loaddata') as HTMLInputElement).checked).toBe(false);
+    });
+
+    // Trigger DashboardPage internal loadData() via ApiKeyManager onKeysChanged (key generation)
+    fireEvent.click(screen.getByRole('tab', { name: /dashboard\.tabs\.api_keys/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'api_key.generate' }));
+    await waitFor(() => {
+      expect(serverGetCount).toBeGreaterThanOrEqual(2);
+    });
+    fireEvent.click(screen.getByRole('tab', { name: /dashboard\.tabs\.devices/ }));
+    await waitFor(() => {
+      expect((screen.getByTestId('server-cli-control-auto-unlock-srv-loaddata') as HTMLInputElement).checked).toBe(true);
+    });
+    expect(screen.getByText('Refreshed Host')).toBeTruthy();
+  });
+
   it('provides all CLI control translation keys across all 7 locales', () => {
     for (const locale of SUPPORTED_LOCALES) {
       const json = JSON.parse(

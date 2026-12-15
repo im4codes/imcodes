@@ -1042,9 +1042,12 @@ serverRoutes.patch('/:id/cli-control', requireAuth({ refuseDaemonCredential: tru
     nextTeamIds = null;
   }
 
+  const explicitTeamIdsProvided = parsed.data.teamIds !== undefined;
   const hasStaleConfiguredTeams = ctx.configuredTeamIds !== null
     && ctx.configuredTeamIds.some((teamId) => !ctx.effectiveTeamSet.has(teamId));
-  const shouldWriteTeamIds = parsed.data.teamIds !== undefined || hasStaleConfiguredTeams;
+  const baselineRawConfiguredTeamIds = ctx.rawConfiguredTeamIds !== undefined
+    ? ctx.rawConfiguredTeamIds
+    : ctx.configuredTeamIds;
   const explicitAutoUnlock = parsed.data.autoUnlockEnabled ?? null;
   const nextPersistedStatus: CliControlRuntimeStatus = parsed.data.enabled ? 'unconfirmed' : 'disabled';
   const updatedRow = await c.env.DB.queryOne<{
@@ -1057,6 +1060,7 @@ serverRoutes.patch('/:id/cli-control', requireAuth({ refuseDaemonCredential: tru
         SET cli_control_enabled = $2,
             cli_control_team_ids = CASE
               WHEN $7::boolean THEN $3::text[]
+              WHEN $9::boolean AND cli_control_team_ids IS NOT DISTINCT FROM $8::text[] THEN $3::text[]
               ELSE COALESCE(cli_control_team_ids, $3::text[])
             END,
             cli_control_runtime_status = $5,
@@ -1081,7 +1085,9 @@ serverRoutes.patch('/:id/cli-control', requireAuth({ refuseDaemonCredential: tru
       userId,
       nextPersistedStatus,
       explicitAutoUnlock,
-      shouldWriteTeamIds,
+      explicitTeamIdsProvided,
+      baselineRawConfiguredTeamIds,
+      hasStaleConfiguredTeams,
     ],
   );
   if (!updatedRow) {

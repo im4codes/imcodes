@@ -20,6 +20,7 @@ export interface HostCliControlContext {
   serverStatus?: string | null;
   persistedRuntimeStatus?: string | null;
   configuredTeamIds: string[] | null;
+  rawConfiguredTeamIds?: string[] | null;
   defaultTeamIds: string[];
   effectiveTeamIds: string[];
   effectiveTeamSet: Set<string>;
@@ -140,8 +141,11 @@ export async function resolveHostCliControlContext(
   // fail closed with [].
   const defaultTeamIds = hostHasBoundGroups ? hostGroupTeamIds : directUserTeamIds;
   const hasAnyGroup = effectiveTeamIds.length > 0 || hostHasBoundGroups;
-  const configuredTeamIds = Array.isArray(serverRow.cli_control_team_ids)
-    ? normalizeCliControlTeamIds(serverRow.cli_control_team_ids)
+  const rawConfiguredTeamIds = Array.isArray(serverRow.cli_control_team_ids)
+    ? [...serverRow.cli_control_team_ids]
+    : null;
+  const configuredTeamIds = rawConfiguredTeamIds
+    ? normalizeCliControlTeamIds(rawConfiguredTeamIds)
     : null;
 
   return {
@@ -152,6 +156,7 @@ export async function resolveHostCliControlContext(
     serverStatus: serverRow.status ?? null,
     persistedRuntimeStatus: serverRow.cli_control_runtime_status ?? null,
     configuredTeamIds,
+    rawConfiguredTeamIds,
     defaultTeamIds,
     effectiveTeamIds,
     effectiveTeamSet,

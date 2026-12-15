@@ -30,7 +30,9 @@ interface Props {
   onUpdateServerRemark?: (server: ServerInfo, remark: string | null) => Promise<void> | void;
   onLogout: () => void;
   onOpenUsageSummary: () => void;
-  onServersLoaded?: (servers: ServerInfo[]) => void;
+  onServersLoaded?: (servers: ServerInfo[], options?: { requestStartedAt?: number }) => void;
+  serverInventoryVersion?: number;
+  serverInventoryRequestStartedAt?: number;
   sharedEntries: SharedEntrySummary[];
   sharedEntriesLoading: boolean;
   sharedEntriesLoaded: boolean;
@@ -103,6 +105,8 @@ export function DashboardPage({
   onLogout,
   onOpenUsageSummary,
   onServersLoaded,
+  serverInventoryVersion,
+  serverInventoryRequestStartedAt,
   sharedEntries,
   sharedEntriesLoading,
   sharedEntriesLoaded,
@@ -135,6 +139,9 @@ export function DashboardPage({
   const pendingCliControlRef = useRef<Record<string, { epoch: number }>>({});
   const confirmedCliControlRef = useRef<Record<string, CliControlServerPolicy>>({});
   const lastExternalCliSigRef = useRef<Record<string, string>>({});
+  const lastCliWriteAtRef = useRef<Record<string, number>>({});
+  const authRefreshSeqRef = useRef<Record<string, number>>({});
+  const prevInventoryVersionRef = useRef<number | undefined>(serverInventoryVersion);
 
   const currentCliControlEpoch = (serverId: string): number => cliControlEpochRef.current[serverId] ?? 0;
   const bumpCliControlEpoch = (serverId: string): number => {
@@ -178,6 +185,10 @@ export function DashboardPage({
 
   useEffect(() => {
     if (!externalServers) return;
+    const prevVersion = prevInventoryVersionRef.current;
+    const versionChanged = serverInventoryVersion !== undefined && serverInventoryVersion !== prevVersion;
+    prevInventoryVersionRef.current = serverInventoryVersion;
+
     const currentById = new Map(serversRef.current.map((s) => [s.id, s]));
     const mergedServers = externalServers.map((ext) => {
       const extSig = serializeExternalCliPolicy(ext);
@@ -185,6 +196,25 @@ export function DashboardPage({
       const existing = currentById.get(ext.id);
       if (pendingCliControlRef.current[ext.id] && existing) {
         return { ...ext, ...extractCliPolicy(existing) };
+      }
+      const lastWriteAt = lastCliWriteAtRef.current[ext.id];
+      const isPreWriteSnapshot =
+        versionChanged
+        && serverInventoryRequestStartedAt !== undefined
+        && lastWriteAt !== undefined
+        && serverInventoryRequestStartedAt < lastWriteAt;
+      if (isPreWriteSnapshot) {
+        const keepSource = confirmedCliControlRef.current[ext.id] ?? existing;
+        if (keepSource) {
+          return { ...ext, ...extractCliPolicy(keepSource) };
+        }
+      }
+      if (versionChanged) {
+        const freshPolicy = extractCliPolicy(ext);
+        lastExternalCliSigRef.current[ext.id] = extSig;
+        confirmedCliControlRef.current[ext.id] = freshPolicy;
+        authRefreshSeqRef.current[ext.id] = (authRefreshSeqRef.current[ext.id] ?? 0) + 1;
+        return { ...ext, ...freshPolicy };
       }
       const confirmed = confirmedCliControlRef.current[ext.id];
       if (confirmed && prevSig !== undefined && extSig === prevSig) {
@@ -198,10 +228,12 @@ export function DashboardPage({
     });
     setServers(mergedServers);
     syncCliControlStateFromServers(mergedServers);
-  }, [externalServers]);
+  }, [externalServers, serverInventoryVersion, serverInventoryRequestStartedAt]);
 
   const loadData = async () => {
     const startEpochs = { ...cliControlEpochRef.current };
+    const startPending = new Set(Object.keys(pendingCliControlRef.current));
+    const loadStartedAt = Date.now();
     try {
       const [serverRes, keyRes] = await Promise.all([
         apiFetch<{ servers: ServerInfo[] }>('/api/server'),
@@ -210,22 +242,31 @@ export function DashboardPage({
       const preservedCompanions = (externalServers ?? []).filter(
         (s) => Boolean(s.accountUserId) && !serverRes.servers.some((p) => p.id === s.id),
       );
-      const rawCombined = preservedCompanions.length > 0
-        ? [...serverRes.servers, ...preservedCompanions]
-        : serverRes.servers;
       const currentById = new Map(serversRef.current.map((s) => [s.id, s]));
-      const combinedServers = rawCombined.map((srv) => {
+      const mergedPrimaryServers = serverRes.servers.map((srv) => {
         const epochChanged = currentCliControlEpoch(srv.id) !== (startEpochs[srv.id] ?? 0);
         const isPending = Boolean(pendingCliControlRef.current[srv.id]);
-        if (epochChanged || isPending) {
+        const lastWriteAt = lastCliWriteAtRef.current[srv.id];
+        const racedWithWrite = epochChanged
+          || isPending
+          || startPending.has(srv.id)
+          || (lastWriteAt !== undefined && loadStartedAt < lastWriteAt);
+        if (racedWithWrite) {
           const keepSource = confirmedCliControlRef.current[srv.id] ?? currentById.get(srv.id);
           return keepSource ? { ...srv, ...extractCliPolicy(keepSource) } : { ...srv, ...extractCliPolicy(srv) };
         }
-        return { ...srv, ...extractCliPolicy(srv) };
+        const freshPolicy = extractCliPolicy(srv);
+        confirmedCliControlRef.current[srv.id] = freshPolicy;
+        lastExternalCliSigRef.current[srv.id] = serializeExternalCliPolicy(freshPolicy);
+        authRefreshSeqRef.current[srv.id] = (authRefreshSeqRef.current[srv.id] ?? 0) + 1;
+        return { ...srv, ...freshPolicy };
       });
+      const combinedServers = preservedCompanions.length > 0
+        ? [...mergedPrimaryServers, ...preservedCompanions]
+        : mergedPrimaryServers;
       setServers(combinedServers);
       syncCliControlStateFromServers(combinedServers);
-      onServersLoaded?.(serverRes.servers);
+      onServersLoaded?.(mergedPrimaryServers, { requestStartedAt: loadStartedAt });
       setKeys(keyRes.keys);
     } catch (err) {
       console.error('Failed to load dashboard data:', err);
@@ -245,13 +286,18 @@ export function DashboardPage({
       if (existing?.availableTeams !== undefined || existing?.loading || existing?.loadAttempted) continue;
       if (pendingCliControlRef.current[s.id]) continue;
       const fetchEpoch = currentCliControlEpoch(s.id);
+      const startAuthSeq = authRefreshSeqRef.current[s.id] ?? 0;
       setCliControlStateByServer((prev) => ({
         ...prev,
         [s.id]: { ...prev[s.id], loading: true, loadAttempted: true, error: null },
       }));
       void getServerCliControl(s.id)
         .then((res) => {
-          if (currentCliControlEpoch(s.id) !== fetchEpoch || pendingCliControlRef.current[s.id]) return;
+          if (
+            currentCliControlEpoch(s.id) !== fetchEpoch
+            || pendingCliControlRef.current[s.id]
+            || (authRefreshSeqRef.current[s.id] ?? 0) !== startAuthSeq
+          ) return;
           const nextPolicy: CliControlServerPolicy = {
             cliControlEnabled: res.enabled,
             cliControlAutoUnlockEnabled: res.enabled && res.autoUnlockEnabled === true,
@@ -323,6 +369,9 @@ export function DashboardPage({
       : false;
     const optimisticTeamIds = teamIds !== undefined ? teamIds : prevSrv?.cliControlTeamIds;
 
+    const prevWriteAt = lastCliWriteAtRef.current[serverId];
+    const writeStartAt = Date.now();
+    lastCliWriteAtRef.current[serverId] = writeStartAt;
     pendingCliControlRef.current[serverId] = { epoch: mutationEpoch };
     setCliControlStateByServer((prev) => ({
       ...prev,
@@ -347,6 +396,7 @@ export function DashboardPage({
       });
       if (currentCliControlEpoch(serverId) !== mutationEpoch) return;
       delete pendingCliControlRef.current[serverId];
+      lastCliWriteAtRef.current[serverId] = Math.max(writeStartAt, Date.now());
       const committedPolicy: CliControlServerPolicy = {
         cliControlEnabled: res.enabled,
         cliControlAutoUnlockEnabled: res.enabled && res.autoUnlockEnabled === true,
@@ -377,9 +427,14 @@ export function DashboardPage({
         const refreshEpoch = mutationEpoch;
         cliControlConfirmTimersRef.current[serverId] = window.setTimeout(() => {
           delete cliControlConfirmTimersRef.current[serverId];
+          const confirmAuthSeq = authRefreshSeqRef.current[serverId] ?? 0;
           void getServerCliControl(serverId)
             .then((fresh) => {
-              if (currentCliControlEpoch(serverId) !== refreshEpoch || pendingCliControlRef.current[serverId]) return;
+              if (
+                currentCliControlEpoch(serverId) !== refreshEpoch
+                || pendingCliControlRef.current[serverId]
+                || (authRefreshSeqRef.current[serverId] ?? 0) !== confirmAuthSeq
+              ) return;
               const freshPolicy: CliControlServerPolicy = {
                 cliControlEnabled: fresh.enabled,
                 cliControlAutoUnlockEnabled: fresh.enabled && fresh.autoUnlockEnabled === true,
@@ -409,6 +464,11 @@ export function DashboardPage({
     } catch {
       if (currentCliControlEpoch(serverId) !== mutationEpoch) return;
       delete pendingCliControlRef.current[serverId];
+      if (prevWriteAt === undefined) {
+        delete lastCliWriteAtRef.current[serverId];
+      } else {
+        lastCliWriteAtRef.current[serverId] = prevWriteAt;
+      }
       if (rollbackPolicy) {
         confirmedCliControlRef.current[serverId] = rollbackPolicy;
         setServers((prev) => prev.map((srv) => (
