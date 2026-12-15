@@ -133,15 +133,10 @@ import {
   type RemoteExecOutputChunk,
 } from '../../shared/remote-exec.js';
 import {
-  COMPUTER_USE_ACTION_BATCH_MAX_STEPS,
-  COMPUTER_USE_BROWSER_BATCH_MAX_STEPS,
   COMPUTER_USE_DOC_TOPICS,
-  COMPUTER_USE_DRAG_DURATION_MAX_MS,
-  COMPUTER_USE_DRAG_DURATION_MIN_MS,
   COMPUTER_USE_TOOLS,
   COMPUTER_USE_OUTCOMES,
   COMPUTER_USE_MIN_TIMEOUT_MS,
-  COMPUTER_USE_MAX_TIMEOUT_MS,
   COMPUTER_USE_MULTI_MACHINE_DEFAULT_CONCURRENCY,
   COMPUTER_USE_MULTI_MACHINE_MAX_CONCURRENCY,
   COMPUTER_USE_MULTI_MACHINE_MAX_TARGETS,
@@ -8106,8 +8101,8 @@ const schemas = {
     machine: machineTargetRuntimeSchema.optional(),
     machines: z.array(machineTargetRuntimeSchema).min(1).max(COMPUTER_USE_MULTI_MACHINE_MAX_TARGETS).optional(),
     tool: z.enum(COMPUTER_USE_TOOLS),
-    arguments: z.record(z.string(), z.unknown()).optional().describe(`Drag ${COMPUTER_USE_DRAG_DURATION_MIN_MS}..${COMPUTER_USE_DRAG_DURATION_MAX_MS}ms; batch<=${COMPUTER_USE_ACTION_BATCH_MAX_STEPS}/${COMPUTER_USE_BROWSER_BATCH_MAX_STEPS}.`),
-    timeoutMs: z.number().int().min(COMPUTER_USE_MIN_TIMEOUT_MS).max(COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS).optional().describe(`GUI<=${COMPUTER_USE_MAX_TIMEOUT_MS}, shell<=${COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS}.`),
+    arguments: z.record(z.string(), z.unknown()).optional(),
+    timeoutMs: z.number().int().min(COMPUTER_USE_MIN_TIMEOUT_MS).max(COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS).optional(),
     maxConcurrency: z.number().int().min(1).max(COMPUTER_USE_MULTI_MACHINE_MAX_CONCURRENCY).optional(),
     continueOnError: z.boolean().optional(),
   }).superRefine((value, ctx) => {
