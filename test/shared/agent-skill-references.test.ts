@@ -280,6 +280,8 @@ describe('agent skill reference markers', () => {
       { name: 'openspec-apply-change', description: 'Project', displayPath: '.claude/skills/openspec-apply-change', layer: 'project_escape_hatch' as const },
       { name: 'wecomcli-doc', description: 'User copy', displayPath: '~/.claude/skills/wecomcli-doc', layer: 'user_default' as const },
       { name: 'wecomcli-doc', description: 'Repo copy', source: 'WeComTeam/wecom-cli', displayPath: '~/.agents/skills/wecomcli-doc', layer: 'user_default' as const },
+      { name: 'locked', description: 'Project locked', displayPath: '.claude/skills/locked', layer: 'project_escape_hatch' as const },
+      { name: 'locked', description: 'User locked', source: 'team/locked', displayPath: '~/.agents/skills/locked', layer: 'user_default' as const },
       { name: 'deploy', description: 'Team deploy', source: 'team/deploy', displayPath: '.claude/skills/deploy', layer: 'project_escape_hatch' as const },
       { name: 'deploy', description: 'Personal deploy', source: 'user/personal', displayPath: '~/.claude/skills/deploy', layer: 'user_default' as const },
       { name: 'writer', description: 'User writer', source: 'https://example.org/team(release)/writer', uri: 'skill://user/writer', layer: 'user' as const },
@@ -290,10 +292,13 @@ describe('agent skill reference markers', () => {
       ['wrangler', '~/.claude/skills/wrangler'],
       ['openspec-apply-change', '.claude/skills/openspec-apply-change'],
       ['wecomcli-doc', 'WeComTeam/wecom-cli'],
+      ['locked', '.claude/skills/locked'],
       ['deploy', 'team/deploy'],
       ['deploy', 'user/personal'],
       ['writer', 'https://example.org/team(release)/writer'],
       ['writer', 'https://example.org/' + 'a'.repeat(280)],
     ]);
+    // Winning object preserves exact identity without borrowing source from losing copy
+    expect(deduped.find((s) => s.name === 'locked')?.source).toBeUndefined();
   });
 });

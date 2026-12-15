@@ -4423,6 +4423,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const agentSkillsContextKey = serverId
     ? `${serverId}\0${activeSession?.name ?? ''}\0${activeSession?.projectDir ?? ''}`
     : '';
+  const agentSkillsContextKeyRef = useRef(agentSkillsContextKey);
+  agentSkillsContextKeyRef.current = agentSkillsContextKey;
   const [agentSkillsState, setAgentSkillsState] = useState<{ contextKey: string; skills: AgentSkillEntry[] }>({
     contextKey: '',
     skills: [],
@@ -4605,8 +4607,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     setActiveIndex: setCloudDocHighlightIdx,
   });
   const refreshAgentSkills = useCallback(() => {
-    const reqGen = ++agentSkillsReqGenRef.current;
     const targetContextKey = agentSkillsContextKey;
+    if (agentSkillsContextKeyRef.current !== targetContextKey) return;
+    const reqGen = ++agentSkillsReqGenRef.current;
     if (!serverId || !targetContextKey) {
       setAgentSkillsState({ contextKey: '', skills: [] });
       setAgentSkillsLoadingState({ contextKey: '', loading: false });
@@ -4617,15 +4620,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       serverId,
       activeSession ? { sessionName: activeSession.name, projectDir: activeSession.projectDir } : undefined,
     ).then((skills) => {
-      if (agentSkillsReqGenRef.current === reqGen) {
+      if (agentSkillsContextKeyRef.current === targetContextKey && agentSkillsReqGenRef.current === reqGen) {
         setAgentSkillsState({ contextKey: targetContextKey, skills: deduplicateAgentSkills(skills) });
       }
     }).catch(() => {
-      if (agentSkillsReqGenRef.current === reqGen) {
+      if (agentSkillsContextKeyRef.current === targetContextKey && agentSkillsReqGenRef.current === reqGen) {
         setAgentSkillsState({ contextKey: targetContextKey, skills: [] });
       }
     }).finally(() => {
-      if (agentSkillsReqGenRef.current === reqGen) {
+      if (agentSkillsContextKeyRef.current === targetContextKey && agentSkillsReqGenRef.current === reqGen) {
         setAgentSkillsLoadingState({ contextKey: targetContextKey, loading: false });
       }
     });

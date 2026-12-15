@@ -449,6 +449,19 @@ describe('composer skill references', () => {
     await mkdir(bodyOnlyDir, { recursive: true });
     await writeFile(join(bodyOnlyDir, 'SKILL.md'), '# Cloudflare Basin\nNo YAML frontmatter.\n');
 
+    await skill(
+      root,
+      'nested-backtick-fence',
+      'description: Nested backtick fences',
+      '````md\n```bash\n# shell comment\n```\n````\n\n# Actual Backtick Heading\n',
+    );
+    await skill(
+      root,
+      'nested-tilde-fence',
+      'description: Nested tilde fences',
+      '~~~~md\n~~~sh\n# tilde shell comment\n~~~\n~~~~\n\n# Actual Tilde Heading\n',
+    );
+
     const listed = await listAgentSkills(root);
     const byName = Object.fromEntries(listed.map((s) => [s.name, s]));
     expect(byName['wecomcli-calendar']?.title).toBe('企业微信日程技能');
@@ -457,6 +470,49 @@ describe('composer skill references', () => {
     expect(byName['graphify']?.title).toBeUndefined();
     expect(byName['body-only']?.title).toBe('Cloudflare Basin');
     expect(byName['body-only']?.description).toBe('');
+    expect(byName['nested-backtick-fence']?.title).toBe('Actual Backtick Heading');
+    expect(byName['nested-tilde-fence']?.title).toBe('Actual Tilde Heading');
+  });
+
+  it('expands deduped project copies accurately without resolving user copy or losing WeakMap targets', async () => {
+    const root = await home();
+    const project = join(root, 'workspace');
+    // Case 1: project `locked` (no source) vs user `locked` (with source `team/locked`)
+    await mkdir(join(root, '.agents', 'skills', 'locked'), { recursive: true });
+    await writeFile(join(root, '.agents', 'skills', 'locked', 'SKILL.md'), '---\ndescription: User locked\n---\nUSER_LOCKED_BODY\n');
+    await writeFile(join(root, '.agents', '.skill-lock.json'), JSON.stringify({
+      version: 1,
+      skills: { locked: { source: 'team/locked' } },
+    }));
+    await mkdir(join(project, '.claude', 'skills', 'locked'), { recursive: true });
+    await writeFile(join(project, '.claude', 'skills', 'locked', 'SKILL.md'), '---\ndescription: Project locked\n---\nPROJECT_LOCKED_BODY\n');
+
+    // Case 2: project `sample` (no title, no source) vs user `sample` (with title, no source)
+    await mkdir(join(root, '.claude', 'skills', 'sample'), { recursive: true });
+    await writeFile(join(root, '.claude', 'skills', 'sample', 'SKILL.md'), '---\ndescription: User sample\n---\n# User Sample Title\nUSER_SAMPLE_BODY\n');
+    await mkdir(join(project, '.claude', 'skills', 'sample'), { recursive: true });
+    await writeFile(join(project, '.claude', 'skills', 'sample', 'SKILL.md'), '---\ndescription: Project sample\n---\nPROJECT_SAMPLE_BODY\n');
+
+    const listed = await listAgentSkills(root, { projectDir: project });
+    const lockedEntry = listed.find((s) => s.name === 'locked');
+    const sampleEntry = listed.find((s) => s.name === 'sample');
+    expect(lockedEntry?.displayPath).toBe('.claude/skills/locked');
+    expect(lockedEntry?.source).toBeUndefined();
+    expect(sampleEntry?.displayPath).toBe('.claude/skills/sample');
+    expect(sampleEntry?.title).toBeUndefined();
+
+    const { buildAgentSkillMarker } = await import('../../shared/agent-skill-references.js');
+    const lockedMarker = buildAgentSkillMarker(lockedEntry!, listed);
+    const sampleMarker = buildAgentSkillMarker(sampleEntry!, listed);
+    expect(lockedMarker).toBe('$$(locked@skill://project_escape_hatch/locked)');
+    expect(sampleMarker).toBe('$$(sample@skill://project_escape_hatch/sample)');
+
+    const expanded = await expandAgentSkillReferences(`${lockedMarker} ${sampleMarker} $$(locked) $$(sample)`, root, { projectDir: project });
+    expect(expanded.unresolved).toEqual([]);
+    expect(expanded.text).toContain('PROJECT_LOCKED_BODY');
+    expect(expanded.text).not.toContain('USER_LOCKED_BODY');
+    expect(expanded.text).toContain('PROJECT_SAMPLE_BODY');
+    expect(expanded.text).not.toContain('USER_SAMPLE_BODY');
   });
 
   it('rejects redirected or tampered registry entries escaping homeDir/projectDir during list and expansion while keeping scoped links and nested managed skills', async () => {

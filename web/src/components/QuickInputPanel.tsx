@@ -44,6 +44,7 @@ import {
 import {
   AGENT_SKILLS_ACTION,
   AGENT_SKILLS_DIRECTORY,
+  AGENT_SKILLS_ERROR,
   AGENT_SKILLS_FEATURED_CATALOG,
   AGENT_SKILLS_FEATURED_CATEGORY,
   isAgentSkillName,
@@ -52,6 +53,7 @@ import {
   type AgentSkillFeaturedCategory,
   type AgentSkillSearchResult,
 } from '@shared/agent-skills.js';
+const KNOWN_AGENT_SKILL_ERRORS = new Set<string>([...Object.values(AGENT_SKILLS_ERROR), 'forbidden', 'not_found']);
 import {
   AGENT_SKILL_CATEGORY,
   AGENT_SKILL_GROUP_MODE,
@@ -2647,10 +2649,53 @@ export function QuickInputPanel({
   const [onlineInstallMessage, setOnlineInstallMessage] = useState<string | null>(null);
   const [recentlyInstalledKeys, setRecentlyInstalledKeys] = useState<Record<string, boolean>>({});
 
+  const skillsMountedRef = useRef(true);
+  useEffect(() => {
+    skillsMountedRef.current = true;
+    return () => {
+      skillsMountedRef.current = false;
+      onlineSearchSeqRef.current += 1;
+    };
+  }, []);
+
   const effectiveServerId = useMemo(
     () => serverId?.trim() || ws?.getServerId?.()?.trim() || (ws as { serverId?: string } | null)?.serverId?.trim() || '',
     [serverId, ws],
   );
+  const skillContextKey = `${effectiveServerId}\0${sessionName}\0${sessionCwd ?? ''}\0${projectKey ?? ''}`;
+  const skillContextKeyRef = useRef(skillContextKey);
+  skillContextKeyRef.current = skillContextKey;
+  const onRefreshSkillsRef = useRef(onRefreshSkills);
+  onRefreshSkillsRef.current = onRefreshSkills;
+  const prevSkillsSyncRef = useRef<{ serverId: string; skills: readonly AgentSkillEntry[]; loading: boolean }>({
+    serverId: effectiveServerId,
+    skills,
+    loading: skillsLoading,
+  });
+
+  useEffect(() => {
+    setOnlineInstallBusyKey(null);
+    setOnlineInstallMessage(null);
+  }, [skillContextKey]);
+
+  useEffect(() => {
+    const prev = prevSkillsSyncRef.current;
+    const sameServer = prev.serverId === effectiveServerId;
+    const refreshed = sameServer && (prev.skills !== skills || (prev.loading && !skillsLoading));
+    prevSkillsSyncRef.current = { serverId: effectiveServerId, skills, loading: skillsLoading };
+    if (refreshed && effectiveServerId) {
+      const serverPrefix = `${effectiveServerId}\0`;
+      setRecentlyInstalledKeys((curr) => {
+        if (!Object.keys(curr).some((k) => k.startsWith(serverPrefix))) return curr;
+        const next: Record<string, boolean> = {};
+        for (const [k, v] of Object.entries(curr)) {
+          if (!k.startsWith(serverPrefix)) next[k] = v;
+        }
+        return next;
+      });
+    }
+  }, [effectiveServerId, skills, skillsLoading]);
+
   const dedupedSkills = useMemo(() => deduplicateAgentSkills(skills), [skills]);
   const parsedMarketQuery = useMemo(() => parseAgentSkillSearchQuery(marketSearch), [marketSearch]);
   const searchableSkills = useMemo(
@@ -2780,22 +2825,18 @@ export function QuickInputPanel({
     });
   }, [marketCategory, parsedMarketQuery, t]);
 
-  useEffect(() => {
-    if (!open || activeTab !== 'skills') {
-      onlineSearchSeqRef.current += 1;
-      setOnlineSearchState({ status: 'idle' });
-      setOnlineInstallMessage(null);
-      setSkillSubTab('installed');
-    }
-  }, [open, activeTab]);
+  const invalidateMarketplaceSearch = useCallback(() => {
+    onlineSearchSeqRef.current += 1;
+    setOnlineSearchState({ status: 'idle' });
+    setOnlineInstallMessage(null);
+  }, []);
 
   useEffect(() => {
-    if (!marketSearch.trim()) {
-      onlineSearchSeqRef.current += 1;
-      setOnlineSearchState({ status: 'idle' });
-      setOnlineInstallMessage(null);
+    if (!open || activeTab !== 'skills') {
+      invalidateMarketplaceSearch();
+      setSkillSubTab('installed');
     }
-  }, [marketSearch]);
+  }, [open, activeTab, invalidateMarketplaceSearch]);
 
   const marketOnlineTerm = parsedMarketQuery.onlineQuery || parsedMarketQuery.npxSource || '';
   const canSearchMarketplace = marketOnlineTerm.trim().length > 0;
@@ -2807,6 +2848,7 @@ export function QuickInputPanel({
       .slice(0, AGENT_SKILLS_DIRECTORY.QUERY_CHARS);
     if (!queryStr) return;
     if (typeof agentSkillsApi.searchAgentSkillsDirectory !== 'function') {
+      onlineSearchSeqRef.current += 1;
       setOnlineSearchState({ status: 'error', query: queryStr });
       return;
     }
@@ -2815,10 +2857,10 @@ export function QuickInputPanel({
     setOnlineInstallMessage(null);
     try {
       const results = await agentSkillsApi.searchAgentSkillsDirectory(queryStr);
-      if (onlineSearchSeqRef.current !== seq) return;
+      if (!skillsMountedRef.current || onlineSearchSeqRef.current !== seq) return;
       setOnlineSearchState({ status: 'ready', query: queryStr, results });
     } catch {
-      if (onlineSearchSeqRef.current !== seq) return;
+      if (!skillsMountedRef.current || onlineSearchSeqRef.current !== seq) return;
       setOnlineSearchState({ status: 'error', query: queryStr });
     }
   }, [parsedMarketQuery]);
@@ -2826,11 +2868,18 @@ export function QuickInputPanel({
   const openMarketplaceWithQuery = useCallback((rawQuery?: string) => {
     const next = (rawQuery ?? skillSearch).trim();
     setSkillSubTab('marketplace');
+    setMarketSearch(next);
     if (next) {
-      setMarketSearch(next);
       void runOnlineSkillSearch(next);
+    } else {
+      invalidateMarketplaceSearch();
     }
-  }, [skillSearch, runOnlineSkillSearch]);
+  }, [skillSearch, runOnlineSkillSearch, invalidateMarketplaceSearch]);
+
+  const handleMarketSearchChange = useCallback((nextValue: string) => {
+    setMarketSearch(nextValue);
+    invalidateMarketplaceSearch();
+  }, [invalidateMarketplaceSearch]);
 
   const installOnlineSkill = useCallback(async (source: string, skillName?: string) => {
     const cleanSource = source.trim();
@@ -2845,27 +2894,35 @@ export function QuickInputPanel({
       setOnlineInstallMessage(t('quick_input.skills_npx_unavailable'));
       return;
     }
-    const busyKey = `${cleanSource}:${cleanName ?? '*'}`;
+    const reqCtxKey = skillContextKey;
+    const reqServerId = effectiveServerId;
+    const scopedInstallKey = `${reqServerId}\0${cleanSource}:${cleanName ?? '*'}`;
+    const busyKey = `${reqCtxKey}\0${cleanSource}:${cleanName ?? '*'}`;
     setOnlineInstallBusyKey(busyKey);
     setOnlineInstallMessage(null);
     try {
-      const result = await agentSkillsApi.runAgentSkills(effectiveServerId, {
+      const result = await agentSkillsApi.runAgentSkills(reqServerId, {
         action: AGENT_SKILLS_ACTION.ADD,
         source: cleanSource,
         ...(cleanName ? { names: [cleanName] } : {}),
       });
+      if (!skillsMountedRef.current || skillContextKeyRef.current !== reqCtxKey) return;
       if (!result.ok) {
-        setOnlineInstallMessage(result.output?.trim() || t('quick_input.skills_npx_unavailable'));
+        const errCode = result.error && KNOWN_AGENT_SKILL_ERRORS.has(result.error) ? result.error : 'generic';
+        setOnlineInstallMessage(t(`sharedContext.management.agentSkills.errors.${errCode}`));
         return;
       }
-      setRecentlyInstalledKeys((prev) => ({ ...prev, [busyKey]: true }));
-      onRefreshSkills?.();
+      setRecentlyInstalledKeys((prev) => ({ ...prev, [scopedInstallKey]: true }));
+      onRefreshSkillsRef.current?.();
     } catch {
-      setOnlineInstallMessage(t('quick_input.skills_npx_unavailable'));
+      if (!skillsMountedRef.current || skillContextKeyRef.current !== reqCtxKey) return;
+      setOnlineInstallMessage(t('sharedContext.management.agentSkills.errors.generic'));
     } finally {
-      setOnlineInstallBusyKey((curr) => (curr === busyKey ? null : curr));
+      if (skillsMountedRef.current && skillContextKeyRef.current === reqCtxKey) {
+        setOnlineInstallBusyKey((curr) => (curr === busyKey ? null : curr));
+      }
     }
-  }, [effectiveServerId, onRefreshSkills, t]);
+  }, [effectiveServerId, skillContextKey, t]);
   const machineGroup = resolveMachineGroup(rememberedMachineGroup, machines);
   // Legacy peers without groups still show every machine, just as before.
   const machineGroups = machineGroupsOf(machines);
@@ -2988,8 +3045,6 @@ export function QuickInputPanel({
     }
   };
 
-  const onRefreshSkillsRef = useRef(onRefreshSkills);
-  onRefreshSkillsRef.current = onRefreshSkills;
   useEffect(() => {
     if (open && activeTab === 'skills') onRefreshSkillsRef.current?.();
   }, [open, activeTab]);
@@ -3564,7 +3619,7 @@ export function QuickInputPanel({
                 data-testid="qp-skill-subtab-installed"
                 class={`qp-skill-subtab${skillSubTab === 'installed' ? ' active' : ''}`}
                 onClick={() => {
-                  onlineSearchSeqRef.current += 1;
+                  invalidateMarketplaceSearch();
                   setSkillSubTab('installed');
                 }}
               >
@@ -3844,12 +3899,12 @@ export function QuickInputPanel({
                     class="qp-add-input qp-machine-search-input"
                     data-testid="qp-skill-market-search"
                     value={marketSearch}
-                    onInput={(e) => setMarketSearch((e.target as HTMLInputElement).value)}
+                    onInput={(e) => handleMarketSearchChange((e.target as HTMLInputElement).value)}
                     onKeyDown={(e) => {
                       if (e.key === 'Escape' && marketSearch) {
                         e.preventDefault();
                         e.stopPropagation();
-                        setMarketSearch('');
+                        handleMarketSearchChange('');
                       } else if (e.key === 'Enter' && canSearchMarketplace) {
                         e.preventDefault();
                         e.stopPropagation();
@@ -3867,7 +3922,7 @@ export function QuickInputPanel({
                       aria-label={t('alias.cancel')}
                       title={t('alias.cancel')}
                       onClick={() => {
-                        setMarketSearch('');
+                        handleMarketSearchChange('');
                         marketSearchInputRef.current?.focus();
                       }}
                     >✕</button>
@@ -3904,9 +3959,10 @@ export function QuickInputPanel({
                 {(parsedMarketQuery.npxSource || onlineInstallMessage) && (
                   <div class="qp-skill-market-banner">
                     {parsedMarketQuery.npxSource && isAgentSkillSource(parsedMarketQuery.npxSource) && (() => {
-                      const repoBusyKey = `${parsedMarketQuery.npxSource}:${parsedMarketQuery.npxSkill ?? '*'}`;
+                      const scopedKey = `${effectiveServerId}\0${parsedMarketQuery.npxSource}:${parsedMarketQuery.npxSkill ?? '*'}`;
+                      const repoBusyKey = `${skillContextKey}\0${parsedMarketQuery.npxSource}:${parsedMarketQuery.npxSkill ?? '*'}`;
                       const repoBusy = onlineInstallBusyKey === repoBusyKey;
-                      const repoInstalled = Boolean(recentlyInstalledKeys[repoBusyKey]);
+                      const repoInstalled = Boolean(effectiveServerId && recentlyInstalledKeys[scopedKey]);
                       return (
                         <button
                           type="button"
@@ -3943,11 +3999,7 @@ export function QuickInputPanel({
                           data-testid="qp-skill-npx-close"
                           aria-label={t('quick_input.skills_npx_close')}
                           title={t('quick_input.skills_npx_close')}
-                          onClick={() => {
-                            onlineSearchSeqRef.current += 1;
-                            setOnlineSearchState({ status: 'idle' });
-                            setOnlineInstallMessage(null);
-                          }}
+                          onClick={() => invalidateMarketplaceSearch()}
                         >✕</button>
                       </div>
                       {onlineSearchState.status === 'loading' && (
@@ -3963,9 +4015,11 @@ export function QuickInputPanel({
                         <div class="qp-skill-npx-list">
                           {onlineSearchState.results.map((result) => {
                             const installKey = `${result.source}:${result.name}`;
+                            const scopedKey = `${effectiveServerId}\0${installKey}`;
+                            const busyKey = `${skillContextKey}\0${installKey}`;
                             const localMatch = findInstalledSkillMatch(result.name, result.source);
-                            const isInstalled = Boolean(localMatch) || Boolean(recentlyInstalledKeys[installKey]);
-                            const isBusy = onlineInstallBusyKey === installKey;
+                            const isInstalled = Boolean(localMatch) || Boolean(effectiveServerId && recentlyInstalledKeys[scopedKey]);
+                            const isBusy = onlineInstallBusyKey === busyKey;
                             return (
                               <div key={installKey} class="qp-skill-npx-row" data-testid={`qp-skill-npx-result-${result.name}`}>
                                 <div class="qp-skill-npx-meta">
@@ -4015,9 +4069,11 @@ export function QuickInputPanel({
                       ) : (
                         filteredFeaturedCatalog.map((entry) => {
                           const installKey = `${entry.source}:${entry.name}`;
+                          const scopedKey = `${effectiveServerId}\0${installKey}`;
+                          const busyKey = `${skillContextKey}\0${installKey}`;
                           const localMatch = findInstalledSkillMatch(entry.name, entry.source);
-                          const isInstalled = Boolean(localMatch) || Boolean(recentlyInstalledKeys[installKey]);
-                          const isBusy = onlineInstallBusyKey === installKey;
+                          const isInstalled = Boolean(localMatch) || Boolean(effectiveServerId && recentlyInstalledKeys[scopedKey]);
+                          const isBusy = onlineInstallBusyKey === busyKey;
                           return (
                             <div key={installKey} class="qp-skill-npx-row qp-skill-featured-row" data-testid={`qp-skill-featured-${entry.name}`}>
                               <div class="qp-skill-npx-meta">

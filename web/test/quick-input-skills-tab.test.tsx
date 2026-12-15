@@ -475,4 +475,121 @@ describe('QuickInputPanel skills tab', () => {
     fireEvent.click(document.body.querySelector('[data-testid="qp-skill-market-attach-docx"]')!);
     expect(onInsertSkill).toHaveBeenCalledWith(installed[0]);
   });
+
+  it('invalidates stale results on non-empty edits, resets loading on tab switches, isolates install/refresh per server, and redacts raw install output', async () => {
+    searchDirectoryMock.mockReset();
+    runAgentSkillsMock.mockReset();
+
+    let resolveAlpha!: (v: unknown) => void;
+    searchDirectoryMock
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveAlpha = resolve; }))
+      .mockResolvedValueOnce([{ name: 'beta-skill', source: 'org/beta', installs: 10 }])
+      .mockRejectedValueOnce(new Error('502'))
+      .mockResolvedValueOnce([{ name: 'gamma-skill', source: 'org/gamma', installs: 20 }]);
+
+    let resolveInstallA!: (v: unknown) => void;
+    runAgentSkillsMock
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveInstallA = resolve; }))
+      .mockResolvedValueOnce({
+        ok: false,
+        error: 'cli_failed',
+        output: 'unsafe_skills_root:/Users/secret/private/path/SKILL.md failed',
+      })
+      .mockResolvedValueOnce({ ok: true, output: 'ok', skills: [] });
+
+    const refreshA = vi.fn();
+    const refreshB = vi.fn();
+    const view = render(<QuickInputPanel {...props({
+      skills: [],
+      serverId: 'srv-a',
+      onInsertSkill: vi.fn(),
+      onRefreshSkills: refreshA,
+      openTabRequest: { tab: 'skills', seq: 1 },
+    })} />);
+
+    // Open Marketplace and search "alpha" (stays pending)
+    fireEvent.click(document.body.querySelector('[data-testid="qp-skill-subtab-marketplace"]')!);
+    const marketInput = document.body.querySelector<HTMLInputElement>('[data-testid="qp-skill-market-search"]')!;
+    const searchBtn = () => document.body.querySelector<HTMLButtonElement>('[data-testid="qp-skill-npx-search"]')!;
+    fireEvent.input(marketInput, { target: { value: 'alpha' } });
+    fireEvent.click(searchBtn());
+    expect(searchBtn().disabled).toBe(true);
+
+    // Switch back to Installed while loading, then return -> loading reset, search button clickable, stale alpha ignored
+    fireEvent.click(document.body.querySelector('[data-testid="qp-skill-subtab-installed"]')!);
+    fireEvent.click(document.body.querySelector('[data-testid="qp-skill-subtab-marketplace"]')!);
+    expect(document.body.querySelector('[data-testid="qp-skill-npx-loading"]')).toBeNull();
+    expect(searchBtn().disabled).toBe(false);
+
+    resolveAlpha([{ name: 'alpha-skill', source: 'org/alpha', installs: 5 }]);
+    await Promise.resolve();
+    expect(document.body.querySelector('[data-testid="qp-skill-npx-result-alpha-skill"]')).toBeNull();
+
+    // Run search for "beta" -> change input to "gamma" (non-empty) -> stale beta results clear immediately
+    fireEvent.input(document.body.querySelector('[data-testid="qp-skill-market-search"]')!, { target: { value: 'beta' } });
+    fireEvent.click(searchBtn());
+    await waitFor(() => {
+      expect(document.body.querySelector('[data-testid="qp-skill-npx-result-beta-skill"]')).toBeTruthy();
+    });
+
+    fireEvent.input(document.body.querySelector('[data-testid="qp-skill-market-search"]')!, { target: { value: 'gamma' } });
+    expect(document.body.querySelector('[data-testid="qp-skill-npx-panel"]')).toBeNull();
+
+    // 502 failure resets button disabled=false so retrying "gamma" works
+    fireEvent.click(searchBtn());
+    await waitFor(() => {
+      expect(document.body.querySelector('[data-testid="qp-skill-npx-error"]')).toBeTruthy();
+    });
+    expect(searchBtn().disabled).toBe(false);
+    fireEvent.click(searchBtn());
+    await waitFor(() => {
+      expect(document.body.querySelector('[data-testid="qp-skill-npx-result-gamma-skill"]')).toBeTruthy();
+    });
+
+    // Start install on srv-a (pending), switch to srv-b -> late srv-a completion must NOT call refresh or mark installed on srv-b
+    refreshA.mockClear();
+    fireEvent.click(document.body.querySelector('[data-testid="qp-skill-npx-install-gamma-skill"]')!);
+    view.rerender(<QuickInputPanel {...props({
+      skills: [],
+      serverId: 'srv-b',
+      onInsertSkill: vi.fn(),
+      onRefreshSkills: refreshB,
+      openTabRequest: { tab: 'skills', seq: 1 },
+    })} />);
+    resolveInstallA({ ok: true, output: 'ok', skills: [] });
+    await Promise.resolve();
+    expect(refreshA).not.toHaveBeenCalled();
+    expect(refreshB).not.toHaveBeenCalled();
+    const installBtnOnB = document.body.querySelector<HTMLButtonElement>('[data-testid="qp-skill-npx-install-gamma-skill"]')!;
+    expect(installBtnOnB.disabled).toBe(false);
+    expect(installBtnOnB.textContent).toBe('quick_input.skills_npx_install');
+
+    // On srv-b: failure with host absolute path in result.output must NOT leak path, shows safe localized error, remains retryable
+    fireEvent.click(installBtnOnB);
+    await waitFor(() => {
+      expect(document.body.querySelector('[data-testid="qp-skill-npx-notice"]')).toBeTruthy();
+    });
+    expect(document.body.textContent).not.toContain('/Users/secret');
+    expect(document.body.textContent).not.toContain('unsafe_skills_root');
+    expect(document.body.querySelector('[data-testid="qp-skill-npx-notice"]')?.textContent)
+      .toBe('sharedContext.management.agentSkills.errors.cli_failed');
+    expect(document.body.querySelector<HTMLButtonElement>('[data-testid="qp-skill-npx-install-gamma-skill"]')!.disabled).toBe(false);
+
+    // Retry succeeds -> shows Installed, then when refreshed skills remove gamma-skill, optimistic badge clears cleanly
+    fireEvent.click(document.body.querySelector('[data-testid="qp-skill-npx-install-gamma-skill"]')!);
+    await waitFor(() => {
+      expect(document.body.querySelector<HTMLButtonElement>('[data-testid="qp-skill-npx-install-gamma-skill"]')!.disabled).toBe(true);
+    });
+    expect(refreshB).toHaveBeenCalledTimes(1);
+
+    // Authoritative refresh with updated skills array without gamma-skill resets button back to Install
+    view.rerender(<QuickInputPanel {...props({
+      skills: [{ name: 'other', description: 'Other', displayPath: '~/.agents/skills/other', layer: 'user_default' }],
+      serverId: 'srv-b',
+      onInsertSkill: vi.fn(),
+      onRefreshSkills: refreshB,
+      openTabRequest: { tab: 'skills', seq: 1 },
+    })} />);
+    expect(document.body.querySelector<HTMLButtonElement>('[data-testid="qp-skill-npx-install-gamma-skill"]')!.disabled).toBe(false);
+  });
 });

@@ -726,4 +726,45 @@ describe('AgentSkillsPanel', () => {
     expect(screen.getByTestId('agent-skill-featured-installed-playwright-cli')).toBeDefined();
     expect(screen.getByTestId('agent-skill-featured-installed-agent-browser')).toBeDefined();
   });
+
+  it('ignores out-of-order directory search responses, clears searching when query changes, and re-enables retry after 502', async () => {
+    let resolveSlow!: (v: unknown) => void;
+    let rejectFast!: (err: unknown) => void;
+    searchDirectory
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveSlow = resolve; }))
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectFast = reject; }))
+      .mockResolvedValueOnce([{ name: 'recovered', source: 'org/recovered', installs: 99 }]);
+
+    render(h(AgentSkillsPanel, { serverId: 'mac' }));
+    await screen.findByText('wecomcli-doc');
+
+    const searchInput = screen.getByLabelText('sharedContext.management.agentSkills.searchLabel');
+    const getSearchBtn = () => screen.getByRole('button', {
+      name: /sharedContext\.management\.agentSkills\.search/,
+    }) as HTMLButtonElement;
+
+    fireEvent.input(searchInput, { target: { value: 'slow-query' } });
+    fireEvent.keyDown(searchInput, { key: 'Enter' });
+    expect(getSearchBtn().disabled).toBe(true);
+
+    // Editing query mid-flight cancels searching state so user can submit newer search immediately
+    fireEvent.input(searchInput, { target: { value: 'fast-query' } });
+    expect(getSearchBtn().disabled).toBe(false);
+    fireEvent.keyDown(searchInput, { key: 'Enter' });
+
+    // Stale slow query resolves first -> must NOT display slow results or end newer search's spinner
+    resolveSlow([{ name: 'stale-slow', source: 'old/stale', installs: 1 }]);
+    await Promise.resolve();
+    expect(screen.queryByText('stale-slow')).toBeNull();
+    expect(getSearchBtn().disabled).toBe(true);
+
+    // Fast query fails with 502 -> shows directoryUnavailable and re-enables search button for retry
+    rejectFast(new Error('502'));
+    expect(await screen.findByText('sharedContext.management.agentSkills.directoryUnavailable')).toBeDefined();
+    expect(getSearchBtn().disabled).toBe(false);
+
+    fireEvent.click(getSearchBtn());
+    const results = await screen.findByTestId('agent-skills-search-results');
+    expect(results.textContent).toContain('recovered');
+  });
 });

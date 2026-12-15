@@ -104,17 +104,24 @@ function cleanMarkdownHeading(raw: string): string {
 function extractFirstMarkdownH1(body: string, skillName?: string): string | undefined {
   let inFence = false;
   let fenceChar = '';
+  let fenceLength = 0;
   for (const line of body.split(/\r?\n/u)) {
-    const trimmed = line.trim();
-    const fenceMatch = /^(`{3,}|~{3,})/u.exec(trimmed);
+    const fenceMatch = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/u.exec(line);
     if (fenceMatch) {
-      const markerChar = fenceMatch[1]![0]!;
+      const marker = fenceMatch[1]!;
+      const markerChar = marker[0]!;
+      const rest = fenceMatch[2] ?? '';
       if (!inFence) {
+        if (markerChar === '`' && rest.includes('`')) {
+          continue;
+        }
         inFence = true;
         fenceChar = markerChar;
-      } else if (markerChar === fenceChar) {
+        fenceLength = marker.length;
+      } else if (markerChar === fenceChar && marker.length >= fenceLength && rest.trim() === '') {
         inFence = false;
         fenceChar = '';
+        fenceLength = 0;
       }
       continue;
     }

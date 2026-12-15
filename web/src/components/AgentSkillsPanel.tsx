@@ -115,10 +115,14 @@ export function AgentSkillsPanel({ serverId, refreshSignal }: Props) {
   const currentMachineIdRef = useRef(machineId);
   currentMachineIdRef.current = machineId;
   const loadGenerationRef = useRef(0);
+  const searchSeqRef = useRef(0);
+  const chooseSeqRef = useRef(0);
 
   useEffect(() => () => {
     mountedRef.current = false;
     loadGenerationRef.current += 1;
+    searchSeqRef.current += 1;
+    chooseSeqRef.current += 1;
   }, []);
 
   useEffect(() => {
@@ -323,28 +327,38 @@ export function AgentSkillsPanel({ serverId, refreshSignal }: Props) {
     if (!text) return;
     const parsed = parseAgentSkillSearchQuery(text);
     const searchQuery = (parsed.onlineQuery || parsed.npxSource || text).slice(0, AGENT_SKILLS_DIRECTORY.QUERY_CHARS);
+    const seq = ++searchSeqRef.current;
+    chooseSeqRef.current += 1;
     setSearching(true);
     setSearchError(false);
     setSelected(null);
     setAudit(null);
     try {
-      setFound(await searchAgentSkillsDirectory(searchQuery));
+      const results = await searchAgentSkillsDirectory(searchQuery);
+      if (!mountedRef.current || searchSeqRef.current !== seq) return;
+      setFound(results);
     } catch {
+      if (!mountedRef.current || searchSeqRef.current !== seq) return;
       setFound(null);
       setSearchError(true);
     } finally {
-      setSearching(false);
+      if (mountedRef.current && searchSeqRef.current === seq) {
+        setSearching(false);
+      }
     }
   };
 
   /** Pick a directory result and show what skills.sh's auditors say about it. */
   const choose = async (result: AgentSkillSearchResult) => {
+    const seq = ++chooseSeqRef.current;
     setSelected(result);
     setAudit({ state: 'loading' });
     try {
       const audits = await auditAgentSkills(result.source, [result.name]);
+      if (!mountedRef.current || chooseSeqRef.current !== seq) return;
       setAudit({ state: 'ready', verdicts: audits[result.name] ?? [] });
     } catch {
+      if (!mountedRef.current || chooseSeqRef.current !== seq) return;
       setAudit({ state: 'unavailable' });
     }
   };
@@ -590,7 +604,12 @@ export function AgentSkillsPanel({ serverId, refreshSignal }: Props) {
           <input
             type="search"
             value={query}
-            onInput={(event) => setQuery((event.target as HTMLInputElement).value)}
+            onInput={(event) => {
+              searchSeqRef.current += 1;
+              setSearching(false);
+              setSearchError(false);
+              setQuery((event.target as HTMLInputElement).value);
+            }}
             onKeyDown={(event) => { if (event.key === 'Enter') void search(); }}
             placeholder={t('sharedContext.management.agentSkills.searchPlaceholder')}
             aria-label={t('sharedContext.management.agentSkills.searchLabel')}

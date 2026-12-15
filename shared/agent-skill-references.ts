@@ -333,25 +333,7 @@ export function deduplicateAgentSkills<T extends Pick<AgentSkillEntry, 'name' | 
       if (!sameMarker && conflictingExplicitSources) continue;
 
       const incomingWins = deduplicateSkillPriority(candidate) > deduplicateSkillPriority(existing);
-      const winner = incomingWins ? candidate : existing;
-      const loser = incomingWins ? existing : candidate;
-      const mergedEntry: T = (
-        (!winner.source && loser.source)
-        || (!winner.sourceUrl && loser.sourceUrl)
-        || (!winner.title && loser.title)
-        || (!winner.author && loser.author)
-        || (!winner.description && loser.description)
-      )
-        ? {
-            ...winner,
-            ...(!winner.source && loser.source ? { source: loser.source } : {}),
-            ...(!winner.sourceUrl && loser.sourceUrl ? { sourceUrl: loser.sourceUrl } : {}),
-            ...(!winner.title && loser.title ? { title: loser.title } : {}),
-            ...(!winner.author && loser.author ? { author: loser.author } : {}),
-            ...(!winner.description && loser.description ? { description: loser.description } : {}),
-          }
-        : winner;
-      accepted[slotIdx] = mergedEntry;
+      accepted[slotIdx] = incomingWins ? candidate : existing;
       merged = true;
       break;
     }
