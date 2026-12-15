@@ -47,6 +47,7 @@ import { AGY_DEFAULT_MODEL_ID, AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js'
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from '@shared/agent-types.js';
 import { SESSION_INCOGNITO_CAPABILITY, supportsSessionIncognito } from '@shared/session-incognito-types.js';
 import { IncognitoCreateOption } from './IncognitoCreateOption.js';
+import { CopyValueButton } from './CopyValueButton.js';
 
 /** Upper bound on how many identical sub-sessions one launch can request at once. */
 const MAX_SUB_SESSION_LAUNCH_COUNT = 20;
@@ -1006,6 +1007,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
                 readOnly
                 aria-disabled="true"
               />
+              <CopyValueButton value={cwd} testId="subsession-working-dir-copy" />
             </div>
             <div style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: 12, marginTop: 4, lineHeight: 1.4 }}>
               {t('session.subsessionWorkingDirectoryLocked')}

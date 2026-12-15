@@ -2419,4 +2419,115 @@ describe('SessionSettingsDialog supervision', () => {
     expect(savedPayload.transportConfig?.supervision?.pairEngine).toBe('pairs');
     expect(savedPayload.transportConfig?.supervision?.nonDeveloperAutoCollaboration).toBeUndefined();
   });
+
+  it('copies trimmed workingDir via one-click button, resets after 1500ms, and clears pending timer on unmount', async () => {
+    const clipboardModule = await import('../../src/util/clipboard.js');
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const prevClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+    const copySpy = vi.spyOn(clipboardModule, 'copyToClipboard');
+    vi.useFakeTimers();
+    try {
+      const view = render(
+        <SessionSettingsDialog
+          serverId="srv-1"
+          sessionName="deck_proj_brain"
+          label="Brain"
+          description="desc"
+          cwd="  /Users/k/codes/codedeck/codedeck  "
+          type="codex-sdk"
+          activeModel={CODEX_MODEL_IDS[0]}
+          onClose={vi.fn()}
+          onSaved={vi.fn()}
+        />,
+      );
+
+      const copyBtn = screen.getByTestId('session-working-dir-copy') as HTMLButtonElement;
+      expect(copyBtn.type).toBe('button');
+      expect(copyBtn.disabled).toBe(false);
+      expect(copyBtn.textContent).toContain('copy');
+      expect(copyBtn.closest('.input-with-browse')?.querySelector('input')?.disabled).toBe(true);
+
+      await act(async () => {
+        fireEvent.click(copyBtn);
+        await Promise.resolve();
+      });
+
+      expect(copySpy).toHaveBeenCalledWith('/Users/k/codes/codedeck/codedeck', expect.any(Function));
+      expect(writeText).toHaveBeenCalledWith('/Users/k/codes/codedeck/codedeck');
+      expect(copyBtn.textContent).toContain('copied');
+      expect(vi.getTimerCount()).toBe(1);
+
+      act(() => {
+        vi.advanceTimersByTime(1500);
+      });
+      expect(copyBtn.textContent).toContain('copy');
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Trigger copied state again and unmount before 1500ms expires -> timer is cleared cleanly
+      await act(async () => {
+        fireEvent.click(copyBtn);
+        await Promise.resolve();
+      });
+      expect(vi.getTimerCount()).toBe(1);
+      view.unmount();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      if (prevClipboard) {
+        Object.defineProperty(navigator, 'clipboard', prevClipboard);
+      } else {
+        delete (navigator as unknown as { clipboard?: unknown }).clipboard;
+      }
+    }
+  });
+
+  it('disables workingDir copy button when cwd is empty or whitespace-only', async () => {
+    const clipboardModule = await import('../../src/util/clipboard.js');
+    const copySpy = vi.spyOn(clipboardModule, 'copyToClipboard');
+    try {
+      const { rerender } = render(
+        <SessionSettingsDialog
+          serverId="srv-1"
+          sessionName="deck_proj_brain"
+          label="Brain"
+          description="desc"
+          cwd=""
+          type="codex-sdk"
+          activeModel={CODEX_MODEL_IDS[0]}
+          onClose={vi.fn()}
+          onSaved={vi.fn()}
+        />,
+      );
+
+      let copyBtn = screen.getByTestId('session-working-dir-copy') as HTMLButtonElement;
+      expect(copyBtn.disabled).toBe(true);
+      fireEvent.click(copyBtn);
+      expect(copySpy).not.toHaveBeenCalled();
+
+      rerender(
+        <SessionSettingsDialog
+          serverId="srv-1"
+          sessionName="deck_proj_brain"
+          label="Brain"
+          description="desc"
+          cwd="   "
+          type="codex-sdk"
+          activeModel={CODEX_MODEL_IDS[0]}
+          onClose={vi.fn()}
+          onSaved={vi.fn()}
+        />,
+      );
+      copyBtn = screen.getByTestId('session-working-dir-copy') as HTMLButtonElement;
+      expect(copyBtn.disabled).toBe(true);
+      fireEvent.click(copyBtn);
+      expect(copySpy).not.toHaveBeenCalled();
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
 });

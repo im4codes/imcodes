@@ -38,6 +38,7 @@ import {
   type SupervisionMode,
 } from '@shared/supervision-config.js';
 import { TaskPairSettingsSection } from './TaskPairSettingsSection.js';
+import { CopyValueButton } from './CopyValueButton.js';
 import {
   buildSupervisionExecutionCapabilityId,
   isExcludedDevelopmentModel,
@@ -1435,14 +1436,17 @@ export function SessionSettingsDialog({
           {!nonDeveloperMode && (
             <div class="session-settings-field">
               <div class="session-settings-label">{t('session.workingDir')}</div>
-              <input
-                class="input"
-                value={initCwd}
-                style={{ width: '100%', opacity: 0.7, cursor: 'not-allowed' }}
-                disabled
-                readOnly
-                placeholder={t('session.workingDirPlaceholder')}
-              />
+              <div class="input-with-browse">
+                <input
+                  class="input"
+                  value={initCwd}
+                  style={{ opacity: 0.7, cursor: 'not-allowed' }}
+                  disabled
+                  readOnly
+                  placeholder={t('session.workingDirPlaceholder')}
+                />
+                <CopyValueButton value={initCwd} testId="session-working-dir-copy" />
+              </div>
             </div>
           )}
           </>}

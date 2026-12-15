@@ -2097,4 +2097,98 @@ describe('StartSubSessionDialog shell and script choices', () => {
     });
     expect((screen.getByRole('button', { name: 'Launch' }) as HTMLButtonElement).disabled).toBe(false);
   });
+
+  it('copies trimmed locked working directory via reusable copy button and resets after 1500ms', async () => {
+    const clipboardModule = await import('../../src/util/clipboard.js');
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const prevClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+    const copySpy = vi.spyOn(clipboardModule, 'copyToClipboard');
+    vi.useFakeTimers();
+    try {
+      render(
+        <StartSubSessionDialog
+          ws={makeWs() as any}
+          defaultCwd="  /Users/k/subproject  "
+          isProviderConnected={() => false}
+          getRemoteSessions={() => []}
+          refreshSessions={vi.fn()}
+          onStart={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+
+      const copyBtn = screen.getByTestId('subsession-working-dir-copy') as HTMLButtonElement;
+      expect(copyBtn.type).toBe('button');
+      expect(copyBtn.disabled).toBe(false);
+      expect(copyBtn.textContent).toContain('copy');
+      expect(copyBtn.closest('.input-with-browse')?.querySelector('input')?.disabled).toBe(true);
+
+      await act(async () => {
+        fireEvent.click(copyBtn);
+        await Promise.resolve();
+      });
+
+      expect(copySpy).toHaveBeenCalledWith('/Users/k/subproject', expect.any(Function));
+      expect(writeText).toHaveBeenCalledWith('/Users/k/subproject');
+      expect(copyBtn.textContent).toContain('copied');
+
+      act(() => {
+        vi.advanceTimersByTime(1500);
+      });
+      expect(copyBtn.textContent).toContain('copy');
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      if (prevClipboard) {
+        Object.defineProperty(navigator, 'clipboard', prevClipboard);
+      } else {
+        delete (navigator as unknown as { clipboard?: unknown }).clipboard;
+      }
+    }
+  });
+
+  it('disables locked working directory copy button when defaultCwd is empty or whitespace-only', async () => {
+    const clipboardModule = await import('../../src/util/clipboard.js');
+    const copySpy = vi.spyOn(clipboardModule, 'copyToClipboard');
+    try {
+      const { rerender } = render(
+        <StartSubSessionDialog
+          ws={makeWs() as any}
+          defaultCwd=""
+          isProviderConnected={() => false}
+          getRemoteSessions={() => []}
+          refreshSessions={vi.fn()}
+          onStart={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+
+      let copyBtn = screen.getByTestId('subsession-working-dir-copy') as HTMLButtonElement;
+      expect(copyBtn.disabled).toBe(true);
+      fireEvent.click(copyBtn);
+      expect(copySpy).not.toHaveBeenCalled();
+
+      rerender(
+        <StartSubSessionDialog
+          ws={makeWs() as any}
+          defaultCwd="   "
+          isProviderConnected={() => false}
+          getRemoteSessions={() => []}
+          refreshSessions={vi.fn()}
+          onStart={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+      copyBtn = screen.getByTestId('subsession-working-dir-copy') as HTMLButtonElement;
+      expect(copyBtn.disabled).toBe(true);
+      fireEvent.click(copyBtn);
+      expect(copySpy).not.toHaveBeenCalled();
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
 });
