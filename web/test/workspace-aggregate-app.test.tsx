@@ -3060,4 +3060,89 @@ describe('App Workspace Aggregate integration', () => {
       expect(screen.getByTestId('session-pane-deck_alpha_other').getAttribute('data-active')).toBe('true');
     });
   }, 20_000);
+
+  it('opens an unparented sub-session on an active shared-server Aggregated Workbench tab without re-opening the share or jumping tabs', async () => {
+    const now = Date.now();
+    sharedEntriesState.push({
+      id: 'entry-srv-unparented',
+      shareId: 'sh-srv-unparented',
+      role: 'participant',
+      status: 'active',
+      serverId: 'srv-shared',
+      serverName: 'Partner Box',
+      target: { kind: 'server', serverId: 'srv-shared' },
+      targetLabel: 'Partner Box',
+      serverStatus: 'active',
+      lastHeartbeatAt: now,
+    });
+    sharedOpenOverrides.set('server:srv-shared', async () => makeJsonResponse({
+      server: { id: 'srv-shared', name: 'Partner Box', status: 'active', lastHeartbeatAt: now },
+      target: { kind: 'server', serverId: 'srv-shared' },
+      coverage: {
+        effectiveRole: 'participant',
+        historyCutoffAt: 0,
+        nextCoverageRecheckAt: null,
+        coveringShareIds: ['entry-srv-unparented'],
+        primaryShareId: 'entry-srv-unparented',
+        authorizedAt: now,
+      },
+      sessions: [
+        { sessionName: 'deck_shared_saved', title: 'Shared Saved', state: 'idle', agentType: 'claude-code' },
+        { sessionName: 'deck_shared_a', title: 'Shared A', state: 'idle', agentType: 'claude-code' },
+      ],
+      subSessions: [
+        {
+          subSessionId: 'shared-legacy',
+          sessionName: 'deck_sub_shared-legacy',
+          parentSessionName: null,
+          title: 'Shared Unparented',
+          state: 'idle',
+          agentType: 'claude-code',
+          runtimeType: 'transport',
+        },
+      ],
+    }));
+
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'k1-srv', label: 'Alpha', project: 'alpha', agentType: 'claude-code', addedAt: 1 },
+          { serverId: 'srv-shared', sessionName: 'deck_shared_a', serverName: 'Partner Box', label: 'Shared A', project: 'shared-a', agentType: 'claude-code', addedAt: 2 },
+        ],
+      },
+      t: now,
+    }));
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    });
+
+    // Enter Aggregated Workbench and select the shared-server tab
+    fireEvent.click(await screen.findByTestId('server-icon-workspace'));
+    const sharedTab = (await screen.findByTestId('workspace-tab-server-srv-shared::deck_shared_a')).closest('[role="tab"]')!;
+    fireEvent.click(sharedTab);
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('session-pane-deck_shared_a').getAttribute('data-active')).toBe('true');
+    });
+    expect(openedShareTargets).toHaveLength(1);
+
+    // Click an unparented sub-session in Task Bar passing serverId + preferWorkspaceAggregate while already on that shared tab
+    act(() => {
+      window.dispatchEvent(new CustomEvent('deck:navigate', {
+        detail: { serverId: 'srv-shared', session: 'deck_sub_shared-legacy', preferWorkspaceAggregate: true },
+      }));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('subsession-window-shared-legacy').getAttribute('data-visible')).toBe('true');
+    });
+    expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByTestId('session-pane-deck_shared_a').getAttribute('data-active')).toBe('true');
+    expect(screen.getByTestId('workspace-tab-server-srv-1::deck_alpha_brain')).toBeTruthy();
+    expect(openedShareTargets).toHaveLength(1);
+  }, 20_000);
 });

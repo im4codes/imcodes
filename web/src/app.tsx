@@ -16153,7 +16153,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             serverId: scopedServerId,
             sessionName: session,
             subSessions: subCandidates,
-            inAggregateView: wasAggregateView && !needsServerSwitch,
+            inAggregateView: wasAggregateView && scopedServerId === selectedServerIdRef.current,
             activeMainSessionName: activeSessionRef.current,
             preferWorkspaceAggregate,
           })
