@@ -6,6 +6,8 @@ import {
   formatPcAppStatusSnapshot,
   formatSessionStateLabel,
   formatTaskStageText,
+  parseTrustedNavigationActionUrl,
+  sanitizeTaskField,
   sanitizeTickerText,
   type PcAppActiveTaskStage,
   type PcAppActiveTaskSummary,
@@ -117,6 +119,7 @@ export interface PcAppStatusPopoverDeps {
   iconPath?: string | null;
   getLocale: () => string;
   getWorkArea: (anchorBounds?: PcAppWorkArea) => PcAppWorkArea | null;
+  getAvoidRect?: () => PcAppWorkArea | null;
   createWindow: (options: CreateStatusPopoverWindowOptions) => StatusPopoverWindowLike | null;
   onFocusMainWindow: () => void;
   onFocusTask?: (task: PcAppActiveTaskSummary) => void;
@@ -160,9 +163,54 @@ function normalizeWorkArea(raw: PcAppWorkArea | null | undefined): PcAppWorkArea
   };
 }
 
+function normalizeOptionalRect(raw: PcAppWorkArea | null | undefined): PcAppWorkArea | null {
+  if (
+    !raw
+    || !Number.isFinite(raw.x)
+    || !Number.isFinite(raw.y)
+    || !Number.isFinite(raw.width)
+    || !Number.isFinite(raw.height)
+    || raw.width <= 0
+    || raw.height <= 0
+  ) {
+    return null;
+  }
+  return {
+    x: Math.round(raw.x),
+    y: Math.round(raw.y),
+    width: Math.round(raw.width),
+    height: Math.round(raw.height),
+  };
+}
+
 function clampBetween(value: number, min: number, max: number): number {
   if (max <= min) return min;
   return Math.max(min, Math.min(max, value));
+}
+
+function effectiveMargin(span: number, minTarget: number, margin: number): number {
+  if (span >= minTarget + margin * 2) return margin;
+  return Math.max(0, Math.floor((span - Math.min(span, minTarget)) / 2));
+}
+
+function subtractVerticalInterval(
+  top: number,
+  bottom: number,
+  blockTop: number,
+  blockBottom: number,
+): Array<{ top: number; bottom: number }> {
+  if (bottom <= top) return [];
+  if (blockBottom <= top || blockTop >= bottom) {
+    return [{ top, bottom }];
+  }
+  const out: Array<{ top: number; bottom: number }> = [];
+  if (blockTop > top) {
+    out.push({ top, bottom: Math.min(bottom, blockTop) });
+  }
+  if (blockBottom < bottom) {
+    out.push({ top: Math.max(top, blockBottom), bottom });
+  }
+  return out;
 }
 
 export function computeStatusPopoverHeight(
@@ -170,10 +218,10 @@ export function computeStatusPopoverHeight(
   workAreaInput?: PcAppWorkArea | null,
 ): number {
   const workArea = normalizeWorkArea(workAreaInput);
-  const maxAllowed = Math.max(
-    STATUS_POPOVER_MIN_HEIGHT,
-    Math.min(STATUS_POPOVER_MAX_HEIGHT, workArea.height - STATUS_POPOVER_MARGIN_PX * 2),
-  );
+  const effMarginY = effectiveMargin(workArea.height, STATUS_POPOVER_MIN_HEIGHT, STATUS_POPOVER_MARGIN_PX);
+  const availH = Math.max(1, workArea.height - effMarginY * 2);
+  const maxAllowed = Math.min(STATUS_POPOVER_MAX_HEIGHT, availH);
+  const minAllowed = Math.min(STATUS_POPOVER_MIN_HEIGHT, maxAllowed);
   let h = 112;
   if (payload.tasks.length > 0) {
     h += 24;
@@ -193,48 +241,142 @@ export function computeStatusPopoverHeight(
   } else if (payload.tasks.length === 0) {
     h += 54;
   }
-  return clampBetween(Math.round(h), STATUS_POPOVER_MIN_HEIGHT, maxAllowed);
+  return clampBetween(Math.round(h), minAllowed, maxAllowed);
 }
 
 export function computeStatusPopoverBounds(params: {
   anchorBounds: PcAppWorkArea;
   workArea?: PcAppWorkArea | null;
+  avoidRect?: PcAppWorkArea | null;
   width?: number;
   height?: number;
   gap?: number;
   margin?: number;
 }): { x: number; y: number; width: number; height: number } {
   const workArea = normalizeWorkArea(params.workArea);
+  const avoidRect = normalizeOptionalRect(params.avoidRect);
   const gap = Math.max(0, Math.round(params.gap ?? STATUS_POPOVER_GAP_PX));
   const margin = Math.max(0, Math.round(params.margin ?? STATUS_POPOVER_MARGIN_PX));
+
+  const effMarginX = effectiveMargin(workArea.width, 240, margin);
+  const effMarginY = effectiveMargin(workArea.height, STATUS_POPOVER_MIN_HEIGHT, margin);
+  const minX = workArea.x + effMarginX;
+  const maxRight = workArea.x + workArea.width - effMarginX;
+  const minY = workArea.y + effMarginY;
+  const maxBottom = workArea.y + workArea.height - effMarginY;
+  const availW = Math.max(1, maxRight - minX);
+  const availH = Math.max(1, maxBottom - minY);
+
   const width = clampBetween(
     Math.round(params.width ?? STATUS_POPOVER_WIDTH),
-    240,
-    Math.max(240, workArea.width - margin * 2),
+    Math.min(240, availW),
+    availW,
   );
-  const height = clampBetween(
+  const desiredHeight = clampBetween(
     Math.round(params.height ?? STATUS_POPOVER_MAX_HEIGHT),
-    STATUS_POPOVER_MIN_HEIGHT,
-    Math.max(STATUS_POPOVER_MIN_HEIGHT, workArea.height - margin * 2),
+    1,
+    availH,
   );
 
   const anchor = params.anchorBounds;
-  const centeredX = Math.round(anchor.x + (anchor.width - width) / 2);
-  const minX = workArea.x + margin;
-  const maxX = Math.max(minX, workArea.x + workArea.width - width - margin);
-  const x = clampBetween(centeredX, minX, maxX);
+  const maxX = Math.max(minX, maxRight - width);
+  const centeredX = clampBetween(Math.round(anchor.x + (anchor.width - width) / 2), minX, maxX);
 
-  const belowY = Math.round(anchor.y + anchor.height + gap);
-  const aboveY = Math.round(anchor.y - height - gap);
-  const workAreaBottom = workArea.y + workArea.height;
-  const spaceBelow = workAreaBottom - margin - (anchor.y + anchor.height + gap);
-  const spaceAbove = anchor.y - gap - (workArea.y + margin);
-  const preferBelow = spaceBelow >= height || spaceBelow >= spaceAbove;
-  const minY = workArea.y + margin;
-  const maxY = Math.max(minY, workAreaBottom - height - margin);
-  const y = clampBetween(preferBelow ? belowY : aboveY, minY, maxY);
+  interface SlotCandidate {
+    x: number;
+    y: number;
+    height: number;
+    isBelow: boolean;
+  }
 
-  return { x, y, width, height };
+  const pickBestForX = (candX: number, avoidPad: number): SlotCandidate[] => {
+    const slots: Array<{ top: number; bottom: number; isBelow: boolean }> = [
+      { top: Math.max(minY, Math.round(anchor.y + anchor.height + gap)), bottom: maxBottom, isBelow: true },
+      { top: minY, bottom: Math.min(maxBottom, Math.round(anchor.y - gap)), isBelow: false },
+    ];
+    const results: SlotCandidate[] = [];
+    for (const slot of slots) {
+      if (slot.bottom <= slot.top) continue;
+      const horizOverlapAvoid = Boolean(
+        avoidRect
+        && candX < avoidRect.x + avoidRect.width + avoidPad
+        && candX + width > avoidRect.x - avoidPad,
+      );
+      const subIntervals = horizOverlapAvoid && avoidRect
+        ? subtractVerticalInterval(
+          slot.top,
+          slot.bottom,
+          avoidRect.y - avoidPad,
+          avoidRect.y + avoidRect.height + avoidPad,
+        )
+        : [{ top: slot.top, bottom: slot.bottom }];
+      for (const seg of subIntervals) {
+        const segH = seg.bottom - seg.top;
+        if (segH <= 0) continue;
+        const h = Math.min(desiredHeight, segH);
+        const y = slot.isBelow ? seg.top : seg.bottom - h;
+        results.push({ x: candX, y, height: h, isBelow: slot.isBelow });
+      }
+    }
+    return results;
+  };
+
+  for (const avoidPad of [gap, 0]) {
+    const centeredCandidates = pickBestForX(centeredX, avoidPad);
+    const fullHeightCentered = centeredCandidates.filter((c) => c.height >= desiredHeight);
+    if (fullHeightCentered.length > 0) {
+      const chosen = fullHeightCentered.find((c) => c.isBelow) ?? fullHeightCentered[0]!;
+      return { x: chosen.x, y: chosen.y, width, height: chosen.height };
+    }
+    if (centeredCandidates.length > 0) {
+      centeredCandidates.sort((a, b) => (b.height - a.height) || (a.isBelow === b.isBelow ? 0 : a.isBelow ? -1 : 1));
+      const bestCentered = centeredCandidates[0]!;
+      if (bestCentered.height >= Math.min(desiredHeight, 160) || !avoidRect) {
+        return { x: bestCentered.x, y: bestCentered.y, width, height: bestCentered.height };
+      }
+      const altXs = [
+        clampBetween(avoidRect.x - width - gap, minX, maxX),
+        clampBetween(avoidRect.x + avoidRect.width + gap, minX, maxX),
+      ];
+      let bestAlt = bestCentered;
+      for (const altX of altXs) {
+        for (const c of pickBestForX(altX, avoidPad)) {
+          if (c.height > bestAlt.height) {
+            bestAlt = c;
+          }
+        }
+      }
+      return { x: bestAlt.x, y: bestAlt.y, width, height: bestAlt.height };
+    }
+    if (avoidRect) {
+      const altXs = [
+        clampBetween(avoidRect.x - width - gap, minX, maxX),
+        clampBetween(avoidRect.x + avoidRect.width + gap, minX, maxX),
+      ];
+      const altCands: SlotCandidate[] = [];
+      for (const altX of altXs) {
+        altCands.push(...pickBestForX(altX, avoidPad));
+      }
+      if (altCands.length > 0) {
+        altCands.sort((a, b) => b.height - a.height);
+        const bestAlt = altCands[0]!;
+        return { x: bestAlt.x, y: bestAlt.y, width, height: bestAlt.height };
+      }
+    }
+  }
+
+  const belowH = Math.max(0, maxBottom - Math.max(minY, Math.round(anchor.y + anchor.height + gap)));
+  const aboveH = Math.max(0, Math.min(maxBottom, Math.round(anchor.y - gap)) - minY);
+  if (belowH >= aboveH && belowH > 0) {
+    const h = Math.min(desiredHeight, belowH);
+    return { x: centeredX, y: Math.max(minY, Math.round(anchor.y + anchor.height + gap)), width, height: h };
+  }
+  if (aboveH > 0) {
+    const h = Math.min(desiredHeight, aboveH);
+    return { x: centeredX, y: Math.min(maxBottom, Math.round(anchor.y - gap)) - h, width, height: h };
+  }
+  const h = Math.min(desiredHeight, availH);
+  return { x: centeredX, y: clampBetween(minY, minY, Math.max(minY, maxBottom - h)), width, height: h };
 }
 
 export function buildStatusPopoverPayload(params: {
@@ -253,23 +395,26 @@ export function buildStatusPopoverPayload(params: {
   const tasks: StatusPopoverTaskPayload[] = visibleItems.map((entry, idx) => {
     const task = entry.task;
     renderedTasks.push(task);
-    const sourceTag = task.brainLabel && task.brainLabel !== task.serverName
-      ? `${task.serverName} / ${task.brainLabel}`
-      : task.serverName;
+    const safeServer = sanitizeTaskField(task.serverName, 64) || sanitizeTaskField(task.serverId, 64);
+    const safeBrain = sanitizeTaskField(task.brainLabel, 48);
+    const sourceTag = safeBrain && safeBrain !== safeServer
+      ? (safeServer ? `${safeServer} / ${safeBrain}` : safeBrain)
+      : safeServer;
     const total = Math.max(0, task.checklistTotal);
     const useAudit = task.stage === 'in_audit' || (task.stage === 'passed' && task.checklistAudited > 0);
     const done = total > 0 ? Math.min(total, Math.max(0, useAudit ? task.checklistAudited : task.checklistImplemented)) : 0;
     const progressText = total > 0 ? `${done}/${total}` : '';
     const progressPct = total > 0 ? Math.round((done / total) * 100) : 0;
-    const cleanTitle = sanitizeTickerText(task.title.replace(/\btsk_[A-Za-z0-9_-]+\b/gu, ''), 120);
+    const cleanTitle = sanitizeTaskField(task.title, 120);
+    const stageLabel = formatTaskStageText(task, locale);
     return {
       index: idx,
       sourceTag: sanitizeTickerText(sourceTag, 64),
       stage: task.stage,
       dotKind: dotKindForTaskStage(task.stage),
-      stageLabel: formatTaskStageText(task, locale),
+      stageLabel,
       roundBadge: task.round > 1 && task.stage !== 'rework' ? `R${task.round}` : '',
-      title: cleanTitle || sourceTag,
+      title: cleanTitle || sourceTag || stageLabel,
       progressText,
       progressPct,
       needsAttention: task.needsAttention,
@@ -277,15 +422,23 @@ export function buildStatusPopoverPayload(params: {
   });
 
   const target = snapshot.target;
-  const recentMessages: StatusPopoverRecentPayload[] = formatted.recentItems.map((item) => ({
-    role: item.role,
-    roleLabel: item.role === 'assistant'
-      ? tPcApp(locale, 'statusTicker.role.assistant')
-      : tPcApp(locale, 'statusTicker.role.user'),
-    text: item.text,
-  }));
+  const recentMessages: StatusPopoverRecentPayload[] = formatted.recentItems
+    .map((item) => ({
+      role: item.role,
+      roleLabel: item.role === 'assistant'
+        ? tPcApp(locale, 'statusTicker.role.assistant')
+        : tPcApp(locale, 'statusTicker.role.user'),
+      text: sanitizeTaskField(item.text, 180),
+    }))
+    .filter((item) => item.text.length > 0);
 
-  const sessionName = target ? sanitizeTickerText(`${target.serverName} · ${target.label}`, 64) : '';
+  const safeTargetServer = target
+    ? sanitizeTaskField(target.serverName, 36) || sanitizeTaskField(target.serverId, 36)
+    : '';
+  const safeTargetLabel = target ? sanitizeTaskField(target.label, 36) : '';
+  const sessionName = target
+    ? sanitizeTickerText([safeTargetServer, safeTargetLabel].filter(Boolean).join(' · '), 64)
+    : '';
   const toggleKey = surface === 'darwin' ? 'menu.view.statusTickerMac' : 'menu.view.statusTickerWin';
 
   return {
@@ -301,7 +454,11 @@ export function buildStatusPopoverPayload(params: {
         ? tPcApp(locale, 'statusTicker.tray.moreTasks', { count: overflowCount })
         : '',
       hasSession: Boolean(target),
-      sessionHeader: target ? tPcApp(locale, 'statusTicker.tray.headerRecent', { session: sessionName }) : '',
+      sessionHeader: target
+        ? (sessionName
+          ? tPcApp(locale, 'statusTicker.tray.headerRecent', { session: sessionName })
+          : tPcApp(locale, 'statusTicker.standby'))
+        : '',
       sessionStateLabel: target ? formatSessionStateLabel(target.state, locale) : '',
       sessionDotKind: target ? dotKindForSessionState(target.state) : 'idle',
       recentMessages,
@@ -882,13 +1039,8 @@ export function createPcAppStatusPopover(deps: PcAppStatusPopoverDeps): PcAppSta
   };
 
   const handleNavigationAction = (rawUrl: string): void => {
-    if (!rawUrl.startsWith(STATUS_POPOVER_ACTION_ORIGIN)) return;
-    let parsed: URL;
-    try {
-      parsed = new URL(rawUrl);
-    } catch {
-      return;
-    }
+    const parsed = parseTrustedNavigationActionUrl(rawUrl, STATUS_POPOVER_ACTION_ORIGIN);
+    if (!parsed) return;
     if (parsed.pathname === '/close') {
       hideInternal('action');
       return;
@@ -928,6 +1080,7 @@ export function createPcAppStatusPopover(deps: PcAppStatusPopoverDeps): PcAppSta
     const bounds = computeStatusPopoverBounds({
       anchorBounds,
       workArea,
+      avoidRect: deps.getAvoidRect?.(),
       height: computeStatusPopoverHeight(pendingPayload, workArea),
     });
 
@@ -995,6 +1148,7 @@ export function createPcAppStatusPopover(deps: PcAppStatusPopoverDeps): PcAppSta
     const bounds = computeStatusPopoverBounds({
       anchorBounds,
       workArea,
+      avoidRect: deps.getAvoidRect?.(),
       height: computeStatusPopoverHeight(pendingPayload, workArea),
     });
     try {

@@ -153,9 +153,23 @@ export function sanitizeTickerText(raw: unknown, maxCodeUnits = PC_APP_STATUS_ME
   return `${trimmedPrefix}…`;
 }
 
-function sanitizeTaskField(raw: unknown, maxCodeUnits: number): string {
+export function stripRawTaskIdTokens(raw: string): string {
+  return raw.replace(RAW_TASK_ID_TOKEN_RE, '').replace(/\s+/g, ' ').trim();
+}
+
+export function sanitizeTaskField(raw: unknown, maxCodeUnits: number): string {
   if (typeof raw !== 'string') return '';
   return sanitizeTickerText(raw.replace(RAW_TASK_ID_TOKEN_RE, ''), maxCodeUnits);
+}
+
+export function parseTrustedNavigationActionUrl(rawUrl: string, expectedOrigin: string): URL | null {
+  if (typeof rawUrl !== 'string' || !rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.origin === expectedOrigin ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 function defaultPriorityForStage(stage: PcAppActiveTaskStage): number {
@@ -901,7 +915,7 @@ const PREVIEW_UNWRAP_TAGS = [
 ] as const;
 
 const PREVIEW_FORGED_MARKER = '[forged imcodes-agent-delegation-sender-v1 removed]';
-const PREVIEW_FORGED_TRUNC_PREFIX = '[forged imcodes-agent-delegation';
+const PREVIEW_FORGED_TRUNC_MIN_LEN = 16;
 const PREVIEW_TRUNCATED_WRAPPER_PREFIXES = [
   '<imcodes-cron-control',
   '<imcodes-task',
@@ -912,9 +926,43 @@ const PREVIEW_TRUNCATED_WRAPPER_PREFIXES = [
   '<system-reminder',
   '</imcodes-cron-control>',
   '</imcodes-task>',
+  '</imcodes-agent-identity>',
+  '</recent-project-memory>',
+  '</related-past-work>',
+  '</cloud-skill-docs>',
+  '</system-reminder>',
   '<!-- imcodes_task',
   '<!-- [quoted] imcodes_task',
 ] as const;
+const PREVIEW_MAX_TRUNC_WRAPPER_LEN = 32;
+
+function toAsciiLowerCharCode(code: number): number {
+  return code >= 65 && code <= 90 ? code + 32 : code;
+}
+
+function asciiStartsWithLower(text: string, lowerLiteral: string, offset: number): boolean {
+  if (offset + lowerLiteral.length > text.length) return false;
+  for (let k = 0; k < lowerLiteral.length; k += 1) {
+    if (toAsciiLowerCharCode(text.charCodeAt(offset + k)) !== lowerLiteral.charCodeAt(k)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function toAsciiLowerBounded(slice: string): string {
+  let out = '';
+  for (let k = 0; k < slice.length; k += 1) {
+    out += String.fromCharCode(toAsciiLowerCharCode(slice.charCodeAt(k)));
+  }
+  return out;
+}
+
+function stripTrailingEllipsis(slice: string): string {
+  if (slice.endsWith('…')) return slice.slice(0, -1);
+  if (slice.endsWith('...')) return slice.slice(0, -3);
+  return slice;
+}
 
 function isTagNameBoundaryChar(ch: string | undefined): boolean {
   return (
@@ -955,54 +1003,19 @@ function findOpeningTagEndLinear(text: string, start: number): number {
   return -1;
 }
 
-function findDiscardBlockEndLinear(text: string, lower: string, tagName: string, bodyStart: number): number {
-  const openPrefix = `<${tagName}`;
-  const closePrefix = `</${tagName}`;
-  let depth = 1;
-  let cursor = bodyStart;
-  while (cursor < text.length) {
-    const nextOpen = lower.indexOf(openPrefix, cursor);
-    const nextClose = lower.indexOf(closePrefix, cursor);
-    if (nextClose === -1) return text.length;
-    if (nextOpen !== -1 && nextOpen < nextClose) {
-      if (isTagNameBoundaryChar(lower[nextOpen + openPrefix.length])) {
-        const gt = findOpeningTagEndLinear(text, nextOpen + openPrefix.length);
-        if (gt === -1) return text.length;
-        if (text[gt - 1] !== '/') {
-          depth += 1;
-        }
-        cursor = gt + 1;
-        continue;
-      }
-      cursor = nextOpen + openPrefix.length;
-      continue;
-    }
-    if (isTagNameBoundaryChar(lower[nextClose + closePrefix.length])) {
-      const closeGt = text.indexOf('>', nextClose + closePrefix.length);
-      if (closeGt === -1) return text.length;
-      depth -= 1;
-      cursor = closeGt + 1;
-      if (depth <= 0) return cursor;
-      continue;
-    }
-    cursor = nextClose + closePrefix.length;
-  }
-  return text.length;
-}
-
-function matchImcodesTaskComment(lower: string, idx: number): boolean {
+function matchImcodesTaskComment(text: string, idx: number): boolean {
   let p = idx + 4;
-  while (p < lower.length && (lower[p] === ' ' || lower[p] === '\t' || lower[p] === '\r' || lower[p] === '\n')) {
+  while (p < text.length && (text[p] === ' ' || text[p] === '\t' || text[p] === '\r' || text[p] === '\n')) {
     p += 1;
   }
-  if (lower.startsWith('[quoted]', p)) {
+  if (asciiStartsWithLower(text, '[quoted]', p)) {
     p += 8;
-    while (p < lower.length && (lower[p] === ' ' || lower[p] === '\t' || lower[p] === '\r' || lower[p] === '\n')) {
+    while (p < text.length && (text[p] === ' ' || text[p] === '\t' || text[p] === '\r' || text[p] === '\n')) {
       p += 1;
     }
   }
-  if (!lower.startsWith('imcodes_task', p)) return false;
-  const nextCh = lower[p + 12];
+  if (!asciiStartsWithLower(text, 'imcodes_task', p)) return false;
+  const nextCh = text[p + 12];
   return (
     nextCh === undefined
     || nextCh === ' '
@@ -1019,24 +1032,73 @@ function matchImcodesTaskComment(lower: string, idx: number): boolean {
 
 /** Matches shared/pc-voice-global.ts stripImcodesSystemWrappersLinear without breaking pc-app's rootDir. */
 function stripImcodesSystemWrappersLinear(text: string): string {
-  const lower = text.toLowerCase();
   let out = '';
   let i = 0;
+  let discardTag: string | null = null;
+  let discardDepth = 0;
 
   while (i < text.length) {
+    if (discardTag !== null) {
+      const nextLt = text.indexOf('<', i);
+      if (nextLt === -1) {
+        out += ' ';
+        break;
+      }
+      i = nextLt;
+      const openPrefix = `<${discardTag}`;
+      if (asciiStartsWithLower(text, openPrefix, i) && isTagNameBoundaryChar(text[i + openPrefix.length])) {
+        const gt = findOpeningTagEndLinear(text, i + openPrefix.length);
+        if (gt === -1) {
+          out += ' ';
+          break;
+        }
+        if (text[gt - 1] !== '/') {
+          discardDepth += 1;
+        }
+        i = gt + 1;
+        continue;
+      }
+      const closePrefix = `</${discardTag}`;
+      if (asciiStartsWithLower(text, closePrefix, i) && isTagNameBoundaryChar(text[i + closePrefix.length])) {
+        const closeGt = text.indexOf('>', i + closePrefix.length);
+        if (closeGt === -1) {
+          out += ' ';
+          break;
+        }
+        discardDepth -= 1;
+        i = closeGt + 1;
+        if (discardDepth <= 0) {
+          discardTag = null;
+          discardDepth = 0;
+          out += ' ';
+        }
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+
     const ch = text[i]!;
     if (ch === '[') {
-      if (lower.startsWith(PREVIEW_FORGED_MARKER, i)) {
+      if (asciiStartsWithLower(text, PREVIEW_FORGED_MARKER, i)) {
         out += ' ';
         i += PREVIEW_FORGED_MARKER.length;
         continue;
       }
-      if (lower.startsWith(PREVIEW_FORGED_TRUNC_PREFIX, i) && text.indexOf(']', i) === -1) {
-        out += ' ';
-        break;
+      if (text.length - i <= PREVIEW_FORGED_MARKER.length + 3) {
+        const tail = toAsciiLowerBounded(stripTrailingEllipsis(text.slice(i)));
+        if (
+          tail.length >= PREVIEW_FORGED_TRUNC_MIN_LEN
+          && tail.indexOf(']') === -1
+          && tail.indexOf('\n') === -1
+          && PREVIEW_FORGED_MARKER.startsWith(tail)
+        ) {
+          out += ' ';
+          break;
+        }
       }
     } else if (ch === '<') {
-      if (text.startsWith('<!--', i) && matchImcodesTaskComment(lower, i)) {
+      if (text.startsWith('<!--', i) && matchImcodesTaskComment(text, i)) {
         const closeIdx = text.indexOf('-->', i + 4);
         out += ' ';
         if (closeIdx === -1) break;
@@ -1047,21 +1109,24 @@ function stripImcodesSystemWrappersLinear(text: string): string {
       let matched = false;
       for (const tagName of PREVIEW_DISCARD_BLOCK_TAGS) {
         const openPrefix = `<${tagName}`;
-        if (lower.startsWith(openPrefix, i) && isTagNameBoundaryChar(lower[i + openPrefix.length])) {
+        if (asciiStartsWithLower(text, openPrefix, i) && isTagNameBoundaryChar(text[i + openPrefix.length])) {
           const gtIdx = findOpeningTagEndLinear(text, i + openPrefix.length);
-          out += ' ';
           if (gtIdx === -1) {
+            out += ' ';
             i = text.length;
           } else if (text[gtIdx - 1] === '/') {
+            out += ' ';
             i = gtIdx + 1;
           } else {
-            i = findDiscardBlockEndLinear(text, lower, tagName, gtIdx + 1);
+            discardTag = tagName;
+            discardDepth = 1;
+            i = gtIdx + 1;
           }
           matched = true;
           break;
         }
         const closePrefix = `</${tagName}`;
-        if (lower.startsWith(closePrefix, i) && isTagNameBoundaryChar(lower[i + closePrefix.length])) {
+        if (asciiStartsWithLower(text, closePrefix, i) && isTagNameBoundaryChar(text[i + closePrefix.length])) {
           const closeGt = text.indexOf('>', i + closePrefix.length);
           out += ' ';
           i = closeGt === -1 ? text.length : closeGt + 1;
@@ -1073,7 +1138,7 @@ function stripImcodesSystemWrappersLinear(text: string): string {
 
       for (const tagName of PREVIEW_UNWRAP_TAGS) {
         const openPrefix = `<${tagName}`;
-        if (lower.startsWith(openPrefix, i) && isTagNameBoundaryChar(lower[i + openPrefix.length])) {
+        if (asciiStartsWithLower(text, openPrefix, i) && isTagNameBoundaryChar(text[i + openPrefix.length])) {
           const gtIdx = findOpeningTagEndLinear(text, i + openPrefix.length);
           out += ' ';
           i = gtIdx === -1 ? text.length : gtIdx + 1;
@@ -1081,7 +1146,7 @@ function stripImcodesSystemWrappersLinear(text: string): string {
           break;
         }
         const closePrefix = `</${tagName}`;
-        if (lower.startsWith(closePrefix, i) && isTagNameBoundaryChar(lower[i + closePrefix.length])) {
+        if (asciiStartsWithLower(text, closePrefix, i) && isTagNameBoundaryChar(text[i + closePrefix.length])) {
           const closeGt = text.indexOf('>', i + closePrefix.length);
           out += ' ';
           i = closeGt === -1 ? text.length : closeGt + 1;
@@ -1091,9 +1156,14 @@ function stripImcodesSystemWrappersLinear(text: string): string {
       }
       if (matched) continue;
 
-      if (text.length - i >= 6 && text.indexOf('>', i) === -1 && text.indexOf('\n', i) === -1) {
-        const tail = lower.slice(i);
-        if (PREVIEW_TRUNCATED_WRAPPER_PREFIXES.some((prefix) => prefix.startsWith(tail))) {
+      if (text.length - i <= PREVIEW_MAX_TRUNC_WRAPPER_LEN + 3) {
+        const tail = toAsciiLowerBounded(stripTrailingEllipsis(text.slice(i)));
+        if (
+          tail.length >= 6
+          && tail.indexOf('>') === -1
+          && tail.indexOf('\n') === -1
+          && PREVIEW_TRUNCATED_WRAPPER_PREFIXES.some((prefix) => prefix.startsWith(tail))
+        ) {
           out += ' ';
           break;
         }
@@ -1391,13 +1461,21 @@ export function formatPcAppStatusSnapshot(
   const recentItems = (target?.recentMessages ?? [])
     .map((msg) => ({
       role: msg.role,
-      text: sanitizeTickerText(
+      text: sanitizeTaskField(
         extractCleanMessagePreviewText(msg.text, PC_APP_STATUS_MESSAGE_MAX_CHARS),
         PC_APP_STATUS_MESSAGE_MAX_CHARS,
       ),
     }))
     .filter((item) => item.text.length > 0)
     .slice(-3);
+
+  const safeTargetServer = target
+    ? sanitizeTaskField(target.serverName, PC_APP_STATUS_SERVER_NAME_MAX_CHARS)
+      || sanitizeTaskField(target.serverId, PC_APP_STATUS_SERVER_NAME_MAX_CHARS)
+    : '';
+  const safeTargetLabel = target ? sanitizeTaskField(target.label, PC_APP_STATUS_LABEL_MAX_CHARS) : '';
+  const safeTargetTag = [safeTargetServer, safeTargetLabel].filter(Boolean).join('/');
+  const targetSourceTag = safeTargetTag ? `[${safeTargetTag}]` : '';
 
   if (activeTasks.length > 0) {
     const countPrefix = activeTasks.length === 1
@@ -1410,18 +1488,25 @@ export function formatPcAppStatusSnapshot(
     for (const task of activeTasks) {
       const stageText = formatTaskStageText(task, locale);
       const progress = formatTaskChecklistProgress(task);
-      const sourceTag = task.brainLabel && task.brainLabel !== task.serverName
-        ? `[${task.serverName}/${task.brainLabel}]`
-        : `[${task.serverName}]`;
-      const compactTitle = truncateByDisplayColumns(task.title, PC_APP_STATUS_TICKER_ITEM_TITLE_MAX_COLS);
+      const safeServer = sanitizeTaskField(task.serverName, PC_APP_STATUS_SERVER_NAME_MAX_CHARS)
+        || sanitizeTaskField(task.serverId, PC_APP_STATUS_SERVER_NAME_MAX_CHARS);
+      const safeBrain = sanitizeTaskField(task.brainLabel, PC_APP_STATUS_LABEL_MAX_CHARS);
+      const safeTitle = sanitizeTaskField(task.title, PC_APP_STATUS_TITLE_MAX_CHARS) || safeBrain || safeServer;
+      const sourceTag = safeBrain && safeBrain !== safeServer
+        ? `[${safeServer}/${safeBrain}]`
+        : safeServer
+          ? `[${safeServer}]`
+          : '';
+      const compactTitle = truncateByDisplayColumns(safeTitle, PC_APP_STATUS_TICKER_ITEM_TITLE_MAX_COLS);
       const compactStatus = progress ? `${stageText} ${progress}` : stageText;
-      const tickerSeg = `${sourceTag} ${compactTitle}·${compactStatus}`;
+      const tickerSeg = sourceTag ? `${sourceTag} ${compactTitle}·${compactStatus}` : `${compactTitle}·${compactStatus}`;
       tickerSegments.push(tickerSeg);
 
-      const menuTitle = truncateByDisplayColumns(task.title, PC_APP_STATUS_MENU_TITLE_MAX_COLS);
+      const menuTitle = truncateByDisplayColumns(safeTitle, PC_APP_STATUS_MENU_TITLE_MAX_COLS);
+      const baseLabel = sourceTag ? `${sourceTag} ${menuTitle}` : menuTitle;
       const menuLabel = progress
-        ? `${sourceTag} ${menuTitle} · ${stageText} (${progress})`
-        : `${sourceTag} ${menuTitle} · ${stageText}`;
+        ? `${baseLabel} · ${stageText} (${progress})`
+        : `${baseLabel} · ${stageText}`;
       taskItems.push({ label: menuLabel, task });
     }
 
@@ -1452,12 +1537,12 @@ export function formatPcAppStatusSnapshot(
     const roleLabel = latest.role === 'assistant'
       ? tPcApp(locale, 'statusTicker.role.assistant')
       : tPcApp(locale, 'statusTicker.role.user');
-    const sourceTag = `[${target.serverName}/${target.label}]`;
     const stateLabel = formatSessionStateLabel(target.state, locale);
-    const tickerText = `${sourceTag} ${stateLabel} · ${roleLabel}: ${latest.text}`;
+    const headerPrefix = targetSourceTag ? `${targetSourceTag} ${stateLabel}` : stateLabel;
+    const tickerText = `${headerPrefix} · ${roleLabel}: ${latest.text}`;
     const tooltipLines = [
       countsSummary,
-      `${sourceTag} ${stateLabel}`,
+      headerPrefix,
       ...recentItems.map((item) => {
         const prefix = item.role === 'assistant'
           ? tPcApp(locale, 'statusTicker.role.assistant')
@@ -1481,7 +1566,7 @@ export function formatPcAppStatusSnapshot(
   }
 
   const standbyText = target
-    ? `[${target.serverName}/${target.label}] ${formatSessionStateLabel(target.state, locale)}`
+    ? (targetSourceTag ? `${targetSourceTag} ${formatSessionStateLabel(target.state, locale)}` : formatSessionStateLabel(target.state, locale))
     : tPcApp(locale, 'statusTicker.standby');
 
   return {

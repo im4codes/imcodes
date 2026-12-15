@@ -1805,4 +1805,188 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     expect(pillScripts[0]).toContain('__imcodesStatusPillUpdate');
     pill.dispose();
   });
+
+  it('closes all P0 classes: Unicode UTF-16 offset & ellipsis truncation, paired nested O(n), avoidRect + tiny workArea bounds, full tsk_ scrubbing, and exact origin matching', () => {
+    // 1. Unicode İ expansion + ellipsis-cut wrappers + JSON parity between shared and pc-app
+    const unicodeCases: Array<[string, string]> = [
+      ['İ <imcodes-cron-control {"contractRef":"one"}>检查</imcodes-cron-control>', 'İ 检查'],
+      ['İ <system-reminder>secret</system-reminder> Hi', 'İ Hi'],
+      ['İ [forged imcodes-agent-delegation-sender-v1 removed] 正文', 'İ 正文'],
+      ['请检查 <imcodes-cron-…', '请检查'],
+      ['请检查 <imcodes-cron-...', '请检查'],
+      ['</imcodes-task…', ''],
+      ['<!-- IMCODES_TAS…', ''],
+    ];
+    for (const [raw, expected] of unicodeCases) {
+      expect(extractCleanMessagePreviewText(raw)).toBe(expected);
+      expect(SHARED_EXTRACT_CLEAN(raw)).toBe(expected);
+    }
+
+    // 2. Paired deep nested <system-reminder> (280KB+) & plain '<' / '[' remain O(n)
+    const deepNested280k = `${'<system-reminder>'.repeat(8000)}hidden${'</system-reminder>'.repeat(8000)}可见`;
+    const plainLtAndBrackets = `${'<tag '.repeat(25000)} ${'['.repeat(25000)}ok`;
+    const perfStart = performance.now();
+    expect(extractCleanMessagePreviewText(deepNested280k)).toBe('可见');
+    expect(SHARED_EXTRACT_CLEAN(deepNested280k)).toBe('可见');
+    expect(extractCleanMessagePreviewText(plainLtAndBrackets, Number.POSITIVE_INFINITY).endsWith('ok')).toBe(true);
+    expect(performance.now() - perfStart).toBeLessThan(150);
+
+    // 3a. Popover geometry avoids both anchor AND bottom voice overlay avoidRect (1280x800, 25 tasks)
+    const avoidVoiceRect = { x: 468, y: 704, width: 344, height: 68 };
+    const anchorCenter = { x: 458, y: 320, width: 364, height: 34 };
+    const avoidedBounds = computeStatusPopoverBounds({
+      anchorBounds: anchorCenter,
+      workArea: { x: 0, y: 0, width: 1280, height: 800 },
+      avoidRect: avoidVoiceRect,
+      width: STATUS_POPOVER_WIDTH,
+      height: STATUS_POPOVER_MAX_HEIGHT,
+    });
+    expect(avoidedBounds.x).toBeGreaterThanOrEqual(0);
+    expect(avoidedBounds.y).toBeGreaterThanOrEqual(0);
+    expect(avoidedBounds.x + avoidedBounds.width).toBeLessThanOrEqual(1280);
+    expect(avoidedBounds.y + avoidedBounds.height).toBeLessThanOrEqual(800);
+    const overlapsAnchor =
+      avoidedBounds.x < anchorCenter.x + anchorCenter.width
+      && avoidedBounds.x + avoidedBounds.width > anchorCenter.x
+      && avoidedBounds.y < anchorCenter.y + anchorCenter.height
+      && avoidedBounds.y + avoidedBounds.height > anchorCenter.y;
+    const overlapsVoice =
+      avoidedBounds.x < avoidVoiceRect.x + avoidVoiceRect.width
+      && avoidedBounds.x + avoidedBounds.width > avoidVoiceRect.x
+      && avoidedBounds.y < avoidVoiceRect.y + avoidVoiceRect.height
+      && avoidedBounds.y + avoidedBounds.height > avoidVoiceRect.y;
+    expect(overlapsAnchor).toBe(false);
+    expect(overlapsVoice).toBe(false);
+
+    // 3b. Tiny workArea (240x216 at 500,30) never overflows workArea
+    const tinyWorkArea = { x: 500, y: 30, width: 240, height: 216 };
+    const tinyBounds = computeStatusPopoverBounds({
+      anchorBounds: { x: 500, y: 30, width: 120, height: 24 },
+      workArea: tinyWorkArea,
+      width: STATUS_POPOVER_WIDTH,
+      height: STATUS_POPOVER_MAX_HEIGHT,
+    });
+    expect(tinyBounds.x).toBeGreaterThanOrEqual(tinyWorkArea.x);
+    expect(tinyBounds.y).toBeGreaterThanOrEqual(tinyWorkArea.y);
+    expect(tinyBounds.x + tinyBounds.width).toBeLessThanOrEqual(tinyWorkArea.x + tinyWorkArea.width);
+    expect(tinyBounds.y + tinyBounds.height).toBeLessThanOrEqual(tinyWorkArea.y + tinyWorkArea.height);
+
+    // 3c. winStatusPill.setAvoidRect() repositions an ALREADY-OPEN popover dynamically
+    const store = new PcAppStatusTickerStore(tempDir, 'avoid-live.json');
+    const pillWc = new EventEmitter();
+    let pillBounds = { x: 458, y: 320, width: WIN_STATUS_PILL_WIDTH, height: WIN_STATUS_PILL_HEIGHT };
+    const popWc = new EventEmitter();
+    let popBounds = { x: 0, y: 0, width: 0, height: 0 };
+    let popFocusMain = 0;
+    let popEnabledCalls = 0;
+
+    const pill = createPcAppWinStatusPill({
+      platform: 'win32',
+      store,
+      getLocale: () => 'en',
+      getWorkArea: () => ({ x: 0, y: 0, width: 1280, height: 800 }),
+      createWindow: () => ({
+        loadURL: () => {},
+        showInactive: () => {},
+        hide: () => {},
+        destroy: () => {},
+        isDestroyed: () => false,
+        getBounds: () => pillBounds,
+        setBounds: (b) => { pillBounds = b; },
+        webContents: {
+          isLoading: () => false,
+          once: (_e, fn) => fn(),
+          on: (e, fn) => { pillWc.on(e, fn); },
+          executeJavaScript: async () => undefined,
+        },
+      }),
+      createPopoverWindow: (opts) => {
+        popBounds = { x: opts.x, y: opts.y, width: opts.width, height: opts.height };
+        return {
+          loadURL: () => {},
+          show: () => {},
+          hide: () => {},
+          destroy: () => {},
+          isDestroyed: () => false,
+          isVisible: () => true,
+          getBounds: () => popBounds,
+          setBounds: (b) => { popBounds = b; },
+          webContents: {
+            isLoading: () => false,
+            on: (e, fn) => { popWc.on(e, fn); },
+            executeJavaScript: async () => undefined,
+          },
+        };
+      },
+      onFocusMainWindow: () => { popFocusMain += 1; },
+      onEnabledChanged: () => { popEnabledCalls += 1; },
+    });
+
+    pill.start();
+    const tasks25 = Array.from({ length: 25 }, (_, i) => makeTask({ title: `Task ${i}` }));
+    pill.setSnapshot({ activeTasks: tasks25, target: null });
+    pillWc.emit('will-navigate', { preventDefault: () => {} }, `${WIN_STATUS_PILL_ACTION_ORIGIN}/popover`);
+    expect(popBounds.height).toBe(432);
+    pill.setAvoidRect(avoidVoiceRect);
+    expect(popBounds.height).toBe(338);
+    const dynamicOverlapVoice =
+      popBounds.x < avoidVoiceRect.x + avoidVoiceRect.width
+      && popBounds.x + popBounds.width > avoidVoiceRect.x
+      && popBounds.y < avoidVoiceRect.y + avoidVoiceRect.height
+      && popBounds.y + popBounds.height > avoidVoiceRect.y;
+    expect(dynamicOverlapVoice).toBe(false);
+    expect(popBounds.y).toBeGreaterThanOrEqual(0);
+    expect(popBounds.y + popBounds.height).toBeLessThanOrEqual(800);
+
+    // 4. Scrub raw tsk_ IDs across recentMessages, sessionHeader, sourceTag, and pure-ID lines
+    const scrubbed = buildStatusPopoverPayload({
+      locale: 'zh-CN',
+      surface: 'win32',
+      enabled: true,
+      snapshot: {
+        activeTasks: [makeTask({ serverName: 'srv tsk_srv1', brainLabel: 'Ag tsk_brn2', title: '正在处理 tsk_title3' })],
+        target: {
+          serverId: 'tsk_sid4',
+          serverName: 'mini tsk_srv5',
+          label: 'Brain tsk_lbl6',
+          sessionName: 'deck_app_brain',
+          state: 'running',
+          recentMessages: [
+            { role: 'user', text: 'tsk_12345', ts: 1 },
+            { role: 'assistant', text: '正在处理 tsk_12345', ts: 2 },
+            { role: 'user', text: 'tsk_only_line\n\ntsk_second_id', ts: 3 },
+          ],
+        },
+      },
+    });
+    expect(JSON.stringify(scrubbed.payload)).not.toContain('tsk_');
+    expect(scrubbed.payload.recentMessages).toEqual([{ role: 'assistant', roleLabel: 'AI', text: '正在处理' }]);
+    expect(scrubbed.payload.sessionHeader).toContain('mini · Brain');
+    expect(scrubbed.payload.tasks[0]?.sourceTag).toBe('srv / Ag');
+    expect(scrubbed.payload.tasks[0]?.title).toBe('正在处理');
+
+    // 5. Prefix-spoofed origins MUST NOT dispatch any local actions on either pill or popover
+    const spoofedUrls = [
+      `${WIN_STATUS_PILL_ACTION_ORIGIN}.evil.com/focus`,
+      `${WIN_STATUS_PILL_ACTION_ORIGIN}:8443/close`,
+      `${WIN_STATUS_PILL_ACTION_ORIGIN}.attacker.test/popover`,
+      `${STATUS_POPOVER_ACTION_ORIGIN}.evil.com/focus-main`,
+      `${STATUS_POPOVER_ACTION_ORIGIN}:8443/focus-task?index=0`,
+      `${STATUS_POPOVER_ACTION_ORIGIN}.attacker.test/toggle-enabled?enabled=0`,
+    ];
+    for (const url of spoofedUrls) {
+      let prevented = false;
+      const ev = { preventDefault: () => { prevented = true; } };
+      if (url.includes('pill')) {
+        pillWc.emit('will-navigate', ev, url);
+      } else {
+        popWc.emit('will-navigate', ev, url);
+      }
+      expect(prevented).toBe(true);
+    }
+    expect(popFocusMain).toBe(0);
+    expect(popEnabledCalls).toBe(0);
+    expect(pill.isEnabled()).toBe(true);
+    pill.dispose();
+  });
 });

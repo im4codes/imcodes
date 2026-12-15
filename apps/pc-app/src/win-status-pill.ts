@@ -10,6 +10,7 @@ import {
   clampWinStatusPillPosition,
   defaultWinStatusPillPosition,
   formatPcAppStatusSnapshot,
+  parseTrustedNavigationActionUrl,
   resolveNonOverlappingWinPillPosition,
   type PcAppActiveTaskSummary,
   type PcAppDesktopStatusSnapshot,
@@ -443,6 +444,7 @@ export function createPcAppWinStatusPill(
         iconPath: deps.iconPath,
         getLocale: () => currentLocale,
         getWorkArea: deps.getWorkArea,
+        getAvoidRect: () => avoidRect,
         createWindow: deps.createPopoverWindow!,
         onFocusMainWindow: deps.onFocusMainWindow,
         onFocusTask: deps.onFocusTask,
@@ -518,13 +520,8 @@ export function createPcAppWinStatusPill(
   };
 
   const handleNavigationAction = (rawUrl: string): void => {
-    if (!rawUrl.startsWith(WIN_STATUS_PILL_ACTION_ORIGIN)) return;
-    let parsed: URL;
-    try {
-      parsed = new URL(rawUrl);
-    } catch {
-      return;
-    }
+    const parsed = parseTrustedNavigationActionUrl(rawUrl, WIN_STATUS_PILL_ACTION_ORIGIN);
+    if (!parsed) return;
     if (parsed.pathname === '/focus') {
       popover?.hide();
       deps.onFocusMainWindow();
