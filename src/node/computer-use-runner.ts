@@ -432,13 +432,21 @@ class OpenComputerUseMcpClient {
     private readonly resourceOwner: SessionResourceOwner | null,
   ) {}
 
-  async callTool(tool: string, args: Record<string, unknown>, timeoutMs: number): Promise<unknown> {
-    await this.ensureStarted();
+  async callTool(
+    tool: string,
+    args: Record<string, unknown>,
+    deadlineMsOrTimeout: number,
+    isAbsoluteDeadline = false,
+  ): Promise<unknown> {
+    const deadlineMs = isAbsoluteDeadline ? deadlineMsOrTimeout : (Date.now() + deadlineMsOrTimeout);
+    remainingMsOrThrow(deadlineMs, 'open_computer_use_mcp_timeout:tools/call');
+    await this.ensureStarted(deadlineMs);
+    const rem = remainingMsOrThrow(deadlineMs, 'open_computer_use_mcp_timeout:tools/call');
     const helperTool = helperToolName(tool);
     return await this.request('tools/call', {
       name: helperTool,
       arguments: openComputerUseMcpToolArgs(helperTool, args),
-    }, timeoutMs);
+    }, rem);
   }
 
   async close(): Promise<void> {
@@ -451,16 +459,32 @@ class OpenComputerUseMcpClient {
     this.buffer = '';
   }
 
-  private async ensureStarted(): Promise<void> {
+  private async ensureStarted(deadlineMs: number): Promise<void> {
     if (this.child && !this.child.killed && this.child.exitCode === null) return;
-    if (this.starting) return this.starting;
-    this.starting = this.start();
-    try { await this.starting; } finally { this.starting = null; }
+    if (!this.starting) {
+      this.starting = this.start(deadlineMs).finally(() => {
+        this.starting = null;
+      });
+    }
+    const rem = remainingMsOrThrow(deadlineMs, 'open_computer_use_mcp_timeout:initialize');
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        this.starting,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('open_computer_use_mcp_timeout:initialize')), rem);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
-  private async start(): Promise<void> {
+  private async start(deadlineMs: number): Promise<void> {
     await this.close();
     await verifyOpenComputerUseBinaryForLaunch(this.binary);
+    remainingMsOrThrow(deadlineMs, 'open_computer_use_mcp_timeout:initialize');
     let env: NodeJS.ProcessEnv = process.env;
     let spawnUid: number | undefined;
     let spawnGid: number | undefined;
@@ -481,6 +505,7 @@ class OpenComputerUseMcpClient {
       }
     }
 
+    remainingMsOrThrow(deadlineMs, 'open_computer_use_mcp_timeout:initialize');
     const child = spawn(this.binary, ['mcp'], {
       windowsHide: true,
       env,
@@ -490,38 +515,39 @@ class OpenComputerUseMcpClient {
       ...(spawnCwd ? { cwd: spawnCwd } : {}),
     });
     this.child = child;
-    if (this.resourceOwner && child.pid) {
-      try {
+    try {
+      if (this.resourceOwner && child.pid) {
         this.resourceId = await registerMcpProcessResource(this.resourceOwner, child.pid, true, 'computer-use-mcp');
-      } catch (error) {
-        child.kill();
-        this.child = null;
-        throw error;
       }
+      child.stdout.setEncoding('utf8');
+      child.stderr.setEncoding('utf8');
+      child.stdout.on('data', (chunk) => this.onStdout(String(chunk)));
+      child.stderr.on('data', () => {});
+      child.on('error', (error) => {
+        if (this.child === child) this.child = null;
+        void this.releaseResource();
+        this.rejectAll(error instanceof Error ? error : new Error(String(error)));
+      });
+      child.on('exit', (code, signal) => {
+        if (this.child === child) this.child = null;
+        void this.releaseResource();
+        this.rejectAll(new Error(`open_computer_use_mcp_exited:${code ?? signal ?? 'unknown'}`));
+      });
+      const initTimeout = Math.min(10_000, remainingMsOrThrow(deadlineMs, 'open_computer_use_mcp_timeout:initialize'));
+      await this.request('initialize', {
+        protocolVersion: '2025-03-26',
+        capabilities: {},
+        clientInfo: { name: 'imcodes-controlled-node', version: '0.1.0' },
+      }, initTimeout);
+      this.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    } catch (error) {
+      await this.close().catch(() => {});
+      throw error;
     }
-    child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
-    child.stdout.on('data', (chunk) => this.onStdout(String(chunk)));
-    child.stderr.on('data', () => {});
-    child.on('error', (error) => {
-      if (this.child === child) this.child = null;
-      void this.releaseResource();
-      this.rejectAll(error instanceof Error ? error : new Error(String(error)));
-    });
-    child.on('exit', (code, signal) => {
-      if (this.child === child) this.child = null;
-      void this.releaseResource();
-      this.rejectAll(new Error(`open_computer_use_mcp_exited:${code ?? signal ?? 'unknown'}`));
-    });
-    await this.request('initialize', {
-      protocolVersion: '2025-03-26',
-      capabilities: {},
-      clientInfo: { name: 'imcodes-controlled-node', version: '0.1.0' },
-    }, 10_000);
-    this.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
   }
 
   private request(method: string, params: unknown, timeoutMs: number): Promise<unknown> {
+    if (timeoutMs <= 0) return Promise.reject(new Error(`open_computer_use_mcp_timeout:${method}`));
     const child = this.child;
     if (!child || child.killed || child.exitCode !== null) return Promise.reject(new Error('open_computer_use_mcp_not_running'));
     const id = this.nextId++;
@@ -651,19 +677,15 @@ async function callOpenComputerUseMcpTool(
 ): Promise<unknown> {
   if (owner) ensureComputerUseExpirySweep();
   const deadlineMs = options?.deadlineMs ?? (Date.now() + timeoutMs);
-  const rem0 = deadlineMs - Date.now();
-  if (rem0 <= 0) throw new Error('open_computer_use_mcp_timeout');
+  remainingMsOrThrow(deadlineMs, 'open_computer_use_mcp_timeout');
   const client = await openComputerUseMcpClient(owner);
-  const rem1 = deadlineMs - Date.now();
-  if (rem1 <= 0) throw new Error('open_computer_use_mcp_timeout');
-  const result = await client.callTool(tool, args, rem1);
+  remainingMsOrThrow(deadlineMs, 'open_computer_use_mcp_timeout');
+  const result = await client.callTool(tool, args, deadlineMs, true);
   if (!options?.skipNoAppStateRetry && isActionTool(tool) && typeof args.app === 'string' && args.app.trim() && isNoAppStateError(result)) {
-    const rem2 = deadlineMs - Date.now();
-    if (rem2 <= 0) throw new Error('open_computer_use_mcp_timeout');
-    await client.callTool('get_app_state', { app: args.app, text_limit: 1_000, max_tree_nodes: 1_500, max_tree_depth: 80 }, rem2);
-    const rem3 = deadlineMs - Date.now();
-    if (rem3 <= 0) throw new Error('open_computer_use_mcp_timeout');
-    return await client.callTool(tool, args, rem3);
+    remainingMsOrThrow(deadlineMs, 'open_computer_use_mcp_timeout');
+    await client.callTool('get_app_state', { app: args.app, text_limit: 1_000, max_tree_nodes: 1_500, max_tree_depth: 80 }, deadlineMs, true);
+    remainingMsOrThrow(deadlineMs, 'open_computer_use_mcp_timeout');
+    return await client.callTool(tool, args, deadlineMs, true);
   }
   return result;
 }
@@ -1518,14 +1540,14 @@ class CdpClient {
   private pending = new Map<number, CdpPending>();
   private eventWaiters: Array<{
     method: string;
-    resolve: (fired: boolean) => void;
-    reject: (error: Error) => void;
+    settle: (outcome: { status: 'fired' } | { status: 'timeout' } | { status: 'closed'; error: Error }) => void;
     timer: ReturnType<typeof setTimeout>;
   }> = [];
 
   constructor(private readonly endpoint: string) {}
 
   async connect(timeoutMs: number): Promise<void> {
+    if (timeoutMs <= 0) throw new Error('browser_cdp_connect_timeout');
     if (this.ws && this.ws.readyState === WebSocket.OPEN) return;
     await new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(this.endpoint);
@@ -1550,6 +1572,7 @@ class CdpClient {
   }
 
   call(method: string, params: Record<string, unknown> = {}, timeoutMs: number = 30_000): Promise<unknown> {
+    if (timeoutMs <= 0) return Promise.reject(new Error(`browser_cdp_timeout:${method}`));
     const ws = this.ws;
     if (!ws || ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error('browser_cdp_not_connected'));
     const id = this.nextId++;
@@ -1569,39 +1592,33 @@ class CdpClient {
     });
   }
 
-  waitForEvent(method: string, timeoutMs: number): { promise: Promise<boolean>; cancel: () => void } {
+  waitForEvent(
+    method: string,
+    timeoutMs: number,
+  ): { promise: Promise<{ status: 'fired' } | { status: 'timeout' } | { status: 'closed'; error: Error }>; cancel: () => void } {
     let cancelFn: () => void = () => {};
-    const promise = new Promise<boolean>((resolve, reject) => {
+    const promise = new Promise<{ status: 'fired' } | { status: 'timeout' } | { status: 'closed'; error: Error }>((resolve) => {
       let settled = false;
       const waiter = {
         method,
-        resolve: (fired: boolean) => {
+        settle: (outcome: { status: 'fired' } | { status: 'timeout' } | { status: 'closed'; error: Error }) => {
           if (settled) return;
           settled = true;
           clearTimeout(waiter.timer);
-          resolve(fired);
-        },
-        reject: (err: Error) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(waiter.timer);
-          reject(err);
+          resolve(outcome);
         },
         timer: setTimeout(() => {
           const idx = this.eventWaiters.indexOf(waiter);
           if (idx >= 0) this.eventWaiters.splice(idx, 1);
-          waiter.resolve(false);
+          waiter.settle({ status: 'timeout' });
         }, Math.max(1, timeoutMs)),
       };
       waiter.timer.unref?.();
       this.eventWaiters.push(waiter);
       cancelFn = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(waiter.timer);
         const idx = this.eventWaiters.indexOf(waiter);
         if (idx >= 0) this.eventWaiters.splice(idx, 1);
-        resolve(false);
+        waiter.settle({ status: 'timeout' });
       };
     });
     return { promise, cancel: cancelFn };
@@ -1628,7 +1645,7 @@ class CdpClient {
     if (message.method) {
       const waiters = this.eventWaiters.splice(0);
       for (const waiter of waiters) {
-        if (waiter.method === message.method) waiter.resolve(true);
+        if (waiter.method === message.method) waiter.settle({ status: 'fired' });
         else this.eventWaiters.push(waiter);
       }
     }
@@ -1641,8 +1658,7 @@ class CdpClient {
     }
     this.pending.clear();
     for (const waiter of this.eventWaiters.splice(0)) {
-      clearTimeout(waiter.timer);
-      waiter.reject(error);
+      waiter.settle({ status: 'closed', error });
     }
   }
 }
@@ -2996,8 +3012,11 @@ class BrowserUseController {
       wait.cancel();
       return;
     }
-    const loaded = await wait.promise;
-    if (!loaded) {
+    const outcome = await wait.promise;
+    if (outcome.status === 'closed') {
+      throw outcome.error;
+    }
+    if (outcome.status === 'timeout') {
       throw new Error(deadlineMs - Date.now() <= 0 ? 'browser_timeout' : 'browser_navigation_timeout');
     }
   }
@@ -3592,8 +3611,11 @@ async function runActionBatchTool(
     await mcpClient?.close().catch(() => {});
     mcpClient = null;
   }
+  const normalizedErr = stoppedEarly
+    ? normalizeError(stopReason ?? 'action_batch_stopped_early', request.tool)
+    : null;
   const content: ComputerUseContentItem[] = [{ type: 'text', text: summary.text }, ...postStateContent];
-  const truncated = summary.truncated || postStateTruncated;
+  const truncated = summary.truncated || postStateTruncated || Boolean(normalizedErr?.truncated);
 
   return {
     correlationId: request.correlationId,
@@ -3602,7 +3624,7 @@ async function runActionBatchTool(
     content,
     durationMs: Date.now() - started,
     ...(truncated ? { truncated: true } : {}),
-    ...(stoppedEarly ? { error: stopReason ?? 'action_batch_stopped_early', timedOut } : {}),
+    ...(stoppedEarly ? { error: normalizedErr!.error, timedOut } : {}),
   };
 }
 

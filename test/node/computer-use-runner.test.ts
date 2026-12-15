@@ -1646,11 +1646,167 @@ done
       });
       expect(rPostApp.ok).toBe(true);
       expect(rPostApp.content.map((c) => c.text).join('\n')).toContain('App: Calculator');
+
+      // 6. 3000-Chinese-character expectedWindowTitle bounds top-level error and passes validateComputerUseResultFrame round-trip
+      const { DAEMON_MSG } = await import('../../shared/daemon-events.js');
+      const { COMPUTER_USE_MAX_ERROR_BYTES, validateComputerUseResultFrame } = await import('../../shared/computer-use.js');
+      writeFileSync(lmodeFile, 'notes_main');
+      const longChineseTitle = '中文标题'.repeat(750);
+      const rLongTitle = await runComputerUseTool({
+        correlationId: 'corr_node_long_title_01',
+        tool: 'action_batch',
+        arguments: {
+          expectedWindowTitle: longChineseTitle,
+          steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }],
+        },
+        timeoutMs: 3000,
+      });
+      expect(rLongTitle.ok).toBe(false);
+      expect(rLongTitle.truncated).toBe(true);
+      expect(Buffer.byteLength(rLongTitle.error ?? '', 'utf8')).toBeLessThanOrEqual(COMPUTER_USE_MAX_ERROR_BYTES);
+      expect(validateComputerUseResultFrame({
+        type: DAEMON_MSG.COMPUTER_USE_RESULT,
+        ...rLongTitle,
+      })).toMatchObject({ ok: true });
+      expect(JSON.parse(rLongTitle.content[0]!.text!)).toMatchObject({
+        stoppedEarly: true,
+        completedSteps: 0,
+        failedStepIndex: 0,
+      });
     } finally {
       await closeComputerUseRuntimeForProcessExit();
       if (prevExe === undefined) delete process.env.IMCODES_COMPUTER_USE_EXE;
       else process.env.IMCODES_COMPUTER_USE_EXE = prevExe;
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('bounds desktop helper cold-start initialize to batch deadline and dispatches zero late steps', async () => {
+    const { runComputerUseTool, closeComputerUseRuntimeForProcessExit } = await import('../../src/node/computer-use-runner.js');
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-node-cold-'));
+    const logFile = join(dir, 'calls.log');
+    const stub = join(dir, 'slow-init-ocu.sh');
+    writeFileSync(stub, `#!/bin/sh
+LOG="${logFile}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      sleep 1.6
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"slow-ocu","version":"1.0"}}}\\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      tool=$(printf '%s' "$line" | sed -n 's/.*"name":"\\([^"]*\\)".*/\\1/p')
+      printf '%s\\n' "$tool" >> "$LOG"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"ok"}]}}\\n' "$id"
+      ;;
+  esac
+done
+`);
+    chmodSync(stub, 0o755);
+    const prevExe = process.env.IMCODES_COMPUTER_USE_EXE;
+    process.env.IMCODES_COMPUTER_USE_EXE = stub;
+    await closeComputerUseRuntimeForProcessExit();
+
+    try {
+      for (const stopOnWindowChange of [true, false]) {
+        writeFileSync(logFile, '');
+        await closeComputerUseRuntimeForProcessExit();
+        const t0 = Date.now();
+        const res = await runComputerUseTool({
+          correlationId: `corr_cold_${String(stopOnWindowChange)}`,
+          tool: 'action_batch',
+          arguments: {
+            stopOnWindowChange,
+            steps: [{ tool: 'click', arguments: { x: 10, y: 10 } }],
+          },
+          timeoutMs: 1000,
+        });
+        expect(res.ok).toBe(false);
+        expect(Date.now() - t0).toBeLessThan(1450);
+        await new Promise((r) => setTimeout(r, 700));
+        expect(readFileSync(logFile, 'utf8')).not.toContain('click');
+      }
+    } finally {
+      await closeComputerUseRuntimeForProcessExit();
+      if (prevExe === undefined) delete process.env.IMCODES_COMPUTER_USE_EXE;
+      else process.env.IMCODES_COMPUTER_USE_EXE = prevExe;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('closes CDP disconnect during Page.navigate cleanly with zero unhandledRejection and preserves batch progress', async () => {
+    const http = await import('node:http');
+    const { WebSocketServer } = await import('ws');
+    const { runComputerUseTool } = await import('../../src/node/computer-use-runner.js');
+
+    const ops: string[] = [];
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+
+    const server = http.createServer((req, res) => {
+      if (req.url === '/json/version') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ 'User-Agent': 'HeadlessChrome/130.0.0.0' }));
+        return;
+      }
+      if (req.url?.startsWith('/json/new')) {
+        const addr = server.address() as { port: number };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${addr.port}/devtools/page/p_drop` }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const wss = new WebSocketServer({ server });
+    wss.on('connection', (ws) => {
+      ws.on('message', (data) => {
+        const msg = JSON.parse(data.toString()) as { id: number; method: string; params?: { expression?: string } };
+        if (msg.method === 'Page.navigate') {
+          ops.push('navigate_drop');
+          // Drop WebSocket BEFORE answering Page.navigate
+          ws.terminate();
+          return;
+        }
+        if (msg.method === 'Runtime.evaluate' && (msg.params?.expression ?? '').includes("'click'")) {
+          ops.push('click');
+        }
+        ws.send(JSON.stringify({ id: msg.id, result: { result: { value: 'Mozilla/5.0 Chrome/130.0.0.0' } } }));
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    const addr = server.address() as { port: number };
+    const httpBase = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const res = await runComputerUseTool({
+        correlationId: 'corr_node_nav_drop_1',
+        tool: 'browser_batch',
+        arguments: {
+          cdpEndpoint: httpBase,
+          steps: [
+            { tool: 'browser_navigate', arguments: { url: 'https://drop.test/' } },
+            { tool: 'browser_click', arguments: { selector: '#after' } },
+          ],
+        },
+        timeoutMs: 3000,
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(res.ok).toBe(false);
+      expect(ops).toEqual(['navigate_drop']);
+      expect(JSON.parse(res.content[0]!.text!)).toMatchObject({
+        stoppedEarly: true,
+        completedSteps: 0,
+        failedStepIndex: 0,
+      });
+      expect(unhandled).toEqual([]);
+      await runComputerUseTool({ correlationId: 'corr_node_nav_drop_close', tool: 'browser_close', arguments: {}, timeoutMs: 3000 });
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      wss.close();
+      server.close();
     }
   });
 });
