@@ -124,15 +124,6 @@ function MachineTerminalMobileActionButtons({
     <>
       <button
         type="button"
-        class={`machine-terminal-quick-btn${compactClass}`}
-        disabled={readOnly}
-        onMouseDown={(e) => e.preventDefault()}
-        onClick={onPaste}
-      >
-        {pasteLabel}
-      </button>
-      <button
-        type="button"
         class={`machine-terminal-quick-btn${compactClass} machine-terminal-keyboard-btn${keyboardOpen ? ' is-active' : ''}`}
         data-testid="machine-terminal-virtual-keyboard-btn"
         disabled={readOnly}
@@ -147,6 +138,15 @@ function MachineTerminalMobileActionButtons({
         onClick={onToggleKeyboard}
       >
         ⌨
+      </button>
+      <button
+        type="button"
+        class={`machine-terminal-quick-btn${compactClass}`}
+        disabled={readOnly}
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={onPaste}
+      >
+        {pasteLabel}
       </button>
     </>
   );
@@ -1287,10 +1287,10 @@ export function MachineTerminalSession({
     const active = activeSessionRef.current;
     if (!active || active.terminalId !== terminalId || statusRef.current !== 'open' || closedManuallyRef.current) return;
     active.ws.sendMachineTerminalInput(terminalId, seq);
-    if (focusTerminal && !mobileKeyboardOpenRef.current) {
+    if (focusTerminal && !isMobile && !mobileKeyboardOpenRef.current) {
       focusTerminalRef.current?.();
     }
-  }, [terminalId]);
+  }, [isMobile, terminalId]);
 
   const handleSendQuickKey = useCallback((seq: string) => {
     sendTerminalInput(seq, true);
@@ -1314,10 +1314,20 @@ export function MachineTerminalSession({
     } catch {
       // Clipboard API unavailable or permission denied
     }
-    if (activeSessionRef.current?.terminalId === terminalId && !mobileKeyboardOpenRef.current) {
+    if (activeSessionRef.current?.terminalId === terminalId && !isMobile && !mobileKeyboardOpenRef.current) {
       focusTerminalRef.current?.();
     }
-  }, [terminalId]);
+  }, [isMobile, terminalId]);
+
+  const handleOpenMobileKeyboard = useCallback(() => {
+    if (statusRef.current !== 'open') return;
+    const activeEl = document.activeElement;
+    const viewportEl = sessionRootRef.current?.querySelector('.machine-terminal-viewport');
+    if (activeEl instanceof HTMLElement && viewportEl?.contains(activeEl)) {
+      activeEl.blur();
+    }
+    setMobileKeyboardOpen(true);
+  }, []);
 
   const handleToggleMobileKeyboard = useCallback(() => {
     if (statusRef.current !== 'open') return;
@@ -1487,7 +1497,8 @@ export function MachineTerminalSession({
           transport={transport}
           active={true}
           autoFocus={!isMobile && isActive}
-          mobileInput={isMobile && !showMobileKeyboard}
+          mobileInput={false}
+          onMobileTap={isMobile && !readOnly && !showMobileKeyboard ? handleOpenMobileKeyboard : undefined}
           readOnly={readOnly}
           onFocusFn={(fn) => { focusTerminalRef.current = fn; }}
           onFitFn={(fn) => { fitTerminalRef.current = fn; }}
@@ -1496,27 +1507,33 @@ export function MachineTerminalSession({
 
       {isMobile && !compactChromeActive && (
         <div class="machine-terminal-quick-keys" data-testid="machine-terminal-quick-keys">
-          {!showMobileKeyboard && MOBILE_QUICK_KEYS.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              class="machine-terminal-quick-btn"
-              disabled={readOnly}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => handleSendQuickKey(item.seq)}
-            >
-              {item.labelKey ? t(item.labelKey, { defaultValue: item.fallbackLabel }) : item.fallbackLabel}
-            </button>
-          ))}
-          <MachineTerminalMobileActionButtons
-            readOnly={readOnly}
-            keyboardOpen={showMobileKeyboard}
-            compact={standaloneCompactKeyboard}
-            onPaste={() => { void handlePasteQuick(); }}
-            onToggleKeyboard={handleToggleMobileKeyboard}
-            pasteLabel={t('machine_terminal.paste', { defaultValue: 'Paste' })}
-            keyboardLabel={t('machine_terminal.focus_keyboard', { defaultValue: 'Keyboard' })}
-          />
+          <div class="machine-terminal-quick-actions">
+            <MachineTerminalMobileActionButtons
+              readOnly={readOnly}
+              keyboardOpen={showMobileKeyboard}
+              compact={standaloneCompactKeyboard}
+              onPaste={() => { void handlePasteQuick(); }}
+              onToggleKeyboard={handleToggleMobileKeyboard}
+              pasteLabel={t('machine_terminal.paste', { defaultValue: 'Paste' })}
+              keyboardLabel={t('machine_terminal.focus_keyboard', { defaultValue: 'Keyboard' })}
+            />
+          </div>
+          {!showMobileKeyboard && (
+            <div class="machine-terminal-quick-keys-scroll">
+              {MOBILE_QUICK_KEYS.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  class="machine-terminal-quick-btn"
+                  disabled={readOnly}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleSendQuickKey(item.seq)}
+                >
+                  {item.labelKey ? t(item.labelKey, { defaultValue: item.fallbackLabel }) : item.fallbackLabel}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
 

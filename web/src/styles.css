@@ -36238,9 +36238,29 @@ html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb:hover {
   padding: 6px 8px;
   background: #151720;
   border-top: 1px solid rgba(148, 163, 184, 0.16);
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.machine-terminal-quick-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.machine-terminal-quick-keys-scroll {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
   overflow-x: auto;
   scrollbar-width: none;
-  flex-shrink: 0;
+}
+
+.machine-terminal-quick-keys-scroll::-webkit-scrollbar {
+  display: none;
 }
 
 .machine-terminal-quick-btn {
@@ -36325,6 +36345,10 @@ html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb:hover {
 
 .machine-terminal-session.is-standalone-compact-keyboard .machine-terminal-quick-keys {
   padding: 2px 8px;
+  gap: 4px;
+}
+
+.machine-terminal-session.is-standalone-compact-keyboard .machine-terminal-quick-actions {
   gap: 4px;
 }
 

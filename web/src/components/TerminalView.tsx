@@ -49,6 +49,8 @@ interface Props {
   onScrollBottomFn?: (fn: () => void) => void;
   /** When true, allow keyboard input on mobile (for shell/ssh sessions). */
   mobileInput?: boolean;
+  /** Optional callback invoked on a non-scroll tap inside the terminal on mobile when interactive. */
+  onMobileTap?: () => void;
   /** When true, let platform paste shortcuts (`Ctrl+V` / `Cmd+V`) fall through to browser paste instead of xterm control bytes. */
   desktopPasteShortcut?: boolean;
   /** When true, block terminal input/paste (used for viewer shares and participant-forbidden shell/script views). */
@@ -115,7 +117,7 @@ export function joinWrappedTerminalSelection(selection: string, continuationRows
   return joined;
 }
 
-export function TerminalView({ sessionName, ws, connected, transport, active = true, autoFocus = true, preview = false, onDiff, onHistory, onFocusFn, onFitFn, onScrollBottomFn, mobileInput, desktopPasteShortcut = false, readOnly = false, readOnlyHint, onRestart }: Props) {
+export function TerminalView({ sessionName, ws, connected, transport, active = true, autoFocus = true, preview = false, onDiff, onHistory, onFocusFn, onFitFn, onScrollBottomFn, mobileInput, onMobileTap, desktopPasteShortcut = false, readOnly = false, readOnlyHint, onRestart }: Props) {
   const { t } = useTranslation();
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -135,6 +137,8 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
   readOnlyRef.current = readOnly;
   const mobileInputRef = useRef(mobileInput);
   mobileInputRef.current = mobileInput;
+  const onMobileTapRef = useRef(onMobileTap);
+  onMobileTapRef.current = onMobileTap;
   const desktopPasteShortcutRef = useRef(desktopPasteShortcut);
   desktopPasteShortcutRef.current = desktopPasteShortcut;
   const focusTerminalIfEligible = useCallback(() => {
@@ -1093,7 +1097,7 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
         onTouchStart={isMobile ? (e) => {
           isTouchingRef.current = true;
           const t = e.touches[0];
-          touchStartPosRef.current = { x: t.clientX, y: t.clientY };
+          if (t) touchStartPosRef.current = { x: t.clientX, y: t.clientY };
           if (readOnly || !mobileInput) e.preventDefault(); // block keyboard popup when readOnly or non-shell
         } : undefined}
         onTouchEnd={isMobile ? (e) => {
@@ -1101,12 +1105,19 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
           lastTouchEndRef.current = Date.now();
           const startPos = touchStartPosRef.current;
           touchStartPosRef.current = null;
-          // For shell sessions: focus xterm textarea to trigger keyboard (tap only, not scroll)
-          if (!readOnly && mobileInput && termRef.current && startPos) {
+          // Tap (not scroll) when interactive: delegate to onMobileTap if provided, otherwise focus xterm when mobileInput is enabled
+          if (!readOnly && startPos) {
             const t = e.changedTouches[0];
+            if (!t) return;
             const dx = Math.abs(t.clientX - startPos.x);
             const dy = Math.abs(t.clientY - startPos.y);
-            if (dx < 10 && dy < 10) termRef.current.focus();
+            if (dx < 10 && dy < 10) {
+              if (onMobileTapRef.current) {
+                onMobileTapRef.current();
+              } else if (mobileInput && termRef.current) {
+                termRef.current.focus();
+              }
+            }
           }
         } : undefined}
         onTouchCancel={isMobile ? () => {

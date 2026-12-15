@@ -28,6 +28,7 @@ const capturedTransports: Array<{
   sessionName: string;
   transport?: TerminalTransport;
   mobileInput?: boolean;
+  onMobileTap?: () => void;
   readOnly?: boolean;
   fitSpy?: ReturnType<typeof vi.fn>;
   focusSpy?: ReturnType<typeof vi.fn>;
@@ -100,6 +101,7 @@ vi.mock('../../src/components/TerminalView.js', async () => {
       sessionName: string;
       transport?: TerminalTransport;
       mobileInput?: boolean;
+      onMobileTap?: () => void;
       readOnly?: boolean;
       onFocusFn?: (fn: () => void) => void;
       onFitFn?: (fn: () => void) => void;
@@ -136,7 +138,9 @@ vi.mock('../../src/components/TerminalView.js', async () => {
         <div
           data-testid={`mock-terminal-view-${props.sessionName}`}
           data-mobile-input={String(Boolean(props.mobileInput))}
+          data-has-mobile-tap={String(Boolean(props.onMobileTap))}
           data-readonly={String(Boolean(props.readOnly))}
+          onClick={() => props.onMobileTap?.()}
         >
           {receivedRef.current.join('')}
         </div>
@@ -391,9 +395,17 @@ describe('MachineTerminalPanel', () => {
     expect(screen.getByTestId('machine-terminal-mobile-overlay')).toBeTruthy();
     expect(screen.queryByTestId('machine-terminal-popout-btn')).toBeNull();
     const termView = screen.getByTestId(`mock-terminal-view-machine:srv-win:${openCall.terminalId}`);
-    expect(termView.getAttribute('data-mobile-input')).toBe('true');
+    expect(termView.getAttribute('data-mobile-input')).toBe('false');
+    expect(termView.getAttribute('data-has-mobile-tap')).toBe('true');
 
     const quickKeys = screen.getByTestId('machine-terminal-quick-keys');
+    const pinnedActions = quickKeys.querySelector('.machine-terminal-quick-actions');
+    const scrollKeys = quickKeys.querySelector('.machine-terminal-quick-keys-scroll');
+    expect(pinnedActions).toBeTruthy();
+    expect(scrollKeys).toBeTruthy();
+    const pinnedBtns = Array.from(pinnedActions!.querySelectorAll('button'));
+    expect(pinnedBtns[0]?.getAttribute('data-testid')).toBe('machine-terminal-virtual-keyboard-btn');
+    expect(pinnedBtns[1]?.textContent).toBe('Paste');
     fireEvent.click(Array.from(quickKeys.querySelectorAll('button')).find((b) => b.textContent === 'Ctrl+C')!);
     expect(fakeWs.sendMachineTerminalInput).toHaveBeenCalledWith(openCall.terminalId, '\x03');
 
@@ -2063,10 +2075,14 @@ describe('MachineTerminalPanel', () => {
       const openCalls = fakeWs.openMachineTerminal.mock.calls.map((c) => c[0] as { terminalId: string });
       const [macCall, bsdCall] = openCalls as [{ terminalId: string }, { terminalId: string }];
 
-      // Before OPENED (readOnly=true): virtual keyboard toggle is disabled and cannot open
+      // Before OPENED (readOnly=true): virtual keyboard toggle is disabled and cannot open via button or tap
       const toggleBtnsPre = screen.getAllByTestId('machine-terminal-virtual-keyboard-btn') as HTMLButtonElement[];
       expect(toggleBtnsPre[0]!.disabled).toBe(true);
+      const macTermPre = screen.getByTestId(`mock-terminal-view-machine:srv-mac:${macCall.terminalId}`);
+      expect(macTermPre.getAttribute('data-mobile-input')).toBe('false');
+      expect(macTermPre.getAttribute('data-has-mobile-tap')).toBe('false');
       fireEvent.click(toggleBtnsPre[0]!);
+      fireEvent.click(macTermPre);
       expect(view.container.querySelector('.machine-terminal-mobile-keyboard')).toBeNull();
 
       act(() => {
@@ -2088,7 +2104,8 @@ describe('MachineTerminalPanel', () => {
 
       const macSessionEl = screen.getByTestId('machine-terminal-session-srv-mac');
       const macTermView = screen.getByTestId(`mock-terminal-view-machine:srv-mac:${macCall.terminalId}`);
-      expect(macTermView.getAttribute('data-mobile-input')).toBe('true');
+      expect(macTermView.getAttribute('data-mobile-input')).toBe('false');
+      expect(macTermView.getAttribute('data-has-mobile-tap')).toBe('true');
 
       const macKbToggle = macSessionEl.querySelector('[data-testid="machine-terminal-virtual-keyboard-btn"]') as HTMLButtonElement;
       expect(macKbToggle.disabled).toBe(false);
@@ -2100,14 +2117,43 @@ describe('MachineTerminalPanel', () => {
       fitSpy.mockClear();
       focusSpy.mockClear();
 
-      // Open virtual keyboard -> mobileInput switches off, redundant quick keys hide (Paste & active toggle stay), fitTerminal runs
+      // Tapping quick key on mobile sends input without calling xterm focus (avoids opening raw OS keyboard)
+      fireEvent.click(Array.from(macSessionEl.querySelectorAll('button')).find((b) => b.textContent === 'Esc')!);
+      expect(fakeWs.sendMachineTerminalInput).toHaveBeenCalledWith(macCall.terminalId, '\x1b');
+      expect(focusSpy).not.toHaveBeenCalled();
+      fakeWs.sendMachineTerminalInput.mockClear();
+
+      // Tapping terminal viewport on mobile opens MobileComputerKeyboard and clears onMobileTap while open
+      act(() => {
+        fireEvent.click(macTermView);
+      });
+      expect(macKbToggle.getAttribute('aria-expanded')).toBe('true');
+      expect(macKbToggle.classList.contains('is-active')).toBe(true);
+      expect(macTermView.getAttribute('data-mobile-input')).toBe('false');
+      expect(macTermView.getAttribute('data-has-mobile-tap')).toBe('false');
+      expect(macSessionEl.querySelectorAll('.machine-terminal-quick-btn').length).toBe(2); // ⌨ + Paste only
+      expect(focusSpy).not.toHaveBeenCalled();
+
+      // Tapping terminal while MobileComputerKeyboard is already open does not close or re-trigger it
+      fireEvent.click(macTermView);
+      expect(macSessionEl.querySelector('.machine-terminal-mobile-keyboard')).not.toBeNull();
+
+      // Close via toggle then verify button re-opens too
+      act(() => {
+        macKbToggle.click();
+      });
+      expect(macSessionEl.querySelector('.machine-terminal-mobile-keyboard')).toBeNull();
+      expect(macTermView.getAttribute('data-has-mobile-tap')).toBe('true');
+
+      // Open virtual keyboard via toggle -> mobileInput stays false, redundant quick keys hide (⌨ & Paste stay), fitTerminal runs
       act(() => {
         macKbToggle.click();
       });
       expect(macKbToggle.getAttribute('aria-expanded')).toBe('true');
       expect(macKbToggle.classList.contains('is-active')).toBe(true);
       expect(macTermView.getAttribute('data-mobile-input')).toBe('false');
-      expect(macSessionEl.querySelectorAll('.machine-terminal-quick-btn').length).toBe(2); // Paste + toggle only
+      expect(macTermView.getAttribute('data-has-mobile-tap')).toBe('false');
+      expect(macSessionEl.querySelectorAll('.machine-terminal-quick-btn').length).toBe(2); // ⌨ + Paste only
 
       act(() => {
         while (rafCallbacks.length > 0) rafCallbacks.shift()!(16);
@@ -2191,7 +2237,7 @@ describe('MachineTerminalPanel', () => {
       expect(bsdSessionEl.querySelector('.machine-terminal-mobile-keyboard')).toBeNull();
       expect(bsdKbToggle.disabled).toBe(true);
 
-      // Switching back to active Mac tab and closing virtual keyboard triggers refit & restores mobileInput
+      // Switching back to active Mac tab and closing virtual keyboard triggers refit & restores onMobileTap while keeping mobileInput=false
       view.rerender(
         <MachineTerminalPanel
           tabs={tabs}
@@ -2206,7 +2252,8 @@ describe('MachineTerminalPanel', () => {
       fitSpy.mockClear();
       act(() => { macKbToggle.click(); });
       expect(macSessionEl.querySelector('.machine-terminal-mobile-keyboard')).toBeNull();
-      expect(macTermView.getAttribute('data-mobile-input')).toBe('true');
+      expect(macTermView.getAttribute('data-mobile-input')).toBe('false');
+      expect(macTermView.getAttribute('data-has-mobile-tap')).toBe('true');
       act(() => {
         while (rafCallbacks.length > 0) rafCallbacks.shift()!(32);
       });

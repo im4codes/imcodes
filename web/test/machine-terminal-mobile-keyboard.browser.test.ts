@@ -171,6 +171,9 @@ describe('MachineTerminalPanel mobile virtual keyboard real Chromium layout regr
           const kbCloseBtn = kb?.querySelector('.remote-desktop-mobile-keyboard-head > button') as HTMLButtonElement | null;
           const toolbar = document.querySelector('.machine-terminal-toolbar') as HTMLElement | null;
           const quickKeys = document.querySelector('[data-testid="machine-terminal-quick-keys"]') as HTMLElement | null;
+          const quickScroll = quickKeys?.querySelector('.machine-terminal-quick-keys-scroll') as HTMLElement | null;
+          const pasteBtn = quickKeys?.querySelector('.machine-terminal-quick-actions > button:nth-child(2)') as HTMLButtonElement | null;
+          const firstScrollKey = quickScroll?.querySelector('button') as HTMLButtonElement | null;
           const root = document.querySelector('.machine-terminal-shell-root') as HTMLElement;
 
           const oRect = overlay.getBoundingClientRect();
@@ -178,15 +181,16 @@ describe('MachineTerminalPanel mobile virtual keyboard real Chromium layout regr
           const visibleViewportHeight = Math.max(0, Math.min(oRect.bottom, vRect.bottom) - Math.max(oRect.top, vRect.top));
 
           const hitMatches = (btn: HTMLButtonElement | null) => {
-            if (!btn) return { inside: false, hit: false };
+            if (!btn) return { inside: false, hit: false, left: 0, right: 0 };
             const r = btn.getBoundingClientRect();
             const inside = r.width > 0 && r.height > 0 && r.top >= oRect.top && r.bottom <= oRect.bottom && r.left >= oRect.left && r.right <= oRect.right;
             const cx = r.left + r.width / 2;
             const cy = r.top + r.height / 2;
             const hitEl = document.elementFromPoint(cx, cy);
-            return { inside, hit: hitEl === btn || btn.contains(hitEl) };
+            return { inside, hit: hitEl === btn || btn.contains(hitEl), left: Math.round(r.left), right: Math.round(r.right) };
           };
 
+          const activeEl = document.activeElement as HTMLElement | null;
           return {
             compact: root.classList.contains('is-mobile-keyboard-compact'),
             overlayHeight: Math.round(oRect.height),
@@ -194,10 +198,64 @@ describe('MachineTerminalPanel mobile virtual keyboard real Chromium layout regr
             hasKb: Boolean(kb),
             toolbarDisplay: toolbar ? getComputedStyle(toolbar).display : null,
             hasQuickKeys: Boolean(quickKeys),
+            quickScrollLeft: quickScroll ? quickScroll.scrollLeft : 0,
             toggleBtn: hitMatches(toggleBtn),
+            pasteBtn: hitMatches(pasteBtn),
+            firstScrollKeyLeft: firstScrollKey ? Math.round(firstScrollKey.getBoundingClientRect().left) : null,
             kbCloseBtn: hitMatches(kbCloseBtn),
+            viewportCenter: { x: Math.round(vRect.left + vRect.width / 2), y: Math.round(vRect.top + vRect.height / 2) },
+            xtermTextareaFocused: Boolean(activeEl?.classList.contains('xterm-helper-textarea')),
           };
         });
+
+        // 0a. Initial 390px viewport: ⌨ and Paste are pinned on left edge without horizontal scrolling
+        const initial390 = await inspectGeometry();
+        expect(initial390.hasKb).toBe(false);
+        expect(initial390.quickScrollLeft).toBe(0);
+        expect(initial390.toggleBtn.inside).toBe(true);
+        expect(initial390.toggleBtn.hit).toBe(true);
+        expect(initial390.pasteBtn.inside).toBe(true);
+        expect(initial390.pasteBtn.hit).toBe(true);
+        expect(initial390.toggleBtn.left).toBeLessThan(initial390.pasteBtn.left);
+        expect(initial390.firstScrollKeyLeft).not.toBeNull();
+        expect(initial390.pasteBtn.right).toBeLessThanOrEqual(initial390.firstScrollKeyLeft!);
+
+        // 0b. Initial 320px compact phone viewport: ⌨ and Paste still remain visible & hittable without scrolling
+        await page.setViewportSize({ width: 320, height: 568 });
+        await page.waitForTimeout(60);
+        const initial320 = await inspectGeometry();
+        expect(initial320.quickScrollLeft).toBe(0);
+        expect(initial320.toggleBtn.inside).toBe(true);
+        expect(initial320.toggleBtn.hit).toBe(true);
+        expect(initial320.pasteBtn.inside).toBe(true);
+        expect(initial320.pasteBtn.hit).toBe(true);
+        await page.setViewportSize({ width: 390, height: 844 });
+        await page.waitForTimeout(60);
+
+        // 0c. Swiping inside viewport does NOT open MobileComputerKeyboard
+        await page.evaluate(({ x, y }) => {
+          const target = document.querySelector('.machine-terminal-viewport .terminal-container')!;
+          const makeTouch = (cx: number, cy: number) => new Touch({ identifier: 1, target, clientX: cx, clientY: cy });
+          target.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, cancelable: true, touches: [makeTouch(x, y)], changedTouches: [makeTouch(x, y)] }));
+          target.dispatchEvent(new TouchEvent('touchend', { bubbles: true, cancelable: true, touches: [], changedTouches: [makeTouch(x, y - 36)] }));
+        }, initial390.viewportCenter);
+        await page.waitForTimeout(60);
+        expect((await inspectGeometry()).hasKb).toBe(false);
+
+        // 0d. Tapping inside terminal viewport opens MobileComputerKeyboard without focusing xterm's native IME textarea
+        await page.touchscreen.tap(initial390.viewportCenter.x, initial390.viewportCenter.y);
+        await page.waitForSelector('.machine-terminal-mobile-keyboard');
+        const afterTap = await inspectGeometry();
+        expect(afterTap.hasKb).toBe(true);
+        expect(afterTap.xtermTextareaFocused).toBe(false);
+        // Tapping terminal while MobileComputerKeyboard is already open keeps it open
+        await page.touchscreen.tap(afterTap.viewportCenter.x, afterTap.viewportCenter.y);
+        await page.waitForTimeout(60);
+        expect((await inspectGeometry()).hasKb).toBe(true);
+        // Close once via toggle so existing toggle-open test below exercises the button too
+        await page.click('[data-testid="machine-terminal-virtual-keyboard-btn"]');
+        await page.waitForTimeout(60);
+        expect((await inspectGeometry()).hasKb).toBe(false);
 
         // Open keyboard -> switch to IME tab
         await page.click('[data-testid="machine-terminal-virtual-keyboard-btn"]');

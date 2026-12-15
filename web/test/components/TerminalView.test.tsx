@@ -3,7 +3,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { h } from 'preact';
-import { render, screen } from '@testing-library/preact';
+import { fireEvent, render, screen } from '@testing-library/preact';
 
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 
@@ -1683,5 +1683,86 @@ describe('TerminalView desktop autoFocus guard', () => {
 
     unmount();
     expect(unsubRaw).toHaveBeenCalled();
+  });
+
+  describe('mobile tap delegation (onMobileTap)', () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    function stubMobileEnv() {
+      vi.stubGlobal('navigator', {
+        platform: 'iPhone',
+        userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)',
+        maxTouchPoints: 5,
+      });
+      vi.stubGlobal('matchMedia', (q: string) => ({
+        matches: q === '(pointer: coarse)',
+        media: q,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      }));
+    }
+
+    it('invokes onMobileTap on tap without focusing xterm when mobileInput=false, ignores swipes and readOnly, and preserves mobileInput focus fallback when omitted', () => {
+      stubMobileEnv();
+      const onMobileTap = vi.fn();
+      const { container, rerender, unmount } = render(
+        <TerminalView sessionName="mobile-tap" mobileInput={false} onMobileTap={onMobileTap} />,
+      );
+      const termEl = container.querySelector('.terminal-container') as HTMLElement;
+      const termInst = (TerminalMock as unknown as { mock: { results: Array<{ value: { focus: ReturnType<typeof vi.fn> } }> } })
+        .mock.results.at(-1)!.value;
+      termInst.focus.mockClear();
+
+      // 1. Tap (dx < 10, dy < 10): touchStart prevents native IME focus; touchEnd triggers onMobileTap
+      const startPrevented = !fireEvent.touchStart(termEl, {
+        touches: [{ clientX: 100, clientY: 120 }],
+      });
+      expect(startPrevented).toBe(true);
+      fireEvent.touchEnd(termEl, {
+        changedTouches: [{ clientX: 104, clientY: 123 }],
+      });
+      expect(onMobileTap).toHaveBeenCalledTimes(1);
+      expect(termInst.focus).not.toHaveBeenCalled();
+
+      // 2. Swipe / scroll (dx >= 10 or dy >= 10) must NOT trigger onMobileTap
+      onMobileTap.mockClear();
+      fireEvent.touchStart(termEl, { touches: [{ clientX: 100, clientY: 120 }] });
+      fireEvent.touchEnd(termEl, { changedTouches: [{ clientX: 100, clientY: 145 }] });
+      expect(onMobileTap).not.toHaveBeenCalled();
+
+      // 3. readOnly=true must NOT trigger onMobileTap or focus
+      rerender(<TerminalView sessionName="mobile-tap" mobileInput={false} readOnly={true} onMobileTap={onMobileTap} />);
+      fireEvent.touchStart(termEl, { touches: [{ clientX: 50, clientY: 50 }] });
+      fireEvent.touchEnd(termEl, { changedTouches: [{ clientX: 50, clientY: 50 }] });
+      expect(onMobileTap).not.toHaveBeenCalled();
+      expect(termInst.focus).not.toHaveBeenCalled();
+
+      // 4. Omitting onMobileTap with mobileInput=true preserves SessionPane tap-to-focus fallback
+      rerender(<TerminalView sessionName="mobile-tap" mobileInput={true} readOnly={false} />);
+      fireEvent.touchStart(termEl, { touches: [{ clientX: 80, clientY: 80 }] });
+      fireEvent.touchEnd(termEl, { changedTouches: [{ clientX: 82, clientY: 81 }] });
+      expect(termInst.focus).toHaveBeenCalledTimes(1);
+
+      unmount();
+    });
+
+    it('does not invoke onMobileTap on desktop', () => {
+      vi.stubGlobal('navigator', {
+        platform: 'MacIntel',
+        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)',
+        maxTouchPoints: 0,
+      });
+      const onMobileTap = vi.fn();
+      const { container, unmount } = render(
+        <TerminalView sessionName="desktop-no-tap" mobileInput={false} onMobileTap={onMobileTap} />,
+      );
+      const termEl = container.querySelector('.terminal-container') as HTMLElement;
+      fireEvent.touchStart(termEl, { touches: [{ clientX: 50, clientY: 50 }] });
+      fireEvent.touchEnd(termEl, { changedTouches: [{ clientX: 50, clientY: 50 }] });
+      expect(onMobileTap).not.toHaveBeenCalled();
+      unmount();
+    });
   });
 });
