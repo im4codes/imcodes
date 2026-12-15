@@ -872,8 +872,8 @@ function resolveCliControlRuntimeStatus(params: {
   return persisted === 'active' || persisted === 'stale' ? persisted : 'unconfirmed';
 }
 
-// GET /api/server — list all servers accessible to the authenticated user
-serverRoutes.get('/', requireAuth(), async (c) => {
+// GET /api/server — list all servers accessible to the authenticated human user
+serverRoutes.get('/', requireAuth({ refuseDaemonCredential: true }), async (c) => {
   const userId = c.get('userId' as never) as string;
   const dbServers = await getFullServersByUserId(c.env.DB, userId);
   const blockedServerIds = await listServerPrivateDeviceBlocksForUser(
@@ -1042,52 +1042,87 @@ serverRoutes.patch('/:id/cli-control', requireAuth({ refuseDaemonCredential: tru
     nextTeamIds = null;
   }
 
-  const nextAutoUnlockEnabled = parsed.data.enabled
-    ? (parsed.data.autoUnlockEnabled ?? (ctx.enabled ? ctx.autoUnlockEnabled : false))
-    : false;
+  const hasStaleConfiguredTeams = ctx.configuredTeamIds !== null
+    && ctx.configuredTeamIds.some((teamId) => !ctx.effectiveTeamSet.has(teamId));
+  const shouldWriteTeamIds = parsed.data.teamIds !== undefined || hasStaleConfiguredTeams;
+  const explicitAutoUnlock = parsed.data.autoUnlockEnabled ?? null;
   const nextPersistedStatus: CliControlRuntimeStatus = parsed.data.enabled ? 'unconfirmed' : 'disabled';
-  const updateRes = await c.env.DB.execute(
+  const updatedRow = await c.env.DB.queryOne<{
+    cli_control_enabled: boolean | null;
+    cli_control_team_ids: string[] | null;
+    cli_control_runtime_status: string | null;
+    cli_control_auto_unlock_enabled: boolean | null;
+  }>(
     `UPDATE servers
         SET cli_control_enabled = $2,
-            cli_control_team_ids = $3,
+            cli_control_team_ids = CASE
+              WHEN $7::boolean THEN $3::text[]
+              ELSE COALESCE(cli_control_team_ids, $3::text[])
+            END,
             cli_control_runtime_status = $5,
-            cli_control_auto_unlock_enabled = $6
+            cli_control_auto_unlock_enabled = CASE
+              WHEN NOT $2 THEN FALSE
+              WHEN $6::boolean IS NOT NULL THEN $6::boolean
+              WHEN COALESCE(cli_control_enabled, FALSE) = TRUE THEN COALESCE(cli_control_auto_unlock_enabled, FALSE)
+              ELSE FALSE
+            END
       WHERE id = $1
         AND user_id = $4
         AND COALESCE(node_role, 'full') <> 'controlled'
-        AND revoked_at IS NULL`,
-    [serverId, parsed.data.enabled, nextTeamIds, userId, nextPersistedStatus, nextAutoUnlockEnabled],
+        AND revoked_at IS NULL
+      RETURNING cli_control_enabled,
+                cli_control_team_ids,
+                cli_control_runtime_status,
+                cli_control_auto_unlock_enabled`,
+    [
+      serverId,
+      parsed.data.enabled,
+      nextTeamIds,
+      userId,
+      nextPersistedStatus,
+      explicitAutoUnlock,
+      shouldWriteTeamIds,
+    ],
   );
-  if (updateRes.changes === 0) {
+  if (!updatedRow) {
     return c.json({ error: 'forbidden' }, 403);
   }
+
+  const committedEnabled = updatedRow.cli_control_enabled === true;
+  const committedAutoUnlockEnabled = committedEnabled && updatedRow.cli_control_auto_unlock_enabled === true;
+  const committedTeamIds = Array.isArray(updatedRow.cli_control_team_ids) ? updatedRow.cli_control_team_ids : null;
+  const committedRuntimeStatus = updatedRow.cli_control_runtime_status ?? nextPersistedStatus;
 
   const ip = (c.get('clientIp' as never) as string) ?? 'unknown';
   await logAudit({
     userId,
     serverId,
     action: 'server.cli_control.update',
-    details: { enabled: parsed.data.enabled, teamIds: nextTeamIds, autoUnlockEnabled: nextAutoUnlockEnabled },
+    details: {
+      enabled: committedEnabled,
+      teamIds: committedTeamIds,
+      autoUnlockEnabled: committedAutoUnlockEnabled,
+    },
     ip,
   }, c.env.DB);
 
-  await publishLatestCliControlPolicy(c.env.DB, serverId, userId, parsed.data.enabled);
+  await publishLatestCliControlPolicy(c.env.DB, serverId, userId, committedEnabled);
 
   const availableTeams = await buildAvailableCliControlTeams(c.env.DB, userId, ctx.memberships);
   return c.json({
     ok: true,
     serverId,
-    enabled: parsed.data.enabled,
-    autoUnlockEnabled: nextAutoUnlockEnabled,
-    teamIds: nextTeamIds,
+    enabled: committedEnabled,
+    autoUnlockEnabled: committedAutoUnlockEnabled,
+    teamIds: committedTeamIds,
     defaultTeamIds: ctx.defaultTeamIds,
     availableTeams,
     hostHasBoundGroups: ctx.hostHasBoundGroups,
     runtimeStatus: resolveCliControlRuntimeStatus({
       serverId,
-      enabled: parsed.data.enabled,
+      enabled: committedEnabled,
       serverStatus: ctx.serverStatus,
-      dbRuntimeStatus: nextPersistedStatus,
+      dbRuntimeStatus: committedRuntimeStatus,
     }),
   });
 });

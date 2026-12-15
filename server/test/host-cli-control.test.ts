@@ -380,6 +380,41 @@ function createMockDb() {
       if (normalized.includes('FROM server_private_device_blocks WHERE server_id = $1 AND user_id = $2')) {
         return { block_private_devices: privateDeviceBlocks.has(`${String(params[0])}\0${String(params[1])}`) } as T;
       }
+      if (normalized.startsWith('UPDATE servers SET cli_control_enabled = $2')) {
+        const id = String(params[0]);
+        const enabled = Boolean(params[1]);
+        const teamIds = params[2] as string[] | null;
+        const userId = String(params[3]);
+        const runtimeStatus = params[4] !== undefined ? String(params[4]) : (enabled ? 'unconfirmed' : 'disabled');
+        const explicitAutoUnlock = params[5] as boolean | null | undefined;
+        const shouldWriteTeamIds = params[6] !== undefined ? Boolean(params[6]) : true;
+        const srv = servers.get(id);
+        if (!srv || srv.user_id !== userId || srv.node_role === NODE_ROLE.CONTROLLED || srv.revoked_at != null) {
+          return null;
+        }
+        const prevEnabled = srv.cli_control_enabled === true;
+        const prevAutoUnlock = srv.cli_control_auto_unlock_enabled === true;
+        srv.cli_control_enabled = enabled;
+        if (shouldWriteTeamIds || srv.cli_control_team_ids === null) {
+          srv.cli_control_team_ids = Array.isArray(teamIds) ? [...teamIds] : null;
+        }
+        srv.cli_control_runtime_status = runtimeStatus;
+        if (!enabled) {
+          srv.cli_control_auto_unlock_enabled = false;
+        } else if (explicitAutoUnlock !== null && explicitAutoUnlock !== undefined) {
+          srv.cli_control_auto_unlock_enabled = Boolean(explicitAutoUnlock);
+        } else if (prevEnabled) {
+          srv.cli_control_auto_unlock_enabled = prevAutoUnlock;
+        } else {
+          srv.cli_control_auto_unlock_enabled = false;
+        }
+        return {
+          cli_control_enabled: srv.cli_control_enabled,
+          cli_control_team_ids: srv.cli_control_team_ids ? [...srv.cli_control_team_ids] : null,
+          cli_control_runtime_status: srv.cli_control_runtime_status,
+          cli_control_auto_unlock_enabled: srv.cli_control_auto_unlock_enabled,
+        } as T;
+      }
       return null;
     },
 
@@ -1468,5 +1503,200 @@ describe('host CLI control & group authorization', () => {
     expect(await isHostCliControlAutoUnlockEnabled(state.db, 'host-upgraded')).toBe(true);
     host.revoked_at = Date.now();
     expect(await isHostCliControlAutoUnlockEnabled(state.db, 'host-upgraded')).toBe(false);
+  });
+
+  it('prevents concurrent PATCH /:id/cli-control interleaving from resurrecting revoked/disabled auto-unlock or losing new grants', async () => {
+    const state = createMockDb();
+    state.teams.set('team-a', { id: 'team-a', name: 'Team A' });
+    state.teams.set('team-b', { id: 'team-b', name: 'Team B' });
+    state.teamMembers.push(
+      { team_id: 'team-a', user_id: 'owner-1', role: 'owner' },
+      { team_id: 'team-b', user_id: 'owner-1', role: 'owner' },
+    );
+    state.addServer({
+      id: 'host-race',
+      user_id: 'owner-1',
+      cli_control_enabled: true,
+      cli_control_auto_unlock_enabled: true,
+      cli_control_team_ids: ['team-a'],
+      cli_control_runtime_status: 'active',
+    });
+
+    // Wrap db.query so the first team-only PATCH pauses after reading old ctx (enabled=true, autoUnlock=true),
+    // letting a concurrent revoke/disable/grant PATCH commit first!
+    let holdFirstMachineGroupsRead = false;
+    let releaseFirstRead: (() => void) | null = null;
+    let firstReadPaused: Promise<void> | null = null;
+    let markFirstReadPaused: (() => void) | null = null;
+    const origQuery = state.db.query.bind(state.db);
+    const wrappedDb: Database = {
+      ...state.db,
+      queryOne: state.db.queryOne.bind(state.db),
+      execute: state.db.execute.bind(state.db),
+      exec: state.db.exec.bind(state.db),
+      transaction: state.db.transaction.bind(state.db),
+      async query<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
+        const res = await origQuery<T>(sql, params);
+        if (holdFirstMachineGroupsRead && sql.includes('FROM machine_groups WHERE server_id = $1')) {
+          holdFirstMachineGroupsRead = false;
+          markFirstReadPaused?.();
+          await new Promise<void>((r) => { releaseFirstRead = r; });
+        }
+        return res;
+      },
+    };
+
+    const app = new Hono<{ Bindings: Env }>();
+    app.use('*', async (c, next) => {
+      c.env = { DB: wrappedDb, JWT_SIGNING_KEY: JWT_KEY } as Env;
+      await next();
+    });
+    app.route('/api/server', serverRoutes);
+
+    // Case A: Request A (team edit without autoUnlockEnabled) reads old autoUnlock=true;
+    // concurrent Request B revokes autoUnlock=false first -> A MUST NOT resurrect true!
+    firstReadPaused = new Promise<void>((r) => { markFirstReadPaused = r; });
+    holdFirstMachineGroupsRead = true;
+    const reqAPromise = app.request('/api/server/host-race/cli-control', {
+      method: 'PATCH',
+      headers: webHeaders('owner-1'),
+      body: JSON.stringify({ enabled: true, teamIds: ['team-a', 'team-b'] }),
+    });
+    await firstReadPaused;
+
+    const reqBRevoke = await app.request('/api/server/host-race/cli-control', {
+      method: 'PATCH',
+      headers: webHeaders('owner-1'),
+      body: JSON.stringify({ enabled: true, autoUnlockEnabled: false }),
+    });
+    expect(reqBRevoke.status).toBe(200);
+    await expect(reqBRevoke.json()).resolves.toMatchObject({ enabled: true, autoUnlockEnabled: false });
+
+    releaseFirstRead!();
+    const resA = await reqAPromise;
+    expect(resA.status).toBe(200);
+    await expect(resA.json()).resolves.toMatchObject({
+      enabled: true,
+      autoUnlockEnabled: false,
+      teamIds: ['team-a', 'team-b'],
+    });
+    expect(state.servers.get('host-race')!.cli_control_auto_unlock_enabled).toBe(false);
+    expect(await isHostCliControlAutoUnlockEnabled(state.db, 'host-race')).toBe(false);
+    expect(JSON.parse(String(state.auditLogs.at(-1)?.details))).toMatchObject({ autoUnlockEnabled: false, teamIds: ['team-a', 'team-b'] });
+
+    // Case B: Host has autoUnlock=true; Request C (team edit without autoUnlockEnabled) pauses on old ctx,
+    // concurrent Request D disables CLI control (enabled=false) first -> C re-enabling MUST keep autoUnlock=false!
+    state.servers.get('host-race')!.cli_control_enabled = true;
+    state.servers.get('host-race')!.cli_control_auto_unlock_enabled = true;
+    firstReadPaused = new Promise<void>((r) => { markFirstReadPaused = r; });
+    holdFirstMachineGroupsRead = true;
+    const reqCPromise = app.request('/api/server/host-race/cli-control', {
+      method: 'PATCH',
+      headers: webHeaders('owner-1'),
+      body: JSON.stringify({ enabled: true, teamIds: ['team-a'] }),
+    });
+    await firstReadPaused;
+
+    const reqDDisable = await app.request('/api/server/host-race/cli-control', {
+      method: 'PATCH',
+      headers: webHeaders('owner-1'),
+      body: JSON.stringify({ enabled: false }),
+    });
+    expect(reqDDisable.status).toBe(200);
+    await expect(reqDDisable.json()).resolves.toMatchObject({ enabled: false, autoUnlockEnabled: false });
+
+    releaseFirstRead!();
+    const resC = await reqCPromise;
+    expect(resC.status).toBe(200);
+    await expect(resC.json()).resolves.toMatchObject({ enabled: true, autoUnlockEnabled: false, teamIds: ['team-a'] });
+    expect(state.servers.get('host-race')!.cli_control_auto_unlock_enabled).toBe(false);
+    expect(await isHostCliControlAutoUnlockEnabled(state.db, 'host-race')).toBe(false);
+
+    // Case C (reverse direction): Host starts with autoUnlock=false; Request E (team edit without autoUnlockEnabled)
+    // reads false and pauses; Request F explicitly enables autoUnlock=true -> E MUST preserve true instead of wiping it!
+    firstReadPaused = new Promise<void>((r) => { markFirstReadPaused = r; });
+    holdFirstMachineGroupsRead = true;
+    const reqEPromise = app.request('/api/server/host-race/cli-control', {
+      method: 'PATCH',
+      headers: webHeaders('owner-1'),
+      body: JSON.stringify({ enabled: true, teamIds: ['team-b'] }),
+    });
+    await firstReadPaused;
+
+    const reqFGrant = await app.request('/api/server/host-race/cli-control', {
+      method: 'PATCH',
+      headers: webHeaders('owner-1'),
+      body: JSON.stringify({ enabled: true, autoUnlockEnabled: true }),
+    });
+    expect(reqFGrant.status).toBe(200);
+    await expect(reqFGrant.json()).resolves.toMatchObject({ enabled: true, autoUnlockEnabled: true });
+
+    releaseFirstRead!();
+    const resE = await reqEPromise;
+    expect(resE.status).toBe(200);
+    await expect(resE.json()).resolves.toMatchObject({ enabled: true, autoUnlockEnabled: true, teamIds: ['team-b'] });
+    expect(state.servers.get('host-race')!.cli_control_auto_unlock_enabled).toBe(true);
+    expect(await isHostCliControlAutoUnlockEnabled(state.db, 'host-race')).toBe(true);
+  });
+
+  it('refuses daemon credentials explicitly on GET /api/server and omits cliControl fields for non-owner viewers', async () => {
+    const state = createMockDb();
+    state.teams.set('team-share', { id: 'team-share', name: 'Shared Team' });
+    state.teamMembers.push(
+      { team_id: 'team-share', user_id: 'owner-1', role: 'owner' },
+      { team_id: 'team-share', user_id: 'teammate-1', role: 'member' },
+    );
+    state.addServer({
+      id: 'host-shared-list',
+      user_id: 'owner-1',
+      cli_control_enabled: true,
+      cli_control_auto_unlock_enabled: true,
+      cli_control_team_ids: ['team-share'],
+      cli_control_runtime_status: 'active',
+    });
+    state.machineGroups.push({ server_id: 'host-shared-list', team_id: 'team-share' });
+
+    const app = new Hono<{ Bindings: Env }>();
+    app.use('*', async (c, next) => {
+      c.env = { DB: state.db, JWT_SIGNING_KEY: JWT_KEY } as Env;
+      await next();
+    });
+    app.route('/api/server', serverRoutes);
+
+    // Even with an app that bypasses global daemon-route pre-filter, requireAuth({ refuseDaemonCredential: true }) rejects daemon tokens
+    const daemonListRes = await app.request('/api/server', {
+      method: 'GET',
+      headers: daemonHeaders('host-shared-list', 'tok-host-shared-list'),
+    });
+    expect(daemonListRes.status).toBe(403);
+    await expect(daemonListRes.json()).resolves.toMatchObject({ error: DAEMON_CREDENTIAL_REFUSAL.ERROR });
+
+    // Teammate receives server entry (isOwner: false) WITHOUT any cliControl* fields
+    const teammateListRes = await app.request('/api/server', {
+      method: 'GET',
+      headers: webHeaders('teammate-1'),
+    });
+    expect(teammateListRes.status).toBe(200);
+    const teammateBody = await teammateListRes.json() as { servers: Array<Record<string, unknown>> };
+    const sharedSrv = teammateBody.servers.find((s) => s.id === 'host-shared-list');
+    expect(sharedSrv).toBeDefined();
+    expect(sharedSrv!.isOwner).toBe(false);
+    expect(sharedSrv!).not.toHaveProperty('cliControlEnabled');
+    expect(sharedSrv!).not.toHaveProperty('cliControlAutoUnlockEnabled');
+    expect(sharedSrv!).not.toHaveProperty('cliControlTeamIds');
+    expect(sharedSrv!).not.toHaveProperty('cliControlRuntimeStatus');
+
+    // Owner receives full cliControl* fields
+    const ownerListRes = await app.request('/api/server', {
+      method: 'GET',
+      headers: webHeaders('owner-1'),
+    });
+    expect(ownerListRes.status).toBe(200);
+    const ownerBody = await ownerListRes.json() as { servers: Array<Record<string, unknown>> };
+    expect(ownerBody.servers.find((s) => s.id === 'host-shared-list')).toMatchObject({
+      isOwner: true,
+      cliControlEnabled: true,
+      cliControlAutoUnlockEnabled: true,
+    });
   });
 });

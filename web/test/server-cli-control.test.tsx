@@ -584,6 +584,224 @@ describe('Web Server CLI control UI and 7-locale i18n', () => {
     }
   });
 
+  it('prevents stale GET /api/server, hung detail GET, in-flight 450ms refresh, and stale parent heartbeat snapshots from overwriting optimistic/confirmed auto-unlock state, and rolls back on failure', async () => {
+    const deferred = <T,>() => {
+      let resolve!: (val: T) => void;
+      let reject!: (err: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+
+    const initialLoadDeferred = deferred<{ servers: Array<Record<string, unknown>> }>();
+    const initialDetailGetDeferred = deferred<Record<string, unknown>>();
+    const patchEnableDeferred = deferred<Record<string, unknown>>();
+    const refresh450GetDeferred = deferred<Record<string, unknown>>();
+    const patchUncheckDeferred = deferred<Record<string, unknown>>();
+    const patchFailDeferred = deferred<Record<string, unknown>>();
+
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/server') return initialLoadDeferred.promise;
+      if (path === '/api/auth/user/me/keys') return Promise.resolve({ keys: [] });
+      return Promise.resolve({});
+    });
+
+    getServerCliControlMock
+      .mockImplementationOnce(() => initialDetailGetDeferred.promise)
+      .mockImplementationOnce(() => refresh450GetDeferred.promise);
+
+    updateServerCliControlMock
+      .mockImplementationOnce(() => patchEnableDeferred.promise)
+      .mockImplementationOnce(() => patchUncheckDeferred.promise)
+      .mockImplementationOnce(() => patchFailDeferred.promise);
+
+    const makeExternalServer = (heartbeatAt: number) => ({
+      id: 'srv-race',
+      name: 'Race Host',
+      status: 'online',
+      lastHeartbeatAt: heartbeatAt,
+      createdAt: 1_700_000_000_000,
+      isOwner: true,
+      cliControlEnabled: true,
+      cliControlAutoUnlockEnabled: false,
+      cliControlTeamIds: ['t1'],
+      cliControlRuntimeStatus: 'active' as const,
+    });
+
+    const { rerender } = render(
+      <DashboardPage
+        servers={[makeExternalServer(1000)]}
+        onSelectServer={vi.fn()}
+        onLogout={vi.fn()}
+        onOpenUsageSummary={vi.fn()}
+        sharedEntries={[]}
+        sharedEntriesLoading={false}
+        sharedEntriesLoaded={true}
+        sharedEntriesError={null}
+        openingSharedEntryId={null}
+        onOpenSharedEntry={vi.fn()}
+        onRefreshSharedEntries={vi.fn()}
+      />,
+    );
+
+    const checkbox = await screen.findByTestId('server-cli-control-auto-unlock-srv-race') as HTMLInputElement;
+    expect(checkbox.checked).toBe(false);
+
+    // 1. While initial detail GET and initial /api/server load are BOTH hung returning false,
+    // click auto-unlock -> MUST immediately show checked=true during save (zero snap-back!)
+    fireEvent.click(checkbox);
+    expect((screen.getByTestId('server-cli-control-auto-unlock-srv-race') as HTMLInputElement).checked).toBe(true);
+
+    // Resolve PATCH -> confirmed true (runtimeStatus 'unconfirmed' schedules 450ms refresh)
+    patchEnableDeferred.resolve({
+      ok: true,
+      serverId: 'srv-race',
+      enabled: true,
+      autoUnlockEnabled: true,
+      runtimeStatus: 'unconfirmed',
+      teamIds: ['t1'],
+      defaultTeamIds: ['t1'],
+      availableTeams: [{ id: 't1', name: 'Ops', role: 'owner' }],
+    });
+    await waitFor(() => {
+      expect((screen.getByTestId('server-cli-control-auto-unlock-srv-race') as HTMLInputElement).disabled).toBe(false);
+    });
+    expect((screen.getByTestId('server-cli-control-auto-unlock-srv-race') as HTMLInputElement).checked).toBe(true);
+
+    // 2. Now late hung initial detail GET resolves with stale autoUnlockEnabled=false AND late /api/server load resolves with false -> MUST NOT clobber true!
+    initialDetailGetDeferred.resolve({
+      ok: true,
+      serverId: 'srv-race',
+      enabled: true,
+      autoUnlockEnabled: false,
+      runtimeStatus: 'active',
+      teamIds: ['t1'],
+      defaultTeamIds: ['t1'],
+      availableTeams: [{ id: 't1', name: 'Ops', role: 'owner' }],
+    });
+    initialLoadDeferred.resolve({
+      servers: [makeExternalServer(1500)],
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect((screen.getByTestId('server-cli-control-auto-unlock-srv-race') as HTMLInputElement).checked).toBe(true);
+
+    // 3. Parent re-renders with updated heartbeat while keeping stale cliControlAutoUnlockEnabled=false -> MUST stay true AND update heartbeat!
+    rerender(
+      <DashboardPage
+        servers={[makeExternalServer(2000)]}
+        onSelectServer={vi.fn()}
+        onLogout={vi.fn()}
+        onOpenUsageSummary={vi.fn()}
+        sharedEntries={[]}
+        sharedEntriesLoading={false}
+        sharedEntriesLoaded={true}
+        sharedEntriesError={null}
+        openingSharedEntryId={null}
+        onOpenSharedEntry={vi.fn()}
+        onRefreshSharedEntries={vi.fn()}
+      />,
+    );
+    expect((screen.getByTestId('server-cli-control-auto-unlock-srv-race') as HTMLInputElement).checked).toBe(true);
+
+    // 4. Wait past 450ms timer so second getServerCliControl starts and stays IN-FLIGHT;
+    // user clicks to UNCHECK auto-unlock -> checkbox shows false; then late 450ms refresh resolves true -> MUST NOT overwrite false!
+    await waitFor(() => {
+      expect(getServerCliControlMock).toHaveBeenCalledTimes(2);
+    });
+    fireEvent.click(screen.getByTestId('server-cli-control-auto-unlock-srv-race'));
+    expect((screen.getByTestId('server-cli-control-auto-unlock-srv-race') as HTMLInputElement).checked).toBe(false);
+
+    refresh450GetDeferred.resolve({
+      ok: true,
+      serverId: 'srv-race',
+      enabled: true,
+      autoUnlockEnabled: true,
+      runtimeStatus: 'active',
+      teamIds: ['t1'],
+      defaultTeamIds: ['t1'],
+      availableTeams: [{ id: 't1', name: 'Ops', role: 'owner' }],
+    });
+    patchUncheckDeferred.resolve({
+      ok: true,
+      serverId: 'srv-race',
+      enabled: true,
+      autoUnlockEnabled: false,
+      runtimeStatus: 'active',
+      teamIds: ['t1'],
+      defaultTeamIds: ['t1'],
+      availableTeams: [{ id: 't1', name: 'Ops', role: 'owner' }],
+    });
+    await waitFor(() => {
+      expect((screen.getByTestId('server-cli-control-auto-unlock-srv-race') as HTMLInputElement).disabled).toBe(false);
+    });
+    expect((screen.getByTestId('server-cli-control-auto-unlock-srv-race') as HTMLInputElement).checked).toBe(false);
+
+    // 5. Save failure rolls back optimistic target cleanly and shows error alert
+    fireEvent.click(screen.getByTestId('server-cli-control-auto-unlock-srv-race'));
+    expect((screen.getByTestId('server-cli-control-auto-unlock-srv-race') as HTMLInputElement).checked).toBe(true);
+    patchFailDeferred.reject(new Error('network_500'));
+    await waitFor(() => {
+      expect((screen.getByTestId('server-cli-control-auto-unlock-srv-race') as HTMLInputElement).checked).toBe(false);
+    });
+    expect(screen.getByRole('alert').textContent).toBe('server.cli_control_save_failed');
+  });
+
+  it('ignores stale detail-GET rejection after a newer confirmed write', async () => {
+    let rejectDetail!: (err: unknown) => void;
+    getServerCliControlMock.mockImplementationOnce(() => new Promise((_res, rej) => { rejectDetail = rej; }));
+    updateServerCliControlMock.mockResolvedValueOnce({
+      ok: true,
+      serverId: 'srv-err-race',
+      enabled: true,
+      autoUnlockEnabled: true,
+      runtimeStatus: 'active',
+      teamIds: ['t1'],
+      defaultTeamIds: ['t1'],
+      availableTeams: [{ id: 't1', name: 'Ops', role: 'owner' }],
+    });
+    apiFetchMock.mockResolvedValue({ servers: [], keys: [] });
+
+    render(
+      <DashboardPage
+        servers={[{
+          id: 'srv-err-race',
+          name: 'Err Race Host',
+          status: 'online',
+          lastHeartbeatAt: 1000,
+          createdAt: 1_700_000_000_000,
+          isOwner: true,
+          cliControlEnabled: true,
+          cliControlAutoUnlockEnabled: false,
+          cliControlTeamIds: ['t1'],
+          cliControlRuntimeStatus: 'active',
+        }]}
+        onSelectServer={vi.fn()}
+        onLogout={vi.fn()}
+        onOpenUsageSummary={vi.fn()}
+        sharedEntries={[]}
+        sharedEntriesLoading={false}
+        sharedEntriesLoaded={true}
+        sharedEntriesError={null}
+        openingSharedEntryId={null}
+        onOpenSharedEntry={vi.fn()}
+        onRefreshSharedEntries={vi.fn()}
+      />,
+    );
+
+    const checkbox = await screen.findByTestId('server-cli-control-auto-unlock-srv-err-race') as HTMLInputElement;
+    fireEvent.click(checkbox);
+    await waitFor(() => {
+      expect((screen.getByTestId('server-cli-control-auto-unlock-srv-err-race') as HTMLInputElement).checked).toBe(true);
+    });
+
+    rejectDetail(new Error('stale_detail_failure'));
+    await new Promise((r) => setTimeout(r, 20));
+    expect((screen.getByTestId('server-cli-control-auto-unlock-srv-err-race') as HTMLInputElement).checked).toBe(true);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
   it('provides all CLI control translation keys across all 7 locales', () => {
     for (const locale of SUPPORTED_LOCALES) {
       const json = JSON.parse(

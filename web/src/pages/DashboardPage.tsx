@@ -66,6 +66,35 @@ interface ServerInfo {
 
 const TAB_ORDER: DashboardTab[] = ['devices', 'keys', 'account'];
 
+interface CliControlServerPolicy {
+  cliControlEnabled?: boolean;
+  cliControlAutoUnlockEnabled?: boolean;
+  cliControlTeamIds?: string[] | null;
+  defaultCliControlTeamIds?: string[];
+  cliControlRuntimeStatus?: import('../api.js').CliControlRuntimeStatus;
+}
+
+function serializeExternalCliPolicy(s: CliControlServerPolicy): string {
+  return JSON.stringify([
+    s.cliControlEnabled === true,
+    s.cliControlAutoUnlockEnabled === true,
+    s.cliControlTeamIds ?? null,
+    s.defaultCliControlTeamIds ?? null,
+    s.cliControlRuntimeStatus ?? null,
+  ]);
+}
+
+function extractCliPolicy(s: CliControlServerPolicy): CliControlServerPolicy {
+  const enabled = s.cliControlEnabled === true;
+  return {
+    cliControlEnabled: enabled,
+    cliControlAutoUnlockEnabled: enabled && s.cliControlAutoUnlockEnabled === true,
+    cliControlTeamIds: s.cliControlTeamIds,
+    defaultCliControlTeamIds: s.defaultCliControlTeamIds,
+    cliControlRuntimeStatus: s.cliControlRuntimeStatus,
+  };
+}
+
 export function DashboardPage({
   servers: externalServers,
   onSelectServer,
@@ -98,6 +127,21 @@ export function DashboardPage({
   const [visitedTabs, setVisitedTabs] = useState<Set<DashboardTab>>(() => new Set(['devices']));
   const tabRefs = useRef<Partial<Record<DashboardTab, HTMLButtonElement | null>>>({});
   const cliControlConfirmTimersRef = useRef<Record<string, number>>({});
+  const serversRef = useRef<ServerInfo[]>(servers);
+  serversRef.current = servers;
+  const cliControlStateRef = useRef<Record<string, ServerCliControlViewState>>(cliControlStateByServer);
+  cliControlStateRef.current = cliControlStateByServer;
+  const cliControlEpochRef = useRef<Record<string, number>>({});
+  const pendingCliControlRef = useRef<Record<string, { epoch: number }>>({});
+  const confirmedCliControlRef = useRef<Record<string, CliControlServerPolicy>>({});
+  const lastExternalCliSigRef = useRef<Record<string, string>>({});
+
+  const currentCliControlEpoch = (serverId: string): number => cliControlEpochRef.current[serverId] ?? 0;
+  const bumpCliControlEpoch = (serverId: string): number => {
+    const next = currentCliControlEpoch(serverId) + 1;
+    cliControlEpochRef.current[serverId] = next;
+    return next;
+  };
 
   const syncCliControlStateFromServers = (nextServers: ServerInfo[]) => {
     setCliControlStateByServer((prev) => {
@@ -133,13 +177,31 @@ export function DashboardPage({
   }, []);
 
   useEffect(() => {
-    if (externalServers) {
-      setServers(externalServers);
-      syncCliControlStateFromServers(externalServers);
-    }
+    if (!externalServers) return;
+    const currentById = new Map(serversRef.current.map((s) => [s.id, s]));
+    const mergedServers = externalServers.map((ext) => {
+      const extSig = serializeExternalCliPolicy(ext);
+      const prevSig = lastExternalCliSigRef.current[ext.id];
+      const existing = currentById.get(ext.id);
+      if (pendingCliControlRef.current[ext.id] && existing) {
+        return { ...ext, ...extractCliPolicy(existing) };
+      }
+      const confirmed = confirmedCliControlRef.current[ext.id];
+      if (confirmed && prevSig !== undefined && extSig === prevSig) {
+        return { ...ext, ...extractCliPolicy(confirmed) };
+      }
+      lastExternalCliSigRef.current[ext.id] = extSig;
+      if (confirmed && prevSig !== undefined && extSig !== prevSig) {
+        delete confirmedCliControlRef.current[ext.id];
+      }
+      return { ...ext, ...extractCliPolicy(ext) };
+    });
+    setServers(mergedServers);
+    syncCliControlStateFromServers(mergedServers);
   }, [externalServers]);
 
   const loadData = async () => {
+    const startEpochs = { ...cliControlEpochRef.current };
     try {
       const [serverRes, keyRes] = await Promise.all([
         apiFetch<{ servers: ServerInfo[] }>('/api/server'),
@@ -148,9 +210,19 @@ export function DashboardPage({
       const preservedCompanions = (externalServers ?? []).filter(
         (s) => Boolean(s.accountUserId) && !serverRes.servers.some((p) => p.id === s.id),
       );
-      const combinedServers = preservedCompanions.length > 0
+      const rawCombined = preservedCompanions.length > 0
         ? [...serverRes.servers, ...preservedCompanions]
         : serverRes.servers;
+      const currentById = new Map(serversRef.current.map((s) => [s.id, s]));
+      const combinedServers = rawCombined.map((srv) => {
+        const epochChanged = currentCliControlEpoch(srv.id) !== (startEpochs[srv.id] ?? 0);
+        const isPending = Boolean(pendingCliControlRef.current[srv.id]);
+        if (epochChanged || isPending) {
+          const keepSource = confirmedCliControlRef.current[srv.id] ?? currentById.get(srv.id);
+          return keepSource ? { ...srv, ...extractCliPolicy(keepSource) } : { ...srv, ...extractCliPolicy(srv) };
+        }
+        return { ...srv, ...extractCliPolicy(srv) };
+      });
       setServers(combinedServers);
       syncCliControlStateFromServers(combinedServers);
       onServersLoaded?.(serverRes.servers);
@@ -171,12 +243,23 @@ export function DashboardPage({
     for (const s of enabledOwned) {
       const existing = cliControlStateByServer[s.id];
       if (existing?.availableTeams !== undefined || existing?.loading || existing?.loadAttempted) continue;
+      if (pendingCliControlRef.current[s.id]) continue;
+      const fetchEpoch = currentCliControlEpoch(s.id);
       setCliControlStateByServer((prev) => ({
         ...prev,
         [s.id]: { ...prev[s.id], loading: true, loadAttempted: true, error: null },
       }));
       void getServerCliControl(s.id)
         .then((res) => {
+          if (currentCliControlEpoch(s.id) !== fetchEpoch || pendingCliControlRef.current[s.id]) return;
+          const nextPolicy: CliControlServerPolicy = {
+            cliControlEnabled: res.enabled,
+            cliControlAutoUnlockEnabled: res.enabled && res.autoUnlockEnabled === true,
+            cliControlTeamIds: res.teamIds,
+            defaultCliControlTeamIds: res.defaultTeamIds,
+            cliControlRuntimeStatus: res.runtimeStatus,
+          };
+          confirmedCliControlRef.current[s.id] = nextPolicy;
           setCliControlStateByServer((prev) => ({
             ...prev,
             [s.id]: {
@@ -191,18 +274,12 @@ export function DashboardPage({
           }));
           setServers((prev) => prev.map((srv) => (
             srv.id === s.id
-              ? {
-                  ...srv,
-                  cliControlEnabled: res.enabled,
-                  cliControlAutoUnlockEnabled: res.enabled && res.autoUnlockEnabled === true,
-                  cliControlTeamIds: res.teamIds,
-                  defaultCliControlTeamIds: res.defaultTeamIds,
-                  cliControlRuntimeStatus: res.runtimeStatus,
-                }
+              ? { ...srv, ...nextPolicy }
               : srv
           )));
         })
         .catch(() => {
+          if (currentCliControlEpoch(s.id) !== fetchEpoch || pendingCliControlRef.current[s.id]) return;
           setCliControlStateByServer((prev) => ({
             ...prev,
             [s.id]: { ...prev[s.id], loading: false, loadAttempted: true, error: t('server.cli_control_save_failed') },
@@ -232,16 +309,52 @@ export function DashboardPage({
     teamIds?: string[],
     autoUnlockEnabled?: boolean,
   ) => {
+    const mutationEpoch = bumpCliControlEpoch(serverId);
+    const prevTimer = cliControlConfirmTimersRef.current[serverId];
+    if (prevTimer !== undefined) {
+      window.clearTimeout(prevTimer);
+      delete cliControlConfirmTimersRef.current[serverId];
+    }
+    const prevSrv = serversRef.current.find((srv) => srv.id === serverId);
+    const rollbackPolicy = prevSrv ? extractCliPolicy(prevSrv) : undefined;
+    const rollbackView = cliControlStateRef.current[serverId];
+    const optimisticAutoUnlock = enabled
+      ? (autoUnlockEnabled ?? (prevSrv?.cliControlEnabled === true ? prevSrv?.cliControlAutoUnlockEnabled === true : false))
+      : false;
+    const optimisticTeamIds = teamIds !== undefined ? teamIds : prevSrv?.cliControlTeamIds;
+
+    pendingCliControlRef.current[serverId] = { epoch: mutationEpoch };
     setCliControlStateByServer((prev) => ({
       ...prev,
       [serverId]: { ...prev[serverId], saving: true, error: null },
     }));
+    setServers((prev) => prev.map((srv) => (
+      srv.id === serverId
+        ? {
+            ...srv,
+            cliControlEnabled: enabled,
+            cliControlAutoUnlockEnabled: optimisticAutoUnlock,
+            ...(optimisticTeamIds !== undefined ? { cliControlTeamIds: optimisticTeamIds } : {}),
+          }
+        : srv
+    )));
+
     try {
       const res = await updateServerCliControl(serverId, {
         enabled,
         ...(teamIds !== undefined ? { teamIds } : {}),
         ...(autoUnlockEnabled !== undefined ? { autoUnlockEnabled } : {}),
       });
+      if (currentCliControlEpoch(serverId) !== mutationEpoch) return;
+      delete pendingCliControlRef.current[serverId];
+      const committedPolicy: CliControlServerPolicy = {
+        cliControlEnabled: res.enabled,
+        cliControlAutoUnlockEnabled: res.enabled && res.autoUnlockEnabled === true,
+        cliControlTeamIds: res.teamIds,
+        defaultCliControlTeamIds: res.defaultTeamIds,
+        cliControlRuntimeStatus: res.runtimeStatus,
+      };
+      confirmedCliControlRef.current[serverId] = committedPolicy;
       setCliControlStateByServer((prev) => ({
         ...prev,
         [serverId]: {
@@ -257,26 +370,24 @@ export function DashboardPage({
       }));
       setServers((prev) => prev.map((srv) => (
         srv.id === serverId
-          ? {
-              ...srv,
-              cliControlEnabled: res.enabled,
-              cliControlAutoUnlockEnabled: res.enabled && res.autoUnlockEnabled === true,
-              cliControlTeamIds: res.teamIds,
-              defaultCliControlTeamIds: res.defaultTeamIds,
-              cliControlRuntimeStatus: res.runtimeStatus,
-            }
+          ? { ...srv, ...committedPolicy }
           : srv
       )));
-      const prevTimer = cliControlConfirmTimersRef.current[serverId];
-      if (prevTimer !== undefined) {
-        window.clearTimeout(prevTimer);
-        delete cliControlConfirmTimersRef.current[serverId];
-      }
       if (res.enabled && res.runtimeStatus !== 'active') {
+        const refreshEpoch = mutationEpoch;
         cliControlConfirmTimersRef.current[serverId] = window.setTimeout(() => {
           delete cliControlConfirmTimersRef.current[serverId];
           void getServerCliControl(serverId)
             .then((fresh) => {
+              if (currentCliControlEpoch(serverId) !== refreshEpoch || pendingCliControlRef.current[serverId]) return;
+              const freshPolicy: CliControlServerPolicy = {
+                cliControlEnabled: fresh.enabled,
+                cliControlAutoUnlockEnabled: fresh.enabled && fresh.autoUnlockEnabled === true,
+                cliControlTeamIds: fresh.teamIds,
+                defaultCliControlTeamIds: fresh.defaultTeamIds,
+                cliControlRuntimeStatus: fresh.runtimeStatus,
+              };
+              confirmedCliControlRef.current[serverId] = freshPolicy;
               setCliControlStateByServer((prev) => ({
                 ...prev,
                 [serverId]: {
@@ -288,14 +399,7 @@ export function DashboardPage({
               }));
               setServers((prev) => prev.map((srv) => (
                 srv.id === serverId
-                  ? {
-                      ...srv,
-                      cliControlEnabled: fresh.enabled,
-                      cliControlAutoUnlockEnabled: fresh.enabled && fresh.autoUnlockEnabled === true,
-                      cliControlTeamIds: fresh.teamIds,
-                      defaultCliControlTeamIds: fresh.defaultTeamIds,
-                      cliControlRuntimeStatus: fresh.runtimeStatus,
-                    }
+                  ? { ...srv, ...freshPolicy }
                   : srv
               )));
             })
@@ -303,11 +407,21 @@ export function DashboardPage({
         }, 450);
       }
     } catch {
+      if (currentCliControlEpoch(serverId) !== mutationEpoch) return;
+      delete pendingCliControlRef.current[serverId];
+      if (rollbackPolicy) {
+        confirmedCliControlRef.current[serverId] = rollbackPolicy;
+        setServers((prev) => prev.map((srv) => (
+          srv.id === serverId ? { ...srv, ...rollbackPolicy } : srv
+        )));
+      }
       setCliControlStateByServer((prev) => ({
         ...prev,
         [serverId]: {
-          ...prev[serverId],
+          ...rollbackView,
           saving: false,
+          loading: false,
+          loadAttempted: rollbackView?.availableTeams !== undefined,
           error: t('server.cli_control_save_failed'),
         },
       }));
