@@ -110,7 +110,19 @@ function createMockDb() {
         return [...servers.values()].filter((s) => s.user_id === userId) as T[];
       }
       if (normalized.includes('FROM servers s JOIN machine_groups mg ON mg.server_id = s.id')) {
-        return [] as T[];
+        if (normalized.includes('JOIN team_members tm')) {
+          const userId = String(params[0]);
+          const excludeOwner = String(params[1]);
+          const userTeamSet = new Set(teamMembers.filter((m) => m.user_id === userId).map((m) => m.team_id));
+          return [...servers.values()].filter(
+            (s) => s.user_id !== excludeOwner && serverGroups(s.id).some((tid) => userTeamSet.has(tid)),
+          ) as T[];
+        }
+        const teamSet = new Set((params[0] as string[]) ?? []);
+        const excludeOwner = String(params[1]);
+        return [...servers.values()].filter(
+          (s) => s.user_id !== excludeOwner && serverGroups(s.id).some((tid) => teamSet.has(tid)),
+        ) as T[];
       }
       if (normalized.includes('FROM server_private_device_blocks WHERE user_id = $1')) {
         const userId = String(params[0]);
