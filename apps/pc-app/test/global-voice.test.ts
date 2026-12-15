@@ -1824,6 +1824,7 @@ describe('createPcAppGlobalVoice', () => {
       scrollTop: number;
       scrollHeight: number;
       parentElement: FakeEl | null;
+      readonly nextElementSibling: FakeEl | null;
       children: FakeEl[];
       appendChild: (child: FakeEl) => FakeEl;
       insertBefore: (node: FakeEl, ref: FakeEl | null) => FakeEl;
@@ -1842,6 +1843,11 @@ describe('createPcAppGlobalVoice', () => {
         scrollTop: 0,
         scrollHeight: 120,
         parentElement: null,
+        get nextElementSibling() {
+          if (!this.parentElement) return null;
+          const idx = this.parentElement.children.indexOf(this);
+          return idx >= 0 ? (this.parentElement.children[idx + 1] ?? null) : null;
+        },
         children: [],
         appendChild(child: FakeEl) {
           if (child.parentElement) {
@@ -1976,9 +1982,89 @@ describe('createPcAppGlobalVoice', () => {
     });
     expect(pillEl.className).toBe('pill');
     expect(sessionPill.parentElement).toBe(leftHeader);
+    expect(barsEl.className).toBe('bars');
+    expect(contextEl.parentElement).toBe(leftPane);
     expect(collectKbds(footer)).toHaveLength(2);
 
-    // 3. Narrow screen bounds never overflow horizontally & user-only collapsed / no-active-session hide context
+    // 2b. Narrow single-column previewExpanded keeps #context inside #left-pane before #live-box, hides #bars on loading, and restores #right-pane on wide split
+    updateFn({
+      cmd: 'show',
+      state: 'loading',
+      title: tPcApp('zh-CN', 'voiceHud.loading'),
+      text: '窄屏展开上下文与加载态',
+      level: 0,
+      overlayWidth: 328,
+      textMaxHeight: 40,
+      contextMaxHeight: 110,
+      activeSession: { label: 'cd', state: 'running', stateLabel: tPcApp('zh-CN', 'voiceHud.sessionState.running'), isSub: false },
+      noSessionLabel: tPcApp('zh-CN', 'voiceHud.noActiveSession'),
+      previewExpanded: true,
+      recentMessages: [
+        { role: 'user', roleLabel: tPcApp('zh-CN', 'voiceHud.role.user'), text: '检查构建' },
+        { role: 'assistant', roleLabel: tPcApp('zh-CN', 'voiceHud.role.assistant'), text: '全部通过' },
+      ],
+      recentContextLabel: tPcApp('zh-CN', 'voiceHud.recentContext'),
+      hintText: tPcApp('zh-CN', 'voiceHud.hint.withTargetExpanded'),
+      hintItems: buildVoiceHudHintItems('zh-CN', true, true),
+    });
+    expect(pillEl.className).toBe('pill narrow-bars');
+    expect(leftPane.className).toBe('left-pane has-body');
+    expect(barsEl.className).toBe('bars hidden');
+    expect(contextEl.parentElement).toBe(leftPane);
+    expect(contextEl.className).toBe('context visible');
+    expect(leftPane.children.indexOf(contextEl)).toBeLessThan(leftPane.children.indexOf(liveBox));
+
+    // Switch back to wide split -> #context returns to #right-pane
+    updateFn({
+      cmd: 'show',
+      state: 'listening',
+      title: tPcApp('zh-CN', 'voiceHud.listening'),
+      text: '切回分栏',
+      level: 0.3,
+      overlayWidth: 760,
+      textMaxHeight: 120,
+      contextMaxHeight: 140,
+      activeSession: { label: 'cd', state: 'running', stateLabel: tPcApp('zh-CN', 'voiceHud.sessionState.running'), isSub: false },
+      noSessionLabel: tPcApp('zh-CN', 'voiceHud.noActiveSession'),
+      previewExpanded: true,
+      recentMessages: [{ role: 'assistant', roleLabel: tPcApp('zh-CN', 'voiceHud.role.assistant'), text: '全部通过' }],
+      recentContextLabel: tPcApp('zh-CN', 'voiceHud.recentContext'),
+      hintText: tPcApp('zh-CN', 'voiceHud.hint.withTargetExpanded'),
+      hintItems: buildVoiceHudHintItems('zh-CN', true, true),
+    });
+    expect(pillEl.className).toBe('pill split');
+    expect(contextEl.parentElement).toBe(rightPane);
+    expect(sessionPill.parentElement).toBe(rightHeader);
+
+    // 3. Narrow screen bounds, single-column chrome reservation, and CSS/Swift narrow-header guards
+    const shortNoTarget = computeWinOverlayLayout('说说说', { x: 0, y: 0, width: 1280, height: 800 }, {
+      hasFooterHint: true,
+      hasActiveSession: false,
+      previewExpanded: false,
+      recentMessages: [],
+    });
+    expect(shortNoTarget.height).toBeGreaterThanOrEqual(114);
+    expect(shortNoTarget.height - shortNoTarget.textMaxHeight).toBeGreaterThanOrEqual(92);
+
+    const longSingleNoCtx = computeWinOverlayLayout(
+      '语音输入超长测试内容验证边界与自动滚动行为不会遮挡底部快捷键。'.repeat(25),
+      { x: 0, y: 0, width: 1280, height: 800 },
+      { hasFooterHint: true, hasActiveSession: true, previewExpanded: false, recentMessages: [] },
+    );
+    expect(longSingleNoCtx.height).toBeLessThanOrEqual(520);
+    expect(longSingleNoCtx.height - longSingleNoCtx.textMaxHeight).toBeGreaterThanOrEqual(92);
+
+    expect(html).toContain('.live-box {');
+    expect(html).toContain('overflow: hidden;');
+    expect(html).toContain('.bars.hidden { display: none; }');
+    expect(html.indexOf("footer.innerHTML = '';")).toBeLessThan(html.indexOf('text.scrollTop = text.scrollHeight;'));
+
+    const swiftPath = join(dirname(fileURLToPath(import.meta.url)), '..', 'native', 'imcodes-speech.swift');
+    const swiftSrc = readFileSync(swiftPath, 'utf8');
+    expect(swiftSrc).toContain('let barsWidth = showBars ? (CGFloat(activeBarCount) * 5.0 - 2.5) : 0.0');
+    expect(swiftSrc).toContain('let maxPillWidth = max(0.0, pillRightX - pillX)');
+    expect(swiftSrc).not.toContain('let maxPillWidth = max(60.0, barsStartX - pillX - 8.0)');
+
     const narrow360 = computeWinOverlayLayout('窄屏测试超长连续语音文本不应该超出可用宽度', { x: 0, y: 0, width: 360, height: 640 }, {
       hasFooterHint: true,
       hasActiveSession: true,

@@ -1840,10 +1840,11 @@ final class GlobalVoiceOverlayController {
         logoView.frame = NSRect(x: 14.0, y: topRowY + 1.0, width: 26.0, height: 26.0)
       }
       dotView.frame = NSRect(x: leftHeaderTextStartX, y: topRowY + 10.0, width: 8.0, height: 8.0)
-      let barsWidth = CGFloat(barCount) * 5.0
+      let barsWidth = showBars ? (CGFloat(barCount) * 5.0 - 2.5) : 0.0
       let barsStartX = leftWidth - 14.0 - barsWidth
       let titleX = leftHeaderTextStartX + 13.0
-      let titleW = min(max(52.0, barsStartX - titleX - 6.0), max(52.0, (title as NSString).size(withAttributes: [.font: titleLabel.font!]).width + 6.0))
+      let titleGap: CGFloat = showBars ? 6.0 : 0.0
+      let titleW = min(max(52.0, barsStartX - titleX - titleGap), max(52.0, (title as NSString).size(withAttributes: [.font: titleLabel.font!]).width + 6.0))
       titleLabel.frame = NSRect(x: titleX, y: topRowY + 5.0, width: titleW, height: 18.0)
 
       for i in 0..<barCount {
@@ -2033,24 +2034,34 @@ final class GlobalVoiceOverlayController {
     if hasLogo {
       logoView.frame = NSRect(x: 14, y: topRowY + 1.0, width: 26, height: 26)
     }
-    let barsWidth = CGFloat(barCount) * 5.0
+    let hasSession = !sessionLabel.stringValue.isEmpty
+    let activeBarCount = showBars ? ((currentWidth < 360.0 && hasSession) ? 10 : barCount) : 0
+    let barsWidth = showBars ? (CGFloat(activeBarCount) * 5.0 - 2.5) : 0.0
     let barsStartX: CGFloat = currentWidth - contentLeftX - barsWidth
+    let pillRightX: CGFloat = showBars ? (barsStartX - 8.0) : (currentWidth - contentLeftX)
     dotView.frame = NSRect(x: headerTextStartX, y: topRowY + 10.0, width: 8, height: 8)
 
-    let titleWidth = min(96.0, max(52.0, (title as NSString).size(withAttributes: [.font: titleLabel.font!]).width + 6.0))
+    let rawTitleW = ceil((title as NSString).size(withAttributes: [.font: titleLabel.font!]).width) + 6.0
     let titleX = headerTextStartX + 13.0
+    let sessionTextW = ceil((sessionLabel.stringValue as NSString).size(withAttributes: [.font: sessionLabel.font!]).width)
+    let pillDesiredW = hasSession ? max(80.0, 19.0 + sessionTextW + 16.0) : 0.0
+    let availHeaderW = max(52.0, pillRightX - titleX - (hasSession ? 8.0 : 0.0))
+    let reservedPillW = hasSession ? min(pillDesiredW, 115.0) : 0.0
+    let maxTitleForSession = hasSession ? max(48.0, availHeaderW - reservedPillW) : availHeaderW
+    let titleWidth = min(max(44.0, rawTitleW), hasSession ? min(max(96.0, rawTitleW), maxTitleForSession) : availHeaderW)
     titleLabel.frame = NSRect(x: titleX, y: topRowY + 5.0, width: titleWidth, height: 18)
 
     let pillX = titleX + titleWidth + 8.0
-    let maxPillWidth = max(60.0, barsStartX - pillX - 8.0)
+    let maxPillWidth = max(0.0, pillRightX - pillX)
     positionSessionPill(in: leftPaneView, x: pillX, y: topRowY + 3.0, maxPillWidth: maxPillWidth)
 
     for i in 0..<barCount {
       let bar = barViews[i]
-      bar.isHidden = !showBars
-      if showBars {
+      let visible = showBars && i < activeBarCount
+      bar.isHidden = !visible
+      if visible {
         let sample = barHistory[i]
-        let centerDist = abs(Double(i) - Double(barCount - 1) / 2.0) / (Double(barCount - 1) / 2.0)
+        let centerDist = abs(Double(i) - Double(activeBarCount - 1) / 2.0) / (Double(max(2, activeBarCount)) - 1.0)
         let envelope = 1.0 - centerDist * 0.25
         let jitter = sample > 0.01 ? (0.85 + 0.15 * sin(Double(tickCount + i) * 0.9)) : 1.0
         let h = CGFloat(round(4.0 + min(1.0, sample * envelope * jitter) * 18.0))

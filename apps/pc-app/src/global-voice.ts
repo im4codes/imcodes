@@ -320,8 +320,9 @@ export const WIN_OVERLAY_HEIGHT = 68;
 export const WIN_OVERLAY_MAX_HEIGHT = GLOBAL_VOICE_OVERLAY_MAX_HEIGHT;
 const WIN_OVERLAY_EDGE_MARGIN = 16;
 const WIN_OVERLAY_BOTTOM_MARGIN = 28;
-const WIN_OVERLAY_HEADER_OVERHEAD_HEIGHT = 47;
+const WIN_OVERLAY_HEADER_OVERHEAD_HEIGHT = 46;
 const WIN_OVERLAY_FOOTER_HEIGHT = 24;
+const WIN_OVERLAY_LIVE_BOX_CHROME_HEIGHT = 24; // 6px gap + 16px vertical padding + 2px border
 const WIN_OVERLAY_LINE_HEIGHT_PX = 20;
 const WIN_OVERLAY_SPLIT_MIN_AVAIL_WIDTH = 520;
 const WIN_OVERLAY_BAR_COUNT = 16;
@@ -473,9 +474,11 @@ export function computeWinOverlayLayout(
     const leftInnerWidth = Math.max(140, leftWidth - 48);
     const rightInnerWidth = Math.max(140, rightWidth - 28);
 
-    const footerLines = options?.hasFooterHint ? (leftWidth < 310 ? 2 : 1) : 0;
-    const splitFooterHeight = footerLines > 0 ? footerLines * 20 + 4 : 0;
-    const leftChromeHeight = 24 + 28 + 8 + 16 + (splitFooterHeight > 0 ? 8 + splitFooterHeight : 0);
+    const footerLines = options?.hasFooterHint
+      ? (options?.hasActiveSession !== false ? (leftWidth < 370 ? 2 : 1) : (leftWidth < 200 ? 2 : 1))
+      : 0;
+    const splitFooterHeight = footerLines > 0 ? footerLines * 18 + Math.max(0, footerLines - 1) * 4 + 2 : 0;
+    const leftChromeHeight = 26 + 24 + 8 + 18 + (splitFooterHeight > 0 ? 8 + splitFooterHeight : 0);
 
     let wrappedTextLines = 1;
     if (trimmed.length > 0) {
@@ -514,7 +517,7 @@ export function computeWinOverlayLayout(
 
   let width = minWidth;
   if (trimmed.length > 0 || hasContext) {
-    const charPx = 6.8;
+    const charPx = 7.4;
     let maxSingleLinePx = 0;
     if (trimmed.length > 0) {
       for (const line of trimmed.split(/\r?\n/)) {
@@ -529,50 +532,74 @@ export function computeWinOverlayLayout(
         if (px > maxSingleLinePx) maxSingleLinePx = px;
       }
     }
-    width = Math.max(minWidth, Math.min(maxSingleWidth, maxSingleLinePx + 36));
+    width = Math.max(minWidth, Math.min(maxSingleWidth, maxSingleLinePx + 54));
   }
 
-  const contentWidth = Math.max(120, width - 32);
+  const leftPaneInnerWidth = Math.max(120, width - 30);
+  const textInnerWidth = Math.max(100, width - 52);
+  const singleFooterLines = options?.hasFooterHint
+    ? (options?.hasActiveSession !== false ? (leftPaneInnerWidth < 360 ? 2 : 1) : (leftPaneInnerWidth < 180 ? 2 : 1))
+    : 0;
+  const actualSingleFooterHeight = singleFooterLines > 0
+    ? singleFooterLines * 18 + Math.max(0, singleFooterLines - 1) * 4
+    : 0;
+  const footerWithGap = actualSingleFooterHeight > 0 ? 6 + actualSingleFooterHeight : 0;
+
+  let wrappedLines = 0;
+  if (trimmed.length > 0) {
+    const charPx = 7.4;
+    for (const line of trimmed.split(/\r?\n/)) {
+      const units = measureWinOverlayLineUnits(line);
+      const linePx = units * charPx * 1.06;
+      wrappedLines += Math.max(1, Math.ceil(linePx / textInnerWidth));
+    }
+  }
+
   let contextHeight = 0;
   let contextMaxHeight = 0;
   if (hasContext) {
+    const nonCtxOverhead =
+      WIN_OVERLAY_HEADER_OVERHEAD_HEIGHT
+      + footerWithGap
+      + (trimmed.length > 0 ? WIN_OVERLAY_LIVE_BOX_CHROME_HEIGHT + WIN_OVERLAY_LINE_HEIGHT_PX : 0);
+    const maxAvailCtx = Math.max(24, effectiveCap - nonCtxOverhead - 6);
     if (previewExpanded) {
       let totalLines = 0;
       for (const msg of shownMessages) {
         const units = measureWinOverlayLineUnits(msg.text) + 5;
-        totalLines += Math.max(1, Math.ceil((units * 6.1 * 1.06) / Math.max(100, contentWidth - 16)));
+        totalLines += Math.max(1, Math.ceil((units * 6.1 * 1.06) / Math.max(100, leftPaneInnerWidth - 8)));
       }
-      const rawCtx = 14 + totalLines * 16 + Math.max(0, shownMessages.length - 1) * 5;
-      const capCtx = Math.max(60, Math.min(180, Math.floor(effectiveCap * 0.38)));
+      const rawCtx = 8 + totalLines * 16 + Math.max(0, shownMessages.length - 1) * 5;
+      const capCtx = Math.max(40, Math.min(180, Math.floor(effectiveCap * 0.38), maxAvailCtx));
       contextMaxHeight = capCtx;
       contextHeight = Math.min(capCtx, rawCtx);
     } else {
       const single = shownMessages[0];
       const units = single ? measureWinOverlayLineUnits(single.text) + 5 : 0;
-      const lines = single ? Math.min(2, Math.max(1, Math.ceil((units * 6.1 * 1.06) / Math.max(100, contentWidth - 16)))) : 0;
-      contextMaxHeight = 42;
-      contextHeight = lines > 0 ? 12 + lines * 15 : 0;
+      const lines = single ? Math.min(2, Math.max(1, Math.ceil((units * 6.1 * 1.06) / Math.max(100, leftPaneInnerWidth - 8)))) : 0;
+      contextMaxHeight = Math.min(42, maxAvailCtx);
+      contextHeight = lines > 0 ? Math.min(contextMaxHeight, 8 + lines * 16) : 0;
     }
   }
 
-  const singleLineHeightPx = 17;
-  const overheadWithContextAndFooter =
-    WIN_OVERLAY_HEADER_OVERHEAD_HEIGHT + footerHeight + (contextHeight > 0 ? contextHeight + 6 : 0);
-  let height = Math.min(effectiveCap, Math.max(minHeight, overheadWithContextAndFooter + (trimmed.length > 0 ? singleLineHeightPx + 4 : 0)));
+  const contextWithGap = contextHeight > 0 ? 6 + contextHeight : 0;
+  const nonTextOverhead = WIN_OVERLAY_HEADER_OVERHEAD_HEIGHT + footerWithGap + contextWithGap;
+  let height = Math.min(effectiveCap, Math.max(minHeight, nonTextOverhead));
   let textMaxHeight = 0;
 
   if (trimmed.length > 0) {
-    const charPx = 6.8;
-    const lines = trimmed.split(/\r?\n/);
-    let wrappedLines = 0;
-    for (const line of lines) {
-      const units = measureWinOverlayLineUnits(line);
-      const linePx = units * charPx * 1.06;
-      wrappedLines += Math.max(1, Math.ceil(linePx / contentWidth));
+    if (!options?.hasFooterHint && !hasContext && wrappedLines <= 1) {
+      height = minHeight;
+      textMaxHeight = WIN_OVERLAY_LINE_HEIGHT_PX;
+    } else {
+      const desiredHeight =
+        nonTextOverhead + WIN_OVERLAY_LIVE_BOX_CHROME_HEIGHT + wrappedLines * WIN_OVERLAY_LINE_HEIGHT_PX + 2;
+      height = Math.max(minHeight, Math.min(effectiveCap, desiredHeight));
+      textMaxHeight = Math.max(
+        WIN_OVERLAY_LINE_HEIGHT_PX,
+        height - nonTextOverhead - WIN_OVERLAY_LIVE_BOX_CHROME_HEIGHT,
+      );
     }
-    const desiredHeight = overheadWithContextAndFooter + wrappedLines * singleLineHeightPx + 4;
-    height = Math.max(minHeight, Math.min(effectiveCap, desiredHeight));
-    textMaxHeight = Math.max(singleLineHeightPx, height - overheadWithContextAndFooter);
   }
 
   if (!workArea) {
@@ -636,7 +663,10 @@ export function buildWinOverlayDataUri(iconPath: string | null): string {
   .left-pane {
     width: 100%; height: 100%; box-sizing: border-box;
     padding: 10px 14px;
-    display: flex; flex-direction: column; justify-content: center; gap: 6px; min-width: 0;
+    display: flex; flex-direction: column; justify-content: center; gap: 6px; min-width: 0; overflow: hidden;
+  }
+  .left-pane.has-body {
+    justify-content: flex-start;
   }
   .pill.split .left-pane {
     flex: 0 0 46%; width: auto; min-width: 220px; max-width: 400px;
@@ -653,8 +683,9 @@ export function buildWinOverlayDataUri(iconPath: string | null): string {
     display: flex;
   }
   .header {
-    display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; flex-shrink: 0;
+    display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; flex-shrink: 0;
   }
+  .pill.split .header { gap: 8px; }
   .right-header {
     display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-width: 0; flex-shrink: 0;
   }
@@ -665,15 +696,16 @@ export function buildWinOverlayDataUri(iconPath: string | null): string {
   .logo { width: 24px; height: 24px; border-radius: 7px; flex-shrink: 0; object-fit: cover; }
   .dot { width: 8px; height: 8px; border-radius: 9999px; flex-shrink: 0; background: #f59e0b; }
   .dot.listening { background: #22d3ee; box-shadow: 0 0 8px rgba(34, 211, 238, 0.55); }
-  .title { flex: 0 1 auto; min-width: 0; font-size: 12.5px; font-weight: 600; color: #f8fafc; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .title { flex: 0 0 auto; max-width: 118px; min-width: 0; font-size: 12.5px; font-weight: 600; color: #f8fafc; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pill.split .title { flex: 0 1 auto; max-width: none; }
   .session-pill {
-    display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 240px;
+    display: inline-flex; align-items: center; gap: 6px; min-width: 44px; max-width: 240px;
     padding: 3px 10px; border-radius: 9999px; background: rgba(30, 41, 59, 0.92);
     border: 1px solid rgba(148, 163, 184, 0.24); font-size: 11px; font-weight: 500; color: #e2e8f0;
-    margin-left: auto; flex-shrink: 0;
+    margin-left: auto; flex: 0 1 auto; overflow: hidden;
   }
   .pill.split .right-header .session-pill {
-    margin-left: 0; flex-shrink: 1;
+    margin-left: 0; min-width: 0; flex-shrink: 1;
   }
   .session-pill.empty { opacity: 0.7; }
   .session-dot { width: 6px; height: 6px; border-radius: 9999px; flex-shrink: 0; background: #94a3b8; }
@@ -691,6 +723,7 @@ export function buildWinOverlayDataUri(iconPath: string | null): string {
     mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.32) 0%, #000000 18%, #000000 100%);
   }
   .context.visible { display: flex; }
+  .left-pane .context { flex: 0 1 auto; padding: 2px 2px; }
   .context::-webkit-scrollbar { display: none; }
   .ctx-row { font-size: 11.5px; line-height: 16px; color: #cbd5e1; overflow-wrap: anywhere; word-break: break-word; }
   .ctx-row.collapsed {
@@ -700,17 +733,17 @@ export function buildWinOverlayDataUri(iconPath: string | null): string {
   .ctx-role.assistant { color: #6ee7b7; }
   .ctx-role.user { color: #93c5fd; }
   .live-box {
-    display: flex; align-items: flex-start; gap: 6px; width: 100%; box-sizing: border-box;
+    display: flex; flex-direction: column; align-items: stretch; gap: 6px; width: 100%; box-sizing: border-box;
     padding: 8px 10px; border-radius: 12px;
     background: rgba(15, 23, 42, 0.70);
     border: 1px solid rgba(34, 211, 238, 0.36);
-    flex: 1 1 auto; min-height: 0;
+    flex: 1 1 auto; min-height: 0; overflow: hidden;
   }
   .live-box.hidden { display: none; }
   .text {
     font-size: 14.5px; line-height: 20px; font-weight: 500; color: #f8fafc;
     white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
-    overflow-y: auto; scrollbar-width: none; width: 100%; flex: 1 1 auto;
+    overflow-y: auto; scrollbar-width: none; width: 100%; flex: 1 1 auto; min-height: 0;
   }
   .text::-webkit-scrollbar { display: none; }
   .caret {
@@ -723,6 +756,7 @@ export function buildWinOverlayDataUri(iconPath: string | null): string {
     font-size: 10.5px; line-height: 14px; color: #94a3b8;
     min-width: 0; flex-shrink: 0;
   }
+  .left-pane.has-body .footer { margin-top: auto; }
   .footer:empty { display: none; }
   .hint-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
   .kbd {
@@ -733,6 +767,8 @@ export function buildWinOverlayDataUri(iconPath: string | null): string {
   }
   .hint-lbl { font-size: 10.5px; font-weight: 600; color: #94a3b8; }
   .bars { display: flex; align-items: center; gap: 2px; height: 22px; flex-shrink: 0; margin-left: auto; }
+  .bars.hidden { display: none; }
+  .pill.narrow-bars .bar:nth-child(n+11) { display: none; }
   .bar { width: 3px; height: 4px; border-radius: 9999px; background: linear-gradient(180deg, #34d399 0%, #22d3ee 100%); opacity: 0.6; transition: height 60ms ease-out; }
 </style>
 </head>
@@ -774,6 +810,8 @@ export function buildWinOverlayDataUri(iconPath: string | null): string {
     window.__imcodesWinVoiceOverlayUpdate = function(payload) {
       if (!payload || typeof payload !== 'object') return;
       const pill = document.getElementById('pill');
+      const leftPane = document.getElementById('left-pane');
+      const rightPane = document.getElementById('right-pane');
       const leftHeader = document.getElementById('left-header');
       const rightHeader = document.getElementById('right-header');
       const recentCtxLabel = document.getElementById('recent-context-label');
@@ -821,11 +859,21 @@ export function buildWinOverlayDataUri(iconPath: string | null): string {
       const hasContext = shown.length > 0;
       const overlayWidth = typeof payload.overlayWidth === 'number' ? payload.overlayWidth : ${WIN_OVERLAY_SPLIT_MIN_AVAIL_WIDTH};
       const isSplit = hasContext && overlayWidth >= ${WIN_OVERLAY_SPLIT_MIN_AVAIL_WIDTH};
-      pill.className = isSplit ? 'pill split' : 'pill';
+      const isNarrowBars = !isSplit && overlayWidth <= 360;
+      const nextText = typeof payload.text === 'string' ? payload.text : '';
+      const hasBody = !isSplit && (nextText.length > 0 || hasContext);
+      pill.className = isSplit ? 'pill split' : (isNarrowBars ? 'pill narrow-bars' : 'pill');
+      leftPane.className = hasBody ? 'left-pane has-body' : 'left-pane';
       if (isSplit) {
         rightHeader.insertBefore(sessionPill, recentCtxLabel);
+        if (contextEl.parentElement !== rightPane) {
+          rightPane.appendChild(contextEl);
+        }
       } else {
         leftHeader.insertBefore(sessionPill, barsEl);
+        if (contextEl.parentElement !== leftPane || contextEl.nextElementSibling !== liveBox) {
+          leftPane.insertBefore(contextEl, liveBox);
+        }
       }
       if (hasContext) {
         for (const msg of shown) {
@@ -845,13 +893,11 @@ export function buildWinOverlayDataUri(iconPath: string | null): string {
         }
         contextEl.className = 'context visible';
         contextEl.style.maxHeight = (typeof payload.contextMaxHeight === 'number' && payload.contextMaxHeight > 0 ? payload.contextMaxHeight : 160) + 'px';
-        contextEl.scrollTop = contextEl.scrollHeight;
       } else {
         contextEl.className = 'context';
         contextEl.style.maxHeight = '';
       }
 
-      const nextText = typeof payload.text === 'string' ? payload.text : '';
       text.textContent = nextText;
       if (payload.state === 'listening' && (isSplit || nextText.length > 0)) {
         const caret = document.createElement('span');
@@ -867,9 +913,6 @@ export function buildWinOverlayDataUri(iconPath: string | null): string {
         text.style.maxHeight = payload.textMaxHeight + 'px';
       } else {
         text.style.maxHeight = '';
-      }
-      if (nextText) {
-        text.scrollTop = text.scrollHeight;
       }
 
       footer.innerHTML = '';
@@ -891,6 +934,13 @@ export function buildWinOverlayDataUri(iconPath: string | null): string {
       } else {
         footer.textContent = typeof payload.hintText === 'string' ? payload.hintText : '';
       }
+      if (hasContext) {
+        contextEl.scrollTop = contextEl.scrollHeight;
+      }
+      if (nextText) {
+        text.scrollTop = text.scrollHeight;
+      }
+      barsEl.className = payload.state === 'listening' ? 'bars' : 'bars hidden';
       const level = payload.state === 'listening' ? Math.max(0, Math.min(1, Number(payload.level) || 0)) : 0;
       history.shift();
       history.push(level);
