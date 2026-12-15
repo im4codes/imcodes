@@ -10639,7 +10639,7 @@ function UserMessageText({
     hoistImagePreviews: compactPathBadge,
   });
   const MAX_COLLAPSED_SPLIT_USER_IMAGES = 2;
-  const MAX_COLLAPSED_PURE_USER_IMAGES = 6;
+  const MAX_COLLAPSED_PURE_USER_IMAGES = 8;
   const totalUserImages = richContent.imagePreviews.length;
   const hasImages = !isAgent && totalUserImages > 0;
   const hasMultiImages = !isAgent && totalUserImages > 1;
@@ -10662,7 +10662,9 @@ function UserMessageText({
           ? ' is-grid-3'
           : visibleImagePreviews.length === 4
             ? ' is-grid-4'
-            : ' is-grid-6')
+            : visibleImagePreviews.length <= 6
+              ? ' is-grid-6'
+              : ' is-grid-8')
     : '';
   const disableFold = hasImages && !richContent.hasBodyNodes;
   const lineLimit = isAgent

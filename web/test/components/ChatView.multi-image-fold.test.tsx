@@ -79,7 +79,7 @@ describe('ChatView — multi-image user bubble collapse & expand', () => {
     vi.unstubAllGlobals();
   });
 
-  it('renders 1 image unchanged and displays 2, 3, 4, and 6 image-only user messages as compact grids without overflow', () => {
+  it('renders 1 image unchanged and displays 2, 3, 4, 6, and 8 image-only user messages as compact grids without overflow', () => {
     const ws = {
       fsReadFile: vi.fn(),
       onMessage: vi.fn(() => () => undefined),
@@ -92,7 +92,8 @@ describe('ChatView — multi-image user bubble collapse & expand', () => {
           makeUserEvent({ text: makeImageAttachmentsText(3) }, 3000),
           makeUserEvent({ text: makeImageAttachmentsText(4) }, 4000),
           makeUserEvent({ text: makeImageAttachmentsText(6) }, 5000),
-          makeUserEvent({ text: makeImageAttachmentsText(2, 'two shots with text') }, 6000),
+          makeUserEvent({ text: makeImageAttachmentsText(8) }, 6000),
+          makeUserEvent({ text: makeImageAttachmentsText(2, 'two shots with text') }, 7000),
         ]}
         loading={false}
         hasOlderHistory={false}
@@ -104,19 +105,20 @@ describe('ChatView — multi-image user bubble collapse & expand', () => {
     );
 
     const bubbles = container.querySelectorAll('.chat-user.chat-user-origin-user');
-    expect(bubbles).toHaveLength(6);
+    expect(bubbles).toHaveLength(7);
 
     // 1 image: untouched, no has-multi-images, no grid class
     expect(bubbles[0]!.querySelector('.chat-user-message-fold.has-multi-images')).toBeNull();
     expect(bubbles[0]!.querySelectorAll('.chat-user-media-pane .chat-local-image-preview')).toHaveLength(1);
     expect(bubbles[0]!.querySelector('.chat-user-media-overflow-btn')).toBeNull();
 
-    // 2, 3, 4, 6 pure images: grid classes, full count shown, no overflow toggle
+    // 2, 3, 4, 6, 8 pure images: grid classes, full count shown, no overflow toggle
     const expectedGrids: Array<[number, number, string]> = [
       [1, 2, 'is-grid-2'],
       [2, 3, 'is-grid-3'],
       [3, 4, 'is-grid-4'],
       [4, 6, 'is-grid-6'],
+      [5, 8, 'is-grid-8'],
     ];
     for (const [bubbleIdx, imgCount, gridClass] of expectedGrids) {
       const bubble = bubbles[bubbleIdx]!;
@@ -129,13 +131,13 @@ describe('ChatView — multi-image user bubble collapse & expand', () => {
     }
 
     // 2 images + text: split layout, no overflow toggle
-    expect(bubbles[5]!.querySelector('.chat-user-message-fold.has-split-layout.has-multi-images')).toBeTruthy();
-    expect(bubbles[5]!.querySelectorAll('.chat-user-media-pane .chat-local-image-preview')).toHaveLength(2);
-    expect(bubbles[5]!.querySelector('.chat-user-media-overflow-btn')).toBeNull();
-    expect(bubbles[5]!.querySelector('.chat-user-text-pane')?.textContent?.trim()).toBe('two shots with text');
+    expect(bubbles[6]!.querySelector('.chat-user-message-fold.has-split-layout.has-multi-images')).toBeTruthy();
+    expect(bubbles[6]!.querySelectorAll('.chat-user-media-pane .chat-local-image-preview')).toHaveLength(2);
+    expect(bubbles[6]!.querySelector('.chat-user-media-overflow-btn')).toBeNull();
+    expect(bubbles[6]!.querySelector('.chat-user-text-pane')?.textContent?.trim()).toBe('two shots with text');
   });
 
-  it.each([7, 9])('caps %i image-only user messages at 6-tile grid by default and toggles expand/collapse cleanly', (count) => {
+  it.each([9, 12])('caps %i image-only user messages at 8-tile (4x2) grid by default and toggles expand/collapse cleanly', (count) => {
     const ws = {
       fsReadFile: vi.fn(),
       onMessage: vi.fn(() => () => undefined),
@@ -155,32 +157,32 @@ describe('ChatView — multi-image user bubble collapse & expand', () => {
     const bubble = container.querySelector('.chat-user.chat-user-origin-user') as HTMLElement;
     expect(bubble).toBeTruthy();
     const mediaPane = bubble.querySelector('.chat-user-media-pane') as HTMLElement;
-    expect(mediaPane.classList.contains('is-grid-6')).toBe(true);
+    expect(mediaPane.classList.contains('is-grid-8')).toBe(true);
     expect(mediaPane.classList.contains('has-overflow-images')).toBe(true);
     expect(mediaPane.classList.contains('is-expanded')).toBe(false);
-    expect(bubble.querySelectorAll('.chat-user-media-pane .chat-local-image-preview')).toHaveLength(6);
+    expect(bubble.querySelectorAll('.chat-user-media-pane .chat-local-image-preview')).toHaveLength(8);
 
     const btn = bubble.querySelector('.chat-user-media-overflow-btn') as HTMLButtonElement;
     expect(btn).toBeTruthy();
     expect(btn.getAttribute('data-copy-ignore')).toBe('true');
     expect(btn.getAttribute('aria-expanded')).toBe('false');
-    expect(btn.textContent).toBe(`chat.user_images_expand:${count - 6}`);
+    expect(btn.textContent).toBe(`chat.user_images_expand:${count - 8}`);
 
     // Expand to show all images
     fireEvent.click(btn);
     expect(mediaPane.classList.contains('is-expanded')).toBe(true);
-    expect(mediaPane.classList.contains('is-grid-6')).toBe(false);
+    expect(mediaPane.classList.contains('is-grid-8')).toBe(false);
     expect(bubble.querySelectorAll('.chat-user-media-pane .chat-local-image-preview')).toHaveLength(count);
     expect(btn.getAttribute('aria-expanded')).toBe('true');
     expect(btn.textContent).toBe('chat.user_images_collapse');
 
-    // Collapse back to 6-tile grid
+    // Collapse back to 8-tile grid
     fireEvent.click(btn);
     expect(mediaPane.classList.contains('is-expanded')).toBe(false);
-    expect(mediaPane.classList.contains('is-grid-6')).toBe(true);
-    expect(bubble.querySelectorAll('.chat-user-media-pane .chat-local-image-preview')).toHaveLength(6);
+    expect(mediaPane.classList.contains('is-grid-8')).toBe(true);
+    expect(bubble.querySelectorAll('.chat-user-media-pane .chat-local-image-preview')).toHaveLength(8);
     expect(btn.getAttribute('aria-expanded')).toBe('false');
-    expect(btn.textContent).toBe(`chat.user_images_expand:${count - 6}`);
+    expect(btn.textContent).toBe(`chat.user_images_expand:${count - 8}`);
   });
 
   it('resets expanded image state when pure or split messages drop below their collapse threshold and grow again', () => {
@@ -188,7 +190,7 @@ describe('ChatView — multi-image user bubble collapse & expand', () => {
       fsReadFile: vi.fn(),
       onMessage: vi.fn(() => () => undefined),
     };
-    const pureBase = makeUserEvent({ text: makeImageAttachmentsText(8) }, 1000);
+    const pureBase = makeUserEvent({ text: makeImageAttachmentsText(10) }, 1000);
     const splitBase = makeUserEvent({ text: makeImageAttachmentsText(4, 'split note') }, 2000);
     const { container, rerender } = render(
       <ChatView
@@ -207,14 +209,14 @@ describe('ChatView — multi-image user bubble collapse & expand', () => {
     fireEvent.click(initialBtns[0]!);
     fireEvent.click(initialBtns[1]!);
     const expandedBubbles = container.querySelectorAll('.chat-user.chat-user-origin-user');
-    expect(expandedBubbles[0]!.querySelectorAll('.chat-user-media-pane .chat-local-image-preview')).toHaveLength(8);
+    expect(expandedBubbles[0]!.querySelectorAll('.chat-user-media-pane .chat-local-image-preview')).toHaveLength(10);
     expect(expandedBubbles[1]!.querySelectorAll('.chat-user-media-pane .chat-local-image-preview')).toHaveLength(4);
 
-    // Drop pure <= 6 and split <= 2
+    // Drop pure <= 8 and split <= 2
     rerender(
       <ChatView
         events={[
-          { ...pureBase, payload: { text: makeImageAttachmentsText(6) } } as unknown as TimelineEvent,
+          { ...pureBase, payload: { text: makeImageAttachmentsText(8) } } as unknown as TimelineEvent,
           { ...splitBase, payload: { text: makeImageAttachmentsText(2, 'split note') } } as unknown as TimelineEvent,
         ]}
         loading={false}
@@ -240,7 +242,7 @@ describe('ChatView — multi-image user bubble collapse & expand', () => {
       />,
     );
     const resetBubbles = container.querySelectorAll('.chat-user.chat-user-origin-user');
-    expect(resetBubbles[0]!.querySelectorAll('.chat-user-media-pane .chat-local-image-preview')).toHaveLength(6);
+    expect(resetBubbles[0]!.querySelectorAll('.chat-user-media-pane .chat-local-image-preview')).toHaveLength(8);
     expect(resetBubbles[0]!.querySelector('.chat-user-media-overflow-btn')?.getAttribute('aria-expanded')).toBe('false');
     expect(resetBubbles[1]!.querySelectorAll('.chat-user-media-pane .chat-local-image-preview')).toHaveLength(2);
     expect(resetBubbles[1]!.querySelector('.chat-user-media-overflow-btn')?.getAttribute('aria-expanded')).toBe('false');
@@ -308,11 +310,12 @@ describe('ChatView — multi-image user bubble collapse & expand', () => {
     // Split 2-column side-by-side grid + wide clamped left pane + responsive 720px & 259px rules
     expect(css).toMatch(/\.chat-user\.chat-user-origin-user\s+\.chat-user-message-fold\.has-split-layout\.has-multi-images\s+\.chat-user-media-pane\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);[^}]*flex:\s*0\s+0\s+clamp\(156px,\s*52%,\s*340px\);[^}]*max-width:\s*min\(340px,\s*56%\);/);
     expect(css).toMatch(/@media\s*\(min-width:\s*720px\)\s*\{[\s\S]*\.chat-user\.chat-user-origin-user\s+\.chat-user-message-fold\.has-split-layout\.has-multi-images\s+\.chat-user-media-pane\s*\{[^}]*flex:\s*0\s+0\s+clamp\(220px,\s*48%,\s*380px\);[^}]*max-width:\s*min\(380px,\s*52%\);/);
-    // Pure multi-image grid columns & <= 120px collapsed height caps
+    // Pure multi-image grid columns & <= 115px collapsed height caps
     expect(css).toMatch(/\.chat-user-message-fold\.has-multi-images:not\(\.has-split-layout\)\s+\.chat-user-media-pane\.is-grid-2,[\s\S]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);/);
     expect(css).toMatch(/\.chat-user-message-fold\.has-multi-images:not\(\.has-split-layout\)\s+\.chat-user-media-pane\.is-grid-3,[\s\S]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\);/);
+    expect(css).toMatch(/\.chat-user-message-fold\.has-multi-images:not\(\.has-split-layout\)\s+\.chat-user-media-pane\.is-grid-8\s*\{[^}]*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\);/);
     expect(css).toMatch(/\.chat-user-message-fold\.has-multi-images:not\(\.has-split-layout\)\s+\.chat-user-media-pane\.is-grid-4\s+\.chat-local-image-preview-img,[\s\S]*max-height:\s*36px;/);
-    expect(css).toMatch(/\.chat-user-message-fold\.has-multi-images:not\(\.has-split-layout\)\s+\.chat-user-media-pane\.is-grid-6\.has-overflow-images:not\(\.is-expanded\)\s+\.chat-local-image-preview-img\s*\{[^}]*max-height:\s*26px;/);
+    expect(css).toMatch(/\.chat-user-message-fold\.has-multi-images:not\(\.has-split-layout\)\s+\.chat-user-media-pane\.is-grid-8\.has-overflow-images:not\(\.is-expanded\)\s+\.chat-local-image-preview-img\s*\{[^}]*max-height:\s*26px;/);
     expect(css).toMatch(/\.chat-user-media-overflow-btn\s*\{[^}]*white-space:\s*nowrap;[^}]*user-select:\s*none;/);
 
     for (const locale of SUPPORTED_LOCALES) {
@@ -324,7 +327,7 @@ describe('ChatView — multi-image user bubble collapse & expand', () => {
     }
   });
 
-  it('keeps multi-image bubbles full-width, split 2-up side-by-side, and collapsed media height <= 120px in Chromium (390px & 1280px)', { timeout: 30000 }, async () => {
+  it('keeps multi-image bubbles full-width, split 2-up side-by-side, and collapsed media height <= 115px across 2/3/4/6/8/9 pure & split in dark and light Chromium (390px & 1280px)', { timeout: 30000 }, async () => {
     const require = createRequire(import.meta.url);
     let chromium: (typeof import('playwright'))['chromium'];
     try {
@@ -336,15 +339,37 @@ describe('ChatView — multi-image user bubble collapse & expand', () => {
 
     const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
     const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
+    const lightCss = readFileSync(join(WEB_ROOT, 'src/styles-light.css'), 'utf8');
     const portraitSrc = `data:image/svg+xml;utf8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="180" height="360"><rect width="180" height="360" fill="#1e293b"/></svg>')}`;
     const landscapeSrc = `data:image/svg+xml;utf8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="400" height="220"><rect width="400" height="220" fill="#0f172a"/></svg>')}`;
 
     const tileHtml = (i: number) => {
       const src = i % 2 === 0 ? portraitSrc : landscapeSrc;
-      return `<span class="chat-local-image-preview"><img class="chat-local-image-preview-img" src="${src}" alt="img-${i + 1}.png" /><span class="chat-local-image-preview-caption"><span class="chat-path-actions-badge"><span class="chat-path-badge-index">#${i + 1}</span><span class="chat-path-link">img-${i + 1}.png</span></span></span></span>`;
+      return `<span class="chat-local-image-preview"><img class="chat-local-image-preview-img" src="${src}" alt="img-${i + 1}_long_screenshot_name.png" /><span class="chat-local-image-preview-caption"><span class="chat-path-actions-badge"><span class="chat-path-badge-index">#${i + 1}</span><span class="chat-path-link">img-${i + 1}_long_screenshot_name.png</span></span></span></span>`;
     };
 
-    const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body>
+    const pureGridCase = (id: string, gridClass: string, count: number, overflowCount = 0) => `
+      <div class="chat-event chat-user chat-user-origin-user" data-testid="${id}">
+        <div class="chat-user-message-fold has-images has-multi-images">
+          <div class="chat-bubble-content chat-user-message-fold-content">
+            <div class="chat-user-split-layout"><div class="chat-user-media-pane ${gridClass}${overflowCount > 0 ? ' has-overflow-images' : ''}">${Array.from({ length: count }, (_, i) => tileHtml(i)).join('')}${overflowCount > 0 ? `<button type="button" class="chat-user-media-overflow-btn">+${overflowCount}</button>` : ''}</div></div>
+          </div>
+        </div>
+      </div>`;
+
+    const splitCase = (id: string, overflowCount = 0) => `
+      <div class="chat-event chat-user chat-user-origin-user" data-testid="${id}">
+        <div class="chat-user-message-fold has-images has-multi-images has-split-layout">
+          <div class="chat-bubble-content chat-user-message-fold-content">
+            <div class="chat-user-split-layout">
+              <div class="chat-user-media-pane${overflowCount > 0 ? ' has-overflow-images' : ''}">${tileHtml(0)}${tileHtml(1)}${overflowCount > 0 ? `<button type="button" class="chat-user-media-overflow-btn">+${overflowCount}</button>` : ''}</div>
+              <div class="chat-user-text-pane">两张图并排在左，文字在右，多余折叠。</div>
+            </div>
+          </div>
+        </div>
+      </div>`;
+
+    const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}\n${lightCss}</style></head><body>
       <div class="chat-view" style="width:100%;box-sizing:border-box;display:flex;flex-direction:column;gap:8px;padding:8px 10px;">
         <div class="chat-event chat-user chat-user-origin-user" data-testid="single-pure">
           <div class="chat-user-message-fold has-images">
@@ -353,51 +378,18 @@ describe('ChatView — multi-image user bubble collapse & expand', () => {
             </div>
           </div>
         </div>
-        <div class="chat-event chat-user chat-user-origin-user" data-testid="split-9-collapsed">
-          <div class="chat-user-message-fold has-images has-multi-images has-split-layout">
-            <div class="chat-bubble-content chat-user-message-fold-content">
-              <div class="chat-user-split-layout">
-                <div class="chat-user-media-pane has-overflow-images">${tileHtml(0)}${tileHtml(1)}<button type="button" class="chat-user-media-overflow-btn">+7</button></div>
-                <div class="chat-user-text-pane">两张图并排在左，文字在右，多余折叠。</div>
-              </div>
-            </div>
-          </div>
-        </div>
-        <div class="chat-event chat-user chat-user-origin-user" data-testid="pure-2">
-          <div class="chat-user-message-fold has-images has-multi-images">
-            <div class="chat-bubble-content chat-user-message-fold-content">
-              <div class="chat-user-split-layout"><div class="chat-user-media-pane is-grid-2">${tileHtml(0)}${tileHtml(1)}</div></div>
-            </div>
-          </div>
-        </div>
-        <div class="chat-event chat-user chat-user-origin-user" data-testid="pure-3">
-          <div class="chat-user-message-fold has-images has-multi-images">
-            <div class="chat-bubble-content chat-user-message-fold-content">
-              <div class="chat-user-split-layout"><div class="chat-user-media-pane is-grid-3">${Array.from({ length: 3 }, (_, i) => tileHtml(i)).join('')}</div></div>
-            </div>
-          </div>
-        </div>
-        <div class="chat-event chat-user chat-user-origin-user" data-testid="pure-4">
-          <div class="chat-user-message-fold has-images has-multi-images">
-            <div class="chat-bubble-content chat-user-message-fold-content">
-              <div class="chat-user-split-layout"><div class="chat-user-media-pane is-grid-4">${Array.from({ length: 4 }, (_, i) => tileHtml(i)).join('')}</div></div>
-            </div>
-          </div>
-        </div>
-        <div class="chat-event chat-user chat-user-origin-user" data-testid="pure-6">
-          <div class="chat-user-message-fold has-images has-multi-images">
-            <div class="chat-bubble-content chat-user-message-fold-content">
-              <div class="chat-user-split-layout"><div class="chat-user-media-pane is-grid-6">${Array.from({ length: 6 }, (_, i) => tileHtml(i)).join('')}</div></div>
-            </div>
-          </div>
-        </div>
-        <div class="chat-event chat-user chat-user-origin-user" data-testid="pure-9-collapsed">
-          <div class="chat-user-message-fold has-images has-multi-images">
-            <div class="chat-bubble-content chat-user-message-fold-content">
-              <div class="chat-user-split-layout"><div class="chat-user-media-pane is-grid-6 has-overflow-images">${Array.from({ length: 6 }, (_, i) => tileHtml(i)).join('')}<button type="button" class="chat-user-media-overflow-btn">+3</button></div></div>
-            </div>
-          </div>
-        </div>
+        ${pureGridCase('pure-2', 'is-grid-2', 2)}
+        ${pureGridCase('pure-3', 'is-grid-3', 3)}
+        ${pureGridCase('pure-4', 'is-grid-4', 4)}
+        ${pureGridCase('pure-6', 'is-grid-6', 6)}
+        ${pureGridCase('pure-8', 'is-grid-8', 8)}
+        ${pureGridCase('pure-9-collapsed', 'is-grid-8', 8, 1)}
+        ${splitCase('split-2', 0)}
+        ${splitCase('split-3-collapsed', 1)}
+        ${splitCase('split-4-collapsed', 2)}
+        ${splitCase('split-6-collapsed', 4)}
+        ${splitCase('split-8-collapsed', 6)}
+        ${splitCase('split-9-collapsed', 7)}
       </div>
     </body></html>`;
 
@@ -405,56 +397,68 @@ describe('ChatView — multi-image user bubble collapse & expand', () => {
     try {
       const page = await browser.newPage();
       await page.setContent(html, { waitUntil: 'load' });
-      for (const width of [390, 1280]) {
-        await page.setViewportSize({ width, height: 844 });
-        const result = await page.evaluate(() => {
-          const chatView = document.querySelector('.chat-view') as HTMLElement;
-          const chatInnerWidth = chatView.clientWidth - 20;
-          const measure = (id: string) => {
-            const bubble = document.querySelector(`[data-testid="${id}"]`) as HTMLElement;
-            const media = bubble.querySelector('.chat-user-media-pane') as HTMLElement;
-            const text = bubble.querySelector('.chat-user-text-pane') as HTMLElement | null;
-            const tiles = Array.from(bubble.querySelectorAll('.chat-local-image-preview')).map((el) =>
-              el.getBoundingClientRect().toJSON(),
-            );
-            return {
-              bubbleWidth: bubble.getBoundingClientRect().width,
-              mediaHeight: media.getBoundingClientRect().height,
-              mediaRight: media.getBoundingClientRect().right,
-              textLeft: text ? text.getBoundingClientRect().left : null,
-              tiles,
+      const caseIds = [
+        'pure-2', 'pure-3', 'pure-4', 'pure-6', 'pure-8', 'pure-9-collapsed',
+        'split-2', 'split-3-collapsed', 'split-4-collapsed', 'split-6-collapsed', 'split-8-collapsed', 'split-9-collapsed',
+      ] as const;
+
+      for (const theme of ['dark', 'light'] as const) {
+        await page.evaluate((nextTheme) => {
+          if (nextTheme === 'light') document.documentElement.setAttribute('data-theme', 'light');
+          else document.documentElement.removeAttribute('data-theme');
+        }, theme);
+
+        for (const width of [390, 1280]) {
+          await page.setViewportSize({ width, height: 844 });
+          const result = await page.evaluate((ids) => {
+            const chatView = document.querySelector('.chat-view') as HTMLElement;
+            const chatInnerWidth = chatView.clientWidth - 20;
+            const measure = (id: string) => {
+              const bubble = document.querySelector(`[data-testid="${id}"]`) as HTMLElement;
+              const media = bubble.querySelector('.chat-user-media-pane') as HTMLElement;
+              const text = bubble.querySelector('.chat-user-text-pane') as HTMLElement | null;
+              const btn = bubble.querySelector('.chat-user-media-overflow-btn') as HTMLElement | null;
+              const tiles = Array.from(bubble.querySelectorAll('.chat-local-image-preview')).map((el) =>
+                el.getBoundingClientRect().toJSON(),
+              );
+              return {
+                bubbleWidth: bubble.getBoundingClientRect().width,
+                mediaHeight: media.getBoundingClientRect().height,
+                mediaRight: media.getBoundingClientRect().right,
+                textLeft: text ? text.getBoundingClientRect().left : null,
+                btnContrastBg: btn ? window.getComputedStyle(btn).backgroundColor : null,
+                tiles,
+              };
             };
-          };
-          return {
-            chatInnerWidth,
-            single: measure('single-pure'),
-            split9: measure('split-9-collapsed'),
-            pure2: measure('pure-2'),
-            pure3: measure('pure-3'),
-            pure4: measure('pure-4'),
-            pure6: measure('pure-6'),
-            pure9: measure('pure-9-collapsed'),
-          };
-        });
+            const cases: Record<string, ReturnType<typeof measure>> = {};
+            for (const id of ids) cases[id] = measure(id);
+            return { chatInnerWidth, single: measure('single-pure'), cases };
+          }, [...caseIds]);
 
-        for (const key of ['split9', 'pure2', 'pure3', 'pure4', 'pure6', 'pure9'] as const) {
-          const item = result[key];
-          // Multi-image bubbles use full container width
-          expect(item.bubbleWidth, `${width}px ${key} full width`).toBeGreaterThanOrEqual(result.chatInnerWidth - 2);
-          // Collapsed media area stays <= 120px (never taller than 1 single preview)
-          expect(item.mediaHeight, `${width}px ${key} collapsed media height <= 120px`).toBeLessThanOrEqual(120);
+          for (const key of caseIds) {
+            const item = result.cases[key]!;
+            expect(item.bubbleWidth, `${theme} ${width}px ${key} full width`).toBeGreaterThanOrEqual(result.chatInnerWidth - 2);
+            expect(item.mediaHeight, `${theme} ${width}px ${key} collapsed media height <= 115px`).toBeLessThanOrEqual(115);
+            if (key.startsWith('split-')) {
+              expect(Math.abs(item.tiles[0]!.top - item.tiles[1]!.top), `${theme} ${width}px ${key} side-by-side`).toBeLessThanOrEqual(2);
+              expect(item.tiles[1]!.left, `${theme} ${width}px ${key} tile2 right of tile1`).toBeGreaterThan(item.tiles[0]!.left);
+              expect(item.textLeft!, `${theme} ${width}px ${key} text right of media`).toBeGreaterThanOrEqual(item.mediaRight - 1);
+            }
+          }
+
+          // Pure 4/6/8 grids stay strictly 2 rows with 2x2 / 3x2 / 4x2 column placement
+          const p4 = result.cases['pure-4']!;
+          expect(Math.abs(p4.tiles[0]!.top - p4.tiles[1]!.top), `${theme} ${width}px pure4 row1`).toBeLessThanOrEqual(2);
+          expect(p4.tiles[2]!.top, `${theme} ${width}px pure4 row2`).toBeGreaterThan(p4.tiles[0]!.bottom - 2);
+
+          const p6 = result.cases['pure-6']!;
+          expect(Math.abs(p6.tiles[0]!.top - p6.tiles[2]!.top), `${theme} ${width}px pure6 row1 3-up`).toBeLessThanOrEqual(2);
+          expect(p6.tiles[3]!.top, `${theme} ${width}px pure6 row2`).toBeGreaterThan(p6.tiles[0]!.bottom - 2);
+
+          const p8 = result.cases['pure-8']!;
+          expect(Math.abs(p8.tiles[0]!.top - p8.tiles[3]!.top), `${theme} ${width}px pure8 row1 4-up`).toBeLessThanOrEqual(2);
+          expect(p8.tiles[4]!.top, `${theme} ${width}px pure8 row2`).toBeGreaterThan(p8.tiles[0]!.bottom - 2);
         }
-
-        // Split-9 has 2 tiles side-by-side (same top row) and text to the right
-        expect(Math.abs(result.split9.tiles[0]!.top - result.split9.tiles[1]!.top), `${width}px split9 side-by-side`).toBeLessThanOrEqual(2);
-        expect(result.split9.tiles[1]!.left, `${width}px split9 tile2 right of tile1`).toBeGreaterThan(result.split9.tiles[0]!.left);
-        expect(result.split9.textLeft!, `${width}px split9 text right of media`).toBeGreaterThanOrEqual(result.split9.mediaRight - 1);
-
-        // Pure 4 has 2x2 and Pure 6/9 have 3x2
-        expect(Math.abs(result.pure4.tiles[0]!.top - result.pure4.tiles[1]!.top), `${width}px pure4 row 1 side-by-side`).toBeLessThanOrEqual(2);
-        expect(result.pure4.tiles[2]!.top, `${width}px pure4 row 2 below row 1`).toBeGreaterThan(result.pure4.tiles[0]!.bottom - 2);
-        expect(Math.abs(result.pure6.tiles[0]!.top - result.pure6.tiles[2]!.top), `${width}px pure6 row 1 3-up`).toBeLessThanOrEqual(2);
-        expect(result.pure6.tiles[3]!.top, `${width}px pure6 row 2 below row 1`).toBeGreaterThan(result.pure6.tiles[0]!.bottom - 2);
       }
     } finally {
       await browser.close();

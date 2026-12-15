@@ -10192,11 +10192,16 @@ html.pro-unlocked .login-brand-logo {
 .chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-2,
 .chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-3,
 .chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-4,
-.chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-6 {
+.chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-6,
+.chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-8 {
   display: grid;
   width: 100%;
   gap: 4px;
   align-items: stretch;
+}
+.chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-8 {
+  gap: 3px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 .chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-2,
 .chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-4 {
@@ -10217,10 +10222,10 @@ html.pro-unlocked .login-brand-logo {
   grid-column: 1 / -1;
   justify-self: start;
 }
-.chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-6.has-overflow-images:not(.is-expanded) .chat-user-media-overflow-btn,
+.chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-8.has-overflow-images:not(.is-expanded) .chat-user-media-overflow-btn,
 .chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout.has-multi-images .chat-user-media-pane.has-overflow-images:not(.is-expanded) .chat-user-media-overflow-btn {
-  padding: 2px 9px;
-  font-size: 10.5px;
+  padding: 1px 8px;
+  font-size: 10px;
   line-height: 1.2;
 }
 .chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout .chat-user-media-pane.has-overflow-images:not(.is-expanded) .chat-user-media-overflow-btn {
@@ -16921,6 +16926,7 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-3 .chat-local-image-preview,
 .chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-4 .chat-local-image-preview,
 .chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-6 .chat-local-image-preview,
+.chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-8 .chat-local-image-preview,
 .chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-expanded .chat-local-image-preview,
 .chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout.has-multi-images .chat-local-image-preview {
   display: flex;
@@ -16959,33 +16965,34 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-2 .chat-local-image-preview-img {
   width: 100%;
   flex: 1 1 auto;
-  max-height: 92px;
+  max-height: 88px;
   object-fit: contain;
 }
 .chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-3 .chat-local-image-preview-img {
   width: 100%;
   flex: 1 1 auto;
-  max-height: 88px;
+  max-height: 84px;
   object-fit: cover;
 }
 .chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-4 .chat-local-image-preview-img,
-.chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-6 .chat-local-image-preview-img {
+.chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-6 .chat-local-image-preview-img,
+.chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-8 .chat-local-image-preview-img {
   width: 100%;
   flex: 1 1 auto;
   max-height: 36px;
   object-fit: cover;
 }
-.chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-6.has-overflow-images:not(.is-expanded) .chat-local-image-preview-img {
+.chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-8.has-overflow-images:not(.is-expanded) .chat-local-image-preview-img {
   max-height: 26px;
 }
 .chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout.has-multi-images .chat-local-image-preview-img {
   width: 100%;
   flex: 1 1 auto;
-  max-height: 92px;
+  max-height: 84px;
   object-fit: cover;
 }
 .chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout.has-multi-images .chat-user-media-pane.has-overflow-images:not(.is-expanded) .chat-local-image-preview-img {
-  max-height: 76px;
+  max-height: 70px;
 }
 .chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images .chat-user-media-pane.is-expanded .chat-local-image-preview-img {
   width: 100%;
@@ -16998,10 +17005,10 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
     max-height: 150px;
   }
   .chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout.has-multi-images .chat-local-image-preview-img {
-    max-height: 96px;
+    max-height: 88px;
   }
   .chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout.has-multi-images .chat-user-media-pane.has-overflow-images:not(.is-expanded) .chat-local-image-preview-img {
-    max-height: 78px;
+    max-height: 74px;
   }
   .chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout.has-multi-images .chat-user-media-pane.is-expanded .chat-local-image-preview-img {
     max-height: 112px;
@@ -17018,6 +17025,21 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   font-size: 11px;
   line-height: 1.3;
 }
+.chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images .chat-user-media-pane:not(.is-expanded) .chat-local-image-preview-caption {
+  overflow: hidden;
+  white-space: nowrap;
+}
+.chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images .chat-user-media-pane:not(.is-expanded) .chat-local-image-preview-caption .chat-path-actions-badge {
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+.chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images .chat-user-media-pane:not(.is-expanded) .chat-local-image-preview-caption .chat-path-badge-content,
+.chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images .chat-user-media-pane:not(.is-expanded) .chat-local-image-preview-caption .chat-path-actions-badge .chat-path-link {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-2 .chat-local-image-preview-caption,
 .chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-3 .chat-local-image-preview-caption {
   padding: 2px 6px;
@@ -17026,10 +17048,11 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 }
 .chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-4 .chat-local-image-preview-caption,
 .chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-6 .chat-local-image-preview-caption,
+.chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-8 .chat-local-image-preview-caption,
 .chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout.has-multi-images .chat-user-media-pane:not(.is-expanded) .chat-local-image-preview-caption {
-  padding: 1px 5px;
-  font-size: 10px;
-  line-height: 1.2;
+  padding: 1px 4px;
+  font-size: 9.5px;
+  line-height: 1.15;
 }
 .chat-user.chat-user-origin-user .chat-local-image-preview-caption {
   background: rgba(12, 34, 62, 0.84);
@@ -17073,6 +17096,19 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   min-height: 78px;
   height: auto;
   justify-content: flex-end;
+}
+.chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-4 .chat-local-image-preview-loading,
+.chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-6 .chat-local-image-preview-loading,
+.chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-8 .chat-local-image-preview-loading {
+  width: 100%;
+  min-height: 36px;
+}
+.chat-user.chat-user-origin-user .chat-user-message-fold.has-multi-images:not(.has-split-layout) .chat-user-media-pane.is-grid-8.has-overflow-images:not(.is-expanded) .chat-local-image-preview-loading {
+  min-height: 26px;
+}
+.chat-user.chat-user-origin-user .chat-user-message-fold.has-split-layout.has-multi-images .chat-user-media-pane.has-overflow-images:not(.is-expanded) .chat-local-image-preview-loading {
+  width: 100%;
+  min-height: 70px;
 }
 .chat-user.chat-user-origin-user .chat-local-image-preview-error {
   justify-content: space-between;
