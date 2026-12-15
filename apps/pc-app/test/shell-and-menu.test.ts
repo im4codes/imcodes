@@ -2988,4 +2988,123 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
     expect(handlers.has(PC_APP_THEME_CHANNELS.syncTheme)).toBe(false);
     rmSync(userDataDir, { recursive: true, force: true });
   });
+
+  it('auto-claims same-origin unclaimed local controlled node after login cookie settles with zero elevation', async () => {
+    const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-pc-shell-autoclaim-'));
+    const idPath = path.join(userDataDir, 'public-identity.json');
+    const origin = 'https://app.im.codes';
+    writeFileSync(idPath, JSON.stringify({ version: 1, nodeId: '1234567890', serverUrl: origin }));
+
+    const cookieStore = new Map<string, string>();
+    const cookies = Object.assign(new EventEmitter(), {
+      get: vi.fn(async ({ name }: { url: string; name?: string }) => {
+        if (name && cookieStore.has(name)) {
+          return [{ name, value: cookieStore.get(name)!, domain: 'app.im.codes', path: '/', secure: true }];
+        }
+        return [];
+      }),
+    }) as unknown as CookiesChangeEventLike & EventEmitter;
+
+    let claimState: 'unclaimed' | 'claimed' = 'unclaimed';
+    const fetchCalls: string[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      fetchCalls.push(`${method} ${url}`);
+      if (url === 'http://127.0.0.1:43751/') {
+        const res = new Response('<script>var B={"csrf":"shell-csrf-1"};</script>', {
+          status: 200,
+          headers: { 'set-cookie': 'aidesk-local-session=shell-local-1; HttpOnly; SameSite=Strict; Path=/' },
+        });
+        Object.defineProperty(res, 'url', { value: url });
+        return res;
+      }
+      if (url === 'http://127.0.0.1:43751/api/state') {
+        const res = new Response(JSON.stringify({ publicNodeId: '1234567890', claimState }), { status: 200 });
+        Object.defineProperty(res, 'url', { value: url });
+        return res;
+      }
+      if (url === 'http://127.0.0.1:43751/api/action') {
+        const res = new Response(JSON.stringify({
+          ok: true,
+          qrClaim: {
+            status: 'pending',
+            qrUrl: `${origin}/qr-auth?s=0123456789abcdef01234567&t=secretTokenValue_1234567890abcd`,
+          },
+        }), { status: 200 });
+        Object.defineProperty(res, 'url', { value: url });
+        return res;
+      }
+      if (url === `${origin}/api/qr-auth/confirm`) {
+        claimState = 'claimed';
+        const res = new Response(JSON.stringify({ ok: true, claimState: 'claimed' }), { status: 200 });
+        Object.defineProperty(res, 'url', { value: url });
+        return res;
+      }
+      return new Response('', { status: 404 });
+    });
+
+    const runCommand = vi.fn(async () => {});
+    let mainWin: (ReturnType<typeof createFakeShellWindow> & { sent?: Array<{ channel: string; payload: unknown }> }) | null = null;
+    const sent: Array<{ channel: string; payload: unknown }> = [];
+
+    const shell = createPcAppShell({
+      platform: 'linux',
+      appName: 'IM.codes',
+      userDataDir,
+      bindDeps: {
+        // Isolate bind coordinator from host ~/.imcodes/server.json and LaunchAgent checks.
+        existsSync: () => false,
+        runCli: vi.fn(async () => ({ exitCode: 0, stdout: '', stderr: '' })),
+      },
+      localNodeDeps: {
+        identityPaths: [idPath],
+        fetchImpl: fetchMock as unknown as typeof fetch,
+        runCommand,
+        pollAttempts: 2,
+        pollIntervalMs: 0,
+      },
+      createMainWindow: (opts) => {
+        const win = createFakeShellWindow({ webPreferences: opts.webPreferences, cookies });
+        Object.assign(win.webContents, {
+          send: (channel: string, payload: unknown) => {
+            sent.push({ channel, payload });
+          },
+        });
+        mainWin = win;
+        return win;
+      },
+      createPromptWindow: () => { throw new Error('unused'); },
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: async () => ({ response: 0 }),
+    });
+
+    await shell.addAndSelectServer(origin);
+    expect(mainWin).not.toBeNull();
+    // Before login (no rcc_session/rcc_csrf), no claim attempt hits local panel or server.
+    await new Promise((r) => setTimeout(r, 15));
+    expect(fetchCalls).toEqual([]);
+
+    // Emit rcc_session first, then rcc_csrf immediately (overlapping Electron cookie arrival).
+    cookieStore.set(COOKIE_SESSION, 'sess-user-1');
+    cookies.emit('changed', {}, { name: COOKIE_SESSION, value: 'sess-user-1', domain: 'app.im.codes' } satisfies CookieLike, 'explicit', false);
+    cookieStore.set(COOKIE_CSRF, 'csrf-user-1');
+    cookies.emit('changed', {}, { name: COOKIE_CSRF, value: 'csrf-user-1', domain: 'app.im.codes' } satisfies CookieLike, 'explicit', false);
+
+    await vi.waitFor(() => {
+      expect(fetchCalls).toContain(`POST ${origin}/api/qr-auth/confirm`);
+    });
+    expect(runCommand).not.toHaveBeenCalled();
+    expect(claimState).toBe('claimed');
+    expect(sent.some((m) => m.channel === 'imcodes:pc-local-node:changed')).toBe(true);
+
+    // Logout event cleanly resets transient cooldown without errors.
+    cookieStore.delete(COOKIE_SESSION);
+    cookies.emit('changed', {}, { name: COOKIE_SESSION, value: 'sess-user-1', domain: 'app.im.codes' } satisfies CookieLike, 'explicit', true);
+
+    await shell.dispose();
+    rmSync(userDataDir, { recursive: true, force: true });
+  });
 });

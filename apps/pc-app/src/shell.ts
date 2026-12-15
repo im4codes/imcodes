@@ -2,6 +2,8 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   BindCoordinator,
+  COOKIE_CSRF,
+  COOKIE_SESSION,
   sameOriginNamedCookie,
   type BindCoordinatorDeps,
   type CookiesChangeEventLike,
@@ -1517,20 +1519,32 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
 
     if (win.webContents.session.cookies) {
       bind.attachCookies(win.webContents.session.cookies);
-      win.webContents.session.cookies.on('changed', (_event, cookie, _cause, removed) => {
-        if (removed) return;
+      win.webContents.session.cookies.on('changed', (_event, cookie, cause, removed) => {
         const origin = controller.currentTrustedOrigin();
         if (!origin) return;
-        if (!sameOriginNamedCookie(cookie, origin, PC_APP_LOCALE_COOKIE)) return;
-        const parsed = parseLocaleCookieValue(cookie.value);
-        if (parsed) {
-          void applyLocale(parsed, true);
+        if (!removed && sameOriginNamedCookie(cookie, origin, PC_APP_LOCALE_COOKIE)) {
+          const parsed = parseLocaleCookieValue(cookie.value);
+          if (parsed) {
+            void applyLocale(parsed, true);
+          }
+          return;
         }
+        const isSession = sameOriginNamedCookie(cookie, origin, COOKIE_SESSION);
+        const isCsrf = sameOriginNamedCookie(cookie, origin, COOKIE_CSRF);
+        if (!isSession && !isCsrf) return;
+        if (removed) {
+          if (isSession && cause !== 'overwrite') {
+            localNodeController.resetAutoClaimCooldown(origin);
+          }
+          return;
+        }
+        void localNodeController.tryAutoClaimLocalNode();
       });
     }
 
     controller.onDidNavigateTrustedOrigin((origin) => {
       void syncLocaleFromOriginCookies(origin);
+      void localNodeController.tryAutoClaimLocalNode();
     });
 
     win.on('closed', () => {

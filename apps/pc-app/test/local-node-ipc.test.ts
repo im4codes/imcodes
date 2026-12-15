@@ -666,4 +666,273 @@ describe('PC App local controlled-node IPC', () => {
       }
     }
   });
+
+  function makeLocalPanelFetchHarness(opts: {
+    origin?: string;
+    nodeId?: string;
+    initialClaimState?: 'unclaimed' | 'claimed';
+    postConfirmClaimState?: 'unclaimed' | 'claimed';
+    qrUrlOverride?: string;
+    actionStatus?: number;
+    actionBody?: Record<string, unknown>;
+    confirmStatus?: number;
+    confirmBody?: Record<string, unknown>;
+    panelReachable?: boolean;
+    onBeforeConfirm?: () => void;
+    onBeforeState?: () => Promise<void> | void;
+  } = {}) {
+    const origin = opts.origin ?? 'https://im.example';
+    const nodeId = opts.nodeId ?? '1234567890';
+    let currentClaimState: 'unclaimed' | 'claimed' = opts.initialClaimState ?? 'unclaimed';
+    const calls: Array<{ url: string; method: string; headers: Headers; body: string | null; redirect: RequestRedirect | undefined }> = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const headers = new Headers(init?.headers);
+      const body = typeof init?.body === 'string' ? init.body : null;
+      calls.push({ url, method, headers, body, redirect: init?.redirect });
+
+      if (url.startsWith('http://127.0.0.1:43751') && opts.panelReachable === false) {
+        throw new Error('ECONNREFUSED');
+      }
+
+      if (url === 'http://127.0.0.1:43751/' && method === 'GET') {
+        expect(headers.get('cookie')).toBeNull();
+        expect(headers.get('x-csrf-token')).toBeNull();
+        const res = new Response('<html><script>var B={"csrf":"local-csrf-tok"};</script></html>', {
+          status: 200,
+          headers: {
+            'set-cookie': 'aidesk-local-session=local-sess-tok; HttpOnly; SameSite=Strict; Path=/',
+          },
+        });
+        Object.defineProperty(res, 'url', { value: url });
+        return res;
+      }
+
+      if (url === 'http://127.0.0.1:43751/api/state' && method === 'GET') {
+        await opts.onBeforeState?.();
+        expect(headers.get('cookie')).toBe('aidesk-local-session=local-sess-tok');
+        const res = new Response(JSON.stringify({ publicNodeId: nodeId, claimState: currentClaimState }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+        Object.defineProperty(res, 'url', { value: url });
+        return res;
+      }
+
+      if (url === 'http://127.0.0.1:43751/api/action' && method === 'POST') {
+        expect(headers.get('cookie')).toBe('aidesk-local-session=local-sess-tok');
+        expect(headers.get('origin')).toBe('http://127.0.0.1:43751');
+        expect(headers.get('x-aidesk-csrf')).toBe('local-csrf-tok');
+        expect(JSON.parse(body ?? '{}')).toEqual({ action: 'qr_claim_start' });
+        const status = opts.actionStatus ?? 200;
+        const payload = opts.actionBody ?? {
+          ok: true,
+          qrClaim: {
+            status: 'pending',
+            qrUrl: opts.qrUrlOverride ?? `${origin}/qr-auth?s=0123456789abcdef01234567&t=secretTokenValue_1234567890abcd`,
+          },
+        };
+        const res = new Response(JSON.stringify(payload), { status });
+        Object.defineProperty(res, 'url', { value: url });
+        return res;
+      }
+
+      if (url === `${origin}/api/qr-auth/confirm` && method === 'POST') {
+        opts.onBeforeConfirm?.();
+        expect(headers.get('origin')).toBe(origin);
+        expect(headers.get('cookie')).toBe('rcc_session=sess-cookie; rcc_csrf=csrf-cookie');
+        expect(headers.get('x-csrf-token')).toBe('csrf-cookie');
+        expect(headers.get('x-aidesk-csrf')).toBeNull();
+        currentClaimState = opts.postConfirmClaimState ?? 'claimed';
+        const res = new Response(JSON.stringify(opts.confirmBody ?? { ok: true, claimState: currentClaimState }), {
+          status: opts.confirmStatus ?? 200,
+        });
+        Object.defineProperty(res, 'url', { value: url });
+        return res;
+      }
+
+      return new Response('', { status: 404 });
+    });
+
+    return { fetchMock, calls };
+  }
+
+  it('auto-claims same-origin unclaimed local node via local panel with zero elevation and strict cookie isolation', async () => {
+    const dir = makeTempDir('pc-app-autoclaim-ok-');
+    const idPath = join(dir, 'public-identity.json');
+    writeFileSync(idPath, JSON.stringify({ version: 1, nodeId: '1234567890', serverUrl: 'https://im.example' }));
+
+    const harness = makeLocalPanelFetchHarness();
+    const sendToRenderer = vi.fn();
+    const runCommand = vi.fn(async () => {});
+    const ctrl = createPcAppLocalNodeController(makeDeps({
+      identityPaths: [idPath],
+      fetchImpl: harness.fetchMock as unknown as typeof fetch,
+      runCommand,
+      sendToRenderer,
+    }));
+
+    const result = await ctrl.tryAutoClaimLocalNode();
+    expect(result).toEqual({ outcome: 'claimed', nodeId: '1234567890' });
+    expect(runCommand).not.toHaveBeenCalled();
+    expect(harness.calls.every((c) => c.redirect === 'error')).toBe(true);
+    expect(harness.calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      'GET http://127.0.0.1:43751/',
+      'GET http://127.0.0.1:43751/api/state',
+      'POST http://127.0.0.1:43751/api/action',
+      'POST https://im.example/api/qr-auth/confirm',
+      'GET http://127.0.0.1:43751/api/state',
+    ]);
+    expect(sendToRenderer).toHaveBeenCalledWith(
+      PC_APP_LOCAL_NODE_CHANNELS.changed,
+      expect.objectContaining({ currentOrigin: 'https://im.example', nodeId: '1234567890' }),
+    );
+  });
+
+  it('installThisComputer uses zero-elevation claim fast path for same-origin unclaimed node without calling enroll ticket or runCommand', async () => {
+    const dir = makeTempDir('pc-app-fastpath-');
+    const idPath = join(dir, 'public-identity.json');
+    writeFileSync(idPath, JSON.stringify({ version: 1, nodeId: '1234567890', serverUrl: 'https://im.example' }));
+
+    const harness = makeLocalPanelFetchHarness();
+    const runCommand = vi.fn(async () => {});
+    const ctrl = createPcAppLocalNodeController(makeDeps({
+      identityPaths: [idPath],
+      fetchImpl: harness.fetchMock as unknown as typeof fetch,
+      runCommand,
+    }));
+
+    const res = await ctrl.installThisComputer();
+    expect(res).toEqual({ ok: true, nodeId: '1234567890', localBoundServerId: 'srv-local-host' });
+    expect(runCommand).not.toHaveBeenCalled();
+    expect(harness.calls.some((c) => c.url.includes('/api/enroll/v2/ticket'))).toBe(false);
+    expect(harness.calls.some((c) => c.url === 'https://im.example/api/qr-auth/confirm')).toBe(true);
+  });
+
+  it('skips auto-claim cleanly when local node is already claimed, and falls back to elevated install on manual click', async () => {
+    const dir = makeTempDir('pc-app-already-claimed-');
+    const idPath = join(dir, 'public-identity.json');
+    writeFileSync(idPath, JSON.stringify({ version: 1, nodeId: '1234567890', serverUrl: 'https://im.example' }));
+
+    const harness = makeLocalPanelFetchHarness({ initialClaimState: 'claimed' });
+    const script = '#!/bin/sh\necho ok\n';
+    const sha = createHash('sha256').update(script).digest('hex');
+    const fallbackFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith('http://127.0.0.1:43751') || url.endsWith('/api/qr-auth/confirm')) {
+        return harness.fetchMock(input, init);
+      }
+      if (url === 'https://im.example/api/auth/user/me') {
+        return new Response(JSON.stringify({ id: 'usr_1' }), { status: 200 });
+      }
+      if (url === 'https://im.example/api/enroll/v2/ticket') {
+        return new Response(JSON.stringify({ installCode: '01ABCD2345EF', installScriptSha256: sha }), { status: 200 });
+      }
+      if (url === 'https://im.example/i/01ABCD2345EF') {
+        return new Response(script, { status: 200 });
+      }
+      return new Response('', { status: 404 });
+    });
+    const runCommand = vi.fn(async () => {});
+    const ctrl = createPcAppLocalNodeController(makeDeps({
+      identityPaths: [idPath],
+      fetchImpl: fallbackFetch as unknown as typeof fetch,
+      runCommand,
+    }));
+
+    expect(await ctrl.tryAutoClaimLocalNode()).toEqual({ outcome: 'already_claimed', nodeId: '1234567890' });
+    expect(harness.calls.some((c) => c.url.includes('/api/action'))).toBe(false);
+    expect(harness.calls.some((c) => c.url.includes('/api/qr-auth/confirm'))).toBe(false);
+
+    // Second auto-claim check on same origin+nodeId is deduplicated without hitting local panel again.
+    const countBefore = harness.calls.length;
+    expect(await ctrl.tryAutoClaimLocalNode()).toEqual({ outcome: 'already_claimed', nodeId: '1234567890' });
+    expect(harness.calls.length).toBe(countBefore);
+
+    // Manual install still falls back cleanly to elevated reinstall path.
+    const manualRes = await ctrl.installThisComputer();
+    expect(manualRes).toEqual({ ok: true, nodeId: '1234567890', localBoundServerId: 'srv-local-host' });
+    expect(runCommand).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips auto-claim on foreign-server or absent identity, rejects cross-origin qrUrl, enforces cooldown, and aborts on origin change', async () => {
+    const dir = makeTempDir('pc-app-claim-boundaries-');
+    const idPath = join(dir, 'public-identity.json');
+    let trustedOrigin: string | null = 'https://im.example';
+
+    // 1. Foreign-server identity -> silent not_applicable, zero fetches.
+    writeFileSync(idPath, JSON.stringify({ version: 1, nodeId: '1234567890', serverUrl: 'https://other.example' }));
+    const foreignHarness = makeLocalPanelFetchHarness();
+    const foreignCtrl = createPcAppLocalNodeController(makeDeps({
+      identityPaths: [idPath],
+      getCurrentTrustedOrigin: () => trustedOrigin,
+      fetchImpl: foreignHarness.fetchMock as unknown as typeof fetch,
+    }));
+    expect(await foreignCtrl.tryAutoClaimLocalNode()).toEqual({ outcome: 'not_applicable', nodeId: null });
+    expect(foreignHarness.calls).toHaveLength(0);
+
+    // 2. Cross-origin qrUrl -> fail-closed, NEVER calls /api/qr-auth/confirm.
+    writeFileSync(idPath, JSON.stringify({ version: 1, nodeId: '1234567890', serverUrl: 'https://im.example' }));
+    let nowMs = 1_000;
+    const ssrfHarness = makeLocalPanelFetchHarness({
+      qrUrlOverride: 'https://evil.example/qr-auth?s=0123456789abcdef01234567&t=secretTokenValue_1234567890abcd',
+    });
+    const ssrfCtrl = createPcAppLocalNodeController(makeDeps({
+      identityPaths: [idPath],
+      fetchImpl: ssrfHarness.fetchMock as unknown as typeof fetch,
+      autoClaimCooldownMs: 60_000,
+      now: () => nowMs,
+    }));
+    expect(await ssrfCtrl.tryAutoClaimLocalNode()).toEqual({ outcome: 'failed', nodeId: '1234567890' });
+    expect(ssrfHarness.calls.some((c) => c.url.includes('/api/qr-auth/confirm'))).toBe(false);
+    // Repeated trigger within cooldown is skipped cleanly without spamming local panel.
+    const callsBeforeCooldown = ssrfHarness.calls.length;
+    expect(await ssrfCtrl.tryAutoClaimLocalNode()).toEqual({ outcome: 'cooldown', nodeId: '1234567890' });
+    expect(ssrfHarness.calls.length).toBe(callsBeforeCooldown);
+    // Resetting cooldown (or advancing past cooldown) allows retry.
+    nowMs += 61_000;
+    await ssrfCtrl.tryAutoClaimLocalNode();
+    expect(ssrfHarness.calls.length).toBeGreaterThan(callsBeforeCooldown);
+
+    // 3. Unreachable local panel -> silent local_panel_unreachable; active remote session 409 -> blocked_during_remote_session.
+    const offlineHarness = makeLocalPanelFetchHarness({ panelReachable: false });
+    const offlineCtrl = createPcAppLocalNodeController(makeDeps({
+      identityPaths: [idPath],
+      fetchImpl: offlineHarness.fetchMock as unknown as typeof fetch,
+    }));
+    expect(await offlineCtrl.tryAutoClaimLocalNode()).toEqual({ outcome: 'local_panel_unreachable', nodeId: '1234567890' });
+
+    const busyHarness = makeLocalPanelFetchHarness({
+      actionStatus: 409,
+      actionBody: { ok: false, error: 'qr_claim_blocked_during_remote_session' },
+    });
+    const busyCtrl = createPcAppLocalNodeController(makeDeps({
+      identityPaths: [idPath],
+      fetchImpl: busyHarness.fetchMock as unknown as typeof fetch,
+    }));
+    expect(await busyCtrl.tryAutoClaimLocalNode()).toEqual({ outcome: 'blocked_during_remote_session', nodeId: '1234567890' });
+
+    // 4. Origin switch / invalidateOriginContext mid-flight aborts before /api/qr-auth/confirm.
+    let switched = false;
+    let raceCtrl!: ReturnType<typeof createPcAppLocalNodeController>;
+    const raceHarness = makeLocalPanelFetchHarness({
+      onBeforeState: () => {
+        if (!switched) {
+          switched = true;
+          trustedOrigin = 'https://switched.example';
+          raceCtrl.invalidateOriginContext();
+        }
+      },
+    });
+    raceCtrl = createPcAppLocalNodeController(makeDeps({
+      identityPaths: [idPath],
+      getCurrentTrustedOrigin: () => trustedOrigin,
+      fetchImpl: raceHarness.fetchMock as unknown as typeof fetch,
+    }));
+    trustedOrigin = 'https://im.example';
+    expect(await raceCtrl.tryAutoClaimLocalNode()).toEqual({ outcome: 'untrusted_origin', nodeId: '1234567890' });
+    expect(raceHarness.calls.some((c) => c.url.includes('/api/qr-auth/confirm'))).toBe(false);
+  });
 });

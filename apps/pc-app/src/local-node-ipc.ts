@@ -28,9 +28,16 @@ const MACOS_AIDESK_APP_CANDIDATES = [
   '/Applications/aiDesk.to by IM.codes.app',
 ] as const;
 const PUBLIC_IDENTITY_FILE = 'public-identity.json';
+const DEFAULT_LOCAL_PANEL_BASE_URL = 'http://127.0.0.1:43751';
+const LOCAL_PANEL_COOKIE_NAME = 'aidesk-local-session';
+const LOCAL_PANEL_CSRF_HEADER = 'x-aidesk-csrf';
+const QR_AUTH_ROUTE_PATH = '/qr-auth';
 const MAX_PUBLIC_IDENTITY_BYTES = 4096;
 const MAX_SCRIPT_BYTES = 256 * 1024;
+const LOCAL_PANEL_TIMEOUT_MS = 5_000;
 const HTTP_TIMEOUT_MS = 15_000;
+const DEFAULT_AUTO_CLAIM_COOLDOWN_MS = 60_000;
+const DEFAULT_CLAIM_POLL_ATTEMPTS = 6;
 const INSTALL_TIMEOUT_MS = 15 * 60_000;
 const SUDO_PROBE_TIMEOUT_MS = 15_000;
 const SUDO = '/usr/bin/sudo';
@@ -61,6 +68,24 @@ export interface PcAppLocalNodeStatus {
 export type PcAppLocalNodeInstallResult =
   | { ok: true; nodeId: string | null; localBoundServerId: string | null }
   | { ok: false; errorCode: PcAppLocalNodeInstallErrorCode };
+
+export type PcAppLocalNodeAutoClaimOutcome =
+  | 'claimed'
+  | 'already_claimed'
+  | 'not_applicable'
+  | 'not_authenticated'
+  | 'untrusted_origin'
+  | 'in_flight'
+  | 'cooldown'
+  | 'blocked_during_remote_session'
+  | 'rate_limited'
+  | 'local_panel_unreachable'
+  | 'failed';
+
+export interface PcAppLocalNodeAutoClaimResult {
+  outcome: PcAppLocalNodeAutoClaimOutcome;
+  nodeId: string | null;
+}
 
 export interface LocalNodePublicIdentity {
   version: 1;
@@ -96,11 +121,17 @@ export interface PcAppLocalNodeControllerDeps {
   isRoot?: () => boolean;
   pollAttempts?: number;
   pollIntervalMs?: number;
+  localPanelBaseUrl?: string;
+  autoClaimCooldownMs?: number;
+  claimPollAttempts?: number;
+  now?: () => number;
   openMacosPermissionOnboarding?: () => Promise<void> | void;
 }
 
 export interface PcAppLocalNodeController {
   getStatus: () => PcAppLocalNodeStatus;
+  tryAutoClaimLocalNode: () => Promise<PcAppLocalNodeAutoClaimResult>;
+  resetAutoClaimCooldown: (origin?: string | null) => void;
   installThisComputer: () => Promise<PcAppLocalNodeInstallResult>;
   invalidateOriginContext: () => void;
   notifyChanged: () => void;
@@ -124,6 +155,63 @@ function normalizeHttpOrigin(raw: string | null | undefined): string | null {
 
 function isLoopbackHost(hostname: string): boolean {
   return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
+}
+
+function isAllowedTransportUrl(url: URL): boolean {
+  return url.protocol === 'https:' || (url.protocol === 'http:' && isLoopbackHost(url.hostname));
+}
+
+function extractSetCookieValue(headers: Headers, cookieName: string): string | null {
+  const withGetSetCookie = headers as Headers & { getSetCookie?: () => string[] };
+  const rawList = typeof withGetSetCookie.getSetCookie === 'function'
+    ? withGetSetCookie.getSetCookie()
+    : (() => {
+        const single = headers.get('set-cookie');
+        return single ? [single] : [];
+      })();
+  for (const headerLine of rawList) {
+    const parts = headerLine.split(',');
+    for (const part of parts) {
+      const firstSegment = part.split(';', 1)[0]?.trim() ?? '';
+      const eqIdx = firstSegment.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const name = firstSegment.slice(0, eqIdx).trim();
+      const val = firstSegment.slice(eqIdx + 1).trim();
+      if (name === cookieName && val) return val;
+    }
+  }
+  return null;
+}
+
+function extractLocalPanelCsrf(html: string): string | null {
+  const match = /"csrf"\s*:\s*"((?:\\.|[^"\\])+)"/.exec(html);
+  if (!match?.[1]) return null;
+  try {
+    const decoded = JSON.parse(`"${match[1]}"`) as unknown;
+    return typeof decoded === 'string' && decoded.trim() ? decoded.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseSameOriginClaimQrUrl(
+  rawQrUrl: unknown,
+  expectedOrigin: string,
+): { sessionId: string; qrSecret: string } | null {
+  if (typeof rawQrUrl !== 'string' || !rawQrUrl.trim()) return null;
+  try {
+    const parsed = new URL(rawQrUrl.trim());
+    if (!isAllowedTransportUrl(parsed)) return null;
+    if (parsed.origin !== expectedOrigin) return null;
+    if (parsed.pathname !== QR_AUTH_ROUTE_PATH) return null;
+    const sessionId = parsed.searchParams.get('s')?.trim() ?? '';
+    const qrSecret = parsed.searchParams.get('t')?.trim() ?? '';
+    if (sessionId.length < 16 || sessionId.length > 64 || /\s/.test(sessionId)) return null;
+    if (qrSecret.length < 24 || qrSecret.length > 128 || /\s/.test(qrSecret)) return null;
+    return { sessionId, qrSecret };
+  } catch {
+    return null;
+  }
 }
 
 export function resolvePcAppLocalNodeArtifactTarget(
@@ -328,11 +416,70 @@ export function createPcAppLocalNodeController(
   const checkIsRoot = deps.isRoot ?? (() => typeof process.getuid === 'function' && process.getuid() === 0);
   const pollAttempts = deps.pollAttempts ?? 25;
   const pollIntervalMs = deps.pollIntervalMs ?? 300;
+  const autoClaimCooldownMs = deps.autoClaimCooldownMs ?? DEFAULT_AUTO_CLAIM_COOLDOWN_MS;
+  const claimPollAttempts = Math.max(1, deps.claimPollAttempts ?? Math.min(pollAttempts, DEFAULT_CLAIM_POLL_ATTEMPTS));
+  const nowFn = deps.now ?? (() => Date.now());
+  const localPanelOrigin = (() => {
+    const normalized = normalizeHttpOrigin(deps.localPanelBaseUrl ?? DEFAULT_LOCAL_PANEL_BASE_URL);
+    if (!normalized) return null;
+    try {
+      return isLoopbackHost(new URL(normalized).hostname) ? normalized : null;
+    } catch {
+      return null;
+    }
+  })();
   let installing = false;
   let originEpoch = 0;
   let registeredIpc: PcAppIpcMainLike | null = null;
+  let activeAutoClaim: Promise<PcAppLocalNodeAutoClaimResult> | null = null;
+  let pendingAutoClaimRetry = false;
+  const autoClaimStates = new Map<
+    string,
+    { outcome: PcAppLocalNodeAutoClaimOutcome; at: number; sessionHash: string }
+  >();
 
   const getCandidatePaths = () => deps.identityPaths ?? defaultPublicIdentityCandidatePaths(platform, env);
+
+  const hashSessionCookie = (sessionValue: string): string => (
+    createHash('sha256').update(sessionValue).digest('hex').slice(0, 16)
+  );
+
+  const fetchStrict = async (
+    url: string,
+    expectedOrigin: string,
+    init: RequestInit,
+    timeoutMs: number,
+  ): Promise<Response> => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetchFn(url, {
+        ...init,
+        redirect: 'error',
+        signal: ctrl.signal,
+      });
+      if (res.redirected) {
+        throw new Error('unexpected_redirect');
+      }
+      const responseOrigin = normalizeHttpOrigin(res.url || url);
+      if (!responseOrigin || responseOrigin !== expectedOrigin) {
+        throw new Error('origin_mismatch');
+      }
+      return res;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const resetAutoClaimCooldown = (origin?: string | null): void => {
+    const normalized = origin ? normalizeHttpOrigin(origin) : null;
+    for (const [key, entry] of autoClaimStates.entries()) {
+      if (entry.outcome === 'claimed' || entry.outcome === 'already_claimed') continue;
+      if (!normalized || key.startsWith(`${normalized}\n`)) {
+        autoClaimStates.delete(key);
+      }
+    }
+  };
 
   const getStatusForOrigin = (originOverride?: string | null): PcAppLocalNodeStatus => {
     const currentOrigin = originOverride !== undefined
@@ -370,7 +517,320 @@ export function createPcAppLocalNodeController(
 
   const invalidateOriginContext = (): void => {
     originEpoch += 1;
+    pendingAutoClaimRetry = false;
     notifyChanged();
+  };
+
+  const executeZeroElevationClaim = async (
+    initiatedOrigin: string,
+    initiatedEpoch: number,
+    identity: LocalNodePublicIdentity,
+    auth: { sessionValue: string; csrfValue: string },
+    source: 'auto' | 'manual',
+  ): Promise<PcAppLocalNodeAutoClaimResult> => {
+    const isSameTrustedContext = () => (
+      originEpoch === initiatedEpoch
+      && normalizeHttpOrigin(deps.getCurrentTrustedOrigin()) === initiatedOrigin
+    );
+    const stateKey = `${initiatedOrigin}\n${identity.nodeId}`;
+    const sessionHash = hashSessionCookie(auth.sessionValue);
+    const recordAutoState = (outcome: PcAppLocalNodeAutoClaimOutcome) => {
+      if (outcome === 'untrusted_origin' || outcome === 'not_authenticated' || outcome === 'in_flight' || outcome === 'cooldown') {
+        return;
+      }
+      autoClaimStates.set(stateKey, { outcome, at: nowFn(), sessionHash });
+    };
+
+    if (source === 'auto') {
+      const prior = autoClaimStates.get(stateKey);
+      if (prior) {
+        if (prior.outcome === 'claimed' || prior.outcome === 'already_claimed') {
+          return { outcome: 'already_claimed', nodeId: identity.nodeId };
+        }
+        if (prior.sessionHash === sessionHash && (nowFn() - prior.at) < autoClaimCooldownMs) {
+          return { outcome: 'cooldown', nodeId: identity.nodeId };
+        }
+      }
+    }
+
+    if (!localPanelOrigin) {
+      return { outcome: 'local_panel_unreachable', nodeId: identity.nodeId };
+    }
+    if (!isSameTrustedContext()) {
+      return { outcome: 'untrusted_origin', nodeId: identity.nodeId };
+    }
+
+    // Step 1: Bootstrap local panel session cookie & CSRF token (strictly isolated from server cookies).
+    let localCookie = '';
+    let localCsrf = '';
+    try {
+      const rootRes = await fetchStrict(
+        `${localPanelOrigin}/`,
+        localPanelOrigin,
+        { method: 'GET' },
+        LOCAL_PANEL_TIMEOUT_MS,
+      );
+      if (!rootRes.ok) {
+        recordAutoState('local_panel_unreachable');
+        return { outcome: 'local_panel_unreachable', nodeId: identity.nodeId };
+      }
+      const cookieVal = extractSetCookieValue(rootRes.headers, LOCAL_PANEL_COOKIE_NAME);
+      const html = await rootRes.text();
+      const csrfVal = extractLocalPanelCsrf(html);
+      if (!cookieVal || !csrfVal) {
+        recordAutoState('local_panel_unreachable');
+        return { outcome: 'local_panel_unreachable', nodeId: identity.nodeId };
+      }
+      localCookie = cookieVal;
+      localCsrf = csrfVal;
+    } catch {
+      recordAutoState('local_panel_unreachable');
+      return { outcome: 'local_panel_unreachable', nodeId: identity.nodeId };
+    }
+    if (!isSameTrustedContext()) {
+      return { outcome: 'untrusted_origin', nodeId: identity.nodeId };
+    }
+
+    // Step 2: Inspect local panel /api/state to verify matching publicNodeId & claimState === 'unclaimed'.
+    const localHeaders = {
+      cookie: `${LOCAL_PANEL_COOKIE_NAME}=${localCookie}`,
+    };
+    try {
+      const stateRes = await fetchStrict(
+        `${localPanelOrigin}/api/state`,
+        localPanelOrigin,
+        { method: 'GET', headers: localHeaders },
+        LOCAL_PANEL_TIMEOUT_MS,
+      );
+      if (!stateRes.ok) {
+        recordAutoState('local_panel_unreachable');
+        return { outcome: 'local_panel_unreachable', nodeId: identity.nodeId };
+      }
+      const panelState = await stateRes.json().catch(() => null) as {
+        publicNodeId?: unknown;
+        claimState?: unknown;
+      } | null;
+      if (!panelState || panelState.publicNodeId !== identity.nodeId) {
+        return { outcome: 'not_applicable', nodeId: identity.nodeId };
+      }
+      if (panelState.claimState === 'claimed') {
+        recordAutoState('already_claimed');
+        return { outcome: 'already_claimed', nodeId: identity.nodeId };
+      }
+      if (panelState.claimState !== 'unclaimed') {
+        return { outcome: 'not_applicable', nodeId: identity.nodeId };
+      }
+    } catch {
+      recordAutoState('local_panel_unreachable');
+      return { outcome: 'local_panel_unreachable', nodeId: identity.nodeId };
+    }
+    if (!isSameTrustedContext()) {
+      return { outcome: 'untrusted_origin', nodeId: identity.nodeId };
+    }
+
+    // Step 3: Trigger local panel qr_claim_start to obtain an authenticated claim_only QR URL.
+    let claimPayload: { sessionId: string; qrSecret: string } | null = null;
+    try {
+      const actionRes = await fetchStrict(
+        `${localPanelOrigin}/api/action`,
+        localPanelOrigin,
+        {
+          method: 'POST',
+          headers: {
+            ...localHeaders,
+            origin: localPanelOrigin,
+            [LOCAL_PANEL_CSRF_HEADER]: localCsrf,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ action: 'qr_claim_start' }),
+        },
+        LOCAL_PANEL_TIMEOUT_MS,
+      );
+      const actionJson = await actionRes.json().catch(() => null) as {
+        ok?: unknown;
+        error?: unknown;
+        qrClaim?: { qrUrl?: unknown } | null;
+      } | null;
+      const errStr = typeof actionJson?.error === 'string' ? actionJson.error : '';
+      if (actionRes.status === 409) {
+        if (errStr === 'already_claimed') {
+          recordAutoState('already_claimed');
+          return { outcome: 'already_claimed', nodeId: identity.nodeId };
+        }
+        if (errStr === 'qr_claim_blocked_during_remote_session') {
+          recordAutoState('blocked_during_remote_session');
+          return { outcome: 'blocked_during_remote_session', nodeId: identity.nodeId };
+        }
+        recordAutoState('failed');
+        return { outcome: 'failed', nodeId: identity.nodeId };
+      }
+      if (actionRes.status === 429 || errStr === 'qr_rate_limited') {
+        recordAutoState('rate_limited');
+        return { outcome: 'rate_limited', nodeId: identity.nodeId };
+      }
+      if (!actionRes.ok || actionJson?.ok !== true) {
+        recordAutoState('failed');
+        return { outcome: 'failed', nodeId: identity.nodeId };
+      }
+      claimPayload = parseSameOriginClaimQrUrl(actionJson.qrClaim?.qrUrl, initiatedOrigin);
+      if (!claimPayload) {
+        recordAutoState('failed');
+        return { outcome: 'failed', nodeId: identity.nodeId };
+      }
+    } catch {
+      recordAutoState('failed');
+      return { outcome: 'failed', nodeId: identity.nodeId };
+    }
+    if (!isSameTrustedContext()) {
+      return { outcome: 'untrusted_origin', nodeId: identity.nodeId };
+    }
+
+    // Step 4: Confirm the claim against initiatedOrigin using the authenticated user session cookies.
+    try {
+      const confirmRes = await fetchStrict(
+        `${initiatedOrigin}/api/qr-auth/confirm`,
+        initiatedOrigin,
+        {
+          method: 'POST',
+          headers: {
+            origin: initiatedOrigin,
+            cookie: `${COOKIE_SESSION}=${auth.sessionValue}; ${COOKIE_CSRF}=${auth.csrfValue}`,
+            [HEADER_CSRF]: auth.csrfValue,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            sessionId: claimPayload.sessionId,
+            qrSecret: claimPayload.qrSecret,
+          }),
+        },
+        HTTP_TIMEOUT_MS,
+      );
+      if (confirmRes.status === 401 || confirmRes.status === 403) {
+        return { outcome: 'not_authenticated', nodeId: identity.nodeId };
+      }
+      if (confirmRes.status === 409) {
+        const errBody = await confirmRes.json().catch(() => null) as { error?: unknown } | null;
+        if (errBody?.error === 'device_already_claimed' || errBody?.error === 'already_claimed') {
+          recordAutoState('already_claimed');
+          return { outcome: 'already_claimed', nodeId: identity.nodeId };
+        }
+        recordAutoState('failed');
+        return { outcome: 'failed', nodeId: identity.nodeId };
+      }
+      if (confirmRes.status === 429) {
+        recordAutoState('rate_limited');
+        return { outcome: 'rate_limited', nodeId: identity.nodeId };
+      }
+      if (!confirmRes.ok) {
+        recordAutoState('failed');
+        return { outcome: 'failed', nodeId: identity.nodeId };
+      }
+      const confirmJson = await confirmRes.json().catch(() => null) as { ok?: unknown } | null;
+      if (confirmJson && confirmJson.ok === false) {
+        recordAutoState('failed');
+        return { outcome: 'failed', nodeId: identity.nodeId };
+      }
+    } catch {
+      recordAutoState('failed');
+      return { outcome: 'failed', nodeId: identity.nodeId };
+    }
+
+    if (!isSameTrustedContext()) {
+      return { outcome: 'untrusted_origin', nodeId: identity.nodeId };
+    }
+
+    // Step 5: Best-effort brief poll on local panel /api/state so daemon_claim_updated settles before UI refresh.
+    for (let i = 0; i < claimPollAttempts; i += 1) {
+      if (!isSameTrustedContext()) {
+        return { outcome: 'untrusted_origin', nodeId: identity.nodeId };
+      }
+      try {
+        const pollRes = await fetchStrict(
+          `${localPanelOrigin}/api/state`,
+          localPanelOrigin,
+          { method: 'GET', headers: localHeaders },
+          LOCAL_PANEL_TIMEOUT_MS,
+        );
+        if (pollRes.ok) {
+          const polled = await pollRes.json().catch(() => null) as { claimState?: unknown } | null;
+          if (polled && polled.claimState !== 'unclaimed') {
+            break;
+          }
+        }
+      } catch {
+        // Server confirm succeeded; local state update arrives asynchronously over WebSocket.
+        break;
+      }
+      if (i + 1 < claimPollAttempts && pollIntervalMs > 0) {
+        await new Promise((r) => setTimeout(r, pollIntervalMs));
+      }
+    }
+
+    if (!isSameTrustedContext()) {
+      return { outcome: 'untrusted_origin', nodeId: identity.nodeId };
+    }
+    recordAutoState('claimed');
+    notifyChanged();
+    return { outcome: 'claimed', nodeId: identity.nodeId };
+  };
+
+  const tryAutoClaimLocalNode = async (): Promise<PcAppLocalNodeAutoClaimResult> => {
+    const initiatedOrigin = normalizeHttpOrigin(deps.getCurrentTrustedOrigin());
+    const initiatedEpoch = originEpoch;
+    if (!initiatedOrigin) return { outcome: 'untrusted_origin', nodeId: null };
+    const identity = readLocalNodePublicIdentity(getCandidatePaths());
+    if (!identity || identity.serverUrl !== initiatedOrigin) {
+      return { outcome: 'not_applicable', nodeId: null };
+    }
+    if (installing) {
+      return { outcome: 'in_flight', nodeId: identity.nodeId };
+    }
+    if (activeAutoClaim) {
+      // Queue one follow-up check if a second auth cookie (e.g. rcc_csrf) landed while in flight.
+      pendingAutoClaimRetry = true;
+      return { outcome: 'in_flight', nodeId: identity.nodeId };
+    }
+
+    const promise = (async (): Promise<PcAppLocalNodeAutoClaimResult> => {
+      const cookies = await deps.getSessionCookies(initiatedOrigin);
+      if (originEpoch !== initiatedEpoch || normalizeHttpOrigin(deps.getCurrentTrustedOrigin()) !== initiatedOrigin) {
+        return { outcome: 'untrusted_origin', nodeId: identity.nodeId };
+      }
+      const sessionValue = cookies.sessionValue?.trim() ?? '';
+      const csrfValue = cookies.csrfValue?.trim() ?? '';
+      if (!sessionValue || !csrfValue) {
+        return { outcome: 'not_authenticated', nodeId: identity.nodeId };
+      }
+      return executeZeroElevationClaim(
+        initiatedOrigin,
+        initiatedEpoch,
+        identity,
+        { sessionValue, csrfValue },
+        'auto',
+      );
+    })();
+
+    activeAutoClaim = promise;
+    let finalResult: PcAppLocalNodeAutoClaimResult | null = null;
+    try {
+      finalResult = await promise;
+      return finalResult;
+    } finally {
+      if (activeAutoClaim === promise) {
+        activeAutoClaim = null;
+      }
+      const shouldRetry = pendingAutoClaimRetry;
+      pendingAutoClaimRetry = false;
+      if (
+        shouldRetry
+        && finalResult?.outcome === 'not_authenticated'
+        && !installing
+        && originEpoch === initiatedEpoch
+        && normalizeHttpOrigin(deps.getCurrentTrustedOrigin()) === initiatedOrigin
+      ) {
+        void tryAutoClaimLocalNode();
+      }
+    }
   };
 
   const installThisComputer = async (): Promise<PcAppLocalNodeInstallResult> => {
@@ -389,12 +849,49 @@ export function createPcAppLocalNodeController(
     installing = true;
     notifyChanged();
     try {
+      if (activeAutoClaim) {
+        const bgResult = await activeAutoClaim.catch(() => ({ outcome: 'failed' as const, nodeId: null }));
+        if (!isSameTrustedContext()) return { ok: false, errorCode: 'untrusted_origin' };
+        if (bgResult.outcome === 'claimed') {
+          return {
+            ok: true,
+            nodeId: bgResult.nodeId,
+            localBoundServerId: deps.getLocalBoundServerId(initiatedOrigin),
+          };
+        }
+      }
+
       const cookies = await deps.getSessionCookies(initiatedOrigin);
       if (!isSameTrustedContext()) return { ok: false, errorCode: 'untrusted_origin' };
       const sessionValue = cookies.sessionValue?.trim() ?? '';
       const csrfValue = cookies.csrfValue?.trim() ?? '';
       if (!sessionValue || !csrfValue) {
         return { ok: false, errorCode: 'not_authenticated' };
+      }
+
+      // Fast path: if a same-origin unclaimed pre-deployed node is running locally, claim it with zero elevation.
+      const localIdentity = readLocalNodePublicIdentity(getCandidatePaths());
+      if (localIdentity && localIdentity.serverUrl === initiatedOrigin) {
+        const claimResult = await executeZeroElevationClaim(
+          initiatedOrigin,
+          initiatedEpoch,
+          localIdentity,
+          { sessionValue, csrfValue },
+          'manual',
+        );
+        if (claimResult.outcome === 'untrusted_origin') {
+          return { ok: false, errorCode: 'untrusted_origin' };
+        }
+        if (claimResult.outcome === 'not_authenticated') {
+          return { ok: false, errorCode: 'not_authenticated' };
+        }
+        if (claimResult.outcome === 'claimed') {
+          return {
+            ok: true,
+            nodeId: claimResult.nodeId,
+            localBoundServerId: deps.getLocalBoundServerId(initiatedOrigin),
+          };
+        }
       }
 
       const authHeaders: Record<string, string> = {
@@ -651,6 +1148,8 @@ export function createPcAppLocalNodeController(
 
   return {
     getStatus,
+    tryAutoClaimLocalNode,
+    resetAutoClaimCooldown,
     installThisComputer,
     invalidateOriginContext,
     notifyChanged,
