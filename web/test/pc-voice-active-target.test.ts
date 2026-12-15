@@ -529,6 +529,7 @@ describe('pc-voice-active-target', () => {
     });
     expect(dashPayload).not.toBeNull();
     expect('sessionName' in dashPayload!).toBe(false);
+    expect(dashPayload!.statusTarget).toBeNull();
     expect((dashPayload as { activeTasks: unknown[] }).activeTasks).toHaveLength(2);
 
     // Logged out clears everything cleanly
@@ -936,8 +937,102 @@ describe('pc-voice-active-target', () => {
       globalTasks: [rows[3]!],
     });
     expect(dashDoneOnly).toEqual({
+      statusTarget: null,
       activeTasks: [],
       taskCounts: { all: 1, attention: 0, working: 0, audit: 0, done: 1 },
+    });
+
+    // When main session is active without sub-session focus, statusTarget reuses target without double-scanning timeline events
+    let mainEventReads = 0;
+    const mainOnlyPayload = resolvePcAppDesktopStatusPayload({
+      authenticated: true,
+      selectedServerId: 'srv-1',
+      serverName: 'k1-srv',
+      manualDashboard: false,
+      activeSession: 'deck_proj_brain',
+      focusedSubId: null,
+      openSubIds: new Set(),
+      sessions: [MAIN_SESSION],
+      subSessions: [],
+      pendingQuestions: [],
+      getTimelineEvents: () => {
+        mainEventReads += 1;
+        return [];
+      },
+      globalTasks: [],
+    });
+    expect(mainEventReads).toBe(1);
+    expect(mainOnlyPayload).toMatchObject({
+      sessionName: 'deck_proj_brain',
+      isSub: false,
+      statusTarget: {
+        sessionName: 'deck_proj_brain',
+        isSub: false,
+      },
+    });
+
+    // When a sub-session is focused, global voice keeps targeting the sub-session while statusTarget tracks ONLY the main session
+    const subFocusedPayload = resolvePcAppDesktopStatusPayload({
+      authenticated: true,
+      selectedServerId: 'srv-1',
+      serverName: 'k1-srv',
+      manualDashboard: false,
+      activeSession: 'deck_proj_brain',
+      focusedSubId: 'sub-1',
+      openSubIds: new Set(['sub-1']),
+      sessions: [MAIN_SESSION],
+      subSessions: [
+        {
+          id: 'sub-1',
+          sessionName: 'deck_sub_ag3',
+          type: 'codex-sdk',
+          label: 'Ag3',
+          state: 'running',
+        } as never,
+      ],
+      pendingQuestions: [],
+      getTimelineEvents: (_srv, sessionName) => {
+        if (sessionName === 'deck_sub_ag3') {
+          return [
+            {
+              eventId: 'e-sub',
+              sessionId: 'deck_sub_ag3',
+              type: 'assistant.text',
+              ts: 20,
+              seq: 1,
+              epoch: 1,
+              source: 'daemon',
+              confidence: 'high',
+              payload: { text: 'Sub-session reply must stay out of status popover' },
+            },
+          ];
+        }
+        return [
+          {
+            eventId: 'e-main',
+            sessionId: 'deck_proj_brain',
+            type: 'assistant.text',
+            ts: 10,
+            seq: 1,
+            epoch: 1,
+            source: 'daemon',
+            confidence: 'high',
+            payload: { text: 'Main conversation message' },
+          },
+        ];
+      },
+      globalTasks: [],
+    });
+    expect(subFocusedPayload).toMatchObject({
+      sessionName: 'deck_sub_ag3',
+      label: 'Ag3',
+      isSub: true,
+      recentMessages: [{ role: 'assistant', text: 'Sub-session reply must stay out of status popover' }],
+      statusTarget: {
+        sessionName: 'deck_proj_brain',
+        isSub: false,
+        recentMessages: [{ role: 'assistant', text: 'Main conversation message' }],
+      },
     });
   });
 

@@ -29,6 +29,7 @@ import {
 } from '@shared/global-task-mode.js';
 import { normalizeLiveActivityTaskState } from '@shared/live-activity.js';
 import { pickReadableSessionDisplay } from '@shared/session-display.js';
+import { isSubSessionName } from '@shared/session-scope.js';
 import { TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION, TASK_PAIR_TERMINAL_STATUSES, type TaskPairStatus } from '@shared/task-pair.js';
 import { taskPairDisplayTitle } from '@shared/task-pair-display.js';
 import { isUserDeletedTimelineEvent } from '../../src/shared/timeline/merge.js';
@@ -151,7 +152,46 @@ export interface ResolveGlobalVoiceActiveTargetParams {
   getTimelineEvents: (serverId: string, sessionName: string) => readonly TimelineEvent[];
 }
 
-export function resolveGlobalVoiceActiveTarget(
+function buildSessionTarget(params: {
+  selectedServerId: string;
+  serverName: string | null;
+  sessionName: string;
+  label: string;
+  isSub: boolean;
+  sessionState: string | null | undefined;
+  pendingQuestions: ReadonlyArray<{ sessionName: string }>;
+  closedQuestions?: ReadonlyMap<string, AskQuestionDisposition>;
+  getTimelineEvents: (serverId: string, sessionName: string) => readonly TimelineEvent[];
+}): GlobalVoiceActiveTarget {
+  const {
+    selectedServerId,
+    serverName,
+    sessionName,
+    label,
+    isSub,
+    sessionState,
+    pendingQuestions,
+    closedQuestions,
+    getTimelineEvents,
+  } = params;
+  const resolvedServerName = serverName?.trim() || selectedServerNameFallback(selectedServerId);
+  const events = getTimelineEvents(selectedServerId, sessionName);
+  const hasPendingQuestion = pendingQuestions.some((q) => q.sessionName === sessionName)
+    || hasOpenInlineAskQuestion({ sessionName, events, closedQuestions });
+  const state = mapSessionStateToGlobalVoiceState(sessionState, hasPendingQuestion);
+  const recentMessages = extractGlobalVoiceRecentMessages(events);
+  return {
+    serverId: selectedServerId,
+    serverName: resolvedServerName,
+    sessionName,
+    label,
+    isSub,
+    state,
+    recentMessages,
+  };
+}
+
+export function resolveActiveMainSessionTarget(
   params: ResolveGlobalVoiceActiveTargetParams,
 ): GlobalVoiceActiveTarget | null {
   const {
@@ -160,58 +200,63 @@ export function resolveGlobalVoiceActiveTarget(
     serverName,
     manualDashboard,
     activeSession,
+    sessions,
+    pendingQuestions,
+    closedQuestions,
+    getTimelineEvents,
+  } = params;
+  if (!authenticated || !selectedServerId || manualDashboard || !activeSession) return null;
+  const main = sessions.find((item) => item.name === activeSession);
+  if (!main || isSubSessionName(main.name)) return null;
+  const label = main.label?.trim() || main.project?.trim() || main.name;
+  return buildSessionTarget({
+    selectedServerId,
+    serverName,
+    sessionName: main.name,
+    label,
+    isSub: false,
+    sessionState: main.state,
+    pendingQuestions,
+    closedQuestions,
+    getTimelineEvents,
+  });
+}
+
+export function resolveGlobalVoiceActiveTarget(
+  params: ResolveGlobalVoiceActiveTargetParams,
+): GlobalVoiceActiveTarget | null {
+  const {
+    authenticated,
+    selectedServerId,
+    serverName,
+    manualDashboard,
     focusedSubId,
     openSubIds,
-    sessions,
     subSessions,
     pendingQuestions,
     closedQuestions,
     getTimelineEvents,
   } = params;
   if (!authenticated || !selectedServerId || manualDashboard) return null;
-  const resolvedServerName = serverName?.trim() || selectedServerNameFallback(selectedServerId);
 
   if (focusedSubId && openSubIds.has(focusedSubId)) {
     const sub = subSessions.find((item) => item.id === focusedSubId);
     if (!sub) return null;
     const label = sub.label?.trim() || sub.type || sub.sessionName;
-    const events = getTimelineEvents(selectedServerId, sub.sessionName);
-    const hasPendingQuestion = pendingQuestions.some((q) => q.sessionName === sub.sessionName)
-      || hasOpenInlineAskQuestion({ sessionName: sub.sessionName, events, closedQuestions });
-    const state = mapSessionStateToGlobalVoiceState(sub.state, hasPendingQuestion);
-    const recentMessages = extractGlobalVoiceRecentMessages(events);
-    return {
-      serverId: selectedServerId,
-      serverName: resolvedServerName,
+    return buildSessionTarget({
+      selectedServerId,
+      serverName,
       sessionName: sub.sessionName,
       label,
       isSub: true,
-      state,
-      recentMessages,
-    };
+      sessionState: sub.state,
+      pendingQuestions,
+      closedQuestions,
+      getTimelineEvents,
+    });
   }
 
-  if (activeSession) {
-    const main = sessions.find((item) => item.name === activeSession);
-    if (!main) return null;
-    const label = main.label?.trim() || main.project?.trim() || main.name;
-    const events = getTimelineEvents(selectedServerId, main.name);
-    const hasPendingQuestion = pendingQuestions.some((q) => q.sessionName === main.name)
-      || hasOpenInlineAskQuestion({ sessionName: main.name, events, closedQuestions });
-    const state = mapSessionStateToGlobalVoiceState(main.state, hasPendingQuestion);
-    const recentMessages = extractGlobalVoiceRecentMessages(events);
-    return {
-      serverId: selectedServerId,
-      serverName: resolvedServerName,
-      sessionName: main.name,
-      label,
-      isSub: false,
-      state,
-      recentMessages,
-    };
-  }
-
-  return null;
+  return resolveActiveMainSessionTarget(params);
 }
 
 function selectedServerNameFallback(serverId: string): string {
@@ -716,6 +761,8 @@ export function resolvePcAppDesktopStatusPayload(
 ): PcAppActiveTargetIpcPayload {
   if (!params.authenticated) return null;
   const target = resolveGlobalVoiceActiveTarget(params);
+  // Reuse main-session target directly when voice target already points to the main session.
+  const statusTarget = target && !target.isSub ? target : resolveActiveMainSessionTarget(params);
   const { activeTasks, taskCounts } = resolvePcAppStatusTasksAndCounts({
     globalTasks: params.globalTasks,
     localSnapshot: params.localSnapshot,
@@ -731,12 +778,17 @@ export function resolvePcAppDesktopStatusPayload(
   if (target) {
     return {
       ...target,
+      statusTarget,
       activeTasks,
       taskCounts,
     };
   }
-  if (activeTasks.length > 0 || taskCounts.all > 0) {
-    return { activeTasks, taskCounts };
+  if (statusTarget || activeTasks.length > 0 || taskCounts.all > 0) {
+    return {
+      statusTarget,
+      activeTasks,
+      taskCounts,
+    };
   }
   return null;
 }

@@ -2616,6 +2616,108 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
       state: 'running',
     });
 
+    // Focused sub-session keeps voice target on sub-session while routing statusTarget (main session) to desktop status snapshot
+    expect(
+      await setTargetHandler(
+        { sender: mainWin!.webContents, senderFrame: trustedFrame },
+        {
+          serverId: 's1',
+          serverName: 'S1',
+          sessionName: 'deck_sub_ag3',
+          label: 'Ag3',
+          isSub: true,
+          state: 'running',
+          recentMessages: [{ role: 'assistant', text: 'Sub output should stay out of status popover' }],
+          statusTarget: {
+            serverId: 's1',
+            serverName: 'S1',
+            sessionName: 'deck_a_brain',
+            label: 'Brain',
+            isSub: false,
+            state: 'idle',
+            recentMessages: [{ role: 'assistant', text: 'Main reply only' }],
+          },
+          activeTasks: [],
+          taskCounts: { all: 0, attention: 0, working: 0, audit: 0, done: 0 },
+        },
+      ),
+    ).toBe(true);
+    expect(activeTargetUpdates[activeTargetUpdates.length - 1]).toMatchObject({
+      sessionName: 'deck_sub_ag3',
+      isSub: true,
+    });
+    expect(statusSnapshotUpdates[statusSnapshotUpdates.length - 1]).toMatchObject({
+      target: {
+        sessionName: 'deck_a_brain',
+        isSub: false,
+        recentMessages: [{ role: 'assistant', text: 'Main reply only' }],
+      },
+    });
+
+    // Version skew: legacy web payload without statusTarget is rejected independently for isSub: true (non-deck_sub_ name) and for deck_sub_* (even with isSub: false)
+    expect(
+      await setTargetHandler(
+        { sender: mainWin!.webContents, senderFrame: trustedFrame },
+        {
+          serverId: 's1',
+          serverName: 'S1',
+          sessionName: 'worker_legacy_plain',
+          label: 'Ag3',
+          isSub: true,
+          state: 'running',
+          recentMessages: [{ role: 'assistant', text: 'Legacy sub leak' }],
+          activeTasks: [],
+        },
+      ),
+    ).toBe(true);
+    expect(activeTargetUpdates[activeTargetUpdates.length - 1]).toMatchObject({
+      sessionName: 'worker_legacy_plain',
+      isSub: true,
+    });
+    expect(statusSnapshotUpdates[statusSnapshotUpdates.length - 1]).toMatchObject({
+      target: null,
+    });
+
+    expect(
+      await setTargetHandler(
+        { sender: mainWin!.webContents, senderFrame: trustedFrame },
+        {
+          serverId: 's1',
+          serverName: 'S1',
+          sessionName: 'deck_sub_legacy',
+          label: 'Ag3b',
+          isSub: false,
+          state: 'running',
+          recentMessages: [{ role: 'assistant', text: 'Legacy deck_sub prefix leak' }],
+          activeTasks: [],
+        },
+      ),
+    ).toBe(true);
+    expect(statusSnapshotUpdates[statusSnapshotUpdates.length - 1]).toMatchObject({
+      target: null,
+    });
+
+    // Explicit statusTarget: null does not fall back to sub-session top-level target
+    expect(
+      await setTargetHandler(
+        { sender: mainWin!.webContents, senderFrame: trustedFrame },
+        {
+          serverId: 's1',
+          serverName: 'S1',
+          sessionName: 'deck_sub_ag4',
+          label: 'Ag4',
+          isSub: true,
+          state: 'running',
+          recentMessages: [{ role: 'assistant', text: 'No main session active' }],
+          statusTarget: null,
+          activeTasks: [],
+        },
+      ),
+    ).toBe(true);
+    expect(statusSnapshotUpdates[statusSnapshotUpdates.length - 1]).toMatchObject({
+      target: null,
+    });
+
     // Missing target snapshot fails fast with no_active_session without invoking renderer IPC
     expect(await shell.sendGlobalVoiceToActive({
       requestId: 'req-gv-missing-target',

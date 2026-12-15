@@ -171,11 +171,13 @@ export interface GlobalVoiceActiveTarget {
 }
 
 export interface PcAppDesktopStatusPayload extends GlobalVoiceActiveTarget {
+  statusTarget?: GlobalVoiceActiveTarget | null;
   activeTasks?: PcAppActiveTaskSummary[];
   taskCounts?: PcAppTaskCounts;
 }
 
 export interface PcAppDesktopStatusOnlyPayload {
+  statusTarget?: GlobalVoiceActiveTarget | null;
   activeTasks: PcAppActiveTaskSummary[];
   taskCounts?: PcAppTaskCounts;
 }

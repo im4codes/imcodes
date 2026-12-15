@@ -2206,21 +2206,21 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     }
   });
 
-  it('uses widened 520x560 popover budget, supports 2-line titles and 3-line messages, and clamps cleanly on narrow screens', () => {
-    expect(STATUS_POPOVER_WIDTH).toBe(520);
+  it('uses widened 680x560 popover budget, supports 2-line titles and 3-line messages, and clamps cleanly on narrow screens', () => {
+    expect(STATUS_POPOVER_WIDTH).toBe(680);
     expect(STATUS_POPOVER_MAX_HEIGHT).toBe(560);
 
     const html = decodeURIComponent(
       buildStatusPopoverDataUri(null).replace(/^data:text\/html;charset=utf-8,/, ''),
     );
     expect(html).toContain('.task-source {');
-    expect(html).toContain('max-width: 260px;');
+    expect(html).toContain('max-width: 340px;');
     expect(html).toContain('.task-title {');
     expect(html).toContain('-webkit-line-clamp: 2;');
     expect(html).toContain('overflow-wrap: anywhere;');
     expect(html).not.toContain('.task-title {\n    font-size: 12px; font-weight: 600; line-height: 1.35; color: #f8fafc;\n    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;');
     expect(html).toContain('-webkit-line-clamp: 3;');
-    expect(html).toContain('max-width: 240px;');
+    expect(html).toContain('max-width: 300px;');
 
     // Narrow workArea (< 520px) clamps width and height safely inside margins
     const narrowWorkArea = { x: 0, y: 0, width: 420, height: 480 };
@@ -2323,5 +2323,71 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     const defaultFormatted = formatPcAppStatusSnapshot(budgetSnapshot, 'en');
     expect(defaultFormatted.recentItems[0]?.text.length).toBeLessThanOrEqual(180);
     expect(defaultFormatted.recentItems[0]?.text.endsWith('…')).toBe(true);
+  });
+
+  it('widens status popover to 680px with narrow workArea clamping and rejects sub-session targets from status formatting and popover', () => {
+    expect(STATUS_POPOVER_WIDTH).toBe(680);
+
+    const wideBounds = computeStatusPopoverBounds({
+      anchorBounds: { x: 600, y: 0, width: 140, height: 22 },
+      workArea: { x: 0, y: 25, width: 1440, height: 875 },
+      height: 360,
+    });
+    expect(wideBounds.width).toBe(680);
+
+    const narrowBounds = computeStatusPopoverBounds({
+      anchorBounds: { x: 300, y: 0, width: 120, height: 22 },
+      workArea: { x: 0, y: 25, width: 500, height: 800 },
+      height: 360,
+    });
+    expect(narrowBounds.width).toBe(484);
+    expect(narrowBounds.x).toBeGreaterThanOrEqual(8);
+    expect(narrowBounds.x + narrowBounds.width).toBeLessThanOrEqual(500 - 8);
+
+    const htmlUri = buildStatusPopoverDataUri(null);
+    const decoded = decodeURIComponent(htmlUri.replace(/^data:text\/html;charset=utf-8,/, ''));
+    expect(decoded).toContain('max-width: 340px');
+    expect(decoded).toContain('max-width: 300px');
+
+    const subTargetSnapshot = {
+      activeTasks: [],
+      target: {
+        serverId: 'srv-1',
+        serverName: 'mini',
+        sessionName: 'worker_plain_name',
+        label: 'Ag3',
+        isSub: true,
+        state: 'running' as const,
+        recentMessages: [{ role: 'assistant' as const, text: 'Secret sub-session log', ts: 99 }],
+      },
+    };
+    const formattedSub = formatPcAppStatusSnapshot(subTargetSnapshot, 'en');
+    expect(formattedSub.mode).toBe('idle');
+    expect(formattedSub.recentItems).toEqual([]);
+    expect(formattedSub.tickerText).not.toContain('Ag3');
+    expect(formattedSub.tickerText).not.toContain('Secret sub-session log');
+
+    const popoverSub = buildStatusPopoverPayload({
+      locale: 'zh-CN',
+      surface: 'darwin',
+      enabled: true,
+      snapshot: subTargetSnapshot,
+    });
+    expect(popoverSub.payload.hasSession).toBe(false);
+    expect(popoverSub.payload.recentMessages).toEqual([]);
+
+    const mainNameWithSubPrefixSnapshot = {
+      activeTasks: [],
+      target: {
+        serverId: 'srv-1',
+        serverName: 'mini',
+        sessionName: 'deck_sub_legacy',
+        label: 'Ag3',
+        isSub: false,
+        state: 'running' as const,
+        recentMessages: [{ role: 'assistant' as const, text: 'Must be suppressed', ts: 100 }],
+      },
+    };
+    expect(formatPcAppStatusSnapshot(mainNameWithSubPrefixSnapshot, 'en').recentItems).toEqual([]);
   });
 });

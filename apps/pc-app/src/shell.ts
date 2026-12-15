@@ -93,6 +93,7 @@ import {
 import {
   normalizePcAppActiveTasks,
   normalizePcAppTaskCounts,
+  resolvePcAppDesktopStatusTarget,
   type PcAppDesktopStatusSnapshot,
 } from './status-ticker-core.js';
 import {
@@ -1076,7 +1077,8 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         if (statusTickerSupported) {
           const activeTasks = normalizePcAppActiveTasks(rawTarget);
           const taskCounts = normalizePcAppTaskCounts(rawTarget, activeTasks);
-          deps.onDesktopStatusSnapshot?.({ target: normalizedTarget, activeTasks, taskCounts });
+          const statusTarget = resolvePcAppDesktopStatusTarget(rawTarget, normalizedTarget);
+          deps.onDesktopStatusSnapshot?.({ target: statusTarget, activeTasks, taskCounts });
         }
         return true;
       },

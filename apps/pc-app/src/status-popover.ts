@@ -3,6 +3,7 @@ import {
   buildPcAppStatusIconUrl,
   dotKindForSessionState,
   dotKindForTaskStage,
+  filterMainSessionStatusTarget,
   formatPcAppStatusSnapshot,
   formatSessionStateLabel,
   formatTaskStageText,
@@ -17,7 +18,7 @@ import {
   type PcAppWorkArea,
 } from './status-ticker-core.js';
 
-export const STATUS_POPOVER_WIDTH = 520;
+export const STATUS_POPOVER_WIDTH = 680;
 export const STATUS_POPOVER_MIN_HEIGHT = 216;
 export const STATUS_POPOVER_MAX_HEIGHT = 560;
 export const STATUS_POPOVER_GAP_PX = 6;
@@ -228,7 +229,7 @@ export function computeStatusPopoverHeight(
   if (payload.tasks.length > 0) {
     h += 24;
     for (const task of payload.tasks) {
-      h += (task.progressText ? 68 : 50) + (task.title.length > 34 ? 18 : 0) + 6;
+      h += (task.progressText ? 68 : 50) + (task.title.length > 52 ? 18 : 0) + 6;
     }
     if (payload.moreTasksText) {
       h += 22;
@@ -237,7 +238,7 @@ export function computeStatusPopoverHeight(
   if (payload.hasSession) {
     h += 30;
     for (const msg of payload.recentMessages) {
-      const extraLines = msg.text.length > 96 ? 2 : msg.text.length > 48 ? 1 : 0;
+      const extraLines = msg.text.length > 136 ? 2 : msg.text.length > 68 ? 1 : 0;
       h += 36 + extraLines * 16;
     }
     if (payload.recentMessages.length === 0 && payload.tasks.length === 0) {
@@ -428,7 +429,7 @@ export function buildStatusPopoverPayload(params: {
     };
   });
 
-  const target = snapshot.target;
+  const target = filterMainSessionStatusTarget(snapshot.target);
   const recentMessages: StatusPopoverRecentPayload[] = formatted.recentItems
     .map((item) => ({
       role: item.role,
@@ -594,7 +595,7 @@ export function buildStatusPopoverDataUri(iconPath?: string | null): string {
     background: rgba(15, 23, 42, 0.65);
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 6px; padding: 1.5px 5.5px;
-    max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .task-badges { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
   .stage-badge {
@@ -693,7 +694,7 @@ export function buildStatusPopoverDataUri(iconPath?: string | null): string {
   }
   .toggle-label {
     font-size: 10.5px; color: #94a3b8;
-    max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .switch-btn {
     appearance: none; position: relative; width: 30px; height: 17px; padding: 0;

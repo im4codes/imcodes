@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import {
+  normalizeGlobalVoiceActiveTarget,
   sliceUnicodeSafe,
   stripLoneSurrogates,
   type GlobalVoiceActiveSessionState,
@@ -1456,6 +1457,33 @@ export function dotKindForSessionState(state: GlobalVoiceActiveSessionState): Pc
   }
 }
 
+export function isSubSessionStatusTarget(
+  target: GlobalVoiceActiveTarget | null | undefined,
+): boolean {
+  return Boolean(target && (target.isSub === true || target.sessionName.startsWith('deck_sub_')));
+}
+
+export function filterMainSessionStatusTarget(
+  target: GlobalVoiceActiveTarget | null | undefined,
+): GlobalVoiceActiveTarget | null {
+  if (!target || isSubSessionStatusTarget(target)) return null;
+  return target;
+}
+
+export function resolvePcAppDesktopStatusTarget(
+  rawPayload: unknown,
+  normalizedVoiceTarget: GlobalVoiceActiveTarget | null,
+): GlobalVoiceActiveTarget | null {
+  if (rawPayload && typeof rawPayload === 'object' && 'statusTarget' in rawPayload) {
+    const rawStatus = (rawPayload as Record<string, unknown>).statusTarget;
+    if (rawStatus == null) return null;
+    return filterMainSessionStatusTarget(normalizeGlobalVoiceActiveTarget(rawStatus));
+  }
+  // Version-skew fallback for older web bundles without `statusTarget`:
+  // only pass through if the legacy payload target is itself a main session.
+  return filterMainSessionStatusTarget(normalizedVoiceTarget);
+}
+
 /**
  * Format global cross-machine active tasks (primary mode) or fall back to the active
  * session's latest message summary when and only when active task count is 0.
@@ -1480,7 +1508,7 @@ export function formatPcAppStatusSnapshot(
   const compactCountsText = `${taskCounts.all} · ${taskCounts.attention} · ${taskCounts.working} · ${taskCounts.audit} · ${taskCounts.done}`;
   const countsSummary = tPcApp(locale, 'statusTicker.countsTooltip', { ...taskCounts });
 
-  const target = snapshot.target;
+  const target = filterMainSessionStatusTarget(snapshot.target);
   const recentItems = (target?.recentMessages ?? [])
     .map((msg) => ({
       role: msg.role,

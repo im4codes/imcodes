@@ -28696,6 +28696,131 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     }
   }, 20_000);
 
+  it('keeps statusTarget pinned to main session and pushes live main updates while sub-session stays focused for PC voice', async () => {
+    const setActiveTargetMock = vi.fn();
+    const prevBridge = (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
+    (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = {
+      isElectron: true,
+      platform: 'darwin',
+      statusTickerSupported: true,
+      voice: {
+        setActiveTarget: setActiveTargetMock,
+      },
+    };
+
+    try {
+      const subItem = {
+        id: 'w1',
+        serverId: 'srv-1',
+        sessionName: 'deck_sub_w1',
+        type: 'codex-sdk',
+        runtimeType: 'transport',
+        label: 'Sub Worker 1',
+        parentSession: 'deck_alpha_brain',
+        state: 'idle',
+        createdAt: 1,
+        updatedAt: 1,
+      };
+      useSubSessionsState.loadedServerId = 'srv-1';
+      useSubSessionsState.authoritativeLoadedServerId = 'srv-1';
+      useSubSessionsState.subSessions = [subItem];
+      useSubSessionsState.visibleSubSessions = [subItem];
+
+      apiFetchMock.mockImplementation(async (path: string) => {
+        if (path === '/api/auth/user/me') return { id: 'user-1' };
+        if (path === '/api/server') return serverList();
+        if (path === '/api/server/srv-1/sessions') {
+          return {
+            sessions: [
+              { name: 'deck_alpha_brain', project_name: 'alpha', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', project_dir: '/work/alpha', state: 'running' },
+            ],
+          };
+        }
+        if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+        return {};
+      });
+
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+      const { App } = await importApp();
+      const { getTimelineStore } = await import('../src/stores/timeline-store.js');
+      render(<App />);
+
+      await waitFor(() => {
+        const last = setActiveTargetMock.mock.calls.at(-1)?.[0];
+        expect(last?.sessionName).toBe('deck_alpha_brain');
+        expect(last?.statusTarget?.sessionName).toBe('deck_alpha_brain');
+      });
+
+      // Focus sub-session -> voice target becomes deck_sub_w1, statusTarget stays deck_alpha_brain
+      fireEvent.click(await screen.findByText('subbar-open-w1'));
+      await waitFor(() => {
+        const last = setActiveTargetMock.mock.calls.at(-1)?.[0];
+        expect(last?.sessionName).toBe('deck_sub_w1');
+        expect(last?.isSub).toBe(true);
+        expect(last?.statusTarget?.sessionName).toBe('deck_alpha_brain');
+        expect(last?.statusTarget?.isSub).toBe(false);
+      });
+
+      // Sub-session message updates voice target's recentMessages, never leaks into statusTarget
+      const subStore = getTimelineStore('srv-1:deck_sub_w1');
+      act(() => {
+        subStore.ingest({
+          eventId: 'ev-sub-only-msg',
+          sessionId: 'deck_sub_w1',
+          ts: 10_200,
+          seq: 1,
+          epoch: 1,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'assistant.text',
+          payload: { text: 'Sub-only reply' },
+        } as any);
+      });
+      await waitFor(() => {
+        const last = setActiveTargetMock.mock.calls.at(-1)?.[0];
+        expect(last?.recentMessages?.at(-1)?.text).toBe('Sub-only reply');
+        expect(last?.statusTarget?.recentMessages ?? []).toEqual([]);
+      });
+
+      // Live message in main session pushes update to statusTarget while sub-session stays focused
+      const mainStore = getTimelineStore('srv-1:deck_alpha_brain');
+      act(() => {
+        mainStore.ingest({
+          eventId: 'ev-main-live-msg',
+          sessionId: 'deck_alpha_brain',
+          ts: 10_500,
+          seq: 1,
+          epoch: 1,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'assistant.text',
+          payload: { text: 'Live main update while sub is focused' },
+        } as any);
+      });
+      await waitFor(() => {
+        const last = setActiveTargetMock.mock.calls.at(-1)?.[0];
+        expect(last?.sessionName).toBe('deck_sub_w1');
+        expect(last?.isSub).toBe(true);
+        expect(last?.statusTarget?.sessionName).toBe('deck_alpha_brain');
+        expect(last?.statusTarget?.isSub).toBe(false);
+        expect(last?.statusTarget?.recentMessages?.at(-1)?.text).toBe('Live main update while sub is focused');
+      });
+    } finally {
+      if (prevBridge === undefined) {
+        delete (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
+      } else {
+        (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = prevBridge;
+      }
+      useSubSessionsState.subSessions = [];
+      useSubSessionsState.visibleSubSessions = [];
+      useSubSessionsState.loadedServerId = null;
+      useSubSessionsState.authoritativeLoadedServerId = undefined;
+    }
+  }, 20_000);
+
   it('clears stale native OTA ready notice without looping window.location.reload when applyPendingOtaUpdate returns false or throws, while preserving non-OTA reloads', async () => {
     nativeState.value = true;
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://srv-a.example' }));

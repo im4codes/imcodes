@@ -8,6 +8,7 @@ import {
 } from './status-popover.js';
 import {
   buildPcAppStatusIconUrl,
+  filterMainSessionStatusTarget,
   formatPcAppStatusSnapshot,
   sanitizeTickerText,
   type PcAppActiveTaskSummary,
@@ -530,16 +531,17 @@ export function createPcAppMacosMenuBarTicker(
         }
       }
     }
+    const recentTarget = filterMainSessionStatusTarget(currentSnapshot.target);
     const hasTasks = formatted.taskItems.length > 0;
-    const hasRecent = formatted.recentItems.length > 0 && Boolean(currentSnapshot.target);
+    const hasRecent = formatted.recentItems.length > 0 && Boolean(recentTarget);
 
     if (hasTasks && hasRecent) {
       items.push({ type: 'separator' });
     }
 
-    if (hasRecent && currentSnapshot.target) {
+    if (hasRecent && recentTarget) {
       const targetName = sanitizeTickerText(
-        `${currentSnapshot.target.serverName}/${currentSnapshot.target.label}`,
+        `${recentTarget.serverName}/${recentTarget.label}`,
         64,
       );
       items.push({

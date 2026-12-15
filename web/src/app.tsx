@@ -19949,18 +19949,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return () => clearTimeout(timer);
   }, [activeSession, globalTaskSnapshot, i18n?.language, i18n?.resolvedLanguage, isIncognitoMainSessionName, liveActivityServerNamesById, pendingQuestions, pushPreferences, selectedServerId, sessionsLoaded, subSessions, visibleMainSessions, watchLiveActivityHintVersion]);
 
+  const pcStatusMainSessionKey = useMemo(() => {
+    if (!auth || !selectedServerId || manualDashboard || !activeSession) return null;
+    const main = sessions.find((item) => item.name === activeSession);
+    if (!main || isSubSessionName(main.name)) return null;
+    return scopeIncognitoTimelineCacheKey(selectedServerId, main.name);
+  }, [activeSession, auth, manualDashboard, selectedServerId, sessions]);
+
   const pcVoiceActiveTargetSessionKey = useMemo(() => {
     if (!auth || !selectedServerId || manualDashboard) return null;
     if (focusedSubId && openSubIds.has(focusedSubId)) {
       const sub = subSessions.find((item) => item.id === focusedSubId);
       return sub ? scopeIncognitoTimelineCacheKey(selectedServerId, sub.sessionName) : null;
     }
-    if (activeSession) {
-      const main = sessions.find((item) => item.name === activeSession);
-      return main ? scopeIncognitoTimelineCacheKey(selectedServerId, main.name) : null;
-    }
-    return null;
-  }, [activeSession, auth, focusedSubId, manualDashboard, openSubIds, selectedServerId, sessions, subSessions]);
+    return pcStatusMainSessionKey;
+  }, [auth, focusedSubId, manualDashboard, openSubIds, pcStatusMainSessionKey, selectedServerId, subSessions]);
 
   const pcVoiceResolveRef = useRef<() => GlobalVoiceActiveTarget | null>(() => null);
   const pcStatusPayloadResolveRef = useRef<() => PcAppActiveTargetIpcPayload>(() => null);
@@ -20010,6 +20013,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const targetPart = 'sessionName' in payload
       ? `${payload.serverId}|${payload.sessionName}|${payload.label}|${payload.isSub ? '1' : '0'}|${payload.state}`
       : 'no-target';
+    const statusTarget = payload.statusTarget;
+    const statusTargetPart = statusTarget
+      ? `${statusTarget.serverId}|${statusTarget.sessionName}|${statusTarget.label}|${statusTarget.state}`
+      : 'no-status-target';
     const countsPart = payload.taskCounts
       ? `${payload.taskCounts.all}:${payload.taskCounts.attention}:${payload.taskCounts.working}:${payload.taskCounts.audit}:${payload.taskCounts.done}`
       : 'no-counts';
@@ -20018,7 +20025,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           .map((t) => `${t.serverId}:${t.stage}:${t.round}:${t.checklistImplemented}/${t.checklistAudited}/${t.checklistTotal}:${t.title}`)
           .join(',')
       : '';
-    return `${targetPart}##${countsPart}##${tasksPart}`;
+    return `${targetPart}##${statusTargetPart}##${countsPart}##${tasksPart}`;
   };
 
   const syncPcVoiceTarget = useCallback((forceImmediate: boolean) => {
@@ -20090,15 +20097,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [syncPcVoiceTarget]);
 
   useEffect(() => {
-    if (!pcVoiceActiveTargetSessionKey || !getPcAppBridge()?.voice?.setActiveTarget) return;
-    const store = getTimelineStore(pcVoiceActiveTargetSessionKey);
-    const unsub = store.subscribe(() => {
+    if (!getPcAppBridge()?.voice?.setActiveTarget) return;
+    const keys = [pcVoiceActiveTargetSessionKey, pcStatusMainSessionKey]
+      .filter((key, index, list): key is string => Boolean(key) && list.indexOf(key) === index);
+    if (keys.length === 0) return;
+    const unsubs = keys.map((key) => getTimelineStore(key).subscribe(() => {
       syncPcVoiceTarget(false);
-    });
+    }));
     return () => {
-      unsub();
+      for (const unsub of unsubs) {
+        unsub();
+      }
     };
-  }, [pcVoiceActiveTargetSessionKey, syncPcVoiceTarget]);
+  }, [pcVoiceActiveTargetSessionKey, pcStatusMainSessionKey, syncPcVoiceTarget]);
 
   useEffect(() => {
     syncPcVoiceTarget(false);
