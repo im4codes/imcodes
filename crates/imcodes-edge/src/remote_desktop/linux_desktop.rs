@@ -1846,7 +1846,7 @@ fn connect_unix_socket_bounded(socket_path: &Path, timeout: Duration) -> bool {
         return true;
     }
 
-    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    let mut errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
     if errno != libc::EINPROGRESS && errno != libc::EAGAIN && errno != libc::EWOULDBLOCK {
         return false;
     }
@@ -1854,16 +1854,51 @@ fn connect_unix_socket_bounded(socket_path: &Path, timeout: Duration) -> bool {
         return false;
     }
 
+    let is_peer_connected = || -> bool {
+        let mut peer: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        let mut peer_len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+        unsafe {
+            libc::getpeername(
+                fd,
+                (&mut peer as *mut libc::sockaddr_un).cast::<libc::sockaddr>(),
+                &mut peer_len,
+            ) == 0
+        }
+    };
+
     let deadline = std::time::Instant::now() + timeout;
     loop {
         let now = std::time::Instant::now();
         if now >= deadline {
             return false;
         }
-        let rem_ms = deadline
-            .saturating_duration_since(now)
-            .as_millis()
-            .clamp(1, i32::MAX as u128) as libc::c_int;
+        let rem = deadline.saturating_duration_since(now);
+        if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
+            // Linux AF_UNIX returns EAGAIN synchronously when the listener accept backlog is full;
+            // retrying connect() (never poll() on an unconnected socket which sees POLLOUT|POLLHUP)
+            // keeps the probe bounded and unfooled by unconnected socket state.
+            std::thread::sleep(rem.min(Duration::from_millis(5)));
+            if std::time::Instant::now() > deadline {
+                return false;
+            }
+            let retry_rc = unsafe {
+                libc::connect(
+                    fd,
+                    (&un as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                    addr_len,
+                )
+            };
+            if retry_rc == 0 {
+                return true;
+            }
+            errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK || errno == libc::EINPROGRESS {
+                continue;
+            }
+            return false;
+        }
+
+        let rem_ms = rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
         let mut pfd = libc::pollfd {
             fd,
             events: libc::POLLOUT,
@@ -1880,7 +1915,7 @@ fn connect_unix_socket_bounded(socket_path: &Path, timeout: Duration) -> bool {
         if prc == 0 {
             return false;
         }
-        if (pfd.revents & libc::POLLNVAL) != 0 {
+        if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
             return false;
         }
         let mut so_err: libc::c_int = 0;
@@ -1897,7 +1932,7 @@ fn connect_unix_socket_bounded(socket_path: &Path, timeout: Duration) -> bool {
         {
             return false;
         }
-        return so_err == 0 && (pfd.revents & (libc::POLLOUT | libc::POLLERR)) == libc::POLLOUT;
+        return so_err == 0 && (pfd.revents & libc::POLLOUT) != 0 && is_peer_connected();
     }
 }
 
