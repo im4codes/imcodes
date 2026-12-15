@@ -14,8 +14,13 @@ import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
 import {
   allocateSupervisionDefaultsRevision,
   dispatchSupervisionDefaultsPush,
+  readUserNonDeveloperMode,
   withOwnerSupervisionPrefsTransaction,
 } from '../util/supervision-defaults-sync.js';
+import {
+  NON_DEVELOPER_MODE_PREF_KEY,
+  parseStoredNonDeveloperModePref,
+} from '../../../shared/non-developer-mode.js';
 
 export const preferencesRoutes = new Hono<{ Bindings: Env; Variables: { userId: string } }>();
 
@@ -66,13 +71,39 @@ preferencesRoutes.put('/:key', async (c) => {
 
   if (key === SUPERVISION_USER_DEFAULT_PREF_KEY) {
     const accountDefaults = parseSupervisorDefaultsJson(serialized);
-    const revision = await withOwnerSupervisionPrefsTransaction(c.env.DB, userId, async (tx) => {
+    const { revision, nonDeveloperMode } = await withOwnerSupervisionPrefsTransaction(c.env.DB, userId, async (tx) => {
       await setUserPref(tx, userId, key, serialized);
-      return allocateSupervisionDefaultsRevision(tx, userId);
+      const rev = await allocateSupervisionDefaultsRevision(tx, userId);
+      const nonDev = await readUserNonDeveloperMode(tx, userId);
+      return { revision: rev, nonDeveloperMode: nonDev };
     });
     await dispatchSupervisionDefaultsPush(c.env.DB, userId, {
       accountDefaults,
       accountChanged: true,
+      nonDeveloperMode,
+      revision,
+      findBridge: typeof WsBridge.find === 'function' ? (id) => WsBridge.find(id) : undefined,
+      rebalancer: daemonPodRebalancer,
+    });
+    return c.json({ ok: true, revision });
+  }
+
+  if (key === NON_DEVELOPER_MODE_PREF_KEY) {
+    const nonDeveloperMode = parseStoredNonDeveloperModePref(serialized);
+    const { revision, accountDefaults } = await withOwnerSupervisionPrefsTransaction(c.env.DB, userId, async (tx) => {
+      await setUserPref(tx, userId, key, serialized);
+      const rawAccount = await getUserPref(tx, userId, SUPERVISION_USER_DEFAULT_PREF_KEY);
+      const rev = await allocateSupervisionDefaultsRevision(tx, userId);
+      return {
+        revision: rev,
+        accountDefaults: parseSupervisorDefaultsJson(rawAccount),
+      };
+    });
+    await dispatchSupervisionDefaultsPush(c.env.DB, userId, {
+      accountDefaults,
+      accountChanged: true,
+      nonDeveloperMode,
+      includeDeviceOverrideServers: true,
       revision,
       findBridge: typeof WsBridge.find === 'function' ? (id) => WsBridge.find(id) : undefined,
       rebalancer: daemonPodRebalancer,
@@ -92,13 +123,38 @@ preferencesRoutes.delete('/:key', async (c) => {
   if (isReservedPrefKey(key)) return c.json({ error: 'reserved_key' }, 403);
 
   if (key === SUPERVISION_USER_DEFAULT_PREF_KEY) {
-    const revision = await withOwnerSupervisionPrefsTransaction(c.env.DB, userId, async (tx) => {
+    const { revision, nonDeveloperMode } = await withOwnerSupervisionPrefsTransaction(c.env.DB, userId, async (tx) => {
       await deleteUserPref(tx, userId, key);
-      return allocateSupervisionDefaultsRevision(tx, userId);
+      const rev = await allocateSupervisionDefaultsRevision(tx, userId);
+      const nonDev = await readUserNonDeveloperMode(tx, userId);
+      return { revision: rev, nonDeveloperMode: nonDev };
     });
     await dispatchSupervisionDefaultsPush(c.env.DB, userId, {
       accountDefaults: null,
       accountChanged: true,
+      nonDeveloperMode,
+      revision,
+      findBridge: typeof WsBridge.find === 'function' ? (id) => WsBridge.find(id) : undefined,
+      rebalancer: daemonPodRebalancer,
+    });
+    return c.json({ ok: true, revision });
+  }
+
+  if (key === NON_DEVELOPER_MODE_PREF_KEY) {
+    const { revision, accountDefaults } = await withOwnerSupervisionPrefsTransaction(c.env.DB, userId, async (tx) => {
+      await deleteUserPref(tx, userId, key);
+      const rawAccount = await getUserPref(tx, userId, SUPERVISION_USER_DEFAULT_PREF_KEY);
+      const rev = await allocateSupervisionDefaultsRevision(tx, userId);
+      return {
+        revision: rev,
+        accountDefaults: parseSupervisorDefaultsJson(rawAccount),
+      };
+    });
+    await dispatchSupervisionDefaultsPush(c.env.DB, userId, {
+      accountDefaults,
+      accountChanged: true,
+      nonDeveloperMode: false,
+      includeDeviceOverrideServers: true,
       revision,
       findBridge: typeof WsBridge.find === 'function' ? (id) => WsBridge.find(id) : undefined,
       rebalancer: daemonPodRebalancer,

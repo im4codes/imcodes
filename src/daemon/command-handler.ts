@@ -3245,7 +3245,7 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
     case DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED:
       if (
         Object.prototype.hasOwnProperty.call(cmd, 'defaults')
-        && applyPushedSupervisorDefaults(cmd.defaults, cmd.revision)
+        && applyPushedSupervisorDefaults(cmd.defaults, cmd.revision, cmd.nonDeveloperMode)
       ) {
         break;
       }

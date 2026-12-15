@@ -50,6 +50,8 @@ import {
 } from '../../shared/memory-mcp-contracts.js';
 import { sanitizeMcpErrorMessage } from '../../shared/mcp-error-sanitize.js';
 import { resolveEffectiveSessionModel } from '../../shared/session-model.js';
+import { getCachedNonDeveloperMode } from './supervisor-defaults-cache.js';
+import { resolveUserUiMode, type UserUiMode } from '../../shared/non-developer-mode.js';
 import {
   DELEGATION_AVAILABILITY,
   delegationLimitGroup,
@@ -332,6 +334,10 @@ export type SendListTargetsResult =
       supervisionMode: SupervisionMode;
       /** `true` exactly when supervisionMode is 'supervised_audit'. */
       autoAudit: boolean;
+      /** Live account Non-Developer UI mode (`true` = simplified full-auto mode). */
+      nonDeveloperMode: boolean;
+      /** Canonical user UI mode (`'non_developer' | 'developer'`). */
+      userUiMode: UserUiMode;
     }
   | { status: 'disabled'; reason: typeof MCP_ERROR_REASONS.FEATURE_DISABLED; disabledFlag: typeof SEND_MCP_DISPATCH_FEATURE_FLAG; items: [] }
   | { status: 'error'; reason: SendToolErrorReason; error: string; items: [] };
@@ -1173,11 +1179,14 @@ export function listSendTargets(
     d.now(),
   );
   const authoritativeSnapshot = resolveProjectAuthoritativeSupervisionSnapshot(callerProjectName, allSessions);
+  const nonDeveloperMode = getCachedNonDeveloperMode();
   return {
     status: 'ok',
     executionPoolsState: executionPools.state,
     supervisionMode: authoritativeSnapshot.mode,
     autoAudit: isAutomaticSupervisionEnabled(authoritativeSnapshot),
+    nonDeveloperMode,
+    userUiMode: resolveUserUiMode(nonDeveloperMode),
     ...(requestedPool === undefined ? {} : { appliedExecutionPool: requestedPool }),
     items: filtered.slice(0, limit).map(({ target, eligiblePools, poolRoles }) => toTargetInfo(
       target,

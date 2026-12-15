@@ -12,6 +12,7 @@ import {
   getUserByUsername,
   getUserByVerifiedEmail,
   getSetting,
+  seedNewUserDefaultPreferences,
   updateUserStatus,
   withTransaction,
   type DbUser,
@@ -1404,6 +1405,7 @@ authRoutes.post('/password/register', async (c) => {
 
         const txNow = consumed.now;
         await tx.execute('INSERT INTO users (id, created_at) VALUES ($1, $2)', [userId, txNow]);
+        await seedNewUserDefaultPreferences(tx, userId, txNow);
         await tx.execute(
           'UPDATE users SET username = $1, password_hash = $2, display_name = $3, email = $4, email_verified_at = $5 WHERE id = $6',
           [normalizedUsername, passwordHash, effectiveDisplayName, normalizedEmail, txNow, userId],
@@ -1437,6 +1439,7 @@ authRoutes.post('/password/register', async (c) => {
           await assertEnterpriseSchemaGuardInTx(tx, plugin);
         }
         await tx.execute('INSERT INTO users (id, created_at) VALUES ($1, $2)', [userId, now]);
+        await seedNewUserDefaultPreferences(tx, userId, now);
         await tx.execute(
           'UPDATE users SET username = $1, password_hash = $2, display_name = $3 WHERE id = $4',
           [normalizedUsername, passwordHash, effectiveDisplayName, userId],

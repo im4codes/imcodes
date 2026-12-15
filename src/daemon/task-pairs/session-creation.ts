@@ -30,6 +30,7 @@ import {
   type SupervisionExecutionPoolKind,
 } from '../../../shared/supervision-execution-pool.js';
 import { autoCreatedCount, configuredPools, createPairSubSession, poolDefinition, type PairSubSessionFailureReason, type PairSubSessionRequest, type PairSubSessionResult } from '../supervision-auto-provision.js';
+import { getCachedNonDeveloperMode } from '../supervisor-defaults-cache.js';
 import { resolveTaskPairMaxConcurrency } from './engine.js';
 import { getInitializedTaskPairStore } from './store.js';
 import {
@@ -37,6 +38,7 @@ import {
   isSessionBusy,
   listTaskPairCandidates,
   providerFamilyOfSession,
+  resolveBrainIdenticalProvisionConfig,
   resolveRequestedModelProvisionConfig,
   roleEligibleProvisionConfig,
   sameModelId,
@@ -95,9 +97,11 @@ export function resolveCreationConfig(
     role?: PairSessionRole;
     pool?: SupervisionExecutionPoolKind;
     avoidProviderFamily?: string;
+    nonDeveloperMode?: boolean;
     deps?: TaskPairPoolDeps;
   },
 ): { ok: true; config: SupervisionExecutionConfig } | { ok: false; error: string } {
+  const nonDeveloperMode = options?.nonDeveloperMode ?? options?.deps?.nonDeveloperMode ?? getCachedNonDeveloperMode();
   const targetPool: SupervisionExecutionPoolKind = options?.role === 'auditor' ? 'primary' : (options?.pool ?? 'primary');
   if (spec?.model) {
     const primaryDef = poolDefinition(parent, 'primary');
@@ -125,10 +129,16 @@ export function resolveCreationConfig(
   }
   const family = spec?.providerFamily ?? sessionProviderFamily(parent);
   const model = supervisionSecondaryLaunchModelOfFamily(family);
+  if (model) {
+    const config = resolveRequestedModelProvisionConfig(model);
+    if (config && config.providerFamily === family) return { ok: true, config };
+  }
+  if (nonDeveloperMode && (!spec?.providerFamily || spec.providerFamily === sessionProviderFamily(parent))) {
+    const brainIdentical = resolveBrainIdenticalProvisionConfig(parent);
+    if (brainIdentical) return { ok: true, config: brainIdentical };
+  }
   if (!model) return { ok: false, error: `provider family ${family} has no default secondary model that can be created automatically; name a model in createExecutor/createAuditor or create the sub-session yourself` };
-  const config = resolveRequestedModelProvisionConfig(model);
-  if (!config || config.providerFamily !== family) return { ok: false, error: `the default ${family} secondary model ${model} has no launchable runtime here` };
-  return { ok: true, config };
+  return { ok: false, error: `the default ${family} secondary model ${model} has no launchable runtime here` };
 }
 
 const REASON_TEXT: Record<PairSubSessionFailureReason, string> = {
@@ -217,6 +227,7 @@ export async function ensurePairSessions(input: EnsurePairSessionsInput, injecte
   const maxConcurrency = store ? resolveTaskPairMaxConcurrency(input.brain) : Number.POSITIVE_INFINITY;
   const deferConfiguredPoolToQueue = (input.dependsOn?.length ?? 0) > 0 || openSlotCount >= maxConcurrency;
 
+  const nonDeveloperMode = deps.nonDeveloperMode ?? getCachedNonDeveloperMode();
   let pickedExecutorName: string | undefined;
   let pickedAuditorName: string | undefined;
 
@@ -277,6 +288,19 @@ export async function ensurePairSessions(input: EnsurePairSessionsInput, injecte
           });
           remainingCap -= 1;
           resolvedExecutorFamily = execConfig.providerFamily;
+        } else if (nonDeveloperMode) {
+          const fallbackExec = resolveCreationConfig(parent, undefined, { role: 'executor', pool: executorPool, nonDeveloperMode, deps });
+          if (fallbackExec.ok) {
+            wanted.push({
+              role: 'executor',
+              spec: undefined,
+              pool: executorPool,
+              reason: TASK_PAIR_CREATED_SESSION_REASONS.DEFAULT,
+              config: fallbackExec.config,
+            });
+            remainingCap -= 1;
+            resolvedExecutorFamily = fallbackExec.config.providerFamily;
+          }
         }
       }
     }
@@ -311,6 +335,24 @@ export async function ensurePairSessions(input: EnsurePairSessionsInput, injecte
             config: audConfig,
           });
           remainingCap -= 1;
+        } else if (nonDeveloperMode) {
+          const fallbackAud = resolveCreationConfig(parent, undefined, {
+            role: 'auditor',
+            pool: 'primary',
+            ...(resolvedExecutorFamily ? { avoidProviderFamily: resolvedExecutorFamily } : {}),
+            nonDeveloperMode,
+            deps,
+          });
+          if (fallbackAud.ok) {
+            wanted.push({
+              role: 'auditor',
+              spec: undefined,
+              pool: 'primary',
+              reason: TASK_PAIR_CREATED_SESSION_REASONS.DEFAULT,
+              config: fallbackAud.config,
+            });
+            remainingCap -= 1;
+          }
         }
       }
     }
@@ -328,6 +370,7 @@ export async function ensurePairSessions(input: EnsurePairSessionsInput, injecte
       role: entry.role,
       pool: entry.pool,
       ...(entry.role === 'auditor' && resolvedExecutorFamily ? { avoidProviderFamily: resolvedExecutorFamily } : {}),
+      nonDeveloperMode,
       deps,
     });
     if (!resolved.ok) return { ok: false, error: `cannot create the ${entry.role}: ${resolved.error}` };
@@ -340,14 +383,51 @@ export async function ensurePairSessions(input: EnsurePairSessionsInput, injecte
     const createSession = deps.createSession
       ?? ((request) => createPairSubSession(request, deps.maxPerProject === undefined ? {} : { maxPerProject: deps.maxPerProject }));
     const settled = await Promise.allSettled(planned.map(async ({ entry, config }) => {
-      const result = await createSession({
-        parentSessionName: input.brain,
-        config,
-        label: taskPairSessionLabel(entry.role),
-        idempotencyKey: `${input.taskId}:${entry.role}`,
-        metadata: { createdBy: input.brain, pairTaskId: input.taskId, role: entry.role, reason: entry.reason },
-      });
-      return { entry, result };
+      let attempt: PairSubSessionResult;
+      try {
+        attempt = await createSession({
+          parentSessionName: input.brain,
+          config,
+          label: taskPairSessionLabel(entry.role),
+          idempotencyKey: `${input.taskId}:${entry.role}`,
+          metadata: { createdBy: input.brain, pairTaskId: input.taskId, role: entry.role, reason: entry.reason },
+        });
+      } catch (err) {
+        attempt = { ok: false, reason: 'launch_failed', detail: err instanceof Error ? err.message : String(err) };
+      }
+      if (attempt.ok) {
+        return { entry, result: attempt, reason: entry.reason };
+      }
+      const canFallbackToBrain = nonDeveloperMode
+        && attempt.reason !== 'cap_reached'
+        && attempt.reason !== 'parent_unavailable'
+        && !entry.spec?.model
+        && (!entry.spec?.providerFamily || entry.spec.providerFamily === sessionProviderFamily(parent));
+      if (canFallbackToBrain) {
+        const brainFallback = resolveBrainIdenticalProvisionConfig(parent);
+        if (brainFallback && (brainFallback.agentType !== config.agentType || !sameModelId(brainFallback.model, config.model))) {
+          try {
+            const fallbackAttempt = await createSession({
+              parentSessionName: input.brain,
+              config: brainFallback,
+              label: taskPairSessionLabel(entry.role),
+              idempotencyKey: `${input.taskId}:${entry.role}:brain-fallback`,
+              metadata: {
+                createdBy: input.brain,
+                pairTaskId: input.taskId,
+                role: entry.role,
+                reason: TASK_PAIR_CREATED_SESSION_REASONS.DEFAULT,
+              },
+            });
+            if (fallbackAttempt.ok) {
+              return { entry, result: fallbackAttempt, reason: TASK_PAIR_CREATED_SESSION_REASONS.DEFAULT };
+            }
+          } catch {
+            // Preserve the original failure detail below when fallback creation also fails.
+          }
+        }
+      }
+      return { entry, result: attempt, reason: entry.reason };
     }));
     let failureError: string | undefined;
     for (let i = 0; i < settled.length; i += 1) {
@@ -358,12 +438,12 @@ export async function ensurePairSessions(input: EnsurePairSessionsInput, injecte
         failureError ??= `cannot create the ${entry.role} sub-session: ${REASON_TEXT.launch_failed}${detail ? ` (${detail})` : ''}. Nothing was created for this pair. Name an existing session, free up quota, or configure the pool with execution_pool_set.`;
         continue;
       }
-      const { result } = outcome.value;
+      const { result, reason } = outcome.value;
       if (!result.ok) {
         failureError ??= `cannot create the ${entry.role} sub-session: ${REASON_TEXT[result.reason]}${result.detail ? ` (${result.detail})` : ''}. Nothing was created for this pair. Name an existing session, free up quota, or configure the pool with execution_pool_set.`;
         continue;
       }
-      created.push({ session: result.target.name, role: entry.role, reason: entry.reason, announced: result.announced === true, newlyCreated: result.created });
+      created.push({ session: result.target.name, role: entry.role, reason, announced: result.announced === true, newlyCreated: result.created });
     }
     if (failureError) {
       await stop();

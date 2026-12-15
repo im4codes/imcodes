@@ -2,6 +2,10 @@ import type { Database } from '../db/client.js';
 import { getFullServersByUserId, getUserPref, setUserPref } from '../db/queries.js';
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
 import {
+  NON_DEVELOPER_MODE_PREF_KEY,
+  parseStoredNonDeveloperModePref,
+} from '../../../shared/non-developer-mode.js';
+import {
   parseSupervisorDefaultsJson,
   parseSupervisorServerOverrideJson,
   resolveEffectiveSupervisorDefaults,
@@ -104,6 +108,19 @@ export async function readSupervisionDefaultsRevision(
 
 export interface EffectiveServerSupervisionDefaultsWithRevision extends EffectiveSupervisorDefaultsResolution {
   revision?: number;
+  nonDeveloperMode: boolean;
+}
+
+export async function readUserNonDeveloperMode(
+  db: Database,
+  ownerUserId: string,
+): Promise<boolean> {
+  try {
+    const raw = await getUserPref(db, ownerUserId, NON_DEVELOPER_MODE_PREF_KEY);
+    return parseStoredNonDeveloperModePref(raw);
+  } catch {
+    return false;
+  }
 }
 
 export async function readEffectiveServerSupervisionDefaults(
@@ -117,18 +134,25 @@ export async function readEffectiveServerSupervisionDefaults(
     parseSupervisorDefaultsJson(rawAccount),
     parseSupervisorServerOverrideJson(rawOverride),
   );
+  const nonDeveloperMode = await readUserNonDeveloperMode(db, ownerUserId);
   const revision = await readSupervisionDefaultsRevision(db, ownerUserId);
-  return revision !== undefined ? { ...resolution, revision } : resolution;
+  return {
+    ...resolution,
+    nonDeveloperMode,
+    ...(revision !== undefined ? { revision } : {}),
+  };
 }
 
 export function buildSupervisorDefaultsChangedFrame(
   defaults: SupervisorDefaultConfig | null,
   revision?: number,
+  nonDeveloperMode?: boolean,
 ): string {
   return JSON.stringify({
     type: DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED,
     defaults,
     ...(typeof revision === 'number' && Number.isFinite(revision) ? { revision } : {}),
+    ...(typeof nonDeveloperMode === 'boolean' ? { nonDeveloperMode } : {}),
   });
 }
 
@@ -161,6 +185,8 @@ export async function dispatchSupervisionDefaultsPush(
     sourceDefaults?: SupervisorDefaultConfig | null;
     accountDefaults: SupervisorDefaultConfig | null;
     accountChanged: boolean;
+    nonDeveloperMode?: boolean;
+    includeDeviceOverrideServers?: boolean;
     revision?: number;
     findBridge?: (serverId: string) => RebalanceBridgeTarget | undefined;
     fallbackSend?: (serverId: string, payload: string) => unknown;
@@ -170,9 +196,16 @@ export async function dispatchSupervisionDefaultsPush(
   const remoteServerIds: string[] = [];
   const sourceServerId = options.sourceServerId?.trim() || undefined;
   const lookup = options.findBridge;
+  const effectiveNonDeveloperMode = typeof options.nonDeveloperMode === 'boolean'
+    ? options.nonDeveloperMode
+    : await readUserNonDeveloperMode(db, ownerUserId);
 
   if (sourceServerId) {
-    const sourceFrame = buildSupervisorDefaultsChangedFrame(options.sourceDefaults ?? null, options.revision);
+    const sourceFrame = buildSupervisorDefaultsChangedFrame(
+      options.sourceDefaults ?? null,
+      options.revision,
+      effectiveNonDeveloperMode,
+    );
     if (lookup) {
       const localSourceBridge = lookup(sourceServerId);
       const sentLocally = await sendLiveSupervisionDefaultsFrame(localSourceBridge, sourceServerId, sourceFrame);
@@ -188,7 +221,7 @@ export async function dispatchSupervisionDefaultsPush(
     }
   }
 
-  if (options.accountChanged && (lookup || options.rebalancer?.isPgListening())) {
+  if ((options.accountChanged || options.includeDeviceOverrideServers) && (lookup || options.rebalancer?.isPgListening())) {
     let servers: Awaited<ReturnType<typeof getFullServersByUserId>> = [];
     try {
       servers = await getFullServersByUserId(db, ownerUserId);
@@ -196,7 +229,11 @@ export async function dispatchSupervisionDefaultsPush(
       servers = [];
     }
     if (Array.isArray(servers) && servers.length > 0) {
-      const accountFrame = buildSupervisorDefaultsChangedFrame(options.accountDefaults, options.revision);
+      const accountFrame = buildSupervisorDefaultsChangedFrame(
+        options.accountDefaults,
+        options.revision,
+        effectiveNonDeveloperMode,
+      );
       await Promise.all(servers.map(async (srv) => {
         if (!srv?.id || srv.id === sourceServerId) return;
         const bridge = lookup?.(srv.id);
@@ -206,8 +243,15 @@ export async function dispatchSupervisionDefaultsPush(
             const override = parseSupervisorServerOverrideJson(
               await getUserPref(db, ownerUserId, supervisorServerOverridePrefKey(srv.id)),
             );
-            if (override?.enabled) return;
-            const sent = await sendLiveSupervisionDefaultsFrame(bridge, srv.id, accountFrame);
+            if (override?.enabled && !options.includeDeviceOverrideServers) return;
+            const frame = override?.enabled
+              ? buildSupervisorDefaultsChangedFrame(
+                  resolveEffectiveSupervisorDefaults(options.accountDefaults, override).defaults,
+                  options.revision,
+                  effectiveNonDeveloperMode,
+                )
+              : accountFrame;
+            const sent = await sendLiveSupervisionDefaultsFrame(bridge, srv.id, frame);
             if (!sent) {
               remoteServerIds.push(srv.id);
             }
@@ -226,6 +270,7 @@ export async function dispatchSupervisionDefaultsPush(
       userId: ownerUserId,
       serverIds: remoteServerIds,
       ...(sourceServerId ? { sourceServerId } : {}),
+      ...(options.includeDeviceOverrideServers ? { includeDeviceOverrideServers: true } : {}),
     });
   }
 }
@@ -253,7 +298,10 @@ export async function pushAccountSupervisorDefaultsToOtherOwnerDaemons(
 
 export async function deliverSupervisionDefaultsPushLocally(
   db: Database,
-  notification: Pick<SupervisionDefaultsPushPodNotification, 'userId' | 'serverIds' | 'sourceServerId'>,
+  notification: Pick<
+    SupervisionDefaultsPushPodNotification,
+    'userId' | 'serverIds' | 'sourceServerId' | 'includeDeviceOverrideServers'
+  >,
   findBridge: (serverId: string) => RebalanceBridgeTarget | undefined,
 ): Promise<number> {
   let delivered = 0;
@@ -267,10 +315,15 @@ export async function deliverSupervisionDefaultsPushLocally(
         if (
           serverId !== notification.sourceServerId
           && resolution.deviceOverrideEnabled
+          && !notification.includeDeviceOverrideServers
         ) {
           return null;
         }
-        return buildSupervisorDefaultsChangedFrame(resolution.defaults, resolution.revision);
+        return buildSupervisorDefaultsChangedFrame(
+          resolution.defaults,
+          resolution.revision,
+          resolution.nonDeveloperMode,
+        );
       });
       if (!payload) continue;
       if (await sendLiveSupervisionDefaultsFrame(bridge, serverId, payload)) {

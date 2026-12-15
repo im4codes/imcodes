@@ -5,23 +5,13 @@ import {
 } from '../constants/prefs.js';
 import { usePref } from './usePref.js';
 
-export const NON_DEVELOPER_MODE_PREF_VALUES = {
-  NON_DEVELOPER: 'non_developer',
-  DEVELOPER: 'developer',
-} as const;
+import {
+  NON_DEVELOPER_MODE_PREF_VALUES,
+  type NonDeveloperModePrefValue,
+  parseNonDeveloperModePref,
+} from '@shared/non-developer-mode.js';
 
-export type NonDeveloperModePrefValue =
-  typeof NON_DEVELOPER_MODE_PREF_VALUES[keyof typeof NON_DEVELOPER_MODE_PREF_VALUES];
-
-function parseNonDeveloperModePref(raw: unknown): NonDeveloperModePrefValue | null {
-  if (raw === NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER || raw === true || raw === 'true') {
-    return NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER;
-  }
-  if (raw === NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER || raw === false || raw === 'false') {
-    return NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER;
-  }
-  return null;
-}
+export { NON_DEVELOPER_MODE_PREF_VALUES, type NonDeveloperModePrefValue };
 
 function parseSessionNameListPref(raw: unknown): string[] {
   let candidate: unknown = raw;

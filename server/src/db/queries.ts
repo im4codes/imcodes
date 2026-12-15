@@ -2,6 +2,10 @@ import { createHash } from 'node:crypto';
 import { parseSyncedPreference } from '../../../shared/synced-preference.js';
 import { USER_STATUS, type UserStatus } from '../../../shared/user-status.js';
 import { ANONYMOUS_USER_ID } from '../../../shared/anonymous-qr-auth.js';
+import {
+  DEFAULT_NEW_USER_NON_DEVELOPER_MODE_PREF,
+  NON_DEVELOPER_MODE_PREF_KEY,
+} from '../../../shared/non-developer-mode.js';
 import type { Database } from './client.js';
 import type { ContextModelConfig } from '../../../shared/context-types.js';
 import type {
@@ -277,9 +281,29 @@ export function collectSessionTextTailCacheItems(
 
 // ── Users ─────────────────────────────────────────────────────────────────
 
+export async function seedNewUserDefaultPreferences(
+  db: Database,
+  userId: string,
+  now = Date.now(),
+): Promise<void> {
+  if (!userId || userId === ANONYMOUS_USER_ID) return;
+  await db.execute(
+    `INSERT INTO user_preferences (user_id, key, value, updated_at)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (user_id, key) DO NOTHING`,
+    [
+      userId,
+      NON_DEVELOPER_MODE_PREF_KEY,
+      JSON.stringify(DEFAULT_NEW_USER_NON_DEVELOPER_MODE_PREF),
+      now,
+    ],
+  );
+}
+
 export async function createUser(db: Database, id: string): Promise<DbUser> {
   const now = Date.now();
   await db.execute('INSERT INTO users (id, created_at) VALUES ($1, $2)', [id, now]);
+  await seedNewUserDefaultPreferences(db, id, now);
   return { id, created_at: now, username: null, password_hash: null, display_name: null, password_must_change: null, is_admin: false, status: 'active' };
 }
 

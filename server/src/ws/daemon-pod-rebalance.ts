@@ -190,6 +190,7 @@ export interface SupervisionDefaultsPushPodNotification {
   userId: string;
   serverIds: string[];
   sourceServerId?: string;
+  includeDeviceOverrideServers?: boolean;
 }
 
 export interface CloudDocAutoSummaryPodNotification {
@@ -1094,7 +1095,7 @@ export class DaemonPodRebalancer {
   /** Publish a compact cross-pod hint for `supervisor_defaults.changed` live pushes. */
   async publishSupervisionDefaultsPush(
     db: QueryableDb | null | undefined,
-    input: { userId: string; serverIds: string[]; sourceServerId?: string },
+    input: { userId: string; serverIds: string[]; sourceServerId?: string; includeDeviceOverrideServers?: boolean },
   ): Promise<boolean> {
     if (!input.userId.trim() || input.serverIds.length === 0) return false;
     const serverIds = [...new Set(input.serverIds.filter((id) => typeof id === 'string' && id.trim().length > 0))];
@@ -1105,6 +1106,7 @@ export class DaemonPodRebalancer {
       userId: input.userId.trim(),
       serverIds,
       ...(input.sourceServerId?.trim() ? { sourceServerId: input.sourceServerId.trim() } : {}),
+      ...(input.includeDeviceOverrideServers ? { includeDeviceOverrideServers: true } : {}),
     };
     return this.publishChannelMessage(
       db,
@@ -1404,6 +1406,9 @@ export class DaemonPodRebalancer {
         serverIds,
         ...(typeof candidate.sourceServerId === 'string' && candidate.sourceServerId.trim()
           ? { sourceServerId: candidate.sourceServerId.trim() }
+          : {}),
+        ...(candidate.includeDeviceOverrideServers === true
+          ? { includeDeviceOverrideServers: true }
           : {}),
       },
       this.findBridge,

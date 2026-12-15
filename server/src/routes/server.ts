@@ -1727,6 +1727,7 @@ serverRoutes.get('/:id/supervision/user-defaults/daemon', async (c) => {
   return c.json({
     defaults: resolution.defaults,
     ...(isParticipant ? {} : { accountDefaults: resolution.accountDefaults }),
+    nonDeveloperMode: resolution.nonDeveloperMode,
     deviceOverrideEnabled: resolution.deviceOverrideEnabled,
     scope: resolution.effectiveScope,
     writableScope,
@@ -1816,6 +1817,7 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
         savedScope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
         deviceOverrideEnabled: true,
         scope: SUPERVISION_DEFAULTS_SCOPE.DEVICE,
+        nonDeveloperMode: current.nonDeveloperMode,
         revision,
       };
     }
@@ -1834,6 +1836,7 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
       savedScope: SUPERVISION_DEFAULTS_SCOPE.ACCOUNT,
       deviceOverrideEnabled: resolution.deviceOverrideEnabled,
       scope: resolution.effectiveScope,
+      nonDeveloperMode: current.nonDeveloperMode,
       revision,
     };
   });
@@ -1854,6 +1857,7 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
     sourceDefaults: committed.effectiveDefaults,
     accountDefaults: committed.accountDefaults,
     accountChanged: committed.accountChanged,
+    nonDeveloperMode: committed.nonDeveloperMode,
     revision: committed.revision,
     findBridge: typeof WsBridge.find === 'function' ? (id) => WsBridge.find(id) : undefined,
     fallbackSend: (id, payload) => WsBridge.get(id).sendToDaemon(payload),
@@ -1863,6 +1867,7 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
     ok: true,
     defaults: committed.effectiveDefaults,
     ...(isParticipant ? {} : { accountDefaults: committed.accountDefaults }),
+    nonDeveloperMode: committed.nonDeveloperMode,
     deviceOverrideEnabled: committed.deviceOverrideEnabled,
     scope: committed.scope,
     savedScope: committed.savedScope,

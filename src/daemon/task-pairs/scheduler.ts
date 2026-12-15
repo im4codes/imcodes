@@ -53,6 +53,7 @@ import { TaskPairWriteConflictError, getTaskPairStore, type StoredTaskPair, type
 import { emitSchedulingTimelineEvent } from './suspension.js';
 import { taskPairDecisionRevision, isTaskPairMissingExplanation, taskPairMissingExplanationKey } from './decision-context.js';
 import { isPairsEngineProject, projectBrainSession, projectOfSession, resolveTaskPairMaxConcurrency } from './engine.js';
+import { getCachedNonDeveloperMode } from '../supervisor-defaults-cache.js';
 import { runIntegrationDriftPass } from './integration-drift.js';
 import { sendTaskPairMessage, taskPairMessageIdPrefix } from './delivery.js';
 import { BrainDecisionFollowUps, type ArmBrainDecisionFollowUp } from './brain-decision-followup.js';
@@ -77,6 +78,7 @@ import {
   listTaskPairCandidates,
   poolOfSession,
   providerFamilyOfSession,
+  resolveBrainIdenticalProvisionConfig,
   type TaskPairPickRole,
 } from './pool.js';
 import {
@@ -2304,6 +2306,10 @@ export class TaskPairAutomation implements TaskPairScheduler {
     if (requestedModel || need <= 0) return false;
     if (this.#deps.pickCandidate || this.#deps.provision) return false;
     if (brainHasConfiguredPools(brain)) return false;
+    if (getCachedNonDeveloperMode()) {
+      const parent = getSession(brain);
+      if (parent && resolveBrainIdenticalProvisionConfig(parent)) return false;
+    }
     return listDefaultPoolSessions(brain, new Set([brain, ...exclude])).length < need;
   }
 

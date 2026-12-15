@@ -42,7 +42,7 @@ export const PREF_KEY_SHOW_TOOL_CALLS = 'show_tool_calls';
  * the authenticated user account via `usePref` (`SharedResource`) so toggling it
  * applies consistently across all sessions, sub-sessions, tabs, and synced devices.
  */
-export const PREF_KEY_NON_DEVELOPER_MODE = 'non_developer_mode';
+export { NON_DEVELOPER_MODE_PREF_KEY as PREF_KEY_NON_DEVELOPER_MODE } from '@shared/non-developer-mode.js';
 
 /**
  * Session names where the user explicitly turned off Background Supervision while

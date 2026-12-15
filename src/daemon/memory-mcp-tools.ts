@@ -60,6 +60,7 @@ import { emitTaskPairDaemonEvent, taskPairService } from './task-pairs/service.j
 import { isPairsEngineProject, isTaskPairsAvailable, projectBrainSession, projectOfSession, resolveTaskPairMaxConcurrency, taskPairSupervisionStatus } from './task-pairs/engine.js';
 import { taskPairAutomation } from './task-pairs/scheduler.js';
 import { brainHasConfiguredPools, describeExecutionSelection, isSessionBusy } from './task-pairs/pool.js';
+import { getCachedNonDeveloperMode } from './supervisor-defaults-cache.js';
 import { computeExecutionPoolRecommendations, PAIR_CREATE_EXECUTION_POOL_RECOMMENDATION_GUIDANCE } from './execution-pool-mcp-tools.js';
 import { loadModelTierKnowledge } from './model-tier-knowledge.js';
 import { probeExecutionPoolSdks } from './sdk-execution-pool-probe.js';
@@ -2605,6 +2606,7 @@ function createPairSupportHelpers(
     getSessionRecord: (name: string) => SessionRecord | undefined;
     sessions: SessionRecord[];
   }): Promise<PairCreateExecutionPoolRecommendation | undefined> {
+    if (getCachedNonDeveloperMode()) return undefined;
     if (input.trustedDelegation || input.executionPoolHandled) return undefined;
     if (input.isUnauditedPairCreate || input.workspaceRequest === 'none') return undefined;
     if (input.executorExplicit && input.auditorExplicit) return undefined;

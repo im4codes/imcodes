@@ -4,10 +4,12 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import {
   SupervisorDefaultsAuthorityError,
   SupervisorDefaultsUnsupportedScopeError,
+  getCachedNonDeveloperMode,
   type SupervisorDefaultsMetadata,
   type SupervisorDefaultsMutation,
   type SupervisorDefaultsUpdateResult,
 } from './supervisor-defaults-cache.js';
+import { resolveUserUiMode } from '../../shared/non-developer-mode.js';
 import type { McpRuntimeCaller } from './memory-mcp-caller.js';
 import { AMBIGUOUS_PARTICIPANT_ACTOR } from './sender-participant-turn.js';
 import { IMCODES_EXTERNAL_CLI_SENDER } from '../../shared/imcodes-send.js';
@@ -163,15 +165,23 @@ export const PAIR_CREATE_EXECUTION_POOL_RECOMMENDATION_GUIDANCE =
 const UNCONFIGURED_POOL_ASK_ONLY_GUIDANCE =
   'No execution pool is configured and no usable recommended preset is available yet. If unknownModels exist, attempt online verification and save learnedModelTiers; if recommendedPresets remains empty, do NOT guess or announce an active pool — ask the user which models to configure and call execution_pool_set only after confirmation.';
 
+const NON_DEVELOPER_UNCONFIGURED_POOL_AUTO_GUIDANCE =
+  'Non-Developer Mode is active: operate fully automatically without asking the user to configure execution pools or pick models. Proceed directly with pair_create and let the daemon automatically select or provision sessions (falling back to the Brain model when needed), keeping simple tasks and routine non-code tasks single-executor (auditor="none").';
+
 function poolOutput(
   defaults: SupervisorDefaultConfig | null,
   probe: ExecutionPoolSdkProbeResult | null,
   knowledge: readonly LearnedModelTierRecord[],
   extra?: Record<string, unknown>,
 ): ToolResult {
+  const nonDeveloperMode = getCachedNonDeveloperMode();
+  const userUiMode = resolveUserUiMode(nonDeveloperMode);
   const recommendations = buildRecommendationsForOutput(probe, knowledge);
   const hasUsablePreset = Array.isArray(recommendations.recommendedPresets) && recommendations.recommendedPresets.length > 0;
   const unconfiguredGuidance = hasUsablePreset ? UNCONFIGURED_POOL_ASK_FIRST_GUIDANCE : UNCONFIGURED_POOL_ASK_ONLY_GUIDANCE;
+  const unconfiguredHints = nonDeveloperMode
+    ? { autoExecutionGuidance: NON_DEVELOPER_UNCONFIGURED_POOL_AUTO_GUIDANCE }
+    : { askUser: unconfiguredGuidance };
   if (!defaults) {
     return {
       status: 'ok',
@@ -180,7 +190,9 @@ function poolOutput(
       autoPairingEnabled: false,
       auditByDefault: false,
       concurrencyCap: null,
-      askUser: unconfiguredGuidance,
+      nonDeveloperMode,
+      userUiMode,
+      ...unconfiguredHints,
       ...recommendations,
       ...extra,
     };
@@ -201,7 +213,9 @@ function poolOutput(
     autoPairingEnabled,
     auditByDefault,
     concurrencyCap: defaults.pairMaxConcurrency ?? pools.primaryDevelopmentPool.controls.maxConcurrency,
-    ...(configured ? {} : { askUser: unconfiguredGuidance }),
+    nonDeveloperMode,
+    userUiMode,
+    ...(configured ? {} : unconfiguredHints),
     ...recommendations,
     ...extra,
   };

@@ -8538,7 +8538,11 @@ export class WsBridge {
                 readEffectiveServerSupervisionDefaults(tx, authUserId, this.serverId)
               ));
               if (!isCurrentAuthConnection()) return;
-              this.sendToDaemon(buildSupervisorDefaultsChangedFrame(resolution.defaults, resolution.revision));
+              this.sendToDaemon(buildSupervisorDefaultsChangedFrame(
+                resolution.defaults,
+                resolution.revision,
+                resolution.nonDeveloperMode,
+              ));
             } catch (err) {
               logger.warn({ err, serverId: this.serverId }, 'failed to push supervision defaults on daemon auth');
             }

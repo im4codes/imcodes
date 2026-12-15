@@ -3,6 +3,7 @@ import { AGY_SDK_PROVIDER_ID, AGY_NATIVE_START_NOT_ATTEMPTED } from '../../share
 import { AGY_ACP_SESSION_RPC_TIMEOUT_MS } from './providers/agy-acp.js';
 import { resolveAcpSessionRpcTimeoutMs } from './providers/kimi-sdk.js';
 import { queuedPairWakeAllowed } from '../daemon/task-pairs/wake-authority.js';
+import { getCachedNonDeveloperMode } from '../daemon/supervisor-defaults-cache.js';
 import * as identityResolver from '../daemon/session-identity-resolver.js';
 import type { IdentityAuthorizationSnapshot } from '../daemon/session-identity-resolver.js';
 import { identityPromptHash } from '../util/identity-prompt-hash.js';
@@ -893,9 +894,13 @@ export function transportAutoCompactRatio(_env: NodeJS.ProcessEnv = process.env)
 /** At most one automatic compaction per session in this window. */
 export const TRANSPORT_AUTO_COMPACT_MIN_INTERVAL_MS = 10 * 60 * 1000;
 
-/** One registration per Brain contract variant: supervision mode and engine. */
-function brainContractVariantKey(automaticSupervision: boolean, taskPairEngine: TaskPairEngineState): string {
-  return `${automaticSupervision ? 'automatic' : 'manual'}:${taskPairEngine}`;
+/** One registration per Brain contract variant: supervision mode, engine, and user UI mode. */
+function brainContractVariantKey(
+  automaticSupervision: boolean,
+  taskPairEngine: TaskPairEngineState,
+  nonDeveloperMode = false,
+): string {
+  return `${automaticSupervision ? 'automatic' : 'manual'}:${taskPairEngine}:${nonDeveloperMode ? 'nondev' : 'dev'}`;
 }
 
 function hasManagedSkillsInStartupArtifact(artifact: TransportMemoryRecallArtifact | null | undefined): boolean {
@@ -989,6 +994,7 @@ export class TransportSessionRuntime implements SessionRuntime {
    * variant because a registration of one never stands in for the other.
    */
   private _brainContractRegisteredVariant: string | null = null;
+  private _lastDispatchedNonDeveloperMode: boolean | undefined = undefined;
   /**
    * Reads the session's CURRENT supervision snapshot. Consulted on every turn,
    * so a mode change takes effect on the next turn without a restart.
@@ -3988,6 +3994,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       }
       if (this.provider.id === AGY_SDK_PROVIDER_ID) this.provider.refreshSessionSystemText?.(this._providerSessionId);
       this._brainContractRegisteredVariant = null;
+      this._lastDispatchedNonDeveloperMode = undefined;
       this._registeredSystemContractSignatures.clear();
     } finally {
       this._initializingProviderSessionId = null;
@@ -6813,7 +6820,15 @@ export class TransportSessionRuntime implements SessionRuntime {
       // registration below, so the variant sent is the variant recorded.
       const automaticSupervisionEnabled = this.resolveAutomaticSupervisionEnabled();
       const taskPairEngine = this.resolveTaskPairEngine();
-      const brainContractVariant = brainContractVariantKey(automaticSupervisionEnabled, taskPairEngine);
+      const nonDeveloperMode = getCachedNonDeveloperMode();
+      const nonDeveloperModeTransition = !suppressTurnContext
+        && this._sessionIdentity?.role === 'brain'
+        && this._lastDispatchedNonDeveloperMode !== undefined
+        && this._lastDispatchedNonDeveloperMode !== nonDeveloperMode;
+      if (nonDeveloperModeTransition && this._providerSessionId) {
+        this.provider.refreshSessionSystemText?.(this._providerSessionId);
+      }
+      const brainContractVariant = brainContractVariantKey(automaticSupervisionEnabled, taskPairEngine, nonDeveloperMode);
       // Provider-native slash controls stay byte-clean, like the identity above.
       const pairTurnCwd = suppressTurnContext ? undefined : this.resolvePairTurnCwd();
       const providerTakesTurnCwd = this.provider.capabilities?.turnCwd === true;
@@ -6855,6 +6870,8 @@ export class TransportSessionRuntime implements SessionRuntime {
         ...(this._sessionIdentity ? { sessionIdentity: this._sessionIdentity } : {}),
         automaticSupervisionEnabled,
         taskPairEngine,
+        nonDeveloperMode,
+        ...(nonDeveloperModeTransition ? { nonDeveloperModeTransition: true } : {}),
         brainContractRegistered: this.provider.id !== AGY_SDK_PROVIDER_ID && this._brainContractRegisteredVariant === brainContractVariant,
         registeredSystemContractText,
         ...(startupMemory ? { startupMemory } : {}),
@@ -6975,6 +6992,9 @@ export class TransportSessionRuntime implements SessionRuntime {
       // the Brain contract registered on their behalf.
       if (!isTrueSlashControl) {
         this._brainContractRegisteredVariant = brainContractVariant;
+        if (this._sessionIdentity?.role === 'brain') {
+          this._lastDispatchedNonDeveloperMode = nonDeveloperMode;
+        }
       }
       for (const entry of this._activeDispatchEntries) {
         const contract = entry.registeredSystemContract;
@@ -7524,6 +7544,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     // adapters clear their "already injected" marker.
     if (this._providerSessionId) this.provider.refreshSessionSystemText?.(this._providerSessionId);
     this._brainContractRegisteredVariant = null;
+    this._lastDispatchedNonDeveloperMode = undefined;
     this._registeredSystemContractSignatures.clear();
   }
 

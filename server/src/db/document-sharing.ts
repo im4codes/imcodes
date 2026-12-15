@@ -1,6 +1,7 @@
 import path from 'node:path';
 import type { verifyAuthenticationResponse as VerifyAuthenticationResponse } from '@simplewebauthn/server';
 import type { Database } from './client.js';
+import { seedNewUserDefaultPreferences } from './queries.js';
 import { randomHex, sha256Hex } from '../security/crypto.js';
 import type { EffectiveTeamMembership, EnterprisePolicyDecision } from '../enterprise-contract.js';
 import {
@@ -1286,6 +1287,7 @@ export async function redeemMagicInviteShare(
            ON CONFLICT (id) DO NOTHING`,
           [userId, displayName, USER_STATUS.ACTIVE, now],
         );
+        await seedNewUserDefaultPreferences(tx, userId, now);
       }
 
       const updated = await tx.queryOne<DbDocumentShareRow>(
@@ -1335,6 +1337,7 @@ export async function redeemMagicInviteShare(
        ON CONFLICT (id) DO NOTHING`,
       [userId, displayName, USER_STATUS.ACTIVE, now],
     );
+    await seedNewUserDefaultPreferences(db, userId, now);
   }
 
   const updated = await db.queryOne<DbDocumentShareRow>(

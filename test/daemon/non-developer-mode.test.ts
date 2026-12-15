@@ -1,0 +1,492 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ContextNamespace } from '../../shared/context-types.js';
+import { USER_UI_MODES } from '../../shared/non-developer-mode.js';
+import { TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT, TASK_PAIR_CREATED_SESSION_REASONS } from '../../shared/task-pair.js';
+import type { McpRuntimeCaller } from '../../src/daemon/memory-mcp-caller.js';
+import { createMemoryMcpToolHandlers } from '../../src/daemon/memory-mcp-tools.js';
+import { createExecutionPoolMcpToolHandlers } from '../../src/daemon/execution-pool-mcp-tools.js';
+import { listSendTargets } from '../../src/daemon/send-tool.js';
+import {
+  __reloadSupervisorDefaultsCacheFromDiskForTests,
+  __resetSupervisorDefaultsCacheForTests,
+  __setCachedNonDeveloperModeForTests,
+  applyPushedSupervisorDefaults,
+  getCachedNonDeveloperMode,
+  refreshSupervisorDefaultsCache,
+} from '../../src/daemon/supervisor-defaults-cache.js';
+import { compileAgentContextArtifact } from '../../src/agent/transport-runtime-assembly.js';
+import { TransportSessionRuntime } from '../../src/agent/transport-session-runtime.js';
+import { isProviderLimitedError } from '../../src/agent/transport-provider.js';
+import type {
+  AgentMessage,
+  MessageDelta,
+} from '../../shared/agent-message.js';
+import type {
+  ProviderContextPayload,
+  ProviderCapabilities,
+  ProviderError,
+  ProviderStatusUpdate,
+  ProviderUsageUpdate,
+  SessionConfig,
+  ToolCallEvent,
+  TransportProvider,
+} from '../../src/agent/transport-provider.js';
+import { resetTransportQueueStoreForTests } from '../../src/daemon/transport-queue-store.js';
+import {
+  isBrainIdenticalSession,
+  listDefaultPoolSessions,
+  listTaskPairCandidates,
+  resolveBrainIdenticalProvisionConfig,
+} from '../../src/daemon/task-pairs/pool.js';
+import {
+  ensurePairSessions,
+  resolveCreationConfig,
+  setPairSessionCreationDepsForTests,
+} from '../../src/daemon/task-pairs/session-creation.js';
+import { TaskPairStore, setTaskPairStoreForTests } from '../../src/daemon/task-pairs/store.js';
+import { setTaskPairDeliveryDepsForTests } from '../../src/daemon/task-pairs/delivery.js';
+import { getSession, listSessions, removeSession, upsertSession, type SessionRecord } from '../../src/store/session-store.js';
+import { runExclusive } from '../../src/util/keyed-mutex.js';
+import * as bindFlow from '../../src/bind/bind-flow.js';
+
+const PROJECT = 'ndevproj';
+const BRAIN = 'deck_ndevproj_brain';
+
+function makeSession(name: string, extra: Partial<SessionRecord> = {}): SessionRecord {
+  return {
+    name,
+    projectName: PROJECT,
+    role: 'w1',
+    agentType: 'deepseek-harness',
+    projectDir: '/tmp/ndevproj',
+    state: 'idle',
+    sessionInstanceId: `inst_${name}`,
+    runtimeEpoch: `epoch_${name}`,
+    restarts: 0,
+    restartTimestamps: [],
+    createdAt: 1,
+    updatedAt: 1,
+    ...extra,
+  } as SessionRecord;
+}
+
+const brainCaller: McpRuntimeCaller = {
+  userId: 'u-nd',
+  namespace: { scope: 'user_private', userId: 'u-nd', projectId: PROJECT } as ContextNamespace,
+  sessionName: BRAIN,
+  projectName: PROJECT,
+  projectRoot: '/tmp/ndevproj',
+  serverId: 'srv-nd',
+  transport: 'in_process',
+};
+
+describe('Daemon Non-Developer Mode sync, Brain awareness & Brain-identical model fallback', () => {
+  const registeredNames: string[] = [];
+
+  beforeEach(() => {
+    resetTransportQueueStoreForTests();
+    __resetSupervisorDefaultsCacheForTests();
+    setTaskPairStoreForTests(new TaskPairStore(':memory:'));
+    setPairSessionCreationDepsForTests({});
+    setTaskPairDeliveryDepsForTests({});
+    registeredNames.length = 0;
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    resetTransportQueueStoreForTests();
+    __resetSupervisorDefaultsCacheForTests();
+    setPairSessionCreationDepsForTests({});
+    setTaskPairDeliveryDepsForTests({});
+    for (const name of registeredNames) {
+      removeSession(name);
+    }
+    for (const s of listSessions()) {
+      if (s.projectName === PROJECT) removeSession(s.name);
+    }
+  });
+
+  it('caches nonDeveloperMode across WS push, SQLite reload, and HTTP poll with version-skew false default', async () => {
+    expect(getCachedNonDeveloperMode()).toBe(false);
+
+    expect(applyPushedSupervisorDefaults({ backend: 'codex-sdk', model: 'gpt-6-luna' }, 10, true)).toBe(true);
+    expect(getCachedNonDeveloperMode()).toBe(true);
+
+    // Survives disk reload across daemon restart.
+    __reloadSupervisorDefaultsCacheFromDiskForTests();
+    expect(getCachedNonDeveloperMode()).toBe(true);
+
+    // Older server HTTP payload omitting `nonDeveloperMode` fails closed to `false` (developer mode).
+    vi.spyOn(bindFlow, 'loadCredentials').mockResolvedValue({
+      serverId: 'srv-nd',
+      token: 'tok',
+      workerUrl: 'https://worker.example.test',
+    });
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ defaults: { backend: 'codex-sdk', model: 'gpt-6-luna' }, revision: 11 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await refreshSupervisorDefaultsCache();
+    expect(getCachedNonDeveloperMode()).toBe(false);
+  });
+
+  it('injects Brain Developer vs Non-Developer guidance with lightweight audit preservation and mid-session toggle turn updates', async () => {
+    const devArtifact = compileAgentContextArtifact({
+      userMessage: 'hi',
+      sessionIdentity: { sessionName: BRAIN, role: 'brain' },
+      nonDeveloperMode: false,
+    });
+    expect(devArtifact.sessionSystemText).toContain('Current User UI Mode: developer');
+    expect(devArtifact.turnSystemText).toBeUndefined();
+
+    const nonDevArtifact = compileAgentContextArtifact({
+      userMessage: '整理报表',
+      sessionIdentity: { sessionName: BRAIN, role: 'brain' },
+      nonDeveloperMode: true,
+    });
+    expect(nonDevArtifact.sessionSystemText).toContain('Current User UI Mode: non_developer');
+    expect(nonDevArtifact.sessionSystemText).toContain('auditor="none"');
+    expect(nonDevArtifact.sessionSystemText).toMatch(/high-difficulty.*complex statistics|compliance\/security/i);
+    expect(nonDevArtifact.sessionSystemText).toContain('falling back to your own exact Brain model');
+    expect(nonDevArtifact.turnSystemText).toBeUndefined();
+
+    // Worker sessions do NOT receive Brain UI mode prompt sections.
+    const workerArtifact = compileAgentContextArtifact({
+      userMessage: 'work',
+      sessionIdentity: { sessionName: 'deck_ndevproj_w1', role: 'w1' },
+      nonDeveloperMode: true,
+    });
+    expect(workerArtifact.sessionSystemText ?? '').not.toContain('Current User UI Mode:');
+
+    // Mid-session toggle updates a running TransportSessionRuntime Brain session immediately on next turn.
+    const sentPayloads: ProviderContextPayload[] = [];
+    const refreshCalls: string[] = [];
+    let completeCb: ((sid: string, msg: AgentMessage) => void) | null = null;
+    const capabilities: ProviderCapabilities = {
+      streaming: true,
+      toolCalling: false,
+      approval: false,
+      sessionRestore: false,
+      multiTurn: true,
+      attachments: false,
+      contextSupport: 'full-normalized-context-injection',
+    };
+    const provider: TransportProvider = {
+      id: 'codex-sdk',
+      connectionMode: 'persistent',
+      sessionOwnership: 'provider',
+      capabilities,
+      connect: vi.fn().mockResolvedValue(undefined),
+      disconnect: vi.fn().mockResolvedValue(undefined),
+      createSession: vi.fn().mockResolvedValue('prov-1'),
+      endSession: vi.fn().mockResolvedValue(undefined),
+      send: vi.fn().mockImplementation(async (_sid: string, payload: ProviderContextPayload) => {
+        sentPayloads.push(payload);
+      }),
+      cancel: vi.fn().mockResolvedValue(undefined),
+      refreshSessionSystemText: vi.fn().mockImplementation((sid: string) => {
+        refreshCalls.push(sid);
+      }),
+      onDelta: (_cb: (sid: string, d: MessageDelta) => void) => () => undefined,
+      onComplete: (cb: (sid: string, msg: AgentMessage) => void) => {
+        completeCb = cb;
+        return () => { completeCb = null; };
+      },
+      onError: (_cb: (sid: string, e: ProviderError) => void) => () => undefined,
+      onApprovalRequest: () => () => undefined,
+      onStatus: (_cb: (sid: string, s: ProviderStatusUpdate) => void) => () => undefined,
+      onUsage: (_cb: (sid: string, u: ProviderUsageUpdate) => void) => () => undefined,
+      onToolCall: (_cb: (sid: string, t: ToolCallEvent) => void) => () => undefined,
+      respondApproval: vi.fn().mockResolvedValue(undefined),
+      isProviderLimitedError,
+    };
+
+    const runtime = new TransportSessionRuntime(provider, BRAIN);
+    runtime.setSessionIdentity(BRAIN, null, 'brain');
+    await runtime.initialize({ sessionKey: BRAIN } as SessionConfig);
+
+    __setCachedNonDeveloperModeForTests(false);
+    await runtime.send('first turn in developer mode');
+    await vi.waitFor(() => expect(sentPayloads.length).toBe(1));
+    expect(sentPayloads[0]?.sessionSystemText).toContain('Current User UI Mode: developer');
+    expect(sentPayloads[0]?.turnSystemText).toBeUndefined();
+    completeCb?.('prov-1', {
+      id: 'm1',
+      sessionId: 'prov-1',
+      kind: 'text',
+      role: 'assistant',
+      content: 'ok',
+      timestamp: Date.now(),
+      status: 'complete',
+    } as AgentMessage);
+
+    // User toggles Non-Developer Mode ON mid-session without restarting the session.
+    __setCachedNonDeveloperModeForTests(true);
+    await runtime.send('second turn after toggle');
+    await vi.waitFor(() => expect(sentPayloads.length).toBe(2));
+    expect(refreshCalls).toEqual(['prov-1']);
+    expect(sentPayloads[1]?.sessionSystemText).toContain('Current User UI Mode: non_developer');
+    expect(sentPayloads[1]?.turnSystemText).toContain('non_developer');
+    expect(sentPayloads[1]?.turnSystemText).toContain('auditor="none"');
+    await runtime.kill();
+  });
+
+  it('surfaces live nonDeveloperMode and userUiMode on send_list_targets and execution_pool_get', async () => {
+    const brain = makeSession(BRAIN, { role: 'brain', agentType: 'claude-code-sdk', activeModel: 'claude-opus-4-6' });
+    const worker = makeSession('deck_ndevproj_w1', { parentSession: BRAIN, agentType: 'claude-code-sdk', activeModel: 'claude-sonnet-4-6' });
+
+    __setCachedNonDeveloperModeForTests(true);
+    const listed = listSendTargets(
+      { userId: 'u', sessionName: BRAIN, projectName: PROJECT, projectRoot: '/tmp/ndevproj' },
+      {},
+      { listSessions: () => [brain, worker] },
+    );
+    expect(listed.status).toBe('ok');
+    if (listed.status === 'ok') {
+      expect(listed.nonDeveloperMode).toBe(true);
+      expect(listed.userUiMode).toBe(USER_UI_MODES.NON_DEVELOPER);
+    }
+
+    const poolTools = createExecutionPoolMcpToolHandlers(brainCaller, {
+      getDefaults: () => null,
+      isProjectBrain: () => true,
+      probeSdks: () => null,
+      loadKnowledge: () => [],
+    });
+    const nonDevPool = await poolTools.execution_pool_get() as Record<string, unknown>;
+    expect(nonDevPool.nonDeveloperMode).toBe(true);
+    expect(nonDevPool.userUiMode).toBe(USER_UI_MODES.NON_DEVELOPER);
+    expect(nonDevPool.askUser).toBeUndefined();
+    expect(typeof nonDevPool.autoExecutionGuidance).toBe('string');
+
+    __setCachedNonDeveloperModeForTests(false);
+    const devPool = await poolTools.execution_pool_get() as Record<string, unknown>;
+    expect(devPool.nonDeveloperMode).toBe(false);
+    expect(devPool.userUiMode).toBe(USER_UI_MODES.DEVELOPER);
+    expect(typeof devPool.askUser).toBe('string');
+  });
+
+  it('falls back to the Brain exact model when secondary tier is missing or unavailable in Non-Developer Mode without regressing Developer Mode', async () => {
+    const deepseekBrain = makeSession(BRAIN, {
+      role: 'brain',
+      agentType: 'deepseek-harness',
+      activeModel: 'deepseek-reasoner',
+    });
+
+    const identicalConfig = resolveBrainIdenticalProvisionConfig(deepseekBrain);
+    expect(identicalConfig).toMatchObject({
+      agentType: 'deepseek-harness',
+      providerFamily: 'deepseek',
+      model: 'deepseek-reasoner',
+    });
+
+    // Developer Mode (`false`) keeps failing cleanly when family has no secondary launch model.
+    __setCachedNonDeveloperModeForTests(false);
+    expect(resolveCreationConfig(deepseekBrain, undefined)).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('no default secondary model'),
+    });
+
+    // Non-Developer Mode (`true`) resolves directly to Brain's exact own agentType + model.
+    __setCachedNonDeveloperModeForTests(true);
+    expect(resolveCreationConfig(deepseekBrain, undefined)).toMatchObject({
+      ok: true,
+      config: { agentType: 'deepseek-harness', model: 'deepseek-reasoner' },
+    });
+
+    // Respects explicit same-model session matching and secondary preference when secondary exists.
+    const sameModelSub = makeSession('deck_sub_ds1', {
+      parentSession: BRAIN,
+      agentType: 'deepseek-harness',
+      activeModel: 'deepseek-reasoner',
+    });
+    expect(isBrainIdenticalSession(deepseekBrain, sameModelSub)).toBe(true);
+    expect(listDefaultPoolSessions(BRAIN, new Set([BRAIN]), {
+      listSessions: () => [deepseekBrain, sameModelSub],
+      getSession: (n) => (n === BRAIN ? deepseekBrain : n === 'deck_sub_ds1' ? sameModelSub : undefined),
+    }).map((s) => s.name)).toEqual(['deck_sub_ds1']);
+
+    const anthropicBrain = makeSession(BRAIN, {
+      role: 'brain',
+      agentType: 'claude-code-sdk',
+      activeModel: 'claude-opus-4-6',
+    });
+    const secondarySub = makeSession('deck_sub_sonnet', {
+      parentSession: BRAIN,
+      agentType: 'claude-code-sdk',
+      activeModel: 'claude-sonnet-4-6',
+      updatedAt: 20,
+    });
+    const opusSub = makeSession('deck_sub_opus', {
+      parentSession: BRAIN,
+      agentType: 'claude-code-sdk',
+      activeModel: 'claude-opus-4-6',
+      updatedAt: 1,
+    });
+    const candidateNames = listTaskPairCandidates(
+      { brain: BRAIN, role: 'executor', pool: 'primary', exclude: new Set() },
+      {
+        listSessions: () => [anthropicBrain, opusSub, secondarySub],
+        getSession: (n) => [anthropicBrain, opusSub, secondarySub].find((s) => s.name === n),
+        hasPendingMessages: () => false,
+      },
+    ).map((s) => s.name);
+    // Secondary tier comes BEFORE Brain-identical fallback when both exist.
+    expect(candidateNames).toEqual(['deck_sub_sonnet', 'deck_sub_opus']);
+  });
+
+  it('retries runtime creation failure on secondary tier using Brain exact model in Non-Developer Mode and respects project cap', async () => {
+    __setCachedNonDeveloperModeForTests(true);
+    const anthropicBrain = makeSession(BRAIN, {
+      role: 'brain',
+      agentType: 'claude-code-sdk',
+      activeModel: 'claude-opus-4-6',
+    });
+    const worldSessions: SessionRecord[] = [anthropicBrain];
+    const attemptedModels: string[] = [];
+    let counter = 0;
+
+    const ensured = await ensurePairSessions(
+      { brain: BRAIN, project: PROJECT, taskId: 'tsk_fallback', auditor: 'none' },
+      {
+        listSessions: () => worldSessions,
+        getSession: (name) => worldSessions.find((s) => s.name === name),
+        hasPendingMessages: () => false,
+        createSession: async (req) => {
+          attemptedModels.push(req.config.model);
+          if (req.config.model.includes('sonnet')) {
+            return { ok: false, reason: 'launch_failed', detail: 'sonnet unavailable' };
+          }
+          const createdName = `deck_sub_fb_${++counter}`;
+          const rec = makeSession(createdName, {
+            parentSession: BRAIN,
+            agentType: req.config.agentType,
+            activeModel: req.config.model,
+            autoCreatedMetadata: {
+              autoCreated: true,
+              source: 'task_pair',
+              createdBy: BRAIN,
+              pairTaskId: 'tsk_fallback',
+              role: 'executor',
+              reason: TASK_PAIR_CREATED_SESSION_REASONS.DEFAULT,
+              createdAt: 1,
+            },
+          });
+          worldSessions.push(rec);
+          return { ok: true, target: rec, created: true, announced: true };
+        },
+      },
+    );
+
+    expect(ensured.ok).toBe(true);
+    expect(attemptedModels).toEqual(['sonnet', 'claude-opus-4-6']);
+    if (ensured.ok) {
+      expect(ensured.executor).toBe('deck_sub_fb_1');
+    }
+
+    // Per-project auto-creation cap must still be honored in Non-Developer Mode.
+    const cappedWorld: SessionRecord[] = [anthropicBrain];
+    for (let i = 0; i < TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT; i++) {
+      cappedWorld.push(makeSession(`deck_sub_cap_${i}`, {
+        parentSession: BRAIN,
+        agentType: 'codex-sdk',
+        activeModel: 'gpt-6-luna',
+        autoCreatedMetadata: {
+          autoCreated: true,
+          source: 'task_pair',
+          createdBy: BRAIN,
+          pairTaskId: 'tsk_old',
+          role: 'executor',
+          reason: TASK_PAIR_CREATED_SESSION_REASONS.CONFIGURED_POOL,
+          createdAt: 1,
+        },
+      }));
+    }
+    const cappedResult = await ensurePairSessions(
+      { brain: BRAIN, project: PROJECT, taskId: 'tsk_over_cap' },
+      {
+        listSessions: () => cappedWorld,
+        getSession: (name) => cappedWorld.find((s) => s.name === name),
+        hasPendingMessages: () => false,
+        createSession: async () => {
+          throw new Error('must not create beyond per-project cap');
+        },
+      },
+    );
+    expect(cappedResult.ok).toBe(false);
+  });
+
+  it('suppresses pair_create executionPoolRecommendation in Non-Developer Mode while keeping it in Developer Mode', async () => {
+    const brain = makeSession(BRAIN, {
+      role: 'brain',
+      agentType: 'claude-code-sdk',
+      activeModel: 'claude-opus-4-6',
+    });
+    const sub1 = makeSession('deck_sub_e1', {
+      parentSession: BRAIN,
+      agentType: 'claude-code-sdk',
+      activeModel: 'claude-sonnet-4-6',
+    });
+    const sub2 = makeSession('deck_sub_a1', {
+      parentSession: BRAIN,
+      agentType: 'claude-code-sdk',
+      activeModel: 'claude-sonnet-4-6',
+    });
+    upsertSession(brain);
+    upsertSession(sub1);
+    upsertSession(sub2);
+    registeredNames.push(brain.name, sub1.name, sub2.name);
+
+    setPairSessionCreationDepsForTests({
+      listSessions: () => [getSession(brain.name)!, getSession(sub1.name)!, getSession(sub2.name)!],
+      getSession: (name) => getSession(name),
+      hasPendingMessages: () => false,
+    });
+    setTaskPairDeliveryDepsForTests({
+      send: async () => ({ status: 'delivered' as const }),
+    });
+
+    const recommendExecutionPool = vi.fn().mockResolvedValue({
+      currentBrain: { sessionName: BRAIN, agentType: 'claude-code-sdk', providerFamily: 'anthropic', model: 'claude-opus-4-6' },
+      availableSdks: [],
+      unknownModels: [],
+      needsModelResearch: false,
+      recommendedPresets: [{
+        id: 'preset-1',
+        label: 'Anthropic Secondary',
+        recommended: true,
+        primaryEntries: [{ provider: 'claude-code-sdk', model: 'claude-sonnet-4-6', role: 'both', enabled: true }],
+        economyEntries: [],
+        concurrencyCap: 4,
+      }],
+      customAllowed: true,
+    });
+
+    const handlers = createMemoryMcpToolHandlers(brainCaller, {
+      sendDeps: { listSessions: () => [getSession(brain.name)!, getSession(sub1.name)!, getSession(sub2.name)!] },
+      recommendExecutionPool,
+    });
+
+    __setCachedNonDeveloperModeForTests(true);
+    const nonDevCreate = await runExclusive(`test:${PROJECT}`, () => handlers.pair_create({
+      taskId: 'tsk_nd_rec',
+      title: 'Non-dev pair',
+      brief: '- [ ][ ] verify automatic creation without pool prompt',
+    })) as Record<string, unknown>;
+    expect(nonDevCreate.status).toBe('ok');
+    expect(nonDevCreate.executionPoolRecommendation).toBeUndefined();
+    expect(recommendExecutionPool).not.toHaveBeenCalled();
+
+    __setCachedNonDeveloperModeForTests(false);
+    const devCreate = await runExclusive(`test:${PROJECT}`, () => handlers.pair_create({
+      taskId: 'tsk_dev_rec',
+      title: 'Dev pair',
+      brief: '- [ ][ ] verify recommendation in developer mode',
+    })) as Record<string, unknown>;
+    expect(devCreate.status).toBe('ok');
+    expect(devCreate.executionPoolRecommendation).toBeDefined();
+    expect(recommendExecutionPool).toHaveBeenCalledTimes(1);
+  });
+});

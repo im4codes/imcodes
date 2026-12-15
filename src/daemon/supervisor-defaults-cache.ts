@@ -83,6 +83,11 @@ function getDb(): DatabaseSyncInstance {
       value TEXT NOT NULL,
       updated_at INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS supervisor_user_mode_cache (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      non_developer_mode INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL
+    );
   `);
   db = opened;
   return opened;
@@ -113,7 +118,32 @@ function persistCachedSupervisorDefaultsToDisk(value: SupervisorDefaultConfig): 
   }
 }
 
+/** Best-effort: a locked or corrupt local file must never block startup. */
+function loadCachedNonDeveloperModeFromDisk(): boolean {
+  try {
+    const row = getDb().prepare('SELECT non_developer_mode FROM supervisor_user_mode_cache WHERE id = 1').get() as
+      { non_developer_mode?: unknown } | undefined;
+    return row?.non_developer_mode === 1 || row?.non_developer_mode === true;
+  } catch (err) {
+    logger.debug({ err }, 'supervisor-defaults-cache: user mode disk read failed — defaulting to developer mode');
+    return false;
+  }
+}
+
+/** Best-effort: a write failure keeps the in-memory value authoritative for this run. */
+function persistCachedNonDeveloperModeToDisk(value: boolean): void {
+  try {
+    getDb().prepare(`
+      INSERT INTO supervisor_user_mode_cache (id, non_developer_mode, updated_at) VALUES (1, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET non_developer_mode = excluded.non_developer_mode, updated_at = excluded.updated_at
+    `).run(value ? 1 : 0, Date.now());
+  } catch (err) {
+    logger.debug({ err }, 'supervisor-defaults-cache: user mode disk write failed — keeping in-memory value only');
+  }
+}
+
 let cachedSupervisorDefaults: SupervisorDefaultConfig | null = loadCachedSupervisorDefaultsFromDisk();
+let cachedNonDeveloperMode: boolean = loadCachedNonDeveloperModeFromDisk();
 let cachedSupervisorDefaultsMeta: SupervisorDefaultsMetadata | null = null;
 let lastFetchedAt = 0;
 let refreshTimer: ReturnType<typeof setInterval> | null = null;
@@ -134,7 +164,12 @@ let lastAppliedRefresh = 0;
 let pendingUpdates = 0;
 let updateQueue: Promise<void> = Promise.resolve();
 let lastAppliedRevision: number | null = null;
-let deferredPushedDefaults: { defaults: SupervisorDefaultConfig; revision: number | null; seq: number } | null = null;
+let deferredPushedDefaults: {
+  defaults: SupervisorDefaultConfig;
+  revision: number | null;
+  seq: number;
+  nonDeveloperMode?: boolean;
+} | null = null;
 let pushedDefaultsSeq = 0;
 
 export interface SupervisorDefaultsMetadata {
@@ -205,6 +240,14 @@ function parseRevision(raw: unknown): number | null {
   return typeof raw === 'number' && Number.isFinite(raw) ? raw : null;
 }
 
+function commitCachedNonDeveloperMode(next: boolean): void {
+  if (next !== cachedNonDeveloperMode) {
+    logger.info({ nonDeveloperMode: next }, 'supervisor-defaults-cache: user UI mode changed');
+    persistCachedNonDeveloperModeToDisk(next);
+  }
+  cachedNonDeveloperMode = next;
+}
+
 function commitCachedSupervisorDefaults(
   next: SupervisorDefaultConfig,
   revision: number | null,
@@ -251,7 +294,11 @@ function rejectScopeRefusal(response: Response): void {
  * with CLI control disabled (where daemon-initiated REST GET is forbidden) still
  * receive authorized device-override and account-level updates immediately.
  */
-export function applyPushedSupervisorDefaults(rawDefaults: unknown, rawRevision?: unknown): boolean {
+export function applyPushedSupervisorDefaults(
+  rawDefaults: unknown,
+  rawRevision?: unknown,
+  rawNonDeveloperMode?: unknown,
+): boolean {
   let next: SupervisorDefaultConfig;
   if (rawDefaults === null) {
     next = normalizeSupervisorDefaultConfig(null);
@@ -264,6 +311,7 @@ export function applyPushedSupervisorDefaults(rawDefaults: unknown, rawRevision?
   if (revision !== null && lastAppliedRevision !== null && revision < lastAppliedRevision) {
     return true;
   }
+  const nonDeveloperMode = typeof rawNonDeveloperMode === 'boolean' ? rawNonDeveloperMode : undefined;
   ++cacheRequestVersion;
   if (pendingUpdates > 0) {
     const currentDeferredRev = deferredPushedDefaults?.revision ?? null;
@@ -273,11 +321,23 @@ export function applyPushedSupervisorDefaults(rawDefaults: unknown, rawRevision?
       || currentDeferredRev === null
       || revision >= currentDeferredRev
     ) {
-      deferredPushedDefaults = { defaults: next, revision, seq: ++pushedDefaultsSeq };
+      deferredPushedDefaults = {
+        defaults: next,
+        revision,
+        seq: ++pushedDefaultsSeq,
+        ...(nonDeveloperMode !== undefined
+          ? { nonDeveloperMode }
+          : (deferredPushedDefaults?.nonDeveloperMode !== undefined
+              ? { nonDeveloperMode: deferredPushedDefaults.nonDeveloperMode }
+              : {})),
+      };
     }
     return true;
   }
   commitCachedSupervisorDefaults(next, revision, null);
+  if (nonDeveloperMode !== undefined) {
+    commitCachedNonDeveloperMode(nonDeveloperMode);
+  }
   return true;
 }
 
@@ -321,6 +381,7 @@ export async function refreshSupervisorDefaultsCache(options: SupervisorDefaults
     }
     const body = await response.json() as {
       defaults?: Partial<SupervisorDefaultConfig> | null;
+      nonDeveloperMode?: unknown;
       revision?: unknown;
       scope?: unknown;
       deviceOverrideEnabled?: unknown;
@@ -333,6 +394,7 @@ export async function refreshSupervisorDefaultsCache(options: SupervisorDefaults
     }
     const next = normalizeSupervisorDefaultConfig(body?.defaults ?? null);
     commitCachedSupervisorDefaults(next, responseRevision, parseSupervisorDefaultsMetadata(body));
+    commitCachedNonDeveloperMode(body?.nonDeveloperMode === true);
     lastAppliedRefresh = request;
     return;
   } catch (err) {
@@ -510,6 +572,7 @@ export async function updateSupervisorDefaultsCacheWithResult(
       const body = await response.json() as {
         defaults?: Partial<SupervisorDefaultConfig> | null;
         savedDefaults?: Partial<SupervisorDefaultConfig> | null;
+        nonDeveloperMode?: unknown;
         savedScope?: unknown;
         revision?: unknown;
         scope?: unknown;
@@ -530,7 +593,12 @@ export async function updateSupervisorDefaultsCacheWithResult(
             ? normalizeSupervisorDefaultConfig(value)
             : nextEffective);
       const putRev = parseRevision(body.revision);
-      const deferred = deferredPushedDefaults as { defaults: SupervisorDefaultConfig; revision: number | null; seq: number } | null;
+      const deferred = deferredPushedDefaults as {
+        defaults: SupervisorDefaultConfig;
+        revision: number | null;
+        seq: number;
+        nonDeveloperMode?: boolean;
+      } | null;
       const deferredWins = Boolean(
         deferred
         && (
@@ -541,6 +609,11 @@ export async function updateSupervisorDefaultsCacheWithResult(
       if (deferredWins && deferred) {
         deferredPushedDefaults = null;
         commitCachedSupervisorDefaults(deferred.defaults, deferred.revision, null);
+        if (deferred.nonDeveloperMode !== undefined) {
+          commitCachedNonDeveloperMode(deferred.nonDeveloperMode);
+        } else if (typeof body.nonDeveloperMode === 'boolean') {
+          commitCachedNonDeveloperMode(body.nonDeveloperMode);
+        }
         if (options.scope === SUPERVISION_DEFAULTS_SCOPE.ACCOUNT && body.deviceOverrideEnabled === true) {
           return {
             defaults: savedResult,
@@ -552,6 +625,9 @@ export async function updateSupervisorDefaultsCacheWithResult(
       }
       deferredPushedDefaults = null;
       commitCachedSupervisorDefaults(nextEffective, putRev, putMeta);
+      if (typeof body.nonDeveloperMode === 'boolean') {
+        commitCachedNonDeveloperMode(body.nonDeveloperMode);
+      }
       return {
         defaults: savedResult,
         effectiveDefaults: nextEffective,
@@ -574,6 +650,9 @@ export async function updateSupervisorDefaultsCacheWithResult(
       deferredPushedDefaults = null;
       if (deferred.revision === null || lastAppliedRevision === null || deferred.revision >= lastAppliedRevision) {
         commitCachedSupervisorDefaults(deferred.defaults, deferred.revision);
+        if (deferred.nonDeveloperMode !== undefined) {
+          commitCachedNonDeveloperMode(deferred.nonDeveloperMode);
+        }
       }
     }
     release();
@@ -583,6 +662,11 @@ export async function updateSupervisorDefaultsCacheWithResult(
 /** Full global runtime used authoritatively by every supervised session. */
 export function getCachedSupervisorDefaults(): SupervisorDefaultConfig | null {
   return cachedSupervisorDefaults;
+}
+
+/** Synchronous in-memory read of account Non-Developer UI mode (default false). */
+export function getCachedNonDeveloperMode(): boolean {
+  return cachedNonDeveloperMode;
 }
 
 export function getCachedSupervisorDefaultsMeta(): SupervisorDefaultsMetadata | null {
@@ -658,6 +742,7 @@ export function describeSupervisorDefaultsSyncGap(): string | undefined {
 export function __resetSupervisorDefaultsCacheForTests(): void {
   stopSupervisorDefaultsCacheRefresh();
   cachedSupervisorDefaults = null;
+  cachedNonDeveloperMode = false;
   cachedSupervisorDefaultsMeta = null;
   lastFetchedAt = 0;
   fetchFailing = false;
@@ -668,6 +753,7 @@ export function __resetSupervisorDefaultsCacheForTests(): void {
   pushedDefaultsSeq = 0;
   try {
     db?.prepare('DELETE FROM supervisor_defaults_cache').run();
+    db?.prepare('DELETE FROM supervisor_user_mode_cache').run();
   } catch {
     // A missing/closed db here is fine; nothing to clear.
   }
@@ -681,6 +767,11 @@ export function __setCachedSupervisorDefaultsForTests(
   lastFetchedAt = defaults ? Date.now() : 0;
 }
 
+/** Test-only hook for exercising Non-Developer vs Developer mode without HTTP/WS sync. */
+export function __setCachedNonDeveloperModeForTests(enabled: boolean): void {
+  cachedNonDeveloperMode = enabled;
+}
+
 /**
  * Test-only hook: reload the in-memory value from disk, exactly as module
  * load does. Lets tests exercise the cold-start path without re-importing
@@ -689,5 +780,6 @@ export function __setCachedSupervisorDefaultsForTests(
  */
 export function __reloadSupervisorDefaultsCacheFromDiskForTests(): void {
   cachedSupervisorDefaults = loadCachedSupervisorDefaultsFromDisk();
+  cachedNonDeveloperMode = loadCachedNonDeveloperModeFromDisk();
   lastFetchedAt = 0;
 }

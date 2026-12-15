@@ -29,6 +29,10 @@ import {
 import { resolvePeerAuditProviderFamily } from '../../../shared/peer-audit.js';
 import { CODEX_FAMILY, getSessionRuntimeType } from '../../../shared/agent-types.js';
 import { inferSharedContextRuntimeBackend } from '../../../shared/shared-context-runtime-config.js';
+import {
+  doesSharedContextBackendSupportPresets,
+  normalizeSharedContextRuntimeBackend,
+} from '../../../shared/shared-context-runtime-config.js';
 import { AGY_SDK_PROVIDER_ID, isAgyModelId } from '../../../shared/agy-agent.js';
 import {
   SUPERVISION_DEFAULT_EXCLUDED_DEVELOPMENT_SESSIONS,
@@ -46,7 +50,7 @@ import {
 } from '../../../shared/supervision-execution-pool.js';
 import { delegationTargetInputs } from '../delegation-admission.js';
 import { configMatchesSession, configuredPools, poolDefinition } from '../supervision-auto-provision.js';
-import { describeSupervisorDefaultsSyncGap } from '../supervisor-defaults-cache.js';
+import { describeSupervisorDefaultsSyncGap, getCachedNonDeveloperMode } from '../supervisor-defaults-cache.js';
 import { getTransportRuntime } from '../../agent/session-manager.js';
 import { describeSessionWork, isSessionWorking } from '../session-working.js';
 import type { TransportRuntimeDiagnosticSnapshot } from '../../agent/transport-session-runtime.js';
@@ -64,6 +68,8 @@ export interface TaskPairPoolDeps {
   isWorking?: (sessionName: string) => boolean;
   /** Test seam: the transport runtime's diagnostic snapshot, for {@link describeSessionBusy}. */
   getDiagnosticSnapshot?: (sessionName: string) => TransportRuntimeDiagnosticSnapshot | undefined;
+  /** Test seam: override cached Non-Developer UI mode (`false` = Developer Mode). */
+  nonDeveloperMode?: boolean;
 }
 
 function defaultHasPendingMessages(sessionName: string): boolean {
@@ -102,12 +108,65 @@ export function isDefaultSecondarySession(parent: SessionRecord, session: Sessio
   });
 }
 
+/**
+ * Exact-model fallback provision config derived from the Brain's own runtime/model.
+ * Used only in Non-Developer Mode when no pool entry or secondary tier model can serve a role.
+ */
+export function resolveBrainIdenticalProvisionConfig(parent: SessionRecord): SupervisionExecutionConfig | undefined {
+  const agentType = parent.agentType?.trim();
+  if (!agentType || agentType === 'gemini' || agentType === 'gemini-sdk') return undefined;
+  const rawModel = resolveEffectiveSessionModel(parent)
+    ?? parent.requestedModel
+    ?? parent.activeModel
+    ?? parent.modelDisplay
+    ?? parent.qwenModel;
+  if (!rawModel || !rawModel.trim() || isExcludedDevelopmentModel(rawModel)) return undefined;
+  const model = normalizeSupervisionExecutionModel(agentType, rawModel);
+  if (!model) return undefined;
+  const providerFamily = sessionProviderFamily(parent);
+  const runtimeType = parent.runtimeType ?? getSessionRuntimeType(agentType);
+  const backend = normalizeSharedContextRuntimeBackend(agentType);
+  const rawCcPreset = parent.ccPreset?.trim();
+  const ccPresetId = rawCcPreset && backend && doesSharedContextBackendSupportPresets(backend)
+    ? rawCcPreset
+    : undefined;
+  const base = {
+    agentType,
+    providerFamily,
+    runtimeType,
+    model,
+    ...(ccPresetId ? { ccPresetId } : {}),
+  };
+  return { ...base, capabilityId: buildSupervisionExecutionCapabilityId(base) };
+}
+
+/** True when `session` is a sub-session of `parent` running the Brain's exact own agentType + model. */
+export function isBrainIdenticalSession(parent: SessionRecord, session: SessionRecord): boolean {
+  if (session.parentSession !== parent.name || session.role === 'brain' || session.executionCloneMetadata) return false;
+  const brainConfig = resolveBrainIdenticalProvisionConfig(parent);
+  if (!brainConfig) return false;
+  const targetModel = resolveEffectiveSessionModel(session);
+  return session.agentType === brainConfig.agentType
+    && !isExcludedDevelopmentModel(targetModel ?? '')
+    && sameModelId(targetModel, brainConfig.model);
+}
+
+function isDefaultPoolCandidateSession(
+  parent: SessionRecord,
+  session: SessionRecord,
+  nonDeveloperMode: boolean,
+): boolean {
+  return isDefaultSecondarySession(parent, session)
+    || (nonDeveloperMode && isBrainIdenticalSession(parent, session));
+}
+
 /** The Brain's default-eligible sub-sessions (busy ones included: availability is the pick's concern, not the default's), minus `exclude`. */
 export function listDefaultPoolSessions(brain: string, exclude: ReadonlySet<string> = new Set(), deps: TaskPairPoolDeps = {}): SessionRecord[] {
   const sessions = (deps.listSessions ?? (() => listSessions()))();
   const parent = sessions.find((session) => session.name === brain) ?? (deps.getSession ?? getSession)(brain);
   if (!parent) return [];
-  return sessions.filter((session) => !exclude.has(session.name) && isDefaultSecondarySession(parent, session));
+  const nonDeveloperMode = deps.nonDeveloperMode ?? getCachedNonDeveloperMode();
+  return sessions.filter((session) => !exclude.has(session.name) && isDefaultPoolCandidateSession(parent, session, nonDeveloperMode));
 }
 
 /**
@@ -118,7 +177,12 @@ export function describeDefaultPoolGap(brain: string, needed: number, found: num
   const parent = (deps.getSession ?? getSession)(brain);
   const family = parent ? sessionProviderFamily(parent) : undefined;
   const model = family ? supervisionSecondaryModelOfFamily(family) : undefined;
+  const nonDeveloperMode = deps.nonDeveloperMode ?? getCachedNonDeveloperMode();
+  const brainFallback = nonDeveloperMode && parent ? resolveBrainIdenticalProvisionConfig(parent) : undefined;
   const fix = 'Fix: create the missing sub-session(s), name executor/auditor (or executormodel=/auditormodel=) on the task, or configure the pool with execution_pool_set (Settings → execution pool).';
+  if (brainFallback && !model) {
+    return `no execution pool is configured and the Brain's provider family (${family ?? 'unknown'}) has no default secondary model; Non-Developer auto fallback uses ${brainFallback.model} and needs ${needed} distinct sub-session(s) (${found} exist).`;
+  }
   if (!family || !model) {
     return `no execution pool is configured and the Brain's provider family${family ? ` (${family})` : ''} has no default secondary model. ${fix}`;
   }
@@ -131,6 +195,9 @@ export function describeDefaultSelection(brain: string, sessionName: string, dep
   const session = (deps.getSession ?? getSession)(sessionName);
   const family = parent ? sessionProviderFamily(parent) : 'unknown';
   const model = session ? resolveEffectiveSessionModel(session) : undefined;
+  if (parent && session && !isDefaultSecondarySession(parent, session) && isBrainIdenticalSession(parent, session)) {
+    return `${sessionName}: no execution pool configured, using Brain-identical model fallback (${family} ${model ?? resolveBrainIdenticalProvisionConfig(parent)?.model ?? 'unknown'})`;
+  }
   return `${sessionName}: no execution pool configured, so the default applies (idle, same vendor ${family}, secondary tier ${model ?? supervisionSecondaryModelOfFamily(family) ?? 'unknown'})`;
 }
 
@@ -297,9 +364,10 @@ export function listTaskPairCandidates(input: {
   // just its role. Only an AUTOMATIC pick (no requestedModel) is filtered by
   // pool membership and role; with no pool configured it falls back to the
   // same-vendor secondary-tier default (isDefaultSecondarySession).
+  const nonDeveloperMode = deps.nonDeveloperMode ?? getCachedNonDeveloperMode();
   const eligibleForRole = (session: SessionRecord): boolean => {
     if (input.requestedModel) return sameModelId(resolveEffectiveSessionModel(session), input.requestedModel);
-    if (!pools) return isDefaultSecondarySession(parent, session);
+    if (!pools) return isDefaultPoolCandidateSession(parent, session, nonDeveloperMode);
     const config = poolConfigOf(session);
     return !!config && supervisionExecutionConfigAllowsRole(config, input.role);
   };
@@ -325,6 +393,11 @@ export function listTaskPairCandidates(input: {
       // Tier policy is only an automatic preference. Named models return
       // through the explicit override path above and are never reordered.
       if (!input.requestedModel) {
+        if (!pools) {
+          const aSec = isDefaultSecondarySession(parent, a) ? 0 : 1;
+          const bSec = isDefaultSecondarySession(parent, b) ? 0 : 1;
+          if (aSec !== bSec) return aSec - bSec;
+        }
         const ar = poolConfigOf(a);
         const br = poolConfigOf(b);
         const aRole = ar?.role === input.role ? 0 : 1;

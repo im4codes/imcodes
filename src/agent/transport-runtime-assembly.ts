@@ -47,6 +47,10 @@ import { buildAuditConvergenceContract } from '../../shared/audit-convergence.js
 import { buildTaskPairMarkerContract, type TaskPairEngineState } from '../../shared/task-pair.js';
 import { CRON_CONTROL_PROTOCOL, CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE } from '../../shared/cron-types.js';
 import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
+import {
+  buildUserUiModePromptSection,
+  buildUserUiModeTurnContext,
+} from '../../shared/non-developer-mode.js';
 
 /** Stable text: rendered once, registered in every managed session's system prompt. */
 const AUDIT_CONVERGENCE_SYSTEM_CONTRACT = buildAuditConvergenceContract();
@@ -99,6 +103,10 @@ export interface TransportRuntimeAssemblyInput {
    * contract. `brainContractRegistered` must refer to this variant too.
    */
   taskPairEngine?: TaskPairEngineState;
+  /** Live account Non-Developer UI mode (`false` = Developer Mode). */
+  nonDeveloperMode?: boolean;
+  /** True only on turns immediately following a live mid-session Developer <-> Non-Developer toggle. */
+  nonDeveloperModeTransition?: boolean;
   /** Full dynamic contracts that are not yet registered on this provider thread. */
   registeredSystemContractText?: string;
   attachments?: TransportAttachment[];
@@ -879,6 +887,14 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
         ? buildBrainSupervisedWorkDelegationContract(undefined, { taskPairEngine })
         : buildBrainManualOnlyDelegationContract(undefined, { taskPairEngine }))
     : undefined;
+  const userUiModeGuidance = input.sessionIdentity?.role === 'brain' && !input.suppressMcpMemorySearchGuidance
+    ? buildUserUiModePromptSection(input.nonDeveloperMode === true)
+    : undefined;
+  const userUiModeTurnContext = input.nonDeveloperModeTransition === true
+    && input.sessionIdentity?.role === 'brain'
+    && !input.suppressMcpMemorySearchGuidance
+    ? buildUserUiModeTurnContext(input.nonDeveloperMode === true)
+    : undefined;
   // Daemon-injected, session-stable identity block. NOT subject to
   // `USER_SESSION_TEXT_MAX_CHARS` — encodes IM.codes runtime behaviour
   // the model must always follow. p2p audit 37bfbb85-430 N-A: this used
@@ -909,6 +925,7 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
     mcpToolRefreshGuidance,
     cronControlTrustedSystemClause,
     brainDelegationContract,
+    userUiModeGuidance,
     input.registeredSystemContractText,
     input.description?.trim(),
     input.systemPrompt?.trim(),
@@ -940,7 +957,7 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
   // available when a user explicitly arranges it.
   //
   // Authored turn context remains turn-scoped. It is not IM.codes authority.
-  const turnSystemText = renderedAuthoredSystemText || undefined;
+  const turnSystemText = [userUiModeTurnContext, renderedAuthoredSystemText].filter(Boolean).join('\n\n') || undefined;
   return {
     sessionSystemText,
     ...(sessionSystemTextIdentity ? { sessionSystemTextIdentity } : {}),

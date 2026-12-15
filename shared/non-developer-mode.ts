@@ -1,0 +1,79 @@
+/**
+ * Shared contract for User UI Mode (`non_developer` vs `developer`).
+ * Single source of truth across server, daemon, and web.
+ */
+
+export const NON_DEVELOPER_MODE_PREF_KEY = 'non_developer_mode' as const;
+
+export const NON_DEVELOPER_MODE_PREF_VALUES = {
+  NON_DEVELOPER: 'non_developer',
+  DEVELOPER: 'developer',
+} as const;
+
+export type NonDeveloperModePrefValue =
+  typeof NON_DEVELOPER_MODE_PREF_VALUES[keyof typeof NON_DEVELOPER_MODE_PREF_VALUES];
+
+export const USER_UI_MODES = NON_DEVELOPER_MODE_PREF_VALUES;
+export type UserUiMode = NonDeveloperModePrefValue;
+
+export const DEFAULT_NEW_USER_NON_DEVELOPER_MODE_PREF: NonDeveloperModePrefValue =
+  NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER;
+
+export function isNonDeveloperModePrefValue(raw: unknown): raw is NonDeveloperModePrefValue {
+  return (
+    raw === NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER ||
+    raw === NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER
+  );
+}
+
+export function parseNonDeveloperModePref(raw: unknown): NonDeveloperModePrefValue | null {
+  if (raw === NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER || raw === true || raw === 'true') {
+    return NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER;
+  }
+  if (raw === NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER || raw === false || raw === 'false') {
+    return NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER;
+  }
+  return null;
+}
+
+export function parseStoredNonDeveloperModePref(raw: string | null | undefined): boolean {
+  if (raw == null || raw === '') return false;
+  let candidate: unknown = raw;
+  try {
+    candidate = JSON.parse(raw);
+  } catch {
+    candidate = raw;
+  }
+  return parseNonDeveloperModePref(candidate) === NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER;
+}
+
+export function resolveUserUiMode(nonDeveloperMode: boolean): UserUiMode {
+  return nonDeveloperMode ? USER_UI_MODES.NON_DEVELOPER : USER_UI_MODES.DEVELOPER;
+}
+
+export function buildUserUiModePromptSection(nonDeveloperMode: boolean): string {
+  const mode = resolveUserUiMode(nonDeveloperMode);
+  if (nonDeveloperMode) {
+    return [
+      `Current User UI Mode: ${mode} (Non-Developer Mode = enabled).`,
+      'The user is in Non-Developer Mode (simplified mode; technical panels, execution pool settings, and model pickers are hidden).',
+      'Operate fully automatically without asking the user to pick models, configure execution pools, inspect sub-sessions, or read code/git internals.',
+      'Explain results in plain, concise user-facing language; only ask a question when genuine user-level ambiguity or destructive authorization requires it.',
+      'Keep auditing lightweight: for simple tasks and routine non-code tasks (documents, spreadsheets, summaries, everyday ops), do NOT run complex independent auditing — dispatch a single executor with auditor="none". Enable an independent auditor ONLY for genuinely high-difficulty, high-precision complex statistics/calculations, compliance/security, large/cross-cutting engineering tasks, or when the user explicitly requests auditing.',
+      'For pair creation and sub-agent execution, let the daemon automatically select and provision sessions (including falling back to your own exact Brain model when no secondary tier or pool entry is available) and skip interactive execution-pool configuration prompts.',
+    ].join('\n');
+  }
+  return [
+    `Current User UI Mode: ${mode} (Developer Mode = active; Non-Developer Mode = disabled).`,
+    'The user is in full Developer Mode with access to technical controls, execution pool settings, sessions, and developer diagnostics.',
+    'Follow normal developer workflow rules, including execution pool configuration and technical detail level.',
+  ].join('\n');
+}
+
+export function buildUserUiModeTurnContext(nonDeveloperMode: boolean): string {
+  const mode = resolveUserUiMode(nonDeveloperMode);
+  if (nonDeveloperMode) {
+    return `[User UI Mode: ${mode} (Non-Developer Mode ON — handle tasks end-to-end automatically in plain language; keep simple & routine non-code tasks single-executor with auditor="none" and reserve independent auditing for high-difficulty/high-precision stats/compliance/security/large engineering tasks or explicit user requests; do NOT ask the user to choose models, configure execution pools, or inspect developer internals)]`;
+  }
+  return `[User UI Mode: ${mode} (Developer Mode ON)]`;
+}
