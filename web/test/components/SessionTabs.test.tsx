@@ -396,6 +396,77 @@ describe('SessionTabs', () => {
     expect(onSelect).not.toHaveBeenCalled();
   });
 
+  it('keeps normal-mode touch long-press context menu open on slide without reordering or intercepting touchmove', () => {
+    vi.useFakeTimers();
+    try {
+      const setTabOrder = vi.fn();
+      const sessions = makeSessions([
+        { name: 'session_w1' },
+        { name: 'session_w2' },
+        { name: 'session_w3' },
+      ]);
+      const { container } = render(
+        <SessionTabs
+          sessions={sessions}
+          activeSession="session_w1"
+          onSelect={vi.fn()}
+          sessionsLoaded={true}
+          tabOrder={['session_w1', 'session_w2', 'session_w3']}
+          setTabOrder={setTabOrder}
+          tabOrderHydrated
+          {...defaultProps}
+        />,
+      );
+
+      const wraps = Array.from(container.querySelectorAll<HTMLElement>('.tab-wrap'));
+      vi.spyOn(wraps[0]!, 'getBoundingClientRect').mockReturnValue({ left: 0, right: 100, width: 100, top: 0, bottom: 34, height: 34, x: 0, y: 0, toJSON: () => {} });
+      vi.spyOn(wraps[1]!, 'getBoundingClientRect').mockReturnValue({ left: 104, right: 204, width: 100, top: 0, bottom: 34, height: 34, x: 104, y: 0, toJSON: () => {} });
+      vi.spyOn(wraps[2]!, 'getBoundingClientRect').mockReturnValue({ left: 208, right: 308, width: 100, top: 0, bottom: 34, height: 34, x: 208, y: 0, toJSON: () => {} });
+
+      setTabOrder.mockClear();
+      const tabs = screen.getAllByRole('tab');
+      firePointer(tabs[2]!, 'pointerdown', {
+        pointerId: 17,
+        pointerType: 'touch',
+        button: 0,
+        clientX: 250,
+        clientY: 16,
+      });
+      act(() => {
+        vi.advanceTimersByTime(620);
+      });
+
+      expect(screen.getByRole('button', { name: 'Pin' })).toBeDefined();
+
+      const touchMoveEv = new Event('touchmove', { bubbles: true, cancelable: true });
+      window.dispatchEvent(touchMoveEv);
+      expect(touchMoveEv.defaultPrevented).toBe(false);
+
+      for (const [evType, clientX] of [['pointermove', 20], ['pointerup', 20]] as const) {
+        const ev = new window.MouseEvent(evType, {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          button: 0,
+          clientX,
+          clientY: 16,
+        });
+        Object.defineProperties(ev, {
+          pointerId: { value: 17, configurable: true },
+          pointerType: { value: 'touch', configurable: true },
+        });
+        act(() => {
+          window.dispatchEvent(ev);
+        });
+      }
+
+      expect(setTabOrder).not.toHaveBeenCalled();
+      expect(screen.getByRole('button', { name: 'Pin' })).toBeDefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('triggers medium haptic once on touch long-press and not on mouse, short tap, or move-cancel', () => {
     vi.useFakeTimers();
     const vibrate = vi.fn(() => true);

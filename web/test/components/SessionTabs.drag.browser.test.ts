@@ -236,6 +236,46 @@ describe('SessionTabs real-Chromium mouse drag-to-reorder', () => {
         await touchPage.locator('.tab').nth(2).tap();
         await touchPage.waitForTimeout(100);
         expect(await touchPage.evaluate(() => (window as unknown as { __dragEvents: string[] }).__dragEvents)).toEqual(['select:u_beta']);
+
+        // 7) Real Chromium touch long-press + slide in normal mode (390x844) preserves context menu and does NOT reorder
+        await touchPage.setViewportSize({ width: 390, height: 844 });
+        const initialOrder = await touchPage.evaluate(() =>
+          Array.from(document.querySelectorAll('.tab-wrap')).map((el) => el.getAttribute('data-session-name')),
+        );
+        const touchRects = await touchPage.evaluate(() => {
+          const tabs = Array.from(document.querySelectorAll('.tab-wrap [role="tab"]'));
+          const first = tabs[1]!.getBoundingClientRect();
+          const second = tabs[2]!.getBoundingClientRect();
+          return {
+            startX: second.left + second.width / 2,
+            startY: second.top + second.height / 2,
+            endX: first.left + first.width / 2,
+            endY: first.top + first.height / 2,
+          };
+        });
+        const cdp = await touchCtx.newCDPSession(touchPage);
+        await cdp.send('Input.dispatchTouchEvent', {
+          type: 'touchStart',
+          touchPoints: [{ x: touchRects.startX, y: touchRects.startY, id: 1 }],
+        });
+        await touchPage.waitForTimeout(620);
+        expect(await touchPage.locator('.tab-context-menu').isVisible()).toBe(true);
+        await cdp.send('Input.dispatchTouchEvent', {
+          type: 'touchMove',
+          touchPoints: [{ x: touchRects.endX, y: touchRects.endY, id: 1 }],
+        });
+        await touchPage.waitForTimeout(50);
+        await cdp.send('Input.dispatchTouchEvent', {
+          type: 'touchEnd',
+          touchPoints: [],
+        });
+        await touchPage.waitForTimeout(50);
+        expect(await touchPage.evaluate(() => document.querySelector('.tab-bar')?.classList.contains('is-tab-dragging') ?? false)).toBe(false);
+        expect(await touchPage.locator('.tab-context-menu').isVisible()).toBe(true);
+        const afterOrder = await touchPage.evaluate(() =>
+          Array.from(document.querySelectorAll('.tab-wrap')).map((el) => el.getAttribute('data-session-name')),
+        );
+        expect(afterOrder).toEqual(initialOrder);
       } finally {
         await touchCtx.close();
       }

@@ -529,6 +529,72 @@ describe('WorkspaceAggregate UI components', () => {
     }
   });
 
+  it('keeps single-tab aggregate long-press context menu open on slide without reordering or intercepting touchmove', () => {
+    vi.useFakeTimers();
+    try {
+      const tab1Id = encodeWorkspaceAggregateTabId('srv-1', 'deck_cd_brain');
+      const onReorder = vi.fn();
+      const singleTab: ResolvedWorkspaceAggregateTab[] = [
+        {
+          tabId: tab1Id,
+          serverId: 'srv-1',
+          sessionName: 'deck_cd_brain',
+          serverName: 'home',
+          serverOnline: true,
+          serverMissing: false,
+          sessionMissing: false,
+          isSharedIn: false,
+          displayLabel: 'Brain',
+          project: 'imcodes',
+          agentType: 'claude-code-sdk',
+          state: 'idle',
+        },
+      ];
+      render(
+        <SessionTabs
+          sessions={[]}
+          activeSession="deck_cd_brain"
+          sessionsLoaded
+          pinned={new Set()}
+          setPinnedArr={vi.fn()}
+          tabOrder={[]}
+          setTabOrder={vi.fn()}
+          tabOrderHydrated
+          onSelect={vi.fn()}
+          onStopProject={vi.fn()}
+          onRestartProject={vi.fn()}
+          workspaceAggregateMode={{
+            tabs: singleTab,
+            activeServerId: 'srv-1',
+            onSelectTab: vi.fn(),
+            onReorder,
+            onRemoveTab: vi.fn(),
+            onJumpToServer: vi.fn(),
+            onOpenPicker: vi.fn(),
+          }}
+        />,
+      );
+
+      const tabEl = screen.getByRole('tab');
+      firePointer(tabEl, 'pointerdown', { pointerId: 31, pointerType: 'touch', clientX: 40, clientY: 16 });
+      act(() => {
+        vi.advanceTimersByTime(620);
+      });
+      expect(screen.getByTestId(`tab-ctx-workspace-remove-${tab1Id}`)).toBeTruthy();
+
+      const touchMoveEv = new Event('touchmove', { bubbles: true, cancelable: true });
+      window.dispatchEvent(touchMoveEv);
+      expect(touchMoveEv.defaultPrevented).toBe(false);
+
+      firePointer(window, 'pointermove', { pointerId: 31, pointerType: 'touch', clientX: 160, clientY: 16 });
+      firePointer(window, 'pointerup', { pointerId: 31, pointerType: 'touch', clientX: 160, clientY: 16 });
+      expect(onReorder).not.toHaveBeenCalled();
+      expect(screen.getByTestId(`tab-ctx-workspace-remove-${tab1Id}`)).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('lists explicit kind=main shared entries on multi-grant servers in Picker without invoking REST for restricted shares', async () => {
     const now = Date.now();
     const servers: UnifiedServerItem[] = [

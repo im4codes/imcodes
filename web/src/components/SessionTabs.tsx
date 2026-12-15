@@ -212,6 +212,8 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
   pinnedRef.current = pinned;
   const setTabOrderRef = useRef(setTabOrder);
   setTabOrderRef.current = setTabOrder;
+  const renamingRef = useRef(renaming);
+  renamingRef.current = renaming;
 
   // Append newly discovered session names only once both sessions and the
   // synced tab_order preference are hydrated. Never strip entries from other
@@ -673,8 +675,20 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
         suppressNextSyntheticClick('touch', 800);
         openCtxAt(startX, startY, item);
         triggerHaptic('medium', 20);
-        // After stationary long-press, sliding the finger horizontally transitions
-        // directly into tab-reorder drag (dismissing the context menu) while quick
+        const currentAgg = workspaceAggregateModeRef.current;
+        const canTouchDragReorder = Boolean(
+          item.aggregateTab
+            && currentAgg
+            && currentAgg.tabs.length > 1
+            && renamingRef.current !== item.tabKey
+            && currentAgg.tabs.some((tab) => tab.tabId === item.tabKey),
+        );
+        if (!canTouchDragReorder) {
+          try { target.releasePointerCapture?.(pointerId); } catch { /* best-effort on older WebViews */ }
+          return;
+        }
+        // After stationary long-press in aggregate mode, sliding the finger horizontally
+        // transitions directly into tab-reorder drag (dismissing the context menu) while quick
         // horizontal swipes (<520ms) cancel the timer and scroll .tab-bar natively.
         startWindowPointerDrag({
           pointerId,
