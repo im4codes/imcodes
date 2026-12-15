@@ -7016,12 +7016,12 @@ mod tests {
             "untampered universal binary must verify cleanly before single-slice tamper tests"
         );
 
-        // 2. Tampering an interior byte of EACH architecture slice individually (including the
-        // non-host architecture slice!) must fail at signature verification.
+        // 2. Tampering a hashed code-directory byte (offset + 0x200 inside page 0 __TEXT)
+        // of EACH architecture slice individually (including non-host slices) must fail.
         for (idx, (cputype, offset, size)) in slices.iter().enumerate() {
             assert!(*size > 0x200 && offset + size <= original_bytes.len());
             let mut tampered = original_bytes.clone();
-            let tamper_pos = offset + (size / 2);
+            let tamper_pos = offset + 0x200;
             tampered[tamper_pos] ^= 0xff;
             let tampered_path = dir.join(format!("true_tampered_slice_{idx}_{cputype:#x}"));
             fs::write(&tampered_path, &tampered).unwrap();
@@ -7247,24 +7247,6 @@ mod tests {
     #[ignore]
     #[test]
     fn macos_native_security_vs_codesign_benchmark() {
-        fn copy_dir_recursive(src: &Path, dst: &Path) {
-            fs::create_dir_all(dst).unwrap();
-            for entry in fs::read_dir(src).unwrap() {
-                let entry = entry.unwrap();
-                let sp = entry.path();
-                let dp = dst.join(entry.file_name());
-                let ft = entry.file_type().unwrap();
-                if ft.is_symlink() {
-                    let target = fs::read_link(&sp).unwrap();
-                    let _ = std::os::unix::fs::symlink(&target, &dp);
-                } else if ft.is_dir() {
-                    copy_dir_recursive(&sp, &dp);
-                } else {
-                    fs::copy(&sp, &dp).unwrap();
-                }
-            }
-        }
-
         let dir = std::env::temp_dir().join(format!("rd_mac_bench_{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let cancel = WorkerInstallCancelContext::never();
@@ -7351,13 +7333,51 @@ mod tests {
         fs::copy("/usr/bin/true", &bin_c).unwrap();
         bench_target("universal_bin_true", &bin_n, &bin_c, None, "identifier \"com.apple.true\"");
 
-        // 2. Real signed TeamID .app bundle if available (or TextEdit/Calculator bundle fallback)
-        if Path::new("/System/Applications/Calculator.app").is_dir() {
-            let app_n = dir.join("Calc_native.app");
-            let app_c = dir.join("Calc_cli.app");
-            copy_dir_recursive(Path::new("/System/Applications/Calculator.app"), &app_n);
-            copy_dir_recursive(Path::new("/System/Applications/Calculator.app"), &app_c);
-            bench_target("apple_app_calculator", &app_n, &app_c, None, "identifier \"com.apple.calculator\"");
+        // 2. 4-component cold & warm comparison (mirrors macos-component-set 4 artifacts)
+        let mut comp_native = Vec::new();
+        let mut comp_cli = Vec::new();
+        for i in 0..4 {
+            let np = dir.join(format!("comp_n_{i}"));
+            let cp = dir.join(format!("comp_c_{i}"));
+            fs::copy("/usr/bin/true", &np).unwrap();
+            fs::copy("/usr/bin/true", &cp).unwrap();
+            comp_native.push(np);
+            comp_cli.push(cp);
+        }
+        let t_set_n0 = std::time::Instant::now();
+        for p in &comp_native {
+            macos_security_native::verify_component_with_team_policy(p, None, "identifier \"com.apple.true\"").unwrap();
+        }
+        let set_native_cold_ms = t_set_n0.elapsed().as_secs_f64() * 1000.0;
+        let t_set_n1 = std::time::Instant::now();
+        for p in &comp_native {
+            macos_security_native::verify_component_with_team_policy(p, None, "identifier \"com.apple.true\"").unwrap();
+        }
+        let set_native_warm_ms = t_set_n1.elapsed().as_secs_f64() * 1000.0;
+        let t_set_c0 = std::time::Instant::now();
+        for p in &comp_cli {
+            let _ = run_codesign_step(prog, &[std::ffi::OsStr::new("--verify"), std::ffi::OsStr::new("--strict"), p.as_os_str()], timeout, "verify", &cancel).unwrap();
+            let _ = run_codesign_step(prog, &[std::ffi::OsStr::new("-d"), std::ffi::OsStr::new("-r-"), p.as_os_str()], timeout, "req", &cancel).unwrap();
+            let _ = run_codesign_step(prog, &[std::ffi::OsStr::new("-dvv"), p.as_os_str()], timeout, "dv", &cancel).unwrap();
+        }
+        let set_cli_cold_ms = t_set_c0.elapsed().as_secs_f64() * 1000.0;
+        let t_set_c1 = std::time::Instant::now();
+        for p in &comp_cli {
+            let _ = run_codesign_step(prog, &[std::ffi::OsStr::new("--verify"), std::ffi::OsStr::new("--strict"), p.as_os_str()], timeout, "verify", &cancel).unwrap();
+            let _ = run_codesign_step(prog, &[std::ffi::OsStr::new("-d"), std::ffi::OsStr::new("-r-"), p.as_os_str()], timeout, "req", &cancel).unwrap();
+            let _ = run_codesign_step(prog, &[std::ffi::OsStr::new("-dvv"), p.as_os_str()], timeout, "dv", &cancel).unwrap();
+        }
+        let set_cli_warm_ms = t_set_c1.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "MAC_BENCH_RUST_VS_CLI: target=4_universal_components rust_cold_ms={set_native_cold_ms:.3} rust_warm_avg_ms={set_native_warm_ms:.3} cli_cold_ms={set_cli_cold_ms:.3} cli_warm_avg_ms={set_cli_warm_ms:.3} speedup_cold={:.2}x speedup_warm={:.2}x",
+            set_cli_cold_ms / set_native_cold_ms.max(0.001),
+            set_cli_warm_ms / set_native_warm_ms.max(0.001)
+        );
+
+        // 3. Real signed .app bundle read-only check (avoids SIP xattr failure on copied /System bundles)
+        let calc = Path::new("/System/Applications/Calculator.app");
+        if calc.is_dir() {
+            bench_target("apple_app_calculator_ro", calc, calc, None, "identifier \"com.apple.calculator\"");
         }
 
         let _ = fs::remove_dir_all(&dir);
