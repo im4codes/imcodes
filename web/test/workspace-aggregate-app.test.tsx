@@ -2638,4 +2638,165 @@ describe('App Workspace Aggregate integration', () => {
       Object.defineProperty(navigator, 'platform', { configurable: true, value: originalPlatform });
     }
   }, 20_000);
+
+  it('exits Workspace cleanly via Alt+K and Alt+I while an aggregate shared tab open is still pending, without stale resolution stealing focus', async () => {
+    const now = Date.now();
+    sharedEntriesState.push({
+      id: 'grant-shared-server',
+      shareId: 'sh-srv',
+      serverId: 'srv-shared',
+      serverName: 'Partner Box',
+      role: 'participant',
+      status: 'active',
+      target: { kind: 'server', serverId: 'srv-shared' },
+      targetLabel: 'Partner Box',
+      serverStatus: 'active',
+      lastHeartbeatAt: now,
+    });
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-shared', sessionName: 'deck_shared_main', serverName: 'Partner Box', label: 'Shared Main', project: 'shared-main', agentType: 'claude-code', addedAt: 1 },
+          { serverId: 'srv-2', sessionName: 'deck_beta_brain', serverName: 'mini', label: 'Beta', project: 'beta', agentType: 'codex-sdk', addedAt: 2 },
+        ],
+      },
+      t: now,
+    }));
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-ws-1', username: 'k1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const shareOpenResolvers: Array<(resp: Response) => void> = [];
+    sharedOpenOverrides.set('server:srv-shared', () => new Promise<Response>((resolve) => {
+      shareOpenResolvers.push(resolve);
+    }));
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-seq-workspace').textContent).toBe('1');
+      expect(screen.getByTestId('server-icon-seq-srv-1').textContent).toBe('2');
+      expect(screen.getByTestId('server-icon-seq-srv-2').textContent).toBe('3');
+      expect(screen.getByTestId('server-icon-seq-srv-shared').textContent).toBe('4');
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    });
+
+    // Part A: Enter Workspace (defaults to first item: shared tab deck_shared_main, in-flight & delayed),
+    // then press Alt+K -> must step to owned server srv-1 (slot #2), NOT wrap back to Workspace!
+    fireEvent.click(screen.getByTestId('server-icon-workspace'));
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(openedShareTargets.some((t) => t.kind === 'server' && t.serverId === 'srv-shared')).toBe(true);
+      expect(shareOpenResolvers.length).toBe(1);
+    });
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', altKey: true, bubbles: true, cancelable: true }));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
+      expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+    });
+
+    // Stale delayed Workspace shared open resolves late -> must NOT revive Workspace or switch to srv-shared
+    await act(async () => {
+      shareOpenResolvers[0]!(makeJsonResponse({
+        target: { kind: 'server', serverId: 'srv-shared' },
+        server: { id: 'srv-shared', name: 'Partner Box', status: 'active', lastHeartbeatAt: now },
+        coverage: {
+          effectiveRole: 'participant',
+          historyCutoffAt: 0,
+          nextCoverageRecheckAt: null,
+          coveringShareIds: ['grant-shared-server'],
+          primaryShareId: 'grant-shared-server',
+          authorizedAt: now,
+        },
+        sessions: [{
+          sessionName: 'deck_shared_main',
+          title: 'Shared Main',
+          agentType: 'claude-code',
+          state: 'idle',
+        }],
+        subSessions: [],
+      }));
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
+    expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+
+    // Part B: Enter Workspace again while deck_shared_main is delayed, then press Alt+I (serverPrev) ->
+    // must exit Workspace directly to the last unfolded rail server (shared server srv-shared, slot #4),
+    // superseding the aggregate request with preserveAggregateView: false.
+    fireEvent.click(screen.getByTestId('server-icon-workspace'));
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(shareOpenResolvers.length).toBe(2);
+    });
+
+    const opensBeforeAltI = openedShareTargets.length;
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'i', code: 'KeyI', altKey: true, bubbles: true, cancelable: true }));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
+      expect(openedShareTargets.length).toBeGreaterThan(opensBeforeAltI);
+      expect(shareOpenResolvers.length).toBe(3);
+    });
+
+    // Resolve the stale aggregate open first -> must NOT revive Workspace or override the newer shared-server open
+    await act(async () => {
+      shareOpenResolvers[1]!(makeJsonResponse({
+        target: { kind: 'server', serverId: 'srv-shared' },
+        server: { id: 'srv-shared', name: 'Partner Box', status: 'active', lastHeartbeatAt: now },
+        coverage: {
+          effectiveRole: 'participant',
+          historyCutoffAt: 0,
+          nextCoverageRecheckAt: null,
+          coveringShareIds: ['grant-shared-server'],
+          primaryShareId: 'grant-shared-server',
+          authorizedAt: now,
+        },
+        sessions: [{
+          sessionName: 'deck_shared_main',
+          title: 'Shared Main',
+          agentType: 'claude-code',
+          state: 'idle',
+        }],
+        subSessions: [],
+      }));
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
+
+    // Now resolve the authoritative non-aggregate shared-server open -> stays outside Workspace on srv-shared
+    await act(async () => {
+      shareOpenResolvers[2]!(makeJsonResponse({
+        target: { kind: 'server', serverId: 'srv-shared' },
+        server: { id: 'srv-shared', name: 'Partner Box', status: 'active', lastHeartbeatAt: now },
+        coverage: {
+          effectiveRole: 'participant',
+          historyCutoffAt: 0,
+          nextCoverageRecheckAt: null,
+          coveringShareIds: ['grant-shared-server'],
+          primaryShareId: 'grant-shared-server',
+          authorizedAt: now,
+        },
+        sessions: [{
+          sessionName: 'deck_shared_main',
+          title: 'Shared Main',
+          agentType: 'claude-code',
+          state: 'idle',
+        }],
+        subSessions: [],
+      }));
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
+      expect(screen.getByTestId('session-pane-deck_shared_main').getAttribute('data-active')).toBe('true');
+    });
+  }, 20_000);
 });

@@ -297,11 +297,10 @@ describe('Mobile 3-column server menu with unified servers and deduplicated shar
 });
 
 describe('Chromium responsive layout and interaction verification', () => {
-  it('renders and interacts across 320px, 390px, and 1280px viewports with real DOM event dispatches', async (ctx) => {
+  const buildChromiumNavHarness = async () => {
     const playwright = require('playwright') as typeof import('playwright');
     if (!existsSync(playwright.chromium.executablePath())) {
-      ctx.skip();
-      return;
+      return null;
     }
 
     const artifactDir = process.env.ARTIFACT_DIR || resolve(__dirname, '../artifacts/screenshots');
@@ -368,8 +367,9 @@ describe('Chromium responsive layout and interaction verification', () => {
             window.__appLog.push({ action, payload, time: Date.now() });
           };
 
-          export function DesktopNavApp({ servers, sharedGrants, restrictedGrants, order, pinnedServerIds, pushEnabledServerIds, sharedServerStates, activeId }) {
+          export function DesktopNavApp({ servers, sharedGrants, restrictedGrants, order, pinnedServerIds, pushEnabledServerIds, sharedServerStates, activeId, enableWorkspaceAggregate, workspaceAggregateCount }) {
             const [activeServerId, setActiveServerId] = useState(activeId || 'dev-0');
+            const [workspaceAggregateActive, setWorkspaceAggregateActive] = useState(false);
             const ownedIds = new Set(servers.map(s => s.id));
             const unified = projectUnifiedServerList(servers, sharedGrants, ownedIds, order || servers.map(s => s.id));
             const restricted = filterRestrictedSharedEntries(restrictedGrants);
@@ -381,14 +381,24 @@ describe('Chromium responsive layout and interaction verification', () => {
               h(ServerIconBar, {
                 servers: unified,
                 activeServerId: activeServerId,
+                ...(enableWorkspaceAggregate ? {
+                  workspaceAggregateActive,
+                  workspaceAggregateCount,
+                  onSelectWorkspaceAggregate: () => {
+                    setWorkspaceAggregateActive(true);
+                    log('select-workspace-aggregate', null);
+                  },
+                } : {}),
                 pinnedServerIds: pinnedServerIds ? new Set(pinnedServerIds) : undefined,
                 pushEnabledServerIds: pushEnabledServerIds ? new Set(pushEnabledServerIds) : undefined,
                 sharedServerStates: sharedServerStates ? new Map(sharedServerStates) : undefined,
                 onSelectServer: (id, name) => {
+                  setWorkspaceAggregateActive(false);
                   setActiveServerId(id);
                   log('select-server', { id, name });
                 },
                 onOpenSharedEntry: (entry) => {
+                  setWorkspaceAggregateActive(false);
                   log('open-shared-entry', entry);
                 }
               }),
@@ -524,54 +534,73 @@ describe('Chromium responsive layout and interaction verification', () => {
       globalThis.Uint8Array = originalUint8Array;
     }
 
+    return {
+      playwright,
+      artifactDir,
+      mediumName,
+      longName,
+      sharedNames,
+      ownedList,
+      sharedGrants,
+      restrictedGrants,
+      clientBundle,
+    };
+  };
+
+  it('renders and interacts across 320px and 390px mobile viewports with real DOM event dispatches', async (ctx) => {
+    const harness = await buildChromiumNavHarness();
+    if (!harness) {
+      ctx.skip();
+      return;
+    }
+    const { playwright, artifactDir, mediumName, longName, sharedNames, ownedList, sharedGrants, restrictedGrants, clientBundle } = harness;
+
     const browser = await playwright.chromium.launch({ headless: true });
     try {
       const page = await browser.newPage({ hasTouch: true });
 
       const viewports = [
-        { width: 320, height: 568, mode: 'mobile' },  // iPhone SE compact
-        { width: 390, height: 844, mode: 'mobile' },  // iPhone standard
-        { width: 1280, height: 800, mode: 'desktop' }, // Desktop display
+        { width: 320, height: 568 },  // iPhone SE compact
+        { width: 390, height: 844 },  // iPhone standard
       ];
 
       for (const vp of viewports) {
         await page.setViewportSize({ width: vp.width, height: vp.height });
 
-        if (vp.mode === 'mobile') {
-          await page.setContent(
-            `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><div id="root"></div><script>${clientBundle}</script><script>
-              window.__servers = ${JSON.stringify(ownedList)};
-              window.__sharedGrants = ${JSON.stringify(sharedGrants)};
-              window.__restrictedGrants = ${JSON.stringify(restrictedGrants)};
-              window.mountMobileNav({
-                servers: window.__servers,
-                sharedGrants: window.__sharedGrants,
-                restrictedGrants: window.__restrictedGrants,
-                isNative: true,
-              });
-            </script></body></html>`,
-          );
+        await page.setContent(
+          `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><div id="root"></div><script>${clientBundle}</script><script>
+            window.__servers = ${JSON.stringify(ownedList)};
+            window.__sharedGrants = ${JSON.stringify(sharedGrants)};
+            window.__restrictedGrants = ${JSON.stringify(restrictedGrants)};
+            window.mountMobileNav({
+              servers: window.__servers,
+              sharedGrants: window.__sharedGrants,
+              restrictedGrants: window.__restrictedGrants,
+              isNative: true,
+            });
+          </script></body></html>`,
+        );
 
-          // Save portable screenshot
-          const screenshotPath = resolve(artifactDir, `nav-viewport-${vp.width}.png`);
-          await page.screenshot({ path: screenshotPath });
+        // Save portable screenshot
+        const screenshotPath = resolve(artifactDir, `nav-viewport-${vp.width}.png`);
+        await page.screenshot({ path: screenshotPath });
 
-          // 1. Mobile bar must be visible
-          const mobileBarDisplay = await page.locator('.mobile-server-bar').evaluate((el) => getComputedStyle(el).display);
-          expect(mobileBarDisplay).not.toBe('none');
+        // 1. Mobile bar must be visible
+        const mobileBarDisplay = await page.locator('.mobile-server-bar').evaluate((el) => getComputedStyle(el).display);
+        expect(mobileBarDisplay).not.toBe('none');
 
-          // 2. Grid must strictly maintain 3 columns
-          const bodyMetrics = await page.locator('.mobile-server-menu-body').evaluate((el) => {
-            const cols = getComputedStyle(el).gridTemplateColumns.split(' ').length;
-            return {
-              columns: cols,
-              cellWidth: el.clientWidth / cols,
-              horizontalOverflow: el.scrollWidth - el.clientWidth,
-              scrollHeight: el.scrollHeight,
-              clientHeight: el.clientHeight,
-              hasScroll: el.scrollHeight > el.clientHeight,
-            };
-          });
+        // 2. Grid must strictly maintain 3 columns
+        const bodyMetrics = await page.locator('.mobile-server-menu-body').evaluate((el) => {
+          const cols = getComputedStyle(el).gridTemplateColumns.split(' ').length;
+          return {
+            columns: cols,
+            cellWidth: el.clientWidth / cols,
+            horizontalOverflow: el.scrollWidth - el.clientWidth,
+            scrollHeight: el.scrollHeight,
+            clientHeight: el.clientHeight,
+            hasScroll: el.scrollHeight > el.clientHeight,
+          };
+        });
           expect(bodyMetrics.columns).toBe(3);
           expect(bodyMetrics.horizontalOverflow).toBeLessThanOrEqual(1);
           expect(bodyMetrics.hasScroll).toBe(true);
@@ -781,7 +810,24 @@ describe('Chromium responsive layout and interaction verification', () => {
           expect(logs.some((l: any) => l.action === 'change-lang' && l.payload === '中文')).toBe(true);
           expect(logs.some((l: any) => l.action === 'open-owned-contextmenu')).toBe(true);
           expect(logs.some((l: any) => l.action === 'suppressed-shared-contextmenu')).toBe(true);
-        } else {
+      }
+    } finally {
+      await browser.close();
+    }
+  }, 45_000);
+
+  it('renders and interacts at 1280px desktop viewport including Workspace #1 badge and dense rail layout', async (ctx) => {
+    const harness = await buildChromiumNavHarness();
+    if (!harness) {
+      ctx.skip();
+      return;
+    }
+    const { playwright, artifactDir, ownedList, sharedGrants, restrictedGrants, clientBundle } = harness;
+
+    const browser = await playwright.chromium.launch({ headless: true });
+    try {
+      const page = await browser.newPage({ hasTouch: true });
+      await page.setViewportSize({ width: 1280, height: 800 });
           // Desktop mode (1280px)
           await page.setContent(
             `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><div id="root"></div><script>${clientBundle}</script><script>
@@ -794,7 +840,7 @@ describe('Chromium responsive layout and interaction verification', () => {
           );
 
           // Save portable screenshot
-          const screenshotPath = resolve(artifactDir, `nav-viewport-${vp.width}.png`);
+          const screenshotPath = resolve(artifactDir, 'nav-viewport-1280.png');
           await page.screenshot({ path: screenshotPath });
 
           // 1. Mobile bar must be completely hidden on desktop
@@ -815,7 +861,7 @@ describe('Chromium responsive layout and interaction verification', () => {
           await sharedIconBtn.click({ timeout: 2000 });
 
           // 5. Interactive click on owned server icon triggers onSelectServer
-          const ownedIconBtn = page.locator('.server-icon-bar button:not(.server-icon-shared-in)').first();
+          const ownedIconBtn = page.locator('.server-icon-bar button.server-icon-server:not(.server-icon-shared-in)').first();
           await ownedIconBtn.click({ timeout: 2000 });
 
           // 6. Right-click context menu suppression on shared server
@@ -853,6 +899,8 @@ describe('Chromium responsive layout and interaction verification', () => {
               restrictedGrants: [],
               order,
               activeId: 'dense-0',
+              enableWorkspaceAggregate: true,
+              workspaceAggregateCount: 3,
               pinnedServerIds: ['dense-0', 'dense-9', 'shared-node-10', 'dense-11'],
               pushEnabledServerIds: ['dense-0', 'dense-11'],
               sharedServerStates: [
@@ -866,6 +914,7 @@ describe('Chromium responsive layout and interaction verification', () => {
           const layoutAudit = await page.evaluate(() => {
             const bar = document.querySelector('.server-icon-bar')!;
             const barRect = bar.getBoundingClientRect();
+            const workspaceBtn = document.querySelector('.server-icon-bar .server-icon-workspace');
             const buttons = Array.from(document.querySelectorAll('.server-icon-bar .server-icon-server'));
             const selectors = [
               '.server-icon-seq',
@@ -927,16 +976,70 @@ describe('Chromium responsive layout and interaction verification', () => {
               return { idx, minTop, maxBottom };
             });
 
+            let workspaceAudit: Record<string, unknown> | null = null;
+            if (workspaceBtn) {
+              const wsRect = workspaceBtn.getBoundingClientRect();
+              const wsItems: Array<{ sel: string; rect: { left: number; right: number; top: number; bottom: number } }> = [];
+              const wsOverlaps: Array<Record<string, unknown>> = [];
+              const wsClips: Array<Record<string, unknown>> = [];
+              let wsMaxBottom = wsRect.bottom;
+              for (const sel of ['.server-icon-seq', '.server-icon-workspace-count']) {
+                const el = workspaceBtn.querySelector(sel);
+                if (!el) continue;
+                const r = el.getBoundingClientRect();
+                const rect = { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+                wsItems.push({ sel, rect });
+                wsMaxBottom = Math.max(wsMaxBottom, rect.bottom);
+                if (rect.left < barRect.left - 0.1 || rect.right > barRect.right + 0.1) {
+                  wsClips.push({ sel, rect, barLeft: barRect.left, barRight: barRect.right });
+                }
+              }
+              for (let a = 0; a < wsItems.length; a++) {
+                for (let b = a + 1; b < wsItems.length; b++) {
+                  const ra = wsItems[a].rect;
+                  const rb = wsItems[b].rect;
+                  const ix = Math.min(ra.right, rb.right) - Math.max(ra.left, rb.left);
+                  const iy = Math.min(ra.bottom, rb.bottom) - Math.max(ra.top, rb.top);
+                  if (ix > 0.1 && iy > 0.1) {
+                    wsOverlaps.push({ a: wsItems[a].sel, b: wsItems[b].sel, ix, iy, ra, rb });
+                  }
+                }
+              }
+              const wsSeq = workspaceBtn.querySelector('.server-icon-seq');
+              const wsSeqRect = wsSeq?.getBoundingClientRect();
+              const wsCount = workspaceBtn.querySelector('.server-icon-workspace-count');
+              workspaceAudit = {
+                present: true,
+                overlaps: wsOverlaps,
+                sidebarClips: wsClips,
+                straddlesTop: Boolean(wsSeqRect && wsSeqRect.top < wsRect.top && wsSeqRect.bottom > wsRect.top),
+                centered: Boolean(wsSeqRect && Math.abs(((wsSeqRect.left + wsSeqRect.right) / 2) - ((wsRect.left + wsRect.right) / 2)) <= 1.0),
+                seqText: wsSeq?.textContent ?? null,
+                countText: wsCount?.textContent ?? null,
+                gapToFirstServer: btnExtents[0] ? btnExtents[0].minTop - wsMaxBottom : 0,
+              };
+            }
+
             for (let i = 0; i < btnExtents.length - 1; i++) {
               const gap = btnExtents[i + 1].minTop - btnExtents[i].maxBottom;
               if (gap < 0) {
                 rowGaps.push({ pair: [i, i + 1], gap });
               }
             }
-            return { count: buttons.length, heights, overlaps, rowGaps, sidebarClips, straddleChecks };
+            return { count: buttons.length, heights, overlaps, rowGaps, sidebarClips, straddleChecks, workspaceAudit };
           });
 
           expect(layoutAudit.count).toBe(12);
+          expect(layoutAudit.workspaceAudit).toMatchObject({
+            present: true,
+            overlaps: [],
+            sidebarClips: [],
+            straddlesTop: true,
+            centered: true,
+            seqText: '1',
+            countText: '3',
+          });
+          expect((layoutAudit.workspaceAudit as any).gapToFirstServer).toBeGreaterThanOrEqual(0);
           expect(layoutAudit.overlaps).toEqual([]);
           expect(layoutAudit.rowGaps).toEqual([]);
           expect(layoutAudit.sidebarClips).toEqual([]);
@@ -953,8 +1056,6 @@ describe('Chromium responsive layout and interaction verification', () => {
           expect(await page.locator('[data-testid="server-icon-seq-dense-9"]').textContent()).toBe('11');
           expect(await page.locator('[data-testid="server-icon-seq-shared-node-10"]').textContent()).toBe('12');
           expect(await page.locator('.server-icon-upgrade').count()).toBe(3);
-        }
-      }
     } finally {
       await browser.close();
     }

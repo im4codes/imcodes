@@ -18864,6 +18864,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       aggregateViewActive: aggregateViewActiveRef.current,
       manualDashboard: manualDashboardRef.current,
       pendingServerId: sharedOpenIntentRef.current?.serverId,
+      pendingPreserveAggregateView: Boolean(sharedOpenIntentRef.current?.preserveAggregateView),
       selectedServerId: selectedServerIdRef.current,
     });
     const hasCurrent = currentNavId ? navTargets.some((item) => item.id === currentNavId) : false;
@@ -19401,6 +19402,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           aggregateViewActive: aggregateViewActiveRef.current,
           manualDashboard: manualDashboardRef.current,
           pendingServerId: sharedOpenIntentRef.current?.serverId,
+          pendingPreserveAggregateView: Boolean(sharedOpenIntentRef.current?.preserveAggregateView),
           selectedServerId: selectedServerIdRef.current,
         }),
         hasActiveShareTarget: selectedShareTargetNavRef.current !== null,
@@ -23930,6 +23932,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               aggregateViewActive,
               manualDashboard,
               pendingServerId: sharedOpenIntentRef.current?.serverId,
+              pendingPreserveAggregateView: Boolean(sharedOpenIntentRef.current?.preserveAggregateView),
               selectedServerId,
             }),
             hasActiveShareTarget: selectedShareTarget !== null,

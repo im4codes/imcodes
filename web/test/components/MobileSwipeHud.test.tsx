@@ -605,5 +605,55 @@ describe('resolveMobileSwipeTargets', () => {
       left: [],
       right: [],
     });
+
+    // Pending share open inside Workspace Aggregate (pendingPreserveAggregateView=true) keeps
+    // Workspace Aggregate as the active rail position so up/down swipes step to neighbor servers;
+    // non-aggregate pending share open (pendingPreserveAggregateView=false) keeps pendingServerId priority.
+    const mixedNav = buildServerRailNavTargets(
+      [
+        { id: 'srv-owned', name: 'Owned Box' },
+        { id: 'srv-shared', name: 'Partner Box' },
+      ],
+      'Workspace',
+    );
+    const pendingInWorkspaceNavId = resolveCurrentServerRailNavId({
+      aggregateViewActive: true,
+      manualDashboard: false,
+      pendingServerId: 'srv-shared',
+      pendingPreserveAggregateView: true,
+      selectedServerId: 'srv-owned',
+    });
+    expect(pendingInWorkspaceNavId).toBe(WORKSPACE_AGGREGATE_VIRTUAL_SERVER_ID);
+    expect(
+      resolveMobileSwipeTargets({
+        servers: mixedNav,
+        currentServerId: pendingInWorkspaceNavId,
+        tabs: [],
+        activeSession: null,
+        selectedServerId: 'srv-owned',
+        manualDashboard: false,
+      }),
+    ).toEqual({
+      up: [
+        { step: 1, id: 'srv-shared', label: 'Partner Box' },
+        { step: 2, id: 'srv-owned', label: 'Owned Box' },
+      ],
+      down: [
+        { step: 1, id: 'srv-owned', label: 'Owned Box' },
+        { step: 2, id: 'srv-shared', label: 'Partner Box' },
+      ],
+      left: [],
+      right: [],
+    });
+
+    expect(
+      resolveCurrentServerRailNavId({
+        aggregateViewActive: true,
+        manualDashboard: false,
+        pendingServerId: 'srv-shared',
+        pendingPreserveAggregateView: false,
+        selectedServerId: 'srv-owned',
+      }),
+    ).toBe('srv-shared');
   });
 });

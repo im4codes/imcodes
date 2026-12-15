@@ -608,12 +608,21 @@ export function resolveCurrentServerRailNavId(params: {
   aggregateViewActive: boolean;
   manualDashboard: boolean;
   pendingServerId?: string | null;
+  pendingPreserveAggregateView?: boolean;
   selectedServerId: string | null | undefined;
 }): string | null {
-  // Prefer an active in-flight share target so consecutive shortcuts/swipes step from it
-  // even while manualDashboard or aggregateViewActive hasn't cleared yet.
+  // If an in-flight share open is preserving Workspace Aggregate (e.g. a shared tab inside
+  // Workspace is still connecting), Workspace Aggregate remains the current rail position.
+  if (
+    params.aggregateViewActive
+    && !params.manualDashboard
+    && (!params.pendingServerId || params.pendingPreserveAggregateView)
+  ) {
+    return WORKSPACE_AGGREGATE_VIRTUAL_SERVER_ID;
+  }
+  // Prefer an active in-flight non-aggregate share target so consecutive shortcuts/swipes
+  // step from it even while manualDashboard or aggregateViewActive hasn't cleared yet.
   if (params.pendingServerId) return params.pendingServerId;
   if (params.manualDashboard) return null;
-  if (params.aggregateViewActive) return WORKSPACE_AGGREGATE_VIRTUAL_SERVER_ID;
   return params.selectedServerId ?? null;
 }
