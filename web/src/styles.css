@@ -15998,6 +15998,7 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .qp-skill-npx-meta {
   display: flex;
   flex-direction: column;
+  flex: 1 1 auto;
   min-width: 0;
 }
 .qp-skill-npx-name {
@@ -16293,8 +16294,7 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   .qp-skill-scope-badge,
   .qp-skill-group-dir,
   .qp-skill-disambig,
-  .qp-skill-featured-heading,
-  .qp-skill-npx-source {
+  .qp-skill-featured-heading {
     display: none;
   }
   .qp-skill-filter-bar {
@@ -16339,6 +16339,15 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
     font-size: 11.5px;
     line-height: 1.35;
     padding-block: 1px;
+  }
+  .qp-skill-npx-source {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    font-size: 10.5px;
+    line-height: 1.3;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
   .qp-skill-market-attach-btn,
   .qp-skill-npx-install-btn,

@@ -50,6 +50,7 @@ import {
   isAgentSkillSource,
   type AgentSkillEntry,
   type AgentSkillFeaturedCategory,
+  type AgentSkillFeaturedEntry,
   type AgentSkillSearchResult,
 } from '@shared/agent-skills.js';
 const KNOWN_AGENT_SKILL_ERRORS = new Set<string>([...Object.values(AGENT_SKILLS_ERROR), 'forbidden', 'not_found']);
@@ -61,6 +62,15 @@ function optionalAgentSkillApiFn<K extends keyof typeof agentSkillsApi>(key: K):
   } catch {
     return undefined;
   }
+}
+
+function findFeaturedSkillMatch(name: string, source?: string): AgentSkillFeaturedEntry | undefined {
+  if (source) {
+    const exact = AGENT_SKILLS_FEATURED_CATALOG.find((entry) => entry.name === name && entry.source === source);
+    if (exact) return exact;
+  }
+  const byName = AGENT_SKILLS_FEATURED_CATALOG.filter((entry) => entry.name === name);
+  return byName.length === 1 ? byName[0] : undefined;
 }
 import {
   AGENT_SKILL_CATEGORY,
@@ -4098,13 +4108,19 @@ export function QuickInputPanel({
                             const targetKey = getSkillInstallTargetKey(result.source, result.name);
                             const activeOp = findMatchingSkillOp(activeSkillOps, result.source, result.name);
                             const localMatch = findInstalledSkillMatch(result.name, result.source);
+                            const featuredMatch = findFeaturedSkillMatch(result.name, result.source);
+                            const subtitleSummary = localMatch?.description?.trim() || (featuredMatch ? t(featuredMatch.summaryKey) : '');
+                            const installsText = t('quick_input.skills_npx_installs', { count: result.installs });
+                            const subtitleText = subtitleSummary
+                              ? `${subtitleSummary} · ${result.source} · ${installsText}`
+                              : `${result.source} · ${installsText}`;
                             const isInstalled = Boolean(localMatch) || Boolean(effectiveServerId && recentlyInstalledSet.has(targetKey));
                             const isBusy = !isInstalled && Boolean(activeOp);
                             return (
                               <div key={installKey} class="qp-skill-npx-row" data-testid={`qp-skill-npx-result-${result.name}`}>
                                 <div class="qp-skill-npx-meta">
                                   <span class="qp-skill-npx-name">{localMatch ? agentSkillDisplayTitle(localMatch) : result.name}</span>
-                                  <span class="qp-skill-npx-source">{result.source} · {t('quick_input.skills_npx_installs', { count: result.installs })}</span>
+                                  <span class="qp-skill-npx-source">{subtitleText}</span>
                                 </div>
                                 <div class="qp-skill-market-actions">
                                   {localMatch && (
@@ -4172,7 +4188,7 @@ export function QuickInputPanel({
                                   <span class="qp-skill-npx-name">{localMatch ? agentSkillDisplayTitle(localMatch) : entry.name}</span>
                                   <span class="qp-skill-scope-badge">{t(`sharedContext.management.agentSkills.featured.categories.${entry.category}`)}</span>
                                 </div>
-                                <span class="qp-skill-npx-source">{entry.source} · {t(entry.summaryKey)}</span>
+                                <span class="qp-skill-npx-source">{t(entry.summaryKey)} · {entry.source}</span>
                               </div>
                               <div class="qp-skill-market-actions">
                                 {localMatch && (

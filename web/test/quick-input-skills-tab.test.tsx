@@ -728,4 +728,68 @@ describe('QuickInputPanel skills tab', () => {
       vi.useRealTimers();
     }
   });
+
+  it('shows summary-first subtitles on featured rows and enriches online search rows with local or featured summaries before fallback', async () => {
+    searchDirectoryMock.mockReset();
+    searchDirectoryMock.mockResolvedValue([
+      { name: 'docx', source: 'anthropics/skills', installs: 99 },
+      { name: 'playwright-cli', source: 'microsoft/playwright-cli', installs: 42 },
+      { name: 'custom-tool', source: 'acme/custom-tool', installs: 7 },
+    ]);
+
+    const installed: AgentSkillEntry[] = [
+      {
+        name: 'docx',
+        source: 'anthropics/skills',
+        description: 'Installed custom Word skill summary',
+        displayPath: '~/.agents/skills/docx',
+        layer: 'user_default',
+      },
+    ];
+
+    render(<QuickInputPanel {...props({
+      skills: installed,
+      serverId: 'srv-1',
+      onInsertSkill: vi.fn(),
+      openTabRequest: { tab: 'skills', seq: 1 },
+    })} />);
+
+    fireEvent.click(document.body.querySelector('[data-testid="qp-skill-subtab-marketplace"]')!);
+
+    // Featured rows render localized summary first, before source repo
+    const featuredDocxSubtitle = document.body.querySelector(
+      '[data-testid="qp-skill-featured-docx"] .qp-skill-npx-source',
+    )?.textContent;
+    expect(featuredDocxSubtitle).toBe(
+      'sharedContext.management.agentSkills.featured.summaries.docx · anthropics/skills',
+    );
+
+    const featuredBrowserSubtitle = document.body.querySelector(
+      '[data-testid="qp-skill-featured-agent-browser"] .qp-skill-npx-source',
+    )?.textContent;
+    expect(featuredBrowserSubtitle).toBe(
+      'sharedContext.management.agentSkills.featured.summaries.agentBrowser · vercel-labs/agent-browser',
+    );
+
+    // Online search enriches from local installed description > featured summary > source · installs
+    const marketInput = document.body.querySelector<HTMLInputElement>('[data-testid="qp-skill-market-search"]')!;
+    fireEvent.input(marketInput, { target: { value: 'doc' } });
+    fireEvent.click(document.body.querySelector('[data-testid="qp-skill-npx-search"]')!);
+
+    await waitFor(() => {
+      expect(document.body.querySelector('[data-testid="qp-skill-npx-result-docx"]')).toBeTruthy();
+    });
+
+    expect(
+      document.body.querySelector('[data-testid="qp-skill-npx-result-docx"] .qp-skill-npx-source')?.textContent,
+    ).toBe('Installed custom Word skill summary · anthropics/skills · quick_input.skills_npx_installs:{"count":99}');
+
+    expect(
+      document.body.querySelector('[data-testid="qp-skill-npx-result-playwright-cli"] .qp-skill-npx-source')?.textContent,
+    ).toBe('sharedContext.management.agentSkills.featured.summaries.playwrightCli · microsoft/playwright-cli · quick_input.skills_npx_installs:{"count":42}');
+
+    expect(
+      document.body.querySelector('[data-testid="qp-skill-npx-result-custom-tool"] .qp-skill-npx-source')?.textContent,
+    ).toBe('acme/custom-tool · quick_input.skills_npx_installs:{"count":7}');
+  });
 });

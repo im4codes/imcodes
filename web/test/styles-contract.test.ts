@@ -3476,7 +3476,15 @@ describe('styles.css regression contracts', () => {
     expect(skillMobileBlock).not.toContain('.qp-skill-subtabs');
     expect(extractDirectStyleRule(skillMobileBlock!, /\.qp-skill-group-grid/)).toContain('repeat(3');
     expect(skillMobileBlock).toMatch(/\.qp-pill\.qp-alias-item\.qp-skill-item[\s\S]*min-height:\s*28px/);
-    expect(skillMobileBlock).toMatch(/\.qp-skill-npx-source[\s\S]*display:\s*none/);
+    expect(skillMobileBlock).not.toMatch(/\.qp-skill-npx-source[^{]*\{[^}]*display:\s*none/);
+    const mobileSubtitleRule = extractDirectStyleRule(skillMobileBlock!, /\.qp-skill-npx-source/) ?? '';
+    expect(mobileSubtitleRule).toContain('-webkit-line-clamp: 2');
+    expect(mobileSubtitleRule).toContain('white-space: normal');
+    expect(mobileSubtitleRule).toContain('overflow-wrap: anywhere');
+    expect(mobileSubtitleRule).not.toMatch(/display:\s*none/);
+    const npxMetaRule = cssWithoutComments.match(/\.qp-skill-npx-meta\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(npxMetaRule).toContain('flex: 1 1 auto');
+    expect(npxMetaRule).toContain('min-width: 0');
     expect(skillMobileBlock).toMatch(/\.qp-skill-group-dir[\s\S]*display:\s*none/);
     expect(skillMobileBlock).toMatch(/\.qp-skill-scope-badge[\s\S]*display:\s*none/);
   });
