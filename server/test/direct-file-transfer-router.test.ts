@@ -1973,5 +1973,15 @@ describe('a relay-required browser receives real relay material', () => {
       attemptId: 'att-init-op',
     }))).toBe(true);
     expect(initDaemon).toHaveLength(2);
+
+    // Control sequence maps release entries cleanly after sync/async/expired settlement.
+    for (const r of [rebuiltRouter, expiredRouter, initRouter]) {
+      const internals = r as unknown as {
+        latestControlSeqByTab: Map<string, number>;
+        latestControlSeqByLease: Map<string, number>;
+      };
+      expect(internals.latestControlSeqByTab.size).toBe(0);
+      expect(internals.latestControlSeqByLease.size).toBe(0);
+    }
   });
 });

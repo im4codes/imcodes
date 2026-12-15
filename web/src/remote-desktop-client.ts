@@ -842,6 +842,11 @@ export class RemoteDesktopClient {
   private iceRestartInFlight = false;
   private pendingIceRestart = false;
   private offerInFlight = false;
+  private activeOfferId = 0;
+  private activeRenegotiateId = 0;
+  private signalingEpoch = 0;
+  private negotiationSignalingEpoch: number | null = null;
+  private reconcilingSignalingResume = false;
   private peerBaseConfig: RTCConfiguration | null = null;
   private disconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private signalingReconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1768,8 +1773,11 @@ export class RemoteDesktopClient {
     const authority = this.authorized;
     const peer = this.peer;
     if (!authority || !peer || this.stopped || this.renegotiating) return;
+    const signalingEpoch = this.signalingEpoch;
+    const renegotiateId = ++this.activeRenegotiateId;
     this.renegotiating = true;
     this.seamlessHandover = true;
+    this.negotiationSignalingEpoch = signalingEpoch;
     try {
       this.clearStartTimer();
       this.clearDisconnectTimer();
@@ -1807,8 +1815,12 @@ export class RemoteDesktopClient {
       // and its last frame remain mounted until the replacement sends frames.
       this.publish({ inputEnabled: false, unlockEnabled: false });
       this.requirePresentedFrameForCurrentTopology();
-      const sdp = await this.createAndCommitLocalOffer(peer, { iceRestart: true });
+      const sdp = await this.createAndCommitLocalOffer(peer, { iceRestart: true }, signalingEpoch);
       if (this.stopped || this.peer !== peer || !this.authorityReady()) return;
+      if (this.signalingEpoch !== signalingEpoch || this.activeRenegotiateId !== renegotiateId) {
+        this.pendingIceRestart = true;
+        return;
+      }
       if (!sdp) throw new Error('missing_handover_sdp');
       this.awaitingAnswer = true;
       if (!this.signaling.send({
@@ -1821,11 +1833,17 @@ export class RemoteDesktopClient {
         START_TIMEOUT_MS,
       );
     } catch {
+      if (this.signalingEpoch !== signalingEpoch || this.activeRenegotiateId !== renegotiateId) {
+        this.pendingIceRestart = true;
+        return;
+      }
       this.seamlessHandover = false;
       this.iceRestartInFlight = false;
       this.fail(REMOTE_DESKTOP_TERMINAL_REASON.PEER_FAILED);
     } finally {
-      this.renegotiating = false;
+      if (this.activeRenegotiateId === renegotiateId) {
+        this.renegotiating = false;
+      }
     }
   }
 
@@ -1901,12 +1919,39 @@ export class RemoteDesktopClient {
           kind: REMOTE_DESKTOP_CONTROL_KIND.HELLO,
         });
       }
+      const peer = this.peer;
+      const resumeEpoch = this.signalingEpoch;
+      if (this.negotiationSignalingEpoch !== null && this.negotiationSignalingEpoch !== resumeEpoch) {
+        // Any negotiation awaiting an ANSWER on the pre-disconnect WebSocket lost
+        // its signaling channel (server drops detached ANSWER frames). Reset stale
+        // latches and roll back any dangling local offer so restarts converge cleanly.
+        this.negotiationSignalingEpoch = null;
+        this.activeOfferId += 1;
+        this.activeRenegotiateId += 1;
+        this.offerInFlight = false;
+        this.renegotiating = false;
+        this.iceRestartInFlight = false;
+        this.awaitingAnswer = false;
+        if (peer.signalingState !== 'stable') {
+          this.reconcilingSignalingResume = true;
+          try {
+            await peer.setLocalDescription({ type: 'rollback' });
+          } catch {
+            // Mock peers or unsupported rollback paths continue best-effort.
+          } finally {
+            if (this.signalingEpoch === resumeEpoch) {
+              this.reconcilingSignalingResume = false;
+            }
+          }
+          if (this.stopped || this.peer !== peer || this.signalingEpoch !== resumeEpoch) return;
+        }
+      }
       if (this.pendingIceRestart || peerState === 'disconnected' || peerState === 'failed') {
-        if (this.iceRestartInFlight || this.offerInFlight || this.renegotiating) {
+        if (this.iceRestartInFlight || this.offerInFlight || this.renegotiating || this.reconcilingSignalingResume) {
           this.pendingIceRestart = true;
         } else {
           this.pendingIceRestart = false;
-          await this.restartIce(this.peer);
+          await this.restartIce(peer);
         }
       }
       return;
@@ -1979,10 +2024,16 @@ export class RemoteDesktopClient {
     }
     if (message.type === REMOTE_DESKTOP_MSG.ANSWER) {
       const peer = this.peer;
-      if (!peer || !this.awaitingAnswer) return;
+      if (!peer
+        || !this.awaitingAnswer
+        || (this.negotiationSignalingEpoch !== null && this.negotiationSignalingEpoch !== this.signalingEpoch)) {
+        return;
+      }
+      const answerEpoch = this.signalingEpoch;
       await peer.setRemoteDescription({ type: 'answer', sdp: message.sdp });
-      if (this.stopped || this.peer !== peer) return;
+      if (this.stopped || this.peer !== peer || this.signalingEpoch !== answerEpoch) return;
       this.awaitingAnswer = false;
+      this.negotiationSignalingEpoch = null;
       this.recordConnectStage('answerMs', true);
       try {
         await this.pendingRemoteCandidates.flush(async (candidate) => {
@@ -1994,13 +2045,14 @@ export class RemoteDesktopClient {
         // applyRemoteIceCandidate has already classified the failure. This
         // catch only protects the event callback from an unexpected exception.
       }
-      if (this.stopped || this.peer !== peer) return;
+      if (this.stopped || this.peer !== peer || this.signalingEpoch !== answerEpoch) return;
       // An ICE restart on an already-connected peer stays `connected` throughout,
       // so no `connectionstatechange('connected')` edge fires after ANSWER.
       if (peer.connectionState === 'connected') {
         this.iceRestartInFlight = false;
       }
       if (this.pendingIceRestart
+        && !this.reconcilingSignalingResume
         && !this.offerInFlight
         && !this.renegotiating
         && !this.awaitingAnswer
@@ -2301,10 +2353,17 @@ export class RemoteDesktopClient {
         signalingState: peer.signalingState,
       });
     });
+    const signalingEpoch = this.signalingEpoch;
+    const offerId = ++this.activeOfferId;
+    this.negotiationSignalingEpoch = signalingEpoch;
     this.offerInFlight = true;
     try {
-      const sdp = await this.createAndCommitLocalOffer(peer);
+      const sdp = await this.createAndCommitLocalOffer(peer, undefined, signalingEpoch);
       if (this.stopped || this.peer !== peer) return;
+      if (this.signalingEpoch !== signalingEpoch || this.activeOfferId !== offerId) {
+        this.pendingIceRestart = true;
+        return;
+      }
       if (!sdp || !this.authorityReady()) {
         this.fail(REMOTE_DESKTOP_ERROR.INTERNAL_ERROR);
         return;
@@ -2318,7 +2377,9 @@ export class RemoteDesktopClient {
         sdp,
       });
     } finally {
-      this.offerInFlight = false;
+      if (this.activeOfferId === offerId) {
+        this.offerInFlight = false;
+      }
     }
   }
 
@@ -2897,7 +2958,8 @@ export class RemoteDesktopClient {
   }
 
   private isPeerNegotiationBusy(peer: RTCPeerConnection): boolean {
-    return this.offerInFlight
+    return this.reconcilingSignalingResume
+      || this.offerInFlight
       || this.renegotiating
       || this.awaitingAnswer
       || this.iceRestartInFlight
@@ -2905,7 +2967,7 @@ export class RemoteDesktopClient {
   }
 
   private async restartIce(peer: RTCPeerConnection): Promise<void> {
-    if (this.iceRestartInFlight || this.offerInFlight || this.renegotiating) return;
+    if (this.iceRestartInFlight || this.offerInFlight || this.renegotiating || this.reconcilingSignalingResume) return;
     if (!this.signaling.isOpen()) {
       this.pendingIceRestart = true;
       this.releaseAll();
@@ -2919,6 +2981,9 @@ export class RemoteDesktopClient {
       this.fail(REMOTE_DESKTOP_TERMINAL_REASON.PEER_FAILED);
       return;
     }
+    const signalingEpoch = this.signalingEpoch;
+    const offerId = ++this.activeOfferId;
+    this.negotiationSignalingEpoch = signalingEpoch;
     this.iceRestartInFlight = true;
     this.offerInFlight = true;
     this.iceRestartCount++;
@@ -2941,8 +3006,12 @@ export class RemoteDesktopClient {
       reconnectCount: this.iceRestartCount,
     });
     try {
-      const sdp = await this.createAndCommitLocalOffer(peer, { iceRestart: true });
+      const sdp = await this.createAndCommitLocalOffer(peer, { iceRestart: true }, signalingEpoch);
       if (this.stopped || this.peer !== peer || !this.authorityReady()) return;
+      if (this.signalingEpoch !== signalingEpoch || this.activeOfferId !== offerId) {
+        this.pendingIceRestart = true;
+        return;
+      }
       if (!sdp) throw new Error('missing_restart_sdp');
       this.awaitingAnswer = true;
       if (!this.signaling.send({
@@ -2956,9 +3025,15 @@ export class RemoteDesktopClient {
         START_TIMEOUT_MS,
       );
     } catch {
+      if (this.signalingEpoch !== signalingEpoch || this.activeOfferId !== offerId) {
+        this.pendingIceRestart = true;
+        return;
+      }
       this.fail(REMOTE_DESKTOP_TERMINAL_REASON.PEER_FAILED);
     } finally {
-      this.offerInFlight = false;
+      if (this.activeOfferId === offerId) {
+        this.offerInFlight = false;
+      }
     }
   }
 
@@ -2970,10 +3045,22 @@ export class RemoteDesktopClient {
   private async createAndCommitLocalOffer(
     peer: RTCPeerConnection,
     options?: RTCOfferOptions,
+    expectedSignalingEpoch?: number,
   ): Promise<string | null> {
     const offer = await peer.createOffer(options);
-    if (this.stopped || this.peer !== peer || !this.authorityReady()) return null;
+    if (this.stopped
+      || this.peer !== peer
+      || !this.authorityReady()
+      || (expectedSignalingEpoch !== undefined && this.signalingEpoch !== expectedSignalingEpoch)) {
+      return null;
+    }
     await peer.setLocalDescription(offer);
+    if (this.stopped
+      || this.peer !== peer
+      || !this.authorityReady()
+      || (expectedSignalingEpoch !== undefined && this.signalingEpoch !== expectedSignalingEpoch)) {
+      return null;
+    }
     const localSdp = peer.localDescription?.sdp;
     if (!localSdp) return null;
     return mungeOpusStereoOfferSdp(localSdp);
@@ -3053,7 +3140,19 @@ export class RemoteDesktopClient {
       this.clearInputAck();
       this.clearPendingPaste();
     }
-    if (this.peer.connectionState !== 'connected') this.pendingIceRestart = true;
+    if (this.peer.connectionState !== 'connected' || this.iceRestartInFlight || this.renegotiating) {
+      this.pendingIceRestart = true;
+    }
+    // Advance the signaling generation so any offer awaiting an ANSWER on the closed
+    // WebSocket is treated as interrupted rather than wedging post-RESUMED restarts.
+    this.signalingEpoch += 1;
+    this.activeOfferId += 1;
+    this.activeRenegotiateId += 1;
+    this.offerInFlight = false;
+    this.renegotiating = false;
+    this.iceRestartInFlight = false;
+    this.awaitingAnswer = false;
+    this.reconcilingSignalingResume = false;
     this.publish({
       ...(this.signalingStableState === null
         ? { state: REMOTE_DESKTOP_STATE.RECONNECTING }
@@ -3418,8 +3517,14 @@ export class RemoteDesktopClient {
     this.signalingDisconnectedAt = null;
     this.pendingIceRestart = false;
     this.offerInFlight = false;
+    this.renegotiating = false;
     this.iceRestartInFlight = false;
     this.awaitingAnswer = false;
+    this.activeOfferId += 1;
+    this.activeRenegotiateId += 1;
+    this.signalingEpoch += 1;
+    this.negotiationSignalingEpoch = null;
+    this.reconcilingSignalingResume = false;
     this.peerBaseConfig = null;
     this.releaseAll();
     this.clearHeldInputTimers();

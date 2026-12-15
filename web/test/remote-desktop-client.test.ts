@@ -192,7 +192,7 @@ class FakePeer extends EventTarget {
   async setLocalDescription(value: RTCSessionDescriptionInit): Promise<void> {
     this.localDescription = value as RTCSessionDescription;
     if (value.type === 'offer') this.signalingState = 'have-local-offer';
-    else if (value.type === 'answer') this.signalingState = 'stable';
+    else if (value.type === 'answer' || value.type === 'rollback') this.signalingState = 'stable';
   }
   async setRemoteDescription(value: RTCSessionDescriptionInit): Promise<void> {
     if (this.failRemoteDescription) throw new DOMException('invalid answer', 'OperationError');
@@ -5993,6 +5993,123 @@ describe('remote desktop transport traffic', () => {
       client.stop(REMOTE_DESKTOP_STOP_ORIGIN.USER_CLOSE);
     } finally {
       clearRemoteDesktopBrowserDiagnostics('ice-coalesce-mac');
+    }
+  });
+
+  it('recovers interrupted ICE restarts across signaling disconnect/RESUMED when ANSWER was lost and unblocks subsequent updates', async () => {
+    vi.useFakeTimers();
+    clearRemoteDesktopBrowserDiagnostics('ice-disconnect-recover');
+    const sockets: FakeSocket[] = [];
+    let peer!: FakePeer;
+    let lastSnapshot: ReturnType<RemoteDesktopClient['current']> | null = null;
+
+    const client = new RemoteDesktopClient('ice-disconnect-recover', {
+      onSnapshot: (snap) => { lastSnapshot = snap; },
+    }, {
+      fetchTicket: async () => `ticket-${sockets.length + 1}`,
+      createSocket: () => {
+        const socket = new FakeSocket();
+        sockets.push(socket);
+        queueMicrotask(() => socket.open());
+        return socket as unknown as WebSocket;
+      },
+      createPeer: (configuration) => {
+        peer = new FakePeer(configuration);
+        return peer as unknown as RTCPeerConnection;
+      },
+    });
+
+    try {
+      await client.start();
+      await vi.waitFor(() => expect(sockets).toHaveLength(1));
+      const startMsg = JSON.parse(sockets[0]!.sent[0]!) as { requestId: string };
+      const auth = {
+        requestId: startMsg.requestId,
+        sessionId: 'session_ice_disc_0001',
+        capability: 'i'.repeat(43),
+      };
+      sockets[0]!.receive({
+        type: REMOTE_DESKTOP_MSG.AUTHORIZED,
+        ...auth,
+        expiresAt: Date.now() + 300_000,
+        leaseExpiresAt: Date.now() + 60_000,
+        daemonGeneration: 1,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 1,
+        iceServers: ['stun:stun.example.test:3478'],
+        serverTime: Date.now(),
+      });
+      await vi.waitFor(() => expect(peer).toBeDefined());
+      await vi.waitFor(() => expect(
+        sockets[0]!.sent.some((raw) => JSON.parse(raw).type === REMOTE_DESKTOP_MSG.OFFER),
+      ).toBe(true));
+      sockets[0]!.receive({ type: REMOTE_DESKTOP_MSG.ANSWER, ...auth, sdp: 'v=0\r\n' });
+      await vi.waitFor(() => expect(peer.signalingState).toBe('stable'));
+      peer.connect();
+
+      // Restart A sends an OFFER, then signaling drops before ANSWER A arrives.
+      sockets[0]!.receive({
+        type: REMOTE_DESKTOP_MSG.ICE_SERVERS_UPDATE,
+        ...auth,
+        iceServers: [{ urls: ['turn:lost-a.example.test:3478?transport=udp'], username: 'a', credential: 'a' }],
+        restartIce: true,
+      });
+      await vi.waitFor(() => expect(peer.signalingState).toBe('have-local-offer'));
+      expect(peer.offerOptions).toHaveLength(2);
+
+      // Signaling closes -> server will never relay lost ANSWER A. Peer drops too.
+      sockets[0]!.close();
+      peer.connectionState = 'disconnected';
+
+      // Reconnect signaling and deliver RESUMED with updated relay B.
+      await vi.advanceTimersByTimeAsync(REMOTE_DESKTOP_LIMITS.SIGNALING_RECONNECT_BACKOFF_MS);
+      await vi.waitFor(() => expect(sockets).toHaveLength(2));
+      sockets[1]!.receive({
+        type: REMOTE_DESKTOP_MSG.RESUMED,
+        ...auth,
+        expiresAt: Date.now() + 300_000,
+        leaseExpiresAt: Date.now() + 60_000,
+        daemonGeneration: 1,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 1,
+        iceServers: [{ urls: ['turn:resumed-b.example.test:3478?transport=udp'], username: 'b', credential: 'b' }],
+        serverTime: Date.now(),
+      });
+
+      // RESUMED must roll back the dangling offer and issue a fresh ICE restart OFFER on socket[1] with relay B.
+      await vi.waitFor(() => expect(
+        sockets[1]!.sent.some((raw) => JSON.parse(raw).type === REMOTE_DESKTOP_MSG.OFFER),
+      ).toBe(true));
+      expect(peer.offerOptions).toHaveLength(3);
+      expect(peer.offerOptions[2]).toEqual({ iceRestart: true });
+      expect(peer.configurationUpdates.at(-1)?.iceServers).toEqual([
+        { urls: ['turn:resumed-b.example.test:3478?transport=udp'], username: 'b', credential: 'b' },
+      ]);
+
+      // Completing new ANSWER B returns peer to stable and unblocks subsequent ICE_SERVERS_UPDATE C.
+      sockets[1]!.receive({ type: REMOTE_DESKTOP_MSG.ANSWER, ...auth, sdp: 'v=0\r\n' });
+      await vi.waitFor(() => expect(peer.signalingState).toBe('stable'));
+      peer.connect();
+
+      sockets[1]!.receive({
+        type: REMOTE_DESKTOP_MSG.ICE_SERVERS_UPDATE,
+        ...auth,
+        iceServers: [{ urls: ['turn:next-c.example.test:3478?transport=tcp'], username: 'c', credential: 'c' }],
+        restartIce: true,
+      });
+      await vi.waitFor(() => expect(
+        sockets[1]!.sent.filter((raw) => JSON.parse(raw).type === REMOTE_DESKTOP_MSG.OFFER),
+      ).toHaveLength(2));
+      expect(peer.offerOptions).toHaveLength(4);
+      expect(lastSnapshot?.reconnectCount).toBeGreaterThanOrEqual(2);
+
+      // Verify bounded recovery timeout still fires if new ANSWER never arrives (timer is re-armed).
+      await vi.advanceTimersByTimeAsync(REMOTE_DESKTOP_LIMITS.NEGOTIATION_TIMEOUT_MS + 5_100);
+      expect(lastSnapshot?.state).toBe(REMOTE_DESKTOP_STATE.FAILED);
+      expect(lastSnapshot?.error).toBe(REMOTE_DESKTOP_TERMINAL_REASON.NEGOTIATION_TIMEOUT);
+    } finally {
+      vi.useRealTimers();
+      clearRemoteDesktopBrowserDiagnostics('ice-disconnect-recover');
     }
   });
 });
