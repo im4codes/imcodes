@@ -30,7 +30,10 @@ import {
   applyTaskPairChecklistCheck,
   applyTaskPairMarker,
   buildTaskPairMarkerContract,
+  clearTaskPairCapacityFlags,
+  filterVisibleTaskPairFlags,
   isComplexSupervisionTaskBrief,
+  isTaskPairWaitingForCapacity,
   judgeTaskPairVerdict,
   scanTaskPairMarkers,
   stripTaskPairMarkersForDisplay,
@@ -1083,5 +1086,74 @@ describe('pair contract consistency regressions', () => {
     }
     expect(buildTaskPairMarkerContract()).toContain(TASK_PAIR_AUDITOR_AUTHORITY_RULE);
     expect(buildTaskPairMarkerContract()).toContain(TASK_PAIR_SCOPE_DECISION_RULE);
+  });
+});
+
+describe('capacity wait guards and atomic state-machine cleanup', () => {
+  it('distinguishes genuine capacity waits from stale flags on active or terminal pairs', () => {
+    expect(isTaskPairWaitingForCapacity({ status: 'queued', flags: ['waiting_for_capacity'] })).toBe(true);
+    expect(isTaskPairWaitingForCapacity({ status: 'queued', flags: ['no_pool_configured'] })).toBe(true);
+    expect(isTaskPairWaitingForCapacity({ status: 'working', flags: ['waiting_for_capacity', 'no_pool_configured'] })).toBe(false);
+    expect(isTaskPairWaitingForCapacity({ status: 'in_audit', auditor: 'deck_sub_aud', flags: ['waiting_for_capacity'] })).toBe(false);
+    expect(isTaskPairWaitingForCapacity({ status: 'in_audit', flags: ['waiting_for_capacity'] })).toBe(true);
+    expect(isTaskPairWaitingForCapacity({ status: 'in_audit', flags: ['needs_auditor'] })).toBe(true);
+    expect(isTaskPairWaitingForCapacity({ status: 'in_audit', flags: ['auditor_capacity_hold'] })).toBe(true);
+    expect(isTaskPairWaitingForCapacity({ status: 'done', flags: ['waiting_for_capacity', 'needs_auditor', 'auditor_capacity_hold'] })).toBe(false);
+    expect(isTaskPairWaitingForCapacity({ status: 'cancelled', flags: ['waiting_for_capacity', 'needs_auditor'] })).toBe(false);
+
+    expect(filterVisibleTaskPairFlags({
+      status: 'working',
+      flags: ['waiting_for_capacity', 'no_pool_configured', 'blocked'],
+    })).toEqual(['blocked']);
+    expect(filterVisibleTaskPairFlags({
+      status: 'done',
+      flags: ['waiting_for_capacity', 'needs_auditor', 'auditor_capacity_hold', 'all_providers_limited', 'unaudited'],
+    })).toEqual(['unaudited']);
+  });
+
+  it('clears stale capacity wait flags and capacityWaitReason atomically across active, verdict, and terminal transitions', () => {
+    const baseQueued = apply(
+      undefined,
+      BRAIN,
+      '<!-- IMCODES_TASK QUEUE T1 -->\ndo work\n<!-- IMCODES_TASK_END T1 -->',
+    ).pair!;
+    baseQueued.flags = ['waiting_for_capacity', 'no_pool_configured', 'all_providers_limited', 'auditor_capacity_hold'];
+    baseQueued.capacityWaitReason = 'waiting for concurrency capacity (3/3 open pairs)';
+
+    const dispatched = applyTaskPairMarker(
+      baseQueued,
+      marker(`<!-- IMCODES_TASK DISPATCH T1 executor=${EXEC} auditor=${AUD} executorpool=economy auditorpool=primary -->`),
+      ctx('daemon', { source: 'queue', now: 2000 }),
+    ).pair!;
+    expect(dispatched.status).toBe('working');
+    expect(dispatched.executorPool).toBe('economy');
+    expect(dispatched.auditorPool).toBe('primary');
+    expect(dispatched.flags).toEqual([]);
+    expect(dispatched.capacityWaitReason).toBeUndefined();
+
+    // Non-queued WORKING / READY_FOR_AUDIT / DONE / CANCEL also strip stale capacity flags atomically.
+    const dirtyWorking = { ...dispatched, flags: ['waiting_for_capacity' as const, 'no_pool_configured' as const], capacityWaitReason: 'stale' };
+    const afterWorking = applyTaskPairMarker(
+      dirtyWorking,
+      marker('<!-- IMCODES_TASK WORKING T1 -->'),
+      ctx(EXEC, { now: 3000 }),
+    ).pair!;
+    expect(afterWorking.flags).toEqual([]);
+    expect(afterWorking.capacityWaitReason).toBeUndefined();
+
+    const dirtyPassed = { ...afterWorking, status: 'passed' as const, flags: ['waiting_for_capacity' as const, 'needs_auditor' as const], capacityWaitReason: 'stale' };
+    const closedDone = applyTaskPairMarker(
+      dirtyPassed,
+      marker('<!-- IMCODES_TASK DONE T1 -->'),
+      ctx(EXEC, { now: 4000 }),
+    ).pair!;
+    expect(closedDone.status).toBe('done');
+    expect(closedDone.flags).toEqual([]);
+    expect(closedDone.capacityWaitReason).toBeUndefined();
+
+    const mutTarget = { flags: ['waiting_for_capacity' as const, 'blocked' as const], capacityWaitReason: 'busy' };
+    expect(clearTaskPairCapacityFlags(mutTarget)).toBe(true);
+    expect(mutTarget).toEqual({ flags: ['blocked'] });
+    expect(clearTaskPairCapacityFlags(mutTarget)).toBe(false);
   });
 });

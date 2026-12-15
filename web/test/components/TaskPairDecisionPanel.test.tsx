@@ -276,9 +276,9 @@ describe('TaskPairDecisionPanel', () => {
       expect(objective.textContent).toContain('taskPair.decision.responsible_brain');
     });
 
-    it('shows waiting_capacity when waiting_for_capacity or needs_auditor flag is set', () => {
+    it('shows waiting_capacity when queued with waiting_for_capacity or non-terminal with needs_auditor', () => {
       const capPair: SupervisionConsolePairInfo = {
-        status: 'working',
+        status: 'queued',
         round: 1,
         flags: ['waiting_for_capacity'],
         blocking: [],
@@ -466,7 +466,7 @@ describe('TaskPairDecisionPanel', () => {
         <TaskPairDecisionPanel
           taskId="task"
           pair={{
-            status: 'working',
+            status: 'queued',
             round: 1,
             flags: ['blocked', 'waiting_for_capacity'],
             waitingReason: 'Pool exhausted',
@@ -1046,5 +1046,96 @@ describe('resuming and resumed scheduling must not render blocker panel or stale
     expect(screen.getByText('taskPair.decision.title_blocked')).toBeTruthy();
     expect(screen.getByTestId('expandable-task-objective-text').textContent).toContain('Missing staging credential');
     expect(screen.getByTestId('expandable-task-objective-text').textContent).not.toContain('旧暂停说明');
+  });
+
+  it('ignores stale waiting_for_capacity / waitingReason on active working, assigned in_audit, and terminal pairs', () => {
+    const { container: workingContainer } = render(
+      <TaskPairDecisionPanel
+        taskId="task-working-stale"
+        pair={{
+          status: 'working',
+          round: 1,
+          flags: ['waiting_for_capacity', 'no_pool_configured'],
+          waitingReason: 'waiting for concurrency capacity (2/2 open pairs)',
+          executor: 'Ag1',
+          auditor: 'Ag2',
+          brain: 'BrainChief',
+          decisionRevision: 'rev-1',
+        }}
+      />,
+    );
+    expect(workingContainer.firstChild).toBeNull();
+    expect(screen.queryByText('taskPair.decision.title_capacity')).toBeNull();
+
+    const { container: inAuditAssignedContainer } = render(
+      <TaskPairDecisionPanel
+        taskId="task-inaudit-stale"
+        pair={{
+          status: 'in_audit',
+          round: 1,
+          flags: ['waiting_for_capacity'],
+          waitingReason: 'waiting for concurrency capacity',
+          executor: 'Ag1',
+          auditor: 'Ag2',
+          brain: 'BrainChief',
+          decisionRevision: 'rev-1',
+        }}
+      />,
+    );
+    expect(inAuditAssignedContainer.firstChild).toBeNull();
+
+    const { container: doneContainer } = render(
+      <TaskPairDecisionPanel
+        taskId="task-done-stale"
+        pair={{
+          status: 'done',
+          round: 1,
+          flags: ['waiting_for_capacity', 'needs_auditor'],
+          waitingReason: 'stale closed wait',
+          executor: 'Ag1',
+          auditor: 'Ag2',
+          brain: 'BrainChief',
+          decisionRevision: 'rev-1',
+        }}
+      />,
+    );
+    expect(doneContainer.firstChild).toBeNull();
+
+    render(
+      <TaskPairDecisionPanel
+        taskId="task-working-blocked-stale"
+        pair={{
+          status: 'working',
+          round: 1,
+          flags: ['blocked', 'waiting_for_capacity'],
+          waitingReason: 'stale wait reason',
+          executor: 'Ag1',
+          auditor: 'Ag2',
+          brain: 'BrainChief',
+          decisionRevision: 'rev-1',
+        }}
+      />,
+    );
+    expect(screen.queryByText('taskPair.decision.title_capacity')).toBeNull();
+    expect(screen.getByText('taskPair.decision.title')).toBeTruthy();
+    expect(screen.queryByText(/stale wait reason/)).toBeNull();
+  });
+
+  it('still renders waiting_capacity for queued tasks and non-terminal auditor waits', () => {
+    render(
+      <TaskPairDecisionPanel
+        taskId="task-auditor-hold"
+        pair={{
+          status: 'in_audit',
+          round: 1,
+          flags: ['auditor_capacity_hold'],
+          executor: 'Ag1',
+          auditor: 'Ag2',
+          brain: 'BrainChief',
+          decisionRevision: 'rev-1',
+        }}
+      />,
+    );
+    expect(screen.getByText('taskPair.decision.title_capacity')).toBeTruthy();
   });
 });

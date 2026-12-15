@@ -13,6 +13,8 @@ import { taskPairTitleWireAccess } from '../../shared/task-pair-title-access.js'
 import { createHash } from 'node:crypto';
 import {
   compareQueuedTaskPairs,
+  filterVisibleTaskPairFlags,
+  isTaskPairWaitingForCapacity,
   isTerminalTaskPairStatus,
   TASK_PAIR_CONSOLE_LEGACY_STATUS,
   TASK_PAIR_NO_AUDITOR,
@@ -108,7 +110,7 @@ export function buildPairConsoleRow(
       ...(options.decisionRequest ? { decisionRequest: options.decisionRequest } : {}),
       ...(pair.scheduling ? { scheduling: projectPairScheduling(pair.scheduling, options.dependencyTitles, options.completedDepIds) } : {}),
       status: pair.status,
-      flags: [...pair.flags],
+      flags: filterVisibleTaskPairFlags(pair),
       ...(pair.flagSides ? { flagSides: { ...pair.flagSides } } : {}),
       ...(pair.executor ? { executor: pair.executor } : {}),
       ...(pair.auditor ? { auditor: pair.auditor } : {}),
@@ -125,7 +127,7 @@ export function buildPairConsoleRow(
       ...(pair.auditor && pair.auditor !== TASK_PAIR_NO_AUDITOR ? (() => { const p = resolve?.(pair.auditor!, pair.updatedAt); return { auditorLabel: p?.label, auditorModel: p?.model ?? pair.auditorModel, auditorThinking: p?.thinking ?? pair.auditorThinking, auditorState: p?.state }; })() : pair.auditor === TASK_PAIR_NO_AUDITOR ? { auditorModel: TASK_PAIR_NO_AUDITOR } : pair.auditorModel || pair.auditorThinking ? { auditorModel: pair.auditorModel, auditorThinking: pair.auditorThinking } : {}),
       ...(pair.lastVerdict ? { severityCounts: { ...pair.lastVerdict.counts }, lastVerdict: pair.lastVerdict.verb } : {}),
       lastAudit: buildGlobalTaskAuditSummary(pair.lastVerdict, pair.blocking) ?? null,
-      ...(pair.flags.includes('waiting_for_capacity') ? { waitingReason: pair.capacityWaitReason ?? null } : {}),
+      ...(isTaskPairWaitingForCapacity(pair) ? { waitingReason: pair.capacityWaitReason ?? null } : {}),
       ...(pair.brief !== undefined
         ? {
           ...(pair.brief

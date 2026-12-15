@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { TaskPairState } from '../../../shared/task-pair.js';
-import { isTerminalTaskPairStatus, TASK_PAIR_NO_AUDITOR } from '../../../shared/task-pair.js';
+import { isTaskPairWaitingForCapacity, isTerminalTaskPairStatus, TASK_PAIR_NO_AUDITOR } from '../../../shared/task-pair.js';
 import { readPairScheduling, isTaskPairSuspended } from '../../../shared/task-pair-suspension.js';
 import { getTaskPairStore, type StoredTaskPair } from './store.js';
 
@@ -24,7 +24,7 @@ export function isTaskPairMissingExplanation(stored: StoredTaskPair): boolean {
   // Exclude scheduling waits (dependencies, manual pause).
   if (isTaskPairSuspended(pair)) return false;
   // Exclude capacity or auditor waits.
-  if (pair.flags.some((flag) => flag === 'waiting_for_capacity' || flag === 'needs_auditor')) return false;
+  if (isTaskPairWaitingForCapacity(pair)) return false;
   // Authoritative note already exists: no explanation missing.
   if (pair.blockedNote) return false;
 

@@ -8,6 +8,7 @@ import { taskPairService } from '../../../src/daemon/task-pairs/service.js';
 import { mainCheckoutGuard } from '../../../src/daemon/task-pairs/main-checkout-guard.js';
 import { TaskPairAutomation, isTaskPairBrainReminderDue, isTaskPairBrainReminderGapSatisfied, resolveTaskPairBrainReminderInterval } from '../../../src/daemon/task-pairs/scheduler.js';
 import { isTaskPairMissingExplanation } from '../../../src/daemon/task-pairs/decision-context.js';
+import { buildPairConsoleRow } from '../../../src/daemon/supervision-console-pair-projection.js';
 import { queuedPairWakeAllowed } from '../../../src/daemon/task-pairs/wake-authority.js';
 import { TASK_PAIR_WAKE_BINDING_TAG } from '../../../shared/task-pair-suspension.js';
 import { isSessionWorking } from '../../../src/daemon/session-working.js';
@@ -2639,5 +2640,141 @@ describe('TaskPairAutomation provision exclude forwarding', () => {
     await automation.tick();
     expect(provisionCalls).toEqual([{ role: 'executor', exclude: [BRAIN, EXEC_ONLY, PROV_AUD].sort() }]);
     expect(getTaskPairStore().getPair(PROJECT, 'REPL1')!.state.executor).toBe(EXEC_ONLY);
+  });
+
+  it('never writes waiting_for_capacity when synchronous #pick succeeds, and clears wait flags atomically under concurrent revision bump', async () => {
+    const store = getTaskPairStore();
+    upsertSession(makeSession(EXEC_ONLY, 'w1'));
+    upsertSession(makeSession(AUD_ONLY, 'w2'));
+
+    const observedFlags: string[][] = [];
+    const origSave = store.savePair.bind(store);
+    const saveSpy = vi.spyOn(store, 'savePair').mockImplementation((project, state, opts) => {
+      observedFlags.push([...state.flags]);
+      return origSave(project, state, opts);
+    });
+
+    taskPairService.ingestText(PROJECT, BRAIN, '<!-- IMCODES_TASK QUEUE SYNC1 -->\nbrief\n<!-- IMCODES_TASK_END SYNC1 -->', 'sync1', now);
+    await flush();
+    await automation.runQueue(PROJECT, BRAIN);
+    saveSpy.mockRestore();
+
+    const syncState = getTaskPairStore().getPair(PROJECT, 'SYNC1')!.state;
+    expect(syncState).toMatchObject({
+      status: 'working',
+      flags: [],
+    });
+    expect(new Set([syncState.executor, syncState.auditor])).toEqual(new Set([EXEC_ONLY, AUD_ONLY]));
+    expect(observedFlags.some((flags) => flags.includes('waiting_for_capacity'))).toBe(false);
+
+    // Counterexample: queued pair hits full concurrency (gets waiting_for_capacity + capacityWaitReason),
+    // then another writer bumps revision right when DISPATCH saves working. Atomic clear on DISPATCH
+    // ensures waiting_for_capacity / capacityWaitReason never remain even if a follow-up save would collide.
+    store.setMaxConcurrency(BRAIN, 1);
+    taskPairService.ingestText(PROJECT, BRAIN, '<!-- IMCODES_TASK QUEUE CAPWAIT1 -->\nbrief\n<!-- IMCODES_TASK_END CAPWAIT1 -->', 'cap1', now);
+    await flush();
+    await automation.runQueue(PROJECT, BRAIN);
+    const queuedState = store.getPair(PROJECT, 'CAPWAIT1')!.state;
+    expect(queuedState.status).toBe('queued');
+    expect(queuedState.flags).toContain('waiting_for_capacity');
+    expect(queuedState.capacityWaitReason).toContain('concurrency capacity');
+
+    // Close SYNC1 so capacity opens and free workers exist, while simulating a concurrent
+    // writer bumping revision right when DISPATCH saves working. Atomic clear on DISPATCH
+    // ensures waiting_for_capacity / capacityWaitReason never remain even under concurrent writes.
+    let bumpedOnce = false;
+    const unsub = store.onPairSaved((proj, taskId) => {
+      if (bumpedOnce || proj !== PROJECT || taskId !== 'CAPWAIT1') return;
+      const saved = store.getPair(proj, taskId);
+      if (saved && saved.state.status === 'working') {
+        bumpedOnce = true;
+        origSave(PROJECT, { ...saved.state, title: 'concurrent-writer-title' }, { expectedRevision: saved.revision });
+      }
+    });
+    try {
+      taskPairService.applyMarker({ project: PROJECT, writer: BRAIN, marker: { verb: 'CANCEL', knownVerb: 'CANCEL', taskId: 'SYNC1', attrs: {} }, source: 'message', now, eventId: 'cancel-sync1' });
+      await flush();
+      await automation.runQueue(PROJECT, BRAIN);
+    } finally {
+      unsub();
+    }
+
+    expect(bumpedOnce).toBe(true);
+    const dispatched = store.getPair(PROJECT, 'CAPWAIT1')!.state;
+    expect(dispatched.status).toBe('working');
+    expect(dispatched.title).toBe('concurrent-writer-title');
+    expect(dispatched.flags).not.toContain('waiting_for_capacity');
+    expect(dispatched.flags).not.toContain('no_pool_configured');
+    expect(dispatched.capacityWaitReason).toBeUndefined();
+  });
+
+  it('clears stale waiting_for_capacity atomically in replaceAuditor and self-heals dirty historical pairs on reconcile/tick', async () => {
+    const store = getTaskPairStore();
+    upsertSession(makeSession(EXEC_ONLY, 'w1'));
+    upsertSession(makeSession(AUD_ONLY, 'w2'));
+    upsertSession(makeSession(PROV_AUD, 'w3'));
+
+    // Replace auditor on an in_audit pair that also had stale waiting_for_capacity while an onPairSaved listener bumps revision.
+    taskPairService.ingestText(PROJECT, BRAIN, `<!-- IMCODES_TASK DISPATCH REPL_RACE executor=${EXEC_ONLY} auditor=${AUD_ONLY} -->`, 'r1', now);
+    await flush();
+    taskPairService.applyMarker({
+      project: PROJECT,
+      writer: EXEC_ONLY,
+      marker: { verb: 'READY_FOR_AUDIT', knownVerb: 'READY_FOR_AUDIT', taskId: 'REPL_RACE', attrs: {} },
+      source: 'message',
+      now,
+      eventId: 'rfa-repl-race',
+    });
+    const inAuditStored = store.getPair(PROJECT, 'REPL_RACE')!;
+    store.savePair(PROJECT, {
+      ...inAuditStored.state,
+      flags: ['waiting_for_capacity', 'all_providers_limited'],
+      capacityWaitReason: 'stale audit hold',
+    }, { expectedRevision: inAuditStored.revision });
+    upsertSession(makeSession(AUD_ONLY, 'w2', { state: 'error' as const }));
+
+    let raceBumped = false;
+    const unsub = store.onPairSaved((proj, taskId) => {
+      if (raceBumped || proj !== PROJECT || taskId !== 'REPL_RACE') return;
+      const saved = store.getPair(proj, taskId);
+      if (saved && saved.state.auditor === PROV_AUD) {
+        raceBumped = true;
+        store.savePair(PROJECT, { ...saved.state, title: 'concurrent-auditor-bump' }, { expectedRevision: saved.revision });
+      }
+    });
+    try {
+      expect(await automation.replaceAuditor(PROJECT, 'REPL_RACE', 'auditor errored')).toBe(true);
+    } finally {
+      unsub();
+    }
+    expect(raceBumped).toBe(true);
+    const replaced = store.getPair(PROJECT, 'REPL_RACE')!.state;
+    expect(replaced.auditor).toBe(PROV_AUD);
+    expect(replaced.auditorPool).toBe('primary');
+    expect(replaced.flags).not.toContain('waiting_for_capacity');
+    expect(replaced.flags).not.toContain('all_providers_limited');
+    expect(replaced.capacityWaitReason).toBeUndefined();
+
+    // Seed dirty non-queued active pair directly in store (pre-fix stale flags) and verify projection + reconcile self-heal.
+    const dirtyPair: TaskPairState = {
+      ...replaced,
+      taskId: 'HIST_DIRTY',
+      status: 'working',
+      executor: EXEC_ONLY,
+      auditor: PROV_AUD,
+      flags: ['waiting_for_capacity', 'no_pool_configured', 'blocked'],
+      capacityWaitReason: 'stale worker wait',
+      updatedAt: now,
+    };
+    const dirtyStored = store.savePair(PROJECT, dirtyPair);
+    expect(isTaskPairMissingExplanation(dirtyStored)).toBe(true);
+    const projected = buildPairConsoleRow(dirtyStored, { inlineBrief: false });
+    expect(projected.task.pair?.flags).toEqual(['blocked']);
+    expect(projected.task.pair?.waitingReason).toBeUndefined();
+
+    await automation.reconcileSuspensions();
+    const healed = store.getPair(PROJECT, 'HIST_DIRTY')!.state;
+    expect(healed.flags).toEqual(['blocked']);
+    expect(healed.capacityWaitReason).toBeUndefined();
   });
 });

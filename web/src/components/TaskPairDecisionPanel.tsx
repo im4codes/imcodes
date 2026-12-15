@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
-import { TASK_PAIR_TERMINAL_STATUSES } from '@shared/task-pair.js';
+import { isTaskPairWaitingForCapacity, TASK_PAIR_TERMINAL_STATUSES } from '@shared/task-pair.js';
 import { formatTaskPairDependencyTasks, type TaskPairTitleLookup } from '@shared/task-pair-display.js';
 import { readPairScheduling, taskPairWaitKind } from '@shared/task-pair-suspension.js';
 import {
@@ -39,7 +39,7 @@ export function resolveDecisionCategory(
   if (wait === 'paused') {
     return 'paused';
   }
-  if (pair.flags?.some((flag) => flag === 'waiting_for_capacity' || flag === 'needs_auditor')) {
+  if (isTaskPairWaitingForCapacity(pair)) {
     return 'waiting_capacity';
   }
   if (pair.blockedNote?.trim()) {
@@ -169,7 +169,7 @@ function DecisionPanel({ taskId, pair, context, readOnly, taskTitles, initialRec
   const hasNewBlocker = !!(
     pair.blockedNote?.trim()
     || hasBlockingWait
-    || pair.flags?.some((flag) => flag === 'waiting_for_capacity' || flag === 'needs_auditor')
+    || isTaskPairWaitingForCapacity(pair)
     || pair.status === 'awaiting_brain_decision'
     || pair.status === 'passed'
   );
@@ -260,7 +260,9 @@ function DecisionPanel({ taskId, pair, context, readOnly, taskTitles, initialRec
     }
     case 'legacy_unknown':
     default: {
-      reason = (resolved && !hasNewBlocker && (question?.question?.trim() || question?.summary?.trim())) || pair.waitingReason?.trim() || '';
+      reason = (resolved && !hasNewBlocker && (question?.question?.trim() || question?.summary?.trim()))
+        || (isTaskPairWaitingForCapacity(pair) ? pair.waitingReason?.trim() : '')
+        || '';
       if (resolved && !hasNewBlocker && question?.author) {
         responsible = t('taskPair.decision.responsible_executor', { name: question.author });
       }

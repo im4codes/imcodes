@@ -42,13 +42,14 @@ import {
   TASK_PAIR_SILENCE_LIMIT,
   TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION,
   compareQueuedTaskPairs,
+  clearTaskPairCapacityFlags,
   isTerminalTaskPairStatus,
   taskPairSideToAct,
   type TaskPairFlag,
   type TaskPairIntent,
   type TaskPairState,
 } from '../../../shared/task-pair.js';
-import { getTaskPairStore, type StoredTaskPair, type TaskPairLiveness } from './store.js';
+import { TaskPairWriteConflictError, getTaskPairStore, type StoredTaskPair, type TaskPairLiveness } from './store.js';
 import { emitSchedulingTimelineEvent } from './suspension.js';
 import { taskPairDecisionRevision, isTaskPairMissingExplanation, taskPairMissingExplanationKey } from './decision-context.js';
 import { isPairsEngineProject, projectBrainSession, projectOfSession, resolveTaskPairMaxConcurrency } from './engine.js';
@@ -348,6 +349,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
     const queues = new Set<string>();
     for (const original of store.listActivePairsShared()) {
       if (this.#suspensionStopped) return;
+      this.#healStaleCapacityFlags(original.project, original.state.taskId);
       if (!original.state.scheduling) continue;
       let stored = store.getPair(original.project, original.state.taskId) ?? original;
       let s = stored.state.scheduling;
@@ -1622,21 +1624,11 @@ export class TaskPairAutomation implements TaskPairScheduler {
     if (stored.state.scheduling?.resumedAt && now - stored.state.scheduling.resumedAt < this.#intervalMs) return;
     let pair = stored.state;
     const store = getTaskPairStore();
-    // Owner report (tsk_cd_limit_failover addendum): needs_auditor must never
-    // be kept once a real auditor is actually assigned, whatever set it stale
-    // (a race with the pick that filled the role, an import, ...). Self-heal
-    // rather than let the generic "no auditor" text spam Brain forever. Not
-    // when the auditor is itself rate/capacity limited: it is real but
-    // unavailable, and needs_auditor may legitimately still describe a failed
-    // replacement attempt for it.
-    if (
-      pair.flags.includes('needs_auditor') && pair.auditor && pair.auditor !== TASK_PAIR_NO_AUDITOR
-      && !this.#rateLimited(pair.auditor) && !this.#capacityLimited(pair.auditor)
-    ) {
-      pair = { ...pair, flags: pair.flags.filter((flag) => flag !== 'needs_auditor'), updatedAt: now };
-      stored = store.savePair(stored.project, pair, { expectedRevision: stored.revision });
-      pair = stored.state;
-    }
+    // Owner report (tsk_cd_limit_failover addendum) + capacity flag self-heal:
+    // clear stale capacity/provider wait flags and `needs_auditor` once healthy
+    // roles are assigned or the pair is no longer queued.
+    stored = this.#healStaleCapacityFlags(stored.project, pair.taskId) ?? stored;
+    pair = stored.state;
     const side = taskPairSideToAct(pair);
     const liveness: TaskPairLiveness = { ...stored.liveness, notified: [...stored.liveness.notified] };
     const previousTick = liveness.lastTickAt;
@@ -2068,25 +2060,23 @@ export class TaskPairAutomation implements TaskPairScheduler {
       return false;
     }
     const previousAuditor = pair.auditor;
+    const auditorPool = this.#poolOf(pair.brain, next);
     const result = taskPairService.applyMarker({
       project,
       writer: 'daemon',
-      marker: { verb: 'REASSIGN', knownVerb: 'REASSIGN', taskId, attrs: { auditor: next } },
+      marker: {
+        verb: 'REASSIGN',
+        knownVerb: 'REASSIGN',
+        taskId,
+        attrs: { auditor: next, ...(auditorPool ? { auditorpool: auditorPool } : {}) },
+      },
       source: 'heartbeat',
       now: this.#now(),
       eventId: `heartbeat:${project}:${taskId}:reassign:${next}:${this.#now()}`,
     });
-    const updatedStored = store.getPair(project, taskId);
+    const updatedStored = this.#healStaleCapacityFlags(project, taskId) ?? store.getPair(project, taskId);
     const updated = updatedStored?.state;
     if (!updated || !result.pair) return false;
-    const auditorPool = this.#poolOf(updated.brain, next);
-    if (auditorPool || updated.flags.includes('waiting_for_capacity') || updated.flags.includes('all_providers_limited')) {
-      store.savePair(project, {
-        ...updated,
-        ...(auditorPool ? { auditorPool } : {}),
-        flags: updated.flags.filter((flag) => flag !== 'waiting_for_capacity' && flag !== 'all_providers_limited'),
-      }, { expectedRevision: updatedStored?.revision });
-    }
     await sendTaskPairMessage(next, taskId, 'handoff', buildAuditorHandoffMessage(updated), undefined, [{ project, taskId: updated.taskId, epoch: updated.scheduling?.epoch ?? 0 }]);
     if (updated.executor) await sendTaskPairMessage(updated.executor, taskId, 'resend', buildExecutorResendMessage(updated, previousAuditor), undefined, [{ project, taskId: updated.taskId, epoch: updated.scheduling?.epoch ?? 0 }]);
     const defaultNote = this.#defaultSelectionNote(updated.brain, [{ session: next, named: !!requestedModel }]);
@@ -2133,25 +2123,23 @@ export class TaskPairAutomation implements TaskPairScheduler {
       return false;
     }
     const previousExecutor = pair.executor;
+    const executorPool = this.#poolOf(pair.brain, next);
     const result = taskPairService.applyMarker({
       project,
       writer: 'daemon',
-      marker: { verb: 'REASSIGN', knownVerb: 'REASSIGN', taskId, attrs: { executor: next } },
+      marker: {
+        verb: 'REASSIGN',
+        knownVerb: 'REASSIGN',
+        taskId,
+        attrs: { executor: next, ...(executorPool ? { executorpool: executorPool } : {}) },
+      },
       source: 'heartbeat',
       now: this.#now(),
       eventId: `heartbeat:${project}:${taskId}:reassign-executor:${next}:${this.#now()}`,
     });
-    const updatedStored = store.getPair(project, taskId);
+    const updatedStored = this.#healStaleCapacityFlags(project, taskId) ?? store.getPair(project, taskId);
     const updated = updatedStored?.state;
     if (!updated || !result.pair) return false;
-    const executorPool = this.#poolOf(updated.brain, next);
-    if (executorPool || updated.flags.includes('all_providers_limited')) {
-      store.savePair(project, {
-        ...updated,
-        ...(executorPool ? { executorPool } : {}),
-        flags: updated.flags.filter((flag) => flag !== 'all_providers_limited'),
-      }, { expectedRevision: updatedStored?.revision });
-    }
     await sendTaskPairMessage(next, taskId, 'executor-handoff', buildExecutorHandoffMessage(updated, previousExecutor, reason), undefined, [{ project, taskId: updated.taskId, epoch: updated.scheduling?.epoch ?? 0 }]);
     await sendTaskPairMessage(updated.brain, taskId, 'brain-line-reassign', buildBrainLine(updated, `executor ${previousExecutor ?? '(none)'} → ${next}: ${reason}.`), undefined, [{ project, taskId: updated.taskId, epoch: updated.scheduling?.epoch ?? 0 }]);
     return true;
@@ -2216,10 +2204,60 @@ export class TaskPairAutomation implements TaskPairScheduler {
     await taskPairService.briefParticipants(project, taskId);
   }
 
+  #healStaleCapacityFlags(project: string, taskId: string): StoredTaskPair | undefined {
+    const store = getTaskPairStore();
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const stored = store.getPair(project, taskId);
+      if (!stored) return undefined;
+      const pair = stored.state;
+      const isTerminal = isTerminalTaskPairStatus(pair.status);
+      const hasHealthyExecutor = Boolean(
+        pair.executor && !this.#rateLimited(pair.executor) && !this.#capacityLimited(pair.executor),
+      );
+      const hasHealthyAuditor = pair.auditor === TASK_PAIR_NO_AUDITOR
+        || (Boolean(pair.auditor) && !this.#rateLimited(pair.auditor!) && !this.#capacityLimited(pair.auditor!));
+      const inAuditWithoutAuditor = pair.status === 'in_audit' && !pair.auditor;
+      const clearQueuedWait = isTerminal || (pair.status !== 'queued' && !inAuditWithoutAuditor);
+      const clearNoPool = isTerminal || (pair.status !== 'queued' && Boolean(pair.executor) && Boolean(pair.auditor));
+      const clearAuditorFlags = isTerminal || hasHealthyAuditor;
+      const clearAllProvidersLimited = isTerminal || (hasHealthyExecutor && hasHealthyAuditor);
+
+      const next: TaskPairState = { ...pair, flags: [...pair.flags], updatedAt: this.#now() };
+      let changed = false;
+      if (clearQueuedWait && clearAuditorFlags && clearNoPool && clearAllProvidersLimited) {
+        changed = clearTaskPairCapacityFlags(next, { includeAuditor: true });
+      } else {
+        if (clearQueuedWait && next.capacityWaitReason !== undefined) {
+          delete next.capacityWaitReason;
+          changed = true;
+        }
+        const filtered = next.flags.filter((flag) => {
+          if (flag === 'waiting_for_capacity' && clearQueuedWait) return false;
+          if (flag === 'no_pool_configured' && clearNoPool) return false;
+          if ((flag === 'needs_auditor' || flag === 'auditor_capacity_hold') && clearAuditorFlags) return false;
+          if (flag === 'all_providers_limited' && clearAllProvidersLimited) return false;
+          return true;
+        });
+        if (filtered.length !== next.flags.length) {
+          next.flags = filtered;
+          changed = true;
+        }
+      }
+      if (!changed) return stored;
+      try {
+        return store.savePair(project, next, { expectedRevision: stored.revision });
+      } catch (error) {
+        if (error instanceof TaskPairWriteConflictError && attempt < 2) continue;
+        throw error;
+      }
+    }
+    return store.getPair(project, taskId);
+  }
+
   #flagOnce(project: string, taskId: string, flag: TaskPairFlag, detail?: string): void {
     const store = getTaskPairStore();
     const stored = store.getPair(project, taskId);
-    if (!stored || stored.state.flags.includes(flag)) return;
+    if (!stored || isTerminalTaskPairStatus(stored.state.status) || stored.state.flags.includes(flag)) return;
     const state = { ...stored.state, flags: [...stored.state.flags, flag], updatedAt: this.#now() };
     store.savePair(project, state, { expectedRevision: stored.revision });
     this.#queueNotice(state, flag, detail);
@@ -2235,7 +2273,10 @@ export class TaskPairAutomation implements TaskPairScheduler {
   #flagQuiet(project: string, taskId: string, flag: TaskPairFlag, detail?: string): void {
     const store = getTaskPairStore();
     const stored = store.getPair(project, taskId);
-    if (!stored) return;
+    if (!stored || isTerminalTaskPairStatus(stored.state.status)) return;
+    if (flag === 'waiting_for_capacity' && stored.state.status !== 'queued' && !(stored.state.status === 'in_audit' && !stored.state.auditor)) {
+      return;
+    }
     const hasFlag = stored.state.flags.includes(flag);
     const nextReason = flag === 'waiting_for_capacity' && detail !== undefined ? detail : stored.state.capacityWaitReason;
     if (hasFlag && nextReason === stored.state.capacityWaitReason) return;
@@ -2388,6 +2429,11 @@ export class TaskPairAutomation implements TaskPairScheduler {
     const store = getTaskPairStore();
     const max = resolveTaskPairMaxConcurrency(brain);
     const pairs = store.listActivePairs(project).filter((pair) => pair.state.brain === brain);
+    for (const active of pairs) {
+      if (active.state.status !== 'queued') {
+        this.#healStaleCapacityFlags(project, active.state.taskId);
+      }
+    }
     let open = pairs.filter((pair) => this.#occupiesSlot(pair)).length;
     const queued = pairs.filter((pair) => pair.state.status === 'queued' && !isTaskPairSuspended(pair.state)).sort(compareQueuedTaskPairs);
     for (const stored of queued) {
@@ -2458,26 +2504,32 @@ export class TaskPairAutomation implements TaskPairScheduler {
         this.#logQueueSkip(project, pair, 'no execution pool configured');
         continue;
       }
-      if (!pair.executor || !pair.auditor) {
-        this.#flagQuiet(project, pair.taskId, 'waiting_for_capacity');
-      }
       const expected = store.getPair(project, pair.taskId);
       if (!expected || expected.state.brain !== brain || expected.state.status !== 'queued' || isTaskPairSuspended(expected.state)) continue;
       pair = expected.state;
+      let expectedRevision = expected.revision;
       const pool = pair.executorPool === 'economy' ? 'economy' as const : 'primary' as const;
       const executorExclude = new Set<string>([brain, ...(pair.auditor && pair.auditor !== TASK_PAIR_NO_AUDITOR ? [pair.auditor] : [])]);
-      const executor = pair.executor
-        ?? this.#pick({ brain, role: 'executor', pool, exclude: executorExclude, project, requestedModel: pair.executorModel, exceptTaskId: pair.taskId, dependsOn: pair.scheduling?.dependsOn })
-        ?? await this.#queueProvision({ brain, role: 'executor', pool, exclude: executorExclude, project, taskId: pair.taskId, requestedModel: pair.executorModel, dependsOn: pair.scheduling?.dependsOn });
-      if (!this.#scheduleStillCurrent(project, pair) || store.getPair(project, pair.taskId)?.revision !== expected?.revision) continue;
+      let executor = pair.executor
+        ?? this.#pick({ brain, role: 'executor', pool, exclude: executorExclude, project, requestedModel: pair.executorModel, exceptTaskId: pair.taskId, dependsOn: pair.scheduling?.dependsOn });
+      if (!executor) {
+        this.#flagQuiet(project, pair.taskId, 'waiting_for_capacity');
+        expectedRevision = store.getPair(project, pair.taskId)?.revision ?? expectedRevision;
+        executor = await this.#queueProvision({ brain, role: 'executor', pool, exclude: executorExclude, project, taskId: pair.taskId, requestedModel: pair.executorModel, dependsOn: pair.scheduling?.dependsOn });
+      }
+      if (!this.#scheduleStillCurrent(project, pair) || store.getPair(project, pair.taskId)?.revision !== expectedRevision) continue;
       const auditorExclude = executor ? new Set<string>([brain, executor]) : new Set<string>([brain]);
       const auditorAvoidFamily = executor ? providerFamilyOfSession(executor) : undefined;
-      const auditor = pair.auditor
-        ?? (executor
-          ? this.#pick({ brain, role: 'auditor', pool: 'primary', exclude: auditorExclude, project, requestedModel: pair.auditorModel, avoidProviderFamily: auditorAvoidFamily, exceptTaskId: pair.taskId, dependsOn: pair.scheduling?.dependsOn })
-            ?? await this.#queueProvision({ brain, role: 'auditor', pool: 'primary', exclude: auditorExclude, project, taskId: pair.taskId, requestedModel: pair.auditorModel, avoidProviderFamily: auditorAvoidFamily, dependsOn: pair.scheduling?.dependsOn })
-          : undefined);
-      if (!this.#scheduleStillCurrent(project, pair) || store.getPair(project, pair.taskId)?.revision !== expected?.revision) continue;
+      let auditor = pair.auditor;
+      if (!auditor && executor) {
+        auditor = this.#pick({ brain, role: 'auditor', pool: 'primary', exclude: auditorExclude, project, requestedModel: pair.auditorModel, avoidProviderFamily: auditorAvoidFamily, exceptTaskId: pair.taskId, dependsOn: pair.scheduling?.dependsOn });
+        if (!auditor) {
+          this.#flagQuiet(project, pair.taskId, 'waiting_for_capacity');
+          expectedRevision = store.getPair(project, pair.taskId)?.revision ?? expectedRevision;
+          auditor = await this.#queueProvision({ brain, role: 'auditor', pool: 'primary', exclude: auditorExclude, project, taskId: pair.taskId, requestedModel: pair.auditorModel, avoidProviderFamily: auditorAvoidFamily, dependsOn: pair.scheduling?.dependsOn });
+        }
+      }
+      if (!this.#scheduleStillCurrent(project, pair) || store.getPair(project, pair.taskId)?.revision !== expectedRevision) continue;
       if (!executor || !auditor || executor === auditor) {
         // No per-pair notice here (owner correction): a queue miss is common
         // and self-resolving as soon as a matching session frees up or is
@@ -2497,7 +2549,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
         this.#logQueueSkip(project, pair, detail);
         continue;
       }
-      if (!this.#scheduleStillCurrent(project, pair) || store.getPair(project, pair.taskId)?.revision !== expected?.revision) continue;
+      if (!this.#scheduleStillCurrent(project, pair) || store.getPair(project, pair.taskId)?.revision !== expectedRevision) continue;
       const result = taskPairService.applyMarker({
         project,
         writer: 'daemon',
@@ -2506,11 +2558,10 @@ export class TaskPairAutomation implements TaskPairScheduler {
         now: this.#now(),
         eventId: `queue:${project}:${pair.taskId}:dispatch:${this.#now()}`,
       });
-      const dispatchedStored = store.getPair(project, pair.taskId);
+      const dispatchedStored = this.#healStaleCapacityFlags(project, pair.taskId) ?? store.getPair(project, pair.taskId);
       const dispatched = dispatchedStored?.state;
       if (!dispatched || !result.pair) continue;
-      const cleaned = { ...dispatched, flags: dispatched.flags.filter((flag) => flag !== 'waiting_for_capacity' && flag !== 'no_pool_configured'), capacityWaitReason: undefined };
-      store.savePair(project, cleaned, { expectedRevision: dispatchedStored?.revision });
+      const cleaned = dispatched;
       open += 1;
       if (pair.brief !== undefined) {
         // The executor's worktree exists before the brief that names it is sent.

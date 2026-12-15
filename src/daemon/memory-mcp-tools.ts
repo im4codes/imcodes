@@ -296,7 +296,7 @@ import { supervisionCallerParticipates } from './supervision-mcp-tools.js';
 import { getTaskPairStore } from './task-pairs/store.js';
 import { captureTaskPairCallerAuthority } from './task-pairs/service.js';
 import type { StoredTaskPair, TaskPairEventRecord } from './task-pairs/store.js';
-import { compareQueuedTaskPairs, type TaskPairState } from '../../shared/task-pair.js';
+import { compareQueuedTaskPairs, filterVisibleTaskPairFlags, isTaskPairWaitingForCapacity, type TaskPairState } from '../../shared/task-pair.js';
 import { getCallbackTaskStore, type CallbackTaskStore } from './callback-task-store.js';
 import {
   CALLBACK_MAX_METADATA_BYTES,
@@ -2919,7 +2919,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       queuedAt: state.createdAt,
       startedAt: state.status === 'queued' ? null : (state.startedAt ?? state.createdAt),
       updatedAt: state.updatedAt,
-      flags: state.flags,
+      flags: filterVisibleTaskPairFlags(state),
       brief: state.brief ?? null,
       // What Brain asked for (auto when it left the choice to the daemon) and what exists on disk now.
       workspace: {
@@ -2928,7 +2928,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         path: state.workspace && state.workspace.status !== 'removed' ? state.workspace.path : null,
         status: state.workspace?.status ?? null,
       },
-      waitingReason: state.flags.includes('waiting_for_capacity') ? (state.capacityWaitReason ?? null) : null,
+      waitingReason: isTaskPairWaitingForCapacity(state) ? (state.capacityWaitReason ?? null) : null,
     };
   };
     // Orchestrated path is the production wiring; the legacy `getMemorySources`

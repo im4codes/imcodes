@@ -42,7 +42,7 @@ import {
   type SupervisionTaskConsoleVisibilityInput,
 } from '../supervision-task-console-visibility.js';
 import { ExpandableTaskObjective } from './ExpandableTaskObjective.js';
-import { TASK_PAIR_OPEN_STATUSES, TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION, TASK_PAIR_TERMINAL_STATUSES, type TaskPairStatus } from '@shared/task-pair.js';
+import { filterVisibleTaskPairFlags, TASK_PAIR_OPEN_STATUSES, TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION, TASK_PAIR_TERMINAL_STATUSES, type TaskPairStatus } from '@shared/task-pair.js';
 import { recentTaskPairTimestamp, TASK_PAIR_PANEL_MAX_RECENT_ROWS } from '../task-pair-panel-order.js';
 import { TaskPairBrief } from './TaskPairBrief.js';
 
@@ -93,7 +93,7 @@ export function taskConsoleStateToPairSnapshot(state: SupervisionTaskConsoleRedu
       updatedAt: task.updatedAt,
     };
     const isTerminal = TASK_PAIR_TERMINAL_STATUSES.includes(pair.status);
-    const flags = [...(pair.flags ?? [])];
+    const flags = filterVisibleTaskPairFlags(pair);
     // Historical terminal rows may retain the flags from the last open
     // transition (for example `blocked`/`needs_input`).  Those flags are
     // metadata, not a new lifecycle transition: never apply them to
@@ -283,7 +283,7 @@ function TaskPairConsoleDetails({ pair, taskId }: { pair: SupervisionConsolePair
       {pair.round > 0 && <span>{t('taskPair.round', { round: pair.round })}</span>}
       {pair.lastVerdict && <span>{t(`taskPair.verb.${pair.lastVerdict.toLowerCase()}`)}{counts ? ` · ${counts}` : ''}</span>}
       <span>{t('taskPair.blocking', { levels: pair.blocking.join(',') })}</span>
-      {pair.flags.map((flag) => (
+      {filterVisibleTaskPairFlags(pair).map((flag) => (
         <span key={flag} class={`supervision-task-console-pair-flag flag-${flag}`}>{t(`taskPair.flag.${flag}`)}</span>
       ))}
       {pair.checklist && <span class="supervision-task-console-checklist-progress">{t('taskPair.checklist_progress', { implemented: pair.checklist.implemented, audited: pair.checklist.audited, total: pair.checklist.total })}</span>}

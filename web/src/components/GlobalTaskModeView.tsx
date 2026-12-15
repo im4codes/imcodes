@@ -47,6 +47,7 @@ import {
   taskPairDisplaySessionLabel,
 } from '@shared/task-pair-display.js';
 import { formatLabel } from '../format-label.js';
+import { filterVisibleTaskPairFlags } from '@shared/task-pair.js';
 import { formatModelPresentation } from '../model-label.js';
 import {
   brainKey,
@@ -3471,9 +3472,10 @@ export function GlobalTaskModeView({
       ? (draggingSwipe?.key === key ? draggingSwipe.offset : (revealedSwipeKey === key ? SWIPE_REVEAL_OFFSET_PX : 0))
       : 0;
     const isSwipeDragging = draggingSwipe?.key === key;
-    const flagChipsEl = task.flags.length > 0 ? (
+    const visibleFlags = filterVisibleTaskPairFlags(task);
+    const flagChipsEl = visibleFlags.length > 0 ? (
       <div class="global-task-detail-flags">
-        {task.flags.map((flag) => (
+        {visibleFlags.map((flag) => (
           <span key={flag} class="global-task-flag-chip">
             {t(`taskPair.flag.${flag}`, { defaultValue: flag })}
           </span>

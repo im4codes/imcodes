@@ -2061,6 +2061,84 @@ function removeFlag(pair: TaskPairState, flag: TaskPairFlag): void {
   pair.flags = pair.flags.filter((existing) => existing !== flag);
 }
 
+export interface TaskPairCapacityLike {
+  status: string;
+  flags?: readonly string[];
+  auditor?: string;
+}
+
+/**
+ * Clears transient capacity/provider wait flags and `capacityWaitReason`.
+ * Returns `true` when any flag or wait reason was removed.
+ */
+export function clearTaskPairCapacityFlags(
+  pair: { flags: TaskPairFlag[]; capacityWaitReason?: string },
+  options?: { includeAuditor?: boolean },
+): boolean {
+  let changed = false;
+  if (pair.capacityWaitReason !== undefined) {
+    delete pair.capacityWaitReason;
+    changed = true;
+  }
+  const drop = new Set<TaskPairFlag>([
+    'waiting_for_capacity',
+    'no_pool_configured',
+    'all_providers_limited',
+    'auditor_capacity_hold',
+  ]);
+  if (options?.includeAuditor) {
+    drop.add('needs_auditor');
+  }
+  const nextFlags = pair.flags.filter((flag) => !drop.has(flag));
+  if (nextFlags.length !== pair.flags.length) {
+    pair.flags = nextFlags;
+    changed = true;
+  }
+  return changed;
+}
+
+/**
+ * Shared guard for UI, projection, and daemon prompts: `waiting_for_capacity`
+ * and `no_pool_configured` are valid only while `status === 'queued'` (or while
+ * `in_audit` with no auditor yet assigned), and `needs_auditor` /
+ * `auditor_capacity_hold` only while non-terminal.
+ */
+export function isTaskPairWaitingForCapacity(pair: TaskPairCapacityLike | null | undefined): boolean {
+  if (!pair || isTerminalTaskPairStatus(pair.status as TaskPairStatus)) return false;
+  const flags = pair.flags ?? [];
+  const canHoldQueueWait = pair.status === 'queued' || (pair.status === 'in_audit' && !pair.auditor);
+  if (canHoldQueueWait && (flags.includes('waiting_for_capacity') || flags.includes('no_pool_configured'))) {
+    return true;
+  }
+  return flags.includes('needs_auditor') || flags.includes('auditor_capacity_hold');
+}
+
+/**
+ * Strips status-incompatible capacity/wait flags from surfaced flag lists so
+ * stale flags from older payloads or pre-heal snapshots cannot render on active
+ * or terminal pairs.
+ */
+export function filterVisibleTaskPairFlags<T extends string>(
+  pair: { status: string; flags?: readonly T[]; auditor?: string } | null | undefined,
+): T[] {
+  const flags = pair?.flags ?? [];
+  if (!pair || isTerminalTaskPairStatus(pair.status as TaskPairStatus)) {
+    return flags.filter(
+      (flag) =>
+        flag !== 'waiting_for_capacity'
+        && flag !== 'no_pool_configured'
+        && flag !== 'needs_auditor'
+        && flag !== 'auditor_capacity_hold'
+        && flag !== 'all_providers_limited',
+    );
+  }
+  const canHoldQueueWait = pair.status === 'queued' || (pair.status === 'in_audit' && !pair.auditor);
+  if (!canHoldQueueWait) {
+    return flags.filter((flag) => flag !== 'waiting_for_capacity' && flag !== 'no_pool_configured');
+  }
+  return [...flags];
+}
+
 /**
  * Single transition helper for every queued -> working path. Keeping this in
  * the shared state machine prevents queue drain, STARTED/WORKING markers and
@@ -2070,9 +2148,7 @@ function removeFlag(pair: TaskPairState, flag: TaskPairFlag): void {
 export function markTaskPairStarted(pair: TaskPairState, now: number): void {
   pair.status = 'working';
   pair.startedAt = now;
-  removeFlag(pair, 'waiting_for_capacity');
-  removeFlag(pair, 'no_pool_configured');
-  delete pair.capacityWaitReason;
+  clearTaskPairCapacityFlags(pair, { includeAuditor: Boolean(pair.auditor) });
 }
 
 /**
@@ -2209,14 +2285,19 @@ function setRolesFromAttrs(pair: TaskPairState, attrs: Record<string, string>, i
   }
   if (attrs.executormodel) pair.executorModel = attrs.executormodel;
   if (attrs.executorthinking) pair.executorThinking = attrs.executorthinking;
+  if (attrs.executor) removeFlag(pair, 'all_providers_limited');
   if (attrs.auditor) {
     assignAuditorRole(pair, attrs.auditor, now);
     removeFlag(pair, 'needs_auditor');
+    removeFlag(pair, 'auditor_capacity_hold');
+    removeFlag(pair, 'all_providers_limited');
   }
   if (attrs.auditormodel) pair.auditorModel = attrs.auditormodel;
   if (attrs.auditorthinking) pair.auditorThinking = attrs.auditorthinking;
   if (attrs.title) pair.title = attrs.title;
   if (attrs.pool) pair.executorPool = attrs.pool;
+  if (attrs.executorpool) pair.executorPool = attrs.executorpool;
+  if (attrs.auditorpool) pair.auditorPool = attrs.auditorpool;
   applyWorkspaceAttr(pair, attrs);
   const blocking = parseBlockingAttr(attrs.blocking);
   if (blocking) { pair.blocking = blocking; pair.blockingSource = 'explicit'; }
@@ -2606,6 +2687,8 @@ export function applyTaskPairMarker(
       if (pair.status === 'queued' || terminal) {
         markTaskPairStarted(pair, ctx.now);
         intents.push({ kind: 'slot_changed' });
+      } else {
+        clearTaskPairCapacityFlags(pair, { includeAuditor: Boolean(pair.auditor) });
       }
       return done('dispatched');
     }
@@ -2641,7 +2724,10 @@ export function applyTaskPairMarker(
       if (pair.status === 'in_audit' || pair.status === 'passed' || terminal) unusual = true;
       if (terminal) intents.push({ kind: 'slot_changed' });
       if (startsPair) markTaskPairStarted(pair, ctx.now);
-      else pair.status = 'working';
+      else {
+        pair.status = 'working';
+        clearTaskPairCapacityFlags(pair, { includeAuditor: Boolean(pair.auditor) });
+      }
       return done('status');
     }
     case 'READY_FOR_AUDIT': {
@@ -2699,6 +2785,7 @@ export function applyTaskPairMarker(
       }
       resetCaps(pair);
       removeFlag(pair, 'executor_silent');
+      clearTaskPairCapacityFlags(pair, { includeAuditor: Boolean(pair.auditor) });
       if (!pair.auditor) {
         addFlag(pair, 'needs_auditor');
         intents.push({ kind: 'pick_auditor' });
@@ -2786,6 +2873,7 @@ export function applyTaskPairMarker(
       pair.integrationDismissedAt = undefined;
       resetCaps(pair);
       removeFlag(pair, 'executor_silent');
+      clearTaskPairCapacityFlags(pair, { includeAuditor: Boolean(pair.auditor) });
       intents.push({ kind: 'next_round_notice', ...(note ? { note } : {}) });
       return done('next_round');
     }
@@ -2803,6 +2891,7 @@ export function applyTaskPairMarker(
         applyOutputAttr(pair, attrs);
         if (pair.status !== 'passed' && hasAudit(pair)) addFlag(pair, 'unaudited');
         pair.status = 'done';
+        clearTaskPairCapacityFlags(pair, { includeAuditor: true });
         if (role === 'brain') pair.brainAcceptedAt = ctx.now;
         intents.push({ kind: 'slot_changed' });
         return done('forced');
@@ -2810,6 +2899,7 @@ export function applyTaskPairMarker(
       if (hasAudit(pair) && (role === 'executor' || roleAuthority) && pair.status === 'passed') {
         applyOutputAttr(pair, attrs);
         pair.status = 'done';
+        clearTaskPairCapacityFlags(pair, { includeAuditor: true });
         if (role === 'brain') pair.brainAcceptedAt = ctx.now;
         intents.push({ kind: 'slot_changed' });
         return done('status');
@@ -2817,6 +2907,7 @@ export function applyTaskPairMarker(
       if (!hasAudit(pair) && roleAuthority) {
         applyOutputAttr(pair, attrs);
         pair.status = 'done';
+        clearTaskPairCapacityFlags(pair, { includeAuditor: true });
         if (role === 'brain') pair.brainAcceptedAt = ctx.now;
         intents.push({ kind: 'slot_changed' });
         return done('status');
@@ -2824,6 +2915,7 @@ export function applyTaskPairMarker(
       if (!hasAudit(pair) && role === 'executor' && pair.status !== TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION) {
         applyOutputAttr(pair, attrs);
         pair.status = TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION;
+        clearTaskPairCapacityFlags(pair, { includeAuditor: true });
         return done('reported_to_brain');
       }
       return reject(hasAudit(pair)
@@ -2875,9 +2967,8 @@ export function applyTaskPairMarker(
       // branch below re-queues it (a busy named session re-derives it in the service, an idle one in
       // the queue run this REASSIGN triggers).
       const rolesChanged = attrs.executor !== undefined || attrs.auditor !== undefined;
-      if (rolesChanged) {
-        delete pair.capacityWaitReason;
-        removeFlag(pair, 'waiting_for_capacity');
+      if (rolesChanged || pair.status !== 'queued') {
+        clearTaskPairCapacityFlags(pair, { includeAuditor: Boolean(pair.auditor) });
       }
       if (namedParticipantIsBusy(attrs, ctx.busySessions)) {
         pair.status = 'queued';
@@ -2898,6 +2989,7 @@ export function applyTaskPairMarker(
       if (existing.status === 'done') return dismissIntegration(existing, ctx.now);
       if (terminal) return recorded(existing, false);
       pair.status = 'cancelled';
+      clearTaskPairCapacityFlags(pair, { includeAuditor: true });
       intents.push({ kind: 'slot_changed' });
       return done('status');
     }
@@ -2925,6 +3017,8 @@ function setRolesFromAttrsQueued(pair: TaskPairState, attrs: Record<string, stri
   if (attrs.auditorthinking) pair.auditorThinking = attrs.auditorthinking;
   if (attrs.title) pair.title = attrs.title;
   if (attrs.pool) pair.executorPool = attrs.pool;
+  if (attrs.executorpool) pair.executorPool = attrs.executorpool;
+  if (attrs.auditorpool) pair.auditorPool = attrs.auditorpool;
   if (attrs.urgent !== undefined) pair.urgent = isTrue(attrs.urgent);
   applyWorkspaceAttr(pair, attrs);
   const blocking = parseBlockingAttr(attrs.blocking);
@@ -2978,12 +3072,14 @@ function applyVerdict(
     const wasPassed = pair.status === 'passed';
     pair.status = 'passed';
     pair.passRound = pair.round;
+    clearTaskPairCapacityFlags(pair, { includeAuditor: true });
     if (!wasPassed && pair.executor && pair.executor !== TASK_PAIR_NO_AUDITOR) {
       intents.push({ kind: 'pass_notice', to: pair.executor, counts: verdict.counts });
     }
   } else {
     const wasRework = pair.status === 'rework';
     pair.status = 'rework';
+    clearTaskPairCapacityFlags(pair, { includeAuditor: Boolean(pair.auditor) });
     if (!wasRework && pair.executor) intents.push({ kind: 'rework_notice', to: pair.executor, counts: verdict.counts });
     const turnText = ctx?.turnText;
     const structuredFindings = ctx?.structuredAuditDetails?.findings;
