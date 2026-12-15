@@ -1202,12 +1202,17 @@ bool MfH264Encoder::EnsureVideoProcessorForDeviceLocked(
   if (d3d_device_.Get() == device && d3d_context_.Get() == context &&
       nv12_gpu_pool_ && d3d_vp_src_width_ == source_width &&
       d3d_vp_src_height_ == source_height && d3d_vp_dst_width_ == dst_width &&
-      d3d_vp_dst_height_ == dst_height && (has_real_vp || has_stub_vp)) {
-    if (FAILED(device->GetDeviceRemovedReason()) ||
-        !EnsureD3D11MultithreadProtected(context)) {
-      return false;
+      d3d_vp_dst_height_ == dst_height) {
+    if (has_real_vp) {
+      return true;
     }
-    return true;
+    if (has_stub_vp) {
+      if (FAILED(device->GetDeviceRemovedReason()) ||
+          !EnsureD3D11MultithreadProtected(context)) {
+        return false;
+      }
+      return true;
+    }
   }
 
   auto try_activate_stub = [&]() -> bool {

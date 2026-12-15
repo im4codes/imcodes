@@ -1147,7 +1147,8 @@ class UnreadableD3D11Buffer : public D3D11TextureBufferInterface {
 };
 
 class MockH264Transform final : public IMFTransform,
-                                public IMFMediaEventGenerator {
+                                public IMFMediaEventGenerator,
+                                public ICodecAPI {
  public:
   struct Config {
     bool async = false;
@@ -1160,6 +1161,7 @@ class MockH264Transform final : public IMFTransform,
     bool hold_samples = false;
     bool detach_buffer_on_hold = false;
     bool withhold_need_input_once = false;
+    bool track_codec_api = false;
     int width = 640;
     int height = 360;
     int fps = 30;
@@ -1190,6 +1192,7 @@ class MockH264Transform final : public IMFTransform,
 
   int gpu_inputs() const { return gpu_inputs_; }
   int cpu_inputs() const { return cpu_inputs_; }
+  int force_keyframe_calls() const { return force_keyframe_calls_; }
   int process_output_error_count() const { return process_output_error_count_; }
   int set_d3d_manager_calls() const { return set_d3d_manager_calls_; }
   bool drained_before_destruction() const { return drained_; }
@@ -1205,6 +1208,11 @@ class MockH264Transform final : public IMFTransform,
     }
     if (riid == __uuidof(IMFMediaEventGenerator) && cfg_.async) {
       *ppv = static_cast<IMFMediaEventGenerator*>(this);
+      AddRef();
+      return S_OK;
+    }
+    if (riid == __uuidof(ICodecAPI) && cfg_.track_codec_api) {
+      *ppv = static_cast<ICodecAPI*>(this);
       AddRef();
       return S_OK;
     }
@@ -1413,6 +1421,55 @@ class MockH264Transform final : public IMFTransform,
     return S_OK;
   }
 
+  // ICodecAPI
+  HRESULT STDMETHODCALLTYPE IsSupported(const GUID*) override {
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE IsModifiable(const GUID*) override {
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetParameterRange(const GUID*, VARIANT*, VARIANT*, VARIANT*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE GetParameterValues(const GUID*, VARIANT**, ULONG*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE GetDefaultValue(const GUID*, VARIANT*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE GetValue(const GUID*, VARIANT*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE SetValue(const GUID* api, VARIANT*) override {
+    if (api && *api == CODECAPI_AVEncVideoForceKeyFrame) {
+      ++force_keyframe_calls_;
+      return S_OK;
+    }
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE RegisterForEvent(const GUID*, LONG_PTR) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE UnregisterForEvent(const GUID*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE SetAllDefaults() override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE SetValueWithNotify(const GUID*, VARIANT*, GUID**, ULONG*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE SetAllDefaultsWithNotify(GUID**, ULONG*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE GetAllSettings(IStream*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE SetAllSettings(IStream*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE SetAllSettingsWithNotify(IStream*, GUID**, ULONG*) override {
+    return E_NOTIMPL;
+  }
+
  private:
   void QueueEventInternal(MediaEventType met, HRESULT status) {
     Microsoft::WRL::ComPtr<IMFMediaEvent> ev;
@@ -1430,6 +1487,7 @@ class MockH264Transform final : public IMFTransform,
   int output_ready_ = 0;
   int gpu_inputs_ = 0;
   int cpu_inputs_ = 0;
+  int force_keyframe_calls_ = 0;
   int set_d3d_manager_calls_ = 0;
   int deferred_have_output_polls_ = 0;
   int process_output_error_count_ = 0;
@@ -2392,6 +2450,848 @@ TEST_F(MfH264EncoderTest,
     EXPECT_EQ(mft_bad->gpu_inputs(), 0);
     EXPECT_EQ(mft_bad->cpu_inputs(), 1);
     EXPECT_EQ(enc_bad.Release(), WEBRTC_VIDEO_CODEC_OK);
+  }
+}
+
+class StubVideoProcessorEnumerator final : public ID3D11VideoProcessorEnumerator {
+ public:
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (riid == IID_IUnknown || riid == __uuidof(ID3D11DeviceChild) ||
+        riid == __uuidof(ID3D11VideoProcessorEnumerator)) {
+      *ppv = static_cast<ID3D11VideoProcessorEnumerator*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG n = --refs_;
+    if (n == 0) delete this;
+    return n;
+  }
+  void STDMETHODCALLTYPE GetDevice(ID3D11Device** pp) override {
+    if (pp) *pp = nullptr;
+  }
+  HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE GetVideoProcessorContentDesc(D3D11_VIDEO_PROCESSOR_CONTENT_DESC* p) override {
+    if (!p) return E_POINTER;
+    *p = {};
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE CheckVideoProcessorFormat(DXGI_FORMAT, UINT* pFlags) override {
+    if (!pFlags) return E_POINTER;
+    *pFlags = D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT |
+              D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetVideoProcessorCaps(D3D11_VIDEO_PROCESSOR_CAPS* p) override {
+    if (!p) return E_POINTER;
+    *p = {};
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetVideoProcessorRateConversionCaps(UINT, D3D11_VIDEO_PROCESSOR_RATE_CONVERSION_CAPS*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE GetVideoProcessorCustomRate(UINT, UINT, D3D11_VIDEO_PROCESSOR_CUSTOM_RATE*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE GetVideoProcessorFilterRange(D3D11_VIDEO_PROCESSOR_FILTER, D3D11_VIDEO_PROCESSOR_FILTER_RANGE*) override {
+    return E_NOTIMPL;
+  }
+
+ private:
+  std::atomic<ULONG> refs_{1};
+};
+
+class StubVideoProcessor final : public ID3D11VideoProcessor {
+ public:
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (riid == IID_IUnknown || riid == __uuidof(ID3D11DeviceChild) ||
+        riid == __uuidof(ID3D11VideoProcessor)) {
+      *ppv = static_cast<ID3D11VideoProcessor*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG n = --refs_;
+    if (n == 0) delete this;
+    return n;
+  }
+  void STDMETHODCALLTYPE GetDevice(ID3D11Device** pp) override {
+    if (pp) *pp = nullptr;
+  }
+  HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override {
+    return E_NOTIMPL;
+  }
+  void STDMETHODCALLTYPE GetContentDesc(D3D11_VIDEO_PROCESSOR_CONTENT_DESC* p) override {
+    if (p) *p = {};
+  }
+  void STDMETHODCALLTYPE GetRateConversionCaps(D3D11_VIDEO_PROCESSOR_RATE_CONVERSION_CAPS* p) override {
+    if (p) *p = {};
+  }
+
+ private:
+  std::atomic<ULONG> refs_{1};
+};
+
+class StubVideoProcessorInputView final : public ID3D11VideoProcessorInputView {
+ public:
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (riid == IID_IUnknown || riid == __uuidof(ID3D11DeviceChild) ||
+        riid == __uuidof(ID3D11View) ||
+        riid == __uuidof(ID3D11VideoProcessorInputView)) {
+      *ppv = static_cast<ID3D11VideoProcessorInputView*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG n = --refs_;
+    if (n == 0) delete this;
+    return n;
+  }
+  void STDMETHODCALLTYPE GetDevice(ID3D11Device** pp) override {
+    if (pp) *pp = nullptr;
+  }
+  HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override {
+    return E_NOTIMPL;
+  }
+  void STDMETHODCALLTYPE GetResource(ID3D11Resource** pp) override {
+    if (pp) *pp = nullptr;
+  }
+  void STDMETHODCALLTYPE GetDesc(D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC* p) override {
+    if (p) *p = {};
+  }
+
+ private:
+  std::atomic<ULONG> refs_{1};
+};
+
+class StubVideoProcessorOutputView final : public ID3D11VideoProcessorOutputView {
+ public:
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (riid == IID_IUnknown || riid == __uuidof(ID3D11DeviceChild) ||
+        riid == __uuidof(ID3D11View) ||
+        riid == __uuidof(ID3D11VideoProcessorOutputView)) {
+      *ppv = static_cast<ID3D11VideoProcessorOutputView*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG n = --refs_;
+    if (n == 0) delete this;
+    return n;
+  }
+  void STDMETHODCALLTYPE GetDevice(ID3D11Device** pp) override {
+    if (pp) *pp = nullptr;
+  }
+  HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override {
+    return E_NOTIMPL;
+  }
+  void STDMETHODCALLTYPE GetResource(ID3D11Resource** pp) override {
+    if (pp) *pp = nullptr;
+  }
+  void STDMETHODCALLTYPE GetDesc(D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC* p) override {
+    if (p) *p = {};
+  }
+
+ private:
+  std::atomic<ULONG> refs_{1};
+};
+
+class RecordingRealVpContext final : public ID3D11DeviceContext,
+                                     public ID3D11VideoContext,
+                                     public ID3D11Multithread {
+ public:
+  RecordingRealVpContext() = default;
+
+  int set_multithread_calls() const { return set_multithread_calls_.load(); }
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (riid == IID_IUnknown || riid == __uuidof(ID3D11DeviceContext) ||
+        riid == __uuidof(ID3D11DeviceChild)) {
+      *ppv = static_cast<ID3D11DeviceContext*>(this);
+      AddRef();
+      return S_OK;
+    }
+    if (riid == __uuidof(ID3D11VideoContext)) {
+      *ppv = static_cast<ID3D11VideoContext*>(this);
+      AddRef();
+      return S_OK;
+    }
+    if (riid == __uuidof(ID3D11Multithread)) {
+      *ppv = static_cast<ID3D11Multithread*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG n = --refs_;
+    if (n == 0) delete this;
+    return n;
+  }
+
+  // ID3D11DeviceChild
+  void STDMETHODCALLTYPE GetDevice(ID3D11Device** pp) override {
+    if (pp) *pp = nullptr;
+  }
+  HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override {
+    return E_NOTIMPL;
+  }
+
+  // ID3D11Multithread
+  void STDMETHODCALLTYPE Enter() override {}
+  void STDMETHODCALLTYPE Leave() override {}
+  BOOL STDMETHODCALLTYPE SetMultithreadProtected(BOOL bMTProtect) override {
+    set_multithread_calls_.fetch_add(1);
+    const BOOL prev = mt_protected_;
+    mt_protected_ = bMTProtect;
+    return prev;
+  }
+  BOOL STDMETHODCALLTYPE GetMultithreadProtected() override {
+    return mt_protected_;
+  }
+
+  // ID3D11DeviceContext
+  void STDMETHODCALLTYPE VSSetConstantBuffers(UINT, UINT, ID3D11Buffer* const*) override {}
+  void STDMETHODCALLTYPE PSSetShaderResources(UINT, UINT, ID3D11ShaderResourceView* const*) override {}
+  void STDMETHODCALLTYPE PSSetShader(ID3D11PixelShader*, ID3D11ClassInstance* const*, UINT) override {}
+  void STDMETHODCALLTYPE PSSetSamplers(UINT, UINT, ID3D11SamplerState* const*) override {}
+  void STDMETHODCALLTYPE VSSetShader(ID3D11VertexShader*, ID3D11ClassInstance* const*, UINT) override {}
+  void STDMETHODCALLTYPE DrawIndexed(UINT, UINT, INT) override {}
+  void STDMETHODCALLTYPE Draw(UINT, UINT) override {}
+  HRESULT STDMETHODCALLTYPE Map(ID3D11Resource*, UINT, D3D11_MAP, UINT, D3D11_MAPPED_SUBRESOURCE*) override {
+    return E_NOTIMPL;
+  }
+  void STDMETHODCALLTYPE Unmap(ID3D11Resource*, UINT) override {}
+  void STDMETHODCALLTYPE PSSetConstantBuffers(UINT, UINT, ID3D11Buffer* const*) override {}
+  void STDMETHODCALLTYPE IASetInputLayout(ID3D11InputLayout*) override {}
+  void STDMETHODCALLTYPE IASetVertexBuffers(UINT, UINT, ID3D11Buffer* const*, const UINT*, const UINT*) override {}
+  void STDMETHODCALLTYPE IASetIndexBuffer(ID3D11Buffer*, DXGI_FORMAT, UINT) override {}
+  void STDMETHODCALLTYPE DrawIndexedInstanced(UINT, UINT, UINT, INT, UINT) override {}
+  void STDMETHODCALLTYPE DrawInstanced(UINT, UINT, UINT, UINT) override {}
+  void STDMETHODCALLTYPE GSSetConstantBuffers(UINT, UINT, ID3D11Buffer* const*) override {}
+  void STDMETHODCALLTYPE GSSetShader(ID3D11GeometryShader*, ID3D11ClassInstance* const*, UINT) override {}
+  void STDMETHODCALLTYPE IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY) override {}
+  void STDMETHODCALLTYPE VSSetShaderResources(UINT, UINT, ID3D11ShaderResourceView* const*) override {}
+  void STDMETHODCALLTYPE VSSetSamplers(UINT, UINT, ID3D11SamplerState* const*) override {}
+  void STDMETHODCALLTYPE Begin(ID3D11Asynchronous*) override {}
+  void STDMETHODCALLTYPE End(ID3D11Asynchronous*) override {}
+  HRESULT STDMETHODCALLTYPE GetData(ID3D11Asynchronous*, void*, UINT, UINT) override {
+    return E_NOTIMPL;
+  }
+  void STDMETHODCALLTYPE SetPredication(ID3D11Predicate*, BOOL) override {}
+  void STDMETHODCALLTYPE GSSetShaderResources(UINT, UINT, ID3D11ShaderResourceView* const*) override {}
+  void STDMETHODCALLTYPE GSSetSamplers(UINT, UINT, ID3D11SamplerState* const*) override {}
+  void STDMETHODCALLTYPE OMSetRenderTargets(UINT, ID3D11RenderTargetView* const*, ID3D11DepthStencilView*) override {}
+  void STDMETHODCALLTYPE OMSetRenderTargetsAndUnorderedAccessViews(UINT, ID3D11RenderTargetView* const*, ID3D11DepthStencilView*, UINT, UINT, ID3D11UnorderedAccessView* const*, const UINT*) override {}
+  void STDMETHODCALLTYPE OMSetBlendState(ID3D11BlendState*, const FLOAT[4], UINT) override {}
+  void STDMETHODCALLTYPE OMSetDepthStencilState(ID3D11DepthStencilState*, UINT) override {}
+  void STDMETHODCALLTYPE SOSetTargets(UINT, ID3D11Buffer* const*, const UINT*) override {}
+  void STDMETHODCALLTYPE DrawAuto() override {}
+  void STDMETHODCALLTYPE DrawIndexedInstancedIndirect(ID3D11Buffer*, UINT) override {}
+  void STDMETHODCALLTYPE DrawInstancedIndirect(ID3D11Buffer*, UINT) override {}
+  void STDMETHODCALLTYPE Dispatch(UINT, UINT, UINT) override {}
+  void STDMETHODCALLTYPE DispatchIndirect(ID3D11Buffer*, UINT) override {}
+  void STDMETHODCALLTYPE RSSetState(ID3D11RasterizerState*) override {}
+  void STDMETHODCALLTYPE RSSetViewports(UINT, const D3D11_VIEWPORT*) override {}
+  void STDMETHODCALLTYPE RSSetScissorRects(UINT, const D3D11_RECT*) override {}
+  void STDMETHODCALLTYPE CopySubresourceRegion(ID3D11Resource*, UINT, UINT, UINT, UINT, ID3D11Resource*, UINT, const D3D11_BOX*) override {}
+  void STDMETHODCALLTYPE CopyResource(ID3D11Resource*, ID3D11Resource*) override {}
+  void STDMETHODCALLTYPE UpdateSubresource(ID3D11Resource*, UINT, const D3D11_BOX*, const void*, UINT, UINT) override {}
+  void STDMETHODCALLTYPE CopyStructureCount(ID3D11Buffer*, UINT, ID3D11UnorderedAccessView*) override {}
+  void STDMETHODCALLTYPE ClearRenderTargetView(ID3D11RenderTargetView*, const FLOAT[4]) override {}
+  void STDMETHODCALLTYPE ClearUnorderedAccessViewUint(ID3D11UnorderedAccessView*, const UINT[4]) override {}
+  void STDMETHODCALLTYPE ClearUnorderedAccessViewFloat(ID3D11UnorderedAccessView*, const FLOAT[4]) override {}
+  void STDMETHODCALLTYPE ClearDepthStencilView(ID3D11DepthStencilView*, UINT, FLOAT, UINT8) override {}
+  void STDMETHODCALLTYPE GenerateMips(ID3D11ShaderResourceView*) override {}
+  void STDMETHODCALLTYPE SetResourceMinLOD(ID3D11Resource*, FLOAT) override {}
+  FLOAT STDMETHODCALLTYPE GetResourceMinLOD(ID3D11Resource*) override { return 0.f; }
+  void STDMETHODCALLTYPE ResolveSubresource(ID3D11Resource*, UINT, ID3D11Resource*, UINT, DXGI_FORMAT) override {}
+  void STDMETHODCALLTYPE ExecuteCommandList(ID3D11CommandList*, BOOL) override {}
+  void STDMETHODCALLTYPE HSSetShaderResources(UINT, UINT, ID3D11ShaderResourceView* const*) override {}
+  void STDMETHODCALLTYPE HSSetShader(ID3D11HullShader*, ID3D11ClassInstance* const*, UINT) override {}
+  void STDMETHODCALLTYPE HSSetSamplers(UINT, UINT, ID3D11SamplerState* const*) override {}
+  void STDMETHODCALLTYPE HSSetConstantBuffers(UINT, UINT, ID3D11Buffer* const*) override {}
+  void STDMETHODCALLTYPE DSSetShaderResources(UINT, UINT, ID3D11ShaderResourceView* const*) override {}
+  void STDMETHODCALLTYPE DSSetShader(ID3D11DomainShader*, ID3D11ClassInstance* const*, UINT) override {}
+  void STDMETHODCALLTYPE DSSetSamplers(UINT, UINT, ID3D11SamplerState* const*) override {}
+  void STDMETHODCALLTYPE DSSetConstantBuffers(UINT, UINT, ID3D11Buffer* const*) override {}
+  void STDMETHODCALLTYPE CSSetShaderResources(UINT, UINT, ID3D11ShaderResourceView* const*) override {}
+  void STDMETHODCALLTYPE CSSetUnorderedAccessViews(UINT, UINT, ID3D11UnorderedAccessView* const*, const UINT*) override {}
+  void STDMETHODCALLTYPE CSSetShader(ID3D11ComputeShader*, ID3D11ClassInstance* const*, UINT) override {}
+  void STDMETHODCALLTYPE CSSetSamplers(UINT, UINT, ID3D11SamplerState* const*) override {}
+  void STDMETHODCALLTYPE CSSetConstantBuffers(UINT, UINT, ID3D11Buffer* const*) override {}
+  void STDMETHODCALLTYPE VSGetConstantBuffers(UINT, UINT, ID3D11Buffer**) override {}
+  void STDMETHODCALLTYPE PSGetShaderResources(UINT, UINT, ID3D11ShaderResourceView**) override {}
+  void STDMETHODCALLTYPE PSGetShader(ID3D11PixelShader**, ID3D11ClassInstance**, UINT*) override {}
+  void STDMETHODCALLTYPE PSGetSamplers(UINT, UINT, ID3D11SamplerState**) override {}
+  void STDMETHODCALLTYPE VSGetShader(ID3D11VertexShader**, ID3D11ClassInstance**, UINT*) override {}
+  void STDMETHODCALLTYPE PSGetConstantBuffers(UINT, UINT, ID3D11Buffer**) override {}
+  void STDMETHODCALLTYPE IAGetInputLayout(ID3D11InputLayout**) override {}
+  void STDMETHODCALLTYPE IAGetVertexBuffers(UINT, UINT, ID3D11Buffer**, UINT*, UINT*) override {}
+  void STDMETHODCALLTYPE IAGetIndexBuffer(ID3D11Buffer**, DXGI_FORMAT*, UINT*) override {}
+  void STDMETHODCALLTYPE GSGetConstantBuffers(UINT, UINT, ID3D11Buffer**) override {}
+  void STDMETHODCALLTYPE GSGetShader(ID3D11GeometryShader**, ID3D11ClassInstance**, UINT*) override {}
+  void STDMETHODCALLTYPE IAGetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY*) override {}
+  void STDMETHODCALLTYPE VSGetShaderResources(UINT, UINT, ID3D11ShaderResourceView**) override {}
+  void STDMETHODCALLTYPE VSGetSamplers(UINT, UINT, ID3D11SamplerState**) override {}
+  void STDMETHODCALLTYPE GetPredication(ID3D11Predicate**, BOOL*) override {}
+  void STDMETHODCALLTYPE GSGetShaderResources(UINT, UINT, ID3D11ShaderResourceView**) override {}
+  void STDMETHODCALLTYPE GSGetSamplers(UINT, UINT, ID3D11SamplerState**) override {}
+  void STDMETHODCALLTYPE OMGetRenderTargets(UINT, ID3D11RenderTargetView**, ID3D11DepthStencilView**) override {}
+  void STDMETHODCALLTYPE OMGetRenderTargetsAndUnorderedAccessViews(UINT, ID3D11RenderTargetView**, ID3D11DepthStencilView**, UINT, UINT, ID3D11UnorderedAccessView**) override {}
+  void STDMETHODCALLTYPE OMGetBlendState(ID3D11BlendState**, FLOAT[4], UINT*) override {}
+  void STDMETHODCALLTYPE OMGetDepthStencilState(ID3D11DepthStencilState**, UINT*) override {}
+  void STDMETHODCALLTYPE SOGetTargets(UINT, ID3D11Buffer**) override {}
+  void STDMETHODCALLTYPE RSGetState(ID3D11RasterizerState**) override {}
+  void STDMETHODCALLTYPE RSGetViewports(UINT*, D3D11_VIEWPORT*) override {}
+  void STDMETHODCALLTYPE RSGetScissorRects(UINT*, D3D11_RECT*) override {}
+  void STDMETHODCALLTYPE HSGetShaderResources(UINT, UINT, ID3D11ShaderResourceView**) override {}
+  void STDMETHODCALLTYPE HSGetShader(ID3D11HullShader**, ID3D11ClassInstance**, UINT*) override {}
+  void STDMETHODCALLTYPE HSGetSamplers(UINT, UINT, ID3D11SamplerState**) override {}
+  void STDMETHODCALLTYPE HSGetConstantBuffers(UINT, UINT, ID3D11Buffer**) override {}
+  void STDMETHODCALLTYPE DSGetShaderResources(UINT, UINT, ID3D11ShaderResourceView**) override {}
+  void STDMETHODCALLTYPE DSGetShader(ID3D11DomainShader**, ID3D11ClassInstance**, UINT*) override {}
+  void STDMETHODCALLTYPE DSGetSamplers(UINT, UINT, ID3D11SamplerState**) override {}
+  void STDMETHODCALLTYPE DSGetConstantBuffers(UINT, UINT, ID3D11Buffer**) override {}
+  void STDMETHODCALLTYPE CSGetShaderResources(UINT, UINT, ID3D11ShaderResourceView**) override {}
+  void STDMETHODCALLTYPE CSGetUnorderedAccessViews(UINT, UINT, ID3D11UnorderedAccessView**) override {}
+  void STDMETHODCALLTYPE CSGetShader(ID3D11ComputeShader**, ID3D11ClassInstance**, UINT*) override {}
+  void STDMETHODCALLTYPE CSGetSamplers(UINT, UINT, ID3D11SamplerState**) override {}
+  void STDMETHODCALLTYPE CSGetConstantBuffers(UINT, UINT, ID3D11Buffer**) override {}
+  void STDMETHODCALLTYPE ClearState() override {}
+  void STDMETHODCALLTYPE Flush() override {}
+  D3D11_DEVICE_CONTEXT_TYPE STDMETHODCALLTYPE GetType() override {
+    return D3D11_DEVICE_CONTEXT_IMMEDIATE;
+  }
+  UINT STDMETHODCALLTYPE GetContextFlags() override { return 0; }
+  HRESULT STDMETHODCALLTYPE FinishCommandList(BOOL, ID3D11CommandList**) override {
+    return E_NOTIMPL;
+  }
+
+  // ID3D11VideoContext
+  HRESULT STDMETHODCALLTYPE GetDecoderBuffer(ID3D11VideoDecoder*, D3D11_VIDEO_DECODER_BUFFER_TYPE, UINT*, void**) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE ReleaseDecoderBuffer(ID3D11VideoDecoder*, D3D11_VIDEO_DECODER_BUFFER_TYPE) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE DecoderBeginFrame(ID3D11VideoDecoder*, ID3D11VideoDecoderOutputView*, UINT, const void*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE DecoderEndFrame(ID3D11VideoDecoder*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE SubmitDecoderBuffers(ID3D11VideoDecoder*, UINT, const D3D11_VIDEO_DECODER_BUFFER_DESC*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE DecoderExtension(ID3D11VideoDecoder*, const D3D11_VIDEO_DECODER_EXTENSION*) override {
+    return E_NOTIMPL;
+  }
+  void STDMETHODCALLTYPE VideoProcessorSetOutputTargetRect(ID3D11VideoProcessor*, BOOL, const RECT*) override {}
+  void STDMETHODCALLTYPE VideoProcessorSetOutputBackgroundColor(ID3D11VideoProcessor*, BOOL, const D3D11_VIDEO_COLOR*) override {}
+  void STDMETHODCALLTYPE VideoProcessorSetOutputColorSpace(ID3D11VideoProcessor*, const D3D11_VIDEO_PROCESSOR_COLOR_SPACE*) override {}
+  void STDMETHODCALLTYPE VideoProcessorSetOutputAlphaFillMode(ID3D11VideoProcessor*, D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE, UINT) override {}
+  void STDMETHODCALLTYPE VideoProcessorSetOutputConstriction(ID3D11VideoProcessor*, BOOL, SIZE) override {}
+  void STDMETHODCALLTYPE VideoProcessorSetOutputStereoMode(ID3D11VideoProcessor*, BOOL) override {}
+  HRESULT STDMETHODCALLTYPE VideoProcessorSetOutputExtension(ID3D11VideoProcessor*, const GUID*, UINT, void*) override {
+    return E_NOTIMPL;
+  }
+  void STDMETHODCALLTYPE VideoProcessorGetOutputTargetRect(ID3D11VideoProcessor*, BOOL*, RECT*) override {}
+  void STDMETHODCALLTYPE VideoProcessorGetOutputBackgroundColor(ID3D11VideoProcessor*, BOOL*, D3D11_VIDEO_COLOR*) override {}
+  void STDMETHODCALLTYPE VideoProcessorGetOutputColorSpace(ID3D11VideoProcessor*, D3D11_VIDEO_PROCESSOR_COLOR_SPACE*) override {}
+  void STDMETHODCALLTYPE VideoProcessorGetOutputAlphaFillMode(ID3D11VideoProcessor*, D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE*, UINT*) override {}
+  void STDMETHODCALLTYPE VideoProcessorGetOutputConstriction(ID3D11VideoProcessor*, BOOL*, SIZE*) override {}
+  void STDMETHODCALLTYPE VideoProcessorGetOutputStereoMode(ID3D11VideoProcessor*, BOOL*) override {}
+  HRESULT STDMETHODCALLTYPE VideoProcessorGetOutputExtension(ID3D11VideoProcessor*, const GUID*, UINT, void*) override {
+    return E_NOTIMPL;
+  }
+  void STDMETHODCALLTYPE VideoProcessorSetStreamFrameFormat(ID3D11VideoProcessor*, UINT, D3D11_VIDEO_FRAME_FORMAT) override {}
+  void STDMETHODCALLTYPE VideoProcessorSetStreamColorSpace(ID3D11VideoProcessor*, UINT, const D3D11_VIDEO_PROCESSOR_COLOR_SPACE*) override {}
+  void STDMETHODCALLTYPE VideoProcessorSetStreamOutputRate(ID3D11VideoProcessor*, UINT, D3D11_VIDEO_PROCESSOR_OUTPUT_RATE, BOOL, const DXGI_RATIONAL*) override {}
+  void STDMETHODCALLTYPE VideoProcessorSetStreamSourceRect(ID3D11VideoProcessor*, UINT, BOOL, const RECT*) override {}
+  void STDMETHODCALLTYPE VideoProcessorSetStreamDestRect(ID3D11VideoProcessor*, UINT, BOOL, const RECT*) override {}
+  void STDMETHODCALLTYPE VideoProcessorSetStreamAlpha(ID3D11VideoProcessor*, UINT, BOOL, FLOAT) override {}
+  void STDMETHODCALLTYPE VideoProcessorSetStreamPalette(ID3D11VideoProcessor*, UINT, UINT, const UINT*) override {}
+  void STDMETHODCALLTYPE VideoProcessorSetStreamPixelAspectRatio(ID3D11VideoProcessor*, UINT, BOOL, const DXGI_RATIONAL*, const DXGI_RATIONAL*) override {}
+  void STDMETHODCALLTYPE VideoProcessorSetStreamLumaKey(ID3D11VideoProcessor*, UINT, BOOL, FLOAT, FLOAT) override {}
+  void STDMETHODCALLTYPE VideoProcessorSetStreamStereoFormat(ID3D11VideoProcessor*, UINT, BOOL, D3D11_VIDEO_PROCESSOR_STEREO_FORMAT, BOOL, BOOL, D3D11_VIDEO_PROCESSOR_STEREO_FLIP_MODE, int) override {}
+  void STDMETHODCALLTYPE VideoProcessorSetStreamAutoProcessingMode(ID3D11VideoProcessor*, UINT, BOOL) override {}
+  void STDMETHODCALLTYPE VideoProcessorSetStreamFilter(ID3D11VideoProcessor*, UINT, D3D11_VIDEO_PROCESSOR_FILTER, BOOL, int) override {}
+  HRESULT STDMETHODCALLTYPE VideoProcessorSetStreamExtension(ID3D11VideoProcessor*, UINT, const GUID*, UINT, void*) override {
+    return E_NOTIMPL;
+  }
+  void STDMETHODCALLTYPE VideoProcessorGetStreamFrameFormat(ID3D11VideoProcessor*, UINT, D3D11_VIDEO_FRAME_FORMAT*) override {}
+  void STDMETHODCALLTYPE VideoProcessorGetStreamColorSpace(ID3D11VideoProcessor*, UINT, D3D11_VIDEO_PROCESSOR_COLOR_SPACE*) override {}
+  void STDMETHODCALLTYPE VideoProcessorGetStreamOutputRate(ID3D11VideoProcessor*, UINT, D3D11_VIDEO_PROCESSOR_OUTPUT_RATE*, BOOL*, DXGI_RATIONAL*) override {}
+  void STDMETHODCALLTYPE VideoProcessorGetStreamSourceRect(ID3D11VideoProcessor*, UINT, BOOL*, RECT*) override {}
+  void STDMETHODCALLTYPE VideoProcessorGetStreamDestRect(ID3D11VideoProcessor*, UINT, BOOL*, RECT*) override {}
+  void STDMETHODCALLTYPE VideoProcessorGetStreamAlpha(ID3D11VideoProcessor*, UINT, BOOL*, FLOAT*) override {}
+  void STDMETHODCALLTYPE VideoProcessorGetStreamPalette(ID3D11VideoProcessor*, UINT, UINT, UINT*) override {}
+  void STDMETHODCALLTYPE VideoProcessorGetStreamPixelAspectRatio(ID3D11VideoProcessor*, UINT, BOOL*, DXGI_RATIONAL*, DXGI_RATIONAL*) override {}
+  void STDMETHODCALLTYPE VideoProcessorGetStreamLumaKey(ID3D11VideoProcessor*, UINT, BOOL*, FLOAT*, FLOAT*) override {}
+  void STDMETHODCALLTYPE VideoProcessorGetStreamStereoFormat(ID3D11VideoProcessor*, UINT, BOOL*, D3D11_VIDEO_PROCESSOR_STEREO_FORMAT*, BOOL*, BOOL*, D3D11_VIDEO_PROCESSOR_STEREO_FLIP_MODE*, int*) override {}
+  void STDMETHODCALLTYPE VideoProcessorGetStreamAutoProcessingMode(ID3D11VideoProcessor*, UINT, BOOL*) override {}
+  void STDMETHODCALLTYPE VideoProcessorGetStreamFilter(ID3D11VideoProcessor*, UINT, D3D11_VIDEO_PROCESSOR_FILTER, BOOL*, int*) override {}
+  HRESULT STDMETHODCALLTYPE VideoProcessorGetStreamExtension(ID3D11VideoProcessor*, UINT, const GUID*, UINT, void*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE VideoProcessorBlt(ID3D11VideoProcessor*, ID3D11VideoProcessorOutputView*, UINT, UINT, const D3D11_VIDEO_PROCESSOR_STREAM*) override {
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE NegotiateCryptoSessionKeyExchange(ID3D11CryptoSession*, UINT, void*) override {
+    return E_NOTIMPL;
+  }
+  void STDMETHODCALLTYPE EncryptionBlt(ID3D11CryptoSession*, ID3D11Texture2D*, ID3D11Texture2D*, UINT, void*) override {}
+  void STDMETHODCALLTYPE DecryptionBlt(ID3D11CryptoSession*, ID3D11Texture2D*, ID3D11Texture2D*, D3D11_ENCRYPTED_BLOCK_INFO*, UINT, const void*, UINT, void*) override {}
+  void STDMETHODCALLTYPE StartSessionKeyRefresh(ID3D11CryptoSession*, UINT, void*) override {}
+  void STDMETHODCALLTYPE FinishSessionKeyRefresh(ID3D11CryptoSession*) override {}
+  HRESULT STDMETHODCALLTYPE GetEncryptionBltKey(ID3D11CryptoSession*, UINT, void*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE NegotiateAuthenticatedChannelKeyExchange(ID3D11AuthenticatedChannel*, UINT, void*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE QueryAuthenticatedChannel(ID3D11AuthenticatedChannel*, UINT, const void*, UINT, void*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE ConfigureAuthenticatedChannel(ID3D11AuthenticatedChannel*, UINT, const void*, D3D11_AUTHENTICATED_CONFIGURE_OUTPUT*) override {
+    return E_NOTIMPL;
+  }
+  void STDMETHODCALLTYPE VideoProcessorSetStreamRotation(ID3D11VideoProcessor*, UINT, BOOL, D3D11_VIDEO_PROCESSOR_ROTATION) override {}
+  void STDMETHODCALLTYPE VideoProcessorGetStreamRotation(ID3D11VideoProcessor*, UINT, BOOL*, D3D11_VIDEO_PROCESSOR_ROTATION*) override {}
+
+ private:
+  BOOL mt_protected_ = TRUE;
+  std::atomic<int> set_multithread_calls_{0};
+  std::atomic<ULONG> refs_{1};
+};
+
+class RecordingRealVpDevice final : public ID3D11Device,
+                                    public ID3D11VideoDevice {
+ public:
+  RecordingRealVpDevice(Microsoft::WRL::ComPtr<ID3D11Device> inner,
+                        Microsoft::WRL::ComPtr<RecordingRealVpContext> ctx)
+      : inner_(std::move(inner)), ctx_(std::move(ctx)) {}
+
+  void fail_device_removed_on_or_after(int call_index) {
+    fail_from_call_.store(call_index);
+  }
+  int device_removed_calls() const { return device_removed_calls_.load(); }
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (riid == IID_IUnknown || riid == __uuidof(ID3D11Device)) {
+      *ppv = static_cast<ID3D11Device*>(this);
+      AddRef();
+      return S_OK;
+    }
+    if (riid == __uuidof(ID3D11VideoDevice)) {
+      *ppv = static_cast<ID3D11VideoDevice*>(this);
+      AddRef();
+      return S_OK;
+    }
+    return inner_->QueryInterface(riid, ppv);
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG n = --refs_;
+    if (n == 0) delete this;
+    return n;
+  }
+
+  // ID3D11Device
+  HRESULT STDMETHODCALLTYPE CreateBuffer(const D3D11_BUFFER_DESC* d, const D3D11_SUBRESOURCE_DATA* s, ID3D11Buffer** out) override {
+    return inner_->CreateBuffer(d, s, out);
+  }
+  HRESULT STDMETHODCALLTYPE CreateTexture1D(const D3D11_TEXTURE1D_DESC* d, const D3D11_SUBRESOURCE_DATA* s, ID3D11Texture1D** out) override {
+    return inner_->CreateTexture1D(d, s, out);
+  }
+  HRESULT STDMETHODCALLTYPE CreateTexture2D(const D3D11_TEXTURE2D_DESC* d, const D3D11_SUBRESOURCE_DATA* s, ID3D11Texture2D** out) override {
+    HRESULT hr = inner_->CreateTexture2D(d, s, out);
+    if (FAILED(hr) && d && d->Format == DXGI_FORMAT_NV12) {
+      D3D11_TEXTURE2D_DESC bgra = *d;
+      bgra.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+      hr = inner_->CreateTexture2D(&bgra, s, out);
+    }
+    return hr;
+  }
+  HRESULT STDMETHODCALLTYPE CreateTexture3D(const D3D11_TEXTURE3D_DESC* d, const D3D11_SUBRESOURCE_DATA* s, ID3D11Texture3D** out) override {
+    return inner_->CreateTexture3D(d, s, out);
+  }
+  HRESULT STDMETHODCALLTYPE CreateShaderResourceView(ID3D11Resource* r, const D3D11_SHADER_RESOURCE_VIEW_DESC* d, ID3D11ShaderResourceView** out) override {
+    return inner_->CreateShaderResourceView(r, d, out);
+  }
+  HRESULT STDMETHODCALLTYPE CreateUnorderedAccessView(ID3D11Resource* r, const D3D11_UNORDERED_ACCESS_VIEW_DESC* d, ID3D11UnorderedAccessView** out) override {
+    return inner_->CreateUnorderedAccessView(r, d, out);
+  }
+  HRESULT STDMETHODCALLTYPE CreateRenderTargetView(ID3D11Resource* r, const D3D11_RENDER_TARGET_VIEW_DESC* d, ID3D11RenderTargetView** out) override {
+    return inner_->CreateRenderTargetView(r, d, out);
+  }
+  HRESULT STDMETHODCALLTYPE CreateDepthStencilView(ID3D11Resource* r, const D3D11_DEPTH_STENCIL_VIEW_DESC* d, ID3D11DepthStencilView** out) override {
+    return inner_->CreateDepthStencilView(r, d, out);
+  }
+  HRESULT STDMETHODCALLTYPE CreateInputLayout(const D3D11_INPUT_ELEMENT_DESC* e, UINT n, const void* b, SIZE_T bl, ID3D11InputLayout** out) override {
+    return inner_->CreateInputLayout(e, n, b, bl, out);
+  }
+  HRESULT STDMETHODCALLTYPE CreateVertexShader(const void* b, SIZE_T l, ID3D11ClassLinkage* c, ID3D11VertexShader** out) override {
+    return inner_->CreateVertexShader(b, l, c, out);
+  }
+  HRESULT STDMETHODCALLTYPE CreateGeometryShader(const void* b, SIZE_T l, ID3D11ClassLinkage* c, ID3D11GeometryShader** out) override {
+    return inner_->CreateGeometryShader(b, l, c, out);
+  }
+  HRESULT STDMETHODCALLTYPE CreateGeometryShaderWithStreamOutput(const void* b, SIZE_T l, const D3D11_SO_DECLARATION_ENTRY* e, UINT ne, const UINT* s, UINT ns, UINT rs, ID3D11ClassLinkage* c, ID3D11GeometryShader** out) override {
+    return inner_->CreateGeometryShaderWithStreamOutput(b, l, e, ne, s, ns, rs, c, out);
+  }
+  HRESULT STDMETHODCALLTYPE CreatePixelShader(const void* b, SIZE_T l, ID3D11ClassLinkage* c, ID3D11PixelShader** out) override {
+    return inner_->CreatePixelShader(b, l, c, out);
+  }
+  HRESULT STDMETHODCALLTYPE CreateHullShader(const void* b, SIZE_T l, ID3D11ClassLinkage* c, ID3D11HullShader** out) override {
+    return inner_->CreateHullShader(b, l, c, out);
+  }
+  HRESULT STDMETHODCALLTYPE CreateDomainShader(const void* b, SIZE_T l, ID3D11ClassLinkage* c, ID3D11DomainShader** out) override {
+    return inner_->CreateDomainShader(b, l, c, out);
+  }
+  HRESULT STDMETHODCALLTYPE CreateComputeShader(const void* b, SIZE_T l, ID3D11ClassLinkage* c, ID3D11ComputeShader** out) override {
+    return inner_->CreateComputeShader(b, l, c, out);
+  }
+  HRESULT STDMETHODCALLTYPE CreateClassLinkage(ID3D11ClassLinkage** out) override {
+    return inner_->CreateClassLinkage(out);
+  }
+  HRESULT STDMETHODCALLTYPE CreateBlendState(const D3D11_BLEND_DESC* d, ID3D11BlendState** out) override {
+    return inner_->CreateBlendState(d, out);
+  }
+  HRESULT STDMETHODCALLTYPE CreateDepthStencilState(const D3D11_DEPTH_STENCIL_DESC* d, ID3D11DepthStencilState** out) override {
+    return inner_->CreateDepthStencilState(d, out);
+  }
+  HRESULT STDMETHODCALLTYPE CreateRasterizerState(const D3D11_RASTERIZER_DESC* d, ID3D11RasterizerState** out) override {
+    return inner_->CreateRasterizerState(d, out);
+  }
+  HRESULT STDMETHODCALLTYPE CreateSamplerState(const D3D11_SAMPLER_DESC* d, ID3D11SamplerState** out) override {
+    return inner_->CreateSamplerState(d, out);
+  }
+  HRESULT STDMETHODCALLTYPE CreateQuery(const D3D11_QUERY_DESC* d, ID3D11Query** out) override {
+    return inner_->CreateQuery(d, out);
+  }
+  HRESULT STDMETHODCALLTYPE CreatePredicate(const D3D11_QUERY_DESC* d, ID3D11Predicate** out) override {
+    return inner_->CreatePredicate(d, out);
+  }
+  HRESULT STDMETHODCALLTYPE CreateCounter(const D3D11_COUNTER_DESC* d, ID3D11Counter** out) override {
+    return inner_->CreateCounter(d, out);
+  }
+  HRESULT STDMETHODCALLTYPE CreateDeferredContext(UINT f, ID3D11DeviceContext** out) override {
+    return inner_->CreateDeferredContext(f, out);
+  }
+  HRESULT STDMETHODCALLTYPE OpenSharedResource(HANDLE h, REFIID r, void** out) override {
+    return inner_->OpenSharedResource(h, r, out);
+  }
+  HRESULT STDMETHODCALLTYPE CheckFormatSupport(DXGI_FORMAT f, UINT* out) override {
+    return inner_->CheckFormatSupport(f, out);
+  }
+  HRESULT STDMETHODCALLTYPE CheckMultisampleQualityLevels(DXGI_FORMAT f, UINT s, UINT* out) override {
+    return inner_->CheckMultisampleQualityLevels(f, s, out);
+  }
+  void STDMETHODCALLTYPE CheckCounterInfo(D3D11_COUNTER_INFO* out) override {
+    inner_->CheckCounterInfo(out);
+  }
+  HRESULT STDMETHODCALLTYPE CheckCounter(const D3D11_COUNTER_DESC* d, D3D11_COUNTER_TYPE* t, UINT* a, LPSTR sn, UINT* nl, LPSTR su, UINT* ul, LPSTR sd, UINT* dl) override {
+    return inner_->CheckCounter(d, t, a, sn, nl, su, ul, sd, dl);
+  }
+  HRESULT STDMETHODCALLTYPE CheckFeatureSupport(D3D11_FEATURE f, void* d, UINT s) override {
+    return inner_->CheckFeatureSupport(f, d, s);
+  }
+  HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID g, UINT* s, void* d) override {
+    return inner_->GetPrivateData(g, s, d);
+  }
+  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID g, UINT s, const void* d) override {
+    return inner_->SetPrivateData(g, s, d);
+  }
+  HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID g, const IUnknown* d) override {
+    return inner_->SetPrivateDataInterface(g, d);
+  }
+  D3D_FEATURE_LEVEL STDMETHODCALLTYPE GetFeatureLevel() override {
+    return inner_->GetFeatureLevel();
+  }
+  UINT STDMETHODCALLTYPE GetCreationFlags() override {
+    return inner_->GetCreationFlags();
+  }
+  HRESULT STDMETHODCALLTYPE GetDeviceRemovedReason() override {
+    const int call = device_removed_calls_.fetch_add(1) + 1;
+    const int threshold = fail_from_call_.load();
+    if (threshold > 0 && call >= threshold) {
+      return DXGI_ERROR_DEVICE_REMOVED;
+    }
+    return inner_->GetDeviceRemovedReason();
+  }
+  void STDMETHODCALLTYPE GetImmediateContext(ID3D11DeviceContext** out) override {
+    if (out) {
+      *out = ctx_.Get();
+      if (*out) (*out)->AddRef();
+    }
+  }
+  HRESULT STDMETHODCALLTYPE SetExceptionMode(UINT f) override {
+    return inner_->SetExceptionMode(f);
+  }
+  UINT STDMETHODCALLTYPE GetExceptionMode() override {
+    return inner_->GetExceptionMode();
+  }
+
+  // ID3D11VideoDevice
+  HRESULT STDMETHODCALLTYPE CreateVideoDecoder(const D3D11_VIDEO_DECODER_DESC*, const D3D11_VIDEO_DECODER_CONFIG*, ID3D11VideoDecoder**) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE CreateVideoProcessor(ID3D11VideoProcessorEnumerator*, UINT, ID3D11VideoProcessor** ppVideoProcessor) override {
+    if (!ppVideoProcessor) return E_POINTER;
+    *ppVideoProcessor = new StubVideoProcessor();
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE CreateAuthenticatedChannel(D3D11_AUTHENTICATED_CHANNEL_TYPE, ID3D11AuthenticatedChannel**) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE CreateCryptoSession(const GUID*, const GUID*, const GUID*, ID3D11CryptoSession**) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE CreateVideoDecoderOutputView(ID3D11Resource*, const D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC*, ID3D11VideoDecoderOutputView**) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE CreateVideoProcessorInputView(ID3D11Resource*, ID3D11VideoProcessorEnumerator*, const D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC*, ID3D11VideoProcessorInputView** ppVPIView) override {
+    if (!ppVPIView) return E_POINTER;
+    *ppVPIView = new StubVideoProcessorInputView();
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE CreateVideoProcessorOutputView(ID3D11Resource*, ID3D11VideoProcessorEnumerator*, const D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC*, ID3D11VideoProcessorOutputView** ppVPOView) override {
+    if (!ppVPOView) return E_POINTER;
+    *ppVPOView = new StubVideoProcessorOutputView();
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE CreateVideoProcessorEnumerator(const D3D11_VIDEO_PROCESSOR_CONTENT_DESC*, ID3D11VideoProcessorEnumerator** ppEnum) override {
+    if (!ppEnum) return E_POINTER;
+    *ppEnum = new StubVideoProcessorEnumerator();
+    return S_OK;
+  }
+  UINT STDMETHODCALLTYPE GetVideoDecoderProfileCount() override { return 0; }
+  HRESULT STDMETHODCALLTYPE GetVideoDecoderProfile(UINT, GUID*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE CheckVideoDecoderFormat(const GUID*, DXGI_FORMAT, BOOL*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE GetVideoDecoderConfigCount(const D3D11_VIDEO_DECODER_DESC*, UINT*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE GetVideoDecoderConfig(const D3D11_VIDEO_DECODER_DESC*, UINT, D3D11_VIDEO_DECODER_CONFIG*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE GetContentProtectionCaps(const GUID*, const GUID*, D3D11_VIDEO_CONTENT_PROTECTION_CAPS*) override {
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE CheckCryptoKeyExchange(const GUID*, const GUID*, UINT, GUID*) override {
+    return E_NOTIMPL;
+  }
+
+ private:
+  Microsoft::WRL::ComPtr<ID3D11Device> inner_;
+  Microsoft::WRL::ComPtr<RecordingRealVpContext> ctx_;
+  std::atomic<int> device_removed_calls_{0};
+  std::atomic<int> fail_from_call_{0};
+  std::atomic<ULONG> refs_{1};
+};
+
+TEST_F(MfH264EncoderTest,
+       RealVpCacheHitPreservesDeviceRemovedRecoveryAndZeroExtraChecks) {
+  Microsoft::WRL::ComPtr<ID3D11Device> raw_device;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> raw_ctx;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> raw_tex;
+  if (!CreateTestD3D11DeviceAndTexture(640, 360, &raw_device, &raw_ctx,
+                                       &raw_tex)) {
+    GTEST_SKIP() << "no D3D11 device available";
+  }
+  const webrtc::VideoEncoder::Settings settings(
+      webrtc::VideoEncoder::Capabilities(false), 2, 1200);
+  webrtc::VideoCodec codec = MakeTestH264Codec(640, 360);
+
+  // Subcase A: When a real VP cache hit occurs on frame 2 and the device is
+  // removed immediately after EnsureD3D11PipelineForFrameLocked's entry check,
+  // EnsureVideoProcessorForDeviceLocked must not re-check GetDeviceRemovedReason
+  // or SetMultithreadProtected; ConvertD3D11FrameLocked must catch device_lost
+  // so Encode returns WEBRTC_VIDEO_CODEC_ERROR when recovery fails and
+  // ToI420() returns nullptr (instead of dropping into ToI420() -> OK).
+  {
+    Microsoft::WRL::ComPtr<RecordingRealVpContext> rec_ctx;
+    rec_ctx.Attach(new RecordingRealVpContext());
+    Microsoft::WRL::ComPtr<RecordingRealVpDevice> rec_dev;
+    rec_dev.Attach(new RecordingRealVpDevice(raw_device, rec_ctx));
+
+    MockH264Transform::Config cfg{};
+    Microsoft::WRL::ComPtr<MockH264Transform> mft_gpu;
+    mft_gpu.Attach(new MockH264Transform(cfg));
+
+    int activate_calls = 0;
+    auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
+    EXPECT_FALSE(hooks->allow_d3d11_video_processor_stub_for_test);
+    hooks->activate_transform =
+        [&](bool hardware, Microsoft::WRL::ComPtr<IMFTransform>* out) {
+          if (!hardware) return false;
+          ++activate_calls;
+          if (activate_calls <= 2) {
+            *out = mft_gpu;
+            return true;
+          }
+          return false;
+        };
+
+    MfH264Encoder enc(true, "real-vp-cache-hit-unrecoverable");
+    enc.SetTestHooksForTest(hooks);
+    RecordingCallback cb;
+    ASSERT_EQ(enc.RegisterEncodeCompleteCallback(&cb), WEBRTC_VIDEO_CODEC_OK);
+    ASSERT_EQ(enc.InitEncode(&codec, settings), WEBRTC_VIDEO_CODEC_OK);
+
+    auto unreadable_buf = webrtc::make_ref_counted<UnreadableD3D11Buffer>(
+        rec_dev, rec_ctx, raw_tex, 640, 360);
+    webrtc::VideoFrame f1 = webrtc::VideoFrame::Builder()
+                                .set_video_frame_buffer(unreadable_buf)
+                                .set_timestamp_us(50'000)
+                                .set_rtp_timestamp(4500)
+                                .build();
+    ASSERT_EQ(enc.Encode(f1, nullptr), WEBRTC_VIDEO_CODEC_OK);
+    EXPECT_TRUE(enc.d3d11_zero_copy_active());
+    EXPECT_EQ(mft_gpu->gpu_inputs(), 1);
+    EXPECT_EQ(unreadable_buf->to_i420_calls.load(), 0);
+
+    const int mt_before = rec_ctx->set_multithread_calls();
+    const int removed_before = rec_dev->device_removed_calls();
+    // On frame 2, entry check calls GetDeviceRemovedReason() once (S_OK).
+    // Fail on the very next call (removed_before + 2), which must occur in
+    // ConvertD3D11FrameLocked rather than EnsureVideoProcessorForDeviceLocked.
+    rec_dev->fail_device_removed_on_or_after(removed_before + 2);
+
+    webrtc::VideoFrame f2 = webrtc::VideoFrame::Builder()
+                                .set_video_frame_buffer(unreadable_buf)
+                                .set_timestamp_us(100'000)
+                                .set_rtp_timestamp(9000)
+                                .build();
+    EXPECT_EQ(enc.Encode(f2, nullptr), WEBRTC_VIDEO_CODEC_ERROR);
+    EXPECT_EQ(rec_ctx->set_multithread_calls() - mt_before, 1);
+    EXPECT_EQ(rec_dev->device_removed_calls() - removed_before, 2);
+    EXPECT_EQ(unreadable_buf->to_i420_calls.load(), 0);
+    EXPECT_EQ(enc.Release(), WEBRTC_VIDEO_CODEC_OK);
+  }
+
+  // Subcase B: When recovery succeeds and cached ToI420() is available, the
+  // ConvertD3D11FrameLocked failure path must request a keyframe on the
+  // recovered transform (CODECAPI_AVEncVideoForceKeyFrame).
+  {
+    Microsoft::WRL::ComPtr<RecordingRealVpContext> rec_ctx;
+    rec_ctx.Attach(new RecordingRealVpContext());
+    Microsoft::WRL::ComPtr<RecordingRealVpDevice> rec_dev;
+    rec_dev.Attach(new RecordingRealVpDevice(raw_device, rec_ctx));
+
+    MockH264Transform::Config cfg_gpu{};
+    Microsoft::WRL::ComPtr<MockH264Transform> mft_gpu;
+    mft_gpu.Attach(new MockH264Transform(cfg_gpu));
+
+    MockH264Transform::Config cfg_cpu{};
+    cfg_cpu.d3d11_aware = false;
+    cfg_cpu.track_codec_api = true;
+    Microsoft::WRL::ComPtr<MockH264Transform> mft_recovered;
+    mft_recovered.Attach(new MockH264Transform(cfg_cpu));
+
+    int activate_calls = 0;
+    auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
+    hooks->activate_transform =
+        [&](bool hardware, Microsoft::WRL::ComPtr<IMFTransform>* out) {
+          if (!hardware) return false;
+          ++activate_calls;
+          *out = activate_calls <= 2 ? mft_gpu : mft_recovered;
+          return true;
+        };
+
+    MfH264Encoder enc(true, "real-vp-cache-hit-recovered");
+    enc.SetTestHooksForTest(hooks);
+    RecordingCallback cb;
+    ASSERT_EQ(enc.RegisterEncodeCompleteCallback(&cb), WEBRTC_VIDEO_CODEC_OK);
+    ASSERT_EQ(enc.InitEncode(&codec, settings), WEBRTC_VIDEO_CODEC_OK);
+
+    auto readable_buf = webrtc::make_ref_counted<TestD3D11TextureBuffer>(
+        rec_dev, rec_ctx, raw_tex, 640, 360, 0);
+    webrtc::VideoFrame f1 = webrtc::VideoFrame::Builder()
+                                .set_video_frame_buffer(readable_buf)
+                                .set_timestamp_us(50'000)
+                                .set_rtp_timestamp(4500)
+                                .build();
+    ASSERT_EQ(enc.Encode(f1, nullptr), WEBRTC_VIDEO_CODEC_OK);
+    EXPECT_TRUE(enc.d3d11_zero_copy_active());
+
+    const int mt_before = rec_ctx->set_multithread_calls();
+    const int removed_before = rec_dev->device_removed_calls();
+    rec_dev->fail_device_removed_on_or_after(removed_before + 2);
+
+    webrtc::VideoFrame f2 = webrtc::VideoFrame::Builder()
+                                .set_video_frame_buffer(readable_buf)
+                                .set_timestamp_us(100'000)
+                                .set_rtp_timestamp(9000)
+                                .build();
+    ASSERT_EQ(enc.Encode(f2, nullptr), WEBRTC_VIDEO_CODEC_OK);
+    EXPECT_FALSE(enc.d3d11_zero_copy_active());
+    EXPECT_EQ(rec_ctx->set_multithread_calls() - mt_before, 1);
+    EXPECT_EQ(rec_dev->device_removed_calls() - removed_before, 2);
+    EXPECT_EQ(mft_recovered->cpu_inputs(), 1);
+    EXPECT_EQ(mft_recovered->force_keyframe_calls(), 1);
+    EXPECT_EQ(enc.Release(), WEBRTC_VIDEO_CODEC_OK);
   }
 }
 
