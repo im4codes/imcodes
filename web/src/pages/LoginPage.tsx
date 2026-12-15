@@ -79,13 +79,7 @@ export type NativeLoginSubmission = LoginNativeSubmission;
 interface Props {
   onLogin?: () => void;
   serverUrl?: string | null;
-  onLoginSuccess?: (
-    userId: string,
-    serverUrl: string,
-    r2RelayEnabled?: boolean,
-    expectedGeneration?: number,
-    httpFileRelayEnabled?: boolean,
-  ) => void;
+  onLoginSuccess?: (userId: string, serverUrl: string, r2RelayEnabled?: boolean) => void;
   onCommitNativeLogin?: (submission: NativeLoginSubmission, attempt?: LoginAuthAttempt) => Promise<void> | void;
   onChangeServer?: () => void | Promise<void>;
   beginAuthAttempt?: () => LoginAuthAttempt;
@@ -307,13 +301,11 @@ export function LoginPage({
       displayName: submission.displayName ?? null,
     });
     if (submission.r2RelayEnabled !== undefined) {
-      onLoginSuccessRef.current?.(
-        submission.userId,
-        submission.serverUrl,
-        submission.r2RelayEnabled,
-        undefined,
-        submission.httpFileRelayEnabled,
-      );
+      if (submission.httpFileRelayEnabled !== undefined) {
+        const { setServerHttpFileRelayEnabled } = await import('../r2-relay-preference.js');
+        setServerHttpFileRelayEnabled(submission.httpFileRelayEnabled !== false);
+      }
+      onLoginSuccessRef.current?.(submission.userId, submission.serverUrl, submission.r2RelayEnabled);
     } else {
       onLoginSuccessRef.current?.(submission.userId, submission.serverUrl);
     }
@@ -1311,7 +1303,9 @@ export function LoginPage({
               httpFileRelayEnabled: me.httpFileRelayEnabled !== false,
             }, activeLoginAttemptRef.current ?? undefined);
           } else {
-            onLoginSuccess?.(me.id, serverUrl, me.r2RelayEnabled === true, undefined, me.httpFileRelayEnabled !== false);
+            const { setServerHttpFileRelayEnabled } = await import('../r2-relay-preference.js');
+            setServerHttpFileRelayEnabled(me.httpFileRelayEnabled !== false);
+            onLoginSuccess?.(me.id, serverUrl, me.r2RelayEnabled === true);
           }
           return;
         }

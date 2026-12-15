@@ -17704,7 +17704,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     url: string,
     r2RelayEnabled?: boolean,
     expectedGeneration?: number,
-    httpFileRelayEnabled?: boolean,
   ) => {
     if (!appMountedRef.current) return;
     if (expectedGeneration !== undefined && authMutationGenerationRef.current !== expectedGeneration) {
@@ -17730,7 +17729,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     configureExpectedUserId(userId);
     setFileRelayUser(userId);
     setServerR2RelayEnabled(r2RelayEnabled === true);
-    setServerHttpFileRelayEnabled(httpFileRelayEnabled !== false);
     localStorage.setItem('rcc_auth', JSON.stringify(authState));
     setAuth((prev) => (
       prev && prev.userId === authState.userId && prev.baseUrl === authState.baseUrl ? prev : authState
@@ -23571,7 +23569,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               ) {
                 return;
               }
-              handleAppLoginSuccess(me.id, targetServerUrl, me.r2RelayEnabled === true, expectedGeneration, me.httpFileRelayEnabled !== false);
+              setServerHttpFileRelayEnabled(me.httpFileRelayEnabled !== false);
+              handleAppLoginSuccess(me.id, targetServerUrl, me.r2RelayEnabled === true, expectedGeneration);
             }).catch(() => {});
           }}
           zIndex={20000}

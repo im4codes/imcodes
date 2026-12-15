@@ -19,6 +19,7 @@ vi.mock('../src/api.js', () => ({
 
 vi.mock('../src/r2-relay-preference.js', () => ({
   isFileRelaySelected: () => false,
+  isServerHttpFileRelayEnabled: () => true,
   isServerR2RelayEnabled: () => false,
   readFileRelayMode: () => 'auto',
   setFileRelayUser: vi.fn(),
