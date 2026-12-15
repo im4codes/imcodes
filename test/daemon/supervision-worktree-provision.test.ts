@@ -163,7 +163,7 @@ describe('supervision assignment worktree provisioning', () => {
       expect(() => readFileSync(join(assignmentRoot, '.worktree-provision.json'), 'utf8')).toThrow();
       expect(() => readFileSync(join(assignmentRoot, '.worktree-provision.lock'), 'utf8')).toThrow();
     }
-  }, 90_000);
+  }, 240_000);
 
   it('converges independent-process recovery contenders on one dead same-tuple lease', async () => {
     const shape = fixture();

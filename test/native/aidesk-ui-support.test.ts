@@ -19,8 +19,13 @@ beforeAll(async () => {
   work = realpathSync(mkdtempSync(join(tmpdir(), 'aidesk-ui-support-')));
   binary = join(work, 'driver');
   const compile = await runNative('clang++', [
-    '-std=c++20', '-fobjc-arc', '-framework', 'AppKit', '-framework', 'Foundation',
-    `-I${SOURCE}`, join(SOURCE, 'aidesk_ui_support.mm'), join(SOURCE, 'aidesk_ui_support_test_main.mm'), '-o', binary,
+    '-std=c++20', '-fobjc-arc',
+    '-framework', 'AppKit', '-framework', 'ApplicationServices', '-framework', 'CoreGraphics', '-framework', 'Foundation', '-framework', 'Security',
+    `-I${SOURCE}`,
+    join(SOURCE, 'aidesk_ui_support.mm'),
+    join(SOURCE, 'macos_permission_onboarding.mm'),
+    join(SOURCE, 'aidesk_ui_support_test_main.mm'),
+    '-o', binary,
   ]);
   expect(compile.status, compile.stderr).toBe(0);
 }, 120_000);
