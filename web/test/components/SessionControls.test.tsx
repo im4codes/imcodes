@@ -8613,8 +8613,8 @@ afterEach(() => {
     expect(autoBtn.getAttribute('aria-expanded')).toBe('false');
   });
 
-  it('mounts the accessible Skills control immediately before Auto while Quick Audit lives inside Auto dropdown', () => {
-    render(
+  it('mounts the accessible Skills control on the left shortcuts bar next to Stop/Target Machine while Quick Audit lives inside Auto dropdown', () => {
+    const view = render(
       <SessionControls
         ws={makeWs() as any}
         serverId="srv1"
@@ -8632,20 +8632,68 @@ afterEach(() => {
     expect(screen.queryByTestId('peer-audit-icon')).toBeNull();
     const skillsBtn = screen.getByTestId('quick-skills-btn');
     const auto = screen.getByRole('button', { name: /^Auto$/ });
+    const leftShortcuts = view.container.querySelector('.shortcuts.shortcuts-transport');
+    const targetMachine = leftShortcuts?.querySelector('.shortcuts-target-machine') ?? null;
     expect(skillsBtn.getAttribute('data-testid')).toBe('quick-skills-btn');
-    expect(auto.previousElementSibling).toBe(skillsBtn);
+    expect(leftShortcuts).toBeTruthy();
+    expect(skillsBtn.parentElement).toBe(leftShortcuts);
+    expect(targetMachine?.nextElementSibling).toBe(skillsBtn);
+    expect(skillsBtn.closest('.shortcuts-meta-scroll')).toBeNull();
+    expect(skillsBtn.closest('.shortcuts-model-supervision')).toBeNull();
+    expect(auto.previousElementSibling).toBeNull();
     expect(skillsBtn.getAttribute('aria-label')).toBeTruthy();
     expect(skillsBtn.textContent).toContain('skills_btn_label');
     expect(skillsBtn.querySelector('.shortcut-btn-skills-label')).not.toBeNull();
     expect(skillsBtn.querySelector('svg.shortcut-btn-skills-icon')).not.toBeNull();
-    expect(skillsBtn.parentElement?.classList.contains('shortcuts-model-supervision')).toBe(true);
 
     fireEvent.click(auto);
     expect(screen.getByTestId('peer-audit-menu-item')).toBeTruthy();
+
+    // Compact non-shell process session keeps Skills inside .shortcuts-terminal-stop-group after Target Machine
+    view.rerender(
+      <SessionControls
+        ws={makeWs() as any}
+        serverId="srv1"
+        compact
+        activeSession={{
+          name: 'deck_proj_brain',
+          project: 'proj',
+          role: 'brain',
+          agentType: 'claude-code',
+          runtimeType: 'process',
+          state: 'idle',
+        }}
+        quickData={makeQuickData() as any}
+      />,
+    );
+    const compactStopGroup = view.container.querySelector('.shortcuts-terminal-stop-group');
+    const compactSkills = screen.getByTestId('quick-skills-btn');
+    const compactTarget = compactStopGroup?.querySelector('.shortcuts-target-machine') ?? null;
+    expect(compactStopGroup).toBeTruthy();
+    expect(compactSkills.parentElement).toBe(compactStopGroup);
+    expect(compactTarget?.nextElementSibling).toBe(compactSkills);
+    expect(compactSkills.closest('.shortcuts-meta-scroll')).toBeNull();
+
+    // Missing serverId hides Skills and avoids empty .shortcuts-model-supervision wrapper when Auto is hidden
+    view.rerender(
+      <SessionControls
+        ws={makeWs() as any}
+        activeSession={makeTransportSession({
+          name: 'deck_sub_worker',
+          role: 'w1',
+          parentSession: 'deck_proj_brain',
+          state: 'idle',
+          transportConfig: { supervision: { mode: 'off' } },
+        })}
+        quickData={makeQuickData() as any}
+      />,
+    );
+    expect(screen.queryByTestId('quick-skills-btn')).toBeNull();
+    expect(view.container.querySelector('.shortcuts-model-supervision')).toBeNull();
   });
 
   it('keeps Quick Audit inside Actions menu for a worker transport session without exposing automatic mode', () => {
-    render(
+    const view = render(
       <SessionControls
         ws={makeWs() as any}
         serverId="srv1"
@@ -8660,7 +8708,10 @@ afterEach(() => {
       />,
     );
 
-    expect(screen.getByTestId('quick-skills-btn')).toBeTruthy();
+    const skillsBtn = screen.getByTestId('quick-skills-btn');
+    expect(skillsBtn).toBeTruthy();
+    expect(skillsBtn.closest('.shortcuts')).toBeTruthy();
+    expect(view.container.querySelector('.shortcuts-model-supervision')).toBeNull();
     expect(screen.queryByTestId('peer-audit-icon')).toBeNull();
     expect(screen.queryByRole('button', { name: /^Auto$/ })).toBeNull();
     fireEvent.click(screen.getByTitle('actions'));

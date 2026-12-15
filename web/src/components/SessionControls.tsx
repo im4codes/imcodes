@@ -15186,6 +15186,30 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             )}
           </>
         );
+        const quickSkillsControl = (!isShellLike && Boolean(serverId)) ? (
+          <button
+            ref={quickSkillsBtnRef}
+            type="button"
+            class={`shortcut-btn shortcut-btn-icon shortcut-btn-skills${quickOpen && quickActiveTab === 'skills' ? ' is-active' : ''}${mountedSkills.length > 0 ? ' has-mounted' : ''}`}
+            data-testid="quick-skills-btn"
+            onClick={() => openQuickTabOrToggle('skills')}
+            disabled={participantControlDisabled}
+            title={mountedSkills.length > 0
+              ? t('quick_input.skills_btn_tooltip_mounted', { count: mountedSkills.length })
+              : t('quick_input.skills_btn_tooltip')}
+            aria-label={t('quick_input.skills_btn_aria')}
+            aria-haspopup="dialog"
+            aria-expanded={quickOpen && quickActiveTab === 'skills'}
+          >
+            <SkillSparkIcon class="shortcut-btn-skills-icon" />
+            <span class="shortcut-btn-skills-label">{t('quick_input.skills_btn_label')}</span>
+            {mountedSkills.length > 0 && (
+              <span class="shortcut-btn-skills-count" data-testid="quick-skills-count">
+                {mountedSkills.length}
+              </span>
+            )}
+          </button>
+        ) : null;
         return (<div class="shortcuts-row">
         {(!compact || isTransport) && <div class={`shortcuts${isTransport ? ' shortcuts-transport' : ''}`}>
           {/* Quick input trigger — shown here (before Esc) when shell terminal hides input row */}
@@ -15245,11 +15269,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               </button>
             </>
           )}
-          {/* Transport sessions: Stop + Target Machine; full terminal sessions: shortcuts + Stop + Target Machine */}
+          {/* Transport sessions: Stop + Target Machine + Skills; full terminal sessions: shortcuts + Stop + Target Machine + Skills */}
           {isTransport ? (
             <>
               {stopControl}
               {targetMachineControl}
+              {quickSkillsControl}
             </>
           ) : (
             <>
@@ -15285,6 +15310,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               })}
               {stopControl}
               {targetMachineControl}
+              {quickSkillsControl}
             </>
           )}
           <ComposerTargetBubble
@@ -15296,11 +15322,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             composerTargetName={composerTargetName}
           />
         </div>}
-        {/* Compact terminal sessions omit .shortcuts keys while keeping Stop + Target Machine adjacent */}
+        {/* Compact terminal sessions omit .shortcuts keys while keeping Stop + Target Machine + Skills adjacent */}
         {!isTransport && compact && (
           <div class="shortcuts-terminal-stop-group">
             {stopControl}
             {targetMachineControl}
+            {quickSkillsControl}
           </div>
         )}
 
@@ -15309,33 +15336,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         {/* Quick peer delegation reuses the ordinary @agent orchestration path.
             It stays separate from automatic supervision state and remains
             visible while Auto is off. */}
-        {(Boolean(serverId) || canQuickPeerAudit || canQuickViewSupervision) && (
+        {canQuickViewSupervision && (
           <div class="shortcuts-model shortcuts-model-supervision" ref={autoRef}>
-            {Boolean(serverId) && (
-            <button
-              ref={quickSkillsBtnRef}
-              type="button"
-              class={`shortcut-btn shortcut-btn-icon shortcut-btn-skills${quickOpen && quickActiveTab === 'skills' ? ' is-active' : ''}${mountedSkills.length > 0 ? ' has-mounted' : ''}`}
-              data-testid="quick-skills-btn"
-              onClick={() => openQuickTabOrToggle('skills')}
-              disabled={participantControlDisabled}
-              title={mountedSkills.length > 0
-                ? t('quick_input.skills_btn_tooltip_mounted', { count: mountedSkills.length })
-                : t('quick_input.skills_btn_tooltip')}
-              aria-label={t('quick_input.skills_btn_aria')}
-              aria-haspopup="dialog"
-              aria-expanded={quickOpen && quickActiveTab === 'skills'}
-            >
-              <SkillSparkIcon class="shortcut-btn-skills-icon" />
-              <span class="shortcut-btn-skills-label">{t('quick_input.skills_btn_label')}</span>
-              {mountedSkills.length > 0 && (
-                <span class="shortcut-btn-skills-count" data-testid="quick-skills-count">
-                  {mountedSkills.length}
-                </span>
-              )}
-            </button>
-            )}
-            {canQuickViewSupervision && <>
             {!nonDeveloperMode ? (
               <>
                 <button
@@ -15433,7 +15435,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 </span>
               </button>
             )}
-            </>}
           </div>
         )}
 

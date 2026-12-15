@@ -18,12 +18,20 @@ const SRC = join(__dirname, '..', 'src', 'components', 'SessionControls.tsx');
 const source = readFileSync(SRC, 'utf8');
 
 describe('SessionControls Quick static migration guards', () => {
-  it('renders shortcut-btn-skills immediately before shortcut-btn-auto inside autoRef', () => {
+  it('defines shortcut-btn-skills before .shortcuts-row and renders it on the left shortcuts bar', () => {
     const skillsIdx = source.indexOf('data-testid="quick-skills-btn"');
+    const rowIdx = source.indexOf('return (<div class="shortcuts-row">');
+    const metaIdx = source.indexOf('class={`shortcuts-meta-scroll', rowIdx);
     const autoIdx = source.indexOf('class={`shortcut-btn shortcut-btn-auto ${quickAutoModeClass}`}');
     expect(skillsIdx).toBeGreaterThan(-1);
-    expect(autoIdx).toBeGreaterThan(-1);
-    expect(skillsIdx).toBeLessThan(autoIdx);
+    expect(rowIdx).toBeGreaterThan(skillsIdx);
+    expect(metaIdx).toBeGreaterThan(rowIdx);
+    expect(autoIdx).toBeGreaterThan(metaIdx);
+    const leftRegion = source.slice(rowIdx, metaIdx);
+    expect(leftRegion).toContain('{quickSkillsControl}');
+    const rightRegion = source.slice(metaIdx);
+    expect(rightRegion).not.toContain('quickSkillsControl');
+    expect(rightRegion).not.toContain('data-testid="quick-skills-btn"');
   });
 
   it('Skills icon data-testid is quick-skills-btn and removes standalone peer-audit-icon from toolbar', () => {
@@ -39,7 +47,7 @@ describe('SessionControls Quick static migration guards', () => {
     const autoBtnIdx = source.indexOf('class={`shortcut-btn shortcut-btn-auto ${quickAutoModeClass}`}');
     const autoMenuIdx = source.indexOf('class="menu-dropdown menu-dropdown-auto"');
     const peerMenuIdx = source.indexOf('data-testid="peer-audit-menu-item"', autoMenuIdx);
-    const autoGateIdx = source.lastIndexOf('{canQuickViewSupervision && <>', autoBtnIdx);
+    const autoGateIdx = source.lastIndexOf('{canQuickViewSupervision && (', autoBtnIdx);
     expect(skillsBtnIdx).toBeLessThan(autoGateIdx);
     expect(autoGateIdx).toBeLessThan(autoBtnIdx);
     expect(autoMenuIdx).toBeGreaterThan(autoBtnIdx);
@@ -53,15 +61,18 @@ describe('SessionControls Quick static migration guards', () => {
     expect(source).not.toContain('peerAuditApi.start');
   });
 
-  it('Skills icon is inside shortcuts-model-supervision / autoRef immediately before Auto', () => {
-    // Both controls share one wrapper so keyboard/focus positioning and the
-    // left-of-Auto placement cannot drift across reloads.
-    const skillsBlockIdx = source.indexOf('shortcut-btn-skills');
-    const beforeSkills = source.slice(Math.max(0, skillsBlockIdx - 400), skillsBlockIdx);
-    expect(beforeSkills).toContain('shortcuts-model');
-    expect(beforeSkills).toContain('ref={autoRef}');
-    const afterSkills = source.slice(skillsBlockIdx, skillsBlockIdx + 1800);
-    expect(afterSkills.indexOf('shortcut-btn-auto')).toBeGreaterThan(0);
+  it('places quickSkillsControl adjacent to targetMachineControl on the left and keeps shortcuts-model-supervision dedicated to supervision', () => {
+    const rowIdx = source.indexOf('return (<div class="shortcuts-row">');
+    const metaIdx = source.indexOf('class={`shortcuts-meta-scroll', rowIdx);
+    const leftRegion = source.slice(rowIdx, metaIdx);
+    expect(leftRegion).toContain('{targetMachineControl}\n              {quickSkillsControl}');
+    expect(leftRegion).toContain('{targetMachineControl}\n            {quickSkillsControl}');
+    const supervisionIdx = source.indexOf('shortcuts-model-supervision', metaIdx);
+    expect(supervisionIdx).toBeGreaterThan(metaIdx);
+    const supervisionBlock = source.slice(Math.max(metaIdx, supervisionIdx - 120), supervisionIdx + 300);
+    expect(supervisionBlock).toContain('{canQuickViewSupervision && (');
+    expect(supervisionBlock).not.toContain('quickSkillsControl');
+    expect(supervisionBlock).not.toContain('shortcut-btn-skills');
   });
 
   it('does not mutate supervision Auto color/dot', () => {
