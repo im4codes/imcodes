@@ -7,7 +7,7 @@ import {
   useRememberedMachineGroup,
 } from '../machine-grouping.js';
 import { filterMachines } from '../hooks/useMachines.js';
-import { useState, useRef, useEffect, useMemo } from 'preact/hooks';
+import { useState, useRef, useEffect, useLayoutEffect, useMemo } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
 import * as apiModule from '../api.js';
@@ -2467,7 +2467,15 @@ interface Props {
   onRefreshSkills?: () => void;
   /** Insert one selected skill marker into the composer. */
   onInsertSkill?: (skill: AgentSkillEntry) => void;
+  /** Canonical markers currently mounted as skill chips in the composer. */
+  mountedSkillMarkers?: ReadonlySet<string>;
+  /** Controlled tab activation request (seq changes trigger tab switch when open). */
+  openTabRequest?: { tab: QuickInputTab; seq: number } | null;
+  /** Notifies callers whenever the active QuickInputPanel tab changes. */
+  onActiveTabChange?: (tab: QuickInputTab) => void;
   anchorRef?: RefObject<HTMLElement>;
+  /** Additional external trigger refs excluded from outside-click close detection. */
+  extraAnchorRefs?: readonly RefObject<HTMLElement>[];
   /** Restrict the shared picker to text/history surfaces for non-chat inputs. */
   quickOnly?: boolean;
   /** Optional portal layer for callers rendered inside higher desktop windows. */
@@ -2486,7 +2494,8 @@ const BUILTIN_COMMANDS_COLLAPSED_KEY = 'imcodes:qp:builtin-commands-collapsed';
 const BUILTIN_PHRASES_COLLAPSED_KEY = 'imcodes:qp:builtin-phrases-collapsed';
 type AddTarget = 'command' | 'phrase' | null;
 type HistoryScope = 'session' | 'global';
-type QpTab = 'quick' | 'files' | 'skills' | 'alias' | 'machines' | 'verification';
+export type QuickInputTab = 'quick' | 'files' | 'skills' | 'alias' | 'machines' | 'verification';
+type QpTab = QuickInputTab;
 type VerificationSourceTab = 'alias' | 'controlled_node';
 
 function readStoredBoolean(key: string, fallback = false): boolean {
@@ -2538,7 +2547,8 @@ export function QuickInputPanel({
   ws, sessionCwd, onAppendPaths, onInsertAlias, machines = [], onInsertMachine,
   projectKey, onInsertVerificationMachine,
   skills = [], skillsLoading = false, onRefreshSkills, onInsertSkill,
-  anchorRef, quickOnly = false, portalZIndex,
+  mountedSkillMarkers, openTabRequest, onActiveTabChange,
+  anchorRef, extraAnchorRefs, quickOnly = false, portalZIndex,
   portalContainer,
 }: Props) {
   const { t } = useTranslation();
@@ -2560,6 +2570,36 @@ export function QuickInputPanel({
   const [historyScope, setHistoryScope] = useState<HistoryScope>('session');
   const [historySearch, setHistorySearch] = useState('');
   const [activeTab, setActiveTab] = useState<QpTab>('quick');
+  const lastAppliedTabSeqRef = useRef<number>(0);
+  const onActiveTabChangeRef = useRef(onActiveTabChange);
+  onActiveTabChangeRef.current = onActiveTabChange;
+
+  useLayoutEffect(() => {
+    if (!open || !openTabRequest || openTabRequest.seq === lastAppliedTabSeqRef.current) return;
+    lastAppliedTabSeqRef.current = openTabRequest.seq;
+    if (quickOnly) {
+      setActiveTab('quick');
+      return;
+    }
+    const requested = openTabRequest.tab;
+    if (requested === 'skills' && !onInsertSkill) {
+      setActiveTab('quick');
+      return;
+    }
+    if (requested === 'machines' && machines.length === 0) {
+      setActiveTab('quick');
+      return;
+    }
+    if (requested === 'files' && !ws) {
+      setActiveTab('quick');
+      return;
+    }
+    setActiveTab(requested);
+  }, [open, openTabRequest, quickOnly, onInsertSkill, machines.length, ws]);
+
+  useEffect(() => {
+    onActiveTabChangeRef.current?.(activeTab);
+  }, [activeTab]);
   const [rememberedMachineGroup, setMachineGroup] = useRememberedMachineGroup(open && activeTab === 'machines');
   const [machineSearch, setMachineSearch] = useState('');
   const machineSearchInputRef = useRef<HTMLInputElement>(null);
@@ -2727,13 +2767,14 @@ export function QuickInputPanel({
     const handler = (e: MouseEvent) => {
       const target = e.target as Node;
       if (panelRef.current && !panelRef.current.contains(target)
-        && !(anchorRef?.current && anchorRef.current.contains(target))) {
+        && !(anchorRef?.current && anchorRef.current.contains(target))
+        && !extraAnchorRefs?.some((ref) => ref.current && ref.current.contains(target))) {
         onClose();
       }
     };
     document.addEventListener('mousedown', handler);
     return () => document.removeEventListener('mousedown', handler);
-  }, [open, onClose, anchorRef]);
+  }, [open, onClose, anchorRef, extraAnchorRefs]);
 
   // Keep keyboard navigation inside the open picker. In particular, the
   // trigger remains focused when the portal opens, so the first Tab must enter
@@ -3311,6 +3352,7 @@ export function QuickInputPanel({
                 filteredSkills.map((skill, index) => {
                   const marker = buildAgentSkillMarker(skill, skills);
                   const sourceLabel = agentSkillSourceLabel(skill);
+                  const isMounted = Boolean(mountedSkillMarkers?.has(marker));
                   const rowKey = `${skill.name}:${skill.uri ?? skill.displayPath ?? skill.source ?? skill.sourceUrl ?? skill.layer ?? index}`;
                   const copyItemKey = `skill:${rowKey}`;
                   const isCopied = copiedKey === copyItemKey;
@@ -3318,11 +3360,11 @@ export function QuickInputPanel({
                     ? t('sharedContext.management.agentSkills.missingBins', { bins: skill.missingBins.join(', ') })
                     : null;
                   return (
-                    <div key={rowKey} class="qp-skill-item">
+                    <div key={rowKey} class={`qp-skill-item${isMounted ? ' is-mounted' : ''}`}>
                       <button
                         type="button"
                         role="option"
-                        aria-selected={false}
+                        aria-selected={isMounted}
                         class="qp-skill-item-btn"
                         data-testid={`qp-skill-item-${skill.name}`}
                         data-skill-marker={marker}
@@ -3334,6 +3376,11 @@ export function QuickInputPanel({
                       >
                         <span class="qp-skill-item-heading">
                           <strong>{skill.name}</strong>
+                          {isMounted && (
+                            <span class="qp-skill-mounted-badge" data-testid={`qp-skill-mounted-${skill.name}`}>
+                              {t('quick_input.skill_mounted')}
+                            </span>
+                          )}
                           <span class="qp-skill-source-badge" title={sourceLabel}>{sourceLabel}</span>
                           {missingBinsText && (
                             <span class="qp-skill-missing-badge" title={missingBinsText}>

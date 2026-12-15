@@ -419,8 +419,9 @@ describe('Global Non-Developer UI Mode', () => {
       </div>,
     );
 
-    // Developer Mode initially shows Peer Audit, Model selector, Team/P2P
-    expect(container.querySelector('[data-testid="peer-audit-icon"]')).toBeTruthy();
+    // Developer Mode initially shows Skills toolbar button (not standalone Peer Audit), Model selector, Team/P2P
+    expect(container.querySelector('[data-testid="peer-audit-icon"]')).toBeNull();
+    expect(container.querySelector('[data-testid="quick-skills-btn"]')).toBeTruthy();
     expect(container.querySelector('[data-testid="session-model-trigger"]')).toBeTruthy();
     expect(container.querySelector('.p2p-mode-btn')).toBeTruthy();
     expect(container.querySelector('.p2p-settings-btn')).toBeTruthy();
@@ -430,6 +431,7 @@ describe('Global Non-Developer UI Mode', () => {
 
     await waitFor(() => {
       expect(container.querySelector('[data-testid="peer-audit-icon"]')).toBeNull();
+      expect(container.querySelector('[data-testid="quick-skills-btn"]')).toBeTruthy();
       expect(screen.getByTestId('session-model-trigger')).toBeTruthy();
       expect(container.querySelector('.p2p-mode-btn')).toBeNull();
       expect(container.querySelector('.p2p-settings-btn')).toBeNull();

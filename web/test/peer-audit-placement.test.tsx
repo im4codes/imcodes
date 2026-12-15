@@ -18,28 +18,34 @@ const SRC = join(__dirname, '..', 'src', 'components', 'SessionControls.tsx');
 const source = readFileSync(SRC, 'utf8');
 
 describe('SessionControls Quick static migration guards', () => {
-  it('renders shortcut-btn-peer-audit immediately before shortcut-btn-auto', () => {
-    const peerIdx = source.indexOf('class="shortcut-btn shortcut-btn-icon shortcut-btn-peer-audit"');
+  it('renders shortcut-btn-skills immediately before shortcut-btn-auto inside autoRef', () => {
+    const skillsIdx = source.indexOf('data-testid="quick-skills-btn"');
     const autoIdx = source.indexOf('class={`shortcut-btn shortcut-btn-auto ${quickAutoModeClass}`}');
-    expect(peerIdx).toBeGreaterThan(-1);
+    expect(skillsIdx).toBeGreaterThan(-1);
     expect(autoIdx).toBeGreaterThan(-1);
-    expect(peerIdx).toBeLessThan(autoIdx);
+    expect(skillsIdx).toBeLessThan(autoIdx);
   });
 
-  it('Peer Audit icon data-testid is peer-audit-icon', () => {
-    expect(source).toContain('data-testid="peer-audit-icon"');
-    expect(source).toContain('class="shortcut-btn-peer-audit-icon"');
+  it('Skills icon data-testid is quick-skills-btn and removes standalone peer-audit-icon from toolbar', () => {
+    expect(source).toContain('data-testid="quick-skills-btn"');
+    expect(source).toContain('class="shortcut-btn-skills-icon"');
+    expect(source).not.toContain('data-testid="peer-audit-icon"');
+    expect(source).not.toContain('shortcut-btn-peer-audit');
     expect(source).not.toContain("t('peerAuditQuick.iconLabel').slice(0, 1)");
   });
 
-  it('keeps Quick Audit available independently from the Brain-only Auto gate', () => {
-    const peerBtnIdx = source.indexOf('class="shortcut-btn shortcut-btn-icon shortcut-btn-peer-audit"');
+  it('moves Quick Audit inside menu-dropdown-auto gated by canQuickPeerAudit while keeping Quick Skills independent of Brain-only Auto gate', () => {
+    const skillsBtnIdx = source.indexOf('data-testid="quick-skills-btn"');
     const autoBtnIdx = source.indexOf('class={`shortcut-btn shortcut-btn-auto ${quickAutoModeClass}`}');
-    const peerGateIdx = source.lastIndexOf('{canQuickPeerAudit && (', peerBtnIdx);
+    const autoMenuIdx = source.indexOf('class="menu-dropdown menu-dropdown-auto"');
+    const peerMenuIdx = source.indexOf('data-testid="peer-audit-menu-item"', autoMenuIdx);
     const autoGateIdx = source.lastIndexOf('{canQuickViewSupervision && <>', autoBtnIdx);
-    expect(peerGateIdx).toBeLessThan(peerBtnIdx);
-    expect(autoGateIdx).toBeGreaterThan(peerBtnIdx);
+    expect(skillsBtnIdx).toBeLessThan(autoGateIdx);
     expect(autoGateIdx).toBeLessThan(autoBtnIdx);
+    expect(autoMenuIdx).toBeGreaterThan(autoBtnIdx);
+    expect(peerMenuIdx).toBeGreaterThan(autoMenuIdx);
+    const beforePeerMenu = source.slice(autoMenuIdx, peerMenuIdx);
+    expect(beforePeerMenu).toContain('{canQuickPeerAudit && (');
   });
 
   it('does not reintroduce the old Quick peer-audit controller call', () => {
@@ -47,16 +53,15 @@ describe('SessionControls Quick static migration guards', () => {
     expect(source).not.toContain('peerAuditApi.start');
   });
 
-  it('Peer Audit icon is the immediate button sibling before Auto inside autoRef', () => {
+  it('Skills icon is inside shortcuts-model-supervision / autoRef immediately before Auto', () => {
     // Both controls share one wrapper so keyboard/focus positioning and the
-    // user-requested left-of-Auto placement cannot drift across reloads.
-    const peerBlockIdx = source.indexOf('shortcut-btn-peer-audit');
-    // Look at ~250 chars of context before to find the wrapping div.
-    const beforePeer = source.slice(Math.max(0, peerBlockIdx - 400), peerBlockIdx);
-    expect(beforePeer).toContain('shortcuts-model');
-    expect(beforePeer).toContain('ref={autoRef}');
-    const afterPeer = source.slice(peerBlockIdx, peerBlockIdx + 1400);
-    expect(afterPeer.indexOf('shortcut-btn-auto')).toBeGreaterThan(0);
+    // left-of-Auto placement cannot drift across reloads.
+    const skillsBlockIdx = source.indexOf('shortcut-btn-skills');
+    const beforeSkills = source.slice(Math.max(0, skillsBlockIdx - 400), skillsBlockIdx);
+    expect(beforeSkills).toContain('shortcuts-model');
+    expect(beforeSkills).toContain('ref={autoRef}');
+    const afterSkills = source.slice(skillsBlockIdx, skillsBlockIdx + 1800);
+    expect(afterSkills.indexOf('shortcut-btn-auto')).toBeGreaterThan(0);
   });
 
   it('does not mutate supervision Auto color/dot', () => {

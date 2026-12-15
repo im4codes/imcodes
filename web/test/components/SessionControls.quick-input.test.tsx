@@ -1424,14 +1424,17 @@ describe('inline ^ controlled-node paste filtering', () => {
       });
       expect(document.body.textContent).not.toContain('stale-srv1-skill');
 
-      // Click second duplicate-name skill -> inserts disambiguated marker onto existing draft & closes panel
+      // Click second duplicate-name skill -> mounts chip above input without polluting composer text, closes panel
       const skillButtons = Array.from(document.body.querySelectorAll<HTMLButtonElement>('.qp-skill-item-btn'));
       fireEvent.click(skillButtons[1]);
 
-      expect(input.textContent).toBe('existing draft $$(deploy@user/deploy) ');
+      expect(input.textContent).toBe('existing draft');
       expect(document.querySelector('.qp')).toBeNull();
+      const mountedChip = screen.getByTestId('composer-mounted-skill-deploy');
+      expect(mountedChip.getAttribute('data-skill-marker')).toBe('$$(deploy@user/deploy)');
+      expect(screen.getByTestId('quick-skills-count').textContent).toBe('1');
 
-      // Also verify `$de` autocomplete reuses disambiguated marker insertion
+      // Also verify `$de` autocomplete keeps inline disambiguated marker insertion
       input.textContent = 'run $de';
       fireEvent.input(input);
       const skillOpts = document.body.querySelectorAll('[data-skill-name="deploy"]');
@@ -1524,5 +1527,281 @@ describe('inline ^ controlled-node paste filtering', () => {
     } finally {
       apiFetchMock.mockResolvedValue({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] } });
     }
+  });
+
+  it('opens QuickInputPanel directly on skills tab from toolbar button, switches from quick to skills without closing, and toggles closed on skills tab', async () => {
+    const apiMod = await import('../../src/api.js');
+    const apiFetchMock = vi.mocked(apiMod.apiFetch);
+    apiFetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/agent-skills')) {
+        return Promise.resolve({
+          skills: [{ name: 'audit-pr', description: 'Review PR', source: 'team/audit-pr', layer: 'project' }],
+        });
+      }
+      return Promise.resolve({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] } });
+    });
+
+    try {
+      const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), sendInput: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+      render(
+        <SessionControls
+          ws={ws}
+          activeSession={makeSession({ name: 'sess-skills-nav', projectDir: '/repo-nav' })}
+          quickData={makeQuickData()}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-1"
+        />,
+      );
+
+      // 1. ⚡ opens 'quick' tab
+      fireEvent.click(screen.getByTitle('Quick input'));
+      expect(document.querySelector('.qp')).toBeTruthy();
+      expect(document.body.querySelector('[data-testid="qp-skill-search"]')).toBeNull();
+
+      // 2. Clicking quick-skills-btn while open on 'quick' (mousedown + click) switches to 'skills' without closing
+      const skillsBtn = screen.getByTestId('quick-skills-btn');
+      fireEvent.mouseDown(skillsBtn);
+      fireEvent.click(skillsBtn);
+      await waitFor(() => {
+        expect(document.body.querySelector('[data-testid="qp-skill-search"]')).toBeTruthy();
+      });
+      expect(skillsBtn.classList.contains('is-active')).toBe(true);
+
+      // 3. Clicking quick-skills-btn again while already on 'skills' closes the panel
+      fireEvent.mouseDown(skillsBtn);
+      fireEvent.click(skillsBtn);
+      expect(document.querySelector('.qp')).toBeNull();
+      expect(skillsBtn.classList.contains('is-active')).toBe(false);
+
+      // 4. Clicking quick-skills-btn from closed opens straight on 'skills' tab; clicking ⚡ switches back to 'quick'
+      fireEvent.click(skillsBtn);
+      expect(document.body.querySelector('[data-testid="qp-skill-search"]')).toBeTruthy();
+      fireEvent.click(screen.getByTitle('Quick input'));
+      expect(document.querySelector('.qp')).toBeTruthy();
+      expect(document.body.querySelector('[data-testid="qp-skill-search"]')).toBeNull();
+    } finally {
+      apiFetchMock.mockResolvedValue({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] } });
+    }
+  });
+
+  it('mounts deduplicated skill chips, supports removal, sends canonical markers without duplicating inline markers, isolates per-session/server drafts, and clears on successful send', async () => {
+    const apiMod = await import('../../src/api.js');
+    const apiFetchMock = vi.mocked(apiMod.apiFetch);
+    apiFetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/agent-skills')) {
+        return Promise.resolve({
+          skills: [
+            { name: 'deploy', description: 'Project deploy', source: 'project/deploy', layer: 'project' },
+            { name: 'deploy', description: 'User deploy', source: 'user/deploy', layer: 'user' },
+            { name: 'review', description: 'Code review', source: 'team/review', layer: 'project' },
+          ],
+        });
+      }
+      return Promise.resolve({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] } });
+    });
+
+    try {
+      const ws = {
+        connected: true,
+        send: vi.fn(),
+        sendSessionCommand: vi.fn(),
+        sendSessionCommandUrgent: vi.fn(),
+        sendInput: vi.fn(),
+        onMessage: vi.fn(() => () => {}),
+      } as any;
+      const onSend = vi.fn();
+      const quickData = makeQuickData();
+      const view = render(
+        <SessionControls
+          ws={ws}
+          connected
+          onSend={onSend}
+          activeSession={makeSession({ name: 'sess-a', projectDir: '/repo-a' })}
+          quickData={quickData}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-a"
+        />,
+      );
+
+      // Mount first 'deploy' (project)
+      fireEvent.click(screen.getByTestId('quick-skills-btn'));
+      await waitFor(() => expect(document.body.querySelectorAll('.qp-skill-item-btn')).toHaveLength(3));
+      fireEvent.click(document.body.querySelectorAll<HTMLButtonElement>('.qp-skill-item-btn')[0]!);
+
+      // Clicking the same skill again deduplicates by full marker
+      fireEvent.click(screen.getByTestId('quick-skills-btn'));
+      expect(document.body.querySelectorAll('.qp-skill-item-btn')[0]!.closest('.qp-skill-item')?.classList.contains('is-mounted')).toBe(true);
+      fireEvent.click(document.body.querySelectorAll<HTMLButtonElement>('.qp-skill-item-btn')[0]!);
+      expect(screen.getAllByTestId('composer-mounted-skill-deploy')).toHaveLength(1);
+
+      // Mount second same-name 'deploy' (user) and 'review'
+      fireEvent.click(screen.getByTestId('quick-skills-btn'));
+      fireEvent.click(document.body.querySelectorAll<HTMLButtonElement>('.qp-skill-item-btn')[1]!);
+      fireEvent.click(screen.getByTestId('quick-skills-btn'));
+      fireEvent.click(document.body.querySelectorAll<HTMLButtonElement>('.qp-skill-item-btn')[2]!);
+
+      expect(screen.getAllByTestId('composer-mounted-skill-deploy')).toHaveLength(2);
+      expect(screen.getByTestId('composer-mounted-skill-review')).toBeTruthy();
+      expect(screen.getByTestId('quick-skills-count').textContent).toBe('3');
+      // Duplicate-name mounted chips show disambiguated source label
+      const deployChips = screen.getAllByTestId('composer-mounted-skill-deploy');
+      expect(deployChips[0]!.textContent).toContain('deploy (project/deploy)');
+      expect(deployChips[1]!.textContent).toContain('deploy (user/deploy)');
+
+      // Unmount 'review' chip via remove button
+      fireEvent.click(screen.getByTestId('composer-mounted-skill-remove-review'));
+      expect(screen.queryByTestId('composer-mounted-skill-review')).toBeNull();
+      expect(screen.getByTestId('quick-skills-count').textContent).toBe('2');
+
+      // Switch to sess-b on same server -> zero bleed on first render, empty mounted chips
+      view.rerender(
+        <SessionControls
+          ws={ws}
+          connected
+          onSend={onSend}
+          activeSession={makeSession({ name: 'sess-b', projectDir: '/repo-b' })}
+          quickData={quickData}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-a"
+        />,
+      );
+      expect(screen.queryByTestId('composer-mounted-skills')).toBeNull();
+      expect(screen.queryByTestId('quick-skills-count')).toBeNull();
+
+      // Switch to same session name on DIFFERENT server (srv-b) -> also isolated!
+      view.rerender(
+        <SessionControls
+          ws={ws}
+          connected
+          onSend={onSend}
+          activeSession={makeSession({ name: 'sess-a', projectDir: '/repo-a' })}
+          quickData={quickData}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-b"
+        />,
+      );
+      expect(screen.queryByTestId('composer-mounted-skills')).toBeNull();
+
+      // Switch back to (srv-a, sess-a) -> sessionStorage draft restores the 2 deploy chips!
+      view.rerender(
+        <SessionControls
+          ws={ws}
+          connected
+          onSend={onSend}
+          activeSession={makeSession({ name: 'sess-a', projectDir: '/repo-a' })}
+          quickData={quickData}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-a"
+        />,
+      );
+      await waitFor(() => {
+        expect(screen.getAllByTestId('composer-mounted-skill-deploy')).toHaveLength(2);
+      });
+
+      // Hand-typing one identical marker in body should NOT emit it twice on send
+      const input = screen.getByRole('textbox') as HTMLDivElement;
+      input.textContent = 'check $$(deploy@project/deploy) now';
+      fireEvent.input(input);
+
+      // Disconnected state disables Send button and retains mounted chips on click
+      view.rerender(
+        <SessionControls
+          ws={ws}
+          connected={false}
+          onSend={onSend}
+          activeSession={makeSession({ name: 'sess-a', projectDir: '/repo-a' })}
+          quickData={quickData}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-a"
+        />,
+      );
+      const disconnectedSendBtn = document.querySelector('button.btn.btn-primary') as HTMLButtonElement;
+      expect(disconnectedSendBtn.disabled).toBe(true);
+      expect(screen.getAllByTestId('composer-mounted-skill-deploy')).toHaveLength(2);
+      expect(ws.sendSessionCommandUrgent).not.toHaveBeenCalled();
+
+      // Reconnect, trigger send-time rejection while an upload is in flight, verify chips stay intact on Enter rejection
+      let resolveUpload: ((val: { attachment: { daemonPath: string } }) => void) | null = null;
+      vi.mocked(apiMod.uploadFile).mockImplementationOnce(() => new Promise((resolve) => { resolveUpload = resolve; }));
+      view.rerender(
+        <SessionControls
+          ws={ws}
+          connected
+          onSend={onSend}
+          activeSession={makeSession({ name: 'sess-a', projectDir: '/repo-a' })}
+          quickData={quickData}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-a"
+        />,
+      );
+      const liveInput = screen.getByRole('textbox') as HTMLDivElement;
+      liveInput.textContent = 'check $$(deploy@project/deploy) now';
+      fireEvent.input(liveInput);
+      const pendingFile = new File(['abc'], 'wait.txt', { type: 'text/plain' });
+      fireEvent.drop(liveInput, { dataTransfer: { files: [pendingFile], types: ['Files'], dropEffect: 'copy' } });
+      await waitFor(() => expect(vi.mocked(apiMod.uploadFile)).toHaveBeenCalledTimes(1));
+
+      fireEvent.keyDown(liveInput, { key: 'Enter' });
+      expect(screen.getAllByTestId('composer-mounted-skill-deploy')).toHaveLength(2);
+      expect(ws.sendSessionCommandUrgent).not.toHaveBeenCalled();
+
+      // Finish upload (proving attachment + mounted skill coexistence) and send: prepends attachment + non-duplicated mounted markers and clears chips + storage
+      resolveUpload?.({ attachment: { daemonPath: '/tmp/wait.txt' } });
+      await waitFor(() => {
+        expect(document.querySelector('.attachment-badge-name')?.textContent).toBe('wait.txt');
+        expect((document.querySelector('button.btn.btn-primary') as HTMLButtonElement).disabled).toBe(false);
+      });
+      const sendBtn = document.querySelector('button.btn.btn-primary') as HTMLButtonElement;
+      fireEvent.click(sendBtn);
+      const sentPayload = ws.sendSessionCommandUrgent.mock.calls.at(-1)?.[1] as { text?: string } | undefined;
+      expect(sentPayload?.text).toBe('#1:(/tmp/wait.txt) $$(deploy@user/deploy) check $$(deploy@project/deploy) now');
+      expect(screen.queryByTestId('composer-mounted-skills')).toBeNull();
+      expect(screen.queryByTestId('quick-skills-count')).toBeNull();
+      expect(sessionStorage.getItem('rcc_draft_skills_srv-a:session:sess-a')).toBeNull();
+    } finally {
+      apiFetchMock.mockResolvedValue({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] } });
+    }
+  });
+
+  it('hides quick-skills-btn on shell sessions and disables it for read-only shared viewers', () => {
+    const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), sendInput: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    const view = render(
+      <SessionControls
+        ws={ws}
+        connected
+        activeSession={makeSession({ name: 'shell-1', agentType: 'shell', runtimeType: 'process' })}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+    expect(screen.queryByTestId('quick-skills-btn')).toBeNull();
+
+    view.rerender(
+      <SessionControls
+        ws={ws}
+        connected
+        activeSession={makeSession({
+          name: 'viewer-1',
+          agentType: 'claude-code-sdk',
+          runtimeType: 'transport',
+          sharedState: { effectiveRole: 'viewer', status: 'active' } as any,
+        })}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+    const skillsBtn = screen.getByTestId('quick-skills-btn') as HTMLButtonElement;
+    expect(skillsBtn.disabled).toBe(true);
   });
 });

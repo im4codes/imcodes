@@ -1482,7 +1482,13 @@
     "delete_item": "刪除",
     "verification_source": "驗證來源",
     "skills_search_placeholder": "依名稱、來源或描述搜尋技能…",
-    "skills_usage_hint": "點擊技能即可將 $$(skill) 標記插入輸入框；在輸入框輸入 $ 亦可自動補全。"
+    "skills_usage_hint": "點擊技能即可像附件一樣掛載到輸入框上方；在輸入框輸入 $ 亦可自動補全。",
+    "skills_btn_label": "技能",
+    "skills_btn_aria": "瀏覽並掛載可用技能",
+    "skills_btn_tooltip": "瀏覽並掛載技能",
+    "skills_btn_tooltip_mounted": "已掛載 {{count}} 個技能 — 點擊可繼續新增或檢視",
+    "skill_mounted": "已掛載",
+    "skill_unmount": "移除技能 {{name}}"
   },
   "file_browser": {
     "title_dir": "選擇目錄",

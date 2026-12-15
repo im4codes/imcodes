@@ -1482,7 +1482,13 @@
     "delete_item": "削除",
     "verification_source": "検証ソース",
     "skills_search_placeholder": "名前・取得元・説明でスキルを検索…",
-    "skills_usage_hint": "スキルをタップして $$(skill) 参照を挿入します。入力欄で $ を入力しても補完できます。"
+    "skills_usage_hint": "スキルをタップすると入力欄の上に添付されます。入力欄で $ を入力して補完もできます。",
+    "skills_btn_label": "スキル",
+    "skills_btn_aria": "利用可能なスキルを参照して添付",
+    "skills_btn_tooltip": "スキルを参照して添付",
+    "skills_btn_tooltip_mounted": "{{count}} 件のスキルを添付中 — クリックして追加・確認",
+    "skill_mounted": "添付済み",
+    "skill_unmount": "スキル {{name}} を外す"
   },
   "file_browser": {
     "title_dir": "ディレクトリを選択",

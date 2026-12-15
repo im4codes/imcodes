@@ -1482,7 +1482,13 @@
     "delete_item": "삭제",
     "verification_source": "검증 소스",
     "skills_search_placeholder": "이름, 출처 또는 설명으로 스킬 검색…",
-    "skills_usage_hint": "스킬을 탭하여 $$(skill) 참조를 삽입하세요. 입력창에 $를 입력해 자동 완성할 수도 있습니다."
+    "skills_usage_hint": "스킬을 탭하면 입력창 위에 첨부됩니다. 입력창에 $를 입력해 자동 완성할 수도 있습니다.",
+    "skills_btn_label": "스킬",
+    "skills_btn_aria": "사용 가능한 스킬 찾아보기 및 첨부",
+    "skills_btn_tooltip": "스킬 찾아보기 및 첨부",
+    "skills_btn_tooltip_mounted": "{{count}}개 스킬 첨부됨 — 클릭하여 추가하거나 확인",
+    "skill_mounted": "첨부됨",
+    "skill_unmount": "스킬 {{name}} 제거"
   },
   "file_browser": {
     "title_dir": "디렉토리 선택",

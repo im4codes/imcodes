@@ -1538,9 +1538,13 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   from { background-position: 130% 0, 0 0, 0 0; }
   to { background-position: -125% 0, 0 0, 0 0; }
 }
-.shortcut-btn-peer-audit { width: auto; min-width: 28px; height: 26px; box-sizing: border-box; gap: 5px; padding-inline: 7px; color: #8ea3ba; }
-.shortcut-btn-peer-audit-icon { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
-.shortcut-btn-peer-audit-label { font-size: 10px; font-weight: 650; line-height: 1; white-space: nowrap; }
+.shortcut-btn-skills { width: auto; min-width: 28px; height: 26px; box-sizing: border-box; gap: 5px; padding-inline: 7px; color: #94a3b8; }
+.shortcut-btn-skills-icon { width: 15px; height: 15px; flex-shrink: 0; fill: none; stroke: currentColor; stroke-width: 1.85; stroke-linecap: round; stroke-linejoin: round; }
+.shortcut-btn-skills-label { font-size: 10px; font-weight: 650; line-height: 1; white-space: nowrap; }
+.shortcut-btn-skills-count { display: inline-flex; align-items: center; justify-content: center; min-width: 14px; height: 14px; padding: 0 4px; border-radius: 999px; background: rgba(56, 189, 248, 0.22); border: 1px solid rgba(56, 189, 248, 0.5); color: #bae6fd; font-size: 9px; font-weight: 700; line-height: 1; }
+.shortcut-btn-skills.is-active,
+.shortcut-btn-skills.has-mounted { border-color: rgba(56, 189, 248, 0.58); background: rgba(14, 116, 144, 0.24); color: #e0f2fe; }
+.shortcut-btn-skills:hover:not(:disabled) { color: #e0f2fe; }
 .shortcut-btn-auto-dot { width: 6px; height: 6px; border-radius: 999px; flex-shrink: 0; background: var(--shortcut-auto-primary); box-shadow: 0 0 0 1px rgba(255,255,255,0.08); }
 .shortcut-btn-auto-active .shortcut-btn-auto-dot { box-shadow: 0 0 7px var(--shortcut-auto-primary), 0 0 13px var(--shortcut-auto-secondary); animation: shortcut-btn-auto-dot-pulse 1.05s ease-in-out infinite; }
 @keyframes shortcut-btn-auto-dot-pulse {
@@ -2300,6 +2304,9 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
 .quote-badge .attachment-badge-icon { color: #a78bfa; }
 .quote-badge.task-quote-badge { border-color: rgba(56,189,248,0.48); background: rgba(14,116,144,0.28); }
 .quote-badge.task-quote-badge .attachment-badge-icon { color: #38bdf8; }
+.mounted-skill-badge { border-color: rgba(56, 189, 248, 0.36); background: rgba(14, 116, 144, 0.22); color: #cbd5e1; }
+.mounted-skill-badge .mounted-skill-badge-icon { display: inline-flex; align-items: center; color: #38bdf8; }
+.mounted-skill-badge-svg { width: 12px; height: 12px; flex-shrink: 0; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
 .controls-target-bubble {
   position: relative;
   z-index: 1;
@@ -3885,8 +3892,9 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
     padding-left: 0;
     padding-right: 0;
   }
-  .shortcut-btn-peer-audit { gap: 0; }
-  .shortcut-btn-peer-audit-label { display: none; }
+  .shortcut-btn-skills { gap: 0; }
+  .shortcut-btn-skills.has-mounted { width: auto; min-width: 26px; gap: 3px; padding-inline: 5px; }
+  .shortcut-btn-skills-label { display: none; }
   .p2p-settings-btn { gap: 0; padding-left: 6px; padding-right: 6px; min-width: auto; }
   .p2p-settings-label { display: none; }
   .session-ctx-wrap { gap: 3px; padding: 4px 5px 4px 0; }
@@ -15688,6 +15696,22 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .qp-skill-item:hover {
   border-color: rgba(56, 189, 248, 0.42);
   background: rgba(255, 255, 255, 0.08);
+}
+.qp-skill-item.is-mounted {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(14, 116, 144, 0.16);
+}
+.qp-skill-mounted-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 650;
+  color: #bae6fd;
+  background: rgba(56, 189, 248, 0.18);
+  border: 1px solid rgba(56, 189, 248, 0.42);
+  white-space: nowrap;
 }
 .qp-skill-item-btn {
   display: grid;

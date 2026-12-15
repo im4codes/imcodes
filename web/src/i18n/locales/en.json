@@ -1482,7 +1482,13 @@
     "delete_item": "Delete",
     "verification_source": "Verification source",
     "skills_search_placeholder": "Search skills by name, source, or description…",
-    "skills_usage_hint": "Tap a skill to insert its $$(skill) reference. Type $ in the composer to autocomplete."
+    "skills_usage_hint": "Tap a skill to attach it above the input. Type $ in the composer to insert inline.",
+    "skills_btn_label": "Skills",
+    "skills_btn_aria": "Browse and attach agent skills",
+    "skills_btn_tooltip": "Browse and attach skills",
+    "skills_btn_tooltip_mounted": "{{count}} skill(s) attached — click to add or manage",
+    "skill_mounted": "Attached",
+    "skill_unmount": "Remove skill {{name}}"
   },
   "file_browser": {
     "title_dir": "Select Directory",

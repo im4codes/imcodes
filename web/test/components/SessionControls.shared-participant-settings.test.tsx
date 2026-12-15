@@ -141,7 +141,10 @@ describe('SessionControls shared participant settings entry points', () => {
     fireEvent.click(auto);
 
     const menu = document.querySelector('.menu-dropdown-auto') as HTMLElement;
-    const options = within(menu).getAllByRole('button').filter((button) => button.textContent !== 'Supervision settings');
+    expect(within(menu).getByTestId('peer-audit-menu-item')).toBeTruthy();
+    const options = within(menu).getAllByRole('button').filter(
+      (button) => button.textContent !== 'Supervision settings' && button.getAttribute('data-testid') !== 'peer-audit-menu-item',
+    );
     expect(options).toHaveLength(2);
     for (const option of options) {
       expect((option as HTMLButtonElement).disabled).toBe(false);
@@ -341,6 +344,8 @@ describe('SessionControls shared participant settings entry points', () => {
       />,
     );
     expect(view.container.querySelector('[data-testid="peer-audit-icon"]')).toBeNull();
+    expect(view.container.querySelector('[data-testid="quick-skills-btn"]')).toBeTruthy();
+    expect((view.container.querySelector('[data-testid="quick-skills-btn"]') as HTMLButtonElement).disabled).toBe(false);
     expect(view.container.querySelector('.shortcut-btn-auto')).toBeNull();
 
     fireEvent.click(screen.getByTitle('Actions'));
@@ -368,8 +373,10 @@ describe('SessionControls shared participant settings entry points', () => {
     fireEvent.click(screen.getByTitle('Actions'));
     const viewerMenu = document.querySelector('.session-actions-menu') as HTMLElement;
     expect(viewerMenu).not.toBeNull();
+    expect((view.container.querySelector('[data-testid="quick-skills-btn"]') as HTMLButtonElement).disabled).toBe(true);
     expect(within(viewerMenu).queryByRole('button', { name: 'Supervision settings' })).toBeNull();
     expect(within(viewerMenu).queryByRole('button', { name: 'Settings' })).toBeNull();
+    expect(within(viewerMenu).queryByTestId('peer-audit-menu-item')).toBeNull();
     view.unmount();
 
     const shellView = render(

@@ -1482,7 +1482,13 @@
     "delete_item": "Eliminar",
     "verification_source": "Origen de verificación",
     "skills_search_placeholder": "Buscar skills por nombre, origen o descripción…",
-    "skills_usage_hint": "Pulsa un skill para insertar su referencia $$(skill). Escribe $ en el editor para autocompletar."
+    "skills_usage_hint": "Pulsa un skill para adjuntarlo sobre el editor. Escribe $ en el editor para insertarlo en línea.",
+    "skills_btn_label": "Skills",
+    "skills_btn_aria": "Explorar y adjuntar skills de agente",
+    "skills_btn_tooltip": "Explorar y adjuntar skills",
+    "skills_btn_tooltip_mounted": "{{count}} skill(s) adjunto(s) — pulsa para añadir o revisar",
+    "skill_mounted": "Adjunto",
+    "skill_unmount": "Quitar skill {{name}}"
   },
   "file_browser": {
     "title_dir": "Seleccionar directorio",

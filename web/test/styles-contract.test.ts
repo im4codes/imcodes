@@ -285,14 +285,22 @@ describe('styles.css regression contracts', () => {
     expect(scrollRule).toMatch(/touch-action:\s*pan-y/);
   });
 
-  it('shows the fast-audit label on desktop and keeps the mobile control icon-only', () => {
-    const desktopRule = css.match(/\.shortcut-btn-peer-audit-label\s*\{[^}]*\}/)?.[0];
+  it('shows the Skills label on desktop, keeps the mobile control icon-only, and styles mounted skill badges', () => {
+    const desktopRule = css.match(/\.shortcut-btn-skills-label\s*\{[^}]*\}/)?.[0];
     expect(desktopRule).toBeTruthy();
     expect(desktopRule).not.toMatch(/display:\s*none/);
 
-    const mobileRule = css.match(/@media\s*\(max-width:\s*640px\)\s*\{[\s\S]*?\.shortcut-btn-peer-audit-label\s*\{[^}]*\}/)?.[0];
+    const iconRule = css.match(/\.shortcut-btn-skills-icon\s*\{[^}]*\}/)?.[0];
+    expect(iconRule).toBeTruthy();
+    expect(iconRule).toMatch(/width:\s*15px/);
+    expect(iconRule).toMatch(/height:\s*15px/);
+
+    const mobileRule = css.match(/@media\s*\(max-width:\s*640px\)\s*\{[\s\S]*?\.shortcut-btn-skills-label\s*\{[^}]*\}/)?.[0];
     expect(mobileRule).toBeTruthy();
     expect(mobileRule).toMatch(/display:\s*none/);
+
+    const badgeRule = css.match(/\.mounted-skill-badge\s*\{[^}]*\}/)?.[0];
+    expect(badgeRule).toBeTruthy();
   });
 
   it('never clips the delegation card header and keeps ids secondary on narrow screens', () => {

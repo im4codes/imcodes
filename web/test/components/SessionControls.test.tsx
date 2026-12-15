@@ -8581,7 +8581,7 @@ afterEach(() => {
     expect(autoBtn.getAttribute('aria-expanded')).toBe('false');
   });
 
-  it('mounts the accessible Peer Audit control immediately before Auto while mode is off', () => {
+  it('mounts the accessible Skills control immediately before Auto while Quick Audit lives inside Auto dropdown', () => {
     render(
       <SessionControls
         ws={makeWs() as any}
@@ -8597,18 +8597,22 @@ afterEach(() => {
         quickData={makeQuickData() as any}
       />,
     );
-    const peer = screen.getByTestId('peer-audit-icon');
+    expect(screen.queryByTestId('peer-audit-icon')).toBeNull();
+    const skillsBtn = screen.getByTestId('quick-skills-btn');
     const auto = screen.getByRole('button', { name: /^Auto$/ });
-    expect(peer.getAttribute('data-testid')).toBe('peer-audit-icon');
-    expect(auto.previousElementSibling).toBe(peer);
-    expect(peer.getAttribute('aria-label')).toBeTruthy();
-    expect(peer.textContent).toContain('shortLabel');
-    expect(peer.querySelector('.shortcut-btn-peer-audit-label')).not.toBeNull();
-    expect(peer.querySelector('svg.shortcut-btn-peer-audit-icon')).not.toBeNull();
-    expect(peer.parentElement?.classList.contains('shortcuts-model-supervision')).toBe(true);
+    expect(skillsBtn.getAttribute('data-testid')).toBe('quick-skills-btn');
+    expect(auto.previousElementSibling).toBe(skillsBtn);
+    expect(skillsBtn.getAttribute('aria-label')).toBeTruthy();
+    expect(skillsBtn.textContent).toContain('skills_btn_label');
+    expect(skillsBtn.querySelector('.shortcut-btn-skills-label')).not.toBeNull();
+    expect(skillsBtn.querySelector('svg.shortcut-btn-skills-icon')).not.toBeNull();
+    expect(skillsBtn.parentElement?.classList.contains('shortcuts-model-supervision')).toBe(true);
+
+    fireEvent.click(auto);
+    expect(screen.getByTestId('peer-audit-menu-item')).toBeTruthy();
   });
 
-  it('keeps Quick Audit for a worker transport session but does not expose automatic mode', () => {
+  it('keeps Quick Audit inside Actions menu for a worker transport session without exposing automatic mode', () => {
     render(
       <SessionControls
         ws={makeWs() as any}
@@ -8624,8 +8628,11 @@ afterEach(() => {
       />,
     );
 
-    expect(screen.getByTestId('peer-audit-icon')).toBeTruthy();
+    expect(screen.getByTestId('quick-skills-btn')).toBeTruthy();
+    expect(screen.queryByTestId('peer-audit-icon')).toBeNull();
     expect(screen.queryByRole('button', { name: /^Auto$/ })).toBeNull();
+    fireEvent.click(screen.getByTitle('actions'));
+    expect(screen.getByTestId('peer-audit-menu-item')).toBeTruthy();
   });
 
   it('quick audit reuses ordinary @agent orchestration without local state gating', () => {
@@ -8655,7 +8662,8 @@ afterEach(() => {
       />,
     );
 
-    fireEvent.click(screen.getByTestId('peer-audit-icon'));
+    fireEvent.click(screen.getByRole('button', { name: /^Auto$/ }));
+    fireEvent.click(screen.getByTestId('peer-audit-menu-item'));
     expect(screen.getByTestId('quick-agent-delegation-dialog')).toBeDefined();
     expect(screen.getByText('Reviewer')).toBeDefined();
     expect(screen.getByText('claude-opus-4-7')).toBeDefined();
@@ -8697,7 +8705,8 @@ afterEach(() => {
       />,
     );
 
-    fireEvent.click(screen.getByTestId('peer-audit-icon'));
+    fireEvent.click(screen.getByRole('button', { name: /^Auto$/ }));
+    fireEvent.click(screen.getByTestId('peer-audit-menu-item'));
     fireEvent.click(screen.getByTestId('quick-agent-delegation-candidate'));
 
     const sent = gatherSendCalls(ws).at(-1)!;
@@ -8732,7 +8741,8 @@ afterEach(() => {
 
     fireEvent.click(screen.getByRole('button', { name: /edit/i }));
     expect((screen.getByRole('textbox') as HTMLDivElement).textContent).toBe('queued original');
-    fireEvent.click(screen.getByTestId('peer-audit-icon'));
+    fireEvent.click(screen.getByRole('button', { name: /^Auto$/ }));
+    fireEvent.click(screen.getByTestId('peer-audit-menu-item'));
     fireEvent.click(screen.getByTestId('quick-agent-delegation-candidate'));
 
     expect(ws.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'session.edit_queued_message' }));
@@ -8755,7 +8765,8 @@ afterEach(() => {
         quickData={makeQuickData() as any}
       />,
     );
-    fireEvent.click(screen.getByTestId('peer-audit-icon'));
+    fireEvent.click(screen.getByRole('button', { name: /^Auto$/ }));
+    fireEvent.click(screen.getByTestId('peer-audit-menu-item'));
     fireEvent.click(screen.getByTestId('quick-agent-delegation-candidate'));
     expect(screen.getByTestId('quick-agent-delegation-dialog')).toBeDefined();
     expect(screen.getByTestId('quick-agent-delegation-error').textContent).toBe('sendFailed');
@@ -8772,7 +8783,8 @@ afterEach(() => {
         quickData={makeQuickData() as any}
       />,
     );
-    fireEvent.click(screen.getByTestId('peer-audit-icon'));
+    fireEvent.click(screen.getByRole('button', { name: /^Auto$/ }));
+    fireEvent.click(screen.getByTestId('peer-audit-menu-item'));
     fireEvent.click(screen.getByText('custom'));
     fireEvent.input(screen.getByTestId('quick-agent-delegation-custom'), { target: { value: '/stop check this' } });
     fireEvent.click(screen.getByTestId('quick-agent-delegation-candidate'));
@@ -8803,7 +8815,8 @@ afterEach(() => {
         quickData={makeQuickData() as any}
       />,
     );
-    fireEvent.click(screen.getByTestId('peer-audit-icon'));
+    fireEvent.click(screen.getByRole('button', { name: /^Auto$/ }));
+    fireEvent.click(screen.getByTestId('peer-audit-menu-item'));
     const dialog = screen.getByTestId('quick-agent-delegation-dialog');
     expect(within(dialog).getAllByTestId('quick-agent-delegation-candidate')).toHaveLength(2);
     expect(dialog.textContent).toContain('Child');
@@ -8832,7 +8845,8 @@ afterEach(() => {
         quickData={makeQuickData() as any}
       />,
     );
-    fireEvent.click(screen.getByTestId('peer-audit-icon'));
+    fireEvent.click(screen.getByRole('button', { name: /^Auto$/ }));
+    fireEvent.click(screen.getByTestId('peer-audit-menu-item'));
     const dialog = screen.getByTestId('quick-agent-delegation-dialog');
     const rows = within(dialog).getAllByTestId('quick-agent-delegation-candidate') as HTMLButtonElement[];
     expect(rows).toHaveLength(4);
@@ -8860,7 +8874,8 @@ afterEach(() => {
         quickData={makeQuickData() as any}
       />,
     );
-    fireEvent.click(screen.getByTestId('peer-audit-icon'));
+    fireEvent.click(screen.getByTitle('actions'));
+    fireEvent.click(screen.getByTestId('peer-audit-menu-item'));
     const dialog = screen.getByTestId('quick-agent-delegation-dialog');
     expect(within(dialog).getAllByTestId('quick-agent-delegation-candidate')).toHaveLength(2);
     expect(dialog.textContent).toContain('Project main');
@@ -8896,7 +8911,8 @@ afterEach(() => {
       />,
     );
     await flushAsync();
-    fireEvent.click(screen.getByTestId('peer-audit-icon'));
+    fireEvent.click(screen.getByRole('button', { name: /^Auto$/ }));
+    fireEvent.click(screen.getByTestId('peer-audit-menu-item'));
     const rows = within(screen.getByTestId('quick-agent-delegation-dialog'))
       .getAllByTestId('quick-agent-delegation-candidate');
     expect(rows[0]!.textContent).toContain('Team reviewer');
@@ -8918,7 +8934,8 @@ afterEach(() => {
         quickData={makeQuickData() as any}
       />,
     );
-    fireEvent.click(screen.getByTestId('peer-audit-icon'));
+    fireEvent.click(screen.getByTitle('actions'));
+    fireEvent.click(screen.getByTestId('peer-audit-menu-item'));
     expect(screen.getByTestId('quick-agent-delegation-empty')).toBeDefined();
     expect(screen.queryByTestId('quick-agent-delegation-candidate')).toBeNull();
   });
@@ -8945,7 +8962,8 @@ afterEach(() => {
     fireEvent.drop(input, { dataTransfer: { files: [file], types: ['Files'], dropEffect: 'copy' } });
     await waitFor(() => expect(document.querySelector('.attachment-badge-name')?.textContent).toBe('quick-proof.png'));
 
-    fireEvent.click(screen.getByTestId('peer-audit-icon'));
+    fireEvent.click(screen.getByRole('button', { name: /^Auto$/ }));
+    fireEvent.click(screen.getByTestId('peer-audit-menu-item'));
     fireEvent.click(screen.getByTestId('quick-agent-delegation-candidate'));
 
     expect(input.textContent).toBe('draft stays here');
@@ -8974,7 +8992,8 @@ afterEach(() => {
     fireEvent.drop(input, { dataTransfer: { files: [file], types: ['Files'], dropEffect: 'copy' } });
     await waitFor(() => expect(uploadFileMock).toHaveBeenCalledTimes(1));
 
-    fireEvent.click(screen.getByTestId('peer-audit-icon'));
+    fireEvent.click(screen.getByRole('button', { name: /^Auto$/ }));
+    fireEvent.click(screen.getByTestId('peer-audit-menu-item'));
     fireEvent.click(screen.getByTestId('quick-agent-delegation-candidate'));
     expect(gatherSendCalls(ws)).toHaveLength(1);
     expect(screen.queryByTestId('quick-agent-delegation-error')).toBeNull();
@@ -12649,9 +12668,10 @@ afterEach(() => {
       text: '/thinking high',
     });
 
-    const quickAuditButton = screen.getByTestId('peer-audit-icon') as HTMLButtonElement;
-    expect(quickAuditButton.disabled).toBe(false);
-    fireEvent.click(quickAuditButton);
+    fireEvent.click(actionsButton);
+    const quickAuditMenuItem = screen.getByTestId('peer-audit-menu-item') as HTMLButtonElement;
+    expect(quickAuditMenuItem.disabled).toBe(false);
+    fireEvent.click(quickAuditMenuItem);
     expect(screen.getByTestId('peer-audit-modal')).toBeDefined();
     fireEvent.click(screen.getByTestId('peer-audit-overlay'));
 
@@ -12692,7 +12712,8 @@ afterEach(() => {
       type: TRANSPORT_MSG.LIST_MODELS,
     }));
     expect((screen.getByRole('button', { name: /^medium$/i }) as HTMLButtonElement).disabled).toBe(true);
-    expect((screen.getByTestId('peer-audit-icon') as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId('quick-skills-btn') as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByTestId('peer-audit-icon')).toBeNull();
     expect(screen.queryByRole('button', { name: /^Auto$/ })).toBeNull();
     expect((screen.getByRole('button', { name: /^Team$/ }) as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole('button', { name: 'settings_button' }) as HTMLButtonElement).disabled).toBe(true);
@@ -13386,12 +13407,13 @@ afterEach(() => {
         quickData={makeQuickData() as any}
       />,
     );
-    expect(within(mainView.container).getByTestId('peer-audit-icon')).toBeTruthy();
+    expect(within(mainView.container).queryByTestId('peer-audit-icon')).toBeNull();
+    expect(within(mainView.container).getByTestId('quick-skills-btn')).toBeTruthy();
     expect(mainView.container.querySelector('.shortcut-btn-auto')).toBeTruthy();
     expect(within(mainView.container).getByRole('button', { name: /openspec/i })).toBeTruthy();
     mainView.unmount();
 
-    // 2. Mini-chat / compact float (`hideWorkflowControls`) hides all 3 while keeping Model, Thinking, Voice, Send
+    // 2. Mini-chat / compact float (`hideWorkflowControls`) hides workflow controls while keeping Skills, Model, Thinking, Voice, Send
     const miniView = render(
       <SessionControls
         ws={ws as any}
@@ -13404,6 +13426,7 @@ afterEach(() => {
       />,
     );
     expect(miniView.container.querySelector('[data-testid="peer-audit-icon"]')).toBeNull();
+    expect(miniView.container.querySelector('[data-testid="quick-skills-btn"]')).toBeTruthy();
     expect(miniView.container.querySelector('.shortcut-btn-auto')).toBeNull();
     expect(within(miniView.container).queryByRole('button', { name: /openspec/i })).toBeNull();
     expect(miniView.container.querySelector('button[title^="Model:"]')).toBeTruthy();
@@ -13411,7 +13434,7 @@ afterEach(() => {
     expect(miniView.container.querySelector('button.btn.btn-primary')).toBeTruthy();
     miniView.unmount();
 
-    // 3. Sub-session window (`subSessionId` + `hideWorkflowControls`) hides all 3 while keeping Model, P2P, Send, and Stop
+    // 3. Sub-session window (`subSessionId` + `hideWorkflowControls`) hides workflow controls while keeping Skills, Model, P2P, Send, and Stop
     const subView = render(
       <SessionControls
         ws={ws as any}
@@ -13431,6 +13454,7 @@ afterEach(() => {
       />,
     );
     expect(subView.container.querySelector('[data-testid="peer-audit-icon"]')).toBeNull();
+    expect(subView.container.querySelector('[data-testid="quick-skills-btn"]')).toBeTruthy();
     expect(subView.container.querySelector('.shortcut-btn-auto')).toBeNull();
     expect(within(subView.container).queryByRole('button', { name: /openspec/i })).toBeNull();
     expect(subView.container.querySelector('button[title^="Model:"]')).toBeTruthy();

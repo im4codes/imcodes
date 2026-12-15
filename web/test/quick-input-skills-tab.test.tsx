@@ -2,6 +2,7 @@
  * @vitest-environment jsdom
  */
 import { cleanup, fireEvent, render } from '@testing-library/preact';
+import { createRef } from 'preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentSkillEntry } from '@shared/agent-skills.js';
 
@@ -223,5 +224,75 @@ describe('QuickInputPanel skills tab', () => {
     const copyBtns = Array.from(document.body.querySelectorAll<HTMLButtonElement>('.qp-skill-copy-btn'));
     fireEvent.click(copyBtns[0]);
     expect(copyToClipboardMock).toHaveBeenCalledWith('$$(writer@skill://user/writer)', expect.any(Function));
+  });
+
+  it('honors openTabRequest (except under quickOnly), highlights mountedSkillMarkers, and excludes extraAnchorRefs from outside-click close', () => {
+    const onInsertSkill = vi.fn();
+    const onClose = vi.fn();
+    const onRefreshSkills = vi.fn();
+    const onActiveTabChange = vi.fn();
+    const extraBtnRef = createRef<HTMLButtonElement>();
+
+    const { rerender } = render(
+      <div>
+        <button ref={extraBtnRef} type="button" data-testid="external-skills-btn">Skills</button>
+        <QuickInputPanel {...props({
+          skills: sampleSkills,
+          onInsertSkill,
+          onRefreshSkills,
+          onClose,
+          onActiveTabChange,
+          openTabRequest: { tab: 'skills', seq: 1 },
+          mountedSkillMarkers: new Set(['$$(deploy@user/personal)']),
+          extraAnchorRefs: [extraBtnRef],
+        })} />
+      </div>,
+    );
+
+    // Opened straight into skills tab and requested initial refresh
+    expect(document.body.querySelector('[data-testid="qp-skill-search"]')).toBeTruthy();
+    expect(onRefreshSkills).toHaveBeenCalledTimes(1);
+    expect(onActiveTabChange).toHaveBeenLastCalledWith('skills');
+
+    // Mounted skill row has visual highlight + badge + aria-selected
+    const buttons = Array.from(document.body.querySelectorAll<HTMLButtonElement>('.qp-skill-item-btn'));
+    expect(buttons[0].getAttribute('aria-selected')).toBe('false');
+    expect(buttons[1].getAttribute('aria-selected')).toBe('true');
+    expect(buttons[1].closest('.qp-skill-item')?.classList.contains('is-mounted')).toBe(true);
+    expect(buttons[1].querySelector('[data-testid="qp-skill-mounted-deploy"]')?.textContent).toBe('quick_input.skill_mounted');
+
+    // Clicking external anchor button (mousedown) must NOT close via outside-click handler
+    fireEvent.mouseDown(extraBtnRef.current!);
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Switching back to quick tab via openTabRequest works
+    rerender(
+      <div>
+        <button ref={extraBtnRef} type="button" data-testid="external-skills-btn">Skills</button>
+        <QuickInputPanel {...props({
+          skills: sampleSkills,
+          onInsertSkill,
+          onRefreshSkills,
+          onClose,
+          onActiveTabChange,
+          openTabRequest: { tab: 'quick', seq: 2 },
+          mountedSkillMarkers: new Set(['$$(deploy@user/personal)']),
+          extraAnchorRefs: [extraBtnRef],
+        })} />
+      </div>,
+    );
+    expect(document.body.querySelector('[data-testid="qp-skill-search"]')).toBeNull();
+    expect(onActiveTabChange).toHaveBeenLastCalledWith('quick');
+
+    // quickOnly ignores openTabRequest: 'skills' and keeps quick-only UI
+    cleanup();
+    render(<QuickInputPanel {...props({
+      quickOnly: true,
+      onInsertSkill,
+      skills: sampleSkills,
+      openTabRequest: { tab: 'skills', seq: 3 },
+    })} />);
+    expect(document.body.querySelector('[data-testid="qp-tab-skills"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="qp-skill-search"]')).toBeNull();
   });
 });

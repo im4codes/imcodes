@@ -7,7 +7,7 @@ import type { WsClient, ServerMessage, TimelineEvent } from '../ws-client.js';
 import type { SessionInfo } from '../types.js';
 import { QuickInputPanel } from './QuickInputPanel.js';
 import { getNavigableHistory } from './QuickInputPanel.js';
-import type { UseQuickDataResult } from './QuickInputPanel.js';
+import type { UseQuickDataResult, QuickInputTab } from './QuickInputPanel.js';
 import {
   getModelCommandSuggestions,
   getQuickPhraseSuggestions,
@@ -90,7 +90,7 @@ import {
 import { AtPicker } from './AtPicker.js';
 import { listAgentSkills } from '../api/agent-skills.js';
 import type { AgentSkillEntry } from '@shared/agent-skills.js';
-import { agentSkillSourceLabel, buildAgentSkillMarker, filterAgentSkills } from '@shared/agent-skill-references.js';
+import { agentSkillSourceLabel, buildAgentSkillMarker, filterAgentSkills, parseAgentSkillMarkers } from '@shared/agent-skill-references.js';
 import { FS_SESSION_ROOT_PATH } from '../../../src/shared/transport/fs.js';
 import { CURSOR_HEADLESS_MODEL_IDS } from '../../../src/shared/models/options.js';
 import { QuickAgentDelegationDialog, type QuickAgentDelegationCandidate } from './QuickAgentDelegationDialog.js';
@@ -2044,6 +2044,97 @@ interface PendingNotepadAttachmentSend {
  */
 type ComposerAttachment = { path: string; name: string; seq: number };
 type ComposerAttachmentRecord = ComposerAttachment & { id?: string; serverId?: string };
+
+interface MountedComposerSkill {
+  marker: string;
+  name: string;
+  sourceLabel?: string;
+}
+
+function parseStoredMountedSkills(raw: string | null): MountedComposerSkill[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const result: MountedComposerSkill[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const marker = typeof (item as MountedComposerSkill).marker === 'string'
+        ? (item as MountedComposerSkill).marker.trim()
+        : '';
+      const name = typeof (item as MountedComposerSkill).name === 'string'
+        ? (item as MountedComposerSkill).name.trim()
+        : '';
+      const sourceLabel = typeof (item as MountedComposerSkill).sourceLabel === 'string'
+        ? (item as MountedComposerSkill).sourceLabel!.trim()
+        : undefined;
+      if (!marker || !name || parseAgentSkillMarkers(marker).length === 0 || seen.has(marker)) continue;
+      seen.add(marker);
+      result.push(sourceLabel ? { marker, name, sourceLabel } : { marker, name });
+    }
+    return result;
+  } catch {
+    return [];
+  }
+}
+
+function mountedSkillDisplayLabel(
+  skill: MountedComposerSkill,
+  allMounted: readonly MountedComposerSkill[],
+): string {
+  const hasDuplicateName = allMounted.some(
+    (other) => other.marker !== skill.marker && other.name === skill.name,
+  );
+  if (hasDuplicateName && skill.sourceLabel) {
+    return `${skill.name} (${skill.sourceLabel})`;
+  }
+  return skill.name;
+}
+
+/** Bespoke 24x24 wireframe icon representing an AI agent skill. */
+function SkillSparkIcon({ class: className }: { class?: string }) {
+  return (
+    <svg
+      class={className}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.85"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2Z" />
+      <path d="M19 3.5v3" />
+      <path d="M17.5 5h3" />
+      <path d="M5.5 16.5v3" />
+      <path d="M4 18h3" />
+    </svg>
+  );
+}
+
+/** Compact wireframe icon for Quick Peer Audit menu entries. */
+function PeerAuditMenuIcon() {
+  return (
+    <svg
+      class="session-action-menu-icon"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.9"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <circle cx="10.5" cy="10.5" r="6.5" />
+      <path d="m15.3 15.3 4.2 4.2" />
+      <path d="m7.7 10.6 1.8 1.8 3.8-4" />
+    </svg>
+  );
+}
 
 /**
  * Renumber attachments so `seq` is `1..N` in array order. Used after
@@ -4527,6 +4618,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const [thinkingOpen, setThinkingOpen] = useState(false);
   const [cloneDialogOpen, setCloneDialogOpen] = useState(false);
   const [quickOpen, setQuickOpen] = useState(false);
+  const [quickActiveTab, setQuickActiveTab] = useState<QuickInputTab>('quick');
+  const [quickOpenTabRequest, setQuickOpenTabRequest] = useState<{ tab: QuickInputTab; seq: number } | null>(null);
+  const quickTabSeqRef = useRef(0);
+  const quickSkillsBtnRef = useRef<HTMLButtonElement>(null);
+  const quickExtraAnchorRefs = useMemo(() => [quickSkillsBtnRef], []);
   const [p2pMode, setP2pMode] = useState<P2pMode>('solo');
   const [p2pExcludeSameType, setP2pExcludeSameType] = useState(true);
   const [p2pOpen, setP2pOpen] = useState(false);
@@ -5145,6 +5241,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const attachmentDraftKey = !activeSessionIncognito && composerDraftScope ? `rcc_draft_attachments_${composerDraftScope}` : null;
   const attachmentDraftKeyRef = useRef<string | null>(attachmentDraftKey);
   attachmentDraftKeyRef.current = attachmentDraftKey;
+  const skillDraftKey = !activeSessionIncognito && composerDraftScope
+    ? `rcc_draft_skills_${serverId ? `${serverId}:` : ''}${composerDraftScope}`
+    : null;
+  const mountedSkillsContextKey = `${serverId ?? ''}\0${composerDraftScope ?? activeSession?.name ?? ''}\0${activeSessionIncognito ? 'incognito' : 'persisted'}`;
   const mountedRef = useRef(true);
   const composerUploadKey = composerDraftScope ? `composer:${composerDraftScope}` : 'composer:global';
   // A voice notepad's local draft is kept per session exactly like the
@@ -5243,6 +5343,20 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const [attachments, setAttachments] = useState<ComposerAttachmentRecord[]>([]);
   const [attachmentsExpanded, setAttachmentsExpanded] = useState(false);
   const [deletingAttachmentKeys, setDeletingAttachmentKeys] = useState<Set<string>>(() => new Set());
+  const [mountedSkillsState, setMountedSkillsState] = useState<{
+    contextKey: string;
+    skills: MountedComposerSkill[];
+  }>(() => ({
+    contextKey: mountedSkillsContextKey,
+    skills: skillDraftKey ? parseStoredMountedSkills(safeSessionStorageGetItem(skillDraftKey)) : [],
+  }));
+  const mountedSkills = mountedSkillsState.contextKey === mountedSkillsContextKey
+    ? mountedSkillsState.skills
+    : [];
+  const mountedSkillMarkers = useMemo(
+    () => new Set(mountedSkills.map((skill) => skill.marker)),
+    [mountedSkills],
+  );
   const [pendingDelegateTarget, setPendingDelegateTarget] = useState<PendingDelegateTarget | null>(null);
   const sendWarningTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const appendSuccessTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -5634,6 +5748,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (!attachmentDraftKey) {
       setAttachments([]);
       setAttachmentsExpanded(false);
+      setMountedSkillsState({ contextKey: mountedSkillsContextKey, skills: [] });
       attachmentDraftRef.current = [];
       return;
     }
@@ -5658,6 +5773,28 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       /* ignore */
     }
   }, [attachmentDraftKey, attachments, closeQuickSuggestions, hydratedAttachmentDraftKey]);
+
+  useEffect(() => {
+    if (!skillDraftKey) {
+      setMountedSkillsState({ contextKey: mountedSkillsContextKey, skills: [] });
+      return;
+    }
+    const saved = parseStoredMountedSkills(safeSessionStorageGetItem(skillDraftKey));
+    setMountedSkillsState({ contextKey: mountedSkillsContextKey, skills: saved });
+  }, [mountedSkillsContextKey, skillDraftKey]);
+
+  useEffect(() => {
+    if (!skillDraftKey || mountedSkillsState.contextKey !== mountedSkillsContextKey) return;
+    try {
+      if (mountedSkillsState.skills.length > 0) {
+        safeSessionStorageSetItem(skillDraftKey, JSON.stringify(mountedSkillsState.skills), Number.MAX_SAFE_INTEGER);
+      } else {
+        safeSessionStorageRemoveItem(skillDraftKey);
+      }
+    } catch {
+      /* ignore */
+    }
+  }, [mountedSkillsContextKey, mountedSkillsState, skillDraftKey]);
 
   useEffect(() => subscribeComposerUploadSnapshot(composerUploadKey, setUploadSnapshot), [composerUploadKey]);
 
@@ -5764,6 +5901,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   // session. Viewers and inactive shares remain read-only.
   const disabled = participantControlDisabled;
   const modelSwitchDisabled = participantControlDisabled;
+  const openQuickTabOrToggle = useCallback((targetTab: QuickInputTab) => {
+    if (targetTab === 'skills' && participantControlDisabled) return;
+    setQuickOpen((currentlyOpen) => {
+      if (currentlyOpen && quickActiveTab === targetTab) {
+        return false;
+      }
+      quickTabSeqRef.current += 1;
+      setQuickOpenTabRequest({ tab: targetTab, seq: quickTabSeqRef.current });
+      return true;
+    });
+  }, [participantControlDisabled, quickActiveTab]);
   const [quickSdkSwitching, setQuickSdkSwitching] = useState(false);
   const quickSdkSplitAllowed = isQuickSdkSwitchAllowed({
     activeSession,
@@ -7513,6 +7661,35 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     fillInput(`${baseTextForFallback}${fallbackSpace}${marker} `);
   }, [agentSkills, fillInput, focusComposerForTyping, publishComposerText, syncMobileComposerMetrics]);
 
+  const mountComposerSkill = useCallback((skill: AgentSkillEntry) => {
+    if (participantControlDisabled || isShellLike) return;
+    const marker = buildAgentSkillMarker(skill, agentSkills);
+    if (!marker || parseAgentSkillMarkers(marker).length === 0) return;
+    const sourceLabel = agentSkillSourceLabel(skill);
+    setMountedSkillsState((prev) => {
+      const base = prev.contextKey === mountedSkillsContextKey ? prev.skills : [];
+      if (base.some((entry) => entry.marker === marker)) {
+        return prev.contextKey === mountedSkillsContextKey
+          ? prev
+          : { contextKey: mountedSkillsContextKey, skills: base };
+      }
+      return {
+        contextKey: mountedSkillsContextKey,
+        skills: [...base, { marker, name: skill.name, ...(sourceLabel ? { sourceLabel } : {}) }],
+      };
+    });
+  }, [agentSkills, isShellLike, mountedSkillsContextKey, participantControlDisabled]);
+
+  const unmountComposerSkill = useCallback((marker: string) => {
+    setMountedSkillsState((prev) => {
+      const base = prev.contextKey === mountedSkillsContextKey ? prev.skills : [];
+      return {
+        contextKey: mountedSkillsContextKey,
+        skills: base.filter((entry) => entry.marker !== marker),
+      };
+    });
+  }, [mountedSkillsContextKey]);
+
   const selectSkillSuggestion = useCallback((skill: AgentSkillEntry) => {
     insertSkillMarker(skill, { stripTrailingTrigger: true });
     closeQuickSuggestions();
@@ -8682,7 +8859,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       (!!normalizedOptions.modeOverride && isComboMode(normalizedOptions.modeOverride)) ||
       (!!syntheticModeOverride && isComboMode(syntheticModeOverride))
     );
-    if (((!text && attachments.length === 0 && !pendingDelegateTarget) && !allowEmptyCombo) || !activeSession) return null;
+    const hasMountedSkills = !isShellLike && mountedSkills.length > 0;
+    if (((!text && attachments.length === 0 && !hasMountedSkills && !pendingDelegateTarget) && !allowEmptyCombo) || !activeSession) return null;
 
     // Build P2P routing as structured WS fields — keep text clean for display.
     const extra: Record<string, unknown> = {};
@@ -8787,6 +8965,20 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       const quoteBlock = effectiveQuotes.map((q) => `> ${q.replace(/\n/g, '\n> ')}`).join('\n\n');
       text = text ? `${quoteBlock}\n\n${text}` : quoteBlock;
     }
+    // Prepend mounted skill markers (deduplicating any identical marker already typed in composerBody).
+    if (!pendingDelegateTarget && !isShellLike && mountedSkills.length > 0) {
+      const existingBodies = new Set(parseAgentSkillMarkers(composerBody));
+      const pendingMarkers = mountedSkills
+        .map((skill) => skill.marker)
+        .filter((marker) => {
+          const [body] = parseAgentSkillMarkers(marker);
+          return !body || !existingBodies.has(body);
+        });
+      if (pendingMarkers.length > 0) {
+        const skillRefs = pendingMarkers.join(' ');
+        text = text ? `${skillRefs} ${text}` : skillRefs;
+      }
+    }
     // Prepend attachment references.
     // R3 v2 PR-ρ/υ — Keep the compact user-facing tag (`#1`, `#2`, ...)
     // but map it to the full daemon path, not just the display filename.
@@ -8827,7 +9019,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       Object.assign(extra, buildMachineSendExtra(composerBody, machineAll, liveSelectedTargetMachine));
     }
     return { text, extra, ...(delegation ? { delegation } : {}) };
-  }, [activeSession, aliasAll, aliasError, aliasLoaded, isShellLike, liveSelectedTargetMachine, machineAll, applySavedP2pConfigSelection, attachments, pendingDelegateTarget, executionRouting.enabled, executionRouting.templateSessionName, executionRouting.limits, i18n?.language, onRemoveQuote, onRemoveTaskQuote, p2pExcludeSameType, p2pMode, p2pSavedConfig, quotes, refetchAliases, rootSession, sessions, showSendWarning, subSessions, t, taskQuote]);
+  }, [activeSession, aliasAll, aliasError, aliasLoaded, isShellLike, liveSelectedTargetMachine, machineAll, applySavedP2pConfigSelection, attachments, mountedSkills, pendingDelegateTarget, executionRouting.enabled, executionRouting.templateSessionName, executionRouting.limits, i18n?.language, onRemoveQuote, onRemoveTaskQuote, p2pExcludeSameType, p2pMode, p2pSavedConfig, quotes, refetchAliases, rootSession, sessions, showSendWarning, subSessions, t, taskQuote]);
 
   const buildModeOnlySendPayload = useCallback((rawText: string, modeOverride?: string): PendingSendPayload | null => {
     const text = rawText.trim();
@@ -9133,6 +9325,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       setMobileComposerMultiline(false);
       setAttachments([]);
       setAttachmentsExpanded(false);
+      setMountedSkillsState({ contextKey: mountedSkillsContextKey, skills: [] });
       if (quotes && quotes.length > 0) {
         for (let i = quotes.length - 1; i >= 0; i--) onRemoveQuote?.(i);
       }
@@ -9149,6 +9342,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       historyEditsRef.current.clear();
       if (draftKey) safeSessionStorageRemoveItem(draftKey);
       if (attachmentDraftKey) safeSessionStorageRemoveItem(attachmentDraftKey);
+      if (skillDraftKey) safeSessionStorageRemoveItem(skillDraftKey);
     };
     if (effectiveRuntimeType === 'transport' && !isP2pSend && !isDelegationSend && payload.text.trim() === '/stop') {
       showStopFeedback();
@@ -9250,7 +9444,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       clearComposerState();
     }
     return localFailure ? 'rejected' : 'accepted';
-  }, [activeSession, attachmentDraftKey, cancelActiveTransportTurn, directAppendMode, dismissInlineMachinePicker, draftKey, editingQueuedMessageId, effectiveRuntimeType, getUploadSendWarning, incomingQueuedTransportEntries, incomingQueuedTransportVersion, makeCommandId, onRemoveQuote, onRemoveTaskQuote, onSend, publishComposerText, quickData, queuedTransportEntries, quotes, sendQueuedMessageMutation, sendSessionMessage, serverId, showSendWarning, showStopFeedback, t, taskQuote, transportSendShouldQueue]);
+  }, [activeSession, attachmentDraftKey, cancelActiveTransportTurn, directAppendMode, dismissInlineMachinePicker, draftKey, editingQueuedMessageId, effectiveRuntimeType, getUploadSendWarning, incomingQueuedTransportEntries, incomingQueuedTransportVersion, makeCommandId, mountedSkillsContextKey, onRemoveQuote, onRemoveTaskQuote, onSend, publishComposerText, quickData, queuedTransportEntries, quotes, sendQueuedMessageMutation, sendSessionMessage, serverId, showSendWarning, showStopFeedback, skillDraftKey, t, taskQuote, transportSendShouldQueue]);
 
   const handleQueuedMessageEdit = useCallback((entry: { clientMessageId: string; text: string }) => {
     if (!isEditableQueuedEntry(entry)) return;
@@ -13804,8 +13998,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       clearEmbeddedVoicePress();
     }
   }, [clearEmbeddedVoicePress, inputDisabled, showEmbeddedVoiceButton]);
-  const hasSendContent = hasText || attachments.length > 0 || !!pendingDelegateTarget;
-  hasAttachmentOrDelegateRef.current = attachments.length > 0 || !!pendingDelegateTarget;
+  const hasMountedSkills = !isShellLike && mountedSkills.length > 0;
+  const hasSendContent = hasText || attachments.length > 0 || hasMountedSkills || !!pendingDelegateTarget;
+  hasAttachmentOrDelegateRef.current = attachments.length > 0 || hasMountedSkills || !!pendingDelegateTarget;
   const showEmbeddedPasteButton = isMobileLayout;
   const showEmbeddedMobileSendButton = isMobileLayout && hasSendContent;
   const showMobileStackedAttachmentButton = isMobileLayout
@@ -13836,7 +14031,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     ? pendingUploadChoice
     : null;
   const sendBlockedByUpload = uploadRows.some(blocksComposerUploadSend) || activePendingUploadChoice !== null;
-  const sendDisabled = inputDisabled || sendBlockedByUpload || (!hasText && attachments.length === 0 && !pendingDelegateTarget) || !connected;
+  const sendDisabled = inputDisabled || sendBlockedByUpload || (!hasText && attachments.length === 0 && !hasMountedSkills && !pendingDelegateTarget) || !connected;
 
   const showTerminalPasteButton = !hideShortcuts && !compact && isShellLike;
   const terminalControlsHidesComposer = showTerminalPasteButton && shellKeyboardOpen;
@@ -14300,7 +14495,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     && supportsQuickModelTrigger(activeSession?.agentType, quickSdkSplitAllowed);
   const showCompactMetaControls = showOpenSpecControl
     || isClaudeCode || isCodex || isQwen || supportsGenericTransportModelSelect || showFallbackModelTrigger
-    || (!nonDeveloperMode && (supportsThinking || !isShellLike)) || canQuickViewSupervision;
+    || (!nonDeveloperMode && (supportsThinking || !isShellLike)) || canQuickViewSupervision
+    || (!isShellLike && Boolean(serverId));
   const composerSubSession = subSessionId
     ? subSessions?.find((session) => session.sessionName === activeSession?.name)
     : undefined;
@@ -14959,7 +15155,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               <button
                 class="shortcut-btn shell-quick-trigger"
                 title={t('quick_input.title')}
-                onClick={() => setQuickOpen((o) => !o)}
+                onClick={() => openQuickTabOrToggle('quick')}
               >⚡</button>
               <button
                 type="button"
@@ -15074,32 +15270,30 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         {/* Quick peer delegation reuses the ordinary @agent orchestration path.
             It stays separate from automatic supervision state and remains
             visible while Auto is off. */}
-        {(canQuickPeerAudit || canQuickViewSupervision) && (
+        {(Boolean(serverId) || canQuickPeerAudit || canQuickViewSupervision) && (
           <div class="shortcuts-model shortcuts-model-supervision" ref={autoRef}>
-            {canQuickPeerAudit && (
+            {Boolean(serverId) && (
             <button
-              class="shortcut-btn shortcut-btn-icon shortcut-btn-peer-audit"
-              data-testid="peer-audit-icon"
-              onClick={() => {
-                setQuickDelegationError(null);
-                setPeerAuditOpen(true);
-              }}
-              disabled={participantControlDisabled || peerAuditOpen}
-              title={t('peerAuditQuick.tooltip')}
-              aria-label={t('peerAuditQuick.iconLabel')}
+              ref={quickSkillsBtnRef}
+              type="button"
+              class={`shortcut-btn shortcut-btn-icon shortcut-btn-skills${quickOpen && quickActiveTab === 'skills' ? ' is-active' : ''}${mountedSkills.length > 0 ? ' has-mounted' : ''}`}
+              data-testid="quick-skills-btn"
+              onClick={() => openQuickTabOrToggle('skills')}
+              disabled={participantControlDisabled}
+              title={mountedSkills.length > 0
+                ? t('quick_input.skills_btn_tooltip_mounted', { count: mountedSkills.length })
+                : t('quick_input.skills_btn_tooltip')}
+              aria-label={t('quick_input.skills_btn_aria')}
               aria-haspopup="dialog"
+              aria-expanded={quickOpen && quickActiveTab === 'skills'}
             >
-              <svg
-                class="shortcut-btn-peer-audit-icon"
-                viewBox="0 0 24 24"
-                aria-hidden="true"
-                focusable="false"
-              >
-                <circle cx="10.5" cy="10.5" r="6.5" />
-                <path d="m15.3 15.3 4.2 4.2" />
-                <path d="m7.7 10.6 1.8 1.8 3.8-4" />
-              </svg>
-              <span class="shortcut-btn-peer-audit-label">{t('peerAuditQuick.shortLabel')}</span>
+              <SkillSparkIcon class="shortcut-btn-skills-icon" />
+              <span class="shortcut-btn-skills-label">{t('quick_input.skills_btn_label')}</span>
+              {mountedSkills.length > 0 && (
+                <span class="shortcut-btn-skills-count" data-testid="quick-skills-count">
+                  {mountedSkills.length}
+                </span>
+              )}
             </button>
             )}
             {canQuickViewSupervision && <>
@@ -15141,6 +15335,25 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                     >
                       {quickSupervisionMode === SUPERVISION_MODE.SUPERVISED_AUDIT ? '● ' : '○ '}{t('session.supervision.mode.supervised_audit')}
                     </button>
+                    {canQuickPeerAudit && (
+                      <>
+                        <div class="menu-divider" />
+                        <button
+                          type="button"
+                          class="menu-item"
+                          data-testid="peer-audit-menu-item"
+                          onClick={() => {
+                            setAutoOpen(false);
+                            setQuickDelegationError(null);
+                            setPeerAuditOpen(true);
+                          }}
+                          disabled={participantControlDisabled || peerAuditOpen}
+                          title={t('peerAuditQuick.tooltip')}
+                        >
+                          {t('peerAuditQuick.iconLabel')}
+                        </button>
+                      </>
+                    )}
                     {!!onSettings && canOpenSessionSettings && (
                       <>
                         <div class="menu-divider" />
@@ -16363,6 +16576,38 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         );
       })()}
 
+      {/* Mounted skill badges — above input row */}
+      {!isShellLike && mountedSkills.length > 0 && (
+        <div class="attachment-badges mounted-skill-badges" data-testid="composer-mounted-skills">
+          {mountedSkills.map((skill) => {
+            const displayLabel = mountedSkillDisplayLabel(skill, mountedSkills);
+            return (
+              <span
+                key={skill.marker}
+                class="attachment-badge mounted-skill-badge"
+                data-testid={`composer-mounted-skill-${skill.name}`}
+                data-skill-marker={skill.marker}
+                title={skill.sourceLabel ? `${skill.name} · ${skill.sourceLabel}\n${skill.marker}` : `${skill.name}\n${skill.marker}`}
+              >
+                <span class="attachment-badge-icon mounted-skill-badge-icon" aria-hidden="true">
+                  <SkillSparkIcon class="mounted-skill-badge-svg" />
+                </span>
+                <span class="attachment-badge-name">{displayLabel}</span>
+                <button
+                  type="button"
+                  class="attachment-badge-remove"
+                  data-testid={`composer-mounted-skill-remove-${skill.name}`}
+                  disabled={inputDisabled}
+                  onClick={() => unmountComposerSkill(skill.marker)}
+                  title={t('quick_input.skill_unmount', { name: skill.name })}
+                  aria-label={t('quick_input.skill_unmount', { name: skill.name })}
+                >×</button>
+              </span>
+            );
+          })}
+        </div>
+      )}
+
       {/* Quote badges — above input row */}
       {((quotes && quotes.length > 0) || Boolean(taskQuote)) && (
         <div class="attachment-badges">
@@ -16425,7 +16670,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           <button
             class="qp-trigger"
             title={t('quick_input.title')}
-            onClick={() => setQuickOpen((o) => !o)}
+            onClick={() => openQuickTabOrToggle('quick')}
           >
             ⚡
           </button>
@@ -16469,8 +16714,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             skills={agentSkills}
             skillsLoading={agentSkillsLoading}
             onRefreshSkills={refreshAgentSkills}
-            onInsertSkill={insertSkillMarker}
+            onInsertSkill={mountComposerSkill}
+            mountedSkillMarkers={mountedSkillMarkers}
+            openTabRequest={quickOpenTabRequest}
+            onActiveTabChange={setQuickActiveTab}
             anchorRef={quickWrapRef}
+            extraAnchorRefs={quickExtraAnchorRefs}
           />
         </div>
 
@@ -17763,6 +18012,23 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                     </button>
                   )}
                 </>
+              )}
+              {canQuickPeerAudit && !canQuickViewSupervision && !participantControlDisabled && (
+                <button
+                  type="button"
+                  class="menu-item session-action-menu-item"
+                  data-testid="peer-audit-menu-item"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    setQuickDelegationError(null);
+                    setPeerAuditOpen(true);
+                  }}
+                  disabled={peerAuditOpen}
+                  title={t('peerAuditQuick.tooltip')}
+                >
+                  <PeerAuditMenuIcon />
+                  <span class="session-action-menu-label">{t('peerAuditQuick.iconLabel')}</span>
+                </button>
               )}
               {(onOpenVoiceHotwordsSettings || hasVoiceHotwordsSettingsHandler()) && (
                 <button

@@ -1651,4 +1651,28 @@ describe('generic i18n coverage guard', () => {
       }
     }
   });
+
+  it('keeps quick_input skills toolbar & chip keys aligned across all 7 locales', () => {
+    const requiredKeys = [
+      'tab_skills',
+      'skills_btn_label',
+      'skills_btn_aria',
+      'skills_btn_tooltip',
+      'skills_btn_tooltip_mounted',
+      'skill_mounted',
+      'skill_unmount',
+      'skills_search_placeholder',
+      'skills_usage_hint',
+    ];
+    for (const locale of SUPPORTED_LOCALES) {
+      const messages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales', `${locale}.json`), 'utf8')) as Record<string, any>;
+      for (const k of requiredKeys) {
+        const val = messages.quick_input?.[k];
+        expect(typeof val, `${locale}:quick_input.${k}`).toBe('string');
+        expect(String(val).trim().length, `${locale}:quick_input.${k}`).toBeGreaterThan(0);
+      }
+      expect(String(messages.quick_input.skills_btn_tooltip_mounted)).toContain('{{count}}');
+      expect(String(messages.quick_input.skill_unmount)).toContain('{{name}}');
+    }
+  });
 });
