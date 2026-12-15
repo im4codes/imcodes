@@ -821,7 +821,7 @@ mod tests {
             "at-spi-bus-launcher",
             "org.gnome.desktop.interface toolkit-accessibility true",
             "StartAssistiveTechnologies",
-            "dbus-daemon --session --fork --print-pid",
+            "dbus-daemon --session --nofork --address=",
             "dbus-launch --exit-with-session",
         ] {
             assert!(

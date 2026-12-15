@@ -1367,7 +1367,6 @@ set -euo pipefail
 export DISPLAY="$DISPLAY_NUM"
 export HOME="$TARGET_HOME"
 export XDG_SESSION_TYPE="x11"
-export XDG_RUNTIME_DIR="\${XDG_RUNTIME_DIR:-/run/$RUNTIME_DIR_NAME}"
 
 # Ensure snap binaries are in PATH if missing
 if [[ ":\${PATH:-}:" != *":/snap/bin:"* ]]; then
@@ -1402,7 +1401,43 @@ DBUS_DAEMON_PID=""
 AT_SPI_PID=""
 XFCE_PID=""
 OWNED_BUS_SOCKET=""
+OWNED_BUS_SOCKET_ID=""
 CLEANUP_DONE=0
+
+validate_safe_runtime_dir() {
+  local dir="\${1:-}"
+  [[ -n "\$dir" && -d "\$dir" && ! -L "\$dir" ]] || return 1
+  local cur_uid="" dir_uid="" dir_mode=""
+  cur_uid="\$(id -u 2>/dev/null || true)"
+  dir_uid="\$(stat -c '%u' "\$dir" 2>/dev/null || true)"
+  [[ -n "\$cur_uid" && "\$dir_uid" == "\$cur_uid" ]] || return 1
+  chmod 0700 "\$dir" 2>/dev/null || true
+  dir_mode="\$(stat -c '%a' "\$dir" 2>/dev/null || true)"
+  [[ "\$dir_mode" =~ ^0*700\$ ]] || return 1
+  return 0
+}
+
+REQUESTED_RUNTIME_DIR="\${XDG_RUNTIME_DIR:-/run/$RUNTIME_DIR_NAME}"
+if validate_safe_runtime_dir "\$REQUESTED_RUNTIME_DIR"; then
+  export XDG_RUNTIME_DIR="\$REQUESTED_RUNTIME_DIR"
+elif validate_safe_runtime_dir "/run/$RUNTIME_DIR_NAME"; then
+  export XDG_RUNTIME_DIR="/run/$RUNTIME_DIR_NAME"
+else
+  unset XDG_RUNTIME_DIR
+fi
+
+cleanup_owned_bus_socket() {
+  [[ -n "\$OWNED_BUS_SOCKET" && -n "\$OWNED_BUS_SOCKET_ID" ]] || return 0
+  if [[ -S "\$OWNED_BUS_SOCKET" && ! -L "\$OWNED_BUS_SOCKET" ]]; then
+    local cur_id=""
+    cur_id="\$(stat -c '%d:%i:%u' "\$OWNED_BUS_SOCKET" 2>/dev/null || true)"
+    if [[ "\$cur_id" == "\$OWNED_BUS_SOCKET_ID" ]]; then
+      rm -f "\$OWNED_BUS_SOCKET" 2>/dev/null || true
+    fi
+  fi
+  OWNED_BUS_SOCKET=""
+  OWNED_BUS_SOCKET_ID=""
+}
 
 cleanup_session_processes() {
   [[ "\$CLEANUP_DONE" -eq 0 ]] || return 0
@@ -1419,64 +1454,112 @@ cleanup_session_processes() {
     kill "\$DBUS_DAEMON_PID" 2>/dev/null || true
     wait "\$DBUS_DAEMON_PID" 2>/dev/null || true
   fi
-  if [[ -n "\$OWNED_BUS_SOCKET" && ! -L "\$OWNED_BUS_SOCKET" && ( -S "\$OWNED_BUS_SOCKET" || -f "\$OWNED_BUS_SOCKET" ) ]]; then
-    rm -f "\$OWNED_BUS_SOCKET" 2>/dev/null || true
+  cleanup_owned_bus_socket
+}
+
+probe_dbus_socket_state() {
+  local sock="\$1"
+  command -v dbus-send >/dev/null 2>&1 || return 2
+  local probe_out="" rc=0
+  if command -v timeout >/dev/null 2>&1; then
+    probe_out="\$(LC_ALL=C DBUS_SESSION_BUS_ADDRESS="unix:path=\${sock}" timeout 2 dbus-send \
+      --session --dest=org.freedesktop.DBus --type=method_call --print-reply \
+      /org/freedesktop/DBus org.freedesktop.DBus.GetId 2>&1)" || rc=\$?
+  else
+    probe_out="\$(LC_ALL=C DBUS_SESSION_BUS_ADDRESS="unix:path=\${sock}" dbus-send \
+      --session --dest=org.freedesktop.DBus --type=method_call --print-reply \
+      /org/freedesktop/DBus org.freedesktop.DBus.GetId 2>&1)" || rc=\$?
   fi
+  if [[ "\$rc" -eq 0 ]]; then
+    return 0
+  fi
+  if [[ "\$probe_out" == *"Connection refused"* || "\$probe_out" == *"No such file or directory"* ]]; then
+    return 1
+  fi
+  return 2
 }
 
 start_fixed_xdg_dbus_daemon() {
   command -v dbus-daemon >/dev/null 2>&1 || return 1
-  [[ -n "\${XDG_RUNTIME_DIR:-}" && -d "\$XDG_RUNTIME_DIR" && ! -L "\$XDG_RUNTIME_DIR" ]] || return 1
-  local cur_uid="" dir_uid=""
+  validate_safe_runtime_dir "\${XDG_RUNTIME_DIR:-}" || return 1
+  local cur_uid=""
   cur_uid="\$(id -u 2>/dev/null || true)"
-  dir_uid="\$(stat -c '%u' "\$XDG_RUNTIME_DIR" 2>/dev/null || true)"
-  [[ -n "\$cur_uid" && "\$dir_uid" == "\$cur_uid" ]] || return 1
-  chmod 0700 "\$XDG_RUNTIME_DIR" 2>/dev/null || true
+  [[ -n "\$cur_uid" ]] || return 1
 
   local bus_socket="\${XDG_RUNTIME_DIR}/bus"
-  # Never delete or follow a symlink or directory at \$XDG_RUNTIME_DIR/bus.
+  # Never delete or follow a symlink, directory, or non-socket regular file at \$XDG_RUNTIME_DIR/bus.
   if [[ -L "\$bus_socket" || -d "\$bus_socket" ]]; then
+    return 1
+  fi
+  if [[ -e "\$bus_socket" && ! -S "\$bus_socket" ]]; then
     return 1
   fi
 
   if [[ -S "\$bus_socket" ]]; then
-    if command -v dbus-send >/dev/null 2>&1 \
-      && DBUS_SESSION_BUS_ADDRESS="unix:path=\${bus_socket}" dbus-send \
-        --session --dest=org.freedesktop.DBus --type=method_call --print-reply \
-        /org/freedesktop/DBus org.freedesktop.DBus.GetId >/dev/null 2>&1; then
+    local stale_id="" probe_rc=0
+    stale_id="\$(stat -c '%d:%i:%u' "\$bus_socket" 2>/dev/null || true)"
+    [[ -n "\$stale_id" && "\${stale_id##*:}" == "\$cur_uid" ]] || return 1
+    probe_dbus_socket_state "\$bus_socket" || probe_rc=\$?
+    if [[ "\$probe_rc" -eq 0 ]]; then
+      # Live bus already belongs to this runtime dir; reuse without claiming ownership.
       export DBUS_SESSION_BUS_ADDRESS="unix:path=\${bus_socket}"
       return 0
-    fi
-    if command -v dbus-send >/dev/null 2>&1; then
-      rm -f "\$bus_socket" 2>/dev/null || return 1
+    elif [[ "\$probe_rc" -eq 1 ]]; then
+      # Confirmed dead socket with no listener (ECONNREFUSED): unlink only if identity is unchanged.
+      local cur_id=""
+      cur_id="\$(stat -c '%d:%i:%u' "\$bus_socket" 2>/dev/null || true)"
+      if [[ -S "\$bus_socket" && ! -L "\$bus_socket" && "\$cur_id" == "\$stale_id" ]]; then
+        rm -f "\$bus_socket" 2>/dev/null || return 1
+      else
+        return 1
+      fi
     else
+      # Uncertain probe result (timeout / tool failure): preserve existing socket and fall back.
       return 1
     fi
-  elif [[ -e "\$bus_socket" ]]; then
-    rm -f "\$bus_socket" 2>/dev/null || return 1
   fi
 
-  local pid_out=""
-  if ! pid_out="\$(dbus-daemon --session --fork --print-pid --address="unix:path=\${bus_socket}" 2>/dev/null)"; then
-    return 1
-  fi
-  pid_out="\${pid_out%%[[:space:]]*}"
-  [[ "\$pid_out" =~ ^[0-9]+$ ]] || return 1
+  local daemon_pid=""
+  dbus-daemon --session --nofork --address="unix:path=\${bus_socket}" >/dev/null 2>&1 &
+  daemon_pid=\$!
 
-  local _wait_i=0
-  for _wait_i in \$(seq 1 20); do
+  local _wait_i=0 ready=0
+  for _wait_i in \$(seq 1 40); do
     if [[ -S "\$bus_socket" && ! -L "\$bus_socket" ]]; then
+      ready=1
       break
     fi
-    sleep 0.1
+    if ! kill -0 "\$daemon_pid" 2>/dev/null; then
+      break
+    fi
+    sleep 0.05
   done
-  if [[ ! -S "\$bus_socket" || -L "\$bus_socket" ]]; then
-    kill "\$pid_out" 2>/dev/null || true
+  if [[ "\$ready" -ne 1 ]]; then
+    kill "\$daemon_pid" 2>/dev/null || true
+    wait "\$daemon_pid" 2>/dev/null || true
     return 1
   fi
-  chmod 0600 "\$bus_socket" 2>/dev/null || true
-  DBUS_DAEMON_PID="\$pid_out"
+
+  local created_id="" created_mode=""
+  created_id="\$(stat -c '%d:%i:%u' "\$bus_socket" 2>/dev/null || true)"
+  if [[ -z "\$created_id" || "\${created_id##*:}" != "\$cur_uid" ]]; then
+    kill "\$daemon_pid" 2>/dev/null || true
+    wait "\$daemon_pid" 2>/dev/null || true
+    return 1
+  fi
+
   OWNED_BUS_SOCKET="\$bus_socket"
+  OWNED_BUS_SOCKET_ID="\$created_id"
+  chmod 0600 "\$bus_socket" 2>/dev/null || true
+  created_mode="\$(stat -c '%a' "\$bus_socket" 2>/dev/null || true)"
+  if [[ ! "\$created_mode" =~ ^0*600\$ ]]; then
+    kill "\$daemon_pid" 2>/dev/null || true
+    wait "\$daemon_pid" 2>/dev/null || true
+    cleanup_owned_bus_socket
+    return 1
+  fi
+
+  DBUS_DAEMON_PID="\$daemon_pid"
   export DBUS_SESSION_BUS_ADDRESS="unix:path=\${bus_socket}"
   return 0
 }
@@ -1619,22 +1702,21 @@ run_imcodes_session_body() {
   exec startxfce4
 }
 
+trap cleanup_session_processes EXIT
+trap 'cleanup_session_processes; exit 143' TERM
+trap 'cleanup_session_processes; exit 130' INT
+
 if [[ "\${1:-}" == "--imcodes-inner" ]]; then
-  trap cleanup_session_processes EXIT
-  trap 'cleanup_session_processes; exit 143' TERM
-  trap 'cleanup_session_processes; exit 130' INT
   run_imcodes_session_body
   exit \$?
 fi
 
 if start_fixed_xdg_dbus_daemon; then
-  trap cleanup_session_processes EXIT
-  trap 'cleanup_session_processes; exit 143' TERM
-  trap 'cleanup_session_processes; exit 130' INT
   run_imcodes_session_body
   exit \$?
 fi
 
+trap - EXIT TERM INT
 exec dbus-launch --exit-with-session "\$0" --imcodes-inner
 SESSION
 chmod 0755 /usr/local/lib/imcodes/imcodes-desktop-session.sh

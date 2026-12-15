@@ -1,6 +1,6 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readlinkSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -711,7 +711,7 @@ echo "XDG_DATA_DIRS=$XDG_DATA_DIRS"
     expect(existsSync(join(outsideTarget, 'imcodes/managed-wallpaper'))).toBe(false);
 
     const symSession = await readFile(join(symFixture.root, 'usr/local/lib/imcodes/imcodes-desktop-session.sh'), 'utf8');
-    const symMatch = /run_imcodes_session_body\(\) \{\n([\s\S]*?)\n\}\n\nif \[\[ "\$\{1:-\}" == "--imcodes-inner"/.exec(symSession);
+    const symMatch = /run_imcodes_session_body\(\) \{\n([\s\S]*?)\n\}\n\ntrap cleanup_session_processes/.exec(symSession);
     expect(symMatch?.[1]).toBeTruthy();
     const symInner = symMatch![1]
       .replaceAll('  sleep 2', '  sleep 0')
@@ -738,7 +738,7 @@ echo "XDG_DATA_DIRS=$XDG_DATA_DIRS"
     expect((await fixture.run(script, ['--no-firefox'])).code).toBe(0);
     const session = await readFile(join(fixture.root, 'usr/local/lib/imcodes/imcodes-desktop-session.sh'), 'utf8');
     // Extract the inner session body function
-    const match = /run_imcodes_session_body\(\) \{\n([\s\S]*?)\n\}\n\nif \[\[ "\$\{1:-\}" == "--imcodes-inner"/.exec(session);
+    const match = /run_imcodes_session_body\(\) \{\n([\s\S]*?)\n\}\n\ntrap cleanup_session_processes/.exec(session);
     expect(match?.[1]).toBeTruthy();
     const innerBody = match![1]
       .replaceAll('  sleep 2', '  sleep 0')
@@ -753,6 +753,7 @@ echo "XDG_DATA_DIRS=$XDG_DATA_DIRS"
       const xfLog = join(homeDir, `xfconf-set-${Math.random().toString(36).slice(2)}.log`);
       await mkdir(binDir, { recursive: true });
       await writeFile(join(binDir, 'pulseaudio'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      await writeFile(join(binDir, 'gsettings'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
       await writeFile(join(binDir, 'at-spi-bus-launcher'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
       await writeFile(join(binDir, 'xfdesktop'), '#!/bin/sh\necho "reload $*" >> "$XF_LOG"\n', { mode: 0o755 });
       await writeFile(join(binDir, 'xrandr'), '#!/bin/sh\necho "Monitors: 1"\necho " 0: +*Virtual-1 1920/508x1080/285+0+0  Virtual-1"\n', { mode: 0o755 });
@@ -963,29 +964,43 @@ describe.skipIf(process.platform === 'win32')('AT-SPI2 packages, fixed XDG_RUNTI
     const xdgDir = join(work, 'xdg');
     const logFile = join(work, 'events.log');
     const capturedEnvFile = join(work, 'xfce-env.txt');
+    const daemonPidFile = join(work, 'dbus-daemon.pid');
     await mkdir(binDir, { recursive: true });
     await mkdir(xdgDir, { recursive: true, mode: 0o700 });
     await chmod(xdgDir, 0o700);
 
-    // Pre-create a stale dead Unix socket at $XDG_RUNTIME_DIR/bus (bound & immediately closed).
+    // Pre-create a REAL dead stale Unix socket (rename while listening, then close listener so socket file stays).
     const staleSocketPath = join(xdgDir, 'bus');
+    const tmpListenSock = join(work, 'tmp-stale.sock');
     await new Promise<void>((resolve, reject) => {
       const srv = createServer();
       srv.on('error', reject);
-      srv.listen(staleSocketPath, () => {
-        srv.close(() => resolve());
+      srv.listen(tmpListenSock, () => {
+        void rename(tmpListenSock, staleSocketPath)
+          .then(() => srv.close(() => resolve()), reject);
       });
     });
+    expect(lstatSync(staleSocketPath).isSocket()).toBe(true);
 
-    // Mock dbus-send returning failure for stale socket probe.
-    await writeFile(join(binDir, 'dbus-send'), '#!/usr/bin/env bash\nexit 1\n', { mode: 0o755 });
-    // Mock dbus-daemon that creates a real listening unix socket using node and prints its pid on --print-pid.
+    // Mock dbus-send returning real ECONNREFUSED stderr for dead stale socket probe.
+    await writeFile(
+      join(binDir, 'dbus-send'),
+      `#!/usr/bin/env bash
+printf 'Failed to open connection to "session" message bus: Failed to connect to socket %s: Connection refused\\n' "\${DBUS_SESSION_BUS_ADDRESS#unix:path=}" >&2
+exit 1
+`,
+      { mode: 0o755 },
+    );
+    // Mock --nofork dbus-daemon that creates a real listening unix socket using node and exits cleanly on SIGTERM.
     const mockDaemonHelper = join(work, 'mock-dbus-daemon.mjs');
     await writeFile(
       mockDaemonHelper,
       `import { createServer } from 'node:net';
+import { writeFileSync } from 'node:fs';
 const addrArg = process.argv.find((a) => a.startsWith('--address=unix:path=')) ?? '';
 const sock = addrArg.slice('--address=unix:path='.length);
+const pidOut = process.env.MOCK_DBUS_PID_FILE;
+if (pidOut) writeFileSync(pidOut, String(process.pid));
 const srv = createServer();
 srv.listen(sock, () => {});
 process.on('SIGTERM', () => srv.close(() => process.exit(0)));
@@ -996,9 +1011,7 @@ setInterval(() => {}, 1000);
       join(binDir, 'dbus-daemon'),
       `#!/usr/bin/env bash
 printf 'dbus-daemon %s\\n' "$*" >> '${logFile}'
-"${process.execPath}" '${mockDaemonHelper}' "$@" >/dev/null 2>&1 &
-pid=$!
-echo "$pid"
+exec "${process.execPath}" '${mockDaemonHelper}' "$@"
 `,
       { mode: 0o755 },
     );
@@ -1027,10 +1040,12 @@ printf 'xfconf-query %s\\n' "$*" >> '${logFile}'
       { mode: 0o755 },
     );
     await writeFile(join(binDir, 'pulseaudio'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const sockModeFile = join(work, 'sock-mode.txt');
     await writeFile(
       join(binDir, 'startxfce4'),
       `#!/usr/bin/env bash
 env | sort > '${capturedEnvFile}'
+stat -c '%a' '${staleSocketPath}' > '${sockModeFile}'
 printf 'startxfce4-ran\\n' >> '${logFile}'
 sleep 0.2
 `,
@@ -1042,6 +1057,7 @@ sleep 0.2
       env: {
         PATH: `${binDir}:/usr/bin:/bin`,
         XDG_RUNTIME_DIR: xdgDir,
+        MOCK_DBUS_PID_FILE: daemonPidFile,
         // Pre-seed GTK_MODULES with gail to verify zero duplicate entries.
         GTK_MODULES: 'canberra-gtk-module:gail',
       },
@@ -1049,12 +1065,13 @@ sleep 0.2
     expect(runRes.status).toBe(0);
 
     const logText = await readFile(logFile, 'utf8');
-    expect(logText).toContain(`dbus-daemon --session --fork --print-pid --address=unix:path=${staleSocketPath}`);
+    expect(logText).toContain(`dbus-daemon --session --nofork --address=unix:path=${staleSocketPath}`);
     expect(logText).toContain('gsettings set org.gnome.desktop.interface toolkit-accessibility true');
     expect(logText).toContain('xfconf-query -c xfce4-session -p /general/StartAssistiveTechnologies');
     expect(logText).toContain('at-spi-bus-launcher --launch-immediately');
     expect(logText).toContain('startxfce4-ran');
     expect(logText).toContain('at-spi-killed');
+    expect((await readFile(sockModeFile, 'utf8')).trim()).toBe('600');
 
     const capturedEnv = await readFile(capturedEnvFile, 'utf8');
     expect(capturedEnv).toContain(`DBUS_SESSION_BUS_ADDRESS=unix:path=${staleSocketPath}\n`);
@@ -1065,21 +1082,178 @@ sleep 0.2
     expect(capturedEnv).toContain('NO_AT_BRIDGE=0\n');
     const gtkModulesLine = capturedEnv.split('\n').find((l) => l.startsWith('GTK_MODULES=')) ?? '';
     expect(gtkModulesLine).toBe('GTK_MODULES=canberra-gtk-module:gail:atk-bridge');
-    // Owned socket is cleaned up cleanly on session exit.
+
+    // Owned socket and --nofork dbus-daemon process are cleaned up cleanly on session exit.
     expect(existsSync(staleSocketPath)).toBe(false);
+    const spawnedDaemonPid = Number((await readFile(daemonPidFile, 'utf8')).trim());
+    expect(Number.isInteger(spawnedDaemonPid) && spawnedDaemonPid > 0).toBe(true);
+    let alive = true;
+    try { process.kill(spawnedDaemonPid, 0); } catch { alive = false; }
+    expect(alive).toBe(false);
   });
 
-  it('refuses symlinked $XDG_RUNTIME_DIR/bus without deleting it and falls back cleanly to dbus-launch when dbus-daemon is missing', async () => {
+  it('preserves live uncertain bus, regular bus file, and replaced socket dev:ino across TERM shutdown', async () => {
     const fixture = await desktopShellFixture(dirs, { firefox: true, chrome: true });
     expect((await fixture.run(script, ['--no-firefox'])).code).toBe(0);
     const sessionScript = join(fixture.root, 'usr/local/lib/imcodes/imcodes-desktop-session.sh');
 
-    const work = await mkdtemp(join(tmpdir(), 'imcodes-a11y-fallback-'));
+    const work = await mkdtemp(join(tmpdir(), 'imcodes-a11y-preserve-'));
+    dirs.push(work);
+    const binDir = join(work, 'bin');
+    const xdgUncertain = join(work, 'xdg-uncertain');
+    const xdgRegular = join(work, 'xdg-regular');
+    const xdgReplaced = join(work, 'xdg-replaced');
+    const logFile = join(work, 'preserve.log');
+    await mkdir(binDir, { recursive: true });
+    for (const d of [xdgUncertain, xdgRegular, xdgReplaced]) {
+      await mkdir(d, { recursive: true, mode: 0o700 });
+      await chmod(d, 0o700);
+    }
+
+    await writeFile(
+      join(binDir, 'dbus-launch'),
+      `#!/usr/bin/env bash
+printf 'dbus-launch %s\\n' "$*" >> '${logFile}'
+shift
+export DBUS_SESSION_BUS_ADDRESS="unix:abstract=/tmp/preserve-fallback"
+exec "$@"
+`,
+      { mode: 0o755 },
+    );
+    await writeFile(join(binDir, 'pulseaudio'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    await writeFile(join(binDir, 'gsettings'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    await writeFile(join(binDir, 'xfconf-query'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    await writeFile(join(binDir, 'at-spi-bus-launcher'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+    // Case 1: Live socket whose dbus-send fails with timeout/uncertain error (NOT Connection refused) -> preserved!
+    const liveBus = join(xdgUncertain, 'bus');
+    const liveSrv = createServer();
+    await new Promise<void>((resolve, reject) => {
+      liveSrv.on('error', reject);
+      liveSrv.listen(liveBus, () => resolve());
+    });
+    const liveInoBefore = lstatSync(liveBus).ino;
+    await writeFile(
+      join(binDir, 'dbus-send'),
+      '#!/usr/bin/env bash\necho "Failed to open connection: Connection timed out" >&2\nexit 1\n',
+      { mode: 0o755 },
+    );
+    await writeFile(
+      join(binDir, 'dbus-daemon'),
+      `#!/usr/bin/env bash
+printf 'dbus-daemon-should-not-run\\n' >> '${logFile}'
+`,
+      { mode: 0o755 },
+    );
+    await writeFile(join(binDir, 'startxfce4'), '#!/usr/bin/env bash\necho ok > /dev/null\n', { mode: 0o755 });
+
+    try {
+      const uncertainRes = spawnSync('bash', [sessionScript], {
+        encoding: 'utf8',
+        env: { PATH: `${binDir}:/usr/bin:/bin`, XDG_RUNTIME_DIR: xdgUncertain },
+      });
+      expect(uncertainRes.status).toBe(0);
+      expect(lstatSync(liveBus).isSocket()).toBe(true);
+      expect(lstatSync(liveBus).ino).toBe(liveInoBefore);
+      expect(await readFile(logFile, 'utf8')).not.toContain('dbus-daemon-should-not-run');
+    } finally {
+      await new Promise<void>((resolve) => liveSrv.close(() => resolve()));
+    }
+
+    // Case 2: Regular non-socket file at $XDG_RUNTIME_DIR/bus -> NEVER deleted, falls back to dbus-launch.
+    const regFile = join(xdgRegular, 'bus');
+    await writeFile(regFile, 'do-not-delete-regular-file');
+    const regRes = spawnSync('bash', [sessionScript], {
+      encoding: 'utf8',
+      env: { PATH: `${binDir}:/usr/bin:/bin`, XDG_RUNTIME_DIR: xdgRegular },
+    });
+    expect(regRes.status).toBe(0);
+    expect(await readFile(regFile, 'utf8')).toBe('do-not-delete-regular-file');
+
+    // Case 3: Replaced socket dev:ino during session + SIGTERM stops spawned daemon without deleting new socket.
+    const replacedBus = join(xdgReplaced, 'bus');
+    const daemonPidFile = join(work, 'replaced-daemon.pid');
+    const mockDaemonHelper = join(work, 'replaced-dbus.mjs');
+    await writeFile(
+      mockDaemonHelper,
+      `import { createServer } from 'node:net';
+import { writeFileSync } from 'node:fs';
+const addrArg = process.argv.find((a) => a.startsWith('--address=unix:path=')) ?? '';
+const sock = addrArg.slice('--address=unix:path='.length);
+writeFileSync('${daemonPidFile}', String(process.pid));
+const srv = createServer();
+srv.listen(sock, () => {});
+process.on('SIGTERM', () => { process.exit(0); });
+setInterval(() => {}, 1000);
+`,
+    );
+    await writeFile(
+      join(binDir, 'dbus-daemon'),
+      `#!/usr/bin/env bash
+exec "${process.execPath}" '${mockDaemonHelper}' "$@"
+`,
+      { mode: 0o755 },
+    );
+    const replacementSock = join(work, 'new-replacement.sock');
+    const replSrv = createServer();
+    await new Promise<void>((resolve, reject) => {
+      replSrv.on('error', reject);
+      replSrv.listen(replacementSock, () => resolve());
+    });
+    const readyFile = join(work, 'xfce-ready');
+    await writeFile(
+      join(binDir, 'startxfce4'),
+      `#!/usr/bin/env bash
+touch '${readyFile}'
+trap 'exit 0' TERM INT
+sleep 30 &
+wait $!
+`,
+      { mode: 0o755 },
+    );
+
+    let childStderr = '';
+    const child = spawn('bash', [sessionScript], {
+      env: { PATH: `${binDir}:/usr/bin:/bin`, XDG_RUNTIME_DIR: xdgReplaced },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    child.stderr?.on('data', (d) => { childStderr += d.toString(); });
+    try {
+      await vi.waitFor(() => {
+        if (!existsSync(readyFile) && child.exitCode !== null) {
+          throw new Error(`sessionScript exited early code=${child.exitCode} stderr=${childStderr}`);
+        }
+        expect(existsSync(readyFile)).toBe(true);
+      }, { timeout: 5_000, interval: 25 });
+      await rename(replacementSock, replacedBus);
+      const newIno = lstatSync(replacedBus).ino;
+      child.kill('SIGTERM');
+      await new Promise<void>((resolve) => child.on('exit', () => resolve()));
+
+      // Replaced socket has different inode so cleanup_owned_bus_socket MUST preserve it,
+      // while the original dbus-daemon process was terminated.
+      expect(lstatSync(replacedBus).isSocket()).toBe(true);
+      expect(lstatSync(replacedBus).ino).toBe(newIno);
+      const pid = Number((await readFile(daemonPidFile, 'utf8')).trim());
+      let daemonAlive = true;
+      try { process.kill(pid, 0); } catch { daemonAlive = false; }
+      expect(daemonAlive).toBe(false);
+    } finally {
+      await new Promise<void>((resolve) => replSrv.close(() => resolve()));
+    }
+  });
+
+  it('refuses symlinked $XDG_RUNTIME_DIR/bus even when dbus-daemon exists and falls back cleanly', async () => {
+    const fixture = await desktopShellFixture(dirs, { firefox: true, chrome: true });
+    expect((await fixture.run(script, ['--no-firefox'])).code).toBe(0);
+    const sessionScript = join(fixture.root, 'usr/local/lib/imcodes/imcodes-desktop-session.sh');
+
+    const work = await mkdtemp(join(tmpdir(), 'imcodes-a11y-symbus-'));
     dirs.push(work);
     const binDir = join(work, 'bin');
     const xdgDir = join(work, 'xdg');
     const outsideTarget = join(work, 'outside-bus-target');
-    const logFile = join(work, 'fallback.log');
+    const logFile = join(work, 'symbus.log');
     await mkdir(binDir, { recursive: true });
     await mkdir(xdgDir, { recursive: true, mode: 0o700 });
     await chmod(xdgDir, 0o700);
@@ -1087,16 +1261,26 @@ sleep 0.2
     await symlink(outsideTarget, join(xdgDir, 'bus'));
 
     await writeFile(
+      join(binDir, 'dbus-daemon'),
+      `#!/usr/bin/env bash
+printf 'dbus-daemon-ran\\n' >> '${logFile}'
+`,
+      { mode: 0o755 },
+    );
+    await writeFile(
       join(binDir, 'dbus-launch'),
       `#!/usr/bin/env bash
 printf 'dbus-launch %s\\n' "$*" >> '${logFile}'
-shift # --exit-with-session
-export DBUS_SESSION_BUS_ADDRESS="unix:abstract=/tmp/fallback-dbus"
+shift
+export DBUS_SESSION_BUS_ADDRESS="unix:abstract=/tmp/sym-fallback"
 exec "$@"
 `,
       { mode: 0o755 },
     );
     await writeFile(join(binDir, 'pulseaudio'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    await writeFile(join(binDir, 'gsettings'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    await writeFile(join(binDir, 'xfconf-query'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    await writeFile(join(binDir, 'at-spi-bus-launcher'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     await writeFile(
       join(binDir, 'startxfce4'),
       `#!/usr/bin/env bash
@@ -1105,30 +1289,133 @@ printf 'xfce addr=%s a11y=%s\\n' "\${DBUS_SESSION_BUS_ADDRESS:-}" "\${ACCESSIBIL
       { mode: 0o755 },
     );
 
-    // Note PATH excludes system dirs so neither dbus-daemon nor at-spi-bus-launcher exists in mock PATH;
-    // core utilities stay accessible via explicit symlinks in binDir.
-    for (const tool of ['bash', 'id', 'chmod', 'seq', 'sleep', 'grep', 'rm']) {
-      const candidate = existsSync(`/usr/bin/${tool}`) ? `/usr/bin/${tool}` : `/bin/${tool}`;
-      if (existsSync(candidate)) {
-        await symlink(candidate, join(binDir, tool));
-      }
-    }
-    const statPath = existsSync('/usr/bin/stat') ? '/usr/bin/stat' : '/bin/stat';
-    await symlink(statPath, join(binDir, 'stat'));
-
     const res = spawnSync('bash', [sessionScript], {
       encoding: 'utf8',
-      env: { PATH: binDir, XDG_RUNTIME_DIR: xdgDir },
+      env: { PATH: `${binDir}:/usr/bin:/bin`, XDG_RUNTIME_DIR: xdgDir },
     });
     expect(res.status).toBe(0);
 
-    // Symlink must stay intact and point to outsideTarget untouched.
     expect(lstatSync(join(xdgDir, 'bus')).isSymbolicLink()).toBe(true);
     expect(readlinkSync(join(xdgDir, 'bus'))).toBe(outsideTarget);
     expect((await stat(outsideTarget)).size).toBe(7);
 
     const logText = await readFile(logFile, 'utf8');
+    expect(logText).not.toContain('dbus-daemon-ran');
     expect(logText).toContain(`dbus-launch --exit-with-session ${sessionScript} --imcodes-inner`);
-    expect(logText).toContain('xfce addr=unix:abstract=/tmp/fallback-dbus a11y=1');
+    expect(logText).toContain('xfce addr=unix:abstract=/tmp/sym-fallback a11y=1');
+  });
+
+  it('rejects symlinked or loose-mode XDG_RUNTIME_DIR in both fixed and fallback paths, rejects non-0600 bus socket, and tolerates missing dbus-daemon', async () => {
+    const fixture = await desktopShellFixture(dirs, { firefox: true, chrome: true });
+    expect((await fixture.run(script, ['--no-firefox'])).code).toBe(0);
+    const sessionScript = join(fixture.root, 'usr/local/lib/imcodes/imcodes-desktop-session.sh');
+
+    const work = await mkdtemp(join(tmpdir(), 'imcodes-a11y-xdg-sec-'));
+    dirs.push(work);
+    const binDir = join(work, 'bin');
+    const outsideDir = join(work, 'outside-dir');
+    const symXdg = join(work, 'sym-xdg');
+    const looseXdg = join(work, 'loose-xdg');
+    const validXdg = join(work, 'valid-xdg');
+    const logFile = join(work, 'sec.log');
+    await mkdir(binDir, { recursive: true });
+    await mkdir(outsideDir, { recursive: true, mode: 0o700 });
+    await symlink(outsideDir, symXdg);
+    await mkdir(looseXdg, { recursive: true, mode: 0o755 });
+    await chmod(looseXdg, 0o755);
+    await mkdir(validXdg, { recursive: true, mode: 0o700 });
+    await chmod(validXdg, 0o700);
+
+    for (const tool of ['bash', 'id', 'seq', 'sleep', 'grep', 'rm']) {
+      const candidate = existsSync(`/usr/bin/${tool}`) ? `/usr/bin/${tool}` : `/bin/${tool}`;
+      if (existsSync(candidate)) await symlink(candidate, join(binDir, tool));
+    }
+    const statPath = existsSync('/usr/bin/stat') ? '/usr/bin/stat' : '/bin/stat';
+    await symlink(statPath, join(binDir, 'stat'));
+    // Mock chmod that refuses to tighten permissions so mode checks see the real mode mismatch!
+    await writeFile(join(binDir, 'chmod'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    await writeFile(
+      join(binDir, 'dbus-launch'),
+      `#!/usr/bin/env bash
+shift
+export DBUS_SESSION_BUS_ADDRESS="unix:abstract=/tmp/sec-fallback"
+exec "$@"
+`,
+      { mode: 0o755 },
+    );
+    await writeFile(join(binDir, 'pulseaudio'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    await writeFile(join(binDir, 'gsettings'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    await writeFile(join(binDir, 'xfconf-query'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    await writeFile(join(binDir, 'at-spi-bus-launcher'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    await writeFile(
+      join(binDir, 'startxfce4'),
+      `#!/usr/bin/env bash
+printf 'xdg=%s addr=%s a11y=%s\\n' "\${XDG_RUNTIME_DIR:-UNSET}" "\${DBUS_SESSION_BUS_ADDRESS:-}" "\${ACCESSIBILITY_ENABLED:-}" >> '${logFile}'
+`,
+      { mode: 0o755 },
+    );
+
+    // 1. Symlinked XDG_RUNTIME_DIR -> cleared from child env (UNSET), never passed to fallback!
+    const symRes = spawnSync('bash', [sessionScript], {
+      encoding: 'utf8',
+      env: { PATH: binDir, XDG_RUNTIME_DIR: symXdg },
+    });
+    expect(symRes.status).toBe(0);
+    // 2. Non-0700 XDG_RUNTIME_DIR where chmod fails -> cleared from child env (UNSET)!
+    const looseRes = spawnSync('bash', [sessionScript], {
+      encoding: 'utf8',
+      env: { PATH: binDir, XDG_RUNTIME_DIR: looseXdg },
+    });
+    expect(looseRes.status).toBe(0);
+    // 3. Valid 0700 XDG_RUNTIME_DIR with missing dbus-daemon -> preserves valid XDG_RUNTIME_DIR and falls back!
+    const missingDaemonRes = spawnSync('bash', [sessionScript], {
+      encoding: 'utf8',
+      env: { PATH: binDir, XDG_RUNTIME_DIR: validXdg },
+    });
+    expect(missingDaemonRes.status).toBe(0);
+
+    const logLines = (await readFile(logFile, 'utf8')).trim().split('\n');
+    expect(logLines[0]).toBe('xdg=UNSET addr=unix:abstract=/tmp/sec-fallback a11y=1');
+    expect(logLines[1]).toBe('xdg=UNSET addr=unix:abstract=/tmp/sec-fallback a11y=1');
+    expect(logLines[2]).toBe(`xdg=${validXdg} addr=unix:abstract=/tmp/sec-fallback a11y=1`);
+
+    // 4. Socket chmod 0600 failure -> kills spawned dbus-daemon, unlinks owned socket, and falls back!
+    const badSockXdg = join(work, 'bad-sock-xdg');
+    await mkdir(badSockXdg, { recursive: true, mode: 0o700 });
+    await chmod(badSockXdg, 0o700);
+    const badPidFile = join(work, 'bad-sock-daemon.pid');
+    const badDaemonHelper = join(work, 'bad-sock-dbus.mjs');
+    await writeFile(
+      badDaemonHelper,
+      `import { createServer } from 'node:net';
+import { chmodSync, writeFileSync } from 'node:fs';
+const addrArg = process.argv.find((a) => a.startsWith('--address=unix:path=')) ?? '';
+const sock = addrArg.slice('--address=unix:path='.length);
+writeFileSync('${badPidFile}', String(process.pid));
+const srv = createServer();
+srv.listen(sock, () => { chmodSync(sock, 0o666); });
+process.on('SIGTERM', () => srv.close(() => process.exit(0)));
+setInterval(() => {}, 1000);
+`,
+    );
+    await writeFile(
+      join(binDir, 'dbus-daemon'),
+      `#!/usr/bin/env bash
+exec "${process.execPath}" '${badDaemonHelper}' "$@"
+`,
+      { mode: 0o755 },
+    );
+    const badSockRes = spawnSync('bash', [sessionScript], {
+      encoding: 'utf8',
+      env: { PATH: binDir, XDG_RUNTIME_DIR: badSockXdg },
+    });
+    expect(badSockRes.status).toBe(0);
+    expect(existsSync(join(badSockXdg, 'bus'))).toBe(false);
+    const badDaemonPid = Number((await readFile(badPidFile, 'utf8')).trim());
+    let badAlive = true;
+    try { process.kill(badDaemonPid, 0); } catch { badAlive = false; }
+    expect(badAlive).toBe(false);
+    const allLines = (await readFile(logFile, 'utf8')).trim().split('\n');
+    expect(allLines[3]).toBe(`xdg=${badSockXdg} addr=unix:abstract=/tmp/sec-fallback a11y=1`);
   });
 });

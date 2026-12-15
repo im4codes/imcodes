@@ -2061,6 +2061,7 @@ fn assemble_linux_desktop_env_with(
                 if !link_meta.file_type().is_symlink()
                     && link_meta.is_dir()
                     && link_meta.uid() == u.uid
+                    && (link_meta.mode() & 0o077) == 0
                 {
                     Some(candidate.to_string_lossy().into_owned())
                 } else {
@@ -2070,7 +2071,7 @@ fn assemble_linux_desktop_env_with(
         } else {
             None
         };
-        let effective_xdg = managed_xdg.or_else(|| {
+        let effective_xdg = managed_xdg.clone().or_else(|| {
             plan.xdg_runtime_dir.as_ref().map(|p| {
                 if run_user_root == Path::new("/run/user") {
                     p.clone()
@@ -2084,17 +2085,30 @@ fn assemble_linux_desktop_env_with(
                 env.insert("XDG_RUNTIME_DIR".to_string(), xdg.clone());
             }
         }
-        // Prefer real systemd user bus socket (`/run/user/<uid>/bus`) first, then a real socket
-        // inside `effective_xdg` (`bus`). Never let a plain non-socket file shadow a live user bus.
+        // When launching against the managed headless desktop, prefer the managed bus socket
+        // (`<managed_xdg>/bus`) where `imcodes-desktop-session.sh` hosts XFCE + `org.a11y.Bus`,
+        // falling back to `/run/user/<uid>/bus` only when a verified managed socket is absent.
+        // Non-managed host desktops keep preferring `/run/user/<uid>/bus`. Never let a plain
+        // non-socket file shadow a live user bus.
         let user_bus = user_runtime_dir.join("bus");
+        let managed_bus = managed_xdg
+            .as_deref()
+            .map(|xdg| Path::new(xdg).join("bus"))
+            .filter(|p| is_owned_unix_socket(p, u.uid));
         let xdg_bus = effective_xdg
             .as_deref()
             .map(|xdg| Path::new(xdg).join("bus"))
             .filter(|p| is_owned_unix_socket(p, u.uid));
-        if let Some(bus) = is_owned_unix_socket(&user_bus, u.uid)
-            .then_some(user_bus)
-            .or(xdg_bus)
-        {
+        let selected_bus = if plan.managed_display_selected {
+            managed_bus
+                .or_else(|| is_owned_unix_socket(&user_bus, u.uid).then_some(user_bus))
+                .or(xdg_bus)
+        } else {
+            is_owned_unix_socket(&user_bus, u.uid)
+                .then_some(user_bus)
+                .or(xdg_bus)
+        };
+        if let Some(bus) = selected_bus {
             env.insert(
                 "DBUS_SESSION_BUS_ADDRESS".to_string(),
                 format!("unix:path={}", bus.display()),
@@ -11802,7 +11816,7 @@ mod tests {
         .unwrap();
         assert!(!ctx_no_socket.env.contains_key("DBUS_SESSION_BUS_ADDRESS"));
 
-        // When user bus is absent and managed runtime dir has a real Unix socket `bus`, fall back to it.
+        // When user bus is absent and managed runtime dir has a real Unix socket `bus`, use it.
         let _ = std::fs::remove_file(managed_rt.join("bus"));
         let managed_bus_sock = managed_rt.join("bus");
         let _managed_bus_listener = UnixListener::bind(&managed_bus_sock).unwrap();
@@ -11818,6 +11832,59 @@ mod tests {
         assert_eq!(
             ctx_managed_bus.env.get("DBUS_SESSION_BUS_ADDRESS").map(String::as_str),
             Some(format!("unix:path={}", managed_bus_sock.display()).as_str())
+        );
+
+        // When BOTH managed_rt/bus and /run/user/<uid>/bus are live Unix sockets:
+        // - managed display selects managed_rt/bus so OCU matches the XFCE AT-SPI2 bus
+        // - non-managed display continues selecting /run/user/<uid>/bus
+        // - managed display with invalid managed_rt falls back cleanly to /run/user/<uid>/bus
+        let _user_bus_listener_both = UnixListener::bind(&user_bus_sock).unwrap();
+        let ctx_both_managed = assemble_linux_desktop_env_with(
+            &HashMap::new(),
+            &plan,
+            true,
+            true,
+            Some(&managed_rt),
+            &run_user_root,
+        )
+        .unwrap();
+        assert_eq!(
+            ctx_both_managed.env.get("DBUS_SESSION_BUS_ADDRESS").map(String::as_str),
+            Some(format!("unix:path={}", managed_bus_sock.display()).as_str()),
+            "managed display must prioritize verified managed_rt/bus over /run/user/<uid>/bus"
+        );
+
+        let mut unmanaged_plan = plan.clone();
+        unmanaged_plan.managed_display_selected = false;
+        let ctx_both_unmanaged = assemble_linux_desktop_env_with(
+            &HashMap::new(),
+            &unmanaged_plan,
+            true,
+            true,
+            Some(&managed_rt),
+            &run_user_root,
+        )
+        .unwrap();
+        assert_eq!(
+            ctx_both_unmanaged.env.get("DBUS_SESSION_BUS_ADDRESS").map(String::as_str),
+            Some(format!("unix:path={}", user_bus_sock.display()).as_str()),
+            "non-managed display must retain /run/user/<uid>/bus priority"
+        );
+
+        let missing_managed = tmp.path().join("nonexistent-managed");
+        let ctx_invalid_managed = assemble_linux_desktop_env_with(
+            &HashMap::new(),
+            &plan,
+            true,
+            true,
+            Some(&missing_managed),
+            &run_user_root,
+        )
+        .unwrap();
+        assert_eq!(
+            ctx_invalid_managed.env.get("DBUS_SESSION_BUS_ADDRESS").map(String::as_str),
+            Some(format!("unix:path={}", user_bus_sock.display()).as_str()),
+            "invalid managed_rt must fall back cleanly to /run/user/<uid>/bus"
         );
     }
 
