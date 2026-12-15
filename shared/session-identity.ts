@@ -345,21 +345,42 @@ export function upsertCollabTopologyBlock(
   existingContent: string | null | undefined,
   topologyMarkdown: string,
 ): { content: string; changed: boolean } {
-  const rawExisting = typeof existingContent === 'string' ? existingContent.normalize('NFC') : '';
+  const rawExisting = typeof existingContent === 'string'
+    ? existingContent.normalize('NFC').replace(/\r\n?/gu, '\n')
+    : '';
   const prevNormalized = normalizeSessionIdentityContent(rawExisting);
-  const trimmedTopology = typeof topologyMarkdown === 'string' ? topologyMarkdown.normalize('NFC').trim() : '';
+  const trimmedTopology = typeof topologyMarkdown === 'string'
+    ? topologyMarkdown.normalize('NFC').replace(/\r\n?/gu, '\n').trim()
+    : '';
   const block = trimmedTopology
     ? `${IMCODES_COLLAB_TOPOLOGY_START}\n${trimmedTopology}\n${IMCODES_COLLAB_TOPOLOGY_END}`
     : '';
 
-  const startIdx = rawExisting.indexOf(IMCODES_COLLAB_TOPOLOGY_START);
-  const searchEndFrom = startIdx >= 0 ? startIdx + IMCODES_COLLAB_TOPOLOGY_START.length : -1;
-  const endIdx = searchEndFrom >= 0 ? rawExisting.indexOf(IMCODES_COLLAB_TOPOLOGY_END, searchEndFrom) : -1;
+  // Match only a complete standalone START..END block with no intervening START lines so
+  // an orphan unclosed START marker above user rules never captures downstream user text.
+  const lines = rawExisting.split('\n');
+  let offset = 0;
+  let openStartOffset = -1;
+  let matchStart = -1;
+  let matchEnd = -1;
+  for (const line of lines) {
+    const lineStart = offset;
+    const lineEnd = lineStart + line.length;
+    const trimmed = line.trim();
+    if (trimmed === IMCODES_COLLAB_TOPOLOGY_START) {
+      openStartOffset = lineStart;
+    } else if (trimmed === IMCODES_COLLAB_TOPOLOGY_END && openStartOffset >= 0) {
+      matchStart = openStartOffset;
+      matchEnd = lineEnd;
+      break;
+    }
+    offset = lineEnd + 1;
+  }
 
   let nextRaw: string;
-  if (startIdx >= 0 && endIdx > startIdx) {
-    const before = rawExisting.slice(0, startIdx);
-    const after = rawExisting.slice(endIdx + IMCODES_COLLAB_TOPOLOGY_END.length);
+  if (matchStart >= 0 && matchEnd > matchStart) {
+    const before = rawExisting.slice(0, matchStart);
+    const after = rawExisting.slice(matchEnd);
     if (block) {
       nextRaw = `${before}${block}${after}`;
     } else {

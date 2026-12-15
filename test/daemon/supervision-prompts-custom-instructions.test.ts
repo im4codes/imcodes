@@ -214,11 +214,11 @@ describe('supervision prompt custom-instructions merge', () => {
           tool: 'session_identity_set',
           appendSupport: true,
           appendOrMarkedUpdateOnly: 'use_append_true_or_bounded_markers_never_clobber_user_rules',
-          complementaryMemoryLoop: 'pair_durable_identities_with_save_observation_and_search_memory_promote_stable_rules_into_user_or_project_via_append',
+          complementaryMemoryLoop: 'keep_historical_events_debug_facts_and_decision_rationale_in_save_observation_search_memory_on_demand_keep_active_rules_always_injected_in_session_identity_promote_stable_rules_via_append_true',
           autoCollabTopologySync: 'pair_create_idempotent_marked_block_preserves_user_rules',
           pairSharedWhiteboard: 'session_identity_set_identityScope_pair_append_true_syncs_shared_constraints_env_handoffs_to_executor_auditor_and_reassigned_replacements',
           multiMachineQuotaPolicy: 'single_machine_authorized_by_default_confirm_cross_machine_or_account_scope_once_and_record_in_project_identity_then_auto_balance_7d_quota_via_collab_send_or_send_im_message',
-          userGuidance: 'built_in_convenience_auto_save_rules_topology_and_observation_promotions_with_brief_post_notice_only_never_ask_where_to_save',
+          userGuidance: 'auto_save_rules_with_brief_post_notice_only_never_ask_where_to_save_and_proactively_explain_4_scope_identities_when_user_repeats_preferences_or_uses_cross_machine_collab',
         },
         taskSessionIdentityInjection: {
           purpose: 'persist_task_parameters_across_model_switches_or_resets',

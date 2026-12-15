@@ -2213,7 +2213,7 @@ function summarizeServerSevenDayQuota(quotaSummary: CollabServerQuotaSummary | n
   sortRank: number;
   providers: PairCollabProviderQuotaSummary[];
 } {
-  const rawProviders = quotaSummary?.providers ?? [];
+  const rawProviders = Array.isArray(quotaSummary?.providers) ? quotaSummary.providers : [];
   const providers: PairCollabProviderQuotaSummary[] = rawProviders
     .map((entry) => ({
       agentType: entry.agentType,
@@ -2378,10 +2378,11 @@ function createCollabSupportHelpers(
       ...(params.server ? { server: params.server } : {}),
       ...authorityOption(),
     }, deps.collabDeps?.clientDeps);
+    const rawServers = Array.isArray(res?.servers) ? res.servers : [];
     const actorKey = await resolveActorScopeKey();
     const knownServerIdsByName = getKnownServerIdsMap(actorKey);
     const seenIdsByName = new Map<string, Set<string>>();
-    for (const entry of res.servers) {
+    for (const entry of rawServers) {
       const nameKey = entry.serverName?.trim().toLowerCase();
       const idVal = entry.serverId?.trim();
       if (!nameKey || !idVal) continue;
@@ -2456,12 +2457,21 @@ function createCollabSupportHelpers(
       sameProjectOnly: res.sameProjectOnly,
       filterProject: res.filterProject,
       ...(selfServer !== undefined ? { selfServer } : {}),
-      servers: res.servers,
+      servers: rawServers,
+    };
+  };
+
+  const resolveCollabCacheActorScope = async (): Promise<{ actorKey: string; cacheEligible: boolean }> => {
+    const [actorKey, isOwner] = await Promise.all([resolveActorScopeKey(), isOwnerScopeForLocalQuota()]);
+    return {
+      actorKey,
+      cacheEligible: actorKey === 'owner' && isOwner,
     };
   };
 
   return {
     resolveActorScopeKey,
+    resolveCollabCacheActorScope,
     getKnownServerIdsMap,
     isOwnerScopeForLocalQuota,
     resolveCallerProjectHint,
@@ -2614,6 +2624,43 @@ export interface PairCreateExecutionPoolRecommendation {
   recommendedPresets: ExecutionPoolRecommendationPreset[];
   brainModelHint?: string;
   guidance: string;
+}
+
+function runWithCancellationTimeout<T>(
+  timeoutMs: number,
+  work: (isExpired: () => boolean) => Promise<T>,
+): Promise<T | undefined> {
+  let expired = false;
+  const isExpired = () => expired;
+  if (!(timeoutMs > 0)) {
+    return Promise.resolve().then(() => work(isExpired)).catch(() => undefined);
+  }
+  return new Promise<T | undefined>((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      expired = true;
+      if (settled) return;
+      settled = true;
+      resolve(undefined);
+    }, timeoutMs);
+    timer.unref?.();
+    Promise.resolve()
+      .then(() => work(isExpired))
+      .then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(value);
+        },
+        () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(undefined);
+        },
+      );
+  });
 }
 
 function withBoundedRecommendationTimeout<T>(work: () => Promise<T>, timeoutMs: number): Promise<T | null> {
@@ -3059,149 +3106,179 @@ function createPairSupportHelpers(
     sessions: SessionRecord[];
   }): Promise<{ collabPeers: PairCollabPeersSummary; collabIdentitySync: PairCollabIdentitySyncResult } | undefined> {
     if (deps.nodeRole === NODE_ROLE.CONTROLLED) return undefined;
-    let loadedCreds: { serverId?: string; workerUrl?: string; token?: string } | null = null;
-    if (!deps.collabDeps?.listTargets) {
-      loadedCreds = await (deps.collabDeps?.clientDeps?.loadCredential ?? loadDaemonCredential)().catch(() => null);
-      if (!loadedCreds?.serverId || !loadedCreds?.workerUrl || !loadedCreds?.token) {
-        return undefined;
+    const timeoutMs = deps.pairCollabScanTimeoutMs ?? PAIR_CREATE_COLLAB_SCAN_TIMEOUT_MS;
+    return runWithCancellationTimeout(timeoutMs, async (isExpired) => {
+      let loadedCreds: { serverId?: string; serverUrl?: string; token?: string } | null = null;
+      if (!deps.collabDeps?.listTargets) {
+        loadedCreds = await (deps.collabDeps?.clientDeps?.loadCredential ?? loadDaemonCredential)().catch(() => null);
+        if (isExpired() || !loadedCreds?.serverId || !loadedCreds?.serverUrl || !loadedCreds?.token) {
+          return undefined;
+        }
       }
-    }
-    const ttlMs = deps.pairCollabScanCacheTtlMs ?? PAIR_CREATE_COLLAB_SCAN_CACHE_TTL_MS;
-    const cacheKey = `${caller.serverId ?? 'local'}\0${input.project}\0${input.brainRecord?.projectDir ?? ''}`;
-    const now = Date.now();
-    let response: CollabListTargetsResponse | null = null;
-    if (ttlMs > 0) {
-      const cached = collabScanCache.get(cacheKey);
-      if (cached && cached.expiresAt > now) {
-        response = cached.response;
+
+      const ttlMs = deps.pairCollabScanCacheTtlMs ?? PAIR_CREATE_COLLAB_SCAN_CACHE_TTL_MS;
+      const actorScope = await collabHelpers.resolveCollabCacheActorScope().catch(() => ({
+        actorKey: 'transient',
+        cacheEligible: false,
+      }));
+      if (isExpired()) return undefined;
+
+      const cacheAllowed = ttlMs > 0 && actorScope.cacheEligible;
+      const cacheKey = `${actorScope.actorKey}\0${caller.serverId ?? 'local'}\0${input.project}\0${input.brainRecord?.projectDir ?? ''}`;
+      const now = Date.now();
+      let response: CollabListTargetsResponse | null = null;
+      if (cacheAllowed) {
+        const cached = collabScanCache.get(cacheKey);
+        if (cached && cached.expiresAt > now) {
+          response = cached.response;
+        }
       }
-    }
-    if (!response) {
-      const timeoutMs = deps.pairCollabScanTimeoutMs ?? PAIR_CREATE_COLLAB_SCAN_TIMEOUT_MS;
-      response = await withBoundedRecommendationTimeout(
-        () => collabHelpers.fetchEnrichedCollabTargets({
-          sameProjectOnly: true,
-          includeOffline: false,
-        }),
-        timeoutMs,
-      );
       if (!response) {
-        return undefined;
+        try {
+          response = await collabHelpers.fetchEnrichedCollabTargets({
+            sameProjectOnly: true,
+            includeOffline: false,
+          });
+        } catch {
+          return undefined;
+        }
+        if (isExpired() || !response) {
+          return undefined;
+        }
+        if (cacheAllowed) {
+          collabScanCache.set(cacheKey, { expiresAt: Date.now() + ttlMs, response });
+        }
       }
-      if (ttlMs > 0) {
-        collabScanCache.set(cacheKey, { expiresAt: Date.now() + ttlMs, response });
-      }
-    }
 
-    const selfServerId = response.selfServer?.serverId?.trim()
-      || caller.serverId?.trim()
-      || loadedCreds?.serverId?.trim()
-      || 'local';
-    const selfServerName = response.selfServer?.serverName?.trim() || selfServerId;
-    const selfQuota = summarizeServerSevenDayQuota(response.selfServer?.quotaSummary);
-    const selfNode: PairCollabNodeSummary = {
-      serverId: selfServerId,
-      serverName: selfServerName,
-      brainSession: input.brainName,
-      projectDir: input.brainRecord?.projectDir ?? caller.projectRoot ?? null,
-      sevenDayUsedPercent: selfQuota.avgSevenDayUsedPercent,
-      providers: selfQuota.providers,
-    };
+      const selfServerId = response.selfServer?.serverId?.trim()
+        || caller.serverId?.trim()
+        || loadedCreds?.serverId?.trim()
+        || 'local';
+      const selfServerName = response.selfServer?.serverName?.trim() || selfServerId;
+      const selfQuota = summarizeServerSevenDayQuota(response.selfServer?.quotaSummary);
+      const selfNode: PairCollabNodeSummary = {
+        serverId: selfServerId,
+        serverName: selfServerName,
+        brainSession: input.brainName,
+        projectDir: input.brainRecord?.projectDir ?? caller.projectRoot ?? null,
+        sevenDayUsedPercent: selfQuota.avgSevenDayUsedPercent,
+        providers: selfQuota.providers,
+      };
 
-    const matchingOnlinePeers = response.servers
-      .filter((entry: CollabTargetServer) => entry.matchesProject && entry.online && entry.serverId !== selfServerId)
-      .map((entry: CollabTargetServer) => {
-        const matchingSessions = entry.sessions.filter((sess) => sess.matchesProject);
-        const brainSessionObj = matchingSessions.find((sess) => sess.role === 'brain') ?? matchingSessions[0];
-        const quota = summarizeServerSevenDayQuota(entry.quotaSummary);
+      const rawServers = Array.isArray(response.servers) ? response.servers : [];
+      const matchingOnlinePeers = rawServers
+        .filter((entry): entry is CollabTargetServer => (
+          Boolean(entry)
+          && typeof entry === 'object'
+          && typeof entry.serverId === 'string'
+          && entry.matchesProject === true
+          && entry.online === true
+          && entry.serverId !== selfServerId
+        ))
+        .map((entry: CollabTargetServer) => {
+          const rawSessions = Array.isArray(entry.sessions) ? entry.sessions : [];
+          const matchingSessions = rawSessions.filter((sess) => Boolean(sess) && typeof sess === 'object' && sess.matchesProject === true);
+          const brainMatches = matchingSessions.filter(
+            (sess) => sess.role === 'brain' || (typeof sess.name === 'string' && sess.name.endsWith('_brain')),
+          );
+          const brainSessionObj = brainMatches.length === 1 ? brainMatches[0] : undefined;
+          const projectDir = brainSessionObj?.projectDir
+            ?? matchingSessions.find((sess) => typeof sess.projectDir === 'string' && sess.projectDir.trim())?.projectDir
+            ?? null;
+          const quota = summarizeServerSevenDayQuota(entry.quotaSummary);
+          return {
+            sortRank: quota.sortRank,
+            maxRank: quota.maxSevenDayUsedPercent ?? Number.POSITIVE_INFINITY,
+            node: {
+              serverId: entry.serverId,
+              serverName: entry.serverName,
+              online: entry.online,
+              brainSession: brainSessionObj?.name ?? null,
+              projectDir,
+              sevenDayUsedPercent: quota.avgSevenDayUsedPercent,
+              providers: quota.providers,
+            } satisfies PairCollabNodeSummary,
+          };
+        })
+        .sort((a, b) => {
+          if (a.sortRank !== b.sortRank) return a.sortRank - b.sortRank;
+          if (a.maxRank !== b.maxRank) return a.maxRank - b.maxRank;
+          return a.node.serverId.localeCompare(b.node.serverId);
+        });
+
+      const peers = matchingOnlinePeers.map((entry) => entry.node);
+      const collabPeers: PairCollabPeersSummary = { self: selfNode, peers };
+      if (peers.length === 0) {
         return {
-          sortRank: quota.sortRank,
-          maxRank: quota.maxSevenDayUsedPercent ?? Number.POSITIVE_INFINITY,
-          node: {
-            serverId: entry.serverId,
-            serverName: entry.serverName,
-            online: entry.online,
-            brainSession: brainSessionObj?.name ?? null,
-            projectDir: brainSessionObj?.projectDir ?? null,
-            sevenDayUsedPercent: quota.avgSevenDayUsedPercent,
-            providers: quota.providers,
-          } satisfies PairCollabNodeSummary,
+          collabPeers,
+          collabIdentitySync: { synced: false, peersCount: 0, reason: 'no_online_peers' },
         };
-      })
-      .sort((a, b) => {
-        if (a.sortRank !== b.sortRank) return a.sortRank - b.sortRank;
-        if (a.maxRank !== b.maxRank) return a.maxRank - b.maxRank;
-        return a.node.serverId.localeCompare(b.node.serverId);
-      });
+      }
 
-    const peers = matchingOnlinePeers.map((entry) => entry.node);
-    const collabPeers: PairCollabPeersSummary = { self: selfNode, peers };
-    if (peers.length === 0) {
+      const projectTarget = input.brainRecord ?? input.sessions.find((s) => s.projectName === input.project);
+      const projectKey = projectTarget ? identityHelpers.identityScopeKey(SESSION_IDENTITY_SCOPES.PROJECT, projectTarget) : '';
+      if (!projectTarget || !projectKey) {
+        return {
+          collabPeers,
+          collabIdentitySync: { synced: false, peersCount: peers.length, reason: 'project_key_unavailable' },
+        };
+      }
+
+      const existing = await identityHelpers.identityGet(
+        SESSION_IDENTITY_SCOPES.PROJECT,
+        projectKey,
+        identityHelpers.identityOptions,
+      ).catch(() => null);
+      if (isExpired()) return undefined;
+      if (!existing || existing.status !== 'ok') {
+        return {
+          collabPeers,
+          collabIdentitySync: { synced: false, peersCount: peers.length, reason: 'identity_read_error' },
+        };
+      }
+
+      const topologyMarkdown = renderCollabTopologyMarkdown([selfNode, ...peers]);
+      const upserted = upsertCollabTopologyBlock(existing.profile?.content, topologyMarkdown);
+      if (!upserted.changed) {
+        return {
+          collabPeers,
+          collabIdentitySync: { synced: true, changed: false, peersCount: peers.length },
+        };
+      }
+      const contentError = sessionIdentityContentError(upserted.content, SESSION_IDENTITY_SCOPES.PROJECT);
+      if (contentError) {
+        return {
+          collabPeers,
+          collabIdentitySync: { synced: false, peersCount: peers.length, reason: contentError },
+        };
+      }
+
+      if (isExpired()) return undefined;
+      const saved = await identityHelpers.identitySet({
+        scope: SESSION_IDENTITY_SCOPES.PROJECT,
+        scopeKey: projectKey,
+        content: upserted.content,
+        expectedRevision: existing.profile?.revision ?? null,
+        expectedContentHash: existing.profile?.contentHash ?? null,
+      }, identityHelpers.identityOptions).catch(() => null);
+      if (!saved || saved.status !== 'ok') {
+        const reason = saved?.status === 'error' && saved.reason === MCP_ERROR_REASONS.REVISION_CONFLICT
+          ? 'concurrent_modification'
+          : 'identity_write_error';
+        return {
+          collabPeers,
+          collabIdentitySync: { synced: false, peersCount: peers.length, reason },
+        };
+      }
+
+      if (!isExpired()) {
+        await identityHelpers.refreshAffectedIdentities(SESSION_IDENTITY_SCOPES.PROJECT, projectTarget, true).catch(() => []);
+      }
       return {
         collabPeers,
-        collabIdentitySync: { synced: false, peersCount: 0, reason: 'no_online_peers' },
+        collabIdentitySync: { synced: true, changed: true, peersCount: peers.length },
       };
-    }
-
-    const projectTarget = input.brainRecord ?? input.sessions.find((s) => s.projectName === input.project);
-    const projectKey = projectTarget ? identityHelpers.identityScopeKey(SESSION_IDENTITY_SCOPES.PROJECT, projectTarget) : '';
-    if (!projectTarget || !projectKey) {
-      return {
-        collabPeers,
-        collabIdentitySync: { synced: false, peersCount: peers.length, reason: 'project_key_unavailable' },
-      };
-    }
-
-    const existing = await identityHelpers.identityGet(
-      SESSION_IDENTITY_SCOPES.PROJECT,
-      projectKey,
-      identityHelpers.identityOptions,
-    ).catch(() => null);
-    if (!existing || existing.status !== 'ok') {
-      return {
-        collabPeers,
-        collabIdentitySync: { synced: false, peersCount: peers.length, reason: 'identity_read_error' },
-      };
-    }
-
-    const topologyMarkdown = renderCollabTopologyMarkdown([selfNode, ...peers]);
-    const upserted = upsertCollabTopologyBlock(existing.profile?.content, topologyMarkdown);
-    if (!upserted.changed) {
-      return {
-        collabPeers,
-        collabIdentitySync: { synced: true, changed: false, peersCount: peers.length },
-      };
-    }
-    const contentError = sessionIdentityContentError(upserted.content, SESSION_IDENTITY_SCOPES.PROJECT);
-    if (contentError) {
-      return {
-        collabPeers,
-        collabIdentitySync: { synced: false, peersCount: peers.length, reason: contentError },
-      };
-    }
-
-    const saved = await identityHelpers.identitySet({
-      scope: SESSION_IDENTITY_SCOPES.PROJECT,
-      scopeKey: projectKey,
-      content: upserted.content,
-      expectedRevision: existing.profile?.revision ?? null,
-      expectedContentHash: existing.profile?.contentHash ?? null,
-    }, identityHelpers.identityOptions).catch(() => null);
-    if (!saved || saved.status !== 'ok') {
-      const reason = saved?.status === 'error' && saved.reason === MCP_ERROR_REASONS.REVISION_CONFLICT
-        ? 'concurrent_modification'
-        : 'identity_write_error';
-      return {
-        collabPeers,
-        collabIdentitySync: { synced: false, peersCount: peers.length, reason },
-      };
-    }
-
-    await identityHelpers.refreshAffectedIdentities(SESSION_IDENTITY_SCOPES.PROJECT, projectTarget, true).catch(() => []);
-    return {
-      collabPeers,
-      collabIdentitySync: { synced: true, changed: true, peersCount: peers.length },
-    };
+    });
   }
 
   async function resolvePairCreateExecutionPoolRecommendation(input: {

@@ -1184,6 +1184,9 @@ describe('multi-machine 7d quota, identity guidance contracts, and collab topolo
     expect(contract).toMatch(/brief one-line post-save notice/);
     expect(contract).toMatch(/authorizes ONLY that machine by default/);
     expect(contract).toMatch(/request user confirmation once first/);
+    expect(contract).toMatch(/historical events, debugging facts, and decision rationale/);
+    expect(contract).toMatch(/active always-injected rules/);
+    expect(contract).toMatch(/repeat preferences or coordinate across machines, proactively explain/);
   });
 
   it('upserts the bounded collab topology block idempotently while preserving user rules', () => {
@@ -1205,10 +1208,26 @@ describe('multi-machine 7d quota, identity guidance contracts, and collab topolo
     expect(updated.changed).toBe(true);
     expect(updated.content).toBe(`Header rule\n\n${blockB}\n\nFooter rule`);
 
-    // Unclosed orphan start marker does not corrupt or truncate trailing user text
+    // Unclosed orphan start marker does not corrupt or truncate trailing user text across repeated/updated syncs
     const orphan = `Rule before\n${IMCODES_COLLAB_TOPOLOGY_START}\nManual user text`;
     const withOrphan = upsertCollabTopologyBlock(orphan, topoA);
     expect(withOrphan.changed).toBe(true);
     expect(withOrphan.content).toBe(`${orphan}\n\n${blockA}`);
+
+    // Second call with SAME topology must be idempotent (changed: false) and keep Manual user text
+    const withOrphanSecond = upsertCollabTopologyBlock(withOrphan.content, topoA);
+    expect(withOrphanSecond.changed).toBe(false);
+    expect(withOrphanSecond.content).toBe(withOrphan.content);
+
+    // Third call with UPDATED topology replaces ONLY the complete block while preserving orphan + Manual user text
+    const withOrphanThird = upsertCollabTopologyBlock(withOrphanSecond.content, topoB);
+    expect(withOrphanThird.changed).toBe(true);
+    expect(withOrphanThird.content).toBe(`${orphan}\n\n${blockB}`);
+
+    // Valid block BEFORE an orphan start marker updates cleanly without losing trailing text
+    const blockThenOrphan = `${blockA}\n\n${IMCODES_COLLAB_TOPOLOGY_START}\nTrailing user rule`;
+    const updatedBeforeOrphan = upsertCollabTopologyBlock(blockThenOrphan, topoB);
+    expect(updatedBeforeOrphan.changed).toBe(true);
+    expect(updatedBeforeOrphan.content).toBe(`${blockB}\n\n${IMCODES_COLLAB_TOPOLOGY_START}\nTrailing user rule`);
   });
 });

@@ -4,6 +4,7 @@ import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
+import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
 import {
   IMCODES_COLLAB_TOPOLOGY_END,
   IMCODES_COLLAB_TOPOLOGY_START,
@@ -100,7 +101,9 @@ describe('pair_create peer scan, 7d quota sorting, project identity sync, and su
     expect(BRAIN_PAIRS_SUPERVISED_WORK.multiMachineQuotaBalance).toContain('collab_send');
     expect(BRAIN_PAIRS_SUPERVISED_WORK.multiMachineQuotaBalance).toContain('send_im_message');
     expect(BRAIN_PAIRS_SUPERVISED_WORK.multiMachineQuotaBalance).toContain('require_user_authorization_for_cross_machine');
-    expect(BRAIN_PAIRS_SUPERVISED_WORK.identityGuidance).toContain('built_in_convenience_auto_save');
+    expect(BRAIN_PAIRS_SUPERVISED_WORK.identityGuidance).toContain('historical_events_debug_facts_decision_rationale_in_save_observation_search_memory_on_demand');
+    expect(BRAIN_PAIRS_SUPERVISED_WORK.identityGuidance).toContain('active_rules_always_injected_in_session_identity');
+    expect(BRAIN_PAIRS_SUPERVISED_WORK.identityGuidance).toContain('proactively_explain_on_repeated_prefs_or_cross_machine_collab');
     expect(BRAIN_PAIRS_SUPERVISED_WORK.identityGuidance).toContain('append_true');
     expect(BRAIN_PAIRS_SUPERVISED_WORK.identityGuidance).toContain('save_observation');
 
@@ -111,10 +114,13 @@ describe('pair_create peer scan, 7d quota sorting, project identity sync, and su
     expect(String(contract.projectIdentityGovernance.scopeSelectionRule)).toContain('prefer_project');
     expect(String(contract.projectIdentityGovernance.scopeSelectionRule)).toContain('session_is_local');
     expect(String(contract.projectIdentityGovernance.pairSharedWhiteboard)).toContain('identityScope_pair');
+    expect(String(contract.projectIdentityGovernance.complementaryMemoryLoop)).toContain('historical_events_debug_facts_and_decision_rationale');
+    expect(String(contract.projectIdentityGovernance.complementaryMemoryLoop)).toContain('active_rules_always_injected');
     expect(String(contract.projectIdentityGovernance.complementaryMemoryLoop)).toContain('save_observation');
     expect(String(contract.projectIdentityGovernance.multiMachineQuotaPolicy)).toContain('7d');
     expect(String(contract.projectIdentityGovernance.multiMachineQuotaPolicy)).toContain('single_machine_authorized_by_default');
-    expect(String(contract.projectIdentityGovernance.userGuidance)).toContain('built_in_convenience_auto_save');
+    expect(String(contract.projectIdentityGovernance.userGuidance)).toContain('auto_save_rules');
+    expect(String(contract.projectIdentityGovernance.userGuidance)).toContain('proactively_explain_4_scope_identities_when_user_repeats_preferences_or_uses_cross_machine_collab');
   });
 
   it('scans matching online peers sorted ascending by 7d usage, preserves user rules in project identity, and skips redundant rewrites (idempotency)', async () => {
@@ -469,5 +475,246 @@ describe('pair_create peer scan, 7d quota sorting, project identity sync, and su
     expect(c2.status).toBe('ok');
 
     expect(listTargets).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses real DaemonCredential (serverUrl) through collabListTargets HTTP fetch, keeps second sync idempotent, and bypasses owner cache when actor switches', async () => {
+    const projectKey = sessionIdentityProjectKey({ contextNamespace: CONTEXT_NS, project: PROJECT });
+    let isOwnerTurn = true;
+    let currentAuthority: string | null = null;
+    const ownerResponse = {
+      sameProjectOnly: true,
+      filterProject: PROJECT,
+      selfServer: { serverId: 'srv-a', serverName: 'mini', quotaSummary: makeQuotaSummary(50, 5) },
+      servers: [
+        {
+          serverId: 'srv-peer-owner',
+          serverName: 'owner-peer',
+          online: true,
+          matchesProject: true,
+          quotaSummary: makeQuotaSummary(15, 5),
+          sessions: [{ name: BRAIN, role: 'brain', state: 'idle', projectName: PROJECT, projectDir: '/peer/repo', matchesProject: true }],
+        },
+      ],
+    };
+    const participantResponse = {
+      sameProjectOnly: true,
+      filterProject: PROJECT,
+      selfServer: { serverId: 'srv-a', serverName: 'mini', quotaSummary: makeQuotaSummary(50, 5) },
+      servers: [
+        {
+          serverId: 'srv-peer-shared',
+          serverName: 'shared-peer',
+          online: true,
+          matchesProject: true,
+          quotaSummary: makeQuotaSummary(25, 5),
+          sessions: [{ name: BRAIN, role: 'brain', state: 'idle', projectName: PROJECT, projectDir: '/shared/repo', matchesProject: true }],
+        },
+      ],
+    };
+    const fetchImpl = vi.fn().mockImplementation(async (_url: string, init?: { headers?: Record<string, string> }) => {
+      const headers = new Headers(init?.headers);
+      const hasSharedAuth = Boolean(headers.get(SHARED_MACHINE_AUTHORITY_HEADER));
+      return new Response(JSON.stringify(hasSharedAuth ? participantResponse : ownerResponse), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+    const loadCredential = vi.fn().mockResolvedValue({
+      serverId: 'srv-a',
+      serverUrl: 'https://worker.example.test',
+      token: 'tok-bound-daemon',
+    });
+
+    const sessions = [makeSession(BRAIN, 'brain', '/srv-a/repo'), ...ALL_EXECS.map((ex) => makeSession(ex, 'w1', '/srv-a/repo'))];
+    const handlers = createMemoryMcpToolHandlers(makeCaller('srv-a', '/srv-a/repo'), {
+      sendDeps: { listSessions: () => sessions },
+      collabDeps: {
+        isOwnerTurnAuthority: async () => isOwnerTurn,
+        clientDeps: {
+          loadCredential,
+          loadSharedMachineAuthority: async () => currentAuthority,
+          fetchImpl: fetchImpl as unknown as typeof fetch,
+        },
+      },
+      applyEffectiveIdentity: vi.fn().mockResolvedValue({ applied: true }),
+      pairCollabScanCacheTtlMs: 15_000,
+    });
+
+    // 1. Owner call hits real collabListTargets -> HTTP fetch using DaemonCredential.serverUrl
+    const r1 = await handlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'Bound daemon scan',
+      brief: 'Real DaemonCredential serverUrl scan',
+      executor: EXEC,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(r1.status).toBe('ok');
+    expect((r1.collabPeers as { peers: Array<{ serverId: string }> }).peers.map((p) => p.serverId)).toEqual(['srv-peer-owner']);
+    expect(r1.collabIdentitySync).toEqual({ synced: true, changed: true, peersCount: 1 });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    // 2. Second owner call within TTL uses owner cache and sees unchanged topology
+    const r2 = await handlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'Owner TTL reuse',
+      brief: 'Owner reuses cache cleanly',
+      executor: EXEC2,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(r2.status).toBe('ok');
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(r2.collabIdentitySync).toEqual({ synced: true, changed: false, peersCount: 1 });
+
+    // 3. Actor switches to shared participant -> MUST bypass owner cache and fetch participant's target set!
+    isOwnerTurn = false;
+    currentAuthority = 'participant-authority-jwt';
+    const r3 = await handlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'Participant switch',
+      brief: 'Participant must not hit owner cache',
+      executor: EXEC3,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(r3.status).toBe('ok');
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect((r3.collabPeers as { peers: Array<{ serverId: string }> }).peers.map((p) => p.serverId)).toEqual(['srv-peer-shared']);
+
+    const stored = await getSessionIdentityProfile('project', projectKey);
+    expect(stored).toMatchObject({ status: 'ok', profile: { content: expect.stringContaining('srv-peer-shared') } });
+  });
+
+  it('bounds non-query hang/failures (slow identityGet/refresh, throwing set/refresh, missing sessions) and leaves ambiguous/non-brain brainSession null', async () => {
+    const baseSessions = [makeSession(BRAIN, 'brain', '/srv-a/repo'), ...ALL_EXECS.map((ex) => makeSession(ex, 'w1', '/srv-a/repo'))];
+    const validPeer: CollabListTargetsResponse = {
+      selfServer: { serverId: 'srv-a', serverName: 'mini', quotaSummary: makeQuotaSummary(30, 5) },
+      servers: [{
+        serverId: 'srv-b',
+        serverName: 'b',
+        online: true,
+        matchesProject: true,
+        quotaSummary: makeQuotaSummary(10, 5),
+        sessions: [{ name: BRAIN, role: 'brain', state: 'idle', projectName: PROJECT, projectDir: '/srv-b/repo', matchesProject: true }],
+      }],
+    };
+
+    // 1. Hanging identityGet must NOT block pair_create beyond pairCollabScanTimeoutMs OR execute late identitySet
+    const lateWriteSpy = vi.fn(setSessionIdentityProfile);
+    const hangGetHandlers = createMemoryMcpToolHandlers(makeCaller('srv-a', '/srv-a/repo'), {
+      sendDeps: { listSessions: () => baseSessions },
+      collabDeps: { listTargets: vi.fn().mockResolvedValue(validPeer) },
+      getIdentityProfile: () => new Promise(() => { /* hang forever */ }),
+      setIdentityProfile: lateWriteSpy,
+      pairCollabScanTimeoutMs: 25,
+    });
+    const t0 = Date.now();
+    const resHangGet = await hangGetHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'Slow identityGet guard',
+      brief: 'Bounded deadline aborts slow identityGet cleanly',
+      executor: EXEC,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(Date.now() - t0).toBeLessThan(1_000);
+    expect(resHangGet.status).toBe('ok');
+    expect(resHangGet.collabPeers).toBeUndefined();
+    expect(lateWriteSpy).not.toHaveBeenCalled();
+
+    // 2. Slow refreshAffectedIdentities & throwing refresh still let pair_create succeed cleanly
+    const hangRefreshHandlers = createMemoryMcpToolHandlers(makeCaller('srv-a', '/srv-a/repo'), {
+      sendDeps: { listSessions: () => baseSessions },
+      collabDeps: { listTargets: vi.fn().mockResolvedValue(validPeer) },
+      applyEffectiveIdentity: () => new Promise(() => { /* hang forever */ }),
+      pairCollabScanTimeoutMs: 25,
+    });
+    const t1 = Date.now();
+    const resHangRefresh = await hangRefreshHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'Slow refresh guard',
+      brief: 'Bounded deadline aborts slow refresh cleanly',
+      executor: EXEC2,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(Date.now() - t1).toBeLessThan(1_000);
+    expect(resHangRefresh.status).toBe('ok');
+
+    // 3. Throwing identitySet / loadCredential fails open cleanly
+    const throwHandlers = createMemoryMcpToolHandlers(makeCaller('srv-a', '/srv-a/repo'), {
+      sendDeps: { listSessions: () => baseSessions },
+      collabDeps: {
+        clientDeps: {
+          loadCredential: vi.fn().mockRejectedValue(new Error('disk error')),
+        },
+      },
+    });
+    const resThrow = await throwHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'Credential throw guard',
+      brief: 'Throwing loadCredential fails open',
+      executor: EXEC3,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(resThrow.status).toBe('ok');
+    expect(resThrow.collabPeers).toBeUndefined();
+
+    // 4. Malformed missing sessions array does not throw; main-only & dual-brain peers emit brainSession: null
+    const ambiguousHandlers = createMemoryMcpToolHandlers(makeCaller('srv-a', '/srv-a/repo'), {
+      sendDeps: { listSessions: () => baseSessions },
+      collabDeps: {
+        listTargets: vi.fn().mockResolvedValue({
+          selfServer: { serverId: 'srv-a', serverName: 'mini', quotaSummary: makeQuotaSummary(60, 5) },
+          servers: [
+            {
+              serverId: 'srv-main-only',
+              serverName: 'main-only',
+              online: true,
+              matchesProject: true,
+              quotaSummary: makeQuotaSummary(10, 5),
+              sessions: [{ name: 'deck_p_main', role: 'main', state: 'idle', projectName: PROJECT, projectDir: '/main-only', matchesProject: true }],
+            },
+            {
+              serverId: 'srv-dual-brain',
+              serverName: 'dual-brain',
+              online: true,
+              matchesProject: true,
+              quotaSummary: makeQuotaSummary(20, 5),
+              sessions: [
+                { name: 'deck_p1_brain', role: 'brain', state: 'idle', projectName: PROJECT, projectDir: '/dual-1', matchesProject: true },
+                { name: 'deck_p2_brain', role: 'brain', state: 'idle', projectName: PROJECT, projectDir: '/dual-2', matchesProject: true },
+              ],
+            },
+            {
+              serverId: 'srv-malformed-no-sessions',
+              serverName: 'malformed',
+              online: true,
+              matchesProject: true,
+              quotaSummary: makeQuotaSummary(30, 5),
+              sessions: undefined as unknown as [],
+            },
+          ],
+        } satisfies CollabListTargetsResponse),
+      },
+      applyEffectiveIdentity: vi.fn().mockResolvedValue({ applied: true }),
+    });
+    const resAmbiguous = await ambiguousHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      title: 'Brain ambiguity & malformed sessions',
+      brief: 'Verify strict unique brain resolution',
+      executor: EXEC4,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(resAmbiguous.status).toBe('ok');
+    const peers = (resAmbiguous.collabPeers as { peers: Array<{ serverId: string; brainSession: string | null; sevenDayUsedPercent: number }> }).peers;
+    expect(peers.map((p) => ({ serverId: p.serverId, brainSession: p.brainSession, sevenDayUsedPercent: p.sevenDayUsedPercent }))).toEqual([
+      { serverId: 'srv-main-only', brainSession: null, sevenDayUsedPercent: 10 },
+      { serverId: 'srv-dual-brain', brainSession: null, sevenDayUsedPercent: 20 },
+      { serverId: 'srv-malformed-no-sessions', brainSession: null, sevenDayUsedPercent: 30 },
+    ]);
   });
 });
