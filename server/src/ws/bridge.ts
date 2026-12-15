@@ -14479,12 +14479,13 @@ export class WsBridge {
           }
         }
 
-        const committed = await updateSessionsQuotaBatch(db, this.serverId, toPersist);
+        const committedWatermarks = new Map<string, number>();
+        const committed = await updateSessionsQuotaBatch(db, this.serverId, toPersist, committedWatermarks);
         for (const item of toPersist) {
           if (committed === null || committed.has(item.key)) {
             this.persistedMainSessionQuota.set(item.key, {
               signature: item.signature,
-              updatedAt: item.quotaUpdatedAt,
+              updatedAt: committedWatermarks.get(item.key) ?? item.quotaUpdatedAt,
               agentType: item.agentType,
             });
           }
@@ -14552,15 +14553,16 @@ export class WsBridge {
       sqlItems.push(item);
     }
     if (sqlItems.length === 0) return;
-    const committed = await updateSubSessionsQuotaBatch(db, this.serverId, sqlItems);
+    const committedWatermarks = new Map<string, number>();
+    const committed = await updateSubSessionsQuotaBatch(db, this.serverId, sqlItems, committedWatermarks);
     for (const item of sqlItems) {
       if (committed === null || committed.has(item.key)) {
-        const effectiveUpdatedAt = item.expectedSwitchVersion != null
+        const fallbackUpdatedAt = item.expectedSwitchVersion != null
           ? Math.max(item.quotaUpdatedAt, item.expectedSwitchVersion + 1)
           : item.quotaUpdatedAt;
         this.persistedSubSessionQuota.set(item.key, {
           signature: item.signature,
-          updatedAt: effectiveUpdatedAt,
+          updatedAt: committedWatermarks.get(item.key) ?? fallbackUpdatedAt,
           agentType: item.agentType,
         });
         this.pendingSubSessionSwitchVersionByKey.delete(item.key);

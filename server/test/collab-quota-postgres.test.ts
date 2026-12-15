@@ -1217,43 +1217,83 @@ describePg('collab quota persistence & race safety on real PostgreSQL', () => {
         await new Promise((r) => setTimeout(r, 50));
       }
       expect(committedMain?.quota_label).toBe('5h 4% · 7d 9%');
-      expect(committedMain?.quota_updated_at).toBe(pinnedSwitch);
+      expect(committedMain?.quota_updated_at).toBe(pinnedSwitch + 1);
 
-      // Next millisecond frame after a same-ms tie-breaker commit must also succeed.
-      const nextMsCommit = await updateSessionsQuotaBatch(db, SRC_ID, [{
+      // Direct writes at T - 1, T, and T + 1 (now matching T + 1 watermark) and old-provider writes (T and T + 5000) must all be rejected in separate calls.
+      expect(Array.from((await updateSessionsQuotaBatch(db, SRC_ID, [{
         key: 'deck_samems_pg_brain',
-        quotaLabel: '5h 6% · 7d 10%',
+        quotaLabel: '5h 91%',
         quotaUsageLabel: null,
-        quotaMeta: { primary: { usedPercent: 6, windowDurationMins: 300 } },
+        quotaMeta: null,
+        quotaUpdatedAt: pinnedSwitch - 1,
+        expectedAgentType: 'claude-code-sdk',
+      }])) ?? [])).toEqual([]);
+      expect(Array.from((await updateSessionsQuotaBatch(db, SRC_ID, [{
+        key: 'deck_samems_pg_brain',
+        quotaLabel: '5h 92%',
+        quotaUsageLabel: null,
+        quotaMeta: null,
+        quotaUpdatedAt: pinnedSwitch,
+        expectedAgentType: 'claude-code-sdk',
+      }])) ?? [])).toEqual([]);
+      expect(Array.from((await updateSessionsQuotaBatch(db, SRC_ID, [{
+        key: 'deck_samems_pg_brain',
+        quotaLabel: '5h 93%',
+        quotaUsageLabel: null,
+        quotaMeta: null,
         quotaUpdatedAt: pinnedSwitch + 1,
         expectedAgentType: 'claude-code-sdk',
-      }]);
-      expect(Array.from(nextMsCommit ?? [])).toEqual(['deck_samems_pg_brain']);
+      }])) ?? [])).toEqual([]);
+      expect(Array.from((await updateSessionsQuotaBatch(db, SRC_ID, [{
+        key: 'deck_samems_pg_brain',
+        quotaLabel: '7d 94%',
+        quotaUsageLabel: null,
+        quotaMeta: null,
+        quotaUpdatedAt: pinnedSwitch,
+        expectedAgentType: 'codex-sdk',
+      }])) ?? [])).toEqual([]);
+      expect(Array.from((await updateSessionsQuotaBatch(db, SRC_ID, [{
+        key: 'deck_samems_pg_brain',
+        quotaLabel: '7d 95%',
+        quotaUsageLabel: null,
+        quotaMeta: null,
+        quotaUpdatedAt: pinnedSwitch + 5000,
+        expectedAgentType: 'codex-sdk',
+      }])) ?? [])).toEqual([]);
+      expect((await getDbSessionByName(db, SRC_ID, 'deck_samems_pg_brain'))?.quota_label).toBe('5h 4% · 7d 9%');
 
-      // Stale timestamp & old-provider writes against main session remain rejected.
-      const rejectedMain = await updateSessionsQuotaBatch(db, SRC_ID, [
-        {
-          key: 'deck_samems_pg_brain',
-          quotaLabel: '7d 99%',
-          quotaUsageLabel: null,
-          quotaMeta: null,
-          quotaUpdatedAt: pinnedSwitch + 5000,
-          expectedAgentType: 'codex-sdk',
-        },
-        {
-          key: 'deck_samems_pg_brain',
-          quotaLabel: '5h 99%',
-          quotaUsageLabel: null,
-          quotaMeta: null,
-          quotaUpdatedAt: pinnedSwitch,
-          expectedAgentType: 'claude-code-sdk',
-        },
-      ]);
-      expect(Array.from(rejectedMain ?? [])).toEqual([]);
-      expect((await getDbSessionByName(db, SRC_ID, 'deck_samems_pg_brain'))?.quota_label).toBe('5h 6% · 7d 10%');
+      // Live next session_list frame even 1ms later (pinnedSwitch + 1) allocates pinnedSwitch + 2 via committed watermark tracking and succeeds!
+      dateSpy.mockReturnValue(pinnedSwitch + 1);
+      conn.emitRaw({
+        type: 'session_list',
+        sessions: [{
+          name: 'deck_samems_pg_brain',
+          state: 'idle',
+          project: 'pgsamems',
+          agentType: 'claude-code-sdk',
+          quotaLabel: '5h 6% · 7d 10%',
+          quotaMeta: { primary: { usedPercent: 6, windowDurationMins: 300 } },
+        }],
+      });
+      let nextFrameMain = null;
+      for (let i = 0; i < 60; i++) {
+        const row = await getDbSessionByName(db, SRC_ID, 'deck_samems_pg_brain');
+        if (row?.quota_label === '5h 6% · 7d 10%') {
+          nextFrameMain = row;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(nextFrameMain?.quota_label).toBe('5h 6% · 7d 10%');
+      expect(nextFrameMain?.quota_updated_at).toBe(pinnedSwitch + 2);
 
-      // 3. Sub-sessions: updateSubSession / createSubSessionsBatch / upsertSubSessionWithResult at exact same ms without expectedSwitchVersion.
+      // 3. Sub-sessions: updateSubSession / createSubSessionsBatch / upsertSubSessionWithResult at exact same ms without expectedSwitchVersion,
+      // plus a plain metadata update on sub-samems-1 before first quota arrives (preserving switch epoch).
+      dateSpy.mockReturnValue(pinnedSwitch);
       await updateSubSession(db, 'sub-samems-1', SRC_ID, { type: 'claude-code-sdk' });
+      dateSpy.mockReturnValue(pinnedSwitch + 10);
+      await updateSubSession(db, 'sub-samems-1', SRC_ID, { label: 'SameMs1-Renamed' });
+      dateSpy.mockReturnValue(pinnedSwitch);
       await createSubSessionsBatch(db, [{
         id: 'sub-samems-2',
         serverId: SRC_ID,
@@ -1293,48 +1333,184 @@ describePg('collab quota persistence & race safety on real PostgreSQL', () => {
         },
       ]);
       expect(Array.from(committedSubs ?? []).sort()).toEqual(['sub-samems-1', 'sub-samems-2', 'sub-samems-3']);
+      const sub1After = await getSubSessionById(db, 'sub-samems-1', SRC_ID);
+      const sub2After = await getSubSessionById(db, 'sub-samems-2', SRC_ID);
+      const sub3After = await getSubSessionById(db, 'sub-samems-3', SRC_ID);
+      expect(sub1After?.quota_label).toBe('5h 2%');
+      expect(sub1After?.quota_updated_at).toBe(pinnedSwitch + 1);
+      expect(sub2After?.quota_label).toBe('5h 8% · 7d 12%');
+      expect(sub2After?.quota_updated_at).toBe(pinnedSwitch + 1);
+      expect(sub3After?.quota_label).toBe('5h 3%');
+      expect(sub3After?.quota_updated_at).toBe(pinnedSwitch + 1);
+
+      // Switch epoch is atomically consumed: replay at T or T+1 fails, and old provider at T / T+5000 fails.
+      expect(Array.from((await updateSubSessionsQuotaBatch(db, SRC_ID, [{
+        key: 'sub-samems-1',
+        quotaLabel: '5h 90%',
+        quotaUsageLabel: null,
+        quotaMeta: null,
+        quotaUpdatedAt: pinnedSwitch,
+        expectedAgentType: 'claude-code-sdk',
+      }])) ?? [])).toEqual([]);
+      expect(Array.from((await updateSubSessionsQuotaBatch(db, SRC_ID, [{
+        key: 'sub-samems-1',
+        quotaLabel: '5h 91%',
+        quotaUsageLabel: null,
+        quotaMeta: null,
+        quotaUpdatedAt: pinnedSwitch + 1,
+        expectedAgentType: 'claude-code-sdk',
+      }])) ?? [])).toEqual([]);
+      expect(Array.from((await updateSubSessionsQuotaBatch(db, SRC_ID, [{
+        key: 'sub-samems-2',
+        quotaLabel: '7d 98%',
+        quotaUsageLabel: null,
+        quotaMeta: null,
+        quotaUpdatedAt: pinnedSwitch,
+        expectedAgentType: 'codex-sdk',
+      }])) ?? [])).toEqual([]);
+      expect(Array.from((await updateSubSessionsQuotaBatch(db, SRC_ID, [{
+        key: 'sub-samems-2',
+        quotaLabel: '7d 99%',
+        quotaUsageLabel: null,
+        quotaMeta: null,
+        quotaUpdatedAt: pinnedSwitch + 5000,
+        expectedAgentType: 'codex-sdk',
+      }])) ?? [])).toEqual([]);
       expect((await getSubSessionById(db, 'sub-samems-1', SRC_ID))?.quota_label).toBe('5h 2%');
       expect((await getSubSessionById(db, 'sub-samems-2', SRC_ID))?.quota_label).toBe('5h 8% · 7d 12%');
-      expect((await getSubSessionById(db, 'sub-samems-3', SRC_ID))?.quota_label).toBe('5h 3%');
+    } finally {
+      dateSpy.mockRestore();
+    }
+  }, 30_000);
 
-      // 4. Cold explicit NULL clear ahead of updated_at keeps older and same-clear-ms writes rejected.
-      const clearTs = pinnedSwitch + 200;
-      await updateSubSessionsQuotaBatch(db, SRC_ID, [{
-        key: 'sub-samems-1',
+  it('keeps cold-start same-ms explicit clear, post-clear metadata updates, and switch-then-clear protected against T-1/T replay on both tables', async () => {
+    const pinnedT = Date.now() + 90_000;
+    const dateSpy = vi.spyOn(Date, 'now').mockReturnValue(pinnedT);
+    try {
+      // 1. Cold-start same-ms explicit NULL clear on both sessions and sub_sessions at Date.now() = T
+      await upsertDbSession(db, 's-cold-same-main', SRC_ID, 'deck_cold_same_brain', 'pgcold', 'brain', 'codex-sdk', '/tmp/pgcold', 'idle');
+      await upsertSubSessionWithResult(db, 'sub-cold-same-1', SRC_ID, 'codex-sdk', null, '/tmp/pgcold', 'ColdSame1', null, null, 'deck_cold_same_brain');
+
+      const coldClearMain = await updateSessionsQuotaBatch(db, SRC_ID, [{
+        key: 'deck_cold_same_brain',
         quotaLabel: null,
         quotaUsageLabel: null,
         quotaMeta: null,
-        quotaUpdatedAt: clearTs,
-        expectedAgentType: 'claude-code-sdk',
+        quotaUpdatedAt: pinnedT,
+        expectedAgentType: 'codex-sdk',
       }]);
-      const rejectedAfterClear = await updateSubSessionsQuotaBatch(db, SRC_ID, [
-        {
-          key: 'sub-samems-1',
-          quotaLabel: '5h 99%',
+      const coldClearSub = await updateSubSessionsQuotaBatch(db, SRC_ID, [{
+        key: 'sub-cold-same-1',
+        quotaLabel: null,
+        quotaUsageLabel: null,
+        quotaMeta: null,
+        quotaUpdatedAt: pinnedT,
+        expectedAgentType: 'codex-sdk',
+      }]);
+      expect(Array.from(coldClearMain ?? [])).toEqual(['deck_cold_same_brain']);
+      expect(Array.from(coldClearSub ?? [])).toEqual(['sub-cold-same-1']);
+
+      // Separate calls at T - 1 and T (same provider!) must update 0 rows on both tables
+      for (const replayTs of [pinnedT - 1, pinnedT]) {
+        expect(Array.from((await updateSessionsQuotaBatch(db, SRC_ID, [{
+          key: 'deck_cold_same_brain',
+          quotaLabel: '7d 81%',
           quotaUsageLabel: null,
-          quotaMeta: null,
-          quotaUpdatedAt: clearTs - 50,
-          expectedAgentType: 'claude-code-sdk',
-        },
-        {
-          key: 'sub-samems-1',
-          quotaLabel: '5h 98%',
-          quotaUsageLabel: null,
-          quotaMeta: null,
-          quotaUpdatedAt: clearTs,
-          expectedAgentType: 'claude-code-sdk',
-        },
-        {
-          key: 'sub-samems-2',
-          quotaLabel: '7d 99%',
-          quotaUsageLabel: null,
-          quotaMeta: null,
-          quotaUpdatedAt: pinnedSwitch + 5000,
+          quotaMeta: { primary: { usedPercent: 81, windowDurationMins: 10_080 } },
+          quotaUpdatedAt: replayTs,
           expectedAgentType: 'codex-sdk',
-        },
-      ]);
-      expect(Array.from(rejectedAfterClear ?? [])).toEqual([]);
-      expect((await getSubSessionById(db, 'sub-samems-1', SRC_ID))?.quota_label).toBeNull();
+        }])) ?? [])).toEqual([]);
+        expect(Array.from((await updateSubSessionsQuotaBatch(db, SRC_ID, [{
+          key: 'sub-cold-same-1',
+          quotaLabel: '7d 82%',
+          quotaUsageLabel: null,
+          quotaMeta: { primary: { usedPercent: 82, windowDurationMins: 10_080 } },
+          quotaUpdatedAt: replayTs,
+          expectedAgentType: 'codex-sdk',
+        }])) ?? [])).toEqual([]);
+      }
+
+      // 2. Plain metadata updates (same provider, not reopened) bump updated_at ahead of quota_updated_at without creating switch privilege
+      dateSpy.mockReturnValue(pinnedT + 50);
+      await upsertDbSession(db, 's-cold-same-main', SRC_ID, 'deck_cold_same_brain', 'pgcold', 'brain', 'codex-sdk', '/tmp/pgcold-v2', 'running');
+      await updateSubSession(db, 'sub-cold-same-1', SRC_ID, { label: 'ColdSame1-Updated' });
+      await upsertSubSessionWithResult(db, 'sub-cold-same-1', SRC_ID, 'codex-sdk', null, '/tmp/pgcold-v2', 'ColdSame1-Updated', null, null, 'deck_cold_same_brain');
+      await createSubSessionsBatch(db, [{
+        id: 'sub-cold-same-1',
+        serverId: SRC_ID,
+        type: 'codex-sdk',
+        shellBin: null,
+        cwd: '/tmp/pgcold-v2',
+        label: 'ColdSame1-Batch',
+        ccSessionId: null,
+        parentSession: 'deck_cold_same_brain',
+      }]);
+
+      for (const replayTs of [pinnedT - 1, pinnedT]) {
+        expect(Array.from((await updateSessionsQuotaBatch(db, SRC_ID, [{
+          key: 'deck_cold_same_brain',
+          quotaLabel: '7d 83%',
+          quotaUsageLabel: null,
+          quotaMeta: { primary: { usedPercent: 83, windowDurationMins: 10_080 } },
+          quotaUpdatedAt: replayTs,
+          expectedAgentType: 'codex-sdk',
+        }])) ?? [])).toEqual([]);
+        expect(Array.from((await updateSubSessionsQuotaBatch(db, SRC_ID, [{
+          key: 'sub-cold-same-1',
+          quotaLabel: '7d 84%',
+          quotaUsageLabel: null,
+          quotaMeta: { primary: { usedPercent: 84, windowDurationMins: 10_080 } },
+          quotaUpdatedAt: replayTs,
+          expectedAgentType: 'codex-sdk',
+        }])) ?? [])).toEqual([]);
+      }
+      expect((await getDbSessionByName(db, SRC_ID, 'deck_cold_same_brain'))?.quota_label).toBeNull();
+      expect((await getSubSessionById(db, 'sub-cold-same-1', SRC_ID))?.quota_label).toBeNull();
+
+      // 3. Switch provider at T_sw, then explicit NULL clear at same T_sw consumes switch epoch atomically & blocks subsequent T_sw non-null writes
+      const switchTs = pinnedT + 100;
+      dateSpy.mockReturnValue(switchTs);
+      await upsertDbSession(db, 's-cold-same-main', SRC_ID, 'deck_cold_same_brain', 'pgcold', 'brain', 'claude-code-sdk', '/tmp/pgcold-v2', 'idle');
+      await updateSubSession(db, 'sub-cold-same-1', SRC_ID, { type: 'claude-code-sdk' });
+
+      expect(Array.from((await updateSessionsQuotaBatch(db, SRC_ID, [{
+        key: 'deck_cold_same_brain',
+        quotaLabel: null,
+        quotaUsageLabel: null,
+        quotaMeta: null,
+        quotaUpdatedAt: switchTs,
+        expectedAgentType: 'claude-code-sdk',
+      }])) ?? [])).toEqual(['deck_cold_same_brain']);
+      expect(Array.from((await updateSubSessionsQuotaBatch(db, SRC_ID, [{
+        key: 'sub-cold-same-1',
+        quotaLabel: null,
+        quotaUsageLabel: null,
+        quotaMeta: null,
+        quotaUpdatedAt: switchTs,
+        expectedAgentType: 'claude-code-sdk',
+      }])) ?? [])).toEqual(['sub-cold-same-1']);
+
+      // Now both same-ms T_sw non-null writes and old-provider (T_sw / T_sw + 5000) writes must be rejected
+      for (const [ts, agent] of [[switchTs, 'claude-code-sdk'], [switchTs, 'codex-sdk'], [switchTs + 5000, 'codex-sdk']] as const) {
+        expect(Array.from((await updateSessionsQuotaBatch(db, SRC_ID, [{
+          key: 'deck_cold_same_brain',
+          quotaLabel: '5h 77%',
+          quotaUsageLabel: null,
+          quotaMeta: null,
+          quotaUpdatedAt: ts,
+          expectedAgentType: agent,
+        }])) ?? [])).toEqual([]);
+        expect(Array.from((await updateSubSessionsQuotaBatch(db, SRC_ID, [{
+          key: 'sub-cold-same-1',
+          quotaLabel: '5h 78%',
+          quotaUsageLabel: null,
+          quotaMeta: null,
+          quotaUpdatedAt: ts,
+          expectedAgentType: agent,
+        }])) ?? [])).toEqual([]);
+      }
+      expect((await getDbSessionByName(db, SRC_ID, 'deck_cold_same_brain'))?.quota_label).toBeNull();
+      expect((await getSubSessionById(db, 'sub-cold-same-1', SRC_ID))?.quota_label).toBeNull();
     } finally {
       dateSpy.mockRestore();
     }

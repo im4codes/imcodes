@@ -78,6 +78,7 @@ interface SessionRow {
   quota_usage_label?: string | null;
   quota_meta?: unknown;
   quota_updated_at?: number | null;
+  quota_switch_version?: number | null;
   updated_at?: number | null;
   created_at: number;
 }
@@ -92,6 +93,7 @@ interface SubSessionRow {
   quota_usage_label?: string | null;
   quota_meta?: unknown;
   quota_updated_at?: number | null;
+  quota_switch_version?: number | null;
   updated_at?: number | null;
   execution_clone_metadata?: unknown;
 }
@@ -365,7 +367,7 @@ function makeCollabTestEnv() {
       }
       if (sql.startsWith('UPDATE sessions AS t') && sql.includes('RETURNING t.name AS entity_key')) {
         const serverId = String(params[0]);
-        const updatedKeys: Array<{ entity_key: string }> = [];
+        const updatedKeys: Array<{ entity_key: string; quota_updated_at: number }> = [];
         for (let i = 1; i < params.length; i += 7) {
           const key = String(params[i]);
           const qLabel = params[i + 1] as string | null;
@@ -375,6 +377,14 @@ function makeCollabTestEnv() {
           const expectedAgentType = params[i + 5] as string | null;
           const expectedSwitchVersion = params[i + 6] == null ? null : Number(params[i + 6]);
           const row = sessions.find((s) => s.server_id === serverId && s.name === key);
+          const tieByExpectedVersion =
+            expectedSwitchVersion != null
+            && row?.quota_updated_at === expectedSwitchVersion;
+          const tieBySwitchEpoch =
+            expectedAgentType != null
+            && row?.quota_switch_version != null
+            && row.quota_updated_at === qUpdatedAt
+            && row.quota_switch_version === qUpdatedAt;
           if (
             row
             && (
@@ -384,18 +394,7 @@ function makeCollabTestEnv() {
                 row.quota_label == null
                 && row.quota_usage_label == null
                 && row.quota_meta == null
-                && (
-                  (
-                    expectedSwitchVersion != null
-                    && row.quota_updated_at === expectedSwitchVersion
-                  )
-                  || (
-                    expectedAgentType != null
-                    && row.quota_updated_at === qUpdatedAt
-                    && (row.updated_at == null || row.updated_at >= row.quota_updated_at)
-                    && (qLabel != null || qUsage != null || qMeta != null)
-                  )
-                )
+                && (tieByExpectedVersion || tieBySwitchEpoch)
               )
             )
             && (expectedAgentType == null || row.agent_type === expectedAgentType)
@@ -403,8 +402,13 @@ function makeCollabTestEnv() {
             row.quota_label = qLabel;
             row.quota_usage_label = qUsage;
             row.quota_meta = qMeta;
-            row.quota_updated_at = Math.max(qUpdatedAt, expectedSwitchVersion != null ? expectedSwitchVersion + 1 : 0);
-            updatedKeys.push({ entity_key: key });
+            row.quota_updated_at = Math.max(
+              qUpdatedAt,
+              expectedSwitchVersion != null ? expectedSwitchVersion + 1 : 0,
+              tieBySwitchEpoch ? (row.quota_updated_at ?? 0) + 1 : 0,
+            );
+            row.quota_switch_version = null;
+            updatedKeys.push({ entity_key: key, quota_updated_at: row.quota_updated_at });
           }
         }
         quotaDbWrites.push({ table: 'sessions', serverId, keys: updatedKeys.map((r) => r.entity_key) });
@@ -412,7 +416,7 @@ function makeCollabTestEnv() {
       }
       if (sql.startsWith('UPDATE sub_sessions AS t') && sql.includes('RETURNING t.id AS entity_key')) {
         const serverId = String(params[0]);
-        const updatedKeys: Array<{ entity_key: string }> = [];
+        const updatedKeys: Array<{ entity_key: string; quota_updated_at: number }> = [];
         for (let i = 1; i < params.length; i += 7) {
           const key = String(params[i]);
           const qLabel = params[i + 1] as string | null;
@@ -422,6 +426,14 @@ function makeCollabTestEnv() {
           const expectedAgentType = params[i + 5] as string | null;
           const expectedSwitchVersion = params[i + 6] == null ? null : Number(params[i + 6]);
           const row = subSessions.find((s) => s.server_id === serverId && s.id === key);
+          const tieByExpectedVersion =
+            expectedSwitchVersion != null
+            && row?.quota_updated_at === expectedSwitchVersion;
+          const tieBySwitchEpoch =
+            expectedAgentType != null
+            && row?.quota_switch_version != null
+            && row.quota_updated_at === qUpdatedAt
+            && row.quota_switch_version === qUpdatedAt;
           if (
             row
             && (
@@ -431,18 +443,7 @@ function makeCollabTestEnv() {
                 row.quota_label == null
                 && row.quota_usage_label == null
                 && row.quota_meta == null
-                && (
-                  (
-                    expectedSwitchVersion != null
-                    && row.quota_updated_at === expectedSwitchVersion
-                  )
-                  || (
-                    expectedAgentType != null
-                    && row.quota_updated_at === qUpdatedAt
-                    && (row.updated_at == null || row.updated_at >= row.quota_updated_at)
-                    && (qLabel != null || qUsage != null || qMeta != null)
-                  )
-                )
+                && (tieByExpectedVersion || tieBySwitchEpoch)
               )
             )
             && (expectedAgentType == null || row.type === expectedAgentType)
@@ -450,8 +451,13 @@ function makeCollabTestEnv() {
             row.quota_label = qLabel;
             row.quota_usage_label = qUsage;
             row.quota_meta = qMeta;
-            row.quota_updated_at = Math.max(qUpdatedAt, expectedSwitchVersion != null ? expectedSwitchVersion + 1 : 0);
-            updatedKeys.push({ entity_key: key });
+            row.quota_updated_at = Math.max(
+              qUpdatedAt,
+              expectedSwitchVersion != null ? expectedSwitchVersion + 1 : 0,
+              tieBySwitchEpoch ? (row.quota_updated_at ?? 0) + 1 : 0,
+            );
+            row.quota_switch_version = null;
+            updatedKeys.push({ entity_key: key, quota_updated_at: row.quota_updated_at });
           }
         }
         quotaDbWrites.push({ table: 'sub_sessions', serverId, keys: updatedKeys.map((r) => r.entity_key) });
@@ -636,7 +642,9 @@ function makeCollabTestEnv() {
             row.quota_label = null;
             row.quota_usage_label = null;
             row.quota_meta = null;
-            row.quota_updated_at = Math.max(row.quota_updated_at ?? 0, nextUpdatedAt);
+            const nextQuotaUpdatedAt = Math.max(row.quota_updated_at ?? 0, nextUpdatedAt);
+            row.quota_updated_at = nextQuotaUpdatedAt;
+            row.quota_switch_version = nextQuotaUpdatedAt;
           }
           row.type = subType;
           row.closed_at = null;
