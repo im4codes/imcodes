@@ -1241,6 +1241,14 @@ pub fn trusted_windows_powershell_path() -> String {
     )
 }
 
+/// Encodes a PowerShell script as UTF-16LE base64 for `powershell.exe -EncodedCommand`.
+#[allow(dead_code)]
+pub fn encode_powershell_encoded_command(script: &str) -> String {
+    use base64::Engine as _;
+    let utf16_bytes: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    base64::engine::general_purpose::STANDARD.encode(utf16_bytes)
+}
+
 /// Sanitizes a Windows `PATH` for elevated (`LocalSystem`) processes by stripping user-profile,
 /// relative (`.`), UNC, and user-writable subdirectories (`\Users\...`, `%USERPROFILE%`, `.local\bin`, `.cargo\bin`, etc.).
 pub fn sanitize_trusted_system_windows_path(

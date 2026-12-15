@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
-import { isTaskPairWaitingForCapacity, TASK_PAIR_TERMINAL_STATUSES } from '@shared/task-pair.js';
+import { isTaskPairWaitingForCapacity, TASK_PAIR_CAPACITY_WAIT_FLAGS, TASK_PAIR_TERMINAL_STATUSES } from '@shared/task-pair.js';
 import { formatTaskPairDependencyTasks, type TaskPairTitleLookup } from '@shared/task-pair-display.js';
 import { readPairScheduling, taskPairWaitKind } from '@shared/task-pair-suspension.js';
 import {
@@ -260,8 +260,16 @@ function DecisionPanel({ taskId, pair, context, readOnly, taskTitles, initialRec
     }
     case 'legacy_unknown':
     default: {
+      const hasNonTerminalBlockerFlag = !TASK_PAIR_TERMINAL_STATUSES.includes(pair.status)
+        && !!pair.flags?.some((flag) => flag === 'blocked' || flag === 'needs_input');
+      const hasStaleCapacityFlag = !isTaskPairWaitingForCapacity(pair)
+        && !!pair.flags?.some((flag) =>
+          TASK_PAIR_CAPACITY_WAIT_FLAGS.includes(flag as typeof TASK_PAIR_CAPACITY_WAIT_FLAGS[number]),
+        );
+      const canShowWaitingReason = isTaskPairWaitingForCapacity(pair)
+        || (hasNonTerminalBlockerFlag && !hasStaleCapacityFlag);
       reason = (resolved && !hasNewBlocker && (question?.question?.trim() || question?.summary?.trim()))
-        || (isTaskPairWaitingForCapacity(pair) ? pair.waitingReason?.trim() : '')
+        || (canShowWaitingReason ? pair.waitingReason?.trim() : '')
         || '';
       if (resolved && !hasNewBlocker && question?.author) {
         responsible = t('taskPair.decision.responsible_executor', { name: question.author });

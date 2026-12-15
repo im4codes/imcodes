@@ -2097,6 +2097,13 @@ export function clearTaskPairCapacityFlags(
   return changed;
 }
 
+export const TASK_PAIR_CAPACITY_WAIT_FLAGS = [
+  'waiting_for_capacity',
+  'no_pool_configured',
+  'needs_auditor',
+  'auditor_capacity_hold',
+] as const satisfies readonly TaskPairFlag[];
+
 /**
  * Shared guard for UI, projection, and daemon prompts: `waiting_for_capacity`
  * and `no_pool_configured` are valid only while `status === 'queued'` (or while
@@ -2125,10 +2132,7 @@ export function filterVisibleTaskPairFlags<T extends string>(
   if (!pair || isTerminalTaskPairStatus(pair.status as TaskPairStatus)) {
     return flags.filter(
       (flag) =>
-        flag !== 'waiting_for_capacity'
-        && flag !== 'no_pool_configured'
-        && flag !== 'needs_auditor'
-        && flag !== 'auditor_capacity_hold'
+        !TASK_PAIR_CAPACITY_WAIT_FLAGS.includes(flag as typeof TASK_PAIR_CAPACITY_WAIT_FLAGS[number])
         && flag !== 'all_providers_limited',
     );
   }

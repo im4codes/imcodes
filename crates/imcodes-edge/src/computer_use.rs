@@ -9508,7 +9508,7 @@ async fn run_bounded_transcode_command(
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
 ) -> Result<std::process::Output, TranscodeAbortReason> {
-    let step_rem = remaining_until(deadline).min(Duration::from_secs(10));
+    let step_rem = remaining_until(deadline).min(Duration::from_secs(20));
     if step_rem.is_zero() {
         return Err(TranscodeAbortReason::TimedOut);
     }
@@ -9576,6 +9576,82 @@ enum DesktopCompressOutcome {
     Encoded { data: String, mime: String, truncated: bool },
     DroppedTruncated,
     UnsupportedKeepSmall,
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_desktop_compress_ps_script() -> &'static str {
+    r#"$ProgressPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing
+$payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
+$bytes = [Convert]::FromBase64String([string]$payload.data)
+$srcStream = [System.IO.MemoryStream]::new($bytes)
+$src = [System.Drawing.Image]::FromStream($srcStream)
+$encodeAttempt = {
+  param([string]$fmt, [int64]$q, [int]$mw)
+  $scale = [Math]::Min(1.0, [double]$mw / [double]$src.Width)
+  $w = [Math]::Max(1, [int][Math]::Round($src.Width * $scale))
+  $h = [Math]::Max(1, [int][Math]::Round($src.Height * $scale))
+  $bmp = [System.Drawing.Bitmap]::new($w, $h)
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+  $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+  $g.DrawImage($src, 0, 0, $w, $h)
+  $out = [System.IO.MemoryStream]::new()
+  if ($fmt -eq 'png') {
+    $m = 'image/png'
+    $bmp.Save($out, [System.Drawing.Imaging.ImageFormat]::Png)
+  } else {
+    $m = 'image/jpeg'
+    $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
+    $encParams = [System.Drawing.Imaging.EncoderParameters]::new(1)
+    $encParams.Param[0] = [System.Drawing.Imaging.EncoderParameter]::new([System.Drawing.Imaging.Encoder]::Quality, $q)
+    $bmp.Save($out, $codec, $encParams)
+  }
+  $g.Dispose(); $bmp.Dispose()
+  $b64 = [Convert]::ToBase64String($out.ToArray())
+  $out.Dispose()
+  return @{ data = $b64; mimeType = $m }
+}
+try {
+  $attempts = if ([string]$payload.format -eq 'png') {
+    @(
+      @{ fmt = 'png'; q = [int64]$payload.quality; mw = [int]$payload.maxWidth },
+      @{ fmt = 'jpeg'; q = [int64]45; mw = [Math]::Min([int]$payload.maxWidth, 1280) }
+    )
+  } else {
+    @(
+      @{ fmt = 'jpeg'; q = [int64]$payload.quality; mw = [int]$payload.maxWidth },
+      @{ fmt = 'jpeg'; q = [Math]::Min([int64]$payload.quality, 40); mw = [Math]::Min([int]$payload.maxWidth, 960) }
+    )
+  }
+  $usedFallback = $false
+  foreach ($a in $attempts) {
+    $res = & $encodeAttempt $a.fmt $a.q $a.mw
+    if ($res.data.Length -le [int]$payload.maxB64Bytes) {
+      [pscustomobject]@{ data = $res.data; mimeType = $res.mimeType; usedFallback = $usedFallback } | ConvertTo-Json -Compress
+      exit 0
+    }
+    $usedFallback = $true
+  }
+  [pscustomobject]@{ data = ''; mimeType = 'image/jpeg'; usedFallback = $true } | ConvertTo-Json -Compress
+} finally {
+  $src.Dispose(); $srcStream.Dispose()
+}"#
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_desktop_compress_ps_args() -> Vec<String> {
+    vec![
+        "-NoProfile".to_string(),
+        "-NonInteractive".to_string(),
+        "-ExecutionPolicy".to_string(),
+        "Bypass".to_string(),
+        "-EncodedCommand".to_string(),
+        crate::user_context::encode_powershell_encoded_command(
+            windows_desktop_compress_ps_script(),
+        ),
+    ]
 }
 
 async fn compress_desktop_image_b64(
@@ -9703,65 +9779,10 @@ async fn compress_desktop_image_b64(
             "maxB64Bytes": COMPUTER_USE_MAX_IMAGE_BASE64_BYTES,
         })
         .to_string();
-        let script = r#"$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Drawing
-$payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
-$bytes = [Convert]::FromBase64String([string]$payload.data)
-$srcStream = [System.IO.MemoryStream]::new($bytes)
-$src = [System.Drawing.Image]::FromStream($srcStream)
-$encodeAttempt = {
-  param([string]$fmt, [int64]$q, [int]$mw)
-  $scale = [Math]::Min(1.0, [double]$mw / [double]$src.Width)
-  $w = [Math]::Max(1, [int][Math]::Round($src.Width * $scale))
-  $h = [Math]::Max(1, [int][Math]::Round($src.Height * $scale))
-  $bmp = [System.Drawing.Bitmap]::new($w, $h)
-  $g = [System.Drawing.Graphics]::FromImage($bmp)
-  $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-  $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
-  $g.DrawImage($src, 0, 0, $w, $h)
-  $out = [System.IO.MemoryStream]::new()
-  if ($fmt -eq 'png') {
-    $m = 'image/png'
-    $bmp.Save($out, [System.Drawing.Imaging.ImageFormat]::Png)
-  } else {
-    $m = 'image/jpeg'
-    $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
-    $encParams = [System.Drawing.Imaging.EncoderParameters]::new(1)
-    $encParams.Param[0] = [System.Drawing.Imaging.EncoderParameter]::new([System.Drawing.Imaging.Encoder]::Quality, $q)
-    $bmp.Save($out, $codec, $encParams)
-  }
-  $g.Dispose(); $bmp.Dispose()
-  $b64 = [Convert]::ToBase64String($out.ToArray())
-  $out.Dispose()
-  return @{ data = $b64; mimeType = $m }
-}
-try {
-  $attempts = if ([string]$payload.format -eq 'png') {
-    @(
-      @{ fmt = 'png'; q = [int64]$payload.quality; mw = [int]$payload.maxWidth },
-      @{ fmt = 'jpeg'; q = [int64]45; mw = [Math]::Min([int]$payload.maxWidth, 1280) }
-    )
-  } else {
-    @(
-      @{ fmt = 'jpeg'; q = [int64]$payload.quality; mw = [int]$payload.maxWidth },
-      @{ fmt = 'jpeg'; q = [Math]::Min([int64]$payload.quality, 40); mw = [Math]::Min([int]$payload.maxWidth, 960) }
-    )
-  }
-  $usedFallback = $false
-  foreach ($a in $attempts) {
-    $res = & $encodeAttempt $a.fmt $a.q $a.mw
-    if ($res.data.Length -le [int]$payload.maxB64Bytes) {
-      [pscustomobject]@{ data = $res.data; mimeType = $res.mimeType; usedFallback = $usedFallback } | ConvertTo-Json -Compress
-      exit 0
-    }
-    $usedFallback = $true
-  }
-  [pscustomobject]@{ data = ''; mimeType = 'image/jpeg'; usedFallback = $true } | ConvertTo-Json -Compress
-} finally {
-  $src.Dispose(); $srcStream.Dispose()
-}"#;
-        let mut cmd = tokio::process::Command::new("powershell.exe");
-        cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script]);
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = tokio::process::Command::new(crate::user_context::trusted_windows_powershell_path());
+        cmd.args(windows_desktop_compress_ps_args());
+        cmd.creation_flags(CREATE_NO_WINDOW);
         match run_bounded_transcode_command(cmd, Some(payload.as_bytes()), deadline, cancel_rx).await {
             Ok(out) if out.status.success() => {
                 if let Ok(parsed) = serde_json::from_slice::<Value>(&out.stdout) {
@@ -16732,7 +16753,7 @@ done
         compress_desktop_images_if_needed(
             &mut webp_payload,
             &webp_args,
-            Instant::now() + Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(20),
             &mut cancel_rx,
         )
         .await;
@@ -17193,5 +17214,25 @@ done
         assert_eq!(rev_err.0, "authority_revoked");
         drop(write_guard2);
         assert!(coord.is_ocu_idle());
+    }
+
+    #[test]
+    fn windows_desktop_compress_uses_utf16le_encoded_command_with_silently_continue() {
+        let args = windows_desktop_compress_ps_args();
+        assert_eq!(args[0], "-NoProfile");
+        assert_eq!(args[1], "-NonInteractive");
+        assert_eq!(args[2], "-ExecutionPolicy");
+        assert_eq!(args[3], "Bypass");
+        assert_eq!(args[4], "-EncodedCommand");
+        assert!(!args.iter().any(|arg| arg == "-Command"));
+        let decoded_bytes = BASE64_STANDARD.decode(&args[5]).expect("valid base64");
+        assert_eq!(decoded_bytes.len() % 2, 0);
+        let u16s: Vec<u16> = decoded_bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let decoded = String::from_utf16(&u16s).expect("valid utf-16le");
+        assert!(decoded.starts_with("$ProgressPreference = 'SilentlyContinue'\n$ErrorActionPreference = 'Stop'\n"));
+        assert!(decoded.contains("[Console]::In.ReadToEnd() | ConvertFrom-Json"));
     }
 }

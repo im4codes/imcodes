@@ -1138,4 +1138,63 @@ describe('resuming and resumed scheduling must not render blocker panel or stale
     );
     expect(screen.getByText('taskPair.decision.title_capacity')).toBeTruthy();
   });
+
+  it('preserves concrete waitingReason on non-terminal needs_input/blocked pairs while hiding it on terminal pairs', () => {
+    render(
+      <TaskPairDecisionPanel
+        taskId="task-needs-input-reason"
+        pair={{
+          status: 'working',
+          round: 1,
+          flags: ['needs_input'],
+          waitingReason: 'External API key rejected by staging endpoint',
+          executor: 'Ag1',
+          auditor: 'Ag2',
+          brain: 'BrainChief',
+          decisionRevision: 'rev-1',
+        }}
+      />,
+    );
+    expect(screen.getByTestId('expandable-task-objective-text').textContent).toContain(
+      'External API key rejected by staging endpoint',
+    );
+
+    cleanup();
+    const { container: blockedReason } = render(
+      <TaskPairDecisionPanel
+        taskId="task-blocked-reason"
+        pair={{
+          status: 'in_audit',
+          round: 1,
+          flags: ['blocked'],
+          waitingReason: 'Waiting for schema migration decision',
+          executor: 'Ag1',
+          auditor: 'Ag2',
+          brain: 'BrainChief',
+          decisionRevision: 'rev-1',
+        }}
+      />,
+    );
+    expect(blockedReason.querySelector('.task-pair-decision-copy')?.textContent).toBe(
+      'Waiting for schema migration decision',
+    );
+
+    cleanup();
+    const { container: terminalReason } = render(
+      <TaskPairDecisionPanel
+        taskId="task-terminal-needs-input"
+        pair={{
+          status: 'done',
+          round: 1,
+          flags: ['needs_input'],
+          waitingReason: 'Old waiting reason after done',
+          executor: 'Ag1',
+          auditor: 'Ag2',
+          brain: 'BrainChief',
+          decisionRevision: 'rev-1',
+        }}
+      />,
+    );
+    expect(terminalReason.firstChild).toBeNull();
+  });
 });

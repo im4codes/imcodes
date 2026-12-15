@@ -3665,8 +3665,7 @@ mod windows_impl {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     pub fn encode_powershell_encoded_command(script: &str) -> String {
-        let utf16_bytes: Vec<u8> = script.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-        B64_STANDARD.encode(utf16_bytes)
+        crate::user_context::encode_powershell_encoded_command(script)
     }
 
     pub fn windows_powershell_exe() -> PathBuf {
