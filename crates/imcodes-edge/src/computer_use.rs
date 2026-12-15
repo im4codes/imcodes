@@ -9508,7 +9508,11 @@ async fn run_bounded_transcode_command(
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
 ) -> Result<std::process::Output, TranscodeAbortReason> {
-    let step_rem = remaining_until(deadline).min(Duration::from_secs(20));
+    #[cfg(all(test, target_os = "windows"))]
+    let max_step = Duration::from_secs(20);
+    #[cfg(not(all(test, target_os = "windows")))]
+    let max_step = Duration::from_secs(10);
+    let step_rem = remaining_until(deadline).min(max_step);
     if step_rem.is_zero() {
         return Err(TranscodeAbortReason::TimedOut);
     }
@@ -16753,7 +16757,7 @@ done
         compress_desktop_images_if_needed(
             &mut webp_payload,
             &webp_args,
-            Instant::now() + Duration::from_secs(20),
+            Instant::now() + Duration::from_secs(if cfg!(target_os = "windows") { 20 } else { 5 }),
             &mut cancel_rx,
         )
         .await;
