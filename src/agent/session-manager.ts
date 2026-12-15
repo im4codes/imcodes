@@ -193,6 +193,7 @@ import { registerMasterCompaction } from '../daemon/master-compaction-registry.j
 import type { DaemonTransportQueuesSnapshot } from '../util/daemon-status.js';
 import { imcodesStateDirEnv } from '../util/imcodes-state-dir.js';
 import { buildBundledNodeToolchainEnvOverrides } from '../util/bundled-npm.js';
+import { synchronizePosixSessionNpmRegistryEnv } from '../../shared/npm-registry.js';
 import { cleanupShellHistoryFile, isShellLikeAgentType, shellHistoryEnv } from './shell-history.js';
 import { getLiveSessionTerminalBackend, resolvePreferredShellBackend, rustPtyHost } from '../daemon/rust-pty-host.js';
 import { extractSessionSupervisionSnapshot } from '../../shared/supervision-config.js';
@@ -1434,7 +1435,8 @@ export async function respawnSession(record: SessionRecord): Promise<boolean> {
           });
         } else {
           const sq = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
-          const envPrefix = Object.entries(mergedEnv).map(([k, v]) => `export ${k}=${sq(v)}`).join('; ');
+          const effectiveEnv = synchronizePosixSessionNpmRegistryEnv(mergedEnv);
+          const envPrefix = Object.entries(effectiveEnv).map(([k, v]) => `export ${k}=${sq(v)}`).join('; ');
           await respawnPane(record.name, `${envPrefix}; ${cmd}`);
         }
       } catch (error) {

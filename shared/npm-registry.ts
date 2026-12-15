@@ -265,3 +265,25 @@ export function pickFallbackNpmRegistry(currentRegistry?: string | null): string
   }
   return TENCENT_NPM_MIRROR_REGISTRY;
 }
+
+/**
+ * On POSIX (`tmux` / shell session spawns), an already-running terminal multiplexer
+ * server may pass an inherited opposite-case `npm_config_registry` or
+ * `NPM_CONFIG_REGISTRY` to newly spawned or respawned panes. When a session sets a
+ * non-empty registry, mirror that selected value onto both keys within the POSIX
+ * session environment so child `npm`/`npx` processes never fall back to stale server state.
+ * Windows remains single-key.
+ */
+export function synchronizePosixSessionNpmRegistryEnv(
+  env: Record<string, string>,
+  platform: NodeJS.Platform = process.platform,
+): Record<string, string> {
+  if (platform === 'win32') return env;
+  const active = findNonEmptyEnvEntryCaseInsensitive(env, NPM_REGISTRY_ENV_KEYS.NPM_CONFIG_REGISTRY);
+  if (!active) return env;
+  return {
+    ...env,
+    [NPM_REGISTRY_ENV_KEYS.NPM_CONFIG_REGISTRY]: active.value,
+    [NPM_REGISTRY_ENV_KEYS.NPM_CONFIG_REGISTRY_UPPER]: active.value,
+  };
+}

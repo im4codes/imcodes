@@ -7,6 +7,7 @@ import * as os from 'os';
 import * as path from 'path';
 import type { Readable } from 'stream';
 import { SESSION_RESOURCE_OWNER_ENV } from '../../shared/session-resource-lifecycle.js';
+import { synchronizePosixSessionNpmRegistryEnv } from '../../shared/npm-registry.js';
 import { attachPipeStdinErrorHandler } from '../util/child-stdin.js';
 
 import {
@@ -660,7 +661,8 @@ export async function newSession(name: string, command?: string, opts?: NewSessi
     let fullCommand = command;
     if (opts?.env && Object.keys(opts.env).length > 0) {
       const isWin = process.platform === 'win32';
-      const exports = Object.entries(opts.env)
+      const effectiveEnv = isWin ? opts.env : synchronizePosixSessionNpmRegistryEnv(opts.env);
+      const exports = Object.entries(effectiveEnv)
         .map(([k, v]) => isWin ? `set "${k}=${v}"` : `export ${k}=${shellQuote(v)}`)
         .join(isWin ? ' && ' : '; ');
       const sep = isWin ? ' && ' : '; ';
@@ -677,7 +679,8 @@ export async function newSession(name: string, command?: string, opts?: NewSessi
   const args = ['new-session', '-d', '-s', name];
   if (opts?.cwd) args.push('-c', opts.cwd);
   if (opts?.env) {
-    for (const [k, v] of Object.entries(opts.env)) {
+    const effectiveEnv = synchronizePosixSessionNpmRegistryEnv(opts.env);
+    for (const [k, v] of Object.entries(effectiveEnv)) {
       args.push('-e', `${k}=${v}`);
     }
   }
@@ -862,7 +865,15 @@ export async function respawnPane(
     await weztermRespawnPane(name, command);
     return;
   }
-  await tmuxRun('respawn-pane', '-t', name, '-k', command);
+  let effectiveCommand = command;
+  if (opts?.env && Object.keys(opts.env).length > 0 && process.platform !== 'win32') {
+    const effectiveEnv = synchronizePosixSessionNpmRegistryEnv(opts.env);
+    const exports = Object.entries(effectiveEnv)
+      .map(([k, v]) => `export ${k}=${shellQuote(v)}`)
+      .join('; ');
+    effectiveCommand = `${exports}; ${command}`;
+  }
+  await tmuxRun('respawn-pane', '-t', name, '-k', effectiveCommand);
 }
 
 /** Resize a session window to the given dimensions. */

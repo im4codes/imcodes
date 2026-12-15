@@ -245,4 +245,60 @@ describe('bundled npm/npx runtime resolution and env augmentation', () => {
     expect(explicitOverrides.NPM_CONFIG_REGISTRY).toBe('https://corp.npm.example/');
     expect(explicitOverrides.npm_config_registry).toBeUndefined();
   });
+
+  it('matches full-env augmentation when extraEnv carries IMCODES_NPM_REGISTRY, Chinese LANG, or overrides base registry', () => {
+    const root = makeTempDir('imcodes-sparse-equiv-');
+    const binDir = join(root, 'rt', 'bin');
+    const npmBinDir = join(root, 'rt', 'lib', 'node_modules', 'npm', 'bin');
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(npmBinDir, { recursive: true });
+    const nodeBin = join(binDir, 'node');
+    writeFileSync(nodeBin, 'node');
+    writeFileSync(join(binDir, 'npx'), '#!/bin/sh\n');
+    writeFileSync(join(npmBinDir, 'npm-cli.js'), '// npm');
+    writeFileSync(join(npmBinDir, 'npx-cli.js'), '// npx');
+
+    // Case 1: IMCODES_NPM_REGISTRY=tencent in session extraEnv when baseEnv is en_US.UTF-8.
+    const baseEn = { PATH: '/usr/bin', LANG: 'en_US.UTF-8' };
+    const extraAlias = { IMCODES_NPM_REGISTRY: 'tencent' };
+    const fullAlias = augmentEnvWithBundledNodeToolchain(
+      { ...baseEn, ...extraAlias },
+      { nodeExecPath: nodeBin, platform: 'linux', configRegistry: null },
+    );
+    const sparseAlias = buildBundledNodeToolchainEnvOverrides(extraAlias, {
+      baseEnv: baseEn,
+      nodeExecPath: nodeBin,
+      platform: 'linux',
+      configRegistry: null,
+    });
+    expect(fullAlias.npm_config_registry).toBe(TENCENT_NPM_MIRROR_REGISTRY);
+    expect(sparseAlias.npm_config_registry).toBe(fullAlias.npm_config_registry);
+
+    // Case 2: Chinese LANG in session extraEnv when baseEnv is en_US.UTF-8.
+    const extraZh = { LANG: 'zh_CN.UTF-8' };
+    const fullZh = augmentEnvWithBundledNodeToolchain(
+      { ...baseEn, ...extraZh },
+      { nodeExecPath: nodeBin, platform: 'linux', configRegistry: null },
+    );
+    const sparseZh = buildBundledNodeToolchainEnvOverrides(extraZh, {
+      baseEnv: baseEn,
+      nodeExecPath: nodeBin,
+      platform: 'linux',
+      configRegistry: null,
+    });
+    expect(fullZh.npm_config_registry).toBe(TENCENT_NPM_MIRROR_REGISTRY);
+    expect(sparseZh.npm_config_registry).toBe(fullZh.npm_config_registry);
+
+    // Case 3: Session extraEnv overrides baseEnv's mirror with explicit NPM_CONFIG_REGISTRY.
+    const baseWithMirror = { PATH: '/usr/bin', LANG: 'zh_CN.UTF-8', npm_config_registry: TENCENT_NPM_MIRROR_REGISTRY };
+    const extraExplicitUpper = { NPM_CONFIG_REGISTRY: 'https://example.org/' };
+    const sparseExplicit = buildBundledNodeToolchainEnvOverrides(extraExplicitUpper, {
+      baseEnv: baseWithMirror,
+      nodeExecPath: nodeBin,
+      platform: 'linux',
+      configRegistry: null,
+    });
+    expect(sparseExplicit.NPM_CONFIG_REGISTRY).toBe('https://example.org/');
+    expect(sparseExplicit.npm_config_registry).toBeUndefined();
+  });
 });

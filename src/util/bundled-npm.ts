@@ -321,8 +321,26 @@ export function buildBundledNodeToolchainEnvOverrides(
   const extraPathInfo = extractPlatformPathEntries(extraStrings, isWindows);
   const extraHasPath = extraPathInfo.keyCount > 0;
 
-  // Build effective combined env using platform-appropriate PATH replacement semantics.
+  // Build effective combined env: copy all non-PATH extra keys over base first,
+  // then apply platform-appropriate PATH replacement semantics.
   const combined: Record<string, string> = { ...baseStrings };
+  const extraRegistry = findNonEmptyEnvEntryCaseInsensitive(
+    extraStrings,
+    NPM_REGISTRY_ENV_KEYS.NPM_CONFIG_REGISTRY,
+  );
+  for (const [k, v] of Object.entries(extraStrings)) {
+    if (isWindows ? k.toUpperCase() === 'PATH' : k === 'PATH') continue;
+    combined[k] = v;
+  }
+  if (extraRegistry) {
+    for (const k of Object.keys(combined)) {
+      if (k.toLowerCase() === NPM_REGISTRY_ENV_KEYS.NPM_CONFIG_REGISTRY && k !== extraRegistry.key) {
+        delete combined[k];
+      }
+    }
+    combined[extraRegistry.key] = extraRegistry.value;
+  }
+
   const overrides: Record<string, string> = { ...extraStrings };
   const targetPathKey = isWindows
     ? (basePathInfo.keyCount === 1 ? basePathInfo.pathKey : extraPathInfo.pathKey || 'PATH')
@@ -359,10 +377,6 @@ export function buildBundledNodeToolchainEnvOverrides(
   }
 
   // Forward registry into sparse overrides unless `extraEnv` already specifies a non-empty registry.
-  const extraRegistry = findNonEmptyEnvEntryCaseInsensitive(
-    extraStrings,
-    NPM_REGISTRY_ENV_KEYS.NPM_CONFIG_REGISTRY,
-  );
   if (!extraRegistry) {
     const baseRegistry = findNonEmptyEnvEntryCaseInsensitive(
       baseStrings,
