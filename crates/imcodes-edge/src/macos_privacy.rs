@@ -952,38 +952,118 @@ async fn probe_macos_aidesk_app_permission_readiness_for_user(
     parsed
 }
 
-pub(crate) fn read_safe_contained_small_utf8(
-    state_dir: &Path,
+fn read_safe_contained_small_utf8_with_policy(
+    dir: &Path,
     file_name: &str,
+    expected_uid: Option<u32>,
+    reject_mode_bits: u32,
     max_bytes: u64,
 ) -> Option<String> {
-    if !is_unlinked_directory(state_dir) {
-        return None;
-    }
-    let path = state_dir.join(file_name);
-    let lstat = std::fs::symlink_metadata(&path).ok()?;
-    if lstat.file_type().is_symlink() || !lstat.is_file() || lstat.len() > max_bytes {
-        return None;
-    }
-    let file = std::fs::File::open(&path).ok()?;
-    let opened = file.metadata().ok()?;
-    if !opened.is_file() || opened.len() > max_bytes {
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains('/')
+        || file_name.contains('\\')
+    {
         return None;
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        if lstat.dev() != opened.dev() || lstat.ino() != opened.ino() {
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::io::FromRawFd;
+
+        let dir_meta = std::fs::symlink_metadata(dir).ok()?;
+        if dir_meta.file_type().is_symlink()
+            || !dir_meta.is_dir()
+            || (dir_meta.permissions().mode() & reject_mode_bits) != 0
+        {
             return None;
         }
+        if let Some(uid) = expected_uid {
+            if dir_meta.uid() != uid {
+                return None;
+            }
+        }
+        let leaf = dir.join(file_name);
+        let lstat = std::fs::symlink_metadata(&leaf).ok()?;
+        if lstat.file_type().is_symlink()
+            || !lstat.is_file()
+            || lstat.len() > max_bytes
+            || (lstat.permissions().mode() & reject_mode_bits) != 0
+        {
+            return None;
+        }
+        if let Some(uid) = expected_uid {
+            if lstat.uid() != uid {
+                return None;
+            }
+        }
+        let c_leaf = std::ffi::CString::new(leaf.to_str()?).ok()?;
+        let raw_fd = unsafe {
+            libc::open(
+                c_leaf.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if raw_fd < 0 {
+            return None;
+        }
+        let file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+        let opened = file.metadata().ok()?;
+        if !opened.is_file()
+            || opened.len() > max_bytes
+            || opened.dev() != lstat.dev()
+            || opened.ino() != lstat.ino()
+            || (opened.permissions().mode() & reject_mode_bits) != 0
+        {
+            return None;
+        }
+        if let Some(uid) = expected_uid {
+            if opened.uid() != uid {
+                return None;
+            }
+        }
+        let mut buf = String::new();
+        file.take(max_bytes + 1).read_to_string(&mut buf).ok()?;
+        if buf.len() as u64 > max_bytes {
+            return None;
+        }
+        Some(buf)
     }
-    use std::io::Read;
-    let mut buf = String::new();
-    file.take(max_bytes + 1).read_to_string(&mut buf).ok()?;
-    if buf.len() as u64 > max_bytes {
-        return None;
+    #[cfg(not(unix))]
+    {
+        let _ = (expected_uid, reject_mode_bits);
+        if !is_unlinked_directory(dir) {
+            return None;
+        }
+        let leaf = dir.join(file_name);
+        let lstat = std::fs::symlink_metadata(&leaf).ok()?;
+        if lstat.file_type().is_symlink() || !lstat.is_file() || lstat.len() > max_bytes {
+            return None;
+        }
+        let file = std::fs::File::open(&leaf).ok()?;
+        let opened = file.metadata().ok()?;
+        if !opened.is_file() || opened.len() > max_bytes {
+            return None;
+        }
+        use std::io::Read;
+        let mut buf = String::new();
+        file.take(max_bytes + 1).read_to_string(&mut buf).ok()?;
+        if buf.len() as u64 > max_bytes {
+            return None;
+        }
+        Some(buf)
     }
-    Some(buf)
+}
+
+pub(crate) fn read_safe_contained_small_utf8_for_owner(
+    state_dir: &Path,
+    file_name: &str,
+    expected_uid: Option<u32>,
+    max_bytes: u64,
+) -> Option<String> {
+    read_safe_contained_small_utf8_with_policy(state_dir, file_name, expected_uid, 0o002, max_bytes)
 }
 
 #[cfg(unix)]
@@ -1000,20 +1080,27 @@ pub(crate) fn is_pid_alive(pid: u32) -> bool {
 
 /// Reads candidate live coding-daemon PIDs from `<user_state_dir>/daemon.pid` and
 /// `<user_state_dir>/daemon-runtime.json`, matching `local-daemon-control.ts:1478-1485`.
-pub fn read_candidate_coding_daemon_pids(user_state_dir: &Path) -> Vec<u32> {
+pub fn read_candidate_coding_daemon_pids(
+    user_state_dir: &Path,
+    expected_uid: Option<u32>,
+) -> Vec<u32> {
     let mut pids = Vec::new();
-    if let Some(raw_pid) =
-        read_safe_contained_small_utf8(user_state_dir, MACOS_DAEMON_PID_FILE, MAX_DAEMON_PID_BYTES)
-    {
+    if let Some(raw_pid) = read_safe_contained_small_utf8_for_owner(
+        user_state_dir,
+        MACOS_DAEMON_PID_FILE,
+        expected_uid,
+        MAX_DAEMON_PID_BYTES,
+    ) {
         if let Ok(pid) = raw_pid.trim().parse::<u32>() {
             if pid > 0 {
                 pids.push(pid);
             }
         }
     }
-    if let Some(raw_rt) = read_safe_contained_small_utf8(
+    if let Some(raw_rt) = read_safe_contained_small_utf8_for_owner(
         user_state_dir,
         MACOS_DAEMON_RUNTIME_FILE,
+        expected_uid,
         MAX_DAEMON_RUNTIME_BYTES,
     ) {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_rt) {
@@ -1229,15 +1316,18 @@ where
     if !is_macos {
         return MacosPermissionState::Unknown;
     }
-    let Some(raw) =
-        read_safe_contained_small_utf8(user_state_dir, MACOS_FDA_STATUS_FILE, MAX_FDA_STATUS_BYTES)
-    else {
+    let Some(raw) = read_safe_contained_small_utf8_for_owner(
+        user_state_dir,
+        MACOS_FDA_STATUS_FILE,
+        Some(expected_uid),
+        MAX_FDA_STATUS_BYTES,
+    ) else {
         return MacosPermissionState::Unknown;
     };
     let Some((record, daemon_state)) = parse_macos_fda_status_record(&raw) else {
         return MacosPermissionState::Unknown;
     };
-    let candidate_pids = read_candidate_coding_daemon_pids(user_state_dir);
+    let candidate_pids = read_candidate_coding_daemon_pids(user_state_dir, Some(expected_uid));
     let mut verified_running_pid: Option<u32> = None;
     for candidate_pid in candidate_pids {
         if candidate_pid != self_pid && verify_daemon_pid(candidate_pid, expected_uid).await {
@@ -1417,7 +1507,7 @@ where
     };
     let contents_dir = canonical_app.join("Contents");
     let Some(plist) =
-        read_safe_contained_small_utf8(&contents_dir, "Info.plist", MAX_INFO_PLIST_BYTES)
+        read_safe_contained_small_utf8_for_owner(&contents_dir, "Info.plist", None, MAX_INFO_PLIST_BYTES)
     else {
         return MacosPermissionState::Unknown;
     };
@@ -1636,9 +1726,7 @@ fn read_safe_user_owned_small_utf8(
     expected_uid: Option<u32>,
     max_bytes: u64,
 ) -> Option<String> {
-    use std::io::Read;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    use std::os::unix::io::FromRawFd;
 
     let base_meta = std::fs::symlink_metadata(base_dir).ok()?;
     if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
@@ -1658,51 +1746,7 @@ fn read_safe_user_owned_small_utf8(
             }
         }
     }
-    let leaf = cur.join(file_name);
-    let lstat = std::fs::symlink_metadata(&leaf).ok()?;
-    if lstat.file_type().is_symlink()
-        || !lstat.is_file()
-        || lstat.len() > max_bytes
-        || (lstat.permissions().mode() & 0o022) != 0
-    {
-        return None;
-    }
-    if let Some(uid) = expected_uid {
-        if lstat.uid() != uid {
-            return None;
-        }
-    }
-    let c_leaf = std::ffi::CString::new(leaf.to_str()?).ok()?;
-    let raw_fd = unsafe {
-        libc::open(
-            c_leaf.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if raw_fd < 0 {
-        return None;
-    }
-    let file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
-    let opened = file.metadata().ok()?;
-    if !opened.is_file()
-        || opened.len() > max_bytes
-        || opened.dev() != lstat.dev()
-        || opened.ino() != lstat.ino()
-        || (opened.permissions().mode() & 0o022) != 0
-    {
-        return None;
-    }
-    if let Some(uid) = expected_uid {
-        if opened.uid() != uid {
-            return None;
-        }
-    }
-    let mut buf = String::new();
-    file.take(max_bytes + 1).read_to_string(&mut buf).ok()?;
-    if buf.len() as u64 > max_bytes {
-        return None;
-    }
-    Some(buf)
+    read_safe_contained_small_utf8_with_policy(&cur, file_name, expected_uid, 0o022, max_bytes)
 }
 
 #[cfg(unix)]
@@ -1723,9 +1767,9 @@ pub(crate) async fn probe_macos_aidesk_ui_permission_readiness_with<
     verify_ui_pid: FVerifyPid,
 ) -> Option<MacosUiPermissionReadiness>
 where
-    FVerify: FnOnce(PathBuf) -> FutVerify,
+    FVerify: Fn(PathBuf) -> FutVerify,
     FutVerify: Future<Output = Result<PathBuf, String>>,
-    FVerifyPid: FnOnce(u32, u32, PathBuf) -> FutVerifyPid,
+    FVerifyPid: Fn(u32, u32, PathBuf) -> FutVerifyPid,
     FutVerifyPid: Future<Output = bool>,
 {
     if !is_macos {
@@ -1747,16 +1791,23 @@ where
     {
         return None;
     }
-    let candidate = resolve_installed_macos_aidesk_app_path_with(candidates, is_unlinked_directory)?;
-    let canonical_app = verify_app(candidate).await.ok()?;
-    let canonical_exec = canonical_app
-        .join("Contents")
-        .join("MacOS")
-        .join(MACOS_AIDESK_EXECUTABLE);
-    if !verify_ui_pid(pid, expected_uid, canonical_exec).await {
-        return None;
+    for raw_candidate in candidates {
+        let candidate = PathBuf::from(raw_candidate);
+        if !is_unlinked_directory(&candidate) {
+            continue;
+        }
+        let Ok(canonical_app) = verify_app(candidate).await else {
+            continue;
+        };
+        let canonical_exec = canonical_app
+            .join("Contents")
+            .join("MacOS")
+            .join(MACOS_AIDESK_EXECUTABLE);
+        if verify_ui_pid(pid, expected_uid, canonical_exec).await {
+            return Some(parsed);
+        }
     }
-    Some(parsed)
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -2697,16 +2748,40 @@ mod tests {
 
         let root = std::env::temp_dir().join(format!("imcodes_fda_test_{}", Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
+        #[cfg(unix)]
+        let test_uid = unsafe { libc::geteuid() };
+        #[cfg(not(unix))]
+        let test_uid = 501;
+        let ps_bootstrap_test = format!(
+            "  {test_uid} /usr/local/bin/node /Users/a/.nvm/versions/imcodes/bin/imcodes-launch.mjs start --foreground"
+        );
+        let ps_direct_start_test = format!(
+            "  {test_uid} /usr/local/bin/node /Users/a/.nvm/versions/imcodes/dist/src/index.js start --foreground"
+        );
+        let ps_index_memory_mcp_test = format!(
+            "  {test_uid} /usr/local/bin/node /Users/a/.nvm/versions/imcodes/dist/src/index.js memory mcp"
+        );
+        let ps_imcodes_memory_mcp_test = format!("  {test_uid} /usr/local/bin/imcodes memory mcp");
 
         std::fs::write(
             root.join(MACOS_FDA_STATUS_FILE),
             r#"{"version":1,"checkedAtMs":1000,"pid":4242,"nodePath":"/usr/local/bin/node","nodeKind":"system_package","daemon":"granted","pane":"granted"}"#,
         )
         .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(
+                root.join(MACOS_FDA_STATUS_FILE),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+        }
 
         // Missing daemon.pid / daemon-runtime.json -> cannot confirm PID -> Unknown
         assert_eq!(
-            probe_macos_daemon_full_disk_access_with(true, &root, 501, 9999, |_, _| async { true })
+            probe_macos_daemon_full_disk_access_with(true, &root, test_uid, 9999, |_, _| async { true })
                 .await,
             MacosPermissionState::Unknown
         );
@@ -2714,16 +2789,29 @@ mod tests {
         // Stale daemon.pid != record.pid (4242 vs 5555) -> Unknown (reused PID defense)
         std::fs::write(root.join(MACOS_DAEMON_PID_FILE), "5555\n").unwrap();
         assert_eq!(
-            probe_macos_daemon_full_disk_access_with(true, &root, 501, 9999, |_, _| async { true })
+            probe_macos_daemon_full_disk_access_with(true, &root, test_uid, 9999, |_, _| async { true })
                 .await,
             MacosPermissionState::Unknown
         );
 
         // Active daemon.pid == record.pid (4242) with default LaunchAgent bootstrap ps -> Granted
         std::fs::write(root.join(MACOS_DAEMON_PID_FILE), "4242\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                root.join(MACOS_DAEMON_PID_FILE),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+        }
         assert_eq!(
-            probe_macos_daemon_full_disk_access_with(true, &root, 501, 9999, |pid, uid| async move {
-                pid == 4242 && parse_ps_coding_daemon_match(ps_bootstrap, uid)
+            probe_macos_daemon_full_disk_access_with(true, &root, test_uid, 9999, {
+                let ps_bootstrap_test = ps_bootstrap_test.clone();
+                move |pid, uid| {
+                    let ps_bootstrap_test = ps_bootstrap_test.clone();
+                    async move { pid == 4242 && parse_ps_coding_daemon_match(&ps_bootstrap_test, uid) }
+                }
             })
             .await,
             MacosPermissionState::Granted
@@ -2731,8 +2819,14 @@ mod tests {
 
         // Active daemon.pid == record.pid (4242) with direct entry ps -> Granted
         assert_eq!(
-            probe_macos_daemon_full_disk_access_with(true, &root, 501, 9999, |pid, uid| async move {
-                pid == 4242 && parse_ps_coding_daemon_match(ps_direct_start, uid)
+            probe_macos_daemon_full_disk_access_with(true, &root, test_uid, 9999, {
+                let ps_direct_start_test = ps_direct_start_test.clone();
+                move |pid, uid| {
+                    let ps_direct_start_test = ps_direct_start_test.clone();
+                    async move {
+                        pid == 4242 && parse_ps_coding_daemon_match(&ps_direct_start_test, uid)
+                    }
+                }
             })
             .await,
             MacosPermissionState::Granted
@@ -2740,24 +2834,72 @@ mod tests {
 
         // PID 4242 reused by `dist/src/index.js memory mcp` or `imcodes memory mcp` -> Unknown!
         assert_eq!(
-            probe_macos_daemon_full_disk_access_with(true, &root, 501, 9999, |pid, uid| async move {
-                pid == 4242 && parse_ps_coding_daemon_match(ps_index_memory_mcp, uid)
+            probe_macos_daemon_full_disk_access_with(true, &root, test_uid, 9999, {
+                let ps_index_memory_mcp_test = ps_index_memory_mcp_test.clone();
+                move |pid, uid| {
+                    let ps_index_memory_mcp_test = ps_index_memory_mcp_test.clone();
+                    async move {
+                        pid == 4242 && parse_ps_coding_daemon_match(&ps_index_memory_mcp_test, uid)
+                    }
+                }
             })
             .await,
             MacosPermissionState::Unknown
         );
         assert_eq!(
-            probe_macos_daemon_full_disk_access_with(true, &root, 501, 9999, |pid, uid| async move {
-                pid == 4242 && parse_ps_coding_daemon_match(ps_imcodes_memory_mcp, uid)
+            probe_macos_daemon_full_disk_access_with(true, &root, test_uid, 9999, {
+                let ps_imcodes_memory_mcp_test = ps_imcodes_memory_mcp_test.clone();
+                move |pid, uid| {
+                    let ps_imcodes_memory_mcp_test = ps_imcodes_memory_mcp_test.clone();
+                    async move {
+                        pid == 4242 && parse_ps_coding_daemon_match(&ps_imcodes_memory_mcp_test, uid)
+                    }
+                }
             })
             .await,
             MacosPermissionState::Unknown
         );
 
+        // Wrong owner UID or world-writable status file -> rejected -> Unknown
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                probe_macos_daemon_full_disk_access_with(
+                    true,
+                    &root,
+                    test_uid.wrapping_add(1),
+                    9999,
+                    |_, _| async { true }
+                )
+                .await,
+                MacosPermissionState::Unknown
+            );
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                root.join(MACOS_FDA_STATUS_FILE),
+                std::fs::Permissions::from_mode(0o666),
+            )
+            .unwrap();
+            assert_eq!(
+                probe_macos_daemon_full_disk_access_with(true, &root, test_uid, 9999, |_, _| async {
+                    true
+                })
+                .await,
+                MacosPermissionState::Unknown
+            );
+            std::fs::set_permissions(
+                root.join(MACOS_FDA_STATUS_FILE),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+        }
+
         // Dead/mismatched verified command -> Unknown
         assert_eq!(
-            probe_macos_daemon_full_disk_access_with(true, &root, 501, 9999, |_, _| async { false })
-                .await,
+            probe_macos_daemon_full_disk_access_with(true, &root, test_uid, 9999, |_, _| async {
+                false
+            })
+            .await,
             MacosPermissionState::Unknown
         );
 
@@ -3489,6 +3631,60 @@ mod tests {
         )
         .await;
         assert_eq!(sym, None);
+
+        // Dual-install causal counterexample: both candidates[0] and candidates[1] exist on disk,
+        // live to.aidesk.app UI process is running from candidates[1] -> must succeed via candidate[1].
+        std::fs::remove_file(&readiness_path).unwrap();
+        std::fs::write(
+            &readiness_path,
+            r#"{"version":1,"pid":45261,"checkedAtMs":100000,"screenRecording":true,"accessibility":true,"fullDiskAccess":"granted"}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&readiness_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let app2 = dir.join("Applications").join("aiDesk.to by IM.codes.app");
+        let exec2 = app2.join("Contents").join("MacOS").join(MACOS_AIDESK_EXECUTABLE);
+        std::fs::create_dir_all(exec2.parent().unwrap()).unwrap();
+        std::fs::write(&exec2, b"bin").unwrap();
+        let app2_str = app2.to_string_lossy().into_owned();
+        let both_candidates = [app_str.as_str(), app2_str.as_str()];
+        let canonical_app2 = std::fs::canonicalize(&app2).unwrap();
+        let dual_ok = probe_macos_aidesk_ui_permission_readiness_with(
+            true,
+            &user_home,
+            uid,
+            true,
+            99999,
+            110_000,
+            &both_candidates,
+            |p| async move { verify_macos_app_bundle_async(&p, &DummyAsyncVerifier(Ok(()))).await },
+            move |pid, got_uid, exec| {
+                let canonical_app2 = canonical_app2.clone();
+                async move {
+                    let exec2_cand = canonical_app2
+                        .join("Contents")
+                        .join("MacOS")
+                        .join(MACOS_AIDESK_EXECUTABLE);
+                    pid == 45261
+                        && got_uid == uid
+                        && parse_ps_aidesk_ui_process_match(
+                            &format!("  {uid} {} --aidesk-background", exec2_cand.display()),
+                            uid,
+                            &exec,
+                        )
+                }
+            },
+        )
+        .await;
+        assert_eq!(
+            dual_ok,
+            Some(MacosUiPermissionReadiness {
+                worker_permissions: MacosPermissionReadiness {
+                    screen_recording: true,
+                    accessibility: true,
+                },
+                app_full_disk_access: MacosPermissionState::Granted,
+            })
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -7,8 +7,8 @@ use crate::extension::RemoteDesktopBridge;
 #[cfg(not(target_os = "macos"))]
 use crate::macos_privacy::is_coding_daemon_command;
 use crate::macos_privacy::{
-    current_epoch_ms, is_unlinked_directory, non_empty_trimmed_env,
-    read_candidate_coding_daemon_pids, read_safe_contained_small_utf8, MacosLocalPanelExtrasProvider,
+    current_epoch_ms, non_empty_trimmed_env, read_candidate_coding_daemon_pids,
+    read_safe_contained_small_utf8_for_owner, MacosLocalPanelExtrasProvider,
 };
 use crate::remote_desktop::{
     constant_time_eq, is_valid_consent_decision, is_valid_local_password_policy, is_valid_rd_id,
@@ -285,16 +285,97 @@ fn sanitize_daemon_version(raw: Option<&str>) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-fn read_json_version_field(dir: &Path, file_name: &str) -> Option<String> {
-    let raw = read_safe_contained_small_utf8(dir, file_name, MAX_PACKAGE_JSON_BYTES)?;
+fn read_json_version_field(
+    dir: &Path,
+    file_name: &str,
+    accept_package_version: bool,
+    require_imcodes_name: bool,
+) -> Option<String> {
+    let raw = read_safe_contained_small_utf8_for_owner(dir, file_name, None, MAX_PACKAGE_JSON_BYTES)?;
     let val: Value = serde_json::from_str(&raw).ok()?;
-    sanitize_daemon_version(val.get("version").and_then(|v| v.as_str()))
+    if require_imcodes_name && val.get("name").and_then(|v| v.as_str()) != Some("imcodes") {
+        return None;
+    }
+    let raw_ver = if accept_package_version {
+        val.get("packageVersion")
+            .or_else(|| val.get("version"))
+            .and_then(|v| v.as_str())
+    } else {
+        val.get("version").and_then(|v| v.as_str())
+    };
+    sanitize_daemon_version(raw_ver)
 }
 
-fn is_non_symlink_regular_file(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .map(|m| !m.file_type().is_symlink() && m.is_file())
-        .unwrap_or(false)
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn read_manifest_version(resolved_bundle_dir: &Path) -> Option<String> {
+    let mut dirs: Vec<&Path> = vec![resolved_bundle_dir];
+    if let Some(parent) = resolved_bundle_dir.parent() {
+        dirs.push(parent);
+        if let Some(grand) = parent.parent() {
+            dirs.push(grand);
+        }
+    }
+    for dir in dirs {
+        if let Some(ver) =
+            read_json_version_field(dir, "daemon-runtime.manifest.json", true, false)
+        {
+            return Some(ver);
+        }
+    }
+    None
+}
+
+fn find_imcodes_version_from_path(entry_path: &Path) -> Option<String> {
+    let resolved = std::fs::canonicalize(entry_path).ok()?;
+    let mut dir = if std::fs::metadata(&resolved).map(|m| m.is_dir()).unwrap_or(false) {
+        resolved
+    } else {
+        resolved.parent()?.to_path_buf()
+    };
+    for _ in 0..4 {
+        if let Some(ver) = read_json_version_field(&dir, "package.json", false, true) {
+            return Some(ver);
+        }
+        for nm_rel in [
+            dir.join("lib").join("node_modules").join("imcodes"),
+            dir.join("node_modules").join("imcodes"),
+        ] {
+            if let Ok(resolved_nm) = std::fs::canonicalize(&nm_rel) {
+                if std::fs::metadata(&resolved_nm)
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false)
+                {
+                    if let Some(ver) =
+                        read_json_version_field(&resolved_nm, "package.json", false, true)
+                    {
+                        return Some(ver);
+                    }
+                }
+            }
+        }
+        let Some(parent) = dir.parent() else {
+            break;
+        };
+        dir = parent.to_path_buf();
+    }
+    None
 }
 
 fn parse_valid_http_host_origin(raw_url: &str) -> Option<(String, String)> {
@@ -314,8 +395,16 @@ fn parse_valid_http_host_origin(raw_url: &str) -> Option<(String, String)> {
     Some((host, origin))
 }
 
-fn read_daemon_server_credentials(state_dir: &Path) -> Option<(String, String)> {
-    let raw = read_safe_contained_small_utf8(state_dir, "server.json", MAX_SERVER_JSON_BYTES)?;
+fn read_daemon_server_credentials(
+    state_dir: &Path,
+    expected_uid: Option<u32>,
+) -> Option<(String, String)> {
+    let raw = read_safe_contained_small_utf8_for_owner(
+        state_dir,
+        "server.json",
+        expected_uid,
+        MAX_SERVER_JSON_BYTES,
+    )?;
     let val: Value = serde_json::from_str(&raw).ok()?;
     let server_id = val
         .get("serverId")
@@ -338,10 +427,14 @@ struct ParsedDaemonRuntimeSnapshot {
     last_error: Option<String>,
 }
 
-fn read_daemon_runtime_snapshot(state_dir: &Path) -> ParsedDaemonRuntimeSnapshot {
-    let Some(raw) = read_safe_contained_small_utf8(
+fn read_daemon_runtime_snapshot(
+    state_dir: &Path,
+    expected_uid: Option<u32>,
+) -> ParsedDaemonRuntimeSnapshot {
+    let Some(raw) = read_safe_contained_small_utf8_for_owner(
         state_dir,
         crate::macos_privacy::MACOS_DAEMON_RUNTIME_FILE,
+        expected_uid,
         MAX_DAEMON_RUNTIME_JSON_BYTES,
     ) else {
         return ParsedDaemonRuntimeSnapshot::default();
@@ -406,16 +499,29 @@ fn discover_coding_daemon_runtime(ctx: &CodingDaemonInspectContext) -> Option<Di
 
     for root in bundle_roots {
         for candidate in [root.join("current"), root] {
-            let node_bin = if cfg!(target_os = "windows") {
-                candidate.join("node.exe")
-            } else {
-                candidate.join("bin").join("node")
+            let Ok(resolved_candidate) = std::fs::canonicalize(&candidate) else {
+                continue;
             };
-            let pkg_dir = candidate.join("package");
+            if !std::fs::metadata(&resolved_candidate)
+                .map(|m| m.is_dir())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let node_bin = if cfg!(target_os = "windows") {
+                resolved_candidate.join("node.exe")
+            } else {
+                resolved_candidate.join("bin").join("node")
+            };
+            let pkg_dir = resolved_candidate.join("package");
             let entry = pkg_dir.join("dist").join("src").join("index.js");
-            if is_non_symlink_regular_file(&node_bin) && is_non_symlink_regular_file(&entry) {
-                let version = read_json_version_field(&pkg_dir, "package.json")
-                    .or_else(|| read_json_version_field(&candidate, "daemon-runtime.manifest.json"));
+            if is_executable_file(&node_bin)
+                && std::fs::metadata(&entry)
+                    .map(|m| m.is_file())
+                    .unwrap_or(false)
+            {
+                let version = read_json_version_field(&pkg_dir, "package.json", false, false)
+                    .or_else(|| read_manifest_version(&resolved_candidate));
                 return Some(DiscoveredDaemonRuntime {
                     source: "bundle",
                     version,
@@ -434,6 +540,19 @@ fn discover_coding_daemon_runtime(ctx: &CodingDaemonInspectContext) -> Option<Di
                 cli_paths.push(home.join(".local").join("bin").join("imcodes"));
                 cli_paths.push(home.join(".npm-global").join("bin").join("imcodes"));
                 cli_paths.push(home.join("bin").join("imcodes"));
+                let nvm_dir = home.join(".nvm").join("versions").join("node");
+                if let Ok(entries) = std::fs::read_dir(&nvm_dir) {
+                    let mut versions: Vec<String> = entries
+                        .flatten()
+                        .take(64)
+                        .filter_map(|e| e.file_name().into_string().ok())
+                        .collect();
+                    versions.sort();
+                    versions.reverse();
+                    for ver in versions {
+                        cli_paths.push(nvm_dir.join(ver).join("bin").join("imcodes"));
+                    }
+                }
             }
             #[cfg(target_os = "windows")]
             {
@@ -452,10 +571,11 @@ fn discover_coding_daemon_runtime(ctx: &CodingDaemonInspectContext) -> Option<Di
     }
 
     for cli in cli_paths {
-        if is_non_symlink_regular_file(&cli) {
+        if is_executable_file(&cli) {
+            let version = find_imcodes_version_from_path(&cli);
             return Some(DiscoveredDaemonRuntime {
                 source: "cli",
-                version: None,
+                version,
             });
         }
     }
@@ -592,23 +712,10 @@ where
         });
     };
 
-    let state_dir_unlinked = is_unlinked_directory(state_dir);
-    let server_creds = if state_dir_unlinked {
-        read_daemon_server_credentials(state_dir)
-    } else {
-        None
-    };
+    let server_creds = read_daemon_server_credentials(state_dir, ctx.expected_uid);
     let bound = server_creds.is_some();
-    let runtime_snap = if state_dir_unlinked {
-        read_daemon_runtime_snapshot(state_dir)
-    } else {
-        ParsedDaemonRuntimeSnapshot::default()
-    };
-    let candidate_pids = if state_dir_unlinked {
-        read_candidate_coding_daemon_pids(state_dir)
-    } else {
-        Vec::new()
-    };
+    let runtime_snap = read_daemon_runtime_snapshot(state_dir, ctx.expected_uid);
+    let candidate_pids = read_candidate_coding_daemon_pids(state_dir, ctx.expected_uid);
 
     let mut verified_pid: Option<u32> = None;
     let mut saw_unknown = false;
@@ -4643,6 +4750,11 @@ mod tests {
 
     #[tokio::test]
     async fn coding_daemon_inspection_reports_real_user_daemon_and_never_edge_pid_or_version() {
+        #[cfg(unix)]
+        let test_uid = unsafe { libc::geteuid() };
+        #[cfg(not(unix))]
+        let test_uid = 501u32;
+
         let dir = std::env::temp_dir().join(format!("imcodes_panel_daemon_{}", uuid::Uuid::new_v4()));
         let state_dir = dir.join("user-state");
         let bundle_dir = dir.join("bundle");
@@ -4670,19 +4782,30 @@ mod tests {
             r#"{"pid":46543,"version":"9.9.9-user-daemon","serverLink":{"state":"connected","workerUrl":"https://daemon.example.test:8443"}}"#,
         )
         .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&node_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // Verify standard Linux `umask 002` user-private group permissions (0o775 / 0o664) work cleanly.
+            std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+            for f in ["server.json", "daemon.pid", "daemon-runtime.json"] {
+                std::fs::set_permissions(state_dir.join(f), std::fs::Permissions::from_mode(0o664))
+                    .unwrap();
+            }
+        }
 
         let running_daemon = inspect_coding_daemon_status_with(
             CodingDaemonInspectContext {
                 user_state_dir: Some(state_dir.clone()),
                 user_name: Some("k".to_string()),
-                expected_uid: Some(501),
+                expected_uid: Some(test_uid),
                 user_home: Some(dir.clone()),
                 bundle_dirs: Some(vec![bundle_dir.clone()]),
                 cli_candidates: Some(vec![]),
                 self_pid: std::process::id(),
             },
-            |pid, uid| async move {
-                if pid == 46543 && uid == Some(501) {
+            move |pid, uid| async move {
+                if pid == 46543 && uid == Some(test_uid) {
                     DaemonPidVerifyOutcome::Running
                 } else {
                     DaemonPidVerifyOutcome::NotRunning
@@ -4764,7 +4887,7 @@ mod tests {
             CodingDaemonInspectContext {
                 user_state_dir: Some(state_dir.clone()),
                 user_name: Some("k".to_string()),
-                expected_uid: Some(501),
+                expected_uid: Some(test_uid),
                 user_home: Some(dir.clone()),
                 bundle_dirs: Some(vec![bundle_dir.clone()]),
                 cli_candidates: Some(vec![]),
@@ -4795,9 +4918,220 @@ mod tests {
         assert_eq!(no_user["running"], false);
         assert_eq!(no_user["canViewLogs"], false);
 
-        // Symlinked daemon-runtime.json / server.json are rejected safely
+        // Symlinked npm/Homebrew CLI + ~/.nvm install + daemon-runtime/current symlink with packageVersion
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt;
+
+            // (a) Stopped symlinked CLI install (`npm install -g` / Homebrew layout): must report
+            // installed: true, runtimeSource: "cli", running: false, populated version, no not_installed.
+            let prefix = dir.join("homebrew");
+            let cli_pkg = prefix.join("lib").join("node_modules").join("imcodes");
+            let cli_target = cli_pkg.join("dist").join("src").join("index.js");
+            let cli_bin = prefix.join("bin").join("imcodes");
+            std::fs::create_dir_all(cli_target.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(cli_bin.parent().unwrap()).unwrap();
+            std::fs::write(&cli_target, b"#!/usr/bin/env node\n").unwrap();
+            std::fs::set_permissions(&cli_target, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(
+                cli_pkg.join("package.json"),
+                r#"{"name":"imcodes","version":"0.1.99-cli"}"#,
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                Path::new("..").join("lib").join("node_modules").join("imcodes").join("dist").join("src").join("index.js"),
+                &cli_bin,
+            )
+            .unwrap();
+
+            let stopped_state = dir.join("stopped-cli-state");
+            std::fs::create_dir_all(&stopped_state).unwrap();
+            std::fs::set_permissions(&stopped_state, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(
+                stopped_state.join("server.json"),
+                r#"{"serverId":"srv_cli","workerUrl":"https://cli.example.test"}"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(
+                stopped_state.join("server.json"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+
+            let cli_res = inspect_coding_daemon_status_with(
+                CodingDaemonInspectContext {
+                    user_state_dir: Some(stopped_state.clone()),
+                    user_name: Some("k".to_string()),
+                    expected_uid: Some(test_uid),
+                    user_home: Some(dir.clone()),
+                    bundle_dirs: Some(vec![]),
+                    cli_candidates: Some(vec![cli_bin.clone()]),
+                    self_pid: std::process::id(),
+                },
+                |_, _| async { DaemonPidVerifyOutcome::NotRunning },
+            )
+            .await;
+            assert_eq!(cli_res["installed"], true);
+            assert_eq!(cli_res["running"], false);
+            assert_eq!(cli_res["runtimeSource"], "cli");
+            assert_eq!(cli_res["version"], "0.1.99-cli");
+            assert!(cli_res.get("reason").is_none());
+
+            // Also verify `~/.nvm/versions/node/*/bin/imcodes` auto-discovery when cli_candidates is None
+            let nvm_home = dir.join("nvm-home");
+            let nvm_bin_dir = nvm_home.join(".nvm").join("versions").join("node").join("v22.2.0").join("bin");
+            let nvm_pkg = nvm_home.join(".nvm").join("versions").join("node").join("v22.2.0").join("lib").join("node_modules").join("imcodes");
+            std::fs::create_dir_all(&nvm_bin_dir).unwrap();
+            std::fs::create_dir_all(nvm_pkg.join("bin")).unwrap();
+            std::fs::write(nvm_pkg.join("bin").join("imcodes.js"), b"#!/usr/bin/env node\n").unwrap();
+            std::fs::set_permissions(
+                nvm_pkg.join("bin").join("imcodes.js"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            std::fs::write(
+                nvm_pkg.join("package.json"),
+                r#"{"name":"imcodes","version":"0.1.77-nvm"}"#,
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                Path::new("..").join("lib").join("node_modules").join("imcodes").join("bin").join("imcodes.js"),
+                nvm_bin_dir.join("imcodes"),
+            )
+            .unwrap();
+            let nvm_res = inspect_coding_daemon_status_with(
+                CodingDaemonInspectContext {
+                    user_state_dir: Some(stopped_state.clone()),
+                    user_name: Some("k".to_string()),
+                    expected_uid: Some(test_uid),
+                    user_home: Some(nvm_home),
+                    bundle_dirs: Some(vec![]),
+                    cli_candidates: None,
+                    self_pid: std::process::id(),
+                },
+                |_, _| async { DaemonPidVerifyOutcome::NotRunning },
+            )
+            .await;
+            assert_eq!(nvm_res["installed"], true);
+            assert_eq!(nvm_res["runtimeSource"], "cli");
+            assert_eq!(nvm_res["version"], "0.1.77-nvm");
+
+            // (b) `daemon-runtime/current` symlink pointing to versioned directory with
+            // `daemon-runtime.manifest.json` using `packageVersion` (and no package/package.json).
+            let dr_root = dir.join("daemon-runtime");
+            let dr_ver = dr_root.join("0.1.88");
+            std::fs::create_dir_all(dr_ver.join("bin")).unwrap();
+            std::fs::create_dir_all(dr_ver.join("package").join("dist").join("src")).unwrap();
+            std::fs::write(dr_ver.join("bin").join("node"), b"node").unwrap();
+            std::fs::set_permissions(
+                dr_ver.join("bin").join("node"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            std::fs::write(
+                dr_ver.join("package").join("dist").join("src").join("index.js"),
+                b"entry",
+            )
+            .unwrap();
+            std::fs::write(
+                dr_ver.join("daemon-runtime.manifest.json"),
+                r#"{"packageVersion":"0.1.88-manifest"}"#,
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&dr_ver, dr_root.join("current")).unwrap();
+            let dr_res = inspect_coding_daemon_status_with(
+                CodingDaemonInspectContext {
+                    user_state_dir: Some(stopped_state),
+                    user_name: Some("k".to_string()),
+                    expected_uid: Some(test_uid),
+                    user_home: Some(dir.clone()),
+                    bundle_dirs: Some(vec![dr_root]),
+                    cli_candidates: Some(vec![]),
+                    self_pid: std::process::id(),
+                },
+                |_, _| async { DaemonPidVerifyOutcome::NotRunning },
+            )
+            .await;
+            assert_eq!(dr_res["installed"], true);
+            assert_eq!(dr_res["runtimeSource"], "bundle");
+            assert_eq!(dr_res["version"], "0.1.88-manifest");
+        }
+
+        // Security boundary: wrong-UID ownership, world-writable (0o666) files, world-writable dir (0o777),
+        // and symlinks on daemon-runtime.json / server.json / daemon.pid are ALL rejected.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // Wrong UID -> rejected cleanly
+            let wrong_uid = inspect_coding_daemon_status_with(
+                CodingDaemonInspectContext {
+                    user_state_dir: Some(state_dir.clone()),
+                    user_name: Some("k".to_string()),
+                    expected_uid: Some(test_uid.wrapping_add(1)),
+                    user_home: Some(dir.clone()),
+                    bundle_dirs: Some(vec![]),
+                    cli_candidates: Some(vec![]),
+                    self_pid: std::process::id(),
+                },
+                |_, _| async { DaemonPidVerifyOutcome::Running },
+            )
+            .await;
+            assert_eq!(wrong_uid["bound"], false);
+            assert_eq!(wrong_uid["running"], false);
+            assert!(wrong_uid.get("serverHost").is_none());
+            assert!(wrong_uid.get("version").is_none());
+            assert!(wrong_uid.get("pid").is_none());
+
+            // World-writable files (0o666) -> rejected cleanly
+            for f in ["server.json", "daemon-runtime.json", "daemon.pid"] {
+                std::fs::set_permissions(state_dir.join(f), std::fs::Permissions::from_mode(0o666))
+                    .unwrap();
+            }
+            let ww_files = inspect_coding_daemon_status_with(
+                CodingDaemonInspectContext {
+                    user_state_dir: Some(state_dir.clone()),
+                    user_name: Some("k".to_string()),
+                    expected_uid: Some(test_uid),
+                    user_home: Some(dir.clone()),
+                    bundle_dirs: Some(vec![]),
+                    cli_candidates: Some(vec![]),
+                    self_pid: std::process::id(),
+                },
+                |_, _| async { DaemonPidVerifyOutcome::Running },
+            )
+            .await;
+            assert_eq!(ww_files["bound"], false);
+            assert_eq!(ww_files["running"], false);
+            assert!(ww_files.get("serverHost").is_none());
+            assert!(ww_files.get("version").is_none());
+            assert!(ww_files.get("pid").is_none());
+
+            // Restore 0o600 files but make state_dir world-writable (0o777) -> rejected cleanly
+            for f in ["server.json", "daemon-runtime.json", "daemon.pid"] {
+                std::fs::set_permissions(state_dir.join(f), std::fs::Permissions::from_mode(0o600))
+                    .unwrap();
+            }
+            std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let ww_dir = inspect_coding_daemon_status_with(
+                CodingDaemonInspectContext {
+                    user_state_dir: Some(state_dir.clone()),
+                    user_name: Some("k".to_string()),
+                    expected_uid: Some(test_uid),
+                    user_home: Some(dir.clone()),
+                    bundle_dirs: Some(vec![]),
+                    cli_candidates: Some(vec![]),
+                    self_pid: std::process::id(),
+                },
+                |_, _| async { DaemonPidVerifyOutcome::Running },
+            )
+            .await;
+            assert_eq!(ww_dir["bound"], false);
+            assert_eq!(ww_dir["running"], false);
+            assert!(ww_dir.get("pid").is_none());
+            std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            // Symlinked daemon-runtime.json / server.json -> rejected safely
             std::fs::remove_file(state_dir.join("server.json")).unwrap();
             std::fs::remove_file(state_dir.join("daemon-runtime.json")).unwrap();
             let outside = dir.join("outside.json");
@@ -4808,7 +5142,7 @@ mod tests {
                 CodingDaemonInspectContext {
                     user_state_dir: Some(state_dir.clone()),
                     user_name: Some("k".to_string()),
-                    expected_uid: Some(501),
+                    expected_uid: Some(test_uid),
                     user_home: Some(dir.clone()),
                     bundle_dirs: Some(vec![]),
                     cli_candidates: Some(vec![]),
@@ -4830,7 +5164,7 @@ mod tests {
             CodingDaemonInspectContext {
                 user_state_dir: Some(empty_dir),
                 user_name: Some("k".to_string()),
-                expected_uid: Some(501),
+                expected_uid: Some(test_uid),
                 user_home: Some(dir.clone()),
                 bundle_dirs: Some(vec![]),
                 cli_candidates: Some(vec![]),
