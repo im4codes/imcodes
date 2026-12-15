@@ -1424,6 +1424,27 @@ describe('styles.css regression contracts', () => {
     expect(iosRule).toMatch(/font-size:\s*10px/);
     expect(iosRule).toMatch(/line-height:\s*1/);
   });
+
+  it('keeps non-developer tool-activity chip layout aligned with developer chip and disables hover emphasis in both themes', () => {
+    const nonDevRule = cssWithoutComments.match(/\.chat-tool-activity\.chat-tool-activity-nondev,\s*\.chat-tool-activity\.chat-tool-activity-nondev:hover\s*\{[^}]*\}/)?.[0];
+    expect(nonDevRule, 'non-dev hover rule missing').toBeTruthy();
+    expect(nonDevRule).toMatch(/cursor:\s*default/);
+    expect(nonDevRule).toMatch(/border-color:\s*rgba\(34,\s*211,\s*238,\s*0\.22\)/);
+    expect(nonDevRule).toMatch(/background:\s*linear-gradient/);
+
+    const nonDevErrRule = cssWithoutComments.match(/\.chat-tool-activity\.chat-tool-activity-nondev\.has-error,\s*\.chat-tool-activity\.chat-tool-activity-nondev\.has-error:hover\s*\{[^}]*\}/)?.[0];
+    expect(nonDevErrRule, 'non-dev has-error hover rule missing').toBeTruthy();
+    expect(nonDevErrRule).toMatch(/border-color:\s*rgba\(248,\s*113,\s*113,\s*0\.34\)/);
+    expect(cssWithoutComments).not.toMatch(/\.chat-tool-activity-nondev-text/);
+
+    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    const lightNonDevHover = lightCss.match(/html\[data-theme="light"\]\s+\.chat-tool-activity\.chat-tool-activity-nondev:hover\s*\{[^}]*\}/)?.[0];
+    expect(lightNonDevHover, 'light non-dev hover rule missing').toBeTruthy();
+    expect(lightNonDevHover).toMatch(/background:\s*#ffffff/);
+    expect(lightNonDevHover).toMatch(/border-color:\s*var\(--light-border\)/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.chat-tool-activity\.chat-tool-activity-nondev\.has-error:hover\s*\{[^}]*border-color:\s*rgba\(220,\s*38,\s*38,\s*0\.38\)/);
+    expect(lightCss).not.toMatch(/\.chat-tool-activity-nondev-text/);
+  });
   it('the collapsed tool fold must not carry a grid texture', () => {
     // User reported "多余的线" between messages twice. Root cause: the fold's
     // background stacked a 12x12 grid, whose first layer is a horizontal rule

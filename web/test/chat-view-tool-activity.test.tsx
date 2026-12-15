@@ -1224,4 +1224,37 @@ describe('ChatView compact tool activity', () => {
       expect(match![0]).toMatch(/max-height:\s*400px/);
     });
   });
+
+  it('prioritizes search terms over paths/commands in collapsed tool summary and guards boolean/blank search keys', () => {
+    const cases: Array<{ tool: string; input: Record<string, unknown>; resultInput?: Record<string, unknown>; expected: string | null }> = [
+      { tool: 'Grep', input: { path: 'web/src/components', pattern: 'ToolActivitySummary' }, expected: 'ToolActivitySummary' },
+      { tool: 'Search', input: { command: 'rg foo', queries: ['alpha', 'beta'] }, expected: 'alpha, beta' },
+      { tool: 'Search', input: { path: '/src', search_query: 'sq-term' }, expected: 'sq-term' },
+      { tool: 'Search', input: { path: '/src', searchQuery: 'camel-term' }, expected: 'camel-term' },
+      { tool: 'Search', input: { path: '/src', search_term: 'st-term' }, expected: 'st-term' },
+      { tool: 'Search', input: { path: '/src', keyword: 'kw-term' }, expected: 'kw-term' },
+      { tool: 'Search', input: { path: '/src', q: 'q-term' }, expected: 'q-term' },
+      { tool: 'Grep', input: { search: true, path: 'src/fallback.ts' }, expected: 'src/fallback.ts' },
+      { tool: 'Grep', input: { query: '   ', pattern: 'non-blank-pattern' }, expected: 'non-blank-pattern' },
+      { tool: 'WebSearch', input: { query: '(other)' }, resultInput: { query: 'resolved query' }, expected: 'resolved query' },
+      { tool: 'WebSearch', input: { query: '(other)' }, expected: null },
+    ];
+
+    for (let i = 0; i < cases.length; i++) {
+      const c = cases[i]!;
+      const call = makeEvent(
+        `call-${i}`,
+        'tool.call',
+        { tool: c.tool, toolCallId: `tc-${i}`, input: c.input },
+        1,
+      );
+      const result = c.resultInput
+        ? [makeEvent(`res-${i}`, 'tool.result', { toolCallId: `tc-${i}`, detail: { input: c.resultInput }, output: 'ok' }, 2)]
+        : [];
+      const { container, unmount } = render(<ChatView events={[call, ...result]} loading={false} />);
+      expect(container.querySelector('.chat-tool-activity-last-name')?.textContent).toBe(c.tool);
+      expect(container.querySelector('.chat-tool-activity-last-input')?.textContent ?? null).toBe(c.expected);
+      unmount();
+    }
+  });
 });

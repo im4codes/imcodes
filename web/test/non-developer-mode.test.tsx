@@ -767,22 +767,38 @@ describe('Global Non-Developer UI Mode', () => {
 
     await waitFor(() => {
       const chip = screen.getByTestId('chat-tool-nondev-summary');
-      expect(chip.textContent).toContain('Used 3 tools');
+      expect(chip.tagName).toBe('DIV');
+      expect(chip.getAttribute('role')).toBe('status');
+      expect(chip.querySelector('.chat-tool-activity-core')).not.toBeNull();
+      expect(chip.querySelector('.chat-tool-activity-label')?.textContent).toBe('Tools');
+      expect(chip.querySelector('.chat-tool-activity-total')?.textContent).toBe('3');
+      expect(chip.querySelector('.chat-tool-activity-stat.is-complete')?.textContent).toBe('✓3');
+      expect(chip.querySelector('.chat-tool-activity-last-name')?.textContent).toBe('Read');
+      expect(chip.querySelector('.chat-tool-activity-last-input')?.textContent).toBe('/src/app.ts');
+      expect(chip.querySelector('.chat-tool-activity-rail .chat-tool-activity-segment.is-complete')).not.toBeNull();
+      expect(chip.querySelector('.chat-tool-activity-chevron')).toBeNull();
     });
 
-    // No repo branch summary, no usage stats button, no thinking, no diffs, no tool names/commands/paths, no peek
+    // Still hides repo branch summary, usage stats button, thinking, diffs/file.change paths, earlier tool commands/outputs, details, and peek
     expect(container.querySelector('[data-testid="mock-repo-branch-summary"]')).toBeNull();
     expect(container.querySelector('.chat-session-usage-btn')).toBeNull();
     expect(container.textContent).not.toContain('internal chain of thought');
     expect(container.textContent).not.toContain('cat /etc/passwd');
-    expect(container.textContent).not.toContain('/src/app.ts');
+    expect(container.textContent).not.toContain('root:x:0:0');
+    expect(container.textContent).not.toContain('+secret diff');
+    expect(container.textContent).not.toContain('src/index.ts');
     expect(container.textContent).not.toContain('Bash');
     expect(container.querySelector('.chat-tool-activity-details')).toBeNull();
     expect(document.querySelector('.chat-tool-peek')).toBeNull();
 
-    // Clicking / hovering non-dev tool summary must NOT expand details or open peek
-    fireEvent.mouseEnter(screen.getByTestId('chat-tool-nondev-summary'));
-    fireEvent.click(screen.getByTestId('chat-tool-nondev-summary'));
+    // Clicking / hovering / focusing non-dev tool summary must NOT expand details or open peek
+    const nonDevChip = screen.getByTestId('chat-tool-nondev-summary');
+    expect(nonDevChip.hasAttribute('aria-expanded')).toBe(false);
+    expect(nonDevChip.hasAttribute('aria-describedby')).toBe(false);
+    fireEvent.mouseEnter(nonDevChip);
+    fireEvent.mouseMove(nonDevChip);
+    fireEvent.focus(nonDevChip);
+    fireEvent.click(nonDevChip);
     expect(container.querySelector('.chat-tool-activity-details')).toBeNull();
     expect(document.querySelector('.chat-tool-peek')).toBeNull();
     expect(container.textContent).toContain('All done! Your document is ready.');
@@ -1325,12 +1341,23 @@ describe('Global Non-Developer UI Mode', () => {
     await waitFor(() => {
       const chips = screen.getAllByTestId('chat-tool-nondev-summary');
       expect(chips).toHaveLength(2);
-      expect(chips[0]!.textContent).toContain('Used 2 tools');
-      expect(chips[1]!.textContent).toContain('Running tools (1 called)');
+      expect(chips[0]!.tagName).toBe('DIV');
+      expect(chips[0]!.querySelector('.chat-tool-activity-total')?.textContent).toBe('2');
+      expect(chips[0]!.querySelector('.chat-tool-activity-stat.is-complete')?.textContent).toBe('✓2');
+      expect(chips[0]!.querySelector('.chat-tool-activity-last-name')?.textContent).toBe('Bash');
+      expect(chips[0]!.querySelector('.chat-tool-activity-last-input')?.textContent).toBe('echo hi');
+      expect(chips[0]!.querySelector('.chat-tool-activity-chevron')).toBeNull();
+
+      expect(chips[1]!.tagName).toBe('DIV');
+      expect(chips[1]!.classList.contains('is-running')).toBe(true);
+      expect(chips[1]!.querySelector('.chat-tool-activity-total')?.textContent).toBe('1');
+      expect(chips[1]!.querySelector('.chat-tool-activity-stat.is-running')?.textContent).toBe('●1');
+      expect(chips[1]!.querySelector('.chat-tool-activity-last-name')?.textContent).toBe('Read');
+      expect(chips[1]!.querySelector('.chat-tool-activity-last-input')?.textContent).toBe('/secret/b.ts');
+      expect(chips[1]!.querySelector('.chat-tool-activity-chevron')).toBeNull();
     });
     expect(container.textContent).not.toContain('/secret/private.ts');
     expect(container.textContent).not.toContain('top_secret_token');
-    expect(container.textContent).not.toContain('/secret/b.ts');
   });
 
   it('keeps structured file.change hidden in Developer Mode with wrench OFF while showing 1 read-only count in Non-Developer Mode', async () => {
@@ -1375,14 +1402,20 @@ describe('Global Non-Developer UI Mode', () => {
     expect(view.container.querySelector('[data-testid="chat-tool-nondev-summary"]')).toBeNull();
     expect(view.container.querySelector('.chat-tool-activity')).toBeNull();
 
-    // 2) Clicking Non-Developer Mode ON shows 1 read-only file-change summary count
+    // 2) Clicking Non-Developer Mode ON shows 1 read-only file-change summary count (no last tool, fallback aria-label)
     fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
     await waitFor(() => {
       const chips = screen.getAllByTestId('chat-tool-nondev-summary');
       expect(chips).toHaveLength(1);
-      expect(chips[0]!.textContent).toContain('Used 1 tools');
       expect(chips[0]!.tagName).not.toBe('BUTTON');
+      expect(chips[0]!.querySelector('.chat-tool-activity-label')?.textContent).toBe('Tools');
+      expect(chips[0]!.querySelector('.chat-tool-activity-total')?.textContent).toBe('1');
+      expect(chips[0]!.querySelector('.chat-tool-activity-stat.is-complete')?.textContent).toBe('✓1');
+      expect(chips[0]!.querySelector('.chat-tool-activity-last')).toBeNull();
+      expect(chips[0]!.getAttribute('aria-label')).toBe('Used 1 tools');
+      expect(chips[0]!.querySelector('.chat-tool-activity-chevron')).toBeNull();
     });
+    expect(view.container.textContent).not.toContain('/secret/cmp.ts');
 
     // 3) Clicking Non-Developer Mode OFF (wrench still OFF) re-hides it cleanly
     fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
@@ -1391,6 +1424,113 @@ describe('Global Non-Developer UI Mode', () => {
       expect(view.container.querySelector('.chat-tool-activity')).toBeNull();
     });
     view.unmount();
+  });
+
+  it('aligns Non-Developer Mode chip across multi-tool search and error states', async () => {
+    prefStore.set(PREF_KEY_NON_DEVELOPER_MODE, NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER);
+    const searchAndErrorEvents = [
+      makeEvent('c-read', 'tool.call', { tool: 'Read', toolCallId: 'c1', input: { file_path: '/a.ts' } }, 10_000),
+      makeEvent('r-read', 'tool.result', { toolCallId: 'c1', output: 'ok' }, 10_100),
+      makeEvent('c-web', 'tool.call', { tool: 'WebSearch', toolCallId: 'c2', input: { query: 'vite preact test' } }, 10_200),
+      makeEvent('r-web', 'tool.result', { toolCallId: 'c2', output: 'search hits' }, 10_300),
+      makeEvent('c-grep', 'tool.call', { tool: 'Grep', toolCallId: 'c3', input: { path: 'web/src', pattern: 'ToolActivitySummary' } }, 10_400),
+      makeEvent('r-grep', 'tool.result', { toolCallId: 'c3', error: 'grep failed', detail: { durationMs: 2400 } }, 12_800),
+    ];
+
+    const firstView = render(
+      <ChatView
+        events={searchAndErrorEvents}
+        loading={false}
+        sessionId="deck_app_brain"
+        workdir="/home/k/proj"
+        serverId="srv-1"
+      />,
+    );
+
+    await waitFor(() => {
+      const chip = screen.getByTestId('chat-tool-nondev-summary');
+      expect(chip.tagName).toBe('DIV');
+      expect(chip.classList.contains('has-error')).toBe(true);
+      expect(chip.querySelector('.chat-tool-activity-total')?.textContent).toBe('3');
+      expect(chip.querySelector('.chat-tool-activity-stat.is-complete')?.textContent).toBe('✓2');
+      expect(chip.querySelector('.chat-tool-activity-stat.is-failed')?.textContent).toBe('×1');
+      expect(chip.querySelector('.chat-tool-activity-segment.is-failed')).not.toBeNull();
+      expect(chip.querySelector('.chat-tool-activity-last-name')?.textContent).toBe('Grep');
+      // Prioritizes pattern over path for search-style calls
+      expect(chip.querySelector('.chat-tool-activity-last-input')?.textContent).toBe('ToolActivitySummary');
+      expect(chip.querySelector('.chat-tool-activity-start-time')?.textContent).toBeTruthy();
+      expect(chip.querySelector('.chat-tool-activity-time')?.textContent).toBe('2.4s');
+      expect(chip.querySelector('.chat-tool-activity-chevron')).toBeNull();
+    });
+    firstView.unmount();
+  });
+
+  it('closes expanded details and hover peek when toggling from Developer Mode into Non-Developer Mode', async () => {
+    prefStore.set(PREF_KEY_NON_DEVELOPER_MODE, NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER);
+    prefStore.set(PREF_KEY_SHOW_TOOL_CALLS, false);
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === '(hover: hover)',
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })) as unknown as typeof window.matchMedia;
+
+    try {
+      const switchEvents = [
+        makeEvent('sw-call', 'tool.call', { tool: 'WebSearch', toolCallId: 'sw-1', input: { query: 'imcodes tool chip' } }, 20_000),
+        makeEvent('sw-res', 'tool.result', { toolCallId: 'sw-1', output: '3 matches', detail: { durationMs: 1200 } }, 21_200),
+      ];
+      const toggleView = render(
+        <div>
+          <UsageFooter
+            usage={{ inputTokens: 1000, cacheTokens: 0, contextWindow: 200000 }}
+            sessionName="deck_app_brain"
+            agentType="claude-code-sdk"
+          />
+          <ChatView
+            events={switchEvents}
+            loading={false}
+            sessionId="deck_app_brain"
+            workdir="/home/k/proj"
+            serverId="srv-1"
+          />
+        </div>,
+      );
+
+      await waitFor(() => {
+        const devChip = toggleView.container.querySelector('button.chat-tool-activity');
+        expect(devChip).not.toBeNull();
+        expect(devChip!.querySelector('.chat-tool-activity-last-input')?.textContent).toBe('imcodes tool chip');
+      });
+
+      const devBtn = toggleView.container.querySelector('button.chat-tool-activity') as HTMLElement;
+      fireEvent.click(devBtn);
+      expect(toggleView.container.querySelector('.chat-tool-activity-details')).not.toBeNull();
+      fireEvent.mouseEnter(devBtn);
+      expect(document.querySelector('.chat-tool-peek')).not.toBeNull();
+
+      fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
+      await waitFor(() => {
+        const nonDevChip = screen.getByTestId('chat-tool-nondev-summary');
+        expect(nonDevChip.tagName).toBe('DIV');
+        expect(nonDevChip.querySelector('.chat-tool-activity-last-name')?.textContent).toBe('WebSearch');
+        expect(nonDevChip.querySelector('.chat-tool-activity-last-input')?.textContent).toBe('imcodes tool chip');
+        expect(nonDevChip.querySelector('.chat-tool-activity-chevron')).toBeNull();
+      });
+      expect(toggleView.container.querySelector('.chat-tool-activity-details')).toBeNull();
+      expect(document.querySelector('.chat-tool-peek')).toBeNull();
+
+      // Leave mode cleanly toggled off
+      fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
+      toggleView.unmount();
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
   });
 
   it('aligns legacy pairEngine defaults, deployment disable, 409 conflict retries, and NewSessionDialog model/thinking hiding in Non-Developer Mode', async () => {

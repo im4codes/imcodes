@@ -703,6 +703,16 @@ function getMemoryContextStatusDetail(
 
 const TOOL_INPUT_SUMMARY_KEYS = [
   'query',
+  'queries',
+  'search_query',
+  'searchQuery',
+  'search_term',
+  'searchTerm',
+  'keyword',
+  'keywords',
+  'pattern',
+  'q',
+  'search',
   'command',
   'cmd',
   'path',
@@ -751,8 +761,10 @@ function formatToolPayloadValue(value: unknown): string {
     for (const key of TOOL_INPUT_SUMMARY_KEYS) {
       const candidate = record[key];
       if (candidate === undefined) continue;
+      // Avoid boolean search flags (e.g. `{ search: true, path: 'src/' }`) masking the real target.
+      if (key === 'search' && typeof candidate === 'boolean') continue;
       const formatted = formatToolPayloadValue(candidate);
-      if (formatted) return formatted;
+      if (formatted.trim()) return formatted;
     }
     const entries = Object.entries(record);
     if (entries.length === 1) {
@@ -8593,6 +8605,12 @@ function ToolActivitySummary({
 
   useEffect(() => onHoverPreviewSuppressed(closePeek), []);
 
+  useEffect(() => {
+    if (!nonDeveloperMode) return;
+    setExpanded(false);
+    closePeek();
+  }, [nonDeveloperMode]);
+
   // The anchor is a viewport rect and the panel is `position: fixed`, so any
   // scroll invalidates it. Re-measure instead of drifting; drop the peek if the
   // chip has left the viewport entirely.
@@ -8622,20 +8640,67 @@ function ToolActivitySummary({
 
   if (counts.total === 0) return null;
 
+  const chipStatusClass = `${counts.running > 0 ? ' is-running' : ''}${counts.failed > 0 ? ' has-error' : ''}`;
+  const chipSummaryContent = (
+    <>
+      <span class="chat-tool-activity-core" aria-hidden="true" />
+      <span class="chat-tool-activity-label">{t('chat.tool_activity_label')}</span>
+      <span class="chat-tool-activity-total" aria-hidden="true">{counts.total}</span>
+      <span class="chat-tool-activity-stats" aria-hidden="true">
+        <span class="chat-tool-activity-stat is-complete">✓{counts.completed}</span>
+        {counts.running > 0 && <span class="chat-tool-activity-stat is-running">●{counts.running}</span>}
+        {counts.failed > 0 && <span class="chat-tool-activity-stat is-failed">×{counts.failed}</span>}
+      </span>
+      {/* A miniature tool call: which tool, and what it was called with. Shown
+          on every client — "what is it doing" is the question during a wait
+          regardless of screen size; the chip goes full width and this ellipses
+          rather than being dropped. */}
+      {last && (
+        // No `title` on this span: the hover peek supersedes it, and a native
+        // tooltip would render on top of the panel.
+        <span class="chat-tool-activity-last" aria-hidden="true">
+          <span class="chat-tool-activity-last-name">{last.toolName}</span>
+          {lastInput && <span class="chat-tool-activity-last-input">{lastInput}</span>}
+        </span>
+      )}
+      {lastStartTime && <span class="chat-tool-activity-start-time" aria-hidden="true">{lastStartTime}</span>}
+      {lastDuration && (
+        <span
+          class={`chat-tool-activity-time${last?.running ? ' is-running' : ''}`}
+          aria-hidden="true"
+        >{lastDuration}</span>
+      )}
+      <span class="chat-tool-activity-rail" aria-hidden="true">
+        {counts.completed > 0 && (
+          <span class="chat-tool-activity-segment is-complete" style={{ flexGrow: counts.completed }} />
+        )}
+        {counts.running > 0 && (
+          <span class="chat-tool-activity-segment is-running" style={{ flexGrow: counts.running }} />
+        )}
+        {counts.failed > 0 && (
+          <span class="chat-tool-activity-segment is-failed" style={{ flexGrow: counts.failed }} />
+        )}
+      </span>
+    </>
+  );
+
   if (nonDeveloperMode) {
     const nonDevText = counts.running > 0
       ? t('chat.tool_activity_nondev_running', { count: counts.total })
       : t('chat.tool_activity_nondev_done', { count: counts.total });
+    const nonDevAriaLabel = last
+      ? `${summary} — ${last.toolName}${lastInput ? `: ${lastInput}` : ''}`
+      : nonDevText;
     return (
       <div class="chat-tool-activity-wrap is-nondev">
         <div
-          class={`chat-tool-activity chat-tool-activity-nondev${counts.running > 0 ? ' is-running' : ''}`}
+          class={`chat-tool-activity chat-tool-activity-nondev${chipStatusClass}`}
           data-testid="chat-tool-nondev-summary"
           role="status"
           aria-live="polite"
+          aria-label={nonDevAriaLabel}
         >
-          <span class="chat-tool-activity-core" aria-hidden="true" />
-          <span class="chat-tool-activity-nondev-text">{nonDevText}</span>
+          {chipSummaryContent}
         </div>
       </div>
     );
@@ -8645,7 +8710,7 @@ function ToolActivitySummary({
     <div class={`chat-tool-activity-wrap${expanded ? ' is-expanded' : ''}`}>
       <button
         type="button"
-        class={`chat-tool-activity${counts.running > 0 ? ' is-running' : ''}${counts.failed > 0 ? ' has-error' : ''}`}
+        class={`chat-tool-activity${chipStatusClass}`}
         aria-expanded={expanded}
         aria-label={`${summary}. ${action}`}
         {...(peekAnchor && last ? { 'aria-describedby': peekId } : {})}
@@ -8656,44 +8721,7 @@ function ToolActivitySummary({
         onBlur={closePeek}
         onClick={() => { closePeek(); setExpanded((value) => !value); }}
       >
-        <span class="chat-tool-activity-core" aria-hidden="true" />
-        <span class="chat-tool-activity-label">{t('chat.tool_activity_label')}</span>
-        <span class="chat-tool-activity-total" aria-hidden="true">{counts.total}</span>
-        <span class="chat-tool-activity-stats" aria-hidden="true">
-          <span class="chat-tool-activity-stat is-complete">✓{counts.completed}</span>
-          {counts.running > 0 && <span class="chat-tool-activity-stat is-running">●{counts.running}</span>}
-          {counts.failed > 0 && <span class="chat-tool-activity-stat is-failed">×{counts.failed}</span>}
-        </span>
-        {/* A miniature tool call: which tool, and what it was called with. Shown
-            on every client — "what is it doing" is the question during a wait
-            regardless of screen size; the chip goes full width and this ellipses
-            rather than being dropped. */}
-        {last && (
-          // No `title` on this span: the hover peek supersedes it, and a native
-          // tooltip would render on top of the panel.
-          <span class="chat-tool-activity-last" aria-hidden="true">
-            <span class="chat-tool-activity-last-name">{last.toolName}</span>
-            {lastInput && <span class="chat-tool-activity-last-input">{lastInput}</span>}
-          </span>
-        )}
-        {lastStartTime && <span class="chat-tool-activity-start-time" aria-hidden="true">{lastStartTime}</span>}
-        {lastDuration && (
-          <span
-            class={`chat-tool-activity-time${last?.running ? ' is-running' : ''}`}
-            aria-hidden="true"
-          >{lastDuration}</span>
-        )}
-        <span class="chat-tool-activity-rail" aria-hidden="true">
-          {counts.completed > 0 && (
-            <span class="chat-tool-activity-segment is-complete" style={{ flexGrow: counts.completed }} />
-          )}
-          {counts.running > 0 && (
-            <span class="chat-tool-activity-segment is-running" style={{ flexGrow: counts.running }} />
-          )}
-          {counts.failed > 0 && (
-            <span class="chat-tool-activity-segment is-failed" style={{ flexGrow: counts.failed }} />
-          )}
-        </span>
+        {chipSummaryContent}
         <span class="chat-tool-activity-chevron" aria-hidden="true">⌄</span>
       </button>
       {peekAnchor && last && (

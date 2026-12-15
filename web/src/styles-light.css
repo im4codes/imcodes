@@ -1228,8 +1228,18 @@ html[data-theme="light"] .chat-tool-activity:hover {
   border-color: rgba(2, 132, 199, 0.36);
 }
 
+html[data-theme="light"] .chat-tool-activity.chat-tool-activity-nondev:hover {
+  background: #ffffff;
+  border-color: var(--light-border);
+  box-shadow: var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .chat-tool-activity.chat-tool-activity-nondev.has-error,
+html[data-theme="light"] .chat-tool-activity.chat-tool-activity-nondev.has-error:hover {
+  border-color: rgba(220, 38, 38, 0.38);
+}
+
 html[data-theme="light"] .chat-tool-activity-label,
-html[data-theme="light"] .chat-tool-activity-nondev-text,
 html[data-theme="light"] .chat-tool-activity-last-name,
 html[data-theme="light"] .chat-tool-peek-tool {
   color: var(--light-text);
