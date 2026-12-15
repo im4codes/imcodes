@@ -195,6 +195,7 @@ describe('Task Brief Modal Open Session jump and panel collapse', () => {
       expect(navigateSpy).toHaveBeenCalledWith({
         serverId: 'srv-1',
         session: 'deck_proj_brain',
+        preferWorkspaceAggregate: true,
         taskContext: {
           taskId: 'tsk_jump_1',
           title: 'Jump test task',
