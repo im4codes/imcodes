@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { existsSync, lstatSync, readlinkSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -61,8 +62,9 @@ describe.skipIf(process.platform === 'win32')('real Bash desktop installer (no h
     expect(result.output).toContain('DISPLAY=:99 as user ai');
     expect(result.output.includes('x11vnc listening on 127.0.0.1:5999')).toBe(vnc);
     const calls = await fixture.calls();
-    expect(calls).toContain('apt-get install -y -qq xvfb x11-utils x11-xserver-utils xauth dbus-x11 libx11-6 libxext6 libxtst6 libxfixes3 libxrandr2 xfce4');
+    expect(calls).toContain('apt-get install -y -qq xvfb x11-utils x11-xserver-utils xauth dbus-x11 at-spi2-core libx11-6 libxext6 libxtst6 libxfixes3 libxrandr2 xfce4');
     expect(calls).toContain('apt-get install -y -qq mousepad ristretto xarchiver xfce4-taskmanager xfce4-screenshooter unzip zip curl wget ca-certificates xfce4-whiskermenu-plugin fonts-noto-core fonts-noto-color-emoji librsvg2-common -o DPkg::Lock::Timeout=180');
+    expect(calls).toContain('apt-get install -y -qq dbus dbus-daemon libatk-adaptor libatk-bridge2.0-0 libatk-bridge2.0-0t64 -o DPkg::Lock::Timeout=180');
     expect(calls).toContain('apt-get install -y -qq pulseaudio -o DPkg::Lock::Timeout=180');
     expect(calls.includes('x11vnc')).toBe(vnc);
     expect(calls).not.toContain('curl -fsSL');
@@ -77,9 +79,15 @@ describe.skipIf(process.platform === 'win32')('real Bash desktop installer (no h
     expect(session).toContain('/var/lib/snapd/desktop');
     expect(session).toContain('/var/lib/flatpak/exports/share');
     expect(session).toContain('/snap/bin');
+    expect(session).toContain('export ACCESSIBILITY_ENABLED=1');
+    expect(session).toContain('export GNOME_ACCESSIBILITY=1');
+    expect(session).toContain('export QT_ACCESSIBILITY=1');
+    expect(session).toContain('export QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1');
+    expect(session).toContain('export NO_AT_BRIDGE=0');
+    expect(session).toContain('atk-bridge');
     expect(session).not.toContain('xfce4-panel --add');
     expect(session).not.toContain('firefox &');
-    expect(session).toContain('exec startxfce4');
+    expect(session).toContain('startxfce4');
     expect((await readFile(join(fixture.root, 'usr/local/lib/imcodes/desktop-display'), 'utf8')).trim()).toBe(':99');
     if (args.length === 0) expect(result.output).toContain('firefox already installed');
   });
@@ -98,7 +106,7 @@ describe.skipIf(process.platform === 'win32')('real Bash desktop installer (no h
     expect(session).toContain('/snap/bin');
 
     // Run the environment setup logic extracted from the session script in bash to verify runtime behavior
-    const envSetup = session.split('exec dbus-launch')[0];
+    const envSetup = session.split('DBUS_DAEMON_PID=""')[0];
 
     // 1. Default (unset) environment
     const testDefault = spawnSync('bash', ['-euo', 'pipefail', '-c', `
@@ -342,8 +350,9 @@ echo "XDG_DATA_DIRS=$XDG_DATA_DIRS"
     const result = await fixture.run(script, ['--user', 'ai']);
     expect(result.code).toBe(0);
     const calls = await fixture.calls();
-    expect(calls).toContain('dnf install -y -q xorg-x11-server-Xvfb xorg-x11-xauth xorg-x11-utils dbus-x11 xfce4-session xfwm4 xfce4-panel xfdesktop xfce4-terminal thunar');
+    expect(calls).toContain('dnf install -y -q xorg-x11-server-Xvfb xorg-x11-xauth xorg-x11-utils dbus-x11 at-spi2-core xfce4-session xfwm4 xfce4-panel xfdesktop xfce4-terminal thunar');
     expect(calls).toContain('dnf install -y -q mousepad ristretto xarchiver xfce4-taskmanager xfce4-screenshooter unzip zip curl wget');
+    expect(calls).toContain('dnf install -y -q at-spi2-atk dbus-daemon dbus');
     expect(calls).toContain('dnf install -y -q firefox');
   });
 
@@ -702,16 +711,20 @@ echo "XDG_DATA_DIRS=$XDG_DATA_DIRS"
     expect(existsSync(join(outsideTarget, 'imcodes/managed-wallpaper'))).toBe(false);
 
     const symSession = await readFile(join(symFixture.root, 'usr/local/lib/imcodes/imcodes-desktop-session.sh'), 'utf8');
-    const symMatch = /exec dbus-launch --exit-with-session bash -c '\n([\s\S]*)\n'\s*$/.exec(symSession);
+    const symMatch = /run_imcodes_session_body\(\) \{\n([\s\S]*?)\n\}\n\nif \[\[ "\$\{1:-\}" == "--imcodes-inner"/.exec(symSession);
     expect(symMatch?.[1]).toBeTruthy();
-    const symInner = symMatch![1].replaceAll('  sleep 2', '  sleep 0').replaceAll('  exec startxfce4', '  wait');
+    const symInner = symMatch![1]
+      .replaceAll('  sleep 2', '  sleep 0')
+      .replace(/  if \[\[ -n "\$DBUS_DAEMON_PID"[\s\S]*exec startxfce4$/m, '  wait')
+      .replace(/\blocal\s+/g, '');
     const symBin = join(symFixture.root, 'sym-mock-bin');
     const symXfLog = join(symFixture.root, 'sym-xfconf-set.log');
     await mkdir(symBin, { recursive: true });
     await writeFile(join(symBin, 'pulseaudio'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    await writeFile(join(symBin, 'at-spi-bus-launcher'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
     await writeFile(join(symBin, 'xfdesktop'), '#!/bin/sh\necho "reload $*" >> "$XF_LOG"\n', { mode: 0o755 });
     await writeFile(join(symBin, 'xrandr'), '#!/bin/sh\necho "Monitors: 1"\necho " 0: +*Virtual-1 1920/508x1080/285+0+0  Virtual-1"\n', { mode: 0o755 });
-    await writeFile(join(symBin, 'xfconf-query'), '#!/bin/sh\necho "$*" >> "$XF_LOG"\nexit 0\n', { mode: 0o755 });
+    await writeFile(join(symBin, 'xfconf-query'), '#!/bin/sh\ncase "$*" in *xfce4-desktop*) echo "$*" >> "$XF_LOG" ;; esac\nexit 0\n', { mode: 0o755 });
     const symRuntimeRes = spawnSync('bash', ['-c', symInner], {
       encoding: 'utf8',
       env: { PATH: `${symBin}:/usr/bin:/bin`, HOME: join(symFixture.root, 'home'), XF_LOG: symXfLog },
@@ -724,12 +737,13 @@ echo "XDG_DATA_DIRS=$XDG_DATA_DIRS"
     const fixture = await desktopShellFixture(dirs, { firefox: true, chrome: true });
     expect((await fixture.run(script, ['--no-firefox'])).code).toBe(0);
     const session = await readFile(join(fixture.root, 'usr/local/lib/imcodes/imcodes-desktop-session.sh'), 'utf8');
-    // Extract the inner bash -c body between `exec dbus-launch --exit-with-session bash -c '` and closing `'`
-    const match = /exec dbus-launch --exit-with-session bash -c '\n([\s\S]*)\n'\s*$/.exec(session);
+    // Extract the inner session body function
+    const match = /run_imcodes_session_body\(\) \{\n([\s\S]*?)\n\}\n\nif \[\[ "\$\{1:-\}" == "--imcodes-inner"/.exec(session);
     expect(match?.[1]).toBeTruthy();
     const innerBody = match![1]
       .replaceAll('  sleep 2', '  sleep 0')
-      .replaceAll('  exec startxfce4', '  wait');
+      .replace(/  if \[\[ -n "\$DBUS_DAEMON_PID"[\s\S]*exec startxfce4$/m, '  wait')
+      .replace(/\blocal\s+/g, '');
 
     const runSessionSnippet = async (
       homeDir: string,
@@ -739,6 +753,7 @@ echo "XDG_DATA_DIRS=$XDG_DATA_DIRS"
       const xfLog = join(homeDir, `xfconf-set-${Math.random().toString(36).slice(2)}.log`);
       await mkdir(binDir, { recursive: true });
       await writeFile(join(binDir, 'pulseaudio'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      await writeFile(join(binDir, 'at-spi-bus-launcher'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
       await writeFile(join(binDir, 'xfdesktop'), '#!/bin/sh\necho "reload $*" >> "$XF_LOG"\n', { mode: 0o755 });
       await writeFile(join(binDir, 'xrandr'), '#!/bin/sh\necho "Monitors: 1"\necho " 0: +*Virtual-1 1920/508x1080/285+0+0  Virtual-1"\n', { mode: 0o755 });
       await writeFile(join(binDir, 'xfconf-query'), `#!/usr/bin/env bash
@@ -755,8 +770,11 @@ if [[ "$*" == *" -l"* ]]; then
   echo "/backdrop/screen0/monitorStyleReadFail/workspace0/image-style"
   exit 0
 fi
-if [[ "$*" == *" -s "* ]]; then
+if [[ "$*" == *" -s "* && "$*" == *"xfce4-desktop"* ]]; then
   echo "$*" >> "$XF_LOG"
+  exit 0
+fi
+if [[ "$*" == *"xfce4-session"* ]]; then
   exit 0
 fi
 case "$*" in
@@ -888,8 +906,229 @@ describe('linux basic desktop environment', () => {
       detail: expect.stringContaining('xfce4'),
     });
     expect(getLinuxDesktopManualInstallCommand('apt')).toContain('mousepad');
-    expect(getLinuxDesktopManualInstallCommand('dnf')).toContain('thunar mousepad');
+    expect(getLinuxDesktopManualInstallCommand('apt')).toContain('at-spi2-core');
+    expect(getLinuxDesktopManualInstallCommand('apt')).toContain('libatk-adaptor');
+    expect(getLinuxDesktopManualInstallCommand('dnf')).toContain('thunar');
+    expect(getLinuxDesktopManualInstallCommand('dnf')).toContain('at-spi2-core at-spi2-atk');
     expect(getLinuxDesktopManualInstallCommand('yum')).toContain('sudo yum install -y');
-    expect(getLinuxDesktopManualInstallCommand('yum')).toContain('thunar mousepad');
+    expect(getLinuxDesktopManualInstallCommand('yum')).toContain('at-spi2-core at-spi2-atk');
+  });
+
+  it('keeps manual install commands synchronized byte-for-byte with crates/imcodes-edge linux_desktop.rs', async () => {
+    const rustSrc = await readFile(
+      join(__dirname, '../../crates/imcodes-edge/src/remote_desktop/linux_desktop.rs'),
+      'utf8',
+    );
+    const ubuntuMatch = /pub const UBUNTU_MANUAL_INSTALL_CMD: &str = "([^"]+)";/.exec(rustSrc);
+    const centosMatch = /pub const CENTOS_MANUAL_INSTALL_CMD: &str = "([^"]+)";/.exec(rustSrc);
+    expect(ubuntuMatch?.[1]).toBe(getLinuxDesktopManualInstallCommand('apt'));
+    expect(centosMatch?.[1]).toBe(getLinuxDesktopManualInstallCommand('dnf'));
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('AT-SPI2 packages, fixed XDG_RUNTIME_DIR/bus, and dbus-launch fallback', () => {
+  const script = join(__dirname, '../../scripts/install-linux-desktop-environment.sh');
+
+  it('tolerates distro package name differences in ACCESSIBILITY_PACKAGES on both apt and dnf', async () => {
+    const aptPartial = await desktopShellFixture(dirs, {
+      pkgMgr: 'apt',
+      firefox: true,
+      failPackages: ['libatk-bridge2.0-0t64'],
+    });
+    const aptRes = await aptPartial.run(script, ['--no-firefox']);
+    expect(aptRes.code).toBe(0);
+    const aptCalls = await aptPartial.calls();
+    expect(aptCalls).toContain('apt-get install -y -qq libatk-adaptor -o DPkg::Lock::Timeout=180');
+    expect(aptCalls).toContain('apt-get install -y -qq libatk-bridge2.0-0 -o DPkg::Lock::Timeout=180');
+
+    const dnfPartial = await desktopShellFixture(dirs, {
+      pkgMgr: 'dnf',
+      firefox: true,
+      failPackages: ['at-spi2-atk'],
+    });
+    const dnfRes = await dnfPartial.run(script, ['--no-firefox']);
+    expect(dnfRes.code).toBe(0);
+    const dnfCalls = await dnfPartial.calls();
+    expect(dnfCalls).toContain('dnf install -y -q dbus-daemon');
+  });
+
+  it('binds fixed $XDG_RUNTIME_DIR/bus, cleans stale dead socket + spawned processes, exports AT-SPI2 vars without duplicates, and launches at-spi-bus-launcher', async () => {
+    const fixture = await desktopShellFixture(dirs, { firefox: true, chrome: true });
+    expect((await fixture.run(script, ['--no-firefox'])).code).toBe(0);
+    const sessionScript = join(fixture.root, 'usr/local/lib/imcodes/imcodes-desktop-session.sh');
+
+    const work = await mkdtemp(join(tmpdir(), 'imcodes-a11y-session-'));
+    dirs.push(work);
+    const binDir = join(work, 'bin');
+    const xdgDir = join(work, 'xdg');
+    const logFile = join(work, 'events.log');
+    const capturedEnvFile = join(work, 'xfce-env.txt');
+    await mkdir(binDir, { recursive: true });
+    await mkdir(xdgDir, { recursive: true, mode: 0o700 });
+    await chmod(xdgDir, 0o700);
+
+    // Pre-create a stale dead Unix socket at $XDG_RUNTIME_DIR/bus (bound & immediately closed).
+    const staleSocketPath = join(xdgDir, 'bus');
+    await new Promise<void>((resolve, reject) => {
+      const srv = createServer();
+      srv.on('error', reject);
+      srv.listen(staleSocketPath, () => {
+        srv.close(() => resolve());
+      });
+    });
+
+    // Mock dbus-send returning failure for stale socket probe.
+    await writeFile(join(binDir, 'dbus-send'), '#!/usr/bin/env bash\nexit 1\n', { mode: 0o755 });
+    // Mock dbus-daemon that creates a real listening unix socket using node and prints its pid on --print-pid.
+    const mockDaemonHelper = join(work, 'mock-dbus-daemon.mjs');
+    await writeFile(
+      mockDaemonHelper,
+      `import { createServer } from 'node:net';
+const addrArg = process.argv.find((a) => a.startsWith('--address=unix:path=')) ?? '';
+const sock = addrArg.slice('--address=unix:path='.length);
+const srv = createServer();
+srv.listen(sock, () => {});
+process.on('SIGTERM', () => srv.close(() => process.exit(0)));
+setInterval(() => {}, 1000);
+`,
+    );
+    await writeFile(
+      join(binDir, 'dbus-daemon'),
+      `#!/usr/bin/env bash
+printf 'dbus-daemon %s\\n' "$*" >> '${logFile}'
+"${process.execPath}" '${mockDaemonHelper}' "$@" >/dev/null 2>&1 &
+pid=$!
+echo "$pid"
+`,
+      { mode: 0o755 },
+    );
+    await writeFile(
+      join(binDir, 'at-spi-bus-launcher'),
+      `#!/usr/bin/env bash
+printf 'at-spi-bus-launcher %s\\n' "$*" >> '${logFile}'
+trap 'printf "at-spi-killed\\n" >> "${logFile}"; exit 0' TERM INT
+sleep 30 &
+wait $!
+`,
+      { mode: 0o755 },
+    );
+    await writeFile(
+      join(binDir, 'gsettings'),
+      `#!/usr/bin/env bash
+printf 'gsettings %s\\n' "$*" >> '${logFile}'
+`,
+      { mode: 0o755 },
+    );
+    await writeFile(
+      join(binDir, 'xfconf-query'),
+      `#!/usr/bin/env bash
+printf 'xfconf-query %s\\n' "$*" >> '${logFile}'
+`,
+      { mode: 0o755 },
+    );
+    await writeFile(join(binDir, 'pulseaudio'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    await writeFile(
+      join(binDir, 'startxfce4'),
+      `#!/usr/bin/env bash
+env | sort > '${capturedEnvFile}'
+printf 'startxfce4-ran\\n' >> '${logFile}'
+sleep 0.2
+`,
+      { mode: 0o755 },
+    );
+
+    const runRes = spawnSync('bash', [sessionScript], {
+      encoding: 'utf8',
+      env: {
+        PATH: `${binDir}:/usr/bin:/bin`,
+        XDG_RUNTIME_DIR: xdgDir,
+        // Pre-seed GTK_MODULES with gail to verify zero duplicate entries.
+        GTK_MODULES: 'canberra-gtk-module:gail',
+      },
+    });
+    expect(runRes.status).toBe(0);
+
+    const logText = await readFile(logFile, 'utf8');
+    expect(logText).toContain(`dbus-daemon --session --fork --print-pid --address=unix:path=${staleSocketPath}`);
+    expect(logText).toContain('gsettings set org.gnome.desktop.interface toolkit-accessibility true');
+    expect(logText).toContain('xfconf-query -c xfce4-session -p /general/StartAssistiveTechnologies');
+    expect(logText).toContain('at-spi-bus-launcher --launch-immediately');
+    expect(logText).toContain('startxfce4-ran');
+    expect(logText).toContain('at-spi-killed');
+
+    const capturedEnv = await readFile(capturedEnvFile, 'utf8');
+    expect(capturedEnv).toContain(`DBUS_SESSION_BUS_ADDRESS=unix:path=${staleSocketPath}\n`);
+    expect(capturedEnv).toContain('ACCESSIBILITY_ENABLED=1\n');
+    expect(capturedEnv).toContain('GNOME_ACCESSIBILITY=1\n');
+    expect(capturedEnv).toContain('QT_ACCESSIBILITY=1\n');
+    expect(capturedEnv).toContain('QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1\n');
+    expect(capturedEnv).toContain('NO_AT_BRIDGE=0\n');
+    const gtkModulesLine = capturedEnv.split('\n').find((l) => l.startsWith('GTK_MODULES=')) ?? '';
+    expect(gtkModulesLine).toBe('GTK_MODULES=canberra-gtk-module:gail:atk-bridge');
+    // Owned socket is cleaned up cleanly on session exit.
+    expect(existsSync(staleSocketPath)).toBe(false);
+  });
+
+  it('refuses symlinked $XDG_RUNTIME_DIR/bus without deleting it and falls back cleanly to dbus-launch when dbus-daemon is missing', async () => {
+    const fixture = await desktopShellFixture(dirs, { firefox: true, chrome: true });
+    expect((await fixture.run(script, ['--no-firefox'])).code).toBe(0);
+    const sessionScript = join(fixture.root, 'usr/local/lib/imcodes/imcodes-desktop-session.sh');
+
+    const work = await mkdtemp(join(tmpdir(), 'imcodes-a11y-fallback-'));
+    dirs.push(work);
+    const binDir = join(work, 'bin');
+    const xdgDir = join(work, 'xdg');
+    const outsideTarget = join(work, 'outside-bus-target');
+    const logFile = join(work, 'fallback.log');
+    await mkdir(binDir, { recursive: true });
+    await mkdir(xdgDir, { recursive: true, mode: 0o700 });
+    await chmod(xdgDir, 0o700);
+    await writeFile(outsideTarget, 'keep-me');
+    await symlink(outsideTarget, join(xdgDir, 'bus'));
+
+    await writeFile(
+      join(binDir, 'dbus-launch'),
+      `#!/usr/bin/env bash
+printf 'dbus-launch %s\\n' "$*" >> '${logFile}'
+shift # --exit-with-session
+export DBUS_SESSION_BUS_ADDRESS="unix:abstract=/tmp/fallback-dbus"
+exec "$@"
+`,
+      { mode: 0o755 },
+    );
+    await writeFile(join(binDir, 'pulseaudio'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    await writeFile(
+      join(binDir, 'startxfce4'),
+      `#!/usr/bin/env bash
+printf 'xfce addr=%s a11y=%s\\n' "\${DBUS_SESSION_BUS_ADDRESS:-}" "\${ACCESSIBILITY_ENABLED:-}" >> '${logFile}'
+`,
+      { mode: 0o755 },
+    );
+
+    // Note PATH excludes system dirs so neither dbus-daemon nor at-spi-bus-launcher exists in mock PATH;
+    // core utilities stay accessible via explicit symlinks in binDir.
+    for (const tool of ['bash', 'id', 'chmod', 'seq', 'sleep', 'grep', 'rm']) {
+      const candidate = existsSync(`/usr/bin/${tool}`) ? `/usr/bin/${tool}` : `/bin/${tool}`;
+      if (existsSync(candidate)) {
+        await symlink(candidate, join(binDir, tool));
+      }
+    }
+    const statPath = existsSync('/usr/bin/stat') ? '/usr/bin/stat' : '/bin/stat';
+    await symlink(statPath, join(binDir, 'stat'));
+
+    const res = spawnSync('bash', [sessionScript], {
+      encoding: 'utf8',
+      env: { PATH: binDir, XDG_RUNTIME_DIR: xdgDir },
+    });
+    expect(res.status).toBe(0);
+
+    // Symlink must stay intact and point to outsideTarget untouched.
+    expect(lstatSync(join(xdgDir, 'bus')).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(join(xdgDir, 'bus'))).toBe(outsideTarget);
+    expect((await stat(outsideTarget)).size).toBe(7);
+
+    const logText = await readFile(logFile, 'utf8');
+    expect(logText).toContain(`dbus-launch --exit-with-session ${sessionScript} --imcodes-inner`);
+    expect(logText).toContain('xfce addr=unix:abstract=/tmp/fallback-dbus a11y=1');
   });
 });

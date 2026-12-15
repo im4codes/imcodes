@@ -28,8 +28,8 @@ pub const PROVISION_TIMEOUT_MS: u64 = 30 * 60 * 1000;
 pub const OUTPUT_TAIL_BYTES: usize = 4096;
 pub const LINUX_FALLBACK_DESKTOP_USER: &str = "imcodes-desktop";
 
-pub const UBUNTU_MANUAL_INSTALL_CMD: &str = "sudo apt-get update && sudo apt-get install -y xvfb x11-utils x11-xserver-utils xauth dbus-x11 libx11-6 libxext6 libxtst6 libxfixes3 libxrandr2 xfce4 mousepad ristretto xarchiver xfce4-taskmanager xfce4-screenshooter unzip zip curl wget ca-certificates xfce4-whiskermenu-plugin fonts-noto-core fonts-noto-color-emoji";
-pub const CENTOS_MANUAL_INSTALL_CMD: &str = "sudo dnf install -y epel-release && sudo dnf install -y xorg-x11-server-Xvfb xorg-x11-xauth xorg-x11-utils dbus-x11 xfce4-session xfwm4 xfce4-panel xfdesktop xfce4-terminal thunar mousepad ristretto xarchiver xfce4-taskmanager xfce4-screenshooter unzip zip curl wget";
+pub const UBUNTU_MANUAL_INSTALL_CMD: &str = "sudo apt-get update && sudo apt-get install -y xvfb x11-utils x11-xserver-utils xauth dbus dbus-x11 at-spi2-core libatk-adaptor libx11-6 libxext6 libxtst6 libxfixes3 libxrandr2 xfce4 mousepad ristretto xarchiver xfce4-taskmanager xfce4-screenshooter unzip zip curl wget ca-certificates xfce4-whiskermenu-plugin fonts-noto-core fonts-noto-color-emoji";
+pub const CENTOS_MANUAL_INSTALL_CMD: &str = "sudo dnf install -y epel-release && sudo dnf install -y xorg-x11-server-Xvfb xorg-x11-xauth xorg-x11-utils dbus-x11 at-spi2-core at-spi2-atk xfce4-session xfwm4 xfce4-panel xfdesktop xfce4-terminal thunar mousepad ristretto xarchiver xfce4-taskmanager xfce4-screenshooter unzip zip curl wget";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinuxPackageManager {
@@ -792,10 +792,43 @@ mod tests {
 
         assert!(get_linux_desktop_manual_install_command(Some(LinuxPackageManager::Apt))
             .contains("sudo apt-get install"));
+        assert!(get_linux_desktop_manual_install_command(Some(LinuxPackageManager::Apt))
+            .contains("at-spi2-core"));
+        assert!(get_linux_desktop_manual_install_command(Some(LinuxPackageManager::Apt))
+            .contains("libatk-adaptor"));
         assert!(get_linux_desktop_manual_install_command(Some(LinuxPackageManager::Dnf))
             .contains("sudo dnf install"));
+        assert!(get_linux_desktop_manual_install_command(Some(LinuxPackageManager::Dnf))
+            .contains("at-spi2-core"));
+        assert!(get_linux_desktop_manual_install_command(Some(LinuxPackageManager::Dnf))
+            .contains("at-spi2-atk"));
         assert!(get_linux_desktop_manual_install_command(Some(LinuxPackageManager::Yum))
             .contains("sudo yum install"));
+    }
+
+    #[test]
+    fn embedded_desktop_script_enables_at_spi2_and_fixed_xdg_dbus() {
+        for needle in [
+            "at-spi2-core",
+            "libatk-adaptor",
+            "at-spi2-atk",
+            "export ACCESSIBILITY_ENABLED=1",
+            "export GNOME_ACCESSIBILITY=1",
+            "export QT_ACCESSIBILITY=1",
+            "export QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1",
+            "export NO_AT_BRIDGE=0",
+            "atk-bridge",
+            "at-spi-bus-launcher",
+            "org.gnome.desktop.interface toolkit-accessibility true",
+            "StartAssistiveTechnologies",
+            "dbus-daemon --session --fork --print-pid",
+            "dbus-launch --exit-with-session",
+        ] {
+            assert!(
+                INSTALL_LINUX_DESKTOP_SCRIPT.contains(needle),
+                "embedded desktop install script missing required AT-SPI2 / D-Bus snippet: {needle}"
+            );
+        }
     }
 
     #[test]

@@ -367,6 +367,7 @@ if [[ "$PKG_MGR" == "apt" ]]; then
     x11-xserver-utils
     xauth
     dbus-x11
+    at-spi2-core
     libx11-6
     libxext6
     libxtst6
@@ -402,6 +403,21 @@ if [[ "$PKG_MGR" == "apt" ]]; then
       apt-get install -y -qq "$opt_pkg" -o DPkg::Lock::Timeout=180 || true
     done
   fi
+  # AT-SPI2 / D-Bus compatibility packages vary slightly across Debian/Ubuntu releases
+  # (e.g. libatk-bridge2.0-0 vs t64 rename on Ubuntu 24.04+). Install best-effort so
+  # missing transitional aliases never block desktop provisioning.
+  ACCESSIBILITY_PACKAGES=(
+    dbus
+    dbus-daemon
+    libatk-adaptor
+    libatk-bridge2.0-0
+    libatk-bridge2.0-0t64
+  )
+  if ! apt-get install -y -qq "${ACCESSIBILITY_PACKAGES[@]}" -o DPkg::Lock::Timeout=180; then
+    for a11y_pkg in "${ACCESSIBILITY_PACKAGES[@]}"; do
+      apt-get install -y -qq "$a11y_pkg" -o DPkg::Lock::Timeout=180 || true
+    done
+  fi
   # PipeWire-based desktops (Ubuntu 24.04/26.04, Debian 13) conflict with pulseaudio;
   # our Linux worker already uses SilentAudioDeviceModule, so only install pulseaudio
   # best-effort when pipewire-pulse is absent.
@@ -418,6 +434,7 @@ elif [[ "$PKG_MGR" == "dnf" || "$PKG_MGR" == "yum" ]]; then
     xorg-x11-xauth
     xorg-x11-utils
     dbus-x11
+    at-spi2-core
     xfce4-session
     xfwm4
     xfce4-panel
@@ -442,6 +459,16 @@ elif [[ "$PKG_MGR" == "dnf" || "$PKG_MGR" == "yum" ]]; then
   if ! "$PKG_MGR" install -y -q "${OPTIONAL_PACKAGES[@]}"; then
     for opt_pkg in "${OPTIONAL_PACKAGES[@]}"; do
       "$PKG_MGR" install -y -q "$opt_pkg" || true
+    done
+  fi
+  ACCESSIBILITY_PACKAGES=(
+    at-spi2-atk
+    dbus-daemon
+    dbus
+  )
+  if ! "$PKG_MGR" install -y -q "${ACCESSIBILITY_PACKAGES[@]}"; then
+    for a11y_pkg in "${ACCESSIBILITY_PACKAGES[@]}"; do
+      "$PKG_MGR" install -y -q "$a11y_pkg" || true
     done
   fi
   "$PKG_MGR" install -y -q pulseaudio || true
@@ -1330,11 +1357,12 @@ cat > /usr/local/lib/imcodes/imcodes-desktop-session.sh <<SESSION
 #!/usr/bin/env bash
 # Launched by imcodes-desktop-session.service, as \$TARGET_USER, once Xvfb on
 # \$DISPLAY_NUM is already up (After=imcodes-desktop-xvfb.service). Starts a
-# dbus session bus (Firefox and XFCE both expect one), a per-session
-# pulseaudio (so a real remote-desktop session's AudioDeviceModule has a real
-# device to open even on a box with no sound card at all -- see the package
-# install step's own comment), and the full XFCE session (window manager,
-# panel, desktop manager).
+# dbus session bus (Firefox, XFCE, and AT-SPI2 all expect one; prefers binding
+# unix:path=\${XDG_RUNTIME_DIR}/bus so imcodes-edge / open-computer-use discovers
+# the session bus and org.a11y.Bus automatically), enables AT-SPI2 accessibility
+# variables/switches (note: standalone Chromium/Chrome launches may additionally
+# pass --force-renderer-accessibility if started before org.a11y.Bus appears),
+# starts a per-session pulseaudio, and runs the full XFCE session.
 set -euo pipefail
 export DISPLAY="$DISPLAY_NUM"
 export HOME="$TARGET_HOME"
@@ -1355,8 +1383,132 @@ if [[ ":\$XDG_DATA_DIRS:" != *":/var/lib/flatpak/exports/share:"* ]]; then
   export XDG_DATA_DIRS="\${XDG_DATA_DIRS}:/var/lib/flatpak/exports/share"
 fi
 
-exec dbus-launch --exit-with-session bash -c '
+# Enable AT-SPI2 accessibility across GTK, Qt, GNOME, Electron, and Chromium apps.
+export ACCESSIBILITY_ENABLED=1
+export GNOME_ACCESSIBILITY=1
+export QT_ACCESSIBILITY=1
+export QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1
+export NO_AT_BRIDGE=0
+case ":\${GTK_MODULES:-}:" in
+  *:gail:*) ;;
+  *) export GTK_MODULES="\${GTK_MODULES:+\${GTK_MODULES}:}gail" ;;
+esac
+case ":\${GTK_MODULES:-}:" in
+  *:atk-bridge:*) ;;
+  *) export GTK_MODULES="\${GTK_MODULES:+\${GTK_MODULES}:}atk-bridge" ;;
+esac
+
+DBUS_DAEMON_PID=""
+AT_SPI_PID=""
+XFCE_PID=""
+OWNED_BUS_SOCKET=""
+CLEANUP_DONE=0
+
+cleanup_session_processes() {
+  [[ "\$CLEANUP_DONE" -eq 0 ]] || return 0
+  CLEANUP_DONE=1
+  if [[ -n "\$XFCE_PID" ]]; then
+    kill "\$XFCE_PID" 2>/dev/null || true
+    wait "\$XFCE_PID" 2>/dev/null || true
+  fi
+  if [[ -n "\$AT_SPI_PID" ]]; then
+    kill "\$AT_SPI_PID" 2>/dev/null || true
+    wait "\$AT_SPI_PID" 2>/dev/null || true
+  fi
+  if [[ -n "\$DBUS_DAEMON_PID" ]]; then
+    kill "\$DBUS_DAEMON_PID" 2>/dev/null || true
+    wait "\$DBUS_DAEMON_PID" 2>/dev/null || true
+  fi
+  if [[ -n "\$OWNED_BUS_SOCKET" && ! -L "\$OWNED_BUS_SOCKET" && ( -S "\$OWNED_BUS_SOCKET" || -f "\$OWNED_BUS_SOCKET" ) ]]; then
+    rm -f "\$OWNED_BUS_SOCKET" 2>/dev/null || true
+  fi
+}
+
+start_fixed_xdg_dbus_daemon() {
+  command -v dbus-daemon >/dev/null 2>&1 || return 1
+  [[ -n "\${XDG_RUNTIME_DIR:-}" && -d "\$XDG_RUNTIME_DIR" && ! -L "\$XDG_RUNTIME_DIR" ]] || return 1
+  local cur_uid="" dir_uid=""
+  cur_uid="\$(id -u 2>/dev/null || true)"
+  dir_uid="\$(stat -c '%u' "\$XDG_RUNTIME_DIR" 2>/dev/null || true)"
+  [[ -n "\$cur_uid" && "\$dir_uid" == "\$cur_uid" ]] || return 1
+  chmod 0700 "\$XDG_RUNTIME_DIR" 2>/dev/null || true
+
+  local bus_socket="\${XDG_RUNTIME_DIR}/bus"
+  # Never delete or follow a symlink or directory at \$XDG_RUNTIME_DIR/bus.
+  if [[ -L "\$bus_socket" || -d "\$bus_socket" ]]; then
+    return 1
+  fi
+
+  if [[ -S "\$bus_socket" ]]; then
+    if command -v dbus-send >/dev/null 2>&1 \
+      && DBUS_SESSION_BUS_ADDRESS="unix:path=\${bus_socket}" dbus-send \
+        --session --dest=org.freedesktop.DBus --type=method_call --print-reply \
+        /org/freedesktop/DBus org.freedesktop.DBus.GetId >/dev/null 2>&1; then
+      export DBUS_SESSION_BUS_ADDRESS="unix:path=\${bus_socket}"
+      return 0
+    fi
+    if command -v dbus-send >/dev/null 2>&1; then
+      rm -f "\$bus_socket" 2>/dev/null || return 1
+    else
+      return 1
+    fi
+  elif [[ -e "\$bus_socket" ]]; then
+    rm -f "\$bus_socket" 2>/dev/null || return 1
+  fi
+
+  local pid_out=""
+  if ! pid_out="\$(dbus-daemon --session --fork --print-pid --address="unix:path=\${bus_socket}" 2>/dev/null)"; then
+    return 1
+  fi
+  pid_out="\${pid_out%%[[:space:]]*}"
+  [[ "\$pid_out" =~ ^[0-9]+$ ]] || return 1
+
+  local _wait_i=0
+  for _wait_i in \$(seq 1 20); do
+    if [[ -S "\$bus_socket" && ! -L "\$bus_socket" ]]; then
+      break
+    fi
+    sleep 0.1
+  done
+  if [[ ! -S "\$bus_socket" || -L "\$bus_socket" ]]; then
+    kill "\$pid_out" 2>/dev/null || true
+    return 1
+  fi
+  chmod 0600 "\$bus_socket" 2>/dev/null || true
+  DBUS_DAEMON_PID="\$pid_out"
+  OWNED_BUS_SOCKET="\$bus_socket"
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=\${bus_socket}"
+  return 0
+}
+
+run_imcodes_session_body() {
   pulseaudio --start --exit-idle-time=-1 2>/dev/null || true
+
+  # Enable GNOME/GTK/XFCE toolkit accessibility and launch AT-SPI2 bus (best-effort).
+  if command -v gsettings >/dev/null 2>&1; then
+    gsettings set org.gnome.desktop.interface toolkit-accessibility true 2>/dev/null || true
+  fi
+  if command -v xfconf-query >/dev/null 2>&1; then
+    xfconf-query -c xfce4-session -p /general/StartAssistiveTechnologies -n -t bool -s true 2>/dev/null \
+      || xfconf-query -c xfce4-session -p /general/StartAssistiveTechnologies -s true 2>/dev/null \
+      || true
+  fi
+  local at_spi_bin="" candidate=""
+  for candidate in \
+    "\$(command -v at-spi-bus-launcher 2>/dev/null || true)" \
+    /usr/libexec/at-spi-bus-launcher \
+    /usr/lib/at-spi2-core/at-spi-bus-launcher \
+    /usr/lib64/at-spi2-core/at-spi-bus-launcher; do
+    if [[ -n "\$candidate" && -x "\$candidate" ]]; then
+      at_spi_bin="\$candidate"
+      break
+    fi
+  done
+  if [[ -n "\$at_spi_bin" ]]; then
+    "\$at_spi_bin" --launch-immediately >/dev/null 2>&1 &
+    AT_SPI_PID=\$!
+  fi
+
   IMCODES_WP="/usr/local/share/imcodes/imcodes-wallpaper.svg"
   if [[ -s "/usr/local/share/imcodes/imcodes-wallpaper.png" ]]; then
     IMCODES_WP="/usr/local/share/imcodes/imcodes-wallpaper.png"
@@ -1456,8 +1608,34 @@ exec dbus-launch --exit-with-session bash -c '
       fi
     ) >/dev/null 2>&1 &
   fi
+  if [[ -n "\$DBUS_DAEMON_PID" || -n "\$AT_SPI_PID" ]]; then
+    startxfce4 &
+    XFCE_PID=\$!
+    local xfce_rc=0
+    wait "\$XFCE_PID" || xfce_rc=\$?
+    cleanup_session_processes
+    return "\$xfce_rc"
+  fi
   exec startxfce4
-'
+}
+
+if [[ "\${1:-}" == "--imcodes-inner" ]]; then
+  trap cleanup_session_processes EXIT
+  trap 'cleanup_session_processes; exit 143' TERM
+  trap 'cleanup_session_processes; exit 130' INT
+  run_imcodes_session_body
+  exit \$?
+fi
+
+if start_fixed_xdg_dbus_daemon; then
+  trap cleanup_session_processes EXIT
+  trap 'cleanup_session_processes; exit 143' TERM
+  trap 'cleanup_session_processes; exit 130' INT
+  run_imcodes_session_body
+  exit \$?
+fi
+
+exec dbus-launch --exit-with-session "\$0" --imcodes-inner
 SESSION
 chmod 0755 /usr/local/lib/imcodes/imcodes-desktop-session.sh
 printf '%s\n' "$DISPLAY_NUM" > /usr/local/lib/imcodes/desktop-display
