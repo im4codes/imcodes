@@ -754,6 +754,7 @@ pub(crate) trait AsyncMacosAppVerifier: Send + Sync {
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
 struct RealAsyncMacosAppVerifier;
 
 #[cfg(target_os = "macos")]
@@ -1841,7 +1842,6 @@ async fn verify_aidesk_ui_pid_on_macos(
 async fn probe_macos_aidesk_ui_permission_readiness_for_user(
     user: &MacosAquaUserSession,
 ) -> Option<MacosUiPermissionReadiness> {
-    let verifier = RealAsyncMacosAppVerifier;
     let uid = user.uid;
     probe_macos_aidesk_ui_permission_readiness_with(
         true,
@@ -1851,7 +1851,7 @@ async fn probe_macos_aidesk_ui_permission_readiness_for_user(
         std::process::id(),
         current_epoch_ms(),
         &default_macos_aidesk_app_candidates(),
-        |p| async move { verify_macos_app_bundle_async(&p, &verifier).await },
+        |p| async move { verify_macos_app_bundle_async(&p, &RealAsyncMacosAppVerifier).await },
         verify_aidesk_ui_pid_on_macos,
     )
     .await
@@ -3685,6 +3685,54 @@ mod tests {
                 app_full_disk_access: MacosPermissionState::Granted,
             })
         );
+
+        // Compile/borrow-check guard for `Fn` capture & multi-call reuse on non-macOS hosts:
+        // capturing a Copy unit verifier into the `Fn` closure across two candidates must work.
+        #[derive(Clone, Copy)]
+        struct CopyDummyVerifier;
+        impl AsyncMacosAppVerifier for CopyDummyVerifier {
+            fn verify_codesign<'a>(
+                &'a self,
+                _canonical_app_path: &'a Path,
+                _expected_team_id: &'a str,
+                _expected_designated_requirement: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let copy_verifier = CopyDummyVerifier;
+        let canonical_app2_for_copy = std::fs::canonicalize(&app2).unwrap();
+        let copy_dual_ok = probe_macos_aidesk_ui_permission_readiness_with(
+            true,
+            &user_home,
+            uid,
+            true,
+            99999,
+            110_000,
+            &both_candidates,
+            move |p| {
+                let v = copy_verifier;
+                async move { verify_macos_app_bundle_async(&p, &v).await }
+            },
+            move |pid, got_uid, exec| {
+                let canonical_app2 = canonical_app2_for_copy.clone();
+                async move {
+                    let exec2_cand = canonical_app2
+                        .join("Contents")
+                        .join("MacOS")
+                        .join(MACOS_AIDESK_EXECUTABLE);
+                    pid == 45261
+                        && got_uid == uid
+                        && parse_ps_aidesk_ui_process_match(
+                            &format!("  {uid} {} --aidesk-background", exec2_cand.display()),
+                            uid,
+                            &exec,
+                        )
+                }
+            },
+        )
+        .await;
+        assert_eq!(copy_dual_ok, dual_ok);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
