@@ -2,9 +2,14 @@
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { act, cleanup, render } from '@testing-library/preact';
+import { act, cleanup, fireEvent, render } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { REMOTE_DESKTOP_ACCESS_MODE, REMOTE_DESKTOP_STATE } from '@shared/remote-desktop.js';
+import {
+  clearRemoteDesktopBrowserDiagnostics,
+  readRemoteDesktopBrowserDiagnostics,
+  REMOTE_DESKTOP_BROWSER_DIAGNOSTIC_EVENT,
+} from '../src/remote-desktop-browser-diagnostics.js';
 import type { RemoteDesktopSnapshot } from '../src/remote-desktop-client.js';
 import type {
   RemoteDesktopConnectionManager,
@@ -576,5 +581,253 @@ describe('remote desktop iOS minimize/restore and reconnect video recovery', () 
       document.dispatchEvent(new Event('visibilitychange'));
     });
     expect(retry).toHaveBeenCalledTimes(2);
+  });
+
+  it('records video_error with videoErrorCode, remounts <video> up to 3 times per streamGeneration while track is live, and resets budget on rVFC frame or generation advance', () => {
+    const serverId = 'host-video-error-1';
+    clearRemoteDesktopBrowserDiagnostics(serverId);
+    const playMock = vi.fn(async () => undefined);
+    HTMLMediaElement.prototype.play = playMock;
+
+    const { stream: stream1, track: track1 } = makeMediaStream('live');
+    const { manager, pushSnapshot } = createFakeConnectionManager(makeSnapshot({
+      stream: stream1,
+      streamGeneration: 1,
+    }));
+
+    const view = render(
+      <RemoteDesktopPanel
+        machine={makeMachine(serverId)}
+        connectionManager={manager}
+        embedded
+        active
+        visible
+        inputActive
+        onClose={vi.fn()}
+      />,
+    );
+
+    const dispatchMediaError = (video: HTMLVideoElement, code: number) => {
+      Object.defineProperty(video, 'error', { configurable: true, value: { code } });
+      act(() => {
+        video.dispatchEvent(new Event('error'));
+      });
+    };
+
+    // 3 consecutive MEDIA_ERR_DECODE (3) errors on live stream1 -> 3 bounded remounts after 150ms backoff.
+    let currentVideo = view.container.querySelector('video') as HTMLVideoElement;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const prevVideo = currentVideo;
+      dispatchMediaError(prevVideo, 3);
+      expect(view.container.querySelector('video')).toBe(prevVideo);
+      act(() => {
+        vi.advanceTimersByTime(150);
+      });
+      currentVideo = view.container.querySelector('video') as HTMLVideoElement;
+      expect(currentVideo).not.toBe(prevVideo);
+      expect(currentVideo.srcObject).toBe(stream1);
+    }
+
+    // 4th error in the same generation without any presented frame -> records diagnostic, MUST NOT remount-loop.
+    const cappedVideo = currentVideo;
+    dispatchMediaError(cappedVideo, 3);
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(view.container.querySelector('video')).toBe(cappedVideo);
+
+    const errorDiagnostics = readRemoteDesktopBrowserDiagnostics(serverId)
+      .filter((entry) => entry.type === REMOTE_DESKTOP_BROWSER_DIAGNOSTIC_EVENT.VIDEO_ERROR);
+    expect(errorDiagnostics).toHaveLength(4);
+    expect(errorDiagnostics.every((entry) => entry.videoErrorCode === 3)).toBe(true);
+
+    // Advancing streamGeneration resets the error recovery cap for the new generation.
+    const { stream: stream2 } = makeMediaStream('live');
+    act(() => {
+      pushSnapshot({ stream: stream2, streamGeneration: 2 });
+    });
+    const gen2Video = view.container.querySelector('video') as HTMLVideoElement;
+    expect(gen2Video).not.toBe(cappedVideo);
+    dispatchMediaError(gen2Video, 3);
+    act(() => {
+      vi.advanceTimersByTime(150);
+    });
+    expect(view.container.querySelector('video')).not.toBe(gen2Video);
+
+    // Ended video track: error event MUST NOT remount.
+    (track1 as { readyState: MediaStreamTrackState }).readyState = 'ended';
+    const { stream: endedStream } = makeMediaStream('ended');
+    act(() => {
+      pushSnapshot({ stream: endedStream, streamGeneration: 3 });
+    });
+    const endedVideo = view.container.querySelector('video') as HTMLVideoElement;
+    dispatchMediaError(endedVideo, 3);
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(view.container.querySelector('video')).toBe(endedVideo);
+    clearRemoteDesktopBrowserDiagnostics(serverId);
+  });
+
+  it('resets errored <video> recovery counter when rVFC presents a frame and recovers errored <audio> on unmute while pausing on mute', async () => {
+    const serverId = 'host-video-rvfc-audio-error';
+    clearRemoteDesktopBrowserDiagnostics(serverId);
+    localStorage.clear();
+    HTMLMediaElement.prototype.play = vi.fn(async () => undefined);
+
+    let pendingRvfc: VideoFrameRequestCallback | null = null;
+    const origRvfc = HTMLVideoElement.prototype.requestVideoFrameCallback;
+    HTMLVideoElement.prototype.requestVideoFrameCallback = vi.fn(function (
+      this: HTMLVideoElement,
+      cb: VideoFrameRequestCallback,
+    ) {
+      pendingRvfc = cb;
+      Object.defineProperty(this, 'videoWidth', { configurable: true, value: 1280 });
+      Object.defineProperty(this, 'videoHeight', { configurable: true, value: 720 });
+      return 1;
+    });
+
+    try {
+      const { stream: videoStream } = makeMediaStream('live');
+      const audioStream = { id: 'audio-only-1' } as unknown as MediaStream;
+      const setAudioEnabled = vi.fn();
+      const { manager } = createFakeConnectionManager(makeSnapshot({
+        stream: videoStream,
+        audioStream,
+        streamGeneration: 1,
+      }));
+      const presentation = manager.presentation({} as never) as unknown as {
+        setAudioEnabled?: (enabled: boolean) => void;
+      };
+      presentation.setAudioEnabled = setAudioEnabled;
+
+      const view = render(
+        <RemoteDesktopPanel
+          machine={makeMachine(serverId)}
+          connectionManager={manager}
+          embedded
+          active
+          visible
+          inputActive
+          onClose={vi.fn()}
+        />,
+      );
+
+      const triggerErrorAndRemount = () => {
+        const video = view.container.querySelector('video') as HTMLVideoElement;
+        Object.defineProperty(video, 'error', { configurable: true, value: { code: 3 } });
+        act(() => {
+          video.dispatchEvent(new Event('error'));
+          vi.advanceTimersByTime(150);
+        });
+        return view.container.querySelector('video') as HTMLVideoElement;
+      };
+
+      // Use all 3 retries, presenting a frame via rVFC after the 2nd remount to reset the budget.
+      const v1 = view.container.querySelector('video') as HTMLVideoElement;
+      const v2 = triggerErrorAndRemount();
+      expect(v2).not.toBe(v1);
+      const v3 = triggerErrorAndRemount();
+      expect(v3).not.toBe(v2);
+
+      // Present a frame on v3 -> resets error recovery count to 0.
+      expect(pendingRvfc).not.toBeNull();
+      act(() => {
+        pendingRvfc?.(250, { mediaTime: 0.25, presentedFrames: 5 } as VideoFrameCallbackMetadata);
+      });
+
+      // Now 3 more errors can still recover before hitting the cap again.
+      const v4 = triggerErrorAndRemount();
+      expect(v4).not.toBe(v3);
+      const v5 = triggerErrorAndRemount();
+      expect(v5).not.toBe(v4);
+      const v6 = triggerErrorAndRemount();
+      expect(v6).not.toBe(v5);
+
+      // 4th consecutive error after last presented frame hits cap and stops.
+      Object.defineProperty(v6, 'error', { configurable: true, value: { code: 3 } });
+      act(() => {
+        v6.dispatchEvent(new Event('error'));
+        vi.advanceTimersByTime(500);
+      });
+      expect(view.container.querySelector('video')).toBe(v6);
+
+      // <audio> mute pauses when not paused, and unmute / retryAudioPlay resets errored srcObject (null -> stream) BEFORE first play().
+      const audioEl = view.container.querySelector('audio') as HTMLAudioElement;
+      const audioTimeline: string[] = [];
+      let currentSrcObj: MediaProvider | null = audioEl.srcObject;
+      let audioErrorState: { code: number } | null = { code: 3 };
+      Object.defineProperty(audioEl, 'error', {
+        configurable: true,
+        get: () => audioErrorState,
+      });
+      Object.defineProperty(audioEl, 'srcObject', {
+        configurable: true,
+        get: () => currentSrcObj,
+        set: (value: MediaProvider | null) => {
+          audioTimeline.push(value === null ? 'srcObject:null' : 'srcObject:stream');
+          if (value === null) audioErrorState = null;
+          currentSrcObj = value;
+        },
+      });
+      const audioPlaySpy = vi.fn(async () => {
+        audioTimeline.push('play');
+      });
+      const audioPauseSpy = vi.fn(() => {
+        audioTimeline.push('pause');
+      });
+      Object.defineProperty(audioEl, 'play', { configurable: true, value: audioPlaySpy });
+      Object.defineProperty(audioEl, 'pause', { configurable: true, value: audioPauseSpy });
+      Object.defineProperty(audioEl, 'paused', { configurable: true, value: false });
+
+      const audioToggle = view.container.querySelector('.remote-desktop-audio-toggle') as HTMLButtonElement;
+      expect(audioToggle).not.toBeNull();
+
+      // Unmute via toggleAudio while audioEl.error is set -> synchronous gesture MUST clear srcObject=null -> re-attach audioStream BEFORE first play().
+      audioTimeline.length = 0;
+      await act(async () => {
+        fireEvent.click(audioToggle);
+        await Promise.resolve();
+      });
+      expect(audioEl.muted).toBe(false);
+      // Synchronous toggleAudio click clears errored srcObject (null -> stream) BEFORE first play();
+      // the post-render audio effect then also runs play() without re-clearing healthy srcObject.
+      expect(audioTimeline).toEqual(['srcObject:null', 'srcObject:stream', 'play', 'play']);
+
+      // Simulate autoplay block so retry button mounts, then error again and verify retryAudioPlay also clears srcObject=null -> audioStream BEFORE play().
+      Object.defineProperty(audioEl, 'play', {
+        configurable: true,
+        value: vi.fn(async () => {
+          audioTimeline.push('play-reject');
+          throw new DOMException('blocked', 'NotAllowedError');
+        }),
+      });
+      await act(async () => {
+        fireEvent.click(audioToggle); // mute while !paused -> pause()
+        await Promise.resolve();
+      });
+      expect(audioEl.muted).toBe(true);
+      expect(audioTimeline).toContain('pause');
+
+      await act(async () => {
+        fireEvent.click(audioToggle); // unmute -> rejected play mounts retry button
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const audioRetryBtn = view.container.querySelector('.remote-desktop-audio-retry') as HTMLButtonElement;
+      expect(audioRetryBtn).not.toBeNull();
+
+      audioErrorState = { code: 3 };
+      audioTimeline.length = 0;
+      Object.defineProperty(audioEl, 'play', { configurable: true, value: audioPlaySpy });
+      await act(async () => {
+        fireEvent.click(audioRetryBtn);
+        await Promise.resolve();
+      });
+      expect(audioTimeline).toEqual(['srcObject:null', 'srcObject:stream', 'play']);
+    } finally {
+      HTMLVideoElement.prototype.requestVideoFrameCallback = origRvfc;
+      clearRemoteDesktopBrowserDiagnostics(serverId);
+    }
   });
 });

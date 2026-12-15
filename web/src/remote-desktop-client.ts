@@ -274,18 +274,41 @@ function isOpen(channel: RTCDataChannel | null): channel is RTCDataChannel {
   return channel?.readyState === 'open';
 }
 
-function applyLowLatencyReceiverHints(receiver: RTCRtpReceiver | null | undefined): void {
+function applyLowLatencyReceiverHints(
+  receiver: RTCRtpReceiver | null | undefined,
+  kind: 'video' | 'audio' = 'video',
+): void {
   if (!receiver) return;
   const hintTarget = receiver as unknown as {
     jitterBufferTarget?: number | null;
     playoutDelayHint?: number | null;
   };
-  try {
-    hintTarget.jitterBufferTarget = 0;
-  } catch { /* unsupported browser or read-only */ }
+  if (kind === 'video') {
+    try {
+      hintTarget.jitterBufferTarget = 0;
+    } catch { /* unsupported browser or read-only */ }
+  }
   try {
     hintTarget.playoutDelayHint = 0;
   } catch { /* unsupported browser or read-only */ }
+}
+
+/**
+ * Isolate each track into its own single-track MediaStream so `<video muted>` never shares
+ * a combined worker stream that contains (or later gains) an audio track.
+ */
+function createSingleTrackMediaStream(
+  track: MediaStreamTrack,
+  fallbackStream: MediaStream | undefined,
+): MediaStream | null {
+  if (typeof MediaStream === 'function') {
+    try {
+      return new MediaStream([track]);
+    } catch {
+      // jsdom / unit tests may supply plain-object mock tracks rejected by native MediaStream().
+    }
+  }
+  return fallbackStream ?? null;
 }
 
 function shallowRecordEqual(a: object, b: object): boolean {
@@ -2083,23 +2106,20 @@ export class RemoteDesktopClient {
     }
     // Minimize jitter buffer delay on both W3C standard (Chrome 123+, Safari 18.4+,
     // Firefox, iOS WKWebView) and legacy Chromium hint so interactive control stays low-latency.
-    applyLowLatencyReceiverHints(transceiver.receiver);
+    applyLowLatencyReceiverHints(transceiver.receiver, 'video');
     const audioTransceiver = peer.addTransceiver('audio', { direction: 'recvonly' });
     const audioCapabilities = getCachedRtpReceiverCapabilities('audio');
     if (audioCapabilities) {
       applyOpusStereoReceiveCodecPreference(audioTransceiver, audioCapabilities.codecs);
     }
-    applyLowLatencyReceiverHints(audioTransceiver.receiver);
+    applyLowLatencyReceiverHints(audioTransceiver.receiver, 'audio');
     this.createDataChannels(peer);
     peer.addEventListener('track', (event) => {
-      applyLowLatencyReceiverHints(event.receiver);
       const track = event.track;
+      applyLowLatencyReceiverHints(event.receiver, track.kind === 'audio' ? 'audio' : 'video');
       if (track.kind === 'audio') {
         this.audioTrackCleanup?.();
-        const hasVideoInFirstStream = Boolean(event.streams[0]?.getVideoTracks?.().length);
-        const audioStream = hasVideoInFirstStream && typeof MediaStream === 'function'
-          ? new MediaStream([track])
-          : (event.streams[0] ?? (typeof MediaStream === 'function' ? new MediaStream([track]) : null));
+        const audioStream = createSingleTrackMediaStream(track, event.streams[0]);
         const onAudioEnded = () => {
           if (this.stopped || this.peer !== peer) return;
           if (this.snapshot.audioStream === audioStream) {
@@ -2139,7 +2159,7 @@ export class RemoteDesktopClient {
         track.removeEventListener('ended', onEnded);
       };
       recordTrackState(REMOTE_DESKTOP_BROWSER_DIAGNOSTIC_EVENT.TRACK);
-      const stream = event.streams[0] ?? new MediaStream([event.track]);
+      const stream = createSingleTrackMediaStream(track, event.streams[0]);
       this.publish({ stream });
     });
     peer.addEventListener('icecandidate', (event) => {

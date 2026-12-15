@@ -156,9 +156,11 @@ class FakePeer extends EventTarget {
   configuration: RTCConfiguration = {};
 
   lastTransceiverReceiver: { jitterBufferTarget?: number; playoutDelayHint?: number } = {};
+  transceiverReceiversByKind: Record<string, { jitterBufferTarget?: number; playoutDelayHint?: number }> = {};
 
-  addTransceiver(): RTCRtpTransceiver {
+  addTransceiver(kind = 'video'): RTCRtpTransceiver {
     this.lastTransceiverReceiver = {};
+    this.transceiverReceiversByKind[kind] = this.lastTransceiverReceiver;
     return {
       setCodecPreferences: vi.fn(),
       receiver: this.lastTransceiverReceiver,
@@ -395,8 +397,11 @@ describe('RemoteDesktopClient', () => {
     // Every frame the jitter buffer holds back is uniform added latency for a
     // desktop the operator is actively controlling live -- Chrome's default
     // favors smooth playback over that, which is backwards here.
-    expect(peer.lastTransceiverReceiver.jitterBufferTarget).toBe(0);
-    expect(peer.lastTransceiverReceiver.playoutDelayHint).toBe(0);
+    expect(peer.transceiverReceiversByKind.video?.jitterBufferTarget).toBe(0);
+    expect(peer.transceiverReceiversByKind.video?.playoutDelayHint).toBe(0);
+    // Audio receiver must NOT force jitterBufferTarget=0 (prevents NetEQ/CoreAudio underruns).
+    expect(peer.transceiverReceiversByKind.audio?.jitterBufferTarget).toBeUndefined();
+    expect(peer.transceiverReceiversByKind.audio?.playoutDelayHint).toBe(0);
     client.stop(REMOTE_DESKTOP_STOP_ORIGIN.USER_CLOSE);
   });
 
@@ -4822,7 +4827,7 @@ describe('remote desktop transport traffic', () => {
     client.stop(REMOTE_DESKTOP_STOP_ORIGIN.USER_CLOSE);
   });
 
-  it('sets jitterBufferTarget=0 and playoutDelayHint=0 on video, audio, and track event receivers without throwing on read-only receivers', async () => {
+  it('sets jitterBufferTarget=0 and playoutDelayHint=0 on video receivers while setting only playoutDelayHint=0 on audio receivers without throwing on read-only receivers', async () => {
     let socket!: FakeSocket;
     let peer!: FakePeer;
     const receivers: Array<Record<string, unknown>> = [];
@@ -4864,37 +4869,183 @@ describe('remote desktop transport traffic', () => {
       iceServers: [],
     });
     await vi.waitFor(() => expect(receivers).toHaveLength(2));
-    for (const receiver of receivers) {
-      expect(receiver.jitterBufferTarget).toBe(0);
-      expect(receiver.playoutDelayHint).toBe(0);
-    }
+    // Video transceiver gets both jitterBufferTarget=0 and playoutDelayHint=0.
+    expect(receivers[0]!.jitterBufferTarget).toBe(0);
+    expect(receivers[0]!.playoutDelayHint).toBe(0);
+    // Audio transceiver MUST NOT force jitterBufferTarget=0 (prevents NetEQ/CoreAudio underruns).
+    expect(receivers[1]!.jitterBufferTarget).toBeUndefined();
+    expect('jitterBufferTarget' in receivers[1]!).toBe(false);
+    expect(receivers[1]!.playoutDelayHint).toBe(0);
 
-    // Track event receiver also receives both hints; read-only throwing properties degrade silently.
-    const lateTrackReceiver: Record<string, unknown> = {};
+    // Track event receiver sets jitterBufferTarget=0 on video only; read-only receivers degrade silently.
+    const lateVideoReceiver: Record<string, unknown> = {};
     const videoTrack = new EventTarget() as unknown as MediaStreamTrack;
     Object.defineProperty(videoTrack, 'kind', { value: 'video' });
     Object.defineProperty(videoTrack, 'muted', { value: false });
     Object.defineProperty(videoTrack, 'readyState', { value: 'live' });
-    const fakeTrackEvent = Object.assign(new Event('track'), {
+    peer.dispatchEvent(Object.assign(new Event('track'), {
       track: videoTrack,
-      receiver: lateTrackReceiver,
+      receiver: lateVideoReceiver,
       streams: [{}],
-    });
-    peer.dispatchEvent(fakeTrackEvent);
-    expect(lateTrackReceiver.jitterBufferTarget).toBe(0);
-    expect(lateTrackReceiver.playoutDelayHint).toBe(0);
+    }));
+    expect(lateVideoReceiver.jitterBufferTarget).toBe(0);
+    expect(lateVideoReceiver.playoutDelayHint).toBe(0);
 
-    const frozenReceiver = Object.freeze({});
+    const lateAudioReceiver: Record<string, unknown> = {};
     const audioTrack = new EventTarget() as unknown as MediaStreamTrack;
     Object.defineProperty(audioTrack, 'kind', { value: 'audio' });
-    const frozenTrackEvent = Object.assign(new Event('track'), {
+    Object.defineProperty(audioTrack, 'muted', { value: false });
+    Object.defineProperty(audioTrack, 'readyState', { value: 'live' });
+    peer.dispatchEvent(Object.assign(new Event('track'), {
+      track: audioTrack,
+      receiver: lateAudioReceiver,
+      streams: [{}],
+    }));
+    expect(lateAudioReceiver.jitterBufferTarget).toBeUndefined();
+    expect('jitterBufferTarget' in lateAudioReceiver).toBe(false);
+    expect(lateAudioReceiver.playoutDelayHint).toBe(0);
+
+    const frozenReceiver = Object.freeze({});
+    expect(() => peer.dispatchEvent(Object.assign(new Event('track'), {
       track: audioTrack,
       receiver: frozenReceiver,
       streams: [{}],
-    });
-    expect(() => peer.dispatchEvent(frozenTrackEvent)).not.toThrow();
+    }))).not.toThrow();
 
     client.stop(REMOTE_DESKTOP_STOP_ORIGIN.USER_CLOSE);
+  });
+
+  it('isolates video and audio into single-track MediaStreams even when shared event.streams[0] mutates after video ontrack, with fallback for mock tracks', async () => {
+    const originalMediaStream = (globalThis as { MediaStream?: unknown }).MediaStream;
+    class FakeMediaStream {
+      private tracks: MediaStreamTrack[];
+      constructor(tracks: MediaStreamTrack[] = []) {
+        for (const t of tracks) {
+          if (!t || typeof t !== 'object' || !('addEventListener' in t) || !('isolatedNative' in t)) {
+            throw new TypeError('Invalid track');
+          }
+        }
+        this.tracks = [...tracks];
+      }
+      addTrack(track: MediaStreamTrack) {
+        this.tracks.push(track);
+      }
+      getTracks() {
+        return [...this.tracks];
+      }
+      getVideoTracks() {
+        return this.tracks.filter((t) => t.kind === 'video');
+      }
+      getAudioTracks() {
+        return this.tracks.filter((t) => t.kind === 'audio');
+      }
+    }
+    (globalThis as { MediaStream?: unknown }).MediaStream = FakeMediaStream;
+
+    try {
+      let socket!: FakeSocket;
+      let peer!: FakePeer;
+      const client = new RemoteDesktopClient('isolated-av-streams', {
+        onSnapshot: () => {},
+      }, {
+        fetchTicket: async () => 'ticket-av-iso',
+        createSocket: () => {
+          socket = new FakeSocket();
+          queueMicrotask(() => socket.open());
+          return socket as unknown as WebSocket;
+        },
+        createPeer: () => {
+          peer = new FakePeer();
+          return peer as unknown as RTCPeerConnection;
+        },
+      });
+
+      await client.start();
+      const start = JSON.parse(socket.sent[0]!) as { requestId: string };
+      socket.receive({
+        type: REMOTE_DESKTOP_MSG.AUTHORIZED,
+        requestId: start.requestId,
+        sessionId: 'session_av_iso_01',
+        capability: 'v'.repeat(43),
+        expiresAt: Date.now() + 60_000,
+        leaseExpiresAt: Date.now() + 15_000,
+        daemonGeneration: 1,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.VIEW,
+        inputEpoch: 0,
+        iceServers: [],
+      });
+      await vi.waitFor(() => expect(peer).toBeDefined());
+
+      const videoTrack = Object.assign(new EventTarget(), {
+        id: 'v-native',
+        kind: 'video',
+        muted: false,
+        readyState: 'live' as MediaStreamTrackState,
+        isolatedNative: true,
+      }) as unknown as MediaStreamTrack;
+      const audioTrack = Object.assign(new EventTarget(), {
+        id: 'a-native',
+        kind: 'audio',
+        muted: true,
+        readyState: 'live' as MediaStreamTrackState,
+        isolatedNative: true,
+      }) as unknown as MediaStreamTrack;
+
+      // Browser delivers video first on shared event.streams[0], then mutates that same MediaStream in place when audio arrives.
+      const sharedStream = new FakeMediaStream([videoTrack]);
+      peer.dispatchEvent(Object.assign(new Event('track'), {
+        track: videoTrack,
+        streams: [sharedStream],
+      }));
+      sharedStream.addTrack(audioTrack);
+      peer.dispatchEvent(Object.assign(new Event('track'), {
+        track: audioTrack,
+        streams: [sharedStream],
+      }));
+
+      const snapshotStream = client.current().stream as unknown as FakeMediaStream;
+      const snapshotAudioStream = client.current().audioStream as unknown as FakeMediaStream;
+      expect(snapshotStream).not.toBe(sharedStream);
+      expect(snapshotStream.getVideoTracks()).toEqual([videoTrack]);
+      expect(snapshotStream.getAudioTracks()).toEqual([]);
+      expect(snapshotAudioStream).not.toBe(sharedStream);
+      expect(snapshotAudioStream.getAudioTracks()).toEqual([audioTrack]);
+      expect(snapshotAudioStream.getVideoTracks()).toEqual([]);
+
+      // Empty streams[] (no-audio or streamless worker) also creates a valid isolated stream.
+      const videoTrack2 = Object.assign(new EventTarget(), {
+        id: 'v-native-2',
+        kind: 'video',
+        muted: false,
+        readyState: 'live' as MediaStreamTrackState,
+        isolatedNative: true,
+      }) as unknown as MediaStreamTrack;
+      peer.dispatchEvent(Object.assign(new Event('track'), {
+        track: videoTrack2,
+        streams: [],
+      }));
+      const streamlessVideo = client.current().stream as unknown as FakeMediaStream;
+      expect(streamlessVideo.getVideoTracks()).toEqual([videoTrack2]);
+      expect(streamlessVideo.getAudioTracks()).toEqual([]);
+
+      // Non-native mock track rejected by MediaStream() falls back cleanly to event.streams[0].
+      const plainVideoTrack = Object.assign(new EventTarget(), {
+        id: 'v-mock',
+        kind: 'video',
+        muted: false,
+        readyState: 'live' as MediaStreamTrackState,
+      }) as unknown as MediaStreamTrack;
+      const mockFallbackStream = { id: 'mock-fallback-stream' } as unknown as MediaStream;
+      peer.dispatchEvent(Object.assign(new Event('track'), {
+        track: plainVideoTrack,
+        streams: [mockFallbackStream],
+      }));
+      expect(client.current().stream).toBe(mockFallbackStream);
+
+      client.stop(REMOTE_DESKTOP_STOP_ORIGIN.USER_CLOSE);
+    } finally {
+      (globalThis as { MediaStream?: unknown }).MediaStream = originalMediaStream;
+    }
   });
 
   it('dispatches idle leading-edge pointerMove at 0ms, coalesces bursts cleanly, and flushes/orders button, click, and wheel events', async () => {

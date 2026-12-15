@@ -13,6 +13,7 @@ export const REMOTE_DESKTOP_BROWSER_DIAGNOSTIC_EVENT = {
   VIDEO_EMPTIED: 'video_emptied',
   VIDEO_PLAYING: 'video_playing',
   VIDEO_LOADED_DATA: 'video_loaded_data',
+  VIDEO_ERROR: 'video_error',
   VIDEO_FALLBACK_SHOWN: 'video_fallback_shown',
   VIDEO_FALLBACK_HIDDEN: 'video_fallback_hidden',
   VIDEO_FALLBACK_CLEARED: 'video_fallback_cleared',
@@ -45,6 +46,7 @@ export interface RemoteDesktopBrowserDiagnostic {
   videoCurrentTimeMs?: number;
   videoWidth?: number;
   videoHeight?: number;
+  videoErrorCode?: number;
   callbackNowMs?: number;
   mediaTimeMs?: number;
   presentedFrames?: number;

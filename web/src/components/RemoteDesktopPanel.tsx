@@ -252,6 +252,9 @@ type DesktopPointerMoveSource =
   | 'surface-mouse'
   | 'surface-pointer';
 
+const MAX_VIDEO_ERROR_RECOVERIES_PER_GENERATION = 3;
+const VIDEO_ERROR_RECOVERY_BACKOFF_MS = 150;
+
 const NOOP_QUICK_DATA: UseQuickDataResult = {
   data: EMPTY_QUICK_DATA,
   loaded: true,
@@ -928,6 +931,8 @@ export function RemoteDesktopPanel({
   const recoveryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const recoveryFrameCallbackRef = useRef<{ video: HTMLVideoElement; id: number } | null>(null);
   const surfaceRemountedForEpisodeRef = useRef(false);
+  const videoErrorRecoveryCountRef = useRef(0);
+  const videoErrorRecoveryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // Whether the chord the operator started with Command actually sent
   // anything. A browser keeps its own shortcuts (Command+T, Command+N,
   // Command+W): outside fullscreen the page is told Command went down and up
@@ -950,10 +955,18 @@ export function RemoteDesktopPanel({
   // release has nothing left to deliver.
   const translatedKeyCodesRef = useRef(new Set<string>());
 
+  const clearVideoErrorRecoveryTimer = useCallback(() => {
+    if (videoErrorRecoveryTimerRef.current !== null) {
+      clearTimeout(videoErrorRecoveryTimerRef.current);
+      videoErrorRecoveryTimerRef.current = null;
+    }
+  }, []);
+
   const recordVideoDiagnostic = useCallback((
     type: RemoteDesktopBrowserDiagnosticEvent,
     callbackNowMs?: number,
     metadata?: VideoFrameCallbackMetadata,
+    videoErrorCode?: number,
   ) => {
     const video = videoRef.current;
     recordRemoteDesktopBrowserDiagnostic(machine.serverId, {
@@ -965,6 +978,7 @@ export function RemoteDesktopPanel({
         : undefined,
       videoWidth: video?.videoWidth,
       videoHeight: video?.videoHeight,
+      ...(videoErrorCode === undefined ? {} : { videoErrorCode }),
       callbackNowMs: callbackNowMs === undefined ? undefined : Math.round(callbackNowMs),
       mediaTimeMs: metadata && Number.isFinite(metadata.mediaTime)
         ? Math.max(0, Math.round(metadata.mediaTime * 1_000))
@@ -977,6 +991,7 @@ export function RemoteDesktopPanel({
   }, [machine.serverId]);
 
   const clearCachedFrame = useCallback(() => {
+    clearVideoErrorRecoveryTimer();
     const canvas = lastFrameCanvasRef.current;
     const hadFrame = hasCachedFrameRef.current;
     if (canvas && hadFrame) {
@@ -995,10 +1010,13 @@ export function RemoteDesktopPanel({
     if (hadFrame) {
       recordVideoDiagnostic(REMOTE_DESKTOP_BROWSER_DIAGNOSTIC_EVENT.VIDEO_FALLBACK_CLEARED);
     }
-  }, [recordVideoDiagnostic]);
+  }, [clearVideoErrorRecoveryTimer, recordVideoDiagnostic]);
 
-  const showCachedFrame = useCallback((type: RemoteDesktopBrowserDiagnosticEvent) => {
-    recordVideoDiagnostic(type);
+  const showCachedFrame = useCallback((
+    type: RemoteDesktopBrowserDiagnosticEvent,
+    videoErrorCode?: number,
+  ) => {
+    recordVideoDiagnostic(type, undefined, undefined, videoErrorCode);
     if (!hasCachedFrameRef.current || mediaRecoveringRef.current) return;
     mediaRecoveringRef.current = true;
     setMediaRecovering(true);
@@ -1043,6 +1061,7 @@ export function RemoteDesktopPanel({
         metadata,
       );
     }
+    videoErrorRecoveryCountRef.current = 0;
     if (mediaRecoveringRef.current) {
       mediaRecoveringRef.current = false;
       setMediaRecovering(false);
@@ -1224,9 +1243,20 @@ export function RemoteDesktopPanel({
 
   const attemptAudioPlay = useCallback((
     el: HTMLAudioElement | null,
-    options?: { deferPreStreamAbort?: boolean },
+    options?: { deferPreStreamAbort?: boolean; stream?: MediaStream | null },
   ) => {
     if (!el || typeof el.play !== 'function') return;
+    const targetStream = options && 'stream' in options
+      ? (options.stream ?? null)
+      : ((el.srcObject as MediaStream | null) ?? null);
+    if (el.error) {
+      el.srcObject = null;
+      if (targetStream) {
+        el.srcObject = targetStream;
+      }
+    } else if (targetStream && el.srcObject !== targetStream) {
+      el.srcObject = targetStream;
+    }
     try {
       void Promise.resolve(el.play()).then(() => {
         setAudioBlocked(false);
@@ -1263,15 +1293,27 @@ export function RemoteDesktopPanel({
     const el = audioRef.current;
     if (!el) return;
     const nextStream = snapshot.audioStream ?? null;
-    if (el.srcObject !== nextStream) {
-      el.srcObject = nextStream;
+    const shouldMute = !audioEnabled || remoteVoiceOpen;
+    if (shouldMute) {
+      el.muted = true;
+      if (!el.paused) el.pause?.();
+      if (el.srcObject !== nextStream) {
+        el.srcObject = nextStream;
+      }
+      el.volume = Math.min(1, Math.max(0, audioVolume));
+      if (!nextStream) {
+        setAudioBlocked(false);
+      }
+      return;
     }
     el.volume = Math.min(1, Math.max(0, audioVolume));
-    const shouldMute = !audioEnabled || remoteVoiceOpen;
-    el.muted = shouldMute;
-    if (!shouldMute && nextStream) {
-      attemptAudioPlay(el);
-    } else if (!nextStream) {
+    el.muted = false;
+    if (nextStream) {
+      attemptAudioPlay(el, { stream: nextStream });
+    } else {
+      if (el.srcObject !== null) {
+        el.srcObject = null;
+      }
       setAudioBlocked(false);
     }
   }, [attemptAudioPlay, audioEnabled, audioVolume, remoteVoiceOpen, snapshot.audioStream]);
@@ -1617,8 +1659,11 @@ export function RemoteDesktopPanel({
     mediaStreamGenerationRef.current = streamGeneration ?? null;
     if (snapshot.stream === null) {
       retriedEndedStreamRef.current = null;
+      videoErrorRecoveryCountRef.current = 0;
+      clearVideoErrorRecoveryTimer();
     }
     if (generationAdvanced) {
+      videoErrorRecoveryCountRef.current = 0;
       clearCachedFrame();
       mediaPresentedRef.current = false;
       setMediaPresented(false);
@@ -1654,11 +1699,21 @@ export function RemoteDesktopPanel({
       track.removeEventListener('mute', onMute);
       track.removeEventListener('ended', onEnded);
     };
-  }, [clearCachedFrame, showCachedFrame, snapshot.stream, snapshot.streamGeneration, videoSurfaceKey]);
+  }, [clearCachedFrame, clearVideoErrorRecoveryTimer, showCachedFrame, snapshot.stream, snapshot.streamGeneration, videoSurfaceKey]);
 
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
+    let handledErrorForSurface = false;
+    const hasLiveVideoTrack = (stream: MediaStream | null): boolean => {
+      if (!stream) return false;
+      const tracks = typeof stream.getVideoTracks === 'function'
+        ? stream.getVideoTracks()
+        : [];
+      return tracks.length > 0
+        ? tracks.some((track) => track.readyState !== 'ended')
+        : typeof stream.getVideoTracks !== 'function';
+    };
     const onWaiting = () => showCachedFrame(REMOTE_DESKTOP_BROWSER_DIAGNOSTIC_EVENT.VIDEO_WAITING);
     const onStalled = () => showCachedFrame(REMOTE_DESKTOP_BROWSER_DIAGNOSTIC_EVENT.VIDEO_STALLED);
     const onEmptied = () => snapshot.stream
@@ -1667,17 +1722,57 @@ export function RemoteDesktopPanel({
     const onPlaying = () => recordVideoDiagnostic(
       REMOTE_DESKTOP_BROWSER_DIAGNOSTIC_EVENT.VIDEO_PLAYING,
     );
+    const onError = () => {
+      const errorCode = video.error?.code;
+      const stream = snapshot.stream;
+      if (stream) {
+        showCachedFrame(REMOTE_DESKTOP_BROWSER_DIAGNOSTIC_EVENT.VIDEO_ERROR, errorCode);
+      } else {
+        recordVideoDiagnostic(
+          REMOTE_DESKTOP_BROWSER_DIAGNOSTIC_EVENT.VIDEO_ERROR,
+          undefined,
+          undefined,
+          errorCode,
+        );
+      }
+      if (
+        handledErrorForSurface
+        || !hasLiveVideoTrack(stream)
+        || videoErrorRecoveryTimerRef.current !== null
+        || videoErrorRecoveryCountRef.current >= MAX_VIDEO_ERROR_RECOVERIES_PER_GENERATION
+      ) {
+        return;
+      }
+      handledErrorForSurface = true;
+      videoErrorRecoveryCountRef.current += 1;
+      const expectedStream = stream;
+      const expectedGeneration = mediaStreamGenerationRef.current;
+      videoErrorRecoveryTimerRef.current = setTimeout(() => {
+        videoErrorRecoveryTimerRef.current = null;
+        if (
+          snapshotStreamRef.current !== expectedStream
+          || mediaStreamGenerationRef.current !== expectedGeneration
+          || !hasLiveVideoTrack(expectedStream)
+        ) {
+          return;
+        }
+        setVideoSurfaceKey((current) => current + 1);
+      }, VIDEO_ERROR_RECOVERY_BACKOFF_MS);
+    };
     video.addEventListener('waiting', onWaiting);
     video.addEventListener('stalled', onStalled);
     video.addEventListener('emptied', onEmptied);
     video.addEventListener('playing', onPlaying);
+    video.addEventListener('error', onError);
     return () => {
+      clearVideoErrorRecoveryTimer();
       video.removeEventListener('waiting', onWaiting);
       video.removeEventListener('stalled', onStalled);
       video.removeEventListener('emptied', onEmptied);
       video.removeEventListener('playing', onPlaying);
+      video.removeEventListener('error', onError);
     };
-  }, [clearCachedFrame, recordVideoDiagnostic, showCachedFrame, snapshot.stream, videoSurfaceKey]);
+  }, [clearCachedFrame, clearVideoErrorRecoveryTimer, recordVideoDiagnostic, showCachedFrame, snapshot.stream, videoSurfaceKey]);
 
   useEffect(() => {
     if (snapshot.state === REMOTE_DESKTOP_STATE.STOPPING
@@ -3448,11 +3543,13 @@ export function RemoteDesktopPanel({
     const el = audioRef.current;
     if (el) {
       el.volume = Math.min(1, Math.max(0, audioVolume));
-      el.muted = !next || remoteVoiceOpen;
-      const stream = el.srcObject ?? snapshot.audioStream ?? null;
-      if (next && !remoteVoiceOpen) {
-        if (stream && el.srcObject !== stream) el.srcObject = stream;
-        attemptAudioPlay(el, { deferPreStreamAbort: !stream });
+      const shouldMute = !next || remoteVoiceOpen;
+      el.muted = shouldMute;
+      if (shouldMute) {
+        if (!el.paused) el.pause?.();
+      } else {
+        const stream = snapshot.audioStream ?? (el.srcObject as MediaStream | null) ?? null;
+        attemptAudioPlay(el, { deferPreStreamAbort: !stream, stream });
       }
     }
   };
@@ -3462,9 +3559,8 @@ export function RemoteDesktopPanel({
     if (!el || !audioEnabled || remoteVoiceOpen) return;
     el.volume = Math.min(1, Math.max(0, audioVolume));
     el.muted = false;
-    const stream = el.srcObject ?? snapshot.audioStream ?? null;
-    if (stream && el.srcObject !== stream) el.srcObject = stream;
-    attemptAudioPlay(el);
+    const stream = snapshot.audioStream ?? (el.srcObject as MediaStream | null) ?? null;
+    attemptAudioPlay(el, { stream });
   };
 
   const handleAudioVolumeChange = (nextRaw: number) => {
