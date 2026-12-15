@@ -1,7 +1,9 @@
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { renameSync, writeFileSync } from 'node:fs';
+import type * as https from 'node:https';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { c as createTar } from 'tar';
 import {
@@ -10,6 +12,7 @@ import {
 } from '../../src/capability/skill-acquisition.js';
 import { inventoryAgentSkillPackage } from '../../src/capability/agent-skill-package.js';
 import { scanAgentSkillPackage } from '../../src/capability/skill-scanner.js';
+import { makePinnedLookupFn } from '../../src/util/ssrf-ip.js';
 
 const validSkill = (name = 'safe-skill'): string => [
   '---',
@@ -249,7 +252,7 @@ describe('managed Agent Skill package admission', () => {
     expect(redirectFetch).toHaveBeenCalledTimes(1);
   });
 
-  it('permits Fake-IP DNS (198.18.0.0/15) for capability acquisition while blocking literal Fake-IP URLs and mixed private DNS', async () => {
+  it('permits Fake-IP DNS (198.18.0.0/15) through production https.request lookup (all:true & single, IPv4 & ::ffff:) while blocking literal Fake-IP URLs and mixed private DNS', async () => {
     const homeDir = await mkdtemp(join(tmpdir(), 'imcodes-skill-home-'));
     const source = await mkdtemp(join(tmpdir(), 'imcodes-skill-fakeip-'));
     const archive = join(tmpdir(), `imcodes-skill-fakeip-${Date.now()}.tgz`);
@@ -258,12 +261,103 @@ describe('managed Agent Skill package admission', () => {
     await createTar({ gzip: true, cwd: source, file: archive }, ['SKILL.md']);
     const bytes = await readFile(archive);
 
-    const acquired = await acquireSkillPackage({ kind: 'https_archive', url: 'https://codeload.github.com/acme/repo/tar.gz/HEAD' }, homeDir, {
-      fetchImpl: (async () => new Response(bytes, { status: 200 })) as typeof fetch,
-      resolveHost: async () => ['198.18.1.91'],
+    // Execute production fetchPinnedHttps (NO fetchImpl) and exercise options.lookup directly in both modes
+    for (const tc of [
+      { ip: '198.18.1.91', expectedFamily: 4 as const },
+      { ip: '::ffff:198.18.1.91', expectedFamily: 6 as const },
+    ]) {
+      const lookupChecks: Array<{ servername?: string; allRes: unknown; singleRes: [string, number | undefined] }> = [];
+      const httpsRequestImpl = ((
+        _url: URL | string,
+        opts: https.RequestOptions,
+        onRes?: (res: PassThrough & { statusCode?: number; statusMessage?: string; headers: Record<string, string> }) => void,
+      ) => {
+        const req = new PassThrough() as PassThrough & { destroy: (err?: Error) => void; end: () => void };
+        req.destroy = () => req;
+        req.end = () => {
+          const lookupFn = opts.lookup;
+          expect(typeof lookupFn).toBe('function');
+          let allRes: unknown;
+          lookupFn!('codeload.github.com', { all: true } as never, (err, res) => {
+            expect(err).toBeNull();
+            allRes = res;
+          });
+          let singleAddr = '';
+          let singleFam: number | undefined;
+          lookupFn!('codeload.github.com', {} as never, (err, addr, fam) => {
+            expect(err).toBeNull();
+            singleAddr = addr as unknown as string;
+            singleFam = fam;
+          });
+          let explicitFalseAddr = '';
+          let explicitFalseFam: number | undefined;
+          lookupFn!('codeload.github.com', { all: false } as never, (err, addr, fam) => {
+            expect(err).toBeNull();
+            explicitFalseAddr = addr as unknown as string;
+            explicitFalseFam = fam;
+          });
+          expect(explicitFalseAddr).toBe(singleAddr);
+          expect(explicitFalseFam).toBe(singleFam);
+          lookupChecks.push({
+            servername: (opts as https.RequestOptions & { servername?: string }).servername,
+            allRes,
+            singleRes: [singleAddr, singleFam],
+          });
+
+          queueMicrotask(() => {
+            const incoming = new PassThrough() as PassThrough & {
+              statusCode?: number;
+              statusMessage?: string;
+              headers: Record<string, string>;
+            };
+            incoming.statusCode = 200;
+            incoming.statusMessage = 'OK';
+            incoming.headers = { 'content-type': 'application/gzip' };
+            onRes?.(incoming);
+            incoming.end(bytes);
+          });
+        };
+        return req;
+      }) as unknown as typeof https.request;
+
+      const acquired = await acquireSkillPackage(
+        { kind: 'https_archive', url: 'https://codeload.github.com/acme/repo/tar.gz/HEAD' },
+        homeDir,
+        {
+          httpsRequestImpl,
+          resolveHost: async () => [tc.ip],
+        },
+      );
+      expect(acquired.inventory.frontMatter.name).toBe('fakeip-skill');
+      expect(lookupChecks).toEqual([
+        {
+          servername: 'codeload.github.com',
+          allRes: [{ address: tc.ip, family: tc.expectedFamily }],
+          singleRes: [tc.ip, tc.expectedFamily],
+        },
+      ]);
+      acquired.cleanup();
+    }
+
+    // Real node:https.request counterexample (neither fetchImpl nor httpsRequestImpl):
+    // Under Node >=20 autoSelectFamily=true, an unfixed lookup callback failed before connect with ERR_INVALID_IP_ADDRESS.
+    for (const ip of ['198.18.1.91', '::ffff:198.18.1.91']) {
+      try {
+        await acquireSkillPackage(
+          { kind: 'https_archive', url: 'https://fixture.example.test/skill.tgz' },
+          homeDir,
+          { resolveHost: async () => [ip], timeoutMs: 120 },
+        );
+      } catch (err) {
+        expect((err as { code?: string }).code).not.toBe('ERR_INVALID_IP_ADDRESS');
+      }
+    }
+
+    // Empty-address guard in shared makePinnedLookupFn
+    const emptyLookup = makePinnedLookupFn([]);
+    emptyLookup('fixture.example.test', { all: true } as never, (err) => {
+      expect(err).toBeInstanceOf(Error);
     });
-    expect(acquired.inventory.frontMatter.name).toBe('fakeip-skill');
-    acquired.cleanup();
 
     const mustNotFetch = (async () => { throw new Error('must not fetch'); }) as typeof fetch;
     for (const literalBad of ['https://198.18.0.1/skill.tgz', 'https://[::ffff:198.18.0.1]/skill.tgz']) {

@@ -1,3 +1,5 @@
+import type { LookupFunction } from 'node:net';
+
 /**
  * Shared SSRF IP classification utilities.
  *
@@ -131,4 +133,28 @@ export function isForbiddenDnsResolvedAddress(rawAddress: string): boolean {
   const addr = normalizeIpHost(rawAddress);
   if (!addr || (!parseIpv4Octets(addr) && !parseIpv6Groups(addr))) return true;
   return isForbiddenIpAddress(addr) && !isFakeIpBenchmarkAddress(addr);
+}
+
+export interface PinnedLookupAddress {
+  address: string;
+  family: 4 | 6;
+}
+
+/**
+ * Create a Node `net.LookupFunction` pinned to already-validated IP addresses.
+ * Supports both `{ all: true }` (Node autoSelectFamily default) and single-address callbacks.
+ */
+export function makePinnedLookupFn(addresses: readonly PinnedLookupAddress[]): LookupFunction {
+  return (_hostname, lookupOpts, cb) => {
+    const first = addresses[0];
+    if (!first) {
+      cb(new Error('pinned_lookup_empty'), '', 4);
+      return;
+    }
+    if (lookupOpts && typeof lookupOpts === 'object' && 'all' in lookupOpts && lookupOpts.all) {
+      cb(null, addresses.map((a) => ({ address: a.address, family: a.family })));
+      return;
+    }
+    cb(null, first.address, first.family);
+  };
 }

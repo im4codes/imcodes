@@ -12,7 +12,6 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { cp, lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
-import type * as net from 'node:net';
 import * as https from 'node:https';
 import { homedir } from 'node:os';
 import path, { basename, dirname, join, resolve } from 'node:path';
@@ -47,9 +46,11 @@ import {
   isFakeIpBenchmarkAddress,
   isForbiddenDnsResolvedAddress,
   isForbiddenIpAddress,
+  makePinnedLookupFn,
   normalizeIpHost as normalizeHost,
   parseIpv4Octets,
   parseIpv6Groups,
+  type PinnedLookupAddress,
 } from '../util/ssrf-ip.js';
 
 export { isFakeIpBenchmarkAddress, isForbiddenIpAddress };
@@ -68,10 +69,7 @@ const BLOCKED_METADATA_HOSTS = new Set([
   'fd00:ec2::254',
 ]);
 
-export interface ResolvedHostAddress {
-  address: string;
-  family: 4 | 6;
-}
+export type ResolvedHostAddress = PinnedLookupAddress;
 
 export type HostLookupFn = (hostname: string) => Promise<Array<{ address: string; family?: number }>>;
 export type HttpsRequestFn = typeof https.request;
@@ -418,17 +416,6 @@ export function buildGitHubArchiveCandidates(
       : `https://api.github.com/repos/${ownerEnc}/${repoEnc}/tarball`,
   );
   return candidates;
-}
-
-function makePinnedLookupFn(addresses: readonly ResolvedHostAddress[]): net.LookupFunction {
-  return (_hostname, lookupOpts, cb) => {
-    const first = addresses[0]!;
-    if (lookupOpts && typeof lookupOpts === 'object' && 'all' in lookupOpts && lookupOpts.all) {
-      cb(null, addresses.map((a) => ({ address: a.address, family: a.family })));
-      return;
-    }
-    cb(null, first.address, first.family);
-  };
 }
 
 function performPinnedHttpsRequest(

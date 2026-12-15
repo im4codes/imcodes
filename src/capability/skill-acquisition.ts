@@ -10,6 +10,7 @@ import { isCapabilityCredentialFreeHttpsUrl } from '../../shared/capability-mana
 import {
   isForbiddenDnsResolvedAddress,
   isForbiddenIpAddress,
+  makePinnedLookupFn,
   normalizeIpHost,
   parseIpv4Octets,
   parseIpv6Groups,
@@ -63,6 +64,7 @@ export function cleanupAbandonedCapabilityQuarantine(homeDir = homedir()): void 
 
 export interface SkillAcquisitionOptions {
   fetchImpl?: typeof fetch;
+  httpsRequestImpl?: typeof httpsRequest;
   timeoutMs?: number;
   maxRedirects?: number;
   resolveHost?: (hostname: string) => Promise<readonly string[]>;
@@ -196,17 +198,21 @@ async function assertPublicHttpsUrl(value: string, options: SkillAcquisitionOpti
 async function fetchPinnedHttps(
   target: PinnedHttpsTarget,
   init: RequestInit,
+  requestImpl: typeof httpsRequest = httpsRequest,
 ): Promise<Response> {
-  const address = target.addresses[0];
+  const rawAddress = target.addresses[0];
+  const address = rawAddress ? normalizeIpHost(rawAddress) : '';
   const family = isIP(address);
   if (!address || (family !== 4 && family !== 6)) throw new SkillAcquisitionError('invalid_source_path');
+  const pinnedLookup = makePinnedLookupFn([{ address, family }]);
+  const servername = normalizeIpHost(target.url.hostname);
   return new Promise<Response>((resolveResponse, rejectResponse) => {
     let settled = false;
-    const request = httpsRequest(target.url, {
+    const request = requestImpl(target.url, {
       method: 'GET',
       headers: init.headers as Record<string, string> | undefined,
-      servername: target.url.hostname,
-      lookup: (_hostname, _options, callback) => callback(null, address, family),
+      servername,
+      lookup: pinnedLookup,
     }, (incoming) => {
       settled = true;
       const headers = new Headers();
@@ -251,7 +257,7 @@ async function fetchBounded(
       const requestInit: RequestInit = { redirect: 'manual', signal: controller.signal, headers };
       const response = options.fetchImpl
         ? await options.fetchImpl(target.url, requestInit)
-        : await fetchPinnedHttps(target, requestInit);
+        : await fetchPinnedHttps(target, requestInit, options.httpsRequestImpl);
       if (response.status >= 300 && response.status < 400) {
         if (redirects >= (options.maxRedirects ?? DEFAULT_MAX_REDIRECTS)) throw new SkillAcquisitionError('source_redirect_invalid');
         const location = response.headers.get('location');
