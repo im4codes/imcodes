@@ -1443,6 +1443,29 @@ export function FileBrowser({
         if (!mountedRef.current) return;
 
         const fallbackNodeDownloadId = findNodeById(dataRef.current, filePath)?.downloadId;
+        const applyStreamPreviewUrl = (
+          activeServerId: string,
+          dlHandleId: string,
+          onUrl: (streamUrl: string) => void,
+        ) => {
+          void buildAttachmentDownloadUrl(activeServerId, dlHandleId, sessionName)
+            .then((streamUrl) => {
+              if (!mountedRef.current) return;
+              const stillActive = getActivePreviewCycle(filePath);
+              if (!stillActive || stillActive.cycleId !== pending.cycleId) return;
+              onUrl(streamUrl);
+            })
+            .catch((err) => {
+              if (!mountedRef.current) return;
+              const stillActive = getActivePreviewCycle(filePath);
+              if (!stillActive || stillActive.cycleId !== pending.cycleId) return;
+              finishPreviewError(
+                filePath,
+                isHttpFileRelayDisabledError(err) ? t('upload.http_file_relay_disabled') : t('file_browser.preview_error'),
+                dlHandleId,
+              );
+            });
+        };
 
         if (msg.status === 'error') {
           if (msg.error === FS_READ_ERROR_CODES.IS_DIRECTORY) {
@@ -1480,19 +1503,9 @@ export function FileBrowser({
             && !isForbiddenError
             && msg.error !== FS_READ_ERROR_CODES.FILE_TOO_LARGE
           ) {
-            void buildAttachmentDownloadUrl(serverId, errDlId, sessionName)
-              .then((streamUrl) => {
-                if (!mountedRef.current) return;
-                const stillActive = getActivePreviewCycle(filePath);
-                if (!stillActive || stillActive.cycleId !== pending.cycleId) return;
-                setPreview({ status: 'office', path: filePath, srcUrl: streamUrl, mimeType: officeErrorFallbackType, downloadId: errDlId, verified: false });
-              })
-              .catch(() => {
-                if (!mountedRef.current) return;
-                const stillActive = getActivePreviewCycle(filePath);
-                if (!stillActive || stillActive.cycleId !== pending.cycleId) return;
-                finishPreviewError(filePath, t('file_browser.preview_error'), errDlId);
-              });
+            applyStreamPreviewUrl(serverId, errDlId, (streamUrl) => {
+              setPreview({ status: 'office', path: filePath, srcUrl: streamUrl, mimeType: officeErrorFallbackType, downloadId: errDlId, verified: false });
+            });
             return;
           }
           const errKey = msg.error === FS_READ_ERROR_CODES.FILE_TOO_LARGE ? 'file_browser.preview_too_large'
@@ -1516,19 +1529,9 @@ export function FileBrowser({
           && serverId
         ) {
           const mimeType = (msg.mimeType as string | undefined) ?? videoType;
-          void buildAttachmentDownloadUrl(serverId, dlId, sessionName)
-            .then((streamUrl) => {
-              if (!mountedRef.current) return;
-              const stillActive = getActivePreviewCycle(filePath);
-              if (!stillActive || stillActive.cycleId !== pending.cycleId) return;
-              setPreview({ status: 'video', path: filePath, streamUrl, mimeType, downloadId: dlId });
-            })
-            .catch(() => {
-              if (!mountedRef.current) return;
-              const stillActive = getActivePreviewCycle(filePath);
-              if (!stillActive || stillActive.cycleId !== pending.cycleId) return;
-              finishPreviewError(filePath, t('file_browser.preview_error'), dlId);
-            });
+          applyStreamPreviewUrl(serverId, dlId, (streamUrl) => {
+            setPreview({ status: 'video', path: filePath, streamUrl, mimeType, downloadId: dlId });
+          });
           return;
         }
 
@@ -1540,19 +1543,9 @@ export function FileBrowser({
           && serverId
         ) {
           const mimeType = (msg.mimeType as string | undefined) ?? audioType;
-          void buildAttachmentDownloadUrl(serverId, dlId, sessionName)
-            .then((streamUrl) => {
-              if (!mountedRef.current) return;
-              const stillActive = getActivePreviewCycle(filePath);
-              if (!stillActive || stillActive.cycleId !== pending.cycleId) return;
-              setPreview({ status: 'audio', path: filePath, streamUrl, mimeType, downloadId: dlId });
-            })
-            .catch(() => {
-              if (!mountedRef.current) return;
-              const stillActive = getActivePreviewCycle(filePath);
-              if (!stillActive || stillActive.cycleId !== pending.cycleId) return;
-              finishPreviewError(filePath, t('file_browser.preview_error'), dlId);
-            });
+          applyStreamPreviewUrl(serverId, dlId, (streamUrl) => {
+            setPreview({ status: 'audio', path: filePath, streamUrl, mimeType, downloadId: dlId });
+          });
           return;
         }
 
@@ -1562,19 +1555,9 @@ export function FileBrowser({
         const officeType = pending.forceNativeText ? null : getAutoOfficePreviewType(filePath);
         if (officeType && (msg as { previewMode?: string }).previewMode === 'stream' && dlId && serverId) {
           const mimeType = (msg.mimeType as string | undefined) ?? officeType;
-          void buildAttachmentDownloadUrl(serverId, dlId, sessionName)
-            .then((streamUrl) => {
-              if (!mountedRef.current) return;
-              const stillActive = getActivePreviewCycle(filePath);
-              if (!stillActive || stillActive.cycleId !== pending.cycleId) return;
-              setPreview({ status: 'office', path: filePath, srcUrl: streamUrl, mimeType, downloadId: dlId, verified: true });
-            })
-            .catch(() => {
-              if (!mountedRef.current) return;
-              const stillActive = getActivePreviewCycle(filePath);
-              if (!stillActive || stillActive.cycleId !== pending.cycleId) return;
-              finishPreviewError(filePath, t('file_browser.preview_error'), dlId);
-            });
+          applyStreamPreviewUrl(serverId, dlId, (streamUrl) => {
+            setPreview({ status: 'office', path: filePath, srcUrl: streamUrl, mimeType, downloadId: dlId, verified: true });
+          });
           return;
         }
         if (officeType && serverId && typeof msg.content === 'string') {
@@ -1593,19 +1576,9 @@ export function FileBrowser({
           && dlId
           && serverId
         ) {
-          void buildAttachmentDownloadUrl(serverId, dlId, sessionName)
-            .then((streamUrl) => {
-              if (!mountedRef.current) return;
-              const stillActive = getActivePreviewCycle(filePath);
-              if (!stillActive || stillActive.cycleId !== pending.cycleId) return;
-              setPreview({ status: 'image', path: filePath, dataUrl: streamUrl, downloadId: dlId, settling: true });
-            })
-            .catch(() => {
-              if (!mountedRef.current) return;
-              const stillActive = getActivePreviewCycle(filePath);
-              if (!stillActive || stillActive.cycleId !== pending.cycleId) return;
-              finishPreviewError(filePath, t('file_browser.preview_error'), dlId);
-            });
+          applyStreamPreviewUrl(serverId, dlId, (streamUrl) => {
+            setPreview({ status: 'image', path: filePath, dataUrl: streamUrl, downloadId: dlId, settling: true });
+          });
           return;
         }
 

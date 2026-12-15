@@ -86,7 +86,7 @@ import type {
 } from '../ws-client.js';
 import type { FileChangeBatch, FileChangePatch } from '@shared/file-change.js';
 import { FS_READ_ERROR_CODES } from '@shared/fs-read-error-codes.js';
-import { isInsufficientCapacityError } from '../upload-error.js';
+import { isHttpFileRelayDisabledError, isInsufficientCapacityError } from '../upload-error.js';
 import { attachmentDisplayName, attachmentDownloadId, isAbsoluteAttachmentPath } from '../attachment-refs.js';
 import { useNowTicker } from '../hooks/useNowTicker.js';
 import { getDomRectToLayoutScale, UI_SCALE_EVENT } from '../ui-scale.js';
@@ -8910,7 +8910,7 @@ const AssistantBlock = memo(function AssistantBlock({
   );
 });
 
-function AttachmentDownloadButton({
+export function AttachmentDownloadButton({
   att,
   copyReference,
   badgePrefix,
@@ -8939,7 +8939,8 @@ function AttachmentDownloadButton({
 
   const handleError = (err: unknown) => {
     const msg = err instanceof Error ? err.message : String(err);
-    if (isInsufficientCapacityError(msg)) setError(t('upload.insufficient_capacity'));
+    if (isHttpFileRelayDisabledError(err)) setError(t('upload.http_file_relay_disabled'));
+    else if (isInsufficientCapacityError(msg)) setError(t('upload.insufficient_capacity'));
     else if (msg.includes('daemon_offline') || msg.includes('503')) setError(t('upload.daemon_offline'));
     else if (isPreviewHandleRefreshableFailure(err, isDirectFileTransferStaleHandleError)) setError(t('upload.download_expired'));
     else setError(t('upload.upload_failed'));

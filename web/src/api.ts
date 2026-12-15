@@ -4243,6 +4243,7 @@ async function uploadFileRequest(options: {
   sessionName?: string;
   destinationDirectory?: string;
 }): Promise<UploadFileRequestResult> {
+  assertHttpFileRelayEnabled();
   const form = new FormData();
   form.append(FILE_TRANSFER_RESUMABLE_UPLOAD_FIELD.FILE, options.file, options.wholeFile.name);
   if (options.clientUploadId) {
@@ -4526,6 +4527,7 @@ export async function streamAttachmentDownloadToWritable(
   for (;;) {
     const before = state.loadedBytes;
     try {
+      assertHttpFileRelayEnabled();
       await streamAttachmentDownloadAttempt(path, writable, state, signal, onProgress);
       return;
     } catch (error) {
@@ -4551,6 +4553,7 @@ async function streamAttachmentDownloadAttempt(
   onProgress: ((progress: AttachmentDownloadProgress) => void) | undefined,
 ): Promise<void> {
   throwIfDownloadAborted(signal);
+  assertHttpFileRelayEnabled();
   const resumeFrom = state.loadedBytes;
   let res: Response;
   try {
@@ -4662,6 +4665,16 @@ function isR2TerminalError(error: unknown, signal?: AbortSignal): boolean {
   return error instanceof Error && error.message.includes(FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN);
 }
 
+function resolveR2RelayDownloadPolicy(options?: {
+  preferRelay?: boolean;
+  skipR2Fallback?: boolean;
+}): { useR2: boolean; allowServerR2: boolean } {
+  if (options?.skipR2Fallback) return { useR2: false, allowServerR2: false };
+  const allowServerR2 = Boolean(options?.preferRelay || !isServerHttpFileRelayEnabled());
+  const useR2 = allowServerR2 ? isServerR2RelayEnabled() : isR2RelaySelected();
+  return { useR2, allowServerR2 };
+}
+
 export async function downloadAttachment(
   serverId: string,
   attachmentId: string,
@@ -4670,8 +4683,7 @@ export async function downloadAttachment(
   options?: { preferRelay?: boolean; skipR2Fallback?: boolean },
 ): Promise<void> {
   throwIfDownloadAborted(signal);
-  const useR2 = !options?.skipR2Fallback
-    && Boolean(options?.preferRelay ? isServerR2RelayEnabled() : isR2RelaySelected());
+  const { useR2, allowServerR2 } = resolveR2RelayDownloadPolicy(options);
   if (useR2) {
     let relayTransfer: string | undefined;
     let transferSignal: AbortSignal | undefined;
@@ -4688,7 +4700,7 @@ export async function downloadAttachment(
           transferSignal.addEventListener('abort', abortRelay, { once: true });
         }
         reportR2Preparation(relayTransfer, progress);
-      }, { allowServerR2: Boolean(options?.preferRelay) });
+      }, { allowServerR2 });
       if (r2Url) {
         await handoffR2Download(r2Url, relaySignal);
         if (relayTransfer) completeDownloadTransfer(relayTransfer, true);
@@ -4752,14 +4764,13 @@ export async function downloadAttachmentToCenter(
       return;
     }
     try {
-      const useR2 = !options?.skipR2Fallback
-        && Boolean(options?.preferRelay ? isServerR2RelayEnabled() : isR2RelaySelected());
+      const { useR2, allowServerR2 } = resolveR2RelayDownloadPolicy(options);
       if (useR2) {
         let r2Url: string | null = null;
         try {
           r2Url = await prepareR2AttachmentDownload(serverId, attachmentId, sessionName, signal, (progress) => {
             reportR2Preparation(transfer.id, progress, signal);
-          }, { allowServerR2: Boolean(options?.preferRelay) });
+          }, { allowServerR2 });
         } catch (prepErr) {
           if (isR2TerminalError(prepErr, signal) || isDownloadTransferPaused(transfer.id)) throw prepErr;
           r2Url = null;
@@ -5041,6 +5052,34 @@ export async function createControlledNodeInstallCommand(
 }
 
 export async function previewAttachment(serverId: string, attachmentId: string, sessionName?: string): Promise<void> {
+  if (!isServerHttpFileRelayEnabled() && isServerR2RelayEnabled()) {
+    let r2Url: string | null = null;
+    try {
+      r2Url = await prepareR2AttachmentDownload(serverId, attachmentId, sessionName, undefined, undefined, {
+        allowServerR2: true,
+      });
+    } catch (error) {
+      if (isR2TerminalError(error)) throw error;
+      r2Url = null;
+    }
+    if (r2Url) {
+      if (isNative()) {
+        await handoffR2Download(r2Url);
+        return;
+      }
+      const res = await fetch(r2Url, { credentials: 'omit' });
+      if (!res.ok) {
+        const body = await res.text().catch(() => '');
+        throw new ApiError(res.status, body);
+      }
+      const blob = await res.blob();
+      await openFetchedAttachment(blob, {
+        contentType: res.headers.get('content-type'),
+        contentDisposition: res.headers.get('content-disposition'),
+      }, attachmentId);
+      return;
+    }
+  }
   // The native shell hands the authenticated URL to the system browser (as downloadAttachment does): a blob: document opened in the app's
   // own WebView would belong to the app origin. The server's download headers (attachment/nosniff/sandbox CSP) apply there.
   if (isNative()) {

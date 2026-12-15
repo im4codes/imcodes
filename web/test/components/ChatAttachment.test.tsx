@@ -32,6 +32,8 @@ vi.mock('../../src/api.js', () => ({
 import { ChatView } from '../../src/components/ChatView.js';
 import type { TimelineEvent } from '../../src/ws-client.js';
 import { downloadAttachmentToCenter, previewAttachment } from '../../src/api.js';
+import { FILE_TRANSFER_HTTP_RELAY_ERROR } from '../../../shared/transport/file-transfer.js';
+import { httpFileRelayDisabledBody } from '../../src/upload-error.js';
 
 function makeEvent(overrides: Partial<TimelineEvent> & { type: string; payload: Record<string, unknown> }): TimelineEvent {
   return {
@@ -476,5 +478,38 @@ describe('ChatView attachment download', () => {
     await waitFor(() => expect(downloadAttachmentToCenter).toHaveBeenCalledWith(
       'srv-1', 'd75527e9c455adc3300dc90ac97c6e59', 'ScreenRecording_12-12-2026 04-32-07_1.mp4', 'deck_main', null,
     ));
+  });
+
+  it('surfaces localized http_file_relay_disabled on both attachment preview and download failures instead of upload_failed', async () => {
+    const disabledErr = Object.assign(new Error(`API 403: ${httpFileRelayDisabledBody()}`), {
+      status: 403,
+      body: httpFileRelayDisabledBody(),
+      code: FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED,
+    });
+    vi.mocked(previewAttachment).mockRejectedValueOnce(disabledErr);
+    vi.mocked(downloadAttachmentToCenter).mockRejectedValueOnce(disabledErr);
+
+    const events = [makeEvent({
+      type: 'user.message',
+      payload: {
+        text: 'report',
+        attachments: [{ id: 'upl_0123456789abcdef01234567', originalName: 'report.pdf', size: 1024 }],
+      },
+    })];
+
+    const { container } = render(<ChatView events={events} loading={false} serverId="srv-1" sessionId="deck_main" />);
+    const previewBtn = container.querySelector('.chat-attachment-row button:not(.chat-attachment-dl-btn)') as HTMLButtonElement;
+    const dlBtn = container.querySelector('.chat-attachment-dl-btn') as HTMLButtonElement;
+
+    // 1. Preview click failing with 403 http_file_relay_disabled shows localized disabled reason
+    fireEvent.click(previewBtn);
+    await waitFor(() => expect(container.querySelector('.chat-attachment-dl')?.textContent).toContain('http_file_relay_disabled'));
+    expect(container.querySelector('.chat-attachment-dl')?.textContent).not.toContain('upload_failed');
+
+    // 2. Download click failing with 403 http_file_relay_disabled shows localized disabled reason
+    fireEvent.click(dlBtn);
+    await waitFor(() => expect(downloadAttachmentToCenter).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(container.querySelector('.chat-attachment-dl')?.textContent).toContain('http_file_relay_disabled'));
+    expect(container.querySelector('.chat-attachment-dl')?.textContent).not.toContain('upload_failed');
   });
 });

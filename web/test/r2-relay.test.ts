@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FILE_RELAY_MODE, R2_RELAY_LIMITS, R2_RELAY_PHASE } from '@shared/r2-relay.js';
-import { FILE_TRANSFER_HTTP_RELAY_ERROR } from '@shared/transport/file-transfer.js';
+import {
+  FILE_TRANSFER_DOWNLOAD_RESUME,
+  FILE_TRANSFER_HTTP_RELAY_ERROR,
+  FILE_TRANSFER_RESUMABLE_UPLOAD,
+} from '@shared/transport/file-transfer.js';
 
 const capacitorState = vi.hoisted(() => ({
   isNative: false,
@@ -48,6 +52,7 @@ import {
   downloadAttachment,
   downloadAttachmentToCenter,
   buildAttachmentDownloadUrl,
+  previewAttachment,
   streamAttachmentDownloadToWritable,
   uploadFile,
 } from '../src/api.js';
@@ -1553,5 +1558,178 @@ describe('HTTP file relay toggle gating in api.ts and i18n error handling', () =
     const fakeErr = new Error(`API 403: ${FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED}`);
     expect(isHttpFileRelayDisabledError(fakeErr)).toBe(true);
     expect(localizeChatDownloadError(fakeErr, (key) => key)).toBe('upload.http_file_relay_disabled');
+  });
+
+  it('allows R2 fallback under default DIRECT preference when HTTP relay is disabled unless skipR2Fallback is set', async () => {
+    setServerHttpFileRelayEnabled(false);
+    setServerR2RelayEnabled(true);
+    saveFileRelayMode('user-a', FILE_RELAY_MODE.DIRECT);
+    expect(readFileRelayMode()).toBe(FILE_RELAY_MODE.DIRECT);
+
+    capacitorState.isNative = true;
+    capacitorState.platform = 'android';
+    capacitorState.pluginsAvailable = true;
+    const prevGlobalCap = (globalThis as { Capacitor?: unknown }).Capacitor;
+    (globalThis as { Capacitor?: unknown }).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      isPluginAvailable: () => true,
+    };
+    capacitorState.browserOpen.mockReset();
+
+    try {
+      const signedUrl = 'https://r2.example/direct-mode-fallback';
+      // 1. downloadAttachment without preferRelay/skipR2Fallback falls back to R2 once
+      fetchMock.mockResolvedValueOnce(new Response(`${JSON.stringify({ phase: R2_RELAY_PHASE.READY, url: signedUrl })}\n`));
+      await downloadAttachment('srv', 'att-direct');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls[0]?.[0]).toContain('/r2-relay/downloads/att-direct');
+      expect(capacitorState.browserOpen).toHaveBeenCalledWith({ url: signedUrl });
+
+      // 2. downloadAttachment with skipR2Fallback=true skips R2 and rejects 403 http_file_relay_disabled
+      fetchMock.mockReset();
+      await expect(downloadAttachment('srv', 'att-direct', undefined, undefined, { skipR2Fallback: true })).rejects.toMatchObject({
+        status: 403,
+        code: FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED,
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      // 3. downloadAttachment when R2 is unavailable (204) stops before /download-token
+      fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+      await expect(downloadAttachment('srv', 'att-direct')).rejects.toMatchObject({
+        status: 403,
+        code: FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED,
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls[0]?.[0]).toContain('/r2-relay/downloads/att-direct');
+
+      // 4. downloadAttachmentToCenter without destination uses R2 handoff once; skipR2Fallback skips R2
+      fetchMock.mockReset();
+      capacitorState.browserOpen.mockReset();
+      fetchMock.mockResolvedValueOnce(new Response(`${JSON.stringify({ phase: R2_RELAY_PHASE.READY, url: signedUrl })}\n`));
+      await downloadAttachmentToCenter('srv', 'att-center', 'center.txt', undefined, null);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls[0]?.[0]).toContain('/r2-relay/downloads/att-center');
+      expect(capacitorState.browserOpen).toHaveBeenCalledWith({ url: signedUrl });
+
+      fetchMock.mockReset();
+      await expect(
+        downloadAttachmentToCenter('srv', 'att-center', 'center.txt', undefined, null, { skipR2Fallback: true }),
+      ).rejects.toMatchObject({
+        status: 403,
+        code: FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED,
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      // 5. downloadAttachmentToCenter with { handle } streams R2 bytes cleanly; skipR2Fallback fails without HTTP /download
+      const write = vi.fn(async () => undefined);
+      const close = vi.fn(async () => undefined);
+      const createWritable = vi.fn(async () => ({ write, close, abort: vi.fn(async () => undefined) }));
+      fetchMock
+        .mockResolvedValueOnce(new Response(`${JSON.stringify({ phase: R2_RELAY_PHASE.READY, url: signedUrl })}\n`))
+        .mockResolvedValueOnce(new Response('r2-bytes', { status: 200 }));
+      await downloadAttachmentToCenter('srv', 'att-handle', 'saved.txt', undefined, {
+        handle: { createWritable } as unknown as FileSystemFileHandle,
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock.mock.calls[0]?.[0]).toContain('/r2-relay/downloads/att-handle');
+      expect(fetchMock.mock.calls[1]?.[0]).toBe(signedUrl);
+      expect(createWritable).toHaveBeenCalledTimes(1);
+      expect(write).toHaveBeenCalled();
+      expect(close).toHaveBeenCalledTimes(1);
+
+      fetchMock.mockReset();
+      const skippedWritable = vi.fn();
+      await expect(
+        downloadAttachmentToCenter('srv', 'att-handle', 'saved.txt', undefined, {
+          handle: { createWritable: skippedWritable } as unknown as FileSystemFileHandle,
+        }, { skipR2Fallback: true }),
+      ).rejects.toMatchObject({
+        status: 403,
+        code: FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED,
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(skippedWritable).not.toHaveBeenCalled();
+
+      // 6. previewAttachment falls back to R2 when HTTP relay is disabled and fails closed when R2 unavailable
+      fetchMock.mockReset();
+      capacitorState.browserOpen.mockReset();
+      fetchMock.mockResolvedValueOnce(new Response(`${JSON.stringify({ phase: R2_RELAY_PHASE.READY, url: signedUrl })}\n`));
+      await previewAttachment('srv', 'att-preview');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls[0]?.[0]).toContain('/r2-relay/downloads/att-preview');
+      expect(capacitorState.browserOpen).toHaveBeenCalledWith({ url: signedUrl });
+
+      fetchMock.mockReset();
+      setServerR2RelayEnabled(false);
+      await expect(previewAttachment('srv', 'att-preview')).rejects.toMatchObject({
+        status: 403,
+        code: FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED,
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      if (prevGlobalCap === undefined) delete (globalThis as { Capacitor?: unknown }).Capacitor;
+      else (globalThis as { Capacitor?: unknown }).Capacitor = prevGlobalCap;
+      capacitorState.isNative = false;
+      capacitorState.platform = 'web';
+      capacitorState.pluginsAvailable = false;
+      capacitorState.browserOpen.mockReset();
+    }
+  });
+
+  it('aborts multi-chunk upload and download retries immediately when /me disables HTTP relay mid-transfer', async () => {
+    setServerR2RelayEnabled(false);
+    setServerHttpFileRelayEnabled(true);
+
+    // 1. Chunked upload > 8 MiB: /me disables HTTP relay while chunk 0 is in flight
+    let xhrCalls = 0;
+    class Chunk0ThenDisableXhr {
+      upload = {};
+      status = 200;
+      responseText = JSON.stringify({
+        ok: true,
+        complete: false,
+        committedBytes: FILE_TRANSFER_RESUMABLE_UPLOAD.CHUNK_BYTES,
+      });
+      onload?: () => void;
+      open() { xhrCalls += 1; }
+      setRequestHeader() {}
+      send() {
+        setServerHttpFileRelayEnabled(false);
+        queueMicrotask(() => this.onload?.());
+      }
+      abort() {}
+    }
+    vi.stubGlobal('XMLHttpRequest', Chunk0ThenDisableXhr);
+    const bigBytes = new Uint8Array(FILE_TRANSFER_RESUMABLE_UPLOAD.CHUNK_BYTES + 1024);
+    const bigFile = new File([bigBytes], 'big.bin');
+    await expect(uploadFile('srv', bigFile, undefined, 'mid-transfer-up-1')).rejects.toMatchObject({
+      status: 403,
+      code: FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED,
+    });
+    expect(xhrCalls).toBe(1);
+
+    // 2. Download resume retry: /me disables HTTP relay during backoff after attempt 1 returns 503
+    vi.useFakeTimers();
+    try {
+      setServerHttpFileRelayEnabled(true);
+      fetchMock.mockResolvedValueOnce(new Response('busy', { status: 503 }));
+      const writeSpy = vi.fn(async () => undefined);
+      const pending = expect(
+        streamAttachmentDownloadToWritable('srv', 'att-mid-dl', { write: writeSpy }),
+      ).rejects.toMatchObject({
+        status: 403,
+        code: FILE_TRANSFER_HTTP_RELAY_ERROR.DISABLED,
+      });
+
+      await vi.advanceTimersByTimeAsync(100);
+      setServerHttpFileRelayEnabled(false);
+      await vi.advanceTimersByTimeAsync(FILE_TRANSFER_DOWNLOAD_RESUME.BACKOFF_MS[0] + 100);
+      await pending;
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(writeSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

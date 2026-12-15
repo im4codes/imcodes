@@ -104,6 +104,7 @@ import { resolvePreviewPath } from '../../src/components/ChatView.js';
 import type { WsClient, ServerMessage } from '../../src/ws-client.js';
 import { FS_READ_ERROR_CODES } from '../../../shared/fs-read-error-codes.js';
 import { FILE_TRANSFER_DIRECTORY_LIST_ERROR, FILE_TRANSFER_DIRECTORY_PATH } from '../../../shared/transport/file-transfer.js';
+import { setServerHttpFileRelayEnabled } from '../../src/r2-relay-preference.js';
 import {
   __resetDownloadTransfersForTests,
   getDownloadTransfers,
@@ -115,6 +116,7 @@ afterEach(() => {
   __resetDownloadTransfersForTests();
   __resetFileBrowserSharedChangesForTests();
   clearFileBrowserCache();
+  setServerHttpFileRelayEnabled(true);
   vi.useRealTimers();
   cleanup();
 });
@@ -1536,6 +1538,59 @@ describe('FileBrowser', () => {
     });
     await waitFor(() => expect(view.container.textContent).toContain('file_browser.preview_error'));
     expect(view.container.querySelector('img')).toBeNull();
+  });
+
+  it('surfaces upload.http_file_relay_disabled across all streamed FileBrowser preview paths when HTTP relay is disabled', async () => {
+    setServerHttpFileRelayEnabled(false);
+    const cases = [
+      {
+        name: 'clip.mp4',
+        msg: { status: 'ok', previewMode: 'stream', mimeType: 'video/mp4', downloadId: 'vid-handle' },
+      },
+      {
+        name: 'clip.mp3',
+        msg: { status: 'ok', previewMode: 'stream', mimeType: 'audio/mpeg', downloadId: 'aud-handle' },
+      },
+      {
+        name: 'report.docx',
+        msg: { status: 'ok', previewMode: 'stream', mimeType: MINIMAL_DOCX_MIME, downloadId: 'doc-handle' },
+      },
+      {
+        name: 'fallback.docx',
+        msg: { status: 'error', error: 'read_failed', downloadId: 'doc-err-handle' },
+      },
+      {
+        name: 'shot.png',
+        msg: { status: 'ok', previewMode: 'stream', mimeType: 'image/png', downloadId: 'img-handle' },
+      },
+    ];
+
+    try {
+      for (const item of cases) {
+        const { ws, respond, sendMsg } = makeWsFactory();
+        const view = render(
+          <FileBrowser ws={ws} mode="file-single" layout="panel" initialPath="/home/user" serverId="srv-1" onConfirm={vi.fn()} />,
+        );
+        await act(async () => { respond([{ name: item.name, isDir: false }], '/home/user'); });
+        await act(async () => { fireEvent.click(view.getByText(item.name)); });
+        await act(async () => {
+          sendMsg({
+            type: 'fs.read_response',
+            requestId: 'mock-read-id',
+            path: `/home/user/${item.name}`,
+            ...item.msg,
+          } as unknown as ServerMessage);
+        });
+        await waitFor(() => {
+          const errText = view.container.querySelector('.fb-preview-error')?.textContent ?? '';
+          expect(errText, `${item.name} error`).toContain('upload.http_file_relay_disabled');
+        });
+        expect(view.container.textContent, `${item.name} no generic preview_error`).not.toContain('file_browser.preview_error');
+        cleanup();
+      }
+    } finally {
+      setServerHttpFileRelayEnabled(true);
+    }
   });
 
   it('fails the streamed image preview explicitly when the URL errors (tsk_5rf R2)', async () => {
