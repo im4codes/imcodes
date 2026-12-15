@@ -338,6 +338,59 @@
       html.pro-unlocked .splash-scan {
         background: linear-gradient(90deg, transparent 10%, rgba(245, 196, 81, 0.22) 50%, transparent 90%);
       }
+
+      /* ── Light Splash Variant (strictly scoped to html[data-theme="light"]) ── */
+      html[data-theme="light"] {
+        --splash-bg: #f8fafc;
+      }
+      html[data-theme="light"] body {
+        background: #f8fafc;
+      }
+      html[data-theme="light"] #splash {
+        background:
+          radial-gradient(circle at 50% 44%, rgba(14, 165, 233, 0.1), rgba(16, 185, 129, 0.03) 34%, transparent 64%),
+          #f8fafc;
+      }
+      html[data-theme="light"] #splash::before {
+        background: repeating-linear-gradient(
+          0deg,
+          transparent,
+          transparent 2px,
+          rgba(15, 23, 42, 0.015) 2px,
+          rgba(15, 23, 42, 0.015) 4px
+        );
+      }
+      html[data-theme="light"] #splash::after {
+        background-image:
+          linear-gradient(rgba(15, 23, 42, 0.04) 1px, transparent 1px),
+          linear-gradient(90deg, rgba(15, 23, 42, 0.04) 1px, transparent 1px);
+      }
+      html[data-theme="light"] .splash-im {
+        color: #0f172a;
+        text-shadow: 0 0 18px rgba(37, 99, 235, 0.14);
+      }
+      html[data-theme="light"] .splash-dot {
+        color: #059669;
+        text-shadow: 0 0 12px rgba(5, 150, 105, 0.28);
+      }
+      html[data-theme="light"] .splash-codes {
+        color: #475569;
+      }
+      html[data-theme="light"] .splash-sub {
+        color: #64748b;
+      }
+      html[data-theme="light"] .splash-beam::after {
+        background: linear-gradient(90deg, transparent, #0284c7, #10b981, transparent);
+      }
+      html[data-theme="light"] .splash-scan {
+        background: linear-gradient(90deg, transparent 10%, rgba(2, 132, 199, 0.16) 50%, transparent 90%);
+      }
+      html[data-theme="light"] .splash-pro-pill {
+        border-color: rgba(180, 83, 9, 0.4);
+        background: linear-gradient(135deg, rgba(254, 243, 199, 0.96), rgba(253, 230, 138, 0.88));
+        color: #78350f;
+        box-shadow: 0 2px 10px rgba(180, 83, 9, 0.14);
+      }
     </style>
     <script>
       try {
@@ -353,6 +406,26 @@
           docElPro.classList.add('pro-unlocked');
           var themeMeta = document.querySelector('meta[name="theme-color"]');
           if (themeMeta) themeMeta.setAttribute('content', '#080b10');
+        }
+      } catch (e) {}
+      try {
+        var docElTheme = document.documentElement;
+        var savedTheme = null;
+        try {
+          if (window.localStorage) savedTheme = window.localStorage.getItem('imcodes_app_theme');
+        } catch (e) {}
+        var themeMode = (savedTheme === 'light' || savedTheme === 'dark' || savedTheme === 'system') ? savedTheme : 'system';
+        var sysPrefersLight = false;
+        try {
+          sysPrefersLight = !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
+        } catch (e) {}
+        var resolvedTheme = themeMode === 'light' ? 'light' : (themeMode === 'dark' ? 'dark' : (sysPrefersLight ? 'light' : 'dark'));
+        if (docElTheme && docElTheme.dataset) {
+          docElTheme.dataset.theme = resolvedTheme;
+        }
+        if (resolvedTheme === 'light') {
+          var lightThemeMeta = document.querySelector('meta[name="theme-color"]');
+          if (lightThemeMeta) lightThemeMeta.setAttribute('content', '#f8fafc');
         }
       } catch (e) {}
       try {

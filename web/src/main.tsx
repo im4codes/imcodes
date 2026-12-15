@@ -13,6 +13,7 @@ import {
 } from './pages/RemoteDesktopNativeStepUp.js';
 import { applyNativePlatformClasses, NATIVE_HOST_EVENT } from './native-platform.js';
 import { initGlobalFontScale } from './global-font.js';
+import { initAppTheme } from './theme.js';
 import { applyUiScale, initUiScale, readUiScale } from './ui-scale.js';
 import { installGlobalZoomedInputCaretFix } from './zoom-caret.js';
 import {
@@ -28,6 +29,7 @@ import { readMachineTerminalWindowParams } from './machine-terminal-window.js';
 import { hydrateStandaloneAuthFromStorage } from './standalone-auth.js';
 import { ensureRemoteDesktopAppManifestLink, installPwaInstallCapture } from './pwa-install.js';
 import './styles.css';
+import './styles-light.css';
 import 'katex/dist/katex.min.css';
 import './components/global-task-mode-brief.css';
 import './i18n/index.js';
@@ -54,6 +56,7 @@ marked.use({
 });
 
 applyNativePlatformClasses();
+initAppTheme();
 initGlobalFontScale();
 initUiScale();
 installGlobalZoomedInputCaretFix();

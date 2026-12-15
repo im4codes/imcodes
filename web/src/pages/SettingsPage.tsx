@@ -98,6 +98,7 @@ import {
   UI_SCALE_STEP,
   useUiScale,
 } from '../ui-scale.js';
+import { APP_THEME_MODE, useAppTheme } from '../theme.js';
 import {
   canOpenNativeTtsSettings,
   fetchServerTtsConfig,
@@ -218,6 +219,7 @@ export function SettingsPage({
   const currentLang = i18n?.language;
   const [globalFontDelta, setGlobalFontDelta] = useGlobalFontDelta();
   const [uiScale, setUiScale, defaultUiScale] = useUiScale();
+  const { mode: themeMode, setMode: setThemeMode } = useAppTheme();
   const autoDictatePref = usePref<boolean>(PREF_KEY_AUTO_DICTATE_ON_FOCUS, { parse: parseBooleanish });
   const autoDictateEnabled = autoDictatePref.value === true;
   const [ttsAutoRead, setTtsAutoRead] = useState<boolean>(() => getTtsAutoReadEnabled());
@@ -1084,6 +1086,48 @@ export function SettingsPage({
                   {t('settings.appearance_title', { defaultValue: 'Appearance' })}
                 </h2>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                    <div style={{ minWidth: 0, flex: '1 1 180px' }}>
+                      <div style={inlineLabelStyle}>{t('chat.font.themeLabel', { defaultValue: 'Theme' })}</div>
+                      <div style={{ color: '#94a3b8', fontSize: '12px', lineHeight: 1.45 }}>
+                        {t('settings.theme_desc', { defaultValue: 'Follows your device appearance by default, or locks the interface to Dark or Light mode.' })}
+                      </div>
+                    </div>
+                    <div
+                      class="settings-theme-switcher"
+                      role="group"
+                      aria-label={t('chat.font.themeLabel', { defaultValue: 'Theme' })}
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}
+                    >
+                      {([
+                        [APP_THEME_MODE.SYSTEM, t('chat.font.themeSystem', { defaultValue: 'System' })],
+                        [APP_THEME_MODE.DARK, t('chat.font.themeDark', { defaultValue: 'Dark' })],
+                        [APP_THEME_MODE.LIGHT, t('chat.font.themeLight', { defaultValue: 'Light' })],
+                      ] as const).map(([value, label]) => {
+                        const active = themeMode === value;
+                        return (
+                          <button
+                            key={value}
+                            type="button"
+                            class={`settings-btn-secondary settings-theme-btn${active ? ' is-active' : ''}`}
+                            data-testid={`settings-theme-${value}`}
+                            aria-pressed={active}
+                            onClick={() => setThemeMode(value)}
+                            style={{
+                              padding: '6px 10px',
+                              fontSize: '12px',
+                              fontWeight: active ? 700 : 500,
+                              borderColor: active ? '#38bdf8' : undefined,
+                              color: active ? '#f8fafc' : undefined,
+                              background: active ? 'rgba(56, 189, 248, 0.16)' : undefined,
+                            }}
+                          >
+                            {label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
                     <div style={{ minWidth: 0, flex: '1 1 180px' }}>
                       <div style={inlineLabelStyle}>{t('chat.font.uiScaleLabel', { defaultValue: 'UI scale' })}</div>

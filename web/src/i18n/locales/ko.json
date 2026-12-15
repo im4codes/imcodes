@@ -710,7 +710,11 @@
         "kaiti": "KaiTi",
         "fangsong": "FangSong",
         "microsoft-jhenghei": "Microsoft JhengHei"
-      }
+      },
+      "themeLabel": "테마",
+      "themeSystem": "시스템",
+      "themeDark": "다크",
+      "themeLight": "라이트"
     },
     "execution_clone_run": "실행 클론으로 현재 작업 실행",
     "execution_clone_run_with_template": "{{name}} 클론 {{count}}개로 현재 작업 병렬 실행",
@@ -3046,7 +3050,8 @@
     "accounts_heading": "로그인된 계정",
     "voice_input_title": "음성 입력",
     "auto_dictate_on_focus": "입력창 포커스 시 자동 받아쓰기",
-    "auto_dictate_on_focus_desc": "메시지 입력창을 탭하거나 클릭하면 인라인 받아쓰기를 자동으로 시작합니다."
+    "auto_dictate_on_focus_desc": "메시지 입력창을 탭하거나 클릭하면 인라인 받아쓰기를 자동으로 시작합니다.",
+    "theme_desc": "기본적으로 기기 화면 설정을 따르며, 다크 또는 라이트 모드로 고정할 수도 있습니다."
   },
   "capabilities": {
     "eyebrow": "이식 가능한 AI 기능",

@@ -710,7 +710,11 @@
         "kaiti": "KaiTi",
         "fangsong": "FangSong",
         "microsoft-jhenghei": "Microsoft JhengHei"
-      }
+      },
+      "themeLabel": "テーマ",
+      "themeSystem": "システム",
+      "themeDark": "ダーク",
+      "themeLight": "ライト"
     },
     "execution_clone_run": "実行クローンで現在のタスクを実行",
     "execution_clone_run_with_template": "{{name}} のクローン {{count}} 個で現在のタスクを並列実行",
@@ -3046,7 +3050,8 @@
     "accounts_heading": "サインイン中のアカウント",
     "voice_input_title": "音声入力",
     "auto_dictate_on_focus": "入力欄にフォーカス時に自動音声入力",
-    "auto_dictate_on_focus_desc": "メッセージ入力欄をタップまたはクリックすると、インライン音声入力を自動的に開始します。"
+    "auto_dictate_on_focus_desc": "メッセージ入力欄をタップまたはクリックすると、インライン音声入力を自動的に開始します。",
+    "theme_desc": "既定ではシステムの外観に従い、ダークまたはライトに固定することもできます。"
   },
   "capabilities": {
     "eyebrow": "ポータブル AI 機能",

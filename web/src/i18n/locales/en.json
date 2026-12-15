@@ -710,7 +710,11 @@
         "kaiti": "KaiTi",
         "fangsong": "FangSong",
         "microsoft-jhenghei": "Microsoft JhengHei"
-      }
+      },
+      "themeLabel": "Theme",
+      "themeSystem": "System",
+      "themeDark": "Dark",
+      "themeLight": "Light"
     },
     "execution_clone_run": "Run current task with execution clones",
     "execution_clone_run_with_template": "Run current task with {{count}} clone(s) of {{name}}",
@@ -3046,7 +3050,8 @@
     "accounts_heading": "Signed-in Accounts",
     "voice_input_title": "Voice Input",
     "auto_dictate_on_focus": "Auto-dictate when focusing input",
-    "auto_dictate_on_focus_desc": "Automatically start inline voice dictation when you tap or click the message input box."
+    "auto_dictate_on_focus_desc": "Automatically start inline voice dictation when you tap or click the message input box.",
+    "theme_desc": "Follows your device appearance by default, or locks the interface to Dark or Light mode."
   },
   "capabilities": {
     "eyebrow": "Portable AI capabilities",

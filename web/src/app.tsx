@@ -256,6 +256,21 @@ import { applyGlobalFontPrefs, DEFAULT_CHAT_FONT, useFontPrefs } from './compone
 import { UiScaleOnboardingCard } from './components/UiScaleOnboardingCard.js';
 import { applyGlobalFontDelta, useGlobalFontDelta } from './global-font.js';
 import {
+  APP_THEME_PREF_KEY,
+  normalizeAppThemeMode,
+  type AppThemeMode,
+} from '@shared/theme.js';
+import {
+  applyAppTheme,
+  getSystemPrefersLight,
+  readAppThemeMode,
+  resolveThemeMetaColor,
+  syncNativeStatusBar,
+  useAppTheme,
+  writeAppThemeMode,
+} from './theme.js';
+import { resolveAppTheme } from '@shared/theme.js';
+import {
   UI_SCALE_EVENT,
   UI_SCALE_PROMPT_EVENT,
   applyUiScale,
@@ -1509,7 +1524,8 @@ export function App() {
       document.documentElement.classList.remove('pro-unlocked');
       const themeColorMeta = document.querySelector('meta[name="theme-color"]');
       if (themeColorMeta) {
-        themeColorMeta.setAttribute('content', '#0a0e1a');
+        const resolved = resolveAppTheme(readAppThemeMode(), getSystemPrefersLight());
+        themeColorMeta.setAttribute('content', resolveThemeMetaColor(resolved, false));
       }
     }
   }, []);
@@ -1628,6 +1644,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   useEffect(() => {
     applyGlobalFontDelta(globalFontDelta);
   }, [globalFontDelta]);
+  const { mode: appThemeMode } = useAppTheme();
   const [uiScale] = useUiScale();
   useEffect(() => {
     applyUiScale(uiScale);
@@ -3502,10 +3519,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       authGeneration === authMutationGenerationRef.current
     );
     // Set status bar to match app background
-    import('@capacitor/status-bar').then(({ StatusBar, Style }) => {
-      StatusBar.setStyle({ style: Style.Dark });
-      StatusBar.setBackgroundColor({ color: '#080b10' });
-    }).catch(() => {});
+    syncNativeStatusBar(resolveAppTheme(readAppThemeMode(), getSystemPrefersLight()));
     // Start OTA update manager (checks for web bundle updates in background)
     import('./update-manager.js').then(async ({ initUpdateManager, getPendingOtaUpdateReady }) => {
       await initUpdateManager();
@@ -5959,6 +5973,28 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [newDevicePushPrompts, showErrorToast, trans]);
   const [newUserGuidePref, setNewUserGuidePref] = useSyncedPreference<NewUserGuidePref>('new_user_guide', DEFAULT_NEW_USER_GUIDE_PREF, 0);
   const [teamDiscussionGuidePref, setTeamDiscussionGuidePref] = useSyncedPreference<TeamDiscussionGuidePref>('team_discussion_guide', DEFAULT_TEAM_DISCUSSION_GUIDE_PREF, 0);
+  const [syncedAppTheme, setSyncedAppTheme, appThemeHydrated] = useSyncedPreference<AppThemeMode>(
+    APP_THEME_PREF_KEY,
+    readAppThemeMode(),
+    0,
+    serverPreferenceScope,
+  );
+  const lastSyncedAppThemeRef = useRef<AppThemeMode>(readAppThemeMode());
+  useEffect(() => {
+    if (!appThemeHydrated) return;
+    const normalized = normalizeAppThemeMode(syncedAppTheme);
+    if (normalized !== lastSyncedAppThemeRef.current) {
+      lastSyncedAppThemeRef.current = normalized;
+      writeAppThemeMode(normalized);
+    }
+  }, [appThemeHydrated, syncedAppTheme]);
+  useEffect(() => {
+    const normalized = normalizeAppThemeMode(appThemeMode);
+    lastSyncedAppThemeRef.current = normalized;
+    if (auth?.userId && normalizeAppThemeMode(syncedAppTheme) !== normalized) {
+      setSyncedAppTheme(normalized);
+    }
+  }, [appThemeMode, auth?.userId, setSyncedAppTheme, syncedAppTheme]);
   const [featureAnnouncementsPending, setFeatureAnnouncementsPending] = useState(true);
   const [showNewUserGuidePrompt, setShowNewUserGuidePrompt] = useState(false);
   const [showNewUserGuide, setShowNewUserGuide] = useState(false);
@@ -17346,10 +17382,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
     const root = document.documentElement;
     root.classList.toggle('pro-unlocked', proThemeUnlocked);
-    const themeColorMeta = document.querySelector('meta[name="theme-color"]');
-    if (themeColorMeta) {
-      themeColorMeta.setAttribute('content', proThemeUnlocked ? '#080b10' : '#0a0e1a');
-    }
+    applyAppTheme(readAppThemeMode(), proThemeUnlocked);
     try {
       window.localStorage.setItem('imcodes_pro_theme_unlocked', proThemeUnlocked ? '1' : '0');
     } catch {

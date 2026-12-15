@@ -710,7 +710,11 @@
         "kaiti": "KaiTi",
         "fangsong": "FangSong",
         "microsoft-jhenghei": "Microsoft JhengHei"
-      }
+      },
+      "themeLabel": "Tema",
+      "themeSystem": "Sistema",
+      "themeDark": "Oscuro",
+      "themeLight": "Claro"
     },
     "execution_clone_run": "Ejecutar la tarea actual con clones de ejecución",
     "execution_clone_run_with_template": "Ejecutar la tarea actual con {{count}} clon(es) de {{name}}",
@@ -3046,7 +3050,8 @@
     "accounts_heading": "Cuentas iniciadas",
     "voice_input_title": "Entrada de voz",
     "auto_dictate_on_focus": "Dictar automáticamente al enfocar el cuadro",
-    "auto_dictate_on_focus_desc": "Inicia automáticamente el dictado integrado al tocar o hacer clic en el cuadro de mensajes."
+    "auto_dictate_on_focus_desc": "Inicia automáticamente el dictado integrado al tocar o hacer clic en el cuadro de mensajes.",
+    "theme_desc": "Sigue la apariencia del dispositivo de forma predeterminada o fija la interfaz en modo oscuro o claro."
   },
   "capabilities": {
     "eyebrow": "Capacidades de IA portátiles",

@@ -31,6 +31,7 @@ import {
   UI_SCALE_STEP,
   useUiScale,
 } from '../ui-scale.js';
+import { APP_THEME_MODE, useAppTheme } from '../theme.js';
 
 export interface FontPrefs {
   family: string;
@@ -443,6 +444,7 @@ export function FontPrefsDropdown({ prefs, onChange, variant = 'default' }: Prop
   const [showAllSystemCJK, setShowAllSystemCJK] = useState(false);
   const [globalDelta, setGlobalDelta] = useGlobalFontDelta();
   const [uiScale, setUiScale, defaultUiScale] = useUiScale();
+  const { mode: themeMode, setMode: setThemeMode } = useAppTheme();
   const wrapRef = useRef<HTMLDivElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
   const latestPrefsRef = useRef(prefs);
@@ -603,6 +605,32 @@ export function FontPrefsDropdown({ prefs, onChange, variant = 'default' }: Prop
     cursor: 'pointer',
     padding: 0,
     lineHeight: 1,
+  } as const);
+
+  const themeGroupStyle = {
+    display: 'inline-grid',
+    gridTemplateColumns: 'repeat(3, minmax(0, auto))',
+    gap: 3,
+    background: 'rgba(255, 255, 255, 0.04)',
+    border: '1px solid rgba(255, 255, 255, 0.12)',
+    borderRadius: 7,
+    padding: 2,
+    flexShrink: 0,
+  } as const;
+
+  const themeButtonStyle = (active: boolean) => ({
+    height: 22,
+    border: 'none',
+    borderRadius: 5,
+    background: active ? 'rgba(255, 255, 255, 0.14)' : 'transparent',
+    color: active ? '#f8fafc' : '#94a3b8',
+    fontSize: 11,
+    fontWeight: active ? 700 : 600,
+    fontFamily: 'system-ui',
+    cursor: 'pointer',
+    padding: '0 7px',
+    lineHeight: 1,
+    whiteSpace: 'nowrap' as const,
   } as const);
 
   const utilityButtonStyle = {
@@ -818,6 +846,7 @@ export function FontPrefsDropdown({ prefs, onChange, variant = 'default' }: Prop
     <div ref={wrapRef} style={{ position: 'relative', display: 'inline-flex' }}>
       <button
         type="button"
+        class={`font-prefs-trigger${open ? ' is-open' : ''}`}
         aria-label="Aa"
         aria-expanded={open}
         aria-haspopup="dialog"
@@ -827,14 +856,45 @@ export function FontPrefsDropdown({ prefs, onChange, variant = 'default' }: Prop
         Aa
       </button>
       {open && (
-        <div ref={popRef} data-testid="font-prefs-popover" style={popStyle} role="dialog" aria-modal="false" aria-label={t('chat.font.dialogLabel', { defaultValue: 'Font' })}>
+        <div ref={popRef} class="font-prefs-popover" data-testid="font-prefs-popover" style={popStyle} role="dialog" aria-modal="false" aria-label={t('chat.font.dialogLabel', { defaultValue: 'Font' })}>
+          {/* Theme mode switcher: System (default) / Dark / Light */}
+          <div class="font-prefs-row" style={sizeRowStyle} role="group" aria-label={t('chat.font.themeLabel', { defaultValue: 'Theme' })}>
+            <span class="font-prefs-label" style={sizeRowLabelStyle}>{t('chat.font.themeLabel', { defaultValue: 'Theme' })}</span>
+            <div class="font-prefs-theme-group" style={themeGroupStyle}>
+              {([
+                [APP_THEME_MODE.SYSTEM, t('chat.font.themeSystem', { defaultValue: 'System' })],
+                [APP_THEME_MODE.DARK, t('chat.font.themeDark', { defaultValue: 'Dark' })],
+                [APP_THEME_MODE.LIGHT, t('chat.font.themeLight', { defaultValue: 'Light' })],
+              ] as const).map(([value, label]) => {
+                const active = themeMode === value;
+                return (
+                  <button
+                    key={value}
+                    type="button"
+                    class={`font-prefs-theme-btn${active ? ' is-active' : ''}`}
+                    data-testid={`theme-mode-${value}`}
+                    aria-pressed={active}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setThemeMode(value);
+                    }}
+                    style={themeButtonStyle(active)}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
           {/* Row 0 — whole-page UI scale (− 100% +), scales chrome, icons, cards, modals, and text uniformly. */}
-          <div style={sizeRowStyle} role="group" aria-label={t('chat.font.uiScaleLabel', { defaultValue: 'UI scale' })}>
-            <span style={sizeRowLabelStyle}>{t('chat.font.uiScaleLabel', { defaultValue: 'UI scale' })}</span>
+          <div class="font-prefs-row" style={sizeRowStyle} role="group" aria-label={t('chat.font.uiScaleLabel', { defaultValue: 'UI scale' })}>
+            <span class="font-prefs-label" style={sizeRowLabelStyle}>{t('chat.font.uiScaleLabel', { defaultValue: 'UI scale' })}</span>
             <div style={sizeControlsGroupStyle}>
               {uiScale !== defaultUiScale && (
                 <button
                   type="button"
+                  class="font-prefs-size-btn"
                   onClick={handleUiScaleResetClick}
                   data-testid="ui-scale-reset"
                   aria-label={t('chat.font.uiScaleReset', { defaultValue: 'Reset UI scale' })}
@@ -845,6 +905,7 @@ export function FontPrefsDropdown({ prefs, onChange, variant = 'default' }: Prop
               )}
               <button
                 type="button"
+                class="font-prefs-size-btn"
                 onClick={handleUiScaleClick(-UI_SCALE_STEP)}
                 disabled={uiScale <= MIN_UI_SCALE}
                 aria-label={t('chat.font.uiScaleDecrease', { defaultValue: 'Decrease UI scale' })}
@@ -852,11 +913,12 @@ export function FontPrefsDropdown({ prefs, onChange, variant = 'default' }: Prop
               >
                 −
               </button>
-              <div style={{ ...sizeReadoutStyle, minWidth: 38 }} data-testid="ui-scale-readout">
+              <div class="font-prefs-readout" style={{ ...sizeReadoutStyle, minWidth: 38 }} data-testid="ui-scale-readout">
                 {formatUiScale(uiScale)}
               </div>
               <button
                 type="button"
+                class="font-prefs-size-btn"
                 onClick={handleUiScaleClick(UI_SCALE_STEP)}
                 disabled={uiScale >= MAX_UI_SCALE}
                 aria-label={t('chat.font.uiScaleIncrease', { defaultValue: 'Increase UI scale' })}
@@ -867,11 +929,12 @@ export function FontPrefsDropdown({ prefs, onChange, variant = 'default' }: Prop
             </div>
           </div>
           {/* Row 1 — global UI font size delta (− 0 +), scales all app typography by ±1px per step. */}
-          <div style={sizeRowStyle} role="group" aria-label={t('chat.font.globalSizeLabel', { defaultValue: 'Global size' })}>
-            <span style={sizeRowLabelStyle}>{t('chat.font.globalSizeLabel', { defaultValue: 'Global size' })}</span>
+          <div class="font-prefs-row" style={sizeRowStyle} role="group" aria-label={t('chat.font.globalSizeLabel', { defaultValue: 'Global size' })}>
+            <span class="font-prefs-label" style={sizeRowLabelStyle}>{t('chat.font.globalSizeLabel', { defaultValue: 'Global size' })}</span>
             <div style={sizeControlsGroupStyle}>
               <button
                 type="button"
+                class="font-prefs-size-btn"
                 onClick={handleGlobalDeltaClick(-1)}
                 disabled={globalDelta <= MIN_GLOBAL_FONT_DELTA}
                 aria-label={t('chat.font.globalDecrease', { defaultValue: 'Decrease global font size' })}
@@ -879,11 +942,12 @@ export function FontPrefsDropdown({ prefs, onChange, variant = 'default' }: Prop
               >
                 −
               </button>
-              <div style={sizeReadoutStyle} data-testid="global-font-delta-readout">
+              <div class="font-prefs-readout" style={sizeReadoutStyle} data-testid="global-font-delta-readout">
                 {formatGlobalFontDelta(globalDelta)}
               </div>
               <button
                 type="button"
+                class="font-prefs-size-btn"
                 onClick={handleGlobalDeltaClick(1)}
                 disabled={globalDelta >= MAX_GLOBAL_FONT_DELTA}
                 aria-label={t('chat.font.globalIncrease', { defaultValue: 'Increase global font size' })}
@@ -894,11 +958,12 @@ export function FontPrefsDropdown({ prefs, onChange, variant = 'default' }: Prop
             </div>
           </div>
           {/* Row 2 — chat message font size adjuster (− current +). */}
-          <div style={sizeRowStyle} role="group" aria-label={t('chat.font.chatSizeLabel', { defaultValue: 'Chat size' })}>
-            <span style={sizeRowLabelStyle}>{t('chat.font.chatSizeLabel', { defaultValue: 'Chat size' })}</span>
+          <div class="font-prefs-row" style={sizeRowStyle} role="group" aria-label={t('chat.font.chatSizeLabel', { defaultValue: 'Chat size' })}>
+            <span class="font-prefs-label" style={sizeRowLabelStyle}>{t('chat.font.chatSizeLabel', { defaultValue: 'Chat size' })}</span>
             <div style={sizeControlsGroupStyle}>
               <button
                 type="button"
+                class="font-prefs-size-btn"
                 onClick={handleSizeClick(-1)}
                 disabled={prefs.size <= MIN_SIZE}
                 aria-label="−"
@@ -906,9 +971,10 @@ export function FontPrefsDropdown({ prefs, onChange, variant = 'default' }: Prop
               >
                 −
               </button>
-              <div style={sizeReadoutStyle} data-testid="chat-font-size-readout">{prefs.size}</div>
+              <div class="font-prefs-readout" style={sizeReadoutStyle} data-testid="chat-font-size-readout">{prefs.size}</div>
               <button
                 type="button"
+                class="font-prefs-size-btn"
                 onClick={handleSizeClick(1)}
                 disabled={prefs.size >= MAX_SIZE}
                 aria-label="+"
@@ -918,9 +984,10 @@ export function FontPrefsDropdown({ prefs, onChange, variant = 'default' }: Prop
               </button>
             </div>
           </div>
-          <div style={tabRowStyle} role="tablist" aria-label={t('chat.font.typeLabel', { defaultValue: 'Font type' })}>
+          <div class="font-prefs-tabs" style={tabRowStyle} role="tablist" aria-label={t('chat.font.typeLabel', { defaultValue: 'Font type' })}>
             <button
               type="button"
+              class={`font-prefs-tab${activeTab === 'code' ? ' is-active' : ''}`}
               role="tab"
               aria-selected={activeTab === 'code'}
               onClick={() => setActiveTab('code')}
@@ -930,6 +997,7 @@ export function FontPrefsDropdown({ prefs, onChange, variant = 'default' }: Prop
             </button>
             <button
               type="button"
+              class={`font-prefs-tab${activeTab === 'cjk' ? ' is-active' : ''}`}
               role="tab"
               aria-selected={activeTab === 'cjk'}
               onClick={() => setActiveTab('cjk')}
@@ -947,6 +1015,7 @@ export function FontPrefsDropdown({ prefs, onChange, variant = 'default' }: Prop
               an unmistakable dropdown affordance. */}
           <div style={selectWrapStyle}>
           <select
+            class="font-prefs-select"
             value={activeTab === 'code' ? codeSelectValue : cjkSelectValue}
             onInput={handleSelectChange}
             onChange={handleSelectChange}
@@ -1017,18 +1086,19 @@ export function FontPrefsDropdown({ prefs, onChange, variant = 'default' }: Prop
           {/* Custom dropdown chevron — `pointer-events: none` so taps fall
               through to the underlying <select>, opening the native picker
               on mobile and the dropdown on desktop. */}
-          <span style={chevronStyle} aria-hidden="true">▾</span>
+          <span class="font-prefs-chevron" style={chevronStyle} aria-hidden="true">▾</span>
           </div>
           {activeTab === 'cjk' && cjkPlatform && !showAllSystemCJK && (
             <button
               type="button"
+              class="font-prefs-utility-btn"
               style={utilityButtonStyle}
               onClick={() => setShowAllSystemCJK(true)}
             >
               {t('chat.font.allBuiltInCjk', { defaultValue: 'All built-in CJK fonts' })}
             </button>
           )}
-          <div style={previewStyle}>Aa 123 const text = "你好世界";</div>
+          <div class="font-prefs-preview" style={previewStyle}>Aa 123 const text = "你好世界";</div>
         </div>
       )}
     </div>

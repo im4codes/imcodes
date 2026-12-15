@@ -710,7 +710,11 @@
         "kaiti": "楷体",
         "fangsong": "仿宋",
         "microsoft-jhenghei": "微软正黑体"
-      }
+      },
+      "themeLabel": "主题",
+      "themeSystem": "跟随系统",
+      "themeDark": "深色",
+      "themeLight": "浅色"
     },
     "execution_clone_run": "用执行克隆运行当前任务",
     "execution_clone_run_with_template": "克隆 {{name}} ×{{count}} 并行执行当前任务",
@@ -3046,7 +3050,8 @@
     "accounts_heading": "已登录账号",
     "voice_input_title": "语音输入",
     "auto_dictate_on_focus": "点击输入框时自动听写",
-    "auto_dictate_on_focus_desc": "点击或轻触消息输入框时，自动直接开始行内语音听写。"
+    "auto_dictate_on_focus_desc": "点击或轻触消息输入框时，自动直接开始行内语音听写。",
+    "theme_desc": "默认跟随系统外观，也可手动锁定为深色或浅色模式。"
   },
   "capabilities": {
     "eyebrow": "跨 Agent 的 AI 能力",

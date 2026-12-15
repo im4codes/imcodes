@@ -1,0 +1,1898 @@
+/* ==========================================================================
+ * IM.codes — Global Light Mode (Round 1)
+ * Strictly scoped under `html[data-theme="light"]` so Dark Mode stays 100%
+ * untouched when unset or `html[data-theme="dark"]`.
+ * ========================================================================== */
+
+html[data-theme="light"] {
+  color-scheme: light;
+  --light-bg: #f4f6f9;
+  --light-bg-elevated: #ffffff;
+  --light-bg-subtle: #f8fafc;
+  --light-bg-muted: #eef2f6;
+  --light-bg-hover: #e2e8f0;
+  --light-bg-active: #e0f2fe;
+  --light-text: #0f172a;
+  --light-text-secondary: #334155;
+  --light-text-muted: #64748b;
+  --light-border: rgba(15, 23, 42, 0.13);
+  --light-border-soft: rgba(15, 23, 42, 0.08);
+  --light-border-strong: rgba(15, 23, 42, 0.22);
+  --light-shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --light-shadow-md: 0 8px 24px rgba(15, 23, 42, 0.09), 0 1px 3px rgba(15, 23, 42, 0.05);
+  --light-shadow-lg: 0 18px 42px rgba(15, 23, 42, 0.14), 0 4px 12px rgba(15, 23, 42, 0.06);
+
+  /* Override shared semantic chrome & status tokens */
+  --chrome-bg: #f4f6f9;
+  --chrome-panel: #ffffff;
+  --chrome-panel-2: #f8fafc;
+  --chrome-line: rgba(15, 23, 42, 0.14);
+  --chrome-line-soft: rgba(15, 23, 42, 0.08);
+  --nd-bg: #f4f6f9;
+  --nd-glass: linear-gradient(155deg, rgba(255, 255, 255, 0.96), rgba(248, 250, 252, 0.94));
+  --nd-glass-strong: linear-gradient(145deg, #ffffff, #f1f5f9 60%, #e2e8f0);
+  --nd-glass-edge: inset 0 0 0 1px rgba(15, 23, 42, 0.12), 0 1px 2px rgba(15, 23, 42, 0.05);
+  --nd-pill-selected: linear-gradient(160deg, #e0f2fe, #dbeafe);
+  --chrome-accent: #0284c7;
+  --chrome-accent-2: #059669;
+  --chrome-accent-3: #7c3aed;
+  --chrome-warm: #d97706;
+
+  --supervision-heartbeat-bg: #ffe4e6;
+  --supervision-heartbeat-border: rgba(225, 29, 72, 0.36);
+  --supervision-heartbeat-text: #9f1239;
+  --supervision-heartbeat-glow: rgba(225, 29, 72, 0.25);
+  --supervision-waiting-bg: #e0f2fe;
+  --supervision-waiting-border: rgba(2, 132, 199, 0.36);
+  --supervision-waiting-text: #075985;
+  --supervision-needs-input-bg: #fef3c7;
+  --supervision-needs-input-border: rgba(217, 119, 6, 0.42);
+  --supervision-needs-input-text: #92400e;
+  --supervision-idle-text: #475569;
+
+  --status-active-text: #0369a1;
+  --status-active-border: rgba(2, 132, 199, 0.34);
+  --status-active-bg: #e0f2fe;
+  --status-audit-text: #1d4ed8;
+  --status-audit-border: rgba(37, 99, 235, 0.36);
+  --status-audit-bg: #dbeafe;
+  --status-pass-text: #047857;
+  --status-pass-border: rgba(5, 150, 105, 0.38);
+  --status-rework-text: #b45309;
+  --status-rework-border: rgba(217, 119, 6, 0.42);
+  --status-done-text: #15803d;
+  --status-done-border: rgba(22, 163, 74, 0.34);
+  --status-done-bg: #dcfce7;
+  --status-cancelled-text: #b91c1c;
+  --status-cancelled-border: rgba(220, 38, 38, 0.34);
+
+  --chat-machine-chip-bg: #eef2f6;
+  --chat-machine-chip-border: rgba(15, 23, 42, 0.14);
+  --chat-machine-chip-color: #334155;
+}
+
+/* ── 1. Base Page, Scrollbars, Form Controls & Buttons ─────────────────── */
+html[data-theme="light"] body,
+html[data-theme="light"] #app {
+  background: var(--light-bg);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .layout,
+html[data-theme="light"] .main,
+html[data-theme="light"] .chat-main,
+html[data-theme="light"] .session-pane {
+  background: var(--light-bg-subtle);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .spinner {
+  border-color: rgba(15, 23, 42, 0.14);
+  border-top-color: #0284c7;
+}
+
+html[data-theme="light"] ::-webkit-scrollbar-thumb {
+  background: rgba(15, 23, 42, 0.22);
+}
+
+html[data-theme="light"] ::-webkit-scrollbar-thumb:hover {
+  background: rgba(15, 23, 42, 0.36);
+}
+
+html[data-theme="light"] .btn,
+html[data-theme="light"] .btn-secondary {
+  background: var(--light-bg-elevated);
+  color: var(--light-text);
+  border-color: var(--light-border);
+  box-shadow: var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .btn:hover:not(:disabled),
+html[data-theme="light"] .btn-secondary:hover:not(:disabled) {
+  background: var(--light-bg-muted);
+  border-color: var(--light-border-strong);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .btn-primary {
+  background: #0284c7;
+  border-color: #0284c7;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .btn-primary:hover:not(:disabled) {
+  background: #0369a1;
+  border-color: #0369a1;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .btn-danger {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.34);
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .btn-danger:hover:not(:disabled) {
+  background: #fee2e2;
+  border-color: rgba(220, 38, 38, 0.55);
+  color: #991b1b;
+}
+
+html[data-theme="light"] .btn-ghost {
+  background: transparent;
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .btn-ghost:hover:not(:disabled) {
+  background: var(--light-bg-muted);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .input,
+html[data-theme="light"] .btn-browse {
+  background: var(--light-bg-elevated);
+  color: var(--light-text);
+  border-color: var(--light-border);
+}
+
+html[data-theme="light"] .input::placeholder {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .input:focus {
+  border-color: #0284c7;
+  box-shadow: 0 0 0 3px rgba(2, 132, 199, 0.14);
+}
+
+html[data-theme="light"] .btn-browse:hover {
+  background: var(--light-bg-muted);
+  border-color: var(--light-border-strong);
+  color: var(--light-text);
+}
+
+/* ── 2. Auth, Server Setup, Dashboard & Settings ───────────────────────── */
+html[data-theme="light"] .login-page {
+  background:
+    radial-gradient(circle at 50% 10%, rgba(2, 132, 199, 0.07), transparent 48%),
+    radial-gradient(circle at 82% 84%, rgba(16, 185, 129, 0.06), transparent 44%),
+    #f1f5f9;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .login-page::before {
+  background-image:
+    linear-gradient(rgba(15, 23, 42, 0.04) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(15, 23, 42, 0.04) 1px, transparent 1px);
+}
+
+html[data-theme="light"] .login-card {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.13);
+  box-shadow: var(--light-shadow-lg);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .login-card::before {
+  background: linear-gradient(90deg, transparent, rgba(2, 132, 199, 0.25), transparent);
+}
+
+html[data-theme="light"] .login-card h1 {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .login-brand-logo {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.14);
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .login-subtitle {
+  background: #f1f5f9;
+  border-color: rgba(15, 23, 42, 0.10);
+  color: #475569;
+  box-shadow: none;
+}
+
+html[data-theme="light"] .form-group label {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .form-group input,
+html[data-theme="light"] .form-group select,
+html[data-theme="light"] .form-group textarea {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.18);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .form-group input:focus,
+html[data-theme="light"] .form-group select:focus,
+html[data-theme="light"] .form-group textarea:focus {
+  border-color: #0284c7;
+  box-shadow: 0 0 0 3px rgba(2, 132, 199, 0.14);
+}
+
+html[data-theme="light"] .server-setup-header h1 {
+  background: linear-gradient(90deg, #0f172a 10%, #0284c7 65%, #059669 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+html[data-theme="light"] .server-setup-subtitle {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .server-setup-banner.is-error {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.35);
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .server-setup-banner.is-warning {
+  background: #fffbeb;
+  border-color: rgba(217, 119, 6, 0.38);
+  color: #92400e;
+}
+
+html[data-theme="light"] .server-setup-item {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+  box-shadow: var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .server-setup-item:hover:not(.is-dimmed) {
+  background: #eef2f6;
+  border-color: rgba(2, 132, 199, 0.36);
+}
+
+html[data-theme="light"] .dashboard-page,
+html[data-theme="light"] .settings-page-root {
+  background: var(--light-bg);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .dashboard-header,
+html[data-theme="light"] .settings-page-header {
+  background: var(--light-bg-elevated);
+  border-bottom-color: var(--light-border);
+  box-shadow: var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .dashboard-title,
+html[data-theme="light"] .dashboard-card-title,
+html[data-theme="light"] .settings-page-title,
+html[data-theme="light"] .settings-card-heading {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .dashboard-subtitle,
+html[data-theme="light"] .dashboard-card-subtitle,
+html[data-theme="light"] .dashboard-muted,
+html[data-theme="light"] .dashboard-empty {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .dashboard-card,
+html[data-theme="light"] .settings-card {
+  background: var(--light-bg-elevated);
+  border-color: var(--light-border);
+  box-shadow: var(--light-shadow-sm);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .dashboard-tab {
+  color: var(--light-text-secondary);
+  background: transparent;
+  border-color: var(--light-border);
+}
+
+html[data-theme="light"] .dashboard-tab.active,
+html[data-theme="light"] .dashboard-tab[aria-selected="true"] {
+  background: var(--light-bg-active);
+  color: #0369a1;
+  border-color: rgba(2, 132, 199, 0.36);
+}
+
+html[data-theme="light"] .dashboard-header-btn,
+html[data-theme="light"] .settings-btn-secondary {
+  background: var(--light-bg-subtle);
+  border-color: var(--light-border);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .dashboard-header-btn:hover,
+html[data-theme="light"] .settings-btn-secondary:hover:not(:disabled) {
+  background: var(--light-bg-muted);
+  border-color: var(--light-border-strong);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .settings-theme-btn.is-active {
+  background: #e0f2fe !important;
+  border-color: #0284c7 !important;
+  color: #0369a1 !important;
+}
+
+/* ── 3. Navigation Chrome: Sidebar, Server Rail, Mobile Bar & SessionTabs ── */
+html[data-theme="light"] .sidebar,
+html[data-theme="light"] .layout .sidebar,
+html[data-theme="light"] .layout .server-icon-bar,
+html[data-theme="light"] .layout .sidebar-panel {
+  background: var(--light-bg);
+  border-color: var(--light-border);
+  color: var(--light-text);
+  box-shadow: inset -1px 0 0 var(--light-border-soft);
+}
+
+html[data-theme="light"] .sidebar-header,
+html[data-theme="light"] .layout .sidebar-header,
+html[data-theme="light"] .layout .sidebar-panel-header {
+  background: #eef2f6;
+  border-bottom-color: var(--light-border);
+  color: var(--light-text);
+  text-shadow: none;
+  box-shadow: none;
+}
+
+html[data-theme="light"] .sidebar-stats,
+html[data-theme="light"] .layout .sidebar-stats,
+html[data-theme="light"] .layout .sidebar-footer {
+  background: #eef2f6;
+  border-top-color: var(--light-border);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .sidebar-build-time,
+html[data-theme="light"] .sidebar-copyright {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .layout .sidebar-toggle,
+html[data-theme="light"] .layout .session-tree-add-btn,
+html[data-theme="light"] .layout .desktop-view-toggle .view-toggle {
+  background: var(--light-bg-elevated);
+  border-color: var(--light-border);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .layout .sidebar-toggle:hover,
+html[data-theme="light"] .layout .session-tree-add-btn:hover,
+html[data-theme="light"] .layout .desktop-view-toggle .view-toggle:hover {
+  background: var(--light-bg-muted);
+  border-color: var(--light-border-strong);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .layout .desktop-view-toggle {
+  background: var(--light-bg-muted);
+  border-color: var(--light-border);
+}
+
+html[data-theme="light"] .layout .server-icon {
+  background: var(--light-bg-elevated);
+  border-color: var(--light-border);
+  color: var(--light-text-secondary);
+  box-shadow: var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .layout .server-icon:hover {
+  background: #e2e8f0;
+  color: var(--light-text);
+  border-color: var(--light-border-strong);
+}
+
+html[data-theme="light"] .layout .server-icon-active,
+html[data-theme="light"] .layout .server-icon-active:hover {
+  background: #e0f2fe;
+  border-color: #0284c7;
+  color: #0369a1;
+  box-shadow: 0 0 0 1px rgba(2, 132, 199, 0.24);
+}
+
+html[data-theme="light"] .layout .server-icon-seq {
+  background: #e2e8f0;
+  color: var(--light-text);
+  border-color: var(--light-border);
+}
+
+html[data-theme="light"] .layout .server-icon-active .server-icon-seq {
+  background: #0284c7;
+  color: #ffffff;
+  border-color: #0284c7;
+}
+
+html[data-theme="light"] .server-item,
+html[data-theme="light"] .layout .server-item {
+  color: var(--light-text-secondary);
+  background: transparent;
+}
+
+html[data-theme="light"] .server-item:hover,
+html[data-theme="light"] .layout .server-item:hover {
+  background: rgba(15, 23, 42, 0.06);
+  color: var(--light-text);
+  box-shadow: none;
+}
+
+html[data-theme="light"] .server-item.active,
+html[data-theme="light"] .layout .server-item.active {
+  background: #e0f2fe;
+  border-left-color: #0284c7;
+  color: #0369a1;
+  box-shadow: none;
+}
+
+html[data-theme="light"] .server-item.offline,
+html[data-theme="light"] .layout .server-item.offline {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .server-folded-toggle-wide,
+html[data-theme="light"] .layout .server-folded-toggle-wide {
+  color: var(--light-text-secondary);
+  border-top-color: var(--light-border-soft);
+}
+
+html[data-theme="light"] .server-folded-toggle-wide:hover,
+html[data-theme="light"] .layout .server-folded-toggle-wide:hover,
+html[data-theme="light"] .layout .server-folded-toggle-wide.server-folded-toggle-active {
+  color: #0369a1;
+  background: rgba(2, 132, 199, 0.1);
+}
+
+html[data-theme="light"] .layout .session-tree-node {
+  color: var(--light-text-secondary);
+  border-color: transparent;
+}
+
+html[data-theme="light"] .layout .session-tree-node:hover {
+  background: rgba(15, 23, 42, 0.05);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .layout .session-tree-node--active,
+html[data-theme="light"] .layout .session-tree-node--active:hover {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.34);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .layout .session-tree-summary-text {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .layout .session-tree-node--active .session-tree-summary-text {
+  color: #075985;
+}
+
+html[data-theme="light"] .layout .sidebar-pinned-panel {
+  background: var(--light-bg-elevated);
+  border-color: var(--light-border);
+}
+
+html[data-theme="light"] .layout .sidebar-pinned-header {
+  background: var(--light-bg-muted);
+  border-bottom-color: var(--light-border);
+}
+
+html[data-theme="light"] .layout .sidebar-pinned-title {
+  color: var(--light-text);
+}
+
+/* Mobile top server bar & menu */
+html[data-theme="light"] .layout .mobile-server-bar {
+  background: var(--light-bg);
+  border-bottom-color: var(--light-border);
+  box-shadow: none;
+}
+
+html[data-theme="light"] .layout .mobile-server-bar::before {
+  background: transparent;
+}
+
+html[data-theme="light"] .layout .mobile-sidebar-toggle,
+html[data-theme="light"] .layout .mobile-server-btn,
+html[data-theme="light"] .layout .mobile-shared-return-btn,
+html[data-theme="light"] .layout .mobile-server-actions .view-toggle,
+html[data-theme="light"] .layout .mobile-remote-desktop-group .daemon-remote-desktop-btn,
+html[data-theme="light"] .layout .mobile-remote-desktop-group .controlled-nodes-quick-trigger {
+  background: var(--light-bg-elevated);
+  border-color: var(--light-border);
+  color: var(--light-text-secondary);
+  box-shadow: var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .layout .mobile-server-btn-name {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .layout .mobile-server-latency,
+html[data-theme="light"] .layout .mobile-server-btn-chevron,
+html[data-theme="light"] .layout .mobile-server-btn-icon {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .layout .mobile-server-menu {
+  background: var(--light-bg-elevated);
+  border-color: var(--light-border);
+  box-shadow: var(--light-shadow-lg);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .layout .mobile-server-menu-language,
+html[data-theme="light"] .layout .mobile-server-menu-folded {
+  background: var(--light-bg-subtle);
+  border-color: var(--light-border);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .layout .mobile-server-menu-server {
+  background: var(--light-bg-subtle);
+  border-color: var(--light-border-soft);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .layout .mobile-server-menu-server.active {
+  background: #e0f2fe;
+  border-color: #0284c7;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .layout .mobile-server-menu-remark {
+  color: var(--light-text-muted);
+}
+
+/* SessionTabs & Aggregated Workbench Tabs */
+html[data-theme="light"] .tab-bar,
+html[data-theme="light"] .layout .tab-bar,
+html[data-theme="light"] .layout.layout-mobile .tab-bar {
+  background: #eaeff5;
+  border-top-color: var(--light-border-soft);
+  border-bottom-color: var(--light-border);
+  box-shadow: none;
+}
+
+html[data-theme="light"] .layout .tab-bar::before {
+  background: linear-gradient(90deg, rgba(2, 132, 199, 0.14), rgba(2, 132, 199, 0.45) 50%, rgba(2, 132, 199, 0.14));
+  opacity: 0.5;
+}
+
+html[data-theme="light"] .layout .tab-bar::after {
+  background: none;
+}
+
+html[data-theme="light"] .tab,
+html[data-theme="light"] .layout .tab,
+html[data-theme="light"] .layout.layout-mobile .tab,
+html[data-theme="light"] .layout .tab:not(.incognito),
+html[data-theme="light"] .layout.layout-mobile .tab:not(.incognito) {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #475569;
+  box-shadow: none;
+  text-shadow: none;
+}
+
+html[data-theme="light"] .tab:hover,
+html[data-theme="light"] .layout .tab:hover,
+html[data-theme="light"] .layout .tab:not(.incognito):hover {
+  background: #ffffff;
+  border-color: rgba(2, 132, 199, 0.36);
+  color: var(--light-text);
+  box-shadow: var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .tab.active,
+html[data-theme="light"] .layout .tab.active,
+html[data-theme="light"] .layout .tab.active:not(.incognito),
+html[data-theme="light"] .layout.layout-mobile .tab.active,
+html[data-theme="light"] .layout.layout-mobile .tab.active:not(.incognito) {
+  background: #ffffff;
+  border-color: rgba(2, 132, 199, 0.48);
+  color: #0f172a;
+  text-shadow: none;
+  --tab-active-crown: inset 0 2px 0 #0284c7, var(--tab-pinned-edge, 0 0 0 transparent);
+  --tab-active-inner: inset 0 0 0 transparent;
+  box-shadow: var(--tab-active-crown), var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .layout .tab.active::before {
+  background: linear-gradient(90deg, #0284c7, #059669);
+  box-shadow: none;
+}
+
+html[data-theme="light"] .tab.brain,
+html[data-theme="light"] .layout .tab.brain,
+html[data-theme="light"] .layout .tab.brain:not(.incognito) {
+  background: #f5f3ff;
+  border-color: rgba(124, 58, 237, 0.25);
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .tab.brain:hover,
+html[data-theme="light"] .layout .tab.brain:hover,
+html[data-theme="light"] .layout .tab.brain:not(.incognito):hover {
+  background: #ede9fe;
+  border-color: rgba(124, 58, 237, 0.42);
+  color: #4c1d95;
+}
+
+html[data-theme="light"] .tab.brain.active,
+html[data-theme="light"] .layout .tab.brain.active,
+html[data-theme="light"] .layout .tab.brain.active:not(.incognito),
+html[data-theme="light"] .layout.layout-mobile .tab.brain.active,
+html[data-theme="light"] .layout.layout-mobile .tab.brain.active:not(.incognito) {
+  background: #ffffff;
+  border-color: rgba(124, 58, 237, 0.55);
+  border-bottom-color: #7c3aed;
+  color: #4c1d95;
+  text-shadow: none;
+  --tab-active-crown: inset 0 2px 0 #7c3aed, var(--tab-pinned-edge, 0 0 0 transparent);
+  --tab-active-inner: inset 0 0 0 transparent;
+  box-shadow: var(--tab-active-crown), var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .layout .tab.brain.active::before {
+  background: linear-gradient(90deg, #7c3aed, #0284c7);
+  box-shadow: none;
+}
+
+html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab,
+html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab {
+  color: #334155;
+}
+
+html[data-theme="light"] .tab-server-badge {
+  background: #e2e8f0;
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #334155;
+}
+
+html[data-theme="light"] .tab.active .tab-server-badge {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.34);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .session-tab-seq,
+html[data-theme="light"] .layout .session-tab-seq {
+  background: #e2e8f0;
+  border-color: rgba(15, 23, 42, 0.16);
+  color: #1e293b;
+}
+
+html[data-theme="light"] .layout .tab.active .session-tab-seq {
+  background: #0284c7;
+  border-color: #0284c7;
+  color: #ffffff;
+  box-shadow: none;
+}
+
+html[data-theme="light"] .layout .tab.brain .session-tab-seq {
+  background: #ede9fe;
+  border-color: rgba(124, 58, 237, 0.35);
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .layout .tab.brain.active .session-tab-seq {
+  background: #7c3aed;
+  border-color: #7c3aed;
+  color: #ffffff;
+  box-shadow: none;
+}
+
+html[data-theme="light"] .tab-rename-input {
+  background: #ffffff;
+  color: var(--light-text);
+  border-color: #0284c7;
+  box-shadow: 0 0 0 2px rgba(2, 132, 199, 0.16);
+}
+
+html[data-theme="light"] .tab-add-btn,
+html[data-theme="light"] .layout .tab-add-btn,
+html[data-theme="light"] .layout.layout-mobile .tab-add-btn {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: #0284c7;
+  box-shadow: var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .tab-add-btn:hover,
+html[data-theme="light"] .layout .tab-add-btn:hover,
+html[data-theme="light"] .layout.layout-mobile .tab-add-btn:active {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.48);
+  color: #0369a1;
+  box-shadow: none;
+}
+
+html[data-theme="light"] .tab-empty,
+html[data-theme="light"] .workspace-tab-empty,
+html[data-theme="light"] .workspace-empty-desc {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .workspace-empty-title {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .tab.busy::after,
+html[data-theme="light"] .layout .tab.busy::after {
+  background-image: repeating-linear-gradient(90deg, rgba(217, 119, 6, 0) 0px, rgba(217, 119, 6, 0.92) 34px, rgba(245, 158, 11, 0.95) 62px, rgba(217, 119, 6, 0) 96px);
+}
+
+html[data-theme="light"] .share-state-indicator {
+  border-color: rgba(2, 132, 199, 0.32);
+  background: #e0f2fe;
+  color: #0369a1;
+  box-shadow: none;
+}
+
+html[data-theme="light"] .share-state-indicator-shared-in {
+  border-color: rgba(124, 58, 237, 0.34);
+  background: #ede9fe;
+  color: #5b21b6;
+  box-shadow: none;
+}
+
+/* Context & Dropdown Menus */
+html[data-theme="light"] .server-ctx-menu,
+html[data-theme="light"] .tab-context-menu,
+html[data-theme="light"] .menu-dropdown,
+html[data-theme="light"] .session-actions-menu,
+html[data-theme="light"] .target-machine-dropdown,
+html[data-theme="light"] .layout .composer-upload-menu {
+  background: var(--light-bg-elevated);
+  border-color: var(--light-border);
+  box-shadow: var(--light-shadow-lg);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .server-ctx-item,
+html[data-theme="light"] .menu-item,
+html[data-theme="light"] .session-action-menu-item {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .server-ctx-item:hover,
+html[data-theme="light"] .menu-item:hover,
+html[data-theme="light"] .session-action-menu-item:hover,
+html[data-theme="light"] .menu-item-active {
+  background: var(--light-bg-muted);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .menu-item-danger,
+html[data-theme="light"] .server-ctx-item-danger {
+  color: #dc2626;
+}
+
+html[data-theme="light"] .menu-item-danger:hover,
+html[data-theme="light"] .server-ctx-item-danger:hover {
+  background: #fef2f2;
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .menu-divider {
+  background: var(--light-border-soft);
+}
+
+/* ── 4. Core Chat Workspace ────────────────────────────────────────────── */
+html[data-theme="light"] .chat-view-wrap,
+html[data-theme="light"] .chat-view,
+html[data-theme="light"] .layout .chat-view {
+  background: var(--light-bg-subtle);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .chat-titlebar {
+  background: rgba(255, 255, 255, 0.94);
+  border-bottom-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .chat-pinned-last-sent {
+  background: rgba(255, 255, 255, 0.96);
+  border-color: var(--light-border);
+  color: var(--light-text);
+  box-shadow: var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .chat-pinned-last-sent-label,
+html[data-theme="light"] .chat-pinned-last-sent-actor,
+html[data-theme="light"] .chat-pinned-last-sent-time,
+html[data-theme="light"] .chat-bubble-time {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .chat-pinned-last-sent-text {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .chat-scroll-btn {
+  background: rgba(255, 255, 255, 0.96);
+  border-color: var(--light-border);
+  color: var(--light-text-secondary);
+  box-shadow: var(--light-shadow-md);
+}
+
+html[data-theme="light"] .chat-scroll-btn:hover {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.44);
+  color: #0369a1;
+}
+
+/* User bubbles */
+html[data-theme="light"] .chat-user {
+  background: #e0f2fe;
+  color: #0c4a6e;
+}
+
+html[data-theme="light"] .chat-user.chat-user-origin-user {
+  background: linear-gradient(155deg, #e0f2fe 0%, #eff6ff 100%);
+  border: 1px solid rgba(2, 132, 199, 0.28);
+  border-right: 2px solid #0284c7;
+  color: #0f172a;
+  box-shadow: var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .chat-user.chat-user-origin-user .chat-bubble-time {
+  color: #475569;
+}
+
+html[data-theme="light"] .chat-user.chat-user-origin-user .chat-external-link,
+html[data-theme="light"] .chat-user.chat-user-origin-user .chat-path-link {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .chat-user.chat-user-origin-user .chat-external-link:hover,
+html[data-theme="light"] .chat-user.chat-user-origin-user .chat-path-link:hover {
+  color: #0284c7;
+}
+
+html[data-theme="light"] .chat-user.chat-user-origin-agent,
+html[data-theme="light"] .chat-user.chat-user-origin-system {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .chat-user.chat-pending,
+html[data-theme="light"] .chat-user.chat-user-origin-user.chat-pending {
+  background: #f0f9ff;
+  border-color: rgba(2, 132, 199, 0.25);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .chat-user.chat-failed,
+html[data-theme="light"] .chat-user.chat-user-origin-user.chat-failed {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.35);
+  border-right-color: #dc2626;
+  color: #991b1b;
+}
+
+html[data-theme="light"] .chat-user-retry-btn {
+  background: #fee2e2;
+  color: #b91c1c;
+  border-color: rgba(220, 38, 38, 0.38);
+}
+
+html[data-theme="light"] .chat-user-retry-btn:hover {
+  background: #fecaca;
+  color: #991b1b;
+}
+
+html[data-theme="light"] .chat-user-message-fold.is-folded::after,
+html[data-theme="light"] .chat-user-message-fold.has-split-layout .chat-user-text-pane.is-folded::after {
+  background: linear-gradient(transparent, #eff6ff);
+}
+
+html[data-theme="light"] .chat-user.chat-user-origin-agent .chat-user-message-fold.is-folded::after,
+html[data-theme="light"] .chat-user.chat-user-origin-system .chat-user-message-fold.is-folded::after {
+  background: linear-gradient(transparent, #ffffff);
+}
+
+html[data-theme="light"] .chat-user.chat-failed .chat-user-message-fold.is-folded::after,
+html[data-theme="light"] .chat-user.chat-user-origin-user.chat-failed .chat-user-message-fold.is-folded::after {
+  background: linear-gradient(transparent, #fef2f2);
+}
+
+html[data-theme="light"] .chat-user-quote-card {
+  background: rgba(15, 23, 42, 0.04);
+  border-color: var(--light-border);
+}
+
+html[data-theme="light"] .chat-user-quote-label,
+html[data-theme="light"] .chat-user-quote-preview,
+html[data-theme="light"] .chat-user-quote-body {
+  color: var(--light-text-secondary);
+}
+
+/* Assistant messages & Markdown */
+html[data-theme="light"] .chat-assistant {
+  background: #ffffff;
+  color: var(--light-text);
+  border: 1px solid rgba(15, 23, 42, 0.06);
+}
+
+html[data-theme="light"] .chat-assistant-automation {
+  background: #ecfdf5;
+  box-shadow: inset 2px 0 #059669;
+}
+
+html[data-theme="light"] .chat-assistant-status-only {
+  background: transparent;
+  border: 0;
+}
+
+html[data-theme="light"] .chat-tts-btn {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .chat-tts-btn:hover,
+html[data-theme="light"] .chat-tts-btn:focus-visible {
+  color: var(--light-text);
+  background: rgba(15, 23, 42, 0.07);
+}
+
+html[data-theme="light"] .chat-tts-btn.is-speaking {
+  color: #0284c7;
+  background: #e0f2fe;
+}
+
+html[data-theme="light"] .chat-rich-text,
+html[data-theme="light"] .chat-bubble-content {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .chat-rich-text h1,
+html[data-theme="light"] .chat-rich-text h2,
+html[data-theme="light"] .chat-rich-text h3,
+html[data-theme="light"] .chat-rich-text h4,
+html[data-theme="light"] .chat-rich-text h5,
+html[data-theme="light"] .chat-rich-text h6 {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .chat-rich-text a,
+html[data-theme="light"] .chat-external-link,
+html[data-theme="light"] .chat-path-link {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .chat-rich-text a:hover,
+html[data-theme="light"] .chat-external-link:hover,
+html[data-theme="light"] .chat-path-link:hover {
+  color: #0284c7;
+}
+
+html[data-theme="light"] .chat-rich-text :not(pre) > code,
+html[data-theme="light"] .chat-inline-code {
+  background: #eef2f6;
+  color: #be185d;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+
+html[data-theme="light"] .chat-code-block {
+  background: #f1f5f9;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .chat-code-header,
+html[data-theme="light"] .chat-code-lang {
+  background: #e2e8f0;
+  color: #334155;
+}
+
+html[data-theme="light"] .chat-code-header .chat-code-lang {
+  background: transparent;
+}
+
+html[data-theme="light"] .chat-code-block code,
+html[data-theme="light"] .chat-code-block pre {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .chat-code-copy-btn {
+  background: #ffffff;
+  color: #475569;
+  border-color: rgba(15, 23, 42, 0.16);
+}
+
+html[data-theme="light"] .chat-code-copy-btn:hover {
+  background: #f8fafc;
+  color: #0f172a;
+  border-color: rgba(15, 23, 42, 0.30);
+}
+
+html[data-theme="light"] .chat-code-copy-btn.is-copied {
+  color: #059669;
+  background: #dcfce7;
+  border-color: rgba(5, 150, 105, 0.38);
+}
+
+html[data-theme="light"] .chat-table th,
+html[data-theme="light"] .chat-table td {
+  border-color: rgba(15, 23, 42, 0.16);
+}
+
+html[data-theme="light"] .chat-table th {
+  background: #eef2f6;
+  color: #0f172a;
+}
+
+html[data-theme="light"] .chat-table td {
+  background: #ffffff;
+  color: #334155;
+}
+
+html[data-theme="light"] .chat-blockquote {
+  border-left-color: #94a3b8;
+  background: #f8fafc;
+  color: #475569;
+}
+
+html[data-theme="light"] .chat-hr {
+  border-top-color: var(--light-border);
+}
+
+/* Thinking, Tools, Peek, Activity Summary, Chooser, Memory & System Cards */
+html[data-theme="light"] .chat-thinking-bar,
+html[data-theme="light"] .chat-thinking-toggle {
+  background: #f1f5f9;
+  border-color: var(--light-border);
+  color: #475569;
+}
+
+html[data-theme="light"] .chat-thinking-label {
+  color: #334155;
+}
+
+html[data-theme="light"] .chat-tool {
+  background: #f1f5f9;
+  color: #334155;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+}
+
+html[data-theme="light"] .chat-tool-icon {
+  color: #0284c7;
+  text-shadow: none;
+}
+
+html[data-theme="light"] .chat-tool-name {
+  color: #6d28d9;
+}
+
+html[data-theme="light"] .chat-tool-input,
+html[data-theme="light"] .chat-tool-output {
+  color: #1e293b;
+}
+
+html[data-theme="light"] .chat-tool-error {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .chat-tool-state.is-running {
+  color: #0284c7;
+}
+
+html[data-theme="light"] .chat-tool-state.is-complete {
+  color: #059669;
+  text-shadow: none;
+}
+
+html[data-theme="light"] .chat-tool-state.is-failed {
+  color: #dc2626;
+  text-shadow: none;
+}
+
+html[data-theme="light"] .chat-tool-result-preview,
+html[data-theme="light"] .chat-tool-peek-pre,
+html[data-theme="light"] .chat-tool-detail-pre {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .chat-tool-activity,
+html[data-theme="light"] .chat-tool-peek-frame,
+html[data-theme="light"] .chat-tool-detail {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text-secondary);
+  box-shadow: var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .chat-tool-activity:hover {
+  background: #f8fafc;
+  border-color: rgba(2, 132, 199, 0.36);
+}
+
+html[data-theme="light"] .chat-tool-activity-label,
+html[data-theme="light"] .chat-tool-activity-nondev-text,
+html[data-theme="light"] .chat-tool-activity-last-name,
+html[data-theme="light"] .chat-tool-peek-tool {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .chat-tool-activity-total,
+html[data-theme="light"] .chat-tool-activity-stat,
+html[data-theme="light"] .chat-tool-activity-time,
+html[data-theme="light"] .chat-tool-activity-start-time,
+html[data-theme="light"] .chat-tool-activity-last-input,
+html[data-theme="light"] .chat-tool-activity-collapse-label,
+html[data-theme="light"] .chat-tool-peek-label {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .chat-tool-chooser {
+  background: #ffffff;
+  border-color: rgba(2, 132, 199, 0.25);
+  color: var(--light-text-secondary);
+  box-shadow: var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .chat-tool-chooser-title,
+html[data-theme="light"] .chat-tool-chooser-btn-label {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .chat-tool-chooser-subtitle,
+html[data-theme="light"] .chat-tool-chooser-btn-hint,
+html[data-theme="light"] .chat-tool-chooser-footnote {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .chat-tool-chooser-btn {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .chat-tool-chooser-btn:hover {
+  background: #e0f2fe;
+  border-color: #0284c7;
+  color: #0f172a;
+}
+
+html[data-theme="light"] .chat-supervision-prompt-details {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: #334155;
+}
+
+html[data-theme="light"] .delegation-reply-card,
+html[data-theme="light"] .peer-audit-result-card,
+html[data-theme="light"] .chat-cron-run,
+html[data-theme="light"] .chat-system {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .delegation-reply-card .chat-rich-text,
+html[data-theme="light"] .peer-audit-result-card .chat-rich-text {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .chat-attachment-dl-btn,
+html[data-theme="light"] .chat-html-preview-btn,
+html[data-theme="light"] .chat-sel-btn {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .chat-attachment-dl-btn:hover,
+html[data-theme="light"] .chat-html-preview-btn:hover,
+html[data-theme="light"] .chat-sel-btn:hover {
+  background: var(--light-bg-muted);
+  color: var(--light-text);
+}
+
+/* Ask Question cards & dialogs */
+html[data-theme="light"] .ask-dialog-overlay {
+  background: rgba(15, 23, 42, 0.36);
+}
+
+html[data-theme="light"] .ask-dialog,
+html[data-theme="light"] .ask-question-timeline-card {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+  box-shadow: var(--light-shadow-lg);
+}
+
+html[data-theme="light"] .ask-question,
+html[data-theme="light"] .ask-question-timeline-question,
+html[data-theme="light"] .ask-option-label {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .ask-option-desc,
+html[data-theme="light"] .ask-source-info,
+html[data-theme="light"] .ask-pager-counter {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .ask-options button,
+html[data-theme="light"] .ask-option,
+html[data-theme="light"] .ask-pager-btn,
+html[data-theme="light"] .ask-btn-cancel,
+html[data-theme="light"] .ask-btn-clear,
+html[data-theme="light"] .ask-btn-jump {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .ask-options button:hover,
+html[data-theme="light"] .ask-option:hover,
+html[data-theme="light"] .ask-pager-btn:hover {
+  background: #eef2f6;
+  border-color: rgba(2, 132, 199, 0.42);
+}
+
+html[data-theme="light"] .ask-option.selected,
+html[data-theme="light"] .ask-options button.selected,
+html[data-theme="light"] .ask-options button[aria-pressed="true"] {
+  background: #e0f2fe;
+  border-color: #0284c7;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .ask-custom-input,
+html[data-theme="light"] .ask-question-timeline-input {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .ask-btn-submit {
+  background: #0284c7;
+  border-color: #0284c7;
+  color: #ffffff;
+}
+
+/* UsageFooter & Context Bar */
+html[data-theme="light"] .session-usage-footer,
+html[data-theme="light"] .layout .session-usage-footer {
+  background: var(--light-bg);
+  border-top-color: var(--light-border);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .session-ctx-bar {
+  background: #e2e8f0;
+  border-color: var(--light-border);
+}
+
+html[data-theme="light"] .session-ctx-label,
+html[data-theme="light"] .session-usage-model,
+html[data-theme="light"] .session-usage-tokens,
+html[data-theme="light"] .session-usage-cost,
+html[data-theme="light"] .session-live-status-text {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .session-usage-panel {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+  box-shadow: var(--light-shadow-lg);
+}
+
+/* Composer & SessionControls */
+html[data-theme="light"] .controls-wrapper,
+html[data-theme="light"] .layout .controls-wrapper {
+  background: var(--light-bg);
+  border-top: 1px solid var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .controls-wrapper::after,
+html[data-theme="light"] .layout .controls-wrapper::after {
+  background: none;
+}
+
+html[data-theme="light"] .layout .controls {
+  background: transparent;
+}
+
+html[data-theme="light"] .controls-input,
+html[data-theme="light"] .layout .controls-input,
+html[data-theme="light"] .layout .controls-composer .controls-input {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.18);
+  color: #0f172a;
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+html[data-theme="light"] .controls-input:focus,
+html[data-theme="light"] .layout .controls-input:focus,
+html[data-theme="light"] .layout .controls-composer .controls-input:focus {
+  background: #ffffff;
+  border-color: #0284c7;
+  box-shadow: 0 0 0 2px rgba(2, 132, 199, 0.16);
+}
+
+html[data-theme="light"] .controls-input:empty::before {
+  color: #64748b;
+}
+
+html[data-theme="light"] .layout .shortcut-btn:where(:not(.shortcut-btn-stop):not(.shortcut-btn-stop-pending):not(.shortcut-btn-fast-warning):not(.shortcut-btn-tools.is-on):not(.shortcut-btn-target-machine.is-locked):not(.shortcut-btn-target-machine-clear):not(.shortcut-btn-nondev-supervision):not(.shortcut-btn-nondev-mode.is-on):not(.shortcut-btn-execution-clones):not(.shortcut-btn-auto-active)),
+html[data-theme="light"] .layout .controls .btn-voice,
+html[data-theme="light"] .layout .controls .btn-secondary {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.16);
+  color: #334155;
+  box-shadow: var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .layout .shortcut-btn:where(:not(.shortcut-btn-stop):not(.shortcut-btn-stop-pending):not(.shortcut-btn-fast-warning):not(.shortcut-btn-tools.is-on):not(.shortcut-btn-target-machine.is-locked):not(.shortcut-btn-target-machine-clear):not(.shortcut-btn-nondev-supervision):not(.shortcut-btn-nondev-mode.is-on):not(.shortcut-btn-execution-clones):not(.shortcut-btn-auto-active)):hover:not(:disabled),
+html[data-theme="light"] .layout .controls .btn-voice:hover:not(:disabled),
+html[data-theme="light"] .layout .controls .btn-secondary:hover:not(:disabled) {
+  background: #eef2f6;
+  border-color: rgba(15, 23, 42, 0.28);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .layout .controls .btn-primary {
+  background: #0284c7;
+  border-color: #0284c7;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .layout .controls .btn-primary:hover:not(:disabled) {
+  background: #0369a1;
+  border-color: #0369a1;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .at-picker {
+  background: #ffffff;
+  border-color: var(--light-border);
+  box-shadow: var(--light-shadow-lg);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .at-picker-item {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .at-picker-item:hover,
+html[data-theme="light"] .at-picker-item.active {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .attachment-badge,
+html[data-theme="light"] .mounted-skill-badge,
+html[data-theme="light"] .quote-badge {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .controls-queued-pill {
+  background: #fef3c7;
+  border-color: rgba(217, 119, 6, 0.36);
+  color: #92400e;
+}
+
+html[data-theme="light"] .controls-queued-list,
+html[data-theme="light"] .controls-queued-item {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .controls-target-bubble {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.32);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .controls-target-parent,
+html[data-theme="light"] .controls-target-child {
+  color: #0f172a;
+}
+
+/* FontPrefsDropdown (Aa menu) */
+html[data-theme="light"] .font-prefs-trigger {
+  color: #475569 !important;
+  border-color: transparent !important;
+}
+
+html[data-theme="light"] .font-prefs-trigger:hover,
+html[data-theme="light"] .font-prefs-trigger.is-open {
+  background: #e2e8f0 !important;
+  border-color: rgba(15, 23, 42, 0.18) !important;
+  color: #0f172a !important;
+}
+
+html[data-theme="light"] .font-prefs-popover {
+  background: #ffffff !important;
+  border-color: rgba(15, 23, 42, 0.14) !important;
+  box-shadow: var(--light-shadow-lg) !important;
+  color: #0f172a !important;
+}
+
+html[data-theme="light"] .font-prefs-label,
+html[data-theme="light"] .font-prefs-readout {
+  color: #334155 !important;
+}
+
+html[data-theme="light"] .font-prefs-theme-group,
+html[data-theme="light"] .font-prefs-tabs {
+  background: #f1f5f9 !important;
+  border-color: rgba(15, 23, 42, 0.12) !important;
+}
+
+html[data-theme="light"] .font-prefs-theme-btn,
+html[data-theme="light"] .font-prefs-tab {
+  color: #64748b !important;
+}
+
+html[data-theme="light"] .font-prefs-theme-btn.is-active,
+html[data-theme="light"] .font-prefs-tab.is-active {
+  background: #ffffff !important;
+  color: #0369a1 !important;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.1) !important;
+}
+
+html[data-theme="light"] .font-prefs-size-btn,
+html[data-theme="light"] .font-prefs-select,
+html[data-theme="light"] .font-prefs-preview,
+html[data-theme="light"] .font-prefs-utility-btn {
+  background: #f8fafc !important;
+  color: #0f172a !important;
+  border-color: rgba(15, 23, 42, 0.16) !important;
+}
+
+html[data-theme="light"] .font-prefs-chevron {
+  color: #475569 !important;
+}
+
+/* ── 5. Sub-sessions (SubSessionBar, Cards, Rail & Floating/Split Window) ── */
+html[data-theme="light"] .subcard-bar,
+html[data-theme="light"] .layout .subcard-bar,
+html[data-theme="light"] .layout .subsession-vertical-rail-host,
+html[data-theme="light"] .layout .subsession-vertical-rail-host-right {
+  background: var(--light-bg);
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .subcard-toolbar-btn,
+html[data-theme="light"] .subsession-desktop-layout-toggle,
+html[data-theme="light"] .daemon-stats-trigger {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .subcard-toolbar-btn:hover,
+html[data-theme="light"] .subsession-desktop-layout-toggle:hover,
+html[data-theme="light"] .daemon-stats-trigger:hover {
+  background: #e2e8f0;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .subsession-desktop-layout-toggle[aria-pressed='true'] {
+  background: #dcfce7;
+  border-color: rgba(5, 150, 105, 0.42);
+  color: #047857;
+}
+
+html[data-theme="light"] .subcard,
+html[data-theme="light"] .layout .subcard,
+html[data-theme="light"] .layout .subcard:not(.subcard-open):not(.subcard-focused):not(:hover) {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+  box-shadow: var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .subcard:hover,
+html[data-theme="light"] .subcard.subcard-open,
+html[data-theme="light"] .subcard.subcard-focused {
+  border-color: rgba(2, 132, 199, 0.48);
+  box-shadow: 0 0 0 1px rgba(2, 132, 199, 0.16), var(--light-shadow-md);
+}
+
+html[data-theme="light"] .subcard-header,
+html[data-theme="light"] .layout .subcard-header,
+html[data-theme="light"] .subsession-header,
+html[data-theme="light"] .layout .subsession-header {
+  background: #eef2f6;
+  border-bottom-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .subsession-window,
+html[data-theme="light"] .layout .subsession-window:not(.subsession-window-active):not(:focus-within) {
+  background: #ffffff;
+  border-color: var(--light-border);
+  box-shadow: var(--light-shadow-lg);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .subsession-content {
+  background: var(--light-bg-subtle);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .subsession-title,
+html[data-theme="light"] .subsession-card-label,
+html[data-theme="light"] .subcard-label {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .subsession-subtitle,
+html[data-theme="light"] .subsession-card-model,
+html[data-theme="light"] .subcard-toolbar-label {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .subcard-input-area,
+html[data-theme="light"] .layout .subcard-input-area {
+  background: #f8fafc;
+  border-top-color: var(--light-border);
+}
+
+html[data-theme="light"] .subsession-context-menu,
+html[data-theme="light"] .daemon-details-panel {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+  box-shadow: var(--light-shadow-lg);
+}
+
+html[data-theme="light"] .daemon-details-card {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+/* ── 6. Quick Input Panel (Files, Skills Marketplace, Shortcuts, History) ─ */
+html[data-theme="light"] .qp {
+  border-color: var(--light-border);
+  box-shadow: var(--light-shadow-lg);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .qp::before {
+  background: #ffffff;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+html[data-theme="light"] .qp-trigger {
+  background: #ffffff;
+  border-color: rgba(217, 119, 6, 0.36);
+  color: #b45309;
+  box-shadow: var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .qp-trigger:hover {
+  background: #fef3c7;
+  border-color: rgba(217, 119, 6, 0.56);
+  color: #92400e;
+}
+
+html[data-theme="light"] .qp-tabs {
+  background: #eef2f6;
+  border-bottom-color: var(--light-border);
+}
+
+html[data-theme="light"] .qp-tab {
+  color: #475569;
+}
+
+html[data-theme="light"] .qp-tab:hover:not(.active) {
+  background: rgba(15, 23, 42, 0.05);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .qp-tab.active {
+  background: #ffffff;
+  color: #0369a1;
+  border-bottom-color: #0284c7;
+}
+
+html[data-theme="light"] .qp-toolbar,
+html[data-theme="light"] .qp-add-row,
+html[data-theme="light"] .qp-machine-group-filter,
+html[data-theme="light"] .qp-alias-hint,
+html[data-theme="light"] .qp-skill-hint {
+  background: #f8fafc;
+  border-bottom-color: var(--light-border);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .qp-toolbar-btn,
+html[data-theme="light"] .qp-skill-subtab,
+html[data-theme="light"] .qp-skill-mode-btn {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .qp-toolbar-btn:hover,
+html[data-theme="light"] .qp-skill-subtab:hover,
+html[data-theme="light"] .qp-skill-mode-btn:hover {
+  background: #eef2f6;
+  border-color: var(--light-border-strong);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .qp-toolbar-btn-primary,
+html[data-theme="light"] .qp-skill-subtab.active,
+html[data-theme="light"] .qp-skill-mode-btn.active {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .qp-add-input,
+html[data-theme="light"] .qp-history-search-input {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .qp-add-input::placeholder,
+html[data-theme="light"] .qp-history-empty {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .qp-custom-card,
+html[data-theme="light"] .qp-pill.qp-alias-item,
+html[data-theme="light"] .qp-skill-item-btn,
+html[data-theme="light"] .qp-alias-form {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .qp-custom-card:hover,
+html[data-theme="light"] .qp-pill.qp-alias-item:hover,
+html[data-theme="light"] .qp-skill-item-btn:hover {
+  background: #ffffff;
+  border-color: rgba(2, 132, 199, 0.42);
+  box-shadow: var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .qp-custom-card-text,
+html[data-theme="light"] .qp-custom-card.is-command .qp-custom-card-text,
+html[data-theme="light"] .qp-pill.qp-alias-item .qp-pill-text,
+html[data-theme="light"] .qp-skill-title,
+html[data-theme="light"] .qp-skill-group-title,
+html[data-theme="light"] .qp-section-title {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .qp-section-count,
+html[data-theme="light"] .qp-alias-count {
+  background: #e2e8f0;
+  border-color: var(--light-border);
+  color: #334155;
+}
+
+/* FileBrowser inside QuickInputPanel or Modal */
+html[data-theme="light"] .fb-modal,
+html[data-theme="light"] .fb-panel {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .fb-header,
+html[data-theme="light"] .fb-nav,
+html[data-theme="light"] .fb-nav-stack,
+html[data-theme="light"] .fb-panel-tabs,
+html[data-theme="light"] .fb-breadcrumb-row {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .fb-nav-btn,
+html[data-theme="light"] .fb-quick-access-btn,
+html[data-theme="light"] .fb-breadcrumb-action {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .fb-nav-btn:hover,
+html[data-theme="light"] .fb-quick-access-btn:hover,
+html[data-theme="light"] .fb-breadcrumb-action:hover {
+  background: #eef2f6;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .fb-nav-search-input,
+html[data-theme="light"] .fb-inline-input {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .fb-tree,
+html[data-theme="light"] .fb-changes-list {
+  background: #ffffff;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .fb-node {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .fb-node:hover {
+  background: #f1f5f9;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .fb-changes-group-label,
+html[data-theme="light"] .fb-changes-item-dir,
+html[data-theme="light"] .fb-changes-empty,
+html[data-theme="light"] .fb-node-empty {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .fb-preview-md {
+  background: #ffffff;
+  color: var(--light-text);
+}
+
+/* ── 7. Common Modals, Dialogs & Toasts ────────────────────────────────── */
+html[data-theme="light"] .dialog-overlay,
+html[data-theme="light"] .fb-overlay {
+  background: rgba(15, 23, 42, 0.36);
+}
+
+html[data-theme="light"] .dialog,
+html[data-theme="light"] .session-launch-dialog,
+html[data-theme="light"] .session-settings-dialog,
+html[data-theme="light"] .share-dialog,
+html[data-theme="light"] .workspace-picker-dialog,
+html[data-theme="light"] .external-link-dialog,
+html[data-theme="light"] .upload-choice-dialog {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+  box-shadow: var(--light-shadow-lg);
+}
+
+html[data-theme="light"] .dialog-header,
+html[data-theme="light"] .dialog-footer,
+html[data-theme="light"] .workspace-picker-header,
+html[data-theme="light"] .share-dialog-header {
+  border-color: var(--light-border-soft);
+}
+
+html[data-theme="light"] .dialog-header h2,
+html[data-theme="light"] .session-settings-title,
+html[data-theme="light"] .share-dialog-title,
+html[data-theme="light"] .workspace-picker-title,
+html[data-theme="light"] .external-link-title,
+html[data-theme="light"] .upload-choice-title {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .dialog-close,
+html[data-theme="light"] .workspace-picker-close {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .dialog-close:hover,
+html[data-theme="light"] .workspace-picker-close:hover {
+  background: var(--light-bg-muted);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .session-settings-card,
+html[data-theme="light"] .session-settings-readonly,
+html[data-theme="light"] .session-settings-pool-option,
+html[data-theme="light"] .session-agent-card,
+html[data-theme="light"] .workspace-picker-tab {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .session-settings-label,
+html[data-theme="light"] .session-settings-section-title,
+html[data-theme="light"] .session-settings-card-title,
+html[data-theme="light"] .share-field-label,
+html[data-theme="light"] .share-list-title,
+html[data-theme="light"] .share-list-name {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .session-settings-subtitle,
+html[data-theme="light"] .session-settings-help,
+html[data-theme="light"] .session-settings-muted,
+html[data-theme="light"] .session-settings-field-help,
+html[data-theme="light"] .share-dialog-subtitle,
+html[data-theme="light"] .share-help,
+html[data-theme="light"] .share-list-empty {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .share-input,
+html[data-theme="light"] .share-role-select,
+html[data-theme="light"] .workspace-picker-search {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .workspace-picker-tab.active,
+html[data-theme="light"] .workspace-picker-tab[aria-selected="true"] {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .toast {
+  background: #ffffff;
+  color: var(--light-text);
+  box-shadow: var(--light-shadow-lg);
+}
+
+html[data-theme="light"] .toast:hover {
+  background: #f8fafc;
+}
+
+html[data-theme="light"] .toast-close {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .toast-close:hover {
+  color: var(--light-text);
+}
+
+/* ── 8. Remote Desktop Dark Stage & HUD Toolbar Preservation ───────────── */
+html[data-theme="light"] .remote-desktop-stage,
+html[data-theme="light"] .remote-desktop-stage-placeholder {
+  background: #05070c;
+  color: #e2e8f0;
+}
+
+html[data-theme="light"] .remote-desktop-toolbar-shell {
+  background: #0b1220;
+  color: #e2e8f0;
+  border-color: rgba(148, 163, 184, 0.22);
+}
+
+html[data-theme="light"] .remote-desktop-toolbar-shell button {
+  color: #e2e8f0;
+}

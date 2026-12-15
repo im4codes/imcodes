@@ -710,7 +710,11 @@
         "kaiti": "KaiTi",
         "fangsong": "FangSong",
         "microsoft-jhenghei": "Microsoft JhengHei"
-      }
+      },
+      "themeLabel": "Тема",
+      "themeSystem": "Система",
+      "themeDark": "Тёмная",
+      "themeLight": "Светлая"
     },
     "execution_clone_run": "Запустить текущую задачу через клоны выполнения",
     "execution_clone_run_with_template": "Запустить текущую задачу через {{count}} клон(ов) {{name}}",
@@ -3046,7 +3050,8 @@
     "accounts_heading": "Аккаунты в системе",
     "voice_input_title": "Голосовой ввод",
     "auto_dictate_on_focus": "Автодиктовка при фокусе на поле ввода",
-    "auto_dictate_on_focus_desc": "Автоматически запускать встроенную диктовку при нажатии на поле ввода сообщения."
+    "auto_dictate_on_focus_desc": "Автоматически запускать встроенную диктовку при нажатии на поле ввода сообщения.",
+    "theme_desc": "По умолчанию следует за темой системы либо фиксирует тёмный или светлый режим."
   },
   "capabilities": {
     "eyebrow": "Переносимые возможности ИИ",

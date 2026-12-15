@@ -710,7 +710,11 @@
         "kaiti": "楷體",
         "fangsong": "仿宋",
         "microsoft-jhenghei": "微軟正黑體"
-      }
+      },
+      "themeLabel": "主題",
+      "themeSystem": "跟隨系統",
+      "themeDark": "深色",
+      "themeLight": "淺色"
     },
     "execution_clone_run": "用執行複製會話執行目前任務",
     "execution_clone_run_with_template": "複製 {{name}} ×{{count}} 並行執行目前任務",
@@ -3046,7 +3050,8 @@
     "accounts_heading": "已登入帳號",
     "voice_input_title": "語音輸入",
     "auto_dictate_on_focus": "點擊輸入框時自動聽寫",
-    "auto_dictate_on_focus_desc": "點擊或輕觸訊息輸入框時，自動直接開始行內語音聽寫。"
+    "auto_dictate_on_focus_desc": "點擊或輕觸訊息輸入框時，自動直接開始行內語音聽寫。",
+    "theme_desc": "預設跟隨系統外觀，也可手動鎖定為深色或淺色模式。"
   },
   "capabilities": {
     "eyebrow": "跨 Agent 的 AI 能力",
