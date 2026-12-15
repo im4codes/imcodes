@@ -8,3 +8,11 @@ export interface OAuthProvidersConfig {
   google: boolean;
   githubPlacement?: OAuthGithubPlacement;
 }
+
+export function isOAuthGithubPlacement(value: unknown): value is OAuthGithubPlacement {
+  return value === 'default' || value === 'bottom';
+}
+
+export function normalizeOAuthGithubPlacement(value: unknown): OAuthGithubPlacement {
+  return value === 'bottom' ? 'bottom' : 'default';
+}

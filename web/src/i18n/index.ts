@@ -7,10 +7,14 @@ import es from './locales/es.json';
 import ru from './locales/ru.json';
 import ja from './locales/ja.json';
 import ko from './locales/ko.json';
-import { isUiLocale, systemLanguagesOf, uiLocaleFromPreference } from '@shared/ui-locale.js';
+import { systemLanguagesOf, UI_LOCALE_FOLLOW_SYSTEM, uiLocaleFromPreference } from '@shared/ui-locale.js';
 import { installTranslationCache } from './translation-cache.js';
 import {
+  applyUiLocalePreference,
   detectUiLanguage,
+  readStoredUiLocalePreference,
+  resolveUiLocalePreferenceFromStorageEvent,
+  setCentralI18nStorageSyncActive,
   UI_LANG_PREF_CHANGED_EVENT,
   UI_LANG_STORAGE_KEY,
 } from './detect-language.js';
@@ -59,12 +63,21 @@ export function syncLanguageCookie(lng: string): void {
 
 export function syncSystemLanguageOnChange(): void {
   try {
-    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(UI_LANG_STORAGE_KEY) : null;
-    if (isUiLocale(raw)) return;
+    if (readStoredUiLocalePreference() !== UI_LOCALE_FOLLOW_SYSTEM) return;
     const detected = detectUiLanguage();
     if (i18n.language !== detected) {
       void i18n.changeLanguage(detected);
     }
+  } catch {
+    // Ignore restricted window/storage environments.
+  }
+}
+
+export function syncLanguagePreferenceFromStorage(e: StorageEvent): void {
+  try {
+    if (e.key !== null && e.key !== UI_LANG_STORAGE_KEY) return;
+    const nextPref = resolveUiLocalePreferenceFromStorageEvent(e);
+    applyUiLocalePreference(nextPref, i18n, { persist: false, forceChange: false });
   } catch {
     // Ignore restricted window/storage environments.
   }
@@ -79,8 +92,10 @@ if (typeof document !== 'undefined' && document.documentElement) {
 }
 syncLanguageCookie(initialResolvedLang);
 
+setCentralI18nStorageSyncActive(true);
 if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
   window.addEventListener('languagechange', syncSystemLanguageOnChange);
+  window.addEventListener('storage', syncLanguagePreferenceFromStorage);
 }
 
 i18n.on('languageChanged', (lng) => {

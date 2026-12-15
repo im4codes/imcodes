@@ -594,22 +594,109 @@ describe('LoginPage OAuth desktop_callback forwarding', () => {
     vi.unstubAllGlobals();
   });
 
-  it('renders both GitHub and Google sign-in buttons and forwards desktop_callback for Google OAuth', () => {
+  it('renders both GitHub and Google sign-in buttons and forwards desktop_callback for Google OAuth after config fallback settles', async () => {
     render(<LoginPage serverUrl="https://app.im.codes" onLogin={vi.fn()} showGithub />);
     expect(screen.getByRole('button', { name: 'login.github_signin' })).toBeTruthy();
-    const googleBtn = screen.getByRole('button', { name: 'login.google_signin' });
+    const googleBtn = screen.getByRole('button', { name: 'login.google_signin' }) as HTMLButtonElement;
+    await waitFor(() => expect(googleBtn.disabled).toBe(false));
     fireEvent.click(googleBtn);
-    const navUrl = new URL(window.location.href, 'https://app.im.codes');
-    expect(navUrl.pathname).toBe('/api/auth/google');
-    expect(navUrl.searchParams.get('desktop_callback')).toBe(validCallback);
+    await waitFor(() => {
+      const navUrl = new URL(window.location.href, 'https://app.im.codes');
+      expect(navUrl.pathname).toBe('/api/auth/google');
+      expect(navUrl.searchParams.get('desktop_callback')).toBe(validCallback);
+    });
   });
 
-  it('forwards desktop_callback for GitHub OAuth', () => {
+  it('forwards desktop_callback for GitHub OAuth after config fallback settles', async () => {
     render(<LoginPage serverUrl="https://app.im.codes" onLogin={vi.fn()} showGithub />);
-    fireEvent.click(screen.getByRole('button', { name: 'login.github_signin' }));
-    const navUrl = new URL(window.location.href, 'https://app.im.codes');
-    expect(navUrl.pathname).toBe('/api/auth/github');
-    expect(navUrl.searchParams.get('desktop_callback')).toBe(validCallback);
+    const githubBtn = screen.getByRole('button', { name: 'login.github_signin' }) as HTMLButtonElement;
+    await waitFor(() => expect(githubBtn.disabled).toBe(false));
+    fireEvent.click(githubBtn);
+    await waitFor(() => {
+      const navUrl = new URL(window.location.href, 'https://app.im.codes');
+      expect(navUrl.pathname).toBe('/api/auth/github');
+      expect(navUrl.searchParams.get('desktop_callback')).toBe(validCallback);
+    });
+  });
+
+  it('prevents navigation or completion callback when clicking pending disabled OAuth entries, and preserves fallback on 404/network error', async () => {
+    const { apiFetch } = await import('../../src/api.js');
+
+    // Case 1: Deferred response disables Google — click while pending must neither call onBeforeWebComplete nor navigate.
+    let resolveGoogleDisabled!: (value: unknown) => void;
+    vi.mocked(apiFetch).mockImplementation(async (path: string) => {
+      if (path === '/api/auth/oauth/config') {
+        return new Promise((resolve) => { resolveGoogleDisabled = resolve; });
+      }
+      return { emailAuthEnabled: false };
+    });
+    const onBeforeWebComplete1 = vi.fn();
+    const initialHref = `https://app.im.codes/?desktop_callback=${encodedCallback}`;
+    const view1 = render(
+      <LoginPage serverUrl="https://app.im.codes" onLogin={vi.fn()} onBeforeWebComplete={onBeforeWebComplete1} showGithub />,
+    );
+    const pendingGoogleBtn = view1.getByRole('button', { name: 'login.google_signin' }) as HTMLButtonElement;
+    expect(pendingGoogleBtn.disabled).toBe(true);
+    fireEvent.click(pendingGoogleBtn);
+    expect(onBeforeWebComplete1).not.toHaveBeenCalled();
+    expect(window.location.href).toBe(initialHref);
+
+    resolveGoogleDisabled({ github: true, google: false });
+    await waitFor(() => {
+      expect(view1.queryByRole('button', { name: 'login.google_signin' })).toBeNull();
+    });
+    expect(onBeforeWebComplete1).not.toHaveBeenCalled();
+    expect(window.location.href).toBe(initialHref);
+    view1.unmount();
+
+    // Case 2: Deferred response disables GitHub — click while pending must neither call onBeforeWebComplete nor navigate.
+    let resolveGithubDisabled!: (value: unknown) => void;
+    vi.mocked(apiFetch).mockImplementation(async (path: string) => {
+      if (path === '/api/auth/oauth/config') {
+        return new Promise((resolve) => { resolveGithubDisabled = resolve; });
+      }
+      return { emailAuthEnabled: false };
+    });
+    const onBeforeWebComplete2 = vi.fn();
+    const view2 = render(
+      <LoginPage serverUrl="https://app.im.codes" onLogin={vi.fn()} onBeforeWebComplete={onBeforeWebComplete2} showGithub />,
+    );
+    const pendingGithubBtn = view2.getByRole('button', { name: 'login.github_signin' }) as HTMLButtonElement;
+    expect(pendingGithubBtn.disabled).toBe(true);
+    fireEvent.click(pendingGithubBtn);
+    expect(onBeforeWebComplete2).not.toHaveBeenCalled();
+    expect(window.location.href).toBe(initialHref);
+
+    resolveGithubDisabled({ github: false, google: true });
+    await waitFor(() => {
+      expect(view2.queryByRole('button', { name: 'login.github_signin' })).toBeNull();
+    });
+    expect(onBeforeWebComplete2).not.toHaveBeenCalled();
+    expect(window.location.href).toBe(initialHref);
+    view2.unmount();
+
+    // Case 3: Legacy / 404 / network failure still settles to enabled fallback and forwards desktop_callback.
+    vi.mocked(apiFetch).mockImplementation(async (path: string) => {
+      if (path === '/api/auth/oauth/config') {
+        throw new Error('404');
+      }
+      return { emailAuthEnabled: false };
+    });
+    const onBeforeWebComplete3 = vi.fn();
+    const view3 = render(
+      <LoginPage serverUrl="https://app.im.codes" onLogin={vi.fn()} onBeforeWebComplete={onBeforeWebComplete3} showGithub />,
+    );
+    const fallbackGoogleBtn = view3.getByRole('button', { name: 'login.google_signin' }) as HTMLButtonElement;
+    await waitFor(() => expect(fallbackGoogleBtn.disabled).toBe(false));
+    fireEvent.click(fallbackGoogleBtn);
+    await waitFor(() => {
+      expect(onBeforeWebComplete3).toHaveBeenCalledTimes(1);
+      const navUrl = new URL(window.location.href, 'https://app.im.codes');
+      expect(navUrl.pathname).toBe('/api/auth/google');
+      expect(navUrl.searchParams.get('desktop_callback')).toBe(validCallback);
+    });
+    view3.unmount();
+    vi.mocked(apiFetch).mockResolvedValue({ emailAuthEnabled: false });
   });
 });
 

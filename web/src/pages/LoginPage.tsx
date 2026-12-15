@@ -1,6 +1,11 @@
 import { useCallback, useState, useEffect, useRef } from 'preact/hooks';
 import { DESKTOP_SETUP_CALLBACK_QUERY_PARAM, parseDesktopSetupCallbackUrl } from '@shared/desktop-setup-auth.js';
-import type { OAuthGithubPlacement, OAuthProvidersConfig } from '@shared/oauth-config.js';
+import {
+  isOAuthGithubPlacement,
+  normalizeOAuthGithubPlacement,
+  type OAuthGithubPlacement,
+  type OAuthProvidersConfig,
+} from '@shared/oauth-config.js';
 import { useTranslation } from 'react-i18next';
 import type { SavedAccountInfo } from '@shared/multi-account.js';
 import { startRegistration, startAuthentication } from '@simplewebauthn/browser';
@@ -59,9 +64,7 @@ export interface LoginAuthAttempt {
   finish: () => void;
 }
 
-function normalizeGithubPlacement(value: unknown): OAuthGithubPlacement {
-  return value === 'bottom' ? 'bottom' : 'default';
-}
+type ResolvedOAuthProvidersState = OAuthProvidersConfig & { githubPlacement: OAuthGithubPlacement };
 
 function renderGithubIcon() {
   return (
@@ -207,11 +210,27 @@ export function LoginPage({
     window.location.reload();
   }, []);
   const [mode, setMode] = useState<LoginMode>(initialMode);
-  const [oauthProviders, setOauthProviders] = useState<OAuthProvidersConfig & { githubPlacement: OAuthGithubPlacement }>(() => ({
+  const [oauthProviders, setOauthProviders] = useState<ResolvedOAuthProvidersState>(() => ({
     github: oauthProvidersProp?.github ?? true,
     google: oauthProvidersProp?.google ?? true,
-    githubPlacement: normalizeGithubPlacement(oauthProvidersProp?.githubPlacement),
+    githubPlacement: normalizeOAuthGithubPlacement(oauthProvidersProp?.githubPlacement),
   }));
+  const [oauthProvidersResolved, setOauthProvidersResolved] = useState<{ github: boolean; google: boolean }>(() => ({
+    github: oauthProvidersProp?.github !== undefined,
+    google: oauthProvidersProp?.google !== undefined,
+  }));
+  const oauthProvidersRef = useRef(oauthProviders);
+  oauthProvidersRef.current = oauthProviders;
+  const oauthProvidersResolvedRef = useRef(oauthProvidersResolved);
+  oauthProvidersResolvedRef.current = oauthProvidersResolved;
+  const oauthConfigPromiseRef = useRef<Promise<ResolvedOAuthProvidersState> | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const [emailAuthEnabled, setEmailAuthEnabled] = useState(emailAuthEnabledProp === true);
   const [email, setEmail] = useState('');
   const [emailCode, setEmailCode] = useState('');
@@ -591,37 +610,63 @@ export function LoginPage({
   };
 
   useEffect(() => {
-    if (
-      oauthProvidersProp?.github !== undefined
-      || oauthProvidersProp?.google !== undefined
-      || oauthProvidersProp?.githubPlacement !== undefined
-    ) {
-      setOauthProviders({
-        github: oauthProvidersProp?.github ?? true,
-        google: oauthProvidersProp?.google ?? true,
-        githubPlacement: normalizeGithubPlacement(oauthProvidersProp?.githubPlacement),
-      });
-    }
-    if (oauthProvidersProp?.github !== undefined && oauthProvidersProp?.google !== undefined) {
+    const explicitGithub = oauthProvidersProp?.github;
+    const explicitGoogle = oauthProvidersProp?.google;
+    const explicitPlacement = oauthProvidersProp?.githubPlacement;
+    const fallbackState = (): ResolvedOAuthProvidersState => ({
+      github: explicitGithub ?? true,
+      google: explicitGoogle ?? true,
+      githubPlacement: normalizeOAuthGithubPlacement(explicitPlacement),
+    });
+
+    if (explicitGithub !== undefined && explicitGoogle !== undefined) {
+      const resolved = fallbackState();
+      oauthConfigPromiseRef.current = Promise.resolve(resolved);
+      oauthProvidersRef.current = resolved;
+      oauthProvidersResolvedRef.current = { github: true, google: true };
+      setOauthProviders(resolved);
+      setOauthProvidersResolved({ github: true, google: true });
       return;
     }
+
+    const immediate = fallbackState();
+    const immediateResolved = {
+      github: explicitGithub !== undefined,
+      google: explicitGoogle !== undefined,
+    };
+    oauthProvidersRef.current = immediate;
+    oauthProvidersResolvedRef.current = immediateResolved;
+    setOauthProviders(immediate);
+    setOauthProvidersResolved(immediateResolved);
+
     let cancelled = false;
-    void fetchOAuthConfig()
+    const settle = (next: ResolvedOAuthProvidersState): ResolvedOAuthProvidersState => {
+      oauthProvidersRef.current = next;
+      oauthProvidersResolvedRef.current = { github: true, google: true };
+      if (!cancelled) {
+        setOauthProviders(next);
+        setOauthProvidersResolved({ github: true, google: true });
+      }
+      return next;
+    };
+
+    const inFlight = fetchOAuthConfig()
       .then((res) => {
-        if (cancelled || !res || typeof res !== 'object') return;
+        if (!res || typeof res !== 'object') return settle(fallbackState());
         const hasGithub = typeof res.github === 'boolean';
         const hasGoogle = typeof res.google === 'boolean';
-        const hasPlacement = res.githubPlacement === 'default' || res.githubPlacement === 'bottom';
-        if (!hasGithub && !hasGoogle && !hasPlacement) return;
-        setOauthProviders({
-          github: oauthProvidersProp?.github ?? (hasGithub ? res.github : true),
-          google: oauthProvidersProp?.google ?? (hasGoogle ? res.google : true),
-          githubPlacement: oauthProvidersProp?.githubPlacement !== undefined
-            ? normalizeGithubPlacement(oauthProvidersProp.githubPlacement)
+        const hasPlacement = isOAuthGithubPlacement(res.githubPlacement);
+        return settle({
+          github: explicitGithub ?? (hasGithub ? res.github : true),
+          google: explicitGoogle ?? (hasGoogle ? res.google : true),
+          githubPlacement: explicitPlacement !== undefined
+            ? normalizeOAuthGithubPlacement(explicitPlacement)
             : (hasPlacement ? res.githubPlacement! : 'default'),
         });
       })
-      .catch(() => {});
+      .catch(() => settle(fallbackState()));
+
+    oauthConfigPromiseRef.current = inFlight;
     return () => {
       cancelled = true;
     };
@@ -653,7 +698,12 @@ export function LoginPage({
     return () => clearTimeout(timer);
   }, [resendCooldown]);
 
-  const handleOAuthProvider = (provider: 'github' | 'google') => {
+  const handleOAuthProvider = async (provider: 'github' | 'google') => {
+    let current = oauthProvidersRef.current;
+    if (!oauthProvidersResolvedRef.current[provider] && oauthConfigPromiseRef.current) {
+      current = await oauthConfigPromiseRef.current;
+    }
+    if (!mountedRef.current || !current[provider]) return;
     if (pendingPasskeyRef.current) cancelPendingPasskeyCeremony();
     const attempt = startAuthAttempt();
     if (!attempt) return;
@@ -664,7 +714,7 @@ export function LoginPage({
       params.set(DESKTOP_SETUP_CALLBACK_QUERY_PARAM, desktopCallback);
     }
     try {
-      onBeforeWebComplete?.();
+      onBeforeWebCompleteRef.current?.();
       window.location.href = `/api/auth/${provider}?${params}`;
     } finally {
       // Navigation owns the server-side ceremony. Releasing the local lock is
@@ -1436,7 +1486,7 @@ export function LoginPage({
                 class="btn btn-ghost"
                 style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, marginBottom: 10 }}
                 onClick={handleGithub}
-                disabled={loading && !passkeyPromptPending}
+                disabled={!oauthProvidersResolved.github || (loading && !passkeyPromptPending)}
               >
                 {renderGithubIcon()}
                 {t('login.github_signin')}
@@ -1448,7 +1498,7 @@ export function LoginPage({
                 class="btn btn-ghost"
                 style={{ width: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, marginBottom: 10 }}
                 onClick={handleGoogle}
-                disabled={loading && !passkeyPromptPending}
+                disabled={!oauthProvidersResolved.google || (loading && !passkeyPromptPending)}
               >
                 <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
                   <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"/>
@@ -1509,7 +1559,7 @@ export function LoginPage({
                   aria-label={t('login.github_signin')}
                   title={t('login.github_signin')}
                   onClick={handleGithub}
-                  disabled={loading && !passkeyPromptPending}
+                  disabled={!oauthProvidersResolved.github || (loading && !passkeyPromptPending)}
                 >
                   {renderGithubIcon()}
                 </button>

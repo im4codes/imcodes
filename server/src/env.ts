@@ -1,5 +1,5 @@
 import type { Database } from './db/client.js';
-import type { OAuthGithubPlacement, OAuthProvidersConfig } from '../../shared/oauth-config.js';
+import { normalizeOAuthGithubPlacement, type OAuthGithubPlacement, type OAuthProvidersConfig } from '../../shared/oauth-config.js';
 import { getEmailConfigStatus } from './services/email.js';
 
 /** Environment config loaded from process.env (no DB, that's injected at runtime). */
@@ -468,10 +468,6 @@ function isOAuthProviderEnabled(flagRaw: string | undefined, clientIdRaw: string
   return Boolean(clientIdRaw?.trim());
 }
 
-function normalizeGithubPlacement(raw: string | undefined): OAuthGithubPlacement {
-  return raw?.trim().toLowerCase() === 'bottom' ? 'bottom' : 'default';
-}
-
 /**
  * Determine which primary OAuth providers are available on this deployment.
  * Explicit `AUTH_*_ENABLED=false|0` always disables; `true|1` enables (for relay-backed
@@ -481,6 +477,6 @@ export function getOAuthProvidersStatus(env: Partial<EnvConfig>): OAuthProviders
   return {
     github: isOAuthProviderEnabled(env.AUTH_GITHUB_ENABLED, env.GITHUB_CLIENT_ID),
     google: isOAuthProviderEnabled(env.AUTH_GOOGLE_ENABLED, env.GOOGLE_CLIENT_ID),
-    githubPlacement: normalizeGithubPlacement(env.AUTH_GITHUB_PLACEMENT),
+    githubPlacement: normalizeOAuthGithubPlacement(env.AUTH_GITHUB_PLACEMENT?.trim().toLowerCase()),
   };
 }

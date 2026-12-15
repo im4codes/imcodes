@@ -76,4 +76,42 @@ describe('web i18n follow-system & languagechange sync', () => {
     const { pickLocale } = await import('../src/components/VoiceInput.js');
     expect(pickLocale()).toBe('ja-JP');
   });
+
+  it('applies cross-tab storage set, remove, and clear events to i18n, html.lang, and cookie', async () => {
+    setBrowserLanguages(['en-US']);
+    const mod = await import('../src/i18n/index.js');
+    expect(mod.default.language).toBe('en');
+    expect(document.documentElement.lang).toBe('en');
+
+    // Cross-tab set explicit locale
+    localStorage.setItem('imcodes_lang', 'ja');
+    window.dispatchEvent(new StorageEvent('storage', { key: 'imcodes_lang', newValue: 'ja', oldValue: null }));
+    await vi.waitFor(() => {
+      expect(mod.default.language).toBe('ja');
+      expect(document.documentElement.lang).toBe('ja');
+      expect(document.cookie).toContain('imcodes_lang=ja');
+    });
+
+    // Cross-tab remove -> falls back to system language ('zh-CN')
+    setBrowserLanguages(['zh-CN']);
+    localStorage.removeItem('imcodes_lang');
+    window.dispatchEvent(new StorageEvent('storage', { key: 'imcodes_lang', newValue: null, oldValue: 'ja' }));
+    await vi.waitFor(() => {
+      expect(mod.default.language).toBe('zh-CN');
+      expect(document.documentElement.lang).toBe('zh-CN');
+    });
+
+    // Cross-tab explicit 'ko', then localStorage.clear() (key: null)
+    localStorage.setItem('imcodes_lang', 'ko');
+    window.dispatchEvent(new StorageEvent('storage', { key: 'imcodes_lang', newValue: 'ko', oldValue: null }));
+    await vi.waitFor(() => expect(mod.default.language).toBe('ko'));
+
+    setBrowserLanguages(['es-ES']);
+    localStorage.clear();
+    window.dispatchEvent(new StorageEvent('storage', { key: null }));
+    await vi.waitFor(() => {
+      expect(mod.default.language).toBe('es');
+      expect(document.documentElement.lang).toBe('es');
+    });
+  });
 });
