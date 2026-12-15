@@ -2226,6 +2226,21 @@ describe('pair MCP projections', () => {
       await expect(exec2Handlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]!({ taskId: 'res-task-1', action: 'release', resource: 'machine:211' })).resolves.toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN });
       await expect(outsiderHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]!({ taskId: 'res-task-1', action: 'release', resource: 'machine:211' })).resolves.toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN });
       await expect(aud1Handlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]!({ action: 'release', resource: 'machine:211' })).resolves.toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN });
+      // Same-pair multi-holder shared lock: aud1 joins shared machine:211, releases it once, repeats idempotently while exec1 still holds it, and can re-claim cleanly
+      await expect(aud1Handlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]!({ resource: 'machine:211', mode: 'shared' })).resolves.toMatchObject({ status: 'ok', claimed: true });
+      const audRelOnce = await aud1Handlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]!({ action: 'release', resource: 'machine:211' }) as any;
+      expect(audRelOnce).toMatchObject({ status: 'ok', released: true });
+      expect(audRelOnce.releasedClaims).toMatchObject([{ owner: AUD, resource: 'machine:211' }]);
+      expect(audRelOnce.claims.map((c: any) => c.owner)).toEqual([EXEC]);
+      // Duplicate repeat release by aud1 while exec1 STILL holds machine:211 MUST succeed idempotently (NOT forbidden!)
+      await expect(aud1Handlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]!({ action: 'release', resource: 'machine:211' })).resolves.toMatchObject({ status: 'ok', released: true, releasedClaims: [] });
+      // Non-holder (outsider / other participant who never claimed machine:sole) still gets forbidden
+      await expect(exec1Handlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]!({ resource: 'machine:sole', mode: 'exclusive' })).resolves.toMatchObject({ status: 'ok', claimed: true });
+      await expect(aud1Handlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]!({ action: 'release', resource: 'machine:sole' })).resolves.toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN });
+      await expect(exec1Handlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]!({ action: 'release', resource: 'machine:sole' })).resolves.toMatchObject({ status: 'ok', released: true });
+      // Re-claim after tombstone release succeeds cleanly
+      await expect(aud1Handlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]!({ resource: 'machine:211', mode: 'shared' })).resolves.toMatchObject({ status: 'ok', claimed: true });
+      await expect(aud1Handlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]!({ action: 'release', resource: 'machine:211' })).resolves.toMatchObject({ status: 'ok', released: true });
       // Reject whitespace/empty resource when passed
       await expect(exec1Handlers[MEMORY_MCP_TOOL_NAMES.PAIR_RESOURCE_CLAIM]!({ action: 'release', resource: '   ' })).resolves.toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED });
 

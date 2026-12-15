@@ -1,6 +1,10 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createRequire } from 'node:module';
 import { putTaskPairFixture } from '../../helpers/task-pair-fixture.js';
-import { describe, expect, it } from 'vitest';
-import { TaskPairStore, setTaskPairStoreForTests } from '../../../src/daemon/task-pairs/store.js';
+import { describe, expect, it, vi } from 'vitest';
+import { TaskPairStore, TaskPairWriteConflictError, setTaskPairStoreForTests } from '../../../src/daemon/task-pairs/store.js';
 import { MainCheckoutGuard } from '../../../src/daemon/task-pairs/main-checkout-guard.js';
 import { TaskPairService } from '../../../src/daemon/task-pairs/service.js';
 import { TASK_PAIR_RESOURCE_DEFAULT_TTL_MS, TASK_PAIR_TIMELINE_EVENT, scanTaskPairMarkers } from '../../../shared/task-pair.js';
@@ -127,6 +131,144 @@ describe('pair resource claims', () => {
       pausePair('p', 't_pass', 'brain', 'dependencies', ['t_up'], 'wait upstream');
       expect(store.listResourceClaimsForPair('p', 't_pass')).toEqual([]);
       expect(store.getPair('p', 't_pass')?.state.resourceClaims).toEqual([]);
+    } finally {
+      await service.dispose();
+      setTaskPairStoreForTests(undefined);
+    }
+  });
+
+  it('prevents colon claim_id collisions across task/resource combinations and preserves legacy claimId renewal after reopen', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-claims-colon-'));
+    const dbPath = join(dir, 'pairs.sqlite');
+    let store: TaskPairStore | undefined;
+    let reopened: TaskPairStore | undefined;
+    try {
+      store = new TaskPairStore(dbPath);
+      const c1 = store.tryClaimResource({ project: 'p', taskId: 't', owner: 'b', resource: 'machine:211', mode: 'exclusive', ttlMs: 600_000, now: 100 });
+      const c2 = store.tryClaimResource({ project: 'p', taskId: 't:machine', owner: 'b', resource: '211', mode: 'shared', ttlMs: 600_000, now: 110 });
+      expect(c1.ok && c2.ok).toBe(true);
+      if (!c1.ok || !c2.ok) return;
+      expect(c1.claim.claimId).not.toBe(c2.claim.claimId);
+      // t's exclusive claim on machine:211 MUST remain exclusive and block shared callers!
+      expect(store.tryClaimResource({ project: 'p', taskId: 't_other', owner: 'e2', resource: 'machine:211', mode: 'shared', ttlMs: 600_000, now: 120 }).ok).toBe(false);
+      expect(store.listResourceClaimsForPair('p', 't', 130)).toMatchObject([{ claimId: c1.claim.claimId, resource: 'machine:211', mode: 'exclusive' }]);
+      expect(store.listResourceClaimsForPair('p', 't:machine', 130)).toMatchObject([{ claimId: c2.claim.claimId, resource: '211', mode: 'shared' }]);
+
+      // Reopen DB and verify isolation & legacy claim_id reuse without collision
+      store.close();
+      store = undefined;
+
+      // Insert a pre-fix legacy colon-joined claim_id directly to confirm inplace renewal compatibility
+      const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as { DatabaseSync: new (p: string) => any };
+      const rawDb = new DatabaseSync(dbPath);
+      rawDb.prepare('INSERT INTO task_pair_resource_claims (claim_id, project, task_id, owner, resource, mode, claimed_at, renewed_at, expires_at, released_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)')
+        .run('p:legacy:res:b', 'p', 'legacy', 'b', 'res', 'exclusive', 50, 50, 700_000);
+      rawDb.close();
+
+      reopened = new TaskPairStore(dbPath);
+      expect(reopened.listResourceClaimsForPair('p', 't', 150)).toMatchObject([{ claimId: c1.claim.claimId, mode: 'exclusive' }]);
+      expect(reopened.listResourceClaimsForPair('p', 't:machine', 150)).toMatchObject([{ claimId: c2.claim.claimId, mode: 'shared' }]);
+      // Renewing legacy claim reuses its legacy claim_id cleanly
+      const legacyDowngrade = reopened.tryClaimResource({ project: 'p', taskId: 'legacy', owner: 'b', resource: 'res', mode: 'shared', ttlMs: 600_000, now: 200 });
+      expect(legacyDowngrade).toMatchObject({ ok: true, claim: { claimId: 'p:legacy:res:b', mode: 'shared', claimedAt: 50, renewedAt: 200 } });
+      // Releasing only t:machine / 211 leaves t / machine:211 intact
+      expect(reopened.releaseResourceClaim({ project: 'p', taskId: 't:machine', resource: '211', owner: 'b', now: 210 })).toHaveLength(1);
+      expect(reopened.listResourceClaimsForPair('p', 't', 210)).toMatchObject([{ resource: 'machine:211', mode: 'exclusive' }]);
+    } finally {
+      try { store?.close(); } catch { /* ignore */ }
+      try { reopened?.close(); } catch { /* ignore */ }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('serializes two SQLite connections, prevents duplicate release returns, and rolls back lock release on savePair/patchScheduling failure', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-claims-tx-'));
+    const dbPath = join(dir, 'pairs.sqlite');
+    let conn1: TaskPairStore | undefined;
+    let conn2: TaskPairStore | undefined;
+    let reopened: TaskPairStore | undefined;
+    try {
+      conn1 = new TaskPairStore(dbPath);
+      conn2 = new TaskPairStore(dbPath);
+
+      // Two connections releasing the exact same claim: only one returns the released row
+      expect(conn1.tryClaimResource({ project: 'p', taskId: 'race', owner: 'e1', resource: 'port:5000', mode: 'exclusive', ttlMs: 600_000, now: 100 }).ok).toBe(true);
+      const r1 = conn1.releaseResourceClaim({ project: 'p', taskId: 'race', resource: 'port:5000', owner: 'e1', now: 200 });
+      const r2 = conn2.releaseResourceClaim({ project: 'p', taskId: 'race', resource: 'port:5000', owner: 'e1', now: 201 });
+      expect(r1).toHaveLength(1);
+      expect(r2).toEqual([]);
+
+      // Two connections: conn1 holds shared, upgrades to exclusive -> serialized cleanly; conn2 then conflicts
+      expect(conn1.tryClaimResource({ project: 'p', taskId: 't1', owner: 'e1', resource: 'machine:tx', mode: 'shared', ttlMs: 600_000, now: 300 }).ok).toBe(true);
+      expect(conn1.tryClaimResource({ project: 'p', taskId: 't1', owner: 'e1', resource: 'machine:tx', mode: 'exclusive', ttlMs: 600_000, now: 310 }).ok).toBe(true);
+      expect(conn2.tryClaimResource({ project: 'p', taskId: 't2', owner: 'e2', resource: 'machine:tx', mode: 'shared', ttlMs: 600_000, now: 320 })).toMatchObject({ ok: false, conflict: { taskId: 't1', mode: 'exclusive' } });
+
+      // Rollback atomicity: failed savePair CAS (or duplicate event) must NOT leave lock released on reopen, and must NOT notify listener
+      const saved = putTaskPairFixture(conn1, 'p', {
+        taskId: 't_tx', brain: 'brain', executor: 'e1', auditor: 'a1', title: 't_tx', status: 'in_audit',
+        flags: [], flagSides: {}, round: 1, blocking: ['P0'], previousAuditors: [], capCounts: {}, capRound: 1, createdAt: 100, updatedAt: 100,
+      });
+      const claimed = conn1.claimPairResource({ project: 'p', taskId: 't_tx', owner: 'e1', resource: 'machine:atomic', mode: 'exclusive', ttlMs: 600_000, now: 400 });
+      expect(claimed.ok).toBe(true);
+      const listener = vi.fn();
+      conn1.onPairSaved(listener);
+      expect(() => conn1!.savePair('p', { ...claimed.ok ? claimed.pair : saved.state, status: 'passed', updatedAt: 410 }, {
+        expectedRevision: 'stale-revision',
+        releaseResourceClaimsAt: 410,
+      })).toThrow(TaskPairWriteConflictError);
+      expect(listener).not.toHaveBeenCalled();
+
+      // Failed patchScheduling (wrong expected scheduling) must NOT release claims either
+      expect(conn1.patchScheduling('p', 't_tx', { manual: true, epoch: 99, dependsOn: [], since: 1, writer: 'brain' }, { manual: true, epoch: 100, dependsOn: [], since: 420, writer: 'brain' }, 420, { releaseResourceClaimsAt: 420 })).toBeUndefined();
+      expect(listener).not.toHaveBeenCalled();
+
+      conn1.close(); conn1 = undefined;
+      conn2.close(); conn2 = undefined;
+      reopened = new TaskPairStore(dbPath);
+      expect(reopened.listResourceClaimsForPair('p', 't_tx', 430)).toMatchObject([{ resource: 'machine:atomic', mode: 'exclusive' }]);
+      expect(reopened.getPair('p', 't_tx')?.state.status).toBe('in_audit');
+      expect(reopened.getPair('p', 't_tx')?.state.resourceClaims).toMatchObject([{ resource: 'machine:atomic' }]);
+    } finally {
+      try { conn1?.close(); } catch { /* ignore */ }
+      try { conn2?.close(); } catch { /* ignore */ }
+      try { reopened?.close(); } catch { /* ignore */ }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects explicit empty/whitespace resource in CLAIM marker and store without widening to all claims', async () => {
+    const store = new TaskPairStore(':memory:');
+    setTaskPairStoreForTests(store);
+    const service = new TaskPairService();
+    try {
+      putTaskPairFixture(store, 'p', {
+        taskId: 't_empty', brain: 'brain', executor: 'e1', auditor: 'none', title: 't_empty', status: 'working',
+        flags: [], flagSides: {}, round: 1, blocking: ['P0'], previousAuditors: [], capCounts: {}, capRound: 1, createdAt: 100, updatedAt: 100,
+      });
+      expect(service.claimResource({ project: 'p', taskId: 't_empty', owner: 'e1', resource: 'machine:1', mode: 'exclusive', ttlMs: 600_000, now: 110 }).ok).toBe(true);
+      expect(service.claimResource({ project: 'p', taskId: 't_empty', owner: 'e1', resource: 'machine:2', mode: 'exclusive', ttlMs: 600_000, now: 120 }).ok).toBe(true);
+
+      // 1. Explicit whitespace and empty string in CLAIM marker must fail with NO side effects
+      const spaceRelease = service.applyMarker({ project: 'p', writer: 'e1', marker: scanTaskPairMarkers('<!-- IMCODES_TASK CLAIM t_empty action=release resource="   " -->').markers[0]!, source: 'marker', eventId: 'rel-space', now: 130 });
+      expect(spaceRelease.unusual).toBe(true);
+      expect(spaceRelease.effect).toBe('validation_failed');
+      const emptyRelease = service.applyMarker({ project: 'p', writer: 'e1', marker: scanTaskPairMarkers('<!-- IMCODES_TASK CLAIM t_empty action=release resource="" -->').markers[0]!, source: 'marker', eventId: 'rel-empty', now: 135 });
+      expect(emptyRelease.unusual).toBe(true);
+      expect(emptyRelease.effect).toBe('validation_failed');
+      // 2. Store layer explicit empty filters release zero rows (never widen to all)
+      expect(store.releaseResourceClaim({ project: 'p', taskId: 't_empty', resource: '   ', now: 140 })).toEqual([]);
+      expect(store.releaseResourceClaim({ project: 'p', taskId: 't_empty', owner: '', now: 141 })).toEqual([]);
+      expect(store.releasePairResource({ project: 'p', taskId: 't_empty', actor: 'e1', resource: '   ', now: 142 })).toEqual({ ok: false, reason: 'validation_failed' });
+      expect(store.listResourceClaimsForPair('p', 't_empty', 145)).toHaveLength(2);
+
+      // 3. Valid single resource releases ONLY that resource; omitted resource releases remaining
+      const singleRelease = service.applyMarker({ project: 'p', writer: 'e1', marker: scanTaskPairMarkers('<!-- IMCODES_TASK CLAIM t_empty action=release resource="machine:1" -->').markers[0]!, source: 'marker', eventId: 'rel-one', now: 150 });
+      expect(singleRelease.effect).toBe('resource_released');
+      expect(singleRelease.pair?.resourceClaims?.map((c) => c.resource)).toEqual(['machine:2']);
+
+      const omitRelease = service.applyMarker({ project: 'p', writer: 'e1', marker: scanTaskPairMarkers('<!-- IMCODES_TASK CLAIM t_empty action=release -->').markers[0]!, source: 'marker', eventId: 'rel-all', now: 160 });
+      expect(omitRelease.effect).toBe('resource_released');
+      expect(omitRelease.pair?.resourceClaims).toEqual([]);
     } finally {
       await service.dispose();
       setTaskPairStoreForTests(undefined);

@@ -3527,10 +3527,17 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           ...(resource ? { resource } : {}),
         });
         if (!result.ok) {
-          return error(
-            result.reason === 'forbidden' ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN : MCP_ERROR_REASONS.PROJECTION_UNAVAILABLE,
-            result.reason === 'forbidden' ? 'only the claim owner or task Brain may release this resource claim' : 'task pair not found',
-          );
+          const mcpReason = result.reason === 'forbidden'
+            ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
+            : result.reason === 'validation_failed'
+              ? MCP_ERROR_REASONS.VALIDATION_FAILED
+              : MCP_ERROR_REASONS.PROJECTION_UNAVAILABLE;
+          const msg = result.reason === 'forbidden'
+            ? 'only the claim owner or task Brain may release this resource claim'
+            : result.reason === 'validation_failed'
+              ? 'resource must be a non-empty string'
+              : 'task pair not found';
+          return error(mcpReason, msg);
         }
         return {
           status: 'ok',

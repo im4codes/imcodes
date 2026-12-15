@@ -9,6 +9,7 @@ import { TASK_PAIR_TITLE_ACCESS_FIELD, type TaskPairTitleAccess } from '../../..
  * engine can be removed without touching pair data. The full pair state is a
  * JSON column; the columns beside it exist only for lookups.
  */
+import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -352,6 +353,62 @@ export class TaskPairStore {
   readonly #pendingLiveness = new Map<string, TaskPairLiveness>();
   #livenessFlushTimer: ReturnType<typeof setTimeout> | undefined;
   readonly #projectSettingsCache = new Map<string, TaskPairProjectSettings>();
+  #txDepth = 0;
+  readonly #pendingNotifications: Array<{ project: string; taskId: string }> = [];
+
+  #withImmediateTx<T>(fn: () => T): T {
+    if (this.#txDepth > 0) {
+      return fn();
+    }
+    this.#db.exec('BEGIN IMMEDIATE');
+    this.#txDepth += 1;
+    let result: T;
+    try {
+      result = fn();
+      this.#db.exec('COMMIT');
+    } catch (error) {
+      this.#pendingNotifications.length = 0;
+      try { this.#db.exec('ROLLBACK'); } catch { /* ignore secondary rollback error */ }
+      throw error;
+    } finally {
+      this.#txDepth -= 1;
+    }
+    this.#flushPostCommitNotifications();
+    return result;
+  }
+
+  #queueOrNotifyPairSaved(project: string, taskId: string): void {
+    if (this.#txDepth > 0) {
+      this.#pendingNotifications.push({ project, taskId });
+      return;
+    }
+    this.#emitPairSaved(project, taskId);
+  }
+
+  #flushPostCommitNotifications(): void {
+    if (this.#pendingNotifications.length === 0) return;
+    const queued = this.#pendingNotifications.splice(0);
+    const seen = new Set<string>();
+    for (const entry of queued) {
+      const key = pairKey(entry.project, entry.taskId);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      this.#emitPairSaved(entry.project, entry.taskId);
+    }
+  }
+
+  #emitPairSaved(project: string, taskId: string): void {
+    this.#pendingLiveness.delete(pairKey(project, taskId));
+    this.#livenessDbWriteAt.delete(pairKey(project, taskId));
+    const key = pairKey(project, taskId);
+    for (const cacheKey of this.#legacyRoleAssignedCache.keys()) {
+      if (cacheKey.startsWith(`${key}\u0000`)) this.#legacyRoleAssignedCache.delete(cacheKey);
+    }
+    this.#refreshIndexEntry(project, taskId);
+    for (const listener of this.#listeners) {
+      try { listener(project, taskId); } catch { /* observers never break a write */ }
+    }
+  }
 
   /** Every pair write notifies listeners (badges, task console); a throwing listener is ignored. */
   onPairSaved(listener: TaskPairChangeListener): () => void {
@@ -418,6 +475,7 @@ export class TaskPairStore {
         claim_id TEXT PRIMARY KEY, project TEXT NOT NULL, task_id TEXT NOT NULL, owner TEXT NOT NULL, resource TEXT NOT NULL, mode TEXT NOT NULL, claimed_at INTEGER NOT NULL, renewed_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, released_at INTEGER
       );
       CREATE INDEX IF NOT EXISTS task_pair_resource_active_idx ON task_pair_resource_claims (resource, expires_at, released_at);
+      CREATE INDEX IF NOT EXISTS task_pair_resource_tuple_idx ON task_pair_resource_claims (project, task_id, resource, owner);
       CREATE TABLE IF NOT EXISTS task_pair_decisions (
         id TEXT PRIMARY KEY,
         project TEXT NOT NULL,
@@ -531,43 +589,184 @@ export class TaskPairStore {
     return pending ? { ...pair, liveness: pending } : pair;
   }
 
-  listActiveResourceClaims(now = Date.now()): TaskPairResourceClaim[] {
-    this.#db.prepare('DELETE FROM task_pair_resource_claims WHERE released_at IS NOT NULL OR expires_at <= ?').run(now);
+  #purgeExpiredResourceClaims(now: number): void {
+    this.#db.prepare('DELETE FROM task_pair_resource_claims WHERE expires_at <= ?').run(now);
+  }
+  #listActiveResourceClaimsInDb(now: number): TaskPairResourceClaim[] {
+    this.#purgeExpiredResourceClaims(now);
     const rows = this.#db.prepare('SELECT * FROM task_pair_resource_claims WHERE released_at IS NULL AND expires_at > ? ORDER BY claimed_at').all(now) as Array<Record<string, unknown>>;
     return rows.map(resourceClaimFromRow);
   }
+  #listResourceClaimsForPairInDb(project: string, taskId: string, now: number): TaskPairResourceClaim[] {
+    this.#purgeExpiredResourceClaims(now);
+    const rows = this.#db.prepare(
+      'SELECT * FROM task_pair_resource_claims WHERE project = ? AND task_id = ? AND released_at IS NULL AND expires_at > ? ORDER BY claimed_at',
+    ).all(project, taskId, now) as Array<Record<string, unknown>>;
+    return rows.map(resourceClaimFromRow);
+  }
+  #tryClaimResourceInTx(input: { project: string; taskId: string; owner: string; resource: string; mode: TaskPairResourceMode; ttlMs: number; now?: number }): { ok: true; claim: TaskPairResourceClaim } | { ok: false; conflict: TaskPairResourceClaim } {
+    const now = input.now ?? Date.now();
+    const resource = input.resource.trim();
+    const owner = input.owner.trim();
+    if (!resource || !owner) {
+      throw new Error('resource and owner must be non-empty');
+    }
+    this.#purgeExpiredResourceClaims(now);
+    const activeRows = this.#db.prepare(
+      'SELECT * FROM task_pair_resource_claims WHERE released_at IS NULL AND expires_at > ? AND resource = ? ORDER BY claimed_at',
+    ).all(now, resource) as Array<Record<string, unknown>>;
+    const active = activeRows.map(resourceClaimFromRow);
+    const existing = active.find((claim) => !(claim.project === input.project && claim.taskId === input.taskId && claim.owner === owner));
+    if (existing && (existing.mode === 'exclusive' || input.mode === 'exclusive')) {
+      return { ok: false, conflict: existing };
+    }
+    const sameRow = this.#db.prepare(
+      'SELECT * FROM task_pair_resource_claims WHERE project = ? AND task_id = ? AND resource = ? AND owner = ? ORDER BY claimed_at DESC LIMIT 1',
+    ).get(input.project, input.taskId, resource, owner) as Record<string, unknown> | undefined;
+    const wasActive = Boolean(sameRow && sameRow.released_at == null && Number(sameRow.expires_at) > now);
+    const claim: TaskPairResourceClaim = sameRow
+      ? {
+          claimId: String(sameRow.claim_id),
+          project: input.project,
+          taskId: input.taskId,
+          owner,
+          resource,
+          mode: input.mode,
+          claimedAt: wasActive ? Number(sameRow.claimed_at) : now,
+          renewedAt: now,
+          expiresAt: now + input.ttlMs,
+        }
+      : {
+          claimId: randomUUID(),
+          project: input.project,
+          taskId: input.taskId,
+          owner,
+          resource,
+          mode: input.mode,
+          claimedAt: now,
+          renewedAt: now,
+          expiresAt: now + input.ttlMs,
+        };
+    this.#db.prepare(
+      'INSERT INTO task_pair_resource_claims (claim_id, project, task_id, owner, resource, mode, claimed_at, renewed_at, expires_at, released_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL) '
+      + 'ON CONFLICT(claim_id) DO UPDATE SET mode=excluded.mode, claimed_at=excluded.claimed_at, renewed_at=excluded.renewed_at, expires_at=excluded.expires_at, released_at=NULL '
+      + 'WHERE task_pair_resource_claims.project = excluded.project AND task_pair_resource_claims.task_id = excluded.task_id AND task_pair_resource_claims.resource = excluded.resource AND task_pair_resource_claims.owner = excluded.owner',
+    ).run(claim.claimId, claim.project, claim.taskId, claim.owner, claim.resource, claim.mode, claim.claimedAt, claim.renewedAt, claim.expiresAt);
+    return { ok: true, claim };
+  }
+  #releaseResourceClaimRowsInTx(input: { project: string; taskId: string; resource?: string; owner?: string; now: number }): TaskPairResourceClaim[] {
+    let resourceFilter: string | undefined;
+    if (input.resource !== undefined) {
+      resourceFilter = input.resource.trim();
+      if (!resourceFilter) return [];
+    }
+    let ownerFilter: string | undefined;
+    if (input.owner !== undefined) {
+      ownerFilter = input.owner.trim();
+      if (!ownerFilter) return [];
+    }
+    this.#purgeExpiredResourceClaims(input.now);
+    const conditions = ['project = ?', 'task_id = ?', 'released_at IS NULL', 'expires_at > ?'];
+    const params: Array<string | number> = [input.now, input.project, input.taskId, input.now];
+    if (resourceFilter !== undefined) {
+      conditions.push('resource = ?');
+      params.push(resourceFilter);
+    }
+    if (ownerFilter !== undefined) {
+      conditions.push('owner = ?');
+      params.push(ownerFilter);
+    }
+    const rows = this.#db.prepare(
+      `UPDATE task_pair_resource_claims SET released_at = ? WHERE ${conditions.join(' AND ')} RETURNING *`,
+    ).all(...params) as Array<Record<string, unknown>>;
+    return rows.map(resourceClaimFromRow);
+  }
+  listActiveResourceClaims(now = Date.now()): TaskPairResourceClaim[] {
+    return this.#withImmediateTx(() => this.#listActiveResourceClaimsInDb(now));
+  }
   listResourceClaimsForPair(project: string, taskId: string, now = Date.now()): TaskPairResourceClaim[] {
-    return this.listActiveResourceClaims(now).filter((claim) => claim.project === project && claim.taskId === taskId);
+    return this.#withImmediateTx(() => this.#listResourceClaimsForPairInDb(project, taskId, now));
   }
   tryClaimResource(input: { project: string; taskId: string; owner: string; resource: string; mode: TaskPairResourceMode; ttlMs: number; now?: number }): { ok: true; claim: TaskPairResourceClaim } | { ok: false; conflict: TaskPairResourceClaim } {
-    const now = input.now ?? Date.now(); const resource = input.resource.trim();
-    const active = this.listActiveResourceClaims(now);
-    const existing = active.find((claim) => claim.resource === resource && !(claim.project === input.project && claim.taskId === input.taskId && claim.owner === input.owner));
-    if (existing && (existing.mode === 'exclusive' || input.mode === 'exclusive')) return { ok: false, conflict: existing };
-    const same = active.find((claim) => claim.resource === resource && claim.project === input.project && claim.taskId === input.taskId && claim.owner === input.owner);
-    const claim = same
-      ? { ...same, mode: input.mode, renewedAt: now, expiresAt: now + input.ttlMs }
-      : { claimId: `${input.project}:${input.taskId}:${resource}:${input.owner}`, project: input.project, taskId: input.taskId, owner: input.owner, resource, mode: input.mode, claimedAt: now, renewedAt: now, expiresAt: now + input.ttlMs };
-    this.#db.prepare('INSERT INTO task_pair_resource_claims (claim_id, project, task_id, owner, resource, mode, claimed_at, renewed_at, expires_at, released_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL) ON CONFLICT(claim_id) DO UPDATE SET mode=excluded.mode, claimed_at=excluded.claimed_at, renewed_at=excluded.renewed_at, expires_at=excluded.expires_at, released_at=NULL').run(claim.claimId, claim.project, claim.taskId, claim.owner, claim.resource, claim.mode, claim.claimedAt, claim.renewedAt, claim.expiresAt);
-    return { ok: true, claim };
+    return this.#withImmediateTx(() => this.#tryClaimResourceInTx(input));
   }
   releaseResourceClaim(input: { project: string; taskId: string; resource?: string; owner?: string; now?: number }): TaskPairResourceClaim[] {
     const now = input.now ?? Date.now();
-    const resource = input.resource?.trim() || undefined;
-    const owner = input.owner?.trim() || undefined;
-    const matched = this.listResourceClaimsForPair(input.project, input.taskId, now).filter(
-      (claim) => (!resource || claim.resource === resource) && (!owner || claim.owner === owner),
-    );
-    if (matched.length === 0) return [];
-    const conditions = ['project = ?', 'task_id = ?', 'released_at IS NULL'];
-    const params: Array<string | number> = [now, input.project, input.taskId];
-    if (resource) { conditions.push('resource = ?'); params.push(resource); }
-    if (owner) { conditions.push('owner = ?'); params.push(owner); }
-    this.#db.prepare(`UPDATE task_pair_resource_claims SET released_at = ? WHERE ${conditions.join(' AND ')}`).run(...params);
-    return matched;
+    return this.#withImmediateTx(() => this.#releaseResourceClaimRowsInTx({ ...input, now }));
   }
   releaseResourceClaims(project: string, taskId: string, now = Date.now()): TaskPairResourceClaim[] {
     return this.releaseResourceClaim({ project, taskId, now });
+  }
+  /** Atomically claim/renew a pair resource lock and sync `pair.state.resourceClaims` in one SQLite write tx. */
+  claimPairResource(input: { project: string; taskId: string; owner: string; resource: string; mode: TaskPairResourceMode; ttlMs: number; now?: number }):
+    | { ok: true; claim: TaskPairResourceClaim; pair: TaskPairState }
+    | { ok: false; conflict?: TaskPairResourceClaim } {
+    const now = input.now ?? Date.now();
+    return this.#withImmediateTx(() => {
+      const pair = this.getPair(input.project, input.taskId);
+      if (!pair || ![pair.state.brain, pair.state.executor, pair.state.auditor].includes(input.owner)) {
+        return { ok: false, conflict: undefined };
+      }
+      const result = this.#tryClaimResourceInTx({ ...input, now });
+      if (!result.ok) return result;
+      const resourceClaims = this.#listResourceClaimsForPairInDb(input.project, input.taskId, now);
+      const saved = this.savePair(
+        input.project,
+        { ...pair.state, resourceClaims, updatedAt: now },
+        { expectedRevision: pair.revision, liveness: pair.liveness },
+      );
+      return { ok: true, claim: result.claim, pair: saved.state };
+    });
+  }
+  /** Atomically release one or all pair resource claims (with per-owner/Brain scope + idempotent tombstone check) and sync `pair.state`. */
+  releasePairResource(input: { project: string; taskId: string; actor: string; resource?: string; now?: number }):
+    | { ok: true; released: TaskPairResourceClaim[]; pair: TaskPairState }
+    | { ok: false; reason: 'not_found' | 'forbidden' | 'validation_failed' } {
+    const now = input.now ?? Date.now();
+    let resourceFilter: string | undefined;
+    if (input.resource !== undefined) {
+      resourceFilter = input.resource.trim();
+      if (!resourceFilter) return { ok: false, reason: 'validation_failed' };
+    }
+    return this.#withImmediateTx(() => {
+      const pair = this.getPair(input.project, input.taskId);
+      if (!pair) return { ok: false, reason: 'not_found' };
+      const isBrain = pair.state.brain === input.actor;
+      const isParticipant = isBrain || pair.state.executor === input.actor || pair.state.auditor === input.actor;
+      if (!isParticipant) return { ok: false, reason: 'forbidden' };
+      this.#purgeExpiredResourceClaims(now);
+      if (!isBrain && resourceFilter !== undefined) {
+        const unexpiredRows = this.#db.prepare(
+          'SELECT owner, released_at FROM task_pair_resource_claims WHERE project = ? AND task_id = ? AND resource = ? AND expires_at > ?',
+        ).all(input.project, input.taskId, resourceFilter, now) as Array<{ owner: string; released_at: number | null }>;
+        const activeRows = unexpiredRows.filter((row) => row.released_at == null);
+        const hasActiveByActor = activeRows.some((row) => row.owner === input.actor);
+        const hasTombstoneByActor = unexpiredRows.some((row) => row.released_at != null && row.owner === input.actor);
+        if (!hasActiveByActor && !hasTombstoneByActor && activeRows.length > 0) {
+          return { ok: false, reason: 'forbidden' };
+        }
+      }
+      const released = this.#releaseResourceClaimRowsInTx({
+        project: input.project,
+        taskId: input.taskId,
+        ...(resourceFilter !== undefined ? { resource: resourceFilter } : {}),
+        ...(!isBrain ? { owner: input.actor } : {}),
+        now,
+      });
+      const remaining = this.#listResourceClaimsForPairInDb(input.project, input.taskId, now);
+      const cleanup = released.length > 0
+        ? buildTaskPairResourceCleanup(released, now)
+        : pair.state.resourceCleanup;
+      const claimsChanged = released.length > 0 || remaining.length !== (pair.state.resourceClaims?.length ?? 0);
+      const saved = claimsChanged
+        ? this.savePair(
+            input.project,
+            { ...pair.state, resourceClaims: remaining, ...(cleanup ? { resourceCleanup: cleanup } : {}), updatedAt: now },
+            { expectedRevision: pair.revision, liveness: pair.liveness },
+          ).state
+        : pair.state;
+      return { ok: true, released, pair: saved };
+    });
   }
 
   getPair(project: string, taskId: string): StoredTaskPair | undefined {
@@ -856,20 +1055,25 @@ export class TaskPairStore {
     legacyTaskId?: string;
     /** Lifecycle marker receipt and its state transition commit together. */
     event?: TaskPairEventRecord;
+    /** Release active resource claims in the exact same SQLite tx as this state transition. */
+    releaseResourceClaimsAt?: number;
+    /** Invoked strictly after COMMIT when `releaseResourceClaimsAt` actually released claims. */
+    onResourceClaimsReleased?: (released: TaskPairResourceClaim[]) => void;
   } = {}): StoredTaskPair {
-    const existing = this.getPair(project, state.taskId);
-    const liveness = options.liveness ?? existing?.liveness ?? emptyLiveness(state.updatedAt);
-    const queueOrder = existing?.queueOrder ?? this.#nextQueueOrder();
-    const legacyTaskId = options.legacyTaskId ?? existing?.legacyTaskId;
-    const needsLegacyAuditMerge = Boolean(existing && (!existing.state.auditProgressBackfilled || !state.auditProgressBackfilled));
-    const useTx = Boolean(options.event || needsLegacyAuditMerge);
+    const preExisting = this.getPair(project, state.taskId);
+    const needsLegacyCheck = Boolean(preExisting && (!preExisting.state.auditProgressBackfilled || !state.auditProgressBackfilled));
+    const useTx = Boolean(options.event || needsLegacyCheck || options.releaseResourceClaimsAt !== undefined);
     const titleState = `CASE WHEN json_type(task_pairs.state_json, '$.${TASK_PAIR_TITLE_ACCESS_FIELD}') IS NOT NULL
       THEN json_set(excluded.state_json, '$.${TASK_PAIR_TITLE_ACCESS_FIELD}', json_extract(task_pairs.state_json, '$.${TASK_PAIR_TITLE_ACCESS_FIELD}'))
       ELSE json_remove(excluded.state_json, '$.${TASK_PAIR_TITLE_ACCESS_FIELD}') END`;
     const expected = options.expectedRevision ?? null;
-    if (useTx) this.#db.exec('BEGIN IMMEDIATE');
-    let saved: Record<string, unknown>;
-    try {
+    const releasedOnCommit: TaskPairResourceClaim[] = [];
+    const executeWrite = (): StoredTaskPair => {
+      const existing = this.getPair(project, state.taskId);
+      const liveness = options.liveness ?? existing?.liveness ?? emptyLiveness(state.updatedAt);
+      const queueOrder = existing?.queueOrder ?? this.#nextQueueOrder();
+      const legacyTaskId = options.legacyTaskId ?? existing?.legacyTaskId;
+      const needsLegacyAuditMerge = Boolean(existing && (!existing.state.auditProgressBackfilled || !state.auditProgressBackfilled));
       let stateToSave = state;
       if (existing && needsLegacyAuditMerge) {
         const progress = this.getAuditProgress(project, state.taskId, GLOBAL_TASK_AUDIT_HISTORY_MAX_ITEMS);
@@ -909,6 +1113,22 @@ export class TaskPairStore {
           };
         }
       }
+      if (options.releaseResourceClaimsAt !== undefined) {
+        const released = this.#releaseResourceClaimRowsInTx({
+          project,
+          taskId: stateToSave.taskId,
+          now: options.releaseResourceClaimsAt,
+        });
+        releasedOnCommit.push(...released);
+        const cleanup = released.length > 0
+          ? buildTaskPairResourceCleanup(released, options.releaseResourceClaimsAt)
+          : stateToSave.resourceCleanup;
+        stateToSave = {
+          ...stateToSave,
+          resourceClaims: [],
+          ...(cleanup ? { resourceCleanup: cleanup } : {}),
+        };
+      }
       const row = this.#db.prepare(`
       INSERT INTO task_pairs (project, task_id, status, brain, executor, auditor, queue_order, legacy_task_id, state_json, liveness_json, updated_at)
       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
@@ -931,23 +1151,14 @@ export class TaskPairStore {
       if (!row || (options.event && !this.recordEvent(options.event))) {
         throw new TaskPairWriteConflictError(project, state.taskId);
       }
-      saved = row;
-      if (useTx) this.#db.exec('COMMIT');
-    } catch (error) {
-      if (useTx) this.#db.exec('ROLLBACK');
-      throw error;
+      this.#queueOrNotifyPairSaved(project, state.taskId);
+      return rowToPair(row);
+    };
+    const committed = useTx ? this.#withImmediateTx(executeWrite) : executeWrite();
+    if (options.releaseResourceClaimsAt !== undefined && options.onResourceClaimsReleased) {
+      options.onResourceClaimsReleased(releasedOnCommit);
     }
-    this.#pendingLiveness.delete(pairKey(project, state.taskId));
-    this.#livenessDbWriteAt.delete(pairKey(project, state.taskId));
-    const key = pairKey(project, state.taskId);
-    for (const cacheKey of this.#legacyRoleAssignedCache.keys()) {
-      if (cacheKey.startsWith(`${key}\u0000`)) this.#legacyRoleAssignedCache.delete(cacheKey);
-    }
-    this.#refreshIndexEntry(project, state.taskId);
-    for (const listener of this.#listeners) {
-      try { listener(project, state.taskId); } catch { /* observers never break a write */ }
-    }
-    return rowToPair(saved);
+    return committed;
   }
 
   /** Atomic metadata patch: never replace lifecycle, liveness or another MCP writer's unrelated fields. */
@@ -971,14 +1182,43 @@ export class TaskPairStore {
     return this.getPair(project, taskId);
   }
 
-  /** CAS-only scheduling writes cannot overwrite lifecycle, materials, roles or resource claims. */
-  patchScheduling(project: string, taskId: string, expected: TaskPairScheduling | undefined, next: TaskPairScheduling, at: number): StoredTaskPair | undefined {
-    const result = this.#db.prepare(`UPDATE task_pairs SET state_json = json_set(state_json, '$.${TASK_PAIR_SCHEDULING_FIELD}', json(?), '$.updatedAt', ?), updated_at = ? WHERE project = ? AND task_id = ? AND status NOT IN (${TASK_PAIR_TERMINAL_STATUSES.map(() => '?').join(',')}) AND json_extract(state_json, '$.${TASK_PAIR_SCHEDULING_FIELD}') IS json(?)`)
-      .run(JSON.stringify(next), at, at, project, taskId, ...TASK_PAIR_TERMINAL_STATUSES, expected ? JSON.stringify(expected) : null);
-    if (!Number(result.changes)) return undefined;
-    this.#refreshIndexEntry(project, taskId);
-    for (const listener of this.#listeners) { try { listener(project, taskId); } catch { /* observers cannot break commit */ } }
-    return this.getPair(project, taskId);
+  /** CAS-only scheduling writes cannot overwrite lifecycle, materials, roles or resource claims (unless `releaseResourceClaimsAt` is explicitly requested in the same tx). */
+  patchScheduling(
+    project: string,
+    taskId: string,
+    expected: TaskPairScheduling | undefined,
+    next: TaskPairScheduling,
+    at: number,
+    options?: { releaseResourceClaimsAt?: number },
+  ): StoredTaskPair | undefined {
+    const releaseAt = options?.releaseResourceClaimsAt;
+    if (releaseAt === undefined) {
+      const result = this.#db.prepare(`UPDATE task_pairs SET state_json = json_set(state_json, '$.${TASK_PAIR_SCHEDULING_FIELD}', json(?), '$.updatedAt', ?), updated_at = ? WHERE project = ? AND task_id = ? AND status NOT IN (${TASK_PAIR_TERMINAL_STATUSES.map(() => '?').join(',')}) AND json_extract(state_json, '$.${TASK_PAIR_SCHEDULING_FIELD}') IS json(?)`)
+        .run(JSON.stringify(next), at, at, project, taskId, ...TASK_PAIR_TERMINAL_STATUSES, expected ? JSON.stringify(expected) : null);
+      if (!Number(result.changes)) return undefined;
+      this.#queueOrNotifyPairSaved(project, taskId);
+      return this.getPair(project, taskId);
+    }
+    return this.#withImmediateTx(() => {
+      const updatedRow = this.#db.prepare(
+        `UPDATE task_pairs SET state_json = json_set(state_json, '$.${TASK_PAIR_SCHEDULING_FIELD}', json(?), '$.updatedAt', ?), updated_at = ? WHERE project = ? AND task_id = ? AND status NOT IN (${TASK_PAIR_TERMINAL_STATUSES.map(() => '?').join(',')}) AND json_extract(state_json, '$.${TASK_PAIR_SCHEDULING_FIELD}') IS json(?) RETURNING *`,
+      ).get(JSON.stringify(next), at, at, project, taskId, ...TASK_PAIR_TERMINAL_STATUSES, expected ? JSON.stringify(expected) : null) as Record<string, unknown> | undefined;
+      if (!updatedRow) return undefined;
+      const hydrated = this.#hydrate(updatedRow);
+      const released = this.#releaseResourceClaimRowsInTx({ project, taskId, now: releaseAt });
+      if (released.length > 0 || (hydrated.state.resourceClaims?.length ?? 0) > 0) {
+        const cleanup = released.length > 0
+          ? buildTaskPairResourceCleanup(released, releaseAt)
+          : hydrated.state.resourceCleanup;
+        return this.savePair(
+          project,
+          { ...hydrated.state, resourceClaims: [], ...(cleanup ? { resourceCleanup: cleanup } : {}), updatedAt: releaseAt },
+          { expectedRevision: hydrated.revision, liveness: hydrated.liveness },
+        );
+      }
+      this.#queueOrNotifyPairSaved(project, taskId);
+      return hydrated;
+    });
   }
 
   saveLiveness(project: string, taskId: string, liveness: TaskPairLiveness): void {
@@ -1794,32 +2034,6 @@ export function buildTaskPairResourceCleanup(
     resources: released.map((claim) => claim.resource),
     checklist: released.map((claim) => `Confirm cleanup of ${claim.resource}; do not delete resources owned by another pair.`),
   };
-}
-
-/** Release every active resource claim for a pair and clear `state.resourceClaims` consistently. */
-export function releaseAndSyncPairResourceClaims(
-  store: TaskPairStore,
-  stored: StoredTaskPair,
-  now = Date.now(),
-): { released: TaskPairResourceClaim[]; cleanup?: TaskPairState['resourceCleanup']; pair: StoredTaskPair } {
-  const released = store.releaseResourceClaims(stored.project, stored.state.taskId, now);
-  const cleanup = released.length > 0
-    ? buildTaskPairResourceCleanup(released, now)
-    : stored.state.resourceCleanup;
-  if (released.length === 0 && (stored.state.resourceClaims?.length ?? 0) === 0) {
-    return { released, ...(cleanup ? { cleanup } : {}), pair: stored };
-  }
-  const pair = store.savePair(
-    stored.project,
-    {
-      ...stored.state,
-      resourceClaims: [],
-      ...(cleanup ? { resourceCleanup: cleanup } : {}),
-      updatedAt: now,
-    },
-    { expectedRevision: stored.revision, liveness: stored.liveness },
-  );
-  return { released, ...(cleanup ? { cleanup } : {}), pair };
 }
 
 let singleton: TaskPairStore | undefined;
