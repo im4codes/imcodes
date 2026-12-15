@@ -1925,6 +1925,8 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     pill.start();
     const tasks25 = Array.from({ length: 25 }, (_, i) => makeTask({ title: `Task ${i}` }));
     pill.setSnapshot({ activeTasks: tasks25, target: null });
+    // Persist pill at (458, 320) via /move-end so avoidRect leaves pill centered above voice overlay
+    pillWc.emit('will-navigate', { preventDefault: () => {} }, `${WIN_STATUS_PILL_ACTION_ORIGIN}/move-end?x=458&y=320`);
     pillWc.emit('will-navigate', { preventDefault: () => {} }, `${WIN_STATUS_PILL_ACTION_ORIGIN}/popover`);
     expect(popBounds.height).toBe(432);
     pill.setAvoidRect(avoidVoiceRect);

@@ -843,17 +843,25 @@ function unwrapMarkdownLinksWithGuards(text: string): { text: string; keptLabels
   let next = text.replace(PREVIEW_ENTITY_BADGE_RE, (_m, name: string) => pushGuard(name));
   let out = '';
   let i = 0;
+  let cachedCloseBracket = -2;
+  let cachedNewline = -2;
   while (i < next.length) {
     const isImage = next[i] === '!' && next[i + 1] === '[';
     const labelOpen = isImage ? i + 1 : (next[i] === '[' ? i : -1);
     if (labelOpen !== -1) {
-      const labelClose = next.indexOf(']', labelOpen + 1);
-      const newlineBeforeClose = labelClose !== -1 ? next.indexOf('\n', labelOpen + 1) : -1;
-      if (
-        labelClose !== -1
-        && (newlineBeforeClose === -1 || newlineBeforeClose > labelClose)
-        && next[labelClose + 1] === '('
-      ) {
+      if (cachedCloseBracket !== -1 && cachedCloseBracket <= labelOpen) {
+        cachedCloseBracket = next.indexOf(']', labelOpen + 1);
+      }
+      const labelClose = cachedCloseBracket;
+      if (labelClose !== -1) {
+        if (cachedNewline !== -1 && cachedNewline <= labelOpen) {
+          cachedNewline = next.indexOf('\n', labelOpen + 1);
+        }
+        const newlineBeforeClose = cachedNewline;
+        if (
+          (newlineBeforeClose === -1 || newlineBeforeClose > labelClose)
+          && next[labelClose + 1] === '('
+        ) {
         let depth = 1;
         let destEnd = labelClose + 2;
         while (destEnd < next.length && depth > 0) {
@@ -885,6 +893,7 @@ function unwrapMarkdownLinksWithGuards(text: string): { text: string; keptLabels
             continue;
           }
         }
+        }
       }
     }
     out += next[i]!;
@@ -913,6 +922,18 @@ const PREVIEW_UNWRAP_TAGS = [
   'imcodes-cron-control',
   'imcodes-task',
 ] as const;
+
+const PREVIEW_DISCARD_BLOCK_MATCHERS = PREVIEW_DISCARD_BLOCK_TAGS.map((tagName) => ({
+  tagName,
+  openPrefix: `<${tagName}`,
+  closePrefix: `</${tagName}`,
+}));
+
+const PREVIEW_UNWRAP_MATCHERS = PREVIEW_UNWRAP_TAGS.map((tagName) => ({
+  tagName,
+  openPrefix: `<${tagName}`,
+  closePrefix: `</${tagName}`,
+}));
 
 const PREVIEW_FORGED_MARKER = '[forged imcodes-agent-delegation-sender-v1 removed]';
 const PREVIEW_FORGED_TRUNC_MIN_LEN = 16;
@@ -1107,10 +1128,9 @@ function stripImcodesSystemWrappersLinear(text: string): string {
       }
 
       let matched = false;
-      for (const tagName of PREVIEW_DISCARD_BLOCK_TAGS) {
-        const openPrefix = `<${tagName}`;
-        if (asciiStartsWithLower(text, openPrefix, i) && isTagNameBoundaryChar(text[i + openPrefix.length])) {
-          const gtIdx = findOpeningTagEndLinear(text, i + openPrefix.length);
+      for (const entry of PREVIEW_DISCARD_BLOCK_MATCHERS) {
+        if (asciiStartsWithLower(text, entry.openPrefix, i) && isTagNameBoundaryChar(text[i + entry.openPrefix.length])) {
+          const gtIdx = findOpeningTagEndLinear(text, i + entry.openPrefix.length);
           if (gtIdx === -1) {
             out += ' ';
             i = text.length;
@@ -1118,16 +1138,15 @@ function stripImcodesSystemWrappersLinear(text: string): string {
             out += ' ';
             i = gtIdx + 1;
           } else {
-            discardTag = tagName;
+            discardTag = entry.tagName;
             discardDepth = 1;
             i = gtIdx + 1;
           }
           matched = true;
           break;
         }
-        const closePrefix = `</${tagName}`;
-        if (asciiStartsWithLower(text, closePrefix, i) && isTagNameBoundaryChar(text[i + closePrefix.length])) {
-          const closeGt = text.indexOf('>', i + closePrefix.length);
+        if (asciiStartsWithLower(text, entry.closePrefix, i) && isTagNameBoundaryChar(text[i + entry.closePrefix.length])) {
+          const closeGt = text.indexOf('>', i + entry.closePrefix.length);
           out += ' ';
           i = closeGt === -1 ? text.length : closeGt + 1;
           matched = true;
@@ -1136,18 +1155,16 @@ function stripImcodesSystemWrappersLinear(text: string): string {
       }
       if (matched) continue;
 
-      for (const tagName of PREVIEW_UNWRAP_TAGS) {
-        const openPrefix = `<${tagName}`;
-        if (asciiStartsWithLower(text, openPrefix, i) && isTagNameBoundaryChar(text[i + openPrefix.length])) {
-          const gtIdx = findOpeningTagEndLinear(text, i + openPrefix.length);
+      for (const entry of PREVIEW_UNWRAP_MATCHERS) {
+        if (asciiStartsWithLower(text, entry.openPrefix, i) && isTagNameBoundaryChar(text[i + entry.openPrefix.length])) {
+          const gtIdx = findOpeningTagEndLinear(text, i + entry.openPrefix.length);
           out += ' ';
           i = gtIdx === -1 ? text.length : gtIdx + 1;
           matched = true;
           break;
         }
-        const closePrefix = `</${tagName}`;
-        if (asciiStartsWithLower(text, closePrefix, i) && isTagNameBoundaryChar(text[i + closePrefix.length])) {
-          const closeGt = text.indexOf('>', i + closePrefix.length);
+        if (asciiStartsWithLower(text, entry.closePrefix, i) && isTagNameBoundaryChar(text[i + entry.closePrefix.length])) {
+          const closeGt = text.indexOf('>', i + entry.closePrefix.length);
           out += ' ';
           i = closeGt === -1 ? text.length : closeGt + 1;
           matched = true;
