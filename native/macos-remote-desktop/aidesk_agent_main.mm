@@ -47,6 +47,7 @@ bool g_background_ui_launch = false;
 // The panel is this application's own window (a web view): the Dock, Cmd-Tab and the menu bar show aiDesk.to's icon and name, and a
 // second request activates the window that exists. Nothing goes through the node, so an older node works as well as a new one.
 bool OpenLocalManagementPanel() {
+  macos::SchedulePublishQuietPermissionReadiness(true);
   dispatch_async(dispatch_get_main_queue(), ^{ macos::ShowLocalPanelWindow(); });
   return true;
 }
@@ -230,8 +231,14 @@ NSImage *IMCodesMenuBarRobotImage(NSColor *color) {
   });
   if (g_open_panel_on_launch) OpenLocalManagementPanel();
   if (g_background_ui_launch && g_onboarding_on_launch) macos::StartPermissionRegistrationInBackground();
+  macos::SchedulePublishQuietPermissionReadiness(true);
   self.statusTimer = [NSTimer scheduledTimerWithTimeInterval:2.0
       target:self selector:@selector(refreshStatus:) userInfo:nil repeats:YES];
+}
+
+- (void)applicationDidBecomeActive:(NSNotification *)notification {
+  (void)notification;
+  macos::SchedulePublishQuietPermissionReadiness(true);
 }
 
 - (void)openPanel:(id)sender {
@@ -241,6 +248,7 @@ NSImage *IMCodesMenuBarRobotImage(NSColor *color) {
 
 - (void)refreshStatus:(NSTimer *)timer {
   (void)timer;
+  macos::SchedulePublishQuietPermissionReadiness(false);
   if (self.statusFetchInFlight || self.statusClient == nil) return;
   self.statusFetchInFlight = YES;
   [self.statusClient fetch:^(NSDictionary *state, NSInteger status,

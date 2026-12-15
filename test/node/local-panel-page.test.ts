@@ -1485,4 +1485,14 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
     await inflightCopy;
     expect(clipboardWrites).toEqual([]);
   });
+
+  it('uses granted count in permGuideBadge and keeps WKWebView-safe non-clipping flex/grid layout rules', () => {
+    expect(LOCAL_PANEL_PAGE_SCRIPT).toContain("badge.textContent = String(grantedCount) + ' / ' + String(presentCount);");
+    expect(LOCAL_PANEL_PAGE_CSS).toContain('.app{display:grid;grid-template-columns:84px minmax(0,1fr);grid-template-rows:minmax(0,1fr);height:100%;min-height:0}');
+    expect(LOCAL_PANEL_PAGE_CSS).toContain('main{min-width:0;min-height:0;display:flex;flex-direction:column;overflow:hidden}');
+    expect(LOCAL_PANEL_PAGE_CSS).toContain('.footer{padding:6px 22px 10px;color:var(--muted);font-size:11px;display:flex;justify-content:space-between;gap:12px;flex:none}');
+    expect(LOCAL_PANEL_PAGE_CSS).toContain('.top{display:grid;grid-template-columns:minmax(0,1fr);gap:14px;flex:none;align-items:start}');
+    expect(LOCAL_PANEL_PAGE_CSS).toContain('.hero{display:grid;grid-template-columns:minmax(0,1fr);gap:14px 24px;align-items:start;align-content:start}');
+    expect(LOCAL_PANEL_PAGE_CSS).toContain('.section{display:flex;flex-direction:column;min-height:150px;flex:1}');
+  });
 });

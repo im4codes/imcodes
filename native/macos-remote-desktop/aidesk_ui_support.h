@@ -22,6 +22,7 @@ inline constexpr char kAiDeskUiLogArgument[] = "--aidesk-ui-log";
 // Directory below the user's home, and the file in it. Mirrored in shared/aidesk-ui-log.ts (pinned by test/spec).
 inline constexpr char kAiDeskUiLogDirectory[] = "Library/Logs/IM.codes";
 inline constexpr char kAiDeskUiLogFile[] = "aidesk-ui.log";
+inline constexpr char kAiDeskPermissionReadinessFile[] = "permission-readiness.json";
 inline constexpr std::uint64_t kUiLogMaxBytes = 64 * 1024;
 inline constexpr std::uint64_t kMainThreadDelayLogMs = 250;
 inline constexpr unsigned kUiLogMaxLinesPerRun = 200;
@@ -65,6 +66,9 @@ UiRoleClaim ClaimUiRole(bool request_onboarding = false) noexcept;
 void ObserveUiRequests(void (^handler)(void)) noexcept;
 // In the owning instance: `handler` runs on the main thread with whether permission onboarding was requested by the caller.
 void ObserveUiRequestsWithOnboarding(void (^handler)(bool request_onboarding)) noexcept;
+// Publishes quiet non-prompting TCC readiness for this LaunchServices-responsible aiDesk UI process
+// onto a dedicated serial background queue without blocking the main thread.
+void SchedulePublishQuietPermissionReadiness(bool force = false) noexcept;
 
 }  // namespace imcodes::remote_desktop::macos
 

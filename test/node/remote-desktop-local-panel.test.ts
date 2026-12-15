@@ -423,7 +423,7 @@ describe('remote desktop local panel', () => {
       expect(banner.hidden).toBe(false);
       expect(banner.textContent).toContain('Step 1 of 3');
       expect(banner.textContent).toContain('Screen recording');
-      expect(badge.textContent).toBe('1 / 3');
+      expect(badge.textContent).toBe('0 / 3');
       expect(rows()[0]!.classList.contains('active')).toBe(true);
       expect(rows()[1]!.classList.contains('active')).toBe(false);
       expect(dom.window.document.body.textContent).toContain('Background daemon runtime (node) also needs Full Disk Access');
@@ -439,13 +439,13 @@ describe('remote desktop local panel', () => {
       extras = { permissions: { screenRecording: 'granted', accessibility: 'denied', fullDiskAccess: 'denied' } };
       await vi.waitFor(() => expect(banner.textContent).toContain('Step 2 of 3'), { timeout: 3_000 });
       expect(banner.textContent).toContain('Accessibility');
-      expect(badge.textContent).toBe('2 / 3');
+      expect(badge.textContent).toBe('1 / 3');
       expect(rows()[1]!.classList.contains('active')).toBe(true);
 
       extras = { permissions: { screenRecording: 'granted', accessibility: 'granted', fullDiskAccess: 'denied' } };
       await vi.waitFor(() => expect(banner.textContent).toContain('Step 3 of 3'), { timeout: 3_000 });
       expect(banner.textContent).toContain('Full Disk Access');
-      expect(badge.textContent).toBe('3 / 3');
+      expect(badge.textContent).toBe('2 / 3');
       expect(rows()[2]!.classList.contains('active')).toBe(true);
 
       extras = { permissions: { screenRecording: 'granted', accessibility: 'granted', fullDiskAccess: 'granted' } };

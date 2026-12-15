@@ -20,11 +20,13 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <string>
 
 #include "macos_permission_onboarding.h"
+#include "../remote-desktop-common/platform_interfaces.h"
 
 namespace imcodes::remote_desktop::macos {
 namespace {
@@ -101,6 +103,55 @@ NSString* RequestName() {
 
 NSString* AckName() {
   return [NSString stringWithFormat:@"%s.ui-open-panel-ack", kMacosRemoteDesktopWorkerBundleIdentifier];
+}
+
+std::string ResolveHomeDirectory() {
+  const char* home = getenv("HOME");
+  std::string base = (home != nullptr && home[0] == '/')
+      ? std::string(home)
+      : std::string(NSHomeDirectory().fileSystemRepresentation);
+  while (base.size() > 1 && base.back() == '/') {
+    base.pop_back();
+  }
+  return base;
+}
+
+bool EnsureUnlinkedDirectory(const std::string& path) {
+  struct stat st = {};
+  if (::lstat(path.c_str(), &st) == 0) {
+    return S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode);
+  }
+  if (errno != ENOENT) return false;
+  if (::mkdir(path.c_str(), 0700) != 0 && errno != EEXIST) return false;
+  return ::lstat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode);
+}
+
+bool EnsureUnlinkedSupportChain(const std::string& home) {
+  if (home.empty() || home[0] != '/') return false;
+  const std::string lib = home + "/Library";
+  const std::string app_sup = lib + "/Application Support";
+  const std::string app_dir = app_sup + "/" + kMacosRemoteDesktopWorkerBundleIdentifier;
+  return EnsureUnlinkedDirectory(home) && EnsureUnlinkedDirectory(lib) &&
+         EnsureUnlinkedDirectory(app_sup) && EnsureUnlinkedDirectory(app_dir);
+}
+
+const char* ProbeTccFileQuietly(const std::string& path) noexcept {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  if (fd >= 0) {
+    ::close(fd);
+    return "granted";
+  }
+  const int err = errno;
+  if (err == EPERM || err == EACCES) return "denied";
+  if (err == ENOENT || err == ENOTDIR) return nullptr;
+  return "unknown";
+}
+
+const char* ProbeFullDiskAccessQuietly(const std::string& home) noexcept {
+  const std::string user_tcc = home + "/Library/Application Support/com.apple.TCC/TCC.db";
+  if (const char* user_res = ProbeTccFileQuietly(user_tcc)) return user_res;
+  const char* sys_res = ProbeTccFileQuietly("/Library/Application Support/com.apple.TCC/TCC.db");
+  return sys_res != nullptr ? sys_res : "unknown";
 }
 
 }  // namespace
@@ -275,6 +326,83 @@ void ObserveUiRequestsWithOnboarding(void (^handler)(bool request_onboarding)) n
 void ObserveUiRequests(void (^handler)(void)) noexcept {
   ObserveUiRequestsWithOnboarding(^(bool) {
     handler();
+  });
+}
+
+void SchedulePublishQuietPermissionReadiness(bool force) noexcept {
+  static dispatch_queue_t queue = dispatch_queue_create(
+      "to.aidesk.permission-readiness", DISPATCH_QUEUE_SERIAL);
+  static std::uint64_t s_counter = 0;
+  static std::uint64_t s_last_written_ms = 0;
+  static int s_last_screen = -1;
+  static int s_last_ax = -1;
+  static std::string s_last_fda;
+
+  dispatch_async(queue, ^{
+    @autoreleasepool {
+      const std::string home = ResolveHomeDirectory();
+      if (!EnsureUnlinkedSupportChain(home)) return;
+
+      bool screen = false;
+      bool accessibility = false;
+      ReadQuietPermissionReadiness(&screen, &accessibility);
+      const char* fda = ProbeFullDiskAccessQuietly(home);
+
+      const std::uint64_t mono_ms = NowMs();
+      const bool changed = (s_last_screen != (screen ? 1 : 0)) ||
+          (s_last_ax != (accessibility ? 1 : 0)) ||
+          (s_last_fda != fda);
+      if (!force && !changed && s_last_written_ms != 0 &&
+          mono_ms - s_last_written_ms < 15000) {
+        return;
+      }
+
+      const auto epoch_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch()).count();
+      const std::string json =
+          std::string("{\"version\":1,\"pid\":") + std::to_string(static_cast<unsigned long>(::getpid())) +
+          ",\"checkedAtMs\":" + std::to_string(static_cast<long long>(epoch_ms)) +
+          ",\"screenRecording\":" + (screen ? "true" : "false") +
+          ",\"accessibility\":" + (accessibility ? "true" : "false") +
+          ",\"fullDiskAccess\":\"" + fda + "\"}\n";
+
+      const std::string dir = home + "/Library/Application Support/" + kMacosRemoteDesktopWorkerBundleIdentifier;
+      const std::string final_path = dir + "/" + kAiDeskPermissionReadinessFile;
+      struct stat existing_st = {};
+      if (::lstat(final_path.c_str(), &existing_st) == 0 &&
+          (S_ISLNK(existing_st.st_mode) || !S_ISREG(existing_st.st_mode))) {
+        return;
+      }
+
+      const std::string tmp_path = dir + "/." + kAiDeskPermissionReadinessFile + "." +
+          std::to_string(static_cast<unsigned long>(::getpid())) + "." +
+          std::to_string(++s_counter) + ".tmp";
+      const int fd = ::open(tmp_path.c_str(),
+          O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+      if (fd < 0) return;
+
+      std::size_t written = 0;
+      bool ok = true;
+      while (written < json.size()) {
+        const ssize_t n = ::write(fd, json.data() + written, json.size() - written);
+        if (n <= 0) {
+          if (n < 0 && errno == EINTR) continue;
+          ok = false;
+          break;
+        }
+        written += static_cast<std::size_t>(n);
+      }
+      ::close(fd);
+      if (!ok || ::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+        ::unlink(tmp_path.c_str());
+        return;
+      }
+
+      s_last_written_ms = mono_ms;
+      s_last_screen = screen ? 1 : 0;
+      s_last_ax = accessibility ? 1 : 0;
+      s_last_fda = fda;
+    }
   });
 }
 

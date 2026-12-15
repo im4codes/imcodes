@@ -26,6 +26,7 @@ pub const MACOS_PERMISSION_ONBOARDING_PENDING_FILE: &str = "macos-permission-onb
 pub const MACOS_FDA_STATUS_FILE: &str = "fda-status.json";
 pub const MACOS_DAEMON_PID_FILE: &str = "daemon.pid";
 pub const MACOS_DAEMON_RUNTIME_FILE: &str = "daemon-runtime.json";
+pub const MACOS_AIDESK_UI_READINESS_FILE: &str = "permission-readiness.json";
 pub const MACOS_FDA_PROBE_PATH: &str = "/Library/Application Support/com.apple.TCC/TCC.db";
 pub const CONTROLLED_NODE_SKIP_POST_INSTALL_ONBOARDING_ENV: &str =
     "IMCODES_SKIP_POST_INSTALL_ONBOARDING";
@@ -53,6 +54,9 @@ const AIDESK_FS_DELEGATE_REQUEST_FLAG: &str = "--aidesk-fs-request";
 const AIDESK_FS_DELEGATE_TRUSTED_CHAIN_START: &str = "/private/var/run/imcodes-node";
 const AIDESK_FS_DELEGATE_RUNTIME_ROOT: &str = "/private/var/run/imcodes-node/fs-delegate";
 const MAX_FDA_STATUS_BYTES: u64 = 64 * 1024;
+const MAX_UI_READINESS_BYTES: u64 = 4 * 1024;
+const UI_READINESS_MAX_AGE_MS: u64 = 90_000;
+const UI_READINESS_MAX_FUTURE_SKEW_MS: u64 = 5_000;
 const MAX_DAEMON_PID_BYTES: u64 = 1024;
 const MAX_DAEMON_RUNTIME_BYTES: u64 = 512 * 1024;
 const MAX_INFO_PLIST_BYTES: u64 = 512 * 1024;
@@ -88,6 +92,12 @@ impl MacosPermissionState {
 pub struct MacosPermissionReadiness {
     pub screen_recording: bool,
     pub accessibility: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MacosUiPermissionReadiness {
+    pub worker_permissions: MacosPermissionReadiness,
+    pub app_full_disk_access: MacosPermissionState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -409,14 +419,14 @@ pub fn resolve_macos_state_dir_for_home(
     home.join(".imcodes")
 }
 
-fn non_empty_trimmed_env(key: &str) -> Option<String> {
+pub(crate) fn non_empty_trimmed_env(key: &str) -> Option<String> {
     std::env::var(key)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
 
-fn current_epoch_ms() -> u64 {
+pub(crate) fn current_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -598,7 +608,7 @@ where
     None
 }
 
-fn is_unlinked_directory(path: &Path) -> bool {
+pub(crate) fn is_unlinked_directory(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
         .map(|m| !m.file_type().is_symlink() && m.is_dir())
         .unwrap_or(false)
@@ -612,7 +622,7 @@ pub fn default_macos_aidesk_app_candidates() -> [&'static str; 2] {
 /// timeout, killing and reaping the child immediately on timeout so no worker thread blocks and
 /// no timed-out process survives as an orphan.
 #[cfg(unix)]
-async fn run_bounded_async_command(
+pub(crate) async fn run_bounded_async_command(
     program: &str,
     args: &[String],
     timeout: Duration,
@@ -681,7 +691,7 @@ async fn run_bounded_async_command(
 }
 
 #[cfg(target_os = "macos")]
-async fn resolve_probe_console_user_session() -> Option<MacosAquaUserSession> {
+pub(crate) async fn resolve_probe_console_user_session() -> Option<MacosAquaUserSession> {
     use crate::remote_desktop::ipc::{
         resolve_macos_aqua_user_session_with, RealMacosSystemCommandRunner,
     };
@@ -942,7 +952,11 @@ async fn probe_macos_aidesk_app_permission_readiness_for_user(
     parsed
 }
 
-fn read_safe_contained_small_utf8(state_dir: &Path, file_name: &str, max_bytes: u64) -> Option<String> {
+pub(crate) fn read_safe_contained_small_utf8(
+    state_dir: &Path,
+    file_name: &str,
+    max_bytes: u64,
+) -> Option<String> {
     if !is_unlinked_directory(state_dir) {
         return None;
     }
@@ -973,7 +987,7 @@ fn read_safe_contained_small_utf8(state_dir: &Path, file_name: &str, max_bytes: 
 }
 
 #[cfg(unix)]
-fn is_pid_alive(pid: u32) -> bool {
+pub(crate) fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
@@ -1115,7 +1129,7 @@ fn is_daemon_role_args(rest: &str) -> bool {
 /// line against `shared/macos-daemon-launch.ts` (`bin/imcodes-launch.mjs start --foreground` and
 /// supported direct entrypoints), excluding `memory mcp` / non-daemon CLI invocations and
 /// `imcodes-edge` even if a PID was recycled.
-fn is_coding_daemon_command(cmd: &str) -> bool {
+pub(crate) fn is_coding_daemon_command(cmd: &str) -> bool {
     let trimmed = cmd.trim();
     let Some(exe) = extract_cmd_exe(trimmed) else {
         return false;
@@ -1176,7 +1190,7 @@ fn is_coding_daemon_command(cmd: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-async fn verify_coding_daemon_pid_on_macos(pid: u32, expected_uid: u32) -> bool {
+pub(crate) async fn verify_coding_daemon_pid_on_macos(pid: u32, expected_uid: u32) -> bool {
     if pid == 0 || pid == std::process::id() || !is_pid_alive(pid) {
         return false;
     }
@@ -1533,6 +1547,300 @@ async fn probe_macos_app_full_disk_access_for_user(
     state
 }
 
+/// Parses and validates `permission-readiness.json` written by the LaunchServices-responsible
+/// `aiDesk.to by IM.codes.app` UI process.
+pub fn parse_macos_aidesk_ui_permission_readiness_record(
+    raw: &str,
+) -> Option<(u32, u64, MacosUiPermissionReadiness)> {
+    let val: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    let obj = val.as_object()?;
+    if obj.get("version")?.as_u64()? != 1 {
+        return None;
+    }
+    let pid_u64 = obj.get("pid")?.as_u64()?;
+    let pid = u32::try_from(pid_u64).ok().filter(|&p| p > 0)?;
+    let checked_f64 = obj.get("checkedAtMs")?.as_f64()?;
+    if !checked_f64.is_finite() || checked_f64 < 0.0 || checked_f64 > (u64::MAX as f64) {
+        return None;
+    }
+    let checked_at_ms = checked_f64.round() as u64;
+    let screen_recording = obj.get("screenRecording")?.as_bool()?;
+    let accessibility = obj.get("accessibility")?.as_bool()?;
+    let app_full_disk_access = match obj.get("fullDiskAccess").and_then(|v| v.as_str()) {
+        Some("granted") => MacosPermissionState::Granted,
+        Some("denied") => MacosPermissionState::Denied,
+        Some("unknown") | None => MacosPermissionState::Unknown,
+        Some(_) => return None,
+    };
+    Some((
+        pid,
+        checked_at_ms,
+        MacosUiPermissionReadiness {
+            worker_permissions: MacosPermissionReadiness {
+                screen_recording,
+                accessibility,
+            },
+            app_full_disk_access,
+        },
+    ))
+}
+
+/// Strictly verifies a `ps -p <pid> -o uid=,command=` line belongs to `expected_uid` and runs
+/// the verified canonical `aidesk-agent` executable in its LaunchServices UI role (never a root
+/// helper or headless `--aidesk-permission-readiness` / `--aidesk-fs-request` subprocess).
+pub fn parse_ps_aidesk_ui_process_match(
+    ps_stdout: &str,
+    expected_uid: u32,
+    canonical_app_exec: &Path,
+) -> bool {
+    let trimmed = ps_stdout.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let Some(proc_uid) = parts.next().and_then(|s| s.trim().parse::<u32>().ok()) else {
+        return false;
+    };
+    if proc_uid != expected_uid {
+        return false;
+    }
+    let Some(cmd) = parts.next().map(str::trim) else {
+        return false;
+    };
+    let Some(exec_str) = canonical_app_exec.to_str() else {
+        return false;
+    };
+    let Some(after_exec) = cmd.strip_prefix(exec_str) else {
+        return false;
+    };
+    if !after_exec.is_empty() && !after_exec.starts_with(char::is_whitespace) {
+        return false;
+    }
+    for token in after_exec.split_whitespace() {
+        let is_ui_flag = matches!(
+            token,
+            "--aidesk-background" | "--aidesk-open-panel" | "--aidesk-onboarding"
+        ) || (token.starts_with("-psn_") && token.len() > 5);
+        if !is_ui_flag {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+fn read_safe_user_owned_small_utf8(
+    base_dir: &Path,
+    subdirs: &[&str],
+    file_name: &str,
+    expected_uid: Option<u32>,
+    max_bytes: u64,
+) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::io::FromRawFd;
+
+    let base_meta = std::fs::symlink_metadata(base_dir).ok()?;
+    if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
+        return None;
+    }
+    let mut cur = base_dir.to_path_buf();
+    for dir in subdirs {
+        cur.push(dir);
+        let meta = std::fs::symlink_metadata(&cur).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() || (meta.permissions().mode() & 0o022) != 0
+        {
+            return None;
+        }
+        if let Some(uid) = expected_uid {
+            if meta.uid() != uid {
+                return None;
+            }
+        }
+    }
+    let leaf = cur.join(file_name);
+    let lstat = std::fs::symlink_metadata(&leaf).ok()?;
+    if lstat.file_type().is_symlink()
+        || !lstat.is_file()
+        || lstat.len() > max_bytes
+        || (lstat.permissions().mode() & 0o022) != 0
+    {
+        return None;
+    }
+    if let Some(uid) = expected_uid {
+        if lstat.uid() != uid {
+            return None;
+        }
+    }
+    let c_leaf = std::ffi::CString::new(leaf.to_str()?).ok()?;
+    let raw_fd = unsafe {
+        libc::open(
+            c_leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        return None;
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+    let opened = file.metadata().ok()?;
+    if !opened.is_file()
+        || opened.len() > max_bytes
+        || opened.dev() != lstat.dev()
+        || opened.ino() != lstat.ino()
+        || (opened.permissions().mode() & 0o022) != 0
+    {
+        return None;
+    }
+    if let Some(uid) = expected_uid {
+        if opened.uid() != uid {
+            return None;
+        }
+    }
+    let mut buf = String::new();
+    file.take(max_bytes + 1).read_to_string(&mut buf).ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
+#[cfg(unix)]
+pub(crate) async fn probe_macos_aidesk_ui_permission_readiness_with<
+    FVerify,
+    FutVerify,
+    FVerifyPid,
+    FutVerifyPid,
+>(
+    is_macos: bool,
+    user_home: &Path,
+    expected_uid: u32,
+    enforce_owner_uid: bool,
+    self_pid: u32,
+    now_ms: u64,
+    candidates: &[&str],
+    verify_app: FVerify,
+    verify_ui_pid: FVerifyPid,
+) -> Option<MacosUiPermissionReadiness>
+where
+    FVerify: FnOnce(PathBuf) -> FutVerify,
+    FutVerify: Future<Output = Result<PathBuf, String>>,
+    FVerifyPid: FnOnce(u32, u32, PathBuf) -> FutVerifyPid,
+    FutVerifyPid: Future<Output = bool>,
+{
+    if !is_macos {
+        return None;
+    }
+    let owner_check = enforce_owner_uid.then_some(expected_uid);
+    let bundle_dir_name = crate::remote_desktop::ipc::MACOS_AIDESK_BUNDLE_ID;
+    let raw = read_safe_user_owned_small_utf8(
+        user_home,
+        &["Library", "Application Support", bundle_dir_name],
+        MACOS_AIDESK_UI_READINESS_FILE,
+        owner_check,
+        MAX_UI_READINESS_BYTES,
+    )?;
+    let (pid, checked_at_ms, parsed) = parse_macos_aidesk_ui_permission_readiness_record(&raw)?;
+    if pid == self_pid
+        || checked_at_ms > now_ms.saturating_add(UI_READINESS_MAX_FUTURE_SKEW_MS)
+        || now_ms.saturating_sub(checked_at_ms) > UI_READINESS_MAX_AGE_MS
+    {
+        return None;
+    }
+    let candidate = resolve_installed_macos_aidesk_app_path_with(candidates, is_unlinked_directory)?;
+    let canonical_app = verify_app(candidate).await.ok()?;
+    let canonical_exec = canonical_app
+        .join("Contents")
+        .join("MacOS")
+        .join(MACOS_AIDESK_EXECUTABLE);
+    if !verify_ui_pid(pid, expected_uid, canonical_exec).await {
+        return None;
+    }
+    Some(parsed)
+}
+
+#[cfg(target_os = "macos")]
+async fn verify_aidesk_ui_pid_on_macos(
+    pid: u32,
+    expected_uid: u32,
+    canonical_exec: PathBuf,
+) -> bool {
+    if pid == 0 || pid == std::process::id() || !is_pid_alive(pid) {
+        return false;
+    }
+    let Ok((stdout, _stderr)) = run_bounded_async_command(
+        "/bin/ps",
+        &[
+            "-p".to_string(),
+            pid.to_string(),
+            "-o".to_string(),
+            "uid=,command=".to_string(),
+        ],
+        PS_CHECK_TIMEOUT,
+        PS_CHECK_MAX_OUTPUT_BYTES,
+    )
+    .await
+    else {
+        return false;
+    };
+    parse_ps_aidesk_ui_process_match(&stdout, expected_uid, &canonical_exec)
+}
+
+#[cfg(target_os = "macos")]
+async fn probe_macos_aidesk_ui_permission_readiness_for_user(
+    user: &MacosAquaUserSession,
+) -> Option<MacosUiPermissionReadiness> {
+    let verifier = RealAsyncMacosAppVerifier;
+    let uid = user.uid;
+    probe_macos_aidesk_ui_permission_readiness_with(
+        true,
+        Path::new(&user.home),
+        uid,
+        true,
+        std::process::id(),
+        current_epoch_ms(),
+        &default_macos_aidesk_app_candidates(),
+        |p| async move { verify_macos_app_bundle_async(&p, &verifier).await },
+        verify_aidesk_ui_pid_on_macos,
+    )
+    .await
+}
+
+pub(crate) fn resolve_macos_extras_from_probes(
+    is_effective_root: bool,
+    ui_readiness: Option<MacosUiPermissionReadiness>,
+    fallback_readiness: Option<MacosPermissionReadiness>,
+    fallback_app_fda: MacosPermissionState,
+    daemon_full_disk_access: MacosPermissionState,
+) -> MacosExtrasProbeSnapshot {
+    if let Some(ui) = ui_readiness {
+        let app_full_disk_access = if ui.app_full_disk_access != MacosPermissionState::Unknown {
+            ui.app_full_disk_access
+        } else if !is_effective_root {
+            fallback_app_fda
+        } else {
+            MacosPermissionState::Unknown
+        };
+        return MacosExtrasProbeSnapshot {
+            worker_permissions: Some(ui.worker_permissions),
+            app_full_disk_access,
+            daemon_full_disk_access,
+        };
+    }
+    if is_effective_root {
+        return MacosExtrasProbeSnapshot {
+            worker_permissions: None,
+            app_full_disk_access: MacosPermissionState::Unknown,
+            daemon_full_disk_access,
+        };
+    }
+    MacosExtrasProbeSnapshot {
+        worker_permissions: fallback_readiness,
+        app_full_disk_access: fallback_app_fda,
+        daemon_full_disk_access,
+    }
+}
+
 pub async fn probe_live_macos_panel_extras_with_scope(
     imcodes_home_env: Option<String>,
 ) -> MacosExtrasProbeSnapshot {
@@ -1544,16 +1852,39 @@ pub async fn probe_live_macos_panel_extras_with_scope(
         let Some(user) = resolve_probe_console_user_session().await else {
             return MacosExtrasProbeSnapshot::default();
         };
-        let (worker_permissions, app_full_disk_access, daemon_full_disk_access) = tokio::join!(
-            probe_macos_aidesk_app_permission_readiness_for_user(&user),
-            probe_macos_app_full_disk_access_for_user(&user),
+        let is_root = crate::config::is_effective_root();
+        let (ui_readiness, daemon_full_disk_access) = tokio::join!(
+            probe_macos_aidesk_ui_permission_readiness_for_user(&user),
             probe_macos_daemon_full_disk_access_for_user(&user),
         );
-        MacosExtrasProbeSnapshot {
-            worker_permissions,
-            app_full_disk_access,
+        let need_fallback_readiness = ui_readiness.is_none() && !is_root;
+        let need_fallback_fda = !is_root
+            && ui_readiness
+                .map(|ui| ui.app_full_disk_access == MacosPermissionState::Unknown)
+                .unwrap_or(true);
+        let (fallback_readiness, fallback_fda) = tokio::join!(
+            async {
+                if need_fallback_readiness {
+                    probe_macos_aidesk_app_permission_readiness_for_user(&user).await
+                } else {
+                    None
+                }
+            },
+            async {
+                if need_fallback_fda {
+                    probe_macos_app_full_disk_access_for_user(&user).await
+                } else {
+                    MacosPermissionState::Unknown
+                }
+            },
+        );
+        resolve_macos_extras_from_probes(
+            is_root,
+            ui_readiness,
+            fallback_readiness,
+            fallback_fda,
             daemon_full_disk_access,
-        }
+        )
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -2987,5 +3318,233 @@ mod tests {
         assert_eq!(unverified, MacosPermissionState::Unknown);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ui_permission_readiness_verifies_bundle_freshness_ownership_and_live_ui_process() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("imcodes_ui_readiness_{}", Uuid::new_v4()));
+        let user_home = dir.join("user-home");
+        let app = dir.join("aiDesk.to by IM.codes.app");
+        let app_exec = app.join("Contents").join("MacOS").join(MACOS_AIDESK_EXECUTABLE);
+        let ui_support_dir = user_home
+            .join("Library")
+            .join("Application Support")
+            .join(crate::remote_desktop::ipc::MACOS_AIDESK_BUNDLE_ID);
+        std::fs::create_dir_all(app_exec.parent().unwrap()).unwrap();
+        std::fs::write(&app_exec, b"stub").unwrap();
+        std::fs::create_dir_all(&ui_support_dir).unwrap();
+        for p in [
+            &user_home,
+            &user_home.join("Library"),
+            &user_home.join("Library/Application Support"),
+            &ui_support_dir,
+        ] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let exec_str = app_exec.to_string_lossy().into_owned();
+        assert!(parse_ps_aidesk_ui_process_match(
+            &format!("  501 {exec_str} --aidesk-background"),
+            501,
+            &app_exec
+        ));
+        assert!(parse_ps_aidesk_ui_process_match(
+            &format!("  501 {exec_str} --aidesk-background --aidesk-open-panel"),
+            501,
+            &app_exec
+        ));
+        assert!(parse_ps_aidesk_ui_process_match(
+            &format!("  501 {exec_str} -psn_0_12345"),
+            501,
+            &app_exec
+        ));
+        assert!(!parse_ps_aidesk_ui_process_match(
+            &format!("  501 {exec_str} --aidesk-permission-readiness"),
+            501,
+            &app_exec
+        ));
+        assert!(!parse_ps_aidesk_ui_process_match(
+            &format!("  501 {exec_str} --aidesk-fs-request /tmp/req"),
+            501,
+            &app_exec
+        ));
+        assert!(!parse_ps_aidesk_ui_process_match(
+            &format!("  502 {exec_str} --aidesk-background"),
+            501,
+            &app_exec
+        ));
+
+        let readiness_path = ui_support_dir.join(MACOS_AIDESK_UI_READINESS_FILE);
+        std::fs::write(
+            &readiness_path,
+            r#"{"version":1,"pid":45261,"checkedAtMs":100000,"screenRecording":true,"accessibility":true,"fullDiskAccess":"granted"}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&readiness_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let uid = unsafe { libc::geteuid() };
+        let app_str = app.to_string_lossy().into_owned();
+        let app_refs = [app_str.as_str()];
+
+        // Valid fresh UI readiness with live verified to.aidesk.app process -> all Granted
+        let ok = probe_macos_aidesk_ui_permission_readiness_with(
+            true,
+            &user_home,
+            uid,
+            true,
+            99999,
+            110_000,
+            &app_refs,
+            |p| async move { verify_macos_app_bundle_async(&p, &DummyAsyncVerifier(Ok(()))).await },
+            move |pid, got_uid, exec| async move {
+                pid == 45261
+                    && got_uid == uid
+                    && parse_ps_aidesk_ui_process_match(
+                        &format!("  {uid} {} --aidesk-background", exec.display()),
+                        uid,
+                        &exec,
+                    )
+            },
+        )
+        .await;
+        assert_eq!(
+            ok,
+            Some(MacosUiPermissionReadiness {
+                worker_permissions: MacosPermissionReadiness {
+                    screen_recording: true,
+                    accessibility: true,
+                },
+                app_full_disk_access: MacosPermissionState::Granted,
+            })
+        );
+
+        // Stale readiness (> 90s) is rejected cleanly
+        let stale = probe_macos_aidesk_ui_permission_readiness_with(
+            true,
+            &user_home,
+            uid,
+            true,
+            99999,
+            250_000,
+            &app_refs,
+            |p| async move { verify_macos_app_bundle_async(&p, &DummyAsyncVerifier(Ok(()))).await },
+            |_, _, _| async { true },
+        )
+        .await;
+        assert_eq!(stale, None);
+
+        // Dead or mismatched process PID is rejected cleanly
+        let wrong_proc = probe_macos_aidesk_ui_permission_readiness_with(
+            true,
+            &user_home,
+            uid,
+            true,
+            99999,
+            110_000,
+            &app_refs,
+            |p| async move { verify_macos_app_bundle_async(&p, &DummyAsyncVerifier(Ok(()))).await },
+            |_, _, _| async { false },
+        )
+        .await;
+        assert_eq!(wrong_proc, None);
+
+        // World-writable readiness file is rejected cleanly
+        std::fs::set_permissions(&readiness_path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let writable = probe_macos_aidesk_ui_permission_readiness_with(
+            true,
+            &user_home,
+            uid,
+            true,
+            99999,
+            110_000,
+            &app_refs,
+            |p| async move { verify_macos_app_bundle_async(&p, &DummyAsyncVerifier(Ok(()))).await },
+            |_, _, _| async { true },
+        )
+        .await;
+        assert_eq!(writable, None);
+
+        // Symlinked readiness file is rejected cleanly
+        std::fs::remove_file(&readiness_path).unwrap();
+        let target = dir.join("spoof.json");
+        std::fs::write(
+            &target,
+            r#"{"version":1,"pid":45261,"checkedAtMs":100000,"screenRecording":true,"accessibility":true,"fullDiskAccess":"granted"}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&target, &readiness_path).unwrap();
+        let sym = probe_macos_aidesk_ui_permission_readiness_with(
+            true,
+            &user_home,
+            uid,
+            true,
+            99999,
+            110_000,
+            &app_refs,
+            |p| async move { verify_macos_app_bundle_async(&p, &DummyAsyncVerifier(Ok(()))).await },
+            |_, _, _| async { true },
+        )
+        .await;
+        assert_eq!(sym, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn root_probe_resolution_prefers_ui_readiness_and_avoids_false_denial_when_missing() {
+        let ui_ready = MacosUiPermissionReadiness {
+            worker_permissions: MacosPermissionReadiness {
+                screen_recording: true,
+                accessibility: true,
+            },
+            app_full_disk_access: MacosPermissionState::Granted,
+        };
+        let resolved_ui = resolve_macos_extras_from_probes(
+            true,
+            Some(ui_ready),
+            Some(MacosPermissionReadiness {
+                screen_recording: false,
+                accessibility: false,
+            }),
+            MacosPermissionState::Denied,
+            MacosPermissionState::Granted,
+        );
+        assert_eq!(resolved_ui.worker_permissions, Some(ui_ready.worker_permissions));
+        assert_eq!(resolved_ui.app_full_disk_access, MacosPermissionState::Granted);
+
+        let root_without_ui = resolve_macos_extras_from_probes(
+            true,
+            None,
+            Some(MacosPermissionReadiness {
+                screen_recording: false,
+                accessibility: false,
+            }),
+            MacosPermissionState::Denied,
+            MacosPermissionState::Unknown,
+        );
+        assert_eq!(root_without_ui.worker_permissions, None);
+        assert_eq!(root_without_ui.app_full_disk_access, MacosPermissionState::Unknown);
+
+        let non_root_fallback = resolve_macos_extras_from_probes(
+            false,
+            None,
+            Some(MacosPermissionReadiness {
+                screen_recording: true,
+                accessibility: false,
+            }),
+            MacosPermissionState::Denied,
+            MacosPermissionState::Granted,
+        );
+        assert_eq!(
+            non_root_fallback.worker_permissions,
+            Some(MacosPermissionReadiness {
+                screen_recording: true,
+                accessibility: false,
+            })
+        );
+        assert_eq!(non_root_fallback.app_full_disk_access, MacosPermissionState::Denied);
     }
 }

@@ -225,11 +225,13 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     ];
     var activeIndex = -1;
     var presentCount = 0;
+    var grantedCount = 0;
     for (var idx = 0; idx < defs.length; idx += 1) {
       var pVal = permissions[defs[idx][0]];
       if (!pVal) continue;
       presentCount += 1;
-      if (pVal !== 'granted' && activeIndex === -1) activeIndex = idx;
+      if (pVal === 'granted') grantedCount += 1;
+      else if (activeIndex === -1) activeIndex = idx;
     }
     var allGranted = permissions.screenRecording === 'granted'
       && permissions.accessibility === 'granted'
@@ -246,7 +248,7 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     } else if (activeIndex >= 0) {
       var stepNum = 0;
       for (var s = 0; s <= activeIndex; s += 1) if (permissions[defs[s][0]]) stepNum += 1;
-      badge.textContent = String(stepNum) + ' / ' + String(presentCount);
+      badge.textContent = String(grantedCount) + ' / ' + String(presentCount);
       badge.className = 'chip';
       badge.hidden = false;
       toggleBtn.textContent = permGuideDismissed ? T('permGuideResume') : T('permGuideSkip');

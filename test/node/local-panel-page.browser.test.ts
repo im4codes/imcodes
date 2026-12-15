@@ -211,6 +211,31 @@ describe.skipIf(!chromium)('the panel page lays out in a real browser', () => {
         const page = await context.newPage();
         await page.goto(panel.url);
         await page.waitForFunction("document.getElementById('daemonCard') && !document.getElementById('daemonCard').hidden");
+        if (locale === 'en') {
+          const macMiniBox = await page.evaluate<{
+            footerBottom: number;
+            footerHeight: number;
+            heroHeight: number;
+            permsHeight: number;
+            sectionHeight: number;
+          }>(`(() => {
+            const f = document.querySelector('.footer').getBoundingClientRect();
+            const h = document.querySelector('.hero').getBoundingClientRect();
+            const p = document.getElementById('permsCard').getBoundingClientRect();
+            const s = document.querySelector('.page[data-page=home] .section').getBoundingClientRect();
+            return {
+              footerBottom: Math.round(f.bottom),
+              footerHeight: Math.round(f.height),
+              heroHeight: Math.round(h.height),
+              permsHeight: Math.round(p.height),
+              sectionHeight: Math.round(s.height),
+            };
+          })()`);
+          expect(macMiniBox.footerHeight).toBeGreaterThanOrEqual(20);
+          expect(macMiniBox.footerBottom).toBeLessThanOrEqual(640);
+          expect(macMiniBox.heroHeight).toBeLessThan(macMiniBox.permsHeight - 20);
+          expect(macMiniBox.sectionHeight).toBeGreaterThanOrEqual(140);
+        }
         for (const [width, height] of SIZES) {
           await page.setViewportSize({ width, height });
           for (const problem of await page.evaluate<string[]>(AUDIT)) problems.push(`${locale} daemon ${width}x${height}: ${problem}`);

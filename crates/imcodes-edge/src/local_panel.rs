@@ -4,7 +4,12 @@ use crate::enrollment::{
     poll_qr_auth_session, ControlledNodeCredential, QR_AUTH_MODE_CLAIM_ONLY,
 };
 use crate::extension::RemoteDesktopBridge;
-use crate::macos_privacy::MacosLocalPanelExtrasProvider;
+#[cfg(not(target_os = "macos"))]
+use crate::macos_privacy::is_coding_daemon_command;
+use crate::macos_privacy::{
+    current_epoch_ms, is_unlinked_directory, non_empty_trimmed_env,
+    read_candidate_coding_daemon_pids, read_safe_contained_small_utf8, MacosLocalPanelExtrasProvider,
+};
 use crate::remote_desktop::{
     constant_time_eq, is_valid_consent_decision, is_valid_local_password_policy, is_valid_rd_id,
     sanitize_known_consent_error, sanitize_known_local_password_error,
@@ -242,6 +247,589 @@ impl EdgeQrClaimRuntime {
     }
 }
 
+const MAX_SERVER_JSON_BYTES: u64 = 64 * 1024;
+const MAX_DAEMON_RUNTIME_JSON_BYTES: u64 = 512 * 1024;
+const MAX_PACKAGE_JSON_BYTES: u64 = 128 * 1024;
+const CODING_DAEMON_CACHE_TTL_MS: u64 = 3_000;
+const CODING_DAEMON_INSPECT_BUDGET: Duration = Duration::from_millis(800);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DaemonPidVerifyOutcome {
+    Running,
+    NotRunning,
+    Unknown,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CodingDaemonInspectContext {
+    pub user_state_dir: Option<PathBuf>,
+    pub user_name: Option<String>,
+    pub expected_uid: Option<u32>,
+    pub user_home: Option<PathBuf>,
+    pub bundle_dirs: Option<Vec<PathBuf>>,
+    pub cli_candidates: Option<Vec<PathBuf>>,
+    pub self_pid: u32,
+}
+
+#[derive(Debug, Clone)]
+struct DiscoveredDaemonRuntime {
+    source: &'static str,
+    version: Option<String>,
+}
+
+fn sanitize_daemon_version(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn read_json_version_field(dir: &Path, file_name: &str) -> Option<String> {
+    let raw = read_safe_contained_small_utf8(dir, file_name, MAX_PACKAGE_JSON_BYTES)?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    sanitize_daemon_version(val.get("version").and_then(|v| v.as_str()))
+}
+
+fn is_non_symlink_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.is_file())
+        .unwrap_or(false)
+}
+
+fn parse_valid_http_host_origin(raw_url: &str) -> Option<(String, String)> {
+    let parsed = url::Url::parse(raw_url.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    let host_name = parsed.host_str()?;
+    let host = match parsed.port() {
+        Some(port) => format!("{host_name}:{port}"),
+        None => host_name.to_string(),
+    };
+    let origin = parsed.origin().ascii_serialization();
+    Some((host, origin))
+}
+
+fn read_daemon_server_credentials(state_dir: &Path) -> Option<(String, String)> {
+    let raw = read_safe_contained_small_utf8(state_dir, "server.json", MAX_SERVER_JSON_BYTES)?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let server_id = val
+        .get("serverId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let _ = server_id;
+    let worker_url = val
+        .get("workerUrl")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    parse_valid_http_host_origin(worker_url)
+}
+
+#[derive(Debug, Default)]
+struct ParsedDaemonRuntimeSnapshot {
+    version: Option<String>,
+    connection_state: Option<String>,
+    last_error: Option<String>,
+}
+
+fn read_daemon_runtime_snapshot(state_dir: &Path) -> ParsedDaemonRuntimeSnapshot {
+    let Some(raw) = read_safe_contained_small_utf8(
+        state_dir,
+        crate::macos_privacy::MACOS_DAEMON_RUNTIME_FILE,
+        MAX_DAEMON_RUNTIME_JSON_BYTES,
+    ) else {
+        return ParsedDaemonRuntimeSnapshot::default();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return ParsedDaemonRuntimeSnapshot::default();
+    };
+    let version = sanitize_daemon_version(val.get("version").and_then(|v| v.as_str()));
+    let link = val.get("serverLink").and_then(|v| v.as_object());
+    let connection_state = link
+        .and_then(|m| m.get("state"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| matches!(*s, "connected" | "connecting" | "disconnected"))
+        .map(str::to_string);
+    let last_error = link
+        .and_then(|m| m.get("lastError"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| redact_remote_desktop_local_secrets(s, false));
+    ParsedDaemonRuntimeSnapshot {
+        version,
+        connection_state,
+        last_error,
+    }
+}
+
+fn discover_coding_daemon_runtime(ctx: &CodingDaemonInspectContext) -> Option<DiscoveredDaemonRuntime> {
+    let mut bundle_roots: Vec<PathBuf> = Vec::new();
+    if let Some(ref explicit) = ctx.bundle_dirs {
+        bundle_roots.extend(explicit.iter().cloned());
+    } else {
+        if let Some(dir) = non_empty_trimmed_env("IMCODES_DAEMON_RUNTIME_DIR") {
+            bundle_roots.push(PathBuf::from(dir));
+        }
+        if let Some(ref state_dir) = ctx.user_state_dir {
+            bundle_roots.push(state_dir.join("daemon-runtime"));
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                bundle_roots.push(exe_dir.join("daemon-runtime"));
+                if let Some(parent) = exe_dir.parent() {
+                    bundle_roots.push(parent.join("daemon-runtime"));
+                    if let Some(grand) = parent.parent() {
+                        bundle_roots.push(grand.join("daemon-runtime"));
+                    }
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        bundle_roots.push(PathBuf::from("/Library/Application Support/imcodes/daemon-runtime"));
+        #[cfg(target_os = "linux")]
+        bundle_roots.push(PathBuf::from("/opt/imcodes/daemon-runtime"));
+        #[cfg(target_os = "windows")]
+        {
+            let pf = non_empty_trimmed_env("ProgramFiles")
+                .unwrap_or_else(|| r"C:\Program Files".to_string());
+            bundle_roots.push(PathBuf::from(pf).join("IM.codes").join("daemon-runtime"));
+        }
+    }
+
+    for root in bundle_roots {
+        for candidate in [root.join("current"), root] {
+            let node_bin = if cfg!(target_os = "windows") {
+                candidate.join("node.exe")
+            } else {
+                candidate.join("bin").join("node")
+            };
+            let pkg_dir = candidate.join("package");
+            let entry = pkg_dir.join("dist").join("src").join("index.js");
+            if is_non_symlink_regular_file(&node_bin) && is_non_symlink_regular_file(&entry) {
+                let version = read_json_version_field(&pkg_dir, "package.json")
+                    .or_else(|| read_json_version_field(&candidate, "daemon-runtime.manifest.json"));
+                return Some(DiscoveredDaemonRuntime {
+                    source: "bundle",
+                    version,
+                });
+            }
+        }
+    }
+
+    let mut cli_paths: Vec<PathBuf> = Vec::new();
+    if let Some(ref explicit) = ctx.cli_candidates {
+        cli_paths.extend(explicit.iter().cloned());
+    } else {
+        if let Some(ref home) = ctx.user_home {
+            #[cfg(not(target_os = "windows"))]
+            {
+                cli_paths.push(home.join(".local").join("bin").join("imcodes"));
+                cli_paths.push(home.join(".npm-global").join("bin").join("imcodes"));
+                cli_paths.push(home.join("bin").join("imcodes"));
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let roaming = home.join("AppData").join("Roaming").join("npm");
+                cli_paths.push(roaming.join("imcodes.exe"));
+                cli_paths.push(roaming.join("imcodes.cmd"));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        cli_paths.push(PathBuf::from("/opt/homebrew/bin/imcodes"));
+        #[cfg(not(target_os = "windows"))]
+        {
+            cli_paths.push(PathBuf::from("/usr/local/bin/imcodes"));
+            cli_paths.push(PathBuf::from("/usr/bin/imcodes"));
+        }
+    }
+
+    for cli in cli_paths {
+        if is_non_symlink_regular_file(&cli) {
+            return Some(DiscoveredDaemonRuntime {
+                source: "cli",
+                version: None,
+            });
+        }
+    }
+
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn is_coding_daemon_pid_on_linux(pid: u32, expected_uid: Option<u32>) -> DaemonPidVerifyOutcome {
+    use std::os::unix::fs::MetadataExt;
+    if pid == 0 || pid == std::process::id() || !crate::macos_privacy::is_pid_alive(pid) {
+        return DaemonPidVerifyOutcome::NotRunning;
+    }
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    let Ok(meta) = std::fs::symlink_metadata(&proc_dir) else {
+        return DaemonPidVerifyOutcome::NotRunning;
+    };
+    if let Some(uid) = expected_uid {
+        if meta.uid() != uid {
+            return DaemonPidVerifyOutcome::NotRunning;
+        }
+    }
+    let Ok(raw_cmd) = std::fs::read(proc_dir.join("cmdline")) else {
+        return DaemonPidVerifyOutcome::Unknown;
+    };
+    let cmd = String::from_utf8_lossy(&raw_cmd).replace('\0', " ");
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return DaemonPidVerifyOutcome::Unknown;
+    }
+    if is_coding_daemon_command(trimmed) {
+        DaemonPidVerifyOutcome::Running
+    } else {
+        DaemonPidVerifyOutcome::NotRunning
+    }
+}
+
+#[cfg(target_os = "windows")]
+async fn verify_coding_daemon_pid_on_windows(pid: u32) -> DaemonPidVerifyOutcome {
+    if pid == 0 || pid == std::process::id() {
+        return DaemonPidVerifyOutcome::NotRunning;
+    }
+    let ps_script = format!(
+        "$p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' -ErrorAction SilentlyContinue; \
+         if (-not $p) {{ exit 0 }}; \
+         Write-Output ($p.CommandLine -as [string])"
+    );
+    let mut cmd = tokio::process::Command::new("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        &ps_script,
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null())
+    .kill_on_drop(true);
+    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(2), cmd.output()).await else {
+        return DaemonPidVerifyOutcome::Unknown;
+    };
+    if !output.status.success() {
+        return DaemonPidVerifyOutcome::Unknown;
+    }
+    let line = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if line.is_empty() {
+        return DaemonPidVerifyOutcome::NotRunning;
+    }
+    let norm = line.replace('\\', "/");
+    if is_coding_daemon_command(&norm) {
+        DaemonPidVerifyOutcome::Running
+    } else {
+        DaemonPidVerifyOutcome::NotRunning
+    }
+}
+
+async fn verify_coding_daemon_pid_live(pid: u32, expected_uid: Option<u32>) -> DaemonPidVerifyOutcome {
+    if pid == 0 || pid == std::process::id() {
+        return DaemonPidVerifyOutcome::NotRunning;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if !crate::macos_privacy::is_pid_alive(pid) {
+            return DaemonPidVerifyOutcome::NotRunning;
+        }
+        let Some(uid) = expected_uid else {
+            return DaemonPidVerifyOutcome::Unknown;
+        };
+        if crate::macos_privacy::verify_coding_daemon_pid_on_macos(pid, uid).await {
+            DaemonPidVerifyOutcome::Running
+        } else {
+            DaemonPidVerifyOutcome::NotRunning
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        is_coding_daemon_pid_on_linux(pid, expected_uid)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = expected_uid;
+        verify_coding_daemon_pid_on_windows(pid).await
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = expected_uid;
+        DaemonPidVerifyOutcome::Unknown
+    }
+}
+
+pub(crate) async fn inspect_coding_daemon_status_with<FVerify, FutVerify>(
+    ctx: CodingDaemonInspectContext,
+    verify_pid: FVerify,
+) -> Value
+where
+    FVerify: Fn(u32, Option<u32>) -> FutVerify,
+    FutVerify: std::future::Future<Output = DaemonPidVerifyOutcome>,
+{
+    let Some(ref state_dir) = ctx.user_state_dir else {
+        return json!({
+            "available": false,
+            "installed": false,
+            "bound": false,
+            "running": false,
+            "connectionState": "unknown",
+            "autostart": "unavailable",
+            "runtimeSource": "none",
+            "reason": "no_active_user",
+            "canControl": false,
+            "canBind": false,
+            "canViewLogs": false,
+        });
+    };
+
+    let state_dir_unlinked = is_unlinked_directory(state_dir);
+    let server_creds = if state_dir_unlinked {
+        read_daemon_server_credentials(state_dir)
+    } else {
+        None
+    };
+    let bound = server_creds.is_some();
+    let runtime_snap = if state_dir_unlinked {
+        read_daemon_runtime_snapshot(state_dir)
+    } else {
+        ParsedDaemonRuntimeSnapshot::default()
+    };
+    let candidate_pids = if state_dir_unlinked {
+        read_candidate_coding_daemon_pids(state_dir)
+    } else {
+        Vec::new()
+    };
+
+    let mut verified_pid: Option<u32> = None;
+    let mut saw_unknown = false;
+    for pid in candidate_pids {
+        if pid == 0 || pid == ctx.self_pid {
+            continue;
+        }
+        match verify_pid(pid, ctx.expected_uid).await {
+            DaemonPidVerifyOutcome::Running => {
+                verified_pid = Some(pid);
+                break;
+            }
+            DaemonPidVerifyOutcome::Unknown => {
+                saw_unknown = true;
+            }
+            DaemonPidVerifyOutcome::NotRunning => {}
+        }
+    }
+
+    let running = verified_pid.is_some();
+    let discovered = discover_coding_daemon_runtime(&ctx);
+    let installed = discovered.is_some() || running;
+    let runtime_source = discovered
+        .as_ref()
+        .map(|d| d.source)
+        .unwrap_or(if running { "cli" } else { "none" });
+    let version = if installed {
+        discovered
+            .and_then(|d| d.version)
+            .or(runtime_snap.version)
+    } else {
+        None
+    };
+
+    let connection_state = if running {
+        runtime_snap
+            .connection_state
+            .as_deref()
+            .unwrap_or("unknown")
+    } else if saw_unknown {
+        "unknown"
+    } else {
+        "disconnected"
+    };
+
+    let mut daemon = json!({
+        "available": installed && bound,
+        "installed": installed,
+        "bound": bound,
+        "running": running,
+        "connectionState": connection_state,
+        "autostart": "unavailable",
+        "runtimeSource": runtime_source,
+        "canControl": false,
+        "canBind": false,
+        "canViewLogs": true,
+    });
+    if let Value::Object(ref mut map) = daemon {
+        if let Some(pid) = verified_pid {
+            map.insert("pid".into(), Value::Number(pid.into()));
+        }
+        if let Some(ver) = version {
+            map.insert("version".into(), Value::String(ver));
+        }
+        if let Some((host, origin)) = server_creds {
+            map.insert("serverHost".into(), Value::String(host));
+            map.insert("serverOrigin".into(), Value::String(origin));
+        }
+        if let Some(user_name) = ctx.user_name.filter(|s| !s.trim().is_empty()) {
+            map.insert("userName".into(), Value::String(user_name));
+        }
+        if let Some(err) = runtime_snap.last_error {
+            map.insert("lastError".into(), Value::String(err));
+        }
+        if !installed {
+            map.insert("reason".into(), Value::String("not_installed".into()));
+        } else if !bound {
+            map.insert("reason".into(), Value::String("not_bound".into()));
+        }
+    }
+    daemon
+}
+
+type CodingDaemonProbeFn = Arc<dyn Fn() -> BoxFuture<'static, Value> + Send + Sync>;
+
+struct CachedCodingDaemonState {
+    checked_at_ms: Option<u64>,
+    value: Value,
+}
+
+pub struct CodingDaemonStatusProvider {
+    state: Arc<Mutex<CachedCodingDaemonState>>,
+    probe_fn: CodingDaemonProbeFn,
+}
+
+impl CodingDaemonStatusProvider {
+    pub fn production(edge_state_dir: PathBuf) -> Self {
+        Self::with_probe(Arc::new(move || {
+            let edge_state_dir = edge_state_dir.clone();
+            Box::pin(async move {
+                let ctx = resolve_production_coding_daemon_context(&edge_state_dir).await;
+                inspect_coding_daemon_status_with(ctx, verify_coding_daemon_pid_live).await
+            })
+        }))
+    }
+
+    pub fn with_probe(probe_fn: CodingDaemonProbeFn) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(CachedCodingDaemonState {
+                checked_at_ms: None,
+                value: json!({
+                    "available": false,
+                    "installed": false,
+                    "bound": false,
+                    "running": false,
+                    "connectionState": "unknown",
+                    "autostart": "unavailable",
+                    "runtimeSource": "none",
+                    "canControl": false,
+                    "canBind": false,
+                    "canViewLogs": true,
+                }),
+            })),
+            probe_fn,
+        }
+    }
+
+    pub async fn status(&self) -> Value {
+        let now = current_epoch_ms();
+        {
+            let guard = self.state.lock().await;
+            if let Some(checked) = guard.checked_at_ms {
+                if now.saturating_sub(checked) < CODING_DAEMON_CACHE_TTL_MS {
+                    return guard.value.clone();
+                }
+            }
+        }
+        let fresh = tokio::time::timeout(CODING_DAEMON_INSPECT_BUDGET, (self.probe_fn)()).await;
+        let mut guard = self.state.lock().await;
+        if let Ok(val) = fresh {
+            guard.value = val;
+            guard.checked_at_ms = Some(current_epoch_ms());
+        } else if guard.checked_at_ms.is_none() {
+            guard.checked_at_ms = Some(current_epoch_ms());
+        }
+        guard.value.clone()
+    }
+}
+
+async fn resolve_production_coding_daemon_context(
+    _edge_state_dir: &Path,
+) -> CodingDaemonInspectContext {
+    let imcodes_home = non_empty_trimmed_env(crate::macos_privacy::IMCODES_HOME_ENV);
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(raw) = imcodes_home {
+            let state_dir = PathBuf::from(&raw);
+            let user_home = state_dir.parent().map(Path::to_path_buf);
+            return CodingDaemonInspectContext {
+                user_state_dir: Some(state_dir),
+                user_name: non_empty_trimmed_env("USER"),
+                expected_uid: Some(unsafe { libc::geteuid() }),
+                user_home,
+                bundle_dirs: None,
+                cli_candidates: None,
+                self_pid: std::process::id(),
+            };
+        }
+        let Some(user) = crate::macos_privacy::resolve_probe_console_user_session().await else {
+            return CodingDaemonInspectContext {
+                user_state_dir: None,
+                user_name: None,
+                expected_uid: None,
+                user_home: None,
+                bundle_dirs: None,
+                cli_candidates: None,
+                self_pid: std::process::id(),
+            };
+        };
+        let proc_home = non_empty_trimmed_env("HOME").map(PathBuf::from);
+        let state_dir = crate::macos_privacy::resolve_macos_state_dir_for_home(
+            Path::new(&user.home),
+            None,
+            proc_home.as_deref(),
+        );
+        CodingDaemonInspectContext {
+            user_state_dir: Some(state_dir),
+            user_name: Some(user.name),
+            expected_uid: Some(user.uid),
+            user_home: Some(PathBuf::from(user.home)),
+            bundle_dirs: None,
+            cli_candidates: None,
+            self_pid: std::process::id(),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let user_state_dir = imcodes_home
+            .map(PathBuf::from)
+            .unwrap_or_else(|| _edge_state_dir.to_path_buf());
+        let user_home = non_empty_trimmed_env("HOME")
+            .or_else(|| non_empty_trimmed_env("USERPROFILE"))
+            .map(PathBuf::from)
+            .or_else(|| user_state_dir.parent().map(Path::to_path_buf));
+        let user_name = non_empty_trimmed_env("USER").or_else(|| non_empty_trimmed_env("USERNAME"));
+        #[cfg(unix)]
+        let expected_uid = Some(unsafe { libc::geteuid() });
+        #[cfg(not(unix))]
+        let expected_uid = None;
+        CodingDaemonInspectContext {
+            user_state_dir: Some(user_state_dir),
+            user_name,
+            expected_uid,
+            user_home,
+            bundle_dirs: None,
+            cli_candidates: None,
+            self_pid: std::process::id(),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct EdgeCredSync {
     cfg: EdgeConfig,
@@ -259,6 +847,7 @@ pub struct EdgeLocalPanelCallbacks {
     cred_sync: Option<EdgeCredSync>,
     qr_poll_interval: Duration,
     macos_extras: Arc<MacosLocalPanelExtrasProvider>,
+    coding_daemon: Arc<CodingDaemonStatusProvider>,
 }
 
 impl EdgeLocalPanelCallbacks {
@@ -268,6 +857,7 @@ impl EdgeLocalPanelCallbacks {
         bridge: Arc<dyn RemoteDesktopBridge>,
         ws_state_rx: watch::Receiver<String>,
     ) -> Self {
+        let coding_daemon = Arc::new(CodingDaemonStatusProvider::production(state_dir.clone()));
         Self {
             state_dir,
             cred_rx,
@@ -278,6 +868,7 @@ impl EdgeLocalPanelCallbacks {
             cred_sync: None,
             qr_poll_interval: Duration::from_secs(2),
             macos_extras: Arc::new(MacosLocalPanelExtrasProvider::production()),
+            coding_daemon,
         }
     }
 
@@ -295,6 +886,15 @@ impl EdgeLocalPanelCallbacks {
         provider: Arc<MacosLocalPanelExtrasProvider>,
     ) -> Self {
         self.macos_extras = provider;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_coding_daemon_provider(
+        mut self,
+        provider: Arc<CodingDaemonStatusProvider>,
+    ) -> Self {
+        self.coding_daemon = provider;
         self
     }
 
@@ -341,27 +941,20 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
             .filter(|id| is_valid_node_id(id))
             .unwrap_or("")
             .to_string();
-        let ws_conn_state = self.ws_state_rx.borrow().clone();
+        let _ws_conn_state = self.ws_state_rx.borrow();
         let server_connection = self
             .server_conn_rx
             .as_ref()
             .and_then(|rx| rx.borrow().clone());
-        let parsed_url = url::Url::parse(&cred.server_url).ok();
-        let server_host = parsed_url
-            .as_ref()
-            .and_then(|u| u.host_str())
-            .map(str::to_string);
-        let server_origin = parsed_url
-            .as_ref()
-            .filter(|u| matches!(u.scheme(), "http" | "https"))
-            .map(|u| u.origin().ascii_serialization());
         let bridge = Arc::clone(&self.bridge);
         let qr_claim = Arc::clone(&self.qr_claim);
         let macos_extras = Arc::clone(&self.macos_extras);
+        let coding_daemon = Arc::clone(&self.coding_daemon);
         Box::pin(async move {
             bridge.record_local_ui_poll();
             let extras = macos_extras.snapshot_and_maybe_refresh();
             let snap = bridge.local_status_snapshot().await;
+            let daemon = coding_daemon.status().await;
             let claim_state = Some(cred.normalized_claim_state().to_string());
             let qr_claim_state = {
                 let mut guard = qr_claim.lock().await;
@@ -386,28 +979,6 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
                     Some(guard.to_public())
                 }
             };
-            let mut daemon = json!({
-                "available": true,
-                "installed": true,
-                "bound": true,
-                "running": true,
-                "connectionState": ws_conn_state,
-                "autostart": "unavailable",
-                "runtimeSource": "none",
-                "version": DAEMON_VERSION,
-                "pid": std::process::id(),
-                "canControl": false,
-                "canBind": false,
-                "canViewLogs": true,
-            });
-            if let Value::Object(ref mut map) = daemon {
-                if let Some(host) = server_host {
-                    map.insert("serverHost".into(), Value::String(host));
-                }
-                if let Some(origin) = server_origin {
-                    map.insert("serverOrigin".into(), Value::String(origin));
-                }
-            }
             LocalPanelState {
                 public_node_id,
                 paused: snap.paused,
@@ -2706,7 +3277,7 @@ mod tests {
         assert!(!html.contains("srv_internal_secret_id"));
         let (cookie, csrf) = extract_cookie_and_csrf(&hdrs, &html);
 
-        // /api/state reflects public nodeId + daemon.canViewLogs + live connectionState
+        // /api/state reflects public nodeId + daemon.canViewLogs and NEVER fabricates Edge's PID/version for Coding Daemon
         let (code, _, state_body) = send_raw_http(
             addr,
             &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
@@ -2716,7 +3287,13 @@ mod tests {
         let state_json: Value = serde_json::from_str(&state_body).unwrap();
         assert_eq!(state_json["publicNodeId"], "5287571491");
         assert_eq!(state_json["daemon"]["canViewLogs"], true);
-        assert_eq!(state_json["daemon"]["connectionState"], "connected");
+        assert_eq!(state_json["daemon"]["running"], false);
+        assert!(state_json["daemon"].get("pid").is_none());
+        assert_ne!(
+            state_json["daemon"].get("version").and_then(|v| v.as_str()),
+            Some(DAEMON_VERSION)
+        );
+        assert_eq!(state_json["daemon"]["connectionState"], "disconnected");
 
         // Production GET /api/daemon/logs: missing log -> empty text
         let (code, _, empty_logs) = send_raw_http(
@@ -4060,6 +4637,213 @@ mod tests {
         assert!(json2.get("permissions").is_none(), "{body2}");
         assert!(json2.get("daemonFullDiskAccess").is_none(), "{body2}");
         srv2.shutdown().await;
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn coding_daemon_inspection_reports_real_user_daemon_and_never_edge_pid_or_version() {
+        let dir = std::env::temp_dir().join(format!("imcodes_panel_daemon_{}", uuid::Uuid::new_v4()));
+        let state_dir = dir.join("user-state");
+        let bundle_dir = dir.join("bundle");
+        let pkg_dir = bundle_dir.join("package");
+        let node_bin = if cfg!(target_os = "windows") {
+            bundle_dir.join("node.exe")
+        } else {
+            bundle_dir.join("bin").join("node")
+        };
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(node_bin.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(pkg_dir.join("dist").join("src")).unwrap();
+        std::fs::write(&node_bin, b"node").unwrap();
+        std::fs::write(pkg_dir.join("dist").join("src").join("index.js"), b"entry").unwrap();
+        std::fs::write(pkg_dir.join("package.json"), r#"{"name":"imcodes","version":"9.9.9-user-daemon"}"#).unwrap();
+
+        std::fs::write(
+            state_dir.join("server.json"),
+            r#"{"serverId":"srv_user","workerUrl":"https://daemon.example.test:8443"}"#,
+        )
+        .unwrap();
+        std::fs::write(state_dir.join("daemon.pid"), "46543\n").unwrap();
+        std::fs::write(
+            state_dir.join("daemon-runtime.json"),
+            r#"{"pid":46543,"version":"9.9.9-user-daemon","serverLink":{"state":"connected","workerUrl":"https://daemon.example.test:8443"}}"#,
+        )
+        .unwrap();
+
+        let running_daemon = inspect_coding_daemon_status_with(
+            CodingDaemonInspectContext {
+                user_state_dir: Some(state_dir.clone()),
+                user_name: Some("k".to_string()),
+                expected_uid: Some(501),
+                user_home: Some(dir.clone()),
+                bundle_dirs: Some(vec![bundle_dir.clone()]),
+                cli_candidates: Some(vec![]),
+                self_pid: std::process::id(),
+            },
+            |pid, uid| async move {
+                if pid == 46543 && uid == Some(501) {
+                    DaemonPidVerifyOutcome::Running
+                } else {
+                    DaemonPidVerifyOutcome::NotRunning
+                }
+            },
+        )
+        .await;
+        assert_eq!(running_daemon["running"], true);
+        assert_eq!(running_daemon["installed"], true);
+        assert_eq!(running_daemon["bound"], true);
+        assert_eq!(running_daemon["available"], true);
+        assert_eq!(running_daemon["runtimeSource"], "bundle");
+        assert_eq!(running_daemon["version"], "9.9.9-user-daemon");
+        assert_eq!(running_daemon["pid"], 46543);
+        assert_eq!(running_daemon["serverHost"], "daemon.example.test:8443");
+        assert_eq!(running_daemon["serverOrigin"], "https://daemon.example.test:8443");
+        assert_eq!(running_daemon["connectionState"], "connected");
+        assert_eq!(running_daemon["userName"], "k");
+        assert_ne!(running_daemon["pid"], json!(std::process::id()));
+        assert_ne!(running_daemon["version"], DAEMON_VERSION);
+
+        // Verify /api/state serves the CodingDaemonStatusProvider payload via HTTP
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_edge".into(),
+            server_url: "https://edge.example.test".into(),
+            node_id: Some("1234567890".into()),
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: Some(1),
+            bound_user: None,
+            claim_state: Some("claimed".into()),
+        };
+        let (_cred_tx, cred_rx) = watch::channel(cred);
+        let (_ws_tx, ws_rx) = watch::channel("connected".to_string());
+        let expected_daemon = running_daemon.clone();
+        let daemon_provider = Arc::new(CodingDaemonStatusProvider::with_probe(Arc::new(move || {
+            let v = expected_daemon.clone();
+            Box::pin(async move { v })
+        })));
+        struct StaticBridge;
+        impl RemoteDesktopBridge for StaticBridge {}
+        let panel_callbacks = Arc::new(
+            EdgeLocalPanelCallbacks::new(
+                dir.clone(),
+                cred_rx,
+                Arc::new(StaticBridge),
+                ws_rx,
+            )
+            .with_macos_extras_provider(Arc::new(MacosLocalPanelExtrasProvider::disabled_for_test(false)))
+            .with_coding_daemon_provider(daemon_provider),
+        );
+        let (_tx, rx) = watch::channel(false);
+        let srv = start_local_panel(SocketAddr::from(([127, 0, 0, 1], 0)), panel_callbacks, rx)
+            .await
+            .unwrap();
+        let addr = srv.local_addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+        let (_, hdrs, html) = send_raw_http(addr, &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n")).await;
+        let (cookie, _) = extract_cookie_and_csrf(&hdrs, &html);
+        let (code, _, body) = send_raw_http(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let api_json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(api_json["daemon"]["pid"], 46543);
+        assert_eq!(api_json["daemon"]["version"], "9.9.9-user-daemon");
+        assert_eq!(api_json["daemon"]["serverHost"], "daemon.example.test:8443");
+        srv.shutdown().await;
+
+        // Self PID or dead PID -> running: false, pid omitted, connectionState: disconnected
+        let dead_daemon = inspect_coding_daemon_status_with(
+            CodingDaemonInspectContext {
+                user_state_dir: Some(state_dir.clone()),
+                user_name: Some("k".to_string()),
+                expected_uid: Some(501),
+                user_home: Some(dir.clone()),
+                bundle_dirs: Some(vec![bundle_dir.clone()]),
+                cli_candidates: Some(vec![]),
+                self_pid: 46543,
+            },
+            |_, _| async { DaemonPidVerifyOutcome::Running },
+        )
+        .await;
+        assert_eq!(dead_daemon["running"], false);
+        assert!(dead_daemon.get("pid").is_none());
+        assert_eq!(dead_daemon["connectionState"], "disconnected");
+
+        // No active console user -> reason: no_active_user
+        let no_user = inspect_coding_daemon_status_with(
+            CodingDaemonInspectContext {
+                user_state_dir: None,
+                user_name: None,
+                expected_uid: None,
+                user_home: None,
+                bundle_dirs: Some(vec![]),
+                cli_candidates: Some(vec![]),
+                self_pid: std::process::id(),
+            },
+            |_, _| async { DaemonPidVerifyOutcome::NotRunning },
+        )
+        .await;
+        assert_eq!(no_user["reason"], "no_active_user");
+        assert_eq!(no_user["running"], false);
+        assert_eq!(no_user["canViewLogs"], false);
+
+        // Symlinked daemon-runtime.json / server.json are rejected safely
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(state_dir.join("server.json")).unwrap();
+            std::fs::remove_file(state_dir.join("daemon-runtime.json")).unwrap();
+            let outside = dir.join("outside.json");
+            std::fs::write(&outside, r#"{"serverId":"x","workerUrl":"https://evil.test","version":"8.8.8","serverLink":{"state":"connected","lastError":"secret"}}"#).unwrap();
+            std::os::unix::fs::symlink(&outside, state_dir.join("server.json")).unwrap();
+            std::os::unix::fs::symlink(&outside, state_dir.join("daemon-runtime.json")).unwrap();
+            let sym_checked = inspect_coding_daemon_status_with(
+                CodingDaemonInspectContext {
+                    user_state_dir: Some(state_dir.clone()),
+                    user_name: Some("k".to_string()),
+                    expected_uid: Some(501),
+                    user_home: Some(dir.clone()),
+                    bundle_dirs: Some(vec![]),
+                    cli_candidates: Some(vec![]),
+                    self_pid: std::process::id(),
+                },
+                |_, _| async { DaemonPidVerifyOutcome::NotRunning },
+            )
+            .await;
+            assert_eq!(sym_checked["bound"], false);
+            assert!(sym_checked.get("serverHost").is_none());
+            assert!(sym_checked.get("version").is_none());
+            assert!(sym_checked.get("lastError").is_none());
+        }
+
+        // Empty uninstalled host reports installed: false, running: false, never Edge's PID/version
+        let empty_dir = dir.join("empty-state");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let uninstalled = inspect_coding_daemon_status_with(
+            CodingDaemonInspectContext {
+                user_state_dir: Some(empty_dir),
+                user_name: Some("k".to_string()),
+                expected_uid: Some(501),
+                user_home: Some(dir.clone()),
+                bundle_dirs: Some(vec![]),
+                cli_candidates: Some(vec![]),
+                self_pid: std::process::id(),
+            },
+            |_, _| async { DaemonPidVerifyOutcome::NotRunning },
+        )
+        .await;
+        assert_eq!(uninstalled["installed"], false);
+        assert_eq!(uninstalled["running"], false);
+        assert_eq!(uninstalled["reason"], "not_installed");
+        assert!(uninstalled.get("pid").is_none());
+        assert!(uninstalled.get("version").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
