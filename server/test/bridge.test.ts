@@ -11926,6 +11926,74 @@ describe('WsBridge', () => {
         await (bridge as unknown as { mainSessionStateFlushPromise: Promise<void> }).mainSessionStateFlushPromise;
         expect(stateUpdateSqlCalls.length).toBe(sqlBeforeUnlisted + 1);
         expect(notifySpy).toHaveBeenCalledTimes(1);
+
+        // 7) Post-commit timestamp ordering: delayed UPDATE (enqueued at t=100, pre-commit snapshot at t=110,
+        // DB commit at t=120) must stamp BRAIN_STATE with post-commit ts >= 120 (> 110) for both session_list and session.idle
+        let fakeNow = 100;
+        const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+        try {
+          // 7a) Single transition (session.idle): running -> idle while UPDATE pauses
+          dbStates.set('deck_alpha_brain', 'running');
+          daemonWs.emit('message', JSON.stringify({
+            type: TIMELINE_MESSAGES.EVENT,
+            event: { type: 'session.state', sessionId: 'deck_alpha_brain', payload: { state: 'running' }, ts: fakeNow },
+          }));
+          await flushAsync();
+          await (bridge as unknown as { mainSessionStateFlushPromise: Promise<void> }).mainSessionStateFlushPromise;
+
+          notifySpy.mockClear();
+          holdFirstUpdate = true;
+          fakeNow = 100;
+          daemonWs.emit('message', JSON.stringify({ type: 'session.idle', session: 'deck_alpha_brain', project: 'alpha' }));
+          await flushAsync();
+
+          // Another pod starts snapshot at t=110 reading pre-commit 'running'
+          const snapshotTs = (fakeNow = 110);
+          expect(dbStates.get('deck_alpha_brain')).toBe('running');
+
+          // DB UPDATE finishes at t=120
+          fakeNow = 120;
+          releaseSlowFirstUpdate?.();
+          await flushAsync();
+          await (bridge as unknown as { mainSessionStateFlushPromise: Promise<void> }).mainSessionStateFlushPromise;
+
+          expect(dbStates.get('deck_alpha_brain')).toBe('idle');
+          expect(notifySpy).toHaveBeenCalledTimes(1);
+          expect(notifySpy.mock.calls[0]?.[1]).toMatchObject({
+            serverId,
+            sessionName: 'deck_alpha_brain',
+            state: 'idle',
+          });
+          expect((notifySpy.mock.calls[0]?.[1] as { ts: number }).ts).toBeGreaterThan(snapshotTs);
+
+          // 7b) List transition (session_list): running -> idle while UPDATE pauses
+          dbStates.set('deck_beta_brain', 'running');
+          notifySpy.mockClear();
+          holdFirstUpdate = true;
+          fakeNow = 200;
+          daemonWs.emit('message', JSON.stringify({
+            type: 'session_list',
+            sessions: [
+              { name: 'deck_alpha_brain', project: 'alpha', role: 'brain', state: 'idle', agentType: 'claude-code' },
+              { name: 'deck_beta_brain', project: 'beta', role: 'brain', state: 'idle', agentType: 'codex-sdk' },
+            ],
+          }));
+          await flushAsync();
+
+          const listSnapshotTs = (fakeNow = 210);
+          expect(dbStates.get('deck_beta_brain')).toBe('running');
+
+          fakeNow = 220;
+          releaseSlowFirstUpdate?.();
+          await flushAsync();
+          await (bridge as unknown as { mainSessionStateFlushPromise: Promise<void> }).mainSessionStateFlushPromise;
+
+          expect(dbStates.get('deck_beta_brain')).toBe('idle');
+          expect(notifySpy).toHaveBeenCalledTimes(1);
+          expect((notifySpy.mock.calls[0]?.[1] as { ts: number }).ts).toBeGreaterThan(listSnapshotTs);
+        } finally {
+          nowSpy.mockRestore();
+        }
       } finally {
         notifySpy.mockRestore();
         daemonWs.close();

@@ -2278,6 +2278,61 @@ describe('task mode open-state persistence', () => {
     });
     expect(store.getState().brains).toHaveLength(0);
 
+    // Cross-pod post-commit ordering (snapshot.ts=1100 pre-commit 'running', BRAIN_STATE ts=1200 post-commit 'idle'):
+    // Both arrival orders converge to 'idle', and older stale frames (< 1200) stay rejected.
+    // Order A: pre-commit snapshot (ts=1100) arrives first, then post-commit BRAIN_STATE (ts=1200)
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+      ts: 1100,
+      servers: [{ id: 'srv-owned', name: 'Owned', online: true, accessScope: 'owner' }],
+      brains: [makeBrain({ serverId: 'srv-owned', sessionName: 'deck_owned_brain', state: 'running', accessScope: 'owner' })],
+      tasks: [],
+      stats: null,
+    });
+    expect(store.getState().brains[0]?.state).toBe('running');
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.BRAIN_STATE,
+      serverId: 'srv-owned',
+      sessionName: 'deck_owned_brain',
+      state: 'idle',
+      ts: 1200,
+    });
+    expect(store.getState().brains[0]?.state).toBe('idle');
+
+    // Order B: post-commit BRAIN_STATE (ts=2200, 'idle') arrives first, then delayed pre-commit WS snapshot (ts=2100, 'running')
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.BRAIN_STATE,
+      serverId: 'srv-owned',
+      sessionName: 'deck_owned_brain',
+      state: 'running',
+      ts: 2000,
+    });
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.BRAIN_STATE,
+      serverId: 'srv-owned',
+      sessionName: 'deck_owned_brain',
+      state: 'idle',
+      ts: 2200,
+    });
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+      ts: 2100,
+      servers: [{ id: 'srv-owned', name: 'Owned', online: true, accessScope: 'owner' }],
+      brains: [makeBrain({ serverId: 'srv-owned', sessionName: 'deck_owned_brain', state: 'running', accessScope: 'owner' })],
+      tasks: [],
+      stats: null,
+    });
+    expect(store.getState().brains[0]?.state).toBe('idle');
+    // Stale frame older than post-commit 2200 is still rejected
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.BRAIN_STATE,
+      serverId: 'srv-owned',
+      sessionName: 'deck_owned_brain',
+      state: 'running',
+      ts: 2150,
+    });
+    expect(store.getState().brains[0]?.state).toBe('idle');
+
     release();
     store.stop();
     clearApiKey();

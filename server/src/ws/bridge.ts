@@ -12314,6 +12314,9 @@ export class WsBridge {
       const dbStatesMap = unconfirmedNames.length > 0
         ? await getDbSessionStatesByNames(db, this.serverId, unconfirmedNames)
         : null;
+      // Bind ordering timestamp after DB write succeeds so concurrent pre-commit snapshots
+      // on other pods cannot stamp a newer ts onto stale pre-commit 'running' rows.
+      const committedAt = Date.now();
 
       for (const item of batch) {
         const hasNewerPending = this.pendingMainSessionStateUpdates.has(item.name);
@@ -12336,7 +12339,7 @@ export class WsBridge {
               } else if (!item.reconcileRetried) {
                 // Row appeared between UPDATE and SELECT with a different state; clear cache and re-sync once.
                 this.persistedMainSessionStates.delete(item.name);
-                this.enqueueMainSessionStateUpdates([{ ...item, ts: Date.now(), reconcileRetried: true }]);
+                this.enqueueMainSessionStateUpdates([{ ...item, ts: committedAt, reconcileRetried: true }]);
               }
             }
           } else {
@@ -12358,7 +12361,7 @@ export class WsBridge {
           serverId: this.serverId,
           sessionName: item.name,
           state: item.state,
-          ts: item.ts,
+          ts: Math.max(committedAt, item.ts),
         });
       }
     } finally {
