@@ -136,6 +136,7 @@ export interface DbSession {
   quota_usage_label?: string | null;
   quota_meta?: ProviderQuotaMeta | string | null;
   quota_updated_at?: number | string | null;
+  quota_switch_version?: number | string | null;
   created_at: number;
   updated_at: number;
 }
@@ -1978,6 +1979,7 @@ export interface DbSubSession {
   quota_usage_label?: string | null;
   quota_meta?: ProviderQuotaMeta | string | null;
   quota_updated_at?: number | string | null;
+  quota_switch_version?: number | string | null;
   /**
    * Projected from `execution_clone_metadata` by {@link projectSubSessionRow}.
    * Present only for execution-clone rows; lets the grouped execution-detail
@@ -2192,13 +2194,14 @@ export async function upsertSubSessionWithResult(
 
   const committedVersion = committed ? parseCommittedRowVersion(committed.updated_at) : undefined;
   const committedQuotaUpdatedAt = committed ? (parseCommittedRowVersion(committed.quota_updated_at) ?? null) : null;
+  const committedSwitchVersion = committed ? (parseCommittedRowVersion(committed.quota_switch_version) ?? null) : null;
   const confirmedTransport: CommittedSubSessionTransport | null = committed && committedVersion !== undefined
     ? {
         transportConfig: coerceSubSessionTransportConfig(committed.transport_config),
         transportConfigVersion: committedVersion,
         quotaUpdatedAt: committedQuotaUpdatedAt,
         quotaEmpty: committed.quota_label == null && committed.quota_usage_label == null && committed.quota_meta == null,
-        switchedOrReopened: committedQuotaUpdatedAt !== null && committedQuotaUpdatedAt === committedVersion,
+        switchedOrReopened: committedSwitchVersion !== null && committedQuotaUpdatedAt !== null && committedQuotaUpdatedAt === committedSwitchVersion,
       }
     : null;
 
@@ -2353,9 +2356,9 @@ export async function createSubSessionsBatch(
 
   if (typeof db.query === 'function') {
     const returned = await db.query<
-      Pick<DbSubSession, 'id' | 'transport_config' | 'updated_at' | 'quota_updated_at' | 'quota_label' | 'quota_usage_label' | 'quota_meta'>
+      Pick<DbSubSession, 'id' | 'transport_config' | 'updated_at' | 'quota_updated_at' | 'quota_switch_version' | 'quota_label' | 'quota_usage_label' | 'quota_meta'>
     >(
-      `${baseSql} RETURNING id, transport_config, updated_at, quota_updated_at, quota_label, quota_usage_label, quota_meta`,
+      `${baseSql} RETURNING id, transport_config, updated_at, quota_updated_at, quota_switch_version, quota_label, quota_usage_label, quota_meta`,
       params,
     );
     for (const row of returned) {
@@ -2363,12 +2366,13 @@ export async function createSubSessionsBatch(
       const version = parseCommittedRowVersion(row.updated_at);
       if (version === undefined) continue;
       const quotaUpdatedAt = parseCommittedRowVersion(row.quota_updated_at) ?? null;
+      const switchVersion = parseCommittedRowVersion(row.quota_switch_version) ?? null;
       confirmedById.set(row.id, {
         transportConfig: coerceSubSessionTransportConfig(row.transport_config),
         transportConfigVersion: version,
         quotaUpdatedAt,
         quotaEmpty: row.quota_label == null && row.quota_usage_label == null && row.quota_meta == null,
-        switchedOrReopened: quotaUpdatedAt !== null && quotaUpdatedAt === version,
+        switchedOrReopened: switchVersion !== null && quotaUpdatedAt !== null && quotaUpdatedAt === switchVersion,
       });
     }
     return confirmedById;
@@ -2531,14 +2535,15 @@ async function updateEntityQuotaBatch(
          t.quota_label IS NULL
          AND t.quota_usage_label IS NULL
          AND t.quota_meta IS NULL
+         AND t.quota_switch_version IS NOT NULL
          AND (
            (
              v.expected_switch_version IS NOT NULL
              AND t.quota_updated_at = v.expected_switch_version
+             AND t.quota_switch_version = v.expected_switch_version
            )
            OR (
              v.expected_agent_type IS NOT NULL
-             AND t.quota_switch_version IS NOT NULL
              AND t.quota_updated_at = v.quota_updated_at
              AND t.quota_switch_version = v.quota_updated_at
            )

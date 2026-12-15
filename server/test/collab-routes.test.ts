@@ -379,7 +379,9 @@ function makeCollabTestEnv() {
           const row = sessions.find((s) => s.server_id === serverId && s.name === key);
           const tieByExpectedVersion =
             expectedSwitchVersion != null
-            && row?.quota_updated_at === expectedSwitchVersion;
+            && row?.quota_switch_version != null
+            && row.quota_updated_at === expectedSwitchVersion
+            && row.quota_switch_version === expectedSwitchVersion;
           const tieBySwitchEpoch =
             expectedAgentType != null
             && row?.quota_switch_version != null
@@ -428,7 +430,9 @@ function makeCollabTestEnv() {
           const row = subSessions.find((s) => s.server_id === serverId && s.id === key);
           const tieByExpectedVersion =
             expectedSwitchVersion != null
-            && row?.quota_updated_at === expectedSwitchVersion;
+            && row?.quota_switch_version != null
+            && row.quota_updated_at === expectedSwitchVersion
+            && row.quota_switch_version === expectedSwitchVersion;
           const tieBySwitchEpoch =
             expectedAgentType != null
             && row?.quota_switch_version != null

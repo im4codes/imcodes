@@ -14537,16 +14537,6 @@ export class WsBridge {
         if (item.agentType && pendingSwitch.agentType !== item.agentType) {
           this.pendingSubSessionSwitchVersionByKey.delete(item.key);
         } else {
-          if (item.signature === SESSION_QUOTA_EMPTY_SIGNATURE) {
-            // Upsert already cleared quota_* and stamped quotaUpdatedAt cleanly in PG.
-            this.persistedSubSessionQuota.set(item.key, {
-              signature: item.signature,
-              updatedAt: pendingSwitch.switchVersion,
-              agentType: item.agentType,
-            });
-            this.pendingSubSessionSwitchVersionByKey.delete(item.key);
-            continue;
-          }
           item.expectedSwitchVersion = pendingSwitch.switchVersion;
         }
       }

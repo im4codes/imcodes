@@ -1515,4 +1515,157 @@ describePg('collab quota persistence & race safety on real PostgreSQL', () => {
       dateSpy.mockRestore();
     }
   }, 30_000);
+
+  it('consumes quota_switch_version atomically when subsession.sync and subsession.sync.batch switch provider with explicit null quota and blocks same-T replay', async () => {
+    const tInit = Date.now() + 120_000;
+    const tSwitch = tInit + 500;
+    const dateSpy = vi.spyOn(Date, 'now').mockReturnValue(tInit);
+    try {
+      await upsertDbSession(db, 's-swclr-main', SRC_ID, 'deck_swclr_pg_brain', 'pgswclr', 'brain', 'codex-sdk', '/tmp/pgswclr', 'idle');
+      await upsertSubSessionWithResult(db, 'sub-swclr-single', SRC_ID, 'codex-sdk', null, '/tmp/pgswclr', 'SwClrSingle', null, null, 'deck_swclr_pg_brain');
+      await createSubSessionsBatch(db, [{
+        id: 'sub-swclr-batch',
+        serverId: SRC_ID,
+        type: 'codex-sdk',
+        shellBin: null,
+        cwd: '/tmp/pgswclr',
+        label: 'SwClrBatch',
+        ccSessionId: null,
+        parentSession: 'deck_swclr_pg_brain',
+      }]);
+
+      const conn = await attachMockDaemon(SRC_ID, SRC_TOK);
+      await updateSubSessionsQuotaBatch(db, SRC_ID, [
+        {
+          key: 'sub-swclr-single',
+          quotaLabel: '7d 19%',
+          quotaUsageLabel: null,
+          quotaMeta: { primary: { usedPercent: 19, windowDurationMins: 10_080 } },
+          quotaUpdatedAt: tInit,
+          expectedAgentType: 'codex-sdk',
+        },
+        {
+          key: 'sub-swclr-batch',
+          quotaLabel: '7d 29%',
+          quotaUsageLabel: null,
+          quotaMeta: { primary: { usedPercent: 29, windowDurationMins: 10_080 } },
+          quotaUpdatedAt: tInit,
+          expectedAgentType: 'codex-sdk',
+        },
+      ]);
+
+      // Fix Date.now() = tSwitch and send BOTH subsession.sync and subsession.sync.batch switching to claude-code-sdk with explicit NULL quota fields.
+      dateSpy.mockReturnValue(tSwitch);
+      conn.emitRaw({
+        type: 'subsession.sync',
+        id: 'sub-swclr-single',
+        sessionType: 'claude-code-sdk',
+        parentSession: 'deck_swclr_pg_brain',
+        cwd: '/tmp/pgswclr',
+        quotaLabel: null,
+        quotaUsageLabel: null,
+        quotaMeta: null,
+      });
+      conn.emitRaw({
+        type: 'subsession.sync.batch',
+        items: [{
+          id: 'sub-swclr-batch',
+          sessionType: 'claude-code-sdk',
+          parentSession: 'deck_swclr_pg_brain',
+          cwd: '/tmp/pgswclr',
+          quotaLabel: null,
+          quotaUsageLabel: null,
+          quotaMeta: null,
+        }],
+      });
+
+      let clearedSingle = null;
+      let clearedBatch = null;
+      for (let i = 0; i < 60; i++) {
+        const [r1, r2] = await Promise.all([
+          getSubSessionById(db, 'sub-swclr-single', SRC_ID),
+          getSubSessionById(db, 'sub-swclr-batch', SRC_ID),
+        ]);
+        if (
+          r1?.type === 'claude-code-sdk' && r1.quota_label === null && Number(r1.quota_updated_at) === tSwitch + 1 && r1.quota_switch_version == null
+          && r2?.type === 'claude-code-sdk' && r2.quota_label === null && Number(r2.quota_updated_at) === tSwitch + 1 && r2.quota_switch_version == null
+        ) {
+          clearedSingle = r1;
+          clearedBatch = r2;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(clearedSingle).not.toBeNull();
+      expect(clearedBatch).not.toBeNull();
+
+      // Replaying non-null quota at exact same tSwitch (or tSwitch + 1) must update 0 rows on BOTH entries.
+      for (const replayTs of [tSwitch, tSwitch + 1]) {
+        const res = await updateSubSessionsQuotaBatch(db, SRC_ID, [
+          {
+            key: 'sub-swclr-single',
+            quotaLabel: '5h 77%',
+            quotaUsageLabel: null,
+            quotaMeta: { primary: { usedPercent: 77, windowDurationMins: 300 } },
+            quotaUpdatedAt: replayTs,
+            expectedAgentType: 'claude-code-sdk',
+          },
+          {
+            key: 'sub-swclr-batch',
+            quotaLabel: '5h 78%',
+            quotaUsageLabel: null,
+            quotaMeta: { primary: { usedPercent: 78, windowDurationMins: 300 } },
+            quotaUpdatedAt: replayTs,
+            expectedAgentType: 'claude-code-sdk',
+          },
+        ]);
+        expect(Array.from(res ?? [])).toEqual([]);
+      }
+      expect((await getSubSessionById(db, 'sub-swclr-single', SRC_ID))?.quota_label).toBeNull();
+      expect((await getSubSessionById(db, 'sub-swclr-batch', SRC_ID))?.quota_label).toBeNull();
+
+      // Subsequent genuine non-null updates through subsession.sync and subsession.sync.batch still allocate > tSwitch + 1 and commit cleanly.
+      conn.emitRaw({
+        type: 'subsession.sync',
+        id: 'sub-swclr-single',
+        sessionType: 'claude-code-sdk',
+        parentSession: 'deck_swclr_pg_brain',
+        cwd: '/tmp/pgswclr',
+        quotaLabel: '5h 5% · 7d 11%',
+        quotaMeta: { primary: { usedPercent: 5, windowDurationMins: 300 }, secondary: { usedPercent: 11, windowDurationMins: 10_080 } },
+      });
+      conn.emitRaw({
+        type: 'subsession.sync.batch',
+        items: [{
+          id: 'sub-swclr-batch',
+          sessionType: 'claude-code-sdk',
+          parentSession: 'deck_swclr_pg_brain',
+          cwd: '/tmp/pgswclr',
+          quotaLabel: '5h 6% · 7d 12%',
+          quotaMeta: { primary: { usedPercent: 6, windowDurationMins: 300 }, secondary: { usedPercent: 12, windowDurationMins: 10_080 } },
+        }],
+      });
+
+      let updatedSingle = null;
+      let updatedBatch = null;
+      for (let i = 0; i < 60; i++) {
+        const [r1, r2] = await Promise.all([
+          getSubSessionById(db, 'sub-swclr-single', SRC_ID),
+          getSubSessionById(db, 'sub-swclr-batch', SRC_ID),
+        ]);
+        if (r1?.quota_label === '5h 5% · 7d 11%' && r2?.quota_label === '5h 6% · 7d 12%') {
+          updatedSingle = r1;
+          updatedBatch = r2;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(updatedSingle?.quota_label).toBe('5h 5% · 7d 11%');
+      expect(Number(updatedSingle?.quota_updated_at)).toBe(tSwitch + 2);
+      expect(updatedBatch?.quota_label).toBe('5h 6% · 7d 12%');
+      expect(Number(updatedBatch?.quota_updated_at)).toBe(tSwitch + 2);
+    } finally {
+      dateSpy.mockRestore();
+    }
+  }, 30_000);
 });
