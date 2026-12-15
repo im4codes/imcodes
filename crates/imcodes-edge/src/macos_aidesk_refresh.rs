@@ -250,17 +250,16 @@ pub fn parse_legacy_ocu_app_agent_processes(
             continue;
         }
         let command = after_pid[uid_end..].trim_start().trim_end();
-        let Some(matched_prefix) = LEGACY_OCU_EXECUTABLE_PATHS
-            .iter()
-            .copied()
-            .find(|prefix| command.starts_with(prefix))
-        else {
+        let Some(matched_prefix) = LEGACY_OCU_EXECUTABLE_PATHS.iter().copied().find(|prefix| {
+            command.starts_with(prefix)
+                && command[prefix.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_whitespace)
+        }) else {
             continue;
         };
         let rest = &command[matched_prefix.len()..];
-        if !rest.chars().next().is_some_and(char::is_whitespace) {
-            continue;
-        }
         let Some(flag_end) = find_standalone_arg_end(rest, LEGACY_OCU_APP_AGENT_FLAG) else {
             continue;
         };
@@ -277,47 +276,29 @@ pub fn parse_legacy_ocu_app_agent_processes(
 /// Validates that `path` is a safe per-user macOS temporary Unix socket path under
 /// `/var/folders/.../T/open-computer-use-agent*.sock` without traversal components.
 pub fn is_safe_legacy_ocu_socket_path(path: &Path) -> bool {
-    use std::path::Component;
-
     let Some(raw) = path.to_str() else {
         return false;
     };
-    if raw.contains('\0') || !path.is_absolute() {
+    if raw.contains('\0') || !raw.starts_with('/') {
         return false;
     }
-    let components: Vec<Component<'_>> = path.components().collect();
-    // Require at least `/var/folders/<bucket>/T/open-computer-use-agent*.sock`.
-    if components.len() < 6 {
+    let segments: Vec<&str> = raw[1..].split('/').collect();
+    // Require `/var/folders/<bucket...>/T/open-computer-use-agent*.sock` with no empty, `.`, or `..` segments.
+    if segments.len() < 5 {
         return false;
     }
-    if components.iter().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) {
+    if segments.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
         return false;
     }
-    if components[0] != Component::RootDir
-        || components[1] != Component::Normal(std::ffi::OsStr::new("var"))
-        || components[2] != Component::Normal(std::ffi::OsStr::new("folders"))
-    {
+    if segments[0] != "var" || segments[1] != "folders" {
         return false;
     }
-    let parent_idx = components.len() - 2;
-    if components[parent_idx] != Component::Normal(std::ffi::OsStr::new("T")) {
+    let parent_idx = segments.len() - 2;
+    if segments[parent_idx] != "T" {
         return false;
     }
-    for comp in &components[3..parent_idx] {
-        let Component::Normal(seg) = comp else {
-            return false;
-        };
-        if seg.is_empty() {
-            return false;
-        }
-    }
-    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    !file_name.is_empty()
-        && !file_name.contains('/')
-        && file_name.starts_with(LEGACY_OCU_SOCKET_FILE_PREFIX)
-        && file_name.ends_with(".sock")
+    let file_name = segments[segments.len() - 1];
+    file_name.starts_with(LEGACY_OCU_SOCKET_FILE_PREFIX) && file_name.ends_with(".sock")
 }
 
 #[cfg(unix)]
@@ -3399,11 +3380,12 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
         use std::os::unix::net::UnixListener;
 
-        let dir = std::env::temp_dir().join(format!("imcodes-legacy-sock-{}", Uuid::new_v4()));
-        let bucket_t = dir.join("folders").join("zz").join("yy").join("T");
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let dir = PathBuf::from("/tmp").join(format!("ilocu-{short_id}"));
+        let bucket_t = dir.join("f").join("z").join("T");
         std::fs::create_dir_all(&bucket_t).unwrap();
         let uid = std::fs::metadata(&bucket_t).unwrap().uid();
-        let allowed_root = std::fs::canonicalize(dir.join("folders")).unwrap();
+        let allowed_root = std::fs::canonicalize(dir.join("f")).unwrap();
 
         // 1. Lexical safe-path guard rejects paths outside /var/folders/.../T
         let non_var_sock = bucket_t.join("open-computer-use-agent.sock");
@@ -3457,7 +3439,7 @@ mod tests {
         // 6. Symlinked T directory escaping allowed root must be rejected
         let escaped_dir = dir.join("escaped");
         std::fs::create_dir_all(&escaped_dir).unwrap();
-        let sym_t_parent = dir.join("folders").join("zz").join("symbucket");
+        let sym_t_parent = dir.join("f").join("z").join("sb");
         std::fs::create_dir_all(&sym_t_parent).unwrap();
         let sym_t = sym_t_parent.join("T");
         std::os::unix::fs::symlink(&escaped_dir, &sym_t).unwrap();
