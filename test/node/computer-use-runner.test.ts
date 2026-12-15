@@ -1050,7 +1050,10 @@ describe('computer use runner open-computer-use CLI', () => {
       quality: 60,
       captureBeyondViewport: false,
       clip: { x: 2, y: 3, width: 1600, height: 900, scale: 0.8 },
-    }), 5_000);
+    }), expect.any(Number));
+    const screenshotTimeout = call.mock.calls[1]?.[2] as number;
+    expect(screenshotTimeout).toBeGreaterThan(0);
+    expect(screenshotTimeout).toBeLessThanOrEqual(5_000);
   });
 
   it('keeps browser screenshots disabled by default', async () => {
