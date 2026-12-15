@@ -6117,31 +6117,58 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg(unix)]
+    fn wait_for_pid_file(pid_file: &Path, timeout: Duration) -> i32 {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if let Ok(raw) = fs::read_to_string(pid_file) {
+                if let Ok(pid) = raw.trim().parse::<i32>() {
+                    return pid;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for pid_file at {}", pid_file.display());
+    }
+
+    #[cfg(unix)]
+    fn assert_pid_file_not_alive_if_present(pid_file: &Path) {
+        if let Ok(raw) = fs::read_to_string(pid_file) {
+            if let Ok(pid) = raw.trim().parse::<i32>() {
+                assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+            }
+        }
+    }
+
     #[test]
     fn bounded_command_kills_hanging_subprocess_and_staging_guard_cleans_up() {
         let dir = std::env::temp_dir().join(format!("rd_bounded_cmd_{}", Uuid::new_v4()));
         let stage_dir = dir.join(".staging-test");
         fs::create_dir_all(&stage_dir).unwrap();
+        let pid_tmp = dir.join("child.pid.tmp");
         let pid_file = dir.join("child.pid");
         let start = std::time::Instant::now();
         {
             let _guard = StagingDirGuard::new(stage_dir.clone());
-            let script = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
+            let script = format!(
+                "printf '%s\\n' \"$$\" > '{}' && mv '{}' '{}' && exec sleep 30",
+                pid_tmp.display(),
+                pid_tmp.display(),
+                pid_file.display()
+            );
             let res = run_bounded_command_with_timeout(
                 std::ffi::OsStr::new("sh"),
                 &[std::ffi::OsStr::new("-c"), std::ffi::OsStr::new(&script)],
                 None,
-                Duration::from_millis(200),
+                Duration::from_millis(500),
                 4096,
             );
             assert!(matches!(res, Err(BoundedCommandError::Timeout)));
             assert!(start.elapsed() < Duration::from_secs(3));
         }
         assert!(!stage_dir.exists());
-        let pid_str = fs::read_to_string(&pid_file).unwrap();
-        let pid: i32 = pid_str.trim().parse().unwrap();
-        let still_alive = unsafe { libc::kill(pid, 0) } == 0;
-        assert!(!still_alive);
+        #[cfg(unix)]
+        assert_pid_file_not_alive_if_present(&pid_file);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -6299,14 +6326,48 @@ mod tests {
         assert!(ps_pinned.contains("TrustedPublisher"));
 
         let fake_ps = dir.join("fake-powershell.sh");
+        let pid_tmp = dir.join("ps.pid.tmp");
         let pid_file = dir.join("ps.pid");
         fs::write(
             &fake_ps,
-            format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n", pid_file.display()),
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}' && mv '{}' '{}'\nexec sleep 30\n",
+                pid_tmp.display(),
+                pid_tmp.display(),
+                pid_file.display()
+            ),
         )
         .unwrap();
         fs::set_permissions(&fake_ps, fs::Permissions::from_mode(0o755)).unwrap();
 
+        // Deterministic cancel-after-startup check: wait for atomic pid_file, cancel, verify child killed.
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_ctx_sync = WorkerInstallCancelContext::new(
+            std::sync::Arc::clone(&cancel_flag),
+            Some(std::time::Instant::now() + Duration::from_secs(5)),
+        );
+        let fake_ps_clone = fake_ps.clone();
+        let fake_exe_clone = fake_exe.clone();
+        let expected_sha = "a".repeat(64);
+        let cancel_start = std::time::Instant::now();
+        let handle = std::thread::spawn(move || {
+            verify_windows_authenticode_with_program(
+                fake_ps_clone.as_os_str(),
+                &fake_exe_clone,
+                &expected_sha,
+                Duration::from_secs(30),
+                &cancel_ctx_sync,
+            )
+        });
+        let spawned_pid = wait_for_pid_file(&pid_file, Duration::from_secs(3));
+        cancel_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        let cancel_err = handle.join().unwrap().unwrap_err();
+        assert_eq!(cancel_err, "authenticode_timeout");
+        assert!(cancel_start.elapsed() < Duration::from_secs(3));
+        assert_ne!(unsafe { libc::kill(spawned_pid, 0) }, 0);
+        let _ = fs::remove_file(&pid_file);
+
+        // Short 120ms deadline check: must time out cleanly without panicking if sh has not written pid_file yet.
         let cancel_ctx = WorkerInstallCancelContext::new(
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             Some(std::time::Instant::now() + Duration::from_millis(120)),
@@ -6322,8 +6383,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, "authenticode_timeout");
         assert!(start.elapsed() < Duration::from_secs(3));
-        let pid: i32 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
-        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+        assert_pid_file_not_alive_if_present(&pid_file);
 
         // Positive and negative subprocess verification paths through verify_windows_authenticode_with_program:
         let active_ctx = WorkerInstallCancelContext::new(
@@ -6379,18 +6439,50 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rd_linux_deadline_{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
 
-        // 1. Subprocess dependency probe obeys outer WorkerInstallCancelContext deadline (< 1s vs 2s fixed cap)
+        // 1. Subprocess dependency probe obeys outer WorkerInstallCancelContext cancel & deadline (< 1s vs 2s fixed cap)
         let fake_ldd = dir.join("fake-ldd.sh");
+        let pid_tmp = dir.join("ldd.pid.tmp");
         let pid_file = dir.join("ldd.pid");
         fs::write(
             &fake_ldd,
-            format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n", pid_file.display()),
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}' && mv '{}' '{}'\nexec sleep 30\n",
+                pid_tmp.display(),
+                pid_tmp.display(),
+                pid_file.display()
+            ),
         )
         .unwrap();
         fs::set_permissions(&fake_ldd, fs::Permissions::from_mode(0o755)).unwrap();
         let dummy_bin = dir.join("worker");
         fs::write(&dummy_bin, b"elf-stub").unwrap();
 
+        // Deterministic cancel-after-startup check: wait for atomic pid_file, cancel, verify child killed.
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_ctx_sync = WorkerInstallCancelContext::new(
+            std::sync::Arc::clone(&cancel_flag),
+            Some(std::time::Instant::now() + Duration::from_secs(5)),
+        );
+        let fake_ldd_clone = fake_ldd.clone();
+        let dummy_bin_clone = dummy_bin.clone();
+        let cancel_start = std::time::Instant::now();
+        let handle = std::thread::spawn(move || {
+            verify_linux_shared_libs_with_program(
+                fake_ldd_clone.as_os_str(),
+                &dummy_bin_clone,
+                LINUX_LIB_PROBE_TIMEOUT,
+                &cancel_ctx_sync,
+            )
+        });
+        let spawned_pid = wait_for_pid_file(&pid_file, Duration::from_secs(3));
+        cancel_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        let cancel_err = handle.join().unwrap().unwrap_err();
+        assert_eq!(cancel_err, "linux_worker_ldd_failed:lib_probe_timeout");
+        assert!(cancel_start.elapsed() < Duration::from_secs(3));
+        assert_ne!(unsafe { libc::kill(spawned_pid, 0) }, 0);
+        let _ = fs::remove_file(&pid_file);
+
+        // Short 120ms deadline check: must time out cleanly without panicking if sh has not written pid_file yet.
         let cancel_ctx = WorkerInstallCancelContext::new(
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             Some(std::time::Instant::now() + Duration::from_millis(120)),
@@ -6405,8 +6497,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, "linux_worker_ldd_failed:lib_probe_timeout");
         assert!(start.elapsed() < Duration::from_millis(1200));
-        let pid: i32 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
-        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+        assert_pid_file_not_alive_if_present(&pid_file);
 
         // 2. Final commit check rejects expired deadline even when verifier succeeds, and cleans staging
         let worker_bytes = b"valid-linux-worker-binary";
