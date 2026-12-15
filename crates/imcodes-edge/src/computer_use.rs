@@ -31,9 +31,10 @@ pub const SHELL_SESSION1_OUTPUT_MAX_BYTES: usize = 96 * 1024;
 pub const COMPUTER_USE_DRAG_DURATION_MIN_MS: i64 = 100;
 pub const COMPUTER_USE_DRAG_DURATION_MAX_MS: i64 = 20_000;
 const COMPUTER_USE_STATE_DEFAULT_MAX_NODES: i64 = 200;
-const COMPUTER_USE_STATE_MAX_NODES: i64 = 500;
+const COMPUTER_USE_STATE_MAX_NODES: i64 = 1_500;
 const COMPUTER_USE_STATE_DEFAULT_MAX_DEPTH: i64 = 20;
-const COMPUTER_USE_STATE_MAX_DEPTH: i64 = 100;
+const COMPUTER_USE_STATE_MAX_DEPTH: i64 = 80;
+const COMPUTER_USE_BROWSER_SNAPSHOT_DEFAULT_MAX_NODES: i64 = 80;
 const MAX_BROWSER_OWNERS: usize = 8;
 
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
@@ -1251,19 +1252,18 @@ impl ComputerUseManager {
             Ok((raw, Some(state_raw))) => {
                 let mut payload = normalize_ocu_result(tool, args, &raw);
                 if payload.ok {
-                    let mut state_payload = normalize_ocu_result("get_app_state", args, &state_raw);
-                    compress_desktop_images_if_needed(&mut state_payload, args, deadline).await;
+                    let state_payload = normalize_ocu_result("get_app_state", args, &state_raw);
                     if state_payload.ok {
                         payload.content.extend(state_payload.content);
                         payload.truncated |= state_payload.truncated;
                     }
                 }
-                compress_desktop_images_if_needed(&mut payload, args, deadline).await;
+                compress_desktop_images_if_needed(&mut payload, args, deadline, &mut cancel_rx).await;
                 payload
             }
             Ok((raw, None)) => {
                 let mut payload = normalize_ocu_result(tool, args, &raw);
-                compress_desktop_images_if_needed(&mut payload, args, deadline).await;
+                compress_desktop_images_if_needed(&mut payload, args, deadline, &mut cancel_rx).await;
                 payload
             }
             Err(e) => {
@@ -5409,9 +5409,36 @@ impl BrowserController {
             1_000,
             COMPUTER_USE_MAX_TEXT_BYTES as i64,
         );
+        let max_nodes = clamp_i64(
+            args.get("maxNodes"),
+            COMPUTER_USE_BROWSER_SNAPSHOT_DEFAULT_MAX_NODES,
+            1,
+            COMPUTER_USE_STATE_MAX_NODES,
+        );
+        let max_depth_js = args
+            .get("maxDepth")
+            .and_then(|v| v.as_i64())
+            .map(|n| n.clamp(1, COMPUTER_USE_STATE_MAX_DEPTH).to_string())
+            .unwrap_or_else(|| "null".to_string());
         let expr = format!(
             "(() => {{
-                const elements = Array.from(document.querySelectorAll('a,button,input,textarea,select,[role=\"button\"],[role=\"link\"]')).slice(0, 80).map((el) => ({{
+                const root = document.body || document.documentElement;
+                const depthOf = (el) => {{
+                    let d = 0;
+                    let cur = el;
+                    while (cur && cur !== root && cur.parentElement) {{
+                        d += 1;
+                        cur = cur.parentElement;
+                    }}
+                    return d;
+                }};
+                const rawMatched = Array.from(document.querySelectorAll('a,button,input,textarea,select,[role=\"button\"],[role=\"link\"]'));
+                const maxDepthLimit = {max_depth_js};
+                const filtered = maxDepthLimit === null ? rawMatched : rawMatched.filter((el) => depthOf(el) <= maxDepthLimit);
+                const depthOmitted = rawMatched.length - filtered.length;
+                const kept = filtered.slice(0, {max_nodes});
+                const omittedElements = depthOmitted + (filtered.length - kept.length);
+                const elements = kept.map((el) => ({{
                     tag: el.tagName.toLowerCase(),
                     text: (el.innerText || el.textContent || '').trim().slice(0, 160),
                     aria: el.getAttribute('aria-label') || '',
@@ -5422,10 +5449,19 @@ impl BrowserController {
                     name: el.getAttribute('name') || '',
                     href: el.href || ''
                 }}));
-                return {{ url: location.href, title: document.title, visibleText: (document.body?.innerText || '').slice(0, {text_limit}), elements }};
+                const res = {{ url: location.href, title: document.title, visibleText: (document.body?.innerText || '').slice(0, {text_limit}), elements }};
+                if (omittedElements > 0) {{
+                    res.elementsTruncated = true;
+                    res.omittedElements = omittedElements;
+                }}
+                return res;
             }})()"
         );
         let page_val = self.eval_in_page(&expr, deadline).await?;
+        let elements_trunc = page_val
+            .get("elementsTruncated")
+            .and_then(|v| v.as_bool())
+            == Some(true);
         let mut combined = match page_val {
             Value::Object(m) => m,
             other => {
@@ -5463,7 +5499,7 @@ impl BrowserController {
         }
         Ok(ComputerUseResultPayload::success(
             items,
-            text_trunc || img_trunc,
+            text_trunc || img_trunc || elements_trunc,
         ))
     }
 
@@ -9175,111 +9211,214 @@ fn bound_state_text(text: &str, args: &Map<String, Value>) -> (String, bool) {
     (out, true)
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TranscodeAbortReason {
+    TimedOut,
+    Canceled,
+    Failed,
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+async fn run_bounded_transcode_command(
+    mut cmd: tokio::process::Command,
+    stdin_bytes: Option<&[u8]>,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> Result<std::process::Output, TranscodeAbortReason> {
+    let step_rem = remaining_until(deadline).min(Duration::from_secs(10));
+    if step_rem.is_zero() {
+        return Err(TranscodeAbortReason::TimedOut);
+    }
+    cmd.stdin(if stdin_bytes.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|_| TranscodeAbortReason::Failed)?;
+    let stdin_opt = child.stdin.take();
+    let stdout_opt = child.stdout.take();
+    let stderr_opt = child.stderr.take();
+
+    let run_io = async {
+        if let (Some(mut stdin), Some(bytes)) = (stdin_opt, stdin_bytes) {
+            if stdin.write_all(bytes).await.is_err() || stdin.shutdown().await.is_err() {
+                return Err(TranscodeAbortReason::Failed);
+            }
+        }
+        let read_out = async {
+            let mut buf = Vec::new();
+            if let Some(mut out) = stdout_opt {
+                let _ = out.read_to_end(&mut buf).await;
+            }
+            buf
+        };
+        let read_err = async {
+            let mut buf = Vec::new();
+            if let Some(mut err) = stderr_opt {
+                let _ = err.read_to_end(&mut buf).await;
+            }
+            buf
+        };
+        let (status_res, stdout, stderr) = tokio::join!(child.wait(), read_out, read_err);
+        let status = status_res.map_err(|_| TranscodeAbortReason::Failed)?;
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    };
+
+    tokio::select! {
+        res = tokio::time::timeout(step_rem, run_io) => {
+            match res {
+                Ok(inner) => inner,
+                Err(_) => {
+                    let _ = child.kill().await;
+                    Err(TranscodeAbortReason::TimedOut)
+                }
+            }
+        }
+        _ = wait_cancel_changed(cancel_rx) => {
+            let _ = child.kill().await;
+            Err(TranscodeAbortReason::Canceled)
+        }
+    }
+}
+
+enum DesktopCompressOutcome {
+    Encoded { data: String, mime: String, truncated: bool },
+    DroppedTruncated,
+    UnsupportedKeepSmall,
+}
+
 async fn compress_desktop_image_b64(
     data: &str,
-    mime: &str,
+    _mime: &str,
     args: &Map<String, Value>,
     deadline: Instant,
-) -> Option<(String, String, bool)> {
+    cancel_rx: &mut watch::Receiver<u64>,
+) -> DesktopCompressOutcome {
+    let requested_fmt = optional_nonempty_str(args, "imageFormat");
     let want_compression = args.contains_key("imageFormat")
         || args.contains_key("imageQuality")
         || args.contains_key("imageMaxWidth")
         || data.len() > COMPUTER_USE_MAX_IMAGE_BASE64_BYTES;
     if !want_compression {
-        return None;
+        return DesktopCompressOutcome::UnsupportedKeepSmall;
     }
-    let raw_bytes = BASE64_STANDARD.decode(data).ok()?;
-    let format = match optional_nonempty_str(args, "imageFormat") {
+    if BASE64_STANDARD.decode(data).is_err() {
+        return if data.len() > COMPUTER_USE_MAX_IMAGE_BASE64_BYTES {
+            DesktopCompressOutcome::DroppedTruncated
+        } else {
+            DesktopCompressOutcome::UnsupportedKeepSmall
+        };
+    }
+    let format = match requested_fmt {
         Some("png") => "png",
         _ => "jpeg",
     };
+    let webp_degraded = requested_fmt == Some("webp");
     let quality = clamp_i64(args.get("imageQuality"), 60, 1, 100);
     let max_width = clamp_i64(args.get("imageMaxWidth"), 1280, 320, 3840);
-    let rem = remaining_until(deadline).min(Duration::from_secs(10));
-    if rem.is_zero() {
-        return None;
-    }
 
     #[cfg(target_os = "macos")]
     {
+        if remaining_until(deadline).is_zero() {
+            return DesktopCompressOutcome::DroppedTruncated;
+        }
+        let raw_bytes = match BASE64_STANDARD.decode(data) {
+            Ok(b) => b,
+            Err(_) => return DesktopCompressOutcome::DroppedTruncated,
+        };
         let scratch = std::env::temp_dir().join(format!("imcodes-ocu-img-{}", uuid::Uuid::new_v4()));
         if tokio::fs::create_dir_all(&scratch).await.is_err() {
-            return None;
+            return DesktopCompressOutcome::DroppedTruncated;
         }
         let in_path = scratch.join("in.img");
-        let write_ok = tokio::fs::write(&in_path, &raw_bytes).await.is_ok();
-        let mut res: Option<(String, String, bool)> = None;
-        if write_ok {
-            let width_probe = tokio::time::timeout(
-                rem,
-                tokio::process::Command::new("/usr/bin/sips")
-                    .arg("-g")
-                    .arg("pixelWidth")
-                    .arg(&in_path)
-                    .output(),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-            .unwrap_or_default();
-            let current_width = width_probe
-                .lines()
-                .find_map(|line| line.trim().strip_prefix("pixelWidth:"))
-                .and_then(|v| v.trim().parse::<i64>().ok());
+        let outcome = if tokio::fs::write(&in_path, &raw_bytes).await.is_err() {
+            DesktopCompressOutcome::DroppedTruncated
+        } else {
+            let mut probe_cmd = tokio::process::Command::new("/usr/bin/sips");
+            probe_cmd.arg("-g").arg("pixelWidth").arg(&in_path);
+            let probe_res = run_bounded_transcode_command(probe_cmd, None, deadline, cancel_rx).await;
+            match probe_res {
+                Err(TranscodeAbortReason::TimedOut | TranscodeAbortReason::Canceled) => {
+                    DesktopCompressOutcome::DroppedTruncated
+                }
+                _ => {
+                    let width_probe = probe_res
+                        .ok()
+                        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                        .unwrap_or_default();
+                    let current_width = width_probe
+                        .lines()
+                        .find_map(|line| line.trim().strip_prefix("pixelWidth:"))
+                        .and_then(|v| v.trim().parse::<i64>().ok());
 
-            let attempts: Vec<(&str, i64, i64)> = if format == "png" {
-                vec![("png", quality, max_width), ("jpeg", 45, max_width.min(1280))]
-            } else {
-                vec![("jpeg", quality, max_width), ("jpeg", quality.min(40), max_width.min(960))]
-            };
-            let mut used_fallback = false;
-            for (fmt, q, mw) in attempts {
-                let out_path = scratch.join(if fmt == "png" { "out.png" } else { "out.jpg" });
-                let mut cmd = tokio::process::Command::new("/usr/bin/sips");
-                cmd.arg("-s").arg("format").arg(fmt);
-                if fmt == "jpeg" {
-                    cmd.arg("-s").arg("formatOptions").arg(q.to_string());
-                }
-                if current_width.is_some_and(|w| w > mw) {
-                    cmd.arg("--resampleWidth").arg(mw.to_string());
-                }
-                cmd.arg(&in_path).arg("--out").arg(&out_path);
-                let ok = tokio::time::timeout(rem, cmd.output())
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .is_some_and(|o| o.status.success());
-                if ok {
-                    if let Ok(out_bytes) = tokio::fs::read(&out_path).await {
-                        let out_b64 = BASE64_STANDARD.encode(&out_bytes);
-                        if out_b64.len() <= COMPUTER_USE_MAX_IMAGE_BASE64_BYTES {
-                            res = Some((
-                                out_b64,
-                                if fmt == "png" { "image/png".to_string() } else { "image/jpeg".to_string() },
-                                used_fallback,
-                            ));
-                            break;
+                    let attempts: Vec<(&str, i64, i64)> = if format == "png" {
+                        vec![("png", quality, max_width), ("jpeg", 45, max_width.min(1280))]
+                    } else {
+                        vec![("jpeg", quality, max_width), ("jpeg", quality.min(40), max_width.min(960))]
+                    };
+                    let mut used_fallback = webp_degraded;
+                    let mut final_out: Option<DesktopCompressOutcome> = None;
+                    for (fmt, q, mw) in attempts {
+                        let out_path = scratch.join(if fmt == "png" { "out.png" } else { "out.jpg" });
+                        let mut cmd = tokio::process::Command::new("/usr/bin/sips");
+                        cmd.arg("-s").arg("format").arg(fmt);
+                        if fmt == "jpeg" {
+                            cmd.arg("-s").arg("formatOptions").arg(q.to_string());
                         }
+                        if current_width.is_some_and(|w| w > mw) {
+                            cmd.arg("--resampleWidth").arg(mw.to_string());
+                        }
+                        cmd.arg(&in_path).arg("--out").arg(&out_path);
+                        match run_bounded_transcode_command(cmd, None, deadline, cancel_rx).await {
+                            Err(TranscodeAbortReason::TimedOut | TranscodeAbortReason::Canceled) => {
+                                final_out = Some(DesktopCompressOutcome::DroppedTruncated);
+                                break;
+                            }
+                            Ok(o) if o.status.success() => {
+                                if let Ok(out_bytes) = tokio::fs::read(&out_path).await {
+                                    let out_b64 = BASE64_STANDARD.encode(&out_bytes);
+                                    if out_b64.len() <= COMPUTER_USE_MAX_IMAGE_BASE64_BYTES {
+                                        final_out = Some(DesktopCompressOutcome::Encoded {
+                                            data: out_b64,
+                                            mime: if fmt == "png" { "image/png".to_string() } else { "image/jpeg".to_string() },
+                                            truncated: used_fallback,
+                                        });
+                                        break;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        used_fallback = true;
                     }
+                    final_out.unwrap_or(DesktopCompressOutcome::DroppedTruncated)
                 }
-                used_fallback = true;
             }
-        }
+        };
         let _ = tokio::fs::remove_dir_all(&scratch).await;
-        if res.is_some() {
-            return res;
-        }
+        return outcome;
     }
 
     #[cfg(target_os = "windows")]
     {
-        use tokio::io::AsyncWriteExt;
+        if remaining_until(deadline).is_zero() {
+            return DesktopCompressOutcome::DroppedTruncated;
+        }
         let payload = json!({
             "data": data,
             "format": format,
             "quality": quality,
             "maxWidth": max_width,
+            "maxB64Bytes": COMPUTER_USE_MAX_IMAGE_BASE64_BYTES,
         })
         .to_string();
         let script = r#"$ErrorActionPreference = 'Stop'
@@ -9288,76 +9427,127 @@ $payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $bytes = [Convert]::FromBase64String([string]$payload.data)
 $srcStream = [System.IO.MemoryStream]::new($bytes)
 $src = [System.Drawing.Image]::FromStream($srcStream)
-$scale = [Math]::Min(1.0, [double]$payload.maxWidth / [double]$src.Width)
-$w = [Math]::Max(1, [int][Math]::Round($src.Width * $scale))
-$h = [Math]::Max(1, [int][Math]::Round($src.Height * $scale))
-$bmp = [System.Drawing.Bitmap]::new($w, $h)
-$g = [System.Drawing.Graphics]::FromImage($bmp)
-$g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-$g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
-$g.DrawImage($src, 0, 0, $w, $h)
-$out = [System.IO.MemoryStream]::new()
-if ([string]$payload.format -eq 'png') {
-  $mime = 'image/png'
-  $bmp.Save($out, [System.Drawing.Imaging.ImageFormat]::Png)
-} else {
-  $mime = 'image/jpeg'
-  $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
-  $encParams = [System.Drawing.Imaging.EncoderParameters]::new(1)
-  $encParams.Param[0] = [System.Drawing.Imaging.EncoderParameter]::new([System.Drawing.Imaging.Encoder]::Quality, [int64]$payload.quality)
-  $bmp.Save($out, $codec, $encParams)
+$encodeAttempt = {
+  param([string]$fmt, [int64]$q, [int]$mw)
+  $scale = [Math]::Min(1.0, [double]$mw / [double]$src.Width)
+  $w = [Math]::Max(1, [int][Math]::Round($src.Width * $scale))
+  $h = [Math]::Max(1, [int][Math]::Round($src.Height * $scale))
+  $bmp = [System.Drawing.Bitmap]::new($w, $h)
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+  $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+  $g.DrawImage($src, 0, 0, $w, $h)
+  $out = [System.IO.MemoryStream]::new()
+  if ($fmt -eq 'png') {
+    $m = 'image/png'
+    $bmp.Save($out, [System.Drawing.Imaging.ImageFormat]::Png)
+  } else {
+    $m = 'image/jpeg'
+    $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
+    $encParams = [System.Drawing.Imaging.EncoderParameters]::new(1)
+    $encParams.Param[0] = [System.Drawing.Imaging.EncoderParameter]::new([System.Drawing.Imaging.Encoder]::Quality, $q)
+    $bmp.Save($out, $codec, $encParams)
+  }
+  $g.Dispose(); $bmp.Dispose()
+  $b64 = [Convert]::ToBase64String($out.ToArray())
+  $out.Dispose()
+  return @{ data = $b64; mimeType = $m }
 }
-$g.Dispose(); $bmp.Dispose(); $src.Dispose(); $srcStream.Dispose()
-[pscustomobject]@{ data = [Convert]::ToBase64String($out.ToArray()); mimeType = $mime } | ConvertTo-Json -Compress"#;
-        let mut child = tokio::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .ok()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(payload.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        }
-        if let Ok(Ok(out)) = tokio::time::timeout(rem, child.wait_with_output()).await {
-            if out.status.success() {
+try {
+  $attempts = if ([string]$payload.format -eq 'png') {
+    @(
+      @{ fmt = 'png'; q = [int64]$payload.quality; mw = [int]$payload.maxWidth },
+      @{ fmt = 'jpeg'; q = [int64]45; mw = [Math]::Min([int]$payload.maxWidth, 1280) }
+    )
+  } else {
+    @(
+      @{ fmt = 'jpeg'; q = [int64]$payload.quality; mw = [int]$payload.maxWidth },
+      @{ fmt = 'jpeg'; q = [Math]::Min([int64]$payload.quality, 40); mw = [Math]::Min([int]$payload.maxWidth, 960) }
+    )
+  }
+  $usedFallback = $false
+  foreach ($a in $attempts) {
+    $res = & $encodeAttempt $a.fmt $a.q $a.mw
+    if ($res.data.Length -le [int]$payload.maxB64Bytes) {
+      [pscustomobject]@{ data = $res.data; mimeType = $res.mimeType; usedFallback = $usedFallback } | ConvertTo-Json -Compress
+      exit 0
+    }
+    $usedFallback = $true
+  }
+  [pscustomobject]@{ data = ''; mimeType = 'image/jpeg'; usedFallback = $true } | ConvertTo-Json -Compress
+} finally {
+  $src.Dispose(); $srcStream.Dispose()
+}"#;
+        let mut cmd = tokio::process::Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script]);
+        match run_bounded_transcode_command(cmd, Some(payload.as_bytes()), deadline, cancel_rx).await {
+            Ok(out) if out.status.success() => {
                 if let Ok(parsed) = serde_json::from_slice::<Value>(&out.stdout) {
                     if let (Some(d), Some(m)) = (
                         parsed.get("data").and_then(|v| v.as_str()),
                         parsed.get("mimeType").and_then(|v| v.as_str()),
                     ) {
-                        if d.len() <= COMPUTER_USE_MAX_IMAGE_BASE64_BYTES {
-                            return Some((d.to_string(), m.to_string(), false));
+                        if !d.is_empty() && d.len() <= COMPUTER_USE_MAX_IMAGE_BASE64_BYTES {
+                            let used_fallback = parsed.get("usedFallback").and_then(|v| v.as_bool()) == Some(true) || webp_degraded;
+                            return DesktopCompressOutcome::Encoded {
+                                data: d.to_string(),
+                                mime: m.to_string(),
+                                truncated: used_fallback,
+                            };
                         }
                     }
                 }
+                return DesktopCompressOutcome::DroppedTruncated;
             }
+            _ => return DesktopCompressOutcome::DroppedTruncated,
         }
     }
 
-    let _ = (raw_bytes, mime, format, quality, max_width);
-    None
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (format, webp_degraded, quality, max_width, deadline, cancel_rx);
+        DesktopCompressOutcome::UnsupportedKeepSmall
+    }
 }
 
 async fn compress_desktop_images_if_needed(
     payload: &mut ComputerUseResultPayload,
     args: &Map<String, Value>,
     deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
 ) {
+    let requested_fmt = optional_nonempty_str(args, "imageFormat");
     let mut next_content = Vec::with_capacity(payload.content.len());
     for item in payload.content.drain(..) {
         if item.get("type").and_then(|v| v.as_str()) == Some("image") {
             let data = item.get("data").and_then(|v| v.as_str()).unwrap_or("");
             let mime = item.get("mimeType").and_then(|v| v.as_str()).unwrap_or("image/png");
-            if let Some((out_data, out_mime, trunc)) = compress_desktop_image_b64(data, mime, args, deadline).await {
-                payload.truncated |= trunc;
-                next_content.push(json!({ "type": "image", "data": out_data, "mimeType": out_mime }));
-                continue;
-            }
-            if data.len() > COMPUTER_USE_MAX_IMAGE_BASE64_BYTES {
-                payload.truncated = true;
-                continue;
+            match compress_desktop_image_b64(data, mime, args, deadline, cancel_rx).await {
+                DesktopCompressOutcome::Encoded { data: out_data, mime: out_mime, truncated } => {
+                    payload.truncated |= truncated;
+                    next_content.push(json!({ "type": "image", "data": out_data, "mimeType": out_mime }));
+                    continue;
+                }
+                DesktopCompressOutcome::DroppedTruncated => {
+                    payload.truncated = true;
+                    continue;
+                }
+                DesktopCompressOutcome::UnsupportedKeepSmall => {
+                    if data.len() > COMPUTER_USE_MAX_IMAGE_BASE64_BYTES {
+                        payload.truncated = true;
+                        continue;
+                    }
+                    if let Some(fmt) = requested_fmt {
+                        let expected_mime = match fmt {
+                            "png" => "image/png",
+                            "webp" => "image/webp",
+                            _ => "image/jpeg",
+                        };
+                        if mime != expected_mime {
+                            payload.truncated = true;
+                        }
+                    }
+                }
             }
         }
         next_content.push(item);
@@ -10306,7 +10496,7 @@ async fn run_ocu_action_batch(
         }
         norm_args.insert("includeState".to_string(), json!(true));
         let mut state_payload = normalize_ocu_result("get_app_state", &norm_args, &raw_state);
-        compress_desktop_images_if_needed(&mut state_payload, &norm_args, deadline).await;
+        compress_desktop_images_if_needed(&mut state_payload, &norm_args, deadline, cancel_rx).await;
         if state_payload.ok {
             truncated |= state_payload.truncated;
             content.extend(state_payload.content);
@@ -13653,6 +13843,11 @@ mod tests {
                             let Ok(val) = serde_json::from_str::<Value>(&txt) else { continue };
                             let id = val["id"].as_u64().unwrap_or(0);
                             let method = val["method"].as_str().unwrap_or("");
+                            if method == "Page.navigate" {
+                                let _ = ws.send(Message::Text(json!({ "id": id, "result": { "frameId": "f1" } }).to_string().into())).await;
+                                let _ = ws.send(Message::Text(json!({ "method": "Page.loadEventFired", "params": { "timestamp": 1 } }).to_string().into())).await;
+                                continue;
+                            }
                             let result = match method {
                                 "Runtime.evaluate" => {
                                     let expr = val["params"]["expression"].as_str().unwrap_or("");
@@ -15311,6 +15506,11 @@ done
                             let Ok(val) = serde_json::from_str::<Value>(&txt) else { continue };
                             let id = val["id"].as_u64().unwrap_or(0);
                             let method = val["method"].as_str().unwrap_or("");
+                            if method == "Page.navigate" {
+                                let _ = ws.send(Message::Text(json!({ "id": id, "result": { "frameId": "f1" } }).to_string().into())).await;
+                                let _ = ws.send(Message::Text(json!({ "method": "Page.loadEventFired", "params": { "timestamp": 1 } }).to_string().into())).await;
+                                continue;
+                            }
                             let result = match method {
                                 "Page.enable" | "Runtime.enable" | "Emulation.setUserAgentOverride" => json!({}),
                                 "Page.navigate" => {
@@ -15824,6 +16024,11 @@ done
                             let Ok(val) = serde_json::from_str::<Value>(&txt) else { continue };
                             let id = val["id"].as_u64().unwrap_or(0);
                             let method = val["method"].as_str().unwrap_or("");
+                            if method == "Page.navigate" {
+                                let _ = ws.send(Message::Text(json!({ "id": id, "result": { "frameId": "f1" } }).to_string().into())).await;
+                                let _ = ws.send(Message::Text(json!({ "method": "Page.loadEventFired", "params": { "timestamp": 1 } }).to_string().into())).await;
+                                continue;
+                            }
                             let result = match method {
                                 "Runtime.evaluate" => {
                                     let expr = val["params"]["expression"].as_str().unwrap_or("");
@@ -15923,8 +16128,227 @@ done
         bad_q.insert("imageQuality".to_string(), json!(101));
         assert_eq!(validate_computer_use_arguments("action_batch", &bad_q), Err("invalid_imageQuality"));
 
+        let mut ok_nodes_500 = Map::new();
+        ok_nodes_500.insert("maxNodes".to_string(), json!(500));
+        ok_nodes_500.insert("maxDepth".to_string(), json!(1));
+        assert_eq!(validate_computer_use_arguments("get_app_state", &ok_nodes_500), Ok(()));
+
+        let mut ok_nodes_501 = Map::new();
+        ok_nodes_501.insert("maxNodes".to_string(), json!(501));
+        ok_nodes_501.insert("maxDepth".to_string(), json!(80));
+        assert_eq!(validate_computer_use_arguments("get_app_state", &ok_nodes_501), Ok(()));
+
+        let mut ok_nodes_1500 = Map::new();
+        ok_nodes_1500.insert("maxNodes".to_string(), json!(1500));
+        assert_eq!(validate_computer_use_arguments("get_app_state", &ok_nodes_1500), Ok(()));
+
         let mut bad_nodes = Map::new();
         bad_nodes.insert("maxNodes".to_string(), json!(1501));
         assert_eq!(validate_computer_use_arguments("get_app_state", &bad_nodes), Err("invalid_maxNodes"));
+
+        let mut bad_depth = Map::new();
+        bad_depth.insert("maxDepth".to_string(), json!(81));
+        assert_eq!(validate_computer_use_arguments("get_app_state", &bad_depth), Err("invalid_maxDepth"));
+    }
+
+    #[tokio::test]
+    async fn browser_snapshot_applies_max_nodes_max_depth_and_desktop_webp_fallback_plus_transcode_kill() {
+        // 1. Desktop webp fallback marks truncated=true while preserving real MIME (image/jpeg when transcoded, image/png when unsupported)
+        let (_cancel_tx, mut cancel_rx) = watch::channel(0u64);
+        let tiny_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let mut webp_payload = ComputerUseResultPayload::success(
+            vec![json!({ "type": "image", "data": tiny_png, "mimeType": "image/png" })],
+            false,
+        );
+        let mut webp_args = Map::new();
+        webp_args.insert("imageFormat".to_string(), json!("webp"));
+        compress_desktop_images_if_needed(
+            &mut webp_payload,
+            &webp_args,
+            Instant::now() + Duration::from_secs(5),
+            &mut cancel_rx,
+        )
+        .await;
+        assert!(webp_payload.truncated, "webp fallback on desktop must mark truncated=true");
+        assert_eq!(webp_payload.content.len(), 1);
+        let actual_mime = webp_payload.content[0]["mimeType"].as_str().unwrap();
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            assert_eq!(actual_mime, "image/jpeg");
+        } else {
+            assert_eq!(actual_mime, "image/png");
+        }
+
+        // 2. Bounded transcode command kills child cleanly on deadline timeout and cancel_rx change
+        #[cfg(unix)]
+        {
+            let mut sleep_cmd = tokio::process::Command::new("/bin/sleep");
+            sleep_cmd.arg("30");
+            let t0 = Instant::now();
+            let res_timeout = run_bounded_transcode_command(
+                sleep_cmd,
+                None,
+                Instant::now() + Duration::from_millis(80),
+                &mut cancel_rx,
+            )
+            .await;
+            assert_eq!(res_timeout.unwrap_err(), TranscodeAbortReason::TimedOut);
+            assert!(t0.elapsed() < Duration::from_secs(2));
+
+            let (tx, mut rx) = watch::channel(0u64);
+            let mut cancel_cmd = tokio::process::Command::new("/bin/sleep");
+            cancel_cmd.arg("30");
+            let t1 = Instant::now();
+            let cancel_task = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let _ = tx.send(1);
+            });
+            let res_cancel = run_bounded_transcode_command(
+                cancel_cmd,
+                None,
+                Instant::now() + Duration::from_secs(10),
+                &mut rx,
+            )
+            .await;
+            let _ = cancel_task.await;
+            assert_eq!(res_cancel.unwrap_err(), TranscodeAbortReason::Canceled);
+            assert!(t1.elapsed() < Duration::from_secs(2));
+        }
+
+        // 3. Browser snapshot sends maxNodes/maxDepth to CDP eval and propagates elementsTruncated -> truncated=true
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_endpoint = format!("ws://127.0.0.1:{}/devtools/page/p_bounds", addr.port());
+        let http_base = format!("http://127.0.0.1:{}", addr.port());
+        let ws_c = ws_endpoint.clone();
+        let seen_exprs = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let seen_exprs_srv = seen_exprs.clone();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let ws_ep = ws_c.clone();
+                let seen_ref = seen_exprs_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if req.to_ascii_lowercase().contains("upgrade: websocket") {
+                        let key = req
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("sec-websocket-key").then(|| v.trim().to_string())
+                            })
+                            .unwrap_or_default();
+                        let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+                        let hs = format!(
+                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                        );
+                        if stream.write_all(hs.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                            stream,
+                            tokio_tungstenite::tungstenite::protocol::Role::Server,
+                            None,
+                        )
+                        .await;
+                        while let Some(Ok(msg)) = ws.next().await {
+                            let Message::Text(txt) = msg else { continue };
+                            let Ok(val) = serde_json::from_str::<Value>(&txt) else { continue };
+                            let id = val["id"].as_u64().unwrap_or(0);
+                            let method = val["method"].as_str().unwrap_or("");
+                            if method == "Page.navigate" {
+                                let _ = ws.send(Message::Text(json!({ "id": id, "result": { "frameId": "f1" } }).to_string().into())).await;
+                                let _ = ws.send(Message::Text(json!({ "method": "Page.loadEventFired", "params": { "timestamp": 1 } }).to_string().into())).await;
+                                continue;
+                            }
+                            let result = match method {
+                                "Runtime.evaluate" => {
+                                    let expr = val["params"]["expression"].as_str().unwrap_or("").to_string();
+                                    let mut guard = seen_ref.lock().await;
+                                    guard.push(expr.clone());
+                                    if expr.contains("querySelectorAll") {
+                                        let is_capped = expr.contains("slice(0, 1)") || expr.contains("maxDepthLimit = 2");
+                                        if is_capped {
+                                            json!({ "result": { "value": { "url": "https://dom.test/", "title": "DOM", "visibleText": "OK", "elements": [{ "id": "shallow-1" }], "elementsTruncated": true, "omittedElements": 2 } } })
+                                        } else {
+                                            json!({ "result": { "value": { "url": "https://dom.test/", "title": "DOM", "visibleText": "OK", "elements": [{ "id": "shallow-1" }, { "id": "deep-2" }] } } })
+                                        }
+                                    } else {
+                                        json!({ "result": { "value": "HeadlessChrome/130.0.0.0" } })
+                                    }
+                                }
+                                _ => json!({}),
+                            };
+                            let _ = ws.send(Message::Text(json!({ "id": id, "result": result }).to_string().into())).await;
+                        }
+                        return;
+                    }
+                    let (status, body) = if req.contains("GET /json/version") {
+                        ("200 OK", json!({ "User-Agent": "HeadlessChrome/130.0.0.0" }))
+                    } else if req.contains("/json/new") {
+                        ("200 OK", json!({ "webSocketDebuggerUrl": ws_ep }))
+                    } else {
+                        ("404 Not Found", json!({}))
+                    };
+                    let body_str = serde_json::to_string(&body).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_str.len(),
+                        body_str
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mgr = Arc::new(ComputerUseManager::new());
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        mgr.dispatch(
+            json!({ "type": "computer.use", "correlationId": "corr_edge_dom_open", "tool": "browser_open", "arguments": { "url": "https://dom.test/", "cdpEndpoint": http_base }, "timeoutMs": 5000 }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        ).await;
+        let open_res = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(open_res["ok"], true, "{open_res}");
+
+        // Default snapshot: untruncated
+        mgr.dispatch(
+            json!({ "type": "computer.use", "correlationId": "corr_edge_dom_def", "tool": "browser_snapshot", "arguments": {}, "timeoutMs": 5000 }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        ).await;
+        let def_res = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(def_res["ok"], true);
+        assert!(def_res.get("truncated").is_none());
+
+        // Capped maxNodes=1 & maxDepth=2: propagated into CDP JS and truncated=true set
+        mgr.dispatch(
+            json!({ "type": "computer.use", "correlationId": "corr_edge_dom_cap", "tool": "browser_snapshot", "arguments": { "maxNodes": 1, "maxDepth": 2 }, "timeoutMs": 5000 }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        ).await;
+        let cap_res = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(cap_res["ok"], true);
+        assert_eq!(cap_res["truncated"], true, "{cap_res}");
+        let exprs = seen_exprs.lock().await;
+        assert!(exprs.iter().any(|e| e.contains("slice(0, 1)") && e.contains("maxDepthLimit = 2")));
+
+        mgr.dispatch(
+            json!({ "type": "computer.use", "correlationId": "corr_edge_dom_close", "tool": "browser_close", "arguments": {}, "timeoutMs": 5000 }),
+            out_tx,
+            auth_rx,
+        ).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await.unwrap().unwrap();
+        mgr.cancel_all().await;
+        srv.abort();
     }
 }

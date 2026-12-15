@@ -67,7 +67,7 @@ import type {
   RenameMachineToolResult,
   SetMachineRemarkToolResult,
 } from './memory-mcp-tools.js';
-import { classifyMachineTarget, isLocalComputerUseAlias } from '../../shared/machine-reference.js';
+import { classifyMachineTarget, isLocalComputerUseAlias, LOCAL_COMPUTER_USE_TARGETS } from '../../shared/machine-reference.js';
 import type { MachineListItem } from './machine-exec-client.js';
 
 export interface DaemonCredential {
@@ -755,7 +755,145 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       }
     },
 
-    async computerUseCall({ machine, tool, arguments: args, timeoutMs, signal }) {
+    async resolveComputerUseTargets({ machines }) {
+      const creds = await load();
+      const sharedMachineAuthority = await loadSharedMachineAuthority();
+      const participantTurn = await (async () => {
+        if (!overrides.participantTurnRequired) return false;
+        try {
+          return (await overrides.participantTurnRequired()) === true;
+        } catch {
+          return true;
+        }
+      })();
+      const isOwnerTurn = overrides.isOwnerTurnAuthority
+        ? await (async () => {
+            try {
+              return (await overrides.isOwnerTurnAuthority!()) === true;
+            } catch {
+              return false;
+            }
+          })()
+        : isOwnerMachineAuthorityToken(sharedMachineAuthority);
+      const allowLocalByAuthority = !sharedMachineAuthority || isOwnerTurn;
+
+      const localCanonicalKey = () => (
+        creds?.serverId ? `server:${creds.serverId}` : `local:${LOCAL_COMPUTER_USE_TARGETS[0]}`
+      );
+
+      const allLocalAllowed = allowLocalByAuthority && !participantTurn
+        && machines.every((m) => isLocalComputerUseTarget(m, creds));
+      if (allLocalAllowed) {
+        return machines.map((machine) => ({
+          machine,
+          canonicalKey: localCanonicalKey(),
+          ...(creds?.serverId ? { pinnedServerId: creds.serverId } : {}),
+        }));
+      }
+
+      if (!creds) {
+        return machines.map((machine) => {
+          if (isLocalComputerUseTarget(machine, null) && allowLocalByAuthority && !participantTurn) {
+            return { machine, canonicalKey: `local:${LOCAL_COMPUTER_USE_TARGETS[0]}` };
+          }
+          return {
+            machine,
+            canonicalKey: `unresolved:${machine}`,
+            preflightError: {
+              outcome: 'not_dispatched' as const,
+              reason: MCP_ERROR_REASONS.FEATURE_DISABLED,
+              error: 'daemon is not bound to a server',
+            },
+          };
+        });
+      }
+
+      let activeAuthority = sharedMachineAuthority;
+      let all: Awaited<ReturnType<typeof list>> | null = null;
+      let listFailure: { reason: MCPErrorReason; error: string } | null = null;
+      try {
+        all = await listWithAuthority(creds, true, activeAuthority);
+      } catch (err) {
+        if (isConfirmed403ControlPlaneError(err)) {
+          const retry = await resolveRetryAuthority(activeAuthority);
+          if (retry.retry) {
+            activeAuthority = retry.authority;
+            try {
+              all = await listWithAuthority(creds, true, retry.authority);
+            } catch (retryErr) {
+              if (retryErr instanceof MachineControlPlaneError) {
+                const reason = retryErr.kind === 'unbound' ? MCP_ERROR_REASONS.FEATURE_DISABLED : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
+                listFailure = { reason, error: formatControlPlaneFailure(retryErr) };
+              } else {
+                throw retryErr;
+              }
+            }
+          } else {
+            const reason = err.kind === 'unbound' ? MCP_ERROR_REASONS.FEATURE_DISABLED : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
+            listFailure = { reason, error: formatControlPlaneFailure(err) };
+          }
+        } else if (err instanceof MachineControlPlaneError) {
+          const reason = err.kind === 'unbound' ? MCP_ERROR_REASONS.FEATURE_DISABLED : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
+          listFailure = { reason, error: formatControlPlaneFailure(err) };
+        } else {
+          throw err;
+        }
+      }
+
+      return machines.map((machine) => {
+        if (isLocalComputerUseTarget(machine, creds) && allowLocalByAuthority && !participantTurn) {
+          return {
+            machine,
+            canonicalKey: `server:${creds.serverId}`,
+            pinnedServerId: creds.serverId,
+          };
+        }
+        if (listFailure || !all) {
+          return {
+            machine,
+            canonicalKey: isLocalComputerUseTarget(machine, creds) ? `server:${creds.serverId}` : `unresolved:${machine}`,
+            preflightError: {
+              outcome: 'not_dispatched' as const,
+              reason: listFailure?.reason ?? MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
+              error: listFailure?.error ?? 'machine list unavailable',
+            },
+          };
+        }
+        const matches = isLocalComputerUseTarget(machine, creds)
+          ? all.filter((candidate) => candidate.serverId === creds.serverId)
+          : matchingMachines(all, machine);
+        if (matches.length === 0) {
+          return {
+            machine,
+            canonicalKey: isLocalComputerUseTarget(machine, creds) ? `server:${creds.serverId}` : `unresolved:${machine}`,
+            preflightError: {
+              outcome: 'not_dispatched' as const,
+              reason: MCP_ERROR_REASONS.MACHINE_NOT_FOUND,
+              error: `no controllable machine named "${machine}"`,
+            },
+          };
+        }
+        if (matches.length > 1) {
+          return {
+            machine,
+            canonicalKey: `unresolved:${machine}`,
+            preflightError: {
+              outcome: 'not_dispatched' as const,
+              reason: MCP_ERROR_REASONS.MACHINE_AMBIGUOUS,
+              error: `more than one machine named "${machine}"`,
+            },
+          };
+        }
+        const target = matches[0]!;
+        return {
+          machine,
+          canonicalKey: `server:${target.serverId}`,
+          pinnedServerId: target.serverId,
+        };
+      });
+    },
+
+    async computerUseCall({ machine, pinnedServerId, tool, arguments: args, timeoutMs, signal }) {
       const creds = await load();
       // Resolve the private turn context before classifying any target as
       // local. A participant turn executes inside the owner's daemon, so
@@ -784,7 +922,8 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
           })()
         : isOwnerMachineAuthorityToken(sharedMachineAuthority);
       const allowLocalByAuthority = !sharedMachineAuthority || isOwnerTurn;
-      if (isLocalComputerUseTarget(machine, creds) && allowLocalByAuthority && !participantTurn) {
+      const targetIsSelfServer = Boolean(creds?.serverId && pinnedServerId === creds.serverId);
+      if ((isLocalComputerUseTarget(machine, creds) || targetIsSelfServer) && allowLocalByAuthority && !participantTurn) {
         return localComputerUse({
           tool,
           ...(args ? { arguments: args } : {}),
@@ -823,9 +962,11 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
           throw err;
         }
       }
-      const matches = isLocalComputerUseTarget(machine, creds)
-        ? all.filter((candidate) => candidate.serverId === creds.serverId)
-        : matchingMachines(all, machine);
+      const matches = pinnedServerId
+        ? all.filter((candidate) => candidate.serverId === pinnedServerId)
+        : isLocalComputerUseTarget(machine, creds)
+          ? all.filter((candidate) => candidate.serverId === creds.serverId)
+          : matchingMachines(all, machine);
       if (matches.length === 0) return { outcome: 'not_dispatched', reason: MCP_ERROR_REASONS.MACHINE_NOT_FOUND, error: `no controllable machine named "${machine}"` };
       if (matches.length > 1) return { outcome: 'not_dispatched', reason: MCP_ERROR_REASONS.MACHINE_AMBIGUOUS, error: `more than one machine named "${machine}"` };
       const target = matches[0]!;

@@ -59,7 +59,12 @@ export class MemoryMcpResourceGuard {
     return this.options.requestTimeoutMs;
   }
 
-  async run<T>(operationName: string, operation: () => Promise<T> | T, timeoutMs = this.options.requestTimeoutMs): Promise<T> {
+  async run<T>(
+    operationName: string,
+    operation: (signal: AbortSignal) => Promise<T> | T,
+    timeoutMs = this.options.requestTimeoutMs,
+    parentSignal?: AbortSignal,
+  ): Promise<T> {
     if (!operationName) throw new Error('invalid_memory_mcp_operation');
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error('invalid_memory_mcp_timeout');
     if (this.cpuOverloaded) throw new Error(MEMORY_MCP_RESOURCE_ERROR.CPU_OVERLOAD);
@@ -67,18 +72,34 @@ export class MemoryMcpResourceGuard {
     if (this.options.memoryUsage().rss > this.options.maxRssBytes) throw new Error(MEMORY_MCP_RESOURCE_ERROR.MEMORY_LIMIT);
     this.active += 1;
     let timeout: NodeJS.Timeout | undefined;
-    const underlying = Promise.resolve().then(operation);
+    const controller = new AbortController();
+    const onParentAbort = () => {
+      controller.abort(parentSignal?.reason ?? new Error('operation_aborted'));
+    };
+    if (parentSignal) {
+      if (parentSignal.aborted) {
+        onParentAbort();
+      } else {
+        parentSignal.addEventListener('abort', onParentAbort, { once: true });
+      }
+    }
+    const underlying = Promise.resolve().then(() => operation(controller.signal));
     void underlying.finally(() => { this.active -= 1; }).catch(() => {});
     try {
       return await Promise.race([
         underlying,
         new Promise<never>((_resolve, reject) => {
-          timeout = setTimeout(() => reject(new Error(`${MEMORY_MCP_RESOURCE_ERROR.REQUEST_TIMEOUT}:${operationName}`)), timeoutMs);
+          timeout = setTimeout(() => {
+            const timeoutErr = new Error(`${MEMORY_MCP_RESOURCE_ERROR.REQUEST_TIMEOUT}:${operationName}`);
+            controller.abort(timeoutErr);
+            reject(timeoutErr);
+          }, timeoutMs);
           timeout.unref?.();
         }),
       ]);
     } finally {
       if (timeout) clearTimeout(timeout);
+      if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
     }
   }
 

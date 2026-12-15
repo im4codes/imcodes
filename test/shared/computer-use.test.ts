@@ -279,8 +279,12 @@ describe('computer use protocol', () => {
       steps: [{ tool: 'browser_press', arguments: { key: 'Tab' } }],
       imageMaxWidth: 200,
     })).toMatchObject({ ok: false, error: 'invalid_imageMaxWidth' });
+    expect(validateComputerUseArguments('get_app_state', { maxNodes: 500, maxDepth: 1 })).toMatchObject({ ok: true });
+    expect(validateComputerUseArguments('get_app_state', { maxNodes: 501, maxDepth: 80 })).toMatchObject({ ok: true });
+    expect(validateComputerUseArguments('get_app_state', { maxNodes: 1500, maxDepth: 80 })).toMatchObject({ ok: true });
     expect(validateComputerUseArguments('get_app_state', { maxNodes: 1501 })).toMatchObject({ ok: false, error: 'invalid_maxNodes' });
     expect(validateComputerUseArguments('get_app_state', { maxDepth: 81 })).toMatchObject({ ok: false, error: 'invalid_maxDepth' });
+    expect(validateComputerUseArguments('get_app_state', { maxDepth: 0 })).toMatchObject({ ok: false, error: 'invalid_maxDepth' });
 
     const overview = computerUseDocs('overview');
     const tools = computerUseDocs('tools');

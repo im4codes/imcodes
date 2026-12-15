@@ -11,6 +11,9 @@ import { NODE_ROLE } from '../../shared/remote-exec.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { createMemoryMcpServer, resolveOperationGuardTimeoutMs } from '../../src/daemon/memory-mcp-server.js';
+import { MemoryMcpResourceGuard } from '../../src/daemon/memory-mcp-resource-guard.js';
+import { MCP_TOOL_DISCOVERY_NAME } from '../../shared/mcp-tool-discovery.js';
 import type { McpRuntimeCaller } from '../../src/daemon/memory-mcp-caller.js';
 
 function caller(): McpRuntimeCaller {
@@ -596,9 +599,180 @@ describe('exec_remote / list_machines handlers (10.12)', () => {
       const summaryJson = JSON.parse(content[0]!.text!);
       expect(summaryJson.summary).toMatchObject({ total: 2, completed: 2 });
       expect(JSON.stringify(summaryJson.results)).not.toContain('ZmFrZQ==');
+
+      // Single-machine text placeholder MUST omit imageIndex (backward compat), while batch keeps imageIndex
+      const singleMcpOut = await client.callTool({
+        name: computerUseCall,
+        arguments: {
+          machine: '2519154400',
+          tool: 'action_batch',
+          arguments: { app: 'Settings', returnStateAfter: 'snapshot', steps: [{ tool: 'click', arguments: { x: 5, y: 5 } }] },
+        },
+      });
+      const singleContent = singleMcpOut.content as Array<{ type: string; text?: string }>;
+      const singleJson = JSON.parse(singleContent[0]!.text!);
+      const singlePlaceholder = singleJson.result.content.find((c: { type: string }) => c.type === 'image');
+      expect(singlePlaceholder).toEqual({ type: 'image', mimeType: 'image/png', attached: true });
+      expect('imageIndex' in singlePlaceholder).toBe(false);
+      expect(summaryJson.results[0].result.content.find((c: { type: string }) => c.type === 'image')).toHaveProperty('imageIndex', 0);
+      expect(summaryJson.results[1].result.content.find((c: { type: string }) => c.type === 'image')).toHaveProperty('imageIndex', 1);
     } finally {
       await client.close();
       await server.close();
+    }
+  });
+
+  it('preserves single-machine uncaught error wrapping while sanitizing batch throws, and dedupes nodeId/alias/local via resolved serverId', async () => {
+    const throwingDeps: MachineToolDeps = {
+      listMachines: async () => [],
+      execRemote: async () => ({ outcome: 'completed' }),
+      computerUseCall: vi.fn(async () => {
+        throw new Error('upstream failed Authorization: Bearer sk-super-secret-token');
+      }),
+    };
+    const errHandlers = createMemoryMcpToolHandlers(caller(), { machineDeps: throwingDeps });
+    const directSingleErr = await errHandlers[computerUseCall]({ machine: '2519154400', tool: 'list_apps' }) as Record<string, unknown>;
+    expect(directSingleErr).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.INTERNAL_ERROR });
+    expect(directSingleErr.message).not.toContain('sk-super-secret-token');
+
+    // Full wrapHandlers path maps single-machine throw to status=error / internal_error
+    const errServer = new McpServer({ name: 'test-cu-err', version: '1' });
+    registerMemoryMcpTools(errServer, caller(), { machineDeps: throwingDeps });
+    const errClient = new Client({ name: 'test-cu-err-client', version: '1' });
+    const [ea, eb] = InMemoryTransport.createLinkedPair();
+    await Promise.all([errClient.connect(ea), errServer.connect(eb)]);
+    try {
+      const singleErr = await errClient.callTool({ name: computerUseCall, arguments: { machine: '2519154400', tool: 'list_apps' } });
+      expect(singleErr.isError).toBe(true);
+      const singleParsed = JSON.parse((singleErr.content[0] as { text: string }).text);
+      expect(singleParsed).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.INTERNAL_ERROR });
+
+      const batchErr = await errClient.callTool({ name: computerUseCall, arguments: { machines: ['2519154400'], tool: 'list_apps' } });
+      expect(batchErr.isError).not.toBe(true);
+      const batchParsed = JSON.parse((batchErr.content[0] as { text: string }).text);
+      expect(batchParsed.results[0]).toMatchObject({ outcome: 'dispatched_no_result' });
+      expect(batchParsed.results[0].diagnostic).not.toContain('sk-super-secret-token');
+    } finally {
+      await errClient.close();
+      await errServer.close();
+    }
+
+    // Identity-based deduplication & target pinning with createDaemonMachineToolDeps
+    const dispatchedTargets: string[] = [];
+    const localRuns: string[] = [];
+    const deps = createDaemonMachineToolDeps({
+      loadCredential: async () => ({ serverUrl: 'https://worker.test', serverId: 'srv-host', token: 'tok' }),
+      listMachines: async () => [
+        { serverId: 'srv-host', nodeId: '9999999999', refName: 'host-alias', displayName: 'Host', os: 'linux', online: true, execEnabled: true, role: NODE_ROLE.CONTROLLED },
+        { serverId: 'srv-same', nodeId: '2519154400', refName: 'mini-mac', displayName: 'Mini', os: 'macos', online: true, execEnabled: true, role: NODE_ROLE.CONTROLLED },
+        { serverId: 'srv-amb1', nodeId: '1111111111', refName: 'dup-alias', displayName: 'Dup1', os: 'linux', online: true, execEnabled: true, role: NODE_ROLE.CONTROLLED },
+        { serverId: 'srv-amb2', nodeId: '2222222222', refName: 'dup-alias', displayName: 'Dup2', os: 'linux', online: true, execEnabled: true, role: NODE_ROLE.CONTROLLED },
+      ],
+      localComputerUseCall: async ({ tool }) => {
+        localRuns.push(tool);
+        return { outcome: 'completed', result: { correlationId: 'corr_local_1', ok: true, tool, content: [], durationMs: 1 } };
+      },
+      computerUseCall: async ({ targetServerId, tool }) => {
+        dispatchedTargets.push(targetServerId);
+        return { outcome: 'completed', result: { correlationId: `corr_${targetServerId}`, ok: true, tool, content: [], durationMs: 1 } };
+      },
+    });
+    const resolvedHandlers = createMemoryMcpToolHandlers(caller(), { machineDeps: deps });
+    const dedupeRes = await resolvedHandlers[computerUseCall]({
+      machines: ['2519154400', '^^(mini-mac)', 'local', '9999999999', '^^(host-alias)', 'missing-node', 'dup-alias'],
+      tool: 'list_apps',
+      maxConcurrency: 2,
+    }) as Record<string, unknown>;
+    expect(dispatchedTargets).toEqual(['srv-same']);
+    expect(localRuns).toEqual(['list_apps']);
+    expect(dedupeRes).toMatchObject({
+      status: 'ok',
+      batch: true,
+      summary: { total: 4, completed: 2, notDispatched: 2, skipped: 0 },
+    });
+    expect((dedupeRes.results as Array<Record<string, unknown>>).map((r) => [r.machine, r.outcome, r.reason])).toEqual([
+      ['2519154400', 'completed', undefined],
+      ['local', 'completed', undefined],
+      ['missing-node', 'not_dispatched', MCP_ERROR_REASONS.MACHINE_NOT_FOUND],
+      ['dup-alias', 'not_dispatched', MCP_ERROR_REASONS.MACHINE_AMBIGUOUS],
+    ]);
+
+    localRuns.length = 0;
+    const reverseHostFirst = await resolvedHandlers[computerUseCall]({
+      machines: ['9999999999', 'local', '^^(host-alias)'],
+      tool: 'list_apps',
+    }) as Record<string, unknown>;
+    expect(localRuns).toEqual(['list_apps']);
+    expect(reverseHostFirst).toMatchObject({ status: 'ok', batch: true, summary: { total: 1, completed: 1 } });
+  });
+
+  it('scales guard timeout per HTTP wave and stops dispatching new batch targets after timeout/abort on direct and fallbackCall', async () => {
+    // 5 serial targets @ 30s default -> waves=5 -> 5 * (30s + 45s) + 60s headroom = 435s (> 375s)
+    const fiveSerialBudget = await resolveOperationGuardTimeoutMs(computerUseCall, [{
+      machines: ['m1', 'm2', 'm3', 'm4', 'm5'],
+      maxConcurrency: 1,
+      tool: 'list_apps',
+    }]);
+    expect(fiveSerialBudget).toBe(435_000);
+
+    vi.useFakeTimers();
+    try {
+      for (const mode of ['direct', 'fallback'] as const) {
+        const dispatched: string[] = [];
+        const abortedSignals: boolean[] = [];
+        const stalledDeps: MachineToolDeps = {
+          listMachines: async () => [],
+          execRemote: async () => ({ outcome: 'completed' }),
+          computerUseCall: vi.fn(({ machine, signal }) => new Promise((resolve) => {
+            dispatched.push(machine);
+            const idx = dispatched.length - 1;
+            abortedSignals[idx] = Boolean(signal?.aborted);
+            signal?.addEventListener('abort', () => {
+              abortedSignals[idx] = true;
+              resolve({ outcome: 'dispatched_no_result', diagnostic: 'aborted' });
+            }, { once: true });
+          })),
+        };
+        const guard = new MemoryMcpResourceGuard({ maxRssBytes: 512 * 1024 * 1024, requestTimeoutMs: 500, maxConcurrent: 4 });
+        const stdioCaller: McpRuntimeCaller = { ...caller(), transport: 'stdio' };
+        const mcpServer = createMemoryMcpServer(stdioCaller, { machineDeps: stalledDeps }, {}, {}, {
+          toolCatalogMode: mode === 'fallback' ? 'dynamic' : 'static_full',
+          resourceGuard: guard,
+        });
+        const mcpClient = new Client({ name: `test-timeout-${mode}`, version: '1' });
+        const [a, b] = InMemoryTransport.createLinkedPair();
+        await Promise.all([mcpClient.connect(a), mcpServer.connect(b)]);
+        try {
+          const batchArgs = {
+            machines: ['stall-1', 'after-timeout-2', 'after-timeout-3'],
+            maxConcurrency: 1,
+            continueOnError: true,
+            tool: 'list_apps',
+            timeoutMs: 1_000,
+          };
+          const pending = mode === 'direct'
+            ? mcpClient.callTool({ name: computerUseCall, arguments: batchArgs }, undefined, { timeout: 600_000 })
+            : mcpClient.callTool({
+                name: MCP_TOOL_DISCOVERY_NAME,
+                arguments: {
+                  query: computerUseCall,
+                  activate: true,
+                  fallbackCall: { name: computerUseCall, arguments: batchArgs },
+                },
+              }, undefined, { timeout: 600_000 });
+          await vi.waitFor(() => expect(dispatched).toEqual(['stall-1']));
+          await vi.advanceTimersByTimeAsync(210_000);
+          const timedOutRes = await pending;
+          expect(timedOutRes.isError).toBe(true);
+          expect(abortedSignals[0]).toBe(true);
+          expect(dispatched).toEqual(['stall-1']);
+        } finally {
+          await mcpClient.close();
+          await mcpServer.close();
+        }
+      }
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

@@ -45,6 +45,7 @@ import { registerVoiceHotwordsMcpTools, type VoiceHotwordsMcpToolDeps } from './
 import { registerSupervisionMcpTools, type SupervisionMcpToolDeps } from './supervision-mcp-tools.js';
 import { createSupervisionMcpToolDeps } from './supervision-registry-port.js';
 import { createDaemonMachineToolDeps } from './machine-mcp-deps.js';
+import { MACHINE_HTTP_CLIENT_BUFFER_MS, MACHINE_HTTP_CLIENT_MAX_DEADLINE_MS } from './machine-exec-client.js';
 import { createDaemonCloudDocsToolDeps } from './cloud-docs-mcp-deps.js';
 import {
   SHARED_MACHINE_AUTHORITY_ACTOR_KIND,
@@ -267,16 +268,24 @@ export async function resolveOperationGuardTimeoutMs(
       : computerUseDefaultTimeoutMs(tool);
     const maxForTool = computerUseMaxTimeoutMs(tool);
     const effective = Math.min(Math.max(rawTimeout, COMPUTER_USE_MIN_TIMEOUT_MS), maxForTool);
-    const targetCount = Array.isArray(input?.machines)
-      ? Math.min(Math.max(input.machines.length, 1), COMPUTER_USE_MULTI_MACHINE_MAX_TARGETS)
+    const machinesArg = Array.isArray(input?.machines) ? input.machines : undefined;
+    const isBatch = machinesArg !== undefined;
+    const targetCount = machinesArg
+      ? Math.min(Math.max(machinesArg.length, 1), COMPUTER_USE_MULTI_MACHINE_MAX_TARGETS)
       : 1;
     const rawConc = typeof input?.maxConcurrency === 'number' && Number.isInteger(input.maxConcurrency)
       ? Math.min(Math.max(input.maxConcurrency, 1), COMPUTER_USE_MULTI_MACHINE_MAX_CONCURRENCY)
       : COMPUTER_USE_MULTI_MACHINE_DEFAULT_CONCURRENCY;
-    const waves = targetCount > 1 ? Math.ceil(targetCount / Math.min(rawConc, targetCount)) : 1;
+    const waves = isBatch ? Math.ceil(targetCount / Math.min(rawConc, targetCount)) : 1;
+    const perTargetBudget = isBatch
+      ? Math.min(effective + MACHINE_HTTP_CLIENT_BUFFER_MS, MACHINE_HTTP_CLIENT_MAX_DEADLINE_MS)
+      : effective;
+    const maxPerTargetBudget = isBatch
+      ? Math.min(maxForTool + MACHINE_HTTP_CLIENT_BUFFER_MS, MACHINE_HTTP_CLIENT_MAX_DEADLINE_MS)
+      : maxForTool;
     return Math.min(
-      Math.max(effective * waves + MACHINE_MCP_TIMEOUT_HEADROOM_MS, defaultRequestTimeoutMs),
-      maxForTool * waves + MACHINE_MCP_TIMEOUT_HEADROOM_MS,
+      Math.max(perTargetBudget * waves + MACHINE_MCP_TIMEOUT_HEADROOM_MS, defaultRequestTimeoutMs),
+      maxPerTargetBudget * waves + MACHINE_MCP_TIMEOUT_HEADROOM_MS,
     );
   }
   return undefined;
@@ -466,17 +475,32 @@ function installMemoryMcpResourceGuard(
 ): void {
   const original = server.registerTool.bind(server);
   server.registerTool = ((name: string, config: unknown, callback: (...args: unknown[]) => unknown) => {
-    const guarded = async (...args: unknown[]) => guard.run(name, async () => {
-      if (isIncognitoSessionName(caller.sessionName)) return { isError: true, content: [{ type: 'text', text: SESSION_INCOGNITO_MEMORY_DISABLED }] };
-      const lease = daemonAdmissionEnabled && DAEMON_ADMISSION_ACCOUNTED_TOOLS.has(name)
-        ? await observeDaemonTaskAdmission(name, caller, daemonAdmissionOwner)
-        : null;
-      try {
-        return await callback(...args);
-      } finally {
-        await releaseDaemonTaskAdmission(caller, daemonAdmissionOwner, lease);
-      }
-    }, await resolveOperationGuardTimeoutMs(name, args, guard.requestTimeoutMs));
+    const hasInputSchema = Boolean(
+      config
+      && typeof config === 'object'
+      && 'inputSchema' in config
+      && (config as { inputSchema?: unknown }).inputSchema !== undefined,
+    );
+    const guarded = async (...args: unknown[]) => {
+      const extraIndex = hasInputSchema ? 1 : 0;
+      const rawExtra = args[extraIndex] && typeof args[extraIndex] === 'object' && !Array.isArray(args[extraIndex])
+        ? (args[extraIndex] as Record<string, unknown>)
+        : undefined;
+      const parentSignal = rawExtra?.signal instanceof AbortSignal ? rawExtra.signal : undefined;
+      return guard.run(name, async (guardSignal) => {
+        if (isIncognitoSessionName(caller.sessionName)) return { isError: true, content: [{ type: 'text', text: SESSION_INCOGNITO_MEMORY_DISABLED }] };
+        const lease = daemonAdmissionEnabled && DAEMON_ADMISSION_ACCOUNTED_TOOLS.has(name)
+          ? await observeDaemonTaskAdmission(name, caller, daemonAdmissionOwner)
+          : null;
+        const nextExtra = { ...(rawExtra ?? {}), signal: guardSignal };
+        const nextArgs = hasInputSchema ? [args[0], nextExtra] : [nextExtra];
+        try {
+          return await callback(...nextArgs);
+        } finally {
+          await releaseDaemonTaskAdmission(caller, daemonAdmissionOwner, lease);
+        }
+      }, await resolveOperationGuardTimeoutMs(name, args, guard.requestTimeoutMs), parentSignal);
+    };
     return original(
       name,
       config as Parameters<typeof original>[1],

@@ -125,8 +125,11 @@ export const COMPUTER_USE_RECIPE_TOOLS = ['action_batch', 'browser_batch'] as co
 export type ComputerUseRecipeToolName = (typeof COMPUTER_USE_RECIPE_TOOLS)[number];
 export const COMPUTER_USE_RECIPE_TARGET_OSES = ['macos', 'windows', 'linux', 'any'] as const;
 export type ComputerUseRecipeTargetOs = (typeof COMPUTER_USE_RECIPE_TARGET_OSES)[number];
+export const COMPUTER_USE_STATE_DEFAULT_MAX_NODES = 200 as const;
 export const COMPUTER_USE_STATE_MAX_NODES = 1_500 as const;
+export const COMPUTER_USE_STATE_DEFAULT_MAX_DEPTH = 20 as const;
 export const COMPUTER_USE_STATE_MAX_DEPTH = 80 as const;
+export const COMPUTER_USE_BROWSER_SNAPSHOT_DEFAULT_MAX_NODES = 80 as const;
 export const COMPUTER_USE_IMAGE_FORMATS = ['jpeg', 'png', 'webp'] as const;
 export const COMPUTER_USE_IMAGE_QUALITY_MIN = 1 as const;
 export const COMPUTER_USE_IMAGE_QUALITY_MAX = 100 as const;
@@ -693,7 +696,7 @@ export function computerUseDocs(topic: ComputerUseDocTopic): string {
         `computer_use_call multi-machine batching: omit machine and pass machines=[...] (1..${COMPUTER_USE_MULTI_MACHINE_MAX_TARGETS} canonical targets, deduplicated), maxConcurrency (1..${COMPUTER_USE_MULTI_MACHINE_MAX_CONCURRENCY}, default ${COMPUTER_USE_MULTI_MACHINE_DEFAULT_CONCURRENCY}), and continueOnError (default true; false skips queued unstarted machines after any non-completed machine result). Each machine goes through the full single-machine ACL/authority/timeout pipeline.`,
         `action_batch: fail-closed desktop batch (1..${COMPUTER_USE_ACTION_BATCH_MAX_STEPS} steps). Allowed step tools: ${COMPUTER_USE_ACTION_BATCH_ALLOWED_STEP_TOOLS.join(', ')} (sleep ms=${COMPUTER_USE_BATCH_SLEEP_MIN_MS}..${COMPUTER_USE_BATCH_SLEEP_MAX_MS}; shell_session1 and nested batches forbidden). Checks stopOnWindowChange (default true) and optional expectedApp/expectedWindowTitle before every step and aborts remaining steps immediately on window change or failure, returning stoppedEarly/stopReason/completedSteps/failedStepIndex plus trailing native AX/UIA elements and (for "snapshot") compressed screenshot when returnStateAfter="app_state" (default) or "snapshot" (or "none").`,
         'Arguments are open-computer-use-compatible. Call accessibility_tree or get_app_state first to find app ids and element indexes; only displayed element indexes are safe to reuse. If a target was omitted, narrow the app/window or increase maxNodes and refresh state. Pure coordinate click may skip state and uses a Windows fast path when possible.',
-        'Single-step desktop actions omit screenshots and full UI state by default (returnStateAfter="none") for low-latency control. Pass arguments.returnStateAfter="app_state"|"snapshot" (or includeState=true / includeImage=true; optional imageFormat=jpeg|webp|png, imageQuality=1..100, imageMaxWidth=320..3840) to return the post-action state in the same response.',
+        'Single-step desktop actions omit screenshots and full UI state by default (returnStateAfter="none") for low-latency control. Pass arguments.returnStateAfter="app_state"|"snapshot" (or includeState=true / includeImage=true; optional imageFormat=jpeg|webp|png, imageQuality=1..100, imageMaxWidth=320..3840) to return the post-action state in the same response. Desktop codecs support jpeg/png natively (webp falls back to image/jpeg with truncated=true and real mimeType=image/jpeg).',
         `GUI and browser methods keep the ${COMPUTER_USE_MIN_TIMEOUT_MS.toLocaleString('en-US')}..${COMPUTER_USE_MAX_TIMEOUT_MS.toLocaleString('en-US')} ms timeout range; only shell_session1 permits up to ${COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS.toLocaleString('en-US')} ms (defaults to ${COMPUTER_USE_SHELL_SESSION1_DEFAULT_TIMEOUT_MS.toLocaleString('en-US')} ms).`,
         `exec_remote accepts timeoutMs=${REMOTE_EXEC_MIN_TIMEOUT_MS}..${REMOTE_EXEC_MAX_TIMEOUT_MS} ms and rejects the unknown timeout field. Also self-limit the command inside command with the target shell/platform timeout facility (for example GNU timeout 30s command).`,
       ].join('\n');
@@ -709,7 +712,7 @@ export function computerUseDocs(topic: ComputerUseDocTopic): string {
         'The daemon-managed endpoint listens on 127.0.0.1 only. Coordinate MCP browser calls and external scripts so they do not race, and do not terminate the shared browser until the task is finished.',
         'Selectors are CSS selectors first. For click/fill/wait, the text argument performs visible-text matching; selector falls back to visible-text matching when CSS finds nothing or is invalid, including a text= prefix. Prefer stable CSS selectors. Failures are classified as invalid_selector, element_not_found, or page_exception with a bounded real cause.',
         'Linux without DISPLAY/WAYLAND defaults to headless and uses no-sandbox/dev-shm-safe flags unless noSandbox=false is passed.',
-        'browser_open, browser_navigate, and browser_snapshot return url/title, bounded visible text, and common links/buttons/inputs. Pass includeImage=true only when visual evidence is needed; the optional viewport screenshot is delivered as model-visible image content.',
+        'browser_open, browser_navigate, and browser_snapshot return url/title, bounded visible text, and common links/buttons/inputs (optional maxNodes=1..1500 default 80, optional maxDepth=1..80 DOM depth from body; marks truncated when omitted). Pass includeImage=true only when visual evidence is needed (browser CDP supports jpeg/png/webp natively); the optional viewport screenshot is delivered as model-visible image content.',
         'Search fallback: Bing /search?q=<keywords>; then Google or DuckDuckGo.',
         'browser_evaluate runs JavaScript in the page, not a shell. Use it for read-only inspection by default; ask before submitting forms, purchases, destructive actions, or externally visible changes.',
       ].join('\n');

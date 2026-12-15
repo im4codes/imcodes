@@ -7,11 +7,16 @@ import { basename, dirname, isAbsolute, join, relative, resolve, win32 as pathWi
 import WebSocket from 'ws';
 import { attachPipeStdinErrorHandler } from '../util/child-stdin.js';
 import {
+  COMPUTER_USE_BROWSER_SNAPSHOT_DEFAULT_MAX_NODES,
   COMPUTER_USE_DRAG_DURATION_MAX_MS,
   COMPUTER_USE_DRAG_DURATION_MIN_MS,
   COMPUTER_USE_BROWSER_WAIT_DEFAULT_MS,
   COMPUTER_USE_BROWSER_WAIT_MAX_MS,
   COMPUTER_USE_BROWSER_WAIT_MIN_MS,
+  COMPUTER_USE_IMAGE_MAX_WIDTH_MAX,
+  COMPUTER_USE_IMAGE_MAX_WIDTH_MIN,
+  COMPUTER_USE_IMAGE_QUALITY_MAX,
+  COMPUTER_USE_IMAGE_QUALITY_MIN,
   COMPUTER_USE_MAX_ERROR_BYTES,
   COMPUTER_USE_MAX_TIMEOUT_MS,
   COMPUTER_USE_MAX_TEXT_BYTES,
@@ -19,6 +24,9 @@ import {
   COMPUTER_USE_MAX_ARGUMENT_BYTES,
   COMPUTER_USE_MIN_TIMEOUT_MS,
   COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
+  COMPUTER_USE_STATE_DEFAULT_MAX_NODES,
+  COMPUTER_USE_STATE_MAX_DEPTH,
+  COMPUTER_USE_STATE_MAX_NODES,
   computerUseDefaultTimeoutMs,
   computerUseMaxTimeoutMs,
   validateComputerUseArguments,
@@ -56,10 +64,7 @@ export const WINDOWS_DEFAULT_OCU_DIR = 'C:\\ProgramData\\imcodes-node\\computer-
 const WINDOWS_DEFAULT_OCU_EXE = `${WINDOWS_DEFAULT_OCU_DIR}\\open-computer-use.exe`;
 const SHELL_SESSION1_OUTPUT_MAX_BYTES = 96 * 1024;
 const OPEN_COMPUTER_USE_STDOUT_MAX_BYTES = 24 * 1024 * 1024;
-const COMPUTER_USE_STATE_DEFAULT_MAX_NODES = 200;
-const COMPUTER_USE_STATE_MAX_NODES = 1_500;
 const COMPUTER_USE_STATE_DEFAULT_MAX_DEPTH = 64;
-const COMPUTER_USE_STATE_MAX_DEPTH = 80;
 const COMPUTER_USE_STATE_MAX_TEXT_BYTES = 48 * 1024;
 const OPEN_COMPUTER_USE_BINARY = process.platform === 'win32' ? 'open-computer-use.exe' : 'open-computer-use';
 const MACOS_OPEN_COMPUTER_USE_APP_EXECUTABLE = join(
@@ -315,6 +320,7 @@ interface ComputerUseReturnOptions {
   includeImage: boolean;
   includeState: boolean;
   imageFormat: 'jpeg' | 'png' | 'webp';
+  explicitImageFormat?: 'jpeg' | 'png' | 'webp';
   imageQuality: number;
   imageMaxWidth: number;
 }
@@ -351,15 +357,17 @@ function parseReturnOptions(tool: string, args: Record<string, unknown> | null):
   const quality = args?.imageQuality;
   const maxWidth = args?.imageMaxWidth;
   const returnStateAfter = typeof args?.returnStateAfter === 'string' ? args.returnStateAfter : 'none';
+  const explicitImageFormat = format === 'png' || format === 'webp' || format === 'jpeg' ? format : undefined;
   return {
     includeImage: args?.includeImage === true || returnStateAfter === 'snapshot',
     includeState: args?.includeState === true || returnStateAfter !== 'none' || !isActionTool(tool),
-    imageFormat: format === 'png' || format === 'webp' || format === 'jpeg' ? format : 'jpeg',
+    imageFormat: explicitImageFormat ?? 'jpeg',
+    ...(explicitImageFormat ? { explicitImageFormat } : {}),
     imageQuality: typeof quality === 'number' && Number.isFinite(quality)
-      ? Math.min(Math.max(Math.round(quality), 1), 100)
+      ? Math.min(Math.max(Math.round(quality), COMPUTER_USE_IMAGE_QUALITY_MIN), COMPUTER_USE_IMAGE_QUALITY_MAX)
       : 60,
     imageMaxWidth: typeof maxWidth === 'number' && Number.isFinite(maxWidth)
-      ? Math.min(Math.max(Math.round(maxWidth), 320), 3840)
+      ? Math.min(Math.max(Math.round(maxWidth), COMPUTER_USE_IMAGE_MAX_WIDTH_MIN), COMPUTER_USE_IMAGE_MAX_WIDTH_MAX)
       : 1280,
   };
 }
@@ -736,39 +744,68 @@ function isActionTool(tool: string): tool is Exclude<ComputerUseToolName, 'list_
 
 type ExecOutcome = { stdout: string; stderr: string; timedOut: boolean; error?: string };
 
-function execFileBounded(file: string, args: string[], timeoutMs: number, env?: NodeJS.ProcessEnv): Promise<ExecOutcome> {
+function execFileBounded(
+  file: string,
+  args: string[],
+  timeoutMs: number,
+  env?: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+): Promise<ExecOutcome> {
+  if (signal?.aborted) {
+    return Promise.resolve({ stdout: '', stderr: '', timedOut: true, error: 'aborted' });
+  }
   return new Promise((resolve) => {
     execFile(file, args, {
-      timeout: timeoutMs,
+      timeout: Math.max(1, timeoutMs),
       maxBuffer: OPEN_COMPUTER_USE_STDOUT_MAX_BYTES,
       windowsHide: true,
       encoding: 'utf8',
+      ...(signal ? { signal } : {}),
       ...(env ? { env } : {}),
     }, (error, stdout, stderr) => {
       const anyErr = error as NodeJS.ErrnoException & { killed?: boolean; signal?: string } | null;
       resolve({
         stdout: typeof stdout === 'string' ? stdout : String(stdout ?? ''),
         stderr: typeof stderr === 'string' ? stderr : String(stderr ?? ''),
-        timedOut: Boolean(anyErr?.killed || anyErr?.signal === 'SIGTERM'),
+        timedOut: Boolean(anyErr?.killed || anyErr?.signal === 'SIGTERM' || anyErr?.name === 'AbortError'),
         ...(anyErr ? { error: anyErr.message } : {}),
       });
     });
   });
 }
 
+function remainingStepTimeoutMs(deadlineMs?: number, signal?: AbortSignal): number {
+  if (signal?.aborted) return 0;
+  if (deadlineMs === undefined) return 10_000;
+  return Math.min(Math.max(deadlineMs - Date.now(), 0), 10_000);
+}
+
 async function compressImageBase64WithMacSips(
   data: string,
   options: ComputerUseReturnOptions,
-): Promise<{ data: string; mimeType: string; truncated: boolean }> {
+  ctx?: { deadlineMs?: number; signal?: AbortSignal },
+): Promise<{ data: string; mimeType: string; truncated: boolean; abortedOrTimedOut?: boolean }> {
   const scratchDir = await mkdtemp(join(tmpdir(), 'imcodes-ocu-img-'));
   try {
+    const step0 = remainingStepTimeoutMs(ctx?.deadlineMs, ctx?.signal);
+    if (step0 <= 0) {
+      return { data: '', mimeType: 'image/jpeg', truncated: true, abortedOrTimedOut: true };
+    }
     const inputPath = join(scratchDir, 'in.png');
     await writeFile(inputPath, Buffer.from(data, 'base64'));
-    const widthProbe = await execFileBounded('/usr/bin/sips', ['-g', 'pixelWidth', inputPath], 10_000);
+    const probeTimeout = remainingStepTimeoutMs(ctx?.deadlineMs, ctx?.signal);
+    if (probeTimeout <= 0) {
+      return { data: '', mimeType: 'image/jpeg', truncated: true, abortedOrTimedOut: true };
+    }
+    const widthProbe = await execFileBounded('/usr/bin/sips', ['-g', 'pixelWidth', inputPath], probeTimeout, undefined, ctx?.signal);
+    if (widthProbe.timedOut) {
+      return { data: '', mimeType: 'image/jpeg', truncated: true, abortedOrTimedOut: true };
+    }
     const widthMatch = /pixelWidth:\s*(\d+)/u.exec(widthProbe.stdout);
     const currentWidth = widthMatch ? Number(widthMatch[1]) : undefined;
 
     const targetFmt = options.imageFormat === 'png' ? 'png' : 'jpeg';
+    const webpDegraded = options.imageFormat === 'webp';
     const attempts: Array<{ fmt: 'jpeg' | 'png'; quality: number; maxWidth: number }> = targetFmt === 'png'
       ? [
           { fmt: 'png', quality: options.imageQuality, maxWidth: options.imageMaxWidth },
@@ -779,8 +816,12 @@ async function compressImageBase64WithMacSips(
           { fmt: 'jpeg', quality: Math.min(options.imageQuality, 40), maxWidth: Math.min(options.imageMaxWidth, 960) },
         ];
 
-    let usedFallback = false;
+    let usedFallback = webpDegraded;
     for (const attempt of attempts) {
+      const attemptTimeout = remainingStepTimeoutMs(ctx?.deadlineMs, ctx?.signal);
+      if (attemptTimeout <= 0) {
+        return { data: '', mimeType: 'image/jpeg', truncated: true, abortedOrTimedOut: true };
+      }
       const outputPath = join(scratchDir, `out.${attempt.fmt === 'png' ? 'png' : 'jpg'}`);
       const sipsArgs: string[] = ['-s', 'format', attempt.fmt];
       if (attempt.fmt === 'jpeg') {
@@ -790,7 +831,10 @@ async function compressImageBase64WithMacSips(
         sipsArgs.push('--resampleWidth', String(attempt.maxWidth));
       }
       sipsArgs.push(inputPath, '--out', outputPath);
-      const runOut = await execFileBounded('/usr/bin/sips', sipsArgs, 10_000);
+      const runOut = await execFileBounded('/usr/bin/sips', sipsArgs, attemptTimeout, undefined, ctx?.signal);
+      if (runOut.timedOut) {
+        return { data: '', mimeType: 'image/jpeg', truncated: true, abortedOrTimedOut: true };
+      }
       if (runOut.error) {
         usedFallback = true;
         continue;
@@ -811,16 +855,31 @@ async function compressImageBase64WithMacSips(
   }
 }
 
-async function compressImageBase64(data: string, options: ComputerUseReturnOptions): Promise<{ data: string; mimeType: string; truncated: boolean }> {
+async function compressImageBase64(
+  data: string,
+  options: ComputerUseReturnOptions,
+  ctx?: { deadlineMs?: number; signal?: AbortSignal },
+): Promise<{ data: string; mimeType: string; truncated: boolean }> {
   if (process.platform === 'win32') {
-    const compressed = await compressImageBase64WithWindowsDrawing(data, options).catch(() => null);
-    if (compressed) return compressed;
+    const compressed = await compressImageBase64WithWindowsDrawing(data, options, ctx).catch(() => null);
+    if (compressed) {
+      return { data: compressed.data, mimeType: compressed.mimeType, truncated: compressed.truncated };
+    }
+    if (ctx?.signal?.aborted || (ctx?.deadlineMs !== undefined && ctx.deadlineMs - Date.now() <= 0)) {
+      return { data: '', mimeType: 'image/png', truncated: true };
+    }
   } else if (process.platform === 'darwin') {
-    const compressed = await compressImageBase64WithMacSips(data, options).catch(() => null);
-    if (compressed) return compressed;
+    const compressed = await compressImageBase64WithMacSips(data, options, ctx).catch(() => null);
+    if (compressed) {
+      return { data: compressed.data, mimeType: compressed.mimeType, truncated: compressed.truncated };
+    }
+    if (ctx?.signal?.aborted || (ctx?.deadlineMs !== undefined && ctx.deadlineMs - Date.now() <= 0)) {
+      return { data: '', mimeType: 'image/png', truncated: true };
+    }
   }
   if (utf8Bytes(data) <= COMPUTER_USE_MAX_IMAGE_BASE64_BYTES) {
-    return { data, mimeType: 'image/png', truncated: false };
+    const degradedFormat = options.explicitImageFormat !== undefined && options.explicitImageFormat !== 'png';
+    return { data, mimeType: 'image/png', truncated: degradedFormat };
   }
   return { data: '', mimeType: 'image/png', truncated: true };
 }
@@ -1086,12 +1145,21 @@ function runFastWindowsCoordinatePointerAction(tool: 'click' | 'drag', args: Rec
 function compressImageBase64WithWindowsDrawing(
   data: string,
   options: ComputerUseReturnOptions,
+  ctx?: { deadlineMs?: number; signal?: AbortSignal },
+  spawnImpl: typeof spawn = spawn,
 ): Promise<{ data: string; mimeType: string; truncated: boolean }> {
+  const stepTimeout = remainingStepTimeoutMs(ctx?.deadlineMs, ctx?.signal);
+  if (stepTimeout <= 0) {
+    return Promise.resolve({ data: '', mimeType: 'image/jpeg', truncated: true });
+  }
+  const requestedWebp = options.imageFormat === 'webp';
+  const targetFmt = options.imageFormat === 'png' ? 'png' : 'jpeg';
   const payload = JSON.stringify({
     data,
-    format: options.imageFormat === 'png' ? 'png' : 'jpeg',
+    format: targetFmt,
     quality: options.imageQuality,
     maxWidth: options.imageMaxWidth,
+    maxB64Bytes: COMPUTER_USE_MAX_IMAGE_BASE64_BYTES,
   });
   const script = String.raw`
 $ErrorActionPreference = 'Stop'
@@ -1100,30 +1168,60 @@ $payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $bytes = [Convert]::FromBase64String([string]$payload.data)
 $srcStream = [System.IO.MemoryStream]::new($bytes)
 $src = [System.Drawing.Image]::FromStream($srcStream)
-$scale = [Math]::Min(1.0, [double]$payload.maxWidth / [double]$src.Width)
-$w = [Math]::Max(1, [int][Math]::Round($src.Width * $scale))
-$h = [Math]::Max(1, [int][Math]::Round($src.Height * $scale))
-$bmp = [System.Drawing.Bitmap]::new($w, $h)
-$g = [System.Drawing.Graphics]::FromImage($bmp)
-$g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-$g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
-$g.DrawImage($src, 0, 0, $w, $h)
-$out = [System.IO.MemoryStream]::new()
-if ([string]$payload.format -eq 'png') {
-  $mime = 'image/png'
-  $bmp.Save($out, [System.Drawing.Imaging.ImageFormat]::Png)
-} else {
-  $mime = 'image/jpeg'
-  $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
-  $encParams = [System.Drawing.Imaging.EncoderParameters]::new(1)
-  $encParams.Param[0] = [System.Drawing.Imaging.EncoderParameter]::new([System.Drawing.Imaging.Encoder]::Quality, [int64]$payload.quality)
-  $bmp.Save($out, $codec, $encParams)
+$encodeAttempt = {
+  param([string]$fmt, [int64]$q, [int]$mw)
+  $scale = [Math]::Min(1.0, [double]$mw / [double]$src.Width)
+  $w = [Math]::Max(1, [int][Math]::Round($src.Width * $scale))
+  $h = [Math]::Max(1, [int][Math]::Round($src.Height * $scale))
+  $bmp = [System.Drawing.Bitmap]::new($w, $h)
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+  $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+  $g.DrawImage($src, 0, 0, $w, $h)
+  $out = [System.IO.MemoryStream]::new()
+  if ($fmt -eq 'png') {
+    $m = 'image/png'
+    $bmp.Save($out, [System.Drawing.Imaging.ImageFormat]::Png)
+  } else {
+    $m = 'image/jpeg'
+    $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
+    $encParams = [System.Drawing.Imaging.EncoderParameters]::new(1)
+    $encParams.Param[0] = [System.Drawing.Imaging.EncoderParameter]::new([System.Drawing.Imaging.Encoder]::Quality, $q)
+    $bmp.Save($out, $codec, $encParams)
+  }
+  $g.Dispose(); $bmp.Dispose()
+  $b64 = [Convert]::ToBase64String($out.ToArray())
+  $out.Dispose()
+  return @{ data = $b64; mimeType = $m }
 }
-$g.Dispose(); $bmp.Dispose(); $src.Dispose(); $srcStream.Dispose()
-[pscustomobject]@{ data = [Convert]::ToBase64String($out.ToArray()); mimeType = $mime } | ConvertTo-Json -Compress
+try {
+  $attempts = if ([string]$payload.format -eq 'png') {
+    @(
+      @{ fmt = 'png'; q = [int64]$payload.quality; mw = [int]$payload.maxWidth },
+      @{ fmt = 'jpeg'; q = [int64]45; mw = [Math]::Min([int]$payload.maxWidth, 1280) }
+    )
+  } else {
+    @(
+      @{ fmt = 'jpeg'; q = [int64]$payload.quality; mw = [int]$payload.maxWidth },
+      @{ fmt = 'jpeg'; q = [Math]::Min([int64]$payload.quality, 40); mw = [Math]::Min([int]$payload.maxWidth, 960) }
+    )
+  }
+  $usedFallback = $false
+  foreach ($a in $attempts) {
+    $res = & $encodeAttempt $a.fmt $a.q $a.mw
+    if ($res.data.Length -le [int]$payload.maxB64Bytes) {
+      [pscustomobject]@{ data = $res.data; mimeType = $res.mimeType; usedFallback = $usedFallback } | ConvertTo-Json -Compress
+      exit 0
+    }
+    $usedFallback = $true
+  }
+  [pscustomobject]@{ data = ''; mimeType = 'image/jpeg'; usedFallback = $true } | ConvertTo-Json -Compress
+} finally {
+  $src.Dispose(); $srcStream.Dispose()
+}
 `;
   return new Promise((resolve, reject) => {
-    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], {
+    const child = spawnImpl('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -1131,23 +1229,34 @@ $g.Dispose(); $bmp.Dispose(); $src.Dispose(); $srcStream.Dispose()
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let stdoutBytes = 0;
-    const maxStdout = COMPUTER_USE_MAX_IMAGE_BASE64_BYTES + 4096;
+    const maxStdout = COMPUTER_USE_MAX_IMAGE_BASE64_BYTES + 8192;
+    const cleanupListeners = () => {
+      clearTimeout(timer);
+      if (ctx?.signal) ctx.signal.removeEventListener('abort', onAbort);
+    };
     const finishResolve = (value: { data: string; mimeType: string; truncated: boolean }) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanupListeners();
       resolve(value);
     };
     const finishReject = (err: Error) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanupListeners();
       reject(err);
     };
+    const onAbort = () => {
+      try { child.kill?.(); } catch { /* ignore */ }
+      finishReject(new Error('image_compress_aborted'));
+    };
+    if (ctx?.signal) {
+      ctx.signal.addEventListener('abort', onAbort, { once: true });
+    }
     const timer = setTimeout(() => {
-      child.kill();
+      try { child.kill?.(); } catch { /* ignore */ }
       finishReject(new Error('image_compress_timeout'));
-    }, 10_000);
+    }, stepTimeout);
     timer.unref?.();
     child.stdout.on('data', (chunk: Buffer) => {
       stdoutBytes += chunk.byteLength;
@@ -1162,11 +1271,26 @@ $g.Dispose(); $bmp.Dispose(); $src.Dispose(); $srcStream.Dispose()
         finishReject(new Error(Buffer.concat(stderrChunks).toString('utf8') || `image_compress_exit_${code}`));
         return;
       }
+      if (stdoutBytes > maxStdout) {
+        finishResolve({ data: '', mimeType: 'image/jpeg', truncated: true });
+        return;
+      }
       try {
-        const parsed = JSON.parse(Buffer.concat(stdoutChunks).toString('utf8')) as { data?: unknown; mimeType?: unknown };
+        const parsed = JSON.parse(Buffer.concat(stdoutChunks).toString('utf8')) as {
+          data?: unknown;
+          mimeType?: unknown;
+          usedFallback?: unknown;
+        };
         if (typeof parsed.data !== 'string' || typeof parsed.mimeType !== 'string') throw new Error('invalid_image_compress_output');
-        const cut = truncateUtf8(parsed.data, COMPUTER_USE_MAX_IMAGE_BASE64_BYTES);
-        finishResolve({ data: cut.value, mimeType: parsed.mimeType, truncated: cut.truncated || stdoutBytes > maxStdout });
+        if (utf8Bytes(parsed.data) > COMPUTER_USE_MAX_IMAGE_BASE64_BYTES) {
+          finishResolve({ data: '', mimeType: parsed.mimeType, truncated: true });
+          return;
+        }
+        finishResolve({
+          data: parsed.data,
+          mimeType: parsed.mimeType,
+          truncated: parsed.data.length === 0 || Boolean(parsed.usedFallback) || requestedWebp,
+        });
       } catch (error) {
         finishReject(error instanceof Error ? error : new Error(String(error)));
       }
@@ -1177,6 +1301,19 @@ $g.Dispose(); $bmp.Dispose(); $src.Dispose(); $srcStream.Dispose()
     });
     child.stdin.end(payload);
   });
+}
+
+export async function compressImageBase64WithWindowsDrawingForTest(
+  data: string,
+  args: Record<string, unknown> | null,
+  ctx?: { deadlineMs?: number; signal?: AbortSignal; spawnImpl?: typeof spawn },
+): Promise<{ data: string; mimeType: string; truncated: boolean }> {
+  return compressImageBase64WithWindowsDrawing(
+    data,
+    parseReturnOptions('get_app_state', args),
+    ctx,
+    ctx?.spawnImpl ?? spawn,
+  );
 }
 
 export function boundComputerUseStateTextForTest(
@@ -1219,6 +1356,7 @@ async function normalizeContent(
   raw: unknown,
   options: ComputerUseReturnOptions,
   stateArgs?: Record<string, unknown>,
+  ctx?: { deadlineMs?: number; signal?: AbortSignal },
 ): Promise<{ content: ComputerUseContentItem[]; truncated: boolean }> {
   const contentRaw = raw && typeof raw === 'object' && !Array.isArray(raw)
     ? (raw as { content?: unknown }).content
@@ -1256,7 +1394,7 @@ async function normalizeContent(
     }
     if (record.type === 'image' && typeof record.data === 'string') {
       if (!options.includeImage) continue;
-      const image = await compressImageBase64(record.data, options);
+      const image = await compressImageBase64(record.data, options, ctx);
       truncated ||= image.truncated;
       if (image.data) {
         content.push({ type: 'image', data: image.data, mimeType: image.mimeType });
@@ -1270,6 +1408,7 @@ export async function normalizeOpenComputerUseParsedResult(
   tool: string,
   args: Record<string, unknown> | null,
   parsed: unknown,
+  ctx?: { deadlineMs?: number; signal?: AbortSignal },
 ): Promise<{ content: ComputerUseContentItem[]; truncated: boolean; isError: boolean }> {
   const returnOptions = parseReturnOptions(tool, args);
   const isError = Boolean(parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (parsed as { isError?: unknown }).isError);
@@ -1283,6 +1422,7 @@ export async function normalizeOpenComputerUseParsedResult(
     parsed,
     { ...returnOptions, includeState: returnOptions.includeState || isError },
     stateArgs,
+    ctx,
   );
   if (!isError && isActionTool(tool) && !returnOptions.includeState) {
     return { content: [{ type: 'text', text: `${tool} completed` }, ...content], truncated, isError };
@@ -3092,8 +3232,30 @@ class BrowserUseController {
     const textLimit = typeof textLimitRaw === 'number' && Number.isFinite(textLimitRaw)
       ? Math.min(Math.max(Math.round(textLimitRaw), 1_000), COMPUTER_USE_MAX_TEXT_BYTES)
       : 32_000;
+    const maxNodes = typeof args.maxNodes === 'number' && Number.isInteger(args.maxNodes)
+      ? boundedInteger(args.maxNodes, COMPUTER_USE_BROWSER_SNAPSHOT_DEFAULT_MAX_NODES, COMPUTER_USE_STATE_MAX_NODES)
+      : COMPUTER_USE_BROWSER_SNAPSHOT_DEFAULT_MAX_NODES;
+    const maxDepth = typeof args.maxDepth === 'number' && Number.isInteger(args.maxDepth)
+      ? boundedInteger(args.maxDepth, COMPUTER_USE_STATE_MAX_DEPTH, COMPUTER_USE_STATE_MAX_DEPTH)
+      : null;
     const result = await this.evalInPage(client, `(() => {
-      const elements = Array.from(document.querySelectorAll('a,button,input,textarea,select,[role="button"],[role="link"]')).slice(0, 80).map((el) => ({
+      const root = document.body || document.documentElement;
+      const depthOf = (el) => {
+        let d = 0;
+        let cur = el;
+        while (cur && cur !== root && cur.parentElement) {
+          d += 1;
+          cur = cur.parentElement;
+        }
+        return d;
+      };
+      const rawMatched = Array.from(document.querySelectorAll('a,button,input,textarea,select,[role="button"],[role="link"]'));
+      const maxDepthLimit = ${maxDepth === null ? 'null' : String(maxDepth)};
+      const filtered = maxDepthLimit === null ? rawMatched : rawMatched.filter((el) => depthOf(el) <= maxDepthLimit);
+      const depthOmitted = rawMatched.length - filtered.length;
+      const kept = filtered.slice(0, ${maxNodes});
+      const omittedElements = depthOmitted + (filtered.length - kept.length);
+      const elements = kept.map((el) => ({
         tag: el.tagName.toLowerCase(),
         text: (el.innerText || el.textContent || '').trim().slice(0, 160),
         aria: el.getAttribute('aria-label') || '',
@@ -3104,8 +3266,20 @@ class BrowserUseController {
         name: el.getAttribute('name') || '',
         href: el.href || '',
       }));
-      return { url: location.href, title: document.title, visibleText: (document.body?.innerText || '').slice(0, ${textLimit}), elements };
+      return {
+        url: location.href,
+        title: document.title,
+        visibleText: (document.body?.innerText || '').slice(0, ${textLimit}),
+        elements,
+        ...(omittedElements > 0 ? { elementsTruncated: true, omittedElements } : {}),
+      };
     })()`, deadlineMs);
+    const elementsTruncated = Boolean(
+      result
+      && typeof result === 'object'
+      && !Array.isArray(result)
+      && (result as { elementsTruncated?: unknown }).elementsTruncated === true,
+    );
     const output = truncateJsonText(browserSnapshotPayload(result, this.cdpHttpEndpoint));
     const screenshot = await captureBrowserViewport(client, args, deadlineMs, { isAbsoluteDeadline: true });
     return {
@@ -3113,7 +3287,7 @@ class BrowserUseController {
         { type: 'text', text: output.text },
         ...(screenshot.item ? [screenshot.item] : []),
       ],
-      ...(output.truncated || screenshot.truncated ? { truncated: true } : {}),
+      ...(output.truncated || screenshot.truncated || elementsTruncated ? { truncated: true } : {}),
     };
   }
 
@@ -3648,7 +3822,7 @@ async function runActionBatchTool(
           ...argsObject,
           includeState: true,
           ...(returnStateAfter === 'snapshot' ? { includeImage: true } : {}),
-        }, stateRaw);
+        }, stateRaw, { deadlineMs });
         if (!normalizedState.isError) {
           postStateTruncated = normalizedState.truncated;
           postStateContent = normalizedState.content;
@@ -3790,6 +3964,7 @@ export async function runComputerUseTool(request: ComputerUseRequest): Promise<C
               snapshot,
               returnOptions,
               returnOptions.includeState ? argsObject : undefined,
+              { deadlineMs: started + timeoutMs },
             );
             return {
               correlationId: request.correlationId,
@@ -3860,7 +4035,12 @@ export async function runComputerUseTool(request: ComputerUseRequest): Promise<C
       parsed = selectOpenComputerUseResult(parsed);
     }
     const durationMs = Date.now() - started;
-    const normalizedResult = await normalizeOpenComputerUseParsedResult(request.tool, argsObject, parsed);
+    const normalizedResult = await normalizeOpenComputerUseParsedResult(
+      request.tool,
+      argsObject,
+      parsed,
+      { deadlineMs: started + timeoutMs },
+    );
     if (normalizedResult.isError) {
       const text = normalizedResult.content.find((item) => item.type === 'text')?.text ?? 'computer use tool failed';
       const normalized = normalizeError(text, request.tool);
@@ -3902,7 +4082,7 @@ export async function runComputerUseTool(request: ComputerUseRequest): Promise<C
           ...argsObject,
           includeState: true,
           ...(returnStateAfter === 'snapshot' ? { includeImage: true } : {}),
-        }, stateRaw);
+        }, stateRaw, { deadlineMs: started + timeoutMs });
         if (!stateNorm.isError) {
           normalizedResult.content.push(...stateNorm.content);
           normalizedResult.truncated ||= stateNorm.truncated;

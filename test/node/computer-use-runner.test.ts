@@ -16,6 +16,7 @@ import {
   browserSnapshotPayloadForTest,
   boundComputerUseStateTextForTest,
   captureBrowserViewportForTest,
+  compressImageBase64WithWindowsDrawingForTest,
   evaluateBrowserExpressionForTest,
   isFastWindowsCoordinatePointerActionForTest,
   isLinuxSnapBrowserWrapperForTest,
@@ -1828,5 +1829,172 @@ done
     expect(norm.content).toEqual([
       { type: 'text', text: '[0] button One\n[1] button Two\ntruncated: 1 nodes omitted' },
     ]);
+
+    // Explicit jpeg/webp request when running on non-macOS/non-Windows preserves real image/png MIME and sets truncated=true
+    if (process.platform !== 'darwin' && process.platform !== 'win32') {
+      const webpFallback = await normalizeOpenComputerUseParsedResult('get_app_state', { includeImage: true, imageFormat: 'webp' }, {
+        content: [{ type: 'image', data: 'ZmFrZQ==', mimeType: 'image/png' }],
+      });
+      expect(webpFallback.truncated).toBe(true);
+      expect(webpFallback.content).toEqual([{ type: 'image', data: 'ZmFrZQ==', mimeType: 'image/png' }]);
+    }
+  });
+
+  it('rejects oversized Windows transcoder base64 output without truncation corruption, marks webp fallback, and kills timed-out/aborted child', async () => {
+    const { EventEmitter } = await import('node:events');
+    const { PassThrough } = await import('node:stream');
+    const { COMPUTER_USE_MAX_IMAGE_BASE64_BYTES } = await import('../../shared/computer-use.js');
+
+    const spawnMock = (behavior: { stdoutJson?: Record<string, unknown>; hang?: boolean }) => {
+      const killSpy = vi.fn();
+      const fakeSpawn = vi.fn(() => {
+        const child = new EventEmitter() as EventEmitter & {
+          stdin: PassThrough;
+          stdout: PassThrough;
+          stderr: PassThrough;
+          kill: typeof killSpy;
+        };
+        child.stdin = new PassThrough();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.kill = killSpy;
+        if (!behavior.hang) {
+          queueMicrotask(() => {
+            if (behavior.stdoutJson) child.stdout.write(JSON.stringify(behavior.stdoutJson));
+            child.stdout.end();
+            child.stderr.end();
+            child.emit('close', 0);
+          });
+        }
+        return child;
+      });
+      return { fakeSpawn: fakeSpawn as unknown as typeof import('node:child_process').spawn, killSpy };
+    };
+
+    // 1. Oversized successful stdout (2MB + 128) MUST NOT slice base64; drops data and sets truncated=true
+    const oversized = 'B'.repeat(COMPUTER_USE_MAX_IMAGE_BASE64_BYTES + 128);
+    const overMock = spawnMock({ stdoutJson: { data: oversized, mimeType: 'image/jpeg', usedFallback: false } });
+    const overRes = await compressImageBase64WithWindowsDrawingForTest('ZmFrZQ==', { imageFormat: 'jpeg' }, { spawnImpl: overMock.fakeSpawn });
+    expect(overRes).toEqual({ data: '', mimeType: 'image/jpeg', truncated: true });
+
+    // 2. WebP requested -> returns JPEG with real MIME and truncated=true
+    const webpMock = spawnMock({ stdoutJson: { data: 'LzlqLzRB', mimeType: 'image/jpeg', usedFallback: false } });
+    const webpRes = await compressImageBase64WithWindowsDrawingForTest('ZmFrZQ==', { imageFormat: 'webp' }, { spawnImpl: webpMock.fakeSpawn });
+    expect(webpRes).toEqual({ data: 'LzlqLzRB', mimeType: 'image/jpeg', truncated: true });
+
+    // 3. Deadline expiration + AbortSignal both kill spawned child cleanly
+    const hangDeadline = spawnMock({ hang: true });
+    await expect(compressImageBase64WithWindowsDrawingForTest('ZmFrZQ==', { imageFormat: 'jpeg' }, {
+      deadlineMs: Date.now() + 25,
+      spawnImpl: hangDeadline.fakeSpawn,
+    })).rejects.toThrow('image_compress_timeout');
+    expect(hangDeadline.killSpy).toHaveBeenCalledTimes(1);
+
+    const ac = new AbortController();
+    const hangAbort = spawnMock({ hang: true });
+    const pendingAbort = compressImageBase64WithWindowsDrawingForTest('ZmFrZQ==', { imageFormat: 'jpeg' }, {
+      deadlineMs: Date.now() + 5_000,
+      signal: ac.signal,
+      spawnImpl: hangAbort.fakeSpawn,
+    });
+    ac.abort();
+    await expect(pendingAbort).rejects.toThrow('image_compress_aborted');
+    expect(hangAbort.killSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('enforces browser_snapshot maxNodes and maxDepth DOM bounds and preserves default untruncated behavior', async () => {
+    const http = await import('node:http');
+    const vm = await import('node:vm');
+    const { WebSocketServer } = await import('ws');
+    const { runComputerUseTool } = await import('../../src/node/computer-use-runner.js');
+
+    const mkEl = (tag: string, id: string, parent: unknown) => ({
+      tagName: tag.toUpperCase(),
+      innerText: id,
+      textContent: id,
+      id,
+      href: '',
+      parentElement: parent,
+      getAttribute: () => '',
+    });
+    const body: Record<string, unknown> = { innerText: 'Nested Page', parentElement: null };
+    const div1 = { parentElement: body };
+    const div2 = { parentElement: div1 };
+    const btnShallow = mkEl('button', 'shallow-1', body); // depth 1
+    const btnMid = mkEl('button', 'mid-2', div1);        // depth 2
+    const btnDeep = mkEl('button', 'deep-3', div2);      // depth 3
+    const fakeDocument = {
+      title: 'DepthTest',
+      body,
+      documentElement: body,
+      querySelectorAll: () => [btnShallow, btnMid, btnDeep],
+    };
+
+    const server = http.createServer((req, res) => {
+      if (req.url === '/json/version') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ 'User-Agent': 'HeadlessChrome/130.0.0.0' }));
+        return;
+      }
+      if (req.url?.startsWith('/json/new')) {
+        const addr = server.address() as { port: number };
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${addr.port}/devtools/page/p_dom` }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const wss = new WebSocketServer({ server });
+    wss.on('connection', (ws) => {
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(String(raw)) as { id: number; method: string; params?: { expression?: string } };
+        if (msg.method === 'Runtime.evaluate') {
+          const expr = msg.params?.expression ?? '';
+          const value = expr.includes('querySelectorAll')
+            ? vm.runInNewContext(expr, { document: fakeDocument, location: { href: 'https://dom.test/' } })
+            : 'Mozilla/5.0 Chrome/130.0.0.0';
+          ws.send(JSON.stringify({ id: msg.id, result: { result: { value } } }));
+          return;
+        }
+        ws.send(JSON.stringify({ id: msg.id, result: {} }));
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    const addr = server.address() as { port: number };
+    const httpBase = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      await runComputerUseTool({ correlationId: 'corr_dom_open', tool: 'browser_open', arguments: { url: 'https://dom.test/', cdpEndpoint: httpBase }, timeoutMs: 3000 });
+
+      // Default (omitted): keeps all 3 elements, no truncation marker
+      const defSnap = await runComputerUseTool({ correlationId: 'corr_dom_def', tool: 'browser_snapshot', arguments: {}, timeoutMs: 3000 });
+      expect(defSnap.ok).toBe(true);
+      expect(defSnap.truncated).toBeUndefined();
+      const defJson = JSON.parse(defSnap.content[0]!.text!);
+      expect(defJson.elements.map((e: { id: string }) => e.id)).toEqual(['shallow-1', 'mid-2', 'deep-3']);
+      expect(defJson.elementsTruncated).toBeUndefined();
+
+      // maxNodes=1: returns 1 element and sets truncated=true + omittedElements=2
+      const nodeCap = await runComputerUseTool({ correlationId: 'corr_dom_nodes', tool: 'browser_snapshot', arguments: { maxNodes: 1 }, timeoutMs: 3000 });
+      expect(nodeCap.ok).toBe(true);
+      expect(nodeCap.truncated).toBe(true);
+      const nodeJson = JSON.parse(nodeCap.content[0]!.text!);
+      expect(nodeJson.elements.map((e: { id: string }) => e.id)).toEqual(['shallow-1']);
+      expect(nodeJson).toMatchObject({ elementsTruncated: true, omittedElements: 2 });
+
+      // maxDepth=2: omits depth-3 element and marks truncated=true
+      const depthCap = await runComputerUseTool({ correlationId: 'corr_dom_depth', tool: 'browser_snapshot', arguments: { maxDepth: 2 }, timeoutMs: 3000 });
+      expect(depthCap.ok).toBe(true);
+      expect(depthCap.truncated).toBe(true);
+      const depthJson = JSON.parse(depthCap.content[0]!.text!);
+      expect(depthJson.elements.map((e: { id: string }) => e.id)).toEqual(['shallow-1', 'mid-2']);
+      expect(depthJson).toMatchObject({ elementsTruncated: true, omittedElements: 1 });
+
+      await runComputerUseTool({ correlationId: 'corr_dom_close', tool: 'browser_close', arguments: {}, timeoutMs: 3000 });
+    } finally {
+      wss.close();
+      server.close();
+    }
   });
 });

@@ -753,8 +753,21 @@ export interface MachineToolDeps {
     overwrite?: boolean;
     signal?: AbortSignal;
   }) => Promise<MachineFileToolResult> | MachineFileToolResult;
+  resolveComputerUseTargets?: (input: {
+    machines: string[];
+  }) => Promise<Array<{
+    machine: string;
+    canonicalKey: string;
+    pinnedServerId?: string;
+    preflightError?: {
+      outcome: 'not_dispatched';
+      reason: MCPErrorReason;
+      error: string;
+    };
+  }>>;
   computerUseCall?: (input: {
     machine: string;
+    pinnedServerId?: string;
     tool: ComputerUseToolName;
     arguments?: Record<string, unknown>;
     timeoutMs?: number;
@@ -952,22 +965,26 @@ const computerUseDependencyResultSchema = z.discriminatedUnion('outcome', [
 
 type ParsedComputerUseDependencyResult = z.infer<typeof computerUseDependencyResultSchema>;
 
-async function runSingleComputerUseCall(
+async function runBatchComputerUseCall(
   invoke: NonNullable<NonNullable<MemoryMcpToolDeps['machineDeps']>['computerUseCall']>,
   params: {
     machine: string;
+    pinnedServerId?: string;
     tool: ComputerUseToolName;
     arguments?: Record<string, unknown>;
     timeoutMs?: number;
     signal?: AbortSignal;
   },
 ): Promise<ParsedComputerUseDependencyResult> {
+  if (params.signal?.aborted) {
+    return { outcome: 'dispatched_no_result', diagnostic: 'computer use call aborted' };
+  }
   try {
     const rawResult = await invoke(params);
     const parsed = computerUseDependencyResultSchema.safeParse(rawResult);
     return parsed.success ? parsed.data : { outcome: 'dispatched_no_result' };
   } catch (err) {
-    let bounded = err instanceof Error ? err.message : String(err);
+    let bounded = sanitizeMcpErrorMessage(err);
     while (utf8ByteLength(bounded) > COMPUTER_USE_MAX_ERROR_BYTES) {
       bounded = bounded.slice(0, Math.max(0, Math.floor(bounded.length * 0.85)));
     }
@@ -6604,13 +6621,16 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       if (hasSingle) {
         const machine = machineArg(args);
         if (!machine) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'machine must be a canonical nodeId, deprecated legacy alias, or local alias');
-        const result = await runSingleComputerUseCall(deps.machineDeps.computerUseCall, {
+        const injectedResult = await deps.machineDeps.computerUseCall({
           machine,
           tool,
           ...(toolArgs !== undefined ? { arguments: toolArgs as Record<string, unknown> } : {}),
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
           ...(context?.signal ? { signal: context.signal } : {}),
         });
+        const parsedResult = computerUseDependencyResultSchema.safeParse(injectedResult);
+        if (!parsedResult.success) return { status: 'ok', outcome: 'dispatched_no_result' };
+        const result = parsedResult.data;
         if (result.outcome === 'not_dispatched' && result.reason) return error(result.reason, result.error);
         return result.outcome === 'not_dispatched'
           ? { status: 'ok', outcome: result.outcome }
@@ -6622,8 +6642,8 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       if (!Array.isArray(args.machines) || args.machines.length === 0 || args.machines.length > COMPUTER_USE_MULTI_MACHINE_MAX_TARGETS) {
         return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `machines must be an array of 1..${COMPUTER_USE_MULTI_MACHINE_MAX_TARGETS} targets`);
       }
-      const dedupedMachines: string[] = [];
-      const seenMachines = new Set<string>();
+      const syntaxDeduped: string[] = [];
+      const seenSyntax = new Set<string>();
       for (let i = 0; i < args.machines.length; i += 1) {
         const rawTarget = args.machines[i];
         const normalized = typeof rawTarget === 'string' ? normalizeMachineTarget(rawTarget) : null;
@@ -6631,9 +6651,9 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `machines[${i}] must be a canonical nodeId, deprecated legacy alias, or local alias`);
         }
         const canonicalTarget = isLocalComputerUseAlias(normalized) ? LOCAL_COMPUTER_USE_TARGETS[0] : normalized;
-        if (!seenMachines.has(canonicalTarget)) {
-          seenMachines.add(canonicalTarget);
-          dedupedMachines.push(canonicalTarget);
+        if (!seenSyntax.has(canonicalTarget)) {
+          seenSyntax.add(canonicalTarget);
+          syntaxDeduped.push(canonicalTarget);
         }
       }
 
@@ -6654,9 +6674,37 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       }
       const continueOnError = rawContinueOnError ?? true;
 
+      type ResolvedBatchTarget = {
+        machine: string;
+        pinnedServerId?: string;
+        preflightError?: {
+          outcome: 'not_dispatched';
+          reason: MCPErrorReason;
+          error: string;
+        };
+      };
+      const resolvedTargets: ResolvedBatchTarget[] = [];
+      if (deps.machineDeps.resolveComputerUseTargets && !context?.signal?.aborted) {
+        const resolved = await deps.machineDeps.resolveComputerUseTargets({ machines: syntaxDeduped });
+        const seenCanonicalKeys = new Set<string>();
+        for (const item of resolved) {
+          if (seenCanonicalKeys.has(item.canonicalKey)) continue;
+          seenCanonicalKeys.add(item.canonicalKey);
+          resolvedTargets.push({
+            machine: item.machine,
+            ...(item.pinnedServerId ? { pinnedServerId: item.pinnedServerId } : {}),
+            ...(item.preflightError ? { preflightError: item.preflightError } : {}),
+          });
+        }
+      } else {
+        for (const machine of syntaxDeduped) {
+          resolvedTargets.push({ machine });
+        }
+      }
+
       const batchStartedAt = Date.now();
       type BatchEntry = z.infer<typeof computerUseBatchEntrySchema>;
-      const entries: BatchEntry[] = new Array(dedupedMachines.length);
+      const entries: BatchEntry[] = new Array(resolvedTargets.length);
       let nextIndex = 0;
       let stopDispatching = false;
       const invoke = deps.machineDeps.computerUseCall;
@@ -6667,12 +6715,24 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             return;
           }
           const idx = nextIndex;
-          if (idx >= dedupedMachines.length) return;
+          if (idx >= resolvedTargets.length) return;
           nextIndex += 1;
-          const targetMachine = dedupedMachines[idx]!;
+          const target = resolvedTargets[idx]!;
+          if (target.preflightError) {
+            if (!continueOnError) stopDispatching = true;
+            entries[idx] = {
+              machine: target.machine,
+              outcome: target.preflightError.outcome,
+              reason: target.preflightError.reason,
+              error: target.preflightError.error,
+              elapsedMs: 0,
+            };
+            continue;
+          }
           const itemStartedAt = Date.now();
-          const res = await runSingleComputerUseCall(invoke, {
-            machine: targetMachine,
+          const res = await runBatchComputerUseCall(invoke, {
+            machine: target.machine,
+            ...(target.pinnedServerId ? { pinnedServerId: target.pinnedServerId } : {}),
             tool,
             ...(toolArgs !== undefined ? { arguments: toolArgs as Record<string, unknown> } : {}),
             ...(timeoutMs !== undefined ? { timeoutMs } : {}),
@@ -6683,7 +6743,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             stopDispatching = true;
           }
           entries[idx] = {
-            machine: targetMachine,
+            machine: target.machine,
             outcome: res.outcome,
             ...(res.outcome === 'completed' || res.outcome === 'tool_error' ? { result: res.result } : {}),
             ...(res.outcome === 'dispatched_no_result' && res.diagnostic ? { diagnostic: res.diagnostic } : {}),
@@ -6694,7 +6754,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         }
       };
 
-      const workerCount = Math.min(maxConcurrency, dedupedMachines.length);
+      const workerCount = Math.min(maxConcurrency, resolvedTargets.length);
       await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
       let completed = 0;
@@ -6703,10 +6763,10 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       let dispatchedNoResult = 0;
       let skipped = 0;
 
-      for (let i = 0; i < dedupedMachines.length; i += 1) {
+      for (let i = 0; i < resolvedTargets.length; i += 1) {
         if (!entries[i]) {
           entries[i] = {
-            machine: dedupedMachines[i]!,
+            machine: resolvedTargets[i]!.machine,
             outcome: 'skipped' as ComputerUseBatchEntryOutcome,
             elapsedMs: 0,
           };
@@ -6724,7 +6784,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         status: 'ok',
         batch: true,
         summary: {
-          total: dedupedMachines.length,
+          total: resolvedTargets.length,
           completed,
           toolError,
           notDispatched,
@@ -7474,6 +7534,7 @@ function isComputerUseImageItem(item: unknown): item is { type: 'image'; data: s
 function stripImagesFromComputerUseResult(
   rawResult: unknown,
   collected: Array<{ type: 'image'; data: string; mimeType: string }>,
+  includeImageIndex: boolean,
 ): unknown {
   if (!rawResult || typeof rawResult !== 'object') return rawResult;
   const computerResult = rawResult as { content?: unknown };
@@ -7484,7 +7545,9 @@ function stripImagesFromComputerUseResult(
     changed = true;
     const imageIndex = collected.length;
     collected.push(item);
-    return { type: 'image', mimeType: item.mimeType, attached: true, imageIndex };
+    return includeImageIndex
+      ? { type: 'image', mimeType: item.mimeType, attached: true, imageIndex }
+      : { type: 'image', mimeType: item.mimeType, attached: true };
   });
   return changed ? { ...(rawResult as Record<string, unknown>), content: strippedContent } : rawResult;
 }
@@ -7500,7 +7563,7 @@ function computerUseTopLevelContent(result: ToolResult): CallToolResult['content
       if (!entry || typeof entry !== 'object' || !('result' in entry) || !entry.result) return entry;
       return {
         ...(entry as Record<string, unknown>),
-        result: stripImagesFromComputerUseResult(entry.result, images),
+        result: stripImagesFromComputerUseResult(entry.result, images, true),
       };
     });
     if (images.length === 0) return [{ type: 'text', text: JSON.stringify(result) }];
@@ -7513,7 +7576,7 @@ function computerUseTopLevelContent(result: ToolResult): CallToolResult['content
   if (!('result' in result) || !result.result) {
     return [{ type: 'text', text: JSON.stringify(result) }];
   }
-  const strippedSingle = stripImagesFromComputerUseResult(result.result, images);
+  const strippedSingle = stripImagesFromComputerUseResult(result.result, images, false);
   if (images.length === 0) return [{ type: 'text', text: JSON.stringify(result) }];
 
   // MCP clients only treat top-level ImageContent as model-visible vision
