@@ -1510,6 +1510,16 @@ function mapRestServerSessions(rows: readonly RestServerSessionRow[]): SessionIn
   }));
 }
 
+/** Return whether localStorage still holds a non-empty persisted web auth record (`rcc_auth`). */
+function hasStoredWebAuth(): boolean {
+  try {
+    const raw = localStorage.getItem('rcc_auth');
+    return Boolean(raw && raw.trim());
+  } catch {
+    return false;
+  }
+}
+
 export function App() {
   const [accountRemountKey, setAccountRemountKey] = useState(0);
   const [externalDocShareToken, setExternalDocShareToken] = useState<string | null>(() =>
@@ -3936,6 +3946,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // Registered once so any apiFetch 401 after refresh failure lands here.
   useEffect(() => {
     onAuthExpired((reason?: string) => {
+      if (
+        !isNative()
+        && !authRef.current
+        && activeAuthAttemptSettlementsRef.current.size === 0
+        && !hasStoredWebAuth()
+        && authCredentialCleanupCountRef.current === 0
+      ) {
+        return;
+      }
       void clearAuthState(reason ?? 'expired', {
         credentialServerUrl: authRef.current?.baseUrl ?? nativeServerUrlRef.current,
       });
@@ -3951,7 +3970,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const baseUrl = window.location.origin;
     configureApi(baseUrl);
     console.warn('[auth] mount: verifying session via /api/auth/user/me');
-    void apiFetch<{ id: string; scope?: 'doc_collaborator' | null; r2RelayEnabled?: boolean }>('/api/auth/user/me').then((user) => {
+    void apiFetch<{ id: string; scope?: 'doc_collaborator' | null; r2RelayEnabled?: boolean }>(
+      '/api/auth/user/me',
+      { skipAuthExpired: !authRef.current },
+    ).then((user) => {
       console.warn(`[auth] /me OK: userId=${user.id}`);
       if (user.scope === 'doc_collaborator') {
         setIsDocCollaborator(true);
@@ -4001,7 +4023,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         // A logged-out cold start has no auth state to clear. Running the full
         // clear path anyway used to erase an explicit shared hash before the
         // user could sign in and continue to that tab.
-        if (auth) {
+        if (auth && (authRef.current || hasStoredWebAuth())) {
           await clearAuthState('mount_verify_401', { credentialServerUrl: auth.baseUrl });
         }
       }

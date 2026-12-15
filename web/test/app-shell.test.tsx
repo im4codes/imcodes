@@ -2717,7 +2717,7 @@ describe('App shell', () => {
 
     expect(await screen.findByText('login-page')).toBeTruthy();
     expect(screen.queryByText('remote_desktop.guest.title')).toBeNull();
-    expect(apiFetchMock).toHaveBeenCalledWith('/api/auth/user/me');
+    expect(apiFetchMock).toHaveBeenCalledWith('/api/auth/user/me', { skipAuthExpired: true });
     expect(window.location.hash).toBe(
       '#/srv-shared/deck_beta_brain?shared=share-login-route',
     );
@@ -3450,6 +3450,81 @@ describe('App shell', () => {
     });
     expect(clearAuthKeyMock).toHaveBeenCalledTimes(1);
     expect(clearAuthKeyIdMock).toHaveBeenCalledTimes(1);
+  }, 20_000);
+
+  it('ignores logged-out web onAuthExpired 401 bursts without showing cleanup gate or remounting LoginPage', async () => {
+    history.replaceState(
+      null,
+      '',
+      '#/srv-shared/deck_beta_brain?shared=share-logged-out-burst',
+    );
+    expect(localStorage.getItem('rcc_auth')).toBeNull();
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') {
+        const { ApiError } = await import('../src/api.js');
+        throw new ApiError(401, 'expired');
+      }
+      return {};
+    });
+
+    const { App } = await importApp();
+    render(<App />);
+
+    const initialLoginButton = await screen.findByRole('button', { name: 'login-page' });
+    await waitFor(() => expect(authExpiredState.handler).not.toBeNull());
+    expect(apiFetchMock).toHaveBeenCalledWith('/api/auth/user/me', { skipAuthExpired: true });
+
+    act(() => {
+      authExpiredState.handler?.('mount-pref-401-1');
+      authExpiredState.handler?.('mount-pref-401-2');
+      authExpiredState.handler?.('mount-pref-401-3');
+    });
+    expect(screen.queryByTestId('auth-credential-cleanup-gate')).toBeNull();
+    expect(clearAuthKeyMock).not.toHaveBeenCalled();
+    expect(clearAuthKeyIdMock).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await Promise.resolve();
+      authExpiredState.handler?.('mount-pref-401-4');
+      await Promise.resolve();
+    });
+    expect(screen.queryByTestId('auth-credential-cleanup-gate')).toBeNull();
+    expect(clearAuthKeyMock).not.toHaveBeenCalled();
+    expect(clearAuthKeyIdMock).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'login-page' })).toBe(initialLoginButton);
+    expect(window.location.hash).toBe(
+      '#/srv-shared/deck_beta_brain?shared=share-logged-out-burst',
+    );
+  }, 20_000);
+
+  it('preserves stale-rcc_auth /me expiry cleanup while ignoring subsequent logged-out onAuthExpired callbacks', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({
+      userId: 'stale-user',
+      baseUrl: 'http://localhost',
+    }));
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') {
+        const { ApiError } = await import('../src/api.js');
+        throw new ApiError(401, 'expired');
+      }
+      return {};
+    });
+
+    const { App } = await importApp();
+    render(<App />);
+
+    const loginButton = await screen.findByRole('button', { name: 'login-page' });
+    expect(apiFetchMock).toHaveBeenCalledWith('/api/auth/user/me', { skipAuthExpired: false });
+    expect(clearAuthKeyMock).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem('rcc_auth')).toBeNull();
+
+    await act(async () => {
+      authExpiredState.handler?.('post-cleanup-401');
+      await Promise.resolve();
+    });
+    expect(screen.queryByTestId('auth-credential-cleanup-gate')).toBeNull();
+    expect(clearAuthKeyMock).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: 'login-page' })).toBe(loginButton);
   }, 20_000);
 
   it('loads servers and renders the dashboard when no server is selected', async () => {
