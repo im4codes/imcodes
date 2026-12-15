@@ -2148,19 +2148,25 @@ describe('App shell', () => {
 
     const press = (key: 'i' | 'k') => {
       const event = new KeyboardEvent('keydown', { key, code: key === 'i' ? 'KeyI' : 'KeyK', altKey: true, bubbles: true, cancelable: true });
-      act(() => { screen.getByTestId('pane-composer-deck_alpha_brain').dispatchEvent(event); });
+      const target = screen.queryByTestId('pane-composer-deck_alpha_brain') ?? window;
+      act(() => { target.dispatchEvent(event); });
       return event.defaultPrevented;
     };
     expect(press('i')).toBe(true);
     await waitFor(() => expect(localStorage.getItem('rcc_server')).toBe('srv-3'));
+    // Unfolded rail is [Workspace, srv-2, srv-3]; Alt+K from tail enters Workspace, then Alt+K enters srv-2 (never srv-1).
+    expect(press('k')).toBe(true);
+    await waitFor(() => expect(screen.getByTestId('server-switch-watermark-server').textContent).toBe('workspace.title'));
     expect(press('k')).toBe(true);
     await waitFor(() => expect(localStorage.getItem('rcc_server')).toBe('srv-2'));
 
-    // An account-sync update can fold every device, including the active one.
+    // An account-sync update can fold every device, including the active one:
+    // Alt+K enters Workspace cleanly, and another Alt+K stays there without selecting any folded server.
     const allFolded = JSON.stringify({ v: ['srv-1', 'srv-2', 'srv-3', 'unavailable'], t: Date.now() + 1000 });
     localStorage.setItem(foldKey, allFolded);
     act(() => { window.dispatchEvent(new StorageEvent('storage', { key: foldKey, newValue: allFolded })); });
-    expect(press('k')).toBe(false);
+    expect(press('k')).toBe(true);
+    await waitFor(() => expect(screen.getByTestId('server-switch-watermark-server').textContent).toBe('workspace.title'));
     expect(localStorage.getItem('rcc_server')).toBe('srv-2');
 
     // Pinning a folded device removes its fold without dropping unseen IDs.
@@ -2172,6 +2178,9 @@ describe('App shell', () => {
     fireEvent.click(screen.getByText('server-menu-close'));
     fireEvent.click(view.getByTestId('server-icon-srv-1'));
     await waitFor(() => expect(localStorage.getItem('rcc_server')).toBe('srv-1'));
+    // From folded srv-1 with unfolded=[srv-2], Alt+K hits Workspace (#1) then srv-2 (#2), skipping folded srv-1/srv-3.
+    expect(press('k')).toBe(true);
+    await waitFor(() => expect(screen.getByTestId('server-switch-watermark-server').textContent).toBe('workspace.title'));
     expect(press('k')).toBe(true);
     await waitFor(() => expect(localStorage.getItem('rcc_server')).toBe('srv-2'));
   }, 20_000);
@@ -15940,12 +15949,13 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       });
     };
 
+    let mockServers = [serverList().servers[0]];
     let mockSessions: Array<Record<string, unknown>> = [
       { name: 'deck_alpha_brain', project_name: 'alpha', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', project_dir: '/work/alpha', state: 'idle' },
     ];
     apiFetchMock.mockImplementation(async (path: string) => {
       if (path === '/api/auth/user/me') return { id: 'user-1' };
-      if (path === '/api/server') return { servers: [serverList().servers[0]] };
+      if (path === '/api/server') return { servers: mockServers };
       if (path === '/api/server/srv-1/sessions') return { sessions: mockSessions };
       if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
       return {};
@@ -15954,7 +15964,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     const originalUserAgent = navigator.userAgent;
     Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
     try {
-      // Case 1: Single server + single tab with stale saved session -> Up/Down/Left/Right all no-op without watermark
+      // Case 1: Single server + single tab with stale saved session -> Left/Right safely no-op, while vertical swipe toggles srv-1 <-> Workspace
       localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
       localStorage.setItem('rcc_server', 'srv-1');
       localStorage.setItem('rcc_session', 'stale_deleted_session');
@@ -15963,11 +15973,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       const view = render(<App />);
       const alphaPane = await screen.findByTestId('session-pane-deck_alpha_brain');
 
-      await dispatchSwipe(
-        alphaPane,
-        { identifier: 1, clientX: 120, clientY: 200 },
-        { identifier: 1, clientX: 120, clientY: 290 },
-      );
+      // Horizontal swipe Left/Right on 1 tab safely no-ops without watermark
       await dispatchSwipe(
         alphaPane,
         { identifier: 1, clientX: 80, clientY: 200 },
@@ -15975,20 +15981,30 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       );
       expect(screen.queryByTestId('server-switch-watermark')).toBeNull();
 
-      // Case 2: Enter dashboard via real mobile Home button (clears rcc_server -> null selection) with 1 server -> Down/Up must stay on dashboard
-      fireEvent.click(view.container.querySelector('.mobile-server-btn')!);
-      const homeBtn = view.container.querySelector('.mobile-server-menu-home')!;
-      fireEvent.click(homeBtn);
+      // Vertical swipe Down toggles 1-server srv-1 -> Workspace (#1)
+      await dispatchSwipe(
+        alphaPane,
+        { identifier: 1, clientX: 120, clientY: 200 },
+        { identifier: 1, clientX: 120, clientY: 290 },
+      );
+      await waitFor(() => expect(screen.getByTestId('server-switch-watermark-server').textContent).toBe('workspace.title'));
+
+      // Case 2: 0 servers (only Workspace in rail, <=1 item) on dashboard -> Down/Up safely no-op without watermark
+      view.unmount();
+      mockServers = [];
+      localStorage.removeItem('rcc_server');
+      localStorage.removeItem('rcc_session');
+      const viewEmpty = render(<App />);
       expect(await screen.findByText('dashboard-page')).toBeTruthy();
-      expect(localStorage.getItem('rcc_server')).toBeNull();
+      expect(screen.queryByTestId('server-switch-watermark')).toBeNull();
 
       await dispatchSwipe(
-        view.container,
+        viewEmpty.container,
         { identifier: 1, clientX: 120, clientY: 200 },
         { identifier: 1, clientX: 120, clientY: 290 },
       );
       await dispatchSwipe(
-        view.container,
+        viewEmpty.container,
         { identifier: 1, clientX: 120, clientY: 290 },
         { identifier: 1, clientX: 120, clientY: 200 },
       );
@@ -16392,12 +16408,21 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(restrictedPane.getAttribute('data-share-target-kind')).toBe('main');
       expect(screen.queryByTestId('server-switch-watermark')).toBeNull();
 
-      // Even if a restricted target is not in unifiedServers or wraps at the end, Alt+k cycles cleanly to srv-1
+      // Even if a restricted target is not in unifiedServers or wraps at the end, Alt+k cycles cleanly to slot #1 (Workspace) then srv-1
       const restrictedComposer = await screen.findByTestId('pane-composer-deck_restricted_main');
       await waitFor(() => expect(document.activeElement).toBe(restrictedComposer));
       const evt = new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', altKey: true, bubbles: true, cancelable: true });
       restrictedComposer.dispatchEvent(evt);
       expect(evt.defaultPrevented).toBe(true);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('server-switch-watermark').getAttribute('data-switch-kind')).toBe('server');
+        expect(screen.getByTestId('server-switch-watermark-server').textContent).toBe('workspace.title');
+      });
+
+      const evt2 = new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', altKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(evt2);
+      expect(evt2.defaultPrevented).toBe(true);
 
       await waitFor(() => {
         expect(screen.getByTestId('server-switch-watermark').getAttribute('data-switch-kind')).toBe('server');
@@ -16514,9 +16539,11 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       });
       await screen.findByTestId('session-pane-deck_virt_main');
 
-      // Step 3: Pressing Alt+k from srv-virtual jumps directly back to srv-1 (NOT cycling 3 times through subShareOne/subShareTwo!)
+      // Step 3: Pressing Alt+k from srv-virtual wraps to Workspace (#1), then Alt+k returns directly to srv-1 (NOT cycling 3 times through subShareOne/subShareTwo!)
       const virtPane = await screen.findByTestId('session-pane-deck_virt_main');
       virtPane.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', altKey: true, bubbles: true, cancelable: true }));
+      await waitFor(() => expect(screen.getByTestId('server-switch-watermark-server').textContent).toBe('workspace.title'));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', altKey: true, bubbles: true, cancelable: true }));
       await waitFor(() => expect(screen.getByTestId('server-switch-watermark-server').textContent).toBe('Alpha Server'));
       await screen.findByTestId('session-pane-deck_alpha_brain');
     } finally {
@@ -16741,7 +16768,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       await waitFor(() => expect(screen.queryByTestId('server-switch-watermark')).toBeNull());
       expect(screen.getByText('dashboard-page')).toBeTruthy();
 
-      // Attempt 2: pending shared open from dashboard, then swipe Down synchronously selects owned srv-1 -> abort + late resolve ignored
+      // Attempt 2: pending shared open from dashboard, then swipe Down synchronously steps through Workspace -> owned srv-1 (or swipe Up to srv-1) -> abort + late resolve ignored
       await dispatchSwipe(
         view.container,
         { identifier: 1, clientX: 120, clientY: 260 },
@@ -16752,8 +16779,8 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
 
       await dispatchSwipe(
         view.container,
+        { identifier: 1, clientX: 120, clientY: 260 },
         { identifier: 1, clientX: 120, clientY: 160 },
-        { identifier: 1, clientX: 120, clientY: 250 },
       );
       await waitFor(() => expect(screen.getByTestId('server-switch-watermark-server').textContent).toBe('Alpha Server'));
       await screen.findByTestId('session-pane-deck_alpha_brain');
@@ -16820,7 +16847,9 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         });
         const preview = screen.queryByTestId('mobile-swipe-hud-dir-target-down');
         if (expectPreview) {
-          expect(preview?.textContent).toBe('Server Two');
+          // Ordered rail with srv-1 folded is [Workspace, srv-2, srv-shared-swipe]; from folded srv-1:
+          // Down (+1) previews Workspace, Up (-1) wraps to Shared Swipe Host (never folded srv-1).
+          expect(preview?.textContent).toBe('workspace.title');
           expect(screen.getByTestId('mobile-swipe-hud-dir-target-up').textContent).toBe('Shared Swipe Host');
         } else {
           expect(preview?.getAttribute('data-available')).toBe('false');
@@ -16829,13 +16858,23 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       };
 
       await swipe(true);
+      await waitFor(() => expect(screen.getByTestId('server-switch-watermark-server').textContent).toBe('workspace.title'));
+      // Swipe Down once more moves Workspace -> Server Two (srv-2), skipping folded srv-1.
+      await act(async () => {
+        touch('touchstart', 160);
+        vi.advanceTimersByTime(400);
+        touch('touchmove', 246);
+      });
+      expect(screen.queryByTestId('mobile-swipe-hud-dir-target-down')?.textContent).toBe('Server Two');
+      await act(async () => { touch('touchend', 246); });
       await screen.findByTestId('session-pane-deck_delta_brain');
       expect(localStorage.getItem('rcc_server')).toBe('srv-2');
       expect(openSharedEntryMock).not.toHaveBeenCalled();
 
-      const onlyCurrentUnfolded = JSON.stringify({ v: ['srv-1', 'srv-shared-swipe'], t: 200 });
-      localStorage.setItem(foldKey, onlyCurrentUnfolded);
-      act(() => { window.dispatchEvent(new StorageEvent('storage', { key: foldKey, newValue: onlyCurrentUnfolded })); });
+      // Fold all servers so only Workspace remains in rail (navTargets.length < 2) -> vertical swipe HUD marks unavailable & no-ops
+      const allFolded = JSON.stringify({ v: ['srv-1', 'srv-2', 'srv-shared-swipe'], t: 200 });
+      localStorage.setItem(foldKey, allFolded);
+      act(() => { window.dispatchEvent(new StorageEvent('storage', { key: foldKey, newValue: allFolded })); });
       await swipe(false);
       expect(localStorage.getItem('rcc_server')).toBe('srv-2');
       expect(openSharedEntryMock).not.toHaveBeenCalled();
@@ -16905,7 +16944,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(screen.getByTestId('mobile-swipe-hud-dir-down')).toBeTruthy();
       expect(screen.getByTestId('mobile-swipe-hud-dir-left')).toBeTruthy();
       expect(screen.getByTestId('mobile-swipe-hud-dir-right').getAttribute('data-active')).toBe('true');
-      expect(screen.getByTestId('mobile-swipe-hud-dir-target-up').textContent).toBe('Server Two');
+      expect(screen.getByTestId('mobile-swipe-hud-dir-target-up').textContent).toBe('workspace.title');
       expect(screen.getByTestId('mobile-swipe-hud-dir-target-down').textContent).toBe('Server Two');
       expect(screen.getByTestId('mobile-swipe-hud-dir-target-left').textContent).toBe('gamma');
       expect(screen.getByTestId('mobile-swipe-hud-dir-target-left-2').textContent).toBe('beta');
@@ -18165,11 +18204,13 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         );
       }, { timeout: 5000 });
 
-      // Complete A -> B -> C -> A cycle back to srv-1 via Alt+k (wrapping around).
+      // Complete A -> B -> C -> Workspace -> A cycle back to srv-1 via Alt+k (wrapping around).
       autoRegisterChatScrollState.mainCalls = [];
       autoRegisterChatScrollState.subCalls = [];
       autoRegisterChatScrollState.mainCallDetails = [];
       autoRegisterChatScrollState.subCallDetails = [];
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', altKey: true, bubbles: true, cancelable: true }));
+      await waitFor(() => expect(screen.getByTestId('server-switch-watermark-server').textContent).toBe('workspace.title'));
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', altKey: true, bubbles: true, cancelable: true }));
       const srv1ReturnPane = await screen.findByTestId('session-pane-deck_srv1_brain', undefined, { timeout: 5000 });
       expect(srv1ReturnPane.getAttribute('data-is-active')).toBe('true');
@@ -28349,47 +28390,86 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(oobEvt.defaultPrevented).toBe(true);
       expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('true');
 
-      // Default Meta+2 switches to owned Beta Server (srv-2) with watermark [⌘, 2]
-      const meta2Evt = new KeyboardEvent('keydown', { key: '2', code: 'Digit2', metaKey: true, bubbles: true, cancelable: true });
-      alphaComposer.dispatchEvent(meta2Evt);
-      expect(meta2Evt.defaultPrevented).toBe(true);
+      // Default Meta+3 switches to owned Beta Server (srv-2, slot #3 after Workspace & Alpha) with watermark [⌘, 3]
+      const meta3Evt = new KeyboardEvent('keydown', { key: '3', code: 'Digit3', metaKey: true, bubbles: true, cancelable: true });
+      alphaComposer.dispatchEvent(meta3Evt);
+      expect(meta3Evt.defaultPrevented).toBe(true);
       await waitFor(() => {
         expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-is-active')).toBe('true');
       });
-      const wm2 = await screen.findByTestId('server-switch-watermark');
-      expect(wm2.getAttribute('data-switch-kind')).toBe('server');
+      const wm3 = await screen.findByTestId('server-switch-watermark');
+      expect(wm3.getAttribute('data-switch-kind')).toBe('server');
       expect(screen.getByTestId('server-switch-watermark-server').textContent).toBe('Beta Server');
-      expect([...wm2.querySelectorAll('.server-switch-watermark-kbd')].map((k) => k.textContent)).toEqual(['⌘', '2']);
+      expect([...wm3.querySelectorAll('.server-switch-watermark-kbd')].map((k) => k.textContent)).toEqual(['⌘', '3']);
 
-      // Open Task Mode, then Meta+3 switches directly to shared server slot #3 (srv-shared) and closes Task Mode
+      // Open Task Mode, then Meta+4 switches directly to shared server slot #4 (srv-shared) and closes Task Mode
       fireEvent.click(await screen.findByTestId('desktop-task-mode-btn'));
       expect(await screen.findByTestId('global-task-mode-overlay')).toBeTruthy();
-      const meta3Evt = new KeyboardEvent('keydown', { key: '3', code: 'Digit3', metaKey: true, bubbles: true, cancelable: true });
-      window.dispatchEvent(meta3Evt);
-      expect(meta3Evt.defaultPrevented).toBe(true);
+      const meta4Evt = new KeyboardEvent('keydown', { key: '4', code: 'Digit4', metaKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(meta4Evt);
+      expect(meta4Evt.defaultPrevented).toBe(true);
       await waitFor(() => {
         expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
         expect(openSharedEntryMock).toHaveBeenCalledWith(sharedBetaEntry.target);
         expect(screen.getByTestId('session-pane-deck_shared_gamma').getAttribute('data-is-active')).toBe('true');
       });
-      const wm3 = await screen.findByTestId('server-switch-watermark');
+      const wm4 = await screen.findByTestId('server-switch-watermark');
       expect(screen.getByTestId('server-switch-watermark-server').textContent).toBe('Shared Gamma');
-      expect([...wm3.querySelectorAll('.server-switch-watermark-kbd')].map((k) => k.textContent)).toEqual(['⌘', '3']);
+      expect([...wm4.querySelectorAll('.server-switch-watermark-kbd')].map((k) => k.textContent)).toEqual(['⌘', '4']);
 
-      // Customize serverQuickModifiers to ['ctrl', 'alt']: plain Meta+1 stops switching, Ctrl+Alt+1 switches back to srv-1
+      // Meta+1 switches directly from shared server into empty Workspace Aggregate, keeps watermark without stale session name,
+      // and closes Dashboard/Task Mode when triggered from those views
+      const meta1WorkspaceEvt = new KeyboardEvent('keydown', { key: '1', code: 'Digit1', metaKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(meta1WorkspaceEvt);
+      expect(meta1WorkspaceEvt.defaultPrevented).toBe(true);
+      const wmWs = await screen.findByTestId('server-switch-watermark');
+      expect(wmWs.getAttribute('data-switch-kind')).toBe('server');
+      expect(screen.getByTestId('server-switch-watermark-server').textContent).toBe('workspace.title');
+      expect(screen.queryByTestId('server-switch-watermark-session')).toBeNull();
+      expect([...wmWs.querySelectorAll('.server-switch-watermark-kbd')].map((k) => k.textContent)).toEqual(['⌘', '1']);
+      // Stay mounted past one render tick without prematurely clearing the empty Workspace watermark
+      await new Promise((r) => setTimeout(r, 80));
+      expect(screen.getByTestId('server-switch-watermark-server').textContent).toBe('workspace.title');
+
+      // Customize serverQuickModifiers to ['ctrl', 'alt']: plain Meta+2 stops switching, Ctrl+Alt+2 switches back to srv-1,
+      // and Ctrl+Alt+1 enters Workspace from Dashboard or Task Mode
       fireEvent.click(screen.getByText('server-settings'));
       fireEvent.click(await screen.findByText('settings-server-ctrl-alt'));
       fireEvent.click(screen.getByText('settings-back'));
 
-      const ignoredMeta1 = new KeyboardEvent('keydown', { key: '1', code: 'Digit1', metaKey: true, bubbles: true, cancelable: true });
-      window.dispatchEvent(ignoredMeta1);
-      expect(ignoredMeta1.defaultPrevented).toBe(false);
+      const ignoredMeta2 = new KeyboardEvent('keydown', { key: '2', code: 'Digit2', metaKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(ignoredMeta2);
+      expect(ignoredMeta2.defaultPrevented).toBe(false);
 
-      const customCtrlAlt1 = new KeyboardEvent('keydown', { key: '¡', code: 'Digit1', ctrlKey: true, altKey: true, bubbles: true, cancelable: true });
-      window.dispatchEvent(customCtrlAlt1);
-      expect(customCtrlAlt1.defaultPrevented).toBe(true);
+      const customCtrlAlt2 = new KeyboardEvent('keydown', { key: '™', code: 'Digit2', ctrlKey: true, altKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(customCtrlAlt2);
+      expect(customCtrlAlt2.defaultPrevented).toBe(true);
       await waitFor(() => {
         expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('true');
+      });
+
+      // Enter Dashboard (manualDashboard), then Ctrl+Alt+1 exits Dashboard straight into Workspace Aggregate
+      fireEvent.click(screen.getByText('server-home'));
+      expect(await screen.findByText('dashboard-page')).toBeTruthy();
+      const ctrlAlt1FromDash = new KeyboardEvent('keydown', { key: '¡', code: 'Digit1', ctrlKey: true, altKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(ctrlAlt1FromDash);
+      expect(ctrlAlt1FromDash.defaultPrevented).toBe(true);
+      await waitFor(() => {
+        expect(screen.queryByText('dashboard-page')).toBeNull();
+        expect(screen.getByTestId('server-switch-watermark-server').textContent).toBe('workspace.title');
+      });
+
+      // Exit Workspace via Ctrl+Alt+2 to owned srv-1, open Task Mode, then Ctrl+Alt+1 closes Task Mode & enters Workspace
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '™', code: 'Digit2', ctrlKey: true, altKey: true, bubbles: true, cancelable: true }));
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('true');
+      });
+      fireEvent.click(await screen.findByTestId('desktop-task-mode-btn'));
+      expect(await screen.findByTestId('global-task-mode-overlay')).toBeTruthy();
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '¡', code: 'Digit1', ctrlKey: true, altKey: true, bubbles: true, cancelable: true }));
+      await waitFor(() => {
+        expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
+        expect(screen.getByTestId('server-switch-watermark-server').textContent).toBe('workspace.title');
       });
     } finally {
       Object.defineProperty(navigator, 'platform', { configurable: true, value: originalPlatform });

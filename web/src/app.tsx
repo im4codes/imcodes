@@ -100,15 +100,20 @@ import { isActiveTurnFinishedError, resolveTimelineSessionStatePatch } from './s
 import { SessionTabs, type WorkspaceAggregateTabsProps } from './components/SessionTabs.js';
 import { WorkspaceIcon } from './components/SessionActionMenuIcon.js';
 import { WorkspaceSessionPickerModal } from './components/WorkspaceSessionPickerModal.js';
-import { WORKSPACE_AGGREGATE_PREF_KEY } from '@shared/workspace-aggregate.js';
+import {
+  WORKSPACE_AGGREGATE_PREF_KEY,
+  WORKSPACE_AGGREGATE_VIRTUAL_SERVER_ID,
+} from '@shared/workspace-aggregate.js';
 import {
   DEFAULT_WORKSPACE_AGGREGATE_PREFERENCE,
+  buildServerRailNavTargets,
   decodeWorkspaceAggregateTabId,
   hasWorkspaceAggregateItem,
   normalizeWorkspaceAggregatePreference,
   readWorkspaceAggregateViewActive,
   removeWorkspaceAggregateItem,
   reorderWorkspaceAggregateItems,
+  resolveCurrentServerRailNavId,
   resolveWorkspaceAggregateTabs,
   resolveWorkspaceAggregateTargetForSession,
   toggleWorkspaceAggregateItem,
@@ -18797,35 +18802,110 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
   }, [armServerSwitchFocusGuard]);
 
+  const activateWorkspaceAggregateFromNav = useCallback((
+    shortcutKeycaps: readonly string[],
+  ) => {
+    const wasInDashboard = manualDashboardRef.current;
+    const wasInTaskMode = showTaskModeRef.current;
+    const wasInAggregateView = aggregateViewActiveRef.current;
+    if (wasInTaskMode) {
+      setShowTaskMode(false);
+    }
+    const shouldActivate = !wasInAggregateView || wasInDashboard || wasInTaskMode;
+    if (!shouldActivate) {
+      const hasOpenOverlay = openSubIdsRef.current.size > 0
+        || (remoteDesktopWorkspaceOpenRef.current && !remoteDesktopWorkspaceMinimizedRef.current)
+        || (remoteDesktopWallOpenRef.current && !remoteDesktopWallMinimizedRef.current);
+      if (hasOpenOverlay) {
+        returnToMainWindowRef.current();
+      }
+      return;
+    }
+
+    // Cancel any in-flight shared/owned server switch so a stale response cannot override Workspace Aggregate.
+    sharedOpenAbortRef.current?.abort();
+    sharedOpenAbortRef.current = null;
+    sharedOpenGenerationRef.current += 1;
+    sharedOpenIntentRef.current = null;
+    sharedDiscoveryAbortRef.current?.abort();
+    sharedDiscoveryAbortRef.current = null;
+    sharedDiscoveryGenerationRef.current += 1;
+    externalRouteGenerationRef.current += 1;
+    externalRouteInFlightKeyRef.current = null;
+    sharedSubProbeSeqRef.current += 1;
+    setOpeningSharedEntryId(null);
+    ownedSwitchIntentGenRef.current += 1;
+    ownedSwitchInFlightRef.current = null;
+
+    armServerSwitchFocusGuard();
+    setServerSwitchWatermark((prev) => ({
+      serverId: WORKSPACE_AGGREGATE_VIRTUAL_SERVER_ID,
+      serverName: trans('workspace.title'),
+      sharedEntryId: null,
+      switchKind: 'server',
+      shortcutKeycaps: [...shortcutKeycaps],
+      nonce: (prev?.nonce ?? 0) + 1,
+    }));
+    enterWorkspaceAggregateView();
+  }, [armServerSwitchFocusGuard, enterWorkspaceAggregateView, trans]);
+
   const navigateServerByStep = useCallback((
     stepDelta: number,
     shortcutKeycaps: readonly string[],
     minCount = 1,
   ): boolean => {
-    const serversList = unfoldedServersNavRef.current;
+    const navTargets = buildServerRailNavTargets(
+      unfoldedServersNavRef.current,
+      trans('workspace.title'),
+    );
     const normalizedStep = Number.isFinite(stepDelta) ? Math.trunc(stepDelta) : 0;
-    if (serversList.length < minCount || normalizedStep === 0) return false;
-    const currentServerId = sharedOpenIntentRef.current?.serverId ?? selectedServerIdRef.current;
-    const hasCurrent = currentServerId ? serversList.some((srv) => srv.id === currentServerId) : false;
+    if (navTargets.length < minCount || normalizedStep === 0) return false;
+    const currentNavId = resolveCurrentServerRailNavId({
+      aggregateViewActive: aggregateViewActiveRef.current,
+      manualDashboard: manualDashboardRef.current,
+      pendingServerId: sharedOpenIntentRef.current?.serverId,
+      selectedServerId: selectedServerIdRef.current,
+    });
+    const hasCurrent = currentNavId ? navTargets.some((item) => item.id === currentNavId) : false;
     const hasActiveShare = selectedShareTargetNavRef.current !== null;
-    const wasInAggregateView = aggregateViewActiveRef.current;
+    const wasInDashboard = manualDashboardRef.current;
+    const wasInTaskMode = showTaskModeRef.current;
     const maxDistinct = hasCurrent
-      ? ((hasActiveShare || wasInAggregateView) ? serversList.length : Math.max(0, serversList.length - 1))
-      : serversList.length;
+      ? ((hasActiveShare || wasInTaskMode) ? navTargets.length : Math.max(0, navTargets.length - 1))
+      : navTargets.length;
     if (maxDistinct === 0) return minCount <= 1;
     const sign = normalizedStep >= 0 ? 1 : -1;
     const clampedAbs = Math.min(Math.abs(normalizedStep), maxDistinct);
     const nextId = cycleOrderedId(
-      serversList.map((srv) => srv.id),
-      currentServerId,
+      navTargets.map((item) => item.id),
+      currentNavId,
       sign * clampedAbs,
     );
-    const nextServer = nextId ? serversList.find((srv) => srv.id === nextId) : null;
-    if (nextServer && (nextServer.id !== currentServerId || (hasActiveShare && !nextServer.isSharedIn) || wasInAggregateView)) {
+    const nextTarget = nextId ? navTargets.find((item) => item.id === nextId) : null;
+    if (!nextTarget) return true;
+    if (nextTarget.isWorkspaceAggregate) {
+      if (nextTarget.id !== currentNavId || wasInDashboard || wasInTaskMode) {
+        activateWorkspaceAggregateFromNav(shortcutKeycaps);
+      }
+      return true;
+    }
+    const nextServer = nextTarget.server;
+    const currentServerId = sharedOpenIntentRef.current?.serverId ?? selectedServerIdRef.current;
+    const wasInAggregateView = aggregateViewActiveRef.current;
+    if (
+      nextServer
+      && (
+        nextServer.id !== currentServerId
+        || (hasActiveShare && !nextServer.isSharedIn)
+        || wasInAggregateView
+        || wasInDashboard
+        || wasInTaskMode
+      )
+    ) {
       activateServerFromNav(nextServer, shortcutKeycaps);
     }
     return true;
-  }, [activateServerFromNav]);
+  }, [activateServerFromNav, activateWorkspaceAggregateFromNav, trans]);
 
   const navigateTabByStep = useCallback((
     stepDelta: number,
@@ -19192,18 +19272,27 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
 
       if (serverMatch) {
-        if (unfoldedServersNavRef.current.length === 0) return;
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation?.();
         suppressHoverPreviewsUntilPointerMove();
-        const targetServer = unfoldedServersNavRef.current[serverMatch.index];
-        if (!targetServer) return;
+        const navTargets = buildServerRailNavTargets(
+          unfoldedServersNavRef.current,
+          trans('workspace.title'),
+        );
+        const target = navTargets[serverMatch.index];
+        if (!target) return;
         const keycaps = [
           ...formatShortcutModifierKeycaps(resolvedServerQuickModifiersRef.current, isMacPlatform()),
           String(serverMatch.index + 1),
         ];
-        activateServerFromNav(targetServer, keycaps);
+        if (target.isWorkspaceAggregate) {
+          activateWorkspaceAggregateFromNav(keycaps);
+          return;
+        }
+        if (target.server) {
+          activateServerFromNav(target.server, keycaps);
+        }
         return;
       }
 
@@ -19244,7 +19333,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       window.removeEventListener('keyup', onKeyUp, true);
       window.removeEventListener('blur', onBlur);
     };
-  }, [activateServerFromNav, handleToggleSidebar, isMobile, markPinchHintUsed, navigateServerByStep, navigateTabByStep]);
+  }, [activateServerFromNav, activateWorkspaceAggregateFromNav, handleToggleSidebar, isMobile, markPinchHintUsed, navigateServerByStep, navigateTabByStep, trans]);
 
   useEffect(() => {
     const onOpenSettings = () => {
@@ -19307,11 +19396,28 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         },
       ),
       getAvailableSteps: (direction) => resolveMobileSwipeTargets({
-        servers: unfoldedServersNavRef.current,
-        currentServerId: sharedOpenIntentRef.current?.serverId ?? selectedServerIdRef.current,
+        servers: buildServerRailNavTargets(unfoldedServersNavRef.current, trans('workspace.title')),
+        currentServerId: resolveCurrentServerRailNavId({
+          aggregateViewActive: aggregateViewActiveRef.current,
+          manualDashboard: manualDashboardRef.current,
+          pendingServerId: sharedOpenIntentRef.current?.serverId,
+          selectedServerId: selectedServerIdRef.current,
+        }),
         hasActiveShareTarget: selectedShareTargetNavRef.current !== null,
-        tabs: orderedTabsNavRef.current,
-        activeSession: activeSessionRef.current,
+        tabs: aggregateViewActiveRef.current && !manualDashboardRef.current
+          ? resolvedAggregateTabsRef.current.map((t) => ({
+              name: t.tabId,
+              label: t.displayLabel,
+              project: t.project,
+            }))
+          : orderedTabsNavRef.current,
+        activeSession: aggregateViewActiveRef.current && !manualDashboardRef.current
+          ? (selectedServerIdRef.current && activeSessionRef.current
+              ? resolvedAggregateTabsRef.current.find(
+                  (t) => t.serverId === selectedServerIdRef.current && t.sessionName === activeSessionRef.current,
+                )?.tabId ?? null
+              : null)
+          : activeSessionRef.current,
         selectedServerId: selectedServerIdRef.current,
         manualDashboard: manualDashboardRef.current,
         verticalMaxSteps: 5,
@@ -19327,7 +19433,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         navigateTabByStep(action === 'tabNext' ? step : -step, keycaps, 2);
       },
     });
-  }, [isMobile, handleMobileGestureProgress, navigateServerByStep, navigateTabByStep]);
+  }, [isMobile, handleMobileGestureProgress, navigateServerByStep, navigateTabByStep, trans]);
 
   useEffect(() => {
     if (!isMobile || hasBlockingComposerOverlay || mobileSidebarOpen || mobileRemoteSurfaceActive) {
@@ -19337,6 +19443,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   useEffect(() => {
     if (!serverSwitchWatermark) return;
+    const isWorkspaceAggregateWatermark =
+      serverSwitchWatermark.serverId === WORKSPACE_AGGREGATE_VIRTUAL_SERVER_ID;
+    if (isWorkspaceAggregateWatermark) {
+      if (manualDashboard || showTaskMode || !aggregateViewActive) {
+        setServerSwitchWatermark(null);
+      }
+      return;
+    }
     const isRestrictedTabWatermark =
       serverSwitchWatermark.switchKind !== 'server'
       && selectedShareTarget !== null
@@ -19355,7 +19469,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     ) {
       setServerSwitchWatermark(null);
     }
-  }, [manualDashboard, openingSharedEntryId, selectedServerId, selectedShareTarget, serverSwitchWatermark]);
+  }, [aggregateViewActive, manualDashboard, openingSharedEntryId, selectedServerId, selectedShareTarget, serverSwitchWatermark, showTaskMode]);
 
   // Desktop auto-focus composer input when switching servers, tabs, or sub-session windows.
   // Track requested navigation intent independently of whether the target is currently
@@ -23753,6 +23867,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       />
 
       {(() => {
+        const isWorkspaceAggregateWatermark =
+          serverSwitchWatermark?.serverId === WORKSPACE_AGGREGATE_VIRTUAL_SERVER_ID;
         const isAllowedWatermarkTarget =
           serverSwitchWatermark?.switchKind === 'server'
           || selectedShareTarget === null
@@ -23764,36 +23880,71 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             serverSwitchWatermark.sharedEntryId
             && openingSharedEntryId === serverSwitchWatermark.sharedEntryId,
           );
-        const watermarkTargetMatches =
-          serverSwitchWatermark !== null
-          && !manualDashboard
-          && isAllowedWatermarkTarget
-          && selectedServerId === serverSwitchWatermark.serverId
-          && !isPendingSharedTarget;
+        const watermarkTargetMatches = isWorkspaceAggregateWatermark
+          ? (aggregateViewActive && !manualDashboard)
+          : (
+              serverSwitchWatermark !== null
+              && !manualDashboard
+              && isAllowedWatermarkTarget
+              && selectedServerId === serverSwitchWatermark.serverId
+              && !isPendingSharedTarget
+            );
         const isPendingSharedWatermark =
           isPendingSharedTarget
           && (manualDashboard || selectedServerId !== serverSwitchWatermark.serverId);
-        const watermarkSessionName = watermarkTargetMatches
-          ? (serverSwitchWatermark.sessionName !== undefined
-            ? serverSwitchWatermark.sessionName
-            : (activeSessionInfo
-              ? (activeSessionInfo.label || activeSessionInfo.project || activeSessionInfo.name)
-              : null))
+        const activeAggregateDisplayName = activeListedAggregateTab
+          ? activeListedAggregateTab.displayLabel
           : null;
-        const watermarkFallbackLabel = watermarkTargetMatches && !watermarkSessionName && !activeSessionInfo
-          ? (sessionsLoaded
-            ? trans('session.no_session', { defaultValue: 'No session' })
-            : trans('common.loading', { defaultValue: 'Loading…' }))
+        const isPendingWorkspaceTarget =
+          isWorkspaceAggregateWatermark
+          && watermarkTargetMatches
+          && resolvedAggregateTabs.length > 0
+          && !activeListedAggregateTab
+          && !activeFailedAggTab;
+        const watermarkSessionName = watermarkTargetMatches
+          ? (serverSwitchWatermark?.sessionName !== undefined
+            ? serverSwitchWatermark.sessionName
+            : isWorkspaceAggregateWatermark
+              ? activeAggregateDisplayName
+              : (activeSessionInfo
+                ? (activeSessionInfo.label || activeSessionInfo.project || activeSessionInfo.name)
+                : null))
+          : null;
+        const watermarkFallbackLabel = watermarkTargetMatches && !watermarkSessionName
+          ? (isWorkspaceAggregateWatermark
+            ? (isPendingWorkspaceTarget
+              ? trans('common.loading', { defaultValue: 'Loading…' })
+              : null)
+            : (!activeSessionInfo
+              ? (sessionsLoaded
+                ? trans('session.no_session', { defaultValue: 'No session' })
+                : trans('common.loading', { defaultValue: 'Loading…' }))
+              : null))
           : isPendingSharedWatermark
             ? trans('common.loading', { defaultValue: 'Loading…' })
             : null;
         const mobileSwipeTargetInputRef = {
           current: {
-            servers: unfoldedServers,
-            currentServerId: sharedOpenIntentRef.current?.serverId ?? selectedServerId,
+            servers: buildServerRailNavTargets(unfoldedServers, trans('workspace.title')),
+            currentServerId: resolveCurrentServerRailNavId({
+              aggregateViewActive,
+              manualDashboard,
+              pendingServerId: sharedOpenIntentRef.current?.serverId,
+              selectedServerId,
+            }),
             hasActiveShareTarget: selectedShareTarget !== null,
-            tabs: orderedVisibleMainSessions,
-            activeSession,
+            tabs: aggregateViewActive && !manualDashboard
+              ? resolvedAggregateTabs.map((t) => ({
+                  name: t.tabId,
+                  label: t.displayLabel,
+                  project: t.project,
+                }))
+              : orderedVisibleMainSessions,
+            activeSession: aggregateViewActive && !manualDashboard
+              ? (selectedServerId && activeSession
+                  ? resolvedAggregateTabs.find((t) => t.serverId === selectedServerId && t.sessionName === activeSession)?.tabId ?? null
+                  : null)
+              : activeSession,
             selectedServerId,
             manualDashboard,
           },

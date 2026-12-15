@@ -232,4 +232,36 @@ describe('ServerIconBar labels', () => {
     expect(container.querySelector('[data-testid="server-icon-seq-s9"]')?.textContent).toBe('9');
     expect(container.querySelector('button[aria-label="vm-125"]')?.textContent).toContain('VM125');
   });
+
+  it('numbers Workspace Aggregate as 1 and unfolded servers starting at 2 when onSelectWorkspaceAggregate is provided', () => {
+    const props = {
+      servers: NAMES.slice(0, 4).map((name, i) => server(`s${i}`, name)),
+      activeServerId: 's0',
+      pinnedServerIds: new Set(['s0']),
+      onSelectServer: () => {},
+      onSelectWorkspaceAggregate: () => {},
+      workspaceAggregateActive: false,
+      workspaceAggregateCount: 3,
+      onToggleFolded: () => {},
+    };
+    const { container, rerender } = render(<ServerIconBar {...props} />);
+
+    const wsSeq = container.querySelector('[data-testid="server-icon-seq-workspace"]');
+    expect(wsSeq?.textContent).toBe('1');
+    expect(wsSeq?.classList.contains('server-icon-seq')).toBe(true);
+    expect(wsSeq?.getAttribute('aria-hidden')).toBe('true');
+    expect(container.querySelector('[data-testid="server-icon-workspace-count"]')?.textContent).toBe('3');
+    expect(container.querySelector('[data-testid="server-icon-seq-s0"]')?.textContent).toBe('2');
+    expect(container.querySelector('[data-testid="server-icon-seq-s1"]')?.textContent).toBe('3');
+    expect(container.querySelector('[data-testid="server-icon-seq-s2"]')?.textContent).toBe('4');
+    expect(container.querySelector('[data-testid="server-icon-seq-s3"]')?.textContent).toBe('5');
+
+    // Folded servers still receive no sequence badge and shift remaining servers cleanly starting at 2
+    rerender(<ServerIconBar {...props} foldedServerIds={new Set(['s1'])} foldedOpen workspaceAggregateActive />);
+    expect(container.querySelector('[data-testid="server-icon-seq-workspace"]')?.textContent).toBe('1');
+    expect(container.querySelector('[data-testid="server-icon-seq-s0"]')?.textContent).toBe('2');
+    expect(container.querySelector('[data-testid="server-icon-seq-s1"]')).toBeNull();
+    expect(container.querySelector('[data-testid="server-icon-seq-s2"]')?.textContent).toBe('3');
+    expect(container.querySelector('[data-testid="server-icon-seq-s3"]')?.textContent).toBe('4');
+  });
 });

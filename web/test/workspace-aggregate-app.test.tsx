@@ -2149,9 +2149,15 @@ describe('App Workspace Aggregate integration', () => {
       expect(screen.getByTestId('session-pane-deck_alpha_other').getAttribute('data-active')).toBe('true');
     });
 
-    // Press Meta+1 (server quick-switch for index 0 = k1-srv / current underlying server)
+    // Press Meta+1 while in Workspace Aggregate: stays in Workspace Aggregate (aria-pressed="true")
     act(() => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', metaKey: true, bubbles: true, cancelable: true }));
+    });
+    expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+
+    // Press Meta+2 (server quick-switch for slot #2 = k1-srv / current underlying server)
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '2', code: 'Digit2', metaKey: true, bubbles: true, cancelable: true }));
     });
 
     await waitFor(() => {
@@ -2537,4 +2543,99 @@ describe('App Workspace Aggregate integration', () => {
     });
     expect(openedShareTargets.length).toBe(opensAfterRevocation);
   }, 15_000);
+
+  it('numbers Workspace as #1 and servers #2/#3 in ServerIconBar, cycles via Alt+I/Alt+K, and quick-switches via Cmd+1..3 (including empty Workspace & 1-server toggle)', async () => {
+    const originalPlatform = navigator.platform;
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+    try {
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-ws-1', username: 'k1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+      const { App } = await import('../src/app.js');
+      render(<App />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('server-icon-seq-workspace').textContent).toBe('1');
+        expect(screen.getByTestId('server-icon-seq-srv-1').textContent).toBe('2');
+        expect(screen.getByTestId('server-icon-seq-srv-2').textContent).toBe('3');
+        expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+      });
+
+      // Alt+I (serverPrev) from 1st unfolded server (srv-1) enters Workspace Aggregate
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'i', code: 'KeyI', altKey: true, bubbles: true, cancelable: true }));
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      });
+
+      // Alt+K (serverNext) from Workspace enters 1st unfolded server (srv-1), then Alt+K enters srv-2, then Alt+K wraps into Workspace
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', altKey: true, bubbles: true, cancelable: true }));
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
+        expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+      });
+
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', altKey: true, bubbles: true, cancelable: true }));
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_decoy_brain').getAttribute('data-active')).toBe('true');
+      });
+
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', altKey: true, bubbles: true, cancelable: true }));
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      });
+
+      // Alt+I from Workspace wraps to last server (srv-2)
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'i', code: 'KeyI', altKey: true, bubbles: true, cancelable: true }));
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
+        expect(screen.getByTestId('session-pane-deck_decoy_brain').getAttribute('data-active')).toBe('true');
+      });
+
+      // Meta+1 enters Workspace directly, Meta+2 switches to srv-1, Meta+3 switches to srv-2
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', metaKey: true, bubbles: true, cancelable: true }));
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      });
+
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: '2', code: 'Digit2', metaKey: true, bubbles: true, cancelable: true }));
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
+        expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+      });
+
+      // Ctrl+W (macOS secondary serverPrev) from srv-1 also enters Workspace cleanly
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', code: 'KeyW', ctrlKey: true, bubbles: true, cancelable: true }));
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      });
+
+      // Ctrl+S (macOS secondary serverNext) exits Workspace back to srv-1
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', code: 'KeyS', ctrlKey: true, bubbles: true, cancelable: true }));
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
+        expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
+      });
+    } finally {
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: originalPlatform });
+    }
+  }, 20_000);
 });

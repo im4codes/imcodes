@@ -36568,7 +36568,7 @@ html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb:hover {
 }
 .server-icon-workspace-count {
   position: absolute;
-  top: -3px;
+  bottom: -3px;
   right: -3px;
   min-width: 14px;
   height: 14px;

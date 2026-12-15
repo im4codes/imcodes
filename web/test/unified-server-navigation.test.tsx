@@ -949,8 +949,9 @@ describe('Chromium responsive layout and interaction verification', () => {
           expect(layoutAudit.heights[10]).toBe(59);
           expect(layoutAudit.heights[11]).toBe(46);
           expect(await page.locator('.server-icon-account-badge').count()).toBe(4);
-          expect(await page.locator('[data-testid="server-icon-seq-dense-9"]').textContent()).toBe('10');
-          expect(await page.locator('[data-testid="server-icon-seq-shared-node-10"]').textContent()).toBe('11');
+          expect(await page.locator('[data-testid="server-icon-seq-workspace"]').textContent()).toBe('1');
+          expect(await page.locator('[data-testid="server-icon-seq-dense-9"]').textContent()).toBe('11');
+          expect(await page.locator('[data-testid="server-icon-seq-shared-node-10"]').textContent()).toBe('12');
           expect(await page.locator('.server-icon-upgrade').count()).toBe(3);
         }
       }

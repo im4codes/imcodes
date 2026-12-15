@@ -20,6 +20,11 @@ vi.mock('react-i18next', async () => {
 
 import i18n from '../../src/i18n/index.js';
 import { SUPPORTED_LOCALES } from '../../src/i18n/locales/index.js';
+import { WORKSPACE_AGGREGATE_VIRTUAL_SERVER_ID } from '@shared/workspace-aggregate.js';
+import {
+  buildServerRailNavTargets,
+  resolveCurrentServerRailNavId,
+} from '../../src/workspace-aggregate.js';
 import {
   MobileSwipeHud,
   resolveMobileSwipeTargets,
@@ -537,6 +542,66 @@ describe('resolveMobileSwipeTargets', () => {
         { step: 2, id: 'srv-2', label: 'mini-2' },
         { step: 3, id: 'srv-3', label: 'srv-3' },
       ],
+      left: [],
+      right: [],
+    });
+  });
+
+  it('includes Workspace Aggregate at slot #1 ahead of unfolded servers for single-server toggle and multi-server wrap', () => {
+    const singleServerNav = buildServerRailNavTargets([{ id: 'srv-1', name: 'only-host' }], 'Workspace');
+    expect(
+      resolveMobileSwipeTargets({
+        servers: singleServerNav,
+        currentServerId: resolveCurrentServerRailNavId({
+          aggregateViewActive: false,
+          manualDashboard: false,
+          selectedServerId: 'srv-1',
+        }),
+        tabs: [{ name: 'deck_one', label: 'one' }],
+        activeSession: 'deck_one',
+        selectedServerId: 'srv-1',
+        manualDashboard: false,
+      }),
+    ).toEqual({
+      up: [{ step: 1, id: WORKSPACE_AGGREGATE_VIRTUAL_SERVER_ID, label: 'Workspace' }],
+      down: [{ step: 1, id: WORKSPACE_AGGREGATE_VIRTUAL_SERVER_ID, label: 'Workspace' }],
+      left: [],
+      right: [],
+    });
+
+    expect(
+      resolveMobileSwipeTargets({
+        servers: singleServerNav,
+        currentServerId: resolveCurrentServerRailNavId({
+          aggregateViewActive: true,
+          manualDashboard: false,
+          selectedServerId: 'srv-1',
+        }),
+        tabs: [],
+        activeSession: null,
+        selectedServerId: 'srv-1',
+        manualDashboard: false,
+      }),
+    ).toEqual({
+      up: [{ step: 1, id: 'srv-1', label: 'only-host' }],
+      down: [{ step: 1, id: 'srv-1', label: 'only-host' }],
+      left: [],
+      right: [],
+    });
+
+    const zeroServerNav = buildServerRailNavTargets([], 'Workspace');
+    expect(
+      resolveMobileSwipeTargets({
+        servers: zeroServerNav,
+        currentServerId: WORKSPACE_AGGREGATE_VIRTUAL_SERVER_ID,
+        tabs: [],
+        activeSession: null,
+        selectedServerId: null,
+        manualDashboard: false,
+      }),
+    ).toEqual({
+      up: [],
+      down: [],
       left: [],
       right: [],
     });

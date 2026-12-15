@@ -1,6 +1,7 @@
 import {
   WORKSPACE_AGGREGATE_ACTIVE_STORAGE_PREFIX,
   WORKSPACE_AGGREGATE_MAX_ITEMS,
+  WORKSPACE_AGGREGATE_VIRTUAL_SERVER_ID,
 } from '@shared/workspace-aggregate.js';
 import type { GlobalTaskBrainSummary } from '@shared/global-task-mode.js';
 import type { SharedEntrySummary } from './api.js';
@@ -560,4 +561,59 @@ export function writeWorkspaceAggregateViewActive(scope: string, active: boolean
   } else {
     safeLocalStorageRemoveItem(key);
   }
+}
+
+export interface WorkspaceNavServerTarget<TServer extends { id: string; name?: string | null; isSharedIn?: boolean } = UnifiedServerItem> {
+  readonly id: string;
+  readonly name: string;
+  readonly isWorkspaceAggregate: boolean;
+  readonly server?: TServer;
+  readonly isSharedIn?: boolean;
+}
+
+/**
+ * Builds the unified ordered server-rail navigation target list with Workspace
+ * Aggregate as slot #1 (`index 0`) followed by every unfolded server.
+ */
+export function buildServerRailNavTargets<TServer extends { id: string; name?: string | null; isSharedIn?: boolean }>(
+  unfoldedServers: readonly TServer[],
+  workspaceTitle: string,
+  includeWorkspaceAggregate = true,
+): readonly WorkspaceNavServerTarget<TServer>[] {
+  const serverTargets: WorkspaceNavServerTarget<TServer>[] = unfoldedServers.map((server) => ({
+    id: server.id,
+    name: server.name || server.id,
+    isWorkspaceAggregate: false,
+    server,
+    isSharedIn: server.isSharedIn,
+  }));
+  if (!includeWorkspaceAggregate) return serverTargets;
+  return [
+    {
+      id: WORKSPACE_AGGREGATE_VIRTUAL_SERVER_ID,
+      name: workspaceTitle,
+      isWorkspaceAggregate: true,
+      isSharedIn: false,
+    },
+    ...serverTargets,
+  ];
+}
+
+/**
+ * Resolves the active navigation rail ID: returns `WORKSPACE_AGGREGATE_VIRTUAL_SERVER_ID`
+ * while Workspace Aggregate view is active outside manual Dashboard, `null` on Dashboard,
+ * or the active pending-share / selected server ID otherwise.
+ */
+export function resolveCurrentServerRailNavId(params: {
+  aggregateViewActive: boolean;
+  manualDashboard: boolean;
+  pendingServerId?: string | null;
+  selectedServerId: string | null | undefined;
+}): string | null {
+  // Prefer an active in-flight share target so consecutive shortcuts/swipes step from it
+  // even while manualDashboard or aggregateViewActive hasn't cleared yet.
+  if (params.pendingServerId) return params.pendingServerId;
+  if (params.manualDashboard) return null;
+  if (params.aggregateViewActive) return WORKSPACE_AGGREGATE_VIRTUAL_SERVER_ID;
+  return params.selectedServerId ?? null;
 }

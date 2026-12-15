@@ -192,7 +192,8 @@ export function ServerIconBar({
     );
   };
   const foldedServers: { server: ServerInfo; label: (typeof labels)[number] }[] = [];
-  let visibleSequence = 0;
+  // Workspace Aggregate sits at slot #1 above unfolded servers when enabled, so unfolded servers start at 2.
+  let visibleSequence = onSelectWorkspaceAggregate ? 1 : 0;
   const visibleIcons = servers.flatMap((server, index) => {
     const label = labels[index]!;
     if (foldedServerIds?.has(server.id)) {
@@ -225,6 +226,13 @@ export function ServerIconBar({
           aria-pressed={workspaceAggregateActive}
           onClick={onSelectWorkspaceAggregate}
         >
+          <span
+            class="server-icon-seq"
+            data-testid="server-icon-seq-workspace"
+            aria-hidden="true"
+          >
+            1
+          </span>
           <WorkspaceIcon size={18} />
           {workspaceAggregateCount > 0 && (
             <span class="server-icon-workspace-count" data-testid="server-icon-workspace-count">
