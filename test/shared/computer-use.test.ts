@@ -200,4 +200,94 @@ describe('computer use protocol', () => {
     expect(safety).toContain('shell_session1');
     expect(safety).toContain('stopOnWindowChange');
   });
+
+  it('exports multi-machine batch constants and validates ComputerUseRecipeV1 + dual-channel options', async () => {
+    const {
+      COMPUTER_USE_MULTI_MACHINE_DEFAULT_CONCURRENCY,
+      COMPUTER_USE_MULTI_MACHINE_MAX_CONCURRENCY,
+      COMPUTER_USE_MULTI_MACHINE_MAX_TARGETS,
+      COMPUTER_USE_OBSERVATION_MODES,
+      COMPUTER_USE_RECIPE_EARLY_STOP_POLICIES,
+      COMPUTER_USE_RECIPE_VERSION,
+      validateComputerUseArguments,
+      validateComputerUseRecipe,
+    } = await import('../../shared/computer-use.js');
+
+    expect(COMPUTER_USE_MULTI_MACHINE_MAX_TARGETS).toBe(16);
+    expect(COMPUTER_USE_MULTI_MACHINE_DEFAULT_CONCURRENCY).toBe(4);
+    expect(COMPUTER_USE_MULTI_MACHINE_MAX_CONCURRENCY).toBe(8);
+    expect(COMPUTER_USE_RECIPE_VERSION).toBe(1);
+    expect(COMPUTER_USE_RECIPE_EARLY_STOP_POLICIES).toEqual(['report', 'ai_heal']);
+    expect(COMPUTER_USE_OBSERVATION_MODES).toEqual(['elements', 'image', 'both']);
+
+    expect(validateComputerUseRecipe({
+      version: 1,
+      name: 'mac-win-settings-inspect',
+      tool: 'action_batch',
+      targetOs: 'macos',
+      observationMode: 'both',
+      onEarlyStop: 'ai_heal',
+      description: 'Inspect AX/UIA elements with fallback screenshot on early stop',
+      arguments: {
+        app: 'Finder',
+        returnStateAfter: 'snapshot',
+        imageFormat: 'jpeg',
+        imageQuality: 70,
+        imageMaxWidth: 1280,
+        maxNodes: 150,
+        maxDepth: 20,
+        steps: [{ tool: 'click', arguments: { x: 10, y: 20 } }],
+      },
+    })).toMatchObject({ ok: true, value: { version: 1, tool: 'action_batch', observationMode: 'both', onEarlyStop: 'ai_heal' } });
+
+    expect(validateComputerUseRecipe({
+      version: 1,
+      name: 'browser-login-check',
+      tool: 'browser_batch',
+      targetOs: 'any',
+      observationMode: 'elements',
+      onEarlyStop: 'report',
+      arguments: {
+        returnSnapshotAfter: true,
+        includeImage: true,
+        imageFormat: 'webp',
+        imageQuality: 60,
+        imageMaxWidth: 1024,
+        steps: [{ tool: 'browser_wait_for', arguments: { selector: '#ok', timeoutMs: 1000 } }],
+      },
+    })).toMatchObject({ ok: true });
+
+    for (const badRecipe of [
+      null,
+      { version: 2, name: 'x', tool: 'action_batch', onEarlyStop: 'report', arguments: { steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }] } },
+      { version: 1, name: '', tool: 'action_batch', onEarlyStop: 'report', arguments: { steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }] } },
+      { version: 1, name: 'bad-tool', tool: 'click', onEarlyStop: 'report', arguments: { x: 1, y: 1 } },
+      { version: 1, name: 'bad-shell', tool: 'action_batch', onEarlyStop: 'ai_heal', arguments: { steps: [{ tool: 'shell_session1', arguments: { command: 'id' } }] } },
+      { version: 1, name: 'bad-obs', tool: 'action_batch', observationMode: 'video', onEarlyStop: 'ai_heal', arguments: { steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }] } },
+      { version: 1, name: 'bad-policy', tool: 'action_batch', onEarlyStop: 'ignore', arguments: { steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }] } },
+      { version: 1, name: 'bad-img', tool: 'action_batch', onEarlyStop: 'report', arguments: { imageFormat: 'bmp', steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }] } },
+      { version: 1, name: 'extra', extra: true, tool: 'action_batch', onEarlyStop: 'report', arguments: { steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }] } },
+    ]) {
+      expect(validateComputerUseRecipe(badRecipe)).toMatchObject({ ok: false });
+    }
+
+    expect(validateComputerUseArguments('action_batch', {
+      steps: [{ tool: 'click', arguments: { x: 1, y: 1 } }],
+      imageQuality: 0,
+    })).toMatchObject({ ok: false, error: 'invalid_imageQuality' });
+    expect(validateComputerUseArguments('browser_batch', {
+      steps: [{ tool: 'browser_press', arguments: { key: 'Tab' } }],
+      imageMaxWidth: 200,
+    })).toMatchObject({ ok: false, error: 'invalid_imageMaxWidth' });
+    expect(validateComputerUseArguments('get_app_state', { maxNodes: 1501 })).toMatchObject({ ok: false, error: 'invalid_maxNodes' });
+    expect(validateComputerUseArguments('get_app_state', { maxDepth: 81 })).toMatchObject({ ok: false, error: 'invalid_maxDepth' });
+
+    const overview = computerUseDocs('overview');
+    const tools = computerUseDocs('tools');
+    expect(overview).toContain('machines=');
+    expect(overview).toContain('AXUIElement');
+    expect(overview).toContain('ComputerUseRecipeV1');
+    expect(tools).toContain('maxConcurrency');
+    expect(tools).toContain('continueOnError');
+  });
 });

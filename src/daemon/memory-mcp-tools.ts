@@ -142,6 +142,9 @@ import {
   COMPUTER_USE_OUTCOMES,
   COMPUTER_USE_MIN_TIMEOUT_MS,
   COMPUTER_USE_MAX_TIMEOUT_MS,
+  COMPUTER_USE_MULTI_MACHINE_DEFAULT_CONCURRENCY,
+  COMPUTER_USE_MULTI_MACHINE_MAX_CONCURRENCY,
+  COMPUTER_USE_MULTI_MACHINE_MAX_TARGETS,
   COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS,
   COMPUTER_USE_MAX_ARGUMENT_BYTES,
   COMPUTER_USE_MAX_TEXT_BYTES,
@@ -158,7 +161,7 @@ import {
 } from '../../shared/computer-use.js';
 import { FILE_TRANSFER_LIMITS, FILE_TRANSFER_PATH_MAX_BYTES } from '../../shared/transport/file-transfer.js';
 import { MACHINE_FILE_TRANSFER_TRANSPORT, type MachineFileTransferTransport } from '../../shared/machine-direct-file-transfer.js';
-import { isValidMachineTarget, MACHINE_DISPLAY_NAME_MAX, normalizeMachineDisplayName, normalizeMachineTarget } from '../../shared/machine-reference.js';
+import { isLocalComputerUseAlias, isValidMachineTarget, LOCAL_COMPUTER_USE_TARGETS, MACHINE_DISPLAY_NAME_MAX, normalizeMachineDisplayName, normalizeMachineTarget } from '../../shared/machine-reference.js';
 import { normalizeServerRemarkInput, SERVER_REMARK_MAX_CHARS } from '../../shared/server-remark.js';
 import { isControlledNodeId } from '../../shared/controlled-node-identity.js';
 import { MEMORY_PROJECT_SCOPE_REASON } from '../../shared/memory-project-scope.js';
@@ -913,12 +916,66 @@ const computerUseResultSchema = z.strictObject({
   if (!result.ok && result.error === undefined) ctx.addIssue({ code: 'custom', message: 'failed result requires error' });
 });
 
+const COMPUTER_USE_BATCH_ENTRY_OUTCOMES = [
+  ...COMPUTER_USE_OUTCOMES,
+  'skipped',
+] as const;
+
+type ComputerUseBatchEntryOutcome = (typeof COMPUTER_USE_BATCH_ENTRY_OUTCOMES)[number];
+
+const computerUseBatchEntrySchema = z.strictObject({
+  machine: z.string().min(1),
+  outcome: z.enum(COMPUTER_USE_BATCH_ENTRY_OUTCOMES),
+  result: z.record(z.string(), z.unknown()).optional(),
+  diagnostic: boundedUtf8String(COMPUTER_USE_MAX_ERROR_BYTES).optional(),
+  reason: mcpReasonSchema.optional(),
+  error: boundedUtf8String(COMPUTER_USE_MAX_ERROR_BYTES).optional(),
+  elapsedMs: z.number().int().nonnegative(),
+});
+
+const computerUseBatchSummarySchema = z.strictObject({
+  total: z.number().int().nonnegative(),
+  completed: z.number().int().nonnegative(),
+  toolError: z.number().int().nonnegative(),
+  notDispatched: z.number().int().nonnegative(),
+  dispatchedNoResult: z.number().int().nonnegative(),
+  skipped: z.number().int().nonnegative(),
+  elapsedMs: z.number().int().nonnegative(),
+});
+
 const computerUseDependencyResultSchema = z.discriminatedUnion('outcome', [
   z.strictObject({ outcome: z.literal('not_dispatched'), reason: mcpReasonSchema.optional(), error: boundedUtf8String(COMPUTER_USE_MAX_ERROR_BYTES).optional() }),
   z.strictObject({ outcome: z.literal('dispatched_no_result'), diagnostic: boundedUtf8String(COMPUTER_USE_MAX_ERROR_BYTES).optional() }),
   z.strictObject({ outcome: z.literal('completed'), result: computerUseResultSchema }),
   z.strictObject({ outcome: z.literal('tool_error'), result: computerUseResultSchema }),
 ]);
+
+type ParsedComputerUseDependencyResult = z.infer<typeof computerUseDependencyResultSchema>;
+
+async function runSingleComputerUseCall(
+  invoke: NonNullable<NonNullable<MemoryMcpToolDeps['machineDeps']>['computerUseCall']>,
+  params: {
+    machine: string;
+    tool: ComputerUseToolName;
+    arguments?: Record<string, unknown>;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  },
+): Promise<ParsedComputerUseDependencyResult> {
+  try {
+    const rawResult = await invoke(params);
+    const parsed = computerUseDependencyResultSchema.safeParse(rawResult);
+    return parsed.success ? parsed.data : { outcome: 'dispatched_no_result' };
+  } catch (err) {
+    let bounded = err instanceof Error ? err.message : String(err);
+    while (utf8ByteLength(bounded) > COMPUTER_USE_MAX_ERROR_BYTES) {
+      bounded = bounded.slice(0, Math.max(0, Math.floor(bounded.length * 0.85)));
+    }
+    return bounded
+      ? { outcome: 'dispatched_no_result', diagnostic: bounded }
+      : { outcome: 'dispatched_no_result' };
+  }
+}
 
 function readBooleanEnv(value: string | undefined): boolean | undefined {
   if (value == null) return undefined;
@@ -6509,13 +6566,21 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     },
     [MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL]: async (input, context) => {
       if (!deps.machineDeps?.computerUseCall) return error(MCP_ERROR_REASONS.FEATURE_DISABLED, 'computer use control is not available on this node');
-      const args = pickAllowedMcpArgs(input, ['machine', 'tool', 'arguments', 'timeoutMs']);
-      const machine = machineArg(args);
+      const args = pickAllowedMcpArgs(input, ['machine', 'machines', 'tool', 'arguments', 'timeoutMs', 'maxConcurrency', 'continueOnError']);
+      const hasSingle = args.machine !== undefined;
+      const hasMulti = args.machines !== undefined;
+      if (hasSingle && hasMulti) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'provide either machine or machines, not both');
+      }
+      if (!hasSingle && !hasMulti) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'machine or machines is required');
+      }
+
       const toolRaw = stringArg(args, 'tool');
-      if (!machine) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'machine must be a canonical nodeId, deprecated legacy alias, or local alias');
       if (!toolRaw || !(COMPUTER_USE_TOOLS as readonly string[]).includes(toolRaw)) {
         return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `tool must be one of ${COMPUTER_USE_TOOLS.join(', ')}`);
       }
+      const tool = toolRaw as ComputerUseToolName;
       const toolArgs = args.arguments === undefined ? undefined : args.arguments;
       if (toolArgs !== undefined && (typeof toolArgs !== 'object' || toolArgs === null || Array.isArray(toolArgs))) {
         return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'arguments must be an object');
@@ -6524,33 +6589,151 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `arguments must be at most ${COMPUTER_USE_MAX_ARGUMENT_BYTES} UTF-8 bytes`);
       }
       const argsCheck = validateComputerUseArguments(
-        toolRaw as ComputerUseToolName,
+        tool,
         toolArgs as Record<string, unknown> | undefined,
       );
       if (!argsCheck.ok) {
         return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `invalid computer use arguments (${argsCheck.error})`);
       }
       const timeoutMs = numberArg(args, 'timeoutMs');
-      const maxTimeoutMs = computerUseMaxTimeoutMs(toolRaw as ComputerUseToolName);
+      const maxTimeoutMs = computerUseMaxTimeoutMs(tool);
       if (timeoutMs !== undefined && (!Number.isInteger(timeoutMs) || timeoutMs < COMPUTER_USE_MIN_TIMEOUT_MS || timeoutMs > maxTimeoutMs)) {
         return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `timeoutMs must be an integer in [${COMPUTER_USE_MIN_TIMEOUT_MS}, ${maxTimeoutMs}] for ${toolRaw}`);
       }
-      const injectedResult = await deps.machineDeps.computerUseCall({
-        machine,
-        tool: toolRaw as ComputerUseToolName,
-        ...(toolArgs !== undefined ? { arguments: toolArgs as Record<string, unknown> } : {}),
-        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-        ...(context?.signal ? { signal: context.signal } : {}),
-      });
-      const parsedResult = computerUseDependencyResultSchema.safeParse(injectedResult);
-      if (!parsedResult.success) return { status: 'ok', outcome: 'dispatched_no_result' };
-      const result = parsedResult.data;
-      if (result.outcome === 'not_dispatched' && result.reason) return error(result.reason, result.error);
-      return result.outcome === 'not_dispatched'
-        ? { status: 'ok', outcome: result.outcome }
-        : result.outcome === 'dispatched_no_result'
-          ? { status: 'ok', outcome: result.outcome, ...(result.diagnostic ? { diagnostic: result.diagnostic } : {}) }
-          : { status: 'ok', outcome: result.outcome, result: result.result };
+
+      if (hasSingle) {
+        const machine = machineArg(args);
+        if (!machine) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'machine must be a canonical nodeId, deprecated legacy alias, or local alias');
+        const result = await runSingleComputerUseCall(deps.machineDeps.computerUseCall, {
+          machine,
+          tool,
+          ...(toolArgs !== undefined ? { arguments: toolArgs as Record<string, unknown> } : {}),
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          ...(context?.signal ? { signal: context.signal } : {}),
+        });
+        if (result.outcome === 'not_dispatched' && result.reason) return error(result.reason, result.error);
+        return result.outcome === 'not_dispatched'
+          ? { status: 'ok', outcome: result.outcome }
+          : result.outcome === 'dispatched_no_result'
+            ? { status: 'ok', outcome: result.outcome, ...(result.diagnostic ? { diagnostic: result.diagnostic } : {}) }
+            : { status: 'ok', outcome: result.outcome, result: result.result };
+      }
+
+      if (!Array.isArray(args.machines) || args.machines.length === 0 || args.machines.length > COMPUTER_USE_MULTI_MACHINE_MAX_TARGETS) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `machines must be an array of 1..${COMPUTER_USE_MULTI_MACHINE_MAX_TARGETS} targets`);
+      }
+      const dedupedMachines: string[] = [];
+      const seenMachines = new Set<string>();
+      for (let i = 0; i < args.machines.length; i += 1) {
+        const rawTarget = args.machines[i];
+        const normalized = typeof rawTarget === 'string' ? normalizeMachineTarget(rawTarget) : null;
+        if (!normalized) {
+          return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `machines[${i}] must be a canonical nodeId, deprecated legacy alias, or local alias`);
+        }
+        const canonicalTarget = isLocalComputerUseAlias(normalized) ? LOCAL_COMPUTER_USE_TARGETS[0] : normalized;
+        if (!seenMachines.has(canonicalTarget)) {
+          seenMachines.add(canonicalTarget);
+          dedupedMachines.push(canonicalTarget);
+        }
+      }
+
+      const rawMaxConcurrency = args.maxConcurrency;
+      if (rawMaxConcurrency !== undefined && (
+        typeof rawMaxConcurrency !== 'number'
+        || !Number.isInteger(rawMaxConcurrency)
+        || rawMaxConcurrency < 1
+        || rawMaxConcurrency > COMPUTER_USE_MULTI_MACHINE_MAX_CONCURRENCY
+      )) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `maxConcurrency must be an integer in [1, ${COMPUTER_USE_MULTI_MACHINE_MAX_CONCURRENCY}]`);
+      }
+      const maxConcurrency = rawMaxConcurrency ?? COMPUTER_USE_MULTI_MACHINE_DEFAULT_CONCURRENCY;
+
+      const rawContinueOnError = args.continueOnError;
+      if (rawContinueOnError !== undefined && typeof rawContinueOnError !== 'boolean') {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'continueOnError must be a boolean');
+      }
+      const continueOnError = rawContinueOnError ?? true;
+
+      const batchStartedAt = Date.now();
+      type BatchEntry = z.infer<typeof computerUseBatchEntrySchema>;
+      const entries: BatchEntry[] = new Array(dedupedMachines.length);
+      let nextIndex = 0;
+      let stopDispatching = false;
+      const invoke = deps.machineDeps.computerUseCall;
+
+      const worker = async (): Promise<void> => {
+        for (;;) {
+          if (stopDispatching || context?.signal?.aborted) {
+            return;
+          }
+          const idx = nextIndex;
+          if (idx >= dedupedMachines.length) return;
+          nextIndex += 1;
+          const targetMachine = dedupedMachines[idx]!;
+          const itemStartedAt = Date.now();
+          const res = await runSingleComputerUseCall(invoke, {
+            machine: targetMachine,
+            tool,
+            ...(toolArgs !== undefined ? { arguments: toolArgs as Record<string, unknown> } : {}),
+            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+            ...(context?.signal ? { signal: context.signal } : {}),
+          });
+          const elapsedMs = Math.max(0, Date.now() - itemStartedAt);
+          if (res.outcome !== 'completed' && !continueOnError) {
+            stopDispatching = true;
+          }
+          entries[idx] = {
+            machine: targetMachine,
+            outcome: res.outcome,
+            ...(res.outcome === 'completed' || res.outcome === 'tool_error' ? { result: res.result } : {}),
+            ...(res.outcome === 'dispatched_no_result' && res.diagnostic ? { diagnostic: res.diagnostic } : {}),
+            ...(res.outcome === 'not_dispatched' && res.reason ? { reason: res.reason } : {}),
+            ...(res.outcome === 'not_dispatched' && res.error ? { error: res.error } : {}),
+            elapsedMs,
+          };
+        }
+      };
+
+      const workerCount = Math.min(maxConcurrency, dedupedMachines.length);
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+      let completed = 0;
+      let toolError = 0;
+      let notDispatched = 0;
+      let dispatchedNoResult = 0;
+      let skipped = 0;
+
+      for (let i = 0; i < dedupedMachines.length; i += 1) {
+        if (!entries[i]) {
+          entries[i] = {
+            machine: dedupedMachines[i]!,
+            outcome: 'skipped' as ComputerUseBatchEntryOutcome,
+            elapsedMs: 0,
+          };
+        }
+        switch (entries[i]!.outcome) {
+          case 'completed': completed += 1; break;
+          case 'tool_error': toolError += 1; break;
+          case 'not_dispatched': notDispatched += 1; break;
+          case 'dispatched_no_result': dispatchedNoResult += 1; break;
+          case 'skipped': skipped += 1; break;
+        }
+      }
+
+      return {
+        status: 'ok',
+        batch: true,
+        summary: {
+          total: dedupedMachines.length,
+          completed,
+          toolError,
+          notDispatched,
+          dispatchedNoResult,
+          skipped,
+          elapsedMs: Math.max(0, Date.now() - batchStartedAt),
+        },
+        results: entries,
+      };
     },
     [MEMORY_MCP_TOOL_NAMES.CLOUD_DOCS]: async (input, context) => {
       if (!deps.cloudDocsDeps?.runCli) return error(MCP_ERROR_REASONS.FEATURE_DISABLED, 'cloud docs tool is not available on this node');
@@ -7279,39 +7462,65 @@ function wrapHandlers(handlers: Record<MemoryMcpToolName, MemoryMcpToolHandler>,
   return wrapped;
 }
 
-function computerUseTopLevelContent(result: ToolResult): CallToolResult['content'] {
-  if (result.status !== 'ok' || !('result' in result) || !result.result || typeof result.result !== 'object') {
-    return [{ type: 'text', text: JSON.stringify(result) }];
-  }
-  const computerResult = result.result as { content?: unknown };
-  if (!Array.isArray(computerResult.content)) return [{ type: 'text', text: JSON.stringify(result) }];
-  const images = computerResult.content.filter((item): item is { type: 'image'; data: string; mimeType: string } => (
-    Boolean(item)
+function isComputerUseImageItem(item: unknown): item is { type: 'image'; data: string; mimeType: string } {
+  return Boolean(item)
     && typeof item === 'object'
     && !Array.isArray(item)
     && (item as { type?: unknown }).type === 'image'
     && typeof (item as { data?: unknown }).data === 'string'
-    && typeof (item as { mimeType?: unknown }).mimeType === 'string'
-  ));
+    && typeof (item as { mimeType?: unknown }).mimeType === 'string';
+}
+
+function stripImagesFromComputerUseResult(
+  rawResult: unknown,
+  collected: Array<{ type: 'image'; data: string; mimeType: string }>,
+): unknown {
+  if (!rawResult || typeof rawResult !== 'object') return rawResult;
+  const computerResult = rawResult as { content?: unknown };
+  if (!Array.isArray(computerResult.content)) return rawResult;
+  let changed = false;
+  const strippedContent = computerResult.content.map((item) => {
+    if (!isComputerUseImageItem(item)) return item;
+    changed = true;
+    const imageIndex = collected.length;
+    collected.push(item);
+    return { type: 'image', mimeType: item.mimeType, attached: true, imageIndex };
+  });
+  return changed ? { ...(rawResult as Record<string, unknown>), content: strippedContent } : rawResult;
+}
+
+function computerUseTopLevelContent(result: ToolResult): CallToolResult['content'] {
+  if (result.status !== 'ok') {
+    return [{ type: 'text', text: JSON.stringify(result) }];
+  }
+  const images: Array<{ type: 'image'; data: string; mimeType: string }> = [];
+
+  if ('batch' in result && result.batch === true && Array.isArray(result.results)) {
+    const strippedResults = result.results.map((entry) => {
+      if (!entry || typeof entry !== 'object' || !('result' in entry) || !entry.result) return entry;
+      return {
+        ...(entry as Record<string, unknown>),
+        result: stripImagesFromComputerUseResult(entry.result, images),
+      };
+    });
+    if (images.length === 0) return [{ type: 'text', text: JSON.stringify(result) }];
+    return [
+      { type: 'text', text: JSON.stringify({ ...result, results: strippedResults }) },
+      ...images.map((item) => ({ type: 'image' as const, data: item.data, mimeType: item.mimeType })),
+    ];
+  }
+
+  if (!('result' in result) || !result.result) {
+    return [{ type: 'text', text: JSON.stringify(result) }];
+  }
+  const strippedSingle = stripImagesFromComputerUseResult(result.result, images);
   if (images.length === 0) return [{ type: 'text', text: JSON.stringify(result) }];
 
   // MCP clients only treat top-level ImageContent as model-visible vision
   // input. Keep the complete typed result in structuredContent, but do not
   // duplicate multi-megabyte base64 into the text block.
-  const textResult = {
-    ...result,
-    result: {
-      ...(result.result as Record<string, unknown>),
-      content: computerResult.content.map((item) => (
-        images.includes(item as { type: 'image'; data: string; mimeType: string })
-          ? { type: 'image', mimeType: (item as { mimeType: string }).mimeType, attached: true }
-          : item
-      )),
-    },
-  };
-
   return [
-    { type: 'text', text: JSON.stringify(textResult) },
+    { type: 'text', text: JSON.stringify({ ...result, result: strippedSingle }) },
     ...images.map((item) => ({ type: 'image' as const, data: item.data, mimeType: item.mimeType })),
   ];
 }
@@ -7818,11 +8027,19 @@ const schemas = {
     topic: z.enum(COMPUTER_USE_DOC_TOPICS),
   }),
   [MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL]: z.strictObject({
-    machine: machineTargetRuntimeSchema,
+    machine: machineTargetRuntimeSchema.optional(),
+    machines: z.array(machineTargetRuntimeSchema).min(1).max(COMPUTER_USE_MULTI_MACHINE_MAX_TARGETS).optional(),
     tool: z.enum(COMPUTER_USE_TOOLS),
     arguments: z.record(z.string(), z.unknown()).optional().describe(`Drag ${COMPUTER_USE_DRAG_DURATION_MIN_MS}..${COMPUTER_USE_DRAG_DURATION_MAX_MS}ms; batch<=${COMPUTER_USE_ACTION_BATCH_MAX_STEPS}/${COMPUTER_USE_BROWSER_BATCH_MAX_STEPS}.`),
     timeoutMs: z.number().int().min(COMPUTER_USE_MIN_TIMEOUT_MS).max(COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS).optional().describe(`GUI<=${COMPUTER_USE_MAX_TIMEOUT_MS}, shell<=${COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS}.`),
+    maxConcurrency: z.number().int().min(1).max(COMPUTER_USE_MULTI_MACHINE_MAX_CONCURRENCY).optional(),
+    continueOnError: z.boolean().optional(),
   }).superRefine((value, ctx) => {
+    const hasSingle = value.machine !== undefined;
+    const hasMulti = value.machines !== undefined;
+    if (hasSingle === hasMulti) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: [hasSingle ? 'machines' : 'machine'], message: 'provide exactly one of machine or machines' });
+    }
     if (value.timeoutMs !== undefined && value.timeoutMs > computerUseMaxTimeoutMs(value.tool)) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['timeoutMs'], message: `timeoutMs exceeds the maximum for ${value.tool}` });
     }
@@ -8021,15 +8238,35 @@ const machineToolOutputSchemas: Partial<Record<MemoryMcpToolName, z.ZodTypeAny>>
   }),
   [MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL]: z.strictObject({
     status: z.literal('ok'),
-    outcome: z.enum(COMPUTER_USE_OUTCOMES),
+    outcome: z.enum(COMPUTER_USE_OUTCOMES).optional(),
     result: computerUseResultSchema.optional(),
     diagnostic: boundedUtf8String(COMPUTER_USE_MAX_ERROR_BYTES).optional(),
+    batch: z.literal(true).optional(),
+    summary: z.unknown().optional(),
+    results: z.array(z.unknown()).optional(),
   }).superRefine((value, ctx) => {
+    if (value.batch === true) {
+      if (value.summary === undefined || value.results === undefined) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'batch computer_use_call requires summary and results' });
+      }
+      if (!computerUseBatchSummarySchema.safeParse(value.summary).success
+        || !z.array(computerUseBatchEntrySchema).max(COMPUTER_USE_MULTI_MACHINE_MAX_TARGETS).safeParse(value.results).success) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'invalid batch computer_use_call summary or results' });
+      }
+      if (value.outcome !== undefined || value.result !== undefined || value.diagnostic !== undefined) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'batch computer_use_call forbids top-level single fields' });
+      }
+      return;
+    }
+    if (value.outcome === undefined) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'single computer_use_call requires outcome' });
+      return;
+    }
     if ((value.outcome === 'completed' || value.outcome === 'tool_error') !== (value.result !== undefined)) {
-      ctx.addIssue({ code: 'custom', message: 'computer_use_call outcome/result mismatch' });
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'computer_use_call outcome/result mismatch' });
     }
     if (value.diagnostic !== undefined && value.outcome !== 'dispatched_no_result') {
-      ctx.addIssue({ code: 'custom', message: `${value.outcome} forbids diagnostic` });
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: `${value.outcome} forbids diagnostic` });
     }
   }),
   [MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN]: z.strictObject({

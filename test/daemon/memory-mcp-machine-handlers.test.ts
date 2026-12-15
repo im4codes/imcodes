@@ -419,4 +419,186 @@ describe('exec_remote / list_machines handlers (10.12)', () => {
       await server.close();
     }
   });
+
+  it('computer_use_call multi-machine batch: validates boundaries, deduplicates, bounds concurrency, handles continueOnError=false, and forwards abort', async () => {
+    let activeCalls = 0;
+    let peakCalls = 0;
+    const seenSignals = new Map<string, AbortSignal | undefined>();
+    const releaseWaiters: Record<string, () => void> = {};
+
+    const computerUse = vi.fn(async ({ machine, tool, signal }: {
+      machine: string;
+      tool: 'list_apps' | 'action_batch';
+      signal?: AbortSignal;
+    }) => {
+      seenSignals.set(machine, signal);
+      activeCalls += 1;
+      peakCalls = Math.max(peakCalls, activeCalls);
+      try {
+        if (machine === 'slow-fail') {
+          await new Promise<void>((r) => {
+            releaseWaiters[machine] = r;
+          });
+          return { outcome: 'not_dispatched' as const, reason: MCP_ERROR_REASONS.EXEC_OFFLINE, error: 'offline' };
+        }
+        if (machine === 'in-flight-ok') {
+          await new Promise<void>((r) => {
+            releaseWaiters[machine] = r;
+          });
+        }
+        if (machine === 'tool-err') {
+          return {
+            outcome: 'tool_error' as const,
+            result: {
+              correlationId: 'cu-tool-err-1',
+              ok: false,
+              tool,
+              content: [{ type: 'text' as const, text: 'stoppedEarly' }],
+              error: 'window_changed',
+              durationMs: 4,
+            },
+          };
+        }
+        if (machine === 'throws-err') {
+          throw new Error('socket reset');
+        }
+        return {
+          outcome: 'completed' as const,
+          result: {
+            correlationId: `cu-${machine}-1234`,
+            ok: true,
+            tool,
+            content: [
+              { type: 'text' as const, text: `state:${machine}` },
+              { type: 'image' as const, data: 'ZmFrZQ==', mimeType: 'image/png' as const },
+            ],
+            durationMs: 3,
+          },
+        };
+      } finally {
+        activeCalls -= 1;
+      }
+    });
+
+    const machineDeps: MachineToolDeps = {
+      listMachines: async () => [],
+      execRemote: async () => ({ outcome: 'completed' as const }),
+      computerUseCall: computerUse,
+    };
+    const handlers = createMemoryMcpToolHandlers(caller(), { machineDeps });
+
+    // Validation boundaries before dispatching any call
+    for (const badInput of [
+      { machine: 'local', machines: ['local'], tool: 'list_apps' },
+      { tool: 'list_apps' },
+      { machines: [], tool: 'list_apps' },
+      { machines: Array.from({ length: 17 }, (_, i) => `10000000${String(i).padStart(2, '0')}`), tool: 'list_apps' },
+      { machines: ['local', 'bad target'], tool: 'list_apps' },
+      { machines: ['local'], tool: 'list_apps', maxConcurrency: 0 },
+      { machines: ['local'], tool: 'list_apps', maxConcurrency: 9 },
+      { machines: ['local'], tool: 'list_apps', continueOnError: 'yes' },
+      { machines: ['local'], tool: 'action_batch', arguments: { steps: [] } },
+    ]) {
+      expect(await handlers[computerUseCall](badInput)).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED });
+    }
+    expect(computerUse).not.toHaveBeenCalled();
+
+    // Deduplication + bounded concurrency + mixed outcomes + continueOnError=true
+    const mixedRes = await handlers[computerUseCall]({
+      machines: ['2519154400', '^^(2519154400)', 'tool-err', 'throws-err', '7454097385', 'local', 'self'],
+      tool: 'list_apps',
+      maxConcurrency: 2,
+    }) as Record<string, unknown>;
+    expect(computerUse).toHaveBeenCalledTimes(5);
+    expect(peakCalls).toBeLessThanOrEqual(2);
+    expect(mixedRes).toMatchObject({
+      status: 'ok',
+      batch: true,
+      summary: {
+        total: 5,
+        completed: 3,
+        toolError: 1,
+        notDispatched: 0,
+        dispatchedNoResult: 1,
+        skipped: 0,
+      },
+    });
+    const mixedResults = mixedRes.results as Array<Record<string, unknown>>;
+    expect(mixedResults.map((r) => r.machine)).toEqual(['2519154400', 'tool-err', 'throws-err', '7454097385', 'local']);
+    expect(mixedResults[2]).toMatchObject({ outcome: 'dispatched_no_result', diagnostic: 'socket reset' });
+
+    // continueOnError=false: stops queueing remaining unstarted targets while letting in-flight settle cleanly
+    computerUse.mockClear();
+    const stopPending = handlers[computerUseCall]({
+      machines: ['slow-fail', 'in-flight-ok', 'after-stop-1', 'after-stop-2'],
+      tool: 'list_apps',
+      maxConcurrency: 2,
+      continueOnError: false,
+    }) as Promise<Record<string, unknown>>;
+    await vi.waitFor(() => expect(releaseWaiters['slow-fail'] && releaseWaiters['in-flight-ok']).toBeTruthy());
+    releaseWaiters['slow-fail']!();
+    await new Promise((r) => setTimeout(r, 15));
+    releaseWaiters['in-flight-ok']!();
+    const stopRes = await stopPending;
+    expect(computerUse).toHaveBeenCalledTimes(2);
+    expect(stopRes).toMatchObject({
+      status: 'ok',
+      batch: true,
+      summary: { total: 4, completed: 1, notDispatched: 1, skipped: 2 },
+    });
+    expect((stopRes.results as Array<Record<string, unknown>>).map((r) => r.outcome)).toEqual([
+      'not_dispatched',
+      'completed',
+      'skipped',
+      'skipped',
+    ]);
+
+    // context.signal abort propagates to in-flight call and skips remaining targets
+    computerUse.mockClear();
+    const ac = new AbortController();
+    const abortPending = handlers[computerUseCall]({
+      machines: ['in-flight-ok', 'queued-after-abort'],
+      tool: 'list_apps',
+      maxConcurrency: 1,
+    }, { signal: ac.signal }) as Promise<Record<string, unknown>>;
+    await vi.waitFor(() => expect(releaseWaiters['in-flight-ok']).toBeTruthy());
+    ac.abort();
+    expect(seenSignals.get('in-flight-ok')?.aborted).toBe(true);
+    releaseWaiters['in-flight-ok']!();
+    const abortRes = await abortPending;
+    expect(computerUse).toHaveBeenCalledTimes(1);
+    expect((abortRes.results as Array<Record<string, unknown>>).map((r) => r.outcome)).toEqual(['completed', 'skipped']);
+
+    // Full McpServer round-trip extracts top-level ImageContent for each batch machine result
+    computerUse.mockClear();
+    const server = new McpServer({ name: 'test-cu-batch', version: '1' });
+    registerMemoryMcpTools(server, caller(), { machineDeps });
+    const client = new Client({ name: 'test-cu-client', version: '1' });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([client.connect(a), server.connect(b)]);
+    try {
+      const mcpOut = await client.callTool({
+        name: computerUseCall,
+        arguments: {
+          machines: ['2519154400', '7454097385'],
+          tool: 'action_batch',
+          arguments: {
+            app: 'Settings',
+            returnStateAfter: 'snapshot',
+            steps: [{ tool: 'click', arguments: { x: 5, y: 5 } }],
+          },
+          maxConcurrency: 2,
+        },
+      });
+      expect(mcpOut.isError).not.toBe(true);
+      const content = mcpOut.content as Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+      expect(content.filter((c) => c.type === 'image')).toHaveLength(2);
+      const summaryJson = JSON.parse(content[0]!.text!);
+      expect(summaryJson.summary).toMatchObject({ total: 2, completed: 2 });
+      expect(JSON.stringify(summaryJson.results)).not.toContain('ZmFrZQ==');
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
 });

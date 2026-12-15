@@ -131,6 +131,9 @@ import { fileTransferMcpTimeoutMs } from '../../shared/transport/file-transfer.j
 import { MCP_TOOL_DISCOVERY_NAME } from '../../shared/mcp-tool-discovery.js';
 import {
   COMPUTER_USE_MIN_TIMEOUT_MS,
+  COMPUTER_USE_MULTI_MACHINE_DEFAULT_CONCURRENCY,
+  COMPUTER_USE_MULTI_MACHINE_MAX_CONCURRENCY,
+  COMPUTER_USE_MULTI_MACHINE_MAX_TARGETS,
   computerUseDefaultTimeoutMs,
   computerUseMaxTimeoutMs,
   isComputerUseTool,
@@ -264,9 +267,16 @@ export async function resolveOperationGuardTimeoutMs(
       : computerUseDefaultTimeoutMs(tool);
     const maxForTool = computerUseMaxTimeoutMs(tool);
     const effective = Math.min(Math.max(rawTimeout, COMPUTER_USE_MIN_TIMEOUT_MS), maxForTool);
+    const targetCount = Array.isArray(input?.machines)
+      ? Math.min(Math.max(input.machines.length, 1), COMPUTER_USE_MULTI_MACHINE_MAX_TARGETS)
+      : 1;
+    const rawConc = typeof input?.maxConcurrency === 'number' && Number.isInteger(input.maxConcurrency)
+      ? Math.min(Math.max(input.maxConcurrency, 1), COMPUTER_USE_MULTI_MACHINE_MAX_CONCURRENCY)
+      : COMPUTER_USE_MULTI_MACHINE_DEFAULT_CONCURRENCY;
+    const waves = targetCount > 1 ? Math.ceil(targetCount / Math.min(rawConc, targetCount)) : 1;
     return Math.min(
-      Math.max(effective + MACHINE_MCP_TIMEOUT_HEADROOM_MS, defaultRequestTimeoutMs),
-      maxForTool + MACHINE_MCP_TIMEOUT_HEADROOM_MS,
+      Math.max(effective * waves + MACHINE_MCP_TIMEOUT_HEADROOM_MS, defaultRequestTimeoutMs),
+      maxForTool * waves + MACHINE_MCP_TIMEOUT_HEADROOM_MS,
     );
   }
   return undefined;

@@ -1812,4 +1812,21 @@ done
       server.close();
     }
   });
+
+  it('drops uncompressible oversized >2MB desktop image without corrupting base64 and preserves text elements', async () => {
+    const { normalizeOpenComputerUseParsedResult } = await import('../../src/node/computer-use-runner.js');
+    const { COMPUTER_USE_MAX_IMAGE_BASE64_BYTES } = await import('../../shared/computer-use.js');
+    const fakeTooBig = 'A'.repeat(COMPUTER_USE_MAX_IMAGE_BASE64_BYTES + 128);
+    const norm = await normalizeOpenComputerUseParsedResult('get_app_state', { includeImage: true, maxNodes: 2 }, {
+      content: [
+        { type: 'text', text: '[0] button One\n[1] button Two\n[2] button Three' },
+        { type: 'image', data: fakeTooBig, mimeType: 'image/png' },
+      ],
+    });
+    expect(norm.isError).toBe(false);
+    expect(norm.truncated).toBe(true);
+    expect(norm.content).toEqual([
+      { type: 'text', text: '[0] button One\n[1] button Two\ntruncated: 1 nodes omitted' },
+    ]);
+  });
 });

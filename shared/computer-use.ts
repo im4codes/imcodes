@@ -113,6 +113,36 @@ export const COMPUTER_USE_BROWSER_BATCH_ALLOWED_STEP_TOOLS = [
 ] as const;
 export const COMPUTER_USE_POST_STATE_MODES = ['none', 'app_state', 'snapshot'] as const;
 export type ComputerUsePostStateMode = (typeof COMPUTER_USE_POST_STATE_MODES)[number];
+export const COMPUTER_USE_MULTI_MACHINE_MAX_TARGETS = 16 as const;
+export const COMPUTER_USE_MULTI_MACHINE_DEFAULT_CONCURRENCY = 4 as const;
+export const COMPUTER_USE_MULTI_MACHINE_MAX_CONCURRENCY = 8 as const;
+export const COMPUTER_USE_RECIPE_VERSION = 1 as const;
+export const COMPUTER_USE_RECIPE_EARLY_STOP_POLICIES = ['report', 'ai_heal'] as const;
+export type ComputerUseRecipeEarlyStopPolicy = (typeof COMPUTER_USE_RECIPE_EARLY_STOP_POLICIES)[number];
+export const COMPUTER_USE_OBSERVATION_MODES = ['elements', 'image', 'both'] as const;
+export type ComputerUseObservationMode = (typeof COMPUTER_USE_OBSERVATION_MODES)[number];
+export const COMPUTER_USE_RECIPE_TOOLS = ['action_batch', 'browser_batch'] as const;
+export type ComputerUseRecipeToolName = (typeof COMPUTER_USE_RECIPE_TOOLS)[number];
+export const COMPUTER_USE_RECIPE_TARGET_OSES = ['macos', 'windows', 'linux', 'any'] as const;
+export type ComputerUseRecipeTargetOs = (typeof COMPUTER_USE_RECIPE_TARGET_OSES)[number];
+export const COMPUTER_USE_STATE_MAX_NODES = 1_500 as const;
+export const COMPUTER_USE_STATE_MAX_DEPTH = 80 as const;
+export const COMPUTER_USE_IMAGE_FORMATS = ['jpeg', 'png', 'webp'] as const;
+export const COMPUTER_USE_IMAGE_QUALITY_MIN = 1 as const;
+export const COMPUTER_USE_IMAGE_QUALITY_MAX = 100 as const;
+export const COMPUTER_USE_IMAGE_MAX_WIDTH_MIN = 320 as const;
+export const COMPUTER_USE_IMAGE_MAX_WIDTH_MAX = 3_840 as const;
+
+export interface ComputerUseRecipeV1 {
+  version: typeof COMPUTER_USE_RECIPE_VERSION;
+  name: string;
+  tool: ComputerUseRecipeToolName;
+  arguments: Record<string, unknown>;
+  targetOs?: ComputerUseRecipeTargetOs;
+  observationMode?: ComputerUseObservationMode;
+  onEarlyStop: ComputerUseRecipeEarlyStopPolicy;
+  description?: string;
+}
 /** Recommended reasoning effort and low-tier subscription models for OCU GUI loops (zero extra API cost). */
 export const COMPUTER_USE_DEFAULT_MODEL_EFFORT = 'low' as const;
 export const COMPUTER_USE_RECOMMENDED_SUBSCRIPTION_LOW_MODELS = {
@@ -304,6 +334,41 @@ export function validateComputerUseArguments(
       return { ok: false, error: 'invalid_returnSnapshotAfter' };
     }
   }
+  if (args.includeImage !== undefined && typeof args.includeImage !== 'boolean') {
+    return { ok: false, error: 'invalid_includeImage' };
+  }
+  if (args.includeState !== undefined && typeof args.includeState !== 'boolean') {
+    return { ok: false, error: 'invalid_includeState' };
+  }
+  if (args.imageFormat !== undefined) {
+    if (typeof args.imageFormat !== 'string' || !(COMPUTER_USE_IMAGE_FORMATS as readonly string[]).includes(args.imageFormat)) {
+      return { ok: false, error: 'invalid_imageFormat' };
+    }
+  }
+  if (args.imageQuality !== undefined) {
+    const q = args.imageQuality;
+    if (typeof q !== 'number' || !Number.isFinite(q) || q < COMPUTER_USE_IMAGE_QUALITY_MIN || q > COMPUTER_USE_IMAGE_QUALITY_MAX) {
+      return { ok: false, error: 'invalid_imageQuality' };
+    }
+  }
+  if (args.imageMaxWidth !== undefined) {
+    const w = args.imageMaxWidth;
+    if (typeof w !== 'number' || !Number.isFinite(w) || w < COMPUTER_USE_IMAGE_MAX_WIDTH_MIN || w > COMPUTER_USE_IMAGE_MAX_WIDTH_MAX) {
+      return { ok: false, error: 'invalid_imageMaxWidth' };
+    }
+  }
+  if (args.maxNodes !== undefined) {
+    const mn = args.maxNodes;
+    if (typeof mn !== 'number' || !Number.isInteger(mn) || mn < 1 || mn > COMPUTER_USE_STATE_MAX_NODES) {
+      return { ok: false, error: 'invalid_maxNodes' };
+    }
+  }
+  if (args.maxDepth !== undefined) {
+    const md = args.maxDepth;
+    if (typeof md !== 'number' || !Number.isInteger(md) || md < 1 || md > COMPUTER_USE_STATE_MAX_DEPTH) {
+      return { ok: false, error: 'invalid_maxDepth' };
+    }
+  }
 
   if (tool === 'action_batch') {
     if (args.stopOnWindowChange !== undefined && typeof args.stopOnWindowChange !== 'boolean') {
@@ -412,6 +477,70 @@ export function validateComputerUseArguments(
   }
 
   return { ok: true, value: args };
+}
+
+const COMPUTER_USE_RECIPE_KEYS = new Set([
+  'version',
+  'name',
+  'tool',
+  'arguments',
+  'targetOs',
+  'observationMode',
+  'onEarlyStop',
+  'description',
+]);
+
+export function validateComputerUseRecipe(raw: unknown): ValidationResult<ComputerUseRecipeV1> {
+  if (!isRecord(raw)) return { ok: false, error: 'not_object' };
+  for (const key of Object.keys(raw)) {
+    if (!COMPUTER_USE_RECIPE_KEYS.has(key)) return { ok: false, error: `unknown_field:${key}` };
+  }
+  if (raw.version !== COMPUTER_USE_RECIPE_VERSION) return { ok: false, error: 'invalid_version' };
+  if (!isNonEmptyString(raw.name) || raw.name.trim().length > 128) return { ok: false, error: 'invalid_name' };
+  if (typeof raw.tool !== 'string' || !(COMPUTER_USE_RECIPE_TOOLS as readonly string[]).includes(raw.tool)) {
+    return { ok: false, error: 'invalid_tool' };
+  }
+  const tool = raw.tool as ComputerUseRecipeToolName;
+  if (!isRecord(raw.arguments)) return { ok: false, error: 'invalid_arguments' };
+  if (utf8ByteLength(JSON.stringify(raw.arguments)) > COMPUTER_USE_MAX_ARGUMENT_BYTES) {
+    return { ok: false, error: 'arguments_too_large' };
+  }
+  const argsCheck = validateComputerUseArguments(tool, raw.arguments);
+  if (!argsCheck.ok) return argsCheck;
+  if (raw.targetOs !== undefined) {
+    if (typeof raw.targetOs !== 'string'
+      || !(COMPUTER_USE_RECIPE_TARGET_OSES as readonly string[]).includes(raw.targetOs)) {
+      return { ok: false, error: 'invalid_targetOs' };
+    }
+  }
+  if (raw.observationMode !== undefined) {
+    if (typeof raw.observationMode !== 'string'
+      || !(COMPUTER_USE_OBSERVATION_MODES as readonly string[]).includes(raw.observationMode)) {
+      return { ok: false, error: 'invalid_observationMode' };
+    }
+  }
+  if (typeof raw.onEarlyStop !== 'string'
+    || !(COMPUTER_USE_RECIPE_EARLY_STOP_POLICIES as readonly string[]).includes(raw.onEarlyStop)) {
+    return { ok: false, error: 'invalid_onEarlyStop' };
+  }
+  if (raw.description !== undefined) {
+    if (typeof raw.description !== 'string' || utf8ByteLength(raw.description) > 1024) {
+      return { ok: false, error: 'invalid_description' };
+    }
+  }
+  return {
+    ok: true,
+    value: {
+      version: COMPUTER_USE_RECIPE_VERSION,
+      name: raw.name.trim(),
+      tool,
+      arguments: raw.arguments,
+      ...(raw.targetOs !== undefined ? { targetOs: raw.targetOs as ComputerUseRecipeTargetOs } : {}),
+      ...(raw.observationMode !== undefined ? { observationMode: raw.observationMode as ComputerUseObservationMode } : {}),
+      onEarlyStop: raw.onEarlyStop as ComputerUseRecipeEarlyStopPolicy,
+      ...(raw.description !== undefined ? { description: raw.description } : {}),
+    },
+  };
 }
 
 export function validateComputerUseFrame(raw: unknown): ValidationResult<ComputerUseFrame> {
@@ -528,7 +657,8 @@ export function computerUseDocs(topic: ComputerUseDocTopic): string {
     case 'overview':
       return [
         'Computer Use controls GUI apps either on the current full imcodes daemon host (machine=local) or on a controlled machine through a typed helper running in the active user desktop session.',
-        'The agent never receives shell access for this surface: call computer_use_call with one named tool and JSON arguments.',
+        'The agent never receives shell access for this surface: call computer_use_call with one named tool and JSON arguments. To drive the same deterministic step or batch across a fleet in parallel, pass machines=[...] (1..16 canonical targets, deduplicated) with optional maxConcurrency (1..8, default 4) and continueOnError (default true).',
+        'Use dual-channel observation cleanly: prefer native OS/DOM elements first (macOS AXUIElement and Windows UI Automation via accessibility_tree / get_app_state; Chrome/Edge CDP CSS/text selectors via browser_*), and pair them with compressed screenshots (returnStateAfter="snapshot" or includeImage=true) whenever inspecting custom-drawn/Canvas views or diagnosing early-stop failures. Package repeatable deterministic batch sequences as ComputerUseRecipeV1 (validateComputerUseRecipe) for scheduled unattended replay.',
         'OCU 2.0 runs strictly on existing user subscriptions with zero per-usage Realtime/Live video API fees. Default the OCU vision/control loop to low reasoning effort (effort="low") and lightweight subscription models: agy-sdk gemini-4-hydrogen-low (hy low), claude-code-sdk haiku with low reasoning effort (haiku low), or codex-sdk terra with low reasoning effort (terra low).',
         'Keep only a sliding 1-2 recent compressed states/frames in context and combine action+observe into a single turn via returnStateAfter / returnSnapshotAfter, action_batch, and browser_batch.',
         'A request that names a CLI, executable, script, terminal command, or shell operation is not a GUI request. Route it through exec_remote for session-0/SYSTEM, or through shell_session1 only when it genuinely requires the active signed-in user session; never select OCU merely because the target is a Windows machine.',
@@ -546,9 +676,10 @@ export function computerUseDocs(topic: ComputerUseDocTopic): string {
         '4. computer_use_docs for the relevant topic/tool details only.',
         '5. computer_use_call tool=list_apps to discover app ids.',
         '6. For semantic observation, call computer_use_call tool=accessibility_tree with an app id. For element/index actions, call tool=get_app_state first to discover stable element indexes; pure coordinate click can use the fast path directly when the target is known.',
-        '7. When performing a known deterministic sequence on the ALREADY VISIBLE window or page (e.g. multi-field form fill, click+type+Enter, or browser_wait_for -> browser_fill -> browser_click), prefer action_batch or browser_batch with returnStateAfter="app_state" / returnSnapshotAfter=true so observe+act completes in fewer rounds. NEVER blindly batch coordinates across unshown/unknown pages.',
-        '8. For single-step GUI actions that transition UI, pass returnStateAfter="app_state" (desktop) or returnSnapshotAfter=true (browser) instead of issuing a separate observe call.',
-        '9. For web pages, prefer browser_* / browser_batch tools and pull computer_use_docs topic=browser only when browser automation details are needed.',
+        '7. When performing a known deterministic sequence on the ALREADY VISIBLE window or page (e.g. multi-field form fill, click+type+Enter, or browser_wait_for -> browser_fill -> browser_click), prefer action_batch or browser_batch with returnStateAfter="app_state" / "snapshot" or returnSnapshotAfter=true so observe+act completes in fewer rounds. NEVER blindly batch coordinates across unshown/unknown pages.',
+        '8. Dual-channel & fleet recipe pattern: capture native elements (AX/UIA/CDP) alongside compressed screenshots (returnStateAfter="snapshot" or includeImage=true with imageFormat/imageQuality/imageMaxWidth) for custom UIs or early-stop self-healing, dispatch across fleets with computer_use_call(machines=[...], maxConcurrency, continueOnError), and save proven sequences as ComputerUseRecipeV1 (tool, observationMode=elements|image|both, onEarlyStop=report|ai_heal) for cron + low-tier recovery.',
+        '9. For single-step GUI actions that transition UI, pass returnStateAfter="app_state" / "snapshot" (desktop) or returnSnapshotAfter=true (browser) instead of issuing a separate observe call.',
+        '10. For web pages, prefer browser_* / browser_batch tools and pull computer_use_docs topic=browser only when browser automation details are needed.',
       ].join('\n');
     case 'tools':
       return [
@@ -559,7 +690,8 @@ export function computerUseDocs(topic: ComputerUseDocTopic): string {
         'accessibility_tree: read-only semantic UI observation through the signed helper accessibility tree (AX on macOS, UI Automation on Windows, AT-SPI when available). It is an explicit alias of get_app_state; permissions or unsupported platforms return an actionable error and do not affect screenshot/input tools.',
         `click, perform_secondary_action, scroll, drag: pointer/UI actions. On Windows, coordinate drag accepts optional duration_ms=${COMPUTER_USE_DRAG_DURATION_MIN_MS}..${COMPUTER_USE_DRAG_DURATION_MAX_MS} for cursor travel duration; omit it for normal speed.`,
         'type_text, press_key, set_value: keyboard/value actions.',
-        `action_batch: fail-closed desktop batch (1..${COMPUTER_USE_ACTION_BATCH_MAX_STEPS} steps). Allowed step tools: ${COMPUTER_USE_ACTION_BATCH_ALLOWED_STEP_TOOLS.join(', ')} (sleep ms=${COMPUTER_USE_BATCH_SLEEP_MIN_MS}..${COMPUTER_USE_BATCH_SLEEP_MAX_MS}; shell_session1 and nested batches forbidden). Checks stopOnWindowChange (default true) and optional expectedApp/expectedWindowTitle before every step and aborts remaining steps immediately on window change or failure, returning stoppedEarly/stopReason/completedSteps/failedStepIndex plus trailing state when returnStateAfter="app_state" (default) or "snapshot" (or "none"). Older edge helpers without batch support return an unknown-tool error cleanly; fall back to single-step tools there.`,
+        `computer_use_call multi-machine batching: omit machine and pass machines=[...] (1..${COMPUTER_USE_MULTI_MACHINE_MAX_TARGETS} canonical targets, deduplicated), maxConcurrency (1..${COMPUTER_USE_MULTI_MACHINE_MAX_CONCURRENCY}, default ${COMPUTER_USE_MULTI_MACHINE_DEFAULT_CONCURRENCY}), and continueOnError (default true; false skips queued unstarted machines after any non-completed machine result). Each machine goes through the full single-machine ACL/authority/timeout pipeline.`,
+        `action_batch: fail-closed desktop batch (1..${COMPUTER_USE_ACTION_BATCH_MAX_STEPS} steps). Allowed step tools: ${COMPUTER_USE_ACTION_BATCH_ALLOWED_STEP_TOOLS.join(', ')} (sleep ms=${COMPUTER_USE_BATCH_SLEEP_MIN_MS}..${COMPUTER_USE_BATCH_SLEEP_MAX_MS}; shell_session1 and nested batches forbidden). Checks stopOnWindowChange (default true) and optional expectedApp/expectedWindowTitle before every step and aborts remaining steps immediately on window change or failure, returning stoppedEarly/stopReason/completedSteps/failedStepIndex plus trailing native AX/UIA elements and (for "snapshot") compressed screenshot when returnStateAfter="app_state" (default) or "snapshot" (or "none").`,
         'Arguments are open-computer-use-compatible. Call accessibility_tree or get_app_state first to find app ids and element indexes; only displayed element indexes are safe to reuse. If a target was omitted, narrow the app/window or increase maxNodes and refresh state. Pure coordinate click may skip state and uses a Windows fast path when possible.',
         'Single-step desktop actions omit screenshots and full UI state by default (returnStateAfter="none") for low-latency control. Pass arguments.returnStateAfter="app_state"|"snapshot" (or includeState=true / includeImage=true; optional imageFormat=jpeg|webp|png, imageQuality=1..100, imageMaxWidth=320..3840) to return the post-action state in the same response.',
         `GUI and browser methods keep the ${COMPUTER_USE_MIN_TIMEOUT_MS.toLocaleString('en-US')}..${COMPUTER_USE_MAX_TIMEOUT_MS.toLocaleString('en-US')} ms timeout range; only shell_session1 permits up to ${COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS.toLocaleString('en-US')} ms (defaults to ${COMPUTER_USE_SHELL_SESSION1_DEFAULT_TIMEOUT_MS.toLocaleString('en-US')} ms).`,
@@ -571,7 +703,7 @@ export function computerUseDocs(topic: ComputerUseDocTopic): string {
         'For the current daemon host use computer_use_call with machine=local. browser_* is IM.codes\' built-in CDP path, separate from the integrated Open Computer Use desktop-app path; do not replace it with shell-launched Playwright.',
         'Use browser_open first with url. Optional arguments: channel=chrome|msedge|chromium, executablePath, headless=true|false, noSandbox=false, cdpEndpoint to attach to an existing browser target websocket.',
         'Then use browser_navigate, browser_snapshot, browser_click, browser_fill, browser_press, browser_evaluate, browser_batch, browser_close.',
-        `browser_batch: execute 1..${COMPUTER_USE_BROWSER_BATCH_MAX_STEPS} deterministic browser steps over a single persistent CDP WebSocket connection. Allowed step tools: ${COMPUTER_USE_BROWSER_BATCH_ALLOWED_STEP_TOOLS.join(', ')} (sleep ms=${COMPUTER_USE_BATCH_SLEEP_MIN_MS}..${COMPUTER_USE_BATCH_SLEEP_MAX_MS}; browser_wait_for waits for CSS selector or text up to timeoutMs=${COMPUTER_USE_BROWSER_WAIT_MIN_MS}..${COMPUTER_USE_BROWSER_WAIT_MAX_MS}, default ${COMPUTER_USE_BROWSER_WAIT_DEFAULT_MS} ms). Stops immediately fail-closed on first wait timeout or step failure and returns a single trailing browser_snapshot when returnSnapshotAfter=true (default true; optionally includeImage=true within byte caps).`,
+        `browser_batch: execute 1..${COMPUTER_USE_BROWSER_BATCH_MAX_STEPS} deterministic browser steps over a single persistent CDP WebSocket connection. Allowed step tools: ${COMPUTER_USE_BROWSER_BATCH_ALLOWED_STEP_TOOLS.join(', ')} (sleep ms=${COMPUTER_USE_BATCH_SLEEP_MIN_MS}..${COMPUTER_USE_BATCH_SLEEP_MAX_MS}; browser_wait_for waits for CSS selector or text up to timeoutMs=${COMPUTER_USE_BROWSER_WAIT_MIN_MS}..${COMPUTER_USE_BROWSER_WAIT_MAX_MS}, default ${COMPUTER_USE_BROWSER_WAIT_DEFAULT_MS} ms). Stops immediately fail-closed on first wait timeout or step failure and returns a single trailing browser_snapshot (DOM summary + optional compressed viewport screenshot when includeImage=true, honoring imageFormat/imageQuality/imageMaxWidth within byte caps) when returnSnapshotAfter=true (default true).`,
         'Single-step browser actions (browser_click, browser_fill, browser_press, browser_evaluate) keep returnSnapshotAfter=false by default for backwards compatibility; pass returnSnapshotAfter=true to fold the post-action snapshot into the same call.',
         'Every browser snapshot includes automation.cdpEndpoint, cdpHost, and cdpPort. A local Python/Node script may attach to that loopback CDP endpoint (for example Playwright connect_over_cdp) to run complex logic against the same browser instance instead of launching another browser.',
         'The daemon-managed endpoint listens on 127.0.0.1 only. Coordinate MCP browser calls and external scripts so they do not race, and do not terminate the shared browser until the task is finished.',
@@ -593,7 +725,8 @@ export function computerUseDocs(topic: ComputerUseDocTopic): string {
     case 'safety':
       return [
         'Ask the user before destructive or externally visible actions such as sending messages, deleting data, purchases, or changing account/security settings.',
-        'Never blindly queue coordinate clicks across unshown pages or modal dialogs. Batch only deterministic actions on the already-visible screen, leave stopOnWindowChange=true (and set expectedApp/expectedWindowTitle when targeting a specific window), and check the trailing returnStateAfter / returnSnapshotAfter state before continuing.',
+        'Never blindly queue coordinate clicks across unshown pages or modal dialogs. Batch only deterministic actions on the already-visible screen, leave stopOnWindowChange=true (and set expectedApp/expectedWindowTitle when targeting a specific window), and check the trailing returnStateAfter / returnSnapshotAfter state (elements + screenshot on ai_heal early stop) before continuing.',
+        'When running across multiple machines (machines=[...]), duplicate canonical targets are deduplicated and continueOnError=false halts unstarted queued targets cleanly without canceling in-flight requests.',
         'action_batch and browser_batch are GUI_INPUT (execute-class) actions, not read-only; shell_session1 and nested batches are rejected inside action_batch, overall timeoutMs deadline cuts off slow steps, and server audit logs hash/redact all step text/value/script inputs without storing plaintext.',
         `Shell is intentionally split: exec_remote is session-0/SYSTEM; shell_session1 is active-user/session-1. Both are explicit typed methods with bounded JSON arguments/results. exec_remote accepts timeoutMs=${REMOTE_EXEC_MIN_TIMEOUT_MS}..${REMOTE_EXEC_MAX_TIMEOUT_MS} ms and rejects timeout; also put a shell-native timeout in command so the command self-limits.`,
         'If the UI state is ambiguous, call accessibility_tree or get_app_state again instead of guessing.',

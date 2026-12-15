@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { constants as fsConstants, realpathSync } from 'node:fs';
-import { access, lstat, mkdtemp, open, readdir, readFile, readlink, realpath, rm, stat } from 'node:fs/promises';
+import { access, lstat, mkdtemp, open, readdir, readFile, readlink, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, win32 as pathWin32 } from 'node:path';
@@ -756,13 +756,73 @@ function execFileBounded(file: string, args: string[], timeoutMs: number, env?: 
   });
 }
 
+async function compressImageBase64WithMacSips(
+  data: string,
+  options: ComputerUseReturnOptions,
+): Promise<{ data: string; mimeType: string; truncated: boolean }> {
+  const scratchDir = await mkdtemp(join(tmpdir(), 'imcodes-ocu-img-'));
+  try {
+    const inputPath = join(scratchDir, 'in.png');
+    await writeFile(inputPath, Buffer.from(data, 'base64'));
+    const widthProbe = await execFileBounded('/usr/bin/sips', ['-g', 'pixelWidth', inputPath], 10_000);
+    const widthMatch = /pixelWidth:\s*(\d+)/u.exec(widthProbe.stdout);
+    const currentWidth = widthMatch ? Number(widthMatch[1]) : undefined;
+
+    const targetFmt = options.imageFormat === 'png' ? 'png' : 'jpeg';
+    const attempts: Array<{ fmt: 'jpeg' | 'png'; quality: number; maxWidth: number }> = targetFmt === 'png'
+      ? [
+          { fmt: 'png', quality: options.imageQuality, maxWidth: options.imageMaxWidth },
+          { fmt: 'jpeg', quality: 45, maxWidth: Math.min(options.imageMaxWidth, 1280) },
+        ]
+      : [
+          { fmt: 'jpeg', quality: options.imageQuality, maxWidth: options.imageMaxWidth },
+          { fmt: 'jpeg', quality: Math.min(options.imageQuality, 40), maxWidth: Math.min(options.imageMaxWidth, 960) },
+        ];
+
+    let usedFallback = false;
+    for (const attempt of attempts) {
+      const outputPath = join(scratchDir, `out.${attempt.fmt === 'png' ? 'png' : 'jpg'}`);
+      const sipsArgs: string[] = ['-s', 'format', attempt.fmt];
+      if (attempt.fmt === 'jpeg') {
+        sipsArgs.push('-s', 'formatOptions', String(attempt.quality));
+      }
+      if (currentWidth !== undefined && currentWidth > attempt.maxWidth) {
+        sipsArgs.push('--resampleWidth', String(attempt.maxWidth));
+      }
+      sipsArgs.push(inputPath, '--out', outputPath);
+      const runOut = await execFileBounded('/usr/bin/sips', sipsArgs, 10_000);
+      if (runOut.error) {
+        usedFallback = true;
+        continue;
+      }
+      const outB64 = (await readFile(outputPath)).toString('base64');
+      if (utf8Bytes(outB64) <= COMPUTER_USE_MAX_IMAGE_BASE64_BYTES) {
+        return {
+          data: outB64,
+          mimeType: attempt.fmt === 'png' ? 'image/png' : 'image/jpeg',
+          truncated: usedFallback,
+        };
+      }
+      usedFallback = true;
+    }
+    return { data: '', mimeType: 'image/jpeg', truncated: true };
+  } finally {
+    await rm(scratchDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
 async function compressImageBase64(data: string, options: ComputerUseReturnOptions): Promise<{ data: string; mimeType: string; truncated: boolean }> {
   if (process.platform === 'win32') {
     const compressed = await compressImageBase64WithWindowsDrawing(data, options).catch(() => null);
     if (compressed) return compressed;
+  } else if (process.platform === 'darwin') {
+    const compressed = await compressImageBase64WithMacSips(data, options).catch(() => null);
+    if (compressed) return compressed;
   }
-  const cut = truncateUtf8(data, COMPUTER_USE_MAX_IMAGE_BASE64_BYTES);
-  return { data: cut.value, mimeType: 'image/png', truncated: cut.truncated };
+  if (utf8Bytes(data) <= COMPUTER_USE_MAX_IMAGE_BASE64_BYTES) {
+    return { data, mimeType: 'image/png', truncated: false };
+  }
+  return { data: '', mimeType: 'image/png', truncated: true };
 }
 
 
@@ -1198,7 +1258,9 @@ async function normalizeContent(
       if (!options.includeImage) continue;
       const image = await compressImageBase64(record.data, options);
       truncated ||= image.truncated;
-      content.push({ type: 'image', data: image.data, mimeType: image.mimeType });
+      if (image.data) {
+        content.push({ type: 'image', data: image.data, mimeType: image.mimeType });
+      }
     }
   }
   return { content, truncated };

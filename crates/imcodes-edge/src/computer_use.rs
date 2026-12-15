@@ -202,6 +202,45 @@ fn validate_computer_use_arguments(
             return Err("invalid_returnSnapshotAfter");
         }
     }
+    if let Some(v) = args.get("includeImage") {
+        if !v.is_boolean() {
+            return Err("invalid_includeImage");
+        }
+    }
+    if let Some(v) = args.get("includeState") {
+        if !v.is_boolean() {
+            return Err("invalid_includeState");
+        }
+    }
+    if let Some(v) = args.get("imageFormat") {
+        if !matches!(v.as_str(), Some("jpeg" | "png" | "webp")) {
+            return Err("invalid_imageFormat");
+        }
+    }
+    if let Some(v) = args.get("imageQuality") {
+        let valid = v.as_f64().is_some_and(|n| n.is_finite() && (1.0..=100.0).contains(&n));
+        if !valid {
+            return Err("invalid_imageQuality");
+        }
+    }
+    if let Some(v) = args.get("imageMaxWidth") {
+        let valid = v.as_f64().is_some_and(|n| n.is_finite() && (320.0..=3840.0).contains(&n));
+        if !valid {
+            return Err("invalid_imageMaxWidth");
+        }
+    }
+    if let Some(v) = args.get("maxNodes") {
+        let valid = v.as_i64().is_some_and(|n| (1..=COMPUTER_USE_STATE_MAX_NODES).contains(&n));
+        if !valid {
+            return Err("invalid_maxNodes");
+        }
+    }
+    if let Some(v) = args.get("maxDepth") {
+        let valid = v.as_i64().is_some_and(|n| (1..=COMPUTER_USE_STATE_MAX_DEPTH).contains(&n));
+        if !valid {
+            return Err("invalid_maxDepth");
+        }
+    }
 
     if tool == "action_batch" {
         if let Some(v) = args.get("stopOnWindowChange") {
@@ -1212,27 +1251,21 @@ impl ComputerUseManager {
             Ok((raw, Some(state_raw))) => {
                 let mut payload = normalize_ocu_result(tool, args, &raw);
                 if payload.ok {
-                    let state_payload = normalize_ocu_result("get_app_state", args, &state_raw);
+                    let mut state_payload = normalize_ocu_result("get_app_state", args, &state_raw);
+                    compress_desktop_images_if_needed(&mut state_payload, args, deadline).await;
                     if state_payload.ok {
-                        if let Some(first_text) = payload.content.first() {
-                            let is_generic_ack = first_text
-                                .get("text")
-                                .and_then(|v| v.as_str())
-                                .is_some_and(|t| t == format!("{tool} completed"));
-                            if is_generic_ack && payload.content.len() == 1 {
-                                payload.content.extend(state_payload.content);
-                            } else {
-                                payload.content.extend(state_payload.content);
-                            }
-                        } else {
-                            payload.content = state_payload.content;
-                        }
+                        payload.content.extend(state_payload.content);
                         payload.truncated |= state_payload.truncated;
                     }
                 }
+                compress_desktop_images_if_needed(&mut payload, args, deadline).await;
                 payload
             }
-            Ok((raw, None)) => normalize_ocu_result(tool, args, &raw),
+            Ok((raw, None)) => {
+                let mut payload = normalize_ocu_result(tool, args, &raw);
+                compress_desktop_images_if_needed(&mut payload, args, deadline).await;
+                payload
+            }
             Err(e) => {
                 if let Some(mut broken) = guard.take() {
                     broken.close().await;
@@ -9020,6 +9053,7 @@ fn forwarded_ocu_args(tool: &str, args: &Map<String, Value>) -> Map<String, Valu
             "includeImage"
                 | "includeState"
                 | "returnStateAfter"
+                | "returnSnapshotAfter"
                 | "imageFormat"
                 | "imageQuality"
                 | "imageMaxWidth"
@@ -9094,6 +9128,243 @@ fn is_no_app_state_error(raw: &Value) -> bool {
         })
 }
 
+fn bound_state_text(text: &str, args: &Map<String, Value>) -> (String, bool) {
+    let max_nodes = clamp_i64(
+        args.get("maxNodes"),
+        COMPUTER_USE_STATE_DEFAULT_MAX_NODES,
+        1,
+        COMPUTER_USE_STATE_MAX_NODES,
+    ) as usize;
+    let lines: Vec<&str> = text.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line)).collect();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut kept_nodes = 0usize;
+    let mut kept_bytes = 0usize;
+    let mut index = 0usize;
+    while index < lines.len() {
+        let line = lines[index];
+        let is_node = !line.trim().is_empty();
+        if is_node && kept_nodes >= max_nodes {
+            break;
+        }
+        let next_bytes = line.len() + if kept.is_empty() { 0 } else { 1 };
+        if kept_bytes + next_bytes > COMPUTER_USE_MAX_TEXT_BYTES.saturating_sub(64) {
+            break;
+        }
+        kept.push(line);
+        kept_bytes += next_bytes;
+        if is_node {
+            kept_nodes += 1;
+        }
+        index += 1;
+    }
+    if index >= lines.len() {
+        return (text.to_string(), false);
+    }
+    let omitted = lines[index..]
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .count()
+        .max(1);
+    let bounded = kept.join("\n");
+    let marker = format!("truncated: {omitted} nodes omitted");
+    let out = if bounded.is_empty() {
+        marker
+    } else {
+        format!("{bounded}\n{marker}")
+    };
+    (out, true)
+}
+
+async fn compress_desktop_image_b64(
+    data: &str,
+    mime: &str,
+    args: &Map<String, Value>,
+    deadline: Instant,
+) -> Option<(String, String, bool)> {
+    let want_compression = args.contains_key("imageFormat")
+        || args.contains_key("imageQuality")
+        || args.contains_key("imageMaxWidth")
+        || data.len() > COMPUTER_USE_MAX_IMAGE_BASE64_BYTES;
+    if !want_compression {
+        return None;
+    }
+    let raw_bytes = BASE64_STANDARD.decode(data).ok()?;
+    let format = match optional_nonempty_str(args, "imageFormat") {
+        Some("png") => "png",
+        _ => "jpeg",
+    };
+    let quality = clamp_i64(args.get("imageQuality"), 60, 1, 100);
+    let max_width = clamp_i64(args.get("imageMaxWidth"), 1280, 320, 3840);
+    let rem = remaining_until(deadline).min(Duration::from_secs(10));
+    if rem.is_zero() {
+        return None;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let scratch = std::env::temp_dir().join(format!("imcodes-ocu-img-{}", uuid::Uuid::new_v4()));
+        if tokio::fs::create_dir_all(&scratch).await.is_err() {
+            return None;
+        }
+        let in_path = scratch.join("in.img");
+        let write_ok = tokio::fs::write(&in_path, &raw_bytes).await.is_ok();
+        let mut res: Option<(String, String, bool)> = None;
+        if write_ok {
+            let width_probe = tokio::time::timeout(
+                rem,
+                tokio::process::Command::new("/usr/bin/sips")
+                    .arg("-g")
+                    .arg("pixelWidth")
+                    .arg(&in_path)
+                    .output(),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+            let current_width = width_probe
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("pixelWidth:"))
+                .and_then(|v| v.trim().parse::<i64>().ok());
+
+            let attempts: Vec<(&str, i64, i64)> = if format == "png" {
+                vec![("png", quality, max_width), ("jpeg", 45, max_width.min(1280))]
+            } else {
+                vec![("jpeg", quality, max_width), ("jpeg", quality.min(40), max_width.min(960))]
+            };
+            let mut used_fallback = false;
+            for (fmt, q, mw) in attempts {
+                let out_path = scratch.join(if fmt == "png" { "out.png" } else { "out.jpg" });
+                let mut cmd = tokio::process::Command::new("/usr/bin/sips");
+                cmd.arg("-s").arg("format").arg(fmt);
+                if fmt == "jpeg" {
+                    cmd.arg("-s").arg("formatOptions").arg(q.to_string());
+                }
+                if current_width.is_some_and(|w| w > mw) {
+                    cmd.arg("--resampleWidth").arg(mw.to_string());
+                }
+                cmd.arg(&in_path).arg("--out").arg(&out_path);
+                let ok = tokio::time::timeout(rem, cmd.output())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_some_and(|o| o.status.success());
+                if ok {
+                    if let Ok(out_bytes) = tokio::fs::read(&out_path).await {
+                        let out_b64 = BASE64_STANDARD.encode(&out_bytes);
+                        if out_b64.len() <= COMPUTER_USE_MAX_IMAGE_BASE64_BYTES {
+                            res = Some((
+                                out_b64,
+                                if fmt == "png" { "image/png".to_string() } else { "image/jpeg".to_string() },
+                                used_fallback,
+                            ));
+                            break;
+                        }
+                    }
+                }
+                used_fallback = true;
+            }
+        }
+        let _ = tokio::fs::remove_dir_all(&scratch).await;
+        if res.is_some() {
+            return res;
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use tokio::io::AsyncWriteExt;
+        let payload = json!({
+            "data": data,
+            "format": format,
+            "quality": quality,
+            "maxWidth": max_width,
+        })
+        .to_string();
+        let script = r#"$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing
+$payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
+$bytes = [Convert]::FromBase64String([string]$payload.data)
+$srcStream = [System.IO.MemoryStream]::new($bytes)
+$src = [System.Drawing.Image]::FromStream($srcStream)
+$scale = [Math]::Min(1.0, [double]$payload.maxWidth / [double]$src.Width)
+$w = [Math]::Max(1, [int][Math]::Round($src.Width * $scale))
+$h = [Math]::Max(1, [int][Math]::Round($src.Height * $scale))
+$bmp = [System.Drawing.Bitmap]::new($w, $h)
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+$g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+$g.DrawImage($src, 0, 0, $w, $h)
+$out = [System.IO.MemoryStream]::new()
+if ([string]$payload.format -eq 'png') {
+  $mime = 'image/png'
+  $bmp.Save($out, [System.Drawing.Imaging.ImageFormat]::Png)
+} else {
+  $mime = 'image/jpeg'
+  $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
+  $encParams = [System.Drawing.Imaging.EncoderParameters]::new(1)
+  $encParams.Param[0] = [System.Drawing.Imaging.EncoderParameter]::new([System.Drawing.Imaging.Encoder]::Quality, [int64]$payload.quality)
+  $bmp.Save($out, $codec, $encParams)
+}
+$g.Dispose(); $bmp.Dispose(); $src.Dispose(); $srcStream.Dispose()
+[pscustomobject]@{ data = [Convert]::ToBase64String($out.ToArray()); mimeType = $mime } | ConvertTo-Json -Compress"#;
+        let mut child = tokio::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .ok()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(payload.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
+        if let Ok(Ok(out)) = tokio::time::timeout(rem, child.wait_with_output()).await {
+            if out.status.success() {
+                if let Ok(parsed) = serde_json::from_slice::<Value>(&out.stdout) {
+                    if let (Some(d), Some(m)) = (
+                        parsed.get("data").and_then(|v| v.as_str()),
+                        parsed.get("mimeType").and_then(|v| v.as_str()),
+                    ) {
+                        if d.len() <= COMPUTER_USE_MAX_IMAGE_BASE64_BYTES {
+                            return Some((d.to_string(), m.to_string(), false));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = (raw_bytes, mime, format, quality, max_width);
+    None
+}
+
+async fn compress_desktop_images_if_needed(
+    payload: &mut ComputerUseResultPayload,
+    args: &Map<String, Value>,
+    deadline: Instant,
+) {
+    let mut next_content = Vec::with_capacity(payload.content.len());
+    for item in payload.content.drain(..) {
+        if item.get("type").and_then(|v| v.as_str()) == Some("image") {
+            let data = item.get("data").and_then(|v| v.as_str()).unwrap_or("");
+            let mime = item.get("mimeType").and_then(|v| v.as_str()).unwrap_or("image/png");
+            if let Some((out_data, out_mime, trunc)) = compress_desktop_image_b64(data, mime, args, deadline).await {
+                payload.truncated |= trunc;
+                next_content.push(json!({ "type": "image", "data": out_data, "mimeType": out_mime }));
+                continue;
+            }
+            if data.len() > COMPUTER_USE_MAX_IMAGE_BASE64_BYTES {
+                payload.truncated = true;
+                continue;
+            }
+        }
+        next_content.push(item);
+    }
+    payload.content = next_content;
+}
+
 fn normalize_ocu_result(
     tool: &str,
     args: &Map<String, Value>,
@@ -9106,6 +9377,9 @@ fn normalize_ocu_result(
         || return_state_after != "none"
         || !is_action_tool(tool);
     let is_error = raw.get("isError").and_then(|v| v.as_bool()) == Some(true);
+    let should_bound_state = !is_error
+        && (matches!(tool, "get_app_state" | "accessibility_tree")
+            || (is_action_tool(tool) && include_state));
     let items = raw
         .get("content")
         .and_then(|v| v.as_array())
@@ -9114,6 +9388,22 @@ fn normalize_ocu_result(
 
     let mut content = Vec::new();
     let mut truncated = false;
+    let combined_state_text = if should_bound_state {
+        let joined = items
+            .iter()
+            .filter_map(|item| {
+                (item.get("type").and_then(|v| v.as_str()) == Some("text"))
+                    .then(|| item.get("text").and_then(|v| v.as_str()))
+                    .flatten()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some(bound_state_text(&joined, args))
+    } else {
+        None
+    };
+    let mut emitted_state_text = false;
+
     for item in items {
         let Some(kind) = item.get("type").and_then(|v| v.as_str()) else {
             continue;
@@ -9122,7 +9412,14 @@ fn normalize_ocu_result(
             if !include_state && !is_error {
                 continue;
             }
-            if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+            if let Some((ref bounded, b_trunc)) = combined_state_text {
+                if emitted_state_text {
+                    continue;
+                }
+                emitted_state_text = true;
+                truncated |= b_trunc;
+                content.push(json!({ "type": "text", "text": bounded }));
+            } else if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
                 let (cut, t_trunc) = truncate_utf8_bytes(t, COMPUTER_USE_MAX_TEXT_BYTES);
                 truncated |= t_trunc;
                 content.push(json!({ "type": "text", "text": cut }));
@@ -9136,9 +9433,7 @@ fn normalize_ocu_result(
                 .and_then(|v| v.as_str())
                 .filter(|m| matches!(*m, "image/png" | "image/jpeg" | "image/webp"))
                 .unwrap_or("image/png");
-            if data.len() <= COMPUTER_USE_MAX_IMAGE_BASE64_BYTES
-                && BASE64_STANDARD.decode(data).is_ok()
-            {
+            if BASE64_STANDARD.decode(data).is_ok() {
                 content.push(json!({ "type": "image", "data": data, "mimeType": mime }));
             } else {
                 truncated = true;
@@ -10010,7 +10305,8 @@ async fn run_ocu_action_batch(
             norm_args.insert("includeImage".to_string(), json!(true));
         }
         norm_args.insert("includeState".to_string(), json!(true));
-        let state_payload = normalize_ocu_result("get_app_state", &norm_args, &raw_state);
+        let mut state_payload = normalize_ocu_result("get_app_state", &norm_args, &raw_state);
+        compress_desktop_images_if_needed(&mut state_payload, &norm_args, deadline).await;
         if state_payload.ok {
             truncated |= state_payload.truncated;
             content.extend(state_payload.content);
@@ -15598,5 +15894,37 @@ done
 
         mgr.cancel_all().await;
         srv.abort();
+    }
+
+    #[test]
+    fn bounds_state_text_validates_image_node_args_and_strips_return_snapshot_after() {
+        let mut args = Map::new();
+        args.insert("maxNodes".to_string(), json!(2));
+        let (bounded, trunc) = bound_state_text("[0] btn A\n[1] btn B\n[2] btn C", &args);
+        assert!(trunc);
+        assert_eq!(bounded, "[0] btn A\n[1] btn B\ntruncated: 1 nodes omitted");
+
+        let (exact, no_trunc) = bound_state_text("[0] btn A\n[1] btn B", &args);
+        assert!(!no_trunc);
+        assert_eq!(exact, "[0] btn A\n[1] btn B");
+
+        let mut fwd_in = Map::new();
+        fwd_in.insert("url".to_string(), json!("https://example.com"));
+        fwd_in.insert("returnSnapshotAfter".to_string(), json!(true));
+        fwd_in.insert("imageFormat".to_string(), json!("jpeg"));
+        fwd_in.insert("imageQuality".to_string(), json!(60));
+        fwd_in.insert("imageMaxWidth".to_string(), json!(1280));
+        let fwd_out = forwarded_ocu_args("browser_navigate", &fwd_in);
+        assert!(!fwd_out.contains_key("returnSnapshotAfter"));
+        assert!(!fwd_out.contains_key("imageFormat"));
+        assert_eq!(fwd_out.get("url"), Some(&json!("https://example.com")));
+
+        let mut bad_q = Map::new();
+        bad_q.insert("imageQuality".to_string(), json!(101));
+        assert_eq!(validate_computer_use_arguments("action_batch", &bad_q), Err("invalid_imageQuality"));
+
+        let mut bad_nodes = Map::new();
+        bad_nodes.insert("maxNodes".to_string(), json!(1501));
+        assert_eq!(validate_computer_use_arguments("get_app_state", &bad_nodes), Err("invalid_maxNodes"));
     }
 }
