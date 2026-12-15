@@ -20,9 +20,10 @@ struct Preset {
 // eligible when the viewer's preference allows them (or max_fps == 0 on a
 // direct connection). Mirrored in shared/remote-desktop.ts
 // (REMOTE_DESKTOP_QUALITY_LADDER).
-constexpr std::array<Preset, 24> kLadder = {{
+constexpr std::array<Preset, 25> kLadder = {{
     {"2160p240", 3840, 2160, 240, 80'000'000},
     {"2160p120", 3840, 2160, 120, 45'000'000},
+    {"1440p240", 2560, 1440, 240, 40'000'000},
     {"2160p60", 3840, 2160, 60, 24'000'000},
     {"1440p120", 2560, 1440, 120, 22'000'000},
     {"1080p240", 1920, 1080, 240, 18'000'000},

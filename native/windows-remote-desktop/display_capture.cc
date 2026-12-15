@@ -728,6 +728,7 @@ void DxgiDesktopSource::SetTargetFps(int fps) {
 void DxgiDesktopSource::CaptureLoop() {
   SetThreadDescription(GetCurrentThread(), L"IM.codes DXGI capture");
   CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  ScopedHighResolutionTimer high_res_timer(1);
   auto next_frame = std::chrono::steady_clock::now();
   while (running_) {
     {

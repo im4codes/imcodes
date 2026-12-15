@@ -1948,6 +1948,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     CoUninitialize();
     return 5;
   }
+  ScopedHighResolutionTimer high_res_timer(1);
 
   auto network_thread = webrtc::Thread::CreateWithSocketServer();
   auto worker_thread = webrtc::Thread::Create();

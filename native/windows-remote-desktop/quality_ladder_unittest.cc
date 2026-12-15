@@ -227,6 +227,11 @@ TEST(QualityLadderTest, UnlimitedUnlocksFpsAndBitrateOnlyWhenDirect) {
             kMaxViewerVideoBitrateBps);
   EXPECT_STREQ(SelectQuality(24'000'000, 3840, 2160, unlimited).id, "2160p60");
   EXPECT_STREQ(SelectQuality(45'000'000, 3840, 2160, unlimited).id, "2160p120");
+  const QualitySelection qhd240 = SelectQuality(40'000'000, 2560, 1440, unlimited);
+  EXPECT_STREQ(qhd240.id, "1440p240");
+  EXPECT_EQ(qhd240.width, 2560);
+  EXPECT_EQ(qhd240.height, 1440);
+  EXPECT_EQ(qhd240.fps, 240);
   EXPECT_STREQ(SelectQuality(18'000'000, 1920, 1080, unlimited).id, "1080p240");
   // Extreme congestion with unlimited FPS never picks 240fps; stays <= 30fps.
   const QualitySelection congested =

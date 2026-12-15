@@ -5,6 +5,7 @@
 #include <cstdlib>
 
 #include <dxgi.h>
+#include <mmsystem.h>
 #include <wtsapi32.h>
 
 namespace imcodes::rd {
@@ -448,7 +449,14 @@ size_t UpdateHardwareSlowFrameCount(int64_t encode_duration_us,
                                     int target_fps,
                                     size_t previous_slow_frames) {
   if (target_fps <= 0 || encode_duration_us < 0) return 0;
-  const int64_t frame_budget_us = 1'000'000 / target_fps + 5'000;
+  // Never scale hardware disqualification budgets down to 60/120/240 fps frame
+  // intervals (4.16-16.6 ms): CPU software encoding is far slower than GPU MFTs.
+  // Use at least an 80 ms real-time floor so only genuinely broken/wedged
+  // hardware transforms fall back to software.
+  const int effective_fps =
+      std::min(target_fps, kHardwareSlowFrameBudgetReferenceFps);
+  const int64_t frame_budget_us = std::max<int64_t>(
+      kHardwareSlowFrameMinBudgetUs, 1'000'000 / effective_fps + 5'000);
   if (encode_duration_us <= frame_budget_us) return 0;
   return previous_slow_frames < kHardwareSlowFrameLimit
              ? previous_slow_frames + 1
@@ -457,6 +465,29 @@ size_t UpdateHardwareSlowFrameCount(int64_t encode_duration_us,
 
 bool HardwareEncoderThroughputShouldFallback(size_t consecutive_slow_frames) {
   return consecutive_slow_frames >= kHardwareSlowFrameLimit;
+}
+
+bool ShouldThrottleEncodedFrameInterval(int64_t frame_timestamp_us,
+                                      int64_t last_encoded_timestamp_us,
+                                      int target_fps) {
+  if (last_encoded_timestamp_us <= 0) return false;
+  const int64_t elapsed_us = frame_timestamp_us - last_encoded_timestamp_us;
+  const int64_t nominal_interval_us = 1'000'000 / std::max(1, target_fps);
+  // Allow 15% jitter tolerance so normal OS/vsync capture jitter arriving
+  // slightly ahead of the nominal frame period never drops every other frame.
+  const int64_t minimum_interval_us = (nominal_interval_us * 85) / 100;
+  return elapsed_us < minimum_interval_us;
+}
+
+ScopedHighResolutionTimer::ScopedHighResolutionTimer(
+    unsigned int period_ms) noexcept
+    : period_ms_(period_ms == 0 ? 1u : period_ms),
+      active_(timeBeginPeriod(period_ms_) == TIMERR_NOERROR) {}
+
+ScopedHighResolutionTimer::~ScopedHighResolutionTimer() {
+  if (active_) {
+    timeEndPeriod(period_ms_);
+  }
 }
 
 bool ShouldAttemptHardwareEncoder(bool prefer_hardware,

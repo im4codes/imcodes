@@ -262,6 +262,8 @@ TEST(PeerSessionTest,
   PeerSessionTestAccessor::ReceiveControlData(*session, clean_quality);
   EXPECT_EQ(PeerSessionTestAccessor::ViewerBitrateCeiling(*session),
             kLegacyMaxViewerVideoBitrateBps);
+  ASSERT_EQ(sent_frames.size(), 1u);
+  EXPECT_EQ(sent_frames.back()["type"].asString(), kQualityType);
 
   // Unlimited preference stays capped on non-direct routes and unlocks only on direct.
   Json::Value unlimited = BaseControlFrame(2, "set_quality_preference");
@@ -272,6 +274,8 @@ TEST(PeerSessionTest,
   PeerSessionTestAccessor::ReceiveControlData(*session, unlimited);
   EXPECT_EQ(PeerSessionTestAccessor::ViewerBitrateCeiling(*session),
             kPerPeerVideoBitrateBps);
+  ASSERT_EQ(sent_frames.size(), 2u);
+  EXPECT_EQ(sent_frames.back()["type"].asString(), kQualityType);
 
   Json::Value polluted_keepalive = BaseControlFrame(3, kKeepaliveKind);
   polluted_keepalive["enabled"] = true;
@@ -960,6 +964,34 @@ TEST(PeerSessionTest,
       EXPECT_GT(active_diag.d3d11_zero_copy_frames, 0u);
     }
   }
+}
+
+TEST(PeerSessionTest,
+     SetQualityPreferenceEmitsImmediateQualityUpdateOnControlChannel) {
+  InputArbiter input([](UINT count, LPINPUT, int) { return count; },
+                     []() { return true; });
+  int64_t clock_ms = 10'000;
+  std::vector<Json::Value> sent_frames;
+
+  auto session = PeerSessionTestAccessor::CreateReadySession(
+      /*expires_at_ms=*/60'000,
+      /*lease_expires_at_ms=*/30'000, &input,
+      []() -> DWORD { return 1; },
+      [](DWORD) -> std::optional<std::u16string> { return std::nullopt; },
+      [&clock_ms]() { return common::TransportTime{clock_ms, clock_ms}; },
+      &sent_frames);
+
+  Json::Value pref = BaseControlFrame(1, "set_quality_preference");
+  pref["maxHeight"] = 0;
+  pref["maxFps"] = 240;
+  pref["maxBitrateBps"] = 0;
+  pref["priority"] = "balanced";
+  PeerSessionTestAccessor::ReceiveControlData(*session, pref);
+
+  ASSERT_FALSE(sent_frames.empty());
+  const Json::Value& quality = sent_frames.back();
+  EXPECT_EQ(quality["type"].asString(), kQualityType);
+  EXPECT_TRUE(quality.isMember("encoderClass"));
 }
 
 }  // namespace

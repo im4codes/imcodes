@@ -566,9 +566,33 @@ bool PeerSession::ApplyTransportBitratePolicy(bool direct) {
 }
 
 void PeerSession::SyncCaptureFrameRate() {
+  const int target_fps =
+      static_cast<int>(transport_core_.ResolveCaptureTargetFps());
   if (source_) {
-    source_->SetTargetFps(
-        static_cast<int>(transport_core_.ResolveCaptureTargetFps()));
+    source_->SetTargetFps(target_fps);
+  }
+  if (!closed_ && peer_) {
+    const double max_framerate =
+        static_cast<double>(target_fps > 0 ? target_fps : 240);
+    for (const auto& sender : peer_->GetSenders()) {
+      if (!sender->track() || sender->track()->kind() !=
+                                 webrtc::MediaStreamTrackInterface::kVideoKind) {
+        continue;
+      }
+      webrtc::RtpParameters parameters = sender->GetParameters();
+      bool changed = false;
+      for (webrtc::RtpEncodingParameters& encoding : parameters.encodings) {
+        if (!encoding.max_framerate.has_value() ||
+            *encoding.max_framerate != max_framerate) {
+          encoding.max_framerate = max_framerate;
+          changed = true;
+        }
+      }
+      if (changed) {
+        (void)sender->SetParameters(parameters);
+      }
+      break;
+    }
   }
 }
 
@@ -1375,6 +1399,14 @@ void PeerSession::HandleControl(const std::string& channel,
     }
     const bool direct =
         transport_core_.path() == common::TransportPath::kDirect;
+    QualityPreference effective_preference = NormalizeQualityPreference(preference);
+    effective_preference.max_fps =
+        EffectiveMaxFps(effective_preference.max_fps, direct);
+    effective_preference.max_bitrate_bps = EffectiveBitrateCap(
+        effective_preference.max_bitrate_bps, authority_.relay_bitrate_cap_bps,
+        direct);
+    SetMfH264QualityPreferenceForSession(authority_.session_id,
+                                         effective_preference);
     SyncCaptureFrameRate();
     const uint32_t ceiling = ViewerVideoBitrateCeiling(preference, direct);
     if (ceiling != viewer_bitrate_ceiling_bps_) {
@@ -1383,6 +1415,7 @@ void PeerSession::HandleControl(const std::string& channel,
         (void)ApplyTransportBitratePolicy(*direct_bitrate_policy_);
       }
     }
+    SendQuality();
     return;
   }
   for (const char* quality_key :
@@ -1819,12 +1852,11 @@ void PeerSession::SendQuality() {
   root["sessionId"] = authority_.session_id;
   root["sequence"] = Json::UInt64(outbound_sequence_++);
   root["preset"] = selected.preset_id;
-  // Hardware/software class is process-wide capability telemetry, not the
-  // peer's quality selection. Keep the protocol field while deriving all
-  // dimensions/bitrate from this transport's own selection above.
-  root["encoderClass"] = GetMfH264RuntimeDiagnostics().hardware
-                              ? "hardware"
-                              : "software";
+  const bool hardware_encoder =
+      peer_actual && peer_actual->initialized
+          ? peer_actual->hardware
+          : GetMfH264RuntimeDiagnostics().hardware;
+  root["encoderClass"] = hardware_encoder ? "hardware" : "software";
   root["width"] = selected.encoded_pixels.width;
   root["height"] = selected.encoded_pixels.height;
   root["fps"] = selected.frame_rate;

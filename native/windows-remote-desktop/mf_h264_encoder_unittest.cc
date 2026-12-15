@@ -3295,5 +3295,68 @@ TEST_F(MfH264EncoderTest,
   }
 }
 
+TEST_F(MfH264EncoderTest, ToleratesCaptureJitterWithoutHalvingFpsAndKeepsHardware) {
+  auto hooks = std::make_shared<MfH264Encoder::TestHooks>();
+  Microsoft::WRL::ComPtr<MockH264Transform> mft;
+  MockH264Transform::Config cfg{};
+  cfg.async = false;
+  cfg.d3d11_aware = false;
+  cfg.width = 640;
+  cfg.height = 360;
+  cfg.fps = 30;
+  mft.Attach(new MockH264Transform(cfg));
+  hooks->activate_transform =
+      [&](bool hardware, Microsoft::WRL::ComPtr<IMFTransform>* out) {
+        if (!hardware) return false;
+        *out = mft;
+        return true;
+      };
+
+  QualityPreference pref;
+  pref.max_height = 0;
+  pref.max_fps = 30;
+  pref.max_bitrate_bps = 0;
+  SetMfH264QualityPreferenceForSession("jitter-hw-test", pref);
+
+  MfH264Encoder enc(/*prefer_hardware=*/true, "jitter-hw-test");
+  enc.SetTestHooksForTest(hooks);
+  RecordingCallback cb;
+  ASSERT_EQ(enc.RegisterEncodeCompleteCallback(&cb), WEBRTC_VIDEO_CODEC_OK);
+
+  webrtc::VideoCodec codec{};
+  codec.codecType = webrtc::kVideoCodecH264;
+  codec.width = 1920;
+  codec.height = 1080;
+  codec.startBitrate = 6000;
+  codec.minBitrate = 350;
+  codec.maxBitrate = 15000;
+  codec.maxFramerate = 30;
+  codec.numberOfSimulcastStreams = 1;
+  codec.mode = webrtc::VideoCodecMode::kScreensharing;
+  codec.active = true;
+  ASSERT_EQ(enc.InitEncode(
+                &codec,
+                webrtc::VideoEncoder::Settings(
+                    webrtc::VideoEncoder::Capabilities(false), 2, 1200)),
+            WEBRTC_VIDEO_CODEC_OK);
+
+  auto frame_buf = webrtc::I420Buffer::Create(1920, 1080);
+  // Simulate 30 fps frames arriving 10% early due to capture timer jitter
+  // (30,000 us vs 33,333 us nominal): every frame must still be encoded
+  // on hardware without dropping every other frame.
+  for (int i = 0; i < 4; ++i) {
+    webrtc::VideoFrame f = webrtc::VideoFrame::Builder()
+                               .set_video_frame_buffer(frame_buf)
+                               .set_timestamp_us(100'000 + i * 30'000)
+                               .set_rtp_timestamp(static_cast<uint32_t>(i * 2700))
+                               .build();
+    ASSERT_EQ(enc.Encode(f, nullptr), WEBRTC_VIDEO_CODEC_OK);
+  }
+  EXPECT_EQ(mft->cpu_inputs(), 4);
+  EXPECT_FALSE(enc.hardware_disqualified());
+  EXPECT_TRUE(enc.GetRuntimeDiagnostics().hardware);
+  EXPECT_EQ(enc.Release(), WEBRTC_VIDEO_CODEC_OK);
+}
+
 }  // namespace
 }  // namespace imcodes::rd

@@ -579,6 +579,8 @@ int MfH264Encoder::InitEncodeLocked(const webrtc::VideoCodec* codec_settings,
   if (!initialized_) {
     ReleaseAggregateBitrate(reserved_bitrate_bps_);
     reserved_bitrate_bps_ = 0;
+  } else if (!high_res_timer_.has_value()) {
+    high_res_timer_.emplace(1);
   }
   force_keyframe_ = true;
   reconfigure_pending_ = false;
@@ -642,6 +644,7 @@ int32_t MfH264Encoder::Release() {
   async_ = false;
   reconfigure_pending_ = false;
   last_encoded_timestamp_us_ = 0;
+  high_res_timer_.reset();
   PublishDiagnostics();
   return WEBRTC_VIDEO_CODEC_OK;
 }
@@ -660,9 +663,8 @@ int32_t MfH264Encoder::Encode(
   if (reconfigure_pending_ && !Reconfigure())
     return WEBRTC_VIDEO_CODEC_ERROR;
   const int64_t frame_timestamp_us = frame.timestamp_us();
-  const int64_t minimum_interval_us = 1'000'000 / std::max(1, fps_);
-  if (last_encoded_timestamp_us_ > 0 &&
-      frame_timestamp_us - last_encoded_timestamp_us_ < minimum_interval_us)
+  if (ShouldThrottleEncodedFrameInterval(
+          frame_timestamp_us, last_encoded_timestamp_us_, fps_))
     return WEBRTC_VIDEO_CODEC_OK;
   if (hardware_ &&
       HardwareEncoderThroughputShouldFallback(
@@ -2005,6 +2007,7 @@ bool MfH264Encoder::Reconfigure() {
   reconfigure_pending_ = false;
   force_keyframe_ = true;
   last_encoded_timestamp_us_ = 0;
+  high_res_timer_.reset();
   PublishDiagnostics();
   return initialized_;
 }
@@ -2039,6 +2042,7 @@ bool MfH264Encoder::ActivateSoftwareFallbackLocked(const char* reason,
   }
   force_keyframe_ = true;
   last_encoded_timestamp_us_ = 0;
+  high_res_timer_.reset();
   PublishDiagnostics();
   return initialized_;
 }

@@ -32,6 +32,7 @@
 #include "third_party/imcodes_remote_desktop/common/protocol_contracts.h"
 #include "third_party/imcodes_remote_desktop/d3d11_frame_buffer.h"
 #include "third_party/imcodes_remote_desktop/quality_ladder.h"
+#include "third_party/imcodes_remote_desktop/worker_policy.h"
 
 namespace imcodes::rd {
 
@@ -258,6 +259,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   MfH264PerformanceDiagnostics performance_;
   mutable MfH264RuntimeDiagnostics diagnostics_;
   std::string session_id_;
+  std::optional<ScopedHighResolutionTimer> high_res_timer_;
   QualityPreference preference_{};
   QualitySelection quality_{"1080p30", 1920, 1080, 30,
                             kInitialVideoBitrateBps};

@@ -391,12 +391,40 @@ bool HardwareEncoderShouldFallback(size_t pending_frames,
                                    size_t stalled_input_polls,
                                    size_t maximum_frames);
 inline constexpr size_t kHardwareSlowFrameLimit = 15;
+// Minimum per-frame latency floor (80 ms, well below CPU software encoding
+// speeds and high above healthy NVENC/GPU frame times even at 60/120/240 fps)
+// so transient scheduler/async waits never demote a GPU encoder to CPU.
+inline constexpr int64_t kHardwareSlowFrameMinBudgetUs = 80'000;
+inline constexpr int kHardwareSlowFrameBudgetReferenceFps = 15;
 size_t UpdateHardwareSlowFrameCount(int64_t encode_duration_us,
                                     int target_fps,
                                     size_t previous_slow_frames);
 bool HardwareEncoderThroughputShouldFallback(size_t consecutive_slow_frames);
+bool ShouldThrottleEncodedFrameInterval(int64_t frame_timestamp_us,
+                                      int64_t last_encoded_timestamp_us,
+                                      int target_fps);
 bool ShouldAttemptHardwareEncoder(bool prefer_hardware,
                                   bool hardware_disqualified);
+
+// RAII guard enabling 1 ms Windows multimedia timer granularity so
+// `sleep_for(1ms)` and high-FPS capture pacing do not quantize to 15.6 ms ticks.
+class ScopedHighResolutionTimer {
+ public:
+  explicit ScopedHighResolutionTimer(unsigned int period_ms = 1) noexcept;
+  ~ScopedHighResolutionTimer();
+  ScopedHighResolutionTimer(const ScopedHighResolutionTimer&) = delete;
+  ScopedHighResolutionTimer& operator=(const ScopedHighResolutionTimer&) =
+      delete;
+  ScopedHighResolutionTimer(ScopedHighResolutionTimer&&) = delete;
+  ScopedHighResolutionTimer& operator=(ScopedHighResolutionTimer&&) = delete;
+
+  bool active() const noexcept { return active_; }
+  unsigned int period_ms() const noexcept { return period_ms_; }
+
+ private:
+  unsigned int period_ms_ = 1;
+  bool active_ = false;
+};
 bool InputSequenceIsFresh(bool has_previous,
                           uint64_t previous_sequence,
                           uint64_t current_sequence);

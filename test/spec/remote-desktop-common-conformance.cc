@@ -860,6 +860,16 @@ int main() {
   Require(small_source.width < rd::kMinimumVideoWidth &&
               small_source.height < rd::kMinimumVideoHeight,
           "small physical source is not falsely upscaled");
+  rd::QualityPreference qhd_unlimited;
+  qhd_unlimited.max_height = 0;
+  qhd_unlimited.max_fps = 240;
+  qhd_unlimited.max_bitrate_bps = 0;
+  const rd::QualitySelection qhd_240 =
+      rd::SelectQuality(40'000'000, 2560, 1440, qhd_unlimited);
+  Require(std::string(qhd_240.id) == "1440p240" &&
+              qhd_240.width == 2560 && qhd_240.height == 1440 &&
+              qhd_240.fps == 240,
+          "2560x1440 selects 1440p240 when bandwidth and fps permit");
 
   FakeMinimalNativeLease minimal_lease;
   common::NativeVideoSourceLease& minimal_base = minimal_lease;

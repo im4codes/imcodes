@@ -352,6 +352,7 @@ export const REMOTE_DESKTOP_DISPLAY_ROTATION = {
 export const REMOTE_DESKTOP_QUALITY_PRESET = {
   P2160_240: '2160p240',
   P2160_120: '2160p120',
+  P1440_240: '1440p240',
   P2160_60: '2160p60',
   P1440_120: '1440p120',
   P1080_240: '1080p240',
@@ -604,6 +605,7 @@ export const REMOTE_DESKTOP_LIMITS = {
 export const REMOTE_DESKTOP_QUALITY_LADDER = [
   { id: REMOTE_DESKTOP_QUALITY_PRESET.P2160_240, width: 3840, height: 2160, fps: 240, targetBitrateBps: 80_000_000 },
   { id: REMOTE_DESKTOP_QUALITY_PRESET.P2160_120, width: 3840, height: 2160, fps: 120, targetBitrateBps: 45_000_000 },
+  { id: REMOTE_DESKTOP_QUALITY_PRESET.P1440_240, width: 2560, height: 1440, fps: 240, targetBitrateBps: 40_000_000 },
   { id: REMOTE_DESKTOP_QUALITY_PRESET.P2160_60, width: 3840, height: 2160, fps: 60, targetBitrateBps: 24_000_000 },
   { id: REMOTE_DESKTOP_QUALITY_PRESET.P1440_120, width: 2560, height: 1440, fps: 120, targetBitrateBps: 22_000_000 },
   { id: REMOTE_DESKTOP_QUALITY_PRESET.P1080_240, width: 1920, height: 1080, fps: 240, targetBitrateBps: 18_000_000 },

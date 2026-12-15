@@ -632,18 +632,48 @@ TEST(WorkerPolicyTest, EnforcesQueueAndKeyframePolicy) {
 }
 
 TEST(WorkerPolicyTest, FallsBackOnlyAfterSustainedMissedFrameBudgets) {
+  // Healthy GPU latency (even 8-48 ms across 60/120/240 fps) must NEVER
+  // accumulate slow frames or demote hardware encoding to CPU software.
+  EXPECT_EQ(UpdateHardwareSlowFrameCount(8'000, 240, 5), 0u);
+  EXPECT_EQ(UpdateHardwareSlowFrameCount(25'000, 120, 5), 0u);
+  EXPECT_EQ(UpdateHardwareSlowFrameCount(48'000, 60, 5), 0u);
+  EXPECT_EQ(UpdateHardwareSlowFrameCount(80'000, 240, 5), 0u);
+
+  // Sustained extreme latency above the 80 ms real-time floor falls back.
   size_t slow_frames = 0;
   for (size_t index = 0; index < kHardwareSlowFrameLimit - 1; ++index) {
-    slow_frames = UpdateHardwareSlowFrameCount(48'000, 30, slow_frames);
+    slow_frames = UpdateHardwareSlowFrameCount(90'000, 240, slow_frames);
     EXPECT_FALSE(HardwareEncoderThroughputShouldFallback(slow_frames));
   }
-  slow_frames = UpdateHardwareSlowFrameCount(48'000, 30, slow_frames);
+  slow_frames = UpdateHardwareSlowFrameCount(90'000, 240, slow_frames);
   EXPECT_TRUE(HardwareEncoderThroughputShouldFallback(slow_frames));
 
   EXPECT_EQ(UpdateHardwareSlowFrameCount(33'000, 30, slow_frames), 0u);
-  EXPECT_EQ(UpdateHardwareSlowFrameCount(48'000, 15, slow_frames), 0u);
+  // 10 fps keeps the larger 105 ms budget; 90 ms is within budget while 120 ms misses.
+  EXPECT_EQ(UpdateHardwareSlowFrameCount(90'000, 10, slow_frames), 0u);
+  EXPECT_EQ(UpdateHardwareSlowFrameCount(120'000, 10, 0), 1u);
   EXPECT_EQ(UpdateHardwareSlowFrameCount(-1, 30, slow_frames), 0u);
-  EXPECT_EQ(UpdateHardwareSlowFrameCount(48'000, 0, slow_frames), 0u);
+  EXPECT_EQ(UpdateHardwareSlowFrameCount(90'000, 0, slow_frames), 0u);
+}
+
+TEST(WorkerPolicyTest, ToleratesCaptureJitterWhileEnforcingLowerFpsCaps) {
+  // 60 fps nominal (16,666 us): 15,000 us arrival (10% jitter) is NOT dropped.
+  EXPECT_FALSE(ShouldThrottleEncodedFrameInterval(100'000 + 15'000, 100'000, 60));
+  // 240 fps nominal (4,166 us): 3,700 us arrival (~11% jitter) is NOT dropped.
+  EXPECT_FALSE(ShouldThrottleEncodedFrameInterval(100'000 + 3'700, 100'000, 240));
+  // Lower FPS caps still drop frames arriving at higher source cadence.
+  EXPECT_TRUE(ShouldThrottleEncodedFrameInterval(100'000 + 16'666, 100'000, 15));
+  EXPECT_FALSE(ShouldThrottleEncodedFrameInterval(100'000 + 66'666, 100'000, 15));
+  EXPECT_TRUE(ShouldThrottleEncodedFrameInterval(100'000 + 16'666, 100'000, 30));
+  EXPECT_FALSE(ShouldThrottleEncodedFrameInterval(100'000 + 33'333, 100'000, 30));
+  // First frame is never throttled.
+  EXPECT_FALSE(ShouldThrottleEncodedFrameInterval(100'000, 0, 240));
+}
+
+TEST(WorkerPolicyTest, AcquiresAndReleasesHighResolutionTimer) {
+  ScopedHighResolutionTimer timer(1);
+  EXPECT_TRUE(timer.active());
+  EXPECT_EQ(timer.period_ms(), 1u);
 }
 
 TEST(WorkerPolicyTest, KeepsHardwareFallbackStickyAcrossRateReconfiguration) {

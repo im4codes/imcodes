@@ -179,10 +179,13 @@ describe('remote desktop production contract', () => {
       KEYBOARD: 'imcodes-rd-keyboard',
       POINTER: 'imcodes-rd-pointer',
     });
-    expect(WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN.qualityLadder).toHaveLength(24);
+    expect(WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN.qualityLadder).toHaveLength(25);
     expect(WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN.qualityLadder[0]).toMatchObject({
       id: '2160p240', width: 3840, height: 2160, fps: 240,
     });
+    expect(WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN.qualityLadder).toContainEqual(
+      expect.objectContaining({ id: '1440p240', width: 2560, height: 1440, fps: 240, targetBitrateBps: 40_000_000 }),
+    );
     expect(WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN.qualityLadder).toContainEqual(
       expect.objectContaining({ id: '2160p30', width: 3840, height: 2160, fps: 30 }),
     );
@@ -1189,6 +1192,8 @@ describe('remote desktop production contract', () => {
         width: 1920, height: 1080, fps: 15, bitrateBps: 300_000, droppedFrames: 0, rttMs: 0,
       };
       expect(validateRemoteDesktopDataMessage(quality).ok).toBe(true);
+      expect(validateRemoteDesktopDataMessage({ ...quality, preset: REMOTE_DESKTOP_QUALITY_PRESET.P1440_240, width: 2560, height: 1440, fps: 240, bitrateBps: 40_000_000 }).ok).toBe(true);
+      expect(validateRemoteDesktopDataMessage({ ...quality, preset: '1440p999' }).ok).toBe(false);
       // The failure mode this design avoids: an extra key on the quality message.
       for (const extra of [{ codec: 'vp9' }, { encoderName: 'libvpx' }, { encoder: 'x' }]) {
         expect(validateRemoteDesktopDataMessage({ ...quality, ...extra }).ok).toBe(false);

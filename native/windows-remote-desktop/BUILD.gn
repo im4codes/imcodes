@@ -68,7 +68,8 @@ rtc_executable("imcodes_remote_desktop_worker") {
     "wtsapi32.lib",
     "wmcodecdspuuid.lib",
     "uuid.lib",
-      "msimg32.lib",  # AlphaBlend for the indicator brand mark
+    "winmm.lib",
+    "msimg32.lib",  # AlphaBlend for the indicator brand mark
   ]
 }
 
@@ -104,6 +105,7 @@ if (rtc_include_tests) {
       "gdi32.lib",
       "shcore.lib",
       "user32.lib",
+      "winmm.lib",
       "wtsapi32.lib",
     ]
   }
@@ -165,6 +167,7 @@ if (rtc_include_tests) {
       "gdi32.lib",
       "shcore.lib",
       "user32.lib",
+      "winmm.lib",
       "wtsapi32.lib",
     ]
   }
@@ -231,6 +234,7 @@ if (rtc_include_tests) {
       "gdi32.lib",
       "shcore.lib",
       "user32.lib",
+      "winmm.lib",
       "wtsapi32.lib",
     ]
   }
@@ -272,7 +276,7 @@ if (rtc_include_tests) {
       "WIN32_LEAN_AND_MEAN",
     ]
     deps = [ "//test:test_support" ]
-    libs = [ "dxgi.lib", "wtsapi32.lib" ]
+    libs = [ "dxgi.lib", "winmm.lib", "wtsapi32.lib" ]
   }
 
   rtc_test("mf_h264_encoder_unittests") {
@@ -313,6 +317,7 @@ if (rtc_include_tests) {
       "ole32.lib",
       "oleaut32.lib",
       "wmcodecdspuuid.lib",
+      "winmm.lib",
       "wtsapi32.lib",
     ]
   }
@@ -358,6 +363,7 @@ if (rtc_include_tests) {
       "shell32.lib",
       "user32.lib",
       "swdevice.lib",
+      "winmm.lib",
       "wtsapi32.lib",
       "wmcodecdspuuid.lib",
     ]
