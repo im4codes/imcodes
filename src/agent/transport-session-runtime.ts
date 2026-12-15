@@ -3940,7 +3940,13 @@ export class TransportSessionRuntime implements SessionRuntime {
       ? initPlainIdentity
       : (initSnapshot ? (config.identityPrompt?.trim() || undefined) : (initPlainIdentity ?? (config.identityPrompt?.trim() || undefined)));
     const augmentedConfigEnv = buildBundledNodeToolchainEnvOverrides(config.env);
-    const baseConfig = { ...config, env: augmentedConfigEnv, identityPrompt: preCreateIdentity, providerId: this.provider.id };
+    const hasAugmentedEnv = config.env !== undefined || Object.keys(augmentedConfigEnv).length > 0;
+    const baseConfig: SessionConfig = {
+      ...config,
+      ...(hasAugmentedEnv ? { env: augmentedConfigEnv } : {}),
+      ...(preCreateIdentity !== undefined || 'identityPrompt' in config ? { identityPrompt: preCreateIdentity } : {}),
+      providerId: this.provider.id,
+    };
     config = this.incognito
       ? baseConfig
       : withMemoryMcpSessionEnv(baseConfig);

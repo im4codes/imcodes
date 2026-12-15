@@ -30,7 +30,7 @@ import {
   parseAgentSkillReference,
   resolveAgentSkillReference,
 } from '../../shared/agent-skill-references.js';
-import { resolveNpmCliJs } from '../util/node-datachannel-repair.mjs';
+import { resolveNpmCliJs } from '../util/npm-cli-paths.mjs';
 import { getSkillRegistryManagementSnapshot } from '../context/skill-registry.js';
 import { assertSafeRegistryPayloadPathSync } from '../context/managed-skill-path.js';
 import type { SkillLayer } from '../../shared/skill-store.js';

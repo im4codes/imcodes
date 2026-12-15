@@ -8,7 +8,7 @@ import {
 } from '../../shared/npm-registry.js';
 import { getWindowsEnvValue } from '../agent/transport-paths.js';
 import { imcodesStateDir } from './imcodes-state-dir.js';
-import { resolveNpmCliJs, resolveNpxCliJs } from './node-datachannel-repair.mjs';
+import { resolveNpmCliJs, resolveNpxCliJs } from './npm-cli-paths.mjs';
 
 const BUNDLE_FILES_MARKER = 'daemon-runtime.files.json';
 
