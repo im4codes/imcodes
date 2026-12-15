@@ -1734,14 +1734,25 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     inFlight: boolean;
     succeeded: boolean;
     lastFailedAt: number;
+    pendingRecovery: 'none' | 'recovery' | 'ws_connected';
   } | null>(null);
+  const meProfileRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastAccountSyncMetaRef = useRef<{ key: string; meta: string } | null>(null);
+  const clearMeProfileRetryTimer = useCallback(() => {
+    if (meProfileRetryTimerRef.current !== null) {
+      clearTimeout(meProfileRetryTimerRef.current);
+      meProfileRetryTimerRef.current = null;
+    }
+  }, []);
   const applySyncedMeProfileRef = useRef<((
     me: MeResponse,
     expectedGen: number,
     expectedUserId: string,
     expectedBaseUrl: string,
     isCancelled?: () => boolean,
+    options?: { refreshAccounts?: boolean },
   ) => void) | null>(null);
+  const syncCurrentUserMeRef = useRef<((mode: 'mount' | 'recovery' | 'ws_connected') => (() => void) | undefined) | null>(null);
   const activeAuthAttemptSettlementsRef = useRef(new Set<Promise<void>>());
   const authCredentialCleanupCountRef = useRef(0);
   const [authCredentialCleanupPending, setAuthCredentialCleanupPending] = useState(false);
@@ -1767,6 +1778,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // at success: an already pending /me response must not be able to commit
     // the previous cookie identity while this attempt is in flight.
     authMutationGenerationRef.current += 1;
+    clearMeProfileRetryTimer();
+    meProfileSyncRef.current = null;
+    lastAccountSyncMetaRef.current = null;
     const generation = authMutationGenerationRef.current;
     let finished = false;
     let resolveSettled!: () => void;
@@ -1878,6 +1892,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const releaseCleanupGate = holdAuthCredentialCleanupGate();
     const stopPushPromise = isNative() ? stopAndroidBackgroundPushOnLogout().catch(() => {}) : Promise.resolve();
     authMutationGenerationRef.current += 1;
+    clearMeProfileRetryTimer();
+    meProfileSyncRef.current = null;
+    lastAccountSyncMetaRef.current = null;
     ownedSwitchIntentGenRef.current += 1;
     ownedSwitchInFlightRef.current = null;
     ownedServerEpochRef.current += 1;
@@ -2045,6 +2062,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     configureExpectedUserId(null);
     setFileRelayUser(null);
     setServerR2RelayEnabled(false);
+    clearMeProfileRetryTimer();
+    meProfileSyncRef.current = null;
+    lastAccountSyncMetaRef.current = null;
     clearApiKey();
     clearCachedDaemonCapabilities();
     try {
@@ -2056,6 +2076,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         if (!attempt.isCurrent()) return;
         const authState: AuthState = { userId: user.id, baseUrl: url };
         authMutationGenerationRef.current += 1;
+    clearMeProfileRetryTimer();
+    meProfileSyncRef.current = null;
+    lastAccountSyncMetaRef.current = null;
         configureExpectedUserId(user.id);
         setFileRelayUser(user.id);
         setServerR2RelayEnabled(user.r2RelayEnabled === true);
@@ -3586,6 +3609,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               const authState: AuthState = { userId: user.id, baseUrl: url! };
               if (!authRef.current || authRef.current.userId !== user.id || authRef.current.baseUrl !== url) {
                 authMutationGenerationRef.current += 1;
+    clearMeProfileRetryTimer();
+    meProfileSyncRef.current = null;
+    lastAccountSyncMetaRef.current = null;
               }
               configureExpectedUserId(user.id);
               setFileRelayUser(user.id);
@@ -3939,6 +3965,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const authState: AuthState = { userId: user.id, baseUrl };
       if (!authRef.current || authRef.current.userId !== authState.userId || authRef.current.baseUrl !== authState.baseUrl) {
         authMutationGenerationRef.current += 1;
+    clearMeProfileRetryTimer();
+    meProfileSyncRef.current = null;
+    lastAccountSyncMetaRef.current = null;
       }
       configureExpectedUserId(user.id);
       setFileRelayUser(user.id);
@@ -4074,7 +4103,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const contextKey = `${expectedGen}:${expectedUserId}:${expectedBaseUrl}`;
       if (
         meProfileSyncRef.current?.key === contextKey
-        && (meProfileSyncRef.current.inFlight || !meProfileSyncRef.current.succeeded)
+        && (
+          meProfileSyncRef.current.inFlight
+          || (
+            !meProfileSyncRef.current.succeeded
+            && meProfileSyncRef.current.lastFailedAt > 0
+            && Date.now() - meProfileSyncRef.current.lastFailedAt < 1_500
+          )
+        )
       ) {
         verifyInFlight = false;
         return;
@@ -4087,7 +4123,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       );
       try {
         const me = await fetchMe({ expectedUserId, shouldNotifyAuthExpired: isCurrentContext });
-        applySyncedMeProfileRef.current?.(me, expectedGen, expectedUserId, expectedBaseUrl);
+        applySyncedMeProfileRef.current?.(me, expectedGen, expectedUserId, expectedBaseUrl, undefined, { refreshAccounts: false });
       } catch (err) {
         if (err instanceof ApiError && err.status === 401 && isCurrentContext()) {
           await clearAuthState(reason, { credentialServerUrl: expectedBaseUrl });
@@ -4445,10 +4481,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     void loadServers();
   }, [loadServers]);
 
+  const selectedServerForOfflineProbe = selectedServerId
+    ? servers.find((server) => server.id === selectedServerId)
+    : undefined;
+  const selectedServerIsOffline = Boolean(
+    selectedServerForOfflineProbe && !isServerOnline(selectedServerForOfflineProbe),
+  );
+
   useEffect(() => {
-    if (!auth || !selectedServerId || !serversLoaded) return;
-    const selectedServer = servers.find((server) => server.id === selectedServerId);
-    if (!selectedServer || isServerOnline(selectedServer)) return;
+    if (!auth || !selectedServerId || !serversLoaded || !selectedServerIsOffline) return;
     const expectedGen = authMutationGenerationRef.current;
     const expectedUserId = auth.userId;
     const expectedBaseUrl = auth.baseUrl;
@@ -4459,13 +4500,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       && authRef.current?.baseUrl === expectedBaseUrl
     );
     void fetchMe({ expectedUserId, shouldNotifyAuthExpired: isCurrentContext }).then((me) => {
-      applySyncedMeProfileRef.current?.(me, expectedGen, expectedUserId, expectedBaseUrl);
+      applySyncedMeProfileRef.current?.(me, expectedGen, expectedUserId, expectedBaseUrl, undefined, { refreshAccounts: false });
     }).catch(async (err) => {
       if (err instanceof ApiError && err.status === 401 && isCurrentContext()) {
         await clearAuthState('server_offline_verify_401', { credentialServerUrl: expectedBaseUrl });
       }
     });
-  }, [auth, clearAuthState, selectedServerId, servers, serversLoaded]);
+  }, [auth, clearAuthState, selectedServerId, selectedServerIsOffline, serversLoaded]);
 
   // Periodically refresh server list so lastHeartbeatAt stays current
   const lastSharedAuthUserIdRef = useRef<string | null>(null);
@@ -6712,7 +6753,24 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const companions = Array.isArray(res?.companionAccounts)
         ? res.companionAccounts.filter((c) => c.userId && c.userId !== activeUserId)
         : [];
-      setCompanionAccounts((prev) => (prev.length === 0 && companions.length === 0 ? prev : companions));
+      setCompanionAccounts((prev) => {
+        if (
+          prev.length === companions.length
+          && prev.every((item, idx) => {
+            const next = companions[idx];
+            return item.userId === next.userId
+              && item.username === next.username
+              && item.displayName === next.displayName
+              && item.source === next.source
+              && item.kind === next.kind
+              && item.badgeLabel === next.badgeLabel
+              && JSON.stringify(item.enterprise ?? null) === JSON.stringify(next.enterprise ?? null);
+          })
+        ) {
+          return prev;
+        }
+        return companions;
+      });
     } catch {
       // Ignore network/mock failures on auxiliary account slot lookup
     }
@@ -6737,6 +6795,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     expectedUserId: string,
     expectedBaseUrl: string,
     isCancelled?: () => boolean,
+    options?: { refreshAccounts?: boolean },
   ) => {
     if (
       isCancelled?.()
@@ -6749,11 +6808,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return;
     }
     const contextKey = `${expectedGen}:${expectedUserId}:${expectedBaseUrl}`;
+    clearMeProfileRetryTimer();
     meProfileSyncRef.current = {
       key: contextKey,
       inFlight: false,
       succeeded: true,
       lastFailedAt: 0,
+      pendingRecovery: 'none',
     };
     setIsAdmin(Boolean(me.is_admin));
     setIsDocCollaborator(me.scope === 'doc_collaborator');
@@ -6762,12 +6823,26 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setUsername(me.username ?? null);
     setUserHasPassword(me.has_password === true);
     setServerR2RelayEnabled(me.r2RelayEnabled === true);
+    if (options?.refreshAccounts !== true) {
+      return;
+    }
+    const enterpriseMeta = (me as ClientUserMeResponse).enterprise ?? null;
+    const accountMeta = JSON.stringify({
+      username: me.username ?? null,
+      displayName: me.display_name ?? null,
+      enterprise: enterpriseMeta,
+    });
+    const prevAccountMeta = lastAccountSyncMetaRef.current;
+    if (prevAccountMeta?.key === contextKey && prevAccountMeta.meta === accountMeta) {
+      return;
+    }
+    lastAccountSyncMetaRef.current = { key: contextKey, meta: accountMeta };
     if (isNative() && expectedBaseUrl) {
       void syncSavedAccountProfile(expectedBaseUrl, {
         userId: me.id,
         username: me.username,
         displayName: me.display_name,
-        enterprise: (me as ClientUserMeResponse).enterprise ?? null,
+        enterprise: enterpriseMeta,
       }).then(() => {
         if (
           isCancelled?.()
@@ -6783,7 +6858,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     } else {
       void refreshSavedAccounts();
     }
-  }, [refreshSavedAccounts]);
+  }, [clearMeProfileRetryTimer, refreshSavedAccounts]);
   applySyncedMeProfileRef.current = applySyncedMeProfile;
 
   const syncCurrentUserMe = useCallback((mode: 'mount' | 'recovery' | 'ws_connected'): (() => void) | undefined => {
@@ -6794,19 +6869,51 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const expectedUserId = activeAuth.userId;
     const expectedBaseUrl = activeAuth.baseUrl;
     const contextKey = `${expectedGen}:${expectedUserId}:${expectedBaseUrl}`;
+    const scheduleCooldownRetry = (delayMs: number, retryMode: 'recovery' | 'ws_connected') => {
+      if (meProfileRetryTimerRef.current !== null && retryMode !== 'ws_connected') return;
+      clearMeProfileRetryTimer();
+      meProfileRetryTimerRef.current = setTimeout(() => {
+        meProfileRetryTimerRef.current = null;
+        if (
+          !appMountedRef.current
+          || authMutationGenerationRef.current !== expectedGen
+          || authRef.current?.userId !== expectedUserId
+          || authRef.current?.baseUrl !== expectedBaseUrl
+        ) {
+          return;
+        }
+        syncCurrentUserMeRef.current?.(retryMode);
+      }, Math.max(0, delayMs));
+    };
     const prev = meProfileSyncRef.current;
     if (prev?.key === contextKey) {
-      if (prev.inFlight) return undefined;
-      if (mode !== 'mount' && prev.succeeded) return undefined;
-      if (mode === 'recovery' && prev.lastFailedAt > 0 && Date.now() - prev.lastFailedAt < 1_500) {
+      if (mode !== 'mount' && prev.succeeded) {
+        clearMeProfileRetryTimer();
         return undefined;
       }
+      if (prev.inFlight) {
+        if (mode === 'ws_connected') {
+          prev.pendingRecovery = 'ws_connected';
+        } else if (mode === 'recovery' && prev.pendingRecovery === 'none') {
+          prev.pendingRecovery = 'recovery';
+        }
+        return undefined;
+      }
+      if (mode === 'recovery' && prev.lastFailedAt > 0) {
+        const remainingMs = 1_500 - (Date.now() - prev.lastFailedAt);
+        if (remainingMs > 0) {
+          scheduleCooldownRetry(remainingMs, 'recovery');
+          return undefined;
+        }
+      }
     }
+    clearMeProfileRetryTimer();
     meProfileSyncRef.current = {
       key: contextKey,
       inFlight: true,
       succeeded: prev?.key === contextKey ? prev.succeeded : false,
       lastFailedAt: prev?.key === contextKey ? prev.lastFailedAt : 0,
+      pendingRecovery: 'none',
     };
     const isCurrentContext = () => (
       !localCancelled
@@ -6822,18 +6929,26 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
         return;
       }
-      applySyncedMeProfile(me, expectedGen, expectedUserId, expectedBaseUrl, () => localCancelled);
+      applySyncedMeProfile(me, expectedGen, expectedUserId, expectedBaseUrl, () => localCancelled, { refreshAccounts: true });
     }).catch((err) => {
+      const isAuth401 = err instanceof ApiError && err.status === 401;
+      const pending = meProfileSyncRef.current?.key === contextKey ? meProfileSyncRef.current.pendingRecovery : 'none';
       if (meProfileSyncRef.current?.key === contextKey) {
         meProfileSyncRef.current = {
           key: contextKey,
           inFlight: false,
           succeeded: false,
           lastFailedAt: Date.now(),
+          pendingRecovery: 'none',
         };
       }
-      if (err instanceof ApiError && err.status === 401 && isCurrentContext()) {
+      if (isAuth401 && isCurrentContext()) {
+        clearMeProfileRetryTimer();
         void clearAuthState('me_profile_401', { credentialServerUrl: expectedBaseUrl });
+        return;
+      }
+      if (pending !== 'none' && isCurrentContext()) {
+        scheduleCooldownRetry(pending === 'ws_connected' ? 0 : 1_500, pending);
       }
     });
     return () => {
@@ -6842,11 +6957,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         meProfileSyncRef.current = { ...meProfileSyncRef.current, inFlight: false };
       }
     };
-  }, [applySyncedMeProfile, clearAuthState]);
+  }, [applySyncedMeProfile, clearAuthState, clearMeProfileRetryTimer]);
+  syncCurrentUserMeRef.current = syncCurrentUserMe;
+
+  useEffect(() => () => {
+    clearMeProfileRetryTimer();
+  }, [clearMeProfileRetryTimer]);
 
   useEffect(() => {
     if (!auth) {
+      clearMeProfileRetryTimer();
       meProfileSyncRef.current = null;
+      lastAccountSyncMetaRef.current = null;
       setIsAdmin(false);
       setIsDocCollaborator(false);
       setCurrentUserMe(null);
@@ -6861,27 +6983,27 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
     if (isNative() && !nativeReady) return;
     return syncCurrentUserMe('mount');
-  }, [auth, nativeReady, refreshSavedAccounts, syncCurrentUserMe]);
+  }, [auth, clearMeProfileRetryTimer, nativeReady, refreshSavedAccounts, syncCurrentUserMe]);
 
   useEffect(() => {
     if (!auth || (isNative() && !nativeReady)) return;
-    let cancelRecovery: (() => void) | undefined;
+    let cancelWsRecovery: (() => void) | undefined;
     if (connected) {
-      cancelRecovery = syncCurrentUserMe('ws_connected');
+      cancelWsRecovery = syncCurrentUserMe('ws_connected');
     }
     const onRecover = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      cancelRecovery?.();
-      cancelRecovery = syncCurrentUserMe('recovery');
+      syncCurrentUserMe('recovery');
     };
     document.addEventListener('visibilitychange', onRecover);
     window.addEventListener('online', onRecover);
     return () => {
-      cancelRecovery?.();
+      cancelWsRecovery?.();
+      clearMeProfileRetryTimer();
       document.removeEventListener('visibilitychange', onRecover);
       window.removeEventListener('online', onRecover);
     };
-  }, [auth, connected, nativeReady, syncCurrentUserMe]);
+  }, [auth, clearMeProfileRetryTimer, connected, nativeReady, syncCurrentUserMe]);
 
   const EnterpriseConsoleComponent = enterprisePlugin.enabled ? enterprisePlugin.EnterpriseConsole : undefined;
   const canAccessEnterpriseConsole = Boolean(
@@ -14204,6 +14326,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const resetVolatileSessionState = useCallback(() => {
     authMutationGenerationRef.current += 1;
+    clearMeProfileRetryTimer();
+    meProfileSyncRef.current = null;
+    lastAccountSyncMetaRef.current = null;
     ownedSwitchIntentGenRef.current += 1;
     ownedSwitchInFlightRef.current = null;
     ownedServerEpochRef.current += 1;
@@ -14277,6 +14402,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     configureExpectedUserId(null);
     setFileRelayUser(null);
     setServerR2RelayEnabled(false);
+    clearMeProfileRetryTimer();
+    meProfileSyncRef.current = null;
+    lastAccountSyncMetaRef.current = null;
     clearCompanionAccountState();
     setRenameServerTarget(null);
     primarySharedEntriesRef.current = [];
@@ -14402,6 +14530,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const releaseCleanupGate = holdAuthCredentialCleanupGate();
     // Bump generation synchronously so any in-flight login/switch/boot is invalidated immediately.
     authMutationGenerationRef.current += 1;
+    clearMeProfileRetryTimer();
+    meProfileSyncRef.current = null;
+    lastAccountSyncMetaRef.current = null;
     const staleAuthAttempts = [...activeAuthAttemptSettlementsRef.current];
     // User intent to leave is authoritative immediately; clear volatile & UI session state right away.
     resetVolatileSessionState();
@@ -14409,6 +14540,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     configureExpectedUserId(null);
     setFileRelayUser(null);
     setServerR2RelayEnabled(false);
+    clearMeProfileRetryTimer();
+    meProfileSyncRef.current = null;
+    lastAccountSyncMetaRef.current = null;
     localStorage.removeItem('rcc_auth');
     setAuth(null);
     authRef.current = null;
@@ -14596,12 +14730,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     clearPersistedAskDismissals();
     const releaseCleanupGate = holdAuthCredentialCleanupGate();
     authMutationGenerationRef.current += 1;
+    clearMeProfileRetryTimer();
+    meProfileSyncRef.current = null;
+    lastAccountSyncMetaRef.current = null;
     const staleAuthAttempts = [...activeAuthAttemptSettlementsRef.current];
     resetVolatileSessionState();
     clearApiKey();
     configureExpectedUserId(null);
     setFileRelayUser(null);
     setServerR2RelayEnabled(false);
+    clearMeProfileRetryTimer();
+    meProfileSyncRef.current = null;
+    lastAccountSyncMetaRef.current = null;
     localStorage.removeItem('rcc_auth');
     setAuth(null);
     authRef.current = null;
@@ -17460,6 +17600,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
         const nextAuth: AuthState = { userId: me.id, baseUrl: targetServerUrl };
         authMutationGenerationRef.current += 1;
+    clearMeProfileRetryTimer();
+    meProfileSyncRef.current = null;
+    lastAccountSyncMetaRef.current = null;
         configureApi(targetServerUrl);
         configureApiKey(submission.apiKey);
         configureExpectedUserId(me.id);
@@ -23059,6 +23202,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             addAccountMode
             onCancelAddAccount={() => {
               authMutationGenerationRef.current += 1;
+    clearMeProfileRetryTimer();
+    meProfileSyncRef.current = null;
+    lastAccountSyncMetaRef.current = null;
               setAddAccountMode(false);
             }}
           />

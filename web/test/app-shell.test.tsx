@@ -29095,8 +29095,10 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
 
     const { ApiError } = await import('../src/api.js');
     let resolveDelayedFetchMe!: (val: { id: string; is_admin: boolean; display_name: string | null; username: string | null; has_password: boolean; r2RelayEnabled?: boolean }) => void;
+    let startupMeSignal: AbortSignal | undefined;
     apiFetchMock.mockImplementation(async (path: string, opts?: { signal?: AbortSignal }) => {
       if (path === '/api/auth/user/me') {
+        startupMeSignal = opts?.signal;
         return new Promise((_resolve, reject) => {
           if (opts?.signal?.aborted) {
             reject(opts.signal.reason ?? new ApiError(504, 'startup_me_timeout'));
@@ -29116,13 +29118,27 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       resolveDelayedFetchMe = resolve;
     }));
 
+    vi.useFakeTimers();
     const { App } = await importApp();
     const { isServerR2RelayEnabled, setServerR2RelayEnabled } = await import('../src/r2-relay-preference.js');
     setServerR2RelayEnabled(false);
     let view = render(<App />);
     try {
-      expect(await screen.findByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+      for (let i = 0; i < 10 && !screen.queryByTestId('session-pane-deck_alpha_brain'); i++) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(20);
+        });
+      }
+      expect(screen.getByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+      expect(startupMeSignal?.aborted).toBe(false);
       expect(resolveDelayedFetchMe).toBeTypeOf('function');
+      expect(isServerR2RelayEnabled()).toBe(false);
+
+      // Advance past the 1500ms NATIVE_STARTUP_ME_TIMEOUT_MS so startup /me actually aborts first
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1550);
+      });
+      expect(startupMeSignal?.aborted).toBe(true);
       expect(isServerR2RelayEnabled()).toBe(false);
 
       await act(async () => {
@@ -29137,7 +29153,8 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         await Promise.resolve();
         await Promise.resolve();
       });
-      await waitFor(() => expect(isServerR2RelayEnabled()).toBe(true));
+      expect(isServerR2RelayEnabled()).toBe(true);
+      vi.useRealTimers();
 
       // Unmount and reset for scenario 2: transient offline startup where BOTH startup /me and initial fetchMe fail -> WS connected recovers
       view.unmount();
@@ -29290,8 +29307,241 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         view.unmount();
       }
     } finally {
+      vi.useRealTimers();
       setServerR2RelayEnabled(false);
       nativeState.value = false;
+    }
+  }, 20_000);
+
+  it('coalesces a single recovery event during cooldown or while fetchMe is in flight without cancelling or tight-looping', async () => {
+    nativeState.value = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://native.example.com' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    getServerUrlMock.mockResolvedValue('https://native.example.com');
+    getAuthKeyMock.mockResolvedValue('valid-cached-key');
+
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') throw new Error('network_offline');
+      if (path === '/api/server') return serverList();
+      if (path === '/api/server/srv-1/sessions') return sessionList();
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    // Part A: single visibilitychange during 1500ms cooldown schedules one retry after cooldown ends
+    let failInitial = true;
+    fetchMeMock.mockReset();
+    fetchMeMock.mockImplementation(async () => {
+      if (failInitial) throw new Error('offline_initial');
+      return {
+        id: 'user-1',
+        is_admin: false,
+        display_name: 'Ada',
+        username: 'ada',
+        has_password: true,
+        r2RelayEnabled: true,
+      };
+    });
+
+    vi.useFakeTimers();
+    const { App } = await importApp();
+    const { isServerR2RelayEnabled, setServerR2RelayEnabled } = await import('../src/r2-relay-preference.js');
+    setServerR2RelayEnabled(false);
+    let view = render(<App />);
+    try {
+      for (let i = 0; i < 10 && !screen.queryByTestId('session-pane-deck_alpha_brain'); i++) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(20);
+        });
+      }
+      expect(screen.getByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+      expect(fetchMeMock).toHaveBeenCalledTimes(1);
+      expect(isServerR2RelayEnabled()).toBe(false);
+
+      // Single visible event inside the 1500ms cooldown — no second event and no WS connect
+      failInitial = false;
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      act(() => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+      });
+      expect(fetchMeMock).toHaveBeenCalledTimes(1);
+      expect(isServerR2RelayEnabled()).toBe(false);
+
+      // Once remaining cooldown elapses, the coalesced single timer triggers fetchMe #2 automatically
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_100);
+      });
+      expect(fetchMeMock).toHaveBeenCalledTimes(2);
+      expect(isServerR2RelayEnabled()).toBe(true);
+
+      // Part B: dense recovery events while a fetchMe is in flight must not cancel it and must retry after it rejects
+      view.unmount();
+      cleanup();
+      setServerR2RelayEnabled(false);
+      let rejectInFlight!: (err: Error) => void;
+      let firstCall = true;
+      fetchMeMock.mockReset();
+      fetchMeMock.mockImplementation(async () => {
+        if (firstCall) {
+          firstCall = false;
+          return new Promise((_resolve, reject) => {
+            rejectInFlight = reject;
+          });
+        }
+        return {
+          id: 'user-1',
+          is_admin: false,
+          display_name: 'Ada',
+          username: 'ada',
+          has_password: true,
+          r2RelayEnabled: true,
+        };
+      });
+
+      view = render(<App />);
+      for (let i = 0; i < 10 && !screen.queryByTestId('session-pane-deck_alpha_brain'); i++) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(20);
+        });
+      }
+      expect(screen.getByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+      expect(fetchMeMock).toHaveBeenCalledTimes(1);
+      expect(rejectInFlight).toBeTypeOf('function');
+
+      // Rapid duplicate events during in-flight fetchMe
+      act(() => {
+        document.dispatchEvent(new Event('visibilitychange'));
+        window.dispatchEvent(new Event('online'));
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(fetchMeMock).toHaveBeenCalledTimes(1);
+
+      // Reject in-flight attempt -> coalesced pending recovery retries once after cooldown
+      await act(async () => {
+        rejectInFlight(new Error('transient_failure'));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(isServerR2RelayEnabled()).toBe(false);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_600);
+      });
+      expect(fetchMeMock).toHaveBeenCalledTimes(2);
+      expect(isServerR2RelayEnabled()).toBe(true);
+    } finally {
+      vi.useRealTimers();
+      view.unmount();
+      setServerR2RelayEnabled(false);
+      nativeState.value = false;
+    }
+  }, 20_000);
+
+  it('does not loop fetchMe or fetchAuthAccounts on web when companion accounts exist and selected server is offline, while still verifying on server switch', async () => {
+    nativeState.value = false;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_server_name', 'Alpha Server');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    let accountsCalls = 0;
+    const offlineServersPayload = () => ({
+      servers: [
+        {
+          id: 'srv-1',
+          name: 'Alpha Server',
+          status: 'offline',
+          lastHeartbeatAt: null,
+          createdAt: Date.now(),
+          daemonVersion: '2026.5.11',
+        },
+        {
+          id: 'srv-2',
+          name: 'Beta Server',
+          status: 'offline',
+          lastHeartbeatAt: null,
+          createdAt: Date.now(),
+          daemonVersion: '2026.5.11',
+        },
+      ],
+    });
+
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') {
+        return { id: 'user-1', is_admin: false, r2RelayEnabled: true };
+      }
+      if (path === '/api/auth/accounts') {
+        accountsCalls += 1;
+        return {
+          accounts: [{ userId: 'user-1', username: 'ada', displayName: 'Ada', isActive: true }],
+          companionAccounts: [{ userId: 'comp-1', username: 'comp', displayName: 'Comp', source: 'slot' }],
+          maxAccounts: 5,
+        };
+      }
+      if (path === '/api/auth/companion-tokens') {
+        return { tokens: {} };
+      }
+      if (path === '/api/server') return offlineServersPayload();
+      if (path === '/api/server/srv-1/sessions' || path === '/api/server/srv-2/sessions') {
+        return { sessions: [] };
+      }
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    fetchMeMock.mockReset();
+    fetchMeMock.mockImplementation(async () => ({
+      id: 'user-1',
+      is_admin: false,
+      display_name: 'Ada',
+      username: 'ada',
+      has_password: true,
+      r2RelayEnabled: true,
+    }));
+
+    vi.useFakeTimers();
+    const { App } = await importApp();
+    const { isServerR2RelayEnabled, setServerR2RelayEnabled } = await import('../src/r2-relay-preference.js');
+    setServerR2RelayEnabled(false);
+    const view = render(<App />);
+    try {
+      for (let i = 0; i < 6; i++) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(60);
+        });
+      }
+      expect(isServerR2RelayEnabled()).toBe(true);
+      expect(accountsCalls).toBe(1);
+      const settledFetchMeCalls = fetchMeMock.mock.calls.length;
+      expect(settledFetchMeCalls).toBeGreaterThanOrEqual(1);
+      expect(settledFetchMeCalls).toBeLessThanOrEqual(5);
+
+      // Advancing further must stay strictly flat (zero loop)
+      for (let i = 0; i < 10; i++) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(60);
+        });
+      }
+      expect(fetchMeMock.mock.calls.length).toBe(settledFetchMeCalls);
+      expect(accountsCalls).toBe(1);
+
+      // Switching to another offline server still performs a single /me verification without looping
+      fireEvent.click(screen.getByText('server-select-srv-2'));
+      for (let i = 0; i < 4; i++) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(60);
+        });
+      }
+      expect(fetchMeMock.mock.calls.length).toBe(settledFetchMeCalls + 1);
+      expect(accountsCalls).toBe(1);
+    } finally {
+      vi.useRealTimers();
+      view.unmount();
+      setServerR2RelayEnabled(false);
     }
   }, 20_000);
 });
