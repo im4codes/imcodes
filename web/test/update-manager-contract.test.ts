@@ -19,6 +19,7 @@ const getNextBundleMock = vi.fn();
 const setMultiDelayMock = vi.fn();
 const cancelDelayMock = vi.fn();
 const currentBundleMock = vi.fn();
+const getFailedUpdateMock = vi.fn();
 const resetBundleMock = vi.fn();
 const deleteBundleMock = vi.fn();
 const addListenerMock = vi.fn();
@@ -40,6 +41,7 @@ vi.mock('@capgo/capacitor-updater', () => ({
     setMultiDelay: (...args: unknown[]) => setMultiDelayMock(...args),
     cancelDelay: (...args: unknown[]) => cancelDelayMock(...args),
     current: (...args: unknown[]) => currentBundleMock(...args),
+    getFailedUpdate: (...args: unknown[]) => getFailedUpdateMock(...args),
     reset: (...args: unknown[]) => resetBundleMock(...args),
     delete: (...args: unknown[]) => deleteBundleMock(...args),
   },
@@ -77,6 +79,7 @@ describe('update manager', () => {
     setMultiDelayMock.mockResolvedValue(undefined);
     cancelDelayMock.mockResolvedValue(undefined);
     currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '', status: 'success' }, native: '1.2' });
+    getFailedUpdateMock.mockResolvedValue(null);
     resetBundleMock.mockResolvedValue(undefined);
     deleteBundleMock.mockResolvedValue(undefined);
     preferencesGetMock.mockResolvedValue({ value: '1' });
@@ -3918,5 +3921,158 @@ describe('update manager', () => {
     expect(await initColdCrossOrigin()).toBeUndefined();
     expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-beta-may2-cold' });
     expect(simNext).toBeNull();
+  });
+
+  it('poisons natively rolled-back OTA bundle via getFailedUpdate() only for its verified owner/origin, never poisons unprovenanced rollbacks, and heals late origin version confirmation', async () => {
+    const storedByKey = new Map<string, string>();
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      storedByKey.set(key, value);
+    });
+    (globalThis as any).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'pub-native-1',
+      buildTime: '2026-05-01T00:00:00.000Z',
+      edition: 'public',
+    };
+    (globalThis as any).__IMCODES_EDITION__ = 'public';
+
+    // 1. Capgo natively reverted bundle-bad-9 -> builtin, leaving bundleMeta/activeOwner pointing to alpha v9
+    storedByKey.set(
+      'deck_ota_bundle_meta:bundle-bad-9',
+      JSON.stringify({
+        origin: 'https://alpha.example.com',
+        edition: 'public',
+        versionSource: 'ci',
+        version: 9,
+        buildTime: '2026-05-02T00:00:00.000Z',
+      }),
+    );
+    storedByKey.set(
+      'deck_ota_active_owner',
+      JSON.stringify({
+        origin: 'https://alpha.example.com',
+        edition: 'public',
+        versionSource: 'ci',
+        version: 9,
+        bundleId: 'bundle-bad-9',
+      }),
+    );
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' }, native: '1.5' });
+    getFailedUpdateMock.mockResolvedValueOnce({ bundle: { id: 'bundle-bad-9', version: '9' } });
+    getServerUrlMock.mockResolvedValue('https://alpha.example.com');
+
+    let remoteVersion = 9;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'pub-native-1', buildTime: '2026-05-01T00:00:00.000Z', edition: 'public' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: remoteVersion,
+          sha256: 'a'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-05-02T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+
+    const { initUpdateManager } = await import('../src/update-manager.js');
+    await initUpdateManager();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // Poisoned v9 for alpha: must NOT re-download v9, and stale active_owner was cleared
+    expect(getFailedUpdateMock).toHaveBeenCalledTimes(1);
+    expect(downloadMock).not.toHaveBeenCalled();
+    expect(storedByKey.get('deck_ota_active_owner')).toBe('');
+    expect(JSON.parse(storedByKey.get('deck_ota_rejected_version:public:https://alpha.example.com')!)).toEqual({
+      rejectedVersion: 9,
+    });
+
+    // Unrelated origin beta.example.com is NOT poisoned for v9
+    const resume = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
+    getServerUrlMock.mockResolvedValue('https://beta.example.com');
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-beta-9' });
+    resume({ isActive: true });
+    await waitFor(() => expect(downloadMock).toHaveBeenCalledTimes(1));
+
+    // Newer v10 on alpha.example.com is still allowed
+    getServerUrlMock.mockResolvedValue('https://alpha.example.com');
+    remoteVersion = 10;
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-alpha-10' });
+    resume({ isActive: true });
+    await waitFor(() => expect(downloadMock).toHaveBeenCalledTimes(2));
+
+    // 2. Unprovenanced or corrupt getFailedUpdate() rollback MUST NOT poison currentOrigin
+    vi.resetModules();
+    downloadMock.mockClear();
+    getFailedUpdateMock.mockReset();
+    storedByKey.clear();
+    storedByKey.set(
+      'deck_ota_active_owner',
+      JSON.stringify({
+        origin: 'https://alpha.example.com',
+        edition: 'public',
+        versionSource: 'ci',
+        version: 11,
+        bundleId: 'different-bundle-11',
+      }),
+    );
+    getServerUrlMock.mockResolvedValue('https://alpha.example.com');
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' }, native: '1.5' });
+    getFailedUpdateMock.mockResolvedValueOnce({ bundle: { id: 'unknown-rogue-12', version: '12' } });
+    remoteVersion = 12;
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-alpha-12' });
+
+    const { initUpdateManager: initUnprovenanced } = await import('../src/update-manager.js');
+    await initUnprovenanced();
+    await waitFor(() => expect(downloadMock).toHaveBeenCalledTimes(1));
+    expect(storedByKey.get('deck_ota_rejected_version:public:https://alpha.example.com')).toBeUndefined();
+    expect(JSON.parse(storedByKey.get('deck_ota_active_owner')!).bundleId).toBe('different-bundle-11');
+
+    // 3. Active OTA bundle whose origin resolved late (empty during reconcileActiveOtaBundle) heals deck_ota_version on checkForUpdate
+    vi.resetModules();
+    downloadMock.mockClear();
+    getFailedUpdateMock.mockResolvedValue(null);
+    storedByKey.clear();
+    storedByKey.set(
+      'deck_ota_bundle_meta:bundle-alpha-15',
+      JSON.stringify({
+        origin: 'https://alpha.example.com',
+        edition: 'public',
+        versionSource: 'ci',
+        version: 15,
+        buildTime: '2026-05-03T00:00:00.000Z',
+      }),
+    );
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'bundle-alpha-15', version: '15' }, native: '1.5' });
+    getServerUrlMock.mockResolvedValue('');
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'alpha-15', buildTime: '2026-05-03T00:00:00.000Z', edition: 'public' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 15,
+          sha256: 'c'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-05-03T00:05:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+    const { initUpdateManager: initLateOrigin } = await import('../src/update-manager.js');
+    await initLateOrigin();
+    expect(storedByKey.has('deck_ota_version:public:https://alpha.example.com')).toBe(false);
+
+    const lateResume = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
+    getServerUrlMock.mockResolvedValue('https://alpha.example.com');
+    lateResume({ isActive: true });
+    await waitFor(() => expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBe('15'));
+    expect(downloadMock).not.toHaveBeenCalled();
   });
 });

@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { normalizeSharedEntrySummary } from '../src/api.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ApiError, normalizeSharedEntrySummary, openSharedEntry } from '../src/api.js';
 import { projectUnifiedServerList } from '../src/unified-server-projection.js';
 
 describe('shared entry normalization and old-peer compatibility', () => {
@@ -131,5 +131,80 @@ describe('shared entry normalization and old-peer compatibility', () => {
     expect(subEntry.agentType).toBe('codex-sdk');
     expect(subEntry.parentSessionName).toBe('deck_alpha_brain');
     expect(subEntry.sessionState).toBeUndefined();
+  });
+
+  const originalFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    vi.restoreAllMocks();
+  });
+
+  it('sanitizes malformed/empty ShareTarget fields in normalizeSharedEntrySummary and openSharedEntry before POST /api/shares/open', async () => {
+    const emptyMain = normalizeSharedEntrySummary({
+      id: 'share-bad-main',
+      serverId: 'srv-1',
+      target: { kind: 'main', serverId: 'srv-1', sessionName: '   ' },
+    });
+    expect(emptyMain.target).toEqual({ kind: 'server', serverId: 'srv-1' });
+
+    const subWithSessionFallback = normalizeSharedEntrySummary({
+      id: 'share-sub-session',
+      serverId: 'srv-1',
+      target: { kind: 'subsession', serverId: '', subSessionId: '', sessionName: 'deck_sub_w9', subSessionDisplayName: '   ' },
+    });
+    expect(subWithSessionFallback.target).toEqual({
+      kind: 'subsession',
+      serverId: 'srv-1',
+      subSessionId: 'w9',
+    });
+
+    const emptySub = normalizeSharedEntrySummary({
+      id: 'share-bad-sub',
+      serverId: 'srv-1',
+      target: { kind: 'subsession', serverId: 'srv-1', subSessionId: '', sessionName: '' },
+    });
+    expect(emptySub.target).toEqual({ kind: 'server', serverId: 'srv-1' });
+
+    let postedBody: string | null = null;
+    const fetchSpy = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      postedBody = String(init?.body ?? '');
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          server: { id: 'srv-1', name: 'Srv 1', status: 'online', lastHeartbeatAt: Date.now() },
+          target: { kind: 'subsession', serverId: 'srv-1', subSessionId: 'sub1' },
+          coverage: {
+            effectiveRole: 'participant',
+            historyCutoffAt: 0,
+            nextCoverageRecheckAt: null,
+            coveringShareIds: ['s1'],
+            primaryShareId: 's1',
+            authorizedAt: Date.now(),
+          },
+          sessions: [],
+          subSessions: [],
+        }),
+        text: async () => '{}',
+        headers: new Headers({ 'content-type': 'application/json' }),
+      } as unknown as Response;
+    });
+    globalThis.fetch = fetchSpy as typeof fetch;
+
+    await openSharedEntry({
+      kind: 'subsession',
+      serverId: 'srv-1',
+      subSessionId: 'sub1',
+      sessionName: '',
+      subSessionDisplayName: '   ',
+    } as any);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(postedBody!)).toEqual({
+      target: { kind: 'subsession', serverId: 'srv-1', subSessionId: 'sub1' },
+    });
+
+    fetchSpy.mockClear();
+    await expect(openSharedEntry({ kind: 'server', serverId: '   ' })).rejects.toBeInstanceOf(ApiError);
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

@@ -28695,4 +28695,198 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       useSubSessionsState.authoritativeLoadedServerId = undefined;
     }
   }, 20_000);
+
+  it('clears stale native OTA ready notice without looping window.location.reload when applyPendingOtaUpdate returns false or throws, while preserving non-OTA reloads', async () => {
+    nativeState.value = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://srv-a.example' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    getServerUrlMock.mockResolvedValue('https://srv-a.example');
+    getAuthKeyMock.mockResolvedValue('secret-key');
+
+    const applyPendingOtaUpdateMock = vi.fn();
+    vi.doMock('../src/update-manager.js', () => ({
+      OTA_UPDATE_READY_EVENT: 'imcodes:ota-update-ready',
+      initUpdateManager: vi.fn(async () => undefined),
+      checkForUpdate: vi.fn(async () => undefined),
+      applyPendingOtaUpdate: applyPendingOtaUpdateMock,
+      getPendingOtaUpdateReady: vi.fn(() => null),
+    }));
+
+    const reloadSpy = vi.fn();
+    const originalLocation = window.location;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { ...originalLocation, reload: reloadSpy },
+    });
+
+    let view: ReturnType<typeof render> | null = null;
+    try {
+      const { App } = await importApp();
+      view = render(<App />);
+      await screen.findByTestId('session-pane-deck_alpha_brain');
+
+      // 1. applyPendingOtaUpdate() returns false -> banner clears and window.location.reload() is NOT called
+      applyPendingOtaUpdateMock.mockResolvedValueOnce(false);
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('imcodes:ota-update-ready', {
+          detail: { version: 20, origin: 'https://srv-a.example' },
+        }));
+      });
+      const restartBtn1 = await screen.findByText('pc_app_update.restart_and_update');
+      await act(async () => {
+        fireEvent.click(restartBtn1);
+      });
+      await waitFor(() => expect(screen.queryByText('pc_app_update.restart_and_update')).toBeNull());
+      expect(applyPendingOtaUpdateMock).toHaveBeenCalledTimes(1);
+      expect(reloadSpy).not.toHaveBeenCalled();
+
+      // 2. applyPendingOtaUpdate() rejects/throws -> banner clears and window.location.reload() is NOT called
+      applyPendingOtaUpdateMock.mockRejectedValueOnce(new Error('set failed'));
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('imcodes:ota-update-ready', {
+          detail: { version: 21, origin: 'https://srv-a.example' },
+        }));
+      });
+      const restartBtn2 = await screen.findByText('pc_app_update.restart_and_update');
+      await act(async () => {
+        fireEvent.click(restartBtn2);
+      });
+      await waitFor(() => expect(screen.queryByText('pc_app_update.restart_and_update')).toBeNull());
+      expect(applyPendingOtaUpdateMock).toHaveBeenCalledTimes(2);
+      expect(reloadSpy).not.toHaveBeenCalled();
+
+      // 3. Independent chunk_load_failed + otaReady -> applyPendingOtaUpdate() returning false strips OTA and still reloads
+      applyPendingOtaUpdateMock.mockResolvedValueOnce(false);
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('imcodes:app-update-required', {
+          detail: { reason: 'chunk_load_failed', loadedBuildId: 'b1', blocking: true },
+        }));
+        window.dispatchEvent(new CustomEvent('imcodes:ota-update-ready', {
+          detail: { version: 22, origin: 'https://srv-a.example' },
+        }));
+      });
+      const restartBtn3 = await screen.findByText('pc_app_update.restart_and_update');
+      await act(async () => {
+        fireEvent.click(restartBtn3);
+      });
+      await waitFor(() => expect(reloadSpy).toHaveBeenCalledTimes(1));
+      expect(screen.queryByText('pc_app_update.restart_and_update')).toBeNull();
+      expect(screen.getByText('appUpdate.chunk_title')).toBeTruthy();
+    } finally {
+      view?.unmount();
+      vi.doUnmock('../src/update-manager.js');
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+  }, 20_000);
+
+  it('resets sharedHashRestorePending on Back from connecting gate error and recovers cleanly on 400 invalid_body without wedging showInitialConnectingGate', async () => {
+    const { ApiError } = await import('../src/api.js');
+
+    // 1. Explicit shared hash hitting non-definitive 503 stays on showInitialConnectingGate with Back/Retry;
+    // clicking Back clears sharedHashRestorePending, sharedEntriesError, initialHashStateRef, and exits to Dashboard.
+    history.replaceState(null, '', '/#/srv-shared/deck_x?shared=share-temp');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-shared');
+    discoverSharedEntriesMock.mockResolvedValue([]);
+    openSharedEntryMock.mockRejectedValueOnce(
+      new ApiError(503, JSON.stringify({ error: 'service_unavailable' })),
+    );
+
+    const { App } = await importApp();
+    let view = render(<App />);
+
+    expect(await screen.findByText('← Back')).toBeTruthy();
+    expect(screen.getByText('Retry')).toBeTruthy();
+    fireEvent.click(screen.getByText('← Back'));
+    await waitFor(() => {
+      expect(screen.queryByText('← Back')).toBeNull();
+      expect(screen.getByText('dashboard-page')).toBeTruthy();
+    });
+    expect(window.location.hash).toBe('');
+    view.unmount();
+    cleanup();
+
+    // 2. Startup shared hash hitting 400 invalid_body without fallback clears sharedHashRestorePending and exits to Dashboard
+    const { rememberSharedTab, readSharedTabRestoreMarker } = await import('../src/shared-tab-restore.js');
+    history.replaceState(null, '', '/#/srv-shared/deck_x?shared=share-bad');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-shared');
+    rememberSharedTab({
+      id: 'share-bad',
+      serverId: 'srv-shared',
+      serverName: '100管理机',
+      role: 'participant',
+      status: 'active',
+      targetLabel: 'X',
+      target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_x' },
+    });
+    expect(readSharedTabRestoreMarker()).not.toBeNull();
+    discoverSharedEntriesMock.mockResolvedValue([]);
+    openSharedEntryMock.mockRejectedValueOnce(
+      new ApiError(400, JSON.stringify({ error: 'invalid_body' })),
+    );
+
+    const { App: App2 } = await importApp();
+    view = render(<App2 />);
+    await waitFor(() => {
+      expect(screen.queryByText('← Back')).toBeNull();
+      expect(screen.getByText('dashboard-page')).toBeTruthy();
+    });
+    expect(readSharedTabRestoreMarker()).toBeNull();
+    view.unmount();
+    cleanup();
+
+    // 3. Startup shared hash hitting 400 invalid_body WITH valid whole-server fallback recovers directly into srv-shared
+    const serverFallback = {
+      id: 'share-server-ok',
+      serverId: 'srv-shared',
+      serverName: '100管理机',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: '100管理机',
+      target: { kind: 'server' as const, serverId: 'srv-shared' },
+    };
+    const badMainShare = {
+      id: 'share-bad-main',
+      serverId: 'srv-shared',
+      serverName: '100管理机',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Bad Main',
+      target: { kind: 'main' as const, serverId: 'srv-shared', sessionName: 'deck_x' },
+    };
+    history.replaceState(null, '', '/#/srv-shared/deck_x?shared=share-bad-main');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    discoverSharedEntriesMock.mockResolvedValue([badMainShare, serverFallback]);
+    openSharedEntryMock.mockImplementation(async (target: { kind: string; serverId: string }) => {
+      if (target.kind === 'main') {
+        throw new ApiError(400, JSON.stringify({ error: 'invalid_body' }));
+      }
+      return {
+        server: { id: 'srv-shared', name: '100管理机', status: 'online', lastHeartbeatAt: Date.now() },
+        target,
+        coverage: {
+          effectiveRole: 'participant',
+          historyCutoffAt: 0,
+          nextCoverageRecheckAt: null,
+          coveringShareIds: [serverFallback.id],
+          primaryShareId: serverFallback.id,
+          authorizedAt: Date.now(),
+        },
+        sessions: [
+          { sessionName: 'deck_x', title: 'X Main', state: 'running', agentType: 'claude-code' },
+        ],
+        subSessions: [],
+      };
+    });
+
+    const { App: App3 } = await importApp();
+    view = render(<App3 />);
+    expect(await screen.findByTestId('session-pane-deck_x')).toBeTruthy();
+    view.unmount();
+  }, 20_000);
 });

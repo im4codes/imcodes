@@ -2552,6 +2552,56 @@ export interface SharedEntrySummary {
   accountBadge?: string;
 }
 
+function sanitizeShareTarget(value: unknown, fallbackServerId = ''): ShareTarget {
+  const cleanFallbackServerId = typeof fallbackServerId === 'string' ? fallbackServerId.trim() : '';
+  const raw = value && typeof value === 'object' ? value as Record<string, unknown> : {};
+  const rawServerId = typeof raw.serverId === 'string' ? raw.serverId.trim() : '';
+  const serverId = rawServerId || cleanFallbackServerId;
+  const kind = raw.kind;
+  if (kind === 'main') {
+    const sessionName = typeof raw.sessionName === 'string' ? raw.sessionName.trim() : '';
+    if (sessionName) {
+      return { kind: 'main', serverId, sessionName };
+    }
+    return { kind: 'server', serverId };
+  }
+  if (kind === 'subsession') {
+    const subSessionId = typeof raw.subSessionId === 'string' ? raw.subSessionId.trim() : '';
+    const sessionName = typeof raw.sessionName === 'string' ? raw.sessionName.trim() : '';
+    const subSessionDisplayName = typeof raw.subSessionDisplayName === 'string' && raw.subSessionDisplayName.trim()
+      ? raw.subSessionDisplayName.trim()
+      : undefined;
+    if (subSessionId) {
+      return {
+        kind: 'subsession',
+        serverId,
+        subSessionId,
+        ...(subSessionDisplayName ? { subSessionDisplayName } : {}),
+      };
+    }
+    if (sessionName) {
+      // Preserve server-accepted subsession fallback by stripping empty subSessionId and deriving id if needed
+      const derivedSubId = sessionName.startsWith('deck_sub_') ? sessionName.slice('deck_sub_'.length) : '';
+      if (derivedSubId) {
+        return {
+          kind: 'subsession',
+          serverId,
+          subSessionId: derivedSubId,
+          ...(subSessionDisplayName ? { subSessionDisplayName } : {}),
+        };
+      }
+      return {
+        kind: 'subsession',
+        serverId,
+        sessionName,
+        ...(subSessionDisplayName ? { subSessionDisplayName } : {}),
+      } as unknown as ShareTarget;
+    }
+    return { kind: 'server', serverId };
+  }
+  return { kind: 'server', serverId };
+}
+
 function shareTargetFallbackLabel(target: ShareTarget): string {
   if (target.kind === 'server') return target.serverId;
   if (target.kind === 'main') return target.sessionName;
@@ -2560,13 +2610,9 @@ function shareTargetFallbackLabel(target: ShareTarget): string {
 
 export function normalizeSharedEntrySummary(value: unknown): SharedEntrySummary {
   const raw = value && typeof value === 'object' ? value as Partial<SharedEntrySummary> & Record<string, unknown> : {};
-  const fallbackTarget: ShareTarget = { kind: 'server', serverId: typeof raw.serverId === 'string' ? raw.serverId : '' };
-  const target: ShareTarget = raw.target && typeof raw.target === 'object'
-    ? raw.target as ShareTarget
-    : fallbackTarget;
-  const serverId = typeof raw.serverId === 'string'
-    ? raw.serverId
-    : target.serverId;
+  const rawServerId = typeof raw.serverId === 'string' ? raw.serverId.trim() : '';
+  const target = sanitizeShareTarget(raw.target, rawServerId);
+  const serverId = rawServerId || target.serverId;
   const targetLabel = typeof raw.targetLabel === 'string' && raw.targetLabel.trim()
     ? raw.targetLabel
     : shareTargetFallbackLabel(target);
@@ -2686,6 +2732,10 @@ export async function openSharedEntry(
   target: ShareTarget,
   opts?: OpenSharedEntryOptions,
 ): Promise<OpenSharedEntryResponse> {
+  const sanitizedTarget = sanitizeShareTarget(target, target?.serverId);
+  if (!sanitizedTarget.serverId) {
+    throw new ApiError(400, JSON.stringify({ error: 'invalid_body' }));
+  }
   const timeoutMs = opts?.timeoutMs ?? DEFAULT_SHARED_ENTRY_OPEN_TIMEOUT_MS;
   const controller = new AbortController();
   let timedOut = false;
@@ -2715,7 +2765,7 @@ export async function openSharedEntry(
   try {
     return await apiFetch<OpenSharedEntryResponse>('/api/shares/open', {
       method: 'POST',
-      body: JSON.stringify({ target }),
+      body: JSON.stringify({ target: sanitizedTarget }),
       signal: controller.signal,
       ...(opts?.accountUserId !== undefined ? { accountUserId: opts.accountUserId } : {}),
     });

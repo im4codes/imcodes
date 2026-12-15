@@ -1281,6 +1281,10 @@ function isDefinitiveShareDenial(error: unknown): boolean {
   }
 }
 
+function isNonRetryableShareOpenClientError(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 400;
+}
+
 const SHARED_DISCOVERY_RETRY_DELAYS_MS = [1_500, 3_500, 7_000] as const;
 
 function sharedEntryFallbackFromHash(
@@ -5171,9 +5175,23 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const { applyPendingOtaUpdate } = await import('./update-manager.js');
         if (await applyPendingOtaUpdate()) {
           setAppUpdateNotice(null);
+          nonOtaRequiredRef.current = false;
+          appUpdateRequiredRef.current = false;
           return;
         }
-      } catch { /* fall through to window reload */ }
+      } catch { /* handled below */ }
+      const shouldReloadFallback = Boolean(
+        nonOtaRequiredRef.current || appUpdateNotice?.nonOtaRequired || appUpdateNotice?.reason === 'chunk_load_failed',
+      );
+      setAppUpdateNotice((prev) => {
+        const next = applyNativeOtaReadyNotice(prev, null, loadedWebBuildId);
+        nonOtaRequiredRef.current = Boolean(next?.nonOtaRequired);
+        appUpdateRequiredRef.current = Boolean(next?.required);
+        return next;
+      });
+      if (!shouldReloadFallback) {
+        return;
+      }
     }
     const pcWebBundle = getPcAppBridge()?.webBundle;
     if (pcWebBundle?.applyAndReload) {
@@ -9841,11 +9859,47 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       )
         ? workspaceOpenInFlightRef.current.pendingNavSeq
         : options?.pendingNavSeq;
+      const nonRetryableClientErr = isNonRetryableShareOpenClientError(err);
       if (!isDefinitiveShareDenial(err)) {
         sharedOpenIntentRef.current = null;
         sharedOpenAbortRef.current = null;
+        setOpeningSharedEntryId(null);
         if (activeNavSeq !== undefined) {
           clearFailedPendingSharedNav(entry.id, entry.serverId, activeNavSeq);
+        }
+        const fallbackBeforeServer = options?.fallbackEntry ?? null;
+        const canTryFallback = Boolean(
+          nonRetryableClientErr
+          && fallbackBeforeServer
+          && fallbackBeforeServer.serverId === entry.serverId
+          && fallbackBeforeServer.id !== entry.id
+          && !(options?.attemptedEntryIds?.has(fallbackBeforeServer.id))
+          && !deniedSharedEntryIdsRef.current.has(fallbackBeforeServer.id),
+        );
+        if (canTryFallback && fallbackBeforeServer) {
+          const nextAttempted = new Set(options?.attemptedEntryIds ?? []);
+          nextAttempted.add(entry.id);
+          return handleOpenSharedEntry(fallbackBeforeServer, {
+            restoreFromHash: options?.restoreFromHash,
+            preferredSessionName: options?.preferredSessionName,
+            isFallbackRecovery: true,
+            fallbackEntry: null,
+            attemptedEntryIds: nextAttempted,
+            source: options?.source,
+            preserveAggregateView: Boolean(options?.preserveAggregateView),
+            skipLeavePersist: Boolean(options?.skipLeavePersist || wasAggregateView),
+            workspaceReqSeq: options?.workspaceReqSeq,
+            ...(activeNavSeq !== undefined ? { pendingNavSeq: activeNavSeq } : {}),
+          });
+        }
+        if (nonRetryableClientErr && options?.restoreFromHash) {
+          clearSharedTabRestoreMarker();
+          sharedHashRestoreStartedRef.current = true;
+          initialHashStateRef.current = { ...initialHashStateRef.current, sharedEntryId: null };
+          setSharedHashRestorePending(false);
+          if (serversLoaded && !ownedServerIdsRef.current.has(entry.serverId) && !serversRef.current.some((s) => s.id === entry.serverId)) {
+            exitRevokedSharedServer();
+          }
         }
         return 'denied';
       }
@@ -16995,10 +17049,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setRetainedOpenSubIds(new Set());
     setMaximizedSubIds(new Set());
     setManualDashboard(true);
+    initialHashStateRef.current = { serverId: null, sessionName: null, sharedEntryId: null };
+    sharedHashRestoreStartedRef.current = true;
+    setSharedHashRestorePending(false);
+    setSharedEntriesError(null);
     localStorage.removeItem('rcc_server');
     localStorage.removeItem('rcc_server_name');
     localStorage.removeItem('rcc_session');
     clearSharedTabRestoreMarker();
+    writeHashState(null, null, null);
     selectedServerIdRef.current = null;
     setSelectedServerAccountScopeState(null);
     setSelectedServerAccountScope(null);

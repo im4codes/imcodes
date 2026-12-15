@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
+import capacitorConfig from '../capacitor.config.js';
 import {
   OTA_UPDATE_READY_EVENT,
   applyAppUpdateRequiredNotice,
@@ -178,5 +179,13 @@ describe('app update detection', () => {
     expect(afterCancel?.otaReady).toBe(false);
     expect(afterCancel?.otaVersion).toBeUndefined();
     expect(afterCancel?.otaOrigin).toBeUndefined();
+  });
+
+  it('configures CapacitorUpdater appReadyTimeout >= 30000 while preserving manual OTA update flags', () => {
+    const updater = capacitorConfig.plugins?.CapacitorUpdater;
+    expect(updater?.appReadyTimeout).toBeGreaterThanOrEqual(30_000);
+    expect(updater?.autoUpdate).toBe(false);
+    expect(updater?.directUpdate).toBe(false);
+    expect(updater?.resetWhenUpdate).toBe(true);
   });
 });

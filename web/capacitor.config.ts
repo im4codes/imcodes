@@ -14,6 +14,7 @@ const config: CapacitorConfig = {
   },
   plugins: {
     CapacitorUpdater: {
+      appReadyTimeout: 30000,
       autoUpdate: false,
       directUpdate: false,
       autoDeleteFailed: true,
