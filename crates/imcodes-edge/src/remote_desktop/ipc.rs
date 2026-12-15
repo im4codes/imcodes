@@ -5361,7 +5361,8 @@ pub async fn spawn_windows_named_pipe_worker(
 ) -> Result<(WorkerSessionHandle, String), String> {
     use tokio::net::windows::named_pipe::ServerOptions;
 
-    super::windows_session::ensure_windows_rd_firewall_allowed(worker_exe).await;
+    // Firewall ensured once per exe path in background so cold PowerShell/CIM never stalls connect.
+    super::windows_session::ensure_windows_rd_firewall_allowed_background(worker_exe);
 
     let pipe_path = windows_pipe_path(pipe_suffix);
     let nonce = generate_nonce_b64url();
@@ -5823,15 +5824,48 @@ impl WorkerLauncher for PlatformWorkerLauncher {
         Box::pin(async move {
             // Re-verify artifact trust on disk at launch time on a blocking thread before ANY spawn.
             let launch_verifier = Arc::clone(&self.launch_verifier);
-            let exe = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
-                let exe = (launch_verifier)()?;
-                if !exe.is_file() || crate::remote_desktop::is_symlink_path(&exe) {
-                    return Err("remote_desktop_worker_trust_verification_failed".to_string());
+            let verify_fut = async move {
+                tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+                    let exe = (launch_verifier)()?;
+                    if !exe.is_file() || crate::remote_desktop::is_symlink_path(&exe) {
+                        return Err("remote_desktop_worker_trust_verification_failed".to_string());
+                    }
+                    Ok(exe)
+                })
+                .await
+                .map_err(|_| "remote_desktop_worker_trust_verification_failed".to_string())?
+            };
+
+            #[cfg(not(target_os = "macos"))]
+            let exe = verify_fut.await?;
+
+            #[cfg(target_os = "macos")]
+            let (exe, macos_session_res) = {
+                #[cfg(test)]
+                let bypass_live_session = self.macos_bypass_live_session_for_test;
+                #[cfg(not(test))]
+                let bypass_live_session = false;
+                if bypass_live_session {
+                    let exe = verify_fut.await?;
+                    let euid = unsafe { libc::geteuid() };
+                    let asid = if euid == 0 {
+                        1
+                    } else {
+                        current_macos_audit_session_id().unwrap_or(1)
+                    };
+                    (
+                        exe,
+                        Some(Ok(MacosLaunchSessionContext::NonRoot {
+                            uid: euid,
+                            audit_session_id: asid,
+                        })),
+                    )
+                } else {
+                    let (exe_res, session_res) =
+                        tokio::join!(verify_fut, resolve_macos_launch_session_context());
+                    (exe_res?, Some(session_res))
                 }
-                Ok(exe)
-            })
-            .await
-            .map_err(|_| "remote_desktop_worker_trust_verification_failed".to_string())??;
+            };
             #[cfg(test)]
             if let Some(ref hook) = self.spawn_hook {
                 hook(&exe);
@@ -5862,36 +5896,62 @@ impl WorkerLauncher for PlatformWorkerLauncher {
                 let bypass_live_session = self.macos_bypass_live_session_for_test;
                 #[cfg(not(test))]
                 let bypass_live_session = false;
-                let session_res = if bypass_live_session {
-                    let euid = unsafe { libc::geteuid() };
-                    let asid = if euid == 0 {
-                        1
-                    } else {
-                        current_macos_audit_session_id().unwrap_or(1)
-                    };
-                    Ok(MacosLaunchSessionContext::NonRoot {
-                        uid: euid,
-                        audit_session_id: asid,
-                    })
-                } else {
-                    resolve_macos_launch_session_context().await
-                };
+                let session_res = macos_session_res
+                    .expect("macos_session_res always populated on macOS");
                 match session_res {
                     Ok(session) => {
                         if !bypass_live_session && !session.is_valid_non_root_principal() {
                             return Err("macos_remote_desktop_invalid_graphical_session".to_string());
                         }
+                        let mut prefetched_responsible = None;
                         if !bypass_live_session {
+                            let use_hook = {
+                                #[cfg(test)]
+                                {
+                                    self.macos_launch_plan_hook.is_some()
+                                }
+                                #[cfg(not(test))]
+                                {
+                                    false
+                                }
+                            };
                             if let MacosLaunchSessionContext::RootAquaUser(ref aqua) = session {
                                 let runner = RealMacosSystemCommandRunner;
-                                retire_macos_global_launch_agent_with(
-                                    Path::new(MACOS_RD_GLOBAL_LAUNCH_AGENT_PLIST_PATH),
-                                    Path::new(MACOS_RD_BOOTSTRAP_SOCKET_PATH),
-                                    Some(aqua.uid),
-                                    &runner,
-                                )
-                                .await?;
+                                if use_hook {
+                                    retire_macos_global_launch_agent_with(
+                                        Path::new(MACOS_RD_GLOBAL_LAUNCH_AGENT_PLIST_PATH),
+                                        Path::new(MACOS_RD_BOOTSTRAP_SOCKET_PATH),
+                                        Some(aqua.uid),
+                                        &runner,
+                                    )
+                                    .await?;
+                                } else {
+                                    let (retire_res, responsible_res) = tokio::join!(
+                                        retire_macos_global_launch_agent_with(
+                                            Path::new(MACOS_RD_GLOBAL_LAUNCH_AGENT_PLIST_PATH),
+                                            Path::new(MACOS_RD_BOOTSTRAP_SOCKET_PATH),
+                                            Some(aqua.uid),
+                                            &runner,
+                                        ),
+                                        resolve_responsible_app_for_launch(
+                                            &exe,
+                                            Path::new(MACOS_AIDESK_RESPONSIBLE_APP_PATH),
+                                            Arc::clone(&self.responsible_verifier),
+                                        ),
+                                    );
+                                    retire_res?;
+                                    prefetched_responsible = Some(responsible_res?);
+                                }
                                 self.macos_global_agent_tracker.mark_unverified();
+                            } else if !use_hook {
+                                prefetched_responsible = Some(
+                                    resolve_responsible_app_for_launch(
+                                        &exe,
+                                        Path::new(MACOS_AIDESK_RESPONSIBLE_APP_PATH),
+                                        Arc::clone(&self.responsible_verifier),
+                                    )
+                                    .await?,
+                                );
                             }
                         }
                         let target_uid = session.target_uid();
@@ -5958,12 +6018,17 @@ impl WorkerLauncher for PlatformWorkerLauncher {
                             )?,
                             None => {
                                 let (canon_component_dir, responsible_app_res) =
-                                    resolve_responsible_app_for_launch(
-                                        &exe,
-                                        Path::new(MACOS_AIDESK_RESPONSIBLE_APP_PATH),
-                                        Arc::clone(&self.responsible_verifier),
-                                    )
-                                    .await?;
+                                    match prefetched_responsible {
+                                        Some(res) => res,
+                                        None => {
+                                            resolve_responsible_app_for_launch(
+                                                &exe,
+                                                Path::new(MACOS_AIDESK_RESPONSIBLE_APP_PATH),
+                                                Arc::clone(&self.responsible_verifier),
+                                            )
+                                            .await?
+                                        }
+                                    };
                                 plan_macos_worker_launch(
                                     &exe,
                                     &session,

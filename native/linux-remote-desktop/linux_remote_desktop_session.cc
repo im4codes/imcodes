@@ -676,6 +676,20 @@ void LinuxRemoteDesktopSession::OnChannelReady(DataChannelKind kind) {
   }
   if (kind == DataChannelKind::kControl) {
     SendTopology();
+    RequestImmediateVideoKeyframe();
+  }
+}
+
+void LinuxRemoteDesktopSession::RequestImmediateVideoKeyframe() {
+  if (closed_ || !peer_) return;
+  for (const auto& sender : peer_->GetSenders()) {
+    if (!sender->track() || sender->track()->kind() !=
+                                webrtc::MediaStreamTrackInterface::kVideoKind) {
+      continue;
+    }
+    sender->GenerateKeyFrame({});
+    if (video_lease_) video_lease_->RequestImmediateFrame();
+    return;
   }
 }
 
@@ -1204,8 +1218,9 @@ void LinuxRemoteDesktopSession::OnConnectionChange(
   const RouteAuthority* authority = transport_core_.authority();
   const std::string session_id =
       authority != nullptr ? authority->identity.session_id : std::string();
-  if (!transport_core_.OnPeerConnectionState(CallbackStamp(), mapped,
-                                             SampleNow()) &&
+  const bool transitioned = transport_core_.OnPeerConnectionState(
+      CallbackStamp(), mapped, SampleNow());
+  if (!transitioned &&
       before.terminal_reason == common::TransportTerminalReason::kNone &&
       transport_core_.diagnostics().terminal_reason ==
           common::TransportTerminalReason::kProtocolViolation) {
@@ -1222,6 +1237,8 @@ void LinuxRemoteDesktopSession::OnConnectionChange(
                  "linux worker: session %.8s peer state %s -> %s refused\n",
                  session_id.c_str(), name(before.peer_state),
                  name(mapped));
+  } else if (transitioned && mapped == PeerConnectionState::kConnected) {
+    RequestImmediateVideoKeyframe();
   }
 }
 

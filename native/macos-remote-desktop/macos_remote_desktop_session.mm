@@ -899,6 +899,7 @@ class MacosRemoteDesktopSession::Impl final
     }
     last_transport_time_ = now;
     if (state == common::PeerConnectionState::kConnected) {
+      ForceImmediateKeyframeLocked();
       return TryPromotePendingControlLocked();
     }
     return true;
@@ -918,6 +919,9 @@ class MacosRemoteDesktopSession::Impl final
     // that boundary; otherwise the signaling status can claim input before a
     // payload has any authenticated path to the input ledger.
     if (state == common::DataChannelState::kOpen) {
+      if (channel == common::DataChannelKind::kControl) {
+        ForceImmediateKeyframeLocked();
+      }
       return TryPromotePendingControlLocked();
     }
     return true;
@@ -1438,10 +1442,48 @@ class MacosRemoteDesktopSession::Impl final
     return true;
   }
 
+  void ForceImmediateKeyframeLocked() noexcept {
+    force_next_keyframe_ = true;
+    if (!ActiveLocked() || !media_started_ ||
+        !last_captured_frame_.has_value() ||
+        last_captured_epoch_ != media_epoch_) {
+      return;
+    }
+    const common::DisplayTopology* display =
+        exposed_topology_.FindDisplay(selected_display_id_);
+    const std::optional<common::PixelSize> capture_size =
+        dependencies_.adapters.capture.OutputSize();
+    const common::PixelSize expected_size =
+        capture_size.has_value()
+            ? *capture_size
+            : (display != nullptr ? display->encoded_pixels
+                                  : common::PixelSize{});
+    if (display == nullptr || !last_captured_frame_->IsValid() ||
+        last_captured_frame_->encoded_pixels.width != expected_size.width ||
+        last_captured_frame_->encoded_pixels.height != expected_size.height) {
+      return;
+    }
+    common::CapturedFrame replay = *last_captured_frame_;
+    replay.capture_time_us = ++last_captured_timestamp_us_;
+    const bool shielded = privacy_shielded_.load(std::memory_order_acquire);
+    if (shielded) {
+      replay = ShieldFrameLike(std::move(replay));
+    }
+    if (dependencies_.adapters.encoder.Encode(std::move(replay), true)) {
+      force_next_keyframe_ = false;
+      consecutive_encode_failures_ = 0;
+      if (!shielded)
+        real_frames_encoded_.fetch_add(1, std::memory_order_release);
+    }
+  }
+
   void StopMediaLocked() noexcept {
     ++media_epoch_;
     ++audio_request_seq_;
     media_started_ = false;
+    force_next_keyframe_ = false;
+    last_captured_frame_.reset();
+    last_captured_epoch_ = 0;
     SyncAudioStateLocked(/*audio_in_flight_or_active=*/false);
     if (dependencies_.set_transport_audio_enabled) {
       dependencies_.set_transport_audio_enabled(false, {});
@@ -1496,6 +1538,12 @@ class MacosRemoteDesktopSession::Impl final
       }
       return;
     }
+    // Cache unshielded frame before ShieldFrameLike so ForceImmediateKeyframeLocked
+    // can re-emit it cleanly while still applying active privacy shielding.
+    last_captured_frame_ = frame;
+    last_captured_epoch_ = epoch;
+    last_captured_timestamp_us_ =
+        std::max(last_captured_timestamp_us_, frame.capture_time_us);
     // Management privacy: while the owner handles a secret on this Mac, no
     // real pixel may reach any viewer. The swap happens here, before encoding,
     // so every route and every capture backend (ScreenCaptureKit and the
@@ -1505,7 +1553,10 @@ class MacosRemoteDesktopSession::Impl final
     if (shielded) {
       frame = ShieldFrameLike(frame);
     }
-    if (dependencies_.adapters.encoder.Encode(std::move(frame), false)) {
+    const bool request_keyframe = force_next_keyframe_;
+    if (dependencies_.adapters.encoder.Encode(std::move(frame),
+                                              request_keyframe)) {
+      force_next_keyframe_ = false;
       consecutive_encode_failures_ = 0;
       if (!shielded)
         real_frames_encoded_.fetch_add(1, std::memory_order_release);
@@ -1828,6 +1879,9 @@ class MacosRemoteDesktopSession::Impl final
     ++media_epoch_;
     ++audio_request_seq_;
     media_started_ = false;
+    force_next_keyframe_ = false;
+    last_captured_frame_.reset();
+    last_captured_epoch_ = 0;
     SyncAudioStateLocked(/*audio_in_flight_or_active=*/false);
     dependencies_.media_sender.Stop();
     if (dependencies_.set_transport_audio_enabled) {
@@ -1890,7 +1944,11 @@ class MacosRemoteDesktopSession::Impl final
   common::TransportTime last_transport_time_;
   bool generation_begun_ = false;
   bool media_started_ = false;
+  bool force_next_keyframe_ = false;
   bool terminating_locally_ = false;
+  std::optional<common::CapturedFrame> last_captured_frame_;
+  std::uint64_t last_captured_epoch_ = 0;
+  std::uint64_t last_captured_timestamp_us_ = 0;
   std::atomic<std::uint64_t> captured_frames_{0};
   std::atomic<bool> privacy_shielded_{false};
   std::atomic<std::uint64_t> real_frames_encoded_{0};

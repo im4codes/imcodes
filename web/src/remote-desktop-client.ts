@@ -143,6 +143,7 @@ export interface RemoteDesktopConnectTimings {
   offerCreatedMs?: number;
   answerMs?: number;
   iceConnectedMs?: number;
+  topologyMs?: number;
   firstFrameMs?: number;
 }
 
@@ -2339,11 +2340,13 @@ export class RemoteDesktopClient {
         displayWidth: selected.width,
         displayHeight: selected.height,
       } : null;
+      this.recordConnectStage('topologyMs');
       this.publish({
         displays: topology.displays,
         selectedDisplayId: topology.selectedDisplayId,
         layoutRevision: topology.layoutRevision,
         inputEnabled: false,
+        connectTimings: { ...this.connectTimings },
       });
       this.flushAudioEnabled();
     } else if (parsed.value.type === REMOTE_DESKTOP_DATA_MSG.QUALITY) {

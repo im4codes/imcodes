@@ -662,11 +662,14 @@ void DxgiDesktopSource::ResetDuplication() {
   surface_width_ = 0;
   surface_height_ = 0;
   last_cursor_snapshot_ = {};
-  last_frame_ = nullptr;
+  {
+    std::lock_guard<std::recursive_mutex> lock(broadcast_mutex_);
+    last_frame_ = nullptr;
+    last_broadcast_us_ = 0;
+  }
   has_dxgi_desktop_frame_ = false;
   duplication_multithread_protected_ = false;
   last_capture_saturated_ = false;
-  last_broadcast_us_ = 0;
 }
 
 void DxgiDesktopSource::RequestDesktopRebind(const std::wstring& desktop_name) {
@@ -813,10 +816,18 @@ bool DxgiDesktopSource::ReuseLastFrameAfterWait() {
   // time. Re-submit the last immutable buffer at a bounded cadence so an
   // upstream PLI/keyframe request can recover without turning capture into a
   // screenshot poll or continuously re-encoding an unchanged desktop.
+  std::lock_guard<std::recursive_mutex> lock(broadcast_mutex_);
   const int64_t now_us =
       webrtc::Clock::GetRealTimeClock()->TimeInMicroseconds();
   if (last_frame_ && now_us - last_broadcast_us_ >= 2'000'000)
     BroadcastFrame(last_frame_);
+  return true;
+}
+
+bool DxgiDesktopSource::RequestImmediateFrame() noexcept {
+  std::lock_guard<std::recursive_mutex> lock(broadcast_mutex_);
+  if (!last_frame_) return false;
+  BroadcastFrame(last_frame_);
   return true;
 }
 
@@ -924,9 +935,8 @@ bool DxgiDesktopSource::CaptureOne(CaptureWaitPolicy wait_policy) {
     texture_pool_->ReleaseSlot(acquired_slot.slot_index,
                                acquired_slot.generation);
     if (!cpu_i420) return false;
-    last_frame_ = cpu_i420;
     last_cursor_snapshot_ = ReadCursorSnapshot();
-    BroadcastFrame(cpu_i420);
+    StoreAndBroadcastFrame(cpu_i420);
     has_dxgi_desktop_frame_ = true;
     return true;
   }
@@ -941,9 +951,8 @@ bool DxgiDesktopSource::CaptureOne(CaptureWaitPolicy wait_policy) {
                                acquired_slot.generation);
     return false;
   }
-  last_frame_ = native_buffer;
   last_cursor_snapshot_ = ReadCursorSnapshot();
-  BroadcastFrame(native_buffer);
+  StoreAndBroadcastFrame(native_buffer);
   ++native_dxgi_frames_;
   has_dxgi_desktop_frame_ = true;
   return true;
@@ -1008,9 +1017,8 @@ bool DxgiDesktopSource::BroadcastBgraFrame(int width, int height) {
       return false;
     }
   }
-  last_frame_ = output;
   last_cursor_snapshot_ = ReadCursorSnapshot();
-  BroadcastFrame(output);
+  StoreAndBroadcastFrame(output);
   return true;
 }
 
@@ -1196,8 +1204,16 @@ webrtc::scoped_refptr<webrtc::I420Buffer> DxgiDesktopSource::PrivacyFrame(
   return privacy_buffer_;
 }
 
+void DxgiDesktopSource::StoreAndBroadcastFrame(
+    const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& buffer) {
+  std::lock_guard<std::recursive_mutex> lock(broadcast_mutex_);
+  last_frame_ = buffer;
+  BroadcastFrame(buffer);
+}
+
 void DxgiDesktopSource::BroadcastFrame(
     const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& buffer) {
+  std::lock_guard<std::recursive_mutex> lock(broadcast_mutex_);
   // Single chokepoint: every capture path reaches libwebrtc through here, so
   // the shield cannot be bypassed by adding another source.
   webrtc::scoped_refptr<webrtc::VideoFrameBuffer> outgoing = buffer;

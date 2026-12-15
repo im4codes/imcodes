@@ -5541,12 +5541,15 @@ describe('remote desktop transport traffic', () => {
       expect(typeof timings?.offerCreatedMs).toBe('number');
       expect(typeof timings?.answerMs).toBe('number');
       expect(typeof timings?.iceConnectedMs).toBe('number');
+      expect(typeof timings?.topologyMs).toBe('number');
       expect(typeof timings?.firstFrameMs).toBe('number');
+      expect(timings!.topologyMs!).toBeGreaterThanOrEqual(0);
       expect(timings!.firstFrameMs!).toBeGreaterThanOrEqual(0);
 
       const diags = readRemoteDesktopBrowserDiagnostics('fast-connect-mac');
       const frameDiag = diags.find((d) => d.type === REMOTE_DESKTOP_BROWSER_DIAGNOSTIC_EVENT.VIDEO_FRAME);
       expect(frameDiag).toBeDefined();
+      expect(frameDiag?.topologyMs).toBe(timings?.topologyMs);
       expect(frameDiag?.firstFrameMs).toBe(timings?.firstFrameMs);
       expect(JSON.stringify(diags)).not.toMatch(/candidate|capability|sdp|pixel/i);
 

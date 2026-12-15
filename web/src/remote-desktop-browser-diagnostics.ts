@@ -56,6 +56,7 @@ export interface RemoteDesktopBrowserDiagnostic {
   offerCreatedMs?: number;
   answerMs?: number;
   iceConnectedMs?: number;
+  topologyMs?: number;
   firstFrameMs?: number;
 }
 

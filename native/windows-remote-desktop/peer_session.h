@@ -106,6 +106,7 @@ class PeerSession final : public webrtc::PeerConnectionObserver,
   bool ReleaseInputForPlatformTransition();
   /** Let the video out once the input channels are up, or the wait expires. */
   void ActivateVideoIfReady();
+  void RequestImmediateVideoKeyframe();
   void HandleMediaStats(uint64_t generation,
                         bool has_outbound_video,
                         uint64_t outbound_bytes,

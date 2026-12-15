@@ -74,6 +74,10 @@ class WindowsDxgiCaptureSourceLease final
     if (source_) source_->SetTargetFps(fps);
   }
 
+  void RequestImmediateFrame() noexcept override {
+    if (source_) source_->RequestImmediateFrame();
+  }
+
  private:
   webrtc::scoped_refptr<DxgiDesktopSource> source_;
   WindowsReleaseCaptureTrack release_;

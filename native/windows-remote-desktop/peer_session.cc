@@ -1169,6 +1169,7 @@ void PeerSession::OnIceSelectedCandidatePairChanged(
         }
         session->ApplyTransportBitratePolicy(!relayed);
         session->SyncCaptureFrameRate();
+        session->ActivateVideoIfReady();
         session->SendStatus(relayed ? "relayed" : "direct",
                             session->InputReady());
       }
@@ -1182,6 +1183,7 @@ void PeerSession::OnIceSelectedCandidatePairChanged(
   }
   ApplyTransportBitratePolicy(!relayed);
   SyncCaptureFrameRate();
+  ActivateVideoIfReady();
   SendStatus(relayed ? "relayed" : "direct", InputReady());
 }
 
@@ -1204,6 +1206,9 @@ void PeerSession::HandleChannelState(const std::string& label) {
       label == kControlChannel) {
     SendTopology();
     SendQuality();
+    if (video_activated_) {
+      RequestImmediateVideoKeyframe();
+    }
   }
   if (found->second->state() == webrtc::DataChannelInterface::kOpen &&
       ChannelsReady()) {
@@ -2173,7 +2178,10 @@ void PeerSession::ActivateVideoIfReady() {
                              .count();
   const bool expired = video_gate_deadline_ms_ > 0 &&
                        now_ms >= video_gate_deadline_ms_;
-  if (!ChannelsReady() && !expired) return;
+  const bool direct_connected =
+      transport_core_.peer_state() == common::PeerConnectionState::kConnected &&
+      transport_core_.path() == common::TransportPath::kDirect;
+  if (!ChannelsReady() && !expired && !direct_connected) return;
   for (const auto& sender : peer_->GetSenders()) {
     if (!sender->track() || sender->track()->kind() !=
                                 webrtc::MediaStreamTrackInterface::kVideoKind) {
@@ -2185,7 +2193,21 @@ void PeerSession::ActivateVideoIfReady() {
     }
     if (!sender->SetParameters(parameters).ok()) return;
     sender->GenerateKeyFrame({});
+    if (source_) source_->RequestImmediateFrame();
     video_activated_ = true;
+    return;
+  }
+}
+
+void PeerSession::RequestImmediateVideoKeyframe() {
+  if (closed_ || !peer_) return;
+  for (const auto& sender : peer_->GetSenders()) {
+    if (!sender->track() || sender->track()->kind() !=
+                                webrtc::MediaStreamTrackInterface::kVideoKind) {
+      continue;
+    }
+    sender->GenerateKeyFrame({});
+    if (source_) source_->RequestImmediateFrame();
     return;
   }
 }

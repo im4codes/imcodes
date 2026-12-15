@@ -335,6 +335,7 @@ class LinuxRemoteDesktopSession final
   // were. Sent once, right when the control channel opens (same trigger
   // macOS uses).
   bool SendTopology();
+  void RequestImmediateVideoKeyframe();
   // Mirrors macOS's WorkerTransportSink::SendInputAck / Windows'
   // PeerSession::SendInputAck. The browser arms a 3 s timer on every
   // reliable input transition and fails the session as peer_failed when no

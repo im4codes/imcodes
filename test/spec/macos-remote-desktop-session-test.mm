@@ -109,14 +109,15 @@ class FakeEncoder final : public common::EncoderAdapter {
     sink = std::move(next_sink);
     return configure_result;
   }
-  bool Encode(common::CapturedFrame frame, bool) override {
+  bool Encode(common::CapturedFrame frame, bool request_keyframe) override {
     ++encode_count;
+    if (request_keyframe) ++keyframe_request_count;
     last_frame = frame;
     if (!encode_result || !frame.IsValid() || !sink) return false;
     sink({.bytes = {std::byte{0x01}},
           .presentation_time_us = frame.capture_time_us,
           .profile = configuration.profile,
-          .keyframe = encode_count == 1});
+          .keyframe = encode_count == 1 || request_keyframe});
     return true;
   }
   void Stop() noexcept override {
@@ -129,6 +130,7 @@ class FakeEncoder final : public common::EncoderAdapter {
   common::H264AccessUnitSink sink;
   int configure_count = 0;
   int encode_count = 0;
+  int keyframe_request_count = 0;
   int stop_count = 0;
   bool configure_result = true;
   bool encode_result = true;
@@ -548,6 +550,25 @@ void TestViewOnlyStartsAndFeedsExistingMediaSeams() {
   fixture.capture.Emit({1920, 1080});
   Require(fixture.encoder.encode_count == 1 && fixture.sender.submit_count == 1,
           "one captured frame must reach encoder and existing sender bridge");
+
+  // Connecting or opening the control channel forces an immediate keyframe replay
+  // of the cached static frame without waiting for a new desktop capture event.
+  const common::TransportCallbackStamp stamp = StampFor(request);
+  Require(fixture.session.OnPeerConnectionState(
+              stamp, common::PeerConnectionState::kConnected,
+              {.unix_ms = 120, .monotonic_ms = 120}),
+          "kConnected should replay cached frame for immediate keyframe");
+  Require(fixture.encoder.encode_count == 2 &&
+              fixture.encoder.keyframe_request_count == 1 &&
+              fixture.sender.submit_count == 2,
+          "kConnected should re-encode cached frame with keyframe=true");
+  Require(fixture.session.OnDataChannelState(stamp, common::DataChannelKind::kControl,
+                                               common::DataChannelState::kOpen),
+          "control open should also force immediate keyframe replay");
+  Require(fixture.encoder.encode_count == 3 &&
+              fixture.encoder.keyframe_request_count == 2 &&
+              fixture.sender.submit_count == 3,
+          "control open should re-encode cached frame with keyframe=true");
   Require(!fixture.sender.last_unit.bytes.empty(),
           "sender must receive an encoded access unit, not a custom packet");
   Require(!fixture.session.PasteText("view cannot paste"),

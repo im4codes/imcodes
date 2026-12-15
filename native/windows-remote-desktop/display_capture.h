@@ -241,6 +241,7 @@ class DxgiDesktopSource : public webrtc::VideoTrackSource {
   // waits forever for its first presented frame. Keep that state out of the
   // WebRTC session with one bounded admission wait.
   bool WaitForFirstFrame(std::chrono::milliseconds timeout);
+  bool RequestImmediateFrame() noexcept;
   const DisplayInfo& display() const { return display_; }
   uint64_t captured_frames() const { return captured_frames_.load(); }
   uint64_t dropped_frames() const { return dropped_frames_.load(); }
@@ -275,6 +276,12 @@ class DxgiDesktopSource : public webrtc::VideoTrackSource {
       const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& buffer) {
     BroadcastFrame(buffer);
   }
+  void StoreLastFrameForTest(
+      const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& buffer) {
+    std::lock_guard<std::recursive_mutex> lock(broadcast_mutex_);
+    last_frame_ = buffer;
+    last_broadcast_us_ = 0;
+  }
 
   static bool EnableMultithreadProtectionForContext(
       ID3D11DeviceContext* context) noexcept {
@@ -306,8 +313,14 @@ class DxgiDesktopSource : public webrtc::VideoTrackSource {
   size_t TexturePoolInUseCountForTest() const {
     return texture_pool_ ? texture_pool_->ActiveInUseCount() : 0;
   }
-  void ReleaseLastFrameForTest() { last_frame_ = nullptr; }
-  void AgeLastBroadcastForTest() { last_broadcast_us_ = 0; }
+  void ReleaseLastFrameForTest() {
+    std::lock_guard<std::recursive_mutex> lock(broadcast_mutex_);
+    last_frame_ = nullptr;
+  }
+  void AgeLastBroadcastForTest() {
+    std::lock_guard<std::recursive_mutex> lock(broadcast_mutex_);
+    last_broadcast_us_ = 0;
+  }
 
   bool is_screencast() const override { return true; }
 
@@ -339,6 +352,8 @@ class DxgiDesktopSource : public webrtc::VideoTrackSource {
   bool BroadcastBgraFrame(int width, int height);
   void BroadcastFrame(
       const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame);
+  void StoreAndBroadcastFrame(
+      const webrtc::scoped_refptr<webrtc::VideoFrameBuffer>& frame);
   bool ConsumeFrameMetadata(const DXGI_OUTDUPL_FRAME_INFO& frame_info);
   bool EnsureCursorSurface(int width, int height);
   void CompositeCursor(uint8_t* bgra, int stride, int width, int height);
@@ -353,6 +368,7 @@ class DxgiDesktopSource : public webrtc::VideoTrackSource {
   std::thread capture_thread_;
   std::mutex first_frame_mutex_;
   std::condition_variable first_frame_condition_;
+  std::recursive_mutex broadcast_mutex_;
   std::atomic<uint64_t> captured_frames_{0};
   std::atomic<uint64_t> dropped_frames_{0};
   std::atomic<uint64_t> dirty_regions_{0};

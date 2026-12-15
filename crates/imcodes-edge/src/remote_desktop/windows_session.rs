@@ -488,6 +488,32 @@ try {
 exit 0"#
 }
 
+#[allow(dead_code)]
+pub(crate) fn should_schedule_rd_firewall_ensure(
+    cache: &std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+    worker_exe: &Path,
+) -> bool {
+    if worker_exe.as_os_str().is_empty() {
+        return false;
+    }
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(worker_exe.to_path_buf())
+}
+
+#[cfg(windows)]
+pub fn ensure_windows_rd_firewall_allowed_background(worker_exe: &Path) {
+    static ENSURED_EXES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    let cache = ENSURED_EXES.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    if !should_schedule_rd_firewall_ensure(cache, worker_exe) {
+        return;
+    }
+    let exe = worker_exe.to_path_buf();
+    tokio::spawn(async move {
+        ensure_windows_rd_firewall_allowed(&exe).await;
+    });
+}
+
 #[cfg(windows)]
 pub async fn ensure_windows_rd_firewall_allowed(worker_exe: &Path) {
     if worker_exe.as_os_str().is_empty() {
@@ -4313,5 +4339,17 @@ mod tests {
         assert!(!stdout.contains("BUILTIN\\Users"), "{stdout}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn should_schedule_rd_firewall_ensure_dedupes_by_exe_path_and_skips_empty() {
+        let cache = std::sync::Mutex::new(std::collections::HashSet::new());
+        assert!(!should_schedule_rd_firewall_ensure(&cache, Path::new("")));
+        let exe_a = Path::new(r"C:\ProgramData\IM.codes\rd\imcodes-remote-desktop-worker.exe");
+        let exe_b = Path::new(r"C:\ProgramData\IM.codes\rd-v2\imcodes-remote-desktop-worker.exe");
+        assert!(should_schedule_rd_firewall_ensure(&cache, exe_a));
+        assert!(!should_schedule_rd_firewall_ensure(&cache, exe_a));
+        assert!(should_schedule_rd_firewall_ensure(&cache, exe_b));
+        assert!(!should_schedule_rd_firewall_ensure(&cache, exe_b));
     }
 }

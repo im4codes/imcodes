@@ -165,6 +165,9 @@ class NativeVideoSourceLease {
   [[nodiscard]] virtual std::uint64_t dropped_frames() const noexcept = 0;
   [[nodiscard]] virtual bool protected_content_masked() const noexcept = 0;
   virtual void SetTargetFps(int fps) { (void)fps; }
+  // Re-emits the most recently captured frame immediately so static desktops
+  // satisfy keyframe requests without waiting for the periodic static refresh.
+  virtual void RequestImmediateFrame() noexcept {}
 };
 
 class NativeCaptureAdapter {
