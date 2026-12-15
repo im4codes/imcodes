@@ -13,7 +13,7 @@ import { HERMES_AGENT_PROVIDER_ID } from '../../../shared/hermes-agent.js';
 import { DOUBAO_CLI_PROVIDER_ID } from '../../../shared/doubao-cli.js';
 import { TRAE_CLI_PROVIDER_ID } from '../../../shared/trae-cli.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from '../../../shared/agent-types.js';
-import { AGENT_AVAILABILITY_MSG } from '../../../shared/agent-availability.js';
+import { AGENT_AVAILABILITY_MSG, AGENT_INSTALL_STAGE, AGENT_INSTALL_STATUS } from '../../../shared/agent-availability.js';
 import { sanitizeProjectName } from '../../../shared/sanitize-project-name.js';
 import { buildReadableProjectDir } from '../../src/util/project-dir-slug.js';
 
@@ -89,6 +89,7 @@ const makeWs = () => {
     },
     subSessionDetectShells: vi.fn(),
     detectAgents: vi.fn(),
+    installAgent: vi.fn(),
     getDaemonCapabilitySnapshot: vi.fn(() => ({
       daemonId: 'daemon-test',
       capabilities: [GIT_REMOTE_CLONE_CAPABILITY_V1],
@@ -252,22 +253,29 @@ describe('NewSessionDialog', () => {
     });
   });
 
-  it('hides and disables CC CLI SDK while preserving both usable Claude choices', () => {
+  it('hides and disables CC CLI SDK and CLI process modes while preserving usable SDK choices', () => {
     const ws = makeWs();
-    render(<NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
+    const { container } = render(<NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
     expect(screen.queryByRole('button', { name: /cc_cli_sdk/i })).toBeNull();
-    const hidden = getAgentButton(CLAUDE_CODE_CLI_SDK_AGENT_TYPE);
-    expect(hidden.style.display).toBe('none');
-    expect(hidden.disabled).toBe(true);
-    fireEvent.click(hidden);
-    expect(getAgentButton(AGY_SDK_PROVIDER_ID).getAttribute('aria-pressed')).toBe('true');
+    expect(screen.queryByRole('button', { name: /claude_code_cli/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /codex_cli/i })).toBeNull();
+    for (const hiddenType of [CLAUDE_CODE_CLI_SDK_AGENT_TYPE, 'claude-code', 'codex', 'opencode']) {
+      const hidden = getAgentButton(hiddenType);
+      expect(hidden.style.display).toBe('none');
+      expect(hidden.disabled).toBe(true);
+      fireEvent.click(hidden);
+      expect(getAgentButton(AGY_SDK_PROVIDER_ID).getAttribute('aria-pressed')).toBe('true');
+    }
+    const groups = Array.from(container.querySelectorAll('.session-agent-group')) as HTMLElement[];
+    const cliGroup = groups.find((g) => g.querySelector('.session-agent-group-title')?.textContent?.trim() === 'CLI');
+    expect(cliGroup?.style.display).toBe('none');
     expect(screen.getByRole('button', { name: /claude_code_sdk/i })).toBeDefined();
-    fireEvent.click(screen.getByRole('button', { name: /claude_code_cli/i }));
-    expect(getAgentButton('claude-code').getAttribute('aria-pressed')).toBe('true');
-    fireEvent.input(screen.getByPlaceholderText('my-project'), { target: { value: 'claude-cli-app' } });
-    fireEvent.input(screen.getByPlaceholderText('~/.imcodes/projects/my-project'), { target: { value: '~/projects/claude-cli-app' } });
+    fireEvent.click(screen.getByRole('button', { name: /claude_code_sdk/i }));
+    expect(getAgentButton('claude-code-sdk').getAttribute('aria-pressed')).toBe('true');
+    fireEvent.input(screen.getByPlaceholderText('my-project'), { target: { value: 'claude-sdk-app' } });
+    fireEvent.input(screen.getByPlaceholderText('~/.imcodes/projects/my-project'), { target: { value: '~/projects/claude-sdk-app' } });
     fireEvent.click(screen.getByRole('button', { name: /start/i }));
-    expect(ws.sendSessionCommand).toHaveBeenCalledWith('start', expect.objectContaining({ agentType: 'claude-code' }));
+    expect(ws.sendSessionCommand).toHaveBeenCalledWith('start', expect.objectContaining({ agentType: 'claude-code-sdk' }));
   });
 
   it('includes optional git remote URL for main-session starts', () => {
@@ -321,8 +329,8 @@ describe('NewSessionDialog', () => {
     const ws = makeWs();
     render(<NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
 
-    selectAgent('codex');
-    await waitFor(() => expect(getAgentButton('codex').getAttribute('aria-pressed')).toBe('true'));
+    selectAgent('codex-sdk');
+    await waitFor(() => expect(getAgentButton('codex-sdk').getAttribute('aria-pressed')).toBe('true'));
 
     fireEvent.input(screen.getByPlaceholderText('my-project'), {
       target: { value: 'test-proj' },
@@ -330,7 +338,7 @@ describe('NewSessionDialog', () => {
     fireEvent.click(screen.getByRole('button', { name: /start/i }));
 
     expect(ws.sendSessionCommand).toHaveBeenCalledWith('start', expect.objectContaining({
-      agentType: 'codex',
+      agentType: 'codex-sdk',
     }));
   });
 
@@ -452,15 +460,17 @@ describe('NewSessionDialog', () => {
     expect(screen.getByText('Start failed')).toBeDefined();
   });
 
-  it('shows cli/sdk difference hint when switching agent type', async () => {
+  it('shows sdk hint when switching between sdk and non-sdk agent types', async () => {
     const ws = makeWs();
     render(<NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
 
     expect(screen.getByText('agent_flavor_sdk')).toBeDefined();
 
-    selectAgent('claude-code');
+    selectAgent('openclaw');
+    await waitFor(() => expect(screen.queryByText('agent_flavor_sdk')).toBeNull());
 
-    await waitFor(() => expect(screen.getByText('agent_flavor_cli')).toBeDefined());
+    selectAgent('claude-code-sdk');
+    await waitFor(() => expect(screen.getByText('agent_flavor_sdk')).toBeDefined());
   });
 
   it('selects qoder-sdk without showing proof-gated model or thinking controls', async () => {
@@ -2735,23 +2745,25 @@ describe('NewSessionDialog', () => {
     });
   });
 
-  it('hides CLI options, defaults to codex-sdk from CLI selections, allows switching other transport SDKs, and restores CLI on uncheck', async () => {
+  it('hides CLI options permanently, defaults to codex-sdk from non-BYOK selections, allows switching other transport SDKs, and restores previous SDK on uncheck', async () => {
     const ws = makeWs();
     render(<NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
 
-    // Both CLI choices are initially rendered
-    expect(getAgentButton('claude-code')).toBeDefined();
-    expect(getAgentButton('codex')).toBeDefined();
+    // All 3 CLI choices start hidden and disabled
+    for (const cliId of ['claude-code', 'codex', 'opencode']) {
+      expect(getAgentButton(cliId).style.display).toBe('none');
+      expect(getAgentButton(cliId).disabled).toBe(true);
+    }
 
-    // Start from claude-code CLI, enable custom provider SDK -> snaps to codex-sdk and hides process group
-    selectAgent('claude-code');
-    expect(getAgentButton('claude-code').getAttribute('aria-pressed')).toBe('true');
+    // Start from agy-sdk, enable custom provider SDK -> snaps to codex-sdk and filters non-BYOK SDKs out
+    expect(getAgentButton(AGY_SDK_PROVIDER_ID).getAttribute('aria-pressed')).toBe('true');
     const toggle = screen.getByLabelText(/custom_provider_sdk/i) as HTMLInputElement;
     fireEvent.click(toggle);
 
     await waitFor(() => {
       expect(getAgentButton('codex-sdk').getAttribute('aria-pressed')).toBe('true');
     });
+    expect(document.querySelector(`[data-agent-type="${AGY_SDK_PROVIDER_ID}"]`)).toBeNull();
     expect(document.querySelector('[data-agent-type="claude-code"]')).toBeNull();
     expect(document.querySelector('[data-agent-type="codex"]')).toBeNull();
     expect(document.querySelector('[data-agent-type="opencode"]')).toBeNull();
@@ -2762,16 +2774,19 @@ describe('NewSessionDialog', () => {
     selectAgent('kimi-sdk');
     await waitFor(() => expect(getAgentButton('kimi-sdk').getAttribute('aria-pressed')).toBe('true'));
 
-    // Unchecking restores CLI options and prior unlocked CLI agent
+    // Unchecking restores non-BYOK selection while keeping CLI choices hidden & disabled
     fireEvent.click(toggle);
-    await waitFor(() => expect(getAgentButton('claude-code').getAttribute('aria-pressed')).toBe('true'));
-    expect(getAgentButton('codex')).toBeDefined();
+    await waitFor(() => expect(getAgentButton(AGY_SDK_PROVIDER_ID).getAttribute('aria-pressed')).toBe('true'));
+    for (const cliId of ['claude-code', 'codex', 'opencode']) {
+      expect(getAgentButton(cliId).style.display).toBe('none');
+      expect(getAgentButton(cliId).disabled).toBe(true);
+    }
 
-    // Also snaps codex CLI -> codex-sdk when re-enabled
-    selectAgent('codex');
+    // Also snaps openclaw -> codex-sdk when re-enabled
+    selectAgent('openclaw');
     fireEvent.click(toggle);
     await waitFor(() => expect(getAgentButton('codex-sdk').getAttribute('aria-pressed')).toBe('true'));
-    expect(document.querySelector('[data-agent-type="codex"]')).toBeNull();
+    expect(document.querySelector('[data-agent-type="openclaw"]')).toBeNull();
   });
 
   it('falls back to installed transport BYOK SDK (never CLI) when codex-sdk is uninstalled', async () => {
@@ -2909,5 +2924,106 @@ describe('NewSessionDialog', () => {
     expect(screen.getByRole('option', { name: 'OC Live 1' })).toBeDefined();
     expect(ws.subSessionDetectShells).toHaveBeenCalledTimes(2);
     expect(ws.send.mock.calls.filter((c: any[]) => c[0]?.type === 'openclaw.list_sessions')).toHaveLength(2);
+  });
+
+  it('supports one-click install with progress, failure retry, and immediate unlock without selecting or closing the dialog', async () => {
+    const ws = makeWs();
+    const onClose = vi.fn();
+    const onSessionStarted = vi.fn();
+    render(<NewSessionDialog ws={ws as any} onClose={onClose} onSessionStarted={onSessionStarted} isProviderConnected={() => false} />);
+
+    act(() => ws.emit({
+      type: AGENT_AVAILABILITY_MSG.RESULT,
+      checkedAt: Date.now(),
+      agents: {
+        [AGY_SDK_PROVIDER_ID]: { installed: true, installable: false },
+        'qoder-sdk': { installed: false, installable: true },
+        'kimi-sdk': { installed: false, installable: false },
+        'claude-code': { installed: false, installable: true },
+        qwen: { installed: false, installable: true },
+      },
+    }));
+
+    const installBtn = await screen.findByTestId('session-agent-install-qoder-sdk') as HTMLButtonElement;
+    expect(installBtn.disabled).toBe(false);
+    // Non-installable & hidden choices do not render install buttons
+    expect(screen.queryByTestId('session-agent-install-kimi-sdk')).toBeNull();
+    expect(screen.queryByTestId('session-agent-install-claude-code')).toBeNull();
+    expect(screen.queryByTestId('session-agent-install-qwen')).toBeNull();
+    // Uninstalled qoder-sdk card stays disabled until installed
+    expect(getAgentButton('qoder-sdk').disabled).toBe(true);
+
+    // Clicking Install triggers installAgent('qoder-sdk') without selecting or submitting/closing dialog
+    fireEvent.click(installBtn);
+    expect(ws.installAgent).toHaveBeenCalledWith('qoder-sdk');
+    expect(getAgentButton(AGY_SDK_PROVIDER_ID).getAttribute('aria-pressed')).toBe('true');
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onSessionStarted).not.toHaveBeenCalled();
+
+    // Live percentage progress renders cleanly
+    act(() => ws.emit({
+      type: AGENT_AVAILABILITY_MSG.INSTALL_PROGRESS,
+      agentId: 'qoder-sdk',
+      status: AGENT_INSTALL_STATUS.RUNNING,
+      stage: AGENT_INSTALL_STAGE.INSTALLING,
+      percent: 45,
+      updatedAt: Date.now() + 10,
+    }));
+    const progressEl = await screen.findByTestId('session-agent-install-progress-qoder-sdk');
+    expect(progressEl.textContent).toContain('45%');
+
+    // Failure surfaces Retry button + error title
+    act(() => ws.emit({
+      type: AGENT_AVAILABILITY_MSG.INSTALL_PROGRESS,
+      agentId: 'qoder-sdk',
+      status: AGENT_INSTALL_STATUS.FAILED,
+      stage: AGENT_INSTALL_STAGE.FAILED,
+      error: 'network_timeout',
+      updatedAt: Date.now() + 20,
+    }));
+    const retryBtn = await screen.findByTestId('session-agent-install-qoder-sdk') as HTMLButtonElement;
+    expect(retryBtn.textContent).toBe('installRetry');
+    expect(retryBtn.title).toContain('network_timeout');
+
+    // Completing install enables qoder-sdk immediately and clears the install button
+    act(() => ws.emit({
+      type: AGENT_AVAILABILITY_MSG.RESULT,
+      checkedAt: Date.now() + 30,
+      agents: {
+        [AGY_SDK_PROVIDER_ID]: { installed: true, installable: false },
+        'qoder-sdk': { installed: true, installable: true },
+      },
+    }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('session-agent-install-qoder-sdk')).toBeNull();
+      expect(getAgentButton('qoder-sdk').disabled).toBe(false);
+    });
+    selectAgent('qoder-sdk');
+    expect(getAgentButton('qoder-sdk').getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('falls back from missing default agent to next visible installed SDK and never picks hidden CLI or qwen', async () => {
+    const ws = makeWs();
+    render(<NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
+
+    act(() => ws.emit({
+      type: AGENT_AVAILABILITY_MSG.RESULT,
+      checkedAt: Date.now(),
+      agents: {
+        [AGY_SDK_PROVIDER_ID]: { installed: false, installable: true },
+        'claude-code-sdk': { installed: false, installable: true },
+        'codex-sdk': { installed: true },
+        'claude-code': { installed: true },
+        codex: { installed: true },
+        opencode: { installed: true },
+        qwen: { installed: true },
+      },
+    }));
+
+    await waitFor(() => {
+      expect(getAgentButton('codex-sdk').getAttribute('aria-pressed')).toBe('true');
+    });
+    expect(getAgentButton('claude-code').getAttribute('aria-pressed')).toBe('false');
+    expect(getAgentButton('qwen').getAttribute('aria-pressed')).toBe('false');
   });
 });

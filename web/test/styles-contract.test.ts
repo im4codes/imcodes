@@ -3537,4 +3537,23 @@ describe('styles.css regression contracts', () => {
     expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.lang-switcher\s*\{/);
     expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.login-card\s+\.btn\.login-github-bottom-btn\s*\{/);
   });
+
+  it('stacks session agent card and one-click install control cleanly without horizontal overflow', () => {
+    const rowRule = cssWithoutComments.match(/\.session-agent-card-row\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(rowRule).toContain('display: flex');
+    expect(rowRule).toContain('flex-direction: column');
+    expect(rowRule).toContain('min-width: 0');
+
+    const cardRule = cssWithoutComments.match(/\.session-agent-card\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(cardRule).toContain('width: 100%');
+    expect(cardRule).toContain('min-width: 0');
+
+    const installRule = cssWithoutComments.match(/\.session-agent-install-control\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(installRule).toContain('width: 100%');
+    expect(installRule).toContain('max-width: none');
+    expect(installRule).toContain('height: 24px');
+
+    expect(cssWithoutComments).toMatch(/\.session-agent-header\s*\{[^}]*display:\s*flex[^}]*justify-content:\s*space-between/);
+    expect(cssWithoutComments).toMatch(/\.session-agent-refresh-btn\s*\{/);
+  });
 });

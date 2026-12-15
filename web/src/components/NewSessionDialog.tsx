@@ -8,11 +8,15 @@ import { parseString, usePref } from "../hooks/usePref.js";
 import { PREF_KEY_DEFAULT_SHELL } from "../constants/prefs.js";
 import { sanitizeProjectName, DEFAULT_PROJECTS_DIR_PREFIX } from "@shared/sanitize-project-name.js";
 import { buildReadableProjectDir } from "../util/project-dir-slug.js";
-import { AGENT_AVAILABILITY_MSG, type AgentAvailabilityMap } from "@shared/agent-availability.js";
+import { type AgentAvailabilityMap } from "@shared/agent-availability.js";
+import { useAgentAvailability } from "../hooks/useAgentAvailability.js";
+import { AgentInstallControl } from "./AgentInstallControl.js";
 import {
   DEFAULT_CUSTOM_PROVIDER_SDK,
   getSessionAgentGroups,
   isCustomProviderTransportSdk,
+  isSessionAgentChoiceHidden,
+  isSessionAgentChoiceNonInteractive,
   isSessionAgentTypeSelectable,
   getSessionAgentLabel,
   SESSION_AGENT_GROUP_LABEL_KEYS,
@@ -205,11 +209,25 @@ export function NewSessionDialog({
   const [thinking, setThinking] = useState<TransportEffortLevel>("high");
   const [shells, setShells] = useState<string[]>([]);
   const [shellBin, setShellBin] = useState<string>("");
-  const [agentAvailability, setAgentAvailability] = useState<AgentAvailabilityMap | null>(null);
-  const [detectingAgents, setDetectingAgents] = useState(false);
-  const lastAvailabilityCheckedAtRef = useRef<number>(0);
+  const wsConnected = Boolean(ws?.connected);
+  const {
+    availability: agentAvailability,
+    detecting: detectingAgents,
+    installStates,
+    refresh: refreshAvailability,
+    installAgent,
+  } = useAgentAvailability(ws, { enabled: wsConnected });
   const pendingStartRef = useRef<PendingStart | null>(null);
   const agentGroups = getSessionAgentGroups("new-session");
+  const nonInteractiveAgentTypes = useMemo(() => {
+    const blocked = new Set<string>();
+    for (const group of agentGroups) {
+      for (const choice of group.items) {
+        if (isSessionAgentChoiceNonInteractive(choice)) blocked.add(choice.id);
+      }
+    }
+    return blocked;
+  }, [agentGroups]);
   const isAgentInstalled = (id: AgentType, map: AgentAvailabilityMap | null = agentAvailability): boolean =>
     !map || map[id]?.installed !== false;
   const isAgentExplicitlyInstalled = (id: AgentType, map: AgentAvailabilityMap | null = agentAvailability): boolean =>
@@ -218,7 +236,8 @@ export function NewSessionDialog({
     id: AgentType,
     map: AgentAvailabilityMap | null = agentAvailability,
   ): boolean => (
-    isSessionAgentTypeSelectable(id)
+    !nonInteractiveAgentTypes.has(id)
+    && isSessionAgentTypeSelectable(id)
     && isAgentInstalled(id, map)
     && (!incognito || supportsSessionIncognito(id))
     && (!customProviderSdk || isCustomProviderTransportSdk(id))
@@ -229,7 +248,7 @@ export function NewSessionDialog({
     const map = opts.map === undefined ? agentAvailability : opts.map;
     for (const group of agentGroups) {
       for (const choice of group.items) {
-        if (choice.hidden) continue;
+        if (isSessionAgentChoiceHidden(choice)) continue;
         if (!isSessionAgentTypeSelectable(choice.id)) continue;
         if (opts.customOnly && !isCustomProviderTransportSdk(choice.id)) continue;
         if (opts.incognitoOnly && !supportsSessionIncognito(choice.id)) continue;
@@ -381,7 +400,6 @@ export function NewSessionDialog({
   const savedShellPref = defaultShellPref.value;
   const savedShellPrefRef = useRef(savedShellPref);
   savedShellPrefRef.current = savedShellPref;
-  const wsConnected = Boolean(ws?.connected);
 
   useEffect(() => {
     setOcRemoteSessions([]);
@@ -398,17 +416,6 @@ export function NewSessionDialog({
           setShellBin(list[0] ?? "");
         }
       }
-      if (msg.type === AGENT_AVAILABILITY_MSG.RESULT) {
-        if (typeof msg.checkedAt === "number" && msg.checkedAt < lastAvailabilityCheckedAtRef.current) {
-          return;
-        }
-        if (typeof msg.checkedAt === "number") {
-          lastAvailabilityCheckedAtRef.current = msg.checkedAt;
-        }
-        const nextMap = msg.agents ?? {};
-        setAgentAvailability(nextMap);
-        setDetectingAgents(false);
-      }
       // Listen for openclaw remote session list response
       const raw = msg as unknown as Record<string, unknown>;
       if (raw["type"] === "openclaw.sessions_response") {
@@ -420,19 +427,8 @@ export function NewSessionDialog({
   }, [ws]);
 
   useEffect(() => {
-    if (!ws || !wsConnected) {
-      setDetectingAgents(false);
-      return;
-    }
+    if (!ws || !wsConnected) return;
     ws.subSessionDetectShells?.();
-    if (typeof ws.detectAgents === "function") {
-      setDetectingAgents(true);
-      try {
-        ws.detectAgents(false);
-      } catch {
-        setDetectingAgents(false);
-      }
-    }
   }, [ws, wsConnected]);
 
   useEffect(() => {
@@ -540,13 +536,6 @@ export function NewSessionDialog({
       unsub?.();
     };
   }, [ws, wsConnected, serverId]);
-
-  // Recover the refresh button cleanly when an older daemon never replies to session.detect_agents.
-  useEffect(() => {
-    if (!detectingAgents) return;
-    const timer = setTimeout(() => setDetectingAgents(false), 10_000);
-    return () => clearTimeout(timer);
-  }, [detectingAgents]);
 
   // Auto-fall back to the first explicitly installed agent matching current filters when the selected agent is unavailable or incompatible.
   useEffect(() => {
@@ -709,12 +698,7 @@ export function NewSessionDialog({
 
   const handleRefreshAgents = () => {
     if (!ws || !ws.connected || starting || detectingAgents) return;
-    setDetectingAgents(true);
-    try {
-      ws.detectAgents?.(true);
-    } catch {
-      setDetectingAgents(false);
-    }
+    refreshAvailability(true);
   };
 
   const startSessionWithDir = async (resolvedDir: string, expectedOwner?: ConnectionOwner) => {
@@ -1354,33 +1338,60 @@ export function NewSessionDialog({
                 ? group.items.filter((choice) => isCustomProviderTransportSdk(choice.id))
                 : group.items;
               if (visibleItems.length === 0) return null;
+              const allItemsHidden = visibleItems.every((choice) => isSessionAgentChoiceHidden(choice));
               return (
-                <div key={group.id} class="session-agent-group">
+                <div
+                  key={group.id}
+                  class="session-agent-group"
+                  style={allItemsHidden ? { display: "none" } : undefined}
+                >
                   <div class="session-agent-group-title">{t(SESSION_AGENT_GROUP_LABEL_KEYS[group.id])}</div>
                   <div class="session-agent-grid">
                   {visibleItems.map((choice) => {
+                    const hiddenChoice = isSessionAgentChoiceHidden(choice);
+                    const nonInteractiveChoice = isSessionAgentChoiceNonInteractive(choice);
+                    const availability = agentAvailability?.[choice.id];
                     const unavailable = !isAgentInstalled(choice.id);
+                    const installState = installStates[choice.id];
+                    const canShowInstall = !hiddenChoice
+                      && unavailable
+                      && availability?.installable === true;
+                    const label = getSessionAgentLabel(t, choice);
+                    const tooltip = unavailable ? t("new_session.agent_not_installed_hint") : undefined;
                     return (
-                    <button
-                      type="button"
-                      key={choice.id}
-                      data-agent-type={choice.id}
-                      class={`session-agent-card${agentType === choice.id ? " active" : ""}${unavailable ? " is-unavailable" : ""}`}
-                      // Hidden choices (e.g. qwen) stay real DOM nodes -- just
-                      // invisible and out of the tab/accessibility order --
-                      // rather than being omitted from visibleItems, so the
-                      // choice is unreachable for a real user while the
-                      // underlying data/behavior (and any test that still
-                      // queries it directly) stays fully intact.
-                      style={choice.hidden ? { display: 'none' } : undefined}
-                      disabled={starting || !isAgentValidForFilters(choice.id)}
-                      aria-pressed={agentType === choice.id}
-                      title={unavailable ? t("new_session.agent_not_installed_hint") : undefined}
-                      onClick={() => selectAgentType(choice.id as AgentType)}
-                    >
-                      <span class="session-agent-card-icon" aria-hidden="true">{choice.icon}</span>
-                      <span>{getSessionAgentLabel(t, choice)}</span>
-                    </button>
+                      <div
+                        key={choice.id}
+                        class={`session-agent-card-row${canShowInstall ? " has-install" : ""}`}
+                        style={hiddenChoice ? { display: "none" } : undefined}
+                      >
+                        <button
+                          type="button"
+                          data-agent-type={choice.id}
+                          data-installed={availability ? String(availability.installed) : undefined}
+                          class={`session-agent-card${agentType === choice.id ? " active" : ""}${unavailable ? " is-unavailable" : ""}`}
+                          // Hidden choices (e.g. qwen, hidden CLI modes) stay real DOM nodes --
+                          // visually hidden; hidden CLI process runners are also non-interactive.
+                          style={hiddenChoice ? { display: "none" } : undefined}
+                          disabled={starting || nonInteractiveChoice || !isAgentValidForFilters(choice.id)}
+                          aria-pressed={agentType === choice.id}
+                          title={tooltip}
+                          onClick={() => selectAgentType(choice.id as AgentType)}
+                        >
+                          <span class="session-agent-card-icon" aria-hidden="true">{choice.icon}</span>
+                          <span>{label}</span>
+                        </button>
+                        {canShowInstall && (
+                          <AgentInstallControl
+                            agentId={choice.id}
+                            agentLabel={label}
+                            installState={installState}
+                            disabled={starting || !ws?.connected}
+                            testIdPrefix="session-agent-install"
+                            className="session-agent-install-control"
+                            onInstall={installAgent}
+                          />
+                        )}
+                      </div>
                     );
                   })}
                   </div>

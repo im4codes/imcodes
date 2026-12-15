@@ -2685,4 +2685,28 @@ describe('QuickSdkModelMenu inside SessionControls', () => {
       view2.unmount();
     }
   });
+
+  it('excludes all 3 hidden CLI process modes on transport sessions and retains only the active CLI entry on existing CLI sessions', () => {
+    const transportRender = renderSessionControls({
+      name: 'deck_agy_brain',
+      agentType: AGY_SDK_PROVIDER_ID,
+      modelDisplay: 'gemini-2.5-pro',
+    });
+    fireEvent.click(transportRender.container.querySelector('[data-testid="session-model-trigger"]') as HTMLButtonElement);
+    expect(document.body.querySelector('[data-sdk-id="claude-code"]')).toBeNull();
+    expect(document.body.querySelector('[data-sdk-id="codex"]')).toBeNull();
+    expect(document.body.querySelector('[data-sdk-id="opencode"]')).toBeNull();
+    expect(document.body.querySelector('[data-sdk-id="claude-code-sdk"]')).not.toBeNull();
+    transportRender.unmount();
+
+    const cliRender = renderSessionControls({
+      name: 'deck_cli_brain',
+      agentType: 'claude-code',
+      modelDisplay: 'sonnet',
+    });
+    fireEvent.click(cliRender.container.querySelector('[data-testid="session-model-trigger"]') as HTMLButtonElement);
+    expect(document.body.querySelector('[data-sdk-id="claude-code"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-sdk-id="codex"]')).toBeNull();
+    expect(document.body.querySelector('[data-sdk-id="opencode"]')).toBeNull();
+  });
 });

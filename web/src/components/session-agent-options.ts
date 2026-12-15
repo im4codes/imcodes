@@ -206,6 +206,7 @@ const SESSION_AGENT_CHOICES: SessionAgentChoice[] = [
     labelKey: 'session.agentType.claude_code_cli',
     group: 'process',
     surfaces: ['new-session', 'sub-session'],
+    hidden: true,
   },
   {
     id: 'codex',
@@ -214,6 +215,7 @@ const SESSION_AGENT_CHOICES: SessionAgentChoice[] = [
     labelKey: 'session.agentType.codex_cli',
     group: 'process',
     surfaces: ['new-session', 'sub-session'],
+    hidden: true,
   },
   {
     id: 'opencode',
@@ -221,6 +223,7 @@ const SESSION_AGENT_CHOICES: SessionAgentChoice[] = [
     fallbackLabel: 'OpenCode',
     group: 'process',
     surfaces: ['new-session', 'sub-session'],
+    hidden: true,
   },
   {
     id: 'shell',
@@ -261,6 +264,26 @@ export function getSessionAgentLabel(
 /** Frontend selection policy only; historical types and backend parsing stay intact. */
 export function isSessionAgentTypeSelectable(agentType: string): boolean {
   return agentType !== CLAUDE_CODE_CLI_SDK_AGENT_TYPE && agentType !== 'gemini' && agentType !== 'gemini-sdk';
+}
+
+/**
+ * Whether an agent choice must remain hidden on the given surface.
+ * Hidden CLI process runners (`claude-code`, `codex`, `opencode`) are never
+ * restored by allow-lists, while non-CLI hidden entries (e.g. `qwen` inside
+ * supervision pool pickers) can still be opted in explicitly via `allowedAgentTypeSet`.
+ */
+export function isSessionAgentChoiceHidden(
+  choice: SessionAgentChoice,
+  allowedAgentTypeSet?: ReadonlySet<string> | null,
+): boolean {
+  if (!choice.hidden) return false;
+  if (!isSessionAgentTypeSelectable(choice.id)) return true;
+  if (choice.group === 'process') return true;
+  return !allowedAgentTypeSet?.has(choice.id);
+}
+
+export function isSessionAgentChoiceNonInteractive(choice: SessionAgentChoice): boolean {
+  return !isSessionAgentTypeSelectable(choice.id) || Boolean(choice.hidden && choice.group === 'process');
 }
 
 /**

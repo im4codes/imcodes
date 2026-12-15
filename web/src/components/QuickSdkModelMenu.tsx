@@ -10,14 +10,12 @@ import {
 } from '@shared/cc-presets.js';
 import { patchSession, patchSubSession } from '../api.js';
 import { saveAgyModelPreference } from '../agy-model-preference.js';
-import { useAgentAvailability, type AgentInstallState } from '../hooks/useAgentAvailability.js';
+import { useAgentAvailability } from '../hooks/useAgentAvailability.js';
+import { AgentInstallControl } from './AgentInstallControl.js';
 import { useCcPresets } from '../hooks/useCcPresets.js';
 import { isShareScopedState } from '../tab-sharing-ui.js';
 import {
-  AGENT_INSTALL_STAGE,
-  AGENT_INSTALL_STATUS,
   type AgentAvailabilityMap,
-  type AgentInstallStage,
 } from '@shared/agent-availability.js';
 import {
   buildTransportModelCatalogIdentity,
@@ -280,35 +278,6 @@ export function QuickSdkModelMenu({
   } = useAgentAvailability(ws, { enabled: splitAllowed && modelOpen });
   const isShareSession = isShareScopedState(activeSession?.sharedState);
   const { presets: ccPresets } = useCcPresets(ws, { enabled: splitAllowed && modelOpen });
-
-  const formatInstallError = (state?: AgentInstallState): string => {
-    if (state?.errorCode === 'unauthorized') return t('session.quickSwitch.installErrors.unauthorized');
-    if (state?.errorCode === 'rejected') return t('session.quickSwitch.installErrors.rejected');
-    if (state?.errorCode === 'offline') return t('session.quickSwitch.installErrors.offline');
-    if (state?.errorCode === 'ack_timeout') return t('session.quickSwitch.installErrors.timeout');
-    return state?.error || t('session.quickSwitch.installRetryHint');
-  };
-
-  const formatInstallStage = (stage: AgentInstallStage): string => {
-    switch (stage) {
-      case AGENT_INSTALL_STAGE.STARTING:
-        return t('session.quickSwitch.installStage.starting');
-      case AGENT_INSTALL_STAGE.RESOLVING:
-        return t('session.quickSwitch.installStage.resolving');
-      case AGENT_INSTALL_STAGE.DOWNLOADING:
-        return t('session.quickSwitch.installStage.downloading');
-      case AGENT_INSTALL_STAGE.EXTRACTING:
-        return t('session.quickSwitch.installStage.extracting');
-      case AGENT_INSTALL_STAGE.INSTALLING:
-        return t('session.quickSwitch.installStage.installing');
-      case AGENT_INSTALL_STAGE.VERIFYING:
-        return t('session.quickSwitch.installStage.verifying');
-      case AGENT_INSTALL_STAGE.DONE:
-        return t('session.quickSwitch.installStage.verifying');
-      case AGENT_INSTALL_STAGE.FAILED:
-        return t('session.quickSwitch.installRetry');
-    }
-  };
 
   const sdkGroups = useMemo(
     () => getQuickSwitchableSdkGroups(currentSdk, subSessionId ? 'sub-session' : 'new-session'),
@@ -655,12 +624,6 @@ export function QuickSdkModelMenu({
                 const tooltip = isUnavailable
                   ? `${label} — ${t('new_session.agent_not_installed_hint')}${unavailableReason ? `: ${unavailableReason}` : ''}`
                   : label;
-                const isInstalling = installState?.status === AGENT_INSTALL_STATUS.RUNNING;
-                const isInstallFailed = installState?.status === AGENT_INSTALL_STATUS.FAILED;
-                const hasPercent = typeof installState?.percent === 'number';
-                const stageLabel = installState ? formatInstallStage(installState.stage) : '';
-                const progressText = hasPercent ? `${installState.percent}%` : stageLabel;
-                const progressTooltip = hasPercent ? `${stageLabel} (${installState.percent}%)` : stageLabel;
                 return (
                   <div
                     key={choice.id}
@@ -684,42 +647,14 @@ export function QuickSdkModelMenu({
                       )}
                     </button>
                     {canShowInstall && (
-                      isInstalling ? (
-                        <div
-                          class="quick-sdk-install-progress"
-                          data-testid={`quick-sdk-install-progress-${choice.id}`}
-                          role="progressbar"
-                          aria-label={progressTooltip}
-                          aria-valuemin={0}
-                          aria-valuemax={100}
-                          aria-valuenow={hasPercent ? installState.percent : undefined}
-                          title={progressTooltip}
-                        >
-                          <span
-                            class={`quick-sdk-install-progress-bar${hasPercent ? '' : ' is-indeterminate'}`}
-                            style={hasPercent ? { width: `${installState.percent}%` } : undefined}
-                          />
-                          <span class="quick-sdk-install-progress-text">{progressText}</span>
-                        </div>
-                      ) : (
-                        <button
-                          type="button"
-                          class={`quick-sdk-install-btn${isInstallFailed ? ' is-retry' : ''}`}
-                          data-testid={`quick-sdk-install-${choice.id}`}
-                          disabled={actionDisabled || !ws?.connected}
-                          title={isInstallFailed
-                            ? formatInstallError(installState)
-                            : t('session.quickSwitch.installHint', { name: label })}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            installAgent(choice.id);
-                          }}
-                        >
-                          {isInstallFailed
-                            ? t('session.quickSwitch.installRetry')
-                            : t('session.quickSwitch.install')}
-                        </button>
-                      )
+                      <AgentInstallControl
+                        agentId={choice.id}
+                        agentLabel={label}
+                        installState={installState}
+                        disabled={actionDisabled || !ws?.connected}
+                        testIdPrefix="quick-sdk-install"
+                        onInstall={installAgent}
+                      />
                     )}
                   </div>
                 );

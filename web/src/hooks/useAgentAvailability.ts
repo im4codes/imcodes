@@ -36,6 +36,7 @@ interface AvailabilityStoreEntry {
   lastRequestedAt: number;
   detectSeq: number;
   detecting: boolean;
+  detectTimer: ReturnType<typeof setTimeout> | null;
   installStates: Partial<Record<string, AgentInstallState>>;
   ackTimers: Map<string, ReturnType<typeof setTimeout>>;
   needsInstallSync: boolean;
@@ -44,6 +45,7 @@ interface AvailabilityStoreEntry {
 }
 
 const DEFAULT_STALE_MS = 60_000;
+const DEFAULT_DETECT_TIMEOUT_MS = 10_000;
 const DEFAULT_INSTALL_ACK_TIMEOUT_MS = 15_000;
 const wsAvailabilityStore = new WeakMap<object, AvailabilityStoreEntry>();
 
@@ -56,6 +58,7 @@ function getOrCreateStore(ws: WsClient): AvailabilityStoreEntry {
       lastRequestedAt: 0,
       detectSeq: 0,
       detecting: false,
+      detectTimer: null,
       installStates: {},
       ackTimers: new Map(),
       needsInstallSync: false,
@@ -70,6 +73,13 @@ function getOrCreateStore(ws: WsClient): AvailabilityStoreEntry {
 function notifyStore(entry: AvailabilityStoreEntry): void {
   for (const listener of entry.subscribers) {
     listener();
+  }
+}
+
+function clearDetectTimer(store: AvailabilityStoreEntry): void {
+  if (store.detectTimer) {
+    clearTimeout(store.detectTimer);
+    store.detectTimer = null;
   }
 }
 
@@ -150,10 +160,19 @@ function requestDetect(store: AvailabilityStoreEntry, ws: WsClient, forceRefresh
   store.lastRequestedAt = Date.now();
   store.detecting = true;
   store.needsInstallSync = false;
+  clearDetectTimer(store);
+  store.detectTimer = setTimeout(() => {
+    store.detectTimer = null;
+    if (!store.detecting) return;
+    store.detecting = false;
+    notifyStore(store);
+    cleanupWsSubscriptionIfIdle(store);
+  }, DEFAULT_DETECT_TIMEOUT_MS);
   notifyStore(store);
   try {
     ws.detectAgents(forceRefresh);
   } catch {
+    clearDetectTimer(store);
     store.detecting = false;
     notifyStore(store);
   }
@@ -171,6 +190,7 @@ function ensureWsSubscription(store: AvailabilityStoreEntry, ws: WsClient): void
       }
       const nextAgents = msg.agents ?? {};
       store.agents = nextAgents;
+      clearDetectTimer(store);
       store.detecting = false;
       store.needsInstallSync = false;
 
@@ -289,7 +309,7 @@ export function useAgentAvailability(
       const now = Date.now();
       const needsSync = store.needsInstallSync || hasActiveRunningInstall(store);
       const isStale = store.agents === null
-        ? (now - store.lastRequestedAt > staleMs)
+        ? (store.lastRequestedAt === 0 || now - store.lastRequestedAt > staleMs)
         : (now - Math.max(store.checkedAt, store.lastRequestedAt) > staleMs);
       if (needsSync && ws.connected !== false && !store.detecting) {
         requestDetect(store, ws, true);

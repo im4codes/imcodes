@@ -13859,8 +13859,15 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   letter-spacing: 0.1em;
   text-transform: uppercase;
 }
-.session-agent-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.session-agent-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; align-items: start; }
+.session-agent-card-row {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
 .session-agent-card {
+  width: 100%;
   min-width: 0;
   min-height: 46px;
   display: flex;
@@ -13875,6 +13882,11 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   font: 500 12px/1.25 inherit;
   text-align: left;
   transition: color 140ms ease, border-color 140ms ease, background 140ms ease, box-shadow 140ms ease, transform 140ms ease;
+}
+.session-agent-install-control {
+  width: 100%;
+  max-width: none;
+  height: 24px;
 }
 .session-agent-card > span:last-child { min-width: 0; overflow-wrap: anywhere; }
 .session-agent-card-icon {

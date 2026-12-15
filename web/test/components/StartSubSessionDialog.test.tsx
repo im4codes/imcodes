@@ -9,6 +9,7 @@ import { AGY_DEFAULT_MODEL_ID, AGY_SDK_PROVIDER_ID } from '../../../shared/agy-a
 import { __clearTransportModelCacheForTests } from '../../src/hooks/useTransportModels.js';
 import { HERMES_AGENT_PROVIDER_ID } from '../../../shared/hermes-agent.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from '../../../shared/agent-types.js';
+import { AGENT_AVAILABILITY_MSG, AGENT_INSTALL_STAGE, AGENT_INSTALL_STATUS } from '../../../shared/agent-availability.js';
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -40,6 +41,8 @@ const makeWs = () => {
       handlers.forEach((h) => h(msg));
     },
     subSessionDetectShells: vi.fn(),
+    detectAgents: vi.fn(),
+    installAgent: vi.fn(),
   };
 };
 
@@ -79,8 +82,8 @@ describe('StartSubSessionDialog', () => {
 
   it.each([
     { allowedAgentTypes: undefined },
-    { allowedAgentTypes: [CLAUDE_CODE_CLI_SDK_AGENT_TYPE, 'gemini-sdk', 'gemini', 'claude-code-sdk', 'claude-code'] },
-  ])('never restores unavailable CC CLI SDK, Gemini SDK, or Gemini CLI via an allow-list (%j)', async ({ allowedAgentTypes }) => {
+    { allowedAgentTypes: [CLAUDE_CODE_CLI_SDK_AGENT_TYPE, 'gemini-sdk', 'gemini', 'claude-code-sdk', 'claude-code', 'codex', 'opencode', 'shell'] },
+  ])('never restores unavailable CC CLI SDK, Gemini SDK, Gemini CLI, or hidden CLI modes via an allow-list (%j)', async ({ allowedAgentTypes }) => {
     const onStart = vi.fn();
     const { container } = render(
       <StartSubSessionDialog ws={makeWs() as any} defaultCwd="/tmp" allowedAgentTypes={allowedAgentTypes}
@@ -90,7 +93,9 @@ describe('StartSubSessionDialog', () => {
     expect(screen.queryByRole('button', { name: /cc_cli_sdk/i })).toBeNull();
     expect(screen.queryByRole('button', { name: /gemini_sdk/i })).toBeNull();
     expect(screen.queryByRole('button', { name: /gemini cli/i })).toBeNull();
-    for (const hiddenType of [CLAUDE_CODE_CLI_SDK_AGENT_TYPE, 'gemini-sdk', 'gemini']) {
+    expect(screen.queryByRole('button', { name: /claude_code_cli/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /codex_cli/i })).toBeNull();
+    for (const hiddenType of [CLAUDE_CODE_CLI_SDK_AGENT_TYPE, 'gemini-sdk', 'gemini', 'claude-code', 'codex', 'opencode']) {
       const unavailable = container.querySelector<HTMLButtonElement>(`[data-agent-type="${hiddenType}"]`);
       if (unavailable) {
         expect(unavailable.style.display).toBe('none');
@@ -102,9 +107,9 @@ describe('StartSubSessionDialog', () => {
     await waitFor(() => expect(container.querySelector('.session-agent-card.active')?.getAttribute('data-agent-type')).toBe('claude-code-sdk'));
     fireEvent.click(screen.getByRole('button', { name: /launch/i }));
     expect(onStart).toHaveBeenLastCalledWith('claude-code-sdk', undefined, '/tmp', undefined, expect.anything());
-    fireEvent.click(screen.getByRole('button', { name: /claude_code_cli/i }));
+    fireEvent.click(screen.getByRole('button', { name: /shell/i }));
     fireEvent.click(screen.getByRole('button', { name: /launch/i }));
-    expect(onStart).toHaveBeenLastCalledWith('claude-code', undefined, '/tmp', undefined, undefined);
+    expect(onStart).toHaveBeenLastCalledWith('shell', '/bin/bash', '/tmp', undefined, undefined);
   });
 
   it.each([
@@ -153,8 +158,15 @@ describe('StartSubSessionDialog', () => {
     expect(groups[0].textContent).toMatch(/qoder_sdk/i);
     expect(groups[0].textContent).toMatch(/copilot_sdk/i);
     expect(groups[0].textContent).toMatch(/cursor_headless/i);
-    expect(groups[1].textContent).toMatch(/claude_code_cli/i);
-    expect(groups[1].textContent).toMatch(/codex_cli/i);
+    const cliVisibleIds = Array.from(groups[1].querySelectorAll<HTMLButtonElement>('button[data-agent-type]'))
+      .filter((btn) => btn.style.display !== 'none')
+      .map((btn) => btn.getAttribute('data-agent-type'));
+    expect(cliVisibleIds).toEqual(['shell', 'script']);
+    for (const cliId of ['claude-code', 'codex', 'opencode']) {
+      const cliBtn = groups[1].querySelector<HTMLButtonElement>(`button[data-agent-type="${cliId}"]`)!;
+      expect(cliBtn.style.display).toBe('none');
+      expect(cliBtn.disabled).toBe(true);
+    }
     expect(screen.getByText('qwen_provider_hint')).toBeDefined();
   });
 
@@ -1982,7 +1994,7 @@ describe('StartSubSessionDialog shell and script choices', () => {
     expect(onStart).toHaveBeenCalledWith('shell', '/bin/bash', '/tmp', undefined, undefined);
   });
 
-  it('hides CLI options, defaults to codex-sdk from CLI selections, allows other transport SDKs, respects allowedAgentTypes, and restores CLI on uncheck', () => {
+  it('hides CLI options, defaults to codex-sdk from shell CLI selection, allows other transport SDKs, respects allowedAgentTypes, and restores shell on uncheck', () => {
     const { container } = render(
       <StartSubSessionDialog
         ws={makeWs() as any}
@@ -1995,17 +2007,26 @@ describe('StartSubSessionDialog shell and script choices', () => {
       />,
     );
 
-    const claudeCliBtn = document.querySelector('button[data-agent-type="claude-code"]') as HTMLButtonElement;
-    expect(claudeCliBtn).not.toBeNull();
-    fireEvent.click(claudeCliBtn);
-    expect(claudeCliBtn.className).toContain('active');
+    for (const hiddenCli of ['claude-code', 'codex', 'opencode']) {
+      const btn = document.querySelector(`button[data-agent-type="${hiddenCli}"]`) as HTMLButtonElement;
+      expect(btn.style.display).toBe('none');
+      expect(btn.disabled).toBe(true);
+    }
+
+    const shellBtn = document.querySelector('button[data-agent-type="shell"]') as HTMLButtonElement;
+    expect(shellBtn).not.toBeNull();
+    expect(shellBtn.style.display).not.toBe('none');
+    fireEvent.click(shellBtn);
+    expect(shellBtn.className).toContain('active');
 
     const toggle = screen.getByLabelText(/custom_provider_sdk/i) as HTMLInputElement;
     fireEvent.click(toggle);
 
     expect(container.querySelector('.session-agent-card.active')?.getAttribute('data-agent-type')).toBe('codex-sdk');
+    expect(document.querySelector('[data-agent-type="shell"]')).toBeNull();
     expect(document.querySelector('[data-agent-type="claude-code"]')).toBeNull();
     expect(document.querySelector('[data-agent-type="codex"]')).toBeNull();
+    expect(document.querySelector('[data-agent-type="opencode"]')).toBeNull();
     const hiddenQwenBtn = document.querySelector('[data-agent-type="qwen"]') as HTMLButtonElement | null;
     expect(hiddenQwenBtn).not.toBeNull();
     expect(hiddenQwenBtn!.style.display).toBe('none');
@@ -2016,10 +2037,11 @@ describe('StartSubSessionDialog shell and script choices', () => {
     fireEvent.click(screen.getByRole('button', { name: /kimi_sdk/i }));
     expect(container.querySelector('.session-agent-card.active')?.getAttribute('data-agent-type')).toBe('kimi-sdk');
 
-    // Unchecking restores CLI options and prior CLI type
+    // Unchecking restores visible shell/script CLI options and prior shell type (while keeping the 3 CLI agent modes hidden)
     fireEvent.click(toggle);
-    expect(container.querySelector('.session-agent-card.active')?.getAttribute('data-agent-type')).toBe('claude-code');
-    expect(document.querySelector('button[data-agent-type="codex"]')).not.toBeNull();
+    expect(container.querySelector('.session-agent-card.active')?.getAttribute('data-agent-type')).toBe('shell');
+    expect((document.querySelector('button[data-agent-type="script"]') as HTMLButtonElement).style.display).not.toBe('none');
+    expect((document.querySelector('button[data-agent-type="claude-code"]') as HTMLButtonElement).style.display).toBe('none');
   });
 
   it('falls back to allowed transport BYOK SDK (never CLI) when allowedAgentTypes excludes codex-sdk', () => {
@@ -2190,5 +2212,99 @@ describe('StartSubSessionDialog shell and script choices', () => {
     } finally {
       vi.restoreAllMocks();
     }
+  });
+
+  it('supports one-click install, progress, failure retry, refresh, and availability fallback in sub-session dialog', async () => {
+    const ws = makeWs();
+    const onStart = vi.fn();
+    const onClose = vi.fn();
+    const { container } = render(
+      <StartSubSessionDialog
+        ws={ws as any}
+        defaultCwd="/tmp"
+        isProviderConnected={() => false}
+        getRemoteSessions={() => []}
+        refreshSessions={vi.fn()}
+        onStart={onStart}
+        onClose={onClose}
+      />,
+    );
+
+    expect(ws.detectAgents).toHaveBeenCalledWith(false);
+    const refreshBtn = container.querySelector('.session-agent-refresh-btn') as HTMLButtonElement | null;
+    expect(refreshBtn).not.toBeNull();
+    // Refresh stays disabled while initial detect is in flight
+    expect(refreshBtn!.disabled).toBe(true);
+
+    act(() => ws.emit({
+      type: AGENT_AVAILABILITY_MSG.RESULT,
+      checkedAt: Date.now(),
+      agents: {
+        [AGY_SDK_PROVIDER_ID]: { installed: false, installable: true },
+        'claude-code-sdk': { installed: false, installable: true },
+        'codex-sdk': { installed: true },
+        'kimi-sdk': { installed: false, installable: false },
+        'claude-code': { installed: false, installable: true },
+        qwen: { installed: true },
+        shell: { installed: true },
+      },
+    }));
+
+    // Falls back away from missing agy-sdk to codex-sdk (never hidden CLI or qwen) and re-enables refresh
+    await waitFor(() => {
+      expect(container.querySelector('.session-agent-card.active')?.getAttribute('data-agent-type')).toBe('codex-sdk');
+      expect(refreshBtn!.disabled).toBe(false);
+    });
+    fireEvent.click(refreshBtn!);
+    expect(ws.detectAgents).toHaveBeenCalledWith(true);
+
+    const installBtn = await screen.findByTestId('subsession-agent-install-claude-code-sdk') as HTMLButtonElement;
+    expect(installBtn.disabled).toBe(false);
+    expect(screen.queryByTestId('subsession-agent-install-kimi-sdk')).toBeNull();
+    expect(screen.queryByTestId('subsession-agent-install-claude-code')).toBeNull();
+
+    // Clicking install calls installAgent('claude-code-sdk') without selecting or launching
+    fireEvent.click(installBtn);
+    expect(ws.installAgent).toHaveBeenCalledWith('claude-code-sdk');
+    expect(container.querySelector('.session-agent-card.active')?.getAttribute('data-agent-type')).toBe('codex-sdk');
+    expect(onStart).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Progress -> failure -> retry -> installed
+    act(() => ws.emit({
+      type: AGENT_AVAILABILITY_MSG.INSTALL_PROGRESS,
+      agentId: 'claude-code-sdk',
+      status: AGENT_INSTALL_STATUS.RUNNING,
+      stage: AGENT_INSTALL_STAGE.INSTALLING,
+      percent: 70,
+      updatedAt: Date.now() + 10,
+    }));
+    expect((await screen.findByTestId('subsession-agent-install-progress-claude-code-sdk')).textContent).toContain('70%');
+
+    act(() => ws.emit({
+      type: AGENT_AVAILABILITY_MSG.INSTALL_PROGRESS,
+      agentId: 'claude-code-sdk',
+      status: AGENT_INSTALL_STATUS.FAILED,
+      stage: AGENT_INSTALL_STAGE.FAILED,
+      error: 'permission_denied',
+      updatedAt: Date.now() + 20,
+    }));
+    const retryBtn = await screen.findByTestId('subsession-agent-install-claude-code-sdk') as HTMLButtonElement;
+    expect(retryBtn.textContent).toBe('installRetry');
+
+    act(() => ws.emit({
+      type: AGENT_AVAILABILITY_MSG.RESULT,
+      checkedAt: Date.now() + 30,
+      agents: {
+        [AGY_SDK_PROVIDER_ID]: { installed: false, installable: true },
+        'claude-code-sdk': { installed: true, installable: true },
+        'codex-sdk': { installed: true },
+      },
+    }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('subsession-agent-install-claude-code-sdk')).toBeNull();
+      const btn = container.querySelector('button[data-agent-type="claude-code-sdk"]') as HTMLButtonElement;
+      expect(btn.disabled).toBe(false);
+    });
   });
 });

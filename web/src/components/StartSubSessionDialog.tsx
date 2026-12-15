@@ -5,10 +5,13 @@ import { useState, useEffect, useMemo, useRef } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import type { WsClient } from '../ws-client.js';
 import type { RemoteSession } from '../hooks/useProviderStatus.js';
+import type { AgentAvailabilityMap } from '@shared/agent-availability.js';
+import { useAgentAvailability } from '../hooks/useAgentAvailability.js';
+import { AgentInstallControl } from './AgentInstallControl.js';
 import { parseString, usePref } from '../hooks/usePref.js';
 import { PREF_KEY_DEFAULT_SHELL } from '../constants/prefs.js';
 import { CLAUDE_SDK_EFFORT_LEVELS, CODEX_SDK_EFFORT_LEVELS, COPILOT_SDK_EFFORT_LEVELS, MUSE_SDK_EFFORT_LEVELS, OPENCLAW_THINKING_LEVELS, PI_EFFORT_LEVELS, QWEN_EFFORT_LEVELS, clampTransportEffort, formatEffortLevel, type TransportEffortLevel } from '@shared/effort-levels.js';
-import { DEFAULT_CUSTOM_PROVIDER_SDK, getSessionAgentGroups, getSessionAgentLabel, isCustomProviderTransportSdk, isSessionAgentTypeSelectable, SESSION_AGENT_GROUP_LABEL_KEYS } from './session-agent-options.js';
+import { DEFAULT_CUSTOM_PROVIDER_SDK, getSessionAgentGroups, getSessionAgentLabel, isCustomProviderTransportSdk, isSessionAgentChoiceHidden, isSessionAgentChoiceNonInteractive, isSessionAgentTypeSelectable, SESSION_AGENT_GROUP_LABEL_KEYS } from './session-agent-options.js';
 import { SdkModeRecommendation } from './SdkModeRecommendation.js';
 import { QwenCodingPlanHint } from './QwenCodingPlanHint.js';
 import { useTransportModels, supportsDynamicTransportModels } from '../hooks/useTransportModels.js';
@@ -118,6 +121,14 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
   ));
   const [incognito, setIncognito] = useState(false);
   const canIncognito = !!ws?.getDaemonCapabilitySnapshot?.()?.capabilities.includes(SESSION_INCOGNITO_CAPABILITY) && !ws?.isDaemonCapabilityStale?.();
+  const wsConnected = Boolean(ws?.connected);
+  const {
+    availability: agentAvailability,
+    detecting: detectingAgents,
+    installStates,
+    refresh: refreshAvailability,
+    installAgent,
+  } = useAgentAvailability(ws, { enabled: wsConnected });
 
   // OpenClaw-specific state
   const [ocMode, setOcMode] = useState<OpenClawMode>('new');
@@ -208,28 +219,74 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
     () => allowedAgentTypes ? new Set(allowedAgentTypes.filter(isSessionAgentTypeSelectable)) : null,
     [allowedAgentTypes],
   );
-  const isTypeValidForCustomProvider = (candidate: string): boolean => (
-    isSessionAgentTypeSelectable(candidate)
-    && isCustomProviderTransportSdk(candidate)
-    && (!allowedAgentTypeSet || allowedAgentTypeSet.has(candidate))
-    && (!incognito || supportsSessionIncognito(candidate))
-  );
-  const resolveCustomProviderType = (): string | null => {
-    if (isTypeValidForCustomProvider(DEFAULT_CUSTOM_PROVIDER_SDK)) {
-      return DEFAULT_CUSTOM_PROVIDER_SDK;
-    }
+  const nonInteractiveAgentTypes = useMemo(() => {
+    const blocked = new Set<string>();
     for (const group of agentGroups) {
       for (const choice of group.items) {
-        if (choice.hidden) continue;
-        if (isTypeValidForCustomProvider(choice.id)) return choice.id;
+        if (isSessionAgentChoiceNonInteractive(choice)) blocked.add(choice.id);
+      }
+    }
+    return blocked;
+  }, [agentGroups]);
+  const isAgentInstalled = (id: string, map: AgentAvailabilityMap | null = agentAvailability): boolean =>
+    !map || map[id]?.installed !== false;
+  const isAgentExplicitlyInstalled = (id: string, map: AgentAvailabilityMap | null = agentAvailability): boolean =>
+    map?.[id]?.installed === true;
+  const isTypeValidForFilters = (
+    candidate: string,
+    map: AgentAvailabilityMap | null = agentAvailability,
+  ): boolean => (
+    !nonInteractiveAgentTypes.has(candidate)
+    && isSessionAgentTypeSelectable(candidate)
+    && (!allowedAgentTypeSet || allowedAgentTypeSet.has(candidate))
+    && isAgentInstalled(candidate, map)
+    && (!incognito || supportsSessionIncognito(candidate))
+    && (!customProviderSdk || isCustomProviderTransportSdk(candidate))
+  );
+  const findFirstAvailableAgent = (
+    opts: { customOnly?: boolean; incognitoOnly?: boolean; map?: AgentAvailabilityMap | null } = {},
+  ): string | null => {
+    const map = opts.map === undefined ? agentAvailability : opts.map;
+    for (const group of agentGroups) {
+      for (const choice of group.items) {
+        if (isSessionAgentChoiceHidden(choice, allowedAgentTypeSet)) continue;
+        if (!isSessionAgentTypeSelectable(choice.id)) continue;
+        if (allowedAgentTypeSet && !allowedAgentTypeSet.has(choice.id)) continue;
+        if (opts.customOnly && !isCustomProviderTransportSdk(choice.id)) continue;
+        if (opts.incognitoOnly && !supportsSessionIncognito(choice.id)) continue;
+        if (map ? !isAgentExplicitlyInstalled(choice.id, map) : !isAgentInstalled(choice.id, map)) continue;
+        return choice.id;
       }
     }
     return null;
   };
+  const isTypeValidForCustomProvider = (
+    candidate: string,
+    map: AgentAvailabilityMap | null = agentAvailability,
+  ): boolean => (
+    !nonInteractiveAgentTypes.has(candidate)
+    && isSessionAgentTypeSelectable(candidate)
+    && isCustomProviderTransportSdk(candidate)
+    && (!allowedAgentTypeSet || allowedAgentTypeSet.has(candidate))
+    && isAgentInstalled(candidate, map)
+    && (!incognito || supportsSessionIncognito(candidate))
+  );
+  const resolveCustomProviderType = (map: AgentAvailabilityMap | null = agentAvailability): string | null => {
+    const defaultValid = !nonInteractiveAgentTypes.has(DEFAULT_CUSTOM_PROVIDER_SDK)
+      && isSessionAgentTypeSelectable(DEFAULT_CUSTOM_PROVIDER_SDK)
+      && isCustomProviderTransportSdk(DEFAULT_CUSTOM_PROVIDER_SDK)
+      && (!allowedAgentTypeSet || allowedAgentTypeSet.has(DEFAULT_CUSTOM_PROVIDER_SDK))
+      && (!incognito || supportsSessionIncognito(DEFAULT_CUSTOM_PROVIDER_SDK));
+    if (
+      defaultValid
+      && (map ? isAgentExplicitlyInstalled(DEFAULT_CUSTOM_PROVIDER_SDK, map) : isAgentInstalled(DEFAULT_CUSTOM_PROVIDER_SDK, map))
+    ) {
+      return DEFAULT_CUSTOM_PROVIDER_SDK;
+    }
+    return findFirstAvailableAgent({ customOnly: true, incognitoOnly: incognito, map });
+  };
   const selectType = (nextType: string) => {
-    if (!isSessionAgentTypeSelectable(nextType)) return;
-    if (customProviderSdk && !isCustomProviderTransportSdk(nextType)) return;
-    if (incognito && !supportsSessionIncognito(nextType)) return;
+    if (!isTypeValidForFilters(nextType)) return;
     if (nextType !== type) {
       if (nextType === AGY_SDK_PROVIDER_ID) {
         setRequestedModel(loadAgyModelPreference() || AGY_DEFAULT_MODEL_ID);
@@ -278,10 +335,10 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
   const ocRemoteSessions = getRemoteSessions('openclaw');
 
   useEffect(() => {
-    if (!allowedAgentTypeSet || allowedAgentTypeSet.has(type)) return;
-    const fallback = allowedAgentTypeSet.has(AGY_SDK_PROVIDER_ID)
+    if (!allowedAgentTypeSet || (allowedAgentTypeSet.has(type) && !nonInteractiveAgentTypes.has(type))) return;
+    const fallback = (!nonInteractiveAgentTypes.has(AGY_SDK_PROVIDER_ID) && allowedAgentTypeSet.has(AGY_SDK_PROVIDER_ID))
       ? AGY_SDK_PROVIDER_ID
-      : allowedAgentTypeSet.values().next().value;
+      : Array.from(allowedAgentTypeSet).find((id) => !nonInteractiveAgentTypes.has(id));
     if (fallback) {
       setType(fallback);
       setLastUnlockedType(fallback);
@@ -291,7 +348,26 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
         setRequestedModel('');
       }
     }
-  }, [allowedAgentTypeSet, allowedAgentTypes, type]);
+  }, [allowedAgentTypeSet, allowedAgentTypes, nonInteractiveAgentTypes, type]);
+
+  useEffect(() => {
+    if (!agentAvailability || isTypeValidForFilters(type, agentAvailability)) return;
+    const fallback = findFirstAvailableAgent({
+      customOnly: customProviderSdk,
+      incognitoOnly: incognito,
+      map: agentAvailability,
+    });
+    if (fallback && fallback !== type) {
+      setType(fallback);
+      if (!customProviderSdk) setLastUnlockedType(fallback);
+      if (fallback === AGY_SDK_PROVIDER_ID) {
+        setRequestedModel(loadAgyModelPreference() || AGY_DEFAULT_MODEL_ID);
+      } else {
+        setRequestedModel('');
+      }
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agentAvailability, allowedAgentTypeSet, customProviderSdk, nonInteractiveAgentTypes, incognito, type]);
 
   // Load saved shell preference from server
   const defaultShellPref = usePref<string>(PREF_KEY_DEFAULT_SHELL, { parse: parseString });
@@ -353,8 +429,10 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
   const isCodexPresetIncompatible = Boolean(
     (type === 'codex' || type === 'codex-sdk') && selectedPresetObj && !isCodexCompatibleCcPreset(selectedPresetObj),
   );
-  const canStartType = isSessionAgentTypeSelectable(type)
+  const canStartType = !nonInteractiveAgentTypes.has(type)
+    && isSessionAgentTypeSelectable(type)
     && (!allowedAgentTypeSet || allowedAgentTypeSet.has(type))
+    && isAgentInstalled(type)
     && (!customProviderSdk || isCustomProviderTransportSdk(type));
   const incognitoBlocked = incognito && (!canIncognito || !supportsSessionIncognito(type));
   const handleStart = () => {
@@ -613,8 +691,23 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
 
         <div class="dialog-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           {/* Type selection */}
-          <div>
-            <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)', marginBottom: 8 }}>{t('session.type')}</div>
+          <div class="session-agent-selector">
+            <div class="session-agent-header">
+              <div style={{ fontSize: 12, color: 'var(--light-text-muted, #94a3b8)' }}>{t('session.type')}</div>
+              {typeof ws?.detectAgents === 'function' && (
+                <button
+                  type="button"
+                  class={`session-agent-refresh-btn${detectingAgents ? ' is-refreshing' : ''}`}
+                  onClick={() => { if (wsConnected && !detectingAgents) refreshAvailability(true); }}
+                  disabled={detectingAgents || !wsConnected}
+                  title={t('new_session.refresh_agents_hint')}
+                  aria-label={t('new_session.refresh_agents')}
+                >
+                  <span class="session-agent-refresh-icon" aria-hidden="true">↻</span>
+                  <span>{t('new_session.refresh_agents')}</span>
+                </button>
+              )}
+            </div>
             <div class="session-agent-groups">
               {agentGroups.map((group) => {
                 const allowedItems = allowedAgentTypeSet
@@ -624,36 +717,61 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
                   ? allowedItems.filter((choice) => isCustomProviderTransportSdk(choice.id))
                   : allowedItems;
                 if (visibleItems.length === 0) return null;
+                const allItemsHidden = visibleItems.every((choice) => isSessionAgentChoiceHidden(choice, allowedAgentTypeSet));
                 return (
-                  <div key={group.id} class="session-agent-group">
+                  <div
+                    key={group.id}
+                    class="session-agent-group"
+                    style={allItemsHidden ? { display: 'none' } : undefined}
+                  >
                     <div class="session-agent-group-title">{t(SESSION_AGENT_GROUP_LABEL_KEYS[group.id])}</div>
                     <div class="session-agent-grid">
                       {visibleItems.map((choice) => {
+                        const hiddenChoice = isSessionAgentChoiceHidden(choice, allowedAgentTypeSet);
+                        const nonInteractiveChoice = isSessionAgentChoiceNonInteractive(choice);
+                        const availability = agentAvailability?.[choice.id];
+                        const unavailable = !isAgentInstalled(choice.id);
+                        const installState = installStates[choice.id];
+                        const canShowInstall = !hiddenChoice
+                          && unavailable
+                          && availability?.installable === true;
+                        const label = getSessionAgentLabel(t, choice);
+                        const tooltip = unavailable ? t('new_session.agent_not_installed_hint') : undefined;
                         return (
-                        <button
-                          key={choice.id}
-                          type="button"
-                          class={`session-agent-card${type === choice.id ? ' active' : ''}`}
-                          data-agent-type={choice.id}
-                          // Hidden choices (e.g. qwen) stay real DOM nodes --
-                          // just invisible and out of the tab/accessibility
-                          // order -- rather than being omitted from
-                          // visibleItems, so the underlying data/behavior
-                          // stays fully intact for any test still querying
-                          // it directly. A hidden choice that was explicitly
-                          // allow-listed via allowedAgentTypes (e.g. the
-                          // supervision-pool worker-type picker, which still
-                          // legitimately offers qwen as a backend) is a
-                          // deliberate exception and renders normally. Unavailable Claude CLI SDK
-                          // is never restored by an allow-list.
-                          style={(choice.hidden && (!isSessionAgentTypeSelectable(choice.id) || !allowedAgentTypeSet?.has(choice.id))) ? { display: 'none' } : undefined}
-                          disabled={!isSessionAgentTypeSelectable(choice.id) || (incognito && !supportsSessionIncognito(choice.id)) || (customProviderSdk && !isCustomProviderTransportSdk(choice.id))}
-                          aria-pressed={type === choice.id}
-                          onClick={() => selectType(choice.id)}
-                        >
-                          <span class="session-agent-card-icon" aria-hidden="true">{choice.icon}</span>
-                          <span>{getSessionAgentLabel(t, choice)}</span>
-                        </button>
+                          <div
+                            key={choice.id}
+                            class={`session-agent-card-row${canShowInstall ? ' has-install' : ''}`}
+                            style={hiddenChoice ? { display: 'none' } : undefined}
+                          >
+                            <button
+                              type="button"
+                              class={`session-agent-card${type === choice.id ? ' active' : ''}${unavailable ? ' is-unavailable' : ''}`}
+                              data-agent-type={choice.id}
+                              data-installed={availability ? String(availability.installed) : undefined}
+                              // Hidden choices stay real DOM nodes -- just invisible;
+                              // non-CLI hidden choices (e.g. qwen) can still be opted into
+                              // explicitly via allowedAgentTypes; hidden CLI process runners stay non-interactive.
+                              style={hiddenChoice ? { display: 'none' } : undefined}
+                              disabled={nonInteractiveChoice || !isTypeValidForFilters(choice.id)}
+                              aria-pressed={type === choice.id}
+                              title={tooltip}
+                              onClick={() => selectType(choice.id)}
+                            >
+                              <span class="session-agent-card-icon" aria-hidden="true">{choice.icon}</span>
+                              <span>{label}</span>
+                            </button>
+                            {canShowInstall && (
+                              <AgentInstallControl
+                                agentId={choice.id}
+                                agentLabel={label}
+                                installState={installState}
+                                disabled={!wsConnected}
+                                testIdPrefix="subsession-agent-install"
+                                className="session-agent-install-control"
+                                onInstall={installAgent}
+                              />
+                            )}
+                          </div>
                         );
                       })}
                     </div>
