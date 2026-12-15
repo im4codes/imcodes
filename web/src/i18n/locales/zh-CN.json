@@ -406,6 +406,7 @@
       "queue_overflow": "⚠️ 排队消息已达上限（{{limit}} 条），最旧消息已丢弃。请稍后重新发送。",
       "session_auto_resume_failed": "⚠️ 会话自动恢复失败。请手动重启会话。",
       "conversation_started": "已开始新对话。",
+      "conversation_handoff_completed": "新对话已经交接。",
       "conversation_clear_failed": "⚠️ 开始新对话失败。",
       "service_tier_change_failed": "⚠️ 无法更改服务层级。",
       "fast_mode_on": "此会话已开启快速模式（速度 1.5 倍，套餐用量增加）。",

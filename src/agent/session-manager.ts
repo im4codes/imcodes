@@ -1837,6 +1837,15 @@ async function teardownSessionRuntime(record: SessionRecord): Promise<void> {
 }
 
 const crossVendorHandoffLaunchGenerations = new Map<string, number>();
+const pendingProcessHandoffInjections = new Map<string, Promise<void>>();
+
+/** Wait for any in-flight background process handoff injection before appending a follow-up turn. */
+export async function waitForPendingProcessHandoffInjection(sessionName: string): Promise<void> {
+  const pending = pendingProcessHandoffInjections.get(sessionName);
+  if (pending) {
+    await pending.catch(() => {});
+  }
+}
 
 function advanceCrossVendorHandoffLaunchGeneration(sessionName: string): number {
   const next = (crossVendorHandoffLaunchGenerations.get(sessionName) ?? 0) + 1;
@@ -2182,7 +2191,7 @@ export async function relaunchSessionWithSettings(
       persistPendingHandoffPack(pack, isCurrentLaunch);
       return pack;
     });
-    void guardedProcessPromise.then(async (pack) => {
+    const injectionPromise = guardedProcessPromise.then(async (pack) => {
       if (!pack || handoffConsumed || !isCurrentLaunch()) return;
       try {
         const { prepareProcessSessionPrivateWriter, runWithProcessSessionSendLock } = await import('../daemon/command-handler.js');
@@ -2199,7 +2208,12 @@ export async function relaunchSessionWithSettings(
         logger.debug({ err, session: record.name }, 'cross-vendor process handoff injection failed');
         incrementCounter('handoff.injection_failed', { runtime: targetRuntimeType });
       }
+    }).finally(() => {
+      if (pendingProcessHandoffInjections.get(record.name) === injectionPromise) {
+        pendingProcessHandoffInjections.delete(record.name);
+      }
     });
+    pendingProcessHandoffInjections.set(record.name, injectionPromise);
   }
 }
 

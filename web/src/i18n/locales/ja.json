@@ -406,6 +406,7 @@
       "queue_overflow": "⚠️ キュー上限（{{limit}} 件）に達したため、最古のメッセージを破棄しました。後で再送してください。",
       "session_auto_resume_failed": "⚠️ セッションの自動復旧に失敗しました。手動で再起動してください。",
       "conversation_started": "新しい会話を開始しました。",
+      "conversation_handoff_completed": "新しい会話に引き継ぎました。",
       "conversation_clear_failed": "⚠️ 新しい会話を開始できませんでした。",
       "service_tier_change_failed": "⚠️ サービス階層を変更できませんでした。",
       "fast_mode_on": "このセッションの高速モードを有効にしました（1.5 倍速、プラン使用量増加）。",

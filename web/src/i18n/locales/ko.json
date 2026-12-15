@@ -406,6 +406,7 @@
       "queue_overflow": "⚠️ 대기열 한도({{limit}}개)에 도달해 가장 오래된 메시지를 버렸습니다. 나중에 다시 보내세요.",
       "session_auto_resume_failed": "⚠️ 세션 자동 복구에 실패했습니다. 수동으로 재시작하세요.",
       "conversation_started": "새 대화를 시작했습니다.",
+      "conversation_handoff_completed": "새 대화가 인계되었습니다.",
       "conversation_clear_failed": "⚠️ 새 대화를 시작하지 못했습니다.",
       "service_tier_change_failed": "⚠️ 서비스 등급을 변경하지 못했습니다.",
       "fast_mode_on": "이 세션의 빠른 모드를 켰습니다(1.5배 속도, 플랜 사용량 증가).",

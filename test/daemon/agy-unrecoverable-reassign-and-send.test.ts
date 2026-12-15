@@ -265,7 +265,7 @@ async function waitForHandoffComplete(sessionName: string): Promise<void> {
         (e) =>
           e.session === sessionName
           && e.type === 'assistant.text'
-          && e.payload.noticeCode === DAEMON_USER_NOTICE_CODE.CONVERSATION_STARTED,
+          && e.payload.noticeCode === DAEMON_USER_NOTICE_CODE.CONVERSATION_HANDOFF_COMPLETED,
       ),
     ).toBe(true);
   });

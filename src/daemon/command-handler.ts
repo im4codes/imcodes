@@ -27,7 +27,7 @@ import { queuedUserMessageAttribution } from '../agent/transport-queued-user-mes
  * Handle commands from the web UI and inbound chat messages via ServerLink.
  * Commands arrive as JSON objects with a `type` field.
  */
-import type { ChatMessageOrigin } from '../../shared/chat-message-origin.js';
+import { CHAT_MESSAGE_ORIGINS, USER_MESSAGE_ORIGIN_FIELDS, type ChatMessageOrigin } from '../../shared/chat-message-origin.js';
 import { isPairsEngineSession } from './task-pairs/engine.js';
 import { taskPairService } from './task-pairs/service.js';
 import { AGENT_SKILLS_MSG } from '../../shared/agent-skills.js';
@@ -144,7 +144,7 @@ import { getDefaultTimelineDetailStore } from './timeline-detail-store.js';
 import { isUserDeletedTimelineEvent } from '../shared/timeline/merge.js';
 import { TIMELINE_HISTORY_CONTENT_TYPES, TIMELINE_HISTORY_STATE_TYPES, type MemoryContextTimelinePayload, type TimelineEvent, type TimelineEventType } from '../shared/timeline/types.js';
 import { emitSessionInlineError } from './session-error.js';
-import { attachDaemonUserNotice, createDaemonUserNoticePayload, DAEMON_USER_NOTICE_CODE } from '../../shared/daemon-user-notices.js';
+import { attachDaemonUserNotice, createDaemonUserNoticePayload, DAEMON_USER_NOTICE_CODE, type DaemonUserNoticeCode } from '../../shared/daemon-user-notices.js';
 import { enqueueResend, getResendCount, getResendEntries, clearResend, recipientFromSessionRecord } from './transport-resend-queue.js';
 import { preserveTransportRuntimeQueuesToResend } from './transport-resend-preservation.js';
 import { buildTransportQueueSnapshotPayload, transportQueueSnapshotToPayload } from './transport-queue-projection.js';
@@ -901,7 +901,14 @@ const transportListModelsCache = new Map<string, { expiresAt: number; generation
 const transportListModelsInflight = new Map<string, { generation: number; promise: Promise<TransportListModelsResult> }>();
 let transportListModelsCacheGeneration = 0;
 const sessionResetGenerations = new Map<string, number>();
+const sessionHandoffStopGenerations = new Map<string, number>();
 let nextSessionResetGeneration = 0;
+
+function bumpSessionHandoffStopGeneration(sessionName: string): number {
+  const next = (sessionHandoffStopGenerations.get(sessionName) ?? 0) + 1;
+  sessionHandoffStopGenerations.set(sessionName, next);
+  return next;
+}
 
 const MAX_PROCESS_AUTOMATION_QUEUE_DEPTH = 50;
 
@@ -1647,7 +1654,13 @@ async function finalizeConversationReset(
   serverLink?: ServerLink,
   expectedInstanceId?: string,
   expectedResetToken?: number,
-): Promise<void> {
+  options?: {
+    noticeCode?: DaemonUserNoticeCode;
+    noticeFallbackText?: string;
+    emitIdle?: boolean;
+    deferMetadataSync?: boolean;
+  },
+): Promise<boolean> {
   if (!isSessionResetOwnerCurrent(sessionName, expectedInstanceId, expectedResetToken)) {
     const actualRecord = getSession(sessionName);
     logger.warn({
@@ -1657,7 +1670,7 @@ async function finalizeConversationReset(
       expectedResetToken,
       currentResetToken: sessionResetGenerations.get(sessionName),
     }, 'Skipping reset finalization after session owner changed, session deleted, or reset superseded');
-    return;
+    return false;
   }
   const resetRecord = getSession(sessionName)!;
   // Reset per-session memory injection history — fresh conversation should be
@@ -1680,14 +1693,140 @@ async function finalizeConversationReset(
     ...(contextWindow ? { contextWindow } : {}),
     ...(resetContextWindowSource ? { contextWindowSource: resetContextWindowSource } : {}),
   }, { source: 'daemon', confidence: 'high' });
+  const noticeCode = options?.noticeCode ?? DAEMON_USER_NOTICE_CODE.CONVERSATION_STARTED;
+  const noticeFallbackText = options?.noticeFallbackText ?? 'Started a fresh conversation';
   timelineEmitter.emit(sessionName, 'assistant.text', {
-    ...attachDaemonUserNotice(DAEMON_USER_NOTICE_CODE.CONVERSATION_STARTED, 'Started a fresh conversation'),
+    ...attachDaemonUserNotice(noticeCode, noticeFallbackText),
     streaming: false,
     memoryExcluded: true,
   }, { source: 'daemon', confidence: 'high' });
-  timelineEmitter.emit(sessionName, 'session.state', { state: 'idle' }, { source: 'daemon', confidence: 'high' });
-  if (serverLink) {
+  if (options?.emitIdle !== false) {
+    timelineEmitter.emit(sessionName, 'session.state', { state: 'idle' }, { source: 'daemon', confidence: 'high' });
+  }
+  if (serverLink && !options?.deferMetadataSync) {
     await syncSessionMetadataAfterChange(sessionName, serverLink);
+  }
+  return true;
+}
+
+const HANDOFF_AUTO_CONTINUE_PROMPT = 'Continue the interrupted work from the handoff context above.';
+
+function isSessionActiveBeforeHandoff(record: SessionRecord): boolean {
+  const liveRecord = getSession(record.name);
+  const states = [record.state, liveRecord?.state];
+  if (states.some((state) => isWorkingSessionState(state))) {
+    return true;
+  }
+  const isTransport = (liveRecord?.runtimeType ?? record.runtimeType) === 'transport'
+    || (typeof record.agentType === 'string' && isTransportAgent(record.agentType));
+  if (!isTransport) {
+    return false;
+  }
+  const runtime = getTransportRuntime(record.name);
+  if (!runtime) return false;
+  if (runtime.sending) return true;
+  if ((runtime.pendingCount ?? 0) > 0) return true;
+  if ((runtime.backgroundWorkCount ?? 0) > 0) return true;
+  const status = typeof runtime.getStatus === 'function' ? runtime.getStatus() : undefined;
+  if (isWorkingSessionState(status) || (typeof status === 'string' && TRANSPORT_IN_PROGRESS_STATUSES.has(status))) {
+    return true;
+  }
+  if (typeof runtime.getDiagnosticSnapshot === 'function') {
+    const diag = runtime.getDiagnosticSnapshot(Date.now(), { sampleBackgroundProgress: false });
+    if (
+      diag.sending
+      || diag.activeDispatchCount > 0
+      || diag.blockingWorkCount > 0
+      || isWorkingSessionState(diag.status)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function dispatchHandoffAutoContinuation(opts: {
+  sessionName: string;
+  expectedInstanceId?: string;
+  expectedResetToken: number;
+  expectedStopGeneration: number;
+  serverLink?: ServerLink;
+}): Promise<void> {
+  const { sessionName, expectedInstanceId, expectedResetToken, expectedStopGeneration, serverLink } = opts;
+  const isStillValid = (): boolean => {
+    if (!isSessionResetOwnerCurrent(sessionName, expectedInstanceId, expectedResetToken)) return false;
+    if ((sessionHandoffStopGenerations.get(sessionName) ?? 0) !== expectedStopGeneration) return false;
+    const current = getSession(sessionName);
+    if (!current || current.state === 'stopped') return false;
+    return true;
+  };
+  if (!isStillValid()) {
+    if (isSessionResetOwnerCurrent(sessionName, expectedInstanceId, expectedResetToken)) {
+      timelineEmitter.emit(sessionName, 'session.state', { state: 'idle' }, { source: 'daemon', confidence: 'high' });
+    }
+    return;
+  }
+  const liveRecord = getSession(sessionName)!;
+  const isTransport = liveRecord.runtimeType === 'transport'
+    || (typeof liveRecord.agentType === 'string' && isTransportAgent(liveRecord.agentType));
+  const continueCommandId = `handoff-continue-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+  try {
+    if (isTransport) {
+      const runtime = getTransportRuntime(sessionName);
+      if (!runtime) {
+        throw new Error(`Transport runtime unavailable after handoff for ${sessionName}`);
+      }
+      timelineEmitter.emit(
+        sessionName,
+        'user.message',
+        {
+          text: HANDOFF_AUTO_CONTINUE_PROMPT,
+          clientMessageId: continueCommandId,
+          allowDuplicate: true,
+          [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: CHAT_MESSAGE_ORIGINS.SYSTEM,
+        },
+        { source: 'daemon', confidence: 'high', eventId: `transport-user:${continueCommandId}` },
+      );
+      runtime.send(HANDOFF_AUTO_CONTINUE_PROMPT, continueCommandId, undefined, undefined, {
+        queuePlacement: 'front',
+        timelineCommitted: true,
+        messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
+      });
+    } else {
+      const sm = await import('../agent/session-manager.js');
+      if (typeof sm.waitForPendingProcessHandoffInjection === 'function') {
+        await sm.waitForPendingProcessHandoffInjection(sessionName);
+      }
+      if (!isStillValid()) {
+        if (isSessionResetOwnerCurrent(sessionName, expectedInstanceId, expectedResetToken)) {
+          timelineEmitter.emit(sessionName, 'session.state', { state: 'idle' }, { source: 'daemon', confidence: 'high' });
+        }
+        return;
+      }
+      const outcome = await sendProcessSessionMessageForAutomation(sessionName, HANDOFF_AUTO_CONTINUE_PROMPT, {
+        commandId: continueCommandId,
+        ackAlreadySent: true,
+        verbatim: true,
+        beforeTyping: () => isStillValid(),
+        userMessageMetadata: {
+          allowDuplicate: true,
+          messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
+        },
+      });
+      if (outcome === 'aborted' && isSessionResetOwnerCurrent(sessionName, expectedInstanceId, expectedResetToken)) {
+        timelineEmitter.emit(sessionName, 'session.state', { state: 'idle' }, { source: 'daemon', confidence: 'high' });
+      }
+    }
+  } catch (err) {
+    logger.warn({ sessionName, err }, 'Auto-continuation after active /handoff failed; settling session idle');
+    if (isSessionResetOwnerCurrent(sessionName, expectedInstanceId, expectedResetToken)) {
+      timelineEmitter.emit(sessionName, 'session.state', { state: 'idle' }, { source: 'daemon', confidence: 'high' });
+    }
+  } finally {
+    if (serverLink && isSessionResetOwnerCurrent(sessionName, expectedInstanceId, expectedResetToken)) {
+      await syncSessionMetadataAfterChange(sessionName, serverLink);
+    }
   }
 }
 
@@ -1780,11 +1919,31 @@ export async function handoffSessionConversation(
   }
   const sessionName = record.name;
   const token = admitAndAllocateSessionResetToken(sessionName, record.sessionInstanceId, resetToken);
+  const stopGeneration = sessionHandoffStopGenerations.get(sessionName) ?? 0;
+  const wasBusy = isSessionActiveBeforeHandoff(record);
   await runSerializedSessionReset(sessionName, record, async (currentRecord) => {
     clearResend(sessionName);
     await relaunchSessionWithSettings(currentRecord, { fresh: true, handoff: true });
   }, token);
-  await finalizeConversationReset(sessionName, serverLink, record.sessionInstanceId, token);
+  const stoppedDuringRelaunch = (sessionHandoffStopGenerations.get(sessionName) ?? 0) !== stopGeneration
+    || getSession(sessionName)?.state === 'stopped';
+  const shouldAutoContinue = wasBusy && !stoppedDuringRelaunch;
+  const finalized = await finalizeConversationReset(sessionName, serverLink, record.sessionInstanceId, token, {
+    noticeCode: DAEMON_USER_NOTICE_CODE.CONVERSATION_HANDOFF_COMPLETED,
+    noticeFallbackText: 'New conversation handed off.',
+    emitIdle: !shouldAutoContinue,
+    deferMetadataSync: shouldAutoContinue,
+  });
+  if (!finalized || !shouldAutoContinue) {
+    return;
+  }
+  await dispatchHandoffAutoContinuation({
+    sessionName,
+    expectedInstanceId: record.sessionInstanceId,
+    expectedResetToken: token,
+    expectedStopGeneration: stopGeneration,
+    serverLink,
+  });
 }
 
 async function clearProcessConversation(
@@ -4900,6 +5059,7 @@ function cancelTransportTurnNow(
   // calls are idempotent no-ops when nothing is armed.
   supervisionAutomation.cancelForUserStop(sessionName);
   peerAuditService.invalidateCancel(sessionName);
+  bumpSessionHandoffStopGeneration(sessionName);
   if (!markSessionUserStopped(sessionName)) {
     logger.warn({ sessionName }, 'Failed to persist userStopped restart-continuation state on transport cancel');
   }
@@ -5014,6 +5174,7 @@ async function handleSessionCancel(cmd: Record<string, unknown>, serverLink: Ser
  */
 export function stopSessionNow(sessionName: string): boolean {
   if (cancelTransportTurnNow(sessionName, undefined, undefined)) return true;
+  bumpSessionHandoffStopGeneration(sessionName);
   const record = getSession(sessionName);
   if (!record) return false;
   if (!markSessionUserStopped(sessionName)) {

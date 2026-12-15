@@ -7,6 +7,7 @@ import {
   DAEMON_USER_NOTICE_PARAM_KEYS,
   attachDaemonUserNotice,
   createDaemonUserNoticePayload,
+  formatDaemonUserNoticeEnglish,
 } from '../../shared/daemon-user-notices.js';
 
 const LOCALES = ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko'] as const;
@@ -164,10 +165,29 @@ describe('daemon user notice contract', () => {
       'src/daemon/command-handler.ts',
       'src/daemon/session-error.ts',
     ];
-    const bareNotice = /text:\s*(?:`|'|")(?:(?:⚠️|⏳)|Started a fresh conversation|Switched (?:model|thinking level)|Fast mode)/;
+    const bareNotice = /text:\s*(?:`|'|")(?:(?:⚠️|⏳)|Started a fresh conversation|New conversation handed off|Switched (?:model|thinking level)|Fast mode)/;
     for (const file of files) {
       const source = readFileSync(resolve(process.cwd(), file), 'utf8');
       expect(source, file).not.toMatch(bareNotice);
     }
+  });
+
+  it('keeps dedicated handoff completed notice distinct from conversation_started across English fallback and zh locales', () => {
+    expect(formatDaemonUserNoticeEnglish(DAEMON_USER_NOTICE_CODE.CONVERSATION_STARTED)).toBe('Started a fresh conversation.');
+    expect(formatDaemonUserNoticeEnglish(DAEMON_USER_NOTICE_CODE.CONVERSATION_HANDOFF_COMPLETED)).toBe('New conversation handed off.');
+    expect(attachDaemonUserNotice(
+      DAEMON_USER_NOTICE_CODE.CONVERSATION_HANDOFF_COMPLETED,
+      formatDaemonUserNoticeEnglish(DAEMON_USER_NOTICE_CODE.CONVERSATION_HANDOFF_COMPLETED),
+    )).toEqual({
+      text: 'New conversation handed off.',
+      noticeCode: DAEMON_USER_NOTICE_CODE.CONVERSATION_HANDOFF_COMPLETED,
+      noticeParams: {},
+    });
+    const zhCn = JSON.parse(readFileSync(
+      resolve(process.cwd(), 'web/src/i18n/locales/zh-CN.json'),
+      'utf8',
+    )) as { chat?: { daemon_notice?: Record<string, unknown> } };
+    expect(zhCn.chat?.daemon_notice?.conversation_started).toBe('已开始新对话。');
+    expect(zhCn.chat?.daemon_notice?.conversation_handoff_completed).toBe('新对话已经交接。');
   });
 });

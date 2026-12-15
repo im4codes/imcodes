@@ -406,6 +406,7 @@
       "queue_overflow": "⚠️ 排隊訊息已達上限（{{limit}} 則），最舊訊息已捨棄。請稍後重新傳送。",
       "session_auto_resume_failed": "⚠️ 工作階段自動恢復失敗。請手動重啟。",
       "conversation_started": "已開始新對話。",
+      "conversation_handoff_completed": "新對話已經交接。",
       "conversation_clear_failed": "⚠️ 開始新對話失敗。",
       "service_tier_change_failed": "⚠️ 無法變更服務層級。",
       "fast_mode_on": "此工作階段已開啟快速模式（速度 1.5 倍，方案用量增加）。",

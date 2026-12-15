@@ -3515,8 +3515,8 @@ describe('handleWebCommand transport queue behavior', () => {
       { source: 'daemon', confidence: 'high', eventId: 'transport-user:cmd-handoff-cc' },
     );
     expect(emitMock).toHaveBeenCalledWith('deck_transport_brain', 'assistant.text', {
-      text: 'Started a fresh conversation',
-      noticeCode: DAEMON_USER_NOTICE_CODE.CONVERSATION_STARTED,
+      text: 'New conversation handed off.',
+      noticeCode: DAEMON_USER_NOTICE_CODE.CONVERSATION_HANDOFF_COMPLETED,
       noticeParams: {},
       streaming: false,
       memoryExcluded: true,

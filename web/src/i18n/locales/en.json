@@ -406,6 +406,7 @@
       "queue_overflow": "⚠️ The queued-message limit ({{limit}}) was reached, so the oldest message was discarded. Send it again later.",
       "session_auto_resume_failed": "⚠️ Automatic session recovery failed. Restart the session manually.",
       "conversation_started": "Started a fresh conversation.",
+      "conversation_handoff_completed": "New conversation handed off.",
       "conversation_clear_failed": "⚠️ Starting a fresh conversation failed.",
       "service_tier_change_failed": "⚠️ The service tier could not be changed.",
       "fast_mode_on": "Fast mode is on for this session (1.5x speed, increased plan usage).",

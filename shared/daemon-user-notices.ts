@@ -51,6 +51,7 @@ export const DAEMON_USER_NOTICE_CODE = {
   QUEUE_OVERFLOW: 'queue_overflow',
   SESSION_AUTO_RESUME_FAILED: 'session_auto_resume_failed',
   CONVERSATION_STARTED: 'conversation_started',
+  CONVERSATION_HANDOFF_COMPLETED: 'conversation_handoff_completed',
   CONVERSATION_CLEAR_FAILED: 'conversation_clear_failed',
   SERVICE_TIER_CHANGE_FAILED: 'service_tier_change_failed',
   FAST_MODE_ON: 'fast_mode_on',
@@ -254,6 +255,8 @@ export function formatDaemonUserNoticeEnglish(
       return 'Automatic session recovery failed. Restart the session manually.';
     case DAEMON_USER_NOTICE_CODE.CONVERSATION_STARTED:
       return 'Started a fresh conversation.';
+    case DAEMON_USER_NOTICE_CODE.CONVERSATION_HANDOFF_COMPLETED:
+      return 'New conversation handed off.';
     case DAEMON_USER_NOTICE_CODE.CONVERSATION_CLEAR_FAILED:
       return 'Starting a fresh conversation failed.';
     case DAEMON_USER_NOTICE_CODE.SERVICE_TIER_CHANGE_FAILED:

@@ -406,6 +406,7 @@
       "queue_overflow": "⚠️ La cola alcanzó su límite ({{limit}}) y se descartó el mensaje más antiguo. Vuelve a enviarlo después.",
       "session_auto_resume_failed": "⚠️ Falló la recuperación automática. Reinicia la sesión manualmente.",
       "conversation_started": "Se inició una conversación nueva.",
+      "conversation_handoff_completed": "Se transfirió la nueva conversación.",
       "conversation_clear_failed": "⚠️ No se pudo iniciar una conversación nueva.",
       "service_tier_change_failed": "⚠️ No se pudo cambiar el nivel de servicio.",
       "fast_mode_on": "El modo rápido está activo (velocidad 1,5x y mayor uso del plan).",

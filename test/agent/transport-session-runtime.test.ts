@@ -805,6 +805,47 @@ it('restart-accept-restart does not inject a restored pack twice', async () => {
   await second.kill();
 });
 
+it('auto-continuation system turn consumes pending handoff once without duplicating onto subsequent user turn', async () => {
+  const provider = makeProvider();
+  let completeCb: ((sessionId: string, message: AgentMessage) => void) | undefined;
+  provider.onComplete = (cb) => {
+    completeCb = cb;
+    return () => undefined;
+  };
+  const send = provider.send as ReturnType<typeof vi.fn>;
+  const runtime = new TransportSessionRuntime(provider, 'handoff-auto-continue');
+  await runtime.initialize({ sessionKey: 'handoff-auto-continue' });
+  let resolveHandoff!: (pack: { text: string; sourceAgentType: string; sourceRuntimeType: 'transport'; sourceConversationKey: string; cutoff: { epoch: number; seq: number; ts: number }; createdAt: number; tokenCount: number }) => void;
+  const ready = new Promise<Parameters<typeof resolveHandoff>[0]>((resolve) => { resolveHandoff = resolve; });
+  let consumed = 0;
+  runtime.setPendingHandoffConsumedHandler(() => { consumed += 1; });
+  runtime.setPendingHandoffReady(ready, 200);
+
+  const continueResult = runtime.send(
+    'Continue the interrupted work from the handoff context above.',
+    'handoff-continue-1',
+    undefined,
+    undefined,
+    { queuePlacement: 'front', timelineCommitted: true, messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM },
+  );
+  expect(continueResult).toBe('sent');
+  resolveHandoff({
+    text: 'interrupted task summary', sourceAgentType: 'codex-sdk', sourceRuntimeType: 'transport', sourceConversationKey: 'source-k',
+    cutoff: { epoch: 2, seq: 10, ts: 100 }, createdAt: Date.now(), tokenCount: 4,
+  });
+  await waitForProviderSend(provider);
+  expect(send.mock.calls[0]?.[1]?.messagePreamble).toContain('interrupted task summary');
+  expect(consumed).toBe(1);
+
+  completeCb?.('provider-session-1', { id: 'm1', role: 'assistant', content: 'resumed', timestamp: Date.now() } as AgentMessage);
+  await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'));
+  runtime.send('follow-up human turn', 'human-turn-2');
+  await vi.waitFor(() => expect(send.mock.calls.length).toBe(2));
+  expect(send.mock.calls[1]?.[1]?.messagePreamble ?? '').not.toContain('interrupted task summary');
+  expect(consumed).toBe(1);
+  await runtime.kill();
+});
+
 describe('Pair pause during asynchronous pre-provider assembly', () => {
   beforeEach(() => {
     resetTransportQueueStoreForTests();
