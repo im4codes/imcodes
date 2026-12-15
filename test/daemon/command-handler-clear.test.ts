@@ -5,9 +5,13 @@ import { CHAT_MESSAGE_ORIGINS, USER_MESSAGE_ORIGIN_FIELDS } from '../../shared/c
 
 const {
   getSessionMock,
+  upsertSessionMock,
   getTransportRuntimeMock,
   relaunchSessionWithSettingsMock,
   waitForPendingProcessHandoffInjectionMock,
+  runWithDeferredProcessHandoffDeliveryMock,
+  waitForPendingHandoffBuildMock,
+  markProcessHandoffPackConsumedMock,
   sendKeysDelayedEnterMock,
   startSubSessionMock,
   stopSubSessionMock,
@@ -15,9 +19,13 @@ const {
   buildSessionListMock,
 } = vi.hoisted(() => ({
   getSessionMock: vi.fn(),
+  upsertSessionMock: vi.fn(),
   getTransportRuntimeMock: vi.fn<() => any>(() => undefined),
   relaunchSessionWithSettingsMock: vi.fn().mockResolvedValue(undefined),
   waitForPendingProcessHandoffInjectionMock: vi.fn().mockResolvedValue(undefined),
+  runWithDeferredProcessHandoffDeliveryMock: vi.fn(async (_sessionName: string, fn: () => Promise<unknown>) => fn()),
+  waitForPendingHandoffBuildMock: vi.fn<() => Promise<{ tracked: boolean; pack?: any }>>(async () => ({ tracked: false })),
+  markProcessHandoffPackConsumedMock: vi.fn(),
   sendKeysDelayedEnterMock: vi.fn().mockResolvedValue(undefined),
   startSubSessionMock: vi.fn().mockResolvedValue(undefined),
   stopSubSessionMock: vi.fn().mockResolvedValue(undefined),
@@ -28,7 +36,7 @@ const {
 vi.mock('../../src/store/session-store.js', () => ({
   listSessions: vi.fn(() => []),
   getSession: getSessionMock,
-  upsertSession: vi.fn(),
+  upsertSession: upsertSessionMock,
   removeSession: vi.fn(),
   updateSessionState: vi.fn(),
 }));
@@ -43,6 +51,9 @@ vi.mock('../../src/agent/session-manager.js', () => ({
   persistSessionRecord: vi.fn(),
   relaunchSessionWithSettings: relaunchSessionWithSettingsMock,
   waitForPendingProcessHandoffInjection: waitForPendingProcessHandoffInjectionMock,
+  runWithDeferredProcessHandoffDelivery: runWithDeferredProcessHandoffDeliveryMock,
+  waitForPendingHandoffBuild: waitForPendingHandoffBuildMock,
+  markProcessHandoffPackConsumed: markProcessHandoffPackConsumedMock,
   stopTransportRuntimeSession: vi.fn(),
 }));
 
@@ -87,6 +98,9 @@ describe('process session /clear handling', () => {
     getTransportRuntimeMock.mockReset().mockReturnValue(undefined);
     relaunchSessionWithSettingsMock.mockReset().mockResolvedValue(undefined);
     waitForPendingProcessHandoffInjectionMock.mockReset().mockResolvedValue(undefined);
+    runWithDeferredProcessHandoffDeliveryMock.mockReset().mockImplementation(async (_sessionName: string, fn: () => Promise<unknown>) => fn());
+    waitForPendingHandoffBuildMock.mockReset().mockResolvedValue({ tracked: false });
+    markProcessHandoffPackConsumedMock.mockReset();
     sendKeysDelayedEnterMock.mockReset().mockResolvedValue(undefined);
     buildSessionListMock.mockResolvedValue([]);
   });
@@ -758,7 +772,156 @@ describe('process session /clear handling', () => {
     expect(idleRuntime.send).not.toHaveBeenCalled();
   });
 
-  it('auto-continues active process session /handoff after pending handoff injection completes', async () => {
+  it('does not auto-continue when /handoff runs on an idle transport session that only has background tasks, but does when blockingWorkCount > 0', async () => {
+    const rec = {
+      name: 'deck_proj_handoff_bg_only',
+      projectName: 'proj',
+      role: 'brain',
+      agentType: 'claude-code-sdk',
+      runtimeType: 'transport' as const,
+      state: 'running' as const,
+      projectDir: '/proj',
+      sessionInstanceId: 'inst-bg-only-1',
+    };
+    const bgOnlyRuntime = {
+      sending: false,
+      pendingCount: 0,
+      backgroundWorkCount: 3,
+      getStatus: vi.fn(() => 'idle'),
+      getDiagnosticSnapshot: vi.fn(() => ({
+        sending: false,
+        activeDispatchCount: 0,
+        blockingWorkCount: 0,
+        backgroundWorkCount: 3,
+        status: 'idle',
+      })),
+      send: vi.fn(() => 'sent'),
+      cancel: vi.fn(),
+    };
+    getSessionMock.mockReturnValue(rec);
+    getTransportRuntimeMock.mockReturnValue(bgOnlyRuntime);
+
+    await handoffSessionConversation(rec as any, serverLink as any);
+
+    expect(emitMock).toHaveBeenCalledWith(
+      rec.name,
+      'assistant.text',
+      expect.objectContaining({ noticeCode: DAEMON_USER_NOTICE_CODE.CONVERSATION_HANDOFF_COMPLETED }),
+      expect.objectContaining({ source: 'daemon' }),
+    );
+    expect(emitMock).toHaveBeenCalledWith(rec.name, 'session.state', { state: 'idle' }, expect.objectContaining({ source: 'daemon' }));
+    expect(bgOnlyRuntime.send).not.toHaveBeenCalled();
+
+    // Foreground blockingWorkCount > 0 still auto-continues.
+    emitMock.mockClear();
+    const blockingRuntime = {
+      sending: false,
+      pendingCount: 0,
+      backgroundWorkCount: 1,
+      getStatus: vi.fn(() => 'idle'),
+      getDiagnosticSnapshot: vi.fn(() => ({
+        sending: false,
+        activeDispatchCount: 0,
+        blockingWorkCount: 1,
+        backgroundWorkCount: 1,
+        status: 'idle',
+      })),
+      send: vi.fn(() => 'sent'),
+      cancel: vi.fn(),
+    };
+    const freshBlockingRuntime = {
+      sending: false,
+      pendingCount: 0,
+      getStatus: vi.fn(() => 'idle'),
+      send: vi.fn(() => 'sent'),
+      cancel: vi.fn(),
+    };
+    getTransportRuntimeMock.mockReturnValue(blockingRuntime);
+    relaunchSessionWithSettingsMock.mockImplementationOnce(async () => {
+      getTransportRuntimeMock.mockReturnValue(freshBlockingRuntime);
+    });
+
+    await handoffSessionConversation(rec as any, serverLink as any);
+    expect(freshBlockingRuntime.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('awaits waitForPendingHandoffBuild before transport auto-continuation and aborts cleanly when pack is undefined', async () => {
+    const rec = {
+      name: 'deck_proj_handoff_build_gate',
+      projectName: 'proj',
+      role: 'brain',
+      agentType: 'codex-sdk',
+      runtimeType: 'transport' as const,
+      state: 'running' as const,
+      projectDir: '/proj',
+      sessionInstanceId: 'inst-build-gate-1',
+    };
+    const activeRuntime = {
+      sending: true,
+      pendingCount: 0,
+      getStatus: vi.fn(() => 'thinking'),
+      send: vi.fn(() => 'sent'),
+      cancel: vi.fn(),
+    };
+    const freshRuntime = {
+      sending: false,
+      pendingCount: 0,
+      getStatus: vi.fn(() => 'idle'),
+      send: vi.fn(() => 'sent'),
+      cancel: vi.fn(),
+    };
+    let resolvePack!: (value: { tracked: boolean; pack?: any }) => void;
+    waitForPendingHandoffBuildMock.mockImplementationOnce(
+      () => new Promise((resolve) => { resolvePack = resolve; }),
+    );
+    getSessionMock.mockReturnValue(rec);
+    getTransportRuntimeMock.mockReturnValue(activeRuntime);
+    relaunchSessionWithSettingsMock.mockImplementationOnce(async () => {
+      getTransportRuntimeMock.mockReturnValue(freshRuntime);
+    });
+
+    const handoffPromise = handoffSessionConversation(rec as any, serverLink as any);
+    await flushAsync();
+    expect(freshRuntime.send).not.toHaveBeenCalled();
+
+    resolvePack({
+      tracked: true,
+      pack: {
+        text: 'PACK_BODY',
+        sourceAgentType: 'codex-sdk',
+        sourceRuntimeType: 'transport',
+        cutoff: { epoch: 1, seq: 1, ts: 100 },
+        createdAt: 100,
+        tokenCount: 10,
+      },
+    });
+    await handoffPromise;
+    expect(freshRuntime.send).toHaveBeenCalledTimes(1);
+
+    // When tracked handoff build produces no pack (timeout/error/empty), settle idle WITHOUT sending orphaned continuation.
+    emitMock.mockClear();
+    freshRuntime.send.mockClear();
+    getTransportRuntimeMock.mockReturnValue(activeRuntime);
+    relaunchSessionWithSettingsMock.mockImplementationOnce(async () => {
+      getTransportRuntimeMock.mockReturnValue(freshRuntime);
+    });
+    waitForPendingHandoffBuildMock.mockResolvedValueOnce({ tracked: true, pack: undefined });
+
+    await handoffSessionConversation(rec as any, serverLink as any);
+    expect(freshRuntime.send).not.toHaveBeenCalled();
+    expect(emitMock).not.toHaveBeenCalledWith(rec.name, 'user.message', expect.anything(), expect.anything());
+    expect(emitMock).toHaveBeenCalledWith(rec.name, 'session.state', { state: 'idle' }, expect.objectContaining({ source: 'daemon' }));
+  });
+
+  it('auto-continues active process session /handoff in one merged turn and aborts safely when pack is missing', async () => {
+    const pack = {
+      text: 'PROCESS_HANDOFF_BODY',
+      sourceAgentType: 'claude-code',
+      sourceRuntimeType: 'process' as const,
+      cutoff: { epoch: 1, seq: 3, ts: 12345 },
+      createdAt: 12345,
+      tokenCount: 25,
+    };
     const procRec = {
       name: 'deck_proj_proc_busy',
       projectName: 'proj',
@@ -769,19 +932,35 @@ describe('process session /clear handling', () => {
       projectDir: '/proj',
       sessionInstanceId: 'inst-proc-busy',
     };
+    const postRelaunchRec = {
+      ...procRec,
+      state: 'idle' as const,
+      crossVendorHandoff: { pending: pack },
+    };
     getSessionMock.mockReturnValue(procRec);
     const callOrder: string[] = [];
-    waitForPendingProcessHandoffInjectionMock.mockImplementationOnce(async () => {
+    relaunchSessionWithSettingsMock.mockImplementationOnce(async () => {
+      getSessionMock.mockReturnValue(postRelaunchRec);
+    });
+    waitForPendingHandoffBuildMock.mockImplementation(async () => {
+      callOrder.push('wait_handoff_build');
+      return { tracked: true, pack };
+    });
+    waitForPendingProcessHandoffInjectionMock.mockImplementation(async () => {
       callOrder.push('wait_handoff_injection');
     });
     sendKeysDelayedEnterMock.mockImplementationOnce(async () => {
       callOrder.push('send_keys');
+    });
+    markProcessHandoffPackConsumedMock.mockImplementationOnce(() => {
+      callOrder.push('mark_consumed');
     });
 
     handleWebCommand({ type: 'session.send', session: procRec.name, text: '/handoff', commandId: 'cmd-proc-busy' }, serverLink as any);
     await flushAsync();
     await flushAsync();
 
+    expect(runWithDeferredProcessHandoffDeliveryMock).toHaveBeenCalledWith(procRec.name, expect.any(Function));
     expect(relaunchSessionWithSettingsMock).toHaveBeenCalledWith(
       expect.objectContaining({ name: procRec.name }),
       { fresh: true, handoff: true },
@@ -801,15 +980,47 @@ describe('process session /clear handling', () => {
         [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: CHAT_MESSAGE_ORIGINS.SYSTEM,
       }),
     );
+    expect(sendKeysDelayedEnterMock).toHaveBeenCalledTimes(1);
     expect(sendKeysDelayedEnterMock).toHaveBeenCalledWith(
       procRec.name,
-      'Continue the interrupted work from the handoff context above.',
+      '[claude-code handoff — 12345]\nPROCESS_HANDOFF_BODY\n\nContinue the interrupted work from the handoff context above.',
       expect.objectContaining({ verbatim: true }),
     );
-    expect(callOrder).toEqual(['wait_handoff_injection', 'send_keys']);
+    expect(markProcessHandoffPackConsumedMock).toHaveBeenCalledWith(
+      procRec.name,
+      pack.cutoff,
+      'claude-code',
+      'inst-proc-busy',
+    );
+    expect(callOrder).toEqual([
+      'wait_handoff_build',
+      'wait_handoff_injection',
+      'wait_handoff_build',
+      'wait_handoff_injection',
+      'send_keys',
+      'mark_consumed',
+    ]);
+    waitForPendingHandoffBuildMock.mockReset().mockResolvedValue({ tracked: false });
+    waitForPendingProcessHandoffInjectionMock.mockReset().mockResolvedValue(undefined);
+
+    // Missing pending pack on process continuation settles idle cleanly without uncontexted Continue prompt.
+    emitMock.mockClear();
+    sendKeysDelayedEnterMock.mockClear();
+    markProcessHandoffPackConsumedMock.mockClear();
+    getSessionMock.mockReturnValue(procRec);
+    relaunchSessionWithSettingsMock.mockImplementationOnce(async () => {
+      getSessionMock.mockReturnValue({ ...procRec, state: 'idle' as const, crossVendorHandoff: undefined });
+    });
+    waitForPendingHandoffBuildMock.mockResolvedValueOnce({ tracked: true, pack });
+
+    await handoffSessionConversation(procRec as any, serverLink as any);
+    expect(sendKeysDelayedEnterMock).not.toHaveBeenCalled();
+    expect(markProcessHandoffPackConsumedMock).not.toHaveBeenCalled();
+    expect(emitMock).not.toHaveBeenCalledWith(procRec.name, 'user.message', expect.anything());
+    expect(emitMock).toHaveBeenCalledWith(procRec.name, 'session.state', { state: 'idle' }, expect.objectContaining({ source: 'daemon' }));
   });
 
-  it('settles idle without throwing when active /handoff auto-continuation dispatch fails, and skips on /stop or superseded owner', async () => {
+  it('settles idle without throwing when active /handoff auto-continuation dispatch fails, and skips notice/continuation on /stop or superseded owner', async () => {
     const rec = {
       name: 'deck_proj_handoff_fail_safe',
       projectName: 'proj',
@@ -822,6 +1033,12 @@ describe('process session /clear handling', () => {
     };
 
     // Case 1: New runtime missing or send throws -> warning logged + settles idle cleanly.
+    const oldActiveRuntime = {
+      sending: true,
+      getStatus: vi.fn(() => 'streaming'),
+      send: vi.fn(() => 'sent'),
+      cancel: vi.fn(),
+    };
     const brokenRuntime = {
       sending: false,
       getStatus: vi.fn(() => 'idle'),
@@ -829,7 +1046,10 @@ describe('process session /clear handling', () => {
       cancel: vi.fn(),
     };
     getSessionMock.mockReturnValue(rec);
-    getTransportRuntimeMock.mockReturnValue(brokenRuntime);
+    getTransportRuntimeMock.mockReturnValue(oldActiveRuntime);
+    relaunchSessionWithSettingsMock.mockImplementationOnce(async () => {
+      getTransportRuntimeMock.mockReturnValue(brokenRuntime);
+    });
 
     await handoffSessionConversation(rec as any, serverLink as any);
     expect(emitMock).toHaveBeenCalledWith(
@@ -840,27 +1060,77 @@ describe('process session /clear handling', () => {
     );
     expect(emitMock).toHaveBeenCalledWith(rec.name, 'session.state', { state: 'idle' }, expect.objectContaining({ source: 'daemon' }));
 
-    // Case 2: /stop (stopSessionNow) during busy /handoff relaunch -> settles idle WITHOUT sending continuation.
+    // Case 2a: /stop via session.send ('/stop') during busy /handoff relaunch -> NO completion notice, NO continuation, settles idle.
     emitMock.mockClear();
     const freshAfterStop = { sending: false, getStatus: vi.fn(() => 'idle'), send: vi.fn(), cancel: vi.fn() };
     let resolveStopRelaunch!: () => void;
     relaunchSessionWithSettingsMock.mockImplementationOnce(
       () => new Promise<void>((resolve) => { resolveStopRelaunch = resolve; }),
     );
-    getTransportRuntimeMock.mockReturnValue(freshAfterStop);
-    const stopRace = handoffSessionConversation(rec as any, serverLink as any);
+    getTransportRuntimeMock.mockReturnValue(oldActiveRuntime);
+    const stopSendRace = handoffSessionConversation(rec as any, serverLink as any);
     await flushAsync();
-    stopSessionNow(rec.name);
+    getTransportRuntimeMock.mockReturnValue(freshAfterStop);
+    handleWebCommand({ type: 'session.send', session: rec.name, text: '/stop', commandId: 'cmd-stop-mid-handoff' }, serverLink as any);
     resolveStopRelaunch();
-    await stopRace;
+    await stopSendRace;
 
-    expect(emitMock).toHaveBeenCalledWith(
+    expect(emitMock).not.toHaveBeenCalledWith(
       rec.name,
       'assistant.text',
       expect.objectContaining({ noticeCode: DAEMON_USER_NOTICE_CODE.CONVERSATION_HANDOFF_COMPLETED }),
-      expect.objectContaining({ source: 'daemon' }),
+      expect.anything(),
     );
     expect(emitMock).toHaveBeenCalledWith(rec.name, 'session.state', { state: 'idle' }, expect.objectContaining({ source: 'daemon' }));
+    expect(freshAfterStop.send).not.toHaveBeenCalled();
+
+    // Case 2b: /stop via session.cancel during busy /handoff relaunch with stopped state -> NO completion notice, NO continuation, preserves stopped state.
+    emitMock.mockClear();
+    freshAfterStop.send.mockClear();
+    let resolveCancelRelaunch!: () => void;
+    relaunchSessionWithSettingsMock.mockImplementationOnce(
+      () => new Promise<void>((resolve) => { resolveCancelRelaunch = resolve; }),
+    );
+    getSessionMock.mockReturnValue(rec);
+    getTransportRuntimeMock.mockReturnValue(oldActiveRuntime);
+    const cancelRace = handoffSessionConversation(rec as any, serverLink as any);
+    await flushAsync();
+    getTransportRuntimeMock.mockReturnValue(freshAfterStop);
+    handleWebCommand({ type: 'session.cancel', session: rec.name, commandId: 'cmd-cancel-mid-handoff' }, serverLink as any);
+    getSessionMock.mockReturnValue({ ...rec, state: 'stopped' as const });
+    resolveCancelRelaunch();
+    await cancelRace;
+
+    expect(emitMock).not.toHaveBeenCalledWith(
+      rec.name,
+      'assistant.text',
+      expect.objectContaining({ noticeCode: DAEMON_USER_NOTICE_CODE.CONVERSATION_HANDOFF_COMPLETED }),
+      expect.anything(),
+    );
+    expect(emitMock).toHaveBeenCalledWith(rec.name, 'session.state', { state: 'stopped' }, expect.objectContaining({ source: 'daemon' }));
+    expect(freshAfterStop.send).not.toHaveBeenCalled();
+
+    // Case 2c: stopSessionNow during relaunch -> NO completion notice, NO continuation.
+    emitMock.mockClear();
+    freshAfterStop.send.mockClear();
+    let resolveDirectStopRelaunch!: () => void;
+    relaunchSessionWithSettingsMock.mockImplementationOnce(
+      () => new Promise<void>((resolve) => { resolveDirectStopRelaunch = resolve; }),
+    );
+    getSessionMock.mockReturnValue(rec);
+    getTransportRuntimeMock.mockReturnValue(oldActiveRuntime);
+    const directStopRace = handoffSessionConversation(rec as any, serverLink as any);
+    await flushAsync();
+    getTransportRuntimeMock.mockReturnValue(freshAfterStop);
+    stopSessionNow(rec.name);
+    resolveDirectStopRelaunch();
+    await directStopRace;
+    expect(emitMock).not.toHaveBeenCalledWith(
+      rec.name,
+      'assistant.text',
+      expect.objectContaining({ noticeCode: DAEMON_USER_NOTICE_CODE.CONVERSATION_HANDOFF_COMPLETED }),
+      expect.anything(),
+    );
     expect(freshAfterStop.send).not.toHaveBeenCalled();
 
     // Case 3: Ownership change during busy /handoff -> zero notice/idle/continuation on replacement owner.

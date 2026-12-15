@@ -43,6 +43,7 @@ import {
   type SessionModelSwitchResult,
   type SessionThinkingSwitchResult,
 } from '../../shared/session-model-control.js';
+import * as sessionManagerMod from '../agent/session-manager.js';
 import {
   startProject,
   stopProject,
@@ -55,6 +56,14 @@ import {
   stopTransportRuntimeSession,
   type ProjectConfig,
 } from '../agent/session-manager.js';
+
+function getSessionManagerOptional<K extends keyof typeof sessionManagerMod>(
+  name: K,
+): (typeof sessionManagerMod)[K] | undefined {
+  return Object.keys(sessionManagerMod).includes(name as string)
+    ? sessionManagerMod[name]
+    : undefined;
+}
 import type { AppliedSessionRestartState } from '../../shared/session-restart-contract.js';
 import { buildTransportResumeLaunchOpts } from '../agent/transport-resume-opts.js';
 import { isTransportAgent, type AgentType } from '../agent/detect.js';
@@ -1713,36 +1722,40 @@ const HANDOFF_AUTO_CONTINUE_PROMPT = 'Continue the interrupted work from the han
 
 function isSessionActiveBeforeHandoff(record: SessionRecord): boolean {
   const liveRecord = getSession(record.name);
-  const states = [record.state, liveRecord?.state];
-  if (states.some((state) => isWorkingSessionState(state))) {
-    return true;
-  }
   const isTransport = (liveRecord?.runtimeType ?? record.runtimeType) === 'transport'
     || (typeof record.agentType === 'string' && isTransportAgent(record.agentType));
-  if (!isTransport) {
-    return false;
-  }
-  const runtime = getTransportRuntime(record.name);
-  if (!runtime) return false;
-  if (runtime.sending) return true;
-  if ((runtime.pendingCount ?? 0) > 0) return true;
-  if ((runtime.backgroundWorkCount ?? 0) > 0) return true;
-  const status = typeof runtime.getStatus === 'function' ? runtime.getStatus() : undefined;
-  if (isWorkingSessionState(status) || (typeof status === 'string' && TRANSPORT_IN_PROGRESS_STATUSES.has(status))) {
-    return true;
-  }
-  if (typeof runtime.getDiagnosticSnapshot === 'function') {
-    const diag = runtime.getDiagnosticSnapshot(Date.now(), { sampleBackgroundProgress: false });
-    if (
-      diag.sending
-      || diag.activeDispatchCount > 0
-      || diag.blockingWorkCount > 0
-      || isWorkingSessionState(diag.status)
-    ) {
-      return true;
+  if (isTransport) {
+    const runtime = getTransportRuntime(record.name);
+    if (runtime) {
+      if (runtime.sending) return true;
+      if ((runtime.pendingCount ?? 0) > 0) return true;
+      const status = typeof runtime.getStatus === 'function' ? runtime.getStatus() : undefined;
+      if (isWorkingSessionState(status) || (typeof status === 'string' && TRANSPORT_IN_PROGRESS_STATUSES.has(status))) {
+        return true;
+      }
+      if (typeof runtime.getDiagnosticSnapshot === 'function') {
+        const diag = runtime.getDiagnosticSnapshot(Date.now(), { sampleBackgroundProgress: false });
+        if (
+          diag.sending
+          || diag.activeDispatchCount > 0
+          || diag.blockingWorkCount > 0
+          || isWorkingSessionState(diag.status)
+        ) {
+          return true;
+        }
+        // Background tasks alone (blockingWorkCount === 0, status === 'idle')
+        // must never treat an idle session as an active foreground turn.
+        if (diag.status === 'idle') {
+          return false;
+        }
+      }
+      if (status === 'idle') {
+        return false;
+      }
     }
   }
-  return false;
+  const states = [record.state, liveRecord?.state];
+  return states.some((state) => isWorkingSessionState(state));
 }
 
 async function dispatchHandoffAutoContinuation(opts: {
@@ -1760,10 +1773,13 @@ async function dispatchHandoffAutoContinuation(opts: {
     if (!current || current.state === 'stopped') return false;
     return true;
   };
+  const settleTerminalStateIfOwnerCurrent = (): void => {
+    if (!isSessionResetOwnerCurrent(sessionName, expectedInstanceId, expectedResetToken)) return;
+    const terminalState = getSession(sessionName)?.state === 'stopped' ? 'stopped' : 'idle';
+    timelineEmitter.emit(sessionName, 'session.state', { state: terminalState }, { source: 'daemon', confidence: 'high' });
+  };
   if (!isStillValid()) {
-    if (isSessionResetOwnerCurrent(sessionName, expectedInstanceId, expectedResetToken)) {
-      timelineEmitter.emit(sessionName, 'session.state', { state: 'idle' }, { source: 'daemon', confidence: 'high' });
-    }
+    settleTerminalStateIfOwnerCurrent();
     return;
   }
   const liveRecord = getSession(sessionName)!;
@@ -1772,6 +1788,19 @@ async function dispatchHandoffAutoContinuation(opts: {
   const continueCommandId = `handoff-continue-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
   try {
+    const waitForBuild = getSessionManagerOptional('waitForPendingHandoffBuild');
+    if (typeof waitForBuild === 'function') {
+      const handoffBuild = await waitForBuild(sessionName);
+      if (!isStillValid()) {
+        settleTerminalStateIfOwnerCurrent();
+        return;
+      }
+      if (handoffBuild.tracked && !handoffBuild.pack) {
+        logger.warn({ sessionName }, 'Active /handoff pack build yielded no context; settling session idle without auto-continuation');
+        settleTerminalStateIfOwnerCurrent();
+        return;
+      }
+    }
     if (isTransport) {
       const runtime = getTransportRuntime(sessionName);
       if (!runtime) {
@@ -1794,35 +1823,38 @@ async function dispatchHandoffAutoContinuation(opts: {
         messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
       });
     } else {
-      const sm = await import('../agent/session-manager.js');
-      if (typeof sm.waitForPendingProcessHandoffInjection === 'function') {
-        await sm.waitForPendingProcessHandoffInjection(sessionName);
+      const waitForInjection = getSessionManagerOptional('waitForPendingProcessHandoffInjection');
+      if (typeof waitForInjection === 'function') {
+        await waitForInjection(sessionName);
       }
       if (!isStillValid()) {
-        if (isSessionResetOwnerCurrent(sessionName, expectedInstanceId, expectedResetToken)) {
-          timelineEmitter.emit(sessionName, 'session.state', { state: 'idle' }, { source: 'daemon', confidence: 'high' });
-        }
+        settleTerminalStateIfOwnerCurrent();
         return;
       }
       const outcome = await sendProcessSessionMessageForAutomation(sessionName, HANDOFF_AUTO_CONTINUE_PROMPT, {
         commandId: continueCommandId,
         ackAlreadySent: true,
         verbatim: true,
+        suppressTimeline: true,
+        consumePendingHandoff: true,
+        requirePendingHandoff: true,
         beforeTyping: () => isStillValid(),
-        userMessageMetadata: {
-          allowDuplicate: true,
-          messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
+        onTyped: () => {
+          timelineEmitter.emit(sessionName, 'user.message', {
+            text: HANDOFF_AUTO_CONTINUE_PROMPT,
+            commandId: continueCommandId,
+            allowDuplicate: true,
+            [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: CHAT_MESSAGE_ORIGINS.SYSTEM,
+          });
         },
       });
-      if (outcome === 'aborted' && isSessionResetOwnerCurrent(sessionName, expectedInstanceId, expectedResetToken)) {
-        timelineEmitter.emit(sessionName, 'session.state', { state: 'idle' }, { source: 'daemon', confidence: 'high' });
+      if (outcome === 'aborted') {
+        settleTerminalStateIfOwnerCurrent();
       }
     }
   } catch (err) {
     logger.warn({ sessionName, err }, 'Auto-continuation after active /handoff failed; settling session idle');
-    if (isSessionResetOwnerCurrent(sessionName, expectedInstanceId, expectedResetToken)) {
-      timelineEmitter.emit(sessionName, 'session.state', { state: 'idle' }, { source: 'daemon', confidence: 'high' });
-    }
+    settleTerminalStateIfOwnerCurrent();
   } finally {
     if (serverLink && isSessionResetOwnerCurrent(sessionName, expectedInstanceId, expectedResetToken)) {
       await syncSessionMetadataAfterChange(sessionName, serverLink);
@@ -1923,11 +1955,28 @@ export async function handoffSessionConversation(
   const wasBusy = isSessionActiveBeforeHandoff(record);
   await runSerializedSessionReset(sessionName, record, async (currentRecord) => {
     clearResend(sessionName);
-    await relaunchSessionWithSettings(currentRecord, { fresh: true, handoff: true });
+    const runWithDeferred = getSessionManagerOptional('runWithDeferredProcessHandoffDelivery');
+    if (typeof runWithDeferred === 'function') {
+      await runWithDeferred(sessionName, async () => {
+        await relaunchSessionWithSettings(currentRecord, { fresh: true, handoff: true });
+      });
+    } else {
+      await relaunchSessionWithSettings(currentRecord, { fresh: true, handoff: true });
+    }
   }, token);
   const stoppedDuringRelaunch = (sessionHandoffStopGenerations.get(sessionName) ?? 0) !== stopGeneration
     || getSession(sessionName)?.state === 'stopped';
-  const shouldAutoContinue = wasBusy && !stoppedDuringRelaunch;
+  if (stoppedDuringRelaunch) {
+    if (isSessionResetOwnerCurrent(sessionName, record.sessionInstanceId, token)) {
+      const terminalState = getSession(sessionName)?.state === 'stopped' ? 'stopped' : 'idle';
+      timelineEmitter.emit(sessionName, 'session.state', { state: terminalState }, { source: 'daemon', confidence: 'high' });
+      if (serverLink) {
+        await syncSessionMetadataAfterChange(sessionName, serverLink);
+      }
+    }
+    return;
+  }
+  const shouldAutoContinue = wasBusy;
   const finalized = await finalizeConversationReset(sessionName, serverLink, record.sessionInstanceId, token, {
     noticeCode: DAEMON_USER_NOTICE_CODE.CONVERSATION_HANDOFF_COMPLETED,
     noticeFallbackText: 'New conversation handed off.',
@@ -7491,6 +7540,10 @@ async function sendProcessSessionMessage(
     suppressTimeline?: boolean;
     /** Command mode: deliver `finalText` byte-for-byte (no sandbox rewrite, memory recall or preamble). */
     verbatim?: boolean;
+    /** Whether to merge and consume any persisted crossVendorHandoff.pending pack on this turn. */
+    consumePendingHandoff?: boolean;
+    /** Abort without typing when no pending handoff pack is available inside the delivery lock. */
+    requirePendingHandoff?: boolean;
     /** Trusted daemon-owned metadata for automation surfaces such as P2P.
      * Values are projected only to the local user.message event. */
     userMessageMetadata?: Readonly<{
@@ -7567,11 +7620,27 @@ async function sendProcessSessionMessage(
   }
 
   const agentMessagePreamble = options?.agentMessagePreamble?.trim();
-  const isControlOrBangTurn = isVerbatim
-    || isSlashControlCommandText(finalText.trim())
-    || finalText.trimStart().startsWith('!');
+  const isSlashOrBang = isSlashControlCommandText(finalText.trim()) || finalText.trimStart().startsWith('!');
+  const isControlOrBangTurn = isVerbatim || isSlashOrBang;
   if (agentMessagePreamble && !isControlOrBangTurn) {
     sendText = `${agentMessagePreamble}\n\n${sendText}`;
+  }
+  const wantsPendingHandoff = !isShellLike
+    && !isSlashOrBang
+    && (options?.consumePendingHandoff ?? !isVerbatim);
+  if (wantsPendingHandoff) {
+    try {
+      const waitForBuild = getSessionManagerOptional('waitForPendingHandoffBuild');
+      if (typeof waitForBuild === 'function') {
+        await waitForBuild(sessionName);
+      }
+      const waitForInjection = getSessionManagerOptional('waitForPendingProcessHandoffInjection');
+      if (typeof waitForInjection === 'function') {
+        await waitForInjection(sessionName);
+      }
+    } catch {
+      // Non-fatal in isolated mock suites.
+    }
   }
 
   // ── Step 3: Serialize only the actual stdin write ──────────────────────────
@@ -7580,22 +7649,61 @@ async function sendProcessSessionMessage(
   await deliveryTurn.waitForTurn();
   const release = await getMutex(sessionName).acquire();
   try {
-    const liveAgentType = getSession(sessionName)?.agentType ?? agentType;
+    const liveRecord = getSession(sessionName);
+    const liveAgentType = liveRecord?.agentType ?? agentType;
     const liveIsVerbatim = Boolean(options?.verbatim || isShellLikeAgentType(liveAgentType));
     if (options?.beforeTyping && !options.beforeTyping()) {
       rollbackSummarySyncReservation(memoryContext.summaryReservation);
       return false;
     }
-    if (options?.beforeTyping && !options.beforeTyping()) {
+    const shouldMergePendingHandoff = !isShellLikeAgentType(liveAgentType)
+      && !isSlashOrBang
+      && (options?.consumePendingHandoff ?? !liveIsVerbatim);
+    const pendingHandoff = shouldMergePendingHandoff ? liveRecord?.crossVendorHandoff?.pending : undefined;
+    if (options?.requirePendingHandoff && !pendingHandoff) {
       rollbackSummarySyncReservation(memoryContext.summaryReservation);
       return false;
     }
+    const handoffOwnerInstanceId = liveRecord?.sessionInstanceId;
+    const textToDeliver = pendingHandoff
+      ? `[${pendingHandoff.sourceAgentType} handoff — ${pendingHandoff.cutoff.ts}]\n${pendingHandoff.text}\n\n${sendText}`
+      : sendText;
     let ptyWriteStarted = false;
     try {
       options?.onBeforePtyWrite?.();
-      await sendShellAwareCommand(sessionName, sendText, liveAgentType, liveIsVerbatim, () => {
+      await sendShellAwareCommand(sessionName, textToDeliver, liveAgentType, liveIsVerbatim, () => {
         ptyWriteStarted = true;
       });
+      if (pendingHandoff) {
+        try {
+          const markConsumed = getSessionManagerOptional('markProcessHandoffPackConsumed');
+          if (typeof markConsumed === 'function') {
+            markConsumed(sessionName, pendingHandoff.cutoff, liveAgentType, handoffOwnerInstanceId);
+          } else {
+            const latest = getSession(sessionName);
+            const state = latest?.crossVendorHandoff;
+            if (
+              latest
+              && (!handoffOwnerInstanceId || latest.sessionInstanceId === handoffOwnerInstanceId)
+              && state?.pending
+              && state.pending.cutoff.epoch === pendingHandoff.cutoff.epoch
+              && state.pending.cutoff.seq === pendingHandoff.cutoff.seq
+            ) {
+              upsertSession({
+                ...latest,
+                crossVendorHandoff: {
+                  ...state,
+                  pending: undefined,
+                  cutoffs: { ...(state.cutoffs ?? {}), [liveAgentType]: pendingHandoff.cutoff },
+                },
+                updatedAt: Date.now(),
+              });
+            }
+          }
+        } catch {
+          // Best-effort post-write pending cleanup.
+        }
+      }
       options?.onTyped?.();
     } catch (sendErr) {
       if (!ptyWriteStarted) {
@@ -7725,6 +7833,10 @@ export async function sendProcessSessionMessageForAutomation(
     suppressTimeline?: boolean;
     /** Command mode (shared/send-command-mode.ts): no memory recall, sandbox path rewrite or preamble. */
     verbatim?: boolean;
+    /** Merge and consume persisted crossVendorHandoff.pending on this turn. */
+    consumePendingHandoff?: boolean;
+    /** Abort before typing if no pending handoff pack is available. */
+    requirePendingHandoff?: boolean;
     /** The text reached the terminal (an idle edge after this ends the turn it started). */
     onTyped?: () => void;
     /** Durable pre-write claim inside the mutex before typing PTY bytes. */
@@ -7754,6 +7866,8 @@ export async function sendProcessSessionMessageForAutomation(
     ...(options?.commandId ? { commandId: options.commandId } : {}),
     ...(options?.ackAlreadySent ? { ackAlreadySent: true } : {}),
     ...(options?.verbatim ? { verbatim: true } : {}),
+    ...(options?.consumePendingHandoff ? { consumePendingHandoff: true } : {}),
+    ...(options?.requirePendingHandoff ? { requirePendingHandoff: true } : {}),
     ...(options?.suppressTimeline ? { suppressTimeline: true } : {}),
     ...(options?.onTyped ? { onTyped: options.onTyped } : {}),
     ...(options?.onBeforePtyWrite ? { onBeforePtyWrite: options.onBeforePtyWrite } : {}),

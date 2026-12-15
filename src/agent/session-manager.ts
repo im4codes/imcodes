@@ -1838,6 +1838,11 @@ async function teardownSessionRuntime(record: SessionRecord): Promise<void> {
 
 const crossVendorHandoffLaunchGenerations = new Map<string, number>();
 const pendingProcessHandoffInjections = new Map<string, Promise<void>>();
+const deferredProcessHandoffSessions = new Map<string, number>();
+const pendingHandoffBuilds = new Map<
+  string,
+  Promise<{ tracked: true; pack?: import('../../shared/cross-vendor-handoff.js').CrossVendorHandoffPack }>
+>();
 
 /** Wait for any in-flight background process handoff injection before appending a follow-up turn. */
 export async function waitForPendingProcessHandoffInjection(sessionName: string): Promise<void> {
@@ -1847,7 +1852,76 @@ export async function waitForPendingProcessHandoffInjection(sessionName: string)
   }
 }
 
+/**
+ * Run an explicit `/handoff` relaunch with deferred process handoff delivery so
+ * process runtimes never submit an extra Enter turn via background `writePrivate`,
+ * merging the persisted `crossVendorHandoff.pending` pack into the single
+ * continuation or next ordinary user turn instead.
+ */
+export async function runWithDeferredProcessHandoffDelivery<T>(
+  sessionName: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const prev = deferredProcessHandoffSessions.get(sessionName) ?? 0;
+  deferredProcessHandoffSessions.set(sessionName, prev + 1);
+  try {
+    return await fn();
+  } finally {
+    const cur = deferredProcessHandoffSessions.get(sessionName) ?? 1;
+    if (cur <= 1) deferredProcessHandoffSessions.delete(sessionName);
+    else deferredProcessHandoffSessions.set(sessionName, cur - 1);
+  }
+}
+
+/**
+ * Wait for any in-flight tracked cross-vendor/handoff pack build triggered by the
+ * latest relaunch of `sessionName`. Returns `{ tracked: false }` when no tracked
+ * build was recorded for this session.
+ */
+export async function waitForPendingHandoffBuild(sessionName: string): Promise<{
+  tracked: boolean;
+  pack?: import('../../shared/cross-vendor-handoff.js').CrossVendorHandoffPack;
+}> {
+  const entry = pendingHandoffBuilds.get(sessionName);
+  if (!entry) return { tracked: false };
+  try {
+    return await entry;
+  } catch {
+    return { tracked: true, pack: undefined };
+  }
+}
+
+/** Mark a deferred process handoff pack as consumed only after PTY delivery succeeds. */
+export function markProcessHandoffPackConsumed(
+  sessionName: string,
+  expectedCutoff: CrossVendorHandoffCutoff,
+  targetAgentType: string,
+  expectedInstanceId?: string,
+): void {
+  const current = getSession(sessionName);
+  if (!current) return;
+  if (expectedInstanceId && current.sessionInstanceId !== expectedInstanceId) return;
+  const state = current.crossVendorHandoff ?? {};
+  if (
+    state.pending
+    && state.pending.cutoff.epoch === expectedCutoff.epoch
+    && state.pending.cutoff.seq === expectedCutoff.seq
+  ) {
+    upsertSession({
+      ...current,
+      crossVendorHandoff: {
+        ...state,
+        pending: undefined,
+        cutoffs: { ...(state.cutoffs ?? {}), [targetAgentType]: expectedCutoff },
+      },
+      updatedAt: Date.now(),
+    });
+    incrementCounter('handoff.injected', { runtime: RUNTIME_TYPES.PROCESS });
+  }
+}
+
 function advanceCrossVendorHandoffLaunchGeneration(sessionName: string): number {
+  pendingHandoffBuilds.delete(sessionName);
   const next = (crossVendorHandoffLaunchGenerations.get(sessionName) ?? 0) + 1;
   crossVendorHandoffLaunchGenerations.set(sessionName, next);
   return next;
@@ -1887,6 +1961,7 @@ export async function relaunchSessionWithSettings(
   options?: { deadlineAt?: number; preserveRestoreBackoffOnFailure?: boolean; beforeLaunchCommit?: () => boolean },
 ): Promise<void> {
   assertBeforeRestartDeadline(options?.deadlineAt);
+  const deferProcessHandoffDelivery = (deferredProcessHandoffSessions.get(record.name) ?? 0) > 0;
   const launchGeneration = advanceCrossVendorHandoffLaunchGeneration(record.name);
   const existedAtStart = Boolean(getSession(record.name));
   const isGenerationCurrent = (): boolean => crossVendorHandoffLaunchGenerations.get(record.name) === launchGeneration;
@@ -2065,8 +2140,11 @@ export async function relaunchSessionWithSettings(
       if (!pack || handoffConsumed || !checkCurrent()) return undefined;
       resolvedPack = pack;
       persistPendingHandoffPack(pack, checkCurrent);
+      rt.setPendingHandoff(pack);
       return pack;
     });
+    const trackedBuild = guardedPromise.then((pack) => ({ tracked: true as const, pack }));
+    pendingHandoffBuilds.set(record.name, trackedBuild);
     rt.setPendingHandoffConsumedHandler(() => {
       if (!checkCurrent()) return;
       handoffConsumed = true;
@@ -2075,10 +2153,6 @@ export async function relaunchSessionWithSettings(
       if (pending) markHandoffConsumed(pending, checkCurrent);
     });
     rt.setPendingHandoffReady(guardedPromise, effectiveHandoffConfig.providerWaitMs);
-    void guardedPromise.then((pack) => {
-      if (!pack || handoffConsumed || !checkCurrent()) return;
-      rt.setPendingHandoff(pack);
-    });
   };
 
   try {
@@ -2177,6 +2251,10 @@ export async function relaunchSessionWithSettings(
     }
     return true;
   };
+  if (forceHandoff && !wantsHandoff && isCurrentLaunch()) {
+    pendingHandoffBuilds.set(record.name, Promise.resolve({ tracked: true as const, pack: undefined }));
+    return;
+  }
   if (handoffPromise && isCurrentLaunch() && !handoffConsumed) {
     if (targetRuntimeType === RUNTIME_TYPES.TRANSPORT) {
       // If launchTransportSession already committed & prepared this runtime before
@@ -2191,29 +2269,33 @@ export async function relaunchSessionWithSettings(
       persistPendingHandoffPack(pack, isCurrentLaunch);
       return pack;
     });
-    const injectionPromise = guardedProcessPromise.then(async (pack) => {
-      if (!pack || handoffConsumed || !isCurrentLaunch()) return;
-      try {
-        const { prepareProcessSessionPrivateWriter, runWithProcessSessionSendLock } = await import('../daemon/command-handler.js');
-        let injected = false;
-        await runWithProcessSessionSendLock(record.name, async () => {
-          const current = getSession(record.name);
-          if (handoffConsumed || !isCurrentLaunch() || isShellLikeTarget || isShellLikeAgentType(current?.agentType)) return;
-          const writePrivate = await prepareProcessSessionPrivateWriter(record.name);
-          writePrivate(pack.text);
-          injected = true;
-        });
-        if (injected) markHandoffConsumed(pack, isCurrentLaunch);
-      } catch (err) {
-        logger.debug({ err, session: record.name }, 'cross-vendor process handoff injection failed');
-        incrementCounter('handoff.injection_failed', { runtime: targetRuntimeType });
-      }
-    }).finally(() => {
-      if (pendingProcessHandoffInjections.get(record.name) === injectionPromise) {
-        pendingProcessHandoffInjections.delete(record.name);
-      }
-    });
-    pendingProcessHandoffInjections.set(record.name, injectionPromise);
+    const trackedProcessBuild = guardedProcessPromise.then((pack) => ({ tracked: true as const, pack }));
+    pendingHandoffBuilds.set(record.name, trackedProcessBuild);
+    if (!deferProcessHandoffDelivery) {
+      const injectionPromise = guardedProcessPromise.then(async (pack) => {
+        if (!pack || handoffConsumed || !isCurrentLaunch()) return;
+        try {
+          const { prepareProcessSessionPrivateWriter, runWithProcessSessionSendLock } = await import('../daemon/command-handler.js');
+          let injected = false;
+          await runWithProcessSessionSendLock(record.name, async () => {
+            const current = getSession(record.name);
+            if (handoffConsumed || !isCurrentLaunch() || isShellLikeTarget || isShellLikeAgentType(current?.agentType)) return;
+            const writePrivate = await prepareProcessSessionPrivateWriter(record.name);
+            writePrivate(pack.text);
+            injected = true;
+          });
+          if (injected) markHandoffConsumed(pack, isCurrentLaunch);
+        } catch (err) {
+          logger.debug({ err, session: record.name }, 'cross-vendor process handoff injection failed');
+          incrementCounter('handoff.injection_failed', { runtime: targetRuntimeType });
+        }
+      }).finally(() => {
+        if (pendingProcessHandoffInjections.get(record.name) === injectionPromise) {
+          pendingProcessHandoffInjections.delete(record.name);
+        }
+      });
+      pendingProcessHandoffInjections.set(record.name, injectionPromise);
+    }
   }
 }
 

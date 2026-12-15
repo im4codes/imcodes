@@ -28,6 +28,7 @@ const timelineReadPreferredMock = vi.hoisted(() => vi.fn(async () => []));
 const timelineReadCompletedTextTailMock = vi.hoisted(() => vi.fn(async () => []));
 const writePrivateInputMock = vi.hoisted(() => vi.fn());
 const preparePrivateInputWriterMock = vi.hoisted(() => vi.fn(async () => writePrivateInputMock));
+const sendKeysDelayedEnterMock = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
 const getDshPresetTransportConfigMock = vi.hoisted(() => vi.fn(async () => ({
   env: { ANTHROPIC_MODEL: 'MiniMax-M3' },
   llm: {
@@ -258,7 +259,7 @@ vi.mock('../../src/daemon/timeline-store.js', () => ({
 vi.mock('../../src/agent/tmux.js', () => ({
   listSessions: vi.fn().mockResolvedValue([]),
   newSession: vi.fn().mockResolvedValue(undefined), killSession: vi.fn().mockResolvedValue(undefined), sessionExists: vi.fn(), isPaneAlive: vi.fn(), respawnPane: vi.fn(),
-  sendKeys: vi.fn(), sendKey: vi.fn(), capturePane: vi.fn(), showBuffer: vi.fn(), getPaneId: vi.fn().mockResolvedValue(undefined), getPaneCwd: vi.fn().mockResolvedValue('/tmp'), getPaneStartCommand: vi.fn().mockResolvedValue(''), cleanupOrphanFifos: vi.fn(),
+  sendKeys: vi.fn(), sendKeysDelayedEnter: sendKeysDelayedEnterMock, sendKey: vi.fn(), capturePane: vi.fn(), showBuffer: vi.fn(), getPaneId: vi.fn().mockResolvedValue(undefined), getPaneCwd: vi.fn().mockResolvedValue('/tmp'), getPaneStartCommand: vi.fn().mockResolvedValue(''), cleanupOrphanFifos: vi.fn(),
   preparePrivateInputWriter: preparePrivateInputWriterMock,
   BACKEND: 'tmux',
 }));
@@ -309,7 +310,7 @@ import { PROVIDER_ERROR_CODES, type ProviderError } from '../../src/agent/transp
 import { clearAllResend, enqueueResend, getResendCount, getResendEntries } from '../../src/daemon/transport-resend-queue.js';
 import { getTransportQueueStore, resetTransportQueueStoreForTests } from '../../src/daemon/transport-queue-store.js';
 import { appendTransportEvent, replayTransportHistory } from '../../src/daemon/transport-history.js';
-import { clearTransportConversation } from '../../src/daemon/command-handler.js';
+import { clearTransportConversation, handoffSessionConversation, handleWebCommand } from '../../src/daemon/command-handler.js';
 import { countTokensAsync } from '../../src/context/tokenizer.js';
 import { TIMELINE_SUPPRESS_PUSH_FIELD } from '../../shared/push-notifications.js';
 import {
@@ -608,6 +609,7 @@ describe('sdk transport session restore', () => {
     timelineReadCompletedTextTailMock.mockResolvedValue([]);
     writePrivateInputMock.mockClear();
     preparePrivateInputWriterMock.mockClear();
+    sendKeysDelayedEnterMock.mockReset().mockResolvedValue(undefined);
     setSessionEventCallback(() => {});
     setSessionPersistCallback(async () => {});
   });
@@ -3567,6 +3569,202 @@ describe('sdk transport session restore', () => {
     expect(preparePrivateInputWriterMock).toHaveBeenCalledWith(name);
     expect(writePrivateInputMock).toHaveBeenCalledWith(expect.stringContaining('PROCESS_HANDOFF_TASK'));
     expect(writePrivateInputMock).toHaveBeenCalledWith(expect.stringContaining('PROCESS_HANDOFF_FACT'));
+  });
+
+  it('defers process handoff delivery during explicit /handoff: idle emits zero PTY writes and merges on next user turn; active sends one merged Enter turn; failed PTY write preserves pending pack', async () => {
+    const name = 'deck_handoff_deferred_process_brain';
+    const baseRecord = {
+      name,
+      projectName: 'handoffdeferredproc',
+      role: 'brain',
+      agentType: 'claude-code',
+      runtimeType: 'process' as const,
+      projectDir: '/tmp/handoff-deferred-proc',
+      state: 'idle' as const,
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      ccSessionId: 'cc-old-deferred',
+      sessionInstanceId: 'inst-deferred-1',
+    };
+    mocks.store.set(name, { ...baseRecord });
+    timelineReadPreferredMock.mockResolvedValue([{
+      eventId: 'ev-def-2',
+      sessionId: name,
+      ts: 200,
+      seq: 2,
+      epoch: 1,
+      source: 'daemon',
+      confidence: 'high',
+      type: 'assistant.text',
+      payload: { text: 'DEFERRED_HANDOFF_FACT', streaming: false },
+    } as any]);
+    timelineReadCompletedTextTailMock.mockResolvedValue([
+      {
+        eventId: 'ev-def-1',
+        sessionId: name,
+        ts: 100,
+        seq: 1,
+        epoch: 1,
+        source: 'daemon',
+        confidence: 'high',
+        type: 'user.message',
+        payload: { text: 'DEFERRED_HANDOFF_TASK' },
+      },
+      {
+        eventId: 'ev-def-2',
+        sessionId: name,
+        ts: 200,
+        seq: 2,
+        epoch: 1,
+        source: 'daemon',
+        confidence: 'high',
+        type: 'assistant.text',
+        payload: { text: 'DEFERRED_HANDOFF_FACT', streaming: false },
+      },
+    ] as any);
+
+    // 1) Idle explicit /handoff: zero writePrivate, zero sendKeysDelayedEnter, pack stays in pending.
+    await handoffSessionConversation(mocks.store.get(name) as any);
+    await vi.waitFor(() => {
+      expect(mocks.store.get(name)?.crossVendorHandoff?.pending?.text).toContain('DEFERRED_HANDOFF_TASK');
+    }, { timeout: 15_000, interval: 10 });
+    expect(writePrivateInputMock).not.toHaveBeenCalled();
+    expect(sendKeysDelayedEnterMock).not.toHaveBeenCalled();
+
+    // 2) Failed PTY delivery must keep crossVendorHandoff.pending intact for retry.
+    const fakeServerLink = { send: vi.fn(), sendBinary: vi.fn(), sendTimelineEvent: vi.fn(), daemonVersion: '0.1.0' } as any;
+    sendKeysDelayedEnterMock.mockRejectedValueOnce(new Error('tmux pane busy'));
+    handleWebCommand({ type: 'session.send', session: name, text: 'First user follow-up', commandId: 'cmd-def-fail' }, fakeServerLink);
+    await vi.waitFor(() => {
+      expect(sendKeysDelayedEnterMock).toHaveBeenCalledTimes(1);
+    }, { timeout: 15_000, interval: 10 });
+    await flush();
+    expect(mocks.store.get(name)?.crossVendorHandoff?.pending?.text).toContain('DEFERRED_HANDOFF_TASK');
+
+    // 3) Next successful user turn merges handoff + user message into ONE Enter call and consumes pending.
+    sendKeysDelayedEnterMock.mockClear();
+    sendKeysDelayedEnterMock.mockResolvedValueOnce(undefined);
+    handleWebCommand({ type: 'session.send', session: name, text: 'First user follow-up', commandId: 'cmd-def-ok' }, fakeServerLink);
+    await vi.waitFor(() => {
+      expect(sendKeysDelayedEnterMock).toHaveBeenCalledTimes(1);
+    }, { timeout: 15_000, interval: 10 });
+    const mergedUserText = String(sendKeysDelayedEnterMock.mock.calls[0]?.[1] ?? '');
+    expect(mergedUserText).toContain('[claude-code handoff — 200]');
+    expect(mergedUserText).toContain('DEFERRED_HANDOFF_TASK');
+    expect(mergedUserText).toContain('DEFERRED_HANDOFF_FACT');
+    expect(mergedUserText).toContain('First user follow-up');
+    await vi.waitFor(() => {
+      expect(mocks.store.get(name)?.crossVendorHandoff?.pending).toBeUndefined();
+    }, { timeout: 15_000, interval: 10 });
+
+    // 4) Active/busy explicit /handoff merges handoff + continuation into ONE Enter call (never writePrivate).
+    writePrivateInputMock.mockClear();
+    sendKeysDelayedEnterMock.mockClear();
+    mocks.store.set(name, {
+      ...(mocks.store.get(name) ?? baseRecord),
+      state: 'running',
+      sessionInstanceId: 'inst-deferred-2',
+    });
+    await handoffSessionConversation(mocks.store.get(name) as any, fakeServerLink);
+    await vi.waitFor(() => {
+      expect(sendKeysDelayedEnterMock).toHaveBeenCalledTimes(1);
+    }, { timeout: 15_000, interval: 10 });
+    expect(writePrivateInputMock).not.toHaveBeenCalled();
+    const mergedContinueText = String(sendKeysDelayedEnterMock.mock.calls[0]?.[1] ?? '');
+    expect(mergedContinueText).toContain('[claude-code handoff — 200]');
+    expect(mergedContinueText).toContain('DEFERRED_HANDOFF_FACT');
+    expect(mergedContinueText).toContain('Continue the interrupted work from the handoff context above.');
+    await vi.waitFor(() => {
+      expect(mocks.store.get(name)?.crossVendorHandoff?.pending).toBeUndefined();
+    }, { timeout: 15_000, interval: 10 });
+  });
+
+  it('awaits slow handoff pack build past providerWaitMs on active transport /handoff so continuation carries full handoff context', async () => {
+    const name = 'deck_handoff_slow_pack_transport_brain';
+    const record = {
+      name,
+      projectName: 'handoffslowtransport',
+      role: 'brain',
+      agentType: 'codex-sdk',
+      projectDir: '/tmp/handoff-slow-transport',
+      state: 'running',
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      runtimeType: 'transport',
+      providerId: 'codex-sdk',
+      providerSessionId: 'route-cx-slow-handoff',
+      codexSessionId: 'codex-thread-slow-handoff',
+      sessionInstanceId: 'inst-slow-tx-1',
+      crossVendorHandoff: {
+        config: {
+          enabled: true,
+          providerWaitMs: 15,
+          timeoutMs: 2500,
+        },
+      },
+    };
+    mocks.store.set(name, record);
+    timelineReadPreferredMock.mockResolvedValue([{
+      eventId: 'ev-slow-cutoff',
+      sessionId: name,
+      ts: 300,
+      seq: 1,
+      epoch: 1,
+      source: 'daemon',
+      confidence: 'high',
+      type: 'user.message',
+      payload: { text: 'SLOW_PACK_CRITICAL_CONTEXT' },
+    } as any]);
+    // Resolve slower than providerWaitMs (15ms) but within timeoutMs (2500ms).
+    timelineReadCompletedTextTailMock.mockImplementation(
+      () => new Promise((resolve) => {
+        setTimeout(() => {
+          resolve([{
+            eventId: 'ev-slow-1',
+            sessionId: name,
+            ts: 300,
+            seq: 1,
+            epoch: 1,
+            source: 'daemon',
+            confidence: 'high',
+            type: 'user.message',
+            payload: { text: 'SLOW_PACK_CRITICAL_CONTEXT' },
+          }]);
+        }, 65);
+      }),
+    );
+
+    await connectProvider('codex-sdk', {});
+    await restoreTransportSessions('codex-sdk', { sessionName: name });
+    const preHandoffRuntime = getTransportRuntime(name) as unknown as { setStatus?: (s: string) => void } | undefined;
+    preHandoffRuntime?.setStatus?.('thinking');
+    mocks.store.set(name, {
+      ...(mocks.store.get(name) ?? record),
+      state: 'running',
+      sessionInstanceId: 'inst-slow-tx-1',
+      crossVendorHandoff: {
+        config: {
+          enabled: true,
+          providerWaitMs: 15,
+          timeoutMs: 2500,
+        },
+      },
+    });
+    mocks.codexRuns.length = 0;
+
+    await handoffSessionConversation(mocks.store.get(name) as any);
+    await vi.waitFor(() => {
+      const run = codexRunForSession(name, 'start');
+      expect(run?.input).toContain('Continue the interrupted work from the handoff context above.');
+    }, { timeout: 15_000, interval: 10 });
+
+    const run = codexRunForSession(name, 'start');
+    expect(run?.input).toContain('SLOW_PACK_CRITICAL_CONTEXT');
+    expect(run?.input).toContain('Continue the interrupted work from the handoff context above.');
   });
 
   it('invalidates an in-flight /handoff pack on clearTransportConversation and never resurrects it on later restore', async () => {
