@@ -227,8 +227,10 @@ export function usesVisitScopedChoice(input: { phone: boolean; scopeSessionId?: 
 }
 
 /**
- * Collapsed or not. A phone sub-session: closed unless the user opened it during this visit. Everything else: the stored
- * server-wide flag if there is one, else desktop open / phone main chat closed (as before).
+ * Collapsed or not. When `hasActiveTasks === false` (no running / non-terminal tasks), the panel defaults to closed
+ * regardless of stored desktop choice, unless the user manually opened it while idle (`manualOpenWhileIdle`).
+ * Otherwise: a phone sub-session or split visit is closed unless opened during this visit; everything else uses the
+ * stored server-wide flag if present, else desktop open / mobile closed.
  */
 export function resolveTaskPairPanelCollapsed(input: {
   choice: boolean | undefined;
@@ -236,7 +238,12 @@ export function resolveTaskPairPanelCollapsed(input: {
   phone: boolean;
   scopeSessionId?: string | null;
   collapsedVisitKey?: string | null;
+  hasActiveTasks?: boolean;
+  manualOpenWhileIdle?: boolean;
 }): boolean {
+  if (input.hasActiveTasks === false) {
+    return !input.manualOpenWhileIdle;
+  }
   if (input.choice !== undefined) return input.choice;
   if (usesVisitScopedChoice(input)) return true;
   return input.mobile;

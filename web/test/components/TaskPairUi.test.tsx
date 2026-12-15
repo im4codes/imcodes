@@ -17,6 +17,7 @@ vi.mock('react-i18next', () => ({
 import { TaskPairEventChip } from '../../src/components/TaskPairEventChip.js';
 import { TaskPairBrief } from '../../src/components/TaskPairBrief.js';
 import { TaskPairStatusPanel, TaskPairStatusPanelHost, collapsedStorageKey, isAppliedReworkTimelineEvent, resolveTaskPairReworkCount } from '../../src/components/TaskPairStatusPanel.js';
+import { resetTaskPairPanelMemoryForTests } from '../../src/task-pair-panel-state.js';
 import { resolveOrderedTaskPairRows } from '../../src/task-pair-panel-order.js';
 import { parseTaskPairNotification } from '@shared/task-pair-notification.js';
 import { TASK_PAIR_DEFAULT_MAX_CONCURRENCY } from '@shared/task-pair.js';
@@ -838,11 +839,15 @@ describe('TaskPairStatusPanel', () => {
       ['done', 'done'],
     ]);
 
-    // Stale blocked/needs_input flags on terminal rows never inflate active counts, and panel starts with Recent collapsed
+    // Stale blocked/needs_input flags on terminal rows never inflate active counts; panel mounts collapsed with 0 active tasks and opens manually with Recent collapsed
     (window as Window & { __imcodesTaskPairSnapshot?: unknown }).__imcodesTaskPairSnapshot = { ...snapshot, serverId: 'terminal-flags' };
     try {
       const { container } = render(<TaskPairStatusPanel events={[]} serverId="terminal-flags" />);
-      expect(container.querySelector('.task-pair-status-panel')).toBeTruthy();
+      const panel = container.querySelector('.task-pair-status-panel')!;
+      expect(panel).toBeTruthy();
+      expect(panel.classList.contains('is-collapsed')).toBe(true);
+      fireEvent.click(container.querySelector('.task-pair-status-toggle') as HTMLElement);
+      expect(panel.classList.contains('is-collapsed')).toBe(false);
       expect(container.querySelector('.task-pair-chip--awaiting_brain_decision')?.textContent).toContain('(0)');
       const recentDetails = container.querySelector('details.task-pair-status-group-recent') as HTMLDetailsElement | null;
       expect(recentDetails).toBeTruthy();
@@ -1237,7 +1242,7 @@ describe('TaskPairStatusPanel', () => {
     vi.useFakeTimers();
     vi.setSystemTime(20_000);
     try {
-      render(<TaskPairStatusPanel events={[{
+      const { container } = render(<TaskPairStatusPanel events={[{
         eventId: 'stale-rework', type: 'task_pair.event', ts: 10_000,
         payload: { taskId: 'terminal-1', title: 'Finished pair', toStatus: 'rework', round: 1 },
       }] as never} />);
@@ -1245,6 +1250,8 @@ describe('TaskPairStatusPanel', () => {
         tasks: [{ taskId: 'terminal-1', title: 'Finished pair', updatedAt: 15_000, pair: { status: 'done', createdAt: 5_000, startedAt: 6_000, updatedAt: 15_000 } }],
         assignments: [],
       } }));
+      await waitFor(() => expect(container.querySelector('.task-pair-status-panel')?.classList.contains('is-collapsed')).toBe(true));
+      fireEvent.click(container.querySelector('.task-pair-status-toggle') as HTMLElement);
       await waitFor(() => expect(document.querySelector('[data-status="done"]')).toBeTruthy());
       const meta = document.querySelector('[data-status="done"] .task-pair-status-row-meta')!;
       const before = meta.textContent;
@@ -1257,7 +1264,7 @@ describe('TaskPairStatusPanel', () => {
   });
 
   it('applies a live authoritative DONE snapshot over the prior row without waiting for chat history', async () => {
-    render(<TaskPairStatusPanel events={[]} />);
+    const { container } = render(<TaskPairStatusPanel events={[]} />);
     window.dispatchEvent(new CustomEvent('supervision:task-pairs', { detail: {
       tasks: [{ taskId: 'live-done', title: 'Live finish', updatedAt: 10_000, pair: { status: 'rework', createdAt: 1_000, startedAt: 2_000, updatedAt: 10_000 } }],
       assignments: [],
@@ -1267,6 +1274,8 @@ describe('TaskPairStatusPanel', () => {
       tasks: [{ taskId: 'live-done', title: 'Live finish', updatedAt: 12_000, pair: { status: 'done', createdAt: 1_000, startedAt: 2_000, updatedAt: 12_000 } }],
       assignments: [],
     } }));
+    await waitFor(() => expect(container.querySelector('.task-pair-status-panel')?.classList.contains('is-collapsed')).toBe(true));
+    fireEvent.click(container.querySelector('.task-pair-status-toggle') as HTMLElement);
     await waitFor(() => {
       expect(document.querySelector('[data-status="done"]')).toBeTruthy();
       expect(document.querySelector('[data-status="rework"]')).toBeNull();
@@ -1274,11 +1283,13 @@ describe('TaskPairStatusPanel', () => {
   });
 
   it('ignores an out-of-order non-terminal full snapshot after a terminal row', async () => {
-    render(<TaskPairStatusPanel events={[]} />);
+    const { container } = render(<TaskPairStatusPanel events={[]} />);
     window.dispatchEvent(new CustomEvent('supervision:task-pairs', { detail: {
       tasks: [{ taskId: 'ordered-snapshot', title: 'Ordered snapshot', updatedAt: 100, pair: { status: 'done', createdAt: 10, startedAt: 20, updatedAt: 100 } }],
       assignments: [],
     } }));
+    await waitFor(() => expect(container.querySelector('.task-pair-status-panel')?.classList.contains('is-collapsed')).toBe(true));
+    fireEvent.click(container.querySelector('.task-pair-status-toggle') as HTMLElement);
     await waitFor(() => expect(document.querySelector('[data-status="done"]')).toBeTruthy());
     window.dispatchEvent(new CustomEvent('supervision:task-pairs', { detail: {
       tasks: [{ taskId: 'ordered-snapshot', title: 'Ordered snapshot', updatedAt: 90, pair: { status: 'rework', createdAt: 10, startedAt: 20, updatedAt: 90 } }],
@@ -1291,7 +1302,7 @@ describe('TaskPairStatusPanel', () => {
   });
 
   it('replaces a stale row when reconnect resync delivers the authoritative snapshot', async () => {
-    render(<TaskPairStatusPanel events={[{
+    const { container } = render(<TaskPairStatusPanel events={[{
       eventId: 'stale', type: 'task_pair.event', ts: Date.now(),
       payload: { taskId: 'resync-1', title: 'Resync pair', toStatus: 'rework' },
     }] as never} />);
@@ -1299,6 +1310,8 @@ describe('TaskPairStatusPanel', () => {
       tasks: [{ taskId: 'resync-1', title: 'Resync pair', updatedAt: 100, pair: { status: 'done', createdAt: 10, startedAt: 20, updatedAt: 100 } }],
       assignments: [],
     } }));
+    await waitFor(() => expect(container.querySelector('.task-pair-status-panel')?.classList.contains('is-collapsed')).toBe(true));
+    fireEvent.click(container.querySelector('.task-pair-status-toggle') as HTMLElement);
     await waitFor(() => expect(document.querySelector('[data-status="done"]')).toBeTruthy());
     expect(document.querySelector('[data-status="rework"]')).toBeNull();
   });
@@ -1537,6 +1550,9 @@ describe('TaskPairStatusPanel', () => {
         eventId: `badge-${toStatus}`, type: 'task_pair.event', ts: Date.now(),
         payload: { taskId: `B-${toStatus}`, title: 'Badge task', toStatus, executor: 'deck_sub_b' },
       }] as never} />);
+      if (container.querySelector('.task-pair-status-panel')?.classList.contains('is-collapsed')) {
+        fireEvent.click(container.querySelector('.task-pair-status-toggle') as HTMLElement);
+      }
       const row = container.querySelector('.task-pair-status-row')!;
       expect(row.classList.contains(`task-pair-chip--${toStatus}`), toStatus).toBe(true);
       const badge = row.querySelector('.task-pair-status-badge')!;
@@ -3730,9 +3746,11 @@ describe('SupervisionTaskPairSnapshotBridge warm-cache recovery', () => {
         'recent-desc-5', 'recent-desc-4', 'recent-desc-3', 'recent-desc-2', 'recent-desc-1',
       ]);
 
-      // 0 active tasks + 25 completed tasks -> panel mounts with <details> recent group collapsed by default and count (20)
+      // 0 active tasks + 25 completed tasks -> panel mounts collapsed by default; after manual expand, <details> recent group stays collapsed with count (20)
       (window as Window & { __imcodesTaskPairSnapshot?: unknown }).__imcodesTaskPairSnapshot = descSnapshot;
       const { container } = render(<TaskPairStatusPanel events={[]} serverId="recent-20" />);
+      expect(container.querySelector('.task-pair-status-panel')?.classList.contains('is-collapsed')).toBe(true);
+      fireEvent.click(container.querySelector('.task-pair-status-toggle') as HTMLElement);
       const recentGroup = container.querySelector('details.task-pair-status-group-recent') as HTMLDetailsElement | null;
       expect(recentGroup).toBeTruthy();
       expect(recentGroup!.open).toBe(false);
@@ -3863,6 +3881,11 @@ describe('SupervisionTaskPairSnapshotBridge warm-cache recovery', () => {
         url: 'http://localhost:3000/api/server/srv-panel/task-pairs/row-active/close',
         body: { action: 'cancel' },
       });
+      await waitFor(() => {
+        expect(container.querySelector('.task-pair-status-panel')?.classList.contains('is-collapsed')).toBe(true);
+      });
+      // Re-open manually after last active task auto-collapsed to verify cancelled row & disabled cancel action
+      fireEvent.click(container.querySelector('.task-pair-status-toggle') as HTMLElement);
       await waitFor(() => {
         const updatedRow = container.querySelector('.task-pair-status-row[data-task-id="row-active"]');
         expect(updatedRow?.getAttribute('data-status')).toBe('cancelled');
@@ -4591,5 +4614,170 @@ describe('SupervisionTaskPairSnapshotBridge warm-cache recovery', () => {
     expect(css).toMatch(/\.task-pair-card-overview:has\(>\s*\.task-pair-card-overview-note\.is-ai-summary\)\s*\{[^}]*flex-wrap:\s*wrap;[^}]*overflow:\s*visible;/s);
     expect(css).toMatch(/\.task-pair-card-overview-note\.is-ai-summary\s*\{[^}]*max-width:\s*100%;[^}]*white-space:\s*normal;[^}]*overflow:\s*visible;[^}]*text-overflow:\s*clip;/s);
     expect(css).toMatch(/\.task-pair-card-overview-note\s*\{[^}]*max-width:\s*260px;[^}]*white-space:\s*nowrap;/s);
+  });
+
+  it('mounts collapsed when idle even with stale desktop open preference, and supports manual toggle without locking or polluting storage', async () => {
+    localStorage.clear();
+    resetTaskPairPanelMemoryForTests();
+    localStorage.setItem('imcodes.task-pair-status-panel.collapsed:idle-srv:desktop', '0');
+
+    const idleEvents = [
+      { eventId: 'd1', type: 'task_pair.event', ts: 1000, payload: { taskId: 't-done', title: 'Done task', toStatus: 'done', executor: 'deck_sub_1' } },
+      { eventId: 'd2', type: 'task_pair.event', ts: 1100, payload: { taskId: 't-cancel', title: 'Cancelled task', toStatus: 'cancelled', executor: 'deck_sub_1' } },
+    ] as never[];
+
+    const { container, rerender } = render(<TaskPairStatusPanel events={idleEvents} serverId="idle-srv" />);
+    const panel = () => container.querySelector('.task-pair-status-panel')!;
+    const toggle = () => container.querySelector('.task-pair-status-toggle') as HTMLElement;
+
+    expect(panel().classList.contains('is-collapsed')).toBe(true);
+
+    // User manually opens while idle -> opens immediately and stays open across additional terminal updates
+    fireEvent.click(toggle());
+    expect(panel().classList.contains('is-collapsed')).toBe(false);
+
+    rerender(<TaskPairStatusPanel
+      events={[
+        ...idleEvents,
+        { eventId: 'd3', type: 'task_pair.event', ts: 1200, payload: { taskId: 't-done-2', title: 'Another done', toStatus: 'done', executor: 'deck_sub_1' } },
+      ] as never}
+      serverId="idle-srv"
+    />);
+    expect(panel().classList.contains('is-collapsed')).toBe(false);
+
+    // User manually closes while idle -> closes without polluting stored active preference
+    fireEvent.click(toggle());
+    expect(panel().classList.contains('is-collapsed')).toBe(true);
+    expect(localStorage.getItem('imcodes.task-pair-status-panel.collapsed:idle-srv:desktop')).toBe('0');
+
+    // Switching scope resets manualOpenWhileIdle
+    fireEvent.click(toggle());
+    expect(panel().classList.contains('is-collapsed')).toBe(false);
+    rerender(<TaskPairStatusPanel events={idleEvents} serverId="idle-srv-2" />);
+    expect(panel().classList.contains('is-collapsed')).toBe(true);
+  });
+
+  it('auto-collapses once when the last active task ends, stays open when manually re-opened, and auto-collapses again after a new task completes', async () => {
+    localStorage.clear();
+    resetTaskPairPanelMemoryForTests();
+
+    const t1Active = { eventId: 'e1-w', type: 'task_pair.event', ts: 1000, payload: { taskId: 't1', title: 'Task 1', toStatus: 'working', executor: 'deck_sub_1' } };
+    const t2Active = { eventId: 'e2-w', type: 'task_pair.event', ts: 1100, payload: { taskId: 't2', title: 'Task 2', toStatus: 'in_audit', executor: 'deck_sub_2' } };
+    const t1Done = { eventId: 'e1-d', type: 'task_pair.event', ts: 1200, payload: { taskId: 't1', title: 'Task 1', toStatus: 'done', executor: 'deck_sub_1' } };
+    const t2Done = { eventId: 'e2-d', type: 'task_pair.event', ts: 1300, payload: { taskId: 't2', title: 'Task 2', toStatus: 'done', executor: 'deck_sub_2' } };
+    const t3Active = { eventId: 'e3-w', type: 'task_pair.event', ts: 1400, payload: { taskId: 't3', title: 'Task 3', toStatus: 'working', executor: 'deck_sub_1' } };
+    const t3Done = { eventId: 'e3-d', type: 'task_pair.event', ts: 1500, payload: { taskId: 't3', title: 'Task 3', toStatus: 'cancelled', executor: 'deck_sub_1' } };
+    const t4Active = { eventId: 'e4-w', type: 'task_pair.event', ts: 1600, payload: { taskId: 't4', title: 'Task 4', toStatus: 'working', executor: 'deck_sub_1' } };
+
+    const { container, rerender } = render(<TaskPairStatusPanel events={[t1Active, t2Active] as never} serverId="loop-srv" />);
+    const panel = () => container.querySelector('.task-pair-status-panel')!;
+    const toggle = () => container.querySelector('.task-pair-status-toggle') as HTMLElement;
+
+    expect(panel().classList.contains('is-collapsed')).toBe(false);
+
+    // 1 of 2 tasks ends -> still 1 active -> MUST stay open
+    rerender(<TaskPairStatusPanel events={[t1Active, t2Active, t1Done] as never} serverId="loop-srv" />);
+    expect(panel().classList.contains('is-collapsed')).toBe(false);
+
+    // Last active task ends -> auto-collapses once without writing collapsed=1 to localStorage
+    rerender(<TaskPairStatusPanel events={[t1Active, t2Active, t1Done, t2Done] as never} serverId="loop-srv" />);
+    expect(panel().classList.contains('is-collapsed')).toBe(true);
+    expect(localStorage.getItem('imcodes.task-pair-status-panel.collapsed:loop-srv:desktop')).toBeNull();
+
+    // User manually re-opens -> MUST open immediately and stay open
+    fireEvent.click(toggle());
+    expect(panel().classList.contains('is-collapsed')).toBe(false);
+
+    // New task t3 arrives while user has it open -> stays open; then t3 finishes -> auto-collapses again
+    rerender(<TaskPairStatusPanel events={[t1Active, t2Active, t1Done, t2Done, t3Active] as never} serverId="loop-srv" />);
+    expect(panel().classList.contains('is-collapsed')).toBe(false);
+    rerender(<TaskPairStatusPanel events={[t1Active, t2Active, t1Done, t2Done, t3Active, t3Done] as never} serverId="loop-srv" />);
+    expect(panel().classList.contains('is-collapsed')).toBe(true);
+
+    // New task t4 starts while auto-collapsed -> desktop re-expands automatically because stored preference was not polluted
+    rerender(<TaskPairStatusPanel events={[t1Active, t2Active, t1Done, t2Done, t3Active, t3Done, t4Active] as never} serverId="loop-srv" />);
+    expect(panel().classList.contains('is-collapsed')).toBe(false);
+  });
+
+  it('auto-collapses scoped, narrowScoped, and context-menu states cleanly and recovers when a terminal transition rolls back to active', async () => {
+    localStorage.clear();
+    resetTaskPairPanelMemoryForTests();
+
+    const scopedDoneOtherWorking = [
+      { eventId: 's1', type: 'task_pair.event', ts: 1000, payload: { taskId: 'scoped-done', title: 'Scoped done', toStatus: 'done', executor: 'deck_sub_scoped' } },
+      { eventId: 's2', type: 'task_pair.event', ts: 1100, payload: { taskId: 'other-work', title: 'Other work', toStatus: 'working', executor: 'deck_sub_other' } },
+    ] as never[];
+
+    // Scoped panel ignores active tasks in unrelated sessions and starts collapsed
+    const scopedView = render(<TaskPairStatusPanel events={scopedDoneOtherWorking} serverId="scope-srv" scopeSessionId="deck_sub_scoped" />);
+    expect(scopedView.container.querySelector('.task-pair-status-panel')?.classList.contains('is-collapsed')).toBe(true);
+    scopedView.unmount();
+
+    // Narrow scoped overlay (< 680px): user opens overlay while active, last active task ends -> auto-collapses overlay and clears context menu
+    const pane = document.createElement('div');
+    pane.className = 'chat-main';
+    Object.defineProperty(pane, 'clientWidth', { configurable: true, value: 480 });
+    const titlebar = document.createElement('div');
+    pane.appendChild(titlebar);
+    document.body.appendChild(pane);
+
+    const activeSnapshot = {
+      serverId: 'narrow-srv',
+      tasks: [{ taskId: 'n1', title: 'Narrow active', pair: { status: 'working', executor: 'deck_sub_narrow', auditor: 'none' } }],
+      assignments: [],
+    };
+    const doneSnapshot = {
+      serverId: 'narrow-srv',
+      tasks: [{ taskId: 'n1', title: 'Narrow active', pair: { status: 'done', executor: 'deck_sub_narrow', auditor: 'none' } }],
+      assignments: [],
+    };
+
+    try {
+      (window as Window & { __imcodesTaskPairSnapshot?: unknown }).__imcodesTaskPairSnapshot = activeSnapshot;
+      const { container } = render(
+        <TaskPairStatusPanel events={[]} serverId="narrow-srv" scopeSessionId="deck_sub_narrow" mobileAnchor={titlebar} />,
+        { container: pane },
+      );
+      await waitFor(() => expect(container.querySelector('.task-pair-status-panel')?.classList.contains('is-collapsed')).toBe(true));
+
+      // User opens narrow overlay and opens context menu
+      fireEvent.click(container.querySelector('.task-pair-status-toggle') as HTMLElement);
+      await waitFor(() => expect(container.querySelector('.task-pair-status-panel')?.classList.contains('is-overlay')).toBe(true));
+      const rowEl = container.querySelector('.task-pair-status-row[data-task-id="n1"]') as HTMLElement;
+      fireEvent.contextMenu(rowEl, { clientX: 80, clientY: 80 });
+      expect(screen.getByTestId('task-pair-panel-ctx-cancel-n1')).toBeTruthy();
+
+      // Last active task completes via snapshot -> overlay auto-collapses and context menu cleans up
+      act(() => {
+        window.dispatchEvent(new CustomEvent('supervision:task-pairs', { detail: doneSnapshot }));
+      });
+      await waitFor(() => {
+        expect(container.querySelector('.task-pair-status-panel')?.classList.contains('is-collapsed')).toBe(true);
+        expect(container.querySelector('.task-pair-status-panel')?.classList.contains('is-overlay')).toBe(false);
+        expect(screen.queryByTestId('task-pair-panel-ctx-cancel-n1')).toBeNull();
+      });
+
+      // User manually opens overlay while idle -> stays open
+      fireEvent.click(container.querySelector('.task-pair-status-toggle') as HTMLElement);
+      await waitFor(() => expect(container.querySelector('.task-pair-status-panel')?.classList.contains('is-overlay')).toBe(true));
+
+      // New active snapshot arrives while user kept narrow overlay open -> stays open without slamming shut
+      const nextActiveSnapshot = {
+        serverId: 'narrow-srv',
+        tasks: [
+          ...doneSnapshot.tasks,
+          { taskId: 'n2', title: 'Narrow active 2', pair: { status: 'working', executor: 'deck_sub_narrow', auditor: 'none' } },
+        ],
+        assignments: [],
+      };
+      act(() => {
+        window.dispatchEvent(new CustomEvent('supervision:task-pairs', { detail: nextActiveSnapshot }));
+      });
+      await waitFor(() => expect(container.querySelector('.task-pair-status-row[data-task-id="n2"]')?.getAttribute('data-status')).toBe('working'));
+      expect(container.querySelector('.task-pair-status-panel')?.classList.contains('is-collapsed')).toBe(false);
+    } finally {
+      delete (window as Window & { __imcodesTaskPairSnapshot?: unknown }).__imcodesTaskPairSnapshot;
+      pane.remove();
+    }
   });
 });

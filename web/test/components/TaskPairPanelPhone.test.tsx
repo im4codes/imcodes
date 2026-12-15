@@ -764,4 +764,51 @@ describe('everything that is not a phone sub-session is unchanged', () => {
       host.remove();
     }
   });
+
+  it('auto-collapses an opened phone sub-session panel when the last active task ends, stays manually openable, and keeps phone closed on subsequent new tasks', () => {
+    setDevice('phone');
+    const view = render(
+      <TaskPairStatusPanel
+        events={[pairEvent('t1', 'working', 'deck_sub_a')] as never[]}
+        serverId="srv-phone-loop"
+        scopeSessionId="deck_sub_a"
+      />,
+    );
+    const panel = () => view.container.querySelector('.task-pair-status-panel')!;
+    const tap = () => openIt(view.container);
+
+    // Phone sub-session starts closed; user taps to open while working
+    expect(panel().classList.contains('is-collapsed')).toBe(true);
+    tap();
+    expect(panel().classList.contains('is-collapsed')).toBe(false);
+
+    // Last active task completes -> auto-collapses once
+    view.rerender(
+      <TaskPairStatusPanel
+        events={[pairEvent('t1', 'working', 'deck_sub_a'), pairEvent('t1', 'done', 'deck_sub_a')] as never[]}
+        serverId="srv-phone-loop"
+        scopeSessionId="deck_sub_a"
+      />,
+    );
+    expect(panel().classList.contains('is-collapsed')).toBe(true);
+
+    // User manually re-opens while idle -> opens and stays open; closing again restores phone default closed when t2 starts
+    tap();
+    expect(panel().classList.contains('is-collapsed')).toBe(false);
+    tap();
+    expect(panel().classList.contains('is-collapsed')).toBe(true);
+
+    view.rerender(
+      <TaskPairStatusPanel
+        events={[
+          pairEvent('t1', 'working', 'deck_sub_a'),
+          pairEvent('t1', 'done', 'deck_sub_a'),
+          pairEvent('t2', 'working', 'deck_sub_a'),
+        ] as never[]}
+        serverId="srv-phone-loop"
+        scopeSessionId="deck_sub_a"
+      />,
+    );
+    expect(panel().classList.contains('is-collapsed')).toBe(true);
+  });
 });

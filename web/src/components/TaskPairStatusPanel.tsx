@@ -291,11 +291,15 @@ export function TaskPairStatusPanel({
   // titlebar strip without overwriting serverWideChoice, and overlay on click.
   const [narrowScoped, setNarrowScoped] = useState(false);
   const [narrowVisitChoice, setNarrowVisitChoice] = useState<boolean | undefined>(undefined);
+  const [manualOpenWhileIdle, setManualOpenWhileIdle] = useState(false);
   const prevNarrowRef = useRef(false);
   const panelRef = useRef<HTMLElement>(null);
   const toggleRef = useRef<HTMLElement | null>(null);
   const setToggleNode = useCallback((el: HTMLElement | null) => { toggleRef.current = el; }, []);
   const persistCollapsed = useCallback((next: boolean) => {
+    if (next) {
+      setManualOpenWhileIdle(false);
+    }
     if (narrowScoped) {
       setNarrowVisitChoice(next);
       return;
@@ -629,6 +633,36 @@ export function TaskPairStatusPanel({
       prewarmGlobalTaskRows(targets, proLocale, { isSnapshot: isInitial });
     }
   }, [proUnlocked, proLocale, allRows]);
+  const hasActiveTasks = hasActiveDurationRow;
+  const transitionScopeRef = useRef(scopeKey);
+  const prevHasActiveTasksRef = useRef(hasActiveTasks);
+  useLayoutEffect(() => {
+    if (transitionScopeRef.current !== scopeKey) {
+      transitionScopeRef.current = scopeKey;
+      prevHasActiveTasksRef.current = hasActiveTasks;
+      setManualOpenWhileIdle(false);
+      return;
+    }
+    const prev = prevHasActiveTasksRef.current;
+    if (prev === hasActiveTasks) return;
+    prevHasActiveTasksRef.current = hasActiveTasks;
+    if (prev && !hasActiveTasks) {
+      // Edge-triggered auto-collapse once when the last active task ends, without polluting desktop serverWideChoice.
+      setManualOpenWhileIdle(false);
+      setNarrowVisitChoice(undefined);
+      if (visitScoped) setChoice(undefined);
+      return;
+    }
+    if (!prev && hasActiveTasks && manualOpenWhileIdle) {
+      // Preserve a manual open initiated while idle when new work starts during the same visit.
+      if (narrowScoped) {
+        setNarrowVisitChoice(false);
+      } else {
+        setChoice(false);
+      }
+      setManualOpenWhileIdle(false);
+    }
+  }, [scopeKey, hasActiveTasks, manualOpenWhileIdle, narrowScoped, visitScoped]);
   // What is shown: the user's own choice if there is one, else the default (a phone sub-session: closed); too little room on a phone
   // inline sub-window shows the strip without touching the choice. On narrow mobile main chat (no scopeSessionId), expanding uses fullscreen
   // overlay so inline cramped measurement / --task-pair-panel-max-h must not collapse or clip it; on expanded mobile (>= 720px), main chat docks right in .chat-main.
@@ -636,7 +670,15 @@ export function TaskPairStatusPanel({
   const usesInlineMobileFit = isMobile && Boolean(scopeSessionId);
   const baseCollapsed = narrowScoped
     ? (narrowVisitChoice !== undefined ? narrowVisitChoice : true)
-    : resolveTaskPairPanelCollapsed({ choice, mobile: isMobile, phone, scopeSessionId, collapsedVisitKey });
+    : resolveTaskPairPanelCollapsed({
+        choice,
+        mobile: isMobile,
+        phone,
+        scopeSessionId,
+        collapsedVisitKey,
+        hasActiveTasks,
+        manualOpenWhileIdle,
+      });
   const collapsed = baseCollapsed || (usesInlineMobileFit && cramped);
   useEffect(() => {
     if ((!visible || collapsed || !hasRows) && (auditModalTarget || rowContextMenu)) {
@@ -805,7 +847,17 @@ export function TaskPairStatusPanel({
     applyTaskPairPanelFit(panel, setCramped);
   }, [usesInlineMobileFit, hasRows, collapsed, mobileAnchor]);
   if (!hasRows) return null;
-  const toggle = () => persistCollapsed(!collapsed);
+  const toggle = () => {
+    if (!hasActiveTasks) {
+      const nextOpen = collapsed;
+      setManualOpenWhileIdle(nextOpen);
+      if (narrowScoped) {
+        setNarrowVisitChoice(nextOpen ? false : true);
+      }
+      return;
+    }
+    persistCollapsed(!collapsed);
+  };
   const toggleWithKeyboard = (event: KeyboardEvent) => {
     if (event.key !== 'Enter' && event.key !== ' ') return;
     event.preventDefault();

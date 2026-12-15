@@ -91,6 +91,36 @@ describe('what the panel shows', () => {
     expect(usesVisitScopedChoice({ phone: true })).toBe(false);
     expect(usesVisitScopedChoice({ phone: true, scopeSessionId: '' })).toBe(false);
   });
+
+  it('collapses by default whenever hasActiveTasks is false regardless of stored desktop choice, unless manualOpenWhileIdle is true', () => {
+    for (const mobile of [false, true]) {
+      for (const phone of [false, true]) {
+        for (const choice of [undefined, false, true] as const) {
+          expect(resolveTaskPairPanelCollapsed({
+            choice,
+            mobile,
+            phone,
+            hasActiveTasks: false,
+            manualOpenWhileIdle: false,
+          })).toBe(true);
+          expect(resolveTaskPairPanelCollapsed({
+            choice,
+            mobile,
+            phone,
+            hasActiveTasks: false,
+            manualOpenWhileIdle: true,
+          })).toBe(false);
+        }
+      }
+    }
+    expect(resolveTaskPairPanelCollapsed({
+      choice: false,
+      mobile: false,
+      phone: false,
+      hasActiveTasks: true,
+      manualOpenWhileIdle: false,
+    })).toBe(false);
+  });
 });
 
 describe('the server-wide flag (main chat, desktop, tablet) is unchanged', () => {
