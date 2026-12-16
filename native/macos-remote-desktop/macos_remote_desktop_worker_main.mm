@@ -85,6 +85,7 @@
 #include "raw_frame_conversion.h"
 #include "worker_video_log.h"
 #include "video_toolbox_h264_encoder.h"
+#include "../remote-desktop-common/local_management_types.h"
 
 namespace {
 
@@ -463,10 +464,12 @@ class DisclosureSupervisor {
  public:
   bool Launch(std::uint64_t generation,
               std::uint32_t viewers,
-              std::uint32_t controllers) noexcept;
+              std::uint32_t controllers,
+              bool access_paused) noexcept;
   void Terminate() noexcept;
   void NotifyInputActivity() noexcept;
   [[nodiscard]] int descriptor() const noexcept { return stdout_read_; }
+  [[nodiscard]] bool is_running() const noexcept { return child_ > 0; }
 
   // Drains available bytes and applies every complete event line. Returns
   // false on EOF or overflow, which the caller must treat as a lost
@@ -475,6 +478,7 @@ class DisclosureSupervisor {
   bool EnsureVisible(std::uint64_t generation,
                      std::uint32_t viewers,
                      std::uint32_t controllers,
+                     bool access_paused,
                      macos::DisclosureAdmission* admission) noexcept;
 
  private:
@@ -483,9 +487,7 @@ class DisclosureSupervisor {
   pid_t child_ = -1;
   int stdout_read_ = -1;
   std::string buffer_;
-  std::uint64_t generation_ = 0;
-  std::uint32_t viewers_ = 0;
-  std::uint32_t controllers_ = 0;
+  macos::DisclosureLaunchTracker tracker_{};
   std::int64_t last_activity_signal_ms_ = 0;
 };
 
@@ -531,6 +533,17 @@ class DisclosureRoster {
     if (found == counts_.end())
       return false;
     found->second.connected = connected;
+    return PublishLocked();
+  }
+  bool SetAccessPaused(bool paused) {
+    std::lock_guard lock(mutex_);
+    if (access_paused_ == paused)
+      return true;
+    access_paused_ = paused;
+    // Preserve idle lifecycle (no window while no route is active); if a
+    // disclosure process is already running, relaunch it with the new state.
+    if (counts_.empty() || supervisor_ == nullptr || !supervisor_->is_running())
+      return true;
     return PublishLocked();
   }
   void Hide(const void* route) noexcept {
@@ -581,12 +594,13 @@ class DisclosureRoster {
     }
     return supervisor_ != nullptr && admission_ != nullptr &&
            supervisor_->EnsureVisible(generation_, viewers, controllers,
-                                      admission_);
+                                      access_paused_, admission_);
   }
 
   DisclosureSupervisor* supervisor_;
   macos::DisclosureAdmission* admission_;
   std::uint64_t generation_;
+  bool access_paused_ = false;
   std::mutex mutex_;
   std::map<const void*, RouteCount> counts_;
 };
@@ -1096,7 +1110,8 @@ bool DisclosureSupervisor::ResolveSibling(const char* file_name,
 
 bool DisclosureSupervisor::Launch(std::uint64_t generation,
                                   std::uint32_t viewers,
-                                  std::uint32_t controllers) noexcept {
+                                  std::uint32_t controllers,
+                                  bool access_paused) noexcept {
   std::string path;
   if (!ResolveSibling(kDisclosureFileName, &path))
     return false;
@@ -1107,17 +1122,15 @@ bool DisclosureSupervisor::Launch(std::uint64_t generation,
   if (::pipe(pipe_fds) != 0)
     return false;
 
-  const std::string generation_text = std::to_string(generation);
-  const std::string viewers_text = std::to_string(viewers);
-  const std::string controllers_text = std::to_string(controllers);
+  const macos::DisclosureLaunchSpec spec{
+      generation, viewers, controllers, access_paused};
+  std::vector<std::string> arg_storage =
+      macos::BuildDisclosureLaunchArgs(path, spec);
   std::vector<char*> argv;
-  argv.push_back(const_cast<char*>(path.c_str()));
-  argv.push_back(const_cast<char*>("--generation"));
-  argv.push_back(const_cast<char*>(generation_text.c_str()));
-  argv.push_back(const_cast<char*>("--viewers"));
-  argv.push_back(const_cast<char*>(viewers_text.c_str()));
-  argv.push_back(const_cast<char*>("--controllers"));
-  argv.push_back(const_cast<char*>(controllers_text.c_str()));
+  argv.reserve(arg_storage.size() + 1);
+  for (std::string& arg : arg_storage) {
+    argv.push_back(const_cast<char*>(arg.c_str()));
+  }
   argv.push_back(nullptr);
 
   posix_spawn_file_actions_t actions;
@@ -1144,9 +1157,8 @@ bool DisclosureSupervisor::Launch(std::uint64_t generation,
   }
   child_ = child;
   stdout_read_ = pipe_fds[0];
-  generation_ = generation;
-  viewers_ = viewers;
-  controllers_ = controllers;
+  tracker_.running = true;
+  tracker_.current = spec;
   return true;
 }
 
@@ -1162,9 +1174,7 @@ void DisclosureSupervisor::Terminate() noexcept {
     child_ = -1;
   }
   buffer_.clear();
-  generation_ = 0;
-  viewers_ = 0;
-  controllers_ = 0;
+  tracker_ = {};
   last_activity_signal_ms_ = 0;
 }
 
@@ -1215,18 +1225,19 @@ bool DisclosureSupervisor::EnsureVisible(
     std::uint64_t generation,
     std::uint32_t viewers,
     std::uint32_t controllers,
+    bool access_paused,
     macos::DisclosureAdmission* admission) noexcept {
   if (admission == nullptr || generation == 0 || controllers > viewers) {
     return false;
   }
-  if (child_ > 0 && generation_ == generation && viewers_ == viewers &&
-      controllers_ == controllers && admission->route_admissible()) {
+  if (tracker_.IsUpToDate(generation, viewers, controllers, access_paused,
+                          admission->route_admissible())) {
     return true;
   }
 
   Terminate();
   *admission = macos::DisclosureAdmission(generation);
-  if (!Launch(generation, viewers, controllers))
+  if (!Launch(generation, viewers, controllers, access_paused))
     return false;
 
   constexpr int kVisibleTimeoutMs = 5'000;
@@ -2816,7 +2827,17 @@ class SocketMessageSink final : public macos::HostCommandMessageSink {
 bool HandleHostCommand(const macos::HostCommandFrame& frame,
                        macos::HostCommandSessionSeam* session,
                        macos::DisclosureAdmission* disclosure,
+                       DisclosureRoster* roster,
                        WorkerSocketEmitter* emitter) {
+  bool access_paused = false;
+  if (macos::ParseLocalAccessStateCommand(
+          frame.command_json, rd::common::kLocalAccessStateType, &access_paused)) {
+    if (roster != nullptr && !roster->SetAccessPaused(access_paused)) {
+      std::cerr << "macos_remote_desktop_worker_disclosure_lost\n";
+      return false;
+    }
+    return true;
+  }
   DisclosureSeamAdapter disclosure_seam(disclosure);
   SocketMessageSink sink(emitter);
   Json::Value command;
@@ -3750,7 +3771,8 @@ int RunLaunchAgentSession(const macos::WorkerLaunchContext& context) {
       }
       // Each route arms its own connection-establish watchdog at its PREPARE
       // (see the watchdog's comment above for why never at process start).
-      if (!HandleHostCommand(parsed, &routes, &disclosure, &host_emitter)) {
+      if (!HandleHostCommand(parsed, &routes, &disclosure, &roster,
+                             &host_emitter)) {
         status = EX_PROTOCOL;
         running = false;
         break;

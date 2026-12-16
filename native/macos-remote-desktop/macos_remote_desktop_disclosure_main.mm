@@ -40,11 +40,11 @@ void OnDisclosureActivitySignal(int) noexcept {
   g_disclosure_activity_ping = 1;
 }
 
-constexpr char kProbeArgument[] = "--imcodes-remote-desktop-probe";
-constexpr char kAccessPausedArgument[] = "--access-paused";
-constexpr char kViewersArgument[] = "--viewers";
-constexpr char kControllersArgument[] = "--controllers";
-constexpr char kGenerationArgument[] = "--generation";
+constexpr const char* kProbeArgument = macos::kDisclosureArgProbe;
+constexpr const char* kAccessPausedArgument = macos::kDisclosureArgAccessPaused;
+constexpr const char* kViewersArgument = macos::kDisclosureArgViewers;
+constexpr const char* kControllersArgument = macos::kDisclosureArgControllers;
+constexpr const char* kGenerationArgument = macos::kDisclosureArgGeneration;
 
 // Counts and generation arrive from the daemon and are the only remotely
 // influenced input. Parsing rejects anything that is not a plain bounded

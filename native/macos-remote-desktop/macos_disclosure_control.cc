@@ -132,4 +132,22 @@ DisclosureActivitySignalMode ConfigureDisclosureActivitySignal(
              : DisclosureActivitySignalMode::kUnsafeAbort;
 }
 
+std::vector<std::string> BuildDisclosureLaunchArgs(
+    std::string_view executable_path,
+    const DisclosureLaunchSpec& spec) {
+  std::vector<std::string> args;
+  args.reserve(9);
+  args.emplace_back(executable_path);
+  args.emplace_back(kDisclosureArgGeneration);
+  args.emplace_back(std::to_string(spec.generation));
+  args.emplace_back(kDisclosureArgViewers);
+  args.emplace_back(std::to_string(spec.viewers));
+  args.emplace_back(kDisclosureArgControllers);
+  args.emplace_back(std::to_string(spec.controllers));
+  if (spec.access_paused) {
+    args.emplace_back(kDisclosureArgAccessPaused);
+  }
+  return args;
+}
+
 }  // namespace imcodes::remote_desktop::macos

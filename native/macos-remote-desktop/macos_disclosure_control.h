@@ -5,6 +5,7 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace imcodes::remote_desktop::macos {
 
@@ -21,6 +22,12 @@ inline constexpr char kDisclosureEventReady[] = "IMCODES_DISCLOSURE_READY";
 inline constexpr char kDisclosureEventStop[] = "IMCODES_DISCLOSURE_STOP";
 inline constexpr char kDisclosureEventClosed[] = "IMCODES_DISCLOSURE_CLOSED";
 inline constexpr char kDisclosureEventFailed[] = "IMCODES_DISCLOSURE_FAILED";
+
+inline constexpr char kDisclosureArgProbe[] = "--imcodes-remote-desktop-probe";
+inline constexpr char kDisclosureArgAccessPaused[] = "--access-paused";
+inline constexpr char kDisclosureArgViewers[] = "--viewers";
+inline constexpr char kDisclosureArgControllers[] = "--controllers";
+inline constexpr char kDisclosureArgGeneration[] = "--generation";
 
 inline constexpr std::size_t kDisclosureEventMaxLineBytes = 128;
 
@@ -88,6 +95,35 @@ struct DisclosureActivitySignalOps {
 // signals cannot terminate the visible disclosure with SIG_DFL.
 [[nodiscard]] DisclosureActivitySignalMode ConfigureDisclosureActivitySignal(
     const DisclosureActivitySignalOps& ops) noexcept;
+
+struct DisclosureLaunchSpec {
+  std::uint64_t generation = 0;
+  std::uint32_t viewers = 0;
+  std::uint32_t controllers = 0;
+  bool access_paused = false;
+};
+
+struct DisclosureLaunchTracker {
+  bool running = false;
+  DisclosureLaunchSpec current{};
+
+  [[nodiscard]] bool IsUpToDate(std::uint64_t generation,
+                                std::uint32_t viewers,
+                                std::uint32_t controllers,
+                                bool access_paused,
+                                bool route_admissible) const noexcept {
+    return running && route_admissible &&
+           current.generation == generation &&
+           current.viewers == viewers &&
+           current.controllers == controllers &&
+           current.access_paused == access_paused;
+  }
+};
+
+// Formats argv for imcodes-remote-desktop-disclosure from trusted worker state.
+[[nodiscard]] std::vector<std::string> BuildDisclosureLaunchArgs(
+    std::string_view executable_path,
+    const DisclosureLaunchSpec& spec);
 
 }  // namespace imcodes::remote_desktop::macos
 

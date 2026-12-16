@@ -604,6 +604,56 @@ HostFrameOutcome ParseHostCommandFrame(std::string_view frame,
   return HostFrameOutcome::kAccepted;
 }
 
+bool ParseLocalAccessStateCommand(std::string_view command_json,
+                                  std::string_view expected_type,
+                                  bool* paused) {
+  if (paused == nullptr || command_json.empty() ||
+      command_json.size() >= kIpcMaxFrameBytes ||
+      ContainsControlCharacter(command_json)) {
+    return false;
+  }
+  std::size_t cursor = 0;
+  if (!ExpectLiteral(command_json, &cursor, "{")) return false;
+  if (ExpectLiteral(command_json, &cursor, "}")) return false;
+
+  bool seen_type = false;
+  bool seen_paused = false;
+  bool parsed_paused = false;
+  std::string type;
+  for (;;) {
+    std::string key;
+    if (!ReadPlainString(command_json, &cursor, &key)) return false;
+    if (!ExpectLiteral(command_json, &cursor, ":")) return false;
+    if (key == "type") {
+      if (seen_type || !ReadPlainString(command_json, &cursor, &type)) {
+        return false;
+      }
+      seen_type = true;
+    } else if (key == "paused") {
+      if (seen_paused) return false;
+      if (ExpectLiteral(command_json, &cursor, "true")) {
+        parsed_paused = true;
+      } else if (ExpectLiteral(command_json, &cursor, "false")) {
+        parsed_paused = false;
+      } else {
+        return false;
+      }
+      seen_paused = true;
+    } else {
+      return false;
+    }
+    if (ExpectLiteral(command_json, &cursor, "}")) break;
+    if (!ExpectLiteral(command_json, &cursor, ",")) return false;
+  }
+  SkipWhitespace(command_json, &cursor);
+  if (cursor != command_json.size() || !seen_type || !seen_paused ||
+      type != expected_type) {
+    return false;
+  }
+  *paused = parsed_paused;
+  return true;
+}
+
 HostFrameKind ClassifyHostFrame(std::string_view frame) noexcept {
   // Type is the first member the host emits, so the classification is a prefix
   // comparison rather than a parse. A frame that is not one of the two known

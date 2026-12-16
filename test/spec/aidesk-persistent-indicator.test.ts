@@ -1264,4 +1264,84 @@ describe('aiDesk persistent local affordance', () => {
     expect(winSource).toContain('Yu Gothic UI');
     expect(winSource).toContain('Malgun Gothic');
   }, NATIVE_COMPILE_TEST_TIMEOUT_MS);
+
+  it('propagates local_access_state paused and resumed through macOS worker IPC parsing to disclosure launch args', async () => {
+    const compiler = process.platform === 'darwin' ? 'clang++' : 'g++';
+    const rootDir = resolve(__dirname, '..', '..');
+    const dir = mkdtempSync(resolve(tmpdir(), 'imcodes-mac-paused-ipc-'));
+    try {
+      const cppPath = resolve(dir, 'paused_ipc_test.cc');
+      const binPath = resolve(dir, 'paused_ipc_test');
+      const ipcHeader = resolve(rootDir, 'native', 'macos-remote-desktop', 'macos_worker_ipc_client.h');
+      const ipcSource = resolve(rootDir, 'native', 'macos-remote-desktop', 'macos_worker_ipc_client.cc');
+      const ctrlHeader = resolve(rootDir, 'native', 'macos-remote-desktop', 'macos_disclosure_control.h');
+      const ctrlSource = resolve(rootDir, 'native', 'macos-remote-desktop', 'macos_disclosure_control.cc');
+      const mgmtHeader = resolve(rootDir, 'native', 'remote-desktop-common', 'local_management_types.h');
+      writeFileSync(
+        cppPath,
+        [
+          '#include <cassert>',
+          '#include <string>',
+          '#include <vector>',
+          `#include "${mgmtHeader}"`,
+          `#include "${ipcHeader}"`,
+          `#include "${ctrlHeader}"`,
+          'namespace common = imcodes::remote_desktop::common;',
+          'namespace macos = imcodes::remote_desktop::macos;',
+          'int main() {',
+          '  // 1. Parse paused=true envelope (type first) -> --access-paused emitted.',
+          '  macos::HostCommandFrame host_frame;',
+          '  const std::string pause_envelope =',
+          '      "{\\"type\\":\\"remote_desktop.macos_ipc.host_command\\",\\"ipcVersion\\":1,\\"workerGeneration\\":7,\\"command\\":{\\"type\\":\\"local_access_state\\",\\"paused\\":true}}";',
+          '  assert(macos::ParseHostCommandFrame(pause_envelope, 7, &host_frame) == macos::HostFrameOutcome::kAccepted);',
+          '  bool paused = false;',
+          '  assert(macos::ParseLocalAccessStateCommand(host_frame.command_json, common::kLocalAccessStateType, &paused));',
+          '  assert(paused);',
+          '  macos::DisclosureLaunchTracker tracker;',
+          '  tracker.running = true;',
+          '  tracker.current = macos::DisclosureLaunchSpec{7, 2, 1, false};',
+          '  assert(tracker.IsUpToDate(7, 2, 1, false, true));',
+          '  assert(!tracker.IsUpToDate(7, 2, 1, paused, true));',
+          '  const auto paused_args = macos::BuildDisclosureLaunchArgs("/tmp/disc", macos::DisclosureLaunchSpec{7, 2, 1, paused});',
+          '  assert((paused_args == std::vector<std::string>{"/tmp/disc", "--generation", "7", "--viewers", "2", "--controllers", "1", "--access-paused"}));',
+          '',
+          '  // 2. Parse paused=false envelope (serde_json alphabetical key order) -> --access-paused omitted.',
+          '  const std::string resume_envelope =',
+          '      "{\\"type\\":\\"remote_desktop.macos_ipc.host_command\\",\\"ipcVersion\\":1,\\"workerGeneration\\":7,\\"command\\":{\\"paused\\":false,\\"type\\":\\"local_access_state\\"}}";',
+          '  assert(macos::ParseHostCommandFrame(resume_envelope, 7, &host_frame) == macos::HostFrameOutcome::kAccepted);',
+          '  assert(macos::ParseLocalAccessStateCommand(host_frame.command_json, common::kLocalAccessStateType, &paused));',
+          '  assert(!paused);',
+          '  tracker.current = macos::DisclosureLaunchSpec{7, 2, 1, true};',
+          '  assert(!tracker.IsUpToDate(7, 2, 1, paused, true));',
+          '  const auto resumed_args = macos::BuildDisclosureLaunchArgs("/tmp/disc", macos::DisclosureLaunchSpec{7, 2, 1, paused});',
+          '  assert((resumed_args == std::vector<std::string>{"/tmp/disc", "--generation", "7", "--viewers", "2", "--controllers", "1"}));',
+          '',
+          '  // 3. Reject malformed local_access_state commands.',
+          '  assert(!macos::ParseLocalAccessStateCommand("{\\"type\\":\\"local_access_state\\",\\"paused\\":\\"true\\"}", common::kLocalAccessStateType, &paused));',
+          '  assert(!macos::ParseLocalAccessStateCommand("{\\"type\\":\\"local_access_state\\"}", common::kLocalAccessStateType, &paused));',
+          '  assert(!macos::ParseLocalAccessStateCommand("{\\"type\\":\\"local_access_state\\",\\"paused\\":true,}", common::kLocalAccessStateType, &paused));',
+          '  assert(!macos::ParseLocalAccessStateCommand("{\\"type\\":\\"local_access_state\\",\\"paused\\":true,\\"extra\\":1}", common::kLocalAccessStateType, &paused));',
+          '  return 0;',
+          '}',
+        ].join('\n'),
+      );
+      const compile = await runNative(
+        compiler,
+        ['-std=c++20', '-Wall', '-Wextra', '-Werror', cppPath, ipcSource, ctrlSource, '-o', binPath],
+        { encoding: 'utf8' },
+      );
+      expect(compile.status, `${compile.stdout}\n${compile.stderr}`).toBe(0);
+      const run = await runNative(binPath, [], { encoding: 'utf8' });
+      expect(run.status, `${run.stdout}\n${run.stderr}`).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    const macWorker = await readSourceAsync('native/macos-remote-desktop/macos_remote_desktop_worker_main.mm');
+    expect(macWorker).toContain('ParseLocalAccessStateCommand(');
+    expect(macWorker).toContain('kLocalAccessStateType');
+    expect(macWorker).toContain('roster->SetAccessPaused(access_paused)');
+    expect(macWorker).toContain('BuildDisclosureLaunchArgs(');
+    expect(macWorker).toContain('DisclosureLaunchTracker');
+  }, NATIVE_COMPILE_TEST_TIMEOUT_MS);
 });

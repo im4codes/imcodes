@@ -194,6 +194,12 @@ struct HostCommandFrame {
     std::string_view frame, std::uint64_t expected_generation,
     HostCommandFrame* out);
 
+// Parses a local_access_state command object (`{"type":<expected_type>,"paused":bool}`)
+// in any key order, failing closed on missing/duplicate/extra/non-boolean fields.
+[[nodiscard]] bool ParseLocalAccessStateCommand(
+    std::string_view command_json, std::string_view expected_type,
+    bool* paused);
+
 /**
  * Serializes one virtual-display request envelope.
  *
