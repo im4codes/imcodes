@@ -1185,7 +1185,7 @@ pub mod win32 {
         if find_handle == INVALID_HANDLE_VALUE || find_handle.is_null() {
             let err = unsafe { GetLastError() };
             return match err {
-                ERROR_FILE_NOT_FOUND | ERROR_NO_MORE_FILES => Ok((Vec::new(), false)),
+                ERROR_FILE_NOT_FOUND | ERROR_NO_MORE_FILES => Ok((Vec::new(), 0, false)),
                 ERROR_ACCESS_DENIED => Err(DirOpenError {
                     wire_code: "forbidden_path",
                     permission_denied: true,
