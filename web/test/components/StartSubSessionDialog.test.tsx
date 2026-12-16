@@ -2407,5 +2407,20 @@ describe('StartSubSessionDialog shell and script choices', () => {
     });
     const select = document.getElementById('sub-session-model-codebuddy-cn') as HTMLSelectElement;
     expect(select.value).toBe('hy4flash-free');
+
+    // When live catalog omits hy4flash-free, live catalog replaces static fallback and selects hy4std
+    act(() => handlers.forEach((cb) => cb({
+      type: 'transport.models_response',
+      agentType: 'codebuddy-cn',
+      requestId: req?.requestId,
+      models: [{ id: 'hy4std', name: 'Hy4', description: 'x0.29 credits' }],
+      defaultModel: 'hy4std',
+    })));
+
+    await waitFor(() => {
+      expect(screen.getByRole('option', { name: 'hy4std (x0.29 credits)' })).toBeDefined();
+      expect(screen.queryByRole('option', { name: /hy4flash-free/ })).toBeNull();
+    });
+    expect(select.value).toBe('hy4std');
   });
 });

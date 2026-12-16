@@ -144,9 +144,15 @@ function normalizeCatalog(entry: CachedTransportModelCatalog | null | undefined,
   if (!entry) return null;
   const models = validTransportModels(entry.models);
   if (!models.length) return null;
+  const rawDefault = typeof entry.defaultModel === 'string' ? entry.defaultModel.trim() : '';
+  const validDefault = rawDefault && models.some((model) => model.id === rawDefault)
+    ? rawDefault
+    : (agentType === CODEBUDDY_PROVIDER_IDS.CHINA
+        ? (models.some((model) => model.id === CODEBUDDY_CHINA_DEFAULT_MODEL) ? CODEBUDDY_CHINA_DEFAULT_MODEL : models[0].id)
+        : (rawDefault || undefined));
   return {
     models,
-    ...(typeof entry.defaultModel === 'string' ? { defaultModel: entry.defaultModel } : {}),
+    ...(validDefault ? { defaultModel: validDefault } : {}),
     ...(typeof entry.isAuthenticated === 'boolean' ? { isAuthenticated: entry.isAuthenticated } : {}),
     // Lock AGY's default model to AGY_DEFAULT_MODEL_ID whenever it is present in
     // the catalog so an upstream currentModelId (e.g. gemini-4-carbon-medium)

@@ -3136,4 +3136,42 @@ describe('NewSessionDialog', () => {
       requestedModel: 'hy4flash-free',
     }));
   });
+
+  it('uses authoritative live catalog for codebuddy-cn when hy4flash-free is absent instead of keeping stale static options', async () => {
+    const ws = makeWs();
+    render(<NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
+
+    fireEvent.input(screen.getByPlaceholderText('my-project'), { target: { value: 'cb-live-only' } });
+    fireEvent.input(screen.getByPlaceholderText('~/.imcodes/projects/my-project'), { target: { value: '~/projects/cb-live-only' } });
+    selectAgent('codebuddy-cn');
+
+    const request = await waitFor(() => {
+      const match = ws.send.mock.calls.find((call) => (
+        call[0]?.type === 'transport.list_models' && call[0]?.agentType === 'codebuddy-cn'
+      ))?.[0];
+      expect(match).toBeDefined();
+      return match;
+    });
+
+    act(() => ws.emit({
+      type: 'transport.models_response',
+      agentType: 'codebuddy-cn',
+      requestId: request?.requestId,
+      models: [{ id: 'hy4std', name: 'Hy4', description: 'x0.29 credits' }],
+      defaultModel: 'hy4std',
+    }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('option', { name: 'hy4std (x0.29 credits)' })).toBeDefined();
+      expect(screen.queryByRole('option', { name: /hy4flash-free/ })).toBeNull();
+    });
+    const selects = screen.getAllByRole('combobox') as HTMLSelectElement[];
+    expect(selects[0].value).toBe('hy4std');
+    fireEvent.click(screen.getByRole('button', { name: /start/i }));
+
+    expect(ws.sendSessionCommand).toHaveBeenCalledWith('start', expect.objectContaining({
+      agentType: 'codebuddy-cn',
+      requestedModel: 'hy4std',
+    }));
+  });
 });

@@ -4386,7 +4386,12 @@ export class KimiSdkProvider implements TransportProvider {
         ...(isFree ? { free: true } : {}),
       };
     }).filter((m) => m.id);
-    const catalogDefault = typeof models.currentModelId === 'string' ? models.currentModelId : null;
+    const rawCatalogDefault = typeof models.currentModelId === 'string' && models.currentModelId.trim()
+      ? models.currentModelId.trim()
+      : null;
+    const catalogDefault = rawCatalogDefault && this.cachedModels.some((m) => m.id === rawCatalogDefault)
+      ? rawCatalogDefault
+      : (this.cachedModels[0]?.id ?? null);
     const preferredDefault = this.profile.defaultModel;
     this.cachedDefaultModel = preferredDefault && this.cachedModels.some((m) => m.id === preferredDefault)
       ? preferredDefault
@@ -4448,7 +4453,9 @@ export class KimiSdkProvider implements TransportProvider {
     state: KimiSdkSessionState,
     info: ((NewSessionResponse | LoadSessionResponse) & { models?: { currentModelId?: string | null; availableModels?: Array<Record<string, unknown>> } | null }) | undefined,
   ): void {
-    const currentModel = info?.models?.currentModelId;
+    const currentModel = typeof info?.models?.currentModelId === 'string' && info.models.currentModelId.trim()
+      ? info.models.currentModelId.trim()
+      : undefined;
     const available = Array.isArray(info?.models?.availableModels) ? info.models.availableModels : [];
     if (available.length > 0) {
       state.sessionModelCatalogLoaded = true;
@@ -4456,18 +4463,21 @@ export class KimiSdkProvider implements TransportProvider {
     const isModelSupported = (candidate: string | undefined): candidate is string => Boolean(
       candidate && available.some((m: Record<string, unknown>) => String(m.modelId ?? m.id ?? '') === candidate),
     );
-    const isRetiredCodeBuddyChinaModel = (
+    const firstAvailableId = available
+      .map((m: Record<string, unknown>) => String(m.modelId ?? m.id ?? '').trim())
+      .find(Boolean);
+    const validCurrentModel = isModelSupported(currentModel) ? currentModel : undefined;
+    const isCodeBuddyChinaDefaultOrRetired = (
       this.id === CODEBUDDY_PROVIDER_IDS.CHINA
       && typeof state.model === 'string'
-      && CODEBUDDY_CHINA_RETIRED_MODELS.has(state.model)
+      && (CODEBUDDY_CHINA_RETIRED_MODELS.has(state.model) || state.model === this.profile.defaultModel)
     );
-    if (state.model && available.length > 0 && (state.modelIsDefault || isRetiredCodeBuddyChinaModel)) {
+    if (state.model && available.length > 0 && (state.modelIsDefault || isCodeBuddyChinaDefaultOrRetired)) {
       if (!isModelSupported(state.model)) {
         const preferredDefault = this.profile.defaultModel;
-        const firstAvailableId = String(available[0]?.modelId ?? available[0]?.id ?? '') || undefined;
         const fallbackModel = isModelSupported(preferredDefault)
           ? preferredDefault
-          : (typeof currentModel === 'string' && currentModel ? currentModel : firstAvailableId);
+          : (validCurrentModel ?? firstAvailableId);
         state.model = fallbackModel;
         state.modelIsDefault = false;
         if (fallbackModel) {
@@ -4476,14 +4486,19 @@ export class KimiSdkProvider implements TransportProvider {
       }
     }
     if (this.profile.strictModelSelection) {
-      state.confirmedModel = typeof currentModel === 'string' ? currentModel : undefined;
+      state.confirmedModel = currentModel;
       if (state.confirmedModel !== state.model) {
         state.modelApplyRequest = undefined;
       }
     }
-    if (typeof currentModel === 'string' && !state.model && !this.profile.strictModelSelection) {
-      state.model = currentModel;
-      this.emitSessionInfo(sessionId, { model: currentModel });
+    if (!state.model && !this.profile.strictModelSelection) {
+      const fallbackInitial = available.length > 0
+        ? (validCurrentModel ?? firstAvailableId)
+        : currentModel;
+      if (fallbackInitial) {
+        state.model = fallbackInitial;
+        this.emitSessionInfo(sessionId, { model: fallbackInitial });
+      }
     }
   }
 
@@ -6932,20 +6947,51 @@ function matchAgyGenericRowToNativeTool(
 
 const WORKER_SPAWN_MISSING_EXEC_RE = /(?:starting worker:.*(?:no such file or directory|enoent|executable file not found)|fork\/exec .*: (?:no such file or directory|executable file not found))/i;
 const FREE_MODEL_DESCRIPTION_RE = /\bx0\.0+(?:\s*credits?)?\b|\bfree\b/i;
-const SAFE_MODEL_REJECTION_RE = /(?:(?:\b\d{3}\s+)?model\s+\[?[^\]\s]+\]?\s+is\s+not\s+allowed|account\s+type\s+does\s+not\s+support|unsupported\s+model|unknown\s+model|model\b.*\bnot\s+(?:supported|allowed|available)|\b400\s+model\b)/i;
-const UNSAFE_PRIVACY_TEXT_RE = /(?:bearer\s+[a-z0-9._~+/=-]+|\bsk-[a-z0-9_-]{8,}|\b(?:cookie|authorization|x-api-key|api[_-]?key|token|secret|password|passwd|credential)\s*[:=]|https?:\/\/[^\s]*\?|(?:^|[\s(['"])\/[^\s/]+\/[^\s]*|(?:^|[\s(['"])[A-Za-z]:[\\/]|\\\\[^\s\\]+\\[^\s]+)/i;
+const UNSAFE_PRIVACY_TEXT_RE = new RegExp(
+  [
+    'bearer\\s+[a-z0-9._~+/=-]+',
+    '\\bsk-[a-z0-9_-]{8,}',
+    '\\b(?:cookie|authorization|x-api-key|api[_-]?key|token|secret|password|passwd|credential)\\s*[:=]',
+    'https?:\\/\\/[^\\s]*\\?',
+    'file:\\/\\/',
+    '(?:^|[\\s=:\'"(,])\\/(?:Users|home|var|tmp|etc|opt|Applications|private|root|usr|bin|sbin|Library|System|Volumes)\\/',
+    '(?:^|[\\s=:\'"(,])\\/[^\\s/]+\\/[^\\s]*',
+    '(?:^|[\\s=:\'"(,])[A-Za-z]:[\\\\/]',
+    '\\\\\\\\[^\\s\\\\]+\\\\[^\\s]+',
+  ].join('|'),
+  'i',
+);
+const PRIVACY_SAFE_TRACE_BLOB_RE = /\s*\((?:[^)]*(?:requestId|traceId|request_id|trace_id|userMessageId|spanId|correlationId|\btrace\b|\breq\b)[^)]*|[0-9a-f]{8,}(?:[/-][0-9a-f]{4,})*|[A-Z0-9_-]{4,}\d+[A-Z0-9_-]*)\)\.?/gi;
+const PUBLIC_ACCOUNT_MODEL_REFUSAL_RE = /^(?:Your account(?:\s+type)? does not support this model\.?|当前(?:账号|账户)类型(?:暂)?不支持该模型[。.]?|Unsupported model\.?|Unknown model\.?|(?:This )?model is not supported(?:\s+for your account)?\.?|暂不支持该模型[。.]?|不支持当前模型[。.]?)$/i;
+const PUBLIC_MODEL_TIER_NOT_ALLOWED_RE = /^(?:(\d{3})\s+)?model\s+\[([a-z0-9._:-]+(?:\/[a-z0-9._:-]+)?)\]\s+is not allowed(?:\s+for user type\s+\[([a-z0-9._-]+)\])?\.?$/i;
 
-function sanitizePrivacySafeUpstreamText(raw: unknown): string | null {
+function extractAllowlistedPublicRejectionText(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
-  let cleaned = raw
-    .replace(/\s*\((?:[0-9a-f]{16,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[a-z0-9_-]{8,}(?:\/[a-z0-9_-]{8,})+)\)\s*$/i, '')
-    .replace(/\s*\((?:traceId|requestId|trace|req)[=:][^)]*\)\s*$/i, '')
+  const trimmed = raw.replace(/\s+/g, ' ').trim();
+  if (!trimmed) return null;
+  if (UNSAFE_PRIVACY_TEXT_RE.test(trimmed)) return null;
+
+  const stripped = trimmed
+    .replace(PRIVACY_SAFE_TRACE_BLOB_RE, '')
+    .replace(/\.{2,}$/, '.')
     .replace(/\s+/g, ' ')
     .trim();
-  if (!cleaned) return null;
-  if (UNSAFE_PRIVACY_TEXT_RE.test(cleaned)) return null;
-  if (cleaned.length > 240) cleaned = `${cleaned.slice(0, 237)}...`;
-  return cleaned;
+  if (!stripped) return null;
+  if (/\b(?:requestId|traceId|request_id|trace_id|userMessageId|spanId|correlationId)\b/i.test(stripped)) return null;
+
+  if (PUBLIC_ACCOUNT_MODEL_REFUSAL_RE.test(stripped)) {
+    return stripped;
+  }
+  const tierMatch = PUBLIC_MODEL_TIER_NOT_ALLOWED_RE.exec(stripped);
+  if (tierMatch) {
+    const [, statusCode, modelId, userType] = tierMatch;
+    if (!modelId) return null;
+    const prefix = statusCode ? `${statusCode} ` : '';
+    return userType
+      ? `${prefix}model [${modelId}] is not allowed for user type [${userType}]`
+      : `${prefix}model [${modelId}] is not allowed`;
+  }
+  return null;
 }
 
 function extractSafeUpstreamRejectionMessage(err: unknown): string | null {
@@ -6957,26 +7003,18 @@ function extractSafeUpstreamRejectionMessage(err: unknown): string | null {
   if (data?.displayMsg !== undefined) {
     const dm = data.displayMsg;
     if (typeof dm === 'string') {
-      const sanitized = sanitizePrivacySafeUpstreamText(dm);
-      if (sanitized) return sanitized;
+      const safe = extractAllowlistedPublicRejectionText(dm);
+      if (safe) return safe;
     } else if (dm && typeof dm === 'object') {
       const dmRecord = dm as { en?: unknown; zh?: unknown };
-      const preferred = sanitizePrivacySafeUpstreamText(dmRecord.en)
-        ?? sanitizePrivacySafeUpstreamText(dmRecord.zh);
+      const preferred = extractAllowlistedPublicRejectionText(dmRecord.en)
+        ?? extractAllowlistedPublicRejectionText(dmRecord.zh);
       if (preferred) return preferred;
     }
   }
-  const detailsText = typeof data?.details === 'string' ? data.details : null;
-  if (detailsText && SAFE_MODEL_REJECTION_RE.test(detailsText)) {
-    const sanitized = sanitizePrivacySafeUpstreamText(detailsText);
-    if (sanitized) return sanitized;
-  }
-  const msgText = typeof record.message === 'string' ? record.message : null;
-  if (msgText && SAFE_MODEL_REJECTION_RE.test(msgText)) {
-    const sanitized = sanitizePrivacySafeUpstreamText(msgText);
-    if (sanitized) return sanitized;
-  }
-  return null;
+  const fromDetails = extractAllowlistedPublicRejectionText(data?.details);
+  if (fromDetails) return fromDetails;
+  return extractAllowlistedPublicRejectionText(record.message);
 }
 
 function extractErrorMessage(err: unknown): string {

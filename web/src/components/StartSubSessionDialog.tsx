@@ -554,9 +554,9 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
         : type === AGY_SDK_PROVIDER_ID
           ? transportModels.models.map((model) => model.id)
         : type === CODEBUDDY_PROVIDER_IDS.CHINA
-          ? mergeModelSuggestions(CODEBUDDY_CHINA_MODEL_FALLBACK, transportModels.models.map((model) => model.id))
+          ? transportModels.models.map((model) => model.id)
         : type === CODEBUDDY_PROVIDER_IDS.INTERNATIONAL
-          ? mergeModelSuggestions(CODEBUDDY_INTERNATIONAL_MODEL_FALLBACK, transportModels.models.map((model) => model.id))
+          ? transportModels.models.map((model) => model.id)
         : transportModels.models.map((model) => model.id))
       : type === 'codex-sdk'
         ? [...CODEX_SDK_MODEL_SUGGESTIONS]
@@ -654,8 +654,14 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
     if (!isCodeBuddyProviderId(type)) return;
     setRequestedModel((current) => {
       const preferred = type === CODEBUDDY_PROVIDER_IDS.CHINA
-        ? CODEBUDDY_CHINA_DEFAULT_MODEL
-        : transportModels.defaultModel ?? CODEBUDDY_INTERNATIONAL_MODEL_FALLBACK[0];
+        ? (modelSuggestions.includes(CODEBUDDY_CHINA_DEFAULT_MODEL)
+            ? CODEBUDDY_CHINA_DEFAULT_MODEL
+            : (transportModels.defaultModel && modelSuggestions.includes(transportModels.defaultModel)
+                ? transportModels.defaultModel
+                : (modelSuggestions[0] ?? CODEBUDDY_CHINA_DEFAULT_MODEL)))
+        : (transportModels.defaultModel && modelSuggestions.includes(transportModels.defaultModel)
+            ? transportModels.defaultModel
+            : (modelSuggestions[0] ?? CODEBUDDY_INTERNATIONAL_MODEL_FALLBACK[0]));
       const trimmed = current.trim();
       if (trimmed && modelSuggestions.includes(trimmed)) return trimmed;
       if (modelSuggestions.includes(preferred)) return preferred;

@@ -470,6 +470,32 @@ describe('CodeBuddy ACP providers', () => {
       models: { currentModelId: 'hy3', availableModels: [{ modelId: 'hy3', name: 'Hy3' }] },
     });
     expect(olderState.model).toBe('hy3');
+
+    // UI-submitted default `hy4flash-free` falls back cleanly when live catalog lacks it
+    await provider.createSession({ sessionKey: 'ui-default-absent', cwd: '/tmp', agentId: 'hy4flash-free' });
+    const uiDefaultState = (provider as any).sessions.get('ui-default-absent');
+    (provider as any).applySessionMetadata('ui-default-absent', uiDefaultState, {
+      sessionId: 'acp-5',
+      models: { currentModelId: 'hy4std', availableModels: [{ modelId: 'hy4std', name: 'Hy4' }] },
+    });
+    expect(uiDefaultState.model).toBe('hy4std');
+    expect(sessionInfos).toContainEqual({ sessionId: 'ui-default-absent', info: { model: 'hy4std' } });
+
+    // Stale `currentModelId: 'hy3'` outside `availableModels` must NEVER be chosen by cache OR session fallback
+    (provider as any).cachedModels = null;
+    (provider as any).cachedDefaultModel = null;
+    (provider as any).cacheModelsFromSessionResponse({
+      models: { currentModelId: 'hy3', availableModels: [{ modelId: 'hy4std', name: 'Hy4' }] },
+    });
+    expect(provider.getCachedModels()?.defaultModel).toBe('hy4std');
+
+    await provider.createSession({ sessionKey: 'stale-current-hy3', cwd: '/tmp', agentId: 'hy3' });
+    const staleCurState = (provider as any).sessions.get('stale-current-hy3');
+    (provider as any).applySessionMetadata('stale-current-hy3', staleCurState, {
+      sessionId: 'acp-6',
+      models: { currentModelId: 'hy3', availableModels: [{ modelId: 'hy4std', name: 'Hy4' }] },
+    });
+    expect(staleCurState.model).toBe('hy4std');
   });
 
   it('surfaces sanitized upstream model/account errors under privacySafeErrors while stripping trace IDs and POSIX/Windows paths', () => {
@@ -495,34 +521,64 @@ describe('CodeBuddy ACP providers', () => {
     expect(JSON.stringify(normalizedDisplay)).not.toContain('c50c3d7b');
 
     const detailsOnlyErr = new RequestError(-32603, 'Internal error', {
-      details: '400 model [hy3] is not allowed for user type [personal_free_user] (01a27ea7a7d97f3caf3513fc85442c3a/01a27ea7-9d2a-78df-abee-a66ede5bb4d0)',
+      details: '400 model [hy3] is not allowed for user type [personal_free_user] (01a27ea7a7d97f3caf3513fc85442c3a/01a27ea7-9d2a-78df-abee-a66ede5bb4d0).',
     });
     const normalizedDetails = (provider as any).normalizeError(detailsOnlyErr);
     expect(normalizedDetails.message).toBe(
       'CodeBuddy China: 400 model [hy3] is not allowed for user type [personal_free_user]',
     );
+    expect(JSON.stringify(normalizedDetails)).not.toContain('01a27ea7');
+
+    // Also handle `message` and trace IDs followed by trailing punctuation across displayMsg/details/message
+    const punctuatedTraceErr = new RequestError(-32603, 'Internal error', {
+      displayMsg: { en: 'Unsupported model. (requestId: TEST1234).' },
+    });
+    const normalizedTrace = (provider as any).normalizeError(punctuatedTraceErr);
+    expect(normalizedTrace.message).toBe('CodeBuddy China: Unsupported model.');
+    expect(JSON.stringify(normalizedTrace)).not.toContain('requestId');
+    expect(JSON.stringify(normalizedTrace)).not.toContain('TEST1234');
+
+    const messageOnlyErr = new RequestError(-32603, '400 model [hy3] is not allowed for user type [personal_free_user] (traceId: ABC99999).');
+    const normalizedMessageOnly = (provider as any).normalizeError(messageOnlyErr);
+    expect(normalizedMessageOnly.message).toBe(
+      'CodeBuddy China: 400 model [hy3] is not allowed for user type [personal_free_user]',
+    );
+    expect(JSON.stringify(normalizedMessageOnly)).not.toContain('traceId');
+    expect(JSON.stringify(normalizedMessageOnly)).not.toContain('ABC99999');
 
     const zhOnlyErr = new RequestError(-32603, 'Internal error', {
       displayMsg: { zh: '当前账号类型暂不支持该模型。' },
     });
     expect((provider as any).normalizeError(zhOnlyErr).message).toBe('CodeBuddy China: 当前账号类型暂不支持该模型。');
 
-    // Boundary checks: POSIX paths, Windows paths, UNC paths, tokens, cookies, URL query strings never leak
+    // Boundary checks: key=value POSIX paths, Windows paths, UNC paths, tokens, cookies, URL query strings never leak
     const sensitivePayloads = [
-      new RequestError(-32603, 'Internal error', { displayMsg: { en: 'Failed reading /Users/alice/.secret/key.pem' } }),
+      new RequestError(-32603, 'Internal error', { displayMsg: { en: 'Failed reading path=/Users/example/test.json' } }),
+      new RequestError(-32603, 'Internal error', { displayMsg: { en: 'Failed reading path=C:\\Users\\alice\\AppData\\Local\\secret.json' } }),
+      new RequestError(-32603, 'Internal error', { displayMsg: { en: 'Failed reading file=D:/work/private-repo/cred.txt' } }),
       new RequestError(-32603, 'Internal error', { displayMsg: { en: 'Failed reading /home/bob/work/secret.txt' } }),
-      new RequestError(-32603, 'Internal error', { displayMsg: { en: 'Failed reading C:\\Users\\alice\\AppData\\Local\\secret.json' } }),
-      new RequestError(-32603, 'Internal error', { displayMsg: { en: 'Failed reading D:\\work\\private-repo\\cred.txt' } }),
       new RequestError(-32603, 'Internal error', { displayMsg: { en: 'Failed reading \\\\fileserver\\share\\private\\token.txt' } }),
+      new RequestError(-32603, 'Internal error', { details: '400 model [hy3] is not allowed path=/Users/example/test.json' }),
       new RequestError(-32603, 'Internal error', { details: '400 model [hy3] is not allowed at C:\\Users\\alice\\cfg Bearer sk-secret123456789' }),
+      new RequestError(-32603, 'Unsupported model. path=/Users/example/test.json' ),
+      new RequestError(-32603, 'Internal error', { displayMsg: { en: 'Your account type does not support this model. path=C:\\Users\\alice\\cfg.json' } }),
       new RequestError(-32603, 'Internal error', { displayMsg: { en: 'Request to https://example.com/api?token=secret-value failed' } }),
     ];
     for (const err of sensitivePayloads) {
       const normalized = (provider as any).normalizeError(err);
       const serialized = JSON.stringify(normalized);
       expect(normalized.message).toBe('CodeBuddy China ACP request failed.');
+      expect(serialized).not.toContain('/Users/example');
+      expect(serialized).not.toContain('test.json');
       expect(serialized).not.toContain('alice');
       expect(serialized).not.toContain('/home/bob');
+      expect(serialized).not.toContain('C:\\\\Users');
+      expect(serialized).not.toContain('D:/work');
+      expect(serialized).not.toContain('fileserver');
+      expect(serialized).not.toContain('sk-secret');
+      expect(serialized).not.toContain('secret-value');
+    }
+  });
       expect(serialized).not.toContain('C:\\\\Users');
       expect(serialized).not.toContain('D:\\\\work');
       expect(serialized).not.toContain('fileserver');

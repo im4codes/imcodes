@@ -1047,8 +1047,8 @@ export function NewSessionDialog({
       if (agentType === "codex-sdk") return dynamicModelIds;
       if (agentType === "muse-code-sdk") return mergeModelSuggestions(MUSE_SDK_MODEL_FALLBACK, dynamicModelIds);
       if (agentType === AGY_SDK_PROVIDER_ID) return dynamicModelIds;
-      if (agentType === CODEBUDDY_PROVIDER_IDS.CHINA) return mergeModelSuggestions(CODEBUDDY_CHINA_MODEL_FALLBACK, dynamicModelIds);
-      if (agentType === CODEBUDDY_PROVIDER_IDS.INTERNATIONAL) return mergeModelSuggestions(CODEBUDDY_INTERNATIONAL_MODEL_FALLBACK, dynamicModelIds);
+      if (agentType === CODEBUDDY_PROVIDER_IDS.CHINA) return dynamicModelIds;
+      if (agentType === CODEBUDDY_PROVIDER_IDS.INTERNATIONAL) return dynamicModelIds;
       return dynamicModelIds;
     }
     if (agentType === "qwen") return selectedPresetModels;
@@ -1139,8 +1139,14 @@ export function NewSessionDialog({
     if (!isCodeBuddyProviderId(agentType)) return;
     setRequestedModel((current) => {
       const preferred = agentType === CODEBUDDY_PROVIDER_IDS.CHINA
-        ? CODEBUDDY_CHINA_DEFAULT_MODEL
-        : transportModels.defaultModel ?? CODEBUDDY_INTERNATIONAL_MODEL_FALLBACK[0];
+        ? (modelSuggestions.includes(CODEBUDDY_CHINA_DEFAULT_MODEL)
+            ? CODEBUDDY_CHINA_DEFAULT_MODEL
+            : (transportModels.defaultModel && modelSuggestions.includes(transportModels.defaultModel)
+                ? transportModels.defaultModel
+                : (modelSuggestions[0] ?? CODEBUDDY_CHINA_DEFAULT_MODEL)))
+        : (transportModels.defaultModel && modelSuggestions.includes(transportModels.defaultModel)
+            ? transportModels.defaultModel
+            : (modelSuggestions[0] ?? CODEBUDDY_INTERNATIONAL_MODEL_FALLBACK[0]));
       const trimmed = current.trim();
       if (trimmed && modelSuggestions.includes(trimmed)) return trimmed;
       if (modelSuggestions.includes(preferred)) return preferred;

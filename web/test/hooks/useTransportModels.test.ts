@@ -485,6 +485,17 @@ describe('useTransportModels caching and fallbacks', () => {
       'srv-cb',
     );
     expect(cached?.models).toEqual(result.current.models);
+
+    // Stale defaultModel outside live models falls back inside live catalog
+    act(() => listener?.({
+      type: TRANSPORT_MSG.MODELS_RESPONSE,
+      agentType: CODEBUDDY_PROVIDER_IDS.CHINA,
+      sessionName: 'cb-sess',
+      requestId: 'req-cb',
+      models: [{ id: 'hy4std', name: 'Hy4', description: 'x0.29 credits' }],
+      defaultModel: 'hy3',
+    }));
+    expect(result.current.defaultModel).toBe('hy4std');
   });
 
 });
