@@ -1017,6 +1017,8 @@ export function createPcAppStatusPopover(deps: PcAppStatusPopoverDeps): PcAppSta
   let lastBlurHiddenAt = 0;
   let lastPushedJson = '';
   let isWindowLoaded = false;
+  let wantOpenAfterFullscreenExit = false;
+  let exitingFullScreenWin: StatusPopoverWindowLike | null = null;
 
   let { payload: pendingPayload, renderedTasks } = buildStatusPopoverPayload({
     snapshot: currentSnapshot,
@@ -1040,6 +1042,11 @@ export function createPcAppStatusPopover(deps: PcAppStatusPopoverDeps): PcAppSta
   };
 
   const hideInternal = (reason: 'blur' | 'action' | 'api'): void => {
+    if (reason === 'blur') {
+      if (!visible) return;
+    } else {
+      wantOpenAfterFullscreenExit = false;
+    }
     if (!visible) return;
     visible = false;
     if (reason === 'blur') {
@@ -1159,14 +1166,54 @@ export function createPcAppStatusPopover(deps: PcAppStatusPopoverDeps): PcAppSta
     });
     created.on?.('enter-full-screen', () => {
       if (disposed || win !== created || created.isDestroyed?.()) return;
+      if (visible) {
+        wantOpenAfterFullscreenExit = true;
+        visible = false;
+        deps.onVisibilityChanged?.(false);
+      }
       try {
         created.setFullScreenable?.(false);
-        created.setFullScreen?.(false);
-        if (lastAnchorBounds) {
-          applyAnchorBounds(created, lastAnchorBounds);
+        if (exitingFullScreenWin !== created) {
+          exitingFullScreenWin = created;
+          created.setFullScreen?.(false);
+        }
+        if (created.isFullScreen?.()) {
+          return;
         }
       } catch {
         // Ignore disposed window edge cases.
+      }
+      exitingFullScreenWin = null;
+      if (wantOpenAfterFullscreenExit && lastAnchorBounds) {
+        wantOpenAfterFullscreenExit = false;
+        presentWindow(created, lastAnchorBounds);
+      } else {
+        applySurfaceGuards(created);
+        if (lastAnchorBounds) {
+          applyAnchorBounds(created, lastAnchorBounds);
+        }
+      }
+    });
+    created.on?.('leave-full-screen', () => {
+      if (disposed || win !== created || created.isDestroyed?.()) return;
+      if (exitingFullScreenWin === created) {
+        exitingFullScreenWin = null;
+      }
+      const shouldPresent = wantOpenAfterFullscreenExit;
+      wantOpenAfterFullscreenExit = false;
+      applySurfaceGuards(created);
+      if (lastAnchorBounds) {
+        applyAnchorBounds(created, lastAnchorBounds);
+      }
+      if (shouldPresent && lastAnchorBounds) {
+        presentWindow(created, lastAnchorBounds);
+      } else {
+        visible = false;
+        try {
+          created.hide?.();
+        } catch {
+          // Ignore disposed window edge cases.
+        }
       }
     });
     created.on?.('blur', () => {
@@ -1177,6 +1224,10 @@ export function createPcAppStatusPopover(deps: PcAppStatusPopoverDeps): PcAppSta
       if (win === created) {
         win = null;
         visible = false;
+        wantOpenAfterFullscreenExit = false;
+        if (exitingFullScreenWin === created) {
+          exitingFullScreenWin = null;
+        }
         isWindowLoaded = false;
         lastPushedJson = '';
         deps.onVisibilityChanged?.(false);
@@ -1207,6 +1258,21 @@ export function createPcAppStatusPopover(deps: PcAppStatusPopoverDeps): PcAppSta
     }
   };
 
+  const presentWindow = (targetWin: StatusPopoverWindowLike, anchorBounds: PcAppWorkArea): void => {
+    if (disposed || win !== targetWin || targetWin.isDestroyed?.()) return;
+    applySurfaceGuards(targetWin);
+    applyAnchorBounds(targetWin, anchorBounds);
+    pushPayload(targetWin, pendingPayload);
+    visible = true;
+    try {
+      targetWin.show?.();
+      targetWin.focus?.();
+    } catch {
+      // Ignore disposed window edge cases.
+    }
+    deps.onVisibilityChanged?.(true);
+  };
+
   const controller: PcAppStatusPopoverController = {
     isVisible() {
       return visible;
@@ -1218,24 +1284,24 @@ export function createPcAppStatusPopover(deps: PcAppStatusPopoverDeps): PcAppSta
       lastBlurHiddenAt = 0;
       const targetWin = ensureWindow(anchorBounds);
       if (!targetWin) return false;
-      try {
-        if (targetWin.isFullScreen?.()) {
-          targetWin.setFullScreen?.(false);
+      if (targetWin.isFullScreen?.()) {
+        wantOpenAfterFullscreenExit = true;
+        try {
+          targetWin.setFullScreenable?.(false);
+          if (exitingFullScreenWin !== targetWin) {
+            exitingFullScreenWin = targetWin;
+            targetWin.setFullScreen?.(false);
+          }
+          if (targetWin.isFullScreen?.()) {
+            return true;
+          }
+        } catch {
+          // Ignore disposed window edge cases.
         }
-      } catch {
-        // Ignore disposed window edge cases.
+        exitingFullScreenWin = null;
       }
-      applySurfaceGuards(targetWin);
-      applyAnchorBounds(targetWin, anchorBounds);
-      pushPayload(targetWin, pendingPayload);
-      visible = true;
-      try {
-        targetWin.show?.();
-        targetWin.focus?.();
-      } catch {
-        // Ignore disposed window edge cases.
-      }
-      deps.onVisibilityChanged?.(true);
+      wantOpenAfterFullscreenExit = false;
+      presentWindow(targetWin, anchorBounds);
       return true;
     },
 
@@ -1245,7 +1311,7 @@ export function createPcAppStatusPopover(deps: PcAppStatusPopoverDeps): PcAppSta
 
     toggle(anchorBounds: PcAppWorkArea): boolean {
       if (disposed) return false;
-      if (visible) {
+      if (visible || wantOpenAfterFullscreenExit) {
         hideInternal('api');
         return false;
       }
@@ -1295,6 +1361,8 @@ export function createPcAppStatusPopover(deps: PcAppStatusPopoverDeps): PcAppSta
       if (disposed) return;
       disposed = true;
       visible = false;
+      wantOpenAfterFullscreenExit = false;
+      exitingFullScreenWin = null;
       const activeWin = win;
       win = null;
       lastPushedJson = '';

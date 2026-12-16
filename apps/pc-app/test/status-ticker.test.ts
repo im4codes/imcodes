@@ -2391,19 +2391,24 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     expect(formatPcAppStatusSnapshot(mainNameWithSubPrefixSnapshot, 'en').recentItems).toEqual([]);
   });
 
-  it('disables fullscreen across platforms, uses panel + visibleOnFullScreen on macOS, guards open()/enter-full-screen, and keeps Windows isolated', () => {
-    const createMockWindow = () => {
+  it('disables fullscreen across platforms, uses panel + visibleOnFullScreen on macOS, waits for leave-full-screen before restoring bounds/focus, and handles cancel/close/dispose', () => {
+    const createMockWindow = (asyncFullscreenExit = false) => {
       const emitter = new EventEmitter();
       const wcEmitter = new EventEmitter();
       const calls: Array<{ method: string; args: unknown[] }> = [];
       let fullScreen = false;
+      let destroyed = false;
       let bounds = { x: 0, y: 0, width: 0, height: 0 };
       const win: StatusPopoverWindowLike = {
         loadURL: () => {},
         show: () => calls.push({ method: 'show', args: [] }),
         focus: () => calls.push({ method: 'focus', args: [] }),
         hide: () => calls.push({ method: 'hide', args: [] }),
-        isDestroyed: () => false,
+        destroy: () => {
+          destroyed = true;
+          calls.push({ method: 'destroy', args: [] });
+        },
+        isDestroyed: () => destroyed,
         getBounds: () => bounds,
         setBounds: (next) => {
           bounds = next;
@@ -2414,7 +2419,9 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
         setVisibleOnAllWorkspaces: (v, opts) => calls.push({ method: 'setVisibleOnAllWorkspaces', args: [v, opts] }),
         isFullScreen: () => fullScreen,
         setFullScreen: (flag) => {
-          fullScreen = flag;
+          if (!asyncFullscreenExit || flag) {
+            fullScreen = flag;
+          }
           calls.push({ method: 'setFullScreen', args: [flag] });
         },
         on: (ev, fn) => {
@@ -2433,6 +2440,11 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
         wcEmitter,
         calls,
         setFullScreenState: (v: boolean) => { fullScreen = v; },
+        setDestroyed: (v: boolean) => { destroyed = v; },
+        completeLeaveFullScreen: () => {
+          fullScreen = false;
+          emitter.emit('leave-full-screen');
+        },
         getBounds: () => bounds,
         setBoundsRaw: (b: { x: number; y: number; width: number; height: number }) => { bounds = b; },
       };
@@ -2440,8 +2452,9 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
 
     // 1. macOS (darwin) popover uses panel window + fullscreen disabled + visibleOnFullScreen
     let darwinOpts: CreateStatusPopoverWindowOptions | null = null;
-    const darwinWin = createMockWindow();
+    const darwinWin = createMockWindow(true);
     const darwinAnchor = { x: 800, y: 0, width: 120, height: 22 };
+    const updatedAnchor = { x: 1100, y: 0, width: 120, height: 22 };
     let focusMainCalls = 0;
     const darwinPopover = createPcAppStatusPopover({
       surface: 'darwin',
@@ -2478,30 +2491,47 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     ))).toBe(true);
     expect(darwinWin.calls.some((c) => c.method === 'setAlwaysOnTop' && c.args[0] === true && c.args[1] === 'pop-up-menu')).toBe(true);
 
-    // Clicking outside hides on blur cleanly (no stuck fullscreen / visible state)
+    // Clicking outside hides on blur cleanly
     darwinWin.emitter.emit('blur');
     expect(darwinPopover.isVisible()).toBe(false);
 
-    // Simulate OS unexpectedly marking window fullscreen & oversized -> open() exits fullscreen and restores compact bounds
+    // Async macOS open() when window is currently fullscreen: requests setFullScreen(false) and DEFERS setBounds/show/focus until leave-full-screen
     darwinWin.setFullScreenState(true);
     darwinWin.setBoundsRaw({ x: 0, y: 0, width: 1440, height: 900 });
     darwinWin.calls.length = 0;
     expect(darwinPopover.open(darwinAnchor)).toBe(true);
-    const exitIdx = darwinWin.calls.findIndex((c) => c.method === 'setFullScreen' && c.args[0] === false);
-    const boundsIdx = darwinWin.calls.findIndex((c) => c.method === 'setBounds');
-    const showIdx = darwinWin.calls.findIndex((c) => c.method === 'show');
-    expect(exitIdx).toBeGreaterThanOrEqual(0);
-    expect(boundsIdx).toBeGreaterThan(exitIdx);
-    expect(showIdx).toBeGreaterThan(boundsIdx);
+    expect(darwinWin.calls.some((c) => c.method === 'setFullScreen' && c.args[0] === false)).toBe(true);
+    expect(darwinWin.calls.some((c) => c.method === 'setBounds')).toBe(false);
+    expect(darwinWin.calls.some((c) => c.method === 'show')).toBe(false);
+    expect(darwinWin.calls.some((c) => c.method === 'focus')).toBe(false);
+    expect(darwinPopover.isVisible()).toBe(false);
+
+    // Anchor updates while animation is still leaving fullscreen -> leave-full-screen uses latest anchor bounds, then shows/focuses
+    darwinPopover.reposition(updatedAnchor);
+    darwinWin.completeLeaveFullScreen();
+    expect(darwinWin.calls.some((c) => c.method === 'setBounds')).toBe(true);
+    expect(darwinWin.calls.some((c) => c.method === 'show')).toBe(true);
+    expect(darwinWin.calls.some((c) => c.method === 'focus')).toBe(true);
+    expect(darwinPopover.isVisible()).toBe(true);
     expect(darwinWin.getBounds().width).toBe(STATUS_POPOVER_WIDTH);
     expect(darwinWin.getBounds().height).toBeLessThanOrEqual(STATUS_POPOVER_MAX_HEIGHT);
+    expect(darwinWin.getBounds().x).toBeGreaterThan(700);
 
-    // Simulate OS enter-full-screen event -> immediately exits fullscreen and restores anchored compact bounds
+    // Async enter-full-screen while visible: ignores transient blur during transition, waits for leave-full-screen, then restores compact bounds and re-shows
     darwinWin.setFullScreenState(true);
     darwinWin.setBoundsRaw({ x: 0, y: 0, width: 1440, height: 900 });
     darwinWin.calls.length = 0;
     darwinWin.emitter.emit('enter-full-screen');
     expect(darwinWin.calls.some((c) => c.method === 'setFullScreen' && c.args[0] === false)).toBe(true);
+    expect(darwinWin.calls.some((c) => c.method === 'setBounds')).toBe(false);
+    expect(darwinWin.calls.some((c) => c.method === 'show')).toBe(false);
+    expect(darwinPopover.isVisible()).toBe(false);
+    darwinWin.emitter.emit('blur');
+    darwinWin.completeLeaveFullScreen();
+    expect(darwinWin.calls.some((c) => c.method === 'setBounds')).toBe(true);
+    expect(darwinWin.calls.some((c) => c.method === 'show')).toBe(true);
+    expect(darwinWin.calls.some((c) => c.method === 'focus')).toBe(true);
+    expect(darwinPopover.isVisible()).toBe(true);
     expect(darwinWin.getBounds().width).toBe(STATUS_POPOVER_WIDTH);
     expect(darwinWin.getBounds().height).toBeLessThanOrEqual(STATUS_POPOVER_MAX_HEIGHT);
 
@@ -2510,9 +2540,49 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     expect(focusMainCalls).toBe(1);
     expect(darwinPopover.isVisible()).toBe(false);
 
+    // Cancelling via hide() while awaiting leave-full-screen restores compact bounds on completion WITHOUT showing/focusing
+    darwinWin.setFullScreenState(true);
+    darwinWin.setBoundsRaw({ x: 0, y: 0, width: 1440, height: 900 });
+    darwinWin.calls.length = 0;
+    darwinPopover.open(darwinAnchor);
+    darwinPopover.hide();
+    darwinWin.completeLeaveFullScreen();
+    expect(darwinWin.calls.some((c) => c.method === 'setBounds')).toBe(true);
+    expect(darwinWin.calls.some((c) => c.method === 'show')).toBe(false);
+    expect(darwinWin.calls.some((c) => c.method === 'focus')).toBe(false);
+    expect(darwinWin.calls.some((c) => c.method === 'hide')).toBe(true);
+    expect(darwinPopover.isVisible()).toBe(false);
+
+    // Closing or disposing while awaiting leave-full-screen drops delayed leave-full-screen cleanly
+    darwinWin.setFullScreenState(true);
+    darwinWin.calls.length = 0;
+    darwinPopover.open(darwinAnchor);
+    darwinWin.emitter.emit('closed');
+    darwinWin.calls.length = 0;
+    darwinWin.completeLeaveFullScreen();
+    expect(darwinWin.calls).toHaveLength(0);
+    expect(darwinPopover.isVisible()).toBe(false);
+
+    const disposeWin = createMockWindow(true);
+    const disposePopover = createPcAppStatusPopover({
+      surface: 'darwin',
+      iconPath: null,
+      getLocale: () => 'en',
+      getWorkArea: () => ({ x: 0, y: 25, width: 1440, height: 875 }),
+      createWindow: () => disposeWin.win,
+      onFocusMainWindow: () => {},
+      onSetEnabled: () => {},
+    });
+    disposeWin.setFullScreenState(true);
+    disposePopover.open(darwinAnchor);
+    disposePopover.dispose();
+    disposeWin.calls.length = 0;
+    disposeWin.completeLeaveFullScreen();
+    expect(disposeWin.calls).toHaveLength(0);
+
     // 2. Windows (win32) disables fullscreen/fullscreenable without macOS type: 'panel' or setVisibleOnAllWorkspaces
     let winOpts: CreateStatusPopoverWindowOptions | null = null;
-    const winWin = createMockWindow();
+    const winWin = createMockWindow(false);
     const winPopover = createPcAppStatusPopover({
       surface: 'win32',
       iconPath: null,
