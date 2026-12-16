@@ -1530,7 +1530,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   [MEMORY_MCP_TOOL_NAMES.LIST_MACHINES]: {
     name: MEMORY_MCP_TOOL_NAMES.LIST_MACHINES,
     description:
-      'Discover canonical controlled-node nodeIds or advisory availability; do not call it as a preflight if nodeId known. FULL nodes only.',
+      'Discover canonical controlled-node nodeIds or advisory availability; do not call it as a preflight if nodeId known. FULL only.',
     inputSchema: objectSchema({
       includeOffline: booleanSchema('Include offline/exec-disabled machines (default false).'),
     }),
@@ -1556,7 +1556,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   [MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE]: {
     name: MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE,
     description:
-      'Run shell/CLI/executable (e.g. ipmitool.exe) in session 0/SYSTEM; MUST use exec_remote (shell_session1=active user). Pass canonical 10-digit nodeId or ^^(nodeId) without calling list_machines (deprecated noncanonical legacy ref_name compat-only). Private: NEVER repeat or summarize its text; record only the task dispatch and bounded outcome facts. FULL nodes only.',
+      'Run shell/CLI/executable (e.g. ipmitool.exe) in session 0/SYSTEM; MUST use exec_remote (shell_session1=active user). Pass canonical 10-digit nodeId or ^^(nodeId) without list_machines (deprecated noncanonical legacy ref_name). Private: NEVER repeat or summarize its text; record only the task dispatch and bounded outcome facts. FULL only.',
     inputSchema: objectSchema({
       machine: stringSchema(MACHINE_TARGET_PARAM_DESC, { minLength: 1, maxLength: MACHINE_TARGET_MAX, pattern: MACHINE_TARGET_PATTERN.source }),
       command: stringSchema(`Command (<= ${REMOTE_EXEC_MAX_COMMAND_BYTES} UTF-8 bytes).`),
@@ -1579,7 +1579,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE_LIST]: {
     name: MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE_LIST,
-    description: 'List live exec_remote workloads and memory headroom on a controlled node (bypasses spawn saturation). FULL nodes only.',
+    description: 'List live exec_remote workloads & memory headroom (bypasses spawn cap). FULL only.',
     inputSchema: objectSchema({
       machine: stringSchema(MACHINE_TARGET_PARAM_DESC, { minLength: 1, maxLength: MACHINE_TARGET_MAX, pattern: MACHINE_TARGET_PATTERN.source }),
     }, ['machine']),
@@ -1609,7 +1609,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE_STOP]: {
     name: MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE_STOP,
-    description: 'Stop tracked exec_remote workload(s) or imcodes-exec-*.scope unit(s) on a controlled node (never stops PTY shells). FULL nodes only.',
+    description: 'Stop tracked exec_remote workloads or imcodes-exec-*.scope units (never PTY shells). FULL only.',
     inputSchema: objectSchema({
       machine: stringSchema(MACHINE_TARGET_PARAM_DESC, { minLength: 1, maxLength: MACHINE_TARGET_MAX, pattern: MACHINE_TARGET_PATTERN.source }),
       workload: stringSchema('Workload id or imcodes-exec-*.scope unit.', { minLength: 1, maxLength: 128 }),
@@ -1624,7 +1624,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.SEND_FILE_TO_MACHINE]: {
     name: MEMORY_MCP_TOOL_NAMES.SEND_FILE_TO_MACHINE,
-    description: 'Send file (direct/relay<=2GiB; unsafe/credential paths rejected; canonical 10-digit nodeId or ^^(nodeId) without calling list_machines; deprecated noncanonical legacy ref_name compat-only). FULL nodes only.',
+    description: 'Send file (direct/relay<=2GiB; unsafe/credential paths rejected; canonical 10-digit nodeId/^^(nodeId) without list_machines; deprecated noncanonical legacy ref_name). FULL only.',
     inputSchema: objectSchema({
       machine: stringSchema(MACHINE_TARGET_PARAM_DESC, { minLength: 1, maxLength: MACHINE_TARGET_MAX, pattern: MACHINE_TARGET_PATTERN.source }),
       sourcePath: stringSchema(`Path <=${FILE_TRANSFER_PATH_MAX_BYTES} UTF-8 bytes.`),
@@ -1640,7 +1640,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.FETCH_FILE_FROM_MACHINE]: {
     name: MEMORY_MCP_TOOL_NAMES.FETCH_FILE_FROM_MACHINE,
-    description: 'Fetch file (direct/relay; canonical 10-digit nodeId or ^^(nodeId) without calling list_machines; deprecated noncanonical legacy ref_name compat-only; atomic, overwrite=false). FULL nodes only.',
+    description: 'Fetch file (direct/relay; canonical 10-digit nodeId/^^(nodeId) without list_machines; deprecated noncanonical legacy ref_name; atomic, overwrite=false). FULL only.',
     inputSchema: objectSchema({
       machine: stringSchema(MACHINE_TARGET_PARAM_DESC, { minLength: 1, maxLength: MACHINE_TARGET_MAX, pattern: MACHINE_TARGET_PATTERN.source }),
       sourcePath: stringSchema(`Remote file path (<= ${FILE_TRANSFER_PATH_MAX_BYTES} bytes).`),
@@ -1658,9 +1658,9 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_DOCS]: {
     name: MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_DOCS,
-    description: 'Computer Use docs. FULL nodes only.',
+    description: 'Computer Use docs. FULL only.',
     inputSchema: objectSchema({
-      topic: stringSchema(`Topic (${COMPUTER_USE_DOC_TOPICS.join(', ')}).`, { enum: [...COMPUTER_USE_DOC_TOPICS] }),
+      topic: stringSchema('Doc topic.', { enum: [...COMPUTER_USE_DOC_TOPICS] }),
     }, ['topic']),
     outputSchema: objectSchema({
       status: stringSchema('ok.', { enum: ['ok'] }),
@@ -1680,7 +1680,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
         maxItems: COMPUTER_USE_MULTI_MACHINE_MAX_TARGETS,
         items: { type: 'string', minLength: 1, maxLength: MACHINE_TARGET_MAX, pattern: MACHINE_TARGET_PATTERN.source },
       },
-      tool: stringSchema(`Method (${COMPUTER_USE_TOOLS.join(', ')}).`, { enum: [...COMPUTER_USE_TOOLS] }),
+      tool: stringSchema('OCU/browser/KVM action (see enum).', { enum: [...COMPUTER_USE_TOOLS] }),
       arguments: { type: 'object', description: `Args (<=${COMPUTER_USE_MAX_ARGUMENT_BYTES}B; drag ${COMPUTER_USE_DRAG_DURATION_MIN_MS}..${COMPUTER_USE_DRAG_DURATION_MAX_MS}ms).`, additionalProperties: true },
       timeoutMs: numberSchema(`GUI/browser ${COMPUTER_USE_MIN_TIMEOUT_MS}..${COMPUTER_USE_MAX_TIMEOUT_MS} (default ${COMPUTER_USE_DEFAULT_TIMEOUT_MS}), shell_session1 ..${COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS} (default ${COMPUTER_USE_SHELL_SESSION1_DEFAULT_TIMEOUT_MS}).`, { minimum: COMPUTER_USE_MIN_TIMEOUT_MS, maximum: COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS }),
       maxConcurrency: numberSchema(`1..${COMPUTER_USE_MULTI_MACHINE_MAX_CONCURRENCY} (default ${COMPUTER_USE_MULTI_MACHINE_DEFAULT_CONCURRENCY}).`, { minimum: 1, maximum: COMPUTER_USE_MULTI_MACHINE_MAX_CONCURRENCY }),
@@ -1688,7 +1688,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
     }, ['tool']),
     outputSchema: objectSchema({
       status: { type: 'string', enum: ['ok'] },
-      outcome: stringSchema(`(${COMPUTER_USE_OUTCOMES.join(' | ')}).`, { enum: [...COMPUTER_USE_OUTCOMES] }),
+      outcome: stringSchema('Outcome.', { enum: [...COMPUTER_USE_OUTCOMES] }),
       result: { type: 'object', additionalProperties: true },
       diagnostic: { type: 'string' },
       batch: { type: 'boolean' },
@@ -1698,7 +1698,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.CLOUD_DOCS]: {
     name: MEMORY_MCP_TOOL_NAMES.CLOUD_DOCS,
-    description: 'Run `imcodes cloud-docs` (["list"], ["read","<docId>"], ["docs"]). Cite `[CloudDoc: <name> | id=<docId>]` on every turn and every mention incl. rename (never bare filename; id=<docId>). FULL nodes only.',
+    description: 'Run `imcodes cloud-docs` (["list"], ["read","<docId>"], ["docs"]). Cite `[CloudDoc: <name> | id=<docId>]` on every turn and every mention incl. rename (never bare filename; id=<docId>). FULL only.',
     inputSchema: objectSchema({
       args: {
         type: 'array',
@@ -1711,7 +1711,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN]: {
     name: MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN,
-    description: 'Open E2E TCP port-forward tunnel (binds 127.0.0.1 on listenNode). FULL nodes only.',
+    description: 'Open E2E TCP tunnel (127.0.0.1 on listenNode). FULL only.',
     inputSchema: objectSchema({
       targetNode: stringSchema('Target nodeId, ^^(nodeId), serverId, or self.', { minLength: 1, maxLength: 128 }),
       targetPort: numberSchema('Target TCP port (1..65535).', { minimum: 1, maximum: 65_535 }),
@@ -1741,7 +1741,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_LIST]: {
     name: MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_LIST,
-    description: 'List active tunnels. FULL nodes only.',
+    description: 'List active tunnels. FULL only.',
     inputSchema: objectSchema({
       node: stringSchema('Filter by nodeId, serverId, or self.', { minLength: 1, maxLength: 128 }),
     }),
@@ -1774,7 +1774,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_CLOSE]: {
     name: MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_CLOSE,
-    description: 'Close tunnel by id or all=true. FULL nodes only.',
+    description: 'Close tunnel by id or all=true. FULL only.',
     inputSchema: objectSchema({
       tunnelId: stringSchema('Tunnel id.', { minLength: 1, maxLength: 64 }),
       all: booleanSchema('Close all active tunnels.'),
@@ -1791,7 +1791,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.RENAME_MACHINE]: {
     name: MEMORY_MCP_TOOL_NAMES.RENAME_MACHINE,
-    description: 'Rename controlled machine display name. FULL nodes only.',
+    description: 'Rename machine display name. FULL only.',
     inputSchema: objectSchema({
       machine: stringSchema('nodeId, ^^(nodeId), or serverId.', { minLength: 1, maxLength: 128 }),
       displayName: stringSchema(`New name (1..${MACHINE_DISPLAY_NAME_MAX}).`, { minLength: 1, maxLength: MACHINE_DISPLAY_NAME_MAX }),
@@ -1805,7 +1805,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.SET_MACHINE_REMARK]: {
     name: MEMORY_MCP_TOOL_NAMES.SET_MACHINE_REMARK,
-    description: `Set or clear controlled machine remark (<=${SERVER_REMARK_MAX_CHARS} cp; null/"" clears). FULL nodes only.`,
+    description: `Set/clear machine remark (<=${SERVER_REMARK_MAX_CHARS} cp; null/"" clears). FULL only.`,
     inputSchema: objectSchema({
       machine: stringSchema('nodeId, ^^(nodeId), or serverId.', { minLength: 1, maxLength: 128 }),
       remark: { type: ['string', 'null'], description: `Remark <=${SERVER_REMARK_MAX_CHARS} cp; null or "" clears.` },
@@ -1819,7 +1819,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.LIST_MACHINE_GROUPS]: {
     name: MEMORY_MCP_TOOL_NAMES.LIST_MACHINE_GROUPS,
-    description: 'List accessible machine groups. FULL nodes only.',
+    description: 'List machine groups. FULL only.',
     inputSchema: objectSchema({}),
     outputSchema: objectSchema({
       status: stringSchema('ok.', { enum: ['ok'] }),
@@ -1835,7 +1835,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.ADD_MACHINE_TO_GROUP]: {
     name: MEMORY_MCP_TOOL_NAMES.ADD_MACHINE_TO_GROUP,
-    description: 'Add owned controlled machine to group (teamId or groupName). FULL nodes only.',
+    description: 'Add machine to group (teamId/groupName). FULL only.',
     inputSchema: objectSchema({
       machine: stringSchema('nodeId, ^^(nodeId), or serverId.', { minLength: 1, maxLength: 128 }),
       teamId: stringSchema('Group id.', { minLength: 1, maxLength: 128 }),
@@ -1852,7 +1852,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.REMOVE_MACHINE_FROM_GROUP]: {
     name: MEMORY_MCP_TOOL_NAMES.REMOVE_MACHINE_FROM_GROUP,
-    description: 'Remove owned controlled machine from group (teamId or groupName). FULL nodes only.',
+    description: 'Remove machine from group (teamId/groupName). FULL only.',
     inputSchema: objectSchema({
       machine: stringSchema('nodeId, ^^(nodeId), or serverId.', { minLength: 1, maxLength: 128 }),
       teamId: stringSchema('Group id.', { minLength: 1, maxLength: 128 }),

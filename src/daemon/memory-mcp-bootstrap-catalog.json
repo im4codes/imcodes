@@ -4521,7 +4521,7 @@
     },
     {
       "name": "list_machines",
-      "description": "Discover canonical controlled-node nodeIds or advisory availability; do not call it as a preflight if nodeId known. FULL nodes only.",
+      "description": "Discover canonical controlled-node nodeIds or advisory availability; do not call it as a preflight if nodeId known. FULL only.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4605,7 +4605,7 @@
     },
     {
       "name": "exec_remote",
-      "description": "Run shell/CLI/executable (e.g. ipmitool.exe) in session 0/SYSTEM; MUST use exec_remote (shell_session1=active user). Pass canonical 10-digit nodeId or ^^(nodeId) without calling list_machines (deprecated noncanonical legacy ref_name compat-only). Private: NEVER repeat or summarize its text; record only the task dispatch and bounded outcome facts. FULL nodes only.",
+      "description": "Run shell/CLI/executable (e.g. ipmitool.exe) in session 0/SYSTEM; MUST use exec_remote (shell_session1=active user). Pass canonical 10-digit nodeId or ^^(nodeId) without list_machines (deprecated noncanonical legacy ref_name). Private: NEVER repeat or summarize its text; record only the task dispatch and bounded outcome facts. FULL only.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4706,7 +4706,7 @@
     },
     {
       "name": "exec_remote_list",
-      "description": "List live exec_remote workloads and memory headroom on a controlled node (bypasses spawn saturation). FULL nodes only.",
+      "description": "List live exec_remote workloads & memory headroom (bypasses spawn cap). FULL only.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4827,7 +4827,7 @@
     },
     {
       "name": "exec_remote_stop",
-      "description": "Stop tracked exec_remote workload(s) or imcodes-exec-*.scope unit(s) on a controlled node (never stops PTY shells). FULL nodes only.",
+      "description": "Stop tracked exec_remote workloads or imcodes-exec-*.scope units (never PTY shells). FULL only.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4888,7 +4888,7 @@
     },
     {
       "name": "send_file_to_machine",
-      "description": "Send file (direct/relay<=2GiB; unsafe/credential paths rejected; canonical 10-digit nodeId or ^^(nodeId) without calling list_machines; deprecated noncanonical legacy ref_name compat-only). FULL nodes only.",
+      "description": "Send file (direct/relay<=2GiB; unsafe/credential paths rejected; canonical 10-digit nodeId/^^(nodeId) without list_machines; deprecated noncanonical legacy ref_name). FULL only.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4955,7 +4955,7 @@
     },
     {
       "name": "fetch_file_from_machine",
-      "description": "Fetch file (direct/relay; canonical 10-digit nodeId or ^^(nodeId) without calling list_machines; deprecated noncanonical legacy ref_name compat-only; atomic, overwrite=false). FULL nodes only.",
+      "description": "Fetch file (direct/relay; canonical 10-digit nodeId/^^(nodeId) without list_machines; deprecated noncanonical legacy ref_name; atomic, overwrite=false). FULL only.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5029,7 +5029,7 @@
     },
     {
       "name": "computer_use_docs",
-      "description": "Computer Use docs. FULL nodes only.",
+      "description": "Computer Use docs. FULL only.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5108,12 +5108,23 @@
               "list_apps",
               "get_app_state",
               "accessibility_tree",
+              "screenshot",
               "click",
+              "move",
+              "mouse_down",
+              "mouse_up",
+              "right_click",
+              "double_click",
+              "triple_click",
+              "middle_click",
               "perform_secondary_action",
               "scroll",
               "drag",
+              "type",
               "type_text",
+              "key",
               "press_key",
+              "hold_key",
               "set_value",
               "action_batch",
               "shell_session1",
@@ -5126,7 +5137,9 @@
               "browser_evaluate",
               "browser_batch",
               "browser_close",
-              "unlock_screen"
+              "unlock_screen",
+              "kvm_msd",
+              "kvm_atx"
             ]
           },
           "arguments": {
@@ -5189,12 +5202,23 @@
                   "list_apps",
                   "get_app_state",
                   "accessibility_tree",
+                  "screenshot",
                   "click",
+                  "move",
+                  "mouse_down",
+                  "mouse_up",
+                  "right_click",
+                  "double_click",
+                  "triple_click",
+                  "middle_click",
                   "perform_secondary_action",
                   "scroll",
                   "drag",
+                  "type",
                   "type_text",
+                  "key",
                   "press_key",
+                  "hold_key",
                   "set_value",
                   "action_batch",
                   "shell_session1",
@@ -5207,7 +5231,9 @@
                   "browser_evaluate",
                   "browser_batch",
                   "browser_close",
-                  "unlock_screen"
+                  "unlock_screen",
+                  "kvm_msd",
+                  "kvm_atx"
                 ]
               },
               "content": {
@@ -5309,7 +5335,7 @@
     },
     {
       "name": "cloud_docs",
-      "description": "Run `imcodes cloud-docs` ([\"list\"], [\"read\",\"<docId>\"], [\"docs\"]). Cite `[CloudDoc: <name> | id=<docId>]` on every turn and every mention incl. rename (never bare filename; id=<docId>). FULL nodes only.",
+      "description": "Run `imcodes cloud-docs` ([\"list\"], [\"read\",\"<docId>\"], [\"docs\"]). Cite `[CloudDoc: <name> | id=<docId>]` on every turn and every mention incl. rename (never bare filename; id=<docId>). FULL only.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5332,7 +5358,7 @@
     },
     {
       "name": "port_forward_open",
-      "description": "Open E2E TCP port-forward tunnel (binds 127.0.0.1 on listenNode). FULL nodes only.",
+      "description": "Open E2E TCP tunnel (127.0.0.1 on listenNode). FULL only.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5473,7 +5499,7 @@
     },
     {
       "name": "port_forward_list",
-      "description": "List active tunnels. FULL nodes only.",
+      "description": "List active tunnels. FULL only.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5609,7 +5635,7 @@
     },
     {
       "name": "port_forward_close",
-      "description": "Close tunnel by id or all=true. FULL nodes only.",
+      "description": "Close tunnel by id or all=true. FULL only.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5663,7 +5689,7 @@
     },
     {
       "name": "rename_machine",
-      "description": "Rename controlled machine display name. FULL nodes only.",
+      "description": "Rename machine display name. FULL only.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5719,7 +5745,7 @@
     },
     {
       "name": "set_machine_remark",
-      "description": "Set or clear controlled machine remark (<=20 cp; null/\"\" clears). FULL nodes only.",
+      "description": "Set/clear machine remark (<=20 cp; null/\"\" clears). FULL only.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5778,7 +5804,7 @@
     },
     {
       "name": "list_machine_groups",
-      "description": "List accessible machine groups. FULL nodes only.",
+      "description": "List machine groups. FULL only.",
       "inputSchema": {
         "type": "object",
         "properties": {},
@@ -5831,7 +5857,7 @@
     },
     {
       "name": "add_machine_to_group",
-      "description": "Add owned controlled machine to group (teamId or groupName). FULL nodes only.",
+      "description": "Add machine to group (teamId/groupName). FULL only.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5899,7 +5925,7 @@
     },
     {
       "name": "remove_machine_from_group",
-      "description": "Remove owned controlled machine from group (teamId or groupName). FULL nodes only.",
+      "description": "Remove machine from group (teamId/groupName). FULL only.",
       "inputSchema": {
         "type": "object",
         "properties": {
