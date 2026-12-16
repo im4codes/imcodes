@@ -9,7 +9,7 @@ import { useTranslation } from 'react-i18next';
 import { patchSession, patchSubSession } from '../api.js';
 import { formatCodexPresetError } from './cc-preset-form.js';
 import { useSupervisorDefaults } from '../hooks/useSupervisorDefaults.js';
-import { readCachedTransportModels, supportsDynamicTransportModels, useTransportModels } from '../hooks/useTransportModels.js';
+import { formatTransportModelLabel, readCachedTransportModels, supportsDynamicTransportModels, useTransportModels } from '../hooks/useTransportModels.js';
 import type { WsClient } from '../ws-client.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE, SESSION_AGENT_TYPES, TRANSPORT_SESSION_AGENT_TYPES, getSessionRuntimeType, type SessionAgentType } from '@shared/agent-types.js';
 import { CODEBUDDY_PROVIDER_IDS } from '@shared/codebuddy.js';
@@ -721,6 +721,10 @@ export function SessionSettingsDialog({
     // subsequent explicit model selection made by the user.
     setSessionModel(providerDefaultModel(agentType) ?? '');
   }, [agentType, type, sessionDynamicModels.defaultModel, sessionDynamicModels.models]);
+  const sessionDynamicModelMap = useMemo(
+    () => new Map(sessionDynamicModels.models.map((entry) => [entry.id, entry])),
+    [sessionDynamicModels.models],
+  );
   const sessionModelOptions = useMemo(() => {
     if (agentType === AGY_SDK_PROVIDER_ID && sessionDynamicModels.models.length > 0) {
       // The hook already supplies fallback options until a real catalog arrives.
@@ -1384,7 +1388,7 @@ export function SessionSettingsDialog({
                 >
                   {!sessionModel && <option value="">{t('session.modelSettings.default')}</option>}
                   {sessionModelOptions.map((modelId) => (
-                    <option key={modelId} value={modelId}>{modelId}</option>
+                    <option key={modelId} value={modelId}>{formatTransportModelLabel(sessionDynamicModelMap.get(modelId) ?? modelId)}</option>
                   ))}
                 </select>
                 <div class="session-settings-model-actions">

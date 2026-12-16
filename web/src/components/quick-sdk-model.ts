@@ -30,6 +30,7 @@ import {
   readCachedTransportModels,
   supportsDynamicTransportModels,
   type CachedTransportModelCatalog,
+  type TransportModelInfo,
   type TransportModelState,
 } from '../hooks/useTransportModels.js';
 import type { SessionInfo } from '../types.js';
@@ -244,6 +245,38 @@ export interface ResolvedCrossSdkModels {
   models: string[];
   defaultModel: string | null;
   loading: boolean;
+}
+
+export function resolveCrossSdkModelDetails(options: {
+  sdk: string;
+  sessionName?: string | null;
+  ccPreset?: string | null;
+  targetScope?: string | null;
+  dynamicState?: Pick<TransportModelState, 'models'> | null;
+  cachedCatalog?: CachedTransportModelCatalog | null;
+}): ReadonlyMap<string, TransportModelInfo> {
+  const { sdk, sessionName, ccPreset, targetScope, dynamicState } = options;
+  const normalizedPreset = ccPreset?.trim() || null;
+  const cachedCatalog = options.cachedCatalog !== undefined
+    ? options.cachedCatalog
+    : readCachedTransportModels(
+        buildTransportModelCatalogIdentity({
+          agentType: sdk,
+          ccPreset: normalizedPreset,
+          sessionName,
+          targetScope,
+        }),
+        sdk,
+        targetScope,
+      );
+  const details = new Map<string, TransportModelInfo>();
+  for (const entry of cachedCatalog?.models ?? []) {
+    if (entry.id) details.set(entry.id, entry);
+  }
+  for (const entry of dynamicState?.models ?? []) {
+    if (entry.id) details.set(entry.id, entry);
+  }
+  return details;
 }
 
 export function resolveCrossSdkModels(options: {

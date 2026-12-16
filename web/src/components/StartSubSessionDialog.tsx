@@ -14,7 +14,7 @@ import { CLAUDE_SDK_EFFORT_LEVELS, CODEX_SDK_EFFORT_LEVELS, COPILOT_SDK_EFFORT_L
 import { DEFAULT_CUSTOM_PROVIDER_SDK, getSessionAgentGroups, getSessionAgentLabel, isCustomProviderTransportSdk, isSessionAgentChoiceHidden, isSessionAgentChoiceNonInteractive, isSessionAgentTypeHiddenProcess, isSessionAgentTypeSelectable, SESSION_AGENT_GROUP_LABEL_KEYS } from './session-agent-options.js';
 import { SdkModeRecommendation } from './SdkModeRecommendation.js';
 import { QwenCodingPlanHint } from './QwenCodingPlanHint.js';
-import { useTransportModels, supportsDynamicTransportModels } from '../hooks/useTransportModels.js';
+import { formatTransportModelLabel, useTransportModels, supportsDynamicTransportModels } from '../hooks/useTransportModels.js';
 import { useCcPresets } from '../hooks/useCcPresets.js';
 import { CcPresetEditorPanel } from './CcPresetManager.js';
 import { ModelCombobox } from './ModelCombobox.js';
@@ -507,7 +507,11 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
     undefined,
     creationTargetScope,
   );
-  const selectedDynamicModel = transportModels.models.find((model) => model.id === requestedModel);
+  const transportModelMap = useMemo(
+    () => new Map(transportModels.models.map((model) => [model.id, model])),
+    [transportModels.models],
+  );
+  const selectedDynamicModel = transportModelMap.get(requestedModel);
   const thinkingLevels = (effectiveType === 'claude-code-sdk' || effectiveType === CLAUDE_CODE_CLI_SDK_AGENT_TYPE)
     ? CLAUDE_SDK_EFFORT_LEVELS
     : effectiveType === 'codex-sdk'
@@ -1078,7 +1082,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
                       <option value={selectedModel}>{selectedModel}</option>
                     )}
                     {modelSuggestions.map((model) => (
-                      <option key={model} value={model}>{model}</option>
+                      <option key={model} value={model}>{formatTransportModelLabel(transportModelMap.get(model) ?? model)}</option>
                     ))}
                   </select>
                 );

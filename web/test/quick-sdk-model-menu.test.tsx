@@ -2745,4 +2745,77 @@ describe('QuickSdkModelMenu inside SessionControls', () => {
       vi.clearAllMocks();
     }
   });
+
+  it('displays model descriptions in QuickSdkModelMenu for both same-SDK and cross-SDK codebuddy-cn models', async () => {
+    const rendered = renderSessionControls({
+      name: 'deck_cb_brain',
+      agentType: 'codebuddy-cn',
+      requestedModel: 'hy4flash-free',
+      activeModel: 'hy4flash-free',
+    });
+
+    const trigger = rendered.container.querySelector('[data-testid="session-model-trigger"]') as HTMLButtonElement;
+    fireEvent.click(trigger);
+
+    const listReq = await waitFor(() => {
+      const req = rendered.ws.send.mock.calls
+        .map((call: unknown[]) => call[0] as Record<string, unknown>)
+        .filter((m) => m?.type === TRANSPORT_MSG.LIST_MODELS && m?.agentType === 'codebuddy-cn')
+        .at(-1);
+      expect(req).toBeDefined();
+      return req!;
+    });
+
+    rendered.ws.emitMessage({
+      type: TRANSPORT_MSG.MODELS_RESPONSE,
+      agentType: 'codebuddy-cn',
+      sessionName: 'deck_cb_brain',
+      requestId: listReq.requestId,
+      models: [
+        { id: 'hy4flash-free', name: 'Hy4 flash', description: 'x0.00 credits', free: true },
+        { id: 'hy4std', name: 'Hy4', description: 'x0.29 credits' },
+      ],
+      defaultModel: 'hy4flash-free',
+    });
+
+    await waitFor(() => {
+      const items = Array.from(document.body.querySelectorAll('.quick-sdk-model-item')).map((el) => el.textContent);
+      expect(items.some((text) => text?.includes('hy4flash-free (x0.00 credits)'))).toBe(true);
+      expect(items.some((text) => text?.includes('hy4std (x0.29 credits)'))).toBe(true);
+    });
+
+    // Also switch preview to another SDK and back to codebuddy-cn cross-SDK list
+    rendered.unmount();
+    const crossRendered = renderSessionControls({
+      name: 'deck_codex_brain',
+      agentType: 'codex-sdk',
+      requestedModel: 'gpt-6-sol',
+    });
+    fireEvent.click(crossRendered.container.querySelector('[data-testid="session-model-trigger"]') as HTMLButtonElement);
+    fireEvent.click(document.body.querySelector('[data-sdk-id="codebuddy-cn"]') as HTMLButtonElement);
+    const crossReq = await waitFor(() => {
+      const req = crossRendered.ws.send.mock.calls
+        .map((call: unknown[]) => call[0] as Record<string, unknown>)
+        .filter((m) => m?.type === TRANSPORT_MSG.LIST_MODELS && m?.agentType === 'codebuddy-cn')
+        .at(-1);
+      expect(req).toBeDefined();
+      return req!;
+    });
+    crossRendered.ws.emitMessage({
+      type: TRANSPORT_MSG.MODELS_RESPONSE,
+      agentType: 'codebuddy-cn',
+      sessionName: 'deck_codex_brain',
+      requestId: crossReq.requestId,
+      models: [
+        { id: 'hy4flash-free', name: 'Hy4 flash', description: 'x0.00 credits', free: true },
+        { id: 'hy4std', name: 'Hy4', description: 'x0.29 credits' },
+      ],
+      defaultModel: 'hy4flash-free',
+    });
+    await waitFor(() => {
+      const btn = document.body.querySelector('[data-cross-model-id="hy4flash-free"]') as HTMLButtonElement | null;
+      expect(btn?.textContent).toContain('hy4flash-free (x0.00 credits)');
+    });
+    crossRendered.unmount();
+  });
 });

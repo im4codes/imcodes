@@ -19,6 +19,7 @@ import {
 } from '@shared/agent-availability.js';
 import {
   buildTransportModelCatalogIdentity,
+  formatTransportModelLabel,
   supportsDynamicTransportModels,
   useTransportModels,
 } from '../hooks/useTransportModels.js';
@@ -38,6 +39,7 @@ import {
   findQuickSdkChoice,
   getQuickSwitchableSdkGroups,
   pickFirstSelectableQuickSdk,
+  resolveCrossSdkModelDetails,
   resolveCrossSdkModels,
   resolveEffectiveCrossSdkPreset,
 } from './quick-sdk-model.js';
@@ -157,6 +159,16 @@ function CrossSdkPreviewCatalog({
     }),
     [previewSdk, sessionName, effectivePreset, effectivePresetEntry, targetScope, dynamicModels],
   );
+  const modelDetails = useMemo(
+    () => resolveCrossSdkModelDetails({
+      sdk: previewSdk,
+      sessionName,
+      ccPreset: effectivePreset,
+      targetScope,
+      dynamicState: dynamicModels,
+    }),
+    [previewSdk, sessionName, effectivePreset, targetScope, dynamicModels],
+  );
 
   return (
     <>
@@ -178,19 +190,22 @@ function CrossSdkPreviewCatalog({
 
       {renderDynamicModelStatus(catalog.loading, dynamicModels.error, t('session.quickSwitch.loadingModels'))}
 
-      {catalog.models.map((modelId) => (
-        <button
-          key={modelId}
-          type="button"
-          data-cross-model-id={modelId}
-          class="menu-item quick-sdk-model-item"
-          disabled={switching}
-          onClick={() => onSelectCrossModel(modelId)}
-          title={modelId}
-        >
-          <span class="quick-sdk-model-item-text">○ {modelId}</span>
-        </button>
-      ))}
+      {catalog.models.map((modelId) => {
+        const label = formatTransportModelLabel(modelDetails.get(modelId) ?? modelId);
+        return (
+          <button
+            key={modelId}
+            type="button"
+            data-cross-model-id={modelId}
+            class="menu-item quick-sdk-model-item"
+            disabled={switching}
+            onClick={() => onSelectCrossModel(modelId)}
+            title={label}
+          >
+            <span class="quick-sdk-model-item-text">○ {label}</span>
+          </button>
+        );
+      })}
 
       {!catalog.loading && catalog.models.length === 0 && (
         <div class="quick-sdk-empty-row" data-testid="quick-sdk-empty">

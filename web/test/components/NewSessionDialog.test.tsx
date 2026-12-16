@@ -3095,4 +3095,45 @@ describe('NewSessionDialog', () => {
       agentType: AGY_SDK_PROVIDER_ID,
     }));
   });
+
+  it('displays codebuddy-cn free/credit model descriptions cleanly while submitting the raw model id', async () => {
+    const ws = makeWs();
+    render(<NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
+
+    fireEvent.input(screen.getByPlaceholderText('my-project'), { target: { value: 'cb-app' } });
+    fireEvent.input(screen.getByPlaceholderText('~/.imcodes/projects/my-project'), { target: { value: '~/projects/cb-app' } });
+    selectAgent('codebuddy-cn');
+
+    const request = await waitFor(() => {
+      const match = ws.send.mock.calls.find((call) => (
+        call[0]?.type === 'transport.list_models' && call[0]?.agentType === 'codebuddy-cn'
+      ))?.[0];
+      expect(match).toBeDefined();
+      return match;
+    });
+
+    act(() => ws.emit({
+      type: 'transport.models_response',
+      agentType: 'codebuddy-cn',
+      requestId: request?.requestId,
+      models: [
+        { id: 'hy4std', name: 'Hy4', description: 'x0.29 credits' },
+        { id: 'hy4flash-free', name: 'Hy4 flash', description: 'x0.00 credits', free: true },
+      ],
+      defaultModel: 'hy4flash-free',
+    }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('option', { name: 'hy4flash-free (x0.00 credits)' })).toBeDefined();
+      expect(screen.getByRole('option', { name: 'hy4std (x0.29 credits)' })).toBeDefined();
+    });
+    const selects = screen.getAllByRole('combobox') as HTMLSelectElement[];
+    expect(selects[0].value).toBe('hy4flash-free');
+    fireEvent.click(screen.getByRole('button', { name: /start/i }));
+
+    expect(ws.sendSessionCommand).toHaveBeenCalledWith('start', expect.objectContaining({
+      agentType: 'codebuddy-cn',
+      requestedModel: 'hy4flash-free',
+    }));
+  });
 });

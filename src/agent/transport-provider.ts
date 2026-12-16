@@ -955,6 +955,8 @@ export interface TransportProvider {
 export interface ProviderModelInfo {
   id: string;
   name?: string;
+  description?: string;
+  free?: boolean;
   supportsReasoningEffort?: boolean;
   /** Exact per-model effort values reported by the provider, in provider order. */
   supportedEffortLevels?: readonly TransportEffortLevel[];

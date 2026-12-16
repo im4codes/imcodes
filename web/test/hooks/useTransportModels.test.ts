@@ -59,6 +59,7 @@ describe('supportsDynamicTransportModels', () => {
 import { renderHook, act } from '@testing-library/preact';
 import {
   useTransportModels,
+  formatTransportModelLabel,
   getStaticFallbackModels,
   readCachedTransportModels,
   writeCachedTransportModels,
@@ -447,6 +448,43 @@ describe('useTransportModels caching and fallbacks', () => {
     const nonPresetCodex = renderHook(() => useTransportModels(null, 'codex-sdk', undefined, 'sess', 'srv-a'));
     expect(nonPresetCodex.result.current.models.length).toBeGreaterThan(0);
     expect(nonPresetCodex.result.current.defaultModel).toBeTruthy();
+  });
+
+  it('preserves model description/free metadata in cache and formats labels cleanly', () => {
+    expect(formatTransportModelLabel({ id: 'hy4flash-free', name: 'Hy4 flash', description: 'x0.00 credits' }))
+      .toBe('hy4flash-free (x0.00 credits)');
+    expect(formatTransportModelLabel({ id: 'hy3', name: 'Hy3' })).toBe('hy3');
+    expect(formatTransportModelLabel('glm-5.4')).toBe('glm-5.4');
+
+    let listener: ((msg: unknown) => void) | undefined;
+    const ws = {
+      connected: true,
+      onMessage: (cb: (msg: unknown) => void) => { listener = cb; return () => {}; },
+      requestTransportModels: vi.fn(() => 'req-cb'),
+    } as unknown as WsClient;
+    const { result } = renderHook(() => useTransportModels(ws, CODEBUDDY_PROVIDER_IDS.CHINA, undefined, 'cb-sess', 'srv-cb'));
+    act(() => listener?.({
+      type: TRANSPORT_MSG.MODELS_RESPONSE,
+      agentType: CODEBUDDY_PROVIDER_IDS.CHINA,
+      sessionName: 'cb-sess',
+      requestId: 'req-cb',
+      models: [
+        { id: 'hy4std', name: 'Hy4', description: 'x0.29 credits' },
+        { id: 'hy4flash-free', name: 'Hy4 flash', description: 'x0.00 credits', free: true },
+      ],
+      defaultModel: 'hy4flash-free',
+    }));
+
+    expect(result.current.models).toEqual([
+      { id: 'hy4std', name: 'Hy4', description: 'x0.29 credits' },
+      { id: 'hy4flash-free', name: 'Hy4 flash', description: 'x0.00 credits', free: true },
+    ]);
+    const cached = readCachedTransportModels(
+      'srv-cb\0cb-sess\0codebuddy-cn\0',
+      CODEBUDDY_PROVIDER_IDS.CHINA,
+      'srv-cb',
+    );
+    expect(cached?.models).toEqual(result.current.models);
   });
 
 });

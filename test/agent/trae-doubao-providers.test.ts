@@ -91,6 +91,10 @@ function makeFakeSpawnedAcpChild(opts: {
   stderrText?: string;
   exitCode?: number;
   respondInitialize?: boolean;
+  requireClientInfo?: boolean;
+  availableModels?: Array<{ modelId: string; name?: string; description?: string }>;
+  currentModelId?: string;
+  onInitialize?: (params: Record<string, unknown> | undefined) => void;
 }) {
   const child = new EventEmitter() as EventEmitter & {
     stdin: PassThrough;
@@ -117,13 +121,26 @@ function makeFakeSpawnedAcpChild(opts: {
     stdinBuf = lines.pop() ?? '';
     for (const line of lines) {
       if (!line.trim()) continue;
-      let msg: { id?: unknown; method?: string };
+      let msg: { id?: unknown; method?: string; params?: Record<string, unknown> };
       try {
-        msg = JSON.parse(line) as { id?: unknown; method?: string };
+        msg = JSON.parse(line) as { id?: unknown; method?: string; params?: Record<string, unknown> };
       } catch {
         continue;
       }
       if (msg.method === 'initialize' && opts.respondInitialize) {
+        opts.onInitialize?.(msg.params);
+        const clientInfo = msg.params?.clientInfo as { name?: unknown } | undefined;
+        if (opts.requireClientInfo && (typeof clientInfo?.name !== 'string' || !clientInfo.name.trim())) {
+          child.stdout.write(`${JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: {
+              code: -32602,
+              message: 'Invalid params: Product name is required. Provide a non-empty clientInfo.name in initialize.',
+            },
+          })}\n`);
+          continue;
+        }
         child.stdout.write(`${JSON.stringify({
           jsonrpc: '2.0',
           id: msg.id,
@@ -131,6 +148,20 @@ function makeFakeSpawnedAcpChild(opts: {
             protocolVersion: 1,
             agentCapabilities: { loadSession: true },
             agentInfo: { name: 'test-acp', version: '1.0.0' },
+          },
+        })}\n`);
+      } else if (msg.method === 'session/new') {
+        child.stdout.write(`${JSON.stringify({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            sessionId: 'acp-new-1',
+            ...(opts.availableModels ? {
+              models: {
+                currentModelId: opts.currentModelId ?? opts.availableModels[0]?.modelId ?? null,
+                availableModels: opts.availableModels,
+              },
+            } : {}),
           },
         })}\n`);
       }
@@ -565,5 +596,38 @@ describe('TraeCliProvider & DoubaoCliProvider', () => {
         prompt: [{ type: 'text', text: 'follow up instruction' }],
       }));
     }
+  });
+
+  it('sends non-empty clientInfo in Doubao initialize handshake and lists models cleanly', async () => {
+    let seenInit: Record<string, unknown> | undefined;
+    spawnHook.impl = () => makeFakeSpawnedAcpChild({
+      respondInitialize: true,
+      requireClientInfo: true,
+      onInitialize: (params) => { seenInit = params; },
+      currentModelId: '9',
+      availableModels: [
+        { modelId: '9', name: 'Auto' },
+        { modelId: 'seed-2-2-preview', name: '豆包 2.2 Turbo' },
+      ],
+    });
+
+    const doubao = new DoubaoCliProvider();
+    await doubao.connect({ binaryPath: '/opt/doubao/doubao' });
+    expect(seenInit).toMatchObject({
+      protocolVersion: 1,
+      clientInfo: { name: 'imcodes', version: '1.0.0' },
+    });
+
+    const listed = await doubao.listModels(true);
+    expect(listed).toEqual({
+      models: [
+        { id: '9', name: 'Auto' },
+        { id: 'seed-2-2-preview', name: '豆包 2.2 Turbo' },
+      ],
+      defaultModel: '9',
+      isAuthenticated: true,
+    });
+
+    await doubao.disconnect();
   });
 });

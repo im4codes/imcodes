@@ -2,12 +2,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { RequestError } from '@agentclientprotocol/sdk/unstable';
 import {
   AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES,
   AGENT_DELEGATION_NOTIFICATION_RESULTS,
 } from '../../shared/agent-delegation.js';
 import {
   CODEBUDDY_CHINA_DEFAULT_MODEL,
+  CODEBUDDY_CHINA_MODEL_FALLBACK,
+  CODEBUDDY_CHINA_RETIRED_MODELS,
   CODEBUDDY_CLI_PATH_ENVIRONMENT_VARIABLE,
   CODEBUDDY_ENVIRONMENT_VARIABLE,
   CODEBUDDY_PROVIDER_IDS,
@@ -373,20 +376,159 @@ describe('CodeBuddy ACP providers', () => {
     }));
   });
 
-  it('defaults only China sessions to the limited-time-free Hy3 model', async () => {
-    const createSession = vi.spyOn(KimiSdkProvider.prototype, 'createSession')
-      .mockResolvedValue('route');
+  it('defaults only China sessions to hy4flash-free via profile.defaultModel so default fallback stays enabled', async () => {
+    expect(CODEBUDDY_CHINA_DEFAULT_MODEL).toBe('hy4flash-free');
+    expect(CODEBUDDY_CHINA_MODEL_FALLBACK[0]).toBe('hy4flash-free');
+    expect(CODEBUDDY_CHINA_RETIRED_MODELS.has('hy3')).toBe(true);
+    expect(CODEBUDDY_CHINA_RETIRED_MODELS.has('hy3-x')).toBe(true);
 
-    await new CodeBuddyChinaProvider().createSession({ sessionKey: 'cn', cwd: '/tmp' });
-    expect(createSession).toHaveBeenLastCalledWith(expect.objectContaining({
-      agentId: CODEBUDDY_CHINA_DEFAULT_MODEL,
-    }));
+    const china = new CodeBuddyChinaProvider();
+    await china.createSession({ sessionKey: 'cn', cwd: '/tmp' });
+    const cnState = (china as any).sessions.get('cn');
+    expect(cnState.model).toBe('hy4flash-free');
+    expect(cnState.modelIsDefault).toBe(true);
 
-    await new CodeBuddyChinaProvider().createSession({ sessionKey: 'cn-model', cwd: '/tmp', agentId: 'glm-5.2' });
-    expect(createSession).toHaveBeenLastCalledWith(expect.objectContaining({ agentId: 'glm-5.2' }));
+    await china.createSession({ sessionKey: 'cn-model', cwd: '/tmp', agentId: 'glm-5.4' });
+    const explicitState = (china as any).sessions.get('cn-model');
+    expect(explicitState.model).toBe('glm-5.4');
+    expect(explicitState.modelIsDefault).toBe(false);
 
-    await new CodeBuddyInternationalProvider().createSession({ sessionKey: 'global', cwd: '/tmp' });
-    expect(createSession.mock.calls.at(-1)?.[0].agentId).toBeUndefined();
+    const intl = new CodeBuddyInternationalProvider();
+    await intl.createSession({ sessionKey: 'global', cwd: '/tmp' });
+    const intlState = (intl as any).sessions.get('global');
+    expect(intlState.model).toBeUndefined();
+    expect(intlState.modelIsDefault).toBe(false);
+  });
+
+  it('preserves model credit descriptions/free hints and falls back cleanly from retired hy3/hy3-x without overriding valid user models', async () => {
+    const provider = new CodeBuddyChinaProvider();
+    const sessionInfos: Array<{ sessionId: string; info: Record<string, unknown> }> = [];
+    provider.onSessionInfo((sessionId, info) => sessionInfos.push({ sessionId, info: info as Record<string, unknown> }));
+
+    const liveCatalog = {
+      currentModelId: 'hy4std',
+      availableModels: [
+        { modelId: 'hy4std', name: 'Hy4', description: 'x0.29 credits' },
+        { modelId: 'hy4flash-free', name: 'Hy4 flash', description: 'x0.00 credits' },
+        { modelId: 'hy4flash', name: 'Hy4 flash', description: 'x0.03 credits' },
+      ],
+    };
+
+    (provider as any).cacheModelsFromSessionResponse({ models: liveCatalog });
+    expect(provider.getCachedModels()).toEqual({
+      models: [
+        { id: 'hy4std', name: 'Hy4', description: 'x0.29 credits' },
+        { id: 'hy4flash-free', name: 'Hy4 flash', description: 'x0.00 credits', free: true },
+        { id: 'hy4flash', name: 'Hy4 flash', description: 'x0.03 credits' },
+      ],
+      defaultModel: 'hy4flash-free',
+      isAuthenticated: true,
+    });
+
+    // Older ACP catalogs without `description` keep existing shape cleanly
+    (provider as any).cachedModels = null;
+    (provider as any).cachedDefaultModel = null;
+    (provider as any).cacheModelsFromSessionResponse({
+      models: {
+        currentModelId: 'hy3',
+        availableModels: [{ modelId: 'hy3', name: 'Hy3' }],
+      },
+    });
+    expect(provider.getCachedModels()).toEqual({
+      models: [{ id: 'hy3', name: 'Hy3' }],
+      defaultModel: 'hy3',
+      isAuthenticated: true,
+    });
+
+    // Saved session with retired `hy3` falls back to `hy4flash-free` when absent from live catalog
+    await provider.createSession({ sessionKey: 'legacy-hy3', cwd: '/tmp', agentId: 'hy3' });
+    const legacyState = (provider as any).sessions.get('legacy-hy3');
+    (provider as any).applySessionMetadata('legacy-hy3', legacyState, { sessionId: 'acp-1', models: liveCatalog });
+    expect(legacyState.model).toBe('hy4flash-free');
+    expect(sessionInfos).toContainEqual({ sessionId: 'legacy-hy3', info: { model: 'hy4flash-free' } });
+
+    // Saved `hy3-x` falls back to `currentModelId` if `hy4flash-free` is absent
+    await provider.createSession({ sessionKey: 'legacy-hy3x', cwd: '/tmp', agentId: 'hy3-x' });
+    const legacyXState = (provider as any).sessions.get('legacy-hy3x');
+    (provider as any).applySessionMetadata('legacy-hy3x', legacyXState, {
+      sessionId: 'acp-2',
+      models: { currentModelId: 'hy4std', availableModels: [{ modelId: 'hy4std', name: 'Hy4' }] },
+    });
+    expect(legacyXState.model).toBe('hy4std');
+
+    // Explicit valid user model in availableModels is NEVER overridden
+    await provider.createSession({ sessionKey: 'explicit-hy4std', cwd: '/tmp', agentId: 'hy4std' });
+    const validState = (provider as any).sessions.get('explicit-hy4std');
+    (provider as any).applySessionMetadata('explicit-hy4std', validState, { sessionId: 'acp-3', models: liveCatalog });
+    expect(validState.model).toBe('hy4std');
+
+    // Legacy server that still advertises `hy3` keeps `hy3`
+    await provider.createSession({ sessionKey: 'older-server-hy3', cwd: '/tmp', agentId: 'hy3' });
+    const olderState = (provider as any).sessions.get('older-server-hy3');
+    (provider as any).applySessionMetadata('older-server-hy3', olderState, {
+      sessionId: 'acp-4',
+      models: { currentModelId: 'hy3', availableModels: [{ modelId: 'hy3', name: 'Hy3' }] },
+    });
+    expect(olderState.model).toBe('hy3');
+  });
+
+  it('surfaces sanitized upstream model/account errors under privacySafeErrors while stripping trace IDs and POSIX/Windows paths', () => {
+    const provider = new CodeBuddyChinaProvider();
+
+    const realStyleErr = new RequestError(-32603, 'Internal error', {
+      statusCode: 400,
+      displayMsg: {
+        en: 'Your account type does not support this model.',
+        zh: '当前账号类型暂不支持该模型。',
+      },
+      details: '400 model [hy3] is not allowed for user type [personal_free_user] (01a27ea7a7d97f3caf3513fc85442c3a/01a27ea7-9d2a-78df-abee-a66ede5bb4d0)',
+      requestId: '01a27ea79f547b7f9630a5620bc3075d',
+      traceId: 'c50c3d7bdc71056cd7d408c4d665881f',
+    });
+    const normalizedDisplay = (provider as any).normalizeError(realStyleErr);
+    expect(normalizedDisplay).toMatchObject({
+      code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+      message: 'CodeBuddy China: Your account type does not support this model.',
+      recoverable: false,
+    });
+    expect(JSON.stringify(normalizedDisplay)).not.toContain('01a27ea7');
+    expect(JSON.stringify(normalizedDisplay)).not.toContain('c50c3d7b');
+
+    const detailsOnlyErr = new RequestError(-32603, 'Internal error', {
+      details: '400 model [hy3] is not allowed for user type [personal_free_user] (01a27ea7a7d97f3caf3513fc85442c3a/01a27ea7-9d2a-78df-abee-a66ede5bb4d0)',
+    });
+    const normalizedDetails = (provider as any).normalizeError(detailsOnlyErr);
+    expect(normalizedDetails.message).toBe(
+      'CodeBuddy China: 400 model [hy3] is not allowed for user type [personal_free_user]',
+    );
+
+    const zhOnlyErr = new RequestError(-32603, 'Internal error', {
+      displayMsg: { zh: '当前账号类型暂不支持该模型。' },
+    });
+    expect((provider as any).normalizeError(zhOnlyErr).message).toBe('CodeBuddy China: 当前账号类型暂不支持该模型。');
+
+    // Boundary checks: POSIX paths, Windows paths, UNC paths, tokens, cookies, URL query strings never leak
+    const sensitivePayloads = [
+      new RequestError(-32603, 'Internal error', { displayMsg: { en: 'Failed reading /Users/alice/.secret/key.pem' } }),
+      new RequestError(-32603, 'Internal error', { displayMsg: { en: 'Failed reading /home/bob/work/secret.txt' } }),
+      new RequestError(-32603, 'Internal error', { displayMsg: { en: 'Failed reading C:\\Users\\alice\\AppData\\Local\\secret.json' } }),
+      new RequestError(-32603, 'Internal error', { displayMsg: { en: 'Failed reading D:\\work\\private-repo\\cred.txt' } }),
+      new RequestError(-32603, 'Internal error', { displayMsg: { en: 'Failed reading \\\\fileserver\\share\\private\\token.txt' } }),
+      new RequestError(-32603, 'Internal error', { details: '400 model [hy3] is not allowed at C:\\Users\\alice\\cfg Bearer sk-secret123456789' }),
+      new RequestError(-32603, 'Internal error', { displayMsg: { en: 'Request to https://example.com/api?token=secret-value failed' } }),
+    ];
+    for (const err of sensitivePayloads) {
+      const normalized = (provider as any).normalizeError(err);
+      const serialized = JSON.stringify(normalized);
+      expect(normalized.message).toBe('CodeBuddy China ACP request failed.');
+      expect(serialized).not.toContain('alice');
+      expect(serialized).not.toContain('/home/bob');
+      expect(serialized).not.toContain('C:\\\\Users');
+      expect(serialized).not.toContain('D:\\\\work');
+      expect(serialized).not.toContain('fileserver');
+      expect(serialized).not.toContain('sk-secret');
+      expect(serialized).not.toContain('secret-value');
+    }
   });
 
   it('honors an explicit binary path and env override before any platform discovery', () => {

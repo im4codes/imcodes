@@ -268,4 +268,39 @@ describe('acp-client-adapter (@agentclientprotocol/sdk 2.12.0 /unstable)', () =>
       update: { sessionUpdate: '_vendor_custom_event', payload: { ok: true } },
     })).not.toThrow();
   });
+
+  it('sends non-empty clientInfo in KimiSdkProvider ACP initialize handshake', async () => {
+    const script = [
+      'let buf = "";',
+      'process.stdin.on("data", (d) => {',
+      '  buf += d.toString();',
+      '  const lines = buf.split("\\n");',
+      '  buf = lines.pop() ?? "";',
+      '  for (const line of lines) {',
+      '    if (!line.trim()) continue;',
+      '    const msg = JSON.parse(line);',
+      '    if (msg.method === "initialize") {',
+      '      const ci = msg.params?.clientInfo;',
+      '      if (!ci || typeof ci.name !== "string" || !ci.name.trim()) {',
+      '        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "Product name is required" } }) + "\\n");',
+      '      } else {',
+      '        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: ci } }) + "\\n");',
+      '      }',
+      '    }',
+      '  }',
+      '});',
+    ].join('');
+
+    const provider = new KimiSdkProvider({
+      id: 'test-acp',
+      displayName: 'Test ACP',
+      binary: process.execPath,
+      args: ['-e', script],
+      approval: 'auto-allow',
+      loadFailure: 'error',
+      compact: { execution: 'unsupported', verified: false, completion: 'none', cancellation: 'provider-cancel', reason: 'test' },
+    });
+    await provider.connect({ binaryPath: process.execPath });
+    await provider.disconnect();
+  });
 });

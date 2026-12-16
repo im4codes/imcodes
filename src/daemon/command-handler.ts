@@ -16200,7 +16200,7 @@ async function handleTransportListModels(
   const requestId = typeof cmd.requestId === 'string' ? cmd.requestId : undefined;
   const force = cmd.force === true;
   const reply = (payload: {
-    models: Array<{ id: string; name?: string; supportsReasoningEffort?: boolean; supportedEffortLevels?: readonly TransportEffortLevel[] }>;
+    models: Array<{ id: string; name?: string; description?: string; free?: boolean; supportsReasoningEffort?: boolean; supportedEffortLevels?: readonly TransportEffortLevel[] }>;
     defaultModel?: string;
     isAuthenticated?: boolean;
     error?: string;
@@ -16227,7 +16227,7 @@ async function handleTransportListModels(
 }
 
 type TransportListModelsResult = {
-  models: Array<{ id: string; name?: string; supportsReasoningEffort?: boolean; supportedEffortLevels?: readonly TransportEffortLevel[] }>;
+  models: Array<{ id: string; name?: string; description?: string; free?: boolean; supportsReasoningEffort?: boolean; supportedEffortLevels?: readonly TransportEffortLevel[] }>;
   defaultModel?: string;
   isAuthenticated?: boolean;
   error?: string;

@@ -2,7 +2,7 @@ import { mergeProcessEnv } from '../../../shared/hook-session-credential.js';
 import { accessSync, constants as fsConstants, existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { PROVIDER_ERROR_CODES, type ProviderConfig, type SessionConfig } from '../transport-provider.js';
+import { PROVIDER_ERROR_CODES, type ProviderConfig } from '../transport-provider.js';
 import type {
   ProviderDelegationNotification,
 } from '../transport-provider.js';
@@ -603,7 +603,7 @@ export async function resolveStandaloneCodeBuddyCliAsync(deps: {
   return { path: null, sawExcludedWorkBuddy, sawIncompatibleWorkBuddy };
 }
 
-function profile(providerId: CodeBuddyProviderId, displayName: string): AcpCliProviderProfile {
+function profile(providerId: CodeBuddyProviderId, displayName: string, defaultModel?: string): AcpCliProviderProfile {
   return {
     id: providerId,
     displayName,
@@ -612,6 +612,7 @@ function profile(providerId: CodeBuddyProviderId, displayName: string): AcpCliPr
     approval: 'auto-allow',
     loadFailure: 'error',
     privacySafeErrors: true,
+    ...(defaultModel ? { defaultModel } : {}),
     compact: {
       execution: 'slash-command',
       providerCommand: '/compact',
@@ -698,9 +699,9 @@ abstract class CodeBuddyProvider extends KimiSdkProvider {
     providerId: CodeBuddyProviderId,
     displayName: string,
     private readonly region: CodeBuddyRegion,
-    private readonly defaultModel?: string,
+    defaultModel?: string,
   ) {
-    super(profile(providerId, displayName));
+    super(profile(providerId, displayName, defaultModel));
     this.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
   }
 
@@ -735,13 +736,6 @@ abstract class CodeBuddyProvider extends KimiSdkProvider {
       }
       throw error;
     }
-  }
-
-  override createSession(config: SessionConfig): Promise<string> {
-    return super.createSession({
-      ...config,
-      agentId: config.agentId ?? this.defaultModel,
-    });
   }
 
   notifyActiveDelegation(

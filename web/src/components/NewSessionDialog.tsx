@@ -36,6 +36,7 @@ import {
   type TransportEffortLevel,
 } from "@shared/effort-levels.js";
 import {
+  formatTransportModelLabel,
   useTransportModels,
   supportsDynamicTransportModels,
 } from "../hooks/useTransportModels.js";
@@ -977,7 +978,11 @@ export function NewSessionDialog({
     undefined,
     creationTargetScope,
   );
-  const selectedDynamicModel = transportModels.models.find((model) => model.id === requestedModel);
+  const transportModelMap = useMemo(
+    () => new Map(transportModels.models.map((model) => [model.id, model])),
+    [transportModels.models],
+  );
+  const selectedDynamicModel = transportModelMap.get(requestedModel);
   const thinkingLevels: readonly TransportEffortLevel[] =
     (agentType === "claude-code-sdk" || agentType === CLAUDE_CODE_CLI_SDK_AGENT_TYPE)
       ? CLAUDE_SDK_EFFORT_LEVELS
@@ -1557,7 +1562,7 @@ export function NewSessionDialog({
                 )}
                 {modelSuggestions.map((model) => (
                   <option key={model} value={model}>
-                    {model}
+                    {formatTransportModelLabel(transportModelMap.get(model) ?? model)}
                   </option>
                 ))}
               </select>

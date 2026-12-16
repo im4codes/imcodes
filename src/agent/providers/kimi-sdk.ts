@@ -136,6 +136,10 @@ import {
   AGENT_DELEGATION_NOTIFICATION_RESULTS,
   type AgentDelegationNotificationResult,
 } from '../../../shared/agent-delegation.js';
+import {
+  CODEBUDDY_CHINA_RETIRED_MODELS,
+  CODEBUDDY_PROVIDER_IDS,
+} from '../../../shared/codebuddy.js';
 import type { AgentMessage, MessageDelta } from '../../../shared/agent-message.js';
 import type { ProviderContextPayload } from '../../../shared/context-types.js';
 import type { TransportAttachment } from '../../../shared/transport-attachments.js';
@@ -3348,6 +3352,7 @@ export class KimiSdkProvider implements TransportProvider {
         // Protocol version number. 1 is the current major; the agent tells us
         // what it supports in the response but for now we only talk 1.
         protocolVersion: 1,
+        clientInfo: { name: 'imcodes', version: '1.0.0' },
         clientCapabilities: {
           fs: { readTextFile: false, writeTextFile: false },
           // `terminal` is a boolean in current ACP schema. Leave off — we don't
@@ -4365,10 +4370,22 @@ export class KimiSdkProvider implements TransportProvider {
       }
       return;
     }
-    this.cachedModels = available.map((m: Record<string, unknown>) => ({
-      id: String(m.modelId ?? m.id ?? ''),
-      ...(m.name ? { name: String(m.name) } : {}),
-    })).filter((m) => m.id);
+    this.cachedModels = available.map((m: Record<string, unknown>) => {
+      const id = String(m.modelId ?? m.id ?? '');
+      const name = typeof m.name === 'string' && m.name.trim()
+        ? m.name.trim()
+        : (m.name ? String(m.name) : undefined);
+      const description = typeof m.description === 'string' && m.description.trim()
+        ? m.description.trim()
+        : undefined;
+      const isFree = m.free === true || (description ? FREE_MODEL_DESCRIPTION_RE.test(description) : false);
+      return {
+        id,
+        ...(name ? { name } : {}),
+        ...(description ? { description } : {}),
+        ...(isFree ? { free: true } : {}),
+      };
+    }).filter((m) => m.id);
     const catalogDefault = typeof models.currentModelId === 'string' ? models.currentModelId : null;
     const preferredDefault = this.profile.defaultModel;
     this.cachedDefaultModel = preferredDefault && this.cachedModels.some((m) => m.id === preferredDefault)
@@ -4436,11 +4453,26 @@ export class KimiSdkProvider implements TransportProvider {
     if (available.length > 0) {
       state.sessionModelCatalogLoaded = true;
     }
-    if (state.modelIsDefault && state.model && available.length > 0) {
-      const supported = available.some((m: Record<string, unknown>) => String((m as Record<string, unknown>).modelId ?? (m as Record<string, unknown>).id ?? '') === state.model);
-      if (!supported) {
-        state.model = typeof currentModel === 'string' ? currentModel : undefined;
+    const isModelSupported = (candidate: string | undefined): candidate is string => Boolean(
+      candidate && available.some((m: Record<string, unknown>) => String(m.modelId ?? m.id ?? '') === candidate),
+    );
+    const isRetiredCodeBuddyChinaModel = (
+      this.id === CODEBUDDY_PROVIDER_IDS.CHINA
+      && typeof state.model === 'string'
+      && CODEBUDDY_CHINA_RETIRED_MODELS.has(state.model)
+    );
+    if (state.model && available.length > 0 && (state.modelIsDefault || isRetiredCodeBuddyChinaModel)) {
+      if (!isModelSupported(state.model)) {
+        const preferredDefault = this.profile.defaultModel;
+        const firstAvailableId = String(available[0]?.modelId ?? available[0]?.id ?? '') || undefined;
+        const fallbackModel = isModelSupported(preferredDefault)
+          ? preferredDefault
+          : (typeof currentModel === 'string' && currentModel ? currentModel : firstAvailableId);
+        state.model = fallbackModel;
         state.modelIsDefault = false;
+        if (fallbackModel) {
+          this.emitSessionInfo(sessionId, { model: fallbackModel });
+        }
       }
     }
     if (this.profile.strictModelSelection) {
@@ -5627,6 +5659,14 @@ export class KimiSdkProvider implements TransportProvider {
           PROVIDER_ERROR_CODES.RATE_LIMITED,
           `${this.profile.displayName} temporarily rate limited the request.`,
           true,
+        );
+      }
+      const safeUpstream = extractSafeUpstreamRejectionMessage(err);
+      if (safeUpstream) {
+        return this.makeError(
+          PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+          `${this.profile.displayName}: ${safeUpstream}`,
+          false,
         );
       }
       return this.makeError(
@@ -6891,6 +6931,53 @@ function matchAgyGenericRowToNativeTool(
 }
 
 const WORKER_SPAWN_MISSING_EXEC_RE = /(?:starting worker:.*(?:no such file or directory|enoent|executable file not found)|fork\/exec .*: (?:no such file or directory|executable file not found))/i;
+const FREE_MODEL_DESCRIPTION_RE = /\bx0\.0+(?:\s*credits?)?\b|\bfree\b/i;
+const SAFE_MODEL_REJECTION_RE = /(?:(?:\b\d{3}\s+)?model\s+\[?[^\]\s]+\]?\s+is\s+not\s+allowed|account\s+type\s+does\s+not\s+support|unsupported\s+model|unknown\s+model|model\b.*\bnot\s+(?:supported|allowed|available)|\b400\s+model\b)/i;
+const UNSAFE_PRIVACY_TEXT_RE = /(?:bearer\s+[a-z0-9._~+/=-]+|\bsk-[a-z0-9_-]{8,}|\b(?:cookie|authorization|x-api-key|api[_-]?key|token|secret|password|passwd|credential)\s*[:=]|https?:\/\/[^\s]*\?|(?:^|[\s(['"])\/[^\s/]+\/[^\s]*|(?:^|[\s(['"])[A-Za-z]:[\\/]|\\\\[^\s\\]+\\[^\s]+)/i;
+
+function sanitizePrivacySafeUpstreamText(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  let cleaned = raw
+    .replace(/\s*\((?:[0-9a-f]{16,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[a-z0-9_-]{8,}(?:\/[a-z0-9_-]{8,})+)\)\s*$/i, '')
+    .replace(/\s*\((?:traceId|requestId|trace|req)[=:][^)]*\)\s*$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return null;
+  if (UNSAFE_PRIVACY_TEXT_RE.test(cleaned)) return null;
+  if (cleaned.length > 240) cleaned = `${cleaned.slice(0, 237)}...`;
+  return cleaned;
+}
+
+function extractSafeUpstreamRejectionMessage(err: unknown): string | null {
+  if (!err || typeof err !== 'object') return null;
+  const record = err as { message?: unknown; data?: unknown };
+  const data = record.data && typeof record.data === 'object'
+    ? record.data as { displayMsg?: unknown; details?: unknown }
+    : null;
+  if (data?.displayMsg !== undefined) {
+    const dm = data.displayMsg;
+    if (typeof dm === 'string') {
+      const sanitized = sanitizePrivacySafeUpstreamText(dm);
+      if (sanitized) return sanitized;
+    } else if (dm && typeof dm === 'object') {
+      const dmRecord = dm as { en?: unknown; zh?: unknown };
+      const preferred = sanitizePrivacySafeUpstreamText(dmRecord.en)
+        ?? sanitizePrivacySafeUpstreamText(dmRecord.zh);
+      if (preferred) return preferred;
+    }
+  }
+  const detailsText = typeof data?.details === 'string' ? data.details : null;
+  if (detailsText && SAFE_MODEL_REJECTION_RE.test(detailsText)) {
+    const sanitized = sanitizePrivacySafeUpstreamText(detailsText);
+    if (sanitized) return sanitized;
+  }
+  const msgText = typeof record.message === 'string' ? record.message : null;
+  if (msgText && SAFE_MODEL_REJECTION_RE.test(msgText)) {
+    const sanitized = sanitizePrivacySafeUpstreamText(msgText);
+    if (sanitized) return sanitized;
+  }
+  return null;
+}
 
 function extractErrorMessage(err: unknown): string {
   if (err instanceof Error) {

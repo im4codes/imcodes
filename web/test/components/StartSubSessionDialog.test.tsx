@@ -2358,4 +2358,54 @@ describe('StartSubSessionDialog shell and script choices', () => {
     fireEvent.click(enabledLaunch);
     expect(onStart).toHaveBeenCalledWith('claude-code-sdk', undefined, '/tmp', undefined, expect.anything());
   });
+
+  it('shows codebuddy-cn default hy4flash-free and credit descriptions in sub-session dialog', async () => {
+    const handlers = new Set<(message: unknown) => void>();
+    const send = vi.fn();
+    const ws = {
+      send,
+      connected: true,
+      subSessionDetectShells: vi.fn(),
+      onMessage: (cb: (message: unknown) => void) => {
+        handlers.add(cb);
+        return () => handlers.delete(cb);
+      },
+    };
+    const onStart = vi.fn();
+    render(
+      <StartSubSessionDialog
+        ws={ws as any}
+        defaultCwd="/tmp"
+        allowedAgentTypes={['codebuddy-cn']}
+        isProviderConnected={() => false}
+        getRemoteSessions={() => []}
+        refreshSessions={vi.fn()}
+        onStart={onStart}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const req = await waitFor(() => {
+      const match = send.mock.calls.find(([msg]) => msg.type === 'transport.list_models' && msg.agentType === 'codebuddy-cn')?.[0];
+      expect(match).toBeDefined();
+      return match;
+    });
+
+    act(() => handlers.forEach((cb) => cb({
+      type: 'transport.models_response',
+      agentType: 'codebuddy-cn',
+      requestId: req?.requestId,
+      models: [
+        { id: 'hy4std', name: 'Hy4', description: 'x0.29 credits' },
+        { id: 'hy4flash-free', name: 'Hy4 flash', description: 'x0.00 credits', free: true },
+      ],
+      defaultModel: 'hy4flash-free',
+    })));
+
+    await waitFor(() => {
+      expect(screen.getByRole('option', { name: 'hy4flash-free (x0.00 credits)' })).toBeDefined();
+    });
+    const select = document.getElementById('sub-session-model-codebuddy-cn') as HTMLSelectElement;
+    expect(select.value).toBe('hy4flash-free');
+  });
 });

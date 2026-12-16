@@ -28,8 +28,18 @@ import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from '@shared/agent-types.js';
 export interface TransportModelInfo {
   id: string;
   name?: string;
+  description?: string;
+  free?: boolean;
   supportsReasoningEffort?: boolean;
   supportedEffortLevels?: import('@shared/effort-levels.js').TransportEffortLevel[];
+}
+
+export function formatTransportModelLabel(
+  model: Pick<TransportModelInfo, 'id' | 'name' | 'description'> | string,
+): string {
+  if (typeof model === 'string') return model;
+  const desc = typeof model.description === 'string' ? model.description.trim() : '';
+  return desc ? `${model.id} (${desc})` : model.id;
 }
 
 export interface TransportModelState {

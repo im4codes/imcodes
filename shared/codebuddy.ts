@@ -15,27 +15,34 @@ export type CodeBuddyRegion = typeof CODEBUDDY_REGIONS[keyof typeof CODEBUDDY_RE
 
 export const CODEBUDDY_ENVIRONMENT_VARIABLE = 'CODEBUDDY_INTERNET_ENVIRONMENT';
 export const CODEBUDDY_CLI_PATH_ENVIRONMENT_VARIABLE = 'CODEBUDDY_CLI_PATH';
-export const CODEBUDDY_CHINA_DEFAULT_MODEL = 'hy3';
+export const CODEBUDDY_CHINA_DEFAULT_MODEL = 'hy4flash-free';
+
+/** Legacy CodeBuddy China model IDs retired from upstream service catalogs. */
+export const CODEBUDDY_CHINA_RETIRED_MODELS = new Set<string>(['hy3', 'hy3-x']);
 
 /**
  * Offline picker fallback only. The live ACP model catalog remains authoritative.
- * Hy3 is intentionally first because the China service currently advertises it
- * as limited-time free; callers must not describe that offer as permanent.
+ * Hy4flash-free is first so free-tier accounts default to a zero-credit model.
  */
 export const CODEBUDDY_CHINA_MODEL_FALLBACK = [
   CODEBUDDY_CHINA_DEFAULT_MODEL,
-  'hy3-x',
+  'hy4std',
+  'hy4flash',
   'auto',
+  'minimax-m4',
+  'deepseek-v4.1-flash',
+  'glm-5.4',
   'glm-5.3',
+  'glm-5.3-flash',
   'glm-5.2',
-  'glm-5.1',
-  'glm-5v-turbo',
-  'minimax-m3',
+  'space-bunny',
+  'minimax-m3.1-flash',
+  'kimi-k3.1-pro',
   'kimi-k3-1',
-  'kimi-k2.7',
-  'kimi-k2.6',
-  'deepseek-v4-flash',
+  'kimi-k2.8-preview',
   'deepseek-v4-pro',
+  'step-5',
+  'mimo-v2.6-pro',
 ] as const;
 
 export const CODEBUDDY_INTERNATIONAL_MODEL_FALLBACK = ['auto'] as const;

@@ -268,7 +268,7 @@ import { resolveEffectiveSessionModel } from '@shared/session-model.js';
 import { shortModelLabel } from '../model-label.js';
 import { CUSTOM_PROVIDER_SDK_AGENT_TYPES } from '@shared/cc-presets.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from '@shared/agent-types.js';
-import { useTransportModels, supportsDynamicTransportModels } from '../hooks/useTransportModels.js';
+import { formatTransportModelLabel, useTransportModels, supportsDynamicTransportModels } from '../hooks/useTransportModels.js';
 import { QuickSdkModelMenu, type QuickSdkSavedFields } from './QuickSdkModelMenu.js';
 import type { AppliedSessionRestartState } from '@shared/session-restart-contract.js';
 import type { SessionSwitchBaseline, SessionSwitchComparable } from '../session-state-updates.js';
@@ -15891,7 +15891,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 onSwitchingChange={setQuickSdkSwitching}
                 currentSdk={activeSession?.agentType ?? ''}
                 currentModel={genericTransportModel}
-                sameSdkItems={genericTransportModelSuggestions.map((m) => ({ id: m }))}
+                sameSdkItems={genericTransportModelSuggestions.map((m) => {
+                  const info = dynamicTransportModels.models.find((entry) => entry.id === m);
+                  const desc = typeof info?.description === 'string' ? info.description.trim() : '';
+                  if (!desc || !info) return { id: m };
+                  const formatted = formatTransportModelLabel(info);
+                  return { id: m, label: formatted, title: formatted };
+                })}
                 onSelectSameSdkModel={handleGenericTransportModelSelect}
                 {...sameSdkRefreshProps}
                 onClose={() => setModelOpen(false)}
