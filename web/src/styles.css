@@ -529,18 +529,17 @@ html.native-ios-mac .chat-dl-btn {
   pointer-events: none;
   border-bottom-left-radius: inherit;
   border-bottom-right-radius: inherit;
-  background-image: repeating-linear-gradient(90deg, rgba(245,158,11,0) 0px, rgba(245,158,11,0.95) 34px, rgba(251,191,36,0.95) 62px, rgba(245,158,11,0) 96px);
-  background-size: 96px 100%;
-  background-repeat: repeat-x;
-  animation: tab-busy-marquee 0.9s linear infinite;
+  background-image: linear-gradient(90deg, rgba(245,158,11,0.95), rgba(251,191,36,0.95));
+  animation: tab-busy-marquee 1.4s ease-in-out infinite;
 }
 .tab.pinned.busy::after {
   left: 12px;
 }
-@keyframes tab-busy-marquee { from { background-position: 0 0; } to { background-position: 96px 0; } }
+@keyframes tab-busy-marquee { 0%, 100% { opacity: 0.42; } 50% { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) {
   .tab.busy::after {
     animation: none;
+    opacity: 0.92;
     background-image: linear-gradient(90deg, rgba(245,158,11,0.95), rgba(251,191,36,0.95));
   }
 }
@@ -880,12 +879,12 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   box-shadow: 0 -8px 22px rgba(0,0,0,0.28), inset 0 1px 0 rgba(255,255,255,0.04);
   flex-shrink: 0;
 }
-@keyframes scan-sweep { 0% { left: -60%; } 100% { left: 130%; } }
+@keyframes scan-sweep { 0% { transform: translate3d(-100%, 0, 0); } 100% { transform: translate3d(267%, 0, 0); } }
 /* Stack the composer above the task-pair status panel (z-index 12 in
    .chat-view-wrap): its upward-opening menus (model, audit, OpenSpec…) live
    inside .shortcuts-row's own z-index:1 context and were drawn under the panel. */
 .controls-wrapper { position: relative; z-index: 13; }
-.controls-wrapper::before { content: ''; position: absolute; top: -1px; left: -60%; width: 60%; height: 2px; background: linear-gradient(90deg, transparent, #00e5ff, #818cf8, #00e5ff, transparent); z-index: 2; opacity: 0; transition: opacity 0.3s ease-out; }
+.controls-wrapper::before { content: ''; position: absolute; top: -1px; left: 0; width: 60%; height: 2px; transform: translate3d(-100%, 0, 0); background: linear-gradient(90deg, transparent, #00e5ff, #818cf8, #00e5ff, transparent); z-index: 2; opacity: 0; transition: opacity 0.3s ease-out; }
 .controls-wrapper::after { content: ''; position: absolute; inset: 0; background: repeating-linear-gradient(90deg, transparent 0 22px, rgba(125,211,252,0.025) 22px 23px); opacity: 0.55; pointer-events: none; }
 .controls-wrapper-running::before { animation: scan-sweep 3s linear infinite; opacity: 1; }
 @media (prefers-reduced-motion: reduce) {
@@ -893,6 +892,7 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
     animation: none;
     left: 0;
     width: 100%;
+    transform: none;
     opacity: 0.9;
   }
 }
@@ -1125,10 +1125,8 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   pointer-events: none;
   border-radius: inherit;
   background: linear-gradient(125deg, rgba(248, 113, 113, 0.18), rgba(56, 189, 248, 0.08), rgba(255, 255, 255, 0.03), rgba(248, 113, 113, 0.18));
-  background-size: 260% 100%;
   opacity: 0;
   transition: opacity 0.2s ease;
-  animation: shortcut-btn-stop-scan 2.2s linear infinite;
 }
 
 .shortcut-btn-stop:hover:not(:disabled) {
@@ -1139,7 +1137,10 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   box-shadow: inset 0 1px 0 rgba(254, 202, 202, 0.30), 0 6px 14px rgba(239, 68, 68, 0.24), 0 0 12px rgba(248, 113, 113, 0.22);
 }
 
-.shortcut-btn-stop:hover:not(:disabled)::before { opacity: 1; }
+.shortcut-btn-stop:hover:not(:disabled)::before {
+  opacity: 1;
+  animation: shortcut-btn-stop-scan 2.2s ease-in-out infinite;
+}
 
 .shortcut-btn-stop:active:not(:disabled) {
   transform: scale(0.95);
@@ -1173,11 +1174,14 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
     transform: none;
     opacity: 1;
   }
+  .shortcut-btn-stop:hover:not(:disabled)::before {
+    animation: none;
+  }
 }
 
 @keyframes shortcut-btn-stop-scan {
-  from { background-position: 0% 0; }
-  to { background-position: 100% 0; }
+  0%, 100% { opacity: 0.65; }
+  50% { opacity: 1; }
 }
 .shortcut-btn-stop-queue-count {
   position: absolute;
@@ -1560,11 +1564,11 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   border-radius: 5px;
   pointer-events: none;
   background:
-    linear-gradient(105deg, transparent 34%, var(--shortcut-auto-scan) 49%, transparent 64%) 130% 0 / 220% 100% no-repeat,
+    linear-gradient(105deg, transparent 34%, var(--shortcut-auto-scan) 49%, transparent 64%),
     linear-gradient(180deg, rgba(255,255,255,0.055), transparent 48%),
     var(--shortcut-auto-panel);
   box-shadow: inset 0 0 10px var(--shortcut-auto-glow);
-  animation: shortcut-btn-auto-scan 1.7s linear infinite;
+  animation: shortcut-btn-auto-scan 1.7s ease-in-out infinite;
 }
 .shortcut-btn-auto-supervised {
   --shortcut-auto-primary: #22d3ee;
@@ -1584,8 +1588,8 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   to { transform: rotate(1turn); }
 }
 @keyframes shortcut-btn-auto-scan {
-  from { background-position: 130% 0, 0 0, 0 0; }
-  to { background-position: -125% 0, 0 0, 0 0; }
+  0%, 100% { opacity: 0.72; }
+  50% { opacity: 1; }
 }
 .shortcut-btn-skills { width: auto; min-width: 28px; height: 26px; box-sizing: border-box; gap: 5px; padding-inline: 7px; color: #94a3b8; }
 .shortcut-btn-skills-icon { width: 15px; height: 15px; flex-shrink: 0; fill: none; stroke: currentColor; stroke-width: 1.85; stroke-linecap: round; stroke-linejoin: round; }
@@ -11495,8 +11499,8 @@ html.pro-unlocked .login-brand-logo {
   72%, 100% { transform: translateX(100%); }
 }
 @keyframes chat-tool-activity-core {
-  0%, 100% { opacity: 0.58; box-shadow: 0 0 4px rgba(34, 211, 238, 0.38); }
-  50% { opacity: 1; box-shadow: 0 0 9px rgba(34, 211, 238, 0.85); }
+  0%, 100% { opacity: 0.52; }
+  50% { opacity: 1; }
 }
 @media (max-width: 420px) {
   .chat-tool-activity { min-width: 0; gap: 5px; }
@@ -17128,7 +17132,6 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   border: 1px solid rgba(125, 211, 252, 0.12);
   border-radius: 8px;
   background: linear-gradient(110deg, rgba(15,23,42,0.42), rgba(30,41,59,0.62), rgba(15,23,42,0.42));
-  background-size: 200% 100%;
   animation: chatImagePreviewPulse 1.2s ease-in-out infinite;
 }
 .chat-user.chat-user-origin-user .chat-local-image-preview-loading {
@@ -17235,7 +17238,10 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   line-height: 1.15;
   padding: 1px 5px;
 }
-@keyframes chatImagePreviewPulse { 0% { background-position: 100% 0; } 100% { background-position: -100% 0; } }
+@keyframes chatImagePreviewPulse { 0%, 100% { opacity: 0.52; } 50% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .chat-local-image-preview-loading { animation: none; opacity: 0.8; }
+}
 .chat-external-link { color: #60a5fa; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
 .chat-external-link:hover { color: #93c5fd; }
 .chat-loopback-link {
@@ -22599,7 +22605,8 @@ button.quick-agent-delegation-preset.active {
 }
 
 @keyframes remote-desktop-connection-pulse {
-  50% { box-shadow: 0 0 0 7px rgb(74 205 255 / 5%), 0 0 24px rgb(65 196 255 / 42%); }
+  0%, 100% { opacity: 0.78; transform: scale(1); }
+  50% { opacity: 1; transform: scale(1.18); }
 }
 
 .remote-desktop-capture-hint {
@@ -25084,13 +25091,13 @@ button.quick-agent-delegation-preset.active {
 .supervision-task-console-show-more { grid-column: 1/-1; padding: 8px; color: #67e8f9; background: rgba(8,145,178,.08); border: 1px solid rgba(34,211,238,.18); border-radius: 7px; cursor: pointer; }
 .supervision-task-console-copy-id { max-width: 100%; padding: 0; display: flex; gap: 5px; color: #94a3b8; background: none; border: 0; font: inherit; cursor: copy; }
 .supervision-task-console-copy-id span { color: #22d3ee; font-size: 7px; }
-@keyframes supervision-console-flow { to { background-position: 200% 0; } }
+@keyframes supervision-console-flow { 0%, 100% { opacity: 0.78; } 50% { opacity: 1; } }
 @keyframes supervision-console-pulse { 50% { border-color: rgba(100,116,139,.35); } }
-@keyframes supervision-console-breathe { 50% { border-color: rgba(251,146,60,.7); box-shadow: 0 0 11px rgba(251,146,60,.12); } }
-.supervision-task-console-task.activity-running { border-color: rgba(34,211,238,.42); background-image: linear-gradient(110deg,rgba(34,211,238,.04),rgba(15,23,42,.68),rgba(34,211,238,.1)); background-size: 200% 100%; animation: supervision-console-flow 2.4s linear infinite; }
-.supervision-task-console-task.activity-audit-running { border-color: rgba(167,139,250,.45); background-image: linear-gradient(110deg,rgba(167,139,250,.04),rgba(15,23,42,.68),rgba(167,139,250,.1)); background-size: 200% 100%; animation: supervision-console-flow 2.9s linear infinite; }
+@keyframes supervision-console-breathe { 0%, 100% { opacity: 0.76; } 50% { opacity: 1; } }
+.supervision-task-console-task.activity-running { border-color: rgba(34,211,238,.42); background-image: linear-gradient(110deg,rgba(34,211,238,.04),rgba(15,23,42,.68),rgba(34,211,238,.1)); animation: supervision-console-flow 2.4s ease-in-out infinite; }
+.supervision-task-console-task.activity-audit-running { border-color: rgba(167,139,250,.45); background-image: linear-gradient(110deg,rgba(167,139,250,.04),rgba(15,23,42,.68),rgba(167,139,250,.1)); animation: supervision-console-flow 2.9s ease-in-out infinite; }
 .supervision-task-console-task.activity-idle { animation: supervision-console-pulse 4s ease-in-out infinite; }
-.supervision-task-console-task.activity-needs_input { border-color: rgba(251,146,60,.48); animation: supervision-console-breathe 2.1s ease-in-out infinite; }
+.supervision-task-console-task.activity-needs_input { border-color: rgba(251,146,60,.58); box-shadow: 0 0 9px rgba(251,146,60,.12); animation: supervision-console-breathe 2.1s ease-in-out infinite; }
 .supervision-task-console-task.activity-pending { border-color: rgba(148,163,184,.25); background: rgba(15,23,42,.62); animation: none; }
 .supervision-task-console-task.activity-pending .supervision-task-console-session { color: var(--supervision-console-pending-color,#94a3b8); border-color: rgba(148,163,184,.2); box-shadow: none; }
 .supervision-task-console-task.activity-pending .supervision-task-console-session-icon { background: var(--supervision-console-pending-color,#94a3b8); box-shadow: none; }
@@ -32128,6 +32135,9 @@ html[data-native-platform="ios"] .shared-context-shell-tech *,
    interactive spinners and voice recording indicators animated. */
 html[data-native-platform="ios"] .controls-queued-hint::after,
 html[data-native-platform="ios"] .controls-queued-pill::after,
+html[data-native-platform="ios"] .controls-queued-item-status-sending,
+html[data-native-platform="ios"] .controls-target-bubble::after,
+html[data-native-platform="ios"] .controls-target-pulse,
 html[data-native-platform="ios"] .shortcut-btn-auto-active::before,
 html[data-native-platform="ios"] .shortcut-btn-auto-active::after,
 html[data-native-platform="ios"] .shortcut-btn-auto-active .shortcut-btn-auto-dot,
@@ -32135,21 +32145,79 @@ html[data-native-platform="ios"] .shortcut-btn-tools.is-undecided,
 html[data-native-platform="ios"] .shortcut-btn-tools-bubble,
 html[data-native-platform="ios"] .controls-target-chip.is-active::before,
 html[data-native-platform="ios"] .delegation-reply-card[data-verdict]::before,
+html[data-native-platform="ios"] .ask-question-timeline-card-interactive,
 html[data-native-platform="ios"] .global-task-mode-entry-btn,
+html[data-native-platform="ios"] body .global-task-mode-entry-btn.is-attention,
 html[data-native-platform="ios"] .discussions-pulse,
 html[data-native-platform="ios"] .discussions-active-pulse,
 html[data-native-platform="ios"] .discussions-active-chip,
 html[data-native-platform="ios"] .discussions-active-text,
 html[data-native-platform="ios"] .cloud-docs-fab::before,
+html[data-native-platform="ios"] .cloud-docs-fab-aura,
+html[data-native-platform="ios"] .cloud-docs-fab-ring::before,
+html[data-native-platform="ios"] .cloud-docs-fab-busy-dot,
+html[data-native-platform="ios"] .cloud-docs-mini-chat-status.busy .cloud-docs-mini-chat-status-dot,
 html[data-native-platform="ios"] .desktop-cloud-docs-btn::before,
+html[data-native-platform="ios"] .btn.desktop-cloud-docs-marquee-btn::before,
+html[data-native-platform="ios"] .view-toggle.mobile-cloud-docs-marquee-btn::before,
 html[data-native-platform="ios"] .supervision-task-console-task.activity-running,
 html[data-native-platform="ios"] .supervision-task-console-task.activity-audit-running,
 html[data-native-platform="ios"] .supervision-task-console-task.activity-idle,
-html[data-native-platform="ios"] .supervision-task-console-task.activity-needs_input {
+html[data-native-platform="ios"] .supervision-task-console-task.activity-needs_input,
+html[data-native-platform="ios"] .supervision-heartbeat-badge.is-sending,
+html[data-native-platform="ios"] .session-live-status-inline.running .session-live-status-emoji.gear,
+html[data-native-platform="ios"] .session-live-status-inline.thinking .session-live-status-emoji.thought,
+html[data-native-platform="ios"] .session-live-status-inline.tool .session-live-status-emoji.tool,
+html[data-native-platform="ios"] .session-live-status-inline.waiting .session-live-status-emoji.wait,
+html[data-native-platform="ios"] .session-live-status-inline.idle .session-live-status-emoji.sleep,
+html[data-native-platform="ios"] .chat-execution-status-chip.waiting .chat-execution-status-glyph,
+html[data-native-platform="ios"] .chat-execution-status-chip.heartbeat .chat-execution-status-glyph,
+html[data-native-platform="ios"] .chat-thinking-dots,
+html[data-native-platform="ios"] .chat-tool-activity.is-running::before,
+html[data-native-platform="ios"] .chat-tool-activity.is-running .chat-tool-activity-core,
+html[data-native-platform="ios"] .chat-tool-state-dot,
+html[data-native-platform="ios"] .chat-tool-peek.is-running .chat-tool-peek-dot,
+html[data-native-platform="ios"] .chat-tool-peek-pending-bar::after,
+html[data-native-platform="ios"] .chat-local-image-preview-loading,
+html[data-native-platform="ios"] .badge-connecting,
+html[data-native-platform="ios"] .connecting-dot,
+html[data-native-platform="ios"] .daemon-upgrade-icon,
+html[data-native-platform="ios"] .server-icon-upgrade,
+html[data-native-platform="ios"] .server-icon-return-hint,
+html[data-native-platform="ios"] .server-return-hint:not(.mobile-server-menu-server),
+html[data-native-platform="ios"] .mobile-server-menu-server.server-return-hint::before,
+html[data-native-platform="ios"] .mobile-server-btn.mobile-server-btn-return-hint,
+html[data-native-platform="ios"] .remote-desktop-connection-dots li.is-current .remote-desktop-connection-dot,
+html[data-native-platform="ios"] .task-pair-status-dot.is-running,
+html[data-native-platform="ios"] .pinch-task-mode-hint-finger--left,
+html[data-native-platform="ios"] .pinch-task-mode-hint-finger--right,
+html[data-native-platform="ios"] body .pinch-task-mode-indicator.is-armed .pinch-task-mode-indicator-dot {
   animation: none;
 }
 
+html[data-native-platform="ios"] .subcard-running-pulse::after {
+  animation: none;
+  background-image: linear-gradient(90deg, rgba(56, 189, 248, 0.92), rgba(129, 140, 248, 0.95));
+  opacity: 0.92;
+}
+
+html[data-native-platform="ios"] .tab.busy::after {
+  animation: none;
+  opacity: 0.92;
+}
+
 html[data-native-platform="ios"] .discussions-pulse {
+  will-change: auto;
+}
+
+html[data-native-platform="ios"] .discussions-active-pulse,
+html[data-native-platform="ios"] .discussions-active-chip,
+html[data-native-platform="ios"] .discussions-active-text,
+html[data-native-platform="ios"] .cloud-docs-fab-aura,
+html[data-native-platform="ios"] .cloud-docs-fab-ring::before,
+html[data-native-platform="ios"] .desktop-cloud-docs-btn::before,
+html[data-native-platform="ios"] .btn.desktop-cloud-docs-marquee-btn::before,
+html[data-native-platform="ios"] .view-toggle.mobile-cloud-docs-marquee-btn::before {
   will-change: auto;
 }
 
@@ -41051,9 +41119,12 @@ html.pro-unlocked .layout .controls-wrapper::before {
   box-shadow: 0 0 8px rgba(245, 196, 81, 0.42);
 }
 
-html.pro-unlocked .layout .subcard-running-pulse::after,
-html.pro-unlocked .layout .tab.busy::after {
+html.pro-unlocked .layout .subcard-running-pulse::after {
   background-image: repeating-linear-gradient(90deg, rgba(245, 196, 81, 0) 0px, rgba(245, 196, 81, 0.95) 34px, rgba(254, 243, 199, 0.95) 62px, rgba(245, 196, 81, 0) 96px);
+}
+
+html.pro-unlocked .layout .tab.busy::after {
+  background-image: linear-gradient(90deg, rgba(245, 196, 81, 0.92), rgba(254, 243, 199, 0.95));
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -41061,6 +41132,25 @@ html.pro-unlocked .layout .tab.busy::after {
   html.pro-unlocked .layout .tab.busy::after {
     background-image: linear-gradient(90deg, rgba(245, 196, 81, 0.92), rgba(254, 243, 199, 0.95));
   }
+}
+
+/* Native iOS cascade overrides for rules declared later in stylesheet */
+html[data-native-platform="ios"] .layout .subcard-running-pulse::after {
+  animation: none;
+  background-image: linear-gradient(90deg, rgba(56, 189, 248, 0.92), rgba(129, 140, 248, 0.95));
+  opacity: 0.92;
+}
+
+html[data-native-platform="ios"] .layout .tab.busy::after {
+  animation: none;
+  opacity: 0.92;
+}
+
+html.pro-unlocked[data-native-platform="ios"] .layout .subcard-running-pulse::after,
+html.pro-unlocked[data-native-platform="ios"] .layout .tab.busy::after {
+  animation: none;
+  background-image: linear-gradient(90deg, rgba(245, 196, 81, 0.92), rgba(254, 243, 199, 0.95));
+  opacity: 0.92;
 }
 
 html.pro-unlocked .layout .session-ctx-bar {

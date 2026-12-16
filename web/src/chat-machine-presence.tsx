@@ -13,6 +13,38 @@ export interface ChatMachinePresence {
 
 export const ChatMachinePresenceContext = createContext<ChatMachinePresence>({ machines: [], servers: [], terminalLabel: '' });
 
+/** Default interval for polling machine presence while chat citations are mounted and visible. */
+export const MACHINE_PRESENCE_POLL_INTERVAL_MS = 30_000;
+
+function arePresenceValuesEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== typeof b || a === null || b === null) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!arePresenceValuesEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (typeof a === 'object' && typeof b === 'object') {
+    const recA = a as Record<string, unknown>;
+    const recB = b as Record<string, unknown>;
+    const keysA = Object.keys(recA);
+    const keysB = Object.keys(recB);
+    if (keysA.length !== keysB.length) return false;
+    for (const key of keysA) {
+      if (!Object.prototype.hasOwnProperty.call(recB, key)) return false;
+      if (!arePresenceValuesEqual(recA[key], recB[key])) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function areMachineListsEqual(prev: readonly MachineListItem[], next: readonly MachineListItem[]): boolean {
+  return arePresenceValuesEqual(prev, next);
+}
+
 /** One account-scoped inventory for every chat citation, including subwindows.
  * Scope-tagged snapshots prevent an old account request from exposing stale presence.
  */
@@ -35,25 +67,45 @@ export function ChatMachinePresenceProvider({ children, scope, servers, onTermin
     if (!hasReferences) return;
     let active = true;
     let loading = false;
+    let timer: number | undefined;
+    const clearTimer = () => {
+      if (timer !== undefined) {
+        window.clearInterval(timer);
+        timer = undefined;
+      }
+    };
     const refresh = async () => {
       if (loading || document.visibilityState === 'hidden') return;
       loading = true;
       try {
         const next = await listControllableMachines();
-        if (active) setSnapshot({ scope, machines: next });
+        if (active) {
+          setSnapshot((prev) => (prev.scope === scope && areMachineListsEqual(prev.machines, next) ? prev : { scope, machines: next }));
+        }
       } catch {
-        if (active) setSnapshot({ scope, machines: [] });
+        if (active) {
+          setSnapshot((prev) => (prev.scope === scope && prev.machines.length === 0 ? prev : { scope, machines: [] }));
+        }
       } finally {
         loading = false;
       }
     };
-    void refresh();
-    const timer = window.setInterval(refresh, 5_000);
-    document.addEventListener('visibilitychange', refresh);
+    const syncSchedule = () => {
+      if (document.visibilityState === 'hidden') {
+        clearTimer();
+        return;
+      }
+      void refresh();
+      if (timer === undefined) {
+        timer = window.setInterval(refresh, MACHINE_PRESENCE_POLL_INTERVAL_MS);
+      }
+    };
+    syncSchedule();
+    document.addEventListener('visibilitychange', syncSchedule);
     return () => {
       active = false;
-      window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', refresh);
+      clearTimer();
+      document.removeEventListener('visibilitychange', syncSchedule);
     };
   }, [hasReferences, scope]);
   const value = useMemo(() => ({ machines, servers: servers ?? [], onTerminalClick, terminalLabel, subscribePresence }), [machines, servers, onTerminalClick, terminalLabel, subscribePresence]);

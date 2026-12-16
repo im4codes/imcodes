@@ -76,13 +76,28 @@ function ArmedSupervisionHeartbeatBadge({ heartbeat, nextHeartbeatAt, inline }: 
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
-    const sync = () => setNow(Date.now());
     let timer: ReturnType<typeof setInterval> | null = null;
+    const stopTimer = () => {
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+    const sync = () => {
+      const current = Date.now();
+      setNow(current);
+      if (current >= schedule.clientDeadline) {
+        stopTimer();
+      }
+    };
     const arm = () => {
-      if (timer) clearInterval(timer);
-      timer = null;
-      sync();
-      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+      stopTimer();
+      const current = Date.now();
+      setNow(current);
+      if (
+        current < schedule.clientDeadline
+        && (typeof document === 'undefined' || document.visibilityState === 'visible')
+      ) {
         timer = setInterval(sync, 1_000);
       }
     };
@@ -90,14 +105,20 @@ function ArmedSupervisionHeartbeatBadge({ heartbeat, nextHeartbeatAt, inline }: 
     arm();
     if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
     return () => {
-      if (timer) clearInterval(timer);
+      stopTimer();
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [schedule]);
 
   const remaining = Math.max(0, schedule.clientDeadline - now);
-  const kind = t(`session.supervision.heartbeat.kind.${heartbeatKindKey(heartbeat.kind)}`);
-  const exactTime = new Date(nextHeartbeatAt).toLocaleTimeString();
+  const kind = useMemo(
+    () => t(`session.supervision.heartbeat.kind.${heartbeatKindKey(heartbeat.kind)}`),
+    [heartbeat.kind, t],
+  );
+  const exactTime = useMemo(
+    () => new Date(nextHeartbeatAt).toLocaleTimeString(),
+    [nextHeartbeatAt],
+  );
   const sending = remaining === 0;
   const countdown = formatSupervisionHeartbeatCountdown(remaining);
   const label = sending

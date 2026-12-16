@@ -187,4 +187,68 @@ describe('SupervisionHeartbeatBadge', () => {
     />);
     expect(screen.getByRole('status').classList.contains('is-inline')).toBe(true);
   });
+
+  it('caches toLocaleTimeString across 1s ticks, stops interval after reaching zero, and skips ticks while hidden', () => {
+    const localeSpy = vi.spyOn(Date.prototype, 'toLocaleTimeString').mockReturnValue('12:00:00');
+    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval');
+    const clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval');
+    const originalVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+
+    try {
+      let vis: DocumentVisibilityState = 'visible';
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        get: () => vis,
+      });
+
+      vi.setSystemTime(1_000_000);
+      render(<SupervisionHeartbeatBadge
+        mode={SUPERVISION_MODE.SUPERVISED_AUDIT}
+        heartbeat={{
+          state: SUPERVISION_HEARTBEAT_STATE.ARMED,
+          kind: SUPERVISION_HEARTBEAT_KIND.WAITING,
+          updatedAt: 1_000_000,
+          nextHeartbeatAt: 1_003_000,
+        }}
+      />);
+
+      expect(localeSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole('timer').textContent).toBe('❤️00:03');
+
+      act(() => {
+        vi.advanceTimersByTime(1_000);
+      });
+      expect(screen.getByRole('timer').textContent).toBe('❤️00:02');
+      expect(localeSpy).toHaveBeenCalledTimes(1);
+
+      // Hidden tab: clears timer and does not tick while hidden
+      act(() => {
+        vis = 'hidden';
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      const intervalCallsBeforeHidden = setIntervalSpy.mock.calls.length;
+      act(() => {
+        vi.advanceTimersByTime(5_000);
+      });
+      expect(setIntervalSpy.mock.calls.length).toBe(intervalCallsBeforeHidden);
+
+      // Returning visible past clientDeadline syncs to sending and does not arm a 1s loop
+      act(() => {
+        vis = 'visible';
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(screen.getByRole('status').textContent).toContain('sending…');
+      expect(setIntervalSpy.mock.calls.length).toBe(intervalCallsBeforeHidden);
+      expect(clearIntervalSpy).toHaveBeenCalled();
+    } finally {
+      if (originalVisibility) {
+        Object.defineProperty(document, 'visibilityState', originalVisibility);
+      } else {
+        delete (document as { visibilityState?: DocumentVisibilityState }).visibilityState;
+      }
+      localeSpy.mockRestore();
+      setIntervalSpy.mockRestore();
+      clearIntervalSpy.mockRestore();
+    }
+  });
 });

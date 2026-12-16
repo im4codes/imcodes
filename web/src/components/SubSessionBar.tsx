@@ -396,6 +396,23 @@ function renderTechClock(text: string): JSX.Element {
   );
 }
 
+/** Isolated 1s clock leaf so ticking seconds never re-render the full SubSessionBar tree. */
+const DaemonLocalClock = memo(function DaemonLocalClock({
+  className,
+  testId,
+}: {
+  className?: string;
+  testId?: string;
+}) {
+  const now = useNowTicker(true);
+  const text = useMemo(() => formatLocalDateTime(now), [now]);
+  return (
+    <span class={className ? `daemon-local-clock ${className}` : 'daemon-local-clock'} data-testid={testId}>
+      {renderTechClock(text)}
+    </span>
+  );
+});
+
 export function selectPrioritizedExpandedSessions(
   orderedSessions: SubSession[],
   openIds: Set<string>,
@@ -586,18 +603,18 @@ function ExpandedSubSessionPlaceholder({ sub, accentColor, sequenceNumber, cardS
 function DaemonStatsModal({
   stats,
   ws,
-  localClockText,
   serverId,
   onClose,
   t,
 }: {
   stats: DaemonStats;
   ws: WsClient | null;
-  localClockText: string;
   serverId?: string;
   onClose: () => void;
   t: (key: string, vars?: Record<string, unknown>) => string;
 }) {
+  const localClockNow = useNowTicker(true);
+  const localClockText = useMemo(() => formatLocalDateTime(localClockNow), [localClockNow]);
   const PROBE_VIEW_STATE = {
     IDLE: 'idle',
     PROBING: 'probing',
@@ -955,8 +972,6 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
   const contextMenuSeqRef = useRef(0);
   const [renameTarget, setRenameTarget] = useState<{ id: string; label: string | null } | null>(null);
   const showMobileFooter = isMobile && !!daemonBadgeState;
-  const localClockNow = useNowTicker(showMobileFooter || (!!stats && (desktopLayoutCapable || showDaemonDetails)));
-  const localClockText = useMemo(() => formatLocalDateTime(localClockNow), [localClockNow]);
   const quickClosedStorageKey = useMemo(
     () => subSessionQuickClosedStorageKey(serverId, quickClosePersistenceScope),
     [quickClosePersistenceScope, serverId],
@@ -2017,9 +2032,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
         class={`subcard-mobile-footer-status${inline ? ' subcard-mobile-footer-status-inline' : ''}`}
         data-testid="mobile-subsession-footer-status"
       >
-        <span class="daemon-local-clock subcard-mobile-footer-clock" data-testid="mobile-subsession-footer-clock">
-          {renderTechClock(localClockText)}
-        </span>
+        <DaemonLocalClock className="subcard-mobile-footer-clock" testId="mobile-subsession-footer-clock" />
         <span
           class={`badge ${
             daemonBadgeState === 'online'
@@ -2142,7 +2155,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
               <button
                 type="button"
                 class="daemon-stats-inline daemon-stats-inline-tech daemon-stats-trigger"
-                title={`${stats.daemonVersion ? `Daemon ${stats.daemonVersion} | ` : ''}Load: ${formatLoadTriple(stats.load1, stats.load5, stats.load15)} | Uptime: ${formatUptime(stats.uptime)}${desktopLayoutCapable ? ` | ${localClockText}` : ''}`}
+                title={`${stats.daemonVersion ? `Daemon ${stats.daemonVersion} | ` : ''}Load: ${formatLoadTriple(stats.load1, stats.load5, stats.load15)} | Uptime: ${formatUptime(stats.uptime)}`}
                 onClick={() => setShowDaemonDetails(true)}
                 aria-haspopup="dialog"
                 aria-label={t('subsessionBar.daemon_details_open')}
@@ -2194,7 +2207,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
                 {desktopLayoutCapable && (
                   <>
                     <span class="daemon-stat-sep"> · </span>
-                    <span class="daemon-local-clock">{renderTechClock(localClockText)}</span>
+                    <DaemonLocalClock />
                   </>
                 )}
               </button>
@@ -2231,7 +2244,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
             <button
               type="button"
               class={`daemon-stats-inline daemon-stats-inline-tech daemon-stats-compact daemon-stats-trigger${desktopLayoutCapable ? '' : ' daemon-stats-mobile'}`}
-              title={`${stats.daemonVersion ? `v${stats.daemonVersion} | ` : ''}CPU ${formatCpuPercent(stats.cpu)} | Mem ${memUsed}/${memTotal}${memKnown ? unit : ''} | Load: ${formatLoadTriple(stats.load1, stats.load5, stats.load15)} | Uptime: ${formatUptime(stats.uptime)}${desktopLayoutCapable ? ` | ${localClockText}` : ''}`}
+              title={`${stats.daemonVersion ? `v${stats.daemonVersion} | ` : ''}CPU ${formatCpuPercent(stats.cpu)} | Mem ${memUsed}/${memTotal}${memKnown ? unit : ''} | Load: ${formatLoadTriple(stats.load1, stats.load5, stats.load15)} | Uptime: ${formatUptime(stats.uptime)}`}
               onClick={() => setShowDaemonDetails(true)}
               aria-haspopup="dialog"
               aria-label={t('subsessionBar.daemon_details_open')}
@@ -2259,7 +2272,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
               {desktopLayoutCapable && (
                 <>
                   {' '}
-                  <span class="daemon-local-clock">{renderTechClock(localClockText)}</span>
+                  <DaemonLocalClock />
                 </>
               )}
             </button>
@@ -2630,7 +2643,6 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
         <DaemonStatsModal
           stats={stats}
           ws={ws}
-          localClockText={localClockText}
           serverId={serverId}
           onClose={() => setShowDaemonDetails(false)}
           t={t}

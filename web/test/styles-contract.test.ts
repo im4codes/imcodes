@@ -3694,4 +3694,50 @@ describe('styles.css regression contracts', () => {
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-virtual-mouse-handle:is(:active, .is-key-pressed):not(:disabled)');
     expect(css).toContain('.remote-desktop-virtual-mouse-handle:is(:active, .is-key-pressed):not(:disabled)');
   });
+
+  it('keeps high-frequency animations on lightweight GPU transform/opacity and pauses continuous iOS ambient loops', () => {
+    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
+    const cssWithoutComments = css.replace(/\/\*[\s\S]*?\*\//g, '');
+
+    const scanSweepKeyframe = cssWithoutComments.match(/@keyframes\s+scan-sweep\s*\{[^\n]+\}/)?.[0] ?? '';
+    expect(scanSweepKeyframe).toContain('translate3d(');
+    expect(scanSweepKeyframe).not.toMatch(/\bleft\s*:/);
+
+    const tabBusyKeyframe = cssWithoutComments.match(/@keyframes\s+tab-busy-marquee\s*\{[^\n]+\}/)?.[0] ?? '';
+    expect(tabBusyKeyframe).toContain('opacity');
+    expect(tabBusyKeyframe).not.toContain('background-position');
+
+    const autoScanKeyframe = cssWithoutComments.match(/@keyframes\s+shortcut-btn-auto-scan\s*\{[\s\S]*?\n\}/)?.[0] ?? '';
+    expect(autoScanKeyframe).toContain('opacity');
+    expect(autoScanKeyframe).not.toContain('background-position');
+
+    const stopScanKeyframe = cssWithoutComments.match(/@keyframes\s+shortcut-btn-stop-scan\s*\{[\s\S]*?\n\}/)?.[0] ?? '';
+    expect(stopScanKeyframe).toContain('opacity');
+    expect(stopScanKeyframe).not.toContain('background-position');
+    const baseStopBeforeRule = cssWithoutComments.match(/\.shortcut-btn-stop::before\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(baseStopBeforeRule).not.toMatch(/\banimation\s*:/);
+
+    const previewPulseKeyframe = cssWithoutComments.match(/@keyframes\s+chatImagePreviewPulse\s*\{[^\n]+\}/)?.[0] ?? '';
+    expect(previewPulseKeyframe).toContain('opacity');
+    expect(previewPulseKeyframe).not.toContain('background-position');
+
+    const toolCoreKeyframe = cssWithoutComments.match(/@keyframes\s+chat-tool-activity-core\s*\{[\s\S]*?\n\}/)?.[0] ?? '';
+    expect(toolCoreKeyframe).toContain('opacity');
+    expect(toolCoreKeyframe).not.toContain('box-shadow');
+
+    const consoleFlowKeyframe = cssWithoutComments.match(/@keyframes\s+supervision-console-flow\s*\{[^\n]+\}/)?.[0] ?? '';
+    expect(consoleFlowKeyframe).toContain('opacity');
+    expect(consoleFlowKeyframe).not.toContain('background-position');
+
+    const remotePulseKeyframe = cssWithoutComments.match(/@keyframes\s+remote-desktop-connection-pulse\s*\{[\s\S]*?\n\}/)?.[0] ?? '';
+    expect(remotePulseKeyframe).toContain('transform');
+    expect(remotePulseKeyframe).not.toContain('box-shadow');
+
+    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.session-live-status-inline\.idle\s+\.session-live-status-emoji\.sleep[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.layout\s+\.subcard-running-pulse::after[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.layout\s+\.tab\.busy::after[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).toMatch(/html\.pro-unlocked\[data-native-platform="ios"\]\s+\.layout\s+\.subcard-running-pulse::after[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+body\s+\.global-task-mode-entry-btn\.is-attention[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.view-toggle\.mobile-cloud-docs-marquee-btn::before[\s\S]*?animation:\s*none/);
+  });
 });
