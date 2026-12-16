@@ -454,6 +454,7 @@ pub(crate) fn collect_single_win_find_entry(
     filter_terms: &[String],
     meta_mode: crate::file_transfer::DirectoryMetadataMode,
     stat_count: &mut usize,
+    total_matched: &mut usize,
     partial: &mut bool,
 ) -> Option<crate::file_transfer::RawFdDirEntry> {
     if name == "." || name == ".." {
@@ -465,6 +466,7 @@ pub(crate) fn collect_single_win_find_entry(
     if !crate::file_transfer::file_browser_name_matches(&name, filter_terms) {
         return None;
     }
+    *total_matched += 1;
     let is_dir = (dw_file_attributes & WINDOWS_FILE_ATTRIBUTE_DIRECTORY) != 0;
     let mut size = None;
     let mut mtime_ms = None;
@@ -478,8 +480,10 @@ pub(crate) fn collect_single_win_find_entry(
                 *stat_count += 1;
                 true
             } else {
+                // Match Node `buildQueriedDirectoryListing`: exclude excess entries from
+                // metadata-sorted candidates so un-statted directories never displace files.
                 *partial = true;
-                false
+                return None;
             }
         }
     };
@@ -511,10 +515,11 @@ pub(crate) fn build_win_dir_entries_from_find_data(
     records: impl IntoIterator<Item = WinFindEntryInput>,
     filter_terms: &[String],
     meta_mode: crate::file_transfer::DirectoryMetadataMode,
-) -> (Vec<crate::file_transfer::RawFdDirEntry>, bool) {
+) -> (Vec<crate::file_transfer::RawFdDirEntry>, usize, bool) {
     let mut entries = Vec::new();
     let mut partial = false;
     let mut stat_count = 0usize;
+    let mut total_matched = 0usize;
     for rec in records {
         if let Some(entry) = collect_single_win_find_entry(
             rec.name,
@@ -528,12 +533,13 @@ pub(crate) fn build_win_dir_entries_from_find_data(
             filter_terms,
             meta_mode,
             &mut stat_count,
+            &mut total_matched,
             &mut partial,
         ) {
             entries.push(entry);
         }
     }
-    (entries, partial)
+    (entries, total_matched, partial)
 }
 
 #[cfg(windows)]
@@ -1142,7 +1148,7 @@ pub mod win32 {
         dir_handle: &fs::File,
         filter_terms: &[String],
         meta_mode: crate::file_transfer::DirectoryMetadataMode,
-    ) -> Result<(Vec<RawFdDirEntry>, bool), DirOpenError> {
+    ) -> Result<(Vec<RawFdDirEntry>, usize, bool), DirOpenError> {
         let real_dir = resolve_open_handle_real_path(dir_handle).map_err(|code| DirOpenError {
             wire_code: code,
             permission_denied: false,
@@ -1195,6 +1201,7 @@ pub mod win32 {
         let mut entries = Vec::new();
         let mut partial = false;
         let mut stat_count = 0usize;
+        let mut total_matched = 0usize;
 
         loop {
             let name_len = data
@@ -1216,6 +1223,7 @@ pub mod win32 {
                 filter_terms,
                 meta_mode,
                 &mut stat_count,
+                &mut total_matched,
                 &mut partial,
             ) {
                 entries.push(entry);
@@ -1237,7 +1245,7 @@ pub mod win32 {
                 });
             }
         }
-        Ok((entries, partial))
+        Ok((entries, total_matched, partial))
     }
 
     pub fn list_windows_drives() -> Vec<RawFdDirEntry> {
@@ -2527,22 +2535,24 @@ mod tests {
         ];
 
         // 1. Legacy None mode omits all metadata and filters ., .., and reparse points
-        let (none_entries, none_partial) = build_win_dir_entries_from_find_data(
+        let (none_entries, none_total, none_partial) = build_win_dir_entries_from_find_data(
             sample_records.clone(),
             &[],
             DirectoryMetadataMode::None,
         );
         assert!(!none_partial);
+        assert_eq!(none_total, 2);
         assert_eq!(none_entries.len(), 2);
         assert!(none_entries.iter().all(|e| e.size.is_none() && e.mtime_ms.is_none() && e.birthtime_ms.is_none()));
 
         // 2. PostTruncateOrAll mode (name/kind query) returns full Win32 metadata
-        let (all_entries, all_partial) = build_win_dir_entries_from_find_data(
+        let (all_entries, all_total, all_partial) = build_win_dir_entries_from_find_data(
             sample_records,
             &[],
             DirectoryMetadataMode::PostTruncateOrAll,
         );
         assert!(!all_partial);
+        assert_eq!(all_total, 2);
         assert_eq!(all_entries.len(), 2);
         assert_eq!(all_entries[0].name, "folder");
         assert!(all_entries[0].is_dir);
@@ -2557,7 +2567,8 @@ mod tests {
         assert!(all_entries[1].birthtime_ms.is_none());
 
         // 3. Large > 5000 directory: PostTruncateOrAll populates all without partial=true,
-        //    whereas PreSortCapped caps at DIRECTORY_QUERY_MAX_STAT_ENTRIES and sets partial=true.
+        //    whereas PreSortCapped caps candidates at DIRECTORY_QUERY_MAX_STAT_ENTRIES, preserves total,
+        //    and sets partial=true.
         let large_count = DIRECTORY_QUERY_MAX_STAT_ENTRIES + 50;
         let large_records: Vec<WinFindEntryInput> = (0..large_count)
             .map(|i| WinFindEntryInput {
@@ -2572,25 +2583,26 @@ mod tests {
             })
             .collect();
 
-        let (win_all, win_all_partial) = build_win_dir_entries_from_find_data(
+        let (win_all, win_all_total, win_all_partial) = build_win_dir_entries_from_find_data(
             large_records.clone(),
             &[],
             DirectoryMetadataMode::PostTruncateOrAll,
         );
         assert!(!win_all_partial);
+        assert_eq!(win_all_total, large_count);
         assert_eq!(win_all.len(), large_count);
         assert_eq!(win_all[large_count - 1].mtime_ms, Some(1_704_067_200_000));
         assert_eq!(win_all[large_count - 1].birthtime_ms, Some(1_700_000_000_123));
 
-        let (win_capped, win_capped_partial) = build_win_dir_entries_from_find_data(
+        let (win_capped, win_capped_total, win_capped_partial) = build_win_dir_entries_from_find_data(
             large_records,
             &[],
             DirectoryMetadataMode::PreSortCapped,
         );
         assert!(win_capped_partial);
-        assert_eq!(win_capped.len(), large_count);
-        assert!(win_capped[DIRECTORY_QUERY_MAX_STAT_ENTRIES - 1].mtime_ms.is_some());
-        assert!(win_capped[DIRECTORY_QUERY_MAX_STAT_ENTRIES].mtime_ms.is_none());
+        assert_eq!(win_capped_total, large_count);
+        assert_eq!(win_capped.len(), DIRECTORY_QUERY_MAX_STAT_ENTRIES);
+        assert!(win_capped.iter().all(|e| e.mtime_ms.is_some()));
 
         // 4. Filter-before-quota PreSortCapped counterexamples on Windows FindFirstFileExW path:
         //    5,000 non-matching "other_" before 513 (or 1) matching "keep_" must keep partial == false
@@ -2624,12 +2636,13 @@ mod tests {
             recs
         };
 
-        let (win_k513, win_k513_partial) = build_win_dir_entries_from_find_data(
+        let (win_k513, win_k513_total, win_k513_partial) = build_win_dir_entries_from_find_data(
             make_win_other_and_keep(513),
             &keep_terms,
             DirectoryMetadataMode::PreSortCapped,
         );
         assert!(!win_k513_partial);
+        assert_eq!(win_k513_total, 513);
         assert_eq!(win_k513.len(), 513);
         assert!(win_k513.iter().all(|e| {
             e.name.starts_with("keep_")
@@ -2638,26 +2651,27 @@ mod tests {
                 && e.birthtime_ms == Some(1_700_000_000_123)
         }));
 
-        let (win_k1, win_k1_partial) = build_win_dir_entries_from_find_data(
+        let (win_k1, win_k1_total, win_k1_partial) = build_win_dir_entries_from_find_data(
             make_win_other_and_keep(1),
             &keep_terms,
             DirectoryMetadataMode::PreSortCapped,
         );
         assert!(!win_k1_partial);
+        assert_eq!(win_k1_total, 1);
         assert_eq!(win_k1.len(), 1);
         assert_eq!(win_k1[0].name, "keep_0000.dat");
         assert_eq!(win_k1[0].size, Some(1));
         assert_eq!(win_k1[0].mtime_ms, Some(1_704_067_200_000));
         assert_eq!(win_k1[0].birthtime_ms, Some(1_700_000_000_123));
 
-        let (win_k_over, win_k_over_partial) = build_win_dir_entries_from_find_data(
+        let (win_k_over, win_k_over_total, win_k_over_partial) = build_win_dir_entries_from_find_data(
             make_win_other_and_keep(large_count),
             &keep_terms,
             DirectoryMetadataMode::PreSortCapped,
         );
         assert!(win_k_over_partial);
-        assert_eq!(win_k_over.len(), large_count);
-        assert!(win_k_over[DIRECTORY_QUERY_MAX_STAT_ENTRIES - 1].mtime_ms.is_some());
-        assert!(win_k_over[DIRECTORY_QUERY_MAX_STAT_ENTRIES].mtime_ms.is_none());
+        assert_eq!(win_k_over_total, large_count);
+        assert_eq!(win_k_over.len(), DIRECTORY_QUERY_MAX_STAT_ENTRIES);
+        assert!(win_k_over.iter().all(|e| e.mtime_ms.is_some()));
     }
 }

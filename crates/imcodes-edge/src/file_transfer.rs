@@ -2126,81 +2126,112 @@ where
         has_cached_stat: bool,
     }
 
+    let make_candidate = |d: PosixRawDirent, is_dir: bool, meta: Option<PosixStatMeta>| Candidate {
+        raw_c_name: d.raw_c_name,
+        entry: DirEntrySortable {
+            hidden: d.name.starts_with('.'),
+            path: real_path.join(&d.name).to_string_lossy().to_string(),
+            name: d.name,
+            is_dir,
+            size: meta.and_then(|m| m.size),
+            mtime_ms: meta.and_then(|m| m.mtime_ms),
+            birthtime_ms: meta.and_then(|m| m.birthtime_ms),
+        },
+        has_cached_stat: meta.is_some(),
+    };
+
+    let matched_dirents: Vec<PosixRawDirent> = dirents
+        .into_iter()
+        .filter(|d| file_browser_name_matches(&d.name, &filter_terms))
+        .collect();
+
     let mut stat_attempts = 0usize;
     let mut partial = false;
+    let mut total = 0usize;
     let mut candidates = Vec::new();
 
-    for d in dirents {
-        if !file_browser_name_matches(&d.name, &filter_terms) {
-            continue;
+    match meta_mode {
+        DirectoryMetadataMode::None => {
+            // Legacy tree view (no `query`): classify DT_UNKNOWN without query metadata cap
+            // or partial flag, while preserving symlink exclusion and omitting time/size fields.
+            for d in matched_dirents {
+                let is_dir = match d.d_type {
+                    libc::DT_DIR => true,
+                    libc::DT_REG => false,
+                    libc::DT_UNKNOWN => {
+                        let Some((resolved_is_dir, _)) = stat_entry(&d.raw_c_name) else {
+                            continue;
+                        };
+                        resolved_is_dir
+                    }
+                    _ => continue,
+                };
+                candidates.push(make_candidate(d, is_dir, None));
+            }
+            total = candidates.len();
         }
-        let (is_dir, cached) = match d.d_type {
-            libc::DT_DIR => (true, None),
-            libc::DT_REG => (false, None),
-            libc::DT_UNKNOWN => {
-                if stat_attempts < DIRECTORY_QUERY_MAX_STAT_ENTRIES {
-                    stat_attempts += 1;
-                    let Some((resolved_is_dir, meta)) = stat_entry(&d.raw_c_name) else {
-                        continue;
-                    };
-                    (resolved_is_dir, Some(meta))
-                } else {
-                    // Never treat unverified DT_UNKNOWN entries as regular files/dirs.
-                    partial = true;
+        DirectoryMetadataMode::PreSortCapped => {
+            // Single enumeration-order pass: spend the 5,000 stat budget in match order, and
+            // keep only statted candidates in `candidates` while counting verified excess matches
+            // in `total` (matches `buildQueriedDirectoryListing`).
+            for d in matched_dirents {
+                if !matches!(d.d_type, libc::DT_DIR | libc::DT_REG | libc::DT_UNKNOWN) {
                     continue;
                 }
-            }
-            _ => continue,
-        };
-
-        let meta_for_mode = if meta_mode == DirectoryMetadataMode::None {
-            None
-        } else {
-            cached
-        };
-        let entry_path = real_path.join(&d.name);
-        candidates.push(Candidate {
-            raw_c_name: d.raw_c_name,
-            entry: DirEntrySortable {
-                hidden: d.name.starts_with('.'),
-                name: d.name,
-                path: entry_path.to_string_lossy().to_string(),
-                is_dir,
-                size: meta_for_mode.and_then(|m| m.size),
-                mtime_ms: meta_for_mode.and_then(|m| m.mtime_ms),
-                birthtime_ms: meta_for_mode.and_then(|m| m.birthtime_ms),
-            },
-            has_cached_stat: cached.is_some(),
-        });
-    }
-
-    if meta_mode == DirectoryMetadataMode::PreSortCapped {
-        let mut verified = Vec::with_capacity(candidates.len());
-        for mut cand in candidates {
-            if !cand.has_cached_stat {
                 if stat_attempts < DIRECTORY_QUERY_MAX_STAT_ENTRIES {
                     stat_attempts += 1;
-                    let Some((verified_is_dir, meta)) = stat_entry(&cand.raw_c_name) else {
+                    let Some((is_dir, meta)) = stat_entry(&d.raw_c_name) else {
                         continue;
                     };
-                    cand.entry.is_dir = verified_is_dir;
-                    cand.entry.size = meta.size;
-                    cand.entry.mtime_ms = meta.mtime_ms;
-                    cand.entry.birthtime_ms = meta.birthtime_ms;
-                    cand.has_cached_stat = true;
+                    total += 1;
+                    candidates.push(make_candidate(d, is_dir, Some(meta)));
                 } else {
                     partial = true;
+                    if matches!(d.d_type, libc::DT_DIR | libc::DT_REG) {
+                        total += 1;
+                    }
                 }
             }
-            verified.push(cand);
         }
-        candidates = verified;
+        DirectoryMetadataMode::PostTruncateOrAll => {
+            // Reserve up to min(known_count, 512) slots so DT_UNKNOWN probing can never starve
+            // final-page DT_REG/DT_DIR entries after name/kind sort + truncation.
+            let known_count = matched_dirents
+                .iter()
+                .filter(|d| matches!(d.d_type, libc::DT_DIR | libc::DT_REG))
+                .count();
+            let reserved_for_final_known = known_count.min(DIRECTORY_MAX_ENTRIES);
+            let unknown_probe_budget =
+                DIRECTORY_QUERY_MAX_STAT_ENTRIES.saturating_sub(reserved_for_final_known);
+
+            for d in matched_dirents {
+                let (is_dir, cached) = match d.d_type {
+                    libc::DT_DIR => (true, None),
+                    libc::DT_REG => (false, None),
+                    libc::DT_UNKNOWN => {
+                        if stat_attempts < unknown_probe_budget {
+                            stat_attempts += 1;
+                            let Some((resolved_is_dir, meta)) = stat_entry(&d.raw_c_name) else {
+                                continue;
+                            };
+                            (resolved_is_dir, Some(meta))
+                        } else {
+                            // Never guess type for unverified DT_UNKNOWN entries beyond budget.
+                            partial = true;
+                            continue;
+                        }
+                    }
+                    _ => continue,
+                };
+                candidates.push(make_candidate(d, is_dir, cached));
+            }
+            total = candidates.len();
+        }
     }
 
     candidates.sort_by(|a, b| compare_sortable_entries(&a.entry, &b.entry, sort_key, sort_desc, dirs_first));
 
-    let total = candidates.len();
-    if total > DIRECTORY_MAX_ENTRIES {
+    if candidates.len() > DIRECTORY_MAX_ENTRIES {
         candidates.truncate(DIRECTORY_MAX_ENTRIES);
     }
 
@@ -3636,6 +3667,31 @@ fn build_and_send_directory_list_done(
     tx: &mpsc::UnboundedSender<Value>,
     auth_rx: &watch::Receiver<bool>,
 ) {
+    build_and_send_directory_list_done_with_total(
+        request_id,
+        requested_path,
+        real_path,
+        entries,
+        None,
+        partial,
+        query,
+        tx,
+        auth_rx,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_and_send_directory_list_done_with_total(
+    request_id: &str,
+    requested_path: &str,
+    real_path: &Path,
+    entries: Vec<RawFdDirEntry>,
+    total_override: Option<usize>,
+    partial: bool,
+    query: Option<&serde_json::Map<String, Value>>,
+    tx: &mpsc::UnboundedSender<Value>,
+    auth_rx: &watch::Receiver<bool>,
+) {
     let filter_terms = parse_query_filter_terms(query);
     let (sort_key, sort_desc, dirs_first) = parse_query_sort_options(query);
 
@@ -3658,8 +3714,8 @@ fn build_and_send_directory_list_done(
 
     collected.sort_by(|a, b| compare_sortable_entries(a, b, sort_key, sort_desc, dirs_first));
 
-    let total = collected.len();
-    if total > DIRECTORY_MAX_ENTRIES {
+    let total = total_override.unwrap_or(collected.len()).max(collected.len());
+    if collected.len() > DIRECTORY_MAX_ENTRIES {
         collected.truncate(DIRECTORY_MAX_ENTRIES);
     }
 
@@ -4072,6 +4128,7 @@ async fn handle_directory_list_with_policy_and_delegate(
         Windows {
             real_path: PathBuf,
             entries: Vec<RawFdDirEntry>,
+            total: usize,
             partial: bool,
         },
     }
@@ -4116,11 +4173,12 @@ async fn handle_directory_list_with_policy_and_delegate(
                         &filter_terms,
                         meta_mode,
                     ) {
-                        Ok((entries, partial)) => {
+                        Ok((entries, total, partial)) => {
                             drop(dir_fd);
                             Ok(DirListOutcome::Windows {
                                 real_path,
                                 entries,
+                                total,
                                 partial,
                             })
                         }
@@ -4163,13 +4221,15 @@ async fn handle_directory_list_with_policy_and_delegate(
         Ok(DirListOutcome::Windows {
             real_path,
             entries,
+            total,
             partial,
         }) => {
-            build_and_send_directory_list_done(
+            build_and_send_directory_list_done_with_total(
                 request_id,
                 requested_path,
                 &real_path,
                 entries,
+                Some(total),
                 partial,
                 query,
                 tx,
@@ -8700,6 +8760,274 @@ mod tests {
         assert_eq!(k5060_total, total_non_utf8);
         assert!(k5060_partial);
         assert_eq!(k5060_entries.len(), DIRECTORY_MAX_ENTRIES);
+
+        // 5. Round 2 P0 #1 counterexamples: mixed known (DT_REG) + DT_UNKNOWN under name sort.
+        //    Whether known entries come first OR last, reserved slots guarantee all 512 returned
+        //    entries receive metadata without exceeding DIRECTORY_QUERY_MAX_STAT_ENTRIES.
+        for known_first in [true, false] {
+            let mut mixed_dirents = Vec::with_capacity(DIRECTORY_MAX_ENTRIES + DIRECTORY_QUERY_MAX_STAT_ENTRIES);
+            let push_known = |buf: &mut Vec<PosixRawDirent>| {
+                for i in 0..DIRECTORY_MAX_ENTRIES {
+                    let name = format!("a_{i:03}.txt");
+                    buf.push(PosixRawDirent {
+                        raw_c_name: std::ffi::CString::new(name.as_str()).unwrap(),
+                        name,
+                        d_type: libc::DT_REG,
+                    });
+                }
+            };
+            let push_unknown = |buf: &mut Vec<PosixRawDirent>, count: usize| {
+                for i in 0..count {
+                    let name = format!("z_{i:04}.txt");
+                    buf.push(PosixRawDirent {
+                        raw_c_name: std::ffi::CString::new(name.as_str()).unwrap(),
+                        name,
+                        d_type: libc::DT_UNKNOWN,
+                    });
+                }
+            };
+            if known_first {
+                push_known(&mut mixed_dirents);
+                push_unknown(&mut mixed_dirents, DIRECTORY_QUERY_MAX_STAT_ENTRIES);
+            } else {
+                push_unknown(&mut mixed_dirents, DIRECTORY_QUERY_MAX_STAT_ENTRIES);
+                push_known(&mut mixed_dirents);
+            }
+
+            let mut mixed_calls = 0usize;
+            let (mixed_entries, _mixed_total, mixed_partial) =
+                resolve_and_collect_posix_directory_entries_with(
+                    mixed_dirents,
+                    &root,
+                    q_name.as_object(),
+                    DirectoryMetadataMode::PostTruncateOrAll,
+                    |_c_name| {
+                        mixed_calls += 1;
+                        Some((
+                            false,
+                            PosixStatMeta {
+                                size: Some(123),
+                                mtime_ms: Some(1_700_000_000_600),
+                                birthtime_ms: None,
+                            },
+                        ))
+                    },
+                );
+            assert!(
+                mixed_calls <= DIRECTORY_QUERY_MAX_STAT_ENTRIES,
+                "stat calls {mixed_calls} exceeded budget (known_first={known_first})"
+            );
+            assert!(mixed_partial, "unverified z_ entries past reserved budget must set partial");
+            assert_eq!(mixed_entries.len(), DIRECTORY_MAX_ENTRIES);
+            assert!(mixed_entries
+                .iter()
+                .all(|e| e.name.starts_with("a_") && e.size == Some(123) && e.mtime_ms == Some(1_700_000_000_600)));
+        }
+
+        // Exact-fit mixed case: 300 a_ DT_REG + 4,700 z_ DT_UNKNOWN (= 5,000 total) -> all probed &
+        // returned page fully populated with partial == false and total calls == 5,000.
+        let mut exact_fit = Vec::with_capacity(DIRECTORY_QUERY_MAX_STAT_ENTRIES);
+        for i in 0..300 {
+            let name = format!("a_{i:03}.txt");
+            exact_fit.push(PosixRawDirent {
+                raw_c_name: std::ffi::CString::new(name.as_str()).unwrap(),
+                name,
+                d_type: libc::DT_REG,
+            });
+        }
+        for i in 0..(DIRECTORY_QUERY_MAX_STAT_ENTRIES - 300) {
+            let name = format!("z_{i:04}.txt");
+            exact_fit.push(PosixRawDirent {
+                raw_c_name: std::ffi::CString::new(name.as_str()).unwrap(),
+                name,
+                d_type: libc::DT_UNKNOWN,
+            });
+        }
+        let mut fit_calls = 0usize;
+        let (fit_entries, fit_total, fit_partial) = resolve_and_collect_posix_directory_entries_with(
+            exact_fit,
+            &root,
+            q_name.as_object(),
+            DirectoryMetadataMode::PostTruncateOrAll,
+            |_c_name| {
+                fit_calls += 1;
+                Some((
+                    false,
+                    PosixStatMeta {
+                        size: Some(55),
+                        mtime_ms: Some(1_700_000_000_700),
+                        birthtime_ms: None,
+                    },
+                ))
+            },
+        );
+        assert_eq!(fit_calls, DIRECTORY_QUERY_MAX_STAT_ENTRIES);
+        assert_eq!(fit_total, DIRECTORY_QUERY_MAX_STAT_ENTRIES);
+        assert!(!fit_partial);
+        assert_eq!(fit_entries.len(), DIRECTORY_MAX_ENTRIES);
+        assert!(fit_entries
+            .iter()
+            .all(|e| e.size == Some(55) && e.mtime_ms == Some(1_700_000_000_700)));
+
+        // 6. Round 2 P0 #2 counterexample on POSIX: 5,000 matching files followed by 512 matching dirs
+        //    under modified sort (dirsFirst=true). Only the 5,000 statted files may compete for page 1;
+        //    excess directories contribute to total=5512 & partial=true without displacing statted files.
+        let mut files_then_dirs = Vec::with_capacity(DIRECTORY_QUERY_MAX_STAT_ENTRIES + DIRECTORY_MAX_ENTRIES);
+        for i in 0..DIRECTORY_QUERY_MAX_STAT_ENTRIES {
+            let name = format!("f_{i:04}.txt");
+            files_then_dirs.push(PosixRawDirent {
+                raw_c_name: std::ffi::CString::new(name.as_str()).unwrap(),
+                name,
+                d_type: libc::DT_REG,
+            });
+        }
+        for i in 0..DIRECTORY_MAX_ENTRIES {
+            let name = format!("d_{i:03}");
+            files_then_dirs.push(PosixRawDirent {
+                raw_c_name: std::ffi::CString::new(name.as_str()).unwrap(),
+                name,
+                d_type: libc::DT_DIR,
+            });
+        }
+        let q_mod_dirs_first =
+            json!({ "sort": { "key": "modified", "direction": "desc", "dirsFirst": true } });
+        let mut ftd_calls = 0usize;
+        let (ftd_entries, ftd_total, ftd_partial) = resolve_and_collect_posix_directory_entries_with(
+            files_then_dirs,
+            &root,
+            q_mod_dirs_first.as_object(),
+            DirectoryMetadataMode::PreSortCapped,
+            |_c_name| {
+                ftd_calls += 1;
+                Some((
+                    false,
+                    PosixStatMeta {
+                        size: Some(ftd_calls as u64),
+                        mtime_ms: Some(1_700_000_000_000 + ftd_calls as u64),
+                        birthtime_ms: None,
+                    },
+                ))
+            },
+        );
+        assert_eq!(ftd_calls, DIRECTORY_QUERY_MAX_STAT_ENTRIES);
+        assert_eq!(ftd_total, DIRECTORY_QUERY_MAX_STAT_ENTRIES + DIRECTORY_MAX_ENTRIES);
+        assert!(ftd_partial);
+        assert_eq!(ftd_entries.len(), DIRECTORY_MAX_ENTRIES);
+        assert!(
+            ftd_entries
+                .iter()
+                .all(|e| !e.is_dir && e.mtime_ms.is_some() && e.size.is_some()),
+            "un-statted trailing dirs must never displace statted files on page 1"
+        );
+
+        // 7. Round 2 P0 #3 counterexample: legacy query=None must NOT truncate/partial DT_UNKNOWN
+        //    directories at 5,000; 5,000 z_* + 1 trailing a_first.txt must keep a_first.txt at index 0,
+        //    report total=5001, truncated=true, partial=false, and omit all size/mtime/birthtime fields.
+        let legacy_total = DIRECTORY_QUERY_MAX_STAT_ENTRIES + 1;
+        let mut legacy_unknown = Vec::with_capacity(legacy_total);
+        for i in 0..DIRECTORY_QUERY_MAX_STAT_ENTRIES {
+            let name = format!("z_{i:04}.txt");
+            legacy_unknown.push(PosixRawDirent {
+                raw_c_name: std::ffi::CString::new(name.as_str()).unwrap(),
+                name,
+                d_type: libc::DT_UNKNOWN,
+            });
+        }
+        legacy_unknown.push(PosixRawDirent {
+            raw_c_name: std::ffi::CString::new("a_first.txt").unwrap(),
+            name: "a_first.txt".to_string(),
+            d_type: libc::DT_UNKNOWN,
+        });
+        let (leg_entries, leg_total, leg_partial) = resolve_and_collect_posix_directory_entries_with(
+            legacy_unknown,
+            &root,
+            None,
+            DirectoryMetadataMode::None,
+            |_c_name| {
+                Some((
+                    false,
+                    PosixStatMeta {
+                        size: Some(99),
+                        mtime_ms: Some(1_700_000_000_999),
+                        birthtime_ms: Some(1_700_000_000_888),
+                    },
+                ))
+            },
+        );
+        assert_eq!(leg_total, legacy_total);
+        assert!(!leg_partial);
+        assert_eq!(leg_entries.len(), DIRECTORY_MAX_ENTRIES);
+        assert_eq!(leg_entries[0].name, "a_first.txt");
+        assert!(leg_entries
+            .iter()
+            .all(|e| e.size.is_none() && e.mtime_ms.is_none() && e.birthtime_ms.is_none()));
+    }
+
+    #[tokio::test]
+    async fn windows_presort_capped_files_before_dirs_keeps_total_and_drops_unstatted_dirs_from_page_one() {
+        use crate::windows_file_transfer::{build_win_dir_entries_from_find_data, WinFindEntryInput, WINDOWS_FILE_ATTRIBUTE_DIRECTORY};
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        let ticks: u64 = 116_444_736_000_000_000 + 1_704_067_200_000 * 10_000;
+        let hi = (ticks >> 32) as u32;
+        let lo = (ticks & 0xFFFF_FFFF) as u32;
+
+        let mut recs = Vec::with_capacity(DIRECTORY_QUERY_MAX_STAT_ENTRIES + DIRECTORY_MAX_ENTRIES);
+        for i in 0..DIRECTORY_QUERY_MAX_STAT_ENTRIES {
+            recs.push(WinFindEntryInput {
+                name: format!("f_{i:04}.txt"),
+                dw_file_attributes: 0,
+                file_size_high: 0,
+                file_size_low: (i + 1) as u32,
+                write_time_high: hi,
+                write_time_low: (ticks.wrapping_add(i as u64 * 10_000) & 0xFFFF_FFFF) as u32,
+                creation_time_high: hi,
+                creation_time_low: lo,
+            });
+        }
+        for i in 0..DIRECTORY_MAX_ENTRIES {
+            recs.push(WinFindEntryInput {
+                name: format!("d_{i:03}"),
+                dw_file_attributes: WINDOWS_FILE_ATTRIBUTE_DIRECTORY,
+                file_size_high: 0,
+                file_size_low: 0,
+                write_time_high: hi,
+                write_time_low: lo,
+                creation_time_high: hi,
+                creation_time_low: lo,
+            });
+        }
+
+        let (entries, total_matched, partial) =
+            build_win_dir_entries_from_find_data(recs, &[], DirectoryMetadataMode::PreSortCapped);
+        assert_eq!(entries.len(), DIRECTORY_QUERY_MAX_STAT_ENTRIES);
+        assert_eq!(total_matched, DIRECTORY_QUERY_MAX_STAT_ENTRIES + DIRECTORY_MAX_ENTRIES);
+        assert!(partial);
+
+        let q = json!({ "sort": { "key": "modified", "direction": "desc", "dirsFirst": true } });
+        build_and_send_directory_list_done_with_total(
+            "req-win-ftd",
+            r"C:\tmp\win_ftd",
+            Path::new(r"C:\tmp\win_ftd"),
+            entries,
+            Some(total_matched),
+            partial,
+            q.as_object(),
+            &tx,
+            &auth_rx,
+        );
+        let reply = rx.recv().await.unwrap();
+        assert_eq!(reply["truncated"], true);
+        assert_eq!(reply["total"], DIRECTORY_QUERY_MAX_STAT_ENTRIES + DIRECTORY_MAX_ENTRIES);
+        assert_eq!(reply["partial"], true);
+        let list = reply["entries"].as_array().unwrap();
+        assert_eq!(list.len(), DIRECTORY_MAX_ENTRIES);
+        assert!(list.iter().all(|e| {
+            e["isDir"] == false
+                && e["size"].as_u64().is_some()
+                && e["mtimeMs"].as_u64().is_some()
+                && e["birthtimeMs"].as_u64().is_some()
+        }));
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
