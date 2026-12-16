@@ -10887,6 +10887,9 @@ describe('handleWebCommand transport queue behavior', () => {
           expect(send).toHaveBeenLastCalledWith('Yes', cmdId, undefined, undefined, expect.objectContaining({
             deliveryMode: 'append',
             timelineCommitted: true,
+            askAnswer: true,
+            askToolUseId: elapsedId,
+            askAnswerCommandId: cmdId,
           }));
         }
       } finally {
@@ -11126,6 +11129,87 @@ describe('handleWebCommand transport queue behavior', () => {
         status: 'error',
         error: ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH,
       })]);
+    });
+
+    it('tags askAnswer:true on cachedAsyncPrompt deliverAskAnswer across both live runtime.send and !providerSessionId handleSend fallback', async () => {
+      const { clearAllResend, getResendEntries } = await import('../../src/daemon/transport-resend-queue.js');
+      clearAllResend();
+      resetAskAnswerLedgerForTests();
+      const send = vi.fn().mockReturnValue('sent');
+      const cancel = vi.fn().mockResolvedValue(undefined);
+      let currentSid: string | null = 'ag-native-1';
+      getTransportRuntimeMock.mockImplementation(() => ({
+        get providerSessionId() { return currentSid; },
+        send,
+        cancel,
+        getStatus: () => 'idle',
+      }));
+      getSessionMock.mockReturnValue({
+        name: 'deck_transport_brain',
+        projectName: 'proj',
+        projectDir: '/tmp/proj',
+        role: 'brain',
+        agentType: 'agy-sdk',
+        runtimeType: 'transport',
+        state: 'idle',
+        restarts: 0,
+        restartTimestamps: [],
+        createdAt: 1,
+        updatedAt: 1,
+      });
+
+      const serverLink = { send: vi.fn(), sendBinary: vi.fn(), onMessage: vi.fn() };
+      const toolUseId = 'call_ag_cached_1';
+      timelineEmitter.emit('deck_transport_brain', 'ask.question', {
+        toolUseId,
+        nonBlocking: true,
+        questions: [{ question: 'Pick route?', options: [{ label: 'Route 1' }, { label: 'Route 2' }] }],
+      });
+
+      // 1. Live providerSessionId path (command-handler.ts:10919)
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId,
+        commandId: 'cmd-ag-cached-live',
+        answer: 'Route 1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(send).toHaveBeenCalledWith('Route 1', 'cmd-ag-cached-live', undefined, undefined, expect.objectContaining({
+        askAnswer: true,
+        askToolUseId: toolUseId,
+        askAnswerCommandId: 'cmd-ag-cached-live',
+        deliveryMode: 'append',
+        timelineCommitted: true,
+        providerText: expect.stringContaining('Pick route?'),
+      }));
+
+      // 2. Fallback !providerSessionId handleSend path (command-handler.ts:10904 -> 7336)
+      send.mockClear();
+      const toolUseId2 = 'call_ag_cached_2';
+      timelineEmitter.emit('deck_transport_brain', 'ask.question', {
+        toolUseId: toolUseId2,
+        nonBlocking: true,
+        questions: [{ question: 'Confirm fallback?', options: [{ label: 'Go' }] }],
+      });
+      currentSid = null;
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        toolUseId: toolUseId2,
+        commandId: 'cmd-ag-cached-fallback',
+        answer: 'Go',
+      }, serverLink as any);
+      await flushAsync();
+      const resendEntries = getResendEntries('deck_transport_brain');
+      expect(resendEntries).toContainEqual(expect.objectContaining({
+        text: 'Go',
+        askAnswer: true,
+        askToolUseId: toolUseId2,
+        askAnswerCommandId: 'cmd-ag-cached-fallback',
+        deliveryMode: 'append',
+      }));
+      clearAllResend();
     });
   });
 

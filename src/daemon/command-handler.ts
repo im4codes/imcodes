@@ -5926,6 +5926,7 @@ type SendAuthorityBinding = {
 };
 
 interface InternalAskAnswerMetadata {
+  askAnswer?: true;
   askToolUseId?: string;
   askQuestionEventId?: string;
   askAnswerCommandId?: string;
@@ -6029,6 +6030,7 @@ async function handleSendBound(
   const rawCmdAskQuestionEventId = !isSharedParticipantActor(sharedActor) && typeof cmd.askQuestionEventId === 'string'
     ? cmd.askQuestionEventId.trim()
     : '';
+  const effectiveAskAnswer = internalAskMetadata?.askAnswer === true;
   const effectiveAskToolUseId = internalAskMetadata?.askToolUseId || rawCmdAskToolUseId || undefined;
   const effectiveAskQuestionEventId = internalAskMetadata?.askQuestionEventId || rawCmdAskQuestionEventId || undefined;
   const effectiveAskAnswerCommandId = internalAskMetadata?.askAnswerCommandId;
@@ -6991,6 +6993,7 @@ async function handleSendBound(
       ...(targetMachineNodeId ? { targetMachineNodeId } : {}),
       ...(sharedActor ? { sharedActor } : {}),
       ...liveCommandAuthorities(),
+      ...(effectiveAskAnswer ? { askAnswer: true as const } : {}),
       ...(effectiveAskToolUseId ? { askToolUseId: effectiveAskToolUseId } : {}),
       ...(effectiveAskQuestionEventId ? { askQuestionEventId: effectiveAskQuestionEventId } : {}),
       ...(effectiveAskAnswerCommandId ? { askAnswerCommandId: effectiveAskAnswerCommandId } : {}),
@@ -7120,6 +7123,7 @@ async function handleSendBound(
       ...(targetMachineNodeId ? { targetMachineNodeId } : {}),
       ...(sharedActor ? { sharedActor } : {}),
       ...liveCommandAuthorities(),
+      ...(effectiveAskAnswer ? { askAnswer: true as const } : {}),
       ...(effectiveAskToolUseId ? { askToolUseId: effectiveAskToolUseId } : {}),
       ...(effectiveAskQuestionEventId ? { askQuestionEventId: effectiveAskQuestionEventId } : {}),
       ...(effectiveAskAnswerCommandId ? { askAnswerCommandId: effectiveAskAnswerCommandId } : {}),
@@ -7337,7 +7341,8 @@ async function handleSendBound(
       // queued/resent message emits its user.message later from session-manager,
       // which can only anchor what the entry carries.
       const hasAskMeta = Boolean(
-        effectiveAskToolUseId
+        effectiveAskAnswer
+        || effectiveAskToolUseId
         || effectiveAskQuestionEventId
         || effectiveAskAnswerCommandId
         || internalAskMetadata?.providerText,
@@ -7351,6 +7356,7 @@ async function handleSendBound(
             ...(aliasAudit ? { aliasAudit } : {}),
             ...(requestedDeliveryMode ? { deliveryMode: requestedDeliveryMode } : {}),
             ...(targetMachineNodeId ? { targetMachineNodeId } : {}),
+            ...(effectiveAskAnswer ? { askAnswer: true as const } : {}),
             ...(effectiveAskToolUseId ? { askToolUseId: effectiveAskToolUseId } : {}),
             ...(effectiveAskQuestionEventId ? { askQuestionEventId: effectiveAskQuestionEventId } : {}),
             ...(effectiveAskAnswerCommandId ? { askAnswerCommandId: effectiveAskAnswerCommandId } : {}),
@@ -10958,6 +10964,7 @@ async function deliverAskAnswer(
         ...(authority.sharedActor ? { sharedActor: authority.sharedActor } : {}),
         ...authority.liveCommandAuthorities(),
       }, serverLink, {
+        askAnswer: true,
         ...(toolUseId ? { askToolUseId: toolUseId } : {}),
         ...(eventId ? { askQuestionEventId: eventId } : {}),
         ...(commandId ? { askAnswerCommandId: commandId } : {}),
@@ -10972,6 +10979,9 @@ async function deliverAskAnswer(
       ...authority.liveCommandAuthorities(),
       providerText,
       timelineCommitted: true,
+      askAnswer: true,
+      ...(toolUseId ? { askToolUseId: toolUseId } : {}),
+      ...(commandId ? { askAnswerCommandId: commandId } : {}),
       // Ordinary native append respects synchronous-question fences and
       // queues on unsupported/stale admission without cancelling any turn.
       deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
@@ -11226,13 +11236,12 @@ async function deliverAskAnswer(
       text: answer,
       ...(authority.sharedActor ? { sharedActor: authority.sharedActor } : {}),
       ...authority.liveCommandAuthorities(),
-    }, serverLink, (toolUseId || eventId || commandId)
-      ? {
-          ...(toolUseId ? { askToolUseId: toolUseId } : {}),
-          ...(eventId ? { askQuestionEventId: eventId } : {}),
-          ...(commandId ? { askAnswerCommandId: commandId } : {}),
-        }
-      : undefined);
+    }, serverLink, {
+      askAnswer: true,
+      ...(toolUseId ? { askToolUseId: toolUseId } : {}),
+      ...(eventId ? { askQuestionEventId: eventId } : {}),
+      ...(commandId ? { askAnswerCommandId: commandId } : {}),
+    });
     return ASK_ANSWER_DELIVERY.SENT;
   }
   if (!record) throw new Error(`ask.answer: session not found: ${sessionName}`);

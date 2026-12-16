@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentMessage, MessageDelta } from '../../shared/agent-message.js';
+import { AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES, AGENT_DELEGATION_NOTIFICATION_RESULTS } from '../../shared/agent-delegation.js';
+import { MEMORY_MCP_SEND_DELIVERY_MODES } from '../../shared/memory-mcp-contracts.js';
 import type { ProviderError, ProviderStatusUpdate, ProviderUsageUpdate, ToolCallEvent, TransportProvider } from '../../src/agent/transport-provider.js';
 import { TransportSessionRuntime } from '../../src/agent/transport-session-runtime.js';
 import { resetTransportQueueStoreForTests } from '../../src/daemon/transport-queue-store.js';
@@ -102,5 +104,67 @@ describe('ask.answer fallback path (front queue + cancel) with the real runtime'
     await runtime.cancel();
     await until(() => send.mock.calls.length >= 2);
     expect(send.mock.calls).toHaveLength(2);
+  });
+
+  it('non-blocking AG-style provider: defers external APPEND behind hasPendingQuestion, delivers askAnswer:true immediately, allows idle manual human preempt, and drains deferred FIFO on question resolution', async () => {
+    let pendingNativeQ = false;
+    const notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+    const provider = {
+      ...makeProvider(),
+      id: 'agy-sdk',
+      capabilities: {
+        ...makeProvider().capabilities,
+        activeDelegationNotification: AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE,
+      },
+      hasPendingQuestion: vi.fn(() => pendingNativeQ),
+      notifyActiveDelegation,
+      onToolCall: (cb: (s: string, t: ToolCallEvent) => void) => { toolCb = cb; return () => { toolCb = null; }; },
+      onComplete: (cb: (s: string, m: AgentMessage) => void) => { completeCb = cb; return () => { completeCb = null; }; },
+    } as unknown as TransportProvider;
+
+    const runtime = new TransportSessionRuntime(provider, 'deck_agy_ask_fast');
+    await runtime.initialize({ sessionKey: 'deck_agy_ask_fast' } as never);
+    const send = provider.send as ReturnType<typeof vi.fn>;
+
+    // 1. Initial turn settles idle, leaving a non-blocking native ask_question open.
+    expect(runtime.send('initial turn', 't-init')).toBe('sent');
+    await until(() => send.mock.calls.length >= 1);
+    pendingNativeQ = true;
+    completeCb?.('provider-session-1', { id: 'm-init', role: 'assistant', text: 'Need answer', timestamp: Date.now() } as AgentMessage);
+    await until(() => runtime.getStatus() === 'idle');
+    expect(runtime.hasPendingAskQuestion()).toBe(true);
+
+    // 2. External/cron APPEND must defer into FIFO instead of calling notifyActiveDelegation or dispatching.
+    await expect(
+      runtime.appendExternalMessageToActiveTurn('[长任务巡检] periodic check', 'cron-msg-1'),
+    ).resolves.toBe('queued');
+    expect(notifyActiveDelegation).not.toHaveBeenCalled();
+    expect(send.mock.calls).toHaveLength(1);
+
+    // 3. cachedAsyncPrompt-style ask.answer (askAnswer:true + deliveryMode:'append') dispatches immediately.
+    expect(runtime.send('Option A', 'ask-ans-cached', undefined, undefined, {
+      providerText: 'Answer to your earlier question(s):\nChoose?\n\nOption A',
+      timelineCommitted: true,
+      askAnswer: true,
+      askToolUseId: 'call_ag_1',
+      askAnswerCommandId: 'ask-ans-cached',
+      deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+    })).toBe('sent');
+    await until(() => send.mock.calls.length >= 2);
+    expect(JSON.stringify(send.mock.calls[1])).toContain('Option A');
+
+    // 4. Question resolves when ask.answer completes -> deferred cron FIFO drains automatically!
+    pendingNativeQ = false;
+    completeCb?.('provider-session-1', { id: 'm-ans', role: 'assistant', text: 'Done', timestamp: Date.now() } as AgentMessage);
+    await until(() => send.mock.calls.length >= 3);
+    expect(JSON.stringify(send.mock.calls[2])).toContain('periodic check');
+    completeCb?.('provider-session-1', { id: 'm-cron', role: 'assistant', text: 'Checked', timestamp: Date.now() } as AgentMessage);
+    await until(() => runtime.getStatus() === 'idle');
+
+    // 5. Direct manual human chat message when idle on open non-blocking ask_question sends immediately without stalling.
+    pendingNativeQ = true;
+    expect(runtime.send('ignore question and do Y', 'manual-human-1')).toBe('sent');
+    await until(() => send.mock.calls.length >= 4);
+    expect(JSON.stringify(send.mock.calls[3])).toContain('ignore question and do Y');
   });
 });

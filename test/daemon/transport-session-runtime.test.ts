@@ -10571,5 +10571,110 @@ ${PREFERENCE_CONTEXT_END}`;
         await rehydrated.kill().catch(() => {});
       }
     });
+
+    it('isolates non-blocking idle ask_question deferral: defers automated/APPEND/QUEUE/sharedActor, allows manual human preempt, drains on status idle and /stop, and preserves blocking-provider deferral', async () => {
+      // 1. Non-blocking AG-style provider (hasPendingQuestion only, NO resolvePendingQuestion/Async)
+      let pendingNativeQ = false;
+      const nbMock = makeMockProvider('agy-sdk');
+      nbMock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+      nbMock.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+      nbMock.provider.hasPendingQuestion = vi.fn(() => pendingNativeQ);
+      nbMock.provider.cancel = vi.fn(async () => {
+        pendingNativeQ = false;
+      });
+
+      const nbRuntime = new TransportSessionRuntime(nbMock.provider, 'deck_nb_ask_isolation');
+      await nbRuntime.initialize({ sessionKey: 'deck_nb_ask_isolation' });
+
+      try {
+        expect(nbRuntime.send('turn 1', 'nb-t1')).toBe('sent');
+        await waitForProviderSendCount(nbMock.provider, 1);
+        pendingNativeQ = true;
+        nbMock.fireComplete('sess-1');
+        await flushDispatch();
+        expect(nbRuntime.getStatus()).toBe('idle');
+        expect(nbRuntime.hasPendingAskQuestion()).toBe(true);
+
+        // Automated / APPEND / QUEUE / delegation / sharedActor traffic defers into FIFO while idle
+        expect(nbRuntime.send('append click', 'nb-append-1', undefined, undefined, { deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND })).toBe('queued');
+        expect(nbRuntime.send('cron job', 'nb-cron-1', undefined, undefined, { messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM, deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE })).toBe('queued');
+        expect(nbRuntime.send('peer msg', 'nb-agent-1', undefined, undefined, { messageOrigin: CHAT_MESSAGE_ORIGINS.AGENT })).toBe('queued');
+        expect(nbRuntime.send('shared msg', 'nb-shared-1', undefined, undefined, { sharedActor: { actorUserId: 'u2', effectiveActorRole: 'participant' } as never })).toBe('queued');
+        await expect(nbRuntime.appendExternalMessageToActiveTurn('[长任务巡检] ping', 'nb-ext-1')).resolves.toBe('queued');
+        expect(nbMock.provider.notifyActiveDelegation).not.toHaveBeenCalled();
+        expect(nbMock.provider.send).toHaveBeenCalledTimes(1);
+
+        // Direct manual human message when idle on non-blocking ask_question sends immediately without stalling in FIFO.
+        expect(nbRuntime.send('manual human while idle', 'nb-human-idle')).toBe('sent');
+        await waitForProviderSendCount(nbMock.provider, 2);
+        expect(JSON.stringify((nbMock.provider.send as ReturnType<typeof vi.fn>).mock.calls[1])).toContain('manual human while idle');
+
+        // During active turn work, incoming sends remain askQuestionBlocked in FIFO until question clears.
+        expect(nbRuntime.send('queued during active turn', 'nb-active-queued')).toBe('queued');
+        nbMock.fireComplete('sess-1');
+        await flushDispatch();
+        expect(nbMock.provider.send).toHaveBeenCalledTimes(2);
+        expect(nbRuntime.pendingEntries.map((e) => e.clientMessageId)).toEqual([
+          'nb-append-1',
+          'nb-cron-1',
+          'nb-agent-1',
+          'nb-shared-1',
+          'nb-ext-1',
+          'nb-active-queued',
+        ]);
+
+        // Clearing native question via status null drains deferred FIFO entries (batched with matching origin/target)
+        pendingNativeQ = false;
+        nbMock.fireStatus('sess-1', { status: null, label: null });
+        await waitForProviderSendCount(nbMock.provider, 3);
+        const drainedJson = JSON.stringify((nbMock.provider.send as ReturnType<typeof vi.fn>).mock.calls[2]);
+        expect(drainedJson).toContain('append click');
+        expect(drainedJson).toContain('cron job');
+        expect(drainedJson).toContain('peer msg');
+        expect(drainedJson).toContain('shared msg');
+        expect(drainedJson).toContain('ping');
+        expect(drainedJson).toContain('queued during active turn');
+        nbMock.fireComplete('sess-1');
+        await flushDispatch();
+
+        // /stop (cancel) while idle on open non-blocking pending question calls provider.cancel and drains deferred FIFO
+        pendingNativeQ = true;
+        expect(nbRuntime.send('cron before stop', 'nb-cron-stop', undefined, undefined, { messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM })).toBe('queued');
+        expect(nbMock.provider.send).toHaveBeenCalledTimes(3);
+        await nbRuntime.cancel();
+        expect(nbMock.provider.cancel).toHaveBeenCalledWith('sess-1');
+        await waitForProviderSendCount(nbMock.provider, 4);
+        expect(JSON.stringify((nbMock.provider.send as ReturnType<typeof vi.fn>).mock.calls[3])).toContain('cron before stop');
+        nbMock.fireComplete('sess-1');
+        await flushDispatch();
+      } finally {
+        await nbRuntime.kill().catch(() => {});
+      }
+
+      // 2. Blocking provider (exposes resolvePendingQuestion) retains exact existing deferral even for manual USER message when idle
+      const blkMock = makeMockProvider('claude-code-sdk');
+      blkMock.provider.hasPendingQuestion = vi.fn(() => true);
+      (blkMock.provider as { resolvePendingQuestion?: () => 'resolved' }).resolvePendingQuestion = vi.fn(() => 'resolved');
+      const blkRuntime = new TransportSessionRuntime(blkMock.provider, 'deck_blk_ask_isolation');
+      await blkRuntime.initialize({ sessionKey: 'deck_blk_ask_isolation' });
+      try {
+        expect(blkRuntime.hasPendingAskQuestion()).toBe(true);
+        expect(blkRuntime.send('manual message on blocking provider', 'blk-manual-1')).toBe('queued');
+        expect(blkMock.provider.send).not.toHaveBeenCalled();
+        expect(blkRuntime.send('answer on blocking provider', 'blk-ans-1', undefined, undefined, {
+          queuePlacement: 'front',
+          askAnswer: true,
+        })).toBe('sent');
+        await waitForProviderSendCount(blkMock.provider, 1);
+        expect(blkMock.provider.send).toHaveBeenCalledTimes(1);
+        expect(blkRuntime.send('manual message while active on blocking provider', 'blk-manual-2')).toBe('queued');
+        expect(blkRuntime.send('answer while active on blocking provider', 'blk-ans-2', undefined, undefined, {
+          queuePlacement: 'front',
+          askAnswer: true,
+        })).toBe('queued');
+      } finally {
+        await blkRuntime.kill().catch(() => {});
+      }
+    });
   });
 });

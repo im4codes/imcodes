@@ -427,6 +427,8 @@ interface KimiSdkSessionState {
   agyProvisionalAutoMessageId?: string;
   agyBridging?: boolean;
   agyNativeTurnGeneration?: number;
+  agyPendingNativeQuestion?: { stepIndex: number };
+  agyLastNativeTranscriptStep?: number;
   incognito?: boolean;
   disposed?: boolean;
   lastActivityAt?: number;
@@ -985,6 +987,13 @@ export class KimiSdkProvider implements TransportProvider {
     };
   }
 
+  hasPendingQuestion(sessionId: string): boolean {
+    if (this.id !== AGY_SDK_PROVIDER_ID) return false;
+    const state = this.sessions.get(sessionId);
+    if (!state || state.cancelled || state.stoppedByCancel || state.disposed) return false;
+    return Boolean(state.agyPendingNativeQuestion);
+  }
+
   getActiveWorkSnapshot(sessionId: string, options?: ProviderActiveWorkSnapshotOptions): ProviderActiveWorkSnapshot | null {
     const state = this.sessions.get(sessionId);
     if (!state) return null;
@@ -1420,6 +1429,8 @@ export class KimiSdkProvider implements TransportProvider {
     state.agyForeground?.clear();
     if (state.agyForeground) state.agyForeground.authoritative = !!nativeAuthority;
     state.agyProvisionalAutoMessageId = undefined;
+    state.agyPendingNativeQuestion = undefined;
+    state.agyLastNativeTranscriptStep = undefined;
     state.agyPendingNativeTools?.clear(); state.agyConsumedNativeTools?.clear();
     clearAgyNativeToolOrder(state);
     state.agyRecentAcpOutputs = [];
@@ -1534,6 +1545,7 @@ export class KimiSdkProvider implements TransportProvider {
             : 'Server restarted';
       this.terminalizeAgyBackgroundTasks(sessionId, state, SDK_SUBAGENT_STATUS.INTERRUPTED, reason);
       setAgyReactive(state, false);
+      state.agyPendingNativeQuestion = undefined;
       restarted = true;
     } else {
       if (
@@ -1951,16 +1963,40 @@ export class KimiSdkProvider implements TransportProvider {
       return;
     }
     const wasReactive = Boolean(state.agyReactive);
+    const wasPendingNativeQuestion = Boolean(state.agyPendingNativeQuestion);
+    const prevNativeStep = state.agyLastNativeTranscriptStep ?? -1;
+    state.agyLastNativeTranscriptStep = Math.max(prevNativeStep, row.step_index);
+    const isNewTranscriptRow = row.step_index > prevNativeStep;
+    const isLiveTranscriptRow = isNewTranscriptRow
+      && !state.agyForeground?.isBehindContinuationWatermark(cursor);
     const claimedByForeground = state.agyForeground?.observe(row, cursor) === true;
     const isNativeMessageWakeup = row.type === 'SYSTEM_MESSAGE' && /\[Message\].*sender=/.test(row.content ?? '');
     if (isNativeMessageWakeup) {
+      if (isNewTranscriptRow) state.agyPendingNativeQuestion = undefined;
       if (!state.agyForeground?.hasActiveLane()) setAgyReactive(state, true);
       this.useAgyNativeOutput(state);
     }
     if (row.type === 'USER_INPUT') {
+      if (isNewTranscriptRow) state.agyPendingNativeQuestion = undefined;
       clearAgyNativeToolOrder(state);
     }
+    if (row.type === 'SYSTEM_ERROR' || row.status === 'ERROR' || row.status === 'CANCELLED' || row.status === 'CANCELED' || row.status === 'INTERRUPTED') {
+      if (isNewTranscriptRow) state.agyPendingNativeQuestion = undefined;
+    }
     if (row.type === 'PLANNER_RESPONSE') {
+      const hasInteractiveTool = (!row.status || row.status === 'DONE')
+        && Boolean(row.tool_calls?.some(call => typeof call?.name === 'string' && isAgyInteractiveTool(call.name)))
+        && !(row.tool_calls?.some(call => typeof call?.name === 'string' && isAgySubagentTool(call.name)));
+      if (hasInteractiveTool && isLiveTranscriptRow) {
+        state.agyPendingNativeQuestion = { stepIndex: row.step_index };
+      } else if (
+        isNewTranscriptRow
+        && row.status !== 'RUNNING'
+        && state.agyPendingNativeQuestion
+        && row.step_index > state.agyPendingNativeQuestion.stepIndex
+      ) {
+        state.agyPendingNativeQuestion = undefined;
+      }
       if (row.tool_calls?.length) {
         if (row.tool_calls.some(call => /^(invokesubagent|browsersubagent|sendmessage|swarm)$/.test(normalizeAgyToolName(call.name ?? '')))) {
           if (state.autonomousTurnGeneration !== undefined && !state.agyBridging && !state.agyForeground?.hasActiveLane()) {
@@ -1983,6 +2019,18 @@ export class KimiSdkProvider implements TransportProvider {
     }
     if (row.type === 'GENERIC' && (row.content || row.status !== 'RUNNING')) {
       const matched = matchAgyGenericRowToNativeTool(state, row);
+      if (row.status !== 'RUNNING' && isNewTranscriptRow) {
+        if (matched && isAgyInteractiveTool(matched.orderEntry.name)) {
+          state.agyPendingNativeQuestion = undefined;
+        } else if (
+          !matched
+          && state.agyPendingNativeQuestion
+          && row.step_index > state.agyPendingNativeQuestion.stepIndex
+          && !(state.agyNativeToolOrder?.some(entry => !isAgyInteractiveTool(entry.name)))
+        ) {
+          state.agyPendingNativeQuestion = undefined;
+        }
+      }
       const resolvedToolStatus = resolveAgyGenericToolStatus(row.status, matched?.pending?.status);
       const matchedToolId = matched
         ? (matched.pending?.id ?? `${state.acpSessionId}:native-tool:${matched.orderEntry.step}:${matched.orderEntry.index}`)
@@ -2031,12 +2079,12 @@ export class KimiSdkProvider implements TransportProvider {
     if (row.type === 'SYSTEM_MESSAGE' && row.content) {
       this.updateAgyBackgroundTasks(sessionId, state, { text: row.content, isSystemMessage: true });
     }
-    if (row.type === 'SYSTEM_ERROR' && state.agyReactive && !claimedByForeground) {
-      setAgyReactive(state, false);
-      if (!state.promptInFlight && this.syncAgyStatusAfterTurn(sessionId, state)) {
+    if (row.type === 'SYSTEM_ERROR' && !claimedByForeground) {
+      if (state.agyReactive) setAgyReactive(state, false);
+      if ((wasReactive || wasPendingNativeQuestion) && !state.promptInFlight && this.syncAgyStatusAfterTurn(sessionId, state)) {
         this.scheduleDeferredSharedRecycleIfDrained();
       }
-      return;
+      if (wasReactive || row.status === 'ERROR') return;
     }
     if (isAgyCompactionTranscriptRow(row)) {
       state.agyLatestStepUsage = undefined;
@@ -2097,7 +2145,7 @@ export class KimiSdkProvider implements TransportProvider {
       }
     }
     if (claimedByForeground || row.type !== 'PLANNER_RESPONSE' || row.tool_calls?.length || !state.agyReactive) {
-      if (wasReactive && !state.agyReactive && !state.promptInFlight && this.syncAgyStatusAfterTurn(sessionId, state)) {
+      if ((wasReactive || wasPendingNativeQuestion) && !state.agyReactive && !state.agyPendingNativeQuestion && !state.promptInFlight && this.syncAgyStatusAfterTurn(sessionId, state)) {
         this.scheduleDeferredSharedRecycleIfDrained();
       }
       return;

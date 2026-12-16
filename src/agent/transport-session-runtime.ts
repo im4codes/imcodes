@@ -198,6 +198,7 @@ import {
 import { getSession } from '../store/session-store.js';
 import { isAskQuestionToolName } from '../../shared/ask-question-normalize.js';
 import { MEMORY_MCP_PROVIDER_ID } from '../../shared/memory-ws.js';
+import type { InteractiveQuestionAnswerer } from './pending-question-registry.js';
 
 function extractCollabMessageIdFromSharedActor(sharedActor?: SharedActorEnvelope): string | undefined {
   const actionId = sharedActor?.actionId;
@@ -1721,13 +1722,25 @@ export class TransportSessionRuntime implements SessionRuntime {
           if (this._status === 'idle' || (!this.hasLocalTurnInFlight() && activity.backgroundKeepsSessionRunning && this._status !== nextStatus)) {
             this.setStatus(nextStatus);
           }
+          if (
+            activity.backgroundKeepsSessionRunning
+            && !this.hasLocalTurnInFlight()
+            && !this.hasActiveTurnWork()
+            && !this.hasPendingAskQuestion()
+            && this._pendingMessages.length > 0
+          ) {
+            this.drainPendingIfNoActiveTurn('provider-background-only');
+          }
         } else if (
           !status?.status
-          && (this._status === 'tool_running' || this._status === 'thinking')
           && !this.hasLocalTurnInFlight()
           && !canKeepActive
         ) {
-          this.setStatus('idle');
+          if (this._status === 'tool_running' || this._status === 'thinking') {
+            this.setStatus('idle');
+          } else if (!this.hasPendingAskQuestion() && this._pendingMessages.length > 0) {
+            this.drainPendingIfNoActiveTurn('provider-status-idle');
+          }
         }
       })] : []),
       ...(this.provider.onUsage ? [this.provider.onUsage((sid: string, _update: ProviderUsageUpdate) => {
@@ -4199,7 +4212,15 @@ export class TransportSessionRuntime implements SessionRuntime {
       throw new Error('Transport queue handoff does not match clientMessageId');
     }
     const isAskAnswer = metadata?.askAnswer === true;
-    const deferForPendingAskQuestion = (this.hasPendingAskQuestion() || metadata?.askQuestionBlocked === true) && !isAskAnswer;
+    const allowNonBlockingHumanPreempt = !this.hasActiveTurnWork()
+      && this.isManualHumanNonBlockingPreemptCandidate(
+        message,
+        resolvedClientMessageId,
+        metadata,
+      );
+    const deferForPendingAskQuestion = (this.hasPendingAskQuestion() || metadata?.askQuestionBlocked === true)
+      && !isAskAnswer
+      && !allowNonBlockingHumanPreempt;
     const nativeAppendRequested = !deferForPendingAskQuestion
       && metadata?.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
       && this.provider.capabilities.activeDelegationNotification === AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE
@@ -5312,6 +5333,50 @@ export class TransportSessionRuntime implements SessionRuntime {
     return removed;
   }
 
+  private supportsBlockingQuestionProvider(): boolean {
+    const answerer = this.provider as Partial<InteractiveQuestionAnswerer>;
+    return typeof answerer.resolvePendingQuestion === 'function'
+      || typeof answerer.resolvePendingQuestionAsync === 'function';
+  }
+
+  private isManualHumanNonBlockingPreemptCandidate(
+    text: string,
+    clientMessageId: string,
+    fields?: Pick<
+      TransportSendMetadata & PendingTransportMessage,
+      | 'askAnswer'
+      | 'askQuestionBlocked'
+      | 'askQuestionAutoNudge'
+      | 'deliveryMode'
+      | 'messageOrigin'
+      | 'peerAudit'
+      | 'delegationReply'
+      | 'supervisionReference'
+      | 'commandMode'
+      | 'sharedActor'
+    >,
+  ): boolean {
+    if (this.supportsBlockingQuestionProvider()) return false;
+    if (fields?.askAnswer === true) return false;
+    if (fields?.askQuestionBlocked === true) return false;
+    if (fields?.askQuestionAutoNudge === true) return false;
+    if (
+      fields?.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
+      || fields?.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE
+    ) {
+      return false;
+    }
+    if (fields?.peerAudit || fields?.delegationReply || fields?.supervisionReference) return false;
+    if (fields?.commandMode) return false;
+    if (fields?.sharedActor) return false;
+    if (clientMessageId.startsWith(`${SDK_SUBAGENT_WAKE_CLIENT_MESSAGE_PREFIX}:`)) return false;
+    const origin = classifyUserMessageOrigin({
+      text,
+      ...(fields?.messageOrigin ? { [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: fields.messageOrigin } : {}),
+    });
+    return origin === CHAT_MESSAGE_ORIGINS.USER;
+  }
+
   /** True when the active session/turn is awaiting an unanswered interactive question. */
   hasPendingAskQuestion(): boolean {
     if (this._providerSessionId && this.provider.hasPendingQuestion?.(this._providerSessionId)) {
@@ -5521,6 +5586,15 @@ export class TransportSessionRuntime implements SessionRuntime {
       && this._activeDispatchEntries.length === 0
       && !this.hasActiveTurnWork()
     ) {
+      if (this._providerSessionId && this.hasPendingAskQuestion() && this.provider.cancel) {
+        await Promise.resolve(
+          options?.origin
+            ? this.provider.cancel(this._providerSessionId, { origin: options.origin })
+            : this.provider.cancel(this._providerSessionId),
+        ).catch((err) => {
+          logger.warn({ err, sessionKey: this.sessionKey }, 'Provider cancel failed while clearing idle pending question');
+        });
+      }
       this.markCurrentActivityGenerationLocallyCancelled();
       this.closeOpenTools('cancelled', 'user_cancelled');
       if (!this._drainPending()) this.setStatus('idle');
@@ -7710,6 +7784,22 @@ export class TransportSessionRuntime implements SessionRuntime {
       authorizedIds = new Set(this._pendingMessages.filter((entry) => selectedIds.has(entry.clientMessageId)
         && (!authorizedIds || authorizedIds.has(entry.clientMessageId))).map((entry) => entry.clientMessageId));
       if (authorizedIds.size === 0) return false;
+    }
+    if (this.hasPendingAskQuestion()) {
+      const activeTurnWork = this.hasActiveTurnWork();
+      const askEligibleIds = new Set(
+        this._pendingMessages
+          .filter((entry) => (
+            (!authorizedIds || authorizedIds.has(entry.clientMessageId))
+            && (
+              entry.askAnswer === true
+              || (!activeTurnWork && this.isManualHumanNonBlockingPreemptCandidate(entry.text, entry.clientMessageId, entry))
+            )
+          ))
+          .map((entry) => entry.clientMessageId),
+      );
+      if (askEligibleIds.size === 0) return false;
+      authorizedIds = askEligibleIds;
     }
     const activity = this.getActivitySnapshot();
     if (activity.blockingWorkCount > 0) {

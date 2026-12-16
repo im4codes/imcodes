@@ -757,6 +757,98 @@ describe('executeCronJob', () => {
     }
   });
 
+  it('defers cron into QUEUE (no APPEND, no cancel) when agy-sdk is idle with open native ask_question and drains once cleared', async () => {
+    vi.useFakeTimers();
+    try {
+      const { TransportSessionRuntime } = await import('../../src/agent/transport-session-runtime.js');
+      let pendingNativeQ = true;
+      let completeCb: ((s: string, m: any) => void) | null = null;
+      let statusCb: ((s: string, st: any) => void) | null = null;
+      const sendProviderMock = vi.fn().mockResolvedValue(undefined);
+      const cancelProviderMock = vi.fn().mockResolvedValue(undefined);
+      const notifyActiveDelegationMock = vi.fn().mockResolvedValue('delivered');
+      const provider = {
+        id: 'agy-sdk',
+        connectionMode: 'persistent',
+        sessionOwnership: 'provider',
+        capabilities: {
+          streaming: true,
+          toolCalling: true,
+          approval: false,
+          sessionRestore: false,
+          multiTurn: true,
+          attachments: false,
+          contextSupport: 'full-normalized-context-injection',
+          activeDelegationNotification: 'native',
+        },
+        hasPendingQuestion: () => pendingNativeQ,
+        notifyActiveDelegation: notifyActiveDelegationMock,
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+        send: sendProviderMock,
+        cancel: cancelProviderMock,
+        createSession: vi.fn().mockResolvedValue('agy-idle-ask-sess'),
+        endSession: vi.fn(),
+        onDelta: () => () => undefined,
+        onComplete: (cb: (s: string, m: any) => void) => { completeCb = cb; return () => { completeCb = null; }; },
+        onError: () => () => undefined,
+        onApprovalRequest: () => () => undefined,
+        onStatus: (cb: (s: string, st: any) => void) => { statusCb = cb; return () => { statusCb = null; }; },
+        onUsage: () => () => undefined,
+        onToolCall: () => () => undefined,
+        respondApproval: vi.fn().mockResolvedValue(undefined),
+      } as any;
+
+      const runtime = new TransportSessionRuntime(provider, 'deck_myapp_brain');
+      await runtime.initialize({ sessionKey: 'deck_myapp_brain' } as never);
+      expect(runtime.getStatus()).toBe('idle');
+      expect(runtime.hasPendingAskQuestion()).toBe(true);
+
+      (getSession as ReturnType<typeof vi.fn>).mockReturnValue(
+        makeSession({ runtimeType: 'transport', agentType: 'agy-sdk' }),
+      );
+      (getTransportRuntime as ReturnType<typeof vi.fn>).mockReturnValue(runtime);
+
+      // 1. onlyWhenIdle: true skips with pending_question even though status === 'idle'
+      await executeCronJob(makeMsg({
+        jobId: 'job-agy-idle-ask-skip',
+        executionId: 'run-agy-skip',
+        action: { ...selfManagedAction('job-agy-idle-ask-skip', 'Inspect'), onlyWhenIdle: true },
+      }), mockServerLink);
+      expect(mockServerLink.send).toHaveBeenCalledWith(expect.objectContaining({
+        jobId: 'job-agy-idle-ask-skip',
+        status: 'skipped_busy',
+      }));
+
+      // 2. Self-managed cron with onlyWhenIdle: false queues via QUEUE (never APPEND, never cancel)
+      await executeCronJob(makeMsg({
+        jobId: 'job-agy-idle-ask-queue',
+        executionId: 'run-agy-queue',
+        action: { ...selfManagedAction('job-agy-idle-ask-queue', '长任务巡检'), onlyWhenIdle: false },
+      }), mockServerLink);
+      expect(notifyActiveDelegationMock).not.toHaveBeenCalled();
+      expect(cancelProviderMock).not.toHaveBeenCalled();
+      expect(sendProviderMock).not.toHaveBeenCalled();
+      expect(runtime.pendingEntries.map((e) => e.clientMessageId)).toEqual([
+        'cron:job-agy-idle-ask-queue:run-agy-queue:attempt:1',
+      ]);
+
+      // 3. Question clears and provider signals idle -> queued cron drains cleanly
+      pendingNativeQ = false;
+      statusCb?.('agy-idle-ask-sess', { status: null, label: null });
+      await vi.advanceTimersByTimeAsync(0);
+      await Promise.resolve();
+      expect(sendProviderMock).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(sendProviderMock.mock.calls[0])).toContain('长任务巡检');
+
+      completeCb?.('agy-idle-ask-sess', { id: 'm-cron-ok', role: 'assistant', text: 'ok', timestamp: Date.now() });
+      await runtime.kill().catch(() => {});
+    } finally {
+      timelineEmit.mockReset();
+      vi.useRealTimers();
+    }
+  });
+
   it('settles a queued cron execution without queueHandoff when transient SQLite enqueue fails before direct delivery', async () => {
     const { TransportSessionRuntime } = await import('../../src/agent/transport-session-runtime.js');
     const { getTransportQueueStore } = await import('../../src/daemon/transport-queue-store.js');

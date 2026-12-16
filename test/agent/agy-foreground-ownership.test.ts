@@ -1284,4 +1284,113 @@ describe('AG captured native foreground ownership', () => {
     expect(subagentOnly.settle(1)).toBeUndefined();
     expect(await subagentOnly.output(1)).toBeUndefined();
   });
+
+  it('sets interactiveAnchor on unowned reactive ask_question (d30e2654 repro) and attributes follow-up ask.answer without USER_INPUT', async () => {
+    const owner = new AgyForegroundOwnership(50);
+    owner.beginTurn();
+    owner.register(1, 'initial task');
+    owner.observe(row(11162, 'USER_INPUT', '<USER_REQUEST>initial task</USER_REQUEST>', 'USER_EXPLICIT'), 100);
+    expect(owner.observe(row(11173, 'PLANNER_RESPONSE', 'initial prose settled'), 200)).toBe(true);
+    expect((await owner.output(1))?.step_index).toBe(11173);
+    expect(owner.hasActiveLane()).toBe(false);
+    expect(owner.hasInteractiveContinuation()).toBe(false);
+    owner.releaseTurn();
+
+    // Non-peer SYSTEM_MESSAGE wakes AG reactively and emits an unowned PLANNER_RESPONSE calling ask_question.
+    owner.observe(row(11174, 'SYSTEM_MESSAGE', '[Background Task] timer fired'), 300);
+    expect(owner.observe({
+      ...row(11177, 'PLANNER_RESPONSE', 'Please pick option A or B'),
+      tool_calls: [{ name: 'ask_question', args: { question: 'Choose?' } }],
+    }, 400)).toBe(false);
+    expect(owner.hasInteractiveContinuation()).toBe(true);
+
+    // Follow-up ask.answer turn inherits interactiveAnchor, absorbs GENERIC (no USER_INPUT), and attributes 11196.
+    owner.beginTurn();
+    owner.register(2, 'Option A', false, 400);
+    expect(owner.hasInteractiveContinuation()).toBe(false);
+    owner.observe({ step_index: 11178, type: 'GENERIC', content: 'Option A', status: 'DONE', source: 'SYSTEM' }, 450);
+    expect(owner.observe(row(11196, 'PLANNER_RESPONSE', 'Applied option A'), 500)).toBe(true);
+    expect((await owner.output(2))?.step_index).toBe(11196);
+    expect((await owner.output(2))?.content).toBe('Applied option A');
+    owner.releaseTurn();
+  });
+
+  it('inherits reactive interactiveAnchor even when deliverActiveAcpPrompt registers shareActiveTurn=true after G1 already settled', async () => {
+    const owner = new AgyForegroundOwnership(50);
+    owner.beginTurn();
+    owner.register(1, 'initial task');
+    owner.observe(row(100, 'USER_INPUT', '<USER_REQUEST>initial task</USER_REQUEST>', 'USER_EXPLICIT'), 100);
+    expect(owner.observe(row(101, 'PLANNER_RESPONSE', 'G1 settled early'), 200)).toBe(true);
+    expect((await owner.output(1))?.step_index).toBe(101);
+
+    // Reactive ask_question arrives before G1 releases promptInFlight.
+    owner.observe(row(102, 'SYSTEM_MESSAGE', 'reactive wakeup'), 250);
+    owner.observe({
+      ...row(103, 'PLANNER_RESPONSE', 'Confirm deploy?'),
+      tool_calls: [{ name: 'ask_question', args: { question: 'Deploy?' } }],
+    }, 300);
+    expect(owner.hasInteractiveContinuation()).toBe(true);
+
+    // deliverActiveAcpPrompt passes shareActiveTurn=true while !hasIncompletePrompt.
+    owner.register(2, 'Yes', true, 300);
+    expect(owner.hasInteractiveContinuation()).toBe(false);
+    owner.observe({ step_index: 104, type: 'GENERIC', content: 'Yes', status: 'DONE', source: 'SYSTEM' }, 350);
+    expect(owner.observe(row(105, 'PLANNER_RESPONSE', 'Deployed cleanly'), 400)).toBe(true);
+    const out = await owner.output(2);
+    expect(out?.step_index).toBe(105);
+    expect(out?.content).toBe('Deployed cleanly');
+  });
+
+  it('clears reactive interactiveAnchor on unowned non-interactive PLANNER_RESPONSE, peer wakeup, foreign input, and rejects watermarked/replayed anchors', async () => {
+    // 1. Unowned non-interactive terminal PLANNER_RESPONSE clears stale anchor.
+    const oNonInteractive = new AgyForegroundOwnership(20);
+    oNonInteractive.observe({
+      ...row(10, 'PLANNER_RESPONSE', 'Need choice'),
+      tool_calls: [{ name: 'ask_question', args: { question: 'Pick?' } }],
+    }, 100);
+    expect(oNonInteractive.hasInteractiveContinuation()).toBe(true);
+    oNonInteractive.observe(row(11, 'PLANNER_RESPONSE', 'Self-continued without waiting'), 150);
+    expect(oNonInteractive.hasInteractiveContinuation()).toBe(false);
+    oNonInteractive.beginTurn();
+    oNonInteractive.register(1, 'late answer', false, 150);
+    expect(oNonInteractive.observe(row(12, 'PLANNER_RESPONSE', 'unowned output'), 200)).toBe(false);
+    expect(await oNonInteractive.output(1)).toBeUndefined();
+
+    // 2. Peer wakeup and foreign USER_EXPLICIT after reactive ask_question invalidate anchor/resume and fail closed.
+    for (const boundary of [
+      row(21, 'SYSTEM_MESSAGE', '[Message] sender=peer content=hello'),
+      row(21, 'USER_INPUT', '<USER_REQUEST>foreign</USER_REQUEST>', 'USER_EXPLICIT'),
+    ]) {
+      const oPreempt = new AgyForegroundOwnership(20);
+      oPreempt.observe({
+        ...row(20, 'PLANNER_RESPONSE', 'Ask?'),
+        tool_calls: [{ name: 'ask_question', args: { question: 'Q?' } }],
+      }, 100);
+      expect(oPreempt.hasInteractiveContinuation()).toBe(true);
+      oPreempt.observe(boundary, 150);
+      expect(oPreempt.hasInteractiveContinuation()).toBe(false);
+      oPreempt.beginTurn();
+      oPreempt.register(1, 'answer', false, 150);
+      expect(oPreempt.observe(row(22, 'PLANNER_RESPONSE', 'foreign response'), 200)).toBe(false);
+      expect(await oPreempt.output(1)).toBeUndefined();
+    }
+
+    // 3. Replayed/watermarked ask_question behind continuationWatermark or <= lastObservedStep never sets anchor.
+    const oReplay = new AgyForegroundOwnership(20);
+    oReplay.beginTurn();
+    oReplay.register(1, 'current prompt', false, { incarnation: '1:2:0', byteOffset: 500 });
+    oReplay.observe({
+      ...row(5, 'PLANNER_RESPONSE', 'historical ask'),
+      tool_calls: [{ name: 'ask_question', args: { question: 'Old?' } }],
+    }, { incarnation: '1:2:0', byteOffset: 400 });
+    expect(oReplay.hasInteractiveContinuation()).toBe(false);
+
+    // Step <= lastObservedStep is ignored even without watermark.
+    oReplay.observe(row(50, 'PLANNER_RESPONSE', 'recent'), { incarnation: '1:2:0', byteOffset: 600 });
+    oReplay.observe({
+      ...row(40, 'PLANNER_RESPONSE', 'out-of-order historical ask'),
+      tool_calls: [{ name: 'ask_question', args: { question: 'Stale?' } }],
+    }, { incarnation: '1:2:0', byteOffset: 700 });
+    expect(oReplay.hasInteractiveContinuation()).toBe(false);
+  });
 });

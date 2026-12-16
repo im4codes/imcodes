@@ -391,10 +391,11 @@ export class AgyForegroundOwnership {
     const ready = new Promise<void>(r => { resolve = r; });
     const hasIncompletePrompt = [...this.prompts.values()].some(p => !p.output && !p.timedOut)
       || Boolean(this.retainedLane && !this.retainedLane.output && !this.retainedLane.timedOut);
-    if ((!shareActiveTurn && !hasIncompletePrompt) || this.turnStartGeneration === undefined) {
+    const startsFreshForegroundTurn = !shareActiveTurn || !hasIncompletePrompt;
+    if (startsFreshForegroundTurn || this.turnStartGeneration === undefined) {
       this.turnStartGeneration = generation;
     }
-    if (!shareActiveTurn && !hasIncompletePrompt && this.interactiveAnchor !== undefined) {
+    if (startsFreshForegroundTurn && this.interactiveAnchor !== undefined) {
       this.interactiveResume = {
         generation,
         afterStep: Math.max(this.interactiveAnchor, this.lastObservedStep),
@@ -415,7 +416,7 @@ export class AgyForegroundOwnership {
       }
     }
     const nextWatermark = normalizeTranscriptCursor(continuationCursor);
-    if (!shareActiveTurn) {
+    if (startsFreshForegroundTurn) {
       this.continuationWatermark = nextWatermark;
     } else if (nextWatermark) {
       this.continuationWatermark = !this.continuationWatermark || this.continuationWatermark.incarnation !== nextWatermark.incarnation
@@ -719,6 +720,13 @@ export class AgyForegroundOwnership {
     return this.interactiveAnchor !== undefined;
   }
 
+  isBehindContinuationWatermark(cursorOrByteEnd?: AgyTranscriptCursor | number): boolean {
+    const watermark = this.continuationWatermark;
+    const cursor = normalizeTranscriptCursor(cursorOrByteEnd);
+    if (!watermark || !cursor) return false;
+    return cursor.incarnation === watermark.incarnation && cursor.byteOffset <= watermark.byteOffset;
+  }
+
   /** A stale or preempted inferred lane must not publish foreground prose. */
   suppressUnownedContinuationRow(row: AgyTranscriptRow): boolean {
     if (!this.interactiveResume) {
@@ -780,6 +788,7 @@ export class AgyForegroundOwnership {
   }
 
   observe(row: AgyTranscriptRow, cursorOrByteEnd?: AgyTranscriptCursor | number): boolean {
+    const previousObservedStep = this.lastObservedStep;
     this.lastObservedStep = Math.max(this.lastObservedStep, row.step_index);
     const cursor = normalizeTranscriptCursor(cursorOrByteEnd);
     const resume = this.interactiveResume;
@@ -874,6 +883,11 @@ export class AgyForegroundOwnership {
         this.retainedLane = undefined;
       }
       return false;
+    } else if (row.type === 'SYSTEM_ERROR' || row.status === 'ERROR' || row.status === 'CANCELLED' || row.status === 'CANCELED' || row.status === 'INTERRUPTED') {
+      if (row.step_index > previousObservedStep) {
+        this.interactiveAnchor = undefined;
+      }
+      return false;
     } else if (row.type === 'PLANNER_RESPONSE') {
       let prompt = this.activeLanePrompt();
       if (resume && watermark && !cursor) return false;
@@ -885,7 +899,28 @@ export class AgyForegroundOwnership {
           prompt = candidate;
         }
       }
-      if (!prompt || prompt.inputStep === undefined || row.step_index <= prompt.inputStep) return false;
+      if (!prompt || prompt.inputStep === undefined || row.step_index <= prompt.inputStep) {
+        if (
+          !prompt
+          && !resume
+          && row.step_index > previousObservedStep
+          && (!row.status || row.status === 'DONE')
+          && !this.isBehindContinuationWatermark(cursor)
+        ) {
+          const hasInteractiveTool = isTerminalForegroundRow(row)
+            && Boolean(row.tool_calls?.some(call => typeof call?.name === 'string' && isAgyInteractiveTool(call.name)));
+          if (hasInteractiveTool) {
+            this.interactiveAnchor = row.step_index;
+          } else if (
+            this.interactiveAnchor !== undefined
+            && row.step_index > this.interactiveAnchor
+            && (!row.tool_calls?.length || isTerminalForegroundRow(row))
+          ) {
+            this.interactiveAnchor = undefined;
+          }
+        }
+        return false;
+      }
       if (
         row.tool_calls?.length
         && cursor

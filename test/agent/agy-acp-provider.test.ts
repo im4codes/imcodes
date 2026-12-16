@@ -8779,4 +8779,213 @@ rl.on('line', (line) => {
       }
     }
   });
+
+  it('tracks native hasPendingQuestion across reactive/active ask_question without adding resolvePendingQuestion, clears deterministically, isolates per session, and ignores replays/non-AG', async () => {
+    const { provider, root } = await setup();
+    expect((provider as unknown as { resolvePendingQuestion?: unknown }).resolvePendingQuestion).toBeUndefined();
+    expect((provider as unknown as { resolvePendingQuestionAsync?: unknown }).resolvePendingQuestionAsync).toBeUndefined();
+    expect(typeof provider.hasPendingQuestion).toBe('function');
+
+    // Non-AG KimiSdkProvider never exposes a pending native AG question.
+    const kimi = new KimiSdkProvider();
+    expect(kimi.hasPendingQuestion('any-session')).toBe(false);
+
+    const id1 = await route(provider, 'deck_test_agy_pending_q1');
+    const id2 = await route(provider, 'deck_test_agy_pending_q2');
+    const done = vi.fn();
+    provider.onComplete(done);
+
+    await provider.send(id1, 'initial prompt 1');
+    await provider.send(id2, 'initial prompt 2');
+    await vi.waitFor(() => expect(done).toHaveBeenCalledTimes(2), { timeout: 5000 });
+
+    const state1 = (provider as any).sessions.get(id1);
+    const nativeId1 = state1.acpSessionId as string;
+    const file1 = path.join(root, '.gemini/antigravity-cli/brain', nativeId1, '.system_generated/logs/transcript_full.jsonl');
+    await mkdir(path.dirname(file1), { recursive: true });
+
+    // 1. Live reactive ask_question in transcript sets hasPendingQuestion(id1) === true while isolating id2.
+    await appendFile(
+      file1,
+      JSON.stringify({
+        step_index: 10,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: 'Choose?',
+        tool_calls: [
+          { name: 'read_file', args: { Path: '/tmp/a' } },
+          { name: 'ask_question', args: { question: 'Pick?' } },
+        ],
+      }) + '\n',
+    );
+    await vi.waitFor(() => expect(provider.hasPendingQuestion(id1)).toBe(true), { timeout: 5000 });
+    expect(provider.hasPendingQuestion(id2)).toBe(false);
+
+    // Sibling non-interactive GENERIC completion does NOT clear open ask_question; ask_question GENERIC DONE DOES clear it.
+    await appendFile(
+      file1,
+      JSON.stringify({
+        step_index: 11,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'file contents',
+      }) + '\n',
+    );
+    await state1.agyBridges?.get(nativeId1)?.flush();
+    expect(provider.hasPendingQuestion(id1)).toBe(true);
+
+    await appendFile(
+      file1,
+      JSON.stringify({
+        step_index: 12,
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'Option A',
+      }) + '\n',
+    );
+    await vi.waitFor(() => expect(provider.hasPendingQuestion(id1)).toBe(false), { timeout: 5000 });
+
+    // 2. Clears deterministically on: non-interactive PLANNER_RESPONSE, USER_INPUT, peer wakeup, SYSTEM_ERROR, cancel, and endSession.
+    const nextCases: Array<{ name: string; clear: (clearStep: number) => Promise<void> | void }> = [
+      {
+        name: 'non-interactive PLANNER_RESPONSE',
+        clear: (clearStep) => (provider as any).handleAgyTranscriptRow(id1, state1, nativeId1, {
+          step_index: clearStep,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 'Continued without waiting',
+        }),
+      },
+      {
+        name: 'USER_INPUT',
+        clear: (clearStep) => (provider as any).handleAgyTranscriptRow(id1, state1, nativeId1, {
+          step_index: clearStep,
+          type: 'USER_INPUT',
+          status: 'DONE',
+          source: 'USER_EXPLICIT',
+          content: 'manual prompt',
+        }),
+      },
+      {
+        name: 'isNativeMessageWakeup',
+        clear: (clearStep) => (provider as any).handleAgyTranscriptRow(id1, state1, nativeId1, {
+          step_index: clearStep,
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: '[Message] sender=peer content=wakeup',
+        }),
+      },
+      {
+        name: 'SYSTEM_ERROR',
+        clear: (clearStep) => (provider as any).handleAgyTranscriptRow(id1, state1, nativeId1, {
+          step_index: clearStep,
+          type: 'SYSTEM_ERROR',
+          status: 'ERROR',
+          content: 'upstream error',
+        }),
+      },
+      {
+        name: 'cancel',
+        clear: () => provider.cancel(id1),
+      },
+    ];
+
+    let step = 20;
+    for (const c of nextCases) {
+      step += 10;
+      (provider as any).handleAgyTranscriptRow(id1, state1, nativeId1, {
+        step_index: step,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: `Ask for ${c.name}`,
+        tool_calls: [{ name: 'ask_question', args: { question: c.name } }],
+      });
+      expect(provider.hasPendingQuestion(id1)).toBe(true);
+      await c.clear(step + 1);
+      expect(provider.hasPendingQuestion(id1)).toBe(false);
+      // Reset stoppedByCancel for subsequent synthetic row test cases
+      state1.stoppedByCancel = false;
+    }
+
+    // 3. continuationWatermark fence prevents replayed pre-continuation ask_question from setting hasPendingQuestion.
+    const cursorBefore = { incarnation: '1:1:0', byteOffset: 100 };
+    const cursorAfter = { incarnation: '1:1:0', byteOffset: 500 };
+    state1.agyForeground.beginTurn();
+    state1.agyForeground.register(99, 'continuation', false, cursorAfter);
+    (provider as any).handleAgyTranscriptRow(id1, state1, nativeId1, {
+      step_index: 90,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      content: 'Watermarked old ask',
+      tool_calls: [{ name: 'ask_question', args: { question: 'Old?' } }],
+    }, cursorBefore);
+    expect(provider.hasPendingQuestion(id1)).toBe(false);
+
+    // 4. endSession clears pending question state cleanly.
+    (provider as any).handleAgyTranscriptRow(id1, state1, nativeId1, {
+      step_index: 91,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      content: 'Live ask before end',
+      tool_calls: [{ name: 'ask_question', args: { question: 'End?' } }],
+    }, { incarnation: '1:1:0', byteOffset: 600 });
+    expect(provider.hasPendingQuestion(id1)).toBe(true);
+    await provider.endSession(id1);
+    expect(provider.hasPendingQuestion(id1)).toBe(false);
+  });
+
+  it('defers automated external APPEND in TransportSessionRuntime while AgyAcpProvider has an open reactive ask_question and drains on GENERIC DONE', async () => {
+    const { provider, root } = await setup();
+    const runtime = new TransportSessionRuntime(provider, 'deck_test_agy_runtime_q');
+    await runtime.initialize({ sessionKey: 'deck_test_agy_runtime_q', cwd: process.cwd(), agentId: 'model-a' } as never);
+    try {
+      expect(runtime.send('initial turn', 'agy-rt-1')).toBe('sent');
+      await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'), { timeout: 5000 });
+
+      const sid = runtime.providerSessionId!;
+      const state = (provider as any).sessions.get(sid);
+      const nativeId = state.acpSessionId as string;
+      const file = path.join(root, '.gemini/antigravity-cli/brain', nativeId, '.system_generated/logs/transcript_full.jsonl');
+      await mkdir(path.dirname(file), { recursive: true });
+
+      // Reactive ask_question opens while turn is idle -> runtime sees hasPendingAskQuestion() === true
+      await appendFile(
+        file,
+        JSON.stringify({
+          step_index: 20,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 'Waiting on user?',
+          tool_calls: [{ name: 'ask_question', args: { question: 'Approve?' } }],
+        }) + '\n',
+      );
+      await vi.waitFor(() => expect(runtime.hasPendingAskQuestion()).toBe(true), { timeout: 5000 });
+
+      // External APPEND defers into FIFO instead of hijacking AG
+      await expect(
+        runtime.appendExternalMessageToActiveTurn('[长任务巡检] periodic check', 'agy-rt-cron'),
+      ).resolves.toBe('queued');
+      expect(runtime.pendingEntries.map((e) => e.clientMessageId)).toEqual(['agy-rt-cron']);
+
+      // Direct manual human chat message when idle sends cleanly without stranding in FIFO
+      expect(runtime.send('manual human msg', 'agy-rt-human')).toBe('sent');
+      await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'), { timeout: 5000 });
+      // Note: manual send didn't clear transcript ask_question unless USER_INPUT/GENERIC arrives in transcript.
+      // Once GENERIC DONE closes the native ask_question, the deferred cron FIFO drains automatically!
+      await appendFile(
+        file,
+        JSON.stringify({
+          step_index: 21,
+          type: 'GENERIC',
+          status: 'DONE',
+          content: 'Approved',
+        }) + '\n',
+      );
+      await vi.waitFor(() => expect(runtime.hasPendingAskQuestion()).toBe(false), { timeout: 5000 });
+      await vi.waitFor(() => expect(runtime.pendingCount).toBe(0), { timeout: 5000 });
+      await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'), { timeout: 5000 });
+    } finally {
+      await runtime.kill().catch(() => {});
+    }
+  });
 });
