@@ -1176,7 +1176,7 @@ const isSafeNonNegative = isSafeNonNegativeRemoteDesktopInteger;
 function isRelayBitrateCap(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value)
     && value >= REMOTE_DESKTOP_QUALITY_BITRATE_CAP.MIN_BPS
-    && value <= REMOTE_DESKTOP_QUALITY_BITRATE_CAP.MAX_BPS;
+    && value <= REMOTE_DESKTOP_QUALITY_BITRATE_CAP.MAX_VIEWER_BPS;
 }
 
 function isSafePositive(value: unknown): value is number {

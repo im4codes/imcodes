@@ -34,7 +34,9 @@
 namespace imcodes::rd {
 namespace {
 
+static_assert(kMinRelayBitrateCapBps == kMinVideoBitrateBps);
 static_assert(kPerPeerVideoBitrateBps == kMaxVideoBitrateBps);
+static_assert(kMaxRelayBitrateCapBps == kMaxViewerVideoBitrateBps);
 static_assert(kAggregateVideoBitrateBps == kMaxAggregateVideoBitrateBps);
 
 using Microsoft::WRL::ComPtr;

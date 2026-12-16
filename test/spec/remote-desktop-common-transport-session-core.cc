@@ -1252,6 +1252,57 @@ int main() {
                 adapter.last_capture_fps == 120 &&
                 core.ResolveCaptureTargetFps() == 120,
             "1080p on 15 Mbps relay unlocks 120 fps without artificial FPS lock");
+
+    // Extended operator relay_bitrate_cap_bps (30 Mbps and 80 Mbps) through TransportSessionCore
+    // + RealLadderAdapter: unlimited reaches high-FPS rungs on relay (1080p240 / 1440p120 /
+    // 2160p60 at 30M; 2160p240 at 80M), while explicit viewer caps (smooth 6M) and relay=0 (15M)
+    // stay bounded, and direct ignores relay_cap_bps cleanly.
+    for (const std::uint32_t ext_cap : {30'000'000u, 80'000'000u}) {
+      common::RouteAuthority ext_auth = Authority();
+      ext_auth.relay_bitrate_cap_bps = ext_cap;
+      FakeTransportAdapter ext_capture;
+      common::TransportSessionCore ext_core(ext_capture, real_ladder, Limits());
+      Require(ext_core.Start(ext_auth, At(0, 0)) &&
+                  ext_core.SetQualityPreference(unlimited) &&
+                  ext_core.OnTransportPath(Stamp(), common::TransportPath::kRelay) &&
+                  ext_core.UpdateQualityTarget(
+                      Stamp(), common::QualityTarget{ext_cap, {1920, 1080}}) &&
+                  ext_capture.qualities.back().maximum_bitrate_bps == ext_cap &&
+                  ext_capture.qualities.back().frame_rate == 240,
+              "extended 30M/80M relay unlimited unlocks 1080p240 through TransportSessionCore");
+      Require(ext_core.UpdateQualityTarget(
+                  Stamp(), common::QualityTarget{ext_cap, {2560, 1440}}) &&
+                  ext_capture.qualities.back().frame_rate ==
+                      (ext_cap >= 40'000'000u ? 240u : 120u),
+              "extended 30M/80M relay unlimited unlocks 1440p120/240 through TransportSessionCore");
+      Require(ext_core.UpdateQualityTarget(
+                  Stamp(), common::QualityTarget{ext_cap, {3840, 2160}}) &&
+                  ext_capture.qualities.back().frame_rate ==
+                      (ext_cap >= 80'000'000u ? 240u : 60u) &&
+                  ext_capture.qualities.back().encoded_pixels.height == 2160,
+              "extended 30M/80M relay unlimited unlocks 2160p60/240 through TransportSessionCore");
+
+      // Viewer smooth 6M remains capped at min(6M, relay_cap) = 6M.
+      imcodes::rd::QualityPreference smooth;
+      smooth.max_height = 1080;
+      smooth.max_fps = 30;
+      smooth.max_bitrate_bps = 6'000'000;
+      smooth.priority = imcodes::rd::QualityPriority::kFramerate;
+      Require(ext_core.SetQualityPreference(smooth) &&
+                  ext_capture.qualities.back().bitrate_bps <= 6'000'000u &&
+                  ext_capture.qualities.back().frame_rate == 30,
+              "viewer smooth 6M stays capped under extended relay cap");
+
+      // Direct ignores relay_cap_bps and retains 80M unlimited headroom.
+      Require(ext_core.SetQualityPreference(unlimited) &&
+                  ext_core.OnTransportPath(Stamp(), common::TransportPath::kDirect) &&
+                  ext_core.UpdateQualityTarget(
+                      Stamp(), common::QualityTarget{80'000'000, {3840, 2160}}) &&
+                  ext_capture.qualities.back().maximum_bitrate_bps ==
+                      imcodes::rd::kMaxViewerVideoBitrateBps &&
+                  ext_capture.qualities.back().frame_rate == 240,
+              "direct route ignores extended relay cap and keeps 80M ceiling");
+    }
   }
 
   {

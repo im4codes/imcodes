@@ -506,7 +506,7 @@ void LinuxRemoteDesktopSession::OnIceSelectedCandidatePairChanged(
   }
   SyncCaptureFrameRate();
   (void)ApplyViewerBitrateCeiling(imcodes::rd::ViewerVideoBitrateCeiling(
-      transport_core_.viewer_preference(), !relayed));
+      transport_core_.viewer_preference(), !relayed, relay_bitrate_cap_bps_));
 }
 
 bool LinuxRemoteDesktopSession::ApplyQuality(
@@ -1129,8 +1129,8 @@ void LinuxRemoteDesktopSession::HandleDataChannelMessage(
     SyncCaptureFrameRate();
     // The builtin encoder takes its bitrate from libwebrtc's estimate, so the
     // viewer's ceiling (Ultra/Unlimited on direct) bounds that estimate.
-    if (!ApplyViewerBitrateCeiling(
-            imcodes::rd::ViewerVideoBitrateCeiling(*preference, direct))) {
+    if (!ApplyViewerBitrateCeiling(imcodes::rd::ViewerVideoBitrateCeiling(
+            *preference, direct, relay_bitrate_cap_bps_))) {
       return;
     }
     accepted = true;

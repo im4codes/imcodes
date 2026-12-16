@@ -74,30 +74,49 @@ QualityPreference NormalizeQualityPreference(QualityPreference preference) {
 TransportBitratePolicy SelectTransportBitratePolicy(bool direct,
                                                     uint32_t relay_cap_bps,
                                                     uint32_t viewer_ceiling_bps) {
+  const uint32_t clamped_relay_cap =
+      (!direct && relay_cap_bps > 0)
+          ? std::clamp(relay_cap_bps, kMinVideoBitrateBps,
+                       kMaxViewerVideoBitrateBps)
+          : 0;
   const uint32_t route_max_cap =
-      direct ? kMaxViewerVideoBitrateBps : kLegacyMaxViewerVideoBitrateBps;
+      direct ? kMaxViewerVideoBitrateBps
+             : (clamped_relay_cap > 0 ? clamped_relay_cap
+                                      : kLegacyMaxViewerVideoBitrateBps);
   TransportBitratePolicy policy{
       kMinVideoBitrateBps,
       direct ? kInitialVideoBitrateBps : kInitialTransportBitrateBps,
       std::clamp(viewer_ceiling_bps, kMinVideoBitrateBps, route_max_cap),
   };
   policy.start_bps = std::min(policy.start_bps, policy.max_bps);
-  if (!direct && relay_cap_bps > 0) {
-    const uint32_t cap = std::max(relay_cap_bps, kMinVideoBitrateBps);
-    policy.max_bps = std::min(policy.max_bps, cap);
-    policy.start_bps = std::min(policy.start_bps, cap);
+  if (clamped_relay_cap > 0) {
+    policy.max_bps = std::min(policy.max_bps, clamped_relay_cap);
+    policy.start_bps = std::min(policy.start_bps, clamped_relay_cap);
   }
   return policy;
 }
 
 uint32_t ViewerVideoBitrateCeiling(const QualityPreference& preference,
-                                     bool direct) {
-  if (preference.max_bitrate_bps == 0) {
-    return direct ? kMaxViewerVideoBitrateBps : kPerPeerVideoBitrateBps;
+                                     bool direct,
+                                     uint32_t relay_cap_bps) {
+  if (direct) {
+    if (preference.max_bitrate_bps == 0) return kMaxViewerVideoBitrateBps;
+    return std::clamp(preference.max_bitrate_bps, kPerPeerVideoBitrateBps,
+                      kMaxViewerVideoBitrateBps);
   }
-  const uint32_t cap =
-      direct ? kMaxViewerVideoBitrateBps : kLegacyMaxViewerVideoBitrateBps;
-  return std::clamp(preference.max_bitrate_bps, kPerPeerVideoBitrateBps, cap);
+  if (relay_cap_bps == 0) {
+    if (preference.max_bitrate_bps == 0) return kPerPeerVideoBitrateBps;
+    return std::clamp(preference.max_bitrate_bps, kPerPeerVideoBitrateBps,
+                      kLegacyMaxViewerVideoBitrateBps);
+  }
+  const uint32_t relay_ceiling =
+      std::clamp(relay_cap_bps, kMinVideoBitrateBps, kMaxViewerVideoBitrateBps);
+  if (preference.max_bitrate_bps == 0) {
+    return relay_ceiling;
+  }
+  return std::clamp(preference.max_bitrate_bps,
+                    std::min(kPerPeerVideoBitrateBps, relay_ceiling),
+                    relay_ceiling);
 }
 
 int EffectiveMaxFps(int viewer_max_fps, bool /*direct*/) {
@@ -109,10 +128,12 @@ uint32_t EffectiveBitrateCap(uint32_t viewer_cap_bps,
                              bool direct) {
   if (direct) return viewer_cap_bps;
   const uint32_t relay =
-      relay_cap_bps > 0 ? std::max(relay_cap_bps, kMinVideoBitrateBps) : 0;
+      relay_cap_bps > 0
+          ? std::clamp(relay_cap_bps, kMinVideoBitrateBps,
+                       kMaxViewerVideoBitrateBps)
+          : 0;
   if (viewer_cap_bps == 0) {
-    return relay > 0 ? std::min(kPerPeerVideoBitrateBps, relay)
-                     : kPerPeerVideoBitrateBps;
+    return relay > 0 ? relay : kPerPeerVideoBitrateBps;
   }
   if (relay == 0) {
     return std::min(viewer_cap_bps, kLegacyMaxViewerVideoBitrateBps);

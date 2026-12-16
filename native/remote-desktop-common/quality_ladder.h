@@ -109,10 +109,12 @@ TransportBitratePolicy SelectTransportBitratePolicy(
     uint32_t viewer_ceiling_bps = kPerPeerVideoBitrateBps);
 
 // The bitrate this viewer's stream may reach: explicit ceiling if set, or on
-// uncapped (0) routes: kMaxViewerVideoBitrateBps when `direct` is true and
-// kPerPeerVideoBitrateBps otherwise.
+// uncapped (0) routes: kMaxViewerVideoBitrateBps when `direct` is true;
+// when `!direct`, explicit `relay_cap_bps` up to kMaxViewerVideoBitrateBps or
+// `kPerPeerVideoBitrateBps` when `relay_cap_bps == 0`.
 uint32_t ViewerVideoBitrateCeiling(const QualityPreference& preference,
-                                     bool direct = false);
+                                     bool direct = false,
+                                     uint32_t relay_cap_bps = 0);
 
 // Effective capture/encoder FPS ceiling for the active route: preserves the
 // viewer's requested FPS ceiling on both direct and relayed routes (`0` =

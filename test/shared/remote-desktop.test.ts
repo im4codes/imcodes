@@ -572,6 +572,15 @@ describe('remote desktop production contract', () => {
     expect(adaptRemoteDesktopQualityPreference(REMOTE_DESKTOP_QUALITY_MODE_PREFERENCES.unlimited, {
       qualityUltra: true, qualityFpsUncapped: false,
     })).toEqual({ maxHeight: 0, maxFps: 60, maxBitrateBps: 0, priority: 'balanced' });
+    // Non-ultra legacy nodes keep MAX_BPS = 15_000_000 even as relay caps scale to 80_000_000.
+    expect(adaptRemoteDesktopQualityPreference(
+      { maxHeight: 1080, maxFps: 30, maxBitrateBps: 15_000_000, priority: 'balanced' },
+      { qualityUltra: false, qualityFpsUncapped: false },
+    ).maxBitrateBps).toBe(15_000_000);
+    expect(adaptRemoteDesktopQualityPreference(
+      { maxHeight: 1080, maxFps: 30, maxBitrateBps: 15_000_001, priority: 'balanced' },
+      { qualityUltra: false, qualityFpsUncapped: false },
+    ).maxBitrateBps).toBe(0);
     for (const bad of [
       { maxHeight: 900 },
       { maxFps: 45 },
@@ -616,12 +625,46 @@ describe('remote desktop production contract', () => {
       iceServers: ['stun:stun.example.test:3478'],
     };
     expect(validateRemoteDesktopAuthorized(authorized)).toMatchObject({ ok: true });
-    expect(validateRemoteDesktopAuthorized({ ...authorized, relayBitrateCapBps: 500_000 }))
-      .toMatchObject({ ok: true });
-    expect(validateRemoteDesktopAuthorized({ ...authorized, relayBitrateCapBps: 100_000 }))
-      .toEqual({ ok: false, error: REMOTE_DESKTOP_ERROR.INVALID_REQUEST });
+    for (const validCap of [
+      REMOTE_DESKTOP_QUALITY_BITRATE_CAP.MIN_BPS,
+      15_000_000,
+      30_000_000,
+      REMOTE_DESKTOP_QUALITY_BITRATE_CAP.MAX_VIEWER_BPS,
+    ]) {
+      expect(validateRemoteDesktopAuthorized({ ...authorized, relayBitrateCapBps: validCap }))
+        .toMatchObject({ ok: true });
+    }
+    expect(validateRemoteDesktopAuthorized({
+      ...authorized,
+      relayBitrateCapBps: REMOTE_DESKTOP_QUALITY_BITRATE_CAP.MIN_BPS - 1,
+    })).toEqual({ ok: false, error: REMOTE_DESKTOP_ERROR.INVALID_REQUEST });
+    expect(validateRemoteDesktopAuthorized({
+      ...authorized,
+      relayBitrateCapBps: REMOTE_DESKTOP_QUALITY_BITRATE_CAP.MAX_VIEWER_BPS + 1,
+    })).toEqual({ ok: false, error: REMOTE_DESKTOP_ERROR.INVALID_REQUEST });
     expect(validateRemoteDesktopAuthorized({ ...authorized, relayBitrateCapBps: 1.5 }))
       .toEqual({ ok: false, error: REMOTE_DESKTOP_ERROR.INVALID_REQUEST });
+
+    const prepare = {
+      ...authorized,
+      type: REMOTE_DESKTOP_MSG.PREPARE,
+    };
+    for (const validCap of [
+      REMOTE_DESKTOP_QUALITY_BITRATE_CAP.MIN_BPS,
+      15_000_000,
+      30_000_000,
+      REMOTE_DESKTOP_QUALITY_BITRATE_CAP.MAX_VIEWER_BPS,
+    ]) {
+      expect(validateRemoteDesktopDaemonCommand({ ...prepare, relayBitrateCapBps: validCap }))
+        .toMatchObject({ ok: true });
+    }
+    for (const badCap of [
+      REMOTE_DESKTOP_QUALITY_BITRATE_CAP.MIN_BPS - 1,
+      REMOTE_DESKTOP_QUALITY_BITRATE_CAP.MAX_VIEWER_BPS + 1,
+    ]) {
+      expect(validateRemoteDesktopDaemonCommand({ ...prepare, relayBitrateCapBps: badCap }))
+        .toEqual({ ok: false, error: REMOTE_DESKTOP_ERROR.INVALID_REQUEST });
+    }
   });
 
   it('accepts any bounded resolution request, since the node owns the list', () => {
@@ -1256,6 +1299,14 @@ describe('remote desktop production contract', () => {
       };
       expect(validateRemoteDesktopIceServersUpdate(minimal)).toEqual({ ok: true, value: minimal });
       expect(validateRemoteDesktopServerMessage(validUpdate)).toEqual({ ok: true, value: validUpdate });
+      expect(validateRemoteDesktopIceServersUpdate({
+        ...validUpdate,
+        relayBitrateCapBps: 30_000_000,
+      })).toMatchObject({ ok: true });
+      expect(validateRemoteDesktopIceServersUpdate({
+        ...validUpdate,
+        relayBitrateCapBps: REMOTE_DESKTOP_QUALITY_BITRATE_CAP.MAX_VIEWER_BPS,
+      })).toMatchObject({ ok: true });
     });
 
     it('rejects extra keys, missing fields, bad iceServers/restartIce/cap, oversized lists, and daemon direction', () => {
@@ -1271,6 +1322,8 @@ describe('remote desktop production contract', () => {
         { ...validUpdate, iceServers: tooManyIce },
         { ...validUpdate, restartIce: 'yes' },
         { ...validUpdate, relayBitrateCapBps: 0 },
+        { ...validUpdate, relayBitrateCapBps: REMOTE_DESKTOP_QUALITY_BITRATE_CAP.MIN_BPS - 1 },
+        { ...validUpdate, relayBitrateCapBps: REMOTE_DESKTOP_QUALITY_BITRATE_CAP.MAX_VIEWER_BPS + 1 },
         { ...validUpdate, relayBitrateCapBps: 12.5 },
         { ...validUpdate, expiresAt: -1 },
         { ...validUpdate, serverTime: 1.5 },

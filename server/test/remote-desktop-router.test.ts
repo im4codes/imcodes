@@ -2028,6 +2028,19 @@ describe('a relay-required remote desktop receives real relay material', () => {
       .not.toHaveProperty('relayBitrateCapBps');
     expect(legacy.messages(legacy.browserA).find((message) => message.type === REMOTE_DESKTOP_MSG.AUTHORIZED))
       .toMatchObject({ relayBitrateCapBps: 500_000 });
+
+    // Extended operator relay caps (30 Mbps and 80 Mbps = MAX_VIEWER_BPS) flow through unchanged.
+    for (const extendedCap of [30_000_000, 80_000_000]) {
+      const extFixture = fixture({
+        turnEnv: { ...PRODUCTION_TURN_ENV, TURN_BITRATE_CAP_BPS: String(extendedCap) },
+        nodeCapabilities: [REMOTE_DESKTOP_RELAY_CAP_CAPABILITY],
+      });
+      await authorize(extFixture);
+      expect(extFixture.daemonMessages.find((message) => message.type === REMOTE_DESKTOP_MSG.PREPARE))
+        .toMatchObject({ relayBitrateCapBps: extendedCap });
+      expect(extFixture.messages(extFixture.browserA).find((message) => message.type === REMOTE_DESKTOP_MSG.AUTHORIZED))
+        .toMatchObject({ relayBitrateCapBps: extendedCap });
+    }
   });
 });
 

@@ -164,7 +164,7 @@ pub const REMOTE_DESKTOP_LIMIT_ICE_SERVER_CREDENTIAL_BYTES: usize = 512;
 pub const REMOTE_DESKTOP_LIMIT_MAX_RECONNECT_ATTEMPTS: u64 = 4;
 pub const REMOTE_DESKTOP_LIMIT_MAX_PER_MACHINE: u64 = 4;
 pub const REMOTE_DESKTOP_LIMIT_MIN_BITRATE_CAP_BPS: u64 = 250_000;
-pub const REMOTE_DESKTOP_LIMIT_MAX_BITRATE_CAP_BPS: u64 = 20_000_000;
+pub const REMOTE_DESKTOP_LIMIT_MAX_BITRATE_CAP_BPS: u64 = 80_000_000;
 #[allow(dead_code)]
 pub const REMOTE_DESKTOP_LIMIT_CLOCK_SKEW_TOLERANCE_MS: u64 = 15_000;
 
@@ -2389,6 +2389,28 @@ mod tests {
             }
         ]));
         assert_eq!(validate_daemon_command(&payload), Ok(()));
+    }
+
+    #[test]
+    fn validate_daemon_command_accepts_extended_relay_bitrate_cap_up_to_80mbps() {
+        for valid_cap in [250_000u64, 350_000, 15_000_000, 30_000_000, 80_000_000] {
+            let mut payload = sample_prepare(json!(["stun:stun.cloudflare.com:3478"]));
+            payload["relayBitrateCapBps"] = json!(valid_cap);
+            assert_eq!(
+                validate_daemon_command(&payload),
+                Ok(()),
+                "expected relayBitrateCapBps={valid_cap} to be accepted"
+            );
+        }
+        for invalid_cap in [249_999u64, 80_000_001] {
+            let mut payload = sample_prepare(json!(["stun:stun.cloudflare.com:3478"]));
+            payload["relayBitrateCapBps"] = json!(invalid_cap);
+            assert_eq!(
+                validate_daemon_command(&payload),
+                Err("prepare_bitrate_cap_range"),
+                "expected relayBitrateCapBps={invalid_cap} to be rejected"
+            );
+        }
     }
 
     #[test]

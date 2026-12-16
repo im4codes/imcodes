@@ -64,8 +64,12 @@ describe('temporary TURN credentials', () => {
     expect(readTurnServiceConfig(capped)).toMatchObject({ bitrateCapBps: 500_000 });
     expect(createTurnIceServerAuthority('user-a', { env: capped, nowMs }))
       .toMatchObject({ relayBitrateCapBps: 500_000 });
-    // A malformed cap is ignored rather than breaking TURN for everyone.
-    for (const bad of ['0', '100000', '99000000', 'fast', '1.5e6x']) {
+    for (const validCap of ['350000', '15000000', '30000000', '80000000']) {
+      expect(readTurnServiceConfig({ ...env, TURN_BITRATE_CAP_BPS: validCap }))
+        .toMatchObject({ bitrateCapBps: Number(validCap) });
+    }
+    // A malformed or out-of-range cap is ignored rather than breaking TURN for everyone.
+    for (const bad of ['0', '349999', '80000001', '99000000', 'fast', '1.5e6x']) {
       const config = readTurnServiceConfig({ ...env, TURN_BITRATE_CAP_BPS: bad });
       expect(config).toBeDefined();
       expect(config?.bitrateCapBps).toBeUndefined();

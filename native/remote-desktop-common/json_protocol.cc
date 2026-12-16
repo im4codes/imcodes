@@ -131,7 +131,10 @@ bool ParseAuthorityFields(const Json::Value& root,
     // Same bounds as shared/remote-desktop.ts isRelayBitrateCap.
     if (!root["relayBitrateCapBps"].isInt64()) return false;
     const int64_t cap = root["relayBitrateCapBps"].asInt64();
-    if (cap < 350'000 || cap > 15'000'000) return false;
+    if (cap < static_cast<int64_t>(imcodes::rd::kMinRelayBitrateCapBps) ||
+        cap > static_cast<int64_t>(imcodes::rd::kMaxRelayBitrateCapBps)) {
+      return false;
+    }
     authority->relay_bitrate_cap_bps = static_cast<uint32_t>(cap);
   }
   if (root.isMember("expiresAt")) {

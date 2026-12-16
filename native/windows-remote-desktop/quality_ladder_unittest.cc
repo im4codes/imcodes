@@ -242,6 +242,32 @@ TEST(QualityLadderTest, UnlimitedPreservesFpsOnAllRoutesAndCapsBitrateWhenRelaye
   EXPECT_STREQ(SelectQuality(30'000'000, 1920, 1080, relayed_30m).id, "1080p240");
   EXPECT_STREQ(SelectQuality(30'000'000, 2560, 1440, relayed_30m).id, "1440p120");
 
+  // Explicit operator relay_cap_bps up to 80 Mbps unlocks unlimited relay ceiling while keeping 0 at 15 Mbps.
+  EXPECT_EQ(EffectiveBitrateCap(0, 30'000'000, false), 30'000'000u);
+  EXPECT_EQ(EffectiveBitrateCap(0, 80'000'000, false), 80'000'000u);
+  EXPECT_EQ(EffectiveBitrateCap(6'000'000, 30'000'000, false), 6'000'000u);
+  EXPECT_EQ(EffectiveBitrateCap(0, 30'000'000, true), 0u);
+  EXPECT_EQ(ViewerVideoBitrateCeiling(unlimited, false, 30'000'000), 30'000'000u);
+  EXPECT_EQ(ViewerVideoBitrateCeiling(unlimited, false, 80'000'000), 80'000'000u);
+  EXPECT_EQ(ViewerVideoBitrateCeiling(unlimited, false, 0), 15'000'000u);
+  EXPECT_EQ(SelectTransportBitratePolicy(
+                false, 30'000'000,
+                ViewerVideoBitrateCeiling(unlimited, false, 30'000'000))
+                .max_bps,
+            30'000'000u);
+  EXPECT_EQ(SelectTransportBitratePolicy(
+                false, 80'000'000,
+                ViewerVideoBitrateCeiling(unlimited, false, 80'000'000))
+                .max_bps,
+            80'000'000u);
+
+  QualityPreference op_relayed_30m = unlimited;
+  op_relayed_30m.max_fps = EffectiveMaxFps(unlimited.max_fps, false);
+  op_relayed_30m.max_bitrate_bps = EffectiveBitrateCap(0, 30'000'000, false);
+  EXPECT_STREQ(SelectQuality(30'000'000, 1920, 1080, op_relayed_30m).id, "1080p240");
+  EXPECT_STREQ(SelectQuality(30'000'000, 2560, 1440, op_relayed_30m).id, "1440p120");
+  EXPECT_STREQ(SelectQuality(30'000'000, 3840, 2160, op_relayed_30m).id, "2160p60");
+
   for (const uint32_t low_cap : {350'000u, 500'000u}) {
     QualityPreference low_relay = unlimited;
     low_relay.max_fps = EffectiveMaxFps(unlimited.max_fps, false);

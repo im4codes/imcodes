@@ -530,7 +530,8 @@ bool TransportSessionCore::ApplyQualityTarget(const QualityTarget& target,
   selection.maximum_bitrate_bps =
       imcodes::rd::SelectTransportBitratePolicy(
           direct, authority_.relay_bitrate_cap_bps,
-          imcodes::rd::ViewerVideoBitrateCeiling(viewer_preference_, direct))
+          imcodes::rd::ViewerVideoBitrateCeiling(
+              viewer_preference_, direct, authority_.relay_bitrate_cap_bps))
           .max_bps;
   if (!QualitySelectionIsValid(selection)) {
     // A viewer preference can be impossible under the current relay or

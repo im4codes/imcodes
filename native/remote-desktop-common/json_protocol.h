@@ -38,7 +38,9 @@ inline constexpr size_t kMaxEncoderQueueFrames = 3;
 // triggered spurious AlignedMalloc OOM crashes; 2 GiB accommodates 4K UMA
 // surfaces while still bounding genuine leaks.
 inline constexpr size_t kMaxWorkerMemoryBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+inline constexpr uint32_t kMinRelayBitrateCapBps = 350'000;
 inline constexpr uint32_t kMaxVideoBitrateBps = 15'000'000;
+inline constexpr uint32_t kMaxRelayBitrateCapBps = 80'000'000;
 inline constexpr uint32_t kMaxAggregateVideoBitrateBps = 800'000'000;
 
 inline constexpr char kWorkerHelloType[] = "remote_desktop.worker_hello";

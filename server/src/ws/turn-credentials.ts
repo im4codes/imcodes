@@ -35,7 +35,7 @@ function readRelayBitrateCap(raw: string | undefined): number | undefined {
   const value = Number(raw.trim());
   return Number.isSafeInteger(value)
     && value >= REMOTE_DESKTOP_QUALITY_BITRATE_CAP.MIN_BPS
-    && value <= REMOTE_DESKTOP_QUALITY_BITRATE_CAP.MAX_BPS
+    && value <= REMOTE_DESKTOP_QUALITY_BITRATE_CAP.MAX_VIEWER_BPS
     ? value
     : undefined;
 }

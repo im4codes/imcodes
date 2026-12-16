@@ -226,5 +226,30 @@ TEST(JsonProtocolTest, TerminalEnvelopeIncludesSanitizedDetailAndWorkerDiagEnvel
   EXPECT_FALSE(diag.isMember("capability"));
 }
 
+TEST(JsonProtocolTest, AcceptsRelayBitrateCapUpToMaxViewerBitrateBps) {
+  const auto parse_cap = [](int64_t cap) {
+    Json::Value root = AuthorityBase(kPrepareType);
+    root["expiresAt"] = Json::Int64(kNowMs + 60'000);
+    root["leaseExpiresAt"] = Json::Int64(kNowMs + 30'000);
+    root["daemonGeneration"] = 7;
+    root["mode"] = kViewMode;
+    root["inputEpoch"] = 0;
+    root["relayBitrateCapBps"] = Json::Int64(cap);
+    Json::Value ice(Json::arrayValue);
+    ice.append("stun:stun.example.test:3478");
+    root["iceServers"] = ice;
+    return ParseServiceSignal(root, kNowMs);
+  };
+
+  for (const int64_t valid : {350'000LL, 15'000'000LL, 30'000'000LL, 80'000'000LL}) {
+    const auto parsed = parse_cap(valid);
+    ASSERT_TRUE(parsed.has_value()) << valid;
+    EXPECT_EQ(parsed->authority.relay_bitrate_cap_bps, static_cast<uint32_t>(valid));
+  }
+  for (const int64_t invalid : {0LL, 349'999LL, 80'000'001LL}) {
+    EXPECT_FALSE(parse_cap(invalid).has_value()) << invalid;
+  }
+}
+
 }  // namespace
 }  // namespace imcodes::rd

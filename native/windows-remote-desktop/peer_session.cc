@@ -667,8 +667,9 @@ bool PeerSession::Initialize() {
 
 bool PeerSession::ApplyTransportBitratePolicy(bool direct) {
   if (!peer_) return false;
-  viewer_bitrate_ceiling_bps_ =
-      ViewerVideoBitrateCeiling(transport_core_.viewer_preference(), direct);
+  viewer_bitrate_ceiling_bps_ = ViewerVideoBitrateCeiling(
+      transport_core_.viewer_preference(), direct,
+      authority_.relay_bitrate_cap_bps);
   // A route change reseeds the estimate; a viewer ceiling change (Ultra/Unlimited)
   // only moves the bound and keeps the running estimate.
   const bool reseed = !direct_bitrate_policy_.has_value() ||
@@ -2060,7 +2061,8 @@ void PeerSession::HandleControl(const std::string& channel,
         transport_core_.path() == common::TransportPath::kDirect;
     SyncEncoderQualityPreference();
     SyncCaptureFrameRate();
-    const uint32_t ceiling = ViewerVideoBitrateCeiling(preference, direct);
+    const uint32_t ceiling = ViewerVideoBitrateCeiling(
+        preference, direct, authority_.relay_bitrate_cap_bps);
     if (ceiling != viewer_bitrate_ceiling_bps_) {
       viewer_bitrate_ceiling_bps_ = ceiling;
       if (direct_bitrate_policy_.has_value()) {
