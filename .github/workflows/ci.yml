@@ -177,17 +177,17 @@ jobs:
   # ── macOS daemon unit tests ─────────────────────────────────────────────
 
   macos-unit-tests:
-    name: Unit Tests (macOS, shard ${{ matrix.shard }}/4)
+    name: Unit Tests (macOS, shard ${{ matrix.shard }}/2)
     # Keep macOS runners on macos-15-intel (x86_64) to avoid GitHub macOS arm64 pool contention/starvation; cross-builds still target both arm64 and x64.
     runs-on: macos-15-intel
-    # Keep Wave 1 macOS jobs in ci.yml at 5 total: 4 core shards (max-parallel: 4) + 1 macos-remote-desktop-tests job.
-    # Fits within the 5 repo-wide macOS runner cap on standard pushes (path-filtered build-edge-node / mobile-speech queue only when their files change).
+    # Keep Wave 1 macOS jobs in ci.yml at 3 total: 2 core shards (max-parallel: 2) + 1 macos-remote-desktop-tests job.
+    # Leaves 2 slots free under the 5 repo-wide macOS runner cap so simultaneous build-edge-node + mobile-speech runs cannot trigger 15m acquisition cancellations.
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 2
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -218,7 +218,7 @@ jobs:
         run: tmux new-session -d -s init && tmux kill-session -t init
       - run: ./scripts/ci-npm-ci.sh .
       - run: npm run build
-      - run: npm run test:unit:macos:core -- --shard=${{ matrix.shard }}/4
+      - run: npm run test:unit:macos:core -- --shard=${{ matrix.shard }}/2
 
   # ── macOS remote-desktop native spec tests ───────────────────────────────
 
