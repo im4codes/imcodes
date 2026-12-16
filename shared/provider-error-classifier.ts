@@ -182,7 +182,7 @@ const TAG_KIND: ReadonlyArray<[RegExp, ProviderErrorKind]> = [
   // Codex `codexErrorInfo` variants and their neighbours.
   [/^(?:serveroverloaded|overloadederror|overloaded|unavailable|serviceunavailable)$/, K.OVERLOADED],
   [/^(?:usagelimitexceeded)$/, K.USAGE_LIMIT],
-  [/^(?:unauthorized|authenticationerror|permissionerror|invalidapikey|authfailed|forbidden)$/, K.AUTH],
+  [/^(?:unauthorized|authenticationerror|permissionerror|invalidapikey|authfailed|forbidden|authrequired|authunavailable|unauthenticated|notauthenticated|notloggedin|tokenexpired|credentialsexpired|invalidcredentials)$/, K.AUTH],
   [/^(?:responsestreamconnectionfailed|responsestreamdisconnected|responsetoomanyfailedattempts|econnreset|etimedout|econnrefused|eaiagain|enotfound|epipe)$/, K.NETWORK],
   [/^(?:internalservererror|servererror|apierror|internalerror)$/, K.SERVER_ERROR],
   [/^(?:ratelimiterror|ratelimitexceeded|ratelimited|toomanyrequests|throttling|throttlingerror)$/, K.RATE_LIMIT],
@@ -276,4 +276,93 @@ export function isTransientProviderRefusalText(message: string | undefined): boo
   if (!message) return false;
   const classification = classifyProviderError({ message });
   return isTransientProviderClassification(classification) || classification.kind === K.USAGE_LIMIT;
+}
+
+const ANSI_CSI_RE = /\u001b\[[0-9;]*[A-Za-z]/g;
+const CLI_AUTH_FAILURE_PATTERNS: ReadonlyArray<RegExp> = [
+  /\b(?:auth_unavailable|auth_required|auth_failed|not_logged_in|not_authenticated|unauthenticated|authentication_required|authentication_failed|invalid_credentials|credentials_expired|token_expired|invalid_api_key)\b/i,
+  /\b(?:not\s+logged\s+in|not\s+authenticated|unauthenticated)\b/i,
+  /\b(?:please|must|need\s+to|run|execute)\s+(?:`?[\w.-]+`?\s+)?(?:re-?auth(?:enticate)?|log\s*in|sign\s*in)\b/i,
+  /\b(?:log\s*in|sign\s*in|login)\s+to\s+continue\b/i,
+  /\b(?:login|sign[- ]?in|auth(?:entication)?)\s+(?:is\s+)?(?:required|needed|expired|invalid|failed|error|unavailable|missing)\b/i,
+  /\b(?:invalid|expired|missing|revoked|corrupt(?:ed)?|no)\s+(?:auth(?:entication)?\s+)?(?:credentials?|oauth\s+tokens?|access\s+tokens?|refresh\s+tokens?|api[- ]?keys?|session\s+tokens?)\b/i,
+  /\b(?:credentials?|oauth\s+tokens?|access\s+tokens?|refresh\s+tokens?|api[- ]?keys?|auth(?:entication)?\s+tokens?)\s+(?:are\s+|is\s+|have\s+|has\s+)?(?:expired|invalid|missing|not\s+found|revoked|unavailable)\b/i,
+  /\b(?:unauthorized|http(?:\s+status)?\s*:?\s*401|status(?:\s+code)?\s*:?\s*401)\b/i,
+  /(?:未登录|尚未登录|需要登录|请先登录|请重新登录|请完成登录|请[^。\n]{0,12}?运行[^。\n]{0,30}?(?:login|登录)|请运行\s*\S+\s*login|登录后重试|登录已?(?:过期|失效)|登录状态(?:无效|已?(?:过期|失效))|认证(?:失败|未通过|已?(?:过期|失效))|未认证|需要(?:进行)?认证|身份验证失败|凭据(?:已?(?:过期|失效)|无效|缺失|未找到))/,
+];
+
+function stripStructuredErrorMessages(value: unknown, depth = 0): unknown {
+  if (value == null || depth > MAX_WALK_DEPTH || typeof value !== 'object') return undefined;
+  if (Array.isArray(value)) return value.slice(0, 8).map((item) => stripStructuredErrorMessages(item, depth + 1));
+  const out: Record<string, unknown> = {};
+  if (value instanceof Error) {
+    const code = (value as { code?: unknown }).code;
+    if (typeof code === 'string') out.code = code;
+  }
+  let seen = 0;
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    if (seen++ >= MAX_WALK_KEYS) break;
+    const lower = key.toLowerCase();
+    if (TEXT_KEYS.has(lower)) continue;
+    if (child && typeof child === 'object') {
+      out[key] = stripStructuredErrorMessages(child, depth + 1);
+    } else if (typeof child === 'string' || typeof child === 'number') {
+      out[key] = child;
+    }
+  }
+  return out;
+}
+
+function classifyStructuredCliAuthEvidence(candidate: unknown): 'auth' | 'non_auth' | 'unknown' {
+  if (!candidate || typeof candidate !== 'object') return 'unknown';
+  const rawCode = (candidate as { code?: unknown }).code;
+  const code = typeof rawCode === 'string' ? rawCode.trim() : undefined;
+  if (code === PROVIDER_ERROR_CODES.AUTH_FAILED) return 'auth';
+  if (
+    code === PROVIDER_ERROR_CODES.CONFIG_ERROR
+    || code === PROVIDER_ERROR_CODES.PROVIDER_NOT_FOUND
+    || code === PROVIDER_ERROR_CODES.RATE_LIMITED
+    || code === PROVIDER_ERROR_CODES.CANCELLED
+  ) {
+    return 'non_auth';
+  }
+  const structuredOnly = stripStructuredErrorMessages(candidate);
+  const classified = classifyProviderError({ code, message: '', details: structuredOnly });
+  if (classified.basis === 'structured') {
+    return classified.kind === K.AUTH ? 'auth' : 'non_auth';
+  }
+  return 'unknown';
+}
+
+/**
+ * Determine whether a CLI start/connect failure explicitly indicates missing/invalid authentication,
+ * checking structured error fields first and then explicit unauthenticated/login-required wording.
+ * Ordinary TLS, protocol, rate-limit, or filesystem failures return false so callers preserve them.
+ */
+export function isExplicitCliAuthFailure(error: unknown, stderrTail = ''): boolean {
+  const structured = classifyStructuredCliAuthEvidence(error);
+  if (structured === 'auth') return true;
+  if (structured === 'non_auth') return false;
+
+  const cleanStderr = stderrTail.replace(ANSI_CSI_RE, '');
+  for (const line of cleanStderr.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const lineStructured = classifyStructuredCliAuthEvidence(JSON.parse(trimmed));
+        if (lineStructured === 'auth') return true;
+        if (lineStructured === 'non_auth') return false;
+      } catch {
+        // non-JSON line
+      }
+    }
+  }
+
+  const errMessage = error instanceof Error
+    ? error.message
+    : (error && typeof error === 'object' && typeof (error as { message?: unknown }).message === 'string'
+      ? (error as { message: string }).message
+      : String(error ?? ''));
+  const combined = `${cleanStderr}\n${errMessage.replace(ANSI_CSI_RE, '')}`;
+  return CLI_AUTH_FAILURE_PATTERNS.some((pattern) => pattern.test(combined));
 }

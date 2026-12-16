@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { PROVIDER_ERROR_CODES } from '../../shared/provider-error-codes.js';
 import {
   classifyProviderError,
+  isExplicitCliAuthFailure,
   isTransientProviderRefusalText,
   PROVIDER_ERROR_CLASSES as C,
   PROVIDER_ERROR_KINDS as K,
@@ -136,5 +137,33 @@ describe('isTransientProviderRefusalText (pair heartbeat hold)', () => {
     expect(isTransientProviderRefusalText('You have hit your usage limit')).toBe(true);
     expect(isTransientProviderRefusalText('Invalid API key')).toBe(false);
     expect(isTransientProviderRefusalText(undefined)).toBe(false);
+  });
+});
+
+describe('isExplicitCliAuthFailure', () => {
+  it('detects structured auth errors first and explicit unauthenticated/login-required CLI output', () => {
+    expect(isExplicitCliAuthFailure({ code: PROVIDER_ERROR_CODES.AUTH_FAILED, message: 'Rate limited' })).toBe(true);
+    expect(isExplicitCliAuthFailure({ code: 'auth_required', message: 'opaque' })).toBe(true);
+    expect(isExplicitCliAuthFailure({ status: 401 })).toBe(true);
+    expect(isExplicitCliAuthFailure(new Error('Process exited'), '{"error":{"code":"auth_unavailable"}}')).toBe(true);
+    expect(isExplicitCliAuthFailure(new Error('Process exited'), '\u001b[33mPlease login first\u001b[0m')).toBe(true);
+    expect(isExplicitCliAuthFailure(new Error('Process exited'), '未登录，请先登录')).toBe(true);
+    expect(isExplicitCliAuthFailure(new Error('Process exited'), '请运行 doubao login 后重试')).toBe(true);
+    expect(isExplicitCliAuthFailure(new Error('Process exited'), 'Authentication required: credentials expired')).toBe(true);
+  });
+
+  it('COUNTEREXAMPLE: preserves TLS certificate, post-auth protocol mismatch, rate limit, and permission errors', () => {
+    for (const stderr of [
+      'x509: certificate signed by unknown authority',
+      'Authenticated successfully\nUnsupported protocol version',
+      'Authorization OK\nRate limited',
+      'TLS certificate has expired',
+      'EACCES: permission denied, open /tmp/config.json',
+      '已登录，协议版本不兼容',
+      '429 Too Many Requests',
+    ]) {
+      expect(isExplicitCliAuthFailure(new Error('Process exited with code 1'), stderr), stderr).toBe(false);
+    }
+    expect(isExplicitCliAuthFailure({ code: PROVIDER_ERROR_CODES.RATE_LIMITED, message: 'Please login first' })).toBe(false);
   });
 });

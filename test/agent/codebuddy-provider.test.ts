@@ -1022,4 +1022,30 @@ describe('CodeBuddy ACP providers', () => {
       await expect(pending).resolves.toEqual({ outcome: { outcome: 'selected', optionId: 'allow_once' } });
     }
   });
+
+  it('maps explicit CodeBuddy auth failures to AUTH_FAILED while preserving TLS, protocol, and rate-limit start errors', () => {
+    for (const provider of [new CodeBuddyChinaProvider(), new CodeBuddyInternationalProvider()]) {
+      const mapStart = (provider as unknown as { mapStartError: (e: unknown, s: string) => unknown }).mapStartError.bind(provider);
+
+      // Positive: explicit login requirement & structured auth error
+      expect(mapStart(new Error('Process exited with code 1'), 'Please login first')).toMatchObject({
+        code: PROVIDER_ERROR_CODES.AUTH_FAILED,
+        recoverable: false,
+      });
+      expect(mapStart({ code: 'auth_required', message: 'opaque' }, '')).toMatchObject({
+        code: PROVIDER_ERROR_CODES.AUTH_FAILED,
+        recoverable: false,
+      });
+
+      // Negative counterexamples: certificate authority, post-auth protocol error, rate limit
+      for (const stderr of [
+        'x509: certificate signed by unknown authority',
+        'Authenticated successfully\nUnsupported protocol version',
+        'Rate limited',
+      ]) {
+        const rawErr = new Error('Process exited with code 1');
+        expect(mapStart(rawErr, stderr)).toBe(rawErr);
+      }
+    }
+  });
 });

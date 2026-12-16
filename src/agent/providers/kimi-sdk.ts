@@ -5,6 +5,7 @@ import { AgySubagentTracker, extractAgySubagentEvidenceChildIds, isAgyInteractiv
 import { AgyCompactionWatermark } from '../agy-compaction-watermark.js';
 import { AGY_SDK_PROVIDER_ID, AGY_NATIVE_START_RECOVERY_HINT } from '../../../shared/agy-agent.js';
 import { ACP_ERROR_PHASE, type AcpErrorPhase } from '../../../shared/provider-error-codes.js';
+import { isExplicitCliAuthFailure } from '../../../shared/provider-error-classifier.js';
 import { AgyContextUsage } from '../agy-context-usage.js';
 import {
   applyHeadlessLinuxAgyAuthEnv,
@@ -3438,6 +3439,17 @@ export class KimiSdkProvider implements TransportProvider {
   }
 
   protected mapStartError(error: unknown, _stderrTail: string): unknown {
+    return error;
+  }
+
+  protected mapExplicitCliStartAuthError(
+    error: unknown,
+    stderrTail: string,
+    message = `${this.profile.displayName} authentication is required. Complete the official CLI login and retry.`,
+  ): unknown {
+    if (isExplicitCliAuthFailure(error, stderrTail)) {
+      return this.makeError(PROVIDER_ERROR_CODES.AUTH_FAILED, message, false);
+    }
     return error;
   }
 

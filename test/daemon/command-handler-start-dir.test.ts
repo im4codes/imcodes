@@ -199,26 +199,33 @@ describe('command-handler session.start directory creation & session.detect_agen
         expect(autoSpy).toHaveBeenCalledWith('trae-cli', { code: 'AUTH_FAILED' }, 'deck_auth_start_proj_brain');
       }, { timeout: 3_000, interval: 10 });
 
-      // 2. Ordinary non-AUTH_FAILED error -> does NOT trigger auto-auth
+      // 2. Ordinary non-AUTH_FAILED errors (rate limit, TLS, protocol) -> preserve original error and do NOT trigger auto-auth
       autoSpy.mockClear();
-      launchTransportSessionMock.mockRejectedValueOnce(
-        Object.assign(new Error('Rate limited'), { code: 'RATE_LIMITED' }),
-      );
-      handleWebCommand({
-        type: 'session.start',
-        project: 'rate-proj',
-        dir: tempRoot,
-        agentType: 'trae-cli',
-      }, serverLink as any);
+      for (const [errMsg, errorCode] of [
+        ['Rate limited', 'RATE_LIMITED'],
+        ['x509: certificate signed by unknown authority', undefined],
+        ['Authenticated successfully\nUnsupported protocol version', undefined],
+      ] as const) {
+        serverLink.send.mockClear();
+        launchTransportSessionMock.mockRejectedValueOnce(
+          errorCode ? Object.assign(new Error(errMsg), { code: errorCode }) : new Error(errMsg),
+        );
+        handleWebCommand({
+          type: 'session.start',
+          project: 'rate-proj',
+          dir: tempRoot,
+          agentType: 'trae-cli',
+        }, serverLink as any);
 
-      await vi.waitFor(() => {
-        expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
-          type: 'session.error',
-          project: 'rate_proj',
-          errorCode: 'RATE_LIMITED',
-        }));
-      }, { timeout: 3_000, interval: 10 });
-      expect(autoSpy).not.toHaveBeenCalled();
+        await vi.waitFor(() => {
+          expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+            type: 'session.error',
+            project: 'rate_proj',
+            message: expect.stringContaining(errMsg),
+          }));
+        }, { timeout: 3_000, interval: 10 });
+        expect(autoSpy).not.toHaveBeenCalled();
+      }
 
       // 3. subsession.start with AUTH_FAILED -> triggers auto-auth
       autoSpy.mockClear();

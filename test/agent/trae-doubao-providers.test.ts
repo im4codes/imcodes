@@ -648,11 +648,24 @@ describe('TraeCliProvider & DoubaoCliProvider', () => {
     expect(kimiMapped).toBe(rawErr);
 
     for (const provider of [new TraeCliProvider(), new CodeBuddyChinaProvider(), new DoubaoCliProvider()]) {
-      const mapped = (provider as unknown as { mapStartError: (e: unknown, s: string) => { code?: string } }).mapStartError(
+      const mapStart = (provider as unknown as { mapStartError: (e: unknown, s: string) => unknown }).mapStartError.bind(provider);
+      const mapped = mapStart(
         new Error('Process exited with code 1'),
         provider instanceof DoubaoCliProvider ? '请运行 doubao login' : 'Please login first',
-      );
+      ) as { code?: string };
       expect(mapped.code).toBe(PROVIDER_ERROR_CODES.AUTH_FAILED);
+
+      const structuredMapped = mapStart({ status: 401, message: 'Session failed' }, '') as { code?: string };
+      expect(structuredMapped.code).toBe(PROVIDER_ERROR_CODES.AUTH_FAILED);
+
+      for (const ordinaryStderr of [
+        'x509: certificate signed by unknown authority',
+        'Authenticated successfully\nUnsupported protocol version',
+        'Rate limited',
+      ]) {
+        const ordinaryErr = new Error('Process exited with code 1');
+        expect(mapStart(ordinaryErr, ordinaryStderr)).toBe(ordinaryErr);
+      }
     }
 
     // refreshAuthAfterLogin clears cached models without dropping existing sessions, and defers recycle when sibling session is active

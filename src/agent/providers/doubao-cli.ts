@@ -1,6 +1,5 @@
 import { mergeProcessEnv } from '../../../shared/hook-session-credential.js';
 import {
-  PROVIDER_ERROR_CODES,
   type ProviderConfig,
   type ProviderDelegationNotification,
 } from '../transport-provider.js';
@@ -175,16 +174,11 @@ export class DoubaoCliProvider extends KimiSdkProvider {
   }
 
   protected override mapStartError(error: unknown, stderrTail: string): unknown {
-    const msg = error instanceof Error ? error.message : String(error ?? '');
-    const combined = `${stderrTail}\n${msg}`;
-    if (/auth_unavailable|doubao\s+login|请运行\s*doubao\s*login/i.test(combined)) {
-      return this.makeError(
-        PROVIDER_ERROR_CODES.AUTH_FAILED,
-        'Doubao CLI authentication is required. Run `doubao login` and retry.',
-        false,
-      );
-    }
-    return error;
+    return this.mapExplicitCliStartAuthError(
+      error,
+      stderrTail,
+      'Doubao CLI authentication is required. Run `doubao login` and retry.',
+    );
   }
 
   notifyActiveDelegation(
