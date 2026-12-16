@@ -527,7 +527,8 @@ describe('ChatView — mobile touch (390x844) real Chromium end-to-end verificat
         });
       };
 
-      // Disengage with upward touch drag, wait to settle, then scroll close to the rendered tail head (m-40)
+      // Disengage with upward touch drag, wait for compositor momentum to settle completely,
+      // then scroll close to the rendered tail head.
       await sendTouch('touchStart', 500);
       await page.waitForTimeout(16);
       for (const y of [560, 620, 680]) {
@@ -535,7 +536,23 @@ describe('ChatView — mobile touch (390x844) real Chromium end-to-end verificat
         await page.waitForTimeout(16);
       }
       await sendTouch('touchEnd', 680);
-      await page.waitForTimeout(250);
+      await page.evaluate(() => new Promise<void>((resolve) => {
+        const el = document.querySelector('.chat-view') as HTMLElement;
+        let last = el.scrollTop;
+        let sameCount = 0;
+        const check = () => {
+          const cur = el.scrollTop;
+          if (Math.abs(cur - last) <= 0.5) {
+            sameCount += 1;
+            if (sameCount >= 4) { resolve(); return; }
+          } else {
+            sameCount = 0;
+            last = cur;
+          }
+          requestAnimationFrame(check);
+        };
+        requestAnimationFrame(check);
+      }));
 
       // Scroll just above trigger band (340px) so m-40.. range settles, record anchor position,
       // then cross into < 320px (240px) to trigger revealHiddenOlderItems cleanly and measure true delta.
