@@ -640,47 +640,69 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
 
       const mobileAgg5Page = await browser.newPage({ viewport: { width: 390, height: 844 } });
       try {
-        await mobileAgg5Page.setContent(
-          `<!doctype html><html data-theme="light"><head><meta charset="utf-8"><style>${stylesCss}\n${lightCss}</style></head><body style="margin:0;"><div class="layout layout-mobile" style="width:390px;"><div class="tab-bar is-workspace-aggregate">${[
-            { id: 'slot0', rgb: '48, 138, 250', srv: 'mini', label: 'Brain-Long-Workbench', cls: 'tab brain active' },
-            { id: 'slot1', rgb: '42, 184, 122', srv: 'k1-srv', label: 'Ag1-Worker', cls: 'tab' },
-            { id: 'slot2', rgb: '226, 162, 34', srv: 'prod-eu', label: 'Ag2-Worker-Node', cls: 'tab' },
-            { id: 'slot3', rgb: '236, 104, 58', srv: 'offline', label: 'Ag3-Offline', cls: 'tab tab-workspace-offline' },
-            { id: 'slot4', rgb: '160, 96, 246', srv: 'gpu-01', label: 'Ag4-Runner', cls: 'tab' },
-          ].map((item, idx) => `<div class="tab-wrap"><button class="${item.cls}" type="button"><span class="tab-top-left-badges"><sup class="session-tab-seq">${idx + 1}</sup><span class="agent-badge" style="background:#0284c7">ag</span><span class="tab-server-badge" data-server-color-slot="${item.id}" style="--agg-server-rgb:${item.rgb}">${item.srv}</span></span><span class="tab-agg-main"><span class="tab-label-text">${item.label}</span></span></button></div>`).join('')}</div></div></body></html>`,
-        );
-        const mobChecks = await mobileAgg5Page.evaluate(() => {
-          const bar = document.querySelector('.tab-bar')!;
-          const barRect = bar.getBoundingClientRect();
-          const tabs = Array.from(bar.querySelectorAll('.tab'));
-          return {
-            count: tabs.length,
-            rows: tabs.map((t) => {
-              const ts = getComputedStyle(t);
-              const tr = t.getBoundingClientRect();
-              const bg = t.querySelector('.tab-top-left-badges')!.getBoundingClientRect();
-              const lbl = t.querySelector('.tab-label-text')!.getBoundingClientRect();
-              return {
-                bl: ts.borderBottomLeftRadius,
-                bb: ts.borderBottomWidth,
-                badgeInsideTop: bg.top >= tr.top + 1 && tr.top >= barRect.top + 1,
-                noLabelOverlap: bg.bottom <= lbl.top + 1.5,
-              };
-            }),
-          };
-        });
-        expect(mobChecks.count).toBe(5);
-        for (const r of mobChecks.rows) {
-          expect(r.bl).toBe('6px');
-          expect(r.bb).toBe('1px');
-          expect(r.badgeInsideTop).toBe(true);
-          expect(r.noLabelOverlap).toBe(true);
+        // Verify BOTH regular and Pro unlocked aggregate bars on mobile 390x844 & desktop, mixing brain/plain/incognito active+inactive tabs:
+        // zero double padding (equal heights & label tops), crisp 6px rectangular 1px borders, and dashed 1px borders preserved on all .incognito tabs.
+        for (const barCase of [
+          { htmlCls: '', layoutCls: 'layout layout-mobile', width: 390 },
+          { htmlCls: 'pro-unlocked', layoutCls: 'layout layout-mobile', width: 390 },
+          { htmlCls: 'pro-unlocked', layoutCls: 'layout', width: 960 },
+        ]) {
+          await mobileAgg5Page.setContent(
+            `<!doctype html><html data-theme="light" class="${barCase.htmlCls}"><head><meta charset="utf-8"><style>${stylesCss}\n${lightCss}</style></head><body style="margin:0;"><div class="${barCase.layoutCls}" style="width:${barCase.width}px;"><div class="tab-bar is-workspace-aggregate">${[
+              { id: 'slot0', rgb: '48, 138, 250', srv: 'mini', label: 'Brain-Long-Workbench', cls: 'tab brain active', inc: false },
+              { id: 'slot1', rgb: '42, 184, 122', srv: 'k1-srv', label: 'Ag1-Worker', cls: 'tab', inc: false },
+              { id: 'slot2', rgb: '226, 162, 34', srv: 'prod-eu', label: 'Ag2-Incognito', cls: 'tab incognito', inc: true },
+              { id: 'slot3', rgb: '236, 104, 58', srv: 'offline', label: 'Ag3-Incog-Act', cls: 'tab incognito active', inc: true },
+              { id: 'slot4', rgb: '160, 96, 246', srv: 'gpu-01', label: 'Brain-Incog-Act', cls: 'tab brain incognito active', inc: true },
+            ].map((item, idx) => `<div class="tab-wrap"><button class="${item.cls}" type="button"><span class="tab-top-left-badges"><sup class="session-tab-seq">${idx + 1}</sup><span class="agent-badge" style="background:#0284c7">ag</span><span class="tab-server-badge" data-server-color-slot="${item.id}" style="--agg-server-rgb:${item.rgb}">${item.srv}</span></span><span class="tab-agg-main"><span class="tab-label-text">${item.label}</span></span></button></div>`).join('')}</div></div></body></html>`,
+          );
+          const aggChecks = await mobileAgg5Page.evaluate(() => {
+            const bar = document.querySelector('.tab-bar')!;
+            const barRect = bar.getBoundingClientRect();
+            const tabs = Array.from(bar.querySelectorAll('.tab'));
+            return {
+              count: tabs.length,
+              rows: tabs.map((t) => {
+                const ts = getComputedStyle(t);
+                const tr = t.getBoundingClientRect();
+                const bg = t.querySelector('.tab-top-left-badges')!.getBoundingClientRect();
+                const lbl = t.querySelector('.tab-label-text')!.getBoundingClientRect();
+                return {
+                  incognito: t.classList.contains('incognito'),
+                  bl: ts.borderBottomLeftRadius,
+                  bb: ts.borderBottomWidth,
+                  padTop: ts.paddingTop,
+                  padBottom: ts.paddingBottom,
+                  borderStyles: [ts.borderTopStyle, ts.borderRightStyle, ts.borderBottomStyle, ts.borderLeftStyle],
+                  height: tr.height,
+                  labelTopOffset: lbl.top - tr.top,
+                  badgeInsideTop: bg.top >= tr.top + 1 && tr.top >= barRect.top + 1,
+                  noLabelOverlap: bg.bottom <= lbl.top + 1.5,
+                };
+              }),
+            };
+          });
+          expect(aggChecks.count).toBe(5);
+          const firstHeight = aggChecks.rows[0]!.height;
+          const firstLabelTop = aggChecks.rows[0]!.labelTopOffset;
+          for (const r of aggChecks.rows) {
+            expect(r.bl).toBe('6px');
+            expect(r.bb).toBe('1px');
+            expect(r.padTop).toBe('0px');
+            expect(r.padBottom).toBe('0px');
+            expect(Math.abs(r.height - firstHeight)).toBeLessThanOrEqual(1);
+            expect(Math.abs(r.labelTopOffset - firstLabelTop)).toBeLessThanOrEqual(1);
+            expect(r.badgeInsideTop).toBe(true);
+            expect(r.noLabelOverlap).toBe(true);
+            expect(r.borderStyles).toEqual(r.incognito ? ['dashed', 'dashed', 'dashed', 'dashed'] : ['solid', 'solid', 'solid', 'solid']);
+          }
         }
 
         // Verify mobile & desktop .subsession-window preserves --subsession-accent-color border even without .subsession-window-active
-        // and verify .subcard / .subsession-card keep uniform 1px borders + rounded 10px clipping + colored accent.
+        // and verify .subcard keeps overflow:visible (unclipped resize handle) + visible colored top stripe painted above opaque .subcard-header.
+        await mobileAgg5Page.setViewportSize({ width: 1024, height: 844 });
         await mobileAgg5Page.setContent(
-          `<!doctype html><html data-theme="light" class="pro-unlocked"><head><meta charset="utf-8"><style>${stylesCss}\n${lightCss}</style></head><body style="margin:0;"><div class="layout layout-mobile" style="width:390px;"><div id="mob-subwin" class="subsession-window" style="--subsession-accent-color: rgb(168, 85, 247); position:relative;"><div class="subsession-header"><span class="subsession-drag-icon">⠿</span><span class="subsession-title">Worker</span></div></div></div><div class="layout" style="width:900px;"><div id="desk-subwin" class="subsession-window" style="--subsession-accent-color: rgb(14, 165, 233); position:relative;"><div class="subsession-header"><span class="subsession-drag-icon">⠿</span><span class="subsession-title">DeskWin</span></div></div><div id="desk-subcard" class="subcard subcard-open" style="--subsession-accent-color: rgb(168, 85, 247);"><div class="subcard-header"><span class="subcard-label">Worker</span></div></div><div id="desk-subsession-card" class="subsession-card" style="--subsession-accent-color: rgb(14, 165, 233);"><div class="subsession-card-header">Card</div></div></div></body></html>`,
+          `<!doctype html><html data-theme="light" class="pro-unlocked"><head><meta charset="utf-8"><style>${stylesCss}\n${lightCss}</style></head><body style="margin:0;padding:24px;background:#eef2f6;"><div class="layout layout-mobile" style="width:390px;height:auto;"><div id="mob-subwin" class="subsession-window" style="--subsession-accent-color: rgb(168, 85, 247); position:relative;"><div class="subsession-header"><span class="subsession-drag-icon">⠿</span><span class="subsession-title">Worker</span></div></div></div><div class="layout" style="width:900px;height:auto;gap:16px;margin-top:16px;"><div id="desk-subwin" class="subsession-window" style="--subsession-accent-color: rgb(14, 165, 233); position:relative;"><div class="subsession-header"><span class="subsession-drag-icon">⠿</span><span class="subsession-title">DeskWin</span></div></div><div id="desk-subcard" class="subcard subcard-open" style="--subsession-accent-color: rgb(168, 85, 247); position:relative; width:260px; height:140px;"><div class="subcard-header"><span class="subcard-label">Worker</span></div><div class="subcard-preview"></div><div class="subcard-resize-handle"></div></div><div id="desk-subsession-card" class="subsession-card" style="--subsession-accent-color: rgb(14, 165, 233);"><div class="subsession-card-header">Card</div></div></div><div id="collab-wrap" class="chat-event chat-user chat-user-collab chat-user-origin-agent"><div class="chat-collab-card" style="height:64px;">Collab</div></div><div id="cron-wrap" class="chat-event chat-user chat-user-cron-run chat-user-origin-system"><div class="chat-cron-run" style="height:64px;">Cron</div></div><div id="sup-wrap" class="chat-event chat-user chat-user-supervision-prompt chat-user-origin-system"><div style="height:32px;">Prompt</div></div></body></html>`,
         );
         const subWinCheck = await mobileAgg5Page.evaluate(() => {
           const win = document.getElementById('mob-subwin')!;
@@ -688,6 +710,8 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
           const hdr = win.querySelector('.subsession-header')!;
           const drag = win.querySelector('.subsession-drag-icon')!;
           const card = document.getElementById('desk-subcard')!;
+          const cardHdr = card.querySelector('.subcard-header')!;
+          const cardRect = card.getBoundingClientRect();
           const scCard = document.getElementById('desk-subsession-card')!;
           const ws = getComputedStyle(win);
           const dws = getComputedStyle(deskWin);
@@ -695,7 +719,14 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
           const ds = getComputedStyle(drag);
           const bef = getComputedStyle(win, '::before');
           const cs = getComputedStyle(card);
+          const chs = getComputedStyle(cardHdr);
           const scs = getComputedStyle(scCard);
+          const innerHit = document.elementFromPoint(cardRect.right - 6, cardRect.top + cardRect.height / 2);
+          const outerHit = document.elementFromPoint(cardRect.right + 4, cardRect.top + cardRect.height / 2);
+          const wrappers = ['collab-wrap', 'cron-wrap', 'sup-wrap'].map((id) => {
+            const s = getComputedStyle(document.getElementById(id)!);
+            return { id, bg: s.backgroundColor, bgImg: s.backgroundImage, border: s.borderTopWidth };
+          });
           return {
             borderWidth: ws.borderTopWidth,
             borderColor: ws.borderTopColor,
@@ -709,8 +740,12 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
             cardLeftWidth: cs.borderLeftWidth,
             cardRadius: cs.borderTopLeftRadius,
             cardOverflow: cs.overflow,
-            cardShadow: cs.boxShadow,
+            cardHeaderRadius: chs.borderTopLeftRadius,
+            cardHeaderShadow: chs.boxShadow,
+            innerHitIsHandle: innerHit?.classList.contains('subcard-resize-handle') ?? false,
+            outerHitIsHandle: outerHit?.classList.contains('subcard-resize-handle') ?? false,
             scBorderTopColor: scs.borderTopColor,
+            wrappers,
           };
         });
         expect(subWinCheck.borderWidth).toBe('2px');
@@ -722,9 +757,23 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
         expect(subWinCheck.dragColor).not.toBe('rgb(100, 116, 139)');
         expect(subWinCheck.cardTopWidth).toBe(subWinCheck.cardLeftWidth);
         expect(subWinCheck.cardRadius).toBe('10px');
-        expect(subWinCheck.cardOverflow).toBe('hidden');
-        expect(subWinCheck.cardShadow).toContain('168, 85, 247');
+        expect(subWinCheck.cardOverflow).toBe('visible');
+        expect(subWinCheck.cardHeaderRadius).toBe('9px');
+        expect(subWinCheck.cardHeaderShadow).toContain('168, 85, 247');
+        expect(subWinCheck.innerHitIsHandle).toBe(true);
+        expect(subWinCheck.outerHitIsHandle).toBe(true);
         expect(subWinCheck.scBorderTopColor).toBe('rgb(14, 165, 233)');
+        for (const w of subWinCheck.wrappers) {
+          expect(w.bg, `${w.id} outer wrapper must have transparent backgroundColor`).toBe('rgba(0, 0, 0, 0)');
+          expect(w.bgImg, `${w.id} outer wrapper must have no backgroundImage`).toBe('none');
+          expect(w.border, `${w.id} outer wrapper must have 0px border`).toBe('0px');
+        }
+        // Pixel verification: sample rendered top accent stripe of #desk-subcard (y=2 inside 1px border & 3px header stripe)
+        const cardShot = decodePngPixels(await mobileAgg5Page.locator('#desk-subcard').screenshot());
+        const [sr, sg, sb] = cardShot.getRgb(Math.floor(cardShot.width / 2), 2);
+        expect(sr).toBeGreaterThan(155);
+        expect(sg).toBeLessThan(115);
+        expect(sb).toBeGreaterThan(225);
 
         // Verify VoiceStreamingRobot Pro crown / wave bars / head contrast & non-Pro sky-blue contrast in light mode (IMG_2401)
         await mobileAgg5Page.setContent(
@@ -4003,6 +4052,28 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 expect(card.blw).toBe(card.bt);
                 expect(card.overflow).toBe('hidden');
               }
+              const collabWrapperInfo = await page.evaluate(() => {
+                const wrap = document.querySelector('.chat-user.chat-user-collab') as HTMLElement | null;
+                if (!wrap) return { found: false as const };
+                const s = getComputedStyle(wrap);
+                const r = wrap.getBoundingClientRect();
+                return {
+                  found: true as const,
+                  bg: s.backgroundColor,
+                  bgImg: s.backgroundImage,
+                  box: { x: r.left, y: r.top, w: r.width, h: r.height },
+                };
+              });
+              expect(collabWrapperInfo.found, `[07c/${vp.key}] Missing .chat-user.chat-user-collab`).toBe(true);
+              if (collabWrapperInfo.found) {
+                expect(collabWrapperInfo.bg, `[07c/${vp.key}] Outer .chat-user-collab must be transparent`).toBe('rgba(0, 0, 0, 0)');
+                expect(collabWrapperInfo.bgImg, `[07c/${vp.key}] Outer .chat-user-collab must have no background-image`).toBe('none');
+                const shot = decodePngPixels(await page.screenshot({ clip: { x: Math.max(0, collabWrapperInfo.box.x), y: Math.max(0, collabWrapperInfo.box.y), width: Math.max(8, collabWrapperInfo.box.w), height: Math.max(8, collabWrapperInfo.box.h) } }));
+                const [cr, cg, cb] = shot.getRgb(1, 1);
+                // Outside rounded corner of inner collab card must match light chat canvas (#f4f8fc / <= 249 green/red), NOT solid white rgb(254,254,254)
+                expect(cr).toBeLessThan(250);
+                expect(cr + cg + cb).toBeLessThan(748);
+              }
             }
 
             if (sc.id === '07e-chat-nondev-summary') {
@@ -4464,7 +4535,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 if (subcardCheck.isSubcard) {
                   expect(subcardCheck.borderTopWidth, `[08/${vp.key}] .subcard top border must match 1px side borders`).toBe(subcardCheck.borderLeftWidth);
                   expect(subcardCheck.borderRadius, `[08/${vp.key}] .subcard rounded corner`).toBe('10px');
-                  expect(subcardCheck.overflow, `[08/${vp.key}] .subcard overflow hidden`).toBe('hidden');
+                  expect(subcardCheck.overflow, `[08/${vp.key}] .subcard overflow visible for resize handle`).toBe('visible');
                 } else {
                   expect(subcardCheck.borderTopColor, `[08/${vp.key}] .subsession-card must preserve colored accent`).not.toBe('rgba(15, 23, 42, 0.12)');
                 }

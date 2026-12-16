@@ -2780,7 +2780,7 @@ html[data-theme="light"].pro-unlocked .layout .subcard:not(.subcard-open):not(.s
   border-color: color-mix(in srgb, var(--subsession-accent-color, #0284c7) 42%, rgba(15, 23, 42, 0.14));
   border-top-color: color-mix(in srgb, var(--subsession-accent-color, #0284c7) 42%, rgba(15, 23, 42, 0.14)) !important;
   border-radius: 10px;
-  overflow: hidden;
+  overflow: visible;
   color: var(--light-text);
   box-shadow: inset 0 3px 0 0 var(--subsession-accent-color, #0284c7), var(--light-shadow-sm);
 }
@@ -2801,13 +2801,27 @@ html[data-theme="light"] .layout .subcard.subcard-focused {
     var(--light-shadow-md);
 }
 
-html[data-theme="light"] .subcard-header,
-html[data-theme="light"] .layout .subcard-header,
 html[data-theme="light"] .subsession-header,
 html[data-theme="light"] .layout .subsession-header {
   background: #eef2f6;
   border-bottom-color: var(--light-border);
   color: var(--light-text);
+}
+
+html[data-theme="light"] .subcard-header,
+html[data-theme="light"] .layout .subcard-header {
+  background: #eef2f6;
+  border-bottom-color: var(--light-border);
+  border-radius: 9px 9px 0 0;
+  color: var(--light-text);
+  box-shadow: inset 0 3px 0 0 var(--subsession-accent-color, #0284c7);
+}
+
+html[data-theme="light"] .subcard > .subcard-input-area,
+html[data-theme="light"] .subcard > .subsession-controls-deferred,
+html[data-theme="light"] .subcard > .subcard-preview:last-child,
+html[data-theme="light"] .subcard > .subcard-preview-terminal:last-child {
+  border-radius: 0 0 9px 9px;
 }
 
 html[data-theme="light"] .subsession-window,
@@ -10794,7 +10808,6 @@ html[data-theme="light"] .layout.layout-mobile .tab:not(.incognito):not(.brain),
 html[data-theme="light"].pro-unlocked .layout .tab:not(.incognito):not(.brain),
 html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab:not(.incognito):not(.brain) {
   min-height: 38px;
-  padding: 18px 13px 4px;
   box-sizing: border-box;
   border-radius: 6px;
   border: 1px solid rgba(15, 23, 42, 0.11);
@@ -10804,6 +10817,14 @@ html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab:not(.incognito)
   color: #475569;
   font-weight: 550;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.75);
+}
+
+html[data-theme="light"] .tab-bar:not(.is-workspace-aggregate) .tab,
+html[data-theme="light"] .layout .tab-bar:not(.is-workspace-aggregate) .tab,
+html[data-theme="light"] .layout.layout-mobile .tab-bar:not(.is-workspace-aggregate) .tab,
+html[data-theme="light"].pro-unlocked .layout .tab-bar:not(.is-workspace-aggregate) .tab,
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab-bar:not(.is-workspace-aggregate) .tab {
+  padding: 18px 13px 4px;
 }
 
 html[data-theme="light"] .tab:hover,
@@ -10894,6 +10915,61 @@ html[data-theme="light"].pro-unlocked .layout .tab.brain.active::before {
   display: none;
   background: none;
   box-shadow: none;
+}
+
+/* Preserve 1px dashed 4-sided incognito tab distinction across regular/brain/active/hover/Pro states */
+html[data-theme="light"] .tab.incognito,
+html[data-theme="light"] .layout .tab.incognito,
+html[data-theme="light"] .layout.layout-mobile .tab.incognito,
+html[data-theme="light"] .tab.brain.incognito:not(.active),
+html[data-theme="light"] .layout .tab.brain.incognito:not(.active),
+html[data-theme="light"] .layout.layout-mobile .tab.brain.incognito:not(.active),
+html[data-theme="light"].pro-unlocked .layout .tab.incognito,
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab.incognito,
+html[data-theme="light"].pro-unlocked .layout .tab.brain.incognito:not(.active),
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab.brain.incognito:not(.active) {
+  border-style: dashed;
+  border-top-style: dashed;
+  border-right-style: dashed;
+  border-bottom-style: dashed;
+  border-left-style: dashed;
+  border-width: 1px;
+  border-color: rgba(124, 58, 237, 0.58);
+}
+
+html[data-theme="light"] .tab.incognito:not(.active):hover,
+html[data-theme="light"] .layout .tab.incognito:not(.active):hover,
+html[data-theme="light"] .tab.brain.incognito:not(.active):hover,
+html[data-theme="light"] .layout .tab.brain.incognito:not(.active):hover,
+html[data-theme="light"].pro-unlocked .layout .tab.incognito:not(.active):hover,
+html[data-theme="light"].pro-unlocked .layout .tab.brain.incognito:not(.active):hover {
+  border-style: dashed;
+  border-top-style: dashed;
+  border-right-style: dashed;
+  border-bottom-style: dashed;
+  border-left-style: dashed;
+  border-width: 1px;
+  border-color: rgba(109, 40, 217, 0.76);
+}
+
+html[data-theme="light"] .tab.incognito.active,
+html[data-theme="light"] .layout .tab.incognito.active,
+html[data-theme="light"] .layout.layout-mobile .tab.incognito.active,
+html[data-theme="light"] .tab.brain.incognito.active,
+html[data-theme="light"] .layout .tab.brain.incognito.active,
+html[data-theme="light"] .layout.layout-mobile .tab.brain.incognito.active,
+html[data-theme="light"].pro-unlocked .layout .tab.incognito.active,
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab.incognito.active,
+html[data-theme="light"].pro-unlocked .layout .tab.brain.incognito.active,
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab.brain.incognito.active {
+  border-style: dashed;
+  border-top-style: dashed;
+  border-right-style: dashed;
+  border-bottom-style: dashed;
+  border-left-style: dashed;
+  border-width: 1px;
+  border-bottom-width: 1px;
+  border-color: rgba(109, 40, 217, 0.85);
 }
 
 /* Sidebar & server rail frosted glass */
@@ -11707,14 +11783,20 @@ html[data-theme="light"][data-native-platform="android"] .tab-bar.is-workspace-a
 html[data-theme="light"] .tab-bar.is-workspace-aggregate .tab,
 html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab,
 html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab,
-html[data-theme="light"][data-native-platform="android"] .tab-bar.is-workspace-aggregate .tab {
+html[data-theme="light"][data-native-platform="android"] .tab-bar.is-workspace-aggregate .tab,
+html[data-theme="light"].pro-unlocked .layout .tab-bar.is-workspace-aggregate .tab,
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab,
+html[data-theme="light"].pro-unlocked .layout .tab-bar.is-workspace-aggregate .tab:not(.incognito):not(.brain),
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab:not(.incognito):not(.brain) {
   padding: 0;
 }
 
 html[data-theme="light"] .tab-bar.is-workspace-aggregate .tab-agg-main,
 html[data-theme="light"] .layout .tab-bar.is-workspace-aggregate .tab-agg-main,
 html[data-theme="light"] .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab-agg-main,
-html[data-theme="light"][data-native-platform="android"] .tab-bar.is-workspace-aggregate .tab-agg-main {
+html[data-theme="light"][data-native-platform="android"] .tab-bar.is-workspace-aggregate .tab-agg-main,
+html[data-theme="light"].pro-unlocked .layout .tab-bar.is-workspace-aggregate .tab-agg-main,
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab-bar.is-workspace-aggregate .tab-agg-main {
   padding: 18px 13px 5px;
 }
 
@@ -11900,8 +11982,18 @@ html[data-theme="light"] .chat-user.chat-user-origin-system {
 
 html[data-theme="light"] .chat-user.chat-user-cron-run,
 html[data-theme="light"] .chat-user.chat-user-cron-run.chat-user-origin-system,
+html[data-theme="light"] .chat-user.chat-user-cron-run.chat-user-origin-agent,
+html[data-theme="light"] .chat-user.chat-user-cron-run.chat-user-origin-user,
 html[data-theme="light"] .chat-user.chat-user-collab,
-html[data-theme="light"] .chat-user.chat-user-collab.chat-user-origin-agent {
+html[data-theme="light"] .chat-user.chat-user-collab.chat-user-origin-agent,
+html[data-theme="light"] .chat-user.chat-user-collab.chat-user-origin-system,
+html[data-theme="light"] .chat-user.chat-user-collab.chat-user-origin-user,
+html[data-theme="light"] .chat-user.chat-user-supervision-prompt,
+html[data-theme="light"] .chat-user.chat-user-supervision-prompt.chat-user-origin-system,
+html[data-theme="light"] .chat-user.chat-user-supervision-prompt.chat-user-origin-agent,
+html[data-theme="light"] .chat-user.chat-user-supervision-prompt.chat-user-origin-user {
+  background: transparent;
+  background-image: none;
   border: 0;
   border-radius: 0;
   overflow: visible;

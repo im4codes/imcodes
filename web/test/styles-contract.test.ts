@@ -3792,7 +3792,13 @@ describe('styles.css regression contracts', () => {
     // 6. Subsession window & subcard colored accent borders in light mode (IMG_2399)
     expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.subsession-window,[\s\S]*?border-width:\s*2px;\s*border-color:\s*var\(--subsession-accent-color/);
     expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.subsession-window\s+\.subsession-header,[\s\S]*?color-mix\(in srgb,\s*var\(--subsession-accent-color/);
-    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.subcard,[\s\S]*?box-shadow:\s*inset 0 3px 0 0 var\(--subsession-accent-color/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.tab-bar:not\(\.is-workspace-aggregate\)\s+\.tab,[\s\S]*?padding:\s*18px 13px 4px;/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\.pro-unlocked\s+\.layout\s+\.tab-bar\.is-workspace-aggregate\s+\.tab[\s\S]*?padding:\s*0;/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\.pro-unlocked\s+\.layout\.layout-mobile\s+\.tab\.incognito\.active,[\s\S]*?border-style:\s*dashed;[\s\S]*?border-width:\s*1px;/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\.pro-unlocked\s+\.layout\.layout-mobile\s+\.tab\.brain\.incognito\.active\s*\{[\s\S]*?border-style:\s*dashed;[\s\S]*?border-width:\s*1px;/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.chat-user\.chat-user-cron-run,[\s\S]*?background:\s*transparent;\s*background-image:\s*none;/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.subcard,[\s\S]*?border-radius:\s*10px;\s*overflow:\s*visible;/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.subcard-header,[\s\S]*?border-radius:\s*9px 9px 0 0;[\s\S]*?box-shadow:\s*inset 0 3px 0 0 var\(--subsession-accent-color/);
 
     // 7. VoiceStreamingRobot Pro crown & non-Pro waves + login Pro crown contrast in light mode (IMG_2401)
     expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.voice-streaming-robot-cursor\.is-pro\s+\.voice-robot-crown path\s*\{[^}]*fill:\s*#fbbf24;[^}]*stroke:\s*#92400e;[^}]*stroke-width:\s*1\.05px;/);
