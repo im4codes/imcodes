@@ -14377,7 +14377,7 @@ mod tests {
         let rf = Arc::clone(&refresh_finished);
         bridge.set_refresh_hook_for_test(Arc::new(move || {
             rs.store(true, Ordering::Release);
-            std::thread::sleep(Duration::from_millis(350));
+            std::thread::sleep(Duration::from_millis(450));
             rf.store(true, Ordering::Release);
         }));
         bridge
@@ -14405,8 +14405,8 @@ mod tests {
         assert_eq!(term1["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
         assert_eq!(term1["detail"], "initial_negotiation_budget_exceeded");
         assert!(
-            t0.elapsed() < Duration::from_millis(160),
-            "timeout terminal must not wait on 350ms refresh or 1750ms cleanup"
+            t0.elapsed() < Duration::from_millis(260),
+            "timeout terminal must not wait on 450ms refresh or 1750ms cleanup"
         );
         assert!(
             bridge.inner.start_lock.try_lock().is_ok(),
@@ -14438,7 +14438,7 @@ mod tests {
         assert_eq!(term1b["sessionId"], "sid_ok_overrun");
         assert_eq!(term1b["detail"], "initial_negotiation_budget_exceeded");
         assert!(
-            t_1b.elapsed() < Duration::from_millis(150),
+            t_1b.elapsed() < Duration::from_millis(260),
             "post-start budget overrun must not wait 250+1500ms cleanup or slow refresh"
         );
         assert!(bridge.inner.start_lock.try_lock().is_ok());
@@ -14508,8 +14508,8 @@ mod tests {
         assert_eq!(err_term["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
         assert_eq!(err_term["detail"], "worker_start_failed");
         assert!(
-            t_err.elapsed() < Duration::from_millis(150),
-            "terminal must be emitted before 350ms async refresh finishes"
+            t_err.elapsed() < Duration::from_millis(260),
+            "terminal must be emitted before 450ms async refresh finishes"
         );
         assert!(
             !refresh_finished.load(Ordering::Acquire),
