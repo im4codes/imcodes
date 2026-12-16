@@ -32,6 +32,16 @@ const DEFAULT_DISCOVERY_ENDPOINTS: &[&str] = &[
     "http://127.0.0.1:8080",
     "https://127.0.0.1",
 ];
+const WRITE_REMOTE_DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const WRITE_REMOTE_DEFAULT_MAX_DURATION: Duration = Duration::from_secs(1_800);
+const WRITE_REMOTE_MAX_LINE_BYTES: usize = 64 * 1024;
+pub(crate) const KVM_HID_PRINT_UNSUPPORTED: &str = "hid_print_unsupported";
+
+enum ProbeInfoOutcome {
+    Matched(String),
+    AuthFailed(KvmError),
+    Unavailable,
+}
 
 pub struct KvmdCompatDriver {
     config: KvmConfig,
@@ -39,6 +49,8 @@ pub struct KvmdCompatDriver {
     active_base_url: Arc<Mutex<Option<Url>>>,
     session_cookie: Arc<Mutex<Option<String>>>,
     detected_backend: Arc<RwLock<Option<String>>>,
+    write_remote_idle_timeout: Duration,
+    write_remote_max_duration: Duration,
 }
 
 impl fmt::Debug for KvmdCompatDriver {
@@ -67,7 +79,16 @@ impl KvmdCompatDriver {
             active_base_url: Arc::new(Mutex::new(None)),
             session_cookie: Arc::new(Mutex::new(None)),
             detected_backend: Arc::new(RwLock::new(None)),
+            write_remote_idle_timeout: WRITE_REMOTE_DEFAULT_IDLE_TIMEOUT,
+            write_remote_max_duration: WRITE_REMOTE_DEFAULT_MAX_DURATION,
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_write_remote_timeouts(mut self, idle: Duration, max: Duration) -> Self {
+        self.write_remote_idle_timeout = idle;
+        self.write_remote_max_duration = max;
+        self
     }
 
     fn candidate_urls(&self) -> Result<Vec<Url>, KvmError> {
@@ -271,41 +292,184 @@ impl KvmdCompatDriver {
         Ok(val.get("result").cloned().unwrap_or(val))
     }
 
-    async fn probe_info_at(&self, base: &Url) -> Option<String> {
-        let url = Self::build_endpoint_url(base, "/api/info").ok()?;
+    async fn request_write_remote(&self, path_and_query: &str) -> Result<Value, KvmError> {
+        let base = self.active_base_url().await?;
+        let url = Self::build_endpoint_url(&base, path_and_query)?;
+        let total_deadline = tokio::time::Instant::now() + self.write_remote_max_duration;
+        let send_timeout = self
+            .write_remote_idle_timeout
+            .min(self.write_remote_max_duration)
+            .max(Duration::from_millis(50));
+
+        let send_once = |cookie: Option<String>| {
+            let url = url.clone();
+            async move {
+                self.http
+                    .post(url)
+                    .timeout(self.write_remote_max_duration)
+                    .headers(self.auth_headers(cookie.as_deref()))
+                    .send()
+                    .await
+                    .map_err(|e| map_reqwest_error(&e))
+            }
+        };
+
         let cookie = self.session_cookie.lock().await.clone();
-        let resp = self
+        let resp = tokio::time::timeout(send_timeout, send_once(cookie))
+            .await
+            .map_err(|_| KvmError::new(KVM_ERROR_TIMEOUT, "KVM write_remote request timed out"))??;
+        let resp = if resp.status() == StatusCode::UNAUTHORIZED
+            && self.config.username.is_some()
+            && self.config.password.is_some()
+        {
+            self.try_cookie_login(&base).await?;
+            let new_cookie = self.session_cookie.lock().await.clone();
+            tokio::time::timeout(send_timeout, send_once(new_cookie))
+                .await
+                .map_err(|_| {
+                    KvmError::new(KVM_ERROR_TIMEOUT, "KVM write_remote login retry timed out")
+                })??
+        } else {
+            resp
+        };
+
+        let status = resp.status();
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return Err(KvmError::new(
+                KVM_ERROR_AUTH_FAILED,
+                format!("KVM write_remote authentication failed (status {})", status.as_u16()),
+            ));
+        }
+
+        let mut resp = resp;
+        let mut line_buf: Vec<u8> = Vec::new();
+        let mut last_ok: Option<Value> = None;
+
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= total_deadline {
+                return Err(KvmError::new(
+                    KVM_ERROR_TIMEOUT,
+                    "KVM write_remote exceeded total operation budget",
+                ));
+            }
+            let wait_for = self
+                .write_remote_idle_timeout
+                .min(total_deadline.saturating_duration_since(now));
+            let chunk = tokio::time::timeout(wait_for, resp.chunk())
+                .await
+                .map_err(|_| {
+                    KvmError::new(
+                        KVM_ERROR_TIMEOUT,
+                        "KVM write_remote stalled without progress",
+                    )
+                })?
+                .map_err(|e| map_reqwest_error(&e))?;
+
+            match chunk {
+                Some(bytes) => {
+                    for &b in bytes.as_ref() {
+                        if b == b'\n' {
+                            if let Some(val) =
+                                parse_write_remote_line(&line_buf, status, true)?
+                            {
+                                last_ok = Some(val);
+                            }
+                            line_buf.clear();
+                        } else {
+                            if line_buf.len() >= WRITE_REMOTE_MAX_LINE_BYTES {
+                                return Err(KvmError::new(
+                                    KVM_ERROR_HTTP_ERROR,
+                                    "KVM write_remote NDJSON line exceeded bounded size",
+                                ));
+                            }
+                            line_buf.push(b);
+                        }
+                    }
+                }
+                None => break,
+            }
+        }
+
+        if let Some(val) = parse_write_remote_line(&line_buf, status, false)? {
+            last_ok = Some(val);
+        }
+        let Some(final_val) = last_ok else {
+            return Err(KvmError::new(
+                KVM_ERROR_HTTP_ERROR,
+                "KVM write_remote ended prematurely without JSON result",
+            ));
+        };
+        if !status.is_success() {
+            let detail = extract_kvmd_error(&final_val)
+                .unwrap_or_else(|| format!("KVM HTTP {}", status.as_u16()));
+            return Err(map_kvmd_http_error(status, detail));
+        }
+        let res = final_val.get("result").unwrap_or(&final_val);
+        if is_incomplete_write_remote_result(res) {
+            return Err(KvmError::new(
+                KVM_ERROR_HTTP_ERROR,
+                "KVM write_remote ended prematurely before completion",
+            ));
+        }
+        Ok(final_val.get("result").cloned().unwrap_or(final_val))
+    }
+
+    async fn probe_info_at(&self, base: &Url) -> ProbeInfoOutcome {
+        let Ok(url) = Self::build_endpoint_url(base, "/api/info") else {
+            return ProbeInfoOutcome::Unavailable;
+        };
+        let cookie = self.session_cookie.lock().await.clone();
+        let Ok(resp) = self
             .http
             .get(url.clone())
             .timeout(Duration::from_millis(1_200))
             .headers(self.auth_headers(cookie.as_deref()))
             .send()
             .await
-            .ok()?;
+        else {
+            return ProbeInfoOutcome::Unavailable;
+        };
         let resp = if resp.status() == StatusCode::UNAUTHORIZED
             && self.config.username.is_some()
             && self.config.password.is_some()
         {
-            self.try_cookie_login(base).await.ok()?;
-            let new_cookie = self.session_cookie.lock().await.clone();
-            self.http
-                .get(url)
-                .timeout(Duration::from_millis(1_200))
-                .headers(self.auth_headers(new_cookie.as_deref()))
-                .send()
-                .await
-                .ok()?
+            match self.try_cookie_login(base).await {
+                Ok(()) => {
+                    let new_cookie = self.session_cookie.lock().await.clone();
+                    match self
+                        .http
+                        .get(url)
+                        .timeout(Duration::from_millis(1_200))
+                        .headers(self.auth_headers(new_cookie.as_deref()))
+                        .send()
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(_) => return ProbeInfoOutcome::Unavailable,
+                    }
+                }
+                Err(e) => return ProbeInfoOutcome::AuthFailed(e),
+            }
         } else {
             resp
         };
+        if resp.status() == StatusCode::UNAUTHORIZED || resp.status() == StatusCode::FORBIDDEN {
+            return ProbeInfoOutcome::AuthFailed(KvmError::new(
+                KVM_ERROR_AUTH_FAILED,
+                format!("KVM authentication failed (status {})", resp.status().as_u16()),
+            ));
+        }
         if !resp.status().is_success() {
-            return None;
+            return ProbeInfoOutcome::Unavailable;
         }
-        let val = resp.json::<Value>().await.ok()?;
+        let Ok(val) = resp.json::<Value>().await else {
+            return ProbeInfoOutcome::Unavailable;
+        };
         if !is_kvmd_info_payload(&val) {
-            return None;
+            return ProbeInfoOutcome::Unavailable;
         }
-        Some(self.detect_backend_label(&val))
+        ProbeInfoOutcome::Matched(self.detect_backend_label(&val))
     }
 
     fn detect_backend_label(&self, info_val: &Value) -> String {
@@ -329,15 +493,30 @@ impl KvmdCompatDriver {
     }
 
     async fn probe_impl(&self) -> KvmProbeResult {
-        let Ok(candidates) = self.candidate_urls() else {
-            *self.active_base_url.lock().await = None;
-            return KvmProbeResult::default();
+        let candidates = match self.candidate_urls() {
+            Ok(c) => c,
+            Err(err) => {
+                *self.active_base_url.lock().await = None;
+                return KvmProbeResult {
+                    diagnostic_error: Some(err),
+                    ..KvmProbeResult::default()
+                };
+            }
         };
         let mut matched: Option<(Url, String)> = None;
+        let mut auth_err: Option<KvmError> = None;
         for candidate in candidates {
-            if let Some(backend) = self.probe_info_at(&candidate).await {
-                matched = Some((candidate, backend));
-                break;
+            match self.probe_info_at(&candidate).await {
+                ProbeInfoOutcome::Matched(backend) => {
+                    matched = Some((candidate, backend));
+                    break;
+                }
+                ProbeInfoOutcome::AuthFailed(err) => {
+                    if self.config.explicit_url.is_some() {
+                        auth_err = Some(err);
+                    }
+                }
+                ProbeInfoOutcome::Unavailable => {}
             }
         }
         let Some((base, backend)) = matched else {
@@ -345,7 +524,10 @@ impl KvmdCompatDriver {
             if let Ok(mut b) = self.detected_backend.write() {
                 *b = None;
             }
-            return KvmProbeResult::default();
+            return KvmProbeResult {
+                diagnostic_error: auth_err,
+                ..KvmProbeResult::default()
+            };
         };
         *self.active_base_url.lock().await = Some(base);
         if let Ok(mut b) = self.detected_backend.write() {
@@ -610,49 +792,10 @@ impl KvmdCompatDriver {
                         }
                     }
                 } else if resp.status() == StatusCode::NOT_FOUND {
-                    for ch in text.chars() {
-                        if let Some((key_name, shift)) = char_to_kvmd_key(ch) {
-                            if shift {
-                                let _ = self
-                                    .request_json(
-                                        Method::POST,
-                                        "/api/hid/events/send_key?key=ShiftLeft&state=true",
-                                        None,
-                                        timeout,
-                                    )
-                                    .await;
-                            }
-                            let enc = encode_query_component(key_name);
-                            let res = async {
-                                self.request_json(
-                                    Method::POST,
-                                    &format!("/api/hid/events/send_key?key={enc}&state=true"),
-                                    None,
-                                    timeout,
-                                )
-                                .await?;
-                                self.request_json(
-                                    Method::POST,
-                                    &format!("/api/hid/events/send_key?key={enc}&state=false"),
-                                    None,
-                                    timeout,
-                                )
-                                .await
-                            }
-                            .await;
-                            if shift {
-                                let _ = self
-                                    .request_json(
-                                        Method::POST,
-                                        "/api/hid/events/send_key?key=ShiftLeft&state=false",
-                                        None,
-                                        timeout,
-                                    )
-                                    .await;
-                            }
-                            res?;
-                        }
-                    }
+                    return Err(KvmError::new(
+                        KVM_ERROR_HTTP_ERROR,
+                        KVM_HID_PRINT_UNSUPPORTED,
+                    ));
                 } else {
                     return Err(KvmError::new(
                         KVM_ERROR_HTTP_ERROR,
@@ -706,8 +849,7 @@ impl KvmdCompatDriver {
                     path.push_str("&image=");
                     path.push_str(&encode_query_component(img));
                 }
-                self.request_json(Method::POST, &path, None, Duration::from_millis(60_000))
-                    .await
+                self.request_write_remote(&path).await
             }
             KVM_MSD_ACTION_MOUNT => {
                 if req.image.is_some() || req.mode.is_some() {
@@ -877,18 +1019,102 @@ pub fn classify_msd_probe_response(val: &Value) -> (bool, bool) {
             || err_text.contains("unavailable");
         return (false, is_non_otg);
     }
-    let res = val.get("result").unwrap_or(val);
-    let enabled = res.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    let Some(res) = val.get("result").unwrap_or(val).as_object() else {
+        return (false, false);
+    };
+    if res.is_empty() {
+        return (false, false);
+    }
+    let enabled = res.get("enabled").and_then(|v| v.as_bool());
     let otg = res.get("otg").and_then(|v| v.as_bool());
     let mode_disabled = res
         .get("type")
         .and_then(|v| v.as_str())
         .is_some_and(|t| matches!(t.to_ascii_lowercase().as_str(), "disabled" | "none" | "non_otg"));
     let has_null_drive = res.get("drive").is_some_and(|v| v.is_null());
-    if !enabled || otg == Some(false) || mode_disabled || has_null_drive {
+    if enabled == Some(false) || otg == Some(false) || mode_disabled || has_null_drive {
         return (false, true);
     }
-    (true, false)
+    let has_positive_evidence = enabled == Some(true)
+        || res.get("drive").is_some_and(|v| v.is_object())
+        || res.get("storage").is_some_and(|v| v.is_object());
+    if has_positive_evidence {
+        (true, false)
+    } else {
+        (false, false)
+    }
+}
+
+fn map_kvmd_http_error(status: StatusCode, detail: String) -> KvmError {
+    let detail_lc = detail.to_ascii_lowercase();
+    let code = if status == StatusCode::CONFLICT || detail_lc.contains("busy") {
+        KVM_ERROR_MSD_BUSY
+    } else if status == StatusCode::NOT_FOUND && detail_lc.contains("image") {
+        KVM_ERROR_MSD_NOT_FOUND
+    } else {
+        KVM_ERROR_HTTP_ERROR
+    };
+    KvmError::new(code, detail)
+}
+
+fn parse_write_remote_line(
+    raw_line: &[u8],
+    status: StatusCode,
+    terminated_by_newline: bool,
+) -> Result<Option<Value>, KvmError> {
+    let trimmed = std::str::from_utf8(raw_line)
+        .map_err(|_| KvmError::new(KVM_ERROR_HTTP_ERROR, "Invalid UTF-8 in KVM write_remote stream"))?
+        .trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let val: Value = serde_json::from_str(trimmed).map_err(|_| {
+        let msg = if terminated_by_newline {
+            "Malformed JSON line in KVM write_remote stream"
+        } else {
+            "KVM write_remote ended with truncated JSON"
+        };
+        KvmError::new(KVM_ERROR_HTTP_ERROR, msg)
+    })?;
+    if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        let detail = extract_kvmd_error(&val)
+            .unwrap_or_else(|| format!("KVM HTTP {}", status.as_u16()));
+        return Err(map_kvmd_http_error(status, detail));
+    }
+    Ok(Some(val))
+}
+
+fn is_incomplete_write_remote_result(res: &Value) -> bool {
+    if res.get("completed").and_then(|v| v.as_bool()) == Some(false)
+        || res.get("done").and_then(|v| v.as_bool()) == Some(false)
+    {
+        return true;
+    }
+    if res
+        .get("state")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| {
+            matches!(
+                s.to_ascii_lowercase().as_str(),
+                "downloading" | "in_progress" | "pending" | "writing"
+            )
+        })
+    {
+        return true;
+    }
+    let completed_true = res.get("completed").and_then(|v| v.as_bool()) == Some(true)
+        || res.get("done").and_then(|v| v.as_bool()) == Some(true);
+    if !completed_true {
+        if let (Some(written), Some(size)) = (
+            res.get("written").and_then(|v| v.as_u64()),
+            res.get("size").and_then(|v| v.as_u64()),
+        ) {
+            if size > 0 && written < size {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn extract_kvmd_error(val: &Value) -> Option<String> {
@@ -929,107 +1155,4 @@ pub fn encode_query_component(raw: &str) -> String {
         }
     }
     out
-}
-
-fn char_to_kvmd_key(ch: char) -> Option<(&'static str, bool)> {
-    Some(match ch {
-        'a' => ("KeyA", false),
-        'b' => ("KeyB", false),
-        'c' => ("KeyC", false),
-        'd' => ("KeyD", false),
-        'e' => ("KeyE", false),
-        'f' => ("KeyF", false),
-        'g' => ("KeyG", false),
-        'h' => ("KeyH", false),
-        'i' => ("KeyI", false),
-        'j' => ("KeyJ", false),
-        'k' => ("KeyK", false),
-        'l' => ("KeyL", false),
-        'm' => ("KeyM", false),
-        'n' => ("KeyN", false),
-        'o' => ("KeyO", false),
-        'p' => ("KeyP", false),
-        'q' => ("KeyQ", false),
-        'r' => ("KeyR", false),
-        's' => ("KeyS", false),
-        't' => ("KeyT", false),
-        'u' => ("KeyU", false),
-        'v' => ("KeyV", false),
-        'w' => ("KeyW", false),
-        'x' => ("KeyX", false),
-        'y' => ("KeyY", false),
-        'z' => ("KeyZ", false),
-        'A' => ("KeyA", true),
-        'B' => ("KeyB", true),
-        'C' => ("KeyC", true),
-        'D' => ("KeyD", true),
-        'E' => ("KeyE", true),
-        'F' => ("KeyF", true),
-        'G' => ("KeyG", true),
-        'H' => ("KeyH", true),
-        'I' => ("KeyI", true),
-        'J' => ("KeyJ", true),
-        'K' => ("KeyK", true),
-        'L' => ("KeyL", true),
-        'M' => ("KeyM", true),
-        'N' => ("KeyN", true),
-        'O' => ("KeyO", true),
-        'P' => ("KeyP", true),
-        'Q' => ("KeyQ", true),
-        'R' => ("KeyR", true),
-        'S' => ("KeyS", true),
-        'T' => ("KeyT", true),
-        'U' => ("KeyU", true),
-        'V' => ("KeyV", true),
-        'W' => ("KeyW", true),
-        'X' => ("KeyX", true),
-        'Y' => ("KeyY", true),
-        'Z' => ("KeyZ", true),
-        '0' => ("Digit0", false),
-        '1' => ("Digit1", false),
-        '2' => ("Digit2", false),
-        '3' => ("Digit3", false),
-        '4' => ("Digit4", false),
-        '5' => ("Digit5", false),
-        '6' => ("Digit6", false),
-        '7' => ("Digit7", false),
-        '8' => ("Digit8", false),
-        '9' => ("Digit9", false),
-        ' ' => ("Space", false),
-        '\n' | '\r' => ("Enter", false),
-        '\t' => ("Tab", false),
-        '-' => ("Minus", false),
-        '_' => ("Minus", true),
-        '=' => ("Equal", false),
-        '+' => ("Equal", true),
-        '[' => ("BracketLeft", false),
-        '{' => ("BracketLeft", true),
-        ']' => ("BracketRight", false),
-        '}' => ("BracketRight", true),
-        '\\' => ("Backslash", false),
-        '|' => ("Backslash", true),
-        ';' => ("Semicolon", false),
-        ':' => ("Semicolon", true),
-        '\'' => ("Quote", false),
-        '"' => ("Quote", true),
-        ',' => ("Comma", false),
-        '<' => ("Comma", true),
-        '.' => ("Period", false),
-        '>' => ("Period", true),
-        '/' => ("Slash", false),
-        '?' => ("Slash", true),
-        '`' => ("Backquote", false),
-        '~' => ("Backquote", true),
-        '!' => ("Digit1", true),
-        '@' => ("Digit2", true),
-        '#' => ("Digit3", true),
-        '$' => ("Digit4", true),
-        '%' => ("Digit5", true),
-        '^' => ("Digit6", true),
-        '&' => ("Digit7", true),
-        '*' => ("Digit8", true),
-        '(' => ("Digit9", true),
-        ')' => ("Digit0", true),
-        _ => return None,
-    })
 }

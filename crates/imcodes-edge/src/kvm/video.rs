@@ -1,11 +1,13 @@
 use super::driver::{KvmCapturedFrame, KvmDriver};
 use super::{
-    KvmError, KVM_ERROR_FRAME_TOO_LARGE, KVM_ERROR_INVALID_REQUEST,
-    KVM_ERROR_STREAMER_UNAVAILABLE, KVM_LIMIT_ACTIVE_DEFAULT_FPS, KVM_LIMIT_ACTIVE_INPUT_HOLD_MS,
-    KVM_LIMIT_IDLE_MAX_FPS, KVM_LIMIT_IDLE_MIN_FPS, KVM_LIMIT_KEYFRAME_HEARTBEAT_MS,
-    KVM_LIMIT_MAX_FPS, KVM_LIMIT_MAX_FRAME_BYTES, KVM_LIMIT_MAX_STREAM_QUEUE_FRAMES,
-    KVM_LIMIT_MIN_FPS, KVM_MSG_FRAME, KVM_MSG_STATE, KVM_STREAM_STATE_ERROR,
-    KVM_STREAM_STATE_STOPPED, KVM_STREAM_STATE_STREAMING,
+    KvmError, KVM_ERROR_AUTH_FAILED, KVM_ERROR_DRIVER_NOT_IMPLEMENTED, KVM_ERROR_FRAME_TOO_LARGE,
+    KVM_ERROR_INVALID_REQUEST, KVM_ERROR_STREAMER_UNAVAILABLE, KVM_LIMIT_ACTIVE_DEFAULT_FPS,
+    KVM_LIMIT_ACTIVE_INPUT_HOLD_MS, KVM_LIMIT_IDLE_MAX_FPS, KVM_LIMIT_IDLE_MIN_FPS,
+    KVM_LIMIT_KEYFRAME_HEARTBEAT_MS, KVM_LIMIT_MAX_FPS, KVM_LIMIT_MAX_FRAME_BYTES,
+    KVM_LIMIT_MAX_IMAGE_DIMENSION, KVM_LIMIT_MAX_REQUEST_ID_CHARS,
+    KVM_LIMIT_MAX_STREAM_QUEUE_FRAMES, KVM_LIMIT_MAX_VIEWER_SESSION_ID_CHARS, KVM_LIMIT_MIN_FPS,
+    KVM_MSG_FRAME, KVM_MSG_STATE, KVM_STREAM_STATE_ERROR, KVM_STREAM_STATE_STOPPED,
+    KVM_STREAM_STATE_STREAMING,
 };
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
@@ -13,14 +15,17 @@ use reqwest::Response;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch, Mutex, Notify};
 use tokio::task::JoinHandle;
 
 const MAX_PART_HEADER_BYTES: usize = 16 * 1024;
 const MAX_MJPEG_BUFFER_BYTES: usize = KVM_LIMIT_MAX_FRAME_BYTES + 64 * 1024;
+const DEFAULT_FIRST_FRAME_TIMEOUT: Duration = Duration::from_millis(2_500);
+const DEFAULT_STREAM_RETRY_MIN: Duration = Duration::from_millis(1_500);
+const DEFAULT_STREAM_RETRY_MAX: Duration = Duration::from_millis(15_000);
 
 #[derive(Debug, Clone)]
 pub struct CachedJpegFrame {
@@ -38,39 +43,82 @@ pub struct CapturedBase64Frame {
 }
 
 #[derive(Debug, Clone)]
+pub struct PendingVideoFrame {
+    pub jpeg_bytes: Vec<u8>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub heartbeat: bool,
+}
+
+impl PendingVideoFrame {
+    pub fn into_ws_value(self) -> Value {
+        let mut payload = json!({
+            "type": KVM_MSG_FRAME,
+            "mimeType": "image/jpeg",
+            "data": BASE64_STANDARD.encode(&self.jpeg_bytes),
+            "seq": self.seq,
+            "timestampMs": self.timestamp_ms,
+            "heartbeat": self.heartbeat,
+        });
+        if let (Some(w), Some(h)) = (self.width, self.height) {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("width".to_string(), json!(w));
+                obj.insert("height".to_string(), json!(h));
+            }
+        }
+        payload
+    }
+}
+
+#[derive(Debug, Clone)]
 struct ViewerSubscription {
     active_fps: u64,
     idle_fps: u64,
 }
 
 struct StreamSession {
+    generation: u64,
     stop_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
-    forwarder_task: JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct VideoSessionState {
+    viewers: HashMap<String, ViewerSubscription>,
+    session: Option<StreamSession>,
+    next_gen: u64,
 }
 
 /// Bounded drop-oldest outbound frame queue so slow WS links never accumulate frames in RAM.
-struct BoundedDropOldestFrameQueue {
+pub struct BoundedDropOldestFrameQueue {
     capacity: usize,
-    items: StdMutex<VecDeque<Value>>,
+    items: StdMutex<VecDeque<PendingVideoFrame>>,
     notify: Notify,
-    closed: std::sync::atomic::AtomicBool,
+    closed: AtomicBool,
 }
 
 impl BoundedDropOldestFrameQueue {
-    fn new(capacity: usize) -> Self {
+    pub fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
             items: StdMutex::new(VecDeque::with_capacity(capacity.max(1))),
             notify: Notify::new(),
-            closed: std::sync::atomic::AtomicBool::new(false),
+            closed: AtomicBool::new(false),
         }
     }
 
     /// Pushes a frame, dropping the oldest queued frame if at capacity. Returns how many were dropped.
-    fn push_drop_oldest(&self, frame: Value) -> usize {
+    pub fn push_drop_oldest(&self, frame: PendingVideoFrame) -> usize {
+        if self.closed.load(Ordering::Acquire) {
+            return 0;
+        }
         let mut dropped = 0usize;
         if let Ok(mut guard) = self.items.lock() {
+            if self.closed.load(Ordering::Acquire) {
+                return 0;
+            }
             while guard.len() >= self.capacity {
                 guard.pop_front();
                 dropped += 1;
@@ -81,7 +129,7 @@ impl BoundedDropOldestFrameQueue {
         dropped
     }
 
-    async fn pop(&self) -> Option<Value> {
+    pub async fn pop(&self) -> Option<PendingVideoFrame> {
         loop {
             if let Ok(mut guard) = self.items.lock() {
                 if let Some(item) = guard.pop_front() {
@@ -95,33 +143,107 @@ impl BoundedDropOldestFrameQueue {
         }
     }
 
-    fn close(&self) {
+    pub fn len(&self) -> usize {
+        self.items.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.items.lock() {
+            guard.clear();
+        }
+    }
+
+    pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.items.lock() {
+            guard.clear();
+        }
         self.notify.notify_waiters();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StreamTimings {
+    first_frame_timeout: Duration,
+    retry_min: Duration,
+    retry_max: Duration,
+}
+
+impl Default for StreamTimings {
+    fn default() -> Self {
+        Self {
+            first_frame_timeout: DEFAULT_FIRST_FRAME_TIMEOUT,
+            retry_min: DEFAULT_STREAM_RETRY_MIN,
+            retry_max: DEFAULT_STREAM_RETRY_MAX,
+        }
     }
 }
 
 pub struct KvmVideoController {
     driver: Arc<dyn KvmDriver>,
-    viewers: Arc<Mutex<HashMap<String, ViewerSubscription>>>,
-    session: Arc<Mutex<Option<StreamSession>>>,
+    state: Arc<Mutex<VideoSessionState>>,
+    outbound_queue: Arc<StdMutex<Arc<BoundedDropOldestFrameQueue>>>,
     latest_frame: Arc<Mutex<Option<CachedJpegFrame>>>,
+    viewer_count_atomic: Arc<AtomicUsize>,
     last_input_epoch_ms: Arc<AtomicU64>,
     seq: Arc<AtomicU64>,
     dropped_frames_total: Arc<AtomicU64>,
+    timings: Arc<RwLock<StreamTimings>>,
 }
 
 impl KvmVideoController {
     pub fn new(driver: Arc<dyn KvmDriver>) -> Self {
         Self {
             driver,
-            viewers: Arc::new(Mutex::new(HashMap::new())),
-            session: Arc::new(Mutex::new(None)),
+            state: Arc::new(Mutex::new(VideoSessionState::default())),
+            outbound_queue: Arc::new(StdMutex::new(Arc::new(BoundedDropOldestFrameQueue::new(
+                KVM_LIMIT_MAX_STREAM_QUEUE_FRAMES,
+            )))),
             latest_frame: Arc::new(Mutex::new(None)),
+            viewer_count_atomic: Arc::new(AtomicUsize::new(0)),
             last_input_epoch_ms: Arc::new(AtomicU64::new(0)),
             seq: Arc::new(AtomicU64::new(0)),
             dropped_frames_total: Arc::new(AtomicU64::new(0)),
+            timings: Arc::new(RwLock::new(StreamTimings::default())),
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_stream_timings_for_test(
+        &self,
+        first_frame_timeout: Duration,
+        retry_min: Duration,
+        retry_max: Duration,
+    ) {
+        if let Ok(mut guard) = self.timings.write() {
+            *guard = StreamTimings {
+                first_frame_timeout,
+                retry_min,
+                retry_max,
+            };
+        }
+    }
+
+    pub fn frame_queue(&self) -> Arc<BoundedDropOldestFrameQueue> {
+        self.outbound_queue
+            .lock()
+            .map(|g| Arc::clone(&*g))
+            .unwrap_or_else(|_| {
+                Arc::new(BoundedDropOldestFrameQueue::new(
+                    KVM_LIMIT_MAX_STREAM_QUEUE_FRAMES,
+                ))
+            })
+    }
+
+    pub fn bind_frame_queue(&self, queue: Arc<BoundedDropOldestFrameQueue>) {
+        if let Ok(mut guard) = self.outbound_queue.lock() {
+            guard.close();
+            *guard = queue;
+        }
+    }
+
+    pub fn has_active_viewers(&self) -> bool {
+        self.viewer_count_atomic.load(Ordering::Acquire) > 0
     }
 
     pub fn record_input_activity(&self) {
@@ -134,7 +256,7 @@ impl KvmVideoController {
     }
 
     pub async fn viewer_count(&self) -> usize {
-        self.viewers.lock().await.len()
+        self.state.lock().await.viewers.len()
     }
 
     pub async fn latest_dimensions(&self) -> Option<(u32, u32)> {
@@ -160,10 +282,12 @@ impl KvmVideoController {
             }
         }
         let frame = self.driver.snapshot().await?;
-        let dims = frame
-            .width
-            .zip(frame.height)
-            .or_else(|| parse_jpeg_dimensions(&frame.jpeg_bytes));
+        let dims = sanitize_frame_dims(
+            frame
+                .width
+                .zip(frame.height)
+                .or_else(|| parse_jpeg_dimensions(&frame.jpeg_bytes)),
+        );
         let width = dims.map(|d| d.0);
         let height = dims.map(|d| d.1);
         let base64_jpeg = BASE64_STANDARD.encode(&frame.jpeg_bytes);
@@ -187,232 +311,90 @@ impl KvmVideoController {
         out_tx: mpsc::UnboundedSender<Value>,
         auth_rx: watch::Receiver<bool>,
     ) -> Result<Value, KvmError> {
+        let req_id = parse_optional_request_id(payload)?;
         let viewer_id = payload
             .get("viewerId")
             .and_then(|v| v.as_str())
             .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 128)
-            .ok_or_else(|| KvmError::new(KVM_ERROR_INVALID_REQUEST, "Missing or invalid viewerId"))?
+            .filter(|s| !s.is_empty() && s.len() <= KVM_LIMIT_MAX_VIEWER_SESSION_ID_CHARS)
+            .ok_or_else(|| {
+                KvmError::new(KVM_ERROR_INVALID_REQUEST, "Missing or invalid viewerId")
+            })?
             .to_string();
-        let active_fps = payload
-            .get("fps")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(KVM_LIMIT_ACTIVE_DEFAULT_FPS)
-            .clamp(KVM_LIMIT_MIN_FPS, KVM_LIMIT_MAX_FPS);
-        let idle_fps = payload
-            .get("idleFps")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(KVM_LIMIT_IDLE_MIN_FPS)
-            .clamp(KVM_LIMIT_IDLE_MIN_FPS, KVM_LIMIT_IDLE_MAX_FPS);
 
-        let viewer_count = {
-            let mut viewers = self.viewers.lock().await;
-            viewers.insert(
-                viewer_id,
-                ViewerSubscription {
-                    active_fps,
-                    idle_fps,
-                },
-            );
-            viewers.len()
+        let active_fps = match payload.get("fps") {
+            None => KVM_LIMIT_ACTIVE_DEFAULT_FPS,
+            Some(v) => v
+                .as_u64()
+                .filter(|&n| (KVM_LIMIT_MIN_FPS..=KVM_LIMIT_MAX_FPS).contains(&n))
+                .ok_or_else(|| KvmError::new(KVM_ERROR_INVALID_REQUEST, "Invalid fps"))?,
         };
+        let idle_fps = match payload.get("idleFps") {
+            None => KVM_LIMIT_IDLE_MIN_FPS,
+            Some(v) => v
+                .as_u64()
+                .filter(|&n| (KVM_LIMIT_IDLE_MIN_FPS..=KVM_LIMIT_IDLE_MAX_FPS).contains(&n))
+                .ok_or_else(|| KvmError::new(KVM_ERROR_INVALID_REQUEST, "Invalid idleFps"))?,
+        };
+
+        let mut st = self.state.lock().await;
+        st.viewers.insert(
+            viewer_id,
+            ViewerSubscription {
+                active_fps,
+                idle_fps,
+            },
+        );
+        let viewer_count = st.viewers.len();
+        self.viewer_count_atomic.store(viewer_count, Ordering::Release);
         // Give newly attached viewers an immediate active burst before decaying to idle_fps.
         self.record_input_activity();
 
-        let mut sess_guard = self.session.lock().await;
-        if sess_guard.is_none() {
+        if st.session.is_none() {
+            st.next_gen = st.next_gen.wrapping_add(1);
+            let my_gen = st.next_gen;
             let (stop_tx, stop_rx) = watch::channel(false);
-            let queue = Arc::new(BoundedDropOldestFrameQueue::new(
-                KVM_LIMIT_MAX_STREAM_QUEUE_FRAMES,
-            ));
-
-            let queue_reader = Arc::clone(&queue);
-            let out_tx_fwd = out_tx.clone();
-            let auth_rx_fwd = auth_rx.clone();
-            let mut stop_rx_fwd = stop_rx.clone();
-            let forwarder_task = tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = stop_rx_fwd.changed() => {
-                            if *stop_rx_fwd.borrow() {
-                                break;
-                            }
-                        }
-                        item = queue_reader.pop() => {
-                            let Some(val) = item else { break; };
-                            if !*auth_rx_fwd.borrow() {
-                                break;
-                            }
-                            if out_tx_fwd.send(val).is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
 
             let driver = Arc::clone(&self.driver);
-            let viewers = Arc::clone(&self.viewers);
+            let state = Arc::clone(&self.state);
+            let outbound_queue_ref = Arc::clone(&self.outbound_queue);
             let latest_frame = Arc::clone(&self.latest_frame);
             let last_input = Arc::clone(&self.last_input_epoch_ms);
             let seq = Arc::clone(&self.seq);
             let dropped_total = Arc::clone(&self.dropped_frames_total);
+            let viewer_count_atomic = Arc::clone(&self.viewer_count_atomic);
             let caps_for_err = capabilities.clone();
             let out_tx_err = out_tx.clone();
             let auth_rx_err = auth_rx.clone();
-            let queue_writer = Arc::clone(&queue);
-            let mut stop_rx_loop = stop_rx.clone();
+            let timings = self.timings.read().map(|t| *t).unwrap_or_default();
 
             let task = tokio::spawn(async move {
-                let (raw_tx, mut raw_rx) = mpsc::channel::<Result<KvmCapturedFrame, KvmError>>(4);
-                let driver_stop = stop_rx_loop.clone();
-                let driver_clone = Arc::clone(&driver);
-                let driver_handle = tokio::spawn(async move {
-                    if let Err(err) = driver_clone.start_stream(raw_tx.clone(), driver_stop).await {
-                        let _ = raw_tx.send(Err(err)).await;
-                    }
-                });
-
-                let mut last_sent_hash: Option<[u8; 32]> = None;
-                let mut last_sent_at: Option<Instant> = None;
-                let mut last_emit_at: Option<Instant> = None;
-
-                loop {
-                    let next_item = tokio::select! {
-                        biased;
-                        _ = stop_rx_loop.changed() => {
-                            if *stop_rx_loop.borrow() {
-                                break;
-                            }
-                            continue;
-                        }
-                        msg = raw_rx.recv() => msg,
-                    };
-
-                    let Some(frame_res) = next_item else {
-                        break;
-                    };
-
-                    match frame_res {
-                        Ok(frame) => {
-                            if frame.jpeg_bytes.len() > KVM_LIMIT_MAX_FRAME_BYTES {
-                                dropped_total.fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            }
-                            let dims = frame
-                                .width
-                                .zip(frame.height)
-                                .or_else(|| parse_jpeg_dimensions(&frame.jpeg_bytes));
-                            let width = dims.map(|d| d.0);
-                            let height = dims.map(|d| d.1);
-
-                            *latest_frame.lock().await = Some(CachedJpegFrame {
-                                bytes: frame.jpeg_bytes.clone(),
-                                width,
-                                height,
-                                captured_at: Instant::now(),
-                            });
-
-                            let (target_active_fps, target_idle_fps) = {
-                                let vg = viewers.lock().await;
-                                if vg.is_empty() {
-                                    break;
-                                }
-                                let max_active = vg
-                                    .values()
-                                    .map(|v| v.active_fps)
-                                    .max()
-                                    .unwrap_or(KVM_LIMIT_ACTIVE_DEFAULT_FPS);
-                                let max_idle = vg
-                                    .values()
-                                    .map(|v| v.idle_fps)
-                                    .max()
-                                    .unwrap_or(KVM_LIMIT_IDLE_MIN_FPS);
-                                (max_active, max_idle)
-                            };
-
-                            let now_ms = now_epoch_ms();
-                            let last_in = last_input.load(Ordering::Acquire);
-                            let is_active = last_in > 0
-                                && now_ms.saturating_sub(last_in) <= KVM_LIMIT_ACTIVE_INPUT_HOLD_MS;
-                            let target_fps = if is_active {
-                                target_active_fps
-                            } else {
-                                target_idle_fps
-                            }
-                            .max(KVM_LIMIT_MIN_FPS);
-                            let min_interval = Duration::from_millis((1_000 / target_fps).max(1));
-
-                            if let Some(prev_emit) = last_emit_at {
-                                if prev_emit.elapsed() < min_interval {
-                                    continue;
-                                }
-                            }
-
-                            let fingerprint = sha256_bytes(&frame.jpeg_bytes);
-                            let is_duplicate = last_sent_hash == Some(fingerprint);
-                            let heartbeat_due = last_sent_at.is_none_or(|t| {
-                                t.elapsed() >= Duration::from_millis(KVM_LIMIT_KEYFRAME_HEARTBEAT_MS)
-                            });
-
-                            if is_duplicate && !heartbeat_due {
-                                continue;
-                            }
-
-                            let seq_num = seq.fetch_add(1, Ordering::Relaxed) + 1;
-                            let b64 = BASE64_STANDARD.encode(&frame.jpeg_bytes);
-                            let mut payload = json!({
-                                "type": KVM_MSG_FRAME,
-                                "mimeType": "image/jpeg",
-                                "data": b64,
-                                "seq": seq_num,
-                                "timestampMs": now_ms,
-                                "heartbeat": is_duplicate && heartbeat_due,
-                            });
-                            if let (Some(w), Some(h)) = (width, height) {
-                                if let Some(obj) = payload.as_object_mut() {
-                                    obj.insert("width".to_string(), json!(w));
-                                    obj.insert("height".to_string(), json!(h));
-                                }
-                            }
-
-                            let dropped = queue_writer.push_drop_oldest(payload);
-                            if dropped > 0 {
-                                dropped_total.fetch_add(dropped as u64, Ordering::Relaxed);
-                            }
-                            last_sent_hash = Some(fingerprint);
-                            let now_inst = Instant::now();
-                            last_sent_at = Some(now_inst);
-                            last_emit_at = Some(now_inst);
-                        }
-                        Err(err) => {
-                            if *auth_rx_err.borrow() {
-                                let _ = out_tx_err.send(json!({
-                                    "type": KVM_MSG_STATE,
-                                    "state": KVM_STREAM_STATE_ERROR,
-                                    "capabilities": caps_for_err,
-                                    "backend": driver.backend_id(),
-                                    "error": err.code,
-                                    "message": err.message,
-                                }));
-                            }
-                            break;
-                        }
-                    }
-                }
-
-                queue_writer.close();
-                driver_handle.abort();
-                let _ = driver_handle.await;
+                run_video_capture_loop(
+                    my_gen,
+                    driver,
+                    state,
+                    outbound_queue_ref,
+                    latest_frame,
+                    last_input,
+                    seq,
+                    dropped_total,
+                    viewer_count_atomic,
+                    caps_for_err,
+                    out_tx_err,
+                    auth_rx_err,
+                    stop_rx,
+                    timings,
+                )
+                .await;
             });
 
-            *sess_guard = Some(StreamSession {
+            st.session = Some(StreamSession {
+                generation: my_gen,
                 stop_tx,
                 task,
-                forwarder_task,
             });
         }
+        drop(st);
 
         let dims = self.latest_dimensions().await;
         let mut msg = json!({
@@ -423,7 +405,7 @@ impl KvmVideoController {
             "viewerCount": viewer_count,
             "fps": active_fps,
         });
-        if let Some(req_id) = payload.get("requestId").and_then(|v| v.as_str()) {
+        if let Some(req_id) = req_id {
             if let Some(obj) = msg.as_object_mut() {
                 obj.insert("requestId".to_string(), json!(req_id));
             }
@@ -437,23 +419,36 @@ impl KvmVideoController {
         Ok(msg)
     }
 
-    pub async fn stop_viewer(&self, payload: &Value, capabilities: Vec<String>) -> Value {
+    pub async fn stop_viewer(
+        &self,
+        payload: &Value,
+        capabilities: Vec<String>,
+    ) -> Result<(Value, usize), KvmError> {
+        let req_id = parse_optional_request_id(payload)?;
         let viewer_id = payload
             .get("viewerId")
             .and_then(|v| v.as_str())
             .map(str::trim)
-            .unwrap_or("");
-        let remaining = {
-            let mut viewers = self.viewers.lock().await;
-            if !viewer_id.is_empty() {
-                viewers.remove(viewer_id);
+            .filter(|s| !s.is_empty() && s.len() <= KVM_LIMIT_MAX_VIEWER_SESSION_ID_CHARS)
+            .ok_or_else(|| {
+                KvmError::new(KVM_ERROR_INVALID_REQUEST, "Missing or invalid viewerId")
+            })?;
+
+        let (remaining, sess_to_stop) = {
+            let mut st = self.state.lock().await;
+            st.viewers.remove(viewer_id);
+            let remaining = st.viewers.len();
+            self.viewer_count_atomic.store(remaining, Ordering::Release);
+            let sess = if remaining == 0 {
+                st.session.take()
             } else {
-                viewers.clear();
-            }
-            viewers.len()
+                None
+            };
+            (remaining, sess)
         };
         if remaining == 0 {
-            self.stop_session_task().await;
+            self.frame_queue().clear();
+            stop_taken_session(sess_to_stop).await;
         }
         let mut msg = json!({
             "type": KVM_MSG_STATE,
@@ -462,27 +457,437 @@ impl KvmVideoController {
             "backend": self.driver.backend_id(),
             "viewerCount": remaining,
         });
-        if let Some(req_id) = payload.get("requestId").and_then(|v| v.as_str()) {
+        if let Some(req_id) = req_id {
             if let Some(obj) = msg.as_object_mut() {
                 obj.insert("requestId".to_string(), json!(req_id));
             }
         }
-        msg
+        Ok((msg, remaining))
     }
 
     pub async fn stop_all(&self) {
-        self.viewers.lock().await.clear();
-        self.stop_session_task().await;
+        let sess_to_stop = {
+            let mut st = self.state.lock().await;
+            st.viewers.clear();
+            self.viewer_count_atomic.store(0, Ordering::Release);
+            st.session.take()
+        };
+        self.frame_queue().clear();
+        stop_taken_session(sess_to_stop).await;
+    }
+}
+
+fn parse_optional_request_id(payload: &Value) -> Result<Option<String>, KvmError> {
+    match payload.get("requestId") {
+        None => Ok(None),
+        Some(Value::String(s)) if !s.trim().is_empty() && s.len() <= KVM_LIMIT_MAX_REQUEST_ID_CHARS => {
+            Ok(Some(s.clone()))
+        }
+        Some(_) => Err(KvmError::new(KVM_ERROR_INVALID_REQUEST, "Invalid requestId")),
+    }
+}
+
+fn sanitize_frame_dims(dims: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    dims.filter(|&(w, h)| {
+        w >= 1
+            && h >= 1
+            && w <= KVM_LIMIT_MAX_IMAGE_DIMENSION
+            && h <= KVM_LIMIT_MAX_IMAGE_DIMENSION
+    })
+}
+
+async fn stop_taken_session(sess_opt: Option<StreamSession>) {
+    if let Some(sess) = sess_opt {
+        let _ = sess.stop_tx.send(true);
+        let mut task = sess.task;
+        if tokio::time::timeout(Duration::from_millis(750), &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+struct FrameEmitter {
+    outbound_queue_ref: Arc<StdMutex<Arc<BoundedDropOldestFrameQueue>>>,
+    latest_frame: Arc<Mutex<Option<CachedJpegFrame>>>,
+    last_input: Arc<AtomicU64>,
+    seq: Arc<AtomicU64>,
+    dropped_total: Arc<AtomicU64>,
+    state: Arc<Mutex<VideoSessionState>>,
+    viewer_count_atomic: Arc<AtomicUsize>,
+    last_sent_hash: Option<[u8; 32]>,
+    last_sent_at: Option<Instant>,
+    last_emit_at: Option<Instant>,
+}
+
+impl FrameEmitter {
+    async fn current_fps_or_empty(&self) -> Option<(u64, u64)> {
+        let st = self.state.lock().await;
+        if st.viewers.is_empty() {
+            self.viewer_count_atomic.store(0, Ordering::Release);
+            return None;
+        }
+        let max_active = st
+            .viewers
+            .values()
+            .map(|v| v.active_fps)
+            .max()
+            .unwrap_or(KVM_LIMIT_ACTIVE_DEFAULT_FPS);
+        let max_idle = st
+            .viewers
+            .values()
+            .map(|v| v.idle_fps)
+            .max()
+            .unwrap_or(KVM_LIMIT_IDLE_MIN_FPS);
+        Some((max_active, max_idle))
     }
 
-    async fn stop_session_task(&self) {
-        let taken = self.session.lock().await.take();
-        if let Some(sess) = taken {
-            let _ = sess.stop_tx.send(true);
-            let _ = tokio::time::timeout(Duration::from_millis(750), sess.task).await;
-            sess.forwarder_task.abort();
-            let _ = sess.forwarder_task.await;
+    async fn min_interval_ms(&self) -> Option<Duration> {
+        let (target_active_fps, target_idle_fps) = self.current_fps_or_empty().await?;
+        let now_ms = now_epoch_ms();
+        let last_in = self.last_input.load(Ordering::Acquire);
+        let is_active =
+            last_in > 0 && now_ms.saturating_sub(last_in) <= KVM_LIMIT_ACTIVE_INPUT_HOLD_MS;
+        let target_fps = if is_active {
+            target_active_fps
+        } else {
+            target_idle_fps
         }
+        .max(KVM_LIMIT_MIN_FPS);
+        Some(Duration::from_millis((1_000 / target_fps).max(1)))
+    }
+
+    async fn emit_if_accepted(&mut self, frame: KvmCapturedFrame) -> bool {
+        if frame.jpeg_bytes.is_empty() || frame.jpeg_bytes.len() > KVM_LIMIT_MAX_FRAME_BYTES {
+            self.dropped_total.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        let raw_dims = frame
+            .width
+            .zip(frame.height)
+            .or_else(|| parse_jpeg_dimensions(&frame.jpeg_bytes));
+        if let Some((w, h)) = raw_dims {
+            if w == 0
+                || h == 0
+                || w > KVM_LIMIT_MAX_IMAGE_DIMENSION
+                || h > KVM_LIMIT_MAX_IMAGE_DIMENSION
+            {
+                self.dropped_total.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        }
+        let width = raw_dims.map(|d| d.0);
+        let height = raw_dims.map(|d| d.1);
+
+        *self.latest_frame.lock().await = Some(CachedJpegFrame {
+            bytes: frame.jpeg_bytes.clone(),
+            width,
+            height,
+            captured_at: Instant::now(),
+        });
+
+        let Some(min_interval) = self.min_interval_ms().await else {
+            return false;
+        };
+        if let Some(prev_emit) = self.last_emit_at {
+            if prev_emit.elapsed() < min_interval {
+                return true;
+            }
+        }
+
+        let fingerprint = sha256_bytes(&frame.jpeg_bytes);
+        let is_duplicate = self.last_sent_hash == Some(fingerprint);
+        let heartbeat_due = self
+            .last_sent_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(KVM_LIMIT_KEYFRAME_HEARTBEAT_MS));
+        if is_duplicate && !heartbeat_due {
+            return true;
+        }
+
+        let seq_num = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let pending = PendingVideoFrame {
+            jpeg_bytes: frame.jpeg_bytes,
+            width,
+            height,
+            seq: seq_num,
+            timestamp_ms: now_epoch_ms(),
+            heartbeat: is_duplicate && heartbeat_due,
+        };
+        let queue = self
+            .outbound_queue_ref
+            .lock()
+            .map(|g| Arc::clone(&*g))
+            .ok();
+        if let Some(q) = queue {
+            let dropped = q.push_drop_oldest(pending);
+            if dropped > 0 {
+                self.dropped_total.fetch_add(dropped as u64, Ordering::Relaxed);
+            }
+        }
+        self.last_sent_hash = Some(fingerprint);
+        let now_inst = Instant::now();
+        self.last_sent_at = Some(now_inst);
+        self.last_emit_at = Some(now_inst);
+        true
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_video_capture_loop(
+    my_gen: u64,
+    driver: Arc<dyn KvmDriver>,
+    state: Arc<Mutex<VideoSessionState>>,
+    outbound_queue_ref: Arc<StdMutex<Arc<BoundedDropOldestFrameQueue>>>,
+    latest_frame: Arc<Mutex<Option<CachedJpegFrame>>>,
+    last_input: Arc<AtomicU64>,
+    seq: Arc<AtomicU64>,
+    dropped_total: Arc<AtomicU64>,
+    viewer_count_atomic: Arc<AtomicUsize>,
+    caps_for_err: Vec<String>,
+    out_tx_err: mpsc::UnboundedSender<Value>,
+    auth_rx_err: watch::Receiver<bool>,
+    mut stop_rx: watch::Receiver<bool>,
+    timings: StreamTimings,
+) {
+    let mut emitter = FrameEmitter {
+        outbound_queue_ref,
+        latest_frame,
+        last_input,
+        seq,
+        dropped_total,
+        state: Arc::clone(&state),
+        viewer_count_atomic,
+        last_sent_hash: None,
+        last_sent_at: None,
+        last_emit_at: None,
+    };
+
+    let mut backoff = timings.retry_min;
+    let mut emitted_outage_err = false;
+
+    'outer: while !*stop_rx.borrow() {
+        if emitter.current_fps_or_empty().await.is_none() {
+            break;
+        }
+
+        let (raw_tx, mut raw_rx) = mpsc::channel::<Result<KvmCapturedFrame, KvmError>>(4);
+        let (attempt_stop_tx, attempt_stop_rx) = watch::channel(false);
+        let driver_clone = Arc::clone(&driver);
+        let driver_handle = tokio::spawn(async move {
+            if let Err(err) = driver_clone.start_stream(raw_tx.clone(), attempt_stop_rx).await {
+                let _ = raw_tx.send(Err(err)).await;
+            }
+        });
+
+        let mut got_first_frame = false;
+        let first_frame_deadline = tokio::time::Instant::now() + timings.first_frame_timeout;
+        let mut last_stream_err: Option<KvmError> = None;
+        let mut fatal_err: Option<KvmError> = None;
+
+        loop {
+            if *stop_rx.borrow() {
+                let _ = attempt_stop_tx.send(true);
+                driver_handle.abort();
+                let _ = driver_handle.await;
+                break 'outer;
+            }
+
+            let next_item = if !got_first_frame {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            let _ = attempt_stop_tx.send(true);
+                            driver_handle.abort();
+                            let _ = driver_handle.await;
+                            break 'outer;
+                        }
+                        continue;
+                    }
+                    _ = tokio::time::sleep_until(first_frame_deadline) => {
+                        last_stream_err = Some(KvmError::new(
+                            KVM_ERROR_STREAMER_UNAVAILABLE,
+                            "MJPEG stream timed out waiting for first frame",
+                        ));
+                        break;
+                    }
+                    msg = raw_rx.recv() => msg,
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            let _ = attempt_stop_tx.send(true);
+                            driver_handle.abort();
+                            let _ = driver_handle.await;
+                            break 'outer;
+                        }
+                        continue;
+                    }
+                    msg = raw_rx.recv() => msg,
+                }
+            };
+
+            match next_item {
+                Some(Ok(frame)) => {
+                    got_first_frame = true;
+                    emitted_outage_err = false;
+                    backoff = timings.retry_min;
+                    if !emitter.emit_if_accepted(frame).await {
+                        let _ = attempt_stop_tx.send(true);
+                        driver_handle.abort();
+                        let _ = driver_handle.await;
+                        break 'outer;
+                    }
+                }
+                Some(Err(err)) => {
+                    if matches!(
+                        err.code,
+                        KVM_ERROR_AUTH_FAILED | KVM_ERROR_DRIVER_NOT_IMPLEMENTED
+                    ) {
+                        fatal_err = Some(err);
+                    } else {
+                        last_stream_err = Some(err);
+                    }
+                    break;
+                }
+                None => {
+                    break;
+                }
+            }
+        }
+
+        let _ = attempt_stop_tx.send(true);
+        driver_handle.abort();
+        let _ = driver_handle.await;
+
+        if let Some(err) = fatal_err {
+            emit_video_error_state(
+                &auth_rx_err,
+                &out_tx_err,
+                &caps_for_err,
+                &driver.backend_id(),
+                &err,
+            );
+            break 'outer;
+        }
+
+        // Snapshot fallback window before attempting stream reconnect.
+        let fallback_until = tokio::time::Instant::now() + backoff;
+        let mut snapshot_ok_once = false;
+        while !*stop_rx.borrow() && tokio::time::Instant::now() < fallback_until {
+            let Some(interval) = emitter.min_interval_ms().await else {
+                break 'outer;
+            };
+            let snap_res = tokio::select! {
+                biased;
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        break 'outer;
+                    }
+                    continue;
+                }
+                res = driver.snapshot() => res,
+            };
+            match snap_res {
+                Ok(frame) => {
+                    snapshot_ok_once = true;
+                    emitted_outage_err = false;
+                    if !emitter.emit_if_accepted(frame).await {
+                        break 'outer;
+                    }
+                }
+                Err(err) => {
+                    if matches!(
+                        err.code,
+                        KVM_ERROR_AUTH_FAILED | KVM_ERROR_DRIVER_NOT_IMPLEMENTED
+                    ) {
+                        emit_video_error_state(
+                            &auth_rx_err,
+                            &out_tx_err,
+                            &caps_for_err,
+                            &driver.backend_id(),
+                            &err,
+                        );
+                        break 'outer;
+                    }
+                    if !snapshot_ok_once && !emitted_outage_err {
+                        let report = last_stream_err.as_ref().unwrap_or(&err);
+                        emit_video_error_state(
+                            &auth_rx_err,
+                            &out_tx_err,
+                            &caps_for_err,
+                            &driver.backend_id(),
+                            report,
+                        );
+                        emitted_outage_err = true;
+                    }
+                    break;
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        break 'outer;
+                    }
+                }
+                _ = tokio::time::sleep(interval) => {}
+            }
+        }
+
+        if !snapshot_ok_once {
+            if !emitted_outage_err {
+                if let Some(ref err) = last_stream_err {
+                    emit_video_error_state(
+                        &auth_rx_err,
+                        &out_tx_err,
+                        &caps_for_err,
+                        &driver.backend_id(),
+                        err,
+                    );
+                    emitted_outage_err = true;
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        break 'outer;
+                    }
+                }
+                _ = tokio::time::sleep(backoff) => {}
+            }
+        }
+        backoff = backoff.saturating_mul(2).min(timings.retry_max);
+    }
+
+    let mut st = state.lock().await;
+    if st.session.as_ref().is_some_and(|s| s.generation == my_gen) {
+        st.session = None;
+    }
+}
+
+fn emit_video_error_state(
+    auth_rx: &watch::Receiver<bool>,
+    out_tx: &mpsc::UnboundedSender<Value>,
+    capabilities: &[String],
+    backend: &str,
+    err: &KvmError,
+) {
+    if *auth_rx.borrow() {
+        let _ = out_tx.send(json!({
+            "type": KVM_MSG_STATE,
+            "state": KVM_STREAM_STATE_ERROR,
+            "capabilities": capabilities,
+            "backend": backend,
+            "error": err.code,
+            "message": err.message,
+        }));
     }
 }
 

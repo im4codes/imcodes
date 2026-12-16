@@ -14,10 +14,12 @@ use hid::KvmHidController;
 use msd::KvmMsdController;
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use tokio::sync::{mpsc, watch, Mutex};
-use video::KvmVideoController;
+use tokio::task::JoinHandle;
+use video::{BoundedDropOldestFrameQueue, KvmVideoController};
 
 pub const KVM_CAPABILITY_AIKVM: &str = "kvm.aikvm.v1";
 pub const KVM_CAPABILITY_VIDEO_MJPEG: &str = "kvm.video.mjpeg.v1";
@@ -64,7 +66,10 @@ pub const KVM_LIMIT_HID_MAX_KEY_NAME_CHARS: usize = 64;
 pub const KVM_LIMIT_HID_MAX_COMBO_KEYS: usize = 8;
 pub const KVM_LIMIT_MSD_MAX_URL_BYTES: usize = 2_048;
 pub const KVM_LIMIT_MSD_MAX_IMAGE_NAME_CHARS: usize = 256;
+pub const KVM_LIMIT_MAX_REQUEST_ID_CHARS: usize = 128;
+pub const KVM_LIMIT_MAX_VIEWER_SESSION_ID_CHARS: usize = 128;
 pub const KVM_LIMIT_MAX_ERROR_MESSAGE_CHARS: usize = 512;
+pub const KVM_LIMIT_MAX_IMAGE_DIMENSION: u32 = 8_192;
 
 pub const KVM_HID_EVENT_MOUSE_MOVE_ABS: &str = "mouse_move_abs";
 pub const KVM_HID_EVENT_MOUSE_MOVE: &str = "mouse_move";
@@ -148,6 +153,9 @@ impl KvmError {
     }
 }
 
+const DEFAULT_CAPABILITY_REPROBE_INTERVAL: Duration = Duration::from_secs(10);
+const MAX_EMPTY_REPROBE_INTERVAL: Duration = Duration::from_secs(60);
+
 pub struct KvmPlugin {
     driver: Arc<dyn KvmDriver>,
     video: Arc<KvmVideoController>,
@@ -158,6 +166,9 @@ pub struct KvmPlugin {
     cap_watch_tx: watch::Sender<u64>,
     probe_lock: Arc<Mutex<()>>,
     ws_bound: AtomicBool,
+    conn_gen: Arc<AtomicU64>,
+    probe_task: Arc<Mutex<Option<JoinHandle<()>>>>,
+    probe_interval: Arc<RwLock<Duration>>,
 }
 
 impl KvmPlugin {
@@ -172,8 +183,12 @@ impl KvmPlugin {
     }
 
     pub fn from_driver(driver: Arc<dyn KvmDriver>) -> Self {
+        let conn_gen = Arc::new(AtomicU64::new(0));
         let video = Arc::new(KvmVideoController::new(Arc::clone(&driver)));
-        let hid = Arc::new(KvmHidController::new(Arc::clone(&driver)));
+        let hid = Arc::new(KvmHidController::new_with_conn_gen(
+            Arc::clone(&driver),
+            Arc::clone(&conn_gen),
+        ));
         let msd = Arc::new(KvmMsdController::new(Arc::clone(&driver)));
         let atx = Arc::new(KvmAtxController::new(Arc::clone(&driver)));
         let (cap_watch_tx, _) = watch::channel(0u64);
@@ -187,6 +202,16 @@ impl KvmPlugin {
             cap_watch_tx,
             probe_lock: Arc::new(Mutex::new(())),
             ws_bound: AtomicBool::new(false),
+            conn_gen,
+            probe_task: Arc::new(Mutex::new(None)),
+            probe_interval: Arc::new(RwLock::new(DEFAULT_CAPABILITY_REPROBE_INTERVAL)),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_probe_interval_for_test(&self, interval: Duration) {
+        if let Ok(mut g) = self.probe_interval.write() {
+            *g = interval;
         }
     }
 
@@ -205,8 +230,37 @@ impl KvmPlugin {
         self.probed.read().map(|p| p.available).unwrap_or(false)
     }
 
+    pub fn diagnostic_error(&self) -> Option<KvmError> {
+        self.probed
+            .read()
+            .ok()
+            .and_then(|p| p.diagnostic_error.clone())
+    }
+
+    pub fn has_diagnostic_failure(&self) -> bool {
+        self.probed
+            .read()
+            .is_ok_and(|p| !p.available && p.diagnostic_error.is_some())
+    }
+
     pub fn capability_watch(&self) -> watch::Receiver<u64> {
         self.cap_watch_tx.subscribe()
+    }
+
+    pub fn frame_queue(&self) -> Arc<BoundedDropOldestFrameQueue> {
+        self.video.frame_queue()
+    }
+
+    pub fn bind_frame_queue(&self, queue: Arc<BoundedDropOldestFrameQueue>) {
+        self.video.bind_frame_queue(queue);
+    }
+
+    pub fn has_active_viewers(&self) -> bool {
+        self.video.has_active_viewers()
+    }
+
+    pub fn dropped_frames_count(&self) -> u64 {
+        self.video.dropped_frames_count()
     }
 
     pub fn hid_controller(&self) -> &Arc<KvmHidController> {
@@ -244,29 +298,109 @@ impl KvmPlugin {
         out_tx: mpsc::UnboundedSender<Value>,
         auth_rx: watch::Receiver<bool>,
     ) {
+        self.start_authenticated_session(out_tx, None, auth_rx);
+    }
+
+    pub fn on_authenticated_with_frame_queue(
+        self: &Arc<Self>,
+        out_tx: mpsc::UnboundedSender<Value>,
+        frame_queue: Arc<BoundedDropOldestFrameQueue>,
+        auth_rx: watch::Receiver<bool>,
+    ) {
+        self.start_authenticated_session(out_tx, Some(frame_queue), auth_rx);
+    }
+
+    fn start_authenticated_session(
+        self: &Arc<Self>,
+        out_tx: mpsc::UnboundedSender<Value>,
+        frame_queue: Option<Arc<BoundedDropOldestFrameQueue>>,
+        mut auth_rx: watch::Receiver<bool>,
+    ) {
         self.ws_bound.store(true, Ordering::Release);
+        let my_gen = self.conn_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        if let Some(q) = frame_queue {
+            self.video.bind_frame_queue(q);
+        }
         let this = Arc::clone(self);
         tokio::spawn(async move {
-            let probed = this.probe_capabilities().await;
-            if probed.available && *auth_rx.borrow() {
-                let mut state_msg = json!({
-                    "type": KVM_MSG_STATE,
-                    "state": KVM_STREAM_STATE_IDLE,
-                    "capabilities": probed.to_capability_vec(),
-                    "viewerCount": this.video.viewer_count().await,
-                });
-                if let (Some(backend), Some(obj)) =
-                    (probed.backend.as_deref(), state_msg.as_object_mut())
-                {
-                    obj.insert("backend".to_string(), json!(backend));
-                }
-                let _ = out_tx.send(state_msg);
+            let mut task_slot = this.probe_task.lock().await;
+            if let Some(old) = task_slot.take() {
+                old.abort();
             }
+            let loop_this = Arc::clone(&this);
+            let handle = tokio::spawn(async move {
+                let probed = loop_this.probe_capabilities().await;
+                if loop_this.conn_gen.load(Ordering::Acquire) != my_gen || !*auth_rx.borrow() {
+                    return;
+                }
+                if probed.available {
+                    let mut state_msg = json!({
+                        "type": KVM_MSG_STATE,
+                        "state": KVM_STREAM_STATE_IDLE,
+                        "capabilities": probed.to_capability_vec(),
+                        "viewerCount": loop_this.video.viewer_count().await,
+                    });
+                    if let (Some(backend), Some(obj)) =
+                        (probed.backend.as_deref(), state_msg.as_object_mut())
+                    {
+                        obj.insert("backend".to_string(), json!(backend));
+                    }
+                    let _ = out_tx.send(state_msg);
+                }
+
+                let mut empty_backoff = loop_this
+                    .probe_interval
+                    .read()
+                    .map(|d| *d)
+                    .unwrap_or(DEFAULT_CAPABILITY_REPROBE_INTERVAL);
+
+                loop {
+                    let base_interval = loop_this
+                        .probe_interval
+                        .read()
+                        .map(|d| *d)
+                        .unwrap_or(DEFAULT_CAPABILITY_REPROBE_INTERVAL);
+                    let wait_for = if loop_this.is_kvm_enabled()
+                        || loop_this.driver.has_explicit_configuration()
+                    {
+                        empty_backoff = base_interval;
+                        base_interval
+                    } else if cfg!(target_os = "linux") {
+                        let d = empty_backoff;
+                        empty_backoff = empty_backoff
+                            .saturating_mul(2)
+                            .min(MAX_EMPTY_REPROBE_INTERVAL);
+                        d
+                    } else {
+                        break;
+                    };
+
+                    tokio::select! {
+                        biased;
+                        changed = auth_rx.changed() => {
+                            if changed.is_err() || !*auth_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(wait_for) => {}
+                    }
+                    if loop_this.conn_gen.load(Ordering::Acquire) != my_gen || !*auth_rx.borrow() {
+                        break;
+                    }
+                    let _ = loop_this.probe_capabilities().await;
+                }
+            });
+            *task_slot = Some(handle);
         });
     }
 
     pub async fn on_disconnected(&self) {
         self.ws_bound.store(false, Ordering::Release);
+        self.conn_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(handle) = self.probe_task.lock().await.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
         self.video.stop_all().await;
         let _ = self.hid.release_all().await;
     }
@@ -287,6 +421,38 @@ impl KvmPlugin {
             KVM_MSG_START | KVM_MSG_STOP | KVM_MSG_HID | KVM_MSG_MSD | KVM_MSG_ATX
         ) {
             return false;
+        }
+        if msg_type == KVM_MSG_HID && self.is_kvm_enabled() && *auth_rx.borrow() {
+            if let Ok(req_id) = validate_optional_request_id(payload) {
+                let expected_gen = self.conn_gen.load(Ordering::Acquire);
+                self.video.record_input_activity();
+                let rx = self.hid.enqueue_ws_message(expected_gen, payload.clone());
+                let this = Arc::clone(self);
+                let payload_clone = payload.clone();
+                let tx = out_tx.clone();
+                let auth = auth_rx.clone();
+                tokio::spawn(async move {
+                    if !*auth.borrow() || this.conn_gen.load(Ordering::Acquire) != expected_gen {
+                        return;
+                    }
+                    let reply = match rx.await {
+                        Ok(Ok(event)) => build_hid_success_reply(&event, req_id.as_deref()),
+                        Ok(Err(err)) => {
+                            build_error_reply(KVM_MSG_HID, &payload_clone, err.code, &err.message)
+                        }
+                        Err(_) => build_error_reply(
+                            KVM_MSG_HID,
+                            &payload_clone,
+                            KVM_ERROR_KVM_UNAVAILABLE,
+                            "HID worker unavailable",
+                        ),
+                    };
+                    if *auth.borrow() && this.conn_gen.load(Ordering::Acquire) == expected_gen {
+                        let _ = tx.send(reply);
+                    }
+                });
+                return true;
+            }
         }
         let this = Arc::clone(self);
         let msg_type = msg_type.to_string();
@@ -309,27 +475,53 @@ impl KvmPlugin {
         if !*auth_rx.borrow() {
             return;
         }
-        if !self.is_kvm_enabled() {
-            let _ = self.probe_capabilities().await;
+        let req_id = match validate_optional_request_id(payload) {
+            Ok(id) => id,
+            Err(err) => {
+                let err_reply = if msg_type == KVM_MSG_START || msg_type == KVM_MSG_STOP {
+                    build_state_error_reply(
+                        if msg_type == KVM_MSG_STOP {
+                            KVM_STREAM_STATE_ERROR
+                        } else {
+                            KVM_STREAM_STATE_UNAVAILABLE
+                        },
+                        self.capabilities(),
+                        &self.driver.backend_id(),
+                        None,
+                        err.code,
+                        &err.message,
+                    )
+                } else {
+                    build_error_reply(msg_type, payload, err.code, &err.message)
+                };
+                let _ = out_tx.send(err_reply);
+                return;
+            }
+        };
+
+        let mut probed = self.probed.read().map(|p| p.clone()).unwrap_or_default();
+        let need_refresh = !probed.available
+            || (msg_type == KVM_MSG_MSD && !probed.msd)
+            || (msg_type == KVM_MSG_ATX && !probed.atx);
+        if need_refresh {
+            probed = self.probe_capabilities().await;
         }
-        let caps = self.capabilities();
-        let req_id = payload
-            .get("requestId")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string);
+        let caps = probed.to_capability_vec();
 
         match msg_type {
             KVM_MSG_START => {
-                if !self.is_kvm_enabled() {
-                    let _ = out_tx.send(json!({
-                        "type": KVM_MSG_STATE,
-                        "state": KVM_STREAM_STATE_UNAVAILABLE,
-                        "capabilities": caps,
-                        "backend": self.driver.backend_id(),
-                        "requestId": req_id,
-                        "error": KVM_ERROR_KVM_UNAVAILABLE,
-                        "message": "AIKVM backend is not available",
-                    }));
+                if !probed.available {
+                    let diag = probed.diagnostic_error.clone().unwrap_or_else(|| {
+                        KvmError::new(KVM_ERROR_KVM_UNAVAILABLE, "AIKVM backend is not available")
+                    });
+                    let _ = out_tx.send(build_state_error_reply(
+                        KVM_STREAM_STATE_UNAVAILABLE,
+                        caps,
+                        &self.driver.backend_id(),
+                        req_id.as_deref(),
+                        diag.code,
+                        &diag.message,
+                    ));
                     return;
                 }
                 match self
@@ -344,77 +536,95 @@ impl KvmPlugin {
                     }
                     Err(err) => {
                         if *auth_rx.borrow() {
-                            let _ = out_tx.send(json!({
-                                "type": KVM_MSG_STATE,
-                                "state": KVM_STREAM_STATE_ERROR,
-                                "capabilities": self.capabilities(),
-                                "backend": self.driver.backend_id(),
-                                "requestId": req_id,
-                                "error": err.code,
-                                "message": err.message,
-                            }));
+                            let _ = out_tx.send(build_state_error_reply(
+                                KVM_STREAM_STATE_ERROR,
+                                self.capabilities(),
+                                &self.driver.backend_id(),
+                                req_id.as_deref(),
+                                err.code,
+                                &err.message,
+                            ));
                         }
                     }
                 }
             }
             KVM_MSG_STOP => {
-                let msg = self.video.stop_viewer(payload, caps).await;
-                if self.video.viewer_count().await == 0 {
-                    let _ = self.hid.release_all().await;
-                }
-                if *auth_rx.borrow() {
-                    let _ = out_tx.send(msg);
+                match self.video.stop_viewer(payload, caps).await {
+                    Ok((msg, remaining)) => {
+                        if remaining == 0 {
+                            let _ = self.hid.release_all().await;
+                        }
+                        if *auth_rx.borrow() {
+                            let _ = out_tx.send(msg);
+                        }
+                    }
+                    Err(err) => {
+                        if *auth_rx.borrow() {
+                            let _ = out_tx.send(build_state_error_reply(
+                                KVM_STREAM_STATE_ERROR,
+                                self.capabilities(),
+                                &self.driver.backend_id(),
+                                req_id.as_deref(),
+                                err.code,
+                                &err.message,
+                            ));
+                        }
+                    }
                 }
             }
             KVM_MSG_HID => {
-                if !self.is_kvm_enabled() {
+                if !probed.available {
+                    let diag = probed.diagnostic_error.clone().unwrap_or_else(|| {
+                        KvmError::new(KVM_ERROR_HID_UNAVAILABLE, "KVM HID is not available")
+                    });
                     let _ = out_tx.send(build_error_reply(
                         KVM_MSG_HID,
                         payload,
-                        KVM_ERROR_HID_UNAVAILABLE,
-                        "KVM HID is not available",
+                        diag.code,
+                        &diag.message,
                     ));
                     return;
                 }
                 self.video.record_input_activity();
-                let res = self.hid.handle_message(payload).await;
-                let reply = match res {
-                    Ok(()) => {
-                        let mut reply = payload.clone();
-                        if let Some(obj) = reply.as_object_mut() {
-                            obj.insert("type".to_string(), json!(KVM_MSG_HID));
-                            obj.insert("ok".to_string(), json!(true));
-                        }
-                        reply
+                let expected_gen = self.conn_gen.load(Ordering::Acquire);
+                let reply = match self
+                    .hid
+                    .enqueue_ws_message(expected_gen, payload.clone())
+                    .await
+                {
+                    Ok(Ok(event)) => build_hid_success_reply(&event, req_id.as_deref()),
+                    Ok(Err(err)) => {
+                        build_error_reply(KVM_MSG_HID, payload, err.code, &err.message)
                     }
-                    Err(err) => build_error_reply(KVM_MSG_HID, payload, err.code, &err.message),
+                    Err(_) => build_error_reply(
+                        KVM_MSG_HID,
+                        payload,
+                        KVM_ERROR_KVM_UNAVAILABLE,
+                        "HID worker unavailable",
+                    ),
                 };
                 if *auth_rx.borrow() {
                     let _ = out_tx.send(reply);
                 }
             }
             KVM_MSG_MSD => {
-                let probed = self.probed.read().map(|p| p.clone()).unwrap_or_default();
-                let action = payload
+                let raw_action = payload
                     .get("action")
                     .and_then(|v| v.as_str())
                     .unwrap_or(KVM_MSD_ACTION_STATUS);
                 let reply = if !probed.available {
-                    build_error_reply(
-                        KVM_MSG_MSD,
-                        payload,
-                        KVM_ERROR_KVM_UNAVAILABLE,
-                        "AIKVM backend is not available",
-                    )
+                    let diag = probed.diagnostic_error.clone().unwrap_or_else(|| {
+                        KvmError::new(KVM_ERROR_KVM_UNAVAILABLE, "AIKVM backend is not available")
+                    });
+                    build_error_reply(KVM_MSG_MSD, payload, diag.code, &diag.message)
                 } else {
                     match self.msd.handle_action(payload, &probed).await {
-                        Ok(result) => json!({
-                            "type": KVM_MSG_MSD,
-                            "action": action,
-                            "requestId": req_id,
-                            "ok": true,
-                            "result": result,
-                        }),
+                        Ok(result) => build_action_success_reply(
+                            KVM_MSG_MSD,
+                            raw_action,
+                            req_id.as_deref(),
+                            result,
+                        ),
                         Err(err) => build_error_reply(KVM_MSG_MSD, payload, err.code, &err.message),
                     }
                 };
@@ -423,27 +633,23 @@ impl KvmPlugin {
                 }
             }
             KVM_MSG_ATX => {
-                let probed = self.probed.read().map(|p| p.clone()).unwrap_or_default();
-                let action = payload
+                let raw_action = payload
                     .get("action")
                     .and_then(|v| v.as_str())
                     .unwrap_or(KVM_ATX_ACTION_STATUS);
                 let reply = if !probed.available {
-                    build_error_reply(
-                        KVM_MSG_ATX,
-                        payload,
-                        KVM_ERROR_KVM_UNAVAILABLE,
-                        "AIKVM backend is not available",
-                    )
+                    let diag = probed.diagnostic_error.clone().unwrap_or_else(|| {
+                        KvmError::new(KVM_ERROR_KVM_UNAVAILABLE, "AIKVM backend is not available")
+                    });
+                    build_error_reply(KVM_MSG_ATX, payload, diag.code, &diag.message)
                 } else {
                     match self.atx.handle_action(payload, &probed).await {
-                        Ok(result) => json!({
-                            "type": KVM_MSG_ATX,
-                            "action": action,
-                            "requestId": req_id,
-                            "ok": true,
-                            "result": result,
-                        }),
+                        Ok(result) => build_action_success_reply(
+                            KVM_MSG_ATX,
+                            raw_action,
+                            req_id.as_deref(),
+                            result,
+                        ),
                         Err(err) => build_error_reply(KVM_MSG_ATX, payload, err.code, &err.message),
                     }
                 };
@@ -460,12 +666,21 @@ impl KvmPlugin {
         tool: &str,
         args: &Map<String, Value>,
     ) -> ComputerUseResultPayload {
-        if !self.is_kvm_enabled() {
-            let _ = self.probe_capabilities().await;
+        let mut probed = self.probed.read().map(|p| p.clone()).unwrap_or_default();
+        let need_refresh = !probed.available
+            || (tool == KVM_OCU_TOOL_KVM_MSD && !probed.msd)
+            || (tool == KVM_OCU_TOOL_KVM_ATX && !probed.atx);
+        if need_refresh {
+            probed = self.probe_capabilities().await;
         }
-        let probed = self.probed.read().map(|p| p.clone()).unwrap_or_default();
         if !probed.available {
-            return ComputerUseResultPayload::failure(KVM_ERROR_KVM_UNAVAILABLE, false);
+            let diag = probed.diagnostic_error.clone().unwrap_or_else(|| {
+                KvmError::new(KVM_ERROR_KVM_UNAVAILABLE, "AIKVM backend is not available")
+            });
+            return ComputerUseResultPayload::failure(
+                format!("{}: {}", diag.code, diag.message),
+                false,
+            );
         }
 
         if tool == KVM_OCU_TOOL_KVM_MSD {
@@ -503,7 +718,12 @@ impl KvmPlugin {
         }
 
         if tool == KVM_OCU_TOOL_SCREENSHOT {
-            return match self.video.capture_snapshot_base64(Some(500)).await {
+            let max_age = if self.video.has_active_viewers() {
+                Some(500)
+            } else {
+                None
+            };
+            return match self.video.capture_snapshot_base64(max_age).await {
                 Ok(snap) => {
                     let mut items = vec![json!({
                         "type": "image",
@@ -560,6 +780,110 @@ impl KvmPlugin {
     }
 }
 
+fn validate_optional_request_id(payload: &Value) -> Result<Option<String>, KvmError> {
+    match payload.get("requestId") {
+        None => Ok(None),
+        Some(Value::String(s))
+            if !s.trim().is_empty() && s.len() <= KVM_LIMIT_MAX_REQUEST_ID_CHARS =>
+        {
+            Ok(Some(s.clone()))
+        }
+        Some(_) => Err(KvmError::new(KVM_ERROR_INVALID_REQUEST, "Invalid requestId")),
+    }
+}
+
+fn is_valid_hid_event_name(event: &str) -> bool {
+    matches!(
+        event,
+        KVM_HID_EVENT_MOUSE_MOVE_ABS
+            | KVM_HID_EVENT_MOUSE_MOVE
+            | KVM_HID_EVENT_MOUSE_BUTTON
+            | KVM_HID_EVENT_MOUSE_WHEEL
+            | KVM_HID_EVENT_KEY
+            | KVM_HID_EVENT_KEY_COMBO
+            | KVM_HID_EVENT_TYPE_TEXT
+            | KVM_HID_EVENT_RELEASE_ALL
+    )
+}
+
+fn is_valid_msd_action_name(action: &str) -> bool {
+    matches!(
+        action,
+        KVM_MSD_ACTION_STATUS
+            | KVM_MSD_ACTION_LIST
+            | KVM_MSD_ACTION_UPLOAD_URL
+            | KVM_MSD_ACTION_BIND
+            | KVM_MSD_ACTION_MOUNT
+            | KVM_MSD_ACTION_UNMOUNT
+            | KVM_MSD_ACTION_REMOVE
+    )
+}
+
+fn is_valid_atx_action_name(action: &str) -> bool {
+    matches!(
+        action,
+        KVM_ATX_ACTION_STATUS
+            | KVM_ATX_ACTION_POWER
+            | KVM_ATX_ACTION_POWER_LONG
+            | KVM_ATX_ACTION_RESET
+    )
+}
+
+fn build_state_error_reply(
+    state: &str,
+    capabilities: Vec<String>,
+    backend: &str,
+    req_id: Option<&str>,
+    code: &str,
+    message: &str,
+) -> Value {
+    let mut obj = Map::new();
+    obj.insert("type".to_string(), json!(KVM_MSG_STATE));
+    obj.insert("state".to_string(), json!(state));
+    obj.insert("capabilities".to_string(), json!(capabilities));
+    obj.insert("backend".to_string(), json!(backend));
+    obj.insert("error".to_string(), json!(code));
+    obj.insert(
+        "message".to_string(),
+        json!(message
+            .chars()
+            .take(KVM_LIMIT_MAX_ERROR_MESSAGE_CHARS)
+            .collect::<String>()),
+    );
+    if let Some(id) = req_id.filter(|s| !s.trim().is_empty()) {
+        obj.insert("requestId".to_string(), json!(id));
+    }
+    Value::Object(obj)
+}
+
+fn build_hid_success_reply(event: &str, req_id: Option<&str>) -> Value {
+    let mut obj = Map::new();
+    obj.insert("type".to_string(), json!(KVM_MSG_HID));
+    obj.insert("event".to_string(), json!(event));
+    obj.insert("ok".to_string(), json!(true));
+    if let Some(id) = req_id.filter(|s| !s.trim().is_empty()) {
+        obj.insert("requestId".to_string(), json!(id));
+    }
+    Value::Object(obj)
+}
+
+fn build_action_success_reply(
+    msg_type: &str,
+    action: &str,
+    req_id: Option<&str>,
+    result: Value,
+) -> Value {
+    let mut obj = Map::new();
+    obj.insert("type".to_string(), json!(msg_type));
+    obj.insert("action".to_string(), json!(action));
+    obj.insert("ok".to_string(), json!(true));
+    obj.insert("result".to_string(), result);
+    if let Some(id) = req_id.filter(|s| !s.trim().is_empty()) {
+        obj.insert("requestId".to_string(), json!(id));
+    }
+    Value::Object(obj)
+}
+
 fn build_error_reply(msg_type: &str, req: &Value, code: &str, message: &str) -> Value {
     let mut obj = Map::new();
     obj.insert("type".to_string(), json!(msg_type));
@@ -572,14 +896,31 @@ fn build_error_reply(msg_type: &str, req: &Value, code: &str, message: &str) -> 
             .take(KVM_LIMIT_MAX_ERROR_MESSAGE_CHARS)
             .collect::<String>()),
     );
-    if let Some(req_id) = req.get("requestId").and_then(|v| v.as_str()) {
+    if let Some(req_id) = req
+        .get("requestId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty() && s.len() <= KVM_LIMIT_MAX_REQUEST_ID_CHARS)
+    {
         obj.insert("requestId".to_string(), json!(req_id));
     }
     if let Some(action) = req.get("action").and_then(|v| v.as_str()) {
-        obj.insert("action".to_string(), json!(action));
+        let valid = match msg_type {
+            KVM_MSG_MSD => is_valid_msd_action_name(action),
+            KVM_MSG_ATX => is_valid_atx_action_name(action),
+            _ => false,
+        };
+        if valid {
+            obj.insert("action".to_string(), json!(action));
+        }
     }
-    if let Some(event) = req.get("event").and_then(|v| v.as_str()) {
-        obj.insert("event".to_string(), json!(event));
+    if msg_type == KVM_MSG_HID {
+        if let Some(event) = req
+            .get("event")
+            .and_then(|v| v.as_str())
+            .filter(|e| is_valid_hid_event_name(e))
+        {
+            obj.insert("event".to_string(), json!(event));
+        }
     }
     Value::Object(obj)
 }

@@ -336,36 +336,69 @@ export type KvmHidPayload =
     event: typeof KVM_HID_EVENT.RELEASE_ALL;
   };
 
-export type KvmHidMessage = KvmHidPayload & {
+export type KvmHidRequestMessage = KvmHidPayload & {
   type: typeof KVM_MSG.HID;
   requestId?: string;
-  ok?: boolean;
-  error?: KvmErrorCode;
-  message?: string;
 };
 
-export interface KvmMsdMessage {
+export interface KvmHidResponseMessage {
+  type: typeof KVM_MSG.HID;
+  event?: KvmHidEventType;
+  requestId?: string;
+  ok: boolean;
+  error?: KvmErrorCode;
+  message?: string;
+}
+
+export type KvmHidMessage = KvmHidRequestMessage | KvmHidResponseMessage;
+
+export interface KvmMsdRequestMessage {
   type: typeof KVM_MSG.MSD;
   action: KvmMsdAction;
   requestId?: string;
   image?: string;
   url?: string;
   mode?: KvmMsdDriveMode;
-  ok?: boolean;
+}
+
+export interface KvmMsdResponseMessage {
+  type: typeof KVM_MSG.MSD;
+  action?: KvmMsdAction;
+  requestId?: string;
+  image?: string;
+  mode?: KvmMsdDriveMode;
+  ok: boolean;
   result?: unknown;
   error?: KvmErrorCode;
   message?: string;
 }
 
-export interface KvmAtxMessage {
+export type KvmMsdMessage = KvmMsdRequestMessage | KvmMsdResponseMessage;
+
+export interface KvmAtxRequestMessage {
   type: typeof KVM_MSG.ATX;
   action: KvmAtxAction;
   requestId?: string;
-  ok?: boolean;
+}
+
+export interface KvmAtxResponseMessage {
+  type: typeof KVM_MSG.ATX;
+  action?: KvmAtxAction;
+  requestId?: string;
+  ok: boolean;
   result?: unknown;
   error?: KvmErrorCode;
   message?: string;
 }
+
+export type KvmAtxMessage = KvmAtxRequestMessage | KvmAtxResponseMessage;
+
+export type KvmOutboundMessage =
+  | KvmStateMessage
+  | KvmFrameMessage
+  | KvmHidResponseMessage
+  | KvmMsdResponseMessage
+  | KvmAtxResponseMessage;
 
 export type KvmValidationResult<T> = { ok: true; value: T } | { ok: false; error: string };
 
@@ -375,18 +408,34 @@ const VALID_STREAM_STATES = new Set<string>(Object.values(KVM_STREAM_STATE));
 const VALID_ERRORS = new Set<string>(Object.values(KVM_ERROR));
 const VALID_MOUSE_BUTTONS = new Set<string>(Object.values(KVM_MOUSE_BUTTON));
 const VALID_INPUT_STATES = new Set<string>(Object.values(KVM_INPUT_STATE));
+const VALID_HID_EVENTS = new Set<string>(Object.values(KVM_HID_EVENT));
 const VALID_MSD_ACTIONS = new Set<string>(Object.values(KVM_MSD_ACTION));
 const VALID_MSD_DRIVE_MODES = new Set<string>(Object.values(KVM_MSD_DRIVE_MODE));
 const VALID_MSD_SCHEMES = new Set<string>(KVM_MSD_ALLOWED_URL_SCHEMES);
 const VALID_ATX_ACTIONS = new Set<string>(Object.values(KVM_ATX_ACTION));
 const STRICT_BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
+const UTF8_ENCODER = new TextEncoder();
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function utf8Bytes(value: string): number {
-  return Buffer.byteLength(value, 'utf8');
+  return UTF8_ENCODER.encode(value).length;
+}
+
+function decodedBase64Bytes(b64: string): number {
+  let padding = 0;
+  if (b64.endsWith('==')) padding = 2;
+  else if (b64.endsWith('=')) padding = 1;
+  return (b64.length * 3) / 4 - padding;
+}
+
+function isValidImageDimension(value: unknown): value is number {
+  return typeof value === 'number'
+    && Number.isInteger(value)
+    && value >= 1
+    && value <= KVM_LIMITS.MAX_IMAGE_DIMENSION;
 }
 
 function isNonEmptyBoundedString(value: unknown, maxLen: number): value is string {
@@ -546,7 +595,7 @@ export function validateKvmHidPayload(raw: unknown): KvmValidationResult<KvmHidP
   }
 }
 
-export function validateKvmMsdPayload(raw: unknown): KvmValidationResult<KvmMsdMessage> {
+export function validateKvmMsdPayload(raw: unknown): KvmValidationResult<KvmMsdRequestMessage> {
   if (!isRecord(raw)) return { ok: false, error: 'not_object' };
   if (raw.type !== KVM_MSG.MSD) return { ok: false, error: 'invalid_type' };
   if (!isOptionalRequestId(raw.requestId)) return { ok: false, error: 'invalid_requestId' };
@@ -591,7 +640,7 @@ export function validateKvmMsdPayload(raw: unknown): KvmValidationResult<KvmMsdM
   };
 }
 
-export function validateKvmAtxPayload(raw: unknown): KvmValidationResult<KvmAtxMessage> {
+export function validateKvmAtxPayload(raw: unknown): KvmValidationResult<KvmAtxRequestMessage> {
   if (!isRecord(raw)) return { ok: false, error: 'not_object' };
   if (raw.type !== KVM_MSG.ATX) return { ok: false, error: 'invalid_type' };
   if (!isOptionalRequestId(raw.requestId)) return { ok: false, error: 'invalid_requestId' };
@@ -610,7 +659,9 @@ export function validateKvmAtxPayload(raw: unknown): KvmValidationResult<KvmAtxM
 
 export function validateKvmInboundMessage(
   raw: unknown,
-): KvmValidationResult<KvmStartMessage | KvmStopMessage | KvmHidMessage | KvmMsdMessage | KvmAtxMessage> {
+): KvmValidationResult<
+  KvmStartMessage | KvmStopMessage | KvmHidRequestMessage | KvmMsdRequestMessage | KvmAtxRequestMessage
+> {
   if (!isRecord(raw)) return { ok: false, error: 'not_object' };
   if (typeof raw.type !== 'string' || !KVM_INBOUND_MESSAGE_TYPES.has(raw.type)) {
     return { ok: false, error: 'invalid_type' };
@@ -687,9 +738,38 @@ export function validateKvmInboundMessage(
   }
 }
 
+function validateResponseCommon(
+  raw: Record<string, unknown>,
+): KvmValidationResult<{ ok: boolean; error?: KvmErrorCode; message?: string }> {
+  if (typeof raw.ok !== 'boolean') return { ok: false, error: 'invalid_ok' };
+  if (raw.error !== undefined && (typeof raw.error !== 'string' || !VALID_ERRORS.has(raw.error))) {
+    return { ok: false, error: 'invalid_error' };
+  }
+  if (raw.ok && raw.error !== undefined) {
+    return { ok: false, error: 'success_forbids_error' };
+  }
+  if (!raw.ok && raw.error === undefined) {
+    return { ok: false, error: 'failure_requires_error' };
+  }
+  if (
+    raw.message !== undefined
+    && (typeof raw.message !== 'string' || raw.message.length > KVM_LIMITS.MAX_ERROR_MESSAGE_CHARS)
+  ) {
+    return { ok: false, error: 'invalid_message' };
+  }
+  return {
+    ok: true,
+    value: {
+      ok: raw.ok,
+      ...(raw.error !== undefined ? { error: raw.error as KvmErrorCode } : {}),
+      ...(raw.message !== undefined ? { message: raw.message as string } : {}),
+    },
+  };
+}
+
 export function validateKvmOutboundMessage(
   raw: unknown,
-): KvmValidationResult<KvmStateMessage | KvmFrameMessage | KvmHidMessage | KvmMsdMessage | KvmAtxMessage> {
+): KvmValidationResult<KvmOutboundMessage> {
   if (!isRecord(raw)) return { ok: false, error: 'not_object' };
   if (typeof raw.type !== 'string' || !KVM_OUTBOUND_MESSAGE_TYPES.has(raw.type)) {
     return { ok: false, error: 'invalid_type' };
@@ -706,6 +786,27 @@ export function validateKvmOutboundMessage(
       }
       if (raw.backend !== undefined && !isKvmBackend(raw.backend)) {
         return { ok: false, error: 'invalid_backend' };
+      }
+      if (
+        raw.viewerCount !== undefined
+        && (typeof raw.viewerCount !== 'number' || !Number.isSafeInteger(raw.viewerCount) || raw.viewerCount < 0)
+      ) {
+        return { ok: false, error: 'invalid_viewerCount' };
+      }
+      if (raw.width !== undefined && !isValidImageDimension(raw.width)) {
+        return { ok: false, error: 'invalid_dimensions' };
+      }
+      if (raw.height !== undefined && !isValidImageDimension(raw.height)) {
+        return { ok: false, error: 'invalid_dimensions' };
+      }
+      if (
+        raw.fps !== undefined
+        && (typeof raw.fps !== 'number'
+          || !Number.isInteger(raw.fps)
+          || raw.fps < KVM_LIMITS.MIN_FPS
+          || raw.fps > KVM_LIMITS.MAX_FPS)
+      ) {
+        return { ok: false, error: 'invalid_fps' };
       }
       if (raw.error !== undefined && (typeof raw.error !== 'string' || !VALID_ERRORS.has(raw.error))) {
         return { ok: false, error: 'invalid_error' };
@@ -724,10 +825,10 @@ export function validateKvmOutboundMessage(
           capabilities: [...new Set(raw.capabilities)],
           ...(raw.backend !== undefined ? { backend: raw.backend } : {}),
           ...(raw.requestId !== undefined ? { requestId: raw.requestId } : {}),
-          ...(typeof raw.viewerCount === 'number' ? { viewerCount: raw.viewerCount } : {}),
-          ...(typeof raw.width === 'number' ? { width: raw.width } : {}),
-          ...(typeof raw.height === 'number' ? { height: raw.height } : {}),
-          ...(typeof raw.fps === 'number' ? { fps: raw.fps } : {}),
+          ...(raw.viewerCount !== undefined ? { viewerCount: raw.viewerCount as number } : {}),
+          ...(raw.width !== undefined ? { width: raw.width as number } : {}),
+          ...(raw.height !== undefined ? { height: raw.height as number } : {}),
+          ...(raw.fps !== undefined ? { fps: raw.fps as number } : {}),
           ...(raw.error !== undefined ? { error: raw.error as KvmErrorCode } : {}),
           ...(raw.message !== undefined ? { message: raw.message } : {}),
         },
@@ -741,6 +842,7 @@ export function validateKvmOutboundMessage(
         || raw.data.length > KVM_LIMITS.MAX_FRAME_BASE64_CHARS
         || raw.data.length % 4 !== 0
         || !STRICT_BASE64_PATTERN.test(raw.data)
+        || decodedBase64Bytes(raw.data) > KVM_LIMITS.MAX_FRAME_BYTES
       ) {
         return { ok: false, error: 'invalid_frame_data' };
       }
@@ -750,6 +852,21 @@ export function validateKvmOutboundMessage(
       if (typeof raw.timestampMs !== 'number' || !Number.isSafeInteger(raw.timestampMs) || raw.timestampMs < 0) {
         return { ok: false, error: 'invalid_timestampMs' };
       }
+      if (raw.width !== undefined && !isValidImageDimension(raw.width)) {
+        return { ok: false, error: 'invalid_dimensions' };
+      }
+      if (raw.height !== undefined && !isValidImageDimension(raw.height)) {
+        return { ok: false, error: 'invalid_dimensions' };
+      }
+      if (
+        raw.viewerId !== undefined
+        && !isNonEmptyBoundedString(raw.viewerId, KVM_LIMITS.MAX_VIEWER_SESSION_ID_CHARS)
+      ) {
+        return { ok: false, error: 'invalid_viewerId' };
+      }
+      if (raw.heartbeat !== undefined && typeof raw.heartbeat !== 'boolean') {
+        return { ok: false, error: 'invalid_heartbeat' };
+      }
       return {
         ok: true,
         value: {
@@ -758,62 +875,83 @@ export function validateKvmOutboundMessage(
           data: raw.data,
           seq: raw.seq,
           timestampMs: raw.timestampMs,
-          ...(typeof raw.width === 'number' ? { width: raw.width } : {}),
-          ...(typeof raw.height === 'number' ? { height: raw.height } : {}),
-          ...(typeof raw.viewerId === 'string' ? { viewerId: raw.viewerId } : {}),
-          ...(typeof raw.heartbeat === 'boolean' ? { heartbeat: raw.heartbeat } : {}),
+          ...(raw.width !== undefined ? { width: raw.width as number } : {}),
+          ...(raw.height !== undefined ? { height: raw.height as number } : {}),
+          ...(raw.viewerId !== undefined ? { viewerId: raw.viewerId as string } : {}),
+          ...(raw.heartbeat !== undefined ? { heartbeat: raw.heartbeat as boolean } : {}),
         },
       };
     }
     case KVM_MSG.HID: {
-      const hid = validateKvmHidPayload(raw);
-      if (!hid.ok) return hid;
-      if (typeof raw.ok !== 'boolean') return { ok: false, error: 'invalid_ok' };
+      const common = validateResponseCommon(raw);
+      if (!common.ok) return common;
+      if (raw.event !== undefined) {
+        if (typeof raw.event !== 'string' || !VALID_HID_EVENTS.has(raw.event)) {
+          return { ok: false, error: 'invalid_hid_event' };
+        }
+      } else if (common.value.ok) {
+        return { ok: false, error: 'invalid_hid_event' };
+      }
       return {
         ok: true,
         value: {
           type: KVM_MSG.HID,
-          ...hid.value,
-          ok: raw.ok,
+          ...(raw.event !== undefined ? { event: raw.event as KvmHidEventType } : {}),
+          ...common.value,
           ...(raw.requestId !== undefined ? { requestId: raw.requestId } : {}),
-          ...(typeof raw.error === 'string' && VALID_ERRORS.has(raw.error)
-            ? { error: raw.error as KvmErrorCode }
-            : {}),
-          ...(typeof raw.message === 'string' ? { message: raw.message } : {}),
         },
       };
     }
     case KVM_MSG.MSD: {
-      const msd = validateKvmMsdPayload(raw);
-      if (!msd.ok) return msd;
-      if (typeof raw.ok !== 'boolean') return { ok: false, error: 'invalid_ok' };
+      const common = validateResponseCommon(raw);
+      if (!common.ok) return common;
+      if (raw.action !== undefined) {
+        if (typeof raw.action !== 'string' || !VALID_MSD_ACTIONS.has(raw.action)) {
+          return { ok: false, error: 'invalid_msd_action' };
+        }
+      } else if (common.value.ok) {
+        return { ok: false, error: 'invalid_msd_action' };
+      }
+      if (raw.image !== undefined && !isValidKvmMsdImageName(raw.image)) {
+        return { ok: false, error: 'invalid_msd_image' };
+      }
+      if (
+        raw.mode !== undefined
+        && (typeof raw.mode !== 'string' || !VALID_MSD_DRIVE_MODES.has(raw.mode))
+      ) {
+        return { ok: false, error: 'invalid_msd_mode' };
+      }
       return {
         ok: true,
         value: {
-          ...msd.value,
-          ok: raw.ok,
+          type: KVM_MSG.MSD,
+          ...(raw.action !== undefined ? { action: raw.action as KvmMsdAction } : {}),
+          ...common.value,
+          ...(raw.requestId !== undefined ? { requestId: raw.requestId } : {}),
+          ...(raw.image !== undefined ? { image: raw.image as string } : {}),
+          ...(raw.mode !== undefined ? { mode: raw.mode as KvmMsdDriveMode } : {}),
           ...(raw.result !== undefined ? { result: raw.result } : {}),
-          ...(typeof raw.error === 'string' && VALID_ERRORS.has(raw.error)
-            ? { error: raw.error as KvmErrorCode }
-            : {}),
-          ...(typeof raw.message === 'string' ? { message: raw.message } : {}),
         },
       };
     }
     case KVM_MSG.ATX: {
-      const atx = validateKvmAtxPayload(raw);
-      if (!atx.ok) return atx;
-      if (typeof raw.ok !== 'boolean') return { ok: false, error: 'invalid_ok' };
+      const common = validateResponseCommon(raw);
+      if (!common.ok) return common;
+      if (raw.action !== undefined) {
+        if (typeof raw.action !== 'string' || !VALID_ATX_ACTIONS.has(raw.action)) {
+          return { ok: false, error: 'invalid_atx_action' };
+        }
+      } else if (common.value.ok) {
+        return { ok: false, error: 'invalid_atx_action' };
+      }
       return {
         ok: true,
         value: {
-          ...atx.value,
-          ok: raw.ok,
+          type: KVM_MSG.ATX,
+          ...(raw.action !== undefined ? { action: raw.action as KvmAtxAction } : {}),
+          ...common.value,
+          ...(raw.requestId !== undefined ? { requestId: raw.requestId } : {}),
           ...(raw.result !== undefined ? { result: raw.result } : {}),
-          ...(typeof raw.error === 'string' && VALID_ERRORS.has(raw.error)
-            ? { error: raw.error as KvmErrorCode }
-            : {}),
-          ...(typeof raw.message === 'string' ? { message: raw.message } : {}),
         },
       };
     }

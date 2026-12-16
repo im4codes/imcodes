@@ -215,6 +215,102 @@ describe('shared/kvm protocol contract', () => {
       ok: false,
       error: KVM_ERROR.MSD_UNAVAILABLE_NON_OTG,
     })).toMatchObject({ ok: true });
+
+    // Rust Edge acks omit inbound url/image/text and omit requestId when None
+    for (const ack of [
+      { type: KVM_MSG.MSD, action: KVM_MSD_ACTION.BIND, ok: true, result: { written: true }, requestId: 'm1' },
+      { type: KVM_MSG.MSD, action: KVM_MSD_ACTION.UPLOAD_URL, ok: true, result: { written: true } },
+      { type: KVM_MSG.MSD, action: KVM_MSD_ACTION.REMOVE, ok: true, result: { removed: true }, requestId: 'm2' },
+      { type: KVM_MSG.HID, event: KVM_HID_EVENT.KEY, ok: true, requestId: 'h1' },
+      { type: KVM_MSG.HID, event: KVM_HID_EVENT.TYPE_TEXT, ok: true },
+      { type: KVM_MSG.HID, event: KVM_HID_EVENT.KEY, ok: false, error: KVM_ERROR.HID_UNAVAILABLE, message: 'HID unavailable' },
+      { type: KVM_MSG.ATX, action: KVM_ATX_ACTION.POWER, ok: true, result: { clicked: true } },
+      { type: KVM_MSG.ATX, action: KVM_ATX_ACTION.RESET, ok: false, error: KVM_ERROR.ATX_UNAVAILABLE, message: 'ATX disabled' },
+      { type: KVM_MSG.STATE, state: 'unavailable', capabilities: [], backend: KVM_BACKEND.JETKVM, error: KVM_ERROR.DRIVER_NOT_IMPLEMENTED, message: 'not implemented' },
+    ]) {
+      expect(validateKvmOutboundMessage(ack), JSON.stringify(ack)).toMatchObject({ ok: true });
+    }
+
+    // Reject null requestId and boundary violations on frame / state
+    expect(validateKvmOutboundMessage({
+      type: KVM_MSG.ATX,
+      action: KVM_ATX_ACTION.POWER,
+      ok: true,
+      requestId: null,
+    })).toMatchObject({ ok: false, error: 'invalid_requestId' });
+
+    // Exact 4 MiB padded base64 (5,592,408 chars ending with == -> 4,194,304 bytes) passes
+    const exactMaxB64 = `${'A'.repeat(KVM_LIMITS.MAX_FRAME_BASE64_CHARS - 2)}==`;
+    expect(validateKvmOutboundMessage({
+      type: KVM_MSG.FRAME,
+      mimeType: 'image/jpeg',
+      data: exactMaxB64,
+      seq: 1,
+      timestampMs: 1_700_000_000_000,
+      width: KVM_LIMITS.MAX_IMAGE_DIMENSION,
+      height: KVM_LIMITS.MAX_IMAGE_DIMENSION,
+      viewerId: 'viewer-1',
+    })).toMatchObject({ ok: true });
+
+    // 5,592,408 unpadded base64 chars decode to 4,194,306 bytes (> 4 MiB) -> rejected
+    expect(validateKvmOutboundMessage({
+      type: KVM_MSG.FRAME,
+      mimeType: 'image/jpeg',
+      data: 'A'.repeat(KVM_LIMITS.MAX_FRAME_BASE64_CHARS),
+      seq: 1,
+      timestampMs: 1_700_000_000_000,
+    })).toMatchObject({ ok: false, error: 'invalid_frame_data' });
+
+    expect(validateKvmOutboundMessage({
+      type: KVM_MSG.FRAME,
+      mimeType: 'image/jpeg',
+      data: Buffer.from('jpeg-bytes').toString('base64'),
+      seq: 1,
+      timestampMs: 1_700_000_000_000,
+      width: KVM_LIMITS.MAX_IMAGE_DIMENSION + 1,
+      height: 720,
+    })).toMatchObject({ ok: false, error: 'invalid_dimensions' });
+
+    expect(validateKvmOutboundMessage({
+      type: KVM_MSG.FRAME,
+      mimeType: 'image/jpeg',
+      data: Buffer.from('jpeg-bytes').toString('base64'),
+      seq: 1,
+      timestampMs: 1_700_000_000_000,
+      viewerId: '',
+    })).toMatchObject({ ok: false, error: 'invalid_viewerId' });
+
+    expect(validateKvmOutboundMessage({
+      type: KVM_MSG.STATE,
+      state: KVM_STREAM_STATE.STREAMING,
+      capabilities: [KVM_CAPABILITY.AIKVM],
+      fps: KVM_LIMITS.MAX_FPS + 1,
+    })).toMatchObject({ ok: false, error: 'invalid_fps' });
+  });
+
+  it('works in browser environments without Node Buffer global', () => {
+    const savedBuffer = globalThis.Buffer;
+    const sampleB64 = savedBuffer.from('jpeg-bytes').toString('base64');
+    // Simulate pure browser runtime where globalThis.Buffer is absent
+    // @ts-expect-error intentionally testing absent Node Buffer global
+    delete globalThis.Buffer;
+    try {
+      expect(validateKvmInboundMessage({
+        type: KVM_MSG.HID,
+        event: KVM_HID_EVENT.TYPE_TEXT,
+        text: '你好世界 AIKVM',
+      })).toMatchObject({ ok: true });
+      expect(isValidKvmMsdImageUrl('https://mirror.example.com/系统.iso')).toBe(true);
+      expect(validateKvmOutboundMessage({
+        type: KVM_MSG.FRAME,
+        mimeType: 'image/jpeg',
+        data: sampleB64,
+        seq: 1,
+        timestampMs: 1_700_000_000_000,
+      })).toMatchObject({ ok: true });
+    } finally {
+      globalThis.Buffer = savedBuffer;
+    }
   });
 
   it('keeps Rust crates/imcodes-edge/src/kvm/mod.rs constants aligned with shared/kvm.ts', () => {
@@ -225,7 +321,7 @@ describe('shared/kvm protocol contract', () => {
       strConsts.set(m[1]!, m[2]!);
     }
     const intConsts = new Map<string, number>();
-    for (const m of modRs.matchAll(/pub\s+const\s+([A-Z0-9_]+)\s*:\s*(?:usize|u64|i32|i64)\s*=\s*([0-9_*-]+)\s*;/g)) {
+    for (const m of modRs.matchAll(/pub\s+const\s+([A-Z0-9_]+)\s*:\s*(?:usize|u32|u64|i32|i64)\s*=\s*([0-9_*-]+)\s*;/g)) {
       const raw = m[2]!.replaceAll('_', '');
       if (/^-?\d+$/.test(raw)) intConsts.set(m[1]!, Number(raw));
     }
@@ -259,5 +355,8 @@ describe('shared/kvm protocol contract', () => {
     expect(strConsts.get('KVM_ERROR_DRIVER_NOT_IMPLEMENTED')).toBe(KVM_ERROR.DRIVER_NOT_IMPLEMENTED);
     expect(intConsts.get('KVM_LIMIT_HID_ABS_MIN')).toBe(KVM_LIMITS.HID_ABS_MIN);
     expect(intConsts.get('KVM_LIMIT_HID_ABS_MAX')).toBe(KVM_LIMITS.HID_ABS_MAX);
+    expect(intConsts.get('KVM_LIMIT_MAX_REQUEST_ID_CHARS')).toBe(KVM_LIMITS.MAX_REQUEST_ID_CHARS);
+    expect(intConsts.get('KVM_LIMIT_MAX_VIEWER_SESSION_ID_CHARS')).toBe(KVM_LIMITS.MAX_VIEWER_SESSION_ID_CHARS);
+    expect(intConsts.get('KVM_LIMIT_MAX_IMAGE_DIMENSION')).toBe(KVM_LIMITS.MAX_IMAGE_DIMENSION);
   });
 });

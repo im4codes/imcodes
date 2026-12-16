@@ -486,6 +486,7 @@ async fn mock_onekvm_probe_cookie_auth_stream_dedup_hid_release_msd_and_atx() {
     let (auth_tx, auth_rx) = watch::channel(true);
 
     // Start video stream (high fps so all non-duplicate frames emit quickly)
+    let frame_queue = plugin.frame_queue();
     assert!(plugin.dispatch_command(
         KVM_MSG_START,
         &json!({ "type": KVM_MSG_START, "viewerId": "v1", "requestId": "req-start", "fps": 30 }),
@@ -496,20 +497,28 @@ async fn mock_onekvm_probe_cookie_auth_stream_dedup_hid_release_msd_and_atx() {
     let mut received_frames = Vec::new();
     let mut got_streaming_state = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < deadline && received_frames.len() < 2 {
-        if let Ok(Some(msg)) = timeout(Duration::from_millis(400), out_rx.recv()).await {
-            match msg.get("type").and_then(|v| v.as_str()) {
-                Some(KVM_MSG_STATE) => {
-                    if msg.get("state").and_then(|v| v.as_str()) == Some(KVM_STREAM_STATE_STREAMING)
+    while tokio::time::Instant::now() < deadline && (!got_streaming_state || received_frames.len() < 2) {
+        tokio::select! {
+            msg_opt = async {
+                if !got_streaming_state {
+                    timeout(Duration::from_millis(400), out_rx.recv()).await.ok().flatten()
+                } else {
+                    std::future::pending().await
+                }
+            } => {
+                if let Some(msg) = msg_opt {
+                    if msg.get("type").and_then(|v| v.as_str()) == Some(KVM_MSG_STATE)
+                        && msg.get("state").and_then(|v| v.as_str()) == Some(KVM_STREAM_STATE_STREAMING)
                     {
                         assert_eq!(msg.get("backend").and_then(|v| v.as_str()), Some("onekvm"));
                         got_streaming_state = true;
                     }
                 }
-                Some(KVM_MSG_FRAME) => {
-                    received_frames.push(msg);
+            }
+            frame_opt = frame_queue.pop() => {
+                if let Some(frame) = frame_opt {
+                    received_frames.push(frame.into_ws_value());
                 }
-                _ => {}
             }
         }
     }
@@ -877,4 +886,817 @@ async fn pre_auth_ws_rejects_kvm_privileged_commands() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(out_rx.try_recv().is_err());
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn outbound_acks_omit_null_request_id_and_invalid_stop_preserves_other_viewers() {
+    let snap = minimal_jpeg_with_dimensions(1280, 720);
+    let state = Arc::new(StdMutex::new(MockKvmServerState {
+        atx_enabled: true,
+        ..Default::default()
+    }));
+    let (base_url, server_handle) = start_mock_kvmd_server(state, vec![snap]).await;
+    let plugin = Arc::new(KvmPlugin::from_config(KvmConfig::with_explicit_url(base_url)));
+    assert!(plugin.probe_capabilities().await.available);
+
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    let (_auth_tx, auth_rx) = watch::channel(true);
+
+    // 1. Commands WITHOUT requestId must omit requestId completely (never requestId: null)
+    //    and HID/MSD acks must not echo url/text.
+    plugin.dispatch_command(
+        KVM_MSG_HID,
+        &json!({ "type": KVM_MSG_HID, "event": KVM_HID_EVENT_TYPE_TEXT, "text": "secret-password" }),
+        &out_tx,
+        &auth_rx,
+    );
+    let hid_ack = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(hid_ack["type"], json!(KVM_MSG_HID));
+    assert_eq!(hid_ack["ok"], json!(true));
+    assert!(hid_ack.get("requestId").is_none(), "unexpected null requestId: {hid_ack}");
+    assert!(hid_ack.get("text").is_none(), "HID ack echoed secret text: {hid_ack}");
+
+    plugin.dispatch_command(
+        KVM_MSG_MSD,
+        &json!({ "type": KVM_MSG_MSD, "action": KVM_MSD_ACTION_BIND, "url": "https://mirror.example.com/os.iso" }),
+        &out_tx,
+        &auth_rx,
+    );
+    let msd_ack = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(msd_ack["type"], json!(KVM_MSG_MSD));
+    assert_eq!(msd_ack["action"], json!(KVM_MSD_ACTION_BIND));
+    assert_eq!(msd_ack["ok"], json!(true));
+    assert!(msd_ack.get("requestId").is_none());
+    assert!(msd_ack.get("url").is_none());
+
+    plugin.dispatch_command(
+        KVM_MSG_ATX,
+        &json!({ "type": KVM_MSG_ATX, "action": KVM_ATX_ACTION_POWER }),
+        &out_tx,
+        &auth_rx,
+    );
+    let atx_ack = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(atx_ack["type"], json!(KVM_MSG_ATX));
+    assert_eq!(atx_ack["ok"], json!(true));
+    assert!(atx_ack.get("requestId").is_none());
+
+    // 2. Two viewers active; invalid kvm.stop (empty/missing viewerId) rejects without dropping viewers.
+    plugin.dispatch_command(
+        KVM_MSG_START,
+        &json!({ "type": KVM_MSG_START, "viewerId": "v1" }),
+        &out_tx,
+        &auth_rx,
+    );
+    let _ = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+    plugin.dispatch_command(
+        KVM_MSG_START,
+        &json!({ "type": KVM_MSG_START, "viewerId": "v2" }),
+        &out_tx,
+        &auth_rx,
+    );
+    let _ = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(plugin.video.viewer_count().await, 2);
+
+    plugin.dispatch_command(
+        KVM_MSG_STOP,
+        &json!({ "type": KVM_MSG_STOP, "viewerId": "   " }),
+        &out_tx,
+        &auth_rx,
+    );
+    let stop_err = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(stop_err["type"], json!(KVM_MSG_STATE));
+    assert_eq!(stop_err["state"], json!(KVM_STREAM_STATE_ERROR));
+    assert_eq!(stop_err["error"], json!(KVM_ERROR_INVALID_REQUEST));
+    assert!(stop_err.get("requestId").is_none());
+    assert_eq!(plugin.video.viewer_count().await, 2);
+
+    plugin.on_disconnected().await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn dynamic_reprobe_updates_msd_on_same_connection_and_unimplemented_surfaces_diagnostics() {
+    // 1. Empty MSD result must NOT report MSD as available
+    assert_eq!(
+        super::kvmd_driver::classify_msd_probe_response(&json!({ "ok": true, "result": {} })),
+        (false, false)
+    );
+
+    // 2. Dynamic MSD hardware toggle on same authenticated connection
+    let state = Arc::new(StdMutex::new(MockKvmServerState {
+        msd_non_otg: true,
+        ..Default::default()
+    }));
+    let (base_url, server_handle) = start_mock_kvmd_server(Arc::clone(&state), vec![]).await;
+    let plugin = Arc::new(KvmPlugin::from_config(KvmConfig::with_explicit_url(base_url)));
+    plugin.set_probe_interval_for_test(Duration::from_millis(40));
+
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    let (_auth_tx, auth_rx) = watch::channel(true);
+    let mut cap_rx = plugin.capability_watch();
+    plugin.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+    let init_state = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(init_state["state"], json!(KVM_STREAM_STATE_IDLE));
+    assert!(!plugin.capabilities().contains(&KVM_CAPABILITY_MSD.to_string()));
+
+    // Toggle mock device from non-OTG to OTG MSD on the same connection
+    state.lock().unwrap().msd_non_otg = false;
+    timeout(Duration::from_secs(2), async {
+        loop {
+            cap_rx.changed().await.unwrap();
+            if plugin.capabilities().contains(&KVM_CAPABILITY_MSD.to_string()) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("dynamic reprobe should advertise kvm.msd.v1 without reconnect");
+
+    plugin.dispatch_command(
+        KVM_MSG_MSD,
+        &json!({ "type": KVM_MSG_MSD, "requestId": "msd-dyn-1", "action": KVM_MSD_ACTION_MOUNT, "image": "ubuntu.iso", "mode": KVM_MSD_MODE_CDROM }),
+        &out_tx,
+        &auth_rx,
+    );
+    let mount_reply = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(mount_reply["ok"], json!(true), "mount failed: {mount_reply}");
+    plugin.on_disconnected().await;
+    server_handle.abort();
+
+    // 3. Unimplemented driver diagnostics propagate through ALL plugin WS + OCU entrypoints
+    let mut jet_cfg = KvmConfig::with_explicit_url("http://127.0.0.1:8080");
+    jet_cfg.driver = KVM_BACKEND_JETKVM.to_string();
+    let jet_plugin = Arc::new(KvmPlugin::from_config(jet_cfg));
+
+    let (jtx, mut jrx) = mpsc::unbounded_channel::<Value>();
+    let (_jauth_tx, jauth_rx) = watch::channel(true);
+    for (msg_type, payload) in [
+        (KVM_MSG_START, json!({ "type": KVM_MSG_START, "viewerId": "v1" })),
+        (KVM_MSG_HID, json!({ "type": KVM_MSG_HID, "event": KVM_HID_EVENT_KEY, "key": "Enter", "state": "click" })),
+        (KVM_MSG_MSD, json!({ "type": KVM_MSG_MSD, "action": KVM_MSD_ACTION_STATUS })),
+        (KVM_MSG_ATX, json!({ "type": KVM_MSG_ATX, "action": KVM_ATX_ACTION_STATUS })),
+    ] {
+        jet_plugin.dispatch_command(msg_type, &payload, &jtx, &jauth_rx);
+        let reply = timeout(Duration::from_secs(2), jrx.recv()).await.unwrap().unwrap();
+        assert_eq!(reply["error"], json!(KVM_ERROR_DRIVER_NOT_IMPLEMENTED), "{msg_type}: {reply}");
+    }
+
+    let mut mgr = ComputerUseManager::new().with_kvm_plugin(Arc::clone(&jet_plugin));
+    mgr.test_force_missing_desktop_ocu = true;
+    let mgr = Arc::new(mgr);
+    assert!(jet_plugin.probe_capabilities().await.diagnostic_error.is_some());
+    for (idx, tool) in [
+        KVM_OCU_TOOL_SCREENSHOT,
+        "click",
+        KVM_OCU_TOOL_KVM_MSD,
+        KVM_OCU_TOOL_KVM_ATX,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        mgr.dispatch(
+            json!({ "type": COMPUTER_USE_MSG, "correlationId": format!("jet-ocu-{idx}"), "tool": tool, "arguments": {} }),
+            jtx.clone(),
+            jauth_rx.clone(),
+        )
+        .await;
+        let res = timeout(Duration::from_secs(2), jrx.recv()).await.unwrap().unwrap();
+        assert_eq!(res["ok"], json!(false));
+        assert!(
+            res["error"].as_str().unwrap_or("").contains(KVM_ERROR_DRIVER_NOT_IMPLEMENTED),
+            "{tool}: {res}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn snapshot_fallback_first_frame_timeout_eof_recovery_and_slow_queue_bounds() {
+    use super::driver::{KvmCapturedFrame, KvmDriver, KvmHidCommand, KvmMsdRequest, KvmProbeResult};
+    use futures_util::future::BoxFuture;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct SyntheticVideoDriver {
+        stream_mode: Arc<StdMutex<&'static str>>,
+        snap_ok: Arc<AtomicBool>,
+        snap_calls: Arc<AtomicUsize>,
+        frames: Vec<Vec<u8>>,
+    }
+
+    impl KvmDriver for SyntheticVideoDriver {
+        fn driver_id(&self) -> &'static str { "synthetic" }
+        fn backend_id(&self) -> String { "kvmd".to_string() }
+        fn has_explicit_configuration(&self) -> bool { true }
+        fn probe(&self) -> BoxFuture<'_, KvmProbeResult> {
+            Box::pin(async {
+                KvmProbeResult {
+                    available: true,
+                    backend: Some("kvmd".to_string()),
+                    video_mjpeg: true,
+                    hid: true,
+                    ..Default::default()
+                }
+            })
+        }
+        fn snapshot(&self) -> BoxFuture<'_, Result<KvmCapturedFrame, KvmError>> {
+            let ok = self.snap_ok.load(Ordering::Acquire);
+            let calls = self.snap_calls.fetch_add(1, Ordering::AcqRel);
+            let f = self.frames[calls % self.frames.len()].clone();
+            Box::pin(async move {
+                if !ok {
+                    return Err(KvmError::new(KVM_ERROR_STREAMER_UNAVAILABLE, "snap down"));
+                }
+                Ok(KvmCapturedFrame { jpeg_bytes: f, width: Some(640), height: Some(480) })
+            })
+        }
+        fn start_stream(
+            &self,
+            frame_tx: mpsc::Sender<Result<KvmCapturedFrame, KvmError>>,
+            mut stop_rx: watch::Receiver<bool>,
+        ) -> BoxFuture<'_, Result<(), KvmError>> {
+            let mode = *self.stream_mode.lock().unwrap();
+            let frames = self.frames.clone();
+            Box::pin(async move {
+                match mode {
+                    "404" => Err(KvmError::new(KVM_ERROR_STREAMER_UNAVAILABLE, "stream 404")),
+                    "hang" => {
+                        let _ = stop_rx.changed().await;
+                        Ok(())
+                    }
+                    "eof" => Ok(()),
+                    _ => {
+                        for f in frames {
+                            if *stop_rx.borrow() {
+                                break;
+                            }
+                            let _ = frame_tx.send(Ok(KvmCapturedFrame {
+                                jpeg_bytes: f,
+                                width: Some(640),
+                                height: Some(480),
+                            })).await;
+                            tokio::time::sleep(Duration::from_millis(36)).await;
+                        }
+                        Ok(())
+                    }
+                }
+            })
+        }
+        fn send_hid(&self, _cmd: KvmHidCommand) -> BoxFuture<'_, Result<(), KvmError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn msd(&self, _req: KvmMsdRequest) -> BoxFuture<'_, Result<Value, KvmError>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn atx(&self, _action: String) -> BoxFuture<'_, Result<Value, KvmError>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+    }
+
+    let frames: Vec<Vec<u8>> = (1..=16u16)
+        .map(|i| minimal_jpeg_with_dimensions(640 + i, 480))
+        .collect();
+    let stream_mode = Arc::new(StdMutex::new("404"));
+    let snap_ok = Arc::new(AtomicBool::new(true));
+    let snap_calls = Arc::new(AtomicUsize::new(0));
+    let drv = Arc::new(SyntheticVideoDriver {
+        stream_mode: Arc::clone(&stream_mode),
+        snap_ok: Arc::clone(&snap_ok),
+        snap_calls: Arc::clone(&snap_calls),
+        frames,
+    });
+    let plugin = Arc::new(KvmPlugin::from_driver(drv));
+    plugin.video.set_stream_timings_for_test(
+        Duration::from_millis(60),
+        Duration::from_millis(120),
+        Duration::from_millis(240),
+    );
+    assert!(plugin.probe_capabilities().await.available);
+
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    let (_auth_tx, auth_rx) = watch::channel(true);
+
+    // 1. Stream 404 -> falls back to snapshot and delivers frames
+    let q = plugin.frame_queue();
+    plugin.dispatch_command(
+        KVM_MSG_START,
+        &json!({ "type": KVM_MSG_START, "viewerId": "v-snap", "fps": 30 }),
+        &out_tx,
+        &auth_rx,
+    );
+    let _ = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+    let snap_frame = timeout(Duration::from_secs(2), q.pop()).await.unwrap().unwrap();
+    assert_eq!(snap_frame.seq, 1);
+
+    // Stop and verify ZERO extra snapshots occur after stop
+    plugin.dispatch_command(
+        KVM_MSG_STOP,
+        &json!({ "type": KVM_MSG_STOP, "viewerId": "v-snap" }),
+        &out_tx,
+        &auth_rx,
+    );
+    let _ = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+    let calls_at_stop = snap_calls.load(Ordering::Acquire);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(snap_calls.load(Ordering::Acquire), calls_at_stop);
+    assert_eq!(q.len(), 0);
+
+    // 2. Stream hangs before first frame -> first_frame_timeout cancels and falls back to snapshot
+    *stream_mode.lock().unwrap() = "hang";
+    plugin.dispatch_command(
+        KVM_MSG_START,
+        &json!({ "type": KVM_MSG_START, "viewerId": "v-hang", "fps": 30 }),
+        &out_tx,
+        &auth_rx,
+    );
+    let _ = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+    let hang_fallback_frame = timeout(Duration::from_secs(2), q.pop()).await.unwrap().unwrap();
+    assert!(hang_fallback_frame.seq >= 2);
+    plugin.stop_viewer_for_test_or_all().await;
+
+    // 3. Burst under paused/slow consumer: queue stays bounded at 2, drops oldest, seq jumps on resume!
+    *stream_mode.lock().unwrap() = "burst";
+    snap_ok.store(false, Ordering::Release);
+    plugin.dispatch_command(
+        KVM_MSG_START,
+        &json!({ "type": KVM_MSG_START, "viewerId": "v-burst", "fps": 30 }),
+        &out_tx,
+        &auth_rx,
+    );
+    let _ = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+    timeout(Duration::from_secs(2), async {
+        while plugin.video.dropped_frames_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("burst frames should overflow 2-frame queue");
+    assert!(q.len() <= KVM_LIMIT_MAX_STREAM_QUEUE_FRAMES);
+    assert!(plugin.video.dropped_frames_count() > 0);
+    let first_popped = timeout(Duration::from_secs(1), q.pop()).await.unwrap().unwrap();
+    let second_popped = timeout(Duration::from_secs(1), q.pop()).await.unwrap().unwrap();
+    assert!(second_popped.seq > first_popped.seq);
+    // Stop cleanly, drain prior stream error events, and confirm EOF stream can be restarted cleanly
+    plugin.video.stop_all().await;
+    while out_rx.try_recv().is_ok() {}
+    *stream_mode.lock().unwrap() = "eof";
+    plugin.dispatch_command(
+        KVM_MSG_START,
+        &json!({ "type": KVM_MSG_START, "viewerId": "v-eof", "requestId": "req-eof-1", "fps": 30 }),
+        &out_tx,
+        &auth_rx,
+    );
+    let eof_state = loop {
+        let msg = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+        if msg.get("requestId").and_then(|v| v.as_str()) == Some("req-eof-1") {
+            break msg;
+        }
+    };
+    assert_eq!(eof_state["state"], json!(KVM_STREAM_STATE_STREAMING));
+    plugin.video.stop_all().await;
+}
+
+impl KvmPlugin {
+    async fn stop_viewer_for_test_or_all(&self) {
+        self.video.stop_all().await;
+    }
+}
+
+#[tokio::test]
+async fn hid_ordering_release_retry_404_print_and_ocu_hold_key_timeout_cleanup() {
+    use super::driver::{KvmCapturedFrame, KvmDriver, KvmHidCommand, KvmInputAction, KvmMsdRequest, KvmProbeResult};
+    use futures_util::future::BoxFuture;
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct HidSafetyDriver {
+        held_keys: Arc<StdMutex<HashSet<String>>>,
+        held_buttons: Arc<StdMutex<HashSet<String>>>,
+        events: Arc<StdMutex<Vec<String>>>,
+        delay_next_press_ms: Arc<StdMutex<u64>>,
+        fail_releases_remaining: Arc<AtomicUsize>,
+        print_404: Arc<AtomicBool>,
+    }
+
+    impl KvmDriver for HidSafetyDriver {
+        fn driver_id(&self) -> &'static str { "hid_safety" }
+        fn backend_id(&self) -> String { "kvmd".to_string() }
+        fn has_explicit_configuration(&self) -> bool { true }
+        fn probe(&self) -> BoxFuture<'_, KvmProbeResult> {
+            Box::pin(async {
+                KvmProbeResult {
+                    available: true,
+                    backend: Some("kvmd".to_string()),
+                    hid: true,
+                    video_mjpeg: true,
+                    ..Default::default()
+                }
+            })
+        }
+        fn snapshot(&self) -> BoxFuture<'_, Result<KvmCapturedFrame, KvmError>> {
+            let f = minimal_jpeg_with_dimensions(1280, 720);
+            Box::pin(async move { Ok(KvmCapturedFrame { jpeg_bytes: f, width: Some(1280), height: Some(720) }) })
+        }
+        fn start_stream(
+            &self,
+            _frame_tx: mpsc::Sender<Result<KvmCapturedFrame, KvmError>>,
+            mut stop_rx: watch::Receiver<bool>,
+        ) -> BoxFuture<'_, Result<(), KvmError>> {
+            Box::pin(async move {
+                let _ = stop_rx.changed().await;
+                Ok(())
+            })
+        }
+        fn send_hid(&self, cmd: KvmHidCommand) -> BoxFuture<'_, Result<(), KvmError>> {
+            let held_keys = Arc::clone(&self.held_keys);
+            let held_buttons = Arc::clone(&self.held_buttons);
+            let events = Arc::clone(&self.events);
+            let delay = match &cmd {
+                KvmHidCommand::Key { action: KvmInputAction::Pressed, .. } => {
+                    let mut d = self.delay_next_press_ms.lock().unwrap();
+                    let val = *d;
+                    *d = 0;
+                    val
+                }
+                _ => 0,
+            };
+            let fail_rel = Arc::clone(&self.fail_releases_remaining);
+            let p404 = self.print_404.load(Ordering::Acquire);
+            Box::pin(async move {
+                if delay > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                match cmd {
+                    KvmHidCommand::Key { key, action } => {
+                        if action == KvmInputAction::Released {
+                            let rem = fail_rel.load(Ordering::Acquire);
+                            if rem > 0 {
+                                fail_rel.store(rem - 1, Ordering::Release);
+                                return Err(KvmError::new(KVM_ERROR_HTTP_ERROR, "transient release err"));
+                            }
+                            held_keys.lock().unwrap().remove(&key);
+                            events.lock().unwrap().push(format!("key_up:{key}"));
+                        } else if action == KvmInputAction::Pressed {
+                            held_keys.lock().unwrap().insert(key.clone());
+                            events.lock().unwrap().push(format!("key_down:{key}"));
+                        }
+                    }
+                    KvmHidCommand::MouseButton { button, action } => {
+                        if action == KvmInputAction::Released {
+                            let rem = fail_rel.load(Ordering::Acquire);
+                            if rem > 0 {
+                                fail_rel.store(rem - 1, Ordering::Release);
+                                return Err(KvmError::new(KVM_ERROR_HTTP_ERROR, "transient btn release err"));
+                            }
+                            held_buttons.lock().unwrap().remove(&button);
+                            events.lock().unwrap().push(format!("btn_up:{button}"));
+                        } else if action == KvmInputAction::Pressed {
+                            held_buttons.lock().unwrap().insert(button.clone());
+                            events.lock().unwrap().push(format!("btn_down:{button}"));
+                        }
+                    }
+                    KvmHidCommand::TypeText { .. } if p404 => {
+                        return Err(KvmError::new(
+                            KVM_ERROR_HTTP_ERROR,
+                            super::kvmd_driver::KVM_HID_PRINT_UNSUPPORTED,
+                        ));
+                    }
+                    _ => {}
+                }
+                Ok(())
+            })
+        }
+        fn msd(&self, _req: KvmMsdRequest) -> BoxFuture<'_, Result<Value, KvmError>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn atx(&self, _action: String) -> BoxFuture<'_, Result<Value, KvmError>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+    }
+
+    let held_keys = Arc::new(StdMutex::new(HashSet::new()));
+    let held_buttons = Arc::new(StdMutex::new(HashSet::new()));
+    let events = Arc::new(StdMutex::new(Vec::new()));
+    let delay_next_press_ms = Arc::new(StdMutex::new(60));
+    let fail_releases_remaining = Arc::new(AtomicUsize::new(0));
+    let print_404 = Arc::new(AtomicBool::new(true));
+
+    let drv = Arc::new(HidSafetyDriver {
+        held_keys: Arc::clone(&held_keys),
+        held_buttons: Arc::clone(&held_buttons),
+        events: Arc::clone(&events),
+        delay_next_press_ms: Arc::clone(&delay_next_press_ms),
+        fail_releases_remaining: Arc::clone(&fail_releases_remaining),
+        print_404: Arc::clone(&print_404),
+    });
+    let plugin = Arc::new(KvmPlugin::from_driver(drv));
+    assert!(plugin.probe_capabilities().await.available);
+
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    let (_auth_tx, auth_rx) = watch::channel(true);
+
+    // 1. Delayed press + immediate release MUST stay strictly ordered
+    plugin.dispatch_command(
+        KVM_MSG_HID,
+        &json!({ "type": KVM_MSG_HID, "requestId": "ord-1", "event": "key", "key": "ShiftLeft", "state": "pressed" }),
+        &out_tx,
+        &auth_rx,
+    );
+    plugin.dispatch_command(
+        KVM_MSG_HID,
+        &json!({ "type": KVM_MSG_HID, "requestId": "ord-2", "event": "key", "key": "ShiftLeft", "state": "released" }),
+        &out_tx,
+        &auth_rx,
+    );
+    let _ = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+    let _ = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["key_down:ShiftLeft".to_string(), "key_up:ShiftLeft".to_string()]
+    );
+    assert!(held_keys.lock().unwrap().is_empty());
+
+    // 2. First release fails cleanly (>3 attempts) -> ledger retains key, then release_all clears it!
+    fail_releases_remaining.store(4, Ordering::Release);
+    plugin
+        .hid_controller()
+        .send_key("ControlLeft", KvmInputAction::Pressed)
+        .await
+        .unwrap();
+    let rel_err = plugin
+        .hid_controller()
+        .send_key("ControlLeft", KvmInputAction::Released)
+        .await;
+    assert!(rel_err.is_err());
+    let (rem_keys, _) = plugin.hid_controller().pressed_state().await;
+    assert_eq!(rem_keys, vec!["ControlLeft".to_string()]);
+    plugin.hid_controller().release_all().await.unwrap();
+    assert!(held_keys.lock().unwrap().is_empty());
+
+    // 3. 404 print fallback with uppercase 'A' tracks ShiftLeft through ledger & releases it
+    plugin
+        .hid_controller()
+        .handle_message(&json!({ "event": KVM_HID_EVENT_TYPE_TEXT, "text": "A" }))
+        .await
+        .unwrap();
+    assert!(held_keys.lock().unwrap().is_empty());
+
+    // 4. OCU hold_key aborted by ComputerUseManager timeout -> cleanup releases F2!
+    let mut mgr = ComputerUseManager::new().with_kvm_plugin(Arc::clone(&plugin));
+    mgr.test_force_missing_desktop_ocu = true;
+    let mgr = Arc::new(mgr);
+    mgr.dispatch(
+        json!({
+            "type": COMPUTER_USE_MSG,
+            "correlationId": "cu-hold-timeout-1",
+            "tool": "hold_key",
+            "arguments": { "key": "F2", "duration_ms": 5000 },
+            "timeoutMs": 1000
+        }),
+        out_tx.clone(),
+        auth_rx.clone(),
+    )
+    .await;
+    let res = timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(res["ok"], json!(false));
+    assert_eq!(res["timedOut"], json!(true));
+    assert!(held_keys.lock().unwrap().is_empty(), "held_keys leaked after timeout: {:?}", *held_keys.lock().unwrap());
+    assert!(plugin.hid_controller().pressed_state().await.0.is_empty());
+}
+
+#[tokio::test]
+async fn pikvm_write_remote_ndjson_progress_error_idle_timeout_and_premature_eof() {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        MultiLineSlowProgress,
+        TrailingError,
+        TruncatedEof,
+        StallTimeout,
+    }
+
+    async fn spawn_write_remote_server(mode: Mode) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else { return; };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+                    if path.starts_with("/api/msd/write_remote") {
+                        let hdr = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/x-ndjson\r\n\r\n";
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        match mode {
+                            Mode::MultiLineSlowProgress => {
+                                for chunk in [
+                                    &b"{\"ok\":true,\"result\":{\"size\":300,\"written\":1"[..],
+                                    &b"00,\"completed\":false}}\n"[..],
+                                    &b"{\"ok\":true,\"result\":{\"size\":300,\"written\":200,\"completed\":false}}\n"[..],
+                                    &b"{\"ok\":true,\"result\":{\"size\":300,\"written\":300,\"completed\":true}}\n"[..],
+                                ] {
+                                    let _ = stream.write_all(chunk).await;
+                                    let _ = stream.flush().await;
+                                    tokio::time::sleep(Duration::from_millis(60)).await;
+                                }
+                            }
+                            Mode::TrailingError => {
+                                let _ = stream.write_all(b"{\"ok\":true,\"result\":{\"written\":50,\"size\":100,\"completed\":false}}\n").await;
+                                let _ = stream.write_all(b"{\"ok\":false,\"result\":{\"error\":\"NoSpace\",\"error_msg\":\"disk full\"}}\n").await;
+                            }
+                            Mode::TruncatedEof => {
+                                let _ = stream.write_all(b"{\"ok\":true,\"result\":{\"written\":50,\"size\":100,\"completed\":false}}\n").await;
+                            }
+                            Mode::StallTimeout => {
+                                let _ = stream.write_all(b"{\"ok\":true,\"result\":{\"written\":50,\"size\":100,\"completed\":false}}\n").await;
+                                tokio::time::sleep(Duration::from_millis(400)).await;
+                            }
+                        }
+                        return;
+                    }
+                    let body = json!({ "ok": true, "result": { "enabled": true, "drive": { "connected": false }, "storage": { "images": {} } } }).to_string();
+                    let resp = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    // 1. Multi-line NDJSON progress exceeding per-chunk idle timeout in total duration -> succeeds!
+    let (u1, h1) = spawn_write_remote_server(Mode::MultiLineSlowProgress).await;
+    let drv1 = super::kvmd_driver::KvmdCompatDriver::new(KvmConfig::with_explicit_url(u1))
+        .with_write_remote_timeouts(Duration::from_millis(120), Duration::from_secs(5));
+    let ok_res = drv1
+        .msd(super::driver::KvmMsdRequest {
+            action: KVM_MSD_ACTION_UPLOAD_URL.to_string(),
+            image: Some("big.iso".to_string()),
+            url: Some("https://mirror.example.com/big.iso".to_string()),
+            mode: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(ok_res["completed"], json!(true));
+    assert_eq!(ok_res["written"], json!(300));
+    h1.abort();
+
+    // 2. Trailing error record
+    let (u2, h2) = spawn_write_remote_server(Mode::TrailingError).await;
+    let drv2 = super::kvmd_driver::KvmdCompatDriver::new(KvmConfig::with_explicit_url(u2))
+        .with_write_remote_timeouts(Duration::from_millis(200), Duration::from_secs(5));
+    let err2 = drv2
+        .msd(super::driver::KvmMsdRequest {
+            action: KVM_MSD_ACTION_BIND.to_string(),
+            image: None,
+            url: Some("https://mirror.example.com/big.iso".to_string()),
+            mode: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(err2.message.contains("disk full"));
+    h2.abort();
+
+    // 3. Premature EOF (incomplete progress at stream end)
+    let (u3, h3) = spawn_write_remote_server(Mode::TruncatedEof).await;
+    let drv3 = super::kvmd_driver::KvmdCompatDriver::new(KvmConfig::with_explicit_url(u3))
+        .with_write_remote_timeouts(Duration::from_millis(200), Duration::from_secs(5));
+    assert!(drv3
+        .msd(super::driver::KvmMsdRequest {
+            action: KVM_MSD_ACTION_UPLOAD_URL.to_string(),
+            image: None,
+            url: Some("https://mirror.example.com/big.iso".to_string()),
+            mode: None,
+        })
+        .await
+        .is_err());
+    h3.abort();
+
+    // 4. Silent stall triggers idle timeout
+    let (u4, h4) = spawn_write_remote_server(Mode::StallTimeout).await;
+    let drv4 = super::kvmd_driver::KvmdCompatDriver::new(KvmConfig::with_explicit_url(u4))
+        .with_write_remote_timeouts(Duration::from_millis(90), Duration::from_secs(5));
+    let err4 = drv4
+        .msd(super::driver::KvmMsdRequest {
+            action: KVM_MSD_ACTION_UPLOAD_URL.to_string(),
+            image: None,
+            url: Some("https://mirror.example.com/big.iso".to_string()),
+            mode: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err4.code, KVM_ERROR_TIMEOUT);
+    h4.abort();
+}
+
+#[tokio::test]
+async fn ocu_enforces_1_5_mib_screenshot_limit_and_action_image_truncation() {
+    use super::driver::{KvmCapturedFrame, KvmDriver, KvmHidCommand, KvmMsdRequest, KvmProbeResult};
+    use futures_util::future::BoxFuture;
+
+    struct BigSnapDriver {
+        bytes: Arc<StdMutex<Vec<u8>>>,
+    }
+
+    impl KvmDriver for BigSnapDriver {
+        fn driver_id(&self) -> &'static str { "big_snap" }
+        fn backend_id(&self) -> String { "kvmd".to_string() }
+        fn has_explicit_configuration(&self) -> bool { true }
+        fn probe(&self) -> BoxFuture<'_, KvmProbeResult> {
+            Box::pin(async {
+                KvmProbeResult {
+                    available: true,
+                    backend: Some("kvmd".to_string()),
+                    video_mjpeg: true,
+                    hid: true,
+                    ..Default::default()
+                }
+            })
+        }
+        fn snapshot(&self) -> BoxFuture<'_, Result<KvmCapturedFrame, KvmError>> {
+            let b = self.bytes.lock().unwrap().clone();
+            Box::pin(async move {
+                Ok(KvmCapturedFrame { jpeg_bytes: b, width: Some(1920), height: Some(1080) })
+            })
+        }
+        fn start_stream(
+            &self,
+            _frame_tx: mpsc::Sender<Result<KvmCapturedFrame, KvmError>>,
+            _stop_rx: watch::Receiver<bool>,
+        ) -> BoxFuture<'_, Result<(), KvmError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn send_hid(&self, _cmd: KvmHidCommand) -> BoxFuture<'_, Result<(), KvmError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn msd(&self, _req: KvmMsdRequest) -> BoxFuture<'_, Result<Value, KvmError>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn atx(&self, _action: String) -> BoxFuture<'_, Result<Value, KvmError>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+    }
+
+    // 1.5 MiB exact (1_572_864 bytes -> 2_097_152 base64 chars == OCU limit) passes
+    let exact_bytes = vec![0xABu8; 1_572_864];
+    let bytes_ref = Arc::new(StdMutex::new(exact_bytes));
+    let plugin = Arc::new(KvmPlugin::from_driver(Arc::new(BigSnapDriver {
+        bytes: Arc::clone(&bytes_ref),
+    })));
+    assert!(plugin.probe_capabilities().await.available);
+
+    let mut mgr = ComputerUseManager::new().with_kvm_plugin(Arc::clone(&plugin));
+    mgr.test_force_missing_desktop_ocu = true;
+    let mgr = Arc::new(mgr);
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    let (_auth_tx, auth_rx) = watch::channel(true);
+
+    mgr.dispatch(
+        json!({ "type": COMPUTER_USE_MSG, "correlationId": "shot-exact-limit", "tool": "screenshot", "arguments": {} }),
+        out_tx.clone(),
+        auth_rx.clone(),
+    )
+    .await;
+    let ok_shot = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(ok_shot["ok"], json!(true));
+    assert_eq!(
+        ok_shot["content"][0]["data"].as_str().unwrap().len(),
+        crate::computer_use::COMPUTER_USE_MAX_IMAGE_BASE64_BYTES
+    );
+
+    // 1 byte over 1.5 MiB -> base64 is 2_097_156 > 2_097_152
+    *bytes_ref.lock().unwrap() = vec![0xCDu8; 1_572_865];
+    mgr.dispatch(
+        json!({ "type": COMPUTER_USE_MSG, "correlationId": "shot-over-limit", "tool": "screenshot", "arguments": {} }),
+        out_tx.clone(),
+        auth_rx.clone(),
+    )
+    .await;
+    let over_shot = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        assert_eq!(over_shot["ok"], json!(false));
+        assert_eq!(over_shot["truncated"], json!(true));
+        assert!(over_shot["error"].as_str().unwrap_or("").contains(KVM_ERROR_FRAME_TOO_LARGE));
+    }
+
+    // Action with includeImage=true omits oversized image cleanly with truncated=true and ok=true
+    mgr.dispatch(
+        json!({ "type": COMPUTER_USE_MSG, "correlationId": "click-over-limit", "tool": "click", "arguments": { "x": 0.5, "y": 0.5, "includeImage": true } }),
+        out_tx.clone(),
+        auth_rx.clone(),
+    )
+    .await;
+    let ok_click = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(ok_click["ok"], json!(true));
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        assert_eq!(ok_click["truncated"], json!(true));
+        assert!(ok_click["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c.get("type").and_then(|v| v.as_str()) != Some("image")));
+    }
 }

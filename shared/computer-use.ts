@@ -5,6 +5,13 @@ import {
   type SessionResourceOwnerIdentity,
 } from './session-resource-lifecycle.js';
 import { REMOTE_EXEC_MAX_TIMEOUT_MS, REMOTE_EXEC_MIN_TIMEOUT_MS } from './remote-exec.js';
+import {
+  KVM_MSG,
+  KVM_OCU_TOOL,
+  KVM_OCU_TOOLS,
+  validateKvmAtxPayload,
+  validateKvmMsdPayload,
+} from './kvm.js';
 
 export const COMPUTER_USE_ACCESSIBILITY_TREE_TOOL = 'accessibility_tree' as const;
 export const COMPUTER_USE_UNLOCK_SCREEN_TOOL = 'unlock_screen' as const;
@@ -13,12 +20,23 @@ export const COMPUTER_USE_TOOLS = [
   'list_apps',
   'get_app_state',
   COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
-  'click',
+  KVM_OCU_TOOL.SCREENSHOT,
+  KVM_OCU_TOOL.CLICK,
+  KVM_OCU_TOOL.MOVE,
+  KVM_OCU_TOOL.MOUSE_DOWN,
+  KVM_OCU_TOOL.MOUSE_UP,
+  KVM_OCU_TOOL.RIGHT_CLICK,
+  KVM_OCU_TOOL.DOUBLE_CLICK,
+  KVM_OCU_TOOL.TRIPLE_CLICK,
+  KVM_OCU_TOOL.MIDDLE_CLICK,
   'perform_secondary_action',
-  'scroll',
-  'drag',
-  'type_text',
-  'press_key',
+  KVM_OCU_TOOL.SCROLL,
+  KVM_OCU_TOOL.DRAG,
+  KVM_OCU_TOOL.TYPE,
+  KVM_OCU_TOOL.TYPE_TEXT,
+  KVM_OCU_TOOL.KEY,
+  KVM_OCU_TOOL.PRESS_KEY,
+  KVM_OCU_TOOL.HOLD_KEY,
   'set_value',
   'action_batch',
   'shell_session1',
@@ -32,6 +50,8 @@ export const COMPUTER_USE_TOOLS = [
   'browser_batch',
   'browser_close',
   COMPUTER_USE_UNLOCK_SCREEN_TOOL,
+  KVM_OCU_TOOL.KVM_MSD,
+  KVM_OCU_TOOL.KVM_ATX,
 ] as const;
 
 export type ComputerUseToolName = (typeof COMPUTER_USE_TOOLS)[number];
@@ -51,6 +71,7 @@ export const COMPUTER_USE_READ_ONLY_TOOLS = [
   'list_apps',
   'get_app_state',
   COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
+  KVM_OCU_TOOL.SCREENSHOT,
   'browser_snapshot',
 ] as const satisfies readonly ComputerUseToolName[];
 
@@ -226,8 +247,10 @@ export interface ComputerUseHttpEnvelope {
 
 export type ValidationResult<T> = { ok: true; value: T } | { ok: false; error: string };
 
+const UTF8_ENCODER = new TextEncoder();
+
 export function utf8ByteLength(value: string): number {
-  return Buffer.byteLength(value, 'utf8');
+  return UTF8_ENCODER.encode(value).length;
 }
 
 export interface ComputerUseUnlockResultPayload {
@@ -300,12 +323,8 @@ const COMPUTER_USE_HTTP_ENVELOPE_KEYS = new Set(['protocol', 'version', 'outcome
 const COMPUTER_USE_HTTP_REASONS: ReadonlySet<string> = new Set(Object.values(COMPUTER_USE_HTTP_REASON));
 
 const DESKTOP_ACTION_TOOLS = new Set<string>([
-  'click',
+  ...KVM_OCU_TOOLS.filter((t) => t !== KVM_OCU_TOOL.KVM_MSD && t !== KVM_OCU_TOOL.KVM_ATX && t !== KVM_OCU_TOOL.SCREENSHOT),
   'perform_secondary_action',
-  'scroll',
-  'drag',
-  'type_text',
-  'press_key',
   'set_value',
   'action_batch',
 ]);
@@ -410,7 +429,13 @@ export function validateComputerUseArguments(
     return { ok: true, value: args };
   }
 
-  if (tool === 'action_batch') {
+  if (tool === KVM_OCU_TOOL.KVM_MSD) {
+    const msdCheck = validateKvmMsdPayload({ type: KVM_MSG.MSD, action: 'status', ...args });
+    if (!msdCheck.ok) return { ok: false, error: msdCheck.error };
+  } else if (tool === KVM_OCU_TOOL.KVM_ATX) {
+    const atxCheck = validateKvmAtxPayload({ type: KVM_MSG.ATX, action: 'status', ...args });
+    if (!atxCheck.ok) return { ok: false, error: atxCheck.error };
+  } else if (tool === 'action_batch') {
     if (args.stopOnWindowChange !== undefined && typeof args.stopOnWindowChange !== 'boolean') {
       return { ok: false, error: 'invalid_stopOnWindowChange' };
     }

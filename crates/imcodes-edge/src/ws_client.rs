@@ -1207,6 +1207,10 @@ where
     let mut cap_watch = bridge.capability_watch();
     let mut kvm_cap_watch = kvm_plugin.capability_watch();
     let mut fence_watch = bridge.upgrade_fence_watch();
+    let kvm_frame_queue = Arc::new(crate::kvm::video::BoundedDropOldestFrameQueue::new(
+        crate::kvm::KVM_LIMIT_MAX_STREAM_QUEUE_FRAMES,
+    ));
+    kvm_plugin.bind_frame_queue(Arc::clone(&kvm_frame_queue));
 
     // Dedicated single-writer task so stalled socket writes (TCP backpressure)
     // never block inbound control polling (close, heartbeat silence detection, shutdown).
@@ -1218,6 +1222,8 @@ where
     let pf_manager_writer = Arc::clone(pf_manager);
     let terminal_manager_writer = Arc::clone(terminal_manager);
     let auth_rx_writer = auth_rx.clone();
+    let kvm_frame_queue_writer = Arc::clone(&kvm_frame_queue);
+    let kvm_plugin_writer = Arc::clone(kvm_plugin);
 
     let mut writer_handle = tokio::spawn(async move {
         let mut stop_reason = WriterStopReason::Closed;
@@ -1275,6 +1281,17 @@ where
                         } else {
                             let text = frame.payload.to_string();
                             Some((Message::Text(text.into()), Some(frame)))
+                        }
+                    }
+                    None => break,
+                },
+                kvm_frame = kvm_frame_queue_writer.pop() => match kvm_frame {
+                    Some(frame) => {
+                        if !*auth_rx_writer.borrow() || !kvm_plugin_writer.has_active_viewers() {
+                            None
+                        } else {
+                            let text = frame.into_ws_value().to_string();
+                            Some((Message::Text(text.into()), None))
                         }
                     }
                     None => break,
@@ -1501,6 +1518,7 @@ where
         }
     }
 
+    kvm_frame_queue.close();
     let _ = writer_shutdown_tx.send(true);
     if tokio::time::timeout(Duration::from_millis(750), &mut writer_handle)
         .await
@@ -4430,11 +4448,14 @@ Connection: close\r\n\r\n"
         }
 
         fn start_send(mut self: std::pin::Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
-            let is_pty_output = match &item {
-                Message::Text(txt) => txt.contains("\"machine.terminal.output\""),
+            let is_pausable_data = match &item {
+                Message::Text(txt) => {
+                    txt.contains("\"machine.terminal.output\"")
+                        || txt.contains("\"kvm.frame\"")
+                }
                 _ => false,
             };
-            self.pause_current_flush = is_pty_output && self.gate.is_paused();
+            self.pause_current_flush = is_pausable_data && self.gate.is_paused();
             std::pin::Pin::new(&mut self.inner).start_send(item)
         }
 
@@ -4464,6 +4485,23 @@ Connection: close\r\n\r\n"
     #[cfg(unix)]
     async fn spawn_pausable_ws_loop(
         ws_write_timeout: Duration,
+    ) -> (
+        tokio::task::JoinHandle<ConnectedLoopOutcome>,
+        tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        Arc<WritePauseGate>,
+        Arc<MachineTerminalManager>,
+        watch::Sender<bool>,
+        std::path::PathBuf,
+    ) {
+        let kvm = Arc::new(KvmPlugin::from_config(
+            crate::kvm::driver::KvmConfig::with_explicit_url("http://127.0.0.1:0"),
+        ));
+        spawn_pausable_ws_loop_with_kvm(ws_write_timeout, kvm).await
+    }
+
+    async fn spawn_pausable_ws_loop_with_kvm(
+        ws_write_timeout: Duration,
+        kvm_for_task: Arc<KvmPlugin>,
     ) -> (
         tokio::task::JoinHandle<ConnectedLoopOutcome>,
         tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
@@ -4528,7 +4566,11 @@ Connection: close\r\n\r\n"
         let upgrader = UpgradeCoordinator::new(cfg.clone(), cred_shared.clone(), bridge.clone());
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let (auth_tx, auth_rx) = watch::channel(false);
-        let sent_caps = build_advertised_capabilities(bridge.as_ref());
+        let sent_caps = if kvm_for_task.is_kvm_enabled() {
+            build_advertised_capabilities_with_kvm(bridge.as_ref(), Some(kvm_for_task.as_ref()))
+        } else {
+            build_advertised_capabilities(bridge.as_ref())
+        };
 
         let connect_fut = tokio_tungstenite::connect_async(format!("ws://{addr}"));
         let accept_fut = async {
@@ -4559,9 +4601,6 @@ Connection: close\r\n\r\n"
 
         let tm_for_task = Arc::clone(&terminal_manager);
         let cu_for_task = Arc::new(ComputerUseManager::new());
-        let kvm_for_task = Arc::new(KvmPlugin::from_config(
-            crate::kvm::driver::KvmConfig::with_explicit_url("http://127.0.0.1:0"),
-        ));
         let shutdown_tx_for_task = shutdown_tx.clone();
         let loop_handle = tokio::spawn(async move {
             let mut backoff_ms = INITIAL_BACKOFF_MS;
@@ -4603,6 +4642,151 @@ Connection: close\r\n\r\n"
         });
 
         (loop_handle, srv_ws, gate, terminal_manager, shutdown_tx, dir)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ws_writer_bounds_kvm_frames_under_paused_sink_drops_old_and_clears_on_stop() {
+        use crate::kvm::driver::{KvmCapturedFrame, KvmDriver, KvmHidCommand, KvmMsdRequest, KvmProbeResult};
+        use futures_util::future::BoxFuture;
+
+        struct BurstKvmDriver;
+        impl KvmDriver for BurstKvmDriver {
+            fn driver_id(&self) -> &'static str { "burst_ws" }
+            fn backend_id(&self) -> String { "kvmd".to_string() }
+            fn has_explicit_configuration(&self) -> bool { true }
+            fn probe(&self) -> BoxFuture<'_, KvmProbeResult> {
+                Box::pin(async {
+                    KvmProbeResult {
+                        available: true,
+                        backend: Some("kvmd".to_string()),
+                        video_mjpeg: true,
+                        ..Default::default()
+                    }
+                })
+            }
+            fn snapshot(&self) -> BoxFuture<'_, Result<KvmCapturedFrame, crate::kvm::KvmError>> {
+                Box::pin(async { Err(crate::kvm::KvmError::new("streamer_unavailable", "no snap")) })
+            }
+            fn start_stream(
+                &self,
+                frame_tx: mpsc::Sender<Result<KvmCapturedFrame, crate::kvm::KvmError>>,
+                mut stop_rx: watch::Receiver<bool>,
+            ) -> BoxFuture<'_, Result<(), crate::kvm::KvmError>> {
+                Box::pin(async move {
+                    for i in 0..24u8 {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, i, 0xFF, 0xD9];
+                        bytes.extend(vec![i; 64]);
+                        if frame_tx.send(Ok(KvmCapturedFrame { jpeg_bytes: bytes, width: Some(640), height: Some(480) })).await.is_err() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(38)).await;
+                    }
+                    let _ = stop_rx.changed().await;
+                    Ok(())
+                })
+            }
+            fn send_hid(&self, _cmd: KvmHidCommand) -> BoxFuture<'_, Result<(), crate::kvm::KvmError>> { Box::pin(async { Ok(()) }) }
+            fn msd(&self, _req: KvmMsdRequest) -> BoxFuture<'_, Result<Value, crate::kvm::KvmError>> { Box::pin(async { Ok(json!({})) }) }
+            fn atx(&self, _action: String) -> BoxFuture<'_, Result<Value, crate::kvm::KvmError>> { Box::pin(async { Ok(json!({})) }) }
+        }
+
+        let kvm = Arc::new(KvmPlugin::from_driver(Arc::new(BurstKvmDriver)));
+        assert!(kvm.probe_capabilities().await.available);
+        let (loop_handle, mut ws, gate, _tm, shutdown_tx, dir) =
+            spawn_pausable_ws_loop_with_kvm(Duration::from_millis(5_000), Arc::clone(&kvm)).await;
+        struct ShutdownOnDrop(watch::Sender<bool>);
+        impl Drop for ShutdownOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.send(true);
+            }
+        }
+        let _shutdown_guard = ShutdownOnDrop(shutdown_tx.clone());
+
+        // Drain initial kvm.state idle
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == crate::kvm::KVM_MSG_STATE {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("initial idle kvm.state");
+
+        gate.pause();
+        ws.send(Message::Text(
+            json!({ "type": crate::kvm::KVM_MSG_START, "viewerId": "ws-v1", "requestId": "ws-start-1", "fps": 30 })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while kvm.dropped_frames_count() == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("paused WS writer must trigger bounded drop-oldest frame drops");
+        let q = kvm.frame_queue();
+        assert!(q.len() <= crate::kvm::KVM_LIMIT_MAX_STREAM_QUEUE_FRAMES);
+        assert!(kvm.dropped_frames_count() > 0);
+
+        gate.resume();
+        let mut seqs = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while seqs.len() < 2 {
+                let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == crate::kvm::KVM_MSG_FRAME {
+                    seqs.push(v["seq"].as_u64().unwrap());
+                }
+            }
+        })
+        .await
+        .expect("resumed kvm.frame");
+        assert!(seqs[1] > seqs[0]);
+        assert!(seqs[1] > 2, "expected seq jump from dropped older frames: {seqs:?}");
+
+        ws.send(Message::Text(
+            json!({ "type": crate::kvm::KVM_MSG_STOP, "viewerId": "ws-v1", "requestId": "ws-stop-1" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == crate::kvm::KVM_MSG_STATE && v["state"] == crate::kvm::KVM_STREAM_STATE_STOPPED {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("stopped kvm.state");
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        while let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_millis(30), ws.next()).await {
+            if let Ok(txt) = msg.into_text() {
+                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                    assert_ne!(v["type"], json!(crate::kvm::KVM_MSG_FRAME), "frame emitted after stop: {v}");
+                }
+            }
+        }
+
+        let _ = shutdown_tx.send(true);
+        let _ = loop_handle.await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

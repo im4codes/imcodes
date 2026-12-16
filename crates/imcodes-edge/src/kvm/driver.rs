@@ -283,6 +283,7 @@ pub struct KvmProbeResult {
     pub msd: bool,
     pub msd_non_otg: bool,
     pub atx: bool,
+    pub diagnostic_error: Option<KvmError>,
 }
 
 impl KvmProbeResult {
@@ -391,7 +392,16 @@ impl KvmDriver for UnimplementedKvmDriver {
     }
 
     fn probe(&self) -> BoxFuture<'_, KvmProbeResult> {
-        Box::pin(async { KvmProbeResult::default() })
+        let err = self.err();
+        let backend = self.backend.clone();
+        Box::pin(async move {
+            KvmProbeResult {
+                available: false,
+                backend: Some(backend),
+                diagnostic_error: Some(err),
+                ..Default::default()
+            }
+        })
     }
 
     fn snapshot(&self) -> BoxFuture<'_, Result<KvmCapturedFrame, KvmError>> {

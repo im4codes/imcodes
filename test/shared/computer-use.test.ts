@@ -1,6 +1,16 @@
 import { describe, expect, it } from 'vitest';
+import { DAEMON_COMMAND_TYPES } from '../../shared/daemon-command-types.js';
 import { DAEMON_MSG } from '../../shared/daemon-events.js';
-import { COMPUTER_USE_DOC_TOPICS, COMPUTER_USE_TOOLS, computerUseDocs, validateComputerUseResultFrame } from '../../shared/computer-use.js';
+import {
+  COMPUTER_USE_DOC_TOPICS,
+  COMPUTER_USE_MAX_IMAGE_BASE64_BYTES,
+  COMPUTER_USE_TOOLS,
+  computerUseDocs,
+  isReadOnlyComputerUseTool,
+  validateComputerUseFrame,
+  validateComputerUseResultFrame,
+} from '../../shared/computer-use.js';
+import { KVM_OCU_TOOLS } from '../../shared/kvm.js';
 
 describe('computer use protocol', () => {
   it.each(['image/png', 'image/jpeg', 'image/webp'] as const)('accepts compressed %s image content', (mimeType) => {
@@ -258,6 +268,62 @@ describe('computer use protocol', () => {
       error: 'unlock_rate_limited',
       durationMs: 2,
     })).toBeNull();
+  });
+
+  it('includes all AIKVM OCU tools in request/result contracts and runs without Buffer global', () => {
+    expect(COMPUTER_USE_TOOLS).toEqual(expect.arrayContaining([...KVM_OCU_TOOLS]));
+    expect(isReadOnlyComputerUseTool('screenshot')).toBe(true);
+    expect(isReadOnlyComputerUseTool('kvm_msd')).toBe(false);
+    expect(isReadOnlyComputerUseTool('kvm_atx')).toBe(false);
+
+    const savedBuffer = globalThis.Buffer;
+    // @ts-expect-error testing browser compat without Node Buffer
+    delete globalThis.Buffer;
+    try {
+      for (const tool of KVM_OCU_TOOLS) {
+        const args = tool === 'kvm_msd'
+          ? { action: 'mount', image: 'ubuntu.iso', mode: 'cdrom' }
+          : tool === 'kvm_atx'
+            ? { action: 'power' }
+            : tool === 'type'
+              ? { text: '中文测试' }
+              : {};
+        expect(validateComputerUseFrame({
+          type: DAEMON_COMMAND_TYPES.COMPUTER_USE,
+          correlationId: 'corr_kvm_tool_1234',
+          tool,
+          arguments: args,
+        }), `request:${tool}`).toMatchObject({ ok: true });
+
+        expect(validateComputerUseResultFrame({
+          type: DAEMON_MSG.COMPUTER_USE_RESULT,
+          correlationId: 'corr_kvm_tool_1234',
+          ok: true,
+          tool,
+          content: tool === 'screenshot'
+            ? [{ type: 'image', data: 'ZmFrZQ==', mimeType: 'image/jpeg' }]
+            : [{ type: 'text', text: `${tool} completed` }],
+          durationMs: 12,
+        }), `result:${tool}`).toMatchObject({ ok: true });
+      }
+      expect(validateComputerUseFrame({
+        type: DAEMON_COMMAND_TYPES.COMPUTER_USE,
+        correlationId: 'corr_kvm_bad_msd',
+        tool: 'kvm_msd',
+        arguments: { action: 'upload_url', url: 'file:///etc/passwd' },
+      })).toMatchObject({ ok: false, error: 'invalid_msd_url' });
+
+      expect(validateComputerUseResultFrame({
+        type: DAEMON_MSG.COMPUTER_USE_RESULT,
+        correlationId: 'corr_kvm_big_shot',
+        ok: true,
+        tool: 'screenshot',
+        content: [{ type: 'image', data: 'A'.repeat(COMPUTER_USE_MAX_IMAGE_BASE64_BYTES + 4), mimeType: 'image/jpeg' }],
+        durationMs: 12,
+      })).toMatchObject({ ok: false, error: 'invalid_content' });
+    } finally {
+      globalThis.Buffer = savedBuffer;
+    }
   });
 
   it('exports multi-machine batch constants and validates ComputerUseRecipeV1 + dual-channel options', async () => {

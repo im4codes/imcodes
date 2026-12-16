@@ -1118,18 +1118,64 @@ impl ComputerUseManager {
         let Some(kvm) = self.kvm_plugin.as_ref() else {
             return ComputerUseResultPayload::failure(KVM_ERROR_KVM_UNAVAILABLE, false);
         };
-        tokio::select! {
+        let outcome = tokio::select! {
             _ = wait_cancel_changed(&mut cancel_rx) => {
-                ComputerUseResultPayload::failure("authority_revoked", false)
+                Err(("authority_revoked", false))
             }
             res = tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
                 kvm.execute_ocu_tool(tool, args),
             ) => match res {
-                Ok(payload) => payload,
-                Err(_) => ComputerUseResultPayload::failure("kvm_timeout", true),
+                Ok(payload) => Ok(payload),
+                Err(_) => Err(("kvm_timeout", true)),
+            }
+        };
+        let mut payload = match outcome {
+            Ok(p) => p,
+            Err((code, timed_out)) => {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    kvm.hid_controller().release_all(),
+                )
+                .await;
+                return ComputerUseResultPayload::failure(code, timed_out);
+            }
+        };
+
+        let had_image = payload
+            .content
+            .iter()
+            .any(|item| item.get("type").and_then(|v| v.as_str()) == Some("image"));
+        if had_image {
+            compress_desktop_images_if_needed(&mut payload, args, deadline, &mut cancel_rx).await;
+            let still_has_image = payload
+                .content
+                .iter()
+                .any(|item| item.get("type").and_then(|v| v.as_str()) == Some("image"));
+            if tool == KVM_OCU_TOOL_SCREENSHOT && payload.ok && !still_has_image {
+                return ComputerUseResultPayload {
+                    ok: false,
+                    content: Vec::new(),
+                    error: Some(format!(
+                        "{}: screenshot exceeds OCU {} byte base64 limit",
+                        crate::kvm::KVM_ERROR_FRAME_TOO_LARGE,
+                        COMPUTER_USE_MAX_IMAGE_BASE64_BYTES
+                    )),
+                    timed_out: false,
+                    truncated: true,
+                };
+            }
+            if payload.ok && !still_has_image && payload.truncated {
+                payload.content.push(json!({
+                    "type": "text",
+                    "text": format!(
+                        "attached image omitted (exceeds OCU {} byte base64 limit)",
+                        COMPUTER_USE_MAX_IMAGE_BASE64_BYTES
+                    ),
+                }));
             }
         }
+        payload
     }
 
     async fn execute(
@@ -1158,7 +1204,10 @@ impl ComputerUseManager {
                 .await;
         }
         if is_kvm_routable_ocu_tool(&req.tool)
-            && self.kvm_plugin.as_ref().is_some_and(|k| k.is_kvm_enabled())
+            && self
+                .kvm_plugin
+                .as_ref()
+                .is_some_and(|k| k.is_kvm_enabled() || k.has_diagnostic_failure())
             && !self.has_desktop_ocu_helper().await
         {
             return self
