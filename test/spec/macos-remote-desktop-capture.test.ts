@@ -66,6 +66,16 @@ describe('macOS ScreenCaptureKit adapter', () => {
     expect(implementation).toContain('kNativeHandleTagCoreVideoPixelBuffer');
     expect(implementation).toContain('AcquireNativeHandle');
     expect(implementation).toContain('stream_configuration.queueDepth');
+    expect(header).toContain('bool show_cursor = false;');
+    expect(implementation).toContain('constexpr bool kEmbedRemoteCursorInVideo = false;');
+    expect(implementation).toContain('.show_cursor = kEmbedRemoteCursorInVideo');
+    expect(implementation).toContain('show_cursor = kEmbedRemoteCursorInVideo;');
+    expect(implementation).toContain('stream_configuration.showsCursor = configuration.show_cursor;');
+    const loginWindowCapture = read('native/macos-remote-desktop/macos_login_window_capture.cc');
+    expect(loginWindowCapture).toContain('configuration.show_cursor = false;');
+    const cgDisplayStream = read('native/macos-remote-desktop/cg_display_stream_backend.mm');
+    expect(cgDisplayStream).toContain('kCGDisplayStreamShowCursor');
+    expect(cgDisplayStream).toContain('config.show_cursor ? kCFBooleanTrue : kCFBooleanFalse');
   });
 
   it('links the production adapter against only the required Apple capture frameworks', async () => {

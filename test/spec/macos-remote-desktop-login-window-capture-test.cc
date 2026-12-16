@@ -203,13 +203,25 @@ void LoginWindowProfileGrantsCaptureAndInputOnly() {
 }
 
 void BothBackendsAreDrivenWithIdenticalBounds() {
-  for (int index = 0; index < 2; ++index) {
-    const bool modern = index == 0;
+  struct Case {
+    const char* session_type;
+    std::uint32_t os_major;
+    std::uint32_t os_minor;
+    bool modern;
+  };
+  const Case cases[] = {
+      {macos::kSessionTypeLoginWindow, 14, 4, true},
+      {macos::kSessionTypeLoginWindow, 14, 3, false},
+      {macos::kSessionTypeAqua, 14, 4, true},
+      {macos::kSessionTypeAqua, 12, 6, false},
+  };
+  for (const Case& entry : cases) {
+    const bool modern = entry.modern;
     FakeBackend sck;
     FakeBackend cgs;
     std::unique_ptr<macos::ScreenCaptureKitBackendStream> stream;
-    macos::LoginWindowCaptureRequest request = Request(
-        macos::kSessionTypeLoginWindow, 14, modern ? 4 : 3);
+    macos::LoginWindowCaptureRequest request =
+        Request(entry.session_type, entry.os_major, entry.os_minor);
     const macos::LoginWindowCaptureOutcome outcome =
         macos::StartLoginWindowCapture(request, nullptr, &sck, &cgs, {}, {},
                                        &stream);
@@ -232,9 +244,9 @@ void BothBackendsAreDrivenWithIdenticalBounds() {
     Check(used.observations.first_frame_timeout
               == request.limits.first_frame_timeout_ms,
           "first-frame bound reaches the stream");
-    // The login window draws its own cursor; a second one is an artifact.
+    // Host OS cursor stays hidden across both LoginWindow and Aqua captures.
     Check(!used.last_configuration.show_cursor,
-          "the login window stream hides the cursor");
+          "both login window and Aqua streams hide the host cursor");
   }
 }
 

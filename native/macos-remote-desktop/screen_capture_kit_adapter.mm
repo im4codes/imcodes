@@ -29,6 +29,10 @@ namespace {
 // together with IsValid(); leaving copies here would be a second source of
 // truth for the same limits.
 
+// Hide the host OS cursor from captured video by default (matching Windows
+// kEmbedRemoteCursorInVideo and Linux so the viewer renders its own local cursor).
+constexpr bool kEmbedRemoteCursorInVideo = false;
+
 std::string DisplayId(common::WorkerGeneration generation,
                       std::uint32_t native_display_id) {
   return "macos-display:" + std::to_string(generation) + ":" +
@@ -1472,7 +1476,7 @@ class ScreenCaptureKitAdapter::Impl {
             .display_lookup_timeout_ms = limits.enumeration_timeout_ms,
             .frame_rate = target_frame_rate,
             .max_pending_frames = limits.max_pending_frames,
-            .show_cursor = found->second.cursor_supported,
+            .show_cursor = kEmbedRemoteCursorInVideo,
             .capture_audio = false,
             .audio_buffer = std::move(audio_buf),
             .audio_gate = stream_gate,
@@ -1524,7 +1528,6 @@ class ScreenCaptureKitAdapter::Impl {
       committed_stream_generation = stream_instance_generation;
       native_size = display.encoded_pixels;
       native_display_id = found->second.native_display_id;
-      cursor_supported = found->second.cursor_supported;
       requested_size = display.encoded_pixels;
       current_size = display.encoded_pixels;
       requested_frame_rate = target_frame_rate;
@@ -1722,7 +1725,7 @@ class ScreenCaptureKitAdapter::Impl {
     std::uint32_t target_fps = limits.frame_rate;
     std::uint32_t current_fps = limits.frame_rate;
     std::uint32_t display_id = 0;
-    bool show_cursor = false;
+    bool show_cursor = kEmbedRemoteCursorInVideo;
     common::PixelFormat format = common::PixelFormat::kBgra8888;
     bool capture_audio = false;
     std::shared_ptr<imcodes::rd::AudioLoopbackBuffer> audio_buf;
@@ -1736,7 +1739,7 @@ class ScreenCaptureKitAdapter::Impl {
       current_fps = current_frame_rate > 0 ? current_frame_rate : limits.frame_rate;
       native = native_size;
       display_id = native_display_id;
-      show_cursor = cursor_supported;
+      show_cursor = kEmbedRemoteCursorInVideo;
       format = pixel_format;
       capture_audio = desired_audio_enabled;
       audio_buf = audio_buffer;
@@ -2180,7 +2183,6 @@ class ScreenCaptureKitAdapter::Impl {
   common::PixelSize requested_size;
   common::PixelSize current_size;
   std::uint32_t native_display_id = 0;
-  bool cursor_supported = false;
   // (width << 32) | height of the stream's output when it is not the native
   // size; 0 = native. Read per frame without locking.
   std::atomic<std::uint64_t> output_size{0};

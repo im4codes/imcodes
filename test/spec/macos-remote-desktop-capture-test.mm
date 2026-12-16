@@ -392,8 +392,8 @@ bool TestSelectedDisplayBackpressureAndTeardown() {
                  fake->configuration.display_lookup_timeout_ms == 100 &&
                  fake->configuration.frame_rate == 24 &&
                  fake->configuration.max_pending_frames == 1 &&
-                 fake->configuration.show_cursor,
-             "stream configuration must preserve selection, bounds and cursor")) {
+                 !fake->configuration.show_cursor,
+             "stream configuration must preserve selection and bounds while hiding cursor by default")) {
     return false;
   }
   if (!Check(fake->first_frame_timeout == 75,
@@ -1305,6 +1305,66 @@ bool TestPixelBufferStorageLazyLockAndNativeHandle() {
       "once CPU-locked via data(), native handle must stay hidden to protect VideoToolbox");
 }
 
+bool TestDefaultCursorHiddenAcrossStartAndRetarget() {
+  capture::ScreenCaptureKitStreamConfiguration default_config;
+  if (!Check(!default_config.show_cursor,
+             "ScreenCaptureKitStreamConfiguration::show_cursor must default to false")) {
+    return false;
+  }
+
+  auto owned = std::make_unique<FakeBackend>();
+  FakeBackend* fake = owned.get();
+  fake->supports_output_size = true;
+  fake->displays.push_back(capture::ScreenCaptureKitBackendDisplay{
+      .native_display_id = 9,
+      .encoded_pixels = {2560, 1440},
+      .logical_input_bounds = {0, 0, 1280, 720},
+      .scale = 2.0,
+      .rotation = common::DisplayRotation::k0,
+      .cursor_supported = true,
+  });
+
+  capture::ScreenCaptureKitAdapter adapter(
+      1, std::move(owned),
+      capture::ScreenCaptureKitLimits{.enumeration_timeout_ms = 100,
+                                      .stream_start_timeout_ms = 100,
+                                      .first_frame_timeout_ms = 100,
+                                      .stream_stop_timeout_ms = 100,
+                                      .frame_rate = 30,
+                                      .max_displays = 4,
+                                      .max_pending_frames = 2});
+  const auto topology = adapter.EnumerateTopology();
+  if (!Check(topology.has_value() && topology->displays.size() == 1,
+             "cursor test must enumerate display with cursor_supported=true")) {
+    return false;
+  }
+  if (!Check(adapter.Start(topology->displays[0], [](common::CapturedFrame) {}),
+             "cursor test stream must start")) {
+    return false;
+  }
+  if (!Check(fake->created_configs.size() == 1 && !fake->created_configs[0].show_cursor,
+             "Start() must hide host cursor even when cursor_supported is true")) {
+    adapter.Stop();
+    return false;
+  }
+
+  if (!Check(adapter.SetOutputSize({1280, 720}) && adapter.SetFrameRate(60),
+             "retarget size and frame rate must be accepted")) {
+    adapter.Stop();
+    return false;
+  }
+  bool ok = false;
+  {
+    std::unique_lock lock(fake->fake_mutex);
+    ok = fake->fake_cv.wait_for(lock, std::chrono::seconds(2), [&] {
+      return fake->created_configs.size() >= 2;
+    }) && !fake->created_configs.back().show_cursor;
+  }
+  adapter.Stop();
+  return Check(ok,
+               "Retarget() must keep host cursor hidden even when cursor_supported is true");
+}
+
 }  // namespace
 
 int main() {
@@ -1322,7 +1382,8 @@ int main() {
                    TestAsyncAudioControlCoalescesNeverBlocksAndRespectsGeneration() &&
                    TestRetargetAudioGateExcludesWarmupAndStaleStreams() &&
                    TestPausedAudioCompletionDoesNotDeadlockDestroy() &&
-                   TestPixelBufferStorageLazyLockAndNativeHandle()
+                   TestPixelBufferStorageLazyLockAndNativeHandle() &&
+                   TestDefaultCursorHiddenAcrossStartAndRetarget()
                ? 0
                : 1;
   }

@@ -175,10 +175,9 @@ LoginWindowCaptureOutcome StartLoginWindowCapture(
   configuration.display_lookup_timeout_ms = request.limits.enumeration_timeout_ms;
   configuration.frame_rate = request.limits.frame_rate;
   configuration.max_pending_frames = request.limits.max_pending_frames;
-  // No cursor at the login window: the compositor draws its own, and a second
-  // one is a visible artifact rather than a feature.
-  configuration.show_cursor =
-      request.binding.session_type != kSessionTypeLoginWindow;
+  // Never embed the host OS cursor in captured video (matching Windows and
+  // Linux; the viewer renders its own local cursor without lag/duplication).
+  configuration.show_cursor = false;
 
   std::unique_ptr<ScreenCaptureKitBackendStream> created =
       backend->CreateStream(configuration, std::move(frame_sink),

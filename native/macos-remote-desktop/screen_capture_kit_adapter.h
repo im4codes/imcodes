@@ -85,7 +85,9 @@ struct ScreenCaptureKitStreamConfiguration {
   std::uint32_t display_lookup_timeout_ms = 3'000;
   std::uint32_t frame_rate = 30;
   std::uint32_t max_pending_frames = 2;
-  bool show_cursor = true;
+  // Hide the host OS cursor from captured video by default (matching Windows
+  // and Linux so the viewer renders its own cursor without lag/duplication).
+  bool show_cursor = false;
   bool capture_audio = false;
   std::shared_ptr<imcodes::rd::AudioLoopbackBuffer> audio_buffer;
   // Per-stream delivery gate owned by the adapter; only the currently active
