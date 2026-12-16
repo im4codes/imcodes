@@ -17,6 +17,7 @@ const REVIEWED_SITES: Record<string, string> = {
   'chat-image-preview-cache.ts': 'cached chat local/streamed image blobs (validated as image/* or application/octet-stream) rendered strictly via <img src> in ChatLocalImagePreview/ImageLightbox and refcount-revoked on release/eviction, never opened or navigated to as a document',
   'components/HtmlFullscreenPreview.tsx': 'the SANITISED srcDoc of util/html-safe-preview.ts (scripts/iframes/svg/objects removed, CSP script-src none), covered by HtmlSafePreview tests',
   'components/OfficePreview.tsx': 'the app\'s own pdf worker source, not a user file',
+  'kvm-remote-desktop-client.ts': 'KVM video stream JPEG frame Blob (typed strictly as image/jpeg), loaded only into an HTMLImageElement for canvas drawing and immediately revoked in finally, never opened or navigated to as a document',
   'tts.ts': 'synthesized TTS audio blob passed only to `new Audio(objectUrl)` (HTMLAudioElement) and revoked on end/error/abort, never opened or rendered as a document',
 };
 
