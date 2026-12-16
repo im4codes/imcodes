@@ -865,6 +865,148 @@ describe('SharedVoiceUpgradePrompt — mobile/web high-accuracy shared voice pro
       expect(getRemoteVoiceState().primaryDeviceId).toBe(manualChoice);
       retryView.unmount();
     }
+
+    // 4. Slow initial readback #3 (>1500ms, <4000ms timeout) MUST remain single-flight (never spawn early GET #4),
+    //    must abort cleanly when user switches manually (null / pc-other), and must leave zero stale timers or writebacks
+    for (const manualChoice of [null, 'pc-other'] as const) {
+      cleanup();
+      apiMocks.fetchRemoteVoiceProviders.mockReset();
+      apiMocks.savePrimaryRemoteVoiceProvider.mockReset();
+      syncAppVoiceClientIdentity(null);
+
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: null,
+        providers: [
+          makeProvider({ deviceId: 'pc-a', displayName: 'PC A' }),
+          makeProvider({ deviceId: 'pc-other', displayName: 'PC Other' }),
+        ],
+      });
+
+      let resolveStaleGet2!: (snap: RemoteVoiceProvidersSnapshot) => void;
+      let resolveSlowReadback3!: (snap: RemoteVoiceProvidersSnapshot) => void;
+      apiMocks.fetchRemoteVoiceProviders
+        .mockImplementationOnce(() => new Promise<RemoteVoiceProvidersSnapshot>((res) => { resolveStaleGet2 = res; }))
+        .mockImplementationOnce(() => new Promise<RemoteVoiceProvidersSnapshot>((res) => { resolveSlowReadback3 = res; }));
+      let resolvePut1!: (res: { ok: boolean; primaryDeviceId: string | null }) => void;
+      apiMocks.savePrimaryRemoteVoiceProvider
+        .mockImplementationOnce(() => new Promise((res) => { resolvePut1 = res; }))
+        .mockImplementation(async (id) => ({ ok: true, primaryDeviceId: id }));
+
+      const slowReadbackView = render(<SharedVoiceUpgradePrompt userId="u-single-flight" baseUrl="https://srv.example" />);
+      fireEvent.click(screen.getByTestId('shared-voice-upgrade-switch'));
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+      const staleGet2 = refreshRemoteVoiceProviders();
+      resolveStaleGet2({
+        primaryDeviceId: null,
+        providers: [
+          makeProvider({ deviceId: 'pc-a', displayName: 'PC A' }),
+          makeProvider({ deviceId: 'pc-other', displayName: 'PC Other' }),
+        ],
+      });
+      await staleGet2;
+      resolvePut1({ ok: true, primaryDeviceId: 'pc-a' });
+      await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+
+      // Advance past 1500ms while readback #3 is still in flight -> NO early GET #4!
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_600); });
+      expect(apiMocks.fetchRemoteVoiceProviders).toHaveBeenCalledTimes(2);
+      expect(apiMocks.savePrimaryRemoteVoiceProvider).toHaveBeenCalledTimes(1);
+
+      // User manually switches via Settings/VoiceOverlay while readback #3 is still pending
+      await selectPrimaryRemoteVoiceProvider(manualChoice);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(apiMocks.savePrimaryRemoteVoiceProvider).toHaveBeenCalledTimes(2);
+
+      // Delayed readback #3 finally resolves with stale pc-a -> MUST be ignored!
+      resolveSlowReadback3({
+        primaryDeviceId: 'pc-a',
+        providers: [
+          makeProvider({ deviceId: 'pc-a', displayName: 'PC A' }),
+          makeProvider({ deviceId: 'pc-other', displayName: 'PC Other' }),
+        ],
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      expect(apiMocks.fetchRemoteVoiceProviders).toHaveBeenCalledTimes(2);
+      expect(apiMocks.savePrimaryRemoteVoiceProvider).toHaveBeenCalledTimes(2);
+      expect(getRemoteVoiceState().primaryDeviceId).toBe(manualChoice);
+      expect(getRemoteVoiceState().loading).toBe(false);
+      slowReadbackView.unmount();
+    }
+
+    // 5. Cancelling in-flight retry #4 by manual selectPrimaryRemoteVoiceProvider(null) clears loading=false cleanly
+    //    without inverted outer nextState emissions, re-enables prompt Switch button, and lets subsequent click send PUT!
+    cleanup();
+    apiMocks.fetchRemoteVoiceProviders.mockReset();
+    apiMocks.savePrimaryRemoteVoiceProvider.mockReset();
+    syncAppVoiceClientIdentity(null);
+
+    resetRemoteVoiceClientForTesting({
+      primaryDeviceId: null,
+      providers: [makeProvider({ deviceId: 'pc-a', displayName: 'PC A Reclick' })],
+    });
+    let resolveStalePrePut!: (snap: RemoteVoiceProvidersSnapshot) => void;
+    let resolveInFlightRetry4!: (snap: RemoteVoiceProvidersSnapshot) => void;
+    apiMocks.fetchRemoteVoiceProviders
+      .mockImplementationOnce(() => new Promise<RemoteVoiceProvidersSnapshot>((res) => { resolveStalePrePut = res; }))
+      .mockRejectedValueOnce(new Error('readback_3_immediate_fail'))
+      .mockImplementationOnce(() => new Promise<RemoteVoiceProvidersSnapshot>((res) => { resolveInFlightRetry4 = res; }));
+
+    let resolveInitialCardPut!: (res: { ok: boolean; primaryDeviceId: string | null }) => void;
+    apiMocks.savePrimaryRemoteVoiceProvider
+      .mockImplementationOnce(() => new Promise((res) => { resolveInitialCardPut = res; }))
+      .mockImplementation(async (id) => ({ ok: true, primaryDeviceId: id }));
+
+    const reclickView = render(<SharedVoiceUpgradePrompt userId="u-reclick" baseUrl="https://srv.example" />);
+    const emittedSnapshots: Array<{ primaryDeviceId: string | null; loading: boolean }> = [];
+    const unsubLate = subscribeRemoteVoiceState((st) => {
+      emittedSnapshots.push({ primaryDeviceId: st.primaryDeviceId, loading: st.loading });
+    });
+
+    fireEvent.click(screen.getByTestId('shared-voice-upgrade-switch'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const stalePrePut = refreshRemoteVoiceProviders();
+    resolveStalePrePut({
+      primaryDeviceId: null,
+      providers: [makeProvider({ deviceId: 'pc-a', displayName: 'PC A Reclick' })],
+    });
+    await stalePrePut;
+    resolveInitialCardPut({ ok: true, primaryDeviceId: 'pc-a' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+
+    // Advance 1.6s so retry #4 starts and is in flight (loading=true)
+    await act(async () => { await vi.advanceTimersByTimeAsync(SHARED_VOICE_POST_SAVE_SYNC_RETRY_DELAYS_MS[0] + 50); });
+    expect(apiMocks.fetchRemoteVoiceProviders).toHaveBeenCalledTimes(3);
+    expect(getRemoteVoiceState().loading).toBe(true);
+
+    emittedSnapshots.length = 0;
+    await selectPrimaryRemoteVoiceProvider(null);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+
+    // Late-registered listener must end strictly on { primaryDeviceId: null, loading: false }, never inverted loading=true
+    expect(emittedSnapshots[emittedSnapshots.length - 1]).toEqual({ primaryDeviceId: null, loading: false });
+    expect(getRemoteVoiceState().primaryDeviceId).toBeNull();
+    expect(getRemoteVoiceState().loading).toBe(false);
+
+    // Delayed retry #4 settles late -> ignored
+    resolveInFlightRetry4({
+      primaryDeviceId: 'pc-a',
+      providers: [makeProvider({ deviceId: 'pc-a', displayName: 'PC A Reclick' })],
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    expect(getRemoteVoiceState().primaryDeviceId).toBeNull();
+
+    // Prompt card must be visible and Switch button enabled & clickable to send a fresh PUT('pc-a')
+    const reclickBtn = screen.getByTestId('shared-voice-upgrade-switch') as HTMLButtonElement;
+    expect(reclickBtn.disabled).toBe(false);
+    fireEvent.click(reclickBtn);
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    expect(apiMocks.savePrimaryRemoteVoiceProvider).toHaveBeenCalledTimes(3);
+    expect(apiMocks.savePrimaryRemoteVoiceProvider).toHaveBeenLastCalledWith('pc-a');
+    expect(getRemoteVoiceState().primaryDeviceId).toBe('pc-a');
+
+    unsubLate();
+    reclickView.unmount();
   });
 
   it('dismisses and closes reliably in-memory even when localStorage.setItem throws QuotaExceededError', async () => {
