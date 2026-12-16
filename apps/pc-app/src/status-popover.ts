@@ -36,6 +36,7 @@ export interface CreateStatusPopoverWindowOptions {
   y: number;
   width: number;
   height: number;
+  type?: 'panel';
   frame: false;
   transparent: true;
   focusable: true;
@@ -46,6 +47,8 @@ export interface CreateStatusPopoverWindowOptions {
   minimizable: false;
   maximizable: false;
   closable: false;
+  fullscreen: false;
+  fullscreenable: false;
   hasShadow: true;
   show: false;
   webPreferences: {
@@ -76,6 +79,13 @@ export interface StatusPopoverWindowLike {
   getBounds?(): { x: number; y: number; width: number; height: number };
   setBounds?(bounds: { x: number; y: number; width: number; height: number }): void;
   setAlwaysOnTop?(flag: boolean, level?: string): void;
+  setFullScreenable?(flag: boolean): void;
+  setVisibleOnAllWorkspaces?(
+    visible: boolean,
+    options?: { visibleOnFullScreen?: boolean; skipTransformProcessType?: boolean },
+  ): void;
+  isFullScreen?(): boolean;
+  setFullScreen?(flag: boolean): void;
   webContents: StatusPopoverWebContentsLike;
 }
 
@@ -1081,6 +1091,21 @@ export function createPcAppStatusPopover(deps: PcAppStatusPopoverDeps): PcAppSta
     }
   };
 
+  const applySurfaceGuards = (targetWin: StatusPopoverWindowLike): void => {
+    try {
+      targetWin.setFullScreenable?.(false);
+      if (deps.surface === 'darwin') {
+        targetWin.setVisibleOnAllWorkspaces?.(true, {
+          visibleOnFullScreen: true,
+          skipTransformProcessType: true,
+        });
+      }
+      targetWin.setAlwaysOnTop?.(true, 'pop-up-menu');
+    } catch {
+      // Ignore disposed window edge cases.
+    }
+  };
+
   const ensureWindow = (anchorBounds: PcAppWorkArea): StatusPopoverWindowLike | null => {
     if (disposed) return null;
     if (win && !win.isDestroyed?.()) return win;
@@ -1098,6 +1123,7 @@ export function createPcAppStatusPopover(deps: PcAppStatusPopoverDeps): PcAppSta
       y: bounds.y,
       width: bounds.width,
       height: bounds.height,
+      ...(deps.surface === 'darwin' ? { type: 'panel' as const } : {}),
       frame: false,
       transparent: true,
       focusable: true,
@@ -1108,6 +1134,8 @@ export function createPcAppStatusPopover(deps: PcAppStatusPopoverDeps): PcAppSta
       minimizable: false,
       maximizable: false,
       closable: false,
+      fullscreen: false,
+      fullscreenable: false,
       hasShadow: true,
       show: false,
       webPreferences: {
@@ -1121,13 +1149,25 @@ export function createPcAppStatusPopover(deps: PcAppStatusPopoverDeps): PcAppSta
     win = created;
     lastPushedJson = '';
     isWindowLoaded = false;
-    created.setAlwaysOnTop?.(true, 'pop-up-menu');
+    applySurfaceGuards(created);
     created.webContents.setWindowOpenHandler?.(() => ({ action: 'deny' }));
     created.webContents.on?.('will-navigate', (...args: unknown[]) => {
       const ev = args[0] as { preventDefault?: () => void } | undefined;
       const targetUrl = typeof args[1] === 'string' ? args[1] : '';
       ev?.preventDefault?.();
       handleNavigationAction(targetUrl);
+    });
+    created.on?.('enter-full-screen', () => {
+      if (disposed || win !== created || created.isDestroyed?.()) return;
+      try {
+        created.setFullScreenable?.(false);
+        created.setFullScreen?.(false);
+        if (lastAnchorBounds) {
+          applyAnchorBounds(created, lastAnchorBounds);
+        }
+      } catch {
+        // Ignore disposed window edge cases.
+      }
     });
     created.on?.('blur', () => {
       if (disposed || win !== created || created.isDestroyed?.()) return;
@@ -1178,6 +1218,14 @@ export function createPcAppStatusPopover(deps: PcAppStatusPopoverDeps): PcAppSta
       lastBlurHiddenAt = 0;
       const targetWin = ensureWindow(anchorBounds);
       if (!targetWin) return false;
+      try {
+        if (targetWin.isFullScreen?.()) {
+          targetWin.setFullScreen?.(false);
+        }
+      } catch {
+        // Ignore disposed window edge cases.
+      }
+      applySurfaceGuards(targetWin);
       applyAnchorBounds(targetWin, anchorBounds);
       pushPayload(targetWin, pendingPayload);
       visible = true;

@@ -2390,4 +2390,151 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     };
     expect(formatPcAppStatusSnapshot(mainNameWithSubPrefixSnapshot, 'en').recentItems).toEqual([]);
   });
+
+  it('disables fullscreen across platforms, uses panel + visibleOnFullScreen on macOS, guards open()/enter-full-screen, and keeps Windows isolated', () => {
+    const createMockWindow = () => {
+      const emitter = new EventEmitter();
+      const wcEmitter = new EventEmitter();
+      const calls: Array<{ method: string; args: unknown[] }> = [];
+      let fullScreen = false;
+      let bounds = { x: 0, y: 0, width: 0, height: 0 };
+      const win: StatusPopoverWindowLike = {
+        loadURL: () => {},
+        show: () => calls.push({ method: 'show', args: [] }),
+        focus: () => calls.push({ method: 'focus', args: [] }),
+        hide: () => calls.push({ method: 'hide', args: [] }),
+        isDestroyed: () => false,
+        getBounds: () => bounds,
+        setBounds: (next) => {
+          bounds = next;
+          calls.push({ method: 'setBounds', args: [next] });
+        },
+        setAlwaysOnTop: (flag, level) => calls.push({ method: 'setAlwaysOnTop', args: [flag, level] }),
+        setFullScreenable: (flag) => calls.push({ method: 'setFullScreenable', args: [flag] }),
+        setVisibleOnAllWorkspaces: (v, opts) => calls.push({ method: 'setVisibleOnAllWorkspaces', args: [v, opts] }),
+        isFullScreen: () => fullScreen,
+        setFullScreen: (flag) => {
+          fullScreen = flag;
+          calls.push({ method: 'setFullScreen', args: [flag] });
+        },
+        on: (ev, fn) => {
+          emitter.on(ev, fn);
+        },
+        webContents: {
+          isLoading: () => false,
+          once: (ev, fn) => { wcEmitter.once(ev, fn); },
+          on: (ev, fn) => { wcEmitter.on(ev, fn); },
+          executeJavaScript: async () => undefined,
+        },
+      };
+      return {
+        win,
+        emitter,
+        wcEmitter,
+        calls,
+        setFullScreenState: (v: boolean) => { fullScreen = v; },
+        getBounds: () => bounds,
+        setBoundsRaw: (b: { x: number; y: number; width: number; height: number }) => { bounds = b; },
+      };
+    };
+
+    // 1. macOS (darwin) popover uses panel window + fullscreen disabled + visibleOnFullScreen
+    let darwinOpts: CreateStatusPopoverWindowOptions | null = null;
+    const darwinWin = createMockWindow();
+    const darwinAnchor = { x: 800, y: 0, width: 120, height: 22 };
+    let focusMainCalls = 0;
+    const darwinPopover = createPcAppStatusPopover({
+      surface: 'darwin',
+      iconPath: null,
+      getLocale: () => 'en',
+      getWorkArea: () => ({ x: 0, y: 25, width: 1440, height: 875 }),
+      createWindow: (opts) => {
+        darwinOpts = opts;
+        return darwinWin.win;
+      },
+      onFocusMainWindow: () => { focusMainCalls += 1; },
+      onSetEnabled: () => {},
+    });
+
+    expect(darwinPopover.open(darwinAnchor)).toBe(true);
+    expect(darwinOpts).toMatchObject({
+      type: 'panel',
+      fullscreen: false,
+      fullscreenable: false,
+      alwaysOnTop: true,
+      resizable: false,
+    });
+    expect(darwinOpts!.width).toBe(STATUS_POPOVER_WIDTH);
+    expect(darwinOpts!.height).toBeLessThanOrEqual(STATUS_POPOVER_MAX_HEIGHT);
+    expect(darwinWin.getBounds().width).toBe(STATUS_POPOVER_WIDTH);
+    expect(darwinWin.getBounds().height).toBeLessThanOrEqual(STATUS_POPOVER_MAX_HEIGHT);
+
+    expect(darwinWin.calls.some((c) => c.method === 'setFullScreenable' && c.args[0] === false)).toBe(true);
+    expect(darwinWin.calls.some((c) => (
+      c.method === 'setVisibleOnAllWorkspaces'
+      && c.args[0] === true
+      && (c.args[1] as Record<string, unknown>)?.visibleOnFullScreen === true
+      && (c.args[1] as Record<string, unknown>)?.skipTransformProcessType === true
+    ))).toBe(true);
+    expect(darwinWin.calls.some((c) => c.method === 'setAlwaysOnTop' && c.args[0] === true && c.args[1] === 'pop-up-menu')).toBe(true);
+
+    // Clicking outside hides on blur cleanly (no stuck fullscreen / visible state)
+    darwinWin.emitter.emit('blur');
+    expect(darwinPopover.isVisible()).toBe(false);
+
+    // Simulate OS unexpectedly marking window fullscreen & oversized -> open() exits fullscreen and restores compact bounds
+    darwinWin.setFullScreenState(true);
+    darwinWin.setBoundsRaw({ x: 0, y: 0, width: 1440, height: 900 });
+    darwinWin.calls.length = 0;
+    expect(darwinPopover.open(darwinAnchor)).toBe(true);
+    const exitIdx = darwinWin.calls.findIndex((c) => c.method === 'setFullScreen' && c.args[0] === false);
+    const boundsIdx = darwinWin.calls.findIndex((c) => c.method === 'setBounds');
+    const showIdx = darwinWin.calls.findIndex((c) => c.method === 'show');
+    expect(exitIdx).toBeGreaterThanOrEqual(0);
+    expect(boundsIdx).toBeGreaterThan(exitIdx);
+    expect(showIdx).toBeGreaterThan(boundsIdx);
+    expect(darwinWin.getBounds().width).toBe(STATUS_POPOVER_WIDTH);
+    expect(darwinWin.getBounds().height).toBeLessThanOrEqual(STATUS_POPOVER_MAX_HEIGHT);
+
+    // Simulate OS enter-full-screen event -> immediately exits fullscreen and restores anchored compact bounds
+    darwinWin.setFullScreenState(true);
+    darwinWin.setBoundsRaw({ x: 0, y: 0, width: 1440, height: 900 });
+    darwinWin.calls.length = 0;
+    darwinWin.emitter.emit('enter-full-screen');
+    expect(darwinWin.calls.some((c) => c.method === 'setFullScreen' && c.args[0] === false)).toBe(true);
+    expect(darwinWin.getBounds().width).toBe(STATUS_POPOVER_WIDTH);
+    expect(darwinWin.getBounds().height).toBeLessThanOrEqual(STATUS_POPOVER_MAX_HEIGHT);
+
+    // Clicking /focus-main still focuses main window and closes popover
+    darwinWin.wcEmitter.emit('will-navigate', { preventDefault: () => {} }, `${STATUS_POPOVER_ACTION_ORIGIN}/focus-main`);
+    expect(focusMainCalls).toBe(1);
+    expect(darwinPopover.isVisible()).toBe(false);
+
+    // 2. Windows (win32) disables fullscreen/fullscreenable without macOS type: 'panel' or setVisibleOnAllWorkspaces
+    let winOpts: CreateStatusPopoverWindowOptions | null = null;
+    const winWin = createMockWindow();
+    const winPopover = createPcAppStatusPopover({
+      surface: 'win32',
+      iconPath: null,
+      getLocale: () => 'en',
+      getWorkArea: () => ({ x: 0, y: 0, width: 1920, height: 1040 }),
+      createWindow: (opts) => {
+        winOpts = opts;
+        return winWin.win;
+      },
+      onFocusMainWindow: () => {},
+      onSetEnabled: () => {},
+    });
+
+    expect(winPopover.open({ x: 1400, y: 980, width: 180, height: 34 })).toBe(true);
+    expect(winOpts).toMatchObject({
+      fullscreen: false,
+      fullscreenable: false,
+      alwaysOnTop: true,
+    });
+    expect(winOpts!.type).toBeUndefined();
+    expect(winWin.calls.some((c) => c.method === 'setFullScreenable' && c.args[0] === false)).toBe(true);
+    expect(winWin.calls.some((c) => c.method === 'setVisibleOnAllWorkspaces')).toBe(false);
+    expect(winWin.calls.some((c) => c.method === 'setAlwaysOnTop' && c.args[0] === true && c.args[1] === 'pop-up-menu')).toBe(true);
+  });
 });
