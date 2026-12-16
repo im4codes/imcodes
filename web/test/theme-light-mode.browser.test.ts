@@ -855,6 +855,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
       import { NewSessionDialog } from ${JSON.stringify(resolve(webRoot, 'src/components/NewSessionDialog.tsx'))};
       import { UsageFooter } from ${JSON.stringify(resolve(webRoot, 'src/components/UsageFooter.tsx'))};
       import { ServerIconBar } from ${JSON.stringify(resolve(webRoot, 'src/components/ServerIconBar.tsx'))};
+      import { MobileComputerKeyboard } from ${JSON.stringify(resolve(webRoot, 'src/components/MobileComputerKeyboard.tsx'))};
       import { FileEditor, FileEditorContent } from ${JSON.stringify(resolve(webRoot, 'src/components/FileEditor.tsx'))};
       import { saveUserPref } from ${JSON.stringify(resolve(webRoot, 'src/api.ts'))};
       import { PREF_KEY_NON_DEVELOPER_MODE } from ${JSON.stringify(resolve(webRoot, 'src/constants/prefs.ts'))};
@@ -1865,6 +1866,113 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               ),
               root
             );
+          } else if (sceneId === '07g-mobile-multiline-composer') {
+            const bgEvents = [
+              {
+                eventId: 'ml-u1',
+                type: 'user.message',
+                ts: nowMs - 140000,
+                payload: { text: 'Inspect Light Liquid Glass translucency behind mobile multiline composer and embedded actions.', origin: 'user' },
+              },
+              {
+                eventId: 'ml-a1',
+                type: 'assistant.text',
+                ts: nowMs - 120000,
+                payload: { text: 'Scrolling content beneath controls-wrapper & header refracts softly through frosted glass while maintaining >= 4.5:1 text contrast.' },
+              },
+            ];
+            const mlQuickData = {
+              data: { history: [], sessionHistory: {}, commands: [], phrases: [] },
+              loaded: true,
+              recordHistory: () => {},
+              refresh: () => {},
+              addCommand: () => {},
+              addPhrase: () => {},
+              removeCommand: () => {},
+              removePhrase: () => {},
+            };
+            render(
+              h('div', {
+                class: opts.mobile ? 'layout layout-mobile' : 'layout',
+                style: 'min-height:100vh;display:flex;flex-direction:column;justify-content:space-between;',
+              },
+                opts.mobile
+                  ? h('div', { class: 'mobile-server-bar', style: 'display:flex;align-items:center;justify-content:space-between;padding:8px 12px;' },
+                      h('button', { type: 'button', class: 'mobile-sidebar-toggle' }, '☰'),
+                      h('button', { type: 'button', class: 'mobile-server-btn' },
+                        h('span', { class: 'mobile-server-btn-name' }, 'mini'),
+                        h('span', { class: 'mobile-server-latency' }, '12ms')
+                      ),
+                      h('div', { class: 'mobile-server-actions' },
+                        h('button', { type: 'button', class: 'view-toggle' }, '终端')
+                      )
+                    )
+                  : null,
+                h('div', { class: 'main', style: 'flex:1;display:flex;flex-direction:column;justify-content:flex-end;min-height:0;' },
+                  h(ChatView, {
+                    events: bgEvents,
+                    loading: false,
+                    showToolCalls: false,
+                    sessionState: 'idle',
+                    sessionId: 'deck_cd_brain',
+                    sessions: [{ name: 'deck_cd_brain', label: 'Brain', activeModel: 'claude-opus-4-6' }],
+                    ws,
+                    workdir: '/repo',
+                    serverId: 'srv-mini',
+                    onPreviewFile: () => {},
+                    onCloudDocClick: () => {},
+                    onRemoteDesktopClick: () => {},
+                    onCollabJump: () => {},
+                  }),
+                  h('div', { class: 'controls-wrapper' },
+                    h(SessionControls, {
+                      ws,
+                      activeSession: {
+                        name: 'deck_cd_brain',
+                        project: 'imcodes',
+                        role: 'brain',
+                        agentType: 'claude-code-sdk',
+                        state: 'idle',
+                        runtimeType: 'transport',
+                        projectDir: '/repo',
+                      },
+                      quickData: mlQuickData,
+                      sessions: mainSessions,
+                      subSessions,
+                      serverId: 'srv-mini',
+                      onSettings: () => {},
+                    })
+                  )
+                )
+              ),
+              root
+            );
+          } else if (sceneId === '07h-remote-mobile-keyboard-press') {
+            render(
+              h('div', { class: 'layout layout-mobile', style: 'min-height:100vh;display:flex;flex-direction:column;justify-content:flex-end;gap:10px;padding:12px;' },
+                h('div', {
+                  class: 'remote-desktop-virtual-mouse',
+                  style: 'position:static;transform:none;left:auto;right:auto;bottom:auto;width:100%;box-sizing:border-box;display:grid;grid-template-columns:1fr auto 1fr;gap:6px;padding:8px;border:1px solid;border-radius:14px;',
+                },
+                  h('div', { class: 'remote-desktop-virtual-mouse-buttons', style: 'display:contents;' },
+                    h('button', { type: 'button', class: 'rd-mouse-left' }, 'Left Click'),
+                    h('div', { class: 'remote-desktop-virtual-wheel' }, h('span', null)),
+                    h('button', { type: 'button', class: 'rd-mouse-right' }, 'Right Click')
+                  )
+                ),
+                h(MobileComputerKeyboard, {
+                  inputEnabled: true,
+                  targetPlatform: 'darwin',
+                  tab: 'keys',
+                  voiceAvailable: true,
+                  onClose: () => {},
+                  onImeText: () => {},
+                  onKeyPress: () => {},
+                  onVoiceTrigger: () => {},
+                })
+              ),
+              root
+            );
           } else if (sceneId === '08c-server-icon-rail') {
             render(
               h('div', { style: 'display:flex;align-items:stretch;min-height:480px;padding:12px;gap:12px;' },
@@ -2249,8 +2357,42 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               removeCommand: () => {},
               removePhrase: () => {},
             };
+            const hudBgEvents = [
+              {
+                eventId: 'hud-u1',
+                type: 'user.message',
+                ts: nowMs - 140000,
+                payload: { text: 'Underlying chat message that should softly blur behind VoiceHoldHud in Light Mode.', origin: 'user' },
+              },
+              {
+                eventId: 'hud-a1',
+                type: 'assistant.text',
+                ts: nowMs - 120000,
+                payload: { text: 'Aurora glow spans 72% height with smooth soft-focus backdrop and zero hard edges across send, cancel, and edit zones.' },
+              },
+            ];
             render(
-              h('div', { style: 'min-height:100vh;display:flex;flex-direction:column;justify-content:flex-end;padding:12px;' },
+              h('div', {
+                class: opts.mobile ? 'layout layout-mobile' : 'layout',
+                style: 'height:100vh;max-height:100vh;display:flex;flex-direction:column;justify-content:flex-end;gap:12px;padding:12px;box-sizing:border-box;overflow:hidden;',
+              },
+                h('div', { style: 'flex:1;min-height:0;display:flex;flex-direction:column;justify-content:flex-end;overflow:hidden;' },
+                  h(ChatView, {
+                    events: hudBgEvents,
+                    loading: false,
+                    showToolCalls: false,
+                    sessionState: 'idle',
+                    sessionId: 'deck_cd_brain',
+                    sessions: [{ name: 'deck_cd_brain', label: 'Brain', activeModel: 'claude-opus-4-6' }],
+                    ws,
+                    workdir: '/repo',
+                    serverId: 'srv-mini',
+                    onPreviewFile: () => {},
+                    onCloudDocClick: () => {},
+                    onRemoteDesktopClick: () => {},
+                    onCollabJump: () => {},
+                  })
+                ),
                 h(SessionControls, {
                   ws,
                   activeSession: {
@@ -2397,6 +2539,8 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
       { id: '07c-chat-cards-collab-brief', proVariants: [false, true] },
       { id: '07e-chat-nondev-summary', proVariants: [false, true] },
       { id: '07f-chat-multigrid-expanded', proVariants: [false, true] },
+      { id: '07g-mobile-multiline-composer', proVariants: [false, true] },
+      { id: '07h-remote-mobile-keyboard-press', proVariants: [false, true] },
       { id: '08-subsession-daemon-settings', proVariants: [false, true] },
       { id: '08b-daemon-stats-modal', proVariants: [false, true] },
       { id: '08c-server-icon-rail', proVariants: [false, true] },
@@ -2901,6 +3045,16 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
             if (lastBtn) lastBtn.click();
           });
           await waitFrame();
+        } else if (sceneId === '07g-mobile-multiline-composer') {
+          await page.evaluate(() => {
+            const input = document.querySelector('.controls-input') as HTMLElement | null;
+            if (input) {
+              input.textContent = 'Line 1: Verify frosted Liquid Glass capsule\\nLine 2: Check multiline bottom bar without dark strip\\nLine 3: Inspect embedded voice, paste and send icons';
+              input.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+          });
+          await page.evaluate(() => new Promise((r) => setTimeout(r, 90)));
+          await waitFrame();
         } else if (sceneId === '17-modals-new-session-install') {
           await page.evaluate(() => new Promise((r) => setTimeout(r, 60)));
           await waitFrame();
@@ -2941,13 +3095,18 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
           }
           const box = await page.locator('.controls-input').boundingBox();
           expect(box, `[15b/${vp.mobile ? 'mobile' : 'desktop'}] Missing .controls-input`).not.toBeNull();
-          await page.mouse.move(box!.x + Math.min(40, box!.width / 3), box!.y + box!.height / 2);
+          const startX = box!.x + Math.min(40, box!.width / 3);
+          const startY = box!.y + box!.height / 2;
+          await page.mouse.move(startX, startY);
           await page.mouse.down();
           await page.waitForSelector('.voice-hold-hud[data-phase="recording"]', { timeout: 5000 });
           if (!vp.mobile) {
             await page.setViewportSize({ width: vp.width, height: vp.height });
           }
           await waitFrame();
+          await page.evaluate(({ x, y }) => {
+            (window as unknown as { __voiceHudAnchor?: { x: number; y: number } }).__voiceHudAnchor = { x, y };
+          }, { x: startX, y: startY });
         }
       };
 
@@ -3492,6 +3651,119 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               expect(gridStats.overflowBtnCount, `[07f/${vp.key}] Expected overflow toggle on 9-image grid`).toBe(1);
             }
 
+            if (sc.id === '07g-mobile-multiline-composer' && vp.mobile) {
+              if (!pro) {
+                await page.screenshot({ path: '/tmp/light-final-audit-mobile-multiline-composer.png', fullPage: true });
+                await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+                await waitFrame();
+                await page.screenshot({ path: '/tmp/dark-final-audit-mobile-multiline-composer.png', fullPage: true });
+                await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
+                await waitFrame();
+              }
+              const mlProbe = await page.evaluate(() => {
+                const multiline = document.querySelector('.controls-mobile-multiline');
+                const actions = document.querySelector('.controls-composer-trailing-actions') as HTMLElement | null;
+                const composer = document.querySelector('.controls-composer') as HTMLElement | null;
+                const r = actions?.getBoundingClientRect() ?? composer?.getBoundingClientRect();
+                const blurProbe = (attrs: { ios?: boolean; mac?: boolean }) => {
+                  if (attrs.ios) document.documentElement.setAttribute('data-native-platform', 'ios');
+                  else document.documentElement.removeAttribute('data-native-platform');
+                  if (attrs.mac) document.documentElement.classList.add('native-ios-mac');
+                  else document.documentElement.classList.remove('native-ios-mac');
+                  const c = composer ? getComputedStyle(composer) : null;
+                  const b = c?.backdropFilter || (c as CSSStyleDeclaration & { webkitBackdropFilter?: string })?.webkitBackdropFilter || '';
+                  return b;
+                };
+                const iosBlur = blurProbe({ ios: true, mac: false });
+                const macBlur = blurProbe({ ios: false, mac: true });
+                blurProbe({ ios: false, mac: false });
+                return {
+                  hasMultiline: Boolean(multiline),
+                  actionsBox: r ? { x: Math.round(r.left + 8), y: Math.round(r.top + r.height / 2) } : null,
+                  iosBlur,
+                  macBlur,
+                };
+              });
+              expect(mlProbe.hasMultiline, `[07g/${vp.key}] Expected .controls-mobile-multiline active`).toBe(true);
+              expect(mlProbe.iosBlur, `[07g/${vp.key}] Expected real blur on iOS light Liquid Glass`).toMatch(/blur\(/);
+              expect(mlProbe.macBlur, `[07g/${vp.key}] Mac native host must keep backdropFilter disabled`).toBe('none');
+              if (mlProbe.actionsBox) {
+                const px = png.getRgb(mlProbe.actionsBox.x, mlProbe.actionsBox.y);
+                expect(rgbLuminance(px), `[07g/${vp.key}] Trailing actions bar leaked dark bg at ${JSON.stringify(mlProbe.actionsBox)}: rgb(${px.join(',')})`).toBeGreaterThan(0.72);
+              }
+            }
+
+            if (sc.id === '07h-remote-mobile-keyboard-press') {
+              const targetKey = page.locator('.remote-desktop-computer-keyboard-page').nth(1).locator('.remote-desktop-computer-keyboard-row button').first();
+              const restStyle = await targetKey.evaluate((el) => {
+                const st = getComputedStyle(el);
+                return { bg: st.backgroundColor, fg: st.color };
+              });
+              const keyBox = await targetKey.boundingBox();
+              expect(keyBox, `[07h/${vp.key}] Missing real keyboard keycap boundingBox`).not.toBeNull();
+              expect(keyBox!.x, `[07h/${vp.key}] Expected default QWERTY page keycap inside viewport`).toBeGreaterThanOrEqual(0);
+
+              // Simulate quick 30ms tap (pointerdown + immediate pointerup) -> .is-key-pressed holds 140ms with instant transition:none!
+              await page.mouse.move(keyBox!.x + keyBox!.width / 2, keyBox!.y + keyBox!.height / 2);
+              await page.mouse.down();
+              await page.mouse.up();
+              await waitFrame();
+
+              const lightPressed = await targetKey.evaluate((el) => {
+                const st = getComputedStyle(el);
+                return {
+                  hasClass: el.classList.contains('is-key-pressed'),
+                  bg: st.backgroundColor,
+                  fg: st.color,
+                  transitionDuration: st.transitionDuration,
+                };
+              });
+              expect(lightPressed.hasClass, `[07h/${vp.key}] Expected .is-key-pressed after rapid tap`).toBe(true);
+              expect(lightPressed.transitionDuration, `[07h/${vp.key}] Light pressed key must have instant 0s transition`).toBe('0s');
+              expect(lightPressed.bg, `[07h/${vp.key}] Light pressed key bg did not jump`).not.toBe(restStyle.bg);
+              expect(lightPressed.fg, `[07h/${vp.key}] Light pressed key text must be crisp white`).toBe('rgb(255, 255, 255)');
+              if (vp.mobile && !pro) {
+                await page.screenshot({ path: '/tmp/light-final-audit-remote-kb-active.png', fullPage: true });
+              }
+
+              // Wait past light 140ms hold so darkRest reflects unpressed rest state, then re-tap in Dark Mode
+              await page.evaluate(() => new Promise((r) => setTimeout(r, 180)));
+              await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+              await waitFrame();
+              const darkRest = await targetKey.evaluate((el) => ({
+                hasClass: el.classList.contains('is-key-pressed'),
+                bg: getComputedStyle(el).backgroundColor,
+              }));
+              expect(darkRest.hasClass, `[07h/${vp.key}] Expected light .is-key-pressed to clear before dark tap`).toBe(false);
+              await page.mouse.down();
+              await page.mouse.up();
+              await waitFrame();
+              const darkPressed = await targetKey.evaluate((el) => {
+                const st = getComputedStyle(el);
+                return {
+                  hasClass: el.classList.contains('is-key-pressed'),
+                  bg: st.backgroundColor,
+                  fg: st.color,
+                  transitionDuration: st.transitionDuration,
+                };
+              });
+              expect(darkPressed.hasClass, `[07h/${vp.key}] Expected .is-key-pressed after rapid dark tap`).toBe(true);
+              expect(darkPressed.transitionDuration, `[07h/${vp.key}] Dark pressed key must have instant 0s transition`).toBe('0s');
+              expect(darkPressed.bg, `[07h/${vp.key}] Dark pressed key bg did not jump to bright cyan`).toBe('rgb(56, 189, 248)');
+              expect(darkPressed.bg, `[07h/${vp.key}] Dark pressed key matches rest bg`).not.toBe(darkRest.bg);
+              expect(darkPressed.fg, `[07h/${vp.key}] Dark pressed key text must be high-contrast ink`).toBe('rgb(3, 19, 29)');
+              if (vp.mobile && !pro) {
+                await page.screenshot({ path: '/tmp/dark-final-audit-remote-kb-active.png', fullPage: true });
+              }
+
+              // Wait past 140ms hold duration and confirm .is-key-pressed clears cleanly
+              await page.evaluate(() => new Promise((r) => setTimeout(r, 180)));
+              const cleared = await targetKey.evaluate((el) => el.classList.contains('is-key-pressed'));
+              expect(cleared, `[07h/${vp.key}] Expected .is-key-pressed to clear after 140ms flash`).toBe(false);
+              await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
+              await waitFrame();
+            }
+
             if (sc.id === '17-modals-new-session-install') {
               const sels17 = vp.mobile
                 ? ['.session-launch-dialog']
@@ -3666,6 +3938,32 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               expect(hudGeom.hudZ, `[15b/${vp.key}] VoiceHoldHud z-index dropped`).toBeGreaterThanOrEqual(2147483022);
               expect(hudGeom.hasRealAurora, `[15b/${vp.key}] Missing real VoiceHoldHud aurora/recording portal`).toBe(true);
               expect(hudGeom.items.every((x) => x.ok), `[15b/${vp.key}] Real VoiceHoldHud elements offscreen/hidden: ${JSON.stringify(hudGeom.items)}`).toBe(true);
+
+              if (vp.mobile && !pro) {
+                const anchor = await page.evaluate(() => (window as unknown as { __voiceHudAnchor?: { x: number; y: number } }).__voiceHudAnchor ?? null);
+                if (anchor) {
+                  await page.mouse.move(Math.max(4, anchor.x - 70), anchor.y);
+                  await page.waitForSelector('.voice-hold-hud-zone-cancel', { timeout: 3000 });
+                  await waitFrame();
+                  await page.screenshot({ path: '/tmp/light-final-audit-voice-hud-cancel.png', fullPage: true });
+                  await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+                  await waitFrame();
+                  await page.screenshot({ path: '/tmp/dark-final-audit-voice-hud-cancel.png', fullPage: true });
+                  await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
+
+                  await page.mouse.move(anchor.x + 70, anchor.y);
+                  await page.waitForSelector('.voice-hold-hud-zone-edit', { timeout: 3000 });
+                  await waitFrame();
+                  await page.screenshot({ path: '/tmp/light-final-audit-voice-hud-edit.png', fullPage: true });
+                  await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+                  await waitFrame();
+                  await page.screenshot({ path: '/tmp/dark-final-audit-voice-hud-edit.png', fullPage: true });
+                  await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
+
+                  await page.mouse.move(anchor.x, anchor.y);
+                  await waitFrame();
+                }
+              }
             }
 
             if (sc.id === '14-modals-session-settings') {

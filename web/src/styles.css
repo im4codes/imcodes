@@ -21920,10 +21920,16 @@ button.quick-agent-delegation-preset.active {
   }
 }
 
-.remote-desktop-combo-quick-keys button:active,
-.remote-desktop-combo-modifiers button:active {
+.remote-desktop-mobile-keyboard-head button:is(:active, .is-key-pressed):not(:disabled),
+.remote-desktop-combo-quick-keys button:is(:active, .is-key-pressed):not(:disabled),
+.remote-desktop-combo-modifiers button:is(:active, .is-key-pressed):not(:disabled) {
+  transition: none;
   color: #03131d;
-  background: #6bd9ff;
+  background: linear-gradient(180deg, #a5f3fc, #38bdf8);
+  background-color: #38bdf8;
+  border-color: #e0f2fe;
+  transform: translateY(-1px) scale(0.94);
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.45), 0 0 16px rgba(56, 189, 248, 0.65);
 }
 
 .remote-desktop-combo-modifiers button.is-held {
@@ -22081,7 +22087,12 @@ button.quick-agent-delegation-preset.active {
 
 @media (prefers-reduced-motion: reduce) {
   .remote-desktop-computer-keyboard-row button.has-upper.is-swiping,
-  .remote-desktop-computer-keyboard-row button.has-upper.is-swipe-armed {
+  .remote-desktop-computer-keyboard-row button.has-upper.is-swipe-armed,
+  .remote-desktop-mobile-keyboard-head button:is(:active, .is-key-pressed):not(:disabled),
+  .remote-desktop-combo-quick-keys button:is(:active, .is-key-pressed):not(:disabled),
+  .remote-desktop-combo-modifiers button:is(:active, .is-key-pressed):not(:disabled),
+  .remote-desktop-computer-keyboard-row button:is(:active, .is-key-pressed):not(:disabled),
+  .remote-desktop-virtual-mouse button:is(:active, .is-key-pressed):not(:disabled) {
     transform: none;
   }
 }
@@ -22098,9 +22109,19 @@ button.quick-agent-delegation-preset.active {
   pointer-events: none;
 }
 
-.remote-desktop-computer-keyboard-row button:active {
+.remote-desktop-computer-keyboard-row button:is(:active, .is-key-pressed):not(:disabled) {
+  transition: none;
   color: #03131d;
-  background: #6bd9ff;
+  background: linear-gradient(180deg, #a5f3fc, #38bdf8);
+  background-color: #38bdf8;
+  border-color: #e0f2fe;
+  transform: translateY(-1px) scale(0.94);
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.45), 0 0 16px rgba(56, 189, 248, 0.65);
+}
+
+.remote-desktop-computer-keyboard-row button:is(:active, .is-key-pressed):not(:disabled) .remote-desktop-computer-key-upper {
+  color: #03131d;
+  opacity: 1;
 }
 
 .remote-desktop-computer-keyboard-row button.is-held {
@@ -22337,9 +22358,14 @@ button.quick-agent-delegation-preset.active {
   border-radius: 8px 18px 10px 10px;
 }
 
-.remote-desktop-virtual-mouse button:active {
-  color: #04111d;
-  background: #63c9ff;
+.remote-desktop-virtual-mouse button:is(:active, .is-key-pressed):not(:disabled) {
+  transition: none;
+  color: #03131d;
+  background: linear-gradient(180deg, #a5f3fc, #38bdf8);
+  background-color: #38bdf8;
+  border-color: #e0f2fe;
+  transform: translateY(-1px) scale(0.94);
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.45), 0 0 16px rgba(56, 189, 248, 0.65);
 }
 
 .remote-desktop-virtual-mouse button:disabled {

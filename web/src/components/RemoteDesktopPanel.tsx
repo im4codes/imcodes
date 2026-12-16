@@ -115,6 +115,8 @@ import { DesktopWindowMaximizeButton } from './DesktopWindowMaximizeButton.js';
 import { RemoteDesktopMenuBarRestoreButton } from './RemoteDesktopMenuBarControls.js';
 import { FileBrowser } from './FileBrowser.js';
 import {
+  clearKeyPressedTimers,
+  flashKeyPressedElement,
   MobileComputerKeyboard,
   modifierFlagsForKeys,
   releaseHeldMobileModifiers,
@@ -892,6 +894,8 @@ export function RemoteDesktopPanel({
   const virtualMouseEdgePointRef = useRef<TouchPoint | null>(null);
   const virtualMouseEdgeFrameRef = useRef<number | null>(null);
   const heldVirtualButtonsRef = useRef(new Map<number, VirtualMouseButton>());
+  const virtualMouseTapTimersRef = useRef(new Map<HTMLElement, ReturnType<typeof setTimeout>>());
+  useEffect(() => () => clearKeyPressedTimers(virtualMouseTapTimersRef.current), []);
   const desktopPointerPressesRef = useRef(new Map<number, DesktopPointerPress>());
   const lastDesktopClickRef = useRef<{
     at: number;
@@ -1862,6 +1866,7 @@ export function RemoteDesktopPanel({
     setHeldModifiers([]);
     clientRef.current?.releaseAll();
     heldVirtualButtonsRef.current.clear();
+    clearKeyPressedTimers(virtualMouseTapTimersRef.current);
     desktopPointerPressesRef.current.clear();
     lastDesktopClickRef.current = null;
     touchPointsRef.current.clear();
@@ -2584,6 +2589,7 @@ export function RemoteDesktopPanel({
     event.preventDefault();
     event.stopPropagation();
     if (down) {
+      flashKeyPressedElement(event.currentTarget as HTMLElement, virtualMouseTapTimersRef.current);
       if (heldVirtualButtonsRef.current.has(event.pointerId)) return;
       const clientPoint = virtualMouseClientPoint();
       const normalized = clientPoint

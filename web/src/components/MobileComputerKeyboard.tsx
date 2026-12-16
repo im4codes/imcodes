@@ -34,6 +34,35 @@ const COMPUTER_KEYBOARD_SWIPE_COMMIT_RATIO = 0.2;
 const COMPUTER_KEY_SWIPE_UP_PX = 14;
 const COMPUTER_KEY_SWIPE_CLICK_GUARD_MS = 400;
 const MOBILE_EDITING_KEY_DEDUPE_MS = 150;
+export const MOBILE_KEY_TAP_FLASH_MS = 140;
+
+export function clearKeyPressedTimers(
+  timers: Map<HTMLElement, ReturnType<typeof setTimeout>>,
+): void {
+  for (const [el, timer] of timers.entries()) {
+    clearTimeout(timer);
+    el.classList.remove('is-key-pressed');
+  }
+  timers.clear();
+}
+
+export function flashKeyPressedElement(
+  el: HTMLElement | null | undefined,
+  timers: Map<HTMLElement, ReturnType<typeof setTimeout>>,
+  durationMs = MOBILE_KEY_TAP_FLASH_MS,
+): void {
+  if (!el || (el as HTMLButtonElement).disabled) return;
+  const existing = timers.get(el);
+  if (existing !== undefined) {
+    clearTimeout(existing);
+  }
+  el.classList.add('is-key-pressed');
+  const timer = setTimeout(() => {
+    timers.delete(el);
+    el.classList.remove('is-key-pressed');
+  }, durationMs);
+  timers.set(el, timer);
+}
 
 const DPAD_KEY_SPECS: Readonly<Record<string, RemoteDesktopComputerKeySpec>> = {
   [DPAD_ARROW_SEQUENCES.up]: { code: 'ArrowUp', key: 'ArrowUp', modifier: false },
@@ -182,6 +211,11 @@ export function MobileComputerKeyboard({
     armed: boolean;
   } | null>(null);
   const computerKeySwipedAtRef = useRef(0);
+  const tapFlashTimersRef = useRef(new Map<HTMLElement, ReturnType<typeof setTimeout>>());
+
+  const triggerKeyTapFlash = (el: HTMLElement | null | undefined) => {
+    flashKeyPressedElement(el, tapFlashTimersRef.current);
+  };
 
   const internalImeInputRef = useRef<HTMLTextAreaElement | null>(null);
   const mobileTextInputRef = externalImeInputRef ?? internalImeInputRef;
@@ -222,6 +256,7 @@ export function MobileComputerKeyboard({
   }, [inputEnabled]);
 
   useEffect(() => () => {
+    clearKeyPressedTimers(tapFlashTimersRef.current);
     releaseAllHeldModifiers();
   }, []);
 
@@ -273,6 +308,7 @@ export function MobileComputerKeyboard({
 
   const onComputerKeyPointerDown = (event: PointerEvent) => {
     event.preventDefault();
+    triggerKeyTapFlash(event.currentTarget as HTMLElement);
     computerKeyPressRef.current = {
       pointerId: event.pointerId,
       startX: event.clientX,
@@ -297,9 +333,11 @@ export function MobileComputerKeyboard({
   };
 
   const onComputerKeyPointerUp = (event: PointerEvent, spec: RemoteDesktopComputerKeySpec) => {
+    const key = event.currentTarget as HTMLElement;
     const press = computerKeyPressRef.current;
     computerKeyPressRef.current = null;
-    showComputerKeySwipe(event.currentTarget as HTMLElement, 'none');
+    showComputerKeySwipe(key, 'none');
+    triggerKeyTapFlash(key);
     const upper = remoteDesktopComputerUpperKey(spec);
     if (!press || press.pointerId !== event.pointerId || !upper) return;
     const dx = event.clientX - press.startX;
@@ -319,7 +357,8 @@ export function MobileComputerKeyboard({
     pressComputerKey(upper);
   };
 
-  const onComputerKeyClick = (spec: RemoteDesktopComputerKeySpec) => {
+  const onComputerKeyClick = (event: MouseEvent, spec: RemoteDesktopComputerKeySpec) => {
+    triggerKeyTapFlash(event.currentTarget as HTMLElement);
     if (Date.now() - computerKeySwipedAtRef.current < COMPUTER_KEY_SWIPE_CLICK_GUARD_MS) {
       computerKeySwipedAtRef.current = 0;
       return;
@@ -419,7 +458,11 @@ export function MobileComputerKeyboard({
             role="tab"
             aria-selected={activeTab === 'ime'}
             class={activeTab === 'ime' ? 'is-active' : ''}
-            onClick={() => switchTab('ime')}
+            onPointerDown={(event) => triggerKeyTapFlash(event.currentTarget as HTMLElement)}
+            onClick={(event) => {
+              triggerKeyTapFlash(event.currentTarget as HTMLElement);
+              switchTab('ime');
+            }}
           >{t('remote_desktop.mobile_keyboard_tab_ime')}</button>
           {voiceAvailable && inputEnabled && onVoiceTrigger && (
             <button
@@ -427,9 +470,11 @@ export function MobileComputerKeyboard({
               class="remote-desktop-voice-trigger"
               aria-label={t('voice.voice_input')}
               title={t('voice.voice_input')}
+              onPointerDown={(event) => triggerKeyTapFlash(event.currentTarget as HTMLElement)}
               onClick={(event) => {
                 event.preventDefault();
                 event.stopPropagation();
+                triggerKeyTapFlash(event.currentTarget as HTMLElement);
                 onVoiceTrigger();
               }}
               onKeyDown={(event) => event.stopPropagation()}
@@ -448,13 +493,21 @@ export function MobileComputerKeyboard({
             role="tab"
             aria-selected={activeTab === 'keys'}
             class={activeTab === 'keys' ? 'is-active' : ''}
-            onClick={() => switchTab('keys')}
+            onPointerDown={(event) => triggerKeyTapFlash(event.currentTarget as HTMLElement)}
+            onClick={(event) => {
+              triggerKeyTapFlash(event.currentTarget as HTMLElement);
+              switchTab('keys');
+            }}
           >{t('remote_desktop.mobile_keyboard_tab_keys')}</button>
         </div>
         <button
           type="button"
           aria-label={t('remote_desktop.close_mobile_keyboard')}
-          onClick={handleClose}
+          onPointerDown={(event) => triggerKeyTapFlash(event.currentTarget as HTMLElement)}
+          onClick={(event) => {
+            triggerKeyTapFlash(event.currentTarget as HTMLElement);
+            handleClose();
+          }}
         >×</button>
       </div>
 
@@ -535,8 +588,14 @@ export function MobileComputerKeyboard({
                   type="button"
                   aria-label={t('remote_desktop.computer_key', { key: spec.label })}
                   disabled={!inputEnabled}
-                  onPointerDown={(event) => event.preventDefault()}
-                  onClick={() => pressComputerKey(spec)}
+                  onPointerDown={(event) => {
+                    event.preventDefault();
+                    triggerKeyTapFlash(event.currentTarget as HTMLElement);
+                  }}
+                  onClick={(event) => {
+                    triggerKeyTapFlash(event.currentTarget as HTMLElement);
+                    pressComputerKey(spec);
+                  }}
                 >
                   {spec.label}
                 </button>
@@ -566,8 +625,14 @@ export function MobileComputerKeyboard({
                     aria-label={t('remote_desktop.computer_key', { key: label })}
                     aria-pressed={Boolean(heldMod)}
                     disabled={!inputEnabled}
-                    onPointerDown={(event) => event.preventDefault()}
-                    onClick={() => pressComputerKey(spec)}
+                    onPointerDown={(event) => {
+                      event.preventDefault();
+                      triggerKeyTapFlash(event.currentTarget as HTMLElement);
+                    }}
+                    onClick={(event) => {
+                      triggerKeyTapFlash(event.currentTarget as HTMLElement);
+                      pressComputerKey(spec);
+                    }}
                   >
                     {label}
                   </button>
@@ -630,7 +695,7 @@ export function MobileComputerKeyboard({
                             onPointerMove={(event) => onComputerKeyPointerMove(event, spec)}
                             onPointerUp={(event) => onComputerKeyPointerUp(event, spec)}
                             onPointerCancel={(event) => onComputerKeyPointerCancel(event, spec)}
-                            onClick={() => onComputerKeyClick(spec)}
+                            onClick={(event) => onComputerKeyClick(event, spec)}
                           >
                             {spec.upper && <span class="remote-desktop-computer-key-upper" aria-hidden="true">{spec.upper}</span>}
                             {label}

@@ -1,0 +1,110 @@
+/**
+ * @vitest-environment jsdom
+ */
+import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
+import { h } from 'preact';
+import { render, fireEvent, cleanup } from '@testing-library/preact';
+
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({
+    t: (key: string, opts?: Record<string, unknown>) =>
+      (typeof opts?.key === 'string' ? `${key}:${opts.key}` : key),
+  }),
+}));
+
+import {
+  clearKeyPressedTimers,
+  flashKeyPressedElement,
+  MOBILE_KEY_TAP_FLASH_MS,
+  MobileComputerKeyboard,
+} from '../../src/components/MobileComputerKeyboard.js';
+
+describe('MobileComputerKeyboard instant tap press feedback', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  it('adds is-key-pressed immediately on pointerdown, resets timer on rapid re-tap, and removes after 140ms', () => {
+    const timers = new Map<HTMLElement, ReturnType<typeof setTimeout>>();
+    const btn = document.createElement('button');
+    flashKeyPressedElement(btn, timers);
+    expect(btn.classList.contains('is-key-pressed')).toBe(true);
+
+    vi.advanceTimersByTime(MOBILE_KEY_TAP_FLASH_MS - 20);
+    expect(btn.classList.contains('is-key-pressed')).toBe(true);
+
+    // Re-tap refreshes the 140ms hold instead of clearing early from the first timer.
+    flashKeyPressedElement(btn, timers);
+    vi.advanceTimersByTime(40);
+    expect(btn.classList.contains('is-key-pressed')).toBe(true);
+
+    vi.advanceTimersByTime(MOBILE_KEY_TAP_FLASH_MS);
+    expect(btn.classList.contains('is-key-pressed')).toBe(false);
+    expect(timers.size).toBe(0);
+
+    // Unmount helper clears active timers and class synchronously.
+    flashKeyPressedElement(btn, timers);
+    expect(btn.classList.contains('is-key-pressed')).toBe(true);
+    clearKeyPressedTimers(timers);
+    expect(btn.classList.contains('is-key-pressed')).toBe(false);
+    expect(timers.size).toBe(0);
+  });
+
+  it('flashes quick keys, modifiers, computer keys, and head buttons and clears cleanly on unmount', () => {
+    const onKeyPress = vi.fn();
+    const { container, unmount } = render(
+      h(MobileComputerKeyboard, {
+        inputEnabled: true,
+        targetPlatform: 'darwin',
+        tab: 'keys',
+        onClose: vi.fn(),
+        onImeText: vi.fn(),
+        onKeyPress,
+      }),
+    );
+
+    const quickEsc = container.querySelector('.remote-desktop-combo-quick-keys button') as HTMLButtonElement;
+    const modBtn = container.querySelector('.remote-desktop-combo-modifiers button') as HTMLButtonElement;
+    const keyCap = container.querySelector('.remote-desktop-computer-keyboard-row button') as HTMLButtonElement;
+
+    expect(quickEsc).toBeTruthy();
+    expect(modBtn).toBeTruthy();
+    expect(keyCap).toBeTruthy();
+
+    fireEvent.pointerDown(quickEsc);
+    expect(quickEsc.classList.contains('is-key-pressed')).toBe(true);
+    fireEvent.click(quickEsc);
+    expect(onKeyPress).toHaveBeenCalledTimes(1);
+
+    fireEvent.pointerDown(modBtn);
+    expect(modBtn.classList.contains('is-key-pressed')).toBe(true);
+
+    fireEvent.pointerDown(keyCap);
+    expect(keyCap.classList.contains('is-key-pressed')).toBe(true);
+
+    vi.advanceTimersByTime(MOBILE_KEY_TAP_FLASH_MS + 10);
+    expect(quickEsc.classList.contains('is-key-pressed')).toBe(false);
+    expect(modBtn.classList.contains('is-key-pressed')).toBe(false);
+    expect(keyCap.classList.contains('is-key-pressed')).toBe(false);
+
+    // Active flash must clear cleanly without leaked timers when component unmounts.
+    fireEvent.pointerDown(keyCap);
+    expect(keyCap.classList.contains('is-key-pressed')).toBe(true);
+    unmount();
+    expect(keyCap.classList.contains('is-key-pressed')).toBe(false);
+  });
+
+  it('does not add is-key-pressed to disabled buttons', () => {
+    const timers = new Map<HTMLElement, ReturnType<typeof setTimeout>>();
+    const btn = document.createElement('button');
+    btn.disabled = true;
+    flashKeyPressedElement(btn, timers);
+    expect(btn.classList.contains('is-key-pressed')).toBe(false);
+    expect(timers.size).toBe(0);
+  });
+});
