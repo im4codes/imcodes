@@ -193,7 +193,11 @@ async function resolvePendingHistoryBucketRescans(serverUrl: string): Promise<{ 
     let pushResolved = !rescan.includePush;
     let laResolved = !rescan.includeLiveActivity;
     if (rescan.includeLiveActivity) {
-      const laStatus = await getRegisteredLiveActivityTargetsWithStatus(rescan.serverUrl, rescan.userId).catch(() => ({
+      const laStatus = await getRegisteredLiveActivityTargetsWithStatus(
+        rescan.serverUrl,
+        rescan.userId,
+        { includePending: false },
+      ).catch(() => ({
         targets: [],
         storageUnavailable: true,
       }));
@@ -201,12 +205,14 @@ async function resolvePendingHistoryBucketRescans(serverUrl: string): Promise<{ 
         hasUnavailable = true;
       } else {
         for (const t of laStatus.targets) {
-          if (t.cleanupKind === 'history' || !t.token) continue;
-          if ((t.updatedAt ?? 0) <= rescan.capturedBeforeAt && (!rescan.excludeUserId || t.userId !== rescan.excludeUserId)) {
+          if (t.cleanupKind === 'history' || t.cleanupKind === 'logout_revoke' || !t.token) continue;
+          const effectiveAt = t.lastConfirmedAt ?? (t.updatedAt ?? 0);
+          const effectiveGen = t.lastConfirmedGeneration ?? t.generation;
+          if (effectiveAt <= rescan.capturedBeforeAt && (!rescan.excludeUserId || t.userId !== rescan.excludeUserId)) {
             await recordPendingPushUnregister({
               targetKind: 'live_activity',
               cleanupKind: 'history',
-              registrationGeneration: t.generation,
+              registrationGeneration: effectiveGen,
               liveActivityTokenKind: t.tokenKind,
               bundleId: t.bundleId ?? null,
               serverUrl: t.serverUrl,
@@ -224,7 +230,11 @@ async function resolvePendingHistoryBucketRescans(serverUrl: string): Promise<{ 
       }
     }
     if (rescan.includePush) {
-      const pushStatus = await getRegisteredPushTargetsWithStatus(rescan.serverUrl, rescan.userId).catch(() => ({
+      const pushStatus = await getRegisteredPushTargetsWithStatus(
+        rescan.serverUrl,
+        rescan.userId,
+        { includePending: false },
+      ).catch(() => ({
         targets: [],
         storageUnavailable: true,
       }));
@@ -232,11 +242,13 @@ async function resolvePendingHistoryBucketRescans(serverUrl: string): Promise<{ 
         hasUnavailable = true;
       } else {
         for (const t of pushStatus.targets) {
-          if (t.cleanupKind === 'history' || t.pushUnregistered || !t.token) continue;
-          if ((t.updatedAt ?? 0) <= rescan.capturedBeforeAt && (!rescan.excludeUserId || t.userId !== rescan.excludeUserId)) {
+          if (t.cleanupKind === 'history' || t.cleanupKind === 'logout_revoke' || Boolean(t.revokeKeyId) || t.pushUnregistered || !t.token) continue;
+          const effectiveAt = t.lastConfirmedAt ?? (t.updatedAt ?? 0);
+          const effectiveGen = t.lastConfirmedGeneration ?? t.generation;
+          if (effectiveAt <= rescan.capturedBeforeAt && (!rescan.excludeUserId || t.userId !== rescan.excludeUserId)) {
             await recordPendingPushUnregister({
               cleanupKind: 'history',
-              registrationGeneration: t.generation,
+              registrationGeneration: effectiveGen,
               serverUrl: t.serverUrl,
               userId: t.userId ?? null,
               token: t.token,

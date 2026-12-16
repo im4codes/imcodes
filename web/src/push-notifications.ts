@@ -1084,7 +1084,7 @@ async function registerDeviceToken(
         serverUrl: normalizedUrl,
         userId: activeUserId,
         generation: generation ?? nativePushGeneration,
-        confirmed: wasConfirmed,
+        confirmed: false,
         supersedeHistory: false,
       });
       const attempt = await fetchPushWithJsonDeadline({
@@ -1402,7 +1402,7 @@ async function registerSingleLiveActivityToken(
           serverUrl: normalizedUrl,
           userId: activeUserId,
           generation,
-          confirmed: wasConfirmed,
+          confirmed: false,
         },
         opId,
       );

@@ -2581,4 +2581,449 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
     expect(updaterMocks.next).toHaveBeenCalledWith({ id: 'builtin' });
     expect(updaterMocks.delete).toHaveBeenCalledWith({ id: 'ota-next-origin' });
   }, 15_000);
+
+  it('[Round 5 P0-1] scoped cleanupOpId prevents late SignOutAll or Logout from deleting post-drain Bob after foreground drain consumes the record', async () => {
+    vi.useFakeTimers();
+    nativeState.isNative = true;
+    nativeState.platform = 'ios';
+
+    const bio = await import('../src/biometric-auth.js');
+    const registry = await import('../src/push-token-registry.js');
+    const pushSwitch = await import('../src/push-account-switch.js');
+    bio.resetPendingAccountCleanupsForTests();
+    registry.resetPushTokenRegistryForTests();
+    pushSwitch.resetHistoryPushRetryTimersForTests();
+    await import('../src/native.js').then((n) => n.setServerUrl('https://native.example'));
+
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-charlie',
+      apiKey: 'charlie-key',
+      keyId: 'kid-charlie',
+      username: 'charlie',
+      displayName: 'Charlie',
+    });
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      apiKey: 'alice-key',
+      keyId: 'kid-alice',
+      username: 'alice',
+      displayName: 'Alice',
+    });
+    await registry.recordPendingPushUnregister({
+      cleanupKind: 'logout_revoke',
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      token: 'slow-r5-tok',
+      platform: 'ios',
+      apiKey: 'alice-key',
+      revokeKeyId: null,
+      pushUnregistered: false,
+      keyRevoked: true,
+    });
+    localStorage.setItem('deck_server_url', 'https://native.example');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-alice', baseUrl: 'https://native.example' }));
+
+    let resolveSlowUnreg!: () => void;
+    fetchMock.mockImplementation(async (url: string, req: { body?: unknown }) => {
+      const path = new URL(url, 'https://native.example').pathname;
+      if (path === '/api/auth/user/me') {
+        return makeJsonResponse({ id: 'user-alice', username: 'alice', display_name: 'Alice', is_admin: false, has_password: true });
+      }
+      if (path === '/api/push/unregister') {
+        const parsed = typeof req.body === 'string' ? JSON.parse(req.body) as { token?: string } : {};
+        if (parsed.token === 'slow-r5-tok') {
+          return await new Promise<Response>((resolve) => {
+            resolveSlowUnreg = () => resolve(makeJsonResponse({ ok: true }));
+          });
+        }
+        return makeJsonResponse({ ok: true });
+      }
+      if (path === '/api/auth/oauth/config') return makeJsonResponse({ github: false, google: false });
+      if (path === '/api/auth/email/config') return makeJsonResponse({ enabled: false });
+      if (path === '/api/server') return makeJsonResponse({ servers: [] });
+      return makeJsonResponse({ ok: true, servers: {}, value: null });
+    });
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(4_600); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_200); });
+    await act(async () => {
+      await vi.dynamicImportSettled();
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(screen.getByTestId('dashboard-page')).toBeTruthy();
+
+    // Part A: Start Sign Out All (creates cleanupOpId, then stalls on slow push unregister)
+    fireEvent.click(screen.getAllByTestId('account-switcher-trigger')[0]!);
+    fireEvent.click(screen.getByTestId('sign-out-all-btn'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+    expect(prefsStore.get('deck_pending_account_cleanup_v1:https%3A%2F%2Fnative.example')).toBeTruthy();
+
+    // Foreground drain consumes Alice's pending cleanup BEFORE late SignOutAll finishes!
+    await bio.drainPendingAccountCleanups('https://native.example');
+    expect(prefsStore.get('deck_pending_account_cleanup_v1:https%3A%2F%2Fnative.example')).toBeUndefined();
+    expect(await bio.listSavedAccounts('https://native.example')).toEqual([]);
+
+    // User logs in as Bob (even without bumping App loginCommitGenerationRef!)
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-bob',
+      apiKey: 'bob-key',
+      keyId: 'kid-bob',
+      username: 'bob',
+      displayName: 'Bob',
+    });
+
+    // Late SignOutAll finally finishes push teardown and enters executePendingAccountCleanup(cleanupOpId):
+    // Must recognize its cleanupOpId was already drained and NEVER fabricate a fresh mode='all' record to delete Bob!
+    await act(async () => {
+      resolveSlowUnreg?.();
+      await vi.advanceTimersByTimeAsync(3_500);
+    });
+    expect((await bio.listSavedAccounts('https://native.example')).map((a) => a.userId)).toEqual(['user-bob']);
+    expect(await bio.getActiveAccountId('https://native.example')).toBe('user-bob');
+    expect(await bio.getAuthKey('https://native.example')).toBe('bob-key');
+
+    // Part B: Direct executePendingAccountCleanup(cleanupOpId) counterexample after drain + login
+    const prepared = await bio.preparePendingAccountCleanup('https://native.example', { mode: 'all' });
+    expect(prepared?.opId).toBeTruthy();
+    await bio.drainPendingAccountCleanups('https://native.example');
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-charlie',
+      apiKey: 'charlie-key',
+      keyId: 'kid-charlie',
+      username: 'charlie',
+      displayName: 'Charlie',
+    });
+    const staleResult = await bio.executePendingAccountCleanup('https://native.example', {
+      cleanupOpId: prepared!.opId,
+      mode: 'all',
+      clearActiveSession: true,
+    });
+    expect(staleResult).toEqual({ outcome: 'cleaned', preservedCount: 1 });
+    expect((await bio.listSavedAccounts('https://native.example')).map((a) => a.userId)).toEqual(['user-charlie']);
+    expect(await bio.getAuthKey('https://native.example')).toBe('charlie-key');
+  }, 20_000);
+
+  it('[Round 5 P0-2] failed/timed-out pre-POST Push and Live Activity re-registrations never advance lastConfirmedGeneration/At or supersede gen1 history retries', async () => {
+    vi.useFakeTimers();
+    nativeState.isNative = true;
+    nativeState.platform = 'ios';
+
+    const registry = await import('../src/push-token-registry.js');
+    const push = await import('../src/push-notifications.js');
+    const coldSwitch = await import('../src/push-account-switch.js');
+    const bio = await import('../src/biometric-auth.js');
+
+    // Alice has confirmed gen1 Push & Live Activity registrations
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      apiKey: 'alice-key',
+      keyId: 'kid-alice',
+      username: 'alice',
+      displayName: 'Alice',
+    });
+    await registry.recordRegisteredPushTarget({
+      token: 'apns-tok-r5',
+      platform: 'ios',
+      apiKey: 'alice-key',
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      generation: 1,
+      confirmed: true,
+    });
+    await registry.markLiveActivityRegisterAttemptStarted({
+      token: 'la-tok-r5',
+      tokenKind: 'update',
+      bundleId: 'im.codes',
+      apiKey: 'alice-key',
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      generation: 1,
+      confirmed: true,
+    }, 'op-la-gen1');
+    await registry.markLiveActivityRegisterAttemptSettled({
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      token: 'la-tok-r5',
+      opId: 'op-la-gen1',
+      confirmed: true,
+    });
+
+    const initialPush = (await registry.getRegisteredPushTargets('https://native.example', 'user-alice'))[0]!;
+    const initialLa = (await registry.getRegisteredLiveActivityTargets('https://native.example', 'user-alice'))[0]!;
+    expect(initialPush.lastConfirmedGeneration).toBe(1);
+    expect(initialLa.lastConfirmedGeneration).toBe(1);
+    const capturedBeforeAt = Math.max(initialPush.lastConfirmedAt ?? 0, initialLa.lastConfirmedAt ?? 0) + 1;
+
+    // Queue Alice gen1 history retries for BOTH Push and Live Activity
+    await registry.recordPendingPushUnregister({
+      cleanupKind: 'history',
+      registrationGeneration: 1,
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      token: 'apns-tok-r5',
+      platform: 'ios',
+      apiKey: null,
+      revokeKeyId: null,
+      pushUnregistered: false,
+      keyRevoked: true,
+    });
+    await registry.recordPendingPushUnregister({
+      targetKind: 'live_activity',
+      cleanupKind: 'history',
+      registrationGeneration: 1,
+      liveActivityTokenKind: 'update',
+      bundleId: 'im.codes',
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      token: 'la-tok-r5',
+      platform: 'ios',
+      apiKey: null,
+      revokeKeyId: null,
+      pushUnregistered: false,
+      keyRevoked: true,
+    });
+
+    // Now Alice re-registers at gen5, but Push POST returns 500 and LA register settles unconfirmed
+    let pushPostAttempts = 0;
+    fetchMock.mockImplementation(async (url: string) => {
+      const path = new URL(url, 'https://native.example').pathname;
+      if (path === '/api/push/register') {
+        pushPostAttempts += 1;
+        return new Response(JSON.stringify({ error: 'internal_error' }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return makeJsonResponse({ ok: true });
+    });
+
+    const initPushP = push.initPushNotifications('alice-key', 'https://native.example', 'user-alice');
+    await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+    pushListeners.registration?.({ value: 'apns-tok-r5' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    await initPushP;
+    expect(pushPostAttempts).toBe(1);
+
+    await registry.markLiveActivityRegisterAttemptStarted({
+      token: 'la-tok-r5',
+      tokenKind: 'update',
+      bundleId: 'im.codes',
+      apiKey: 'alice-key',
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      generation: 5,
+      confirmed: false,
+    }, 'op-la-gen5');
+    await registry.markLiveActivityRegisterAttemptSettled({
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      token: 'la-tok-r5',
+      opId: 'op-la-gen5',
+      confirmed: false,
+    });
+
+    // Both confirmed flags stay true for logout safety, WHILE lastConfirmedGeneration MUST remain 1!
+    const pushBucketsOnly = await registry.getRegisteredPushTargetsWithStatus(
+      'https://native.example',
+      'user-alice',
+      { includePending: false },
+    );
+    const laBucketsOnly = await registry.getRegisteredLiveActivityTargetsWithStatus(
+      'https://native.example',
+      'user-alice',
+      { includePending: false },
+    );
+    expect(pushBucketsOnly.targets[0]?.confirmed).toBe(true);
+    expect(pushBucketsOnly.targets[0]?.lastConfirmedGeneration).toBe(1);
+    expect(pushBucketsOnly.targets[0]?.lastConfirmedAt).toBe(initialPush.lastConfirmedAt);
+    expect(laBucketsOnly.targets[0]?.confirmed).toBe(true);
+    expect(laBucketsOnly.targets[0]?.lastConfirmedGeneration).toBe(1);
+    expect(laBucketsOnly.targets[0]?.lastConfirmedAt).toBe(initialLa.lastConfirmedAt);
+
+    // Gen1 history retries MUST NOT be superseded!
+    const pendingBefore = await registry.getPendingPushUnregisters('https://native.example');
+    expect(pendingBefore.some((p) => p.token === 'apns-tok-r5' && p.cleanupKind === 'history')).toBe(true);
+    expect(pendingBefore.some((p) => p.token === 'la-tok-r5' && p.cleanupKind === 'history')).toBe(true);
+    expect(await registry.isHistoryTargetSuperseded('push', {
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      token: 'apns-tok-r5',
+      registrationGeneration: 1,
+      updatedAt: capturedBeforeAt,
+    })).toBe(false);
+    expect(await registry.isHistoryTargetSuperseded('live_activity', {
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      token: 'la-tok-r5',
+      registrationGeneration: 1,
+      updatedAt: capturedBeforeAt,
+    })).toBe(false);
+
+    // Reader with pending included STILL yields the history cleanup items rather than suppressing them
+    const pushAll = await registry.getRegisteredPushTargets('https://native.example', 'user-alice');
+    const laAll = await registry.getRegisteredLiveActivityTargets('https://native.example', 'user-alice');
+    expect(pushAll.some((t) => t.token === 'apns-tok-r5' && t.cleanupKind === 'history')).toBe(true);
+    expect(laAll.some((t) => t.token === 'la-tok-r5' && t.cleanupKind === 'history')).toBe(true);
+    void coldSwitch;
+  }, 15_000);
+
+  it('[Round 5 P0-3] resolvePendingHistoryBucketRescans never reads pending targets or overwrites logout_revoke (including revokeKeyId: null) with history', async () => {
+    vi.useFakeTimers();
+    nativeState.isNative = true;
+    nativeState.platform = 'ios';
+
+    const registry = await import('../src/push-token-registry.js');
+    const coldSwitch = await import('../src/push-account-switch.js');
+
+    // Seed active logout_revoke entries (WITH revokeKeyId: null, e.g. Live Activity & key-null Push logout)
+    await registry.recordPendingPushUnregister({
+      targetKind: 'live_activity',
+      cleanupKind: 'logout_revoke',
+      liveActivityTokenKind: 'update',
+      bundleId: 'im.codes',
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      token: 'la-logout-null-key',
+      platform: 'ios',
+      apiKey: 'alice-la-secret',
+      revokeKeyId: null,
+      pushUnregistered: false,
+      keyRevoked: true,
+    });
+    await registry.recordPendingPushUnregister({
+      cleanupKind: 'logout_revoke',
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      token: 'push-logout-null-key',
+      platform: 'ios',
+      apiKey: 'alice-push-secret',
+      revokeKeyId: null,
+      pushUnregistered: false,
+      keyRevoked: true,
+    });
+
+    // Even direct history writes on the exact same (targetKind, userId, token) MUST NOT clobber logout_revoke!
+    await registry.recordPendingPushUnregister({
+      targetKind: 'live_activity',
+      cleanupKind: 'history',
+      registrationGeneration: 1,
+      liveActivityTokenKind: 'update',
+      bundleId: 'im.codes',
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      token: 'la-logout-null-key',
+      platform: 'ios',
+      apiKey: null,
+      revokeKeyId: null,
+      pushUnregistered: false,
+      keyRevoked: true,
+    });
+
+    // Queue a PendingHistoryBucketRescan (as when storage had previously failed during logout/switch)
+    await registry.recordPendingHistoryBucketRescan({
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      excludeUserId: 'user-bob',
+      capturedBeforeAt: Date.now() + 10_000,
+      includePush: true,
+      includeLiveActivity: true,
+    });
+
+    // Keep unregister failing on initial switch drain so pending records stay inspected without wiping
+    fetchMock.mockImplementation(async () => new Response(JSON.stringify({ error: 'temporarily_unavailable' }), {
+      status: 503,
+      headers: { 'Content-Type': 'application/json' },
+    }));
+
+    expect((await registry.getRegisteredLiveActivityTargetsWithStatus('https://native.example', 'user-alice', { includePending: false })).targets).toEqual([]);
+    expect((await registry.getRegisteredPushTargetsWithStatus('https://native.example', 'user-alice', { includePending: false })).targets).toEqual([]);
+
+    await act(async () => {
+      await coldSwitch.drainPendingHistoryTargetsForTests('https://native.example');
+    });
+
+    const pending = await registry.getPendingPushUnregisters('https://native.example');
+    const laRevoke = pending.find((p) => p.token === 'la-logout-null-key');
+    const pushRevoke = pending.find((p) => p.token === 'push-logout-null-key');
+    expect(laRevoke?.cleanupKind).toBe('logout_revoke');
+    expect(laRevoke?.apiKey).toBe('alice-la-secret');
+    expect(pushRevoke?.cleanupKind).toBe('logout_revoke');
+    expect(pushRevoke?.apiKey).toBe('alice-push-secret');
+  }, 15_000);
+
+  it('[Round 5 P0-4] bounds hanging next(), cancelDelay(), and delete() on real origin_mismatch quarantines without blocking notifyAppReady', async () => {
+    vi.useFakeTimers();
+    nativeState.isNative = true;
+    nativeState.platform = 'ios';
+
+    // Case A: origin_mismatch where CapacitorUpdater.next({ id: 'builtin' }) hangs indefinitely
+    prefsStore.set('deck_server_url', 'https://s2.example');
+    prefsStore.set('deck_ota_bundle_meta:ota-next-r5a', JSON.stringify({
+      origin: 'https://s1.example',
+      edition: 'public',
+      versionSource: 'ci',
+      version: 60,
+      buildTime: '2026-12-03T00:00:00.000Z',
+    }));
+    updaterMocks.current.mockImplementation(async () => ({ bundle: { id: 'builtin', version: '1' } }));
+    updaterMocks.getNextBundle.mockImplementation(async () => ({ id: 'ota-next-r5a' }));
+    updaterMocks.next.mockImplementation(() => new Promise(() => {}));
+    updaterMocks.cancelDelay.mockImplementation(() => new Promise(() => {}));
+    updaterMocks.delete.mockImplementation(() => new Promise(() => {}));
+    fetchMock.mockImplementation(async (url: string) => {
+      if (String(url).endsWith('/app-build.json')) {
+        return makeJsonResponse({ buildId: 'builtin', buildTime: '2026-11-01T00:00:00.000Z', edition: 'public' });
+      }
+      return makeJsonResponse({ version: 1 });
+    });
+
+    const otaA = await import('../src/update-manager.js');
+    const initA = otaA.initUpdateManager();
+    await act(async () => { await vi.advanceTimersByTimeAsync(9_000); });
+    await initA;
+
+    expect(updaterMocks.next).toHaveBeenCalledWith({ id: 'builtin' });
+    expect(updaterMocks.delete).not.toHaveBeenCalled();
+    expect(updaterMocks.setMultiDelay).toHaveBeenCalledWith({ delayConditions: [{ kind: 'kill' }] });
+    expect(updaterMocks.notifyAppReady).toHaveBeenCalled();
+
+    // Case B: origin_mismatch where next({ id: 'builtin' }) succeeds, while cancelDelay() AND delete() hang forever
+    vi.resetModules();
+    updaterMocks.notifyAppReady.mockClear();
+    updaterMocks.next.mockClear();
+    updaterMocks.cancelDelay.mockClear();
+    updaterMocks.delete.mockClear();
+    updaterMocks.setMultiDelay.mockClear();
+    prefsStore.set('deck_ota_bundle_meta:ota-next-r5b', JSON.stringify({
+      origin: 'https://s1.example',
+      edition: 'public',
+      versionSource: 'ci',
+      version: 61,
+      buildTime: '2026-12-04T00:00:00.000Z',
+    }));
+    let nextBundleIdR5b: string | null = 'ota-next-r5b';
+    updaterMocks.getNextBundle.mockImplementation(async () => (nextBundleIdR5b ? { id: nextBundleIdR5b } : null));
+    updaterMocks.next.mockImplementation(async ({ id }: { id: string }) => {
+      nextBundleIdR5b = id === 'builtin' ? null : id;
+    });
+    updaterMocks.cancelDelay.mockImplementation(() => new Promise(() => {}));
+    updaterMocks.delete.mockImplementation(() => new Promise(() => {}));
+
+    const otaB = await import('../src/update-manager.js');
+    const initB = otaB.initUpdateManager();
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    await initB;
+
+    expect(updaterMocks.next).toHaveBeenCalledWith({ id: 'builtin' });
+    expect(updaterMocks.cancelDelay).toHaveBeenCalled();
+    expect(updaterMocks.delete).toHaveBeenCalledWith({ id: 'ota-next-r5b' });
+    expect(updaterMocks.notifyAppReady).toHaveBeenCalled();
+  }, 15_000);
 });
