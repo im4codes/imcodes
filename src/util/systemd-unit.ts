@@ -64,7 +64,9 @@ export function isManagedImcodesSystemdUnit(content: string): boolean {
   let section = '';
   let hasServiceSection = false;
   let lastDescription: string | undefined;
+  let lastType: string | undefined;
   let lastExecStart: string | undefined;
+  let execStartCount = 0;
 
   for (const rawLine of content.split(/\r?\n/)) {
     const trimmed = rawLine.trim();
@@ -79,12 +81,16 @@ export function isManagedImcodesSystemdUnit(content: string): boolean {
     if (!kv) continue;
     if (section === 'Unit' && kv.key === 'Description') {
       lastDescription = kv.value;
+    } else if (section === 'Service' && kv.key === 'Type') {
+      lastType = kv.value;
     } else if (section === 'Service' && kv.key === 'ExecStart') {
+      execStartCount++;
       lastExecStart = kv.value;
     }
   }
 
-  if (!hasServiceSection || lastExecStart === undefined) return false;
+  if (!hasServiceSection || execStartCount !== 1 || lastExecStart === undefined) return false;
+  if (lastType !== undefined && lastType.toLowerCase() !== 'simple') return false;
   const trustedDescription = lastDescription !== undefined && TRUSTED_DESCRIPTION_RE.test(lastDescription);
   if (lastDescription !== undefined && !trustedDescription) return false;
   return isManagedImcodesExecStartValue(lastExecStart, trustedDescription);

@@ -104,7 +104,7 @@ if [[ "$(uname -s)" == "Linux" ]]; then
   USER_SERVICE="$HOME/.config/systemd/user/imcodes.service"
   is_managed_imcodes_unit() {
     awk '
-      BEGIN { sec=""; desc=""; has_desc=0; exec=""; has_exec=0; has_service=0 }
+      BEGIN { sec=""; desc=""; has_desc=0; svc_type=""; has_type=0; exec=""; has_exec=0; exec_count=0; has_service=0 }
       {
         line = $0
         sub(/\r$/, "", line)
@@ -125,13 +125,18 @@ if [[ "$(uname -s)" == "Linux" ]]; then
         if (sec == "Unit" && key == "Description") {
           has_desc = 1
           desc = val
+        } else if (sec == "Service" && key == "Type") {
+          has_type = 1
+          svc_type = val
         } else if (sec == "Service" && key == "ExecStart") {
           has_exec = 1
+          exec_count++
           exec = val
         }
       }
       END {
-        if (!has_service || !has_exec || exec == "") exit 1
+        if (!has_service || exec_count != 1 || !has_exec || exec == "") exit 1
+        if (has_type && tolower(svc_type) != "simple") exit 1
         trusted_desc = 0
         if (has_desc) {
           d = tolower(desc)

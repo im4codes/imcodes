@@ -77,6 +77,12 @@ describe('systemd unit OOMPolicy=continue patching & ownership', () => {
     expect(isManagedImcodesSystemdUnit('[Unit]\nDescription=IM.codes Daemon\n[Service]\nExecStart=/usr/local/bin/custom-wrapper.sh --serve\n')).toBe(false);
     expect(isManagedImcodesSystemdUnit('[Unit]\nDescription=Custom App\n[Service]\nExecStart=/opt/imcodes/bin/imcodes-launch.sh start --foreground\n')).toBe(false);
     expect(isManagedImcodesSystemdUnit('[Unit]\nDescription=IM.codes Daemon\n')).toBe(false);
+    // Multi-command / Type=oneshot / reset ExecStart units MUST be rejected
+    expect(isManagedImcodesSystemdUnit('[Service]\nType=oneshot\nExecStart=/usr/local/bin/custom-prepare\nExecStart=/usr/local/bin/imcodes start --foreground\n')).toBe(false);
+    expect(isManagedImcodesSystemdUnit('[Service]\nExecStart=/usr/local/bin/custom-prepare\nExecStart=/usr/local/bin/imcodes start --foreground\n')).toBe(false);
+    expect(isManagedImcodesSystemdUnit('[Service]\nExecStart=/usr/local/bin/custom-prepare\nExecStart=\nExecStart=/usr/local/bin/imcodes start --foreground\n')).toBe(false);
+    expect(isManagedImcodesSystemdUnit('[Service]\nType=oneshot\nExecStart=/usr/local/bin/imcodes start --foreground\n')).toBe(false);
+    expect(isManagedImcodesSystemdUnit('[Unit]\nDescription=IM.codes Daemon\n[Service]\nType=simple\nExecStart=/opt/imcodes/bin/imcodes-launch.sh start --foreground\n')).toBe(true);
   });
 
   it('normalizes whitespace around = and eliminates shadowed OOMPolicy = stop while keeping non-[Service] sections untouched', () => {
@@ -229,6 +235,16 @@ describe('repairInstalledSystemdServiceUnit', () => {
       execDaemonReload: () => { reloadCalls++; },
     })).toEqual({ changed: false, reason: 'unmanaged', unitPath: customWrapperPath });
     expect(readFileSync(customWrapperPath, 'utf8')).toBe(customWrapperOriginal);
+
+    const oneshotMultiPath = join(dir, 'oneshot-multi.service');
+    const oneshotMultiOriginal = '[Service]\nType=oneshot\nExecStart=/usr/local/bin/custom-prepare\nExecStart=/usr/local/bin/imcodes start --foreground\n';
+    writeFileSync(oneshotMultiPath, oneshotMultiOriginal, 'utf8');
+    expect(repairInstalledSystemdServiceUnit({
+      unitPath: oneshotMultiPath,
+      platform: 'linux',
+      execDaemonReload: () => { reloadCalls++; },
+    })).toEqual({ changed: false, reason: 'unmanaged', unitPath: oneshotMultiPath });
+    expect(readFileSync(oneshotMultiPath, 'utf8')).toBe(oneshotMultiOriginal);
     expect(reloadCalls).toBe(1);
   });
 });
@@ -304,6 +320,17 @@ describe('bundled runtime upgrade systemd OOMPolicy=continue support', () => {
       execStart: newExec,
     })).toBeNull();
     expect(readFileSync(customWrapperPath, 'utf8')).toBe(customWrapperText);
+
+    // Multi-command Type=oneshot unit with trailing imcodes start is skipped byte-for-byte
+    const oneshotMultiPath = join(dir, 'oneshot-multi.service');
+    const oneshotMultiText = '[Service]\nType=oneshot\nExecStart=/usr/local/bin/custom-prepare\nExecStart=/usr/local/bin/imcodes start --foreground\n';
+    writeFileSync(oneshotMultiPath, oneshotMultiText, 'utf8');
+    expect(prepareServiceLaunchTarget({
+      kind: 'systemd',
+      filePath: oneshotMultiPath,
+      execStart: newExec,
+    })).toBeNull();
+    expect(readFileSync(oneshotMultiPath, 'utf8')).toBe(oneshotMultiText);
 
     // CRLF preservation with [Service] + non-[Service] safety
     const crlfUnit = '[Unit]\r\nDescription=imcodes\r\n[Service]\r\nExecStart=/old/node /old/imcodes/dist/src/index.js start\r\n';
@@ -452,6 +479,11 @@ describe('POSIX upgrade script regenerate_launch_chain OOMPolicy=continue suppor
     const customWrapperRes = runPosixRegenerate(customWrapperUnit);
     expect(customWrapperRes.unit).toBe(customWrapperUnit);
     expect(customWrapperRes.calls).toEqual([]);
+
+    const oneshotMultiUnit = '[Service]\nType=oneshot\nExecStart=/usr/local/bin/custom-prepare\nExecStart=/usr/local/bin/imcodes start --foreground\n';
+    const oneshotMultiRes = runPosixRegenerate(oneshotMultiUnit);
+    expect(oneshotMultiRes.unit).toBe(oneshotMultiUnit);
+    expect(oneshotMultiRes.calls).toEqual([]);
   });
 });
 
@@ -525,5 +557,8 @@ describe('scripts/restart-daemon.sh systemd patcher safety & OOMPolicy=continue'
 
     const symOriginal = '[Unit]\nDescription=IM.codes Daemon\n[Service]\nExecStart=/old/imcodes/bin/imcodes-launch.sh start\n';
     expect(runRestartUnitPatch({ symlinkTo: symOriginal }).unit).toBe(symOriginal);
+
+    const oneshotMulti = '[Service]\nType=oneshot\nExecStart=/usr/local/bin/custom-prepare\nExecStart=/usr/local/bin/imcodes start --foreground\n';
+    expect(runRestartUnitPatch(oneshotMulti).unit).toBe(oneshotMulti);
   });
 });

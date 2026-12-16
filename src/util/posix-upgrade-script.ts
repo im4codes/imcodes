@@ -660,7 +660,7 @@ NEW_LAUNCH_AGENT_CLI="$GLOBAL_ROOT/imcodes/dist/src/util/macos-launch-agent-cli.
 # A same-named service with a custom command or generic node entrypoint is not ours to rewrite.
 owned_systemd_launch_chain() {
   awk '
-    BEGIN { sec=""; desc=""; has_desc=0; exec=""; has_exec=0; has_service=0 }
+    BEGIN { sec=""; desc=""; has_desc=0; svc_type=""; has_type=0; exec=""; has_exec=0; exec_count=0; has_service=0 }
     {
       line = $0
       sub(/\\r$/, "", line)
@@ -681,13 +681,18 @@ owned_systemd_launch_chain() {
       if (sec == "Unit" && key == "Description") {
         has_desc = 1
         desc = val
+      } else if (sec == "Service" && key == "Type") {
+        has_type = 1
+        svc_type = val
       } else if (sec == "Service" && key == "ExecStart") {
         has_exec = 1
+        exec_count++
         exec = val
       }
     }
     END {
-      if (!has_service || !has_exec || exec == "") exit 1
+      if (!has_service || exec_count != 1 || !has_exec || exec == "") exit 1
+      if (has_type && tolower(svc_type) != "simple") exit 1
       trusted_desc = 0
       if (has_desc) {
         d = tolower(desc)
