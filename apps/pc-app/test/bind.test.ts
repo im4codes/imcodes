@@ -11,7 +11,9 @@ import {
   COOKIE_SESSION as SHARED_COOKIE_SESSION,
   HEADER_CSRF as SHARED_HEADER_CSRF,
 } from '../../../shared/cookie-names.js';
+import { API_KEY_SCOPE_BIND_ONLY as SHARED_API_KEY_SCOPE_BIND_ONLY } from '../../../shared/api-key-bind.js';
 import {
+  API_KEY_SCOPE_BIND_ONLY,
   BindCoordinator,
   COOKIE_CSRF,
   COOKIE_SESSION,
@@ -156,6 +158,8 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
     expect(COOKIE_CSRF).toBe('rcc_csrf');
     expect(HEADER_CSRF).toBe(SHARED_HEADER_CSRF);
     expect(HEADER_CSRF).toBe('X-CSRF-Token');
+    expect(API_KEY_SCOPE_BIND_ONLY).toBe(SHARED_API_KEY_SCOPE_BIND_ONLY);
+    expect(API_KEY_SCOPE_BIND_ONLY).toBe('bind_only');
 
     expect(
       sameOriginCookie({ name: 'rcc_session', domain: 'app.im.codes', path: '/', secure: true }, 'https://app.im.codes'),
@@ -264,13 +268,18 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
     });
 
     expect(messageBoxes).toHaveLength(0);
-    expect(fetchCalls).toHaveLength(1);
+    expect(fetchCalls).toHaveLength(2);
     expect(fetchCalls[0]?.url).toBe('https://app.im.codes/api/auth/user/me/keys');
     const sentHeaders = fetchCalls[0]?.init?.headers as Record<string, string>;
     expect(sentHeaders.origin).toBe('https://app.im.codes');
     expect(sentHeaders.cookie).toBe('rcc_session=authoritative-jwt-1; rcc_csrf=authoritative-csrf-1');
     expect(sentHeaders[HEADER_CSRF]).toBe('authoritative-csrf-1');
-    expect(JSON.parse(String(fetchCalls[0]?.init?.body))).toEqual({ label: 'PC App · studio-mac' });
+    expect(JSON.parse(String(fetchCalls[0]?.init?.body))).toEqual({
+      label: 'PC App · studio-mac',
+      scope: API_KEY_SCOPE_BIND_ONLY,
+    });
+    expect(fetchCalls[1]?.url).toBe('https://app.im.codes/api/auth/user/me/keys/key_123');
+    expect(fetchCalls[1]?.init?.method).toBe('DELETE');
     expect(cliCalls).toHaveLength(1);
     expect(cliCalls[0]?.args).toEqual([
       'bind',
@@ -388,7 +397,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
     const [r1, r2] = await Promise.all([p1, p2]);
     expect(r1.status).toBe('bound');
     expect(r2.status).toBe('in_flight');
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
     expect(cliSpy).toHaveBeenCalledTimes(1);
     expect(coord.isInFlight('https://race.im.codes')).toBe(false);
   });
@@ -545,7 +554,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
     const manualOutcome = await shell.bind.triggerManualBind();
     expect(manualOutcome.status).toBe('bound');
     expect(prompts).toHaveLength(3);
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
     expect(cliSpy).toHaveBeenCalledTimes(1);
     const cliEnv = cliSpy.mock.calls[0]?.[2]?.env;
     expect(cliEnv?.PATH?.startsWith(`${path.join(resourcesPath, 'bin')}:`)).toBe(true);
@@ -914,7 +923,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
     const checkResult = await coord.checkLaunchAgentOnStartup();
     expect(checkResult.rebindRequested).toBe(true);
     expect(readFileSync(plistPath, 'utf8')).toBe(badPathXml); // Plist never directly modified by shell!
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
     expect(cliSpy).toHaveBeenCalledTimes(1);
     expect(shownBoxes[0]?.buttons).toEqual(['Later', 'Rebind Now']);
 
@@ -1160,7 +1169,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
     const manualOutcome = await shell.bind.triggerManualBind();
     expect(manualOutcome.status).toBe('bound');
     expect(prompts).toHaveLength(2);
-    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(fetchSpy).toHaveBeenCalledTimes(4);
   });
 
   it('preserves Keep Existing across Set-Cookie overwrite renewals and app restarts, and degrades gracefully on bad store', async () => {
@@ -1386,6 +1395,13 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
           csrfHeader: 'prod-csrf-val',
           cookie: 'rcc_session=prod-jwt-val; rcc_csrf=prod-csrf-val',
         },
+        {
+          method: 'DELETE',
+          path: '/api/auth/user/me/keys/key_prod_1',
+          origin: normalizedOrigin,
+          csrfHeader: 'prod-csrf-val',
+          cookie: 'rcc_session=prod-jwt-val; rcc_csrf=prod-csrf-val',
+        },
       ]);
 
       // 2. Deterministic CLI failure: DELETE rollback ALSO passes production csrfMiddleware -> 204 (not 403)
@@ -1479,7 +1495,8 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
     await vi.waitFor(() => {
       expect(notifications).toHaveLength(1);
     });
-    expect(fetchCalls).toHaveLength(1);
+    expect(fetchCalls).toHaveLength(2);
+    expect(fetchCalls[1]?.init?.method).toBe('DELETE');
 
     // 3. When bound to a different server, rcc_session before rcc_csrf must NOT prompt or set askedThisLogin,
     //    and rcc_csrf removal (both overwrite and explicit) must NOT clear askedThisLogin or loop.
@@ -2326,7 +2343,10 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
 
         const reuseOutcome = await coordReuse.maybeBind('https://app.im.codes', cookies);
         expect(reuseOutcome).toEqual({ status: 'bound' });
-        expect(fetchCalls).toEqual([{ method: 'POST', url: 'https://app.im.codes/api/auth/user/me/keys' }]);
+        expect(fetchCalls).toEqual([
+          { method: 'POST', url: 'https://app.im.codes/api/auth/user/me/keys' },
+          { method: 'DELETE', url: 'https://app.im.codes/api/auth/user/me/keys/key_single_1' },
+        ]);
         expect(spawnArgs).toHaveLength(5);
         expect(spawnArgs[0]?.[1]).toBe('https://app.im.codes/bind/deck_single_1');
         expect(spawnArgs[4]?.[1]).toBe('https://app.im.codes/bind/deck_single_1');
@@ -2538,7 +2558,10 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
         const res = await coord.maybeBind('https://app.im.codes', cookies);
         expect(res).toEqual({ status: 'bound' });
         expect(replacePrompts).toBe(1);
-        expect(fetchCalls).toEqual([{ method: 'POST', url: 'https://app.im.codes/api/auth/user/me/keys' }]);
+        expect(fetchCalls).toEqual([
+          { method: 'POST', url: 'https://app.im.codes/api/auth/user/me/keys' },
+          { method: 'DELETE', url: 'https://app.im.codes/api/auth/user/me/keys/key_replace_1' },
+        ]);
         expect(spawnArgs).toHaveLength(5);
         expect(spawnArgs[4]?.[1]).toBe('https://app.im.codes/bind/deck_replace_1');
       }
@@ -2646,7 +2669,8 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
         promptWc!.emit('will-navigate', { preventDefault: () => {} }, `${BIND_FAILURE_PROMPT_ORIGIN}/retry`);
 
         expect(await pending).toEqual({ status: 'bound' });
-        expect(fetchCalls).toHaveLength(1);
+        expect(fetchCalls).toHaveLength(2);
+        expect(fetchCalls[1]?.method).toBe('DELETE');
         expect(spawnArgs).toHaveLength(5);
         expect(spawnArgs[4]?.[1]).toBe('https://app.im.codes/bind/deck_same_1');
       }
@@ -2731,6 +2755,9 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
             return child as never;
           }) as never,
           fetch: (async (_url: string | URL | Request, init?: RequestInit) => {
+            if ((init?.method ?? 'GET').toUpperCase() === 'DELETE') {
+              return new Response(null, { status: 204 });
+            }
             const headers = (init?.headers ?? {}) as Record<string, string>;
             const cookie = headers.cookie ?? '';
             mintedByCookie.push(cookie);
@@ -2848,6 +2875,9 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
             return child as never;
           }) as never,
           fetch: (async (_url: string | URL | Request, init?: RequestInit) => {
+            if ((init?.method ?? 'GET').toUpperCase() === 'DELETE') {
+              return new Response(null, { status: 204 });
+            }
             const headers = (init?.headers ?? {}) as Record<string, string>;
             mintedFor.push(headers.cookie ?? '');
             const idx = mintedFor.length;
@@ -3262,7 +3292,11 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
 
         const out = await coord.maybeBind('https://app.im.codes', cookies);
         expect(out).toEqual({ status: 'bound' });
-        expect(fetchCalls).toHaveLength(2);
+        expect(fetchCalls).toEqual([
+          { method: 'POST', url: 'https://app.im.codes/api/auth/user/me/keys' },
+          { method: 'POST', url: 'https://app.im.codes/api/auth/user/me/keys' },
+          { method: 'DELETE', url: 'https://app.im.codes/api/auth/user/me/keys/k_unk_2' },
+        ]);
         expect(cliKeys).toEqual([
           'https://app.im.codes/bind/deck_unk_1',
           'https://app.im.codes/bind/deck_unk_2',
@@ -3376,6 +3410,9 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
             return child as never;
           }) as never,
           fetch: (async (_url: string | URL | Request, init?: RequestInit) => {
+            if ((init?.method ?? 'GET').toUpperCase() === 'DELETE') {
+              return new Response(null, { status: 204 });
+            }
             const headers = (init?.headers ?? {}) as Record<string, string>;
             mintedCookies.push(headers.cookie ?? '');
             const idx = mintedCookies.length;
@@ -3635,5 +3672,150 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
+  });
+
+  it('keeps bind successful and invokes onStateChanged/notification even when post-bind key revocation returns 500 or rejects', async () => {
+    for (const revokeFailureMode of ['http_500', 'network_throw'] as const) {
+      const origin = 'https://app.im.codes';
+      const cookies = createFakeCookies({
+        [origin]: [
+          { name: COOKIE_SESSION, value: 'jwt-revoke-resilient' },
+          { name: COOKIE_CSRF, value: 'csrf-revoke-resilient' },
+        ],
+      });
+      const fetchCalls: Array<{ method: string; url: string; body?: string }> = [];
+      const notifications: Array<{ title: string; body: string }> = [];
+      let stateChanged = 0;
+
+      const coord = new BindCoordinator({
+        platform: 'linux',
+        imcodesHome: path.join(tempRoot, `home-${revokeFailureMode}`),
+        resourcesPath,
+        plistPath,
+        hostname: () => 'linux-box',
+        getCurrentTrustedOrigin: () => origin,
+        onDidNavigateTrustedOrigin: () => () => {},
+        showMessageBox: async () => ({ response: 0 }),
+        showNotification: (n) => notifications.push(n),
+        onStateChanged: () => {
+          stateChanged += 1;
+        },
+        probeSystemTmux: () => true,
+        fetch: (async (url: string | URL | Request, init?: RequestInit) => {
+          const method = init?.method ?? 'GET';
+          fetchCalls.push({
+            method,
+            url: String(url),
+            ...(typeof init?.body === 'string' ? { body: init.body } : {}),
+          });
+          if (method === 'POST') {
+            return new Response(JSON.stringify({ id: 'key_resilient_1', apiKey: 'deck_resilient_1' }), {
+              status: 201,
+            });
+          }
+          if (revokeFailureMode === 'http_500') {
+            return new Response(JSON.stringify({ error: 'internal_error' }), { status: 500 });
+          }
+          throw new Error('network_down');
+        }) as typeof globalThis.fetch,
+        runCli: async () => ({ status: 0, signal: null, timedOut: false, stdout: 'Bound', stderr: '' }),
+      });
+
+      const outcome = await coord.maybeBind(origin, cookies);
+      expect(outcome).toEqual({ status: 'bound' });
+      expect(stateChanged).toBe(1);
+      expect(notifications).toHaveLength(1);
+      expect(JSON.parse(fetchCalls[0]?.body ?? '{}')).toEqual({
+        label: 'PC App · linux-box',
+        scope: API_KEY_SCOPE_BIND_ONLY,
+      });
+      expect(fetchCalls.map((c) => `${c.method} ${c.url}`)).toEqual([
+        `POST ${origin}/api/auth/user/me/keys`,
+        `DELETE ${origin}/api/auth/user/me/keys/key_resilient_1`,
+      ]);
+    }
+  });
+
+  it('retains reusable bind_only key on pre-launch failure and revokes it once retry succeeds', async () => {
+    const origin = 'https://app.im.codes';
+    const cookies = createFakeCookies({
+      [origin]: [
+        { name: COOKIE_SESSION, value: 'jwt-reusable-revoke' },
+        { name: COOKIE_CSRF, value: 'csrf-reusable-revoke' },
+      ],
+    });
+    const fetchCalls: Array<{ method: string; url: string; body?: string }> = [];
+    let attempt = 0;
+
+    const coord = new BindCoordinator({
+      platform: 'win32',
+      imcodesHome: path.join(tempRoot, 'home-reusable-revoke'),
+      resourcesPath,
+      plistPath,
+      hostname: () => 'win-retry',
+      getCurrentTrustedOrigin: () => origin,
+      onDidNavigateTrustedOrigin: () => () => {},
+      createPromptWindow: (() => {
+        const winEmitter = new EventEmitter();
+        const wc = new EventEmitter();
+        Object.assign(wc, { setWindowOpenHandler: vi.fn() });
+        const promptWin: PromptWindowLike = {
+          on: (event, listener) => winEmitter.on(event, listener),
+          close: () => winEmitter.emit('closed'),
+          isDestroyed: () => false,
+          loadURL: async () => {
+            queueMicrotask(() => {
+              wc.emit('will-navigate', { preventDefault: () => {} }, `${BIND_FAILURE_PROMPT_ORIGIN}/retry`);
+            });
+          },
+          webContents: wc as never,
+        };
+        return promptWin;
+      }) as PromptWindowFactory,
+      showMessageBox: async () => ({ response: 0 }),
+      showNotification: () => {},
+      probeSystemTmux: () => true,
+      spawnRetryDelaysMs: [],
+      fetch: (async (url: string | URL | Request, init?: RequestInit) => {
+        const method = init?.method ?? 'GET';
+        fetchCalls.push({
+          method,
+          url: String(url),
+          ...(typeof init?.body === 'string' ? { body: init.body } : {}),
+        });
+        if (method === 'POST') {
+          return new Response(JSON.stringify({ id: 'key_retry_1', apiKey: 'deck_retry_1' }), { status: 201 });
+        }
+        return new Response(null, { status: 204 });
+      }) as typeof globalThis.fetch,
+      spawnImpl: ((_cmd: string, _args: readonly string[]) => {
+        attempt += 1;
+        const child = Object.assign(new EventEmitter(), {
+          stdout: new EventEmitter(),
+          stderr: new EventEmitter(),
+          kill: vi.fn(),
+        });
+        queueMicrotask(() => {
+          if (attempt === 1) {
+            child.emit('error', Object.assign(new Error('spawn EACCES'), { code: 'EACCES' }));
+          } else {
+            child.emit('close', 0, null);
+          }
+        });
+        return child as never;
+      }) as never,
+    });
+
+    const out = await coord.maybeBind(origin, cookies);
+    expect(out).toEqual({ status: 'bound' });
+    expect(attempt).toBe(2);
+    expect(JSON.parse(fetchCalls[0]?.body ?? '{}')).toEqual({
+      label: 'PC App · win-retry',
+      scope: API_KEY_SCOPE_BIND_ONLY,
+    });
+    expect(fetchCalls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      `POST ${origin}/api/auth/user/me/keys`,
+      `DELETE ${origin}/api/auth/user/me/keys/key_retry_1`,
+    ]);
   });
 });

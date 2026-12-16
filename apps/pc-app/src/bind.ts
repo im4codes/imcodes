@@ -12,6 +12,8 @@ import { normalizeServerOrigin } from './servers.js';
 export const COOKIE_SESSION = 'rcc_session';
 export const COOKIE_CSRF = 'rcc_csrf';
 export const HEADER_CSRF = 'X-CSRF-Token';
+/** Matches shared/api-key-bind.ts API_KEY_SCOPE_BIND_ONLY without breaking pc-app's rootDir. */
+export const API_KEY_SCOPE_BIND_ONLY = 'bind_only';
 
 export interface ServerCredentials {
   serverId: string;
@@ -1363,6 +1365,8 @@ export class BindCoordinator {
     }
 
     if (result.status === 0 && !result.timedOut && !result.signal && !result.error) {
+      // One-time bind_only key is no longer needed once imcodes bind persists ~/.imcodes/server.json.
+      await this.revokeMintedKey(origin, sessionValue, csrfValue, keyId);
       const updated = readServerJsonOrNull(this.imcodesHome, {
         existsSync: this.checkExists,
         readFileSync: this.readFile,
@@ -1444,7 +1448,7 @@ export class BindCoordinator {
       response = await this.fetchImpl(`${requestOrigin}/api/auth/user/me/keys`, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ label: `PC App · ${host}` }),
+        body: JSON.stringify({ label: `PC App · ${host}`, scope: API_KEY_SCOPE_BIND_ONLY }),
         signal: controller.signal,
       });
     } catch (err) {
@@ -1487,14 +1491,19 @@ export class BindCoordinator {
     csrfValue: string,
     keyId: string,
   ): Promise<void> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.mintTimeoutMs);
     const { requestOrigin, headers } = buildAuthenticatedCsrfHeaders(origin, sessionValue, csrfValue);
     try {
       await this.fetchImpl(`${requestOrigin}/api/auth/user/me/keys/${encodeURIComponent(keyId)}`, {
         method: 'DELETE',
         headers,
+        signal: controller.signal,
       });
     } catch {
       // Best-effort cleanup only; never retry or trigger another bind.
+    } finally {
+      clearTimeout(timer);
     }
   }
 
