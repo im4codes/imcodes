@@ -14,6 +14,7 @@ const REVIEWED_SITES: Record<string, string> = {
   'attachment-open.ts': 'raster allowlist only, re-typed from the bare type (opened); everything else is saved as application/octet-stream',
   'browser-download.ts': 'anchor with `download`: saved, never navigated to; callers pass bytes they are saving',
   'attachment-preview-cache.ts': 'composer preview of the local File, used only as an <img> source (an image load never runs script)',
+  'chat-image-preview-cache.ts': 'cached chat local/streamed image blobs (validated as image/* or application/octet-stream) rendered strictly via <img src> in ChatLocalImagePreview/ImageLightbox and refcount-revoked on release/eviction, never opened or navigated to as a document',
   'components/HtmlFullscreenPreview.tsx': 'the SANITISED srcDoc of util/html-safe-preview.ts (scripts/iframes/svg/objects removed, CSP script-src none), covered by HtmlSafePreview tests',
   'components/OfficePreview.tsx': 'the app\'s own pdf worker source, not a user file',
   'tts.ts': 'synthesized TTS audio blob passed only to `new Audio(objectUrl)` (HTMLAudioElement) and revoked on end/error/abort, never opened or rendered as a document',

@@ -688,8 +688,10 @@ describe('ChatView tool payload formatting', () => {
     expect(link?.textContent).toBe('C:\\Users\\admin\\screenshot.png');
     expect(button).not.toBeNull();
 
-    // An image path is also read by the inline preview, so count the reads the
-    // click adds rather than matching an earlier call with the same path.
+    // An image path is also read asynchronously by the inline preview (after
+    // the IDB cache check), so wait for that initial read before counting the
+    // additional read triggered by clicking download.
+    await waitFor(() => expect(fsReadFile).toHaveBeenCalledTimes(1));
     const readsBeforeClick = fsReadFile.mock.calls.length;
     fireEvent.click(button!);
 
