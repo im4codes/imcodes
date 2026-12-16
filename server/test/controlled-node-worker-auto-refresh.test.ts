@@ -1233,6 +1233,73 @@ describe('WsBridge automatic remote-desktop worker synchronization', () => {
     expect(ws.refreshRequestCount()).toBe(expectedTotalAfterCatchup);
   });
 
+  it.each([
+    { label: 'auto without optional sha256', initiator: 'auto' as const, reason: undefined },
+    { label: 'manual without optional sha256', initiator: 'manual' as const, reason: undefined },
+    { label: 'manual worker_current without optional sha256', initiator: 'manual' as const, reason: CONTROLLED_NODE_WORKER_REFRESH_REASONS.CURRENT },
+    { label: 'external STARTED without optional sha256', initiator: 'external' as const, reason: undefined },
+  ])('does not re-dispatch when target stays A across staggered check and $label succeeds', async ({ initiator, reason }) => {
+    const dir = makeTempDir();
+    writeLinuxWorker(dir, '2026.12.50-dev.1', '-a');
+    process.env.IMCODES_NODE_EXE_DIR = dir;
+    process.env.APP_VERSION = '2026.12.1-dev.1';
+    delete process.env.IMCODES_DISABLE_AUTO_UPGRADE;
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const serverId = `auto-worker-same-target-${initiator}-${reason ?? 'upd'}`;
+    const { bridge, ws } = await connectAndWaitAuth(serverId, makeControlledDb());
+
+    let inFlightAttemptId = 'external-same-target-id-1';
+    let expectedTotal = 0;
+    if (initiator === 'auto') {
+      await vi.advanceTimersByTimeAsync(125_000);
+      await flushMicrotasks();
+      expect(ws.refreshRequestCount()).toBe(1);
+      const autoReq = ws.sentMessages().find((m) => m.type === CONTROLLED_NODE_WORKER_REFRESH_MSG.REQUEST)!;
+      inFlightAttemptId = String(autoReq.attemptId);
+      expectedTotal = 1;
+    } else if (initiator === 'manual') {
+      const gen = (bridge as unknown as { daemonGeneration: number }).daemonGeneration;
+      expect(bridge.tryRefreshControlledNodeRemoteDesktopWorker(gen)).toBe('sent');
+      expect(ws.refreshRequestCount()).toBe(1);
+      const manReq = ws.sentMessages().find((m) => m.type === CONTROLLED_NODE_WORKER_REFRESH_MSG.REQUEST)!;
+      inFlightAttemptId = String(manReq.attemptId);
+      expectedTotal = 1;
+    }
+
+    ws.emit('message', Buffer.from(JSON.stringify({
+      type: DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS,
+      attemptId: inFlightAttemptId,
+      phase: CONTROLLED_NODE_WORKER_REFRESH_PHASE.STARTED,
+      recordedAt: Date.now(),
+    })));
+    await flushMicrotasks();
+
+    // Advance past stagger & target check interval without changing target A; periodic check sets pendingKey = targetA while in flight.
+    await vi.advanceTimersByTimeAsync(CONTROLLED_NODE_WORKER_TARGET_CHECK_INTERVAL_MS + 50);
+    ws.emit('message', Buffer.from(JSON.stringify({ type: 'heartbeat', daemonVersion: '2026.12.1-dev.1' })));
+    await flushMicrotasks();
+    expect(ws.refreshRequestCount()).toBe(expectedTotal);
+
+    // Same-target A finishes SUCCEEDED without optional artifactSha256 -> MUST converge and NOT emit a duplicate refresh.
+    ws.emit('message', Buffer.from(JSON.stringify({
+      type: DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS,
+      attemptId: inFlightAttemptId,
+      phase: CONTROLLED_NODE_WORKER_REFRESH_PHASE.SUCCEEDED,
+      installedVersion: '2026.12.50-dev.1',
+      targetVersion: '2026.12.50-dev.1',
+      ...(reason ? { reason } : {}),
+      recordedAt: Date.now(),
+    })));
+    await flushMicrotasks();
+    expect(ws.refreshRequestCount()).toBe(expectedTotal);
+
+    await vi.advanceTimersByTimeAsync(CONTROLLED_NODE_WORKER_TARGET_CHECK_INTERVAL_MS + 50);
+    ws.emit('message', Buffer.from(JSON.stringify({ type: 'heartbeat', daemonVersion: '2026.12.1-dev.1' })));
+    await flushMicrotasks();
+    expect(ws.refreshRequestCount()).toBe(expectedTotal);
+  });
+
   it('blocks concurrent auto refresh and daemon.upgrade while manual refresh is sent-but-unacked, binds legacy STARTED cleanly, and flushes daemon first on terminal', async () => {
     const dir = makeTempDir();
     writeLinuxDaemonArtifact(dir, '2026.12.60-dev.1');

@@ -19101,8 +19101,9 @@ export class WsBridge {
       const targetSwitched = Boolean(
         targetKey
         && (
-          (inFlightTargetKey !== undefined && inFlightTargetKey !== targetKey)
-          || this.autoWorkerRefreshPendingTargetKey === targetKey
+          inFlightTargetKey !== undefined
+            ? inFlightTargetKey !== targetKey
+            : this.autoWorkerRefreshPendingTargetKey === targetKey
         ),
       );
       const versionMatches = Boolean(status.installedVersion || status.targetVersion)
