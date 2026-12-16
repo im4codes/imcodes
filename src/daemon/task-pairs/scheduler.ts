@@ -56,6 +56,7 @@ import { isPairsEngineProject, projectBrainSession, projectOfSession, resolveTas
 import { getCachedNonDeveloperMode } from '../supervisor-defaults-cache.js';
 import { runIntegrationDriftPass } from './integration-drift.js';
 import { sendTaskPairMessage, taskPairMessageIdPrefix } from './delivery.js';
+import { refreshPairIdentityForParticipants } from './pair-identity-refresh.js';
 import { BrainDecisionFollowUps, type ArmBrainDecisionFollowUp } from './brain-decision-followup.js';
 import { recordBrainNoticeOutcome } from './brain-notice.js';
 import { hasRecentTaskPairProviderError } from './provider-errors.js';
@@ -2079,6 +2080,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
     const updatedStored = this.#healStaleCapacityFlags(project, taskId) ?? store.getPair(project, taskId);
     const updated = updatedStored?.state;
     if (!updated || !result.pair) return false;
+    await refreshPairIdentityForParticipants(updated, { targets: [next] });
     await sendTaskPairMessage(next, taskId, 'handoff', buildAuditorHandoffMessage(updated), undefined, [{ project, taskId: updated.taskId, epoch: updated.scheduling?.epoch ?? 0 }]);
     if (updated.executor) await sendTaskPairMessage(updated.executor, taskId, 'resend', buildExecutorResendMessage(updated, previousAuditor), undefined, [{ project, taskId: updated.taskId, epoch: updated.scheduling?.epoch ?? 0 }]);
     const defaultNote = this.#defaultSelectionNote(updated.brain, [{ session: next, named: !!requestedModel }]);
@@ -2142,6 +2144,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
     const updatedStored = this.#healStaleCapacityFlags(project, taskId) ?? store.getPair(project, taskId);
     const updated = updatedStored?.state;
     if (!updated || !result.pair) return false;
+    await refreshPairIdentityForParticipants(updated, { targets: [next] });
     await sendTaskPairMessage(next, taskId, 'executor-handoff', buildExecutorHandoffMessage(updated, previousExecutor, reason), undefined, [{ project, taskId: updated.taskId, epoch: updated.scheduling?.epoch ?? 0 }]);
     await sendTaskPairMessage(updated.brain, taskId, 'brain-line-reassign', buildBrainLine(updated, `executor ${previousExecutor ?? '(none)'} → ${next}: ${reason}.`), undefined, [{ project, taskId: updated.taskId, epoch: updated.scheduling?.epoch ?? 0 }]);
     return true;
@@ -2415,7 +2418,11 @@ export class TaskPairAutomation implements TaskPairScheduler {
 
   // ---- queue ---------------------------------------------------------------
 
-  async runQueue(project: string, brain: string): Promise<void> {
+  async runQueue(
+    project: string,
+    brain: string,
+    opts?: { beforeDeliverBriefs?: (pair: TaskPairState) => Promise<void> },
+  ): Promise<void> {
     const key = `${project}\u0000${brain}`;
     const running = this.#queueRuns.get(key);
     // Operations in a run are individually bounded, so waiting for an older
@@ -2423,15 +2430,19 @@ export class TaskPairAutomation implements TaskPairScheduler {
     // trigger that arrived while the queue was settling is not lost.
     if (running) {
       await running;
-      if (!this.#queueRuns.has(key)) await this.runQueue(project, brain);
+      if (!this.#queueRuns.has(key)) await this.runQueue(project, brain, opts);
       return;
     }
-    const run = this.#runQueueOnce(project, brain).finally(() => this.#queueRuns.delete(key));
+    const run = this.#runQueueOnce(project, brain, opts).finally(() => this.#queueRuns.delete(key));
     this.#queueRuns.set(key, run);
     await run;
   }
 
-  async #runQueueOnce(project: string, brain: string): Promise<void> {
+  async #runQueueOnce(
+    project: string,
+    brain: string,
+    opts?: { beforeDeliverBriefs?: (pair: TaskPairState) => Promise<void> },
+  ): Promise<void> {
     const store = getTaskPairStore();
     const max = resolveTaskPairMaxConcurrency(brain);
     const pairs = store.listActivePairs(project).filter((pair) => pair.state.brain === brain);
@@ -2569,6 +2580,11 @@ export class TaskPairAutomation implements TaskPairScheduler {
       if (!dispatched || !result.pair) continue;
       const cleaned = dispatched;
       open += 1;
+      if (opts?.beforeDeliverBriefs) {
+        await opts.beforeDeliverBriefs(cleaned);
+      } else {
+        await refreshPairIdentityForParticipants(cleaned);
+      }
       if (pair.brief !== undefined) {
         // The executor's worktree exists before the brief that names it is sent.
         const withWorkspace = await taskPairService.ensureWorkspace(project, pair.taskId) ?? cleaned;

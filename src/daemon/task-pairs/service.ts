@@ -16,6 +16,7 @@ import {
 import { COLLAB_LIMITS } from '../../../shared/cross-server-collab.js';
 import { pickReadableSessionDisplay } from '../../../shared/session-display.js';
 import { extractFullTaskPairLiveSummary, toGlobalTaskFleetSnapshotPair } from './fleet-snapshot.js';
+import { refreshPairIdentityForParticipants } from './pair-identity-refresh.js';
 import { taskPairBriefRevision } from '../supervision-console-pair-projection.js';
 import { projectPairScheduling, type TaskPairScheduling } from '../../../shared/task-pair-suspension.js';
 import { isReservedTrustedDelegationAttrKey } from '../../../shared/enterprise-delegation.js';
@@ -183,7 +184,7 @@ export interface TaskPairWorkspaceGcEntry {
 export interface TaskPairScheduler {
   onIntent(project: string, pair: TaskPairState, intent: TaskPairIntent): void | Promise<void>;
   /** Drain a Brain's queue after a capacity setting changes. */
-  runQueue?(project: string, brain: string): void | Promise<void>;
+  runQueue?(project: string, brain: string, opts?: { beforeDeliverBriefs?: (pair: TaskPairState) => Promise<void> }): void | Promise<void>;
   /** A consistent PASS was applied (economy-review bookkeeping). */
   flagEconomyUnreviewed?(project: string, taskId: string): void;
   /** Re-arm/clear the single aggregate Brain heartbeat after liveness changes. */
@@ -1283,7 +1284,10 @@ export class TaskPairService {
     // brief -- the queue runner briefs it once it actually starts.
     if (stored && !input.suppressAutomaticBrief && input.source !== 'queue' && transition.toStatus !== 'queued'
       && input.marker.knownVerb === 'DISPATCH' && (transition.effect === 'created' || transition.effect === 'dispatched')) {
-      this.#track(this.briefParticipants(input.project, stored.state.taskId));
+      this.#track((async () => {
+        await refreshPairIdentityForParticipants(stored.state);
+        await this.briefParticipants(input.project, stored.state.taskId);
+      })());
     }
     if (stored && (transition.effect === 'reassigned' || transition.effect === 'reassigned_auditor')) {
       const oldExecutor = existing?.state.executor;
@@ -1312,6 +1316,13 @@ export class TaskPairService {
         const deliverAuditRequest = auditorChanged && stored.state.status === 'in_audit';
         if (roles.size > 0 || deliverAuditRequest) {
           const handoff = (async () => {
+            const targets = [
+              ...(roles.has('executor') && stored.state.executor ? [stored.state.executor] : []),
+              ...(roles.has('auditor') && stored.state.auditor && stored.state.auditor !== TASK_PAIR_NO_AUDITOR ? [stored.state.auditor] : []),
+            ];
+            if (targets.length > 0) {
+              await refreshPairIdentityForParticipants(stored.state, { targets });
+            }
             if (roles.size > 0) {
               await this.briefParticipantsWithReceipts(input.project, stored.state.taskId, roles);
             }
@@ -1352,7 +1363,10 @@ export class TaskPairService {
     // up exactly like an admitted pair: workspace provisioned, brief delivered.
     if (stored && !input.suppressAutomaticBrief && input.source !== 'queue' && transition.fromStatus === 'queued'
       && transition.toStatus && transition.toStatus !== 'queued' && !isTerminalTaskPairStatus(transition.toStatus)) {
-      this.#track(this.briefParticipants(input.project, stored.state.taskId));
+      this.#track((async () => {
+        await refreshPairIdentityForParticipants(stored.state);
+        await this.briefParticipants(input.project, stored.state.taskId);
+      })());
     }
     // A pair that just ended (DONE, CANCEL, DONE force=true): its workspace
     // starts its retention and a deliverable named on DONE is kept.

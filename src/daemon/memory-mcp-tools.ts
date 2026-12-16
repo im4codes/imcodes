@@ -60,6 +60,7 @@ import {
   type CollabListTargetsResponse,
 } from './collab-client.js';
 import { emitTaskPairDaemonEvent, taskPairService } from './task-pairs/service.js';
+import { refreshPairIdentityForParticipants } from './task-pairs/pair-identity-refresh.js';
 import { isPairsEngineProject, isTaskPairsAvailable, projectBrainSession, projectOfSession, resolveTaskPairMaxConcurrency, taskPairSupervisionStatus } from './task-pairs/engine.js';
 import { taskPairAutomation } from './task-pairs/scheduler.js';
 import { brainHasConfiguredPools, describeExecutionSelection, isSessionBusy } from './task-pairs/pool.js';
@@ -2803,6 +2804,32 @@ function createPairSupportHelpers(
     `${role} ${sessionName} is already assigned as ${conflict.role} in open pair ${conflict.taskId} (status: ${conflict.status}). Omit executor/auditor so the configured execution pool selects free idle sessions, or pick an idle session with inOpenPair=false.`,
   );
 
+  const refreshPairParticipantsViaIdentityHelpers = async (
+    pair: NonNullable<ReturnType<ReturnType<typeof getTaskPairStore>['getPair']>>,
+    options: { sessionMap?: ReadonlyMap<string, SessionRecord>; requireStoredProfile?: boolean } = {},
+  ): Promise<void> => {
+    if (pair.state.status === 'queued' || isTerminalTaskPairStatus(pair.state.status)) return;
+    if (options.requireStoredProfile !== false) {
+      const pairProfile = await getLocalSessionIdentityProfile(
+        SESSION_IDENTITY_SCOPES.PAIR,
+        sessionIdentityPairKey(pair.state.taskId),
+      ).catch(() => null);
+      if (!pairProfile) return;
+    }
+    const participantRecords = [...new Set(
+      [pair.state.executor, pair.state.auditor]
+        .filter((name): name is string => Boolean(name) && name !== TASK_PAIR_NO_AUDITOR),
+    )]
+      .map((name) => options.sessionMap?.get(name) ?? getSession(name))
+      .filter((record): record is SessionRecord => Boolean(record) && record!.state !== 'stopped');
+    if (participantRecords.length === 0) return;
+    await Promise.all(
+      participantRecords.map((record) => identityHelpers.refreshIdentityTarget(record, pair.state.taskId)),
+    ).catch((err) => {
+      logger.warn({ err, taskId: pair.state.taskId }, 'pair_create: failed to refresh initial pairIdentity');
+    });
+  };
+
   const deliverStructuredPairBriefs = async (project: string, taskId: string, requestEventId: string) => {
     return runExclusive(`pair-brief-delivery:${project}:${taskId}:${requestEventId}`, async () => {
       const store = getTaskPairStore();
@@ -2906,41 +2933,8 @@ function createPairSupportHelpers(
     try { if (args.dependsOn !== undefined) dependencies = validatePairDependencies(context.project, taskId, args.dependsOn); } catch (err) { return error(MCP_ERROR_REASONS.VALIDATION_FAILED, err instanceof Error ? err.message : 'invalid dependencies'); }
     const eventId = `mcp:pair-create:${context.project}:${idempotencyKey ?? taskId}`;
     const store = getTaskPairStore();
-    if (store.hasEvent(eventId)) {
-      if (trustedDelegation) {
-        const existingEvent = store.getEventById(eventId);
-        if (
-          !existingEvent
-          || existingEvent.taskId !== taskId
-          || existingEvent.attrs?.[ENTERPRISE_DELEGATION_ATTR_SOURCE] !== ENTERPRISE_DELEGATION_TRUSTED_SOURCE
-          || existingEvent.attrs?.[ENTERPRISE_DELEGATION_ATTR_DISPATCH_ID] !== trustedDelegation.dispatchId.trim()
-        ) {
-          return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'existing creation event lacks trusted enterprise delegation provenance');
-        }
-      }
-      const replay = store.getPair(context.project, taskId);
-      if (!replay) return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'pair create replay has no persisted pair');
-      // A replay never reports success for a pair that was cancelled, or whose sessions are gone: it says so, by name.
-      if (replay.state.status === 'cancelled') {
-        return { ...error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'this pair_create was cancelled (its sessions were not live); retry with a new idempotencyKey'), failure: 'pair_cancelled', taskId, nothingDispatched: true };
-      }
-      const replayProblems = isTerminalTaskPairStatus(replay.state.status) ? [] : pairParticipantsNotLive(replay.state);
-      if (replayProblems.length > 0) return sessionNotLiveError(taskId, replayProblems, { idempotentReplay: true });
-      captureTaskPairCallerAuthority(context.project, taskId, caller.sessionName, { caller });
-      const deliveries = await deliverStructuredPairBriefs(context.project, taskId, eventId);
-      return { status: 'ok', taskId, idempotentReplay: true, state: replay.state.status, ...supervisionFields(context.project), deliveries };
-    }
-    if (store.getPair(context.project, taskId)) {
-      return error(MCP_ERROR_REASONS.REVISION_CONFLICT, 'taskId already belongs to a different persisted pair; use its existing lifecycle');
-    }
     const isUnauditedPairCreate = auditorArg === TASK_PAIR_NO_AUDITOR
       || (!auditorArg && auditorModelArg === TASK_PAIR_NO_AUDITOR);
-    if (!isUnauditedPairCreate && !hasAuditedPairChecklistItem(brief)) {
-      return error(
-        MCP_ERROR_REASONS.VALIDATION_FAILED,
-        'audited pair_create brief must include at least one unchecked "- [ ][ ] <acceptance item>" line outside code fences (plus how to verify it); use auditor="none" only for intentionally unaudited tasks',
-      );
-    }
     const executionPoolHandled = args.executionPoolHandled === true;
     let postLockContext: {
       executorExplicit: boolean;
@@ -2948,6 +2942,39 @@ function createPairSupportHelpers(
       fallbackSession: SessionRecord | undefined;
     } | null = null;
     const creationResult = await runExclusive(`pair-create:${context.project}:${brainName}`, async () => {
+      if (store.hasEvent(eventId)) {
+        if (trustedDelegation) {
+          const existingEvent = store.getEventById(eventId);
+          if (
+            !existingEvent
+            || existingEvent.taskId !== taskId
+            || existingEvent.attrs?.[ENTERPRISE_DELEGATION_ATTR_SOURCE] !== ENTERPRISE_DELEGATION_TRUSTED_SOURCE
+            || existingEvent.attrs?.[ENTERPRISE_DELEGATION_ATTR_DISPATCH_ID] !== trustedDelegation.dispatchId.trim()
+          ) {
+            return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'existing creation event lacks trusted enterprise delegation provenance');
+          }
+        }
+        const replay = store.getPair(context.project, taskId);
+        if (!replay) return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'pair create replay has no persisted pair');
+        // A replay never reports success for a pair that was cancelled, or whose sessions are gone: it says so, by name.
+        if (replay.state.status === 'cancelled') {
+          return { ...error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'this pair_create was cancelled (its sessions were not live); retry with a new idempotencyKey'), failure: 'pair_cancelled', taskId, nothingDispatched: true };
+        }
+        const replayProblems = isTerminalTaskPairStatus(replay.state.status) ? [] : pairParticipantsNotLive(replay.state);
+        if (replayProblems.length > 0) return sessionNotLiveError(taskId, replayProblems, { idempotentReplay: true });
+        captureTaskPairCallerAuthority(context.project, taskId, caller.sessionName, { caller });
+        const deliveries = await deliverStructuredPairBriefs(context.project, taskId, eventId);
+        return { status: 'ok', taskId, idempotentReplay: true, state: replay.state.status, ...supervisionFields(context.project), deliveries };
+      }
+      if (store.getPair(context.project, taskId)) {
+        return error(MCP_ERROR_REASONS.REVISION_CONFLICT, 'taskId already belongs to a different persisted pair; use its existing lifecycle');
+      }
+      if (!isUnauditedPairCreate && !hasAuditedPairChecklistItem(brief)) {
+        return error(
+          MCP_ERROR_REASONS.VALIDATION_FAILED,
+          'audited pair_create brief must include at least one unchecked "- [ ][ ] <acceptance item>" line outside code fences (plus how to verify it); use auditor="none" only for intentionally unaudited tasks',
+        );
+      }
       const title = stringArg(args, 'title');
       const executorModel = stringArg(args, 'executorModel');
       const auditorModel = auditorModelArg;
@@ -3003,6 +3030,39 @@ function createPairSupportHelpers(
         && taskPairHoldsExecutionSlot(pair.state, (name) => isSessionBusy(name))
       )).length;
       const atConcurrencyCap = openSlotCount >= resolveTaskPairMaxConcurrency(brainName);
+      let seededPairIdentity = false;
+      const clearSeededPairIdentity = async () => {
+        if (!seededPairIdentity) return;
+        seededPairIdentity = false;
+        await identityHelpers.identityClear(
+          SESSION_IDENTITY_SCOPES.PAIR,
+          sessionIdentityPairKey(taskId),
+          undefined,
+          identityHelpers.identityOptions,
+        ).catch(() => {});
+      };
+      if (normalizedPairIdentity) {
+        let savedIdentity: Awaited<ReturnType<typeof identityHelpers.identitySet>>;
+        try {
+          savedIdentity = await identityHelpers.identitySet({
+            scope: SESSION_IDENTITY_SCOPES.PAIR,
+            scopeKey: sessionIdentityPairKey(taskId),
+            content: normalizedPairIdentity,
+          }, identityHelpers.identityOptions);
+        } catch (err) {
+          return abort(error(
+            MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
+            `pairIdentity persistence failed: ${err instanceof Error ? err.message : String(err)}`,
+          ));
+        }
+        if (savedIdentity.status !== 'ok') {
+          return abort(error(
+            savedIdentity.reason ?? MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
+            `pairIdentity persistence failed: ${savedIdentity.message}`,
+          ));
+        }
+        seededPairIdentity = true;
+      }
       const transition = dependencies.length > 0 || busyTarget || atConcurrencyCap || !executor || !auditor
         ? taskPairService.applyMarker({
             project: context.project,
@@ -3045,49 +3105,44 @@ function createPairSupportHelpers(
           });
       // Any unsettled role (executor or auditor) starts through the queue right away so the pool or no-pool default picks it.
       const persistedBeforeDelivery = store.getPair(context.project, taskId);
-      if (!transition || !persistedBeforeDelivery) return abort(error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'pair creation was not persisted'));
-      captureTaskPairCallerAuthority(context.project, taskId, caller.sessionName, { caller });
-      let seededPairIdentity = false;
-      if (normalizedPairIdentity) {
-        try {
-          const savedIdentity = await identityHelpers.identitySet({
-            scope: SESSION_IDENTITY_SCOPES.PAIR,
-            scopeKey: sessionIdentityPairKey(taskId),
-            content: normalizedPairIdentity,
-          }, identityHelpers.identityOptions);
-          if (savedIdentity.status !== 'ok') {
-            logger.warn({ taskId, reason: savedIdentity.reason, message: savedIdentity.message }, 'pair_create: failed to persist initial pairIdentity');
-          } else {
-            seededPairIdentity = true;
-          }
-        } catch (err) {
-          logger.warn({ err, taskId }, 'pair_create: failed to persist initial pairIdentity');
-        }
+      if (!transition || !persistedBeforeDelivery) {
+        await clearSeededPairIdentity();
+        return abort(error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'pair creation was not persisted'));
       }
+      captureTaskPairCallerAuthority(context.project, taskId, caller.sessionName, { caller });
       if (dependencies.length) await taskPairAutomation.reconcileSuspensions();
-      if ((!executor || !auditor) && dependencies.length === 0 && !busyTarget && transition) await taskPairAutomation.runQueue(context.project, brainName);
+      const refreshedInQueueTasks = new Set<string>();
+      if ((!executor || !auditor) && dependencies.length === 0 && !busyTarget && transition) {
+        await taskPairAutomation.runQueue(context.project, brainName, {
+          beforeDeliverBriefs: async (dispatchedPair) => {
+            const persisted = store.getPair(context.project, dispatchedPair.taskId);
+            if (persisted) {
+              await refreshPairParticipantsViaIdentityHelpers(persisted, {
+                sessionMap: byName,
+                requireStoredProfile: !(dispatchedPair.taskId === taskId && seededPairIdentity),
+              });
+            } else {
+              await refreshPairIdentityForParticipants(dispatchedPair);
+            }
+            refreshedInQueueTasks.add(dispatchedPair.taskId);
+          },
+        });
+      }
       const stored = store.getPair(context.project, taskId);
-      if (!stored) return abort(error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'pair creation was not persisted'));
+      if (!stored) {
+        await clearSeededPairIdentity();
+        return abort(error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'pair creation was not persisted'));
+      }
       // The gate between "persisted" and "dispatched": every assigned session is verified live NOW (it exists, is not stopped/errored,
       // a transport session has its runtime), and only then does a brief go out. A miss cancels the pair and says which session.
       const beforeDelivery = store.getPair(context.project, taskId) ?? stored;
       if (beforeDelivery.state.status !== 'queued') {
         const problems = pairParticipantsNotLive(beforeDelivery.state);
         if (problems.length > 0) return cancelPairNotLive(context.project, brainName, taskId, eventId, problems, ensured.created, { clearPairIdentity: seededPairIdentity });
-      }
-      if (seededPairIdentity) {
-        const refreshCandidate = [beforeDelivery.state.executor, beforeDelivery.state.auditor]
-          .filter((name): name is string => Boolean(name) && name !== TASK_PAIR_NO_AUDITOR)
-          .map((name) => byName.get(name) ?? getSession(name))
-          .find((record): record is SessionRecord => Boolean(record));
-        if (refreshCandidate) {
-          await identityHelpers.refreshAffectedIdentities(
-            SESSION_IDENTITY_SCOPES.PAIR,
-            refreshCandidate,
-            true,
-            beforeDelivery,
-          ).catch((err) => {
-            logger.warn({ err, taskId }, 'pair_create: failed to refresh initial pairIdentity');
+        if (seededPairIdentity && !refreshedInQueueTasks.has(taskId)) {
+          await refreshPairParticipantsViaIdentityHelpers(beforeDelivery, {
+            sessionMap: byName,
+            requireStoredProfile: false,
           });
         }
       }
@@ -3393,6 +3448,7 @@ function createPairSupportHelpers(
     cancelPairNotLive,
     openPairParticipantConflict,
     openPairReuseError,
+    refreshPairParticipantsViaIdentityHelpers,
     deliverStructuredPairBriefs,
     executePairCreate,
   };
@@ -3466,6 +3522,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     cancelPairNotLive,
     openPairParticipantConflict,
     openPairReuseError,
+    refreshPairParticipantsViaIdentityHelpers,
     deliverStructuredPairBriefs,
     executePairCreate,
   } = createPairSupportHelpers(caller, sendSessions, deps, { collabHelpers, identityHelpers });
@@ -5831,13 +5888,27 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       }
       if (stored.state.status !== 'queued') return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `pair is not queued (${stored.state.status})`);
       captureTaskPairCallerAuthority(context.project, taskId, caller.sessionName, { caller });
-      await taskPairAutomation.runQueue(context.project, caller.sessionName);
+      const refreshedInQueueTasks = new Set<string>();
+      await taskPairAutomation.runQueue(context.project, caller.sessionName, {
+        beforeDeliverBriefs: async (dispatchedPair) => {
+          const persisted = store.getPair(context.project, dispatchedPair.taskId);
+          if (persisted) {
+            await refreshPairParticipantsViaIdentityHelpers(persisted);
+          } else {
+            await refreshPairIdentityForParticipants(dispatchedPair);
+          }
+          refreshedInQueueTasks.add(dispatchedPair.taskId);
+        },
+      });
       const after = store.getPair(context.project, taskId);
       if (!after) return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'pair disappeared during dispatch');
       if (after.state.status !== 'queued') {
         // Same gate as pair_create: the dispatch is only recorded (and a brief only sent) once every assigned session is verified live.
         const problems = pairParticipantsNotLive(after.state);
         if (problems.length > 0) return cancelPairNotLive(context.project, caller.sessionName, taskId, eventId, problems, []);
+        if (!refreshedInQueueTasks.has(taskId)) {
+          await refreshPairParticipantsViaIdentityHelpers(after);
+        }
       }
       const role = taskPairRoleOf(after.state, caller.sessionName);
       store.recordEvent({ id: eventId, project: context.project, taskId, writer: caller.sessionName, role, verb: TASK_PAIR_MCP_DISPATCH_EVENT, attrs: { idempotencyKey: idempotencyKey ?? taskId }, effect: 'dispatched', unusual: false, source: 'mcp', fromStatus: stored.state.status, toStatus: after.state.status, at: Date.now() });

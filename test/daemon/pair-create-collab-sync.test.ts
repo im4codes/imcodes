@@ -24,6 +24,8 @@ import {
   setSessionIdentityProfile,
 } from '../../src/daemon/session-identity-mcp-client.js';
 import { setTaskPairDeliveryDepsForTests } from '../../src/daemon/task-pairs/delivery.js';
+import { setPairIdentityRefreshDepsForTests } from '../../src/daemon/task-pairs/pair-identity-refresh.js';
+import { taskPairAutomation } from '../../src/daemon/task-pairs/scheduler.js';
 import { getTaskPairStore, setTaskPairStoreForTests, TaskPairStore } from '../../src/daemon/task-pairs/store.js';
 import { removeSession, upsertSession, type SessionRecord } from '../../src/store/session-store.js';
 import type { CollabListTargetsResponse } from '../../src/daemon/collab-client.js';
@@ -90,6 +92,7 @@ describe('pair_create peer scan, 7d quota sorting, project identity sync, and su
   });
 
   afterEach(async () => {
+    setPairIdentityRefreshDepsForTests(undefined);
     setTaskPairDeliveryDepsForTests(undefined);
     setTaskPairStoreForTests(undefined);
     for (const ex of ALL_EXECS) removeSession(ex);
@@ -825,5 +828,198 @@ describe('pair_create peer scan, 7d quota sorting, project identity sync, and su
     expect(setIdentitySpy.mock.calls.length).toBe(callsBeforeOmit);
     const missingProfile = await getSessionIdentityProfile(SESSION_IDENTITY_SCOPES.PAIR, sessionIdentityPairKey('tsk_pair_id_omitted'));
     expect(missingProfile.profile).toBeNull();
+  });
+
+  it('fails closed on pairIdentity persistence error/throw, prevents queued dependsOn clobber, refreshes before delayed/auto-pick/reassign delivery, and serializes concurrent replay', async () => {
+    const baseSessions = [makeSession(BRAIN, 'brain', '/srv-a/repo'), ...ALL_EXECS.map((ex) => makeSession(ex, 'w1', '/srv-a/repo'))];
+    const order: string[] = [];
+    const sendSpy = vi.fn().mockImplementation(async (sessionName: string) => {
+      order.push(`send:${sessionName}`);
+    });
+    setTaskPairDeliveryDepsForTests({ send: sendSpy });
+
+    const applySpy = vi.fn().mockImplementation(async (sessionName: string, prompt: string | undefined) => {
+      order.push(`apply:${sessionName}:${prompt ?? ''}`);
+      return { applied: true, runtimeType: 'transport' as const };
+    });
+    setPairIdentityRefreshDepsForTests({ applyEffectiveIdentity: applySpy as never });
+
+    // 1. Fail-closed on setIdentityProfile returning status !== 'ok' AND throwing; retry with same idempotencyKey works
+    let failMode: 'status_error' | 'throw' | 'ok' = 'status_error';
+    const conditionalSet = vi.fn(async (input: Parameters<typeof setSessionIdentityProfile>[0], opts?: Parameters<typeof setSessionIdentityProfile>[1]) => {
+      if (failMode === 'status_error') {
+        return { status: 'error' as const, reason: 'internal_error' as const, message: 'disk_full' };
+      }
+      if (failMode === 'throw') {
+        throw new Error('sqlite busy');
+      }
+      return setSessionIdentityProfile(input, opts);
+    });
+    const failHandlers = createMemoryMcpToolHandlers(makeCaller('srv-a', '/srv-a/repo'), {
+      sendDeps: { listSessions: () => baseSessions },
+      setIdentityProfile: conditionalSet as never,
+      applyEffectiveIdentity: applySpy as never,
+    });
+
+    const errStatus = await failHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      taskId: 'tsk_fail_id',
+      idempotencyKey: 'idem_fail_id',
+      title: 'Identity failure guard',
+      brief: 'Should not create pair if identity write returns error',
+      pairIdentity: 'Must persist cleanly',
+      executor: EXEC,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(errStatus.status).toBe('error');
+    expect(getTaskPairStore().getPair(PROJECT, 'tsk_fail_id')).toBeUndefined();
+    expect(sendSpy).not.toHaveBeenCalled();
+
+    failMode = 'throw';
+    const errThrow = await failHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      taskId: 'tsk_fail_throw',
+      idempotencyKey: 'idem_fail_throw',
+      title: 'Identity throw guard',
+      brief: 'Should not create pair if identity write throws',
+      pairIdentity: 'Must not leak on throw',
+      executor: EXEC,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(errThrow.status).toBe('error');
+    expect(getTaskPairStore().getPair(PROJECT, 'tsk_fail_throw')).toBeUndefined();
+    expect(sendSpy).not.toHaveBeenCalled();
+
+    failMode = 'ok';
+    const retryOk = await failHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      taskId: 'tsk_fail_id',
+      idempotencyKey: 'idem_fail_id',
+      title: 'Identity failure guard',
+      brief: 'Retry succeeds after earlier fail-closed abort',
+      pairIdentity: 'Must persist cleanly',
+      executor: EXEC,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(retryOk.status).toBe('ok');
+    expect(retryOk.idempotentReplay).toBe(false);
+
+    // 2. Concurrent idempotent replay via Promise.all serializes setIdentityProfile to once
+    let delayedCalls = 0;
+    const delayedSet = vi.fn(async (input: Parameters<typeof setSessionIdentityProfile>[0], opts?: Parameters<typeof setSessionIdentityProfile>[1]) => {
+      delayedCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      return setSessionIdentityProfile(input, opts);
+    });
+    const concurrentHandlers = createMemoryMcpToolHandlers(makeCaller('srv-a', '/srv-a/repo'), {
+      sendDeps: { listSessions: () => baseSessions },
+      setIdentityProfile: delayedSet as never,
+      applyEffectiveIdentity: applySpy as never,
+    });
+    const req = {
+      taskId: 'tsk_concurrent_id',
+      idempotencyKey: 'idem_concurrent_id',
+      title: 'Concurrent create serialization',
+      brief: 'Serialize concurrent identical pair_create calls',
+      pairIdentity: 'Concurrent rule once only',
+      executor: EXEC2,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    };
+    const [r1, r2] = await Promise.all([
+      concurrentHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE](req),
+      concurrentHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE](req),
+    ]);
+    expect(r1.status).toBe('ok');
+    expect(r2.status).toBe('ok');
+    expect(delayedCalls).toBe(1);
+    expect([r1.idempotentReplay, r2.idempotentReplay].sort()).toEqual([false, true]);
+
+    // 3. Queued dependsOn downstream does NOT clobber upstream identity; delayed unblock refreshes before sending brief
+    await concurrentHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({
+      taskId: 'tsk_fail_id',
+      action: 'done',
+      force: true,
+    });
+    const upstream = await concurrentHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      taskId: 'tsk_upstream_id',
+      title: 'Upstream task',
+      brief: 'Upstream task running on EXEC',
+      pairIdentity: 'Upstream constraint ONLY',
+      executor: EXEC,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(upstream).toMatchObject({ status: 'ok', state: 'working' });
+
+    const appliesBeforeDownstream = applySpy.mock.calls.length;
+    const downstream = await concurrentHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      taskId: 'tsk_downstream_id',
+      dependsOn: ['tsk_upstream_id'],
+      title: 'Downstream task',
+      brief: 'Wait for upstream before taking EXEC',
+      pairIdentity: 'Downstream constraint ONLY',
+      executor: EXEC,
+      auditor: 'none',
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(downstream).toMatchObject({ status: 'ok', state: 'queued' });
+    expect(applySpy.mock.calls.length).toBe(appliesBeforeDownstream);
+
+    order.length = 0;
+    await concurrentHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({
+      taskId: 'tsk_upstream_id',
+      action: 'done',
+      force: true,
+    });
+    await taskPairAutomation.reconcileSuspensions();
+    await taskPairAutomation.runQueue(PROJECT, BRAIN);
+
+    const downstreamAfterUnblock = getTaskPairStore().getPair(PROJECT, 'tsk_downstream_id');
+    expect(downstreamAfterUnblock?.state.status).toBe('working');
+    const applyIdx = order.findIndex((entry) => entry.startsWith(`apply:${EXEC}:`) && entry.includes('Downstream constraint ONLY'));
+    const sendIdx = order.findIndex((entry) => entry === `send:${EXEC}`);
+    expect(applyIdx).toBeGreaterThanOrEqual(0);
+    expect(sendIdx).toBeGreaterThan(applyIdx);
+
+    // 4. Unsettled auto-picked auditor path + REASSIGN handoff path both refresh <pair> BEFORE sending brief/handoff
+    await concurrentHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({ taskId: 'tsk_concurrent_id', action: 'done', force: true });
+    await concurrentHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({ taskId: 'tsk_downstream_id', action: 'done', force: true });
+
+    order.length = 0;
+    const autoPicked = await concurrentHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+      taskId: 'tsk_autopick_id',
+      title: 'Auto-pick identity test',
+      brief: '- [ ][ ] Verify auto-picked auditor gets pairIdentity before assignment brief',
+      pairIdentity: 'Auto-picked constraint',
+      executor: EXEC,
+      workspace: 'none',
+      executionPoolHandled: true,
+    });
+    expect(autoPicked.status).toBe('ok');
+    const autoState = getTaskPairStore().getPair(PROJECT, 'tsk_autopick_id')?.state;
+    expect(autoState?.auditor).toBeTruthy();
+    const pickedAuditor = autoState!.auditor!;
+    const auditorApplyIdx = order.findIndex((entry) => entry.startsWith(`apply:${pickedAuditor}:`) && entry.includes('Auto-picked constraint'));
+    const auditorSendIdx = order.findIndex((entry) => entry === `send:${pickedAuditor}`);
+    expect(auditorApplyIdx).toBeGreaterThanOrEqual(0);
+    expect(auditorSendIdx).toBeGreaterThan(auditorApplyIdx);
+
+    order.length = 0;
+    const reassigned = await concurrentHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_REASSIGN]({
+      taskId: 'tsk_autopick_id',
+      auditor: EXEC5,
+    });
+    expect(reassigned.status).toBe('ok');
+    const reassignApplyIdx = order.findIndex((entry) => entry.startsWith(`apply:${EXEC5}:`) && entry.includes('Auto-picked constraint'));
+    const reassignSendIdx = order.findIndex((entry) => entry === `send:${EXEC5}`);
+    expect(reassignApplyIdx).toBeGreaterThanOrEqual(0);
+    expect(reassignSendIdx).toBeGreaterThan(reassignApplyIdx);
   });
 });

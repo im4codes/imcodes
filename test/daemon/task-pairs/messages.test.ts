@@ -523,6 +523,7 @@ describe('pair prompt consistency regressions', () => {
     expect(TASK_PAIR_IDENTITY_HANDOFF_RULE).not.toContain('`');
     for (const text of templates) {
       expect(text).toContain(TASK_PAIR_IDENTITY_HANDOFF_RULE);
+      expect(text.split(TASK_PAIR_IDENTITY_HANDOFF_RULE).length - 1).toBe(1);
       expect(text).not.toContain('`');
     }
   });

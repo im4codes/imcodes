@@ -1110,7 +1110,6 @@ export function buildAuditorAssignmentMessage(pair: TaskPairState): string {
     TASK_PAIR_NO_INTERMEDIATE_BRAIN_UPDATES_RULE,
     TASK_PAIR_INTERSESSION_SEND_RULE,
     TASK_PAIR_CHECKLIST_RULE,
-    TASK_PAIR_IDENTITY_HANDOFF_RULE,
     blockingSummaryLine(pair),
     NO_LEGACY_ARTIFACTS,
     TASK_PAIR_IDENTITY_HANDOFF_RULE,
