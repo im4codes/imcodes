@@ -160,7 +160,9 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
 
   bool ActivateTransform(bool hardware);
   bool ConfigureVideoProcessor();
-  void ReleaseTransformLocked(bool drain_output);
+  bool CanDrainTransformLocked() const;
+  void ReleaseTransformLocked(bool drain_output,
+                              size_t async_drain_attempts = 500);
   void ReleaseVideoProcessorLocked();
   void ResetD3D11PipelineLocked();
   bool EnsureVideoProcessorForDeviceLocked(ID3D11Device* device,
@@ -253,7 +255,6 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   int software_max_fps_ = 0;
   bool hardware_ = false;
   bool mft_d3d11_aware_ = false;
-  bool transform_d3d11_bound_ = false;
   bool d3d11_zero_copy_disqualified_ = false;
   bool d3d11_zero_copy_active_ = false;
   bool d3d_vp_stub_active_ = false;

@@ -679,7 +679,7 @@ int32_t MfH264Encoder::Release() {
     g_active_encoders.erase(this);
   }
   std::lock_guard<std::mutex> lock(mutex_);
-  ReleaseTransformLocked(/*drain_output=*/true);
+  ReleaseTransformLocked(/*drain_output=*/CanDrainTransformLocked());
   ReleaseVideoProcessorLocked();
   ReleaseAggregateBitrate(reserved_bitrate_bps_);
   reserved_bitrate_bps_ = 0;
@@ -1197,15 +1197,21 @@ bool MfH264Encoder::ActivateTransform(bool hardware) {
   return true;
 }
 
-void MfH264Encoder::ReleaseTransformLocked(bool drain_output) {
+bool MfH264Encoder::CanDrainTransformLocked() const {
+  return transform_ && !FAILED(last_async_error_hr_) &&
+         !FAILED(last_output_error_hr_);
+}
+
+void MfH264Encoder::ReleaseTransformLocked(bool drain_output,
+                                           size_t async_drain_attempts) {
   ComPtr<IMFTransform> dying = transform_;
-  const bool was_d3d11_bound = transform_d3d11_bound_;
+  ComPtr<IMFShutdown> shutdown;
   if (transform_) {
-    transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
     if (drain_output) {
+      transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
       transform_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
       if (async_)
-        DrainAsyncTransform(500);
+        DrainAsyncTransform(async_drain_attempts);
       else
         DrainOutput();
     } else {
@@ -1221,21 +1227,23 @@ void MfH264Encoder::ReleaseTransformLocked(bool drain_output) {
     }
     if (transform_)
       transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-    if (was_d3d11_bound && transform_) {
-      transform_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
-    }
-    ComPtr<IMFShutdown> shutdown;
-    if (transform_ && SUCCEEDED(transform_.As(&shutdown)) && shutdown) {
-      shutdown->Shutdown();
-    }
+    if (transform_)
+      (void)transform_.As(&shutdown);
   }
   pending_.clear();
+  // Release dependent MFT COM views before IMFShutdown::Shutdown(), and never
+  // send MFT_MESSAGE_SET_D3D_MANAGER(0) on a dying transform (triggers
+  // double-free heap corruption 0xc0000374 on legacy IvyBridge MFT drivers).
   codec_api_.Reset();
   event_generator_.Reset();
+  if (shutdown) {
+    shutdown->Shutdown();
+  }
+  shutdown.Reset();
   transform_.Reset();
+  dying.Reset();
   async_ = false;
   mft_d3d11_aware_ = false;
-  transform_d3d11_bound_ = false;
   async_input_requests_ = 0;
   async_output_events_ = 0;
   ResetHardwareStallCountersLocked();
@@ -1248,7 +1256,6 @@ void MfH264Encoder::ReleaseTransformLocked(bool drain_output) {
 
 void MfH264Encoder::ReleaseVideoProcessorLocked() {
   if (video_processor_) {
-    video_processor_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
     video_processor_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
     video_processor_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
     ComPtr<IMFShutdown> shutdown;
@@ -1447,7 +1454,7 @@ bool MfH264Encoder::BindD3D11PipelineLocked(ID3D11Device* device,
   // replacing IMFDXGIDeviceManager so active MFT handles are never invalidated
   // mid-flight (https://learn.microsoft.com/en-us/windows/win32/api/mfobjects/nf-mfobjects-imfdxgidevicemanager-resetdevice).
   if (reactivate_transform) {
-    ReleaseTransformLocked(/*drain_output=*/true);
+    ReleaseTransformLocked(/*drain_output=*/CanDrainTransformLocked());
     dxgi_device_manager_.Reset();
     d3d_reset_token_ = 0;
   }
@@ -1485,7 +1492,6 @@ bool MfH264Encoder::BindD3D11PipelineLocked(ID3D11Device* device,
     ResetD3D11PipelineLocked();
     return false;
   }
-  transform_d3d11_bound_ = true;
   if (config_stage_reached) *config_stage_reached = true;
   if (!ConfigureTransform()) {
     ReleaseTransformLocked(/*drain_output=*/false);
@@ -1518,7 +1524,8 @@ bool MfH264Encoder::RecoverFromD3D11FailureLocked(
     bool permanently_disable_d3d11) {
   const bool had_hardware = hardware_;
   const int previous_fps = fps_;
-  ReleaseTransformLocked(/*drain_output=*/!device_lost);
+  (void)device_lost;
+  ReleaseTransformLocked(/*drain_output=*/false);
   ResetD3D11PipelineLocked();
   if (permanently_disable_d3d11) {
     d3d11_zero_copy_disqualified_ = true;
@@ -2204,7 +2211,8 @@ bool MfH264Encoder::Reconfigure() {
   const int preserved_src_height =
       d3d_vp_src_height_ > 0 ? d3d_vp_src_height_ : source_height_;
 
-  ReleaseTransformLocked(/*drain_output=*/false);
+  ReleaseTransformLocked(/*drain_output=*/CanDrainTransformLocked(),
+                         /*async_drain_attempts=*/100);
   ReleaseVideoProcessorLocked();
   ResetD3D11PipelineLocked();
   scaled_i420_ = nullptr;
