@@ -19,6 +19,35 @@ import {
   MobileComputerKeyboard,
 } from '../../src/components/MobileComputerKeyboard.js';
 import { MobileDpad } from '../../src/components/MobileDpad.js';
+import { RemoteDesktopVirtualMouseBar } from '../../src/components/RemoteDesktopVirtualMouseBar.js';
+
+function dispatchPointerWithCoords(
+  target: Element,
+  type: 'pointerdown' | 'pointermove' | 'pointerup' | 'pointercancel',
+  values: { pointerId: number; clientX: number; clientY: number },
+): void {
+  const eventName =
+    type === 'pointerdown' && !('onpointerdown' in target)
+      ? 'PointerDown'
+      : type === 'pointermove' && !('onpointermove' in target)
+        ? 'PointerMove'
+        : type === 'pointerup' && !('onpointerup' in target)
+          ? 'PointerUp'
+          : type === 'pointercancel' && !('onpointercancel' in target)
+            ? 'PointerCancel'
+            : type;
+  const event = new MouseEvent(eventName, {
+    bubbles: true,
+    cancelable: true,
+    clientX: values.clientX,
+    clientY: values.clientY,
+  });
+  Object.defineProperties(event, {
+    pointerId: { value: values.pointerId },
+    pointerType: { value: 'touch' },
+  });
+  target.dispatchEvent(event);
+}
 
 describe('MobileComputerKeyboard instant tap press feedback', () => {
   beforeEach(() => {
@@ -129,22 +158,22 @@ describe('MobileComputerKeyboard instant tap press feedback', () => {
     const dpad = container.querySelector('.shortcut-dpad') as HTMLElement;
     expect(dpad).toBeTruthy();
 
-    fireEvent.pointerDown(dpad, { pointerId: 1, clientX: 50, clientY: 50 });
+    dispatchPointerWithCoords(dpad, 'pointerdown', { pointerId: 1, clientX: 50, clientY: 50 });
     expect(dpad.classList.contains('is-key-pressed')).toBe(true);
 
     // Drag up past deadzone and release after >180ms: release still refreshes tap flash cleanly.
     vi.advanceTimersByTime(MOBILE_KEY_TAP_FLASH_MS + 20);
     expect(dpad.classList.contains('is-key-pressed')).toBe(false);
-    fireEvent.pointerMove(dpad, { pointerId: 1, clientX: 50, clientY: 20 });
+    dispatchPointerWithCoords(dpad, 'pointermove', { pointerId: 1, clientX: 50, clientY: 20 });
     expect(onDirection).toHaveBeenCalledTimes(1);
-    fireEvent.pointerUp(dpad, { pointerId: 1, clientX: 50, clientY: 20 });
+    dispatchPointerWithCoords(dpad, 'pointerup', { pointerId: 1, clientX: 50, clientY: 20 });
     expect(dpad.classList.contains('is-key-pressed')).toBe(true);
 
     vi.advanceTimersByTime(MOBILE_KEY_TAP_FLASH_MS + 10);
     expect(dpad.classList.contains('is-key-pressed')).toBe(false);
 
     // Disabled guard ignores pointerDown and clears any active flash when disabled becomes true.
-    fireEvent.pointerDown(dpad, { pointerId: 2, clientX: 50, clientY: 50 });
+    dispatchPointerWithCoords(dpad, 'pointerdown', { pointerId: 2, clientX: 50, clientY: 50 });
     expect(dpad.classList.contains('is-key-pressed')).toBe(true);
     rerender(
       h(MobileDpad, {
@@ -156,7 +185,7 @@ describe('MobileComputerKeyboard instant tap press feedback', () => {
       }),
     );
     expect(dpad.classList.contains('is-key-pressed')).toBe(false);
-    fireEvent.pointerDown(dpad, { pointerId: 3, clientX: 50, clientY: 50 });
+    dispatchPointerWithCoords(dpad, 'pointerdown', { pointerId: 3, clientX: 50, clientY: 50 });
     expect(dpad.classList.contains('is-key-pressed')).toBe(false);
 
     // Unmount clears active timers and class cleanly.
@@ -169,9 +198,53 @@ describe('MobileComputerKeyboard instant tap press feedback', () => {
         onDirection,
       }),
     );
-    fireEvent.pointerDown(dpad, { pointerId: 4, clientX: 50, clientY: 50 });
+    dispatchPointerWithCoords(dpad, 'pointerdown', { pointerId: 4, clientX: 50, clientY: 50 });
     expect(dpad.classList.contains('is-key-pressed')).toBe(true);
     unmount();
     expect(dpad.classList.contains('is-key-pressed')).toBe(false);
+  });
+
+  it('flashes RemoteDesktopVirtualMouseBar buttons on pointerdown, retains across re-render, clears on disable/unmount', () => {
+    const onButtonPointer = vi.fn();
+    const { container, unmount, rerender } = render(
+      h(RemoteDesktopVirtualMouseBar, {
+        inputEnabled: true,
+        onButtonPointer,
+      }),
+    );
+
+    const leftBtn = container.querySelector('[data-mouse-button="left"]') as HTMLButtonElement;
+    const rightBtn = container.querySelector('[data-mouse-button="right"]') as HTMLButtonElement;
+    const handleBtn = container.querySelector('.remote-desktop-virtual-mouse-handle') as HTMLButtonElement;
+    expect(leftBtn).toBeTruthy();
+    expect(rightBtn).toBeTruthy();
+    expect(handleBtn).toBeTruthy();
+
+    fireEvent.pointerDown(leftBtn, { pointerId: 1 });
+    fireEvent.pointerUp(leftBtn, { pointerId: 1 });
+    expect(leftBtn.classList.contains('is-key-pressed')).toBe(true);
+    expect(onButtonPointer).toHaveBeenCalledTimes(2);
+
+    // Re-rendering while flash is active preserves .is-key-pressed.
+    rerender(h(RemoteDesktopVirtualMouseBar, { inputEnabled: true, onButtonPointer }));
+    expect(leftBtn.classList.contains('is-key-pressed')).toBe(true);
+
+    vi.advanceTimersByTime(MOBILE_KEY_TAP_FLASH_MS + 10);
+    expect(leftBtn.classList.contains('is-key-pressed')).toBe(false);
+
+    // Right button flashes and clears immediately when inputEnabled transitions to false.
+    fireEvent.pointerDown(rightBtn, { pointerId: 2 });
+    expect(rightBtn.classList.contains('is-key-pressed')).toBe(true);
+    rerender(h(RemoteDesktopVirtualMouseBar, { inputEnabled: false, onButtonPointer }));
+    expect(rightBtn.classList.contains('is-key-pressed')).toBe(false);
+    fireEvent.pointerDown(handleBtn, { pointerId: 3 });
+    expect(handleBtn.classList.contains('is-key-pressed')).toBe(false);
+
+    // Unmount clears active timers and class synchronously.
+    rerender(h(RemoteDesktopVirtualMouseBar, { inputEnabled: true, onButtonPointer }));
+    fireEvent.pointerDown(handleBtn, { pointerId: 4 });
+    expect(handleBtn.classList.contains('is-key-pressed')).toBe(true);
+    unmount();
+    expect(handleBtn.classList.contains('is-key-pressed')).toBe(false);
   });
 });

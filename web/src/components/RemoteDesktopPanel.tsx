@@ -115,14 +115,13 @@ import { DesktopWindowMaximizeButton } from './DesktopWindowMaximizeButton.js';
 import { RemoteDesktopMenuBarRestoreButton } from './RemoteDesktopMenuBarControls.js';
 import { FileBrowser } from './FileBrowser.js';
 import {
-  clearKeyPressedTimers,
-  flashKeyPressedElement,
   MobileComputerKeyboard,
   modifierFlagsForKeys,
   releaseHeldMobileModifiers,
   type HeldMobileModifier,
   type MobileKeyboardTab,
 } from './MobileComputerKeyboard.js';
+import { RemoteDesktopVirtualMouseBar } from './RemoteDesktopVirtualMouseBar.js';
 import {
   EMPTY_QUICK_DATA,
   QuickInputPanel,
@@ -894,8 +893,6 @@ export function RemoteDesktopPanel({
   const virtualMouseEdgePointRef = useRef<TouchPoint | null>(null);
   const virtualMouseEdgeFrameRef = useRef<number | null>(null);
   const heldVirtualButtonsRef = useRef(new Map<number, VirtualMouseButton>());
-  const virtualMouseTapTimersRef = useRef(new Map<HTMLElement, ReturnType<typeof setTimeout>>());
-  useEffect(() => () => clearKeyPressedTimers(virtualMouseTapTimersRef.current), []);
   const desktopPointerPressesRef = useRef(new Map<number, DesktopPointerPress>());
   const lastDesktopClickRef = useRef<{
     at: number;
@@ -1866,7 +1863,6 @@ export function RemoteDesktopPanel({
     setHeldModifiers([]);
     clientRef.current?.releaseAll();
     heldVirtualButtonsRef.current.clear();
-    clearKeyPressedTimers(virtualMouseTapTimersRef.current);
     desktopPointerPressesRef.current.clear();
     lastDesktopClickRef.current = null;
     touchPointsRef.current.clear();
@@ -2589,7 +2585,6 @@ export function RemoteDesktopPanel({
     event.preventDefault();
     event.stopPropagation();
     if (down) {
-      flashKeyPressedElement(event.currentTarget as HTMLElement, virtualMouseTapTimersRef.current);
       if (heldVirtualButtonsRef.current.has(event.pointerId)) return;
       const clientPoint = virtualMouseClientPoint();
       const normalized = clientPoint
@@ -5058,44 +5053,16 @@ export function RemoteDesktopPanel({
                 aria-hidden="true"
                 style={{ left: `${virtualMouse.x}px`, top: `${virtualMouse.y}px` }}
               />
-              <div
-                class="remote-desktop-virtual-mouse"
-                role="group"
-                aria-label={t('remote_desktop.mouse_controls')}
+              <RemoteDesktopVirtualMouseBar
+                inputEnabled={snapshot.inputEnabled}
+                onButtonPointer={onVirtualMouseButton}
+                onWheelPointerDown={beginVirtualMouseWheel}
+                onHandlePointerDown={beginVirtualMouseMove}
                 onPointerMove={onVirtualMouseMove}
                 onPointerUp={endVirtualMouseDrag}
                 onPointerCancel={cancelVirtualMousePointer}
                 onLostPointerCapture={cancelVirtualMousePointer}
-              >
-                <div class="remote-desktop-virtual-mouse-buttons">
-                  {(['left', 'right'] as const).map((button) => (
-                    <button
-                      key={button}
-                      type="button"
-                      aria-label={t(`remote_desktop.mouse_${button}`)}
-                      disabled={!snapshot.inputEnabled}
-                      onPointerDown={(event) => onVirtualMouseButton(event, button, true)}
-                      onPointerUp={(event) => onVirtualMouseButton(event, button, false)}
-                      onPointerCancel={(event) => onVirtualMouseButton(event, button, false)}
-                      onLostPointerCapture={(event) => onVirtualMouseButton(event, button, false)}
-                    >{t(`remote_desktop.mouse_${button}_short`)}</button>
-                  ))}
-                  <button
-                    type="button"
-                    class="remote-desktop-virtual-wheel"
-                    aria-label={t('remote_desktop.mouse_wheel')}
-                    disabled={!snapshot.inputEnabled}
-                    onPointerDown={beginVirtualMouseWheel}
-                  ><span aria-hidden="true" /></button>
-                </div>
-                <button
-                  type="button"
-                  class="remote-desktop-virtual-mouse-handle"
-                  aria-label={t('remote_desktop.mouse_drag')}
-                  disabled={!snapshot.inputEnabled}
-                  onPointerDown={beginVirtualMouseMove}
-                ><span aria-hidden="true">✥</span></button>
-              </div>
+              />
             </>
           )}
           {mobileInputMode === 'touch' && snapshot.inputEnabled && (

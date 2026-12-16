@@ -3967,7 +3967,7 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
     --expanded-trailing-btn: clamp(18px, calc((var(--expanded-h) - 10px) * 0.175), 30px);
     --expanded-trailing-split-btn: clamp(16px, calc((var(--expanded-h) - 10px) * 0.155), 26px);
     height: var(--expanded-h);
-    z-index: 4100;
+    z-index: calc(var(--mobile-fullscreen-window-z) + 1);
     background: linear-gradient(180deg, rgba(17,27,45,0.98), rgba(8,13,22,0.98));
     border: 1px solid rgba(34,211,238,0.28);
     border-radius: 16px;
@@ -4270,12 +4270,18 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   .controls-composer-mobile-expanded:has(.btn-send-embedded-compact) .controls-input:is(.controls-input-with-trailing-1, .controls-input-with-trailing-2, .controls-input-with-trailing-3, .controls-input-with-trailing-4, .controls-input-with-trailing-5) {
     padding-right: 46px;
   }
+  .controls-wrapper.controls-wrapper-mobile-expanded {
+    z-index: var(--mobile-fullscreen-window-z);
+  }
+  .controls-wrapper-mobile-expanded .controls-composer-backdrop {
+    z-index: var(--mobile-fullscreen-window-z);
+  }
   .controls-wrapper-mobile-expanded .btn-input-expand-floating {
     position: fixed;
     left: 18px;
     top: calc(var(--sat, 0px) + 18px);
     bottom: auto;
-    z-index: 4101;
+    z-index: calc(var(--mobile-fullscreen-window-z) + 2);
   }
   .btn-voice-embedded:hover,
   .btn-voice-embedded:active,
@@ -22403,7 +22409,8 @@ button.quick-agent-delegation-preset.active {
   .layout .remote-desktop-combo-bar .remote-desktop-combo-dpad:is(:active, .is-key-pressed):not([aria-disabled="true"]),
   .remote-desktop-combo-bar .remote-desktop-combo-dpad:is(:active, .is-key-pressed):not([aria-disabled="true"]),
   .remote-desktop-computer-keyboard-row button:is(:active, .is-key-pressed):not(:disabled),
-  .remote-desktop-virtual-mouse button:is(:active, .is-key-pressed):not(:disabled) {
+  .remote-desktop-virtual-mouse button:is(:active, .is-key-pressed):not(:disabled),
+  .remote-desktop-virtual-mouse-handle:is(:active, .is-key-pressed):not(:disabled) {
     transform: none;
     transition: none;
   }

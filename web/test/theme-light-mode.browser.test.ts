@@ -809,7 +809,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
 
     const entrySource = `
       import { h, render } from 'preact';
-      import { useEffect, useRef } from 'preact/hooks';
+      import { useEffect, useRef, useState } from 'preact/hooks';
       import { initAppTheme, applyAppTheme } from ${JSON.stringify(resolve(webRoot, 'src/theme.ts'))};
       import { ServerList } from ${JSON.stringify(resolve(webRoot, 'src/components/ServerList.tsx'))};
       import { DashboardPage } from ${JSON.stringify(resolve(webRoot, 'src/pages/DashboardPage.tsx'))};
@@ -858,10 +858,11 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
       import { UsageFooter } from ${JSON.stringify(resolve(webRoot, 'src/components/UsageFooter.tsx'))};
       import { ServerIconBar } from ${JSON.stringify(resolve(webRoot, 'src/components/ServerIconBar.tsx'))};
       import {
-        clearKeyPressedTimers,
-        flashKeyPressedElement,
         MobileComputerKeyboard,
       } from ${JSON.stringify(resolve(webRoot, 'src/components/MobileComputerKeyboard.tsx'))};
+      import {
+        RemoteDesktopVirtualMouseBar,
+      } from ${JSON.stringify(resolve(webRoot, 'src/components/RemoteDesktopVirtualMouseBar.tsx'))};
       import { FileEditor, FileEditorContent } from ${JSON.stringify(resolve(webRoot, 'src/components/FileEditor.tsx'))};
       import { saveUserPref } from ${JSON.stringify(resolve(webRoot, 'src/api.ts'))};
       import { PREF_KEY_NON_DEVELOPER_MODE } from ${JSON.stringify(resolve(webRoot, 'src/constants/prefs.ts'))};
@@ -2080,87 +2081,51 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                     onRemoteDesktopClick: () => {},
                     onCollabJump: () => {},
                   }),
-                  h('div', { class: 'controls-wrapper' },
-                    h(SessionControls, {
-                      ws,
-                      activeSession: {
-                        name: 'deck_cd_brain',
-                        project: 'imcodes',
-                        role: 'brain',
-                        agentType: 'claude-code-sdk',
-                        state: 'idle',
-                        runtimeType: 'transport',
-                        projectDir: '/repo',
-                      },
-                      quickData: mlQuickData,
-                      sessions: mainSessions,
-                      subSessions,
-                      serverId: 'srv-mini',
-                      onSettings: () => {},
-                    })
-                  )
+                  h(SessionControls, {
+                    ws,
+                    activeSession: {
+                      name: 'deck_cd_brain',
+                      project: 'imcodes',
+                      role: 'brain',
+                      agentType: 'claude-code-sdk',
+                      state: 'idle',
+                      runtimeType: 'transport',
+                      projectDir: '/repo',
+                    },
+                    quickData: mlQuickData,
+                    sessions: mainSessions,
+                    subSessions,
+                    serverId: 'srv-mini',
+                    onSettings: () => {},
+                  })
                 )
               ),
               root
             );
           } else if (sceneId === '07h-remote-mobile-keyboard-press') {
-            function RealVirtualMouseBar() {
-              const timersRef = useRef<Map<HTMLElement, ReturnType<typeof setTimeout>>>(new Map());
-              useEffect(() => () => {
-                clearKeyPressedTimers(timersRef.current);
-              }, []);
-              const handleButtonDown = (event: PointerEvent) => {
-                event.preventDefault();
-                event.stopPropagation();
-                flashKeyPressedElement(event.currentTarget as HTMLElement, timersRef.current);
-              };
-              const handleButtonUp = (event: PointerEvent) => {
-                event.preventDefault();
-                event.stopPropagation();
-              };
-              return h('div', {
-                class: 'remote-desktop-virtual-mouse',
-                role: 'group',
-                'aria-label': 'Mouse Controls',
-                style: 'position:static;transform:none;translate:none;left:auto;right:auto;bottom:auto;width:100%;max-width:340px;margin:0 auto;box-sizing:border-box;',
-              },
-                h('div', { class: 'remote-desktop-virtual-mouse-buttons' },
-                  h('button', {
-                    type: 'button',
-                    class: 'rd-mouse-left',
-                    'aria-label': 'Left Click',
-                    onPointerDown: handleButtonDown,
-                    onPointerUp: handleButtonUp,
-                    onPointerCancel: handleButtonUp,
-                    onLostPointerCapture: handleButtonUp,
-                  }, 'Left Click'),
-                  h('button', {
-                    type: 'button',
-                    class: 'rd-mouse-right',
-                    'aria-label': 'Right Click',
-                    onPointerDown: handleButtonDown,
-                    onPointerUp: handleButtonUp,
-                    onPointerCancel: handleButtonUp,
-                    onLostPointerCapture: handleButtonUp,
-                  }, 'Right Click'),
-                  h('button', {
-                    type: 'button',
-                    class: 'remote-desktop-virtual-wheel',
-                    'aria-label': 'Wheel',
-                  }, h('span', { 'aria-hidden': 'true' }))
-                ),
+            function ProductionMouseAndKeyboardStage() {
+              const [inputEnabled, setInputEnabled] = useState(true);
+              return h('div', { class: 'layout layout-mobile', style: 'min-height:100vh;display:flex;flex-direction:column;justify-content:flex-end;gap:10px;padding:12px;' },
                 h('button', {
                   type: 'button',
-                  class: 'remote-desktop-virtual-mouse-handle',
-                  'aria-label': 'Drag Mouse',
-                }, h('span', { 'aria-hidden': 'true' }, '✥'))
-              );
-            }
-            render(
-              h('div', { class: 'layout layout-mobile', style: 'min-height:100vh;display:flex;flex-direction:column;justify-content:flex-end;gap:10px;padding:12px;' },
-                h(RealVirtualMouseBar, null),
+                  'data-testid': 'toggle-rd-mouse-enabled',
+                  'aria-label': 'Toggle remote mouse input',
+                  style: 'position:fixed;top:8px;right:8px;opacity:0.01;width:24px;height:24px;',
+                  onClick: () => setInputEnabled((v) => !v),
+                }),
+                h(RemoteDesktopVirtualMouseBar, {
+                  inputEnabled,
+                  style: 'position:static;transform:none;translate:none;left:auto;right:auto;bottom:auto;width:100%;max-width:340px;margin:0 auto;box-sizing:border-box;',
+                  onButtonPointer: () => {},
+                  onWheelPointerDown: () => {},
+                  onHandlePointerDown: () => {},
+                  onPointerMove: () => {},
+                  onPointerUp: () => {},
+                  onPointerCancel: () => {},
+                  onLostPointerCapture: () => {},
+                }),
                 h(MobileComputerKeyboard, {
-                  inputEnabled: true,
+                  inputEnabled,
                   targetPlatform: 'darwin',
                   tab: 'keys',
                   voiceAvailable: true,
@@ -2169,9 +2134,9 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                   onKeyPress: () => {},
                   onVoiceTrigger: () => {},
                 })
-              ),
-              root
-            );
+              );
+            }
+            render(h(ProductionMouseAndKeyboardStage, null), root);
           } else if (sceneId === '08c-server-icon-rail') {
             render(
               h('div', { style: 'display:flex;align-items:stretch;min-height:480px;padding:12px;gap:12px;' },
@@ -3851,14 +3816,17 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               }
               const mlProbe = await page.evaluate(() => {
                 const multiline = document.querySelector('.controls-mobile-multiline');
+                const wrapper = document.querySelector('.controls-wrapper') as HTMLElement | null;
                 const actions = document.querySelector('.controls-composer-trailing-actions') as HTMLElement | null;
                 const composer = document.querySelector('.controls-composer') as HTMLElement | null;
                 const r = actions?.getBoundingClientRect() ?? composer?.getBoundingClientRect();
-                const readBlur = (el: HTMLElement | null) => {
+                const readBlur = (el: HTMLElement | null, pseudo?: string) => {
                   if (!el) return '';
-                  const c = getComputedStyle(el);
+                  const c = getComputedStyle(el, pseudo);
                   return c.backdropFilter || (c as CSSStyleDeclaration & { webkitBackdropFilter?: string }).webkitBackdropFilter || '';
                 };
+                const wrapperSelfBlur = readBlur(wrapper);
+                const wrapperAfterBlur = readBlur(wrapper, '::after');
                 const iosBlur = readBlur(composer);
                 document.documentElement.classList.add('native-ios-mac');
                 const iosMacBlur = readBlur(composer);
@@ -3868,59 +3836,120 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 document.documentElement.classList.remove('native-mac-desktop');
                 return {
                   hasMultiline: Boolean(multiline),
-                  actionsBox: r ? { x: Math.round(r.left + 8), y: Math.round(r.top + r.height / 2) } : null,
+                  actionsBox: r ? { x: Math.round(r.left + 8), y: Math.round(r.top + r.height / 2), right: r.right, bottom: r.bottom } : null,
+                  wrapperSelfBlur,
+                  wrapperAfterBlur,
                   iosBlur,
                   iosMacBlur,
                   macDesktopBlur,
                 };
               });
               expect(mlProbe.hasMultiline, `[07g/${vp.key}] Expected .controls-mobile-multiline active`).toBe(true);
+              expect(mlProbe.wrapperSelfBlur, `[07g/${vp.key}] .controls-wrapper itself must not hold backdropFilter (would trap fixed children)`).toBe('none');
+              expect(mlProbe.wrapperAfterBlur, `[07g/${vp.key}] .controls-wrapper::after must carry Liquid Glass blur`).toMatch(/blur\(/);
               expect(mlProbe.iosBlur, `[07g/${vp.key}] Expected real blur on iOS light Liquid Glass`).toMatch(/blur\(/);
               expect(mlProbe.iosMacBlur, `[07g/${vp.key}] .native-ios-mac host must keep backdropFilter disabled`).toBe('none');
               expect(mlProbe.macDesktopBlur, `[07g/${vp.key}] .native-mac-desktop host must keep backdropFilter disabled`).toBe('none');
-              if (mlProbe.actionsBox) {
-                const px = png.getRgb(mlProbe.actionsBox.x, mlProbe.actionsBox.y);
+              expect(mlProbe.actionsBox, `[07g/${vp.key}] Missing multiline trailing actions rect`).not.toBeNull();
+              expect(mlProbe.actionsBox!.x).toBeGreaterThanOrEqual(0);
+              expect(mlProbe.actionsBox!.x).toBeLessThan(vp.width);
+              expect(mlProbe.actionsBox!.y).toBeGreaterThanOrEqual(0);
+              expect(mlProbe.actionsBox!.y).toBeLessThan(vp.height);
+              {
+                const px = png.getRgb(mlProbe.actionsBox!.x, mlProbe.actionsBox!.y);
                 expect(rgbLuminance(px), `[07g/${vp.key}] Trailing actions bar leaked dark bg at ${JSON.stringify(mlProbe.actionsBox)}: rgb(${px.join(',')})`).toBeGreaterThan(0.72);
               }
 
-              // Also expand mobile composer via .btn-input-expand to verify .controls-composer-mobile-expanded
+              // Expand mobile composer via .btn-input-expand and verify BOTH Light & Dark across full 844px and shrunk visual viewport (--vvh: 420px).
               await page.click('.btn-input-expand');
               await waitFrame();
+              const assertExpandedReachable = async (themeLabel: 'light' | 'dark', maxHeight: number, tag: string) => {
+                const probe = await page.evaluate((limitH) => {
+                  const expanded = document.querySelector('.controls-composer.controls-composer-mobile-expanded') as HTMLElement | null;
+                  const collapseBtn = document.querySelector('.controls-wrapper-mobile-expanded .btn-input-expand-floating') as HTMLElement | null;
+                  const sendBtn = document.querySelector('.controls-composer-mobile-expanded .btn-send-embedded-compact') as HTMLElement | null;
+                  const actions = document.querySelector('.controls-composer-trailing-actions') as HTMLElement | null;
+                  const c = expanded ? getComputedStyle(expanded) : null;
+                  const blur = c ? (c.backdropFilter || (c as CSSStyleDeclaration & { webkitBackdropFilter?: string }).webkitBackdropFilter || '') : '';
+                  const checkCenterHit = (el: HTMLElement | null) => {
+                    if (!el) return { ok: false, reason: 'missing' };
+                    const rect = el.getBoundingClientRect();
+                    const cx = Math.round(rect.left + rect.width / 2);
+                    const cy = Math.round(rect.top + rect.height / 2);
+                    const hit = document.elementFromPoint(cx, cy);
+                    const hitOk = Boolean(hit && (el === hit || el.contains(hit) || hit.contains(el)));
+                    return {
+                      ok: rect.top >= 0 && rect.left >= 0 && rect.bottom <= limitH + 1 && rect.right <= window.innerWidth + 1 && hitOk,
+                      rect: { top: Math.round(rect.top), left: Math.round(rect.left), bottom: Math.round(rect.bottom), right: Math.round(rect.right) },
+                      hitOk,
+                      hitTag: hit?.tagName || 'null',
+                      hitClass: typeof hit?.className === 'string' ? hit.className : '',
+                    };
+                  };
+                  const expRect = expanded ? expanded.getBoundingClientRect() : null;
+                  const actRect = actions?.getBoundingClientRect() ?? expRect;
+                  return {
+                    hasExpanded: Boolean(expanded),
+                    blur,
+                    expRect: expRect ? { top: Math.round(expRect.top), left: Math.round(expRect.left), bottom: Math.round(expRect.bottom), right: Math.round(expRect.right), height: Math.round(expRect.height) } : null,
+                    collapseHit: checkCenterHit(collapseBtn),
+                    sendHit: checkCenterHit(sendBtn),
+                    actionsSample: actRect ? { x: Math.round(actRect.left + 8), y: Math.round(actRect.top + actRect.height / 2), top: actRect.top, bottom: actRect.bottom, left: actRect.left, right: actRect.right } : null,
+                  };
+                }, maxHeight);
+                expect(probe.hasExpanded, `[07g/${vp.key}/${tag}] Missing .controls-composer-mobile-expanded`).toBe(true);
+                if (themeLabel === 'light') {
+                  expect(probe.blur, `[07g/${vp.key}/${tag}] Expanded mobile composer missing Liquid Glass blur`).toMatch(/blur\(/);
+                }
+                expect(probe.expRect, `[07g/${vp.key}/${tag}] Missing expanded bounding box`).not.toBeNull();
+                expect(probe.expRect!.top, `[07g/${vp.key}/${tag}] Expanded composer top out of viewport: ${JSON.stringify(probe.expRect)}`).toBeGreaterThanOrEqual(0);
+                expect(probe.expRect!.left, `[07g/${vp.key}/${tag}] Expanded composer left out of viewport`).toBeGreaterThanOrEqual(0);
+                expect(probe.expRect!.bottom, `[07g/${vp.key}/${tag}] Expanded composer pushed past visual viewport (${maxHeight}px): ${JSON.stringify(probe.expRect)}`).toBeLessThanOrEqual(maxHeight + 1);
+                expect(probe.expRect!.right, `[07g/${vp.key}/${tag}] Expanded composer right out of viewport`).toBeLessThanOrEqual(vp.width + 1);
+                expect(probe.collapseHit.ok, `[07g/${vp.key}/${tag}] Collapse button unreachable/occluded: ${JSON.stringify(probe.collapseHit)}`).toBe(true);
+                expect(probe.sendHit.ok, `[07g/${vp.key}/${tag}] Send button unreachable/occluded: ${JSON.stringify(probe.sendHit)}`).toBe(true);
+                expect(probe.actionsSample, `[07g/${vp.key}/${tag}] Missing actions sample point`).not.toBeNull();
+                expect(probe.actionsSample!.x, `[07g/${vp.key}/${tag}] Sample X out of viewport`).toBeGreaterThanOrEqual(0);
+                expect(probe.actionsSample!.x, `[07g/${vp.key}/${tag}] Sample X out of viewport`).toBeLessThan(vp.width);
+                expect(probe.actionsSample!.y, `[07g/${vp.key}/${tag}] Sample Y out of visual viewport`).toBeGreaterThanOrEqual(0);
+                expect(probe.actionsSample!.y, `[07g/${vp.key}/${tag}] Sample Y out of visual viewport`).toBeLessThan(maxHeight);
+                return probe;
+              };
+
               const expSnap = await collectDomSnapshot();
-              const expProbe = await page.evaluate(() => {
-                const expanded = document.querySelector('.controls-composer.controls-composer-mobile-expanded') as HTMLElement | null;
-                const actions = document.querySelector('.controls-composer-trailing-actions') as HTMLElement | null;
-                const c = expanded ? getComputedStyle(expanded) : null;
-                const blur = c ? (c.backdropFilter || (c as CSSStyleDeclaration & { webkitBackdropFilter?: string }).webkitBackdropFilter || '') : '';
-                const r = actions?.getBoundingClientRect() ?? expanded?.getBoundingClientRect();
-                return {
-                  hasExpanded: Boolean(expanded),
-                  blur,
-                  actionsBox: r ? { x: Math.round(r.left + 8), y: Math.round(r.top + r.height / 2) } : null,
-                };
-              });
-              expect(expProbe.hasExpanded, `[07g/${vp.key}] Expected .controls-composer-mobile-expanded after expand click`).toBe(true);
-              expect(expProbe.blur, `[07g/${vp.key}] Expanded mobile composer missing Liquid Glass blur`).toMatch(/blur\(/);
               expect(expSnap.contrastIssues, `[07g/${vp.key}] Expanded mobile composer contrast issues: ${JSON.stringify(expSnap.contrastIssues)}`).toEqual([]);
+              const lightExpProbe = await assertExpandedReachable('light', vp.height, 'light-full');
               if (!pro) {
                 const expPng = decodePngPixels(await page.screenshot({ path: '/tmp/light-final-audit-mobile-composer-expanded.png', fullPage: true }));
-                if (expProbe.actionsBox) {
-                  const epx = expPng.getRgb(expProbe.actionsBox.x, expProbe.actionsBox.y);
-                  expect(rgbLuminance(epx), `[07g/${vp.key}] Expanded composer trailing bar leaked dark bg: rgb(${epx.join(',')})`).toBeGreaterThan(0.72);
-                }
-                await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
-                await waitFrame();
-                await page.screenshot({ path: '/tmp/dark-final-audit-mobile-composer-expanded.png', fullPage: true });
-                await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
-                await waitFrame();
+                const epx = expPng.getRgb(lightExpProbe.actionsSample!.x, lightExpProbe.actionsSample!.y);
+                expect(rgbLuminance(epx), `[07g/${vp.key}] Expanded composer trailing bar leaked dark bg: rgb(${epx.join(',')})`).toBeGreaterThan(0.72);
               }
+
+              // Shrunk visual viewport (--vvh: 420px, simulating soft keyboard open) in Light & Dark
+              await page.evaluate(() => { document.documentElement.style.setProperty('--vvh', '420px'); });
+              await waitFrame();
+              await assertExpandedReachable('light', 420, 'light-vvh420');
+
+              await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+              await waitFrame();
+              await assertExpandedReachable('dark', 420, 'dark-vvh420');
+
+              await page.evaluate(() => { document.documentElement.style.removeProperty('--vvh'); });
+              await waitFrame();
+              await assertExpandedReachable('dark', vp.height, 'dark-full');
+              if (!pro) {
+                await page.screenshot({ path: '/tmp/dark-final-audit-mobile-composer-expanded.png', fullPage: true });
+              }
+              await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
+              await waitFrame();
               await page.click('.btn-input-expand');
               await waitFrame();
             }
 
             if (sc.id === '07h-remote-mobile-keyboard-press') {
-              const mouseLeft = page.locator('.remote-desktop-virtual-mouse .rd-mouse-left');
-              const mouseRight = page.locator('.remote-desktop-virtual-mouse .rd-mouse-right');
+              const mouseLeft = page.locator('.remote-desktop-virtual-mouse [data-mouse-button="left"]');
+              const mouseRight = page.locator('.remote-desktop-virtual-mouse [data-mouse-button="right"]');
+              const mouseHandle = page.locator('.remote-desktop-virtual-mouse .remote-desktop-virtual-mouse-handle');
               const dpad = page.locator('.remote-desktop-combo-bar .remote-desktop-combo-dpad');
               const modBtn = page.locator('.remote-desktop-combo-modifiers button').first();
               const targetKey = page.locator('.remote-desktop-computer-keyboard-page').nth(1).locator('.remote-desktop-computer-keyboard-row button').first();
@@ -3928,6 +3957,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               const controls = [
                 { name: 'left-mouse', loc: mouseLeft },
                 { name: 'right-mouse', loc: mouseRight },
+                { name: 'mouse-handle', loc: mouseHandle },
                 { name: 'dpad', loc: dpad },
                 { name: 'modifier', loc: modBtn },
                 { name: 'keycap', loc: targetKey },
@@ -3948,13 +3978,15 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 return {
                   hasClass: el.classList.contains('is-key-pressed'),
                   bg: st.backgroundColor,
+                  bgImage: st.backgroundImage,
+                  borderColor: st.borderColor,
                   fg: st.color,
                   transitionDuration: st.transitionDuration,
                   transform: st.transform,
                 };
               });
 
-              // 1. Reduced-motion=reduce check in Light + Dark across Left Click, Right Click, D-pad, Modifier, and Keycap
+              // 1. Reduced-motion=reduce check in Light + Dark across Left Click, Right Click, Mouse Handle, D-pad, Modifier, and Keycap
               for (const theme of ['light', 'dark'] as const) {
                 await page.emulateMedia({ colorScheme: theme, reducedMotion: 'reduce' });
                 await page.evaluate((t) => { document.documentElement.dataset.theme = t; }, theme);
@@ -3967,10 +3999,12 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                   expect(pressed.hasClass, `[07h/${vp.key}/${theme}/${ctrl.name}] Missing .is-key-pressed on rapid tap`).toBe(true);
                   expect(pressed.transitionDuration, `[07h/${vp.key}/${theme}/${ctrl.name}] Press transitionDuration must be 0s`).toBe('0s');
                   expect(pressed.transform, `[07h/${vp.key}/${theme}/${ctrl.name}] reducedMotion:reduce must disable press transform`).toBe('none');
-                  expect(pressed.bg, `[07h/${vp.key}/${theme}/${ctrl.name}] Pressed bg did not jump from rest`).not.toBe(rest.bg);
-                  expect(pressed.fg, `[07h/${vp.key}/${theme}/${ctrl.name}] Pressed text contrast color mismatch`).toBe(
-                    theme === 'light' ? 'rgb(255, 255, 255)' : 'rgb(3, 19, 29)',
-                  );
+                  expect(`${pressed.bg}|${pressed.bgImage}|${pressed.borderColor}`, `[07h/${vp.key}/${theme}/${ctrl.name}] Pressed surface did not change from rest`).not.toBe(`${rest.bg}|${rest.bgImage}|${rest.borderColor}`);
+                  if (ctrl.name !== 'mouse-handle' || theme === 'light') {
+                    expect(pressed.fg, `[07h/${vp.key}/${theme}/${ctrl.name}] Pressed text contrast color mismatch`).toBe(
+                      theme === 'light' ? 'rgb(255, 255, 255)' : 'rgb(3, 19, 29)',
+                    );
+                  }
                 }
                 await page.evaluate(() => new Promise((r) => setTimeout(r, 240)));
                 for (const ctrl of controls) {
@@ -3979,7 +4013,25 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 }
               }
 
-              // 2. Normal motion + simultaneous active capture for Light & Dark visual review
+              // 2. Verify actual rendered pixels of Light Mode virtual mouse drag handle at rest (no dark #246688 bleed)
+              await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'no-preference' });
+              await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
+              await waitFrame();
+              const handleBox = await mouseHandle.boundingBox();
+              expect(handleBox, `[07h/${vp.key}] Missing mouseHandle boundingBox`).not.toBeNull();
+              expect(handleBox!.x).toBeGreaterThanOrEqual(0);
+              expect(handleBox!.x + handleBox!.width).toBeLessThanOrEqual(vp.width + 1);
+              expect(handleBox!.y).toBeGreaterThanOrEqual(0);
+              expect(handleBox!.y + handleBox!.height).toBeLessThanOrEqual(vp.height + 1);
+              {
+                const restHandlePng = decodePngPixels(await page.screenshot({ fullPage: true }));
+                const sampleX = Math.round(handleBox!.x + handleBox!.width * 0.25);
+                const sampleY = Math.round(handleBox!.y + handleBox!.height / 2);
+                const surroundRgb = restHandlePng.getRgb(sampleX, sampleY);
+                expect(rgbLuminance(surroundRgb), `[07h/${vp.key}] Light mouse drag handle leaked dark radial bg at (${sampleX},${sampleY}): rgb(${surroundRgb.join(',')})`).toBeGreaterThan(0.72);
+              }
+
+              // 3. Normal motion + simultaneous active capture for Light & Dark visual review
               for (const theme of ['light', 'dark'] as const) {
                 await page.emulateMedia({ colorScheme: theme, reducedMotion: 'no-preference' });
                 await page.evaluate((t) => { document.documentElement.dataset.theme = t; }, theme);
@@ -3998,6 +4050,17 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 const cleared = await targetKey.evaluate((el) => el.classList.contains('is-key-pressed'));
                 expect(cleared, `[07h/${vp.key}/${theme}] Expected .is-key-pressed to clear cleanly`).toBe(false);
               }
+
+              // 4. Disabled state: clears active flash immediately and refuses new flashes on tap
+              await tapLoc(mouseLeft);
+              expect(await mouseLeft.evaluate((el) => el.classList.contains('is-key-pressed'))).toBe(true);
+              await page.click('[data-testid="toggle-rd-mouse-enabled"]');
+              await waitFrame();
+              expect(await mouseLeft.evaluate((el) => el.disabled && !el.classList.contains('is-key-pressed')), `[07h/${vp.key}] Disabled state must clear .is-key-pressed`).toBe(true);
+              await tapLoc(mouseRight);
+              expect(await mouseRight.evaluate((el) => el.classList.contains('is-key-pressed')), `[07h/${vp.key}] Disabled mouse button must not flash`).toBe(false);
+              await page.click('[data-testid="toggle-rd-mouse-enabled"]');
+              await waitFrame();
 
               await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'reduce' });
               await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });

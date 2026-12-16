@@ -3682,5 +3682,16 @@ describe('styles.css regression contracts', () => {
     expect(lightCss).toContain('html[data-theme="light"] .composer-upload-transport-connecting');
     expect(lightCss).toContain('html[data-theme="light"] .composer-upload-transport-direct');
     expect(lightCss).toContain('html[data-theme="light"] .download-transfer-progress > span');
+
+    // Fixed-overlay ancestors must apply backdrop-filter on pseudo-elements (not on wrappers themselves)
+    // and Light virtual mouse handle must override styles.css's !important dark radial-gradient.
+    expect(lightCss).toContain('.controls-wrapper::after');
+    expect(lightCss).toContain('.chat-titlebar::before');
+    expect(lightCss).toContain('.tab-bar::after');
+    expect(lightCss).toContain('.floating-panel:not(.remote-desktop-floating-shell)::before');
+    expect(lightCss).toContain('.supervision-task-console::before');
+    expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-virtual-mouse-handle {');
+    expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-virtual-mouse-handle:is(:active, .is-key-pressed):not(:disabled)');
+    expect(css).toContain('.remote-desktop-virtual-mouse-handle:is(:active, .is-key-pressed):not(:disabled)');
   });
 });

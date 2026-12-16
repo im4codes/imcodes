@@ -7773,19 +7773,22 @@ html[data-theme="light"] .composer-upload-transport-recovering {
 
 html[data-theme="light"] .composer-upload-row-connecting {
   border-color: rgba(2, 132, 199, 0.24);
-  background: linear-gradient(100deg, rgba(224, 242, 254, 0.72), rgba(255, 255, 255, 0.92));
+  background-color: #f0f9ff;
+  background-image: linear-gradient(100deg, rgba(224, 242, 254, 0.72), rgba(255, 255, 255, 0.92));
 }
 
 html[data-theme="light"] .composer-upload-row-direct {
   border-color: rgba(22, 163, 74, 0.24);
-  background: linear-gradient(100deg, rgba(220, 252, 231, 0.68), rgba(255, 255, 255, 0.92));
+  background-color: #f0fdf4;
+  background-image: linear-gradient(100deg, rgba(220, 252, 231, 0.68), rgba(255, 255, 255, 0.92));
 }
 
 html[data-theme="light"] .composer-upload-row-falling_back,
 html[data-theme="light"] .composer-upload-row-relay,
 html[data-theme="light"] .composer-upload-row-recovering {
   border-color: rgba(217, 119, 6, 0.24);
-  background: linear-gradient(100deg, rgba(254, 243, 199, 0.68), rgba(255, 255, 255, 0.92));
+  background-color: #fffbeb;
+  background-image: linear-gradient(100deg, rgba(254, 243, 199, 0.68), rgba(255, 255, 255, 0.92));
 }
 
 html[data-theme="light"] .composer-upload-progress-fill {
@@ -9658,6 +9661,24 @@ html[data-theme="light"] .remote-desktop-keyboard-trigger {
   box-shadow: inset 0 1.5px 0 rgba(255, 255, 255, 0.98), 0 1.5px 3px rgba(15, 23, 42, 0.12), 0 0 0 0.5px rgba(15, 23, 42, 0.12);
 }
 
+html[data-theme="light"] .remote-desktop-virtual-wheel span {
+  background: repeating-linear-gradient(to bottom, #0369a1 0 3px, #bae6fd 3px 6px);
+  box-shadow: 0 0 6px rgba(2, 132, 199, 0.24);
+}
+
+html[data-theme="light"] .remote-desktop-virtual-mouse-handle {
+  background: radial-gradient(circle at 50% 48%, rgba(224, 242, 254, 0.96) 0 16%, rgba(241, 247, 255, 0.94) 17% 38%, rgba(248, 251, 255, 0.92) 39% 100%) !important;
+  border-color: rgba(255, 255, 255, 0.92);
+  color: #0369a1;
+  box-shadow: inset 0 1.5px 0 rgba(255, 255, 255, 0.98), 0 1.5px 4px rgba(15, 23, 42, 0.12), 0 0 0 0.5px rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .remote-desktop-virtual-mouse-handle span {
+  color: #0369a1;
+  border-color: rgba(2, 132, 199, 0.34);
+  box-shadow: inset 0 0 10px rgba(14, 165, 233, 0.14), 0 0 8px rgba(14, 165, 233, 0.10);
+}
+
 html[data-theme="light"] .remote-desktop-mobile-keyboard-tabs button.is-active,
 html[data-theme="light"] .remote-desktop-combo-bar .remote-desktop-combo-dpad.shortcut-dpad-active,
 html[data-theme="light"] .remote-desktop-mobile-keyboard-head .remote-desktop-mobile-keyboard-tabs .remote-desktop-voice-trigger {
@@ -9693,7 +9714,7 @@ html[data-theme="light"] .remote-desktop-combo-bar .remote-desktop-combo-dpad:is
 html[data-theme="light"] .remote-desktop-computer-keyboard-row button:is(:active, .is-key-pressed):not(:disabled),
 html[data-theme="light"] .remote-desktop-virtual-mouse button:is(:active, .is-key-pressed):not(:disabled),
 html[data-theme="light"] .remote-desktop-keyboard-trigger:active:not(:disabled),
-html[data-theme="light"] .remote-desktop-virtual-mouse-handle:active {
+html[data-theme="light"] .remote-desktop-virtual-mouse-handle:is(:active, .is-key-pressed):not(:disabled) {
   transition: none;
   background: linear-gradient(180deg, #0369a1 0%, #075985 100%);
   background-color: #0369a1;
@@ -9703,11 +9724,16 @@ html[data-theme="light"] .remote-desktop-virtual-mouse-handle:active {
   transform: translateY(-1px) scale(0.94);
 }
 
+html[data-theme="light"] .remote-desktop-virtual-mouse-handle:is(:active, .is-key-pressed):not(:disabled) {
+  background: radial-gradient(circle at 50% 48%, #0ea5e9 0 22%, #0284c7 23% 56%, #0369a1 57% 100%) !important;
+}
+
 html[data-theme="light"] .remote-desktop-computer-keyboard-row button:is(:active, .is-key-pressed):not(:disabled) .remote-desktop-computer-key-upper,
 html[data-theme="light"] .remote-desktop-computer-keyboard-row button.has-upper.is-swipe-armed .remote-desktop-computer-key-upper,
 html[data-theme="light"] .remote-desktop-computer-keyboard-row button.has-upper.is-swipe-armed::after,
-html[data-theme="light"] .remote-desktop-virtual-mouse-handle:active span {
+html[data-theme="light"] .remote-desktop-virtual-mouse-handle:is(:active, .is-key-pressed):not(:disabled) span {
   color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.68);
   opacity: 1;
 }
 
@@ -9719,6 +9745,7 @@ html[data-theme="light"] .remote-desktop-virtual-mouse-handle:active span {
   html[data-theme="light"] .remote-desktop-combo-bar .remote-desktop-combo-dpad:is(:active, .is-key-pressed):not([aria-disabled="true"]),
   html[data-theme="light"] .remote-desktop-computer-keyboard-row button:is(:active, .is-key-pressed):not(:disabled),
   html[data-theme="light"] .remote-desktop-virtual-mouse button:is(:active, .is-key-pressed):not(:disabled),
+  html[data-theme="light"] .remote-desktop-virtual-mouse-handle:is(:active, .is-key-pressed):not(:disabled),
   html[data-theme="light"] .remote-desktop-keyboard-trigger:active:not(:disabled),
   html[data-theme="light"] .remote-desktop-computer-keyboard-row button.has-upper.is-swiping,
   html[data-theme="light"] .remote-desktop-computer-keyboard-row button.has-upper.is-swipe-armed {
@@ -9763,7 +9790,6 @@ html[data-theme="light"] .remote-desktop-computer-keyboard-row button.has-upper.
   opacity: 1;
 }
 
-html[data-theme="light"] .remote-desktop-virtual-mouse-handle span,
 html[data-theme="light"] .remote-desktop-mobile-queue-count,
 html[data-theme="light"] .remote-desktop-transfer-meta,
 html[data-theme="light"] .remote-desktop-resolution-menu strong {
@@ -10634,10 +10660,20 @@ html[data-theme="light"] .layout .chat-view {
 
 /* Top mobile header bar & header glass capsules */
 html[data-theme="light"] .layout .mobile-server-bar {
-  background-color: rgba(246, 250, 255, 0.72);
-  background-image: var(--lg-surface-chrome);
+  background: transparent;
+  background-image: none;
   border-bottom: 1px solid rgba(255, 255, 255, 0.78);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.94), 0 4px 18px -6px rgba(15, 23, 42, 0.08), 0 0 0 0.5px rgba(15, 23, 42, 0.07);
+}
+
+html[data-theme="light"] .layout .mobile-server-bar::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-color: rgba(246, 250, 255, 0.72);
+  background-image: var(--lg-surface-chrome);
 }
 
 html[data-theme="light"] .layout .mobile-sidebar-toggle,
@@ -10653,15 +10689,30 @@ html[data-theme="light"] .layout .mobile-remote-desktop-group .controlled-nodes-
   box-shadow: var(--lg-shadow-sm);
 }
 
-/* Tab bar & frosted session tabs */
+/* Tab bar & frosted session tabs (glass on ::after so position:fixed .tab-context-menu stays viewport-anchored) */
 html[data-theme="light"] .tab-bar,
 html[data-theme="light"] .layout .tab-bar,
 html[data-theme="light"] .layout.layout-mobile .tab-bar {
-  background-color: rgba(242, 247, 255, 0.72);
-  background-image: var(--lg-surface-chrome);
+  background: transparent;
+  background-image: none;
+  isolation: isolate;
   border-top-color: rgba(255, 255, 255, 0.72);
   border-bottom-color: rgba(15, 23, 42, 0.09);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.86), 0 4px 14px -6px rgba(15, 23, 42, 0.07);
+}
+
+html[data-theme="light"] .tab-bar::after,
+html[data-theme="light"] .layout .tab-bar::after,
+html[data-theme="light"] .layout.layout-mobile .tab-bar::after {
+  display: block;
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  opacity: 1;
+  background-color: rgba(242, 247, 255, 0.72);
+  background-image: var(--lg-surface-chrome);
 }
 
 html[data-theme="light"] .tab,
@@ -10741,13 +10792,28 @@ html[data-theme="light"] .layout .sidebar-footer {
   border-color: rgba(15, 23, 42, 0.09);
 }
 
-/* Bottom controls bar & unified desktop / mobile single-line / multi-line / expanded glass capsule */
+/* Bottom controls bar & unified desktop / mobile single-line / multi-line / expanded glass capsule.
+   Keep backdrop-filter on ::after so .controls-wrapper never creates a containing block for
+   position:fixed descendants (.controls-composer-mobile-expanded, .btn-input-expand-floating, etc.). */
 html[data-theme="light"] .controls-wrapper,
 html[data-theme="light"] .layout .controls-wrapper {
-  background-color: rgba(244, 249, 255, 0.72);
-  background-image: var(--lg-surface-chrome);
+  background: transparent;
+  background-image: none;
   border-top: 1px solid rgba(255, 255, 255, 0.82);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.94), 0 -6px 20px -8px rgba(15, 23, 42, 0.08);
+}
+
+html[data-theme="light"] .controls-wrapper::after,
+html[data-theme="light"] .layout .controls-wrapper::after {
+  display: block;
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  opacity: 1;
+  background-color: rgba(244, 249, 255, 0.72);
+  background-image: var(--lg-surface-chrome);
 }
 
 @media (min-width: 641px) {
@@ -10864,8 +10930,27 @@ html[data-theme="light"] .layout .controlled-nodes-quick-trigger {
   box-shadow: var(--lg-shadow-sm);
 }
 
-/* Floating timeline cards, chat bubbles & activity strips */
-html[data-theme="light"] .chat-titlebar,
+/* Floating timeline cards, chat bubbles & activity strips.
+   Keep .chat-titlebar glass on ::before so mobile fullscreen .task-pair-status-panel stays viewport-fixed. */
+html[data-theme="light"] .chat-titlebar {
+  background: transparent;
+  background-image: none;
+  isolation: isolate;
+  border-color: var(--lg-edge-border);
+  box-shadow: var(--lg-shadow);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .chat-titlebar::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-color: rgba(255, 255, 255, 0.76);
+  background-image: var(--lg-surface);
+}
+
 html[data-theme="light"] .chat-pinned-last-sent,
 html[data-theme="light"] .chat-scroll-btn,
 html[data-theme="light"] .chat-assistant,
@@ -10917,7 +11002,6 @@ html[data-theme="light"] .composer-upload-menu,
 html[data-theme="light"] .at-picker,
 html[data-theme="light"] .daemon-details-panel,
 html[data-theme="light"] .session-settings-dialog,
-html[data-theme="light"] .supervision-task-console,
 html[data-theme="light"] .voice-overlay,
 html[data-theme="light"] .voice-hold-hud-transcript,
 html[data-theme="light"] .server-switch-watermark-card,
@@ -10942,22 +11026,49 @@ html[data-theme="light"].pro-unlocked .qp-panel {
   color: var(--light-text);
 }
 
+/* Keep .floating-panel glass on ::before so non-portalled position:fixed children
+   (.fb-lightbox, .fb-context-menu, .office-preview-embedded.is-fullscreen) remain viewport-fixed. */
 html[data-theme="light"] .floating-panel:not(.remote-desktop-floating-shell),
 html[data-theme="light"] .layout .floating-panel:not(.remote-desktop-floating-shell),
-html[data-theme="light"] .floating-panel:not(.remote-desktop-floating-shell) > .floating-panel-content,
-html[data-theme="light"] .layout .floating-panel:not(.remote-desktop-floating-shell) > .floating-panel-content,
 html[data-theme="light"] .controlled-nodes-floating-panel,
-html[data-theme="light"] .controlled-nodes-floating-panel .floating-panel-content,
 html[data-theme="light"] .shared-context-floating-panel,
 html[data-theme="light"] .layout .shared-context-floating-panel,
-html[data-theme="light"] .shared-context-floating-panel .floating-panel-content,
-html[data-theme="light"] .cron-form-panel .floating-panel-content,
-html[data-theme="light"] .cron-execution-detail-panel,
-html[data-theme="light"] .cron-execution-detail-panel .floating-panel-content {
-  background-color: rgba(255, 255, 255, 0.80) !important;
-  background-image: var(--lg-surface-strong) !important;
+html[data-theme="light"] .cron-execution-detail-panel {
+  background: transparent !important;
+  background-color: transparent !important;
+  background-image: none !important;
   border-color: var(--lg-edge-border) !important;
   box-shadow: var(--lg-shadow) !important;
+  color: var(--light-text) !important;
+}
+
+html[data-theme="light"] .floating-panel:not(.remote-desktop-floating-shell)::before,
+html[data-theme="light"] .layout .floating-panel:not(.remote-desktop-floating-shell)::before,
+html[data-theme="light"] .controlled-nodes-floating-panel::before,
+html[data-theme="light"] .shared-context-floating-panel::before,
+html[data-theme="light"] .layout .shared-context-floating-panel::before,
+html[data-theme="light"] .cron-execution-detail-panel::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  background-color: rgba(255, 255, 255, 0.80);
+  background-image: var(--lg-surface-strong);
+}
+
+html[data-theme="light"] .floating-panel:not(.remote-desktop-floating-shell) > .floating-panel-content,
+html[data-theme="light"] .layout .floating-panel:not(.remote-desktop-floating-shell) > .floating-panel-content,
+html[data-theme="light"] .controlled-nodes-floating-panel .floating-panel-content,
+html[data-theme="light"] .shared-context-floating-panel .floating-panel-content,
+html[data-theme="light"] .cron-form-panel .floating-panel-content,
+html[data-theme="light"] .cron-execution-detail-panel .floating-panel-content {
+  background: transparent !important;
+  background-color: transparent !important;
+  background-image: none !important;
+  border-color: var(--lg-edge-border) !important;
+  box-shadow: none !important;
   color: var(--light-text) !important;
 }
 
@@ -10991,26 +11102,46 @@ html[data-theme="light"] .subcard-shortcut-btn:active {
   transform: scale(0.95);
 }
 
+html[data-theme="light"] .supervision-task-console {
+  background: transparent;
+  background-image: none;
+  border-color: var(--lg-edge-border);
+  box-shadow: var(--lg-shadow);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .supervision-task-console::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  background-color: rgba(255, 255, 255, 0.80);
+  background-image: var(--lg-surface-strong);
+}
+
 /* Enable real frosted glass refraction across desktop browsers, Android, and real iPhone iOS,
-   excluding only Mac desktop hosts (.native-ios-mac / .native-mac-desktop) */
+   excluding only Mac desktop hosts (.native-ios-mac / .native-mac-desktop).
+   Wrappers that host position:fixed overlays blur on ::before / ::after so fixed descendants
+   always anchor to the visual viewport instead of a backdrop-filter containing block. */
+html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) .mobile-server-bar::after,
+html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) .tab-bar::after,
+html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) .controls-wrapper::after,
+html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) .chat-titlebar::before,
+html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) .floating-panel:not(.remote-desktop-floating-shell)::before,
+html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) .supervision-task-console::before,
 html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) :is(
-  .mobile-server-bar,
   .mobile-sidebar-toggle,
   .mobile-server-btn,
   .mobile-shared-return-btn,
   .mobile-server-actions .view-toggle,
   .mobile-remote-desktop-group .daemon-remote-desktop-btn,
   .mobile-remote-desktop-group .controlled-nodes-quick-trigger,
-  .tab-bar,
   .tab:not(.incognito),
-  .sidebar,
-  .sidebar-panel,
-  .server-icon-bar,
-  .controls-wrapper,
   .controls-composer,
   .shortcut-btn,
   .controls .btn-attachment-mobile-stacked,
-  .chat-titlebar,
   .message-pins-summary,
   .chat-session-usage-btn,
   .chat-tts-control-group,
@@ -11020,15 +11151,6 @@ html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) :is(
   .layout .chat-main > .task-pair-status-panel.is-collapsed,
   .chat-pinned-last-sent,
   .chat-scroll-btn,
-  .chat-assistant,
-  .chat-user.chat-user-origin-user,
-  .chat-tool-activity,
-  .task-pair-card,
-  .task-pair-event-card,
-  .chat-collab-card,
-  .floating-panel:not(.remote-desktop-floating-shell),
-  .floating-panel:not(.remote-desktop-floating-shell) > .floating-panel-content,
-  .supervision-task-console,
   .daemon-details-panel,
   .session-settings-dialog,
   .remote-desktop-mobile-keyboard,
@@ -11041,6 +11163,7 @@ html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) :is(
   backdrop-filter: var(--lg-backdrop);
 }
 
+html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) .qp::before,
 html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) :is(
   .layout .mobile-server-menu,
   .layout .mobile-server-menu-language,
@@ -11060,7 +11183,6 @@ html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) :is(
   .cloud-docs-popover-menu,
   .cloud-docs-context-menu,
   .cc-preset-manager-dialog,
-  .qp::before,
   .server-switch-watermark-card,
   .mobile-swipe-hud-card,
   .mobile-swipe-edge-indicator,
