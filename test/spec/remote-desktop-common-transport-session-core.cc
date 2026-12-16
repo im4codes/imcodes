@@ -893,26 +893,84 @@ int main() {
                       imcodes::rd::kPerPeerVideoBitrateBps,
               "falling back to relay on 4K clamps bitrate to 15 Mbps immediately");
 
-      // Explicit custom 50 Mbps @ 60 fps ceiling (enforce_bitrate_floor = false) without
-      // operator relay_cap re-selects on direct -> relay fallback and clamps bitrate to
-      // <= kLegacyMaxViewerVideoBitrateBps (30 Mbps), while enforced >30 Mbps floors reject.
+      // Explicit custom 50 Mbps @ 60 fps preference with default `enforce_bitrate_floor = true`
+      // (as parsed from live control frames): active on direct, safely clamped on direct -> relay
+      // fallback without rejecting OnTransportPath, kept bounded across subsequent BWE updates,
+      // restored on returning to direct, while rejecting a new 50 Mbps request made while relayed.
       imcodes::rd::QualityPreference explicit_50m;
       explicit_50m.max_height = 2160;
       explicit_50m.max_fps = 60;
       explicit_50m.max_bitrate_bps = 50'000'000;
-      explicit_50m.enforce_bitrate_floor = false;
       Require(core.OnTransportPath(Stamp(), common::TransportPath::kDirect) &&
                   core.SetQualityPreference(explicit_50m) &&
                   relay_adapter.qualities.back().maximum_bitrate_bps ==
                       50'000'000u &&
+                  relay_adapter.qualities.back().bitrate_bps == 50'000'000u &&
                   relay_adapter.qualities.back().frame_rate == 60,
-              "direct allows explicit 50 Mbps preference");
+              "direct allows explicit 50 Mbps preference with default floor");
       Require(core.OnTransportPath(Stamp(), common::TransportPath::kRelay) &&
                   relay_adapter.qualities.back().maximum_bitrate_bps ==
                       imcodes::rd::kLegacyMaxViewerVideoBitrateBps &&
                   relay_adapter.qualities.back().bitrate_bps <=
                       imcodes::rd::kLegacyMaxViewerVideoBitrateBps,
               "relay fallback clamps explicit >30 Mbps preference cleanly");
+      Require(core.UpdateQualityTarget(
+                  Stamp(), common::QualityTarget{80'000'000, {3840, 2160}}) &&
+                  relay_adapter.qualities.back().maximum_bitrate_bps ==
+                      imcodes::rd::kLegacyMaxViewerVideoBitrateBps &&
+                  relay_adapter.qualities.back().bitrate_bps <=
+                      imcodes::rd::kLegacyMaxViewerVideoBitrateBps,
+              "subsequent high BWE update on relay stays <= 30 Mbps");
+      Require(core.UpdateQualityTarget(
+                  Stamp(), common::QualityTarget{10'000'000, {3840, 2160}}) &&
+                  relay_adapter.qualities.back().bitrate_bps <= 10'000'000u,
+              "subsequent low BWE update on relay adapts down without false floor lock");
+      Require(!core.SetQualityPreference(explicit_50m),
+              "new >30 Mbps floor request on relay still rejects cleanly");
+      Require(core.OnTransportPath(Stamp(), common::TransportPath::kDirect) &&
+                  core.UpdateQualityTarget(
+                      Stamp(), common::QualityTarget{60'000'000, {3840, 2160}}) &&
+                  relay_adapter.qualities.back().maximum_bitrate_bps ==
+                      50'000'000u &&
+                  relay_adapter.qualities.back().bitrate_bps == 50'000'000u &&
+                  relay_adapter.qualities.back().frame_rate == 60,
+              "returning to direct restores original 50 Mbps preference");
+
+      // Operator relay_bitrate_cap_bps (15 Mbps and 500 kbps) with active direct 50M / 60 fps
+      // fallback -> relay clamps to operator cap even after BWE dips, stays bounded across BWE
+      // updates, rejects new 50M request while relayed, and restores 50M on direct return.
+      for (const std::uint32_t op_cap : {15'000'000u, 500'000u}) {
+        common::RouteAuthority op_auth = Authority();
+        op_auth.relay_bitrate_cap_bps = op_cap;
+        FakeTransportAdapter op_adapter;
+        common::TransportSessionCore op_core(op_adapter, relay_ladder, Limits());
+        Require(op_core.Start(op_auth, At(0, 0)) &&
+                    op_core.OnTransportPath(Stamp(), common::TransportPath::kDirect) &&
+                    op_core.UpdateQualityTarget(
+                        Stamp(), common::QualityTarget{60'000'000, {3840, 2160}}) &&
+                    op_core.SetQualityPreference(explicit_50m) &&
+                    op_core.UpdateQualityTarget(
+                        Stamp(), common::QualityTarget{10'000'000, {3840, 2160}}) &&
+                    op_adapter.qualities.back().maximum_bitrate_bps == 50'000'000u,
+                "direct 50M starts cleanly with operator relay cap present");
+        Require(op_core.OnTransportPath(Stamp(), common::TransportPath::kRelay) &&
+                    op_adapter.qualities.back().maximum_bitrate_bps == op_cap &&
+                    op_adapter.qualities.back().bitrate_bps <= op_cap,
+                "relay fallback with operator cap clamps 50M cleanly");
+        Require(op_core.UpdateQualityTarget(
+                    Stamp(), common::QualityTarget{80'000'000, {3840, 2160}}) &&
+                    op_adapter.qualities.back().maximum_bitrate_bps == op_cap &&
+                    op_adapter.qualities.back().bitrate_bps <= op_cap,
+                "subsequent BWE on operator-capped relay stays bounded");
+        Require(!op_core.SetQualityPreference(explicit_50m),
+                "new 50M floor request rejected while on operator-capped relay");
+        Require(op_core.OnTransportPath(Stamp(), common::TransportPath::kDirect) &&
+                    op_core.UpdateQualityTarget(
+                        Stamp(), common::QualityTarget{60'000'000, {3840, 2160}}) &&
+                    op_adapter.qualities.back().maximum_bitrate_bps == 50'000'000u &&
+                    op_adapter.qualities.back().bitrate_bps == 50'000'000u,
+                "direct return restores 50M when operator relay cap present");
+      }
 
       // Hard low-bitrate relay caps (350 kbps / 500 kbps): >=1080p keeps the 1080p30 floor (<= 30 fps),
       // while sub-1080p sources select 360p5 / 720p10 (<= 10 fps).

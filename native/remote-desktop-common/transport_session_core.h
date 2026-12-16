@@ -277,7 +277,8 @@ class TransportSessionCore final {
   bool FlushRemoteIce();
   bool FlushLocalIce();
   bool ApplyQualityTarget(const QualityTarget& target,
-                          bool* deferred = nullptr);
+                          bool* deferred = nullptr,
+                          bool enforce_requested_floor = false);
   bool QualitySelectionIsValid(
       const QualitySelection& selection) const noexcept;
   bool ObserveTime(TransportTime now) noexcept;

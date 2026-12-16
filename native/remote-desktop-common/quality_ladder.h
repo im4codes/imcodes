@@ -31,7 +31,8 @@ enum class QualityPriority {
 struct QualityPreference {
   // Largest rung height to use; 0 = no cap (native).
   int max_height = 0;
-  // Frame-rate ceiling: 0 = unlimited (direct P2P only), or 15/30/60/120/240.
+  // Frame-rate ceiling: 0 = no viewer FPS cap (actual FPS adapts within
+  // available bandwidth and source capabilities), or 15/30/60/120/240.
   int max_fps = 30;
   // Encoder bitrate ceiling; 0 = uncapped on direct P2P (capped at
   // kPerPeerVideoBitrateBps or relay cap while not direct). Explicit caps

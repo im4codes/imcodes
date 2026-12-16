@@ -470,11 +470,37 @@ bool TransportSessionCore::UpdateQualityTarget(
 }
 
 bool TransportSessionCore::ApplyQualityTarget(const QualityTarget& target,
-                                              bool* deferred) {
+                                              bool* deferred,
+                                              bool enforce_requested_floor) {
   if (deferred != nullptr) *deferred = false;
   QualityTarget effective = target;
   effective.preference =
       imcodes::rd::NormalizeQualityPreference(viewer_preference_);
+  const bool direct = path_ == TransportPath::kDirect;
+  const uint32_t route_bitrate_cap = imcodes::rd::EffectiveBitrateCap(
+      viewer_preference_.max_bitrate_bps, authority_.relay_bitrate_cap_bps,
+      direct);
+  // Already-accepted preferences (e.g. active on direct before ICE falls back
+  // to TURN) must clamp cleanly under the non-direct bitrate cap both on the
+  // route switch and on subsequent BWE updates, while keeping `viewer_preference_`
+  // untouched so returning to direct restores it. Explicit new requests via
+  // SetQualityPreference pass `enforce_requested_floor = true` and still reject
+  // unmeetable floors on the active path.
+  if (!enforce_requested_floor && !direct) {
+    const uint32_t normalized_cap = effective.preference.max_bitrate_bps;
+    const bool tightened_by_route =
+        normalized_cap > 0 && route_bitrate_cap > 0 &&
+        route_bitrate_cap < normalized_cap;
+    if (tightened_by_route) {
+      effective.preference.enforce_bitrate_floor = false;
+      effective.preference.minimum_bitrate_bps = 0;
+      if (effective.preference.max_height == 2160 &&
+          (effective.bitrate_bps < 12'000'000u ||
+           route_bitrate_cap < 12'000'000u)) {
+        effective.preference.max_height = 0;
+      }
+    }
+  }
   // A direct peer (or a relay without an explicit operator ceiling) can probe
   // up to the viewer's requested floor even when congestion feedback has
   // temporarily driven the current target lower. This keeps a quality change
@@ -483,17 +509,15 @@ bool TransportSessionCore::ApplyQualityTarget(const QualityTarget& target,
   const bool canProbeToPreferenceFloor =
       path_ == TransportPath::kDirect || authority_.relay_bitrate_cap_bps == 0;
   if (canProbeToPreferenceFloor &&
+      effective.preference.enforce_bitrate_floor &&
       effective.preference.minimum_bitrate_bps > effective.bitrate_bps) {
     effective.bitrate_bps = effective.preference.minimum_bitrate_bps;
   }
   // Until ICE proves the route direct, treat it as relayed: the relay and
   // non-direct bitrate ceilings apply.
-  const bool direct = path_ == TransportPath::kDirect;
   effective.preference.max_fps =
       imcodes::rd::EffectiveMaxFps(viewer_preference_.max_fps, direct);
-  effective.preference.max_bitrate_bps = imcodes::rd::EffectiveBitrateCap(
-      viewer_preference_.max_bitrate_bps, authority_.relay_bitrate_cap_bps,
-      direct);
+  effective.preference.max_bitrate_bps = route_bitrate_cap;
   QualitySelection selection = quality_ladder_.Select(effective);
   // The transport's bound: the viewer's ceiling, held to the relay / non-direct
   // bitrate ceiling until ICE proves the route direct.
@@ -529,7 +553,10 @@ bool TransportSessionCore::SetQualityPreference(
   viewer_preference_ = imcodes::rd::NormalizeQualityPreference(preference);
   if (!last_quality_target_) return true;
   bool deferred = false;
-  if (ApplyQualityTarget(*last_quality_target_, &deferred)) return true;
+  if (ApplyQualityTarget(*last_quality_target_, &deferred,
+                         /*enforce_requested_floor=*/true)) {
+    return true;
+  }
   // A live encoder can refuse one reconfiguration while rebuilding hardware.
   // Keep the new preference and report receipt; the next estimator update
   // retries on the same peer instead of surfacing quality_unavailable.
