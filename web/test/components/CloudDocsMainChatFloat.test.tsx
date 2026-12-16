@@ -1785,4 +1785,194 @@ describe('CloudDocsMainChatFloat', () => {
       });
     }
   });
+
+  it('distinguishes clicks (<5px) from drags (>=5px), enables interaction shield while dragging, and recovers click handling on pointercancel/blur', () => {
+    const { ws } = createSharedMockWs();
+    const mainChat = makeMainChatContext(ws);
+    const storageKey = 'imcodes:fab:drag-vs-click';
+    render(
+      <div data-testid="fab-drag-host" style={{ position: 'relative', width: '900px', height: '700px' }}>
+        <CloudDocsMainChatFloat mainChat={mainChat} heightStorageKey={storageKey} />
+      </div>,
+    );
+    const host = screen.getByTestId('fab-drag-host');
+    Object.defineProperty(host, 'clientWidth', { configurable: true, value: 900 });
+    Object.defineProperty(host, 'clientHeight', { configurable: true, value: 700 });
+    Object.defineProperty(host, 'offsetWidth', { configurable: true, value: 900 });
+    Object.defineProperty(host, 'offsetHeight', { configurable: true, value: 700 });
+    vi.spyOn(host, 'getBoundingClientRect').mockReturnValue({
+      left: 0, top: 0, width: 900, height: 700, right: 900, bottom: 700, x: 0, y: 0, toJSON: () => ({}),
+    });
+    act(() => {
+      window.dispatchEvent(new Event('resize'));
+    });
+
+    const fab = screen.getByTestId('cloud-docs-main-chat-fab');
+    Object.defineProperty(fab, 'offsetWidth', { configurable: true, value: 40 });
+    Object.defineProperty(fab, 'offsetHeight', { configurable: true, value: 40 });
+    expect(fab.style.touchAction).toBe('none');
+
+    // 1. Sub-threshold jitter (< 5px) -> does not drag, does not write fab-position, normal click opens chat
+    fireEvent(fab, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+      button: 0, clientX: 866, clientY: 666, pointerId: 91,
+    }));
+    fireEvent(window, Object.assign(new Event('pointermove', { bubbles: true }), {
+      clientX: 864, clientY: 664, pointerId: 91,
+    }));
+    expect(fab.className).not.toContain('is-dragging');
+    expect(screen.queryByTestId('cloud-docs-mini-chat-interaction-shield')).toBeNull();
+    fireEvent(window, Object.assign(new Event('pointerup', { bubbles: true }), {
+      clientX: 864, clientY: 664, pointerId: 91,
+    }));
+    fireEvent.click(fab);
+    expect(screen.getByTestId('cloud-docs-mini-chat')).toBeTruthy();
+    expect(localStorage.getItem(`${storageKey}:fab-position`)).toBeNull();
+    // Collapse back
+    fireEvent.click(fab);
+    expect(screen.queryByTestId('cloud-docs-mini-chat')).toBeNull();
+
+    // 2. Real drag (>= 5px) -> enables shield & is-dragging, updates right/bottom, saves storage, suppresses synthetic post-pointerup click
+    fireEvent(fab, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+      button: 0, clientX: 866, clientY: 666, pointerId: 92,
+    }));
+    fireEvent(window, Object.assign(new Event('pointermove', { bubbles: true }), {
+      clientX: 766, clientY: 566, pointerId: 92,
+    }));
+    expect(fab.className).toContain('is-dragging');
+    expect(screen.getByTestId('cloud-docs-mini-chat-interaction-shield')).toBeTruthy();
+    expect(fab.style.right).toBe('114px');
+    expect(fab.style.bottom).toBe('114px');
+    fireEvent(window, Object.assign(new Event('pointerup', { bubbles: true }), {
+      clientX: 766, clientY: 566, pointerId: 92,
+    }));
+    expect(fab.className).not.toContain('is-dragging');
+    expect(screen.queryByTestId('cloud-docs-mini-chat-interaction-shield')).toBeNull();
+    expect(JSON.parse(localStorage.getItem(`${storageKey}:fab-position`) || '{}')).toEqual({ right: 114, bottom: 114 });
+    expect(localStorage.getItem(`${storageKey}:layout`)).toBeNull();
+
+    // Immediate synthetic click right after drag release must NOT toggle expanded
+    fireEvent.click(fab);
+    expect(screen.queryByTestId('cloud-docs-mini-chat')).toBeNull();
+
+    // Subsequent genuine click MUST toggle expanded
+    fireEvent.click(fab);
+    expect(screen.getByTestId('cloud-docs-mini-chat')).toBeTruthy();
+    fireEvent.click(fab);
+    expect(screen.queryByTestId('cloud-docs-mini-chat')).toBeNull();
+
+    // 3. Pointer cancel & window blur during drag cleanly exit drag without persisting or locking clicks
+    fireEvent(fab, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+      button: 0, clientX: 766, clientY: 566, pointerId: 93,
+    }));
+    fireEvent(window, Object.assign(new Event('pointermove', { bubbles: true }), {
+      clientX: 700, clientY: 500, pointerId: 93,
+    }));
+    expect(fab.className).toContain('is-dragging');
+    fireEvent(window, Object.assign(new Event('pointercancel', { bubbles: true }), { pointerId: 93 }));
+    expect(fab.className).not.toContain('is-dragging');
+    expect(screen.queryByTestId('cloud-docs-mini-chat-interaction-shield')).toBeNull();
+    expect(JSON.parse(localStorage.getItem(`${storageKey}:fab-position`) || '{}')).toEqual({ right: 114, bottom: 114 });
+    fireEvent.click(fab);
+    expect(screen.getByTestId('cloud-docs-mini-chat')).toBeTruthy();
+  });
+
+  it('persists FAB position per heightStorageKey, clamps to container bounds & resize/zoom changes, and falls back on corrupt storage', () => {
+    const { ws } = createSharedMockWs();
+    const mainChat = makeMainChatContext(ws);
+    const rdKey = 'imcodes:fab:remote-desktop';
+    const docsKey = 'imcodes:fab:cloud-docs';
+    localStorage.setItem(`${docsKey}:fab-position`, '{bad json');
+
+    const first = render(
+      <div data-testid="fab-persist-host" style={{ position: 'relative', width: '800px', height: '600px' }}>
+        <CloudDocsMainChatFloat mainChat={mainChat} heightStorageKey={rdKey} />
+      </div>,
+    );
+    const host = screen.getByTestId('fab-persist-host');
+    const setHostSize = (w: number, h: number) => {
+      Object.defineProperty(host, 'clientWidth', { configurable: true, value: w });
+      Object.defineProperty(host, 'clientHeight', { configurable: true, value: h });
+      Object.defineProperty(host, 'offsetWidth', { configurable: true, value: w });
+      Object.defineProperty(host, 'offsetHeight', { configurable: true, value: h });
+      vi.spyOn(host, 'getBoundingClientRect').mockReturnValue({
+        left: 0, top: 0, width: w, height: h, right: w, bottom: h, x: 0, y: 0, toJSON: () => ({}),
+      });
+    };
+    setHostSize(800, 600);
+    act(() => {
+      window.dispatchEvent(new Event('resize'));
+    });
+
+    const fab = screen.getByTestId('cloud-docs-main-chat-fab');
+    Object.defineProperty(fab, 'offsetWidth', { configurable: true, value: 40 });
+    Object.defineProperty(fab, 'offsetHeight', { configurable: true, value: 40 });
+
+    // Drag beyond top-left corner -> clamps inside 8px edge margin (800 - 40 - 8 = 752, 600 - 40 - 8 = 552)
+    fireEvent(fab, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+      button: 0, clientX: 766, clientY: 566, pointerId: 94,
+    }));
+    fireEvent(window, Object.assign(new Event('pointermove', { bubbles: true }), {
+      clientX: -300, clientY: -200, pointerId: 94,
+    }));
+    expect(fab.style.right).toBe('752px');
+    expect(fab.style.bottom).toBe('552px');
+    fireEvent(window, Object.assign(new Event('pointerup', { bubbles: true }), {
+      clientX: -300, clientY: -200, pointerId: 94,
+    }));
+    expect(JSON.parse(localStorage.getItem(`${rdKey}:fab-position`) || '{}')).toEqual({ right: 752, bottom: 552 });
+
+    // Switching heightStorageKey to docsKey (with corrupt JSON) resets to default CSS position cleanly
+    first.rerender(
+      <div data-testid="fab-persist-host" style={{ position: 'relative', width: '800px', height: '600px' }}>
+        <CloudDocsMainChatFloat mainChat={mainChat} heightStorageKey={docsKey} />
+      </div>,
+    );
+    const docsFab = screen.getByTestId('cloud-docs-main-chat-fab');
+    expect(docsFab.style.right).toBe('');
+    expect(docsFab.style.bottom).toBe('');
+
+    // Switching back / remounting with rdKey restores 752, 552 and clamps when container shrinks (e.g. narrow screen 360x500)
+    first.rerender(
+      <div data-testid="fab-persist-host" style={{ position: 'relative', width: '360px', height: '500px' }}>
+        <CloudDocsMainChatFloat mainChat={mainChat} heightStorageKey={rdKey} />
+      </div>,
+    );
+    setHostSize(360, 500);
+    act(() => {
+      window.dispatchEvent(new Event('resize'));
+    });
+    const clampedFab = screen.getByTestId('cloud-docs-main-chat-fab');
+    // 360 - 40 - 8 = 312, 500 - 40 - 8 = 452
+    expect(clampedFab.style.right).toBe('312px');
+    expect(clampedFab.style.bottom).toBe('452px');
+    // Stored un-clamped preference stays intact in localStorage
+    expect(JSON.parse(localStorage.getItem(`${rdKey}:fab-position`) || '{}')).toEqual({ right: 752, bottom: 552 });
+
+    // Touch drag at 1.5x CSS zoom scales movement deltas accurately and emits updated stored coords
+    document.documentElement.style.zoom = '1.5';
+    document.documentElement.style.setProperty('--imcodes-ui-zoom', '1.5');
+    setHostSize(600, 500);
+    act(() => {
+      window.dispatchEvent(new CustomEvent('imcodes:uiScaleChanged', { detail: { scale: 150 } }));
+    });
+    // Stored (752, 552) clamps inside (600, 500) -> (552, 452)
+    expect(clampedFab.style.right).toBe('552px');
+    expect(clampedFab.style.bottom).toBe('452px');
+
+    fireEvent(clampedFab, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+      button: 0, clientX: 8, clientY: 8, pointerId: 95, pointerType: 'touch',
+    }));
+    fireEvent(window, Object.assign(new Event('pointermove', { bubbles: true }), {
+      clientX: 38, clientY: 38, pointerId: 95, pointerType: 'touch',
+    }));
+    fireEvent(window, Object.assign(new Event('pointerup', { bubbles: true }), {
+      clientX: 38, clientY: 38, pointerId: 95, pointerType: 'touch',
+    }));
+    // +30 physical px / 1.5 zoom = +20 logical px -> right: 552 - 20 = 532, bottom: 452 - 20 = 432
+    expect(clampedFab.style.right).toBe('532px');
+    expect(clampedFab.style.bottom).toBe('432px');
+    expect(JSON.parse(localStorage.getItem(`${rdKey}:fab-position`) || '{}')).toEqual({ right: 532, bottom: 432 });
+    document.documentElement.style.zoom = '';
+    document.documentElement.style.removeProperty('--imcodes-ui-zoom');
+  });
 });

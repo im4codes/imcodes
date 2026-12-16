@@ -47,6 +47,11 @@ const CONTAINER_EDGE_MARGIN = 8;
 const DOCKED_RIGHT_GAP = 14;
 const DOCKED_BOTTOM_CLEARANCE = 76;
 const DOCKED_FAB_OFFSET_BOTTOM = 62;
+const DEFAULT_FAB_SIZE = 40;
+const DEFAULT_FAB_GAP = 14;
+const DEFAULT_NARROW_FAB_GAP = 10;
+const FAB_DRAG_THRESHOLD_PX = 5;
+const FAB_CLICK_SUPPRESS_MS = 80;
 
 interface MiniChatPosition {
   right: number;
@@ -77,6 +82,10 @@ interface CloudDocsMainChatFloatProps {
 
 function getLayoutStorageKey(heightStorageKey: string | undefined): string | undefined {
   return heightStorageKey ? `${heightStorageKey}:layout` : undefined;
+}
+
+function getFabPositionStorageKey(heightStorageKey: string | undefined): string | undefined {
+  return heightStorageKey ? `${heightStorageKey}:fab-position` : undefined;
 }
 
 function getUnzoomedViewportSize(doc?: Document | null): { width: number; height: number } {
@@ -335,6 +344,62 @@ function writeStoredMiniChatHeight(storageKey: string | undefined, height: numbe
   }
 }
 
+function readStoredFabPosition(heightStorageKey: string | undefined): MiniChatPosition | null {
+  const key = getFabPositionStorageKey(heightStorageKey);
+  if (!key || typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { right?: unknown; bottom?: unknown } | null;
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (
+      typeof parsed.right === 'number' && Number.isFinite(parsed.right) && parsed.right >= 0
+      && typeof parsed.bottom === 'number' && Number.isFinite(parsed.bottom) && parsed.bottom >= 0
+    ) {
+      return { right: Math.round(parsed.right), bottom: Math.round(parsed.bottom) };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredFabPosition(heightStorageKey: string | undefined, position: MiniChatPosition): void {
+  const key = getFabPositionStorageKey(heightStorageKey);
+  if (!key || typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(key, JSON.stringify({
+      right: Math.round(Math.max(0, position.right)),
+      bottom: Math.round(Math.max(0, position.bottom)),
+    }));
+  } catch {
+    /* ignore storage quota / restricted storage failures */
+  }
+}
+
+function readDockedFabCssInsets(
+  fabEl: HTMLElement | null,
+  doc?: Document | null,
+): MiniChatPosition {
+  const win = doc?.defaultView ?? (typeof window !== 'undefined' ? window : null);
+  if (fabEl && win && typeof win.getComputedStyle === 'function') {
+    try {
+      const cs = win.getComputedStyle(fabEl);
+      const r = Number.parseFloat(cs.right);
+      const b = Number.parseFloat(cs.bottom);
+      if (Number.isFinite(r) && r >= 0 && Number.isFinite(b) && b >= 0) {
+        return { right: Math.round(r), bottom: Math.round(b) };
+      }
+    } catch {
+      /* ignore getComputedStyle errors */
+    }
+  }
+  const isNarrow = Boolean(win?.matchMedia?.('(max-width: 600px)')?.matches);
+  return isNarrow
+    ? { right: DEFAULT_NARROW_FAB_GAP, bottom: DEFAULT_NARROW_FAB_GAP }
+    : { right: DEFAULT_FAB_GAP, bottom: DEFAULT_FAB_GAP };
+}
+
 function readStoredMiniChatLayout(
   heightStorageKey: string | undefined,
   minWidth: number,
@@ -449,6 +514,9 @@ export function CloudDocsMainChatFloat({
   const [customPosition, setCustomPosition] = useState<MiniChatPosition | null>(() => (
     readStoredMiniChatLayout(heightStorageKey, safeMinWidth, maxWidth).position
   ));
+  const [fabPosition, setFabPosition] = useState<MiniChatPosition | null>(() => (
+    readStoredFabPosition(heightStorageKey)
+  ));
   const [containerSize, setContainerSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
   const [uiScaleZoom, setUiScaleZoom] = useState<number>(() => getActiveCssZoom());
   const [dockedInsets, setDockedInsets] = useState<{ right: number; bottom: number } | null>(null);
@@ -456,6 +524,7 @@ export function CloudDocsMainChatFloat({
   const [undockedSizeCap, setUndockedSizeCap] = useState<AxisConstraints>(null);
   const [undockedMinFloor, setUndockedMinFloor] = useState<AxisConstraints>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [isDraggingFab, setIsDraggingFab] = useState(false);
   const [isResizing, setIsResizing] = useState(false);
   const [activeResizeDir, setActiveResizeDir] = useState<ResizeDir | null>(null);
   const [isEntering, setIsEntering] = useState<boolean>(() => visible);
@@ -464,8 +533,36 @@ export function CloudDocsMainChatFloat({
   const anchorRef = useRef<HTMLDivElement | null>(null);
   const miniChatRef = useRef<HTMLDivElement | null>(null);
   const headerRef = useRef<HTMLDivElement | null>(null);
+  const fabRef = useRef<HTMLButtonElement | null>(null);
   const resizeHandleRefs = useRef<Partial<Record<ResizeDir, HTMLDivElement | null>>>({});
   const cleanupDragRef = useRef<(() => void) | null>(null);
+  const suppressFabClickRef = useRef(false);
+  const suppressFabClickTimerRef = useRef<number | null>(null);
+
+  const clearSuppressFabClick = useCallback(() => {
+    if (suppressFabClickTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(suppressFabClickTimerRef.current);
+      suppressFabClickTimerRef.current = null;
+    }
+    suppressFabClickRef.current = false;
+  }, []);
+
+  const armSuppressFabClick = useCallback(() => {
+    clearSuppressFabClick();
+    suppressFabClickRef.current = true;
+    if (typeof window !== 'undefined') {
+      suppressFabClickTimerRef.current = window.setTimeout(() => {
+        suppressFabClickTimerRef.current = null;
+        suppressFabClickRef.current = false;
+      }, FAB_CLICK_SUPPRESS_MS);
+    }
+  }, [clearSuppressFabClick]);
+
+  const consumeSuppressFabClick = useCallback(() => {
+    if (!suppressFabClickRef.current) return false;
+    clearSuppressFabClick();
+    return true;
+  }, [clearSuppressFabClick]);
 
   useEffect(() => {
     const wasVisible = prevVisibleRef.current;
@@ -493,15 +590,20 @@ export function CloudDocsMainChatFloat({
     const storedLayout = readStoredMiniChatLayout(heightStorageKey, safeMinWidth, maxWidth);
     setCustomWidth(storedLayout.width);
     setCustomPosition(storedLayout.position);
+    setFabPosition(readStoredFabPosition(heightStorageKey));
+    setIsDraggingFab(false);
+    clearSuppressFabClick();
     setDockedInsets(null);
     setDockedFloor(null);
     setUndockedSizeCap(null);
     setUndockedMinFloor(null);
-  }, [heightStorageKey, maxHeight, maxWidth, safeMinHeight, safeMinWidth]);
+  }, [clearSuppressFabClick, heightStorageKey, maxHeight, maxWidth, safeMinHeight, safeMinWidth]);
 
   useEffect(() => {
     if (!expanded) {
       setDockedFloor(null);
+    }
+    if (!expanded && hideFab) {
       return undefined;
     }
     if (customPosition !== null) {
@@ -524,7 +626,7 @@ export function CloudDocsMainChatFloat({
         }
         return next;
       });
-      if (customPosition === null) {
+      if (expanded && customPosition === null) {
         const nextInsets = readDockedCssInsets(miniChatRef.current, anchorRef.current?.ownerDocument);
         setDockedInsets((prev) => {
           if (prev && prev.right === nextInsets.right && prev.bottom === nextInsets.bottom) return prev;
@@ -568,11 +670,12 @@ export function CloudDocsMainChatFloat({
         window.removeEventListener(UI_SCALE_EVENT, syncContainerSize);
       }
     };
-  }, [customPosition, expanded]);
+  }, [customPosition, expanded, hideFab]);
 
   useEffect(() => () => {
     cleanupDragRef.current?.();
-  }, []);
+    clearSuppressFabClick();
+  }, [clearSuppressFabClick]);
 
   const dockedMode = customPosition === null;
   const containerMaxHeight = useMemo(
@@ -655,15 +758,40 @@ export function CloudDocsMainChatFloat({
     uiScaleZoom,
   ]);
 
+  const effectiveFabPosition = useMemo(() => {
+    if (!fabPosition) return null;
+    const fabEl = fabRef.current;
+    const anchorEl = anchorRef.current;
+    const fabRect = fabEl?.getBoundingClientRect?.();
+    const rectScale = getDomRectToLayoutScale(anchorEl, fabEl ? [fabEl] : undefined);
+    const fabW = fabEl && fabEl.offsetWidth > 0
+      ? Math.round(fabEl.offsetWidth)
+      : (fabRect && fabRect.width > 0 ? Math.round(fabRect.width / rectScale) : DEFAULT_FAB_SIZE);
+    const fabH = fabEl && fabEl.offsetHeight > 0
+      ? Math.round(fabEl.offsetHeight)
+      : (fabRect && fabRect.height > 0 ? Math.round(fabRect.height / rectScale) : DEFAULT_FAB_SIZE);
+    return clampMiniChatPosition(
+      fabPosition,
+      fabW,
+      fabH,
+      containerSize.width,
+      containerSize.height,
+      anchorEl?.ownerDocument,
+    );
+  }, [containerSize.height, containerSize.width, fabPosition, uiScaleZoom]);
+
   const beginPointerInteraction = useCallback((
     event: PointerEvent,
     callbacks: {
       onMove: (dx: number, dy: number) => void;
       onCommit: () => void;
+      preventDefault?: boolean;
     },
   ) => {
     if (typeof event.button === 'number' && event.button !== 0) return;
-    event.preventDefault();
+    if (callbacks.preventDefault !== false) {
+      event.preventDefault();
+    }
     event.stopPropagation();
     cleanupDragRef.current?.();
 
@@ -707,6 +835,7 @@ export function CloudDocsMainChatFloat({
       releaseGuard();
       cleanupDragRef.current = null;
       setIsDragging(false);
+      setIsDraggingFab(false);
       setIsResizing(false);
       setActiveResizeDir(null);
     };
@@ -1037,6 +1166,95 @@ export function CloudDocsMainChatFloat({
     safeMinWidth,
   ]);
 
+  const handleFabPointerDown = useCallback((event: PointerEvent) => {
+    if (typeof event.button === 'number' && event.button !== 0) return;
+    clearSuppressFabClick();
+
+    const anchorEl = anchorRef.current;
+    const hostEl = anchorEl?.parentElement ?? null;
+    const fabEl = fabRef.current;
+    const anchorRect = anchorEl?.getBoundingClientRect?.();
+    const containerRect = anchorRect && anchorRect.width > 0 ? anchorRect : hostEl?.getBoundingClientRect?.();
+    const fabRect = fabEl?.getBoundingClientRect?.();
+    const measured = readContainerRectSize(anchorEl);
+    const cw = measured.width > 0 ? measured.width : (containerSize.width > 0 ? containerSize.width : 0);
+    const ch = measured.height > 0 ? measured.height : (containerSize.height > 0 ? containerSize.height : 0);
+    const rectScale = getDomRectToLayoutScale(anchorEl, [fabEl, hostEl].filter((el): el is HTMLElement => Boolean(el)));
+    const fabW = fabEl && fabEl.offsetWidth > 0
+      ? Math.round(fabEl.offsetWidth)
+      : (fabRect && fabRect.width > 0 ? Math.round(fabRect.width / rectScale) : DEFAULT_FAB_SIZE);
+    const fabH = fabEl && fabEl.offsetHeight > 0
+      ? Math.round(fabEl.offsetHeight)
+      : (fabRect && fabRect.height > 0 ? Math.round(fabRect.height / rectScale) : DEFAULT_FAB_SIZE);
+
+    let startPos: MiniChatPosition;
+    if (effectiveFabPosition) {
+      startPos = effectiveFabPosition;
+    } else if (containerRect && fabRect && containerRect.width > 0 && fabRect.width > 0) {
+      startPos = {
+        right: Math.max(0, Math.round((containerRect.right - fabRect.right) / rectScale)),
+        bottom: Math.max(0, Math.round((containerRect.bottom - fabRect.bottom) / rectScale)),
+      };
+    } else {
+      startPos = readDockedFabCssInsets(fabEl, anchorEl?.ownerDocument);
+    }
+
+    let didDrag = false;
+    let latestPos: MiniChatPosition | null = null;
+
+    beginPointerInteraction(event, {
+      preventDefault: false,
+      onMove: (dx, dy) => {
+        if (!didDrag && Math.hypot(dx, dy) < FAB_DRAG_THRESHOLD_PX) return;
+        if (!didDrag) {
+          didDrag = true;
+          setIsDraggingFab(true);
+        }
+        const latestContainer = readContainerRectSize(anchorRef.current);
+        const liveW = latestContainer.width > 0 ? latestContainer.width : cw;
+        const liveH = latestContainer.height > 0 ? latestContainer.height : ch;
+        if (liveW > 0 || liveH > 0) {
+          setContainerSize((prev) => (prev.width === liveW && prev.height === liveH ? prev : { width: liveW, height: liveH }));
+        }
+        const clamped = clampMiniChatPosition(
+          { right: startPos.right - dx, bottom: startPos.bottom - dy },
+          fabW,
+          fabH,
+          liveW,
+          liveH,
+          anchorRef.current?.ownerDocument,
+        );
+        latestPos = clamped;
+        setFabPosition(clamped);
+      },
+      onCommit: () => {
+        if (didDrag && latestPos !== null) {
+          writeStoredFabPosition(heightStorageKey, latestPos);
+          armSuppressFabClick();
+        }
+      },
+    });
+  }, [
+    armSuppressFabClick,
+    beginPointerInteraction,
+    clearSuppressFabClick,
+    containerSize.height,
+    containerSize.width,
+    effectiveFabPosition,
+    heightStorageKey,
+  ]);
+
+  useEffect(() => {
+    if (hideFab) return undefined;
+    const fabEl = fabRef.current;
+    if (!fabEl) return undefined;
+    const listener = (event: PointerEvent) => handleFabPointerDown(event);
+    fabEl.addEventListener('pointerdown', listener);
+    return () => {
+      fabEl.removeEventListener('pointerdown', listener);
+    };
+  }, [handleFabPointerDown, hideFab]);
+
   // Attach lowercase 'pointerdown' directly so both real browsers and jsdom
   // (where HTMLElement lacks `onpointerdown` in Preact's prop-name check) fire it.
   useEffect(() => {
@@ -1267,7 +1485,7 @@ export function CloudDocsMainChatFloat({
       onMouseDown={(e) => e.stopPropagation()}
       onPointerDown={(e) => e.stopPropagation()}
     >
-      {(isDragging || isResizing) && (
+      {(isDragging || isResizing || isDraggingFab) && (
         <div
           class={`cloud-docs-mini-chat-interaction-shield${overlayClassSuffix}`}
           aria-hidden="true"
@@ -1444,9 +1662,16 @@ export function CloudDocsMainChatFloat({
 
       {!hideFab && (
         <button
+          ref={fabRef}
           type="button"
-          class={`cloud-docs-fab${expanded ? ' active' : ''}${isBusy ? ' busy' : ''}${isEntering ? ' is-entering' : ''}${overlayClassSuffix}`}
-          onClick={() => setExpanded((prev) => !prev)}
+          class={`cloud-docs-fab${expanded ? ' active' : ''}${isBusy ? ' busy' : ''}${isEntering ? ' is-entering' : ''}${isDraggingFab ? ' is-dragging' : ''}${overlayClassSuffix}`}
+          style={effectiveFabPosition
+            ? { right: `${effectiveFabPosition.right}px`, bottom: `${effectiveFabPosition.bottom}px`, touchAction: 'none' }
+            : { touchAction: 'none' }}
+          onClick={() => {
+            if (consumeSuppressFabClick()) return;
+            setExpanded((prev) => !prev);
+          }}
           onAnimationEnd={(event) => {
             if (event.target !== event.currentTarget) return;
             if (event.animationName && event.animationName !== 'cloudDocsFabEntrance') return;

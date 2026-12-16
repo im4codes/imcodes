@@ -29745,7 +29745,15 @@ button.quick-agent-delegation-preset.active {
   justify-content: center;
   cursor: pointer;
   padding: 0;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
   transition: transform 140ms ease, box-shadow 140ms ease;
+}
+
+.cloud-docs-fab.is-dragging {
+  cursor: grabbing;
+  transition: none;
 }
 
 .cloud-docs-fab-aura {
@@ -29812,8 +29820,8 @@ button.quick-agent-delegation-preset.active {
   transition: background 140ms ease, box-shadow 140ms ease;
 }
 
-.cloud-docs-fab:hover:not(.is-entering),
-.cloud-docs-fab.active:not(.is-entering) {
+.cloud-docs-fab:hover:not(.is-entering):not(.is-dragging),
+.cloud-docs-fab.active:not(.is-entering):not(.is-dragging) {
   transform: translateY(-1px) scale(1.05);
   box-shadow:
     0 0 18px rgba(255, 255, 255, 0.22),
