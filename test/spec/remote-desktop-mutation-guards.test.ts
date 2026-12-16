@@ -606,7 +606,7 @@ const contracts: Contract[] = [
       },
       {
         path: 'native/windows-remote-desktop/worker_main.cc',
-        needle: 'TerminalEnvelope(signal.authority, "protected_desktop")',
+        needle: 'TerminalEnvelope(signal.authority, "protected_desktop", detail)',
       },
       {
         path: 'src/node/remote-desktop-worker-host.ts',
@@ -867,7 +867,7 @@ const contracts: Contract[] = [
       },
       {
         path: 'native/windows-remote-desktop/peer_session.cc',
-        needle: 'DisqualifyHardwareEncoderForProcess();',
+        needle: 'RequestSoftwareFallbackForSession(authority_.session_id)',
       },
     ],
   },
@@ -1397,7 +1397,7 @@ const mutations: Mutation[] = [
     name: 'stop reporting a wrong-desktop prepare',
     contract: 'one console-session worker that follows the desktop',
     path: 'native/windows-remote-desktop/worker_main.cc',
-    needle: 'TerminalEnvelope(signal.authority, "protected_desktop")',
+    needle: 'TerminalEnvelope(signal.authority, "protected_desktop", detail)',
   },
   {
     name: 'let a desktop that never presents stall capture',
@@ -1685,6 +1685,12 @@ const mutations: Mutation[] = [
     contract: 'native media progress circuit breaker',
     path: 'native/windows-remote-desktop/worker_main.cc',
     needle: 'session->CheckMediaProgress();',
+  },
+  {
+    name: 'remove native media progress per-session software fallback',
+    contract: 'native media progress circuit breaker',
+    path: 'native/windows-remote-desktop/peer_session.cc',
+    needle: 'RequestSoftwareFallbackForSession(authority_.session_id)',
   },
   {
     name: 'restore rejection of the first zero sequence',
