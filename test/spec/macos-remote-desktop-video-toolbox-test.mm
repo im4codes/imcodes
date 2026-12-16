@@ -1297,20 +1297,35 @@ bool TestBitrateOnlyReconfigureUpdatesLiveRateAndRecovers() {
   }
   fake->CompleteFirst();
 
+  // Returning to the cached 80M bitrate after a failed UpdateBitrate must NOT be
+  // deduplicated (guards against partial DataRateLimits failure drift), and
+  // subsequent 25M retry succeeds.
   fake->update_bitrate_succeeds = true;
-  if (!Check(adapter.ReconfigureFromQualitySelection({.id = "recover",
+  if (!Check(adapter.ReconfigureFromQualitySelection({.id = "resync-80m",
+                                                      .width = 1920,
+                                                      .height = 1080,
+                                                      .fps = 30,
+                                                      .bitrate_bps = 80'000'000}),
+             "returning to cached bitrate after failure must re-apply") ||
+      !Check(fake->updated_bitrates.size() == 3 &&
+                 fake->updated_bitrates.back() == 80'000'000 &&
+                 adapter.Configuration()->bitrate_bps == 80'000'000,
+             "unsynchronized bitrate state must rewrite cached bitrate without dedup") ||
+      !Check(adapter.ReconfigureFromQualitySelection({.id = "recover",
                                                       .width = 1920,
                                                       .height = 1080,
                                                       .fps = 30,
                                                       .bitrate_bps = 25'000'000}),
              "encoder recovers UpdateBitrate cleanly") ||
-      !Check(fake->updated_bitrates.back() == 25'000'000 &&
+      !Check(fake->updated_bitrates.size() == 4 &&
+                 fake->updated_bitrates.back() == 25'000'000 &&
                  adapter.Configuration()->bitrate_bps == 25'000'000,
              "recovered UpdateBitrate updates live configuration")) {
     return false;
   }
 
-  // Also prove a real Apple VideoToolbox compression session survives live bitrate update.
+  // Also prove a real Apple VideoToolbox compression session survives live bitrate update
+  // AND recovers cleanly when DataRateLimits (2nd write) fails after AverageBitRate succeeds.
   encoder::VideoToolboxH264Encoder live_encoder;
   std::mutex out_mutex;
   std::condition_variable out_cv;
@@ -1351,6 +1366,44 @@ bool TestBitrateOnlyReconfigureUpdatesLiveRateAndRecovers() {
     live_encoder.Stop();
     return false;
   }
+  {
+    encoder::video_toolbox_detail::ScopedBitratePropertyFailureForTest
+        fail_limits(true);
+    if (!Check(live_encoder.ReconfigureFromQualitySelection({.id = "live25m-partial-fail",
+                                                             .width = 128,
+                                                             .height = 128,
+                                                             .fps = 30,
+                                                             .bitrate_bps = 25'000'000}),
+               "partial DataRateLimits failure keeps live VideoToolbox session running") ||
+        !Check(live_encoder.Configuration().has_value() &&
+                   live_encoder.Configuration()->bitrate_bps == 15'000'000 &&
+                   live_encoder.LastError().code ==
+                       encoder::VideoToolboxEncoderErrorCode::
+                           kEncoderPropertyRejected,
+               "partial failure keeps cached 15 Mbps and surfaces property error")) {
+      live_encoder.Stop();
+      return false;
+    }
+  }
+  // Returning to 15M and retrying 25M after clearing the fault both succeed with no extra IDR.
+  if (!Check(live_encoder.ReconfigureFromQualitySelection({.id = "live15m-resync",
+                                                           .width = 128,
+                                                           .height = 128,
+                                                           .fps = 30,
+                                                           .bitrate_bps = 15'000'000}),
+             "resyncing to 15 Mbps after partial failure succeeds") ||
+      !Check(live_encoder.ReconfigureFromQualitySelection({.id = "live25m-retry",
+                                                           .width = 128,
+                                                           .height = 128,
+                                                           .fps = 30,
+                                                           .bitrate_bps = 25'000'000}),
+             "retrying 25 Mbps after partial failure succeeds") ||
+      !Check(live_encoder.Configuration().has_value() &&
+                 live_encoder.Configuration()->bitrate_bps == 25'000'000,
+             "live VideoToolbox Configuration() reflects recovered 25 Mbps")) {
+    live_encoder.Stop();
+    return false;
+  }
   common::CapturedFrame f2 =
       MakeTestPixelBufferFrame(128, 128, /*iosurface_backed=*/false,
                                /*attach_display_p3=*/false, 50'000);
@@ -1358,7 +1411,7 @@ bool TestBitrateOnlyReconfigureUpdatesLiveRateAndRecovers() {
   live_encoder.Stop();
   return Check(f2_ok && live_encoder.Statistics().failed_frames == 0 &&
                    !units[1].keyframe,
-               "live VideoToolbox continues non-keyframe encoding cleanly after bitrate update");
+               "live VideoToolbox continues non-keyframe encoding cleanly after bitrate update and partial-write recovery");
 }
 
 }  // namespace

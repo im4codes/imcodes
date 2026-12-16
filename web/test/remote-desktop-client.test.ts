@@ -1977,7 +1977,7 @@ describe('RemoteDesktopClient', () => {
     });
     expect(qualityControls()).toHaveLength(countAfterFirstClamp);
 
-    // Freeze stall even when FPS drops to 0 + slow decode drive cap down to 15 Mbps floor (never 350 kbps).
+    // Freeze stall even when FPS drops to 0 drives cap down cleanly (45M -> 27M -> 15M floor).
     for (let t = 23; t <= 25; t += 1) {
       await directSample({ tick: t, mbps: 40, fps: 0, bufferMs: 50, addFreezes: 1 });
     }
@@ -1986,13 +1986,9 @@ describe('RemoteDesktopClient', () => {
       await directSample({ tick: t, mbps: 25, fps: 120, bufferMs: 50, decodeMsPerFrame: 18 });
     }
     expect(qualityControls().at(-1)).toMatchObject({ maxBitrateBps: 15_000_000 });
-    for (let t = 29; t <= 31; t += 1) {
-      await directSample({ tick: t, mbps: 20, fps: 120, bufferMs: 30, addDropped: 20 });
-    }
-    expect(qualityControls().at(-1)).toMatchObject({ maxBitrateBps: 15_000_000 });
 
     // Recovery: 15 healthy samples step up (15M -> 22.5M -> 33.75M -> 50.625M -> 75.9375M -> 0).
-    let tick = 32;
+    let tick = 29;
     for (const expectedCap of [22_500_000, 33_750_000, 50_625_000, 75_937_500, 0]) {
       for (let step = 0; step < 15; step += 1) {
         await directSample({ tick: tick++, mbps: 12, fps: 120, bufferMs: 20, decodeMsPerFrame: 2 });
@@ -2000,7 +1996,80 @@ describe('RemoteDesktopClient', () => {
       expect(qualityControls().at(-1)).toMatchObject({ maxBitrateBps: expectedCap });
     }
 
-    // Relayed routes keep 15 Mbps ceiling -> 350 kbps floor and clear on upgrade to direct.
+    // Independent dropped-frames causal test starting from UNTHROTTLED null (75 Mbps):
+    // samples 1 & 2 stay null; 3rd sample triggers step-down to 45 Mbps.
+    const countBeforeDropped = qualityControls().length;
+    await directSample({ tick: tick++, mbps: 75, fps: 120, bufferMs: 20, addDropped: 20 });
+    await directSample({ tick: tick++, mbps: 75, fps: 120, bufferMs: 20, addDropped: 20 });
+    expect(qualityControls()).toHaveLength(countBeforeDropped);
+    await directSample({ tick: tick++, mbps: 75, fps: 120, bufferMs: 20, addDropped: 20 });
+    expect(qualityControls().at(-1)).toMatchObject({ maxBitrateBps: 45_000_000 });
+
+    // Reset back to unthrottled direct via relay->direct route bounce and test static low FPS.
+    socket.receive({ ...status, state: REMOTE_DESKTOP_STATE.RELAYED, route: 'relay', qualityPreference: true, qualityUltra: true, qualityFpsUncapped: true });
+    socket.receive({ ...status, state: REMOTE_DESKTOP_STATE.DIRECT, route: 'direct', qualityPreference: true, qualityUltra: true, qualityFpsUncapped: true });
+    const countBeforeStatic = qualityControls().length;
+    for (let s = 0; s < 5; s += 1) {
+      await directSample({ tick: tick++, mbps: 20, fps: 2, bufferMs: 300, decodeMsPerFrame: 25 });
+    }
+    expect(qualityControls()).toHaveLength(countBeforeStatic);
+
+    // High-FPS decode budget (actual frame interval 1000/fps, NOT clamped at 12 ms):
+    // At 120 fps (8.33 ms budget), 4 ms/frame stays unthrottled; 10 ms/frame (< 12 ms!) steps down on 3rd sample.
+    for (let s = 0; s < 5; s += 1) {
+      await directSample({ tick: tick++, mbps: 60, fps: 120, bufferMs: 20, decodeMsPerFrame: 4 });
+    }
+    expect(qualityControls()).toHaveLength(countBeforeStatic);
+    await directSample({ tick: tick++, mbps: 60, fps: 120, bufferMs: 20, decodeMsPerFrame: 10 });
+    await directSample({ tick: tick++, mbps: 60, fps: 120, bufferMs: 20, decodeMsPerFrame: 10 });
+    expect(qualityControls()).toHaveLength(countBeforeStatic);
+    await directSample({ tick: tick++, mbps: 60, fps: 120, bufferMs: 20, decodeMsPerFrame: 10 });
+    expect(qualityControls().at(-1)).toMatchObject({ maxBitrateBps: 36_000_000 });
+
+    // At 240 fps (4.17 ms budget), 2 ms/frame stays unthrottled; 10 ms/frame (< 12 ms!) steps down on 3rd sample.
+    socket.receive({ ...status, state: REMOTE_DESKTOP_STATE.RELAYED, route: 'relay', qualityPreference: true, qualityUltra: true, qualityFpsUncapped: true });
+    socket.receive({ ...status, state: REMOTE_DESKTOP_STATE.DIRECT, route: 'direct', qualityPreference: true, qualityUltra: true, qualityFpsUncapped: true });
+    const countBefore240 = qualityControls().length;
+    for (let s = 0; s < 5; s += 1) {
+      await directSample({ tick: tick++, mbps: 75, fps: 240, bufferMs: 20, decodeMsPerFrame: 2 });
+    }
+    expect(qualityControls()).toHaveLength(countBefore240);
+    await directSample({ tick: tick++, mbps: 75, fps: 240, bufferMs: 20, decodeMsPerFrame: 10 });
+    await directSample({ tick: tick++, mbps: 75, fps: 240, bufferMs: 20, decodeMsPerFrame: 10 });
+    expect(qualityControls()).toHaveLength(countBefore240);
+    await directSample({ tick: tick++, mbps: 75, fps: 240, bufferMs: 20, decodeMsPerFrame: 10 });
+    expect(qualityControls().at(-1)).toMatchObject({ maxBitrateBps: 45_000_000 });
+
+    // Cross-route isolation counterfactual:
+    // Healthy 1 ms direct (cap = null) accumulates 2 bad samples, then downgrades to a
+    // fixed 300 ms RTT relay (6 Mbps, 30 fps, 20 ms buffer) for 15 samples: baseline/streak
+    // MUST reset on route transition so healthy 300 ms relay is never drained.
+    socket.receive({ ...status, state: REMOTE_DESKTOP_STATE.RELAYED, route: 'relay', qualityPreference: true, qualityUltra: true, qualityFpsUncapped: true });
+    socket.receive({ ...status, state: REMOTE_DESKTOP_STATE.DIRECT, route: 'direct', qualityPreference: true, qualityUltra: true, qualityFpsUncapped: true });
+    const sampleWithRtt = async (opts: { rttS: number; mbps: number; fps: number; bufferMs: number; addFreezes?: number }) => {
+      now = tick++ * 1_000;
+      bytes += Math.round((opts.mbps * 1_000_000) / 8);
+      const frames = Math.max(0, Math.round(opts.fps));
+      emitted += frames;
+      jitterDelay += frames * (opts.bufferMs / 1_000);
+      freezes += opts.addFreezes ?? 0;
+      decoded += Math.max(frames, 3);
+      decodeTime += (Math.max(frames, 3) * 2) / 1_000;
+      peer.stats = [
+        {
+          type: 'inbound-rtp', kind: 'video', bytesReceived: bytes, timestamp: now,
+          frameWidth: 1920, frameHeight: 1080, framesPerSecond: opts.fps,
+          jitterBufferDelay: jitterDelay, jitterBufferEmittedCount: emitted,
+          freezeCount: freezes, framesDropped: dropped, framesDecoded: decoded, totalDecodeTime: decodeTime,
+        },
+        { type: 'candidate-pair', state: 'succeeded', nominated: true, currentRoundTripTime: opts.rttS },
+      ];
+      statsTick();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    };
+    await sampleWithRtt({ rttS: 0.001, mbps: 40, fps: 120, bufferMs: 20 });
+    await sampleWithRtt({ rttS: 0.001, mbps: 40, fps: 120, bufferMs: 20, addFreezes: 1 });
+    await sampleWithRtt({ rttS: 0.001, mbps: 40, fps: 120, bufferMs: 20, addFreezes: 1 });
     socket.receive({
       ...status,
       state: REMOTE_DESKTOP_STATE.RELAYED,
@@ -2009,8 +2078,15 @@ describe('RemoteDesktopClient', () => {
       qualityUltra: true,
       qualityFpsUncapped: true,
     });
+    const countOnRelayEntry = qualityControls().length;
+    for (let r = 0; r < 15; r += 1) {
+      await sampleWithRtt({ rttS: 0.300, mbps: 6, fps: 30, bufferMs: 20 });
+    }
+    expect(qualityControls()).toHaveLength(countOnRelayEntry);
+
+    // Relayed routes keep 15 Mbps ceiling -> 350 kbps floor and clear on upgrade to direct.
     for (let n = 0; n < 3; n += 1) {
-      await directSample({ tick: tick++, mbps: 6, fps: 30, bufferMs: 350 });
+      await sampleWithRtt({ rttS: 0.300, mbps: 6, fps: 30, bufferMs: 350 });
     }
     expect(qualityControls().at(-1)).toMatchObject({ maxBitrateBps: 3_600_000 });
     socket.receive({

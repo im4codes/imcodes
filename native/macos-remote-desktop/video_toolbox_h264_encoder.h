@@ -248,6 +248,24 @@ class ScopedZeroCopyCallbackGateForTest {
   std::shared_ptr<State> previous_;
 };
 
+// Test-only RAII guard that fails the second bitrate property write
+// (kVTCompressionPropertyKey_DataRateLimits) after AverageBitRate succeeds,
+// allowing deterministic testing of partial bitrate write rollback and
+// unsynchronized cache bypass.
+class ScopedBitratePropertyFailureForTest {
+ public:
+  explicit ScopedBitratePropertyFailureForTest(
+      bool fail_data_rate_limits = true) noexcept;
+  ~ScopedBitratePropertyFailureForTest();
+  ScopedBitratePropertyFailureForTest(
+      const ScopedBitratePropertyFailureForTest&) = delete;
+  ScopedBitratePropertyFailureForTest& operator=(
+      const ScopedBitratePropertyFailureForTest&) = delete;
+
+ private:
+  bool previous_ = false;
+};
+
 }  // namespace video_toolbox_detail
 
 // The output contract is one complete Annex-B access unit per callback. A

@@ -138,7 +138,6 @@ const LATENCY_GUARD = {
   DIRECT_MAX_BPS: REMOTE_DESKTOP_QUALITY_BITRATE_CAP.MAX_VIEWER_BPS,
   MIN_DROPPED_FRAMES_PER_SAMPLE: 3,
   DROPPED_RATIO_THRESHOLD: 0.1,
-  MIN_DECODE_BUDGET_MS: 12,
   MIN_DECODED_FRAMES_PER_SAMPLE: 3,
 } as const;
 
@@ -1221,10 +1220,7 @@ export class RemoteDesktopClient {
       );
       const freezeDistress = freezeDelta !== undefined && freezeDelta > 0;
       const dropDistress = droppedDelta !== undefined && droppedDelta >= dropThreshold;
-      const decodeBudgetMs = Math.max(
-        LATENCY_GUARD.MIN_DECODE_BUDGET_MS,
-        Math.round(1_000 / Math.max(fps, 1)),
-      );
+      const decodeBudgetMs = 1_000 / Math.max(fps, LATENCY_GUARD.MIN_ACTIVE_FPS);
       const decodeDistress = decodeMsPerFrame !== undefined && decodeMsPerFrame >= decodeBudgetMs;
       // Only let real freezes/frame drops override an idle-looking FPS (since
       // an active browser freeze drives reported framesPerSecond toward 0).
@@ -2214,11 +2210,11 @@ export class RemoteDesktopClient {
         unlockAvailable: message.unlockAvailable === true,
         inputBlocked: message.inputBlocked,
       });
-      if (previousRoute !== message.route
-        && this.desiredQualityPreference?.maxFps === 0
-        && this.desiredQualityPreference?.maxBitrateBps === 0
-        && this.latencyGuardCapBps !== null) {
+      if (previousRoute !== message.route) {
         this.resetLatencyGuard();
+        this.previousInboundStats = null;
+        this.previousJitterBuffer = null;
+        this.previousPlaybackStats = null;
       }
       this.flushQualityPreference();
       this.flushClipboardSync();

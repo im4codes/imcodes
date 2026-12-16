@@ -864,6 +864,97 @@ int main() {
                     imcodes::rd::kPerPeerVideoBitrateBps &&
                 adapter.qualities.back().frame_rate == 30,
             "falling back to relay re-applies FPS and bitrate caps immediately");
+
+    // Version skew: older viewers sending > 80 Mbps (e.g. 80M+1, 90M, 200M) with
+    // derived bitrate floor must clamp to 80 Mbps cleanly and satisfy direct floor,
+    // while keeping 0 (unlimited), independent caller floors, and relay rejections intact.
+    for (const std::uint32_t legacy_bps :
+         {0u, imcodes::rd::kMaxViewerVideoBitrateBps,
+          imcodes::rd::kMaxViewerVideoBitrateBps + 1u, 90'000'000u,
+          200'000'000u}) {
+      imcodes::rd::QualityPreference legacy;
+      legacy.max_height = 0;
+      legacy.max_fps = 120;
+      legacy.max_bitrate_bps = legacy_bps;
+      legacy.enforce_bitrate_floor = true;
+      const imcodes::rd::QualityPreference normalized =
+          imcodes::rd::NormalizeQualityPreference(legacy);
+      const std::uint32_t expected_cap =
+          legacy_bps == 0u
+              ? 0u
+              : std::min(legacy_bps, imcodes::rd::kMaxViewerVideoBitrateBps);
+      Require(normalized.max_bitrate_bps == expected_cap &&
+                  normalized.minimum_bitrate_bps == expected_cap &&
+                  normalized.enforce_bitrate_floor == (legacy_bps != 0u),
+              "NormalizeQualityPreference clamps derived floor to 80 Mbps while preserving 0");
+
+      const imcodes::rd::QualitySelection selected_direct =
+          imcodes::rd::SelectQuality(200'000'000, 1920, 1080, normalized);
+      Require(selected_direct.meets_preference_floor &&
+                  selected_direct.bitrate_bps ==
+                      (legacy_bps == 0u ? imcodes::rd::kMaxViewerVideoBitrateBps
+                                        : expected_cap),
+              "legacy direct selection meets normalized preference floor");
+    }
+
+    imcodes::rd::QualityPreference explicit_floor;
+    explicit_floor.max_bitrate_bps = 200'000'000;
+    explicit_floor.minimum_bitrate_bps = 90'000'000;
+    explicit_floor.enforce_bitrate_floor = true;
+    Require(imcodes::rd::NormalizeQualityPreference(explicit_floor)
+                    .minimum_bitrate_bps == 90'000'000,
+            "NormalizeQualityPreference preserves caller-supplied explicit floor");
+
+    {
+      class DirectClampLadder final : public common::QualityLadder {
+       public:
+        common::QualitySelection Select(
+            const common::QualityTarget& target) const noexcept override {
+          const imcodes::rd::QualitySelection selected =
+              imcodes::rd::SelectQuality(
+                  target.bitrate_bps, static_cast<int>(target.source_pixels.width),
+                  static_cast<int>(target.source_pixels.height),
+                  target.preference);
+          return common::QualitySelection{
+              selected.id,
+              common::PixelSize{static_cast<std::uint32_t>(selected.width),
+                                static_cast<std::uint32_t>(selected.height)},
+              static_cast<std::uint32_t>(selected.fps),
+              selected.bitrate_bps,
+              0,
+              selected.meets_preference_floor,
+          };
+        }
+      };
+      DirectClampLadder real_clamp_ladder;
+      FakeTransportAdapter real_adapter;
+      common::TransportSessionCore real_core(real_adapter, real_clamp_ladder,
+                                             Limits());
+      Require(real_core.Start(Authority(), At(0, 0)) &&
+                  real_core.OnTransportPath(Stamp(), common::TransportPath::kRelay) &&
+                  real_core.UpdateQualityTarget(
+                      Stamp(),
+                      common::QualityTarget{imcodes::rd::kMaxViewerVideoBitrateBps,
+                                            {3840, 2160}}),
+              "legacy 200M clamp fixture initializes on relay");
+
+      imcodes::rd::QualityPreference legacy_200m;
+      legacy_200m.max_height = 2160;
+      legacy_200m.max_fps = 120;
+      legacy_200m.max_bitrate_bps = 200'000'000;
+      legacy_200m.enforce_bitrate_floor = true;
+      Require(!real_core.SetQualityPreference(legacy_200m),
+              "relay path still rejects 80 Mbps floor");
+      Require(real_core.OnTransportPath(Stamp(), common::TransportPath::kDirect) &&
+                  real_core.SetQualityPreference(legacy_200m) &&
+                  !real_adapter.qualities.empty() &&
+                  real_adapter.qualities.back().meets_preference_floor &&
+                  real_adapter.qualities.back().bitrate_bps ==
+                      imcodes::rd::kMaxViewerVideoBitrateBps &&
+                  real_adapter.qualities.back().maximum_bitrate_bps ==
+                      imcodes::rd::kMaxViewerVideoBitrateBps,
+              "direct path accepts legacy 200 Mbps preference clamped cleanly to 80 Mbps");
+    }
   }
 
   {

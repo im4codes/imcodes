@@ -59,6 +59,9 @@ QualityPreference NormalizeQualityPreference(QualityPreference preference) {
     preference.max_height =
         std::max(preference.max_height, kMinimumVideoHeight);
   }
+  if (preference.max_bitrate_bps > kMaxViewerVideoBitrateBps) {
+    preference.max_bitrate_bps = kMaxViewerVideoBitrateBps;
+  }
   if (preference.enforce_bitrate_floor && preference.minimum_bitrate_bps == 0) {
     if (preference.max_bitrate_bps == 0) {
       preference.enforce_bitrate_floor = false;

@@ -30,6 +30,7 @@ namespace {
 thread_local video_toolbox_detail::ZeroCopyFailureModeForTest
     g_zero_copy_failure_mode_for_test =
         video_toolbox_detail::ZeroCopyFailureModeForTest::kNone;
+thread_local bool g_fail_data_rate_limits_for_test = false;
 
 struct ZeroCopyCallbackGateControl {
   std::mutex mutex;
@@ -210,17 +211,26 @@ bool ApplyBitrateProperties(VTCompressionSessionRef session,
   CFArrayRef data_rate_limits = CFArrayCreate(
       kCFAllocatorDefault, data_rate_values, 2, &kCFTypeArrayCallBacks);
 
-  const bool ok =
-      SetProperty(session, kVTCompressionPropertyKey_AverageBitRate, bitrate,
-                  error) &&
-      SetProperty(session, kVTCompressionPropertyKey_DataRateLimits,
-                  data_rate_limits, error);
+  const bool avg_ok = SetProperty(
+      session, kVTCompressionPropertyKey_AverageBitRate, bitrate, error);
+  bool limits_ok = false;
+  if (avg_ok) {
+    if (g_fail_data_rate_limits_for_test) {
+      if (error != nullptr) {
+        *error = {VideoToolboxEncoderErrorCode::kEncoderPropertyRejected,
+                  "VTSessionSetProperty forced failure for DataRateLimits"};
+      }
+    } else {
+      limits_ok = SetProperty(session, kVTCompressionPropertyKey_DataRateLimits,
+                              data_rate_limits, error);
+    }
+  }
 
   CFRelease(bitrate);
   CFRelease(data_limit);
   CFRelease(one_second);
   CFRelease(data_rate_limits);
-  return ok;
+  return avg_ok && limits_ok;
 }
 
 bool ConfigureLowLatencyProperties(
@@ -894,6 +904,7 @@ class AppleVideoToolboxEncoderBackend final
     std::lock_guard lock(mutex_);
     session_ = session;
     zero_copy_disabled_for_session_ = false;
+    rate_properties_in_sync_ = true;
     configuration_ = configuration;
     limits_ = limits;
     output_sink_ = std::move(output_sink);
@@ -968,13 +979,22 @@ class AppleVideoToolboxEncoderBackend final
       }
       return false;
     }
-    if (configuration_.bitrate_bps == bitrate_bps) {
+    if (rate_properties_in_sync_ && configuration_.bitrate_bps == bitrate_bps) {
       return true;
     }
+    const std::uint32_t previous_bitrate_bps = configuration_.bitrate_bps;
     if (!ApplyBitrateProperties(session_, bitrate_bps, error)) {
+      rate_properties_in_sync_ = false;
+      // Restore AverageBitRate when DataRateLimits fails so live rate doesn't
+      // drift while rate_properties_in_sync_ ensures future calls rewrite both.
+      CFNumberRef restore = Number(previous_bitrate_bps);
+      (void)VTSessionSetProperty(
+          session_, kVTCompressionPropertyKey_AverageBitRate, restore);
+      CFRelease(restore);
       return false;
     }
     configuration_.bitrate_bps = bitrate_bps;
+    rate_properties_in_sync_ = true;
     return true;
   }
 
@@ -988,6 +1008,7 @@ class AppleVideoToolboxEncoderBackend final
       transfer = transfer_session_;
       transfer_session_ = nullptr;
       zero_copy_disabled_for_session_ = false;
+      rate_properties_in_sync_ = false;
       output_sink_ = {};
       error_sink_ = {};
     }
@@ -1214,6 +1235,7 @@ class AppleVideoToolboxEncoderBackend final
   VTCompressionSessionRef session_ = nullptr;
   VTPixelTransferSessionRef transfer_session_ = nullptr;
   bool zero_copy_disabled_for_session_ = false;
+  bool rate_properties_in_sync_ = false;
   common::EncoderConfiguration configuration_;
   VideoToolboxEncoderLimits limits_;
   VideoToolboxBackendOutputSink output_sink_;
@@ -1585,6 +1607,16 @@ void ScopedZeroCopyCallbackGateForTest::Release() {
   state_->control->cv.notify_all();
 }
 
+ScopedBitratePropertyFailureForTest::ScopedBitratePropertyFailureForTest(
+    bool fail_data_rate_limits) noexcept
+    : previous_(g_fail_data_rate_limits_for_test) {
+  g_fail_data_rate_limits_for_test = fail_data_rate_limits;
+}
+
+ScopedBitratePropertyFailureForTest::~ScopedBitratePropertyFailureForTest() {
+  g_fail_data_rate_limits_for_test = previous_;
+}
+
 }  // namespace video_toolbox_detail
 
 bool VideoToolboxEncoderLimits::IsValid() const noexcept {
@@ -1751,6 +1783,7 @@ class VideoToolboxH264Encoder::Impl {
     {
       std::lock_guard lock(mutex_);
       configuration_ = requested;
+      bitrate_synced_ = true;
       sink_ = std::move(sink);
       active_kind_ = kind;
       last_error_ = {};
@@ -1908,7 +1941,8 @@ class VideoToolboxH264Encoder::Impl {
         // start steering it.
         if (latency_first) speed_->armed.store(true, std::memory_order_relaxed);
         bitrate_only = true;
-        same_bitrate = configuration_->bitrate_bps == next.bitrate_bps;
+        same_bitrate = bitrate_synced_ &&
+                       configuration_->bitrate_bps == next.bitrate_bps;
       } else if (!IsValidConfiguration(next, limits_)) {
         // Validate before Configure(): it stops the running session first, and
         // a refused configuration would leave the stream with no encoder at all.
@@ -1925,10 +1959,14 @@ class VideoToolboxH264Encoder::Impl {
           if (configuration_.has_value()) {
             configuration_->bitrate_bps = next.bitrate_bps;
           }
+          bitrate_synced_ = true;
         } else {
           // A live VTSessionSetProperty failure is non-fatal: keep the active
-          // session running at its previous bitrate and surface last_error_.
+          // session running, mark rate state unsynced so any retry (even back
+          // to the previous cached bitrate) re-applies both properties, and
+          // surface last_error_.
           std::lock_guard lock(mutex_);
+          bitrate_synced_ = false;
           if (rate_error.IsError()) {
             last_error_ = std::move(rate_error);
           }
@@ -1966,6 +2004,7 @@ class VideoToolboxH264Encoder::Impl {
     }
     std::lock_guard lock(mutex_);
     configuration_.reset();
+    bitrate_synced_ = false;
     sink_ = {};
     active_kind_ = VideoToolboxEncoderKind::kNone;
   }
@@ -2032,6 +2071,7 @@ class VideoToolboxH264Encoder::Impl {
   std::shared_ptr<DeliveryState> state_ = std::make_shared<DeliveryState>();
   mutable std::mutex mutex_;
   std::optional<common::EncoderConfiguration> configuration_;
+  bool bitrate_synced_ = false;
   common::H264AccessUnitSink sink_;
   VideoToolboxEncoderKind active_kind_ = VideoToolboxEncoderKind::kNone;
   VideoToolboxEncoderError last_error_;
