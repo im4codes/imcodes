@@ -314,8 +314,10 @@ describe('ChatView — multi-image user bubble collapse & expand', () => {
     expect(css).toMatch(/\.chat-user-message-fold\.has-multi-images:not\(\.has-split-layout\)\s+\.chat-user-media-pane\.is-grid-2,[\s\S]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);/);
     expect(css).toMatch(/\.chat-user-message-fold\.has-multi-images:not\(\.has-split-layout\)\s+\.chat-user-media-pane\.is-grid-3,[\s\S]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\);/);
     expect(css).toMatch(/\.chat-user-message-fold\.has-multi-images:not\(\.has-split-layout\)\s+\.chat-user-media-pane\.is-grid-8\s*\{[^}]*grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\);/);
-    expect(css).toMatch(/\.chat-user-message-fold\.has-multi-images:not\(\.has-split-layout\)\s+\.chat-user-media-pane\.is-grid-4\s+\.chat-local-image-preview-img,[\s\S]*max-height:\s*36px;/);
-    expect(css).toMatch(/\.chat-user-message-fold\.has-multi-images:not\(\.has-split-layout\)\s+\.chat-user-media-pane\.is-grid-8\.has-overflow-images:not\(\.is-expanded\)\s+\.chat-local-image-preview-img\s*\{[^}]*max-height:\s*26px;/);
+    expect(css).toMatch(/\.chat-user-message-fold\.has-multi-images:not\(\.has-split-layout\)\s+\.chat-user-media-pane\.is-grid-4\s+\.chat-local-image-preview-img,[\s\S]*max-height:\s*35px;/);
+    expect(css).toMatch(/\.chat-user-message-fold\.has-multi-images:not\(\.has-split-layout\)\s+\.chat-user-media-pane\.is-grid-8\.has-overflow-images:not\(\.is-expanded\)\s+\.chat-local-image-preview-img\s*\{[^}]*max-height:\s*25px;/);
+    expect(css).toMatch(/\.chat-user\.chat-user-origin-user\s+\.chat-user-message-fold\.has-multi-images\s+\.chat-user-media-pane:not\(\.is-expanded\)\s+\.chat-local-image-preview-caption\s+\.chat-path-badge-content\s*\{[^}]*display:\s*flex;/);
+    expect(css).toMatch(/\.chat-user\.chat-user-origin-user\s+\.chat-user-message-fold\.has-multi-images\s+\.chat-user-media-pane:not\(\.is-expanded\)\s*>\s*\.chat-local-image-preview-loading\[aria-hidden="true"\]\s*\{[^}]*display:\s*none;/);
     expect(css).toMatch(/\.chat-user-media-overflow-btn\s*\{[^}]*white-space:\s*nowrap;[^}]*user-select:\s*none;/);
 
     for (const locale of SUPPORTED_LOCALES) {
@@ -327,7 +329,7 @@ describe('ChatView — multi-image user bubble collapse & expand', () => {
     }
   });
 
-  it('keeps multi-image bubbles full-width, split 2-up side-by-side, and collapsed media height <= 115px across 2/3/4/6/8/9 pure & split in dark and light Chromium (390px & 1280px)', { timeout: 30000 }, async () => {
+  it('keeps multi-image bubbles full-width, split 2-up side-by-side, and collapsed media height <= 120px across ok/pending/loading/error/mixed states in dark and light Chromium (390px & 1280px)', { timeout: 30000 }, async () => {
     const require = createRequire(import.meta.url);
     let chromium: (typeof import('playwright'))['chromium'];
     try {
@@ -343,31 +345,47 @@ describe('ChatView — multi-image user bubble collapse & expand', () => {
     const portraitSrc = `data:image/svg+xml;utf8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="180" height="360"><rect width="180" height="360" fill="#1e293b"/></svg>')}`;
     const landscapeSrc = `data:image/svg+xml;utf8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="400" height="220"><rect width="400" height="220" fill="#0f172a"/></svg>')}`;
 
-    const tileHtml = (i: number) => {
+    // Exact nested caption DOM emitted by chat-path-actions.tsx (ChatPathActions + badgePrefix + download button)
+    const captionHtml = (i: number) =>
+      `<span class="chat-local-image-preview-caption"><span class="chat-path-actions chat-path-actions-badge"><span class="chat-path-badge-content"><span class="chat-path-badge-index">#${i + 1}</span><span class="chat-path-link">img-${i + 1}_long_screenshot_name.png</span></span><button type="button" class="chat-dl-btn" data-copy-ignore="true">⬇</button></span></span>`;
+
+    type TileMode = 'ok' | 'pending' | 'loading' | 'error';
+    const tileHtml = (i: number, mode: TileMode = 'ok') => {
+      if (mode === 'loading') {
+        return `<span class="chat-local-image-preview chat-local-image-preview-loading">${captionHtml(i)}</span>`;
+      }
+      if (mode === 'error') {
+        return `<span class="chat-local-image-preview chat-local-image-preview-error"><span class="chat-local-image-preview-error-row"><span class="chat-local-image-preview-error-label">Preview unavailable</span><button type="button" class="chat-local-image-preview-retry-btn" data-copy-ignore="true">Retry</button></span>${captionHtml(i)}</span>`;
+      }
       const src = i % 2 === 0 ? portraitSrc : landscapeSrc;
-      return `<span class="chat-local-image-preview"><img class="chat-local-image-preview-img" src="${src}" alt="img-${i + 1}_long_screenshot_name.png" /><span class="chat-local-image-preview-caption"><span class="chat-path-actions-badge"><span class="chat-path-badge-index">#${i + 1}</span><span class="chat-path-link">img-${i + 1}_long_screenshot_name.png</span></span></span></span>`;
+      const pendingSibling = mode === 'pending'
+        ? '<span class="chat-local-image-preview chat-local-image-preview-loading" aria-hidden="true"></span>'
+        : '';
+      return `${pendingSibling}<span class="chat-local-image-preview"><img class="chat-local-image-preview-img" src="${src}" alt="img-${i + 1}_long_screenshot_name.png" />${captionHtml(i)}</span>`;
     };
 
-    const pureGridCase = (id: string, gridClass: string, count: number, overflowCount = 0) => `
+    const pureGridCase = (id: string, gridClass: string, count: number, overflowCount = 0, modeAt?: (i: number) => TileMode) => `
       <div class="chat-event chat-user chat-user-origin-user" data-testid="${id}">
         <div class="chat-user-message-fold has-images has-multi-images">
           <div class="chat-bubble-content chat-user-message-fold-content">
-            <div class="chat-user-split-layout"><div class="chat-user-media-pane ${gridClass}${overflowCount > 0 ? ' has-overflow-images' : ''}">${Array.from({ length: count }, (_, i) => tileHtml(i)).join('')}${overflowCount > 0 ? `<button type="button" class="chat-user-media-overflow-btn">+${overflowCount}</button>` : ''}</div></div>
+            <div class="chat-user-split-layout"><div class="chat-user-media-pane ${gridClass}${overflowCount > 0 ? ' has-overflow-images' : ''}">${Array.from({ length: count }, (_, i) => tileHtml(i, modeAt ? modeAt(i) : 'ok')).join('')}${overflowCount > 0 ? `<button type="button" class="chat-user-media-overflow-btn">+${overflowCount}</button>` : ''}</div></div>
           </div>
         </div>
       </div>`;
 
-    const splitCase = (id: string, overflowCount = 0) => `
+    const splitCase = (id: string, overflowCount = 0, modeAt?: (i: number) => TileMode) => `
       <div class="chat-event chat-user chat-user-origin-user" data-testid="${id}">
         <div class="chat-user-message-fold has-images has-multi-images has-split-layout">
           <div class="chat-bubble-content chat-user-message-fold-content">
             <div class="chat-user-split-layout">
-              <div class="chat-user-media-pane${overflowCount > 0 ? ' has-overflow-images' : ''}">${tileHtml(0)}${tileHtml(1)}${overflowCount > 0 ? `<button type="button" class="chat-user-media-overflow-btn">+${overflowCount}</button>` : ''}</div>
+              <div class="chat-user-media-pane${overflowCount > 0 ? ' has-overflow-images' : ''}">${tileHtml(0, modeAt ? modeAt(0) : 'ok')}${tileHtml(1, modeAt ? modeAt(1) : 'ok')}${overflowCount > 0 ? `<button type="button" class="chat-user-media-overflow-btn">+${overflowCount}</button>` : ''}</div>
               <div class="chat-user-text-pane">两张图并排在左，文字在右，多余折叠。</div>
             </div>
           </div>
         </div>
       </div>`;
+
+    const mixedMode = (i: number): TileMode => (['ok', 'pending', 'loading', 'error'] as const)[i % 4]!;
 
     const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}\n${lightCss}</style></head><body>
       <div class="chat-view" style="width:100%;box-sizing:border-box;display:flex;flex-direction:column;gap:8px;padding:8px 10px;">
@@ -384,11 +402,15 @@ describe('ChatView — multi-image user bubble collapse & expand', () => {
         ${pureGridCase('pure-6', 'is-grid-6', 6)}
         ${pureGridCase('pure-8', 'is-grid-8', 8)}
         ${pureGridCase('pure-9-collapsed', 'is-grid-8', 8, 1)}
+        ${pureGridCase('pure-8-pending', 'is-grid-8', 8, 0, () => 'pending')}
+        ${pureGridCase('pure-9-pending', 'is-grid-8', 8, 1, () => 'pending')}
+        ${pureGridCase('pure-8-loading', 'is-grid-8', 8, 0, () => 'loading')}
+        ${pureGridCase('pure-8-error', 'is-grid-8', 8, 0, () => 'error')}
+        ${pureGridCase('pure-9-mixed', 'is-grid-8', 8, 1, mixedMode)}
         ${splitCase('split-2', 0)}
         ${splitCase('split-3-collapsed', 1)}
-        ${splitCase('split-4-collapsed', 2)}
-        ${splitCase('split-6-collapsed', 4)}
-        ${splitCase('split-8-collapsed', 6)}
+        ${splitCase('split-3-pending', 1, () => 'pending')}
+        ${splitCase('split-3-error', 1, () => 'error')}
         ${splitCase('split-9-collapsed', 7)}
       </div>
     </body></html>`;
@@ -399,7 +421,8 @@ describe('ChatView — multi-image user bubble collapse & expand', () => {
       await page.setContent(html, { waitUntil: 'load' });
       const caseIds = [
         'pure-2', 'pure-3', 'pure-4', 'pure-6', 'pure-8', 'pure-9-collapsed',
-        'split-2', 'split-3-collapsed', 'split-4-collapsed', 'split-6-collapsed', 'split-8-collapsed', 'split-9-collapsed',
+        'pure-8-pending', 'pure-9-pending', 'pure-8-loading', 'pure-8-error', 'pure-9-mixed',
+        'split-2', 'split-3-collapsed', 'split-3-pending', 'split-3-error', 'split-9-collapsed',
       ] as const;
 
       for (const theme of ['dark', 'light'] as const) {
@@ -418,16 +441,29 @@ describe('ChatView — multi-image user bubble collapse & expand', () => {
               const media = bubble.querySelector('.chat-user-media-pane') as HTMLElement;
               const text = bubble.querySelector('.chat-user-text-pane') as HTMLElement | null;
               const btn = bubble.querySelector('.chat-user-media-overflow-btn') as HTMLElement | null;
-              const tiles = Array.from(bubble.querySelectorAll('.chat-local-image-preview')).map((el) =>
+              const visibleTiles = Array.from(bubble.querySelectorAll('.chat-user-media-pane > .chat-local-image-preview'))
+                .filter((el) => window.getComputedStyle(el).display !== 'none');
+              const imgs = Array.from(bubble.querySelectorAll('.chat-local-image-preview-img')).map((el) => ({
+                display: window.getComputedStyle(el).display,
+              }));
+              const retryBtns = Array.from(bubble.querySelectorAll('.chat-local-image-preview-retry-btn')).map((el) =>
                 el.getBoundingClientRect().toJSON(),
               );
+              const badgeRows = Array.from(bubble.querySelectorAll('.chat-path-badge-content')).map((el) => {
+                const idx = el.querySelector('.chat-path-badge-index')?.getBoundingClientRect();
+                const link = el.querySelector('.chat-path-link')?.getBoundingClientRect();
+                return idx && link ? Math.abs(idx.top - link.top) : 0;
+              });
               return {
                 bubbleWidth: bubble.getBoundingClientRect().width,
                 mediaHeight: media.getBoundingClientRect().height,
                 mediaRight: media.getBoundingClientRect().right,
                 textLeft: text ? text.getBoundingClientRect().left : null,
-                btnContrastBg: btn ? window.getComputedStyle(btn).backgroundColor : null,
-                tiles,
+                btnRect: btn ? btn.getBoundingClientRect().toJSON() : null,
+                tiles: visibleTiles.map((el) => el.getBoundingClientRect().toJSON()),
+                imgs,
+                retryBtns,
+                maxBadgeTopDelta: badgeRows.length ? Math.max(...badgeRows) : 0,
               };
             };
             const cases: Record<string, ReturnType<typeof measure>> = {};
@@ -438,13 +474,31 @@ describe('ChatView — multi-image user bubble collapse & expand', () => {
           for (const key of caseIds) {
             const item = result.cases[key]!;
             expect(item.bubbleWidth, `${theme} ${width}px ${key} full width`).toBeGreaterThanOrEqual(result.chatInnerWidth - 2);
-            expect(item.mediaHeight, `${theme} ${width}px ${key} collapsed media height <= 115px`).toBeLessThanOrEqual(115);
+            expect(item.mediaHeight, `${theme} ${width}px ${key} collapsed media height <= 120px`).toBeLessThanOrEqual(120);
+            expect(item.maxBadgeTopDelta, `${theme} ${width}px ${key} badge #N + filename stay single-line`).toBeLessThanOrEqual(4);
+            if (item.btnRect) {
+              expect(item.btnRect.width, `${theme} ${width}px ${key} +N visible`).toBeGreaterThan(0);
+              expect(item.btnRect.height, `${theme} ${width}px ${key} +N visible`).toBeGreaterThan(0);
+            }
+            for (const imgStyle of item.imgs) {
+              expect(imgStyle.display, `${theme} ${width}px ${key} real <img> stays in flow`).not.toBe('none');
+            }
+            for (const rb of item.retryBtns) {
+              expect(rb.width, `${theme} ${width}px ${key} Retry clickable`).toBeGreaterThan(0);
+              expect(rb.height, `${theme} ${width}px ${key} Retry clickable`).toBeGreaterThan(0);
+            }
             if (key.startsWith('split-')) {
+              expect(item.tiles, `${theme} ${width}px ${key} keeps 2 visible split tiles`).toHaveLength(2);
               expect(Math.abs(item.tiles[0]!.top - item.tiles[1]!.top), `${theme} ${width}px ${key} side-by-side`).toBeLessThanOrEqual(2);
               expect(item.tiles[1]!.left, `${theme} ${width}px ${key} tile2 right of tile1`).toBeGreaterThan(item.tiles[0]!.left);
               expect(item.textLeft!, `${theme} ${width}px ${key} text right of media`).toBeGreaterThanOrEqual(item.mediaRight - 1);
             }
           }
+
+          // Pending two-siblings must stay exactly 8 visible grid cells (4x2), not 16
+          expect(result.cases['pure-8-pending']!.tiles).toHaveLength(8);
+          expect(result.cases['pure-9-pending']!.tiles).toHaveLength(8);
+          expect(result.cases['pure-9-mixed']!.tiles).toHaveLength(8);
 
           // Pure 4/6/8 grids stay strictly 2 rows with 2x2 / 3x2 / 4x2 column placement
           const p4 = result.cases['pure-4']!;
