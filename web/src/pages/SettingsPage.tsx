@@ -2340,7 +2340,6 @@ export function SettingsPage({
                     onClick={handleSetupPassword}
                     disabled={setupSaving || !setupUsername || !setupPassword || !setupConfirmPassword}
                     class="settings-btn-primary settings-submit-btn"
-                    style={{ opacity: (!setupUsername || !setupPassword || !setupConfirmPassword) ? '0.5' : '1' }}
                   >
                     {setupSaving ? t('common.loading') : t('settings.set_password_btn')}
                   </button>
@@ -2411,11 +2410,6 @@ export function SettingsPage({
                     onClick={handleChangePw}
                     disabled={pwSaving || !oldPw || !newPw || !confirmPw || (requiresEmailChangeCode && !isValidEmailOtp(pwEmailCode))}
                     class="settings-btn-primary settings-submit-btn"
-                    style={{
-                      opacity: (!oldPw || !newPw || !confirmPw || (requiresEmailChangeCode && !isValidEmailOtp(pwEmailCode)))
-                        ? '0.5'
-                        : '1',
-                    }}
                   >
                     {pwSaving ? t('common.loading') : t('settings.change_password_btn')}
                   </button>
@@ -2492,7 +2486,6 @@ export function SettingsPage({
                           onClick={handleBindEmail}
                           disabled={bindEmailSaving || !bindEmailInput.trim() || !isValidEmailOtp(bindEmailCode)}
                           class="settings-btn-primary settings-submit-btn"
-                          style={{ opacity: (!bindEmailInput.trim() || !isValidEmailOtp(bindEmailCode)) ? '0.5' : '1' }}
                         >
                           {bindEmailSaving ? t('common.loading') : t('settings.bind_email_btn')}
                         </button>

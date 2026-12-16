@@ -26197,7 +26197,9 @@ button.quick-agent-delegation-preset.active {
 .task-pair-decision-records { margin: 0; padding-left: 22px; }
 .task-pair-decision textarea { display: block; width: 100%; min-height: 64px; max-height: 200px; margin: 7px 0; resize: vertical; box-sizing: border-box; border: 1px solid #475569; border-radius: 6px; padding: 7px; background: #0f172a; color: #e2e8f0; font: inherit; }
 .task-pair-decision-options { display: flex; flex-wrap: wrap; gap: 6px; }
+.task-pair-card-decision-error button,
 .task-pair-decision button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; border: 1px solid #475569; border-radius: 6px; padding: 6px 8px; color: #e0f2fe; background: #1e293b; cursor: pointer; font: inherit; }
+.task-pair-card-decision-error button:disabled,
 .task-pair-decision button:disabled { opacity: .5; cursor: default; }
 .task-pair-decision details { margin-top: 8px; }
 .task-pair-decision details > summary { cursor: pointer; color: #7dd3fc; }
@@ -26606,6 +26608,11 @@ button.quick-agent-delegation-preset.active {
   background: #3b82f6;
   color: #ffffff;
   font-weight: 600;
+}
+
+.settings-btn-primary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .settings-btn-secondary {
@@ -33119,6 +33126,7 @@ html[data-native-platform="android"] .subcard-bar-mobile-expanded .subcard {
 .chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-decision p,
 .chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-decision-error,
 .chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-decision textarea,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-decision-error button,
 .chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-decision button {
   font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 1px));
 }

@@ -348,7 +348,7 @@ const LIGHT_EDITOR_UI_THEME = EditorView.theme({
   },
   '.cm-gutters': {
     backgroundColor: '#f8fafc',
-    color: '#64748b',
+    color: '#475569',
     borderRight: '1px solid rgba(15, 23, 42, 0.1)',
   },
   '.cm-activeLine': {
@@ -369,11 +369,11 @@ const LIGHT_EDITOR_HIGHLIGHT_STYLE = HighlightStyle.define([
   { tag: [tags.definition(tags.name), tags.separator], color: '#0f172a' },
   { tag: [tags.typeName, tags.className, tags.number, tags.changed, tags.annotation, tags.self, tags.namespace], color: '#b45309' },
   { tag: [tags.operator, tags.url, tags.escape, tags.regexp, tags.link, tags.special(tags.string)], color: '#0e7490' },
-  { tag: [tags.meta, tags.comment], color: '#64748b', fontStyle: 'italic' },
+  { tag: [tags.meta, tags.comment], color: '#475569', fontStyle: 'italic' },
   { tag: tags.strong, fontWeight: 'bold' },
   { tag: tags.emphasis, fontStyle: 'italic' },
   { tag: tags.strikethrough, textDecoration: 'line-through' },
-  { tag: tags.link, color: '#0284c7', textDecoration: 'underline' },
+  { tag: tags.link, color: '#0369a1', textDecoration: 'underline' },
   { tag: tags.heading, fontWeight: 'bold', color: '#0f172a' },
   { tag: [tags.atom, tags.bool, tags.special(tags.variableName)], color: '#be123c' },
   { tag: [tags.processingInstruction, tags.string, tags.inserted], color: '#15803d' },

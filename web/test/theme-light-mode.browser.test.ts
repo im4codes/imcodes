@@ -788,7 +788,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
     }
   });
 
-  it('mounts real Preact TSX pages, dialogs, drawers, menus, and dark stages across Desktop/Mobile & Regular/Pro in Light and Dark modes without regression', { timeout: 300000 }, async () => {
+  it('mounts real Preact TSX pages, dialogs, drawers, menus, and dark stages across Desktop/Mobile & Regular/Pro in Light and Dark modes without regression', { timeout: 420000 }, async () => {
     const require = createRequire(import.meta.url);
     const { chromium } = require('playwright') as typeof import('playwright');
     const executablePath = resolveChromiumExecutable(chromium);
@@ -852,6 +852,14 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
       import { ProPrestigeButton } from ${JSON.stringify(resolve(webRoot, 'src/components/ProBadge.tsx'))};
       import { SessionControls } from ${JSON.stringify(resolve(webRoot, 'src/components/SessionControls.tsx'))};
       import { TeamManagementPanel } from ${JSON.stringify(resolve(webRoot, 'src/components/TeamManagementPanel.tsx'))};
+      import { NewSessionDialog } from ${JSON.stringify(resolve(webRoot, 'src/components/NewSessionDialog.tsx'))};
+      import { UsageFooter } from ${JSON.stringify(resolve(webRoot, 'src/components/UsageFooter.tsx'))};
+      import { ServerIconBar } from ${JSON.stringify(resolve(webRoot, 'src/components/ServerIconBar.tsx'))};
+      import { FileEditor, FileEditorContent } from ${JSON.stringify(resolve(webRoot, 'src/components/FileEditor.tsx'))};
+      import { saveUserPref } from ${JSON.stringify(resolve(webRoot, 'src/api.ts'))};
+      import { PREF_KEY_NON_DEVELOPER_MODE } from ${JSON.stringify(resolve(webRoot, 'src/constants/prefs.ts'))};
+      import { NON_DEVELOPER_MODE_PREF_VALUES } from ${JSON.stringify(resolve(sharedDir, 'non-developer-mode.ts'))};
+      import { AGENT_AVAILABILITY_MSG, AGENT_INSTALL_STAGE, AGENT_INSTALL_STATUS } from ${JSON.stringify(resolve(sharedDir, 'agent-availability.ts'))};
       import { MEMORY_WS } from ${JSON.stringify(resolve(sharedDir, 'memory-ws.ts'))};
       import { MEMORY_FEATURE_FLAGS_BY_NAME, memoryFeatureFlagEnvKey } from ${JSON.stringify(resolve(sharedDir, 'feature-flags.ts'))};
       import { CRON_COMPLETION_POLICY, CRON_STATUS } from ${JSON.stringify(resolve(sharedDir, 'cron-types.ts'))};
@@ -1077,6 +1085,50 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
           sendTimelinePageRequest() { return 'req-' + Math.random(); },
           sendTimelineReplayRequest() { return 'req-' + Math.random(); },
           sendSnapshotRequest() {},
+          detectAgents() {
+            setTimeout(() => {
+              ws.emit({
+                type: AGENT_AVAILABILITY_MSG.RESULT,
+                checkedAt: Date.now(),
+                agents: {
+                  'claude-code-sdk': { installed: true },
+                  'codex-sdk': { installed: false, installable: true },
+                  'qoder-sdk': { installed: false, installable: true },
+                  'copilot-sdk': { installed: false, installable: true },
+                  shell: { installed: true },
+                },
+              });
+              ws.emit({
+                type: AGENT_AVAILABILITY_MSG.INSTALL_PROGRESS,
+                agentId: 'qoder-sdk',
+                status: AGENT_INSTALL_STATUS.RUNNING,
+                stage: AGENT_INSTALL_STAGE.DOWNLOADING,
+                percent: 62,
+                detail: 'Downloading...',
+                updatedAt: Date.now(),
+              });
+              ws.emit({
+                type: AGENT_AVAILABILITY_MSG.INSTALL_PROGRESS,
+                agentId: 'copilot-sdk',
+                status: AGENT_INSTALL_STATUS.FAILED,
+                stage: AGENT_INSTALL_STAGE.FAILED,
+                error: 'Network timeout',
+                updatedAt: Date.now() + 1,
+              });
+            }, 0);
+          },
+          installAgent(agentId) {
+            setTimeout(() => {
+              ws.emit({
+                type: AGENT_AVAILABILITY_MSG.INSTALL_PROGRESS,
+                agentId,
+                status: AGENT_INSTALL_STATUS.RUNNING,
+                stage: AGENT_INSTALL_STAGE.INSTALLING,
+                percent: 35,
+                updatedAt: Date.now() + 2,
+              });
+            }, 0);
+          },
         };
         return new Proxy(ws, {
           get(target, prop) {
@@ -1200,6 +1252,12 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
           const layout = document.getElementById('app-layout');
           layout.className = opts.mobile ? 'layout layout-mobile' : 'layout';
           const ws = createMockWs();
+          await saveUserPref(
+            PREF_KEY_NON_DEVELOPER_MODE,
+            sceneId === '07e-chat-nondev-summary'
+              ? NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER
+              : NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER,
+          ).catch(() => {});
 
           if (sceneId === '01-dashboard-servers') {
             render(
@@ -1249,6 +1307,25 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                   emailVerified: true,
                   isAdmin: true,
                   initialTab: 'notifications',
+                  onBack: () => {},
+                  onDisplayNameChanged: () => {},
+                  onUserAuthUpdated: () => {},
+                })
+              ),
+              root
+            );
+          } else if (sceneId === '02b-settings-voice-profile' || sceneId === '02c-settings-security-devices') {
+            render(
+              h('div', { style: 'height:100vh;min-height:640px;display:flex;flex-direction:column;' },
+                h(SettingsPage, {
+                  displayName: 'k1',
+                  username: 'k1',
+                  hasPassword: true,
+                  emailAuthEnabled: true,
+                  userEmail: 'k1@im.codes',
+                  emailVerified: true,
+                  isAdmin: true,
+                  initialTab: sceneId === '02b-settings-voice-profile' ? 'profile' : 'security',
                   onBack: () => {},
                   onDisplayNameChanged: () => {},
                   onUserAuthUpdated: () => {},
@@ -1419,6 +1496,37 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                     diff: sampleDiff,
                     diffHtml: sampleDiffHtml,
                   },
+                })
+              ),
+              root
+            );
+          } else if (sceneId === '06c-file-editor') {
+            const sampleCss = '/* Theme editor contrast verification */\\nhtml[data-theme="light"] .chat-collab-card {\\n  color: #0f172a;\\n  background: #ffffff;\\n}\\n.task-pair-card-decision-error button {\\n  background: #1e293b;\\n  color: #e0f2fe;\\n}\\n';
+            render(
+              h('div', {
+                class: 'fb-preview-panel',
+                style: 'height:560px;margin:12px;display:flex;flex-direction:column;border:1px solid var(--light-border,rgba(148,163,184,0.2));border-radius:10px;overflow:hidden;',
+              },
+                h(FileEditor, {
+                  ws,
+                  path: '/repo/styles-light.css',
+                  content: sampleCss,
+                  mtime: Date.now() - 10000,
+                  onClose: () => {},
+                  onSaved: () => {},
+                  onMessage: ws.onMessage,
+                  sessionName: 'deck_cd_brain',
+                }),
+                h(FileEditorContent, {
+                  ws,
+                  path: '/repo/styles-light.css',
+                  content: sampleCss,
+                  mtime: Date.now() - 10000,
+                  onMessage: ws.onMessage,
+                  onDirtyChange: () => {},
+                  onContentChange: () => {},
+                  onSaved: () => {},
+                  sessionName: 'deck_cd_brain',
                 })
               ),
               root
@@ -1623,6 +1731,175 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               ),
               root
             );
+          } else if (sceneId === '07e-chat-nondev-summary') {
+            const nonDevEvents = [
+              {
+                eventId: 'nd-tc1',
+                type: 'tool.call',
+                ts: nowMs - 180000,
+                payload: { tool: 'WebSearch', toolCallId: 'nd-w1', input: { query: 'light mode contrast audit' } },
+              },
+              {
+                eventId: 'nd-tr1',
+                type: 'tool.result',
+                ts: nowMs - 178500,
+                payload: { toolCallId: 'nd-w1', output: '12 results', detail: { durationMs: 1500 } },
+              },
+              {
+                eventId: 'nd-tc2',
+                type: 'tool.call',
+                ts: nowMs - 175000,
+                payload: { tool: 'Grep', toolCallId: 'nd-g2', input: { pattern: 'styles-light', path: 'web/src' } },
+              },
+              {
+                eventId: 'nd-tr2',
+                type: 'tool.result',
+                ts: nowMs - 173200,
+                payload: { toolCallId: 'nd-g2', error: 'Regex timeout', detail: { durationMs: 1800 } },
+              },
+              {
+                eventId: 'nd-a1',
+                type: 'assistant.text',
+                ts: nowMs - 170000,
+                payload: { text: 'Non-developer mode collapsed tool strip shows search/pattern & error state without expanding.' },
+              },
+            ];
+            const scQuickData = {
+              data: { history: [], sessionHistory: {}, commands: [], phrases: [] },
+              loaded: true,
+              recordHistory: () => {},
+              refresh: () => {},
+              addCommand: () => {},
+              addPhrase: () => {},
+              removeCommand: () => {},
+              removePhrase: () => {},
+            };
+            render(
+              h('div', { style: 'display:flex;flex-direction:column;gap:8px;padding:8px 12px;' },
+                h(ChatView, {
+                  events: nonDevEvents,
+                  loading: false,
+                  showToolCalls: false,
+                  sessionState: 'idle',
+                  sessionId: 'deck_cd_brain',
+                  sessions: [{ name: 'deck_cd_brain', label: 'Brain', activeModel: 'claude-opus-4-6' }],
+                  ws,
+                  workdir: '/repo',
+                  serverId: 'srv-mini',
+                  onPreviewFile: () => {},
+                  onCloudDocClick: () => {},
+                  onRemoteDesktopClick: () => {},
+                  onCollabJump: () => {},
+                }),
+                h(UsageFooter, {
+                  usage: { inputTokens: 12000, cacheTokens: 2000, contextWindow: 200000 },
+                  sessionName: 'deck_cd_brain',
+                  agentType: 'claude-code-sdk',
+                  sessionState: 'idle',
+                }),
+                h(SessionControls, {
+                  ws,
+                  activeSession: {
+                    name: 'deck_cd_brain',
+                    project: 'imcodes',
+                    role: 'brain',
+                    agentType: 'claude-code-sdk',
+                    state: 'idle',
+                    runtimeType: 'transport',
+                    projectDir: '/repo',
+                  },
+                  quickData: scQuickData,
+                  sessions: mainSessions,
+                  subSessions,
+                  serverId: 'srv-mini',
+                  onSettings: () => {},
+                })
+              ),
+              root
+            );
+          } else if (sceneId === '07f-chat-multigrid-expanded') {
+            const mkImgs = (n) => Array.from({ length: n }, (_, i) => '#' + (i + 1) + ':(/repo/img-' + (i + 1) + '.png)').join('\\n');
+            const gridEvents = [
+              {
+                eventId: 'mg-u4',
+                type: 'user.message',
+                ts: nowMs - 150000,
+                payload: { text: mkImgs(4), origin: 'user' },
+              },
+              {
+                eventId: 'mg-u6',
+                type: 'user.message',
+                ts: nowMs - 130000,
+                payload: { text: mkImgs(6), origin: 'user' },
+              },
+              {
+                eventId: 'mg-u8',
+                type: 'user.message',
+                ts: nowMs - 110000,
+                payload: { text: mkImgs(8), origin: 'user' },
+              },
+              {
+                eventId: 'mg-u9',
+                type: 'user.message',
+                ts: nowMs - 90000,
+                payload: { text: mkImgs(9), origin: 'user' },
+              },
+            ];
+            render(
+              h('div', { style: 'display:flex;flex-direction:column;gap:8px;padding:8px 12px;' },
+                h(ChatView, {
+                  events: gridEvents,
+                  loading: false,
+                  showToolCalls: false,
+                  sessionState: 'idle',
+                  sessionId: 'deck_cd_brain',
+                  sessions: [{ name: 'deck_cd_brain', label: 'Brain', activeModel: 'claude-opus-4-6' }],
+                  ws,
+                  workdir: '/repo',
+                  serverId: 'srv-mini',
+                  onPreviewFile: () => {},
+                  onCloudDocClick: () => {},
+                  onRemoteDesktopClick: () => {},
+                  onCollabJump: () => {},
+                })
+              ),
+              root
+            );
+          } else if (sceneId === '08c-server-icon-rail') {
+            render(
+              h('div', { style: 'display:flex;align-items:stretch;min-height:480px;padding:12px;gap:12px;' },
+                h(ServerIconBar, {
+                  servers: [
+                    { id: 'srv-mini', name: 'mini', status: 'online', lastHeartbeatAt: nowMs, daemonVersion: '0.1.56' },
+                    { id: 'srv-211', name: '211', status: 'offline', lastHeartbeatAt: nowMs - 3600000, daemonVersion: '0.1.55' },
+                    { id: 'srv-lab', name: 'lab', status: 'online', lastHeartbeatAt: nowMs, isSharedIn: true, daemonVersion: '0.1.56' },
+                  ],
+                  activeServerId: 'srv-mini',
+                  onSelectServer: () => {},
+                  workspaceAggregateActive: false,
+                  workspaceAggregateCount: 3,
+                  onSelectWorkspaceAggregate: () => {},
+                  onToggleSidebar: () => {},
+                  onDownloads: () => {},
+                  onSettings: () => {},
+                  onHome: () => {},
+                  isAdmin: true,
+                  onAdmin: () => {},
+                })
+              ),
+              root
+            );
+          } else if (sceneId === '17-modals-new-session-install') {
+            render(
+              h(NewSessionDialog, {
+                ws,
+                serverId: 'srv-mini',
+                onClose: () => {},
+                onSessionStarted: () => {},
+                isProviderConnected: () => true,
+              }),
+              root
+            );
           } else if (sceneId === '11-modals-downloads') {
             render(
               h(ClientDownloadsModal, { open: true, onClose: () => {} }),
@@ -1712,27 +1989,29 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               ),
               root
             );
-            setTimeout(() => {
-              ws.emit({
-                type: 'daemon.stats',
-                daemonVersion: '0.1.56',
-                cpu: 18.4,
-                memUsed: 4200 * 1024 * 1024,
-                memTotal: 16384 * 1024 * 1024,
-                load1: 1.12,
-                load5: 0.98,
-                load15: 0.85,
-                uptime: 172800,
-                disks: [
-                  { mount: '/Users', usedBytes: 142 * 1024 ** 3, totalBytes: 512 * 1024 ** 3, usedPercent: 27.7 },
-                  { mount: '/Volumes/Data', usedBytes: 860 * 1024 ** 3, totalBytes: 1024 * 1024 ** 3, usedPercent: 84.0 },
-                ],
-                directConnectivity: {
-                  availability: 'ready',
-                  capabilities: ['ice', 'quic'],
-                },
-              });
-            }, 15);
+            requestAnimationFrame(() => {
+              setTimeout(() => {
+                ws.emit({
+                  type: 'daemon.stats',
+                  daemonVersion: '0.1.56',
+                  cpu: 18.4,
+                  memUsed: 4200 * 1024 * 1024,
+                  memTotal: 16384 * 1024 * 1024,
+                  load1: 1.12,
+                  load5: 0.98,
+                  load15: 0.85,
+                  uptime: 172800,
+                  disks: [
+                    { mount: '/Users', usedBytes: 142 * 1024 ** 3, totalBytes: 512 * 1024 ** 3, usedPercent: 27.7 },
+                    { mount: '/Volumes/Data', usedBytes: 860 * 1024 ** 3, totalBytes: 1024 * 1024 ** 3, usedPercent: 84.0 },
+                  ],
+                  directConnectivity: {
+                    availability: 'ready',
+                    capabilities: ['ice', 'quic'],
+                  },
+                });
+              }, 30);
+            });
           } else if (sceneId === '09-peer-skills-supervision') {
             const scQuickData = {
               data: { history: [], sessionHistory: {}, commands: [], phrases: [] },
@@ -2102,6 +2381,8 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
     const sceneConfigs: Array<{ id: string; proVariants: boolean[]; isDarkStageOnly?: boolean }> = [
       { id: '01-dashboard-servers', proVariants: [false, true] },
       { id: '02-settings-downloads', proVariants: [false, true] },
+      { id: '02b-settings-voice-profile', proVariants: [false, true] },
+      { id: '02c-settings-security-devices', proVariants: [false, true] },
       { id: '03-repo-workspace', proVariants: [false, true] },
       { id: '04-controlled-nodes-menu', proVariants: [false, true] },
       { id: '05-global-task-mode', proVariants: [false, true] },
@@ -2109,12 +2390,16 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
       { id: '05c-supervision-console', proVariants: [false, true] },
       { id: '06a-cloud-docs', proVariants: [false, true] },
       { id: '06b-file-browser-diff', proVariants: [false, true] },
+      { id: '06c-file-editor', proVariants: [false, true] },
       { id: '07-chat-cards-ask', proVariants: [false, true] },
       { id: '07b-chat-cards-folds', proVariants: [false, true] },
       { id: '07d-chat-cards-folds-status', proVariants: [false, true] },
       { id: '07c-chat-cards-collab-brief', proVariants: [false, true] },
+      { id: '07e-chat-nondev-summary', proVariants: [false, true] },
+      { id: '07f-chat-multigrid-expanded', proVariants: [false, true] },
       { id: '08-subsession-daemon-settings', proVariants: [false, true] },
       { id: '08b-daemon-stats-modal', proVariants: [false, true] },
+      { id: '08c-server-icon-rail', proVariants: [false, true] },
       { id: '09-peer-skills-supervision', proVariants: [false, true] },
       { id: '09f-sidebar-pinned', proVariants: [false, true] },
       { id: '09i-agent-skills', proVariants: [false, true] },
@@ -2132,6 +2417,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
       { id: '15-modals-voice-overlay', proVariants: [false, true] },
       { id: '15b-voice-hold-hud', proVariants: [false, true] },
       { id: '16-modals-file-browser', proVariants: [false, true] },
+      { id: '17-modals-new-session-install', proVariants: [false, true] },
     ];
     for (const sc of sceneConfigs) {
       expect(sc.proVariants, `Scene ${sc.id} must cover both Regular (false) and Pro (true)`).toEqual([false, true]);
@@ -2168,6 +2454,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
 
     try {
       const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const prefOverrides = new Map<string, unknown>();
       await context.addInitScript(() => {
         Object.defineProperty(navigator, 'maxTouchPoints', { configurable: true, value: 5 });
         Object.defineProperty(navigator, 'permissions', {
@@ -2497,6 +2784,36 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
           });
           return;
         }
+        if (url.pathname === '/api/auth/passkey/credentials') {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              credentials: [
+                {
+                  id: 'pk-audit-1',
+                  deviceName: 'iPhone 16 Pro (Passkey)',
+                  createdAt: Date.now() - 86_400_000 * 7,
+                  lastUsedAt: Date.now() - 3_600_000,
+                },
+              ],
+            }),
+          });
+          return;
+        }
+        if (url.pathname.startsWith('/api/preferences/')) {
+          const key = decodeURIComponent(url.pathname.slice('/api/preferences/'.length));
+          if (route.request().method() === 'PUT') {
+            try {
+              const body = route.request().postDataJSON() as { value?: unknown };
+              prefOverrides.set(key, body?.value);
+            } catch {}
+            await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true }) });
+          } else {
+            await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ value: prefOverrides.get(key) ?? null }) });
+          }
+          return;
+        }
         await route.fulfill({
           status: 200,
           contentType: 'application/json',
@@ -2566,11 +2883,34 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
             if (chip && !document.querySelector('.task-pair-card-body')) chip.click();
           });
           await waitFrame();
+          await page.evaluate(() => {
+            for (const el of Array.from(document.querySelectorAll('.task-pair-brief-checklist-toggle')) as HTMLElement[]) {
+              const scope = el.closest('.task-pair-brief-card, .task-pair-card-body, .supervision-task-console') ?? el.parentElement;
+              if (!scope?.querySelector('.task-pair-brief-checklist-panel')) el.click();
+            }
+            for (const el of Array.from(document.querySelectorAll('.task-pair-brief-toggle')) as HTMLElement[]) {
+              const scope = el.closest('.task-pair-brief-card, .task-pair-card-body, .supervision-task-console') ?? el.parentElement;
+              if (!scope?.querySelector('.task-pair-brief-content:not(.task-pair-brief-checklist-panel)')) el.click();
+            }
+          });
+          await waitFrame();
+        } else if (sceneId === '07f-chat-multigrid-expanded') {
+          await page.evaluate(() => {
+            const overflowBtns = Array.from(document.querySelectorAll('.chat-user-media-overflow-btn')) as HTMLElement[];
+            const lastBtn = overflowBtns[overflowBtns.length - 1];
+            if (lastBtn) lastBtn.click();
+          });
+          await waitFrame();
+        } else if (sceneId === '17-modals-new-session-install') {
+          await page.evaluate(() => new Promise((r) => setTimeout(r, 60)));
+          await waitFrame();
         } else if (sceneId === '08b-daemon-stats-modal') {
+          await page.waitForSelector('.daemon-stats-trigger', { state: 'visible', timeout: 5000 });
           await page.evaluate(() => {
             const trig = document.querySelector('.daemon-stats-trigger') as HTMLElement | null;
             if (trig && !document.querySelector('.daemon-details-panel')) trig.click();
           });
+          await page.waitForSelector('.daemon-details-panel', { state: 'visible', timeout: 5000 });
           await waitFrame();
         } else if (sceneId === '09-peer-skills-supervision') {
           await page.evaluate(() => {
@@ -2933,9 +3273,24 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
             const explicitDarkSnap = await collectDomSnapshot();
             expect(explicitDarkSnap.signature, `[${sc.id}/${vp.key}/pro=${pro}] explicit dark leaked styles-light.css`).toEqual(trueDarkBaseline.signature);
             expect(explicitDarkSnap.contrastIssues, `[${sc.id}/${vp.key}/pro=${pro}] explicit dark contrast drifted`).toEqual(trueDarkBaseline.contrastIssues);
-            const darkShotPath = `/tmp/dark-verify-${sc.id}-${vp.key}${pro ? '-pro' : ''}.png`;
+            const darkShotPath = `/tmp/dark-final-audit-${sc.id}-${vp.key}${pro ? '-pro' : ''}.png`;
             await page.screenshot({ path: darkShotPath, fullPage: true });
             screenshotIndex.push({ scene: sc.id, mode: `dark-${vp.key}`, pro, path: darkShotPath });
+            if (sc.id === '07c-chat-cards-collab-brief') {
+              const darkRetryBtn = await page.evaluate(() => {
+                const btn = document.querySelector('.task-pair-card-decision-error button') as HTMLElement | null;
+                if (!btn) return null;
+                const st = getComputedStyle(btn);
+                return { bg: st.backgroundColor, fg: st.color };
+              });
+              expect(darkRetryBtn, `[07c/${vp.key}/pro=${pro}] Missing .task-pair-card-decision-error button`).not.toBeNull();
+              const bgMatch = darkRetryBtn!.bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+              expect(bgMatch, `[07c/${vp.key}/pro=${pro}] Unparseable dark retry button bg: ${darkRetryBtn!.bg}`).not.toBeNull();
+              expect(
+                rgbLuminance([Number(bgMatch![1]), Number(bgMatch![2]), Number(bgMatch![3])]),
+                `[07c/${vp.key}/pro=${pro}] Dark retry button leaked light bg: ${darkRetryBtn!.bg}`,
+              ).toBeLessThan(0.2);
+            }
 
             // 3. UNSET data-theme in dark OS (#imcodes-light-css enabled) -> parity + dark contrast non-regression
             await page.evaluate(() => {
@@ -2953,7 +3308,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
             });
             await waitFrame();
             const lightSnap = await collectDomSnapshot();
-            const lightShotPath = `/tmp/light-verify-${sc.id}-${vp.key}${pro ? '-pro' : ''}.png`;
+            const lightShotPath = `/tmp/light-final-audit-${sc.id}-${vp.key}${pro ? '-pro' : ''}.png`;
             const lightShotBuf = await page.screenshot({ path: lightShotPath, fullPage: true });
             screenshotIndex.push({ scene: sc.id, mode: `light-${vp.key}`, pro, path: lightShotPath });
             const png = decodePngPixels(lightShotBuf);
@@ -3094,8 +3449,67 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
             }
 
             if (sc.id === '07c-chat-cards-collab-brief') {
-              const vis07c = await assertTargetsVisiblyRendered(['.chat-collab-card', '.task-pair-event-card', '.task-pair-card-body']);
-              expect(vis07c.every((r) => r.ok), `[07c/${vp.key}] Collab/TaskPair targets occluded or offscreen: ${JSON.stringify(vis07c)}`).toBe(true);
+              const vis07c = await assertTargetsVisiblyRendered([
+                '.chat-collab-card',
+                '.task-pair-event-card',
+                '.task-pair-card-body',
+                '.task-pair-event-card .task-pair-brief-checklist-panel',
+                '.task-pair-event-card .task-pair-brief-content:not(.task-pair-brief-checklist-panel)',
+                '.task-pair-brief-checklist-panel',
+                '.task-pair-brief-content:not(.task-pair-brief-checklist-panel)',
+              ]);
+              expect(vis07c.every((r) => r.ok), `[07c/${vp.key}] Collab/TaskPair/Checklist/Brief targets occluded or offscreen: ${JSON.stringify(vis07c)}`).toBe(true);
+            }
+
+            if (sc.id === '07e-chat-nondev-summary') {
+              const vis07e = await assertTargetsVisiblyRendered([
+                '[data-testid="chat-tool-nondev-summary"]',
+                '[data-testid="nondev-mode-toggle"]',
+              ]);
+              expect(vis07e.every((r) => r.ok), `[07e/${vp.key}] Non-dev tool summary or toggle missing/occluded: ${JSON.stringify(vis07e)}`).toBe(true);
+              const nonDevChecks = await page.evaluate(() => {
+                const chip = document.querySelector('[data-testid="chat-tool-nondev-summary"]');
+                const hasError = chip?.classList.contains('has-error') ?? false;
+                const lastInput = chip?.querySelector('.chat-tool-activity-last-input')?.textContent?.trim() || '';
+                const hasChevron = Boolean(chip?.querySelector('.chat-tool-activity-chevron'));
+                const hasDetails = Boolean(document.querySelector('.chat-tool-activity-details'));
+                return { hasError, lastInput, hasChevron, hasDetails };
+              });
+              expect(nonDevChecks.hasError, `[07e/${vp.key}] Expected has-error on non-dev summary`).toBe(true);
+              expect(nonDevChecks.lastInput, `[07e/${vp.key}] Expected search pattern styles-light on non-dev summary`).toBe('styles-light');
+              expect(nonDevChecks.hasChevron, `[07e/${vp.key}] Non-dev summary must have no chevron`).toBe(false);
+              expect(nonDevChecks.hasDetails, `[07e/${vp.key}] Non-dev summary must stay collapsed`).toBe(false);
+            }
+
+            if (sc.id === '07f-chat-multigrid-expanded') {
+              const gridStats = await page.evaluate(() => ({
+                paneCount: document.querySelectorAll('.chat-user-media-pane').length,
+                expandedCount: document.querySelectorAll('.chat-user-media-pane.is-expanded').length,
+                overflowBtnCount: document.querySelectorAll('.chat-user-media-overflow-btn').length,
+              }));
+              expect(gridStats.paneCount, `[07f/${vp.key}] Expected 4/6/8/9 image panes`).toBeGreaterThanOrEqual(4);
+              expect(gridStats.expandedCount, `[07f/${vp.key}] Expected 9-image pane expanded`).toBe(1);
+              expect(gridStats.overflowBtnCount, `[07f/${vp.key}] Expected overflow toggle on 9-image grid`).toBe(1);
+            }
+
+            if (sc.id === '17-modals-new-session-install') {
+              const sels17 = vp.mobile
+                ? ['.session-launch-dialog']
+                : [
+                    '.session-launch-dialog',
+                    '.session-agent-card-row.has-install',
+                    '[data-testid="session-agent-install-codex-sdk"]',
+                    '[data-testid="session-agent-install-progress-qoder-sdk"]',
+                    '[data-testid="session-agent-install-copilot-sdk"].is-retry',
+                  ];
+              const vis17 = await assertTargetsVisiblyRendered(sels17);
+              expect(vis17.every((r) => r.ok), `[17/${vp.key}] AgentInstallControl states missing or occluded: ${JSON.stringify(vis17)}`).toBe(true);
+              const dom17 = await page.evaluate(() => ({
+                installBtn: Boolean(document.querySelector('[data-testid="session-agent-install-codex-sdk"]')),
+                progressBar: Boolean(document.querySelector('[data-testid="session-agent-install-progress-qoder-sdk"]')),
+                retryBtn: Boolean(document.querySelector('[data-testid="session-agent-install-copilot-sdk"].is-retry')),
+              }));
+              expect(dom17.installBtn && dom17.progressBar && dom17.retryBtn, `[17/${vp.key}] Missing install control DOM states: ${JSON.stringify(dom17)}`).toBe(true);
             }
 
             if (sc.id === '08-subsession-daemon-settings') {

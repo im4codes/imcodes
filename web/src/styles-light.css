@@ -1447,13 +1447,15 @@ html[data-theme="light"] .chat-attachment-row.chat-path-actions-badge .chat-atta
   color: #075985;
 }
 
-html[data-theme="light"] .chat-user-media-overflow-btn {
+html[data-theme="light"] .chat-user-media-overflow-btn,
+html[data-theme="light"] .chat-user.chat-user-origin-user .chat-user-media-overflow-btn {
   background: #f8fafc;
   border-color: rgba(2, 132, 199, 0.34);
   color: #0369a1;
 }
 
-html[data-theme="light"] .chat-user-media-overflow-btn:hover {
+html[data-theme="light"] .chat-user-media-overflow-btn:hover,
+html[data-theme="light"] .chat-user.chat-user-origin-user .chat-user-media-overflow-btn:hover {
   background: #e0f2fe;
   border-color: rgba(2, 132, 199, 0.55);
   color: #075985;
@@ -1957,6 +1959,7 @@ html[data-theme="light"] .task-pair-split-btn,
 html[data-theme="light"] .task-pair-card-collapse-bottom,
 html[data-theme="light"] .task-pair-brief-collapse-bottom,
 html[data-theme="light"] .task-pair-card .task-pair-brief-collapse-bottom,
+html[data-theme="light"] .task-pair-card-decision-error button,
 html[data-theme="light"] .task-pair-decision button,
 html[data-theme="light"] .task-pair-close-keep-btn {
   background: #f8fafc;
@@ -2320,6 +2323,22 @@ html[data-theme="light"] .session-usage-tokens,
 html[data-theme="light"] .session-usage-cost,
 html[data-theme="light"] .session-live-status-text {
   color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .session-live-status-inline {
+  color: #475569;
+}
+
+html[data-theme="light"] .session-live-status-inline.idle .session-live-status-emoji.sleep {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .session-usage-weekly-authorize {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .session-usage-weekly-authorize:hover {
+  color: #075985;
 }
 
 html[data-theme="light"] .session-usage-panel {
@@ -6114,6 +6133,14 @@ html[data-theme="light"] .settings-btn-primary {
   background: #0369a1;
   border-color: #0369a1;
   color: #ffffff;
+}
+
+html[data-theme="light"] .settings-legal-link {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .settings-legal-link:hover {
+  color: var(--light-text);
 }
 
 html[data-theme="light"] .settings-input {
@@ -10213,6 +10240,7 @@ html[data-theme="light"] .qp-toolbar-btn-primary:disabled,
 html[data-theme="light"] .reset-credits-auth-btn:disabled,
 html[data-theme="light"] .voice-overlay-send:disabled,
 html[data-theme="light"] .capability-button-primary:disabled,
+html[data-theme="light"] .settings-btn-primary:disabled,
 html[data-theme="light"] .cron-btn--primary:disabled {
   opacity: 1 !important;
   background: #e2e8f0 !important;

@@ -3638,4 +3638,20 @@ describe('styles.css regression contracts', () => {
     expect(forbiddenAtRules).toEqual([]);
     expect(unscoped).toEqual([]);
   });
+
+  it('styles task-pair decision error retry button and light-mode disabled settings primary buttons with high contrast', () => {
+    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
+    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8');
+    const settingsTsx = readFileSync(resolve(__dirname, '../src/pages/SettingsPage.tsx'), 'utf8');
+
+    expect(css).toContain('.task-pair-card-decision-error button,');
+    expect(css).toContain('.settings-btn-primary:disabled');
+    expect(lightCss).toContain('html[data-theme="light"] .task-pair-card-decision-error button,');
+    expect(lightCss).toContain('html[data-theme="light"] .settings-btn-primary:disabled,');
+    expect(lightCss).toContain('html[data-theme="light"] .settings-legal-link');
+    expect(lightCss).toContain('html[data-theme="light"] .session-usage-weekly-authorize');
+    expect(lightCss).toContain('html[data-theme="light"] .session-live-status-inline');
+    expect(lightCss).toContain('html[data-theme="light"] .chat-user.chat-user-origin-user .chat-user-media-overflow-btn');
+    expect(settingsTsx).not.toMatch(/class="settings-btn-primary settings-submit-btn"\s+style=\{\{\s*opacity:/);
+  });
 });
