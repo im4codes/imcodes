@@ -1,4 +1,5 @@
 import { findTaggedAttachmentCloseParen } from './tagged-attachment.js';
+import { AGENT_SKILL_REFERENCE_MARKER, splitTextByAgentSkillReferences } from '@shared/agent-skill-references.js';
 
 export interface SplitLeadingUserQuotesResult {
   /** Leading quoted blocks with outer `> ` markers stripped, or empty when not split. */
@@ -122,7 +123,13 @@ export function extractQuoteSummaryLine(quotes: readonly string[]): string {
   for (const quote of quotes) {
     for (const rawLine of quote.split('\n')) {
       const cleaned = rawLine.replace(/^(?:>\s*)+/, '').replace(/\s+/g, ' ').trim();
-      if (cleaned) return cleaned;
+      if (!cleaned) continue;
+      if (!cleaned.includes(AGENT_SKILL_REFERENCE_MARKER)) return cleaned;
+      return splitTextByAgentSkillReferences(cleaned)
+        .map((seg) => (seg.type === 'skill' && seg.name ? seg.name : seg.value))
+        .join('')
+        .replace(/\s+/g, ' ')
+        .trim();
     }
   }
   return '';

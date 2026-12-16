@@ -20,6 +20,19 @@ export interface AgentSkillReference {
   source?: string;
 }
 
+export interface AgentSkillTextSegment {
+  type: 'text' | 'skill';
+  value: string;
+  start: number;
+  end: number;
+  name?: string;
+  source?: string;
+}
+
+export type AgentSkillReferenceScanResult =
+  | { matched: true; end: number; name: string; source?: string; nextScanFrom: number }
+  | { matched: false; nextScanFrom: number };
+
 /**
  * Whether a listed skill is a direct payload of one of the supported skill
  * roots. Registry builders intentionally recurse so that runtime resolution
@@ -130,6 +143,97 @@ export function parseAgentSkillMarkers(text: string): string[] {
     found.push(body);
   }
   return found;
+}
+
+/**
+ * Scan one `$$(<name>)` or `$$(<name>@<source>)` skill reference starting at `start`
+ * in strict bounded linear time. Returns `matched: false` with a monotonic
+ * `nextScanFrom` cursor when no valid marker matches.
+ */
+export function scanAgentSkillReferenceAt(text: string, start: number): AgentSkillReferenceScanResult {
+  if (!text.startsWith(AGENT_SKILL_REFERENCE_MARKER, start)) {
+    return { matched: false, nextScanFrom: Math.min(text.length, start + 1) };
+  }
+  const bodyStart = start + AGENT_SKILL_REFERENCE_MARKER.length;
+  const scanEnd = Math.min(text.length, bodyStart + AGENT_SKILL_REFERENCE_MAX_CHARS + 1);
+  for (let i = bodyStart; i < scanEnd; i += 1) {
+    const ch = text[i]!;
+    if (ch === ')') {
+      const parsed = parseAgentSkillReference(text.slice(bodyStart, i));
+      if (!parsed) {
+        return { matched: false, nextScanFrom: i + 1 };
+      }
+      return {
+        matched: true,
+        end: i + 1,
+        name: parsed.name,
+        ...(parsed.source ? { source: parsed.source } : {}),
+        nextScanFrom: i + 1,
+      };
+    }
+    if (ch === '(') {
+      const markerRestart = i - (AGENT_SKILL_REFERENCE_MARKER.length - 1);
+      if (markerRestart >= bodyStart && text.startsWith(AGENT_SKILL_REFERENCE_MARKER, markerRestart)) {
+        return { matched: false, nextScanFrom: markerRestart };
+      }
+      return { matched: false, nextScanFrom: i + 1 };
+    }
+    if (ch === '\r' || ch === '\n') {
+      return { matched: false, nextScanFrom: i + 1 };
+    }
+  }
+  if (scanEnd === text.length) {
+    return { matched: false, nextScanFrom: text.length };
+  }
+  return {
+    matched: false,
+    nextScanFrom: Math.max(bodyStart, scanEnd - (AGENT_SKILL_REFERENCE_MARKER.length - 1)),
+  };
+}
+
+/**
+ * Split text by valid `$$(<name>)` / `$$(<name>@<source>)` skill markers in
+ * strict O(n) linear time while leaving malformed/unclosed/oversized text untouched.
+ */
+export function splitTextByAgentSkillReferences(text: string): AgentSkillTextSegment[] {
+  if (!text) return [];
+  if (!text.includes(AGENT_SKILL_REFERENCE_MARKER)) {
+    return [{ type: 'text', value: text, start: 0, end: text.length }];
+  }
+
+  const segments: AgentSkillTextSegment[] = [];
+  let lastEmit = 0;
+  let scanFrom = 0;
+
+  while (scanFrom < text.length) {
+    const start = text.indexOf(AGENT_SKILL_REFERENCE_MARKER, scanFrom);
+    if (start === -1) break;
+
+    const match = scanAgentSkillReferenceAt(text, start);
+    if (!match.matched) {
+      scanFrom = match.nextScanFrom;
+      continue;
+    }
+
+    if (start > lastEmit) {
+      segments.push({ type: 'text', value: text.slice(lastEmit, start), start: lastEmit, end: start });
+    }
+    segments.push({
+      type: 'skill',
+      value: text.slice(start, match.end),
+      start,
+      end: match.end,
+      name: match.name,
+      ...(match.source ? { source: match.source } : {}),
+    });
+    lastEmit = match.end;
+    scanFrom = match.end;
+  }
+
+  if (lastEmit < text.length) {
+    segments.push({ type: 'text', value: text.slice(lastEmit), start: lastEmit, end: text.length });
+  }
+  return segments;
 }
 
 /** Resolve a marker without silently choosing between same-name sources. */

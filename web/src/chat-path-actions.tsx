@@ -24,6 +24,10 @@ import {
   formatMachineComposerReference,
   splitTextByRemoteDesktopAndMachineReferences,
 } from '@shared/machine-reference.js';
+import {
+  AGENT_SKILL_REFERENCE_MARKER,
+  splitTextByAgentSkillReferences,
+} from '@shared/agent-skill-references.js';
 import { splitTextByHttpUrls } from './link-detection.js';
 import { formatCopyReference } from './util/dom-to-text.js';
 import {
@@ -495,10 +499,100 @@ export function renderRemoteDesktopAction(options: ChatRemoteDesktopActionOption
   return <ChatRemoteDesktopActions key={key} {...rest} />;
 }
 
+/** Bespoke 24x24 wireframe icon representing an AI agent skill. */
+export function SkillSparkIcon({ class: className }: { class?: string }): h.JSX.Element {
+  return (
+    <svg
+      class={className}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.85"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2Z" />
+      <path d="M19 3.5v3" />
+      <path d="M17.5 5h3" />
+      <path d="M5.5 16.5v3" />
+      <path d="M4 18h3" />
+    </svg>
+  );
+}
+
+export interface ChatSkillActionLabels {
+  copy?: string;
+  copied?: string;
+}
+
+export interface ChatAgentSkillActionOptions {
+  key?: string | number;
+  name: string;
+  source?: string;
+  raw?: string;
+  labels?: ChatSkillActionLabels;
+}
+
+function ChatAgentSkillChip({
+  name,
+  source,
+  raw,
+  labels,
+}: ChatAgentSkillActionOptions): h.JSX.Element {
+  const [copied, setCopied] = useState(false);
+  const copiedTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+  }, []);
+
+  const rawMarker = raw ?? `${AGENT_SKILL_REFERENCE_MARKER}${name}${source ? `@${source}` : ''})`;
+  const copyLabel = labels?.copy ?? 'Copy';
+  const copiedLabel = labels?.copied ?? 'Copied!';
+  const tooltip = source ? `${name} (${source})` : name;
+
+  const handleCopy = (e: Event) => {
+    e.stopPropagation();
+    copyToClipboard(rawMarker, () => {
+      setCopied(true);
+      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = null;
+        setCopied(false);
+      }, 2000);
+    });
+  };
+
+  return (
+    <button
+      type="button"
+      class={`chat-skill-chip${copied ? ' is-copied' : ''}`}
+      data-testid="chat-skill-chip"
+      data-skill-name={name}
+      data-skill-source={source}
+      data-copy-text={rawMarker}
+      title={copied ? copiedLabel : `${tooltip} — ${copyLabel}`}
+      aria-label={copied ? copiedLabel : tooltip}
+      onClick={handleCopy}
+    >
+      <SkillSparkIcon class="chat-skill-chip-icon" />
+      <span class="chat-skill-chip-label">{name}</span>
+    </button>
+  );
+}
+
+/** Render a skill reference pill for `$$(<name>)` / `$$(<name>@<source>)` markers. */
+export function renderAgentSkillAction(options: ChatAgentSkillActionOptions): h.JSX.Element {
+  const { key, ...rest } = options;
+  return <ChatAgentSkillChip key={key} {...rest} />;
+}
+
 /**
  * Split plain text by Cloud Doc quote tags, Remote Desktop citation tags,
- * HTTP(S) URLs, `cdoc_...` IDs, and filenames paired with `cdoc_...`,
- * delegating only remaining non-URL text chunks to `renderPlainText` for local path detection.
+ * agent skill markers (`$$(...)`), HTTP(S) URLs, `cdoc_...` IDs, and filenames
+ * paired with `cdoc_...`, delegating only remaining non-URL text chunks to
+ * `renderPlainText` for local path detection.
  */
 export function splitTextWithCloudDocsAndUrls(
   text: string,
@@ -507,6 +601,8 @@ export function splitTextWithCloudDocsAndUrls(
     onRemoteDesktopClick?: (targetId: string) => void;
     onRemoteDesktopQuote?: (text: string) => void;
     remoteDesktopLabels?: ChatRemoteDesktopActionLabels;
+    skillLabels?: ChatSkillActionLabels;
+    disableSkillChips?: boolean;
     onUrlClick?: (url: string) => void;
     onOpenLocalWebPreview?: ChatLocalWebPreviewOpenHandler;
     omitEmptyFallback?: boolean;
@@ -540,34 +636,52 @@ export function splitTextWithCloudDocsAndUrls(
         continue;
       }
 
-      for (const urlChunk of splitTextByHttpUrls(rdSeg.value)) {
-        const urlBase = rdBase + urlChunk.start;
-        if (urlChunk.type === 'url') {
-          parts.push(
-            <ChatLoopbackLink
-              key={`u${urlBase}`}
-              href={urlChunk.href ?? urlChunk.value}
-              onOpenLocalWebPreview={options.onOpenLocalWebPreview}
-              onUrlClick={options.onUrlClick}
-            >
-              {urlChunk.value}
-            </ChatLoopbackLink>,
-          );
+      const skillSegments = options.disableSkillChips
+        ? [{ type: 'text' as const, value: rdSeg.value, start: 0, end: rdSeg.value.length }]
+        : splitTextByAgentSkillReferences(rdSeg.value);
+
+      for (const skillSeg of skillSegments) {
+        const skillBase = rdBase + skillSeg.start;
+        if (skillSeg.type === 'skill' && skillSeg.name) {
+          parts.push(renderAgentSkillAction({
+            key: `sk${skillBase}`,
+            name: skillSeg.name,
+            source: skillSeg.source,
+            raw: skillSeg.value,
+            labels: options.skillLabels ?? options.remoteDesktopLabels,
+          }));
           continue;
         }
 
-        for (const idSeg of splitPlainTextByCloudDocIds(urlChunk.value)) {
-          const segBase = urlBase + idSeg.start;
-          if (idSeg.type === 'cloud_doc' && idSeg.docId) {
-            parts.push(renderCloudDocAction({
-              key: `cd${segBase}`,
-              docId: idSeg.docId,
-              content: idSeg.label ?? idSeg.value,
-              kind: idSeg.kind ?? 'id',
-              onCloudDocClick: options.onCloudDocClick,
-            }));
-          } else {
-            parts.push(...options.renderPlainText(idSeg.value, segBase));
+        for (const urlChunk of splitTextByHttpUrls(skillSeg.value)) {
+          const urlBase = skillBase + urlChunk.start;
+          if (urlChunk.type === 'url') {
+            parts.push(
+              <ChatLoopbackLink
+                key={`u${urlBase}`}
+                href={urlChunk.href ?? urlChunk.value}
+                onOpenLocalWebPreview={options.onOpenLocalWebPreview}
+                onUrlClick={options.onUrlClick}
+              >
+                {urlChunk.value}
+              </ChatLoopbackLink>,
+            );
+            continue;
+          }
+
+          for (const idSeg of splitPlainTextByCloudDocIds(urlChunk.value)) {
+            const segBase = urlBase + idSeg.start;
+            if (idSeg.type === 'cloud_doc' && idSeg.docId) {
+              parts.push(renderCloudDocAction({
+                key: `cd${segBase}`,
+                docId: idSeg.docId,
+                content: idSeg.label ?? idSeg.value,
+                kind: idSeg.kind ?? 'id',
+                onCloudDocClick: options.onCloudDocClick,
+              }));
+            } else {
+              parts.push(...options.renderPlainText(idSeg.value, segBase));
+            }
           }
         }
       }

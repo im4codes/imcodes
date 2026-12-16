@@ -92,6 +92,16 @@ describe('styles.css regression contracts', () => {
     expect(css).toMatch(/\.chat-remote-desktop-chip\.is-offline,\s*\.chat-remote-desktop-chip\.is-unknown\s*\{[^}]*background:\s*rgba\(148, 163, 184, 0\.14\)/);
   });
 
+  it('styles .chat-skill-chip consistently in dark and light themes with wrapping support', () => {
+    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8');
+    const skillChip = css.match(/\.chat-skill-chip\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(skillChip).toContain('display: inline-flex');
+    expect(skillChip).toContain('max-width: 100%');
+    expect(skillChip).toContain('rgba(139, 92, 246, 0.18)');
+    expect(css).toMatch(/\.chat-skill-chip-label\s*\{[^}]*overflow-wrap:\s*anywhere/);
+    expect(lightCss).toMatch(/html\[data-theme="light"\] \.chat-view:not\(\.chat-view-preview\) \.chat-skill-chip,\s*html\[data-theme="light"\] \.chat-skill-chip\s*\{[^}]*background-color:\s*#f5f3ff/);
+  });
+
   it('fits the folded section across the mobile grid and gives its active desktop toggle a visible border', () => {
     expect(css).toMatch(/\.server-folded-toggle-wide\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/);
     const foldedMenu = css.match(/\.mobile-server-menu-folded\s*\{[^}]*\}/)?.[0] ?? '';

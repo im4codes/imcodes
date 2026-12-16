@@ -5,6 +5,7 @@ import {
   chatPathHasFileExtension,
   extractChatFileReferences,
   findChatFileReferencesInText,
+  findNonLocalReferenceRanges,
   isBareWebDomain,
   isKnownBareFilename,
   isLikelyDomainPath,
@@ -280,5 +281,20 @@ describe('shared/chat-local-path domain, version, and file filtering', () => {
       '/opt/app/example.com/config.json',
     ]);
     expect(resolveDelimitedChatFileReference('/usr/bin/curl https://example.com/report.pdf', { allowSpaces: true })).toBeNull();
+  });
+
+  it('masks agent skill markers so skill:// URIs and source paths never become local file references', () => {
+    const line = '$$(remote-host-tools@skill://user_default/remote-host-tools) and $$(docs@team/guide.md) check ./real.ts';
+    const ranges = findNonLocalReferenceRanges(line);
+    expect(ranges).toEqual([
+      [0, '$$(remote-host-tools@skill://user_default/remote-host-tools)'.length],
+      [
+        '$$(remote-host-tools@skill://user_default/remote-host-tools) and '.length,
+        '$$(remote-host-tools@skill://user_default/remote-host-tools) and $$(docs@team/guide.md)'.length,
+      ],
+    ]);
+    expect(findChatFileReferencesInText(line).map((m) => m.path)).toEqual(['./real.ts']);
+    expect(extractChatFileReferences(line)).toEqual(['./real.ts']);
+    expect(resolveDelimitedChatFileReference('$$(docs@team/guide.md)')).toBeNull();
   });
 });

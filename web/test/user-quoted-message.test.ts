@@ -147,5 +147,6 @@ describe('extractQuoteSummaryLine', () => {
     expect(extractQuoteSummaryLine(['\n  \n>   nested   summary  line\nsecond line'])).toBe('nested summary line');
     expect(extractQuoteSummaryLine(['', 'first non-empty\nnext'])).toBe('first non-empty');
     expect(extractQuoteSummaryLine(['   \n\t'])).toBe('');
+    expect(extractQuoteSummaryLine(['> $$(remote-host-tools@skill://user_default/remote-host-tools) check'])).toBe('remote-host-tools check');
   });
 });

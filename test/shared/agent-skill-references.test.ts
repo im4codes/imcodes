@@ -16,6 +16,8 @@ import {
   parseAgentSkillReference,
   parseAgentSkillSearchQuery,
   resolveAgentSkillReference,
+  scanAgentSkillReferenceAt,
+  splitTextByAgentSkillReferences,
 } from '../../shared/agent-skill-references.js';
 
 describe('agent skill reference markers', () => {
@@ -300,5 +302,89 @@ describe('agent skill reference markers', () => {
     ]);
     // Winning object preserves exact identity without borrowing source from losing copy
     expect(deduped.find((s) => s.name === 'locked')?.source).toBeUndefined();
+  });
+
+  it('splits text by valid skill markers in O(n) while ignoring malformed, nested, or oversized openers', () => {
+    expect(splitTextByAgentSkillReferences('')).toEqual([]);
+    expect(splitTextByAgentSkillReferences('plain text without skills')).toEqual([
+      { type: 'text', value: 'plain text without skills', start: 0, end: 25 },
+    ]);
+
+    expect(
+      splitTextByAgentSkillReferences(
+        '$$(remote-host-tools@skill://user_default/remote-host-tools) check $$(docx) and $$(custom@project:custom)',
+      ),
+    ).toEqual([
+      {
+        type: 'skill',
+        value: '$$(remote-host-tools@skill://user_default/remote-host-tools)',
+        start: 0,
+        end: 60,
+        name: 'remote-host-tools',
+        source: 'skill://user_default/remote-host-tools',
+      },
+      { type: 'text', value: ' check ', start: 60, end: 67 },
+      { type: 'skill', value: '$$(docx)', start: 67, end: 75, name: 'docx' },
+      { type: 'text', value: ' and ', start: 75, end: 80 },
+      {
+        type: 'skill',
+        value: '$$(custom@project:custom)',
+        start: 80,
+        end: 105,
+        name: 'custom',
+        source: 'project:custom',
+      },
+    ]);
+
+    // Unclosed, nested parens, newlines, invalid names, and >300-char bodies stay plain text
+    // while still picking up valid subsequent markers (including overlapping $$(foo$$(bar))).
+    const oversizedNoClose = `$$(${'a'.repeat(305)} $$(docx)`;
+    expect(splitTextByAgentSkillReferences(oversizedNoClose)).toEqual([
+      { type: 'text', value: `$$(${'a'.repeat(305)} `, start: 0, end: 309 },
+      { type: 'skill', value: '$$(docx)', start: 309, end: 317, name: 'docx' },
+    ]);
+
+    expect(splitTextByAgentSkillReferences('$$(foo$$(docx))')).toEqual([
+      { type: 'text', value: '$$(foo', start: 0, end: 6 },
+      { type: 'skill', value: '$$(docx)', start: 6, end: 14, name: 'docx' },
+      { type: 'text', value: ')', start: 14, end: 15 },
+    ]);
+
+    const boundaryValid = `$$(writer@${'b'.repeat(300 - 'writer@'.length)})`;
+    expect(splitTextByAgentSkillReferences(boundaryValid)).toEqual([
+      {
+        type: 'skill',
+        value: boundaryValid,
+        start: 0,
+        end: boundaryValid.length,
+        name: 'writer',
+        source: 'b'.repeat(300 - 'writer@'.length),
+      },
+    ]);
+
+    const boundaryOversized = `$$(writer@${'b'.repeat(301 - 'writer@'.length)})`;
+    expect(splitTextByAgentSkillReferences(boundaryOversized)).toEqual([
+      { type: 'text', value: boundaryOversized, start: 0, end: boundaryOversized.length },
+    ]);
+
+    for (const malformed of [
+      '$$(unclosed',
+      '$$(foo(bar))',
+      '$$(UPPERCASE)',
+      '$$(a\nb)',
+      '$$()',
+    ]) {
+      expect(splitTextByAgentSkillReferences(malformed)).toEqual([
+        { type: 'text', value: malformed, start: 0, end: malformed.length },
+      ]);
+    }
+
+    // Boundary overlap when $$( starts near the 300-char cutoff
+    const overlapAtCutoff = `$$(${'a'.repeat(299)}$$(docx)`;
+    expect(splitTextByAgentSkillReferences(overlapAtCutoff)).toEqual([
+      { type: 'text', value: `$$(${'a'.repeat(299)}`, start: 0, end: 302 },
+      { type: 'skill', value: '$$(docx)', start: 302, end: 310, name: 'docx' },
+    ]);
+    expect(scanAgentSkillReferenceAt('x $$(docx)', 0).matched).toBe(false);
   });
 });

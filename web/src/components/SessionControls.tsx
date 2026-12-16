@@ -88,6 +88,7 @@ import {
   type VoiceNotepadSendRequest,
 } from '../voice-notepad.js';
 import { AtPicker } from './AtPicker.js';
+import { SkillSparkIcon } from '../chat-path-actions.js';
 import { listAgentSkills } from '../api/agent-skills.js';
 import type { AgentSkillEntry } from '@shared/agent-skills.js';
 import {
@@ -2114,29 +2115,6 @@ function mergeMountedSkillMarkers(
   if (pendingMarkers.length === 0) return baseText;
   const skillRefs = pendingMarkers.join(' ');
   return baseText ? `${skillRefs} ${baseText}` : skillRefs;
-}
-
-/** Bespoke 24x24 wireframe icon representing an AI agent skill. */
-function SkillSparkIcon({ class: className }: { class?: string }) {
-  return (
-    <svg
-      class={className}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      stroke-width="1.85"
-      stroke-linecap="round"
-      stroke-linejoin="round"
-      aria-hidden="true"
-      focusable="false"
-    >
-      <path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2Z" />
-      <path d="M19 3.5v3" />
-      <path d="M17.5 5h3" />
-      <path d="M5.5 16.5v3" />
-      <path d="M4 18h3" />
-    </svg>
-  );
 }
 
 /** Compact wireframe icon for Quick Peer Audit menu entries. */

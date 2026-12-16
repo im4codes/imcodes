@@ -2017,4 +2017,49 @@ describe('inline emStrong/del scan budget', () => {
     expect(container.querySelectorAll('.chat-math-block .katex-display').length).toBe(1);
     expect(container.querySelector('pre code')?.textContent).toContain('ignored');
   });
+
+  it('renders inline $$(...) skill markers as .chat-skill-chip while preserving inline code, fenced code, escaped text, malformed markers, and LaTeX math', () => {
+    const md = [
+      'Use $$(remote-host-tools@skill://user_default/remote-host-tools) and $$(docx) beside $$x^2$$.',
+      '',
+      'Inline code `$$(remote-host-tools)` and escaped \\$$(docx) stay literal.',
+      '',
+      'Malformed $$(unclosed stays literal.',
+      '',
+      'Nested $$(foo(bar)) stays literal.',
+      '',
+      '```text',
+      '$$(remote-host-tools@skill://user_default/remote-host-tools)',
+      '```',
+      '',
+      '| Skill | Note |',
+      '| --- | --- |',
+      '| $$(wecomcli-doc@WeComTeam/wecom-cli) | ok |',
+    ].join('\n');
+
+    const { container } = render(<ChatMarkdown text={md} />);
+    const chips = Array.from(container.querySelectorAll('.chat-skill-chip'));
+    expect(chips.map((el) => el.textContent?.trim())).toEqual([
+      'remote-host-tools',
+      'docx',
+      'wecomcli-doc',
+    ]);
+    expect(chips[0]?.getAttribute('data-skill-source')).toBe('skill://user_default/remote-host-tools');
+    expect(chips[0]?.getAttribute('data-copy-text')).toBe('$$(remote-host-tools@skill://user_default/remote-host-tools)');
+    expect(chips[1]?.getAttribute('data-skill-source')).toBeNull();
+    expect(chips[2]?.getAttribute('data-skill-source')).toBe('WeComTeam/wecom-cli');
+
+    // Inline code and fenced code must stay untouched as code
+    expect(container.querySelector('p code.chat-inline-code')?.textContent).toBe('$$(remote-host-tools)');
+    expect(container.querySelector('pre code')?.textContent).toContain('$$(remote-host-tools@skill://user_default/remote-host-tools)');
+    expect(container.querySelectorAll('pre code .chat-skill-chip')).toHaveLength(0);
+    expect(container.querySelectorAll('p code .chat-skill-chip')).toHaveLength(0);
+
+    // Real LaTeX math beside skill markers still renders cleanly and is not swallowed by $$
+    expect(container.querySelectorAll('.katex')).toHaveLength(1);
+    expect(container.textContent).toContain('$$(unclosed');
+    expect(container.textContent).toContain('$$(foo(bar))');
+    expect(container.textContent).toContain('$$(docx)');
+    expect(container.querySelectorAll('tbody tr')).toHaveLength(1);
+  });
 });

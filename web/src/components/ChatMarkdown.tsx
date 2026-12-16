@@ -26,6 +26,7 @@ import { copyToClipboard } from '../util/clipboard.js';
 import { shouldSkipRichTextEnhancement } from '../chat-render-limits.js';
 import { repairStreamingMarkdown, STREAMING_MARKDOWN_REFRESH_MS } from '../streaming-markdown.js';
 import {
+  renderAgentSkillAction,
   renderChatPathActions,
   renderCloudDocAction,
   renderRemoteDesktopAction,
@@ -33,6 +34,11 @@ import {
   splitTextWithCloudDocsAndUrls,
   type ChatPathDownloadHandler,
 } from '../chat-path-actions.js';
+import {
+  AGENT_SKILL_REFERENCE_MARKER,
+  scanAgentSkillReferenceAt,
+  splitTextByAgentSkillReferences,
+} from '@shared/agent-skill-references.js';
 import {
   extractCloudDocIdToken,
   findPairedCloudDocIdInTrailingText,
@@ -264,6 +270,18 @@ function renderToken(
         content: t.label ?? t.targetId,
         onRemoteDesktopClick: ctx.onRemoteDesktopClick,
         onRemoteDesktopQuote: ctx.onRemoteDesktopQuote,
+        labels: ctx.remoteDesktopLabels,
+      });
+    }
+
+    case 'agentSkillRef': {
+      const t = token as unknown as { raw: string; name: string; source?: string };
+      if (inLink) return <span key={key}>{t.raw}</span>;
+      return renderAgentSkillAction({
+        key,
+        name: t.name,
+        source: t.source,
+        raw: t.raw,
         labels: ctx.remoteDesktopLabels,
       });
     }
@@ -645,6 +663,7 @@ function splitPathsAndUrlsInternal(
     onRemoteDesktopClick: ctx.onRemoteDesktopClick,
     onRemoteDesktopQuote: ctx.onRemoteDesktopQuote,
     remoteDesktopLabels: ctx.remoteDesktopLabels,
+    disableSkillChips: true,
     onUrlClick: ctx.onUrlClick,
     onOpenLocalWebPreview: ctx.onOpenLocalWebPreview,
     renderPlainText: (chunkText, baseOffset) => {
@@ -732,7 +751,7 @@ export function __getChatMarkdownCacheSizeForTests(): number {
 // plain text instead of wedging the main thread.
 const MAX_FAILED_INLINE_SCAN_CHARS = 250_000;
 let activeFailedInlineScanBudget = { remaining: MAX_FAILED_INLINE_SCAN_CHARS };
-let activeRemoteDesktopScanFlags = { rdCitation: false, machineRef: false };
+let activeRemoteDesktopScanFlags = { rdCitation: false, machineRef: false, agentSkillRef: false };
 
 /**
  * Mirrors marked's opening-delimiter guard so O(1) rejections (closing delimiters,
@@ -774,7 +793,12 @@ function isSingleLineSinglePipeToken(value: string): boolean {
 }
 
 function protectCitationPipesInTableLine(line: string): string {
-  if (!line.includes('[CloudDoc:') && !line.includes(REMOTE_DESKTOP_CITATION_PREFIX) && !line.includes(MACHINE_MARKER_PREFIX)) {
+  if (
+    !line.includes('[CloudDoc:')
+    && !line.includes(REMOTE_DESKTOP_CITATION_PREFIX)
+    && !line.includes(MACHINE_MARKER_PREFIX)
+    && !line.includes(AGENT_SKILL_REFERENCE_MARKER)
+  ) {
     return line;
   }
   let out = '';
@@ -786,16 +810,29 @@ function protectCitationPipesInTableLine(line: string): string {
       continue;
     }
     for (const rdSeg of splitTextByRemoteDesktopAndMachineReferences(quoteSeg.value)) {
-      out += rdSeg.type === 'remote_desktop' && isSingleLineSinglePipeToken(rdSeg.value)
-        ? escapeUnescapedPipes(rdSeg.value)
-        : rdSeg.value;
+      if (rdSeg.type === 'remote_desktop') {
+        out += isSingleLineSinglePipeToken(rdSeg.value)
+          ? escapeUnescapedPipes(rdSeg.value)
+          : rdSeg.value;
+        continue;
+      }
+      for (const skillSeg of splitTextByAgentSkillReferences(rdSeg.value)) {
+        out += skillSeg.type === 'skill' && isSingleLineSinglePipeToken(skillSeg.value)
+          ? escapeUnescapedPipes(skillSeg.value)
+          : skillSeg.value;
+      }
     }
   }
   return out;
 }
 
 function protectCitationPipesInTableText(text: string): string {
-  if (!text.includes('[CloudDoc:') && !text.includes(REMOTE_DESKTOP_CITATION_PREFIX) && !text.includes(MACHINE_MARKER_PREFIX)) {
+  if (
+    !text.includes('[CloudDoc:')
+    && !text.includes(REMOTE_DESKTOP_CITATION_PREFIX)
+    && !text.includes(MACHINE_MARKER_PREFIX)
+    && !text.includes(AGENT_SKILL_REFERENCE_MARKER)
+  ) {
     return text;
   }
   return text.includes('\n')
@@ -862,6 +899,12 @@ function hasMatchingBacktickCodespan(src: string, tickStart: number): number {
 function matchMathBlock(src: string): { raw: string; expr: string } | null {
   const openMatch = MATH_BLOCK_OPEN_RE.exec(src);
   if (!openMatch) return null;
+  if (openMatch[1] === '$$') {
+    const openDollarStart = openMatch[0].length - 2;
+    if (src.startsWith(AGENT_SKILL_REFERENCE_MARKER, openDollarStart) && scanAgentSkillReferenceAt(src, openDollarStart).matched) {
+      return null;
+    }
+  }
   const closeDelim = openMatch[1] === '$$' ? '$$' : '\\]';
   const contentStart = openMatch[0].length;
   let i = contentStart;
@@ -896,6 +939,9 @@ function matchMathBlock(src: string): { raw: string; expr: string } | null {
       continue;
     }
     if (closeDelim === '$$' && src[i] === '$' && src[i + 1] === '$') {
+      if (src.startsWith(AGENT_SKILL_REFERENCE_MARKER, i) && scanAgentSkillReferenceAt(src, i).matched) {
+        return null;
+      }
       const lineEnd = src.indexOf('\n', i + 2);
       const after = lineEnd === -1 ? src.slice(i + 2) : src.slice(i + 2, lineEnd);
       if (!/^[ \t]*$/.test(after)) return null;
@@ -980,6 +1026,9 @@ function findInlineMathClose(
       continue;
     }
     if (closer === '$$' && ch === '$' && src[i + 1] === '$') {
+      if (src.startsWith(AGENT_SKILL_REFERENCE_MARKER, i) && scanAgentSkillReferenceAt(src, i).matched) {
+        return null;
+      }
       const expr = src.slice(contentStart, i).trim();
       if (!expr) return null;
       return { raw: src.slice(0, i + 2), expr, displayMode: true };
@@ -1003,6 +1052,9 @@ function findInlineMathClose(
 
 function matchMathInline(src: string): { raw: string; expr: string; displayMode: boolean } | null {
   if (src.startsWith('$$')) {
+    if (src.startsWith(AGENT_SKILL_REFERENCE_MARKER) && scanAgentSkillReferenceAt(src, 0).matched) {
+      return null;
+    }
     return findInlineMathClose(src, 2, '$$', true);
   }
   if (src.startsWith('\\[')) {
@@ -1134,6 +1186,28 @@ const chatMarkdownLexer = new Marked({
       },
     },
     {
+      name: 'agentSkillRef',
+      level: 'inline',
+      start(src) {
+        if (!activeRemoteDesktopScanFlags.agentSkillRef) return undefined;
+        const idx = src.indexOf(AGENT_SKILL_REFERENCE_MARKER);
+        return idx === -1 ? undefined : idx;
+      },
+      tokenizer(src) {
+        if (!activeRemoteDesktopScanFlags.agentSkillRef || !src.startsWith(AGENT_SKILL_REFERENCE_MARKER)) {
+          return undefined;
+        }
+        const match = scanAgentSkillReferenceAt(src, 0);
+        if (!match.matched) return undefined;
+        return {
+          type: 'agentSkillRef',
+          raw: src.slice(0, match.end),
+          name: match.name,
+          ...(match.source ? { source: match.source } : {}),
+        };
+      },
+    },
+    {
       name: 'mathInline',
       level: 'inline',
       start(src) {
@@ -1209,6 +1283,7 @@ function parseMarkdownTokens(text: string, cacheKey?: string): Token[] {
   activeRemoteDesktopScanFlags = {
     rdCitation: normalized.includes(REMOTE_DESKTOP_CITATION_PREFIX),
     machineRef: normalized.includes(MACHINE_MARKER_PREFIX),
+    agentSkillRef: normalized.includes(AGENT_SKILL_REFERENCE_MARKER),
   };
   let tokens: Token[];
   try {

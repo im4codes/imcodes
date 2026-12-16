@@ -613,7 +613,7 @@ vi.mock('../../src/components/ChatMarkdown.js', async () => {
   return {
     ChatMarkdown: (props: Parameters<typeof actual.ChatMarkdown>[0]) => {
       chatMarkdownRenderSpy(props.text);
-      if (props.onCloudDocClick || props.onRemoteDesktopClick || props.onRemoteDesktopQuote || props.text.includes('[RemoteDesktop:')) {
+      if (props.onCloudDocClick || props.onRemoteDesktopClick || props.onRemoteDesktopQuote || props.text.includes('[RemoteDesktop:') || props.text.includes('$$(')) {
         return <actual.ChatMarkdown {...props} />;
       }
       const { text, onUrlClick } = props;
@@ -3949,6 +3949,97 @@ describe('ChatView', () => {
     fireEvent.click(quoteBtns[1]!);
     expect(onQuote).toHaveBeenNthCalledWith(1, '^^(9535523706)-(Host *prod*)');
     expect(onQuote).toHaveBeenNthCalledWith(2, '^^(6000000003)-(Host \uFF08west)');
+  });
+
+  it('parses $$(<name>) and $$(<name>@<source>) skill markers into .chat-skill-chip badges in user, quote, and tool messages without false path links', () => {
+    const onPathClick = vi.fn();
+    const { container } = render(
+      <ChatView
+        events={[
+          {
+            eventId: 'evt-user-skill',
+            type: 'user.message',
+            ts: new Date('2026-04-17T12:40:00Z').getTime(),
+            payload: {
+              text: '> Quoted $$(quoted-skill@team/quoted)\n\n$$(remote-host-tools@skill://user_default/remote-host-tools) $$(docx) check #1:(/tmp/local.ts)',
+            },
+          },
+          {
+            eventId: 'evt-assistant-skill',
+            type: 'assistant.text',
+            ts: new Date('2026-04-17T12:41:00Z').getTime(),
+            payload: {
+              text: 'Using $$(remote-host-tools@skill://user_default/remote-host-tools) and $$(docs@team/guide.md) on ./local.ts',
+            },
+          },
+          {
+            eventId: 'evt-tool-skill',
+            type: 'tool.call',
+            ts: new Date('2026-04-17T12:42:00Z').getTime(),
+            payload: {
+              tool: 'Read',
+              input: '$$(remote-host-tools@skill://user_default/remote-host-tools)',
+            },
+          },
+        ] as any}
+        loading={false}
+        sessionId="deck_main_brain"
+        serverId="srv-1"
+        ws={{ fsReadFile: vi.fn(), onMessage: vi.fn(() => () => {}) } as any}
+        onPathClick={onPathClick}
+      />,
+    );
+
+    const userChips = Array.from(container.querySelectorAll('.chat-user .chat-skill-chip')) as HTMLElement[];
+    expect(userChips).toHaveLength(2);
+    expect(userChips.map((el) => el.textContent?.trim())).toEqual(['remote-host-tools', 'docx']);
+    expect(userChips[0]?.getAttribute('data-skill-name')).toBe('remote-host-tools');
+    expect(userChips[0]?.getAttribute('data-skill-source')).toBe('skill://user_default/remote-host-tools');
+    expect(userChips[0]?.getAttribute('data-copy-text')).toBe('$$(remote-host-tools@skill://user_default/remote-host-tools)');
+    expect(userChips[0]?.getAttribute('title')).toContain('remote-host-tools (skill://user_default/remote-host-tools)');
+    expect(userChips[1]?.getAttribute('data-skill-source')).toBeNull();
+    expect(userChips[1]?.getAttribute('data-copy-text')).toBe('$$(docx)');
+
+    // Expanding leading quote renders its embedded skill marker as .chat-skill-chip too
+    const quoteToggle = container.querySelector('.chat-user-quote-toggle') as HTMLElement;
+    fireEvent.click(quoteToggle);
+    const quoteChip = container.querySelector('.chat-user-quote-block .chat-skill-chip') as HTMLElement | null;
+    expect(quoteChip?.textContent?.trim()).toBe('quoted-skill');
+    expect(quoteChip?.getAttribute('data-skill-source')).toBe('team/quoted');
+
+    // Raw marker wrapper & skill:// path must not leak as text or local path buttons
+    const userBubble = container.querySelector('.chat-user') as HTMLElement;
+    expect(userBubble.textContent).not.toContain('$$(');
+    expect(userBubble.textContent).not.toContain('skill://');
+    const userPathLinks = Array.from(container.querySelectorAll('.chat-user .chat-path-link')).map((el) => el.textContent);
+    expect(userPathLinks).toEqual(['local.ts']);
+
+    const assistantChips = Array.from(container.querySelectorAll('.chat-assistant .chat-skill-chip')) as HTMLElement[];
+    expect(assistantChips.map((el) => el.textContent?.trim())).toEqual(['remote-host-tools', 'docs']);
+    const assistantPathLinks = Array.from(container.querySelectorAll('.chat-assistant .chat-path-link')).map((el) => el.textContent);
+    expect(assistantPathLinks).toEqual(['./local.ts']);
+
+    const toolChip = container.querySelector('.chat-tool .chat-skill-chip') as HTMLElement | null;
+    expect(toolChip?.textContent?.trim()).toBe('remote-host-tools');
+
+    // Clipboard copy on user bubble content restores canonical $$(...) markers via data-copy-text
+    const selection = window.getSelection()!;
+    const range = document.createRange();
+    range.selectNodeContents(userBubble.querySelector('.chat-bubble-content')!);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    const setData = vi.fn();
+    const copy = new Event('copy', { bubbles: true, cancelable: true });
+    Object.defineProperty(copy, 'clipboardData', { value: { setData } });
+    try {
+      expect(fireEvent(document.body, copy)).toBe(false);
+      expect(setData).toHaveBeenCalledWith(
+        'text/plain',
+        '$$(remote-host-tools@skill://user_default/remote-host-tools) $$(docx) check #1:(/tmp/local.ts)',
+      );
+    } finally {
+      selection.removeAllRanges();
+    }
   });
 
   it('hides split file panel toggle and right file browser when hideFilePanel is true', () => {

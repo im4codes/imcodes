@@ -225,6 +225,7 @@ import {
   AGENT_DELEGATION_REPLY_TIMELINE_EVENT,
   readAgentDelegationSupervisionTaskProjection,
 } from '@shared/agent-delegation.js';
+import { AGENT_SKILL_REFERENCE_MARKER } from '@shared/agent-skill-references.js';
 import { parseTimelineDisplayText } from '../timeline-display-text.js';
 import { isTaskPairAggregateId, TASK_PAIR_AUTOMATION_KIND, TASK_PAIR_HEARTBEAT_AUTOMATION_KIND, TASK_PAIR_TIMELINE_EVENT } from '@shared/task-pair.js';
 import { TaskPairStatusPanelHost } from './TaskPairStatusPanel.js';
@@ -11576,6 +11577,7 @@ function splitPathsAndUrlsCore(
   } = options;
   const hasCloudDocText = text.includes('[CloudDoc:') || text.includes('cdoc_');
   const hasRemoteDesktopText = text.includes(REMOTE_DESKTOP_CITATION_PREFIX) || text.includes(MACHINE_MARKER_PREFIX);
+  const hasAgentSkillText = text.includes(AGENT_SKILL_REFERENCE_MARKER);
   if (
     !onPathClick
     && !onUrlClick
@@ -11588,6 +11590,7 @@ function splitPathsAndUrlsCore(
     && !onRemoteDesktopQuote
     && !hasCloudDocText
     && !hasRemoteDesktopText
+    && !hasAgentSkillText
     && !compactPathBadge
   ) {
     const hasProse = text.trim().length > 0;

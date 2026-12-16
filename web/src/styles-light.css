@@ -12480,6 +12480,44 @@ html[data-theme="light"] .chat-remote-desktop-actions-wrap:has(> .chat-remote-de
   color: #0f172a;
 }
 
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-skill-chip,
+html[data-theme="light"] .chat-skill-chip {
+  background-color: #f5f3ff;
+  background-image: linear-gradient(170deg, rgba(255, 255, 255, 0.92), rgba(237, 233, 254, 0.86));
+  border-color: rgba(124, 58, 237, 0.36);
+  color: #4c1d95;
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-skill-chip:hover,
+html[data-theme="light"] .chat-skill-chip:hover {
+  background-color: #ede9fe;
+  background-image: none;
+  border-color: rgba(109, 40, 217, 0.62);
+  color: #3b0764;
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-skill-chip.is-copied,
+html[data-theme="light"] .chat-skill-chip.is-copied {
+  background-color: #d1fae5;
+  background-image: none;
+  border-color: rgba(5, 150, 105, 0.62);
+  color: #065f46;
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-skill-chip .chat-skill-chip-icon,
+html[data-theme="light"] .chat-skill-chip .chat-skill-chip-icon {
+  color: #6d28d9;
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-skill-chip.is-copied .chat-skill-chip-icon,
+html[data-theme="light"] .chat-skill-chip.is-copied .chat-skill-chip-icon {
+  color: #047857;
+}
+
+html[data-theme="light"] .chat-skill-chip-label {
+  color: inherit;
+}
+
 /* ── 24. Light Mode Tab Capsules, Badges, Unified Card Corners, Bottom Dock Separation & Resize Handles ── */
 
 /* Tab capsules & badges: crisp inner placement, symmetric 4-corner rounding, and Pro/Android/iOS parity */
