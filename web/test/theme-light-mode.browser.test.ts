@@ -2881,8 +2881,9 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                   </div>
                   <div class="remote-desktop-resolution-menu" style="position:static;padding:10px;">
                     <strong>Resolution</strong>
-                    <button type="button" aria-checked="true">1920x1080</button>
-                    <button type="button" aria-checked="false">1280x720</button>
+                    <button type="button" aria-checked="true"><span>4K</span><small>3840×2160</small></button>
+                    <button type="button" aria-checked="false"><span>1080p</span><small>1920×1080</small></button>
+                    <button type="button" disabled><span>8K</span><small>7680×4320</small></button>
                   </div>
                 </div>
                 <div class="remote-desktop-file-drawer \${opts.mobile ? 'is-mobile' : ''}" style="position:static;inset:auto;max-height:none;padding:10px;border-radius:12px;display:flex;flex-direction:column;gap:8px;">
@@ -2890,6 +2891,22 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                     <div class="remote-desktop-file-drawer-copy"><strong>File Transfer</strong><span>Ready</span></div>
                     <button type="button" class="remote-desktop-file-control">×</button>
                   </div>
+                  \${opts.mobile ? \`
+                    <div class="remote-desktop-mobile-action-bar">
+                      <button type="button" class="remote-desktop-mobile-action-btn is-primary"><span class="remote-desktop-mobile-action-label">Send (1)</span></button>
+                      <button type="button" class="remote-desktop-mobile-action-btn is-download" disabled><span class="remote-desktop-mobile-action-label">Download selected</span></button>
+                    </div>
+                  \` : \`
+                    <div class="remote-desktop-file-explorer" style="min-height:auto;">
+                      <div class="remote-desktop-file-pane">
+                        <div class="remote-desktop-local-file-row"><span>screenshot.png</span><small>128 KB</small><button type="button">Remove</button></div>
+                      </div>
+                      <div class="remote-desktop-file-direction-actions">
+                        <button type="button" disabled><strong>Send to Remote</strong><small>Select local files</small></button>
+                        <button type="button" disabled><strong>Fetch to Local</strong><small>Select remote file</small></button>
+                      </div>
+                    </div>
+                  \`}
                   <div class="remote-desktop-file-drop" style="padding:10px;min-height:48px;">
                     <span>Drop files to upload</span>
                   </div>
@@ -4909,6 +4926,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                   fbPanel: lumOf('.remote-desktop-remote-browser > .fb-panel'),
                   tabbar: lumOf('.remote-desktop-workspace-tabbar'),
                   wallTileTitle: lumOf('.remote-desktop-wall-tile-title'),
+                  placeholder: lumOf('.remote-desktop-stage-placeholder'),
                   disabledOpacity: disabledBtn ? Number(getComputedStyle(disabledBtn).opacity) : -1,
                   videoBg: videoEl ? getComputedStyle(videoEl).backgroundColor : '',
                 };
@@ -4917,7 +4935,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                 if (k === 'disabledOpacity') {
                   expect(v, `[${sc.id}/${vp.key}] RD disabled button uses opacity dimming`).toBe(1);
                 } else if (k === 'videoBg') {
-                  expect(v, `[${sc.id}/${vp.key}] RD <video> must remain black`).toBe('rgb(0, 0, 0)');
+                  expect(v, `[${sc.id}/${vp.key}] RD <video> container must be transparent in light mode`).toBe('rgba(0, 0, 0, 0)');
                 } else {
                   expect(v, `[${sc.id}/${vp.key}] Missing RD element ${k}`).not.toBeNull();
                   expect(v as number, `[${sc.id}/${vp.key}] RD surface ${k} remained dark in light mode (${v})`).toBeGreaterThan(0.65);
@@ -5022,6 +5040,377 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
     } finally {
       await browser.close();
       rmSync(auditShotDir, { recursive: true, force: true });
+    }
+  });
+
+  it('renders Remote Desktop real floating/standalone/390x844 fullscreen layouts, fit/wall video backdrops, safe areas, failed placeholder, and drawer/resolution contrast in Chromium', { timeout: 60000 }, async () => {
+    const { chromium } = await import('playwright');
+    const executablePath = resolveChromiumExecutable(chromium);
+    if (!executablePath) return;
+
+    const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+    const baseCss = readFileSync(resolve(webRoot, 'src/styles.css'), 'utf8');
+    const rdWorkspaceCss = readFileSync(resolve(webRoot, 'src/components/remote-desktop-workspace.css'), 'utf8');
+    const lightCss = readFileSync(resolve(webRoot, 'src/styles-light.css'), 'utf8');
+
+    const browser = await chromium.launch({ executablePath, args: ['--no-sandbox'] });
+    try {
+      const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+      await page.setContent(`<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0;"></body></html>`);
+      await page.addStyleTag({ content: baseCss });
+      await page.addStyleTag({ content: rdWorkspaceCss });
+      await page.addStyleTag({ content: lightCss });
+
+      const waitFrame = () => page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
+
+      const attachCanvasStream = async (selector: string, width: number, height: number) => {
+        await page.evaluate(async ({ sel, w, h }) => {
+          const video = document.querySelector(sel) as HTMLVideoElement | null;
+          if (!video) throw new Error(`Missing video: ${sel}`);
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d')!;
+          const paint = () => {
+            ctx.fillStyle = '#3366cc';
+            ctx.fillRect(0, 0, w, h);
+          };
+          paint();
+          const stream = canvas.captureStream(10);
+          const timer = window.setInterval(paint, 100);
+          (window as unknown as { __rdTimers?: number[]; __rdStreams?: MediaStream[] }).__rdTimers ??= [];
+          (window as unknown as { __rdStreams?: MediaStream[] }).__rdStreams ??= [];
+          (window as unknown as { __rdTimers: number[] }).__rdTimers.push(timer);
+          (window as unknown as { __rdStreams: MediaStream[] }).__rdStreams.push(stream);
+          video.srcObject = stream;
+          await video.play().catch(() => {});
+          await new Promise<void>((res) => {
+            const deadline = Date.now() + 2000;
+            const poll = () => {
+              if ((video.readyState >= 2 && video.videoWidth === w && video.videoHeight === h) || Date.now() > deadline) {
+                res();
+                return;
+              }
+              requestAnimationFrame(poll);
+            };
+            poll();
+          });
+        }, { sel: selector, w: width, h: height });
+        await waitFrame();
+      };
+
+      const cleanupStreams = async () => {
+        await page.evaluate(() => {
+          const w = window as unknown as { __rdTimers?: number[]; __rdStreams?: MediaStream[] };
+          for (const t of w.__rdTimers ?? []) clearInterval(t);
+          for (const s of w.__rdStreams ?? []) s.getTracks().forEach((tr) => tr.stop());
+          w.__rdTimers = [];
+          w.__rdStreams = [];
+        });
+      };
+
+      // 1. Mobile 390x844 fullscreen layout with 1600x900 .is-fit landscape stream + safe areas
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.evaluate(() => {
+        document.documentElement.dataset.theme = 'light';
+        document.documentElement.setAttribute('data-native-platform', 'ios');
+        document.documentElement.style.setProperty('--sat', '44px');
+        document.documentElement.style.setProperty('--sab', '24px');
+        document.body.innerHTML = `
+          <div class="floating-panel is-mobile remote-desktop-floating-shell" style="position:fixed;inset:0;width:100%;height:100%;display:flex;flex-direction:column;">
+            <div class="floating-panel-safe-area" style="height:max(var(--sat, 0px), 0px);flex-shrink:0;background:var(--chrome-panel, #12161c);"></div>
+            <div class="floating-panel-content" style="flex:1;min-height:0;display:flex;flex-direction:column;">
+              <div class="remote-desktop-panel is-direct">
+                <header class="remote-desktop-header">
+                  <div><strong class="remote-desktop-diagnostic-machine">win-tv</strong><span>Direct</span></div>
+                  <button type="button">Reconnect</button>
+                </header>
+                <div class="remote-desktop-toolbar-shell is-toolbar-expanded">
+                  <div class="remote-desktop-toolbar">
+                    <div class="remote-desktop-display-tabs"><button type="button" aria-selected="true">Screen 1</button></div>
+                    <div class="remote-desktop-mode-switch"><button type="button" aria-pressed="true">Control</button></div>
+                  </div>
+                </div>
+                <div class="remote-desktop-stage is-fit is-controlling">
+                  <video autoplay playsinline muted></video>
+                </div>
+                <footer class="remote-desktop-footer" style="padding-bottom:max(6px, var(--sab, 0px));">
+                  <div class="remote-desktop-diagnostics"><span>Direct</span><span>60 FPS</span></div>
+                </footer>
+              </div>
+            </div>
+          </div>
+        `;
+      });
+      await attachCanvasStream('.remote-desktop-stage video', 1600, 900);
+
+      const fitGeometry = await page.evaluate(() => {
+        const safe = document.querySelector('.floating-panel-safe-area')!.getBoundingClientRect();
+        const stage = document.querySelector('.remote-desktop-stage')!.getBoundingClientRect();
+        const footer = document.querySelector('.remote-desktop-footer')!.getBoundingClientRect();
+        return {
+          safeMidY: Math.round(safe.top + safe.height / 2),
+          stageTopLetterboxY: Math.round(stage.top + 20),
+          stageCenterY: Math.round(stage.top + stage.height / 2),
+          stageBottomLetterboxY: Math.round(stage.bottom - 20),
+          footerBottomY: Math.round(footer.bottom - 6),
+          stageHeight: stage.height,
+        };
+      });
+      expect(fitGeometry.stageHeight).toBeGreaterThan(500);
+
+      const lightFitPng = decodePngPixels(await page.screenshot());
+      expect(rgbLuminance(lightFitPng.getRgb(195, fitGeometry.safeMidY)), 'Light mobile top safe-area must not be black').toBeGreaterThan(0.75);
+      expect(rgbLuminance(lightFitPng.getRgb(50, fitGeometry.stageTopLetterboxY)), 'Light .is-fit top letterbox must not be black').toBeGreaterThan(0.70);
+      expect(rgbLuminance(lightFitPng.getRgb(50, fitGeometry.stageBottomLetterboxY)), 'Light .is-fit bottom letterbox must not be black').toBeGreaterThan(0.70);
+      expect(rgbLuminance(lightFitPng.getRgb(195, fitGeometry.footerBottomY)), 'Light mobile footer/bottom safe-area must not be black').toBeGreaterThan(0.70);
+      const lightCenterPixel = lightFitPng.getRgb(195, fitGeometry.stageCenterY);
+      expect(lightCenterPixel[2], `Expected actual #3366cc stream pixel at center, got ${JSON.stringify(lightCenterPixel)}`).toBeGreaterThan(165);
+      expect(lightCenterPixel[0]).toBeLessThan(85);
+
+      await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+      await waitFrame();
+      const darkFitPng = decodePngPixels(await page.screenshot());
+      expect(rgbLuminance(darkFitPng.getRgb(50, fitGeometry.stageTopLetterboxY)), 'Dark .is-fit top letterbox must stay dark').toBeLessThan(0.08);
+      expect(rgbLuminance(darkFitPng.getRgb(50, fitGeometry.stageBottomLetterboxY)), 'Dark .is-fit bottom letterbox must stay dark').toBeLessThan(0.08);
+      const darkCenterPixel = darkFitPng.getRgb(195, fitGeometry.stageCenterY);
+      expect(darkCenterPixel[2], `Expected actual #3366cc stream pixel in dark mode, got ${JSON.stringify(darkCenterPixel)}`).toBeGreaterThan(165);
+      await cleanupStreams();
+
+      // 2. No-frame FAILED placeholder contrast + pixel backdrop at 390x844
+      await page.evaluate(() => {
+        document.documentElement.dataset.theme = 'light';
+        const stage = document.querySelector('.remote-desktop-stage')!;
+        stage.innerHTML = '<video></video><div class="remote-desktop-stage-placeholder" role="status"><span>Remote desktop disconnected: timeout</span><button type="button">Retry</button></div>';
+      });
+      await waitFrame();
+      const placeholderPng = decodePngPixels(await page.screenshot());
+      const placeholderMetrics = await page.evaluate(() => {
+        const ph = document.querySelector('.remote-desktop-stage-placeholder')!;
+        const span = ph.querySelector('span')!;
+        const btn = ph.querySelector('button')!;
+        const rect = ph.getBoundingClientRect();
+        return {
+          rect: { x: Math.round(rect.left + 40), y: Math.round(rect.top + 40) },
+          spanColor: getComputedStyle(span).color,
+          spanBg: getComputedStyle(ph).backgroundColor,
+          btnColor: getComputedStyle(btn).color,
+          btnBg: getComputedStyle(btn).backgroundColor,
+        };
+      });
+      expect(rgbLuminance(placeholderPng.getRgb(placeholderMetrics.rect.x, placeholderMetrics.rect.y)), 'Light failed placeholder backdrop must not bleed black').toBeGreaterThan(0.70);
+      const parseCssRgb = (c: string): [number, number, number] => {
+        const m = c.match(/\d+/g) ?? ['0', '0', '0'];
+        return [Number(m[0]), Number(m[1]), Number(m[2])];
+      };
+      expect(rgbContrast(parseCssRgb(placeholderMetrics.spanColor), parseCssRgb(placeholderMetrics.spanBg)), 'Failed placeholder text contrast < 4.5').toBeGreaterThanOrEqual(4.5);
+      expect(rgbContrast(parseCssRgb(placeholderMetrics.btnColor), parseCssRgb(placeholderMetrics.btnBg)), 'Failed placeholder button contrast < 4.5').toBeGreaterThanOrEqual(4.5);
+
+      // 3. Multi-host Wall 318x178 tile with 900x1600 portrait stream
+      await page.setViewportSize({ width: 800, height: 600 });
+      await page.evaluate(() => {
+        document.documentElement.dataset.theme = 'light';
+        document.documentElement.removeAttribute('data-native-platform');
+        document.body.innerHTML = `
+          <div class="remote-desktop-wall" style="padding:16px;width:400px;height:260px;">
+            <div class="remote-desktop-wall-tile" style="width:318px;height:178px;position:relative;">
+              <div class="remote-desktop-wall-picture" style="width:100%;height:100%;">
+                <video autoplay playsinline muted style="width:100%;height:100%;object-fit:contain;"></video>
+              </div>
+              <div class="remote-desktop-wall-tile-title"><span>Wall Host</span></div>
+            </div>
+          </div>
+        `;
+      });
+      await attachCanvasStream('.remote-desktop-wall-picture video', 900, 1600);
+      const wallBox = await page.evaluate(() => {
+        const r = document.querySelector('.remote-desktop-wall-tile')!.getBoundingClientRect();
+        return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) };
+      });
+      const lightWallPng = decodePngPixels(await page.screenshot());
+      expect(rgbLuminance(lightWallPng.getRgb(wallBox.x + 20, wallBox.y + 100)), 'Light wall portrait left pillarbox must be bright').toBeGreaterThan(0.75);
+      expect(rgbLuminance(lightWallPng.getRgb(wallBox.x + wallBox.w - 20, wallBox.y + 100)), 'Light wall portrait right pillarbox must be bright').toBeGreaterThan(0.75);
+      expect(lightWallPng.getRgb(wallBox.x + Math.round(wallBox.w / 2), wallBox.y + 100)[2], 'Light wall center video pixel must stay #3366cc').toBeGreaterThan(165);
+
+      await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+      await waitFrame();
+      const darkWallPng = decodePngPixels(await page.screenshot());
+      expect(rgbLuminance(darkWallPng.getRgb(wallBox.x + 20, wallBox.y + 100)), 'Dark wall portrait left pillarbox must stay dark').toBeLessThan(0.08);
+      expect(darkWallPng.getRgb(wallBox.x + Math.round(wallBox.w / 2), wallBox.y + 100)[2], 'Dark wall center video pixel must stay #3366cc').toBeGreaterThan(165);
+      await cleanupStreams();
+
+      // 4. Desktop Floating (1440x900) + Standalone Window + File Explorer Disabled & Selected 4K <small> Contrast
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.evaluate(() => {
+        document.documentElement.dataset.theme = 'light';
+        document.body.innerHTML = `
+          <div class="floating-panel remote-desktop-floating-shell" style="position:fixed;left:120px;top:60px;width:960px;height:620px;display:flex;flex-direction:column;">
+            <div class="floating-panel-titlebar" style="display:flex;align-items:center;justify-content:space-between;padding:4px 10px;">
+              <span>Remote Desktop</span><button type="button">×</button>
+            </div>
+            <div class="floating-panel-content" style="flex:1;min-height:0;display:flex;flex-direction:column;">
+              <div class="remote-desktop-panel is-direct" style="flex:1;min-height:0;">
+                <header class="remote-desktop-header">
+                  <div><strong class="remote-desktop-diagnostic-machine">float-win</strong><span>Direct</span></div>
+                  <button type="button">Reconnect</button>
+                </header>
+                <div class="remote-desktop-toolbar-shell is-toolbar-expanded">
+                  <div class="remote-desktop-toolbar">
+                    <div class="remote-desktop-display-tabs"><button type="button" aria-selected="true">Main</button></div>
+                    <div class="remote-desktop-mode-switch"><button type="button" aria-pressed="true">Control</button></div>
+                  </div>
+                </div>
+                <div class="remote-desktop-stage is-fit is-controlling"><video autoplay playsinline muted></video></div>
+                <footer class="remote-desktop-footer"><div class="remote-desktop-diagnostics"><span>Direct</span><span>60 FPS</span></div></footer>
+              </div>
+            </div>
+          </div>
+        `;
+      });
+      await attachCanvasStream('.remote-desktop-floating-shell video', 900, 1600);
+      const floatBox = await page.evaluate(() => {
+        const st = document.querySelector('.remote-desktop-floating-shell .remote-desktop-stage')!.getBoundingClientRect();
+        const tb = document.querySelector('.remote-desktop-floating-shell .floating-panel-titlebar')!.getBoundingClientRect();
+        return {
+          tbY: Math.round(tb.top + tb.height / 2),
+          tbX: Math.round(tb.left + 40),
+          leftEdgeX: Math.round(st.left + 20),
+          rightEdgeX: Math.round(st.right - 20),
+          centerX: Math.round(st.left + st.width / 2),
+          midY: Math.round(st.top + st.height / 2),
+        };
+      });
+      const lightFloatPng = decodePngPixels(await page.screenshot());
+      expect(rgbLuminance(lightFloatPng.getRgb(floatBox.tbX, floatBox.tbY)), 'Desktop floating titlebar must be bright in light mode').toBeGreaterThan(0.75);
+      expect(rgbLuminance(lightFloatPng.getRgb(floatBox.leftEdgeX, floatBox.midY)), 'Desktop floating portrait pillarbox must not be black in light mode').toBeGreaterThan(0.75);
+      expect(rgbLuminance(lightFloatPng.getRgb(floatBox.rightEdgeX, floatBox.midY)), 'Desktop floating portrait right pillarbox must not be black in light mode').toBeGreaterThan(0.75);
+      expect(lightFloatPng.getRgb(floatBox.centerX, floatBox.midY)[2], 'Desktop floating stream pixel must preserve #3366cc').toBeGreaterThan(165);
+      await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+      await waitFrame();
+      const darkFloatPng = decodePngPixels(await page.screenshot());
+      expect(rgbLuminance(darkFloatPng.getRgb(floatBox.leftEdgeX, floatBox.midY)), 'Desktop floating pillarbox must stay dark in dark mode').toBeLessThan(0.08);
+      await cleanupStreams();
+
+      await page.evaluate(() => {
+        document.documentElement.dataset.theme = 'light';
+        document.body.innerHTML = `
+          <div class="remote-desktop-standalone-root" style="width:1440px;height:900px;display:flex;flex-direction:column;">
+            <div class="remote-desktop-panel is-standalone is-direct" style="flex:1;min-height:0;">
+              <header class="remote-desktop-header">
+                <div><strong class="remote-desktop-diagnostic-machine">build-mac</strong><span>Direct</span></div>
+                <button type="button" data-test="hdr-btn">Disconnect</button>
+              </header>
+              <div class="remote-desktop-toolbar-shell is-toolbar-expanded">
+                <div class="remote-desktop-toolbar">
+                  <div class="remote-desktop-display-tabs"><button type="button" aria-selected="true" data-test="tab-btn">Main</button></div>
+                  <div class="remote-desktop-mode-switch"><button type="button" aria-pressed="true" data-test="ctrl-btn">Control</button></div>
+                </div>
+              </div>
+              <div class="remote-desktop-stage is-fit is-controlling">
+                <div class="remote-desktop-resolution-menu" style="position:relative;top:0;left:0;display:block;">
+                  <strong>Resolution</strong>
+                  <button type="button" aria-checked="true" data-test="res-4k"><span>4K</span><small>3840×2160</small></button>
+                </div>
+                <div class="remote-desktop-file-drawer is-mobile" style="position:relative;inset:auto;max-height:none;margin-top:8px;">
+                  <div class="remote-desktop-mobile-action-bar">
+                    <button type="button" class="remote-desktop-mobile-action-btn is-download" data-test="mobile-dl" disabled><span class="remote-desktop-mobile-action-label">Download selected</span></button>
+                  </div>
+                </div>
+                <div class="remote-desktop-file-drawer" style="position:relative;inset:auto;max-height:none;margin-top:8px;">
+                  <div class="remote-desktop-file-explorer" style="min-height:auto;">
+                    <div class="remote-desktop-file-pane">
+                      <div class="remote-desktop-local-file-row" data-test="local-row"><span>screenshot.png</span><small>128 KB</small><button type="button">Remove</button></div>
+                    </div>
+                    <div class="remote-desktop-file-direction-actions">
+                      <button type="button" data-test="dir-send" disabled><strong>Send to Remote</strong><small>Select local files</small></button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <footer class="remote-desktop-footer">
+                <div class="remote-desktop-diagnostics"><span data-test="diag-span">Direct</span><span>60 FPS</span></div>
+              </footer>
+            </div>
+          </div>
+        `;
+      });
+      await waitFrame();
+
+      const measureControls = () => page.evaluate(() => {
+        const isDark = document.documentElement.dataset.theme !== 'light';
+        const parseRgba = (str: string): [number, number, number, number] => {
+          const m = str.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+          if (!m) return [0, 0, 0, 0];
+          return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
+        };
+        const blend = (fg: [number, number, number, number], bg: [number, number, number]): [number, number, number] => {
+          const a = fg[3];
+          return [fg[0] * a + bg[0] * (1 - a), fg[1] * a + bg[1] * (1 - a), fg[2] * a + bg[2] * (1 - a)];
+        };
+        const lum = ([r, g, b]: [number, number, number]) => {
+          const f = (v: number) => {
+            const s = v / 255;
+            return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+          };
+          return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+        };
+        const ratioOf = (el: Element) => {
+          const ancestors: Element[] = [];
+          let cur: Element | null = el;
+          while (cur) { ancestors.push(cur); cur = cur.parentElement; }
+          ancestors.reverse();
+          const fgRgba = parseRgba(getComputedStyle(el).color);
+          const render = (idx: number, outer: [number, number, number], withText: boolean): [number, number, number] => {
+            if (idx >= ancestors.length) return withText ? blend(fgRgba, outer) : outer;
+            const n = ancestors[idx];
+            const cs = getComputedStyle(n);
+            const op = Math.max(0, Math.min(1, Number(cs.opacity ?? '1')));
+            const bgRgba = parseRgba(cs.backgroundColor);
+            const local = bgRgba[3] > 0 ? blend(bgRgba, outer) : outer;
+            const inner = render(idx + 1, local, withText);
+            return op >= 0.999 ? inner : blend([inner[0], inner[1], inner[2], op], outer);
+          };
+          const base: [number, number, number] = isDark ? [10, 14, 20] : [245, 247, 250];
+          const bg = render(0, base, false);
+          const fg = render(0, base, true);
+          const l1 = lum(fg), l2 = lum(bg);
+          return {
+            ratio: (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05),
+            opacity: Number(getComputedStyle(el).opacity),
+          };
+        };
+        return {
+          hdrBtn: ratioOf(document.querySelector('[data-test="hdr-btn"]')!),
+          tabBtn: ratioOf(document.querySelector('[data-test="tab-btn"]')!),
+          ctrlBtn: ratioOf(document.querySelector('[data-test="ctrl-btn"]')!),
+          diagSpan: ratioOf(document.querySelector('[data-test="diag-span"]')!),
+          res4kSmall: ratioOf(document.querySelector('[data-test="res-4k"] small')!),
+          localRowName: ratioOf(document.querySelector('[data-test="local-row"] span')!),
+          localRowSize: ratioOf(document.querySelector('[data-test="local-row"] small')!),
+          mobileDlLabel: ratioOf(document.querySelector('[data-test="mobile-dl"] .remote-desktop-mobile-action-label')!),
+          dirSendStrong: ratioOf(document.querySelector('[data-test="dir-send"] strong')!),
+          dirSendSmall: ratioOf(document.querySelector('[data-test="dir-send"] small')!),
+          standaloneStageBg: lum(parseRgba(getComputedStyle(document.querySelector('.remote-desktop-stage')!).backgroundColor).slice(0, 3) as [number, number, number]),
+        };
+      });
+
+      const lightControlChecks = await measureControls();
+      expect(lightControlChecks.standaloneStageBg).toBeGreaterThan(0.75);
+      expect(lightControlChecks.res4kSmall.opacity).toBe(1);
+      for (const key of ['hdrBtn', 'tabBtn', 'ctrlBtn', 'diagSpan', 'res4kSmall', 'localRowName', 'localRowSize', 'mobileDlLabel', 'dirSendStrong', 'dirSendSmall'] as const) {
+        expect(lightControlChecks[key].ratio, `Light ${key} contrast < 4.5`).toBeGreaterThanOrEqual(4.5);
+      }
+
+      // Dark mode parity check on standalone window & enabled RD controls (base dark preserved untouched)
+      await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+      await waitFrame();
+      const darkControlChecks = await measureControls();
+      expect(darkControlChecks.standaloneStageBg, 'Dark standalone stage must remain dark').toBeLessThan(0.08);
+      for (const key of ['hdrBtn', 'tabBtn', 'ctrlBtn', 'diagSpan', 'res4kSmall', 'localRowName', 'localRowSize'] as const) {
+        expect(darkControlChecks[key].ratio, `Dark ${key} contrast regressed < 4.5`).toBeGreaterThanOrEqual(4.5);
+      }
+    } finally {
+      await browser.close();
     }
   });
 });

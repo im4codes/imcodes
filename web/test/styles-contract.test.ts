@@ -3816,12 +3816,17 @@ describe('styles.css regression contracts', () => {
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-floating-shell::before');
     expect(lightCss).toContain('html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) .chat-titlebar::before,\nhtml[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) .floating-panel:not(.remote-desktop-floating-shell)::before,\nhtml[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop) .remote-desktop-floating-shell::before');
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-floating-shell .floating-panel-safe-area');
-    expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-stage video');
+    expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.remote-desktop-stage video,\s*html\[data-theme="light"\]\s+\.remote-desktop-wall-picture video[\s\S]*?background:\s*transparent;/);
+    expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-stage-placeholder {\n  background-color: #eef3f9;');
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-stage {');
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-header,');
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-toolbar button[aria-pressed="true"]');
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-mode-switch button:last-child[aria-pressed="true"]');
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-file-drawer button:where(:not([class*="fb-"]))');
+    expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-action-btn:disabled');
+    expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-file-direction-actions button:disabled');
+    expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-resolution-menu small');
+    expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-resolution-menu button[aria-checked="true"] small');
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-workspace-tabbar');
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-wall-tile');
     expect(lightCss).toContain('html[data-theme="light"] .fb-macos-fda-prompt');

@@ -3967,11 +3967,17 @@ html[data-theme="light"] .toast-close:hover {
   color: var(--light-text);
 }
 
-/* ── 8. Remote Desktop Light Canvas & Live Video Media Preservation ────── */
-/* Keep live remote desktop video frames dark while styling all RD chrome in Light Liquid Glass. */
+/* ── 8. Remote Desktop Light Canvas & Live Video Backdrop Integration ──── */
+/* Preserve actual live decoded video frames via object-fit:contain while letting letterbox edges show the light stage/wall surface. */
 html[data-theme="light"] .remote-desktop-stage video,
-html[data-theme="light"] .remote-desktop-wall-picture video {
-  background: #000000;
+html[data-theme="light"] .remote-desktop-wall-picture video,
+html[data-theme="light"] .remote-desktop-last-frame,
+html[data-theme="light"] .remote-desktop-guest-video {
+  background: transparent;
+}
+
+html[data-theme="light"] .remote-desktop-guest-video {
+  border-color: var(--light-border);
 }
 
 html[data-theme="light"] .remote-desktop-stage {
@@ -3985,8 +3991,14 @@ html[data-theme="light"] .remote-desktop-stage.is-controlling {
 }
 
 html[data-theme="light"] .remote-desktop-stage-placeholder {
-  background: transparent;
-  color: var(--light-text-secondary);
+  background-color: #eef3f9;
+  background-image: linear-gradient(180deg, #eef3f9 0%, #e5ecf6 100%);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-stage-placeholder > span {
+  color: var(--light-text);
+  font-weight: 500;
 }
 
 html[data-theme="light"] .remote-desktop-stage-placeholder button {
@@ -9829,6 +9841,29 @@ html[data-theme="light"] .remote-desktop-file-direction-actions button:not(:disa
   color: #ffffff;
 }
 
+html[data-theme="light"] .remote-desktop-file-drawer button:where(:not([class*="fb-"])):disabled,
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-action-btn:disabled,
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-action-btn.is-primary:disabled,
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-action-btn.is-download:disabled,
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-chip-btn:disabled,
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-queue-pill:disabled,
+html[data-theme="light"] .remote-desktop-file-direction-actions button:disabled,
+html[data-theme="light"] .remote-desktop-files button:disabled,
+html[data-theme="light"] .fb-macos-fda-prompt-btn:disabled {
+  opacity: 1;
+  background: #eef2f6;
+  background-image: none;
+  border-color: rgba(15, 23, 42, 0.16);
+  color: #475569;
+  box-shadow: none;
+}
+
+html[data-theme="light"] .remote-desktop-file-direction-actions button:disabled strong,
+html[data-theme="light"] .remote-desktop-file-direction-actions button:disabled small {
+  color: #475569;
+  opacity: 1;
+}
+
 html[data-theme="light"] .remote-desktop-file-drawer .remote-desktop-file-control:hover {
   background: #eef2f6;
   border-color: var(--light-border-strong);
@@ -10172,10 +10207,19 @@ html[data-theme="light"] .remote-desktop-header button:disabled,
 html[data-theme="light"] .remote-desktop-toolbar button:disabled,
 html[data-theme="light"] .remote-desktop-footer button:disabled,
 html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-unlock-trigger:disabled,
-html[data-theme="light"] .remote-desktop-resolution-menu button:disabled {
-  background: #f1f5f9;
-  border-color: rgba(15, 23, 42, 0.14);
+html[data-theme="light"] .remote-desktop-resolution-menu button:disabled,
+html[data-theme="light"] .remote-desktop-stage-placeholder button:disabled,
+html[data-theme="light"] .remote-desktop-keyboard-trigger:disabled,
+html[data-theme="light"] .remote-desktop-combo-quick-keys button:disabled,
+html[data-theme="light"] .remote-desktop-combo-modifiers button:disabled,
+html[data-theme="light"] .remote-desktop-computer-keyboard-row button:disabled,
+html[data-theme="light"] .remote-desktop-virtual-mouse button:disabled,
+html[data-theme="light"] .remote-desktop-workspace-tabbar > .remote-desktop-workspace-add:disabled {
+  background: #eef2f6;
+  background-image: none;
+  border-color: rgba(15, 23, 42, 0.16);
   color: #475569;
+  box-shadow: none;
   opacity: 1;
 }
 
@@ -10323,6 +10367,21 @@ html[data-theme="light"] .remote-desktop-resolution-menu button:focus-visible {
 html[data-theme="light"] .remote-desktop-resolution-menu button[aria-checked="true"] {
   background: #0369a1;
   color: #ffffff;
+}
+
+html[data-theme="light"] .remote-desktop-resolution-menu small {
+  color: var(--light-text-secondary);
+  opacity: 1;
+}
+
+html[data-theme="light"] .remote-desktop-resolution-menu button[aria-checked="true"] small {
+  color: #ffffff;
+  opacity: 1;
+}
+
+html[data-theme="light"] .remote-desktop-resolution-menu button:disabled small {
+  color: #475569;
+  opacity: 1;
 }
 
 html[data-theme="light"] .remote-desktop-clipboard-toast {
