@@ -5920,7 +5920,7 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
 mod tests {
     use super::*;
     use crate::remote_desktop::{
-        REMOTE_DESKTOP_MSG_ANSWER, REMOTE_DESKTOP_MSG_MODE_STATE,
+        REMOTE_DESKTOP_MSG_ANSWER, REMOTE_DESKTOP_MSG_MODE_STATE, REMOTE_DESKTOP_MSG_OFFER,
         REMOTE_DESKTOP_WORKER_CRASH_TYPE,
     };
     use crate::remote_desktop::ipc::{
