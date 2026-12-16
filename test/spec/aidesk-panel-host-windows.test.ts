@@ -3,6 +3,7 @@
  * its contract from source and its build inputs: one instance, only the panel's own origin, no script bridge, no runtime download,
  * a fixed hash-pinned SDK, and the names it shares with the node.
  */
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -74,21 +75,94 @@ describe('Windows panel window host source', () => {
     expect(host).toContain('if (!tray_mode) {\n      ActivateRunningInstance();');
     expect(host).toContain('if (tray_mode) {\n    AddTrayIcon();\n    Log("tray_started");\n  } else {\n    if (!ShowInitialWindowAndStartWebView()) {');
 
-    // Sync & async WebView2 init failures in normal launch must exit non-zero (1) for browser fallback,
-    // while resident tray clicks hide back to tray and remain retryable.
+    // Sync & async WebView2 init failures (environment AND controller) in normal launch must exit
+    // non-zero (1) for browser fallback, while resident tray clicks hide back to tray and remain retryable.
+    const lifecycleHeader = read('native/aidesk-panel-host-windows/panel_host_lifecycle.h');
+    expect(host).toContain('#include "panel_host_lifecycle.h"');
+    expect(lifecycleHeader).toContain('if (!state.tray_added || (!state.tray_mode && !state.webview_ever_ready))');
+    expect(lifecycleHeader).toContain('state.exit_code = 1;');
     expect(host).toContain('void HandleWebViewInitFailure(bool synchronous)');
-    expect(host).toContain('if (!g_host.tray_added || (!g_host.tray_mode && !g_host.webview_ever_ready)) {');
-    expect(host).toContain('g_host.exit_code = 1;');
-    expect(host).toContain('if (g_host.exit_code != 0) PostQuitMessage(g_host.exit_code);');
+    expect(host).toContain('ids::HandleWebViewInitFailureState(g_host.lifecycle, g_host.window != nullptr)');
+    expect(host).toContain('if (g_host.lifecycle.exit_code != 0) PostQuitMessage(g_host.lifecycle.exit_code);');
     expect(host).toContain('if (synchronous) ShowWindow(g_host.window, SW_HIDE);');
     expect(host).toContain('if (!EnsureWebViewStarted()) return;');
     const envFailAt = host.indexOf('if (FAILED(started)) {\n    Log("environment_start_failed", started);\n    HandleWebViewInitFailure(true);');
     expect(envFailAt).toBeGreaterThan(-1);
     const onEnvBody = /HRESULT OnEnvironmentCreated\([\s\S]*?^\}/mu.exec(host)?.[0] ?? '';
     const onCtrlBody = /HRESULT OnControllerCreated\([\s\S]*?^\}/mu.exec(host)?.[0] ?? '';
+    expect(onEnvBody).toContain('const HRESULT controller_hr = environment->CreateCoreWebView2Controller(');
+    expect(onEnvBody).toContain('if (FAILED(controller_hr)) {');
+    expect(onEnvBody).toContain('Log("controller_start_failed", controller_hr);');
     expect(onEnvBody).toContain('HandleWebViewInitFailure(false);');
+    // get_CoreWebView2 must succeed before writing g_host.controller / g_host.view / AddRef.
+    expect(onCtrlBody).toContain('ICoreWebView2* view = nullptr;');
+    expect(onCtrlBody).toContain('const HRESULT view_hr = controller->get_CoreWebView2(&view);');
+    expect(onCtrlBody.indexOf('controller->get_CoreWebView2(&view)')).toBeLessThan(onCtrlBody.indexOf('g_host.controller = controller;'));
+    expect(onCtrlBody.indexOf('controller->get_CoreWebView2(&view)')).toBeLessThan(onCtrlBody.indexOf('controller->AddRef();'));
+    expect(onCtrlBody).toContain('controller->Close();');
     expect(onCtrlBody).toContain('HandleWebViewInitFailure(false);');
-    expect(onCtrlBody).toContain('g_host.webview_ever_ready = true;');
+    expect(onCtrlBody).toContain('ids::MarkWebViewReady(g_host.lifecycle);');
+
+    // Execute real C++20 lifecycle counterexamples when host g++/clang++ is available.
+    const cxx = ['g++', 'clang++'].find((bin) => {
+      try { execFileSync(bin, ['--version'], { stdio: 'pipe' }); return true; } catch { return false; }
+    });
+    if (cxx) {
+      const work = temp();
+      const cppPath = join(work, 'lifecycle_test.cc');
+      const exePath = join(work, process.platform === 'win32' ? 'lifecycle_test.exe' : 'lifecycle_test');
+      const headerAbs = resolve(root, 'native/aidesk-panel-host-windows/panel_host_lifecycle.h').replaceAll('\\', '/');
+      writeFileSync(cppPath, `
+#include <cassert>
+#include "${headerAbs}"
+namespace ids = imcodes::aidesk_panel_host;
+int main() {
+  // 1. Normal launch: sync env failure destroys window and exits 1 (even before AddTrayIcon).
+  {
+    ids::WebViewLifecycleState s;
+    assert(ids::TryBeginWebViewInit(s, true));
+    assert(ids::HandleWebViewInitFailureState(s, true) == ids::FailureReaction::kDestroyWithErrorExit);
+    assert(!s.webview_started && s.force_close && s.exit_code == 1);
+  }
+  // 2. Normal launch: CreateCoreWebView2Controller immediate HRESULT failure without callback exits 1.
+  {
+    ids::WebViewLifecycleState s;
+    s.tray_added = true; // AddTrayIcon ran after ShowInitialWindowAndStartWebView
+    assert(ids::TryBeginWebViewInit(s, true));
+    assert(ids::HandleWebViewInitFailureState(s, true) == ids::FailureReaction::kDestroyWithErrorExit);
+    assert(!s.webview_started && s.force_close && s.exit_code == 1);
+  }
+  // 3. --tray launch: CreateCoreWebView2Controller returns immediate error with NO callback on click 1,
+  //    resets webview_started so click 2 retries and succeeds cleanly.
+  {
+    ids::WebViewLifecycleState s;
+    s.tray_mode = true;
+    s.tray_added = true;
+    // Click 1 -> TryBeginWebViewInit succeeds, then CreateCoreWebView2Controller fails synchronously
+    assert(ids::TryBeginWebViewInit(s, true));
+    assert(ids::HandleWebViewInitFailureState(s, true) == ids::FailureReaction::kHideToTrayForRetry);
+    assert(!s.webview_started && !s.force_close && s.exit_code == 0);
+    // Click 2 -> Must be able to re-init instead of locking permanently on webview_started=true
+    assert(ids::TryBeginWebViewInit(s, true));
+    ids::MarkWebViewReady(s);
+    assert(s.webview_ever_ready && ids::ShouldHideWindowOnClose(s));
+  }
+  // 4. --tray launch: get_CoreWebView2 failure leaves controller unattached & allows subsequent click retry.
+  {
+    ids::WebViewLifecycleState s;
+    s.tray_mode = true;
+    s.tray_added = true;
+    assert(ids::TryBeginWebViewInit(s, true));
+    assert(ids::HandleWebViewInitFailureState(s, true) == ids::FailureReaction::kHideToTrayForRetry);
+    assert(!s.webview_started && !s.webview_ever_ready);
+    assert(ids::TryBeginWebViewInit(s, true));
+  }
+  return 0;
+}
+`);
+      execFileSync(cxx, ['-std=c++20', '-Wall', '-Wextra', '-Werror', cppPath, '-o', exePath], { stdio: 'pipe' });
+      execFileSync(exePath, [], { stdio: 'pipe' });
+    }
   });
 
   it('opens at the shared size, may shrink to the shared minimum, and is titled with the product name (the panel and the find script use the same title)', () => {

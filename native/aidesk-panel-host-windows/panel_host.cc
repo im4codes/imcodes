@@ -34,6 +34,7 @@
 
 #include "WebView2.h"
 #include "panel_host_ids.h"
+#include "panel_host_lifecycle.h"
 #include "../remote-desktop-common/aidesk_product_name.h"
 #include "../remote-desktop-common/platform_interfaces.h"
 
@@ -166,12 +167,7 @@ struct HostState {
   ICoreWebView2* view = nullptr;
   HICON tray_icon = nullptr;
   UINT taskbar_created_message = 0;
-  bool tray_mode = false;
-  bool tray_added = false;
-  bool webview_started = false;
-  bool webview_ever_ready = false;
-  bool force_close = false;
-  int exit_code = 0;
+  ids::WebViewLifecycleState lifecycle;
 };
 HostState g_host;
 
@@ -324,7 +320,7 @@ void AddTrayIcon() {
   std::wmemcpy(nid.szTip, strings.tooltip, tip_len);
   nid.szTip[tip_len] = L'\0';
   if (Shell_NotifyIconW(NIM_ADD, &nid)) {
-    g_host.tray_added = true;
+    g_host.lifecycle.tray_added = true;
     Log("tray_icon_added");
   } else {
     Log("tray_icon_add_failed");
@@ -332,13 +328,13 @@ void AddTrayIcon() {
 }
 
 void RemoveTrayIcon() {
-  if (g_host.tray_added && g_host.window != nullptr) {
+  if (g_host.lifecycle.tray_added && g_host.window != nullptr) {
     NOTIFYICONDATAW nid = {};
     nid.cbSize = sizeof(nid);
     nid.hWnd = g_host.window;
     nid.uID = kTrayIconId;
     Shell_NotifyIconW(NIM_DELETE, &nid);
-    g_host.tray_added = false;
+    g_host.lifecycle.tray_added = false;
   }
   if (g_host.tray_icon != nullptr) {
     DestroyIcon(g_host.tray_icon);
@@ -367,7 +363,7 @@ void ShowTrayContextMenu(HWND window) {
   if (cmd == kMenuOpenPanel) {
     ShowAndRaisePanel();
   } else if (cmd == kMenuExit) {
-    g_host.force_close = true;
+    g_host.lifecycle.force_close = true;
     DestroyWindow(window);
   }
 }
@@ -473,14 +469,20 @@ HRESULT OnControllerCreated(HRESULT result, ICoreWebView2Controller* controller)
     HandleWebViewInitFailure(false);
     return result;
   }
+  ICoreWebView2* view = nullptr;
+  const HRESULT view_hr = controller->get_CoreWebView2(&view);
+  if (FAILED(view_hr) || view == nullptr) {
+    if (view != nullptr) view->Release();
+    controller->Close();
+    HandleWebViewInitFailure(false);
+    return FAILED(view_hr) ? view_hr : E_FAIL;
+  }
+  if (g_host.view != nullptr) { g_host.view->Release(); g_host.view = nullptr; }
+  if (g_host.controller != nullptr) { g_host.controller->Close(); g_host.controller->Release(); g_host.controller = nullptr; }
   g_host.controller = controller;
   controller->AddRef();
-  controller->get_CoreWebView2(&g_host.view);
-  if (g_host.view == nullptr) {
-    HandleWebViewInitFailure(false);
-    return E_FAIL;
-  }
-  g_host.webview_ever_ready = true;
+  g_host.view = view;
+  ids::MarkWebViewReady(g_host.lifecycle);
   // The web view paints the same background as the skeleton until the page has painted (no white flash in a dark theme).
   ICoreWebView2Controller2* controller2 = nullptr;
   if (SUCCEEDED(controller->QueryInterface(IID_PPV_ARGS(&controller2))) && controller2 != nullptr) {
@@ -500,9 +502,14 @@ HRESULT OnEnvironmentCreated(HRESULT result, ICoreWebView2Environment* environme
     HandleWebViewInitFailure(false);
     return result;
   }
-  return environment->CreateCoreWebView2Controller(
+  const HRESULT controller_hr = environment->CreateCoreWebView2Controller(
       g_host.window,
       MakeHandler<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler, HRESULT, ICoreWebView2Controller*>(OnControllerCreated));
+  if (FAILED(controller_hr)) {
+    Log("controller_start_failed", controller_hr);
+    HandleWebViewInitFailure(false);
+  }
+  return controller_hr;
 }
 
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -551,7 +558,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
       ShowAndRaisePanel();
       return 0;
     case kQuitMessage:
-      g_host.force_close = true;
+      g_host.lifecycle.force_close = true;
       DestroyWindow(window);
       return 0;
     case kTrayCallbackMessage: {
@@ -564,7 +571,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
       return 0;
     }
     case WM_CLOSE:
-      if (g_host.tray_added && !g_host.force_close) {
+      if (ids::ShouldHideWindowOnClose(g_host.lifecycle)) {
         ShowWindow(window, SW_HIDE);
         return 0;
       }
@@ -573,7 +580,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
     case WM_ENDSESSION:
       if (wparam != FALSE) {
         RemoveTrayIcon();
-        g_host.force_close = true;
+        g_host.lifecycle.force_close = true;
         DestroyWindow(window);
       }
       return 0;
@@ -584,7 +591,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
       if (g_host.controller != nullptr) { g_host.controller->Close(); g_host.controller->Release(); g_host.controller = nullptr; }
       if (g_host.view != nullptr) { g_host.view->Release(); g_host.view = nullptr; }
       g_host.window = nullptr;
-      if (g_host.exit_code != 0) PostQuitMessage(g_host.exit_code);
+      if (g_host.lifecycle.exit_code != 0) PostQuitMessage(g_host.lifecycle.exit_code);
       else PostQuitMessage(0);
       return 0;
     default:
@@ -672,22 +679,21 @@ bool ShowInitialWindowAndStartWebView() {
 }
 
 void HandleWebViewInitFailure(bool synchronous) {
-  g_host.webview_started = false;
-  if (g_host.window == nullptr) return;
-  if (!g_host.tray_added || (!g_host.tray_mode && !g_host.webview_ever_ready)) {
-    g_host.force_close = true;
-    g_host.exit_code = 1;
+  const ids::FailureReaction reaction =
+      ids::HandleWebViewInitFailureState(g_host.lifecycle, g_host.window != nullptr);
+  if (reaction == ids::FailureReaction::kDestroyWithErrorExit) {
     if (synchronous) DestroyWindow(g_host.window);
     else PostMessageW(g_host.window, WM_CLOSE, 0, 0);
-    return;
+  } else if (reaction == ids::FailureReaction::kHideToTrayForRetry) {
+    if (synchronous) ShowWindow(g_host.window, SW_HIDE);
+    else PostMessageW(g_host.window, WM_CLOSE, 0, 0);
   }
-  if (synchronous) ShowWindow(g_host.window, SW_HIDE);
-  else PostMessageW(g_host.window, WM_CLOSE, 0, 0);
 }
 
 bool EnsureWebViewStarted() {
-  if (g_host.webview_started || g_host.window == nullptr) return true;
-  g_host.webview_started = true;
+  if (g_host.window == nullptr) return false;
+  if (g_host.lifecycle.webview_started) return true;
+  if (!ids::TryBeginWebViewInit(g_host.lifecycle, true)) return false;
   const std::wstring user_data = UserDataFolder();
   Log("starting");
   const HRESULT started = CreateCoreWebView2EnvironmentWithOptions(
@@ -741,7 +747,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
 
   g_host.instance = instance;
-  g_host.tray_mode = tray_mode;
+  g_host.lifecycle.tray_mode = tray_mode;
   g_host.taskbar_created_message = RegisterWindowMessageW(L"TaskbarCreated");
 
   WNDCLASSEXW window_class = {};
