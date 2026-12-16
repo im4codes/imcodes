@@ -54,6 +54,7 @@ import {
   isNativeProTaskSummarySupported,
   summarizeTaskSummaryViaNativePro,
   type NativeProTaskSummaryArgs,
+  type NativeProTaskSummaryCallOptions,
   type NativeProTaskSummaryResult,
 } from './pro-extension.js';
 
@@ -171,7 +172,10 @@ export interface WatchProjectionStoreDeps {
   isTaskSummarySupported?: () => boolean;
   isWatchPaired?: () => boolean;
   getCachedTaskSummary?: (args: NativeProTaskSummaryArgs) => string | null;
-  summarizeTaskSummary?: (args: NativeProTaskSummaryArgs) => Promise<NativeProTaskSummaryResult>;
+  summarizeTaskSummary?: (
+    args: NativeProTaskSummaryArgs,
+    options?: NativeProTaskSummaryCallOptions,
+  ) => Promise<NativeProTaskSummaryResult>;
 }
 
 export interface WatchSessionInput {
@@ -526,8 +530,15 @@ export class WatchProjectionStore {
   private readonly isWatchPairedFn: () => boolean;
   private readonly coalesceAiEnrichment: boolean;
   private readonly getCachedTaskSummaryFn: (args: NativeProTaskSummaryArgs) => string | null;
-  private readonly summarizeTaskSummaryFn: (args: NativeProTaskSummaryArgs) => Promise<NativeProTaskSummaryResult>;
+  private readonly summarizeTaskSummaryFn: (
+    args: NativeProTaskSummaryArgs,
+    options?: NativeProTaskSummaryCallOptions,
+  ) => Promise<NativeProTaskSummaryResult>;
   private aiEnrichTimer: ReturnType<typeof setTimeout> | null = null;
+  private aiEnrichAbortController: AbortController | null = null;
+  private disposed = false;
+  private unsubscribeWatchAvailability: (() => void) | null = null;
+  private visibilityListener: (() => void) | null = null;
 
   private snapshotStatus: WatchSnapshotStatus = 'stale';
   private generatedAt = 0;
@@ -592,11 +603,45 @@ export class WatchProjectionStore {
     this.summarizeTaskSummaryFn = deps.summarizeTaskSummary ?? summarizeTaskSummaryViaNativePro;
     const sub = (watchBridge as { subscribeWatchCompanionAvailability?: (cb: (available: boolean) => void) => () => void }).subscribeWatchCompanionAvailability;
     if (!deps.isWatchPaired && typeof sub === 'function') {
-      sub((available) => {
+      this.unsubscribeWatchAvailability = sub((available) => {
+        if (this.disposed) return;
         if (available) {
           this.enqueueAiSummaryEnrichment();
+        } else {
+          this.abortAiSummaryEnrichment();
         }
       });
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      this.visibilityListener = () => {
+        if (this.disposed) return;
+        if (document.visibilityState === 'hidden') {
+          this.abortAiSummaryEnrichment();
+        } else {
+          this.enqueueAiSummaryEnrichment();
+        }
+      };
+      document.addEventListener('visibilitychange', this.visibilityListener);
+    }
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.abortAiSummaryEnrichment();
+    this.unsubscribeWatchAvailability?.();
+    this.unsubscribeWatchAvailability = null;
+    if (this.visibilityListener && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', this.visibilityListener);
+    }
+    this.visibilityListener = null;
+    if (this.pushTimer) {
+      clearTimeout(this.pushTimer);
+      this.pushTimer = null;
+    }
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
     }
   }
 
@@ -627,10 +672,9 @@ export class WatchProjectionStore {
     this.proUnlockEpoch += 1;
     if (!unlocked) {
       this.aiSummaryCooldownAt.clear();
-      if (this.aiEnrichTimer) {
-        clearTimeout(this.aiEnrichTimer);
-        this.aiEnrichTimer = null;
-      }
+      this.abortAiSummaryEnrichment();
+    } else {
+      this.abortQueuedWaitersOnEpochChange();
     }
     this.refreshSessionSummariesAndNotify();
     this.enqueueAiSummaryEnrichment();
@@ -642,6 +686,7 @@ export class WatchProjectionStore {
     if (cleanLocale === this.locale) return;
     this.proUnlockEpoch += 1;
     this.locale = cleanLocale;
+    this.abortQueuedWaitersOnEpochChange();
     this.refreshSessionSummariesAndNotify();
     this.enqueueAiSummaryEnrichment();
     this.maybePush();
@@ -799,10 +844,7 @@ export class WatchProjectionStore {
     this.latestBrainTexts = {};
     this.proUnlockEpoch += 1;
     this.aiSummaryCooldownAt.clear();
-    if (this.aiEnrichTimer) {
-      clearTimeout(this.aiEnrichTimer);
-      this.aiEnrichTimer = null;
-    }
+    this.abortAiSummaryEnrichment();
     this.clearSessionProjectionMaps();
     this.snapshotStatus = 'stale';
     this.generatedAt = 0;
@@ -1590,15 +1632,33 @@ export class WatchProjectionStore {
     this.pruneCooldowns(nowTs);
   }
 
+  private isAiEnrichmentEligible(epoch = this.proUnlockEpoch): boolean {
+    if (this.disposed || !this.proUnlocked || epoch !== this.proUnlockEpoch) return false;
+    if (!this.isTaskSummarySupportedFn() || !this.isWatchPairedFn()) return false;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return false;
+    return true;
+  }
+
+  private abortQueuedWaitersOnEpochChange(): void {
+    if (this.aiEnrichAbortController) {
+      this.aiEnrichAbortController.abort();
+      this.aiEnrichAbortController = null;
+    }
+  }
+
+  private abortAiSummaryEnrichment(): void {
+    if (this.aiEnrichTimer) {
+      clearTimeout(this.aiEnrichTimer);
+      this.aiEnrichTimer = null;
+    }
+    this.abortQueuedWaitersOnEpochChange();
+  }
+
   private enqueueAiSummaryEnrichment(): void {
-    if (!this.proUnlocked || !this.isTaskSummarySupportedFn() || !this.isWatchPairedFn()) {
-      if (this.aiEnrichTimer) {
-        clearTimeout(this.aiEnrichTimer);
-        this.aiEnrichTimer = null;
-      }
+    if (!this.isAiEnrichmentEligible()) {
+      this.abortAiSummaryEnrichment();
       return;
     }
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     if (this.coalesceAiEnrichment) {
       if (this.aiEnrichTimer) return;
       this.aiEnrichTimer = setTimeout(() => {
@@ -1611,8 +1671,7 @@ export class WatchProjectionStore {
   }
 
   private runAiSummaryEnrichment(): void {
-    if (!this.proUnlocked || !this.isTaskSummarySupportedFn() || !this.isWatchPairedFn()) return;
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (!this.isAiEnrichmentEligible()) return;
     const remainingBudget = WATCH_AI_ENRICH_MAX_ITEMS - this.aiSummaryInFlight.size;
     if (remainingBudget <= 0) return;
 
@@ -1660,9 +1719,21 @@ export class WatchProjectionStore {
     }
 
     const epoch = this.proUnlockEpoch;
+    if (!this.aiEnrichAbortController || this.aiEnrichAbortController.signal.aborted) {
+      this.aiEnrichAbortController = new AbortController();
+    }
+    const controller = this.aiEnrichAbortController;
     for (const { fingerprint, args, affectsSessions } of candidates) {
       this.aiSummaryInFlight.add(fingerprint);
-      void this.summarizeTaskSummaryFn(args)
+      void this.summarizeTaskSummaryFn(args, {
+        priority: 'low',
+        signal: controller.signal,
+        shouldStart: () => (
+          !controller.signal.aborted
+          && this.aiEnrichAbortController === controller
+          && this.isAiEnrichmentEligible(epoch)
+        ),
+      })
         .then((res) => {
           if (!this.proUnlocked || epoch !== this.proUnlockEpoch) return;
           if (res.summarized && res.summary) {
@@ -1676,18 +1747,18 @@ export class WatchProjectionStore {
               this.refreshSessionSummariesAndNotify();
             }
             this.maybePush();
-          } else {
+          } else if (!controller.signal.aborted && this.isAiEnrichmentEligible(epoch)) {
             this.recordCooldown(fingerprint, this.now());
           }
         })
         .catch(() => {
-          if (this.proUnlocked && epoch === this.proUnlockEpoch) {
+          if (!controller.signal.aborted && this.isAiEnrichmentEligible(epoch)) {
             this.recordCooldown(fingerprint, this.now());
           }
         })
         .finally(() => {
           this.aiSummaryInFlight.delete(fingerprint);
-          if (this.proUnlocked) {
+          if (this.proUnlocked && !this.disposed) {
             if (epoch !== this.proUnlockEpoch) {
               this.refreshSessionSummariesAndNotify();
               this.maybePush();

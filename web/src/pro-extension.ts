@@ -929,7 +929,7 @@ async function runCachedNativeProSummary(
       if (slotOutcome === 'acquired') releaseTaskSummarySlot(slotPool);
       // Stale/aborted queued items never invoke native and never write cooldown so re-entering viewport stays immediate.
       // High-priority callers that timed out waiting on an occupied slot also skip cooldown so they can retry once free.
-      if (slotOutcome === 'rejected' && priority !== 'high' && !scope.disposed) {
+      if (slotOutcome === 'rejected' && priority !== 'high' && !scope.disposed && entry.hasActiveSubscriber()) {
         setBoundedMapEntry(scope.cooldown, key, Date.now() + TASK_SUMMARY_FAILURE_COOLDOWN_MS, TASK_SUMMARY_CACHE_MAX);
       }
       return { summary: fallbackText, summarized: false };
@@ -979,8 +979,8 @@ async function runCachedNativeProSummary(
           return { summary: aiText, summarized: true };
         }
       }
-      const abortedLowPriority = priority === 'low' && !entry.hasActiveSubscriber();
-      if (!scope.disposed && !abortedLowPriority) {
+      // Only record cooldown when an active, uncancelled consumer still awaited this result.
+      if (!scope.disposed && entry.hasActiveSubscriber()) {
         setBoundedMapEntry(scope.cooldown, key, Date.now() + TASK_SUMMARY_FAILURE_COOLDOWN_MS, TASK_SUMMARY_CACHE_MAX);
       }
       return { summary: fallbackText, summarized: false };
@@ -1037,13 +1037,26 @@ export function subscribeNativeProTaskSummaryCache(listener: () => void): () => 
   };
 }
 
+export interface NativeProPrewarmOptions {
+  signal?: AbortSignal;
+  shouldStart?: () => boolean;
+}
+
+function isDocumentHiddenForSummary(): boolean {
+  return typeof document !== 'undefined' && document.visibilityState === 'hidden';
+}
+
 function dispatchPrewarmForPlugin(
   args: NativeProTaskSummaryArgs,
   plugin: NativeProPluginContract,
   reqGen: number,
+  options?: NativeProPrewarmOptions,
 ): void {
   if (
-    getNativeProPlugin() !== plugin
+    isDocumentHiddenForSummary()
+    || options?.signal?.aborted
+    || (options?.shouldStart && !options.shouldStart())
+    || getNativeProPlugin() !== plugin
     || entitlementStateGeneration !== reqGen
     || cachedProUnlockedState.plugin !== plugin
     || cachedProUnlockedState.unlocked !== true
@@ -1052,13 +1065,15 @@ function dispatchPrewarmForPlugin(
   }
   const scope = ensureTaskSummaryPluginScope(plugin);
   const key = buildTaskSummaryFingerprint(args);
-  if (scope.cache.has(key) || scope.inFlight.has(key) || scope.nativeInFlight.has(key)) return;
+  if (scope.cache.has(key) || scope.nativeInFlight.has(key)) return;
   const cooldownUntil = scope.cooldown.get(key);
   if (cooldownUntil !== undefined) {
     if (Date.now() < cooldownUntil) return;
     scope.cooldown.delete(key);
   }
   const controller = new AbortController();
+  const forwardAbort = () => controller.abort();
+  options?.signal?.addEventListener('abort', forwardAbort, { once: true });
   activePrewarmControllers.add(controller);
   void summarizeTaskSummaryViaNativePro(args, {
     serial: true,
@@ -1066,31 +1081,47 @@ function dispatchPrewarmForPlugin(
     signal: controller.signal,
     shouldStart: () => (
       !controller.signal.aborted
+      && !isDocumentHiddenForSummary()
       && getNativeProPlugin() === plugin
       && entitlementStateGeneration === reqGen
       && cachedProUnlockedState.plugin === plugin
       && cachedProUnlockedState.unlocked === true
+      && (options?.shouldStart ? options.shouldStart() : true)
     ),
   }).catch(() => {}).finally(() => {
+    options?.signal?.removeEventListener('abort', forwardAbort);
     activePrewarmControllers.delete(controller);
   });
 }
 
-export function prewarmNativeProTaskSummary(args: NativeProTaskSummaryArgs): void {
+export function prewarmNativeProTaskSummary(
+  args: NativeProTaskSummaryArgs,
+  options?: NativeProPrewarmOptions,
+): void {
   const cleaned = cleanGlobalTaskCardSummary(args.rawText);
-  if (!cleaned) return;
+  if (!cleaned || isDocumentHiddenForSummary() || options?.signal?.aborted) return;
+  if (options?.shouldStart && !options.shouldStart()) return;
   ensureEntitlementCacheListener();
   const plugin = getNativeProPlugin();
   if (!plugin || typeof plugin.summarizeTaskSummary !== 'function') return;
   if (cachedProUnlockedState.plugin === plugin && cachedProUnlockedState.unlocked === false) return;
   const reqGen = entitlementStateGeneration;
   if (cachedProUnlockedState.plugin === plugin && cachedProUnlockedState.unlocked === true) {
-    dispatchPrewarmForPlugin(args, plugin, reqGen);
+    dispatchPrewarmForPlugin(args, plugin, reqGen, options);
     return;
   }
   void isNativeProUnlocked().then((unlocked) => {
-    if (!unlocked || getNativeProPlugin() !== plugin || entitlementStateGeneration !== reqGen) return;
-    dispatchPrewarmForPlugin(args, plugin, reqGen);
+    if (
+      !unlocked
+      || isDocumentHiddenForSummary()
+      || options?.signal?.aborted
+      || (options?.shouldStart && !options.shouldStart())
+      || getNativeProPlugin() !== plugin
+      || entitlementStateGeneration !== reqGen
+    ) {
+      return;
+    }
+    dispatchPrewarmForPlugin(args, plugin, reqGen, options);
   }).catch(() => {});
 }
 

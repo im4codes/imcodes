@@ -150,6 +150,8 @@ export function TaskPairEventChip({
   const { t, i18n } = useTranslation();
   const [expanded, setExpanded] = useState(false);
   const [isMobile, setIsMobile] = useState(isMobileLayout);
+  const [inViewport, setInViewport] = useState(() => typeof IntersectionObserver !== 'function');
+  const [docHidden, setDocHidden] = useState(() => typeof document !== 'undefined' && document.visibilityState === 'hidden');
   const [activeSplitTaskId, setActiveSplitTaskId] = useState<string | null>(() => {
     return (window as Window & { __imcodesActiveSplitTaskId?: string | null }).__imcodesActiveSplitTaskId ?? null;
   });
@@ -352,22 +354,63 @@ export function TaskPairEventChip({
       })
     : null;
   const aiChipSummary = useTaskProSummaryText(chipSummaryArgs, proUnlocked);
+  const chipSummaryArgsRef = useRef(chipSummaryArgs);
+  chipSummaryArgsRef.current = chipSummaryArgs;
+  const expandedRef = useRef(expanded);
+  expandedRef.current = expanded;
+  const inViewportRef = useRef(inViewport);
+  inViewportRef.current = inViewport;
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+    const onVis = () => setDocHidden(document.visibilityState === 'hidden');
+    onVis();
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, []);
+  useEffect(() => {
+    const el = cardRef.current;
+    if (!el || typeof IntersectionObserver !== 'function') {
+      setInViewport(true);
+      return;
+    }
+    const observer = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.target === el) {
+          setInViewport(entry.isIntersecting);
+        }
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
   const chipPrewarmKey = chipSummaryArgs
     ? `${chipSummaryArgs.taskId}\0${chipSummaryArgs.status ?? ''}\0${chipSummaryArgs.round ?? ''}\0${chipSummaryArgs.locale ?? ''}\0${chipSummaryArgs.rawText}`
     : '';
   useEffect(() => {
-    if (!proUnlocked || !chipSummaryArgs || !isNativeProTaskSummarySupported()) return;
+    const currentArgs = chipSummaryArgsRef.current;
+    if (!proUnlocked || !currentArgs || !chipPrewarmKey || expanded || !inViewport || docHidden || !isNativeProTaskSummarySupported()) return;
     const isRework = event.toStatus === 'rework' || normalizedVerb === 'REWORK';
     const isAttention = normalizedVerb === 'BLOCKED' || normalizedVerb === 'NEEDS_INPUT' || event.toStatus === 'awaiting_brain_decision';
     const isNonTerminal = !isStatus(event.toStatus) || (event.toStatus !== 'done' && event.toStatus !== 'cancelled');
     if (!isRework && !isAttention && !isNonTerminal) return;
-    scheduleTaskEventChipPrewarm(chipSummaryArgs, {
+    let active = true;
+    const cancel = scheduleTaskEventChipPrewarm(currentArgs, {
       isRework,
       isAttention,
       isNonTerminal,
       timestamp,
+      shouldStart: () => (
+        active
+        && !expandedRef.current
+        && inViewportRef.current
+        && (typeof document === 'undefined' || document.visibilityState !== 'hidden')
+      ),
     });
-  }, [proUnlocked, chipPrewarmKey]);
+    return () => {
+      active = false;
+      cancel();
+    };
+  }, [proUnlocked, chipPrewarmKey, expanded, inViewport, docHidden]);
   // One colour per status (styles.css `.task-pair-chip--<status>`).
   const statusClass = isStatus(event.toStatus) ? ` task-pair-chip--${event.toStatus}` : '';
   const clearHoverTimers = () => {

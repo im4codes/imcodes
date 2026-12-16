@@ -2507,7 +2507,7 @@ export function GlobalTaskModeView({
     void (async () => {
       try {
         while (!unmountedRef.current && proUnlockedRef.current && overviewPumpTokenRef.current === myToken) {
-          if (!canTriggerOverviewNow()) break;
+          if (!canTriggerOverviewNow() || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) break;
           const desired = computeDesiredOverviewEnrichedKey();
           if (!desired) break;
           const { ov, items: overviewCallItems, enrichedKey: reqEnrichedKey } = desired;
@@ -2581,6 +2581,8 @@ export function GlobalTaskModeView({
               liveOverviewRef.current = next;
               setLiveOverview(next);
             }
+          } else if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+            break;
           } else if (!abortController.signal.aborted) {
             overviewTriedEnrichedKeyRef.current = reqEnrichedKey;
             break;
@@ -2662,6 +2664,7 @@ export function GlobalTaskModeView({
     void (async () => {
       try {
         while (!unmountedRef.current && proUnlockedRef.current && cardPumpTokenRef.current === myToken) {
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') break;
           cardPumpDirtyRef.current = false;
           const nextItem = pickNextCardRequest();
           if (!nextItem) break;
@@ -2731,6 +2734,8 @@ export function GlobalTaskModeView({
                 kickOverviewPumpRef.current();
               }
             }
+          } else if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+            break;
           } else if (!abortController.signal.aborted) {
             cardTriedThisPassRef.current.add(request.key);
             if (priority === 'high') {
@@ -2742,10 +2747,11 @@ export function GlobalTaskModeView({
         if (cardPumpTokenRef.current === myToken) {
           cardInFlightRef.current = null;
           cardPumpTokenRef.current = null;
-          if (cardPumpDirtyRef.current && !unmountedRef.current && proUnlockedRef.current) {
+          const visibleNow = typeof document === 'undefined' || document.visibilityState !== 'hidden';
+          if (visibleNow && cardPumpDirtyRef.current && !unmountedRef.current && proUnlockedRef.current) {
             cardPumpDirtyRef.current = false;
             kickCardPumpRef.current();
-          } else if (!unmountedRef.current && proUnlockedRef.current) {
+          } else if (visibleNow && !unmountedRef.current && proUnlockedRef.current) {
             kickOverviewPumpRef.current();
           }
         }
@@ -2757,7 +2763,32 @@ export function GlobalTaskModeView({
   useEffect(() => {
     unmountedRef.current = false;
     const releaseSurface = setTaskModeSurfaceActive(true);
+    const onVisibilityChange = () => {
+      if (unmountedRef.current) return;
+      if (document.visibilityState === 'hidden') {
+        cardPumpTokenRef.current = null;
+        overviewPumpTokenRef.current = null;
+        cardInFlightRef.current?.abortController.abort();
+        cardInFlightRef.current = null;
+        overviewInFlightRef.current?.abortController.abort();
+        overviewInFlightRef.current = null;
+        setOverviewRefreshing(false);
+        return;
+      }
+      cardTriedThisPassRef.current.clear();
+      overviewTriedEnrichedKeyRef.current = '';
+      if (proUnlockedRef.current) {
+        kickCardPumpRef.current();
+        kickOverviewPumpRef.current();
+      }
+    };
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
     return () => {
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
       releaseSurface();
       unmountedRef.current = true;
       cardPumpTokenRef.current = null;

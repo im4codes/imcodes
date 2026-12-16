@@ -2720,9 +2720,32 @@ export function QuickInputPanel({
 
   useEffect(() => {
     if (!open || activeTab !== 'skills' || activeSkillOps.length === 0) return;
-    setOpTickNow(Date.now());
-    const timer = setInterval(() => setOpTickNow(Date.now()), 1_000);
-    return () => clearInterval(timer);
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const stopTimer = () => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+    const arm = () => {
+      stopTimer();
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      setOpTickNow(Date.now());
+      timer = setInterval(() => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+        setOpTickNow(Date.now());
+      }, 1_000);
+    };
+    arm();
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', arm);
+    }
+    return () => {
+      stopTimer();
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', arm);
+      }
+    };
   }, [open, activeTab, activeSkillOps.length]);
 
   const hasActiveSkillOps = activeSkillOps.length > 0;
@@ -2736,17 +2759,38 @@ export function QuickInputPanel({
       ...(sessionName ? { sessionName } : {}),
       ...(sessionCwd ? { projectDir: sessionCwd } : {}),
     };
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const stopTimer = () => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
     const syncOnce = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       void listStateFn(reqServerId, ctx).then((state) => {
         if (skillsMountedRef.current && skillContextKeyRef.current === reqCtxKey && state.remoteFinished) {
           onRefreshSkillsRef.current?.();
         }
       }).catch(() => {});
     };
-    syncOnce();
-    if (!hasActiveSkillOps) return;
-    const timer = setInterval(syncOnce, 2_500);
-    return () => clearInterval(timer);
+    const arm = () => {
+      stopTimer();
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      syncOnce();
+      if (!hasActiveSkillOps) return;
+      timer = setInterval(syncOnce, 2_500);
+    };
+    arm();
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', arm);
+    }
+    return () => {
+      stopTimer();
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', arm);
+      }
+    };
   }, [open, activeTab, effectiveServerId, sessionName, sessionCwd, skillContextKey, hasActiveSkillOps]);
 
   useEffect(() => {

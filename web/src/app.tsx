@@ -21552,14 +21552,29 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
     return map;
   }, [globalTaskSnapshot.servers, unifiedServers]));
+  const EMPTY_LIVE_ACTIVITY_WAITING_KEY = '[0,"",[]]';
   const lastNativeProLiveActivityKeyRef = useRef('');
   const lastNativeProLiveActivityStateRef = useRef<LiveActivitySwitchTrackerSnapshot | null>(null);
+  const lastNativeProLiveActivityWaitingKeyRef = useRef(EMPTY_LIVE_ACTIVITY_WAITING_KEY);
   const pendingNativeProLiveActivityRef = useRef<{
     snapshotKey: string;
+    waitingKey: string;
     trackerState: LiveActivitySwitchTrackerSnapshot;
     payload: Omit<Parameters<typeof updateNativeProLiveActivity>[0], 'updatedAt'>;
   } | null>(null);
   const nativeProLiveActivityTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const liveActivityScopeValidRef = useRef(false);
+  const liveActivityServerIdRef = useRef<string | null>(null);
+  liveActivityServerIdRef.current = selectedServerId?.trim() || null;
+  liveActivityScopeValidRef.current = hasNativeProPlugin()
+    && !shouldSkipNativeProLiveActivityUpdate(selectedServerId, sessionsLoaded);
+  const cancelPendingNativeProLiveActivity = useCallback(() => {
+    if (nativeProLiveActivityTimerRef.current !== null) {
+      clearTimeout(nativeProLiveActivityTimerRef.current);
+      nativeProLiveActivityTimerRef.current = null;
+    }
+    pendingNativeProLiveActivityRef.current = null;
+  }, []);
   const flushPendingNativeProLiveActivity = useCallback(() => {
     if (nativeProLiveActivityTimerRef.current !== null) {
       clearTimeout(nativeProLiveActivityTimerRef.current);
@@ -21568,12 +21583,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const pending = pendingNativeProLiveActivityRef.current;
     pendingNativeProLiveActivityRef.current = null;
     if (!pending) return;
+    if (!liveActivityScopeValidRef.current) return;
+    const pendingServerId = pending.payload.focusedServerId ?? null;
+    if (pendingServerId !== liveActivityServerIdRef.current) return;
     if (pending.snapshotKey === lastNativeProLiveActivityKeyRef.current) {
       lastNativeProLiveActivityStateRef.current = pending.trackerState;
+      lastNativeProLiveActivityWaitingKeyRef.current = pending.waitingKey;
       return;
     }
     lastNativeProLiveActivityKeyRef.current = pending.snapshotKey;
     lastNativeProLiveActivityStateRef.current = pending.trackerState;
+    lastNativeProLiveActivityWaitingKeyRef.current = pending.waitingKey;
     void updateNativeProLiveActivity({
       ...pending.payload,
       updatedAt: Date.now(),
@@ -21592,18 +21612,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return () => {
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onHide);
       if (typeof window !== 'undefined') window.removeEventListener('pagehide', onPageHide);
-      if (nativeProLiveActivityTimerRef.current !== null) {
-        clearTimeout(nativeProLiveActivityTimerRef.current);
-        nativeProLiveActivityTimerRef.current = null;
-      }
-      pendingNativeProLiveActivityRef.current = null;
+      cancelPendingNativeProLiveActivity();
     };
-  }, [flushPendingNativeProLiveActivity]);
+  }, [cancelPendingNativeProLiveActivity, flushPendingNativeProLiveActivity]);
   useEffect(() => {
-    if (!hasNativeProPlugin()) return;
-    if (shouldSkipNativeProLiveActivityUpdate(selectedServerId, sessionsLoaded)) return;
+    if (!hasNativeProPlugin() || shouldSkipNativeProLiveActivityUpdate(selectedServerId, sessionsLoaded)) {
+      cancelPendingNativeProLiveActivity();
+      return;
+    }
     const includeSubSessions = pushPreferences.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION);
     const sid = selectedServerId?.trim() || '';
+    if (
+      pendingNativeProLiveActivityRef.current
+      && (pendingNativeProLiveActivityRef.current.payload.focusedServerId ?? null) !== (sid || null)
+    ) {
+      cancelPendingNativeProLiveActivity();
+    }
     const locale = resolveAppPreferredLiveActivityLocale({
       i18nLocale: i18n?.resolvedLanguage || i18n?.language,
     });
@@ -21683,27 +21707,38 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       lastNativeProLiveActivityStateRef.current,
       nextTrackerState,
     );
+    const waitingAttentionKey = JSON.stringify([
+      waitingCount,
+      urgentPrompt ?? '',
+      activeItems
+        .filter((item) => item.state === 'waiting')
+        .map((item) => ({
+          serverId: item.serverId ?? '',
+          sessionName: item.sessionName ?? '',
+          taskId: item.taskId ?? '',
+          label: item.label,
+          detail: item.detail ?? '',
+          stage: item.stage ?? '',
+        })),
+    ]);
     const snapshotKey = JSON.stringify([runningCount, totalCount, waitingCount, completedCount ?? null, activeLabel ?? '', urgentPrompt ?? '', locale ?? '', focusedServerId ?? '', focusedSessionName ?? '', activeItems]);
     if (snapshotKey === lastNativeProLiveActivityKeyRef.current) {
-      if (nativeProLiveActivityTimerRef.current !== null) {
-        clearTimeout(nativeProLiveActivityTimerRef.current);
-        nativeProLiveActivityTimerRef.current = null;
-      }
-      pendingNativeProLiveActivityRef.current = null;
+      cancelPendingNativeProLiveActivity();
       // Sync the confirmed hydrated server scope even when the deduplicated
       // payload matches what native already holds, so a later completion on
       // the new server is never misclassified as a server-switch drop.
       lastNativeProLiveActivityStateRef.current = nextTrackerState;
+      lastNativeProLiveActivityWaitingKeyRef.current = waitingAttentionKey;
       return;
     }
-    const wasWaiting = (lastNativeProLiveActivityStateRef.current?.waitingCount ?? 0) > 0;
-    const isUrgent = waitingCount > 0 || Boolean(urgentPrompt) || (wasWaiting && waitingCount === 0);
+    const isUrgent = waitingAttentionKey !== lastNativeProLiveActivityWaitingKeyRef.current;
     const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
     if (!isUrgent && !isHidden && pendingNativeProLiveActivityRef.current?.snapshotKey === snapshotKey && nativeProLiveActivityTimerRef.current !== null) {
       return;
     }
     pendingNativeProLiveActivityRef.current = {
       snapshotKey,
+      waitingKey: waitingAttentionKey,
       trackerState: nextTrackerState,
       payload: {
         runningCount,
@@ -21727,7 +21762,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       clearTimeout(nativeProLiveActivityTimerRef.current);
     }
     nativeProLiveActivityTimerRef.current = setTimeout(flushPendingNativeProLiveActivity, 1_500);
-  }, [activeSession, flushPendingNativeProLiveActivity, globalTaskSnapshot, i18n?.language, i18n?.resolvedLanguage, isIncognitoMainSessionName, liveActivityServerNamesById, pendingQuestions, pushPreferences, selectedServerId, sessionsLoaded, subSessions, visibleMainSessions, watchLiveActivityHintVersion]);
+  }, [activeSession, cancelPendingNativeProLiveActivity, flushPendingNativeProLiveActivity, globalTaskSnapshot, i18n?.language, i18n?.resolvedLanguage, isIncognitoMainSessionName, liveActivityServerNamesById, pendingQuestions, pushPreferences, selectedServerId, sessionsLoaded, subSessions, visibleMainSessions, watchLiveActivityHintVersion]);
 
   const pcStatusMainSessionKey = useMemo(() => {
     if (!auth || !selectedServerId || manualDashboard || !activeSession) return null;
@@ -22482,20 +22517,69 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const sessionName = activeSessionInfo?.name;
     const opts = sessionName ? { sessionName } : undefined;
 
-    // Delay initial detect to avoid browser rate limit on connect (burst of subscribes + timeline requests)
-    const initialTimer = setTimeout(() => ws.repoDetect(dir, opts), 3_000);
-
-    // Retry every 15s unless we get a definitive answer
-    const interval = setInterval(() => {
+    let initialTimer: ReturnType<typeof setTimeout> | null = null;
+    let interval: ReturnType<typeof setInterval> | null = null;
+    let pendingWhenVisible = false;
+    const isTerminalStatus = () => {
       const ctx = repoContextsRef.current.get(rawDir ?? dir) ?? (isTab ? repoContextsRef.current.get(FS_SESSION_ROOT_PATH) : undefined);
-      if (ctx?.context?.status && TERMINAL_STATUSES.has(ctx.context.status)) {
-        clearInterval(interval);
+      return Boolean(ctx?.context?.status && TERMINAL_STATUSES.has(ctx.context.status));
+    };
+    const clearTimers = () => {
+      if (initialTimer !== null) { clearTimeout(initialTimer); initialTimer = null; }
+      if (interval !== null) { clearInterval(interval); interval = null; }
+    };
+    const detectOnce = () => {
+      if (isTerminalStatus()) {
+        pendingWhenVisible = false;
+        clearTimers();
         return;
       }
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        pendingWhenVisible = true;
+        return;
+      }
+      pendingWhenVisible = false;
       ws.repoDetect(dir, opts);
-    }, 15_000);
+    };
+    const arm = () => {
+      clearTimers();
+      if (isTerminalStatus()) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        pendingWhenVisible = true;
+        return;
+      }
+      if (pendingWhenVisible) {
+        pendingWhenVisible = false;
+        ws.repoDetect(dir, opts);
+      } else {
+        // Delay initial detect to avoid browser rate limit on connect (burst of subscribes + timeline requests)
+        initialTimer = setTimeout(() => {
+          initialTimer = null;
+          detectOnce();
+        }, 3_000);
+      }
+      // Retry every 15s unless we get a definitive answer
+      interval = setInterval(detectOnce, 15_000);
+    };
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        pendingWhenVisible = !isTerminalStatus();
+        clearTimers();
+        return;
+      }
+      arm();
+    };
+    arm();
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
 
-    return () => { clearTimeout(initialTimer); clearInterval(interval); };
+    return () => {
+      clearTimers();
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+    };
   }, [activeSessionInfo?.name, activeSessionInfo?.projectDir, connected, selectedShareTarget]);
 
   // Show full-screen connecting indicator while waiting for initial WS + session data.

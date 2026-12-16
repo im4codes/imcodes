@@ -410,6 +410,7 @@ describe('Task Pro summary prewarm & workspace/chat card rendering', () => {
       mobileChip.unmount();
     } finally {
       if (origUa) Object.defineProperty(window.navigator, 'userAgent', origUa);
+      else delete (window.navigator as { userAgent?: string }).userAgent;
     }
   });
 
@@ -563,6 +564,7 @@ describe('Task Pro summary prewarm & workspace/chat card rendering', () => {
     };
 
     render(<TaskPairStatusPanel events={[]} serverId="srv-1" visible />);
+    fireEvent.click(screen.getByRole('button', { name: /Expand task status/i }));
 
     await waitFor(() => {
       expect(getCachedNativeProTaskSummary({
@@ -848,5 +850,190 @@ describe('Task Pro summary prewarm & workspace/chat card rendering', () => {
 
     await new Promise((r) => setTimeout(r, 50));
     expect(summarizeTaskSummary).not.toHaveBeenCalled();
+  });
+
+  it('skips TaskPairStatusPanel prewarm while collapsed on phone and triggers once expanded without losing initial diff', async () => {
+    const summarizeTaskSummary = vi.fn(async (args: { taskId: string }) => ({
+      summary: `AI-Expanded:${args.taskId}`,
+      summarized: true,
+    }));
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true })),
+          summarizeTaskSummary,
+        },
+      },
+    });
+    const origUa = Object.getOwnPropertyDescriptor(window.navigator, 'userAgent');
+    const origWidth = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+    const origMatchMedia = window.matchMedia;
+    Object.defineProperty(window.navigator, 'userAgent', { configurable: true, value: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)' });
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    window.matchMedia = vi.fn((query: string) => ({
+      matches: query.includes('max-width: 720px') || query.includes('pointer: coarse'),
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })) as unknown as typeof window.matchMedia;
+    (window as Window & { __imcodesTaskPairSnapshot?: unknown }).__imcodesTaskPairSnapshot = {
+      serverId: 'srv-1',
+      tasks: [
+        {
+          taskId: 'tsk_phone_col_1',
+          title: 'Phone Collapsed 1',
+          status: 'working',
+          updatedAt: 2000,
+          pair: { status: 'working', flags: [], round: 1, blocking: ['P0'], startedAt: 1000, updatedAt: 2000, liveSummary: 'Collapsed background work 1' },
+        },
+        {
+          taskId: 'tsk_phone_col_2',
+          title: 'Phone Collapsed 2',
+          status: 'working',
+          updatedAt: 2100,
+          pair: { status: 'working', flags: [], round: 1, blocking: ['P0'], startedAt: 1000, updatedAt: 2100, liveSummary: 'Collapsed background work 2' },
+        },
+      ],
+    };
+
+    try {
+      render(<TaskPairStatusPanel events={[]} serverId="srv-1" visible />);
+      await new Promise((r) => setTimeout(r, 50));
+      expect(summarizeTaskSummary).not.toHaveBeenCalled();
+
+      // Expanding on phone now triggers prewarm for the visible rows cleanly.
+      fireEvent.click(screen.getByRole('button', { name: /Expand task status/i }));
+      await waitFor(() => {
+        expect(summarizeTaskSummary).toHaveBeenCalledTimes(2);
+        expect(screen.getByText('AI-Expanded:tsk_phone_col_2')).toBeTruthy();
+      });
+    } finally {
+      window.matchMedia = origMatchMedia;
+      if (origWidth) Object.defineProperty(window, 'innerWidth', origWidth);
+      if (origUa) Object.defineProperty(window.navigator, 'userAgent', origUa);
+      else delete (window.navigator as { userAgent?: string }).userAgent;
+    }
+  });
+
+  it('cancels unmounted and offscreen TaskPairEventChip prewarm before 80ms batch flush and stops queued prewarm when hidden', async () => {
+    vi.useFakeTimers();
+    const pending: Array<{ taskId: string; resolve: (v: { summary: string; summarized: boolean }) => void }> = [];
+    const summarizeTaskSummary = vi.fn((args: { taskId: string }) => (
+      new Promise<{ summary: string; summarized: boolean }>((resolve) => {
+        pending.push({ taskId: args.taskId, resolve });
+      })
+    ));
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true })),
+          summarizeTaskSummary,
+        },
+      },
+    });
+    window.dispatchEvent(new CustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, {
+      detail: { unlocked: true, active: true },
+    }));
+
+    try {
+      // 1. Mount & unmount before 80ms coalesce expires -> 0 native calls!
+      const quickChip = render(
+        <TaskPairEventChip
+          eventId="evt_unmount_fast"
+          timestamp={5000}
+          payload={{
+            taskId: 'tsk_unmount_fast',
+            title: 'Fast Unmount',
+            verb: 'REWORK',
+            toStatus: 'rework',
+            round: 1,
+            findings: [{ severity: 'P0', summary: 'Should cancel on unmount', location: 'src/a.ts' }],
+            noticeText: 'REWORK p0=1',
+          }}
+        />,
+      );
+      await vi.advanceTimersByTimeAsync(10);
+      quickChip.unmount();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(summarizeTaskSummary).not.toHaveBeenCalled();
+
+      // 2. Offscreen IntersectionObserver prevents chip prewarm until scrolled into view
+      const observers: Array<{ callback: IntersectionObserverCallback; el: Element }> = [];
+      vi.stubGlobal('IntersectionObserver', class {
+        private cb: IntersectionObserverCallback;
+        constructor(cb: IntersectionObserverCallback) { this.cb = cb; }
+        observe(el: Element) { observers.push({ callback: this.cb, el }); }
+        disconnect() {}
+        unobserve() {}
+        takeRecords() { return []; }
+      });
+      const offscreenChip = render(
+        <TaskPairEventChip
+          eventId="evt_offscreen"
+          timestamp={5100}
+          payload={{
+            taskId: 'tsk_offscreen_chip',
+            title: 'Offscreen Chip',
+            verb: 'REWORK',
+            toStatus: 'rework',
+            round: 1,
+            findings: [{ severity: 'P0', summary: 'Offscreen finding', location: 'src/b.ts' }],
+            noticeText: 'REWORK p0=1',
+          }}
+        />,
+      );
+      expect(observers.length).toBeGreaterThan(0);
+      act(() => {
+        const obs = observers[observers.length - 1]!;
+        obs.callback([{ target: obs.el, isIntersecting: false } as unknown as IntersectionObserverEntry], {} as IntersectionObserver);
+      });
+      await vi.advanceTimersByTimeAsync(200);
+      expect(summarizeTaskSummary).not.toHaveBeenCalled();
+      offscreenChip.unmount();
+      vi.unstubAllGlobals();
+      vi.stubGlobal('Capacitor', {
+        isNativePlatform: () => true,
+        Plugins: {
+          ImcodesPro: {
+            getProStatus: vi.fn(async () => ({ unlocked: true, verified: true })),
+            summarizeTaskSummary,
+          },
+        },
+      });
+
+      // 3. Queued serial prewarm item must NOT invoke native if page hides before slot grant, and skips cooldown!
+      prewarmGlobalTaskRows([
+        { taskId: 'tsk_serial_1', title: 'Serial 1', status: 'rework', round: 1, updatedAt: 2000, liveSummary: 'Serial running task 1' },
+        { taskId: 'tsk_serial_2', title: 'Serial 2', status: 'rework', round: 1, updatedAt: 1900, liveSummary: 'Serial queued task 2' },
+      ], 'en-US');
+      await vi.advanceTimersByTimeAsync(10);
+      expect(pending.map((p) => p.taskId)).toEqual(['tsk_serial_1']);
+
+      const prevVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      try {
+        pending[0]!.resolve({ summary: 'AI serial 1', summarized: true });
+        await vi.advanceTimersByTimeAsync(50);
+        expect(pending.map((p) => p.taskId)).toEqual(['tsk_serial_1']);
+      } finally {
+        if (prevVis) Object.defineProperty(document, 'visibilityState', prevVis);
+        else Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      }
+      // Returning visible and re-prewarming tsk_serial_2 succeeds with zero cooldown!
+      prewarmGlobalTaskRows([
+        { taskId: 'tsk_serial_2', title: 'Serial 2', status: 'rework', round: 1, updatedAt: 1900, liveSummary: 'Serial queued task 2' },
+      ], 'en-US');
+      await vi.advanceTimersByTimeAsync(10);
+      expect(pending.map((p) => p.taskId)).toEqual(['tsk_serial_1', 'tsk_serial_2']);
+      pending[1]!.resolve({ summary: 'AI serial 2', summarized: true });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

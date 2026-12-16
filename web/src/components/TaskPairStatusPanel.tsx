@@ -614,9 +614,27 @@ export function TaskPairStatusPanel({
         manualOpenWhileIdle,
       });
   const collapsed = baseCollapsed || (usesInlineMobileFit && cramped);
+  const [docHidden, setDocHidden] = useState(() => typeof document !== 'undefined' && document.visibilityState === 'hidden');
   useEffect(() => {
-    if (!visible || !proUnlocked || !isNativeProTaskSummarySupported()) return;
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+    const onVis = () => setDocHidden(document.visibilityState === 'hidden');
+    onVis();
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, []);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const collapsedRef = useRef(collapsed);
+  collapsedRef.current = collapsed;
+  const panelMountedRef = useRef(true);
+  useEffect(() => {
+    panelMountedRef.current = true;
+    return () => {
+      panelMountedRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    if (!visible || collapsed || docHidden || !proUnlocked || !isNativeProTaskSummarySupported()) return;
     const nextSig = new Map<string, string>();
     const changed: Array<{
       taskId: string;
@@ -667,10 +685,23 @@ export function TaskPairStatusPanel({
     const isInitial = prevProSigRef.current.size === 0;
     prevProSigRef.current = nextSig;
     const targets = changed.length > 0 ? changed : fallbackActive;
-    if (targets.length > 0) {
-      prewarmGlobalTaskRows(targets, proLocale, { isSnapshot: isInitial, ...(collapsed ? { maxItems: 2 } : {}) });
-    }
-  }, [visible, collapsed, proUnlocked, proLocale, allRows]);
+    if (targets.length === 0) return;
+    const controller = new AbortController();
+    prewarmGlobalTaskRows(targets, proLocale, {
+      isSnapshot: isInitial,
+      signal: controller.signal,
+      shouldStart: () => (
+        !controller.signal.aborted
+        && panelMountedRef.current
+        && visibleRef.current
+        && !collapsedRef.current
+        && (typeof document === 'undefined' || document.visibilityState !== 'hidden')
+      ),
+    });
+    return () => {
+      controller.abort();
+    };
+  }, [visible, collapsed, docHidden, proUnlocked, proLocale, allRows]);
   useEffect(() => {
     if ((!visible || collapsed || !hasRows) && (auditModalTarget || rowContextMenu)) {
       setAuditModalTarget(null);

@@ -2215,4 +2215,201 @@ describe('watch projection store', () => {
       vi.useRealTimers();
     }
   });
+
+  it('cancels queued native 3B requests through production coalesce and 2-slot queue when Watch unpairs or page hides without writing cooldown', async () => {
+    vi.useFakeTimers();
+    vi.resetModules();
+    let paired = true;
+    let installed = true;
+    const nativeCalls: Array<{ taskId: string; resolve: (val: { summary: string; summarized: boolean }) => void }> = [];
+    const summarizeTaskSummary = vi.fn((args: { taskId: string }) => (
+      new Promise<{ summary: string; summarized: boolean }>((resolve) => {
+        nativeCalls.push({ taskId: args.taskId, resolve });
+      })
+    ));
+    const syncSnapshot = vi.fn(async () => ({ debug_paired: paired, debug_installed: installed }));
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true })),
+          summarizeTaskSummary,
+        },
+      },
+    });
+    vi.doMock('../src/native.js', () => ({
+      isNative: () => true,
+    }));
+    vi.doMock('../src/plugins/watch-bridge.js', () => ({
+      default: {
+        activate: vi.fn(async () => ({ supported: true, activated: true, paired, installed })),
+        getStatus: vi.fn(async () => ({ supported: true, activated: true, paired, installed })),
+        syncSnapshot,
+        pushDurableEvent: vi.fn(async () => undefined),
+        addListener: vi.fn(async () => ({ remove: async () => undefined })),
+      },
+    }));
+
+    const { refreshWatchCompanionStatus, resetWatchCompanionStatusForTesting } = await import('../src/watch-bridge.js');
+    const { createWatchProjectionStore: createRealStore } = await import('../src/watch-projection.js');
+    const { resetNativeProTaskSummaryCacheForTesting } = await import('../src/pro-extension.js');
+    resetNativeProTaskSummaryCacheForTesting();
+    resetWatchCompanionStatusForTesting();
+
+    const store = createRealStore({
+      now: () => 50_000,
+      debounceMs: 10,
+    });
+
+    try {
+      expect(await refreshWatchCompanionStatus()).toBe(true);
+      store.updateFromSessionListWithSubs(
+        { id: 'srv-1', name: 'Server 1', baseUrl: 'https://s1.example' },
+        [{ name: 'deck_wp_real', project: 'WatchProd', role: 'brain', agentType: 'claude-code', state: 'working' }],
+        [],
+      );
+      store.setGlobalTasks([
+        {
+          serverId: 'srv-1',
+          serverName: 'Server 1',
+          serverOnline: true,
+          projectName: 'WatchProd',
+          brainSession: 'deck_wp_real',
+          brainLabel: 'WP',
+          taskId: 'tsk_q1',
+          title: 'Queued Task 1',
+          status: 'rework',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 0, audited: 0 },
+          liveSummary: 'Queued work item 1 needing native summary.',
+          createdAt: 1000,
+          updatedAt: 50_003,
+        },
+        {
+          serverId: 'srv-1',
+          serverName: 'Server 1',
+          serverOnline: true,
+          projectName: 'WatchProd',
+          brainSession: 'deck_wp_real',
+          brainLabel: 'WP',
+          taskId: 'tsk_q2',
+          title: 'Queued Task 2',
+          status: 'rework',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 0, audited: 0 },
+          liveSummary: 'Queued work item 2 needing native summary.',
+          createdAt: 1000,
+          updatedAt: 50_002,
+        },
+        {
+          serverId: 'srv-1',
+          serverName: 'Server 1',
+          serverOnline: true,
+          projectName: 'WatchProd',
+          brainSession: 'deck_wp_real',
+          brainLabel: 'WP',
+          taskId: 'tsk_q3',
+          title: 'Queued Task 3',
+          status: 'rework',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 0, audited: 0 },
+          liveSummary: 'Queued work item 3 waiting in 2-slot pool.',
+          createdAt: 1000,
+          updatedAt: 50_001,
+        },
+      ]);
+      store.setProUnlocked(true, 'en');
+
+      // Production 800ms coalesce elapses -> first 2 slots fill native 2-slot pool, 3rd stays queued.
+      await vi.advanceTimersByTimeAsync(850);
+      expect(nativeCalls.map((c) => c.taskId)).toEqual(['tsk_q1', 'tsk_q2']);
+
+      // Unpair Watch before releasing slots -> syncSnapshot/getStatus reports unpaired -> queued 3rd must NOT launch!
+      paired = false;
+      installed = false;
+      expect(await refreshWatchCompanionStatus()).toBe(false);
+
+      nativeCalls[0]!.resolve({ summary: 'AI 1', summarized: true });
+      nativeCalls[1]!.resolve({ summary: 'AI 2', summarized: true });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(nativeCalls.map((c) => c.taskId)).toEqual(['tsk_q1', 'tsk_q2']);
+
+      // Re-pair Watch -> 3rd runs immediately after coalesce with ZERO cooldown penalty!
+      paired = true;
+      installed = true;
+      expect(await refreshWatchCompanionStatus()).toBe(true);
+      await vi.advanceTimersByTimeAsync(850);
+      expect(nativeCalls.map((c) => c.taskId)).toEqual(['tsk_q1', 'tsk_q2', 'tsk_q3']);
+
+      // Now verify visibility hide cancels a queued 4th task cleanly and resumes on visible without cooldown!
+      store.setGlobalTasks([
+        {
+          serverId: 'srv-1',
+          serverName: 'Server 1',
+          serverOnline: true,
+          projectName: 'WatchProd',
+          brainSession: 'deck_wp_real',
+          brainLabel: 'WP',
+          taskId: 'tsk_q4',
+          title: 'Queued Task 4',
+          status: 'rework',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 0, audited: 0 },
+          liveSummary: 'Queued work item 4 waiting on occupied slots.',
+          createdAt: 1000,
+          updatedAt: 50_010,
+        },
+        {
+          serverId: 'srv-1',
+          serverName: 'Server 1',
+          serverOnline: true,
+          projectName: 'WatchProd',
+          brainSession: 'deck_wp_real',
+          brainLabel: 'WP',
+          taskId: 'tsk_q5',
+          title: 'Queued Task 5',
+          status: 'rework',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 0, audited: 0 },
+          liveSummary: 'Queued work item 5 waiting behind q3 and q4.',
+          createdAt: 1000,
+          updatedAt: 50_009,
+        },
+      ]);
+      await vi.advanceTimersByTimeAsync(850);
+      expect(nativeCalls.map((c) => c.taskId)).toEqual(['tsk_q1', 'tsk_q2', 'tsk_q3', 'tsk_q4']);
+
+      const prevVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      try {
+        document.dispatchEvent(new Event('visibilitychange'));
+        nativeCalls[2]!.resolve({ summary: 'AI 3', summarized: true });
+        nativeCalls[3]!.resolve({ summary: 'AI 4', summarized: true });
+        await vi.advanceTimersByTimeAsync(50);
+        expect(nativeCalls.map((c) => c.taskId)).toEqual(['tsk_q1', 'tsk_q2', 'tsk_q3', 'tsk_q4']);
+      } finally {
+        if (prevVis) Object.defineProperty(document, 'visibilityState', prevVis);
+        else Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      }
+      document.dispatchEvent(new Event('visibilitychange'));
+      await vi.advanceTimersByTimeAsync(850);
+      expect(nativeCalls.map((c) => c.taskId)).toEqual(['tsk_q1', 'tsk_q2', 'tsk_q3', 'tsk_q4', 'tsk_q5']);
+      nativeCalls[4]!.resolve({ summary: 'AI 5', summarized: true });
+      await vi.advanceTimersByTimeAsync(50);
+    } finally {
+      store.dispose();
+      resetWatchCompanionStatusForTesting();
+      resetNativeProTaskSummaryCacheForTesting();
+      vi.doUnmock('../src/native.js');
+      vi.doUnmock('../src/plugins/watch-bridge.js');
+      vi.resetModules();
+      vi.useRealTimers();
+    }
+  });
 });

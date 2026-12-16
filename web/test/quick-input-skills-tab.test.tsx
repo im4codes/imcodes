@@ -792,4 +792,65 @@ describe('QuickInputPanel skills tab', () => {
       document.body.querySelector('[data-testid="qp-skill-npx-result-custom-tool"] .qp-skill-npx-source')?.textContent,
     ).toBe('acme/custom-tool · quick_input.skills_npx_installs:{"count":7}');
   });
+
+  it('pauses active skill operation polling and 1s clock while document is hidden, resumes once on visible, and leaves no duplicate subscriptions', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const prevVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    try {
+      const now = 2_000_000;
+      vi.setSystemTime(now);
+      listAgentSkillsStateMock.mockImplementation(async (serverId: string) => {
+        const { syncServerAgentSkillOps } = await import('../src/api/agent-skills-store.js');
+        syncServerAgentSkillOps(serverId, [{
+          opId: 'op-vis-1',
+          action: AGENT_SKILLS_ACTION.ADD,
+          source: 'anthropics/skills',
+          names: ['pdf'],
+          startedAt: now - 5_000,
+          phase: AGENT_SKILL_OP_PHASE.DOWNLOADING,
+          downloadedBytes: 20,
+          totalBytes: 100,
+          progressPct: 20,
+        }]);
+        return { skills: [], remoteFinished: false };
+      });
+
+      const view = render(<QuickInputPanel {...props({
+        skills: [],
+        serverId: 'srv-vis-skills',
+        onInsertSkill: vi.fn(),
+        onRefreshSkills: vi.fn(),
+        openTabRequest: { tab: 'skills', seq: 1 },
+      })} />);
+      fireEvent.click(document.body.querySelector('[data-testid="qp-skill-subtab-marketplace"]')!);
+      await waitFor(() => expect(listAgentSkillsStateMock).toHaveBeenCalledTimes(1));
+
+      // Hide document -> 10s advances with ZERO listAgentSkillsState polls!
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      listAgentSkillsStateMock.mockClear();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(listAgentSkillsStateMock).not.toHaveBeenCalled();
+
+      // Restore visible -> triggers 1 immediate sync + resumes 2.5s cadence without duplicates
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(listAgentSkillsStateMock).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(2_600);
+      expect(listAgentSkillsStateMock).toHaveBeenCalledTimes(2);
+
+      view.unmount();
+      listAgentSkillsStateMock.mockClear();
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(listAgentSkillsStateMock).not.toHaveBeenCalled();
+    } finally {
+      if (prevVis) Object.defineProperty(document, 'visibilityState', prevVis);
+      else Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      vi.useRealTimers();
+    }
+  });
 });

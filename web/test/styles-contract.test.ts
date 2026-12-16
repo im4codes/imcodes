@@ -809,7 +809,7 @@ describe('styles.css regression contracts', () => {
 
     const scaledRobotRule = css.match(/\.session-live-status-emoji\.robot\.session-live-status-robot-avatar\s*\{[^}]*\}/);
     expect(scaledRobotRule).not.toBeNull();
-    expect(scaledRobotRule![0]).toMatch(/scale\(1\.125\)/);
+    expect(scaledRobotRule![0]).not.toMatch(/scale\(1\.125\)/);
   });
 
   it('P2P dropdown rounds selector uses a blue background with green borders', () => {
@@ -2925,9 +2925,9 @@ describe('styles.css regression contracts', () => {
     expect(swipeSettledRule).toMatch(/animation:\s*none/);
     expect(swipeSettledRule).toMatch(/will-change:\s*auto/);
 
-    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.controls-wrapper-running::before[\s\S]*?animation:\s*none;[\s\S]*?left:\s*0;[\s\S]*?width:\s*100%;[\s\S]*?opacity:\s*0\.9/);
+    expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.controls-wrapper-running::before[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.controls-queued-hint::after[\s\S]*?animation:\s*none/);
-    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.shortcut-btn-auto-active::before[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.shortcut-btn-auto-active::before[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.delegation-reply-card\[data-verdict\]::before[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.discussions-pulse\s*\{[^}]*will-change:\s*auto/);
 
@@ -3768,10 +3768,11 @@ describe('styles.css regression contracts', () => {
     expect(remotePulseKeyframe).toContain('transform');
     expect(remotePulseKeyframe).not.toContain('box-shadow');
 
-    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.session-live-status-inline\.idle\s+\.session-live-status-emoji\.sleep[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.session-live-status-inline\.running\s+\.session-live-status-emoji\.gear[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.session-live-status-inline\.idle\s+\.session-live-status-emoji\.sleep[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.controls-target-bubble::after[\s\S]*?animation:\s*none/);
-    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.shortcut-btn-stop-pending[\s\S]*?animation:\s*none/);
-    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.shortcut-btn-execution-clones\.is-busy[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.shortcut-btn-stop-pending[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.shortcut-btn-execution-clones\.is-busy[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.queue-append-success-toast::after[\s\S]*?animation:\s*none/);
     const uploadSignalRule = cssWithoutComments.match(/([^}]*)\{\s*animation:\s*composer-upload-signal\s+1\.1s\s+ease-in-out\s+infinite;\s*\}/);
     expect(uploadSignalRule).not.toBeNull();
@@ -3784,21 +3785,21 @@ describe('styles.css regression contracts', () => {
       '.composer-upload-transport-falling_back .composer-upload-transport-signal',
       '.composer-upload-transport-recovering .composer-upload-transport-signal',
     ]);
-    const iosPauseRule = cssWithoutComments.match(/html\[data-native-platform="ios"\]\s+\.pinch-task-mode-hint-finger--right[\s\S]*?\{\s*animation:\s*none;\s*\}/)?.[0] ?? '';
+    const iosPauseRule = cssWithoutComments.match(/html\[data-native-platform="ios"\]\s+\.controls-queued-hint::after[\s\S]*?\{\s*animation:\s*none\s*!important;\s*\}/)?.[0] ?? '';
     for (const sel of uploadSignalSelectors) {
-      expect(iosPauseRule).toContain(`html[data-native-platform="ios"] ${sel}`);
+      expect(iosPauseRule).not.toContain(`html[data-native-platform="ios"] ${sel}`);
     }
-    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.quick-sdk-install-progress-bar\.is-indeterminate[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.quick-sdk-install-progress-bar\.is-indeterminate[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.controlled-nodes-kicker-signal[\s\S]*?animation:\s*none/);
-    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.download-transfer-progress\.indeterminate\s*>\s*span[\s\S]*?animation:\s*none/);
-    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.controls-wrapper-running::before[\s\S]*?animation:\s*none[\s\S]*?width:\s*100%[\s\S]*?opacity:\s*0\.9/);
-    expect(cssWithoutComments).toMatch(/html\.pro-unlocked\[data-native-platform="ios"\]\s+\.layout\s+\.controls-wrapper-running::before[\s\S]*?animation:\s*none[\s\S]*?width:\s*100%[\s\S]*?opacity:\s*0\.9/);
+    expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.download-transfer-progress\.indeterminate\s*>\s*span[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+(?:\.layout\s+)?\.controls-wrapper-running::before[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).not.toMatch(/html\.pro-unlocked\[data-native-platform="ios"\]\s+\.layout\s+\.controls-wrapper-running::before[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.layout\s+\.global-task-mode-entry-btn[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.layout\s+\.global-task-mode-entry-btn\.is-attention[\s\S]*?animation:\s*none/);
-    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.chat-supervision-heartbeat-glyph[\s\S]*?animation:\s*none/);
-    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.layout\s+\.subcard-running-pulse::after[\s\S]*?animation:\s*none/);
-    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.layout\s+\.tab\.busy::after[\s\S]*?animation:\s*none/);
-    expect(cssWithoutComments).toMatch(/html\.pro-unlocked\[data-native-platform="ios"\]\s+\.layout\s+\.subcard-running-pulse::after[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.chat-supervision-heartbeat-glyph[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+(?:\.layout\s+)?\.subcard-running-pulse::after[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+(?:\.layout\s+)?\.tab\.busy::after[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).not.toMatch(/html\.pro-unlocked\[data-native-platform="ios"\]\s+\.layout\s+\.subcard-running-pulse::after[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+body\s+\.global-task-mode-entry-btn\.is-attention[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.view-toggle\.mobile-cloud-docs-marquee-btn::before[\s\S]*?animation:\s*none/);
   });
@@ -4041,6 +4042,46 @@ describe('styles.css regression contracts', () => {
       '.repo-job-spinner',
       '.cron-execution-spinner',
       '.gt-brief-hud-spinner',
+      // Active status icons (>=20fps)
+      '.session-live-status-inline.running .session-live-status-emoji.gear',
+      '.session-live-status-inline.thinking .session-live-status-emoji.thought',
+      '.session-live-status-inline.tool .session-live-status-emoji.tool',
+      '.session-live-status-inline.waiting .session-live-status-emoji.wait',
+      '.session-live-status-inline.idle .session-live-status-emoji.sleep',
+      // Active progress bars, running strips, and audit/supervision marquee
+      '.controls-queued-item-status-sending',
+      '.shortcut-btn-auto-active::before',
+      '.shortcut-btn-auto-active::after',
+      '.shortcut-btn-auto-active .shortcut-btn-auto-dot',
+      '.supervision-task-console-task.activity-running',
+      '.supervision-task-console-task.activity-audit-running',
+      '.supervision-heartbeat-badge.is-sending',
+      '.chat-execution-status-chip.waiting .chat-execution-status-glyph',
+      '.chat-supervision-heartbeat-glyph',
+      '.chat-thinking-dots',
+      '.chat-tool-activity.is-running::before',
+      '.chat-tool-activity.is-running .chat-tool-activity-core',
+      '.chat-tool-peek.is-running .chat-tool-peek-dot',
+      '.chat-tool-peek-pending-bar::after',
+      '.badge-connecting',
+      '.connecting-dot',
+      '.task-pair-status-dot.is-running',
+      '.shortcut-btn-stop-pending',
+      '.layout .shortcut-btn-stop-pending',
+      '.shortcut-btn-execution-clones.is-busy',
+      '.composer-upload-transport-connecting .composer-upload-transport-signal',
+      '.composer-upload-transport-falling_back .composer-upload-transport-signal',
+      '.composer-upload-transport-recovering .composer-upload-transport-signal',
+      '.quick-sdk-install-progress-bar.is-indeterminate',
+      '.download-transfer-progress.indeterminate > span',
+      '.subcard-running-pulse::after',
+      '.tab.busy::after',
+      '.controls-wrapper-running::before',
+      '.layout .controls-wrapper-running::before',
+      '.layout .subcard-running-pulse::after',
+      '.layout .tab.busy::after',
+      'html.pro-unlocked .layout .subcard-running-pulse::after',
+      'html.pro-unlocked .layout .tab.busy::after',
     ]);
 
     const iosCssCombined = `${css}\n${remoteWallCss}`;
@@ -4106,7 +4147,7 @@ describe('styles.css regression contracts', () => {
           <div class="tab busy"></div>
           <div class="controls-wrapper controls-wrapper-running">
             <div class="controls-composer-voice-ready"></div>
-            <button class="shortcut-btn shortcut-btn-auto shortcut-btn-auto-active"><span class="shortcut-btn-auto-dot"></span></button>
+            <button class="shortcut-btn shortcut-btn-auto shortcut-btn-auto-supervised shortcut-btn-auto-active"><span class="shortcut-btn-auto-dot"></span><span class="shortcut-btn-auto-label">Auto</span></button>
           </div>
           <div class="subcard subcard-running-pulse"></div>
           <button class="global-task-mode-entry-btn is-attention"></button>
@@ -4114,9 +4155,21 @@ describe('styles.css regression contracts', () => {
           <div class="discussions-progress-node is-active"><span class="discussions-progress-node-dot"></span></div>
           <div class="cloud-docs-fab"><span class="cloud-docs-fab-aura"></span></div>
           <button class="desktop-cloud-docs-btn"></button>
-          <div class="chat-tool-activity is-running"></div>
+          <div class="chat-tool-activity is-running"><span class="chat-tool-activity-core"></span></div>
           <div class="remote-desktop-wall-state is-connecting"><span class="remote-desktop-wall-status-dot"></span></div>
           <div class="spinner"></div>
+          <div class="session-usage-footer">
+            <div class="session-usage-stats">
+              <span class="session-live-status-inline running">
+                <img class="session-live-status-emoji robot session-live-status-robot-avatar" />
+                <span class="session-live-status-emoji gear">⚙️</span>
+              </span>
+              <span class="session-live-status-inline thinking"><span class="session-live-status-emoji thought">💭</span></span>
+              <span class="session-live-status-inline tool"><span class="session-live-status-emoji tool">🔍</span></span>
+              <span class="session-live-status-inline waiting"><span class="session-live-status-emoji wait">⏳</span></span>
+              <span class="session-live-status-inline idle"><span class="session-live-status-emoji sleep">💤</span></span>
+            </div>
+          </div>
         </div>
       `;
 
@@ -4125,20 +4178,45 @@ describe('styles.css regression contracts', () => {
           const el = document.querySelector(selector);
           return el ? getComputedStyle(el, pseudo).animationName : null;
         };
+        const styleOf = (selector: string) => {
+          const el = document.querySelector(selector);
+          if (!el) return null;
+          const cs = getComputedStyle(el);
+          return {
+            animationName: cs.animationName,
+            animationTimingFunction: cs.animationTimingFunction,
+            filter: cs.filter,
+            overflow: cs.overflow,
+            paddingTop: cs.paddingTop,
+            paddingLeft: cs.paddingLeft,
+            lineHeight: cs.lineHeight,
+            transform: cs.transform,
+          };
+        };
         return {
           voiceReadyAfter: anim('.controls-composer-voice-ready', '::after'),
-          autoOrbitBefore: anim('.shortcut-btn-auto-active', '::before'),
-          controlsRunningBefore: anim('.controls-wrapper-running', '::before'),
-          tabBusyAfter: anim('.tab.busy', '::after'),
-          subcardRunningAfter: anim('.subcard-running-pulse', '::after'),
           taskModeAttention: anim('.global-task-mode-entry-btn.is-attention'),
           discussionsPulse: anim('.discussions-pulse'),
           discussionsNode: anim('.discussions-progress-node.is-active'),
           cloudDocsAura: anim('.cloud-docs-fab-aura'),
           cloudDocsDesktopBefore: anim('.desktop-cloud-docs-btn', '::before'),
-          toolActivityBefore: anim('.chat-tool-activity.is-running', '::before'),
           remoteWallDot: anim('.remote-desktop-wall-status-dot'),
           spinner: anim('.spinner'),
+          autoOrbitBefore: anim('.shortcut-btn-auto-active', '::before'),
+          autoScanAfter: anim('.shortcut-btn-auto-active', '::after'),
+          autoDot: anim('.shortcut-btn-auto-active .shortcut-btn-auto-dot'),
+          controlsRunningBefore: anim('.controls-wrapper-running', '::before'),
+          tabBusyAfter: anim('.tab.busy', '::after'),
+          subcardRunningAfter: anim('.subcard-running-pulse', '::after'),
+          toolActivityBefore: anim('.chat-tool-activity.is-running', '::before'),
+          toolActivityCore: anim('.chat-tool-activity.is-running .chat-tool-activity-core'),
+          liveGear: styleOf('.session-live-status-inline.running .session-live-status-emoji.gear'),
+          liveThought: styleOf('.session-live-status-inline.thinking .session-live-status-emoji.thought'),
+          liveTool: styleOf('.session-live-status-inline.tool .session-live-status-emoji.tool'),
+          liveWait: styleOf('.session-live-status-inline.waiting .session-live-status-emoji.wait'),
+          liveSleep: styleOf('.session-live-status-inline.idle .session-live-status-emoji.sleep'),
+          liveRobot: styleOf('.session-live-status-emoji.robot.session-live-status-robot-avatar'),
+          liveInline: styleOf('.session-live-status-inline.running'),
         };
       });
 
@@ -4152,7 +4230,8 @@ describe('styles.css regression contracts', () => {
       expect(browserAnim.taskModeAttention).not.toBe('none');
       expect(browserAnim.remoteWallDot).not.toBe('none');
 
-      // Native iOS dark & light (including pro-unlocked): ambient animations stopped, transient spinner kept
+      // Native iOS dark & light (including pro-unlocked): ambient idle animations stopped,
+      // while scrolling status bars, active progress indicators, audit marquee, spinner, and 5 status icons stay active
       for (const attrs of [
         'data-native-platform="ios"',
         'data-native-platform="ios" class="pro-unlocked"',
@@ -4161,13 +4240,43 @@ describe('styles.css regression contracts', () => {
       ]) {
         await page.setContent(`<!doctype html><html ${attrs}><head><style>${css}\n${lightCss}\n${remoteWallCss}</style></head><body>${htmlBody}</body></html>`);
         const iosAnim = await sampleAnimations();
-        for (const [key, value] of Object.entries(iosAnim)) {
-          if (key === 'spinner') {
-            expect(value, `[${attrs}] transient spinner remains active`).not.toBe('none');
-          } else {
-            expect(value, `[${attrs}] ambient animation "${key}" should be disabled`).toBe('none');
-          }
+        const ambientKeys = [
+          'voiceReadyAfter',
+          'taskModeAttention',
+          'discussionsPulse',
+          'discussionsNode',
+          'cloudDocsAura',
+          'cloudDocsDesktopBefore',
+          'remoteWallDot',
+        ] as const;
+        for (const key of ambientKeys) {
+          expect(iosAnim[key], `[${attrs}] ambient animation "${key}" should be disabled`).toBe('none');
         }
+        const activeKeys = [
+          'spinner',
+          'autoOrbitBefore',
+          'autoScanAfter',
+          'autoDot',
+          'controlsRunningBefore',
+          'tabBusyAfter',
+          'subcardRunningAfter',
+          'toolActivityBefore',
+          'toolActivityCore',
+        ] as const;
+        for (const key of activeKeys) {
+          expect(iosAnim[key], `[${attrs}] active indicator "${key}" should remain animated`).not.toBe('none');
+        }
+        for (const statusKey of ['liveGear', 'liveThought', 'liveTool', 'liveWait', 'liveSleep'] as const) {
+          const st = iosAnim[statusKey]!;
+          expect(st.animationName, `[${attrs}] ${statusKey} keeps smooth animation`).not.toBe('none');
+          expect(st.animationTimingFunction, `[${attrs}] ${statusKey} must not step-throttle`).not.toContain('steps(');
+          expect(st.filter, `[${attrs}] ${statusKey} avoids tight filter clipping`).toBe('none');
+          expect(st.overflow, `[${attrs}] ${statusKey} allows unclipped motion`).toBe('visible');
+        }
+        expect(iosAnim.liveGear!.paddingLeft).toBe('2px');
+        expect(iosAnim.liveTool!.paddingLeft).toBe('2px');
+        expect(iosAnim.liveInline!.overflow).toBe('visible');
+        expect(iosAnim.liveRobot!.transform).not.toContain('1.125');
       }
 
       await page.close();

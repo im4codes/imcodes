@@ -633,9 +633,9 @@ function WebRtcRemoteDesktopPanel({
   const [pointerMovesUnmapped, setPointerMovesUnmapped] = useState(0);
   const [pointerMovesIngress, setPointerMovesIngress] = useState(0);
   const [pointerMovesOutside, setPointerMovesOutside] = useState(0);
-  const [pointerMoveIngressBySource, setPointerMoveIngressBySource] = useState(
-    pointerMoveIngressBySourceRef.current,
-  );
+  const [pointerMoveIngressBySource, setPointerMoveIngressBySource] = useState(() => ({
+    ...pointerMoveIngressBySourceRef.current,
+  }));
   const [transfers, setTransfers] = useState<RemoteDesktopTransferRow[]>([]);
   const [transferError, setTransferError] = useState<string | null>(null);
   const [filePanelOpen, setFilePanelOpen] = useState(false);
@@ -2947,9 +2947,17 @@ function WebRtcRemoteDesktopPanel({
   };
 
   useEffect(() => {
-    if (!nerdStatsOpen) return;
+    if (!nerdStatsOpen || !isSurfaceVisible) return;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const stopTimer = () => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
     const syncDiagnostics = () => {
-      // Only sync while the diagnostics drawer is visible so normal pointer traffic
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      // Only sync while the diagnostics drawer and panel are visible so normal pointer traffic
       // never triggers 1 Hz panel-wide re-renders.
       setPointerMovesSeen((current) => (
         current === pointerMovesSeenRef.current ? current : pointerMovesSeenRef.current
@@ -2970,10 +2978,23 @@ function WebRtcRemoteDesktopPanel({
         ) ? current : { ...next };
       });
     };
-    syncDiagnostics();
-    const timer = setInterval(syncDiagnostics, 1_000);
-    return () => clearInterval(timer);
-  }, [nerdStatsOpen]);
+    const arm = () => {
+      stopTimer();
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      syncDiagnostics();
+      timer = setInterval(syncDiagnostics, 1_000);
+    };
+    arm();
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', arm);
+    }
+    return () => {
+      stopTimer();
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', arm);
+      }
+    };
+  }, [nerdStatsOpen, isSurfaceVisible]);
 
   const sendDesktopPointerMove = useCallback((
     clientX: number,

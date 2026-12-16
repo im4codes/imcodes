@@ -3404,4 +3404,79 @@ describe('GlobalTaskModeView smart summaries', () => {
     expect(rawTextsCalled).not.toContain('Executor live progress for regular task');
     expect(rawTextsCalled).not.toContain('Older brain message before block');
   });
+
+  it('recovers skipped card summaries and live overview when returning visible with no new task push', async () => {
+    const summarizeTaskSummary = vi.fn(async (args: { taskId: string }) => ({
+      summary: `AI:${args.taskId}`,
+      summarized: true,
+    }));
+    const summarizeLiveOverview = vi.fn(async () => ({
+      summary: 'Recovered foreground overview',
+      summarized: true,
+    }));
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          summarizeTaskSummary,
+          summarizeLiveOverview,
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true, isTrialEligible: false })),
+        },
+      },
+    });
+
+    const { GlobalTaskModeView } = await import('../src/components/GlobalTaskModeView.js');
+    globalTaskModeStore.setState({
+      loading: false,
+      connected: true,
+      connecting: false,
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      brains: [],
+      tasks: [
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_vis_rec',
+          brainLabel: 'Main',
+          taskId: 'tsk_vis_rec',
+          title: 'Visibility Recovery Card',
+          status: 'working',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 0, audited: 0 },
+          liveSummary: 'Waiting on visibility return without extra push',
+          createdAt: 100,
+          updatedAt: 500,
+          isTerminal: false,
+          needsAttention: false,
+        },
+      ],
+    });
+
+    const prevVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    try {
+      render(<GlobalTaskModeView onExit={vi.fn()} onJumpToSession={vi.fn()} proUnlocked />);
+      await new Promise((r) => setTimeout(r, 50));
+      expect(summarizeTaskSummary).not.toHaveBeenCalled();
+      expect(summarizeLiveOverview).not.toHaveBeenCalled();
+
+      // Switch back visible WITHOUT mutating globalTaskModeStore -> card summary and overview recover cleanly!
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      await waitFor(() => {
+        expect(summarizeTaskSummary).toHaveBeenCalledTimes(1);
+        expect(summarizeLiveOverview).toHaveBeenCalledTimes(1);
+        expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Recovered foreground overview');
+        expect(screen.getByText('AI:tsk_vis_rec')).toBeTruthy();
+      });
+    } finally {
+      if (prevVis) Object.defineProperty(document, 'visibilityState', prevVis);
+      else Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    }
+  });
 });

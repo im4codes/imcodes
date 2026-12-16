@@ -8845,5 +8845,70 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
       expect(video.style.width).toBe('');
       expect(video.style.height).toBe('');
     });
+
+    it('pauses 1s diagnostics timer when hidden or surface inactive and resyncs once on visible restore', async () => {
+      vi.useFakeTimers();
+      const prevVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+      let rendered: Awaited<ReturnType<typeof renderPanel>> | undefined;
+      try {
+        rendered = await renderPanel(undefined, [REMOTE_DESKTOP_CAPABILITY], { active: true });
+        const { container, stage, getByRole, rerender } = rendered;
+        act(() => {
+          (getByRole('button', { name: 'remote_desktop.nerd_stats_show' }) as HTMLButtonElement).click();
+        });
+        const getIngressTitle = () =>
+          container.querySelector('.remote-desktop-diagnostics span[title]')?.getAttribute('title') ?? '';
+        expect(getIngressTitle()).toContain('stage mouse 0');
+
+        // Hide document -> pointer traffic updates ref, but 1s diagnostics timer MUST NOT sync DOM while hidden
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+        act(() => {
+          document.dispatchEvent(new Event('visibilitychange'));
+          stage.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 50, clientY: 50 }));
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(3_500);
+        });
+        expect(getIngressTitle()).toContain('stage mouse 0');
+
+        // Visible restore syncs once immediately!
+        Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+        act(() => {
+          document.dispatchEvent(new Event('visibilitychange'));
+        });
+        expect(getIngressTitle()).not.toContain('stage mouse 0');
+
+        // Inactive panel (active: false) also suppresses 1s diagnostics updates
+        const snapshotBeforeInactive = getIngressTitle();
+        rerender(
+          <RemoteDesktopPanel
+            machine={{
+              serverId: 'server-1',
+              refName: 'controlled-1',
+              displayName: 'Windows',
+              os: 'win',
+              online: true,
+              execEnabled: true,
+              accessRole: 'owner',
+              capabilities: [REMOTE_DESKTOP_CAPABILITY],
+            }}
+            onClose={vi.fn()}
+            active={false}
+          />,
+        );
+        act(() => {
+          stage.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 80, clientY: 80 }));
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(2_500);
+        });
+        expect(getIngressTitle()).toBe(snapshotBeforeInactive);
+      } finally {
+        rendered?.unmount();
+        if (prevVis) Object.defineProperty(document, 'visibilityState', prevVis);
+        else Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+        vi.useRealTimers();
+      }
+    });
   });
 });

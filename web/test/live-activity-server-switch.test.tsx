@@ -264,6 +264,7 @@ vi.mock('../src/ws-client.js', () => ({
     askAnswer = vi.fn();
     sendSessionMessage = vi.fn();
     repoDetect = vi.fn();
+    notifyForegrounded = vi.fn();
     resumeConnection = vi.fn();
     reconnectNow = vi.fn();
     subscribeTerminal = vi.fn();
@@ -1045,5 +1046,193 @@ describe('App Live Activity server switch regression', () => {
       waitingCount: 1,
       urgentPrompt: 'Urgent check?',
     });
+  }, 20_000);
+
+  it('drops pending old-server Live Activity timer and pagehide flush when switching to an unloaded server', async () => {
+    render(<App />);
+    await waitFor(() => expect(screen.getByTitle('Beta Box')).toBeTruthy(), { timeout: 5000 });
+    await waitFor(() => expect(wsInstances.some((w) => w.serverId === 'srv-a')).toBe(true), { timeout: 5000 });
+    const wsA = wsInstances.filter((w) => w.serverId === 'srv-a').at(-1)!;
+    await waitFor(() => expect(updateLiveActivitySpy).toHaveBeenCalledTimes(1), { timeout: 5000 });
+    updateLiveActivitySpy.mockClear();
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    // First hydrate & flush 1 active running session on Server A so native tracker holds active Server A state.
+    act(() => {
+      wsA.emitMessage({
+        type: 'session_list',
+        sessions: [
+          { name: 'deck_a_brain', project: 'Alpha Brain', role: 'brain', agentType: 'claude-code-sdk', state: 'running', projectDir: '/work/alpha' },
+        ],
+      });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_550);
+    });
+    expect(updateLiveActivitySpy).toHaveBeenCalledTimes(1);
+    expect(updateLiveActivitySpy.mock.calls[0]![0]).toMatchObject({ focusedServerId: 'srv-a', runningCount: 1 });
+    updateLiveActivitySpy.mockClear();
+
+    // Queue a non-urgent Server A update (runningCount: 2, 1500ms timer armed).
+    act(() => {
+      wsA.emitMessage({
+        type: 'session_list',
+        sessions: [
+          { name: 'deck_a_brain', project: 'Alpha Brain', role: 'brain', agentType: 'claude-code-sdk', state: 'running', projectDir: '/work/alpha' },
+          { name: 'deck_a_two', project: 'Alpha Two', role: 'brain', agentType: 'codex-sdk', state: 'running', projectDir: '/work/alpha2' },
+        ],
+      });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(updateLiveActivitySpy).not.toHaveBeenCalled();
+
+    // Switch to unloaded Server B -> sessionsLoaded resets to false -> pending Server A timer + pagehide must NOT send!
+    const prevWsLenB = wsInstances.length;
+    fireEvent.click(screen.getByTitle('Beta Box'));
+    await waitFor(() => expect(wsInstances.length).toBeGreaterThan(prevWsLenB));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_800);
+    });
+    expect(updateLiveActivitySpy).not.toHaveBeenCalled();
+
+    act(() => {
+      window.dispatchEvent(new Event('pagehide'));
+    });
+    expect(updateLiveActivitySpy).not.toHaveBeenCalled();
+
+    // Hydrate Server B with 0 running -> suppresses completion alert using last SENT Server A state cleanly
+    const wsB = wsInstances.filter((w) => w.serverId === 'srv-b').at(-1)!;
+    act(() => {
+      wsB.emitMessage({ type: 'session_list', sessions: [] });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_550);
+    });
+    expect(updateLiveActivitySpy).toHaveBeenCalledTimes(1);
+    expect(updateLiveActivitySpy.mock.calls[0]![0]).toMatchObject({
+      focusedServerId: 'srv-b',
+      runningCount: 0,
+      suppressCompletionAlert: true,
+    });
+  }, 20_000);
+
+  it('coalesces unrelated changes during ongoing waiting, flushes prompt swap at same count and resolution immediately, and pauses repoDetect when hidden', async () => {
+    render(<App />);
+    await waitFor(() => expect(wsInstances.some((w) => w.serverId === 'srv-a')).toBe(true), { timeout: 5000 });
+    const wsA = wsInstances.filter((w) => w.serverId === 'srv-a').at(-1)!;
+    await waitFor(() => expect(updateLiveActivitySpy).toHaveBeenCalledTimes(1), { timeout: 5000 });
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    act(() => {
+      wsA.emitMessage({ type: 'session.event', event: 'connected' });
+      wsA.emitMessage({
+        type: 'session_list',
+        sessions: [
+          { name: 'deck_a_brain', project: 'Alpha Brain', role: 'brain', agentType: 'claude-code-sdk', state: 'running', projectDir: '/work/alpha' },
+          { name: 'deck_a_second', project: 'Alpha Second', role: 'brain', agentType: 'codex-sdk', state: 'running', projectDir: '/work/second' },
+        ],
+      });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_550);
+    });
+    // Clear initial repoDetect timer so we can isolate hidden/visible cadence cleanly
+    wsA.repoDetect.mockClear();
+
+    // 1. Trigger initial waiting question on background session -> immediate flush
+    updateLiveActivitySpy.mockClear();
+    act(() => {
+      wsA.emitMessage({
+        type: 'timeline.event',
+        event: {
+          id: 'evt-q1',
+          ts: Date.now(),
+          sessionId: 'deck_a_second',
+          type: 'ask.question',
+          payload: { toolUseId: 'toolu_q1', waitMs: 60_000, questions: [{ question: 'First prompt?' }] },
+        },
+      });
+    });
+    expect(updateLiveActivitySpy).toHaveBeenCalledTimes(1);
+    expect(updateLiveActivitySpy.mock.calls[0]![0]).toMatchObject({
+      waitingCount: 1,
+      urgentPrompt: 'First prompt?',
+    });
+
+    // 2. While waiting stays unchanged, unrelated runningCount / totalCount change MUST coalesce >= 1200ms!
+    updateLiveActivitySpy.mockClear();
+    act(() => {
+      wsA.emitMessage({
+        type: 'session_list',
+        sessions: [
+          { name: 'deck_a_brain', project: 'Alpha Brain', role: 'brain', agentType: 'claude-code-sdk', state: 'running', projectDir: '/work/alpha' },
+          { name: 'deck_a_second', project: 'Alpha Second', role: 'brain', agentType: 'codex-sdk', state: 'running', projectDir: '/work/second' },
+          { name: 'deck_a_extra', project: 'Alpha Extra', role: 'brain', agentType: 'codex-sdk', state: 'running', projectDir: '/work/extra' },
+        ],
+      });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(updateLiveActivitySpy).not.toHaveBeenCalled();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(600);
+    });
+    expect(updateLiveActivitySpy).toHaveBeenCalledTimes(1);
+    expect(updateLiveActivitySpy.mock.calls[0]![0]).toMatchObject({
+      runningCount: 2,
+      waitingCount: 1,
+      urgentPrompt: 'First prompt?',
+    });
+
+    // 3. Same waitingCount (1) but prompt swaps to a new question -> flushes IMMEDIATELY (0ms)!
+    updateLiveActivitySpy.mockClear();
+    act(() => {
+      wsA.emitMessage({
+        type: 'timeline.event',
+        event: {
+          id: 'evt-q2',
+          ts: Date.now() + 10,
+          sessionId: 'deck_a_second',
+          type: 'ask.question',
+          payload: { toolUseId: 'toolu_q2', waitMs: 60_000, questions: [{ question: 'Second prompt?' }] },
+        },
+      });
+    });
+    expect(updateLiveActivitySpy).toHaveBeenCalledTimes(1);
+    expect(updateLiveActivitySpy.mock.calls[0]![0]).toMatchObject({
+      waitingCount: 1,
+      urgentPrompt: 'Second prompt?',
+    });
+
+    // 4. Waiting resolves (1 -> 0) when switching to that session -> flushes IMMEDIATELY!
+    updateLiveActivitySpy.mockClear();
+    fireEvent.click(screen.getByTestId('switch-session-deck_a_second'));
+    expect(updateLiveActivitySpy).toHaveBeenCalledTimes(1);
+    expect(updateLiveActivitySpy.mock.calls[0]![0]).toMatchObject({
+      waitingCount: 0,
+    });
+
+    // 5. Hidden pauses 15s repoDetect polling, and returning visible triggers one immediate catch-up without duplicate timers
+    const prevVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    try {
+      document.dispatchEvent(new Event('visibilitychange'));
+      wsA.repoDetect.mockClear();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(35_000);
+      });
+      expect(wsA.repoDetect).not.toHaveBeenCalled();
+
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(wsA.repoDetect).toHaveBeenCalledTimes(1);
+    } finally {
+      if (prevVis) Object.defineProperty(document, 'visibilityState', prevVis);
+      else Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    }
   }, 20_000);
 });
