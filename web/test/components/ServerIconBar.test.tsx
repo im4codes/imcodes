@@ -264,4 +264,55 @@ describe('ServerIconBar labels', () => {
     expect(container.querySelector('[data-testid="server-icon-seq-s2"]')?.textContent).toBe('3');
     expect(container.querySelector('[data-testid="server-icon-seq-s3"]')?.textContent).toBe('4');
   });
+
+  it('renders the + add-server button at the bottom of the server group (after folded servers, before utility buttons) and even when 0 or all servers are folded', () => {
+    const onAddServer = vi.fn();
+    const onDownloads = vi.fn();
+    const onSettings = vi.fn();
+    const onHome = vi.fn();
+    const { container, rerender } = render(
+      <ServerIconBar
+        servers={[server('a', 'vm-124'), server('b', 'vm-125')]}
+        activeServerId="a"
+        foldedServerIds={new Set(['b'])}
+        foldedOpen
+        onToggleFolded={() => {}}
+        onSelectServer={() => {}}
+        onAddServer={onAddServer}
+        onDownloads={onDownloads}
+        onSettings={onSettings}
+        onHome={onHome}
+      />,
+    );
+
+    const buttons = [...container.querySelectorAll('button.server-icon')];
+    const addIdx = buttons.findIndex((b) => b.getAttribute('data-testid') === 'server-icon-add-api-key');
+    const foldedServerIdx = buttons.findIndex((b) => b.getAttribute('aria-label') === 'vm-125');
+    const dlIdx = buttons.findIndex((b) => b.getAttribute('data-testid') === 'server-icon-downloads');
+    expect(addIdx).toBeGreaterThan(-1);
+    expect(addIdx).toBe(foldedServerIdx + 1);
+    expect(dlIdx).toBe(addIdx + 1);
+    const addBtn = buttons[addIdx] as HTMLButtonElement;
+    expect(addBtn.textContent?.trim()).toBe('+');
+    expect(addBtn.getAttribute('title')).toBe('sidebar.add_server_api_key');
+    expect(addBtn.getAttribute('aria-label')).toBe('sidebar.add_server_api_key');
+
+    fireEvent.click(addBtn);
+    expect(onAddServer).toHaveBeenCalledTimes(1);
+
+    // 0 servers boundary
+    rerender(
+      <ServerIconBar
+        servers={[]}
+        activeServerId={null}
+        onSelectServer={() => {}}
+        onAddServer={onAddServer}
+        onHome={onHome}
+      />,
+    );
+    const emptyAddBtn = container.querySelector('[data-testid="server-icon-add-api-key"]') as HTMLButtonElement;
+    expect(emptyAddBtn).toBeTruthy();
+    fireEvent.click(emptyAddBtn);
+    expect(onAddServer).toHaveBeenCalledTimes(2);
+  });
 });

@@ -436,6 +436,18 @@ html[data-theme="light"] .layout .server-icon:hover {
   border-color: var(--light-border-strong);
 }
 
+html[data-theme="light"] .layout .server-icon-add {
+  border-style: dashed;
+  border-color: var(--light-border-strong);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .layout .server-icon-add:hover {
+  border-style: solid;
+  border-color: #0284c7;
+  color: #0369a1;
+}
+
 html[data-theme="light"] .layout .server-icon-active,
 html[data-theme="light"] .layout .server-icon-active:hover {
   background: #e0f2fe;
@@ -480,6 +492,11 @@ html[data-theme="light"] .layout .server-item.active {
 html[data-theme="light"] .server-item.offline,
 html[data-theme="light"] .layout .server-item.offline {
   color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .server-item.server-item-add,
+html[data-theme="light"] .layout .server-item.server-item-add {
+  color: #0369a1;
 }
 
 html[data-theme="light"] .server-folded-toggle-wide,

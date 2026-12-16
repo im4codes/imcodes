@@ -1673,6 +1673,8 @@ describe('generic i18n coverage guard', () => {
       }
       expect(String(messages.quick_input.skills_btn_tooltip_mounted)).toContain('{{count}}');
       expect(String(messages.quick_input.skill_unmount)).toContain('{{name}}');
+      expect(typeof messages.sidebar?.add_server_api_key, `${locale}:sidebar.add_server_api_key`).toBe('string');
+      expect(String(messages.sidebar?.add_server_api_key).trim().length, `${locale}:sidebar.add_server_api_key`).toBeGreaterThan(0);
     }
   });
 });

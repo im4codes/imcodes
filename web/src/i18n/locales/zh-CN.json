@@ -3440,7 +3440,8 @@
     "expand_all": "全部展开",
     "collapse_all": "全部折叠",
     "drag_to_resize": "拖动调整宽度",
-    "serverNav": "服务器导航"
+    "serverNav": "服务器导航",
+    "add_server_api_key": "添加服务器（API 密钥）"
   },
   "subsessionBar": {
     "switch_to_vertical": "将子会话切换为竖排栏",

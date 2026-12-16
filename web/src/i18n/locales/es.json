@@ -3440,7 +3440,8 @@
     "expand_all": "Expandir todo",
     "collapse_all": "Contraer todo",
     "drag_to_resize": "Arrastra para cambiar el tamaño",
-    "serverNav": "Navegación de servidores"
+    "serverNav": "Navegación de servidores",
+    "add_server_api_key": "Añadir servidor (Claves API)"
   },
   "subsessionBar": {
     "switch_to_vertical": "Cambiar subsesiones a la barra vertical",

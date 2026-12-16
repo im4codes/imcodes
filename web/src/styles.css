@@ -460,6 +460,8 @@ html.native-ios-mac .chat-dl-btn {
 .server-item:hover { background: rgba(8,145,178,0.14); color: #f1f5f9; box-shadow: inset 0 1px 0 rgba(255,255,255,0.035); }
 .server-item.active { background: linear-gradient(90deg, rgba(34,211,238,0.18), rgba(15,23,42,0.30)); border-left-color: var(--chrome-accent); color: #bfdbfe; box-shadow: inset 0 0 18px rgba(34,211,238,0.08); }
 .server-item.offline { color: #64748b; }
+.server-item.server-item-add { color: #7dd3fc; font-weight: 500; }
+.server-item-add-plus { display: inline-flex; align-items: center; justify-content: center; width: 14px; font-size: 15px; line-height: 1; font-weight: 700; flex-shrink: 0; }
 .server-item-dot { font-size: 8px; flex-shrink: 0; }
 .server-item-pin { flex: 0 0 auto; font-size: 11px; line-height: 1; }
 .server-item-text { display: flex; flex-direction: column; min-width: 0; flex: 1 1 auto; overflow: hidden; gap: 1px; }
@@ -15033,6 +15035,8 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .server-icon-active { background: linear-gradient(180deg, rgba(34,211,238,0.28), rgba(29,78,216,0.30)); color: #fff; border-color: rgba(34,211,238,0.68); border-radius: 11px; box-shadow: 0 0 0 1px rgba(34,211,238,0.16), 0 0 18px rgba(34,211,238,0.22), inset 0 1px 0 rgba(255,255,255,0.08); }
 .server-icon-folded-toggle { gap: 4px; height: 26px; margin-top: 4px; }
 .server-icon-folded-toggle.server-folded-toggle-active { color: #a5f3fc; border-color: rgba(34,211,238,0.68); background: rgba(8,145,178,0.25); }
+.server-icon-add { border-style: dashed; border-color: rgba(148,163,184,0.38); color: #94a3b8; font-size: 18px; line-height: 1; font-weight: 500; }
+.server-icon-add:hover { border-style: solid; border-color: rgba(34,211,238,0.52); color: #38bdf8; }
 .server-icon-active:hover { background: linear-gradient(180deg, rgba(34,211,238,0.32), rgba(29,78,216,0.34)); border-radius: 11px; }
 .server-icon-letter { display: flex; flex-direction: column; align-items: center; justify-content: center; max-width: 100%; line-height: 1; pointer-events: none; }
 .server-icon-pin { position: absolute; left: -5px; top: -6px; z-index: 2; width: 12px; height: 12px; display: inline-flex; align-items: center; justify-content: center; font-size: 7px; line-height: 1; overflow: hidden; pointer-events: none; }

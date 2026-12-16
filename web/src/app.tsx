@@ -440,6 +440,7 @@ import { TaskModeGestureHud, type TaskModeGestureHudHandle } from './components/
 import { mergeUsageUpdate } from './usage-data.js';
 import { FoldedServerToggle } from './components/FoldedServerToggle.js';
 import { ServerIconBar } from './components/ServerIconBar.js';
+import type { DashboardTab } from './pages/DashboardPage.js';
 import { PushStatusBadge } from './components/PushStatusBadge.js';
 import { NewDevicePushPrompt, type NewDevicePushPromptServer } from './components/NewDevicePushPrompt.js';
 import { Sidebar, loadSidebarCollapsed, saveSidebarCollapsed } from './components/Sidebar.js';
@@ -6298,6 +6299,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // ── Settings / Admin ────────────────────────────────────────────────────────
   const [showDownloadsModal, setShowDownloadsModal] = useState(false);
   const [showSettingsPage, setShowSettingsPage] = useState(false);
+  const [requestedDashboardTab, setRequestedDashboardTab] = useState<{ tab: DashboardTab; nonce: number } | null>(null);
+  const requestedDashboardTabNonceRef = useRef(0);
   const [settingsFocusTarget, setSettingsFocusTarget] = useState<{
     section: 'voice-hotwords';
     projectKey?: VoiceHotwordProjectInput;
@@ -17529,6 +17532,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     selectedSharedEntryIdRef.current = null;
     setSelectedSharedEntryId(null);
     setActiveSession(null, { remember: false, keepSubWindows: true });
+    setRequestedDashboardTab(null);
     closeMobileServerMenu();
   }, [closeMobileServerMenu, persistActiveSessionBeforeLeave, resetServerScopedOverlaysAndTargets, setActiveSession]);
 
@@ -18369,6 +18373,27 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [closeControlledNodes, scheduleMainChatScrollToBottom]);
   const returnToMainWindowRef = useRef(returnToMainWindow);
   returnToMainWindowRef.current = returnToMainWindow;
+  const handleOpenApiKeys = useCallback(() => {
+    setShowDownloadsModal(false);
+    setShowSettingsPage(false);
+    setShowUsageSummaryPage(false);
+    setShowAdminPage(false);
+    setShowEnterpriseConsole(false);
+    closeControlledNodes();
+    setShowCloudDocs(false);
+    setShowTaskMode(false);
+    setRemoteDesktopGuestAccess(null);
+    if (remoteDesktopWorkspaceOpenRef.current && !remoteDesktopWorkspaceMinimizedRef.current) {
+      setRemoteDesktopWorkspaceMinimized(true);
+    }
+    if (remoteDesktopWallOpenRef.current && !remoteDesktopWallMinimizedRef.current) {
+      setRemoteDesktopWallMinimized(true);
+    }
+    handleBackToDashboard();
+    closeSidebar();
+    requestedDashboardTabNonceRef.current += 1;
+    setRequestedDashboardTab({ tab: 'keys', nonce: requestedDashboardTabNonceRef.current });
+  }, [closeControlledNodes, closeSidebar, handleBackToDashboard]);
   const jumpToAskQuestionSession = useCallback((sessionName: string) => {
     setManualDashboard(false);
     setShowTaskMode(false);
@@ -21500,6 +21525,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       </button>
     );
   };
+  const renderMobileAddServerButton = (testId: string) => (
+    <button
+      type="button"
+      class="server-item server-item-add"
+      data-testid={testId}
+      title={trans('sidebar.add_server_api_key')}
+      aria-label={trans('sidebar.add_server_api_key')}
+      onClick={handleOpenApiKeys}
+    >
+      <span class="server-item-add-plus" aria-hidden="true">+</span>
+      <span class="server-item-text">{trans('sidebar.add_server_api_key')}</span>
+    </button>
+  );
 
   const taskModeOnboardingShortcutMac = isMacPlatform();
   const taskModeOnboardingShortcutChord = !isMobile
@@ -21552,6 +21590,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             onDownloads={() => setShowDownloadsModal(true)}
             onSettings={() => setShowSettingsPage(true)}
             onHome={handleBackToDashboard}
+            onAddServer={handleOpenApiKeys}
             isAdmin={isAdmin}
             onAdmin={() => setShowAdminPage(true)}
             sharedServerStates={managedSharedServerStateById}
@@ -21803,6 +21842,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           {servers.length === 0 && (
             <div style={{ padding: '12px 16px', fontSize: 12, color: '#475569' }}>No devices</div>
           )}
+          {renderMobileAddServerButton('sidebar-add-api-key')}
         </div>
         <div style={{ flex: 1 }} />
         {selectedServerInfo && (connected || daemonStats || daemonVersionForDisplay) && (
@@ -21928,6 +21968,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 onTogglePrivateDeviceBlock={handleToggleSharedPrivateDeviceBlock}
                 proUnlocked={nativeProUnlocked}
                 nativeProSupported={hasNativeProPlugin()}
+                requestedTab={requestedDashboardTab}
               />
             </Suspense>
           </div>
@@ -22948,6 +22989,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                     onRefresh={() => void refreshSharedEntries()}
                     onTogglePrivateDeviceBlock={handleToggleSharedPrivateDeviceBlock}
                   />
+                  {renderMobileAddServerButton('mobile-sidebar-add-api-key')}
                 </div>
               )}
               {/* Session tree — collapsible via sidebar toggle */}

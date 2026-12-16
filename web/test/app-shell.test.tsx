@@ -740,8 +740,8 @@ vi.mock('../src/pages/ServerSetupPage.js', () => ({
 }));
 vi.mock('../src/pages/NativeAuthBridge.js', () => ({ NativeAuthBridge: textComponent('native-auth-bridge') }));
 vi.mock('../src/pages/DashboardPage.js', () => ({
-  DashboardPage: ({ sharedEntries = [], servers = [], onDeleteServer }: any) => (
-    <div>
+  DashboardPage: ({ sharedEntries = [], servers = [], onDeleteServer, requestedTab }: any) => (
+    <div data-testid="dashboard-page-root" data-requested-tab={requestedTab ? `${requestedTab.tab}:${requestedTab.nonce}` : ''}>
       <span>dashboard-page</span>
       <span data-testid="dashboard-shared-count">{sharedEntries.length}</span>
       {servers.map((server: any) => <button key={server.id} onClick={() => onDeleteServer?.(server)}>dashboard-delete-{server.id}</button>)}
@@ -833,12 +833,13 @@ vi.mock('../src/pages/CronManager.js', () => ({
 }));
 
 vi.mock('../src/components/ServerIconBar.js', () => ({
-  ServerIconBar: ({ servers, returnHintServerId, pinnedServerIds, foldedServerIds, foldedOpen, onToggleFolded, onSelectServer, onOpenSharedEntry, onSettings, onAdmin, onHome, onToggleSidebar, onServerContextMenu }: any) => (
+  ServerIconBar: ({ servers, returnHintServerId, pinnedServerIds, foldedServerIds, foldedOpen, onToggleFolded, onSelectServer, onOpenSharedEntry, onSettings, onAdmin, onHome, onAddServer, onToggleSidebar, onServerContextMenu }: any) => (
     <div data-testid="server-icon-bar" data-return-hint-server-id={returnHintServerId ?? ''}>
       server-icon-bar
       <button onClick={onSettings}>server-settings</button>
       <button onClick={onAdmin}>server-admin</button>
       <button onClick={onHome}>server-home</button>
+      {onAddServer && <button data-testid="server-icon-add-api-key" onClick={onAddServer}>+</button>}
       <button onClick={onToggleSidebar}>server-toggle-sidebar</button>
       <button onClick={() => onSelectServer?.(servers?.[0]?.id, servers?.[0]?.name)}>server-select</button>
       {servers?.some((server: any) => foldedServerIds?.has(server.id)) && (
@@ -5843,6 +5844,72 @@ describe('App shell', () => {
         expect(serverBarBtn.classList.contains('active')).toBe(true);
       } finally {
         Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUA });
+      }
+    }, 30_000);
+
+    it('opens Dashboard API Keys from desktop ServerIconBar + button (including overlays and repeat clicks), clears on Home, and closes mobile drawer', async () => {
+      seedLogin('srv-1');
+      installApi();
+      const { App } = await importApp();
+
+      // 1. Desktop flow: start on active server -> open Settings overlay -> click + -> closes Settings and opens Dashboard keys:1
+      const view = render(<App />);
+      await expectActive('deck_alpha_brain');
+
+      fireEvent.click(screen.getByText('server-settings'));
+      await waitFor(() => expect(screen.getByText('settings-page')).toBeTruthy());
+
+      fireEvent.click(screen.getByTestId('server-icon-add-api-key'));
+      await waitFor(() => {
+        expect(screen.queryByText('settings-page')).toBeNull();
+        const dash = screen.getByTestId('dashboard-page-root');
+        expect(dash.getAttribute('data-requested-tab')).toBe('keys:1');
+      });
+
+      // Clicking + again while already on Dashboard bumps nonce -> keys:2
+      fireEvent.click(screen.getByTestId('server-icon-add-api-key'));
+      await waitFor(() => {
+        expect(screen.getByTestId('dashboard-page-root').getAttribute('data-requested-tab')).toBe('keys:2');
+      });
+
+      // Clicking Home resets requestedDashboardTab so normal dashboard default does not stay pinned to keys
+      fireEvent.click(screen.getByText('server-home'));
+      await waitFor(() => {
+        expect(screen.getByTestId('dashboard-page-root').getAttribute('data-requested-tab')).toBe('');
+      });
+
+      // Desktop .server-list add button also triggers API keys jump
+      fireEvent.click(screen.getByTestId('sidebar-add-api-key'));
+      await waitFor(() => {
+        expect(screen.getByTestId('dashboard-page-root').getAttribute('data-requested-tab')).toBe('keys:3');
+      });
+      view.unmount();
+
+      // 2. Mobile drawer flow: expand server list -> click bottom + -> closes drawer and opens Dashboard keys
+      const origUA = navigator.userAgent;
+      Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
+      localStorage.setItem('mobile_hide_server_bar', '0');
+      try {
+        seedLogin('srv-1');
+        installApi();
+        const mobileView = render(<App />);
+        await expectActive('deck_alpha_brain');
+
+        fireEvent.click(mobileView.container.querySelector('.mobile-sidebar-toggle')!);
+        await waitFor(() => expect(mobileView.container.querySelector('.mobile-sidebar-overlay.open')).toBeTruthy());
+
+        const mobileAddBtn = mobileView.container.querySelector('[data-testid="mobile-sidebar-add-api-key"]') as HTMLButtonElement;
+        expect(mobileAddBtn).toBeTruthy();
+        expect(mobileAddBtn.classList.contains('server-item-add')).toBe(true);
+        fireEvent.click(mobileAddBtn);
+
+        await waitFor(() => {
+          expect(mobileView.container.querySelector('.mobile-sidebar-overlay.open')).toBeNull();
+          expect(screen.getByTestId('dashboard-page-root').getAttribute('data-requested-tab')).toBe('keys:1');
+        });
+        mobileView.unmount();
+      } finally {
+        Object.defineProperty(navigator, 'userAgent', { configurable: true, value: origUA });
       }
     }, 30_000);
 

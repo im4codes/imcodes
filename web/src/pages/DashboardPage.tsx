@@ -21,7 +21,7 @@ import {
   type SharedEntrySummary,
 } from '../api.js';
 
-type DashboardTab = 'devices' | 'keys' | 'account';
+export type DashboardTab = 'devices' | 'keys' | 'account';
 
 interface Props {
   servers?: ServerInfo[];
@@ -44,6 +44,7 @@ interface Props {
   proUnlocked?: boolean;
   nativeProSupported?: boolean;
   onOpenPro?: () => void;
+  requestedTab?: { tab: DashboardTab; nonce: number } | null;
 }
 
 interface ServerInfo {
@@ -118,6 +119,7 @@ export function DashboardPage({
   proUnlocked: proUnlockedProp,
   nativeProSupported: nativeProSupportedProp,
   onOpenPro,
+  requestedTab = null,
 }: Props) {
   const { t } = useTranslation();
   const resolvedProUnlocked = useNativeProUnlocked(proUnlockedProp);
@@ -127,8 +129,9 @@ export function DashboardPage({
   const [cliControlStateByServer, setCliControlStateByServer] = useState<Record<string, ServerCliControlViewState>>({});
   const [keys, setKeys] = useState<ApiKeyInfo[]>([]);
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState<DashboardTab>('devices');
-  const [visitedTabs, setVisitedTabs] = useState<Set<DashboardTab>>(() => new Set(['devices']));
+  const [activeTab, setActiveTab] = useState<DashboardTab>(() => requestedTab?.tab ?? 'devices');
+  const [visitedTabs, setVisitedTabs] = useState<Set<DashboardTab>>(() => new Set([requestedTab?.tab ?? 'devices']));
+  const lastRequestedTabNonceRef = useRef<number | null>(requestedTab?.nonce ?? null);
   const tabRefs = useRef<Partial<Record<DashboardTab, HTMLButtonElement | null>>>({});
   const cliControlConfirmTimersRef = useRef<Record<string, number>>({});
   const serversRef = useRef<ServerInfo[]>(servers);
@@ -173,6 +176,13 @@ export function DashboardPage({
       return next;
     });
   };
+
+  useEffect(() => {
+    if (!requestedTab) return;
+    if (lastRequestedTabNonceRef.current === requestedTab.nonce) return;
+    lastRequestedTabNonceRef.current = requestedTab.nonce;
+    selectTab(requestedTab.tab);
+  }, [requestedTab]);
 
   useEffect(() => {
     return () => {

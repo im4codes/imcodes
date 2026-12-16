@@ -3440,7 +3440,8 @@
     "expand_all": "Expand all",
     "collapse_all": "Collapse all",
     "drag_to_resize": "Drag to resize",
-    "serverNav": "Server navigation"
+    "serverNav": "Server navigation",
+    "add_server_api_key": "Add server (API Keys)"
   },
   "subsessionBar": {
     "switch_to_vertical": "Switch sub-sessions to vertical rail",

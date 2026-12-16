@@ -3440,7 +3440,8 @@
     "expand_all": "全部展開",
     "collapse_all": "全部折疊",
     "drag_to_resize": "拖動調整寬度",
-    "serverNav": "伺服器導覽"
+    "serverNav": "伺服器導覽",
+    "add_server_api_key": "新增伺服器（API 金鑰）"
   },
   "subsessionBar": {
     "switch_to_vertical": "將子工作階段切換為直向欄",

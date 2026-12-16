@@ -3440,7 +3440,8 @@
     "expand_all": "すべて展開",
     "collapse_all": "すべて折りたたむ",
     "drag_to_resize": "ドラッグしてサイズ変更",
-    "serverNav": "サーバーナビゲーション"
+    "serverNav": "サーバーナビゲーション",
+    "add_server_api_key": "サーバーを追加（API キー）"
   },
   "subsessionBar": {
     "switch_to_vertical": "サブセッションを縦レールに切り替え",

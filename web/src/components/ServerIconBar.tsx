@@ -49,6 +49,7 @@ interface Props {
   workspaceAggregateActive?: boolean;
   workspaceAggregateCount?: number;
   onSelectWorkspaceAggregate?: () => void;
+  onAddServer?: () => void;
 }
 
 export function ServerIconBar({
@@ -75,6 +76,7 @@ export function ServerIconBar({
   workspaceAggregateActive = false,
   workspaceAggregateCount = 0,
   onSelectWorkspaceAggregate,
+  onAddServer,
 }: Props) {
   const { t } = useTranslation();
   // One short label per server, unique across the list; recomputed when a server is added, renamed or removed.
@@ -252,6 +254,18 @@ export function ServerIconBar({
         />
       )}
       {foldedOpen && foldedServers.map(({ server, label }) => renderServer(server, label))}
+      {onAddServer && (
+        <button
+          type="button"
+          class="server-icon server-icon-add"
+          data-testid="server-icon-add-api-key"
+          title={t('sidebar.add_server_api_key')}
+          aria-label={t('sidebar.add_server_api_key')}
+          onClick={onAddServer}
+        >
+          +
+        </button>
+      )}
 
       {/* Spacer — push bottom icons down */}
       <div style={{ flex: 1 }} />
