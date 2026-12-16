@@ -1975,4 +1975,113 @@ describe('CloudDocsMainChatFloat', () => {
     document.documentElement.style.zoom = '';
     document.documentElement.style.removeProperty('--imcodes-ui-zoom');
   });
+
+  it('cancels an in-flight FAB drag cleanly when heightStorageKey changes or hideFab turns true without leaking across scenes', () => {
+    const { ws } = createSharedMockWs();
+    const mainChat = makeMainChatContext(ws);
+    const keyA = 'imcodes:fab:scene-a';
+    const keyB = 'imcodes:fab:scene-b';
+    localStorage.setItem(`${keyA}:fab-position`, JSON.stringify({ right: 40, bottom: 40 }));
+    localStorage.setItem(`${keyB}:fab-position`, JSON.stringify({ right: 200, bottom: 180 }));
+
+    const view = render(
+      <div data-testid="fab-switch-host" style={{ position: 'relative', width: '900px', height: '700px' }}>
+        <CloudDocsMainChatFloat mainChat={mainChat} heightStorageKey={keyA} />
+      </div>,
+    );
+    const host = screen.getByTestId('fab-switch-host');
+    Object.defineProperty(host, 'clientWidth', { configurable: true, value: 900 });
+    Object.defineProperty(host, 'clientHeight', { configurable: true, value: 700 });
+    Object.defineProperty(host, 'offsetWidth', { configurable: true, value: 900 });
+    Object.defineProperty(host, 'offsetHeight', { configurable: true, value: 700 });
+    vi.spyOn(host, 'getBoundingClientRect').mockReturnValue({
+      left: 0, top: 0, width: 900, height: 700, right: 900, bottom: 700, x: 0, y: 0, toJSON: () => ({}),
+    });
+    act(() => {
+      window.dispatchEvent(new Event('resize'));
+    });
+
+    const fab = screen.getByTestId('cloud-docs-main-chat-fab');
+    Object.defineProperty(fab, 'offsetWidth', { configurable: true, value: 40 });
+    Object.defineProperty(fab, 'offsetHeight', { configurable: true, value: 40 });
+    const setPointerCapture = vi.fn();
+    const releasePointerCapture = vi.fn();
+    Object.defineProperty(fab, 'setPointerCapture', { configurable: true, value: setPointerCapture });
+    Object.defineProperty(fab, 'releasePointerCapture', { configurable: true, value: releasePointerCapture });
+    Object.defineProperty(fab, 'hasPointerCapture', { configurable: true, value: () => true });
+
+    // Start dragging in scene A
+    fireEvent(fab, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+      button: 0, clientX: 840, clientY: 640, pointerId: 96,
+    }));
+    fireEvent(window, Object.assign(new Event('pointermove', { bubbles: true }), {
+      clientX: 790, clientY: 590, pointerId: 96,
+    }));
+    expect(fab.className).toContain('is-dragging');
+    expect(screen.getByTestId('cloud-docs-mini-chat-interaction-shield')).toBeTruthy();
+    expect(setPointerCapture).toHaveBeenCalledWith(96);
+
+    // Switch heightStorageKey mid-drag from keyA -> keyB
+    view.rerender(
+      <div data-testid="fab-switch-host" style={{ position: 'relative', width: '900px', height: '700px' }}>
+        <CloudDocsMainChatFloat mainChat={mainChat} heightStorageKey={keyB} />
+      </div>,
+    );
+    expect(releasePointerCapture).toHaveBeenCalledWith(96);
+    expect(fab.className).not.toContain('is-dragging');
+    expect(screen.queryByTestId('cloud-docs-mini-chat-interaction-shield')).toBeNull();
+    expect(fab.style.right).toBe('200px');
+    expect(fab.style.bottom).toBe('180px');
+
+    // Continuing pointermove and releasing pointerup with the stale pointerId must NOT affect scene B or overwrite either storage entry
+    fireEvent(window, Object.assign(new Event('pointermove', { bubbles: true }), {
+      clientX: 700, clientY: 500, pointerId: 96,
+    }));
+    fireEvent(window, Object.assign(new Event('pointerup', { bubbles: true }), {
+      clientX: 700, clientY: 500, pointerId: 96,
+    }));
+    expect(fab.style.right).toBe('200px');
+    expect(fab.style.bottom).toBe('180px');
+    expect(JSON.parse(localStorage.getItem(`${keyA}:fab-position`) || '{}')).toEqual({ right: 40, bottom: 40 });
+    expect(JSON.parse(localStorage.getItem(`${keyB}:fab-position`) || '{}')).toEqual({ right: 200, bottom: 180 });
+
+    // Start dragging in scene B, then hideFab becomes true mid-drag
+    fireEvent(fab, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+      button: 0, clientX: 680, clientY: 500, pointerId: 97,
+    }));
+    fireEvent(window, Object.assign(new Event('pointermove', { bubbles: true }), {
+      clientX: 650, clientY: 470, pointerId: 97,
+    }));
+    expect(fab.className).toContain('is-dragging');
+
+    view.rerender(
+      <div data-testid="fab-switch-host" style={{ position: 'relative', width: '900px', height: '700px' }}>
+        <CloudDocsMainChatFloat mainChat={mainChat} heightStorageKey={keyB} hideFab />
+      </div>,
+    );
+    expect(releasePointerCapture).toHaveBeenCalledWith(97);
+    expect(screen.queryByTestId('cloud-docs-mini-chat-interaction-shield')).toBeNull();
+
+    // Continuing stale drag while hidden & releasing must not mutate storage
+    fireEvent(window, Object.assign(new Event('pointermove', { bubbles: true }), {
+      clientX: 600, clientY: 400, pointerId: 97,
+    }));
+    fireEvent(window, Object.assign(new Event('pointerup', { bubbles: true }), {
+      clientX: 600, clientY: 400, pointerId: 97,
+    }));
+    expect(JSON.parse(localStorage.getItem(`${keyB}:fab-position`) || '{}')).toEqual({ right: 200, bottom: 180 });
+
+    // Restoring hideFab={false} shows scene B's stored FAB position and normal click still works
+    view.rerender(
+      <div data-testid="fab-switch-host" style={{ position: 'relative', width: '900px', height: '700px' }}>
+        <CloudDocsMainChatFloat mainChat={mainChat} heightStorageKey={keyB} hideFab={false} />
+      </div>,
+    );
+    const restoredFab = screen.getByTestId('cloud-docs-main-chat-fab');
+    expect(restoredFab.style.right).toBe('200px');
+    expect(restoredFab.style.bottom).toBe('180px');
+    expect(restoredFab.className).not.toContain('is-dragging');
+    fireEvent.click(restoredFab);
+    expect(screen.getByTestId('cloud-docs-mini-chat')).toBeTruthy();
+  });
 });

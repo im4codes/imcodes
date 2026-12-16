@@ -536,6 +536,7 @@ export function CloudDocsMainChatFloat({
   const fabRef = useRef<HTMLButtonElement | null>(null);
   const resizeHandleRefs = useRef<Partial<Record<ResizeDir, HTMLDivElement | null>>>({});
   const cleanupDragRef = useRef<(() => void) | null>(null);
+  const cleanupFabDragRef = useRef<(() => void) | null>(null);
   const suppressFabClickRef = useRef(false);
   const suppressFabClickTimerRef = useRef<number | null>(null);
 
@@ -586,6 +587,7 @@ export function CloudDocsMainChatFloat({
   }, [isEntering, entranceEpoch]);
 
   useEffect(() => {
+    cleanupFabDragRef.current?.();
     setCustomHeight(readStoredMiniChatHeight(heightStorageKey, safeMinHeight, maxHeight));
     const storedLayout = readStoredMiniChatLayout(heightStorageKey, safeMinWidth, maxWidth);
     setCustomWidth(storedLayout.width);
@@ -598,6 +600,12 @@ export function CloudDocsMainChatFloat({
     setUndockedSizeCap(null);
     setUndockedMinFloor(null);
   }, [clearSuppressFabClick, heightStorageKey, maxHeight, maxWidth, safeMinHeight, safeMinWidth]);
+
+  useEffect(() => {
+    if (!hideFab) return;
+    cleanupFabDragRef.current?.();
+    clearSuppressFabClick();
+  }, [clearSuppressFabClick, hideFab]);
 
   useEffect(() => {
     if (!expanded) {
@@ -674,6 +682,7 @@ export function CloudDocsMainChatFloat({
 
   useEffect(() => () => {
     cleanupDragRef.current?.();
+    cleanupFabDragRef.current?.();
     clearSuppressFabClick();
   }, [clearSuppressFabClick]);
 
@@ -785,7 +794,9 @@ export function CloudDocsMainChatFloat({
     callbacks: {
       onMove: (dx: number, dy: number) => void;
       onCommit: () => void;
+      onCancel?: () => void;
       preventDefault?: boolean;
+      kind?: 'fab' | 'panel';
     },
   ) => {
     if (typeof event.button === 'number' && event.button !== 0) return;
@@ -793,7 +804,9 @@ export function CloudDocsMainChatFloat({
       event.preventDefault();
     }
     event.stopPropagation();
-    cleanupDragRef.current?.();
+    const interactionKind = callbacks.kind === 'fab' ? 'fab' : 'panel';
+    const activeCleanupRef = interactionKind === 'fab' ? cleanupFabDragRef : cleanupDragRef;
+    activeCleanupRef.current?.();
 
     const startX = event.clientX;
     const startY = event.clientY;
@@ -811,12 +824,13 @@ export function CloudDocsMainChatFloat({
     let cleaned = false;
 
     const onMove = (moveEvent: PointerEvent) => {
+      if (cleaned) return;
       if (pointerId != null && moveEvent.pointerId != null && moveEvent.pointerId !== pointerId) return;
       const cssZoom = getActiveCssZoom(doc);
       callbacks.onMove((moveEvent.clientX - startX) / cssZoom, (moveEvent.clientY - startY) / cssZoom);
     };
 
-    const cleanup = () => {
+    const cleanup = (committed = false) => {
       if (cleaned) return;
       cleaned = true;
       window.removeEventListener('pointermove', onMove);
@@ -833,16 +847,25 @@ export function CloudDocsMainChatFloat({
         }
       }
       releaseGuard();
-      cleanupDragRef.current = null;
-      setIsDragging(false);
-      setIsDraggingFab(false);
-      setIsResizing(false);
-      setActiveResizeDir(null);
+      if (activeCleanupRef.current === cleanup) {
+        activeCleanupRef.current = null;
+      }
+      if (interactionKind === 'fab') {
+        setIsDraggingFab(false);
+      } else {
+        setIsDragging(false);
+        setIsResizing(false);
+        setActiveResizeDir(null);
+      }
+      if (!committed) {
+        callbacks.onCancel?.();
+      }
     };
 
     const onUp = (upEvent: PointerEvent) => {
+      if (cleaned) return;
       if (pointerId != null && upEvent.pointerId != null && upEvent.pointerId !== pointerId) return;
-      cleanup();
+      cleanup(true);
       callbacks.onCommit();
     };
 
@@ -855,7 +878,7 @@ export function CloudDocsMainChatFloat({
       cleanup();
     };
 
-    cleanupDragRef.current = cleanup;
+    activeCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onCancel);
@@ -1201,8 +1224,10 @@ export function CloudDocsMainChatFloat({
 
     let didDrag = false;
     let latestPos: MiniChatPosition | null = null;
+    const preDragPosition = fabPosition;
 
     beginPointerInteraction(event, {
+      kind: 'fab',
       preventDefault: false,
       onMove: (dx, dy) => {
         if (!didDrag && Math.hypot(dx, dy) < FAB_DRAG_THRESHOLD_PX) return;
@@ -1233,6 +1258,11 @@ export function CloudDocsMainChatFloat({
           armSuppressFabClick();
         }
       },
+      onCancel: () => {
+        if (didDrag) {
+          setFabPosition(preDragPosition);
+        }
+      },
     });
   }, [
     armSuppressFabClick,
@@ -1241,6 +1271,7 @@ export function CloudDocsMainChatFloat({
     containerSize.height,
     containerSize.width,
     effectiveFabPosition,
+    fabPosition,
     heightStorageKey,
   ]);
 
