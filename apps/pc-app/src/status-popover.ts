@@ -1113,6 +1113,31 @@ export function createPcAppStatusPopover(deps: PcAppStatusPopoverDeps): PcAppSta
     }
   };
 
+  const awaitFullScreenExit = (targetWin: StatusPopoverWindowLike, shouldPresent: boolean): boolean => {
+    if (shouldPresent) {
+      wantOpenAfterFullscreenExit = true;
+    }
+    const canAwaitLeaveEvent = (
+      deps.surface === 'darwin'
+      && typeof targetWin.setFullScreen === 'function'
+      && typeof targetWin.on === 'function'
+    );
+    try {
+      targetWin.setFullScreenable?.(false);
+      if (exitingFullScreenWin !== targetWin) {
+        exitingFullScreenWin = targetWin;
+        targetWin.setFullScreen?.(false);
+      }
+      if (canAwaitLeaveEvent || targetWin.isFullScreen?.()) {
+        return true;
+      }
+    } catch {
+      // Ignore disposed window edge cases.
+    }
+    exitingFullScreenWin = null;
+    return false;
+  };
+
   const ensureWindow = (anchorBounds: PcAppWorkArea): StatusPopoverWindowLike | null => {
     if (disposed) return null;
     if (win && !win.isDestroyed?.()) return win;
@@ -1166,24 +1191,15 @@ export function createPcAppStatusPopover(deps: PcAppStatusPopoverDeps): PcAppSta
     });
     created.on?.('enter-full-screen', () => {
       if (disposed || win !== created || created.isDestroyed?.()) return;
+      let nextShouldPresent = wantOpenAfterFullscreenExit;
       if (visible) {
-        wantOpenAfterFullscreenExit = true;
+        nextShouldPresent = true;
         visible = false;
         deps.onVisibilityChanged?.(false);
       }
-      try {
-        created.setFullScreenable?.(false);
-        if (exitingFullScreenWin !== created) {
-          exitingFullScreenWin = created;
-          created.setFullScreen?.(false);
-        }
-        if (created.isFullScreen?.()) {
-          return;
-        }
-      } catch {
-        // Ignore disposed window edge cases.
+      if (awaitFullScreenExit(created, nextShouldPresent)) {
+        return;
       }
-      exitingFullScreenWin = null;
       if (wantOpenAfterFullscreenExit && lastAnchorBounds) {
         wantOpenAfterFullscreenExit = false;
         presentWindow(created, lastAnchorBounds);
@@ -1195,10 +1211,8 @@ export function createPcAppStatusPopover(deps: PcAppStatusPopoverDeps): PcAppSta
       }
     });
     created.on?.('leave-full-screen', () => {
-      if (disposed || win !== created || created.isDestroyed?.()) return;
-      if (exitingFullScreenWin === created) {
-        exitingFullScreenWin = null;
-      }
+      if (disposed || win !== created || created.isDestroyed?.() || exitingFullScreenWin !== created) return;
+      exitingFullScreenWin = null;
       const shouldPresent = wantOpenAfterFullscreenExit;
       wantOpenAfterFullscreenExit = false;
       applySurfaceGuards(created);
@@ -1284,21 +1298,10 @@ export function createPcAppStatusPopover(deps: PcAppStatusPopoverDeps): PcAppSta
       lastBlurHiddenAt = 0;
       const targetWin = ensureWindow(anchorBounds);
       if (!targetWin) return false;
-      if (targetWin.isFullScreen?.()) {
-        wantOpenAfterFullscreenExit = true;
-        try {
-          targetWin.setFullScreenable?.(false);
-          if (exitingFullScreenWin !== targetWin) {
-            exitingFullScreenWin = targetWin;
-            targetWin.setFullScreen?.(false);
-          }
-          if (targetWin.isFullScreen?.()) {
-            return true;
-          }
-        } catch {
-          // Ignore disposed window edge cases.
+      if (exitingFullScreenWin === targetWin || targetWin.isFullScreen?.()) {
+        if (awaitFullScreenExit(targetWin, true)) {
+          return true;
         }
-        exitingFullScreenWin = null;
       }
       wantOpenAfterFullscreenExit = false;
       presentWindow(targetWin, anchorBounds);

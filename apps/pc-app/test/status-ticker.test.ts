@@ -2553,7 +2553,7 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     expect(darwinWin.calls.some((c) => c.method === 'hide')).toBe(true);
     expect(darwinPopover.isVisible()).toBe(false);
 
-    // Closing or disposing while awaiting leave-full-screen drops delayed leave-full-screen cleanly
+    // Clicking or disposing while awaiting leave-full-screen drops delayed leave-full-screen cleanly
     darwinWin.setFullScreenState(true);
     darwinWin.calls.length = 0;
     darwinPopover.open(darwinAnchor);
@@ -2562,6 +2562,62 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     darwinWin.completeLeaveFullScreen();
     expect(darwinWin.calls).toHaveLength(0);
     expect(darwinPopover.isVisible()).toBe(false);
+
+    // Early isFullScreen() === false desync on darwin: setFullScreen(false) flips query to false BEFORE leave-full-screen fires
+    const desyncWin = createMockWindow(false);
+    const desyncPopover = createPcAppStatusPopover({
+      surface: 'darwin',
+      iconPath: null,
+      getLocale: () => 'en',
+      getWorkArea: () => ({ x: 0, y: 25, width: 1440, height: 875 }),
+      createWindow: () => desyncWin.win,
+      onFocusMainWindow: () => {},
+      onSetEnabled: () => {},
+    });
+    expect(desyncPopover.open(darwinAnchor)).toBe(true);
+    // Unsolicited leave-full-screen while already open and NOT exiting fullscreen must NOT hide the popover
+    desyncWin.calls.length = 0;
+    desyncWin.emitter.emit('leave-full-screen');
+    expect(desyncPopover.isVisible()).toBe(true);
+    expect(desyncWin.calls.some((c) => c.method === 'hide')).toBe(false);
+    desyncWin.emitter.emit('blur');
+
+    // Now simulate isFullScreen() flipping to false immediately on setFullScreen(false) while leave-full-screen arrives late
+    desyncWin.setFullScreenState(true);
+    desyncWin.setBoundsRaw({ x: 0, y: 0, width: 1440, height: 900 });
+    desyncWin.calls.length = 0;
+    expect(desyncPopover.open(darwinAnchor)).toBe(true);
+    expect(desyncWin.win.isFullScreen?.()).toBe(false);
+    // Repeated open(updatedAnchor) while leave-full-screen is still pending must keep waiting without duplicate setFullScreen(false)
+    expect(desyncPopover.open(updatedAnchor)).toBe(true);
+    expect(desyncWin.calls.filter((c) => c.method === 'setFullScreen')).toHaveLength(1);
+    expect(desyncWin.calls.some((c) => c.method === 'setBounds')).toBe(false);
+    expect(desyncWin.calls.some((c) => c.method === 'show')).toBe(false);
+    expect(desyncWin.calls.some((c) => c.method === 'focus')).toBe(false);
+    expect(desyncPopover.isVisible()).toBe(false);
+    // Delayed leave-full-screen arrives -> presents cleanly at latest anchor and does NOT hide afterward
+    desyncWin.calls.length = 0;
+    desyncWin.completeLeaveFullScreen();
+    expect(desyncWin.calls.some((c) => c.method === 'setBounds')).toBe(true);
+    expect(desyncWin.calls.some((c) => c.method === 'show')).toBe(true);
+    expect(desyncWin.calls.some((c) => c.method === 'focus')).toBe(true);
+    expect(desyncWin.calls.some((c) => c.method === 'hide')).toBe(false);
+    expect(desyncPopover.isVisible()).toBe(true);
+    expect(desyncWin.getBounds().width).toBe(STATUS_POPOVER_WIDTH);
+    expect(desyncWin.getBounds().x).toBeGreaterThan(700);
+
+    // Same desync on enter-full-screen while visible: query flips false immediately, late leave-full-screen still restores bounds & shows cleanly
+    desyncWin.setFullScreenState(true);
+    desyncWin.setBoundsRaw({ x: 0, y: 0, width: 1440, height: 900 });
+    desyncWin.calls.length = 0;
+    desyncWin.emitter.emit('enter-full-screen');
+    expect(desyncWin.win.isFullScreen?.()).toBe(false);
+    expect(desyncWin.calls.some((c) => c.method === 'show')).toBe(false);
+    expect(desyncPopover.isVisible()).toBe(false);
+    desyncWin.completeLeaveFullScreen();
+    expect(desyncWin.calls.some((c) => c.method === 'show')).toBe(true);
+    expect(desyncWin.calls.some((c) => c.method === 'hide')).toBe(false);
+    expect(desyncPopover.isVisible()).toBe(true);
 
     const disposeWin = createMockWindow(true);
     const disposePopover = createPcAppStatusPopover({
@@ -2606,5 +2662,14 @@ describe('PC App status ticker core, macOS Tray ticker, and Windows status pill'
     expect(winWin.calls.some((c) => c.method === 'setFullScreenable' && c.args[0] === false)).toBe(true);
     expect(winWin.calls.some((c) => c.method === 'setVisibleOnAllWorkspaces')).toBe(false);
     expect(winWin.calls.some((c) => c.method === 'setAlwaysOnTop' && c.args[0] === true && c.args[1] === 'pop-up-menu')).toBe(true);
+
+    // Windows synchronous fullscreen exit still presents immediately without waiting for leave-full-screen
+    winWin.emitter.emit('blur');
+    winWin.setFullScreenState(true);
+    winWin.calls.length = 0;
+    expect(winPopover.open({ x: 1400, y: 980, width: 180, height: 34 })).toBe(true);
+    expect(winWin.calls.some((c) => c.method === 'setFullScreen' && c.args[0] === false)).toBe(true);
+    expect(winWin.calls.some((c) => c.method === 'show')).toBe(true);
+    expect(winPopover.isVisible()).toBe(true);
   });
 });
