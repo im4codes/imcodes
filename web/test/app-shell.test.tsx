@@ -9,6 +9,7 @@ import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { P2P_WORKFLOW_MSG } from '@shared/p2p-workflow-messages.js';
 import { DAEMON_STATS_MSG } from '@shared/daemon-stats.js';
 import { PROVIDER_AUTH_MSG, PROVIDER_AUTH_STATUS } from '@shared/provider-auth.js';
+import { WORKSPACE_AGGREGATE_PREF_KEY } from '@shared/workspace-aggregate.js';
 import { CHAT_MESSAGE_ORIGINS } from '@shared/chat-message-origin.js';
 import { PUSH_TIMELINE_EVENT_MAX_AGE_MS, TIMELINE_SUPPRESS_PUSH_FIELD } from '@shared/push-notifications.js';
 import { clearAllSupervisionTaskConsoleCaches } from '../src/supervision-task-console-cache.js';
@@ -606,9 +607,10 @@ vi.mock('../src/hooks/usePref.js', async () => {
 vi.mock('../src/hooks/useSyncedPreference.js', async () => {
   const { useState } = await vi.importActual<typeof import('preact/hooks')>('preact/hooks');
   const actual = await vi.importActual<typeof import('../src/hooks/useSyncedPreference.js')>('../src/hooks/useSyncedPreference.js');
+  const { WORKSPACE_AGGREGATE_PREF_KEY: aggKey } = await vi.importActual<typeof import('@shared/workspace-aggregate.js')>('@shared/workspace-aggregate.js');
   return {
     useSyncedPreference: (_key: string, initial: unknown, debounce?: number, scope?: string) => {
-      if (syncedPrefs.enabled && (_key.startsWith('server_') || _key === 'keyboard_shortcuts_v1')) {
+      if (syncedPrefs.enabled && (_key.startsWith('server_') || _key === 'keyboard_shortcuts_v1' || _key === aggKey)) {
         return actual.useSyncedPreference(_key, initial, debounce, scope);
       }
       const [value, setValue] = useState(initial);
@@ -26192,6 +26194,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(screen.queryByTestId('mobile-topbar-pro-btn')).toBeNull();
       expect(view.container.querySelector('.sidebar-brand-group')?.textContent).toBe('IM.codes');
     } finally {
+      syncedPrefs.enabled = false;
       view.unmount();
     }
   }, 20000);
@@ -27122,6 +27125,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       const configureOrder = configureApiKeyMock.mock.invocationCallOrder[keyUserBCallIndex]!;
       expect(resetOrder).toBeLessThan(configureOrder);
     } finally {
+      syncedPrefs.enabled = false;
       view.unmount();
     }
   }, 20_000);
@@ -27200,6 +27204,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(screen.queryByText('pc_app_update.restart_and_update')).toBeNull();
       expect(screen.getByText('appUpdate.refresh_continue')).toBeTruthy();
     } finally {
+      syncedPrefs.enabled = false;
       view.unmount();
     }
   }, 20_000);
@@ -28363,6 +28368,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         sessionName: 'deck_alpha_brain',
       }));
     } finally {
+      syncedPrefs.enabled = false;
       view.unmount();
     }
   }, 15000);
@@ -29944,6 +29950,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(screen.getByTestId('provider-auth-modal')).toBeTruthy();
       expect(screen.getByTestId('provider-auth-open-link')).toBeTruthy();
     } finally {
+      syncedPrefs.enabled = false;
       view.unmount();
     }
   });
@@ -30414,6 +30421,236 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       view.unmount();
       rafSpy.mockRestore();
       if (origInnerWidth) Object.defineProperty(window, 'innerWidth', origInnerWidth);
+    }
+  }, 20_000);
+
+  it('focuses destination composer across Aggregate Workspace cross-server/shared async switches, same-server terminal->chat shortcuts, and A->B->C races while respecting panels, Tab, shell, and terminal tabs', async () => {
+    syncedPrefs.enabled = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const now = Date.now();
+    const sharedEntry = {
+      id: 'share-agg-focus',
+      serverId: 'srv-shared',
+      serverName: 'Partner Box',
+      role: 'participant',
+      status: 'active',
+      targetLabel: 'Shared Focus Main',
+      target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_shared_main' },
+    };
+    discoverSharedEntriesMock.mockResolvedValue([sharedEntry]);
+
+    let resolveSrv2Sessions!: (val: unknown) => void;
+    let deferSrv2 = true;
+    let resolveSharedOpen!: (val: unknown) => void;
+    let deferShared = true;
+    const sharedOpenPayload = {
+      server: { id: 'srv-shared', name: 'Partner Box', status: 'online', lastHeartbeatAt: now },
+      target: sharedEntry.target,
+      coverage: {
+        effectiveRole: 'participant',
+        historyCutoffAt: 0,
+        nextCoverageRecheckAt: null,
+        coveringShareIds: ['share-agg-focus'],
+        primaryShareId: 'share-agg-focus',
+        authorizedAt: now,
+      },
+      sessions: [{
+        sessionName: 'deck_shared_main',
+        title: 'Shared Focus Main',
+        state: 'idle',
+        agentType: 'codex-sdk',
+        runtimeType: 'transport',
+      }],
+      subSessions: [],
+    };
+    openSharedEntryMock.mockImplementation(() => {
+      if (!deferShared) return Promise.resolve(sharedOpenPayload);
+      return new Promise((resolve) => {
+        resolveSharedOpen = resolve;
+      });
+    });
+
+    const srv1Sessions = [
+      { name: 'deck_alpha_brain', project_name: 'alpha', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'idle' },
+      { name: 'deck_beta_brain', project_name: 'beta', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'idle' },
+      { name: 'deck_shell_brain', project_name: 'shell', role: 'brain', agent_type: 'shell', state: 'idle' },
+      { name: 'deck_term_brain', project_name: 'term', role: 'brain', agent_type: 'claude-code', state: 'idle' },
+    ];
+    const srv2Sessions = [
+      { name: 'deck_gamma_brain', project_name: 'gamma', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'idle' },
+    ];
+
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') {
+        const base = serverList().servers[0];
+        return {
+          servers: [
+            base,
+            { ...base, id: 'srv-2', name: 'Server Two' },
+          ],
+        };
+      }
+      if (path === '/api/server/srv-1/sessions') return { sessions: srv1Sessions };
+      if (path === '/api/server/srv-2/sessions') {
+        if (deferSrv2) {
+          return await new Promise((resolve) => {
+            resolveSrv2Sessions = resolve;
+          });
+        }
+        return { sessions: srv2Sessions };
+      }
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    const aggPrefPayload = JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-1', sessionName: 'deck_alpha_brain', serverName: 'Alpha Server', label: 'Alpha', project: 'alpha', agentType: 'codex-sdk', addedAt: 1 },
+          { serverId: 'srv-2', sessionName: 'deck_gamma_brain', serverName: 'Server Two', label: 'Gamma', project: 'gamma', agentType: 'codex-sdk', addedAt: 2 },
+          { serverId: 'srv-shared', sessionName: 'deck_shared_main', serverName: 'Partner Box', label: 'Shared', project: 'shared', agentType: 'codex-sdk', addedAt: 3 },
+        ],
+      },
+      t: now,
+    });
+    syncedPrefs.get.mockImplementation(async (key: string) => (
+      key === WORKSPACE_AGGREGATE_PREF_KEY ? { value: aggPrefPayload } : null
+    ));
+    localStorage.setItem(`rcc_sync_user-1:${WORKSPACE_AGGREGATE_PREF_KEY}`, aggPrefPayload);
+
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
+      const alphaComposer = await screen.findByTestId('pane-composer-deck_alpha_brain');
+      await waitFor(() => expect(document.activeElement).toBe(alphaComposer));
+
+      // 1. Same-server shortcut switching from button / terminal xterm onto chat tab focuses destination composer
+      const sidebarBtn = screen.getByText('server-toggle-sidebar');
+      sidebarBtn.focus();
+      expect(document.activeElement).toBe(sidebarBtn);
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'l', code: 'KeyL', altKey: true, bubbles: true, cancelable: true }));
+      });
+      await waitFor(() => expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-is-active')).toBe('true'));
+      const betaComposer = await screen.findByTestId('pane-composer-deck_beta_brain');
+      await waitFor(() => expect(document.activeElement).toBe(betaComposer));
+
+      // Switching into a shell session tab (Ctrl+3) and terminal-view tab (Ctrl+4) MUST NOT steal focus into hidden/non-chat composer
+      sidebarBtn.focus();
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: '3', code: 'Digit3', ctrlKey: true, bubbles: true, cancelable: true }));
+      });
+      await waitFor(() => expect(screen.getByTestId('session-pane-deck_shell_brain').getAttribute('data-is-active')).toBe('true'));
+      expect(document.activeElement).not.toBe(screen.getByTestId('pane-composer-deck_shell_brain'));
+
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: '4', code: 'Digit4', ctrlKey: true, bubbles: true, cancelable: true }));
+      });
+      await waitFor(() => expect(screen.getByTestId('session-pane-deck_term_brain').getAttribute('data-is-active')).toBe('true'));
+      expect(document.activeElement).not.toBe(screen.getByTestId('pane-composer-deck_term_brain'));
+
+      // Switching back from xterm textarea inside terminal tab to Alpha chat tab moves focus into Alpha composer
+      const xtermWrap = document.createElement('div');
+      xtermWrap.className = 'xterm';
+      const xtermTa = document.createElement('textarea');
+      xtermTa.className = 'xterm-helper-textarea';
+      xtermWrap.appendChild(xtermTa);
+      document.body.appendChild(xtermWrap);
+      xtermTa.focus();
+      act(() => {
+        xtermTa.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', ctrlKey: true, bubbles: true, cancelable: true }));
+      });
+      await waitFor(() => expect(document.activeElement).toBe(alphaComposer));
+      xtermWrap.remove();
+
+      // 2. Safeguard: pressing Tab or clicking a .floating-panel right after a tab switch cancels focus guard
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'l', code: 'KeyL', altKey: true, bubbles: true, cancelable: true }));
+      });
+      await waitFor(() => expect(document.activeElement).toBe(betaComposer));
+      act(() => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', code: 'Tab', bubbles: true, cancelable: true }));
+      });
+      const floatingPanel = document.createElement('div');
+      floatingPanel.className = 'floating-panel';
+      const panelInput = document.createElement('input');
+      floatingPanel.appendChild(panelInput);
+      document.body.appendChild(floatingPanel);
+      fireEvent.pointerDown(panelInput);
+      panelInput.focus();
+      act(() => {
+        wsInstances[wsInstances.length - 1]?.emit({ type: 'session_list', sessions: srv1Sessions });
+        window.dispatchEvent(new CustomEvent('supervision:task-pairs'));
+      });
+      expect(document.activeElement).toBe(panelInput);
+      floatingPanel.remove();
+
+      // 3. Aggregate Workspace: enter Workspace via Alt+I (serverPrev from srv-1), then cross-server async load drops focus when outgoing pane unmounts and recovers to Gamma composer
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'i', code: 'KeyI', altKey: true, bubbles: true, cancelable: true }));
+      });
+      await waitFor(() => expect(screen.getByTestId('server-switch-watermark-server').textContent).toBe('workspace.title'));
+      const workspaceAlpha = await screen.findByTestId('pane-composer-deck_alpha_brain');
+      await waitFor(() => expect(document.activeElement).toBe(workspaceAlpha));
+
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'l', code: 'KeyL', altKey: true, bubbles: true, cancelable: true }));
+      });
+      await waitFor(() => expect(resolveSrv2Sessions).toBeTypeOf('function'));
+      // Outgoing srv-1 pane unmounted -> activeElement drops while srv-2 loads
+      expect(document.activeElement).toBe(document.body);
+
+      await act(async () => {
+        resolveSrv2Sessions({ sessions: srv2Sessions });
+      });
+      const gammaComposer = await screen.findByTestId('pane-composer-deck_gamma_brain');
+      await waitFor(() => expect(document.activeElement).toBe(gammaComposer));
+
+      // Simulate transient async drop to body during WS session_list + supervision render -> guard reasserts to Gamma
+      act(() => {
+        gammaComposer.blur();
+        (document.body as HTMLElement).focus();
+        wsInstances[wsInstances.length - 1]?.emit({ type: 'session_list', sessions: srv2Sessions });
+        window.dispatchEvent(new CustomEvent('supervision:task-pairs'));
+      });
+      await waitFor(() => expect(document.activeElement).toBe(gammaComposer));
+
+      // 4. Aggregate Workspace -> Shared server async openSharedEntry focuses shared composer
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'l', code: 'KeyL', altKey: true, bubbles: true, cancelable: true }));
+      });
+      await waitFor(() => expect(resolveSharedOpen).toBeTypeOf('function'));
+      await act(async () => {
+        resolveSharedOpen(sharedOpenPayload);
+      });
+      const sharedComposer = await screen.findByTestId('pane-composer-deck_shared_main');
+      await waitFor(() => expect(document.activeElement).toBe(sharedComposer));
+
+      // 5. Quick A -> B -> C switch race: switch to srv-2 (deferred) then immediately Ctrl+1 back to srv-1; late B never steals from C
+      deferSrv2 = true;
+      deferShared = false;
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: '2', code: 'Digit2', ctrlKey: true, bubbles: true, cancelable: true }));
+      });
+      await waitFor(() => expect(resolveSrv2Sessions).toBeTypeOf('function'));
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', ctrlKey: true, bubbles: true, cancelable: true }));
+      });
+      const backToAlpha = await screen.findByTestId('pane-composer-deck_alpha_brain');
+      await waitFor(() => expect(document.activeElement).toBe(backToAlpha));
+      await act(async () => {
+        resolveSrv2Sessions({ sessions: srv2Sessions });
+      });
+      expect(document.activeElement).toBe(backToAlpha);
+      expect(screen.queryByTestId('pane-composer-deck_gamma_brain')).toBeNull();
+    } finally {
+      syncedPrefs.enabled = false;
+      view.unmount();
     }
   }, 20_000);
 });

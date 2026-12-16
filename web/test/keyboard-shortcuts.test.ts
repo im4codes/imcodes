@@ -69,6 +69,11 @@ import {
   serializeShortcutChord,
   sortSessionsByTabOrder,
 } from '../src/keyboard-shortcuts.js';
+import {
+  canReassertNavigationComposerFocus,
+  isNeutralActiveElement,
+  isProtectedFocusTarget,
+} from '../src/util/composer-focus.js';
 
 describe('keyboard-shortcuts core helpers', () => {
   it('detects macOS vs Windows/Linux platforms and provides matching defaults', () => {
@@ -1733,5 +1738,79 @@ describe('keyboard-shortcuts core helpers', () => {
     } finally {
       Object.defineProperty(navigator, 'platform', { configurable: true, value: origPlatform });
     }
+  });
+
+  it('distinguishes neutral/stale focus from protected overlays, panels, and non-composer inputs during navigation guard reassertion', () => {
+    const composer = document.createElement('div');
+    composer.className = 'controls-input';
+    composer.setAttribute('contenteditable', 'true');
+    document.body.appendChild(composer);
+
+    expect(isNeutralActiveElement(null)).toBe(true);
+    expect(isNeutralActiveElement(document.body)).toBe(true);
+    expect(isNeutralActiveElement(document.documentElement)).toBe(true);
+    expect(canReassertNavigationComposerFocus(document.body, composer)).toBe(true);
+
+    // Recoverable pre-switch navigation button, xterm textarea, or hidden inactive pane element
+    const navBtn = document.createElement('button');
+    document.body.appendChild(navBtn);
+    expect(isProtectedFocusTarget(navBtn)).toBe(false);
+    expect(canReassertNavigationComposerFocus(navBtn, composer)).toBe(true);
+
+    const xtermTa = document.createElement('textarea');
+    xtermTa.className = 'xterm-helper-textarea';
+    document.body.appendChild(xtermTa);
+    expect(isProtectedFocusTarget(xtermTa)).toBe(false);
+    expect(canReassertNavigationComposerFocus(xtermTa, composer)).toBe(true);
+
+    const hiddenPane = document.createElement('div');
+    hiddenPane.className = 'session-pane-inactive';
+    const hiddenInput = document.createElement('input');
+    hiddenPane.appendChild(hiddenInput);
+    document.body.appendChild(hiddenPane);
+    expect(isProtectedFocusTarget(hiddenInput)).toBe(false);
+    expect(canReassertNavigationComposerFocus(hiddenInput, composer)).toBe(true);
+
+    // Protected controls: floating panel, dialog, shortcut recorder, plain input, non-composer editor
+    const floatingPanel = document.createElement('div');
+    floatingPanel.className = 'floating-panel';
+    const panelBtn = document.createElement('button');
+    floatingPanel.appendChild(panelBtn);
+    document.body.appendChild(floatingPanel);
+    expect(isProtectedFocusTarget(panelBtn)).toBe(true);
+    expect(canReassertNavigationComposerFocus(panelBtn, composer)).toBe(false);
+
+    const dialog = document.createElement('div');
+    dialog.setAttribute('role', 'dialog');
+    const dialogBtn = document.createElement('button');
+    dialog.appendChild(dialogBtn);
+    document.body.appendChild(dialog);
+    expect(isProtectedFocusTarget(dialogBtn)).toBe(true);
+    expect(canReassertNavigationComposerFocus(dialogBtn, composer)).toBe(false);
+
+    const plainInput = document.createElement('input');
+    document.body.appendChild(plainInput);
+    expect(isProtectedFocusTarget(plainInput)).toBe(true);
+    expect(canReassertNavigationComposerFocus(plainInput, composer)).toBe(false);
+
+    const recorderBtn = document.createElement('button');
+    recorderBtn.setAttribute('data-shortcut-recording', 'true');
+    document.body.appendChild(recorderBtn);
+    expect(isProtectedFocusTarget(recorderBtn)).toBe(true);
+    expect(canReassertNavigationComposerFocus(recorderBtn, composer)).toBe(false);
+
+    // Already focused or disconnected target -> false
+    composer.focus();
+    expect(canReassertNavigationComposerFocus(composer, composer)).toBe(false);
+    composer.remove();
+    expect(canReassertNavigationComposerFocus(document.body, composer)).toBe(false);
+
+    navBtn.remove();
+    xtermTa.remove();
+    hiddenPane.remove();
+    floatingPanel.remove();
+    dialog.remove();
+    plainInput.remove();
+    recorderBtn.remove();
   });
 });
