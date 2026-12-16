@@ -127,6 +127,7 @@ let liveActivityTokenDispose: (() => void) | null = null;
 let activeLiveActivityLocaleResync: (() => Promise<void>) | null = null;
 let liveActivitySyncQueue: Promise<void> = Promise.resolve();
 const liveActivityInFlightControllers = new Set<AbortController>();
+const pushRegisterInFlightControllers = new Set<AbortController>();
 let androidBgLifecycleQueue: Promise<void> = Promise.resolve();
 let androidBgListenersMounted = false;
 let lastAndroidBgStatus: AndroidBackgroundPushStatus | null = null;
@@ -550,6 +551,7 @@ export async function preparePushNotificationsForAccountSwitch(options?: {
   serverUrl?: string | null;
   fromUserId?: string | null;
   fromApiKey?: string | null;
+  toUserId?: string | null;
   requireConfirmed?: boolean;
   pruneUnrecoverable?: boolean;
   historyCleanupMode?: 'confirmed' | 'best_effort';
@@ -581,6 +583,10 @@ export function resetAndroidBackgroundPushStateForTesting(): void {
     try { c.abort(); } catch { /* ignore */ }
   }
   liveActivityInFlightControllers.clear();
+  for (const c of pushRegisterInFlightControllers) {
+    try { c.abort(); } catch { /* ignore */ }
+  }
+  pushRegisterInFlightControllers.clear();
   resetPushTokenRegistryForTests();
   androidBgLifecycleQueue = Promise.resolve();
   androidBgListenersMounted = false;
@@ -1070,7 +1076,7 @@ async function registerDeviceToken(
       if (generation !== undefined && generation !== nativePushGeneration) return;
       const existingTargets = await getRegisteredPushTargets(normalizedUrl, activeUserId).catch(() => []);
       if (generation !== undefined && generation !== nativePushGeneration) return;
-      const wasConfirmed = existingTargets.some((t) => t.token === token && t.confirmed !== false && t.cleanupKind !== 'history');
+      const wasConfirmed = existingTargets.some((t) => t.token === token && t.confirmed === true && t.cleanupKind !== 'history');
       await recordRegisteredPushTarget({
         token,
         platform,
@@ -1079,15 +1085,31 @@ async function registerDeviceToken(
         userId: activeUserId,
         generation: generation ?? nativePushGeneration,
         confirmed: wasConfirmed,
+        supersedeHistory: false,
       });
-      const res = await fetch(`${normalizedUrl}/api/push/register`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
+      const attempt = await fetchPushWithJsonDeadline({
+        url: `${normalizedUrl}/api/push/register`,
+        init: {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(body),
         },
-        body: JSON.stringify(body),
+        generation,
+        readJsonOnOk: true,
+        timeoutMs: liveActivitySyncTimeoutMs,
+        abortSet: pushRegisterInFlightControllers,
       });
+      if (!attempt.dispatched) {
+        return;
+      }
+      if (attempt.timedOut) {
+        // Leave target state intact (confirmed stays `wasConfirmed`) and never clear prior history retries on timeout.
+        return;
+      }
+      const { res, json } = attempt;
       if (!res?.ok) {
         // Keep previously confirmed targets and unknown-outcome failures (5xx, 408, 429)
         // until DELETE /api/push/unregister confirms removal with 2xx.
@@ -1105,12 +1127,11 @@ async function registerDeviceToken(
         }
         return;
       }
-      const regPayload = typeof res.json === 'function'
-        ? await (res.json() as Promise<{ unregisterToken?: unknown } | null>).catch(() => null)
-        : null;
+      const regPayload = (json && typeof json === 'object' ? json : null) as { unregisterToken?: unknown } | null;
       const unregisterToken = typeof regPayload?.unregisterToken === 'string' && regPayload.unregisterToken
         ? regPayload.unregisterToken
         : undefined;
+      const isCurrentGen = generation === undefined || generation === nativePushGeneration;
       await recordRegisteredPushTarget({
         token,
         platform,
@@ -1119,9 +1140,10 @@ async function registerDeviceToken(
         userId: activeUserId,
         generation: generation ?? nativePushGeneration,
         confirmed: true,
+        supersedeHistory: isCurrentGen,
         ...(unregisterToken ? { unregisterToken } : {}),
       });
-      if (generation === undefined || generation === nativePushGeneration) {
+      if (isCurrentGen) {
         if (!includeNotificationTypes) {
           void fetchPushNotificationSettings();
         }
@@ -1139,17 +1161,21 @@ async function resolveLiveActivityUserId(normalizedUrl: string, explicitUserId?:
   return getActiveAccountId(normalizedUrl).catch(() => null);
 }
 
-async function fetchLiveActivityWithJsonDeadline(options: {
+async function fetchPushWithJsonDeadline(options: {
   url: string;
   init: RequestInit;
   generation?: number;
   readJsonOnOk?: boolean;
-}): Promise<{ res: Response | null; json: unknown; dispatched: boolean }> {
+  timeoutMs?: number;
+  abortSet?: Set<AbortController>;
+}): Promise<{ res: Response | null; json: unknown; dispatched: boolean; timedOut: boolean }> {
   if (options.generation !== undefined && options.generation !== nativePushGeneration) {
-    return { res: null, json: null, dispatched: false };
+    return { res: null, json: null, dispatched: false, timedOut: false };
   }
+  const abortSet = options.abortSet ?? liveActivityInFlightControllers;
+  const timeoutMs = options.timeoutMs ?? liveActivitySyncTimeoutMs;
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  if (controller) liveActivityInFlightControllers.add(controller);
+  if (controller) abortSet.add(controller);
   let aborted = false;
   let rejectAbort: ((reason?: unknown) => void) | null = null;
   const abortPromise = new Promise<never>((_resolve, reject) => {
@@ -1158,8 +1184,8 @@ async function fetchLiveActivityWithJsonDeadline(options: {
   const timer = setTimeout(() => {
     aborted = true;
     try { controller?.abort(); } catch { /* ignore */ }
-    rejectAbort?.(new Error('live_activity_timeout'));
-  }, liveActivitySyncTimeoutMs);
+    rejectAbort?.(new Error('push_sync_timeout'));
+  }, timeoutMs);
 
   let res: Response | null = null;
   let clonedForJson: Response | null = null;
@@ -1170,28 +1196,48 @@ async function fetchLiveActivityWithJsonDeadline(options: {
     });
     fetchPromise.catch(() => {});
     res = await Promise.race([fetchPromise, abortPromise]);
-    if (aborted) return { res: null, json: null, dispatched: true };
-    if (!options.readJsonOnOk || !res.ok) {
-      return { res, json: null, dispatched: true };
+    if (aborted) return { res: null, json: null, dispatched: true, timedOut: true };
+    if (!options.readJsonOnOk || !res?.ok) {
+      return { res, json: null, dispatched: true, timedOut: false };
     }
-    clonedForJson = res.clone();
-    const jsonPromise = clonedForJson.json();
+    const jsonSource = typeof res.clone === 'function' ? res.clone() : res;
+    if (jsonSource !== res) clonedForJson = jsonSource;
+    if (typeof jsonSource.json !== 'function') {
+      return { res, json: null, dispatched: true, timedOut: false };
+    }
+    const jsonPromise = jsonSource.json();
     jsonPromise.catch(() => {});
-    const json = await Promise.race([jsonPromise, abortPromise]);
+    const json = await Promise.race([jsonPromise, abortPromise]).catch((err) => {
+      if (aborted) throw err;
+      return null;
+    });
     if (aborted) {
-      return { res, json: null, dispatched: true };
+      return { res, json: null, dispatched: true, timedOut: true };
     }
-    return { res, json, dispatched: true };
+    return { res, json, dispatched: true, timedOut: false };
   } catch {
     if (aborted) {
       void clonedForJson?.body?.cancel?.().catch(() => {});
       void res?.body?.cancel?.().catch(() => {});
     }
-    return { res, json: null, dispatched: true };
+    return { res, json: null, dispatched: true, timedOut: aborted };
   } finally {
     clearTimeout(timer);
-    if (controller) liveActivityInFlightControllers.delete(controller);
+    if (controller) abortSet.delete(controller);
   }
+}
+
+async function fetchLiveActivityWithJsonDeadline(options: {
+  url: string;
+  init: RequestInit;
+  generation?: number;
+  readJsonOnOk?: boolean;
+}): Promise<{ res: Response | null; json: unknown; dispatched: boolean; timedOut: boolean }> {
+  return fetchPushWithJsonDeadline({
+    ...options,
+    timeoutMs: liveActivitySyncTimeoutMs,
+    abortSet: liveActivityInFlightControllers,
+  });
 }
 
 let liveActivityOpSeq = 0;
@@ -1397,13 +1443,14 @@ async function registerSingleLiveActivityToken(
         return;
       }
       const { res } = attempt;
-      if (res?.ok) {
+      if (res?.ok && !attempt.timedOut) {
         await markLiveActivityRegisterAttemptSettled({
           serverUrl: normalizedUrl,
           userId: activeUserId,
           token,
           opId,
           confirmed: true,
+          supersedeHistory: generation === nativePushGeneration,
         });
         return;
       }

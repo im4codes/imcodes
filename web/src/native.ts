@@ -88,20 +88,38 @@ export const isNative = (): boolean =>
   typeof (globalThis as any).Capacitor?.isNativePlatform === 'function' &&
   (globalThis as any).Capacitor.isNativePlatform();
 
-/** Returns null on native when no URL has been saved yet (first launch). */
-export async function getServerUrl(): Promise<string | null> {
-  if (!isNative()) return getCurrentOrigin();
+const PREFS_URL_TIMEOUT_SENTINEL = Symbol('prefs_url_timeout');
+
+/** Read saved server URL while distinguishing bridge timeouts (`unavailable`) from genuinely unset `null`. */
+export async function getServerUrlWithStatus(
+  timeoutMs = NATIVE_PREFS_TIMEOUT_MS,
+): Promise<{ status: 'ok'; url: string | null } | { status: 'unavailable' }> {
+  if (!isNative()) return { status: 'ok', url: getCurrentOrigin() };
   try {
     const { Preferences } = await import('@capacitor/preferences');
-    const { value } = await raceWithTimeout(
+    const res = await raceWithTimeout<{ value: string | null } | typeof PREFS_URL_TIMEOUT_SENTINEL>(
       Preferences.get({ key: PREFS_SERVER_URL_KEY }),
-      NATIVE_PREFS_TIMEOUT_MS,
-      () => ({ value: null }),
+      timeoutMs,
+      () => PREFS_URL_TIMEOUT_SENTINEL,
     );
-    return normalizeServerUrl(value ?? readLocalStorageValue(PREFS_SERVER_URL_KEY));
+    if (res === PREFS_URL_TIMEOUT_SENTINEL) {
+      const localFallback = normalizeServerUrl(readLocalStorageValue(PREFS_SERVER_URL_KEY));
+      return localFallback ? { status: 'ok', url: localFallback } : { status: 'unavailable' };
+    }
+    return {
+      status: 'ok',
+      url: normalizeServerUrl(res.value ?? readLocalStorageValue(PREFS_SERVER_URL_KEY)),
+    };
   } catch {
-    return normalizeServerUrl(readLocalStorageValue(PREFS_SERVER_URL_KEY));
+    const localFallback = normalizeServerUrl(readLocalStorageValue(PREFS_SERVER_URL_KEY));
+    return localFallback ? { status: 'ok', url: localFallback } : { status: 'unavailable' };
   }
+}
+
+/** Returns null on native when no URL has been saved yet (first launch). */
+export async function getServerUrl(): Promise<string | null> {
+  const res = await getServerUrlWithStatus();
+  return res.status === 'ok' ? res.url : null;
 }
 
 async function readPersistedServerList(): Promise<string[]> {

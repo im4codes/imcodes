@@ -27,7 +27,19 @@ export interface RegisteredPushTarget {
   keyRevoked?: boolean;
   cleanupKind?: 'logout_revoke' | 'history';
   registrationGeneration?: number;
+  supersedeHistory?: boolean;
   updatedAt?: number;
+}
+
+export interface PendingHistoryBucketRescan {
+  serverUrl: string;
+  userId: string | null;
+  excludeUserId: string | null;
+  capturedBeforeAt: number;
+  maxGeneration?: number;
+  includePush: boolean;
+  includeLiveActivity: boolean;
+  updatedAt: number;
 }
 
 export interface PendingPushUnregister {
@@ -72,6 +84,7 @@ export interface RegisteredLiveActivityTarget {
   unsettledRegisterOpIds?: string[];
   cleanupKind?: 'logout_revoke' | 'history';
   registrationGeneration?: number;
+  supersedeHistory?: boolean;
   updatedAt?: number;
 }
 
@@ -79,14 +92,27 @@ const PUSH_TARGET_STORAGE_PREFIX = 'deck_push_target_v1:';
 const LIVE_ACTIVITY_TARGET_STORAGE_PREFIX = 'deck_live_activity_target_v1:';
 const PUSH_USERS_INDEX_PREFIX = 'deck_push_users_v1:';
 const PENDING_PUSH_UNREGISTER_PREFIX = 'deck_push_pending_unregister_v1:';
+const PENDING_HISTORY_RESCAN_PREFIX = 'deck_push_history_rescan_v1:';
 const UNKNOWN_USER_BUCKET = '__active__';
 
 const inMemoryTargets = new Map<string, RegisteredPushTarget>();
 const inMemoryLiveActivityTargets = new Map<string, RegisteredLiveActivityTarget>();
 const inMemoryPendingUnregisters = new Map<string, PendingPushUnregister[]>();
+const inMemoryPendingHistoryRescans = new Map<string, PendingHistoryBucketRescan[]>();
 const inFlightPushRegisters = new Set<Promise<void>>();
 const storageQueues = new Map<string, Promise<unknown>>();
 const targetOperationQueues = new Map<string, Promise<unknown>>();
+let lastMonotonicRegistryAt = 0;
+
+export function reservePushRegistryCutoffTimestamp(): number {
+  lastMonotonicRegistryAt = Math.max(Date.now(), lastMonotonicRegistryAt + 1);
+  return lastMonotonicRegistryAt;
+}
+
+function nextPushRegistryTimestamp(prevUpdatedAt = 0): number {
+  lastMonotonicRegistryAt = Math.max(Date.now(), prevUpdatedAt + 1, lastMonotonicRegistryAt + 1);
+  return lastMonotonicRegistryAt;
+}
 
 export function runWithPushTargetLock<T>(
   serverUrl: string,
@@ -104,6 +130,44 @@ export function runWithPushTargetLock<T>(
   });
   targetOperationQueues.set(lockKey, cleanup);
   return next;
+}
+
+const PUSH_LOCK_TIMEOUT_SENTINEL = Symbol('push_lock_timeout');
+
+/**
+ * Wait boundedly for an existing target operation lock without enqueueing a stale
+ * fallback behind an expired wait.
+ */
+export async function runWithPushTargetLockWithTimeout<T>(
+  serverUrl: string,
+  token: string,
+  timeoutMs: number,
+  fn: () => Promise<T>,
+): Promise<{ acquired: true; result: T } | { acquired: false }> {
+  const normalized = normalizeCredentialServerUrl(serverUrl) ?? serverUrl.replace(/\/+$/, '');
+  const lockKey = `${normalized}|${token}`;
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  while (true) {
+    const prev = targetOperationQueues.get(lockKey);
+    if (!prev) {
+      return {
+        acquired: true,
+        result: await runWithPushTargetLock(serverUrl, token, fn),
+      };
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      return { acquired: false };
+    }
+    const outcome = await raceWithTimeout(
+      prev.catch(() => undefined),
+      remaining,
+      () => PUSH_LOCK_TIMEOUT_SENTINEL,
+    );
+    if (outcome === PUSH_LOCK_TIMEOUT_SENTINEL && targetOperationQueues.get(lockKey)) {
+      return { acquired: false };
+    }
+  }
 }
 
 function enqueueStorageOp<T>(queueKey: string, fn: () => Promise<T>): Promise<T> {
@@ -128,6 +192,12 @@ function pendingUnregisterKey(serverUrl: string): string | null {
   const normalized = normalizeCredentialServerUrl(serverUrl);
   if (!normalized) return null;
   return scopedCredentialKey(PENDING_PUSH_UNREGISTER_PREFIX, normalized);
+}
+
+function pendingHistoryRescanKey(serverUrl: string): string | null {
+  const normalized = normalizeCredentialServerUrl(serverUrl);
+  if (!normalized) return null;
+  return scopedCredentialKey(PENDING_HISTORY_RESCAN_PREFIX, normalized);
 }
 
 async function readKnownPushUsersStatus(
@@ -206,12 +276,181 @@ async function writePendingPushUnregisters(normalized: string, items: PendingPus
       if (items.length === 0) {
         await removeStoredValue(key);
       } else {
+        // Never persist plaintext apiKey inside history retry records.
+        const serialized = items.map((item) => (
+          item.cleanupKind === 'history' && item.apiKey
+            ? { ...item, apiKey: null }
+            : item
+        ));
+        await writeStoredValue(key, JSON.stringify(serialized));
+      }
+    } catch {
+      // Best-effort durable persistence
+    }
+  }
+}
+
+function historyRescanIdentity(item: Pick<PendingHistoryBucketRescan, 'userId' | 'excludeUserId'>): string {
+  return `${item.userId ?? ''}|${item.excludeUserId ?? ''}`;
+}
+
+export async function getPendingHistoryBucketRescansStatus(
+  serverUrl: string,
+): Promise<{ status: 'ok'; items: PendingHistoryBucketRescan[] } | { status: 'unavailable' }> {
+  const normalized = normalizeCredentialServerUrl(serverUrl) ?? serverUrl.replace(/\/+$/, '');
+  if (!normalized) return { status: 'ok', items: [] };
+  const key = pendingHistoryRescanKey(normalized);
+  const fromStorage: PendingHistoryBucketRescan[] = [];
+  if (key) {
+    try {
+      const rawRes = await readStoredValueWithStatus(key);
+      if (rawRes.status === 'unavailable') {
+        return { status: 'unavailable' };
+      }
+      if (rawRes.value) {
+        const parsed = JSON.parse(rawRes.value) as unknown;
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (!item || typeof item !== 'object') continue;
+            const rec = item as Partial<PendingHistoryBucketRescan>;
+            if (typeof rec.serverUrl !== 'string' || typeof rec.capturedBeforeAt !== 'number') continue;
+            fromStorage.push({
+              serverUrl: rec.serverUrl,
+              userId: typeof rec.userId === 'string' && rec.userId.trim() ? rec.userId.trim() : null,
+              excludeUserId: typeof rec.excludeUserId === 'string' && rec.excludeUserId.trim() ? rec.excludeUserId.trim() : null,
+              capturedBeforeAt: rec.capturedBeforeAt,
+              ...(typeof rec.maxGeneration === 'number' ? { maxGeneration: rec.maxGeneration } : {}),
+              includePush: rec.includePush !== false,
+              includeLiveActivity: rec.includeLiveActivity !== false,
+              updatedAt: typeof rec.updatedAt === 'number' ? rec.updatedAt : rec.capturedBeforeAt,
+            });
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed storage entry
+    }
+  }
+  const merged = new Map<string, PendingHistoryBucketRescan>();
+  for (const item of [...fromStorage, ...(inMemoryPendingHistoryRescans.get(normalized) ?? [])]) {
+    const id = historyRescanIdentity(item);
+    const prev = merged.get(id);
+    if (!prev) {
+      merged.set(id, item);
+    } else {
+      merged.set(id, {
+        serverUrl: item.serverUrl,
+        userId: item.userId,
+        excludeUserId: item.excludeUserId,
+        capturedBeforeAt: Math.max(prev.capturedBeforeAt, item.capturedBeforeAt),
+        ...(typeof prev.maxGeneration === 'number' || typeof item.maxGeneration === 'number'
+          ? { maxGeneration: Math.max(prev.maxGeneration ?? 0, item.maxGeneration ?? 0) }
+          : {}),
+        includePush: prev.includePush || item.includePush,
+        includeLiveActivity: prev.includeLiveActivity || item.includeLiveActivity,
+        updatedAt: Math.max(prev.updatedAt, item.updatedAt),
+      });
+    }
+  }
+  return { status: 'ok', items: [...merged.values()] };
+}
+
+async function writePendingHistoryBucketRescans(normalized: string, items: PendingHistoryBucketRescan[]): Promise<void> {
+  if (items.length === 0) {
+    inMemoryPendingHistoryRescans.delete(normalized);
+  } else {
+    inMemoryPendingHistoryRescans.set(normalized, items);
+  }
+  const key = pendingHistoryRescanKey(normalized);
+  if (key) {
+    try {
+      if (items.length === 0) {
+        await removeStoredValue(key);
+      } else {
         await writeStoredValue(key, JSON.stringify(items));
       }
     } catch {
       // Best-effort durable persistence
     }
   }
+}
+
+export async function recordPendingHistoryBucketRescan(input: {
+  serverUrl: string;
+  userId?: string | null;
+  excludeUserId?: string | null;
+  capturedBeforeAt?: number;
+  maxGeneration?: number;
+  includePush?: boolean;
+  includeLiveActivity?: boolean;
+}): Promise<void> {
+  const normalized = normalizeCredentialServerUrl(input.serverUrl) ?? input.serverUrl.replace(/\/+$/, '');
+  if (!normalized) return;
+  const cleanUserId = typeof input.userId === 'string' && input.userId.trim() ? input.userId.trim() : null;
+  const cleanExclude = typeof input.excludeUserId === 'string' && input.excludeUserId.trim() ? input.excludeUserId.trim() : null;
+  const now = nextPushRegistryTimestamp();
+  const entry: PendingHistoryBucketRescan = {
+    serverUrl: normalized,
+    userId: cleanUserId,
+    excludeUserId: cleanExclude,
+    capturedBeforeAt: input.capturedBeforeAt ?? now,
+    ...(typeof input.maxGeneration === 'number' ? { maxGeneration: input.maxGeneration } : {}),
+    includePush: input.includePush !== false,
+    includeLiveActivity: input.includeLiveActivity !== false,
+    updatedAt: now,
+  };
+  await enqueueStorageOp(`history-rescan:${normalized}`, async () => {
+    const existingRes = await getPendingHistoryBucketRescansStatus(normalized);
+    const id = historyRescanIdentity(entry);
+    const mergeItems = (items: PendingHistoryBucketRescan[]): PendingHistoryBucketRescan[] => {
+      const prev = items.find((it) => historyRescanIdentity(it) === id);
+      const merged: PendingHistoryBucketRescan = prev
+        ? {
+            serverUrl: normalized,
+            userId: cleanUserId,
+            excludeUserId: cleanExclude,
+            capturedBeforeAt: Math.max(prev.capturedBeforeAt, entry.capturedBeforeAt),
+            ...(typeof prev.maxGeneration === 'number' || typeof entry.maxGeneration === 'number'
+              ? { maxGeneration: Math.max(prev.maxGeneration ?? 0, entry.maxGeneration ?? 0) }
+              : {}),
+            includePush: prev.includePush || entry.includePush,
+            includeLiveActivity: prev.includeLiveActivity || entry.includeLiveActivity,
+            updatedAt: now,
+          }
+        : entry;
+      return [merged, ...items.filter((it) => historyRescanIdentity(it) !== id)];
+    };
+    if (existingRes.status === 'unavailable') {
+      inMemoryPendingHistoryRescans.set(normalized, mergeItems(inMemoryPendingHistoryRescans.get(normalized) ?? []));
+      return;
+    }
+    await writePendingHistoryBucketRescans(normalized, mergeItems(existingRes.items));
+  });
+}
+
+export async function clearPendingHistoryBucketRescan(
+  serverUrl: string,
+  matcher?: { userId?: string | null; excludeUserId?: string | null; capturedBeforeAt?: number },
+): Promise<void> {
+  const normalized = normalizeCredentialServerUrl(serverUrl) ?? serverUrl.replace(/\/+$/, '');
+  if (!normalized) return;
+  await enqueueStorageOp(`history-rescan:${normalized}`, async () => {
+    const existingRes = await getPendingHistoryBucketRescansStatus(normalized);
+    const keepFilter = (item: PendingHistoryBucketRescan): boolean => {
+      if (!matcher) return false;
+      const userMatch = matcher.userId === undefined || item.userId === (matcher.userId ?? null);
+      const excludeMatch = matcher.excludeUserId === undefined || item.excludeUserId === (matcher.excludeUserId ?? null);
+      const beforeMatch = matcher.capturedBeforeAt === undefined || item.capturedBeforeAt <= matcher.capturedBeforeAt;
+      return !(userMatch && excludeMatch && beforeMatch);
+    };
+    if (existingRes.status === 'unavailable') {
+      const next = (inMemoryPendingHistoryRescans.get(normalized) ?? []).filter(keepFilter);
+      if (next.length === 0) inMemoryPendingHistoryRescans.delete(normalized);
+      else inMemoryPendingHistoryRescans.set(normalized, next);
+      return;
+    }
+    await writePendingHistoryBucketRescans(normalized, existingRes.items.filter(keepFilter));
+  });
 }
 
 function pendingEntryIdentity(item: Pick<PendingPushUnregister, 'targetKind' | 'userId' | 'token' | 'revokeKeyId'>): string {
@@ -240,11 +479,14 @@ export async function recordPendingPushUnregister(input: {
   const cleanApiKey = typeof input.apiKey === 'string' && input.apiKey.trim() ? input.apiKey.trim() : null;
   const cleanKeyId = typeof input.revokeKeyId === 'string' && input.revokeKeyId.trim() ? input.revokeKeyId.trim() : null;
   if (!normalized) return;
-  if (!cleanUnregToken && !cleanApiKey) return;
-  if (!input.token && (!cleanKeyId || input.keyRevoked === true)) return;
-
   const resolvedCleanupKind: 'logout_revoke' | 'history' =
     input.cleanupKind === 'history' && !cleanKeyId ? 'history' : 'logout_revoke';
+  if (resolvedCleanupKind === 'history') {
+    if (!input.token) return;
+  } else {
+    if (!cleanUnregToken && !cleanApiKey) return;
+    if (!input.token && (!cleanKeyId || input.keyRevoked === true)) return;
+  }
 
   const entry: PendingPushUnregister = {
     ...(input.targetKind ? { targetKind: input.targetKind } : {}),
@@ -261,7 +503,7 @@ export async function recordPendingPushUnregister(input: {
     revokeKeyId: cleanKeyId,
     pushUnregistered: input.pushUnregistered === true || !input.token,
     keyRevoked: typeof input.keyRevoked === 'boolean' ? input.keyRevoked : !cleanKeyId,
-    updatedAt: Date.now(),
+    updatedAt: nextPushRegistryTimestamp(),
   };
   if (entry.pushUnregistered && entry.keyRevoked) return;
 
@@ -305,10 +547,11 @@ async function getPendingPushUnregistersStatus(
             if (!item || typeof item !== 'object') continue;
             const rec = item as Partial<PendingPushUnregister>;
             const hasTokenStr = typeof rec.token === 'string';
+            const revokeKeyId = typeof rec.revokeKeyId === 'string' && rec.revokeKeyId.trim() ? rec.revokeKeyId.trim() : null;
+            const isHistoryWithoutCred = rec.cleanupKind === 'history' && !revokeKeyId && rec.token && rec.token.length > 0;
             const hasCred = (typeof rec.apiKey === 'string' && rec.apiKey.length > 0)
               || (typeof rec.unregisterToken === 'string' && rec.unregisterToken.length > 0);
-            if (!hasTokenStr || !hasCred || typeof rec.serverUrl !== 'string') continue;
-            const revokeKeyId = typeof rec.revokeKeyId === 'string' && rec.revokeKeyId.trim() ? rec.revokeKeyId.trim() : null;
+            if (!hasTokenStr || (!hasCred && !isHistoryWithoutCred) || typeof rec.serverUrl !== 'string') continue;
             fromStorage.push({
               ...(rec.targetKind === 'live_activity' ? { targetKind: 'live_activity' as const } : {}),
               cleanupKind: rec.cleanupKind === 'history' && !revokeKeyId ? 'history' : 'logout_revoke',
@@ -553,7 +796,7 @@ export async function recordRegisteredPushTarget(target: RegisteredPushTarget): 
       }
     }
   }
-  const monotonicUpdatedAt = Math.max(Date.now(), prevUpdatedAt + 1);
+  const monotonicUpdatedAt = nextPushRegistryTimestamp(prevUpdatedAt);
   const entry: RegisteredPushTarget = {
     ...target,
     serverUrl: normalized,
@@ -581,8 +824,8 @@ export async function recordRegisteredPushTarget(target: RegisteredPushTarget): 
     }
     await addKnownPushUser(normalized, cleanUserId);
   }
-  if (entry.pushUnregistered !== true) {
-    // Active re-registration supersedes any earlier retryable history cleanup for the exact same (server, user, token).
+  if (entry.pushUnregistered !== true && target.confirmed === true && target.supersedeHistory !== false) {
+    // Active confirmed re-registration supersedes any earlier retryable history cleanup for the exact same (server, user, token).
     await clearPendingPushUnregister(normalized, cleanUserId, entry.token, 'push', {
       cleanupKind: 'history',
     }).catch(() => {});
@@ -677,12 +920,13 @@ export async function getRegisteredPushTargetsWithStatus(
         && bucketEntry
         && bucketEntry.cleanupKind !== 'history'
         && bucketEntry.pushUnregistered !== true
+        && bucketEntry.confirmed === true
         && (
           bucketEntry.generation > (pending.registrationGeneration ?? 0)
           || (bucketEntry.updatedAt ?? 0) > pending.updatedAt
         )
       ) {
-        // A newer registration on this same (server, user, token) superseded the stale history retry.
+        // A newer confirmed registration on this same (server, user, token) superseded the stale history retry.
         continue;
       }
       // Preserve in-memory credentials/unregisterToken when a matching bucket record also exists.
@@ -732,12 +976,15 @@ async function removeRegisteredTargetBuckets(
   }
 
   const keysToClear = new Set<string>();
+  let sawUnavailable = false;
   const specific = targetBucketKey(normalized, cleanUserId);
   if (specific) {
     if (guard?.recordedBeforeAt !== undefined || guard?.maxGeneration !== undefined || token) {
       try {
         const rawRes = await readStoredValueWithStatus(specific);
-        if (rawRes.status === 'ok' && rawRes.value) {
+        if (rawRes.status === 'unavailable') {
+          sawUnavailable = true;
+        } else if (rawRes.value) {
           const parsed = JSON.parse(rawRes.value) as Partial<PersistedPushTarget> | null;
           const tokenMatches = !token || parsed?.token === token;
           const notNewerTime = guard?.recordedBeforeAt === undefined || typeof parsed?.updatedAt !== 'number' || parsed.updatedAt <= guard.recordedBeforeAt;
@@ -755,7 +1002,9 @@ async function removeRegisteredTargetBuckets(
   if (unknownBucket) {
     try {
       const rawRes = await readStoredValueWithStatus(unknownBucket);
-      if (rawRes.status === 'ok' && rawRes.value) {
+      if (rawRes.status === 'unavailable') {
+        sawUnavailable = true;
+      } else if (rawRes.value) {
         const parsed = JSON.parse(rawRes.value) as Partial<PersistedPushTarget> | null;
         const matchesUser = !cleanUserId || !parsed?.userId || parsed.userId === cleanUserId;
         const notNewerTime = guard?.recordedBeforeAt === undefined || typeof parsed?.updatedAt !== 'number' || parsed.updatedAt <= guard.recordedBeforeAt;
@@ -775,7 +1024,7 @@ async function removeRegisteredTargetBuckets(
       // Ignore storage cleanup error
     }
   }
-  if (cleanUserId) {
+  if (cleanUserId && !sawUnavailable) {
     await removeKnownPushUser(normalized, cleanUserId);
   }
 }
@@ -903,11 +1152,10 @@ async function mutateLiveActivityTarget(
       || (mutation?.addOpId ? true : (target.registerUnsettled === true || legacyUnsettled));
     const resolvedApiKey = target.apiKey !== undefined ? target.apiKey : prevMem?.apiKey;
 
-    const monotonicUpdatedAt = Math.max(
-      Date.now(),
-      (prevMem?.updatedAt ?? 0) + 1,
-      (prevStored?.updatedAt ?? 0) + 1,
-    );
+    const monotonicUpdatedAt = nextPushRegistryTimestamp(Math.max(
+      prevMem?.updatedAt ?? 0,
+      prevStored?.updatedAt ?? 0,
+    ));
     const mergedMem: RegisteredLiveActivityTarget = {
       ...target,
       serverUrl: normalized,
@@ -942,9 +1190,11 @@ async function mutateLiveActivityTarget(
 
     resultState = { started: true, atCapacity: false, remainingUnsettled: mergedOpIds.length };
   });
-  await clearPendingPushUnregister(normalized, cleanUserId, target.token, 'live_activity', {
-    cleanupKind: 'history',
-  }).catch(() => {});
+  if (resultState.started && !mutation?.addOpId && target.confirmed === true && target.supersedeHistory !== false) {
+    await clearPendingPushUnregister(normalized, cleanUserId, target.token, 'live_activity', {
+      cleanupKind: 'history',
+    }).catch(() => {});
+  }
   return resultState;
 }
 
@@ -965,6 +1215,7 @@ export async function markLiveActivityRegisterAttemptSettled(options: {
   token: string;
   opId: string;
   confirmed?: boolean;
+  supersedeHistory?: boolean;
 }): Promise<{ remainingUnsettled: number }> {
   const normalized = normalizeCredentialServerUrl(options.serverUrl) ?? options.serverUrl.replace(/\/+$/, '');
   const cleanUserId = typeof options.userId === 'string' && options.userId.trim() ? options.userId.trim() : null;
@@ -1014,17 +1265,16 @@ export async function markLiveActivityRegisterAttemptSettled(options: {
     );
     const nextOpIds = mergeUnsettledOpIds(baseOpIds, undefined, undefined, [options.opId]);
     remainingUnsettled = nextOpIds.length;
-    const nextConfirmed = options.confirmed !== undefined
-      ? options.confirmed
-      : (prevStored?.confirmed ?? prevMem?.confirmed);
+    const nextConfirmed = options.confirmed === true
+      ? true
+      : (prevStored?.confirmed ?? prevMem?.confirmed ?? options.confirmed);
     const nextUnsettled = nextOpIds.length > 0;
     const baseRec = prevMem ?? (prevStored as RegisteredLiveActivityTarget);
 
-    const monotonicUpdatedAt = Math.max(
-      Date.now(),
-      (prevMem?.updatedAt ?? 0) + 1,
-      (prevStored?.updatedAt ?? 0) + 1,
-    );
+    const monotonicUpdatedAt = nextPushRegistryTimestamp(Math.max(
+      prevMem?.updatedAt ?? 0,
+      prevStored?.updatedAt ?? 0,
+    ));
     if (prevMem || baseRec) {
       inMemoryLiveActivityTargets.set(memKey, {
         token: options.token,
@@ -1061,7 +1311,7 @@ export async function markLiveActivityRegisterAttemptSettled(options: {
       }
     }
   });
-  if (options.confirmed === true) {
+  if (options.confirmed === true && options.supersedeHistory !== false) {
     await clearPendingPushUnregister(normalized, cleanUserId, options.token, 'live_activity', {
       cleanupKind: 'history',
     }).catch(() => {});
@@ -1257,6 +1507,7 @@ export async function getRegisteredLiveActivityTargetsWithStatus(
         pending.cleanupKind === 'history'
         && existing
         && existing.cleanupKind !== 'history'
+        && existing.confirmed === true
         && (
           existing.generation > (pending.registrationGeneration ?? 0)
           || (existing.updatedAt ?? 0) > pending.updatedAt
@@ -1315,6 +1566,7 @@ export async function isHistoryTargetSuperseded(
       && t.userId === cleanUserId
       && t.cleanupKind !== 'history'
       && t.pushUnregistered !== true
+      && t.confirmed === true
       && (t.generation > snapGen || (t.updatedAt ?? 0) > snapAt),
     );
   }
@@ -1323,6 +1575,7 @@ export async function isHistoryTargetSuperseded(
     t.token === snapshot.token
     && (t.userId ?? null) === cleanUserId
     && t.cleanupKind !== 'history'
+    && t.confirmed === true
     && (t.generation > snapGen || (t.updatedAt ?? 0) > snapAt),
   );
 }
@@ -1391,6 +1644,8 @@ export function resetPushTokenRegistryForTests(): void {
   inMemoryTargets.clear();
   inMemoryLiveActivityTargets.clear();
   inMemoryPendingUnregisters.clear();
+  inMemoryPendingHistoryRescans.clear();
+  lastMonotonicRegistryAt = 0;
   storageQueues.clear();
   targetOperationQueues.clear();
 }

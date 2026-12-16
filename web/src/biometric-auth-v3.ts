@@ -18,12 +18,79 @@ import {
   writeStoredValue,
 } from './biometric-auth-storage.js';
 
+const PENDING_ACCOUNT_CLEANUP_PREFIX = 'deck_pending_account_cleanup_v1:';
+const AUTH_COMMIT_SEQ_V3_PREFIX = 'deck_auth_commit_seq_v3:';
+const ACCOUNT_CLEANUP_RETRY_BASE_MS = 300;
+const ACCOUNT_CLEANUP_RETRY_MAX_MS = 5_000;
+
 interface StoredAccountEntryV3 {
   userId: string;
   username: string | null;
   displayName: string | null;
   enterprise?: EnterpriseUserSummary | null;
   updatedAt: number;
+  commitSeq?: number;
+}
+
+export interface PendingAccountCleanupRecord {
+  serverUrl: string;
+  mode: 'all' | 'single';
+  targetUserId: string | null;
+  cutoffCommitSeq: number;
+  cutoffAt: number;
+  snapshots: Array<{
+    userId: string;
+    apiKeyStatus: 'present' | 'missing' | 'unavailable';
+    keyFingerprint: string | null;
+    updatedAt: number | null;
+    commitSeq: number | null;
+  }>;
+  preservedUsers: Record<string, { commitSeq: number; updatedAt: number; keyFingerprint: string }>;
+  updatedAt: number;
+}
+
+const inMemoryPendingAccountCleanups = new Map<string, PendingAccountCleanupRecord>();
+const lastAuthCommitSeqByServer = new Map<string, number>();
+let lastAuthEntryUpdatedAt = 0;
+const pendingCleanupRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const pendingCleanupDrainedListeners = new Set<(serverUrl: string) => void>();
+
+function fingerprintAuthSecret(secret: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < secret.length; i += 1) {
+    const ch = secret.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= ch + ((i & 0xff) << 8);
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+}
+
+function nextMonotonicAuthTimestamp(prevUpdatedAt = 0): number {
+  lastAuthEntryUpdatedAt = Math.max(Date.now(), prevUpdatedAt + 1, lastAuthEntryUpdatedAt + 1);
+  return lastAuthEntryUpdatedAt;
+}
+
+async function allocateAuthCommitSeq(normalized: string, extraFloor = 0): Promise<number> {
+  let base = Math.max(lastAuthCommitSeqByServer.get(normalized) ?? 0, extraFloor);
+  const seqKey = scopedCredentialKey(AUTH_COMMIT_SEQ_V3_PREFIX, normalized);
+  if (seqKey) {
+    const seqRes = await readStoredValueWithStatus(seqKey).catch(() => ({ status: 'unavailable' as const }));
+    if (seqRes.status === 'ok' && seqRes.value) {
+      const parsed = Number.parseInt(seqRes.value, 10);
+      if (Number.isFinite(parsed) && parsed > base) {
+        base = parsed;
+      }
+    }
+  }
+  const nextSeq = base + 1;
+  lastAuthCommitSeqByServer.set(normalized, nextSeq);
+  if (seqKey) {
+    await writeStoredValue(seqKey, String(nextSeq)).catch(() => {});
+  }
+  return nextSeq;
 }
 
 function parseAccountEntriesV3(raw: string | null): StoredAccountEntryV3[] {
@@ -55,7 +122,17 @@ function parseAccountEntriesV3(raw: string | null): StoredAccountEntryV3[] {
     const updatedAt = typeof (item as { updatedAt?: unknown }).updatedAt === 'number'
       ? (item as { updatedAt: number }).updatedAt
       : 0;
-    entries.push({ userId: rawUserId, username, displayName, enterprise, updatedAt });
+    const commitSeq = typeof (item as { commitSeq?: unknown }).commitSeq === 'number'
+      ? (item as { commitSeq: number }).commitSeq
+      : undefined;
+    entries.push({
+      userId: rawUserId,
+      username,
+      displayName,
+      enterprise,
+      updatedAt,
+      ...(commitSeq !== undefined ? { commitSeq } : {}),
+    });
     if (entries.length >= MAX_MULTI_ACCOUNTS) break;
   }
   return entries;
@@ -129,9 +206,7 @@ export async function getActiveV3AuthKeyId(serverUrl?: string | null): Promise<s
 }
 
 /** List all saved v3 accounts for a single server URL (filtering orphaned metadata). */
-export async function listSavedAccounts(serverUrl?: string | null): Promise<SavedAccountInfo[]> {
-  const normalized = normalizeCredentialServerUrl(serverUrl);
-  if (!normalized) return [];
+async function listSavedAccountsInternal(normalized: string): Promise<SavedAccountInfo[]> {
   const entriesRes = await readAccountEntriesV3Status(normalized);
   if (entriesRes.status === 'unavailable') return [];
   const entries = entriesRes.entries;
@@ -163,6 +238,19 @@ export async function listSavedAccounts(serverUrl?: string | null): Promise<Save
   }));
 }
 
+/** List all saved v3 accounts for a single server URL (filtering orphaned metadata and draining recovered cleanups). */
+export async function listSavedAccounts(serverUrl?: string | null): Promise<SavedAccountInfo[]> {
+  const normalized = normalizeCredentialServerUrl(serverUrl);
+  if (!normalized) return [];
+  if (!serverStorageMutexTails.has(normalized)) {
+    const pending = await readPendingAccountCleanupStatus(normalized);
+    if (pending.status === 'ok' && pending.record) {
+      await drainPendingAccountCleanups(normalized).catch(() => {});
+    }
+  }
+  return listSavedAccountsInternal(normalized);
+}
+
 /** Persist a multi-account v3 credential slot (max 5 per serverUrl) and optionally make it active. */
 export async function storeAccountCredentials(input: {
   serverUrl?: string | null;
@@ -190,16 +278,31 @@ export async function storeAccountCredentials(input: {
   }
 
   const entriesRes = await readAccountEntriesV3Status(normalized);
+  const maxEntrySeq = entriesRes.status === 'ok'
+    ? entriesRes.entries.reduce((max, e) => Math.max(max, e.commitSeq ?? 0), 0)
+    : 0;
+  const maxEntryUpdatedAt = entriesRes.status === 'ok'
+    ? entriesRes.entries.reduce((max, e) => Math.max(max, e.updatedAt ?? 0), 0)
+    : 0;
+  const commitSeq = await allocateAuthCommitSeq(normalized, maxEntrySeq);
+  const prev = entriesRes.status === 'ok' ? entriesRes.entries.find((entry) => entry.userId === userId) : undefined;
+  const monotonicUpdatedAt = nextMonotonicAuthTimestamp(Math.max(prev?.updatedAt ?? 0, maxEntryUpdatedAt));
+
+  await markUserPreservedInPendingCleanup(normalized, userId, {
+    commitSeq,
+    updatedAt: monotonicUpdatedAt,
+    keyFingerprint: fingerprintAuthSecret(input.apiKey),
+  });
+
   if (entriesRes.status === 'ok') {
     const existing = entriesRes.entries;
-    const prev = existing.find((entry) => entry.userId === userId);
-    const prevUpdatedAt = prev?.updatedAt ?? 0;
     const updatedEntry: StoredAccountEntryV3 = {
       userId,
       username: input.username !== undefined ? input.username : (prev?.username ?? null),
       displayName: input.displayName !== undefined ? input.displayName : (prev?.displayName ?? null),
       enterprise: input.enterprise !== undefined ? input.enterprise : (prev?.enterprise ?? null),
-      updatedAt: Math.max(Date.now(), prevUpdatedAt + 1),
+      updatedAt: monotonicUpdatedAt,
+      commitSeq,
     };
     const nextAll = [updatedEntry, ...existing.filter((entry) => entry.userId !== userId)];
     const kept = nextAll.slice(0, MAX_MULTI_ACCOUNTS);
@@ -274,6 +377,7 @@ export async function syncSavedAccountProfile(
     displayName: profile.displayName !== undefined ? profile.displayName : (prev?.displayName ?? null),
     enterprise: profile.enterprise !== undefined ? profile.enterprise : (prev?.enterprise ?? null),
     updatedAt: prev?.updatedAt ?? Date.now(),
+    ...(prev?.commitSeq !== undefined ? { commitSeq: prev.commitSeq } : {}),
   };
   const next = entries.some((e) => e.userId === profile.userId)
     ? entries.map((e) => (e.userId === profile.userId ? nextEntry : e))
@@ -375,6 +479,7 @@ export async function switchActiveAccount(
     displayName: existing?.displayName ?? null,
     enterprise: existing?.enterprise ?? null,
     updatedAt: Date.now(),
+    ...(existing?.commitSeq !== undefined ? { commitSeq: existing.commitSeq } : {}),
   };
   if (entriesRes.status === 'ok') {
     const reordered = [updated, ...entries.filter((entry) => entry.userId !== cleanUserId)].slice(0, MAX_MULTI_ACCOUNTS);
@@ -397,7 +502,10 @@ export async function switchActiveAccount(
 export interface SavedAccountSlotSnapshot {
   userId: string;
   apiKey: string | null;
+  apiKeyStatus?: 'present' | 'missing' | 'unavailable';
+  keyFingerprint?: string | null;
   updatedAt: number | null;
+  commitSeq?: number | null;
 }
 
 /** Capture point-in-time snapshots for one or more accounts before slow async cleanup begins. */
@@ -423,10 +531,18 @@ export async function captureSavedAccountSnapshots(
   for (const userId of userIds) {
     const keySlot = scopedAccountCredentialKey(AUTH_KEY_V3_PREFIX, normalized, userId);
     const keyRes = keySlot ? await readStoredValueWithStatus(keySlot) : { status: 'ok' as const, value: null };
+    const apiKeyStatus: 'present' | 'missing' | 'unavailable' = keyRes.status === 'unavailable'
+      ? 'unavailable'
+      : keyRes.value
+        ? 'present'
+        : 'missing';
     snapshots.push({
       userId,
       apiKey: keyRes.status === 'ok' ? keyRes.value : null,
+      apiKeyStatus,
+      keyFingerprint: keyRes.status === 'ok' && keyRes.value ? fingerprintAuthSecret(keyRes.value) : null,
       updatedAt: entryMap.get(userId)?.updatedAt ?? null,
+      commitSeq: entryMap.get(userId)?.commitSeq ?? null,
     });
   }
   return snapshots;
@@ -456,12 +572,31 @@ export async function removeSavedAccountIfSnapshotMatches(
   const keyRes = keySlot ? await readStoredValueWithStatus(keySlot) : { status: 'ok' as const, value: null };
   if (keyRes.status === 'unavailable') return 'unavailable';
 
+  const pendingRes = await readPendingAccountCleanupStatus(normalized);
+  const preserved = pendingRes.status === 'ok' ? pendingRes.record?.preservedUsers[cleanUserId] : undefined;
+  if (
+    preserved
+    && (
+      preserved.commitSeq > (snapshot.commitSeq ?? 0)
+      || preserved.updatedAt > (snapshot.updatedAt ?? 0)
+    )
+  ) {
+    return 'changed';
+  }
+
   const currentEntry = entriesRes.entries.find((e) => e.userId === cleanUserId);
-  const keyChanged = keyRes.value !== null && (
-    snapshot.apiKey === null || keyRes.value !== snapshot.apiKey
-  );
+  const snapApiStatus = snapshot.apiKeyStatus ?? (snapshot.apiKey ? 'present' : 'missing');
+  const keyChanged = (() => {
+    if (snapApiStatus === 'unavailable') return false;
+    if (snapApiStatus === 'missing') return keyRes.value !== null;
+    if (keyRes.value === null) return false;
+    if (snapshot.keyFingerprint) return fingerprintAuthSecret(keyRes.value) !== snapshot.keyFingerprint;
+    return snapshot.apiKey === null || keyRes.value !== snapshot.apiKey;
+  })();
   const updatedChanged = currentEntry !== undefined && (
-    snapshot.updatedAt === null || currentEntry.updatedAt > snapshot.updatedAt
+    (snapshot.updatedAt !== null && currentEntry.updatedAt > snapshot.updatedAt)
+    || (snapshot.commitSeq != null && (currentEntry.commitSeq ?? 0) > snapshot.commitSeq)
+    || (snapshot.updatedAt === null && snapshot.commitSeq == null && snapApiStatus !== 'unavailable')
   );
   if (keyChanged || updatedChanged) {
     return 'changed';
@@ -512,7 +647,7 @@ export async function removeSavedAccount(
     await syncV2ActiveSlot(normalized, null, null);
   }
 
-  return listSavedAccounts(normalized);
+  return listSavedAccountsInternal(normalized);
 }
 
 const serverStorageMutexTails = new Map<string, Promise<void>>();
@@ -583,4 +718,330 @@ export async function clearAllSavedAccounts(serverUrl?: string | null): Promise<
   if (indexKey) await removeStoredValue(indexKey);
   if (activeKey) await removeStoredValue(activeKey);
   await syncV2ActiveSlot(normalized, null, null);
+}
+
+function pendingCleanupStorageKey(normalized: string): string | null {
+  return scopedCredentialKey(PENDING_ACCOUNT_CLEANUP_PREFIX, normalized);
+}
+
+async function readPendingAccountCleanupStatus(
+  normalized: string,
+): Promise<{ status: 'ok'; record: PendingAccountCleanupRecord | null } | { status: 'unavailable' }> {
+  const mem = inMemoryPendingAccountCleanups.get(normalized);
+  const key = pendingCleanupStorageKey(normalized);
+  if (!key) return { status: 'ok', record: mem ?? null };
+  try {
+    const res = await readStoredValueWithStatus(key);
+    if (res.status === 'unavailable') {
+      return mem ? { status: 'ok', record: mem } : { status: 'unavailable' };
+    }
+    if (!res.value) return { status: 'ok', record: mem ?? null };
+    const parsed = JSON.parse(res.value) as Partial<PendingAccountCleanupRecord> | null;
+    if (!parsed || parsed.serverUrl !== normalized || (parsed.mode !== 'all' && parsed.mode !== 'single')) {
+      return { status: 'ok', record: mem ?? null };
+    }
+    const storedRecord: PendingAccountCleanupRecord = {
+      serverUrl: normalized,
+      mode: parsed.mode,
+      targetUserId: typeof parsed.targetUserId === 'string' && parsed.targetUserId.trim() ? parsed.targetUserId.trim() : null,
+      cutoffCommitSeq: typeof parsed.cutoffCommitSeq === 'number' ? parsed.cutoffCommitSeq : 0,
+      cutoffAt: typeof parsed.cutoffAt === 'number' ? parsed.cutoffAt : 0,
+      snapshots: Array.isArray(parsed.snapshots) ? parsed.snapshots : [],
+      preservedUsers: parsed.preservedUsers && typeof parsed.preservedUsers === 'object' ? parsed.preservedUsers : {},
+      updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0,
+    };
+    if (!mem || storedRecord.updatedAt > mem.updatedAt) {
+      inMemoryPendingAccountCleanups.set(normalized, storedRecord);
+      return { status: 'ok', record: storedRecord };
+    }
+    // Merge preservedUsers from both so neither in-memory nor storage-only login metadata is lost.
+    const mergedPreserved = { ...storedRecord.preservedUsers, ...mem.preservedUsers };
+    const merged: PendingAccountCleanupRecord = mem.cutoffCommitSeq >= storedRecord.cutoffCommitSeq
+      ? { ...mem, preservedUsers: mergedPreserved }
+      : { ...storedRecord, preservedUsers: mergedPreserved };
+    inMemoryPendingAccountCleanups.set(normalized, merged);
+    return { status: 'ok', record: merged };
+  } catch {
+    return { status: 'ok', record: mem ?? null };
+  }
+}
+
+async function writePendingAccountCleanup(normalized: string, record: PendingAccountCleanupRecord | null): Promise<void> {
+  if (!record) {
+    inMemoryPendingAccountCleanups.delete(normalized);
+  } else {
+    inMemoryPendingAccountCleanups.set(normalized, record);
+  }
+  const key = pendingCleanupStorageKey(normalized);
+  if (!key) return;
+  try {
+    if (!record) {
+      await removeStoredValue(key);
+    } else {
+      await writeStoredValue(key, JSON.stringify(record));
+    }
+  } catch {
+    // Best-effort durable persistence
+  }
+}
+
+async function markUserPreservedInPendingCleanup(
+  normalized: string,
+  userId: string,
+  info: { commitSeq: number; updatedAt: number; keyFingerprint: string },
+): Promise<void> {
+  const existingRes = await readPendingAccountCleanupStatus(normalized);
+  if (existingRes.status !== 'ok' || !existingRes.record) return;
+  const record = existingRes.record;
+  const next: PendingAccountCleanupRecord = {
+    ...record,
+    preservedUsers: {
+      ...record.preservedUsers,
+      [userId]: info,
+    },
+    updatedAt: nextMonotonicAuthTimestamp(record.updatedAt),
+  };
+  await writePendingAccountCleanup(normalized, next);
+}
+
+function sanitizeSnapshotsForStorage(
+  snapshots: ReadonlyArray<SavedAccountSlotSnapshot> | undefined,
+): PendingAccountCleanupRecord['snapshots'] {
+  return (snapshots ?? []).map((s) => ({
+    userId: s.userId,
+    apiKeyStatus: s.apiKeyStatus ?? (s.apiKey ? 'present' : 'missing'),
+    keyFingerprint: s.keyFingerprint ?? (s.apiKey ? fingerprintAuthSecret(s.apiKey) : null),
+    updatedAt: s.updatedAt ?? null,
+    commitSeq: s.commitSeq ?? null,
+  }));
+}
+
+export async function preparePendingAccountCleanup(
+  serverUrl: string | null | undefined,
+  options: {
+    mode: 'all' | 'single';
+    targetUserId?: string | null;
+    snapshots?: ReadonlyArray<SavedAccountSlotSnapshot>;
+  },
+): Promise<PendingAccountCleanupRecord | null> {
+  const normalized = normalizeCredentialServerUrl(serverUrl);
+  if (!normalized) return null;
+  const snapshots = sanitizeSnapshotsForStorage(options.snapshots);
+  const maxSnapSeq = snapshots.reduce((max, s) => Math.max(max, s.commitSeq ?? 0), 0);
+  const maxSnapUpdatedAt = snapshots.reduce((max, s) => Math.max(max, s.updatedAt ?? 0), 0);
+  const cutoffCommitSeq = await allocateAuthCommitSeq(normalized, maxSnapSeq);
+  const cutoffAt = nextMonotonicAuthTimestamp(maxSnapUpdatedAt);
+  const record: PendingAccountCleanupRecord = {
+    serverUrl: normalized,
+    mode: options.mode,
+    targetUserId: options.targetUserId?.trim() || null,
+    cutoffCommitSeq,
+    cutoffAt,
+    snapshots,
+    preservedUsers: {},
+    updatedAt: cutoffAt,
+  };
+  await writePendingAccountCleanup(normalized, record);
+  return record;
+}
+
+export async function executePendingAccountCleanup(
+  serverUrl: string | null | undefined,
+  options?: {
+    mode?: 'all' | 'single';
+    targetUserId?: string | null;
+    snapshots?: ReadonlyArray<SavedAccountSlotSnapshot>;
+    clearActiveSession?: boolean;
+    allowIndexClear?: boolean;
+  },
+): Promise<{ outcome: 'cleaned' | 'unavailable'; preservedCount: number }> {
+  const normalized = normalizeCredentialServerUrl(serverUrl);
+  if (!normalized) return { outcome: 'cleaned', preservedCount: 0 };
+
+  const existingRes = await readPendingAccountCleanupStatus(normalized);
+  if (existingRes.status === 'unavailable') {
+    return { outcome: 'unavailable', preservedCount: 0 };
+  }
+  const activeRecord: PendingAccountCleanupRecord = existingRes.record ?? {
+    serverUrl: normalized,
+    mode: options?.mode ?? 'all',
+    targetUserId: options?.targetUserId?.trim() || null,
+    cutoffCommitSeq: lastAuthCommitSeqByServer.get(normalized) ?? 0,
+    cutoffAt: nextMonotonicAuthTimestamp(),
+    snapshots: sanitizeSnapshotsForStorage(options?.snapshots),
+    preservedUsers: {},
+    updatedAt: Date.now(),
+  };
+
+  const entriesRes = await readAccountEntriesV3Status(normalized);
+  if (entriesRes.status === 'unavailable') {
+    await writePendingAccountCleanup(normalized, activeRecord);
+    return { outcome: 'unavailable', preservedCount: Object.keys(activeRecord.preservedUsers).length };
+  }
+  const activeKey = scopedCredentialKey(AUTH_ACTIVE_ACCOUNT_V3_PREFIX, normalized);
+  const activeRes = activeKey ? await readStoredValueWithStatus(activeKey) : { status: 'ok' as const, value: null };
+  if (activeRes.status === 'unavailable') {
+    await writePendingAccountCleanup(normalized, activeRecord);
+    return { outcome: 'unavailable', preservedCount: Object.keys(activeRecord.preservedUsers).length };
+  }
+
+  const activeId = activeRes.value?.trim() || null;
+  const entryMap = new Map<string, StoredAccountEntryV3>();
+  for (const e of entriesRes.entries) entryMap.set(e.userId, e);
+  const snapMap = new Map(activeRecord.snapshots.map((s) => [s.userId, s]));
+
+  const candidateUsers = new Set<string>();
+  if (activeRecord.mode === 'all') {
+    for (const e of entriesRes.entries) candidateUsers.add(e.userId);
+    for (const s of activeRecord.snapshots) candidateUsers.add(s.userId);
+    if (activeId) candidateUsers.add(activeId);
+    for (const preservedUid of Object.keys(activeRecord.preservedUsers)) candidateUsers.add(preservedUid);
+  } else {
+    const target = activeRecord.targetUserId ?? options?.targetUserId?.trim() ?? null;
+    if (target) candidateUsers.add(target);
+  }
+
+  let hasUnavailable = false;
+  const removedUsers = new Set<string>();
+  const preservedUsers = new Set<string>();
+
+  for (const uid of candidateUsers) {
+    const preserved = activeRecord.preservedUsers[uid];
+    const currentEntry = entryMap.get(uid);
+    const snap = snapMap.get(uid);
+    const keySlot = scopedAccountCredentialKey(AUTH_KEY_V3_PREFIX, normalized, uid);
+    const keyIdSlot = scopedAccountCredentialKey(AUTH_KEY_ID_V3_PREFIX, normalized, uid);
+    const keyRes = keySlot ? await readStoredValueWithStatus(keySlot) : { status: 'ok' as const, value: null };
+    if (keyRes.status === 'unavailable') {
+      hasUnavailable = true;
+      continue;
+    }
+
+    const preservedBySeq = Boolean(preserved && (
+      preserved.commitSeq > activeRecord.cutoffCommitSeq
+      || preserved.updatedAt > activeRecord.cutoffAt
+    ));
+    const entryNewer = currentEntry !== undefined && (
+      (currentEntry.commitSeq ?? 0) > activeRecord.cutoffCommitSeq
+      || currentEntry.updatedAt > activeRecord.cutoffAt
+    );
+    const keyChangedFromPresentSnap = Boolean(
+      snap
+      && snap.apiKeyStatus === 'present'
+      && snap.keyFingerprint
+      && keyRes.value
+      && fingerprintAuthSecret(keyRes.value) !== snap.keyFingerprint,
+    );
+    const keyChangedFromMissingSnap = Boolean(
+      snap
+      && snap.apiKeyStatus === 'missing'
+      && keyRes.value !== null,
+    );
+
+    if (preservedBySeq || entryNewer || keyChangedFromPresentSnap || keyChangedFromMissingSnap) {
+      preservedUsers.add(uid);
+      continue;
+    }
+
+    if (keySlot) await removeStoredValue(keySlot);
+    if (keyIdSlot) await removeStoredValue(keyIdSlot);
+    removedUsers.add(uid);
+  }
+
+  const remainingEntries = entriesRes.entries.filter((e) => !removedUsers.has(e.userId));
+  if (hasUnavailable) {
+    if (removedUsers.size > 0) {
+      await writeAccountEntriesV3(normalized, remainingEntries);
+    }
+    await writePendingAccountCleanup(normalized, activeRecord);
+    return { outcome: 'unavailable', preservedCount: preservedUsers.size };
+  }
+
+  if (activeRecord.mode === 'all' && preservedUsers.size === 0 && options?.allowIndexClear !== false && remainingEntries.length === 0) {
+    const indexKey = scopedCredentialKey(AUTH_ACCOUNTS_V3_PREFIX, normalized);
+    if (indexKey) await removeStoredValue(indexKey);
+  } else {
+    await writeAccountEntriesV3(normalized, remainingEntries);
+  }
+
+  if (
+    (activeId && removedUsers.has(activeId))
+    || (options?.clearActiveSession && preservedUsers.size === 0 && !activeId)
+    || (activeRecord.mode === 'all' && preservedUsers.size === 0)
+  ) {
+    if (activeKey) await removeStoredValue(activeKey);
+    await syncV2ActiveSlot(normalized, null, null);
+  } else if (options?.clearActiveSession && activeRecord.mode === 'single' && preservedUsers.size === 0) {
+    if (activeKey) await removeStoredValue(activeKey);
+    await syncV2ActiveSlot(normalized, null, null);
+  }
+
+  await writePendingAccountCleanup(normalized, null);
+  return { outcome: 'cleaned', preservedCount: preservedUsers.size };
+}
+
+export async function drainPendingAccountCleanups(serverUrl: string | null | undefined): Promise<'cleaned' | 'unavailable'> {
+  const normalized = normalizeCredentialServerUrl(serverUrl);
+  if (!normalized) return 'cleaned';
+  const existingRes = await readPendingAccountCleanupStatus(normalized);
+  if (existingRes.status === 'unavailable') {
+    schedulePendingAccountCleanupRetry(normalized);
+    return 'unavailable';
+  }
+  if (!existingRes.record) return 'cleaned';
+  const result = await runWithServerAuthStorageLock(normalized, async () => {
+    const recheck = await readPendingAccountCleanupStatus(normalized);
+    if (recheck.status === 'unavailable') return { outcome: 'unavailable' as const, preservedCount: 0 };
+    if (!recheck.record) return { outcome: 'cleaned' as const, preservedCount: 0 };
+    return executePendingAccountCleanup(normalized, {
+      mode: recheck.record.mode,
+      targetUserId: recheck.record.targetUserId,
+      allowIndexClear: Object.keys(recheck.record.preservedUsers).length === 0,
+    });
+  });
+  if (result.outcome === 'unavailable') {
+    schedulePendingAccountCleanupRetry(normalized);
+    return 'unavailable';
+  }
+  const timer = pendingCleanupRetryTimers.get(normalized);
+  if (timer) {
+    clearTimeout(timer);
+    pendingCleanupRetryTimers.delete(normalized);
+  }
+  for (const listener of pendingCleanupDrainedListeners) {
+    try { listener(normalized); } catch { /* ignore */ }
+  }
+  return 'cleaned';
+}
+
+export function schedulePendingAccountCleanupRetry(serverUrl: string | null | undefined, attempt = 0): void {
+  const normalized = normalizeCredentialServerUrl(serverUrl);
+  if (!normalized || pendingCleanupRetryTimers.has(normalized)) return;
+  const delay = Math.min(ACCOUNT_CLEANUP_RETRY_BASE_MS * Math.pow(2, attempt), ACCOUNT_CLEANUP_RETRY_MAX_MS);
+  const timer = setTimeout(() => {
+    pendingCleanupRetryTimers.delete(normalized);
+    void (async () => {
+      const outcome = await drainPendingAccountCleanups(normalized).catch(() => 'unavailable' as const);
+      if (outcome === 'unavailable' && attempt < 6) {
+        schedulePendingAccountCleanupRetry(normalized, attempt + 1);
+      }
+    })();
+  }, delay);
+  pendingCleanupRetryTimers.set(normalized, timer);
+}
+
+export function onPendingAccountCleanupDrained(listener: (serverUrl: string) => void): () => void {
+  pendingCleanupDrainedListeners.add(listener);
+  return () => { pendingCleanupDrainedListeners.delete(listener); };
+}
+
+export function resetPendingAccountCleanupsForTests(): void {
+  for (const timer of pendingCleanupRetryTimers.values()) {
+    clearTimeout(timer);
+  }
+  pendingCleanupRetryTimers.clear();
+  inMemoryPendingAccountCleanups.clear();
+  lastAuthCommitSeqByServer.clear();
+  lastAuthEntryUpdatedAt = 0;
+  pendingCleanupDrainedListeners.clear();
 }

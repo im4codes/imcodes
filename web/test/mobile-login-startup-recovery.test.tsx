@@ -50,6 +50,8 @@ const {
     getNextBundle: vi.fn(async () => null),
     getFailedUpdate: vi.fn(async () => null),
     setMultiDelay: vi.fn(async () => undefined),
+    cancelDelay: vi.fn(async () => undefined),
+    next: vi.fn(async () => undefined),
     set: vi.fn(async () => undefined),
     reset: vi.fn(async () => undefined),
     delete: vi.fn(async () => undefined),
@@ -194,6 +196,8 @@ vi.mock('@capgo/capacitor-updater', () => ({
     getNextBundle: (...args: unknown[]) => updaterMocks.getNextBundle(...args),
     getFailedUpdate: (...args: unknown[]) => updaterMocks.getFailedUpdate(...args),
     setMultiDelay: (...args: unknown[]) => updaterMocks.setMultiDelay(...args),
+    cancelDelay: (...args: unknown[]) => updaterMocks.cancelDelay(...args),
+    next: (...args: unknown[]) => updaterMocks.next(...args),
     set: (...args: unknown[]) => updaterMocks.set(...args),
     reset: (...args: unknown[]) => updaterMocks.reset(...args),
     delete: (...args: unknown[]) => updaterMocks.delete(...args),
@@ -399,6 +403,8 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
     updaterMocks.getNextBundle.mockImplementation(async () => null);
     updaterMocks.getFailedUpdate.mockImplementation(async () => null);
     updaterMocks.setMultiDelay.mockImplementation(async () => undefined);
+    updaterMocks.cancelDelay.mockImplementation(async () => undefined);
+    updaterMocks.next.mockImplementation(async () => undefined);
     updaterMocks.set.mockImplementation(async () => undefined);
     updaterMocks.reset.mockImplementation(async () => undefined);
     updaterMocks.delete.mockImplementation(async () => undefined);
@@ -1687,6 +1693,8 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
     const lockTask = restartedRegistry.runWithPushTargetLock('https://native.example', 'interleaved-tok', async () => {
       await fetch('https://native.example/api/push/unregister', { method: 'DELETE' });
     });
+    await Promise.resolve();
+    await Promise.resolve();
     await vi.waitFor(() => {
       expect(typeof resolveDelayedDelete).toBe('function');
     });
@@ -1760,7 +1768,7 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
     prefsBehavior.hangGetPredicate = null;
     expect((await freshBio.listSavedAccounts('https://native.example')).map((a) => a.userId).sort()).toEqual(['user-alice', 'user-bob']);
 
-    // Case 2: Cold restart where only Alice's key slot times out -> getSavedAccountCredentialsStatus returns 'unavailable' and ordinary push cleanup does NOT delete target
+    // Case 2: Cold restart where only Alice's key slot times out -> getSavedAccountCredentialsStatus returns 'unavailable' and ordinary push cleanup records durable history retry without deleting target
     localStorage.clear();
     vi.resetModules();
     const coldBioCase2 = await import('../src/biometric-auth.js');
@@ -1780,10 +1788,13 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
     });
     await act(async () => { await vi.advanceTimersByTimeAsync(2_600); });
     expect(await swP).toEqual({ ok: true });
-    // Target was NOT deleted when key was unavailable!
+    // Target was NOT deleted when key was unavailable, and once key storage recovers retry drains it cleanly!
     prefsBehavior.hangGetPredicate = null;
     const preserved = await coldRegistryCase2.getRegisteredPushTargets('https://native.example', 'user-alice');
-    expect(preserved.some((t) => t.token === 'alice-push-tok')).toBe(true);
+    expect(preserved.some((t) => t.token === 'alice-push-tok' && t.cleanupKind === 'history')).toBe(true);
+    await coldSwitchCase2.drainPendingHistoryTargetsForTests('https://native.example');
+    coldSwitchCase2.resetHistoryPushRetryTimersForTests();
+    expect(await coldRegistryCase2.getRegisteredPushTargets('https://native.example', 'user-alice')).toEqual([]);
 
     // Case 3: Push bucket read times out during strict confirmed switch -> returns diagnosable 503 account_storage_unavailable
     freshRegistry.resetPushTokenRegistryForTests();
@@ -2008,4 +2019,567 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
     expect(await coldSignAllBio.getActiveAccountId('https://native.example')).toBe('user-bob');
     expect((await coldSignAllBio.listSavedAccounts('https://native.example')).map((a) => a.userId)).toEqual(['user-bob']);
   }, 20_000);
+
+  it('[Round 4 P0-1] bounds hung registerDeviceToken header and JSON body reads, releases target lock, and keeps ordinary login non-blocking while bounding strict switch with 504', async () => {
+    vi.useFakeTimers();
+    nativeState.isNative = true;
+    nativeState.platform = 'ios';
+    const bio = await import('../src/biometric-auth.js');
+    const registry = await import('../src/push-token-registry.js');
+    const pushMod = await import('../src/push-notifications.js');
+    const pushSwitch = await import('../src/push-account-switch.js');
+    pushMod.resetAndroidBackgroundPushStateForTesting();
+    registry.resetPushTokenRegistryForTests();
+    pushSwitch.resetHistoryPushRetryTimersForTests();
+    pushMod.setLiveActivitySyncTimeoutMsForTesting(120);
+
+    await import('../src/native.js').then((n) => n.setServerUrl('https://native.example'));
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      apiKey: 'alice-key',
+      username: 'alice',
+      displayName: 'Alice',
+    });
+    // Pre-existing retryable history item on the exact same token must NOT be cleared on timed-out register
+    await registry.recordPendingPushUnregister({
+      cleanupKind: 'history',
+      registrationGeneration: 0,
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      token: 'shared-tok-r4',
+      platform: 'ios',
+      apiKey: null,
+      pushUnregistered: false,
+      keyRevoked: true,
+    });
+
+    let registerMode: 'hang_header' | 'hang_body' | 'ok' = 'hang_header';
+    let abortSignals = 0;
+    let bodyCanceled = false;
+    fetchMock.mockImplementation(async (url: string, req: { raw?: RequestInit }) => {
+      const path = new URL(url, 'https://native.example').pathname;
+      if (path === '/api/push/register') {
+        req.raw?.signal?.addEventListener('abort', () => { abortSignals += 1; });
+        if (registerMode === 'hang_header') {
+          return await new Promise<Response>(() => {});
+        }
+        if (registerMode === 'hang_body') {
+          return {
+            ok: true,
+            status: 200,
+            body: { cancel: vi.fn(async () => { bodyCanceled = true; }) },
+            clone() { return this; },
+            json: () => new Promise(() => {}),
+          } as unknown as Response;
+        }
+        return makeJsonResponse({ unregisterToken: 'fresh-unreg-r4' });
+      }
+      if (path === '/api/push/unregister') {
+        return makeJsonResponse({ ok: true });
+      }
+      return makeJsonResponse({ ok: true });
+    });
+
+    await pushMod.initPushNotifications('alice-key', 'https://native.example');
+    // Part A: Header hang aborts within ~120ms, releases runWithPushTargetLock, keeps target tracked and keeps prior history intact
+    void pushListeners.registration?.({ value: 'shared-tok-r4' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+    expect(abortSignals).toBe(1);
+    const afterHeaderTimeout = await registry.getRegisteredPushTargets('https://native.example', 'user-alice');
+    expect(afterHeaderTimeout.some((t) => t.token === 'shared-tok-r4' && t.cleanupKind === 'history')).toBe(true);
+
+    // Part B: JSON body hang on HTTP 200 cancels body stream, releases target lock within ~120ms, and does not falsely clear history
+    registerMode = 'hang_body';
+    void pushListeners.registration?.({ value: 'shared-tok-r4' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+    expect(bodyCanceled).toBe(true);
+    const afterBodyTimeout = await registry.getRegisteredPushTargets('https://native.example', 'user-alice');
+    expect(afterBodyTimeout.some((t) => t.token === 'shared-tok-r4' && t.cleanupKind === 'history')).toBe(true);
+
+    // Part C: While a prior registration is STILL holding target lock, ordinary best_effort switch does NOT hang; strict switch bounds with 504
+    registerMode = 'hang_header';
+    void pushListeners.registration?.({ value: 'locked-tok-r4' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+
+    const bestEffortP = pushSwitch.preparePushNotificationsForAccountSwitch({
+      requireConfirmed: true,
+      historyCleanupMode: 'best_effort',
+      serverUrl: 'https://native.example',
+      toUserId: 'user-bob',
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(110); });
+    expect(await bestEffortP).toEqual({ ok: true });
+
+    // Re-lock and verify strict confirmed switch bounds with 504 push_cleanup_timeout instead of hanging
+    registerMode = 'hang_header';
+    pushMod.setLiveActivitySyncTimeoutMsForTesting(12_000);
+    await pushMod.initPushNotifications('alice-key', 'https://native.example');
+    void pushListeners.registration?.({ value: 'strict-locked-tok' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    const strictP = pushSwitch.preparePushNotificationsForAccountSwitch({
+      requireConfirmed: true,
+      historyCleanupMode: 'confirmed',
+      serverUrl: 'https://native.example',
+      fromUserId: 'user-alice',
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_200); });
+    expect(await strictP).toEqual({
+      ok: false,
+      status: 504,
+      error: 'push_cleanup_timeout',
+    });
+
+    // Part D: Next clean 200 OK succeeds cleanly once lock releases
+    pushMod.setLiveActivitySyncTimeoutMsForTesting(120);
+    await act(async () => { await vi.advanceTimersByTimeAsync(12_100); });
+    registerMode = 'ok';
+    await pushMod.initPushNotifications('alice-key', 'https://native.example');
+    const okRegP = pushListeners.registration?.({ value: 'shared-tok-r4' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+    await okRegP;
+    const afterOk = await registry.getRegisteredPushTargets('https://native.example', 'user-alice');
+    expect(afterOk.some((t) => t.token === 'shared-tok-r4' && t.confirmed === true && t.unregisterToken === 'fresh-unreg-r4' && t.cleanupKind !== 'history')).toBe(true);
+    pushMod.setLiveActivitySyncTimeoutMsForTesting(5_000);
+    pushSwitch.resetHistoryPushRetryTimersForTests();
+  }, 15_000);
+
+  it('[Round 4 P0-2] persists secretless PendingHistoryBucketRescan when buckets/users/keys are unavailable and gates history supersede strictly on server confirmation', async () => {
+    vi.useFakeTimers();
+    nativeState.isNative = true;
+    nativeState.platform = 'ios';
+    const bio = await import('../src/biometric-auth.js');
+    const registry = await import('../src/push-token-registry.js');
+    const pushMod = await import('../src/push-notifications.js');
+    const pushSwitch = await import('../src/push-account-switch.js');
+    pushMod.resetAndroidBackgroundPushStateForTesting();
+    registry.resetPushTokenRegistryForTests();
+    pushSwitch.resetHistoryPushRetryTimersForTests();
+
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      apiKey: 'alice-secret-r4',
+      username: 'alice',
+      displayName: 'Alice',
+    });
+    // Seed cold-start Alice Push target (NO unregisterToken) + Live Activity target
+    await registry.recordRegisteredPushTarget({
+      token: 'alice-rescan-push',
+      platform: 'ios',
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      generation: 1,
+      confirmed: true,
+    });
+    await registry.recordRegisteredLiveActivityTarget({
+      token: 'alice-rescan-la',
+      tokenKind: 'update',
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      generation: 1,
+      confirmed: true,
+    });
+
+    // Clear in-memory caches (cold restart) while preserving Preferences
+    localStorage.clear();
+    vi.resetModules();
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    const coldRegistry = await import('../src/push-token-registry.js');
+    const coldSwitch = await import('../src/push-account-switch.js');
+
+    const unregCalls: Array<{ path: string; token?: string; auth?: string }> = [];
+    fetchMock.mockImplementation(async (url: string, req: { headers: Record<string, string>; body?: unknown }) => {
+      const path = new URL(url, 'https://native.example').pathname;
+      if (path === '/api/push/unregister' || path === '/api/push/live-activity/unregister') {
+        const body = typeof req.body === 'string' ? JSON.parse(req.body) as { token?: string } : {};
+        unregCalls.push({ path, token: body.token, auth: req.headers['authorization'] });
+        return makeJsonResponse({ ok: true });
+      }
+      return makeJsonResponse({ ok: true });
+    });
+
+    // Both deck_push_users_v1 and target buckets hang during ordinary login switch -> records secretless PendingHistoryBucketRescan
+    prefsBehavior.hangGetPredicate = (key) => key.startsWith('deck_push_users_v1:') || key.startsWith('deck_push_target_v1:');
+    const switchP = coldSwitch.preparePushNotificationsForAccountSwitch({
+      requireConfirmed: true,
+      historyCleanupMode: 'best_effort',
+      serverUrl: 'https://native.example',
+      toUserId: 'user-bob',
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(8_000); });
+    expect(await switchP).toEqual({ ok: true });
+
+    const rescanRaw = prefsStore.get('deck_push_history_rescan_v1:https%3A%2F%2Fnative.example') ?? '';
+    expect(rescanRaw).toContain('capturedBeforeAt');
+    expect(rescanRaw).not.toContain('alice-secret-r4');
+    expect(prefsStore.get('deck_push_pending_unregister_v1:https%3A%2F%2Fnative.example') ?? '').not.toContain('alice-secret-r4');
+
+    // Recover storage and trigger scheduled retry -> unregisters Alice Push + LA cleanly!
+    prefsBehavior.hangGetPredicate = null;
+    for (let i = 0; i < 6; i += 1) {
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    }
+    expect(unregCalls).toEqual(expect.arrayContaining([
+      { path: '/api/push/unregister', token: 'alice-rescan-push', auth: 'Bearer alice-secret-r4' },
+      { path: '/api/push/live-activity/unregister', token: 'alice-rescan-la', auth: 'Bearer alice-secret-r4' },
+    ]));
+    expect(await coldRegistry.getPendingPushUnregisters('https://native.example')).toEqual([]);
+
+    // Part B: pre-POST unconfirmed Push AND LA capacity abort MUST NOT clear/supersede pending history entry; only confirmed=true clears history, while logout_revoke remains isolated
+    await coldRegistry.recordPendingPushUnregister({
+      cleanupKind: 'history',
+      registrationGeneration: 1,
+      serverUrl: 'https://native.example',
+      userId: 'user-carol',
+      token: 'carol-tok',
+      platform: 'ios',
+      apiKey: 'carol-key',
+      pushUnregistered: false,
+      keyRevoked: true,
+    });
+    await coldRegistry.recordPendingPushUnregister({
+      cleanupKind: 'logout_revoke',
+      serverUrl: 'https://native.example',
+      userId: 'user-dave',
+      token: 'carol-tok',
+      platform: 'ios',
+      apiKey: 'dave-key',
+      revokeKeyId: 'kid-dave',
+      pushUnregistered: false,
+      keyRevoked: false,
+    });
+    await coldRegistry.recordRegisteredPushTarget({
+      token: 'carol-tok',
+      platform: 'ios',
+      serverUrl: 'https://native.example',
+      userId: 'user-carol',
+      generation: 5,
+      confirmed: false,
+    });
+    let pendingList = await coldRegistry.getPendingPushUnregisters('https://native.example');
+    expect(pendingList.some((p) => p.userId === 'user-carol' && p.cleanupKind === 'history')).toBe(true);
+    expect(await coldRegistry.isHistoryTargetSuperseded('push', {
+      serverUrl: 'https://native.example',
+      userId: 'user-carol',
+      token: 'carol-tok',
+      registrationGeneration: 1,
+      updatedAt: 0,
+    })).toBe(false);
+
+    // Explicit confirmed=true supersedes carol history WITHOUT clearing dave logout_revoke!
+    await coldRegistry.recordRegisteredPushTarget({
+      token: 'carol-tok',
+      platform: 'ios',
+      serverUrl: 'https://native.example',
+      userId: 'user-carol',
+      generation: 6,
+      confirmed: true,
+    });
+    pendingList = await coldRegistry.getPendingPushUnregisters('https://native.example');
+    expect(pendingList.some((p) => p.userId === 'user-carol' && p.cleanupKind === 'history')).toBe(false);
+    expect(pendingList.some((p) => p.userId === 'user-dave' && p.cleanupKind === 'logout_revoke')).toBe(true);
+
+    // LA atCapacity started=false keeps history intact; confirmed=true clears history
+    await coldRegistry.recordPendingPushUnregister({
+      targetKind: 'live_activity',
+      cleanupKind: 'history',
+      registrationGeneration: 1,
+      liveActivityTokenKind: 'update',
+      serverUrl: 'https://native.example',
+      userId: 'user-eve',
+      token: 'eve-la-tok',
+      platform: 'ios',
+      apiKey: null,
+      pushUnregistered: false,
+      keyRevoked: true,
+    });
+    for (let i = 0; i < 32; i += 1) {
+      await coldRegistry.markLiveActivityRegisterAttemptStarted({
+        token: 'eve-la-tok',
+        tokenKind: 'update',
+        serverUrl: 'https://native.example',
+        userId: 'user-eve',
+        generation: 2,
+      }, `op-full-${i}`);
+    }
+    const overCapacity = await coldRegistry.markLiveActivityRegisterAttemptStarted({
+      token: 'eve-la-tok',
+      tokenKind: 'update',
+      serverUrl: 'https://native.example',
+      userId: 'user-eve',
+      generation: 3,
+      confirmed: true,
+    }, 'op-overflow');
+    expect(overCapacity.started).toBe(false);
+    expect((await coldRegistry.getPendingPushUnregisters('https://native.example')).some((p) => p.userId === 'user-eve' && p.cleanupKind === 'history')).toBe(true);
+
+    await coldRegistry.markLiveActivityRegisterAttemptSettled({
+      serverUrl: 'https://native.example',
+      userId: 'user-eve',
+      token: 'eve-la-tok',
+      opId: 'op-full-0',
+      confirmed: true,
+    });
+    expect((await coldRegistry.getPendingPushUnregisters('https://native.example')).some((p) => p.userId === 'user-eve' && p.cleanupKind === 'history')).toBe(false);
+    coldSwitch.resetHistoryPushRetryTimersForTests();
+  }, 15_000);
+
+  it('[Round 4 P0-3] deletes unavailable-at-snapshot Charlie on recovery while preserving subsequent Bob or same-UID login, and drains no-login index-outage Sign Out All cleanly', async () => {
+    vi.useFakeTimers();
+    nativeState.isNative = true;
+    nativeState.platform = 'ios';
+    const bio = await import('../src/biometric-auth.js');
+    const registry = await import('../src/push-token-registry.js');
+    const pushSwitch = await import('../src/push-account-switch.js');
+    bio.resetPendingAccountCleanupsForTests();
+    registry.resetPushTokenRegistryForTests();
+    pushSwitch.resetHistoryPushRetryTimersForTests();
+
+    await import('../src/native.js').then((n) => n.setServerUrl('https://native.example'));
+
+    // Part A: Charlie key slot unavailable at Sign Out All snapshot time, Bob logs in after 8s failsafe, storage recovers -> BOTH Alice & Charlie deleted, Bob survives!
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-charlie',
+      apiKey: 'charlie-key',
+      keyId: 'kid-charlie',
+      username: 'charlie',
+      displayName: 'Charlie',
+    });
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      apiKey: 'alice-key',
+      keyId: 'kid-alice',
+      username: 'alice',
+      displayName: 'Alice',
+    });
+    await registry.recordRegisteredPushTarget({
+      token: 'slow-r4-tok-1',
+      platform: 'ios',
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      apiKey: 'alice-key',
+      generation: 1,
+      confirmed: true,
+    });
+    await registry.recordPendingPushUnregister({
+      cleanupKind: 'logout_revoke',
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      token: 'slow-r4-tok',
+      platform: 'ios',
+      apiKey: 'alice-key',
+      revokeKeyId: null,
+      pushUnregistered: false,
+      keyRevoked: true,
+    });
+    localStorage.setItem('deck_server_url', 'https://native.example');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-alice', baseUrl: 'https://native.example' }));
+
+    let resolveSlowUnreg!: () => void;
+    let currentMe: 'alice' | 'bob' = 'alice';
+    let afterFailsafeR4 = false;
+    fetchMock.mockImplementation(async (url: string, req: { body?: unknown }) => {
+      const path = new URL(url, 'https://native.example').pathname;
+      if (path === '/api/auth/user/me') {
+        return currentMe === 'bob'
+          ? makeJsonResponse({ id: 'user-bob', username: 'bob', display_name: 'Bob', is_admin: false, has_password: true })
+          : makeJsonResponse({ id: 'user-alice', username: 'alice', display_name: 'Alice', is_admin: false, has_password: true });
+      }
+      if (path === '/api/push/unregister') {
+        if (afterFailsafeR4) return makeJsonResponse({ ok: true });
+        const parsed = typeof req.body === 'string' ? JSON.parse(req.body) as { token?: string } : {};
+        if (parsed.token === 'slow-r4-tok') {
+          return await new Promise<Response>((resolve) => {
+            resolveSlowUnreg = () => resolve(makeJsonResponse({ ok: true }));
+          });
+        }
+        return await new Promise<Response>(() => {});
+      }
+      if (path === '/api/auth/password/login') {
+        currentMe = 'bob';
+        return makeJsonResponse({ ok: true, userId: 'user-bob', apiKey: 'bob-key', keyId: 'kid-bob' });
+      }
+      if (path === '/api/auth/oauth/config') return makeJsonResponse({ github: false, google: false });
+      if (path === '/api/auth/email/config') return makeJsonResponse({ enabled: false });
+      if (path === '/api/server') return makeJsonResponse({ servers: [] });
+      return makeJsonResponse({ ok: true, servers: {}, value: null });
+    });
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(4_600); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_200); });
+    await act(async () => {
+      await vi.dynamicImportSettled();
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(screen.getByTestId('dashboard-page')).toBeTruthy();
+
+    // Charlie's slot times out during captureSavedAccountSnapshots at Sign Out All click!
+    prefsBehavior.hangGetPredicate = (key) => key.includes('user-charlie') && key.startsWith('deck_auth_key_v3:');
+    fireEvent.click(screen.getAllByTestId('account-switcher-trigger')[0]!);
+    fireEvent.click(screen.getByTestId('sign-out-all-btn'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(9_100); });
+    expect(screen.queryByTestId('auth-credential-cleanup-gate')).toBeNull();
+    afterFailsafeR4 = true;
+
+    // Storage recovers and Bob logs in
+    prefsBehavior.hangGetPredicate = null;
+    fireEvent.click(screen.getByRole('button', { name: 'login.password_signin' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+    fireEvent.input(screen.getByPlaceholderText('login.username_placeholder'), { target: { value: 'bob' } });
+    fireEvent.input(screen.getByPlaceholderText('login.password_placeholder'), { target: { value: 'BobPass123!' } });
+    fireEvent.click(screen.getByRole('button', { name: 'login.signin' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(3_800); });
+    await act(async () => {
+      await vi.dynamicImportSettled();
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(screen.getByTestId('dashboard-page')).toBeTruthy();
+
+    await act(async () => {
+      resolveSlowUnreg?.();
+      await vi.advanceTimersByTimeAsync(3_500);
+    });
+    expect((await bio.listSavedAccounts('https://native.example')).map((a) => a.userId)).toEqual(['user-bob']);
+
+    // Part B: Same-UID preservation + no-login index outage cleanup recovery
+    await bio.preparePendingAccountCleanup('https://native.example', { mode: 'all' });
+    // Simulate same-UID (user-bob) fresh login after Sign Out All started, while stale user-old stays pre-cutoff
+    prefsStore.set(
+      'deck_auth_key_v3:https%3A%2F%2Fnative.example:user-old',
+      'old-secret',
+    );
+    prefsStore.set(
+      'deck_accounts_v3:https%3A%2F%2Fnative.example',
+      JSON.stringify([
+        { userId: 'user-bob', username: 'bob', displayName: 'Bob', updatedAt: 1000, commitSeq: 1 },
+        { userId: 'user-old', username: 'old', displayName: 'Old', updatedAt: 900, commitSeq: 0 },
+      ]),
+    );
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-bob',
+      apiKey: 'bob-relogin-key',
+      username: 'bob',
+      displayName: 'Bob',
+    });
+    const pendingRec = prefsStore.get('deck_pending_account_cleanup_v1:https%3A%2F%2Fnative.example') ?? '';
+    expect(pendingRec).not.toContain('bob-relogin-key');
+    await bio.drainPendingAccountCleanups('https://native.example');
+    expect((await bio.listSavedAccounts('https://native.example')).map((a) => a.userId)).toEqual(['user-bob']);
+
+    // Part C: Index outage during PendingAccountCleanup (cold restart with empty session cache) -> stays pending and cleans cleanly when storage recovers!
+    await bio.preparePendingAccountCleanup('https://native.example', { mode: 'all' });
+    localStorage.clear();
+    vi.resetModules();
+    const outageBio = await import('../src/biometric-auth.js');
+    prefsBehavior.hangGetPredicate = (key) => key.startsWith('deck_accounts_v3:');
+    const unavailDrainP = outageBio.drainPendingAccountCleanups('https://native.example');
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_600); });
+    expect(await unavailDrainP).toBe('unavailable');
+    prefsBehavior.hangGetPredicate = null;
+    await outageBio.initializeServerScopedAuth('https://native.example');
+    expect(await outageBio.listSavedAccounts('https://native.example')).toEqual([]);
+    expect(await outageBio.getAuthKey('https://native.example')).toBeNull();
+  }, 20_000);
+
+  it('[Round 4 P0-4 & P0-5] bounds hanging CapacitorUpdater.set/next/cancelDelay/delete and /app-build.json, and distinguishes unavailable deck_server_url from wrong-origin', async () => {
+    vi.useFakeTimers();
+    nativeState.isNative = true;
+    nativeState.platform = 'ios';
+    // Reset module state and test P0-4: hanging CapacitorUpdater.set() enters degraded without poisoning or blocking notifyAppReady/resume
+    prefsStore.set('deck_server_url', 'https://ota-r4.example');
+    prefsStore.set('deck_ota_bundle_meta:ota-next-r4', JSON.stringify({
+      origin: 'https://ota-r4.example',
+      edition: 'public',
+      versionSource: 'ci',
+      version: 42,
+      buildTime: '2026-12-01T00:00:00.000Z',
+    }));
+    let nextBundleId: string | null = 'ota-next-r4';
+    updaterMocks.current.mockImplementation(async () => ({ bundle: { id: 'builtin', version: '1' } }));
+    updaterMocks.getNextBundle.mockImplementation(async () => (nextBundleId ? { id: nextBundleId } : null));
+    updaterMocks.set.mockImplementation(() => new Promise(() => {}));
+    updaterMocks.next.mockImplementation(() => new Promise(() => {}));
+    updaterMocks.cancelDelay.mockImplementation(() => new Promise(() => {}));
+    updaterMocks.delete.mockImplementation(() => new Promise(() => {}));
+
+    fetchMock.mockImplementation(async (url: string) => {
+      if (String(url).endsWith('/app-build.json')) {
+        return {
+          ok: true,
+          status: 200,
+          body: { cancel: vi.fn(async () => undefined) },
+          clone() { return this; },
+          json: () => new Promise(() => {}),
+        } as unknown as Response;
+      }
+      return makeJsonResponse({ version: 42, sha256: 'a'.repeat(64), url: '/api/updates/bundle.zip' });
+    });
+
+    const ota = await import('../src/update-manager.js');
+    const initP = ota.initUpdateManager();
+    await act(async () => { await vi.advanceTimersByTimeAsync(9_000); });
+    await initP;
+
+    expect(updaterMocks.notifyAppReady).toHaveBeenCalled();
+    expect(updaterMocks.setMultiDelay).toHaveBeenCalledWith({ delayConditions: [{ kind: 'kill' }] });
+    expect(updaterMocks.delete).not.toHaveBeenCalled();
+    expect(prefsStore.get('deck_ota_rejected_version:public:https://ota-r4.example')).toBeUndefined();
+
+    // Resume after set() recovers -> promotes cleanly without reload poisoning!
+    updaterMocks.set.mockImplementation(async () => undefined);
+    fetchMock.mockImplementation(async (url: string) => {
+      if (String(url).endsWith('/app-build.json')) {
+        return makeJsonResponse({ buildId: 'builtin', buildTime: '2026-11-01T00:00:00.000Z', edition: 'public' });
+      }
+      return makeJsonResponse({ version: 42 });
+    });
+    appListeners.appStateChange?.({ isActive: true });
+    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    expect(updaterMocks.set).toHaveBeenCalledWith({ id: 'ota-next-r4' });
+
+    // P0-5: hanging deck_server_url read enters degraded WITHOUT canceling/deleting valid next bundle; genuine wrong-origin quarantines cleanly
+    vi.resetModules();
+    updaterMocks.notifyAppReady.mockClear();
+    updaterMocks.next.mockClear();
+    updaterMocks.delete.mockClear();
+    updaterMocks.set.mockClear();
+    nextBundleId = 'ota-next-origin';
+    prefsStore.set('deck_server_url', 'https://s1.example');
+    prefsStore.set('deck_ota_bundle_meta:ota-next-origin', JSON.stringify({
+      origin: 'https://s1.example',
+      edition: 'public',
+      versionSource: 'ci',
+      version: 50,
+      buildTime: '2026-12-02T00:00:00.000Z',
+    }));
+    updaterMocks.set.mockImplementation(async () => undefined);
+    updaterMocks.next.mockImplementation(async ({ id }: { id: string }) => {
+      nextBundleId = id === 'builtin' ? null : id;
+    });
+    updaterMocks.cancelDelay.mockImplementation(async () => undefined);
+    updaterMocks.delete.mockImplementation(async () => undefined);
+
+    prefsBehavior.hangGetPredicate = (key) => key === 'deck_server_url';
+    const ota2 = await import('../src/update-manager.js');
+    const degradedOriginP = ota2.initUpdateManager();
+    await act(async () => { await vi.advanceTimersByTimeAsync(9_000); });
+    await degradedOriginP;
+    expect(updaterMocks.notifyAppReady).toHaveBeenCalled();
+    expect(updaterMocks.next).not.toHaveBeenCalled();
+    expect(updaterMocks.delete).not.toHaveBeenCalled();
+
+    // Recover deck_server_url to genuine wrong origin -> quarantines cleanly!
+    prefsBehavior.hangGetPredicate = null;
+    prefsStore.set('deck_server_url', 'https://s2.example');
+    appListeners.appStateChange?.({ isActive: true });
+    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    expect(updaterMocks.next).toHaveBeenCalledWith({ id: 'builtin' });
+    expect(updaterMocks.delete).toHaveBeenCalledWith({ id: 'ota-next-origin' });
+  }, 15_000);
 });

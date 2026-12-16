@@ -10,22 +10,33 @@ import {
   scopedCredentialKey,
   writeStoredValue,
 } from './biometric-auth-storage.js';
-import { getActiveV3AuthKey, getActiveV3AuthKeyId } from './biometric-auth-v3.js';
+import {
+  drainPendingAccountCleanups,
+  getActiveV3AuthKey,
+  getActiveV3AuthKeyId,
+} from './biometric-auth-v3.js';
 
 export {
   captureSavedAccountSnapshots,
   clearActiveAccountSession,
   clearAllSavedAccounts,
+  drainPendingAccountCleanups,
+  executePendingAccountCleanup,
   getActiveAccountId,
   getSavedAccountCredentials,
   getSavedAccountCredentialsStatus,
   listSavedAccounts,
+  onPendingAccountCleanupDrained,
+  preparePendingAccountCleanup,
   removeSavedAccount,
   removeSavedAccountIfSnapshotMatches,
+  resetPendingAccountCleanupsForTests,
   runWithServerAuthStorageLock,
+  schedulePendingAccountCleanupRetry,
   storeAccountCredentials,
   switchActiveAccount,
   syncSavedAccountProfile,
+  type PendingAccountCleanupRecord,
   type SavedAccountCredentialsStatus,
   type SavedAccountSlotSnapshot,
 } from './biometric-auth-v3.js';
@@ -42,44 +53,52 @@ const AUTH_SCOPE_MIGRATION_COMPLETE = 'deck_auth_scope_migration_complete_v1';
  * owner marker makes a crash between the two scoped writes resumable.
  */
 export async function initializeServerScopedAuth(serverUrl?: string | null): Promise<void> {
-  const completeRes = await readStoredValueWithStatus(AUTH_SCOPE_MIGRATION_COMPLETE);
-  if (completeRes.status === 'unavailable' || completeRes.value) return;
+  let drainTarget: string | null | undefined = serverUrl;
+  try {
+    const completeRes = await readStoredValueWithStatus(AUTH_SCOPE_MIGRATION_COMPLETE);
+    if (completeRes.status === 'unavailable' || completeRes.value) return;
 
-  const ownerRes = await readStoredValueWithStatus(AUTH_SCOPE_MIGRATION_OWNER);
-  if (ownerRes.status === 'unavailable') return;
-  const recordedOwner = normalizeCredentialServerUrl(ownerRes.value);
-  const selectedOwner = recordedOwner ?? normalizeCredentialServerUrl(serverUrl);
-  if (!selectedOwner) {
-    // Only discard legacy global slots when migration keys were genuinely readable.
+    const ownerRes = await readStoredValueWithStatus(AUTH_SCOPE_MIGRATION_OWNER);
+    if (ownerRes.status === 'unavailable') return;
+    const recordedOwner = normalizeCredentialServerUrl(ownerRes.value);
+    const selectedOwner = recordedOwner ?? normalizeCredentialServerUrl(serverUrl);
+    if (selectedOwner) drainTarget = selectedOwner;
+    if (!selectedOwner) {
+      // Only discard legacy global slots when migration keys were genuinely readable.
+      await removeStoredValue(AUTH_KEY);
+      await removeStoredValue(AUTH_KEY_ID);
+      await writeStoredValue(AUTH_SCOPE_MIGRATION_COMPLETE, '1');
+      await removeStoredValue(AUTH_SCOPE_MIGRATION_OWNER);
+      return;
+    }
+
+    if (!recordedOwner) {
+      await writeStoredValue(AUTH_SCOPE_MIGRATION_OWNER, selectedOwner);
+    }
+    const scopedAuthKey = scopedCredentialKey(AUTH_KEY_V2_PREFIX, selectedOwner)!;
+    const scopedKeyId = scopedCredentialKey(AUTH_KEY_ID_V2_PREFIX, selectedOwner)!;
+    // Keep native Preferences reads serialized. Some bridge implementations
+    // multiplex calls through one callback channel during cold startup.
+    const legacyAuthRes = await readStoredValueWithStatus(AUTH_KEY);
+    if (legacyAuthRes.status === 'unavailable') return;
+    const legacyKeyIdRes = await readStoredValueWithStatus(AUTH_KEY_ID);
+    if (legacyKeyIdRes.status === 'unavailable') return;
+    const existingAuthRes = await readStoredValueWithStatus(scopedAuthKey);
+    if (existingAuthRes.status === 'unavailable') return;
+    const existingKeyIdRes = await readStoredValueWithStatus(scopedKeyId);
+    if (existingKeyIdRes.status === 'unavailable') return;
+
+    if (!existingAuthRes.value && legacyAuthRes.value) await writeStoredValue(scopedAuthKey, legacyAuthRes.value);
+    if (!existingKeyIdRes.value && legacyKeyIdRes.value) await writeStoredValue(scopedKeyId, legacyKeyIdRes.value);
     await removeStoredValue(AUTH_KEY);
     await removeStoredValue(AUTH_KEY_ID);
     await writeStoredValue(AUTH_SCOPE_MIGRATION_COMPLETE, '1');
     await removeStoredValue(AUTH_SCOPE_MIGRATION_OWNER);
-    return;
+  } finally {
+    if (drainTarget) {
+      await drainPendingAccountCleanups(drainTarget).catch(() => {});
+    }
   }
-
-  if (!recordedOwner) {
-    await writeStoredValue(AUTH_SCOPE_MIGRATION_OWNER, selectedOwner);
-  }
-  const scopedAuthKey = scopedCredentialKey(AUTH_KEY_V2_PREFIX, selectedOwner)!;
-  const scopedKeyId = scopedCredentialKey(AUTH_KEY_ID_V2_PREFIX, selectedOwner)!;
-  // Keep native Preferences reads serialized. Some bridge implementations
-  // multiplex calls through one callback channel during cold startup.
-  const legacyAuthRes = await readStoredValueWithStatus(AUTH_KEY);
-  if (legacyAuthRes.status === 'unavailable') return;
-  const legacyKeyIdRes = await readStoredValueWithStatus(AUTH_KEY_ID);
-  if (legacyKeyIdRes.status === 'unavailable') return;
-  const existingAuthRes = await readStoredValueWithStatus(scopedAuthKey);
-  if (existingAuthRes.status === 'unavailable') return;
-  const existingKeyIdRes = await readStoredValueWithStatus(scopedKeyId);
-  if (existingKeyIdRes.status === 'unavailable') return;
-
-  if (!existingAuthRes.value && legacyAuthRes.value) await writeStoredValue(scopedAuthKey, legacyAuthRes.value);
-  if (!existingKeyIdRes.value && legacyKeyIdRes.value) await writeStoredValue(scopedKeyId, legacyKeyIdRes.value);
-  await removeStoredValue(AUTH_KEY);
-  await removeStoredValue(AUTH_KEY_ID);
-  await writeStoredValue(AUTH_SCOPE_MIGRATION_COMPLETE, '1');
-  await removeStoredValue(AUTH_SCOPE_MIGRATION_OWNER);
 }
 
 /** Store API key — Preferences on native (encrypted by iOS), localStorage on web */
