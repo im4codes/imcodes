@@ -5304,8 +5304,27 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               </header>
               <div class="remote-desktop-toolbar-shell is-toolbar-expanded">
                 <div class="remote-desktop-toolbar">
-                  <div class="remote-desktop-display-tabs"><button type="button" aria-selected="true" data-test="tab-btn">Main</button></div>
-                  <div class="remote-desktop-mode-switch"><button type="button" aria-pressed="true" data-test="ctrl-btn">Control</button></div>
+                  <div class="remote-desktop-display-tabs">
+                    <button type="button" aria-selected="true" data-test="tab-btn">Main</button>
+                    <button type="button" aria-selected="true" disabled data-test="tab-selected-disabled">HDMI 2</button>
+                    <button type="button" aria-selected="false" disabled data-test="tab-unselected-disabled">Offline</button>
+                  </div>
+                  <div class="remote-desktop-mode-switch">
+                    <button type="button" aria-pressed="false" data-test="watch-btn">Watch</button>
+                    <button type="button" aria-pressed="true" data-test="ctrl-btn">Control</button>
+                  </div>
+                  <div class="remote-desktop-mode-switch">
+                    <button type="button" aria-pressed="false" data-test="watch-connecting-btn">Watch</button>
+                    <button type="button" aria-pressed="true" disabled data-test="ctrl-pressed-disabled-btn">Control</button>
+                  </div>
+                  <div class="remote-desktop-mode-switch">
+                    <button type="button" aria-pressed="true" data-test="watch-readonly-btn">Watch</button>
+                    <button type="button" aria-pressed="false" disabled data-test="ctrl-unpressed-disabled-btn">Control</button>
+                  </div>
+                  <div class="remote-desktop-quality-switch">
+                    <button type="button" class="remote-desktop-quality-trigger" aria-expanded="true" disabled data-test="quality-expanded-disabled">720p</button>
+                  </div>
+                  <button type="button" class="remote-desktop-files-trigger" aria-expanded="true" aria-pressed="true" disabled data-test="files-active-disabled">Files</button>
                 </div>
               </div>
               <div class="remote-desktop-stage is-fit is-controlling">
@@ -5387,7 +5406,16 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
         return {
           hdrBtn: ratioOf(document.querySelector('[data-test="hdr-btn"]')!),
           tabBtn: ratioOf(document.querySelector('[data-test="tab-btn"]')!),
+          tabSelectedDisabled: ratioOf(document.querySelector('[data-test="tab-selected-disabled"]')!),
+          tabUnselectedDisabled: ratioOf(document.querySelector('[data-test="tab-unselected-disabled"]')!),
+          watchBtn: ratioOf(document.querySelector('[data-test="watch-btn"]')!),
           ctrlBtn: ratioOf(document.querySelector('[data-test="ctrl-btn"]')!),
+          watchConnectingBtn: ratioOf(document.querySelector('[data-test="watch-connecting-btn"]')!),
+          ctrlPressedDisabledBtn: ratioOf(document.querySelector('[data-test="ctrl-pressed-disabled-btn"]')!),
+          watchReadonlyBtn: ratioOf(document.querySelector('[data-test="watch-readonly-btn"]')!),
+          ctrlUnpressedDisabledBtn: ratioOf(document.querySelector('[data-test="ctrl-unpressed-disabled-btn"]')!),
+          qualityExpandedDisabled: ratioOf(document.querySelector('[data-test="quality-expanded-disabled"]')!),
+          filesActiveDisabled: ratioOf(document.querySelector('[data-test="files-active-disabled"]')!),
           diagSpan: ratioOf(document.querySelector('[data-test="diag-span"]')!),
           res4kEnabledSpan: ratioOf(document.querySelector('[data-test="res-4k-enabled"] span')!),
           res4kEnabledSmall: ratioOf(document.querySelector('[data-test="res-4k-enabled"] small')!),
@@ -5408,16 +5436,22 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
 
       const lightControlChecks = await measureControls();
       expect(lightControlChecks.standaloneStageBg).toBeGreaterThan(0.75);
-      for (const resKey of [
+      for (const opaqueKey of [
+        'tabSelectedDisabled', 'tabUnselectedDisabled',
+        'ctrlPressedDisabledBtn', 'ctrlUnpressedDisabledBtn',
+        'qualityExpandedDisabled', 'filesActiveDisabled',
         'res4kEnabledSpan', 'res4kEnabledSmall',
         'res1080EnabledSpan', 'res1080EnabledSmall',
         'res4kWatchDisabledSpan', 'res4kWatchDisabledSmall',
         'res8kDisabledSpan', 'res8kDisabledSmall',
       ] as const) {
-        expect(lightControlChecks[resKey].opacity, `Light ${resKey} uses opacity dimming`).toBe(1);
+        expect(lightControlChecks[opaqueKey].opacity, `Light ${opaqueKey} uses opacity dimming`).toBe(1);
       }
       for (const key of [
-        'hdrBtn', 'tabBtn', 'ctrlBtn', 'diagSpan',
+        'hdrBtn', 'tabBtn', 'tabSelectedDisabled', 'tabUnselectedDisabled',
+        'watchBtn', 'ctrlBtn', 'watchConnectingBtn', 'ctrlPressedDisabledBtn',
+        'watchReadonlyBtn', 'ctrlUnpressedDisabledBtn',
+        'qualityExpandedDisabled', 'filesActiveDisabled', 'diagSpan',
         'res4kEnabledSpan', 'res4kEnabledSmall',
         'res1080EnabledSpan', 'res1080EnabledSmall',
         'res4kWatchDisabledSpan', 'res4kWatchDisabledSmall',

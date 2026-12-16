@@ -3822,6 +3822,8 @@ describe('styles.css regression contracts', () => {
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-header,');
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-toolbar button[aria-pressed="true"]');
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-mode-switch button:last-child[aria-pressed="true"]');
+    expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-toolbar button:disabled,\nhtml[data-theme="light"] .remote-desktop-display-tabs button:disabled,\nhtml[data-theme="light"] .remote-desktop-resolution-menu button:disabled,\nhtml[data-theme="light"] .remote-desktop-quality-mode:disabled {\n  opacity: 1;');
+    expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-toolbar button:disabled:not([aria-pressed="true"]):not([aria-expanded="true"]):not([aria-selected="true"]):not(.has-active):not(.has-warning),');
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-file-drawer button:where(:not([class*="fb-"]))');
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-action-btn:disabled');
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-file-direction-actions button:disabled');

@@ -10203,8 +10203,15 @@ html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-unlock-trigger:
   color: #78350f;
 }
 
+html[data-theme="light"] .remote-desktop-toolbar button:disabled,
+html[data-theme="light"] .remote-desktop-display-tabs button:disabled,
+html[data-theme="light"] .remote-desktop-resolution-menu button:disabled,
+html[data-theme="light"] .remote-desktop-quality-mode:disabled {
+  opacity: 1;
+}
+
 html[data-theme="light"] .remote-desktop-header button:disabled,
-html[data-theme="light"] .remote-desktop-toolbar button:disabled:not([aria-pressed="true"]):not([aria-expanded="true"]),
+html[data-theme="light"] .remote-desktop-toolbar button:disabled:not([aria-pressed="true"]):not([aria-expanded="true"]):not([aria-selected="true"]):not(.has-active):not(.has-warning),
 html[data-theme="light"] .remote-desktop-display-tabs button:disabled:not([aria-selected="true"]),
 html[data-theme="light"] .remote-desktop-footer button:disabled,
 html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-unlock-trigger:disabled,
