@@ -3,7 +3,6 @@
  * its contract from source and its build inputs: one instance, only the panel's own origin, no script bridge, no runtime download,
  * a fixed hash-pinned SDK, and the names it shares with the node.
  */
-import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -17,6 +16,7 @@ import * as fetchSdk from '../../scripts/fetch-webview2-sdk.mjs';
 import { AIDESK_FAVICON_DATA_URI, AIDESK_FAVICON_SOURCE_SHA256 } from '../../shared/aidesk-favicon-generated.js';
 import { AIDESK_HICOLOR_SIZES, AIDESK_ICO_SIZES, AIDESK_LOGO_SOURCE, logoSha256, packIco, renderAideskIcon } from '../../scripts/aidesk-icon.mjs';
 import { readSource } from '../helpers/read-source.js';
+import { runNative, runNativeOrThrow } from './support/native-exec.js';
 
 const root = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const read = (path: string): string => readSource(resolve(root, path));
@@ -46,7 +46,7 @@ describe('Windows panel window host source', () => {
     expect(LOCAL_PANEL_WINDOWS_HOST.singleInstanceMutex.startsWith('Local\\')).toBe(true);
   });
 
-  it('registers a localized 7-language native Windows system tray icon with TaskbarCreated recovery, lazy WebView2 in --tray mode, and ghost-free cleanup', () => {
+  it('registers a localized 7-language native Windows system tray icon with TaskbarCreated recovery, lazy WebView2 in --tray mode, and ghost-free cleanup', async () => {
     expect(host).toContain('Shell_NotifyIconW(NIM_ADD, &nid)');
     expect(host).toContain('Shell_NotifyIconW(NIM_DELETE, &nid)');
     expect(host).toContain('DestroyIcon(g_host.tray_icon)');
@@ -104,9 +104,13 @@ describe('Windows panel window host source', () => {
     expect(onCtrlBody).toContain('ids::MarkWebViewReady(g_host.lifecycle);');
 
     // Execute real C++20 lifecycle counterexamples when host g++/clang++ is available.
-    const cxx = ['g++', 'clang++'].find((bin) => {
-      try { execFileSync(bin, ['--version'], { stdio: 'pipe' }); return true; } catch { return false; }
-    });
+    let cxx: string | undefined;
+    for (const bin of ['g++', 'clang++']) {
+      if ((await runNative(bin, ['--version'])).status === 0) {
+        cxx = bin;
+        break;
+      }
+    }
     if (cxx) {
       const work = temp();
       const cppPath = join(work, 'lifecycle_test.cc');
@@ -160,8 +164,8 @@ int main() {
   return 0;
 }
 `);
-      execFileSync(cxx, ['-std=c++20', '-Wall', '-Wextra', '-Werror', cppPath, '-o', exePath], { stdio: 'pipe' });
-      execFileSync(exePath, [], { stdio: 'pipe' });
+      await runNativeOrThrow(cxx, ['-std=c++20', '-Wall', '-Wextra', '-Werror', cppPath, '-o', exePath]);
+      await runNativeOrThrow(exePath, []);
     }
   });
 
