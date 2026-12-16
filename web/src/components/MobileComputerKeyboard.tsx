@@ -20,6 +20,19 @@ import {
   type RemoteDesktopTargetPlatform,
 } from '../remote-desktop-keyboard.js';
 import { DPAD_ARROW_SEQUENCES, MobileDpad } from './MobileDpad.js';
+import {
+  clearKeyPressedTimers,
+  flashKeyPressedElement,
+  MOBILE_KEY_TAP_FLASH_MS,
+  reapplyKeyPressedTimers,
+} from './key-tap-flash.js';
+
+export {
+  clearKeyPressedTimers,
+  flashKeyPressedElement,
+  MOBILE_KEY_TAP_FLASH_MS,
+  reapplyKeyPressedTimers,
+};
 
 export type MobileKeyboardTab = 'ime' | 'keys';
 
@@ -34,46 +47,6 @@ const COMPUTER_KEYBOARD_SWIPE_COMMIT_RATIO = 0.2;
 const COMPUTER_KEY_SWIPE_UP_PX = 14;
 const COMPUTER_KEY_SWIPE_CLICK_GUARD_MS = 400;
 const MOBILE_EDITING_KEY_DEDUPE_MS = 150;
-export const MOBILE_KEY_TAP_FLASH_MS = 180;
-
-export function clearKeyPressedTimers(
-  timers: Map<HTMLElement, ReturnType<typeof setTimeout>>,
-): void {
-  for (const [el, timer] of timers.entries()) {
-    clearTimeout(timer);
-    el.classList.remove('is-key-pressed');
-  }
-  timers.clear();
-}
-
-export function reapplyKeyPressedTimers(
-  timers: ReadonlyMap<HTMLElement, ReturnType<typeof setTimeout>>,
-): void {
-  for (const el of timers.keys()) {
-    if ((el as HTMLButtonElement).disabled || el.getAttribute('aria-disabled') === 'true') {
-      continue;
-    }
-    el.classList.add('is-key-pressed');
-  }
-}
-
-export function flashKeyPressedElement(
-  el: HTMLElement | null | undefined,
-  timers: Map<HTMLElement, ReturnType<typeof setTimeout>>,
-  durationMs = MOBILE_KEY_TAP_FLASH_MS,
-): void {
-  if (!el || (el as HTMLButtonElement).disabled || el.getAttribute('aria-disabled') === 'true') return;
-  const existing = timers.get(el);
-  if (existing !== undefined) {
-    clearTimeout(existing);
-  }
-  el.classList.add('is-key-pressed');
-  const timer = setTimeout(() => {
-    timers.delete(el);
-    el.classList.remove('is-key-pressed');
-  }, durationMs);
-  timers.set(el, timer);
-}
 
 const DPAD_KEY_SPECS: Readonly<Record<string, RemoteDesktopComputerKeySpec>> = {
   [DPAD_ARROW_SEQUENCES.up]: { code: 'ArrowUp', key: 'ArrowUp', modifier: false },

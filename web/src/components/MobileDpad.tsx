@@ -3,7 +3,7 @@ import {
   clearKeyPressedTimers,
   flashKeyPressedElement,
   reapplyKeyPressedTimers,
-} from './MobileComputerKeyboard.js';
+} from './key-tap-flash.js';
 
 /**
  * Standard xterm arrow-key escape sequences. These are intentionally the
