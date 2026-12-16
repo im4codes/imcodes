@@ -32,9 +32,12 @@ vi.mock('../../src/api.js', async (importOriginal) => {
 import { TaskPairEventChip } from '../../src/components/TaskPairEventChip.js';
 import { TaskPairBrief } from '../../src/components/TaskPairBrief.js';
 import {
+  TASK_PAIR_BRIEF_REQUEST_TIMEOUT_MS,
   receiveTaskPairBrief,
+  requestTaskPairBrief,
   resetTaskPairBriefStoreForTests,
   setTaskPairBriefRequester,
+  taskPairBriefStatus,
 } from '../../src/task-pair-brief-store.js';
 
 function deferred<T>() {
@@ -54,6 +57,7 @@ describe('TaskPairEventChip expanded Brief and Checklist integration', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     cleanup();
     resetTaskPairBriefStoreForTests();
     vi.restoreAllMocks();
@@ -269,5 +273,194 @@ describe('TaskPairEventChip expanded Brief and Checklist integration', () => {
   it('keeps returning null when brief, briefRevision, and serverId are all absent', () => {
     const view = render(<TaskPairBrief taskId="tsk_empty" />);
     expect(view.container.firstElementChild).toBeNull();
+  });
+
+  it('shows localized empty-brief notice instead of blank panel for empty, whitespace, and checklist-only responses, and retries empty HTTP results on reopen', async () => {
+    fetchServerTaskPairBriefMock
+      .mockResolvedValueOnce({ ok: true, taskId: 'tsk_empty_ok', brief: '', briefRevision: 'rev-empty-ignored', checklist: { total: 0, implemented: 0, audited: 0 } })
+      .mockResolvedValueOnce({ ok: true, taskId: 'tsk_empty_ok', brief: '   \n\t ', checklist: { total: 0, implemented: 0, audited: 0 } })
+      .mockResolvedValueOnce({ ok: true, taskId: 'tsk_empty_ok', brief: '- [x][ ] Checklist only item' });
+
+    const view = render(<TaskPairBrief taskId="tsk_empty_ok" serverId="srv-1" />);
+    const briefBtn = view.container.querySelector<HTMLButtonElement>('.task-pair-brief-toggle')!;
+    const checkBtn = view.container.querySelector<HTMLButtonElement>('.task-pair-brief-checklist-toggle')!;
+
+    // 1) Empty ok:true, brief:"" -> non-blank localized status, not cached in brief store
+    fireEvent.click(briefBtn);
+    const contentRegion = () => view.container.querySelector<HTMLElement>('.task-pair-brief-content:not(.task-pair-brief-checklist-panel)')!;
+    await waitFor(() => expect(contentRegion().getAttribute('aria-busy')).toBe('false'));
+    expect(contentRegion().textContent?.trim()).toBe('taskMode.brief_empty');
+    expect(taskPairBriefStatus('rev-empty-ignored')).toBe('idle');
+
+    // Checklist panel still works independently
+    fireEvent.click(checkBtn);
+    expect(view.container.querySelector('.task-pair-brief-checklist-panel')?.textContent).toContain('taskPair.checklist_empty');
+
+    // Collapse both and reopen -> retries HTTP, gets whitespace brief -> still shows localized notice
+    fireEvent.click(checkBtn);
+    fireEvent.click(briefBtn);
+    fireEvent.click(briefBtn);
+    await waitFor(() => expect(fetchServerTaskPairBriefMock).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(contentRegion().getAttribute('aria-busy')).toBe('false'));
+    expect(contentRegion().textContent?.trim()).toBe('taskMode.brief_empty');
+
+    // Collapse and reopen -> gets checklist-only brief -> brief shows localized empty-body notice, checklist shows item independently
+    fireEvent.click(briefBtn);
+    fireEvent.click(briefBtn);
+    await waitFor(() => expect(fetchServerTaskPairBriefMock).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(contentRegion().textContent?.trim()).toBe('taskMode.brief_empty'));
+    fireEvent.click(checkBtn);
+    expect(view.container.querySelectorAll('.task-pair-brief-checklist-row')).toHaveLength(1);
+    expect(checkBtn.querySelector('.task-pair-brief-checklist-summary')?.textContent).toBe('1/1 : 0/1');
+  });
+
+  it('does not hang an older mounted revision view when a newer revision of the same task is requested concurrently', async () => {
+    const wsRequest = vi.fn();
+    setTaskPairBriefRequester(wsRequest);
+    fetchServerTaskPairBriefMock.mockResolvedValueOnce({
+      ok: true,
+      taskId: 'tsk_concurrent',
+      brief: 'Latest HTTP body\n- [x][x] Done',
+      briefRevision: 'rev-new',
+    });
+
+    const oldView = render(<TaskPairBrief taskId="tsk_concurrent" briefRevision="rev-old" serverId="srv-1" />);
+    const newView = render(<TaskPairBrief taskId="tsk_concurrent" briefRevision="rev-new" serverId="srv-1" />);
+
+    fireEvent.click(oldView.container.querySelector<HTMLButtonElement>('.task-pair-brief-toggle')!);
+    fireEvent.click(newView.container.querySelector<HTMLButtonElement>('.task-pair-brief-toggle')!);
+    expect(wsRequest).toHaveBeenCalledTimes(2);
+    expect(taskPairBriefStatus('rev-old')).toBe('loading');
+    expect(taskPairBriefStatus('rev-new')).toBe('loading');
+
+    // Daemon replies only with current rev-new for both requests
+    receiveTaskPairBrief('tsk_concurrent', 'rev-new', 'Latest WS body\n- [x][x] Done');
+    receiveTaskPairBrief('tsk_concurrent', 'rev-new', 'Latest WS body\n- [x][x] Done');
+
+    await waitFor(() => expect(newView.container.querySelector('[data-testid="mock-markdown"]')?.textContent).toBe('Latest WS body'));
+    expect(taskPairBriefStatus('rev-old')).toBe('failed');
+    await waitFor(() => expect(fetchServerTaskPairBriefMock).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(oldView.container.querySelector('[data-testid="mock-markdown"]')?.textContent).toBe('Latest HTTP body'));
+  });
+
+  it('keeps independent timeout timers per (taskId, revision) so concurrent requests cannot strand an older request', () => {
+    vi.useFakeTimers();
+    const wsRequest = vi.fn();
+    setTaskPairBriefRequester(wsRequest);
+
+    requestTaskPairBrief('tsk_timer', 'rev-1');
+    requestTaskPairBrief('tsk_timer', 'rev-2');
+    expect(taskPairBriefStatus('rev-1')).toBe('loading');
+    expect(taskPairBriefStatus('rev-2')).toBe('loading');
+
+    vi.advanceTimersByTime(TASK_PAIR_BRIEF_REQUEST_TIMEOUT_MS + 10);
+    expect(taskPairBriefStatus('rev-1')).toBe('failed');
+    expect(taskPairBriefStatus('rev-2')).toBe('failed');
+  });
+
+  it('invalidates cached HTTP brief on legacy no-revision rows when counts change (closed/open/late-response) and skips redundant refetches when unchanged', async () => {
+    const slowOld = deferred<TaskPairBriefResponse>();
+    fetchServerTaskPairBriefMock
+      .mockResolvedValueOnce({ ok: true, taskId: 'tsk_legacy', brief: '- [ ][ ] Step 1' })
+      .mockResolvedValueOnce({ ok: true, taskId: 'tsk_legacy', brief: '- [x][ ] Step 1' })
+      .mockReturnValueOnce(slowOld.promise)
+      .mockResolvedValueOnce({ ok: true, taskId: 'tsk_legacy', brief: '- [x][x] Step 1' });
+
+    const view = render(
+      <TaskPairBrief
+        taskId="tsk_legacy"
+        serverId="srv-1"
+        checklist={{ total: 1, implemented: 0, audited: 0 }}
+      />,
+    );
+    const checkBtn = () => view.container.querySelector<HTMLButtonElement>('.task-pair-brief-checklist-toggle')!;
+
+    // 1) Open -> fetches 0/1; same counts rerender reuses cache (no duplicate fetch)
+    fireEvent.click(checkBtn());
+    await waitFor(() => expect(fetchServerTaskPairBriefMock).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(view.container.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(false));
+
+    view.rerender(<TaskPairBrief taskId="tsk_legacy" serverId="srv-1" checklist={{ total: 1, implemented: 0, audited: 0 }} />);
+    expect(fetchServerTaskPairBriefMock).toHaveBeenCalledTimes(1);
+
+    // 2) Close -> checklist progresses 0/1 -> 1/1 -> summary updates without eager fetch, reopen fetches fresh brief
+    fireEvent.click(checkBtn());
+    view.rerender(<TaskPairBrief taskId="tsk_legacy" serverId="srv-1" checklist={{ total: 1, implemented: 1, audited: 0 }} />);
+    expect(checkBtn().querySelector('.task-pair-brief-checklist-summary')?.textContent).toBe('1/1 : 0/1');
+    expect(fetchServerTaskPairBriefMock).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(checkBtn());
+    await waitFor(() => expect(fetchServerTaskPairBriefMock).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(view.container.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(true));
+
+    // 3) Staying open with sourceVersion bump starts slow request #3, then counts advance to 1/1:1/1 -> fires request #4 and ignores late #3
+    view.rerender(<TaskPairBrief taskId="tsk_legacy" serverId="srv-1" checklist={{ total: 1, implemented: 1, audited: 0 }} sourceVersion="v2" />);
+    await waitFor(() => expect(fetchServerTaskPairBriefMock).toHaveBeenCalledTimes(3));
+
+    view.rerender(<TaskPairBrief taskId="tsk_legacy" serverId="srv-1" checklist={{ total: 1, implemented: 1, audited: 1 }} sourceVersion="v3" />);
+    await waitFor(() => expect(fetchServerTaskPairBriefMock).toHaveBeenCalledTimes(4));
+    await waitFor(() => {
+      const boxes = [...view.container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')];
+      expect(boxes).toHaveLength(2);
+      expect(boxes.every((box) => box.checked)).toBe(true);
+    });
+
+    // Late resolution from superseded request #3 must not revert audited checkbox back to false
+    slowOld.resolve({ ok: true, taskId: 'tsk_legacy', brief: '- [x][ ] Step 1' });
+    await Promise.resolve();
+    const boxesAfter = [...view.container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')];
+    expect(boxesAfter.every((box) => box.checked)).toBe(true);
+  });
+
+  it('redacts internal tsk_ IDs across inline, WS, HTTP brief prose, checklist rows, and expanded payload details while preserving raw hashing/fetching', async () => {
+    // Inline + payloadJson redaction in TaskPairEventChip
+    const inlineChip = render(
+      <TaskPairEventChip
+        eventId="evt-redact-inline"
+        serverId="srv-1"
+        payload={{
+          taskId: 'tsk_9000000001',
+          title: 'Safe visible title',
+          writer: 'daemon',
+          verb: 'WORKING',
+          toStatus: 'working',
+          brief: 'Continue tsk_1234567890 after Pair tsk_7777777777\n- [x][ ] Review tsk_1234567890',
+        }}
+      />,
+    );
+    fireEvent.click(inlineChip.container.querySelector<HTMLButtonElement>('.task-pair-card-toggle')!);
+    fireEvent.click(inlineChip.container.querySelector<HTMLButtonElement>('.task-pair-brief-toggle')!);
+    fireEvent.click(inlineChip.container.querySelector<HTMLButtonElement>('.task-pair-brief-checklist-toggle')!);
+
+    expect(inlineChip.container.querySelector('[data-testid="mock-markdown"]')?.textContent).toBe('Continue [task] after Pair');
+    expect(inlineChip.container.querySelector('.task-pair-brief-checklist-row')?.textContent).toBe('1. Review [task]');
+    expect(inlineChip.container.querySelector('.task-pair-brief-checklist-summary')?.textContent).toBe('1/1 : 0/1');
+    const payloadPre = inlineChip.container.querySelector('.task-pair-card-payload pre')?.textContent ?? '';
+    expect(payloadPre).not.toContain('tsk_1234567890');
+    expect(payloadPre).not.toContain('tsk_7777777777');
+
+    // WS brief redaction
+    const wsRequest = vi.fn();
+    setTaskPairBriefRequester(wsRequest);
+    const wsView = render(<TaskPairBrief taskId="tsk_real_ws" briefRevision="rev-redact-ws" serverId="srv-1" />);
+    fireEvent.click(wsView.container.querySelector<HTMLButtonElement>('.task-pair-brief-toggle')!);
+    fireEvent.click(wsView.container.querySelector<HTMLButtonElement>('.task-pair-brief-checklist-toggle')!);
+    receiveTaskPairBrief('tsk_real_ws', 'rev-redact-ws', 'See tsk_4444444444\n- [ ][ ] Check tsk_5555555555');
+    await waitFor(() => expect(wsView.container.querySelector('[data-testid="mock-markdown"]')?.textContent).toBe('See [task]'));
+    expect(wsView.container.querySelector('.task-pair-brief-checklist-row')?.textContent).toBe('1. Check [task]');
+    expect(wsRequest).toHaveBeenCalledWith('tsk_real_ws');
+
+    // HTTP brief redaction
+    fetchServerTaskPairBriefMock.mockResolvedValueOnce({
+      ok: true,
+      taskId: 'tsk_real_http',
+      brief: 'HTTP body Pair tsk_6666666666\n- [x][x] Verify tsk_8888888888',
+    });
+    const httpView = render(<TaskPairBrief taskId="tsk_real_http" serverId="srv-1" />);
+    fireEvent.click(httpView.container.querySelector<HTMLButtonElement>('.task-pair-brief-toggle')!);
+    fireEvent.click(httpView.container.querySelector<HTMLButtonElement>('.task-pair-brief-checklist-toggle')!);
+    await waitFor(() => expect(httpView.container.querySelector('[data-testid="mock-markdown"]')?.textContent).toBe('HTTP body Pair'));
+    expect(httpView.container.querySelector('.task-pair-brief-checklist-row')?.textContent).toBe('1. Verify [task]');
+    expect(fetchServerTaskPairBriefMock).toHaveBeenCalledWith('srv-1', 'tsk_real_http', expect.anything());
   });
 });

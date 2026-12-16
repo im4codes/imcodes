@@ -8,7 +8,11 @@ import { isTaskPairChecklistCounts, type TaskPairChecklistCounts } from '@shared
 import { resolveTaskPairMergedReworkCount } from '../task-pair-rework.js';
 import { TaskPairBrief } from './TaskPairBrief.js';
 import { TaskPairEventDecisions } from './TaskPairEventDecisions.js';
-import { taskPairDisplayTitle, taskPairResolveDisplaySessionLabel } from '@shared/task-pair-display.js';
+import {
+  redactTaskPairInternalTaskIds,
+  taskPairDisplayTitle,
+  taskPairResolveDisplaySessionLabel,
+} from '@shared/task-pair-display.js';
 import { useTranslation } from 'react-i18next';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
@@ -65,14 +69,12 @@ function safeDetailText(value: unknown): string {
 
 /** Strip raw internal `tsk_...` IDs before rendering visible notice text. */
 function safeNoticeText(value: unknown): string {
-  return safeDetailText(value)
-    .replace(/\bPair\s+tsk_[A-Za-z0-9._:-]+/g, 'Pair')
-    .replace(/\btsk_[A-Za-z0-9._:-]+/g, '[task]');
+  return redactTaskPairInternalTaskIds(safeDetailText(value));
 }
 
 function safePayloadValue(value: unknown, key?: string): unknown {
   if (key && SENSITIVE_KEY_RE.test(key)) return '•••';
-  if (typeof value === 'string') return safeDetailText(value);
+  if (typeof value === 'string') return redactTaskPairInternalTaskIds(safeDetailText(value));
   if (Array.isArray(value)) return value.map((entry) => safePayloadValue(entry));
   if (value && typeof value === 'object') {
     return Object.fromEntries(Object.entries(value as Record<string, unknown>)
@@ -225,6 +227,8 @@ export function TaskPairEventChip({
     if (typeof event.briefRevision === 'string' && event.briefRevision) resolvedBriefRevision = event.briefRevision;
   }
   const mergedCount = mergedList.length;
+  const latestMergedEntry = mergedList[mergedCount - 1];
+  const briefSourceVersion = `${latestMergedEntry?.eventId ?? eventId}:${latestMergedEntry?.ts ?? timestamp ?? ''}:${mergedCount}`;
   const reworkCount = isAggregate ? 0 : resolveTaskPairMergedReworkCount(mergedList);
   const reworkBadgeLabel = t('taskPair.panel_rework_badge_label', { count: reworkCount });
   const progression = buildTaskPairProgression(mergedList, t);
@@ -707,6 +711,7 @@ export function TaskPairEventChip({
               brief={resolvedBrief}
               briefRevision={resolvedBriefRevision}
               checklist={resolvedChecklist}
+              sourceVersion={briefSourceVersion}
               taskId={taskId}
               serverId={serverId}
             />

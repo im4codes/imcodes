@@ -1,6 +1,13 @@
 import { TASK_PAIR_ID_CHAR_CLASS, TASK_PAIR_SESSION_ID_PREFIX } from './task-pair.js';
 import { deriveSupervisionTaskTitleFromBrief, isUsableTaskPairTitle } from './supervision-task-identity.js';
 
+/** Strip raw internal `tsk_...` IDs before rendering visible brief/notice text. */
+export function redactTaskPairInternalTaskIds(value: string): string {
+  return value
+    .replace(/\bPair\s+tsk_[A-Za-z0-9._:-]+/g, 'Pair')
+    .replace(/\btsk_[A-Za-z0-9._:-]+/g, '[task]');
+}
+
 /** Display only; never change a task's protocol identity or persisted title. */
 export function taskPairDisplayTitle(title: unknown, taskId: string, brief?: unknown): string | undefined {
   if (isUsableTaskPairTitle(title, taskId)) return (title as string).trim();

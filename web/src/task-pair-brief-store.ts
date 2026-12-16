@@ -15,12 +15,24 @@ export const TASK_PAIR_BRIEF_REQUEST_TIMEOUT_MS = 10_000;
 
 export type TaskPairBriefStatus = 'cached' | 'loading' | 'failed' | 'idle';
 
+type PendingBriefRequest = {
+  taskId: string;
+  revision: string;
+  seq: number;
+  timer: ReturnType<typeof setTimeout>;
+};
+
 const cache = new Map<string, string>();
-const inflight = new Map<string, { revision: string; timer: ReturnType<typeof setTimeout> }>();
+const inflight = new Map<string, PendingBriefRequest>();
 const failed = new Set<string>();
 const listeners = new Set<() => void>();
 let requester: ((taskId: string) => void) | null = null;
 let version = 0;
+let requestSeq = 0;
+
+function inflightKey(taskId: string, revision: string): string {
+  return `${taskId}\0${revision}`;
+}
 
 function notify(): void {
   version += 1;
@@ -58,49 +70,70 @@ export function getCachedTaskPairBrief(revision: string): string | undefined {
 
 export function taskPairBriefStatus(revision: string): TaskPairBriefStatus {
   if (cache.has(revision)) return 'cached';
-  if (failed.has(revision)) return 'failed';
   for (const entry of inflight.values()) if (entry.revision === revision) return 'loading';
+  if (failed.has(revision)) return 'failed';
   return 'idle';
 }
 
 /** Ask the daemon for a pair's brief unless it is cached or already requested. */
 export function requestTaskPairBrief(taskId: string, revision: string): void {
   if (cache.has(revision)) return;
-  const pending = inflight.get(taskId);
-  if (pending?.revision === revision) return;
-  if (pending) clearTimeout(pending.timer);
+  const key = inflightKey(taskId, revision);
+  if (inflight.has(key)) return;
   failed.delete(revision);
   if (!requester) {
     failed.add(revision);
     notify();
     return;
   }
-  const timer = setTimeout(() => {
-    if (inflight.get(taskId)?.timer !== timer) return;
-    inflight.delete(taskId);
-    failed.add(revision);
-    notify();
-  }, TASK_PAIR_BRIEF_REQUEST_TIMEOUT_MS);
-  inflight.set(taskId, { revision, timer });
+  const seq = ++requestSeq;
+  const entry: PendingBriefRequest = {
+    taskId,
+    revision,
+    seq,
+    timer: setTimeout(() => {
+      if (inflight.get(key) !== entry) return;
+      inflight.delete(key);
+      failed.add(revision);
+      notify();
+    }, TASK_PAIR_BRIEF_REQUEST_TIMEOUT_MS),
+  };
+  inflight.set(key, entry);
   requester(taskId);
   notify();
 }
 
 /** A BRIEF_RESPONSE arrived. `briefRevision`/`brief` are null when the pair has no brief any more. */
 export function receiveTaskPairBrief(taskId: string, briefRevision: string | null, brief: string | null): void {
-  const pending = inflight.get(taskId);
-  // A late answer for an older revision must not clear the current request.
-  if (pending && (briefRevision === null || pending.revision === briefRevision)) {
-    clearTimeout(pending.timer);
-    inflight.delete(taskId);
-  }
   if (briefRevision !== null && brief !== null) {
     cache.delete(briefRevision);
     cache.set(briefRevision, brief);
     failed.delete(briefRevision);
     while (cache.size > MAX_CACHED_BRIEFS) cache.delete(cache.keys().next().value as string);
-  } else if (pending) {
-    failed.add(pending.revision);
+
+    const exactKey = inflightKey(taskId, briefRevision);
+    const matched = inflight.get(exactKey);
+    if (matched) {
+      clearTimeout(matched.timer);
+      inflight.delete(exactKey);
+      // Fail older concurrent revisions for the same taskId once the daemon's
+      // current revision arrives, while keeping newer revisions (seq > matched.seq) loading.
+      for (const [key, pending] of inflight.entries()) {
+        if (pending.taskId === taskId && pending.seq < matched.seq) {
+          clearTimeout(pending.timer);
+          inflight.delete(key);
+          failed.add(pending.revision);
+        }
+      }
+    }
+  } else {
+    for (const [key, pending] of inflight.entries()) {
+      if (pending.taskId === taskId) {
+        clearTimeout(pending.timer);
+        inflight.delete(key);
+        failed.add(pending.revision);
+      }
+    }
   }
   notify();
 }
@@ -113,5 +146,6 @@ export function resetTaskPairBriefStoreForTests(): void {
   failed.clear();
   requester = null;
   version = 0;
+  requestSeq = 0;
   notify();
 }
