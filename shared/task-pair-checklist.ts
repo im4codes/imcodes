@@ -52,7 +52,23 @@ export function hasAuditedPairChecklistItem(markdown: string): boolean {
   );
 }
 
-export function taskPairChecklistCounts(markdown: string): { total: number; implemented: number; audited: number } {
+export interface TaskPairChecklistCounts {
+  total: number;
+  implemented: number;
+  audited: number;
+}
+
+export function isTaskPairChecklistCounts(value: unknown): value is TaskPairChecklistCounts {
+  if (!value || typeof value !== 'object') return false;
+  const obj = value as Record<string, unknown>;
+  return [obj.total, obj.implemented, obj.audited].every(
+    (n) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0,
+  )
+    && (obj.implemented as number) <= (obj.total as number)
+    && (obj.audited as number) <= (obj.total as number);
+}
+
+export function taskPairChecklistCounts(markdown: string): TaskPairChecklistCounts {
   const items = parseTaskPairChecklist(markdown);
   return { total: items.length, implemented: items.filter((item) => item.implemented).length, audited: items.filter((item) => item.audited).length };
 }

@@ -16,6 +16,7 @@ import {
 import { COLLAB_LIMITS } from '../../../shared/cross-server-collab.js';
 import { pickReadableSessionDisplay } from '../../../shared/session-display.js';
 import { extractFullTaskPairLiveSummary, toGlobalTaskFleetSnapshotPair } from './fleet-snapshot.js';
+import { taskPairBriefRevision } from '../supervision-console-pair-projection.js';
 import { projectPairScheduling, type TaskPairScheduling } from '../../../shared/task-pair-suspension.js';
 import { isReservedTrustedDelegationAttrKey } from '../../../shared/enterprise-delegation.js';
 import { buildDependencyCompletedIds, buildDependencyTitleRecord } from '../../../shared/task-pair-display.js';
@@ -3573,6 +3574,7 @@ export function emitTaskPairTimelineEvent(
       ...(pair.executorThinking ? { executorThinking: pair.executorThinking } : {}),
       ...(pair.auditor === TASK_PAIR_NO_AUDITOR ? { auditorModel: TASK_PAIR_NO_AUDITOR } : pair.auditorModel ? { auditorModel: pair.auditorModel } : {}),
       ...(pair.auditorThinking ? { auditorThinking: pair.auditorThinking } : {}),
+      ...(pair.brief ? { briefRevision: taskPairBriefRevision(pair.brief) } : {}),
       checklist: pair.brief ? taskPairChecklistCounts(pair.brief) : { total: 0, implemented: 0, audited: 0 },
     } : {}),
   };

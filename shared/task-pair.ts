@@ -3268,6 +3268,10 @@ export interface TaskPairEventPayload {
   auditDetails?: TaskPairAuditDetails;
   /** Compact, applied audit verdict summary projected by daemon (`null` when cleared by NEXT_ROUND/reopened). */
   lastAudit?: GlobalTaskAuditSummary | null;
+  /** Optional inline brief text on legacy/synthetic task-pair events. */
+  brief?: string;
+  /** Content hash of the brief the daemon holds; text is fetched lazily on demand. */
+  briefRevision?: string;
   /** Live checklist progress counts for this pair. */
   checklist?: { total: number; implemented: number; audited: number };
   /** For a pair awaiting Brain's decision: what became of the last daemon notice to Brain (absent on daemons that predate it). */

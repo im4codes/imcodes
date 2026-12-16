@@ -48,7 +48,8 @@ it.each([0, 5, 101])('shows compact true counts and descriptive accessible label
   const { container } = render(<TaskPairBrief taskId="task" brief={brief} />);
   const button = container.querySelector<HTMLButtonElement>('.task-pair-brief-checklist-toggle')!;
   const implemented = total ? 1 : 0;
-  expect(button.textContent).toBe(`${implemented}/${total} : 0/${total}`);
+  expect(button.querySelector('.task-pair-brief-checklist-label')?.textContent).toBe('taskPair.checklist_toggle');
+  expect(button.querySelector('.task-pair-brief-checklist-summary')?.textContent).toBe(`${implemented}/${total} : 0/${total}`);
   expect(button.getAttribute('aria-label')).toBe(`taskPair.checklist_toggle: taskPair.implemented ${implemented}/${total}, taskPair.audited 0/${total}`);
   expect(button.title).toBe(button.getAttribute('aria-label'));
   fireEvent.click(button);
@@ -58,12 +59,13 @@ it('does not invent zero counts before lazy metadata arrives and does not fetch 
   const request = vi.fn(); setTaskPairBriefRequester(request);
   const view = render(<TaskPairBrief taskId="task" briefRevision="rev" />);
   const button = view.container.querySelector<HTMLButtonElement>('.task-pair-brief-checklist-toggle')!;
-  expect(button.textContent).toBe('— : —');
+  expect(button.querySelector('.task-pair-brief-checklist-label')?.textContent).toBe('taskPair.checklist_toggle');
+  expect(button.querySelector('.task-pair-brief-checklist-summary')?.textContent).toBe('— : —');
   view.rerender(<TaskPairBrief taskId="task" briefRevision="rev" />);
   expect(request).not.toHaveBeenCalled();
   fireEvent.click(button); expect(request).toHaveBeenCalledTimes(1);
   receiveTaskPairBrief('task', 'rev', '- [x][x] Actual item');
-  await waitFor(() => expect(button.textContent).toBe('1/1 : 1/1'));
+  await waitFor(() => expect(button.querySelector('.task-pair-brief-checklist-summary')?.textContent).toBe('1/1 : 1/1'));
 });
 it('keeps an icon-only copy beside the unchanged explanation action and copies the complete inline brief', async () => {
   const text = 'Task explanation\n- [x][ ] Entire checklist';
@@ -135,7 +137,8 @@ it.each([
   const request = vi.fn(); setTaskPairBriefRequester(request);
   const { container } = render(<TaskPairBrief taskId="task" briefRevision="pending" checklist={checklist as never} />);
   const button = container.querySelector<HTMLButtonElement>('.task-pair-brief-checklist-toggle')!;
-  expect(button.textContent).toBe('— : —');
+  expect(button.querySelector('.task-pair-brief-checklist-label')?.textContent).toBe('taskPair.checklist_toggle');
+  expect(button.querySelector('.task-pair-brief-checklist-summary')?.textContent).toBe('— : —');
   expect(button.getAttribute('aria-label')).toBe('taskPair.checklist_toggle');
   expect(request).not.toHaveBeenCalled();
 });

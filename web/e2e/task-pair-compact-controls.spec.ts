@@ -33,7 +33,8 @@ for (const surface of ['status', 'console']) for (const width of [320, 390, 1280
     await expect(host).not.toContainText('卡点尚未说明');
     await expect(host.locator('.task-pair-decision-copy')).toContainText('Approved — Use isolated data');
     const toggle = host.locator('.task-pair-brief-checklist-toggle');
-    await expect(toggle).toHaveText('1/5 : 0/5');
+    await expect(toggle.locator('.task-pair-brief-checklist-summary')).toHaveText('1/5 : 0/5');
+    await expect(toggle.locator('.task-pair-brief-checklist-label')).not.toHaveText('');
     expect(await toggle.getAttribute('aria-label')).toContain('1/5');
     expect(await toggle.getAttribute('title')).toContain('0/5');
     const copy = host.locator('.task-pair-brief-copy');
@@ -51,7 +52,7 @@ for (const surface of ['status', 'console']) for (const width of [320, 390, 1280
     await expect(host.locator('.task-pair-brief-checklist')).toHaveCount(1);
     const longBrief = '# Actual explanation\n' + Array.from({ length: 101 }, (_, i) => `- [x][x] Long item ${i} 中文`).join('\n');
     await set({ ...payload, brief: longBrief });
-    await expect(toggle).toHaveText('101/101 : 101/101');
+    await expect(toggle.locator('.task-pair-brief-checklist-summary')).toHaveText('101/101 : 101/101');
     const panel = host.locator('.task-pair-brief-checklist-panel');
     const scroll = await panel.evaluate(e => ({ client: e.clientHeight, scroll: e.scrollHeight }));
     expect(scroll.scroll).toBeGreaterThan(scroll.client);
@@ -84,7 +85,7 @@ test('compact controls keep touch, long-locale names and 200% layout usable', as
     await page.evaluate(({ payload, type }) => (window as any).__chatTimelineHarness.setEvents([{ eventId: 'compact', sessionId: 'fixture-window-0', type, ts: 1700000000000, seq: 1, epoch: 0, source: 'daemon', confidence: 'high', payload }]), { payload, type: TASK_PAIR_TIMELINE_EVENT });
     await page.locator('.task-pair-status-compact').tap();
     const host = page.locator('.task-pair-status-row');
-    await expect(host.locator('.task-pair-brief-checklist-toggle')).toHaveText('1/5 : 0/5');
+    await expect(host.locator('.task-pair-brief-checklist-toggle .task-pair-brief-checklist-summary')).toHaveText('1/5 : 0/5');
     expect(await host.locator('.task-pair-brief-copy').getAttribute('aria-label')).not.toMatch(/taskPair\./);
     await host.locator('.task-pair-brief-copy').tap();
     await expect.poll(() => page.evaluate(() => (window as any).__copies)).toEqual([brief]);

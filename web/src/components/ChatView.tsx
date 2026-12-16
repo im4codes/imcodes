@@ -403,6 +403,7 @@ interface AssistantBlockProps {
   delegationMetadata?: Record<string, unknown>;
   taskPairNotification?: Record<string, unknown>;
   taskPairMergedEvents?: readonly TaskPairMergedEventEntry[];
+  serverId?: string;
   /** Session directory used to fill model names omitted by older task payloads. */
   sessions?: readonly { name: string; activeModel?: string | null; requestedModel?: string | null; effort?: string | null }[];
   /** Daemon-announced per-assignment lifecycle status for the dispatch card. */
@@ -7847,6 +7848,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                     timestamp={item.lastTs ?? item.ts ?? 0}
                     sessions={sessions}
                     mergedEvents={item.taskPairMergedEvents}
+                    serverId={serverId}
                   />
                 );
               }
@@ -7863,6 +7865,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                   delegationMetadata={item.delegationMetadata}
                   taskPairNotification={item.taskPairNotification}
                   taskPairMergedEvents={item.taskPairMergedEvents}
+                  serverId={serverId}
                   sessions={sessions}
                   liveAssignmentStatuses={item.delegationMetadata ? liveAssignmentStatuses : undefined}
                   ts={item.lastTs ?? item.ts ?? 0}
@@ -7897,6 +7900,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                     timestamp={item.event.ts}
                     sessions={sessions}
                     mergedEvents={item.taskPairMergedEvents}
+                    serverId={serverId}
                   />
                 );
               }
@@ -9003,6 +9007,7 @@ const AssistantBlock = memo(function AssistantBlock({
   delegationMetadata,
   taskPairNotification,
   taskPairMergedEvents,
+  serverId,
   sessions,
   liveAssignmentStatuses,
   onPathClick,
@@ -9025,7 +9030,7 @@ const AssistantBlock = memo(function AssistantBlock({
       : null;
   const statusOnly = text.length === 0 && status !== null;
   if (taskPairNotification) {
-    return <TaskPairEventChip eventId={eventId ?? 'task-pair-notice'} payload={taskPairNotification} timestamp={ts} sessions={sessions} mergedEvents={taskPairMergedEvents} />;
+    return <TaskPairEventChip eventId={eventId ?? 'task-pair-notice'} payload={taskPairNotification} timestamp={ts} sessions={sessions} mergedEvents={taskPairMergedEvents} serverId={serverId} />;
   }
   const displayText = parseTimelineDisplayText(text);
   const canSpeak = !statusOnly && !streaming && !!onToggleSpeak && !!eventId && prepareTextForTts(displayText).length > 0;
@@ -9806,7 +9811,7 @@ const ChatEvent = memo(function ChatEvent({
       return null;
 
     case TASK_PAIR_TIMELINE_EVENT:
-      return <TaskPairEventChip eventId={event.eventId} payload={event.payload} timestamp={event.ts} sessions={sessions} mergedEvents={taskPairMergedEvents} />;
+      return <TaskPairEventChip eventId={event.eventId} payload={event.payload} timestamp={event.ts} sessions={sessions} mergedEvents={taskPairMergedEvents} serverId={serverId} />;
 
     case AGENT_DELEGATION_REPLY_TIMELINE_EVENT: {
       const source = String(event.payload.sourceLabel ?? event.payload.sourceSessionName ?? '—');

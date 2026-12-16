@@ -4,7 +4,9 @@ import {
   type TaskPairMergedEventEntry,
   type TaskPairProgressionStep,
 } from '../task-pair-progression.js';
+import { isTaskPairChecklistCounts, type TaskPairChecklistCounts } from '@shared/task-pair-checklist.js';
 import { resolveTaskPairMergedReworkCount } from '../task-pair-rework.js';
+import { TaskPairBrief } from './TaskPairBrief.js';
 import { TaskPairEventDecisions } from './TaskPairEventDecisions.js';
 import { taskPairDisplayTitle, taskPairResolveDisplaySessionLabel } from '@shared/task-pair-display.js';
 import { useTranslation } from 'react-i18next';
@@ -131,12 +133,14 @@ export function TaskPairEventChip({
   timestamp,
   sessions,
   mergedEvents,
+  serverId,
 }: {
   eventId: string;
   payload: Record<string, unknown>;
   timestamp?: number;
   sessions?: readonly SessionModelEntry[];
   mergedEvents?: readonly TaskPairMergedEventEntry[];
+  serverId?: string | null;
 }) {
   const { t, i18n } = useTranslation();
   const [expanded, setExpanded] = useState(false);
@@ -194,6 +198,32 @@ export function TaskPairEventChip({
   const mergedList: readonly TaskPairMergedEventEntry[] = mergedEvents && mergedEvents.length > 0
     ? mergedEvents
     : [{ eventId, payload, ts: timestamp }];
+  let resolvedBrief: string | undefined;
+  let resolvedBriefRevision: string | undefined;
+  let resolvedChecklist: TaskPairChecklistCounts | undefined;
+  for (let i = mergedList.length - 1; i >= 0; i -= 1) {
+    const entryPayload = mergedList[i]!.payload as Partial<TaskPairEventPayload> & Record<string, unknown>;
+    if (!resolvedChecklist && isTaskPairChecklistCounts(entryPayload.checklist)) {
+      resolvedChecklist = entryPayload.checklist;
+    }
+    if (resolvedBrief === undefined && resolvedBriefRevision === undefined) {
+      const entryBrief = typeof entryPayload.brief === 'string' && entryPayload.brief.trim() ? entryPayload.brief : undefined;
+      const entryRev = typeof entryPayload.briefRevision === 'string' && entryPayload.briefRevision ? entryPayload.briefRevision : undefined;
+      if (entryBrief || entryRev) {
+        resolvedBrief = entryBrief;
+        resolvedBriefRevision = entryRev;
+      }
+    }
+    if (resolvedChecklist && (resolvedBrief !== undefined || resolvedBriefRevision !== undefined)) break;
+  }
+  if (!resolvedChecklist && isTaskPairChecklistCounts(event.checklist)) {
+    resolvedChecklist = event.checklist;
+  }
+  if (resolvedBrief === undefined && resolvedBriefRevision === undefined) {
+    const fallbackBrief = (event as Record<string, unknown>).brief;
+    if (typeof fallbackBrief === 'string' && fallbackBrief.trim()) resolvedBrief = fallbackBrief;
+    if (typeof event.briefRevision === 'string' && event.briefRevision) resolvedBriefRevision = event.briefRevision;
+  }
   const mergedCount = mergedList.length;
   const reworkCount = isAggregate ? 0 : resolveTaskPairMergedReworkCount(mergedList);
   const reworkBadgeLabel = t('taskPair.panel_rework_badge_label', { count: reworkCount });
@@ -671,6 +701,16 @@ export function TaskPairEventChip({
           {isMobile && showRoles && roleLabel(event.executor, event.executorLabel, event.executorModel, event.executorThinking, 'executor')}
           {isMobile && showRoles && roleLabel(event.auditor, event.auditorLabel, event.auditorModel, event.auditorThinking, 'auditor')}
           {!isAggregate && isStatus(event.toStatus) && <TaskPairEventDecisions key={taskId} taskId={taskId} status={event.toStatus} scheduling={event.scheduling as never} />}
+          {!isAggregate && taskId !== '—' && (
+            <TaskPairBrief
+              key={`${serverId ?? ''}\0${taskId}`}
+              brief={resolvedBrief}
+              briefRevision={resolvedBriefRevision}
+              checklist={resolvedChecklist}
+              taskId={taskId}
+              serverId={serverId}
+            />
+          )}
           {isCancelledEvent && <div class="task-pair-card-cancel-meta" data-cancel-provenance="true">
             <span>{t('taskPair.card_cancel_actor', { value: cancelActor || t('taskPair.card_cancel_unknown') })}</span>
             <span>{t('taskPair.card_cancel_source', { value: cancelSource ? t(`taskPair.cancel_source.${cancelSource}`, { defaultValue: cancelSource }) : t('taskPair.card_cancel_unknown') })}</span>

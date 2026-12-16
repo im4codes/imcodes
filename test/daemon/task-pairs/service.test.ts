@@ -5,6 +5,7 @@ import { timelineEmitter } from '../../../src/daemon/timeline-emitter.js';
 import { TaskPairStore, setTaskPairStoreForTests, getTaskPairStore } from '../../../src/daemon/task-pairs/store.js';
 import { resetTaskPairFocusForTests, setTaskPairDeliveryDepsForTests, taskPairFocusOf } from '../../../src/daemon/task-pairs/delivery.js';
 import { resetTaskPairTerminalStreamRecoveryForTests, TaskPairService, type TaskPairScheduler } from '../../../src/daemon/task-pairs/service.js';
+import { taskPairBriefRevision } from '../../../src/daemon/supervision-console-pair-projection.js';
 import { timelineStore, TimelinePreferredReadError } from '../../../src/daemon/timeline-store.js';
 import { TIMELINE_HISTORY_ERROR_REASONS } from '../../../shared/timeline-history-errors.js';
 import { resolveTaskPairEngine, resolveTaskPairEngineState, resolveTaskPairMaxConcurrency } from '../../../src/daemon/task-pairs/engine.js';
@@ -457,7 +458,9 @@ describe('task-pair marker ingestion', () => {
     off();
 
     const byVerb = (verb: string) => seen.filter((p) => p.taskId === 'T-live-checklist' && p.verb === verb);
+    expect(byVerb('DISPATCH')[0]?.briefRevision).toBe(taskPairBriefRevision('- [ ][ ] one\n- [ ][ ] two'));
     expect(byVerb('CHECK')[0]?.checklist).toEqual({ total: 2, implemented: 1, audited: 0 });
+    expect(byVerb('CHECK')[0]?.briefRevision).toBe(taskPairBriefRevision('- [x][ ] one\n- [ ][ ] two'));
     expect(byVerb('READY_FOR_AUDIT')[0]?.checklist).toEqual({ total: 2, implemented: 2, audited: 0 });
     expect(byVerb('CHECKLIST_AUTO_TICK').some((p) => {
       const c = p.checklist as { total: number; implemented: number; audited: number } | undefined;
@@ -466,6 +469,21 @@ describe('task-pair marker ingestion', () => {
     expect(byVerb('REWORK')[0]?.checklist).toEqual({ total: 2, implemented: 2, audited: 1 });
     expect(byVerb('PASS')[0]?.checklist).toEqual({ total: 2, implemented: 2, audited: 2 });
     expect(byVerb('DONE')[0]?.checklist).toEqual({ total: 2, implemented: 2, audited: 2 });
+    expect(byVerb('DONE')[0]?.briefRevision).toBe(taskPairBriefRevision('- [x][x] one\n- [x][x] two'));
+  });
+
+  it('omits briefRevision from emitTaskPairTimelineEvent when pair.brief is empty', async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const off = timelineEmitter.on((event) => {
+      if (event.type === TASK_PAIR_TIMELINE_EVENT && event.payload && typeof event.payload === 'object') {
+        seen.push(event.payload as Record<string, unknown>);
+      }
+    });
+    await say(BRAIN, `<!-- IMCODES_TASK DISPATCH T-empty-brief title="Empty Brief" executor=${EXEC} auditor=${AUD} -->`);
+    off();
+    const events = seen.filter((p) => p.taskId === 'T-empty-brief');
+    expect(events.length).toBeGreaterThan(0);
+    expect(events.every((p) => p.briefRevision === undefined)).toBe(true);
   });
 
   it('never applies the same turn twice', async () => {

@@ -1,14 +1,65 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
-import { parseTaskPairChecklist } from '@shared/task-pair-checklist.js';
+import { isTaskPairAggregateId } from '@shared/task-pair.js';
+import type { TaskPairBriefResponse } from '@shared/task-pair-brief.js';
+import {
+  isTaskPairChecklistCounts,
+  parseTaskPairChecklist,
+  type TaskPairChecklistCounts,
+} from '@shared/task-pair-checklist.js';
+import { fetchServerTaskPairBrief } from '../api.js';
 import {
   getCachedTaskPairBrief,
+  receiveTaskPairBrief,
   requestTaskPairBrief,
   subscribeTaskPairBriefs,
   taskPairBriefStatus,
   type TaskPairBriefStatus,
 } from '../task-pair-brief-store.js';
 import { ChatMarkdown } from './ChatMarkdown.js';
+
+type InFlightHttpBrief = {
+  promise: Promise<TaskPairBriefResponse>;
+  controller: AbortController;
+  subscribers: number;
+};
+
+const inFlightHttpBriefs = new Map<string, InFlightHttpBrief>();
+
+function acquireHttpBriefFetch(serverId: string, taskId: string): {
+  promise: Promise<TaskPairBriefResponse>;
+  release: () => void;
+} {
+  const key = `${serverId}\0${taskId}`;
+  let entry = inFlightHttpBriefs.get(key);
+  if (!entry) {
+    const controller = new AbortController();
+    const promise = fetchServerTaskPairBrief(serverId, taskId, { signal: controller.signal })
+      .finally(() => {
+        if (inFlightHttpBriefs.get(key) === entry) {
+          inFlightHttpBriefs.delete(key);
+        }
+      });
+    entry = { promise, controller, subscribers: 0 };
+    inFlightHttpBriefs.set(key, entry);
+  }
+  entry.subscribers += 1;
+  let released = false;
+  return {
+    promise: entry.promise,
+    release: () => {
+      if (released) return;
+      released = true;
+      entry!.subscribers -= 1;
+      if (entry!.subscribers <= 0) {
+        if (inFlightHttpBriefs.get(key) === entry) {
+          inFlightHttpBriefs.delete(key);
+        }
+        entry!.controller.abort();
+      }
+    },
+  };
+}
 
 /** Remove checklist rows from the markdown body: the separate checklist uses a
  * two-column implemented/audited view so both boxes remain understandable. */
@@ -60,14 +111,15 @@ type TaskPairBriefProps = {
   /** Content hash of the brief the daemon holds; the text is fetched on demand. */
   briefRevision?: string;
   /** Daemon-computed counts, shown without the text. */
-  checklist?: { total: number; implemented: number; audited: number };
+  checklist?: TaskPairChecklistCounts;
   taskId: string;
+  serverId?: string | null;
   className?: string;
   defaultOpen?: boolean;
 };
 
 export function TaskPairBrief(props: TaskPairBriefProps) {
-  return <TaskPairBriefView key={props.taskId} {...props} />;
+  return <TaskPairBriefView key={`${props.taskId}\0${props.serverId ?? ''}`} {...props} />;
 }
 
 function TaskPairBriefView(props: TaskPairBriefProps) {
@@ -80,9 +132,68 @@ function TaskPairBriefView(props: TaskPairBriefProps) {
   const [copyRequested, setCopyRequested] = useState(false);
   const inline = typeof props.brief === 'string' ? props.brief.trim() : '';
   const revision = !inline && typeof props.briefRevision === 'string' ? props.briefRevision : '';
-  const lazy = useLazyBrief(props.taskId, revision, open || checklistOpen || copyRequested);
-  const brief = inline || (lazy.text ?? '').trim();
-  const available = !!inline || lazy.text !== undefined;
+  const isAggregate = isTaskPairAggregateId(props.taskId);
+  const serverId = typeof props.serverId === 'string' && props.serverId.trim() && !isAggregate ? props.serverId.trim() : '';
+  const [httpState, setHttpState] = useState<{
+    status: 'idle' | 'loading' | 'loaded' | 'failed';
+    brief?: string;
+    checklist?: TaskPairChecklistCounts;
+    retryNonce: number;
+  }>({ status: 'idle', retryNonce: 0 });
+  const httpLoadedRef = useRef(false);
+  const wanted = open || checklistOpen || copyRequested;
+  const lazy = useLazyBrief(props.taskId, revision, wanted);
+  const needsHttpFallback = Boolean(serverId && !inline && lazy.text === undefined && (!revision || lazy.status === 'failed'));
+  useEffect(() => {
+    httpLoadedRef.current = false;
+    setHttpState((prev) => (prev.status === 'idle' && prev.brief === undefined && prev.checklist === undefined
+      ? prev
+      : { status: 'idle', retryNonce: prev.retryNonce }));
+  }, [serverId, props.taskId, revision]);
+  useEffect(() => {
+    if (!wanted || !needsHttpFallback || httpLoadedRef.current) return undefined;
+    let cancelled = false;
+    const expectedServerId = serverId;
+    const expectedTaskId = props.taskId;
+    setHttpState((prev) => (prev.status === 'loading' ? prev : { ...prev, status: 'loading' }));
+    const req = acquireHttpBriefFetch(expectedServerId, expectedTaskId);
+    req.promise
+      .then((res) => {
+        if (cancelled) return;
+        if (res?.ok && (res.taskId === undefined || res.taskId === expectedTaskId)) {
+          httpLoadedRef.current = true;
+          const rawBrief = typeof res.brief === 'string' ? res.brief : '';
+          const fetchedRev = typeof res.briefRevision === 'string' && res.briefRevision ? res.briefRevision : '';
+          if (fetchedRev) {
+            receiveTaskPairBrief(expectedTaskId, fetchedRev, rawBrief);
+          }
+          setHttpState((prev) => ({
+            ...prev,
+            status: 'loaded',
+            brief: rawBrief.trim(),
+            checklist: isTaskPairChecklistCounts(res.checklist) ? res.checklist : undefined,
+          }));
+        } else {
+          setHttpState((prev) => ({ ...prev, status: 'failed' }));
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setHttpState((prev) => ({ ...prev, status: 'failed' }));
+      });
+    return () => {
+      cancelled = true;
+      req.release();
+    };
+  }, [wanted, needsHttpFallback, serverId, props.taskId, httpState.retryNonce]);
+  const hasHttpLoaded = httpState.status === 'loaded';
+  const brief = inline || (lazy.text !== undefined ? lazy.text.trim() : '') || (hasHttpLoaded ? (httpState.brief ?? '') : '');
+  const available = !!inline || lazy.text !== undefined || hasHttpLoaded;
+  const hasFailed = !available && (
+    revision
+      ? (lazy.status === 'failed' && (!serverId || httpState.status === 'failed'))
+      : (serverId ? httpState.status === 'failed' : false)
+  );
   const copy = async (text: string) => {
     try {
       if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
@@ -99,14 +210,20 @@ function TaskPairBriefView(props: TaskPairBriefProps) {
   // A copy asked for before the text arrived completes as soon as it does.
   useEffect(() => {
     if (!copyRequested) return;
-    if (lazy.text !== undefined) { setCopyRequested(false); void copy(lazy.text.trim()); }
-    else if (lazy.status === 'failed') setCopyRequested(false);
-  }, [copyRequested, lazy.text, lazy.status]);
+    if (available) {
+      setCopyRequested(false);
+      if (brief) void copy(brief);
+    } else if (hasFailed) {
+      setCopyRequested(false);
+    }
+  }, [copyRequested, available, brief, hasFailed]);
   const parsed = useMemo(() => brief ? parseTaskPairChecklist(brief) : [], [brief]);
   const markdown = useMemo(() => open ? markdownWithoutChecklist(brief) : '', [brief, open]);
   const parsedCounts = useMemo(() => ({ total: parsed.length, implemented: parsed.filter((item) => item.implemented).length, audited: parsed.filter((item) => item.audited).length }), [parsed]);
-  if (!inline && !revision) return null;
-  const counts = available ? parsedCounts : props.checklist ?? { total: 0, implemented: 0, audited: 0 };
+  if (!inline && !revision && !serverId) return null;
+  const counts = available
+    ? (brief ? parsedCounts : httpState.checklist ?? props.checklist ?? { total: 0, implemented: 0, audited: 0 })
+    : props.checklist ?? { total: 0, implemented: 0, audited: 0 };
   const checklist = parsed;
   const implementedCount = counts.implemented;
   const auditedCount = counts.audited;
@@ -116,19 +233,27 @@ function TaskPairBriefView(props: TaskPairBriefProps) {
   const checklistLabel = countsKnown
     ? `${t('taskPair.checklist_toggle')}: ${t('taskPair.implemented')} ${implementedCount}/${counts.total}, ${t('taskPair.audited')} ${auditedCount}/${counts.total}`
     : t('taskPair.checklist_toggle');
-  const loading = !available && (lazy.status === 'loading' || lazy.status === 'idle');
+  const loading = !available && !hasFailed;
+  const retryFailedLoad = (shouldRetry: boolean) => {
+    if (!shouldRetry) return;
+    if (revision && lazy.status === 'failed') requestTaskPairBrief(props.taskId, revision);
+    if (serverId && !inline && httpState.status === 'failed') {
+      setHttpState((prev) => ({ ...prev, status: 'idle', retryNonce: prev.retryNonce + 1 }));
+    }
+  };
   return (
     <section onClick={(event) => event.stopPropagation()} class={`task-pair-brief${props.className ? ` ${props.className}` : ''}`} data-testid={`task-pair-brief-${props.taskId}`}>
       <div class="task-pair-brief-actions">
-        <button type="button" class="task-pair-brief-toggle" aria-expanded={open} aria-controls={contentId} onClick={() => { if (!open && revision && lazy.status === 'failed') requestTaskPairBrief(props.taskId, revision); setOpen((value) => !value); }}>
+        <button type="button" class="task-pair-brief-toggle" aria-expanded={open} aria-controls={contentId} onClick={() => { retryFailedLoad(!open); setOpen((value) => !value); }}>
           {t(open ? 'taskPair.brief_collapse' : 'taskPair.brief_expand')}
         </button>
-        <button type="button" class="task-pair-brief-copy" onClick={() => { if (brief) void copy(brief); else setCopyRequested(true); }} aria-label={t(copied ? 'taskPair.brief_copied' : 'taskPair.brief_copy')} title={t(copied ? 'taskPair.brief_copied' : 'taskPair.brief_copy')}>
+        <button type="button" class="task-pair-brief-copy" onClick={() => { if (brief) void copy(brief); else { retryFailedLoad(true); setCopyRequested(true); } }} aria-label={t(copied ? 'taskPair.brief_copied' : 'taskPair.brief_copy')} title={t(copied ? 'taskPair.brief_copied' : 'taskPair.brief_copy')}>
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
             {copied ? <path d="m5 12 4 4L19 6" /> : <><rect x="8" y="8" width="12" height="13" rx="2" /><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3" /></>}
           </svg>
         </button>
-        <button type="button" class="task-pair-brief-checklist-toggle" aria-label={checklistLabel} title={checklistLabel} aria-expanded={checklistOpen} aria-controls={checklistId} onClick={() => { if (!checklistOpen && revision && lazy.status === 'failed') requestTaskPairBrief(props.taskId, revision); setChecklistOpen((value) => !value); }}>
+        <button type="button" class="task-pair-brief-checklist-toggle" aria-label={checklistLabel} title={checklistLabel} aria-expanded={checklistOpen} aria-controls={checklistId} onClick={() => { retryFailedLoad(!checklistOpen); setChecklistOpen((value) => !value); }}>
+          <span class="task-pair-brief-checklist-label" aria-hidden="true">{t('taskPair.checklist_toggle')}</span>
           <span class="task-pair-brief-checklist-summary" aria-hidden="true">
             {countsKnown ? `${implementedCount}/${counts.total} : ${auditedCount}/${counts.total}` : '— : —'}
           </span>
