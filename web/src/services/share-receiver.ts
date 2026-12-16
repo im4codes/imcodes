@@ -2,7 +2,7 @@ import { registerPlugin, type Plugin, type PluginListenerHandle } from '@capacit
 import { FS_READ_ERROR_CODES } from '@shared/fs-read-error-codes.js';
 import { FILE_TRANSFER_LIMITS } from '@shared/transport/file-transfer.js';
 import { isNative } from '../native.js';
-import { STAGED_BLOB_MATERIALIZER, type MaterializableBlob } from '../util/blob-materialize.js';
+import { attachStagedFileIdentity, STAGED_BLOB_MATERIALIZER, type MaterializableBlob } from '../util/blob-materialize.js';
 
 export interface RawSharedFileItem {
   fileId?: string;
@@ -328,7 +328,7 @@ export function createStagedSharedFile(
     lastModified,
     webkitRelativePath: '',
   }) as unknown as File;
-  return stagedFile;
+  return attachStagedFileIdentity(stagedFile, fileId);
 }
 
 export function base64ToFile(item: RawSharedFileItem): File | null {

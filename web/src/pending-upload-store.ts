@@ -1,3 +1,5 @@
+import { attachStagedFileIdentity, getStagedFileIdentity } from './util/blob-materialize.js';
+
 export const PENDING_UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024;
 export const PENDING_UPLOAD_MAX_FILE_BYTES = 128 * 1024 * 1024;
 export const PENDING_UPLOAD_MAX_TOTAL_BYTES = 128 * 1024 * 1024;
@@ -23,6 +25,7 @@ export interface PendingUploadMeta {
   complete: boolean;
   createdAt: number;
   preferRelay?: boolean;
+  stagedFileId?: string;
 }
 
 interface PendingUploadChunkRecord {
@@ -187,10 +190,11 @@ async function readChunkedFileFromDb(db: IDBDatabase, meta: PendingUploadMeta): 
     if (chunks[i].chunkIndex !== i) return null;
   }
   const parts = chunks.map((chunk) => chunk.data);
-  return new File(parts, meta.name, {
+  const restored = new File(parts, meta.name, {
     type: meta.mimeType || 'application/octet-stream',
     lastModified: meta.lastModified,
   });
+  return attachStagedFileIdentity(restored, meta.stagedFileId);
 }
 
 export async function deletePendingUpload(clientUploadId: string): Promise<void> {
@@ -272,6 +276,7 @@ async function persistPendingUploadFileSerial(options: {
   const mimeType = file.type || 'application/octet-stream';
   const chunkCount = file.size === 0 ? 0 : Math.ceil(file.size / PENDING_UPLOAD_CHUNK_BYTES);
   const createdAt = Date.now();
+  const stagedFileId = getStagedFileIdentity(file);
   const meta: PendingUploadMeta = {
     clientUploadId,
     serverId,
@@ -286,6 +291,7 @@ async function persistPendingUploadFileSerial(options: {
     complete: false,
     createdAt,
     ...(preferRelay ? { preferRelay: true } : {}),
+    ...(stagedFileId ? { stagedFileId } : {}),
   };
 
   try {

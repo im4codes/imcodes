@@ -1,5 +1,6 @@
 import { getFileRelayUser, isFileRelaySelected, isServerHttpFileRelayEnabled, isServerR2RelayEnabled } from './r2-relay-preference.js';
 import { hasSavedR2MultipartUpload, type R2UploadPhase } from './r2-resumable-upload.js';
+import { getStagedFileIdentity } from './util/blob-materialize.js';
 import { R2_RELAY_ERROR, FILE_RELAY_MODE, type R2RelayProgress } from '@shared/r2-relay.js';
 import {
   directFileTransferAttemptBindingMatches,
@@ -442,6 +443,7 @@ function resumableUploadIdentity(options: {
   // deriving this lookup key never delays direct-channel setup or consumes
   // file slices that belong to the transfer pump. The receiving Server still
   // hashes every accepted chunk and rejects content changes fail-closed.
+  const stagedIdentity = getStagedFileIdentity(options.file);
   const fingerprint = stableTransferFingerprint([
     options.serverId,
     options.sessionName ?? '',
@@ -450,6 +452,7 @@ function resumableUploadIdentity(options: {
     options.file.size,
     options.file.lastModified,
     options.file.type,
+    ...(stagedIdentity ? [stagedIdentity] : []),
   ]);
   const storageKey = `${UPLOAD_RESUME_ID_STORAGE_PREFIX}${fingerprint}`;
   if (options.clientUploadId) {

@@ -11,7 +11,7 @@ import {
   type R2RelayUploadStageResponse,
 } from '@shared/r2-relay.js';
 import { FS_GENERIC_ERROR_CODES } from '@shared/fs-error-codes.js';
-import { materializeBlob } from './util/blob-materialize.js';
+import { getStagedFileIdentity, materializeBlob } from './util/blob-materialize.js';
 
 const R2_RESUME_STORAGE_PREFIX = 'imcodes.r2-upload:';
 const R2_RESUME_MAX_ENTRIES = 64;
@@ -81,6 +81,7 @@ function makeResumeStorageKey(
   file: File,
   clientUploadId: string | undefined,
 ): string {
+  const stagedIdentity = getStagedFileIdentity(file);
   return `${R2_RESUME_STORAGE_PREFIX}${stableHash([
     userId ?? '',
     serverId,
@@ -89,6 +90,7 @@ function makeResumeStorageKey(
     file.size,
     file.lastModified ?? 0,
     clientUploadId ?? '',
+    ...(stagedIdentity ? [stagedIdentity] : []),
   ])}`;
 }
 

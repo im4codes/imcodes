@@ -14,7 +14,8 @@ import {
   type ShareReceiverPluginContract,
   type SharedPayload,
 } from '../src/services/share-receiver.js';
-import { materializeBlob } from '../src/util/blob-materialize.js';
+import { attachStagedFileIdentity, materializeBlob } from '../src/util/blob-materialize.js';
+import { resolveResumableUploadIdentity } from '../src/direct-file-transfer.js';
 import { executeResumableR2Upload, type R2ResumableUploadDeps } from '../src/r2-resumable-upload.js';
 import { uploadFile, configure, configureApiKey, configureExpectedUserId, setServerHttpFileRelayEnabled } from '../src/api.js';
 
@@ -730,5 +731,59 @@ describe('share-receiver service', () => {
     expect(androidPlugin).toContain('UUID_PATTERN');
     expect(androidPlugin).toContain('share_staging');
     expect(androidPlugin).not.toContain('totalBytesRead');
+  });
+
+  it('derives distinct resumable upload identities for same-batch staged files with identical name, size, mime, and frozen timestamp', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_760_000_000_000);
+    localStorage.clear();
+    try {
+      const plugin: ShareReceiverPluginContract = {
+        consumePendingShares: vi.fn(async () => ({ items: [] })),
+        addListener: vi.fn(async () => ({ remove: async () => {} })),
+      };
+      const parsed = parseSharedPayload({
+        id: 'batch-same-meta',
+        files: [
+          {
+            fileId: '11111111-1111-4111-8111-111111111111',
+            name: 'photo.jpg',
+            mimeType: 'image/jpeg',
+            size: 128_000,
+          },
+          {
+            fileId: '22222222-2222-4222-8222-222222222222',
+            name: 'photo.jpg',
+            mimeType: 'image/jpeg',
+            size: 128_000,
+          },
+        ],
+      }, { plugin });
+      expect(parsed?.files).toHaveLength(2);
+      const [fileA, fileB] = parsed!.files;
+      expect(fileA!.lastModified).toBe(fileB!.lastModified);
+
+      const idA = resolveResumableUploadIdentity({ serverId: 'srv-1', sessionName: 'deck_a_brain', file: fileA! });
+      const idB = resolveResumableUploadIdentity({ serverId: 'srv-1', sessionName: 'deck_a_brain', file: fileB! });
+      expect(idA.clientUploadId).not.toBe(idB.clientUploadId);
+      expect(idA.storageKey).not.toBe(idB.storageKey);
+
+      // Snapshotting into a real File (e.g. IndexedDB restore) while keeping staged identity preserves the exact clientUploadId.
+      const snapshotA = attachStagedFileIdentity(
+        new File([new Uint8Array(128_000)], fileA!.name, { type: fileA!.type, lastModified: fileA!.lastModified }),
+        '11111111-1111-4111-8111-111111111111',
+      );
+      const idASnapshot = resolveResumableUploadIdentity({ serverId: 'srv-1', sessionName: 'deck_a_brain', file: snapshotA });
+      expect(idASnapshot.clientUploadId).toBe(idA.clientUploadId);
+      expect(idASnapshot.storageKey).toBe(idA.storageKey);
+
+      // Plain File resume behavior stays unchanged across calls with identical metadata.
+      const plain = new File([new Uint8Array(10)], 'plain.jpg', { type: 'image/jpeg', lastModified: 1_760_000_000_000 });
+      const plain1 = resolveResumableUploadIdentity({ serverId: 'srv-1', sessionName: 'deck_a_brain', file: plain });
+      const plain2 = resolveResumableUploadIdentity({ serverId: 'srv-1', sessionName: 'deck_a_brain', file: plain });
+      expect(plain1.clientUploadId).toBe(plain2.clientUploadId);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -7,7 +7,7 @@ import { h } from 'preact';
 import { useState, useEffect } from 'preact/hooks';
 import type { SessionInfo } from '../../src/types.js';
 import type { SharedPayload, ShareReceiverPluginContract } from '../../src/services/share-receiver.js';
-import { createStagedSharedFile } from '../../src/services/share-receiver.js';
+import { createStagedSharedFile, parseSharedPayload } from '../../src/services/share-receiver.js';
 import { FILE_TRANSFER_LIMITS } from '@shared/transport/file-transfer.js';
 
 const {
@@ -711,6 +711,134 @@ describe('ShareTargetModal & shared session attachment upload', () => {
         onPendingSharedUploadConsumed={onConsumed}
       />,
     );
+  });
+
+  it('keeps clientUploadId, chunk bytes, cancel, and retry isolated for two same-batch identical-metadata staged files under frozen clock', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(1_760_000_000_000);
+    const idA = 'aaaaaaaa-1111-4111-8111-111111111111';
+    const idB = 'bbbbbbbb-2222-4222-8222-222222222222';
+    const bytesA = Buffer.from('CONTENT_FILE_ALPHA_0001');
+    const bytesB = Buffer.from('CONTENT_FILE_BRAVO_0002');
+    const releaseMock = vi.fn(async () => ({ released: 1 }));
+    const plugin: ShareReceiverPluginContract = {
+      consumePendingShares: vi.fn(async () => ({ items: [] })),
+      addListener: vi.fn(async () => ({ remove: async () => {} })),
+      releaseSharedFiles: releaseMock,
+      readSharedFileChunk: vi.fn(async ({ fileId, offset, length }) => {
+        const src = fileId === idA ? bytesA : bytesB;
+        const slice = src.subarray(offset, offset + length);
+        return {
+          base64: slice.toString('base64'),
+          bytesRead: slice.length,
+          eof: offset + slice.length >= src.length,
+        };
+      }),
+    };
+
+    try {
+      const parsed = parseSharedPayload({
+        id: 'batch-collision-test',
+        files: [
+          { fileId: idA, name: 'same-name.bin', mimeType: 'application/octet-stream', size: bytesA.length },
+          { fileId: idB, name: 'same-name.bin', mimeType: 'application/octet-stream', size: bytesB.length },
+        ],
+      }, { plugin })!;
+
+      expect(parsed.files).toHaveLength(2);
+      expect(parsed.files[0]!.lastModified).toBe(parsed.files[1]!.lastModified);
+
+      let rejectB!: (err: unknown) => void;
+      const recordedAttempts: Array<{ clientUploadId: string; text: string }> = [];
+
+      uploadFileWithDirectFallbackMock.mockImplementation(async ({ file, clientUploadId, signal }: { file: File; clientUploadId: string; signal?: AbortSignal }) => {
+        const text = new TextDecoder().decode(await file.slice(0, file.size).arrayBuffer());
+        recordedAttempts.push({ clientUploadId, text });
+        if (text === bytesA.toString('utf8')) {
+          if (recordedAttempts.filter((a) => a.text === text).length === 1) {
+            throw new Error('transient_network_error');
+          }
+          return {
+            attachment: { id: 'att-a', daemonPath: '/tmp/alpha.bin', serverId: 'srv-1' },
+            mode: 'relay',
+          };
+        }
+        return await new Promise((_resolve, reject) => {
+          rejectB = reject;
+          signal?.addEventListener('abort', () => {
+            const err = new Error('upload_canceled');
+            err.name = 'AbortError';
+            reject(err);
+          }, { once: true });
+        });
+      });
+
+      const onConsumed = vi.fn();
+      render(
+        <SessionControls
+          ws={null}
+          connected
+          serverId="srv-1"
+          activeSession={makeSession({ name: 'deck_alpha_brain', project: 'alpha' })}
+          quickData={{
+            data: { history: {}, sessionHistory: {}, commands: [], phrases: [] },
+            loading: false,
+            recordHistory: vi.fn(),
+            addCommand: vi.fn(),
+            removeCommand: vi.fn(),
+            addPhrase: vi.fn(),
+            removePhrase: vi.fn(),
+            clearHistory: vi.fn(),
+            removeHistoryEntry: vi.fn(),
+          }}
+          pendingSharedUpload={{
+            id: 'batch-collision-test',
+            serverId: 'srv-1',
+            sessionName: 'deck_alpha_brain',
+            files: parsed.files,
+          }}
+          onPendingSharedUploadConsumed={onConsumed}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(recordedAttempts).toHaveLength(2);
+      });
+      const attemptA = recordedAttempts.find((a) => a.text === bytesA.toString('utf8'))!;
+      const attemptB = recordedAttempts.find((a) => a.text === bytesB.toString('utf8'))!;
+      expect(attemptA.clientUploadId).toBeTruthy();
+      expect(attemptB.clientUploadId).toBeTruthy();
+      expect(attemptA.clientUploadId).not.toBe(attemptB.clientUploadId);
+
+      // Cancel active upload B (two-step ConfirmButton) -> releases ONLY idB, never idA (which failed retryably)
+      const cancelButtons = await screen.findAllByRole('button', { name: /upload\.cancel_named/i });
+      expect(cancelButtons).toHaveLength(1);
+      await act(async () => {
+        fireEvent.click(cancelButtons[0]!);
+      });
+      const confirmCancelBtn = await screen.findByRole('button', { name: /upload\.cancel_confirm/i });
+      await act(async () => {
+        fireEvent.click(confirmCancelBtn);
+      });
+      await waitFor(() => {
+        expect(releaseMock).toHaveBeenCalledWith({ fileIds: [idB] });
+      });
+      expect(releaseMock).not.toHaveBeenCalledWith({ fileIds: [idA] });
+
+      // Retry upload A -> preserves idA's distinct clientUploadId, reads bytesA cleanly, then releases idA
+      const retryBtn = await screen.findByRole('button', { name: /^upload\.retry:/i });
+      await act(async () => {
+        fireEvent.click(retryBtn);
+      });
+      await waitFor(() => {
+        expect(releaseMock).toHaveBeenCalledWith({ fileIds: [idA] });
+      });
+      const retryA = recordedAttempts.filter((a) => a.text === bytesA.toString('utf8'))[1]!;
+      expect(retryA.clientUploadId).toBe(attemptA.clientUploadId);
+      void rejectB;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('shows warning banner for partial_files_skipped while still allowing valid files to be shared', () => {
