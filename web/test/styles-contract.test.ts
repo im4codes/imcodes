@@ -3773,8 +3773,21 @@ describe('styles.css regression contracts', () => {
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.shortcut-btn-stop-pending[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.shortcut-btn-execution-clones\.is-busy[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.queue-append-success-toast::after[\s\S]*?animation:\s*none/);
-    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.composer-upload-transport-falling_back\s+\.composer-upload-transport-signal[\s\S]*?animation:\s*none/);
-    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.composer-upload-transport-recovering\s+\.composer-upload-transport-signal[\s\S]*?animation:\s*none/);
+    const uploadSignalRule = cssWithoutComments.match(/([^}]*)\{\s*animation:\s*composer-upload-signal\s+1\.1s\s+ease-in-out\s+infinite;\s*\}/);
+    expect(uploadSignalRule).not.toBeNull();
+    const uploadSignalSelectors = uploadSignalRule![1]
+      .split(',')
+      .map((sel) => sel.trim())
+      .filter(Boolean);
+    expect(uploadSignalSelectors).toEqual([
+      '.composer-upload-transport-connecting .composer-upload-transport-signal',
+      '.composer-upload-transport-falling_back .composer-upload-transport-signal',
+      '.composer-upload-transport-recovering .composer-upload-transport-signal',
+    ]);
+    const iosPauseRule = cssWithoutComments.match(/html\[data-native-platform="ios"\]\s+\.pinch-task-mode-hint-finger--right[\s\S]*?\{\s*animation:\s*none;\s*\}/)?.[0] ?? '';
+    for (const sel of uploadSignalSelectors) {
+      expect(iosPauseRule).toContain(`html[data-native-platform="ios"] ${sel}`);
+    }
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.quick-sdk-install-progress-bar\.is-indeterminate[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.controlled-nodes-kicker-signal[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.download-transfer-progress\.indeterminate\s*>\s*span[\s\S]*?animation:\s*none/);
