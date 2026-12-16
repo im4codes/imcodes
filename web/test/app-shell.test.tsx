@@ -5900,7 +5900,7 @@ describe('App shell', () => {
 
         const mobileAddBtn = mobileView.container.querySelector('[data-testid="mobile-sidebar-add-api-key"]') as HTMLButtonElement;
         expect(mobileAddBtn).toBeTruthy();
-        expect(mobileAddBtn.classList.contains('server-item-add')).toBe(true);
+        expect(mobileAddBtn.classList.contains('server-add-action')).toBe(true);
         fireEvent.click(mobileAddBtn);
 
         await waitFor(() => {
@@ -5908,6 +5908,38 @@ describe('App shell', () => {
           expect(screen.getByTestId('dashboard-page-root').getAttribute('data-requested-tab')).toBe('keys:1');
         });
         mobileView.unmount();
+
+        // 3. Mobile 0-bound-servers + shared-list-loaded + default collapsed server-bar boundary
+        localStorage.clear();
+        localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://test.example.com' }));
+        apiFetchMock.mockImplementation(async (path: string) => {
+          if (path === '/api/auth/user/me') return { id: 'user-1' };
+          if (path === '/api/server') return { servers: [] };
+          if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+          return { entries: [] };
+        });
+        const emptyMobileView = render(<App />);
+        await waitFor(() => {
+          expect(emptyMobileView.container.querySelector('.mobile-dashboard-menu-button')).toBeTruthy();
+          expect(emptyMobileView.container.querySelector('[data-testid="dashboard-page-root"]')?.getAttribute('data-requested-tab')).toBe('');
+        });
+        fireEvent.click(emptyMobileView.container.querySelector('.mobile-dashboard-menu-button')!);
+        await waitFor(() => {
+          expect(emptyMobileView.container.querySelector('.mobile-sidebar-overlay.open')).toBeTruthy();
+          // Confirms shared list finished loading empty with 0 servers (Server bar toggle hidden)
+          expect(emptyMobileView.container.querySelector('.mobile-sidebar-header .mobile-sidebar-hdr-btn[title="Server bar"]')).toBeNull();
+        });
+
+        // Real bound-server list remains hidden when mobile_hide_server_bar is default/hidden, yet + stays visible
+        expect(emptyMobileView.container.querySelectorAll('.mobile-sidebar-body .server-item')).toHaveLength(0);
+        const emptyMobileAddBtn = emptyMobileView.container.querySelector('[data-testid="mobile-sidebar-add-api-key"]') as HTMLButtonElement;
+        expect(emptyMobileAddBtn).toBeTruthy();
+        fireEvent.click(emptyMobileAddBtn);
+        await waitFor(() => {
+          expect(emptyMobileView.container.querySelector('.mobile-sidebar-overlay.open')).toBeNull();
+          expect(screen.getByTestId('dashboard-page-root').getAttribute('data-requested-tab')).toBe('keys:1');
+        });
+        emptyMobileView.unmount();
       } finally {
         Object.defineProperty(navigator, 'userAgent', { configurable: true, value: origUA });
       }

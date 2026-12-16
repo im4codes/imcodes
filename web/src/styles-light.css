@@ -475,7 +475,9 @@ html[data-theme="light"] .layout .server-item {
 }
 
 html[data-theme="light"] .server-item:hover,
-html[data-theme="light"] .layout .server-item:hover {
+html[data-theme="light"] .layout .server-item:hover,
+html[data-theme="light"] .server-add-action:hover,
+html[data-theme="light"] .layout .server-add-action:hover {
   background: rgba(15, 23, 42, 0.06);
   color: var(--light-text);
   box-shadow: none;
@@ -494,9 +496,13 @@ html[data-theme="light"] .layout .server-item.offline {
   color: var(--light-text-muted);
 }
 
-html[data-theme="light"] .server-item.server-item-add,
-html[data-theme="light"] .layout .server-item.server-item-add {
+html[data-theme="light"] .server-add-action,
+html[data-theme="light"] .layout .server-add-action {
   color: #0369a1;
+}
+
+html[data-theme="light"] .mobile-sidebar-add-section {
+  border-bottom-color: var(--light-border);
 }
 
 html[data-theme="light"] .server-folded-toggle-wide,

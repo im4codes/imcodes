@@ -21528,7 +21528,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const renderMobileAddServerButton = (testId: string) => (
     <button
       type="button"
-      class="server-item server-item-add"
+      class="server-add-action"
       data-testid={testId}
       title={trans('sidebar.add_server_api_key')}
       aria-label={trans('sidebar.add_server_api_key')}
@@ -22989,9 +22989,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                     onRefresh={() => void refreshSharedEntries()}
                     onTogglePrivateDeviceBlock={handleToggleSharedPrivateDeviceBlock}
                   />
-                  {renderMobileAddServerButton('mobile-sidebar-add-api-key')}
                 </div>
               )}
+              <div class="mobile-sidebar-add-section">
+                {renderMobileAddServerButton('mobile-sidebar-add-api-key')}
+              </div>
               {/* Session tree — collapsible via sidebar toggle */}
               {selectedServerId && !mobileHideTabBar && <SessionTree
                 serverId={selectedServerId}
