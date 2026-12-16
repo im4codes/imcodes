@@ -33,6 +33,7 @@ const {
     hangSet: false,
     hangRemove: false,
     hangGetPredicate: null as ((key: string) => boolean) | null,
+    getImpl: null as ((key: string) => Promise<string | null>) | null,
     setImpl: null as ((key: string, value: string) => Promise<void>) | null,
     removeImpl: null as ((key: string) => Promise<void>) | null,
   },
@@ -106,6 +107,9 @@ vi.mock('@capacitor/core', () => ({
 vi.mock('@capacitor/preferences', () => ({
   Preferences: {
     get: vi.fn(async ({ key }: { key: string }) => {
+      if (prefsBehavior.getImpl) {
+        return { value: await prefsBehavior.getImpl(key) };
+      }
       if (prefsBehavior.hangGet || prefsBehavior.hangGetPredicate?.(key)) {
         return await new Promise<{ value: string | null }>(() => {});
       }
@@ -392,6 +396,7 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
     prefsBehavior.hangSet = false;
     prefsBehavior.hangRemove = false;
     prefsBehavior.hangGetPredicate = null;
+    prefsBehavior.getImpl = null;
     prefsBehavior.setImpl = null;
     prefsBehavior.removeImpl = null;
     prefsStore.clear();
@@ -3025,5 +3030,473 @@ describe('Mobile click-1 login & launch/resume hang regressions', () => {
     expect(updaterMocks.cancelDelay).toHaveBeenCalled();
     expect(updaterMocks.delete).toHaveBeenCalledWith({ id: 'ota-next-r5b' });
     expect(updaterMocks.notifyAppReady).toHaveBeenCalled();
+  }, 15_000);
+
+  it('[Round 6 P0-1] reserves cleanup cutoff synchronously before slow 4-slot snapshots (10s) and preserves post-failsafe Bob or same-UID login across execute and cold restart', async () => {
+    vi.useFakeTimers();
+    nativeState.isNative = true;
+    nativeState.platform = 'ios';
+
+    const bio = await import('../src/biometric-auth.js');
+    bio.resetPendingAccountCleanupsForTests();
+    for (const [uid, uname] of [
+      ['user-eve', 'eve'],
+      ['user-diana', 'diana'],
+      ['user-charlie', 'charlie'],
+      ['user-alice', 'alice'],
+    ] as const) {
+      await bio.storeAccountCredentials({
+        serverUrl: 'https://native.example',
+        userId: uid,
+        apiKey: `${uname}-key`,
+        keyId: `kid-${uname}`,
+        username: uname,
+        displayName: uname,
+      });
+    }
+
+    // Slow first reads of A/C/D/E key slots (10s total gate while Bob commits store + switch at ~8.15s)
+    let releaseSlowSnapshotGate!: () => void;
+    const slowSnapshotGate = new Promise<void>((resolve) => {
+      releaseSlowSnapshotGate = resolve;
+    });
+    const slowUsers = new Set(['user-alice', 'user-charlie', 'user-diana', 'user-eve']);
+    let gated = true;
+    prefsBehavior.getImpl = async (key: string) => {
+      if (gated && key.startsWith('deck_auth_key_v3:') && [...slowUsers].some((u) => key.includes(u))) {
+        await slowSnapshotGate;
+      }
+      return prefsStore.get(key) ?? null;
+    };
+
+    const cleanupStartP = bio.beginPendingAccountCleanupWithSnapshots('https://native.example', {
+      mode: 'all',
+      explicitUserIds: ['user-alice'],
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+
+    // Bob commits store + switch inside server lock BEFORE slow snapshots finish (8151ms failsafe analogy)
+    await bio.runWithServerAuthStorageLock('https://native.example', async () => {
+      await bio.storeAccountCredentials({
+        serverUrl: 'https://native.example',
+        userId: 'user-bob',
+        apiKey: 'bob-key',
+        keyId: 'kid-bob',
+        username: 'bob',
+        displayName: 'Bob',
+      });
+      await bio.switchActiveAccount('https://native.example', 'user-bob');
+    });
+    expect(await bio.getActiveAccountId('https://native.example')).toBe('user-bob');
+
+    // Now slow snapshots finally resolve (with A/C/D/E) AFTER Bob committed!
+    gated = false;
+    prefsBehavior.getImpl = null;
+    releaseSlowSnapshotGate();
+    const prepResult = await cleanupStartP;
+    expect(prepResult.cleanupOpId).toBeTruthy();
+
+    // Case A: Execute with allowIndexClear: false & clearActiveSession: false -> Bob survives!
+    const execRes = await bio.runWithServerAuthStorageLock('https://native.example', async () => (
+      bio.executePendingAccountCleanup('https://native.example', {
+        cleanupOpId: prepResult.cleanupOpId,
+        mode: 'all',
+        snapshots: prepResult.snapshots,
+        allowIndexClear: false,
+        clearActiveSession: false,
+      })
+    ));
+    expect(execRes).toEqual({ outcome: 'cleaned', preservedCount: 1 });
+    expect(await bio.getActiveAccountId('https://native.example')).toBe('user-bob');
+    expect((await bio.listSavedAccounts('https://native.example')).map((a) => a.userId)).toEqual(['user-bob']);
+    expect(await bio.getAuthKey('https://native.example')).toBe('bob-key');
+
+    // Cold restart check: only Bob remains!
+    vi.resetModules();
+    const restartedBio = await import('../src/biometric-auth.js');
+    await restartedBio.initializeServerScopedAuth('https://native.example');
+    expect(await restartedBio.getActiveAccountId('https://native.example')).toBe('user-bob');
+    expect((await restartedBio.listSavedAccounts('https://native.example')).map((a) => a.userId)).toEqual(['user-bob']);
+
+    // Case B: Same-UID re-login during slow snapshot hang + cold restart drain
+    let releaseSameUidGate!: () => void;
+    const sameUidGate = new Promise<void>((resolve) => {
+      releaseSameUidGate = resolve;
+    });
+    let gatedSame = true;
+    prefsBehavior.getImpl = async (key: string) => {
+      if (gatedSame && key.startsWith('deck_auth_key_v3:') && key.includes('user-bob')) {
+        await sameUidGate;
+      }
+      return prefsStore.get(key) ?? null;
+    };
+    const sameStartP = restartedBio.beginPendingAccountCleanupWithSnapshots('https://native.example', {
+      mode: 'all',
+      explicitUserIds: ['user-bob'],
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    await restartedBio.runWithServerAuthStorageLock('https://native.example', async () => {
+      await restartedBio.storeAccountCredentials({
+        serverUrl: 'https://native.example',
+        userId: 'user-bob',
+        apiKey: 'bob-fresh-relogin-key',
+        keyId: 'kid-bob-2',
+        username: 'bob',
+        displayName: 'Bob',
+      });
+    });
+    gatedSame = false;
+    prefsBehavior.getImpl = null;
+    releaseSameUidGate();
+    await sameStartP;
+
+    vi.resetModules();
+    const coldSameBio = await import('../src/biometric-auth.js');
+    expect(await coldSameBio.drainPendingAccountCleanups('https://native.example')).toBe('cleaned');
+    expect(await coldSameBio.getAuthKey('https://native.example')).toBe('bob-fresh-relogin-key');
+    expect((await coldSameBio.listSavedAccounts('https://native.example')).map((a) => a.userId)).toEqual(['user-bob']);
+  }, 15_000);
+
+  it('[Round 6 P0-2] gen5 confirm -> cold restart -> gen1 confirm -> history queue -> unregister 500 still keeps retryable=true and retries in background while later confirm supersedes', async () => {
+    vi.useFakeTimers();
+    nativeState.isNative = true;
+    nativeState.platform = 'ios';
+
+    const updateTok = 'e'.repeat(64);
+    let registry = await import('../src/push-token-registry.js');
+    let coldSwitch = await import('../src/push-account-switch.js');
+    const bio = await import('../src/biometric-auth.js');
+
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      apiKey: 'alice-key',
+      keyId: 'kid-alice',
+      username: 'alice',
+      displayName: 'Alice',
+    });
+
+    // Boot 1: Confirm BOTH Push and Live Activity at gen5!
+    await registry.recordRegisteredPushTarget({
+      token: 'apns-restart-tok',
+      platform: 'ios',
+      apiKey: 'alice-key',
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      generation: 5,
+      confirmed: true,
+    });
+    await registry.markLiveActivityRegisterAttemptStarted({
+      token: updateTok,
+      tokenKind: 'update',
+      bundleId: 'im.codes',
+      apiKey: 'alice-key',
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      generation: 5,
+      confirmed: false,
+    }, 'op-boot1-gen5');
+    await registry.markLiveActivityRegisterAttemptSettled({
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      token: updateTok,
+      opId: 'op-boot1-gen5',
+      confirmed: true,
+    });
+
+    // Cold restart: clear module memory while keeping persisted Preferences!
+    vi.resetModules();
+    registry = await import('../src/push-token-registry.js');
+    coldSwitch = await import('../src/push-account-switch.js');
+
+    // Boot 2: Confirm BOTH at gen1 (nativePushGeneration restarted at 0 -> 1!)
+    await registry.recordRegisteredPushTarget({
+      token: 'apns-restart-tok',
+      platform: 'ios',
+      apiKey: 'alice-key',
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      generation: 1,
+      confirmed: true,
+    });
+    await registry.markLiveActivityRegisterAttemptStarted({
+      token: updateTok,
+      tokenKind: 'update',
+      bundleId: 'im.codes',
+      apiKey: 'alice-key',
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      generation: 1,
+      confirmed: false,
+    }, 'op-boot2-gen1');
+    await registry.markLiveActivityRegisterAttemptSettled({
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      token: updateTok,
+      opId: 'op-boot2-gen1',
+      confirmed: true,
+    });
+
+    const boot2Push = (await registry.getRegisteredPushTargets('https://native.example', 'user-alice', { includePending: false }))[0]!;
+    const boot2La = (await registry.getRegisteredLiveActivityTargets('https://native.example', 'user-alice', { includePending: false }))[0]!;
+    expect(boot2Push.lastConfirmedGeneration).toBe(1);
+    expect(boot2La.lastConfirmedGeneration).toBe(1);
+
+    // Queue history with current bucket's generation=1
+    await registry.recordPendingPushUnregister({
+      cleanupKind: 'history',
+      registrationGeneration: 1,
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      token: 'apns-restart-tok',
+      platform: 'ios',
+      apiKey: null,
+      revokeKeyId: null,
+      pushUnregistered: false,
+      keyRevoked: true,
+    });
+    await registry.recordPendingPushUnregister({
+      targetKind: 'live_activity',
+      cleanupKind: 'history',
+      registrationGeneration: 1,
+      liveActivityTokenKind: 'update',
+      bundleId: 'im.codes',
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      token: updateTok,
+      platform: 'ios',
+      apiKey: null,
+      revokeKeyId: null,
+      pushUnregistered: false,
+      keyRevoked: true,
+    });
+
+    // Neither should be superseded by stale gen5 from Boot 1!
+    const pushPendingItem = (await registry.getRegisteredPushTargets('https://native.example', 'user-alice'))
+      .find((t) => t.token === 'apns-restart-tok' && t.cleanupKind === 'history');
+    const laPendingItem = (await registry.getRegisteredLiveActivityTargets('https://native.example', 'user-alice'))
+      .find((t) => t.token === updateTok && t.cleanupKind === 'history');
+    expect(pushPendingItem).toBeTruthy();
+    expect(laPendingItem).toBeTruthy();
+    expect(await registry.isHistoryTargetSuperseded('push', pushPendingItem!)).toBe(false);
+    expect(await registry.isHistoryTargetSuperseded('live_activity', laPendingItem!)).toBe(false);
+
+    // Unregister returns 500 -> stays retryable=true, then succeeds on background retry!
+    let unregAttempts = 0;
+    fetchMock.mockImplementation(async (url: string) => {
+      const path = new URL(url, 'https://native.example').pathname;
+      if (path === '/api/push/unregister' || path === '/api/push/live-activity/unregister') {
+        unregAttempts += 1;
+        if (unregAttempts <= 2) {
+          return new Response(JSON.stringify({ error: 'server_error' }), {
+            status: 500,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return makeJsonResponse({ ok: true });
+      }
+      return makeJsonResponse({ ok: true });
+    });
+
+    const swRes = await coldSwitch.preparePushNotificationsForAccountSwitch({
+      serverUrl: 'https://native.example',
+      fromUserId: 'user-alice',
+      fromApiKey: 'alice-key',
+      allowBestEffortHistory: true,
+    });
+    expect(swRes).toEqual({ ok: true });
+    expect(unregAttempts).toBe(2);
+    expect(await registry.getPendingPushUnregisters('https://native.example')).toHaveLength(2);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(3_500); });
+    await act(async () => { await coldSwitch.waitForInFlightHistoryPushRetriesForTests(); });
+    expect(unregAttempts).toBeGreaterThanOrEqual(4);
+    expect(await registry.getPendingPushUnregisters('https://native.example')).toEqual([]);
+
+    // Positive control: a LATER confirmation DOES supersede an older history retry cleanly!
+    await registry.recordPendingPushUnregister({
+      cleanupKind: 'history',
+      registrationGeneration: 1,
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      token: 'apns-restart-tok',
+      platform: 'ios',
+      apiKey: null,
+      revokeKeyId: null,
+      pushUnregistered: false,
+      keyRevoked: true,
+    });
+    const ctrlPending = (await registry.getPendingPushUnregisters('https://native.example'))[0]!;
+    await registry.recordRegisteredPushTarget({
+      token: 'apns-restart-tok',
+      platform: 'ios',
+      apiKey: 'alice-key',
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      generation: 1,
+      confirmed: true,
+    });
+    expect(await registry.isHistoryTargetSuperseded('push', {
+      serverUrl: 'https://native.example',
+      userId: 'user-alice',
+      token: 'apns-restart-tok',
+      registrationGeneration: 1,
+      updatedAt: ctrlPending.updatedAt,
+    })).toBe(true);
+  }, 15_000);
+
+  it('[Round 6 P0-3] 403 rejection on real registerDeviceToken and registerSingleLiveActivityToken preserves pre-existing confirmed Push/LA buckets and queued history unregister', async () => {
+    vi.useFakeTimers();
+    nativeState.isNative = true;
+    nativeState.platform = 'ios';
+
+    const updateTok = 'f'.repeat(64);
+    const proExt = await import('../src/pro-extension.js');
+    const hasProSpy = vi.spyOn(proExt, 'hasNativeProPlugin').mockReturnValue(true);
+    const getLaSpy = vi.spyOn(proExt, 'getNativeProLiveActivityPushTokens').mockResolvedValue({
+      updateToken: updateTok,
+      bundleId: 'im.codes',
+      locale: 'zh-CN',
+    });
+    const subLaSpy = vi.spyOn(proExt, 'subscribeNativeProLiveActivityToken').mockImplementation(() => () => {});
+
+    try {
+      const bio = await import('../src/biometric-auth.js');
+      const registry = await import('../src/push-token-registry.js');
+      const push = await import('../src/push-notifications.js');
+      const coldSwitch = await import('../src/push-account-switch.js');
+
+      await bio.storeAccountCredentials({
+        serverUrl: 'https://native.example',
+        userId: 'user-alice',
+        apiKey: 'alice-key',
+        keyId: 'kid-alice',
+        username: 'alice',
+        displayName: 'Alice',
+      });
+
+      // Seed existing confirmed gen1 Push & LA buckets PLUS queued gen1 history unregisters
+      await registry.recordRegisteredPushTarget({
+        token: 'apns-403-tok',
+        platform: 'ios',
+        apiKey: 'alice-key',
+        serverUrl: 'https://native.example',
+        userId: 'user-alice',
+        generation: 1,
+        confirmed: true,
+      });
+      await registry.markLiveActivityRegisterAttemptStarted({
+        token: updateTok,
+        tokenKind: 'update',
+        bundleId: 'im.codes',
+        apiKey: 'alice-key',
+        serverUrl: 'https://native.example',
+        userId: 'user-alice',
+        generation: 1,
+        confirmed: false,
+      }, 'op-403-init');
+      await registry.markLiveActivityRegisterAttemptSettled({
+        serverUrl: 'https://native.example',
+        userId: 'user-alice',
+        token: updateTok,
+        opId: 'op-403-init',
+        confirmed: true,
+      });
+      await registry.recordPendingPushUnregister({
+        cleanupKind: 'history',
+        registrationGeneration: 1,
+        serverUrl: 'https://native.example',
+        userId: 'user-alice',
+        token: 'apns-403-tok',
+        platform: 'ios',
+        apiKey: null,
+        revokeKeyId: null,
+        pushUnregistered: false,
+        keyRevoked: true,
+      });
+      await registry.recordPendingPushUnregister({
+        targetKind: 'live_activity',
+        cleanupKind: 'history',
+        registrationGeneration: 1,
+        liveActivityTokenKind: 'update',
+        bundleId: 'im.codes',
+        serverUrl: 'https://native.example',
+        userId: 'user-alice',
+        token: updateTok,
+        platform: 'ios',
+        apiKey: null,
+        revokeKeyId: null,
+        pushUnregistered: false,
+        keyRevoked: true,
+      });
+
+      let push403Count = 0;
+      let la403Count = 0;
+      let pushUnregCalls = 0;
+      let laUnregCalls = 0;
+      fetchMock.mockImplementation(async (url: string) => {
+        const path = new URL(url, 'https://native.example').pathname;
+        if (path === '/api/push/register') {
+          push403Count += 1;
+          return new Response(JSON.stringify({ error: 'forbidden' }), {
+            status: 403,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (path === '/api/push/live-activity/register') {
+          la403Count += 1;
+          return new Response(JSON.stringify({ error: 'forbidden' }), {
+            status: 403,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (path === '/api/push/unregister') {
+          pushUnregCalls += 1;
+          return makeJsonResponse({ ok: true });
+        }
+        if (path === '/api/push/live-activity/unregister') {
+          laUnregCalls += 1;
+          return makeJsonResponse({ ok: true });
+        }
+        return makeJsonResponse({ ok: true });
+      });
+
+      const initP = push.initPushNotifications('alice-key', 'https://native.example', 'user-alice');
+      await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+      pushListeners.registration?.({ value: 'apns-403-tok' });
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      await initP;
+      await registry.waitForInFlightPushRegistrations();
+
+      expect(push403Count).toBe(1);
+      expect(la403Count).toBe(1);
+
+      // Both confirmed buckets AND both pending history unregisters MUST still exist!
+      const pushBuckets = await registry.getRegisteredPushTargetsWithStatus(
+        'https://native.example',
+        'user-alice',
+        { includePending: false },
+      );
+      const laBuckets = await registry.getRegisteredLiveActivityTargetsWithStatus(
+        'https://native.example',
+        'user-alice',
+        { includePending: false },
+      );
+      expect(pushBuckets.targets.some((t) => t.token === 'apns-403-tok' && t.confirmed === true)).toBe(true);
+      expect(laBuckets.targets.some((t) => t.token === updateTok && t.confirmed === true)).toBe(true);
+
+      const pendingAfter403 = await registry.getPendingPushUnregisters('https://native.example');
+      expect(pendingAfter403).toHaveLength(2);
+
+      // Verify both pending items can still actually unregister cleanly!
+      await coldSwitch.drainPendingHistoryTargetsForTests('https://native.example');
+      expect(pushUnregCalls).toBe(1);
+      expect(laUnregCalls).toBe(1);
+      expect(await registry.getPendingPushUnregisters('https://native.example')).toEqual([]);
+    } finally {
+      hasProSpy.mockRestore();
+      getLaSpy.mockRestore();
+      subLaSpy.mockRestore();
+    }
   }, 15_000);
 });

@@ -17,6 +17,8 @@ import {
 } from './biometric-auth-v3.js';
 
 export {
+  attachPendingAccountCleanupSnapshots,
+  beginPendingAccountCleanupWithSnapshots,
   captureSavedAccountSnapshots,
   clearActiveAccountSession,
   clearAllSavedAccounts,
@@ -30,6 +32,7 @@ export {
   preparePendingAccountCleanup,
   removeSavedAccount,
   removeSavedAccountIfSnapshotMatches,
+  reservePendingAccountCleanup,
   resetPendingAccountCleanupsForTests,
   runWithServerAuthStorageLock,
   schedulePendingAccountCleanupRetry,

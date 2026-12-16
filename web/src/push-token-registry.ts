@@ -21,6 +21,7 @@ export interface RegisteredPushTarget {
   userId?: string | null;
   generation: number;
   confirmed?: boolean;
+  lastConfirmedSeq?: number;
   lastConfirmedGeneration?: number;
   lastConfirmedAt?: number;
   unregisterToken?: string | null;
@@ -29,6 +30,7 @@ export interface RegisteredPushTarget {
   keyRevoked?: boolean;
   cleanupKind?: 'logout_revoke' | 'history';
   registrationGeneration?: number;
+  registrationConfirmedSeq?: number;
   supersedeHistory?: boolean;
   updatedAt?: number;
 }
@@ -48,6 +50,7 @@ export interface PendingPushUnregister {
   targetKind?: 'push' | 'live_activity';
   cleanupKind?: 'logout_revoke' | 'history';
   registrationGeneration?: number;
+  registrationConfirmedSeq?: number;
   liveActivityTokenKind?: LiveActivityTokenKind;
   bundleId?: string | null;
   token: string;
@@ -70,6 +73,7 @@ interface PersistedPushTarget {
   generation?: number;
   updatedAt: number;
   confirmed?: boolean;
+  lastConfirmedSeq?: number;
   lastConfirmedGeneration?: number;
   lastConfirmedAt?: number;
   unregisterToken?: string | null;
@@ -84,12 +88,14 @@ export interface RegisteredLiveActivityTarget {
   userId?: string | null;
   generation: number;
   confirmed?: boolean;
+  lastConfirmedSeq?: number;
   lastConfirmedGeneration?: number;
   lastConfirmedAt?: number;
   registerUnsettled?: boolean;
   unsettledRegisterOpIds?: string[];
   cleanupKind?: 'logout_revoke' | 'history';
   registrationGeneration?: number;
+  registrationConfirmedSeq?: number;
   supersedeHistory?: boolean;
   updatedAt?: number;
 }
@@ -99,16 +105,86 @@ const LIVE_ACTIVITY_TARGET_STORAGE_PREFIX = 'deck_live_activity_target_v1:';
 const PUSH_USERS_INDEX_PREFIX = 'deck_push_users_v1:';
 const PENDING_PUSH_UNREGISTER_PREFIX = 'deck_push_pending_unregister_v1:';
 const PENDING_HISTORY_RESCAN_PREFIX = 'deck_push_history_rescan_v1:';
+const PUSH_CONFIRM_SEQ_V1_PREFIX = 'deck_push_confirm_seq_v1:';
 const UNKNOWN_USER_BUCKET = '__active__';
 
 const inMemoryTargets = new Map<string, RegisteredPushTarget>();
 const inMemoryLiveActivityTargets = new Map<string, RegisteredLiveActivityTarget>();
 const inMemoryPendingUnregisters = new Map<string, PendingPushUnregister[]>();
 const inMemoryPendingHistoryRescans = new Map<string, PendingHistoryBucketRescan[]>();
+const lastPushConfirmCursorByServer = new Map<string, { seq: number; ts: number }>();
 const inFlightPushRegisters = new Set<Promise<void>>();
 const storageQueues = new Map<string, Promise<unknown>>();
 const targetOperationQueues = new Map<string, Promise<unknown>>();
 let lastMonotonicRegistryAt = 0;
+
+function pushConfirmCursorKey(serverUrl: string): string | null {
+  const normalized = normalizeCredentialServerUrl(serverUrl);
+  if (!normalized) return null;
+  return scopedCredentialKey(PUSH_CONFIRM_SEQ_V1_PREFIX, normalized);
+}
+
+async function readPushConfirmCursor(normalized: string): Promise<{ seq: number; ts: number }> {
+  const mem = lastPushConfirmCursorByServer.get(normalized) ?? { seq: 0, ts: 0 };
+  const key = pushConfirmCursorKey(normalized);
+  if (!key) return mem;
+  try {
+    const rawRes = await readStoredValueWithStatus(key);
+    if (rawRes.status === 'ok' && rawRes.value) {
+      const parsed = JSON.parse(rawRes.value) as Partial<{ seq: number; ts: number }> | null;
+      const storedSeq = typeof parsed?.seq === 'number' && Number.isFinite(parsed.seq) ? parsed.seq : 0;
+      const storedTs = typeof parsed?.ts === 'number' && Number.isFinite(parsed.ts) ? parsed.ts : 0;
+      const merged = {
+        seq: Math.max(mem.seq, storedSeq),
+        ts: Math.max(mem.ts, storedTs),
+      };
+      lastPushConfirmCursorByServer.set(normalized, merged);
+      return merged;
+    }
+  } catch {
+    // Ignore storage read failure
+  }
+  return mem;
+}
+
+async function allocatePushConfirmCursor(
+  normalized: string,
+  extraSeqFloor = 0,
+  extraTsFloor = 0,
+): Promise<{ seq: number; ts: number }> {
+  return enqueueStorageOp(`confirm-cursor:${normalized}`, async () => {
+    const cur = await readPushConfirmCursor(normalized);
+    const nextCursor = {
+      seq: Math.max(cur.seq, extraSeqFloor) + 1,
+      ts: nextPushRegistryTimestamp(Math.max(cur.ts, extraTsFloor)),
+    };
+    lastPushConfirmCursorByServer.set(normalized, nextCursor);
+    const key = pushConfirmCursorKey(normalized);
+    if (key) {
+      await writeStoredValue(key, JSON.stringify(nextCursor)).catch(() => {});
+    }
+    return nextCursor;
+  });
+}
+
+async function advancePushRegistryEventCursor(
+  normalized: string,
+  extraTsFloor = 0,
+): Promise<{ seq: number; ts: number }> {
+  return enqueueStorageOp(`confirm-cursor:${normalized}`, async () => {
+    const cur = await readPushConfirmCursor(normalized);
+    const nextCursor = {
+      seq: cur.seq,
+      ts: nextPushRegistryTimestamp(Math.max(cur.ts, extraTsFloor)),
+    };
+    lastPushConfirmCursorByServer.set(normalized, nextCursor);
+    const key = pushConfirmCursorKey(normalized);
+    if (key) {
+      await writeStoredValue(key, JSON.stringify(nextCursor)).catch(() => {});
+    }
+    return nextCursor;
+  });
+}
 
 export function reservePushRegistryCutoffTimestamp(): number {
   lastMonotonicRegistryAt = Math.max(Date.now(), lastMonotonicRegistryAt + 1);
@@ -489,6 +565,7 @@ export async function recordPendingPushUnregister(input: {
   targetKind?: 'push' | 'live_activity';
   cleanupKind?: 'logout_revoke' | 'history';
   registrationGeneration?: number;
+  registrationConfirmedSeq?: number;
   liveActivityTokenKind?: LiveActivityTokenKind;
   bundleId?: string | null;
   serverUrl: string;
@@ -516,10 +593,12 @@ export async function recordPendingPushUnregister(input: {
     if (!input.token && (!cleanKeyId || input.keyRevoked === true)) return;
   }
 
+  const eventCursor = await advancePushRegistryEventCursor(normalized);
   const entry: PendingPushUnregister = {
     ...(input.targetKind ? { targetKind: input.targetKind } : {}),
     cleanupKind: resolvedCleanupKind,
     ...(typeof input.registrationGeneration === 'number' ? { registrationGeneration: input.registrationGeneration } : {}),
+    ...(typeof input.registrationConfirmedSeq === 'number' ? { registrationConfirmedSeq: input.registrationConfirmedSeq } : {}),
     ...(input.liveActivityTokenKind ? { liveActivityTokenKind: input.liveActivityTokenKind } : {}),
     ...(input.bundleId !== undefined ? { bundleId: input.bundleId } : {}),
     token: input.token,
@@ -531,7 +610,7 @@ export async function recordPendingPushUnregister(input: {
     revokeKeyId: cleanKeyId,
     pushUnregistered: input.pushUnregistered === true || !input.token,
     keyRevoked: typeof input.keyRevoked === 'boolean' ? input.keyRevoked : !cleanKeyId,
-    updatedAt: nextPushRegistryTimestamp(),
+    updatedAt: eventCursor.ts,
   };
   if (entry.pushUnregistered && entry.keyRevoked) return;
 
@@ -600,6 +679,7 @@ async function getPendingPushUnregistersStatus(
               ...(rec.targetKind === 'live_activity' ? { targetKind: 'live_activity' as const } : {}),
               cleanupKind: rec.cleanupKind === 'history' && !revokeKeyId ? 'history' : 'logout_revoke',
               ...(typeof rec.registrationGeneration === 'number' ? { registrationGeneration: rec.registrationGeneration } : {}),
+              ...(typeof rec.registrationConfirmedSeq === 'number' ? { registrationConfirmedSeq: rec.registrationConfirmedSeq } : {}),
               ...(rec.liveActivityTokenKind === 'update' || rec.liveActivityTokenKind === 'push_to_start'
                 ? { liveActivityTokenKind: rec.liveActivityTokenKind }
                 : {}),
@@ -645,7 +725,7 @@ export async function markPendingPushUnregistered(
   serverUrl: string,
   userId?: string | null,
   token?: string,
-  options?: { maxGeneration?: number; recordedBeforeAt?: number; targetKind?: 'push' | 'live_activity' },
+  options?: { maxGeneration?: number; maxConfirmedSeq?: number; recordedBeforeAt?: number; targetKind?: 'push' | 'live_activity' },
 ): Promise<void> {
   const normalized = normalizeCredentialServerUrl(serverUrl) ?? serverUrl.replace(/\/+$/, '');
   const cleanUserId = typeof userId === 'string' && userId.trim() ? userId.trim() : null;
@@ -739,7 +819,7 @@ export async function clearPendingPushUnregister(
   userId?: string | null,
   token?: string,
   targetKind: 'push' | 'live_activity' = 'push',
-  options?: { cleanupKind?: 'history' | 'logout_revoke'; maxGeneration?: number; recordedBeforeAt?: number },
+  options?: { cleanupKind?: 'history' | 'logout_revoke'; maxGeneration?: number; maxConfirmedSeq?: number; recordedBeforeAt?: number },
 ): Promise<void> {
   const normalized = normalizeCredentialServerUrl(serverUrl) ?? serverUrl.replace(/\/+$/, '');
   const cleanUserId = typeof userId === 'string' && userId.trim() ? userId.trim() : null;
@@ -753,6 +833,13 @@ export async function clearPendingPushUnregister(
         const userMatch = !cleanUserId || item.userId === cleanUserId;
         const tokenMatch = !token || item.token === token;
         if (!(userMatch && tokenMatch)) return true;
+        if (
+          options?.maxConfirmedSeq !== undefined
+          && typeof item.registrationConfirmedSeq === 'number'
+          && item.registrationConfirmedSeq > options.maxConfirmedSeq
+        ) {
+          return true;
+        }
         if (
           options?.maxGeneration !== undefined
           && typeof item.registrationGeneration === 'number'
@@ -801,16 +888,28 @@ export async function waitForInFlightPushRegistrations(timeoutMs = 2_500): Promi
   await raceWithTimeout(drain(), timeoutMs, () => undefined);
 }
 
+interface ResolvedConfirmedProgress {
+  seq?: number;
+  gen?: number;
+  at?: number;
+}
+
 function resolveConfirmedProgress(prev: {
   generation?: number;
   updatedAt?: number;
   confirmed?: boolean;
+  lastConfirmedSeq?: number;
   lastConfirmedGeneration?: number;
   lastConfirmedAt?: number;
-} | undefined): { gen?: number; at?: number } {
+} | undefined): ResolvedConfirmedProgress {
   if (!prev) return {};
-  if (typeof prev.lastConfirmedGeneration === 'number' || typeof prev.lastConfirmedAt === 'number') {
+  if (
+    typeof prev.lastConfirmedSeq === 'number'
+    || typeof prev.lastConfirmedGeneration === 'number'
+    || typeof prev.lastConfirmedAt === 'number'
+  ) {
     return {
+      ...(typeof prev.lastConfirmedSeq === 'number' ? { seq: prev.lastConfirmedSeq } : {}),
       ...(typeof prev.lastConfirmedGeneration === 'number' ? { gen: prev.lastConfirmedGeneration } : {}),
       ...(typeof prev.lastConfirmedAt === 'number' ? { at: prev.lastConfirmedAt } : {}),
     };
@@ -824,6 +923,42 @@ function resolveConfirmedProgress(prev: {
   return {};
 }
 
+function pickNewerConfirmedProgress(
+  a: ResolvedConfirmedProgress,
+  b: ResolvedConfirmedProgress,
+): ResolvedConfirmedProgress {
+  if (a.seq !== undefined || b.seq !== undefined) {
+    if ((a.seq ?? -1) !== (b.seq ?? -1)) {
+      return (a.seq ?? -1) > (b.seq ?? -1) ? a : b;
+    }
+  }
+  if (a.at !== undefined || b.at !== undefined) {
+    if ((a.at ?? -1) !== (b.at ?? -1)) {
+      return (a.at ?? -1) > (b.at ?? -1) ? a : b;
+    }
+  }
+  return (a.gen ?? -1) >= (b.gen ?? -1) ? a : b;
+}
+
+function isHistorySupersededByConfirmedBucket(
+  bucketConf: ResolvedConfirmedProgress,
+  pending: { registrationConfirmedSeq?: number; registrationGeneration?: number; updatedAt?: number },
+): boolean {
+  if (bucketConf.seq !== undefined && pending.registrationConfirmedSeq !== undefined) {
+    return bucketConf.seq > pending.registrationConfirmedSeq;
+  }
+  if (
+    bucketConf.gen !== undefined
+    && pending.registrationGeneration !== undefined
+    && bucketConf.gen > pending.registrationGeneration
+  ) {
+    return true;
+  }
+  return bucketConf.at !== undefined
+    && pending.updatedAt !== undefined
+    && bucketConf.at > pending.updatedAt;
+}
+
 export async function recordRegisteredPushTarget(target: RegisteredPushTarget): Promise<void> {
   const normalized = normalizeCredentialServerUrl(target.serverUrl) ?? target.serverUrl.replace(/\/+$/, '');
   const cleanUserId = typeof target.userId === 'string' && target.userId.trim() ? target.userId.trim() : null;
@@ -831,8 +966,7 @@ export async function recordRegisteredPushTarget(target: RegisteredPushTarget): 
   const isNowConfirmed = target.confirmed !== false;
   let confirmed = isNowConfirmed;
   let prevUpdatedAt = 0;
-  let prevConfirmedGen: number | undefined;
-  let prevConfirmedAt: number | undefined;
+  let prevConf: ResolvedConfirmedProgress = {};
   let preservedUnregisterToken = typeof target.unregisterToken === 'string' && target.unregisterToken.trim()
     ? target.unregisterToken.trim()
     : null;
@@ -840,12 +974,10 @@ export async function recordRegisteredPushTarget(target: RegisteredPushTarget): 
     const existingMem = inMemoryTargets.get(bucketKey);
     if (existingMem && existingMem.token === target.token) {
       prevUpdatedAt = Math.max(prevUpdatedAt, existingMem.updatedAt ?? 0);
-      const prevConf = resolveConfirmedProgress({
+      prevConf = resolveConfirmedProgress({
         ...existingMem,
         confirmed: existingMem.confirmed !== false,
       });
-      prevConfirmedGen = prevConf.gen;
-      prevConfirmedAt = prevConf.at;
       if (!isNowConfirmed && existingMem.confirmed !== false) {
         confirmed = true;
       }
@@ -859,12 +991,10 @@ export async function recordRegisteredPushTarget(target: RegisteredPushTarget): 
           const parsed = JSON.parse(rawRes.value) as Partial<PersistedPushTarget> | null;
           if (parsed?.token === target.token) {
             prevUpdatedAt = Math.max(prevUpdatedAt, typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0);
-            const prevConf = resolveConfirmedProgress({
+            prevConf = resolveConfirmedProgress({
               ...parsed,
               confirmed: parsed.confirmed !== false,
             });
-            prevConfirmedGen = prevConf.gen;
-            prevConfirmedAt = prevConf.at;
             if (!isNowConfirmed && parsed.confirmed !== false) {
               confirmed = true;
             }
@@ -878,18 +1008,19 @@ export async function recordRegisteredPushTarget(target: RegisteredPushTarget): 
       }
     }
   }
-  const monotonicUpdatedAt = nextPushRegistryTimestamp(prevUpdatedAt);
-  const lastConfirmedGeneration = isNowConfirmed
-    ? Math.max(prevConfirmedGen ?? 0, target.generation)
-    : prevConfirmedGen;
-  const lastConfirmedAt = isNowConfirmed
-    ? Math.max(prevConfirmedAt ?? 0, monotonicUpdatedAt)
-    : prevConfirmedAt;
+  const confirmCursor = isNowConfirmed
+    ? await allocatePushConfirmCursor(normalized, prevConf.seq ?? 0, prevUpdatedAt)
+    : null;
+  const monotonicUpdatedAt = confirmCursor?.ts ?? nextPushRegistryTimestamp(prevUpdatedAt);
+  const lastConfirmedSeq = isNowConfirmed ? confirmCursor!.seq : prevConf.seq;
+  const lastConfirmedGeneration = isNowConfirmed ? target.generation : prevConf.gen;
+  const lastConfirmedAt = isNowConfirmed ? confirmCursor!.ts : prevConf.at;
   const entry: RegisteredPushTarget = {
     ...target,
     serverUrl: normalized,
     userId: cleanUserId,
     confirmed,
+    ...(lastConfirmedSeq !== undefined ? { lastConfirmedSeq } : {}),
     ...(lastConfirmedGeneration !== undefined ? { lastConfirmedGeneration } : {}),
     ...(lastConfirmedAt !== undefined ? { lastConfirmedAt } : {}),
     unregisterToken: preservedUnregisterToken,
@@ -905,6 +1036,7 @@ export async function recordRegisteredPushTarget(target: RegisteredPushTarget): 
       generation: entry.generation,
       updatedAt: monotonicUpdatedAt,
       confirmed,
+      ...(lastConfirmedSeq !== undefined ? { lastConfirmedSeq } : {}),
       ...(lastConfirmedGeneration !== undefined ? { lastConfirmedGeneration } : {}),
       ...(lastConfirmedAt !== undefined ? { lastConfirmedAt } : {}),
       ...(preservedUnregisterToken ? { unregisterToken: preservedUnregisterToken } : {}),
@@ -986,6 +1118,7 @@ export async function getRegisteredPushTargetsWithStatus(
           userId: parsedUserId ?? cleanUserId,
           generation: typeof parsed.generation === 'number' ? parsed.generation : 0,
           confirmed: parsed.confirmed !== false,
+          ...(typeof parsed.lastConfirmedSeq === 'number' ? { lastConfirmedSeq: parsed.lastConfirmedSeq } : {}),
           ...(typeof parsed.lastConfirmedGeneration === 'number' ? { lastConfirmedGeneration: parsed.lastConfirmedGeneration } : {}),
           ...(typeof parsed.lastConfirmedAt === 'number' ? { lastConfirmedAt: parsed.lastConfirmedAt } : {}),
           unregisterToken: typeof parsed.unregisterToken === 'string' ? parsed.unregisterToken : null,
@@ -1018,11 +1151,7 @@ export async function getRegisteredPushTargetsWithStatus(
           && bucketEntry.cleanupKind !== 'history'
           && bucketEntry.pushUnregistered !== true
           && bucketEntry.confirmed === true
-          && (bucketConf.gen !== undefined || bucketConf.at !== undefined)
-          && (
-            (bucketConf.gen ?? -1) > (pending.registrationGeneration ?? 0)
-            || (bucketConf.at ?? -1) > pending.updatedAt
-          )
+          && isHistorySupersededByConfirmedBucket(bucketConf, pending)
         ) {
           // A newer confirmed registration on this same (server, user, token) superseded the stale history retry.
           continue;
@@ -1044,6 +1173,7 @@ export async function getRegisteredPushTargetsWithStatus(
           keyRevoked: pending.keyRevoked,
           ...(pending.cleanupKind ? { cleanupKind: pending.cleanupKind } : {}),
           ...(typeof pending.registrationGeneration === 'number' ? { registrationGeneration: pending.registrationGeneration } : {}),
+          ...(typeof pending.registrationConfirmedSeq === 'number' ? { registrationConfirmedSeq: pending.registrationConfirmedSeq } : {}),
           updatedAt: pending.updatedAt,
         });
       }
@@ -1056,20 +1186,23 @@ export async function getRegisteredPushTargetsWithStatus(
 export async function getRegisteredPushTargets(
   serverUrl?: string | null,
   userId?: string | null,
+  options?: { includePending?: boolean },
 ): Promise<RegisteredPushTarget[]> {
-  return (await getRegisteredPushTargetsWithStatus(serverUrl, userId)).targets;
+  return (await getRegisteredPushTargetsWithStatus(serverUrl, userId, options)).targets;
 }
 
 async function removeRegisteredTargetBuckets(
   normalized: string,
   cleanUserId: string | null,
   token?: string,
-  guard?: { maxGeneration?: number; recordedBeforeAt?: number },
+  guard?: { maxGeneration?: number; maxConfirmedSeq?: number; recordedBeforeAt?: number; requireUnconfirmed?: boolean },
 ): Promise<void> {
   for (const [key, item] of [...inMemoryTargets.entries()]) {
     if (item.serverUrl !== normalized) continue;
     if (cleanUserId && item.userId && item.userId !== cleanUserId) continue;
     if (token && item.token !== token) continue;
+    if (guard?.requireUnconfirmed && item.confirmed === true) continue;
+    if (guard?.maxConfirmedSeq !== undefined && item.lastConfirmedSeq !== undefined && item.lastConfirmedSeq > guard.maxConfirmedSeq) continue;
     if (guard?.maxGeneration !== undefined && item.generation > guard.maxGeneration) continue;
     inMemoryTargets.delete(key);
   }
@@ -1078,7 +1211,13 @@ async function removeRegisteredTargetBuckets(
   let sawUnavailable = false;
   const specific = targetBucketKey(normalized, cleanUserId);
   if (specific) {
-    if (guard?.recordedBeforeAt !== undefined || guard?.maxGeneration !== undefined || token) {
+    if (
+      guard?.recordedBeforeAt !== undefined
+      || guard?.maxGeneration !== undefined
+      || guard?.maxConfirmedSeq !== undefined
+      || guard?.requireUnconfirmed
+      || token
+    ) {
       try {
         const rawRes = await readStoredValueWithStatus(specific);
         if (rawRes.status === 'unavailable') {
@@ -1086,9 +1225,11 @@ async function removeRegisteredTargetBuckets(
         } else if (rawRes.value) {
           const parsed = JSON.parse(rawRes.value) as Partial<PersistedPushTarget> | null;
           const tokenMatches = !token || parsed?.token === token;
+          const unconfirmedOk = !guard?.requireUnconfirmed || parsed?.confirmed === false;
+          const notNewerSeq = guard?.maxConfirmedSeq === undefined || typeof parsed?.lastConfirmedSeq !== 'number' || parsed.lastConfirmedSeq <= guard.maxConfirmedSeq;
           const notNewerTime = guard?.recordedBeforeAt === undefined || typeof parsed?.updatedAt !== 'number' || parsed.updatedAt <= guard.recordedBeforeAt;
           const notNewerGen = guard?.maxGeneration === undefined || typeof parsed?.generation !== 'number' || parsed.generation <= guard.maxGeneration;
-          if (tokenMatches && notNewerTime && notNewerGen) keysToClear.add(specific);
+          if (tokenMatches && unconfirmedOk && notNewerSeq && notNewerTime && notNewerGen) keysToClear.add(specific);
         }
       } catch {
         // Ignore parse error; do not remove unreadable storage blindly
@@ -1106,9 +1247,11 @@ async function removeRegisteredTargetBuckets(
       } else if (rawRes.value) {
         const parsed = JSON.parse(rawRes.value) as Partial<PersistedPushTarget> | null;
         const matchesUser = !cleanUserId || !parsed?.userId || parsed.userId === cleanUserId;
+        const unconfirmedOk = !guard?.requireUnconfirmed || parsed?.confirmed === false;
+        const notNewerSeq = guard?.maxConfirmedSeq === undefined || typeof parsed?.lastConfirmedSeq !== 'number' || parsed.lastConfirmedSeq <= guard.maxConfirmedSeq;
         const notNewerTime = guard?.recordedBeforeAt === undefined || typeof parsed?.updatedAt !== 'number' || parsed.updatedAt <= guard.recordedBeforeAt;
         const notNewerGen = guard?.maxGeneration === undefined || typeof parsed?.generation !== 'number' || parsed.generation <= guard.maxGeneration;
-        if (matchesUser && (!token || parsed?.token === token) && notNewerTime && notNewerGen) {
+        if (matchesUser && (!token || parsed?.token === token) && unconfirmedOk && notNewerSeq && notNewerTime && notNewerGen) {
           keysToClear.add(unknownBucket);
         }
       }
@@ -1132,12 +1275,20 @@ export async function clearRegisteredPushTarget(
   serverUrl: string,
   userId?: string | null,
   token?: string,
-  guard?: { maxGeneration?: number; recordedBeforeAt?: number },
+  guard?: {
+    maxGeneration?: number;
+    maxConfirmedSeq?: number;
+    recordedBeforeAt?: number;
+    clearPending?: boolean;
+    requireUnconfirmed?: boolean;
+  },
 ): Promise<void> {
   const normalized = normalizeCredentialServerUrl(serverUrl) ?? serverUrl.replace(/\/+$/, '');
   const cleanUserId = typeof userId === 'string' && userId.trim() ? userId.trim() : null;
   await removeRegisteredTargetBuckets(normalized, cleanUserId, token, guard);
-  await clearPendingPushUnregister(normalized, cleanUserId, token);
+  if (guard?.clearPending !== false) {
+    await clearPendingPushUnregister(normalized, cleanUserId, token, 'push', guard);
+  }
 }
 
 function liveActivityBucketKey(serverUrl: string, userId?: string | null): string | null {
@@ -1246,14 +1397,10 @@ async function mutateLiveActivityTarget(
     const resolvedConfirmed = isNowConfirmed
       ? true
       : (prevConfirmed ? true : (target.confirmed ?? prevStored?.confirmed ?? prevMem?.confirmed));
-    const prevMemConf = resolveConfirmedProgress(prevMem);
-    const prevStoredConf = resolveConfirmedProgress(prevStored);
-    const prevConfirmedGen = (prevMemConf.gen !== undefined || prevStoredConf.gen !== undefined)
-      ? Math.max(prevMemConf.gen ?? 0, prevStoredConf.gen ?? 0)
-      : undefined;
-    const prevConfirmedAt = (prevMemConf.at !== undefined || prevStoredConf.at !== undefined)
-      ? Math.max(prevMemConf.at ?? 0, prevStoredConf.at ?? 0)
-      : undefined;
+    const prevConf = pickNewerConfirmedProgress(
+      resolveConfirmedProgress(prevMem),
+      resolveConfirmedProgress(prevStored),
+    );
     const legacyUnsettled = (prevStored?.registerUnsettled === true || prevMem?.registerUnsettled === true)
       && baseOpIds.length === 0
       && !mutation?.removeOpId;
@@ -1261,16 +1408,14 @@ async function mutateLiveActivityTarget(
       || (mutation?.addOpId ? true : (target.registerUnsettled === true || legacyUnsettled));
     const resolvedApiKey = target.apiKey !== undefined ? target.apiKey : prevMem?.apiKey;
 
-    const monotonicUpdatedAt = nextPushRegistryTimestamp(Math.max(
-      prevMem?.updatedAt ?? 0,
-      prevStored?.updatedAt ?? 0,
-    ));
-    const lastConfirmedGeneration = isNowConfirmed
-      ? Math.max(prevConfirmedGen ?? 0, target.generation)
-      : prevConfirmedGen;
-    const lastConfirmedAt = isNowConfirmed
-      ? Math.max(prevConfirmedAt ?? 0, monotonicUpdatedAt)
-      : prevConfirmedAt;
+    const prevMaxTs = Math.max(prevMem?.updatedAt ?? 0, prevStored?.updatedAt ?? 0);
+    const confirmCursor = isNowConfirmed
+      ? await allocatePushConfirmCursor(normalized, prevConf.seq ?? 0, prevMaxTs)
+      : null;
+    const monotonicUpdatedAt = confirmCursor?.ts ?? nextPushRegistryTimestamp(prevMaxTs);
+    const lastConfirmedSeq = isNowConfirmed ? confirmCursor!.seq : prevConf.seq;
+    const lastConfirmedGeneration = isNowConfirmed ? target.generation : prevConf.gen;
+    const lastConfirmedAt = isNowConfirmed ? confirmCursor!.ts : prevConf.at;
     const mergedMem: RegisteredLiveActivityTarget = {
       ...target,
       serverUrl: normalized,
@@ -1278,6 +1423,7 @@ async function mutateLiveActivityTarget(
       updatedAt: monotonicUpdatedAt,
       ...(resolvedApiKey !== undefined ? { apiKey: resolvedApiKey } : {}),
       ...(resolvedConfirmed !== undefined ? { confirmed: resolvedConfirmed } : {}),
+      ...(lastConfirmedSeq !== undefined ? { lastConfirmedSeq } : {}),
       ...(lastConfirmedGeneration !== undefined ? { lastConfirmedGeneration } : {}),
       ...(lastConfirmedAt !== undefined ? { lastConfirmedAt } : {}),
       ...(resolvedUnsettled ? { registerUnsettled: true } : { registerUnsettled: false }),
@@ -1296,6 +1442,7 @@ async function mutateLiveActivityTarget(
           generation: target.generation,
           updatedAt: monotonicUpdatedAt,
           ...(resolvedConfirmed !== undefined ? { confirmed: resolvedConfirmed } : {}),
+          ...(lastConfirmedSeq !== undefined ? { lastConfirmedSeq } : {}),
           ...(lastConfirmedGeneration !== undefined ? { lastConfirmedGeneration } : {}),
           ...(lastConfirmedAt !== undefined ? { lastConfirmedAt } : {}),
           ...(resolvedUnsettled ? { registerUnsettled: true } : {}),
@@ -1388,27 +1535,21 @@ export async function markLiveActivityRegisterAttemptSettled(options: {
     const nextConfirmed = options.confirmed === true
       ? true
       : (prevConfirmed ? true : (prevStored?.confirmed ?? prevMem?.confirmed ?? options.confirmed));
-    const prevMemConf = resolveConfirmedProgress(prevMem);
-    const prevStoredConf = resolveConfirmedProgress(prevStored);
-    const prevConfirmedGen = (prevMemConf.gen !== undefined || prevStoredConf.gen !== undefined)
-      ? Math.max(prevMemConf.gen ?? 0, prevStoredConf.gen ?? 0)
-      : undefined;
-    const prevConfirmedAt = (prevMemConf.at !== undefined || prevStoredConf.at !== undefined)
-      ? Math.max(prevMemConf.at ?? 0, prevStoredConf.at ?? 0)
-      : undefined;
+    const prevConf = pickNewerConfirmedProgress(
+      resolveConfirmedProgress(prevMem),
+      resolveConfirmedProgress(prevStored),
+    );
     const nextUnsettled = nextOpIds.length > 0;
     const baseRec = prevMem ?? (prevStored as RegisteredLiveActivityTarget);
 
-    const monotonicUpdatedAt = nextPushRegistryTimestamp(Math.max(
-      prevMem?.updatedAt ?? 0,
-      prevStored?.updatedAt ?? 0,
-    ));
-    const lastConfirmedGeneration = options.confirmed === true
-      ? Math.max(prevConfirmedGen ?? 0, baseRec.generation ?? 0)
-      : prevConfirmedGen;
-    const lastConfirmedAt = options.confirmed === true
-      ? Math.max(prevConfirmedAt ?? 0, monotonicUpdatedAt)
-      : prevConfirmedAt;
+    const prevMaxTs = Math.max(prevMem?.updatedAt ?? 0, prevStored?.updatedAt ?? 0);
+    const confirmCursor = options.confirmed === true
+      ? await allocatePushConfirmCursor(normalized, prevConf.seq ?? 0, prevMaxTs)
+      : null;
+    const monotonicUpdatedAt = confirmCursor?.ts ?? nextPushRegistryTimestamp(prevMaxTs);
+    const lastConfirmedSeq = options.confirmed === true ? confirmCursor!.seq : prevConf.seq;
+    const lastConfirmedGeneration = options.confirmed === true ? (baseRec.generation ?? 0) : prevConf.gen;
+    const lastConfirmedAt = options.confirmed === true ? confirmCursor!.ts : prevConf.at;
     if (prevMem || baseRec) {
       inMemoryLiveActivityTargets.set(memKey, {
         token: options.token,
@@ -1420,6 +1561,7 @@ export async function markLiveActivityRegisterAttemptSettled(options: {
         generation: baseRec.generation ?? 0,
         updatedAt: monotonicUpdatedAt,
         ...(nextConfirmed !== undefined ? { confirmed: nextConfirmed } : {}),
+        ...(lastConfirmedSeq !== undefined ? { lastConfirmedSeq } : {}),
         ...(lastConfirmedGeneration !== undefined ? { lastConfirmedGeneration } : {}),
         ...(lastConfirmedAt !== undefined ? { lastConfirmedAt } : {}),
         ...(nextUnsettled ? { registerUnsettled: true } : { registerUnsettled: false }),
@@ -1438,6 +1580,7 @@ export async function markLiveActivityRegisterAttemptSettled(options: {
           generation: prevStored?.generation ?? prevMem?.generation ?? 0,
           updatedAt: monotonicUpdatedAt,
           ...(nextConfirmed !== undefined ? { confirmed: nextConfirmed } : {}),
+          ...(lastConfirmedSeq !== undefined ? { lastConfirmedSeq } : {}),
           ...(lastConfirmedGeneration !== undefined ? { lastConfirmedGeneration } : {}),
           ...(lastConfirmedAt !== undefined ? { lastConfirmedAt } : {}),
           ...(nextUnsettled ? { registerUnsettled: true } : {}),
@@ -1613,14 +1756,10 @@ export async function getRegisteredLiveActivityTargetsWithStatus(
             existing?.updatedAt ?? 0,
             typeof rec.updatedAt === 'number' ? rec.updatedAt : 0,
           );
-          const existingConf = resolveConfirmedProgress(existing);
-          const recConf = resolveConfirmedProgress(rec);
-          const mergedConfirmedGen = (existingConf.gen !== undefined || recConf.gen !== undefined)
-            ? Math.max(existingConf.gen ?? 0, recConf.gen ?? 0)
-            : undefined;
-          const mergedConfirmedAt = (existingConf.at !== undefined || recConf.at !== undefined)
-            ? Math.max(existingConf.at ?? 0, recConf.at ?? 0)
-            : undefined;
+          const mergedConf = pickNewerConfirmedProgress(
+            resolveConfirmedProgress(existing),
+            resolveConfirmedProgress(rec),
+          );
           results.set(dedup, {
             token: rec.token,
             tokenKind: existing?.tokenKind ?? rec.tokenKind,
@@ -1631,8 +1770,9 @@ export async function getRegisteredLiveActivityTargetsWithStatus(
             generation: existing?.generation ?? (typeof rec.generation === 'number' ? rec.generation : 0),
             ...(mergedUpdatedAt > 0 ? { updatedAt: mergedUpdatedAt } : {}),
             ...(mergedConfirmed !== undefined ? { confirmed: mergedConfirmed } : {}),
-            ...(mergedConfirmedGen !== undefined ? { lastConfirmedGeneration: mergedConfirmedGen } : {}),
-            ...(mergedConfirmedAt !== undefined ? { lastConfirmedAt: mergedConfirmedAt } : {}),
+            ...(mergedConf.seq !== undefined ? { lastConfirmedSeq: mergedConf.seq } : {}),
+            ...(mergedConf.gen !== undefined ? { lastConfirmedGeneration: mergedConf.gen } : {}),
+            ...(mergedConf.at !== undefined ? { lastConfirmedAt: mergedConf.at } : {}),
             ...(mergedUnsettled ? { registerUnsettled: true } : {}),
             ...(mergedOpIds.length > 0 ? { unsettledRegisterOpIds: mergedOpIds } : {}),
           });
@@ -1662,11 +1802,7 @@ export async function getRegisteredLiveActivityTargetsWithStatus(
           && existing
           && existing.cleanupKind !== 'history'
           && existing.confirmed === true
-          && (existingConf.gen !== undefined || existingConf.at !== undefined)
-          && (
-            (existingConf.gen ?? -1) > (pending.registrationGeneration ?? 0)
-            || (existingConf.at ?? -1) > pending.updatedAt
-          )
+          && isHistorySupersededByConfirmedBucket(existingConf, pending)
         ) {
           continue;
         }
@@ -1680,8 +1816,10 @@ export async function getRegisteredLiveActivityTargetsWithStatus(
           generation: existing?.generation ?? pending.registrationGeneration ?? 0,
           ...(pending.cleanupKind ? { cleanupKind: pending.cleanupKind } : {}),
           ...(typeof pending.registrationGeneration === 'number' ? { registrationGeneration: pending.registrationGeneration } : {}),
+          ...(typeof pending.registrationConfirmedSeq === 'number' ? { registrationConfirmedSeq: pending.registrationConfirmedSeq } : {}),
           updatedAt: pending.updatedAt,
           ...(existing?.confirmed !== undefined ? { confirmed: existing.confirmed } : {}),
+          ...(existingConf.seq !== undefined ? { lastConfirmedSeq: existingConf.seq } : {}),
           ...(existingConf.gen !== undefined ? { lastConfirmedGeneration: existingConf.gen } : {}),
           ...(existingConf.at !== undefined ? { lastConfirmedAt: existingConf.at } : {}),
           ...(existing?.registerUnsettled ? { registerUnsettled: true } : {}),
@@ -1697,8 +1835,9 @@ export async function getRegisteredLiveActivityTargetsWithStatus(
 export async function getRegisteredLiveActivityTargets(
   serverUrl?: string | null,
   userId?: string | null,
+  options?: { includePending?: boolean },
 ): Promise<RegisteredLiveActivityTarget[]> {
-  return (await getRegisteredLiveActivityTargetsWithStatus(serverUrl, userId)).targets;
+  return (await getRegisteredLiveActivityTargetsWithStatus(serverUrl, userId, options)).targets;
 }
 
 export async function isHistoryTargetSuperseded(
@@ -1708,14 +1847,18 @@ export async function isHistoryTargetSuperseded(
     userId?: string | null;
     token: string;
     registrationGeneration?: number;
+    registrationConfirmedSeq?: number;
     generation?: number;
     updatedAt?: number;
   },
 ): Promise<boolean> {
   const normalized = normalizeCredentialServerUrl(snapshot.serverUrl) ?? snapshot.serverUrl.replace(/\/+$/, '');
   const cleanUserId = typeof snapshot.userId === 'string' && snapshot.userId.trim() ? snapshot.userId.trim() : null;
-  const snapGen = snapshot.registrationGeneration ?? snapshot.generation ?? 0;
-  const snapAt = snapshot.updatedAt ?? 0;
+  const snapPending = {
+    ...(typeof snapshot.registrationConfirmedSeq === 'number' ? { registrationConfirmedSeq: snapshot.registrationConfirmedSeq } : {}),
+    registrationGeneration: snapshot.registrationGeneration ?? snapshot.generation ?? 0,
+    updatedAt: snapshot.updatedAt ?? 0,
+  };
 
   if (targetKind === 'push') {
     const { targets } = await getRegisteredPushTargetsWithStatus(normalized, cleanUserId, { includePending: false });
@@ -1730,8 +1873,7 @@ export async function isHistoryTargetSuperseded(
       ) {
         return false;
       }
-      const conf = resolveConfirmedProgress(t);
-      return (conf.gen !== undefined && conf.gen > snapGen) || (conf.at !== undefined && conf.at > snapAt);
+      return isHistorySupersededByConfirmedBucket(resolveConfirmedProgress(t), snapPending);
     });
   }
   const { targets } = await getRegisteredLiveActivityTargetsWithStatus(normalized, cleanUserId, { includePending: false });
@@ -1745,8 +1887,7 @@ export async function isHistoryTargetSuperseded(
     ) {
       return false;
     }
-    const conf = resolveConfirmedProgress(t);
-    return (conf.gen !== undefined && conf.gen > snapGen) || (conf.at !== undefined && conf.at > snapAt);
+    return isHistorySupersededByConfirmedBucket(resolveConfirmedProgress(t), snapPending);
   });
 }
 
@@ -1754,7 +1895,13 @@ export async function clearRegisteredLiveActivityTarget(
   serverUrl: string,
   userId?: string | null,
   token?: string,
-  guard?: { maxGeneration?: number; recordedBeforeAt?: number },
+  guard?: {
+    maxGeneration?: number;
+    maxConfirmedSeq?: number;
+    recordedBeforeAt?: number;
+    clearPending?: boolean;
+    requireUnconfirmed?: boolean;
+  },
 ): Promise<void> {
   const normalized = normalizeCredentialServerUrl(serverUrl) ?? serverUrl.replace(/\/+$/, '');
   const cleanUserId = typeof userId === 'string' && userId.trim() ? userId.trim() : null;
@@ -1762,6 +1909,8 @@ export async function clearRegisteredLiveActivityTarget(
     if (item.serverUrl !== normalized) continue;
     if (cleanUserId && item.userId && item.userId !== cleanUserId) continue;
     if (token && item.token !== token) continue;
+    if (guard?.requireUnconfirmed && item.confirmed === true) continue;
+    if (guard?.maxConfirmedSeq !== undefined && item.lastConfirmedSeq !== undefined && item.lastConfirmedSeq > guard.maxConfirmedSeq) continue;
     if (guard?.maxGeneration !== undefined && item.generation > guard.maxGeneration) continue;
     if (guard?.recordedBeforeAt !== undefined && (item.updatedAt ?? 0) > guard.recordedBeforeAt) continue;
     inMemoryLiveActivityTargets.delete(key);
@@ -1786,9 +1935,11 @@ export async function clearRegisteredLiveActivityTarget(
               if (!item || typeof item !== 'object') return false;
               const rec = item as Partial<RegisteredLiveActivityTarget>;
               const matchesUser = !cleanUserId || !rec.userId || rec.userId === cleanUserId;
+              const unconfirmedOk = !guard?.requireUnconfirmed || rec.confirmed === false;
+              const notNewerSeq = guard?.maxConfirmedSeq === undefined || typeof rec.lastConfirmedSeq !== 'number' || rec.lastConfirmedSeq <= guard.maxConfirmedSeq;
               const notNewerGen = guard?.maxGeneration === undefined || typeof rec.generation !== 'number' || rec.generation <= guard.maxGeneration;
               const notNewerTime = guard?.recordedBeforeAt === undefined || typeof rec.updatedAt !== 'number' || rec.updatedAt <= guard.recordedBeforeAt;
-              return !(matchesUser && rec.token === token && notNewerGen && notNewerTime);
+              return !(matchesUser && rec.token === token && unconfirmedOk && notNewerSeq && notNewerGen && notNewerTime);
             })
           : [];
         if (remaining.length === 0) {
@@ -1801,10 +1952,13 @@ export async function clearRegisteredLiveActivityTarget(
       }
     });
   }
-  await clearPendingPushUnregister(normalized, cleanUserId, token, 'live_activity', {
-    maxGeneration: guard?.maxGeneration,
-    recordedBeforeAt: guard?.recordedBeforeAt,
-  });
+  if (guard?.clearPending !== false) {
+    await clearPendingPushUnregister(normalized, cleanUserId, token, 'live_activity', {
+      maxGeneration: guard?.maxGeneration,
+      maxConfirmedSeq: guard?.maxConfirmedSeq,
+      recordedBeforeAt: guard?.recordedBeforeAt,
+    });
+  }
   if (cleanUserId) {
     await removeKnownPushUser(normalized, cleanUserId);
   }
@@ -1815,6 +1969,7 @@ export function resetPushTokenRegistryForTests(): void {
   inMemoryLiveActivityTargets.clear();
   inMemoryPendingUnregisters.clear();
   inMemoryPendingHistoryRescans.clear();
+  lastPushConfirmCursorByServer.clear();
   lastMonotonicRegistryAt = 0;
   storageQueues.clear();
   targetOperationQueues.clear();

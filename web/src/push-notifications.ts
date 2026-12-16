@@ -1074,7 +1074,7 @@ async function registerDeviceToken(
       }
       const activeUserId = await getActiveAccountId(normalizedUrl).catch(() => null);
       if (generation !== undefined && generation !== nativePushGeneration) return;
-      const existingTargets = await getRegisteredPushTargets(normalizedUrl, activeUserId).catch(() => []);
+      const existingTargets = await getRegisteredPushTargets(normalizedUrl, activeUserId, { includePending: false }).catch(() => []);
       if (generation !== undefined && generation !== nativePushGeneration) return;
       const wasConfirmed = existingTargets.some((t) => t.token === token && t.confirmed === true && t.cleanupKind !== 'history');
       await recordRegisteredPushTarget({
@@ -1123,6 +1123,8 @@ async function registerDeviceToken(
         ) {
           await clearRegisteredPushTarget(normalizedUrl, activeUserId, token, {
             maxGeneration: generation ?? nativePushGeneration,
+            clearPending: false,
+            requireUnconfirmed: true,
           });
         }
         return;
@@ -1386,7 +1388,7 @@ async function registerSingleLiveActivityToken(
       if (generation !== nativePushGeneration) return;
       activeUserId = await resolveLiveActivityUserId(normalizedUrl, explicitUserId);
       if (generation !== nativePushGeneration) return;
-      const existingTargets = await getRegisteredLiveActivityTargets(normalizedUrl, activeUserId).catch(() => []);
+      const existingTargets = await getRegisteredLiveActivityTargets(normalizedUrl, activeUserId, { includePending: false }).catch(() => []);
       if (generation !== nativePushGeneration) return;
       const lowerTok = token.toLowerCase();
       wasConfirmed = existingTargets.some((t) =>
@@ -1438,7 +1440,10 @@ async function registerSingleLiveActivityToken(
           opId,
         });
         if (!wasConfirmed && remainingUnsettled === 0) {
-          await clearRegisteredLiveActivityTarget(normalizedUrl, activeUserId, token);
+          await clearRegisteredLiveActivityTarget(normalizedUrl, activeUserId, token, {
+            clearPending: false,
+            requireUnconfirmed: true,
+          });
         }
         return;
       }
@@ -1463,8 +1468,15 @@ async function registerSingleLiveActivityToken(
         });
         // Older servers return 404 (no endpoint); 409 operation_fenced means DELETE fenced this opId.
         // For previously confirmed targets keep target on auth/transient 4xx (e.g. 401/403).
-        if ((!wasConfirmed || res.status === 404 || res.status === 409) && remainingUnsettled === 0) {
-          await clearRegisteredLiveActivityTarget(normalizedUrl, activeUserId, token);
+        if ((res.status === 404 || res.status === 409) && remainingUnsettled === 0) {
+          await clearRegisteredLiveActivityTarget(normalizedUrl, activeUserId, token, {
+            clearPending: false,
+          });
+        } else if (!wasConfirmed && remainingUnsettled === 0) {
+          await clearRegisteredLiveActivityTarget(normalizedUrl, activeUserId, token, {
+            clearPending: false,
+            requireUnconfirmed: true,
+          });
         }
         return;
       }

@@ -213,6 +213,7 @@ async function resolvePendingHistoryBucketRescans(serverUrl: string): Promise<{ 
               targetKind: 'live_activity',
               cleanupKind: 'history',
               registrationGeneration: effectiveGen,
+              ...(t.lastConfirmedSeq !== undefined ? { registrationConfirmedSeq: t.lastConfirmedSeq } : {}),
               liveActivityTokenKind: t.tokenKind,
               bundleId: t.bundleId ?? null,
               serverUrl: t.serverUrl,
@@ -249,6 +250,7 @@ async function resolvePendingHistoryBucketRescans(serverUrl: string): Promise<{ 
             await recordPendingPushUnregister({
               cleanupKind: 'history',
               registrationGeneration: effectiveGen,
+              ...(t.lastConfirmedSeq !== undefined ? { registrationConfirmedSeq: t.lastConfirmedSeq } : {}),
               serverUrl: t.serverUrl,
               userId: t.userId ?? null,
               token: t.token,
@@ -290,11 +292,17 @@ async function drainPendingHistoryTargets(serverUrl: string, attempt: number): P
   const laTargets = laStatus.targets.filter((t) => t.cleanupKind === 'history');
   for (const laTarget of laTargets) {
     const lockRes = await runWithPushTargetLockWithTimeout(laTarget.serverUrl, laTarget.token, BEST_EFFORT_LOCK_WAIT_MS, async () => {
+      const laGuard = {
+        maxGeneration: laTarget.registrationGeneration ?? laTarget.generation,
+        ...(laTarget.registrationConfirmedSeq !== undefined || laTarget.lastConfirmedSeq !== undefined
+          ? { maxConfirmedSeq: laTarget.registrationConfirmedSeq ?? laTarget.lastConfirmedSeq }
+          : {}),
+        recordedBeforeAt: laTarget.updatedAt,
+      };
       if (await isHistoryTargetSuperseded('live_activity', laTarget)) {
         await clearPendingPushUnregister(laTarget.serverUrl, laTarget.userId ?? null, laTarget.token, 'live_activity', {
           cleanupKind: 'history',
-          maxGeneration: laTarget.registrationGeneration ?? laTarget.generation,
-          recordedBeforeAt: laTarget.updatedAt,
+          ...laGuard,
         }).catch(() => {});
         return;
       }
@@ -309,10 +317,7 @@ async function drainPendingHistoryTargets(serverUrl: string, attempt: number): P
           hasRemainingTransient = true;
           return;
         }
-        await clearRegisteredLiveActivityTarget(laTarget.serverUrl, scopeUserId, laTarget.token, {
-          maxGeneration: laTarget.registrationGeneration ?? laTarget.generation,
-          recordedBeforeAt: laTarget.updatedAt,
-        }).catch(() => {});
+        await clearRegisteredLiveActivityTarget(laTarget.serverUrl, scopeUserId, laTarget.token, laGuard).catch(() => {});
         return;
       }
       let settled = false;
@@ -337,10 +342,7 @@ async function drainPendingHistoryTargets(serverUrl: string, attempt: number): P
         break;
       }
       if (settled || unrecoverable) {
-        await clearRegisteredLiveActivityTarget(laTarget.serverUrl, scopeUserId, laTarget.token, {
-          maxGeneration: laTarget.registrationGeneration ?? laTarget.generation,
-          recordedBeforeAt: laTarget.updatedAt,
-        }).catch(() => {});
+        await clearRegisteredLiveActivityTarget(laTarget.serverUrl, scopeUserId, laTarget.token, laGuard).catch(() => {});
       } else {
         hasRemainingTransient = true;
       }
@@ -358,11 +360,17 @@ async function drainPendingHistoryTargets(serverUrl: string, attempt: number): P
   const pushTargets = pushStatus.targets.filter((t) => t.cleanupKind === 'history' && !t.pushUnregistered && t.token);
   for (const target of pushTargets) {
     const lockRes = await runWithPushTargetLockWithTimeout(target.serverUrl, target.token, BEST_EFFORT_LOCK_WAIT_MS, async () => {
+      const pushGuard = {
+        maxGeneration: target.registrationGeneration ?? target.generation,
+        ...(target.registrationConfirmedSeq !== undefined || target.lastConfirmedSeq !== undefined
+          ? { maxConfirmedSeq: target.registrationConfirmedSeq ?? target.lastConfirmedSeq }
+          : {}),
+        recordedBeforeAt: target.updatedAt,
+      };
       if (await isHistoryTargetSuperseded('push', target)) {
         await clearPendingPushUnregister(target.serverUrl, target.userId ?? null, target.token, 'push', {
           cleanupKind: 'history',
-          maxGeneration: target.registrationGeneration ?? target.generation,
-          recordedBeforeAt: target.updatedAt,
+          ...pushGuard,
         }).catch(() => {});
         return;
       }
@@ -378,10 +386,7 @@ async function drainPendingHistoryTargets(serverUrl: string, attempt: number): P
           hasRemainingTransient = true;
           return;
         }
-        await clearRegisteredPushTarget(target.serverUrl, scopeUserId, target.token, {
-          maxGeneration: target.registrationGeneration ?? target.generation,
-          recordedBeforeAt: target.updatedAt,
-        }).catch(() => {});
+        await clearRegisteredPushTarget(target.serverUrl, scopeUserId, target.token, pushGuard).catch(() => {});
         return;
       }
       const res = await performPushUnregisterWithCredentials({
@@ -392,19 +397,13 @@ async function drainPendingHistoryTargets(serverUrl: string, attempt: number): P
         timeoutMs,
       });
       if (res && res.ok) {
-        await markPendingPushUnregistered(target.serverUrl, scopeUserId, target.token, {
-          maxGeneration: target.registrationGeneration ?? target.generation,
-          recordedBeforeAt: target.updatedAt,
-        }).catch(() => {});
+        await markPendingPushUnregistered(target.serverUrl, scopeUserId, target.token, pushGuard).catch(() => {});
       } else if (res && (res.status === 401 || res.status === 403 || res.status === 404)) {
         if (storageUnavailable && candidateBearers.length === 0) {
           hasRemainingTransient = true;
           return;
         }
-        await clearRegisteredPushTarget(target.serverUrl, scopeUserId, target.token, {
-          maxGeneration: target.registrationGeneration ?? target.generation,
-          recordedBeforeAt: target.updatedAt,
-        }).catch(() => {});
+        await clearRegisteredPushTarget(target.serverUrl, scopeUserId, target.token, pushGuard).catch(() => {});
       } else {
         hasRemainingTransient = true;
       }
@@ -535,6 +534,9 @@ export async function preparePushNotificationsForAccountSwitch(
     const targetBestEffort = bestEffortCleanup || (allowBestEffortHistory && !isMandatoryLogoutPending);
     const guard = {
       maxGeneration: laTarget.registrationGeneration ?? laTarget.generation,
+      ...(laTarget.registrationConfirmedSeq !== undefined || laTarget.lastConfirmedSeq !== undefined
+        ? { maxConfirmedSeq: laTarget.registrationConfirmedSeq ?? laTarget.lastConfirmedSeq }
+        : {}),
       recordedBeforeAt: laTarget.updatedAt,
     };
 
@@ -555,6 +557,7 @@ export async function preparePushNotificationsForAccountSwitch(
             targetKind: 'live_activity',
             cleanupKind: 'history',
             registrationGeneration: guard.maxGeneration,
+            ...(guard.maxConfirmedSeq !== undefined ? { registrationConfirmedSeq: guard.maxConfirmedSeq } : {}),
             liveActivityTokenKind: laTarget.tokenKind,
             bundleId: laTarget.bundleId ?? null,
             serverUrl: laTarget.serverUrl,
@@ -612,6 +615,7 @@ export async function preparePushNotificationsForAccountSwitch(
                 targetKind: 'live_activity',
                 cleanupKind: 'history',
                 registrationGeneration: guard.maxGeneration,
+                ...(guard.maxConfirmedSeq !== undefined ? { registrationConfirmedSeq: guard.maxConfirmedSeq } : {}),
                 liveActivityTokenKind: laTarget.tokenKind,
                 bundleId: laTarget.bundleId ?? null,
                 serverUrl: laTarget.serverUrl,
@@ -638,6 +642,7 @@ export async function preparePushNotificationsForAccountSwitch(
             targetKind: 'live_activity',
             cleanupKind: recCleanupKind,
             registrationGeneration: guard.maxGeneration,
+            ...(guard.maxConfirmedSeq !== undefined ? { registrationConfirmedSeq: guard.maxConfirmedSeq } : {}),
             liveActivityTokenKind: laTarget.tokenKind,
             bundleId: laTarget.bundleId ?? null,
             serverUrl: laTarget.serverUrl,
@@ -665,6 +670,7 @@ export async function preparePushNotificationsForAccountSwitch(
           targetKind: 'live_activity',
           cleanupKind: 'history',
           registrationGeneration: guard.maxGeneration,
+          ...(guard.maxConfirmedSeq !== undefined ? { registrationConfirmedSeq: guard.maxConfirmedSeq } : {}),
           liveActivityTokenKind: laTarget.tokenKind,
           bundleId: laTarget.bundleId ?? null,
           serverUrl: laTarget.serverUrl,
@@ -723,6 +729,9 @@ export async function preparePushNotificationsForAccountSwitch(
     const targetBestEffort = bestEffortCleanup || (allowBestEffortHistory && !isMandatoryLogoutPending);
     const guard = {
       maxGeneration: target.registrationGeneration ?? target.generation,
+      ...(target.registrationConfirmedSeq !== undefined || target.lastConfirmedSeq !== undefined
+        ? { maxConfirmedSeq: target.registrationConfirmedSeq ?? target.lastConfirmedSeq }
+        : {}),
       recordedBeforeAt: target.updatedAt,
     };
 
@@ -753,6 +762,7 @@ export async function preparePushNotificationsForAccountSwitch(
             await recordPendingPushUnregister({
               cleanupKind: 'history',
               registrationGeneration: guard.maxGeneration,
+              ...(guard.maxConfirmedSeq !== undefined ? { registrationConfirmedSeq: guard.maxConfirmedSeq } : {}),
               serverUrl: target.serverUrl,
               userId: scopeUserId,
               token: target.token,
@@ -801,6 +811,7 @@ export async function preparePushNotificationsForAccountSwitch(
                 await recordPendingPushUnregister({
                   cleanupKind: 'history',
                   registrationGeneration: guard.maxGeneration,
+                  ...(guard.maxConfirmedSeq !== undefined ? { registrationConfirmedSeq: guard.maxConfirmedSeq } : {}),
                   serverUrl: target.serverUrl,
                   userId: scopeUserId,
                   token: target.token,
@@ -829,6 +840,7 @@ export async function preparePushNotificationsForAccountSwitch(
             await recordPendingPushUnregister({
               cleanupKind: recCleanupKind,
               registrationGeneration: guard.maxGeneration,
+              ...(guard.maxConfirmedSeq !== undefined ? { registrationConfirmedSeq: guard.maxConfirmedSeq } : {}),
               serverUrl: target.serverUrl,
               userId: scopeUserId,
               token: target.token,
@@ -860,6 +872,7 @@ export async function preparePushNotificationsForAccountSwitch(
           await recordPendingPushUnregister({
             cleanupKind: 'history',
             registrationGeneration: guard.maxGeneration,
+            ...(guard.maxConfirmedSeq !== undefined ? { registrationConfirmedSeq: guard.maxConfirmedSeq } : {}),
             serverUrl: target.serverUrl,
             userId: scopeUserId,
             token: target.token,
