@@ -5925,6 +5925,7 @@ type SendAuthorityBinding = {
 
 interface InternalAskAnswerMetadata {
   askToolUseId?: string;
+  askQuestionEventId?: string;
   askAnswerCommandId?: string;
   providerText?: string;
   suppressReceiptAck?: boolean;
@@ -6024,6 +6025,7 @@ async function handleSendBound(
     ? cmd.askToolUseId.trim()
     : '';
   const effectiveAskToolUseId = internalAskMetadata?.askToolUseId || rawCmdAskToolUseId || undefined;
+  const effectiveAskQuestionEventId = internalAskMetadata?.askQuestionEventId;
   const effectiveAskAnswerCommandId = internalAskMetadata?.askAnswerCommandId;
   const shareScope = cmd.shareScope && typeof cmd.shareScope === 'object'
     ? cmd.shareScope as SharedP2pRunScope
@@ -6985,6 +6987,7 @@ async function handleSendBound(
       ...(sharedActor ? { sharedActor } : {}),
       ...liveCommandAuthorities(),
       ...(effectiveAskToolUseId ? { askToolUseId: effectiveAskToolUseId } : {}),
+      ...(effectiveAskQuestionEventId ? { askQuestionEventId: effectiveAskQuestionEventId } : {}),
       ...(effectiveAskAnswerCommandId ? { askAnswerCommandId: effectiveAskAnswerCommandId } : {}),
       commandId: effectiveId,
       ...(inboundClientMessageId ? { clientMessageId: inboundClientMessageId } : {}),
@@ -7113,6 +7116,7 @@ async function handleSendBound(
       ...(sharedActor ? { sharedActor } : {}),
       ...liveCommandAuthorities(),
       ...(effectiveAskToolUseId ? { askToolUseId: effectiveAskToolUseId } : {}),
+      ...(effectiveAskQuestionEventId ? { askQuestionEventId: effectiveAskQuestionEventId } : {}),
       ...(effectiveAskAnswerCommandId ? { askAnswerCommandId: effectiveAskAnswerCommandId } : {}),
       commandId: effectiveId,
       ...(inboundClientMessageId ? { clientMessageId: inboundClientMessageId } : {}),
@@ -7329,6 +7333,7 @@ async function handleSendBound(
       // which can only anchor what the entry carries.
       const hasAskMeta = Boolean(
         effectiveAskToolUseId
+        || effectiveAskQuestionEventId
         || effectiveAskAnswerCommandId
         || internalAskMetadata?.providerText,
       );
@@ -7342,6 +7347,7 @@ async function handleSendBound(
             ...(requestedDeliveryMode ? { deliveryMode: requestedDeliveryMode } : {}),
             ...(targetMachineNodeId ? { targetMachineNodeId } : {}),
             ...(effectiveAskToolUseId ? { askToolUseId: effectiveAskToolUseId } : {}),
+            ...(effectiveAskQuestionEventId ? { askQuestionEventId: effectiveAskQuestionEventId } : {}),
             ...(effectiveAskAnswerCommandId ? { askAnswerCommandId: effectiveAskAnswerCommandId } : {}),
           }
         : undefined;
@@ -7391,6 +7397,7 @@ async function handleSendBound(
               ...(attachments.length > 0 ? { attachments } : {}),
               ...aliasAuditExtra,
               ...(effectiveAskToolUseId ? { askToolUseId: effectiveAskToolUseId } : {}),
+              ...(effectiveAskQuestionEventId ? { askQuestionEventId: effectiveAskQuestionEventId } : {}),
               ...(effectiveAskAnswerCommandId ? { askAnswerCommandId: effectiveAskAnswerCommandId } : {}),
             },
             transportUserEventId(effectiveId),
@@ -10650,6 +10657,7 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
   const answer = typeof cmd.answer === 'string' ? cmd.answer : undefined;
   const commandId = typeof cmd.commandId === 'string' && cmd.commandId.trim() ? cmd.commandId.trim() : undefined;
   const toolUseId = typeof cmd.toolUseId === 'string' && cmd.toolUseId.trim() ? cmd.toolUseId.trim() : undefined;
+  const eventId = typeof cmd.eventId === 'string' && cmd.eventId.trim() ? cmd.eventId.trim() : undefined;
   const requireToolUseId = cmd.requireToolUseId === true;
   const ackSession = sessionName ?? '';
 
@@ -10757,7 +10765,7 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
       }
     }
 
-    const delivery = await deliverAskAnswer(sessionName, answer, toolUseId, commandId, fingerprint, serverLink, authority);
+    const delivery = await deliverAskAnswer(sessionName, answer, toolUseId, eventId, commandId, fingerprint, serverLink, authority);
     if (delivery === 'empty') {
       fail(ASK_ANSWER_ACK_ERRORS.EMPTY_ANSWER);
       return;
@@ -10781,7 +10789,14 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
     // Info-level on purpose: this is the only trace that an answer reached the
     // daemon and how it was delivered (the command itself is not otherwise logged).
     logger.info({ sessionName, commandId, toolUseId, delivery }, 'ask.answer delivered');
-    settle({ status: 'accepted', extras: { delivery } });
+    settle({
+      status: 'accepted',
+      extras: {
+        delivery,
+        ...(toolUseId ? { askToolUseId: toolUseId } : {}),
+        ...(eventId ? { askQuestionEventId: eventId } : {}),
+      },
+    });
   } catch (err) {
     logger.warn({ err, sessionName, commandId, toolUseId }, 'ask.answer: delivery failed');
     fail(ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED);
@@ -10859,6 +10874,7 @@ async function deliverAskAnswer(
   sessionName: string,
   answer: string,
   toolUseId: string | undefined,
+  eventId: string | undefined,
   commandId: string | undefined,
   fingerprint: string | undefined,
   serverLink: ServerLink,
@@ -10868,6 +10884,7 @@ async function deliverAskAnswer(
   // open tab/device can close its copy of the card.
   const echoExtra: Record<string, unknown> = {
     ...(toolUseId ? { askToolUseId: toolUseId } : {}),
+    ...(eventId ? { askQuestionEventId: eventId } : {}),
     ...(commandId ? { askAnswerCommandId: commandId, clientMessageId: commandId } : {}),
     ...(authority.sharedActor ? { sharedActor: authority.sharedActor } : {}),
   };
@@ -10909,6 +10926,7 @@ async function deliverAskAnswer(
         ...authority.liveCommandAuthorities(),
       }, serverLink, {
         ...(toolUseId ? { askToolUseId: toolUseId } : {}),
+        ...(eventId ? { askQuestionEventId: eventId } : {}),
         ...(commandId ? { askAnswerCommandId: commandId } : {}),
         providerText,
         suppressReceiptAck: true,
@@ -11038,7 +11056,14 @@ async function deliverAskAnswer(
               && askAnswerLedger.updateSettledOutcomeIfMatches(
                 commandId,
                 fingerprint,
-                { status: 'accepted', extras: { delivery: ASK_ANSWER_DELIVERY.IN_PLACE } },
+                {
+                  status: 'accepted',
+                  extras: {
+                    delivery: ASK_ANSWER_DELIVERY.IN_PLACE,
+                    ...(toolUseId ? { askToolUseId: toolUseId } : {}),
+                    ...(eventId ? { askQuestionEventId: eventId } : {}),
+                  },
+                },
               )
             ) {
               emitTransportUserMessageEvent(sessionName, answer, echoExtra);
@@ -11115,6 +11140,7 @@ async function deliverAskAnswer(
         queuePlacement: 'front',
         askAnswer: true,
         ...(toolUseId ? { askToolUseId: toolUseId } : {}),
+        ...(eventId ? { askQuestionEventId: eventId } : {}),
         ...(commandId ? { askAnswerCommandId: commandId } : {}),
       });
       if (result === 'sent') {
@@ -11167,9 +11193,10 @@ async function deliverAskAnswer(
       text: answer,
       ...(authority.sharedActor ? { sharedActor: authority.sharedActor } : {}),
       ...authority.liveCommandAuthorities(),
-    }, serverLink, (toolUseId || commandId)
+    }, serverLink, (toolUseId || eventId || commandId)
       ? {
           ...(toolUseId ? { askToolUseId: toolUseId } : {}),
+          ...(eventId ? { askQuestionEventId: eventId } : {}),
           ...(commandId ? { askAnswerCommandId: commandId } : {}),
         }
       : undefined);

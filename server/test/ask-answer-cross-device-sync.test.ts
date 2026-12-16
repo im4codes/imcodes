@@ -1,0 +1,418 @@
+import { EventEmitter } from 'node:events';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  ASK_ANSWER_ACK_CAPABILITY_V1,
+  ASK_ANSWER_COMMAND,
+  ASK_ANSWER_DELIVERY,
+  ASK_ANSWER_QUESTION_BINDING_CAPABILITY_V1,
+  ASK_ANSWER_RESOLVED_MSG,
+  ASK_ANSWER_RESOLVED_SNAPSHOT_MSG,
+  ASK_ANSWER_RESOLVED_SYNC_MSG,
+  type AskAnswerResolvedItem,
+} from '../../shared/ask-answer.js';
+import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
+import { TIMELINE_MESSAGES } from '../../shared/timeline-protocol.js';
+import { sha256Hex } from '../src/security/crypto.js';
+import { WsBridge } from '../src/ws/bridge.js';
+
+class MockWs extends EventEmitter {
+  sent: string[] = [];
+  closed = false;
+  readyState = 1;
+  send(data: string | Buffer, _opts?: unknown, cb?: (err?: Error) => void) {
+    if (!this.closed) this.sent.push(typeof data === 'string' ? data : data.toString());
+    cb?.();
+  }
+  close() {
+    this.closed = true;
+    this.readyState = 3;
+    this.emit('close');
+  }
+  parsedMessages(): Array<Record<string, unknown>> {
+    return this.sent.map((raw) => JSON.parse(raw) as Record<string, unknown>);
+  }
+}
+
+function makeFakeDb(serverId: string, userId = 'user-1', tokenHash = 'hash') {
+  return {
+    query: vi.fn(async () => []),
+    queryOne: vi.fn(async (sql: string) => {
+      if (sql.includes('FROM servers')) {
+        return {
+          id: serverId,
+          user_id: userId,
+          name: 'dev-box',
+          token_hash: tokenHash,
+          owner_status: 'active',
+          node_role: 'full',
+          revoked_at: null,
+        };
+      }
+      return null;
+    }),
+    execute: vi.fn(async () => ({ changes: 1 })),
+    exec: vi.fn(async () => {}),
+    transaction: vi.fn(async <T>(fn: (tx: unknown) => Promise<T>) => fn({})),
+  };
+}
+
+async function setupAuthenticatedBridge(serverId: string) {
+  const token = 'secret-token';
+  const db = makeFakeDb(serverId, 'user-1', sha256Hex(token));
+  const bridge = WsBridge.get(serverId);
+  const daemonWs = new MockWs();
+  bridge.handleDaemonConnection(daemonWs as never, db as never, { JWT_SIGNING_KEY: 'test-key' } as never);
+  daemonWs.emit('message', JSON.stringify({
+    type: 'auth',
+    token,
+    serverId,
+  }));
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  daemonWs.emit('message', JSON.stringify({
+    type: P2P_WORKFLOW_MSG.DAEMON_HELLO,
+    daemonId: 'daemon-1',
+    helloEpoch: 1,
+    sentAt: Date.now(),
+    capabilities: [ASK_ANSWER_ACK_CAPABILITY_V1, ASK_ANSWER_QUESTION_BINDING_CAPABILITY_V1],
+  }));
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  return { bridge, daemonWs, db };
+}
+
+describe('WsBridge cross-device ask.question resolution sync', () => {
+  afterEach(() => {
+    WsBridge.getAll().clear();
+    vi.restoreAllMocks();
+  });
+
+  it('broadcasts ASK_ANSWER_RESOLVED_MSG to unsubscribed owner sockets even on queued command.ack', async () => {
+    const { bridge, daemonWs, db } = await setupAuthenticatedBridge('srv-cross-q');
+    const deviceA = new MockWs();
+    const deviceB = new MockWs();
+    bridge.handleBrowserConnection(deviceA as never, 'user-1', db as never, false);
+    bridge.handleBrowserConnection(deviceB as never, 'user-1', db as never, true);
+
+    // Device B subscribes only to an unrelated session (e.g. viewing another tab).
+    deviceB.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.SUBSCRIBE,
+      sessionName: 'deck_other_brain',
+      mode: 'full',
+    }));
+
+    // Device A answers a question on deck_main_brain.
+    deviceA.emit('message', JSON.stringify({
+      type: ASK_ANSWER_COMMAND,
+      sessionName: 'deck_main_brain',
+      toolUseId: 'toolu_queued_1',
+      eventId: 'evt_queued_1',
+      answer: 'Deploy Canary',
+      commandId: 'cmd-q-1',
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    // Daemon returns accepted with delivery=queued (no user.message emitted yet!).
+    daemonWs.emit('message', JSON.stringify({
+      type: 'command.ack',
+      commandId: 'cmd-q-1',
+      session: 'deck_main_brain',
+      status: 'accepted',
+      delivery: ASK_ANSWER_DELIVERY.QUEUED,
+      askToolUseId: 'toolu_queued_1',
+      askQuestionEventId: 'evt_queued_1',
+    }));
+
+    const resolvedMsgs = deviceB.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG);
+    expect(resolvedMsgs).toEqual([
+      expect.objectContaining({
+        type: ASK_ANSWER_RESOLVED_MSG,
+        sessionName: 'deck_main_brain',
+        toolUseId: 'toolu_queued_1',
+        eventId: 'evt_queued_1',
+        answer: 'Deploy Canary',
+        disposition: 'answered',
+      }),
+    ]);
+
+    // A later reconnecting or foreground-resuming Device C receives the snapshot too.
+    const deviceC = new MockWs();
+    bridge.handleBrowserConnection(deviceC as never, 'user-1', db as never, true);
+    const initialSnapshot = deviceC.parsedMessages().find((m) => m.type === ASK_ANSWER_RESOLVED_SNAPSHOT_MSG);
+    expect(initialSnapshot).toEqual(
+      expect.objectContaining({
+        type: ASK_ANSWER_RESOLVED_SNAPSHOT_MSG,
+        serverId: 'srv-cross-q',
+        items: [
+          expect.objectContaining({
+            sessionName: 'deck_main_brain',
+            toolUseId: 'toolu_queued_1',
+            eventId: 'evt_queued_1',
+            answer: 'Deploy Canary',
+            disposition: 'answered',
+          }),
+        ],
+      }),
+    );
+
+    deviceC.sent = [];
+    deviceC.emit('message', JSON.stringify({ type: ASK_ANSWER_RESOLVED_SYNC_MSG }));
+    expect(deviceC.parsedMessages()).toEqual([initialSnapshot]);
+  });
+
+  it('broadcasts ASK_ANSWER_RESOLVED_MSG for Lock-Screen REST dispatchAskAnswerAndAwaitAck and eventId-only answers', async () => {
+    const { bridge, daemonWs, db } = await setupAuthenticatedBridge('srv-cross-rest');
+    const deviceB = new MockWs();
+    bridge.handleBrowserConnection(deviceB as never, 'user-1', db as never, false);
+
+    // 1. REST push answer (no originating WS socket subscribed on deviceB)
+    const restPromise = bridge.dispatchAskAnswerAndAwaitAck({
+      sessionName: 'deck_rest_brain',
+      commandId: 'cmd-rest-1',
+      toolUseId: 'toolu_rest_1',
+      answer: 'Yes (Recommended)',
+    }, { actorUserId: 'user-1', timeoutMs: 2000 });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    daemonWs.emit('message', JSON.stringify({
+      type: 'command.ack',
+      commandId: 'cmd-rest-1',
+      session: 'deck_rest_brain',
+      status: 'accepted',
+      delivery: ASK_ANSWER_DELIVERY.IN_PLACE,
+      askToolUseId: 'toolu_rest_1',
+    }));
+
+    await expect(restPromise).resolves.toEqual({
+      status: 'accepted',
+      delivery: ASK_ANSWER_DELIVERY.IN_PLACE,
+    });
+
+    // 2. Empty toolUseId (eventId-only) answer via WS
+    const deviceA = new MockWs();
+    bridge.handleBrowserConnection(deviceA as never, 'user-1', db as never, false);
+    deviceA.emit('message', JSON.stringify({
+      type: ASK_ANSWER_COMMAND,
+      sessionName: 'deck_rest_brain',
+      toolUseId: '',
+      eventId: 'evt_only_42',
+      answer: 'Proceed',
+      commandId: 'cmd-evt-only-1',
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    daemonWs.emit('message', JSON.stringify({
+      type: 'command.ack',
+      commandId: 'cmd-evt-only-1',
+      session: 'deck_rest_brain',
+      status: 'accepted',
+      delivery: ASK_ANSWER_DELIVERY.SENT,
+      askQuestionEventId: 'evt_only_42',
+    }));
+
+    const resolvedMsgs = deviceB.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG);
+    expect(resolvedMsgs).toEqual([
+      expect.objectContaining({
+        sessionName: 'deck_rest_brain',
+        toolUseId: 'toolu_rest_1',
+        answer: 'Yes (Recommended)',
+        disposition: 'answered',
+      }),
+      expect.objectContaining({
+        sessionName: 'deck_rest_brain',
+        eventId: 'evt_only_42',
+        answer: 'Proceed',
+        disposition: 'answered',
+      }),
+    ]);
+  });
+
+  it('syncs non-standard completed native tool.result across devices while never auto-closing surfaced MCP or mcp_fallback ok results', async () => {
+    const { bridge, daemonWs, db } = await setupAuthenticatedBridge('srv-cross-tool-res');
+    const deviceB = new MockWs();
+    bridge.handleBrowserConnection(deviceB as never, 'user-1', db as never, true);
+
+    // Register 1 native ask, 1 MCP surfaced ask, and 1 mcp_fallback tool.call
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'ask.question',
+        eventId: 'evt-nat',
+        sessionId: 'deck_s1',
+        ts: 1000,
+        payload: {
+          toolUseId: 'toolu_nat_nonstd',
+          questions: [{ question: 'Native?', options: [{ label: 'Yes' }] }],
+        },
+      },
+    }));
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'ask.question',
+        eventId: 'evt-mcp',
+        sessionId: 'deck_s1',
+        ts: 1001,
+        payload: {
+          toolUseId: 'toolu_mcp_surf',
+          mcpAskUser: true,
+          questions: [{ question: 'MCP?', options: [{ label: 'Yes' }] }],
+        },
+      },
+    }));
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'tool.call',
+        eventId: 'evt-fb',
+        sessionId: 'deck_s1',
+        ts: 1002,
+        payload: {
+          tool: 'mcp_imcodes-memory_ask_user',
+          toolCallId: 'toolu_fb_ok',
+          input: { questions: [{ question: 'Fallback?', options: [{ label: 'Yes' }] }] },
+        },
+      },
+    }));
+
+    // MCP surfaced + mcp_fallback {status:'ok'} must NOT broadcast resolution
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'tool.result',
+        eventId: 'res-mcp',
+        sessionId: 'deck_s1',
+        ts: 1003,
+        payload: { toolCallId: 'toolu_mcp_surf', output: JSON.stringify({ status: 'ok', surfaced: true }) },
+      },
+    }));
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'tool.result',
+        eventId: 'res-fb',
+        sessionId: 'deck_s1',
+        ts: 1004,
+        payload: { toolCallId: 'toolu_fb_ok', output: JSON.stringify({ status: 'ok' }) },
+      },
+    }));
+    expect(deviceB.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG)).toHaveLength(0);
+
+    // Non-standard native tool.result (no output/result/text string, just completed:true) MUST broadcast answered!
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'tool.result',
+        eventId: 'res-nat',
+        sessionId: 'deck_s1',
+        ts: 1005,
+        payload: { toolCallId: 'toolu_nat_nonstd', completed: true },
+      },
+    }));
+
+    expect(deviceB.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG)).toEqual([
+      expect.objectContaining({
+        type: ASK_ANSWER_RESOLVED_MSG,
+        sessionName: 'deck_s1',
+        toolUseId: 'toolu_nat_nonstd',
+        eventId: 'evt-nat',
+        disposition: 'answered',
+      }),
+    ]);
+  });
+
+  it('never leaks ask resolution for uncovered sessions or incognito sessions to share sockets and skips broadcast on error ack', async () => {
+    const { bridge, daemonWs, db } = await setupAuthenticatedBridge('srv-cross-scope');
+    const ownerWs = new MockWs();
+    const shareTabWs = new MockWs();
+
+    bridge.handleBrowserConnection(ownerWs as never, 'user-1', db as never, false);
+
+    // Register a tab-scoped share socket covering ONLY deck_allowed_main
+    const bridgeAny = bridge as unknown as {
+      browserShareStates: Map<unknown, unknown>;
+    };
+    bridgeAny.browserShareStates.set(shareTabWs, {
+      userId: 'share-guest',
+      target: { kind: 'main', serverId: 'srv-cross-scope', project: 'allowed' },
+      coveredSessionNames: ['deck_allowed_main', 'deck_incog_main'],
+      snapshot: {
+        target: { kind: 'main', serverId: 'srv-cross-scope', project: 'allowed' },
+        effectiveRole: 'viewer',
+        coveredSessionNames: ['deck_allowed_main', 'deck_incog_main'],
+        serverId: 'srv-cross-scope',
+      },
+      expiresAt: Date.now() + 60_000,
+      lastCheckedAt: Date.now(),
+      shareId: 'sh-1',
+    });
+    bridge.handleBrowserConnection(shareTabWs as never, 'share-guest', db as never, false);
+
+    // 1. Failed command.ack must NOT broadcast resolution
+    ownerWs.emit('message', JSON.stringify({
+      type: ASK_ANSWER_COMMAND,
+      sessionName: 'deck_allowed_main',
+      toolUseId: 'toolu_err_1',
+      answer: 'Oops',
+      commandId: 'cmd-err-1',
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    daemonWs.emit('message', JSON.stringify({
+      type: 'command.ack',
+      commandId: 'cmd-err-1',
+      session: 'deck_allowed_main',
+      status: 'error',
+      error: 'question_mismatch',
+    }));
+    expect(ownerWs.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG)).toHaveLength(0);
+
+    // 2. Incognito resolution visible ONLY to owner, never share socket (even if covered)
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'user.message',
+        eventId: 'u-priv',
+        sessionId: 'deck_incog_main',
+        ts: 2000,
+        payload: { text: 'Secret', incognito: true, askToolUseId: 'toolu_incog' },
+      },
+    }));
+
+    // 3. Uncovered session resolution never leaks to shareTabWs, while covered session does
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'user.message',
+        eventId: 'u-other',
+        sessionId: 'deck_secret_main',
+        ts: 2001,
+        payload: { text: 'Hidden', askToolUseId: 'toolu_other' },
+      },
+    }));
+    daemonWs.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'user.message',
+        eventId: 'u-allowed',
+        sessionId: 'deck_allowed_main',
+        ts: 2002,
+        payload: { text: 'Allowed Pick', askToolUseId: 'toolu_allowed' },
+      },
+    }));
+
+    const shareResolved = shareTabWs.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG) as unknown as AskAnswerResolvedItem[];
+    expect(shareResolved).toHaveLength(1);
+    expect(shareResolved[0]).toMatchObject({
+      sessionName: 'deck_allowed_main',
+      toolUseId: 'toolu_allowed',
+      disposition: 'answered',
+    });
+
+    // Reconnecting share socket gets filtered snapshot (only deck_allowed_main, non-incognito)
+    const shareReconnectWs = new MockWs();
+    bridgeAny.browserShareStates.set(shareReconnectWs, bridgeAny.browserShareStates.get(shareTabWs));
+    bridge.handleBrowserConnection(shareReconnectWs as never, 'share-guest', db as never, false);
+    const shareSnap = shareReconnectWs.parsedMessages().find((m) => m.type === ASK_ANSWER_RESOLVED_SNAPSHOT_MSG) as { items: AskAnswerResolvedItem[] } | undefined;
+    expect(shareSnap?.items).toHaveLength(1);
+    expect(shareSnap?.items[0]?.sessionName).toBe('deck_allowed_main');
+    expect(shareSnap?.items[0]?.toolUseId).toBe('toolu_allowed');
+  });
+});

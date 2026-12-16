@@ -832,3 +832,15 @@ export function readAnsweredNativeAskToolResultText(payload: Record<string, unkn
   const raw = payload.output ?? payload.result ?? payload.text;
   return typeof raw === 'string' ? raw.trim() : '';
 }
+
+/**
+ * Determine whether a native interactive question's `tool.result` payload
+ * represents a completed (non-failed, non-`surfaced`) resolution — even when
+ * the payload uses a non-standard shape with no readable answer text.
+ */
+export function isCompletedNativeAskToolResultPayload(payload: Record<string, unknown> | undefined): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+  if (isFailedToolResultPayload(payload)) return false;
+  if (isMcpSurfacedAskResultPayload(payload)) return false;
+  return true;
+}

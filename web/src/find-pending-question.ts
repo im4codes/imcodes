@@ -4,6 +4,7 @@ import {
   extractToolResultIdentity,
   isAskQuestionToolCallPayload,
   isAsyncFallbackMcpAskToolCallEvent,
+  isCompletedNativeAskToolResultPayload,
   isFailedToolResultPayload,
   isMcpAskUserToolCallPayloadIdentity,
   isMcpSurfacedAskResultPayload,
@@ -121,6 +122,7 @@ export function findTrailingAskQuestionWithBoundary(
   const excludePushSuppressed = options?.excludePushSuppressed === true;
   const completedToolIds = new Set<string>();
   const answeredToolIds = new Set<string>();
+  const answeredEventIds = new Set<string>();
   let pendingUnidentifiedResultIndex: number | null = null;
   const trailingAssistantTextTs: number[] = [];
   let trailingUnattributedUserTs: number | null = null;
@@ -188,6 +190,7 @@ export function findTrailingAskQuestionWithBoundary(
         }
         if (
           (toolUseId && (completedToolIds.has(toolUseId) || answeredToolIds.has(toolUseId)))
+          || (typeof event.eventId === 'string' && event.eventId && answeredEventIds.has(event.eventId))
           || isUnidentifiedToolResultWithinRange(i, unclaimedResultIndex)
         ) {
           return { question: null, stopIndex: i };
@@ -208,8 +211,10 @@ export function findTrailingAskQuestionWithBoundary(
     if (event.type === 'user.message' && !isHumanUserMessage(event)) continue;
     if (event.type === 'user.message') {
       const msgToolUseId = readUserMessageAskToolUseId(event.payload);
-      if (msgToolUseId) {
-        answeredToolIds.add(msgToolUseId);
+      const msgEventId = readUserMessageAskQuestionEventId(event.payload);
+      if (msgToolUseId || msgEventId) {
+        if (msgToolUseId) answeredToolIds.add(msgToolUseId);
+        if (msgEventId) answeredEventIds.add(msgEventId);
         continue;
       }
       if (
@@ -238,6 +243,7 @@ export function findTrailingAskQuestionWithBoundary(
     const toolUseId = resolveAskQuestionEventToolUseId(event);
     if (
       (toolUseId && (completedToolIds.has(toolUseId) || answeredToolIds.has(toolUseId)))
+      || (typeof event.eventId === 'string' && event.eventId && answeredEventIds.has(event.eventId))
       || isUnidentifiedToolResultWithinRange(i, pendingUnidentifiedResultIndex)
     ) {
       return { question: null, stopIndex: i };
@@ -470,7 +476,12 @@ export function findPendingAsyncQuestions(
           }
         }
       }
-    } else if (isHumanUserMessage(event) && isUserVisible(event) && !readUserMessageAskToolUseId(event.payload)) {
+    } else if (
+      isHumanUserMessage(event)
+      && isUserVisible(event)
+      && !readUserMessageAskToolUseId(event.payload)
+      && !readUserMessageAskQuestionEventId(event.payload)
+    ) {
       humanUsersAfter += 1;
       if (sawCompletedTurnAfter) {
         sawHumanWithCompletedTurnAfter = true;
@@ -495,7 +506,8 @@ export function findPendingAsyncQuestions(
     nativeResultAnswers,
   );
   return pending.reverse().filter((question) => {
-    if (answers.answers.has(question.toolUseId) || nativeResultAnswers.answers.has(question.toolUseId)) return false;
+    if (question.toolUseId && (answers.answers.has(question.toolUseId) || nativeResultAnswers.indices.has(question.toolUseId))) return false;
+    if (question.eventId && answers.eventAnswers.has(question.eventId)) return false;
     if (question.toolUseId && structuredAnswers.byToolUseId.has(question.toolUseId)) return false;
     if (question.eventId && structuredAnswers.byEventId.has(question.eventId)) return false;
     return true;
@@ -663,7 +675,7 @@ export function collectHistoryAskQuestionSnapshot(
   );
   const answeredToolIds = new Set<string>([
     ...explicitAnswers.answers.keys(),
-    ...nativeAsyncAnswers.answers.keys(),
+    ...nativeAsyncAnswers.indices.keys(),
     ...structuredAsyncAnswers.byToolUseId.keys(),
   ]);
   return {
@@ -700,23 +712,39 @@ export function readUserMessageAskToolUseId(payload: Record<string, unknown> | u
   return '';
 }
 
+export function readUserMessageAskQuestionEventId(payload: Record<string, unknown> | undefined): string {
+  const raw = payload?.askQuestionEventId;
+  if (typeof raw === 'string') return raw.trim();
+  if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw);
+  return '';
+}
+
 function readExplicitAskAnswersWithIndices(events: readonly MinimalEvent[]): {
   answers: Map<string, string>;
   indices: Map<string, number>;
+  eventAnswers: Map<string, string>;
+  eventIndices: Map<string, number>;
 } {
   const answers = new Map<string, string>();
   const indices = new Map<string, number>();
+  const eventAnswers = new Map<string, string>();
+  const eventIndices = new Map<string, number>();
   for (let i = 0; i < events.length; i += 1) {
     const event = events[i]!;
     if (event.hidden || !isHumanUserMessage(event)) continue;
     const id = readUserMessageAskToolUseId(event.payload);
+    const eventId = readUserMessageAskQuestionEventId(event.payload);
     const text = String(event.payload?.text ?? '').trim();
     if (id && text && !answers.has(id)) {
       answers.set(id, text);
       indices.set(id, i);
     }
+    if (eventId && text && !eventAnswers.has(eventId)) {
+      eventAnswers.set(eventId, text);
+      eventIndices.set(eventId, i);
+    }
   }
-  return { answers, indices };
+  return { answers, indices, eventAnswers, eventIndices };
 }
 
 function readToolResultAnswerText(payload: Record<string, unknown> | undefined): string {
@@ -760,10 +788,13 @@ function readNativeAsyncToolResultAnswersWithIndices(events: readonly MinimalEve
       const id = extractToolResultIdentity(event.payload);
       if (!id) continue;
       if (askKinds.get(id) !== 'native_async') continue;
+      if (!isCompletedNativeAskToolResultPayload(event.payload)) continue;
+      if (!indices.has(id)) {
+        indices.set(id, i);
+      }
       const text = readAnsweredNativeAskToolResultText(event.payload);
       if (text && !answers.has(id)) {
         answers.set(id, text);
-        indices.set(id, i);
       }
     }
   }
@@ -865,6 +896,8 @@ interface StructuredUnattributedAsyncMatch {
 interface IndexedAskAnswers {
   answers: ReadonlyMap<string, string>;
   indices: ReadonlyMap<string, number>;
+  eventAnswers?: ReadonlyMap<string, string>;
+  eventIndices?: ReadonlyMap<string, number>;
 }
 
 /**
@@ -932,7 +965,8 @@ function resolveStructuredUnattributedAsyncAnswers(
   const resolvedAtIndexByLogicalKey = new Map<string, number>();
   const claimedUserMsgIndices = new Set<number>();
   for (const entry of askEntries) {
-    const explicitIdx = entry.toolUseId ? explicitAnswers.indices.get(entry.toolUseId) : undefined;
+    const explicitIdx = (entry.toolUseId ? explicitAnswers.indices.get(entry.toolUseId) : undefined)
+      ?? (entry.eventId ? explicitAnswers.eventIndices?.get(entry.eventId) : undefined);
     if (explicitIdx !== undefined) {
       resolvedAtIndexByLogicalKey.set(entry.logicalKey, explicitIdx);
       continue;
@@ -951,7 +985,7 @@ function resolveStructuredUnattributedAsyncAnswers(
         if (claimedUserMsgIndices.has(j)) continue;
         const next = sourceEvents[j]!;
         if (next.hidden || !isHumanUserMessage(next) || !isUserVisible(next)) continue;
-        if (readUserMessageAskToolUseId(next.payload)) continue;
+        if (readUserMessageAskToolUseId(next.payload) || readUserMessageAskQuestionEventId(next.payload)) continue;
         if (String(next.payload?.text ?? '').trim() === localSubmitted) {
           claimedUserMsgIndices.add(j);
           echoIdx = j;
@@ -974,7 +1008,7 @@ function resolveStructuredUnattributedAsyncAnswers(
     if (claimedUserMsgIndices.has(j)) continue;
     const next = sourceEvents[j]!;
     if (next.hidden || !isHumanUserMessage(next) || !isUserVisible(next)) continue;
-    if (readUserMessageAskToolUseId(next.payload)) continue;
+    if (readUserMessageAskToolUseId(next.payload) || readUserMessageAskQuestionEventId(next.payload)) continue;
     const text = String(next.payload?.text ?? '').trim();
     if (!text) continue;
 
@@ -1061,7 +1095,8 @@ export function resolveAskQuestionAnswerMap(
 
     if (isInteractiveNonBlockingAskEvent(event)) {
       explicitAsyncAnswers ??= readExplicitAskAnswersWithIndices(sourceEvents);
-      const answer = explicitAsyncAnswers.answers.get(toolUseId);
+      const answer = explicitAsyncAnswers.answers.get(toolUseId)
+        ?? explicitAsyncAnswers.eventAnswers.get(event.eventId);
       if (answer) {
         answers.set(event.eventId, answer);
         continue;
@@ -1090,13 +1125,14 @@ export function resolveAskQuestionAnswerMap(
       continue;
     }
 
-    if (toolUseId) {
+    if (toolUseId || event.eventId) {
       let explicitReply = '';
       for (let j = i + 1; j < sourceEvents.length; j++) {
         const next = sourceEvents[j];
         if (next.hidden) continue;
         if (next.type === 'user.message'
-          && readUserMessageAskToolUseId(next.payload) === toolUseId
+          && ((toolUseId && readUserMessageAskToolUseId(next.payload) === toolUseId)
+            || readUserMessageAskQuestionEventId(next.payload) === event.eventId)
           && isHumanUserMessage(next)) {
           const text = String(next.payload?.text ?? '').trim();
           if (text) {

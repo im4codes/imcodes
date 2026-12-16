@@ -62,3 +62,23 @@ export const ASK_ANSWER_ACK_WAIT_MS = 60_000;
 
 /** Bounded UTF-8 size limit for `ask.answer` REST/command payloads. */
 export const ASK_ANSWER_MAX_BYTES = 16 * 1024;
+
+/** Cross-device server→browser broadcast when an interactive question is resolved. */
+export const ASK_ANSWER_RESOLVED_MSG = 'ask.answer.resolved' as const;
+
+/** Server→browser snapshot of recently resolved interactive questions on connect/foreground sync. */
+export const ASK_ANSWER_RESOLVED_SNAPSHOT_MSG = 'ask.answer.resolved_snapshot' as const;
+
+/** Browser→server request for the recent resolved-question snapshot on foreground/reconnect sync. */
+export const ASK_ANSWER_RESOLVED_SYNC_MSG = 'ask.answer.resolved_sync' as const;
+
+export type AskQuestionResolvedDisposition = 'answered' | 'dismissed';
+
+export interface AskAnswerResolvedItem {
+  sessionName: string;
+  toolUseId?: string;
+  eventId?: string;
+  answer?: string;
+  disposition: AskQuestionResolvedDisposition;
+  resolvedAt: number;
+}

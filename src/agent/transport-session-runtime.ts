@@ -290,6 +290,8 @@ export interface PendingTransportMessage {
   askAnswer?: true;
   /** @internal: explicit ask.question toolUseId answered by this queued/drained entry; excluded from public snapshots. */
   askToolUseId?: string;
+  /** @internal: explicit ask.question eventId answered by this queued/drained entry; excluded from public snapshots. */
+  askQuestionEventId?: string;
   /** @internal: explicit ask.answer commandId correlated with this queued/drained entry; excluded from public snapshots. */
   askAnswerCommandId?: string;
   /** @internal: deferred because an interactive question was pending; must stay in FIFO until the turn ends. */
@@ -391,6 +393,7 @@ function publicPendingEntry(entry: PendingTransportMessage): PendingTransportMes
   delete publicEntry.emergency;
   delete publicEntry.askAnswer;
   delete publicEntry.askToolUseId;
+  delete publicEntry.askQuestionEventId;
   delete publicEntry.askAnswerCommandId;
   delete publicEntry.askQuestionBlocked;
   delete publicEntry.askQuestionAutoNudge;
@@ -405,6 +408,9 @@ function drainPendingEntry(entry: PendingTransportMessage): PendingTransportMess
   const drained = publicPendingEntry(entry);
   if (typeof entry.askToolUseId === 'string' && entry.askToolUseId) {
     drained.askToolUseId = entry.askToolUseId;
+  }
+  if (typeof entry.askQuestionEventId === 'string' && entry.askQuestionEventId) {
+    drained.askQuestionEventId = entry.askQuestionEventId;
   }
   if (typeof entry.askAnswerCommandId === 'string' && entry.askAnswerCommandId) {
     drained.askAnswerCommandId = entry.askAnswerCommandId;
@@ -467,6 +473,8 @@ export interface TransportSendMetadata {
   askAnswer?: true;
   /** @internal: explicit ask.question toolUseId answered by this queued/drained entry. */
   askToolUseId?: string;
+  /** @internal: explicit ask.question eventId answered by this queued/drained entry. */
+  askQuestionEventId?: string;
   /** @internal: explicit ask.answer commandId correlated with this queued/drained entry. */
   askAnswerCommandId?: string;
   /** @internal: force/preserve ask-question deferral into plain FIFO even if the question closes immediately after boundary rejection. */
@@ -2774,6 +2782,7 @@ export class TransportSessionRuntime implements SessionRuntime {
             commandMode?: unknown;
             askAnswer?: unknown;
             askToolUseId?: unknown;
+            askQuestionEventId?: unknown;
             askAnswerCommandId?: unknown;
             askQuestionBlocked?: unknown;
             askQuestionAutoNudge?: unknown;
@@ -2837,6 +2846,9 @@ export class TransportSessionRuntime implements SessionRuntime {
               ...(material.askAnswer === true ? { askAnswer: true as const } : {}),
               ...(typeof material.askToolUseId === 'string' && material.askToolUseId.trim()
                 ? { askToolUseId: material.askToolUseId.trim() }
+                : {}),
+              ...(typeof material.askQuestionEventId === 'string' && material.askQuestionEventId.trim()
+                ? { askQuestionEventId: material.askQuestionEventId.trim() }
                 : {}),
               ...(typeof material.askAnswerCommandId === 'string' && material.askAnswerCommandId.trim()
                 ? { askAnswerCommandId: material.askAnswerCommandId.trim() }
@@ -4255,6 +4267,9 @@ export class TransportSessionRuntime implements SessionRuntime {
       ...(isAskAnswer ? { askAnswer: true as const } : {}),
       ...(typeof metadata?.askToolUseId === 'string' && metadata.askToolUseId.trim()
         ? { askToolUseId: metadata.askToolUseId.trim() }
+        : {}),
+      ...(typeof metadata?.askQuestionEventId === 'string' && metadata.askQuestionEventId.trim()
+        ? { askQuestionEventId: metadata.askQuestionEventId.trim() }
         : {}),
       ...(typeof metadata?.askAnswerCommandId === 'string' && metadata.askAnswerCommandId.trim()
         ? { askAnswerCommandId: metadata.askAnswerCommandId.trim() }
@@ -6170,6 +6185,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         ...(entry.commandMode ? { commandMode: true } : {}),
         ...(entry.askAnswer ? { askAnswer: true } : {}),
         ...(entry.askToolUseId ? { askToolUseId: entry.askToolUseId } : {}),
+        ...(entry.askQuestionEventId ? { askQuestionEventId: entry.askQuestionEventId } : {}),
         ...(entry.askAnswerCommandId ? { askAnswerCommandId: entry.askAnswerCommandId } : {}),
         ...(entry.askQuestionBlocked ? { askQuestionBlocked: true } : {}),
         ...(entry.askQuestionAutoNudge ? { askQuestionAutoNudge: true } : {}),

@@ -39,6 +39,7 @@ function buildResendMetadata(
     ...(entry.commandMode ? { commandMode: true as const } : {}),
     ...(entry.askAnswer ? { askAnswer: true as const, queuePlacement: 'front' as const } : {}),
     ...(entry.askToolUseId ? { askToolUseId: entry.askToolUseId } : {}),
+    ...(entry.askQuestionEventId ? { askQuestionEventId: entry.askQuestionEventId } : {}),
     ...(entry.askAnswerCommandId ? { askAnswerCommandId: entry.askAnswerCommandId } : {}),
     ...(entry.askQuestionBlocked ? { askQuestionBlocked: true as const } : {}),
     ...(entry.supervisionReference
@@ -72,6 +73,7 @@ function buildAppendPrivateMetadata(
     ...(entry.delegationReply ? { delegationReply: entry.delegationReply } : {}),
     ...(entry.commandMode ? { commandMode: true as const } : {}),
     ...(entry.askToolUseId ? { askToolUseId: entry.askToolUseId } : {}),
+    ...(entry.askQuestionEventId ? { askQuestionEventId: entry.askQuestionEventId } : {}),
     ...(entry.askAnswerCommandId ? { askAnswerCommandId: entry.askAnswerCommandId } : {}),
     ...(entry.nonEvictable || entry.preserveExistingOnFull ? { nonEvictable: true as const } : {}),
   };

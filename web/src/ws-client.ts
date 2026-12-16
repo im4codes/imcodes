@@ -90,7 +90,14 @@ import type {
   MemorySkillAdminRecord,
 } from '@shared/memory-management.js';
 import type { MemoryProjectResolveResponsePayload } from '@shared/memory-project-options.js';
-import { ASK_ANSWER_ACK_CAPABILITY_V1, ASK_ANSWER_COMMAND } from '@shared/ask-answer.js';
+import {
+  ASK_ANSWER_ACK_CAPABILITY_V1,
+  ASK_ANSWER_COMMAND,
+  ASK_ANSWER_RESOLVED_MSG,
+  ASK_ANSWER_RESOLVED_SNAPSHOT_MSG,
+  ASK_ANSWER_RESOLVED_SYNC_MSG,
+  type AskAnswerResolvedItem,
+} from '@shared/ask-answer.js';
 import {
   MSG_COMMAND_ACK,
   MSG_COMMAND_FAILED,
@@ -285,6 +292,9 @@ export type ServerMessage =
     status: string;
     session: string;
     error?: string;
+    delivery?: string;
+    askToolUseId?: string;
+    askQuestionEventId?: string;
     activeDispatchId?: string | null;
     queueEpoch?: string;
     queueAuthorityId?: string;
@@ -293,6 +303,8 @@ export type ServerMessage =
     failedMessageEntries?: unknown;
     queueReconcilesCommandId?: string;
   }
+  | ({ type: typeof ASK_ANSWER_RESOLVED_MSG } & AskAnswerResolvedItem)
+  | { type: typeof ASK_ANSWER_RESOLVED_SNAPSHOT_MSG; serverId?: string; items: AskAnswerResolvedItem[] }
   | { type: typeof PEER_AUDIT_MESSAGES.CANDIDATES; commandId: string; ok: boolean; list?: import('../../shared/peer-audit.js').PeerAuditCandidateList; error?: string }
   | { type: typeof PEER_AUDIT_MESSAGES.QUICK_RESULT; commandId: string; ok: boolean; attemptId?: string; resultEventId?: string; error?: string }
   | { type: typeof PEER_AUDIT_MESSAGES.CANCEL_RESULT; commandId: string; ok: boolean; error?: string }
@@ -672,6 +684,7 @@ export class WsClient {
   private _resumeProbeMisses = 0;
   /** Coalesce concurrent control-plane session-list requests until the response. */
   private sessionListRequestInFlight = false;
+  private pendingAskAnswerEventId: string | undefined;
   /**
    * A busy socket can deliver timeline frames while a foreground probe is
    * waiting for its pong.  Those frames prove liveness, but must not each
@@ -1816,6 +1829,12 @@ export class WsClient {
     this.send({ type: 'get_sessions' });
   }
 
+  /** Request recently resolved interactive questions for cross-device foreground sync. */
+  requestAskResolvedSnapshot(): void {
+    if (!this._connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    this.send({ type: ASK_ANSWER_RESOLVED_SYNC_MSG });
+  }
+
   /** Authorize (or revoke) the daemon reading the local Claude token for the
    *  weekly (7d) quota. Driven by the per-user `claude_weekly_quota` pref; sent
    *  on every (re)connect and on toggle so each server the user visits honors it. */
@@ -1984,15 +2003,25 @@ export class WsClient {
    * the bridge's `command.failed` will name. Older daemons get the legacy frame
    * and no id (no confirmation will ever come).
    */
-  askAnswer(sessionName: string, answer: string, opts: { toolUseId?: string } = {}): AskAnswerSendResult {
+  /** Stage the timeline `eventId` for the next synchronous `askAnswer` call (used when `toolUseId` is empty). */
+  setPendingAskAnswerEventId(eventId?: string): void {
+    const trimmed = typeof eventId === 'string' ? eventId.trim() : '';
+    this.pendingAskAnswerEventId = trimmed || undefined;
+  }
+
+  askAnswer(sessionName: string, answer: string, opts: { toolUseId?: string; eventId?: string } = {}): AskAnswerSendResult {
     const acked = this.daemonCapabilitySnapshot?.capabilities.includes(ASK_ANSWER_ACK_CAPABILITY_V1) === true;
     const commandId = acked ? crypto.randomUUID() : undefined;
+    const stagedEventId = this.pendingAskAnswerEventId;
+    this.pendingAskAnswerEventId = undefined;
+    const effectiveEventId = opts.eventId?.trim() || stagedEventId;
     try {
       this.sendUrgent({
         type: ASK_ANSWER_COMMAND,
         sessionName,
         answer,
         ...(opts.toolUseId ? { toolUseId: opts.toolUseId } : {}),
+        ...(effectiveEventId ? { eventId: effectiveEventId } : {}),
         ...(commandId ? { commandId } : {}),
       });
     } catch (err) {

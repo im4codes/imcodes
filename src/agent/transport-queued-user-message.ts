@@ -14,6 +14,7 @@ export interface QueuedUserMessageAttribution {
   aliasAudit?: AliasSendAudit;
   messageOrigin?: ChatMessageOrigin;
   askToolUseId?: string;
+  askQuestionEventId?: string;
   askAnswerCommandId?: string;
 }
 
@@ -23,6 +24,9 @@ export function queuedUserMessageAttribution(entry: QueuedUserMessageAttribution
     ...(entry.aliasAudit ? { aliasAudit: entry.aliasAudit } : {}),
     ...(entry.messageOrigin ? { [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: entry.messageOrigin } : {}),
     ...(typeof entry.askToolUseId === 'string' && entry.askToolUseId ? { askToolUseId: entry.askToolUseId } : {}),
+    ...(typeof entry.askQuestionEventId === 'string' && entry.askQuestionEventId
+      ? { askQuestionEventId: entry.askQuestionEventId }
+      : {}),
     ...(typeof entry.askAnswerCommandId === 'string' && entry.askAnswerCommandId
       ? { askAnswerCommandId: entry.askAnswerCommandId }
       : {}),

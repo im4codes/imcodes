@@ -490,6 +490,10 @@ import {
   ASK_ANSWER_ACK_ERRORS,
   ASK_ANSWER_COMMAND,
   ASK_ANSWER_QUESTION_BINDING_CAPABILITY_V1,
+  ASK_ANSWER_RESOLVED_MSG,
+  ASK_ANSWER_RESOLVED_SNAPSHOT_MSG,
+  ASK_ANSWER_RESOLVED_SYNC_MSG,
+  type AskAnswerResolvedItem,
 } from '../../../shared/ask-answer.js';
 import {
   TCP_TUNNEL_DAEMON_MAGIC,
@@ -583,7 +587,14 @@ import {
 } from '../../../shared/push-notifications.js';
 import {
   buildDefaultAskQuestionAnswer,
+  extractToolResultIdentity,
+  isAskQuestionToolCallPayload,
+  isAsyncFallbackMcpAskToolCallEvent,
+  isCompletedNativeAskToolResultPayload,
+  isFailedToolResultPayload,
   normalizeAskQuestionsPayload,
+  readAnsweredNativeAskToolResultText,
+  resolveAskQuestionEventToolUseId,
 } from '../../../shared/ask-question-normalize.js';
 import { isCodexAsyncQuestionId } from '../../../shared/codex-user-input.js';
 import {
@@ -4006,6 +4017,23 @@ export class WsBridge {
     updatedAt: number;
   }>();
   private readonly suppressedInternalPermissionSessions = new Set<string>();
+  private readonly pendingAskAnswerMeta = new Map<string, {
+    sessionName: string;
+    toolUseId?: string;
+    eventId?: string;
+    answer?: string;
+    createdAt: number;
+  }>();
+  private readonly knownAskQuestionsBySession = new Map<string, Map<string, {
+    askKind: 'native' | 'mcp' | 'mcp_fallback';
+    toolUseId?: string;
+    eventId?: string;
+    updatedAt: number;
+  }>>();
+  private readonly resolvedAskQuestions = new Map<string, {
+    item: AskAnswerResolvedItem;
+    incognito: boolean;
+  }>();
   private readonly activeTaskParticipantsByTaskId = new Map<string, {
     executor?: string;
     auditor?: string;
@@ -10253,6 +10281,9 @@ export class WsBridge {
         }
       }
     }
+    if (!controlledTarget) {
+      this.sendAskResolvedSnapshot(ws, sendInitial);
+    }
     // Worker refresh status is durable per controlled node. Replay the latest
     // validated snapshot to browsers that connect after the daemon emitted it,
     // just like the cached capability snapshot below; otherwise a reconnecting
@@ -10691,6 +10722,12 @@ export class WsBridge {
 
       if (msg.type === SESSION_IDENTITY_WS.RESOLVE_QUERY) {
         await this.handleSessionIdentityResolveQuery(ws, msg);
+        return;
+      }
+      if (msg.type === ASK_ANSWER_RESOLVED_SYNC_MSG) {
+        if (!this.controlledTargetBrowserSockets.has(ws)) {
+          this.sendAskResolvedSnapshot(ws, (json) => safeSend(ws, json));
+        }
         return;
       }
       if (msg.type === MEMORY_WS.FEATURES_QUERY) {
@@ -12356,6 +12393,225 @@ export class WsBridge {
     return bridgeCleared || serviceCleared;
   }
 
+  private askQuestionTrackingKey(toolUseId?: string, eventId?: string): string {
+    if (toolUseId) return toolUseId;
+    if (eventId) return `event:${eventId}`;
+    return 'legacy';
+  }
+
+  private recordPendingAskAnswerMeta(
+    commandId: string,
+    sessionName: string,
+    payload: Record<string, unknown>,
+  ): void {
+    const toolUseId = typeof payload.toolUseId === 'string' && payload.toolUseId.trim()
+      ? payload.toolUseId.trim()
+      : undefined;
+    const eventId = typeof payload.eventId === 'string' && payload.eventId.trim()
+      ? payload.eventId.trim()
+      : undefined;
+    const answer = typeof payload.answer === 'string' ? payload.answer : undefined;
+    this.pendingAskAnswerMeta.set(commandId, {
+      sessionName,
+      ...(toolUseId ? { toolUseId } : {}),
+      ...(eventId ? { eventId } : {}),
+      ...(answer !== undefined ? { answer } : {}),
+      createdAt: Date.now(),
+    });
+    while (this.pendingAskAnswerMeta.size > 256) {
+      const oldest = this.pendingAskAnswerMeta.keys().next().value;
+      if (oldest === undefined) break;
+      this.pendingAskAnswerMeta.delete(oldest);
+    }
+  }
+
+  private recordKnownAskQuestionFromTimelineEvent(
+    sessionName: string,
+    rawEvent: Record<string, unknown>,
+  ): void {
+    const type = typeof rawEvent.type === 'string' ? rawEvent.type : '';
+    const payload = rawEvent.payload && typeof rawEvent.payload === 'object'
+      ? rawEvent.payload as Record<string, unknown>
+      : undefined;
+    if (!payload) return;
+    let askKind: 'native' | 'mcp' | 'mcp_fallback' | null = null;
+    if (type === 'ask.question') {
+      askKind = payload.mcpAskUser === true ? 'mcp' : 'native';
+    } else if (type === 'tool.call' && isAskQuestionToolCallPayload(payload)) {
+      askKind = isAsyncFallbackMcpAskToolCallEvent({ type, payload }) ? 'mcp_fallback' : 'native';
+    }
+    if (!askKind) return;
+    const eventId = typeof rawEvent.eventId === 'string' && rawEvent.eventId.trim()
+      ? rawEvent.eventId.trim()
+      : undefined;
+    const toolUseId = resolveAskQuestionEventToolUseId({ type, ...(eventId ? { eventId } : {}), payload }).trim() || undefined;
+    if (!toolUseId && !eventId) return;
+    const trackKey = this.askQuestionTrackingKey(toolUseId, eventId);
+    let sessionMap = this.knownAskQuestionsBySession.get(sessionName);
+    if (!sessionMap) {
+      sessionMap = new Map();
+      this.knownAskQuestionsBySession.set(sessionName, sessionMap);
+    }
+    sessionMap.set(trackKey, {
+      askKind,
+      ...(toolUseId ? { toolUseId } : {}),
+      ...(eventId ? { eventId } : {}),
+      updatedAt: Date.now(),
+    });
+    while (sessionMap.size > 64) {
+      const oldest = sessionMap.keys().next().value;
+      if (oldest === undefined) break;
+      sessionMap.delete(oldest);
+    }
+    while (this.knownAskQuestionsBySession.size > 256) {
+      const oldestSession = this.knownAskQuestionsBySession.keys().next().value;
+      if (oldestSession === undefined) break;
+      this.knownAskQuestionsBySession.delete(oldestSession);
+    }
+    this.resolvedAskQuestions.delete(`${sessionName}\0${trackKey}`);
+  }
+
+  private resolveAskQuestionFromTimelineEvent(
+    sessionName: string,
+    rawEvent: Record<string, unknown>,
+    isPrivate: boolean,
+  ): void {
+    const type = typeof rawEvent.type === 'string' ? rawEvent.type : '';
+    const payload = rawEvent.payload && typeof rawEvent.payload === 'object'
+      ? rawEvent.payload as Record<string, unknown>
+      : undefined;
+    if (!payload) return;
+    if (type === 'user.message') {
+      const askToolUseId = typeof payload.askToolUseId === 'string' && payload.askToolUseId.trim()
+        ? payload.askToolUseId.trim()
+        : undefined;
+      const askQuestionEventId = typeof payload.askQuestionEventId === 'string' && payload.askQuestionEventId.trim()
+        ? payload.askQuestionEventId.trim()
+        : undefined;
+      if (!askToolUseId && !askQuestionEventId) return;
+      const known = askToolUseId
+        ? this.knownAskQuestionsBySession.get(sessionName)?.get(askToolUseId)
+        : (askQuestionEventId
+            ? this.knownAskQuestionsBySession.get(sessionName)?.get(`event:${askQuestionEventId}`)
+            : undefined);
+      const answer = typeof payload.text === 'string' ? payload.text : undefined;
+      this.recordAndBroadcastAskAnswerResolved({
+        sessionName,
+        ...(askToolUseId ? { toolUseId: askToolUseId } : {}),
+        ...(askQuestionEventId ?? known?.eventId ? { eventId: askQuestionEventId ?? known?.eventId } : {}),
+        ...(answer !== undefined ? { answer } : {}),
+        disposition: 'answered',
+        resolvedAt: Date.now(),
+      }, isPrivate);
+      return;
+    }
+    if (type === 'tool.result') {
+      const resultId = extractToolResultIdentity(payload);
+      if (!resultId) return;
+      const known = this.knownAskQuestionsBySession.get(sessionName)?.get(resultId);
+      if (!known) return;
+      if (known.askKind === 'mcp_fallback' && isFailedToolResultPayload(payload)) {
+        this.recordAndBroadcastAskAnswerResolved({
+          sessionName,
+          ...(known.toolUseId ?? resultId ? { toolUseId: known.toolUseId ?? resultId } : {}),
+          ...(known.eventId ? { eventId: known.eventId } : {}),
+          disposition: 'dismissed',
+          resolvedAt: Date.now(),
+        }, isPrivate);
+        return;
+      }
+      if (known.askKind === 'native' && isCompletedNativeAskToolResultPayload(payload)) {
+        const answerText = readAnsweredNativeAskToolResultText(payload);
+        this.recordAndBroadcastAskAnswerResolved({
+          sessionName,
+          ...(known.toolUseId ?? resultId ? { toolUseId: known.toolUseId ?? resultId } : {}),
+          ...(known.eventId ? { eventId: known.eventId } : {}),
+          ...(answerText ? { answer: answerText } : {}),
+          disposition: 'answered',
+          resolvedAt: Date.now(),
+        }, isPrivate);
+      }
+    }
+  }
+
+  private recordAndBroadcastAskAnswerResolved(item: AskAnswerResolvedItem, isPrivate: boolean): void {
+    const trackKey = this.askQuestionTrackingKey(item.toolUseId, item.eventId);
+    const cacheKey = `${item.sessionName}\0${trackKey}`;
+    const existing = this.resolvedAskQuestions.get(cacheKey);
+    const mergedItem: AskAnswerResolvedItem = {
+      sessionName: item.sessionName,
+      ...(item.toolUseId ?? existing?.item.toolUseId ? { toolUseId: item.toolUseId ?? existing?.item.toolUseId } : {}),
+      ...(item.eventId ?? existing?.item.eventId ? { eventId: item.eventId ?? existing?.item.eventId } : {}),
+      ...(item.answer !== undefined
+        ? { answer: item.answer }
+        : (existing?.item.answer !== undefined ? { answer: existing.item.answer } : {})),
+      disposition: item.disposition,
+      resolvedAt: item.resolvedAt,
+    };
+    this.resolvedAskQuestions.delete(cacheKey);
+    this.resolvedAskQuestions.set(cacheKey, { item: mergedItem, incognito: isPrivate });
+    while (this.resolvedAskQuestions.size > 256) {
+      const oldest = this.resolvedAskQuestions.keys().next().value;
+      if (oldest === undefined) break;
+      this.resolvedAskQuestions.delete(oldest);
+    }
+    if (!isPrivate && this.clearPendingLiveActivityQuestionState(item.sessionName)) {
+      this.maybeScheduleLiveActivityUpdate();
+    }
+    if (this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) return;
+    const msgObj: Record<string, unknown> = {
+      type: ASK_ANSWER_RESOLVED_MSG,
+      ...mergedItem,
+    };
+    const rawJson = JSON.stringify(msgObj);
+    const filterForSocket = this.createShareFilter(rawJson, msgObj);
+    for (const bs of this.browserSockets) {
+      if (this.controlledTargetBrowserSockets.has(bs)) continue;
+      if (this.browserShareStates.has(bs)) {
+        if (isPrivate) continue;
+        const outgoing = filterForSocket(bs);
+        if (!outgoing) continue;
+        try {
+          safeSend(bs, outgoing);
+        } catch {
+          this.browserSockets.delete(bs);
+        }
+        continue;
+      }
+      if (isPrivate && !this.isOwnerBrowserSocket(bs, this.browserUserIds.get(bs))) continue;
+      try {
+        safeSend(bs, rawJson);
+      } catch {
+        this.browserSockets.delete(bs);
+      }
+    }
+  }
+
+  private sendAskResolvedSnapshot(ws: WebSocket, sendFn: (json: string) => void): void {
+    if (this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) return;
+    if (this.controlledTargetBrowserSockets.has(ws) || this.resolvedAskQuestions.size === 0) return;
+    const isShare = this.browserShareStates.has(ws);
+    const isOwner = !isShare && this.isOwnerBrowserSocket(ws, this.browserUserIds.get(ws));
+    const items: AskAnswerResolvedItem[] = [];
+    for (const entry of this.resolvedAskQuestions.values()) {
+      if (entry.incognito && (isShare || !isOwner)) continue;
+      items.push(entry.item);
+    }
+    if (items.length === 0) return;
+    const msgObj: Record<string, unknown> = {
+      type: ASK_ANSWER_RESOLVED_SNAPSHOT_MSG,
+      serverId: this.serverId,
+      items,
+    };
+    const rawJson = JSON.stringify(msgObj);
+    if (isShare) {
+      const outgoing = this.filterShareOutgoingJson(ws, msgObj, rawJson);
+      if (outgoing) sendFn(outgoing);
+      return;
+    }
+    sendFn(rawJson);
+  }
+
   private maybeScheduleLiveActivityUpdate(options?: { reason?: LiveActivityUpdateReason }): void {
     WsBridge.ensureLiveActivityBridgeProvider();
     if (this.disposed || !this.authenticated || this.daemonNodeRole === NODE_ROLE.CONTROLLED) return;
@@ -13630,6 +13886,9 @@ export class WsBridge {
       }
       const isPrivate = isIncognitoSession(rawEvent.payload) || this.incognitoSessions.has(sessionId);
       withSessionPrivacy(undefined, isPrivate, () => {
+        if (rawEvent.type === 'ask.question' || rawEvent.type === 'tool.call') {
+          this.recordKnownAskQuestionFromTimelineEvent(sessionId, rawEvent);
+        }
         if (rawEvent.type === 'user.message') {
           const payload = rawEvent.payload as Record<string, unknown> | undefined;
           const commandId = typeof payload?.commandId === 'string' ? payload.commandId : '';
@@ -13637,6 +13896,10 @@ export class WsBridge {
           if (!isPrivate && this.clearPendingLiveActivityQuestionState(sessionId)) {
             this.maybeScheduleLiveActivityUpdate();
           }
+          this.resolveAskQuestionFromTimelineEvent(sessionId, rawEvent, isPrivate);
+        }
+        if (rawEvent.type === 'tool.result') {
+          this.resolveAskQuestionFromTimelineEvent(sessionId, rawEvent, isPrivate);
         }
         if (rawEvent.type === 'ask.question' && !isPrivate) {
           const payload = rawEvent.payload && typeof rawEvent.payload === 'object'
@@ -13776,6 +14039,26 @@ export class WsBridge {
           this.activeDispatchIds.delete(sessionName);
         }
         const restWaiter = this.pendingRestAskAnswers.get(commandId);
+        const askMeta = this.pendingAskAnswerMeta.get(commandId);
+        this.pendingAskAnswerMeta.delete(commandId);
+        if (status === 'accepted' || status === 'accepted_legacy') {
+          const ackToolUseId = typeof msg.askToolUseId === 'string' && msg.askToolUseId.trim()
+            ? msg.askToolUseId.trim()
+            : askMeta?.toolUseId;
+          const ackEventId = typeof msg.askQuestionEventId === 'string' && msg.askQuestionEventId.trim()
+            ? msg.askQuestionEventId.trim()
+            : askMeta?.eventId;
+          if (askMeta || ackToolUseId || ackEventId) {
+            this.recordAndBroadcastAskAnswerResolved({
+              sessionName,
+              ...(ackToolUseId ? { toolUseId: ackToolUseId } : {}),
+              ...(ackEventId ? { eventId: ackEventId } : {}),
+              ...(askMeta?.answer !== undefined ? { answer: askMeta.answer } : {}),
+              disposition: 'answered',
+              resolvedAt: Date.now(),
+            }, this.incognitoSessions.has(sessionName));
+          }
+        }
         if (restWaiter && restWaiter.generation === this.daemonGeneration && restWaiter.sessionName === sessionName) {
           if (this.pendingRestAskAnswers.get(commandId)?.token === restWaiter.token) {
             this.pendingRestAskAnswers.delete(commandId);
@@ -16753,6 +17036,10 @@ export class WsBridge {
     if (this.inflightCommands.has(commandId)) {
       return;
     }
+    const parsedOutbound = this.tryParseJsonRecord(raw);
+    if (parsedOutbound?.type === ASK_ANSWER_COMMAND) {
+      this.recordPendingAskAnswerMeta(commandId, sessionName, parsedOutbound);
+    }
 
     if (this.isDaemonConnected() && this.daemonWs) {
       const entry: InflightCommand = {
@@ -17220,6 +17507,9 @@ export class WsBridge {
       return;
     }
     this.emitCommandFailed(entry.browser, entry.commandId, entry.sessionName, reason);
+    if (type === ASK_ANSWER_COMMAND) {
+      this.pendingAskAnswerMeta.delete(entry.commandId);
+    }
   }
 
   /** Start periodic GC timer (idempotent). */
@@ -17241,6 +17531,11 @@ export class WsBridge {
     // GC dedup LRU
     for (const [id, ts] of this.seenCommandAcks) {
       if (now - ts > ACK_DEDUP_TTL_MS) this.seenCommandAcks.delete(id);
+    }
+    for (const [id, meta] of this.pendingAskAnswerMeta) {
+      if (now - meta.createdAt > ACK_DEDUP_TTL_MS && !this.inflightCommands.has(id) && !this.pendingRestAskAnswers.has(id)) {
+        this.pendingAskAnswerMeta.delete(id);
+      }
     }
     this.commandAckOrigins.sweep(now);
     if (this.inflightCommands.size === 0 && this.seenCommandAcks.size === 0
@@ -20688,6 +20983,7 @@ export class WsBridge {
     }
 
     const message = JSON.stringify({ type: ASK_ANSWER_COMMAND, ...payload });
+    this.recordPendingAskAnswerMeta(commandId, sessionName, payload);
     const entryToken = Symbol(`ask-answer-${commandId}`);
     const entry = {
       token: entryToken,

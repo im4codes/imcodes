@@ -23,6 +23,7 @@ import {
   extractAskQuestionsFromToolCallPayload,
   isAskQuestionToolCallPayload,
   isAsyncFallbackMcpAskToolCallEvent,
+  isCompletedNativeAskToolResultPayload,
   isFailedToolResultPayload,
   isMcpSurfacedAskResultPayload,
   normalizeAskQuestionsPayload,
@@ -363,13 +364,19 @@ import {
 } from './ask-question-dismiss.js';
 import { AskAnswerTracker, type AskAnswerFailure } from './ask-answer-tracker.js';
 import { AskAnswerFailedDialog } from './components/AskAnswerFailedDialog.js';
-import { ASK_ANSWER_ACK_WAIT_MS } from '@shared/ask-answer.js';
+import {
+  ASK_ANSWER_ACK_WAIT_MS,
+  ASK_ANSWER_RESOLVED_MSG,
+  ASK_ANSWER_RESOLVED_SNAPSHOT_MSG,
+  type AskAnswerResolvedItem,
+} from '@shared/ask-answer.js';
 import {
   PRE_ASK_FLUSH_REORDER_WINDOW_MS,
   extractToolResultIdentity,
   isHumanUserMessage,
   isInteractiveNonBlockingAskEvent,
   isStaleLiveAskQuestionEvent,
+  readUserMessageAskQuestionEventId,
   readUserMessageAskToolUseId,
   resolveSnapshotAskEventTs,
   resolveSnapshotAskKind,
@@ -4315,6 +4322,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         cancelPending = null;
         lastSyncAt = Date.now();
         wsRef.current?.requestSessionList();
+        wsRef.current?.requestAskResolvedSnapshot?.();
       });
     };
     document.addEventListener('visibilitychange', onVisibleSyncSessions);
@@ -11534,6 +11542,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const submitAskQuestionAnswer = useCallback((sessionName: string, toolUseId: string, answer: string, eventId?: string): boolean => {
     const ws = wsRef.current;
+    ws?.setPendingAskAnswerEventId?.(eventId);
     const sent = ws?.askAnswer(
       sessionName,
       answer,
@@ -12366,9 +12375,59 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       });
     }
 
+    const applyResolvedAskQuestionFromRemote = (item: AskAnswerResolvedItem): void => {
+      const resolvedSessionName = typeof item.sessionName === 'string' ? item.sessionName.trim() : '';
+      if (!resolvedSessionName) return;
+      const resolvedToolUseId = typeof item.toolUseId === 'string' ? item.toolUseId.trim() : '';
+      const resolvedEventId = typeof item.eventId === 'string' ? item.eventId.trim() : '';
+      const resolvedAnswer = typeof item.answer === 'string' ? item.answer.trim() : '';
+      const disposition = item.disposition === 'dismissed' ? 'dismissed' : 'answered';
+      if (disposition === 'answered' && resolvedAnswer && hasPendingQuestionIdentity(resolvedToolUseId, resolvedEventId)) {
+        recordSubmittedQuestionAnswer(
+          targetServerId,
+          resolvedSessionName,
+          resolvedToolUseId,
+          resolvedEventId || undefined,
+          resolvedAnswer,
+          true,
+        );
+      }
+      dismissPendingQuestionCard(
+        resolvedSessionName,
+        resolvedToolUseId,
+        resolvedEventId || undefined,
+        disposition,
+      );
+    };
+
     const unsub = ws.onMessage((msg) => {
       if (isStaleSocket()) return;
       askAnswerTrackerRef.current?.handle(msg);
+      if (msg.type === ASK_ANSWER_RESOLVED_MSG) {
+        applyResolvedAskQuestionFromRemote(msg);
+        return;
+      }
+      if (msg.type === ASK_ANSWER_RESOLVED_SNAPSHOT_MSG) {
+        for (const item of msg.items) {
+          applyResolvedAskQuestionFromRemote(item);
+        }
+        return;
+      }
+      if (
+        msg.type === 'command.ack'
+        && (msg.status === 'accepted' || msg.status === 'accepted_legacy')
+        && typeof msg.session === 'string'
+        && msg.session
+        && (msg.askToolUseId || msg.askQuestionEventId)
+      ) {
+        applyResolvedAskQuestionFromRemote({
+          sessionName: msg.session,
+          ...(msg.askToolUseId ? { toolUseId: msg.askToolUseId } : {}),
+          ...(msg.askQuestionEventId ? { eventId: msg.askQuestionEventId } : {}),
+          disposition: 'answered',
+          resolvedAt: Date.now(),
+        });
+      }
       if (msg.type === QUICK_DATA_UPDATED_MSG) {
         notifyQuickDataUpdatedFromServer(msg.version);
         return;
@@ -12421,8 +12480,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const sessionName = typeof event.sessionId === 'string' ? event.sessionId : '';
         if (sessionName && isHumanUserMessage(event)) {
           const answeredId = readUserMessageAskToolUseId(event.payload);
-          if (answeredId) {
-            dismissPendingQuestionCard(sessionName, answeredId, undefined, 'answered');
+          const answeredEventId = readUserMessageAskQuestionEventId(event.payload);
+          if (answeredId || answeredEventId) {
+            const answerText = typeof event.payload?.text === 'string' ? event.payload.text.trim() : '';
+            if (answerText) {
+              recordSubmittedQuestionAnswer(targetServerId, sessionName, answeredId, answeredEventId || undefined, answerText, true);
+            }
+            dismissPendingQuestionCard(sessionName, answeredId, answeredEventId || undefined, 'answered');
           } else {
             const userEventTs = typeof event.ts === 'number' && Number.isFinite(event.ts) ? event.ts : undefined;
             setPendingQuestions((prev) => {
@@ -12507,11 +12571,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           const surfacedAck = isMcpSurfacedAskResultPayload(event.payload);
           const failedResult = isFailedToolResultPayload(event.payload);
           const nativeAnswerText = readAnsweredNativeAskToolResultText(event.payload);
+          const completedNative = isCompletedNativeAskToolResultPayload(event.payload);
           const resolveDisposition = (askKind?: 'native' | 'mcp' | 'mcp_fallback'): 'answered' | 'dismissed' | null => {
             if (surfacedAck) return null;
             if (askKind === 'mcp') return null;
             if (askKind === 'mcp_fallback') return failedResult ? 'dismissed' : null;
-            return nativeAnswerText.length > 0 ? 'answered' : null;
+            return completedNative ? 'answered' : null;
           };
           setPendingQuestions((prev) => {
             const answeredKeysToClose = new Set<string>();
@@ -12533,6 +12598,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                     dismissedKeysToClose.add(pqKey);
                   } else {
                     answeredKeysToClose.add(pqKey);
+                    if (nativeAnswerText.length > 0) {
+                      recordSubmittedQuestionAnswer(targetServerId, sessionName, pq.toolUseId, pq.eventId, nativeAnswerText, true);
+                    }
                   }
                 }
                 historyPendingKeysRef.current.delete(pqKey);
@@ -12563,7 +12631,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               }
             }
             const pendingClearKey = JSON.stringify([targetServerId, sessionName, resultToolUseId]);
-            const shouldClearPending = !surfacedAck && (nativeAnswerText.length > 0 || failedResult);
+            const shouldClearPending = !surfacedAck && (completedNative || failedResult);
             const matchedPendingClear = shouldClearPending && pendingNotificationClearsRef.current.delete(pendingClearKey);
             if (matched || matchedMeta || matchedPendingClear) {
               if (answeredKeysToClose.size > 0) {

@@ -106,6 +106,8 @@ export interface ResendEntry {
   askAnswer?: true;
   /** @internal: explicit ask.question toolUseId answered by this resend entry. */
   askToolUseId?: string;
+  /** @internal: explicit ask.question eventId answered when toolUseId is absent. */
+  askQuestionEventId?: string;
   /** @internal: explicit ask.answer commandId correlated with this resend entry. */
   askAnswerCommandId?: string;
   /** @internal: ask-question deferral policy preserved across runtime replacement. */
@@ -375,6 +377,7 @@ function enqueueResendInternal(
     ...(normalizedEntry.commandMode ? { commandMode: true } : {}),
     ...(normalizedEntry.askAnswer ? { askAnswer: true } : {}),
     ...(normalizedEntry.askToolUseId ? { askToolUseId: normalizedEntry.askToolUseId } : {}),
+    ...(normalizedEntry.askQuestionEventId ? { askQuestionEventId: normalizedEntry.askQuestionEventId } : {}),
     ...(normalizedEntry.askAnswerCommandId ? { askAnswerCommandId: normalizedEntry.askAnswerCommandId } : {}),
     ...(normalizedEntry.askQuestionBlocked ? { askQuestionBlocked: true } : {}),
     ...(normalizedEntry.timelineCommitted ? { timelineCommitted: true } : {}),

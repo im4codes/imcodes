@@ -1,4 +1,9 @@
-import { ASK_ANSWER_COMMAND } from '../../../shared/ask-answer.js';
+import {
+  ASK_ANSWER_COMMAND,
+  ASK_ANSWER_RESOLVED_MSG,
+  ASK_ANSWER_RESOLVED_SNAPSHOT_MSG,
+  ASK_ANSWER_RESOLVED_SYNC_MSG,
+} from '../../../shared/ask-answer.js';
 import { TASK_PAIR_DECISION_MSG } from '../../../shared/task-pair-decision.js';
 import { TASK_PAIR_SCHEDULING_FIELD } from '../../../shared/task-pair-suspension.js';
 import { TASK_PAIR_TITLE_ACCESS_FIELD } from '../../../shared/task-pair-title-access.js';
@@ -222,6 +227,7 @@ export const SHARE_WS_COMMAND_POLICY_INVENTORY: readonly ShareBridgeCommandInven
   { bridgeCommand: SESSION_IDENTITY_WS.RESOLVE_QUERY, sharedCommand: SHARE_BROWSER_COMMANDS.SESSION_IDENTITY_REFRESH, policy: { kind: 'participant-covered-action' } },
   { bridgeCommand: DAEMON_COMMAND_TYPES.SESSION_IDENTITY_REFRESH, sharedCommand: SHARE_BROWSER_COMMANDS.SESSION_IDENTITY_REFRESH, policy: { kind: 'participant-covered-action' } },
   { bridgeCommand: 'get_sessions', sharedCommand: SHARE_BROWSER_COMMANDS.SESSION_LIST, policy: { kind: 'allow-covered-read', requireTarget: false } },
+  { bridgeCommand: ASK_ANSWER_RESOLVED_SYNC_MSG, sharedCommand: SHARE_BROWSER_COMMANDS.SESSION_LIST, policy: { kind: 'allow-covered-read', requireTarget: false } },
   { bridgeCommand: 'discussion.comment', sharedCommand: SHARE_BROWSER_COMMANDS.DISCUSSION_COMMENT, policy: { kind: 'allow-covered-read', requireTarget: false } },
   { bridgeCommand: 'fs.ls', sharedCommand: SHARE_BROWSER_COMMANDS.FILE_BROWSE, policy: { kind: 'allow-covered-read', requireTarget: true } },
   { bridgeCommand: 'fs.read', sharedCommand: SHARE_BROWSER_COMMANDS.FILE_READ, policy: { kind: 'allow-covered-read', requireTarget: true } },
@@ -376,6 +382,12 @@ export const SHARE_SCOPED_DAEMON_MESSAGE_POLICY = new Map<string, DaemonMessageP
   ['session.tool', { target: sessionFieldTarget }],
   ['command.ack', { target: sessionFieldTarget, redact: redactActiveDispatchForViewers }],
   ['command.failed', { target: sessionFieldTarget }],
+  [ASK_ANSWER_RESOLVED_MSG, { target: sessionNameFieldTarget }],
+  [ASK_ANSWER_RESOLVED_SNAPSHOT_MSG, {
+    target: serverFieldTarget,
+    redact: redactAskAnswerResolvedSnapshot,
+    scopesServerTargetInRedact: true,
+  }],
   ['subsession.response', { target: sessionNameFieldTarget }],
   ['subsession.created', { target: serverFieldTarget, redact: redactSubsessionCreated, scopesServerTargetInRedact: true }],
   ['subsession.removed', { target: serverFieldTarget, redact: redactSubsessionRemoved, scopesServerTargetInRedact: true }],
@@ -1849,4 +1861,18 @@ function redactRepoDaemonMessage(
     return msg;
   }
   return null;
+}
+
+function redactAskAnswerResolvedSnapshot(
+  msg: Record<string, unknown>,
+  state: ShareScopedSocketState,
+): Record<string, unknown> | null {
+  const items = Array.isArray(msg.items) ? msg.items : [];
+  const filtered = items.filter((item) => {
+    if (!item || typeof item !== 'object') return false;
+    const sessionName = (item as Record<string, unknown>).sessionName;
+    return typeof sessionName === 'string' && sessionName.trim().length > 0 && shareStateCoversSession(state, sessionName);
+  });
+  if (filtered.length === 0) return null;
+  return { ...msg, items: filtered };
 }

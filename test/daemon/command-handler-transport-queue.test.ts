@@ -1744,13 +1744,46 @@ describe('handleWebCommand transport queue behavior', () => {
       getTransportRuntimeMock.mockReturnValue({ providerSessionId: 'route-transport', send, cancel });
 
       handleWebCommand({
-        type: ASK_ANSWER_COMMAND, sessionName: 'deck_transport_brain', answer: 'B', commandId: 'ans-q', toolUseId: 'toolu_q',
+        type: ASK_ANSWER_COMMAND, sessionName: 'deck_transport_brain', answer: 'B', commandId: 'ans-q', toolUseId: 'toolu_q', eventId: 'evt-q',
       }, serverLink as any);
       await flushAsync();
 
       expect(cancel).toHaveBeenCalledTimes(1);
       expect(userMessageEmits()).toHaveLength(0);
-      expect(ackCalls('ans-q')).toEqual([expect.objectContaining({ status: 'accepted', delivery: ASK_ANSWER_DELIVERY.QUEUED })]);
+      expect(ackCalls('ans-q')).toEqual([
+        expect.objectContaining({
+          status: 'accepted',
+          delivery: ASK_ANSWER_DELIVERY.QUEUED,
+          askToolUseId: 'toolu_q',
+          askQuestionEventId: 'evt-q',
+        }),
+      ]);
+    });
+
+    it('forwards askQuestionEventId on command.ack and user.message when toolUseId is empty', async () => {
+      const send = vi.fn(() => 'sent');
+      getProviderMock.mockReturnValue({ id: 'mock-provider' });
+      getTransportRuntimeMock.mockReturnValue({ providerSessionId: 'route-transport', send, cancel: vi.fn(async () => {}) });
+
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND, sessionName: 'deck_transport_brain', answer: 'Confirm', commandId: 'ans-evt-only', toolUseId: '', eventId: 'evt-empty-tool',
+      }, serverLink as any);
+      await flushAsync();
+
+      expect(ackCalls('ans-evt-only')).toEqual([
+        expect.objectContaining({
+          status: 'accepted',
+          delivery: ASK_ANSWER_DELIVERY.SENT,
+          askQuestionEventId: 'evt-empty-tool',
+        }),
+      ]);
+      expect(userMessageEmits()).toHaveLength(1);
+      expect(userMessageEmits()[0]?.[2]).toEqual(
+        expect.objectContaining({
+          text: 'Confirm',
+          askQuestionEventId: 'evt-empty-tool',
+        }),
+      );
     });
 
     it('re-emits the SAME ack for a bridge redispatch instead of delivering the answer twice', async () => {
