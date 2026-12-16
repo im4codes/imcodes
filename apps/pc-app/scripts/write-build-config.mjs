@@ -9,6 +9,7 @@ import {
   parseLocaleDefaultServers,
   resolveLocaleDefaultServers,
 } from '../../../shared/locale-default-servers.ts';
+import { writePcAppSharedApiKeyBindJson } from '../src/shared-api-key-bind.ts';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 export const PC_APP_DIR = resolve(SCRIPT_DIR, '..');
@@ -339,6 +340,9 @@ export function writePcAppBuildConfig({
   const payload = { localeDefaultServers };
   mkdirSync(dirname(outFile), { recursive: true });
   writeFileSync(outFile, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+  writePcAppSharedApiKeyBindJson({
+    outFile: join(dirname(outFile), 'src', 'shared-api-key-bind.json'),
+  });
   return payload;
 }
 

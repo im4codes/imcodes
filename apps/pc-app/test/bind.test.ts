@@ -12,8 +12,9 @@ import {
   HEADER_CSRF as SHARED_HEADER_CSRF,
 } from '../../../shared/cookie-names.js';
 import { API_KEY_SCOPE_BIND_ONLY as SHARED_API_KEY_SCOPE_BIND_ONLY } from '../../../shared/api-key-bind.js';
+// @ts-expect-error ESM script module
+import { writePcAppBuildConfig } from '../scripts/write-build-config.mjs';
 import {
-  API_KEY_SCOPE_BIND_ONLY,
   BindCoordinator,
   COOKIE_CSRF,
   COOKIE_SESSION,
@@ -32,6 +33,10 @@ import {
   type CookieLike,
   type CookiesChangeEventLike,
 } from '../src/bind.js';
+import {
+  getApiKeyScopeBindOnly,
+  resetSharedApiKeyBindCacheForTests,
+} from '../src/shared-api-key-bind.js';
 import {
   BIND_FAILURE_PROMPT_ORIGIN,
   buildBindFailurePromptDataUrl,
@@ -151,15 +156,52 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
     rmSync(tempRoot, { recursive: true, force: true });
   });
 
-  it('matches shared COOKIE_SESSION/COOKIE_CSRF/HEADER_CSRF constants and strictly checks cookie same-origin / domain / path / scheme', () => {
+  it('matches shared COOKIE_SESSION/COOKIE_CSRF/HEADER_CSRF/API_KEY_SCOPE_BIND_ONLY without duplicating bind_only in pc-app runtime source', () => {
     expect(COOKIE_SESSION).toBe(SHARED_COOKIE_SESSION);
     expect(COOKIE_SESSION).toBe('rcc_session');
     expect(COOKIE_CSRF).toBe(SHARED_COOKIE_CSRF);
     expect(COOKIE_CSRF).toBe('rcc_csrf');
     expect(HEADER_CSRF).toBe(SHARED_HEADER_CSRF);
     expect(HEADER_CSRF).toBe('X-CSRF-Token');
-    expect(API_KEY_SCOPE_BIND_ONLY).toBe(SHARED_API_KEY_SCOPE_BIND_ONLY);
-    expect(API_KEY_SCOPE_BIND_ONLY).toBe('bind_only');
+
+    resetSharedApiKeyBindCacheForTests();
+    expect(getApiKeyScopeBindOnly()).toBe(SHARED_API_KEY_SCOPE_BIND_ONLY);
+
+    const bindSource = readFileSync(path.resolve(import.meta.dirname, '../src/bind.ts'), 'utf8');
+    const sharedLoaderSource = readFileSync(
+      path.resolve(import.meta.dirname, '../src/shared-api-key-bind.ts'),
+      'utf8',
+    );
+    expect(bindSource).not.toContain(`'${SHARED_API_KEY_SCOPE_BIND_ONLY}'`);
+    expect(bindSource).not.toContain(`"${SHARED_API_KEY_SCOPE_BIND_ONLY}"`);
+    expect(sharedLoaderSource).not.toContain(`'${SHARED_API_KEY_SCOPE_BIND_ONLY}'`);
+    expect(sharedLoaderSource).not.toContain(`"${SHARED_API_KEY_SCOPE_BIND_ONLY}"`);
+
+    const buildRoot = mkdtempSync(path.join(os.tmpdir(), 'imcodes-pc-bind-artifact-'));
+    try {
+      const outBuildConfig = path.join(buildRoot, 'dist', 'build-config.json');
+      writePcAppBuildConfig({ env: {}, outFile: outBuildConfig });
+      const generatedJsonPath = path.join(buildRoot, 'dist', 'src', 'shared-api-key-bind.json');
+      expect(existsSync(generatedJsonPath)).toBe(true);
+      expect(JSON.parse(readFileSync(generatedJsonPath, 'utf8'))).toEqual({
+        API_KEY_SCOPE_BIND_ONLY: SHARED_API_KEY_SCOPE_BIND_ONLY,
+      });
+      // Packaged Electron ASAR has no shared/ directory — verify standalone resolution from the generated artifact.
+      expect(
+        getApiKeyScopeBindOnly({
+          generatedJsonPath,
+          sharedSourcePath: path.join(buildRoot, 'nonexistent', 'shared', 'api-key-bind.ts'),
+        }),
+      ).toBe(SHARED_API_KEY_SCOPE_BIND_ONLY);
+      expect(() =>
+        getApiKeyScopeBindOnly({
+          generatedJsonPath: path.join(buildRoot, 'missing.json'),
+          sharedSourcePath: path.join(buildRoot, 'missing.ts'),
+        }),
+      ).toThrow(/Unable to locate shared\/api-key-bind\.ts/);
+    } finally {
+      rmSync(buildRoot, { recursive: true, force: true });
+    }
 
     expect(
       sameOriginCookie({ name: 'rcc_session', domain: 'app.im.codes', path: '/', secure: true }, 'https://app.im.codes'),
@@ -276,7 +318,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
     expect(sentHeaders[HEADER_CSRF]).toBe('authoritative-csrf-1');
     expect(JSON.parse(String(fetchCalls[0]?.init?.body))).toEqual({
       label: 'PC App · studio-mac',
-      scope: API_KEY_SCOPE_BIND_ONLY,
+      scope: SHARED_API_KEY_SCOPE_BIND_ONLY,
     });
     expect(fetchCalls[1]?.url).toBe('https://app.im.codes/api/auth/user/me/keys/key_123');
     expect(fetchCalls[1]?.init?.method).toBe('DELETE');
@@ -3727,13 +3769,175 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
       expect(notifications).toHaveLength(1);
       expect(JSON.parse(fetchCalls[0]?.body ?? '{}')).toEqual({
         label: 'PC App · linux-box',
-        scope: API_KEY_SCOPE_BIND_ONLY,
+        scope: SHARED_API_KEY_SCOPE_BIND_ONLY,
       });
       expect(fetchCalls.map((c) => `${c.method} ${c.url}`)).toEqual([
         `POST ${origin}/api/auth/user/me/keys`,
         `DELETE ${origin}/api/auth/user/me/keys/key_resilient_1`,
       ]);
     }
+  });
+
+  it('does not block bind completion, state updates, or notifications when DELETE revocation hangs or throws synchronously', async () => {
+    const origin = 'https://app.im.codes';
+    const cookies = createFakeCookies({
+      [origin]: [
+        { name: COOKIE_SESSION, value: 'jwt-hanging-delete' },
+        { name: COOKIE_CSRF, value: 'csrf-hanging-delete' },
+      ],
+    });
+
+    // 1. Controlled unfinished DELETE must never block bind completion / onStateChanged / showNotification.
+    let resolvePendingDelete!: (res: Response) => void;
+    let deleteSettled = false;
+    let deleteSignal: AbortSignal | undefined;
+    let stateChanged = 0;
+    const notifications: Array<{ title: string; body: string }> = [];
+    const fetchCalls: Array<{ method: string; url: string; headers?: Record<string, string> }> = [];
+    const imcodesHome = path.join(tempRoot, 'home-hanging-delete');
+    mkdirSync(imcodesHome, { recursive: true });
+
+    const coord = new BindCoordinator({
+      platform: 'linux',
+      imcodesHome,
+      resourcesPath,
+      plistPath,
+      mintTimeoutMs: 5_000,
+      hostname: () => 'linux-hanging',
+      getCurrentTrustedOrigin: () => origin,
+      onDidNavigateTrustedOrigin: () => () => {},
+      createPromptWindow: (() => {
+        throw new Error('unused');
+      }) as PromptWindowFactory,
+      showMessageBox: async () => ({ response: 0 }),
+      showNotification: (opts) => notifications.push(opts),
+      onStateChanged: () => {
+        stateChanged += 1;
+      },
+      probeSystemTmux: () => true,
+      fetch: ((url: string | URL | Request, init?: RequestInit) => {
+        const method = init?.method ?? 'GET';
+        fetchCalls.push({
+          method,
+          url: String(url),
+          headers: init?.headers as Record<string, string> | undefined,
+        });
+        if (method === 'POST') {
+          return Promise.resolve(
+            new Response(JSON.stringify({ id: 'key_hang_1', apiKey: 'deck_hang_1' }), { status: 201 }),
+          );
+        }
+        deleteSignal = init?.signal ?? undefined;
+        return new Promise<Response>((resolve) => {
+          resolvePendingDelete = (res) => {
+            deleteSettled = true;
+            resolve(res);
+          };
+        });
+      }) as typeof globalThis.fetch,
+      runCli: async () => {
+        writeFileSync(
+          path.join(imcodesHome, 'server.json'),
+          JSON.stringify({
+            serverId: 'srv_hang',
+            token: 'tok_hang',
+            workerUrl: origin,
+            serverName: 'linux-hanging',
+            boundAt: Date.now(),
+          }),
+        );
+        return { status: 0, signal: null, timedOut: false, stdout: 'Bound', stderr: '' };
+      },
+    });
+
+    const outcome = await coord.maybeBind(origin, cookies);
+    expect(outcome).toEqual({ status: 'bound' });
+    // Bind resolved, state refreshed, and notification emitted BEFORE the hanging DELETE settles.
+    expect(deleteSettled).toBe(false);
+    expect(stateChanged).toBe(1);
+    expect(notifications).toHaveLength(1);
+    expect(fetchCalls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      `POST ${origin}/api/auth/user/me/keys`,
+      `DELETE ${origin}/api/auth/user/me/keys/key_hang_1`,
+    ]);
+    expect(fetchCalls[1]?.headers?.[HEADER_CSRF]).toBe('csrf-hanging-delete');
+    expect(deleteSignal).toBeInstanceOf(AbortSignal);
+    expect(deleteSignal?.aborted).toBe(false);
+
+    // Settling the background DELETE later produces no duplicate updates or notifications.
+    resolvePendingDelete(new Response(null, { status: 204 }));
+    await Promise.resolve();
+    expect(deleteSettled).toBe(true);
+    expect(stateChanged).toBe(1);
+    expect(notifications).toHaveLength(1);
+
+    // 2. Synchronous throw inside fetchImpl on DELETE also leaves bind completion & notifications intact.
+    let syncStateChanged = 0;
+    const syncNotifications: Array<{ title: string; body: string }> = [];
+    const syncCoord = new BindCoordinator({
+      platform: 'linux',
+      imcodesHome: path.join(tempRoot, 'home-sync-throw-delete'),
+      resourcesPath,
+      plistPath,
+      hostname: () => 'linux-sync-throw',
+      getCurrentTrustedOrigin: () => origin,
+      onDidNavigateTrustedOrigin: () => () => {},
+      createPromptWindow: (() => {
+        throw new Error('unused');
+      }) as PromptWindowFactory,
+      showMessageBox: async () => ({ response: 0 }),
+      showNotification: (opts) => syncNotifications.push(opts),
+      onStateChanged: () => {
+        syncStateChanged += 1;
+      },
+      probeSystemTmux: () => true,
+      fetch: ((_url: string | URL | Request, init?: RequestInit) => {
+        if ((init?.method ?? 'GET') === 'POST') {
+          return Promise.resolve(
+            new Response(JSON.stringify({ id: 'key_sync_1', apiKey: 'deck_sync_1' }), { status: 201 }),
+          );
+        }
+        throw new Error('sync_fetch_boom');
+      }) as typeof globalThis.fetch,
+      runCli: async () => ({ status: 0, signal: null, timedOut: false, stdout: 'Bound', stderr: '' }),
+    });
+
+    await expect(syncCoord.maybeBind(origin, cookies)).resolves.toEqual({ status: 'bound' });
+    expect(syncStateChanged).toBe(1);
+    expect(syncNotifications).toHaveLength(1);
+
+    // 3. Disposing while a background DELETE is still hanging aborts its AbortController cleanly.
+    let disposeSignal: AbortSignal | undefined;
+    const disposeCoord = new BindCoordinator({
+      platform: 'linux',
+      imcodesHome: path.join(tempRoot, 'home-dispose-hang-delete'),
+      resourcesPath,
+      plistPath,
+      hostname: () => 'linux-dispose-hang',
+      getCurrentTrustedOrigin: () => origin,
+      onDidNavigateTrustedOrigin: () => () => {},
+      createPromptWindow: (() => {
+        throw new Error('unused');
+      }) as PromptWindowFactory,
+      showMessageBox: async () => ({ response: 0 }),
+      showNotification: () => {},
+      probeSystemTmux: () => true,
+      fetch: ((_url: string | URL | Request, init?: RequestInit) => {
+        if ((init?.method ?? 'GET') === 'POST') {
+          return Promise.resolve(
+            new Response(JSON.stringify({ id: 'key_disp_1', apiKey: 'deck_disp_1' }), { status: 201 }),
+          );
+        }
+        disposeSignal = init?.signal ?? undefined;
+        return new Promise<Response>(() => {});
+      }) as typeof globalThis.fetch,
+      runCli: async () => ({ status: 0, signal: null, timedOut: false, stdout: 'Bound', stderr: '' }),
+    });
+
+    await expect(disposeCoord.maybeBind(origin, cookies)).resolves.toEqual({ status: 'bound' });
+    expect(disposeSignal?.aborted).toBe(false);
+    disposeCoord.dispose();
+    expect(disposeSignal?.aborted).toBe(true);
   });
 
   it('retains reusable bind_only key on pre-launch failure and revokes it once retry succeeds', async () => {
@@ -3811,7 +4015,7 @@ describe('PC App V1 Phase B: bind flow, replace prompt, bundled tmux, and Launch
     expect(attempt).toBe(2);
     expect(JSON.parse(fetchCalls[0]?.body ?? '{}')).toEqual({
       label: 'PC App · win-retry',
-      scope: API_KEY_SCOPE_BIND_ONLY,
+      scope: SHARED_API_KEY_SCOPE_BIND_ONLY,
     });
     expect(fetchCalls.map((c) => `${c.method} ${c.url}`)).toEqual([
       `POST ${origin}/api/auth/user/me/keys`,

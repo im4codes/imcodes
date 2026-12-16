@@ -7,13 +7,12 @@ import { normalizePcAppLocale, tPcApp, type PcAppLocale } from './i18n.js';
 import type { LocalNodePublicIdentity } from './local-node-ipc.js';
 import type { PromptWindowFactory } from './server-prompt.js';
 import { normalizeServerOrigin } from './servers.js';
+import { getApiKeyScopeBindOnly } from './shared-api-key-bind.js';
 
 /** Matches shared/cookie-names.ts constants without breaking pc-app's rootDir. */
 export const COOKIE_SESSION = 'rcc_session';
 export const COOKIE_CSRF = 'rcc_csrf';
 export const HEADER_CSRF = 'X-CSRF-Token';
-/** Matches shared/api-key-bind.ts API_KEY_SCOPE_BIND_ONLY without breaking pc-app's rootDir. */
-export const API_KEY_SCOPE_BIND_ONLY = 'bind_only';
 
 export interface ServerCredentials {
   serverId: string;
@@ -724,6 +723,7 @@ export class BindCoordinator {
   private readonly askedThisLogin = new Set<string>();
   private readonly clearEpochs = new Map<string, number>();
   private readonly activeFailurePromptCancels = new Map<string, Set<() => void>>();
+  private readonly pendingRevokeControllers = new Set<AbortController>();
   private readonly attachedSessions = new WeakSet<object>();
   private disposed = false;
   private readonly fetchImpl: typeof globalThis.fetch;
@@ -883,6 +883,10 @@ export class BindCoordinator {
       }
     }
     this.activeFailurePromptCancels.clear();
+    for (const controller of this.pendingRevokeControllers) {
+      controller.abort();
+    }
+    this.pendingRevokeControllers.clear();
   }
 
   private isSessionStillActive(origin: string, epochAtStart: number): boolean {
@@ -1366,7 +1370,8 @@ export class BindCoordinator {
 
     if (result.status === 0 && !result.timedOut && !result.signal && !result.error) {
       // One-time bind_only key is no longer needed once imcodes bind persists ~/.imcodes/server.json.
-      await this.revokeMintedKey(origin, sessionValue, csrfValue, keyId);
+      // Start best-effort revocation without awaiting so slow/hanging DELETE never delays bind completion or notification.
+      void this.revokeMintedKey(origin, sessionValue, csrfValue, keyId);
       const updated = readServerJsonOrNull(this.imcodesHome, {
         existsSync: this.checkExists,
         readFileSync: this.readFile,
@@ -1435,6 +1440,7 @@ export class BindCoordinator {
     csrfValue: string,
     host: string,
   ): Promise<{ id: string; apiKey: string }> {
+    const bindOnlyScope = getApiKeyScopeBindOnly();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.mintTimeoutMs);
     const { requestOrigin, headers } = buildAuthenticatedCsrfHeaders(
@@ -1448,7 +1454,7 @@ export class BindCoordinator {
       response = await this.fetchImpl(`${requestOrigin}/api/auth/user/me/keys`, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ label: `PC App · ${host}`, scope: API_KEY_SCOPE_BIND_ONLY }),
+        body: JSON.stringify({ label: `PC App · ${host}`, scope: bindOnlyScope }),
         signal: controller.signal,
       });
     } catch (err) {
@@ -1492,9 +1498,13 @@ export class BindCoordinator {
     keyId: string,
   ): Promise<void> {
     const controller = new AbortController();
+    this.pendingRevokeControllers.add(controller);
     const timer = setTimeout(() => controller.abort(), this.mintTimeoutMs);
-    const { requestOrigin, headers } = buildAuthenticatedCsrfHeaders(origin, sessionValue, csrfValue);
+    if (typeof (timer as { unref?: () => void }).unref === 'function') {
+      (timer as { unref: () => void }).unref();
+    }
     try {
+      const { requestOrigin, headers } = buildAuthenticatedCsrfHeaders(origin, sessionValue, csrfValue);
       await this.fetchImpl(`${requestOrigin}/api/auth/user/me/keys/${encodeURIComponent(keyId)}`, {
         method: 'DELETE',
         headers,
@@ -1504,6 +1514,7 @@ export class BindCoordinator {
       // Best-effort cleanup only; never retry or trigger another bind.
     } finally {
       clearTimeout(timer);
+      this.pendingRevokeControllers.delete(controller);
     }
   }
 
