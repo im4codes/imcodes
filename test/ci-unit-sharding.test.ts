@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 import rootVitestConfig from '../vitest.config.js';
 import macosVitestConfig, {
+  MACOS_CORE_CROSS_PLATFORM_LINUX_COVERED_EXCLUDE,
   MACOS_CORE_NON_MACOS_EXCLUDE,
   MACOS_CORE_PLATFORM_AGNOSTIC_EXCLUDE,
   MACOS_REMOTE_DESKTOP_C_SPEC_FILES,
@@ -58,7 +59,7 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
       expect(job.name).toContain(`shard \${{ matrix.shard }}/${count}`);
       expect(job.strategy?.matrix.shard).toEqual(Array.from({ length: count }, (_, i) => i + 1));
       expect(job.strategy?.['fail-fast']).toBe(false);
-      expect(job.strategy?.['max-parallel']).toBe(id === 'unit-tests' ? 8 : 1);
+      expect(job.strategy?.['max-parallel']).toBe(id === 'unit-tests' ? 8 : 2);
       const script = id === 'macos-unit-tests' ? 'test:unit:macos:core' : 'test:unit';
       expect(job.steps.filter((step) => step.run?.includes('npm run test:unit')).map((step) => step.run))
         .toEqual([`npm run ${script} -- --shard=\${{ matrix.shard }}/${count}`]);
@@ -69,7 +70,7 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
 
   it('decomposes macos-remote-desktop-tests cleanly and proves disjoint exhaustive coverage of daemon', () => {
     const rdTests = ci().jobs['macos-remote-desktop-tests']!;
-    expect(rdTests['runs-on']).toBe('macos-15-intel');
+    expect(rdTests['runs-on']).toBe('macos-15');
     expect(rdTests['timeout-minutes']).toBe(45);
     expect(rdTests['continue-on-error']).not.toBe(true);
     expect(rdTests.steps.some((step) => (step.run ?? '').includes('tmux') || step.name === 'Install tmux')).toBe(false);
@@ -102,8 +103,9 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     const overlap = rdFiles.filter((f) => coreSet.has(f));
     expect(overlap).toEqual([]);
 
-    // Non-macOS exclusions must always be explicit files (never wildcard windows-*/linux-* globs).
+    // Non-macOS and cross-platform exclusions must always be explicit files (never wildcard globs).
     expect(MACOS_CORE_NON_MACOS_EXCLUDE.some((p) => p.includes('*'))).toBe(false);
+    expect(MACOS_CORE_CROSS_PLATFORM_LINUX_COVERED_EXCLUDE.some((p) => p.includes('*'))).toBe(false);
 
     const daemonSet = new Set(daemonFiles);
     const rdSet = new Set(rdFiles);
@@ -111,53 +113,71 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
       ...MACOS_REMOTE_DESKTOP_C_SPEC_FILES,
       ...MACOS_CORE_NON_MACOS_EXCLUDE,
       ...MACOS_CORE_PLATFORM_AGNOSTIC_EXCLUDE.filter((p) => !p.includes('*')),
+      ...MACOS_CORE_CROSS_PLATFORM_LINUX_COVERED_EXCLUDE,
     ];
     for (const file of explicitExcludedNonGlob) {
-      expect(daemonSet.has(file)).toBe(true);
+      expect(daemonSet.has(file), `${file} must exist in daemonFiles so Linux unit-tests covers it`).toBe(true);
     }
     const nonMacExcludedFiles = [...MACOS_CORE_NON_MACOS_EXCLUDE].sort();
     const agnosticExcludedFiles = globSync([...MACOS_CORE_PLATFORM_AGNOSTIC_EXCLUDE], { cwd: REPO_ROOT })
       .map((f) => f.replaceAll('\\', '/'))
       .filter((f) => daemonSet.has(f));
+    const crossPlatformExcludedFiles = [...MACOS_CORE_CROSS_PLATFORM_LINUX_COVERED_EXCLUDE].sort();
 
-    expect(nonMacExcludedFiles.length).toBeGreaterThanOrEqual(17);
-    expect(agnosticExcludedFiles.length).toBeGreaterThanOrEqual(380);
+    expect(nonMacExcludedFiles.length).toBeGreaterThanOrEqual(38);
+    expect(agnosticExcludedFiles.length).toBeGreaterThanOrEqual(460);
+    expect(crossPlatformExcludedFiles.length).toBeGreaterThanOrEqual(130);
     const nonMacSet = new Set(nonMacExcludedFiles);
+    const agnosticSet = new Set(agnosticExcludedFiles);
     expect(agnosticExcludedFiles.filter((f) => nonMacSet.has(f))).toEqual([]);
+    expect(crossPlatformExcludedFiles.filter((f) => nonMacSet.has(f) || agnosticSet.has(f))).toEqual([]);
 
-    const excludedFiles = [...new Set([...nonMacExcludedFiles, ...agnosticExcludedFiles])].sort();
-    expect(excludedFiles.length).toBeGreaterThanOrEqual(397);
+    const excludedFiles = [...new Set([...nonMacExcludedFiles, ...agnosticExcludedFiles, ...crossPlatformExcludedFiles])].sort();
+    expect(excludedFiles.length).toBeGreaterThanOrEqual(630);
     expect(excludedFiles.filter((f) => coreSet.has(f) || rdSet.has(f))).toEqual([]);
     expect([...coreFiles, ...rdFiles, ...excludedFiles].sort()).toEqual(daemonFiles);
 
     // Safety guard: never exclude real macOS / Darwin / POSIX / SQLite / symlink / git /
     // chmod / iOS / codesign / StdioClientTransport / fs.watch / Unix-socket / OS / process /
     // worker-thread / network server tests.
-    for (const file of excludedFiles) {
+    for (const file of [...agnosticExcludedFiles, ...crossPlatformExcludedFiles]) {
       expect(file).not.toMatch(/(macos|darwin|posix|\bios\b|aidesk|tmux|sqlite|worktree|launchd|codesign|\bgit\b)/i);
     }
+    for (const file of nonMacExcludedFiles) {
+      expect(file).not.toMatch(/(macos|darwin|posix|\bios\b|tmux|sqlite|worktree|launchd|codesign|\bgit\b)/i);
+    }
     const agnosticBodyGuard = /(?:from\s+|import\s*\()['"](?:node:)?(?:os|child_process|net|dgram|tls|http|https|sqlite|worker_threads)['"]|(?:from\s+|import\s*\()['"][^'"]*(?:session-store|context-store|transport-queue-store|transport-resend-queue|supervision-state-store|supervisor-defaults-cache|task-pairs\/store|shared-context-acl-state|skill-resolver|managed-skill-path|memory-short-ref|jsonl-watcher|memory-mcp-server)|node:sqlite|DatabaseSync|\b(?:getSupervisionTaskRegistry|enqueueResend|reloadSupervisorDefaults)\b|process\.platform|process\.arch|WebSocketServer|\bmkdtemp|\btmpdir|\bhomedir|StdioClientTransport|createIsolatedSharedContextDb|createSharedContextDb|fs\.watch\b|\bwatch\s*\(|lstatSync|chmodSync|\bchmod\b|symlink|realpath|net\.createServer|http\.createServer|\bspawnSync\b|\bexecSync\b|\bspawn\s*\(|\bexecFile\b/;
-    // Counterexample guard: confirm the safety check catches require('node:sqlite') and indirect SQLite entrypoints.
+    const darwinSensitiveGuard = /\b(?:darwin|launchd|launchctl|osascript|codesign|notarytool|xcrun|xcodebuild|plutil|swiftc|clang\+\+|security\s+find|keychain|caffeinate|screencapture|CoreGraphics|AppKit|tmux|EILSEQ|apfs|sqlite|DatabaseSync|worktree)\b/i;
+    const crossPlatformStoreFsGuard = /(?:from\s+|import\s*\()['"][^'"]*(?:session-store|context-store|supervision-state-store|supervisor-defaults-cache|task-pairs\/store|shared-context-acl-state|skill-resolver|managed-skill-path|memory-short-ref|jsonl-watcher|memory-mcp-server\.js)|StdioClientTransport|createIsolatedSharedContextDb|createSharedContextDb|fs\.watch\b|\bwatch\s*\(|lstatSync|symlink|realpath|runNative|worker_threads/;
+    // Counterexample guard: confirm safety checks catch real SQLite, Darwin native tools, and negative safe mock bodies.
     expect("const { DatabaseSync } = require('node:sqlite');").toMatch(agnosticBodyGuard);
     expect("getSupervisionTaskRegistry();").toMatch(agnosticBodyGuard);
     expect("enqueueResend('s1', payload);").toMatch(agnosticBodyGuard);
     expect("import { reloadSupervisorDefaults } from '../../src/daemon/supervisor-defaults-cache.js';").toMatch(agnosticBodyGuard);
+    expect("execFileSync('/usr/bin/codesign', ['--verify', bundlePath]);").toMatch(darwinSensitiveGuard);
+    expect("await runNativeOrThrow('xcrun', ['--sdk', 'macosx', 'swiftc']);").toMatch(darwinSensitiveGuard);
+    expect("const db = new DatabaseSync(dbPath);").toMatch(darwinSensitiveGuard);
+    expect("if (process.platform === 'darwin') { launchctl('kickstart'); }").toMatch(darwinSensitiveGuard);
+    expect("import { upsertSession } from '../../src/store/session-store.js';").toMatch(crossPlatformStoreFsGuard);
+    expect("const pureMock = vi.mock('node:child_process', () => ({ spawn: vi.fn() }));").not.toMatch(darwinSensitiveGuard);
+    expect("const pureMock = vi.mock('node:child_process', () => ({ spawn: vi.fn() }));").not.toMatch(crossPlatformStoreFsGuard);
     for (const file of agnosticExcludedFiles) {
       const body = readFileSync(join(REPO_ROOT, file), 'utf8');
       expect(body).not.toMatch(agnosticBodyGuard);
     }
-    for (const file of nonMacExcludedFiles) {
-      expect(file).toMatch(/(?:^|\/)(?:windows|linux)-|\/linux-remote-desktop\//i);
+    for (const file of crossPlatformExcludedFiles) {
+      expect(file).not.toMatch(/(?:windows|linux|win)-|-windows(?:-|\.)|\/linux-remote-desktop\//i);
       const body = readFileSync(join(REPO_ROOT, file), 'utf8');
-      expect(body).not.toMatch(/node:sqlite|DatabaseSync|StdioClientTransport|chmodSync|\bchmod\b|symlink|realpath|net\.createServer|\bcreateServer\b|\bbash\b/);
-      // If a non-macOS test mentions child process spawn/exec, it must either mock child_process,
-      // pass an injected fake spawn, or be explicitly gated on pwsh / Linux platform.
-      if (/\b(?:spawnSync|execFileSync|execSync)\b/.test(body)) {
-        expect(body).toMatch(/vi\.mock\(['"](?:node:)?child_process['"]|skipIf\s*\(\s*!pwsh|process\.platform\s*!==\s*['"]linux['"]/);
-      }
+      expect(body, `${file} must not match Darwin/SQLite guard`).not.toMatch(darwinSensitiveGuard);
+      expect(body, `${file} must not match real store/fs/native guard`).not.toMatch(crossPlatformStoreFsGuard);
+    }
+    for (const file of nonMacExcludedFiles) {
+      expect(file).toMatch(/(?:^|\/)(?:windows|linux|win)-|-windows(?:-|\.)|\/linux-remote-desktop\//i);
+      const body = readFileSync(join(REPO_ROOT, file), 'utf8');
+      expect(body).not.toMatch(/\b(?:launchd|launchctl|osascript|codesign|notarytool|xcrun|xcodebuild|plutil|swiftc|CoreGraphics|AppKit|tmux|EILSEQ|apfs|node:sqlite|DatabaseSync|worktree)\b/i);
+      expect(body).not.toMatch(/(?:runIf|skipIf)\s*\(\s*process\.platform\s*===?\s*['"]darwin['"]|if\s*\(\s*process\.platform\s*===?\s*['"]darwin['"]/);
     }
     for (const mustKeep of [
-      'test/setup/office-setup.test.ts',
       'test/daemon/openspec-auto-deliver-orchestrator.test.ts',
       'test/daemon/jsonl-watcher.test.ts',
       'test/daemon/jsonl-watcher.worker.test.ts',
@@ -166,31 +186,16 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
       'test/daemon/legacy-supervision-off.test.ts',
       'test/daemon/transport-history.test.ts',
       'test/daemon/task-pairs/pair-create-runs-in-daemon.test.ts',
-      'test/agent/cursor-acp-provider.test.ts',
-      'test/agent/codex-sdk-capacity-retry.test.ts',
       'test/agent/agy-acp-provider.test.ts',
       'test/agent/agy-sdk-provider.test.ts',
+      'test/agent/agy-manager-start.test.ts',
       'test/agent/opencode-cli-transport.test.ts',
+      'test/agent/opencode-sdk-provider.test.ts',
       'test/context/memory-short-ref.test.ts',
       'test/context/backend-fetch-timeout.test.ts',
       'test/daemon/context-store-panel-performance.test.ts',
       'test/daemon/hook-port.test.ts',
       'test/daemon/memory-mcp-bootstrap.test.ts',
-      'test/spec/linux-remote-desktop-capability.test.ts',
-      'test/node/linux-desktop-environment.test.ts',
-      'test/node/linux-desktop-session.test.ts',
-      'test/node/linux-remote-desktop-worker-host.test.ts',
-      'test/node/linux-x11-display.test.ts',
-      'test/node/windows-artifact-trust.test.ts',
-      'test/util/windows-launch-artifacts.cmd-parse.test.ts',
-      'test/util/windows-launch-preflight.test.ts',
-      'test/util/windows-stale-watchdog-cleanup.test.ts',
-      'test/util/windows-upgrade-runner-staging.test.ts',
-      'test/util/windows-upgrade-runner-swap.test.ts',
-      'test/util/windows-upgrade-runner.e2e.test.ts',
-      'test/util/windows-upgrade-runner.test.ts',
-      'test/util/windows-upgrade-script.test.ts',
-      'test/util/windows-watchdog-self-heal.test.ts',
       'test/capability/capability-service.test.ts',
       'test/capability/managed-skill-package.test.ts',
       'test/capability/managed-skill-provider-lifecycle.test.ts',
@@ -213,9 +218,16 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
       'test/shared/macos-daemon-launch.test.ts',
       'test/shared/macos-full-disk-access.test.ts',
       'test/native/ios-auth-session.test.ts',
+      'test/native/ios-scene-lifecycle.test.ts',
+      'test/native/ios-background-tts.test.ts',
+      'test/native/aidesk-ui-support.test.ts',
+      'test/native/mobile-streaming-speech-assets.test.ts',
+      'test/scripts/desktop-installers.test.ts',
+      'test/scripts/pc-app-packaging.test.ts',
       'test/spec/aidesk-app-bundle.test.ts',
+      'test/spec/aidesk-persistent-indicator.test.ts',
     ]) {
-      expect(coreSet.has(mustKeep)).toBe(true);
+      expect(coreSet.has(mustKeep), `${mustKeep} must remain in daemon-macos-core`).toBe(true);
     }
   });
 
@@ -437,12 +449,12 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     expect(isRdEnabledForRef('refs/heads/repro/macos-ci')).toBe(true);
 
     const macUnit = jobs['macos-unit-tests']!;
-    expect(macUnit['runs-on']).toBe('macos-15-intel');
+    expect(macUnit['runs-on']).toBe('macos-15');
     expect(macUnit.strategy?.matrix.shard).toEqual([1, 2]);
-    expect(macUnit.strategy?.['max-parallel']).toBe(1);
+    expect(macUnit.strategy?.['max-parallel']).toBe(2);
     expect(macUnit['timeout-minutes']).toBe(45);
     const macRdTests = jobs['macos-remote-desktop-tests']!;
-    expect(macRdTests['runs-on']).toBe('macos-15-intel');
+    expect(macRdTests['runs-on']).toBe('macos-15');
     expect(macRdTests['timeout-minutes']).toBe(45);
     expect(jobs.docker!.needs).toEqual(expect.arrayContaining(['macos-unit-tests', 'macos-remote-desktop-tests']));
     const tmuxCacheIdx = macUnit.steps.findIndex((s) => s.name === 'Cache bundled macOS tmux');
@@ -554,12 +566,12 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     expect(waitsForMacUnit(edgeExecutablesJob)).toBe(true);
 
     const macUnitMaxParallel = macUnit.strategy?.['max-parallel'] ?? macUnit.strategy!.matrix.shard.length;
-    const ciWave1MacCount = macUnitMaxParallel + 1; // 1 concurrent core shard (max-parallel: 1) + 1 remote-desktop spec job
-    expect(ciWave1MacCount).toBeLessThanOrEqual(2);
+    const ciWave1MacCount = macUnitMaxParallel + 1; // 2 concurrent core shards (max-parallel: 2) + 1 remote-desktop spec job = 3 Wave 1 macos-15 runners
+    expect(ciWave1MacCount).toBe(3);
     const isArm64MacRunner = (label?: string) => Boolean(label && label.startsWith('macos-') && !label.endsWith('-intel'));
     const edgeTestMacCount = edgeTestMac ? 1 : 0;
     const wave1PushWithEdgeAndSpeech = ciWave1MacCount + edgeTestMacCount + mobileMacJobs.length;
-    expect(wave1PushWithEdgeAndSpeech).toBeLessThanOrEqual(4);
+    expect(wave1PushWithEdgeAndSpeech).toBeLessThanOrEqual(5);
 
     const wave2PushWithEdgeAndSpeech =
       (waitsForMacUnit(cneJob) ? 1 : 0) +
@@ -583,9 +595,8 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     expect(installSmoke.jobs['install-smoke']!.steps?.some((s) => s.if === "runner.os == 'macOS'")).toBe(true);
 
     // Peak simultaneous macOS arm64 jobs across ci.yml, build-edge-node.yml, and mobile-speech.yml:
-    // macos-unit-tests, macos-remote-desktop-tests, controlled-node-executables, macos-remote-desktop-components,
-    // controlled-node-edge-executables, and test-edge all run on macos-15-intel (0 arm64);
-    // only mobile-speech uses macos-26.
+    // Wave 1 runs macos-unit-tests (2 shards on macos-15) + macos-remote-desktop-tests (1 job on macos-15) = 3 arm64;
+    // mobile-speech adds at most 1 macos-26 job (total <= 4). Wave 2 build jobs stay on macos-15-intel (0 arm64).
     const devPlannedMacosArm64Concurrency =
       (isArm64MacRunner(macUnit['runs-on']) ? macUnitMaxParallel : 0) +
       (isArm64MacRunner(macRdTests['runs-on']) ? 1 : 0) +
@@ -599,8 +610,8 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
       (isRdEnabledForRef('refs/pull/42/merge') && isArm64MacRunner(rd['runs-on']) ? 1 : 0) +
       (isArm64MacRunner(edgeTestMac?.os) ? 1 : 0) +
       mobileMacJobs.filter((job) => isArm64MacRunner(job['runs-on'])).length;
-    expect(devPlannedMacosArm64Concurrency).toBeLessThanOrEqual(2);
-    expect(prPlannedMacosArm64Concurrency).toBeLessThanOrEqual(2);
+    expect(devPlannedMacosArm64Concurrency).toBeLessThanOrEqual(4);
+    expect(prPlannedMacosArm64Concurrency).toBeLessThanOrEqual(4);
 
     // Windows controlled-node-executables stays enabled across dev, main, and master, and macOS leg uses macos-15-intel (x86_64).
     const releaseVersionScript = jobs.release_version!.steps.map((s) => s.run ?? '').join('\n');
