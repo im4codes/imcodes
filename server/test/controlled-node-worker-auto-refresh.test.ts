@@ -22,7 +22,11 @@ import {
   controlledNodeUpgradeRetryDelayMs,
   controlledNodeUpgradeStaggerMs,
 } from '../../shared/daemon-upgrade.js';
-import { REMOTE_DESKTOP_CAPABILITY, REMOTE_DESKTOP_PROTOCOL_VERSION } from '../../shared/remote-desktop.js';
+import {
+  REMOTE_DESKTOP_CAPABILITY,
+  REMOTE_DESKTOP_PROTOCOL_VERSION,
+  REMOTE_DESKTOP_SESSION_CAPABILITY,
+} from '../../shared/remote-desktop.js';
 import { WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN } from '../../shared/remote-desktop-qualification.js';
 import {
   REMOTE_DESKTOP_LINUX_WORKER_FILENAME,
@@ -46,7 +50,9 @@ import {
 import { appleDesignatedRequirement } from '../../shared/macos-code-requirement.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
 import type { Database } from '../src/db/client.js';
-import { sha256Hex } from '../src/security/crypto.js';
+import type { Env } from '../src/env.js';
+import { buildApp } from '../src/index.js';
+import { sha256Hex, signJwt } from '../src/security/crypto.js';
 import {
   ArtifactCatalog,
   resolveControlledNodeRemoteDesktopWorkerTarget,
@@ -271,7 +277,20 @@ function makeControlledDb(overrides: Record<string, unknown> = {}): Database {
   const db: Database = {
     query: async () => [],
     queryOne: async () => row,
-    execute: vi.fn(async () => ({ changes: 1 })),
+    execute: vi.fn(async (sql: string, params: unknown[] = []) => {
+      if (sql.includes('controlled_worker_refresh_attempt_id')) {
+        Object.assign(row, {
+          controlled_worker_refresh_attempt_id: params[0] ?? null,
+          controlled_worker_refresh_phase: params[1] ?? null,
+          controlled_worker_refresh_installed_version: params[2] ?? null,
+          controlled_worker_refresh_target_version: params[3] ?? null,
+          controlled_worker_refresh_artifact_sha256: params[4] ?? null,
+          controlled_worker_refresh_reason: params[5] ?? null,
+          controlled_worker_refresh_recorded_at: params[6] ?? null,
+        });
+      }
+      return { changes: 1 };
+    }),
     transaction: async <T>(fn: (tx: Database) => Promise<T>) => fn(db),
     exec: async () => {},
     close: async () => {},
@@ -294,7 +313,7 @@ async function connectAndWaitAuth(
     nodeRole: NODE_ROLE.CONTROLLED,
     daemonVersion: '2026.12.1-dev.1',
     runtimeArch: 'x64',
-    capabilities: [REMOTE_DESKTOP_CAPABILITY, CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY],
+    capabilities: [REMOTE_DESKTOP_SESSION_CAPABILITY, CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY],
     ...authExtras,
   })));
   await waitForReal(() => bridge.isDaemonConnected() && (bridge as unknown as { authPromise: unknown }).authPromise === null);
@@ -691,5 +710,204 @@ describe('WsBridge automatic remote-desktop worker synchronization', () => {
     })));
     await flushMicrotasks();
     expect(ws.refreshRequestCount()).toBe(1);
+  });
+
+  it('does not attribute in-flight worker_current from target A to newly published target B', async () => {
+    const dir = makeTempDir();
+    writeLinuxWorker(dir, '2026.12.10-dev.1', '-build-a');
+    process.env.IMCODES_NODE_EXE_DIR = dir;
+    process.env.APP_VERSION = '2026.12.1-dev.1';
+    delete process.env.IMCODES_DISABLE_AUTO_UPGRADE;
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const serverId = 'auto-worker-a-then-b';
+    const { ws } = await connectAndWaitAuth(serverId, makeControlledDb());
+
+    // Start refresh for target A (no telemetry — legacy node).
+    await vi.advanceTimersByTimeAsync(controlledNodeUpgradeStaggerMs(serverId) + 10);
+    expect(ws.refreshRequestCount()).toBe(1);
+    ws.emit('message', Buffer.from(JSON.stringify({
+      type: DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS,
+      attemptId: 'attempt-target-a',
+      phase: CONTROLLED_NODE_WORKER_REFRESH_PHASE.STARTED,
+      recordedAt: Date.now(),
+    })));
+    await flushMicrotasks();
+
+    // While A is in flight, server publishes target B with the SAME version string but different binary SHA256.
+    const targetB = writeLinuxWorker(dir, '2026.12.10-dev.1', '-build-b');
+    await vi.advanceTimersByTimeAsync(CONTROLLED_NODE_WORKER_TARGET_CHECK_INTERVAL_MS + 50);
+    ws.emit('message', Buffer.from(JSON.stringify({ type: 'heartbeat', daemonVersion: '2026.12.1-dev.1' })));
+    await waitForReal(() => {
+      const targetSha = (WsBridge.get(serverId) as unknown as { controlledNodeWorkerTargetSha256: string | null }).controlledNodeWorkerTargetSha256;
+      return targetSha === targetB.sha256;
+    });
+    // Still blocked while A's active turn hasn't reported completion.
+    expect(ws.refreshRequestCount()).toBe(1);
+
+    // Target A's attempt reports worker_current without B's SHA -> MUST NOT mark B converged; immediately dispatches B!
+    ws.emit('message', Buffer.from(JSON.stringify({
+      type: DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS,
+      attemptId: 'attempt-target-a',
+      phase: CONTROLLED_NODE_WORKER_REFRESH_PHASE.SUCCEEDED,
+      installedVersion: '2026.12.10-dev.1',
+      targetVersion: '2026.12.10-dev.1',
+      reason: CONTROLLED_NODE_WORKER_REFRESH_REASONS.CURRENT,
+      recordedAt: Date.now(),
+    })));
+    await flushMicrotasks();
+    expect(ws.refreshRequestCount()).toBe(2);
+  });
+
+  it('preserves failure backoff across disconnect and reconnect for the same target and clears on new target', async () => {
+    const dir = makeTempDir();
+    writeWindowsWorker(dir, '2026.12.11-dev.1');
+    process.env.IMCODES_NODE_EXE_DIR = dir;
+    process.env.APP_VERSION = '2026.12.1-dev.1';
+    delete process.env.IMCODES_DISABLE_AUTO_UPGRADE;
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const serverId = 'auto-worker-reconnect-backoff';
+    const db = makeControlledDb({ os: CONTROLLED_NODE_OS_WIN, arch: 'x64' });
+    const winCaps = [REMOTE_DESKTOP_CAPABILITY, CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY];
+    const winDaemonVersion = '2026.12.9999-dev.1';
+    const first = await connectAndWaitAuth(serverId, db, { daemonVersion: winDaemonVersion, capabilities: winCaps });
+
+    await vi.advanceTimersByTimeAsync(controlledNodeUpgradeStaggerMs(serverId) + 10);
+    expect(first.ws.refreshRequestCount()).toBe(1);
+
+    first.ws.emit('message', Buffer.from(JSON.stringify({
+      type: DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS,
+      attemptId: 'attempt-win-fail-1',
+      phase: CONTROLLED_NODE_WORKER_REFRESH_PHASE.FAILED,
+      reason: 'checksum_error',
+      recordedAt: Date.now(),
+    })));
+    await flushMicrotasks();
+
+    // Disconnect (>10s grace so WsBridge is even disposed and reconstructed from DB) and reconnect for the SAME target.
+    first.ws.close();
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(15_000);
+
+    const second = await connectAndWaitAuth(serverId, db, { daemonVersion: winDaemonVersion, capabilities: winCaps });
+    await vi.advanceTimersByTimeAsync(controlledNodeUpgradeStaggerMs(serverId) + 1_000);
+    // Backoff from attempt 1 must be preserved — no immediate resend on reconnect!
+    expect(second.ws.refreshRequestCount()).toBe(0);
+
+    // Once remaining backoff finishes, auto-refresh retries once on connection 2.
+    await vi.advanceTimersByTimeAsync(controlledNodeUpgradeRetryDelayMs(1));
+    expect(second.ws.refreshRequestCount()).toBe(1);
+
+    // Fail again, disconnect, publish NEW target B, and reconnect -> new target resets backoff immediately.
+    second.ws.emit('message', Buffer.from(JSON.stringify({
+      type: DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS,
+      attemptId: 'attempt-win-fail-2',
+      phase: CONTROLLED_NODE_WORKER_REFRESH_PHASE.FAILED,
+      reason: 'checksum_error',
+      recordedAt: Date.now(),
+    })));
+    await flushMicrotasks();
+    second.ws.close();
+    await flushMicrotasks();
+
+    writeWindowsWorker(dir, '2026.12.12-dev.1');
+    const third = await connectAndWaitAuth(serverId, db, { daemonVersion: winDaemonVersion, capabilities: winCaps });
+    await vi.advanceTimersByTimeAsync(controlledNodeUpgradeStaggerMs(serverId) + 10);
+    expect(third.ws.refreshRequestCount()).toBe(1);
+  });
+
+  it('POST /api/machines/:serverId/remote-desktop-worker/refresh accepts macOS and Linux session capabilities and rejects missing refresh cap', async () => {
+    const jwtKey = 'test-signing-key-32chars-padding!!';
+    const token = signJwt({ sub: 'owner-1', role: 'user' }, jwtKey);
+    const capsByServer = new Map<string, string[]>([
+      ['mac-api-srv', [REMOTE_DESKTOP_SESSION_CAPABILITY, CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY]],
+      ['linux-api-srv', [REMOTE_DESKTOP_SESSION_CAPABILITY, CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY]],
+      ['missing-cap-srv', [REMOTE_DESKTOP_SESSION_CAPABILITY]],
+    ]);
+    const osByServer = new Map<string, string>([
+      ['mac-api-srv', CONTROLLED_NODE_OS_MAC],
+      ['linux-api-srv', CONTROLLED_NODE_OS_LINUX],
+      ['missing-cap-srv', CONTROLLED_NODE_OS_MAC],
+    ]);
+    const rowsByServer = new Map<string, Record<string, unknown>>();
+    for (const sid of ['mac-api-srv', 'linux-api-srv', 'missing-cap-srv']) {
+      rowsByServer.set(sid, {
+        id: sid,
+        user_id: 'owner-1',
+        name: sid,
+        display_name: sid,
+        ref_name: sid,
+        node_id: '1234567890',
+        token_hash: sha256Hex('token'),
+        owner_status: 'active',
+        node_role: NODE_ROLE.CONTROLLED,
+        revoked_at: null,
+        status: 'online',
+        last_heartbeat_at: Date.now(),
+        os: osByServer.get(sid) ?? 'linux',
+        arch: 'arm64',
+        claim_state: 'claimed',
+        controlled_capabilities: capsByServer.get(sid)!,
+        access_role: 'owner',
+        access_source: 'owner',
+      });
+    }
+    const db = {
+      query: async () => [],
+      queryOne: async (sql: string, params: unknown[] = []) => {
+        const candidateId = params.find((p) => typeof p === 'string' && rowsByServer.has(p)) as string | undefined;
+        if (candidateId) return rowsByServer.get(candidateId)!;
+        if (sql.includes('FROM users')) {
+          return { status: 'active' };
+        }
+        return null;
+      },
+      execute: vi.fn(async () => ({ changes: 1 })),
+      transaction: async <T>(fn: (tx: Database) => Promise<T>) => fn(db as unknown as Database),
+      exec: async () => {},
+      close: async () => {},
+    } as unknown as Database;
+
+    const app = buildApp({
+      DB: db,
+      JWT_SIGNING_KEY: jwtKey,
+      BOT_ENCRYPTION_KEY: 'test-bot-encryption-key-32chars!!',
+      NODE_ENV: 'test',
+    } as unknown as Env);
+
+    const macConn = await connectAndWaitAuth('mac-api-srv', db, {
+      runtimeArch: 'arm64',
+      capabilities: capsByServer.get('mac-api-srv'),
+    });
+    const linuxConn = await connectAndWaitAuth('linux-api-srv', db, {
+      runtimeArch: 'x64',
+      capabilities: capsByServer.get('linux-api-srv'),
+    });
+    await connectAndWaitAuth('missing-cap-srv', db, {
+      runtimeArch: 'arm64',
+      capabilities: capsByServer.get('missing-cap-srv'),
+    });
+
+    const macRes = await app.request('/api/machines/mac-api-srv/remote-desktop-worker/refresh', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(macRes.status).toBe(202);
+    expect(macConn.ws.refreshRequestCount()).toBe(1);
+
+    const linuxRes = await app.request('/api/machines/linux-api-srv/remote-desktop-worker/refresh', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(linuxRes.status).toBe(202);
+    expect(linuxConn.ws.refreshRequestCount()).toBe(1);
+
+    const missingRes = await app.request('/api/machines/missing-cap-srv/remote-desktop-worker/refresh', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(missingRes.status).toBe(409);
+    expect(await missingRes.json()).toEqual({ error: 'remote_desktop_worker_refresh_unsupported' });
   });
 });

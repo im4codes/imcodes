@@ -264,9 +264,6 @@ import {
   type RemoteDesktopTerminalReason,
 } from '../../../shared/remote-desktop.js';
 import {
-  CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY,
-} from '../../../shared/controlled-node-worker-refresh.js';
-import {
   REMOTE_DESKTOP_ACTOR_SOURCE,
   REMOTE_DESKTOP_CAPTURE_PRIVACY_CAPABILITY,
   REMOTE_DESKTOP_CONSENT_CANCEL_REASON,
@@ -673,6 +670,8 @@ import {
   CONTROLLED_NODE_WORKER_TELEMETRY_FIELDS,
   parseControlledNodeWorkerSha256,
   parseControlledNodeWorkerVersion,
+  pickLatestControlledNodeWorkerRefresh,
+  supportsControlledNodeWorkerRefresh,
   validateControlledNodeWorkerRefreshStatusMessage,
   type ControlledNodeWorkerRefreshStatusMessage,
 } from '../../../shared/controlled-node-worker-refresh.js';
@@ -3751,6 +3750,7 @@ export class WsBridge {
   private autoWorkerRefreshDeferredForBusy = false;
   private autoWorkerRefreshActiveOnGeneration: number | null = null;
   private autoWorkerRefreshPendingAckGeneration: number | null = null;
+  private autoWorkerRefreshInFlightTargetKey: string | null = null;
   private autoWorkerRefreshConvergedTargetKey: string | null = null;
   private browserSockets = new Set<WebSocket>();
   private batchCreatedBrowsers = new WeakSet<WebSocket>();
@@ -4799,7 +4799,10 @@ export class WsBridge {
     return this.controlledNodeWorkerRefreshStatus;
   }
 
-  private setControlledNodeWorkerRefreshStatus(status: ControlledNodeWorkerRefreshStatusMessage): void {
+  private setControlledNodeWorkerRefreshStatus(
+    status: ControlledNodeWorkerRefreshStatusMessage,
+    fallbackTargetVersion: string | null = null,
+  ): void {
     this.controlledNodeWorkerRefreshStatus = status;
     const db = this.db;
     if (!db) {
@@ -4822,7 +4825,7 @@ export class WsBridge {
           status.attemptId,
           status.phase,
           status.installedVersion ?? null,
-          status.targetVersion ?? null,
+          status.targetVersion ?? fallbackTargetVersion ?? null,
           status.artifactSha256 ?? null,
           status.reason ?? null,
           status.recordedAt,
@@ -8309,6 +8312,7 @@ export class WsBridge {
         this.clearAutoWorkerRefreshRetryTimer();
         this.autoWorkerRefreshActiveOnGeneration = null;
         this.autoWorkerRefreshPendingAckGeneration = null;
+        this.autoWorkerRefreshInFlightTargetKey = null;
         this.autoWorkerRefreshDeferredForBusy = false;
         this.autoWorkerRefreshConvergedTargetKey = null;
         this.controlledNodeWorkerArtifactAvailable = false;
@@ -8341,7 +8345,7 @@ export class WsBridge {
           this.autoUpgradeReason = typeof server.controlled_upgrade_reason === 'string'
             ? server.controlled_upgrade_reason
             : null;
-          this.controlledNodeWorkerRefreshStatus = server.controlled_worker_refresh_attempt_id
+          const dbPersistedStatus: ControlledNodeWorkerRefreshStatusMessage | null = server.controlled_worker_refresh_attempt_id
             && server.controlled_worker_refresh_phase
             && typeof server.controlled_worker_refresh_recorded_at === 'number'
             ? {
@@ -8355,6 +8359,10 @@ export class WsBridge {
               recordedAt: server.controlled_worker_refresh_recorded_at,
             }
             : null;
+          this.controlledNodeWorkerRefreshStatus = pickLatestControlledNodeWorkerRefresh(
+            this.controlledNodeWorkerRefreshStatus,
+            dbPersistedStatus,
+          ) ?? null;
         }
         this.resetLegacyUpgradeRescueForGeneration(connectionGeneration);
         this.clearAutoBootstrapVerifyRetryTimer();
@@ -9680,6 +9688,7 @@ export class WsBridge {
         this.autoWorkerRefreshDeferredForBusy = false;
         this.autoWorkerRefreshActiveOnGeneration = null;
         this.autoWorkerRefreshPendingAckGeneration = null;
+        this.autoWorkerRefreshInFlightTargetKey = null;
         this.autoWorkerRefreshConvergedTargetKey = null;
         this.controlledNodeTransitionConfirmedSync = null;
         this.controlledNodeTransitionDbWritePendingGeneration = null;
@@ -18678,8 +18687,7 @@ export class WsBridge {
     if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) return 'offline';
     if (this.daemonGeneration !== expectedGeneration) return 'generation_changed';
     if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED
-      || !this.hasDaemonCapability(REMOTE_DESKTOP_CAPABILITY)
-      || !this.hasDaemonCapability(CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY)) return 'offline';
+      || !supportsControlledNodeWorkerRefresh([...this.controlledNodeCapabilities])) return 'offline';
     try {
       this.daemonWs.send(JSON.stringify({ type: CONTROLLED_NODE_WORKER_REFRESH_MSG.REQUEST }));
       return 'sent';
@@ -18810,7 +18818,12 @@ export class WsBridge {
       this.autoWorkerRefreshConvergedTargetKey = null;
       this.autoWorkerRefreshDeferredForBusy = false;
       this.clearAutoWorkerRefreshRetryTimer();
+    }
+    // Preserve failure backoff across disconnect/reconnect for the same target; only reset when the target actually changes.
+    if (nextKey !== null && this.autoWorkerRefreshAttemptTargetKey !== nextKey) {
       this.resetAutoWorkerRefreshAttempts(nextKey);
+    } else if (nextKey === null && this.autoWorkerRefreshAttemptTargetKey !== null && prevKey !== null) {
+      this.resetAutoWorkerRefreshAttempts(null);
     }
     if (options.triggerAutoRefresh && changed && resolved.available && this.authPromise === null) {
       this.maybeAutoRefreshControlledNodeRemoteDesktopWorker(now);
@@ -18819,13 +18832,18 @@ export class WsBridge {
   }
 
   private handleControlledNodeWorkerRefreshStatus(status: ControlledNodeWorkerRefreshStatusMessage): void {
-    this.setControlledNodeWorkerRefreshStatus(status);
+    const fallbackTargetVersion = status.phase === CONTROLLED_NODE_WORKER_REFRESH_PHASE.SUCCEEDED
+      ? null
+      : this.controlledNodeWorkerTargetVersion;
+    this.setControlledNodeWorkerRefreshStatus(status, fallbackTargetVersion);
     this.autoWorkerRefreshPendingAckGeneration = null;
     if (status.phase === CONTROLLED_NODE_WORKER_REFRESH_PHASE.STARTED) {
       this.autoWorkerRefreshActiveOnGeneration = this.daemonGeneration;
       this.clearAutoWorkerRefreshRetryTimer();
       return;
     }
+    const inFlightTargetKey = this.autoWorkerRefreshInFlightTargetKey;
+    this.autoWorkerRefreshInFlightTargetKey = null;
     this.autoWorkerRefreshActiveOnGeneration = null;
     if (status.phase === CONTROLLED_NODE_WORKER_REFRESH_PHASE.SUCCEEDED) {
       if (status.installedVersion) {
@@ -18838,14 +18856,31 @@ export class WsBridge {
       const targetVersion = this.controlledNodeWorkerTargetVersion;
       const targetSha256 = this.controlledNodeWorkerTargetSha256;
       const targetPkgSha = this.controlledNodeWorkerTargetPackageSha256;
+      const versionMatches = (!status.installedVersion || status.installedVersion === targetVersion)
+        && (!status.targetVersion || status.targetVersion === targetVersion);
+      const shaMatches = !status.artifactSha256
+        || status.artifactSha256 === targetSha256
+        || status.artifactSha256 === targetPkgSha;
+      const staleAttemptForDifferentTarget = Boolean(
+        inFlightTargetKey
+        && targetKey
+        && inFlightTargetKey !== targetKey
+        && status.artifactSha256 !== targetSha256
+        && status.artifactSha256 !== targetPkgSha,
+      );
+      const currentAttemptMatchesTarget = status.reason === CONTROLLED_NODE_WORKER_REFRESH_REASONS.CURRENT
+        && inFlightTargetKey !== null
+        && inFlightTargetKey === targetKey
+        && versionMatches
+        && shaMatches;
       const converged = Boolean(
         targetKey
         && targetVersion
         && targetSha256
         && targetPkgSha
+        && !staleAttemptForDifferentTarget
         && (
-          (status.reason === CONTROLLED_NODE_WORKER_REFRESH_REASONS.CURRENT
-            && this.autoWorkerRefreshAttemptTargetKey === targetKey)
+          currentAttemptMatchesTarget
           || this.isControlledNodeWorkerConverged(targetVersion, targetSha256, targetPkgSha)
         ),
       );
@@ -18854,6 +18889,9 @@ export class WsBridge {
         this.resetAutoWorkerRefreshAttempts(targetKey);
         this.autoWorkerRefreshDeferredForBusy = false;
         this.clearAutoWorkerRefreshRetryTimer();
+      } else if (targetKey && this.authPromise === null) {
+        // An older target's refresh finished after a newer target was published; trigger the newer target promptly.
+        this.maybeAutoRefreshControlledNodeRemoteDesktopWorker();
       }
       return;
     }
@@ -18888,10 +18926,7 @@ export class WsBridge {
     if (this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) return false;
     if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED) return false;
     if (isDaemonAutoUpgradeDisabledByEnv()) return false;
-    if (
-      !this.hasDaemonCapability(REMOTE_DESKTOP_CAPABILITY)
-      || !this.hasDaemonCapability(CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY)
-    ) {
+    if (!supportsControlledNodeWorkerRefresh([...this.controlledNodeCapabilities])) {
       return false;
     }
     if (this.isControlledNodeDaemonUpgradePendingOrActive()) return false;
@@ -18932,16 +18967,32 @@ export class WsBridge {
       this.resetAutoWorkerRefreshAttempts(targetKey);
     }
 
-    if (
-      this.controlledNodeWorkerRefreshStatus?.phase === CONTROLLED_NODE_WORKER_REFRESH_PHASE.FAILED
-      && this.autoWorkerRefreshAttempts > 0
-      && this.autoWorkerRefreshLastAttemptAt !== null
-    ) {
-      const retryAfterMs = controlledNodeUpgradeRetryDelayMs(this.autoWorkerRefreshAttempts);
-      const remainingMs = this.autoWorkerRefreshLastAttemptAt + retryAfterMs - now;
-      if (remainingMs > 0) {
-        this.scheduleAutoWorkerRefreshRetry(remainingMs);
-        return false;
+    if (this.controlledNodeWorkerRefreshStatus?.phase === CONTROLLED_NODE_WORKER_REFRESH_PHASE.FAILED) {
+      if (this.autoWorkerRefreshAttempts > 0 && this.autoWorkerRefreshLastAttemptAt !== null) {
+        const retryAfterMs = controlledNodeUpgradeRetryDelayMs(this.autoWorkerRefreshAttempts);
+        const remainingMs = this.autoWorkerRefreshLastAttemptAt + retryAfterMs - now;
+        if (remainingMs > 0) {
+          this.scheduleAutoWorkerRefreshRetry(remainingMs);
+          return false;
+        }
+      } else {
+        // Fresh WsBridge after idle disposal / pod rebalance / server restart:
+        // honor DB-persisted backoff window when the persisted failure matches this target.
+        const persistedTarget = this.controlledNodeWorkerRefreshStatus.targetVersion;
+        const persistedSha = this.controlledNodeWorkerRefreshStatus.artifactSha256;
+        const targetMatches = persistedTarget === targetVersion
+          && (!persistedSha || persistedSha === targetSha256 || persistedSha === targetPackageSha256);
+        if (targetMatches) {
+          const retryAfterMs = controlledNodeUpgradeRetryDelayMs(1);
+          const remainingMs = this.controlledNodeWorkerRefreshStatus.recordedAt + retryAfterMs - now;
+          if (remainingMs > 0) {
+            this.autoWorkerRefreshAttemptTargetKey = targetKey;
+            this.autoWorkerRefreshAttempts = 1;
+            this.autoWorkerRefreshLastAttemptAt = this.controlledNodeWorkerRefreshStatus.recordedAt;
+            this.scheduleAutoWorkerRefreshRetry(remainingMs);
+            return false;
+          }
+        }
       }
     }
 
@@ -18953,6 +19004,7 @@ export class WsBridge {
     this.autoWorkerRefreshAttempts += 1;
     this.autoWorkerRefreshLastAttemptAt = now;
     this.autoWorkerRefreshPendingAckGeneration = this.daemonGeneration;
+    this.autoWorkerRefreshInFlightTargetKey = targetKey;
     return true;
   }
 

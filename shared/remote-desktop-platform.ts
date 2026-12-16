@@ -8,7 +8,10 @@ import {
   REMOTE_DESKTOP_SIGNED_SHELL_CAPABILITY,
   type RemoteDesktopAdapterCapability,
 } from './remote-desktop-access.js';
-import { REMOTE_DESKTOP_CAPABILITY } from './remote-desktop.js';
+import {
+  REMOTE_DESKTOP_CAPABILITY,
+  REMOTE_DESKTOP_SESSION_CAPABILITY,
+} from './remote-desktop.js';
 import {
   REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
   REMOTE_DESKTOP_INSTALLABLE_CAPABILITY,
@@ -22,12 +25,7 @@ import {
   type ControlledNodeOs,
 } from './controlled-node-artifacts.js';
 
-/**
- * Additive profile marker. The legacy Windows v2 capability remains valid on
- * its own; this marker is accepted only together with one complete adapter
- * profile so Server/Web never infer native behavior from `os`.
- */
-export const REMOTE_DESKTOP_SESSION_CAPABILITY = 'remote.desktop.session.v3' as const;
+export { REMOTE_DESKTOP_SESSION_CAPABILITY };
 
 export const REMOTE_DESKTOP_PLATFORM_CAPABILITY = {
   WINDOWS: 'remote.desktop.platform.windows.v1',

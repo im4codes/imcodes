@@ -3,12 +3,15 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { DAEMON_MSG } from '../../shared/daemon-events.js';
 import {
+  CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY,
   CONTROLLED_NODE_WORKER_REFRESH_PHASE,
   CONTROLLED_NODE_WORKER_TELEMETRY_FIELDS,
   parseControlledNodeWorkerSha256,
   parseControlledNodeWorkerVersion,
+  supportsControlledNodeWorkerRefresh,
   validateControlledNodeWorkerRefreshStatusMessage,
 } from '../../shared/controlled-node-worker-refresh.js';
+import { REMOTE_DESKTOP_CAPABILITY, REMOTE_DESKTOP_SESSION_CAPABILITY } from '../../shared/remote-desktop.js';
 
 describe('controlled worker refresh status wire contract', () => {
   it('accepts bounded success metadata for UI projection', () => {
@@ -50,5 +53,15 @@ describe('controlled worker refresh status wire contract', () => {
     );
     expect(rustMod).toContain(`"${CONTROLLED_NODE_WORKER_TELEMETRY_FIELDS.VERSION}"`);
     expect(rustMod).toContain(`"${CONTROLLED_NODE_WORKER_TELEMETRY_FIELDS.SHA256}"`);
+  });
+
+  it('supportsControlledNodeWorkerRefresh accepts both Windows and cross-platform session capabilities', () => {
+    expect(supportsControlledNodeWorkerRefresh([REMOTE_DESKTOP_CAPABILITY, CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY])).toBe(true);
+    expect(supportsControlledNodeWorkerRefresh([REMOTE_DESKTOP_SESSION_CAPABILITY, CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY])).toBe(true);
+    expect(supportsControlledNodeWorkerRefresh([REMOTE_DESKTOP_CAPABILITY])).toBe(false);
+    expect(supportsControlledNodeWorkerRefresh([REMOTE_DESKTOP_SESSION_CAPABILITY])).toBe(false);
+    expect(supportsControlledNodeWorkerRefresh([CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY])).toBe(false);
+    expect(supportsControlledNodeWorkerRefresh([])).toBe(false);
+    expect(supportsControlledNodeWorkerRefresh(undefined)).toBe(false);
   });
 });

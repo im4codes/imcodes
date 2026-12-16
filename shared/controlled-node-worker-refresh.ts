@@ -1,7 +1,22 @@
 import { DAEMON_MSG } from './daemon-events.js';
+import { REMOTE_DESKTOP_CAPABILITY, REMOTE_DESKTOP_SESSION_CAPABILITY } from './remote-desktop.js';
 
 /** Capability advertised by runtimes that understand the operator refresh command. */
 export const CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY = 'remote.desktop.worker.refresh.v1' as const;
+
+/**
+ * Shared predicate for whether a controlled node supports independent worker refresh:
+ * requires `CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY` plus either Windows legacy/modern
+ * `REMOTE_DESKTOP_CAPABILITY` or cross-platform `REMOTE_DESKTOP_SESSION_CAPABILITY`.
+ */
+export function supportsControlledNodeWorkerRefresh(
+  capabilities: readonly unknown[] | undefined,
+): boolean {
+  if (!Array.isArray(capabilities) || capabilities.length === 0) return false;
+  return capabilities.includes(CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY)
+    && (capabilities.includes(REMOTE_DESKTOP_CAPABILITY)
+      || capabilities.includes(REMOTE_DESKTOP_SESSION_CAPABILITY));
+}
 
 /** Server → controlled-node: request one independent worker refresh attempt. */
 export const CONTROLLED_NODE_WORKER_REFRESH_MSG = {

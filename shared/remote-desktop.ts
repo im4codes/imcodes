@@ -13,6 +13,8 @@ import {
 } from './remote-desktop-contract-primitives.js';
 
 export const REMOTE_DESKTOP_CAPABILITY = 'remote.desktop.windows.h264.v2' as const;
+/** Additive cross-platform session capability marker used on modern Windows, macOS, and Linux nodes. */
+export const REMOTE_DESKTOP_SESSION_CAPABILITY = 'remote.desktop.session.v3' as const;
 export const REMOTE_DESKTOP_PROTOCOL_VERSION = 2 as const;
 export const REMOTE_DESKTOP_SIGNALING_PATH = '/api/remote-desktop/ws' as const;
 export const REMOTE_DESKTOP_SERVER_ID_QUERY = 'serverId' as const;

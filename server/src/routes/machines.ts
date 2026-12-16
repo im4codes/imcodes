@@ -44,8 +44,7 @@ import {
   isImcodesVersionOutdated,
   parseImcodesVersion,
 } from '../../../shared/imcodes-version.js';
-import { REMOTE_DESKTOP_CAPABILITY } from '../../../shared/remote-desktop.js';
-import { CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY } from '../../../shared/controlled-node-worker-refresh.js';
+import { supportsControlledNodeWorkerRefresh } from '../../../shared/controlled-node-worker-refresh.js';
 import {
   assertEnterpriseSchemaGuardInTx,
   getLoadedEnterpriseServerPlugin,
@@ -1161,9 +1160,7 @@ machinesRoutes.post('/:serverId/remote-desktop-worker/refresh', requireAuth(), a
   const owned = await resolveControlledMachineManagementAccess(c.env.DB, userId, serverId, Date.now());
   if (!owned) return c.json({ error: 'not_found' }, 404);
   const capabilities = validateControlledNodeCapabilities(owned.controlled_capabilities);
-  if (!capabilities.ok
-    || !capabilities.value.includes(REMOTE_DESKTOP_CAPABILITY)
-    || !capabilities.value.includes(CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY)) {
+  if (!capabilities.ok || !supportsControlledNodeWorkerRefresh(capabilities.value)) {
     return c.json({ error: 'remote_desktop_worker_refresh_unsupported' }, 409);
   }
   const now = Date.now();

@@ -58,7 +58,8 @@ import {
   REMOTE_DESKTOP_LOCAL_MANAGEMENT,
   REMOTE_DESKTOP_LOCAL_WEB_ACTION,
 } from '@shared/remote-desktop-local-management.js';
-import { REMOTE_DESKTOP_CAPABILITY, REMOTE_DESKTOP_STOP_ORIGIN } from '@shared/remote-desktop.js';
+import { REMOTE_DESKTOP_STOP_ORIGIN } from '@shared/remote-desktop.js';
+import { supportsControlledNodeWorkerRefresh } from '@shared/controlled-node-worker-refresh.js';
 import { CONTROLLED_NODE_OS_MAC } from '@shared/controlled-node-artifacts.js';
 import {
   countRemarkCodepoints,
@@ -1662,7 +1663,7 @@ export function ControlledNodesPanel({
           <span><strong>{t('server.daemon_current_version')}:</strong> {upgrade?.currentVersion ?? machine.daemonVersion ?? t('controlled_nodes.version_unknown')}</span>
           <span><strong>{t('server.daemon_latest_version')}:</strong> {upgrade?.latestVersion ?? t('controlled_nodes.version_unknown')}</span>
           <span data-testid={`controlled-node-worker-version-${machine.serverId}`}><strong>{t('controlled_nodes.worker_version')}:</strong> {workerRefresh?.installedVersion ?? t('controlled_nodes.version_unknown')}</span>
-          {actionable && machine.capabilities?.includes(REMOTE_DESKTOP_CAPABILITY) && (
+          {actionable && supportsControlledNodeWorkerRefresh(machine.capabilities) && (
             <button
               type="button"
               class="controlled-nodes-worker-refresh"

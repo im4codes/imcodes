@@ -16,7 +16,8 @@ import {
   CONTROLLED_NODE_ABI_GLIBC217,
   CONTROLLED_NODE_ABI_MODERN,
 } from '@shared/controlled-node-abi.js';
-import { REMOTE_DESKTOP_CAPABILITY } from '@shared/remote-desktop.js';
+import { REMOTE_DESKTOP_CAPABILITY, REMOTE_DESKTOP_SESSION_CAPABILITY } from '@shared/remote-desktop.js';
+import { CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY } from '@shared/controlled-node-worker-refresh.js';
 import { MACHINE_TERMINAL_CAPABILITY } from '@shared/machine-terminal.js';
 import { CONTROLLED_NODE_ID_MIN } from '@shared/controlled-node-identity.js';
 import { CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS } from '@shared/daemon-upgrade.js';
@@ -5112,7 +5113,7 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
         execEnabled: true,
         updateAvailable: true,
         upgradeStatus: 'failed',
-        capabilities: [REMOTE_DESKTOP_CAPABILITY],
+        capabilities: [REMOTE_DESKTOP_CAPABILITY, CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY],
       }),
     ];
     const { container } = render(<ControlledNodesPanel />);
@@ -5160,5 +5161,79 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     fireEvent.click(upgradeBtn);
     await waitFor(() => expect(upgradeControlledMachine).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(container.querySelector('.controlled-nodes-error')?.textContent).toBe('controlled_nodes.upgrade_retry_failed'));
+  });
+
+  it('renders worker refresh button for macOS and Linux session capability nodes and hides it when refresh capability is missing', async () => {
+    machines = [
+      machine({
+        serverId: 'mac-worker-node',
+        displayName: 'Mac Mini',
+        os: 'mac',
+        arch: 'arm64',
+        online: true,
+        capabilities: [REMOTE_DESKTOP_SESSION_CAPABILITY, CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY],
+        workerRefresh: {
+          attemptId: 'att-mac-1',
+          phase: 'succeeded',
+          installedVersion: '2026.12.1-dev.1',
+          recordedAt: Date.now(),
+        },
+      }),
+      machine({
+        serverId: 'linux-worker-node',
+        displayName: 'Linux Box',
+        os: 'linux',
+        arch: 'x64',
+        online: true,
+        capabilities: [REMOTE_DESKTOP_SESSION_CAPABILITY, CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY],
+      }),
+      machine({
+        serverId: 'legacy-win-node',
+        displayName: 'Legacy Win',
+        os: 'win',
+        arch: 'x64',
+        online: true,
+        capabilities: [REMOTE_DESKTOP_CAPABILITY],
+      }),
+    ];
+    const { container } = render(<ControlledNodesPanel />);
+    await waitFor(() => expect(container.querySelectorAll('.controlled-nodes-control-toggle')).toHaveLength(3));
+    const toggles = [...container.querySelectorAll('.controlled-nodes-control-toggle')];
+
+    fireEvent.click(toggles[0]!);
+    const macPanel = await waitFor(() => {
+      const el = container.querySelector('[data-testid="controlled-node-panel-mac-worker-node"]');
+      if (!el) throw new Error('mac panel missing');
+      return el;
+    });
+    expect(macPanel.querySelector('.controlled-nodes-worker-refresh')).not.toBeNull();
+    expect(macPanel.querySelector('[data-testid="controlled-node-worker-refresh-mac-worker-node"]')?.textContent)
+      .toContain('controlled_nodes.worker_refresh_succeeded');
+
+    fireEvent.click(toggles[1]!);
+    const linuxPanel = await waitFor(() => {
+      const el = container.querySelector('[data-testid="controlled-node-panel-linux-worker-node"]');
+      if (!el) throw new Error('linux panel missing');
+      return el;
+    });
+    expect(linuxPanel.querySelector('.controlled-nodes-worker-refresh')).not.toBeNull();
+
+    fireEvent.click(toggles[2]!);
+    const legacyPanel = await waitFor(() => {
+      const el = container.querySelector('[data-testid="controlled-node-panel-legacy-win-node"]');
+      if (!el) throw new Error('legacy panel missing');
+      return el;
+    });
+    expect(legacyPanel.querySelector('.controlled-nodes-worker-refresh')).toBeNull();
+
+    for (const locale of ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko']) {
+      const json = JSON.parse(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), `../src/i18n/locales/${locale}.json`), 'utf8')) as {
+        controlled_nodes: Record<string, unknown>;
+      };
+      for (const phase of ['started', 'deferred', 'succeeded', 'failed']) {
+        expect(typeof json.controlled_nodes[`worker_refresh_${phase}`]).toBe('string');
+        expect((json.controlled_nodes[`worker_refresh_${phase}`] as string).trim().length).toBeGreaterThan(0);
+      }
+    }
   });
 });
