@@ -370,4 +370,58 @@ describe('RemoteDesktopWorkerHostCore', () => {
     ]);
     expect(core.has(sessionId)).toBe(false);
   });
+
+  it('completes slow cold-start MODE_STATE and ANSWER at 50–110s under default watchdogs and cancels old timers', () => {
+    vi.useFakeTimers();
+    const events: Array<{ stage: string; sessionId: string }> = [];
+    const core = new RemoteDesktopWorkerHostCore<null>({
+      nonce: 'nonce-core-12345678',
+      onWatchdogTimeout: (event) => {
+        events.push({ stage: event.stage, sessionId: event.authority.sessionId });
+      },
+    });
+    const generation = core.beginConnection();
+
+    core.track(prepare, null);
+    core.armPrepareReadyTimer(sessionId, { connectionGeneration: generation, workerPid: 61 });
+
+    // Slow cold start takes 60s (> legacy 15s and 45s) before MODE_STATE arrives.
+    vi.advanceTimersByTime(60_000);
+    expect(events).toEqual([]);
+    expect(core.has(sessionId)).toBe(true);
+
+    const modeResult = core.pushInbound(`${JSON.stringify(modeState())}\n`, generation);
+    expect(modeResult.events).toHaveLength(1);
+    const trackedAfterMode = core.get(sessionId);
+    expect(trackedAfterMode?.prepareReady).toBe(true);
+    expect(trackedAfterMode?.prepareReadyTimer).toBeNull();
+
+    // Advance well past the 115s PREPARE_READY deadline before OFFER -> old prepareReady timer stays canceled.
+    vi.advanceTimersByTime(60_000);
+    expect(events).toEqual([]);
+    expect(core.has(sessionId)).toBe(true);
+
+    // Slow ANSWER arrives at 95s (> legacy 15s and 45s, < 110s default offerAnswer deadline).
+    core.markOfferPending(sessionId, { connectionGeneration: generation, workerPid: 61 });
+    vi.advanceTimersByTime(95_000);
+    expect(events).toEqual([]);
+    expect(core.has(sessionId)).toBe(true);
+
+    const answerResult = core.pushInbound(`${JSON.stringify({
+      type: REMOTE_DESKTOP_MSG.ANSWER,
+      requestId,
+      sessionId,
+      capability,
+      sdp: 'v=0',
+    })}\n`, generation);
+    expect(answerResult.events).toHaveLength(1);
+    const trackedAfterAnswer = core.get(sessionId);
+    expect(trackedAfterAnswer?.offerPending).toBe(false);
+    expect(trackedAfterAnswer?.offerAnswerTimer).toBeNull();
+
+    // Advancing past the 110s OFFER_ANSWER deadline confirms old offerAnswer timer was canceled and session stays alive.
+    vi.advanceTimersByTime(120_000);
+    expect(events).toEqual([]);
+    expect(core.has(sessionId)).toBe(true);
+  });
 });

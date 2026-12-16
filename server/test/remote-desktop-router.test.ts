@@ -2174,6 +2174,92 @@ describe('Relay restart re-attachment and transient WS survival', () => {
     }
   });
 
+  it('allows slow cold-boot START/PREPARE routes to connect at 90s and terminates stalled routes accurately at 120s', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_800_000_000_000);
+      const f = fixture({ resolveAccess: async () => validAccess(Date.now()) });
+      try {
+        const authority = await authorize(f);
+        expect(f.daemonMessages[0]).toMatchObject({
+          type: REMOTE_DESKTOP_MSG.PREPARE,
+          sessionId: authority.sessionId,
+        });
+        await f.router.handleBrowser(f.browserA, 'owner-user', {
+          type: REMOTE_DESKTOP_MSG.OFFER,
+          ...authority,
+          sdp: 'v=0',
+        });
+
+        // Slow cold startup at 90s (> legacy 45s) keeps the START/PREPARE route alive and connects smoothly.
+        await vi.advanceTimersByTimeAsync(90_000);
+        expect(f.router.stats().active).toBe(1);
+
+        expect(f.router.handleDaemon({
+          type: REMOTE_DESKTOP_MSG.ANSWER,
+          ...authority,
+          sdp: 'v=0',
+        }, 7)).toBe(true);
+        expect(f.router.handleDaemon({
+          type: REMOTE_DESKTOP_MSG.STATUS,
+          ...authority,
+          mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+          inputEpoch: 1,
+          state: REMOTE_DESKTOP_STATE.DIRECT,
+          route: 'direct',
+          peerConnected: true,
+          dataChannelsReady: true,
+          mediaStarted: true,
+          firstFramePresented: true,
+          inputEnabled: true,
+        }, 7)).toBe(true);
+        expect(f.router.stats().active).toBe(1);
+
+        // Once connected, advancing past 120s NEGOTIATION_TIMEOUT_MS does not expire the route.
+        await vi.advanceTimersByTimeAsync(35_000);
+        expect(f.router.stats().active).toBe(1);
+        expect(f.messages(f.browserA).some((m) => m.type === REMOTE_DESKTOP_MSG.TERMINAL)).toBe(false);
+      } finally {
+        f.router.stopAll();
+      }
+
+      // A genuinely stalled START/PREPARE route survives at 119_999ms and terminates cleanly at 120_000ms.
+      const onIdle = vi.fn();
+      const stalled = fixture({ resolveAccess: async () => validAccess(Date.now()), onIdle });
+      try {
+        const stalledAuth = await authorize(stalled, stalled.browserA, 'owner-user', 'request_stalled_120s');
+        expect(stalled.router.stats().active).toBe(1);
+
+        await vi.advanceTimersByTimeAsync(119_999);
+        expect(stalled.router.stats().active).toBe(1);
+        expect(stalled.messages(stalled.browserA).some((m) => m.type === REMOTE_DESKTOP_MSG.TERMINAL)).toBe(false);
+
+        await vi.advanceTimersByTimeAsync(1);
+        expect(stalled.router.stats().active).toBe(0);
+        expect(stalled.daemonMessages.at(-1)).toMatchObject({
+          type: REMOTE_DESKTOP_MSG.STOP,
+          sessionId: stalledAuth.sessionId,
+        });
+        expect(stalled.messages(stalled.browserA).at(-1)).toMatchObject({
+          type: REMOTE_DESKTOP_MSG.TERMINAL,
+          requestId: stalledAuth.requestId,
+          sessionId: stalledAuth.sessionId,
+          reason: REMOTE_DESKTOP_TERMINAL_REASON.NEGOTIATION_TIMEOUT,
+        });
+        expect(stalled.audits.at(-1)).toMatchObject({
+          event: REMOTE_DESKTOP_AUDIT_EVENT.FAILED,
+          fields: expect.objectContaining({
+            reason: REMOTE_DESKTOP_TERMINAL_REASON.NEGOTIATION_TIMEOUT,
+          }),
+        });
+      } finally {
+        stalled.router.stopAll();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('refuses re-attachment on Relay restart when account access was revoked and stops daemon route', async () => {
     const restarted = fixture({ access: null });
     restarted.setGeneration(1);
