@@ -1516,15 +1516,24 @@ bool MfH264Encoder::RecoverFromD3D11FailureLocked(
     bool device_lost,
     const char* reason,
     bool permanently_disable_d3d11) {
+  const bool had_hardware = hardware_;
+  const int previous_fps = fps_;
   ReleaseTransformLocked(/*drain_output=*/!device_lost);
   ResetD3D11PipelineLocked();
   if (permanently_disable_d3d11) {
     d3d11_zero_copy_disqualified_ = true;
   }
+  if (!hardware_ && initialized_ && transform_) {
+    return true;
+  }
   bool recovered = RebindHardwareWithoutD3D11Locked();
-  if (!recovered &&
+  if (!recovered && had_hardware && !hardware_disqualified_ &&
+      previous_fps > 60 && (hardware_max_fps_ == 0 || hardware_max_fps_ > 60)) {
+    recovered = StepDownHardwareFpsLocked(reason);
+  }
+  if (!recovered && !hardware_disqualified_ &&
       ShouldStepDownHardwareResolutionBeforeFallback(
-          true, hardware_resolution_capped_, width_, height_)) {
+          had_hardware, hardware_resolution_capped_, width_, height_)) {
     recovered = StepDownHardwareResolutionLocked(reason);
   }
   if (!recovered) {
@@ -1794,16 +1803,20 @@ bool MfH264Encoder::ConvertFrame(
     int64_t sample_time_100ns,
     int64_t sample_duration_100ns,
     IMFSample** output) {
-  if (!video_processor_ || !output) return false;
+  if (!output) return false;
   *output = nullptr;
   // The capture source already produces system-memory I420. libyuv is pinned
   // by libwebrtc and provides SIMD scaling/interleave without the synchronous
   // XVP output latency seen on legacy Intel drivers. Keep the Media Foundation
-  // video processor below as the platform fallback if this bounded conversion
-  // cannot allocate or rejects a layout.
+  // video processor below as the lazy platform fallback only when libyuv cannot
+  // convert the layout, so D3D11-first paths (e.g. single-activation Reconfigure)
+  // never allocate an unused XVP yet still encode mixed/readback I420 frames.
   if (ConvertFrameWithLibyuv(frame, sample_time_100ns,
                              sample_duration_100ns, output)) {
     return true;
+  }
+  if (!video_processor_ && !ConfigureVideoProcessor()) {
+    return false;
   }
   const DWORD y_bytes = static_cast<DWORD>(source_width_ * source_height_);
   const DWORD chroma_width = static_cast<DWORD>(source_width_ / 2);
@@ -1929,29 +1942,39 @@ bool MfH264Encoder::ConfigureTransform() {
     bitrate_bps_ = std::min(bitrate_bps_, kSoftwareEncoderMaxBitrateBps);
     quality_.bitrate_bps = bitrate_bps_;
   }
-  const auto configure_output_type = [&](uint32_t target_bitrate_bps) -> bool {
+  const auto create_output_type = [&](uint32_t target_bitrate_bps,
+                                      ComPtr<IMFMediaType>* out_type) -> bool {
     ComPtr<IMFMediaType> output;
-    return SUCCEEDED(MFCreateMediaType(&output)) &&
-           SUCCEEDED(output->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video)) &&
-           SUCCEEDED(output->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264)) &&
-           SUCCEEDED(MFSetAttributeSize(output.Get(), MF_MT_FRAME_SIZE, width_,
-                                        height_)) &&
-           SUCCEEDED(MFSetAttributeRatio(output.Get(), MF_MT_FRAME_RATE, fps_, 1)) &&
-           SUCCEEDED(output->SetUINT32(MF_MT_AVG_BITRATE, target_bitrate_bps)) &&
-           SUCCEEDED(output->SetUINT32(MF_MT_INTERLACE_MODE,
-                                       MFVideoInterlace_Progressive)) &&
-           SUCCEEDED(output->SetUINT32(MF_MT_MPEG2_PROFILE,
-                                       eAVEncH264VProfile_Base)) &&
-           SUCCEEDED(transform_->SetOutputType(0, output.Get(), 0));
-  };
-  if (!configure_output_type(bitrate_bps_)) {
-    if (hardware_ && bitrate_bps_ > kHardwareFallbackSafeBitrateBps &&
-        configure_output_type(kHardwareFallbackSafeBitrateBps)) {
-      bitrate_bps_ = kHardwareFallbackSafeBitrateBps;
-      quality_.bitrate_bps = bitrate_bps_;
-    } else {
+    if (FAILED(MFCreateMediaType(&output)) ||
+        FAILED(output->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video)) ||
+        FAILED(output->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264)) ||
+        FAILED(MFSetAttributeSize(output.Get(), MF_MT_FRAME_SIZE, width_,
+                                  height_)) ||
+        FAILED(MFSetAttributeRatio(output.Get(), MF_MT_FRAME_RATE, fps_, 1)) ||
+        FAILED(output->SetUINT32(MF_MT_AVG_BITRATE, target_bitrate_bps)) ||
+        FAILED(output->SetUINT32(MF_MT_INTERLACE_MODE,
+                                 MFVideoInterlace_Progressive)) ||
+        FAILED(output->SetUINT32(MF_MT_MPEG2_PROFILE,
+                                 eAVEncH264VProfile_Base))) {
       return false;
     }
+    *out_type = std::move(output);
+    return true;
+  };
+  ComPtr<IMFMediaType> output;
+  if (!create_output_type(bitrate_bps_, &output)) {
+    return false;
+  }
+  const HRESULT output_hr = transform_->SetOutputType(0, output.Get(), 0);
+  if (FAILED(output_hr)) {
+    ComPtr<IMFMediaType> safe_output;
+    if (!hardware_ || bitrate_bps_ <= kHardwareFallbackSafeBitrateBps ||
+        !create_output_type(kHardwareFallbackSafeBitrateBps, &safe_output) ||
+        FAILED(transform_->SetOutputType(0, safe_output.Get(), 0))) {
+      return false;
+    }
+    bitrate_bps_ = kHardwareFallbackSafeBitrateBps;
+    quality_.bitrate_bps = bitrate_bps_;
   }
   ComPtr<IMFMediaType> input;
   if (FAILED(MFCreateMediaType(&input)) ||
@@ -2241,6 +2264,7 @@ bool MfH264Encoder::Reconfigure() {
 }
 
 bool MfH264Encoder::RestartHardwareWithCurrentCapsLocked() {
+  if (!prefer_hardware_ || hardware_disqualified_) return false;
   ReleaseTransformLocked(/*drain_output=*/false);
   ReleaseVideoProcessorLocked();
   ResetD3D11PipelineLocked();
