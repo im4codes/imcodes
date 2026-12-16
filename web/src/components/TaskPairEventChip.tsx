@@ -76,7 +76,7 @@ function safePayloadValue(value: unknown, key?: string): unknown {
   if (key && SENSITIVE_KEY_RE.test(key)) return '•••';
   if (typeof value === 'string') {
     const cleaned = safeDetailText(value);
-    return key === 'brief' ? redactTaskPairInternalTaskIds(cleaned) : cleaned;
+    return key === 'brief' || key === 'title' ? redactTaskPairInternalTaskIds(cleaned) : cleaned;
   }
   if (Array.isArray(value)) return value.map((entry) => safePayloadValue(entry));
   if (value && typeof value === 'object') {
@@ -277,7 +277,7 @@ export function TaskPairEventChip({
   const verdict = typeof event.verdictJudgement === 'string' ? event.verdictJudgement : '';
   const title = isAggregate
     ? t('taskPair.card_aggregate_title')
-    : taskPairDisplayTitle(event.title, taskId, (event as Record<string, unknown>).brief) ?? t('taskPair.card_untitled');
+    : taskPairDisplayTitle(event.title, taskId, resolvedBrief ?? (event as Record<string, unknown>).brief) ?? t('taskPair.card_untitled');
   const displayPayload = {
     ...payload,
     title,

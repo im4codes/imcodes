@@ -27,11 +27,11 @@ type InFlightHttpBrief = {
 
 const inFlightHttpBriefs = new Map<string, InFlightHttpBrief>();
 
-function acquireHttpBriefFetch(serverId: string, taskId: string, scopeKey: string): {
+function acquireHttpBriefFetch(serverId: string, taskId: string): {
   promise: Promise<TaskPairBriefResponse>;
-  release: () => void;
+  release: (invalidate?: boolean) => void;
 } {
-  const key = scopeKey || `${serverId}\0${taskId}`;
+  const key = `${serverId}\0${taskId}`;
   let entry = inFlightHttpBriefs.get(key);
   if (!entry) {
     const controller = new AbortController();
@@ -48,9 +48,12 @@ function acquireHttpBriefFetch(serverId: string, taskId: string, scopeKey: strin
   let released = false;
   return {
     promise: entry.promise,
-    release: () => {
+    release: (invalidate = false) => {
       if (released) return;
       released = true;
+      if (invalidate && inFlightHttpBriefs.get(key) === entry) {
+        inFlightHttpBriefs.delete(key);
+      }
       entry!.subscribers -= 1;
       if (entry!.subscribers <= 0) {
         if (inFlightHttpBriefs.get(key) === entry) {
@@ -171,7 +174,7 @@ function TaskPairBriefView(props: TaskPairBriefProps) {
     setHttpState((prev) => (prev.status === 'loading' && prev.scopeKey === expectedScopeKey
       ? prev
       : { scopeKey: expectedScopeKey, status: 'loading', retryNonce: prev.retryNonce }));
-    const req = acquireHttpBriefFetch(expectedServerId, expectedTaskId, expectedScopeKey);
+    const req = acquireHttpBriefFetch(expectedServerId, expectedTaskId);
     req.promise
       .then((res) => {
         if (cancelled || latestScopeKeyRef.current !== expectedScopeKey) return;
@@ -199,7 +202,7 @@ function TaskPairBriefView(props: TaskPairBriefProps) {
       });
     return () => {
       cancelled = true;
-      req.release();
+      req.release(latestScopeKeyRef.current !== expectedScopeKey);
     };
   }, [wanted, needsHttpFallback, serverId, props.taskId, fetchScopeKey, httpState.retryNonce]);
   const hasHttpLoaded = effectiveHttpLoaded;

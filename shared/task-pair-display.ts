@@ -10,10 +10,16 @@ export function redactTaskPairInternalTaskIds(value: string): string {
 
 /** Display only; never change a task's protocol identity or persisted title. */
 export function taskPairDisplayTitle(title: unknown, taskId: string, brief?: unknown): string | undefined {
-  if (isUsableTaskPairTitle(title, taskId)) return (title as string).trim();
+  if (isUsableTaskPairTitle(title, taskId)) {
+    const sanitized = redactTaskPairInternalTaskIds((title as string).trim()).trim();
+    return sanitized && isUsableTaskPairTitle(sanitized, taskId) ? sanitized : undefined;
+  }
   if (brief) {
     const derived = deriveSupervisionTaskTitleFromBrief(brief);
-    if (derived && isUsableTaskPairTitle(derived, taskId)) return derived.trim();
+    if (derived && isUsableTaskPairTitle(derived, taskId)) {
+      const sanitized = redactTaskPairInternalTaskIds(derived.trim()).trim();
+      return sanitized && isUsableTaskPairTitle(sanitized, taskId) ? sanitized : undefined;
+    }
   }
   return undefined;
 }

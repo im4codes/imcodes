@@ -29,8 +29,10 @@ vi.mock('../../src/api.js', async (importOriginal) => {
   };
 });
 
+import { TASK_PAIR_TIMELINE_EVENT } from '@shared/task-pair.js';
 import { TaskPairEventChip } from '../../src/components/TaskPairEventChip.js';
 import { TaskPairBrief } from '../../src/components/TaskPairBrief.js';
+import { TaskPairStatusPanel } from '../../src/components/TaskPairStatusPanel.js';
 import {
   TASK_PAIR_BRIEF_REQUEST_TIMEOUT_MS,
   receiveTaskPairBrief,
@@ -462,5 +464,161 @@ describe('TaskPairEventChip expanded Brief and Checklist integration', () => {
     await waitFor(() => expect(httpView.container.querySelector('[data-testid="mock-markdown"]')?.textContent).toBe('HTTP body Pair'));
     expect(httpView.container.querySelector('.task-pair-brief-checklist-row')?.textContent).toBe('1. Verify [task]');
     expect(fetchServerTaskPairBriefMock).toHaveBeenCalledWith('srv-1', 'tsk_real_http', expect.anything());
+  });
+
+  it('redacts internal tsk_ IDs when title is absent or unusable and falls back to deriving title from brief in both TaskPairEventChip and TaskPairStatusPanel', () => {
+    const payload = {
+      taskId: 'tsk_fallback_self',
+      title: 'tsk_fallback_self',
+      writer: 'daemon',
+      verb: 'WORKING',
+      toStatus: 'working',
+      brief: 'Continue tsk_1234567890\n- [ ][ ] Check tsk_5555555555',
+    };
+
+    const chip = render(<TaskPairEventChip eventId="evt-derived-title" serverId="srv-1" payload={payload} />);
+    expect(chip.container.querySelector('.task-pair-title-preview-trigger')?.textContent).toBe('Continue [task]');
+    const chipToggle = chip.container.querySelector<HTMLButtonElement>('.task-pair-card-toggle')!;
+    expect(chipToggle.getAttribute('aria-description')).not.toContain('tsk_1234567890');
+    fireEvent.click(chipToggle);
+    const payloadPre = chip.container.querySelector('.task-pair-card-payload pre')?.textContent ?? '';
+    expect(payloadPre).not.toContain('tsk_1234567890');
+    expect(payloadPre).not.toContain('tsk_5555555555');
+
+    const panel = render(
+      <TaskPairStatusPanel
+        serverId="srv-1"
+        visible
+        events={[
+          {
+            eventId: 'evt-derived-title',
+            sessionId: 'deck_proj_brain',
+            type: TASK_PAIR_TIMELINE_EVENT,
+            ts: 1700000001000,
+            seq: 1,
+            epoch: 0,
+            source: 'daemon',
+            confidence: 'high',
+            payload,
+          } as never,
+        ]}
+      />,
+    );
+    if (panel.container.querySelector('.task-pair-status-panel.is-collapsed')) {
+      fireEvent.click(panel.container.querySelector<HTMLButtonElement>('.task-pair-status-toggle')!);
+    }
+    expect(panel.container.querySelector('.task-pair-status-row-title')?.textContent).toBe('Continue [task]');
+  });
+
+  it('deduplicates concurrent HTTP brief fetches across TaskPairEventChip and TaskPairStatusPanel for the same historical event, survives single-view unmount, and rejects stale generations on progress updates', async () => {
+    const first = deferred<TaskPairBriefResponse>();
+    const second = deferred<TaskPairBriefResponse>();
+    let firstSignal: AbortSignal | undefined;
+    fetchServerTaskPairBriefMock
+      .mockImplementationOnce((_srv, _task, opts) => {
+        firstSignal = opts?.signal;
+        return first.promise;
+      })
+      .mockImplementationOnce(() => second.promise);
+
+    const basePayload = {
+      taskId: 'tsk_shared_hist',
+      title: 'Shared historical task',
+      writer: 'daemon',
+      verb: 'WORKING',
+      toStatus: 'working',
+      checklist: { total: 1, implemented: 0, audited: 0 },
+    };
+
+    const chip = render(
+      <TaskPairEventChip
+        eventId="evt-hist-1"
+        timestamp={1700000001000}
+        serverId="srv-1"
+        payload={basePayload}
+      />,
+    );
+    const panel = render(
+      <TaskPairStatusPanel
+        serverId="srv-1"
+        visible
+        events={[
+          {
+            eventId: 'evt-hist-1',
+            sessionId: 'deck_proj_brain',
+            type: TASK_PAIR_TIMELINE_EVENT,
+            ts: 1700000001000,
+            seq: 1,
+            epoch: 0,
+            source: 'daemon',
+            confidence: 'high',
+            payload: basePayload,
+          } as never,
+        ]}
+      />,
+    );
+    if (panel.container.querySelector('.task-pair-status-panel.is-collapsed')) {
+      fireEvent.click(panel.container.querySelector<HTMLButtonElement>('.task-pair-status-toggle')!);
+    }
+
+    fireEvent.click(chip.container.querySelector<HTMLButtonElement>('.task-pair-card-toggle')!);
+    fireEvent.click(chip.container.querySelector<HTMLButtonElement>('.task-pair-brief-toggle')!);
+    fireEvent.click(panel.container.querySelector<HTMLButtonElement>('.task-pair-brief-toggle')!);
+
+    // Even with distinct view sourceVersion formats, both views share 1 HTTP request
+    expect(fetchServerTaskPairBriefMock).toHaveBeenCalledTimes(1);
+    expect(firstSignal?.aborted).toBe(false);
+
+    // Unmounting one view leaves the shared request un-aborted for the remaining view
+    chip.unmount();
+    expect(firstSignal?.aborted).toBe(false);
+
+    // Advance checklist progress on the remaining open panel -> invalidates request #1 and starts request #2
+    const nextPayload = {
+      ...basePayload,
+      verb: 'CHECK',
+      checklist: { total: 1, implemented: 1, audited: 0 },
+    };
+    panel.rerender(
+      <TaskPairStatusPanel
+        serverId="srv-1"
+        visible
+        events={[
+          {
+            eventId: 'evt-hist-1',
+            sessionId: 'deck_proj_brain',
+            type: TASK_PAIR_TIMELINE_EVENT,
+            ts: 1700000001000,
+            seq: 1,
+            epoch: 0,
+            source: 'daemon',
+            confidence: 'high',
+            payload: basePayload,
+          } as never,
+          {
+            eventId: 'evt-hist-2',
+            sessionId: 'deck_proj_brain',
+            type: TASK_PAIR_TIMELINE_EVENT,
+            ts: 1700000002000,
+            seq: 2,
+            epoch: 0,
+            source: 'daemon',
+            confidence: 'high',
+            payload: nextPayload,
+          } as never,
+        ]}
+      />,
+    );
+
+    await waitFor(() => expect(fetchServerTaskPairBriefMock).toHaveBeenCalledTimes(2));
+
+    // Late resolution of stale generation #1 must be rejected
+    first.resolve({ ok: true, taskId: 'tsk_shared_hist', brief: 'Stale historical body\n- [ ][ ] Old step' });
+    await Promise.resolve();
+    expect(panel.container.textContent).not.toContain('Stale historical body');
+
+    // Fresh generation #2 resolves and renders cleanly
+    second.resolve({ ok: true, taskId: 'tsk_shared_hist', brief: 'Fresh updated body\n- [x][ ] Updated step' });
+    await waitFor(() => expect(panel.container.querySelector('[data-testid="mock-markdown"]')?.textContent).toBe('Fresh updated body'));
   });
 });

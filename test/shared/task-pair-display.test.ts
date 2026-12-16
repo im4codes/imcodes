@@ -16,6 +16,8 @@ describe('task-pair display identity', () => {
     expect(taskPairDisplayTitle('Untitled task', 'task-1', 'contractRef: std/v1\n\n## Goal\nImplement dark mode toggle')).toBe('Implement dark mode toggle');
     expect(taskPairDisplayTitle(undefined, 'task-1', 'Add export to CSV button')).toBe('Add export to CSV button');
     expect(taskPairDisplayTitle('我的自定义任务', 'task-1', '## Goal\nOther text')).toBe('我的自定义任务');
+    expect(taskPairDisplayTitle(undefined, 'tsk_9999999999', 'Continue tsk_1234567890')).toBe('Continue [task]');
+    expect(taskPairDisplayTitle('Fix Pair tsk_1234567890 crash', 'tsk_9999999999')).toBe('Fix Pair crash');
   });
   it.each(['executor', 'auditor'] as const)('projects the complete old %s label, including truncated CJK and absent title', (role) => {
     for (const taskId of ['tsk_service_preexecution_fee_20261010', 'task-1', '7c52-450a']) {
