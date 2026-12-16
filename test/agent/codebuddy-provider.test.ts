@@ -579,13 +579,6 @@ describe('CodeBuddy ACP providers', () => {
       expect(serialized).not.toContain('secret-value');
     }
   });
-      expect(serialized).not.toContain('C:\\\\Users');
-      expect(serialized).not.toContain('D:\\\\work');
-      expect(serialized).not.toContain('fileserver');
-      expect(serialized).not.toContain('sk-secret');
-      expect(serialized).not.toContain('secret-value');
-    }
-  });
 
   it('honors an explicit binary path and env override before any platform discovery', () => {
     expect(resolveCodeBuddyBinaryPath(CODEBUDDY_REGIONS.CHINA, { binaryPath: '/custom/codebuddy' }))
