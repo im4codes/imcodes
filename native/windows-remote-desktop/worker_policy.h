@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -405,6 +406,17 @@ bool ShouldThrottleEncodedFrameInterval(int64_t frame_timestamp_us,
                                       int target_fps);
 bool ShouldAttemptHardwareEncoder(bool prefer_hardware,
                                   bool hardware_disqualified);
+inline constexpr uint32_t kIntelMfxSafeShutdownMinMajorVersion = 7;
+bool ShouldCallHardwareMftShutdown(
+    bool hardware,
+    std::optional<uint32_t> intel_mfx_mft_major_version);
+// Scales CODECAPI_AVEncCommonMeanBitRate by configured_mft_fps / actual_fps
+// when frame rate updates dynamically on an already-configured MFT whose
+// MF_MT_FRAME_RATE remains fixed at configured_mft_fps (0 max_bitrate_bps = uncapped).
+uint32_t ComputeDynamicMftMeanBitrateBps(uint32_t target_bitrate_bps,
+                                         int configured_mft_fps,
+                                         int actual_fps,
+                                         uint32_t max_bitrate_bps);
 
 // RAII guard enabling 1 ms Windows multimedia timer granularity so
 // `sleep_for(1ms)` and high-FPS capture pacing do not quantize to 15.6 ms ticks.

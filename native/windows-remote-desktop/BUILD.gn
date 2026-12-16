@@ -69,6 +69,7 @@ rtc_executable("imcodes_remote_desktop_worker") {
     "wmcodecdspuuid.lib",
     "uuid.lib",
     "winmm.lib",
+    "version.lib",
     "msimg32.lib",  # AlphaBlend for the indicator brand mark
   ]
 }
@@ -319,6 +320,7 @@ if (rtc_include_tests) {
       "wmcodecdspuuid.lib",
       "winmm.lib",
       "wtsapi32.lib",
+      "version.lib",
     ]
   }
 
@@ -366,6 +368,7 @@ if (rtc_include_tests) {
       "winmm.lib",
       "wtsapi32.lib",
       "wmcodecdspuuid.lib",
+      "version.lib",
     ]
   }
 

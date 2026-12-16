@@ -495,6 +495,34 @@ bool ShouldAttemptHardwareEncoder(bool prefer_hardware,
   return prefer_hardware && !hardware_disqualified;
 }
 
+bool ShouldCallHardwareMftShutdown(
+    bool hardware,
+    std::optional<uint32_t> intel_mfx_mft_major_version) {
+  if (!hardware) return true;
+  if (intel_mfx_mft_major_version.has_value() &&
+      *intel_mfx_mft_major_version < kIntelMfxSafeShutdownMinMajorVersion) {
+    return false;
+  }
+  return true;
+}
+
+uint32_t ComputeDynamicMftMeanBitrateBps(uint32_t target_bitrate_bps,
+                                         int configured_mft_fps,
+                                         int actual_fps,
+                                         uint32_t max_bitrate_bps) {
+  if (target_bitrate_bps == 0) return 0;
+  uint64_t scaled = target_bitrate_bps;
+  if (configured_mft_fps > 0 && actual_fps > 0 &&
+      configured_mft_fps != actual_fps) {
+    scaled = (static_cast<uint64_t>(target_bitrate_bps) *
+              static_cast<uint64_t>(configured_mft_fps)) /
+             static_cast<uint64_t>(actual_fps);
+  }
+  const uint64_t ceiling =
+      max_bitrate_bps > 0 ? max_bitrate_bps : UINT32_MAX;
+  return static_cast<uint32_t>(std::clamp<uint64_t>(scaled, 1u, ceiling));
+}
+
 bool InputSequenceIsFresh(bool has_previous,
                           uint64_t previous_sequence,
                           uint64_t current_sequence) {

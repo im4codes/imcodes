@@ -138,6 +138,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     // VideoProcessor NV12 support. Production and unhooked tests stay false.
     bool allow_d3d11_video_processor_stub_for_test = false;
     std::function<int64_t()> now_ms;
+    std::function<std::optional<uint32_t>()> probe_intel_mfx_mft_major_version;
   };
   void SetTestHooksForTest(std::shared_ptr<const TestHooks> hooks);
   size_t Nv12PoolInUseCountForTest() const;
@@ -162,6 +163,9 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   bool ActivateTransform(bool hardware);
   bool ConfigureVideoProcessor();
   bool CanDrainTransformLocked() const;
+  bool ShouldCallTransformShutdownLocked() const;
+  void ApplyEffectiveQualitySelectionLocked(const QualitySelection& next,
+                                            bool update_pending_dimensions);
   void ReleaseTransformLocked(bool drain_output,
                               size_t async_drain_attempts = 500);
   void ReleaseVideoProcessorLocked();
@@ -247,6 +251,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   int source_width_ = 0;
   int source_height_ = 0;
   int fps_ = 30;
+  int configured_mft_fps_ = 0;
   uint32_t bitrate_bps_ = kInitialVideoBitrateBps;
   uint32_t reserved_bitrate_bps_ = 0;
   bool initialized_ = false;

@@ -5,6 +5,7 @@
 #include <d3d11_4.h>
 #include <mferror.h>
 #include <mfobjects.h>
+#include <winver.h>
 
 #include <algorithm>
 #include <atomic>
@@ -41,6 +42,65 @@ using Microsoft::WRL::ComPtr;
 std::mutex g_diagnostics_mutex;
 MfH264RuntimeDiagnostics g_diagnostics;
 std::atomic<bool> g_hardware_encoder_allowed{true};
+// -1 means mfx_mft_h264ve_*.dll has not been observed loaded in this process
+// yet; never cache "not Intel" before an Intel hardware MFT actually loads.
+std::atomic<int64_t> g_cached_intel_mfx_major_version{-1};
+
+#if defined(_WIN64)
+constexpr const wchar_t* kIntelMfxEncoderDllName = L"mfx_mft_h264ve_64.dll";
+#else
+constexpr const wchar_t* kIntelMfxEncoderDllName = L"mfx_mft_h264ve_32.dll";
+#endif
+
+std::optional<uint32_t> ProbeLoadedIntelMfxMftMajorVersion() {
+  const int64_t cached =
+      g_cached_intel_mfx_major_version.load(std::memory_order_acquire);
+  if (cached >= 0) {
+    return static_cast<uint32_t>(cached);
+  }
+  HMODULE module = GetModuleHandleW(kIntelMfxEncoderDllName);
+  if (!module) {
+    return std::nullopt;
+  }
+  std::vector<wchar_t> path(MAX_PATH, L'\0');
+  for (;;) {
+    const DWORD len = GetModuleFileNameW(module, path.data(),
+                                         static_cast<DWORD>(path.size()));
+    if (len == 0) {
+      return std::nullopt;
+    }
+    if (len < path.size()) {
+      break;
+    }
+    if (path.size() >= 32'768) {
+      return std::nullopt;
+    }
+    path.resize(path.size() * 2, L'\0');
+  }
+  DWORD unused_handle = 0;
+  const DWORD info_size =
+      GetFileVersionInfoSizeW(path.data(), &unused_handle);
+  if (info_size == 0) {
+    return std::nullopt;
+  }
+  std::vector<uint8_t> version_data(info_size);
+  if (!GetFileVersionInfoW(path.data(), 0, info_size, version_data.data())) {
+    return std::nullopt;
+  }
+  VS_FIXEDFILEINFO* file_info = nullptr;
+  UINT file_info_len = 0;
+  if (!VerQueryValueW(version_data.data(), L"\\",
+                      reinterpret_cast<LPVOID*>(&file_info),
+                      &file_info_len) ||
+      !file_info || file_info_len < sizeof(VS_FIXEDFILEINFO)) {
+    return std::nullopt;
+  }
+  const uint32_t major =
+      static_cast<uint32_t>((file_info->dwFileVersionMS >> 16) & 0xFFFFu);
+  g_cached_intel_mfx_major_version.store(static_cast<int64_t>(major),
+                                         std::memory_order_release);
+  return major;
+}
 std::mutex g_bitrate_budget_mutex;
 uint64_t g_aggregate_reserved_bitrate_bps = 0;
 // Lock order: g_active_encoder_mutex, then the encoder's own mutex_. The
@@ -553,6 +613,49 @@ void MfH264Encoder::ApplySoftwareResolutionCapLocked() {
   quality_.bitrate_bps = bitrate_bps_;
 }
 
+void MfH264Encoder::ApplyEffectiveQualitySelectionLocked(
+    const QualitySelection& next,
+    bool update_pending_dimensions) {
+  const bool in_software_mode = initialized_ && !hardware_;
+  const uint32_t bounded_bitrate =
+      in_software_mode
+          ? std::min(next.bitrate_bps, kSoftwareEncoderMaxBitrateBps)
+          : next.bitrate_bps;
+  const bool resolution_changed =
+      next.width != width_ || next.height != height_;
+  const bool fps_changed = next.fps != fps_;
+  const bool can_update_fps_in_place =
+      !reconfigure_pending_ && initialized_ && transform_ &&
+      !resolution_changed;
+  reconfigure_pending_ = reconfigure_pending_ || resolution_changed ||
+                         (fps_changed && !can_update_fps_in_place);
+  quality_ = next;
+  quality_.bitrate_bps = bounded_bitrate;
+  bitrate_bps_ = bounded_bitrate;
+  if (can_update_fps_in_place) {
+    fps_ = next.fps;
+    if (fps_changed) {
+      VARIANT gop = UInt32Variant(static_cast<uint32_t>(fps_ * 2));
+      SetCodecValue(CODECAPI_AVEncMPVGOPSize, gop);
+      VariantClear(&gop);
+      SyncHighResolutionTimerLocked();
+    }
+  } else if (update_pending_dimensions) {
+    width_ = next.width;
+    height_ = next.height;
+    fps_ = next.fps;
+  }
+  const uint32_t max_mean_bitrate = in_software_mode
+                                        ? kSoftwareEncoderMaxBitrateBps
+                                        : kMaxViewerVideoBitrateBps;
+  const uint32_t dynamic_bitrate = ComputeDynamicMftMeanBitrateBps(
+      bitrate_bps_, configured_mft_fps_, fps_, max_mean_bitrate);
+  VARIANT bitrate = UInt32Variant(dynamic_bitrate);
+  SetCodecValue(CODECAPI_AVEncCommonMeanBitRate, bitrate);
+  VariantClear(&bitrate);
+  PublishDiagnostics();
+}
+
 void MfH264Encoder::ApplyQualityPreference(const QualityPreference& preference) {
   std::lock_guard<std::mutex> lock(mutex_);
   preference_ = preference;
@@ -560,17 +663,8 @@ void MfH264Encoder::ApplyQualityPreference(const QualityPreference& preference) 
   const QualitySelection next = SelectEffectiveQualityLocked(
       reserved_bitrate_bps_ > 0 ? reserved_bitrate_bps_ : bitrate_bps_,
       !hardware_);
-  reconfigure_pending_ = reconfigure_pending_ || next.width != width_ ||
-                         next.height != height_ || next.fps != fps_;
-  quality_ = next;
-  width_ = next.width;
-  height_ = next.height;
-  fps_ = next.fps;
-  bitrate_bps_ = next.bitrate_bps;
-  VARIANT bitrate = UInt32Variant(bitrate_bps_);
-  SetCodecValue(CODECAPI_AVEncCommonMeanBitRate, bitrate);
-  VariantClear(&bitrate);
-  PublishDiagnostics();
+  ApplyEffectiveQualitySelectionLocked(next,
+                                       /*update_pending_dimensions=*/true);
 }
 
 int MfH264Encoder::InitEncode(const webrtc::VideoCodec* codec_settings,
@@ -1064,22 +1158,12 @@ void MfH264Encoder::SetRates(const RateControlParameters& parameters) {
       requested_bps, reserved_bitrate_bps_);
   if (granted_bps == 0) return;
   reserved_bitrate_bps_ = granted_bps;
-  const bool in_software_mode = initialized_ && !hardware_;
   const QualitySelection next = SelectEffectiveQualityLocked(
-      granted_bps, in_software_mode);
+      granted_bps, initialized_ && !hardware_);
   // The viewer's cap (and a relayed route's ceiling) bound what is encoded,
   // not just which rung is picked.
-  bitrate_bps_ = in_software_mode
-                     ? std::min(next.bitrate_bps, kSoftwareEncoderMaxBitrateBps)
-                     : next.bitrate_bps;
-  reconfigure_pending_ = reconfigure_pending_ || next.width != width_ ||
-                         next.height != height_ || next.fps != fps_;
-  quality_ = next;
-  quality_.bitrate_bps = bitrate_bps_;
-  VARIANT bitrate = UInt32Variant(bitrate_bps_);
-  SetCodecValue(CODECAPI_AVEncCommonMeanBitRate, bitrate);
-  VariantClear(&bitrate);
-  PublishDiagnostics();
+  ApplyEffectiveQualitySelectionLocked(next,
+                                       /*update_pending_dimensions=*/false);
 }
 
 bool MfH264Encoder::d3d11_zero_copy_active() const {
@@ -1202,6 +1286,17 @@ bool MfH264Encoder::CanDrainTransformLocked() const {
          !FAILED(last_output_error_hr_);
 }
 
+bool MfH264Encoder::ShouldCallTransformShutdownLocked() const {
+  if (!hardware_) {
+    return true;
+  }
+  const std::optional<uint32_t> intel_major =
+      (test_hooks_ && test_hooks_->probe_intel_mfx_mft_major_version)
+          ? test_hooks_->probe_intel_mfx_mft_major_version()
+          : ProbeLoadedIntelMfxMftMajorVersion();
+  return ShouldCallHardwareMftShutdown(hardware_, intel_major);
+}
+
 void MfH264Encoder::ReleaseTransformLocked(bool drain_output,
                                            size_t async_drain_attempts) {
   ComPtr<IMFTransform> dying = transform_;
@@ -1227,7 +1322,7 @@ void MfH264Encoder::ReleaseTransformLocked(bool drain_output,
     }
     if (transform_)
       transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-    if (transform_)
+    if (transform_ && ShouldCallTransformShutdownLocked())
       (void)transform_.As(&shutdown);
   }
   pending_.clear();
@@ -1244,6 +1339,7 @@ void MfH264Encoder::ReleaseTransformLocked(bool drain_output,
   dying.Reset();
   async_ = false;
   mft_d3d11_aware_ = false;
+  configured_mft_fps_ = 0;
   async_input_requests_ = 0;
   async_output_events_ = 0;
   ResetHardwareStallCountersLocked();
@@ -1995,6 +2091,7 @@ bool MfH264Encoder::ConfigureTransform() {
       FAILED(transform_->SetInputType(0, input.Get(), 0))) {
     return false;
   }
+  configured_mft_fps_ = fps_;
 
   VARIANT low_latency = BoolVariant(true);
   SetCodecValue(CODECAPI_AVLowLatencyMode, low_latency);

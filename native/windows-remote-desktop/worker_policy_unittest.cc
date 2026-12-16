@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <optional>
 #include <vector>
 
 #include "test/gtest.h"
@@ -717,6 +718,53 @@ TEST(WorkerPolicyTest, DelaysEmptyTopologyActionUntilGraceExceeded) {
   EXPECT_TRUE(AdvanceEmptyTopologyConsecutive(&consecutive));
   EXPECT_EQ(consecutive, 0);
   EXPECT_FALSE(AdvanceEmptyTopologyConsecutive(nullptr));
+}
+
+TEST(WorkerPolicyTest, SkipsShutdownOnlyForLegacyIntelHardwareMft) {
+  // Software MFTs always run IMFShutdown even when legacy Intel DLLs exist.
+  EXPECT_TRUE(ShouldCallHardwareMftShutdown(false, 6u));
+  EXPECT_TRUE(ShouldCallHardwareMftShutdown(false, 0u));
+  EXPECT_TRUE(ShouldCallHardwareMftShutdown(false, std::nullopt));
+
+  // IvyBridge / legacy mfx_mft_h264ve_64.dll < 7.0 skips hardware IMFShutdown.
+  EXPECT_FALSE(ShouldCallHardwareMftShutdown(true, 6u));
+  EXPECT_FALSE(ShouldCallHardwareMftShutdown(true, 5u));
+  EXPECT_FALSE(ShouldCallHardwareMftShutdown(true, 0u));
+
+  // Modern Intel (>= 7.0) and non-Intel / unprobed hardware keep IMFShutdown.
+  EXPECT_TRUE(ShouldCallHardwareMftShutdown(true, 7u));
+  EXPECT_TRUE(ShouldCallHardwareMftShutdown(true, 10u));
+  EXPECT_TRUE(ShouldCallHardwareMftShutdown(true, std::nullopt));
+}
+
+TEST(WorkerPolicyTest, ScalesDynamicMftMeanBitrateWithinSafeBounds) {
+  EXPECT_EQ(ComputeDynamicMftMeanBitrateBps(12'000'000u, 30, 30, 200'000'000u),
+            12'000'000u);
+  EXPECT_EQ(ComputeDynamicMftMeanBitrateBps(12'000'000u, 30, 60, 200'000'000u),
+            6'000'000u);
+  EXPECT_EQ(ComputeDynamicMftMeanBitrateBps(24'000'000u, 30, 240, 200'000'000u),
+            3'000'000u);
+  EXPECT_EQ(ComputeDynamicMftMeanBitrateBps(12'000'000u, 60, 30, 200'000'000u),
+            24'000'000u);
+
+  // Guard against zero FPS or zero bitrate inputs.
+  EXPECT_EQ(ComputeDynamicMftMeanBitrateBps(0u, 30, 60, 200'000'000u), 0u);
+  EXPECT_EQ(ComputeDynamicMftMeanBitrateBps(12'000'000u, 0, 60, 200'000'000u),
+            12'000'000u);
+  EXPECT_EQ(ComputeDynamicMftMeanBitrateBps(12'000'000u, 30, 0, 200'000'000u),
+            12'000'000u);
+
+  // Prevent 32-bit overflow on 190 Mbps transitions and enforce SW/HW ceilings.
+  EXPECT_EQ(ComputeDynamicMftMeanBitrateBps(190'000'000u, 30, 60, 200'000'000u),
+            95'000'000u);
+  EXPECT_EQ(ComputeDynamicMftMeanBitrateBps(190'000'000u, 240, 30, 200'000'000u),
+            200'000'000u);
+  EXPECT_EQ(ComputeDynamicMftMeanBitrateBps(25'000'000u, 60, 30, 25'000'000u),
+            25'000'000u);
+
+  // Congestion floor (~700 kbps) scales smoothly without dropping to zero.
+  EXPECT_EQ(ComputeDynamicMftMeanBitrateBps(700'000u, 30, 240, 200'000'000u),
+            87'500u);
 }
 
 }  // namespace
