@@ -6130,4 +6130,101 @@ describe('remote desktop transport traffic', () => {
       clearRemoteDesktopBrowserDiagnostics('ice-disconnect-recover');
     }
   });
+
+  it('allows slow cold-boot negotiation up to 115s (> legacy 45s) and still fails accurately at 125s START_TIMEOUT_MS on true stall', async () => {
+    vi.useFakeTimers();
+    clearRemoteDesktopBrowserDiagnostics('slow-cold-start');
+    clearRemoteDesktopBrowserDiagnostics('slow-cold-stall');
+    const makeHarness = (hostId: string) => {
+      const sockets: FakeSocket[] = [];
+      let peer!: FakePeer;
+      let lastSnapshot: ReturnType<RemoteDesktopClient['current']> | null = null;
+      const client = new RemoteDesktopClient(hostId, {
+        onSnapshot: (snap) => { lastSnapshot = snap; },
+      }, {
+        fetchTicket: async () => `ticket-${hostId}`,
+        createSocket: () => {
+          const socket = new FakeSocket();
+          sockets.push(socket);
+          queueMicrotask(() => socket.open());
+          return socket as unknown as WebSocket;
+        },
+        createPeer: (configuration) => {
+          peer = new FakePeer(configuration);
+          return peer as unknown as RTCPeerConnection;
+        },
+      });
+      return {
+        client,
+        sockets,
+        peer: () => peer,
+        snapshot: () => lastSnapshot,
+      };
+    };
+
+    try {
+      expect(REMOTE_DESKTOP_LIMITS.NEGOTIATION_TIMEOUT_MS).toBe(120_000);
+      const slow = makeHarness('slow-cold-start');
+      await slow.client.start();
+      await vi.waitFor(() => expect(slow.sockets).toHaveLength(1));
+      const slowReqId = (JSON.parse(slow.sockets[0]!.sent[0]!) as { requestId: string }).requestId;
+
+      // Host takes 90s (> legacy 45s and > old 50s START_TIMEOUT_MS) before sending AUTHORIZED + ANSWER.
+      await vi.advanceTimersByTimeAsync(90_000);
+      expect(slow.snapshot()?.state).not.toBe(REMOTE_DESKTOP_STATE.FAILED);
+      const auth = {
+        requestId: slowReqId,
+        sessionId: 'session_slow_cold_01',
+        capability: 's'.repeat(43),
+      };
+      slow.sockets[0]!.receive({
+        type: REMOTE_DESKTOP_MSG.AUTHORIZED,
+        ...auth,
+        expiresAt: Date.now() + 300_000,
+        leaseExpiresAt: Date.now() + 60_000,
+        daemonGeneration: 1,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.VIEW,
+        inputEpoch: 0,
+        iceServers: ['stun:stun.example.test:3478'],
+        serverTime: Date.now(),
+      });
+      await vi.waitFor(() => expect(
+        slow.sockets[0]!.sent.some((raw) => JSON.parse(raw).type === REMOTE_DESKTOP_MSG.OFFER),
+      ).toBe(true));
+      await vi.advanceTimersByTimeAsync(20_000); // 110s total
+      expect(slow.snapshot()?.state).not.toBe(REMOTE_DESKTOP_STATE.FAILED);
+
+      slow.sockets[0]!.receive({ type: REMOTE_DESKTOP_MSG.ANSWER, ...auth, sdp: 'v=0\r\n' });
+      await vi.waitFor(() => expect(slow.peer().signalingState).toBe('stable'));
+      slow.peer().connect();
+      slow.sockets[0]!.receive({
+        type: REMOTE_DESKTOP_MSG.STATUS,
+        ...auth,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.VIEW,
+        inputEpoch: 0,
+        state: REMOTE_DESKTOP_STATE.DIRECT,
+        route: 'direct',
+        inputEnabled: false,
+        viewerCount: 1,
+        controllerCount: 0,
+      });
+      await vi.waitFor(() => expect(slow.snapshot()?.state).toBe(REMOTE_DESKTOP_STATE.DIRECT));
+      slow.client.stop();
+
+      // True stall: remains pending past 115s, expires accurately at START_TIMEOUT_MS (125_000ms).
+      const stalled = makeHarness('slow-cold-stall');
+      await stalled.client.start();
+      expect(stalled.sockets).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(124_999);
+      expect({ state: stalled.snapshot()?.state, error: stalled.snapshot()?.error, durationMs: stalled.snapshot()?.durationMs })
+        .toEqual({ state: REMOTE_DESKTOP_STATE.AUTHORIZING, error: undefined, durationMs: 0 });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(stalled.snapshot()?.state).toBe(REMOTE_DESKTOP_STATE.FAILED);
+      expect(stalled.snapshot()?.error).toBe(REMOTE_DESKTOP_TERMINAL_REASON.NEGOTIATION_TIMEOUT);
+    } finally {
+      vi.useRealTimers();
+      clearRemoteDesktopBrowserDiagnostics('slow-cold-start');
+      clearRemoteDesktopBrowserDiagnostics('slow-cold-stall');
+    }
+  });
 });

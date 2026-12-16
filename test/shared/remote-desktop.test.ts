@@ -106,8 +106,8 @@ describe('remote desktop production contract', () => {
     }).ok).toBe(false);
   });
 
-  it('keeps the cold Windows negotiation bound above observed startup latency', () => {
-    expect(REMOTE_DESKTOP_LIMITS.NEGOTIATION_TIMEOUT_MS).toBe(45_000);
+  it('keeps the cold startup negotiation bound at 120s while preserving attended link consent bound', () => {
+    expect(REMOTE_DESKTOP_LIMITS.NEGOTIATION_TIMEOUT_MS).toBe(120_000);
   });
 
   it('enables production by default and preserves an explicit kill switch', () => {

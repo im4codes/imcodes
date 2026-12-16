@@ -28,8 +28,8 @@ import {
   type RemoteDesktopWorkerCrash,
 } from '../../shared/remote-desktop-worker.js';
 
-const DEFAULT_PREPARE_READY_TIMEOUT_MS = 15_000;
-const DEFAULT_OFFER_ANSWER_TIMEOUT_MS = 15_000;
+const DEFAULT_PREPARE_READY_TIMEOUT_MS = 115_000;
+const DEFAULT_OFFER_ANSWER_TIMEOUT_MS = 110_000;
 export const REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES = 512 * 1024;
 
 export const REMOTE_DESKTOP_WORKER_WATCHDOG_STAGE = {

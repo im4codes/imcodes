@@ -3498,7 +3498,7 @@ int RunLaunchAgentSession(const macos::WorkerLaunchContext& context) {
   // a real command preserves the original fix's actual target (a negotiation
   // that DID start but got stuck) while never arming for a worker nothing has
   // ever addressed.
-  constexpr std::int64_t kConnectionEstablishTimeoutMs = 60'000;
+  constexpr std::int64_t kConnectionEstablishTimeoutMs = 120'000;
   // A lifted shield is proven by a real frame encoded after the lift; the
   // reply waits for it.
   struct PendingPrivacyRelease {

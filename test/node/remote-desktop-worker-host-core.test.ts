@@ -334,4 +334,40 @@ describe('RemoteDesktopWorkerHostCore', () => {
     })]);
     expect(core.size).toBe(0);
   });
+
+  it('uses 115s prepareReady and 110s offerAnswer default watchdogs for slow cold startup and expires accurately at deadline', () => {
+    vi.useFakeTimers();
+    const events: Array<{ stage: string; sessionId: string }> = [];
+    const core = new RemoteDesktopWorkerHostCore<null>({
+      nonce: 'nonce-core-12345678',
+      onWatchdogTimeout: (event) => {
+        events.push({ stage: event.stage, sessionId: event.authority.sessionId });
+      },
+    });
+    const generation = core.beginConnection();
+
+    // 1. Default prepareReady watchdog survives past 15s, 45s, 90s up to 114_999ms, expires at 115_000ms.
+    core.track(prepare, null);
+    core.armPrepareReadyTimer(sessionId, { connectionGeneration: generation, workerPid: 51 });
+    vi.advanceTimersByTime(114_999);
+    expect(events).toEqual([]);
+    expect(core.has(sessionId)).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(events).toEqual([{ stage: REMOTE_DESKTOP_WORKER_WATCHDOG_STAGE.PREPARE_READY, sessionId }]);
+    expect(core.has(sessionId)).toBe(false);
+
+    // 2. Default offerAnswer watchdog survives past 15s, 45s, 90s up to 109_999ms, expires at 110_000ms.
+    core.track(prepare, null);
+    core.pushInbound(`${JSON.stringify(modeState())}\n`, generation);
+    core.markOfferPending(sessionId, { connectionGeneration: generation, workerPid: 52 });
+    vi.advanceTimersByTime(109_999);
+    expect(events).toHaveLength(1);
+    expect(core.has(sessionId)).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(events).toEqual([
+      { stage: REMOTE_DESKTOP_WORKER_WATCHDOG_STAGE.PREPARE_READY, sessionId },
+      { stage: REMOTE_DESKTOP_WORKER_WATCHDOG_STAGE.OFFER_ANSWER, sessionId },
+    ]);
+    expect(core.has(sessionId)).toBe(false);
+  });
 });

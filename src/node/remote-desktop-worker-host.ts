@@ -76,9 +76,9 @@ import { REMOTE_DESKTOP_LOCAL_WORKER_MSG } from '../../shared/remote-desktop-loc
 export { verifyWindowsAuthenticodeSigners } from './windows-artifact-trust.js';
 
 // Cold launch performs a fail-closed Authenticode check before CreateProcess.
-// Keep this below the end-to-end negotiation deadline while allowing slow
-// revocation/provider checks on older Windows hosts to finish.
-const CONNECT_TIMEOUT_MS = 30_000;
+// Keep this below the 120s end-to-end negotiation deadline while allowing slow
+// revocation/provider checks on recently booted Windows hosts to finish.
+const CONNECT_TIMEOUT_MS = 60_000;
 const HELLO_TIMEOUT_MS = 2_000;
 // PREPARE creates the capture source before the native worker can read an
 // OFFER. A broken D3D/DXGI call can block that signaling-thread operation

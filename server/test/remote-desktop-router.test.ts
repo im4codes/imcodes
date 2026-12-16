@@ -2102,7 +2102,7 @@ describe('Relay restart re-attachment and transient WS survival', () => {
 
       // Simulate a restarted Relay Server with an empty in-memory RemoteDesktopRouter
       // before the controlled node has finished authenticating.
-      const restarted = fixture();
+      const restarted = fixture({ resolveAccess: async () => validAccess(Date.now()) });
       restarted.setGeneration(1);
       restarted.setAvailable(false);
       try {
@@ -2162,7 +2162,7 @@ describe('Relay restart re-attachment and transient WS survival', () => {
         expect(restarted.router.stats().active).toBe(1);
         expect(restarted.router.stats().controlling).toBe(1);
 
-        // peerConnected cleared negotiationTimer, so advancing past 45s does not tear down the live session
+        // peerConnected cleared negotiationTimer, so advancing past 120s does not tear down the live session
         await vi.advanceTimersByTimeAsync(REMOTE_DESKTOP_LIMITS.NEGOTIATION_TIMEOUT_MS + 1_000);
         expect(restarted.router.stats().active).toBe(1);
       } finally {
@@ -2607,8 +2607,14 @@ describe('Relay restart re-attachment and transient WS survival', () => {
       }, '203.0.113.10')).toBe(true);
       expect(guestRouter.hasActiveSessions()).toBe(true);
 
-      // Socket stays open without sending START -> expires cleanly at NEGOTIATION_TIMEOUT_MS and fires onIdle.
-      await vi.advanceTimersByTimeAsync(REMOTE_DESKTOP_LIMITS.NEGOTIATION_TIMEOUT_MS);
+      // Slow owner/host negotiation survives past legacy 45s up to 115s, expires cleanly at 120s if stalled.
+      await vi.advanceTimersByTimeAsync(45_001);
+      expect(guestRouter.hasActiveSessions()).toBe(true);
+      await vi.advanceTimersByTimeAsync(70_000); // total 115_001ms < 120_000ms
+      expect(guestRouter.hasActiveSessions()).toBe(true);
+
+      // Socket stays open without sending START -> expires cleanly at NEGOTIATION_TIMEOUT_MS (120s) and fires onIdle.
+      await vi.advanceTimersByTimeAsync(5_000);
       expect(guestRouter.hasActiveSessions()).toBe(false);
       expect(onIdle).toHaveBeenCalledTimes(1);
       expect(browserErrors.at(-1)).toMatchObject({ error: REMOTE_DESKTOP_ERROR.NEGOTIATION_TIMEOUT });
@@ -2691,12 +2697,8 @@ describe('Relay restart re-attachment and transient WS survival', () => {
       });
       await Promise.resolve();
 
-      // Past 45s NEGOTIATION_TIMEOUT_MS and up to 58s (< 60s CONSENT_DEADLINE_MS): still protected!
-      await vi.advanceTimersByTimeAsync(REMOTE_DESKTOP_LIMITS.NEGOTIATION_TIMEOUT_MS + 1_000);
-      expect(consentRouter.hasActiveSessions()).toBe(true);
-      expect(onIdle).not.toHaveBeenCalled();
-
-      await vi.advanceTimersByTimeAsync(12_000);
+      // Up to 58s (< 60s CONSENT_DEADLINE_MS, > legacy 45s): still protected, NOT cut off at 45s or stretched to 120s!
+      await vi.advanceTimersByTimeAsync(REMOTE_DESKTOP_LINK_LIMITS.CONSENT_DEADLINE_MS - 2_000);
       expect(consentRouter.hasActiveSessions()).toBe(true);
       expect(onIdle).not.toHaveBeenCalled();
 

@@ -3227,12 +3227,13 @@ describe('WsBridge', () => {
         await flushAsync();
         expect(frames(ws)).toHaveLength(1);
 
-        // Advance past 45s negotiation timeout while still within 60s consent deadline -> still held!
-        await vi.advanceTimersByTimeAsync(REMOTE_DESKTOP_LIMITS.NEGOTIATION_TIMEOUT_MS + 1_000);
+        // Advance past legacy 45s mark up to 58s (within 60s consent deadline) -> still held!
+        await vi.advanceTimersByTimeAsync(REMOTE_DESKTOP_LINK_LIMITS.CONSENT_DEADLINE_MS - 2_000);
         await vi.advanceTimersByTimeAsync(1);
         await flushAsync();
         expect(frames(ws)).toHaveLength(1);
-        expect(REMOTE_DESKTOP_LINK_LIMITS.CONSENT_DEADLINE_MS).toBeGreaterThan(REMOTE_DESKTOP_LIMITS.NEGOTIATION_TIMEOUT_MS);
+        expect(REMOTE_DESKTOP_LINK_LIMITS.CONSENT_DEADLINE_MS).toBe(60_000);
+        expect(REMOTE_DESKTOP_LIMITS.NEGOTIATION_TIMEOUT_MS).toBe(120_000);
 
         // Consent denied -> releases RD active state and flushes manual upgrade once!
         resolveConsent('denied');

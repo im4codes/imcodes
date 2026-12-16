@@ -524,11 +524,11 @@ export const REMOTE_DESKTOP_LIMITS = {
   PASTE_TEXT_CHUNK_BYTES: 2 * 1024,
   CLIPBOARD_TEXT_BYTES: 12 * 1024,
   ERROR_DETAIL_BYTES: 512,
-  // A cold Windows path includes Authenticode re-verification, active-user
-  // worker launch, DXGI's first presentable frame, and ICE.  Production data
-  // showed healthy direct sessions taking about 10s, so the former 15s bound
-  // cut off normal cold starts with almost no scheduling/network headroom.
-  NEGOTIATION_TIMEOUT_MS: 45_000,
+  // Cold startup spans active-user worker launch (Authenticode/codesign checks,
+  // virtual display readiness, DXGI/ScreenCaptureKit first frame) plus ICE
+  // gathering/negotiation. Allow 120s so slow/cold-booted hosts do not fail
+  // prematurely during initial handshake.
+  NEGOTIATION_TIMEOUT_MS: 120_000,
   // The lease remains a fail-closed backstop: if the Server can no longer
   // revalidate the controller, the native worker stops itself without relying
   // on a best-effort STOP frame.  Fifteen seconds, however, left only two

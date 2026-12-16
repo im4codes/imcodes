@@ -27,18 +27,18 @@ use tokio::time::{Duration, Instant};
 pub const REMOTE_DESKTOP_WORKER_MAX_LINE_BYTES: usize = 512 * 1024;
 #[allow(dead_code)]
 pub const MACOS_REMOTE_DESKTOP_IPC_MAX_FRAME_BYTES: usize = (256 + 16) * 1024;
-pub const DEFAULT_PREPARE_READY_TIMEOUT_MS: u64 = 40_000;
-pub const DEFAULT_OFFER_ANSWER_TIMEOUT_MS: u64 = 35_000;
+pub const DEFAULT_PREPARE_READY_TIMEOUT_MS: u64 = 115_000;
+pub const DEFAULT_OFFER_ANSWER_TIMEOUT_MS: u64 = 110_000;
 pub const DEFAULT_DISCONNECT_GRACE_MS: u64 = 5 * 60_000;
 // Bounds initial cold-start (queue + launch/handshake + PREPARE + initial OFFER/ANSWER)
-// below server/browser NEGOTIATION_TIMEOUT_MS (45_000ms) with slack for 200ms ticks and WS round-trips.
-pub const DEFAULT_INITIAL_NEGOTIATION_BUDGET_MS: u64 = 43_000;
+// below server/browser NEGOTIATION_TIMEOUT_MS (120_000ms) with slack for 200ms ticks and WS round-trips.
+pub const DEFAULT_INITIAL_NEGOTIATION_BUDGET_MS: u64 = 118_000;
 #[allow(dead_code)]
 pub const DEFAULT_HELLO_TIMEOUT_MS: u64 = 2_000;
-pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 30_000;
-// Bounded so macOS UDS connect (30s) + HELLO (15s) remains within NEGOTIATION_TIMEOUT_MS (45s).
+pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 60_000;
+// Bounded so macOS UDS connect (60s) + HELLO (30s) remains within NEGOTIATION_TIMEOUT_MS (120s).
 #[allow(dead_code)]
-pub const DEFAULT_MACOS_HELLO_TIMEOUT_MS: u64 = 15_000;
+pub const DEFAULT_MACOS_HELLO_TIMEOUT_MS: u64 = 30_000;
 #[cfg(unix)]
 pub const MACOS_UNIX_SOCKET_PATH_MAX_BYTES: usize = 103;
 
@@ -6755,16 +6755,17 @@ mod tests {
 
     #[test]
     fn default_watchdog_timeouts_accommodate_cold_start_within_negotiation_budget() {
-        assert_eq!(DEFAULT_PREPARE_READY_TIMEOUT_MS, 40_000);
-        assert_eq!(DEFAULT_OFFER_ANSWER_TIMEOUT_MS, 35_000);
-        assert_eq!(DEFAULT_INITIAL_NEGOTIATION_BUDGET_MS, 43_000);
-        assert_eq!(DEFAULT_MACOS_HELLO_TIMEOUT_MS, 15_000);
-        assert!(DEFAULT_PREPARE_READY_TIMEOUT_MS >= 35_000);
-        assert!(DEFAULT_OFFER_ANSWER_TIMEOUT_MS >= 30_000);
-        assert!(DEFAULT_INITIAL_NEGOTIATION_BUDGET_MS < 45_000);
-        assert!(DEFAULT_PREPARE_READY_TIMEOUT_MS <= DEFAULT_INITIAL_NEGOTIATION_BUDGET_MS);
-        assert!(DEFAULT_OFFER_ANSWER_TIMEOUT_MS <= DEFAULT_INITIAL_NEGOTIATION_BUDGET_MS);
-        assert!(DEFAULT_CONNECT_TIMEOUT_MS + DEFAULT_MACOS_HELLO_TIMEOUT_MS <= 45_000);
+        assert_eq!(DEFAULT_PREPARE_READY_TIMEOUT_MS, 115_000);
+        assert_eq!(DEFAULT_OFFER_ANSWER_TIMEOUT_MS, 110_000);
+        assert_eq!(DEFAULT_INITIAL_NEGOTIATION_BUDGET_MS, 118_000);
+        assert_eq!(DEFAULT_CONNECT_TIMEOUT_MS, 60_000);
+        assert_eq!(DEFAULT_MACOS_HELLO_TIMEOUT_MS, 30_000);
+        assert!(DEFAULT_PREPARE_READY_TIMEOUT_MS >= 110_000);
+        assert!(DEFAULT_OFFER_ANSWER_TIMEOUT_MS >= 100_000);
+        assert!(DEFAULT_INITIAL_NEGOTIATION_BUDGET_MS < 120_000);
+        assert!(DEFAULT_PREPARE_READY_TIMEOUT_MS < DEFAULT_INITIAL_NEGOTIATION_BUDGET_MS);
+        assert!(DEFAULT_OFFER_ANSWER_TIMEOUT_MS < DEFAULT_INITIAL_NEGOTIATION_BUDGET_MS);
+        assert!(DEFAULT_CONNECT_TIMEOUT_MS + DEFAULT_MACOS_HELLO_TIMEOUT_MS <= 120_000);
 
         let nonce = generate_nonce_b64url();
         let mut core = RemoteDesktopWorkerCore::new_with_initial_budget(
@@ -6775,7 +6776,7 @@ mod tests {
         );
         let t0 = Instant::now();
 
-        // 1. Cold Windows worker in Preparing survives past the legacy 15s bound up to 40s-1ms.
+        // 1. Cold worker in Preparing survives past the legacy 15s and 45s bounds up to 115s-1ms.
         let prep_cold = sample_prepare("sess_cold", "control", 1);
         core.track_command_with_received_at(&prep_cold, 1, Some(1001), t0, Some(t0))
             .unwrap();
@@ -6783,10 +6784,16 @@ mod tests {
             .collect_expired_watchdogs(t0 + Duration::from_millis(15_001))
             .is_empty());
         assert!(core
+            .collect_expired_watchdogs(t0 + Duration::from_millis(45_001))
+            .is_empty());
+        assert!(core
+            .collect_expired_watchdogs(t0 + Duration::from_millis(90_000))
+            .is_empty());
+        assert!(core
             .collect_expired_watchdogs(t0 + Duration::from_millis(DEFAULT_PREPARE_READY_TIMEOUT_MS - 1))
             .is_empty());
 
-        // True wedged Preparing worker expires cleanly at DEFAULT_PREPARE_READY_TIMEOUT_MS (40s).
+        // True wedged Preparing worker expires cleanly at DEFAULT_PREPARE_READY_TIMEOUT_MS (115s).
         let expired_prep =
             core.collect_expired_watchdogs(t0 + Duration::from_millis(DEFAULT_PREPARE_READY_TIMEOUT_MS));
         assert_eq!(expired_prep.len(), 1);
@@ -6794,10 +6801,10 @@ mod tests {
         assert_eq!(expired_prep[0].terminal["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
         assert!(!core.has_active_sessions());
 
-        // 2. Cold start takes 12s to spawn/handshake, then OFFER stalls: initial OFFER deadline MUST be
-        //    capped at the 43s monotonic budget from PREPARE receipt (12s + 31s = 43s < 45s), NOT 12s + 35s = 47s.
-        let t_recv_12 = t0 + Duration::from_secs(50);
-        let t_start_12 = t_recv_12 + Duration::from_secs(12);
+        // 2. Cold start takes 50s (> legacy 45s) to spawn/handshake, then OFFER stalls: initial OFFER deadline
+        //    MUST survive >45s and be capped at the 118s monotonic budget from PREPARE receipt (NOT 50s + 110s = 160s).
+        let t_recv_12 = t0 + Duration::from_secs(200);
+        let t_start_12 = t_recv_12 + Duration::from_secs(50);
         let prep_12 = sample_prepare("sess_12s", "control", 2);
         core.track_command_with_received_at(&prep_12, 2, Some(1002), t_start_12, Some(t_recv_12))
             .unwrap();
@@ -6833,8 +6840,8 @@ mod tests {
         assert_eq!(expired_12.len(), 1);
         assert_eq!(expired_12[0].session_id, "sess_12s");
 
-        // 3. Cold MODE_STATE arrives at 22s, followed by stalled OFFER at 22s: expires at 43s (22s+21s), NOT 57s.
-        let t_recv_22 = t0 + Duration::from_secs(150);
+        // 3. Cold MODE_STATE arrives at 70s, followed by stalled OFFER at 70s: expires at 118s (70s+48s), NOT 180s.
+        let t_recv_22 = t0 + Duration::from_secs(400);
         let prep_22 = sample_prepare("sess_22s", "control", 3);
         core.track_command_with_received_at(&prep_22, 3, Some(1003), t_recv_22, Some(t_recv_22))
             .unwrap();
@@ -6852,7 +6859,7 @@ mod tests {
             core.push_inbound_line(&mode_22, Some(&nonce)),
             WorkerInboundOutcome::Forward(_)
         ));
-        let t_offer_22 = t_recv_22 + Duration::from_secs(22);
+        let t_offer_22 = t_recv_22 + Duration::from_secs(70);
         let offer_22 = json!({
             "type": REMOTE_DESKTOP_MSG_OFFER,
             "requestId": "req_offer_22",
@@ -6871,10 +6878,10 @@ mod tests {
         assert_eq!(expired_22.len(), 1);
         assert_eq!(expired_22[0].session_id, "sess_22s");
 
-        // 4. Normal cold start succeeds inside 43s, and subsequent post-connected ICE restart receives
-        //    its full independent DEFAULT_OFFER_ANSWER_TIMEOUT_MS (35s) window.
-        let t_recv_ok = t0 + Duration::from_secs(250);
-        let t_start_ok = t_recv_ok + Duration::from_secs(12);
+        // 4. Slow cold start succeeds at 90s inside 118s, and subsequent post-connected ICE restart receives
+        //    its full independent DEFAULT_OFFER_ANSWER_TIMEOUT_MS (110s) window.
+        let t_recv_ok = t0 + Duration::from_secs(600);
+        let t_start_ok = t_recv_ok + Duration::from_secs(50);
         let prep_ok = sample_prepare("sess_ok", "control", 4);
         core.track_command_with_received_at(&prep_ok, 4, Some(1004), t_start_ok, Some(t_recv_ok))
             .unwrap();
@@ -6892,7 +6899,7 @@ mod tests {
             core.push_inbound_line(&mode_ok, Some(&nonce)),
             WorkerInboundOutcome::Forward(_)
         ));
-        let t_offer_ok = t_recv_ok + Duration::from_secs(22);
+        let t_offer_ok = t_recv_ok + Duration::from_secs(90);
         let offer_ok = json!({
             "type": REMOTE_DESKTOP_MSG_OFFER,
             "requestId": "req_offer_ok",
@@ -6914,11 +6921,11 @@ mod tests {
             WorkerInboundOutcome::Forward(_)
         ));
         assert!(core
-            .collect_expired_watchdogs(t_recv_ok + Duration::from_secs(100))
+            .collect_expired_watchdogs(t_recv_ok + Duration::from_secs(180))
             .is_empty());
 
-        // Post-connected ICE restart at +120s gets full 35s window (NOT clamped to initial 43s budget).
-        let t_ice_restart = t_recv_ok + Duration::from_secs(120);
+        // Post-connected ICE restart at +200s gets full 110s window (NOT clamped to initial 118s budget).
+        let t_ice_restart = t_recv_ok + Duration::from_secs(200);
         let ice_offer = json!({
             "type": REMOTE_DESKTOP_MSG_OFFER,
             "requestId": "req_ice_restart",
@@ -6942,7 +6949,7 @@ mod tests {
 
         // 5. Initial OFFER arriving after initial_negotiation_deadline retains stopping tracking
         //    with a bounded stop-ack deadline and converts worker TERMINAL into SilentCleanup.
-        let t_late_recv = t0 + Duration::from_secs(500);
+        let t_late_recv = t0 + Duration::from_secs(900);
         let prep_late = sample_prepare("sess_late_offer", "control", 5);
         core.track_command_with_received_at(
             &prep_late,
