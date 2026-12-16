@@ -577,8 +577,46 @@ export function TaskPairStatusPanel({
     };
   }, [events, snapshotRows, snapshotTitles, scopeSessionId, optimisticClosedRows]);
   const prevProSigRef = useRef<Map<string, string>>(new Map());
+  const hasActiveTasks = hasActiveDurationRow;
+  const transitionScopeRef = useRef(scopeKey);
+  const prevHasActiveTasksRef = useRef(hasActiveTasks);
+  useLayoutEffect(() => {
+    if (transitionScopeRef.current !== scopeKey) {
+      transitionScopeRef.current = scopeKey;
+      prevHasActiveTasksRef.current = hasActiveTasks;
+      setManualOpenWhileIdle(false);
+      return;
+    }
+    const prev = prevHasActiveTasksRef.current;
+    if (prev === hasActiveTasks) return;
+    prevHasActiveTasksRef.current = hasActiveTasks;
+    if (prev && !hasActiveTasks) {
+      // Edge-triggered auto-collapse once when the last active task ends, without polluting desktop serverWideChoice.
+      setManualOpenWhileIdle(false);
+      setNarrowVisitChoice(undefined);
+      if (visitScoped) setChoice(undefined);
+    }
+  }, [scopeKey, hasActiveTasks, visitScoped]);
+  // What is shown: the user's own choice if there is one, else the default (a phone sub-session: closed); too little room on a phone
+  // inline sub-window shows the strip without touching the choice. On narrow mobile main chat (no scopeSessionId), expanding uses fullscreen
+  // overlay so inline cramped measurement / --task-pair-panel-max-h must not collapse or clip it; on expanded mobile (>= 720px), main chat docks right in .chat-main.
+  const usesScopedPaneWidth = (!isMobile || isExpandedMobile) && Boolean(scopeSessionId);
+  const usesInlineMobileFit = isMobile && Boolean(scopeSessionId);
+  const baseCollapsed = narrowScoped
+    ? (narrowVisitChoice !== undefined ? narrowVisitChoice : true)
+    : resolveTaskPairPanelCollapsed({
+        choice,
+        mobile: isMobile,
+        phone,
+        scopeSessionId,
+        collapsedVisitKey,
+        hasActiveTasks,
+        manualOpenWhileIdle,
+      });
+  const collapsed = baseCollapsed || (usesInlineMobileFit && cramped);
   useEffect(() => {
-    if (!proUnlocked || !isNativeProTaskSummarySupported()) return;
+    if (!visible || !proUnlocked || !isNativeProTaskSummarySupported()) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     const nextSig = new Map<string, string>();
     const changed: Array<{
       taskId: string;
@@ -630,46 +668,9 @@ export function TaskPairStatusPanel({
     prevProSigRef.current = nextSig;
     const targets = changed.length > 0 ? changed : fallbackActive;
     if (targets.length > 0) {
-      prewarmGlobalTaskRows(targets, proLocale, { isSnapshot: isInitial });
+      prewarmGlobalTaskRows(targets, proLocale, { isSnapshot: isInitial, ...(collapsed ? { maxItems: 2 } : {}) });
     }
-  }, [proUnlocked, proLocale, allRows]);
-  const hasActiveTasks = hasActiveDurationRow;
-  const transitionScopeRef = useRef(scopeKey);
-  const prevHasActiveTasksRef = useRef(hasActiveTasks);
-  useLayoutEffect(() => {
-    if (transitionScopeRef.current !== scopeKey) {
-      transitionScopeRef.current = scopeKey;
-      prevHasActiveTasksRef.current = hasActiveTasks;
-      setManualOpenWhileIdle(false);
-      return;
-    }
-    const prev = prevHasActiveTasksRef.current;
-    if (prev === hasActiveTasks) return;
-    prevHasActiveTasksRef.current = hasActiveTasks;
-    if (prev && !hasActiveTasks) {
-      // Edge-triggered auto-collapse once when the last active task ends, without polluting desktop serverWideChoice.
-      setManualOpenWhileIdle(false);
-      setNarrowVisitChoice(undefined);
-      if (visitScoped) setChoice(undefined);
-    }
-  }, [scopeKey, hasActiveTasks, visitScoped]);
-  // What is shown: the user's own choice if there is one, else the default (a phone sub-session: closed); too little room on a phone
-  // inline sub-window shows the strip without touching the choice. On narrow mobile main chat (no scopeSessionId), expanding uses fullscreen
-  // overlay so inline cramped measurement / --task-pair-panel-max-h must not collapse or clip it; on expanded mobile (>= 720px), main chat docks right in .chat-main.
-  const usesScopedPaneWidth = (!isMobile || isExpandedMobile) && Boolean(scopeSessionId);
-  const usesInlineMobileFit = isMobile && Boolean(scopeSessionId);
-  const baseCollapsed = narrowScoped
-    ? (narrowVisitChoice !== undefined ? narrowVisitChoice : true)
-    : resolveTaskPairPanelCollapsed({
-        choice,
-        mobile: isMobile,
-        phone,
-        scopeSessionId,
-        collapsedVisitKey,
-        hasActiveTasks,
-        manualOpenWhileIdle,
-      });
-  const collapsed = baseCollapsed || (usesInlineMobileFit && cramped);
+  }, [visible, collapsed, proUnlocked, proLocale, allRows]);
   useEffect(() => {
     if ((!visible || collapsed || !hasRows) && (auditModalTarget || rowContextMenu)) {
       setAuditModalTarget(null);

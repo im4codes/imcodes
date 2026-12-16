@@ -104,9 +104,59 @@ export async function resolveWatchApiKey(
 // Do NOT wrap in async/await — Capacitor's Proxy traps .then() which breaks awaiting.
 import WatchBridge from './plugins/watch-bridge.js';
 
+let watchCompanionAvailable = false;
+const watchCompanionListeners = new Set<(available: boolean) => void>();
+
+function setWatchCompanionAvailable(next: boolean): void {
+  if (watchCompanionAvailable === next) return;
+  watchCompanionAvailable = next;
+  for (const listener of [...watchCompanionListeners]) {
+    try {
+      listener(next);
+    } catch {
+      // Isolate subscriber errors
+    }
+  }
+}
+
+export function isWatchCompanionAvailable(): boolean {
+  return watchCompanionAvailable;
+}
+
+export function subscribeWatchCompanionAvailability(listener: (available: boolean) => void): () => void {
+  watchCompanionListeners.add(listener);
+  return () => {
+    watchCompanionListeners.delete(listener);
+  };
+}
+
+export function resetWatchCompanionStatusForTesting(): void {
+  watchCompanionAvailable = false;
+  watchCompanionListeners.clear();
+}
+
+export async function refreshWatchCompanionStatus(): Promise<boolean> {
+  if (!isNative() || typeof WatchBridge.getStatus !== 'function') {
+    setWatchCompanionAvailable(false);
+    return false;
+  }
+  try {
+    const status = await WatchBridge.getStatus();
+    const available = Boolean(status?.paired && status?.installed);
+    setWatchCompanionAvailable(available);
+    return available;
+  } catch {
+    setWatchCompanionAvailable(false);
+    return false;
+  }
+}
+
 export async function syncSnapshotToWatch(context: WatchApplicationContext): Promise<void> {
   try {
-    await WatchBridge.syncSnapshot({ context });
+    const res = await WatchBridge.syncSnapshot({ context }) as Record<string, unknown> | void;
+    if (res && typeof res === 'object' && ('debug_paired' in res || 'debug_installed' in res)) {
+      setWatchCompanionAvailable(Boolean(res.debug_paired && res.debug_installed));
+    }
   } catch {
     // Web/non-native: plugin not available — silent no-op
   }
@@ -125,8 +175,12 @@ export async function onWatchCommand(handler: (command: WatchCommand) => void): 
 
   const listener = await WatchBridge.addListener('watchCommand', (command) => {
     if (!command || typeof command !== 'object') return;
+    if ((command as { action?: unknown }).action === 'requestSnapshot') {
+      setWatchCompanionAvailable(true);
+    }
     handler(command as WatchCommand);
   });
+  void refreshWatchCompanionStatus();
 
   return () => {
     void (listener as PluginListenerHandle).remove().catch(() => {});

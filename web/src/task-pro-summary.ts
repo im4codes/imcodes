@@ -16,8 +16,43 @@ import {
 const MAX_SUPPRESSED_REPLAY_KEYS = 512;
 const MAX_SNAPSHOT_PREWARM_BURST = 3;
 const MAX_CHIP_PREWARM_PER_BATCH = 2;
+const MAX_CHIP_PREWARM_PER_WINDOW = 3;
+const CHIP_PREWARM_WINDOW_MS = 15_000;
+const CHIP_PREWARM_COALESCE_MS = 80;
 
 const suppressedReplayChipKeys = new Set<string>();
+const recentChipPrewarmTimestamps: number[] = [];
+let taskModeSurfaceMountedCount = 0;
+
+export function setTaskModeSurfaceActive(active: boolean): () => void {
+  if (!active) return () => {};
+  taskModeSurfaceMountedCount += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    taskModeSurfaceMountedCount = Math.max(0, taskModeSurfaceMountedCount - 1);
+  };
+}
+
+export function isTaskModeSurfaceActive(): boolean {
+  return taskModeSurfaceMountedCount > 0;
+}
+
+function isDocumentHidden(): boolean {
+  return typeof document !== 'undefined' && document.visibilityState === 'hidden';
+}
+
+function isUrgentTaskPrewarmRow(row: { status?: string; flags?: readonly string[] }): boolean {
+  return Boolean(
+    row.status === 'rework'
+    || row.status === 'awaiting_brain_decision'
+    || row.status === 'blocked'
+    || row.status === 'needs_input'
+    || row.flags?.includes('blocked')
+    || row.flags?.includes('needs_input'),
+  );
+}
 
 interface ChipPrewarmCandidate {
   key: string;
@@ -27,12 +62,17 @@ interface ChipPrewarmCandidate {
 }
 
 let pendingChipCandidates: ChipPrewarmCandidate[] = [];
-let chipFlushScheduled = false;
+let chipFlushTimer: ReturnType<typeof setTimeout> | null = null;
 
 registerNativeProTaskSummaryResetHook(() => {
   suppressedReplayChipKeys.clear();
+  recentChipPrewarmTimestamps.length = 0;
+  taskModeSurfaceMountedCount = 0;
   pendingChipCandidates = [];
-  chipFlushScheduled = false;
+  if (chipFlushTimer !== null) {
+    clearTimeout(chipFlushTimer);
+    chipFlushTimer = null;
+  }
 });
 
 function rememberSuppressedReplayKey(key: string): void {
@@ -289,11 +329,17 @@ export function triggerGlobalTaskRowsPrewarmIfUnlocked(
   rows: ReadonlyArray<Pick<GlobalTaskSummaryRow, 'taskId' | 'title' | 'lastAudit' | 'liveSummary' | 'status' | 'flags' | 'round' | 'updatedAt' | 'isTerminal'>>,
   options?: { isSnapshot?: boolean; maxItems?: number },
 ): void {
-  if (rows.length === 0 || !isNativeProTaskSummarySupported() || isNativeProUnlockedCached() === false) return;
+  if (rows.length === 0 || isDocumentHidden() || !isNativeProTaskSummarySupported() || isNativeProUnlockedCached() === false) return;
+  const surfaceActive = isTaskModeSurfaceActive();
+  // Never fire speculative snapshot prewarm batches when Task Mode is closed.
+  if (options?.isSnapshot && !surfaceActive) return;
+  const targetRows = surfaceActive ? rows : rows.filter(isUrgentTaskPrewarmRow);
+  if (targetRows.length === 0) return;
   const locale = resolveTaskProSummaryLocale();
   void isNativeProUnlocked().then((unlocked) => {
-    if (!unlocked || isNativeProUnlockedCached() !== true) return;
-    prewarmGlobalTaskRows(rows, locale, options);
+    if (!unlocked || isNativeProUnlockedCached() !== true || isDocumentHidden()) return;
+    if (options?.isSnapshot && !isTaskModeSurfaceActive()) return;
+    prewarmGlobalTaskRows(targetRows, locale, options);
   }).catch(() => {});
 }
 
@@ -301,7 +347,8 @@ export function scheduleTaskEventChipPrewarm(
   args: NativeProTaskSummaryArgs | null,
   meta: { isRework: boolean; isAttention: boolean; isNonTerminal: boolean; timestamp?: number },
 ): void {
-  if (!args || !isNativeProTaskSummarySupported() || isNativeProUnlockedCached() === false) return;
+  if (!args || isDocumentHidden() || !isNativeProTaskSummarySupported() || isNativeProUnlockedCached() === false) return;
+  if (!meta.isRework && !meta.isAttention && !meta.isNonTerminal) return;
   if (getCachedNativeProTaskSummary(args) !== null) return;
   const key = buildTaskSummaryFingerprint(args);
   if (suppressedReplayChipKeys.has(key)) return;
@@ -314,22 +361,29 @@ export function scheduleTaskEventChipPrewarm(
       timestamp: typeof meta.timestamp === 'number' && Number.isFinite(meta.timestamp) ? meta.timestamp : 0,
     });
   }
-  if (chipFlushScheduled) return;
-  chipFlushScheduled = true;
-  queueMicrotask(() => {
-    chipFlushScheduled = false;
+  if (chipFlushTimer !== null) return;
+  chipFlushTimer = setTimeout(() => {
+    chipFlushTimer = null;
     const batch = pendingChipCandidates.splice(0, pendingChipCandidates.length);
-    if (batch.length === 0 || !isNativeProTaskSummarySupported() || isNativeProUnlockedCached() !== true) return;
+    if (batch.length === 0 || isDocumentHidden() || !isNativeProTaskSummarySupported() || isNativeProUnlockedCached() !== true) return;
+    const nowTs = Date.now();
+    while (recentChipPrewarmTimestamps.length > 0 && nowTs - recentChipPrewarmTimestamps[0]! >= CHIP_PREWARM_WINDOW_MS) {
+      recentChipPrewarmTimestamps.shift();
+    }
+    const remainingWindowQuota = Math.max(0, MAX_CHIP_PREWARM_PER_WINDOW - recentChipPrewarmTimestamps.length);
+    const maxBatch = Math.min(MAX_CHIP_PREWARM_PER_BATCH, remainingWindowQuota);
+    if (maxBatch === 0) return;
     batch.sort((a, b) => (b.score - a.score) || (b.timestamp - a.timestamp));
     const isBulkReplay = batch.length > MAX_CHIP_PREWARM_PER_BATCH;
-    const limit = isBulkReplay ? MAX_CHIP_PREWARM_PER_BATCH : batch.length;
+    const limit = Math.min(batch.length, maxBatch);
     for (let i = 0; i < batch.length; i += 1) {
       const item = batch[i]!;
       if (i < limit) {
+        recentChipPrewarmTimestamps.push(nowTs);
         prewarmNativeProTaskSummary(item.args);
       } else if (isBulkReplay && item.score <= 2) {
         rememberSuppressedReplayKey(item.key);
       }
     }
-  });
+  }, CHIP_PREWARM_COALESCE_MS);
 }

@@ -4016,4 +4016,163 @@ describe('styles.css regression contracts', () => {
       await browser.close();
     }
   });
+
+  it('disables ambient infinite animations on native iOS in both dark and light themes without altering browser animations', async () => {
+    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8');
+    const remoteWallCss = readFileSync(resolve(__dirname, '../src/components/remote-desktop-workspace.css'), 'utf8');
+    const iosBlockMatch = css.match(/\/\* Pause ambient\/decorative idle infinite animations on native iOS[\s\S]*?animation:\s*none\s*!important;/);
+    expect(iosBlockMatch).toBeTruthy();
+
+    const transientSpinnerAllowlist = new Set([
+      '.spinner',
+      '.daemon-upgrading-spinner',
+      '.quick-sdk-refresh-btn.is-loading .quick-sdk-refresh-icon',
+      '.voice-hold-starting-spinner',
+      '.controlled-nodes-refresh-icon.is-spinning',
+      '.chat-sync-btn.spinning',
+      '.chat-user-status-pending',
+      '.chat-refreshing-spinner',
+      '.session-agent-refresh-btn.is-refreshing .session-agent-refresh-icon',
+      '.fb-changes-refresh.is-refreshing .fb-changes-refresh-icon',
+      '.fb-loading-spinner',
+      '.fb-icon-spin',
+      '.repo-refresh-btn.is-refreshing svg',
+      '.repo-tab-spinner',
+      '.repo-job-spinner',
+      '.cron-execution-spinner',
+      '.gt-brief-hud-spinner',
+    ]);
+
+    const iosCssCombined = `${css}\n${remoteWallCss}`;
+    const collectInfiniteSelectors = (source: string): string[] => {
+      const clean = source.replace(/\/\*[\s\S]*?\*\//g, '');
+      const found: string[] = [];
+      const matcher = /\binfinite\b/g;
+      for (let match = matcher.exec(clean); match; match = matcher.exec(clean)) {
+        // Walk backwards to find the `{` that opens this rule body, ignoring nested `@media` braces.
+        let depth = 0;
+        let openIdx = -1;
+        for (let i = match.index; i >= 0; i -= 1) {
+          const ch = clean[i];
+          if (ch === '}') depth += 1;
+          else if (ch === '{') {
+            if (depth === 0) {
+              openIdx = i;
+              break;
+            }
+            depth -= 1;
+          }
+        }
+        if (openIdx === -1) continue;
+        let startIdx = Math.max(clean.lastIndexOf('}', openIdx), clean.lastIndexOf('{', openIdx - 1));
+        const selPart = clean.slice(startIdx + 1, openIdx).trim();
+        for (const s of selPart.split(',')) {
+          const trimmed = s.replace(/\s+/g, ' ').trim();
+          if (trimmed) found.push(trimmed);
+        }
+      }
+      return found;
+    };
+
+    const infiniteSelectors = [
+      ...collectInfiniteSelectors(css),
+      ...collectInfiniteSelectors(remoteWallCss),
+    ];
+    expect(infiniteSelectors.length).toBeGreaterThan(50);
+    const iosClean = iosCssCombined.replace(/\/\*[\s\S]*?\*\//g, '');
+    const missingOverrides: string[] = [];
+    for (const sel of infiniteSelectors) {
+      if (transientSpinnerAllowlist.has(sel)) continue;
+      const escaped = sel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const re = new RegExp(`html\\[data-native-platform="ios"\\][^}]*${escaped}[^{]*\\{[^}]*animation:\\s*none`);
+      // Also match multi-selector rule lists ending with the declaration
+      const listRe = new RegExp(`html\\[data-native-platform="ios"\\][\\s\\S]*?${escaped}[\\s\\S]*?animation:\\s*none`);
+      if (!re.test(iosClean) && !iosClean.includes(`html[data-native-platform="ios"] ${sel}`) && !listRe.test(iosClean)) {
+        missingOverrides.push(sel);
+      }
+    }
+    expect(missingOverrides).toEqual([]);
+
+    const browserType = (require('playwright') as typeof import('playwright')).chromium;
+    if (!existsSync(browserType.executablePath())) {
+      return;
+    }
+
+    const browser = await browserType.launch({ headless: true });
+    try {
+      const page = await browser.newPage({ viewport: { width: 420, height: 800 } });
+      const htmlBody = `
+        <div class="layout">
+          <div class="tab busy"></div>
+          <div class="controls-wrapper controls-wrapper-running">
+            <div class="controls-composer-voice-ready"></div>
+            <button class="shortcut-btn shortcut-btn-auto shortcut-btn-auto-active"><span class="shortcut-btn-auto-dot"></span></button>
+          </div>
+          <div class="subcard subcard-running-pulse"></div>
+          <button class="global-task-mode-entry-btn is-attention"></button>
+          <div class="discussions-pulse"></div>
+          <div class="discussions-progress-node is-active"><span class="discussions-progress-node-dot"></span></div>
+          <div class="cloud-docs-fab"><span class="cloud-docs-fab-aura"></span></div>
+          <button class="desktop-cloud-docs-btn"></button>
+          <div class="chat-tool-activity is-running"></div>
+          <div class="remote-desktop-wall-state is-connecting"><span class="remote-desktop-wall-status-dot"></span></div>
+          <div class="spinner"></div>
+        </div>
+      `;
+
+      const sampleAnimations = async () => page.evaluate(() => {
+        const anim = (selector: string, pseudo?: string) => {
+          const el = document.querySelector(selector);
+          return el ? getComputedStyle(el, pseudo).animationName : null;
+        };
+        return {
+          voiceReadyAfter: anim('.controls-composer-voice-ready', '::after'),
+          autoOrbitBefore: anim('.shortcut-btn-auto-active', '::before'),
+          controlsRunningBefore: anim('.controls-wrapper-running', '::before'),
+          tabBusyAfter: anim('.tab.busy', '::after'),
+          subcardRunningAfter: anim('.subcard-running-pulse', '::after'),
+          taskModeAttention: anim('.global-task-mode-entry-btn.is-attention'),
+          discussionsPulse: anim('.discussions-pulse'),
+          discussionsNode: anim('.discussions-progress-node.is-active'),
+          cloudDocsAura: anim('.cloud-docs-fab-aura'),
+          cloudDocsDesktopBefore: anim('.desktop-cloud-docs-btn', '::before'),
+          toolActivityBefore: anim('.chat-tool-activity.is-running', '::before'),
+          remoteWallDot: anim('.remote-desktop-wall-status-dot'),
+          spinner: anim('.spinner'),
+        };
+      });
+
+      // Desktop/web browser (no data-native-platform="ios") preserves animations
+      await page.setContent(`<!doctype html><html><head><style>${css}\n${lightCss}\n${remoteWallCss}</style></head><body>${htmlBody}</body></html>`);
+      const browserAnim = await sampleAnimations();
+      expect(browserAnim.voiceReadyAfter).not.toBe('none');
+      expect(browserAnim.controlsRunningBefore).not.toBe('none');
+      expect(browserAnim.tabBusyAfter).not.toBe('none');
+      expect(browserAnim.subcardRunningAfter).not.toBe('none');
+      expect(browserAnim.taskModeAttention).not.toBe('none');
+      expect(browserAnim.remoteWallDot).not.toBe('none');
+
+      // Native iOS dark & light (including pro-unlocked): ambient animations stopped, transient spinner kept
+      for (const attrs of [
+        'data-native-platform="ios"',
+        'data-native-platform="ios" class="pro-unlocked"',
+        'data-native-platform="ios" data-theme="light"',
+        'data-native-platform="ios" data-theme="light" class="pro-unlocked"',
+      ]) {
+        await page.setContent(`<!doctype html><html ${attrs}><head><style>${css}\n${lightCss}\n${remoteWallCss}</style></head><body>${htmlBody}</body></html>`);
+        const iosAnim = await sampleAnimations();
+        for (const [key, value] of Object.entries(iosAnim)) {
+          if (key === 'spinner') {
+            expect(value, `[${attrs}] transient spinner remains active`).not.toBe('none');
+          } else {
+            expect(value, `[${attrs}] ambient animation "${key}" should be disabled`).toBe('none');
+          }
+        }
+      }
+
+      await page.close();
+    } finally {
+      await browser.close();
+    }
+  });
 });

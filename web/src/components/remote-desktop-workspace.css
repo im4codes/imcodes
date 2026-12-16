@@ -783,3 +783,8 @@ html[data-native-platform="ios"] .remote-desktop-wall-context-menu,
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
+
+html[data-native-platform="ios"] .remote-desktop-wall-state.is-connecting .remote-desktop-wall-status-dot,
+html[data-native-platform="ios"] .remote-desktop-wall-state.is-reconnecting .remote-desktop-wall-status-dot {
+  animation: none !important;
+}

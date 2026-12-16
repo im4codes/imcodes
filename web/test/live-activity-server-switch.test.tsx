@@ -411,7 +411,10 @@ vi.mock('../src/components/DesktopWindowMaximizeButton.js', () => ({ DesktopWind
 vi.mock('../src/components/SessionSettingsDialog.js', () => ({ SessionSettingsDialog: () => null, SupervisionSettingsDialog: () => null }));
 vi.mock('../src/components/CloneSessionGroupDialog.js', () => ({ CloneSessionGroupDialog: () => null }));
 vi.mock('../src/components/StartDiscussionDialog.js', () => ({ StartDiscussionDialog: () => null }));
-vi.mock('../src/components/AskQuestionDialog.js', () => ({ AskQuestionDialog: () => null }));
+vi.mock('../src/components/AskQuestionDialog.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/components/AskQuestionDialog.js')>();
+  return { ...actual, AskQuestionDialog: () => null };
+});
 vi.mock('../src/components/ServerContextMenu.js', () => ({ DeleteServerDialog: () => null, ServerContextMenu: () => null }));
 vi.mock('../src/components/FloatingPanel.js', () => ({ FloatingPanel: ({ children }: any) => <div>{children}</div> }));
 vi.mock('../src/components/SharedContextManagementPanel.js', () => ({ SharedContextManagementPanel: () => null }));
@@ -600,7 +603,7 @@ describe('App Live Activity server switch regression', () => {
     });
 
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(350);
+      await vi.advanceTimersByTimeAsync(1_550);
     });
     expect(updateLiveActivitySpy).toHaveBeenCalledTimes(1);
     expect(updateLiveActivitySpy.mock.calls[0]![0]).toMatchObject({
@@ -632,7 +635,7 @@ describe('App Live Activity server switch regression', () => {
       });
     });
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(350);
+      await vi.advanceTimersByTimeAsync(1_550);
     });
     expect(updateLiveActivitySpy).toHaveBeenCalledTimes(1);
     expect(updateLiveActivitySpy.mock.calls[0]![0]).toMatchObject({ runningCount: 1 });
@@ -654,7 +657,7 @@ describe('App Live Activity server switch regression', () => {
       });
     });
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(350);
+      await vi.advanceTimersByTimeAsync(1_550);
     });
     expect(updateLiveActivitySpy).toHaveBeenCalledTimes(1);
     const sameServerPayload = updateLiveActivitySpy.mock.calls[0]![0] as Record<string, unknown>;
@@ -753,7 +756,7 @@ describe('App Live Activity server switch regression', () => {
     });
 
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(400);
+      await vi.advanceTimersByTimeAsync(1_550);
     });
     expect(updateLiveActivitySpy).toHaveBeenCalledTimes(1);
     const switchPayload = updateLiveActivitySpy.mock.calls[0]![0] as Record<string, unknown>;
@@ -791,7 +794,7 @@ describe('App Live Activity server switch regression', () => {
       }
     });
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(350);
+      await vi.advanceTimersByTimeAsync(1_550);
     });
     expect(updateLiveActivitySpy).toHaveBeenCalledTimes(1);
     const realCompletionPayload = updateLiveActivitySpy.mock.calls[0]![0] as Record<string, unknown>;
@@ -841,7 +844,7 @@ describe('App Live Activity server switch regression', () => {
     });
 
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(350);
+      await vi.advanceTimersByTimeAsync(1_550);
     });
 
     expect(updateLiveActivitySpy).toHaveBeenCalledTimes(1);
@@ -911,7 +914,7 @@ describe('App Live Activity server switch regression', () => {
     });
 
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(350);
+      await vi.advanceTimersByTimeAsync(1_550);
     });
     expect(updateLiveActivitySpy).toHaveBeenCalledTimes(1);
     expect(updateLiveActivitySpy.mock.calls[0]![0]).toMatchObject({
@@ -927,7 +930,7 @@ describe('App Live Activity server switch regression', () => {
     updateLiveActivitySpy.mockClear();
     fireEvent.click(screen.getByTestId('switch-session-deck_a_second'));
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(350);
+      await vi.advanceTimersByTimeAsync(1_550);
     });
     expect(updateLiveActivitySpy).toHaveBeenCalledTimes(1);
     const tabSwitchPayload = updateLiveActivitySpy.mock.calls[0]![0] as Record<string, unknown>;
@@ -943,7 +946,7 @@ describe('App Live Activity server switch regression', () => {
     updateLiveActivitySpy.mockClear();
     fireEvent.click(screen.getByTestId('switch-session-deck_a_incog'));
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(350);
+      await vi.advanceTimersByTimeAsync(1_550);
     });
     expect(updateLiveActivitySpy).toHaveBeenCalledTimes(1);
     const incogPayload = updateLiveActivitySpy.mock.calls[0]![0] as Record<string, unknown>;
@@ -954,5 +957,93 @@ describe('App Live Activity server switch regression', () => {
     });
     expect('focusedSessionName' in incogPayload).toBe(false);
     expect('suppressCompletionAlert' in incogPayload).toBe(false);
+  }, 20_000);
+
+  it('coalesces non-urgent Live Activity updates >= 1200ms and flushes immediately on visibilitychange hidden, pagehide, and urgent waiting prompts', async () => {
+    render(<App />);
+
+    await waitFor(() => expect(wsInstances.some((w) => w.serverId === 'srv-a')).toBe(true), { timeout: 5000 });
+    const wsA = wsInstances.filter((w) => w.serverId === 'srv-a').at(-1)!;
+    await waitFor(() => expect(updateLiveActivitySpy).toHaveBeenCalledTimes(1), { timeout: 5000 });
+    updateLiveActivitySpy.mockClear();
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    // Two non-urgent updates inside 1200ms stay coalesced and do NOT fire early
+    act(() => {
+      wsA.emitMessage({
+        type: 'session_list',
+        sessions: [
+          { name: 'deck_a_brain', project: 'Alpha One', role: 'brain', agentType: 'claude-code-sdk', state: 'running', projectDir: '/work/a1' },
+        ],
+      });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    act(() => {
+      wsA.emitMessage({
+        type: 'session_list',
+        sessions: [
+          { name: 'deck_a_brain', project: 'Alpha One', role: 'brain', agentType: 'claude-code-sdk', state: 'running', projectDir: '/work/a1' },
+          { name: 'deck_a_second', project: 'Alpha Two', role: 'brain', agentType: 'codex-sdk', state: 'running', projectDir: '/work/a2' },
+        ],
+      });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(750);
+    });
+    expect(updateLiveActivitySpy).not.toHaveBeenCalled();
+
+    // Backgrounding via visibilitychange hidden flushes the pending non-urgent snapshot immediately
+    const prevVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    try {
+      act(() => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(updateLiveActivitySpy).toHaveBeenCalledTimes(1);
+      expect(updateLiveActivitySpy.mock.calls[0]![0]).toMatchObject({ runningCount: 2, waitingCount: 0 });
+    } finally {
+      if (prevVisibility) Object.defineProperty(document, 'visibilityState', prevVisibility);
+      else Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    }
+
+    // Queue another non-urgent update and verify pagehide flushes immediately without waiting 1500ms
+    updateLiveActivitySpy.mockClear();
+    act(() => {
+      wsA.emitMessage({
+        type: 'session_list',
+        sessions: [
+          { name: 'deck_a_brain', project: 'Alpha One', role: 'brain', agentType: 'claude-code-sdk', state: 'idle', projectDir: '/work/a1' },
+          { name: 'deck_a_second', project: 'Alpha Two', role: 'brain', agentType: 'codex-sdk', state: 'running', projectDir: '/work/a2' },
+        ],
+      });
+    });
+    expect(updateLiveActivitySpy).not.toHaveBeenCalled();
+    act(() => {
+      window.dispatchEvent(new Event('pagehide'));
+    });
+    expect(updateLiveActivitySpy).toHaveBeenCalledTimes(1);
+    expect(updateLiveActivitySpy.mock.calls[0]![0]).toMatchObject({ runningCount: 1, waitingCount: 0 });
+
+    // Urgent ask.question flushes immediately without waiting 1500ms
+    updateLiveActivitySpy.mockClear();
+    act(() => {
+      wsA.emitMessage({
+        type: 'timeline.event',
+        event: {
+          id: 'evt-urgent-flush',
+          ts: Date.now(),
+          sessionId: 'deck_a_second',
+          type: 'ask.question',
+          payload: { toolUseId: 'toolu_urgent_flush', waitMs: 60_000, questions: [{ question: 'Urgent check?' }] },
+        },
+      });
+    });
+    expect(updateLiveActivitySpy).toHaveBeenCalledTimes(1);
+    expect(updateLiveActivitySpy.mock.calls[0]![0]).toMatchObject({
+      waitingCount: 1,
+      urgentPrompt: 'Urgent check?',
+    });
   }, 20_000);
 });

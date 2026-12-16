@@ -32379,13 +32379,42 @@ html[data-native-platform="ios"] .shared-context-shell-tech *,
 }
 
 /* Pause ambient/decorative idle infinite animations on native iOS so scrolling
-   and typing run without continuous compositor churn, while keeping active
-   interactive spinners and voice recording indicators animated. */
+   and typing run without continuous compositor churn, while keeping an explicit
+   transient-spinner allowlist (`.spinner`, `.daemon-upgrading-spinner`,
+   `.quick-sdk-refresh-btn.is-loading .quick-sdk-refresh-icon`,
+   `.voice-hold-starting-spinner`, `.controlled-nodes-refresh-icon.is-spinning`,
+   `.chat-sync-btn.spinning`, `.chat-user-status-pending`,
+   `.chat-refreshing-spinner`, `.session-agent-refresh-btn.is-refreshing .session-agent-refresh-icon`,
+   `.fb-changes-refresh.is-refreshing .fb-changes-refresh-icon`,
+   `.fb-loading-spinner`, `.fb-icon-spin`, `.repo-refresh-btn.is-refreshing svg`,
+   `.repo-tab-spinner`, `.repo-job-spinner`, `.cron-execution-spinner`,
+   `.gt-brief-hud-spinner`) active while work is in progress. */
 html[data-native-platform="ios"] .controls-queued-hint::after,
 html[data-native-platform="ios"] .controls-queued-pill::after,
 html[data-native-platform="ios"] .controls-queued-item-status-sending,
 html[data-native-platform="ios"] .controls-target-bubble::after,
 html[data-native-platform="ios"] .controls-target-pulse,
+html[data-native-platform="ios"] .controls-composer-voice-ready::after,
+html[data-native-platform="ios"] .controls-composer-voice-holding .controls-input,
+html[data-native-platform="ios"] .btn-voice.btn-voice-inline-active::before,
+html[data-native-platform="ios"] .btn-voice-active,
+html[data-native-platform="ios"] .voice-active-service-dot,
+html[data-native-platform="ios"] .voice-model-loading-dot,
+html[data-native-platform="ios"] .voice-status-dot-active,
+html[data-native-platform="ios"] .voice-recognizing-dots i,
+html[data-native-platform="ios"] .voice-hold-hud-aurora,
+html[data-native-platform="ios"] .voice-hold-hud-aurora-core,
+html[data-native-platform="ios"] .voice-hold-hud-waveform.is-ambient-wave .voice-hold-hud-bar,
+html[data-native-platform="ios"] .voice-streaming-robot-cursor.is-active,
+html[data-native-platform="ios"] .voice-streaming-robot-cursor.is-active .voice-robot-wave-halo,
+html[data-native-platform="ios"] .voice-streaming-robot-cursor.is-active .voice-robot-wave-bar,
+html[data-native-platform="ios"] .voice-streaming-robot-cursor.is-active .voice-robot-antenna,
+html[data-native-platform="ios"] .voice-streaming-robot-cursor.is-active .voice-robot-aura,
+html[data-native-platform="ios"] .voice-streaming-robot-cursor.is-active .voice-robot-eye,
+html[data-native-platform="ios"] .voice-waveform-bg.is-ambient-wave .voice-waveform-bar,
+html[data-native-platform="ios"] .voice-overlay-mic-active,
+html[data-native-platform="ios"] .session-file-drop-overlay,
+html[data-native-platform="ios"] .shortcut-btn-stop:hover:not(:disabled)::before,
 html[data-native-platform="ios"] .shortcut-btn-auto-active::before,
 html[data-native-platform="ios"] .shortcut-btn-auto-active::after,
 html[data-native-platform="ios"] .shortcut-btn-auto-active .shortcut-btn-auto-dot,
@@ -32400,6 +32429,10 @@ html[data-native-platform="ios"] .discussions-pulse,
 html[data-native-platform="ios"] .discussions-active-pulse,
 html[data-native-platform="ios"] .discussions-active-chip,
 html[data-native-platform="ios"] .discussions-active-text,
+html[data-native-platform="ios"] .discussions-progress-segment.is-active,
+html[data-native-platform="ios"] .discussions-progress-node.is-active,
+html[data-native-platform="ios"] .discussions-progress-node.is-active .discussions-progress-node-label,
+html[data-native-platform="ios"] .discussions-progress-node.is-active .discussions-progress-node-dot,
 html[data-native-platform="ios"] .cloud-docs-fab::before,
 html[data-native-platform="ios"] .cloud-docs-fab-aura,
 html[data-native-platform="ios"] .cloud-docs-fab-ring::before,
@@ -32421,6 +32454,7 @@ html[data-native-platform="ios"] .session-live-status-inline.idle .session-live-
 html[data-native-platform="ios"] .chat-execution-status-chip.waiting .chat-execution-status-glyph,
 html[data-native-platform="ios"] .chat-supervision-heartbeat-glyph,
 html[data-native-platform="ios"] .chat-thinking-dots,
+html[data-native-platform="ios"] .chat-tts-autoread-btn.is-speaking,
 html[data-native-platform="ios"] .chat-tool-activity.is-running::before,
 html[data-native-platform="ios"] .chat-tool-activity.is-running .chat-tool-activity-core,
 html[data-native-platform="ios"] .chat-tool-state-dot,
@@ -32449,23 +32483,26 @@ html[data-native-platform="ios"] .composer-upload-transport-falling_back .compos
 html[data-native-platform="ios"] .composer-upload-transport-recovering .composer-upload-transport-signal,
 html[data-native-platform="ios"] .quick-sdk-install-progress-bar.is-indeterminate,
 html[data-native-platform="ios"] .controlled-nodes-kicker-signal,
+html[data-native-platform="ios"] .controlled-nodes-empty-radar i,
+html[data-native-platform="ios"] .repo-tab-live-dot,
+html[data-native-platform="ios"] .repo-status-dot.is-pulsing,
 html[data-native-platform="ios"] .download-transfer-progress.indeterminate > span {
-  animation: none;
+  animation: none !important;
 }
 
 html[data-native-platform="ios"] .subcard-running-pulse::after {
-  animation: none;
+  animation: none !important;
   background-image: linear-gradient(90deg, rgba(56, 189, 248, 0.92), rgba(129, 140, 248, 0.95));
   opacity: 0.92;
 }
 
 html[data-native-platform="ios"] .tab.busy::after {
-  animation: none;
+  animation: none !important;
   opacity: 0.92;
 }
 
 html[data-native-platform="ios"] .controls-wrapper-running::before {
-  animation: none;
+  animation: none !important;
   left: 0;
   width: 100%;
   transform: none;
@@ -32483,7 +32520,10 @@ html[data-native-platform="ios"] .cloud-docs-fab-aura,
 html[data-native-platform="ios"] .cloud-docs-fab-ring::before,
 html[data-native-platform="ios"] .desktop-cloud-docs-btn::before,
 html[data-native-platform="ios"] .btn.desktop-cloud-docs-marquee-btn::before,
-html[data-native-platform="ios"] .view-toggle.mobile-cloud-docs-marquee-btn::before {
+html[data-native-platform="ios"] .view-toggle.mobile-cloud-docs-marquee-btn::before,
+html[data-native-platform="ios"] .idle-flash-layer,
+html[data-native-platform="ios"] .voice-hold-hud-bar,
+html[data-native-platform="ios"] .voice-waveform-bar {
   will-change: auto;
 }
 
@@ -41526,26 +41566,26 @@ html.pro-unlocked .layout .tab.busy::after {
 
 /* Native iOS cascade overrides for rules declared later in stylesheet */
 html[data-native-platform="ios"] .layout .subcard-running-pulse::after {
-  animation: none;
+  animation: none !important;
   background-image: linear-gradient(90deg, rgba(56, 189, 248, 0.92), rgba(129, 140, 248, 0.95));
   opacity: 0.92;
 }
 
 html[data-native-platform="ios"] .layout .tab.busy::after {
-  animation: none;
+  animation: none !important;
   opacity: 0.92;
 }
 
 html.pro-unlocked[data-native-platform="ios"] .layout .subcard-running-pulse::after,
 html.pro-unlocked[data-native-platform="ios"] .layout .tab.busy::after {
-  animation: none;
+  animation: none !important;
   background-image: linear-gradient(90deg, rgba(245, 196, 81, 0.92), rgba(254, 243, 199, 0.95));
   opacity: 0.92;
 }
 
 html[data-native-platform="ios"] .layout .controls-wrapper-running::before,
 html.pro-unlocked[data-native-platform="ios"] .layout .controls-wrapper-running::before {
-  animation: none;
+  animation: none !important;
   left: 0;
   width: 100%;
   transform: none;
@@ -41555,7 +41595,7 @@ html.pro-unlocked[data-native-platform="ios"] .layout .controls-wrapper-running:
 html[data-native-platform="ios"] .layout .global-task-mode-entry-btn,
 html[data-native-platform="ios"] .layout .view-toggle.global-task-mode-entry-btn.mobile-task-mode-btn,
 html[data-native-platform="ios"] .layout .global-task-mode-entry-btn.is-attention {
-  animation: none;
+  animation: none !important;
 }
 
 html.pro-unlocked .layout .session-ctx-bar {

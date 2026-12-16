@@ -11,6 +11,7 @@ public class WatchBridgePlugin: CAPPlugin, CAPBridgedPlugin {
     public let jsName = "WatchBridge"
     public let pluginMethods: [CAPPluginMethod] = [
         CAPPluginMethod(name: "activate", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "getStatus", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "syncSnapshot", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "pushDurableEvent", returnType: CAPPluginReturnPromise)
     ]
@@ -43,7 +44,45 @@ public class WatchBridgePlugin: CAPPlugin, CAPBridgedPlugin {
 
     @objc func activate(_ call: CAPPluginCall) {
         WatchBridge.shared.activate()
-        call.resolve(["ok": true])
+        guard WCSession.isSupported() else {
+            call.resolve([
+                "ok": true,
+                "supported": false,
+                "activated": false,
+                "paired": false,
+                "installed": false
+            ])
+            return
+        }
+        let s = WCSession.default
+        call.resolve([
+            "ok": true,
+            "supported": true,
+            "activated": s.activationState == .activated,
+            "paired": s.isPaired,
+            "installed": s.isWatchAppInstalled
+        ])
+    }
+
+    @objc func getStatus(_ call: CAPPluginCall) {
+        guard WCSession.isSupported() else {
+            call.resolve([
+                "ok": true,
+                "supported": false,
+                "activated": false,
+                "paired": false,
+                "installed": false
+            ])
+            return
+        }
+        let s = WCSession.default
+        call.resolve([
+            "ok": true,
+            "supported": true,
+            "activated": s.activationState == .activated,
+            "paired": s.isPaired,
+            "installed": s.isWatchAppInstalled
+        ])
     }
 
     @objc func syncSnapshot(_ call: CAPPluginCall) {

@@ -62,6 +62,7 @@ import {
   type GlobalTaskQuickDispatchBrain,
 } from '../global-task-mode-store.js';
 import { formatTaskPairTtsAnnouncement } from '../task-pair-tts.js';
+import { setTaskModeSurfaceActive } from '../task-pro-summary.js';
 import {
   getTtsAutoReadEnabled,
   getTtsState,
@@ -2557,6 +2558,7 @@ export function GlobalTaskModeView({
               && !unmountedRef.current
               && proUnlockedRef.current
               && latestOverviewPipelineRef.current.enabled
+              && (typeof document === 'undefined' || document.visibilityState !== 'hidden')
             ),
           });
           if (overviewInFlightRef.current === inFlight) {
@@ -2686,6 +2688,7 @@ export function GlobalTaskModeView({
               && proUnlockedRef.current
               && activeSummaryKeysRef.current.has(request.key)
               && isAnyCardVisible(request.sourceCardKeys)
+              && (typeof document === 'undefined' || document.visibilityState !== 'hidden')
               && (priority === 'high' || (!hasPendingActiveCardRequest() && overviewInFlightRef.current === null && !canTriggerOverviewNow()))
             ),
           });
@@ -2753,7 +2756,9 @@ export function GlobalTaskModeView({
 
   useEffect(() => {
     unmountedRef.current = false;
+    const releaseSurface = setTaskModeSurfaceActive(true);
     return () => {
+      releaseSurface();
       unmountedRef.current = true;
       cardPumpTokenRef.current = null;
       overviewPumpTokenRef.current = null;

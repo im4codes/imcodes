@@ -357,10 +357,14 @@ export function TaskPairEventChip({
     : '';
   useEffect(() => {
     if (!proUnlocked || !chipSummaryArgs || !isNativeProTaskSummarySupported()) return;
+    const isRework = event.toStatus === 'rework' || normalizedVerb === 'REWORK';
+    const isAttention = normalizedVerb === 'BLOCKED' || normalizedVerb === 'NEEDS_INPUT' || event.toStatus === 'awaiting_brain_decision';
+    const isNonTerminal = !isStatus(event.toStatus) || (event.toStatus !== 'done' && event.toStatus !== 'cancelled');
+    if (!isRework && !isAttention && !isNonTerminal) return;
     scheduleTaskEventChipPrewarm(chipSummaryArgs, {
-      isRework: event.toStatus === 'rework' || normalizedVerb === 'REWORK',
-      isAttention: normalizedVerb === 'BLOCKED' || normalizedVerb === 'NEEDS_INPUT' || event.toStatus === 'awaiting_brain_decision',
-      isNonTerminal: !isStatus(event.toStatus) || (event.toStatus !== 'done' && event.toStatus !== 'cancelled'),
+      isRework,
+      isAttention,
+      isNonTerminal,
       timestamp,
     });
   }, [proUnlocked, chipPrewarmKey]);

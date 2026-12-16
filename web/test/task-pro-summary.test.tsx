@@ -763,4 +763,90 @@ describe('Task Pro summary prewarm & workspace/chat card rendering', () => {
     prewarmGlobalTaskRows([row], 'en-US');
     await vi.waitFor(() => expect(getCachedNativeProTaskSummary(expectedArgs)).toBe('AI:tsk_recover:Initial transient rework summary'));
   });
+
+  it('skips speculative global_tasks.snapshot batches and non-urgent UPSERTs when Task Mode surface is closed', async () => {
+    const summarizeTaskSummary = vi.fn(async (args: { taskId: string }) => ({
+      summary: `AI:${args.taskId}`,
+      summarized: true,
+    }));
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true })),
+          summarizeTaskSummary,
+        },
+      },
+    });
+
+    const handleFrame = (globalTaskModeStore as unknown as {
+      handleServerFrame: (frame: Record<string, unknown>) => void;
+    }).handleServerFrame.bind(globalTaskModeStore);
+
+    window.dispatchEvent(new CustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, {
+      detail: { unlocked: true, active: true },
+    }));
+
+    handleFrame({
+      type: 'global_tasks.snapshot',
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      brains: [],
+      tasks: [
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'Main',
+          taskId: 'tsk_bg_snap',
+          title: 'Background Snapshot Task',
+          status: 'rework',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 0, audited: 0 },
+          lastAudit: {
+            verb: 'REWORK',
+            round: 1,
+            counts: { p0: 1, p1: 0, p2: 0, p3: 0, p4: 0 },
+            blocking: ['P0'],
+            blockingCount: 1,
+            findingsCount: 1,
+            summary: 'Snapshot summary should not prewarm in closed Task Mode',
+          },
+          createdAt: 1000,
+          updatedAt: 2000,
+          isTerminal: false,
+          needsAttention: false,
+        },
+      ],
+      ts: 2000,
+    });
+
+    handleFrame({
+      type: GLOBAL_TASK_MODE_MSG.UPSERT,
+      task: {
+        serverId: 'srv-1',
+        serverName: 'M3',
+        serverOnline: true,
+        projectName: 'imcodes',
+        brainSession: 'deck_cd_brain',
+        brainLabel: 'Main',
+        taskId: 'tsk_bg_working',
+        title: 'Routine Working Task',
+        status: 'working',
+        flags: [],
+        round: 1,
+        checklist: { total: 1, implemented: 0, audited: 0 },
+        liveSummary: 'Routine working progress should not prewarm when Task Mode is closed',
+        createdAt: 1000,
+        updatedAt: 2100,
+        isTerminal: false,
+        needsAttention: false,
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 50));
+    expect(summarizeTaskSummary).not.toHaveBeenCalled();
+  });
 });

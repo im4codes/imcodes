@@ -218,9 +218,18 @@ export function RemoteDesktopWallTile({
   }, [host.remoteDesktopHostId, host.serverId, manager, paused, snapshot.stream, subscriptionKey]);
 
   useEffect(() => {
-    const timer = window.setInterval(() => setClock(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
-  }, []);
+    if (paused) return;
+    const sync = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      setClock(Date.now());
+    };
+    const timer = window.setInterval(sync, 1_000);
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', sync);
+    return () => {
+      window.clearInterval(timer);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', sync);
+    };
+  }, [paused]);
 
   const health = useMemo(() => {
     if (pressurePaused) return 'pressure_paused';

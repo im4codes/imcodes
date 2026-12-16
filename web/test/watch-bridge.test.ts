@@ -193,4 +193,28 @@ describe('watch bridge wrappers', () => {
     expect(k4).toBe('deck_watch_from_prefs');
     expect(mocks.apiFetch).toHaveBeenCalledTimes(1);
   });
+
+  it('tracks Watch companion availability from syncSnapshot debug flags and requestSnapshot commands', async () => {
+    mocks.isNative.mockReturnValue(true);
+    mocks.syncSnapshot.mockResolvedValueOnce({ ok: true, debug_paired: false, debug_installed: false });
+    mocks.syncSnapshot.mockResolvedValueOnce({ ok: true, debug_paired: true, debug_installed: true });
+    mocks.addListener.mockResolvedValue({ remove: vi.fn(async () => undefined) });
+
+    const { isWatchCompanionAvailable, syncSnapshotToWatch, onWatchCommand, resetWatchCompanionStatusForTesting } = await importWatchBridge();
+    resetWatchCompanionStatusForTesting();
+    expect(isWatchCompanionAvailable()).toBe(false);
+
+    await syncSnapshotToWatch({ v: 1, snapshotStatus: 'fresh', generatedAt: 1, currentServerId: null, servers: [], sessions: [], apiKey: null });
+    expect(isWatchCompanionAvailable()).toBe(false);
+
+    await syncSnapshotToWatch({ v: 1, snapshotStatus: 'fresh', generatedAt: 2, currentServerId: null, servers: [], sessions: [], apiKey: null });
+    expect(isWatchCompanionAvailable()).toBe(true);
+
+    resetWatchCompanionStatusForTesting();
+    expect(isWatchCompanionAvailable()).toBe(false);
+    await onWatchCommand(() => {});
+    const listener = mocks.addListener.mock.calls[0]?.[1] as (command: { action: string }) => void;
+    listener({ action: 'requestSnapshot' });
+    expect(isWatchCompanionAvailable()).toBe(true);
+  });
 });

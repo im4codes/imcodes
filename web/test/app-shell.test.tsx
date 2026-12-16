@@ -23256,7 +23256,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(lastCall?.activeItems).toEqual([
         { label: 'Alpha', badge: 'cc', colorHex: '#7c3aed', state: 'running', serverId: 'srv-1', serverName: 'Server One', sessionName: 'deck_srv1_a' },
       ]);
-    });
+    }, { timeout: 2500 });
 
     // Adding a pending question on Beta + 4 running sessions prioritizes waiting and retains up to 8 activeItems
     await act(async () => {
@@ -23508,7 +23508,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
           sessionName: 'deck_shared_brain',
         },
       ]);
-    });
+    }, { timeout: 2500 });
 
     // 2. Open and close Task Mode overlay: refcount goes 1 -> 2 -> 1 cleanly with zero second WS
     const taskModeBtn = screen.queryByTestId('desktop-task-mode-btn')
@@ -23591,7 +23591,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
           sessionName: 'deck_shared_brain',
         },
       ]);
-    });
+    }, { timeout: 2500 });
 
     // 4. Unmount cleanly releases consumer (1 -> 0), closes socket, and clears test store state
     view.unmount();
@@ -23706,7 +23706,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         expect(lastCall?.activeItems).toEqual([
           { label: 'Alpha', badge: 'cc', colorHex: '#7c3aed', state: 'running', serverId: 'srv-1', serverName: 'Server One', sessionName: 'deck_srv1_a' },
         ]);
-      });
+      }, { timeout: 2500 });
 
       // Initial sync sets native preference to true once; emitting liveActivityPreferencesChanged(false) syncs Web prefs WITHOUT bouncing back
       setLiveActivityPreferencesMock.mockClear();
@@ -23940,7 +23940,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         expect(lastCall?.waitingCount).toBe(1); // Alpha main permission only (internal pair blocked does not alert user)
         expect(lastCall?.totalCount).toBe(2);
         expect(lastCall?.completedCount).toBe(7);
-      });
+      }, { timeout: 2500 });
 
       // Updating only h24.completedCount updates snapshotKey and pushes the new completedCount
       const callsBeforeCompletedDelta = updateLiveActivityMock.mock.calls.length;
@@ -23975,7 +23975,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         expect(updateLiveActivityMock.mock.calls.length).toBeGreaterThan(callsBeforeCompletedDelta);
         const lastCall = updateLiveActivityMock.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;
         expect(lastCall?.completedCount).toBe(8);
-      });
+      }, { timeout: 2500 });
 
       // Rework task with audit/liveSummary detail keeps rework stage item in activeItems
       // but MUST NOT populate native urgentPrompt (which triggers false ASK // DECISION).
@@ -24023,7 +24023,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
             }),
           ]),
         );
-      });
+      }, { timeout: 2500 });
     } finally {
       view.unmount();
       vi.mocked(pushMod.getLocalPushNotificationPreferences).mockReturnValue(defaultLocalPrefs);
@@ -24125,7 +24125,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         expect(lastCall?.activeItems).toEqual([
           { label: 'Kept Sub', badge: 'cx', colorHex: '#d97706', state: 'running', serverId: 'srv-1', serverName: 'Server One', sessionName: 'deck_sub_keep' },
         ]);
-      });
+      }, { timeout: 2500 });
       expect(pushMod.syncPushNotificationPreferences).not.toHaveBeenCalled();
     } finally {
       view.unmount();
@@ -26651,7 +26651,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
             sessionName: 'deck_srv1_a',
           },
         ]);
-      });
+      }, { timeout: 2500 });
 
       // Second live brain_text replaces detail cleanly on Lock Screen updates.
       await act(async () => {
@@ -26683,7 +26683,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
             sessionName: 'deck_srv1_a',
           },
         ]);
-      });
+      }, { timeout: 2500 });
     } finally {
       clearGlobalTaskModeSessionState();
       view.unmount();
@@ -26883,7 +26883,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
             sessionName: 'deck_srv1_a',
           },
         ]);
-      });
+      }, { timeout: 2500 });
 
       // Streaming reply chunk arrives -> hint switches immediately to reply detail
       await act(async () => {
@@ -26911,7 +26911,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
             sessionName: 'deck_srv1_a',
           },
         ]);
-      });
+      }, { timeout: 2500 });
 
       await act(async () => {
         ws1.emit({

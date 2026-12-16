@@ -49,8 +49,16 @@ export function AgentTodoList({ events, sessionState }: Props) {
   // when no new events arrive.
   useEffect(() => {
     if (!list) return;
-    const id = setInterval(() => setTick((n) => n + 1), 60_000);
-    return () => clearInterval(id);
+    const bump = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      setTick((n) => n + 1);
+    };
+    const id = setInterval(bump, 60_000);
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', bump);
+    return () => {
+      clearInterval(id);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', bump);
+    };
   }, [list]);
 
   if (!list) return null;

@@ -45,16 +45,21 @@ export function useProviderQuotaLabel({
   useEffect(() => {
     if (!quotaMeta || now !== undefined) return;
     let intervalId: number | undefined;
-    const tick = () => setQuotaNow(Date.now());
+    const tick = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      setQuotaNow(Date.now());
+    };
     tick();
     const delay = Math.max(250, 60_000 - (Date.now() % 60_000));
     const timeoutId = window.setTimeout(() => {
       tick();
       intervalId = window.setInterval(tick, 60_000);
     }, delay);
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', tick);
     return () => {
       window.clearTimeout(timeoutId);
       if (intervalId !== undefined) window.clearInterval(intervalId);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', tick);
     };
   }, [now, quotaMeta]);
 

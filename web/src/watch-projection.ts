@@ -1,6 +1,7 @@
 import { formatLabel } from './format-label.js';
 import { getApiKey } from './api.js';
 import { pushDurableEventToWatch, syncSnapshotToWatch } from './watch-bridge.js';
+import * as watchBridge from './watch-bridge.js';
 import type { TimelineEvent } from '../../src/shared/timeline/types.js';
 import { CODEBUDDY_PROVIDER_IDS } from '@shared/codebuddy.js';
 import { DOUBAO_CLI_PROVIDER_ID } from '@shared/doubao-cli.js';
@@ -168,6 +169,7 @@ export interface WatchProjectionStoreDeps {
   syncSnapshot?: (context: WatchApplicationContext) => Promise<void> | void;
   pushDurableEvent?: (event: WatchDurableEvent) => Promise<void> | void;
   isTaskSummarySupported?: () => boolean;
+  isWatchPaired?: () => boolean;
   getCachedTaskSummary?: (args: NativeProTaskSummaryArgs) => string | null;
   summarizeTaskSummary?: (args: NativeProTaskSummaryArgs) => Promise<NativeProTaskSummaryResult>;
 }
@@ -228,7 +230,8 @@ const PREVIEW_SCAN_CHAR_LIMIT = 4_096;
 const WATCH_TASK_LIMIT = 20;
 const WATCH_AI_ENRICH_MAX_ITEMS = 10;
 const WATCH_AI_SOURCE_MAX_CHARS = 2_000;
-const WATCH_SUMMARY_COOLDOWN_MS = 30_000;
+const WATCH_SUMMARY_COOLDOWN_MS = 120_000;
+const WATCH_AI_ENRICH_COALESCE_MS = 800;
 const WATCH_AI_COOLDOWN_MAX_ENTRIES = 128;
 const WATCH_TASK_SUMMARY_MAX_CHARS = 280;
 const SESSION_SUMMARY_FALLBACK_MAX_CHARS = 160;
@@ -520,8 +523,11 @@ export class WatchProjectionStore {
   private readonly syncSnapshotFn: (context: WatchApplicationContext) => Promise<void> | void;
   private readonly pushDurableEventFn: (event: WatchDurableEvent) => Promise<void> | void;
   private readonly isTaskSummarySupportedFn: () => boolean;
+  private readonly isWatchPairedFn: () => boolean;
+  private readonly coalesceAiEnrichment: boolean;
   private readonly getCachedTaskSummaryFn: (args: NativeProTaskSummaryArgs) => string | null;
   private readonly summarizeTaskSummaryFn: (args: NativeProTaskSummaryArgs) => Promise<NativeProTaskSummaryResult>;
+  private aiEnrichTimer: ReturnType<typeof setTimeout> | null = null;
 
   private snapshotStatus: WatchSnapshotStatus = 'stale';
   private generatedAt = 0;
@@ -577,8 +583,21 @@ export class WatchProjectionStore {
     this.syncSnapshotFn = deps.syncSnapshot ?? syncSnapshotToWatch;
     this.pushDurableEventFn = deps.pushDurableEvent ?? pushDurableEventToWatch;
     this.isTaskSummarySupportedFn = deps.isTaskSummarySupported ?? isNativeProTaskSummarySupported;
+    this.isWatchPairedFn = deps.isWatchPaired
+      ?? (deps.summarizeTaskSummary
+        ? () => true
+        : () => (watchBridge as { isWatchCompanionAvailable?: () => boolean }).isWatchCompanionAvailable?.() ?? false);
+    this.coalesceAiEnrichment = !deps.summarizeTaskSummary && !deps.isWatchPaired;
     this.getCachedTaskSummaryFn = deps.getCachedTaskSummary ?? getCachedNativeProTaskSummary;
     this.summarizeTaskSummaryFn = deps.summarizeTaskSummary ?? summarizeTaskSummaryViaNativePro;
+    const sub = (watchBridge as { subscribeWatchCompanionAvailability?: (cb: (available: boolean) => void) => () => void }).subscribeWatchCompanionAvailability;
+    if (!deps.isWatchPaired && typeof sub === 'function') {
+      sub((available) => {
+        if (available) {
+          this.enqueueAiSummaryEnrichment();
+        }
+      });
+    }
   }
 
   subscribeLiveActivityHints(listener: () => void): () => void {
@@ -608,6 +627,10 @@ export class WatchProjectionStore {
     this.proUnlockEpoch += 1;
     if (!unlocked) {
       this.aiSummaryCooldownAt.clear();
+      if (this.aiEnrichTimer) {
+        clearTimeout(this.aiEnrichTimer);
+        this.aiEnrichTimer = null;
+      }
     }
     this.refreshSessionSummariesAndNotify();
     this.enqueueAiSummaryEnrichment();
@@ -776,6 +799,10 @@ export class WatchProjectionStore {
     this.latestBrainTexts = {};
     this.proUnlockEpoch += 1;
     this.aiSummaryCooldownAt.clear();
+    if (this.aiEnrichTimer) {
+      clearTimeout(this.aiEnrichTimer);
+      this.aiEnrichTimer = null;
+    }
     this.clearSessionProjectionMaps();
     this.snapshotStatus = 'stale';
     this.generatedAt = 0;
@@ -1564,7 +1591,28 @@ export class WatchProjectionStore {
   }
 
   private enqueueAiSummaryEnrichment(): void {
-    if (!this.proUnlocked || !this.isTaskSummarySupportedFn()) return;
+    if (!this.proUnlocked || !this.isTaskSummarySupportedFn() || !this.isWatchPairedFn()) {
+      if (this.aiEnrichTimer) {
+        clearTimeout(this.aiEnrichTimer);
+        this.aiEnrichTimer = null;
+      }
+      return;
+    }
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (this.coalesceAiEnrichment) {
+      if (this.aiEnrichTimer) return;
+      this.aiEnrichTimer = setTimeout(() => {
+        this.aiEnrichTimer = null;
+        this.runAiSummaryEnrichment();
+      }, WATCH_AI_ENRICH_COALESCE_MS);
+      return;
+    }
+    this.runAiSummaryEnrichment();
+  }
+
+  private runAiSummaryEnrichment(): void {
+    if (!this.proUnlocked || !this.isTaskSummarySupportedFn() || !this.isWatchPairedFn()) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     const remainingBudget = WATCH_AI_ENRICH_MAX_ITEMS - this.aiSummaryInFlight.size;
     if (remainingBudget <= 0) return;
 
@@ -1618,7 +1666,12 @@ export class WatchProjectionStore {
         .then((res) => {
           if (!this.proUnlocked || epoch !== this.proUnlockEpoch) return;
           if (res.summarized && res.summary) {
-            this.aiSummaryCooldownAt.delete(fingerprint);
+            if (this.getCachedTaskSummaryFn(args) !== null) {
+              this.aiSummaryCooldownAt.delete(fingerprint);
+            } else {
+              // Prevent tight retry loops if cache storage missed/evicted this fingerprint.
+              this.recordCooldown(fingerprint, this.now());
+            }
             if (affectsSessions) {
               this.refreshSessionSummariesAndNotify();
             }

@@ -511,8 +511,16 @@ function AskQuestionCard({
   }, [cardKey]);
   useEffect(() => {
     if (pending.nonBlocking) return;
-    const id = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(id);
+    const sync = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      setNow(Date.now());
+    };
+    const id = setInterval(sync, 1000);
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', sync);
+    return () => {
+      clearInterval(id);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', sync);
+    };
   }, [pending.nonBlocking]);
   const elapsed = now - startedAtRef.current;
   const expired = !pending.nonBlocking && elapsed >= totalMs;

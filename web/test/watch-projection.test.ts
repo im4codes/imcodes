@@ -2132,4 +2132,87 @@ describe('watch projection store', () => {
       unsub();
     }
   });
+
+  it('skips background AI enrichment when no Apple Watch is paired or when document is hidden', async () => {
+    vi.useFakeTimers();
+    try {
+      let paired = false;
+      const aiCache = new Map<string, string>();
+      const makeCacheKey = (args: { taskId: string; locale?: string; rawText: string }) =>
+        `${args.taskId}|${args.locale ?? ''}|${args.rawText}`;
+      const summarizeTaskSummary = vi.fn(async (args: { taskId: string; locale?: string; rawText: string }) => {
+        const summary = 'AI Watch Summary';
+        aiCache.set(makeCacheKey(args), summary);
+        return { summary, summarized: true };
+      });
+
+      const store = createWatchProjectionStore({
+        now: () => 50_000,
+        debounceMs: 10,
+        syncSnapshot: async () => {},
+        isTaskSummarySupported: () => true,
+        isWatchPaired: () => paired,
+        getCachedTaskSummary: (args) => aiCache.get(makeCacheKey(args)) ?? null,
+        summarizeTaskSummary,
+      });
+
+      store.updateFromSessionListWithSubs(
+        { id: 'srv-1', name: 'Server 1', baseUrl: 'https://s1.example' },
+        [{ name: 'deck_wp_brain', project: 'WatchGate', role: 'brain', agentType: 'claude-code', state: 'working' }],
+        [],
+      );
+      store.handleTimelineEvent({
+        eventId: 'evt-wp-1',
+        sessionId: 'deck_wp_brain',
+        ts: 50_000,
+        seq: 1,
+        epoch: 1,
+        type: 'assistant.text',
+        payload: { text: 'Completed large optimization pass across WebKit layers.', streaming: false },
+      });
+      store.setGlobalTasks([
+        {
+          serverId: 'srv-1',
+          serverName: 'Server 1',
+          serverOnline: true,
+          projectName: 'WatchGate',
+          brainSession: 'deck_wp_brain',
+          brainLabel: 'WP',
+          taskId: 'tsk_wp_1',
+          title: 'Watch Gate Task',
+          status: 'working',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 0, audited: 0 },
+          liveSummary: 'Background summary that should stay dormant when Watch is unpaired.',
+          createdAt: 1000,
+          updatedAt: 50_000,
+        },
+      ]);
+      store.setProUnlocked(true, 'en');
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(summarizeTaskSummary).not.toHaveBeenCalled();
+
+      // Document hidden also suppresses enrichment even if Watch becomes paired
+      paired = true;
+      const prevVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      try {
+        store.setLocale('zh-CN');
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(summarizeTaskSummary).not.toHaveBeenCalled();
+      } finally {
+        if (prevVis) Object.defineProperty(document, 'visibilityState', prevVis);
+        else Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      }
+
+      // Visible + paired triggers enrichment normally
+      store.setLocale('en');
+      await vi.advanceTimersByTimeAsync(100);
+      expect(summarizeTaskSummary).toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

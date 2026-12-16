@@ -485,7 +485,12 @@ export function useSharedGitChanges(
     }
     const unsub = subscribeSharedChanges(key, (next) => setFiles(next));
     requestSharedChanges(ws, repoPath, false, sessionName ?? undefined, serverId);
-    const timer = pollMs > 0 ? setInterval(() => requestSharedChanges(ws, repoPath, false, sessionName ?? undefined, serverId), pollMs) : null;
+    const timer = pollMs > 0
+      ? setInterval(() => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+          requestSharedChanges(ws, repoPath, false, sessionName ?? undefined, serverId);
+        }, pollMs)
+      : null;
     return () => {
       unsub();
       if (timer) clearInterval(timer);
@@ -520,7 +525,12 @@ export function useSharedGitChangesCount(
     }
     const unsub = subscribeSharedChangesMeta(key, (meta) => setTotalCount(meta.totalCount));
     requestSharedChangesCount(ws, repoPath, false, sessionName ?? undefined, serverId);
-    const timer = pollMs > 0 ? setInterval(() => requestSharedChangesCount(ws, repoPath, false, sessionName ?? undefined, serverId), pollMs) : null;
+    const timer = pollMs > 0
+      ? setInterval(() => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+          requestSharedChangesCount(ws, repoPath, false, sessionName ?? undefined, serverId);
+        }, pollMs)
+      : null;
     return () => {
       unsub();
       if (timer) clearInterval(timer);

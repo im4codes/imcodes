@@ -5047,6 +5047,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   useEffect(() => {
     if (!auth) return;
     const id = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       void loadServers();
       void refreshSharedEntries({ silent: true });
     }, 30_000);
@@ -21553,6 +21554,51 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [globalTaskSnapshot.servers, unifiedServers]));
   const lastNativeProLiveActivityKeyRef = useRef('');
   const lastNativeProLiveActivityStateRef = useRef<LiveActivitySwitchTrackerSnapshot | null>(null);
+  const pendingNativeProLiveActivityRef = useRef<{
+    snapshotKey: string;
+    trackerState: LiveActivitySwitchTrackerSnapshot;
+    payload: Omit<Parameters<typeof updateNativeProLiveActivity>[0], 'updatedAt'>;
+  } | null>(null);
+  const nativeProLiveActivityTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const flushPendingNativeProLiveActivity = useCallback(() => {
+    if (nativeProLiveActivityTimerRef.current !== null) {
+      clearTimeout(nativeProLiveActivityTimerRef.current);
+      nativeProLiveActivityTimerRef.current = null;
+    }
+    const pending = pendingNativeProLiveActivityRef.current;
+    pendingNativeProLiveActivityRef.current = null;
+    if (!pending) return;
+    if (pending.snapshotKey === lastNativeProLiveActivityKeyRef.current) {
+      lastNativeProLiveActivityStateRef.current = pending.trackerState;
+      return;
+    }
+    lastNativeProLiveActivityKeyRef.current = pending.snapshotKey;
+    lastNativeProLiveActivityStateRef.current = pending.trackerState;
+    void updateNativeProLiveActivity({
+      ...pending.payload,
+      updatedAt: Date.now(),
+    });
+  }, []);
+  useEffect(() => {
+    const onHide = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'hidden') return;
+      flushPendingNativeProLiveActivity();
+    };
+    const onPageHide = () => {
+      flushPendingNativeProLiveActivity();
+    };
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onHide);
+    if (typeof window !== 'undefined') window.addEventListener('pagehide', onPageHide);
+    return () => {
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onHide);
+      if (typeof window !== 'undefined') window.removeEventListener('pagehide', onPageHide);
+      if (nativeProLiveActivityTimerRef.current !== null) {
+        clearTimeout(nativeProLiveActivityTimerRef.current);
+        nativeProLiveActivityTimerRef.current = null;
+      }
+      pendingNativeProLiveActivityRef.current = null;
+    };
+  }, [flushPendingNativeProLiveActivity]);
   useEffect(() => {
     if (!hasNativeProPlugin()) return;
     if (shouldSkipNativeProLiveActivityUpdate(selectedServerId, sessionsLoaded)) return;
@@ -21639,16 +21685,27 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     );
     const snapshotKey = JSON.stringify([runningCount, totalCount, waitingCount, completedCount ?? null, activeLabel ?? '', urgentPrompt ?? '', locale ?? '', focusedServerId ?? '', focusedSessionName ?? '', activeItems]);
     if (snapshotKey === lastNativeProLiveActivityKeyRef.current) {
+      if (nativeProLiveActivityTimerRef.current !== null) {
+        clearTimeout(nativeProLiveActivityTimerRef.current);
+        nativeProLiveActivityTimerRef.current = null;
+      }
+      pendingNativeProLiveActivityRef.current = null;
       // Sync the confirmed hydrated server scope even when the deduplicated
       // payload matches what native already holds, so a later completion on
       // the new server is never misclassified as a server-switch drop.
       lastNativeProLiveActivityStateRef.current = nextTrackerState;
       return;
     }
-    const timer = setTimeout(() => {
-      lastNativeProLiveActivityKeyRef.current = snapshotKey;
-      lastNativeProLiveActivityStateRef.current = nextTrackerState;
-      void updateNativeProLiveActivity({
+    const wasWaiting = (lastNativeProLiveActivityStateRef.current?.waitingCount ?? 0) > 0;
+    const isUrgent = waitingCount > 0 || Boolean(urgentPrompt) || (wasWaiting && waitingCount === 0);
+    const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+    if (!isUrgent && !isHidden && pendingNativeProLiveActivityRef.current?.snapshotKey === snapshotKey && nativeProLiveActivityTimerRef.current !== null) {
+      return;
+    }
+    pendingNativeProLiveActivityRef.current = {
+      snapshotKey,
+      trackerState: nextTrackerState,
+      payload: {
         runningCount,
         totalCount,
         waitingCount,
@@ -21660,11 +21717,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         ...(focusedSessionName ? { focusedSessionName } : {}),
         ...(suppressCompletionAlert ? { suppressCompletionAlert: true } : {}),
         activeItems,
-        updatedAt: Date.now(),
-      });
-    }, 250);
-    return () => clearTimeout(timer);
-  }, [activeSession, globalTaskSnapshot, i18n?.language, i18n?.resolvedLanguage, isIncognitoMainSessionName, liveActivityServerNamesById, pendingQuestions, pushPreferences, selectedServerId, sessionsLoaded, subSessions, visibleMainSessions, watchLiveActivityHintVersion]);
+      },
+    };
+    if (isUrgent || isHidden) {
+      flushPendingNativeProLiveActivity();
+      return;
+    }
+    if (nativeProLiveActivityTimerRef.current !== null) {
+      clearTimeout(nativeProLiveActivityTimerRef.current);
+    }
+    nativeProLiveActivityTimerRef.current = setTimeout(flushPendingNativeProLiveActivity, 1_500);
+  }, [activeSession, flushPendingNativeProLiveActivity, globalTaskSnapshot, i18n?.language, i18n?.resolvedLanguage, isIncognitoMainSessionName, liveActivityServerNamesById, pendingQuestions, pushPreferences, selectedServerId, sessionsLoaded, subSessions, visibleMainSessions, watchLiveActivityHintVersion]);
 
   const pcStatusMainSessionKey = useMemo(() => {
     if (!auth || !selectedServerId || manualDashboard || !activeSession) return null;
