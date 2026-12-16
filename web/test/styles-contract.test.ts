@@ -3734,6 +3734,7 @@ describe('styles.css regression contracts', () => {
     expect(remotePulseKeyframe).not.toContain('box-shadow');
 
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.session-live-status-inline\.idle\s+\.session-live-status-emoji\.sleep[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.chat-supervision-heartbeat-glyph[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.layout\s+\.subcard-running-pulse::after[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.layout\s+\.tab\.busy::after[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\.pro-unlocked\[data-native-platform="ios"\]\s+\.layout\s+\.subcard-running-pulse::after[\s\S]*?animation:\s*none/);

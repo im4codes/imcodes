@@ -188,10 +188,26 @@ describe('SupervisionHeartbeatBadge', () => {
     expect(screen.getByRole('status').classList.contains('is-inline')).toBe(true);
   });
 
-  it('caches toLocaleTimeString across 1s ticks, stops interval after reaching zero, and skips ticks while hidden', () => {
+  it('caches toLocaleTimeString across 1s ticks, stops interval when hidden or past deadline, and cleans up on unmount', () => {
     const localeSpy = vi.spyOn(Date.prototype, 'toLocaleTimeString').mockReturnValue('12:00:00');
-    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval');
-    const clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval');
+    const activeHandles = new Set<ReturnType<typeof setInterval>>();
+    const origSetInterval = globalThis.setInterval;
+    const origClearInterval = globalThis.clearInterval;
+    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval').mockImplementation(((
+      handler: TimerHandler,
+      timeout?: number,
+      ...args: unknown[]
+    ) => {
+      const id = origSetInterval(handler, timeout, ...args);
+      if (timeout === 1_000) activeHandles.add(id);
+      return id;
+    }) as typeof globalThis.setInterval);
+    const clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval').mockImplementation(((
+      id?: ReturnType<typeof setInterval>,
+    ) => {
+      if (id !== undefined) activeHandles.delete(id);
+      origClearInterval(id);
+    }) as typeof globalThis.clearInterval);
     const originalVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
 
     try {
@@ -202,44 +218,61 @@ describe('SupervisionHeartbeatBadge', () => {
       });
 
       vi.setSystemTime(1_000_000);
-      render(<SupervisionHeartbeatBadge
+      const view = render(<SupervisionHeartbeatBadge
         mode={SUPERVISION_MODE.SUPERVISED_AUDIT}
         heartbeat={{
           state: SUPERVISION_HEARTBEAT_STATE.ARMED,
           kind: SUPERVISION_HEARTBEAT_KIND.WAITING,
           updatedAt: 1_000_000,
-          nextHeartbeatAt: 1_003_000,
+          nextHeartbeatAt: 1_004_000,
         }}
       />);
 
+      expect(activeHandles.size).toBe(1);
       expect(localeSpy).toHaveBeenCalledTimes(1);
-      expect(screen.getByRole('timer').textContent).toBe('❤️00:03');
+      expect(screen.getByRole('timer').textContent).toBe('❤️00:04');
 
       act(() => {
         vi.advanceTimersByTime(1_000);
       });
-      expect(screen.getByRole('timer').textContent).toBe('❤️00:02');
+      expect(screen.getByRole('timer').textContent).toBe('❤️00:03');
       expect(localeSpy).toHaveBeenCalledTimes(1);
+      expect(activeHandles.size).toBe(1);
 
-      // Hidden tab: clears timer and does not tick while hidden
+      // Hidden tab: clears actual interval handle immediately (0 active)
       act(() => {
         vis = 'hidden';
         document.dispatchEvent(new Event('visibilitychange'));
       });
-      const intervalCallsBeforeHidden = setIntervalSpy.mock.calls.length;
-      act(() => {
-        vi.advanceTimersByTime(5_000);
-      });
-      expect(setIntervalSpy.mock.calls.length).toBe(intervalCallsBeforeHidden);
+      expect(activeHandles.size).toBe(0);
 
-      // Returning visible past clientDeadline syncs to sending and does not arm a 1s loop
+      // Visible again before deadline: re-arms exactly 1 interval and resumes countdown
       act(() => {
         vis = 'visible';
         document.dispatchEvent(new Event('visibilitychange'));
       });
+      expect(activeHandles.size).toBe(1);
+
+      // Reaching deadline stops the interval handle automatically (0 active)
+      act(() => {
+        vi.advanceTimersByTime(3_000);
+      });
       expect(screen.getByRole('status').textContent).toContain('sending…');
-      expect(setIntervalSpy.mock.calls.length).toBe(intervalCallsBeforeHidden);
-      expect(clearIntervalSpy).toHaveBeenCalled();
+      expect(activeHandles.size).toBe(0);
+
+      // Re-arm with a fresh schedule, then verify unmount clears the interval handle
+      view.rerender(<SupervisionHeartbeatBadge
+        mode={SUPERVISION_MODE.SUPERVISED_AUDIT}
+        heartbeat={{
+          state: SUPERVISION_HEARTBEAT_STATE.ARMED,
+          kind: SUPERVISION_HEARTBEAT_KIND.WAITING,
+          updatedAt: 1_004_000,
+          nextHeartbeatAt: 1_010_000,
+        }}
+      />);
+      expect(activeHandles.size).toBe(1);
+      view.unmount();
+      expect(activeHandles.size).toBe(0);
     } finally {
       if (originalVisibility) {
         Object.defineProperty(document, 'visibilityState', originalVisibility);

@@ -16,25 +16,31 @@ export const ChatMachinePresenceContext = createContext<ChatMachinePresence>({ m
 /** Default interval for polling machine presence while chat citations are mounted and visible. */
 export const MACHINE_PRESENCE_POLL_INTERVAL_MS = 30_000;
 
-function arePresenceValuesEqual(a: unknown, b: unknown): boolean {
+const PRESENCE_VOLATILE_MACHINE_KEYS = new Set(['lastSeenMs']);
+
+function arePresenceValuesEqual(a: unknown, b: unknown, ignoreVolatileMachineKeys = false): boolean {
   if (Object.is(a, b)) return true;
   if (typeof a !== typeof b || a === null || b === null) return false;
   if (Array.isArray(a) || Array.isArray(b)) {
     if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
     for (let i = 0; i < a.length; i += 1) {
-      if (!arePresenceValuesEqual(a[i], b[i])) return false;
+      if (!arePresenceValuesEqual(a[i], b[i], ignoreVolatileMachineKeys)) return false;
     }
     return true;
   }
   if (typeof a === 'object' && typeof b === 'object') {
     const recA = a as Record<string, unknown>;
     const recB = b as Record<string, unknown>;
-    const keysA = Object.keys(recA);
-    const keysB = Object.keys(recB);
+    const keysA = ignoreVolatileMachineKeys
+      ? Object.keys(recA).filter((k) => !PRESENCE_VOLATILE_MACHINE_KEYS.has(k))
+      : Object.keys(recA);
+    const keysB = ignoreVolatileMachineKeys
+      ? Object.keys(recB).filter((k) => !PRESENCE_VOLATILE_MACHINE_KEYS.has(k))
+      : Object.keys(recB);
     if (keysA.length !== keysB.length) return false;
     for (const key of keysA) {
       if (!Object.prototype.hasOwnProperty.call(recB, key)) return false;
-      if (!arePresenceValuesEqual(recA[key], recB[key])) return false;
+      if (!arePresenceValuesEqual(recA[key], recB[key], false)) return false;
     }
     return true;
   }
@@ -42,7 +48,7 @@ function arePresenceValuesEqual(a: unknown, b: unknown): boolean {
 }
 
 function areMachineListsEqual(prev: readonly MachineListItem[], next: readonly MachineListItem[]): boolean {
-  return arePresenceValuesEqual(prev, next);
+  return arePresenceValuesEqual(prev, next, true);
 }
 
 /** One account-scoped inventory for every chat citation, including subwindows.
