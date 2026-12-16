@@ -3826,7 +3826,8 @@ describe('styles.css regression contracts', () => {
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-action-btn:disabled');
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-file-direction-actions button:disabled');
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-resolution-menu small');
-    expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-resolution-menu button[aria-checked="true"] small');
+    expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-resolution-menu button[aria-checked="true"]:disabled small');
+    expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-resolution-menu button:disabled:not([aria-checked="true"]) small');
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-workspace-tabbar');
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-wall-tile');
     expect(lightCss).toContain('html[data-theme="light"] .fb-macos-fda-prompt');

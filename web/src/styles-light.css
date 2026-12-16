@@ -10204,10 +10204,12 @@ html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-unlock-trigger:
 }
 
 html[data-theme="light"] .remote-desktop-header button:disabled,
-html[data-theme="light"] .remote-desktop-toolbar button:disabled,
+html[data-theme="light"] .remote-desktop-toolbar button:disabled:not([aria-pressed="true"]):not([aria-expanded="true"]),
+html[data-theme="light"] .remote-desktop-display-tabs button:disabled:not([aria-selected="true"]),
 html[data-theme="light"] .remote-desktop-footer button:disabled,
 html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-unlock-trigger:disabled,
-html[data-theme="light"] .remote-desktop-resolution-menu button:disabled,
+html[data-theme="light"] .remote-desktop-resolution-menu button:disabled:not([aria-checked="true"]),
+html[data-theme="light"] .remote-desktop-quality-mode:disabled:not([aria-checked="true"]),
 html[data-theme="light"] .remote-desktop-stage-placeholder button:disabled,
 html[data-theme="light"] .remote-desktop-keyboard-trigger:disabled,
 html[data-theme="light"] .remote-desktop-combo-quick-keys button:disabled,
@@ -10220,6 +10222,11 @@ html[data-theme="light"] .remote-desktop-workspace-tabbar > .remote-desktop-work
   border-color: rgba(15, 23, 42, 0.16);
   color: #475569;
   box-shadow: none;
+  opacity: 1;
+}
+
+html[data-theme="light"] .remote-desktop-computer-keyboard-row button:disabled .remote-desktop-computer-key-upper {
+  color: #475569;
   opacity: 1;
 }
 
@@ -10364,9 +10371,12 @@ html[data-theme="light"] .remote-desktop-resolution-menu button:focus-visible {
   color: var(--light-text);
 }
 
-html[data-theme="light"] .remote-desktop-resolution-menu button[aria-checked="true"] {
+html[data-theme="light"] .remote-desktop-resolution-menu button[aria-checked="true"],
+html[data-theme="light"] .remote-desktop-resolution-menu button[aria-checked="true"]:disabled {
   background: #0369a1;
+  border-color: #0369a1;
   color: #ffffff;
+  opacity: 1;
 }
 
 html[data-theme="light"] .remote-desktop-resolution-menu small {
@@ -10374,12 +10384,13 @@ html[data-theme="light"] .remote-desktop-resolution-menu small {
   opacity: 1;
 }
 
-html[data-theme="light"] .remote-desktop-resolution-menu button[aria-checked="true"] small {
+html[data-theme="light"] .remote-desktop-resolution-menu button[aria-checked="true"] small,
+html[data-theme="light"] .remote-desktop-resolution-menu button[aria-checked="true"]:disabled small {
   color: #ffffff;
   opacity: 1;
 }
 
-html[data-theme="light"] .remote-desktop-resolution-menu button:disabled small {
+html[data-theme="light"] .remote-desktop-resolution-menu button:disabled:not([aria-checked="true"]) small {
   color: #475569;
   opacity: 1;
 }
@@ -10450,11 +10461,19 @@ html[data-theme="light"] .remote-desktop-workspace-tabbar > .remote-desktop-work
   box-shadow: none;
 }
 
-html[data-theme="light"] .remote-desktop-quality-mode[aria-checked="true"] {
+html[data-theme="light"] .remote-desktop-quality-mode[aria-checked="true"],
+html[data-theme="light"] .remote-desktop-quality-mode[aria-checked="true"]:disabled {
   background: #e0f2fe;
   border-color: rgba(2, 132, 199, 0.42);
-  color: #0369a1;
+  color: #075985;
   box-shadow: none;
+  opacity: 1;
+}
+
+html[data-theme="light"] .remote-desktop-quality-mode[aria-checked="true"] .remote-desktop-quality-mode-hint,
+html[data-theme="light"] .remote-desktop-quality-mode[aria-checked="true"]:disabled .remote-desktop-quality-mode-hint {
+  color: #075985;
+  opacity: 1;
 }
 
 html[data-theme="light"] .remote-desktop-workspace-tab:hover,

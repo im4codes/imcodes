@@ -2883,7 +2883,8 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                     <strong>Resolution</strong>
                     <button type="button" aria-checked="true"><span>4K</span><small>3840×2160</small></button>
                     <button type="button" aria-checked="false"><span>1080p</span><small>1920×1080</small></button>
-                    <button type="button" disabled><span>8K</span><small>7680×4320</small></button>
+                    <button type="button" aria-checked="true" disabled><span>4K Watch</span><small>3840×2160</small></button>
+                    <button type="button" aria-checked="false" disabled><span>8K</span><small>7680×4320</small></button>
                   </div>
                 </div>
                 <div class="remote-desktop-file-drawer \${opts.mobile ? 'is-mobile' : ''}" style="position:static;inset:auto;max-height:none;padding:10px;border-radius:12px;display:flex;flex-direction:column;gap:8px;">
@@ -5310,7 +5311,10 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
               <div class="remote-desktop-stage is-fit is-controlling">
                 <div class="remote-desktop-resolution-menu" style="position:relative;top:0;left:0;display:block;">
                   <strong>Resolution</strong>
-                  <button type="button" aria-checked="true" data-test="res-4k"><span>4K</span><small>3840×2160</small></button>
+                  <button type="button" aria-checked="true" data-test="res-4k-enabled"><span>4K</span><small>3840×2160</small></button>
+                  <button type="button" aria-checked="false" data-test="res-1080-enabled"><span>1080p</span><small>1920×1080</small></button>
+                  <button type="button" aria-checked="true" disabled data-test="res-4k-watch-disabled"><span>4K</span><small>3840×2160</small></button>
+                  <button type="button" aria-checked="false" disabled data-test="res-8k-disabled"><span>8K</span><small>7680×4320</small></button>
                 </div>
                 <div class="remote-desktop-file-drawer is-mobile" style="position:relative;inset:auto;max-height:none;margin-top:8px;">
                   <div class="remote-desktop-mobile-action-bar">
@@ -5385,7 +5389,14 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
           tabBtn: ratioOf(document.querySelector('[data-test="tab-btn"]')!),
           ctrlBtn: ratioOf(document.querySelector('[data-test="ctrl-btn"]')!),
           diagSpan: ratioOf(document.querySelector('[data-test="diag-span"]')!),
-          res4kSmall: ratioOf(document.querySelector('[data-test="res-4k"] small')!),
+          res4kEnabledSpan: ratioOf(document.querySelector('[data-test="res-4k-enabled"] span')!),
+          res4kEnabledSmall: ratioOf(document.querySelector('[data-test="res-4k-enabled"] small')!),
+          res1080EnabledSpan: ratioOf(document.querySelector('[data-test="res-1080-enabled"] span')!),
+          res1080EnabledSmall: ratioOf(document.querySelector('[data-test="res-1080-enabled"] small')!),
+          res4kWatchDisabledSpan: ratioOf(document.querySelector('[data-test="res-4k-watch-disabled"] span')!),
+          res4kWatchDisabledSmall: ratioOf(document.querySelector('[data-test="res-4k-watch-disabled"] small')!),
+          res8kDisabledSpan: ratioOf(document.querySelector('[data-test="res-8k-disabled"] span')!),
+          res8kDisabledSmall: ratioOf(document.querySelector('[data-test="res-8k-disabled"] small')!),
           localRowName: ratioOf(document.querySelector('[data-test="local-row"] span')!),
           localRowSize: ratioOf(document.querySelector('[data-test="local-row"] small')!),
           mobileDlLabel: ratioOf(document.querySelector('[data-test="mobile-dl"] .remote-desktop-mobile-action-label')!),
@@ -5397,8 +5408,22 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
 
       const lightControlChecks = await measureControls();
       expect(lightControlChecks.standaloneStageBg).toBeGreaterThan(0.75);
-      expect(lightControlChecks.res4kSmall.opacity).toBe(1);
-      for (const key of ['hdrBtn', 'tabBtn', 'ctrlBtn', 'diagSpan', 'res4kSmall', 'localRowName', 'localRowSize', 'mobileDlLabel', 'dirSendStrong', 'dirSendSmall'] as const) {
+      for (const resKey of [
+        'res4kEnabledSpan', 'res4kEnabledSmall',
+        'res1080EnabledSpan', 'res1080EnabledSmall',
+        'res4kWatchDisabledSpan', 'res4kWatchDisabledSmall',
+        'res8kDisabledSpan', 'res8kDisabledSmall',
+      ] as const) {
+        expect(lightControlChecks[resKey].opacity, `Light ${resKey} uses opacity dimming`).toBe(1);
+      }
+      for (const key of [
+        'hdrBtn', 'tabBtn', 'ctrlBtn', 'diagSpan',
+        'res4kEnabledSpan', 'res4kEnabledSmall',
+        'res1080EnabledSpan', 'res1080EnabledSmall',
+        'res4kWatchDisabledSpan', 'res4kWatchDisabledSmall',
+        'res8kDisabledSpan', 'res8kDisabledSmall',
+        'localRowName', 'localRowSize', 'mobileDlLabel', 'dirSendStrong', 'dirSendSmall',
+      ] as const) {
         expect(lightControlChecks[key].ratio, `Light ${key} contrast < 4.5`).toBeGreaterThanOrEqual(4.5);
       }
 
@@ -5414,7 +5439,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
       const trueDarkBaselineChecks = await measureControls();
       expect(darkControlChecks, 'Dark RD controls must exactly match true-dark baseline with zero styles-light.css leakage').toEqual(trueDarkBaselineChecks);
       expect(darkControlChecks.standaloneStageBg, 'Dark standalone stage must remain dark').toBeLessThan(0.08);
-      for (const key of ['hdrBtn', 'tabBtn', 'ctrlBtn', 'diagSpan', 'res4kSmall', 'localRowName', 'localRowSize'] as const) {
+      for (const key of ['hdrBtn', 'tabBtn', 'ctrlBtn', 'diagSpan', 'res4kEnabledSpan', 'res4kEnabledSmall', 'res1080EnabledSpan', 'res1080EnabledSmall', 'localRowName', 'localRowSize'] as const) {
         expect(darkControlChecks[key].ratio, `Dark ${key} contrast regressed < 4.5`).toBeGreaterThanOrEqual(4.5);
       }
     } finally {
