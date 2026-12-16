@@ -417,7 +417,7 @@
     },
     {
       "name": "pair_create",
-      "description": "Brain-only: triage, create pair (short UI title required; idempotent; pool/secondary sub-sessions, auditor=\"none\" skips audit).",
+      "description": "Brain-only: triage and create pair (short UI title required; idempotent; pool/secondary IM.codes sub-sessions, auditor=\"none\" skips audit).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -509,7 +509,7 @@
           },
           "executionPoolHandled": {
             "type": "boolean",
-            "description": "True if pool check/skip already ran."
+            "description": "Pool check ran."
           },
           "idempotencyKey": {
             "type": "string",
@@ -2756,7 +2756,7 @@
     },
     {
       "name": "pair_create",
-      "description": "Brain-only: triage, create pair (short UI title required; idempotent; pool/secondary sub-sessions, auditor=\"none\" skips audit).",
+      "description": "Brain-only: triage and create pair (short UI title required; idempotent; pool/secondary IM.codes sub-sessions, auditor=\"none\" skips audit).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -2848,7 +2848,7 @@
           },
           "executionPoolHandled": {
             "type": "boolean",
-            "description": "True if pool check/skip already ran."
+            "description": "Pool check ran."
           },
           "idempotencyKey": {
             "type": "string",

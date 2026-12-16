@@ -1045,7 +1045,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]: {
     name: MEMORY_MCP_TOOL_NAMES.PAIR_CREATE,
-    description: 'Brain-only: triage, create pair (short UI title required; idempotent; pool/secondary sub-sessions, auditor="none" skips audit).',
+    description: 'Brain-only: triage and create pair (short UI title required; idempotent; pool/secondary IM.codes sub-sessions, auditor="none" skips audit).',
     inputSchema: objectSchema({
       taskId: stringSchema('Optional task id (derived from idempotencyKey if omitted).'),
       title: stringSchema('Short UI-locale title.', { minLength: 1 }),
@@ -1060,7 +1060,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       createAuditor: objectSchema({ providerFamily: stringSchema('Provider family (default Brain).'), model: stringSchema('Model (default family secondary).') }),
       executionPool: { type: 'string', enum: ['primary', 'economy'], description: 'Executor pool: "economy" for bounded low-risk tasks; default "primary".' },
       workspace: { type: 'string', enum: [...TASK_PAIR_WORKSPACE_REQUESTS], description: TASK_PAIR_WORKSPACE_PARAMETER_DESCRIPTION },
-      executionPoolHandled: booleanSchema('True when pool setup/skip already ran.'),
+      executionPoolHandled: booleanSchema('Pool check ran.'),
       idempotencyKey: stringSchema(IDEMPOTENCY_KEY_DESC),
     }, ['title', 'brief']),
     outputSchema: objectSchema({

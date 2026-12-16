@@ -8381,7 +8381,7 @@ const schemas = {
     createAuditor: z.object({ providerFamily: z.string().trim().min(1).optional(), model: z.string().trim().min(1).optional() }).strict().optional(),
     executionPool: z.enum(['primary', 'economy']).describe('"economy" or "primary".').optional(),
     workspace: z.enum(TASK_PAIR_WORKSPACE_REQUESTS).optional(),
-    executionPoolHandled: z.boolean().describe('True if pool check/skip already ran.').optional(),
+    executionPoolHandled: z.boolean().describe('Pool check ran.').optional(),
     idempotencyKey: z.string().trim().min(1).optional(),
   }).strict(),
   [MEMORY_MCP_TOOL_NAMES.PAIR_DISPATCH]: z.object({
