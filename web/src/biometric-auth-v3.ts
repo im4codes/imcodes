@@ -11,6 +11,7 @@ import {
   AUTH_KEY_V3_PREFIX,
   normalizeCredentialServerUrl,
   readStoredValue,
+  readStoredValueWithStatus,
   removeStoredValue,
   scopedAccountCredentialKey,
   scopedCredentialKey,
@@ -60,10 +61,19 @@ function parseAccountEntriesV3(raw: string | null): StoredAccountEntryV3[] {
   return entries;
 }
 
-async function readAccountEntriesV3(serverUrl: string | null | undefined): Promise<StoredAccountEntryV3[]> {
+async function readAccountEntriesV3Status(
+  serverUrl: string | null | undefined,
+): Promise<{ status: 'ok'; entries: StoredAccountEntryV3[] } | { status: 'unavailable' }> {
   const indexKey = scopedCredentialKey(AUTH_ACCOUNTS_V3_PREFIX, serverUrl);
-  if (!indexKey) return [];
-  return parseAccountEntriesV3(await readStoredValue(indexKey));
+  if (!indexKey) return { status: 'ok', entries: [] };
+  const res = await readStoredValueWithStatus(indexKey);
+  if (res.status === 'unavailable') return { status: 'unavailable' };
+  return { status: 'ok', entries: parseAccountEntriesV3(res.value) };
+}
+
+async function readAccountEntriesV3(serverUrl: string | null | undefined): Promise<StoredAccountEntryV3[]> {
+  const res = await readAccountEntriesV3Status(serverUrl);
+  return res.status === 'ok' ? res.entries : [];
 }
 
 async function writeAccountEntriesV3(
@@ -127,17 +137,26 @@ export async function getActiveV3AuthKeyId(serverUrl?: string | null): Promise<s
 export async function listSavedAccounts(serverUrl?: string | null): Promise<SavedAccountInfo[]> {
   const normalized = normalizeCredentialServerUrl(serverUrl);
   if (!normalized) return [];
-  const entries = await readAccountEntriesV3(normalized);
+  const entriesRes = await readAccountEntriesV3Status(normalized);
+  if (entriesRes.status === 'unavailable') return [];
+  const entries = entriesRes.entries;
   if (entries.length === 0) return [];
   const activeUserId = await getActiveAccountId(normalized);
   const validEntries: StoredAccountEntryV3[] = [];
+  let hasUnavailableSlot = false;
   for (const entry of entries) {
     const keySlot = scopedAccountCredentialKey(AUTH_KEY_V3_PREFIX, normalized, entry.userId);
     if (!keySlot) continue;
-    const key = await readStoredValue(keySlot);
-    if (key) validEntries.push(entry);
+    const keyRes = await readStoredValueWithStatus(keySlot);
+    if (keyRes.status === 'unavailable') {
+      // Never prune an account whose slot only timed out waiting on native Preferences.
+      hasUnavailableSlot = true;
+      validEntries.push(entry);
+    } else if (keyRes.value) {
+      validEntries.push(entry);
+    }
   }
-  if (validEntries.length !== entries.length) {
+  if (!hasUnavailableSlot && validEntries.length !== entries.length) {
     await writeAccountEntriesV3(normalized, validEntries);
   }
   return validEntries.map((entry) => ({
@@ -175,25 +194,28 @@ export async function storeAccountCredentials(input: {
     await removeStoredValue(keyIdSlot);
   }
 
-  const existing = await readAccountEntriesV3(normalized);
-  const prev = existing.find((entry) => entry.userId === userId);
-  const updatedEntry: StoredAccountEntryV3 = {
-    userId,
-    username: input.username !== undefined ? input.username : (prev?.username ?? null),
-    displayName: input.displayName !== undefined ? input.displayName : (prev?.displayName ?? null),
-    enterprise: input.enterprise !== undefined ? input.enterprise : (prev?.enterprise ?? null),
-    updatedAt: Date.now(),
-  };
-  const nextAll = [updatedEntry, ...existing.filter((entry) => entry.userId !== userId)];
-  const kept = nextAll.slice(0, MAX_MULTI_ACCOUNTS);
-  const evicted = nextAll.slice(MAX_MULTI_ACCOUNTS);
-  for (const drop of evicted) {
-    const dropKey = scopedAccountCredentialKey(AUTH_KEY_V3_PREFIX, normalized, drop.userId);
-    const dropKeyId = scopedAccountCredentialKey(AUTH_KEY_ID_V3_PREFIX, normalized, drop.userId);
-    if (dropKey) await removeStoredValue(dropKey);
-    if (dropKeyId) await removeStoredValue(dropKeyId);
+  const entriesRes = await readAccountEntriesV3Status(normalized);
+  if (entriesRes.status === 'ok') {
+    const existing = entriesRes.entries;
+    const prev = existing.find((entry) => entry.userId === userId);
+    const updatedEntry: StoredAccountEntryV3 = {
+      userId,
+      username: input.username !== undefined ? input.username : (prev?.username ?? null),
+      displayName: input.displayName !== undefined ? input.displayName : (prev?.displayName ?? null),
+      enterprise: input.enterprise !== undefined ? input.enterprise : (prev?.enterprise ?? null),
+      updatedAt: Date.now(),
+    };
+    const nextAll = [updatedEntry, ...existing.filter((entry) => entry.userId !== userId)];
+    const kept = nextAll.slice(0, MAX_MULTI_ACCOUNTS);
+    const evicted = nextAll.slice(MAX_MULTI_ACCOUNTS);
+    for (const drop of evicted) {
+      const dropKey = scopedAccountCredentialKey(AUTH_KEY_V3_PREFIX, normalized, drop.userId);
+      const dropKeyId = scopedAccountCredentialKey(AUTH_KEY_ID_V3_PREFIX, normalized, drop.userId);
+      if (dropKey) await removeStoredValue(dropKey);
+      if (dropKeyId) await removeStoredValue(dropKeyId);
+    }
+    await writeAccountEntriesV3(normalized, kept);
   }
-  await writeAccountEntriesV3(normalized, kept);
 
   if (input.makeActive !== false) {
     const activeKey = scopedCredentialKey(AUTH_ACTIVE_ACCOUNT_V3_PREFIX, normalized)!;
@@ -217,12 +239,19 @@ export async function syncSavedAccountProfile(
 ): Promise<void> {
   const normalized = normalizeCredentialServerUrl(serverUrl);
   if (!normalized || !profile.userId) return;
-  const entries = await readAccountEntriesV3(normalized);
+  const entriesRes = await readAccountEntriesV3Status(normalized);
+  if (entriesRes.status === 'unavailable') return;
+  const entries = entriesRes.entries;
   const keySlot = scopedAccountCredentialKey(AUTH_KEY_V3_PREFIX, normalized, profile.userId)!;
-  const v3Key = await readStoredValue(keySlot);
+  const v3KeyRes = await readStoredValueWithStatus(keySlot);
+  if (v3KeyRes.status === 'unavailable') return;
+  const v3Key = v3KeyRes.value;
   if (!v3Key) {
     // Auto-adopt legacy v2 only when no v3 account or active slot already exists for this server
-    const activeId = await getActiveAccountId(normalized);
+    const activeKeySlot = scopedCredentialKey(AUTH_ACTIVE_ACCOUNT_V3_PREFIX, normalized);
+    const activeRes = activeKeySlot ? await readStoredValueWithStatus(activeKeySlot) : { status: 'ok' as const, value: null };
+    if (activeRes.status === 'unavailable') return;
+    const activeId = activeRes.value?.trim() || null;
     if (entries.length > 0 || (activeId && activeId !== profile.userId)) {
       return;
     }
@@ -302,7 +331,11 @@ export async function switchActiveAccount(
   const keyIdSlot = scopedAccountCredentialKey(AUTH_KEY_ID_V3_PREFIX, normalized, cleanUserId);
   if (!keySlot || !keyIdSlot) return null;
 
-  const apiKey = await readStoredValue(keySlot);
+  const apiKeyRes = await readStoredValueWithStatus(keySlot);
+  if (apiKeyRes.status === 'unavailable') {
+    throw new Error('account_storage_unavailable');
+  }
+  const apiKey = apiKeyRes.value;
   if (!apiKey) {
     await removeSavedAccount(normalized, cleanUserId);
     return null;
@@ -313,7 +346,8 @@ export async function switchActiveAccount(
   await writeStoredValue(activeKey, cleanUserId);
   await syncV2ActiveSlot(normalized, apiKey, keyId);
 
-  const entries = await readAccountEntriesV3(normalized);
+  const entriesRes = await readAccountEntriesV3Status(normalized);
+  const entries = entriesRes.status === 'ok' ? entriesRes.entries : [];
   const existing = entries.find((entry) => entry.userId === cleanUserId);
   const updated: StoredAccountEntryV3 = {
     userId: cleanUserId,
@@ -322,8 +356,10 @@ export async function switchActiveAccount(
     enterprise: existing?.enterprise ?? null,
     updatedAt: Date.now(),
   };
-  const reordered = [updated, ...entries.filter((entry) => entry.userId !== cleanUserId)].slice(0, MAX_MULTI_ACCOUNTS);
-  await writeAccountEntriesV3(normalized, reordered);
+  if (entriesRes.status === 'ok') {
+    const reordered = [updated, ...entries.filter((entry) => entry.userId !== cleanUserId)].slice(0, MAX_MULTI_ACCOUNTS);
+    await writeAccountEntriesV3(normalized, reordered);
+  }
 
   return {
     apiKey,

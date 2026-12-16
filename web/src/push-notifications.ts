@@ -91,21 +91,25 @@ export async function syncNativePushReplyAuth(apiKey: string, serverUrl: string,
   const trimmedKey = apiKey.trim();
   const normalizedUrl = serverUrl.trim().replace(/\/+$/, '');
   if (!trimmedKey || !normalizedUrl) {
-    await plugin.clearAuth().catch(() => {});
+    await raceWithTimeout(plugin.clearAuth().catch(() => undefined), 2_500, () => undefined);
     return;
   }
   const resolvedUserId = userId?.trim() || (await getActiveAccountId(normalizedUrl).catch(() => null))?.trim() || '';
   if (!resolvedUserId) {
-    await plugin.clearAuth().catch(() => {});
+    await raceWithTimeout(plugin.clearAuth().catch(() => undefined), 2_500, () => undefined);
     return;
   }
-  await plugin.syncAuth({ serverUrl: normalizedUrl, apiKey: trimmedKey, userId: resolvedUserId }).catch(() => {});
+  await raceWithTimeout(
+    plugin.syncAuth({ serverUrl: normalizedUrl, apiKey: trimmedKey, userId: resolvedUserId }).catch(() => undefined),
+    2_500,
+    () => undefined,
+  );
 }
 
 export async function clearNativePushReplyAuth(): Promise<void> {
   const plugin = getPushReplyAuthPlugin();
   if (!plugin) return;
-  await plugin.clearAuth().catch(() => {});
+  await raceWithTimeout(plugin.clearAuth().catch(() => undefined), 2_500, () => undefined);
 }
 
 export const ANDROID_BG_PUSH_ENABLED_KEY = 'imcodes.android_background_push_enabled';
@@ -132,6 +136,7 @@ const androidBgStatusListeners = new Set<(status: AndroidBackgroundPushStatus | 
 // Uses apiFetch which prepends baseUrl and includes Bearer token — relative URLs fail in Capacitor.
 import { apiFetch } from './api.js';
 import { getActiveAccountId } from './biometric-auth-v3.js';
+import { raceWithTimeout } from './util/async-timeout.js';
 import { ACTIVE_TIMELINE_REFRESH_EVENT } from './hooks/useTimeline.js';
 import {
   clearLiveActivityFencedTargets,
@@ -290,8 +295,13 @@ export function normalizeAndroidBgServerUrl(rawUrl: string | null | undefined): 
   }
 }
 
-function enqueueAndroidBgLifecycle<T>(task: () => Promise<T>): Promise<T> {
-  const next = androidBgLifecycleQueue.then(task, task);
+function enqueueAndroidBgLifecycle<T>(task: () => Promise<T>, timeoutMs = 2_500): Promise<T> {
+  const runTask = () => raceWithTimeout(
+    Promise.resolve().then(task),
+    timeoutMs,
+    () => undefined as unknown as T,
+  );
+  const next = androidBgLifecycleQueue.then(runTask, runTask);
   androidBgLifecycleQueue = next.then(() => undefined, () => undefined);
   return next;
 }
@@ -500,19 +510,23 @@ export async function requestAndroidBatteryOptimizationExemption(): Promise<Andr
 
 export async function stopAndroidBackgroundPushOnLogout(): Promise<void> {
   nativePushGeneration += 1;
-  androidBgAuthGeneration += 1;
+  const logoutAndroidGen = ++androidBgAuthGeneration;
   activeAndroidBgAuth = null;
   activeLiveActivityLocaleResync = null;
   pushSupported = false;
-  await removeApnsFcmListeners();
+  await raceWithTimeout(removeApnsFcmListeners().catch(() => undefined), 1_500, () => undefined);
   await clearNativePushReplyAuth();
   await enqueueAndroidBgLifecycle(async () => {
+    if (androidBgAuthGeneration !== logoutAndroidGen) return;
     const plugin = await getBackgroundPushPlugin();
-    if (!plugin) return;
-    await plugin.stop();
-    emitAndroidBgStatus(await plugin.getStatus().catch(() => null));
-  });
-  await waitForInFlightPushRegistrations();
+    if (!plugin || androidBgAuthGeneration !== logoutAndroidGen) return;
+    await raceWithTimeout(plugin.stop().catch(() => undefined), 2_500, () => undefined);
+    if (androidBgAuthGeneration !== logoutAndroidGen) return;
+    const status = await raceWithTimeout(plugin.getStatus().catch(() => null), 1_500, () => null);
+    if (androidBgAuthGeneration !== logoutAndroidGen) return;
+    emitAndroidBgStatus(status);
+  }, 2_500);
+  await waitForInFlightPushRegistrations(2_500);
 }
 
 async function removeApnsFcmListeners(): Promise<void> {
@@ -536,6 +550,8 @@ export async function preparePushNotificationsForAccountSwitch(options?: {
   fromUserId?: string | null;
   fromApiKey?: string | null;
   requireConfirmed?: boolean;
+  pruneUnrecoverable?: boolean;
+  historyCleanupMode?: 'confirmed' | 'best_effort';
 }): Promise<{ ok: boolean; status?: number; error?: string }> {
   const { preparePushNotificationsForAccountSwitch: runSwitchCleanup } = await import('./push-account-switch.js');
   return runSwitchCleanup(options);
@@ -545,11 +561,16 @@ export function setLiveActivitySyncTimeoutMsForTesting(ms: number): void {
   liveActivitySyncTimeoutMs = Math.max(10, ms);
 }
 
+export function getNativePushGeneration(): number {
+  return nativePushGeneration;
+}
+
 export function resetAndroidBackgroundPushStateForTesting(): void {
   pushSupported = false;
   activeAndroidBgAuth = null;
   androidBgAuthGeneration = 0;
   nativePushGeneration = 0;
+  androidBgLifecycleQueue = Promise.resolve();
   apnsFcmListenerHandles = [];
   liveActivityTokenDispose = null;
   activeLiveActivityLocaleResync = null;

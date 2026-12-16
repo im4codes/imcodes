@@ -1762,6 +1762,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // flash the message for the instant LoginPage mounts ahead of /me).
   const [sessionNotStuck, setSessionNotStuck] = useState(false);
   const authMutationGenerationRef = useRef(0);
+  const loginCommitGenerationRef = useRef(0);
   const meProfileSyncRef = useRef<{
     key: string;
     requestId: number;
@@ -1940,6 +1941,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       ? raceWithTimeout(stopAndroidBackgroundPushOnLogout().catch(() => {}), 2_500, () => undefined)
       : Promise.resolve();
     authMutationGenerationRef.current += 1;
+    const clearLoginGen = loginCommitGenerationRef.current;
     clearMeProfileRetryTimer();
     meProfileSyncRef.current = null;
     lastAccountSyncMetaRef.current = null;
@@ -2075,9 +2077,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       // If an invalidated login was already inside a native credential write,
       // let it settle first so this cleanup is guaranteed to be the last writer.
       await Promise.allSettled([...staleAuthAttempts, stopPushPromise]);
+      if (loginCommitGenerationRef.current !== clearLoginGen) {
+        return;
+      }
       if (!options?.preserveCredentials) {
         if (isNative()) {
           await runWithServerAuthStorageLock(options?.credentialServerUrl, async () => {
+            if (loginCommitGenerationRef.current !== clearLoginGen) return;
             await clearStoredAuthForServer(options?.credentialServerUrl, activeAuthUserId, { clearActiveSession: true });
           });
         } else {
@@ -2126,6 +2132,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         if (!attempt.isCurrent()) return;
         const authState: AuthState = { userId: user.id, baseUrl: url };
         authMutationGenerationRef.current += 1;
+        loginCommitGenerationRef.current += 1;
     clearMeProfileRetryTimer();
     meProfileSyncRef.current = null;
     lastAccountSyncMetaRef.current = null;
@@ -2141,8 +2148,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         // apiFetch notifies the global expiry handler before throwing, so the
         // attempt may already be stale here; the URL-scoped deletion is still
         // required and cannot affect a different server selected afterward.
-        if (err instanceof ApiError && err.status === 401) {
-          await runWithServerAuthStorageLock(url, () => clearStoredAuthForServer(url, null, { clearActiveSession: true }));
+        if (err instanceof ApiError && err.status === 401 && attempt.isCurrent()) {
+          await runWithServerAuthStorageLock(url, async () => {
+            if (!attempt.isCurrent()) return;
+            await clearStoredAuthForServer(url, null, { clearActiveSession: true });
+          });
         }
         if (!attempt.isCurrent()) return;
         clearApiKey();
@@ -3705,6 +3715,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               const authState: AuthState = { userId: user.id, baseUrl: url! };
               if (!authRef.current || authRef.current.userId !== user.id || authRef.current.baseUrl !== url) {
                 authMutationGenerationRef.current += 1;
+                loginCommitGenerationRef.current += 1;
     clearMeProfileRetryTimer();
     meProfileSyncRef.current = null;
     lastAccountSyncMetaRef.current = null;
@@ -4090,6 +4101,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const authState: AuthState = { userId: user.id, baseUrl };
       if (!authRef.current || authRef.current.userId !== authState.userId || authRef.current.baseUrl !== authState.baseUrl) {
         authMutationGenerationRef.current += 1;
+        loginCommitGenerationRef.current += 1;
     clearMeProfileRetryTimer();
     meProfileSyncRef.current = null;
     lastAccountSyncMetaRef.current = null;
@@ -14800,6 +14812,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const staleAuthAttempts = [...activeAuthAttemptSettlementsRef.current];
     // User intent to leave is authoritative immediately; clear volatile & UI session state right away.
     resetVolatileSessionState();
+    const logoutLoginGen = loginCommitGenerationRef.current;
     clearApiKey();
     configureExpectedUserId(null);
     setFileRelayUser(null);
@@ -14818,7 +14831,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           activeUserId,
           activeApiKey,
         });
-        if (logoutPrep.failed) {
+        if (logoutPrep.failed && loginCommitGenerationRef.current === logoutLoginGen) {
           setAccountSwitchError(trans('account.switch_error_generic'));
         }
         // Wait for any already-started auth attempt on this server to finish or abort,
@@ -14828,15 +14841,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           for (const item of logoutPrep.pendingItems) {
             await recordPendingPushUnregister(item);
           }
+          if (loginCommitGenerationRef.current !== logoutLoginGen) return;
           await clearStoredAuthForServer(credentialServerUrl, activeUserId, { clearActiveSession: true });
         });
       } else {
         await Promise.allSettled(staleAuthAttempts);
-        try {
-          await apiFetch('/api/auth/logout', { method: 'POST' });
-        } catch { /* ignore — clear local state regardless */ }
+        if (loginCommitGenerationRef.current === logoutLoginGen) {
+          try {
+            await apiFetch('/api/auth/logout', { method: 'POST' });
+          } catch { /* ignore — clear local state regardless */ }
+        }
       }
-      await refreshSavedAccounts();
+      if (loginCommitGenerationRef.current === logoutLoginGen) {
+        await refreshSavedAccounts();
+      }
     } finally {
       releaseCleanupGate();
     }
@@ -14856,6 +14874,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         resetVolatileSessionState();
         configureExpectedUserId(res.user.id);
         setFileRelayUser(res.user.id);
+        loginCommitGenerationRef.current += 1;
         localStorage.setItem('rcc_auth', JSON.stringify(nextAuth));
         setAuth(nextAuth);
         authRef.current = nextAuth;
@@ -14938,6 +14957,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
 
         resetVolatileSessionState();
+        loginCommitGenerationRef.current += 1;
         const nextAuth: AuthState = { userId: me.id, baseUrl: targetServerUrl };
         configureApi(targetServerUrl);
         configureApiKey(creds.apiKey);
@@ -15001,6 +15021,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     lastAccountSyncMetaRef.current = null;
     const staleAuthAttempts = [...activeAuthAttemptSettlementsRef.current];
     resetVolatileSessionState();
+    const signOutLoginGen = loginCommitGenerationRef.current;
     clearApiKey();
     configureExpectedUserId(null);
     setFileRelayUser(null);
@@ -15019,7 +15040,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           activeUserId,
           activeApiKey,
         });
-        if (logoutPrep.failed) {
+        if (logoutPrep.failed && loginCommitGenerationRef.current === signOutLoginGen) {
           setAccountSwitchError(trans('account.switch_error_generic'));
         }
         await Promise.allSettled(staleAuthAttempts);
@@ -15027,14 +15048,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           for (const item of logoutPrep.pendingItems) {
             await recordPendingPushUnregister(item);
           }
+          if (loginCommitGenerationRef.current !== signOutLoginGen) return;
           await clearAllSavedAccounts(targetServerUrl).catch(() => {});
         });
       } else {
         await Promise.allSettled(staleAuthAttempts);
-        await logoutAuthAccount({ all: true }).catch(() => {});
+        if (loginCommitGenerationRef.current === signOutLoginGen) {
+          await logoutAuthAccount({ all: true }).catch(() => {});
+        }
       }
-      setSavedAccounts([]);
-      onRemountAccountRoot?.();
+      if (loginCommitGenerationRef.current === signOutLoginGen) {
+        setSavedAccounts([]);
+        onRemountAccountRoot?.();
+      }
     } finally {
       releaseCleanupGate();
     }
@@ -15078,11 +15104,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       // LoginPage can be unmounted while a native auth Promise is still writing
       // its server-scoped credential. Wait for it, revoke all in-memory route
       // authority, but do not revoke/delete the saved server session.
-      await clearAuthState('change_server', {
+      const clearPromise = clearAuthState('change_server', {
         preserveSharedNavigation: false,
         preserveCredentials: true,
         credentialServerUrl: auth?.baseUrl ?? nativeServerUrl,
       });
+      const expectedLoginGenAfterClear = loginCommitGenerationRef.current;
+      await clearPromise;
+      if (loginCommitGenerationRef.current !== expectedLoginGenAfterClear || authRef.current !== null) {
+        return;
+      }
       try { await clearServerUrl(); } catch { /* ignore */ }
       nativeServerUrlRef.current = null;
       setNativeServerUrl(null);
@@ -17882,6 +17913,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           fromApiKey: isAddAccountSwitch ? prevApiKey : null,
           requireConfirmed: true,
           pruneUnrecoverable: !isAddAccountSwitch,
+          historyCleanupMode: isAddAccountSwitch ? 'confirmed' : 'best_effort',
         });
         if (!isCurrentNativeContext()) return;
         if (!pushTeardown.ok) {
@@ -17901,6 +17933,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
         const nextAuth: AuthState = { userId: me.id, baseUrl: targetServerUrl };
         authMutationGenerationRef.current += 1;
+        loginCommitGenerationRef.current += 1;
     clearMeProfileRetryTimer();
     meProfileSyncRef.current = null;
     lastAccountSyncMetaRef.current = null;
@@ -17959,6 +17992,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const authState: AuthState = { userId, baseUrl: url };
     const nextGeneration = authMutationGenerationRef.current + 1;
     authMutationGenerationRef.current = nextGeneration;
+    loginCommitGenerationRef.current += 1;
     configureApi(url);
     configureExpectedUserId(userId);
     setFileRelayUser(userId);

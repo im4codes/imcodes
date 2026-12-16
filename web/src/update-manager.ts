@@ -20,6 +20,14 @@ import { raceWithTimeout } from './util/async-timeout.js';
 
 const OTA_IPC_TIMEOUT_MS = 2_500;
 const OTA_MANIFEST_TIMEOUT_MS = 10_000;
+const OTA_STARTUP_BUDGET_MS = 6_000;
+
+let resumeListenerMounted = false;
+
+function stepBudgetMs(deadlineAt?: number, stepMax = OTA_IPC_TIMEOUT_MS): number {
+  if (!deadlineAt || deadlineAt <= 0) return stepMax;
+  return Math.max(50, Math.min(stepMax, deadlineAt - Date.now()));
+}
 
 export { OTA_UPDATE_READY_EVENT, type OtaUpdateReadyDetail };
 
@@ -239,44 +247,74 @@ const NEXT_OWNER_SLOT: OwnerStorageSlot = {
   },
 };
 
-async function readOtaOwner(
+type OwnerReadStatus =
+  | { status: 'valid'; owner: ActiveOtaOwner }
+  | { status: 'missing' }
+  | { status: 'unknown' };
+
+async function readOtaOwnerStatus(
   slot: OwnerStorageSlot,
   Preferences: { get: (opts: { key: string }) => Promise<{ value: string | null }> },
-): Promise<ActiveOtaOwner | null> {
+  timeoutMs = OTA_IPC_TIMEOUT_MS,
+): Promise<OwnerReadStatus> {
   try {
-    const { value } = await raceWithTimeout(
+    const res = await raceWithTimeout<{ value: string | null } | typeof OTA_IPC_TIMED_OUT>(
       Preferences.get({ key: slot.key }),
-      OTA_IPC_TIMEOUT_MS,
-      () => ({ value: null }),
+      timeoutMs,
+      () => OTA_IPC_TIMED_OUT,
     );
+    if (res === OTA_IPC_TIMED_OUT) {
+      const mem = slot.getMemory();
+      return mem ? { status: 'valid', owner: mem } : { status: 'unknown' };
+    }
+    const { value } = res;
     if (value === '') {
       slot.setMemory(null);
-      return null;
+      return { status: 'missing' };
     }
     if (typeof value === 'string') {
       const parsed = parseActiveOtaOwner(value);
       if (parsed) {
         slot.setMemory(parsed);
-        return parsed;
+        return { status: 'valid', owner: parsed };
       }
-      return null;
+      return { status: 'missing' };
     }
+    return { status: 'missing' };
   } catch {
-    // Fall back to in-memory owner only on storage failure
+    const mem = slot.getMemory();
+    return mem ? { status: 'valid', owner: mem } : { status: 'unknown' };
   }
-  return slot.getMemory() ?? null;
+}
+
+async function readOtaOwner(
+  slot: OwnerStorageSlot,
+  Preferences: { get: (opts: { key: string }) => Promise<{ value: string | null }> },
+  timeoutMs = OTA_IPC_TIMEOUT_MS,
+): Promise<ActiveOtaOwner | null> {
+  const res = await readOtaOwnerStatus(slot, Preferences, timeoutMs);
+  return res.status === 'valid' ? res.owner : null;
 }
 
 async function writeOtaOwner(
   slot: OwnerStorageSlot,
   owner: ActiveOtaOwner,
   Preferences: { set: (opts: { key: string; value: string }) => Promise<void> },
+  timeoutMs = OTA_IPC_TIMEOUT_MS,
 ): Promise<boolean> {
   try {
-    await Preferences.set({
-      key: slot.key,
-      value: JSON.stringify(owner),
-    });
+    const ok = await raceWithTimeout(
+      Preferences.set({
+        key: slot.key,
+        value: JSON.stringify(owner),
+      }).then(() => true),
+      timeoutMs,
+      () => false,
+    );
+    if (!ok) {
+      console.warn(`[OTA] Timed out persisting ${slot.label} OTA owner`);
+      return false;
+    }
     slot.setMemory(owner);
     return true;
   } catch (err) {
@@ -288,10 +326,15 @@ async function writeOtaOwner(
 async function clearOtaOwner(
   slot: OwnerStorageSlot,
   Preferences: { set: (opts: { key: string; value: string }) => Promise<void> },
+  timeoutMs = OTA_IPC_TIMEOUT_MS,
 ): Promise<void> {
   slot.setMemory(null);
   try {
-    await Preferences.set({ key: slot.key, value: '' });
+    await raceWithTimeout(
+      Preferences.set({ key: slot.key, value: '' }).then(() => undefined),
+      timeoutMs,
+      () => undefined,
+    );
   } catch {
     // Best-effort clear
   }
@@ -354,10 +397,20 @@ function parseBundleProvenance(raw: string | null | undefined): OtaBundleProvena
 async function readBundleProvenanceStatus(
   bundleId: string,
   Preferences: { get: (opts: { key: string }) => Promise<{ value: string | null }> },
-): Promise<{ status: 'missing' } | { status: 'corrupt' } | { status: 'valid'; meta: OtaBundleProvenance }> {
+  timeoutMs = OTA_IPC_TIMEOUT_MS,
+): Promise<{ status: 'missing' } | { status: 'corrupt' } | { status: 'unknown' } | { status: 'valid'; meta: OtaBundleProvenance }> {
   if (!bundleId || bundleId === 'builtin') return { status: 'missing' };
   try {
-    const { value } = await Preferences.get({ key: otaBundleMetaStorageKey(bundleId) });
+    const res = await raceWithTimeout<{ value: string | null } | typeof OTA_IPC_TIMED_OUT>(
+      Preferences.get({ key: otaBundleMetaStorageKey(bundleId) }),
+      timeoutMs,
+      () => OTA_IPC_TIMED_OUT,
+    );
+    if (res === OTA_IPC_TIMED_OUT) {
+      const cached = bundleMetaMemoryCache.get(bundleId);
+      return cached ? { status: 'valid', meta: cached } : { status: 'unknown' };
+    }
+    const { value } = res;
     if (typeof value === 'string' && value.trim().length > 0) {
       const parsed = parseBundleProvenance(value);
       if (parsed) {
@@ -366,11 +419,11 @@ async function readBundleProvenanceStatus(
       }
       return { status: 'corrupt' };
     }
+    return { status: 'missing' };
   } catch {
-    // Fall back to in-memory provenance for this session
+    const cached = bundleMetaMemoryCache.get(bundleId);
+    return cached ? { status: 'valid', meta: cached } : { status: 'unknown' };
   }
-  const cached = bundleMetaMemoryCache.get(bundleId);
-  return cached ? { status: 'valid', meta: cached } : { status: 'missing' };
 }
 
 async function readBundleProvenance(
@@ -650,14 +703,14 @@ type NativeNextState =
 
 const OTA_IPC_TIMED_OUT = Symbol('ota_ipc_timed_out');
 
-async function readNativeNextState(CapacitorUpdater: any): Promise<NativeNextState> {
+async function readNativeNextState(CapacitorUpdater: any, timeoutMs = OTA_IPC_TIMEOUT_MS): Promise<NativeNextState> {
   if (typeof CapacitorUpdater?.getNextBundle !== 'function') {
     return { status: 'unknown' };
   }
   try {
     const next = await raceWithTimeout<any>(
       CapacitorUpdater.getNextBundle(),
-      OTA_IPC_TIMEOUT_MS,
+      timeoutMs,
       () => OTA_IPC_TIMED_OUT,
     );
     if (next === OTA_IPC_TIMED_OUT) {
@@ -679,9 +732,13 @@ function hasPendingNativeOtaBundle(bundleId: string): boolean {
   return Boolean(bundleId && bundleId !== 'builtin');
 }
 
-async function armKillDelayBestEffort(CapacitorUpdater: any): Promise<void> {
+async function armKillDelayBestEffort(CapacitorUpdater: any, timeoutMs = OTA_IPC_TIMEOUT_MS): Promise<void> {
   try {
-    await CapacitorUpdater.setMultiDelay?.({ delayConditions: [{ kind: 'kill' }] });
+    await raceWithTimeout(
+      Promise.resolve(CapacitorUpdater.setMultiDelay?.({ delayConditions: [{ kind: 'kill' }] })).then(() => undefined),
+      timeoutMs,
+      () => undefined,
+    );
   } catch {
     // Keep kill delay guard active so background transitions cannot activate pending bundle
   }
@@ -762,28 +819,30 @@ async function cancelNativePendingNext(
 }
 
 interface ResolvedActiveAttribution {
-  provenanceStatus: 'missing' | 'corrupt' | 'valid';
+  provenanceStatus: 'missing' | 'corrupt' | 'unknown' | 'valid';
   effectiveMeta: OtaBundleProvenance | null;
 }
 
 async function resolveActiveBundleAttribution(
   activeId: string,
   Preferences: { get: (opts: { key: string }) => Promise<{ value: string | null }> },
+  timeoutMs = OTA_IPC_TIMEOUT_MS,
 ): Promise<ResolvedActiveAttribution> {
   if (!activeId || activeId === 'builtin') {
     return { provenanceStatus: 'missing', effectiveMeta: null };
   }
-  const provenance = await readBundleProvenanceStatus(activeId, Preferences);
+  const provenance = await readBundleProvenanceStatus(activeId, Preferences, timeoutMs);
   if (provenance.status === 'corrupt') {
     return { provenanceStatus: 'corrupt', effectiveMeta: null };
   }
   if (provenance.status === 'valid') {
     return { provenanceStatus: 'valid', effectiveMeta: provenance.meta };
   }
-  const activeOwner = await readOtaOwner(ACTIVE_OWNER_SLOT, Preferences);
-  if (activeOwner && activeOwner.bundleId === activeId) {
+  const activeOwnerStatus = await readOtaOwnerStatus(ACTIVE_OWNER_SLOT, Preferences, timeoutMs);
+  if (activeOwnerStatus.status === 'valid' && activeOwnerStatus.owner.bundleId === activeId) {
+    const activeOwner = activeOwnerStatus.owner;
     return {
-      provenanceStatus: 'missing',
+      provenanceStatus: provenance.status === 'unknown' ? 'unknown' : 'missing',
       effectiveMeta: {
         origin: activeOwner.origin,
         edition: activeOwner.edition,
@@ -791,6 +850,9 @@ async function resolveActiveBundleAttribution(
         ...(activeOwner.version > 0 ? { version: activeOwner.version } : {}),
       },
     };
+  }
+  if (provenance.status === 'unknown' || activeOwnerStatus.status === 'unknown') {
+    return { provenanceStatus: 'unknown', effectiveMeta: null };
   }
   return { provenanceStatus: 'missing', effectiveMeta: null };
 }
@@ -1390,20 +1452,39 @@ async function reconcileNativeFailedUpdateRollback(
     get: (opts: { key: string }) => Promise<{ value: string | null }>;
     set: (opts: { key: string; value: string }) => Promise<void>;
   },
-): Promise<void> {
-  if (typeof CapacitorUpdater?.getFailedUpdate !== 'function') return;
-  let failedRes: { bundle?: { id?: string; version?: string } } | null = null;
+  deadlineAt?: number,
+): Promise<{ timedOut: boolean }> {
+  if (typeof CapacitorUpdater?.getFailedUpdate !== 'function') return { timedOut: false };
+  let failedRes: { bundle?: { id?: string; version?: string } } | null | typeof OTA_IPC_TIMED_OUT = null;
   try {
-    failedRes = await CapacitorUpdater.getFailedUpdate();
+    failedRes = await raceWithTimeout<{ bundle?: { id?: string; version?: string } } | null | typeof OTA_IPC_TIMED_OUT>(
+      CapacitorUpdater.getFailedUpdate(),
+      stepBudgetMs(deadlineAt),
+      () => OTA_IPC_TIMED_OUT,
+    );
+    if (failedRes === OTA_IPC_TIMED_OUT) {
+      return { timedOut: true };
+    }
   } catch {
-    return;
+    return { timedOut: false };
   }
   const failedId = typeof failedRes?.bundle?.id === 'string' ? failedRes.bundle.id.trim() : '';
-  if (!failedId || failedId === 'builtin') return;
+  if (!failedId || failedId === 'builtin') return { timedOut: false };
 
-  const provenanceStatus = await readBundleProvenanceStatus(failedId, Preferences);
-  const activeOwner = await readOtaOwner(ACTIVE_OWNER_SLOT, Preferences);
-  const nextOwner = await readOtaOwner(NEXT_OWNER_SLOT, Preferences);
+  const budget = stepBudgetMs(deadlineAt);
+  const provenanceStatus = await readBundleProvenanceStatus(failedId, Preferences, budget);
+  const activeOwnerStatus = await readOtaOwnerStatus(ACTIVE_OWNER_SLOT, Preferences, budget);
+  const nextOwnerStatus = await readOtaOwnerStatus(NEXT_OWNER_SLOT, Preferences, budget);
+  if (
+    provenanceStatus.status === 'unknown'
+    || activeOwnerStatus.status === 'unknown'
+    || nextOwnerStatus.status === 'unknown'
+  ) {
+    // Storage/plugin unavailable: avoid deleting or writing poison under incomplete evidence.
+    return { timedOut: true };
+  }
+  const activeOwner = activeOwnerStatus.status === 'valid' ? activeOwnerStatus.owner : null;
+  const nextOwner = nextOwnerStatus.status === 'valid' ? nextOwnerStatus.owner : null;
 
   if (activeOwner?.bundleId === failedId) {
     await clearOtaOwnerIfBundleMatches(ACTIVE_OWNER_SLOT, failedId, Preferences);
@@ -1418,7 +1499,7 @@ async function reconcileNativeFailedUpdateRollback(
   // Never poison any origin unless verified provenance / matching owner slots
   // mutually agree on (origin, edition, versionSource) and positive version.
   if (provenanceStatus.status === 'corrupt') {
-    return;
+    return { timedOut: false };
   }
 
   interface FailedAttributionRecord {
@@ -1459,21 +1540,21 @@ async function reconcileNativeFailedUpdateRollback(
     });
   }
   if (records.length === 0) {
-    return;
+    return { timedOut: false };
   }
 
   const origins = new Set(records.map((r) => r.origin));
   const editions = new Set(records.map((r) => r.edition));
   const versionSources = new Set(records.map((r) => r.versionSource));
   if (origins.size !== 1 || editions.size !== 1 || versionSources.size !== 1) {
-    return;
+    return { timedOut: false };
   }
 
   const ownerOrigin = records[0].origin;
   const ownerEdition = records[0].edition;
   const ownerVersionSource = records[0].versionSource;
   if (!ownerOrigin || !ownerEdition) {
-    return;
+    return { timedOut: false };
   }
 
   const nativeVersion = parseVersionNumber(
@@ -1481,11 +1562,11 @@ async function reconcileNativeFailedUpdateRollback(
   );
   const recordVersions = new Set(records.map((r) => r.version).filter((v) => v > 0));
   if (recordVersions.size > 1) {
-    return;
+    return { timedOut: false };
   }
   const agreedRecordVersion = recordVersions.size === 1 ? [...recordVersions][0] : 0;
   if (agreedRecordVersion > 0 && nativeVersion > 0 && agreedRecordVersion !== nativeVersion) {
-    return;
+    return { timedOut: false };
   }
 
   const poisonVersion = agreedRecordVersion > 0 ? agreedRecordVersion : nativeVersion;
@@ -1498,34 +1579,41 @@ async function reconcileNativeFailedUpdateRollback(
       version: poisonVersion,
     });
   }
+  return { timedOut: false };
 }
 
-async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean> {
-  if (typeof CapacitorUpdater?.current !== 'function') return true;
+type ReconcileActiveOutcome = 'compatible' | 'incompatible' | 'degraded';
+
+async function reconcileActiveOtaBundle(CapacitorUpdater: any, deadlineAt?: number): Promise<ReconcileActiveOutcome> {
+  if (typeof CapacitorUpdater?.current !== 'function') return 'compatible';
   type CurrentBundleResult = { bundle?: { id?: string; version?: string }; native?: string };
-  let current: CurrentBundleResult | null = null;
+  let current: CurrentBundleResult | null | typeof OTA_IPC_TIMED_OUT = null;
   try {
-    current = await raceWithTimeout<CurrentBundleResult | null>(
+    current = await raceWithTimeout<CurrentBundleResult | null | typeof OTA_IPC_TIMED_OUT>(
       CapacitorUpdater.current() as Promise<CurrentBundleResult | null>,
-      OTA_IPC_TIMEOUT_MS,
-      () => null,
+      stepBudgetMs(deadlineAt),
+      () => OTA_IPC_TIMED_OUT,
     );
-    if (!current) return true;
+    if (current === OTA_IPC_TIMED_OUT) return 'degraded';
+    if (!current) return 'compatible';
   } catch {
-    return true;
+    return 'compatible';
   }
   let preferencesMod: {
     get: (opts: { key: string }) => Promise<{ value: string | null }>;
     set: (opts: { key: string; value: string }) => Promise<void>;
   } | null = null;
+  let degraded = false;
   try {
     preferencesMod = (await import('@capacitor/preferences')).Preferences;
-    await reconcileNativeFailedUpdateRollback(CapacitorUpdater, preferencesMod);
+    const failedOutcome = await reconcileNativeFailedUpdateRollback(CapacitorUpdater, preferencesMod, deadlineAt);
+    if (failedOutcome.timedOut) degraded = true;
   } catch {
     // Best-effort failed rollback reconciliation
   }
   const activeId = typeof current?.bundle?.id === 'string' ? current.bundle.id.trim() : '';
-  const nativeNextState = await readNativeNextState(CapacitorUpdater);
+  const nativeNextState = await readNativeNextState(CapacitorUpdater, stepBudgetMs(deadlineAt));
+  if (nativeNextState.status === 'unknown') degraded = true;
 
   if (!activeId || activeId === 'builtin') {
     isBuiltinActive = activeId === 'builtin';
@@ -1534,26 +1622,27 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
     }
     try {
       const Preferences = preferencesMod ?? (await import('@capacitor/preferences')).Preferences;
-      const nextOwnerAtStart = await readOtaOwner(NEXT_OWNER_SLOT, Preferences);
-      if (nativeNextState.status === 'unknown') {
-        if (nextOwnerAtStart || typeof CapacitorUpdater?.getNextBundle === 'function') {
-          await armKillDelayBestEffort(CapacitorUpdater);
+      const nextOwnerStatus = await readOtaOwnerStatus(NEXT_OWNER_SLOT, Preferences, stepBudgetMs(deadlineAt));
+      if (nextOwnerStatus.status === 'unknown' || nativeNextState.status === 'unknown') {
+        if (nextOwnerStatus.status === 'valid' || typeof CapacitorUpdater?.getNextBundle === 'function') {
+          await armKillDelayBestEffort(CapacitorUpdater, stepBudgetMs(deadlineAt));
         }
-        return true;
+        return 'degraded';
       }
+      const nextOwnerAtStart = nextOwnerStatus.status === 'valid' ? nextOwnerStatus.owner : null;
       if (!hasPendingNativeOtaBundle(nativeNextState.bundleId)) {
         if (nextOwnerAtStart) {
           await clearOtaOwnerIfBundleMatches(NEXT_OWNER_SLOT, nextOwnerAtStart.bundleId, Preferences);
         }
-        return true;
+        return degraded ? 'degraded' : 'compatible';
       }
       const localBuildResult = await readLocalBuildInfoResult();
       const activeBuild = localBuildResult.status === 'valid' ? localBuildResult.info : null;
       const storedBuiltin = readStoredBuiltinBuildInfo();
       const builtinMs = parseBuildTimeMs(storedBuiltin);
       const builtinEdition = normalizeEnterpriseEdition(storedBuiltin?.edition) ?? 'public';
-      const currentOrigin = normalizeServerOrigin((await getServerUrl().catch(() => '')) || '');
-      return await reconcilePendingNextBundleOnColdStart(CapacitorUpdater, Preferences, {
+      const currentOrigin = normalizeServerOrigin((await raceWithTimeout(getServerUrl().catch(() => ''), stepBudgetMs(deadlineAt), () => '')) || '');
+      const promotedOk = await reconcilePendingNextBundleOnColdStart(CapacitorUpdater, Preferences, {
         activeId: activeId || 'builtin',
         isBuiltin: true,
         activeMeta: null,
@@ -1566,18 +1655,24 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
         nativeNextId: nativeNextState.bundleId,
         nextOwner: nextOwnerAtStart,
       });
+      if (!promotedOk) return 'incompatible';
+      return degraded ? 'degraded' : 'compatible';
     } catch {
-      return true;
+      return degraded ? 'degraded' : 'compatible';
     }
   }
   isBuiltinActive = false;
 
   const Preferences = preferencesMod ?? (await import('@capacitor/preferences')).Preferences;
-  const nextOwnerAtStart = await readOtaOwner(NEXT_OWNER_SLOT, Preferences);
+  const nextOwnerStatus = await readOtaOwnerStatus(NEXT_OWNER_SLOT, Preferences, stepBudgetMs(deadlineAt));
+  if (nextOwnerStatus.status === 'unknown') degraded = true;
+  const nextOwnerAtStart = nextOwnerStatus.status === 'valid' ? nextOwnerStatus.owner : null;
   const { provenanceStatus, effectiveMeta: effectiveActiveMeta } = await resolveActiveBundleAttribution(
     activeId,
     Preferences,
+    stepBudgetMs(deadlineAt),
   );
+  if (provenanceStatus === 'unknown') degraded = true;
   const localBuildResult = await readLocalBuildInfoResult();
   const activeBuild = localBuildResult.status === 'valid' ? localBuildResult.info : null;
   const activeMs = parseBuildTimeMs(activeBuild);
@@ -1590,7 +1685,7 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
     : null;
   const activeBuildEdition = parsedActiveBuildEdition?.status === 'valid' ? parsedActiveBuildEdition.edition : null;
   const activeEdition = activeBuildEdition ?? effectiveActiveMeta?.edition ?? compiledEdition;
-  const currentOrigin = normalizeServerOrigin((await getServerUrl().catch(() => '')) || '');
+  const currentOrigin = normalizeServerOrigin((await raceWithTimeout(getServerUrl().catch(() => ''), stepBudgetMs(deadlineAt), () => '')) || '');
   const originMismatched = Boolean(
     effectiveActiveMeta?.origin && currentOrigin && effectiveActiveMeta.origin !== currentOrigin,
   );
@@ -1633,9 +1728,9 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
     if (nextOwnerAtStart && (resetOk || nativeNoNext)) {
       await clearOtaOwnerIfBundleMatches(NEXT_OWNER_SLOT, nextOwnerAtStart.bundleId, Preferences);
     } else if (!resetOk && !nativeNoNext) {
-      await armKillDelayBestEffort(CapacitorUpdater);
+      await armKillDelayBestEffort(CapacitorUpdater, stepBudgetMs(deadlineAt));
     }
-    return false;
+    return 'incompatible';
   }
 
   if (originMismatched && effectiveActiveMeta?.origin) {
@@ -1648,11 +1743,11 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
       Preferences,
       effectiveActiveMeta.versionSource ?? 'ci',
     );
-    const activeOwner = await readOtaOwner(ACTIVE_OWNER_SLOT, Preferences);
+    const activeOwner = await readOtaOwner(ACTIVE_OWNER_SLOT, Preferences, stepBudgetMs(deadlineAt));
     if (activeOwner && (activeOwner.bundleId === activeId || activeOwner.origin === effectiveActiveMeta.origin)) {
       await clearOtaOwnerIfBundleMatches(ACTIVE_OWNER_SLOT, activeOwner.bundleId, Preferences);
     }
-    const latestOrigin = normalizeServerOrigin((await getServerUrl().catch(() => '')) || '');
+    const latestOrigin = normalizeServerOrigin((await raceWithTimeout(getServerUrl().catch(() => ''), stepBudgetMs(deadlineAt), () => '')) || '');
     if (latestOrigin && latestOrigin !== effectiveActiveMeta.origin) {
       if (nextOwnerAtStart && nextOwnerAtStart.origin !== latestOrigin) {
         await clearInstalledOtaVersion(
@@ -1667,10 +1762,10 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
       if (nextOwnerAtStart && (resetOk || nativeNoNext)) {
         await clearOtaOwnerIfBundleMatches(NEXT_OWNER_SLOT, nextOwnerAtStart.bundleId, Preferences);
       } else if (!resetOk && !nativeNoNext) {
-        await armKillDelayBestEffort(CapacitorUpdater);
+        await armKillDelayBestEffort(CapacitorUpdater, stepBudgetMs(deadlineAt));
       }
     }
-    return false;
+    return 'incompatible';
   }
 
   // Active OTA bundle passed compatibility/edition/origin checks.
@@ -1687,10 +1782,14 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
     && confirmedVersion > 0
   ) {
     try {
-      await Preferences.set({
-        key: otaVersionStorageKey(currentOrigin, effectiveActiveMeta.edition, confirmedVersionSource),
-        value: String(confirmedVersion),
-      });
+      await raceWithTimeout(
+        Preferences.set({
+          key: otaVersionStorageKey(currentOrigin, effectiveActiveMeta.edition, confirmedVersionSource),
+          value: String(confirmedVersion),
+        }).then(() => undefined),
+        stepBudgetMs(deadlineAt),
+        () => undefined,
+      );
       await writeOtaOwner(
         ACTIVE_OWNER_SLOT,
         {
@@ -1701,20 +1800,21 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
           bundleId: activeId,
         },
         Preferences,
+        stepBudgetMs(deadlineAt),
       );
     } catch {
       // Best-effort confirmation
     }
   }
 
-  if (nativeNextState.status === 'unknown') {
+  if (nativeNextState.status === 'unknown' || nextOwnerStatus.status === 'unknown') {
     if (nextOwnerAtStart || typeof CapacitorUpdater?.getNextBundle === 'function') {
-      await armKillDelayBestEffort(CapacitorUpdater);
+      await armKillDelayBestEffort(CapacitorUpdater, stepBudgetMs(deadlineAt));
     }
-    return true;
+    return 'degraded';
   }
 
-  return await reconcilePendingNextBundleOnColdStart(CapacitorUpdater, Preferences, {
+  const nextOk = await reconcilePendingNextBundleOnColdStart(CapacitorUpdater, Preferences, {
     activeId,
     isBuiltin: false,
     activeMeta: effectiveActiveMeta,
@@ -1727,6 +1827,8 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
     nativeNextId: nativeNextState.bundleId,
     nextOwner: nextOwnerAtStart,
   });
+  if (!nextOk) return 'incompatible';
+  return degraded ? 'degraded' : 'compatible';
 }
 
 /** Call once on app startup (native only). Sets up resume listener. */
@@ -1735,21 +1837,35 @@ export async function initUpdateManager(): Promise<void> {
   if (initInFlight) return initInFlight;
 
   initInFlight = (async () => {
+    const startupDeadlineAt = Date.now() + OTA_STARTUP_BUDGET_MS;
     const { CapacitorUpdater } = await import('@capgo/capacitor-updater');
-    const compatible = await reconcileActiveOtaBundle(CapacitorUpdater);
-    if (!compatible) return;
+    const outcome = await reconcileActiveOtaBundle(CapacitorUpdater, startupDeadlineAt);
+    if (outcome === 'incompatible') return;
 
-    initialized = true;
-    await CapacitorUpdater.notifyAppReady();
+    const notifyRes = await raceWithTimeout<unknown>(
+      Promise.resolve(CapacitorUpdater.notifyAppReady?.()),
+      Math.max(500, stepBudgetMs(startupDeadlineAt)),
+      () => OTA_IPC_TIMED_OUT,
+    );
 
-    // Cold start: download + stage only (never mid-launch set()); ready event lets UI prompt user
-    checkForUpdate(false).catch(() => {});
+    if (outcome === 'compatible' && notifyRes !== OTA_IPC_TIMED_OUT) {
+      initialized = true;
+      // Cold start: download + stage only (never mid-launch set()); ready event lets UI prompt user
+      checkForUpdate(false).catch(() => {});
+    }
 
-    // Resume: download only, apply on next cold start
-    const { App } = await import('@capacitor/app');
-    App.addListener('appStateChange', ({ isActive }) => {
-      if (isActive) checkForUpdate(false).catch(() => {});
-    });
+    if (!resumeListenerMounted) {
+      resumeListenerMounted = true;
+      const { App } = await import('@capacitor/app');
+      App.addListener('appStateChange', ({ isActive }) => {
+        if (!isActive) return;
+        if (!initialized) {
+          void initUpdateManager();
+          return;
+        }
+        checkForUpdate(false).catch(() => {});
+      });
+    }
   })().finally(() => {
     initInFlight = null;
   });

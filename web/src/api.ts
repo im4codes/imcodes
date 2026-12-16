@@ -1239,7 +1239,67 @@ function waitForPromiseWithSignal<T>(promise: Promise<T>, signal?: AbortSignal |
   });
 }
 
-async function readResponseTextWithSignal(res: Response, signal?: AbortSignal | null): Promise<string> {
+function resolveApiRequestTimeoutMs(
+  path: string,
+  fetchOpts: RequestInit,
+  timeoutMs?: number | false,
+): number {
+  if (timeoutMs === false) return 0;
+  if (typeof timeoutMs === 'number' && timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+    return timeoutMs;
+  }
+  if (isTransferOrLongRunningRequest(path, fetchOpts)) return 0;
+  const cleanRequestPath = (path.split('?')[0] ?? path);
+  const requestMethod = (fetchOpts.method ?? 'GET').toUpperCase();
+  if (requestMethod === 'GET' && (cleanRequestPath === '/api/server' || cleanRequestPath === '/api/machines')) {
+    return SERVER_DISCOVERY_REQUEST_TIMEOUT_MS;
+  }
+  return DEFAULT_API_REQUEST_TIMEOUT_MS;
+}
+
+async function waitWithDeadline<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal | null,
+  deadlineAt?: number,
+  onTimeout?: () => void,
+): Promise<T> {
+  throwIfAborted(signal);
+  if (!deadlineAt || deadlineAt <= 0) {
+    return await waitForPromiseWithSignal(promise, signal);
+  }
+  const remaining = deadlineAt - Date.now();
+  if (remaining <= 0) {
+    onTimeout?.();
+    throwIfAborted(signal);
+    throw new ApiError(0, 'request_timeout');
+  }
+  const waited = waitForPromiseWithSignal(promise, signal);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let timedOut = false;
+  const timeoutPromise = new Promise<T>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      onTimeout?.();
+      reject(signal?.aborted ? (signal.reason ?? new DOMException('This operation was aborted', 'AbortError')) : new ApiError(0, 'request_timeout'));
+    }, remaining);
+  });
+  try {
+    return await Promise.race([waited, timeoutPromise]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    if (timedOut) {
+      waited.catch(() => {});
+      promise.catch(() => {});
+    }
+  }
+}
+
+async function readResponseTextWithSignal(
+  res: Response,
+  signal?: AbortSignal | null,
+  deadlineAt?: number,
+  timeoutAbort?: AbortController | null,
+): Promise<string> {
   throwIfAborted(signal);
   let textPromise: Promise<string>;
   try {
@@ -1247,12 +1307,20 @@ async function readResponseTextWithSignal(res: Response, signal?: AbortSignal | 
   } catch {
     textPromise = Promise.resolve('');
   }
-  const text = await waitForPromiseWithSignal(textPromise, signal);
+  const text = await waitWithDeadline(textPromise, signal, deadlineAt, () => {
+    try { void res.body?.cancel?.().catch(() => {}); } catch { /* ignore */ }
+    timeoutAbort?.abort(new ApiError(0, 'request_timeout'));
+  });
   throwIfAborted(signal);
   return text;
 }
 
-async function readResponseJsonWithSignal<T>(res: Response, signal?: AbortSignal | null): Promise<T> {
+async function readResponseJsonWithSignal<T>(
+  res: Response,
+  signal?: AbortSignal | null,
+  deadlineAt?: number,
+  timeoutAbort?: AbortController | null,
+): Promise<T> {
   throwIfAborted(signal);
   let jsonPromise: Promise<T>;
   try {
@@ -1261,7 +1329,10 @@ async function readResponseJsonWithSignal<T>(res: Response, signal?: AbortSignal
     throwIfAborted(signal);
     throw err;
   }
-  const json = await waitForPromiseWithSignal(jsonPromise, signal);
+  const json = await waitWithDeadline(jsonPromise, signal, deadlineAt, () => {
+    try { void res.body?.cancel?.().catch(() => {}); } catch { /* ignore */ }
+    timeoutAbort?.abort(new ApiError(0, 'request_timeout'));
+  });
   throwIfAborted(signal);
   return json;
 }
@@ -1345,7 +1416,13 @@ function isTransferOrLongRunningRequest(path: string, fetchOpts: RequestInit): b
   return LONG_RUNNING_API_PATH_SEGMENTS.some((seg) => normalized.includes(seg));
 }
 
-async function rawFetch(path: string, opts: ApiRequestInit = {}, baseUrl = _baseUrl, cookieEpoch?: number): Promise<Response> {
+async function rawFetch(
+  path: string,
+  opts: ApiRequestInit = {},
+  baseUrl = _baseUrl,
+  cookieEpoch?: number,
+  deadlineContext?: { deadlineAt?: number; timeoutAbort?: AbortController | null },
+): Promise<Response> {
   const {
     bearerToken,
     expectedUserId: explicitExpectedUserId,
@@ -1402,21 +1479,14 @@ async function rawFetch(path: string, opts: ApiRequestInit = {}, baseUrl = _base
   }
   throwIfAborted(signal);
   assertCookieEpoch(cookieEpoch);
-  const cleanRequestPath = (path.split('?')[0] ?? path);
-  const requestMethod = (fetchOpts.method ?? 'GET').toUpperCase();
-  const resolvedTimeoutMs = timeoutMs === false
-    ? 0
-    : (typeof timeoutMs === 'number' && timeoutMs > 0 && Number.isFinite(timeoutMs))
-      ? timeoutMs
-      : isTransferOrLongRunningRequest(path, fetchOpts)
-        ? 0
-        : (requestMethod === 'GET' && (cleanRequestPath === '/api/server' || cleanRequestPath === '/api/machines'))
-          ? SERVER_DISCOVERY_REQUEST_TIMEOUT_MS
-          : DEFAULT_API_REQUEST_TIMEOUT_MS;
-  // Native / explicit Bearer auth: omit credentials — no cookies needed, and 'include' would
-  // require Access-Control-Allow-Credentials from the server (cross-origin from capacitor://).
-  // Web (cookie auth): include credentials so HttpOnly cookies are sent.
-  // Always forward the caller's exact `signal` unmodified when provided.
+  const resolvedTimeoutMs = deadlineContext?.deadlineAt && deadlineContext.deadlineAt > 0
+    ? Math.max(0, deadlineContext.deadlineAt - Date.now())
+    : resolveApiRequestTimeoutMs(path, fetchOpts, timeoutMs);
+  if (deadlineContext?.deadlineAt && deadlineContext.deadlineAt > 0 && resolvedTimeoutMs <= 0) {
+    throw new ApiError(0, 'request_timeout');
+  }
+  // Always forward the caller's exact `signal` unmodified when provided (do not synthesize one,
+  // because callers/tests distinguish background vs cancellable requests by signal presence).
   const fetchPromise = fetch(`${baseUrl}${path}`, {
     ...fetchOpts,
     headers,
@@ -1432,7 +1502,9 @@ async function rawFetch(path: string, opts: ApiRequestInit = {}, baseUrl = _base
   const timeoutPromise = new Promise<Response>((_resolve, reject) => {
     timeoutTimer = setTimeout(() => {
       timedOut = true;
-      reject(new ApiError(0, 'request_timeout'));
+      const err = new ApiError(0, 'request_timeout');
+      deadlineContext?.timeoutAbort?.abort(err);
+      reject(signal?.aborted ? (signal.reason ?? new DOMException('This operation was aborted', 'AbortError')) : err);
     }, resolvedTimeoutMs);
   });
   try {
@@ -1658,14 +1730,33 @@ async function read401BodyBounded(
   res: Response,
   signal?: AbortSignal | null,
   timeoutMs = CREDENTIAL_VERIFICATION_401_BODY_TIMEOUT_MS,
+  deadlineAt?: number,
+  timeoutAbort?: AbortController | null,
 ): Promise<string | null> {
   throwIfAborted(signal);
+  const hasOverallDeadline = Boolean(deadlineAt && deadlineAt > 0);
+  const remaining = hasOverallDeadline ? Math.max(0, deadlineAt! - Date.now()) : timeoutMs;
+  if (hasOverallDeadline && remaining <= 0) {
+    try { void res.body?.cancel?.().catch(() => {}); } catch { /* ignore */ }
+    timeoutAbort?.abort(new ApiError(0, 'request_timeout'));
+    throw new ApiError(0, 'request_timeout');
+  }
+  const effectiveTimeoutMs = hasOverallDeadline ? Math.min(timeoutMs, remaining) : timeoutMs;
+  const deadlineExpiredFirst = hasOverallDeadline && remaining <= timeoutMs;
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
     return await Promise.race([
-      readResponseTextWithSignal(res, signal),
-      new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), timeoutMs);
+      readResponseTextWithSignal(res, signal, deadlineAt, timeoutAbort),
+      new Promise<null>((resolve, reject) => {
+        timer = setTimeout(() => {
+          if (deadlineExpiredFirst) {
+            try { void res.body?.cancel?.().catch(() => {}); } catch { /* ignore */ }
+            timeoutAbort?.abort(new ApiError(0, 'request_timeout'));
+            reject(signal?.aborted ? (signal.reason ?? new DOMException('This operation was aborted', 'AbortError')) : new ApiError(0, 'request_timeout'));
+            return;
+          }
+          resolve(null);
+        }, effectiveTimeoutMs);
       }),
     ]);
   } finally {
@@ -1721,8 +1812,10 @@ async function throw409ApiError(
   explicitExpectedUserId?: string | null,
   cookieEpoch?: number,
   opts: ApiRequestInit = {},
+  deadlineAt?: number,
+  timeoutAbort?: AbortController | null,
 ): Promise<never> {
-  const body = await readResponseTextWithSignal(res, signal);
+  const body = await readResponseTextWithSignal(res, signal, deadlineAt, timeoutAbort);
   throwIfAborted(signal);
   assertCookieEpoch(cookieEpoch);
   if (isStaleRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, explicitExpectedUserId)) {
@@ -2036,9 +2129,17 @@ async function apiFetchCompanion<T>(
   ) {
     throw new ApiError(401, 'companion_token_unavailable');
   }
+  const totalTimeoutMs = resolveApiRequestTimeoutMs(path, opts, opts.timeoutMs);
+  const deadlineAt = totalTimeoutMs > 0 ? Date.now() + totalTimeoutMs : 0;
+  const timeoutAbort = !opts.signal && deadlineAt > 0 && typeof AbortController !== 'undefined'
+    ? new AbortController()
+    : null;
+  const deadlineCtx = deadlineAt > 0 ? { deadlineAt, timeoutAbort } : undefined;
   const startCompanionEpoch = _companionStateEpoch;
   const startUserEpoch = _companionUserEpochs.get(targetCompanionUserId) ?? 0;
-  const token = await resolveValidCompanionToken(targetCompanionUserId, opts.signal);
+  const token = await waitWithDeadline(resolveValidCompanionToken(targetCompanionUserId, opts.signal), opts.signal, deadlineAt, () => {
+    timeoutAbort?.abort(new ApiError(0, 'request_timeout'));
+  });
   throwIfAborted(opts.signal);
   assertCompanionIdentityEpoch(
     targetCompanionUserId,
@@ -2060,6 +2161,8 @@ async function apiFetchCompanion<T>(
       skipAuthExpired: true,
     },
     startBaseUrl,
+    undefined,
+    deadlineCtx,
   );
   let res = await makeRequest(token);
   throwIfAborted(opts.signal);
@@ -2073,7 +2176,12 @@ async function apiFetchCompanion<T>(
   );
   if (res.status === 401) {
     _companionTokens.delete(targetCompanionUserId);
-    const freshToken = await resolveValidCompanionToken(targetCompanionUserId, opts.signal, { forceRefresh: true });
+    const freshToken = await waitWithDeadline(
+      resolveValidCompanionToken(targetCompanionUserId, opts.signal, { forceRefresh: true }),
+      opts.signal,
+      deadlineAt,
+      () => { timeoutAbort?.abort(new ApiError(0, 'request_timeout')); },
+    );
     throwIfAborted(opts.signal);
     assertCompanionIdentityEpoch(
       targetCompanionUserId,
@@ -2098,7 +2206,7 @@ async function apiFetchCompanion<T>(
     );
   }
   if (!res.ok) {
-    const body = await readResponseTextWithSignal(res, opts.signal);
+    const body = await readResponseTextWithSignal(res, opts.signal, deadlineAt, timeoutAbort);
     assertCompanionIdentityEpoch(
       targetCompanionUserId,
       startBaseUrl,
@@ -2109,7 +2217,7 @@ async function apiFetchCompanion<T>(
     );
     throw new ApiError(res.status, body);
   }
-  const json = await readResponseJsonWithSignal<T>(res, opts.signal);
+  const json = await readResponseJsonWithSignal<T>(res, opts.signal, deadlineAt, timeoutAbort);
   assertCompanionIdentityEpoch(
     targetCompanionUserId,
     startBaseUrl,
@@ -2148,13 +2256,20 @@ async function apiFetchInner<T = unknown>(
     }
   }
 
-  const res = await rawFetch(path, opts, _baseUrl, cookieEpoch);
+  const totalTimeoutMs = resolveApiRequestTimeoutMs(path, opts, opts.timeoutMs);
+  const deadlineAt = totalTimeoutMs > 0 ? Date.now() + totalTimeoutMs : 0;
+  const timeoutAbort = !opts.signal && deadlineAt > 0 && typeof AbortController !== 'undefined'
+    ? new AbortController()
+    : null;
+  const deadlineCtx = deadlineAt > 0 ? { deadlineAt, timeoutAbort } : undefined;
+
+  const res = await rawFetch(path, opts, _baseUrl, cookieEpoch, deadlineCtx);
 
   throwIfAborted(opts.signal);
   assertCookieEpoch(cookieEpoch);
 
   if (res.status === 409) {
-    return await throw409ApiError(res, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId, cookieEpoch, opts);
+    return await throw409ApiError(res, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId, cookieEpoch, opts, deadlineAt, timeoutAbort);
   }
 
   if (res.status === 401) {
@@ -2162,12 +2277,12 @@ async function apiFetchInner<T = unknown>(
       throw new ApiError(409, AUTH_IDENTITY_ERRORS.CHANGED);
     }
     if (opts.skipAuthExpired || isNonSessionAuthPath(path)) {
-      const body = await readResponseTextWithSignal(res, opts.signal);
+      const body = await readResponseTextWithSignal(res, opts.signal, deadlineAt, timeoutAbort);
       assertCookieEpoch(cookieEpoch);
       throw new ApiError(res.status, body);
     }
     if (isCredentialVerification401Path(path)) {
-      const body = await read401BodyBounded(res, opts.signal);
+      const body = await read401BodyBounded(res, opts.signal, CREDENTIAL_VERIFICATION_401_BODY_TIMEOUT_MS, deadlineAt, timeoutAbort);
       assertCookieEpoch(cookieEpoch);
       const errorCode = body === null ? null : parseApiErrorCode(body);
       if (body !== null && errorCode !== null && CREDENTIAL_VERIFICATION_401_ERRORS.has(errorCode)) {
@@ -2177,7 +2292,7 @@ async function apiFetchInner<T = unknown>(
     // Request-scoped bearer token (such as temporary forced password-change handover) must fail
     // closed without mutating global API key state or falling back to cookie refresh.
     if (opts.bearerToken?.trim()) {
-      const body = await readResponseTextWithSignal(res, opts.signal);
+      const body = await readResponseTextWithSignal(res, opts.signal, deadlineAt, timeoutAbort);
       assertCookieEpoch(cookieEpoch);
       throw new ApiError(res.status, body);
     }
@@ -2190,9 +2305,10 @@ async function apiFetchInner<T = unknown>(
       console.warn(`[auth] bearer 401 on ${path} — verifying account before changing login state`);
       let verifyRes: Response;
       try {
-        verifyRes = await rawFetch('/api/auth/user/me', { signal: opts.signal }, _baseUrl, cookieEpoch);
+        verifyRes = await rawFetch('/api/auth/user/me', { signal: opts.signal, ...(totalTimeoutMs === 0 ? { timeoutMs: false } : {}) }, _baseUrl, cookieEpoch, deadlineCtx);
       } catch (err) {
         if (opts.signal?.aborted) throw err;
+        if (err instanceof ApiError && err.status === 0 && err.body === 'request_timeout') throw err;
         assertCookieEpoch(cookieEpoch);
         throw new ApiError(503, 'server_unavailable');
       }
@@ -2200,28 +2316,28 @@ async function apiFetchInner<T = unknown>(
       assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
       if (verifyRes.ok) {
         if (path === '/api/auth/user/me') {
-          const json = await readResponseJsonWithSignal<T>(verifyRes, opts.signal);
+          const json = await readResponseJsonWithSignal<T>(verifyRes, opts.signal, deadlineAt, timeoutAbort);
           assertCookieEpoch(cookieEpoch);
           return json;
         }
-        const retryRes = await rawFetch(path, opts, _baseUrl, cookieEpoch);
+        const retryRes = await rawFetch(path, opts, _baseUrl, cookieEpoch, deadlineCtx);
         throwIfAborted(opts.signal);
         assertCookieEpoch(cookieEpoch);
         if (retryRes.status === 409) {
-          return await throw409ApiError(retryRes, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId, cookieEpoch, opts);
+          return await throw409ApiError(retryRes, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId, cookieEpoch, opts, deadlineAt, timeoutAbort);
         }
         if (!retryRes.ok) {
-          const body = await readResponseTextWithSignal(retryRes, opts.signal);
+          const body = await readResponseTextWithSignal(retryRes, opts.signal, deadlineAt, timeoutAbort);
           assertCookieEpoch(cookieEpoch);
           throw new ApiError(retryRes.status, body);
         }
         assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
-        const json = await readResponseJsonWithSignal<T>(retryRes, opts.signal);
+        const json = await readResponseJsonWithSignal<T>(retryRes, opts.signal, deadlineAt, timeoutAbort);
         assertCookieEpoch(cookieEpoch);
         return json;
       }
       if (verifyRes.status >= 500) {
-        const body = await readResponseTextWithSignal(verifyRes, opts.signal).catch(() => 'server_unavailable');
+        const body = await readResponseTextWithSignal(verifyRes, opts.signal, deadlineAt, timeoutAbort).catch(() => 'server_unavailable');
         assertCookieEpoch(cookieEpoch);
         throw new ApiError(verifyRes.status, body || 'server_unavailable');
       }
@@ -2240,10 +2356,13 @@ async function apiFetchInner<T = unknown>(
       const refreshAttemptPromise = triggerRefreshForFetch(Boolean(internalOpts.heldAuthCookieQueue));
       let ok: boolean;
       try {
-        ok = await waitForPromiseWithSignal(refreshAttemptPromise, opts.signal);
+        ok = await waitWithDeadline(refreshAttemptPromise, opts.signal, deadlineAt, () => {
+          timeoutAbort?.abort(new ApiError(0, 'request_timeout'));
+        });
       } catch (err) {
         if (opts.signal?.aborted) throw err;
         assertCookieEpoch(cookieEpoch);
+        if (err instanceof ApiError && err.status === 0 && err.body === 'request_timeout') throw err;
         if (err instanceof ApiError && err.status === 409) throw err;
         if (err instanceof ApiError && err.status === 503 && err.body === 'auth_cookie_mutex_aborted') throw err;
         // Refresh threw (5xx or network error) — server unavailable, not session expired.
@@ -2255,14 +2374,14 @@ async function apiFetchInner<T = unknown>(
         throw new ApiError(409, _lastRefreshFailure.body || AUTH_IDENTITY_ERRORS.CHANGED);
       }
       if (ok) {
-        const retryRes = await rawFetch(path, opts, _baseUrl, cookieEpoch);
+        const retryRes = await rawFetch(path, opts, _baseUrl, cookieEpoch, deadlineCtx);
         throwIfAborted(opts.signal);
         assertCookieEpoch(cookieEpoch);
         if (retryRes.status === 409) {
-          return await throw409ApiError(retryRes, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId, cookieEpoch, opts);
+          return await throw409ApiError(retryRes, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId, cookieEpoch, opts, deadlineAt, timeoutAbort);
         }
         if (!retryRes.ok) {
-          const body = await readResponseTextWithSignal(retryRes, opts.signal);
+          const body = await readResponseTextWithSignal(retryRes, opts.signal, deadlineAt, timeoutAbort);
           assertCookieEpoch(cookieEpoch);
           throw new ApiError(retryRes.status, body);
         }
@@ -2272,13 +2391,15 @@ async function apiFetchInner<T = unknown>(
         ) {
           assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
         }
-        const json = await readResponseJsonWithSignal<T>(retryRes, opts.signal);
+        const json = await readResponseJsonWithSignal<T>(retryRes, opts.signal, deadlineAt, timeoutAbort);
         assertCookieEpoch(cookieEpoch);
         return json;
       }
       // First attempt failed — wait briefly and retry once (cookies may have been updated)
       if (attempt === 0) {
-        await sleepWithSignal(1000, opts.signal);
+        await waitWithDeadline(sleepWithSignal(1000, opts.signal), opts.signal, deadlineAt, () => {
+          timeoutAbort?.abort(new ApiError(0, 'request_timeout'));
+        });
         assertCookieEpoch(cookieEpoch);
       }
     }
@@ -2294,9 +2415,10 @@ async function apiFetchInner<T = unknown>(
     assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
     let verifyRes: Response;
     try {
-      verifyRes = await rawFetch('/api/auth/user/me', { signal: opts.signal }, _baseUrl, cookieEpoch);
+      verifyRes = await rawFetch('/api/auth/user/me', { signal: opts.signal, ...(totalTimeoutMs === 0 ? { timeoutMs: false } : {}) }, _baseUrl, cookieEpoch, deadlineCtx);
     } catch (err) {
       if (opts.signal?.aborted) throw err;
+      if (err instanceof ApiError && err.status === 0 && err.body === 'request_timeout') throw err;
       assertCookieEpoch(cookieEpoch);
       throw new ApiError(503, 'server_unavailable');
     }
@@ -2306,15 +2428,15 @@ async function apiFetchInner<T = unknown>(
       console.warn(`[auth] refresh failed but /me succeeded — session still valid, retrying original request`);
       _lastRefreshAt = Date.now();
       if (path === '/api/auth/user/me') {
-        const json = await readResponseJsonWithSignal<T>(verifyRes, opts.signal);
+        const json = await readResponseJsonWithSignal<T>(verifyRes, opts.signal, deadlineAt, timeoutAbort);
         assertCookieEpoch(cookieEpoch);
         return json;
       }
-      const retryRes = await rawFetch(path, opts, _baseUrl, cookieEpoch);
+      const retryRes = await rawFetch(path, opts, _baseUrl, cookieEpoch, deadlineCtx);
       throwIfAborted(opts.signal);
       assertCookieEpoch(cookieEpoch);
         if (retryRes.status === 409) {
-          const body = await readResponseTextWithSignal(retryRes, opts.signal);
+          const body = await readResponseTextWithSignal(retryRes, opts.signal, deadlineAt, timeoutAbort);
           throwIfAborted(opts.signal);
           assertCookieEpoch(cookieEpoch);
           if (isStaleRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId)) {
@@ -2326,17 +2448,17 @@ async function apiFetchInner<T = unknown>(
           throw new ApiError(retryRes.status, body);
         }
         if (!retryRes.ok) {
-          const body = await readResponseTextWithSignal(retryRes, opts.signal);
+          const body = await readResponseTextWithSignal(retryRes, opts.signal, deadlineAt, timeoutAbort);
           assertCookieEpoch(cookieEpoch);
           throw new ApiError(retryRes.status, body);
         }
         assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
-        const json = await readResponseJsonWithSignal<T>(retryRes, opts.signal);
+        const json = await readResponseJsonWithSignal<T>(retryRes, opts.signal, deadlineAt, timeoutAbort);
         assertCookieEpoch(cookieEpoch);
         return json;
       }
       if (verifyRes.status >= 500) {
-        const body = await readResponseTextWithSignal(verifyRes, opts.signal).catch(() => 'server_unavailable');
+        const body = await readResponseTextWithSignal(verifyRes, opts.signal, deadlineAt, timeoutAbort).catch(() => 'server_unavailable');
         assertCookieEpoch(cookieEpoch);
         throw new ApiError(verifyRes.status, body || 'server_unavailable');
       }
@@ -2349,7 +2471,7 @@ async function apiFetchInner<T = unknown>(
 
     // CSRF token mismatch (cookie expired) — refresh session to get new CSRF cookie, then retry
     if (res.status === 403) {
-      const body = await readResponseTextWithSignal(res, opts.signal);
+      const body = await readResponseTextWithSignal(res, opts.signal, deadlineAt, timeoutAbort);
       throwIfAborted(opts.signal);
       assertCookieEpoch(cookieEpoch);
       if (isStaleRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId)) {
@@ -2362,33 +2484,36 @@ async function apiFetchInner<T = unknown>(
         }
         const csrfRefreshPromise = triggerRefreshForFetch(Boolean(internalOpts.heldAuthCookieQueue));
         try {
-          const ok = await waitForPromiseWithSignal(csrfRefreshPromise, opts.signal);
+          const ok = await waitWithDeadline(csrfRefreshPromise, opts.signal, deadlineAt, () => {
+            timeoutAbort?.abort(new ApiError(0, 'request_timeout'));
+          });
           throwIfAborted(opts.signal);
           assertCookieEpoch(cookieEpoch);
           if (opts.expectedUserId === undefined) {
             assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
           }
           if (ok) {
-            const retryRes = await rawFetch(path, opts, _baseUrl, cookieEpoch);
+            const retryRes = await rawFetch(path, opts, _baseUrl, cookieEpoch, deadlineCtx);
             throwIfAborted(opts.signal);
             assertCookieEpoch(cookieEpoch);
             if (retryRes.status === 409) {
-              return await throw409ApiError(retryRes, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId, cookieEpoch, opts);
+              return await throw409ApiError(retryRes, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId, cookieEpoch, opts, deadlineAt, timeoutAbort);
             }
             if (!retryRes.ok) {
-              const retryBody = await readResponseTextWithSignal(retryRes, opts.signal);
+              const retryBody = await readResponseTextWithSignal(retryRes, opts.signal, deadlineAt, timeoutAbort);
               assertCookieEpoch(cookieEpoch);
               throw new ApiError(retryRes.status, retryBody);
             }
             if (opts.expectedUserId === undefined) {
               assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
             }
-            const json = await readResponseJsonWithSignal<T>(retryRes, opts.signal);
+            const json = await readResponseJsonWithSignal<T>(retryRes, opts.signal, deadlineAt, timeoutAbort);
             assertCookieEpoch(cookieEpoch);
             return json;
           }
         } catch (err) {
           if (opts.signal?.aborted) throw err;
+          if (err instanceof ApiError && err.status === 0 && err.body === 'request_timeout') throw err;
           assertCookieEpoch(cookieEpoch);
           if (err instanceof ApiError && err.status === 409) throw err;
           if (err instanceof ApiError && err.status === 503 && err.body === 'auth_cookie_mutex_aborted') throw err;
@@ -2414,7 +2539,7 @@ async function apiFetchInner<T = unknown>(
     }
 
   if (!res.ok) {
-    const body = await readResponseTextWithSignal(res, opts.signal);
+    const body = await readResponseTextWithSignal(res, opts.signal, deadlineAt, timeoutAbort);
     assertCookieEpoch(cookieEpoch);
     throw new ApiError(res.status, body);
   }
@@ -2427,7 +2552,7 @@ async function apiFetchInner<T = unknown>(
     assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
   }
 
-  const json = await readResponseJsonWithSignal<T>(res, opts.signal);
+  const json = await readResponseJsonWithSignal<T>(res, opts.signal, deadlineAt, timeoutAbort);
   assertCookieEpoch(cookieEpoch);
   return json;
 }
@@ -2925,18 +3050,20 @@ function createTimeoutSignal(timeoutMs: number): { signal: AbortSignal; clear?: 
 
 async function postNonceExchange(serverUrl: string, nonce: string, timeoutMs: number): Promise<NativeAuthExchangeResponse> {
   const baseUrl = serverUrl.replace(/\/$/, '');
+  const deadlineAt = Date.now() + timeoutMs;
   const { signal, clear } = createTimeoutSignal(timeoutMs);
   try {
     const res = await rawFetch('/api/auth/token-exchange', {
       method: 'POST',
       body: JSON.stringify({ nonce }),
       signal,
-    }, baseUrl);
+      timeoutMs,
+    }, baseUrl, undefined, { deadlineAt });
     if (!res.ok) {
-      const body = await res.text().catch(() => '');
+      const body = await readResponseTextWithSignal(res, signal, deadlineAt).catch(() => '');
       throw new ApiError(res.status, body);
     }
-    return res.json() as Promise<NativeAuthExchangeResponse>;
+    return await readResponseJsonWithSignal<NativeAuthExchangeResponse>(res, signal, deadlineAt);
   } finally {
     clear?.();
   }

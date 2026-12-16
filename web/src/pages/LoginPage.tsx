@@ -1041,12 +1041,12 @@ export function LoginPage({
   };
 
   const handlePasswordLogin = async () => {
-    const rawUsername = username || usernameInputRef.current?.value || '';
+    const rawUsername = usernameInputRef.current ? usernameInputRef.current.value : username;
     const trimmedUsername = rawUsername.trim();
-    const resolvedPassword = password || passwordInputRef.current?.value || '';
-    if (!trimmedUsername || !resolvedPassword) return;
+    const resolvedPassword = passwordInputRef.current ? passwordInputRef.current.value : password;
     if (username !== rawUsername) setUsername(rawUsername);
     if (password !== resolvedPassword) setPassword(resolvedPassword);
+    if (!trimmedUsername || !resolvedPassword) return;
     const attempt = startAuthAttempt();
     if (!attempt) return;
     setLoading(true);

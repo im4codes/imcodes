@@ -5,6 +5,7 @@ import {
   AUTH_KEY_V2_PREFIX,
   normalizeCredentialServerUrl,
   readStoredValue,
+  readStoredValueWithStatus,
   removeStoredValue,
   scopedCredentialKey,
   writeStoredValue,
@@ -35,13 +36,15 @@ const AUTH_SCOPE_MIGRATION_COMPLETE = 'deck_auth_scope_migration_complete_v1';
  * owner marker makes a crash between the two scoped writes resumable.
  */
 export async function initializeServerScopedAuth(serverUrl?: string | null): Promise<void> {
-  if (await readStoredValue(AUTH_SCOPE_MIGRATION_COMPLETE)) return;
+  const completeRes = await readStoredValueWithStatus(AUTH_SCOPE_MIGRATION_COMPLETE);
+  if (completeRes.status === 'unavailable' || completeRes.value) return;
 
-  const recordedOwner = normalizeCredentialServerUrl(
-    await readStoredValue(AUTH_SCOPE_MIGRATION_OWNER),
-  );
+  const ownerRes = await readStoredValueWithStatus(AUTH_SCOPE_MIGRATION_OWNER);
+  if (ownerRes.status === 'unavailable') return;
+  const recordedOwner = normalizeCredentialServerUrl(ownerRes.value);
   const selectedOwner = recordedOwner ?? normalizeCredentialServerUrl(serverUrl);
   if (!selectedOwner) {
+    // Only discard legacy global slots when migration keys were genuinely readable.
     await removeStoredValue(AUTH_KEY);
     await removeStoredValue(AUTH_KEY_ID);
     await writeStoredValue(AUTH_SCOPE_MIGRATION_COMPLETE, '1');
@@ -56,12 +59,17 @@ export async function initializeServerScopedAuth(serverUrl?: string | null): Pro
   const scopedKeyId = scopedCredentialKey(AUTH_KEY_ID_V2_PREFIX, selectedOwner)!;
   // Keep native Preferences reads serialized. Some bridge implementations
   // multiplex calls through one callback channel during cold startup.
-  const legacyAuthKey = await readStoredValue(AUTH_KEY);
-  const legacyKeyId = await readStoredValue(AUTH_KEY_ID);
-  const existingAuthKey = await readStoredValue(scopedAuthKey);
-  const existingKeyId = await readStoredValue(scopedKeyId);
-  if (!existingAuthKey && legacyAuthKey) await writeStoredValue(scopedAuthKey, legacyAuthKey);
-  if (!existingKeyId && legacyKeyId) await writeStoredValue(scopedKeyId, legacyKeyId);
+  const legacyAuthRes = await readStoredValueWithStatus(AUTH_KEY);
+  if (legacyAuthRes.status === 'unavailable') return;
+  const legacyKeyIdRes = await readStoredValueWithStatus(AUTH_KEY_ID);
+  if (legacyKeyIdRes.status === 'unavailable') return;
+  const existingAuthRes = await readStoredValueWithStatus(scopedAuthKey);
+  if (existingAuthRes.status === 'unavailable') return;
+  const existingKeyIdRes = await readStoredValueWithStatus(scopedKeyId);
+  if (existingKeyIdRes.status === 'unavailable') return;
+
+  if (!existingAuthRes.value && legacyAuthRes.value) await writeStoredValue(scopedAuthKey, legacyAuthRes.value);
+  if (!existingKeyIdRes.value && legacyKeyIdRes.value) await writeStoredValue(scopedKeyId, legacyKeyIdRes.value);
   await removeStoredValue(AUTH_KEY);
   await removeStoredValue(AUTH_KEY_ID);
   await writeStoredValue(AUTH_SCOPE_MIGRATION_COMPLETE, '1');
