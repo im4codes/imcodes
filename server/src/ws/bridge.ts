@@ -2532,6 +2532,8 @@ const PRESENCE_LEASE_TTL_MS = 90_000;
  * keeping durable PG status < 10m healthCheckCron timeout and healing any DB drift.
  */
 const COMPAT_HEARTBEAT_DB_WRITE_INTERVAL_MS = 5 * 60_000;
+/** Bounded ACK wait for an unacknowledged manual worker refresh before stale tracking clears. */
+const WORKER_REFRESH_PENDING_ACK_TIMEOUT_MS = 30_000;
 /** Long fallback interval for cross-pod capability sync checks on heartbeat when no operations are active. */
 const CAPABILITY_HEARTBEAT_FALLBACK_INTERVAL_MS = 60_000;
 /** Cache controlled-node hostId resolution within a connection generation before periodic fallback recheck. */
@@ -3773,6 +3775,7 @@ export class WsBridge {
   private autoWorkerRefreshInFlight: {
     attemptId: string;
     generation: number;
+    seq: number;
     targetKey: string;
     targetVersion: string;
     started: boolean;
@@ -3782,11 +3785,18 @@ export class WsBridge {
   private autoWorkerRefreshLastFailedTargetKey: string | null = null;
   private autoWorkerRefreshConflictTargetKey: string | null = null;
   private autoWorkerRefreshNonConvergedStatusAttemptId: string | null = null;
+  private autoWorkerRefreshPendingTargetKey: string | null = null;
   private autoWorkerRefreshConvergedTargetKey: string | null = null;
-  private pendingManualWorkerRefreshCount = 0;
-  private pendingManualWorkerRefreshGeneration: number | null = null;
-  private activeManualWorkerRefreshAttemptIds = new Set<string>();
-  private activeManualWorkerRefreshGeneration: number | null = null;
+  private nextWorkerRefreshDispatchSeq = 1;
+  private manualWorkerRefreshRequests = new Map<string, {
+    attemptId: string;
+    generation: number;
+    seq: number;
+    sentAt: number;
+    started: boolean;
+    edgeMatchedAttemptId: boolean;
+    legacyEdgeAttemptId: string | null;
+  }>();
   private activeExternalWorkerRefreshAttemptIds = new Set<string>();
   private activeExternalWorkerRefreshGeneration: number | null = null;
   private browserSockets = new Set<WebSocket>();
@@ -8348,15 +8358,13 @@ export class WsBridge {
         this.controlledNodeCapabilities = new Set(validatedControlledCapabilities);
         this.clearAutoWorkerRefreshRetryTimer();
         this.autoWorkerRefreshInFlight = null;
-        this.pendingManualWorkerRefreshCount = 0;
-        this.pendingManualWorkerRefreshGeneration = null;
-        this.activeManualWorkerRefreshAttemptIds.clear();
-        this.activeManualWorkerRefreshGeneration = null;
+        this.manualWorkerRefreshRequests.clear();
         this.activeExternalWorkerRefreshAttemptIds.clear();
         this.activeExternalWorkerRefreshGeneration = null;
         this.autoWorkerRefreshLastFailedTargetKey = null;
         this.autoWorkerRefreshConflictTargetKey = null;
         this.autoWorkerRefreshNonConvergedStatusAttemptId = null;
+        this.autoWorkerRefreshPendingTargetKey = null;
         this.autoWorkerRefreshDeferredForBusy = false;
         this.autoWorkerRefreshConvergedTargetKey = null;
         this.controlledNodeWorkerArtifactAvailable = false;
@@ -9731,14 +9739,12 @@ export class WsBridge {
         this.controlledNodeWorkerTargetCheckedAt = 0;
         this.autoWorkerRefreshDeferredForBusy = false;
         this.autoWorkerRefreshInFlight = null;
-        this.pendingManualWorkerRefreshCount = 0;
-        this.pendingManualWorkerRefreshGeneration = null;
-        this.activeManualWorkerRefreshAttemptIds.clear();
-        this.activeManualWorkerRefreshGeneration = null;
+        this.manualWorkerRefreshRequests.clear();
         this.activeExternalWorkerRefreshAttemptIds.clear();
         this.activeExternalWorkerRefreshGeneration = null;
         this.autoWorkerRefreshConflictTargetKey = null;
         this.autoWorkerRefreshNonConvergedStatusAttemptId = null;
+        this.autoWorkerRefreshPendingTargetKey = null;
         this.autoWorkerRefreshConvergedTargetKey = null;
         this.controlledNodeTransitionConfirmedSync = null;
         this.controlledNodeTransitionDbWritePendingGeneration = null;
@@ -18744,19 +18750,25 @@ export class WsBridge {
     if (this.daemonGeneration !== expectedGeneration) return 'generation_changed';
     if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED
       || !supportsControlledNodeWorkerRefresh([...this.controlledNodeCapabilities])) return 'offline';
-    const attemptId = options?.attemptId;
+    const isAuto = options?.source === 'auto';
+    const attemptId = options?.attemptId ?? `wr_${isAuto ? 'auto' : 'man'}_${randomUUID().replace(/-/g, '')}`;
     const payload: Record<string, unknown> = {
       type: CONTROLLED_NODE_WORKER_REFRESH_MSG.REQUEST,
-      ...(attemptId ? { attemptId } : {}),
+      attemptId,
     };
     try {
       this.daemonWs.send(JSON.stringify(payload));
-      if (options?.source !== 'auto') {
-        if (this.pendingManualWorkerRefreshGeneration !== expectedGeneration) {
-          this.pendingManualWorkerRefreshCount = 0;
-          this.pendingManualWorkerRefreshGeneration = expectedGeneration;
-        }
-        this.pendingManualWorkerRefreshCount += 1;
+      if (!isAuto) {
+        this.pruneStaleManualWorkerRefreshRequests();
+        this.manualWorkerRefreshRequests.set(attemptId, {
+          attemptId,
+          generation: expectedGeneration,
+          seq: this.nextWorkerRefreshDispatchSeq++,
+          sentAt: Date.now(),
+          started: false,
+          edgeMatchedAttemptId: false,
+          legacyEdgeAttemptId: null,
+        });
       }
       return 'sent';
     } catch (err) {
@@ -18765,13 +18777,22 @@ export class WsBridge {
     }
   }
 
-  private hasInFlightControlledNodeWorkerRefresh(): boolean {
-    if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED) return false;
-    if (this.autoWorkerRefreshInFlight?.generation === this.daemonGeneration) return true;
-    if (this.activeManualWorkerRefreshGeneration === this.daemonGeneration
-      && this.activeManualWorkerRefreshAttemptIds.size > 0) {
-      return true;
+  private pruneStaleManualWorkerRefreshRequests(now = Date.now()): void {
+    for (const [key, entry] of this.manualWorkerRefreshRequests) {
+      if (
+        entry.generation !== this.daemonGeneration
+        || (!entry.started && now - entry.sentAt >= WORKER_REFRESH_PENDING_ACK_TIMEOUT_MS)
+      ) {
+        this.manualWorkerRefreshRequests.delete(key);
+      }
     }
+  }
+
+  private hasInFlightControlledNodeWorkerRefresh(now = Date.now()): boolean {
+    if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED) return false;
+    this.pruneStaleManualWorkerRefreshRequests(now);
+    if (this.autoWorkerRefreshInFlight?.generation === this.daemonGeneration) return true;
+    if (this.manualWorkerRefreshRequests.size > 0) return true;
     if (this.activeExternalWorkerRefreshGeneration === this.daemonGeneration
       && this.activeExternalWorkerRefreshAttemptIds.size > 0) {
       return true;
@@ -18904,6 +18925,11 @@ export class WsBridge {
       this.autoWorkerRefreshConvergedTargetKey = null;
       this.autoWorkerRefreshDeferredForBusy = false;
       this.autoWorkerRefreshConflictTargetKey = null;
+      if (nextKey !== null && this.hasInFlightControlledNodeWorkerRefresh(now)) {
+        this.autoWorkerRefreshPendingTargetKey = nextKey;
+      } else {
+        this.autoWorkerRefreshPendingTargetKey = null;
+      }
       this.clearAutoWorkerRefreshRetryTimer();
     }
     // Preserve failure backoff across disconnect/reconnect for the same target; only reset when the target actually changes.
@@ -18920,18 +18946,11 @@ export class WsBridge {
 
   private classifyControlledNodeWorkerRefreshStatus(
     status: ControlledNodeWorkerRefreshStatusMessage,
-  ): 'auto' | 'manual' | 'external' {
+  ): { owner: 'auto' } | { owner: 'manual'; manualKey: string } | { owner: 'external' } {
     const gen = this.daemonGeneration;
-    if (this.pendingManualWorkerRefreshGeneration !== gen) {
-      this.pendingManualWorkerRefreshCount = 0;
-      this.pendingManualWorkerRefreshGeneration = gen;
-    }
+    this.pruneStaleManualWorkerRefreshRequests();
     if (this.autoWorkerRefreshInFlight && this.autoWorkerRefreshInFlight.generation !== gen) {
       this.autoWorkerRefreshInFlight = null;
-    }
-    if (this.activeManualWorkerRefreshGeneration !== gen) {
-      this.activeManualWorkerRefreshAttemptIds.clear();
-      this.activeManualWorkerRefreshGeneration = gen;
     }
     if (this.activeExternalWorkerRefreshGeneration !== gen) {
       this.activeExternalWorkerRefreshAttemptIds.clear();
@@ -18943,35 +18962,67 @@ export class WsBridge {
       if (auto.attemptId === status.attemptId) {
         auto.edgeMatchedAttemptId = true;
       }
-      return 'auto';
+      return { owner: 'auto' };
     }
-    if (this.activeManualWorkerRefreshAttemptIds.has(status.attemptId)) {
-      return 'manual';
+    for (const [key, entry] of this.manualWorkerRefreshRequests) {
+      if (entry.attemptId === status.attemptId || entry.legacyEdgeAttemptId === status.attemptId) {
+        if (entry.attemptId === status.attemptId) {
+          entry.edgeMatchedAttemptId = true;
+        }
+        return { owner: 'manual', manualKey: key };
+      }
     }
     if (this.activeExternalWorkerRefreshAttemptIds.has(status.attemptId)) {
-      return 'external';
+      return { owner: 'external' };
     }
     if (
       status.phase === CONTROLLED_NODE_WORKER_REFRESH_PHASE.DEFERRED
       && status.reason === 'refresh_in_progress'
-      && this.pendingManualWorkerRefreshCount > 0
     ) {
-      this.pendingManualWorkerRefreshCount -= 1;
-      return 'manual';
+      let oldestUnmatchedManual: typeof this.manualWorkerRefreshRequests extends Map<string, infer V> ? V | null : never = null;
+      for (const entry of this.manualWorkerRefreshRequests.values()) {
+        if (!entry.started && !entry.edgeMatchedAttemptId && entry.legacyEdgeAttemptId === null) {
+          if (!oldestUnmatchedManual || entry.seq < oldestUnmatchedManual.seq) {
+            oldestUnmatchedManual = entry;
+          }
+        }
+      }
+      if (oldestUnmatchedManual) {
+        oldestUnmatchedManual.legacyEdgeAttemptId = status.attemptId;
+        return { owner: 'manual', manualKey: oldestUnmatchedManual.attemptId };
+      }
     }
+
+    // Legacy edge compatibility: assign unknown attemptId to the earliest un-matched request on this generation.
+    let earliestSeq = Number.POSITIVE_INFINITY;
+    let earliestKind: 'auto' | 'manual' | null = null;
+    let earliestManualKey: string | null = null;
     if (auto && !auto.edgeMatchedAttemptId && auto.legacyEdgeAttemptId === null) {
+      earliestSeq = auto.seq;
+      earliestKind = 'auto';
+    }
+    for (const [key, entry] of this.manualWorkerRefreshRequests) {
+      if (!entry.edgeMatchedAttemptId && entry.legacyEdgeAttemptId === null && entry.seq < earliestSeq) {
+        earliestSeq = entry.seq;
+        earliestKind = 'manual';
+        earliestManualKey = key;
+      }
+    }
+    if (earliestKind === 'auto' && auto) {
       auto.legacyEdgeAttemptId = status.attemptId;
-      return 'auto';
+      return { owner: 'auto' };
     }
-    if (this.pendingManualWorkerRefreshCount > 0) {
-      this.pendingManualWorkerRefreshCount -= 1;
-      return 'manual';
+    if (earliestKind === 'manual' && earliestManualKey) {
+      const entry = this.manualWorkerRefreshRequests.get(earliestManualKey);
+      if (entry) entry.legacyEdgeAttemptId = status.attemptId;
+      return { owner: 'manual', manualKey: earliestManualKey };
     }
-    return 'external';
+    return { owner: 'external' };
   }
 
   private handleControlledNodeWorkerRefreshStatus(status: ControlledNodeWorkerRefreshStatusMessage): void {
-    const owner = this.classifyControlledNodeWorkerRefreshStatus(status);
+    const classified = this.classifyControlledNodeWorkerRefreshStatus(status);
+    const owner = classified.owner;
     const autoSnapshot = owner === 'auto' && this.autoWorkerRefreshInFlight
       ? { ...this.autoWorkerRefreshInFlight }
       : null;
@@ -18985,9 +19036,9 @@ export class WsBridge {
       if (owner === 'auto' && this.autoWorkerRefreshInFlight) {
         this.autoWorkerRefreshInFlight.started = true;
         this.clearAutoWorkerRefreshRetryTimer();
-      } else if (owner === 'manual') {
-        this.activeManualWorkerRefreshGeneration = this.daemonGeneration;
-        this.activeManualWorkerRefreshAttemptIds.add(status.attemptId);
+      } else if (classified.owner === 'manual') {
+        const entry = this.manualWorkerRefreshRequests.get(classified.manualKey);
+        if (entry) entry.started = true;
       } else {
         this.activeExternalWorkerRefreshGeneration = this.daemonGeneration;
         this.activeExternalWorkerRefreshAttemptIds.add(status.attemptId);
@@ -18997,8 +19048,8 @@ export class WsBridge {
 
     if (owner === 'auto') {
       this.autoWorkerRefreshInFlight = null;
-    } else if (owner === 'manual') {
-      this.activeManualWorkerRefreshAttemptIds.delete(status.attemptId);
+    } else if (classified.owner === 'manual') {
+      this.manualWorkerRefreshRequests.delete(classified.manualKey);
     } else {
       this.activeExternalWorkerRefreshAttemptIds.delete(status.attemptId);
     }
@@ -19067,6 +19118,7 @@ export class WsBridge {
         this.autoWorkerRefreshConflictTargetKey = null;
         this.autoWorkerRefreshLastFailedTargetKey = null;
         this.autoWorkerRefreshNonConvergedStatusAttemptId = null;
+        this.autoWorkerRefreshPendingTargetKey = null;
         this.resetAutoWorkerRefreshAttempts(targetKey);
         this.autoWorkerRefreshDeferredForBusy = false;
         this.clearAutoWorkerRefreshRetryTimer();
@@ -19079,9 +19131,17 @@ export class WsBridge {
       if (this.hasInFlightControlledNodeWorkerRefresh()) return;
 
       const targetSwitched = Boolean(inFlightTargetKey && targetKey && inFlightTargetKey !== targetKey);
-      if (targetSwitched && targetKey && this.authPromise === null) {
+      const pendingCatchup = Boolean(targetKey && this.autoWorkerRefreshPendingTargetKey === targetKey);
+      if (pendingCatchup) {
+        this.autoWorkerRefreshPendingTargetKey = null;
+      }
+      if (
+        (targetSwitched || pendingCatchup || (owner !== 'auto' && this.autoWorkerRefreshAttempts === 0))
+        && targetKey
+        && this.authPromise === null
+      ) {
         this.maybeAutoRefreshControlledNodeRemoteDesktopWorker();
-      } else if (owner === 'auto' && targetKey && this.authPromise === null) {
+      } else if (targetKey && this.authPromise === null) {
         // Same-target receipt did not match or contradicted disk telemetry: back off instead of tight-looping.
         this.autoWorkerRefreshConflictTargetKey = targetKey;
         if (this.autoWorkerRefreshAttemptTargetKey !== targetKey) {
@@ -19105,13 +19165,15 @@ export class WsBridge {
           this.autoWorkerRefreshAttempts -= 1;
         }
         this.autoWorkerRefreshDeferredForBusy = true;
+      } else if (targetKey && this.autoWorkerRefreshPendingTargetKey === targetKey) {
+        this.autoWorkerRefreshDeferredForBusy = true;
       }
       flushPendingDaemonUpgradeFirst();
       if (
-        owner === 'auto'
-        && !this.hasInFlightControlledNodeWorkerRefresh()
+        !this.hasInFlightControlledNodeWorkerRefresh()
         && !this.hasActiveRemoteDesktopSessions()
         && !this.isControlledNodeDaemonUpgradePendingOrActive()
+        && (owner === 'auto' || (targetKey && this.autoWorkerRefreshPendingTargetKey === targetKey))
       ) {
         this.scheduleAutoWorkerRefreshRetry(DAEMON_UPGRADE_IDLE_EDGE_MIN_INTERVAL_MS);
       }
@@ -19122,6 +19184,9 @@ export class WsBridge {
     flushPendingDaemonUpgradeFirst();
     if (owner !== 'auto') {
       if (!this.hasInFlightControlledNodeWorkerRefresh() && targetKey && this.authPromise === null) {
+        if (this.autoWorkerRefreshPendingTargetKey === targetKey) {
+          this.autoWorkerRefreshPendingTargetKey = null;
+        }
         this.maybeAutoRefreshControlledNodeRemoteDesktopWorker();
       }
       return;
@@ -19131,6 +19196,9 @@ export class WsBridge {
     this.autoWorkerRefreshLastFailedTargetKey = failedTargetKey;
     if (failedTargetKey && targetKey && failedTargetKey !== targetKey) {
       // Target A failed after target B was published; do not penalize B with A's failure backoff.
+      if (this.autoWorkerRefreshPendingTargetKey === targetKey) {
+        this.autoWorkerRefreshPendingTargetKey = null;
+      }
       if (this.autoWorkerRefreshAttemptTargetKey !== targetKey) {
         this.resetAutoWorkerRefreshAttempts(targetKey);
       }
@@ -19159,7 +19227,6 @@ export class WsBridge {
     if (!supportsControlledNodeWorkerRefresh([...this.controlledNodeCapabilities])) {
       return false;
     }
-    if (this.isControlledNodeDaemonUpgradePendingOrActive()) return false;
     if (
       !this.controlledNodeWorkerArtifactAvailable
       || !this.controlledNodeWorkerTargetVersion
@@ -19177,16 +19244,30 @@ export class WsBridge {
       this.clearAutoWorkerRefreshRetryTimer();
       this.autoWorkerRefreshDeferredForBusy = false;
       this.autoWorkerRefreshConflictTargetKey = null;
+      this.autoWorkerRefreshPendingTargetKey = null;
       this.resetAutoWorkerRefreshAttempts(targetKey);
+      return false;
+    }
+
+    if (this.isControlledNodeDaemonUpgradePendingOrActive()) {
+      this.autoWorkerRefreshPendingTargetKey = targetKey;
       return false;
     }
 
     if (this.hasActiveRemoteDesktopSessions()) {
       this.autoWorkerRefreshDeferredForBusy = true;
+      this.autoWorkerRefreshPendingTargetKey = targetKey;
       return false;
     }
 
-    if (this.hasInFlightControlledNodeWorkerRefresh()) return false;
+    if (this.hasInFlightControlledNodeWorkerRefresh(now)) {
+      this.autoWorkerRefreshPendingTargetKey = targetKey;
+      return false;
+    }
+
+    if (this.autoWorkerRefreshPendingTargetKey === targetKey) {
+      this.autoWorkerRefreshPendingTargetKey = null;
+    }
 
     if (this.autoWorkerRefreshAttemptTargetKey !== targetKey) {
       this.resetAutoWorkerRefreshAttempts(targetKey);
@@ -19225,7 +19306,7 @@ export class WsBridge {
       }
     }
 
-    const attemptId = `wr_${randomUUID().replace(/-/g, '')}`;
+    const attemptId = `wr_auto_${randomUUID().replace(/-/g, '')}`;
     const delivery = this.tryRefreshControlledNodeRemoteDesktopWorker(this.daemonGeneration, {
       source: 'auto',
       attemptId,
@@ -19239,6 +19320,7 @@ export class WsBridge {
     this.autoWorkerRefreshInFlight = {
       attemptId,
       generation: this.daemonGeneration,
+      seq: this.nextWorkerRefreshDispatchSeq++,
       targetKey,
       targetVersion,
       started: false,

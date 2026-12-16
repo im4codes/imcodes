@@ -1156,4 +1156,126 @@ describe('WsBridge automatic remote-desktop worker synchronization', () => {
     expect(ws.sentMessages().some((m) => m.type === 'daemon.upgrade')).toBe(true);
     expect(ws.refreshRequestCount()).toBe(1);
   });
+
+  it('catches up newly published target B when manual or external refresh for A is already in flight on a telemetry-less edge', async () => {
+    const dir = makeTempDir();
+    const targetA = writeLinuxWorker(dir, '2026.12.50-dev.1', '-a');
+    process.env.IMCODES_NODE_EXE_DIR = dir;
+    process.env.APP_VERSION = '2026.12.1-dev.1';
+    delete process.env.IMCODES_DISABLE_AUTO_UPGRADE;
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const serverId = 'auto-worker-manual-in-flight-switch-b';
+    const { bridge, ws } = await connectAndWaitAuth(serverId, makeControlledDb());
+
+    // Launch manual refresh A BEFORE auth stagger fires (old telemetry-less node).
+    const gen = (bridge as unknown as { daemonGeneration: number }).daemonGeneration;
+    expect(bridge.tryRefreshControlledNodeRemoteDesktopWorker(gen)).toBe('sent');
+    expect(ws.refreshRequestCount()).toBe(1);
+    const manReq = ws.sentMessages().find((m) => m.type === CONTROLLED_NODE_WORKER_REFRESH_MSG.REQUEST)!;
+    expect(typeof manReq.attemptId).toBe('string');
+
+    ws.emit('message', Buffer.from(JSON.stringify({
+      type: DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS,
+      attemptId: manReq.attemptId,
+      phase: CONTROLLED_NODE_WORKER_REFRESH_PHASE.STARTED,
+      recordedAt: Date.now(),
+    })));
+    await flushMicrotasks();
+
+    // Publish target B (same version string, different SHA) while manual A is in flight!
+    const targetB = writeLinuxWorker(dir, '2026.12.50-dev.1', '-b');
+    await vi.advanceTimersByTimeAsync(CONTROLLED_NODE_WORKER_TARGET_CHECK_INTERVAL_MS + 50);
+    ws.emit('message', Buffer.from(JSON.stringify({ type: 'heartbeat', daemonVersion: '2026.12.1-dev.1' })));
+    await waitForReal(() => (bridge as unknown as { controlledNodeWorkerTargetSha256: string | null }).controlledNodeWorkerTargetSha256 === targetB.sha256);
+    expect(ws.refreshRequestCount()).toBe(1);
+
+    // Manual A finishes SUCCEEDED with targetA.sha256 -> MUST NOT mark B converged; immediately triggers auto B!
+    ws.emit('message', Buffer.from(JSON.stringify({
+      type: DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS,
+      attemptId: manReq.attemptId,
+      phase: CONTROLLED_NODE_WORKER_REFRESH_PHASE.SUCCEEDED,
+      installedVersion: '2026.12.50-dev.1',
+      targetVersion: '2026.12.50-dev.1',
+      artifactSha256: targetA.sha256,
+      recordedAt: Date.now(),
+    })));
+    await flushMicrotasks();
+    expect(ws.refreshRequestCount()).toBe(2);
+    const autoReqB = ws.sentMessages().filter((m) => m.type === CONTROLLED_NODE_WORKER_REFRESH_MSG.REQUEST)[1]!;
+    expect(autoReqB.attemptId).not.toBe(manReq.attemptId);
+
+    // Auto B succeeds -> converges cleanly and subsequent heartbeats stay at 2 requests.
+    ws.emit('message', Buffer.from(JSON.stringify({
+      type: DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS,
+      attemptId: autoReqB.attemptId,
+      phase: CONTROLLED_NODE_WORKER_REFRESH_PHASE.SUCCEEDED,
+      installedVersion: '2026.12.50-dev.1',
+      targetVersion: '2026.12.50-dev.1',
+      artifactSha256: targetB.sha256,
+      recordedAt: Date.now(),
+    })));
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(CONTROLLED_NODE_WORKER_TARGET_CHECK_INTERVAL_MS + 50);
+    ws.emit('message', Buffer.from(JSON.stringify({ type: 'heartbeat', daemonVersion: '2026.12.1-dev.1' })));
+    await flushMicrotasks();
+    expect(ws.refreshRequestCount()).toBe(2);
+  });
+
+  it('blocks concurrent auto refresh and daemon.upgrade while manual refresh is sent-but-unacked, binds legacy STARTED cleanly, and flushes daemon first on terminal', async () => {
+    const dir = makeTempDir();
+    writeLinuxDaemonArtifact(dir, '2026.12.60-dev.1');
+    writeLinuxWorker(dir, '2026.12.60-dev.1');
+    process.env.IMCODES_NODE_EXE_DIR = dir;
+    process.env.APP_VERSION = '2026.12.1-dev.1';
+    delete process.env.IMCODES_DISABLE_AUTO_UPGRADE;
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const serverId = 'auto-worker-manual-unacked-mutex';
+    const { bridge, ws } = await connectAndWaitAuth(serverId, makeControlledDb(), {
+      daemonVersion: '2026.12.1-dev.1',
+    });
+    (bridge as unknown as { controlledNodeArtifactTargetVersion: string | null }).controlledNodeArtifactTargetVersion = '2026.12.1-dev.1';
+
+    // Manual refresh dispatched BEFORE stagger timer fires and BEFORE any STARTED ACK arrives.
+    const gen = (bridge as unknown as { daemonGeneration: number }).daemonGeneration;
+    expect(bridge.tryRefreshControlledNodeRemoteDesktopWorker(gen)).toBe('sent');
+    expect(ws.refreshRequestCount()).toBe(1);
+    const manReq = ws.sentMessages().find((m) => m.type === CONTROLLED_NODE_WORKER_REFRESH_MSG.REQUEST)!;
+    expect(typeof manReq.attemptId).toBe('string');
+
+    // Before STARTED ACK: stagger timer fires AND daemon.upgrade is requested -> BOTH MUST be held back!
+    (bridge as unknown as { controlledNodeArtifactTargetVersion: string | null }).controlledNodeArtifactTargetVersion = '2026.12.60-dev.1';
+    process.env.APP_VERSION = '2026.12.60-dev.1';
+    const upgRes = bridge.requestDaemonUpgrade({ targetVersion: '2026.12.60-dev.1', source: 'auto' });
+    expect(upgRes.deliveryStatus).toBe('pending_offline');
+    await vi.advanceTimersByTimeAsync(controlledNodeUpgradeStaggerMs(serverId) + 10);
+    expect(ws.refreshRequestCount()).toBe(1);
+    expect(ws.sentMessages().some((m) => m.type === 'daemon.upgrade')).toBe(false);
+
+    // Legacy edge sends STARTED with its own attemptId -> binds cleanly to manual request, keeping both auto & daemon blocked.
+    ws.emit('message', Buffer.from(JSON.stringify({
+      type: DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS,
+      attemptId: 'legacy-edge-manual-1',
+      phase: CONTROLLED_NODE_WORKER_REFRESH_PHASE.STARTED,
+      recordedAt: Date.now(),
+    })));
+    await flushMicrotasks();
+    expect(ws.refreshRequestCount()).toBe(1);
+    expect(ws.sentMessages().some((m) => m.type === 'daemon.upgrade')).toBe(false);
+
+    // Manual finishes (even if stale/old version) -> daemon.upgrade flushes FIRST!
+    ws.emit('message', Buffer.from(JSON.stringify({
+      type: DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS,
+      attemptId: 'legacy-edge-manual-1',
+      phase: CONTROLLED_NODE_WORKER_REFRESH_PHASE.SUCCEEDED,
+      installedVersion: '2026.12.59-dev.1',
+      targetVersion: '2026.12.59-dev.1',
+      artifactSha256: 'f'.repeat(64),
+      recordedAt: Date.now(),
+    })));
+    await flushMicrotasks();
+    expect(ws.sentMessages().some((m) => m.type === 'daemon.upgrade')).toBe(true);
+    expect(ws.refreshRequestCount()).toBe(1);
+  });
 });

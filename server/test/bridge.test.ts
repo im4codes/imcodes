@@ -1353,6 +1353,7 @@ describe('WsBridge', () => {
       )).toBe('sent');
       expect(ws.sentStrings.map((value) => JSON.parse(value))).toContainEqual({
         type: CONTROLLED_NODE_WORKER_REFRESH_MSG.REQUEST,
+        attemptId: expect.stringMatching(/^wr_man_[a-f0-9]+$/),
       });
       expect(bridge.tryRefreshControlledNodeRemoteDesktopWorker(
         bridge.daemonConnectionGeneration() - 1,
