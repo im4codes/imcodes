@@ -34,6 +34,8 @@ interface Props {
   serverInventoryVersion?: number;
   serverInventoryRequestStartedAt?: number;
   sharedEntries: SharedEntrySummary[];
+  deniedSharedEntryIds?: ReadonlySet<string>;
+  noAvailableServers?: boolean;
   sharedEntriesLoading: boolean;
   sharedEntriesLoaded: boolean;
   sharedEntriesError: string | null;
@@ -109,6 +111,8 @@ export function DashboardPage({
   serverInventoryVersion,
   serverInventoryRequestStartedAt,
   sharedEntries,
+  deniedSharedEntryIds,
+  noAvailableServers = false,
   sharedEntriesLoading,
   sharedEntriesLoaded,
   sharedEntriesError,
@@ -517,11 +521,14 @@ export function DashboardPage({
     || sharedEntriesError !== null
     || sharedEntries.length > 0
     || groupServers.length > 0;
+  const hasSelectableSharedInventory = sharedEntries.some(
+    (entry) => entry.status === 'active' && !deniedSharedEntryIds?.has(entry.id),
+  );
   const showGettingStarted = servers.length === 0
     && sharedEntriesLoaded
     && !sharedEntriesLoading
     && sharedEntriesError === null
-    && sharedEntries.length === 0;
+    && (Boolean(noAvailableServers) || !hasSelectableSharedInventory);
   const devicesBadgeCount = servers.length + sharedEntries.length;
   const activeKeysCount = keys.filter((k) => !k.revokedAt).length;
 

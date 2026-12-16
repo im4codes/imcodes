@@ -3305,14 +3305,63 @@ describe('App Workspace Aggregate integration', () => {
     await waitFor(() => {
       expect(openedShareTargets.length).toBeGreaterThanOrEqual(1);
     });
-    // Click top bar + Add sessions -> all shared entries are denied and 0 owned servers -> redirects to Dashboard devices tab
+    // Click top bar + Add sessions -> all shared entries are denied and 0 owned servers -> redirects to Dashboard devices tab showing GettingStarted alongside denied entry
     fireEvent.click(await screen.findByTestId('workspace-add-session-btn'));
     await waitFor(() => {
       expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
       expect(firstRender.container.querySelector('#dashboard-tab-devices')?.getAttribute('aria-selected')).toBe('true');
+      expect(firstRender.container.querySelector('.getting-started-card')).toBeTruthy();
     });
+    expect(firstRender.container.querySelector('#dashboard-tabpanel-devices')?.textContent).toContain('Denied Share');
     expect(screen.queryByTestId('workspace-picker-overlay')).toBeNull();
     firstRender.unmount();
+    cleanup();
+
+    // Case A2: Only shared whole-server entry returns 403 -> denied shared server remains listed in unifiedServers/ServerIconBar,
+    // yet Workspace add still redirects to Dashboard devices tab with GettingStarted visible.
+    vi.resetModules();
+    wsInstances.length = 0;
+    sharedEntriesState.length = 0;
+    openedShareTargets.length = 0;
+    sharedOpenOverrides.clear();
+    sharedEntriesState.push({
+      id: 'entry-server-denied',
+      shareId: 'sh-srv-denied',
+      role: 'participant',
+      status: 'active',
+      serverId: 'srv-shared',
+      serverName: 'Partner Box',
+      target: { kind: 'server', serverId: 'srv-shared' },
+      targetLabel: 'Partner Box',
+      serverStatus: 'active',
+      lastHeartbeatAt: now,
+    });
+    sharedOpenOverrides.set('server:srv-shared', async () => makeJsonResponse({ error: 'Share access denied' }, 403));
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: [
+          { serverId: 'srv-shared', sessionName: 'deck_shared_a', serverName: 'Partner Box', label: 'Shared A', project: 'shared-a', agentType: 'claude-code', addedAt: 1 },
+        ],
+      },
+      t: now,
+    }));
+    const { App: AppSrvDenied } = await import('../src/app.js');
+    const srvDeniedRender = render(<AppSrvDenied />);
+    fireEvent.click(await screen.findByTestId('server-icon-workspace'));
+    await waitFor(() => {
+      expect(openedShareTargets.length).toBeGreaterThanOrEqual(1);
+    });
+    expect(screen.getAllByRole('button', { name: 'Partner Box' }).length).toBeGreaterThanOrEqual(1);
+    fireEvent.click(await screen.findByTestId('workspace-add-session-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
+      expect(srvDeniedRender.container.querySelector('#dashboard-tab-devices')?.getAttribute('aria-selected')).toBe('true');
+      expect(srvDeniedRender.container.querySelector('.getting-started-card')).toBeTruthy();
+    });
+    expect(screen.getAllByRole('button', { name: 'Partner Box' }).length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByTestId('workspace-picker-overlay')).toBeNull();
+    srvDeniedRender.unmount();
     cleanup();
 
     // Case B: While /api/shares is still pending (sharedEntriesLoaded=false), clicking add does not jump prematurely;

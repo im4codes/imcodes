@@ -357,4 +357,56 @@ describe('DashboardPage', () => {
     fireEvent.click(unlockedBtn);
     await waitFor(() => expect(openSettings).toHaveBeenCalledTimes(1));
   });
+
+  it('shows GettingStarted alongside SharedEntriesPanel when all restricted shared entries are denied or revoked, while suppressing it on error or active shares', async () => {
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/server') return { servers: [] };
+      if (path === '/api/auth/user/me/keys') return { keys: [] };
+      return {};
+    });
+
+    const activeShare = {
+      id: 'share-main-1',
+      shareId: 'sh-1',
+      serverId: 'srv-shared',
+      serverName: 'Partner Box',
+      role: 'participant' as const,
+      status: 'active' as const,
+      target: { kind: 'main' as const, sessionName: 'deck_shared_main' },
+      targetLabel: 'Denied Main Share',
+    };
+
+    const baseProps = {
+      servers: [],
+      onSelectServer: vi.fn(),
+      onLogout: vi.fn(),
+      onOpenUsageSummary: vi.fn(),
+      sharedEntries: [activeShare],
+      sharedEntriesLoading: false,
+      sharedEntriesLoaded: true,
+      sharedEntriesError: null,
+      openingSharedEntryId: null,
+      onOpenSharedEntry: vi.fn(),
+      onRefreshSharedEntries: vi.fn(),
+    };
+
+    // Active non-denied share: SharedEntriesPanel renders and GettingStarted is suppressed.
+    const view = render(<DashboardPage {...baseProps} />);
+    await screen.findByText('Denied Main Share');
+    expect(view.container.querySelector('.getting-started-card')).toBeNull();
+
+    // Denied share (403): GettingStarted now renders alongside SharedEntriesPanel so bind guide stays reachable.
+    view.rerender(<DashboardPage {...baseProps} deniedSharedEntryIds={new Set(['share-main-1'])} noAvailableServers={true} />);
+    expect(screen.getByText('Denied Main Share')).toBeTruthy();
+    expect(view.container.querySelector('.getting-started-card')).toBeTruthy();
+
+    // Revoked share: GettingStarted renders even without deniedSharedEntryIds/noAvailableServers.
+    view.rerender(<DashboardPage {...baseProps} sharedEntries={[{ ...activeShare, status: 'revoked' }]} />);
+    expect(screen.getByText('Denied Main Share')).toBeTruthy();
+    expect(view.container.querySelector('.getting-started-card')).toBeTruthy();
+
+    // Shared entries fetch error: GettingStarted stays suppressed even if noAvailableServers was passed.
+    view.rerender(<DashboardPage {...baseProps} sharedEntries={[]} sharedEntriesError="network error" noAvailableServers={true} />);
+    expect(view.container.querySelector('.getting-started-card')).toBeNull();
+  });
 });
