@@ -151,10 +151,17 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     int64_t sample_time_100ns;
     bool requested_keyframe;
   };
+  struct D3d11RebindTarget {
+    ID3D11Device* device = nullptr;
+    ID3D11DeviceContext* context = nullptr;
+    int source_width = 0;
+    int source_height = 0;
+  };
 
   bool ActivateTransform(bool hardware);
   bool ConfigureVideoProcessor();
   void ReleaseTransformLocked(bool drain_output);
+  void ReleaseVideoProcessorLocked();
   void ResetD3D11PipelineLocked();
   bool EnsureVideoProcessorForDeviceLocked(ID3D11Device* device,
                                            ID3D11DeviceContext* context,
@@ -164,15 +171,18 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
                                ID3D11DeviceContext* context,
                                int source_width,
                                int source_height,
-                               bool reactivate_transform);
+                               bool reactivate_transform,
+                               bool* config_stage_reached = nullptr);
   bool EnsureD3D11PipelineForFrameLocked(const D3D11TextureBufferInterface& frame);
   bool RebindHardwareWithoutD3D11Locked();
   bool ActivateSoftwareFallbackLocked(const char* reason,
                                       bool blacklist_hardware);
+  bool RestartHardwareWithCurrentCapsLocked();
+  bool StepDownHardwareFpsLocked(const char* reason);
   bool StepDownHardwareResolutionLocked(const char* reason);
-  QualityPreference EffectiveQualityPreferenceLocked(bool cap_to_1080p) const;
+  QualityPreference EffectiveQualityPreferenceLocked(bool software_limits) const;
   QualitySelection SelectEffectiveQualityLocked(uint32_t target_bps,
-                                                bool cap_to_1080p) const;
+                                                bool software_limits) const;
   void ApplySoftwareResolutionCapLocked();
   bool RecoverFromD3D11FailureLocked(bool device_lost,
                                        const char* reason,
@@ -196,7 +206,9 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
                               int64_t sample_duration_100ns,
                               IMFSample** output);
   bool ConfigureTransform();
-  bool ConfigureEncoderForQualityLocked(bool hardware);
+  bool ConfigureEncoderForQualityLocked(
+      bool hardware,
+      const D3d11RebindTarget* d3d11_target = nullptr);
   bool TryAcceptCompatibleOutputType();
   void ResetHardwareStallCountersLocked();
   int64_t NowMs() const;
@@ -237,8 +249,11 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   // objects cannot thrash the same driver during this worker lifetime.
   bool hardware_disqualified_ = false;
   bool hardware_resolution_capped_ = false;
+  int hardware_max_fps_ = 0;
+  int software_max_fps_ = 0;
   bool hardware_ = false;
   bool mft_d3d11_aware_ = false;
+  bool transform_d3d11_bound_ = false;
   bool d3d11_zero_copy_disqualified_ = false;
   bool d3d11_zero_copy_active_ = false;
   bool d3d_vp_stub_active_ = false;

@@ -49,6 +49,15 @@ inline constexpr int kEncodeMinWidth = 1920;
 inline constexpr int kEncodeMinHeight = 1080;
 inline constexpr int kSoftwareEncoderMaxWidth = 1920;
 inline constexpr int kSoftwareEncoderMaxHeight = 1080;
+inline constexpr int kSoftwareEncoderMaxFps = 60;
+// 25 Mbps sits comfortably above the 1080p60 ladder floor (9 Mbps) and safely
+// inside the H.264 Level 4.1/4.2 50 Mbps ceiling enforced by Microsoft's inbox
+// software encoder (msmpeg2venc.dll), preventing SetOutputType failures when
+// loopback/LAN BWE climbs toward 200 Mbps.
+inline constexpr std::uint32_t kSoftwareEncoderMaxBitrateBps = 25'000'000;
+// Bounded retry bitrate for hardware MFTs whose H.264 Level limits reject >50
+// Mbps SetOutputType calls without throttling capable GPUs under normal load.
+inline constexpr std::uint32_t kHardwareFallbackSafeBitrateBps = 50'000'000;
 // Long enough for older integrated hardware MFTs (e.g. Haswell QuickSync on 4K)
 // to emit their first frame after cold start/reconfigure, yet well below the
 // browser's 10-second receive watchdog.

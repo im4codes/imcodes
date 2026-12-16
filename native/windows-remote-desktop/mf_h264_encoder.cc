@@ -163,6 +163,12 @@ constexpr GUID kNv12BufferLeaseGuid = {
     0x4b2e3c9a, 0x7e1d, 0x4d4b,
     {0x9c, 0x1b, 0x2e, 0x57, 0xa6, 0xd4, 0x18, 0x02}};
 
+int ClampMaxFps(int current_max_fps, int cap_fps) {
+  if (cap_fps <= 0) return current_max_fps;
+  if (current_max_fps <= 0 || current_max_fps > cap_fps) return cap_fps;
+  return current_max_fps;
+}
+
 bool IsDeviceRemovedError(HRESULT hr) {
   if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
       hr == DXGI_ERROR_DEVICE_HUNG) {
@@ -485,26 +491,44 @@ void SetMfH264QualityPreferenceForSession(
 }
 
 QualityPreference MfH264Encoder::EffectiveQualityPreferenceLocked(
-    bool cap_to_1080p) const {
+    bool software_limits) const {
   QualityPreference pref =
       session_id_.empty() ? g_quality_preference.load() : preference_;
-  if (cap_to_1080p || hardware_resolution_capped_ ||
+  if (software_limits || hardware_resolution_capped_ ||
       (initialized_ && !hardware_)) {
     if (pref.max_height <= 0 ||
         pref.max_height > kSoftwareEncoderMaxHeight) {
       pref.max_height = kSoftwareEncoderMaxHeight;
     }
   }
+  const bool apply_software_limits =
+      software_limits || (initialized_ && !hardware_);
+  if (apply_software_limits) {
+    const int sw_fps_cap =
+        software_max_fps_ > 0
+            ? std::min(software_max_fps_, kSoftwareEncoderMaxFps)
+            : kSoftwareEncoderMaxFps;
+    pref.max_fps = ClampMaxFps(pref.max_fps, sw_fps_cap);
+    if (pref.max_bitrate_bps == 0) {
+      pref.enforce_bitrate_floor = false;
+    }
+    if (pref.max_bitrate_bps == 0 ||
+        pref.max_bitrate_bps > kSoftwareEncoderMaxBitrateBps) {
+      pref.max_bitrate_bps = kSoftwareEncoderMaxBitrateBps;
+    }
+  } else if (hardware_max_fps_ > 0) {
+    pref.max_fps = ClampMaxFps(pref.max_fps, hardware_max_fps_);
+  }
   return pref;
 }
 
 QualitySelection MfH264Encoder::SelectEffectiveQualityLocked(
     uint32_t target_bps,
-    bool cap_to_1080p) const {
+    bool software_limits) const {
   QualitySelection selected =
       SelectQuality(target_bps, source_width_, source_height_,
-                    EffectiveQualityPreferenceLocked(cap_to_1080p));
-  if (cap_to_1080p || (initialized_ && !hardware_)) {
+                    EffectiveQualityPreferenceLocked(software_limits));
+  if (software_limits || (initialized_ && !hardware_)) {
     const EncodeSize capped =
         ClampSoftwareEncodeDimensions(selected.width, selected.height);
     selected.width = capped.width;
@@ -517,8 +541,16 @@ void MfH264Encoder::ApplySoftwareResolutionCapLocked() {
   const EncodeSize capped = ClampSoftwareEncodeDimensions(width_, height_);
   width_ = capped.width;
   height_ = capped.height;
+  const int sw_fps_cap =
+      software_max_fps_ > 0
+          ? std::min(software_max_fps_, kSoftwareEncoderMaxFps)
+          : kSoftwareEncoderMaxFps;
+  fps_ = std::min(fps_, sw_fps_cap);
+  bitrate_bps_ = std::min(bitrate_bps_, kSoftwareEncoderMaxBitrateBps);
   quality_.width = width_;
   quality_.height = height_;
+  quality_.fps = fps_;
+  quality_.bitrate_bps = bitrate_bps_;
 }
 
 void MfH264Encoder::ApplyQualityPreference(const QualityPreference& preference) {
@@ -577,23 +609,17 @@ int MfH264Encoder::InitEncodeLocked(const webrtc::VideoCodec* codec_settings,
       codec_settings->width > 4096 || codec_settings->height > 4096) {
     return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
   }
-  transform_.Reset();
-  video_processor_.Reset();
+  ReleaseTransformLocked(/*drain_output=*/false);
+  ReleaseVideoProcessorLocked();
   ResetD3D11PipelineLocked();
   scaled_i420_ = nullptr;
-  codec_api_.Reset();
-  event_generator_.Reset();
-  pending_.clear();
-  mft_d3d11_aware_ = false;
   d3d11_zero_copy_disqualified_ = false;
   d3d11_zero_copy_frames_ = 0;
   cpu_fallback_frames_ = 0;
-  async_input_requests_ = 0;
-  async_output_events_ = 0;
-  ResetHardwareStallCountersLocked();
   consecutive_slow_hardware_frames_ = 0;
-  async_drain_complete_ = false;
   hardware_resolution_capped_ = false;
+  hardware_max_fps_ = 0;
+  software_max_fps_ = 0;
   source_width_ = codec_settings->width & ~1;
   source_height_ = codec_settings->height & ~1;
   ReleaseAggregateBitrate(reserved_bitrate_bps_);
@@ -614,11 +640,8 @@ int MfH264Encoder::InitEncodeLocked(const webrtc::VideoCodec* codec_settings,
       hardware_disqualified_ = true;
       DisqualifyHardwareEncoderForProcess();
     }
-    video_processor_.Reset();
-    transform_.Reset();
-    codec_api_.Reset();
-    event_generator_.Reset();
-    pending_.clear();
+    ReleaseTransformLocked(/*drain_output=*/false);
+    ReleaseVideoProcessorLocked();
     ResetD3D11PipelineLocked();
     scaled_i420_ = nullptr;
     quality_ = SelectEffectiveQualityLocked(reserved_bitrate_bps_, true);
@@ -656,40 +679,17 @@ int32_t MfH264Encoder::Release() {
     g_active_encoders.erase(this);
   }
   std::lock_guard<std::mutex> lock(mutex_);
-  if (transform_) {
-    transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-    transform_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
-    if (async_)
-      DrainAsyncTransform(500);
-    else
-      DrainOutput();
-    if (transform_)
-      transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-  }
-  if (video_processor_) {
-    video_processor_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-    video_processor_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-    video_processor_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-  }
-  pending_.clear();
+  ReleaseTransformLocked(/*drain_output=*/true);
+  ReleaseVideoProcessorLocked();
   ReleaseAggregateBitrate(reserved_bitrate_bps_);
   reserved_bitrate_bps_ = 0;
-  codec_api_.Reset();
-  event_generator_.Reset();
-  transform_.Reset();
-  video_processor_.Reset();
   ResetD3D11PipelineLocked();
   scaled_i420_ = nullptr;
-  async_input_requests_ = 0;
-  async_output_events_ = 0;
-  ResetHardwareStallCountersLocked();
   consecutive_slow_hardware_frames_ = 0;
-  async_drain_complete_ = false;
-  initialized_ = false;
   hardware_ = false;
   hardware_resolution_capped_ = false;
-  mft_d3d11_aware_ = false;
-  async_ = false;
+  hardware_max_fps_ = 0;
+  software_max_fps_ = 0;
   reconfigure_pending_ = false;
   last_encoded_timestamp_us_ = 0;
   SyncHighResolutionTimerLocked();
@@ -1064,14 +1064,18 @@ void MfH264Encoder::SetRates(const RateControlParameters& parameters) {
       requested_bps, reserved_bitrate_bps_);
   if (granted_bps == 0) return;
   reserved_bitrate_bps_ = granted_bps;
+  const bool in_software_mode = initialized_ && !hardware_;
   const QualitySelection next = SelectEffectiveQualityLocked(
-      granted_bps, initialized_ && !hardware_);
+      granted_bps, in_software_mode);
   // The viewer's cap (and a relayed route's ceiling) bound what is encoded,
   // not just which rung is picked.
-  bitrate_bps_ = next.bitrate_bps;
+  bitrate_bps_ = in_software_mode
+                     ? std::min(next.bitrate_bps, kSoftwareEncoderMaxBitrateBps)
+                     : next.bitrate_bps;
   reconfigure_pending_ = reconfigure_pending_ || next.width != width_ ||
                          next.height != height_ || next.fps != fps_;
   quality_ = next;
+  quality_.bitrate_bps = bitrate_bps_;
   VARIANT bitrate = UInt32Variant(bitrate_bps_);
   SetCodecValue(CODECAPI_AVEncCommonMeanBitRate, bitrate);
   VariantClear(&bitrate);
@@ -1130,11 +1134,12 @@ webrtc::VideoEncoder::EncoderInfo MfH264Encoder::GetEncoderInfo() const {
 }
 
 bool MfH264Encoder::ActivateTransform(bool hardware) {
+  ReleaseTransformLocked(/*drain_output=*/false);
   mft_d3d11_aware_ = false;
   if (test_hooks_ && test_hooks_->activate_transform) {
     ComPtr<IMFTransform> hooked;
     if (!test_hooks_->activate_transform(hardware, &hooked) || !hooked) {
-      transform_.Reset();
+      ReleaseTransformLocked(/*drain_output=*/false);
       hardware_ = false;
       return false;
     }
@@ -1177,10 +1182,7 @@ bool MfH264Encoder::ActivateTransform(bool hardware) {
     if (async_) {
       if (FAILED(attributes->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE)) ||
           FAILED(transform_.As(&event_generator_)) || !event_generator_) {
-        transform_.Reset();
-        codec_api_.Reset();
-        event_generator_.Reset();
-        async_ = false;
+        ReleaseTransformLocked(/*drain_output=*/false);
         hardware_ = false;
         return false;
       }
@@ -1196,6 +1198,8 @@ bool MfH264Encoder::ActivateTransform(bool hardware) {
 }
 
 void MfH264Encoder::ReleaseTransformLocked(bool drain_output) {
+  ComPtr<IMFTransform> dying = transform_;
+  const bool was_d3d11_bound = transform_d3d11_bound_;
   if (transform_) {
     transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
     if (drain_output) {
@@ -1207,8 +1211,22 @@ void MfH264Encoder::ReleaseTransformLocked(bool drain_output) {
     } else {
       transform_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
     }
-    if (transform_) {
+    if (transform_.Get() != dying.Get()) {
+      // Nested FallbackToSoftware() during DrainOutput() already flushed and
+      // shut down `dying`; finish releasing any replacement without draining.
+      if (transform_) {
+        ReleaseTransformLocked(/*drain_output=*/false);
+      }
+      return;
+    }
+    if (transform_)
       transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+    if (was_d3d11_bound && transform_) {
+      transform_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+    }
+    ComPtr<IMFShutdown> shutdown;
+    if (transform_ && SUCCEEDED(transform_.As(&shutdown)) && shutdown) {
+      shutdown->Shutdown();
     }
   }
   pending_.clear();
@@ -1217,6 +1235,7 @@ void MfH264Encoder::ReleaseTransformLocked(bool drain_output) {
   transform_.Reset();
   async_ = false;
   mft_d3d11_aware_ = false;
+  transform_d3d11_bound_ = false;
   async_input_requests_ = 0;
   async_output_events_ = 0;
   ResetHardwareStallCountersLocked();
@@ -1225,6 +1244,19 @@ void MfH264Encoder::ReleaseTransformLocked(bool drain_output) {
   last_output_error_hr_ = S_OK;
   initialized_ = false;
   d3d11_zero_copy_active_ = false;
+}
+
+void MfH264Encoder::ReleaseVideoProcessorLocked() {
+  if (video_processor_) {
+    video_processor_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+    video_processor_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+    video_processor_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+    ComPtr<IMFShutdown> shutdown;
+    if (SUCCEEDED(video_processor_.As(&shutdown)) && shutdown) {
+      shutdown->Shutdown();
+    }
+    video_processor_.Reset();
+  }
 }
 
 void MfH264Encoder::ResetD3D11PipelineLocked() {
@@ -1399,9 +1431,11 @@ bool MfH264Encoder::BindD3D11PipelineLocked(ID3D11Device* device,
                                             ID3D11DeviceContext* context,
                                             int source_width,
                                             int source_height,
-                                            bool reactivate_transform) {
-  if (!hardware_ || !mft_d3d11_aware_ || d3d11_zero_copy_disqualified_ ||
-      !device || !context) {
+                                            bool reactivate_transform,
+                                            bool* config_stage_reached) {
+  if (config_stage_reached) *config_stage_reached = false;
+  if ((!reactivate_transform && (!hardware_ || !mft_d3d11_aware_)) ||
+      d3d11_zero_copy_disqualified_ || !device || !context) {
     return false;
   }
   if (!EnsureVideoProcessorForDeviceLocked(device, context, source_width,
@@ -1446,7 +1480,14 @@ bool MfH264Encoder::BindD3D11PipelineLocked(ID3D11Device* device,
   const HRESULT set_mgr_hr = transform_->ProcessMessage(
       MFT_MESSAGE_SET_D3D_MANAGER,
       reinterpret_cast<ULONG_PTR>(dxgi_device_manager_.Get()));
-  if (FAILED(set_mgr_hr) || !ConfigureTransform()) {
+  if (FAILED(set_mgr_hr)) {
+    ReleaseTransformLocked(/*drain_output=*/false);
+    ResetD3D11PipelineLocked();
+    return false;
+  }
+  transform_d3d11_bound_ = true;
+  if (config_stage_reached) *config_stage_reached = true;
+  if (!ConfigureTransform()) {
     ReleaseTransformLocked(/*drain_output=*/false);
     ResetD3D11PipelineLocked();
     return false;
@@ -1697,7 +1738,7 @@ bool MfH264Encoder::ConvertD3D11FrameLocked(
 }
 
 bool MfH264Encoder::ConfigureVideoProcessor() {
-  video_processor_.Reset();
+  ReleaseVideoProcessorLocked();
   if (FAILED(CoCreateInstance(CLSID_VideoProcessorMFT, nullptr,
                               CLSCTX_INPROC_SERVER,
                               IID_PPV_ARGS(&video_processor_)))) {
@@ -1708,7 +1749,7 @@ bool MfH264Encoder::ConfigureVideoProcessor() {
       FAILED(attributes->SetUINT32(MF_LOW_LATENCY, TRUE)) ||
       FAILED(attributes->SetUINT32(MF_XVP_DISABLE_FRC, TRUE)) ||
       FAILED(attributes->SetUINT32(MF_XVP_CALLER_ALLOCATES_OUTPUT, TRUE))) {
-    video_processor_.Reset();
+    ReleaseVideoProcessorLocked();
     return false;
   }
   ComPtr<IMFMediaType> input;
@@ -1723,7 +1764,7 @@ bool MfH264Encoder::ConfigureVideoProcessor() {
       FAILED(input->SetUINT32(MF_MT_INTERLACE_MODE,
                               MFVideoInterlace_Progressive)) ||
       FAILED(video_processor_->SetInputType(0, input.Get(), 0))) {
-    video_processor_.Reset();
+    ReleaseVideoProcessorLocked();
     return false;
   }
   ComPtr<IMFMediaType> output;
@@ -1742,7 +1783,7 @@ bool MfH264Encoder::ConfigureVideoProcessor() {
           MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)) ||
       FAILED(video_processor_->ProcessMessage(
           MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0))) {
-    video_processor_.Reset();
+    ReleaseVideoProcessorLocked();
     return false;
   }
   return true;
@@ -1884,20 +1925,33 @@ bool MfH264Encoder::ConvertFrameWithLibyuv(
 }
 
 bool MfH264Encoder::ConfigureTransform() {
-  ComPtr<IMFMediaType> output;
-  if (FAILED(MFCreateMediaType(&output)) ||
-      FAILED(output->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video)) ||
-      FAILED(output->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264)) ||
-      FAILED(MFSetAttributeSize(output.Get(), MF_MT_FRAME_SIZE, width_,
-                                height_)) ||
-      FAILED(MFSetAttributeRatio(output.Get(), MF_MT_FRAME_RATE, fps_, 1)) ||
-      FAILED(output->SetUINT32(MF_MT_AVG_BITRATE, bitrate_bps_)) ||
-      FAILED(output->SetUINT32(MF_MT_INTERLACE_MODE,
-                               MFVideoInterlace_Progressive)) ||
-      FAILED(output->SetUINT32(MF_MT_MPEG2_PROFILE,
-                               eAVEncH264VProfile_Base)) ||
-      FAILED(transform_->SetOutputType(0, output.Get(), 0))) {
-    return false;
+  if (!hardware_) {
+    bitrate_bps_ = std::min(bitrate_bps_, kSoftwareEncoderMaxBitrateBps);
+    quality_.bitrate_bps = bitrate_bps_;
+  }
+  const auto configure_output_type = [&](uint32_t target_bitrate_bps) -> bool {
+    ComPtr<IMFMediaType> output;
+    return SUCCEEDED(MFCreateMediaType(&output)) &&
+           SUCCEEDED(output->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video)) &&
+           SUCCEEDED(output->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264)) &&
+           SUCCEEDED(MFSetAttributeSize(output.Get(), MF_MT_FRAME_SIZE, width_,
+                                        height_)) &&
+           SUCCEEDED(MFSetAttributeRatio(output.Get(), MF_MT_FRAME_RATE, fps_, 1)) &&
+           SUCCEEDED(output->SetUINT32(MF_MT_AVG_BITRATE, target_bitrate_bps)) &&
+           SUCCEEDED(output->SetUINT32(MF_MT_INTERLACE_MODE,
+                                       MFVideoInterlace_Progressive)) &&
+           SUCCEEDED(output->SetUINT32(MF_MT_MPEG2_PROFILE,
+                                       eAVEncH264VProfile_Base)) &&
+           SUCCEEDED(transform_->SetOutputType(0, output.Get(), 0));
+  };
+  if (!configure_output_type(bitrate_bps_)) {
+    if (hardware_ && bitrate_bps_ > kHardwareFallbackSafeBitrateBps &&
+        configure_output_type(kHardwareFallbackSafeBitrateBps)) {
+      bitrate_bps_ = kHardwareFallbackSafeBitrateBps;
+      quality_.bitrate_bps = bitrate_bps_;
+    } else {
+      return false;
+    }
   }
   ComPtr<IMFMediaType> input;
   if (FAILED(MFCreateMediaType(&input)) ||
@@ -1942,31 +1996,63 @@ bool MfH264Encoder::ConfigureTransform() {
   return !async_ || WaitForAsyncInput(500);
 }
 
-bool MfH264Encoder::ConfigureEncoderForQualityLocked(bool hardware) {
+bool MfH264Encoder::ConfigureEncoderForQualityLocked(
+    bool hardware,
+    const D3d11RebindTarget* d3d11_target) {
+  const int initial_fps = fps_;
+  const auto try_activate_and_configure =
+      [&](bool* config_stage_reached) -> bool {
+    if (d3d11_target != nullptr && hardware) {
+      return BindD3D11PipelineLocked(d3d11_target->device,
+                                     d3d11_target->context,
+                                     d3d11_target->source_width,
+                                     d3d11_target->source_height,
+                                     /*reactivate_transform=*/true,
+                                     config_stage_reached);
+    }
+    if (config_stage_reached) *config_stage_reached = true;
+    return ConfigureVideoProcessor() && ActivateTransform(hardware) &&
+           ConfigureTransform();
+  };
+  const auto cleanup_attempt = [&]() {
+    ReleaseTransformLocked(/*drain_output=*/false);
+    ReleaseVideoProcessorLocked();
+    if (d3d11_target != nullptr) {
+      ResetD3D11PipelineLocked();
+    }
+  };
   if (!hardware) {
     ApplySoftwareResolutionCapLocked();
   }
-  if (ConfigureVideoProcessor() && ActivateTransform(hardware) &&
-      ConfigureTransform()) {
+  const int capped_initial_fps = fps_;
+  bool config_stage_reached = false;
+  if (try_activate_and_configure(&config_stage_reached)) {
     return true;
+  }
+  if (d3d11_target != nullptr && !config_stage_reached) {
+    cleanup_attempt();
+    return false;
   }
   const QualityPreference base_preference =
       EffectiveQualityPreferenceLocked(!hardware);
   const uint32_t target_bps =
       reserved_bitrate_bps_ > 0 ? reserved_bitrate_bps_ : bitrate_bps_;
-  if (fps_ > 60) {
-    // Hardware or inbox software MFTs may not accept >60 fps (e.g. 120/240 fps)
-    // on every GPU/driver. Step down cleanly through supported frame-rate caps
-    // before falling back to software or failing initialization.
-    for (const int cap_fps : {120, 60, 30}) {
-      if (cap_fps >= fps_) continue;
-      video_processor_.Reset();
-      transform_.Reset();
-      codec_api_.Reset();
-      event_generator_.Reset();
-      pending_.clear();
-      async_input_requests_ = 0;
-      async_output_events_ = 0;
+  static constexpr int kHwFpsSteps[] = {120, 60, 30};
+  static constexpr int kSwFpsSteps[] = {30, 15};
+  const int* fps_steps = hardware ? kHwFpsSteps : kSwFpsSteps;
+  const size_t fps_step_count =
+      hardware ? std::size(kHwFpsSteps) : std::size(kSwFpsSteps);
+  const bool should_step_fps =
+      hardware ? (initial_fps > 60) : (capped_initial_fps > 15);
+  if (should_step_fps) {
+    // Hardware or inbox software MFTs may not accept >60 fps (or even 60 fps
+    // for constrained software setups) on every GPU/driver. Step down cleanly
+    // through supported frame-rate caps and latch the working ceiling so
+    // SetRates() does not oscillate back into failing rates.
+    for (size_t i = 0; i < fps_step_count; ++i) {
+      const int cap_fps = fps_steps[i];
+      if (cap_fps >= (hardware ? initial_fps : capped_initial_fps)) continue;
+      cleanup_attempt();
       QualityPreference stepped = base_preference;
       stepped.max_fps = cap_fps;
       quality_ = SelectQuality(target_bps, source_width_, source_height_, stepped);
@@ -1977,24 +2063,30 @@ bool MfH264Encoder::ConfigureEncoderForQualityLocked(bool hardware) {
       if (!hardware) {
         ApplySoftwareResolutionCapLocked();
       }
-      if (ConfigureVideoProcessor() && ActivateTransform(hardware) &&
-          ConfigureTransform()) {
+      config_stage_reached = false;
+      if (try_activate_and_configure(&config_stage_reached)) {
+        if (hardware) {
+          hardware_max_fps_ = cap_fps;
+        } else {
+          software_max_fps_ = cap_fps;
+        }
         return true;
+      }
+      if (d3d11_target != nullptr && !config_stage_reached) {
+        cleanup_attempt();
+        return false;
       }
     }
   }
   if (ShouldStepDownHardwareResolutionBeforeFallback(
           hardware, hardware_resolution_capped_, width_, height_)) {
     hardware_resolution_capped_ = true;
-    for (const int cap_fps : {std::min(fps_, 60), 30}) {
-      video_processor_.Reset();
-      transform_.Reset();
-      codec_api_.Reset();
-      event_generator_.Reset();
-      pending_.clear();
-      async_input_requests_ = 0;
-      async_output_events_ = 0;
-      QualityPreference stepped = EffectiveQualityPreferenceLocked(true);
+    int prev_cap = 0;
+    for (const int cap_fps : {std::min(initial_fps, 60), 30}) {
+      if (cap_fps == prev_cap) continue;
+      prev_cap = cap_fps;
+      cleanup_attempt();
+      QualityPreference stepped = EffectiveQualityPreferenceLocked(!hardware);
       if (stepped.max_fps <= 0 || stepped.max_fps > cap_fps) {
         stepped.max_fps = cap_fps;
       }
@@ -2004,12 +2096,20 @@ bool MfH264Encoder::ConfigureEncoderForQualityLocked(bool hardware) {
       height_ = quality_.height;
       fps_ = quality_.fps;
       bitrate_bps_ = quality_.bitrate_bps;
-      if (ConfigureVideoProcessor() && ActivateTransform(true) &&
-          ConfigureTransform()) {
+      config_stage_reached = false;
+      if (try_activate_and_configure(&config_stage_reached)) {
+        if (cap_fps < initial_fps) {
+          hardware_max_fps_ = cap_fps;
+        }
         return true;
+      }
+      if (d3d11_target != nullptr && !config_stage_reached) {
+        cleanup_attempt();
+        return false;
       }
     }
   }
+  cleanup_attempt();
   return false;
 }
 
@@ -2081,28 +2181,11 @@ bool MfH264Encoder::Reconfigure() {
   const int preserved_src_height =
       d3d_vp_src_height_ > 0 ? d3d_vp_src_height_ : source_height_;
 
-  if (transform_) {
-    transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-    transform_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-    transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-  }
-  if (video_processor_) {
-    video_processor_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-    video_processor_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-    video_processor_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-  }
-  pending_.clear();
-  codec_api_.Reset();
-  event_generator_.Reset();
-  transform_.Reset();
-  video_processor_.Reset();
+  ReleaseTransformLocked(/*drain_output=*/false);
+  ReleaseVideoProcessorLocked();
   ResetD3D11PipelineLocked();
   scaled_i420_ = nullptr;
-  async_input_requests_ = 0;
-  async_output_events_ = 0;
-  ResetHardwareStallCountersLocked();
   consecutive_slow_hardware_frames_ = 0;
-  async_drain_complete_ = false;
   const bool attempted_hardware =
       ShouldAttemptHardwareEncoder(prefer_hardware_, hardware_disqualified_);
   quality_ = SelectEffectiveQualityLocked(
@@ -2112,31 +2195,34 @@ bool MfH264Encoder::Reconfigure() {
   height_ = quality_.height;
   fps_ = quality_.fps;
   bitrate_bps_ = quality_.bitrate_bps;
-  initialized_ = attempted_hardware && ConfigureEncoderForQualityLocked(true);
-  if (initialized_ && hardware_ && had_d3d11_pipeline &&
-      preserved_d3d_device && preserved_d3d_context && mft_d3d11_aware_ &&
-      !d3d11_zero_copy_disqualified_ &&
-      SUCCEEDED(preserved_d3d_device->GetDeviceRemovedReason())) {
-    if (!BindD3D11PipelineLocked(preserved_d3d_device.Get(),
-                                 preserved_d3d_context.Get(),
-                                 preserved_src_width, preserved_src_height,
-                                 /*reactivate_transform=*/true)) {
+  const bool can_attempt_d3d11 =
+      attempted_hardware && had_d3d11_pipeline && preserved_d3d_device &&
+      preserved_d3d_context && !d3d11_zero_copy_disqualified_ &&
+      SUCCEEDED(preserved_d3d_device->GetDeviceRemovedReason());
+  if (can_attempt_d3d11) {
+    D3d11RebindTarget d3d11_target{preserved_d3d_device.Get(),
+                                   preserved_d3d_context.Get(),
+                                   preserved_src_width,
+                                   preserved_src_height};
+    initialized_ = ConfigureEncoderForQualityLocked(true, &d3d11_target);
+    if (!initialized_) {
       const bool device_lost =
           FAILED(preserved_d3d_device->GetDeviceRemovedReason());
       initialized_ = RecoverFromD3D11FailureLocked(
           device_lost, "hardware MFT failed during D3D11 reconfigure",
           /*permanently_disable_d3d11=*/!device_lost);
     }
+  } else {
+    initialized_ = attempted_hardware && ConfigureEncoderForQualityLocked(true);
   }
   if (!initialized_) {
     if (attempted_hardware) {
       hardware_disqualified_ = true;
       DisqualifyHardwareEncoderForProcess();
     }
+    ReleaseTransformLocked(/*drain_output=*/false);
+    ReleaseVideoProcessorLocked();
     ResetD3D11PipelineLocked();
-    codec_api_.Reset();
-    transform_.Reset();
-    video_processor_.Reset();
     scaled_i420_ = nullptr;
     quality_ = SelectEffectiveQualityLocked(
         reserved_bitrate_bps_ > 0 ? reserved_bitrate_bps_ : bitrate_bps_, true);
@@ -2154,19 +2240,9 @@ bool MfH264Encoder::Reconfigure() {
   return initialized_;
 }
 
-bool MfH264Encoder::StepDownHardwareResolutionLocked(const char* reason) {
-  hardware_resolution_capped_ = true;
-  RTC_LOG(LS_WARNING)
-      << "Media Foundation hardware H.264 encoder "
-      << (reason ? reason : "failed above 1080p")
-      << "; stepping hardware encoder down to <= 1080p before software fallback";
+bool MfH264Encoder::RestartHardwareWithCurrentCapsLocked() {
   ReleaseTransformLocked(/*drain_output=*/false);
-  if (video_processor_) {
-    video_processor_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-    video_processor_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-    video_processor_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-  }
-  video_processor_.Reset();
+  ReleaseVideoProcessorLocked();
   ResetD3D11PipelineLocked();
   mft_d3d11_aware_ = false;
   scaled_i420_ = nullptr;
@@ -2180,7 +2256,7 @@ bool MfH264Encoder::StepDownHardwareResolutionLocked(const char* reason) {
   initialized_ = ConfigureEncoderForQualityLocked(true);
   if (!initialized_) {
     ReleaseTransformLocked(/*drain_output=*/false);
-    video_processor_.Reset();
+    ReleaseVideoProcessorLocked();
     ResetD3D11PipelineLocked();
     return false;
   }
@@ -2189,6 +2265,24 @@ bool MfH264Encoder::StepDownHardwareResolutionLocked(const char* reason) {
   SyncHighResolutionTimerLocked();
   PublishDiagnostics();
   return true;
+}
+
+bool MfH264Encoder::StepDownHardwareFpsLocked(const char* reason) {
+  hardware_max_fps_ = 60;
+  RTC_LOG(LS_WARNING)
+      << "Media Foundation hardware H.264 encoder "
+      << (reason ? reason : "failed above 60 fps")
+      << "; stepping hardware encoder down to <= 60 fps before fallback";
+  return RestartHardwareWithCurrentCapsLocked();
+}
+
+bool MfH264Encoder::StepDownHardwareResolutionLocked(const char* reason) {
+  hardware_resolution_capped_ = true;
+  RTC_LOG(LS_WARNING)
+      << "Media Foundation hardware H.264 encoder "
+      << (reason ? reason : "failed above 1080p")
+      << "; stepping hardware encoder down to <= 1080p before software fallback";
+  return RestartHardwareWithCurrentCapsLocked();
 }
 
 bool MfH264Encoder::ActivateSoftwareFallbackLocked(const char* reason,
@@ -2203,12 +2297,7 @@ bool MfH264Encoder::ActivateSoftwareFallbackLocked(const char* reason,
       << (reason ? reason : "became unusable")
       << "; using the approved software MFT fallback";
   ReleaseTransformLocked(/*drain_output=*/false);
-  if (video_processor_) {
-    video_processor_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-    video_processor_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-    video_processor_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-  }
-  video_processor_.Reset();
+  ReleaseVideoProcessorLocked();
   ResetD3D11PipelineLocked();
   mft_d3d11_aware_ = false;
   hardware_ = false;
@@ -2224,7 +2313,7 @@ bool MfH264Encoder::ActivateSoftwareFallbackLocked(const char* reason,
   initialized_ = ConfigureEncoderForQualityLocked(false);
   if (!initialized_) {
     ReleaseTransformLocked(/*drain_output=*/false);
-    video_processor_.Reset();
+    ReleaseVideoProcessorLocked();
   }
   force_keyframe_ = true;
   last_encoded_timestamp_us_ = 0;
@@ -2235,6 +2324,11 @@ bool MfH264Encoder::ActivateSoftwareFallbackLocked(const char* reason,
 
 bool MfH264Encoder::FallbackToSoftware(const char* reason) {
   if (!hardware_ && initialized_ && transform_) return true;
+  if (hardware_ && fps_ > 60 &&
+      (hardware_max_fps_ == 0 || hardware_max_fps_ > 60) &&
+      StepDownHardwareFpsLocked(reason)) {
+    return true;
+  }
   if (ShouldStepDownHardwareResolutionBeforeFallback(
           hardware_, hardware_resolution_capped_, width_, height_) &&
       StepDownHardwareResolutionLocked(reason)) {
