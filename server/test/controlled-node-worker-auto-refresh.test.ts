@@ -1157,7 +1157,12 @@ describe('WsBridge automatic remote-desktop worker synchronization', () => {
     expect(ws.refreshRequestCount()).toBe(1);
   });
 
-  it('catches up newly published target B when manual or external refresh for A is already in flight on a telemetry-less edge', async () => {
+  it.each([
+    { label: 'manual with targetA sha256', initiator: 'manual' as const, includeSha: true, reason: undefined },
+    { label: 'manual without optional sha256', initiator: 'manual' as const, includeSha: false, reason: undefined },
+    { label: 'manual worker_current without optional sha256', initiator: 'manual' as const, includeSha: false, reason: CONTROLLED_NODE_WORKER_REFRESH_REASONS.CURRENT },
+    { label: 'external STARTED without optional sha256', initiator: 'external' as const, includeSha: false, reason: undefined },
+  ])('catches up newly published target B when $label is already in flight on a telemetry-less edge', async ({ initiator, includeSha, reason }) => {
     const dir = makeTempDir();
     const targetA = writeLinuxWorker(dir, '2026.12.50-dev.1', '-a');
     process.env.IMCODES_NODE_EXE_DIR = dir;
@@ -1165,47 +1170,53 @@ describe('WsBridge automatic remote-desktop worker synchronization', () => {
     delete process.env.IMCODES_DISABLE_AUTO_UPGRADE;
 
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
-    const serverId = 'auto-worker-manual-in-flight-switch-b';
+    const serverId = `auto-worker-catchup-${initiator}-${includeSha ? 'sha' : 'nosha'}-${reason ?? 'upd'}`;
     const { bridge, ws } = await connectAndWaitAuth(serverId, makeControlledDb());
 
-    // Launch manual refresh A BEFORE auth stagger fires (old telemetry-less node).
-    const gen = (bridge as unknown as { daemonGeneration: number }).daemonGeneration;
-    expect(bridge.tryRefreshControlledNodeRemoteDesktopWorker(gen)).toBe('sent');
-    expect(ws.refreshRequestCount()).toBe(1);
-    const manReq = ws.sentMessages().find((m) => m.type === CONTROLLED_NODE_WORKER_REFRESH_MSG.REQUEST)!;
-    expect(typeof manReq.attemptId).toBe('string');
+    let inFlightAttemptId = 'external-started-id-1';
+    let expectedTotalAfterCatchup = 1;
+    if (initiator === 'manual') {
+      const gen = (bridge as unknown as { daemonGeneration: number }).daemonGeneration;
+      expect(bridge.tryRefreshControlledNodeRemoteDesktopWorker(gen)).toBe('sent');
+      expect(ws.refreshRequestCount()).toBe(1);
+      const manReq = ws.sentMessages().find((m) => m.type === CONTROLLED_NODE_WORKER_REFRESH_MSG.REQUEST)!;
+      expect(typeof manReq.attemptId).toBe('string');
+      inFlightAttemptId = String(manReq.attemptId);
+      expectedTotalAfterCatchup = 2;
+    }
 
     ws.emit('message', Buffer.from(JSON.stringify({
       type: DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS,
-      attemptId: manReq.attemptId,
+      attemptId: inFlightAttemptId,
       phase: CONTROLLED_NODE_WORKER_REFRESH_PHASE.STARTED,
       recordedAt: Date.now(),
     })));
     await flushMicrotasks();
 
-    // Publish target B (same version string, different SHA) while manual A is in flight!
+    // Publish target B (same version string, different SHA) while A is in flight!
     const targetB = writeLinuxWorker(dir, '2026.12.50-dev.1', '-b');
     await vi.advanceTimersByTimeAsync(CONTROLLED_NODE_WORKER_TARGET_CHECK_INTERVAL_MS + 50);
     ws.emit('message', Buffer.from(JSON.stringify({ type: 'heartbeat', daemonVersion: '2026.12.1-dev.1' })));
     await waitForReal(() => (bridge as unknown as { controlledNodeWorkerTargetSha256: string | null }).controlledNodeWorkerTargetSha256 === targetB.sha256);
-    expect(ws.refreshRequestCount()).toBe(1);
+    expect(ws.refreshRequestCount()).toBe(expectedTotalAfterCatchup - 1);
 
-    // Manual A finishes SUCCEEDED with targetA.sha256 -> MUST NOT mark B converged; immediately triggers auto B!
+    // In-flight A finishes SUCCEEDED (with or without optional artifactSha256) -> MUST NOT mark B converged; immediately triggers auto B!
     ws.emit('message', Buffer.from(JSON.stringify({
       type: DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS,
-      attemptId: manReq.attemptId,
+      attemptId: inFlightAttemptId,
       phase: CONTROLLED_NODE_WORKER_REFRESH_PHASE.SUCCEEDED,
       installedVersion: '2026.12.50-dev.1',
       targetVersion: '2026.12.50-dev.1',
-      artifactSha256: targetA.sha256,
+      ...(includeSha ? { artifactSha256: targetA.sha256 } : {}),
+      ...(reason ? { reason } : {}),
       recordedAt: Date.now(),
     })));
     await flushMicrotasks();
-    expect(ws.refreshRequestCount()).toBe(2);
-    const autoReqB = ws.sentMessages().filter((m) => m.type === CONTROLLED_NODE_WORKER_REFRESH_MSG.REQUEST)[1]!;
-    expect(autoReqB.attemptId).not.toBe(manReq.attemptId);
+    expect(ws.refreshRequestCount()).toBe(expectedTotalAfterCatchup);
+    const autoReqB = ws.sentMessages().filter((m) => m.type === CONTROLLED_NODE_WORKER_REFRESH_MSG.REQUEST)[expectedTotalAfterCatchup - 1]!;
+    expect(autoReqB.attemptId).not.toBe(inFlightAttemptId);
 
-    // Auto B succeeds -> converges cleanly and subsequent heartbeats stay at 2 requests.
+    // Auto B succeeds -> converges cleanly and subsequent heartbeats stay at expectedTotalAfterCatchup requests.
     ws.emit('message', Buffer.from(JSON.stringify({
       type: DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS,
       attemptId: autoReqB.attemptId,
@@ -1219,7 +1230,7 @@ describe('WsBridge automatic remote-desktop worker synchronization', () => {
     await vi.advanceTimersByTimeAsync(CONTROLLED_NODE_WORKER_TARGET_CHECK_INTERVAL_MS + 50);
     ws.emit('message', Buffer.from(JSON.stringify({ type: 'heartbeat', daemonVersion: '2026.12.1-dev.1' })));
     await flushMicrotasks();
-    expect(ws.refreshRequestCount()).toBe(2);
+    expect(ws.refreshRequestCount()).toBe(expectedTotalAfterCatchup);
   });
 
   it('blocks concurrent auto refresh and daemon.upgrade while manual refresh is sent-but-unacked, binds legacy STARTED cleanly, and flushes daemon first on terminal', async () => {

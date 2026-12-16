@@ -3792,12 +3792,13 @@ export class WsBridge {
     attemptId: string;
     generation: number;
     seq: number;
+    targetKey: string | null;
     sentAt: number;
     started: boolean;
     edgeMatchedAttemptId: boolean;
     legacyEdgeAttemptId: string | null;
   }>();
-  private activeExternalWorkerRefreshAttemptIds = new Set<string>();
+  private activeExternalWorkerRefreshTargets = new Map<string, string | null>();
   private activeExternalWorkerRefreshGeneration: number | null = null;
   private browserSockets = new Set<WebSocket>();
   private batchCreatedBrowsers = new WeakSet<WebSocket>();
@@ -8359,7 +8360,7 @@ export class WsBridge {
         this.clearAutoWorkerRefreshRetryTimer();
         this.autoWorkerRefreshInFlight = null;
         this.manualWorkerRefreshRequests.clear();
-        this.activeExternalWorkerRefreshAttemptIds.clear();
+        this.activeExternalWorkerRefreshTargets.clear();
         this.activeExternalWorkerRefreshGeneration = null;
         this.autoWorkerRefreshLastFailedTargetKey = null;
         this.autoWorkerRefreshConflictTargetKey = null;
@@ -9740,7 +9741,7 @@ export class WsBridge {
         this.autoWorkerRefreshDeferredForBusy = false;
         this.autoWorkerRefreshInFlight = null;
         this.manualWorkerRefreshRequests.clear();
-        this.activeExternalWorkerRefreshAttemptIds.clear();
+        this.activeExternalWorkerRefreshTargets.clear();
         this.activeExternalWorkerRefreshGeneration = null;
         this.autoWorkerRefreshConflictTargetKey = null;
         this.autoWorkerRefreshNonConvergedStatusAttemptId = null;
@@ -18764,6 +18765,7 @@ export class WsBridge {
           attemptId,
           generation: expectedGeneration,
           seq: this.nextWorkerRefreshDispatchSeq++,
+          targetKey: this.currentControlledNodeWorkerTargetKey(),
           sentAt: Date.now(),
           started: false,
           edgeMatchedAttemptId: false,
@@ -18794,7 +18796,7 @@ export class WsBridge {
     if (this.autoWorkerRefreshInFlight?.generation === this.daemonGeneration) return true;
     if (this.manualWorkerRefreshRequests.size > 0) return true;
     if (this.activeExternalWorkerRefreshGeneration === this.daemonGeneration
-      && this.activeExternalWorkerRefreshAttemptIds.size > 0) {
+      && this.activeExternalWorkerRefreshTargets.size > 0) {
       return true;
     }
     return false;
@@ -18953,7 +18955,7 @@ export class WsBridge {
       this.autoWorkerRefreshInFlight = null;
     }
     if (this.activeExternalWorkerRefreshGeneration !== gen) {
-      this.activeExternalWorkerRefreshAttemptIds.clear();
+      this.activeExternalWorkerRefreshTargets.clear();
       this.activeExternalWorkerRefreshGeneration = gen;
     }
 
@@ -18972,7 +18974,7 @@ export class WsBridge {
         return { owner: 'manual', manualKey: key };
       }
     }
-    if (this.activeExternalWorkerRefreshAttemptIds.has(status.attemptId)) {
+    if (this.activeExternalWorkerRefreshTargets.has(status.attemptId)) {
       return { owner: 'external' };
     }
     if (
@@ -19026,6 +19028,14 @@ export class WsBridge {
     const autoSnapshot = owner === 'auto' && this.autoWorkerRefreshInFlight
       ? { ...this.autoWorkerRefreshInFlight }
       : null;
+    const manualSnapshot = classified.owner === 'manual'
+      ? this.manualWorkerRefreshRequests.get(classified.manualKey) ?? null
+      : null;
+    const hasExternalSnapshot = owner === 'external'
+      && this.activeExternalWorkerRefreshTargets.has(status.attemptId);
+    const externalSnapshotTargetKey = hasExternalSnapshot
+      ? (this.activeExternalWorkerRefreshTargets.get(status.attemptId) ?? null)
+      : undefined;
 
     const fallbackTargetVersion = status.phase === CONTROLLED_NODE_WORKER_REFRESH_PHASE.SUCCEEDED
       ? null
@@ -19041,7 +19051,10 @@ export class WsBridge {
         if (entry) entry.started = true;
       } else {
         this.activeExternalWorkerRefreshGeneration = this.daemonGeneration;
-        this.activeExternalWorkerRefreshAttemptIds.add(status.attemptId);
+        this.activeExternalWorkerRefreshTargets.set(
+          status.attemptId,
+          this.currentControlledNodeWorkerTargetKey(),
+        );
       }
       return;
     }
@@ -19051,7 +19064,7 @@ export class WsBridge {
     } else if (classified.owner === 'manual') {
       this.manualWorkerRefreshRequests.delete(classified.manualKey);
     } else {
-      this.activeExternalWorkerRefreshAttemptIds.delete(status.attemptId);
+      this.activeExternalWorkerRefreshTargets.delete(status.attemptId);
     }
 
     const flushPendingDaemonUpgradeFirst = (): void => {
@@ -19080,7 +19093,18 @@ export class WsBridge {
         this.reportedControlledWorkerSha256 = null;
       }
 
-      const inFlightTargetKey = autoSnapshot?.targetKey ?? null;
+      const inFlightTargetKey = autoSnapshot
+        ? autoSnapshot.targetKey
+        : manualSnapshot
+          ? manualSnapshot.targetKey
+          : externalSnapshotTargetKey;
+      const targetSwitched = Boolean(
+        targetKey
+        && (
+          (inFlightTargetKey !== undefined && inFlightTargetKey !== targetKey)
+          || this.autoWorkerRefreshPendingTargetKey === targetKey
+        ),
+      );
       const versionMatches = Boolean(status.installedVersion || status.targetVersion)
         && (!status.installedVersion || status.installedVersion === targetVersion)
         && (!status.targetVersion || status.targetVersion === targetVersion);
@@ -19088,9 +19112,7 @@ export class WsBridge {
         || status.artifactSha256 === targetSha256
         || status.artifactSha256 === targetPkgSha;
       const staleAttemptForDifferentTarget = Boolean(
-        inFlightTargetKey
-        && targetKey
-        && inFlightTargetKey !== targetKey
+        targetSwitched
         && (
           !status.artifactSha256
           || (status.artifactSha256 !== targetSha256 && status.artifactSha256 !== targetPkgSha)
@@ -19130,7 +19152,6 @@ export class WsBridge {
       flushPendingDaemonUpgradeFirst();
       if (this.hasInFlightControlledNodeWorkerRefresh()) return;
 
-      const targetSwitched = Boolean(inFlightTargetKey && targetKey && inFlightTargetKey !== targetKey);
       const pendingCatchup = Boolean(targetKey && this.autoWorkerRefreshPendingTargetKey === targetKey);
       if (pendingCatchup) {
         this.autoWorkerRefreshPendingTargetKey = null;
