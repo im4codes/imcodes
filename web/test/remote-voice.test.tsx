@@ -10676,6 +10676,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     const prevRawStop = (streamingBridge as Record<string, unknown>).stopRawPcmCapture;
     const prevRawStartNoPrompt = (streamingBridge as Record<string, unknown>).startRawPcmCaptureWithoutPrompt;
     const prevTranscribePcm = (streamingBridge as Record<string, unknown>).transcribePcm;
+    const prevTranscribeSystemPcm = (streamingBridge as Record<string, unknown>).transcribeSystemPcm;
     const prevEngine = VoiceInput.getVoiceRecognitionEngine();
     const prevPlatformAvail = platformBridge.available.getMockImplementation();
 
@@ -10697,6 +10698,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
               { name: 'startRawPcmCaptureWithoutPrompt', rtype: 'promise' },
               { name: 'stopRawPcmCapture', rtype: 'promise' },
               { name: 'transcribePcm', rtype: 'promise' },
+              { name: 'transcribeSystemPcm', rtype: 'promise' },
             ],
           },
         ],
@@ -10722,7 +10724,15 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
         platformListeners.listeningState?.({ status: 'stopped' });
       });
 
-      const runTakeoverScenario = async (mode: 'exhaust_merge' | 'delayed_prefix_wait' | 'delayed_prefix_abort' | 'avail_fallback') => {
+      const runTakeoverScenario = async (
+        mode:
+          | 'exhaust_merge'
+          | 'exhaust_model_missing_fallback'
+          | 'delayed_prefix_wait'
+          | 'delayed_prefix_abort'
+          | 'avail_fallback'
+          | 'avail_fallback_abort',
+      ) => {
         vi.useFakeTimers();
         let latestCaptureToken: string | undefined;
         let resolveStopRaw!: () => void;
@@ -10737,7 +10747,9 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
         (streamingBridge as Record<string, unknown>).stopRawPcmCapture = stopRaw;
         markNativeRawPcmPermissionKnownGranted(true);
 
-        streamingBridge.available.mockResolvedValue({ available: mode !== 'avail_fallback' });
+        const isAvailFallback = mode === 'avail_fallback' || mode === 'avail_fallback_abort';
+        const isModelMissingFallback = isAvailFallback || mode === 'exhaust_model_missing_fallback';
+        streamingBridge.available.mockResolvedValue({ available: !isAvailFallback });
         const builtinStartCalls: Array<Record<string, unknown>> = [];
         streamingBridge.start.mockReset();
         streamingBridge.start.mockImplementation(async (opts?: Record<string, unknown>) => {
@@ -10749,6 +10761,9 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
 
         let resolveDelayedTranscribe: ((res: { text: string }) => void) | null = null;
         const transcribePcm = vi.fn(async () => {
+          if (isModelMissingFallback) {
+            throw new Error('Offline speech model missing');
+          }
           if (mode === 'delayed_prefix_wait' || mode === 'delayed_prefix_abort') {
             return new Promise<{ text: string }>((res) => {
               resolveDelayedTranscribe = res;
@@ -10756,7 +10771,16 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
           }
           return { text: '前半句' };
         });
+        const transcribeSystemPcm = vi.fn(async () => {
+          if (mode === 'avail_fallback_abort') {
+            return new Promise<{ text: string }>((res) => {
+              resolveDelayedTranscribe = res;
+            });
+          }
+          return { text: mode === 'exhaust_model_missing_fallback' ? '系统兜底前半句' : '系统前半句' };
+        });
         (streamingBridge as Record<string, unknown>).transcribePcm = transcribePcm;
+        (streamingBridge as Record<string, unknown>).transcribeSystemPcm = transcribeSystemPcm;
 
         resetRemoteVoiceClientForTesting({
           primaryDeviceId: 'pc-1',
@@ -10797,17 +10821,19 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
         expect(await startP).toBe(true);
         expect(listeningEvents).toEqual([true]);
         expect(platformBridge.start).toHaveBeenCalledTimes(1);
-        expect(builtinStartCalls).toHaveLength(mode === 'avail_fallback' ? 0 : 3);
-        expect(transcribePcm).toHaveBeenCalledTimes(1);
+        expect(builtinStartCalls).toHaveLength(isAvailFallback ? 0 : 3);
+        expect(transcribePcm).toHaveBeenCalledTimes(isAvailFallback ? 0 : 1);
+        expect(transcribeSystemPcm).toHaveBeenCalledTimes(isModelMissingFallback ? 1 : 0);
 
-        if (mode === 'delayed_prefix_abort') {
+        if (mode === 'delayed_prefix_abort' || mode === 'avail_fallback_abort') {
           const abortP = VoiceInput.stopListening({ abort: true });
           await vi.advanceTimersByTimeAsync(20);
           await abortP;
           resolveDelayedTranscribe?.({ text: '不应回填' });
           await vi.advanceTimersByTimeAsync(20);
           expect(listeningEvents).toEqual([true, false]);
-          expect(transcribePcm).toHaveBeenCalledTimes(1);
+          expect(transcribePcm).toHaveBeenCalledTimes(isAvailFallback ? 0 : 1);
+          expect(transcribeSystemPcm).toHaveBeenCalledTimes(isAvailFallback ? 1 : 0);
           expect(results).toEqual([]);
         } else {
           platformListeners.partialResults?.({ matches: ['后半句'] });
@@ -10821,19 +10847,30 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
           await vi.advanceTimersByTimeAsync(20);
           await stopP;
           expect(listeningEvents).toEqual([true, false]);
-          expect(transcribePcm).toHaveBeenCalledTimes(1);
+          expect(transcribePcm).toHaveBeenCalledTimes(isAvailFallback ? 0 : 1);
+          expect(transcribeSystemPcm).toHaveBeenCalledTimes(isModelMissingFallback ? 1 : 0);
           expect(errors).toEqual([]);
+          const expectedPrefix =
+            mode === 'delayed_prefix_wait'
+              ? '延迟前半句'
+              : mode === 'avail_fallback'
+                ? '系统前半句'
+                : mode === 'exhaust_model_missing_fallback'
+                  ? '系统兜底前半句'
+                  : '前半句';
           expect(results.filter((r) => r.isFinal)).toEqual([
-            { text: mode === 'delayed_prefix_wait' ? '延迟前半句后半句' : '前半句后半句', isFinal: true },
+            { text: `${expectedPrefix}后半句`, isFinal: true },
           ]);
         }
         vi.useRealTimers();
       };
 
       await runTakeoverScenario('exhaust_merge');
+      await runTakeoverScenario('exhaust_model_missing_fallback');
       await runTakeoverScenario('delayed_prefix_wait');
       await runTakeoverScenario('delayed_prefix_abort');
       await runTakeoverScenario('avail_fallback');
+      await runTakeoverScenario('avail_fallback_abort');
     } finally {
       vi.useRealTimers();
       VoiceInput.setVoiceRecognitionEngine(prevEngine);
@@ -10848,6 +10885,8 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       else (streamingBridge as Record<string, unknown>).startRawPcmCaptureWithoutPrompt = prevRawStartNoPrompt;
       if (prevTranscribePcm === undefined) delete (streamingBridge as Record<string, unknown>).transcribePcm;
       else (streamingBridge as Record<string, unknown>).transcribePcm = prevTranscribePcm;
+      if (prevTranscribeSystemPcm === undefined) delete (streamingBridge as Record<string, unknown>).transcribeSystemPcm;
+      else (streamingBridge as Record<string, unknown>).transcribeSystemPcm = prevTranscribeSystemPcm;
       if (prevPlatformAvail) platformBridge.available.mockImplementation(prevPlatformAvail);
       streamingBridge.start.mockReset();
       platformBridge.start.mockReset();

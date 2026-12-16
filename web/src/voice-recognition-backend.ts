@@ -335,35 +335,55 @@ export function isNativeOfflineModelShellOutdated(): boolean {
   return isIosNativePlatform() && isStreamingSpeechAvailable() && getNativeOfflineSpeechModelManager() === null;
 }
 
-/** True when active native engine exposes offline PCM buffer finalization (`transcribeSystemPcm` for `'system'`, `transcribePcm` for `'builtin'`). */
-export function isNativeTranscribePcmSupported(): boolean {
+/** True when active (or requested) native engine exposes offline PCM buffer finalization (`transcribeSystemPcm` for `'system'`, `transcribePcm` for `'builtin'`). */
+export function isNativeTranscribePcmSupported(engineOverride?: 'builtin' | 'system'): boolean {
   if (!isStreamingSpeechAvailable()) return false;
-  const methodName = getVoiceRecognitionEngine() === 'system' ? 'transcribeSystemPcm' : 'transcribePcm';
+  const effectiveEngine = engineOverride ?? getVoiceRecognitionEngine();
+  const methodName = effectiveEngine === 'system' ? 'transcribeSystemPcm' : 'transcribePcm';
   const candidate = StreamingSpeech as unknown as Partial<NativeSpeechRecognition> & Record<string, unknown>;
   return hasNativePluginMethods(STREAMING_SPEECH_PLUGIN_NAME, candidate, [methodName])
     && typeof candidate[methodName] === 'function';
 }
 
-/** Transcribe a finalized 16kHz Int16 PCM buffer via the active native engine without opening live mic capture. */
+/** Transcribe a finalized 16kHz Int16 PCM buffer via the selected or active native engine without opening live mic capture. */
 export async function transcribeNativePcm(options: {
   pcmBase64: string;
   language?: string;
   hotwords?: string[];
+  engine?: 'builtin' | 'system';
+  fallbackToSystem?: boolean;
 }): Promise<{ ok: true; text: string } | { ok: false; unimplemented?: boolean; error: string }> {
-  if (!isNativeTranscribePcmSupported()) {
+  const primaryEngine: 'builtin' | 'system' =
+    options.engine ?? (getVoiceRecognitionEngine() === 'system' ? 'system' : 'builtin');
+  const canUseSystemFallback =
+    Boolean(options.fallbackToSystem)
+    && primaryEngine === 'builtin'
+    && isNativeTranscribePcmSupported('system');
+  if (!isNativeTranscribePcmSupported(primaryEngine)) {
+    if (canUseSystemFallback) {
+      return transcribeNativePcm({ ...options, engine: 'system', fallbackToSystem: false });
+    }
     return { ok: false, unimplemented: true, error: 'transcribePcm not supported' };
   }
   const candidate = StreamingSpeech as unknown as Partial<NativeSpeechRecognition>;
-  const useSystem = getVoiceRecognitionEngine() === 'system';
+  const useSystem = primaryEngine === 'system';
   try {
+    const { pcmBase64, language, hotwords } = options;
     const res = useSystem
       ? await candidate.transcribeSystemPcm!({
-          pcmBase64: options.pcmBase64,
-          ...(options.language ? { language: options.language } : {}),
+          pcmBase64,
+          ...(language ? { language } : {}),
         })
-      : await candidate.transcribePcm!(options);
+      : await candidate.transcribePcm!({
+          pcmBase64,
+          ...(language ? { language } : {}),
+          ...(hotwords !== undefined ? { hotwords } : {}),
+        });
     return { ok: true, text: typeof res?.text === 'string' ? res.text : '' };
   } catch (err) {
+    if (canUseSystemFallback) {
+      return transcribeNativePcm({ ...options, engine: 'system', fallbackToSystem: false });
+    }
     if (isCapacitorUnimplementedError(err)) {
       return { ok: false, unimplemented: true, error: 'UNIMPLEMENTED' };
     }

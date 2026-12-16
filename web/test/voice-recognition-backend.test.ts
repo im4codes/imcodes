@@ -243,6 +243,21 @@ describe('shared native voice bridge', () => {
       await expect(newIos.transcribeNativePcm({ pcmBase64: 'BBB=', language: 'en-US', hotwords: ['HW'] }))
         .resolves.toEqual({ ok: true, text: 'qwen result' });
       expect(transcribePcm).toHaveBeenCalledWith({ pcmBase64: 'BBB=', language: 'en-US', hotwords: ['HW'] });
+
+      // 4. Per-call engine override and fallbackToSystem handle missing offline model without mutating persistent preference
+      expect(newIos.isNativeTranscribePcmSupported('system')).toBe(true);
+      transcribeSystemPcm.mockClear();
+      await expect(newIos.transcribeNativePcm({ pcmBase64: 'CCC=', language: 'zh-Hans', engine: 'system' }))
+        .resolves.toEqual({ ok: true, text: 'apple result' });
+      expect(transcribeSystemPcm).toHaveBeenCalledWith({ pcmBase64: 'CCC=', language: 'zh-Hans' });
+      expect(newIos.getVoiceRecognitionEngine()).toBe('builtin');
+
+      transcribePcm.mockRejectedValueOnce(new Error('Offline speech model missing'));
+      transcribeSystemPcm.mockClear();
+      await expect(newIos.transcribeNativePcm({ pcmBase64: 'DDD=', language: 'en-US', hotwords: ['HW'], fallbackToSystem: true }))
+        .resolves.toEqual({ ok: true, text: 'apple result' });
+      expect(transcribeSystemPcm).toHaveBeenCalledWith({ pcmBase64: 'DDD=', language: 'en-US' });
+      expect(newIos.getVoiceRecognitionEngine()).toBe('builtin');
     } finally {
       delete (bridges.streaming as Record<string, unknown>).transcribePcm;
       delete (bridges.streaming as Record<string, unknown>).transcribeSystemPcm;
@@ -379,6 +394,21 @@ describe('shared native voice bridge', () => {
       await expect(newIos.transcribeNativePcm({ pcmBase64: 'BBB=', language: 'en-US', hotwords: ['HW'] }))
         .resolves.toEqual({ ok: true, text: 'qwen result' });
       expect(transcribePcm).toHaveBeenCalledWith({ pcmBase64: 'BBB=', language: 'en-US', hotwords: ['HW'] });
+
+      // 4. Per-call engine override and fallbackToSystem handle missing offline model without mutating persistent preference
+      expect(newIos.isNativeTranscribePcmSupported('system')).toBe(true);
+      transcribeSystemPcm.mockClear();
+      await expect(newIos.transcribeNativePcm({ pcmBase64: 'CCC=', language: 'zh-Hans', engine: 'system' }))
+        .resolves.toEqual({ ok: true, text: 'apple result' });
+      expect(transcribeSystemPcm).toHaveBeenCalledWith({ pcmBase64: 'CCC=', language: 'zh-Hans' });
+      expect(newIos.getVoiceRecognitionEngine()).toBe('builtin');
+
+      transcribePcm.mockRejectedValueOnce(new Error('Offline speech model missing'));
+      transcribeSystemPcm.mockClear();
+      await expect(newIos.transcribeNativePcm({ pcmBase64: 'DDD=', language: 'en-US', hotwords: ['HW'], fallbackToSystem: true }))
+        .resolves.toEqual({ ok: true, text: 'apple result' });
+      expect(transcribeSystemPcm).toHaveBeenCalledWith({ pcmBase64: 'DDD=', language: 'en-US' });
+      expect(newIos.getVoiceRecognitionEngine()).toBe('builtin');
     } finally {
       delete (bridges.streaming as Record<string, unknown>).transcribePcm;
       delete (bridges.streaming as Record<string, unknown>).transcribeSystemPcm;

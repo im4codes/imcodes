@@ -1423,7 +1423,7 @@ function canFinalizeBufferedPcm(): boolean {
     return _cachedPcModelChoice !== 'system';
   }
   if (isCapacitorNative()) {
-    return isNativeTranscribePcmSupported();
+    return isNativeTranscribePcmSupported() || isNativeTranscribePcmSupported('system');
   }
   return false;
 }
@@ -1452,14 +1452,23 @@ function getUnconsumedOwnerBufferedPcm(owner: CaptureOwner | null, session?: Nat
 function startSystemPrefixTranscriptionIfRecognizerCannotAcceptInitialPcm(
   session: NativeSession,
   target: NativeSpeechRecognition,
+  options?: { preferSystemEngine?: boolean },
 ): void {
   if (session.isPcApp || target !== getPlatformFallbackSpeechRecognition()) return;
   const pcm = getUnconsumedOwnerBufferedPcm(session.owner, session);
-  if (!pcm || !isCapacitorNative() || !isNativeTranscribePcmSupported()) return;
+  if (!pcm || !isCapacitorNative()) return;
+  const preferSystem = Boolean(options?.preferSystemEngine) || getVoiceRecognitionEngine() === 'system';
+  const engine: 'builtin' | 'system' = preferSystem && isNativeTranscribePcmSupported('system')
+    ? 'system'
+    : (isNativeTranscribePcmSupported() ? 'builtin' : 'system');
+  if (!isNativeTranscribePcmSupported(engine)) return;
   session.owner.bufferedPcmConsumed = true;
   session.owner.unstartedBufferedPcm = undefined;
   session.fallbackPcm = undefined;
-  startSystemInitialPcmPrefixTranscription(session.owner, pcm, session.prefixSignal);
+  startSystemInitialPcmPrefixTranscription(session.owner, pcm, session.prefixSignal, {
+    engine,
+    fallbackToSystem: true,
+  });
 }
 
 function ensureOwnerBufferedPcmFinalization(
@@ -1669,6 +1678,7 @@ async function finalizeBufferedSpeechOnOwner(
           ...(ownerHotwords && ownerHotwords.length > 0 && isStreamingSpeechAvailable() && getVoiceRecognitionEngine() !== 'system'
             ? { hotwords: ownerHotwords }
             : {}),
+          fallbackToSystem: true,
         }),
         NATIVE_STOP_DRAIN_MS,
         'Offline transcription timed out',
@@ -3213,7 +3223,9 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
 
     const locale = pickRecognitionLocale();
     const effectiveLocale = locale ?? (recognition !== primaryRecognition ? pickWebAutoLocale() : undefined);
-    startSystemPrefixTranscriptionIfRecognizerCannotAcceptInitialPcm(session, recognition);
+    startSystemPrefixTranscriptionIfRecognizerCannotAcceptInitialPcm(session, recognition, {
+      preferSystemEngine: !session.isPcApp && recognition !== primaryRecognition,
+    });
     const startOpts = {
       ...(effectiveLocale ? { language: effectiveLocale } : {}),
       partialResults: true,
@@ -5986,9 +5998,13 @@ function startSystemInitialPcmPrefixTranscription(
   owner: CaptureOwner,
   initialPcm: Int16Array,
   handoffSignal?: AbortSignal,
+  options?: { engine?: 'builtin' | 'system'; fallbackToSystem?: boolean },
 ): void {
   const pcmBase64 = encodeInt16PcmToBase64(initialPcm);
   const locale = pickRecognitionLocale();
+  const ownerHotwords = owner.hotwords?.asrTerms ?? owner.hotwords?.terms;
+  const resolvedEngine: 'builtin' | 'system' =
+    options?.engine ?? (getVoiceRecognitionEngine() === 'system' ? 'system' : 'builtin');
   const abortCtrl = new AbortController();
   const abort = () => abortCtrl.abort();
   const onHandoffAbort = () => abort();
@@ -6009,6 +6025,9 @@ function startSystemInitialPcmPrefixTranscription(
           transcribeNativePcm({
             pcmBase64,
             ...(locale ? { language: locale } : {}),
+            ...(resolvedEngine === 'builtin' && ownerHotwords && ownerHotwords.length > 0 ? { hotwords: ownerHotwords } : {}),
+            engine: resolvedEngine,
+            fallbackToSystem: options?.fallbackToSystem ?? true,
           }),
           new Promise<never>((_, reject) => {
             timeoutTimer = setTimeout(() => {
