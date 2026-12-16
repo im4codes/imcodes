@@ -11480,6 +11480,16 @@ html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab-bar::after {
   background-image: linear-gradient(180deg, rgba(232, 239, 249, 0.88) 0%, rgba(220, 230, 244, 0.84) 100%);
 }
 
+html[data-theme="light"] .tab-bar:has(.tab-context-menu),
+html[data-theme="light"] .layout .tab-bar:has(.tab-context-menu),
+html[data-theme="light"] .layout.layout-mobile .tab-bar:has(.tab-context-menu),
+html[data-theme="light"].pro-unlocked .layout .tab-bar:has(.tab-context-menu),
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab-bar:has(.tab-context-menu),
+html[data-theme="light"][data-native-platform="android"] .tab-bar:has(.tab-context-menu),
+html[data-theme="light"][data-native-platform="android"] .layout .tab-bar:has(.tab-context-menu) {
+  z-index: 100;
+}
+
 html[data-theme="light"] .tab,
 html[data-theme="light"] .layout .tab,
 html[data-theme="light"] .layout.layout-mobile .tab,
@@ -11835,6 +11845,19 @@ html[data-theme="light"] .chat-titlebar::before {
   pointer-events: none;
   background-color: rgba(255, 255, 255, 0.76);
   background-image: var(--lg-surface);
+}
+
+html[data-theme="light"] .chat-titlebar:has(> .task-pair-status-panel:not(.is-collapsed):not(.is-fullscreen)) {
+  z-index: 25;
+}
+
+html[data-theme="light"] .chat-titlebar:has(.message-pins-panel, .chat-tts-settings-popover, .font-prefs-popover) {
+  z-index: 60;
+}
+
+html[data-theme="light"] .chat-titlebar:has(> .task-pair-status-panel.is-mobile.is-fullscreen:not(.is-collapsed)) {
+  isolation: auto;
+  z-index: auto;
 }
 
 html[data-theme="light"] .chat-pinned-last-sent,

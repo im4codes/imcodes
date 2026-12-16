@@ -5480,4 +5480,252 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
       await browser.close();
     }
   });
+
+  it('keeps Light mobile task-pair panels, titlebar popovers, and tab context menu unoccluded at 390x844 and <=350px', { timeout: 60000 }, async () => {
+    const { chromium } = await import('playwright');
+    const executablePath = resolveChromiumExecutable(chromium);
+    if (!executablePath) return;
+
+    const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+    const baseCss = readFileSync(resolve(webRoot, 'src/styles.css'), 'utf8');
+    const lightCss = readFileSync(resolve(webRoot, 'src/styles-light.css'), 'utf8');
+
+    const browser = await chromium.launch({ executablePath, args: ['--no-sandbox'] });
+    try {
+      const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      await page.setContent(`<!doctype html><html><head><meta charset="utf-8"></head><body style="margin:0;"></body></html>`);
+      await page.addStyleTag({ content: baseCss });
+      const lightStyleHandle = await page.addStyleTag({ content: lightCss });
+
+      const waitFrame = () => page.evaluate(() => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))));
+
+      type VariantConfig = { htmlCls: string; nativePlatform: string | null; width: number; height: number; panelMaxH: string };
+      const variants: VariantConfig[] = [
+        { htmlCls: 'pro-unlocked', nativePlatform: 'ios', width: 390, height: 844, panelMaxH: '620px' },
+        { htmlCls: '', nativePlatform: null, width: 390, height: 844, panelMaxH: '620px' },
+        { htmlCls: 'pro-unlocked', nativePlatform: 'ios', width: 340, height: 700, panelMaxH: '500px' },
+      ];
+
+      for (const variant of variants) {
+        await page.setViewportSize({ width: variant.width, height: variant.height });
+        const setupDom = async (opts: {
+          panelMode: 'collapsed' | 'fullscreen' | 'overlay';
+          popover?: 'pins' | 'tts' | 'font' | null;
+          tabMenu?: boolean;
+          expandedComposer?: boolean;
+          theme?: 'light' | 'dark';
+        }) => {
+          await page.evaluate(({ v, o }) => {
+            document.documentElement.dataset.theme = o.theme ?? 'light';
+            document.documentElement.className = v.htmlCls;
+            if (v.nativePlatform) document.documentElement.setAttribute('data-native-platform', v.nativePlatform);
+            else document.documentElement.removeAttribute('data-native-platform');
+
+            const panelClass =
+              o.panelMode === 'fullscreen'
+                ? 'task-pair-status-panel is-mobile is-fullscreen'
+                : o.panelMode === 'overlay'
+                  ? 'task-pair-status-panel is-mobile is-overlay'
+                  : 'task-pair-status-panel is-mobile is-collapsed';
+
+            const panelContent =
+              o.panelMode === 'collapsed'
+                ? `<button type="button" class="task-pair-status-toggle task-pair-status-compact"><span class="task-pair-status-icons"><span class="task-pair-status-icon is-running">▶ 1</span><span class="task-pair-status-mobile-label">Tasks</span></span></button>`
+                : `<button type="button" class="task-pair-status-toggle" aria-expanded="true"><strong>Task Status</strong><span class="task-pair-status-summary"><span class="task-pair-status-icon is-running">▶ 1</span><span class="task-pair-status-collapse-icon" aria-label="Collapse">×</span></span></button><div class="task-pair-status-body"><div class="task-pair-status-rows">${Array.from({ length: 12 }, (_, idx) => `<div class="task-pair-status-row" data-row-idx="${idx}"><div class="task-pair-status-row-main"><span class="task-pair-status-session">Task row ${idx + 1}</span><span class="task-pair-status-row-meta">working</span></div></div>`).join('')}</div></div>`;
+
+            const pinsHtml = o.popover === 'pins'
+              ? `<div class="message-pins-panel" style="height:260px;"><div class="message-pins-list"><div class="message-pin-row"><button type="button" class="message-pin-open">Jump to pinned message</button></div></div></div>`
+              : '';
+            const ttsHtml = o.popover === 'tts'
+              ? `<div class="chat-tts-settings-popover" style="top:138px;right:8px;"><div class="chat-tts-settings-row"><span class="chat-tts-settings-label">Auto Read</span><button type="button" class="chat-tts-settings-switch">On</button></div></div>`
+              : '';
+            const fontHtml = o.popover === 'font'
+              ? `<div class="font-prefs-popover" style="position:absolute;top:calc(100% + 4px);left:0;z-index:80;width:240px;height:220px;"><button type="button" class="font-prefs-size-btn">+</button></div>`
+              : '';
+            const tabMenuHtml = o.tabMenu
+              ? `<div class="tab-context-menu" style="left:16px;top:92px;width:190px;"><button type="button" class="menu-item session-action-menu-item">Pin tab</button><button type="button" class="menu-item session-action-menu-item">Rename tab</button><button type="button" class="menu-item menu-item-danger session-action-menu-item">Close tab</button></div>`
+              : '';
+            const controlsCls = o.expandedComposer ? 'controls-wrapper controls-wrapper-mobile-expanded' : 'controls-wrapper';
+            const composerCls = o.expandedComposer ? 'controls-composer controls-composer-mobile-expanded' : 'controls-composer';
+
+            document.body.innerHTML = `
+              <div class="layout layout-mobile" style="height:${v.height}px;">
+                <div class="main" style="flex:1;min-width:0;display:flex;flex-direction:column;">
+                  <div class="mobile-server-bar" style="display:flex;height:44px;align-items:center;justify-content:space-between;padding:7px 9px;">
+                    <button type="button" class="mobile-sidebar-toggle">☰</button>
+                    <button type="button" class="mobile-server-btn"><span class="mobile-server-btn-name">mini</span></button>
+                    <div class="mobile-server-actions"><button type="button" class="view-toggle">Term</button></div>
+                  </div>
+                  <div class="tab-bar" style="min-height:50px;">
+                    <button type="button" class="tab active">Brain</button>
+                    ${tabMenuHtml}
+                  </div>
+                  <div class="chat-view-wrap" style="flex:1;min-height:0;">
+                    <div class="chat-top-actions"><button type="button" class="chat-panel-toggle">⊞</button></div>
+                    <div class="chat-main" style="flex:1;min-height:0;">
+                      <div class="chat-titlebar" style="display:flex;align-items:center;gap:6px;padding:4px 8px;min-height:34px;">
+                        <div style="position:relative;display:inline-flex;">
+                          <button type="button" class="font-prefs-trigger">Aa</button>
+                          ${fontHtml}
+                        </div>
+                        <button type="button" class="message-pins-summary">Pins</button>
+                        ${pinsHtml}
+                        ${ttsHtml}
+                        <div class="${panelClass}" style="--task-pair-panel-max-h:${v.panelMaxH};">${panelContent}</div>
+                      </div>
+                      <div class="chat-pinned-last-sent" style="min-height:36px;">
+                        <div class="chat-pinned-last-sent-meta"><span class="chat-pinned-last-sent-label">Last sent</span></div>
+                        <span class="chat-pinned-last-sent-text">Pinned last message banner text that must stay under expanded overlays</span>
+                      </div>
+                      <div class="chat-scroll-region" style="flex:1;min-height:0;overflow:auto;">
+                        <div class="chat-view" style="height:500px;padding:12px;">
+                          <div class="chat-assistant" style="height:180px;">Assistant response body</div>
+                        </div>
+                      </div>
+                      <div class="${controlsCls}">
+                        <div class="controls">
+                          ${o.expandedComposer ? '<div class="controls-composer-backdrop"></div><button type="button" class="btn-input-expand-floating" aria-label="Collapse">↙</button>' : ''}
+                          <div class="${composerCls}" style="min-height:44px;">
+                            <div class="controls-input" contenteditable="true">Draft</div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            `;
+          }, { v: variant, o: opts });
+          await waitFrame();
+        };
+
+        const checkHit = (selector: string) => page.evaluate((sel) => {
+          const el = document.querySelector(sel) as HTMLElement | null;
+          if (!el) return { found: false, hitOk: false, hitDesc: 'missing', rect: null };
+          const r = el.getBoundingClientRect();
+          const cx = Math.max(1, Math.min(window.innerWidth - 2, r.left + r.width / 2));
+          const cy = Math.max(1, Math.min(window.innerHeight - 2, r.top + r.height / 2));
+          const hit = document.elementFromPoint(cx, cy);
+          const hitOk = Boolean(hit && (hit === el || el.contains(hit)));
+          return {
+            found: true,
+            hitOk,
+            hitDesc: hit ? `${hit.tagName}.${String((hit as HTMLElement).className ?? '')}` : 'null',
+            rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height },
+          };
+        }, selector);
+
+        // 1. Collapsed strip + ::before glass
+        await setupDom({ panelMode: 'collapsed' });
+        const collapsedState = await page.evaluate(() => {
+          const tb = document.querySelector('.chat-titlebar')!;
+          const before = getComputedStyle(tb, '::before');
+          const toggle = tb.querySelector('.task-pair-status-panel .task-pair-status-toggle') as HTMLElement;
+          const r = toggle.getBoundingClientRect();
+          const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          return {
+            isolation: getComputedStyle(tb).isolation,
+            beforeBg: before.backgroundColor,
+            beforeZ: before.zIndex,
+            toggleHitOk: Boolean(hit && (hit === toggle || toggle.contains(hit))),
+            hitDesc: hit ? `${hit.tagName}.${String((hit as HTMLElement).className ?? '')}` : 'null',
+          };
+        });
+        expect(collapsedState.isolation, `Variant ${JSON.stringify(variant)} collapsed isolation`).toBe('isolate');
+        expect(collapsedState.beforeZ).toBe('-1');
+        expect(collapsedState.beforeBg).not.toBe('rgba(0, 0, 0, 0)');
+        expect(collapsedState.toggleHitOk, `Collapsed toggle occluded by ${collapsedState.hitDesc}`).toBe(true);
+
+        // 2. Fullscreen mobile task panel: escapes .chat-titlebar, covers mobile-server-bar / tab-bar / pinned / top-actions / controls
+        await setupDom({ panelMode: 'fullscreen' });
+        const fsMetrics = await page.evaluate(() => {
+          const tb = document.querySelector('.chat-titlebar')!;
+          const panel = document.querySelector('.task-pair-status-panel')!;
+          const pr = panel.getBoundingClientRect();
+          const topHit = document.elementFromPoint(Math.round(pr.left + pr.width / 2), 10);
+          const midY = Math.round(window.innerHeight * 0.65);
+          const bodyHit = document.elementFromPoint(Math.round(pr.left + pr.width / 2), midY);
+          const bottomHit = document.elementFromPoint(Math.round(pr.left + pr.width / 2), window.innerHeight - 16);
+          return {
+            tbIsolation: getComputedStyle(tb).isolation,
+            tbZ: getComputedStyle(tb).zIndex,
+            pr: { left: pr.left, top: pr.top, right: pr.right, bottom: pr.bottom },
+            topOk: Boolean(topHit && panel.contains(topHit)),
+            topDesc: topHit ? `${topHit.tagName}.${String((topHit as HTMLElement).className ?? '')}` : 'null',
+            bodyOk: Boolean(bodyHit && panel.contains(bodyHit)),
+            bodyDesc: bodyHit ? `${bodyHit.tagName}.${String((bodyHit as HTMLElement).className ?? '')}` : 'null',
+            bottomOk: Boolean(bottomHit && panel.contains(bottomHit)),
+            bottomDesc: bottomHit ? `${bottomHit.tagName}.${String((bottomHit as HTMLElement).className ?? '')}` : 'null',
+          };
+        });
+        expect(fsMetrics.tbIsolation).toBe('auto');
+        expect(fsMetrics.pr.left).toBeLessThanOrEqual(0);
+        expect(fsMetrics.pr.top).toBeLessThanOrEqual(0);
+        expect(fsMetrics.pr.right).toBeGreaterThanOrEqual(variant.width);
+        expect(fsMetrics.pr.bottom).toBeGreaterThanOrEqual(variant.height);
+        expect(fsMetrics.topOk, `Fullscreen top (y=10 over mobile-server-bar) hit ${fsMetrics.topDesc}`).toBe(true);
+        expect(fsMetrics.bodyOk, `Fullscreen body hit ${fsMetrics.bodyDesc}`).toBe(true);
+        expect(fsMetrics.bottomOk, `Fullscreen bottom (over controls-wrapper) hit ${fsMetrics.bottomDesc}`).toBe(true);
+        expect((await checkHit('.task-pair-status-panel .task-pair-status-toggle')).hitOk).toBe(true);
+        expect((await checkHit('.task-pair-status-panel .task-pair-status-collapse-icon')).hitOk).toBe(true);
+        expect((await checkHit('.task-pair-status-panel .task-pair-status-row[data-row-idx="0"]')).hitOk).toBe(true);
+        expect((await checkHit('.task-pair-status-panel .task-pair-status-row[data-row-idx="2"]')).hitOk).toBe(true);
+
+        // 3. Overlay mobile task panel: stays above .chat-top-actions, .chat-pinned-last-sent, .chat-scroll-region, .controls-wrapper while preserving ::before
+        await setupDom({ panelMode: 'overlay' });
+        const ovMetrics = await page.evaluate(() => {
+          const tb = document.querySelector('.chat-titlebar')!;
+          return {
+            tbZ: getComputedStyle(tb).zIndex,
+            beforeBg: getComputedStyle(tb, '::before').backgroundColor,
+          };
+        });
+        expect(ovMetrics.tbZ).toBe('25');
+        expect(ovMetrics.beforeBg).not.toBe('rgba(0, 0, 0, 0)');
+        expect((await checkHit('.task-pair-status-panel .task-pair-status-toggle')).hitOk).toBe(true);
+        expect((await checkHit('.task-pair-status-panel .task-pair-status-collapse-icon')).hitOk).toBe(true);
+        const row0Hit = await checkHit('.task-pair-status-panel .task-pair-status-row[data-row-idx="0"]');
+        expect(row0Hit.hitOk, `Overlay row 0 (over pinned-last-sent) hit ${row0Hit.hitDesc}`).toBe(true);
+        const row3Hit = await checkHit('.task-pair-status-panel .task-pair-status-row[data-row-idx="3"]');
+        expect(row3Hit.hitOk, `Overlay row 3 hit ${row3Hit.hitDesc}`).toBe(true);
+
+        // 4. Titlebar popovers (.message-pins-panel, .chat-tts-settings-popover, .font-prefs-popover)
+        await setupDom({ panelMode: 'collapsed', popover: 'pins' });
+        expect((await checkHit('.message-pins-panel .message-pin-open')).hitOk).toBe(true);
+        await setupDom({ panelMode: 'collapsed', popover: 'tts' });
+        expect((await checkHit('.chat-tts-settings-popover .chat-tts-settings-switch')).hitOk).toBe(true);
+        await setupDom({ panelMode: 'collapsed', popover: 'font' });
+        expect((await checkHit('.font-prefs-popover .font-prefs-size-btn')).hitOk).toBe(true);
+
+        // 5. Tab bar context menu + preserved ::after light chrome
+        await setupDom({ panelMode: 'collapsed', tabMenu: true });
+        const tabState = await page.evaluate(() => {
+          const bar = document.querySelector('.tab-bar')!;
+          return {
+            zIndex: getComputedStyle(bar).zIndex,
+            afterBg: getComputedStyle(bar, '::after').backgroundColor,
+          };
+        });
+        expect(tabState.zIndex).toBe('100');
+        expect(tabState.afterBg).not.toBe('rgba(0, 0, 0, 0)');
+        expect((await checkHit('.tab-context-menu .menu-item')).hitOk).toBe(true);
+        expect((await checkHit('.tab-context-menu .menu-item-danger')).hitOk).toBe(true);
+
+        // 6. Expanded mobile composer remains viewport-anchored above chrome
+        await setupDom({ panelMode: 'collapsed', expandedComposer: true });
+        expect((await checkHit('.controls-wrapper-mobile-expanded .btn-input-expand-floating')).hitOk).toBe(true);
+        expect((await checkHit('.controls-wrapper-mobile-expanded .controls-composer-mobile-expanded')).hitOk).toBe(true);
+
+        // 7. Dark baseline smoke check with styles-light.css disabled
+        await setupDom({ panelMode: 'fullscreen', theme: 'dark' });
+        await page.evaluate((el) => { (el as HTMLStyleElement).disabled = true; }, lightStyleHandle);
+        await waitFrame();
+        expect((await checkHit('.task-pair-status-panel .task-pair-status-row[data-row-idx="0"]')).hitOk).toBe(true);
+        await page.evaluate((el) => { (el as HTMLStyleElement).disabled = false; }, lightStyleHandle);
+      }
+    } finally {
+      await browser.close();
+    }
+  });
 });
