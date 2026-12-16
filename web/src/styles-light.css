@@ -13304,3 +13304,74 @@ html[data-theme="light"][data-native-platform="ios"] .remote-desktop-floating-sh
 html[data-theme="light"][data-native-platform="ios"] .supervision-task-console::before {
   background-color: rgba(255, 255, 255, 0.96);
 }
+
+/* AIKVM light-theme glass styling (strictly html[data-theme="light"] prefixed) */
+html[data-theme="light"] .remote-desktop-stage .kvm-video-canvas {
+  background: transparent;
+}
+
+html[data-theme="light"] .kvm-telemetry-pill {
+  background: rgba(241, 245, 249, 0.92);
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #1e293b;
+}
+
+html[data-theme="light"] .kvm-telemetry-pill.is-constrained {
+  background: #fef3c7;
+  border-color: rgba(180, 83, 9, 0.35);
+  color: #92400e;
+}
+
+html[data-theme="light"] .kvm-msd-trigger.is-active,
+html[data-theme="light"] .kvm-atx-trigger.is-active {
+  background: rgba(2, 132, 199, 0.14);
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .kvm-atx-popover,
+html[data-theme="light"] .kvm-msd-drawer {
+  background: rgba(255, 255, 255, 0.96);
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #0f172a;
+  box-shadow: 0 18px 40px rgba(15, 23, 42, 0.14);
+}
+
+html[data-theme="light"] .kvm-atx-leds {
+  color: #334155;
+}
+
+html[data-theme="light"] .kvm-atx-leds .is-on {
+  color: #15803d;
+}
+
+html[data-theme="light"] .kvm-atx-confirm {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.32);
+  color: #991b1b;
+}
+
+html[data-theme="light"] .kvm-msd-status-card,
+html[data-theme="light"] .kvm-msd-image-item {
+  background: rgba(248, 250, 252, 0.96);
+  border-color: rgba(15, 23, 42, 0.12);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .kvm-msd-non-otg,
+html[data-theme="light"] .kvm-unavailable-note {
+  background: #fffbeb;
+  border-color: rgba(180, 83, 9, 0.32);
+  color: #92400e;
+}
+
+html[data-theme="light"] .kvm-msd-url-row input,
+html[data-theme="light"] .kvm-msd-url-row select {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.2);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .kvm-error-note {
+  color: #b91c1c;
+}

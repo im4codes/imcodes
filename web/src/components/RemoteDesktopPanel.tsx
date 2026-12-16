@@ -128,6 +128,8 @@ import {
   type UseQuickDataResult,
 } from './QuickInputPanel.js';
 import { remoteDesktopDisplayName } from '../remote-desktop-display-name.js';
+import { isAikvmOnlyMachine } from '../remote-desktop-profile.js';
+import { KvmRemoteDesktopView } from './KvmRemoteDesktopView.js';
 import {
   INITIAL_REMOTE_DESKTOP_VIEWPORT,
   clampRemoteDesktopViewport,
@@ -555,7 +557,7 @@ function activeTransferProgress(rows: readonly RemoteDesktopTransferRow[]): {
   return { active: running.length, progress: Math.round(total / running.length) };
 }
 
-export function RemoteDesktopPanel({
+function WebRtcRemoteDesktopPanel({
   machine,
   connectionManager,
   ws = null,
@@ -5760,4 +5762,29 @@ export function RemoteDesktopPanel({
       {panelBody}
     </FloatingPanel>
   );
+}
+
+export function RemoteDesktopPanel(props: RemoteDesktopPanelProps) {
+  if (isAikvmOnlyMachine(props.machine)) {
+    return (
+      <KvmRemoteDesktopView
+        machine={props.machine}
+        ws={props.ws}
+        standalone={props.standalone}
+        embedded={props.embedded}
+        active={props.active}
+        visible={props.visible}
+        inputActive={props.inputActive}
+        onClose={props.onClose}
+        onAuthorityLost={props.onAuthorityLost}
+        zIndex={props.zIndex}
+        onFocus={props.onFocus}
+        quickData={props.quickData}
+        onMobileKeyboardOpenChange={props.onMobileKeyboardOpenChange}
+        menuBarHidden={props.menuBarHidden}
+        onShowMenuBar={props.onShowMenuBar}
+      />
+    );
+  }
+  return <WebRtcRemoteDesktopPanel {...props} />;
 }

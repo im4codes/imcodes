@@ -7,16 +7,18 @@ import {
 } from '../../shared/controlled-node-capabilities.js';
 
 // A controlled node sends its capability list in the auth frame. A server that
-// predates CONTROLLED_NODE_CAPABILITY_MAX_ITEMS = 40 enforced 32 and answered a
+// predates CONTROLLED_NODE_CAPABILITY_MAX_ITEMS = 48 enforced 32 and answered a
 // longer list by closing the connection (`invalid_capabilities`, code 4002): the
 // node could not connect at all until that server was upgraded. The registry is
-// longer than any one node's advertisement because it lists every platform's
-// entries (Windows, macOS and Linux each have their own), so the bound that
-// matters is per platform.
+// longer than any one node's advertisement because each platform and KVM role
+// has its own entries (Windows desktop, macOS desktop, Linux desktop, and
+// headless AIKVM hardware each advertise their own subset; `ws_client.rs` also
+// hard-caps the wire list at 32 items).
 const OTHER_PLATFORMS: Record<string, string[]> = {
-  windows: ['.macos.', '.linux.', 'macos', 'linux'],
-  macos: ['.windows.', '.linux.', 'windows', 'linux'],
-  linux: ['.windows.', '.macos.', 'windows', 'macos'],
+  windows: ['.macos.', '.linux.', 'macos', 'linux', 'kvm.'],
+  macos: ['.windows.', '.linux.', 'windows', 'linux', 'kvm.'],
+  linux: ['.windows.', '.macos.', 'windows', 'macos', 'kvm.'],
+  linux_aikvm: ['remote.desktop.', 'remote_desktop.'],
 };
 
 describe('controlled node capability advertisement bound', () => {

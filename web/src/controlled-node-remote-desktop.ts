@@ -20,6 +20,7 @@ import type { MachineListItem } from './api/machines.js';
 import {
   REMOTE_DESKTOP_WEB_READINESS,
   canOpenRemoteDesktopMachine,
+  hasAikvmCapability,
   resolveRemoteDesktopWebProfile,
   resolveRemoteDesktopWebReadiness,
 } from './remote-desktop-profile.js';
@@ -65,6 +66,7 @@ export type ConfiguringTrackingMap = Partial<Record<string, ConfiguringTrackingE
 function isRemoteDesktopTerminalOrReady(machine: MachineListItem): boolean {
   return canOpenRemoteDesktopMachine(machine)
     || resolveRemoteDesktopWebProfile(machine.capabilities) !== null
+    || hasAikvmCapability(machine.capabilities)
     || Boolean(machine.capabilities?.includes(REMOTE_DESKTOP_CAPABILITY));
 }
 

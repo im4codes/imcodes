@@ -31,8 +31,14 @@ import { CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY } from './controlled-node-auto-u
 import { CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY } from './controlled-node-worker-refresh.js';
 import { REMOTE_DESKTOP_LOCAL_MANAGEMENT } from './remote-desktop-local-management.js';
 import { MACHINE_TERMINAL_CAPABILITY, MACHINE_TERMINAL_REATTACH_CAPABILITY } from './machine-terminal.js';
+import { KVM_CAPABILITIES, KVM_CAPABILITY } from './kvm.js';
 
-export { MACHINE_TERMINAL_CAPABILITY, MACHINE_TERMINAL_REATTACH_CAPABILITY };
+export {
+  KVM_CAPABILITIES,
+  KVM_CAPABILITY,
+  MACHINE_TERMINAL_CAPABILITY,
+  MACHINE_TERMINAL_REATTACH_CAPABILITY,
+};
 
 export const CONTROLLED_NODE_CAPABILITIES = [
   FILE_TRANSFER_UPLOAD_FETCH_CAPABILITY,
@@ -65,6 +71,7 @@ export const CONTROLLED_NODE_CAPABILITIES = [
   CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY,
   MACHINE_TERMINAL_CAPABILITY,
   MACHINE_TERMINAL_REATTACH_CAPABILITY,
+  ...KVM_CAPABILITIES,
 ] as const;
 
 export type ControlledNodeCapability = typeof CONTROLLED_NODE_CAPABILITIES[number]
@@ -84,7 +91,7 @@ export type ControlledNodeCapability = typeof CONTROLLED_NODE_CAPABILITIES[numbe
 // enforces 32 only sees what one machine advertises, and
 // `test/shared/file-transfer-directory-query.test.ts` pins that no platform's
 // advertisement exceeds 32.
-export const CONTROLLED_NODE_CAPABILITY_MAX_ITEMS = 40;
+export const CONTROLLED_NODE_CAPABILITY_MAX_ITEMS = 48;
 /**
  * What ONE node may advertise while any server that predates the 40 bound is
  * still deployed: those servers answer a longer list by closing the connection

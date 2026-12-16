@@ -12,6 +12,7 @@ import {
 import { MACHINE_ACCESS_ROLES } from '@shared/remote-exec.js';
 import { REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY } from '@shared/remote-desktop-access.js';
 import { isControlledNodeCapability } from '@shared/controlled-node-capabilities.js';
+import { KVM_CAPABILITY } from '@shared/kvm.js';
 
 /**
  * Web behavior derived from one complete advertised session profile. Operating
@@ -45,6 +46,36 @@ export interface RemoteDesktopMachineCandidate {
   capabilities?: readonly unknown[];
 }
 
+export interface AikvmCapabilityMatrix {
+  aikvm: boolean;
+  videoMjpeg: boolean;
+  videoH264: boolean;
+  hid: boolean;
+  msd: boolean;
+  atx: boolean;
+}
+
+export function hasAikvmCapability(capabilities: readonly unknown[] | undefined): boolean {
+  return Array.isArray(capabilities) && capabilities.includes(KVM_CAPABILITY.AIKVM);
+}
+
+export function resolveAikvmCapabilities(capabilities: readonly unknown[] | undefined): AikvmCapabilityMatrix {
+  const list = Array.isArray(capabilities) ? capabilities : [];
+  return {
+    aikvm: list.includes(KVM_CAPABILITY.AIKVM),
+    videoMjpeg: list.includes(KVM_CAPABILITY.VIDEO_MJPEG),
+    videoH264: list.includes(KVM_CAPABILITY.VIDEO_H264),
+    hid: list.includes(KVM_CAPABILITY.HID),
+    msd: list.includes(KVM_CAPABILITY.MSD),
+    atx: list.includes(KVM_CAPABILITY.ATX),
+  };
+}
+
+export function isAikvmOnlyMachine(machine: { capabilities?: readonly unknown[] }): boolean {
+  return hasAikvmCapability(machine.capabilities)
+    && resolveRemoteDesktopWebProfile(machine.capabilities) === null;
+}
+
 /**
  * Capability-authoritative launch eligibility for node list/menu surfaces.
  * Descriptive OS metadata is deliberately absent from the input contract.
@@ -53,14 +84,15 @@ export function canOpenRemoteDesktopMachine(
   machine: RemoteDesktopMachineCandidate,
 ): boolean {
   const role = machine.accessRole ?? MACHINE_ACCESS_ROLES[0];
-  return machine.online
-    && machine.execEnabled
-    && (role === MACHINE_ACCESS_ROLES[0] || role === MACHINE_ACCESS_ROLES[2])
-    && resolveRemoteDesktopWebProfile(machine.capabilities) !== null
+  if (!machine.online || !machine.execEnabled) return false;
+  if (role !== MACHINE_ACCESS_ROLES[0] && role !== MACHINE_ACCESS_ROLES[2]) return false;
+  if (resolveRemoteDesktopWebProfile(machine.capabilities) !== null) {
     // A Mac is offered only once both of its permissions are in: with Screen
     // Recording but not Accessibility it could only be watched, and what it
     // needs is the permission request, not a session.
-    && resolveRemoteDesktopWebReadiness(machine.capabilities).accessibilityReady !== false;
+    return resolveRemoteDesktopWebReadiness(machine.capabilities).accessibilityReady !== false;
+  }
+  return hasAikvmCapability(machine.capabilities);
 }
 
 /**

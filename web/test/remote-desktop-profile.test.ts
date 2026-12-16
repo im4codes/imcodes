@@ -6,6 +6,7 @@ import {
   REMOTE_DESKTOP_LOCK_SCREEN_CAPABILITY,
 } from '@shared/remote-desktop-access.js';
 import { REMOTE_DESKTOP_CAPABILITY } from '@shared/remote-desktop.js';
+import { KVM_CAPABILITY } from '@shared/kvm.js';
 import {
   REMOTE_DESKTOP_CAPTURE_CAPABILITY,
   REMOTE_DESKTOP_DISPLAY_CONTROL_CAPABILITY,
@@ -18,6 +19,9 @@ import {
 import {
   REMOTE_DESKTOP_WEB_READINESS,
   canOpenRemoteDesktopMachine,
+  hasAikvmCapability,
+  isAikvmOnlyMachine,
+  resolveAikvmCapabilities,
   resolveRemoteDesktopWebProfile,
   resolveRemoteDesktopWebReadiness,
 } from '../src/remote-desktop-profile.js';
@@ -286,5 +290,56 @@ describe('remote desktop Web session profile', () => {
       platform: 'macos',
       profile: null,
     });
+  });
+
+  it('recognizes AIKVM-only machines and gates access on online/execEnabled/operable role', () => {
+    const aikvmCaps = [
+      KVM_CAPABILITY.AIKVM,
+      KVM_CAPABILITY.VIDEO_MJPEG,
+      KVM_CAPABILITY.HID,
+      KVM_CAPABILITY.MSD,
+    ];
+    expect(hasAikvmCapability(aikvmCaps)).toBe(true);
+    expect(resolveAikvmCapabilities(aikvmCaps)).toMatchObject({
+      aikvm: true,
+      videoMjpeg: true,
+      videoH264: false,
+      hid: true,
+      msd: true,
+      atx: false,
+    });
+    expect(isAikvmOnlyMachine({ capabilities: aikvmCaps })).toBe(true);
+    expect(isAikvmOnlyMachine({ capabilities: [...WINDOWS_COMMON, KVM_CAPABILITY.AIKVM] })).toBe(false);
+
+    expect(canOpenRemoteDesktopMachine({
+      online: true,
+      execEnabled: true,
+      accessRole: 'owner',
+      capabilities: aikvmCaps,
+    })).toBe(true);
+    expect(canOpenRemoteDesktopMachine({
+      online: true,
+      execEnabled: true,
+      accessRole: 'participant',
+      capabilities: aikvmCaps,
+    })).toBe(true);
+    expect(canOpenRemoteDesktopMachine({
+      online: true,
+      execEnabled: true,
+      accessRole: 'viewer',
+      capabilities: aikvmCaps,
+    })).toBe(false);
+    expect(canOpenRemoteDesktopMachine({
+      online: true,
+      execEnabled: false,
+      accessRole: 'owner',
+      capabilities: aikvmCaps,
+    })).toBe(false);
+    expect(canOpenRemoteDesktopMachine({
+      online: false,
+      execEnabled: true,
+      accessRole: 'owner',
+      capabilities: aikvmCaps,
+    })).toBe(false);
   });
 });

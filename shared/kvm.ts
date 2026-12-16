@@ -90,6 +90,11 @@ export const KVM_LIMITS = {
   KEYFRAME_HEARTBEAT_INTERVAL_MS: 5_000,
   ACTIVE_INPUT_HOLD_MS: 2_000,
   MAX_STREAM_QUEUE_FRAMES: 2,
+  MAX_CONCURRENT_VIEWERS: 8,
+  SERVER_BROWSER_BACKPRESSURE_HIGH_WATER_BYTES: 512 * 1024,
+  SERVER_BROWSER_SEVERE_BACKPRESSURE_BYTES: 4 * 1024 * 1024,
+  SERVER_DAEMON_BACKPRESSURE_HIGH_WATER_BYTES: 512 * 1024,
+  HTTP_RPC_TIMEOUT_MS: 30_000,
   HID_ABS_MIN: -32_768,
   HID_ABS_MAX: 32_767,
   HID_REL_MIN: -127,
@@ -255,6 +260,11 @@ export type KvmStreamState = typeof KVM_STREAM_STATE[keyof typeof KVM_STREAM_STA
 
 export const KVM_ERROR = {
   INVALID_REQUEST: 'invalid_request',
+  TARGET_FORBIDDEN: 'target_forbidden',
+  EXEC_DISABLED: 'exec_disabled',
+  RATE_LIMITED: 'rate_limited',
+  AUTHORITY_REVOKED: 'authority_revoked',
+  OFFLINE: 'offline',
   KVM_UNAVAILABLE: 'kvm_unavailable',
   KVM_NOT_CONFIGURED: 'kvm_not_configured',
   DRIVER_NOT_IMPLEMENTED: 'driver_not_implemented',
@@ -276,6 +286,17 @@ export const KVM_ERROR = {
 } as const;
 
 export type KvmErrorCode = typeof KVM_ERROR[keyof typeof KVM_ERROR];
+
+export function isKvmNamespaceType(value: unknown): value is string {
+  return typeof value === 'string' && value.startsWith(`${KVM_PROTOCOL_NAMESPACE}.`);
+}
+
+export function hasKvmCapability(
+  capabilities: readonly unknown[] | undefined,
+  capability: KvmCapability = KVM_CAPABILITY.AIKVM,
+): boolean {
+  return Array.isArray(capabilities) && capabilities.includes(capability);
+}
 
 export const KVM_OCU_TOOL = {
   SCREENSHOT: 'screenshot',

@@ -119,6 +119,7 @@ import { COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS } from '../../shared/compute
 import { machinesRoutes } from './routes/machines.js';
 import { machineExecRoutes } from './routes/machine-exec.js';
 import { machineComputerUseRoutes } from './routes/machine-computer-use.js';
+import { kvmRoutes } from './routes/kvm.js';
 import { portForwardRoutes } from './routes/port-forward.js';
 import { defaultPortForwardRouter } from './ws/port-forward-router.js';
 import { PostgresPortForwardClusterStore } from './ws/port-forward-cluster.js';
@@ -953,6 +954,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   app.route(TASK_PAIR_TITLE_AUTHORITY_PATH, taskPairTitleAuthorityRoutes);
   app.route('/api/machine/exec', machineExecRoutes);
   app.route('/api/machine/computer-use', machineComputerUseRoutes);
+  app.route('/api/kvm', kvmRoutes);
   app.route(PORT_FORWARD_API_PATH, portForwardRoutes);
   app.route('/api/server', serverRoutes);
   app.route('/webhook', webhookRoutes);

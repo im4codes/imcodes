@@ -216,6 +216,21 @@ import {
 import { PeerAuditUnicastRouter } from './peer-audit-unicast-router.js';
 import { DirectFileTransferRouter } from './direct-file-transfer-router.js';
 import { RemoteDesktopRouter } from './remote-desktop-router.js';
+import { KvmRouter } from './kvm-router.js';
+import {
+  KVM_CAPABILITIES,
+  KVM_CAPABILITY,
+  KVM_ERROR,
+  KVM_LIMITS,
+  KVM_MSG,
+  isKvmNamespaceType,
+  type KvmAtxRequestMessage,
+  type KvmAtxResponseMessage,
+  type KvmCapability,
+  type KvmMsdRequestMessage,
+  type KvmMsdResponseMessage,
+  type KvmStateMessage,
+} from '../../../shared/kvm.js';
 import { defaultPortForwardRouter } from './port-forward-router.js';
 import { PORT_FORWARD_LIMITS, PORT_FORWARD_MSG } from '../../../shared/port-forward.js';
 import type {
@@ -4465,6 +4480,51 @@ export class WsBridge {
     },
   });
 
+  /** Hardware/remote AIKVM streaming, HID, MSD, and ATX control over controlled-node WS. */
+  private readonly kvmRouter = new KvmRouter({
+    serverId: () => this.serverId,
+    database: () => this.db,
+    daemonAvailable: () => Boolean(
+      this.authenticated
+      && this.daemonNodeRole === NODE_ROLE.CONTROLLED
+      && this.daemonClaimState !== SERVER_CLAIM_STATE.UNCLAIMED
+      && this.daemonWs?.readyState === WebSocket.OPEN,
+    ),
+    daemonSupportsKvm: () => (
+      this.daemonNodeRole === NODE_ROLE.CONTROLLED
+      && this.hasDaemonCapability(KVM_CAPABILITY.AIKVM)
+    ),
+    daemonCapabilities: () => [...this.controlledNodeCapabilities].filter((cap): cap is KvmCapability =>
+      (KVM_CAPABILITIES as readonly string[]).includes(cap),
+    ),
+    daemonGeneration: () => this.daemonGeneration,
+    sendDaemon: (message, generation) => this.trySendKvm(message, generation),
+    sendBrowser: (socket, message) => { safeSend(socket, JSON.stringify(message)); },
+    browserBufferedBytes: (socket) => (
+      typeof socket.bufferedAmount === 'number' && Number.isFinite(socket.bufferedAmount)
+        ? socket.bufferedAmount
+        : 0
+    ),
+    daemonBufferedBytes: () => (
+      this.daemonWs && typeof this.daemonWs.bufferedAmount === 'number' && Number.isFinite(this.daemonWs.bufferedAmount)
+        ? this.daemonWs.bufferedAmount
+        : 0
+    ),
+    isShareScopedSocket: (socket) => this.browserShareStates.has(socket),
+    audit: (event, fields) => {
+      incrementCounter('kvm.session_event', { event });
+      const db = this.db;
+      if (!db) return;
+      const { userId, serverId, ...details } = fields;
+      void logAudit({
+        userId: typeof userId === 'string' ? userId : undefined,
+        serverId: typeof serverId === 'string' ? serverId : this.serverId,
+        action: event,
+        details,
+      }, db);
+    },
+  });
+
   /** Per-request memory management pending map — routes sensitive admin responses via requestId unicast. */
   private pendingMemoryManagementRequests = new Map<string, { socket: WebSocket; timer: ReturnType<typeof setTimeout> }>();
   /** Timed, daemon-generation-bound unicast routes for owner-only AGY banked reset responses. */
@@ -7894,6 +7954,7 @@ export class WsBridge {
     this.directFileTransferRouter.setDaemonGeneration(connectionGeneration);
     this.remoteDesktopRouter.setDaemonGeneration(connectionGeneration);
     this.machineTerminalRouter.setDaemonGeneration(connectionGeneration);
+    this.kvmRouter.setDaemonGeneration(connectionGeneration);
     abandonPriorGenerations(this.serverId, this.daemonGeneration);
     // Invalidate every pending peer-audit response route: the prior daemon
     // is gone, and any reply that arrives for it must not be delivered to a
@@ -9185,6 +9246,10 @@ export class WsBridge {
       if (this.remoteDesktopRouter.handleDaemon(msg, connectionGeneration)) {
         return;
       }
+      if (this.daemonClaimState !== SERVER_CLAIM_STATE.UNCLAIMED
+        && this.kvmRouter.handleDaemon(msg, connectionGeneration)) {
+        return;
+      }
       // Fail-closed isolation fence for anonymous `unclaimed` devices:
       // only remote-desktop signaling (above), heartbeat, and full-node
       // capability hello are admitted while unclaimed; every terminal, exec,
@@ -9822,6 +9887,7 @@ export class WsBridge {
         ).catch(() => {});
         this.remoteDesktopRouter.suspendDaemonGeneration(connectionGeneration);
         this.machineTerminalRouter.suspendDaemonGeneration(connectionGeneration);
+        this.kvmRouter.suspendDaemonGeneration(connectionGeneration);
         this.openspecAutoDeliverProjectionCache.clearActive();
         this.broadcastToBrowsers(JSON.stringify({ type: DAEMON_MSG.DISCONNECTED }));
         // Rebalance closes clean only Pod A's local socket state: never emit
@@ -9984,6 +10050,7 @@ export class WsBridge {
     if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
       this.remoteDesktopRouter.stopAll(REMOTE_DESKTOP_TERMINAL_REASON.AUTHORITY_REVOKED);
       this.machineTerminalRouter.stopAll(MACHINE_TERMINAL_ERROR.AUTHORITY_REVOKED);
+      this.kvmRouter.stopAll(KVM_ERROR.AUTHORITY_REVOKED);
     }
     if (isEffectiveTeamMembershipPluginActive()) {
       for (const ws of [...this.standardGroupBrowserSockets]) {
@@ -10007,6 +10074,7 @@ export class WsBridge {
       this.controlledBrowserReads.revalidate(),
       this.remoteDesktopRouter.revalidateUser(),
       this.machineTerminalRouter.revalidateUser(),
+      this.kvmRouter.revalidateUser(),
       this.revalidateTcpTunnelSessions(),
     ]);
   }
@@ -10019,12 +10087,14 @@ export class WsBridge {
     // Viewer downgrade/revoke ends only that user's peers immediately.
     const remoteDesktopRevalidation = this.remoteDesktopRouter.revalidateUser(userId);
     const machineTerminalRevalidation = this.machineTerminalRouter.revalidateUser(userId);
+    const kvmRevalidation = this.kvmRouter.revalidateUser(userId);
     const sockets = [...this.browserShareStates]
       .filter(([, state]) => state.userId === userId)
       .map(([ws]) => ws);
     await Promise.all([
       remoteDesktopRevalidation,
       machineTerminalRevalidation,
+      kvmRevalidation,
       this.controlledBrowserReads.revalidate(userId),
       this.revalidateTcpTunnelSessions(userId),
       ...sockets.map((ws) => this.revalidateShareSocket(ws)),
@@ -10495,6 +10565,10 @@ export class WsBridge {
       }
       if (this.machineTerminalRouter.handlesType(browserMessageType)) {
         await this.machineTerminalRouter.handleBrowser(ws, userId, msg);
+        return;
+      }
+      if (this.kvmRouter.handlesType(browserMessageType)) {
+        await this.kvmRouter.handleBrowser(ws, userId, msg);
         return;
       }
       if (this.controlledTargetBrowserSockets.has(ws)) {
@@ -16458,6 +16532,7 @@ export class WsBridge {
     this.directFileTransferRouter.dropSocket(ws);
     this.remoteDesktopRouter.dropSocket(ws);
     this.machineTerminalRouter.dropSocket(ws);
+    this.kvmRouter.dropSocket(ws);
     // Clean up pending timeline requests for this socket
     for (const [reqId, pending] of [...this.pendingTimelineRequests]) {
       if (pending.socket === ws) {
@@ -19111,6 +19186,7 @@ export class WsBridge {
       } else {
         this.machineTerminalRouter.stopAll(MACHINE_TERMINAL_ERROR.AUTHORITY_REVOKED);
       }
+      this.kvmRouter.stopAll(KVM_ERROR.OFFLINE);
     }
   }
 
@@ -19920,6 +19996,46 @@ export class WsBridge {
     }
   }
 
+  /** AIKVM frames are capability-gated, generation-bound, and never queued. */
+  private trySendKvm(message: Record<string, unknown>, expectedGeneration: number): boolean {
+    if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) return false;
+    if (this.daemonGeneration !== expectedGeneration
+      || this.daemonNodeRole !== NODE_ROLE.CONTROLLED
+      || this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED
+      || !this.hasDaemonCapability(KVM_CAPABILITY.AIKVM)) {
+      return false;
+    }
+    if (message.type === KVM_MSG.HID
+      && typeof this.daemonWs.bufferedAmount === 'number'
+      && this.daemonWs.bufferedAmount >= KVM_LIMITS.SERVER_DAEMON_BACKPRESSURE_HIGH_WATER_BYTES * 2) {
+      return false;
+    }
+    try {
+      this.daemonWs.send(JSON.stringify(message));
+      return true;
+    } catch {
+      incrementCounter('kvm.signaling_send_failed', { type: String(message.type ?? 'unknown') });
+      return false;
+    }
+  }
+
+  getDaemonControlledCapabilities(): KvmCapability[] {
+    return [...this.controlledNodeCapabilities].filter((cap): cap is KvmCapability =>
+      (KVM_CAPABILITIES as readonly string[]).includes(cap),
+    );
+  }
+
+  getKvmStateSnapshot(): KvmStateMessage | null {
+    return this.kvmRouter.getLastState();
+  }
+
+  dispatchKvmRequest(
+    message: KvmMsdRequestMessage | KvmAtxRequestMessage,
+    expectedGeneration: number,
+  ): Promise<KvmMsdResponseMessage | KvmAtxResponseMessage | null> {
+    return this.kvmRouter.dispatchHttpRequest(message, expectedGeneration);
+  }
+
   /** Port-forward control and encrypted relay frames are live-socket bound and never queued. */
   trySendPortForward(message: Record<string, unknown>, expectedGeneration?: number): boolean {
     if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) return false;
@@ -20537,6 +20653,7 @@ export class WsBridge {
       || parsedType === MACHINE_DIRECT_FILE_TRANSFER_MSG.FETCH_REQUEST
       || parsedType === ENTERPRISE_DELEGATION_MSG.DELEGATION
       || (typeof parsedType === 'string' && parsedType.startsWith('remote_desktop.'))
+      || isKvmNamespaceType(parsedType)
       || (typeof parsedType === 'string' && parsedType.startsWith('management_privacy.'))
       || (typeof parsedType === 'string' && parsedType.startsWith('capability.'))
       || (typeof parsedType === 'string' && parsedType.startsWith('port_forward.'))
@@ -21377,6 +21494,7 @@ export class WsBridge {
       || parsedType === DAEMON_COMMAND_TYPES.PEER_AUDIT_QUICK_START
       || parsedType === DAEMON_COMMAND_TYPES.PEER_AUDIT_CANCEL
       || (typeof parsedType === 'string' && parsedType.startsWith('remote_desktop.'))
+      || isKvmNamespaceType(parsedType)
     ) {
       throw new Error(`disallowed_strict_control_command:${String(parsedType)}`);
     }
