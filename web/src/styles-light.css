@@ -11860,6 +11860,15 @@ html[data-theme="light"] .chat-titlebar:has(> .task-pair-status-panel.is-mobile.
   z-index: auto;
 }
 
+html[data-theme="light"] .chat-view-wrap:has(> .chat-main > .chat-titlebar > .task-pair-status-panel:not(.is-collapsed):not(.is-fullscreen)) > .chat-top-actions,
+html[data-theme="light"] .chat-view-wrap:has(> .chat-main > .chat-titlebar :is(.message-pins-panel, .chat-tts-settings-popover, .font-prefs-popover)) > .chat-top-actions {
+  z-index: 61;
+}
+
+html[data-theme="light"] .chat-view-wrap:has(> .chat-main > .chat-titlebar > .task-pair-status-panel.is-mobile.is-fullscreen:not(.is-collapsed)) > .chat-top-actions {
+  z-index: 10;
+}
+
 html[data-theme="light"] .chat-pinned-last-sent,
 html[data-theme="light"] .chat-scroll-btn,
 html[data-theme="light"] .chat-assistant,

@@ -3693,6 +3693,8 @@ describe('styles.css regression contracts', () => {
     expect(lightCss).toContain('html[data-theme="light"] .chat-titlebar:has(> .task-pair-status-panel.is-mobile.is-fullscreen:not(.is-collapsed))');
     expect(lightCss).toContain('html[data-theme="light"] .chat-titlebar:has(> .task-pair-status-panel:not(.is-collapsed):not(.is-fullscreen))');
     expect(lightCss).toContain('html[data-theme="light"] .chat-titlebar:has(.message-pins-panel, .chat-tts-settings-popover, .font-prefs-popover)');
+    expect(lightCss).toContain('html[data-theme="light"] .chat-view-wrap:has(> .chat-main > .chat-titlebar > .task-pair-status-panel:not(.is-collapsed):not(.is-fullscreen)) > .chat-top-actions');
+    expect(lightCss).toContain('html[data-theme="light"] .chat-view-wrap:has(> .chat-main > .chat-titlebar > .task-pair-status-panel.is-mobile.is-fullscreen:not(.is-collapsed)) > .chat-top-actions');
     expect(lightCss).toContain('html[data-theme="light"] .tab-bar:has(.tab-context-menu)');
     expect(lightCss).toContain('.floating-panel:not(.remote-desktop-floating-shell)::before');
     expect(lightCss).toContain('.supervision-task-console::before');

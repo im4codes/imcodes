@@ -5562,9 +5562,13 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
                     ${tabMenuHtml}
                   </div>
                   <div class="chat-view-wrap" style="flex:1;min-height:0;">
-                    <div class="chat-top-actions"><button type="button" class="chat-panel-toggle">⊞</button></div>
+                    <div class="chat-top-actions">
+                      <button type="button" class="chat-panel-toggle chat-sync-btn" aria-label="Sync">↻</button>
+                      <button type="button" class="chat-panel-toggle chat-sdk-agents-toggle" aria-label="Agents"><span class="chat-sdk-agents-badge">1</span></button>
+                      <button type="button" class="chat-panel-toggle chat-file-panel-btn" aria-label="Files">⊞</button>
+                    </div>
                     <div class="chat-main" style="flex:1;min-height:0;">
-                      <div class="chat-titlebar" style="display:flex;align-items:center;gap:6px;padding:4px 8px;min-height:34px;">
+                      <div class="chat-titlebar" style="--chat-top-actions-reserve:114px;display:flex;align-items:center;gap:6px;padding:4px 8px;min-height:34px;">
                         <div style="position:relative;display:inline-flex;">
                           <button type="button" class="font-prefs-trigger">Aa</button>
                           ${fontHtml}
@@ -5616,7 +5620,19 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
           };
         }, selector);
 
-        // 1. Collapsed strip + ::before glass
+        const topActionSelectors = ['.chat-top-actions .chat-sync-btn', '.chat-top-actions .chat-sdk-agents-toggle', '.chat-top-actions .chat-file-panel-btn'] as const;
+        const assertTopActionsClickable = async (label: string, expectedZ?: string) => {
+          if (expectedZ !== undefined) {
+            const actualZ = await page.evaluate(() => getComputedStyle(document.querySelector('.chat-top-actions')!).zIndex);
+            expect(actualZ, `[${label}] .chat-top-actions z-index`).toBe(expectedZ);
+          }
+          for (const sel of topActionSelectors) {
+            const hit = await checkHit(sel);
+            expect(hit.hitOk, `[${label}] ${sel} occluded by ${hit.hitDesc}`).toBe(true);
+          }
+        };
+
+        // 1. Collapsed strip + ::before glass + top-actions clickable
         await setupDom({ panelMode: 'collapsed' });
         const collapsedState = await page.evaluate(() => {
           const tb = document.querySelector('.chat-titlebar')!;
@@ -5636,20 +5652,33 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
         expect(collapsedState.beforeZ).toBe('-1');
         expect(collapsedState.beforeBg).not.toBe('rgba(0, 0, 0, 0)');
         expect(collapsedState.toggleHitOk, `Collapsed toggle occluded by ${collapsedState.hitDesc}`).toBe(true);
+        await assertTopActionsClickable(`collapsed/${variant.width}`, '10');
 
         // 2. Fullscreen mobile task panel: escapes .chat-titlebar, covers mobile-server-bar / tab-bar / pinned / top-actions / controls
         await setupDom({ panelMode: 'fullscreen' });
-        const fsMetrics = await page.evaluate(() => {
+        const fsMetrics = await page.evaluate((topSels) => {
           const tb = document.querySelector('.chat-titlebar')!;
+          const topActions = document.querySelector('.chat-top-actions')!;
           const panel = document.querySelector('.task-pair-status-panel')!;
           const pr = panel.getBoundingClientRect();
           const topHit = document.elementFromPoint(Math.round(pr.left + pr.width / 2), 10);
           const midY = Math.round(window.innerHeight * 0.65);
           const bodyHit = document.elementFromPoint(Math.round(pr.left + pr.width / 2), midY);
           const bottomHit = document.elementFromPoint(Math.round(pr.left + pr.width / 2), window.innerHeight - 16);
+          const topBtnCovered = topSels.map((sel) => {
+            const btn = document.querySelector(sel)!;
+            const br = btn.getBoundingClientRect();
+            const hit = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
+            return {
+              sel,
+              coveredByPanel: Boolean(hit && panel.contains(hit) && !topActions.contains(hit)),
+              hitDesc: hit ? `${hit.tagName}.${String((hit as HTMLElement).className ?? '')}` : 'null',
+            };
+          });
           return {
             tbIsolation: getComputedStyle(tb).isolation,
             tbZ: getComputedStyle(tb).zIndex,
+            topActionsZ: getComputedStyle(topActions).zIndex,
             pr: { left: pr.left, top: pr.top, right: pr.right, bottom: pr.bottom },
             topOk: Boolean(topHit && panel.contains(topHit)),
             topDesc: topHit ? `${topHit.tagName}.${String((topHit as HTMLElement).className ?? '')}` : 'null',
@@ -5657,9 +5686,11 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
             bodyDesc: bodyHit ? `${bodyHit.tagName}.${String((bodyHit as HTMLElement).className ?? '')}` : 'null',
             bottomOk: Boolean(bottomHit && panel.contains(bottomHit)),
             bottomDesc: bottomHit ? `${bottomHit.tagName}.${String((bottomHit as HTMLElement).className ?? '')}` : 'null',
+            topBtnCovered,
           };
-        });
+        }, [...topActionSelectors]);
         expect(fsMetrics.tbIsolation).toBe('auto');
+        expect(fsMetrics.topActionsZ).toBe('10');
         expect(fsMetrics.pr.left).toBeLessThanOrEqual(0);
         expect(fsMetrics.pr.top).toBeLessThanOrEqual(0);
         expect(fsMetrics.pr.right).toBeGreaterThanOrEqual(variant.width);
@@ -5667,12 +5698,15 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
         expect(fsMetrics.topOk, `Fullscreen top (y=10 over mobile-server-bar) hit ${fsMetrics.topDesc}`).toBe(true);
         expect(fsMetrics.bodyOk, `Fullscreen body hit ${fsMetrics.bodyDesc}`).toBe(true);
         expect(fsMetrics.bottomOk, `Fullscreen bottom (over controls-wrapper) hit ${fsMetrics.bottomDesc}`).toBe(true);
+        for (const item of fsMetrics.topBtnCovered) {
+          expect(item.coveredByPanel, `Fullscreen must cover ${item.sel}, got ${item.hitDesc}`).toBe(true);
+        }
         expect((await checkHit('.task-pair-status-panel .task-pair-status-toggle')).hitOk).toBe(true);
         expect((await checkHit('.task-pair-status-panel .task-pair-status-collapse-icon')).hitOk).toBe(true);
         expect((await checkHit('.task-pair-status-panel .task-pair-status-row[data-row-idx="0"]')).hitOk).toBe(true);
         expect((await checkHit('.task-pair-status-panel .task-pair-status-row[data-row-idx="2"]')).hitOk).toBe(true);
 
-        // 3. Overlay mobile task panel: stays above .chat-top-actions, .chat-pinned-last-sent, .chat-scroll-region, .controls-wrapper while preserving ::before
+        // 3. Overlay mobile task panel: panel sits above pinned/controls while top-actions stay clickable above titlebar
         await setupDom({ panelMode: 'overlay' });
         const ovMetrics = await page.evaluate(() => {
           const tb = document.querySelector('.chat-titlebar')!;
@@ -5683,6 +5717,7 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
         });
         expect(ovMetrics.tbZ).toBe('25');
         expect(ovMetrics.beforeBg).not.toBe('rgba(0, 0, 0, 0)');
+        await assertTopActionsClickable(`overlay/${variant.width}`, '61');
         expect((await checkHit('.task-pair-status-panel .task-pair-status-toggle')).hitOk).toBe(true);
         expect((await checkHit('.task-pair-status-panel .task-pair-status-collapse-icon')).hitOk).toBe(true);
         const row0Hit = await checkHit('.task-pair-status-panel .task-pair-status-row[data-row-idx="0"]');
@@ -5690,23 +5725,30 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
         const row3Hit = await checkHit('.task-pair-status-panel .task-pair-status-row[data-row-idx="3"]');
         expect(row3Hit.hitOk, `Overlay row 3 hit ${row3Hit.hitDesc}`).toBe(true);
 
-        // 4. Titlebar popovers (.message-pins-panel, .chat-tts-settings-popover, .font-prefs-popover)
+        // 4. Titlebar popovers (.message-pins-panel, .chat-tts-settings-popover, .font-prefs-popover) keep top-actions clickable
         await setupDom({ panelMode: 'collapsed', popover: 'pins' });
+        await assertTopActionsClickable(`pins/${variant.width}`, '61');
         expect((await checkHit('.message-pins-panel .message-pin-open')).hitOk).toBe(true);
         await setupDom({ panelMode: 'collapsed', popover: 'tts' });
+        await assertTopActionsClickable(`tts/${variant.width}`, '61');
         expect((await checkHit('.chat-tts-settings-popover .chat-tts-settings-switch')).hitOk).toBe(true);
         await setupDom({ panelMode: 'collapsed', popover: 'font' });
+        await assertTopActionsClickable(`font/${variant.width}`, '61');
         expect((await checkHit('.font-prefs-popover .font-prefs-size-btn')).hitOk).toBe(true);
 
-        // 5. Tab bar context menu + preserved ::after light chrome
-        await setupDom({ panelMode: 'collapsed', tabMenu: true });
+        // 5. Tab bar context menu + preserved ::after light chrome + z=100 beats even elevated z=61 top-actions
+        await setupDom({ panelMode: 'collapsed', tabMenu: true, popover: 'pins' });
         const tabState = await page.evaluate(() => {
           const bar = document.querySelector('.tab-bar')!;
+          const menu = document.querySelector('.tab-context-menu') as HTMLElement;
+          menu.style.left = `${Math.max(8, window.innerWidth - 200)}px`;
+          menu.style.top = '96px';
           return {
             zIndex: getComputedStyle(bar).zIndex,
             afterBg: getComputedStyle(bar, '::after').backgroundColor,
           };
         });
+        await waitFrame();
         expect(tabState.zIndex).toBe('100');
         expect(tabState.afterBg).not.toBe('rgba(0, 0, 0, 0)');
         expect((await checkHit('.tab-context-menu .menu-item')).hitOk).toBe(true);
