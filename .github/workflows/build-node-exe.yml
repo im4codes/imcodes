@@ -45,7 +45,7 @@ jobs:
         include:
           - os: ubuntu-latest
             artifact: imcodes-node-linux
-          - os: macos-15-intel
+          - os: macos-15
             artifact: imcodes-node-macos
           - os: windows-2022
             artifact: imcodes-node.exe
@@ -179,16 +179,16 @@ jobs:
       # The macOS remote-desktop components, built from the published
       # immutable SDK. Both architectures are produced here because each ships
       # thin -- the build plan sets universalBinary = false and the runtime
-      # verifier rejects a fat Mach-O -- using the pinned Chromium LLVM Intel
-      # host toolchain (`llvm-host-toolchain-x64.lock.json`) on macos-15-intel.
+      # verifier rejects a fat Mach-O -- using the SDK's built-in arm64 host
+      # toolchain on macos-15 (with optional Intel fallback if run on x86_64).
       - name: Restore the pinned Chromium LLVM Intel host toolchain
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && runner.arch == 'X64'
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/chromium-llvm-host-cache
           key: imcodes-chromium-llvm-host-${{ hashFiles('native/macos-remote-desktop/llvm-host-toolchain-x64.lock.json') }}-v1
       - name: Install the pinned Chromium LLVM Intel host toolchain
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && runner.arch == 'X64'
         run: >-
           node scripts/install-chromium-llvm-host-toolchain.mjs
           --dest "$RUNNER_TEMP/chromium-llvm-host"
@@ -207,6 +207,10 @@ jobs:
           IMCODES_MACOS_TEAM_ID: ${{ secrets.IMCODES_MACOS_TEAM_ID }}
         run: |
           set -euo pipefail
+          host_toolchain_args=()
+          if [ "${{ runner.arch }}" = "X64" ]; then
+            host_toolchain_args=(--host-toolchain-root "$RUNNER_TEMP/chromium-llvm-host")
+          fi
           for arch in arm64 x64; do
             lock="native/macos-remote-desktop/libwebrtc-sdk-$arch.lock.json"
             tag="$(node -p "require('./$lock').releaseTag")"
@@ -229,7 +233,7 @@ jobs:
               --sdk-root "$sdk" \
               --artifact-root "dist-node-exe/remote-desktop-worker/darwin-$arch" \
               --worker-version "$IMCODES_BUILD_VERSION" \
-              --host-toolchain-root "$RUNNER_TEMP/chromium-llvm-host" \
+              ${host_toolchain_args[@]+"${host_toolchain_args[@]}"} \
               --jobs 3
             # Reclaimed immediately: two extracted SDKs are ~1.7GB, and the
             # runner still has the signing and packaging steps to do.

@@ -178,7 +178,7 @@ jobs:
 
   macos-unit-tests:
     name: Unit Tests (macOS, shard ${{ matrix.shard }}/2)
-    # Run Wave 1 macOS tests on Apple Silicon (macos-15) for faster execution and 3-way parallelism; x64-hosted SDK/release builds stay on macos-15-intel.
+    # Run Wave 1 macOS tests on Apple Silicon (macos-15) for faster execution and 3-way parallelism.
     runs-on: macos-15
     # Run both core shards in parallel with macos-remote-desktop-tests (3 concurrent macos-15 ARM64 VMs in Wave 1), leaving headroom under GitHub's 5-runner repo cap.
     timeout-minutes: 45
@@ -242,16 +242,17 @@ jobs:
   # a runner with no WebRTC checkout, no gn and no ninja. Before this existed
   # nothing in CI built the macOS components at all.
   #
-  # Runs on macos-15-intel (x86_64) using the pinned Chromium LLVM Intel host
-  # toolchain to cross-build both x64 and arm64 components, statically check
-  # Mach-O arch + minos on both slices, and execute the host x64 probe.
+  # Runs on macos-15 (ARM64) using the SDK's built-in arm64 host toolchain
+  # (with optional Intel fallback if run on x86_64) to cross-build both x64 and
+  # arm64 components, statically verify Mach-O arch + minos on both slices, and
+  # execute the host-architecture probe.
   macos-remote-desktop-components:
     name: macOS Remote Desktop (from SDK)
     # controlled-node-executables already builds, signs, notarizes, and verifies both arm64 and x64
     # macOS remote-desktop components on master/main/dev; keep this check for PRs and repro/**.
     if: github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev'
     needs: [macos-unit-tests, macos-remote-desktop-tests]
-    runs-on: macos-15-intel
+    runs-on: macos-15
     # Bounds a hung execution well below GitHub's 6 h default (normal ~2-4 min).
     timeout-minutes: 60
     steps:
@@ -262,11 +263,13 @@ jobs:
           cache: 'npm'
       - run: ./scripts/ci-npm-ci.sh .
       - name: Restore the pinned Chromium LLVM Intel host toolchain
+        if: runner.arch == 'X64'
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/chromium-llvm-host-cache
           key: imcodes-chromium-llvm-host-${{ hashFiles('native/macos-remote-desktop/llvm-host-toolchain-x64.lock.json') }}-v1
       - name: Install the pinned Chromium LLVM Intel host toolchain
+        if: runner.arch == 'X64'
         run: >-
           node scripts/install-chromium-llvm-host-toolchain.mjs
           --dest "$RUNNER_TEMP/chromium-llvm-host"
@@ -281,6 +284,10 @@ jobs:
           IMCODES_MACOS_REMOTE_DESKTOP_JOBS: 3
         run: |
           set -euo pipefail
+          host_toolchain_args=()
+          if [ "${{ runner.arch }}" = "X64" ]; then
+            host_toolchain_args=(--host-toolchain-root "$RUNNER_TEMP/chromium-llvm-host")
+          fi
           for arch in x64 arm64; do
             lock="native/macos-remote-desktop/libwebrtc-sdk-${arch}.lock.json"
             tag="$(node -p "require('./$lock').releaseTag")"
@@ -302,13 +309,13 @@ jobs:
               --sdk-root "$sdk" \
               --artifact-root "$RUNNER_TEMP/remote-desktop-components-$arch" \
               --target-cpu "$arch" \
-              --host-toolchain-root "$RUNNER_TEMP/chromium-llvm-host" \
+              ${host_toolchain_args[@]+"${host_toolchain_args[@]}"} \
               --jobs "$IMCODES_MACOS_REMOTE_DESKTOP_JOBS"
             rm -rf "$sdk"
           done
       # Linking is not the same as working: a complete flag set is what
       # separates a binary that runs from one that segfaults in a constructor,
-      # and only running it tells them apart. Execute host x64 binaries and
+      # and only running it tells them apart. Execute host-arch binaries and
       # statically verify thin Mach-O slices for both x64 and arm64.
       - name: Run each host component and verify Mach-O slices
         run: |
@@ -322,6 +329,11 @@ jobs:
               imcodes-virtual-display-helper; do
               bin="$RUNNER_TEMP/remote-desktop-components-$arch/$component"
               test -x "$bin"
+              file_desc="$(file "$bin")"
+              case "$file_desc" in
+                *"Mach-O"* ) ;;
+                *) echo "$component ($arch) unexpected file output: $file_desc" >&2; exit 1 ;;
+              esac
               described="$(lipo -info "$bin")"
               case "$described" in
                 *"is architecture: $expected_macho") ;;
@@ -332,7 +344,11 @@ jobs:
               echo "verified $arch/$component ($described, minos $minos)"
             done
           done
-          cd "$RUNNER_TEMP/remote-desktop-components-x64"
+          host_arch="x64"
+          if [ "$(uname -m)" = "arm64" ]; then
+            host_arch="arm64"
+          fi
+          cd "$RUNNER_TEMP/remote-desktop-components-$host_arch"
           for component in imcodes-remote-desktop-worker \
             imcodes-remote-desktop-launch-agent \
             imcodes-remote-desktop-disclosure \
@@ -347,7 +363,7 @@ jobs:
             fi
             first="$(printf '%s\n' "$output" | head -1)"
             test -n "$first"
-            echo "x64/$component -> $first (exit $status)"
+            echo "$host_arch/$component -> $first (exit $status)"
           done
 
   # ── Windows unit tests (WezTerm backend) ──────────────────────────────────
@@ -1226,7 +1242,7 @@ jobs:
           # Windows 2025 no longer includes the WDK/Inf2Cat tool required to
           # produce the signed IddCx catalog. Keep the release toolchain on
           # the current GitHub image that publishes WDK 10.1.26100.4202.
-          CONTROLLED_NODE_MATRIX='[{"key":"linux","runner":"ubuntu-latest","artifact":"imcodes-node-linux"},{"key":"macos","runner":"macos-15-intel","artifact":"imcodes-node-macos"},{"key":"windows","runner":"windows-2022","artifact":"imcodes-node.exe"}]'
+          CONTROLLED_NODE_MATRIX='[{"key":"linux","runner":"ubuntu-latest","artifact":"imcodes-node-linux"},{"key":"macos","runner":"macos-15","artifact":"imcodes-node-macos"},{"key":"windows","runner":"windows-2022","artifact":"imcodes-node.exe"}]'
 
           APP_VERSION="$APP_VERSION" \
           CONTROLLED_NODE_MATRIX="$CONTROLLED_NODE_MATRIX" \
@@ -1421,13 +1437,13 @@ jobs:
           path: ${{ runner.temp }}/libwebrtc-sdk-archives
           key: imcodes-libwebrtc-macos-${{ hashFiles('native/macos-remote-desktop/libwebrtc-sdk-arm64.lock.json', 'native/macos-remote-desktop/libwebrtc-sdk-x64.lock.json') }}-v1
       - name: Restore the pinned Chromium LLVM Intel host toolchain
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && runner.arch == 'X64'
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/chromium-llvm-host-cache
           key: imcodes-chromium-llvm-host-${{ hashFiles('native/macos-remote-desktop/llvm-host-toolchain-x64.lock.json') }}-v1
       - name: Install the pinned Chromium LLVM Intel host toolchain
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && runner.arch == 'X64'
         run: >-
           node scripts/install-chromium-llvm-host-toolchain.mjs
           --dest "$RUNNER_TEMP/chromium-llvm-host"
@@ -1446,6 +1462,10 @@ jobs:
           set -euo pipefail
           download="$RUNNER_TEMP/libwebrtc-sdk-archives"
           mkdir -p "$download"
+          host_toolchain_args=()
+          if [ "${{ runner.arch }}" = "X64" ]; then
+            host_toolchain_args=(--host-toolchain-root "$RUNNER_TEMP/chromium-llvm-host")
+          fi
           for arch in arm64 x64; do
             lock="native/macos-remote-desktop/libwebrtc-sdk-$arch.lock.json"
             tag="$(node -p "require('./$lock').releaseTag")"
@@ -1468,7 +1488,7 @@ jobs:
               --sdk-root "$sdk" \
               --artifact-root "dist-node-exe/remote-desktop-worker/darwin-$arch" \
               --worker-version "$IMCODES_BUILD_VERSION" \
-              --host-toolchain-root "$RUNNER_TEMP/chromium-llvm-host" \
+              ${host_toolchain_args[@]+"${host_toolchain_args[@]}"} \
               --jobs 3 \
               --phase prepare
             # Reclaim the heavy SDK tree (~850MB each) immediately after compile
@@ -2303,7 +2323,7 @@ jobs:
             rust_target: armv7-unknown-linux-musleabihf
             artifact: imcodes-edge-linux-armv7
           - target: macos
-            runner: macos-15-intel
+            runner: macos-15
             rust_target: aarch64-apple-darwin,x86_64-apple-darwin
             artifact: imcodes-edge-macos
           - target: win-x64

@@ -51,7 +51,7 @@ jobs:
           - os: ubuntu-latest
             rust_targets: x86_64-unknown-linux-musl
             build_flags: --target linux-x64
-          - os: macos-15-intel
+          - os: macos-15
             rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
             build_flags: --target macos --smoke
           - os: windows-2022
@@ -119,7 +119,7 @@ jobs:
             rust_target: armv7-unknown-linux-musleabihf
             artifact: imcodes-edge-linux-armv7
           - target: macos
-            runner: macos-15-intel
+            runner: macos-15
             rust_target: aarch64-apple-darwin,x86_64-apple-darwin
             artifact: imcodes-edge-macos
           - target: win-x64
