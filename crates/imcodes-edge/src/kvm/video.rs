@@ -241,11 +241,23 @@ impl VideoSessionState {
 pub struct QueuePushOutcome {
     pub dropped: usize,
     pub h264_chain_broken: bool,
+    pub needs_active_repair: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum H264ChainFence {
+    Clean,
+    /// Late-joiner JPEG preview boundary cleared prior delta frames and isolates in-flight
+    /// pre-join P-frames until the next real change produces an IDR (no static re-encode).
+    AwaitingNextChangeIdr,
+    /// Backpressure dropped/evicted an active-GOP delta frame; caller must proactively
+    /// emit a standalone repair IDR once `min_interval` allows.
+    NeedsActiveRepairIdr,
 }
 
 struct FrameQueueState {
     frames: VecDeque<PendingVideoFrame>,
-    h264_chain_broken: bool,
+    h264_fence: H264ChainFence,
 }
 
 /// Bounded drop-oldest outbound frame queue so slow WS links never accumulate frames in RAM.
@@ -263,7 +275,7 @@ impl BoundedDropOldestFrameQueue {
             capacity: capacity.max(1),
             items: StdMutex::new(FrameQueueState {
                 frames: VecDeque::with_capacity(capacity.max(1)),
-                h264_chain_broken: false,
+                h264_fence: H264ChainFence::Clean,
             }),
             notify: Notify::new(),
             closed: AtomicBool::new(false),
@@ -280,7 +292,7 @@ impl BoundedDropOldestFrameQueue {
         if let Ok(mut guard) = self.items.lock() {
             self.active_generation.store(gen, Ordering::Release);
             guard.frames.clear();
-            guard.h264_chain_broken = false;
+            guard.h264_fence = H264ChainFence::Clean;
         } else {
             self.active_generation.store(gen, Ordering::Release);
         }
@@ -301,6 +313,38 @@ impl BoundedDropOldestFrameQueue {
         frame: PendingVideoFrame,
     ) -> QueuePushOutcome {
         self.push_drop_oldest_checked(Some(expected_gen), frame)
+    }
+
+    /// Atomically establishes a late-joiner JPEG preview boundary inside an H.264 stream:
+    /// drops all stale unconsumed queued frames (so neither existing nor late-joining viewers
+    /// decode orphan delta frames), enqueues `preview_jpeg`, and fences out any in-flight
+    /// pre-join delta frames until the next real change emits a fresh standalone IDR.
+    pub fn push_h264_preview_boundary_for_gen(
+        &self,
+        expected_gen: u64,
+        preview_jpeg: PendingVideoFrame,
+    ) -> usize {
+        if self.closed.load(Ordering::Acquire) {
+            return 0;
+        }
+        let mut dropped = 0usize;
+        if let Ok(mut guard) = self.items.lock() {
+            if self.closed.load(Ordering::Acquire)
+                || self.active_generation.load(Ordering::Acquire) != expected_gen
+            {
+                return 0;
+            }
+            dropped = guard.frames.len();
+            guard.frames.clear();
+            guard.frames.push_back(preview_jpeg);
+            if guard.h264_fence != H264ChainFence::NeedsActiveRepairIdr {
+                guard.h264_fence = H264ChainFence::AwaitingNextChangeIdr;
+            }
+        } else {
+            return 0;
+        }
+        self.notify.notify_one();
+        dropped
     }
 
     fn push_drop_oldest_checked(
@@ -325,18 +369,29 @@ impl BoundedDropOldestFrameQueue {
             let incoming_is_kf = frame.keyframe == Some(true);
             let protect_gop_chain = expected_gen.is_some() && is_h264 && !incoming_is_kf;
 
-            if protect_gop_chain && guard.h264_chain_broken {
-                // Once a delta chain has been broken under backpressure, reject all subsequent
-                // in-flight P-frames that depend on missing references until a fresh IDR arrives.
-                return QueuePushOutcome {
-                    dropped: 1,
-                    h264_chain_broken: true,
-                };
+            if protect_gop_chain {
+                match guard.h264_fence {
+                    H264ChainFence::Clean => {}
+                    H264ChainFence::AwaitingNextChangeIdr => {
+                        return QueuePushOutcome {
+                            dropped: 1,
+                            h264_chain_broken: true,
+                            needs_active_repair: false,
+                        };
+                    }
+                    H264ChainFence::NeedsActiveRepairIdr => {
+                        return QueuePushOutcome {
+                            dropped: 1,
+                            h264_chain_broken: true,
+                            needs_active_repair: true,
+                        };
+                    }
+                }
             }
 
             if incoming_is_kf {
                 if is_h264 {
-                    guard.h264_chain_broken = false;
+                    guard.h264_fence = H264ChainFence::Clean;
                 }
                 while guard.frames.len() >= self.capacity {
                     guard.frames.pop_front();
@@ -380,10 +435,11 @@ impl BoundedDropOldestFrameQueue {
                         } else {
                             // Queue holds only intact active-GOP frames ([IDR, P1] or [P0, P1]);
                             // drop incoming P-frame and mark chain broken until a fresh IDR arrives.
-                            guard.h264_chain_broken = true;
+                            guard.h264_fence = H264ChainFence::NeedsActiveRepairIdr;
                             return QueuePushOutcome {
                                 dropped: dropped + 1,
                                 h264_chain_broken: true,
+                                needs_active_repair: true,
                             };
                         }
                     } else if let Some(non_kf_idx) = guard
@@ -401,6 +457,7 @@ impl BoundedDropOldestFrameQueue {
                         return QueuePushOutcome {
                             dropped: dropped + 1,
                             h264_chain_broken: false,
+                            needs_active_repair: false,
                         };
                     }
                 }
@@ -413,6 +470,7 @@ impl BoundedDropOldestFrameQueue {
         QueuePushOutcome {
             dropped,
             h264_chain_broken: false,
+            needs_active_repair: false,
         }
     }
 
@@ -437,7 +495,7 @@ impl BoundedDropOldestFrameQueue {
     pub fn clear(&self) {
         if let Ok(mut guard) = self.items.lock() {
             guard.frames.clear();
-            guard.h264_chain_broken = false;
+            guard.h264_fence = H264ChainFence::Clean;
         }
     }
 
@@ -445,7 +503,7 @@ impl BoundedDropOldestFrameQueue {
         self.closed.store(true, Ordering::Release);
         if let Ok(mut guard) = self.items.lock() {
             guard.frames.clear();
-            guard.h264_chain_broken = false;
+            guard.h264_fence = H264ChainFence::Clean;
         }
         self.notify.notify_waiters();
     }
@@ -972,7 +1030,6 @@ impl KvmVideoController {
         }
 
         let viewer_count = st.viewers.len();
-        let mut replay_frames: Vec<(u64, PendingVideoFrame)> = Vec::new();
         let reply_codec;
         let reply_encoder;
         let reply_fps;
@@ -1062,17 +1119,17 @@ impl KvmVideoController {
             reply_encoder = rt.actual_backend;
             reply_fps = rt.actual_fps;
             reply_tier = rt.performance_tier;
-            // Only a standalone 1-frame [IDR] leaves headroom for the next delta frame inside a
-            // 2-slot queue; multi-frame GOPs (>=2) or incomplete GOPs push the latest JPEG
-            // preview immediately and mark the next real change frame to encode as a fresh IDR
-            // without touching FFmpeg on a static screen.
+            // Serialize cached IDR replay and late-joiner JPEG preview boundary directly under
+            // `st` lock + queue lock so live `enqueue_h264_au` calls cannot interleave and leave
+            // orphan P-frames or evict the late-joiner JPEG preview.
+            let q = self.frame_queue();
             if rt.actual_codec == KvmVideoCodec::H264
                 && !rt.gop_incomplete
                 && rt.cached_gop.len() == 1
             {
                 let au = &rt.cached_gop[0];
                 let seq_num = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-                replay_frames.push((
+                let outcome = q.push_drop_oldest_for_gen(
                     rt.queue_gen,
                     PendingVideoFrame {
                         payload_bytes: au.data.clone(),
@@ -1085,26 +1142,46 @@ impl KvmVideoController {
                         timestamp_ms: now_epoch_ms(),
                         heartbeat: false,
                     },
-                ));
+                );
+                if outcome.dropped > 0 {
+                    self.dropped_frames_total
+                        .fetch_add(outcome.dropped as u64, Ordering::Relaxed);
+                }
             } else {
                 if let Some(cached) = self.latest_frame.lock().await.clone() {
                     let seq_num = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-                    replay_frames.push((
-                        rt.queue_gen,
-                        PendingVideoFrame {
-                            payload_bytes: cached.bytes,
-                            mime_type: KvmFrameMimeType::Jpeg,
-                            codec: Some(KvmVideoCodec::Mjpeg),
-                            keyframe: None,
-                            width: cached.width,
-                            height: cached.height,
-                            seq: seq_num,
-                            timestamp_ms: now_epoch_ms(),
-                            heartbeat: false,
-                        },
-                    ));
+                    let preview_frame = PendingVideoFrame {
+                        payload_bytes: cached.bytes,
+                        mime_type: KvmFrameMimeType::Jpeg,
+                        codec: Some(KvmVideoCodec::Mjpeg),
+                        keyframe: None,
+                        width: cached.width,
+                        height: cached.height,
+                        seq: seq_num,
+                        timestamp_ms: now_epoch_ms(),
+                        heartbeat: false,
+                    };
+                    if rt.actual_codec == KvmVideoCodec::H264 {
+                        let dropped = q.push_h264_preview_boundary_for_gen(
+                            rt.queue_gen,
+                            preview_frame,
+                        );
+                        if dropped > 0 {
+                            self.dropped_frames_total
+                                .fetch_add(dropped as u64, Ordering::Relaxed);
+                        }
+                    } else {
+                        let outcome = q.push_drop_oldest_for_gen(rt.queue_gen, preview_frame);
+                        if outcome.dropped > 0 {
+                            self.dropped_frames_total
+                                .fetch_add(outcome.dropped as u64, Ordering::Relaxed);
+                        }
+                    }
                 }
                 if rt.actual_codec == KvmVideoCodec::H264 {
+                    if let Some(ref mut rt_mut) = st.runtime {
+                        rt_mut.gop_incomplete = true;
+                    }
                     st.force_idr_seq = st.force_idr_seq.wrapping_add(1);
                 }
             }
@@ -1115,16 +1192,6 @@ impl KvmVideoController {
             reply_tier = plan.performance_tier;
         }
         drop(st);
-        if !replay_frames.is_empty() {
-            let q = self.frame_queue();
-            for (qgen, frame) in replay_frames {
-                let outcome = q.push_drop_oldest_for_gen(qgen, frame);
-                if outcome.dropped > 0 {
-                    self.dropped_frames_total
-                        .fetch_add(outcome.dropped as u64, Ordering::Relaxed);
-                }
-            }
-        }
 
         let dims = self.latest_dimensions().await;
         let mut msg = json!({
@@ -1496,15 +1563,17 @@ impl FrameEmitter {
         self.last_sent_at = Some(Instant::now());
         if outcome.h264_chain_broken {
             self.force_idr_on_next_change = true;
-            self.chain_repair_pending = true;
-            self.last_fed_hash = None;
-            if self.deferred_frame.is_none() {
-                if let Some(cached) = self.latest_frame.lock().await.clone() {
-                    self.deferred_frame = Some(KvmCapturedFrame {
-                        jpeg_bytes: cached.bytes,
-                        width: cached.width,
-                        height: cached.height,
-                    });
+            if outcome.needs_active_repair {
+                self.chain_repair_pending = true;
+                self.last_fed_hash = None;
+                if self.deferred_frame.is_none() {
+                    if let Some(cached) = self.latest_frame.lock().await.clone() {
+                        self.deferred_frame = Some(KvmCapturedFrame {
+                            jpeg_bytes: cached.bytes,
+                            width: cached.width,
+                            height: cached.height,
+                        });
+                    }
                 }
             }
         }

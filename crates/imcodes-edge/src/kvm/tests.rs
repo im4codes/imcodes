@@ -6237,51 +6237,62 @@ fn queue_eviction_and_chain_break_protect_complete_gop_with_zero_consumption() {
         heartbeat: false,
     };
 
+    let make_jpeg = |seq: u64| PendingVideoFrame {
+        payload_bytes: vec![0xff, 0xd8, seq as u8],
+        mime_type: KvmFrameMimeType::Jpeg,
+        codec: Some(KvmVideoCodec::Mjpeg),
+        keyframe: None,
+        width: Some(640),
+        height: Some(480),
+        seq,
+        timestamp_ms: 1000 + seq,
+        heartbeat: false,
+    };
+
     let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
 
-    // 1. Cap=2, zero consumption: [IDR1, P2] -> reject P3 (chain_broken=true) -> reject P4 even after
-    // draining -> repair IDR5 restores queue cleanly; and with ZERO consumption repair IDR5 purges
-    // BOTH IDR1 and orphan P2 leaving ONLY [IDR5].
+    // 1. Cap=2, zero consumption: [IDR1, P2] -> reject P3 (chain_broken=true, needs_active_repair=true)
+    // -> repair IDR5 with ZERO consumption purges BOTH IDR1 and orphan P2 leaving ONLY [IDR5].
     let q = BoundedDropOldestFrameQueue::new(2);
     q.reset_for_generation(1);
-    assert_eq!(q.push_drop_oldest_for_gen(1, make_h264(1, true)), QueuePushOutcome { dropped: 0, h264_chain_broken: false });
-    assert_eq!(q.push_drop_oldest_for_gen(1, make_h264(2, false)), QueuePushOutcome { dropped: 0, h264_chain_broken: false });
-    assert_eq!(q.push_drop_oldest_for_gen(1, make_h264(3, false)), QueuePushOutcome { dropped: 1, h264_chain_broken: true });
+    assert_eq!(q.push_drop_oldest_for_gen(1, make_h264(1, true)), QueuePushOutcome { dropped: 0, h264_chain_broken: false, needs_active_repair: false });
+    assert_eq!(q.push_drop_oldest_for_gen(1, make_h264(2, false)), QueuePushOutcome { dropped: 0, h264_chain_broken: false, needs_active_repair: false });
+    assert_eq!(q.push_drop_oldest_for_gen(1, make_h264(3, false)), QueuePushOutcome { dropped: 1, h264_chain_broken: true, needs_active_repair: true });
     assert_eq!(q.len(), 2, "P3 rejection must keep [IDR1, P2] intact");
 
     // Push repair IDR5 with ZERO prior consumption: MUST purge IDR1 AND orphan P2 -> only [IDR5]!
-    assert_eq!(q.push_drop_oldest_for_gen(1, make_h264(5, true)), QueuePushOutcome { dropped: 2, h264_chain_broken: false });
+    assert_eq!(q.push_drop_oldest_for_gen(1, make_h264(5, true)), QueuePushOutcome { dropped: 2, h264_chain_broken: false, needs_active_repair: false });
     assert_eq!(q.len(), 1, "must purge orphan P2 when evicting IDR1");
     let f5 = rt.block_on(q.pop()).unwrap();
     assert_eq!(f5.seq, 5);
     assert_eq!(f5.keyframe, Some(true));
 
-    // 2. Broken chain flag MUST reject trailing in-flight P-frames (P4) even after consumer drains [IDR1, P2],
-    // until a fresh IDR arrives.
+    // 2. Broken chain flag MUST reject trailing in-flight P-frames (P13) even after consumer drains [IDR10, P11],
+    // until a fresh IDR14 arrives.
     q.reset_for_generation(2);
-    assert_eq!(q.push_drop_oldest_for_gen(2, make_h264(10, true)), QueuePushOutcome { dropped: 0, h264_chain_broken: false });
-    assert_eq!(q.push_drop_oldest_for_gen(2, make_h264(11, false)), QueuePushOutcome { dropped: 0, h264_chain_broken: false });
-    assert_eq!(q.push_drop_oldest_for_gen(2, make_h264(12, false)), QueuePushOutcome { dropped: 1, h264_chain_broken: true });
+    assert_eq!(q.push_drop_oldest_for_gen(2, make_h264(10, true)), QueuePushOutcome { dropped: 0, h264_chain_broken: false, needs_active_repair: false });
+    assert_eq!(q.push_drop_oldest_for_gen(2, make_h264(11, false)), QueuePushOutcome { dropped: 0, h264_chain_broken: false, needs_active_repair: false });
+    assert_eq!(q.push_drop_oldest_for_gen(2, make_h264(12, false)), QueuePushOutcome { dropped: 1, h264_chain_broken: true, needs_active_repair: true });
     let d1 = rt.block_on(q.pop()).unwrap();
     let d2 = rt.block_on(q.pop()).unwrap();
     assert_eq!((d1.seq, d2.seq), (10, 11));
     assert_eq!(q.len(), 0);
     // In-flight P13 depends on dropped P12 -> MUST be rejected even though queue is empty!
-    assert_eq!(q.push_drop_oldest_for_gen(2, make_h264(13, false)), QueuePushOutcome { dropped: 1, h264_chain_broken: true });
+    assert_eq!(q.push_drop_oldest_for_gen(2, make_h264(13, false)), QueuePushOutcome { dropped: 1, h264_chain_broken: true, needs_active_repair: true });
     assert_eq!(q.len(), 0);
     // Fresh IDR14 heals the chain, then P15 is accepted!
-    assert_eq!(q.push_drop_oldest_for_gen(2, make_h264(14, true)), QueuePushOutcome { dropped: 0, h264_chain_broken: false });
-    assert_eq!(q.push_drop_oldest_for_gen(2, make_h264(15, false)), QueuePushOutcome { dropped: 0, h264_chain_broken: false });
+    assert_eq!(q.push_drop_oldest_for_gen(2, make_h264(14, true)), QueuePushOutcome { dropped: 0, h264_chain_broken: false, needs_active_repair: false });
+    assert_eq!(q.push_drop_oldest_for_gen(2, make_h264(15, false)), QueuePushOutcome { dropped: 0, h264_chain_broken: false, needs_active_repair: false });
     assert_eq!(q.len(), 2);
 
     // 3. Multi-GOP cap=3 eviction ([IDR1, P2, IDR3] + P4 -> purges [IDR1, P2], leaves [IDR3, P4]) and
-    // cap=2 multi-IDR eviction ([IDR1, IDR2] + IDR3 -> evicts only IDR1, leaves [IDR2, IDR3]).
+    // cap=2 multi-IDR eviction ([IDR20, IDR21] + IDR22 -> evicts only IDR20, leaves [IDR21, IDR22]).
     let q3 = BoundedDropOldestFrameQueue::new(3);
     q3.reset_for_generation(1);
     assert_eq!(q3.push_drop_oldest_for_gen(1, make_h264(1, true)).dropped, 0);
     assert_eq!(q3.push_drop_oldest_for_gen(1, make_h264(2, false)).dropped, 0);
     assert_eq!(q3.push_drop_oldest_for_gen(1, make_h264(3, true)).dropped, 0);
-    assert_eq!(q3.push_drop_oldest_for_gen(1, make_h264(4, false)), QueuePushOutcome { dropped: 2, h264_chain_broken: false });
+    assert_eq!(q3.push_drop_oldest_for_gen(1, make_h264(4, false)), QueuePushOutcome { dropped: 2, h264_chain_broken: false, needs_active_repair: false });
     assert_eq!(q3.len(), 2);
     let r1 = rt.block_on(q3.pop()).unwrap();
     let r2 = rt.block_on(q3.pop()).unwrap();
@@ -6290,9 +6301,355 @@ fn queue_eviction_and_chain_break_protect_complete_gop_with_zero_consumption() {
     q.reset_for_generation(3);
     assert_eq!(q.push_drop_oldest_for_gen(3, make_h264(20, true)).dropped, 0);
     assert_eq!(q.push_drop_oldest_for_gen(3, make_h264(21, true)).dropped, 0);
-    assert_eq!(q.push_drop_oldest_for_gen(3, make_h264(22, true)), QueuePushOutcome { dropped: 1, h264_chain_broken: false });
+    assert_eq!(q.push_drop_oldest_for_gen(3, make_h264(22, true)), QueuePushOutcome { dropped: 1, h264_chain_broken: false, needs_active_repair: false });
     assert_eq!(q.len(), 2);
     let i1 = rt.block_on(q.pop()).unwrap();
     let i2 = rt.block_on(q.pop()).unwrap();
     assert_eq!((i1.seq, i1.keyframe, i2.seq, i2.keyframe), (21, Some(true), 22, Some(true)));
+
+    // 4. Late-joiner JPEG preview boundary clears backlogged [P31, P32], keeps [JPEG(33)],
+    // fences out pre-join P34 WITHOUT triggering static active repair (needs_active_repair=false),
+    // and unlocks cleanly once fresh IDR35 arrives!
+    q.reset_for_generation(4);
+    assert_eq!(q.push_drop_oldest_for_gen(4, make_h264(30, true)).dropped, 0);
+    let _ = rt.block_on(q.pop()).unwrap();
+    assert_eq!(q.push_drop_oldest_for_gen(4, make_h264(31, false)).dropped, 0);
+    assert_eq!(q.push_drop_oldest_for_gen(4, make_h264(32, false)).dropped, 0);
+    assert_eq!(q.push_h264_preview_boundary_for_gen(4, make_jpeg(33)), 2);
+    assert_eq!(q.len(), 1);
+    assert_eq!(
+        q.push_drop_oldest_for_gen(4, make_h264(34, false)),
+        QueuePushOutcome { dropped: 1, h264_chain_broken: true, needs_active_repair: false }
+    );
+    assert_eq!(q.len(), 1, "in-flight P34 must NOT evict preview JPEG(33)");
+    let p_prev = rt.block_on(q.pop()).unwrap();
+    assert_eq!((p_prev.seq, p_prev.mime_type), (33, KvmFrameMimeType::Jpeg));
+    // Subsequent IDR35 heals preview fence and P36 passes!
+    assert_eq!(q.push_drop_oldest_for_gen(4, make_h264(35, true)), QueuePushOutcome { dropped: 0, h264_chain_broken: false, needs_active_repair: false });
+    assert_eq!(q.push_drop_oldest_for_gen(4, make_h264(36, false)), QueuePushOutcome { dropped: 0, h264_chain_broken: false, needs_active_repair: false });
+    assert_eq!(q.len(), 2);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn real_ffmpeg_late_joiner_preview_boundary_isolates_inflight_delta_without_static_reencode() {
+    use super::encoder::resolve_ffmpeg_executable;
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(real_ffmpeg) = resolve_ffmpeg_executable(None) else {
+        return;
+    };
+    if !std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("imcodes-kvm-pboundary-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let spawn_log = dir.join("spawns.log");
+    let feed_log = dir.join("feeds.log");
+    let p3_ready_flag = dir.join("p3_ready.flag");
+    let release_p3_flag = dir.join("release_p3.flag");
+    let proxy_ffmpeg = dir.join("ffmpeg-p3-delay");
+
+    let proxy_py = format!(
+        r#"#!/usr/bin/env python3
+import os, subprocess, sys, threading, time
+
+REAL = {real:?}
+SPAWN_LOG = {spawn_log:?}
+FEED_LOG = {feed_log:?}
+P3_READY = {p3_ready:?}
+RELEASE_P3 = {release_p3:?}
+
+args = sys.argv[1:]
+joined = " " + " ".join(args) + " "
+if " -encoders " in joined or "imcodes_smoke_probe" in joined or " -frames:v 1 " in joined:
+    os.execv(REAL, [REAL] + args)
+
+with open(SPAWN_LOG, "a") as f:
+    f.write("spawn\n")
+with open(SPAWN_LOG, "r") as f:
+    spawn_num = sum(1 for _ in f)
+
+proc = subprocess.Popen([REAL] + args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr)
+
+def pump_in():
+    try:
+        while True:
+            line = sys.stdin.buffer.readline()
+            if not line:
+                break
+            proc.stdin.write(line)
+            s = line.decode("ascii", "ignore").strip()
+            if s.lower().startswith("content-length:"):
+                n = int(s.split(":", 1)[1].strip())
+                blank = sys.stdin.buffer.readline()
+                proc.stdin.write(blank)
+                # read body (n bytes) + trailing \r\n header separator if present
+                body = b""
+                while len(body) < n:
+                    chunk = sys.stdin.buffer.read(n - len(body))
+                    if not chunk:
+                        break
+                    body += chunk
+                proc.stdin.write(body)
+                tail = sys.stdin.buffer.read(2)
+                if tail:
+                    proc.stdin.write(tail)
+                with open(FEED_LOG, "a") as fl:
+                    fl.write("feed\n")
+            proc.stdin.flush()
+    except Exception:
+        pass
+    finally:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+
+def read_exact(stream, n):
+    buf = b""
+    while len(buf) < n:
+        c = stream.read(n - len(buf))
+        if not c:
+            return buf
+        buf += c
+    return buf
+
+def pump_out():
+    try:
+        hdr = read_exact(proc.stdout, 13)
+        if len(hdr) < 13:
+            return
+        sys.stdout.buffer.write(hdr)
+        sys.stdout.buffer.flush()
+        avc_nalu_idx = 0
+        while True:
+            th = read_exact(proc.stdout, 11)
+            if len(th) < 11:
+                break
+            tag_type = th[0]
+            data_size = (th[1] << 16) | (th[2] << 8) | th[3]
+            body = read_exact(proc.stdout, data_size)
+            prev_size = read_exact(proc.stdout, 4)
+            is_nalu = (tag_type == 9 and len(body) >= 2 and body[1] == 1)
+            if is_nalu:
+                avc_nalu_idx += 1
+                if spawn_num == 1 and avc_nalu_idx == 4:
+                    with open(P3_READY, "w") as rf:
+                        rf.write("1")
+                    deadline = time.monotonic() + 5.0
+                    while not os.path.exists(RELEASE_P3) and time.monotonic() < deadline:
+                        time.sleep(0.01)
+            sys.stdout.buffer.write(th + body + prev_size)
+            sys.stdout.buffer.flush()
+    except Exception:
+        pass
+
+t_in = threading.Thread(target=pump_in, daemon=True)
+t_out = threading.Thread(target=pump_out, daemon=True)
+t_in.start()
+t_out.start()
+t_out.join()
+proc.wait()
+sys.exit(proc.returncode or 0)
+"#,
+        real = real_ffmpeg,
+        spawn_log = spawn_log.to_string_lossy().to_string(),
+        feed_log = feed_log.to_string_lossy().to_string(),
+        p3_ready = p3_ready_flag.to_string_lossy().to_string(),
+        release_p3 = release_p3_flag.to_string_lossy().to_string(),
+    );
+    std::fs::write(&proxy_ffmpeg, proxy_py).unwrap();
+    std::fs::set_permissions(&proxy_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let make_real_jpeg = |color: &str| -> Vec<u8> {
+        let out = std::process::Command::new(&real_ffmpeg)
+            .args([
+                "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+                "-i", &format!("color=c={color}:s=640x480"),
+                "-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        out.stdout
+    };
+    let f_red = make_real_jpeg("red");
+    let f_lime = make_real_jpeg("lime");
+    let f_blue = make_real_jpeg("blue");
+    let f_yellow = make_real_jpeg("yellow");
+    let f_cyan = make_real_jpeg("cyan");
+
+    let (trigger_tx, trigger_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    struct P3DelayDriver {
+        latest: Vec<u8>,
+        rx: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<Vec<u8>>>>,
+    }
+    impl driver::KvmDriver for P3DelayDriver {
+        fn driver_id(&self) -> &'static str { "p3-delay-mock" }
+        fn backend_id(&self) -> String { "onekvm".to_string() }
+        fn has_explicit_configuration(&self) -> bool { true }
+        fn probe(&self) -> futures_util::future::BoxFuture<'_, driver::KvmProbeResult> {
+            Box::pin(async {
+                driver::KvmProbeResult {
+                    available: true,
+                    backend: Some("onekvm".to_string()),
+                    video_mjpeg: true,
+                    hid: true,
+                    ..Default::default()
+                }
+            })
+        }
+        fn snapshot(&self) -> futures_util::future::BoxFuture<'_, Result<driver::KvmCapturedFrame, KvmError>> {
+            let jpg = self.latest.clone();
+            Box::pin(async move {
+                Ok(driver::KvmCapturedFrame { jpeg_bytes: jpg, width: Some(640), height: Some(480) })
+            })
+        }
+        fn start_stream(
+            &self,
+            frame_tx: mpsc::Sender<Result<driver::KvmCapturedFrame, KvmError>>,
+            mut stop_rx: watch::Receiver<bool>,
+        ) -> futures_util::future::BoxFuture<'_, Result<(), KvmError>> {
+            Box::pin(async move {
+                let mut rx = self.rx.lock().await.take().unwrap();
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => {
+                            if *stop_rx.borrow() { break; }
+                        }
+                        maybe = rx.recv() => {
+                            let Some(next) = maybe else { break; };
+                            let _ = frame_tx.send(Ok(driver::KvmCapturedFrame { jpeg_bytes: next, width: Some(640), height: Some(480) })).await;
+                        }
+                    }
+                }
+                Ok(())
+            })
+        }
+        fn send_hid(&self, _: driver::KvmHidCommand) -> futures_util::future::BoxFuture<'_, Result<(), KvmError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn msd(&self, _: driver::KvmMsdRequest) -> futures_util::future::BoxFuture<'_, Result<Value, KvmError>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn atx(&self, _: String) -> futures_util::future::BoxFuture<'_, Result<Value, KvmError>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+    }
+
+    let plugin = Arc::new(KvmPlugin::from_driver_with_encoder_opts(
+        Arc::new(P3DelayDriver {
+            latest: f_yellow.clone(),
+            rx: tokio::sync::Mutex::new(Some(trigger_rx)),
+        }),
+        encoder::KvmEncoderOptions {
+            ffmpeg_path: Some(proxy_ffmpeg.to_string_lossy().to_string()),
+            allow_constrained_1080p: false,
+        },
+    ));
+    let _ = plugin.probe_capabilities().await;
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let (_auth_tx, auth_rx) = watch::channel(true);
+    let q = plugin.frame_queue();
+
+    // 1. Start v1 and consume IDR(red).
+    plugin.dispatch_command(
+        KVM_MSG_START,
+        &json!({ "type": KVM_MSG_START, "viewerId": "v1", "requestId": "pb1", "codec": "h264", "fps": 5 }),
+        &out_tx,
+        &auth_rx,
+    );
+    let _ = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+    trigger_tx.send(f_red).unwrap();
+    let a0 = timeout(Duration::from_secs(4), q.pop()).await.unwrap().unwrap();
+    assert_eq!(a0.keyframe, Some(true));
+
+    // 2. Backlog P1(lime) + P2(blue) inside queue (len == 2), without consuming.
+    tokio::time::sleep(Duration::from_millis(230)).await;
+    trigger_tx.send(f_lime).unwrap();
+    tokio::time::sleep(Duration::from_millis(230)).await;
+    trigger_tx.send(f_blue).unwrap();
+    let bp_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while q.len() < 2 && tokio::time::Instant::now() < bp_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(q.len(), 2, "expected [P1, P2] backlogged in 2-slot queue");
+
+    // 3. Feed P3(yellow) and wait until proxy holds P3 FLV output in-flight!
+    tokio::time::sleep(Duration::from_millis(230)).await;
+    trigger_tx.send(f_yellow.clone()).unwrap();
+    let p3_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while !p3_ready_flag.exists() && tokio::time::Instant::now() < p3_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(p3_ready_flag.exists(), "expected P3(yellow) held in-flight in FFmpeg stdout");
+
+    // 4. v2 joins while [P1, P2] sit in queue and P3 is still in-flight!
+    plugin.dispatch_command(
+        KVM_MSG_START,
+        &json!({ "type": KVM_MSG_START, "viewerId": "v2", "requestId": "pb2", "codec": "h264", "fps": 5 }),
+        &out_tx,
+        &auth_rx,
+    );
+    let _ = timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(q.len(), 1, "preview boundary must clear [P1, P2] and keep only [JPEG(yellow)]");
+
+    // 5. Release delayed P3 output into enqueue_h264_au AND repeat static f_yellow!
+    let drops_before_p3 = plugin.video.dropped_frames_count();
+    std::fs::write(&release_p3_flag, "1").unwrap();
+    let drop_p3_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while plugin.video.dropped_frames_count() <= drops_before_p3 && tokio::time::Instant::now() < drop_p3_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        plugin.video.dropped_frames_count() > drops_before_p3,
+        "in-flight pre-join P3 must be rejected at preview boundary"
+    );
+
+    // Repeat identical static yellow frames -> must emit ZERO extra encodes or respawns, and keep JPEG intact!
+    for _ in 0..3 {
+        trigger_tx.send(f_yellow.clone()).unwrap();
+        tokio::time::sleep(Duration::from_millis(110)).await;
+    }
+    assert_eq!(q.len(), 1, "JPEG preview must remain intact and no orphan P-frames may be queued");
+    let preview = timeout(Duration::from_secs(1), q.pop()).await.unwrap().unwrap();
+    assert_eq!(preview.mime_type.as_str(), KVM_FRAME_MIME_JPEG);
+    assert_eq!(q.len(), 0);
+    let spawns_while_static = std::fs::read_to_string(&spawn_log).unwrap_or_default().lines().count();
+    let feeds_while_static = std::fs::read_to_string(&feed_log).unwrap_or_default().lines().count();
+    assert_eq!(spawns_while_static, 1, "static post-join screen must NOT respawn FFmpeg");
+    assert_eq!(feeds_while_static, 4, "static post-join screen must NOT re-feed f_yellow (only red, lime, blue, yellow)");
+
+    // 6. Next real change (cyan) -> respawns FFmpeg ONCE, emits standalone IDR decoding cleanly to cyan!
+    trigger_tx.send(f_cyan).unwrap();
+    let cyan_au = timeout(Duration::from_secs(4), q.pop()).await.unwrap().unwrap();
+    assert_eq!(cyan_au.mime_type.as_str(), KVM_FRAME_MIME_H264);
+    assert_eq!(cyan_au.keyframe, Some(true));
+    assert_eq!(std::fs::read_to_string(&spawn_log).unwrap_or_default().lines().count(), 2);
+
+    let h264_path = dir.join("cyan.h264");
+    std::fs::write(&h264_path, &cyan_au.payload_bytes).unwrap();
+    let dec = std::process::Command::new(&real_ffmpeg)
+        .args(["-v", "error", "-f", "h264", "-i", h264_path.to_string_lossy().as_ref(), "-f", "null", "-"])
+        .output()
+        .unwrap();
+    assert!(dec.status.success() && dec.stderr.is_empty(), "cyan IDR stderr: {}", String::from_utf8_lossy(&dec.stderr));
+    let raw = std::process::Command::new(&real_ffmpeg)
+        .args(["-v", "error", "-f", "h264", "-i", h264_path.to_string_lossy().as_ref(), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+        .output()
+        .unwrap();
+    let frame_bytes = 640usize * 480 * 3;
+    assert_eq!(raw.stdout.len(), frame_bytes);
+    let off = (240 * 640 + 320) * 3;
+    let (r, g, b) = (raw.stdout[off], raw.stdout[off + 1], raw.stdout[off + 2]);
+    assert!(r < 40 && g > 200 && b > 200, "decoded post-boundary IDR must be pure cyan, got ({r}, {g}, {b})");
+
+    plugin.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
