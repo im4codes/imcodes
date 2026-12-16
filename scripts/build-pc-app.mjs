@@ -1629,10 +1629,10 @@ if command -v stat >/dev/null 2>&1 && [ -e /dev/console ]; then
   CONSOLE_USER="$(stat -f '%Su' /dev/console 2>/dev/null || true)"
 fi
 if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ]; then
-  RAW_LOCALE="$(read_apple_lang_tag "/Users/$CONSOLE_USER/Library/Preferences/.GlobalPreferences.plist" || true)"
+  RAW_LOCALE="$(read_apple_lang_tag "$ROOT_PREFIX/Users/$CONSOLE_USER/Library/Preferences/.GlobalPreferences.plist" || true)"
 fi
 if [ -z "$RAW_LOCALE" ]; then
-  RAW_LOCALE="$(read_apple_lang_tag "/Library/Preferences/.GlobalPreferences.plist" || true)"
+  RAW_LOCALE="$(read_apple_lang_tag "$ROOT_PREFIX/Library/Preferences/.GlobalPreferences.plist" || true)"
 fi
 if [ -z "$RAW_LOCALE" ]; then
   RAW_LOCALE="\${LC_ALL:-\${LANG:-}}"
