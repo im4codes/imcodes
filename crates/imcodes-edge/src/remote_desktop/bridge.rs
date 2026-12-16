@@ -14499,7 +14499,12 @@ mod tests {
             !refresh_finished.load(Ordering::Acquire),
             "slow async refresh must not block failure terminal"
         );
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        for _ in 0..40 {
+            if refresh_finished.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert!(refresh_finished.load(Ordering::Acquire));
 
         let _ = fs::remove_dir_all(&dir);
