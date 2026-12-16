@@ -72,7 +72,23 @@ describe('Windows panel window host source', () => {
     expect(host).toContain('HasFlag(ids::kTrayFlag)');
     expect(host).toContain('HasFlag(ids::kQuitFlag)');
     expect(host).toContain('if (!tray_mode) {\n      ActivateRunningInstance();');
-    expect(host).toContain('if (tray_mode) {\n    Log("tray_started");\n  } else {\n    ShowInitialWindowAndStartWebView();');
+    expect(host).toContain('if (tray_mode) {\n    AddTrayIcon();\n    Log("tray_started");\n  } else {\n    if (!ShowInitialWindowAndStartWebView()) {');
+
+    // Sync & async WebView2 init failures in normal launch must exit non-zero (1) for browser fallback,
+    // while resident tray clicks hide back to tray and remain retryable.
+    expect(host).toContain('void HandleWebViewInitFailure(bool synchronous)');
+    expect(host).toContain('if (!g_host.tray_added || (!g_host.tray_mode && !g_host.webview_ever_ready)) {');
+    expect(host).toContain('g_host.exit_code = 1;');
+    expect(host).toContain('if (g_host.exit_code != 0) PostQuitMessage(g_host.exit_code);');
+    expect(host).toContain('if (synchronous) ShowWindow(g_host.window, SW_HIDE);');
+    expect(host).toContain('if (!EnsureWebViewStarted()) return;');
+    const envFailAt = host.indexOf('if (FAILED(started)) {\n    Log("environment_start_failed", started);\n    HandleWebViewInitFailure(true);');
+    expect(envFailAt).toBeGreaterThan(-1);
+    const onEnvBody = /HRESULT OnEnvironmentCreated\([\s\S]*?^\}/mu.exec(host)?.[0] ?? '';
+    const onCtrlBody = /HRESULT OnControllerCreated\([\s\S]*?^\}/mu.exec(host)?.[0] ?? '';
+    expect(onEnvBody).toContain('HandleWebViewInitFailure(false);');
+    expect(onCtrlBody).toContain('HandleWebViewInitFailure(false);');
+    expect(onCtrlBody).toContain('g_host.webview_ever_ready = true;');
   });
 
   it('opens at the shared size, may shrink to the shared minimum, and is titled with the product name (the panel and the find script use the same title)', () => {

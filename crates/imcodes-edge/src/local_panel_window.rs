@@ -2094,88 +2094,83 @@ pub fn record_windows_tray_launch_result(
     }
 }
 
-#[cfg(windows)]
-fn ensure_windows_tray_for_verified_blocking(
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsTrayHostOutcome {
+    Started,
+    RuntimeMissing,
+    Exited(i32),
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub fn ensure_windows_tray_for_verified_with<
+    FReadMissing,
+    FClearMissing,
+    FWriteMissing,
+    FResolveSid,
+    FLaunch,
+>(
     state: &mut WindowsTrayLaunchState,
-    state_dir: Option<&Path>,
     verified: &VerifiedAideskLocalUi,
-) {
-    use crate::remote_desktop::windows_session::{
-        is_service_process, launch_windows_user_host_with_args,
-        resolve_active_desktop_user_session_id, WindowsHostLaunchOutcome,
-    };
-    let now = now_epoch_ms();
-    if let Some(sd) = state_dir {
-        if let Some(until) = read_native_runtime_missing_until(
-            sd,
-            &verified.path,
-            verified.size,
-            verified.mtime_ms,
-            now,
-        ) {
-            state.runtime_missing_until_ms = until;
-        }
+    now: u64,
+    mut read_missing: FReadMissing,
+    mut clear_missing: FClearMissing,
+    mut write_missing: FWriteMissing,
+    mut resolve_sid: FResolveSid,
+    mut launch_for_session: FLaunch,
+) where
+    FReadMissing: FnMut() -> Option<u64>,
+    FClearMissing: FnMut(),
+    FWriteMissing: FnMut(u64),
+    FResolveSid: FnMut() -> Option<u32>,
+    FLaunch: FnMut(u32) -> Result<(u32, WindowsTrayHostOutcome), String>,
+{
+    if let Some(until) = read_missing() {
+        state.runtime_missing_until_ms = until;
     }
-    let active_sid = resolve_active_desktop_user_session_id();
+    let active_sid = resolve_sid();
     let WindowsTrayLaunchDecision::Launch { session_id, .. } =
         decide_windows_tray_launch(state, active_sid, &verified.sha256, now)
     else {
         return;
     };
-    let watch_ms = if is_service_process() {
-        LOCAL_PANEL_WINDOWS_LAUNCH_WAIT_MS
-    } else {
-        LOCAL_PANEL_WINDOWS_DIRECT_WATCH_MS
-    };
-    match launch_windows_user_host_with_args(
-        &verified.path,
-        &[LOCAL_PANEL_WINDOWS_TRAY_FLAG],
-        watch_ms,
-        LOCAL_PANEL_WINDOWS_EXIT_RUNTIME_MISSING,
-    ) {
-        Ok(WindowsHostLaunchOutcome::Started) => {
+    match launch_for_session(session_id) {
+        Ok((launched_session_id, WindowsTrayHostOutcome::Started)) => {
             record_windows_tray_launch_result(
                 state,
-                session_id,
+                launched_session_id,
                 verified.sha256.clone(),
                 WindowsTrayLaunchResult::Started,
                 now,
             );
-            if let Some(sd) = state_dir {
-                clear_native_runtime_missing(sd);
-            }
+            clear_missing();
             eprintln!(
-                "imcodes-edge: aidesk-local-ui --tray started (session={session_id})"
+                "imcodes-edge: aidesk-local-ui --tray started (session={launched_session_id})"
             );
         }
-        Ok(WindowsHostLaunchOutcome::RuntimeMissing) => {
+        Ok((launched_session_id, WindowsTrayHostOutcome::RuntimeMissing)) => {
             record_windows_tray_launch_result(
                 state,
-                session_id,
+                launched_session_id,
                 verified.sha256.clone(),
                 WindowsTrayLaunchResult::RuntimeMissing,
                 now,
             );
-            if let Some(sd) = state_dir {
-                write_native_runtime_missing_until(
-                    sd,
-                    &verified.path,
-                    verified.size,
-                    verified.mtime_ms,
-                    state.runtime_missing_until_ms,
-                );
-            }
+            write_missing(state.runtime_missing_until_ms);
             eprintln!("imcodes-edge: aidesk-local-ui --tray skipped (webview2 runtime missing)");
         }
-        Ok(WindowsHostLaunchOutcome::Exited(code)) => {
+        Ok((launched_session_id, WindowsTrayHostOutcome::Exited(code))) => {
             record_windows_tray_launch_result(
                 state,
-                session_id,
+                launched_session_id,
                 verified.sha256.clone(),
                 WindowsTrayLaunchResult::TransientFailure,
                 now,
             );
-            eprintln!("imcodes-edge: aidesk-local-ui --tray exited early code={code}");
+            eprintln!(
+                "imcodes-edge: aidesk-local-ui --tray exited early session={launched_session_id} code={code}"
+            );
         }
         Err(err) => {
             record_windows_tray_launch_result(
@@ -2188,6 +2183,76 @@ fn ensure_windows_tray_for_verified_blocking(
             eprintln!("imcodes-edge: aidesk-local-ui --tray launch failed: {err}");
         }
     }
+}
+
+#[cfg(windows)]
+fn ensure_windows_tray_for_verified_blocking(
+    state: &mut WindowsTrayLaunchState,
+    state_dir: Option<&Path>,
+    verified: &VerifiedAideskLocalUi,
+) {
+    use crate::remote_desktop::windows_session::{
+        is_service_process, launch_windows_user_host_for_session,
+        resolve_active_desktop_user_session_id, WindowsHostLaunchOutcome,
+    };
+    let now = now_epoch_ms();
+    let watch_ms = if is_service_process() {
+        LOCAL_PANEL_WINDOWS_LAUNCH_WAIT_MS
+    } else {
+        LOCAL_PANEL_WINDOWS_DIRECT_WATCH_MS
+    };
+    ensure_windows_tray_for_verified_with(
+        state,
+        verified,
+        now,
+        || {
+            state_dir.and_then(|sd| {
+                read_native_runtime_missing_until(
+                    sd,
+                    &verified.path,
+                    verified.size,
+                    verified.mtime_ms,
+                    now,
+                )
+            })
+        },
+        || {
+            if let Some(sd) = state_dir {
+                clear_native_runtime_missing(sd);
+            }
+        },
+        |until_ms| {
+            if let Some(sd) = state_dir {
+                write_native_runtime_missing_until(
+                    sd,
+                    &verified.path,
+                    verified.size,
+                    verified.mtime_ms,
+                    until_ms,
+                );
+            }
+        },
+        resolve_active_desktop_user_session_id,
+        |target_sid| {
+            launch_windows_user_host_for_session(
+                Some(target_sid),
+                &verified.path,
+                &[LOCAL_PANEL_WINDOWS_TRAY_FLAG],
+                watch_ms,
+                LOCAL_PANEL_WINDOWS_EXIT_RUNTIME_MISSING,
+            )
+            .map(|(actual_sid, outcome)| {
+                let mapped = match outcome {
+                    WindowsHostLaunchOutcome::Started => WindowsTrayHostOutcome::Started,
+                    WindowsHostLaunchOutcome::RuntimeMissing => {
+                        WindowsTrayHostOutcome::RuntimeMissing
+                    }
+                    WindowsHostLaunchOutcome::Exited(code) => WindowsTrayHostOutcome::Exited(code),
+                };
+                (actual_sid, mapped)
+            })
+        },
+    );
 }
 
 #[cfg(windows)]
@@ -2241,12 +2306,11 @@ async fn maybe_ensure_windows_tray(
 
 #[cfg(windows)]
 async fn stop_running_windows_aidesk_local_ui(exec_dir: &Path) {
-    use crate::remote_desktop::windows_session::stop_windows_host_processes_in_dir;
+    use crate::remote_desktop::windows_session::stop_windows_host_processes_for_exe;
     let dir = aidesk_local_ui_dir(exec_dir, "win32", "x64");
     let exe = dir.join(aidesk_local_ui_executable_filename("win32"));
     let _ = tokio::task::spawn_blocking(move || {
-        stop_windows_host_processes_in_dir(
-            &dir,
+        stop_windows_host_processes_for_exe(
             &exe,
             LOCAL_PANEL_WINDOWS_QUIT_FLAG,
             LOCAL_PANEL_WINDOWS_EXIT_RUNTIME_MISSING,
@@ -7737,6 +7801,59 @@ mod tests {
                 session_id: 2,
                 exe_sha256: &sha_v2,
             }
+        );
+    }
+
+    #[test]
+    fn windows_tray_launch_attributes_session_to_actual_launched_target_across_session_switch() {
+        let verified = VerifiedAideskLocalUi {
+            path: PathBuf::from(r"C:\ProgramData\IM.codes\aidesk-local-ui\win32-x64\aidesk-local-ui.exe"),
+            sha256: "c".repeat(64),
+            size: 4096,
+            mtime_ms: 123_456,
+            source: VerifySource::Record,
+        };
+        let mut state = WindowsTrayLaunchState::default();
+        let mut pinned_targets = Vec::new();
+        let mut cleared = false;
+
+        // Counterexample: initial query observes session 1, while actual launch occurred in session 2
+        // (returning (2, Started)). Dedup MUST attribute launch to session 2, never session 1.
+        ensure_windows_tray_for_verified_with(
+            &mut state,
+            &verified,
+            10_000,
+            || None,
+            || {
+                cleared = true;
+            },
+            |_| {},
+            || Some(1),
+            |requested_sid| {
+                pinned_targets.push(requested_sid);
+                Ok((2, WindowsTrayHostOutcome::Started))
+            },
+        );
+
+        assert!(cleared);
+        assert_eq!(pinned_targets, vec![1]);
+        assert_eq!(state.last_launched, Some((2, verified.sha256.clone())));
+
+        // Switching back to session 1 must NOT be skipped as already launched.
+        assert!(needs_tray_check_for_session(&state, Some(1), 15_000));
+        assert_eq!(
+            decide_windows_tray_launch(&state, Some(1), &verified.sha256, 15_000),
+            WindowsTrayLaunchDecision::Launch {
+                session_id: 1,
+                exe_sha256: &verified.sha256,
+            }
+        );
+
+        // Session 2 IS deduplicated because session 2 actually launched.
+        assert!(!needs_tray_check_for_session(&state, Some(2), 15_000));
+        assert_eq!(
+            decide_windows_tray_launch(&state, Some(2), &verified.sha256, 15_000),
+            WindowsTrayLaunchDecision::AlreadyLaunched
         );
     }
 }

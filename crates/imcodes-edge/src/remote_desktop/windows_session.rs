@@ -901,6 +901,68 @@ pub fn build_windows_command_line(executable: &Path, args: &[String]) -> String 
     parts.join(" ")
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn normalize_windows_cmp_path(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    stripped.replace('/', "\\").to_ascii_lowercase()
+}
+
+/// Only an exact normalized path match against `expected_exe_path` qualifies as the target sidecar binary
+/// (never a directory prefix or sibling executable in the same directory).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_exact_sidecar_image_path(candidate_image_path: &str, expected_exe_path: &Path) -> bool {
+    let expected = normalize_windows_cmp_path(expected_exe_path);
+    if expected.is_empty() {
+        return false;
+    }
+    normalize_windows_cmp_path(Path::new(candidate_image_path)) == expected
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) trait VerifiedHostProcess {
+    fn is_still_running(&self) -> bool;
+    fn terminate_and_wait(&self) -> bool;
+}
+
+/// Stops only pre-verified process handles (where the image path was checked on the same open process handle).
+/// Once graceful `--quit` runs, handles whose process instance already exited return `is_still_running() == false`
+/// and are never terminated even if their numeric PID was reused by the OS.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn stop_verified_host_processes_with<P, FOpen, FQuit, FSleep>(
+    mut open_verified: FOpen,
+    mut try_graceful_quit: FQuit,
+    mut sleep_step: FSleep,
+    quit_poll_steps: usize,
+    quit_poll_interval: std::time::Duration,
+) -> usize
+where
+    P: VerifiedHostProcess,
+    FOpen: FnMut() -> Vec<P>,
+    FQuit: FnMut() -> bool,
+    FSleep: FnMut(std::time::Duration),
+{
+    let handles = open_verified();
+    if handles.is_empty() {
+        return 0;
+    }
+    if try_graceful_quit() {
+        for _ in 0..quit_poll_steps {
+            if !handles.iter().any(VerifiedHostProcess::is_still_running) {
+                return 0;
+            }
+            sleep_step(quit_poll_interval);
+        }
+    }
+    let mut terminated = 0usize;
+    for proc_handle in handles {
+        if proc_handle.is_still_running() && proc_handle.terminate_and_wait() {
+            terminated += 1;
+        }
+    }
+    terminated
+}
+
 pub fn build_worker_command_line(
     worker_exe: &Path,
     pipe_path: &str,
@@ -1978,9 +2040,7 @@ mod win32 {
         resolve_active_desktop_user_session_id().is_some()
     }
 
-    fn prepare_active_user_primary_token() -> Result<(OwnedHandle, String), String> {
-        let session_id = resolve_active_desktop_user_session_id()
-            .ok_or_else(|| "no_active_windows_user_session".to_string())?;
+    fn prepare_primary_token_for_session(session_id: u32) -> Result<(OwnedHandle, String), String> {
         let mut raw_user: HANDLE = ptr::null_mut();
         let ok = unsafe { WTSQueryUserToken(session_id, &mut raw_user) };
         if ok == 0 {
@@ -2013,6 +2073,12 @@ mod win32 {
         let user_sid = extract_token_user_sid(&primary_token)?;
         validate_user_sid_for_sddl(&user_sid)?;
         Ok((primary_token, user_sid))
+    }
+
+    fn prepare_active_user_primary_token() -> Result<(OwnedHandle, String), String> {
+        let session_id = resolve_active_desktop_user_session_id()
+            .ok_or_else(|| "no_active_windows_user_session".to_string())?;
+        prepare_primary_token_for_session(session_id)
     }
 
     pub struct ActiveUserProcessGuard {
@@ -3009,12 +3075,13 @@ mod win32 {
         0
     }
 
-    fn spawn_in_active_user_session_raw(
+    fn spawn_in_user_session_raw(
+        session_id: u32,
         executable: &Path,
         command_line: &str,
         hidden: bool,
     ) -> Result<(OwnedHandle, String), String> {
-        let (primary_token, user_sid) = prepare_active_user_primary_token()?;
+        let (primary_token, user_sid) = prepare_primary_token_for_session(session_id)?;
         let mut raw_env: LPVOID = ptr::null_mut();
         let env_ok = unsafe { CreateEnvironmentBlock(&mut raw_env, primary_token.as_raw(), 0) };
         let env_guard = if env_ok != 0 && !raw_env.is_null() {
@@ -3087,6 +3154,16 @@ mod win32 {
         Ok((proc_guard, user_sid))
     }
 
+    fn spawn_in_active_user_session_raw(
+        executable: &Path,
+        command_line: &str,
+        hidden: bool,
+    ) -> Result<(OwnedHandle, String), String> {
+        let session_id = resolve_active_desktop_user_session_id()
+            .ok_or_else(|| "no_active_windows_user_session".to_string())?;
+        spawn_in_user_session_raw(session_id, executable, command_line, hidden)
+    }
+
     pub fn spawn_in_active_user_session(
         executable: &Path,
         command_line: &str,
@@ -3105,32 +3182,50 @@ mod win32 {
         launch_windows_user_host_with_args(exe_path, &[], watch_ms, exit_runtime_missing)
     }
 
+    #[allow(dead_code)]
     pub fn launch_windows_user_host_with_args(
         exe_path: &Path,
         args: &[&str],
         watch_ms: u64,
         exit_runtime_missing: i32,
     ) -> Result<WindowsHostLaunchOutcome, String> {
+        launch_windows_user_host_for_session(None, exe_path, args, watch_ms, exit_runtime_missing)
+            .map(|(_, outcome)| outcome)
+    }
+
+    /// Launches `exe_path` into the exact pinned `session_id` (or resolves active desktop session once if `None`)
+    /// and returns `(actual_target_session_id, outcome)` so callers never attribute a launch to a stale session.
+    pub fn launch_windows_user_host_for_session(
+        session_id: Option<u32>,
+        exe_path: &Path,
+        args: &[&str],
+        watch_ms: u64,
+        exit_runtime_missing: i32,
+    ) -> Result<(u32, WindowsHostLaunchOutcome), String> {
         if is_service_process() {
+            let target_sid = session_id
+                .or_else(resolve_active_desktop_user_session_id)
+                .ok_or_else(|| "no_active_windows_user_session".to_string())?;
             let arg_strings: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
             let cmd_line = build_windows_command_line(exe_path, &arg_strings);
-            let (proc_guard, _) = spawn_in_active_user_session_raw(exe_path, &cmd_line, false)?;
+            let (proc_guard, _) = spawn_in_user_session_raw(target_sid, exe_path, &cmd_line, false)?;
             let wait_rc = unsafe { WaitForSingleObject(proc_guard.as_raw(), watch_ms as DWORD) };
             if wait_rc == WAIT_TIMEOUT {
-                return Ok(WindowsHostLaunchOutcome::Started);
+                return Ok((target_sid, WindowsHostLaunchOutcome::Started));
             }
             let mut code: DWORD = 0;
             let got = unsafe { GetExitCodeProcess(proc_guard.as_raw(), &mut code) };
             if got != 0 && code == 0 {
-                return Ok(WindowsHostLaunchOutcome::Started);
+                return Ok((target_sid, WindowsHostLaunchOutcome::Started));
             }
             let signed = code as i32;
             if signed == exit_runtime_missing {
-                return Ok(WindowsHostLaunchOutcome::RuntimeMissing);
+                return Ok((target_sid, WindowsHostLaunchOutcome::RuntimeMissing));
             }
-            return Ok(WindowsHostLaunchOutcome::Exited(signed));
+            return Ok((target_sid, WindowsHostLaunchOutcome::Exited(signed)));
         }
 
+        let target_sid = session_id.unwrap_or_else(|| current_process_session_id().unwrap_or(0));
         let mut child = std::process::Command::new(exe_path)
             .args(args)
             .stdin(std::process::Stdio::null())
@@ -3144,28 +3239,22 @@ mod win32 {
                 Ok(Some(status)) => {
                     let code = status.code().unwrap_or(1);
                     if code == 0 {
-                        return Ok(WindowsHostLaunchOutcome::Started);
+                        return Ok((target_sid, WindowsHostLaunchOutcome::Started));
                     }
                     if code == exit_runtime_missing {
-                        return Ok(WindowsHostLaunchOutcome::RuntimeMissing);
+                        return Ok((target_sid, WindowsHostLaunchOutcome::RuntimeMissing));
                     }
-                    return Ok(WindowsHostLaunchOutcome::Exited(code));
+                    return Ok((target_sid, WindowsHostLaunchOutcome::Exited(code)));
                 }
                 Ok(None) => {
                     if Instant::now() >= deadline {
-                        return Ok(WindowsHostLaunchOutcome::Started);
+                        return Ok((target_sid, WindowsHostLaunchOutcome::Started));
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 Err(e) => return Err(format!("wait_host_failed:{e}")),
             }
         }
-    }
-
-    fn normalize_windows_cmp_path(path: &Path) -> String {
-        let s = path.to_string_lossy();
-        let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
-        stripped.replace('/', "\\").to_ascii_lowercase()
     }
 
     fn query_process_image_path(proc_handle: HANDLE) -> Option<String> {
@@ -3175,11 +3264,30 @@ mod win32 {
         if ok == 0 || len == 0 {
             return None;
         }
-        let s = String::from_utf16_lossy(&buf[..len as usize]);
-        Some(normalize_windows_cmp_path(Path::new(&s)))
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
     }
 
-    fn find_pids_in_dir(dir_prefix_norm: &str) -> Vec<DWORD> {
+    struct VerifiedWin32SidecarProcess {
+        handle: OwnedHandle,
+    }
+
+    impl super::VerifiedHostProcess for VerifiedWin32SidecarProcess {
+        fn is_still_running(&self) -> bool {
+            unsafe { WaitForSingleObject(self.handle.as_raw(), 0) == WAIT_TIMEOUT }
+        }
+
+        fn terminate_and_wait(&self) -> bool {
+            if unsafe { TerminateProcess(self.handle.as_raw(), 0) } != 0 {
+                unsafe {
+                    let _ = WaitForSingleObject(self.handle.as_raw(), 1500);
+                }
+                return true;
+            }
+            false
+        }
+    }
+
+    fn open_verified_sidecar_handles(expected_exe: &Path) -> Vec<VerifiedWin32SidecarProcess> {
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snap.is_null() || snap == INVALID_HANDLE_VALUE {
             return Vec::new();
@@ -3197,21 +3305,30 @@ mod win32 {
             dwFlags: 0,
             szExeFile: [0; 260],
         };
-        let mut pids = Vec::new();
+        let mut verified = Vec::new();
         let self_pid = unsafe { GetCurrentProcessId() };
         if unsafe { Process32FirstW(snap, &mut entry) } == 0 {
-            return pids;
+            return verified;
         }
         loop {
             if entry.th32ProcessID > 0 && entry.th32ProcessID != self_pid {
+                // Open once with query+terminate+wait access and verify the image path on THAT SAME HANDLE
+                // so a subsequent PID reuse can never redirect termination to an unrelated process.
                 let h = unsafe {
-                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID)
+                    OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+                        0,
+                        entry.th32ProcessID,
+                    )
                 };
                 if !h.is_null() {
-                    let _h_guard = OwnedHandle::from_raw(h);
-                    if let Some(img) = query_process_image_path(h) {
-                        if img.starts_with(dir_prefix_norm) {
-                            pids.push(entry.th32ProcessID);
+                    let handle = match OwnedHandle::from_raw(h) {
+                        Some(guard) => guard,
+                        None => continue,
+                    };
+                    if let Some(img) = query_process_image_path(handle.as_raw()) {
+                        if super::is_exact_sidecar_image_path(&img, expected_exe) {
+                            verified.push(VerifiedWin32SidecarProcess { handle });
                         }
                     }
                 }
@@ -3220,56 +3337,36 @@ mod win32 {
                 break;
             }
         }
-        pids
+        verified
     }
 
-    /// Stops any running executable whose full path resides inside `dir` (such as `aidesk-local-ui.exe`).
-    /// Attempts graceful `--quit` in the active desktop session first so tray icons are removed via `NIM_DELETE`,
-    /// then terminates any remaining process locks under `dir`.
-    pub fn stop_windows_host_processes_in_dir(
-        dir: &Path,
+    /// Stops only running instances of the exact `exe_path` sidecar binary (`aidesk-local-ui.exe`).
+    /// Keeps verified process handles open across graceful `--quit` and termination to prevent PID-reuse races.
+    pub fn stop_windows_host_processes_for_exe(
         exe_path: &Path,
         quit_flag: &str,
         exit_runtime_missing: i32,
     ) -> usize {
-        let mut dir_prefix = normalize_windows_cmp_path(dir);
-        if !dir_prefix.ends_with('\\') {
-            dir_prefix.push('\\');
-        }
-        let mut pids = find_pids_in_dir(&dir_prefix);
-        if pids.is_empty() {
-            return 0;
-        }
-        if exe_path.is_file() && has_active_desktop_user_session() {
-            let _ = launch_windows_user_host_with_args(
-                exe_path,
-                &[quit_flag],
-                800,
-                exit_runtime_missing,
-            );
-            let wait_deadline = Instant::now() + Duration::from_millis(1200);
-            while Instant::now() < wait_deadline {
-                pids = find_pids_in_dir(&dir_prefix);
-                if pids.is_empty() {
-                    return 0;
+        super::stop_verified_host_processes_with(
+            || open_verified_sidecar_handles(exe_path),
+            || {
+                if exe_path.is_file() && has_active_desktop_user_session() {
+                    let _ = launch_windows_user_host_for_session(
+                        None,
+                        exe_path,
+                        &[quit_flag],
+                        800,
+                        exit_runtime_missing,
+                    );
+                    true
+                } else {
+                    false
                 }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
-        let mut terminated = 0usize;
-        for pid in pids {
-            let h = unsafe { OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid) };
-            if !h.is_null() {
-                let _h_guard = OwnedHandle::from_raw(h);
-                if unsafe { TerminateProcess(h, 0) } != 0 {
-                    unsafe {
-                        let _ = WaitForSingleObject(h, 1500);
-                    }
-                    terminated += 1;
-                }
-            }
-        }
-        terminated
+            },
+            std::thread::sleep,
+            12,
+            Duration::from_millis(100),
+        )
     }
 
     pub fn create_restricted_temp_file(path: &Path) -> Result<std::fs::File, String> {
@@ -3480,12 +3577,13 @@ mod win32 {
 pub(crate) use win32::{
     active_desktop_user_sid, create_process_as_user_raw, create_restricted_temp_file,
     grant_path_access_to_user_sid, has_active_desktop_user_session, is_service_process,
-    launch_windows_user_host, launch_windows_user_host_with_args, prepare_system_session_launch,
+    launch_windows_user_host, launch_windows_user_host_for_session,
+    launch_windows_user_host_with_args, prepare_system_session_launch,
     query_console_session_locked, resolve_active_desktop_user_session_id, run_cu_session_proxy_cli,
     run_windows_unlock_worker_flag, spawn_in_active_user_session,
     spawn_piped_in_active_user_session, spawn_piped_in_current_session,
-    stop_windows_host_processes_in_dir, ActiveUserPipedProcess, ActiveUserProcessGuard, OwnedHandle,
-    WindowsHostLaunchOutcome,
+    stop_windows_host_processes_for_exe, ActiveUserPipedProcess, ActiveUserProcessGuard,
+    OwnedHandle, WindowsHostLaunchOutcome,
 };
 #[cfg(all(windows, test))]
 pub(crate) use win32::is_pid_alive;
@@ -4686,5 +4784,79 @@ mod tests {
             drop(guard);
         }
         assert_eq!(cache.state(exe_c), None);
+    }
+
+    #[test]
+    fn exact_sidecar_image_matching_and_handle_termination_resist_siblings_and_pid_reuse() {
+        let expected = Path::new(r"C:\ProgramData\IM.codes\aidesk-local-ui\win32-x64\aidesk-local-ui.exe");
+        // Exact match across slash direction, casing, and \\?\ extended prefix.
+        assert!(is_exact_sidecar_image_path(
+            r"\\?\c:\programdata\im.codes\aidesk-local-ui\win32-x64\AIDESK-LOCAL-UI.EXE",
+            expected
+        ));
+        assert!(is_exact_sidecar_image_path(
+            "C:/ProgramData/IM.codes/aidesk-local-ui/win32-x64/aidesk-local-ui.exe",
+            expected
+        ));
+        // Reject sibling executable in the exact same install directory and backup/lookalike names.
+        assert!(!is_exact_sidecar_image_path(
+            r"C:\ProgramData\IM.codes\aidesk-local-ui\win32-x64\unrelated-helper.exe",
+            expected
+        ));
+        assert!(!is_exact_sidecar_image_path(
+            r"C:\ProgramData\IM.codes\aidesk-local-ui\win32-x64\aidesk-local-ui.exe.bak",
+            expected
+        ));
+        assert!(!is_exact_sidecar_image_path(
+            r"C:\Other\aidesk-local-ui.exe",
+            expected
+        ));
+
+        // Handle-bound stop simulation:
+        // Handle 1 exited right after --quit (and even if PID 4242 were reused by notepad.exe,
+        // the open kernel handle tracks the exited sidecar instance and MUST NOT terminate anything).
+        // Handle 2 refused --quit and stays running -> terminated via its verified handle.
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        struct FakeHandle {
+            running: AtomicBool,
+            terminated: AtomicBool,
+        }
+        impl VerifiedHostProcess for &FakeHandle {
+            fn is_still_running(&self) -> bool {
+                self.running.load(AtomicOrdering::SeqCst)
+            }
+            fn terminate_and_wait(&self) -> bool {
+                self.terminated.store(true, AtomicOrdering::SeqCst);
+                self.running.store(false, AtomicOrdering::SeqCst);
+                true
+            }
+        }
+
+        let exited_on_quit = FakeHandle {
+            running: AtomicBool::new(true),
+            terminated: AtomicBool::new(false),
+        };
+        let stubborn = FakeHandle {
+            running: AtomicBool::new(true),
+            terminated: AtomicBool::new(false),
+        };
+        let mut quit_called = false;
+        let terminated_count = stop_verified_host_processes_with(
+            || vec![&exited_on_quit, &stubborn],
+            || {
+                quit_called = true;
+                // Sidecar 1 exits gracefully on --quit; OS could now reuse its numeric PID for another process,
+                // which must never be touched because we hold Handle 1 directly.
+                exited_on_quit.running.store(false, AtomicOrdering::SeqCst);
+                true
+            },
+            |_| {},
+            3,
+            std::time::Duration::from_millis(1),
+        );
+        assert!(quit_called);
+        assert_eq!(terminated_count, 1);
+        assert!(!exited_on_quit.terminated.load(AtomicOrdering::SeqCst));
+        assert!(stubborn.terminated.load(AtomicOrdering::SeqCst));
     }
 }
