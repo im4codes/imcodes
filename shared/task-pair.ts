@@ -3400,8 +3400,8 @@ export function projectTaskPairLastVerdict(
     p3: lv.counts.P3 ?? 0,
     p4: lv.counts.P4 ?? 0,
   };
-  const sameAuditRound = state.status !== 'in_audit' || lv.round === state.round;
-  const deliveryRound = lv.deliveryRound ?? (sameAuditRound ? taskPairDeliveryRound(state) : 1);
+  const sameAuditRound = lv.round === state.round;
+  const deliveryRound = lv.deliveryRound ?? taskPairDeliveryRound(state);
   const blocking = lv.blocking ?? (sameAuditRound ? state.blocking : []);
   const head = lv.head !== undefined ? lv.head : (sameAuditRound ? (state.material?.head ?? null) : null);
   const verdictEvent = events.find((e) => e.verb === lv.verb && !e.unusual);

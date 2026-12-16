@@ -2491,6 +2491,68 @@ describe('pair MCP projections', () => {
         writer: null,
       });
 
+      // Legacy cross-round counterexample: deliveryRound=2, round=3 REWORK without snapshot -> READY(B, [P0,P1]) -> CANCEL
+      putTaskPairFixture(store, PROJECT, {
+        ...pair('compact-legacy-cross-round', 'rework'),
+        brain: COMPACT_BRAIN,
+        executor: COMPACT_EXEC,
+        auditor: COMPACT_AUD,
+        round: 3,
+        deliveryRound: 2,
+        blocking: ['P0'],
+        material: { worktree: '/tmp/wt', head: 'legacyA', base: '0001112', at: 10 },
+        lastVerdict: {
+          verb: 'REWORK',
+          counts: { P0: 1 },
+          judgement: 'applied',
+          round: 3,
+          reason: 'Legacy round 3 rework',
+        },
+      });
+      const legacyReady = taskPairService.applyMarker({
+        project: PROJECT,
+        writer: COMPACT_EXEC,
+        marker: {
+          verb: 'READY_FOR_AUDIT',
+          knownVerb: 'READY_FOR_AUDIT',
+          taskId: 'compact-legacy-cross-round',
+          attrs: { worktree: '/tmp/wt', head: 'legacyB', base: '0001112' },
+        },
+        source: 'marker',
+        eventId: 'evt-legacy-ready-4',
+      });
+      if (legacyReady.settled) await legacyReady.settled;
+      putTaskPairFixture(store, PROJECT, {
+        ...store.getPair(PROJECT, 'compact-legacy-cross-round')!.state,
+        blocking: ['P0', 'P1'],
+      });
+      const gotLegacyInAudit = await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_GET]!({ taskId: 'compact-legacy-cross-round' }) as any;
+      expect(gotLegacyInAudit.pair).toMatchObject({ status: 'in_audit', round: 4 });
+      expect(gotLegacyInAudit.pair.lastVerdict).toMatchObject({
+        verdict: 'REWORK',
+        round: 3,
+        deliveryRound: 2,
+        head: null,
+        blocking: [],
+      });
+      const legacyCancel = taskPairService.applyMarker({
+        project: PROJECT,
+        writer: COMPACT_BRAIN,
+        marker: { verb: 'CANCEL', knownVerb: 'CANCEL', taskId: 'compact-legacy-cross-round', attrs: {} },
+        source: 'marker',
+        eventId: 'evt-legacy-cancel-4',
+      });
+      if (legacyCancel.settled) await legacyCancel.settled;
+      const gotLegacyCancelled = await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_GET]!({ taskId: 'compact-legacy-cross-round' }) as any;
+      expect(gotLegacyCancelled.pair).toMatchObject({ status: 'cancelled', round: 4 });
+      expect(gotLegacyCancelled.pair.lastVerdict).toMatchObject({
+        verdict: 'REWORK',
+        round: 3,
+        deliveryRound: 2,
+        head: null,
+        blocking: [],
+      });
+
       // includeBrief: true restores full brief on both pair_list and pair_get
       const expectedBrief = store.getPair(PROJECT, 'compact-1')!.state.brief;
       expect(expectedBrief).toContain('A'.repeat(12000));
