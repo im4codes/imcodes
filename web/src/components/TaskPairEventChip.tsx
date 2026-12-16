@@ -74,7 +74,10 @@ function safeNoticeText(value: unknown): string {
 
 function safePayloadValue(value: unknown, key?: string): unknown {
   if (key && SENSITIVE_KEY_RE.test(key)) return '•••';
-  if (typeof value === 'string') return redactTaskPairInternalTaskIds(safeDetailText(value));
+  if (typeof value === 'string') {
+    const cleaned = safeDetailText(value);
+    return key === 'brief' ? redactTaskPairInternalTaskIds(cleaned) : cleaned;
+  }
   if (Array.isArray(value)) return value.map((entry) => safePayloadValue(entry));
   if (value && typeof value === 'object') {
     return Object.fromEntries(Object.entries(value as Record<string, unknown>)
