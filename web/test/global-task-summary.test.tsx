@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanGlobalTaskCardSummary } from '../../shared/global-task-mode.js';
 import en from '../src/i18n/locales/en.json';
 import { brainKey, clearGlobalTaskModeSessionState, globalTaskModeStore } from '../src/global-task-mode-store.js';
-import { resetNativeProTaskSummaryCacheForTesting } from '../src/pro-extension.js';
+import { resetNativeProTaskSummaryCacheForTesting, summarizeTaskSummaryViaNativePro } from '../src/pro-extension.js';
 
 vi.mock('../src/components/VoiceOverlay.js', () => ({
   VoiceOverlay: () => null,
@@ -3474,6 +3474,92 @@ describe('GlobalTaskModeView smart summaries', () => {
         expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Recovered foreground overview');
         expect(screen.getByText('AI:tsk_vis_rec')).toBeTruthy();
       });
+    } finally {
+      if (prevVis) Object.defineProperty(document, 'visibilityState', prevVis);
+      else Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    }
+  });
+
+  it('stops mutual pump recursion when card cache is populated and overview is uncached while hidden, then generates overview once on visible return', async () => {
+    const summarizeTaskSummary = vi.fn(async (args: { taskId: string }) => ({
+      summary: `AI-cached:${args.taskId}`,
+      summarized: true,
+    }));
+    const summarizeLiveOverview = vi.fn(async () => ({
+      summary: 'Overview built from cached card',
+      summarized: true,
+    }));
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          summarizeTaskSummary,
+          summarizeLiveOverview,
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true, isTrialEligible: false })),
+        },
+      },
+    });
+
+    const prewarmRes = await summarizeTaskSummaryViaNativePro({
+      taskId: 'tsk_card_cached_only',
+      title: 'Card Cached Task',
+      rawText: 'Card summary already cached before mount',
+      status: 'working',
+      round: 1,
+      locale: 'en-US',
+    });
+    expect(prewarmRes).toEqual({ summary: 'AI-cached:tsk_card_cached_only', summarized: true });
+    summarizeTaskSummary.mockClear();
+    summarizeLiveOverview.mockClear();
+
+    const { GlobalTaskModeView } = await import('../src/components/GlobalTaskModeView.js');
+    globalTaskModeStore.setState({
+      loading: false,
+      connected: true,
+      connecting: false,
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      brains: [],
+      tasks: [
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_vis_rec',
+          brainLabel: 'Main',
+          taskId: 'tsk_card_cached_only',
+          title: 'Card Cached Task',
+          status: 'working',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 0, audited: 0 },
+          liveSummary: 'Card summary already cached before mount',
+          createdAt: 100,
+          updatedAt: 500,
+          isTerminal: false,
+          needsAttention: false,
+        },
+      ],
+    });
+
+    const prevVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    try {
+      render(<GlobalTaskModeView onExit={vi.fn()} onJumpToSession={vi.fn()} proUnlocked />);
+      await new Promise((r) => setTimeout(r, 50));
+      expect(summarizeTaskSummary).not.toHaveBeenCalled();
+      expect(summarizeLiveOverview).not.toHaveBeenCalled();
+
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      await waitFor(() => {
+        expect(summarizeLiveOverview).toHaveBeenCalledTimes(1);
+        expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Overview built from cached card');
+      });
+      expect(summarizeTaskSummary).not.toHaveBeenCalled();
+      expect(screen.getByText('AI-cached:tsk_card_cached_only')).toBeTruthy();
     } finally {
       if (prevVis) Object.defineProperty(document, 'visibilityState', prevVis);
       else Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });

@@ -11,6 +11,7 @@ import {
   registerNativeProTaskSummaryResetHook,
   subscribeNativeProTaskSummaryCache,
   type NativeProPrewarmOptions,
+  type NativeProPrewarmOutcome,
   type NativeProTaskSummaryArgs,
 } from './pro-extension.js';
 
@@ -63,6 +64,8 @@ interface ChipPrewarmCandidate {
   timestamp: number;
   shouldStart?: () => boolean;
 }
+
+const activeChipWaitersById = new Map<number, { cancel: () => void }>();
 
 let nextChipCandidateId = 1;
 let pendingChipCandidates: ChipPrewarmCandidate[] = [];
@@ -300,7 +303,11 @@ export function prewarmGlobalTaskRows(
     isTerminal?: boolean;
   }>,
   locale: string,
-  options?: { isSnapshot?: boolean; maxItems?: number } & NativeProPrewarmOptions,
+  options?: {
+    isSnapshot?: boolean;
+    maxItems?: number;
+    onRowSettled?: (taskId: string, outcome: NativeProPrewarmOutcome) => void;
+  } & NativeProPrewarmOptions,
 ): void {
   if (
     isDocumentHidden()
@@ -322,20 +329,44 @@ export function prewarmGlobalTaskRows(
     .sort((a, b) => (b.score - a.score) || (b.updatedAt - a.updatedAt));
 
   const batchSeen = new Set<string>();
-  const prewarmOpts: NativeProPrewarmOptions | undefined = (options?.signal || options?.shouldStart)
-    ? { ...(options.signal ? { signal: options.signal } : {}), ...(options.shouldStart ? { shouldStart: options.shouldStart } : {}) }
-    : undefined;
+  const basePrewarmOpts: NativeProPrewarmOptions = {
+    ...(options?.signal ? { signal: options.signal } : {}),
+    ...(options?.shouldStart ? { shouldStart: options.shouldStart } : {}),
+  };
   let triggered = 0;
   for (const { row } of prioritized) {
     const candidates = collectTaskPrewarmArgs({ ...row, locale });
+    const pendingArgs: NativeProTaskSummaryArgs[] = [];
     for (const args of candidates) {
       if (getCachedNativeProTaskSummary(args) !== null) continue;
       const key = buildTaskSummaryFingerprint(args);
       if (batchSeen.has(key)) continue;
       batchSeen.add(key);
       if (triggered >= maxItems) continue;
-      prewarmNativeProTaskSummary(args, prewarmOpts);
+      pendingArgs.push(args);
       triggered += 1;
+    }
+    if (pendingArgs.length === 0) {
+      if (candidates.length === 0 || candidates.every((args) => getCachedNativeProTaskSummary(args) !== null)) {
+        options?.onRowSettled?.(row.taskId, 'cached');
+      }
+      continue;
+    }
+    let remaining = pendingArgs.length;
+    let anyAborted = false;
+    let anyFailed = false;
+    const onArgSettled = options?.onRowSettled
+      ? (outcome: NativeProPrewarmOutcome) => {
+          if (outcome === 'aborted') anyAborted = true;
+          else if (outcome === 'failed') anyFailed = true;
+          remaining -= 1;
+          if (remaining === 0) {
+            options.onRowSettled?.(row.taskId, anyAborted ? 'aborted' : anyFailed ? 'failed' : 'summarized');
+          }
+        }
+      : undefined;
+    for (const args of pendingArgs) {
+      prewarmNativeProTaskSummary(args, onArgSettled ? { ...basePrewarmOpts, onSettled: onArgSettled } : basePrewarmOpts);
     }
   }
 }
@@ -406,6 +437,7 @@ export function scheduleTaskEventChipPrewarm(
         args: NativeProTaskSummaryArgs;
         score: number;
         timestamp: number;
+        ids: number[];
         checks: Array<(() => boolean) | undefined>;
       }>();
       for (const item of rawBatch) {
@@ -414,6 +446,7 @@ export function scheduleTaskEventChipPrewarm(
         if (existing) {
           existing.score = Math.max(existing.score, item.score);
           existing.timestamp = Math.max(existing.timestamp, item.timestamp);
+          existing.ids.push(item.id);
           existing.checks.push(item.shouldStart);
         } else {
           deduped.set(item.key, {
@@ -421,6 +454,7 @@ export function scheduleTaskEventChipPrewarm(
             args: item.args,
             score: item.score,
             timestamp: item.timestamp,
+            ids: [item.id],
             checks: [item.shouldStart],
           });
         }
@@ -443,8 +477,23 @@ export function scheduleTaskEventChipPrewarm(
         if (i < limit) {
           recentChipPrewarmTimestamps.push(nowTs);
           const checks = item.checks;
+          const activeIds = new Set(item.ids);
+          const controller = new AbortController();
+          for (const itemId of item.ids) {
+            activeChipWaitersById.set(itemId, {
+              cancel: () => {
+                activeIds.delete(itemId);
+                activeChipWaitersById.delete(itemId);
+                if (activeIds.size === 0) controller.abort();
+              },
+            });
+          }
           prewarmNativeProTaskSummary(item.args, {
-            shouldStart: () => !isDocumentHidden() && checks.some((fn) => (fn ? fn() : true)),
+            signal: controller.signal,
+            shouldStart: () => !controller.signal.aborted && !isDocumentHidden() && checks.some((fn) => (fn ? fn() : true)),
+            onSettled: () => {
+              for (const itemId of item.ids) activeChipWaitersById.delete(itemId);
+            },
           });
         } else if (isBulkReplay && item.score <= 2) {
           rememberSuppressedReplayKey(item.key);
@@ -453,6 +502,7 @@ export function scheduleTaskEventChipPrewarm(
     }, CHIP_PREWARM_COALESCE_MS);
   }
   return () => {
+    activeChipWaitersById.get(id)?.cancel();
     const idx = pendingChipCandidates.findIndex((item) => item.id === id);
     if (idx >= 0) pendingChipCandidates.splice(idx, 1);
     if (pendingChipCandidates.length === 0 && chipFlushTimer !== null) {

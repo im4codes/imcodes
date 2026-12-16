@@ -1036,4 +1036,163 @@ describe('Task Pro summary prewarm & workspace/chat card rendering', () => {
       vi.useRealTimers();
     }
   });
+
+  it('recovers queued TaskPairStatusPanel row B after collapse/hide cancels it, and preserves queue across identical-content allRows re-renders', async () => {
+    const pending: Array<{ taskId: string; resolve: (v: { summary: string; summarized: boolean }) => void }> = [];
+    const summarizeTaskSummary = vi.fn((args: { taskId: string }) => (
+      new Promise<{ summary: string; summarized: boolean }>((resolve) => {
+        pending.push({ taskId: args.taskId, resolve });
+      })
+    ));
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true })),
+          summarizeTaskSummary,
+        },
+      },
+    });
+    window.dispatchEvent(new CustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, {
+      detail: { unlocked: true, active: true },
+    }));
+
+    const buildRow = (taskId: string, liveSummary: string, updatedAt: number) => ({
+      taskId,
+      title: `Task ${taskId}`,
+      status: 'working',
+      updatedAt,
+      pair: {
+        status: 'working',
+        flags: [],
+        round: 1,
+        blocking: ['P0'],
+        startedAt: 1000,
+        updatedAt,
+        liveSummary,
+      },
+    });
+
+    const rowA = buildRow('tsk_panel_a', 'Row A live work', 2500);
+    const rowB = buildRow('tsk_panel_b', 'Row B queued work', 2400);
+    (window as Window & { __imcodesTaskPairSnapshot?: unknown }).__imcodesTaskPairSnapshot = {
+      serverId: 'srv-1',
+      tasks: [rowA, rowB],
+    };
+
+    const view = render(<TaskPairStatusPanel events={[]} serverId="srv-1" visible />);
+    fireEvent.click(screen.getByRole('button', { name: /Expand task status/i }));
+
+    await waitFor(() => {
+      expect(pending.map((p) => p.taskId)).toEqual(['tsk_panel_a']);
+    });
+
+    // 1. Collapse panel while A is in-flight and B is queued -> resolve A -> B must NOT start while collapsed!
+    fireEvent.click(screen.getByRole('button', { name: /Collapse task status/i }));
+    await act(async () => {
+      pending[0]!.resolve({ summary: 'AI:Row A', summarized: true });
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(pending.map((p) => p.taskId)).toEqual(['tsk_panel_a']);
+
+    // 2. Re-expand with NO new snapshot/row changes -> B recovers and summarizes cleanly!
+    fireEvent.click(screen.getByRole('button', { name: /Expand task status/i }));
+    await waitFor(() => {
+      expect(pending.map((p) => p.taskId)).toEqual(['tsk_panel_a', 'tsk_panel_b']);
+    });
+    await act(async () => {
+      pending[1]!.resolve({ summary: 'AI:Row B', summarized: true });
+    });
+    await waitFor(() => {
+      expect(screen.getByText('AI:Row A')).toBeTruthy();
+      expect(screen.getByText('AI:Row B')).toBeTruthy();
+    });
+
+    // 3. Hide document while C holds serial slot and D is queued -> resolve C -> D waits until visible return!
+    const rowC = buildRow('tsk_panel_c', 'Row C active', 3500);
+    const rowD = buildRow('tsk_panel_d', 'Row D queued', 3400);
+    act(() => {
+      window.dispatchEvent(new CustomEvent('supervision:task-pairs', {
+        detail: { serverId: 'srv-1', tasks: [rowA, rowB, rowC, rowD] },
+      }));
+    });
+    await waitFor(() => {
+      expect(pending.map((p) => p.taskId)).toEqual(['tsk_panel_a', 'tsk_panel_b', 'tsk_panel_c']);
+    });
+
+    const prevVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      pending[2]!.resolve({ summary: 'AI:Row C', summarized: true });
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(pending.map((p) => p.taskId)).toEqual(['tsk_panel_a', 'tsk_panel_b', 'tsk_panel_c']);
+
+    try {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      await waitFor(() => {
+        expect(pending.map((p) => p.taskId)).toEqual(['tsk_panel_a', 'tsk_panel_b', 'tsk_panel_c', 'tsk_panel_d']);
+      });
+
+      // 4. Add active rows E (occupies next slot) and F (queued) -> refresh with identical-content new array/object references while E holds slot and F is queued!
+      const rowE = buildRow('tsk_panel_e', 'Row E equal slot', 4500);
+      const rowF = buildRow('tsk_panel_f', 'Row F equal queued', 4400);
+      await act(async () => {
+        pending[3]!.resolve({ summary: 'AI:Row D', summarized: true });
+      });
+      await waitFor(() => {
+        expect(screen.getByText('AI:Row D')).toBeTruthy();
+      });
+      act(() => {
+        window.dispatchEvent(new CustomEvent('supervision:task-pairs', {
+          detail: { serverId: 'srv-1', tasks: [rowA, rowB, rowC, rowD, rowE, rowF] },
+        }));
+      });
+      await waitFor(() => {
+        expect(pending.map((p) => p.taskId)).toEqual(['tsk_panel_a', 'tsk_panel_b', 'tsk_panel_c', 'tsk_panel_d', 'tsk_panel_e']);
+      });
+
+      // Dispatch equal-content new array/object instances while E occupies serial slot and F is waiting in queue
+      act(() => {
+        window.dispatchEvent(new CustomEvent('supervision:task-pairs', {
+          detail: {
+            serverId: 'srv-1',
+            tasks: [
+              { ...rowA, updatedAt: 9001, pair: { ...rowA.pair, updatedAt: 9001 } },
+              { ...rowB, updatedAt: 9002, pair: { ...rowB.pair, updatedAt: 9002 } },
+              { ...rowC, updatedAt: 9003, pair: { ...rowC.pair, updatedAt: 9003 } },
+              { ...rowD, updatedAt: 9004, pair: { ...rowD.pair, updatedAt: 9004 } },
+              { ...rowE, updatedAt: 9005, pair: { ...rowE.pair, updatedAt: 9005 } },
+              { ...rowF, updatedAt: 9006, pair: { ...rowF.pair, updatedAt: 9006 } },
+            ],
+          },
+        }));
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(pending.map((p) => p.taskId)).toEqual(['tsk_panel_a', 'tsk_panel_b', 'tsk_panel_c', 'tsk_panel_d', 'tsk_panel_e']);
+
+      await act(async () => {
+        pending[4]!.resolve({ summary: 'AI:Row E', summarized: true });
+      });
+      await waitFor(() => {
+        expect(pending.map((p) => p.taskId)).toEqual(['tsk_panel_a', 'tsk_panel_b', 'tsk_panel_c', 'tsk_panel_d', 'tsk_panel_e', 'tsk_panel_f']);
+      });
+      await act(async () => {
+        pending[5]!.resolve({ summary: 'AI:Row F', summarized: true });
+      });
+      await waitFor(() => {
+        expect(screen.getByText('AI:Row D')).toBeTruthy();
+        expect(screen.getByText('AI:Row E')).toBeTruthy();
+        expect(screen.getByText('AI:Row F')).toBeTruthy();
+      });
+    } finally {
+      if (prevVis) Object.defineProperty(document, 'visibilityState', prevVis);
+      else Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      view.unmount();
+    }
+  });
 });

@@ -949,7 +949,18 @@ async function runCachedNativeProSummary(
     }
 
     // Slot ownership and same-key single-flight stay bound to the real native promise settlement.
-    const nativeExecution = rawCallPromise.finally(() => {
+    // Populate cache before releasing nativeInFlight/slot so concurrent renders never hit an uncached microtask gap.
+    const nativeExecution = rawCallPromise.then((res) => {
+      const aiText = res?.summarized === true && typeof res.summary === 'string'
+        ? res.summary.trim()
+        : '';
+      if (!scope.disposed && aiText) {
+        scope.cooldown.delete(key);
+        setBoundedMapEntry(scope.cache, key, aiText, TASK_SUMMARY_CACHE_MAX);
+        if (scope === taskSummaryScope) notifyTaskSummaryCacheListeners();
+      }
+      return res;
+    }).finally(() => {
       scope.nativeInFlight.delete(key);
       releaseTaskSummarySlot(slotPool);
     });
@@ -973,9 +984,6 @@ async function runCachedNativeProSummary(
           ? outcome.res.summary.trim()
           : '';
         if (!scope.disposed && aiText) {
-          scope.cooldown.delete(key);
-          setBoundedMapEntry(scope.cache, key, aiText, TASK_SUMMARY_CACHE_MAX);
-          if (scope === taskSummaryScope) notifyTaskSummaryCacheListeners();
           return { summary: aiText, summarized: true };
         }
       }
@@ -1037,9 +1045,12 @@ export function subscribeNativeProTaskSummaryCache(listener: () => void): () => 
   };
 }
 
+export type NativeProPrewarmOutcome = 'cached' | 'summarized' | 'failed' | 'aborted';
+
 export interface NativeProPrewarmOptions {
   signal?: AbortSignal;
   shouldStart?: () => boolean;
+  onSettled?: (outcome: NativeProPrewarmOutcome) => void;
 }
 
 function isDocumentHiddenForSummary(): boolean {
@@ -1061,14 +1072,25 @@ function dispatchPrewarmForPlugin(
     || cachedProUnlockedState.plugin !== plugin
     || cachedProUnlockedState.unlocked !== true
   ) {
+    options?.onSettled?.('aborted');
     return;
   }
   const scope = ensureTaskSummaryPluginScope(plugin);
   const key = buildTaskSummaryFingerprint(args);
-  if (scope.cache.has(key) || scope.nativeInFlight.has(key)) return;
+  if (scope.cache.has(key)) {
+    options?.onSettled?.('cached');
+    return;
+  }
+  if (scope.nativeInFlight.has(key) && !scope.inFlight.has(key)) {
+    options?.onSettled?.('aborted');
+    return;
+  }
   const cooldownUntil = scope.cooldown.get(key);
   if (cooldownUntil !== undefined) {
-    if (Date.now() < cooldownUntil) return;
+    if (Date.now() < cooldownUntil) {
+      options?.onSettled?.('failed');
+      return;
+    }
     scope.cooldown.delete(key);
   }
   const controller = new AbortController();
@@ -1088,7 +1110,19 @@ function dispatchPrewarmForPlugin(
       && cachedProUnlockedState.unlocked === true
       && (options?.shouldStart ? options.shouldStart() : true)
     ),
-  }).catch(() => {}).finally(() => {
+  }).then((res) => {
+    if (controller.signal.aborted || options?.signal?.aborted) {
+      options?.onSettled?.('aborted');
+    } else if (res.summarized || scope.cache.has(key)) {
+      options?.onSettled?.('summarized');
+    } else if (isDocumentHiddenForSummary() || (options?.shouldStart && !options.shouldStart())) {
+      options?.onSettled?.('aborted');
+    } else {
+      options?.onSettled?.('failed');
+    }
+  }, () => {
+    options?.onSettled?.(controller.signal.aborted || options?.signal?.aborted ? 'aborted' : 'failed');
+  }).finally(() => {
     options?.signal?.removeEventListener('abort', forwardAbort);
     activePrewarmControllers.delete(controller);
   });
@@ -1099,30 +1133,48 @@ export function prewarmNativeProTaskSummary(
   options?: NativeProPrewarmOptions,
 ): void {
   const cleaned = cleanGlobalTaskCardSummary(args.rawText);
-  if (!cleaned || isDocumentHiddenForSummary() || options?.signal?.aborted) return;
-  if (options?.shouldStart && !options.shouldStart()) return;
+  if (!cleaned) {
+    options?.onSettled?.('cached');
+    return;
+  }
+  if (isDocumentHiddenForSummary() || options?.signal?.aborted || (options?.shouldStart && !options.shouldStart())) {
+    options?.onSettled?.('aborted');
+    return;
+  }
   ensureEntitlementCacheListener();
   const plugin = getNativeProPlugin();
-  if (!plugin || typeof plugin.summarizeTaskSummary !== 'function') return;
-  if (cachedProUnlockedState.plugin === plugin && cachedProUnlockedState.unlocked === false) return;
+  if (!plugin || typeof plugin.summarizeTaskSummary !== 'function') {
+    options?.onSettled?.('failed');
+    return;
+  }
+  if (cachedProUnlockedState.plugin === plugin && cachedProUnlockedState.unlocked === false) {
+    options?.onSettled?.('failed');
+    return;
+  }
   const reqGen = entitlementStateGeneration;
   if (cachedProUnlockedState.plugin === plugin && cachedProUnlockedState.unlocked === true) {
     dispatchPrewarmForPlugin(args, plugin, reqGen, options);
     return;
   }
   void isNativeProUnlocked().then((unlocked) => {
+    if (!unlocked) {
+      options?.onSettled?.('failed');
+      return;
+    }
     if (
-      !unlocked
-      || isDocumentHiddenForSummary()
+      isDocumentHiddenForSummary()
       || options?.signal?.aborted
       || (options?.shouldStart && !options.shouldStart())
       || getNativeProPlugin() !== plugin
       || entitlementStateGeneration !== reqGen
     ) {
+      options?.onSettled?.('aborted');
       return;
     }
     dispatchPrewarmForPlugin(args, plugin, reqGen, options);
-  }).catch(() => {});
+  }).catch(() => {
+    options?.onSettled?.('failed');
+  });
 }
 
 export function buildLiveOverviewFingerprint(

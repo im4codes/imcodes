@@ -413,6 +413,10 @@ export function TaskPairStatusPanel({
     setCloseConfirmTarget(null);
     setCloseError(null);
     setAuditModalTarget(null);
+    initializedProBaselineRef.current = false;
+    observedProSigsRef.current = new Map();
+    settledProSigsRef.current = new Map();
+    pendingTerminalProSigsRef.current = new Map();
   }, [serverId]);
   useEffect(() => {
     setAuditModalTarget(null);
@@ -576,7 +580,10 @@ export function TaskPairStatusPanel({
       hasActiveDurationRow: nextHasActiveDurationRow,
     };
   }, [events, snapshotRows, snapshotTitles, scopeSessionId, optimisticClosedRows]);
-  const prevProSigRef = useRef<Map<string, string>>(new Map());
+  const initializedProBaselineRef = useRef(false);
+  const observedProSigsRef = useRef<Map<string, string>>(new Map());
+  const settledProSigsRef = useRef<Map<string, string>>(new Map());
+  const pendingTerminalProSigsRef = useRef<Map<string, string>>(new Map());
   const hasActiveTasks = hasActiveDurationRow;
   const transitionScopeRef = useRef(scopeKey);
   const prevHasActiveTasksRef = useRef(hasActiveTasks);
@@ -633,10 +640,8 @@ export function TaskPairStatusPanel({
       panelMountedRef.current = false;
     };
   }, []);
-  useEffect(() => {
-    if (!visible || collapsed || docHidden || !proUnlocked || !isNativeProTaskSummarySupported()) return;
-    const nextSig = new Map<string, string>();
-    const changed: Array<{
+  const prewarmPlan = useMemo(() => {
+    const entries: Array<{
       taskId: string;
       title: string;
       lastAudit?: ReturnType<typeof normalizeGlobalTaskAuditSummary>;
@@ -646,8 +651,9 @@ export function TaskPairStatusPanel({
       round: number;
       updatedAt: number;
       isTerminal: boolean;
+      sig: string;
     }> = [];
-    const fallbackActive: typeof changed = [];
+    const sigParts: string[] = [];
     for (const row of allRows) {
       const p = row.payload;
       const id = String(p.taskId ?? '');
@@ -662,10 +668,10 @@ export function TaskPairStatusPanel({
       const flags = Array.isArray(p.flags) ? p.flags.filter((f): f is string => typeof f === 'string') : [];
       const round = Number(p.round ?? 0);
       const isTerminal = TASK_PAIR_TERMINAL_STATUSES.includes(status as TaskPairStatus);
-      const sig = `${status}|${round}|${auditSummary?.verb ?? ''}|${auditSummary?.round ?? ''}|${auditSummary?.summary ?? ''}|${rawLive ?? ''}|${flags.join(',')}`;
-      nextSig.set(id, sig);
       const title = taskPairDisplayTitle(p.title, id, p.brief) ?? '';
-      const entry = {
+      const sig = `${proLocale}|${title}|${status}|${round}|${auditSummary?.verb ?? ''}|${auditSummary?.round ?? ''}|${auditSummary?.summary ?? ''}|${rawLive ?? ''}|${flags.join(',')}`;
+      sigParts.push(`${id}\u001f${sig}`);
+      entries.push({
         taskId: id,
         title,
         lastAudit: auditSummary,
@@ -675,20 +681,63 @@ export function TaskPairStatusPanel({
         round,
         updatedAt: Number.isFinite(row.updatedAt) ? row.updatedAt : 0,
         isTerminal,
-      };
-      const prev = prevProSigRef.current.get(id);
-      if (prev !== sig && (prev !== undefined || !isTerminal || status === 'rework')) {
-        if (prev !== undefined) changed.push(entry);
-        else fallbackActive.push(entry);
-      }
+        sig,
+      });
     }
-    const isInitial = prevProSigRef.current.size === 0;
-    prevProSigRef.current = nextSig;
-    const targets = changed.length > 0 ? changed : fallbackActive;
+    return {
+      entries,
+      contentKey: sigParts.join('\u001e'),
+    };
+  }, [allRows, proLocale]);
+  const latestPrewarmEntriesRef = useRef(prewarmPlan.entries);
+  latestPrewarmEntriesRef.current = prewarmPlan.entries;
+
+  useEffect(() => {
+    if (!visible || collapsed || docHidden || !proUnlocked || !isNativeProTaskSummarySupported()) return;
+    const entries = latestPrewarmEntriesRef.current;
+    const wasInitialized = initializedProBaselineRef.current;
+    const changed: typeof entries = [];
+    const fallbackActive: typeof entries = [];
+    const sigByTaskId = new Map<string, string>();
+    for (const entry of entries) {
+      const id = entry.taskId;
+      const sig = entry.sig;
+      sigByTaskId.set(id, sig);
+      if (settledProSigsRef.current.get(id) === sig) {
+        observedProSigsRef.current.set(id, sig);
+        continue;
+      }
+      const prevObserved = observedProSigsRef.current.get(id);
+      if (entry.isTerminal && entry.status !== 'rework') {
+        if (prevObserved === undefined) {
+          observedProSigsRef.current.set(id, sig);
+          settledProSigsRef.current.set(id, sig);
+          continue;
+        }
+        observedProSigsRef.current.set(id, sig);
+        if (prevObserved !== sig) {
+          pendingTerminalProSigsRef.current.set(id, sig);
+          changed.push(entry);
+        } else if (pendingTerminalProSigsRef.current.get(id) === sig) {
+          changed.push(entry);
+        }
+        continue;
+      }
+      observedProSigsRef.current.set(id, sig);
+      pendingTerminalProSigsRef.current.delete(id);
+      if (prevObserved !== undefined) changed.push(entry);
+      else fallbackActive.push(entry);
+    }
+    if (entries.length > 0) {
+      initializedProBaselineRef.current = true;
+    }
+    const targets = changed.length > 0 && fallbackActive.length > 0
+      ? [...changed, ...fallbackActive]
+      : (changed.length > 0 ? changed : fallbackActive);
     if (targets.length === 0) return;
     const controller = new AbortController();
     prewarmGlobalTaskRows(targets, proLocale, {
-      isSnapshot: isInitial,
+      isSnapshot: !wasInitialized,
       signal: controller.signal,
       shouldStart: () => (
         !controller.signal.aborted
@@ -697,11 +746,21 @@ export function TaskPairStatusPanel({
         && !collapsedRef.current
         && (typeof document === 'undefined' || document.visibilityState !== 'hidden')
       ),
+      onRowSettled: (rowId, outcome) => {
+        if (outcome === 'aborted') return;
+        const settledSig = sigByTaskId.get(rowId);
+        if (!settledSig) return;
+        // Mark row settled only after its prewarm targets finish or hit cache; aborted rows stay eligible on re-expand/show.
+        settledProSigsRef.current.set(rowId, settledSig);
+        if (pendingTerminalProSigsRef.current.get(rowId) === settledSig) {
+          pendingTerminalProSigsRef.current.delete(rowId);
+        }
+      },
     });
     return () => {
       controller.abort();
     };
-  }, [visible, collapsed, docHidden, proUnlocked, proLocale, allRows]);
+  }, [visible, collapsed, docHidden, proUnlocked, proLocale, prewarmPlan.contentKey]);
   useEffect(() => {
     if ((!visible || collapsed || !hasRows) && (auditModalTarget || rowContextMenu)) {
       setAuditModalTarget(null);

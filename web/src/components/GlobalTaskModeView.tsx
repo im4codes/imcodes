@@ -2478,11 +2478,13 @@ export function GlobalTaskModeView({
     return true;
   }, [computeDesiredOverviewEnrichedKey, isAnyCardVisible, isRequestPending]);
 
+  const isPageHidden = (): boolean => typeof document !== 'undefined' && document.visibilityState === 'hidden';
+
   const kickCardPumpRef = useRef<() => void>(() => {});
   const kickOverviewPumpRef = useRef<() => void>(() => {});
 
   const kickOverviewPump = useCallback(() => {
-    if (unmountedRef.current || !proUnlockedRef.current) return;
+    if (unmountedRef.current || !proUnlockedRef.current || isPageHidden()) return;
     if (overviewPumpTokenRef.current !== null) {
       // If an un-started waiter is queued behind a hung native overview and newer card summaries arrived,
       // abort only the un-started queued waiter so waitQueue coalesces to the latest merged input.
@@ -2594,7 +2596,9 @@ export function GlobalTaskModeView({
           overviewPumpTokenRef.current = null;
           if (!unmountedRef.current) {
             setOverviewRefreshing(false);
-            kickCardPumpRef.current();
+            if (!isPageHidden() && proUnlockedRef.current) {
+              kickCardPumpRef.current();
+            }
           }
         }
       }
@@ -2647,7 +2651,7 @@ export function GlobalTaskModeView({
   }, [canTriggerOverviewNow, isAnyCardVisible, isRequestPending]);
 
   const kickCardPump = useCallback(() => {
-    if (unmountedRef.current || !proUnlockedRef.current) return;
+    if (unmountedRef.current || !proUnlockedRef.current || isPageHidden()) return;
     if (cardPumpTokenRef.current !== null) {
       cardPumpDirtyRef.current = true;
       return;
@@ -2729,16 +2733,18 @@ export function GlobalTaskModeView({
                 retainedProSummariesBySlotRef.current = nextRetained;
                 setRetainedProSummariesBySlot(nextRetained);
               }
-              if (priority === 'high') {
+              if (priority === 'high' && !isPageHidden()) {
                 cardSummaryCommitSeqRef.current += 1;
                 kickOverviewPumpRef.current();
+              } else if (priority === 'high') {
+                cardSummaryCommitSeqRef.current += 1;
               }
             }
-          } else if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          } else if (isPageHidden()) {
             break;
           } else if (!abortController.signal.aborted) {
             cardTriedThisPassRef.current.add(request.key);
-            if (priority === 'high') {
+            if (priority === 'high' && !isPageHidden()) {
               kickOverviewPumpRef.current();
             }
           }
@@ -2777,7 +2783,7 @@ export function GlobalTaskModeView({
       }
       cardTriedThisPassRef.current.clear();
       overviewTriedEnrichedKeyRef.current = '';
-      if (proUnlockedRef.current) {
+      if (proUnlockedRef.current && !isPageHidden()) {
         kickCardPumpRef.current();
         kickOverviewPumpRef.current();
       }
@@ -2906,8 +2912,10 @@ export function GlobalTaskModeView({
       }
     }
 
-    kickCardPump();
-    kickOverviewPump();
+    if (!isPageHidden()) {
+      kickCardPump();
+      kickOverviewPump();
+    }
   }, [
     activeSummaryRequests,
     activeTasks.length,
